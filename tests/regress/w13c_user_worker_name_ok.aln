@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W13-C: a user function whose name merely looks like a twin (`__air_u_x`) is an ordinary function: only the targets
+;; the gate itself retargeted (the caller's `wproof-calls`) are workers, so its calls are never demoted to `x`, and in a
+;; module that has a certificate table (the `rows` twin below) the funnel gate never mistakes it for a twin.
+(def- rows ((rp i64-vec) (y i64-vec) (i i64) (acc i64)) -> i64
+  (if (< i (len y)) (rows rp y (+ i 1) (+ acc (- (i64-vec-ref rp (+ i 1)) (i64-vec-ref rp i)))) acc))
+
+;; Exported entry whose runtime shape check certifies the guard-free `rows` twin.
+(def span (rp y) (if (= (len rp) (+ (len y) 1)) (rows rp y 0 0) (error "span: bad shape")))
+
+(def __air_u_x (a) (if (< a 0) 0 (+ 1 (__air_u_x (- a 50)))))
+
+(def x (a) 1000)
+
+(def main () (list (__air_u_x 100) (x 1) (span (i64-vec-from-list (list 0 2 5 9)) (i64-vec-from-list (list 7 7 7)))))

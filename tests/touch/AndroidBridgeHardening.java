@@ -104,6 +104,22 @@ public final class AndroidBridgeHardening {
         expect(AlienViewReconciler.PatchValidationException.class, () -> rec.applyValidated(sibling, backend));
         check(backend.getMutationCount() == mutations, "replayed patches cannot touch backend");
 
+        // Non-empty sibling patches: applying sibling must also release opPool borrowed by first.
+        byte[] oneOp = Arrays.copyOf(reset, 26);
+        AmProtocol.wrU32(oneOp, 16, 1);
+        oneOp[20] = AmProtocol.OP_CREATE;
+        AmProtocol.wrU32(oneOp, 21, 1);
+        oneOp[25] = AmProtocol.VIEW_BOX;
+        AlienViewReconciler.ValidatedPatch pooledFirst = rec.validatePatch(oneOp);
+        AlienViewReconciler.ValidatedPatch freshSibling = rec.validatePatch(oneOp);
+        rec.applyValidated(freshSibling, backend);
+        expect(AlienViewReconciler.PatchValidationException.class, () -> rec.applyValidated(pooledFirst, backend));
+        AmProtocol.wrU32(oneOp, 8, 2);
+        AlienViewReconciler.ValidatedPatch afterSibling = rec.validatePatch(oneOp);
+        check(afterSibling.ops == pooledFirst.ops, "opPool reused after sibling commit");
+        rec.applyValidated(afterSibling, backend);
+        rec.resetShadow();
+
         AmProtocol.wrU32(reset, 16, AmProtocol.AM_MAX_PATCH_OPS);
         expect(AlienViewReconciler.PatchValidationException.class, () -> rec.validatePatch(reset));
         byte[] badId = Arrays.copyOf(reset, 26);
@@ -210,14 +226,98 @@ public final class AndroidBridgeHardening {
         check(AlienJniBridge.nativeDestroy(handle) == AmProtocol.AM_OK, "owner can still destroy handle");
     }
 
+    private static void testPhysicsHandlesAndReentrancy(int tier) {
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        try (AlienTouchHost host = new AlienTouchHost(0, backend, tier)) {
+            long h = host.startSpringAnimation(1, 23, 1, 0.0, 0.0, 10.0, 300.0, 26.0);
+            check(h >= 0L && (h >>> 32) == 0L, "spring handle valid uint32");
+            check(host.activePhysicsAnimations() == 1, "one active spring");
+            check(!host.retargetSpringAnimation(h | (1L << 33), 5.0),
+                "forged high-bit (bit 33) handle rejected by retarget");
+            check(!host.cancelPhysicsAnimation(h | (1L << 40)),
+                "forged high-bit (bit 40) handle rejected by cancel");
+            check(!host.retargetSpringAnimation(h | (1L << 63), 5.0),
+                "negative forged handle rejected by retarget");
+            check(!host.cancelPhysicsAnimation(h | (1L << 63)),
+                "negative forged handle rejected by cancel");
+            check(host.activePhysicsAnimations() == 1,
+                "forged cancel leaves live spring untouched");
+            check(host.startSpringAnimation(3, 23, 7, 0.0, 0.0, 10.0, 300.0, 26.0) == -1L,
+                "invalid valueFormat rejected");
+            expect(IllegalStateException.class, () ->
+                host.tickPhysics(8333, (n, p, f, s, v) -> host.tickPhysics(8333, null)));
+            check(host.tickPhysics(8333, null) == 1,
+                "physics tick works again after re-entrancy exception");
+            check(host.retargetSpringAnimation(h, 5.0), "valid handle retarget succeeds");
+            check(host.cancelPhysicsAnimation(h), "valid handle cancel succeeds");
+            check(host.activePhysicsAnimations() == 0, "spring removed after cancel");
+        }
+    }
+
+    /** AMBP v1 header (magic, version, flags, view_epoch, frame_seq, op_count) followed by payload. */
+    private static byte[] ambp(int flags, int epoch, int seq, int ops, byte[] payload) {
+        byte[] b = new byte[AmProtocol.AM_AMBP_HDR_SIZE + payload.length];
+        AmProtocol.wrU32(b, 0, AmProtocol.AM_MAGIC_AMBP);
+        AmProtocol.wrU16(b, 4, AmProtocol.AM_PROTO_VERSION);
+        AmProtocol.wrU16(b, 6, flags);
+        AmProtocol.wrU32(b, 8, epoch);
+        AmProtocol.wrU32(b, 12, seq);
+        AmProtocol.wrU32(b, 16, ops);
+        System.arraycopy(payload, 0, b, AmProtocol.AM_AMBP_HDR_SIZE, payload.length);
+        return b;
+    }
+
+    /** AMBS v2 chunk header (28 bytes) followed by bp[from, to). */
+    private static byte[] ambs(int flags, int epoch, int seq, int idx, int total, byte[] bp, int from, int to) {
+        byte[] b = new byte[28 + (to - from)];
+        AmProtocol.wrU32(b, 0, 0x53424D41);
+        AmProtocol.wrU16(b, 4, 2);
+        AmProtocol.wrU16(b, 6, flags);
+        AmProtocol.wrU32(b, 8, epoch);
+        AmProtocol.wrU32(b, 12, seq);
+        AmProtocol.wrU16(b, 16, idx);
+        AmProtocol.wrU16(b, 18, total);
+        AmProtocol.wrU32(b, 20, 0);
+        AmProtocol.wrU32(b, 24, to - from);
+        System.arraycopy(bp, from, b, 28, to - from);
+        return b;
+    }
+
+    /** Wave 13B gated direct AMBP and AMBS v2 transports admit real multi-op patches exactly once. */
+    private static void testAmbsGatedTransport() {
+        byte[] mount = ambp(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1, 2,
+            new byte[]{AmProtocol.OP_CREATE, 1, 0, 0, 0, AmProtocol.VIEW_VSTACK, AmProtocol.OP_SET_ROOT, 1, 0, 0, 0});
+        byte[] bg = ambp(0, 1, 2, 1, new byte[]{AmProtocol.OP_SET_PROP_I32, 1, 0, 0, 0,
+            AmProtocol.PROP_BG_RGBA, 0, 0x44, 0x33, 0x22, 0x11});
+        byte[] bg3 = ambp(0, 1, 3, 1, new byte[]{AmProtocol.OP_SET_PROP_I32, 1, 0, 0, 0,
+            AmProtocol.PROP_BG_RGBA, 0, 0x04, 0x03, 0x02, 0x01});
+        try (AlienTouchHost host = new AlienTouchHost(0, new HeadlessAndroidBackend())) {
+            check(host.applyDirectAmbpGated(mount) == AmProtocol.AM_OK, "direct gated 2-op FULL_RESET admitted");
+            check(host.applyDirectAmbpGated(mount) == AmProtocol.AM_ERR_RELOAD_SEQ, "direct replay rejected");
+            check(host.applyDirectAmbpGated(bg) == AmProtocol.AM_OK, "direct gated 1-op incremental admitted");
+            check(host.applyAmbsChunk(ambs(2, 1, 3, 0, 2, bg3, 0, 15)) == AmProtocol.AM_STATUS_PATCH_PENDING,
+                "AMBS chunk 0/2 pending");
+            check(host.applyAmbsChunk(ambs(0, 1, 3, 1, 2, bg3, 15, bg3.length)) == AmProtocol.AM_OK,
+                "AMBS chunk 1/2 applied");
+            check(AlienJniBridge.nativeAmbsTakeCompleted(host.getHandle()) == null,
+                "committed AMBS frame is no longer handed out");
+            check(host.applyAmbsChunk(ambs(0, 1, 3, 0, 1, bg3, 0, bg3.length)) == AmProtocol.AM_ERR_RELOAD_SEQ,
+                "AMBS replay rejected");
+            check(AlienJniBridge.nativeAmbsCommitDirect(host.getHandle(), 1, 0) == AmProtocol.AM_ERR_RELOAD_SEQ,
+                "direct commit rollback rejected");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         AlienJniBridge.loadLibrary();
         testForeignFirstCall();
         byte[] bytecode = Files.readAllBytes(Paths.get(args[0]));
         testValidatedPatchOwnership();
+        testAmbsGatedTransport();
         for (int tier : new int[]{AlienJniBridge.SLAB_TIER_COMPACT, AlienJniBridge.SLAB_TIER_FEED}) {
             testJniSlices(bytecode, tier);
             testHostFailures(bytecode, tier);
+            testPhysicsHandlesAndReentrancy(tier);
         }
         System.out.println("[PASS] Android/JNI hardening, COMPACT and FEED tiers");
     }

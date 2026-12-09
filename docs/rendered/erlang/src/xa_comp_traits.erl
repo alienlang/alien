@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 253 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 259 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_hex_digit/1, xa_tr_zenc_loop/4, xa_tr_zenc/1, xa_tr_hex_val/1, xa_tr_zdec_loop/4, xa_tr_helper_trait_off/1, xa_tr_helper_trait/1, xa_tr_base_name/1, xa_tr_name_mod/1, xa_tr_qual_name_ok_p/1, xa_tr_impl_name_c/3, xa_tr_impl_name/3, xa_tr_bimpl_name/3, xa_tr_bimpl_name_p/1, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_chk_name/1, xa_tr_prim_type_p/1, xa_tr_struct_ref_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_rec_canon/1, xa_tr_has_rec_p/1, xa_tr_unstruct/2, xa_tr_unstruct_list/3, xa_tr_ty_ident/1, xa_tr_ty_comp/1, xa_tr_ty_comp_1/1, xa_tr_ty_comp_args/2, xa_tr_ty_comp_join/2, xa_tr_ctor_arity/1, xa_tr_ctor_arity_err/4, xa_tr_chk_ctor/5, xa_tr_alias_env/2, xa_tr_exp_seeded/2, xa_tr_exp_ty/3, xa_tr_exp_params/4, xa_tr_exp_recs/4, xa_tr_hdr_tvs/2, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_params_bind_result_p/1, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_builtin_name_p/1, xa_tr_cap_spec_p/1, xa_tr_chk_contracts/3, xa_tr_parse_method/3, xa_tr_dmethod_p/1, xa_tr_split_ctrs/2, xa_tr_parse_dmethod/3, xa_tr_trait_def_head_p/1, xa_tr_chk_trait_entry/2, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_chk_method_mods/3, xa_tr_super_cap/0, xa_tr_super_kw_p/1, xa_tr_split_super/2, xa_tr_super_name/5, xa_tr_super_names/6, xa_tr_supers_of/2, xa_tr_super_close/5, xa_tr_all_supers/2, xa_tr_trait_disp/2, xa_tr_add_trait/2, xa_tr_add_trait_1/2, xa_tr_add_fields/4, xa_tr_add_variants/4, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_hps_names/2, xa_tr_chk_params/10, xa_tr_method_sym/4, xa_tr_method_hdr/2, xa_tr_lower_method/10, xa_tr_ctr_binds/3, xa_tr_rev_onto/2, xa_tr_chk_ctr_capture/7, xa_tr_pname_set/2, xa_tr_ctr_capture_hit/5, xa_tr_capture_preds/5, xa_tr_ref_tn/1, xa_tr_capture_key/3, xa_tr_wrap_preds/3, xa_tr_carry_ctrs/3, xa_tr_lower_methods/11, xa_tr_default_params/4, xa_tr_dm_subst/3, xa_tr_dm_list/4, xa_tr_dm_expr/3, xa_tr_dm_bnds/4, xa_tr_dm_bnd/3, xa_tr_dm_binder/3, xa_tr_dm_binders/4, xa_tr_dm_lambda/3, xa_tr_dm_lam_rest/3, xa_tr_default_caps/1, xa_tr_default_def/7, xa_tr_inherit_methods/11, xa_tr_chk_impl_name_uniq/3, xa_tr_reg_impl_methods/5, xa_tr_note_impl/6, xa_tr_impl_notes/1, xa_tr_lower_impl/2, xa_tr_pimpl_form_p/1, xa_tr_pimpl_tps/4, xa_tr_pimpl_hps/2, xa_tr_targ_names/4, xa_tr_chk_pimpl_tps/3, xa_tr_lower_pimpl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_field_names/2, xa_tr_variant_names/2, xa_tr_method_names/2, xa_tr_cons_method_name/2, xa_tr_binder_names/1, xa_tr_first_reserved/1, xa_tr_chk_reserved/1, xa_tr_prepared_p/1, xa_tr_needs_loop/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_impl_owner/1, xa_tr_impl_owner_loop/1, xa_tr_note_owners/3, xa_tr_note_inherited/3, xa_tr_lower_loop/3, xa_tr_has_any_impl_p/3, xa_tr_chk_super_list/3, xa_tr_super_ok_p/3, xa_tr_psuper_ok_p/4, xa_tr_entail_args/4, xa_tr_entail_one/4, xa_tr_cp_assoc/2, xa_tr_traits_cover_p/2, xa_tr_chk_supers/2, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/4, xa_tr_impl_meta_methods/5, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_supers/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_ctrs_p/1, xa_tr_valid_supers_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_seed_variants/3, xa_tr_seed_loop/2, xa_tgx_unwrap/1, xa_tgx_def_name/1, xa_tgx_def_table/2, xa_tgx_pub_p/3, xa_tgx_tmpl_p/1, xa_tgx_push_elems/2, xa_tgx_syms/2, xa_tgx_def_syms/1, xa_tgx_classify/5, xa_tgx_closure/4, xa_tgx_linkable_p/3, xa_tgx_all_linkable_p/3, xa_tgx_union/2, xa_tgx_pub_roots/4, xa_tgx_plan_roots/6, xa_tgx_first_unlinkable/3, xa_tgx_none_records/2, xa_tgx_link_entry/3, xa_tgx_links/5, xa_tgx_records/4, xa_tgx_frees/2, xa_tgx_lower_set/2, xa_tgx_frees_keep/3, xa_tgx_private_fns/4, xa_tgx_plan/3, xa_tgx_maybe_p/1, xa_tgx_expand_plain/3, xa_tgx_iface_pre_b/3, xa_tgx_iface_records/5, xa_tgx_iface_records_core/4, xa_tgx_trigger_names/2, xa_tgx_pick_items/2, xa_tgx_meta_p/1, xa_tgx_none_p/1, xa_tgx_split_none/3, xa_tgx_chk_none/2, xa_tgx_valid_none_p/1, xa_tgx_priv_p/3, xa_tgx_chk_capture/2, xa_tgx_chk_capture_all/2, xa_tgx_link_privs/4, xa_tgx_link_stubs/2, xa_tgx_imports/5, xa_tgx_first_priv/2, xa_tgx_inject/3, xa_tgx_globalize/3, xa_tgx_mark_mod/2, xa_tgx_marked/1, xa_tgx_keep/1, xa_tgx_fx_in_p/3, xa_tgx_valid_tp_p/1, xa_tgx_all_syms_p/1, xa_tgx_valid_tps_p/1, xa_tgx_valid_name_p/1, xa_tgx_valid_def_p/2, xa_tgx_has_body_p/1, xa_tgx_valid_links_p/2, xa_tgx_valid_stub_tail_p/1, xa_tgx_cap_spec_p/1, xa_tgx_all_bang_p/1, xa_tgx_valid_stub_p/3, xa_tgx_valid_meta_p/1, xa_tgx_valid_frees_p/1, xa_tgx_drop_names/3, xa_tgx_chk_stubs/3, xa_tgx_chk_stubs_loop/4, xa_tgx_chk_stub/3, xa_tgx_ext_items/1, xa_tgx_sig_names/2, xa_tgx_link_sig_items/3, xa_tgx_link_sig_one/3]).
+-export([xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_hex_digit/1, xa_tr_zenc_loop/4, xa_tr_zenc/1, xa_tr_hex_val/1, xa_tr_zdec_loop/4, xa_tr_helper_trait_off/1, xa_tr_helper_trait/1, xa_tr_base_name/1, xa_tr_name_mod/1, xa_tr_qual_name_ok_p/1, xa_tr_impl_name_c/3, xa_tr_impl_name/3, xa_tr_bimpl_name/3, xa_tr_bimpl_name_p/1, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_chk_name/1, xa_tr_prim_type_p/1, xa_tr_struct_ref_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_rec_canon/1, xa_tr_has_rec_p/1, xa_tr_unstruct/2, xa_tr_unstruct_list/3, xa_tr_ty_ident/1, xa_tr_ty_comp/1, xa_tr_ty_comp_1/1, xa_tr_ty_comp_args/2, xa_tr_ty_arg_comp/1, xa_tr_ty_comp_join/2, xa_tr_ctor_arity/1, xa_tr_ctor_arity_err/4, xa_tr_chk_ctor/5, xa_tr_alias_env/2, xa_tr_exp_seeded/2, xa_tr_exp_ty/3, xa_tr_exp_params/4, xa_tr_exp_recs/4, xa_tr_hdr_tvs/2, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_params_bind_result_p/1, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_builtin_name_p/1, xa_tr_cap_spec_p/1, xa_tr_chk_contracts/3, xa_tr_parse_method/3, xa_tr_dmethod_p/1, xa_tr_split_ctrs/2, xa_tr_parse_dmethod/3, xa_tr_trait_def_head_p/1, xa_tr_chk_trait_entry/2, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_chk_method_mods/3, xa_tr_super_cap/0, xa_tr_super_kw_p/1, xa_tr_split_super/2, xa_tr_super_name/5, xa_tr_super_names/6, xa_tr_supers_of/2, xa_tr_super_close/5, xa_tr_all_supers/2, xa_tr_trait_disp/2, xa_tr_add_trait/2, xa_tr_add_trait_1/2, xa_tr_add_fields/4, xa_tr_add_variants/4, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_hps_names/2, xa_tr_chk_params/10, xa_tr_method_sym/4, xa_tr_method_hdr/2, xa_tr_lower_method/10, xa_tr_ctr_binds/3, xa_tr_rev_onto/2, xa_tr_chk_ctr_capture/7, xa_tr_pname_set/2, xa_tr_ctr_capture_hit/5, xa_tr_capture_preds/5, xa_tr_ref_tn/1, xa_tr_capture_key/3, xa_tr_wrap_preds/3, xa_tr_carry_ctrs/3, xa_tr_lower_methods/11, xa_tr_default_params/4, xa_tr_dm_subst/3, xa_tr_dm_list/4, xa_tr_dm_expr/3, xa_tr_dm_bnds/4, xa_tr_dm_bnd/3, xa_tr_dm_binder/3, xa_tr_dm_binders/4, xa_tr_dm_lambda/3, xa_tr_dm_lam_rest/3, xa_tr_default_caps/1, xa_tr_default_def/7, xa_tr_inherit_methods/11, xa_tr_chk_impl_name_uniq/3, xa_tr_reg_impl_methods/5, xa_tr_note_impl/6, xa_tr_impl_notes/1, xa_tr_lower_impl/2, xa_tr_pimpl_form_p/1, xa_tr_pimpl_tps/4, xa_tr_pimpl_hps/2, xa_tr_targ_names/4, xa_tr_chk_pimpl_tps/3, xa_tr_lower_pimpl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_field_names/2, xa_tr_variant_names/2, xa_tr_method_names/2, xa_tr_cons_method_name/2, xa_tr_binder_names/1, xa_tr_first_reserved/1, xa_tr_chk_reserved/1, xa_tr_prepared_p/1, xa_tr_needs_loop/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_impl_owner/1, xa_tr_impl_owner_loop/1, xa_tr_note_owners/3, xa_tr_note_inherited/3, xa_tr_lower_loop/3, xa_tr_has_any_impl_p/3, xa_tr_chk_super_list/3, xa_tr_super_ok_p/3, xa_tr_psuper_ok_p/4, xa_tr_entail_args/4, xa_tr_entail_one/4, xa_tr_cp_assoc/2, xa_tr_traits_cover_p/2, xa_tr_chk_supers/2, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/4, xa_tr_impl_meta_methods/5, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_supers/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_ctrs_p/1, xa_tr_valid_supers_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_seed_variants/3, xa_tr_seed_loop/2, xa_tgx_unwrap/1, xa_tgx_def_name/1, xa_tgx_def_table/2, xa_tgx_pub_p/3, xa_tgx_tmpl_p/1, xa_tgx_push_elems/2, xa_tgx_syms/2, xa_tgx_def_syms/1, xa_tgx_classify/5, xa_tgx_closure/4, xa_tgx_linkable_p/3, xa_tgx_all_linkable_p/3, xa_tgx_union/2, xa_tgx_pub_roots/4, xa_tgx_plan_roots/6, xa_tgx_first_unlinkable/3, xa_tgx_none_records/2, xa_tgx_link_entry/3, xa_tgx_links/5, xa_tgx_records/4, xa_tgx_frees/2, xa_tgx_lower_set/2, xa_tgx_frees_keep/3, xa_tgx_private_fns/4, xa_tgx_plan/3, xa_tgx_maybe_p/1, xa_tgx_expand_plain/3, xa_tgx_iface_pre_b/3, xa_tgx_iface_records/5, xa_tgx_iface_records_core/4, xa_tgx_trigger_names/2, xa_tgx_pick_items/2, xa_tgx_meta_p/1, xa_tgx_none_p/1, xa_tgx_split_none/3, xa_tgx_chk_none/2, xa_tgx_valid_none_p/1, xa_tgx_priv_p/3, xa_tgx_chk_capture/2, xa_tgx_chk_capture_all/2, xa_tgx_link_privs/4, xa_tgx_link_stubs/2, xa_tgx_imports/5, xa_tgx_first_priv/2, xa_tgx_inject/3, xa_tgx_globalize/3, xa_tgx_mark_mod/2, xa_tgx_marked/1, xa_tgx_keep/1, xa_tgx_fx_in_p/3, xa_tgx_valid_tp_p/1, xa_tgx_all_syms_p/1, xa_tgx_valid_tps_p/1, xa_tgx_valid_name_p/1, xa_tgx_valid_def_p/2, xa_tgx_has_body_p/1, xa_tgx_valid_links_p/2, xa_tgx_valid_stub_tail_p/1, xa_tgx_cap_spec_p/1, xa_tgx_all_bang_p/1, xa_tgx_valid_stub_p/3, xa_tgx_valid_meta_p/1, xa_tgx_valid_frees_p/1, xa_tgx_drop_names/3, xa_tgx_chk_stubs/3, xa_tgx_chk_stubs_loop/4, xa_tgx_chk_stub/3, xa_tgx_ext_items/1, xa_tgx_sig_names/2, xa_tgx_link_sig_items/3, xa_tgx_link_sig_one/3, xa_tr_klen/1, xa_tr_k2/2, xa_tr_k3/3, xa_tr_k_num/4, xa_tr_k2_split/2]).
 
 %% Caps the monomorphization chain so mutually instantiating constrained generics fail closed instead of
 %% specializing forever.
@@ -304,11 +304,14 @@ xa_tr_ty_ident(Ty) ->
 %% z-encoded name may not, so two types of different nesting could in principle share a component;
 %% `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
 %% which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
-%% and the empty closed record `(record)` reads `record`. nil for a non-type shape.
+%% and the empty closed record `(record)` reads `record`. An argument no component spells gets one anyway
+%% (`xa-tr-ty-arg-comp`), so `(list (fn (i64) i64))` reads `list_fn_z28i64z29_i64`. Every `(struct X)` reference is
+%% read as `X` first, as `xa-tr-ty-key` reads it, so an alias-expanded `(fn ((struct Pt) i64) i64)` and the written
+%% `(fn (Pt i64) i64)` share one component. nil for a non-type shape.
 xa_tr_ty_comp(Ty) ->
-    xa_tr_ty_comp_1(xa_tr_rec_canon(Ty)).
+    xa_tr_ty_comp_1(xa_tr_unstruct(xa_tr_rec_canon(Ty), nil)).
 
-%% Worker of `xa-tr-ty-comp` over an already canonical type expression.
+%% Worker of `xa-tr-ty-comp` over an already canonical type expression with no `(struct X)` reference.
 xa_tr_ty_comp_1(Ty) ->
     Nm = xa_tr_tyname(Ty),
     case (not (Nm =:= nil orelse Nm =:= [])) of
@@ -326,17 +329,33 @@ xa_tr_ty_comp_1(Ty) ->
         end
     end.
 
-%% Appends one `_<component>` per type argument of a constructor application, nil when any argument has none.
+%% Appends one `_<component>` per type argument of a constructor application (`xa-tr-ty-arg-comp`).
 xa_tr_ty_comp_args(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
         false -> case (al_null((is_list(Xs) andalso Xs =/= [])) orelse (Acc =:= nil orelse Acc =:= [])) of
             true -> nil;
-            false -> xa_tr_ty_comp_args(al_cdr(Xs), xa_tr_ty_comp_join(Acc, xa_tr_ty_comp_1(al_car(Xs))))
+            false -> xa_tr_ty_comp_args(al_cdr(Xs), xa_tr_ty_comp_join(Acc, xa_tr_ty_arg_comp(al_car(Xs))))
         end
     end.
 
-%% Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
+%% Component of one constructor argument: its own (`xa-tr-ty-comp-1`), else the z-encoding of its printed form (`()`
+%% for nil) for a shape no component spells, such as a `fn` type's parameter list `(i64)`, `()` or
+%% `((list i64) str)`, a pure `()` effect set or a literal vector length. Printing is injective under the One Reader
+%% rule and the encoding holds no `_`, so no two such arguments share a component; a printed form can still meet a type
+%% name (`(i64)` and a struct named `|(i64)|`) or a `_` join, which the owner-key checks above and in
+%% `xa-trdyn-thunk` reject.
+xa_tr_ty_arg_comp(X) ->
+    C = xa_tr_ty_comp_1(X),
+    case (not (C =:= nil orelse C =:= [])) of
+        true -> C;
+        false -> case (X =:= nil orelse X =:= []) of
+            true -> xa_tr_zenc("()");
+            false -> xa_tr_zenc(format_sexp(X))
+        end
+    end.
+
+%% Joins one more mangled component onto a constructor's; a nil component (none since `xa-tr-ty-arg-comp`) propagates.
 xa_tr_ty_comp_join(Acc, C) ->
     case (C =:= nil orelse C =:= []) of
         true -> nil;
@@ -1822,7 +1841,7 @@ xa_tr_reg_impl_methods(Recs, Tlow, Tyident, Tycomp, Ctx) ->
         true -> Ctx;
         false ->
             M = al_nth(0, al_car(Recs)),
-            Owner = (Tlow ++ ("|" ++ (Tyident ++ ("|" ++ M)))),
+            Owner = xa_tr_k3(Tlow, Tyident, M),
             Mangled = xa_tr_impl_name_c(Tlow, Tycomp, M),
             Ctx1 = xa_tr_chk_impl_name_uniq(Mangled, Owner, Ctx),
             xa_tr_reg_impl_methods(
@@ -1885,7 +1904,7 @@ xa_tr_lower_impl(F, Ctx) ->
         false -> error(("Impl error: invalid target type " ++ (Tydisp ++ (" for trait " ++ (Tdisp ++ "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)")))))
     end,
     Tycomp = xa_tr_zenc(Tylow),
-    Ikey = ("i:" ++ (Tlow ++ ("|" ++ Tylow))),
+    Ikey = ("i:" ++ xa_tr_k2(Tlow, Tylow)),
     _Dup = case al_truthy(xa_sb_has_p(Ikey, Ctx)) of
         true -> error(("Impl error: duplicate impl of trait " ++ (Tdisp ++ (" for " ++ Tydisp))));
         false -> true
@@ -2052,7 +2071,7 @@ xa_tr_lower_pimpl(F, Ctx) ->
         false -> error(("Impl error: target " ++ (Tydisp ++ (" of trait " ++ (Tdisp ++ " must apply its constructor to each declared type parameter exactly once")))))
     end,
     _Ca = xa_tr_chk_ctor(Chead, xa_list_len(Targs), Tdisp, Tydisp, Ctx),
-    Pkey = ("p:" ++ (Tlow ++ ("|" ++ Chead))),
+    Pkey = ("p:" ++ xa_tr_k2(Tlow, Chead)),
     _Dup = case al_truthy(xa_sb_has_p(Pkey, Ctx)) of
         true -> error(("Impl error: overlapping impls of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " and for an earlier target of the same constructor")))));
         false -> true
@@ -2420,7 +2439,7 @@ xa_tr_has_any_impl_p(Tlow, Ty, Ctx) ->
     Head = xa_tr_ty_head(Ty),
     case case al_truthy(Ident) of
         true ->
-            xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Ident))), Ctx);
+            xa_sb_has_p(("i:" ++ xa_tr_k2(Tlow, Ident)), Ctx);
         false -> nil
     end of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2429,7 +2448,7 @@ xa_tr_has_any_impl_p(Tlow, Ty, Ctx) ->
                 true ->
                     case al_truthy(Head) of
                         true ->
-                            xa_sb_has_p(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx);
+                            xa_sb_has_p(("p:" ++ xa_tr_k2(Tlow, Head)), Ctx);
                         false -> nil
                     end;
                 false -> nil
@@ -2469,9 +2488,9 @@ xa_tr_psuper_ok_p(Slow, Ty, Cps, Ctx) ->
     end,
     Hit = case (Head =:= nil orelse Head =:= []) of
         true -> nil;
-        false -> xa_avl_get(("p:" ++ (Slow ++ ("|" ++ Head))), Ctx)
+        false -> xa_avl_get(("p:" ++ xa_tr_k2(Slow, Head)), Ctx)
     end,
-    case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ (Slow ++ ("|" ++ Ident))), Ctx))) of
+    case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ xa_tr_k2(Slow, Ident)), Ctx))) of
         true -> true;
         false -> case (Hit =:= nil orelse Hit =:= []) of
             true -> nil;
@@ -2786,7 +2805,7 @@ xa_tr_seed_impl(F, Ctx) ->
                     al_nth(1, F),
                     al_nth(2, F),
                     xa_tr_zenc(al_nth(2, F)),
-                    xa_avl_put(("i:" ++ (al_nth(1, F) ++ ("|" ++ al_nth(2, F)))), al_nth(2, F), Ctx)
+                    xa_avl_put(("i:" ++ xa_tr_k2(al_nth(1, F), al_nth(2, F))), al_nth(2, F), Ctx)
                 )
             )
     end.
@@ -4287,6 +4306,44 @@ xa_tgx_link_sig_one(Ls, Seen, Acc) ->
                 al_cons(['xif-sig', al_nth(0, al_car(Ls)), al_nth(1, al_car(Ls)), al_nth(5, al_car(Ls))], Acc)
             )
         end
+    end.
+
+%% Key part `<len>:<s>`, whose byte-length prefix delimits `s` whatever bytes it holds.
+xa_tr_klen(S) ->
+    (al_str(al_len(S)) ++ (":" ++ S)).
+
+%% Injective trait-table key of two components, `<len a>:<a>|<b>`. `|` is legal inside a symbol (`a|b` reads as one
+%% name), so the old `<a>|<b>` spelling let trait `a|b` at type `c` and trait `a` at type `b|c` share one key (a false
+%% duplicate impl, or one impl's method helper answering another impl's call); the length prefix rules that out.
+xa_tr_k2(A, B) ->
+    (xa_tr_klen(A) ++ ("|" ++ B)).
+
+%% Injective key of three components (`im:` method helpers, `normalize|` paths): `xa-tr-k2` nested on the last two.
+xa_tr_k3(A, B, C) ->
+    xa_tr_k2(A, xa_tr_k2(B, C)).
+
+%% Decimal value of the bytes of `k` in [i, e), or -1 when one of them is not a digit.
+xa_tr_k_num(K, I, E, Acc) ->
+    case (I >= E) of
+        true -> Acc;
+        false -> case ((al_at(K, I) >= 48) andalso (al_at(K, I) =< 57)) of
+            true -> xa_tr_k_num(K, (I + 1), E, ((Acc * 10) + (al_at(K, I) - 48)));
+            false -> -1
+        end
+    end.
+
+%% Components `(a . b)` of the `xa-tr-k2` key that starts at byte `off` of `k` (after its table tag), or nil when the
+%% text there is not one.
+xa_tr_k2_split(K, Off) ->
+    C = string_find(K, ":", Off),
+    N = case (C > Off) of
+        true -> xa_tr_k_num(K, Off, C, 0);
+        false -> -1
+    end,
+    E = (C + (1 + N)),
+    case ((N < 0) orelse (E >= al_len(K)) orelse (not (al_at(K, E) =:= 124))) of
+        true -> nil;
+        false -> al_cons(al_sub(K, (C + 1), E), al_sub(K, (E + 1), al_len(K)))
     end.
 
 %% Alien semantics helpers

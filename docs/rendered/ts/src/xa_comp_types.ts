@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -232,11 +232,16 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
  * or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
  * `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
  * A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
- * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+ * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+ * its erased base (`xa-typ-pred-refine-nt`).
  */
 export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
   if ((al_truthy(xaSymLitP(tgt)) || (pairp(tgt) && al_eq(head(tgt), sym("sym-not"))))) {
     return xaSymMonoRefine(tp, tgt);
+  } else if (al_truthy(xaNtCodeP(tp))) {
+    return xaTypPredRefineNt(tp, tgt);
+  } else if ((al_truthy(xaTypIsOptP(tp)) && al_truthy(xaNtCodeP(xaTypOptInner(tp))))) {
+    return xaTypPredRefineNt(xaTypOptInner(tp), tgt);
   } else if (al_equal(tgt, "f64")) {
     if ((al_equal(tp, 1n) ||
       (stringp(tp) &&
@@ -266,6 +271,32 @@ export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
       return 1n;
     } else if (al_truthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__"))) {
       return 1n;
+    } else {
+      return sym("dead");
+    }
+  }
+}
+
+/**
+ * Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+ * predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+ * stays itself (never the bare scalar, which would drop its identity) when its representation class
+ * (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+ * only when the class cannot.
+ */
+export function xaTypPredRefineNt(c: unknown, tgt: unknown): unknown {
+  const cls = xaNtCodeCls(c);
+  if (al_equal(cls, "o")) {
+    return c;
+  } else if (al_equal(tgt, "f64")) {
+    if (al_equal(cls, "f")) {
+      return c;
+    } else {
+      return sym("dead");
+    }
+  } else {
+    if (al_equal(cls, "i")) {
+      return c;
     } else {
       return sym("dead");
     }
@@ -987,7 +1018,7 @@ export function xaTypEvalCall(hn0: unknown, args: unknown, env: unknown, kstk: u
   } else if (al_equal(hn0, "__xa_future")) {
     return xaTypCont("future", kstk, state);
   } else if (al_truthy(xaNtCastHeadP(hn0))) {
-    return xaTypCont(xaNtCastCode(args, nth(2n, state)), kstk, state);
+    return xaTypCont(xaNtCastCode(args, nth(2n, state), head(state)), kstk, state);
   } else if ((!(xaSbHasP(hn0, env) === null))) {
     return xaTypCont(0n, kstk, state);
   } else if (al_truthy(xaSbHasP(hn0, nth(5n, state)))) {
@@ -1648,8 +1679,11 @@ export function xaTypBuiltinVec3Arg(hn: unknown, argc: unknown, idx: unknown): u
     return 1n;
   } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "u8-vec-len", "u8-vec-sum")))) {
     return "u8-vec";
-  } else if (((al_equal(argc, 2n) && al_equal(hn, "u8-vec-ref")) ||
-    (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-find"))))) {
+  } else if (((al_equal(argc, 2n) &&
+      al_truthy(xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) ||
+    (al_equal(argc, 3n) &&
+      al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) ||
+    (al_equal(argc, 4n) && al_equal(hn, "u8-vec-fill")))) {
     if (al_equal(idx, 0n)) {
       return "u8-vec";
     } else {
@@ -1664,6 +1698,26 @@ export function xaTypBuiltinVec3Arg(hn: unknown, argc: unknown, idx: unknown): u
       return 1n;
     } else {
       return "str";
+    }
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy-str-2d"))) {
+    if (al_equal(idx, 0n)) {
+      return "u8-vec";
+    } else if (al_equal(idx, 4n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 2n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-blit-2d"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 3n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
     }
   } else {
     return null;
@@ -1823,7 +1877,8 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
             }
           }
         } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
-          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
+          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))) ||
+          (al_equal(argc, 2n) && al_equal(hn, "bytes-find-html-special")))) {
           if (al_equal(idx, 0n)) {
             return "str";
           } else {
@@ -1914,7 +1969,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
         if ((al_equal(argc, 2n) && al_equal(idx, 1n) && al_equal(hn, "at"))) {
           return 1n;
         } else {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         }
       }
       default:
@@ -3160,7 +3215,9 @@ export function xaGtypSymType(low: unknown, st0: unknown): unknown {
 
 /**
  * Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
- * `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
+ * `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
+ * to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name; in
+ * a type argument slot its generic type uses as a vector length or row, a shadowed implicit parameter stays itself.
  */
 export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: unknown): unknown {
   if (((rawt === null) || al_equal(rawt, 0n))) {
@@ -3204,8 +3261,12 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
       return xaGtypRawCont(tail(thit), tmap, st0, kstk);
     } else {
       const alltp = xaSbGetVal(" ?all_tparams", st0);
-      if (al_truthy(xaSbHasP(low, alltp))) {
+      if ((xaSbHasP(low, alltp) === null)) {
+        return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk);
+      } else if ((xaTparamShadowedP(low, st0, true) === null)) {
         return xaGtypRawCont(["tp", low], tmap, st0, kstk);
+      } else if (al_truthy(xaGtypLrSlotP(kstk, st0))) {
+        return xaGtypRawCont(xaGtypLrTerm(low, tmap), tmap, st0, kstk);
       } else {
         return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk);
       }
@@ -3353,6 +3414,20 @@ export function xaGtypSkolemTmap(tps: unknown, acc: unknown): unknown {
   }
 }
 
+/**
+ * Rigid map of the plain (non-effect) parameters of type metadata `tm` (` ?typmeta:<n>`) for reading the raw field
+ * types of an instance whose arguments are unknown: each stays the declaration's own parameter even where a declared
+ * nullary type shares its name. Nil for a non-generic declaration.
+ */
+export function xaGtypTmOwnTmap(tm: unknown): unknown {
+  const tps = (((tm === null) || (pairp(nth(1n, tm)) === null)) ? null : xaNtPlainTps(nth(1n, tm), null));
+  if ((tps === null)) {
+    return null;
+  } else {
+    return xaGtypSkolemTmap(tps, null);
+  }
+}
+
 /** Instantiates a list of raw surface type expressions under a type-parameter substitution map `tmap`. */
 export function xaGtypRawList(xs: unknown, tmap: unknown, st0: unknown, acc: unknown): unknown {
   if ((xs === null)) {
@@ -3371,25 +3446,281 @@ export function xaGtypBindTmap(tps: unknown, targs: unknown, tmap: unknown): unk
   }
 }
 
-/** Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature. */
-export function xaGtypFreshTmapLoop(stk: unknown, alltp: unknown, tmap: unknown, gid: unknown): unknown {
+/**
+ * Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
+ * With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
+ * that type in a type-name position (`xa-tparam-shadowed-p`), but a vector length or record row variable spelled
+ * with it is still the implicit parameter and gets its variable under `xa-gtyp-lr-key`; `stk` is then the signature
+ * `(rawps rawret)`. A nil `st0` marks `alltp` as the signature's own header scope.
+ */
+export function xaGtypFreshTmapLoop(stk: unknown, alltp: unknown, tmap: unknown, gid: unknown, st0: unknown): unknown {
+  return xaGtypFreshTmapWalk(stk, alltp, tmap, gid, st0, stk, null);
+}
+
+/**
+ * Worker of `xa-gtyp-fresh-tmap-loop`: `shd` collects the shadowed names met in `sig`, which then binds those it uses
+ * as lengths or rows (`xa-gtyp-fresh-lr-loop`).
+ */
+export function xaGtypFreshTmapWalk(stk: unknown, alltp: unknown, tmap: unknown, gid: unknown, st0: unknown, sig: unknown, shd: unknown): unknown {
   if (((alltp === null) || (stk === null))) {
-    return cons(tmap, gid);
+    if ((shd === null)) {
+      return cons(tmap, gid);
+    } else {
+      return xaGtypFreshLrLoop(xaGtypLrRoots(sig), shd, tmap, gid, st0);
+    }
   } else {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
       const low = stringDowncase(al_str(x));
-      if (((!(xaSbHasP(low, alltp) === null)) && (xaSbHasP(low, tmap) === null))) {
-        return xaGtypFreshTmapLoop(rem, alltp, xaAvlPut(low, ["uv", gid], tmap), (gid + 1n));
+      if (((xaSbHasP(low, alltp) === null) || (!(xaSbHasP(low, tmap) === null)))) {
+        return xaGtypFreshTmapWalk(rem, alltp, tmap, gid, st0, sig, shd);
+      } else if (((st0 === null) || (xaTparamShadowedP(low, st0, true) === null))) {
+        return xaGtypFreshTmapWalk(rem, alltp, xaAvlPut(low, ["uv", gid], tmap), (gid + 1n), st0, sig, shd);
       } else {
-        return xaGtypFreshTmapLoop(rem, alltp, tmap, gid);
+        return xaGtypFreshTmapWalk(rem, alltp, tmap, gid, st0, sig, xaAvlPut(low, true, shd));
       }
     } else if (pairp(x)) {
-      return xaGtypFreshTmapLoop(cons(head(x), cons(tail(x), rem)), alltp, tmap, gid);
+      return xaGtypFreshTmapWalk(cons(head(x), cons(tail(x), rem)), alltp, tmap, gid, st0, sig, shd);
     } else {
-      return xaGtypFreshTmapLoop(rem, alltp, tmap, gid);
+      return xaGtypFreshTmapWalk(rem, alltp, tmap, gid, st0, sig, shd);
     }
+  }
+}
+
+/**
+ * `tmap` key of an implicit parameter used as a vector length or record row variable while a declared nullary type
+ * of the same name shadows it in type-name positions, so the two meanings of one spelling never share an entry.
+ */
+export function xaGtypLrKey(nm: unknown): unknown {
+  return (" ?lr:" + nm);
+}
+
+/** Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself. */
+export function xaGtypLrPlain(k: unknown): unknown {
+  if ((stringp(k) && (al_len(k) > 5n) && al_truthy(stringEqAt(k, 0n, " ?lr:")))) {
+    return al_sub(k, 5n, al_len(k));
+  } else {
+    return k;
+  }
+}
+
+/**
+ * Binding `(t . term)` of length or row variable `nm` in `tmap`: its own entry (a header parameter, or an implicit
+ * one no declared type shadows), else its `xa-gtyp-lr-key` entry, else nil.
+ */
+export function xaGtypLrGet(nm: unknown, tmap: unknown): unknown {
+  const hit = xaAvlGet(nm, tmap);
+  if (((!(hit === null)) || (tmap === null) || (stringp(nm) === null))) {
+    return hit;
+  } else {
+    return xaAvlGet(xaGtypLrKey(nm), tmap);
+  }
+}
+
+/** `xa-gtyp-lr-plain` of every key in `ks`, in order. */
+export function xaGtypLrPlainList(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    return xaGtypLrPlainList(tail(ks), cons(xaGtypLrPlain(head(ks)), acc));
+  }
+}
+
+/** Role-scan worklist (`xa-vecn-roles-push`) of a signature `(rawps rawret)`: each parameter type, then the result. */
+export function xaGtypLrRoots(sig: unknown): unknown {
+  return xaVecnRolesPushArgs(head(sig), (pairp(tail(sig)) ? [cons(nth(1n, sig), null)] : null));
+}
+
+/**
+ * Gives each name of `shd` that the role-scan worklist `stk` meets as a vector length or a record row variable a
+ * fresh variable under its `xa-gtyp-lr-key`. Returns `(tmap . gid)`.
+ */
+export function xaGtypFreshLrLoop(stk: unknown, shd: unknown, tmap: unknown, gid: unknown, st0: unknown): unknown {
+  if ((stk === null)) {
+    return cons(tmap, gid);
+  } else {
+    const it = head(stk);
+    const typ = head(it);
+    const rem = tail(stk);
+    if (((!(tail(it) === null)) && symbolp(typ) && (!(typ === null)))) {
+      const low = stringDowncase(al_str(typ));
+      const k = xaGtypLrKey(low);
+      if (((!(xaSbHasP(low, shd) === null)) && (xaSbHasP(k, tmap) === null))) {
+        return xaGtypFreshLrLoop(rem, shd, xaAvlPut(k, ["uv", gid], tmap), (gid + 1n), st0);
+      } else {
+        return xaGtypFreshLrLoop(rem, shd, tmap, gid, st0);
+      }
+    } else if ((pairp(typ) && al_truthy(xaProperListP(typ)))) {
+      return xaGtypFreshLrLoop(xaGtypLrPush(typ, rem, st0), shd, tmap, gid, st0);
+    } else {
+      return xaGtypFreshLrLoop(rem, shd, tmap, gid, st0);
+    }
+  }
+}
+
+/**
+ * `xa-vecn-roles-push` of `typ`, except that each argument of a generic declared type application is pushed in the
+ * role its parameter has inside that declaration (`xa-gtyp-tparam-role`).
+ */
+export function xaGtypLrPush(typ: unknown, rem: unknown, st0: unknown): unknown {
+  if ((xaGtypGenAppTm(typ, st0) === null)) {
+    return xaVecnRolesPush(typ, rem);
+  } else {
+    return xaGtypLrPushTargs(stringDowncase(al_str(head(typ))), tail(typ), 0n, st0, rem);
+  }
+}
+
+/**
+ * Type metadata (` ?typmeta:<name>`) of `typ` when it applies a declared generic struct, ADT or newtype, else nil
+ * (a length-indexed vector, a record, a builtin container, or a non-generic head).
+ */
+export function xaGtypGenAppTm(typ: unknown, st0: unknown): unknown {
+  const h = head(typ);
+  const hs = ((symbolp(h) && (!(h === null))) ? stringDowncase(al_str(h)) : null);
+  const tm = ((hs === null) ? null : xaSbGetVal((" ?typmeta:" + hs), st0));
+  if (((tm === null) ||
+    (!(nth(0n, tm) > 0n)) ||
+    (!(xaVecnParse(typ) === null)) ||
+    al_truthy(xaRecTypeP(typ)))) {
+    return null;
+  } else {
+    return tm;
+  }
+}
+
+/** Pushes the type arguments `args` of generic type `hs`, from parameter index `idx` on, each in its parameter's role. */
+export function xaGtypLrPushTargs(hs: unknown, args: unknown, idx: unknown, st0: unknown, rem: unknown): unknown {
+  if ((pairp(args) === null)) {
+    return rem;
+  } else {
+    return xaGtypLrPushTargs(hs, tail(args), (idx + 1n), st0, cons(cons(head(args), xaGtypTparamRole(hs, idx, st0)), rem));
+  }
+}
+
+/**
+ * Role of the `idx`-th parameter of declared generic type `hs` inside its own definition: t when it only names vector
+ * lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter). Passing it
+ * as an argument of a declared generic type counts as that type's own parameter's uses, followed transitively
+ * (`xa-gtyp-trole-loop`), so nested and self- or mutually recursive length- or row-indexed types keep the role.
+ */
+export function xaGtypTparamRole(hs: unknown, idx: unknown, st0: unknown): unknown {
+  const tm = xaSbGetVal((" ?typmeta:" + hs), st0);
+  const p = (((tm === null) || (!(nth(0n, tm) > 0n))) ? null : xaNthSafe(idx, nth(1n, tm)));
+  if ((stringp(p) === null)) {
+    return null;
+  } else {
+    return xaGtypTroleLoop([cons(p, xaGtypTmRoleItems(tm))], xaAvlPut(xaGtypTroleKey(hs, idx), true, null), st0, null, null, null);
+  }
+}
+
+/** Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT. */
+export function xaGtypTmRoleItems(tm: unknown): unknown {
+  return xaVecnRolesPushArgs(
+    (al_truthy(nth(3n, tm)) ? xaDataVarsRawTypes(nth(2n, tm), null) : nth(2n, tm)),
+    null
+  );
+}
+
+/** Visited-set key of the `idx`-th parameter of declared generic type `hs` in `xa-gtyp-trole-loop`. */
+export function xaGtypTroleKey(hs: unknown, idx: unknown): unknown {
+  return (hs + (" " + al_str(idx)));
+}
+
+/**
+ * Explicit-stack worker of `xa-gtyp-tparam-role`. Each frame `(p . items)` scans role-scan items `(typ . role)` of one
+ * declaration for uses of its parameter `p`, accumulating length (`ln`), row (`rw`) and value (`vl`) uses; `vis` holds
+ * the `(type, index)` parameters already opened, so a recursive type ends. A value use settles the role at nil.
+ */
+export function xaGtypTroleLoop(frs: unknown, vis: unknown, st0: unknown, ln: unknown, rw: unknown, vl: unknown): unknown {
+  if (((frs === null) || al_truthy(vl))) {
+    if (al_truthy(vl)) {
+      return null;
+    } else if (al_truthy(ln)) {
+      return true;
+    } else if (al_truthy(rw)) {
+      return sym("row");
+    } else {
+      return null;
+    }
+  } else if ((tail(head(frs)) === null)) {
+    return xaGtypTroleLoop(tail(frs), vis, st0, ln, rw, vl);
+  } else {
+    const p = head(head(frs));
+    const it = head(tail(head(frs)));
+    const typ = head(it);
+    const role = tail(it);
+    const frs1 = cons(cons(p, tail(tail(head(frs)))), tail(frs));
+    if ((al_eq(role, sym("row")) && symbolp(typ))) {
+      return xaGtypTroleLoop(frs1, vis, st0, ln, (al_truthy(rw) ? rw : al_equal(stringDowncase(al_str(typ)), p)), vl);
+    } else if ((al_truthy(role) && symbolp(typ))) {
+      return xaGtypTroleLoop(frs1, vis, st0, (al_truthy(ln) ? ln : al_equal(xaVecnLenSymName(typ), p)), rw, vl);
+    } else if (symbolp(typ)) {
+      return xaGtypTroleLoop(frs1, vis, st0, ln, rw, al_equal(stringDowncase(al_str(typ)), p));
+    } else if ((pairp(typ) && al_truthy(xaProperListP(typ)))) {
+      const tm = xaGtypGenAppTm(typ, st0);
+      if ((tm === null)) {
+        return xaGtypTroleLoop(cons(cons(p, xaVecnRolesPush(typ, tail(head(frs1)))), tail(frs1)), vis, st0, ln, rw, vl);
+      } else {
+        return xaGtypTroleTargs(stringDowncase(al_str(head(typ))), tm, tail(typ), 0n, frs1, vis, st0, ln, rw, vl);
+      }
+    } else {
+      return xaGtypTroleLoop(frs1, vis, st0, ln, rw, vl);
+    }
+  }
+}
+
+/**
+ * Scans the arguments `args` of a declared generic application `hs` (metadata `tm`) from parameter index `idx` on, for
+ * the parameter `p` of the top frame of `frs`. An argument spelling exactly `p` opens a frame below the top one for
+ * `hs`'s own parameter at that index, once per `vis` entry; every other argument is pushed in value position.
+ */
+export function xaGtypTroleTargs(hs: unknown, tm: unknown, args: unknown, idx: unknown, frs: unknown, vis: unknown, st0: unknown, ln: unknown, rw: unknown, vl: unknown): unknown {
+  if ((pairp(args) === null)) {
+    return xaGtypTroleLoop(frs, vis, st0, ln, rw, vl);
+  } else {
+    const a = head(args);
+    const top = head(frs);
+    const q = xaNthSafe(idx, nth(1n, tm));
+    const k = xaGtypTroleKey(hs, idx);
+    if (((a === null) ||
+      (symbolp(a) === null) ||
+      (stringp(q) === null) ||
+      (al_equal(stringDowncase(al_str(a)), head(top)) === null))) {
+      return xaGtypTroleTargs(hs, tm, tail(args), (idx + 1n), cons(cons(head(top), cons(cons(a, null), tail(top))), tail(frs)), vis, st0, ln, rw, vl);
+    } else if ((!(xaSbHasP(k, vis) === null))) {
+      return xaGtypTroleTargs(hs, tm, tail(args), (idx + 1n), frs, vis, st0, ln, rw, vl);
+    } else {
+      return xaGtypTroleTargs(hs, tm, tail(args), (idx + 1n), cons(top, cons(cons(q, xaGtypTmRoleItems(tm)), tail(frs))), xaAvlPut(k, true, vis), st0, ln, rw, vl);
+    }
+  }
+}
+
+/**
+ * True when the innermost frame of `xa-gtyp-raw-eval`'s stack `kstk` is a type argument slot that its declared
+ * generic type uses as a vector length or record row variable (`xa-gtyp-tparam-role`).
+ */
+export function xaGtypLrSlotP(kstk: unknown, st0: unknown): unknown {
+  const fr = (pairp(kstk) ? head(kstk) : null);
+  return (
+    pairp(fr) &&
+    (
+      al_equal(head(fr), 0n) &&
+      (
+        stringp(nth(1n, fr)) &&
+        al_bool((!(xaGtypTparamRole(nth(1n, fr), xaListLen(nth(2n, fr)), st0) === null)))
+      )
+    )
+  );
+}
+
+/** Term of implicit length or row variable `low` in `tmap` (`xa-gtyp-lr-get`), else its rigid `("tp" low)`. */
+export function xaGtypLrTerm(low: unknown, tmap: unknown): unknown {
+  const h = xaGtypLrGet(low, tmap);
+  if ((h === null)) {
+    return ["tp", low];
+  } else {
+    return tail(h);
   }
 }
 
@@ -3404,7 +3735,7 @@ export function xaGtypVariantBottom(params: unknown, used: unknown, tmap: unknow
 
 /** Refines a variant's return type without constraining any type parameter that its fields actually use. */
 export function xaGtypVariantTmap(params: unknown, fields: unknown, tmap: unknown): unknown {
-  return xaGtypVariantBottom(params, head(xaGtypFreshTmapLoop([fields], xaStrListToAvl(params, null), null, 0n)), tmap);
+  return xaGtypVariantBottom(params, head(xaGtypFreshTmapLoop([fields], xaStrListToAvl(params, null), null, 0n, null)), tmap);
 }
 
 /** Allocates fresh unification variables for an explicit list of generic type-parameter names. */

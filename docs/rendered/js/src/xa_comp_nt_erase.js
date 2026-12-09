@@ -584,20 +584,30 @@ function xaNteCmodWith(mod, ft, st) {
   return xaCmodSetTyptbl(mod1, [ft1, xaNteSt0(st)]);
 }
 
-/** Adds every symbol name occurring in a form tree (quoted data skipped) to set `acc`. */
-function xaNteSyms(stk, acc) {
-  if ((stk === null)) {
-    return acc;
-  } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
-    return xaNteSyms(tail(stk), mapPut(acc, stringDowncase(al_str(head(stk))), true));
-  } else if ((pairp(head(stk)) === null)) {
-    return xaNteSyms(tail(stk), acc);
-  } else if ((symbolp(head(head(stk))) && al_equal(al_str(head(head(stk))), "quote"))) {
-    return xaNteSyms(tail(stk), acc);
-  } else if (al_truthy(xaProperListP(head(stk)))) {
-    return xaNteSyms(xaRevPrepend(head(stk), tail(stk)), acc);
+/**
+ * Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+ * the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+ */
+function xaNteSyms(cur, stk, acc) {
+  if ((!pairp(cur))) {
+    if ((stk === null)) {
+      return acc;
+    } else {
+      return xaNteSyms(head(stk), tail(stk), acc);
+    }
   } else {
-    return xaNteSyms(tail(stk), acc);
+    const e = head(cur);
+    if ((symbolp(e) && (!(e === null)))) {
+      return xaNteSyms(tail(cur), stk, mapPut(acc, stringDowncase(al_str(e)), true));
+    } else if ((pairp(e) === null)) {
+      return xaNteSyms(tail(cur), stk, acc);
+    } else if ((symbolp(head(e)) && al_equal(al_str(head(e)), "quote"))) {
+      return xaNteSyms(tail(cur), stk, acc);
+    } else if (al_truthy(xaProperListP(e))) {
+      return xaNteSyms(e, ((tail(cur) === null) ? stk : cons(tail(cur), stk)), acc);
+    } else {
+      return xaNteSyms(tail(cur), stk, acc);
+    }
   }
 }
 
@@ -610,7 +620,7 @@ function xaNteRefSyms(names, funs, hm, acc) {
     return xaNteRefSyms(tail(names), funs, hm, (
       (al_truthy(xaSbHasP(head(names), hm)) || (pairp(frec) === null))
         ? acc
-        : xaNteSyms([nth(3n, frec)], acc)
+        : xaNteSyms([nth(3n, frec)], null, acc)
     ));
   }
 }
@@ -620,7 +630,7 @@ function xaNteRefSyms(names, funs, hm, acc) {
  * program carries no dead wrapper functions.
  */
 function xaNteLiveOrd(names, funs, hm, tops, exps) {
-  const refs = xaNteRefSyms(names, funs, hm, xaNteSyms([tops], new Map()));
+  const refs = xaNteRefSyms(names, funs, hm, xaNteSyms([tops], null, new Map()));
   return xaNteLiveOrdLoop(names, hm, refs, exps, null);
 }
 
@@ -715,22 +725,31 @@ function xaNteFtLeft(ks, ft) {
   }
 }
 
-/** True when an expression tree still holds a cast. */
-function xaNteCastLeftP(stk) {
-  if ((stk === null)) {
-    return null;
-  } else if ((pairp(head(stk)) === null)) {
-    return xaNteCastLeftP(tail(stk));
-  } else if ((symbolp(head(head(stk))) && al_equal(al_str(head(head(stk))), "quote"))) {
-    return xaNteCastLeftP(tail(stk));
-  } else if ((symbolp(head(head(stk))) &&
-    (!(head(head(stk)) === null)) &&
-    al_truthy(xaNtCastHeadP(al_str(head(head(stk))))))) {
-    return true;
-  } else if (al_truthy(xaProperListP(head(stk)))) {
-    return xaNteCastLeftP(xaRevPrepend(head(stk), tail(stk)));
+/**
+ * True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+ * so the walk conses once per nested list and converts each head symbol to a string once.
+ */
+function xaNteCastLeftP(cur, stk) {
+  if ((!pairp(cur))) {
+    if ((stk === null)) {
+      return null;
+    } else {
+      return xaNteCastLeftP(head(stk), tail(stk));
+    }
+  } else if ((pairp(head(cur)) === null)) {
+    return xaNteCastLeftP(tail(cur), stk);
   } else {
-    return xaNteCastLeftP(tail(stk));
+    const e = head(cur);
+    const hs = ((symbolp(head(e)) && (!(head(e) === null))) ? al_str(head(e)) : null);
+    if (al_equal(hs, "quote")) {
+      return xaNteCastLeftP(tail(cur), stk);
+    } else if ((al_truthy(hs) && al_truthy(xaNtCastHeadP(hs)))) {
+      return true;
+    } else if (al_truthy(xaProperListP(e))) {
+      return xaNteCastLeftP(e, ((tail(cur) === null) ? stk : cons(tail(cur), stk)));
+    } else {
+      return xaNteCastLeftP(tail(cur), stk);
+    }
   }
 }
 
@@ -740,7 +759,7 @@ function xaNteFnCastLeft(names, funs) {
     return null;
   } else if (al_truthy((() => {
     const frec = xaSbGetVal(head(names), funs);
-    return (pairp(frec) ? xaNteCastLeftP([nth(3n, frec)]) : null);
+    return (pairp(frec) ? xaNteCastLeftP([nth(3n, frec)], null) : null);
   })())) {
     return head(names);
   } else {

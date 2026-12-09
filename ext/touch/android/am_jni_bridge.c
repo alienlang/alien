@@ -16,6 +16,11 @@
  *   11. nativeAbort
  *   12. nativeDestroy
  *
+ * Dev-only AmDevTape gesture replay (omitted with nativeHotReload):
+ *   nativeTapeStart, nativeTapeStop, nativeTapeCount, nativeTapeReplayReload.
+ *   nativeStep / nativeStepInto stage each accepted raw AMEV turn; it joins the
+ *   tape only when nativeCommit / nativeFinishApplyAndCommit commits that turn.
+ *
  * Security & JNI discipline:
  *   - Stable generation-checked handle table AmJniSlot[64] (no raw C pointers in Java).
  *   - Strictly bounded GetByteArrayRegion / NewByteArray + SetByteArrayRegion copies
@@ -33,10 +38,12 @@
 #if defined(ALIEN_TOUCH_ANDROID_SHIM)
 /* Compile-only shim for off-NDK cross-object checks. Not ABI-compatible with ART. */
 void *malloc(size_t len);
+void *calloc(size_t nmemb, size_t size);
 void  free(void *ptr);
 typedef int8_t   jbyte;
 typedef int32_t  jint;
 typedef int64_t  jlong;
+typedef double   jdouble;
 typedef int32_t  jsize;
 typedef uint8_t  jboolean;
 typedef void    *jobject;
@@ -63,6 +70,7 @@ struct JNINativeInterface_ {
     void       (*SetByteArrayRegion)(void *env, jbyteArray arr, jsize start, jsize len, const jbyte *buf);
     void       (*SetIntArrayRegion)(void *env, jintArray arr, jsize start, jsize len, const jint *buf);
     void       (*SetLongArrayRegion)(void *env, jlongArray arr, jsize start, jsize len, const jlong *buf);
+    void       (*GetLongArrayRegion)(void *env, jlongArray arr, jsize start, jsize len, jlong *buf);
 };
 typedef const struct JNINativeInterface_ *JNIEnv;
 typedef int am_mutex_t;
@@ -81,6 +89,10 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 
 #include "am_aot_rt.h"
 #include "am_runtime.h"
+#include "am_anim.h"
+#include "am_primitives.h"
+#include "am_ambp_stream.h"
+#include "am_layout_v2.h"
 
 /* ========================================================================= */
 /* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
@@ -119,6 +131,17 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #define AM_JNI_ALLOW_BYTECODE_LOAD 1
 #endif
 
+#if !defined(ALIEN_TOUCH_RELEASE) && defined(AM_JNI_ALLOW_BYTECODE_LOAD)
+#define AM_JNI_HAS_DEV_TAPE 1
+/* Heap-owned dev tape plus the raw AMEV of the step turn awaiting commit. */
+typedef struct {
+    AmDevTape tape;
+    uint64_t  pending_token;
+    uint32_t  pending_len;
+    uint8_t   pending[AM_DEV_TAPE_BUF_BYTES];
+} AmJniDevTape;
+#endif
+
 typedef struct {
     bool     in_use;
     bool     busy;
@@ -127,6 +150,17 @@ typedef struct {
     uint32_t gen;
     uint64_t owner_tid;
     AmApp   *app;
+    AmAnimEngine *anim;
+    AmAmbsHostGate *ambs_gate;
+    uint8_t        *ambs_buf;
+    AmVarList       varlist;
+    int32_t        *varlist_heights;
+    int64_t        *varlist_bit;
+    bool            varlist_inited;
+#ifdef AM_JNI_HAS_DEV_TAPE
+    AmJniDevTape *dev_tape;
+    bool          tape_recording;
+#endif
 } AmJniSlot;
 
 static am_mutex_t    g_slots_mu = AM_MUTEX_INIT;
@@ -151,6 +185,23 @@ static AmApp *slot_detach(AmJniSlot *slot) {
     slot->apply_in_progress = false;
     slot->deferred_destroy = false;
     slot->owner_tid = 0U;
+    free(slot->anim);
+    slot->anim = NULL;
+    free(slot->ambs_gate);
+    slot->ambs_gate = NULL;
+    free(slot->ambs_buf);
+    slot->ambs_buf = NULL;
+    free(slot->varlist_heights);
+    slot->varlist_heights = NULL;
+    free(slot->varlist_bit);
+    slot->varlist_bit = NULL;
+    slot->varlist = (AmVarList){0};
+    slot->varlist_inited = false;
+#ifdef AM_JNI_HAS_DEV_TAPE
+    free(slot->dev_tape);
+    slot->dev_tape = NULL;
+    slot->tape_recording = false;
+#endif
     return app;
 }
 
@@ -334,6 +385,41 @@ static void slot_release(uint32_t idx) {
         am_app_destroy(to_destroy);
     }
 }
+
+#ifdef AM_JNI_HAS_DEV_TAPE
+/* Stage the raw AMEV of an accepted step turn (slot held busy by the caller).
+ * Oversized batches stop recording: the tape could never hold them. */
+static void jni_tape_stage(uint32_t idx, const uint8_t *amev, size_t len, int rc,
+                           const AmPatchEnvelope *patch, const AmMeasureEnvelope *measure) {
+    AmJniSlot *s = &g_slots[idx];
+    AmJniDevTape *t = s->dev_tape;
+    if (!s->tape_recording || t == NULL) return;
+    t->pending_len = 0U;
+    t->pending_token = 0U;
+    if (rc != AM_STATUS_PATCH_PENDING && rc != AM_STATUS_MEASURE_PENDING) return;
+    if (len == 0U || len > sizeof(t->pending)) {
+        s->tape_recording = false;
+        return;
+    }
+    am_memcpy(t->pending, amev, len);
+    t->pending_len = (uint32_t)len;
+    t->pending_token = rc == AM_STATUS_PATCH_PENDING ? patch->pending_token : measure->pending_token;
+}
+
+/* Append the staged turn once its token commits; a full tape stops recording. */
+static void jni_tape_commit(uint32_t idx, uint64_t token) {
+    AmJniSlot *s = &g_slots[idx];
+    AmJniDevTape *t = s->dev_tape;
+    if (t == NULL || t->pending_len == 0U) return;
+    uint32_t len = t->pending_len;
+    bool match = t->pending_token == token;
+    t->pending_len = 0U;
+    t->pending_token = 0U;
+    if (match && s->tape_recording && am_dev_tape_record(&t->tape, t->pending, len) != AM_OK) {
+        s->tape_recording = false;
+    }
+}
+#endif
 
 /* ========================================================================= */
 /* Bounded JNI Copy & Exception Helpers (Zero GetPrimitiveArrayCritical)     */
@@ -721,6 +807,10 @@ static jlong jni_install_app(AmApp *app) {
             g_slots[i].gen = next_gen;
             g_slots[i].owner_tid = tid;
             g_slots[i].app = app;
+#ifdef AM_JNI_HAS_DEV_TAPE
+            g_slots[i].dev_tape = NULL;
+            g_slots[i].tape_recording = false;
+#endif
             handle = encode_handle(next_gen, i);
             break;
         }
@@ -969,6 +1059,180 @@ Java_com_alien_touch_AlienJniBridge_nativeHotReloadDiff(JNIEnv *env, jclass cls,
     slot_release(idx);
     return result;
 }
+
+/* 4c. nativeHotReloadLive (dev only: flagged diff + structural State auto-migration) */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeHotReloadLive(JNIEnv *env, jclass cls,
+                                                        jlong handle, jbyteArray ambc,
+                                                        jbyteArray optViewportAmev, jint flags,
+                                                        jlongArray outMeta, jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+    uint8_t *bc_buf = NULL;
+    size_t bc_len = 0U;
+    uint8_t vp_stack[256];
+    uint8_t *vp_buf = NULL;
+    size_t vp_len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    AmLiveReloadReport rep;
+    am_memset(&rep, 0, sizeof(rep));
+    rc = copy_in_bytecode(env, app, ambc, &bc_buf, &bc_len);
+    if (rc == AM_OK && optViewportAmev != NULL) {
+        rc = copy_in_bytes_slice(env, optViewportAmev, 0, true, AM_EVENT_BUF_MAX_BYTES,
+                                 vp_stack, sizeof(vp_stack), &vp_buf, &vp_len);
+    }
+    if (rc == AM_OK) {
+        rc = am_app_hot_reload_live(app, bc_buf, bc_len, vp_buf, vp_len,
+                                    (uint32_t)flags, &patch, &measure, &rep);
+    }
+    free_copied_bytes(vp_buf, vp_stack);
+    free(bc_buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 4d. nativeApplyDeltaAmdp (dev only: apply AMDP v1 delta bytecode patch to base AMBC) */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp(JNIEnv *env, jclass cls,
+                                                         jbyteArray baseAmbc, jbyteArray amdp) {
+    (void)cls;
+    if (baseAmbc == NULL || amdp == NULL) return NULL;
+    jsize blen = (*env)->GetArrayLength(env, baseAmbc);
+    jsize dlen = (*env)->GetArrayLength(env, amdp);
+    if (blen <= 0 || dlen <= 0 || (uint64_t)blen > AM_BC_MAX_BYTES ||
+        (uint64_t)dlen > AM_BC_MAX_BYTES) return NULL;
+    size_t cap = (size_t)blen + (size_t)dlen * 2U + 4096U;
+    if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
+    uint8_t *b = (uint8_t *)malloc((size_t)blen);
+    uint8_t *d = (uint8_t *)malloc((size_t)dlen);
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (b == NULL || d == NULL || out == NULL) {
+        free(b); free(d); free(out);
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, baseAmbc, 0, blen, (jbyte *)b);
+    if ((*env)->ExceptionCheck(env)) {
+        free(b); free(d); free(out);
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, amdp, 0, dlen, (jbyte *)d);
+    if ((*env)->ExceptionCheck(env)) {
+        free(b); free(d); free(out);
+        return NULL;
+    }
+    size_t out_len = 0U;
+    int rc = am_bc_apply_delta(b, (size_t)blen, d, (size_t)dlen, out, cap, &out_len);
+    free(b); free(d);
+    jbyteArray ret = NULL;
+    if (rc == AM_OK && out_len <= cap && out_len <= (size_t)AM_BC_MAX_BYTES) {
+        ret = (*env)->NewByteArray(env, (jsize)out_len);
+        if (ret != NULL) {
+            (*env)->SetByteArrayRegion(env, ret, 0, (jsize)out_len, (const jbyte *)out);
+        }
+    }
+    free(out);
+    return ret;
+}
+
+/* 4e. nativeTapeStart (dev only): checkpoint committed State, start recording. */
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeTapeStart(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    AmJniSlot *s = &g_slots[idx];
+    s->tape_recording = false;
+    if (s->dev_tape == NULL) {
+        s->dev_tape = (AmJniDevTape *)malloc(sizeof(AmJniDevTape));
+        if (s->dev_tape == NULL) rc = AM_ERR_OOM;
+    }
+    if (rc == AM_OK) {
+        am_memset(s->dev_tape, 0, sizeof(*s->dev_tape));
+        am_dev_tape_init(&s->dev_tape->tape);
+        rc = am_dev_tape_checkpoint(&s->dev_tape->tape, app);
+        if (rc != AM_OK) am_dev_tape_init(&s->dev_tape->tape);
+        s->tape_recording = (rc == AM_OK);
+    }
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 4f. nativeTapeStop (dev only): stop recording, keep the tape for replay. */
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeTapeStop(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    AmJniSlot *s = &g_slots[idx];
+    s->tape_recording = false;
+    if (s->dev_tape != NULL) s->dev_tape->pending_len = 0U;
+    slot_release(idx);
+    return (jint)AM_OK;
+}
+
+/* 4g. nativeTapeCount (dev only): recorded turns, or a negative status. */
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeTapeCount(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    const AmJniDevTape *t = g_slots[idx].dev_tape;
+    jint n = t != NULL ? (jint)t->tape.turn_count : 0;
+    slot_release(idx);
+    return n;
+}
+
+/* 4h. nativeTapeReplayReload (dev only): replay checkpoint + recorded turns through
+ * the new AMBC's update() and stage the final patch like nativeHotReloadLive. */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeTapeReplayReload(JNIEnv *env, jclass cls,
+                                                           jlong handle, jbyteArray ambc, jint flags,
+                                                           jlongArray outMeta, jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+    AmJniDevTape *t = g_slots[idx].dev_tape;
+    uint8_t *bc_buf = NULL;
+    size_t bc_len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    AmTapeReplayReport rep;
+    am_memset(&patch, 0, sizeof(patch));
+    am_memset(&measure, 0, sizeof(measure));
+    rc = (t != NULL && t->tape.has_ckpt) ? copy_in_bytecode(env, app, ambc, &bc_buf, &bc_len)
+                                          : AM_ERR_INVALID;
+    if (rc == AM_OK) {
+        t->pending_len = 0U;
+        rc = am_dev_tape_replay_reload(app, &t->tape, bc_buf, bc_len, (uint32_t)flags,
+                                       &patch, &measure, &rep);
+    }
+    free(bc_buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
 #endif /* !ALIEN_TOUCH_RELEASE && AM_JNI_ALLOW_BYTECODE_LOAD */
 
 /* 5. nativeStep */
@@ -993,6 +1257,9 @@ Java_com_alien_touch_AlienJniBridge_nativeStep(JNIEnv *env, jclass cls,
                              stack_buf, sizeof(stack_buf), &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_step(app, buf, len, &patch, &measure);
+#ifdef AM_JNI_HAS_DEV_TAPE
+        jni_tape_stage(idx, buf, len, rc, &patch, &measure);
+#endif
     }
     free_copied_bytes(buf, stack_buf);
 
@@ -1024,6 +1291,9 @@ Java_com_alien_touch_AlienJniBridge_nativeStepInto(JNIEnv *env, jclass cls,
                              stack_buf, sizeof(stack_buf), &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_step(app, buf, len, &patch, &measure);
+#ifdef AM_JNI_HAS_DEV_TAPE
+        jni_tape_stage(idx, buf, len, rc, &patch, &measure);
+#endif
     }
     free_copied_bytes(buf, stack_buf);
 
@@ -1131,6 +1401,9 @@ Java_com_alien_touch_AlienJniBridge_nativeCommit(JNIEnv *env, jclass cls,
         return (jint)rc;
     }
     rc = am_app_commit(app, (uint64_t)token);
+#ifdef AM_JNI_HAS_DEV_TAPE
+    if (rc == AM_OK) jni_tape_commit(idx, (uint64_t)token);
+#endif
     slot_release(idx);
     return (jint)rc;
 }
@@ -1306,6 +1579,9 @@ Java_com_alien_touch_AlienJniBridge_nativeFinishApplyAndCommit(JNIEnv *env, jcla
     }
 
     rc = am_app_commit(app, (uint64_t)token);
+#ifdef AM_JNI_HAS_DEV_TAPE
+    if (rc == AM_OK) jni_tape_commit(idx, (uint64_t)token);
+#endif
     if (rc == AM_OK) {
         const uint8_t *ebuf = NULL;
         uint32_t elen = 0U;
@@ -1398,3 +1674,5 @@ Java_com_alien_touch_AlienJniBridge_nativeHasEmbeddedAot(JNIEnv *env, jclass cls
     return JNI_FALSE;
 #endif
 }
+
+#include "am_jni_v2_prim.h"

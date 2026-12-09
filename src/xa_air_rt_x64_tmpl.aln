@@ -184,13 +184,23 @@
 (def xa-air-m4b-tmpl-link-at (s i n)
   (if (and (fx< i n) (fx= (char-code-at s i) 61)) i -1))
 
-;; Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
-;; and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
-;; contributes no records.
-(def xa-air-m4b-tmpl-shard (lut text shard o1 o2)
+;; Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+;; emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+(def xa-air-m4b-tmpl-read-fpre (text i n p)
+  (if (or (fx>= i n) (not (string-eq-at text i "(fpre ")))
+    (cons i p)
+    (let* ((start (fx+ i 6)) (e (string-find text " " start)) (eol (string-find text "\n" start))
+           (name (if (fx> e start) (sub text start e) "")))
+      (if (or (equal name "") (not (fx= eol (fx+ e 10)))
+              (not (string-eq-at text e " avx2-fma)")) (xa-sb-get-val name p))
+        (xa-air-m4b-tmpl-corrupt)
+        (xa-air-m4b-tmpl-read-fpre text (fx+ eol 1) n (xa-sb-put name t p))))))
+
+;; Parse the shard sub-index and extend the shared record and feature-precondition name maps.
+(def xa-air-m4b-tmpl-shard (lut text shard o1 o2 fpre)
   (let ((n (len text)))
     (if (fx= n 0)
-      (list (vec text (vec) (vec) -1) o1 o2)
+      (list (vec text (vec) (vec) -1) o1 o2 fpre)
       (let* ((e1 (string-find text "\n" 0))
              (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
         (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
@@ -198,23 +208,42 @@
           (let* ((lk (xa-air-m4b-tmpl-link-at text (fx+ e2 1) n))
                  (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ (string-find text "\n" lk) 1)))
                  (dict (xa-air-list-to-vec (xa-air-m4b-tmpl-words text 0 e1 nil)))
-                 (recs (xa-air-m4b-tmpl-records lut text r0 n dict shard o1 o2)))
-            (list (vec text dict (xa-air-m4b-tmpl-pieces lut text (fx+ e1 1) e2 nil) lk) (car recs) (cdr recs))))))))
+                 (features (xa-air-m4b-tmpl-read-fpre text r0 n fpre))
+                 (recs (xa-air-m4b-tmpl-records lut text (car features) n dict shard o1 o2)))
+            (list (vec text dict (xa-air-m4b-tmpl-pieces lut text (fx+ e1 1) e2 nil) lk)
+                  (car recs) (cdr recs) (cdr features))))))))
 
 ;; Parse the shard tables in order, numbering them exactly as the record starts encode them.
-(def xa-air-m4b-tmpl-index-loop (lut texts shard subs o1 o2)
+(def xa-air-m4b-tmpl-index-loop (lut texts shard subs o1 o2 fpre)
   (cond
-    ((null texts) (vec (xa-air-list-to-vec (reverse subs)) nil nil o1 lut o2))
+    ((null texts) (vec (xa-air-list-to-vec (reverse subs)) nil nil o1 lut o2 fpre))
     ((fx>= shard (xa-air-m4b-tmpl-max-shards)) (xa-air-m4b-tmpl-corrupt))
     (t
-     (let ((r (xa-air-m4b-tmpl-shard lut (car texts) shard o1 o2)))
-       (xa-air-m4b-tmpl-index-loop lut (cdr texts) (fx+ shard 1) (cons (car r) subs) (nth 1 r) (nth 2 r))))))
+     (let ((r (xa-air-m4b-tmpl-shard lut (car texts) shard o1 o2 fpre)))
+       (xa-air-m4b-tmpl-index-loop lut (cdr texts) (fx+ shard 1) (cons (car r) subs) (nth 1 r) (nth 2 r) (nth 3 r))))))
 
 ;; Parse every shard's dictionary, pool and record starts once per air-m4b compile; the runtime workers share the
-;; result. Returns #(subs nil nil records lut o2-records); all-empty shards have no records, so every routine
-;; compiles live.
+;; result. Empty shards have no records, so their routines compile live.
 (def xa-air-m4b-tmpl-index (texts)
-  (xa-air-m4b-tmpl-index-loop (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map)))
+  (xa-air-m4b-tmpl-index-loop (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map) (map)))
+
+;; Expose shard feature metadata for whole-runtime equality checks.
+(def xa-air-m4b-tmpl-fpre-table (index) (at index 6))
+
+;; Read only the generated feature metadata without decoding machine records or allocating the large label dictionaries.
+(def xa-air-m4b-tmpl-fpre-only (texts p)
+  (if (null texts) p
+    (let* ((s (car texts)) (n (len s))
+           (e1 (if (fx> n 0) (string-find s "\n" 0) -1))
+           (e2 (if (fx>= e1 0) (string-find s "\n" (fx+ e1 1)) -1))
+           (lk (if (fx>= e2 0) (xa-air-m4b-tmpl-link-at s (fx+ e2 1) n) -1))
+           (r0 (if (fx>= lk 0) (fx+ (string-find s "\n" lk) 1) (fx+ e2 1)))
+           (next (if (fx>= e2 0) (cdr (xa-air-m4b-tmpl-read-fpre s r0 n p)) p)))
+      (xa-air-m4b-tmpl-fpre-only (cdr texts) next))))
+
+;; True when the shard records a computed AVX2/FMA precondition for this routine.
+(def xa-air-m4b-tmpl-fpre-p (index name)
+  (xa-sb-has-p name (xa-air-m4b-tmpl-fpre-table index)))
 
 ;; Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
 ;; compiles at -O2 and the routine has one, else its plain record; nil when the routine has no template.
@@ -404,18 +433,21 @@
   (or (null alts)
       (and (xa-sb-has-p (cdar alts) recs) (xa-air-m4b-tmpl-have-jit-alts-p (cdr alts) recs))))
 
-;; Return (routine-names aliases records), optionally binding the compact static alternatives.
-(def xa-air-m4b-tmpl-standalone-link-info (index compact-p)
+;; Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+(def xa-air-m4b-tmpl-standalone-link-info-alts (index alts)
   (let* ((li (xa-air-m4b-tmpl-link-info index 0 nil (map)))
-         (recs (at index 3))
-         (alts (xa-air-rt-standalone-jit-alts)))
+         (recs (at index 3)))
     (cond
       ((null li) nil)
-      ((not compact-p) (list (car li) (cdr li) recs))
+      ((null alts) (list (car li) (cdr li) recs))
       ((xa-air-m4b-tmpl-have-jit-alts-p alts recs)
        (let ((link (xa-air-rt-standalone-jit-aliases alts recs (cdr li))))
          (list (car li) (cdr link) (car link))))
       (t nil))))
+
+;; Return (routine-names aliases records), optionally binding the compact static alternatives.
+(def xa-air-m4b-tmpl-standalone-link-info (index compact-p)
+  (xa-air-m4b-tmpl-standalone-link-info-alts index (if compact-p (xa-air-rt-standalone-jit-alts) nil)))
 
 ;; Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
 (def xa-air-m4b-standalone-jit-stubs (alts rt-names acc)

@@ -1,0 +1,67 @@
+;;; tests/audio_rt/ir_test.aln -- audio_rt.ir tests (pure: passes --caps none --strict-types)
+;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/ir_test.aln --run main -O2 --caps none --strict-types
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import audio_rt.ir :as ir)
+
+;; Group 1: value types: lanes, classes, lane types, names, and stored lane sizes.
+(def- t-types () -> bool
+  (and (fx= (ir/ty-lanes (ir/TF32)) 1) (fx= (ir/ty-lanes (ir/TF32x4)) 4) (fx= (ir/ty-lanes (ir/TF64x2)) 2)
+       (fx= (ir/ty-lanes (ir/TI16x8)) 8) (fx= (ir/ty-lanes (ir/TMask4)) 4)
+       (ir/ty-float-p (ir/TF64x2)) (not (ir/ty-float-p (ir/TI32))) (ir/ty-int-p (ir/TI16x8))
+       (not (ir/ty-int-p (ir/TMask))) (ir/ty-mask-p (ir/TMask8)) (ir/ty-vector-p (ir/TI32x4))
+       (not (ir/ty-vector-p (ir/TF64)))
+       (equal (ir/ty-scalar (ir/TF32x4)) (ir/TF32)) (equal (ir/ty-scalar (ir/TI16x8)) (ir/TI32))
+       (equal (ir/ty-scalar (ir/TF64)) (ir/TF64))
+       (equal (ir/ty-name (ir/TF64x2)) "f64x2") (equal (ir/ty-name (ir/TMask2)) "mask2")
+       (fx= (ir/ty-elem-bytes (ir/TF32x4)) 4) (fx= (ir/ty-elem-bytes (ir/TI16x8)) 2)
+       (fx= (ir/ty-elem-bytes (ir/TF64)) 8) (fx= (ir/ty-elem-bytes (ir/TMask)) 0)))
+
+;; Group 2: element types and the element a value type uses.
+(def- t-elems () -> bool
+  (and (fx= (ir/elem-bytes (ir/EI16)) 2) (fx= (ir/elem-bytes (ir/EF64)) 8) (equal (ir/elem-name (ir/EI64)) "i64")
+       (equal (ir/elem-of-ty (ir/TF32x4)) (ir/EF32)) (equal (ir/elem-of-ty (ir/TI16x8)) (ir/EI16))
+       (equal (ir/elem-of-ty (ir/TI64)) (ir/EI64)) (null (ir/elem-of-ty (ir/TMask4)))))
+
+;; Group 3: region kinds and region sizes.
+(def- t-regions () -> bool
+  (and (equal (ir/rkind-name (ir/KEventStage)) "event_stage") (equal (ir/rkind-name (ir/KBankStage)) "bank_stage")
+       (ir/rkind-const-p (ir/KConst)) (not (ir/rkind-const-p (ir/KTable)))
+       (ir/rkind-node-owned-p (ir/KScratch)) (not (ir/rkind-node-owned-p (ir/KParam)))
+       (fx= (ir/region-bytes (ir/make-region "a" (ir/EF64) 3 8 (ir/KState) "n")) 24)
+       (fx= (ir/region-bytes (ir/make-region "b" (ir/EI16) 5 16 (ir/KTable) "")) 10)))
+
+;; Group 4: index-expression variables in first-use order, without repeats.
+(def- t-vars () -> bool
+  (and (equal (ir/iexpr-vars (ir/IAdd (ir/IMulc 2 (ir/IVar "i")) (ir/IMask 3 (ir/IAdd (ir/IVar "p") (ir/IVar "i")))))
+              (list "i" "p"))
+       (null (ir/iexpr-vars (ir/IConst 4)))
+       (equal (ir/iexpr-vars (ir/IClamp 0 3 (ir/IVar "q"))) (list "q"))))
+
+;; Group 5: step kinds and kernel region queries.
+(def- t-kernel () -> bool
+  (let ((k (ir/make-kernel "k" 128 1 2 (list 44100 48000) 6 16 4 t 1000000
+                           (list (ir/make-region "s" (ir/EF32) 2 4 (ir/KState) "n")
+                                 (ir/make-region "w" (ir/EF32) 4 4 (ir/KConst) "")
+                                 (ir/make-region "p" (ir/EF32) 1 4 (ir/KParam) ""))
+                           (list (ir/make-step "n" (ir/SKBlock 480) 1 0 nil)))))
+    (and (equal (ir/stepkind-name (ir/SKBlock 480)) "block 480")
+      (equal (ir/stepkind-name (ir/SKEvent)) "event")
+      (if-some (r (ir/kernel-find-region k "w"))
+        (equal (ir/region-name r) "w")
+        nil)
+      (null (ir/kernel-find-region k "x"))
+      (equal (len (ir/kernel-slab-regions k)) 2)
+      (equal (ir/region-name (car (ir/kernel-const-regions k))) "w")
+      (fx= (ir/kernel-chans-out k) 2)
+      (fx= (ir/kernel-group-g k) 4))))
+
+;; Return the 1-based index of the first false result, or 0 when all are true.
+(def- first-fail ((rs (list bool)) (i i64)) -> i64
+  (cond ((null rs) 0)
+        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
+        (t i)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (first-fail (list (t-types) (t-elems) (t-regions) (t-vars) (t-kernel)) 1))

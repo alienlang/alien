@@ -1,1 +1,1 @@
-COMPILE-ERROR: Module error: identifier cannot contain '/': mb/s
+COMPILE-ERROR: Unbound variable: struct

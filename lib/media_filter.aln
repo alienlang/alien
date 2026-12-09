@@ -1,0 +1,502 @@
+;;; lib/media_filter.aln -- Exact integer camera filters (brightness, contrast, saturation,
+;;; 3x4 color matrix, quadrant-symmetric vignette, overflow-free mul32 film grain) (Wave 5).
+
+(module media_filter
+  (export FilterStage FilterBrightness FilterContrast FilterSaturation
+          FilterColorMatrix FilterVignette FilterGrain color-matrix-stage
+          FilterPreflight filterpreflight-p
+          filterpreflight-n-stages filterpreflight-n-vig filterpreflight-w-px
+          filterpreflight-b-vig-tabs filterpreflight-rem-work
+          FilterPlan filterplan-p
+          mul32 filter-preflight filter-build-plan filter-plan-from-preflight filter-apply-band! filter-frame)
+
+  (import result :as res)
+  (import media_geom :as mg)
+  (import media_frame :as mf)
+  (import media_row :as mr)
+
+  ;; Six exact integer camera filter stages (Addendum Section 1.1).
+  (data FilterStage
+    (FilterBrightness (delta i64))
+    (FilterContrast (gain-q8 i64))
+    (FilterSaturation (sat-q8 i64))
+    (FilterColorMatrix (mat i64-vec))
+    (FilterVignette (strength-q8 i64) (inner-q8 i64) (outer-q8 i64))
+    (FilterGrain (amount i64) (seed i64)))
+
+  ;; Convenience constructor building a 12-entry 3x4 color matrix stage.
+  (def color-matrix-stage ((m00 i64) (m01 i64) (m02 i64) (b0 i64)
+                           (m10 i64) (m11 i64) (m12 i64) (b1 i64)
+                           (m20 i64) (m21 i64) (m22 i64) (b2 i64)) -> FilterStage
+    (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 m00))
+           ((v1 !i64-vec) (i64-vec-set v0 1 m01))
+           ((v2 !i64-vec) (i64-vec-set v1 2 m02))
+           ((v3 !i64-vec) (i64-vec-set v2 3 b0))
+           ((v4 !i64-vec) (i64-vec-set v3 4 m10))
+           ((v5 !i64-vec) (i64-vec-set v4 5 m11))
+           ((v6 !i64-vec) (i64-vec-set v5 6 m12))
+           ((v7 !i64-vec) (i64-vec-set v6 7 b1))
+           ((v8 !i64-vec) (i64-vec-set v7 8 m20))
+           ((v9 !i64-vec) (i64-vec-set v8 9 m21))
+           ((v10 !i64-vec) (i64-vec-set v9 10 m22))
+           (v11 (i64-vec-set v10 11 b2)))
+      (FilterColorMatrix v11)))
+
+  ;; Preflight summary for a validated stage list (carries validated stages to avoid re-validation).
+  (struct FilterPreflight
+    (stages (list FilterStage))
+    (n-stages i64)
+    (n-vig i64)
+    (w-px i64)
+    (b-vig-tabs i64)
+    (rem-work i64))
+
+  ;; Prebuilt filter plan holding validated stages and shared read-only vignette gain tables.
+  (struct FilterPlan
+    (stages (list FilterStage))
+    (vig-tabs (list i32-vec)))
+
+  ;; Inline arithmetic floor division by 256 after adding 128 (Q8 half-towards-+inf rounding).
+  (defmacro rshift-q8 (x)
+    `(fxshr (fx+ ,x 128) 8))
+
+  ;; Inline byte clamp to [0, 255] matching proved media_geom/clamp-u8 exactly.
+  (defmacro clamp-u8-inl (v)
+    `(let ((v# ,v)) (if (fx< v# 0) 0 (if (fx> v# 255) 255 v#))))
+
+  ;; Inline unsigned 32-bit wraparound product split into 16-bit halves (overflow-free in 61-bit fixnums).
+  (defmacro mul32-inl (a b)
+    `(let ((a# ,a) (b# ,b))
+       (let* ((alo# (fxand a# 65535))
+              (ahi# (fxand (fxshr a# 16) 65535))
+              (b32# (fxand b# 4294967295))
+              (blo# (fxand b# 65535)))
+         (fxand (fx+ (fx* alo# b32#) (fxshl (fx* ahi# blo#) 16)) 4294967295))))
+
+  ;; Exact unsigned 32-bit wraparound product split into 16-bit halves (overflow-free in 61-bit fixnums).
+  (def mul32 ((a i64) (b i64)) -> i64
+    (mul32-inl a b))
+
+  ;; Validates a 12-entry 3x4 color matrix: m_ij in [-1024, 1024], b_i in [-65536, 65536].
+  (def- valid-matrix? ((m i64-vec) (i i64)) -> bool
+    (if (fx>= i 12)
+      t
+      (let ((v (i64-vec-ref m i))
+            (is-bias (or (fx= i 3) (fx= i 7) (fx= i 11))))
+        (if (if is-bias (or (fx< v -65536) (fx> v 65536)) (or (fx< v -1024) (fx> v 1024)))
+          nil
+          (valid-matrix? m (fx+ i 1))))))
+
+  ;; Preflight walk over FilterStage list debiting 16 work units per stage from rem-work.
+  (def- preflight-go ((all (list FilterStage)) (xs (list FilterStage)) (ns i64) (nv i64) (wpx i64) (rem i64)) -> (res/Result FilterPreflight str)
+    (cond
+      ((null xs)
+       (res/Ok (make-FilterPreflight all ns nv wpx (mf/sat-bytes-mul nv (mf/cap-align 1028)) rem)))
+      ((fx< rem 16) (res/Err "media: work limit exceeded during admission"))
+      (t
+       (let ((st (car xs))
+             (rem1 (fx- rem 16)))
+         (match st
+           ((FilterBrightness d)
+            (if (or (fx< d -255) (fx> d 255))
+              (res/Err "media: brightness delta out of [-255, 255]")
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 3) rem1)))
+           ((FilterContrast g)
+            (if (or (fx< g 0) (fx> g 1024))
+              (res/Err "media: contrast gain_q8 out of [0, 1024]")
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 6) rem1)))
+           ((FilterSaturation s)
+            (if (or (fx< s 0) (fx> s 1024))
+              (res/Err "media: saturation sat_q8 out of [0, 1024]")
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 10) rem1)))
+           ((FilterColorMatrix m)
+            (if (or (not (fx= (i64-vec-len m) 12)) (not (valid-matrix? m 0)))
+              (res/Err "media: invalid 3x4 color matrix parameter")
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 18) rem1)))
+           ((FilterVignette str-q8 inn out)
+            (if (or (fx< str-q8 0) (fx> str-q8 256)
+                    (fx< inn 0) (fx> inn 255)
+                    (fx<= out inn) (fx> out 256))
+              (res/Err "media: invalid vignette parameter range")
+              (preflight-go all (cdr xs) (fx+ ns 1) (fx+ nv 1) (fx+ wpx 8) rem1)))
+           ((FilterGrain amt seed)
+            (if (or (fx< amt 0) (fx> amt 64) (fx< seed 0) (fx> seed 2147483647))
+              (res/Err "media: invalid film grain parameter range")
+              (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ wpx 12) rem1))))))))
+
+  ;; Validates stage parameters while debiting 16 work units per stage from rem-work.
+  (def filter-preflight ((stages (list FilterStage)) (rem-work i64)) -> (res/Result FilterPreflight str)
+    (preflight-go stages stages 0 0 0 rem-work))
+
+  ;; Builds one 257-entry vignette gain table G[0..256] (entries in 0..256).
+  (def- build-vig-tab-go ((str-q8 i64) (inn i64) (out i64) (r2 i64) (tab !i32-vec)) -> i32-vec
+    (if (fx> r2 256)
+      tab
+      (let* ((span (fx- out inn))
+             (tv (cond
+                   ((fx<= r2 inn) 0)
+                   ((fx>= r2 out) 256)
+                   (t (fx/ (fx+ (fx* (fx- r2 inn) 256) (fxshr span 1)) span))))
+             (sv (rshift-q8 (fx* tv tv)))
+             (gv (fx- 256 (rshift-q8 (fx* str-q8 sv))))
+             ((t1 !i32-vec) (i32-vec-set tab r2 gv)))
+        (build-vig-tab-go str-q8 inn out (fx+ r2 1) t1))))
+
+  ;; Collects vignette gain tables in stage order.
+  (def- collect-vig-tabs ((xs (list FilterStage)) (acc (list i32-vec))) -> (list i32-vec)
+    (if (null xs)
+      (reverse acc)
+      (match (car xs)
+        ((FilterVignette str-q8 inn out)
+         (collect-vig-tabs (cdr xs) (cons (build-vig-tab-go str-q8 inn out 0 (i32-vec-make 257 0)) acc)))
+        (_ (collect-vig-tabs (cdr xs) acc)))))
+
+  ;; Builds a FilterPlan directly from an already-validated FilterPreflight (zero second validation pass).
+  (def filter-plan-from-preflight ((pf FilterPreflight)) -> FilterPlan
+    (let ((stages (filterpreflight-stages pf)))
+      (make-FilterPlan stages (collect-vig-tabs stages nil))))
+
+  ;; Validates stages and builds a FilterPlan with precomputed read-only vignette gain tables (never traps on bad params).
+  (def filter-build-plan ((stages (list FilterStage))) -> (res/Result FilterPlan str)
+    (match (filter-preflight stages (fx- (mf/media-work-sentinel) 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pf) (res/Ok (filter-plan-from-preflight pf)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; In-place stage kernels over packed rgb8 (ch=3) or straight rgba8 (ch=4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Brightness stage across one rgb8 row of w pixels.
+  (def- bright-row! ((buf !u8-vec) (pi i64) (pend i64) (delta i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((rg (u8-vec-u16-at buf pi))
+             (r (clamp-u8-inl (fx+ (fxand rg 255) delta)))
+             (g (clamp-u8-inl (fx+ (fxshr rg 8) delta)))
+             (b (clamp-u8-inl (fx+ (u8-vec-ref buf (fx+ pi 2)) delta)))
+             ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor r (fxshl g 8))))
+             ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) b)))
+        (bright-row! b1 (fx+ pi 3) pend delta))))
+
+  ;; Brightness stage across one straight rgba8 row via u8-vec-u32-at + u8-vec-set-u32 (alpha preserved).
+  (def- bright-row4! ((buf !u8-vec) (pi i64) (pend i64) (delta i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (r (clamp-u8-inl (fx+ (fxand px 255) delta)))
+             (g (clamp-u8-inl (fx+ (fxand (fxshr px 8) 255) delta)))
+             (b (clamp-u8-inl (fx+ (fxand (fxshr px 16) 255) delta)))
+             (out (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxand px 4278190080)))))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (bright-row4! b0 (fx+ pi 4) pend delta))))
+
+  ;; Contrast stage across one rgb8 row of w pixels.
+  (def- contrast-row! ((buf !u8-vec) (pi i64) (pend i64) (gain i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((rg (u8-vec-u16-at buf pi))
+             (r (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- (fxand rg 255) 128) gain)))))
+             (g (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- (fxshr rg 8) 128) gain)))))
+             (b (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- (u8-vec-ref buf (fx+ pi 2)) 128) gain)))))
+             ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor r (fxshl g 8))))
+             ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) b)))
+        (contrast-row! b1 (fx+ pi 3) pend gain))))
+
+  ;; Contrast stage across one straight rgba8 row via u8-vec-u32-at + u8-vec-set-u32 (alpha preserved).
+  (def- contrast-row4! ((buf !u8-vec) (pi i64) (pend i64) (gain i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (r (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- (fxand px 255) 128) gain)))))
+             (g (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- (fxand (fxshr px 8) 255) 128) gain)))))
+             (b (clamp-u8-inl (fx+ 128 (rshift-q8 (fx* (fx- (fxand (fxshr px 16) 255) 128) gain)))))
+             (out (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxand px 4278190080)))))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (contrast-row4! b0 (fx+ pi 4) pend gain))))
+
+  ;; Saturation stage across one rgb8 row using Q8 luma (77*R + 150*G + 29*B + 128) >> 8.
+  (def- sat-row! ((buf !u8-vec) (pi i64) (pend i64) (sat i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((rg (u8-vec-u16-at buf pi))
+             (r (fxand rg 255))
+             (g (fxshr rg 8))
+             (b (u8-vec-ref buf (fx+ pi 2)))
+             (y (rshift-q8 (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx* 29 b))))
+             (nr (clamp-u8-inl (fx+ y (rshift-q8 (fx* (fx- r y) sat)))))
+             (ng (clamp-u8-inl (fx+ y (rshift-q8 (fx* (fx- g y) sat)))))
+             (nb (clamp-u8-inl (fx+ y (rshift-q8 (fx* (fx- b y) sat)))))
+             ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))))
+             ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) nb)))
+        (sat-row! b1 (fx+ pi 3) pend sat))))
+
+  ;; Saturation stage across one straight rgba8 row via u8-vec-u32-at + u8-vec-set-u32 (alpha preserved).
+  (def- sat-row4! ((buf !u8-vec) (pi i64) (pend i64) (sat i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (r (fxand px 255))
+             (g (fxand (fxshr px 8) 255))
+             (b (fxand (fxshr px 16) 255))
+             (y (rshift-q8 (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx* 29 b))))
+             (nr (clamp-u8-inl (fx+ y (rshift-q8 (fx* (fx- r y) sat)))))
+             (ng (clamp-u8-inl (fx+ y (rshift-q8 (fx* (fx- g y) sat)))))
+             (nb (clamp-u8-inl (fx+ y (rshift-q8 (fx* (fx- b y) sat)))))
+             (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (sat-row4! b0 (fx+ pi 4) pend sat))))
+
+  ;; 3x4 Color matrix stage across one rgb8 row with hoisted coefficients.
+  (def- mat-row-go! ((buf !u8-vec) (pi i64) (pend i64)
+                     (m0 i64) (m1 i64) (m2 i64) (m3 i64)
+                     (m4 i64) (m5 i64) (m6 i64) (m7 i64)
+                     (m8 i64) (m9 i64) (m10 i64) (m11 i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((rg (u8-vec-u16-at buf pi))
+             (r (fxand rg 255))
+             (g (fxshr rg 8))
+             (b (u8-vec-ref buf (fx+ pi 2)))
+             (nr (clamp-u8-inl (rshift-q8 (fx+ (fx+ (fx* m0 r) (fx* m1 g)) (fx+ (fx* m2 b) m3)))))
+             (ng (clamp-u8-inl (rshift-q8 (fx+ (fx+ (fx* m4 r) (fx* m5 g)) (fx+ (fx* m6 b) m7)))))
+             (nb (clamp-u8-inl (rshift-q8 (fx+ (fx+ (fx* m8 r) (fx* m9 g)) (fx+ (fx* m10 b) m11)))))
+             ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))))
+             ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) nb)))
+        (mat-row-go! b1 (fx+ pi 3) pend m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11))))
+
+  ;; 3x4 Color matrix stage across one straight rgba8 row with hoisted coefficients + u8-vec-u32-at/set-u32.
+  (def- mat-row4-go! ((buf !u8-vec) (pi i64) (pend i64)
+                      (m0 i64) (m1 i64) (m2 i64) (m3 i64)
+                      (m4 i64) (m5 i64) (m6 i64) (m7 i64)
+                      (m8 i64) (m9 i64) (m10 i64) (m11 i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (r (fxand px 255))
+             (g (fxand (fxshr px 8) 255))
+             (b (fxand (fxshr px 16) 255))
+             (nr (clamp-u8-inl (rshift-q8 (fx+ (fx+ (fx* m0 r) (fx* m1 g)) (fx+ (fx* m2 b) m3)))))
+             (ng (clamp-u8-inl (rshift-q8 (fx+ (fx+ (fx* m4 r) (fx* m5 g)) (fx+ (fx* m6 b) m7)))))
+             (nb (clamp-u8-inl (rshift-q8 (fx+ (fx+ (fx* m8 r) (fx* m9 g)) (fx+ (fx* m10 b) m11)))))
+             (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (mat-row4-go! b0 (fx+ pi 4) pend m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11))))
+
+  ;; Hoists 12 matrix entries out of the inner pixel loop and dispatches rgb8 vs rgba8.
+  (def- mat-row! ((buf !u8-vec) (roff i64) (m i64-vec) (w i64) (ch i64)) -> !u8-vec
+    (let ((m0 (i64-vec-ref m 0)) (m1 (i64-vec-ref m 1)) (m2 (i64-vec-ref m 2)) (m3 (i64-vec-ref m 3))
+          (m4 (i64-vec-ref m 4)) (m5 (i64-vec-ref m 5)) (m6 (i64-vec-ref m 6)) (m7 (i64-vec-ref m 7))
+          (m8 (i64-vec-ref m 8)) (m9 (i64-vec-ref m 9)) (m10 (i64-vec-ref m 10)) (m11 (i64-vec-ref m 11))
+          (pend (fx+ roff (fx* w ch))))
+      (if (fx= ch 4)
+        (mat-row4-go! buf roff pend m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11)
+        (mat-row-go! buf roff pend m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11))))
+
+  ;; Vignette stage across one rgb8 row at global y (incremental dx2 += 2).
+  (def- vig-row! ((buf !u8-vec) (pi i64) (pend i64) (gtab i32-vec) (dy2-sq i64) (max-r2 i64) (half-r2 i64)
+                  (dx2 i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((r2-raw (fx/ (fx+ (fxshl (fx+ (fx* dx2 dx2) dy2-sq) 8) half-r2) max-r2))
+             (r2 (if (fx> r2-raw 256) 256 r2-raw))
+             (gv (i32-vec-ref gtab r2))
+             (rg (u8-vec-u16-at buf pi))
+             (nr (rshift-q8 (fx* (fxand rg 255) gv)))
+             (ng (rshift-q8 (fx* (fxshr rg 8) gv)))
+             (nb (rshift-q8 (fx* (u8-vec-ref buf (fx+ pi 2)) gv)))
+             ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))))
+             ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) nb)))
+        (vig-row! b1 (fx+ pi 3) pend gtab dy2-sq max-r2 half-r2 (fx+ dx2 2)))))
+
+  ;; Vignette stage across one straight rgba8 row via u8-vec-u32-at + u8-vec-set-u32 (alpha preserved).
+  (def- vig-row4! ((buf !u8-vec) (pi i64) (pend i64) (gtab i32-vec) (dy2-sq i64) (max-r2 i64) (half-r2 i64)
+                   (dx2 i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((r2-raw (fx/ (fx+ (fxshl (fx+ (fx* dx2 dx2) dy2-sq) 8) half-r2) max-r2))
+             (r2 (if (fx> r2-raw 256) 256 r2-raw))
+             (gv (i32-vec-ref gtab r2))
+             (px (u8-vec-u32-at buf pi))
+             (nr (rshift-q8 (fx* (fxand px 255) gv)))
+             (ng (rshift-q8 (fx* (fxand (fxshr px 8) 255) gv)))
+             (nb (rshift-q8 (fx* (fxand (fxshr px 16) 255) gv)))
+             (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (vig-row4! b0 (fx+ pi 4) pend gtab dy2-sq max-r2 half-r2 (fx+ dx2 2)))))
+
+  ;; Film grain stage across one rgb8 row at global y using inline overflow-free mul32-inl hash.
+  (def- grain-row! ((buf !u8-vec) (pi i64) (amt i64) (ys-hash i64) (x i64) (w i64)) -> !u8-vec
+    (if (fx>= x w)
+      buf
+      (let* ((h0 (fxand (fx+ (mul32-inl x 374761393) ys-hash) 4294967295))
+             (h1 (mul32-inl (fxxor h0 (fxshr h0 13)) 1274126177))
+             (h2 (fxand (fxxor h1 (fxshr h1 16)) 4294967295))
+             (noise (rshift-q8 (fx* (fx- (fxand h2 255) (fxand (fxshr h2 8) 255)) amt)))
+             (rg (u8-vec-u16-at buf pi))
+             (nr (clamp-u8-inl (fx+ (fxand rg 255) noise)))
+             (ng (clamp-u8-inl (fx+ (fxshr rg 8) noise)))
+             (nb (clamp-u8-inl (fx+ (u8-vec-ref buf (fx+ pi 2)) noise)))
+             ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))))
+             ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) nb)))
+        (grain-row! b1 (fx+ pi 3) amt ys-hash (fx+ x 1) w))))
+
+  ;; Film grain stage across one straight rgba8 row via u8-vec-u32-at + u8-vec-set-u32 (alpha preserved).
+  (def- grain-row4! ((buf !u8-vec) (pi i64) (amt i64) (ys-hash i64) (x i64) (w i64)) -> !u8-vec
+    (if (fx>= x w)
+      buf
+      (let* ((h0 (fxand (fx+ (mul32-inl x 374761393) ys-hash) 4294967295))
+             (h1 (mul32-inl (fxxor h0 (fxshr h0 13)) 1274126177))
+             (h2 (fxand (fxxor h1 (fxshr h1 16)) 4294967295))
+             (noise (rshift-q8 (fx* (fx- (fxand h2 255) (fxand (fxshr h2 8) 255)) amt)))
+             (px (u8-vec-u32-at buf pi))
+             (nr (clamp-u8-inl (fx+ (fxand px 255) noise)))
+             (ng (clamp-u8-inl (fx+ (fxand (fxshr px 8) 255) noise)))
+             (nb (clamp-u8-inl (fx+ (fxand (fxshr px 16) 255) noise)))
+             (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px 4278190080)))))
+             ((b0 !u8-vec) (u8-vec-set-u32 buf pi out)))
+        (grain-row4! b0 (fx+ pi 4) amt ys-hash (fx+ x 1) w))))
+
+  ;; Applies one FilterStage across rows r = 0..rows-1 (global y = y0 + r).
+  (def- apply-stage-rows! ((st FilterStage) (vtabs (list i32-vec))
+                           (buf !u8-vec) (off i64) (stride i64)
+                           (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+    (if (fx>= r rows)
+      buf
+      (let* ((roff (mg/plane-row-offset off stride r))
+             (pend (fx+ roff (fx* w ch)))
+             (gy (fx+ y0 r))
+             ((b1 !u8-vec)
+              (match st
+                ((FilterBrightness d) (if (fx= ch 4) (bright-row4! buf roff pend d) (bright-row! buf roff pend d)))
+                ((FilterContrast g) (if (fx= ch 4) (contrast-row4! buf roff pend g) (contrast-row! buf roff pend g)))
+                ((FilterSaturation s) (if (fx= ch 4) (sat-row4! buf roff pend s) (sat-row! buf roff pend s)))
+                ((FilterColorMatrix m) (mat-row! buf roff m w ch))
+                ((FilterVignette _ _ _)
+                 (let* ((dy2 (fx- (fx+ (fxshl gy 1) 1) full-h))
+                        (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+                        (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
+                        (dx0 (fx- 1 w)))
+                   (if (fx= ch 4)
+                     (vig-row4! buf roff pend (car vtabs) (fx* dy2 dy2) max-r2 (fxshr max-r2 1) dx0)
+                     (vig-row! buf roff pend (car vtabs) (fx* dy2 dy2) max-r2 (fxshr max-r2 1) dx0))))
+                ((FilterGrain amt seed)
+                 (let ((ysh (fxand (fx+ (mul32 gy 668265263) (mul32 seed 2654435761)) 4294967295)))
+                   (if (fx= ch 4)
+                     (grain-row4! buf roff amt ysh 0 w)
+                     (grain-row! buf roff amt ysh 0 w)))))))
+        (apply-stage-rows! st vtabs b1 off stride w full-h y0 (fx+ r 1) rows ch))))
+
+  ;; Walks stages in order, mutating band buffer in place.
+  (def- apply-stages-go! ((xs (list FilterStage)) (vtabs (list i32-vec))
+                          (buf !u8-vec) (off i64) (stride i64)
+                          (w i64) (full-h i64) (y0 i64) (rows i64) (ch i64)) -> !u8-vec
+    (if (null xs)
+      buf
+      (let* ((st (car xs))
+             ((b1 !u8-vec) (apply-stage-rows! st vtabs buf off stride w full-h y0 0 rows ch))
+             (nv (match st ((FilterVignette _ _ _) (cdr vtabs)) (_ vtabs))))
+        (apply-stages-go! (cdr xs) nv b1 off stride w full-h y0 rows ch))))
+
+  ;; Fused brightness read-from-src into packed rgb8 dst for stage 0.
+  (def- bright-src-row! ((src u8-vec) (si i64) (dst !u8-vec) (di i64) (dend i64) (delta i64)) -> !u8-vec
+    (if (fx>= di dend)
+      dst
+      (let* ((rg (u8-vec-u16-at src si))
+             (r (clamp-u8-inl (fx+ (fxand rg 255) delta)))
+             (g (clamp-u8-inl (fx+ (fxshr rg 8) delta)))
+             (b (clamp-u8-inl (fx+ (u8-vec-ref src (fx+ si 2)) delta)))
+             ((d0 !u8-vec) (u8-vec-set-u16 dst di (fxor r (fxshl g 8))))
+             ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 2) b)))
+        (bright-src-row! src (fx+ si 3) d1 (fx+ di 3) dend delta))))
+
+  ;; Fused brightness read-from-src into packed rgba8 dst via u8-vec-u32-at + u8-vec-set-u32.
+  (def- bright-src-row4! ((src u8-vec) (si i64) (dst !u8-vec) (di i64) (dend i64) (delta i64)) -> !u8-vec
+    (if (fx>= di dend)
+      dst
+      (let* ((px (u8-vec-u32-at src si))
+             (r (clamp-u8-inl (fx+ (fxand px 255) delta)))
+             (g (clamp-u8-inl (fx+ (fxand (fxshr px 8) 255) delta)))
+             (b (clamp-u8-inl (fx+ (fxand (fxshr px 16) 255) delta)))
+             (out (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxand px 4278190080)))))
+             ((d0 !u8-vec) (u8-vec-set-u32 dst di out)))
+        (bright-src-row4! src (fx+ si 4) d0 (fx+ di 4) dend delta))))
+
+  ;; Applies fused brightness across rows r = 0..h-1 directly from strided src into packed dst.
+  (def- bright-src-rows! ((src u8-vec) (soff i64) (sstride i64) (dst !u8-vec) (rb i64)
+                          (delta i64) (r i64) (w i64) (h i64) (ch i64)) -> !u8-vec
+    (if (fx>= r h)
+      dst
+      (let* ((sr (mg/plane-row-offset soff sstride r))
+             (dr (fx* r rb))
+             (dend (fx+ dr rb))
+             ((d1 !u8-vec)
+              (if (fx= ch 4)
+                (bright-src-row4! src sr dst dr dend delta)
+                (bright-src-row! src sr dst dr dend delta))))
+        (bright-src-rows! src soff sstride d1 rb delta (fx+ r 1) w h ch))))
+
+  ;; Applies all stages in plan in place across rows [y0, y0 + rows) of an rgb8 or rgba8 buffer (totality-guarded, wrap-safe).
+  (def filter-apply-band! ((plan FilterPlan) (buf !u8-vec) (off i64) (stride i64)
+                           (w i64) (full-h i64) (y0 i64) (rows i64) (ch i64)) -> !u8-vec
+    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
+            (fx< w 1) (fx> w 1048576) (fx< full-h 1) (fx> full-h 1048576)
+            (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
+            (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fx* w ch) 8589934592)))
+      buf
+      (apply-stages-go! (filterplan-stages plan) (filterplan-vig-tabs plan)
+                        buf off stride w full-h y0 rows ch)))
+
+  ;; Applies a list of FilterStages to a straight-alpha rgba8 or rgb8 Frame under limits (checks working-bytes before preflight alloc).
+  (def filter-frame ((src mf/Frame) (stages (list FilterStage))
+                     (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
+    (let ((fmt (mf/frame-format src)))
+      (if (and (not (eq fmt 'rgba8)) (not (eq fmt 'rgb8)))
+        (res/Err "media: filters require straight rgba8 or rgb8")
+        (let* ((w (mf/frame-width src))
+               (h (mf/frame-height src))
+               (ch (mf/format-packed-channels fmt))
+               (nbytes (mg/check-dims-bytes w h ch 8
+                         (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
+                         (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
+          (cond
+            ((fx< nbytes 0) (res/Err "media: filter output exceeds frame limits"))
+            ((fx> nbytes 268435456) (res/Err "media: filter output exceeds 256 MiB single-vector limit"))
+            ((fx> (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes))
+                  (mf/pipelinelimits-max-working-bytes plim))
+             (res/Err "media: filter working bytes exceed limit"))
+            (t
+             (match (filter-preflight stages (mf/pipelinelimits-max-work plim))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pf)
+                (let* ((ns (filterpreflight-n-stages pf))
+                       (nv (filterpreflight-n-vig pf))
+                       (wpx (filterpreflight-w-px pf))
+                       (eff-wpx (if (fx> wpx ch) wpx ch))
+                       (wb (mf/sat-bytes-add (filterpreflight-b-vig-tabs pf)
+                             (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes))))
+                       (wk (mf/sat-work-add 16
+                             (mf/sat-work-add (mf/sat-work-mul 16 ns)
+                               (mf/sat-work-add (mf/sat-work-mul 257 nv)
+                                 (mf/sat-work-mul eff-wpx (mf/sat-work-mul w h)))))))
+                  (cond
+                    ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
+                     (res/Err "media: filter working bytes exceed limit"))
+                    ((fx> wk (mf/pipelinelimits-max-work plim))
+                     (res/Err "media: filter work exceeds limit"))
+                    (t
+                     (let* ((plan (make-FilterPlan stages (collect-vig-tabs stages nil)))
+                            (p0 (mf/frame-plane src 0))
+                            (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
+                            (soff (mf/plane-offset p0))
+                            (sstride (mf/plane-row-stride p0))
+                            (rb (fx* w ch)))
+                       (if (and (not (null stages))
+                                (match (car stages) ((FilterBrightness _) t) (_ nil)))
+                         (let* ((d0 (match (car stages) ((FilterBrightness d) d) (_ 0)))
+                                ((b1 !u8-vec) (bright-src-rows! sbuf soff sstride (u8-vec-make nbytes 0) rb d0 0 w h ch))
+                                ((out !u8-vec) (apply-stages-go! (cdr stages) (filterplan-vig-tabs plan)
+                                                                 b1 0 rb w h 0 h ch)))
+                           (mf/frame-make-packed w h fmt out flim))
+                         (let* (((copied !u8-vec) (mr/copy-strided-rows! (u8-vec-make nbytes 0) 0 rb sbuf soff sstride rb 0 h))
+                                ((out !u8-vec) (filter-apply-band! plan copied 0 rb w h 0 h ch)))
+                           (mf/frame-make-packed w h fmt out flim))))))))))))))))

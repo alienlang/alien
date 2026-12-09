@@ -375,10 +375,14 @@ function xanStT15T9cGood(): unknown {
   ];
 }
 
-/** T9C abstract-body soundness negatives for multi-parameter and associated-type Wave-T15 generics. */
+/**
+ * T9C abstract-body soundness negatives for multi-parameter and associated-type Wave-T15 generics, plus native byte
+ * scans whose fixed i64 result is returned as the type variable (rejected by the audit, not by a later instance).
+ */
 // local
 function xanStT15T9cBad(): unknown {
   const cv = "(trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 i64) (def convert ((x i64)) -> i64 x))";
+  const sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\"))";
   const sq = "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 (Box-v b)))";
   const sq7 = "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 7))";
   return [
@@ -433,6 +437,14 @@ function xanStT15T9cBad(): unknown {
     cons(
       (sq7 + " (def (bad c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (if-match (record (:a x) &open) m x (seq-at xs 0))) (def main () -> i64 0)"),
       "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"
+    ),
+    cons(
+      (sh + " (def (bad (a Sh)) ((x a) (s str)) -> a (bytes-find-byte s 0 60)) (def f () -> i64 (bad 1 \"<\"))"),
+      "Trait error: return in constrained generic bad expected a, got i64"
+    ),
+    cons(
+      (sh + " (def (bad (a Sh)) ((x a) (s str)) -> a (bytes-find-html-special s 0)) (def f () -> i64 (bad 1 \"<\"))"),
+      "Trait error: return in constrained generic bad expected a, got i64"
     )
   ];
 }

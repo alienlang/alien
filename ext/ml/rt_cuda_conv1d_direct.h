@@ -19,7 +19,7 @@
  * a fixed order, so results are bitwise reproducible.
  *
  * RT_C1D_PTX is generated from c1d_kernels.cu below via
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_conv1d_direct
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_conv1d_direct
  * (nvcc 12.8 -ptx -arch=sm_80 -std=c++17 -O3; 0 spills and 0 stack on sm_80 & sm_90).
  * ------------------------------------------------------------------------- */
 

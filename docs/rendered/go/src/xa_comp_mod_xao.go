@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -85,6 +85,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -826,7 +827,21 @@ func xaPkBytesLoop(val any, cnt any, acc any) any {
 	}
 }
 
-// Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+// Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+// local
+func xaPvecChunkBytesLoop(pvec any, plen any, rvec any, rlen any, pi any, ri any, acc any) any {
+	if (pi >= plen) {
+		return acc
+	} else {
+		hasRel := ((ri < rlen) && (pi == alVecRef(rvec, ri)))
+		v := func() any { if alTruthy(hasRel) { return alVecRef(rvec, alWrap((ri + 1))) }; return alVecRef(pvec, pi) }()
+		nri := func() any { if alTruthy(hasRel) { return alWrap((ri + 2)) }; return ri }()
+		acc1 := func() any { if (v < 0) { return xaZeroBytesLoop((0 - v), acc) }; return xaPkBytesLoop(v, alShr(v, 56), acc) }()
+		return xaPvecChunkBytesLoop(pvec, plen, rvec, rlen, alWrap((pi + 1)), nri, acc1)
+	}
+}
+
+// Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 func xaChunksToBytesLoop(xs any, acc any) any {
 	if (xs == nil) {
 		if (acc == nil) {
@@ -838,6 +853,13 @@ func xaChunksToBytesLoop(xs any, acc any) any {
 		ch := alHead(xs)
 		if stringp(ch) {
 			return xaChunksToBytesLoop(alTail(xs), alCons(ch, acc))
+		} else if vecp(ch) {
+			pvec := alAt(ch, 0)
+			rvec := alAt(ch, 1)
+			return xaChunksToBytesLoop(
+				alTail(xs),
+				xaPvecChunkBytesLoop(pvec, alLen(pvec), rvec, alLen(rvec), 0, 0, acc),
+			)
 		} else if (ch < 0) {
 			return xaChunksToBytesLoop(alTail(xs), xaZeroBytesLoop((0 - ch), acc))
 		} else {
@@ -2888,7 +2910,7 @@ func xaXaoUnpackExtforms(extforms any) any {
 		_ok1 := xaXaoChkExtalist(alHead(extforms))
 		rawItems := alHead(alTail(extforms))
 		_ok2 := xaXaoChkIfitems(rawItems)
-		items := xaNteItems(rawItems)
+		items := xaXaoAbiEntryStaleRebuild(xaNteItems(rawItems))
 		_t18 := xaTrefChkItemsT18(items, nil, nil)
 		return alCons(alHead(extforms), items)
 	} else {
@@ -2990,7 +3012,8 @@ func xaXaoA64ExtSigsLoop(extlist any, localSet any, mvRetMap any, acc any) any {
 		raw := alTail(ent)
 		ar := func() any { if pairp(raw) { return alHead(raw) }; return raw }()
 		rest := func() any { if pairp(raw) { return alTail(raw) }; return 0 }()
-		cmask0 := func() any { if pairp(rest) { return alTail(rest) }; return 0 }()
+		crest := func() any { if pairp(rest) { return alTail(rest) }; return 0 }()
+		cmask0 := func() any { if pairp(crest) { return alHead(crest) }; return crest }()
 		cmask := func() any { if numberp(cmask0) { return cmask0 }; return 0 }()
 		nm := xaXaoExtName(sym)
 		if (!(xaSbGet(nm, localSet) == nil)) {
@@ -3072,9 +3095,10 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
 	mod0a := xaCmodNew()
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
-	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
+	mod0 := xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP())
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
+	_ffi := xaFfiValidateMod(mod1a)
 	genRefs := xaXaoGenStdRefs(xaCmodXcmfuns(mod1a))
 	mod1 := xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
@@ -3096,16 +3120,18 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	fnLblMap0 := xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt)
 	dataMap := xaBeA64BuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmod(nil, hmod)
+	verifyIr := xaCliVerifyIrP()
+	_verify := func() any { if alTruthy(verifyIr) { return xaAirM4bRequireVerified(xaAirVerifyModExtOpts(lmod, nil, extSigs)) }; return true }()
 	lfuncs := xaAirModFuncs(lmod)
 	fnLblMap := xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0)
 	lamDacc := xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(mod1ty), xaCmodXcmdata(mod1ty))
 	cmod0b := xaBeA64CmodSetData(mod1ty, lamDacc)
 	fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), nil, nil)
-	uRes := xaBeA64CompileModLoopOpts(alHead(fSp), fnLblMap, dataMap, cmod0b, nil, nil, nil)
+	uRes := xaBeA64CompileModLoopOpts(alHead(fSp), fnLblMap, dataMap, cmod0b, nil, verifyIr, nil)
 	uPl := func() any { if alTruthy(xaAirErrP(uRes)) { return func() any { panic(alTail(uRes)) }() }; return alTail(uRes) }()
 	uIrs := nth(0, uPl)
 	cmod0c1 := xaBeA64CmodResetCode(nth(1, uPl))
-	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModLoopOpts(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, nil, nil) }()
+	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModLoopOpts(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, verifyIr, nil) }()
 	tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 	tIrs := nth(0, tPl)
 	cmod0c := xaBeA64CmodResetCode(nth(1, tPl))
@@ -3144,11 +3170,12 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	ca := xaBeA64X86dataToA64Loop(reverse(c5), nil)
 	cres := func() any { if alTruthy(xao7P) { return xaBeA64EncDataXaoBin(ca) }; return xaBeA64EncDataXao(ca) }()
 	expnames := xaExportNamesFor(mod5)
-	if alTruthy(xao7P) {
-		return xaXao7Format(objid, initlbl, nil, tres, gres, mres, cres, expnames, mod5, true, userTextEnd)
-	} else {
-		return xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
-	}
+	return xaXaoAbiDescEmit(
+		mod5,
+		lmod,
+		xao7P,
+		func() any { if alTruthy(xao7P) { return xaXao7Format(objid, initlbl, nil, tres, gres, mres, cres, expnames, mod5, true, userTextEnd) }; return xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd) }(),
+	)
 }
 
 // Compile one AArch64 module into `XAO1` text format.
@@ -3164,11 +3191,12 @@ func xaCompileXao7A64Core(forms0 any, objid any, extalist any, forcehooks any, i
 }
 
 // Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+// !caps: (!io !try)
 func xaCompileRtXaoA64Fmt(xao7P any) any {
 	rtPr := xaAirRtFullModAndLblMap("aarch64")
 	rtMod := alHead(rtPr)
 	rtFnLblMap := alTail(rtPr)
-	cmod0 := xaCmodUpd(xaCmodNew(), _objpfx, "_rt_")
+	cmod0 := xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP())
 	rtRes := xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, nil, true, nil, nil)
 	rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
 	rtIrs := nth(0, rtPl)
@@ -3204,11 +3232,13 @@ func xaCompileRtXaoA64Fmt(xao7P any) any {
 }
 
 // Compile the AArch64 runtime into `XAO1` text format.
+// !caps: (!io !try)
 func xaCompileRtXaoA64() any {
 	return xaCompileRtXaoA64Fmt(nil)
 }
 
 // Compile the AArch64 runtime into `XAO7` binary format.
+// !caps: (!io !try)
 func xaCompileRtXao7A64() any {
 	return xaCompileRtXaoA64Fmt(true)
 }
@@ -3237,5 +3267,100 @@ func xaCompileXaoA64(forms any, objid any, extforms any) any {
 func xaCompileXao7A64(forms any, objid any, extforms any) any {
 	u := xaXaoUnpackExtforms(extforms)
 	return xaCompileXao7A64Core(forms, objid, alHead(u), nil, alTail(u))
+}
+
+// `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+// Stage-0, where sys-argv is unavailable).
+// !caps: (!io !try)
+func xaCliFpContract() any {
+	r := xaTry(
+		func() any {
+			return sysArgv()
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
+		return xaCliFpContractLoop(xaObjCliAfterDd(alTail(alAt(r, 1))), nil)
+	} else {
+		return nil
+	}
+}
+
+// Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+func xaCliFpContractLoop(av any, v any) any {
+	if (av == nil) {
+		return v
+	} else if alEqual(alHead(av), "--fp-contract=fast") {
+		return xaCliFpContractLoop(alTail(av), "fast")
+	} else if alEqual(alHead(av), "--fp-contract=off") {
+		return xaCliFpContractLoop(alTail(av), "off")
+	} else {
+		return xaCliFpContractLoop(alTail(av), v)
+	}
+}
+
+// Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+// and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+// build-mode suffix, which keys the XAO cache).
+func xaXaoFpContractKey(mode any) any {
+	if alEqual(mode, "fast") {
+		return "fp-contract=fast"
+	} else {
+		return ""
+	}
+}
+
+// Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
+// !caps: (!io !try)
+func xaXaoCmodFpContractMode(cmod any, mode any) any {
+	eff := func() any { if stringp(mode) { return mode }; return xaCliFpContract() }()
+	k := xaXaoFpContractKey(eff)
+	if alEqual(k, "") {
+		return cmod
+	} else {
+		return xaCmodSetCflags(cmod, xaXaoCflagsPut11(xaCmodCflags(cmod), 0, k, nil))
+	}
+}
+
+// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+// !caps: (!io !try)
+func xaXaoCmodFpContract(cmod any) any {
+	return xaXaoCmodFpContractMode(cmod, nil)
+}
+
+// Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+func xaXaoCflagsPut11(cf any, i any, k any, acc any) any {
+	if (i == 11) {
+		return reverse(alCons(k, acc))
+	} else {
+		return xaXaoCflagsPut11(
+			func() any { if pairp(cf) { return alTail(cf) }; return nil }(),
+			alWrap((i + 1)),
+			k,
+			alCons(func() any { if pairp(cf) { return alHead(cf) }; return nil }(), acc),
+		)
+	}
+}
+
+// Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).
+func xaCmodFpContractKey(cmod any) any {
+	k := xaNthSafe(11, xaCmodCflags(cmod))
+	if stringp(k) {
+		return k
+	} else {
+		return ""
+	}
+}
+
+// Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+// finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+func xaXaoAbiDescEmit(cmod any, lmod any, xao7P any, obj any) any {
+	return xaAirDualAbiDesc(cmod, lmod, xao7P, obj)
+}
+
+// Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+// XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+func xaXaoAbiEntryStaleRebuild(items any) any {
+	return xaXifAbiEntryStaleItems(items)
 }
 

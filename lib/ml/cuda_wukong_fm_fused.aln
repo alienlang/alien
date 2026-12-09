@@ -1,0 +1,1530 @@
+;;; lib/ml/cuda_wukong_fm_fused.aln -- Pure-Alien Fused Wukong-FM (FMB + LCB + LayerNorm Residual).
+;;;
+;;; 100% pure (--caps none, zero !dyn). Emits zero-spill, 0-stack sm_80/sm_90 PTX kernels (f32, bf16,
+;;; f16) and compiles replayable CUDA-Graph PLAN_CREATE plans for L >= 1 Wukong-FM layers
+;;; (X: [B, N, D], FMB low-rank K, N_fmb + N_lcb = N, SiLU or ReLU):
+;;;   * wukong-bcast-mat-ptx: broadcasts shared layer projection W [M, N] -> [B, M, N] for BMM.
+;;;   * wukong-fmb-ln-act-ptx: flattens interaction Z [B, N*K] -> FP32 LayerNorm(w, b, eps) ->
+;;;     SiLU/ReLU in one fused launch (FP32 approx rsqrt/ex2), saving mean/rstd [B] f32 for backward.
+;;;   * wukong-concat-res-ln-ptx: fuses [FMB_out || LCB_out] + X_res -> FP32 LayerNorm(w, b, eps) ->
+;;;     X_next in one fused kernel launch (3-pass row stats with FP32 rsqrt.approx, 128-bit vectorized
+;;;     fast path with runtime scalar fallback for odd D or element-aligned DLPack buffers, zero
+;;;     intermediate concat buffer).
+;;;   * wukong-concat-res-ln-bwd-ptx / wukong-fmb-ln-act-bwd-ptx / wukong-colsum-s2-ptx /
+;;;     wukong-add4-ptx: zero-atomic deterministic 2-stage split-row backward kernels for exact dX,
+;;;     dW_y, dW_c, dW_proj, dw, db and bit-identical A2 == A1 CUDA Graph replay.
+;;;   * wukong-plan-compile! / wukong-plan-run! / wukong-plan-free!: effect-polymorphic CUDA-Graph
+;;;     plan lifecycle for multi-layer forward and full training (forward + backward) plans.
+
+(module ml.cuda_wukong_fm_fused
+  (import ml.bin_codec :as bc)
+  (export WukongCfg make-wukongcfg wukongcfg-p
+          wukongcfg-dt wukongcfg-act wukongcfg-b-sz wukongcfg-n-tok wukongcfg-d-dim
+          wukongcfg-k-rank wukongcfg-n-fmb wukongcfg-n-lcb wukongcfg-layers wukongcfg-eps
+          WukongKSpec make-wukongkspec wukongkspec-p
+          wukongkspec-name wukongkspec-ptx wukongkspec-threads
+          WukongPlan make-wukongplan wukongplan-p
+          wukongplan-lines wukongplan-out-regs wukongplan-out-names wukongplan-regs
+          WukongHandle make-wukonghandle wukonghandle-p
+          wukonghandle-pid wukonghandle-plan wukonghandle-kids
+          wukong-dt-ok-p wukong-act-ok-p wukong-index-ok-p wukong-cfg-ok-p wukong-num-splits
+          wukong-ptx-module-for wukong-ptx-module
+          wukong-bcast-mat-name wukong-bcast-mat-threads wukong-bcast-mat-grid
+          wukong-bcast-mat-ptx-for wukong-bcast-mat-ptx
+          wukong-fmb-ln-act-name wukong-fmb-ln-act-threads wukong-fmb-ln-act-grid
+          wukong-fmb-ln-act-ptx-for wukong-fmb-ln-act-ptx
+          wukong-concat-res-ln-name wukong-concat-res-ln-threads wukong-concat-res-ln-grid
+          wukong-concat-res-ln-ptx-for wukong-concat-res-ln-ptx
+          wukong-add4-name wukong-add4-threads wukong-add4-grid
+          wukong-add4-ptx-for wukong-add4-ptx
+          wukong-colsum-s2-name wukong-colsum-s2-threads wukong-colsum-s2-grid
+          wukong-colsum-s2-ptx-for wukong-colsum-s2-ptx
+          wukong-concat-res-ln-bwd-name wukong-concat-res-ln-bwd-threads wukong-concat-res-ln-bwd-grid
+          wukong-concat-res-ln-bwd-ptx-for wukong-concat-res-ln-bwd-ptx
+          wukong-fmb-ln-act-bwd-name wukong-fmb-ln-act-bwd-threads wukong-fmb-ln-act-bwd-grid
+          wukong-fmb-ln-act-bwd-ptx-for wukong-fmb-ln-act-bwd-ptx
+          wukong-layer-key wukong-fwd-input-keys wukong-fwd-output-keys
+          wukong-train-input-keys wukong-train-output-keys
+          wukong-fwd-kernels-for wukong-fwd-kernels
+          wukong-train-kernels-for wukong-train-kernels wukong-all-kernels-for
+          wukong-fwd-plan-build wukong-train-plan-build
+          wukong-plan-compile! wukong-train-plan-compile!
+          wukong-plan-run! wukong-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration, structs, and fail-closed validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wukong-FM layer stack config: dtype ('f32/'bf16/'f16), activation ('silu/'relu), batch B,
+  ;; input tokens N, hidden dim D, FMB low-rank K, N_fmb + N_lcb == N, layers L >= 1, LN eps > 0.
+  (struct WukongCfg
+    (dt sym) (act sym) (b-sz i64) (n-tok i64) (d-dim i64)
+    (k-rank i64) (n-fmb i64) (n-lcb i64) (layers i64) (eps f64))
+
+  ;; One PTX kernel module to load: entry symbol, PTX source text, and block thread count.
+  (struct WukongKSpec (name str) (ptx str) (threads i64))
+
+  ;; True when dt is one of the supported storage dtypes ('f32, 'bf16, 'f16).
+  (def wukong-dt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when act is a supported FMB activation ('silu or 'relu).
+  (def wukong-act-ok-p ((act sym)) -> bool
+    (or (eq act 'silu) (eq act 'relu)))
+
+  ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32) without fx* overflow.
+  (def wukong-index-ok-p ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0)
+         (or (fx= a 0) (fx= b 0)
+             (and (fx< a 4294967296) (fx< b 4294967296) (fx<= a (fx/ 4294967295 b))))))
+
+  ;; Ceiling division of positive a by positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Element byte size for storage dtype dt.
+  (def- dt-esz ((dt sym)) -> i64
+    (if (eq dt 'f32) 4 2))
+
+  ;; Vector element width for 128-bit loads/stores (4 for f32, 8 for bf16/f16).
+  (def- dt-vec-w ((dt sym)) -> i64
+    (if (eq dt 'f32) 4 8))
+
+  ;; Deterministic split-row count S in [1, min(rows, 128)] for 2-stage zero-atomic dw/db colsum.
+  (def wukong-num-splits ((rows i64) (cols i64)) -> i64
+    (if (fx<= rows 1) 1
+      (let* ((cap (if (fx<= cols 1024) 128 64))
+             (s0 (if (fx< rows cap) rows cap)))
+        (if (fx< s0 1) 1 s0))))
+
+  ;; Fails closed when dt is unsupported.
+  (def- check-dt! ((who str) (dt sym)) -> bool
+    (if (wukong-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Fails closed when act is unsupported.
+  (def- check-act! ((who str) (act sym)) -> bool
+    (if (wukong-act-ok-p act) t (error (cat who ": unsupported activation " (str act)))))
+
+  ;; Fails closed when arch is neither "sm_80" nor "sm_90".
+  (def- check-arch! ((who str) (arch str)) -> bool
+    (if (or (equal arch "sm_80") (equal arch "sm_90")) t
+      (error (cat who ": unsupported arch " arch))))
+
+  ;; True when eps is a finite positive f64 in (0, 1) whose binary32 conversion is non-zero.
+  (def- eps-ok-p ((eps f64)) -> bool
+    (and (f64= eps eps) (f64> eps 0.0) (f64< eps 1.0) (not (fx= (bc/f32-to-bits eps) 0))))
+
+  ;; True when c satisfies all Wukong-FM bounds, CUDA grid/GEMM i32 ceilings, and 32-bit index limits.
+  (def wukong-cfg-ok-p ((c WukongCfg)) -> bool
+    (let* ((dt (wukongcfg-dt c)) (act (wukongcfg-act c))
+           (bb (wukongcfg-b-sz c)) (nn (wukongcfg-n-tok c)) (dd (wukongcfg-d-dim c))
+           (kk (wukongcfg-k-rank c)) (nf (wukongcfg-n-fmb c)) (nl (wukongcfg-n-lcb c))
+           (ll (wukongcfg-layers c)) (ep (wukongcfg-eps c)))
+      (and (wukong-dt-ok-p dt) (wukong-act-ok-p act) (eps-ok-p ep)
+           (fx>= bb 1) (fx<= bb 2147483647) (fx>= nn 2) (fx<= nn 2147483647)
+           (fx>= dd 1) (fx<= dd 2147483647) (fx>= kk 1) (fx<= kk 2147483647)
+           (fx>= nf 1) (fx>= nl 1) (fx<= nf (fx- nn nl)) (fx= (fx+ nf nl) nn)
+           (fx>= ll 1) (fx<= ll 64)
+           (wukong-index-ok-p bb nn) (wukong-index-ok-p nn kk) (wukong-index-ok-p nf dd)
+           (let ((nk (fx* nn kk)) (nfd (fx* nf dd)) (bn (fx* bb nn)))
+             (and (fx<= bn 2147483647) (fx<= nk 2147483647) (fx<= nfd 2147483647)
+                  (wukong-index-ok-p bn dd)
+                  (wukong-index-ok-p bb kk) (wukong-index-ok-p (fx* bb kk) dd)
+                  (wukong-index-ok-p bb nk) (wukong-index-ok-p bb nfd)
+                  (wukong-index-ok-p nfd nk)
+                  (wukong-index-ok-p nl nn) (wukong-index-ok-p bb (fx* nl nn))
+                  (wukong-index-ok-p bb (fx* nl dd))
+                  (wukong-index-ok-p (wukong-num-splits bn dd) dd)
+                  (wukong-index-ok-p (wukong-num-splits bb nk) nk)
+                  (fx<= (ceil-div (fx* bn dd) 256) 2147483647))))))
+
+  ;; Fails closed on an invalid WukongCfg.
+  (def- check-cfg! ((who str) (c WukongCfg)) -> bool
+    (if (wukong-cfg-ok-p c) t
+      (error (cat who ": invalid WukongCfg dt=" (str (wukongcfg-dt c))
+                  " act=" (str (wukongcfg-act c))
+                  " B=" (str (wukongcfg-b-sz c)) " N=" (str (wukongcfg-n-tok c))
+                  " D=" (str (wukongcfg-d-dim c)) " K=" (str (wukongcfg-k-rank c))
+                  " Nfmb=" (str (wukongcfg-n-fmb c)) " Nlcb=" (str (wukongcfg-n-lcb c))
+                  " L=" (str (wukongcfg-layers c))))))
+
+  ;; IEEE-754 binary32 bits of x as 8 lowercase hex digits with 0x prefix (KERNEL_LAUNCH s:f32:).
+  (def- f32-hex ((x f64)) -> str
+    (cat "0x" (hex8 (bc/f32-to-bits x) 8 "")))
+
+  ;; Lowercase hex of the low 4 * k bits of v.
+  (def- hex8 ((v i64) (k i64) (acc str)) -> str
+    (if (fx<= k 0) acc
+      (hex8 (fxshr v 4) (fx- k 1) (cat (string-ref "0123456789abcdef" (fxand v 15)) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX emission helpers (zero bra.uni, zero stack, zero spill, sm_80/sm_90)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats one indented PTX instruction line.
+  (def- ins ((s str)) -> str (cat "  " s ";"))
+
+  ;; Maps ins over a list of raw PTX instruction strings.
+  (def- map-ins ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
+
+  ;; Flattens a list of line lists in order.
+  (def- cat-lines ((xs (list (list str)))) -> (list str)
+    (cat-acc (reverse xs) nil))
+
+  ;; Tail accumulator for cat-lines.
+  (def- cat-acc ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) acc (cat-acc (cdr xs) (append (car xs) acc))))
+
+  ;; Register name %<pfx><i>.
+  (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
+  (def wukong-ptx-module-for ((arch str) (entries (list (list str)))) -> str
+    (let* ((_a (check-arch! "wukong-ptx-module-for" arch))
+           (ver (if (equal arch "sm_90") ".version 8.0" ".version 7.1"))
+           (tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80")))
+      (cat (string-join (append (list ver tgt ".address_size 64" "") (cat-lines entries)) "\n") "\n")))
+
+  ;; Default portable sm_80 PTX 7.1 module builder.
+  (def wukong-ptx-module ((entries (list (list str)))) -> str
+    (wukong-ptx-module-for "sm_80" entries))
+
+  ;; Declares slice (ptr + len), u32, and f32 scalar PTX kernel parameters.
+  (def- decl-params ((ps (list any))) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cons (cond ((eq k 'u32) (cat ".param .u32 p_" n))
+                    ((eq k 'f32) (cat ".param .f32 p_" n))
+                    (t (cat ".param .u64 p_" n ", .param .u64 p_" n "_len")))
+              (decl-params (cdr ps))))))
+
+  ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
+  (def- head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
+    (append
+      (list (cat ".visible .entry " name "(" (string-join params ", ") ")")
+            (cat ".maxntid " (str threads) ", 1, 1")
+            "{"
+            "  .reg .pred %p<32>;"
+            "  .reg .b16 %h<16>;"
+            "  .reg .b32 %r<96>;"
+            "  .reg .b64 %rd<44>;"
+            "  .reg .f32 %f<48>;")
+      (if (fx> smem 0) (list (cat "  .shared .align 16 .b8 wk_smem[" (str smem) "];")) nil)
+      (if (fx> smem 0) (list (ins "mov.u32 %r94, wk_smem") (ins "mov.b16 %h15, 0"))
+        (list (ins "mov.b16 %h15, 0")))))
+
+  ;; Loads slice pointers (%rd1.., lens %rd20..), u32 scalars (%r80..), and f32 scalars (%f40..).
+  (def- load-params ((ps (list any)) (rd i64) (ru i64) (rf i64)) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cond
+          ((eq k 'u32)
+           (cons (ins (cat "ld.param.u32 " (rg "r" ru) ", [p_" n "]"))
+                 (load-params (cdr ps) rd (fx+ ru 1) rf)))
+          ((eq k 'f32)
+           (cons (ins (cat "ld.param.f32 " (rg "f" rf) ", [p_" n "]"))
+                 (load-params (cdr ps) rd ru (fx+ rf 1))))
+          (t
+           (let ((reg (rg "rd" rd)))
+             (append (list (ins (cat "ld.param.u64 " reg ", [p_" n "]"))
+                           (ins (cat "cvta.to.global.u64 " reg ", " reg))
+                           (ins (cat "ld.param.u64 " (rg "rd" (fx+ rd 19)) ", [p_" n "_len]")))
+                     (load-params (cdr ps) (fx+ rd 1) ru rf))))))))
+
+  ;; Or-s %p28 when %rd36 exceeds u32 max (2^32 - 1).
+  (def- ovf-lines () -> (list str)
+    (list (ins "setp.gt.u64 %p29, %rd36, 4294967295") (ins "or.pred %p28, %p28, %p29")))
+
+  ;; Multiplies %rd36 by each remaining u32 factor register or integer immediate.
+  (def- factor-lines ((fs (list str))) -> (list str)
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (append (if (equal (sub f 0 1) "%")
+                  (list (ins (cat "cvt.u64.u32 %rd37, " f)) (ins "mul.lo.u64 %rd36, %rd36, %rd37"))
+                  (list (ins (cat "mul.lo.u64 %rd36, %rd36, " f))))
+                (ovf-lines)
+                (factor-lines (cdr fs))))))
+
+  ;; Emits %rd36 = product of fs (u32 registers or integer immediates).
+  (def- product-lines ((fs (list str))) -> (list str)
+    (let ((f0 (car fs)))
+      (append (if (equal (sub f0 0 1) "%")
+                (list (ins (cat "cvt.u64.u32 %rd36, " f0)))
+                (list (ins (cat "mov.u64 %rd36, " f0))))
+              (factor-lines (cdr fs)))))
+
+  ;; Or-s %p28 for every (len-reg . factors) need matching fs whose slice is short.
+  (def- cmp-lines ((fs (list str)) (needs (list any))) -> (list str)
+    (cond ((null needs) nil)
+          ((equal (cdr (car needs)) fs)
+           (append (list (ins (cat "setp.lt.u64 %p29, " (car (car needs)) ", %rd36"))
+                         (ins "or.pred %p28, %p28, %p29"))
+                   (cmp-lines fs (cdr needs))))
+          (t (cmp-lines fs (cdr needs)))))
+
+  ;; True when fs is structurally equal to a member of done.
+  (def- seen-p ((fs (list str)) (done (list (list str)))) -> bool
+    (cond ((null done) nil) ((equal fs (car done)) t) (t (seen-p fs (cdr done)))))
+
+  ;; Emits each distinct factor product once and checks every slice length needing it.
+  (def- need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
+    (cond ((null needs) nil)
+          ((seen-p (cdr (car needs)) done) (need-lines (cdr needs) done))
+          (t (let ((fs (cdr (car needs))))
+               (append (product-lines fs) (cmp-lines fs needs) (need-lines (cdr needs) (cons fs done)))))))
+
+  ;; Emits each extra bound check (whose last instruction sets %p29) or-ed into %p28.
+  (def- extra-lines ((xs (list (list str)))) -> (list str)
+    (if (null xs) nil
+      (append (map-ins (car xs)) (list (ins "or.pred %p28, %p28, %p29")) (extra-lines (cdr xs)))))
+
+  ;; Element-alignment check for slice pointer reg against alignment mask (esz - 1).
+  (def- align-chk ((reg str) (mask i64)) -> (list str)
+    (list (cat "and.b64 %rd38, " reg ", " (str mask))
+          "setp.ne.u64 %p29, %rd38, 0"))
+
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim.x == 256, gridDim.y == 1,
+  ;; gridDim.z == 1, all slices meet element counts, all products < 2^32, and all extra
+  ;; scalar/grid/alignment bounds hold.
+  (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
+    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256")
+                  (ins "mov.u32 %r91, %nctaid.y") (ins "setp.ne.u32 %p29, %r91, 1")
+                  (ins "or.pred %p28, %p28, %p29")
+                  (ins "mov.u32 %r91, %nctaid.z") (ins "setp.ne.u32 %p29, %r91, 1")
+                  (ins "or.pred %p28, %p28, %p29"))
+            (need-lines needs nil)
+            (extra-lines extra)
+            (list (ins "@%p28 trap"))))
+
+  ;; Computes CTA %r1's [start=%r7, end=%r8) row range across rows-reg split into s-reg tiles in u64.
+  (def- split-range-u64 ((rows-reg str) (s-reg str)) -> (list str)
+    (map-ins (list (cat "cvt.u64.u32 %rd39, " rows-reg)
+                   (cat "cvt.u64.u32 %rd40, " s-reg)
+                   "add.u64 %rd41, %rd39, %rd40"
+                   "sub.u64 %rd41, %rd41, 1"
+                   "div.u64 %rd41, %rd41, %rd40"
+                   "cvt.u64.u32 %rd40, %r1"
+                   "mul.lo.u64 %rd40, %rd40, %rd41"
+                   "min.u64 %rd40, %rd40, %rd39"
+                   "cvt.u32.u64 %r7, %rd40"
+                   "add.u64 %rd40, %rd40, %rd41"
+                   "min.u64 %rd40, %rd40, %rd39"
+                   "cvt.u32.u64 %r8, %rd40")))
+
+  ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
+  (def- addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
+    (list (ins (cat "mul.wide.u32 " out ", " idx ", " (str esz)))
+          (ins (cat "add.u64 " out ", " out ", " base))))
+
+  ;; Cached (.nc) scalar global load of element idx from base (dtype dt) into f32 dst (clobbers %rd32, %h0).
+  (def- ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
+    (append (addr "%rd32" base idx (dt-esz dt))
+            (cond
+              ((eq dt 'f32) (list (ins (cat "ld.global.nc.f32 " dst ", [%rd32]"))))
+              ((eq dt 'bf16) (list (ins "ld.global.nc.b16 %h0, [%rd32]")
+                                   (ins (cat "mov.b32 " dst ", {%h15, %h0}"))))
+              (t (list (ins "ld.global.nc.b16 %h0, [%rd32]")
+                       (ins (cat "cvt.f32.f16 " dst ", %h0")))))))
+
+  ;; Stores f32 register src into element idx of global slice base (dtype dt; clobbers %rd33, %h1).
+  (def- st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str)
+    (append (addr "%rd33" base idx (dt-esz dt))
+            (if (eq dt 'f32)
+              (list (ins (cat "st.global.f32 [%rd33], " src)))
+              (list (ins (cat "cvt.rn." (str dt) ".f32 %h1, " src))
+                    (ins "st.global.b16 [%rd33], %h1")))))
+
+  ;; Unpacks one 16-bit pair register b32 into two f32 registers (clobbers %h0, %h1).
+  (def- unpack2 ((dt sym) (f0 str) (f1 str) (b32 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ins (cat "mov.b32 {%h0, %h1}, " b32))
+            (ins (cat "mov.b32 " f0 ", {%h15, %h0}"))
+            (ins (cat "mov.b32 " f1 ", {%h15, %h1}")))
+      (list (ins (cat "mov.b32 {%h0, %h1}, " b32))
+            (ins (cat "cvt.f32.f16 " f0 ", %h0"))
+            (ins (cat "cvt.f32.f16 " f1 ", %h1")))))
+
+  ;; Packs two f32 registers into one 16-bit pair b32 register (clobbers %h2, %h3).
+  (def- pack2 ((dt sym) (dst str) (f0 str) (f1 str)) -> (list str)
+    (list (ins (cat "cvt.rn." (str dt) ".f32 %h2, " f0))
+          (ins (cat "cvt.rn." (str dt) ".f32 %h3, " f1))
+          (ins (cat "mov.b32 " dst ", {%h2, %h3}"))))
+
+  ;; Full-warp butterfly sum of f32 register reg across lanes 0..7 (clobbers %f44).
+  (def- shfl-sum8 ((reg str)) -> (list str)
+    (list (ins (cat "shfl.sync.bfly.b32 %f44, " reg ", 4, 31, 0xffffffff"))
+          (ins (cat "add.rn.f32 " reg ", " reg ", %f44"))
+          (ins (cat "shfl.sync.bfly.b32 %f44, " reg ", 2, 31, 0xffffffff"))
+          (ins (cat "add.rn.f32 " reg ", " reg ", %f44"))
+          (ins (cat "shfl.sync.bfly.b32 %f44, " reg ", 1, 31, 0xffffffff"))
+          (ins (cat "add.rn.f32 " reg ", " reg ", %f44"))))
+
+  ;; Full-warp butterfly sum of f32 register reg across all 32 lanes (clobbers %f44).
+  (def- shfl-sum32 ((reg str)) -> (list str)
+    (append
+      (list (ins (cat "shfl.sync.bfly.b32 %f44, " reg ", 16, 31, 0xffffffff"))
+            (ins (cat "add.rn.f32 " reg ", " reg ", %f44"))
+            (ins (cat "shfl.sync.bfly.b32 %f44, " reg ", 8, 31, 0xffffffff"))
+            (ins (cat "add.rn.f32 " reg ", " reg ", %f44")))
+      (shfl-sum8 reg)))
+
+  ;; Block-wide (256 threads = 8 warps) f32 sum of reg -> broadcast to all threads in reg.
+  ;; Uses wk_smem[0..31], %r90=wid, %r91=lane, %r93=addr, %p25..%p27, %f44, %f45.
+  (def- block-sum256 ((reg str) (lbl str)) -> (list str)
+    (append
+      (shfl-sum32 reg)
+      (list (ins "mov.u32 %r93, %tid.x")
+            (ins "shr.u32 %r90, %r93, 5")
+            (ins "and.b32 %r91, %r93, 31")
+            (ins "setp.ne.u32 %p25, %r91, 0")
+            (ins (cat "@%p25 bra " lbl "_w0"))
+            (ins "shl.b32 %r93, %r90, 2")
+            (ins "add.u32 %r93, %r94, %r93")
+            (ins (cat "st.shared.f32 [%r93], " reg))
+            (cat lbl "_w0:")
+            (ins "bar.sync 0")
+            (ins "setp.ne.u32 %p26, %r90, 0")
+            (ins (cat "@%p26 bra " lbl "_bcast"))
+            (ins "mov.f32 %f45, 0f00000000")
+            (ins "setp.ge.u32 %p27, %r91, 8")
+            (ins (cat "@%p27 bra " lbl "_r8"))
+            (ins "shl.b32 %r93, %r91, 2")
+            (ins "add.u32 %r93, %r94, %r93")
+            (ins "ld.shared.f32 %f45, [%r93]")
+            (cat lbl "_r8:"))
+      (shfl-sum8 "%f45")
+      (list (ins "setp.ne.u32 %p27, %r91, 0")
+            (ins (cat "@%p27 bra " lbl "_bcast"))
+            (ins "st.shared.f32 [%r94], %f45")
+            (cat lbl "_bcast:")
+            (ins "bar.sync 0")
+            (ins (cat "ld.shared.f32 " reg ", [%r94]"))
+            (ins "bar.sync 0"))))
+
+  ;; Applies act ('silu or 'relu) to f32 register dst in-place (clobbers %f44, %p24; NaN-preserving, -Inf safe).
+  (def- apply-act ((act sym) (dst str)) -> (list str)
+    (if (eq act 'silu)
+      (list (ins (cat "neg.f32 %f44, " dst))
+            (ins "mul.rn.f32 %f44, %f44, 0f3FB8AA3B")
+            (ins "ex2.approx.f32 %f44, %f44")
+            (ins "add.rn.f32 %f44, %f44, 0f3F800000")
+            (ins "rcp.rn.f32 %f44, %f44")
+            (ins (cat "mul.rn.f32 %f44, " dst ", %f44"))
+            (ins (cat "setp.lt.f32 %p24, " dst ", 0fC2B00000"))
+            (ins (cat "selp.f32 " dst ", 0f00000000, %f44, %p24")))
+      (list (ins (cat "max.NaN.f32 " dst ", " dst ", 0f00000000")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: wukong-bcast-mat-ptx (broadcast shared W[MN] -> W_b[B, MN] for BMM)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-bcast-mat.
+  (def wukong-bcast-mat-name ((dt sym)) -> str
+    (let ((_d (check-dt! "wukong-bcast-mat-name" dt)))
+      (cat "wukong_bcast_mat_" (str dt))))
+
+  ;; Block thread count of wukong-bcast-mat.
+  (def wukong-bcast-mat-threads () -> i64 256)
+
+  ;; Grid dims (gx 1 1) for wukong-bcast-mat on B copies of MN elements.
+  (def wukong-bcast-mat-grid ((b-sz i64) (mn i64)) -> (list i64) (list (ceil-div (fx* b-sz mn) 256) 1 1))
+
+  ;; Emits PTX entry lines for wukong-bcast-mat.
+  ;; Params: src [MN] dt, dst [B*MN] dt, B, MN.
+  (def- bcast-mat-entry ((dt sym)) -> (list str)
+    (let* ((ps (list '(s . "src") '(s . "dst") '(u32 . "B") '(u32 . "MN")))
+           (am (fx- (dt-esz dt) 1))
+           (needs (list '("%rd20" "%r81") '("%rd21" "%r80" "%r81")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        (align-chk "%rd1" am)
+                        (align-chk "%rd2" am)
+                        '("mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd39, %r91"
+                          "mul.wide.u32 %rd40, %r80, %r81" "add.u64 %rd40, %rd40, 255"
+                          "shr.u64 %rd40, %rd40, 8" "setp.ne.u64 %p29, %rd39, %rd40"))))
+      (cat-lines
+        (list
+          (head (wukong-bcast-mat-name dt) (decl-params ps) 256 0)
+          (load-params ps 1 80 40)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "mad.lo.u32 %r3, %r1, 256, %r2"
+                     "mul.lo.u32 %r4, %r80, %r81"
+                     "setp.ge.u32 %p0, %r3, %r4" "@%p0 bra Lbc_end"
+                     "rem.u32 %r5, %r3, %r81"))
+          (ld-elem dt "%f0" "%rd1" "%r5")
+          (st-elem dt "%rd2" "%r3" "%f0")
+          (list "Lbc_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-bcast-mat targeting arch ("sm_80" or "sm_90").
+  (def wukong-bcast-mat-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "wukong-bcast-mat-ptx-for" dt)))
+      (wukong-ptx-module-for arch (list (bcast-mat-entry dt)))))
+
+  ;; Portable sm_80 PTX module for wukong-bcast-mat.
+  (def wukong-bcast-mat-ptx ((dt sym)) -> str (wukong-bcast-mat-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: wukong-fmb-ln-act-ptx (flatten [B, NK] -> FP32 LN -> SiLU/ReLU)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-fmb-ln-act.
+  (def wukong-fmb-ln-act-name ((dt sym) (act sym)) -> str
+    (let ((_d (check-dt! "wukong-fmb-ln-act-name" dt))
+          (_a (check-act! "wukong-fmb-ln-act-name" act)))
+      (cat "wukong_fmb_ln_" (str act) "_" (str dt))))
+
+  ;; Block thread count of wukong-fmb-ln-act (1 CTA = 8 warps per batch row).
+  (def wukong-fmb-ln-act-threads () -> i64 256)
+
+  ;; Grid dims (B 1 1) for wukong-fmb-ln-act.
+  (def wukong-fmb-ln-act-grid ((b-sz i64)) -> (list i64) (list b-sz 1 1))
+
+  ;; Emits PTX entry lines for wukong-fmb-ln-act.
+  ;; Params: z [B*NK] dt, w [NK] f32, b [NK] f32, out [B*NK] dt, mean [B] f32, rstd [B] f32, B, NK, eps.
+  (def- fmb-ln-act-entry ((dt sym) (act sym)) -> (list str)
+    (let* ((ps (list '(s . "z") '(s . "w") '(s . "b") '(s . "out") '(s . "mean") '(s . "rstd")
+                     '(u32 . "B") '(u32 . "NK") '(f32 . "eps")))
+           ;; %rd1=z, %rd2=w, %rd3=b, %rd4=out, %rd5=mean, %rd6=rstd; %r80=B, %r81=NK; %f40=eps
+           (am (fx- (dt-esz dt) 1))
+           (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r81") '("%rd22" "%r81")
+                        '("%rd23" "%r80" "%r81") '("%rd24" "%r80") '("%rd25" "%r80")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
+                        '("setp.leu.f32 %p29, %f40, 0f00000000")
+                        '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r80")
+                        (align-chk "%rd1" am) (align-chk "%rd2" 3) (align-chk "%rd3" 3)
+                        (align-chk "%rd4" am) (align-chk "%rd5" 3) (align-chk "%rd6" 3))))
+      (cat-lines
+        (list
+          (head (wukong-fmb-ln-act-name dt act) (decl-params ps) 256 64)
+          (load-params ps 1 80 40)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "mul.lo.u32 %r3, %r1, %r81"
+                     "cvt.rn.f32.u32 %f10, %r81" "rcp.rn.f32 %f11, %f10"
+                     "mov.f32 %f0, 0f00000000" "mov.u32 %r4, %r2"))
+          (list "Lfmb_s1:" (ins "setp.ge.u32 %p0, %r4, %r81") (ins "@%p0 bra Lfmb_s1d")
+                (ins "add.u32 %r5, %r3, %r4"))
+          (ld-elem dt "%f1" "%rd1" "%r5")
+          (list (ins "add.rn.f32 %f0, %f0, %f1")
+                (ins "add.u32 %r4, %r4, 256") (ins "bra Lfmb_s1") "Lfmb_s1d:")
+          (block-sum256 "%f0" "Lfmb_m")
+          (map-ins '("mul.rn.f32 %f12, %f0, %f11"
+                     "mov.f32 %f2, 0f00000000" "mov.u32 %r4, %r2"))
+          (list "Lfmb_s2:" (ins "setp.ge.u32 %p0, %r4, %r81") (ins "@%p0 bra Lfmb_s2d")
+                (ins "add.u32 %r5, %r3, %r4"))
+          (ld-elem dt "%f1" "%rd1" "%r5")
+          (list (ins "sub.rn.f32 %f3, %f1, %f12")
+                (ins "fma.rn.f32 %f2, %f3, %f3, %f2")
+                (ins "add.u32 %r4, %r4, 256") (ins "bra Lfmb_s2") "Lfmb_s2d:")
+          (block-sum256 "%f2" "Lfmb_v")
+          (map-ins '("fma.rn.f32 %f13, %f2, %f11, %f40"
+                     "rsqrt.approx.f32 %f14, %f13"
+                     "setp.ne.u32 %p1, %r2, 0" "@%p1 bra Lfmb_p3"))
+          (addr "%rd32" "%rd5" "%r1" 4)
+          (addr "%rd33" "%rd6" "%r1" 4)
+          (list (ins "st.global.f32 [%rd32], %f12")
+                (ins "st.global.f32 [%rd33], %f14")
+                "Lfmb_p3:" (ins "mov.u32 %r4, %r2")
+                "Lfmb_s3:" (ins "setp.ge.u32 %p0, %r4, %r81") (ins "@%p0 bra Lfmb_end")
+                (ins "add.u32 %r5, %r3, %r4"))
+          (ld-elem dt "%f1" "%rd1" "%r5")
+          (addr "%rd32" "%rd2" "%r4" 4)
+          (addr "%rd33" "%rd3" "%r4" 4)
+          (map-ins '("ld.global.nc.f32 %f4, [%rd32]"
+                     "ld.global.nc.f32 %f5, [%rd33]"
+                     "sub.rn.f32 %f3, %f1, %f12"
+                     "mul.rn.f32 %f3, %f3, %f14"
+                     "fma.rn.f32 %f6, %f3, %f4, %f5"))
+          (apply-act act "%f6")
+          (st-elem dt "%rd4" "%r5" "%f6")
+          (list (ins "add.u32 %r4, %r4, 256") (ins "bra Lfmb_s3")
+                "Lfmb_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-fmb-ln-act targeting arch ("sm_80" or "sm_90").
+  (def wukong-fmb-ln-act-ptx-for ((arch str) (dt sym) (act sym)) -> str
+    (let ((_d (check-dt! "wukong-fmb-ln-act-ptx-for" dt))
+          (_a (check-act! "wukong-fmb-ln-act-ptx-for" act)))
+      (wukong-ptx-module-for arch (list (fmb-ln-act-entry dt act)))))
+
+  ;; Portable sm_80 PTX module for wukong-fmb-ln-act.
+  (def wukong-fmb-ln-act-ptx ((dt sym) (act sym)) -> str (wukong-fmb-ln-act-ptx-for "sm_80" dt act))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: wukong-concat-res-ln-ptx ([FMB_out || LCB_out] + X_res -> LN -> X_next)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-concat-res-ln.
+  (def wukong-concat-res-ln-name ((dt sym)) -> str
+    (let ((_d (check-dt! "wukong-concat-res-ln-name" dt)))
+      (cat "wukong_concat_res_ln_" (str dt))))
+
+  ;; Block thread count of wukong-concat-res-ln (1 CTA per (b, n) row).
+  (def wukong-concat-res-ln-threads () -> i64 256)
+
+  ;; Grid dims (B*(N_fmb+N_lcb) 1 1) for wukong-concat-res-ln.
+  (def wukong-concat-res-ln-grid ((b-sz i64) (n-fmb i64) (n-lcb i64)) -> (list i64) (list (fx* b-sz (fx+ n-fmb n-lcb)) 1 1))
+
+  ;; Emits vectorized 128-bit load of src (%rd10) + res (%rd11) at vector index %r20 into %f20..%f23
+  ;; (f32) or %f20..%f27 (bf16/f16), storing sums in %f20..%f27. Clobbers %rd32, %rd33, %r30..%r37.
+  (def- vec-ld-add-row ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (append
+        (addr "%rd32" "%rd10" "%r20" 16)
+        (addr "%rd33" "%rd11" "%r20" 16)
+        (map-ins '("ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd32]"
+                   "ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd33]"
+                   "add.rn.f32 %f20, %f20, %f24" "add.rn.f32 %f21, %f21, %f25"
+                   "add.rn.f32 %f22, %f22, %f26" "add.rn.f32 %f23, %f23, %f27")))
+      (append
+        (addr "%rd32" "%rd10" "%r20" 16)
+        (addr "%rd33" "%rd11" "%r20" 16)
+        (map-ins '("ld.global.nc.v4.u32 {%r30, %r31, %r32, %r33}, [%rd32]"
+                   "ld.global.nc.v4.u32 {%r34, %r35, %r36, %r37}, [%rd33]"))
+        (unpack2 dt "%f20" "%f21" "%r30") (unpack2 dt "%f28" "%f29" "%r34")
+        (map-ins '("add.rn.f32 %f20, %f20, %f28" "add.rn.f32 %f21, %f21, %f29"))
+        (unpack2 dt "%f22" "%f23" "%r31") (unpack2 dt "%f28" "%f29" "%r35")
+        (map-ins '("add.rn.f32 %f22, %f22, %f28" "add.rn.f32 %f23, %f23, %f29"))
+        (unpack2 dt "%f24" "%f25" "%r32") (unpack2 dt "%f28" "%f29" "%r36")
+        (map-ins '("add.rn.f32 %f24, %f24, %f28" "add.rn.f32 %f25, %f25, %f29"))
+        (unpack2 dt "%f26" "%f27" "%r33") (unpack2 dt "%f28" "%f29" "%r37")
+        (map-ins '("add.rn.f32 %f26, %f26, %f28" "add.rn.f32 %f27, %f27, %f29")))))
+
+  ;; Emits vectorized 128-bit normalize + scale/bias + store for %f20..%f23 (f32) or %f20..%f27 (half).
+  (def- vec-ln-store-row ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (append
+        (addr "%rd32" "%rd4" "%r20" 16)
+        (addr "%rd33" "%rd5" "%r20" 16)
+        (addr "%rd34" "%rd12" "%r20" 16)
+        (map-ins '("ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd32]"
+                   "ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd33]"
+                   "sub.rn.f32 %f20, %f20, %f12" "mul.rn.f32 %f20, %f20, %f14" "fma.rn.f32 %f20, %f20, %f24, %f28"
+                   "sub.rn.f32 %f21, %f21, %f12" "mul.rn.f32 %f21, %f21, %f14" "fma.rn.f32 %f21, %f21, %f25, %f29"
+                   "sub.rn.f32 %f22, %f22, %f12" "mul.rn.f32 %f22, %f22, %f14" "fma.rn.f32 %f22, %f22, %f26, %f30"
+                   "sub.rn.f32 %f23, %f23, %f12" "mul.rn.f32 %f23, %f23, %f14" "fma.rn.f32 %f23, %f23, %f27, %f31"
+                   "st.global.v4.f32 [%rd34], {%f20, %f21, %f22, %f23}")))
+      (append
+        (addr "%rd32" "%rd4" "%r20" 32)
+        (addr "%rd33" "%rd5" "%r20" 32)
+        (addr "%rd34" "%rd12" "%r20" 16)
+        (map-ins '("ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd32]"
+                   "ld.global.nc.v4.f32 {%f32, %f33, %f34, %f35}, [%rd33]"
+                   "sub.rn.f32 %f20, %f20, %f12" "mul.rn.f32 %f20, %f20, %f14" "fma.rn.f32 %f20, %f20, %f28, %f32"
+                   "sub.rn.f32 %f21, %f21, %f12" "mul.rn.f32 %f21, %f21, %f14" "fma.rn.f32 %f21, %f21, %f29, %f33"
+                   "sub.rn.f32 %f22, %f22, %f12" "mul.rn.f32 %f22, %f22, %f14" "fma.rn.f32 %f22, %f22, %f30, %f34"
+                   "sub.rn.f32 %f23, %f23, %f12" "mul.rn.f32 %f23, %f23, %f14" "fma.rn.f32 %f23, %f23, %f31, %f35"
+                   "ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd32+16]"
+                   "ld.global.nc.v4.f32 {%f32, %f33, %f34, %f35}, [%rd33+16]"
+                   "sub.rn.f32 %f24, %f24, %f12" "mul.rn.f32 %f24, %f24, %f14" "fma.rn.f32 %f24, %f24, %f28, %f32"
+                   "sub.rn.f32 %f25, %f25, %f12" "mul.rn.f32 %f25, %f25, %f14" "fma.rn.f32 %f25, %f25, %f29, %f33"
+                   "sub.rn.f32 %f26, %f26, %f12" "mul.rn.f32 %f26, %f26, %f14" "fma.rn.f32 %f26, %f26, %f30, %f34"
+                   "sub.rn.f32 %f27, %f27, %f12" "mul.rn.f32 %f27, %f27, %f14" "fma.rn.f32 %f27, %f27, %f31, %f35"))
+        (pack2 dt "%r30" "%f20" "%f21") (pack2 dt "%r31" "%f22" "%f23")
+        (pack2 dt "%r32" "%f24" "%f25") (pack2 dt "%r33" "%f26" "%f27")
+        (list (ins "st.global.v4.u32 [%rd34], {%r30, %r31, %r32, %r33}")))))
+
+  ;; Emits vectorized 128-bit fast path for wukong-concat-res-ln (row ptrs in %rd10=src, %rd11=res, %rd12=out).
+  (def- concat-res-ln-vec-body ((dt sym)) -> (list str)
+    (let* ((vw (dt-vec-w dt))
+           (sh (if (eq dt 'f32) "2" "3"))
+           (s1-acc (if (eq dt 'f32)
+                     '("add.rn.f32 %f0, %f0, %f20" "add.rn.f32 %f0, %f0, %f21"
+                       "add.rn.f32 %f0, %f0, %f22" "add.rn.f32 %f0, %f0, %f23")
+                     '("add.rn.f32 %f0, %f0, %f20" "add.rn.f32 %f0, %f0, %f21"
+                       "add.rn.f32 %f0, %f0, %f22" "add.rn.f32 %f0, %f0, %f23"
+                       "add.rn.f32 %f0, %f0, %f24" "add.rn.f32 %f0, %f0, %f25"
+                       "add.rn.f32 %f0, %f0, %f26" "add.rn.f32 %f0, %f0, %f27")))
+           (s2-acc (if (eq dt 'f32)
+                     '("sub.rn.f32 %f20, %f20, %f12" "fma.rn.f32 %f2, %f20, %f20, %f2"
+                       "sub.rn.f32 %f21, %f21, %f12" "fma.rn.f32 %f2, %f21, %f21, %f2"
+                       "sub.rn.f32 %f22, %f22, %f12" "fma.rn.f32 %f2, %f22, %f22, %f2"
+                       "sub.rn.f32 %f23, %f23, %f12" "fma.rn.f32 %f2, %f23, %f23, %f2")
+                     '("sub.rn.f32 %f20, %f20, %f12" "fma.rn.f32 %f2, %f20, %f20, %f2"
+                       "sub.rn.f32 %f21, %f21, %f12" "fma.rn.f32 %f2, %f21, %f21, %f2"
+                       "sub.rn.f32 %f22, %f22, %f12" "fma.rn.f32 %f2, %f22, %f22, %f2"
+                       "sub.rn.f32 %f23, %f23, %f12" "fma.rn.f32 %f2, %f23, %f23, %f2"
+                       "sub.rn.f32 %f24, %f24, %f12" "fma.rn.f32 %f2, %f24, %f24, %f2"
+                       "sub.rn.f32 %f25, %f25, %f12" "fma.rn.f32 %f2, %f25, %f25, %f2"
+                       "sub.rn.f32 %f26, %f26, %f12" "fma.rn.f32 %f2, %f26, %f26, %f2"
+                       "sub.rn.f32 %f27, %f27, %f12" "fma.rn.f32 %f2, %f27, %f27, %f2"))))
+      (cat-lines
+        (list
+          (list "Lcr_vec:"
+                (ins (cat "shr.u32 %r21, %r83, " sh))
+                (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r20, %r2")
+                "Lcr_vs1:" (ins "setp.ge.u32 %p0, %r20, %r21") (ins "@%p0 bra Lcr_vs1d"))
+          (vec-ld-add-row dt)
+          (map-ins s1-acc)
+          (list (ins "add.u32 %r20, %r20, 256") (ins "bra Lcr_vs1") "Lcr_vs1d:")
+          (block-sum256 "%f0" "Lcr_vm")
+          (map-ins '("mul.rn.f32 %f12, %f0, %f11"
+                     "mov.f32 %f2, 0f00000000" "mov.u32 %r20, %r2"))
+          (list "Lcr_vs2:" (ins "setp.ge.u32 %p0, %r20, %r21") (ins "@%p0 bra Lcr_vs2d"))
+          (vec-ld-add-row dt)
+          (map-ins s2-acc)
+          (list (ins "add.u32 %r20, %r20, 256") (ins "bra Lcr_vs2") "Lcr_vs2d:")
+          (block-sum256 "%f2" "Lcr_vv")
+          (map-ins '("fma.rn.f32 %f13, %f2, %f11, %f40"
+                     "rsqrt.approx.f32 %f14, %f13"
+                     "setp.ne.u32 %p1, %r2, 0" "@%p1 bra Lcr_vp3"))
+          (addr "%rd32" "%rd7" "%r1" 4)
+          (addr "%rd33" "%rd8" "%r1" 4)
+          (list (ins "st.global.f32 [%rd32], %f12")
+                (ins "st.global.f32 [%rd33], %f14")
+                "Lcr_vp3:" (ins "mov.u32 %r20, %r2")
+                "Lcr_vs3:" (ins "setp.ge.u32 %p0, %r20, %r21") (ins "@%p0 bra Lcr_end"))
+          (vec-ld-add-row dt)
+          (vec-ln-store-row dt)
+          (list (ins "add.u32 %r20, %r20, 256") (ins "bra Lcr_vs3"))))))
+
+  ;; Emits scalar fallback path for wukong-concat-res-ln (handles odd D & element-aligned DLPack).
+  (def- concat-res-ln-scalar-body ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list "Lcr_sca:"
+              (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r4, %r2")
+              "Lcr_ss1:" (ins "setp.ge.u32 %p0, %r4, %r83") (ins "@%p0 bra Lcr_ss1d"))
+        (ld-elem dt "%f1" "%rd10" "%r4")
+        (ld-elem dt "%f3" "%rd11" "%r4")
+        (list (ins "add.rn.f32 %f1, %f1, %f3") (ins "add.rn.f32 %f0, %f0, %f1")
+              (ins "add.u32 %r4, %r4, 256") (ins "bra Lcr_ss1") "Lcr_ss1d:")
+        (block-sum256 "%f0" "Lcr_sm")
+        (map-ins '("mul.rn.f32 %f12, %f0, %f11"
+                   "mov.f32 %f2, 0f00000000" "mov.u32 %r4, %r2"))
+        (list "Lcr_ss2:" (ins "setp.ge.u32 %p0, %r4, %r83") (ins "@%p0 bra Lcr_ss2d"))
+        (ld-elem dt "%f1" "%rd10" "%r4")
+        (ld-elem dt "%f3" "%rd11" "%r4")
+        (list (ins "add.rn.f32 %f1, %f1, %f3") (ins "sub.rn.f32 %f1, %f1, %f12")
+              (ins "fma.rn.f32 %f2, %f1, %f1, %f2")
+              (ins "add.u32 %r4, %r4, 256") (ins "bra Lcr_ss2") "Lcr_ss2d:")
+        (block-sum256 "%f2" "Lcr_sv")
+        (map-ins '("fma.rn.f32 %f13, %f2, %f11, %f40"
+                   "rsqrt.approx.f32 %f14, %f13"
+                   "setp.ne.u32 %p1, %r2, 0" "@%p1 bra Lcr_sp3"))
+        (addr "%rd32" "%rd7" "%r1" 4)
+        (addr "%rd33" "%rd8" "%r1" 4)
+        (list (ins "st.global.f32 [%rd32], %f12")
+              (ins "st.global.f32 [%rd33], %f14")
+              "Lcr_sp3:" (ins "mov.u32 %r4, %r2")
+              "Lcr_ss3:" (ins "setp.ge.u32 %p0, %r4, %r83") (ins "@%p0 bra Lcr_end"))
+        (ld-elem dt "%f1" "%rd10" "%r4")
+        (ld-elem dt "%f3" "%rd11" "%r4")
+        (addr "%rd32" "%rd4" "%r4" 4)
+        (addr "%rd33" "%rd5" "%r4" 4)
+        (map-ins '("ld.global.nc.f32 %f4, [%rd32]"
+                   "ld.global.nc.f32 %f5, [%rd33]"
+                   "add.rn.f32 %f1, %f1, %f3"
+                   "sub.rn.f32 %f1, %f1, %f12"
+                   "mul.rn.f32 %f1, %f1, %f14"
+                   "fma.rn.f32 %f6, %f1, %f4, %f5"))
+        (st-elem dt "%rd12" "%r4" "%f6")
+        (list (ins "add.u32 %r4, %r4, 256") (ins "bra Lcr_ss3")))))
+
+  ;; Emits PTX entry lines for wukong-concat-res-ln.
+  ;; Params: fmb_out [B*Nfmb*D], lcb_out [B*Nlcb*D], x_res [B*Nout*D], w [D] f32, b [D] f32,
+  ;;         x_next [B*Nout*D], mean [B*Nout] f32, rstd [B*Nout] f32, B, Nfmb, Nlcb, D, eps.
+  (def- concat-res-ln-entry ((dt sym)) -> (list str)
+    (let* ((ps (list '(s . "fmb_out") '(s . "lcb_out") '(s . "x_res") '(s . "w") '(s . "b")
+                     '(s . "x_next") '(s . "mean") '(s . "rstd")
+                     '(u32 . "B") '(u32 . "Nfmb") '(u32 . "Nlcb") '(u32 . "D") '(f32 . "eps")))
+           ;; %rd1=fmb, %rd2=lcb, %rd3=res, %rd4=w, %rd5=b, %rd6=next, %rd7=mean, %rd8=rstd
+           ;; %r80=B, %r81=Nfmb, %r82=Nlcb, %r83=D; %f40=eps; %r84=Nout=Nfmb+Nlcb
+           (esz (dt-esz dt)) (am (fx- esz 1)) (vm (fx- (dt-vec-w dt) 1))
+           (needs (list '("%rd20" "%r80" "%r81" "%r83") '("%rd21" "%r80" "%r82" "%r83")
+                        '("%rd22" "%r80" "%r84" "%r83") '("%rd23" "%r83") '("%rd24" "%r83")
+                        '("%rd25" "%r80" "%r84" "%r83") '("%rd26" "%r80" "%r84") '("%rd27" "%r80" "%r84")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.eq.u32 %p29, %r82, 0")
+                        '("setp.eq.u32 %p29, %r83, 0")
+                        '("setp.gt.u32 %p29, %r83, 4294967040")
+                        '("setp.lt.u32 %p29, %r84, %r81")
+                        '("setp.leu.f32 %p29, %f40, 0f00000000")
+                        '("mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r80, %r84"
+                          "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                        (align-chk "%rd1" am) (align-chk "%rd2" am) (align-chk "%rd3" am)
+                        (align-chk "%rd4" 3) (align-chk "%rd5" 3) (align-chk "%rd6" am)
+                        (align-chk "%rd7" 3) (align-chk "%rd8" 3))))
+      (cat-lines
+        (list
+          (head (wukong-concat-res-ln-name dt) (decl-params ps) 256 64)
+          (load-params ps 1 80 40)
+          (list (ins "add.u32 %r84, %r81, %r82"))
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "div.u32 %r3, %r1, %r84" "rem.u32 %r4, %r1, %r84"
+                     "cvt.rn.f32.u32 %f10, %r83" "rcp.rn.f32 %f11, %f10"
+                     "mul.lo.u32 %r5, %r1, %r83"))
+          (addr "%rd11" "%rd3" "%r5" esz)
+          (addr "%rd12" "%rd6" "%r5" esz)
+          (map-ins '("setp.lt.u32 %p20, %r4, %r81"
+                     "sub.u32 %r6, %r4, %r81"
+                     "mad.lo.u32 %r7, %r3, %r81, %r4"
+                     "mad.lo.u32 %r8, %r3, %r82, %r6"
+                     "selp.u32 %r9, %r7, %r8, %p20"
+                     "mul.lo.u32 %r9, %r9, %r83"))
+          (addr "%rd13" "%rd1" "%r9" esz)
+          (addr "%rd14" "%rd2" "%r9" esz)
+          (map-ins (list "selp.u64 %rd10, %rd13, %rd14, %p20"
+                         (cat "and.b32 %r10, %r83, " (str vm))
+                         "or.b64 %rd15, %rd10, %rd11"
+                         "or.b64 %rd15, %rd15, %rd12"
+                         "or.b64 %rd15, %rd15, %rd4"
+                         "or.b64 %rd15, %rd15, %rd5"
+                         "and.b64 %rd15, %rd15, 15"
+                         "setp.ne.u32 %p21, %r10, 0"
+                         "setp.ne.u64 %p22, %rd15, 0"
+                         "or.pred %p21, %p21, %p22"
+                         "@%p21 bra Lcr_sca"))
+          (concat-res-ln-vec-body dt)
+          (concat-res-ln-scalar-body dt)
+          (list "Lcr_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-concat-res-ln targeting arch ("sm_80" or "sm_90").
+  (def wukong-concat-res-ln-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "wukong-concat-res-ln-ptx-for" dt)))
+      (wukong-ptx-module-for arch (list (concat-res-ln-entry dt)))))
+
+  ;; Portable sm_80 PTX module for wukong-concat-res-ln.
+  (def wukong-concat-res-ln-ptx ((dt sym)) -> str (wukong-concat-res-ln-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 4: wukong-add4-ptx (4-way FP32 elementwise sum for dX accumulation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-add4.
+  (def wukong-add4-name ((dt sym)) -> str
+    (let ((_d (check-dt! "wukong-add4-name" dt)))
+      (cat "wukong_add4_" (str dt))))
+
+  ;; Block thread count of wukong-add4.
+  (def wukong-add4-threads () -> i64 256)
+
+  ;; Grid dims (gx 1 1) for wukong-add4 on n elements.
+  (def wukong-add4-grid ((n i64)) -> (list i64) (list (ceil-div n 256) 1 1))
+
+  ;; Emits PTX entry lines for wukong-add4: out[i] = a[i] + b[i] + c[i] + d[i].
+  (def- add4-entry ((dt sym)) -> (list str)
+    (let* ((ps (list '(s . "a") '(s . "b") '(s . "c") '(s . "d") '(s . "out") '(u32 . "N")))
+           (am (fx- (dt-esz dt) 1))
+           (needs (list '("%rd20" "%r80") '("%rd21" "%r80") '("%rd22" "%r80")
+                        '("%rd23" "%r80") '("%rd24" "%r80")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        (align-chk "%rd1" am) (align-chk "%rd2" am) (align-chk "%rd3" am)
+                        (align-chk "%rd4" am) (align-chk "%rd5" am)
+                        '("mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd39, %r91"
+                          "cvt.u64.u32 %rd40, %r80" "add.u64 %rd40, %rd40, 255"
+                          "shr.u64 %rd40, %rd40, 8" "setp.ne.u64 %p29, %rd39, %rd40"))))
+      (cat-lines
+        (list
+          (head (wukong-add4-name dt) (decl-params ps) 256 0)
+          (load-params ps 1 80 40)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "mad.lo.u32 %r3, %r1, 256, %r2"
+                     "setp.ge.u32 %p0, %r3, %r80" "@%p0 bra La4_end"))
+          (ld-elem dt "%f0" "%rd1" "%r3")
+          (ld-elem dt "%f1" "%rd2" "%r3")
+          (ld-elem dt "%f2" "%rd3" "%r3")
+          (ld-elem dt "%f3" "%rd4" "%r3")
+          (map-ins '("add.rn.f32 %f0, %f0, %f1" "add.rn.f32 %f2, %f2, %f3"
+                     "add.rn.f32 %f0, %f0, %f2"))
+          (st-elem dt "%rd5" "%r3" "%f0")
+          (list "La4_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-add4 targeting arch ("sm_80" or "sm_90").
+  (def wukong-add4-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "wukong-add4-ptx-for" dt)))
+      (wukong-ptx-module-for arch (list (add4-entry dt)))))
+
+  ;; Portable sm_80 PTX module for wukong-add4.
+  (def wukong-add4-ptx ((dt sym)) -> str (wukong-add4-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 5: wukong-colsum-s2-ptx (deterministic Stage-2 colsum [S, C] -> [C])
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-colsum-s2.
+  (def wukong-colsum-s2-name ((dt sym)) -> str
+    (let ((_d (check-dt! "wukong-colsum-s2-name" dt)))
+      (cat "wukong_colsum_s2_" (str dt))))
+
+  ;; Block thread count of wukong-colsum-s2.
+  (def wukong-colsum-s2-threads () -> i64 256)
+
+  ;; Grid dims (gx 1 1) for wukong-colsum-s2 on C columns.
+  (def wukong-colsum-s2-grid ((cols i64)) -> (list i64) (list (ceil-div cols 256) 1 1))
+
+  ;; Emits PTX entry lines for wukong-colsum-s2: out[c] = sum_{s=0..S-1} in[s*C + c] (FP32 accum).
+  (def- colsum-s2-entry ((dt sym)) -> (list str)
+    (let* ((ps (list '(s . "in") '(s . "out") '(u32 . "S") '(u32 . "C")))
+           (am (fx- (dt-esz dt) 1))
+           (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r81")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        (align-chk "%rd1" am) (align-chk "%rd2" am)
+                        '("mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd39, %r91"
+                          "cvt.u64.u32 %rd40, %r81" "add.u64 %rd40, %rd40, 255"
+                          "shr.u64 %rd40, %rd40, 8" "setp.ne.u64 %p29, %rd39, %rd40"))))
+      (cat-lines
+        (list
+          (head (wukong-colsum-s2-name dt) (decl-params ps) 256 0)
+          (load-params ps 1 80 40)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "mad.lo.u32 %r3, %r1, 256, %r2"
+                     "setp.ge.u32 %p0, %r3, %r81" "@%p0 bra Lcs_end"
+                     "mov.f32 %f0, 0f00000000" "mov.u32 %r4, 0" "mov.u32 %r5, %r3"))
+          (list "Lcs_lp:" (ins "setp.ge.u32 %p1, %r4, %r80") (ins "@%p1 bra Lcs_done"))
+          (ld-elem dt "%f1" "%rd1" "%r5")
+          (list (ins "add.rn.f32 %f0, %f0, %f1")
+                (ins "add.u32 %r5, %r5, %r81") (ins "add.u32 %r4, %r4, 1") (ins "bra Lcs_lp")
+                "Lcs_done:")
+          (st-elem dt "%rd2" "%r3" "%f0")
+          (list "Lcs_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-colsum-s2 targeting arch ("sm_80" or "sm_90").
+  (def wukong-colsum-s2-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "wukong-colsum-s2-ptx-for" dt)))
+      (wukong-ptx-module-for arch (list (colsum-s2-entry dt)))))
+
+  ;; Portable sm_80 PTX module for wukong-colsum-s2.
+  (def wukong-colsum-s2-ptx ((dt sym)) -> str (wukong-colsum-s2-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 6: wukong-concat-res-ln-bwd-ptx (0-atomic split-row LN+Res+Concat bwd)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-concat-res-ln-bwd.
+  (def wukong-concat-res-ln-bwd-name ((dt sym)) -> str
+    (let ((_d (check-dt! "wukong-concat-res-ln-bwd-name" dt)))
+      (cat "wukong_concat_res_ln_bwd_" (str dt))))
+
+  ;; Block thread count of wukong-concat-res-ln-bwd.
+  (def wukong-concat-res-ln-bwd-threads () -> i64 256)
+
+  ;; Grid dims (S 1 1) for wukong-concat-res-ln-bwd on S split tiles.
+  (def wukong-concat-res-ln-bwd-grid ((splits i64)) -> (list i64) (list splits 1 1))
+
+  ;; Emits PTX entry lines for wukong-concat-res-ln-bwd (Stage 1: dx + split partials, 0 atomics).
+  ;; Params: dy [B*N*D], fmb [B*Nfmb*D], lcb [B*Nlcb*D], xres [B*N*D], w [D] f32,
+  ;;         mean [B*N] f32, rstd [B*N] f32, dfmb [B*Nfmb*D], dlcb [B*Nlcb*D], dxres [B*N*D],
+  ;;         pdw [S*D] f32, pdb [S*D] f32, B, Nfmb, Nlcb, D, S.
+  (def- concat-res-ln-bwd-entry ((dt sym)) -> (list str)
+    (let* ((ps (list '(s . "dy") '(s . "fmb") '(s . "lcb") '(s . "xres") '(s . "w")
+                     '(s . "mean") '(s . "rstd") '(s . "dfmb") '(s . "dlcb") '(s . "dxres")
+                     '(s . "pdw") '(s . "pdb")
+                     '(u32 . "B") '(u32 . "Nfmb") '(u32 . "Nlcb") '(u32 . "D") '(u32 . "S")))
+           ;; %rd1=dy %rd2=fmb %rd3=lcb %rd4=xres %rd5=w %rd6=mean %rd7=rstd
+           ;; %rd8=dfmb %rd9=dlcb %rd10=dxres %rd11=pdw %rd12=pdb
+           ;; %r80=B %r81=Nfmb %r82=Nlcb %r83=D %r84=S %r85=Nout %r86=rows
+           (esz (dt-esz dt)) (am (fx- esz 1))
+           (needs (list '("%rd20" "%r80" "%r85" "%r83") '("%rd21" "%r80" "%r81" "%r83")
+                        '("%rd22" "%r80" "%r82" "%r83") '("%rd23" "%r80" "%r85" "%r83") '("%rd24" "%r83")
+                        '("%rd25" "%r80" "%r85") '("%rd26" "%r80" "%r85")
+                        '("%rd27" "%r80" "%r81" "%r83") '("%rd28" "%r80" "%r82" "%r83")
+                        '("%rd29" "%r80" "%r85" "%r83") '("%rd30" "%r84" "%r83") '("%rd31" "%r84" "%r83")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.eq.u32 %p29, %r82, 0") '("setp.eq.u32 %p29, %r83, 0")
+                        '("setp.gt.u32 %p29, %r83, 4294967040")
+                        '("setp.eq.u32 %p29, %r84, 0") '("setp.lt.u32 %p29, %r85, %r81")
+                        '("setp.gt.u64 %p29, %rd39, 4294967295")
+                        '("cvt.u64.u32 %rd40, %r84" "setp.gt.u64 %p29, %rd40, %rd39")
+                        '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r84")
+                        (align-chk "%rd1" am) (align-chk "%rd2" am) (align-chk "%rd3" am)
+                        (align-chk "%rd4" am) (align-chk "%rd5" 3) (align-chk "%rd6" 3)
+                        (align-chk "%rd7" 3) (align-chk "%rd8" am) (align-chk "%rd9" am)
+                        (align-chk "%rd10" am) (align-chk "%rd11" 3) (align-chk "%rd12" 3))))
+      (cat-lines
+        (list
+          (head (wukong-concat-res-ln-bwd-name dt) (decl-params ps) 256 64)
+          (load-params ps 1 80 40)
+          (map-ins '("add.u32 %r85, %r81, %r82" "mul.wide.u32 %rd39, %r80, %r85"))
+          (guard needs extra)
+          (map-ins '("cvt.u32.u64 %r86, %rd39"
+                     "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "cvt.rn.f32.u32 %f10, %r83" "rcp.rn.f32 %f11, %f10"
+                     "mul.lo.u32 %r3, %r1, %r83"
+                     "mov.u32 %r4, %r2"))
+          (list "Lcb_z:" (ins "setp.ge.u32 %p0, %r4, %r83") (ins "@%p0 bra Lcb_zd")
+                (ins "add.u32 %r5, %r3, %r4"))
+          (addr "%rd32" "%rd11" "%r5" 4)
+          (addr "%rd33" "%rd12" "%r5" 4)
+          (list (ins "st.global.f32 [%rd32], 0f00000000")
+                (ins "st.global.f32 [%rd33], 0f00000000")
+                (ins "add.u32 %r4, %r4, 256") (ins "bra Lcb_z") "Lcb_zd:")
+          (split-range-u64 "%r86" "%r84")
+          (list "Lcb_rlp:" (ins "setp.ge.u32 %p0, %r7, %r8") (ins "@%p0 bra Lcb_end")
+                (ins "div.u32 %r9, %r7, %r85") (ins "rem.u32 %r10, %r7, %r85")
+                (ins "mul.lo.u32 %r11, %r7, %r83")
+                (ins "setp.lt.u32 %p20, %r10, %r81")
+                (ins "sub.u32 %r12, %r10, %r81")
+                (ins "mad.lo.u32 %r13, %r9, %r81, %r10")
+                (ins "mad.lo.u32 %r14, %r9, %r82, %r12")
+                (ins "selp.u32 %r15, %r13, %r14, %p20")
+                (ins "mul.lo.u32 %r15, %r15, %r83"))
+          (addr "%rd13" "%rd2" "%r15" esz)
+          (addr "%rd14" "%rd3" "%r15" esz)
+          (addr "%rd15" "%rd8" "%r15" esz)
+          (addr "%rd16" "%rd9" "%r15" esz)
+          (addr "%rd32" "%rd6" "%r7" 4)
+          (addr "%rd33" "%rd7" "%r7" 4)
+          (map-ins '("selp.u64 %rd17, %rd13, %rd14, %p20"
+                     "selp.u64 %rd18, %rd15, %rd16, %p20"
+                     "ld.global.nc.f32 %f12, [%rd32]" "ld.global.nc.f32 %f13, [%rd33]"
+                     "mov.f32 %f0, 0f00000000" "mov.f32 %f1, 0f00000000" "mov.u32 %r4, %r2"))
+          (list "Lcb_p1:" (ins "setp.ge.u32 %p1, %r4, %r83") (ins "@%p1 bra Lcb_p1d")
+                (ins "add.u32 %r16, %r11, %r4"))
+          (ld-elem dt "%f2" "%rd1" "%r16")
+          (ld-elem dt "%f3" "%rd17" "%r4")
+          (ld-elem dt "%f4" "%rd4" "%r16")
+          (addr "%rd32" "%rd5" "%r4" 4)
+          (map-ins '("ld.global.nc.f32 %f5, [%rd32]"
+                     "add.rn.f32 %f3, %f3, %f4" "sub.rn.f32 %f3, %f3, %f12"
+                     "mul.rn.f32 %f3, %f3, %f13" "mul.rn.f32 %f6, %f2, %f5"
+                     "add.rn.f32 %f0, %f0, %f6" "fma.rn.f32 %f1, %f6, %f3, %f1"
+                     "add.u32 %r4, %r4, 256"))
+          (list (ins "bra Lcb_p1") "Lcb_p1d:")
+          (block-sum256 "%f0" "Lcb_ds")
+          (block-sum256 "%f1" "Lcb_db")
+          (list (ins "mov.u32 %r4, %r2")
+                "Lcb_p2:" (ins "setp.ge.u32 %p1, %r4, %r83") (ins "@%p1 bra Lcb_rnxt")
+                (ins "add.u32 %r16, %r11, %r4") (ins "add.u32 %r17, %r3, %r4"))
+          (ld-elem dt "%f2" "%rd1" "%r16")
+          (ld-elem dt "%f3" "%rd17" "%r4")
+          (ld-elem dt "%f4" "%rd4" "%r16")
+          (addr "%rd32" "%rd5" "%r4" 4)
+          (map-ins '("ld.global.nc.f32 %f5, [%rd32]"
+                     "add.rn.f32 %f3, %f3, %f4" "sub.rn.f32 %f3, %f3, %f12"
+                     "mul.rn.f32 %f3, %f3, %f13"
+                     "mul.rn.f32 %f6, %f2, %f5"
+                     "fma.rn.f32 %f7, %f3, %f1, %f0" "mul.rn.f32 %f7, %f7, %f11"
+                     "sub.rn.f32 %f6, %f6, %f7" "mul.rn.f32 %f6, %f6, %f13"))
+          (st-elem dt "%rd10" "%r16" "%f6")
+          (st-elem dt "%rd18" "%r4" "%f6")
+          (addr "%rd32" "%rd11" "%r17" 4)
+          (addr "%rd33" "%rd12" "%r17" 4)
+          (map-ins '("ld.global.f32 %f8, [%rd32]" "ld.global.f32 %f9, [%rd33]"
+                     "fma.rn.f32 %f8, %f2, %f3, %f8" "add.rn.f32 %f9, %f9, %f2"
+                     "st.global.f32 [%rd32], %f8" "st.global.f32 [%rd33], %f9"
+                     "add.u32 %r4, %r4, 256"))
+          (list (ins "bra Lcb_p2") "Lcb_rnxt:"
+                (ins "bar.sync 0") (ins "add.u32 %r7, %r7, 1") (ins "bra Lcb_rlp")
+                "Lcb_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-concat-res-ln-bwd targeting arch ("sm_80" or "sm_90").
+  (def wukong-concat-res-ln-bwd-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "wukong-concat-res-ln-bwd-ptx-for" dt)))
+      (wukong-ptx-module-for arch (list (concat-res-ln-bwd-entry dt)))))
+
+  ;; Portable sm_80 PTX module for wukong-concat-res-ln-bwd.
+  (def wukong-concat-res-ln-bwd-ptx ((dt sym)) -> str (wukong-concat-res-ln-bwd-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 7: wukong-fmb-ln-act-bwd-ptx (0-atomic split-row FMB LN+Act backward)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of wukong-fmb-ln-act-bwd.
+  (def wukong-fmb-ln-act-bwd-name ((dt sym) (act sym)) -> str
+    (let ((_d (check-dt! "wukong-fmb-ln-act-bwd-name" dt))
+          (_a (check-act! "wukong-fmb-ln-act-bwd-name" act)))
+      (cat "wukong_fmb_ln_" (str act) "_bwd_" (str dt))))
+
+  ;; Block thread count of wukong-fmb-ln-act-bwd.
+  (def wukong-fmb-ln-act-bwd-threads () -> i64 256)
+
+  ;; Grid dims (S 1 1) for wukong-fmb-ln-act-bwd on S split tiles.
+  (def wukong-fmb-ln-act-bwd-grid ((splits i64)) -> (list i64) (list splits 1 1))
+
+  ;; Emits dpre = dh * act'(pre) into dst (inputs: dh, pre; clobbers %f44, %f45, %p24; NaN-preserving, +-Inf safe).
+  (def- apply-act-bwd ((act sym) (dst str) (dh str) (pre str)) -> (list str)
+    (if (eq act 'silu)
+      (list (ins (cat "neg.f32 %f44, " pre))
+            (ins "mul.rn.f32 %f44, %f44, 0f3FB8AA3B")
+            (ins "ex2.approx.f32 %f44, %f44")
+            (ins "add.rn.f32 %f44, %f44, 0f3F800000")
+            (ins "rcp.rn.f32 %f44, %f44")
+            (ins "sub.rn.f32 %f45, 0f3F800000, %f44")
+            (ins (cat "fma.rn.f32 %f45, " pre ", %f45, 0f3F800000"))
+            (ins "mul.rn.f32 %f44, %f44, %f45")
+            (ins (cat "setp.lt.f32 %p24, " pre ", 0fC2B00000"))
+            (ins "selp.f32 %f44, 0f00000000, %f44, %p24")
+            (ins (cat "setp.gt.f32 %p24, " pre ", 0f42B00000"))
+            (ins "selp.f32 %f44, 0f3F800000, %f44, %p24")
+            (ins (cat "mul.rn.f32 " dst ", " dh ", %f44")))
+      (list (ins (cat "setp.gt.f32 %p24, " pre ", 0f00000000"))
+            (ins (cat "selp.f32 " dst ", " dh ", 0f00000000, %p24"))
+            (ins (cat "setp.nan.f32 %p24, " pre ", " pre))
+            (ins (cat "selp.f32 " dst ", " pre ", " dst ", %p24")))))
+
+  ;; Emits PTX entry lines for wukong-fmb-ln-act-bwd (Stage 1: dZ + split partials, 0 atomics).
+  ;; Params: dh [B*NK], z [B*NK], w [NK] f32, b [NK] f32, mean [B] f32, rstd [B] f32,
+  ;;         dz [B*NK], pdw [S*NK] f32, pdb [S*NK] f32, B, NK, S.
+  (def- fmb-ln-act-bwd-entry ((dt sym) (act sym)) -> (list str)
+    (let* ((ps (list '(s . "dh") '(s . "z") '(s . "w") '(s . "b") '(s . "mean") '(s . "rstd")
+                     '(s . "dz") '(s . "pdw") '(s . "pdb")
+                     '(u32 . "B") '(u32 . "NK") '(u32 . "S")))
+           ;; %rd1=dh %rd2=z %rd3=w %rd4=b %rd5=mean %rd6=rstd %rd7=dz %rd8=pdw %rd9=pdb
+           ;; %r80=B %r81=NK %r82=S
+           (am (fx- (dt-esz dt) 1))
+           (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r80" "%r81")
+                        '("%rd22" "%r81") '("%rd23" "%r81")
+                        '("%rd24" "%r80") '("%rd25" "%r80")
+                        '("%rd26" "%r80" "%r81") '("%rd27" "%r82" "%r81") '("%rd28" "%r82" "%r81")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
+                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, %r80")
+                        '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r82")
+                        (align-chk "%rd1" am) (align-chk "%rd2" am) (align-chk "%rd3" 3)
+                        (align-chk "%rd4" 3) (align-chk "%rd5" 3) (align-chk "%rd6" 3)
+                        (align-chk "%rd7" am) (align-chk "%rd8" 3) (align-chk "%rd9" 3))))
+      (cat-lines
+        (list
+          (head (wukong-fmb-ln-act-bwd-name dt act) (decl-params ps) 256 64)
+          (load-params ps 1 80 40)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                     "cvt.rn.f32.u32 %f10, %r81" "rcp.rn.f32 %f11, %f10"
+                     "mul.lo.u32 %r3, %r1, %r81" "mov.u32 %r4, %r2"))
+          (list "Lfb_z:" (ins "setp.ge.u32 %p0, %r4, %r81") (ins "@%p0 bra Lfb_zd")
+                (ins "add.u32 %r5, %r3, %r4"))
+          (addr "%rd32" "%rd8" "%r5" 4)
+          (addr "%rd33" "%rd9" "%r5" 4)
+          (list (ins "st.global.f32 [%rd32], 0f00000000")
+                (ins "st.global.f32 [%rd33], 0f00000000")
+                (ins "add.u32 %r4, %r4, 256") (ins "bra Lfb_z") "Lfb_zd:")
+          (split-range-u64 "%r80" "%r82")
+          (list "Lfb_rlp:" (ins "setp.ge.u32 %p0, %r7, %r8") (ins "@%p0 bra Lfb_end")
+                (ins "mul.lo.u32 %r9, %r7, %r81"))
+          (addr "%rd32" "%rd5" "%r7" 4)
+          (addr "%rd33" "%rd6" "%r7" 4)
+          (map-ins '("ld.global.nc.f32 %f12, [%rd32]" "ld.global.nc.f32 %f13, [%rd33]"
+                     "mov.f32 %f0, 0f00000000" "mov.f32 %f1, 0f00000000" "mov.u32 %r4, %r2"))
+          (list "Lfb_p1:" (ins "setp.ge.u32 %p1, %r4, %r81") (ins "@%p1 bra Lfb_p1d")
+                (ins "add.u32 %r10, %r9, %r4"))
+          (ld-elem dt "%f2" "%rd1" "%r10")
+          (ld-elem dt "%f3" "%rd2" "%r10")
+          (addr "%rd32" "%rd3" "%r4" 4)
+          (addr "%rd33" "%rd4" "%r4" 4)
+          (map-ins '("ld.global.nc.f32 %f4, [%rd32]" "ld.global.nc.f32 %f5, [%rd33]"
+                     "sub.rn.f32 %f3, %f3, %f12" "mul.rn.f32 %f3, %f3, %f13"
+                     "fma.rn.f32 %f6, %f3, %f4, %f5"))
+          (apply-act-bwd act "%f7" "%f2" "%f6")
+          (map-ins '("mul.rn.f32 %f8, %f7, %f4"
+                     "add.rn.f32 %f0, %f0, %f8" "fma.rn.f32 %f1, %f8, %f3, %f1"
+                     "add.u32 %r4, %r4, 256"))
+          (list (ins "bra Lfb_p1") "Lfb_p1d:")
+          (block-sum256 "%f0" "Lfb_ds")
+          (block-sum256 "%f1" "Lfb_db")
+          (list (ins "mov.u32 %r4, %r2")
+                "Lfb_p2:" (ins "setp.ge.u32 %p1, %r4, %r81") (ins "@%p1 bra Lfb_rnxt")
+                (ins "add.u32 %r10, %r9, %r4") (ins "add.u32 %r11, %r3, %r4"))
+          (ld-elem dt "%f2" "%rd1" "%r10")
+          (ld-elem dt "%f3" "%rd2" "%r10")
+          (addr "%rd32" "%rd3" "%r4" 4)
+          (addr "%rd33" "%rd4" "%r4" 4)
+          (map-ins '("ld.global.nc.f32 %f4, [%rd32]" "ld.global.nc.f32 %f5, [%rd33]"
+                     "sub.rn.f32 %f3, %f3, %f12" "mul.rn.f32 %f3, %f3, %f13"
+                     "fma.rn.f32 %f6, %f3, %f4, %f5"))
+          (apply-act-bwd act "%f7" "%f2" "%f6")
+          (map-ins '("mul.rn.f32 %f8, %f7, %f4"
+                     "fma.rn.f32 %f9, %f3, %f1, %f0" "mul.rn.f32 %f9, %f9, %f11"
+                     "sub.rn.f32 %f8, %f8, %f9" "mul.rn.f32 %f8, %f8, %f13"))
+          (st-elem dt "%rd7" "%r10" "%f8")
+          (addr "%rd32" "%rd8" "%r11" 4)
+          (addr "%rd33" "%rd9" "%r11" 4)
+          (map-ins '("ld.global.f32 %f14, [%rd32]" "ld.global.f32 %f15, [%rd33]"
+                     "fma.rn.f32 %f14, %f7, %f3, %f14" "add.rn.f32 %f15, %f15, %f7"
+                     "st.global.f32 [%rd32], %f14" "st.global.f32 [%rd33], %f15"
+                     "add.u32 %r4, %r4, 256"))
+          (list (ins "bra Lfb_p2") "Lfb_rnxt:"
+                (ins "bar.sync 0") (ins "add.u32 %r7, %r7, 1") (ins "bra Lfb_rlp")
+                "Lfb_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for wukong-fmb-ln-act-bwd targeting arch ("sm_80" or "sm_90").
+  (def wukong-fmb-ln-act-bwd-ptx-for ((arch str) (dt sym) (act sym)) -> str
+    (let ((_d (check-dt! "wukong-fmb-ln-act-bwd-ptx-for" dt))
+          (_a (check-act! "wukong-fmb-ln-act-bwd-ptx-for" act)))
+      (wukong-ptx-module-for arch (list (fmb-ln-act-bwd-entry dt act)))))
+
+  ;; Portable sm_80 PTX module for wukong-fmb-ln-act-bwd.
+  (def wukong-fmb-ln-act-bwd-ptx ((dt sym) (act sym)) -> str (wukong-fmb-ln-act-bwd-ptx-for "sm_80" dt act))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure CUDA-Graph PLAN_CREATE builders & effect-polymorphic lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pure compiled plan: PLAN_CREATE lines, output register indices, names, and named reg map.
+  (struct WukongPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle returned by wukong-plan-compile! / wukong-train-plan-compile!.
+  (struct WukongHandle (pid i64) (plan WukongPlan) (kids (map str i64)))
+
+  ;; Emitted plan lines (reversed) and next register index.
+  (struct Wpe (rev (list str)) (n i64))
+
+  ;; Saved forward layer activation register refs for backward pass.
+  (struct WLayerAct
+    (rx str) (wyb str) (wcb str) (y str) (z str) (h str)
+    (fm str) (fr str) (fmb-out str) (lcb-out str) (om str) (or0 str))
+
+  ;; Appends one PLAN_CREATE op line.
+  (def- emit ((p Wpe) (line str)) -> Wpe
+    (make-wpe (cons line (wpe-rev p)) (fx+ (wpe-n p) 1)))
+
+  ;; Most recently emitted register index.
+  (def- last-reg ((p Wpe)) -> i64 (fx- (wpe-n p) 1))
+
+  ;; Register reference token "r:<i>".
+  (def- rref ((i i64)) -> str (cat "r:" (str i)))
+
+  ;; Emits ALLOC dt n [UNINIT].
+  (def- alloc ((p Wpe) (dt sym) (n i64) (zero bool)) -> Wpe
+    (emit p (cat "ALLOC " (str dt) " " (str n) (if zero "" " UNINIT"))))
+
+  ;; Emits BMM a b batch m n k ta tb.
+  (def- bmm ((p Wpe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Wpe
+    (emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
+
+  ;; Emits LT_GEMM none (when aligned) or GEMM (for odd shapes) a b m n k ta tb.
+  (def- gemm ((p Wpe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Wpe
+    (let ((tas (if ta "1" "0")) (tbs (if tb "1" "0")))
+      (if (and (fx= (fxmod n 8) 0) (fx= (fxmod k 8) 0))
+        (emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))
+        (emit p (string-join (list "GEMM" a b (str m) (str n) (str k) tas tbs) " ")))))
+
+  ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
+  (def- klaunch ((p Wpe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> Wpe
+    (let ((kid (map-get-or kids name -1)))
+      (if (fx< kid 1)
+        (error (cat "wukong-plan-build: missing kernel id for " name))
+        (emit p (string-join
+                  (append (list "KERNEL_LAUNCH" (str kid)
+                                (str (car grid)) (str (car (cdr grid))) (str (car (cdr (cdr grid))))
+                                (str bx) "1" "1" "0" (str (length args)))
+                          args)
+                  " ")))))
+
+  ;; Looks up a required input ref, failing closed if absent.
+  (def- ref-of ((refs (map str str)) (k str)) -> str
+    (let ((v (map-get-or refs k "")))
+      (if (fx> (len v) 0) v (error (cat "wukong-plan-build: missing input ref for " k)))))
+
+  ;; Per-layer parameter or gradient key "l<l>_<name>".
+  (def wukong-layer-key ((l i64) (name str)) -> str
+    (cat "l" (str l) "_" name))
+
+  ;; Appends per-layer keys for layers [l, total).
+  (def- layer-keys-acc ((l i64) (total i64) (names (list str)) (acc (list str))) -> (list str)
+    (if (fx>= l total) (reverse acc)
+      (layer-keys-acc (fx+ l 1) total names (append-layer-names l names acc))))
+
+  ;; Prepends l<l>_<name> for each name in names onto acc.
+  (def- append-layer-names ((l i64) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) acc
+      (append-layer-names l (cdr names) (cons (wukong-layer-key l (car names)) acc))))
+
+  ;; Ordered input keys for forward plan: x + per-layer weights/biases.
+  (def wukong-fwd-input-keys ((c WukongCfg)) -> (list str)
+    (let ((_c (check-cfg! "wukong-fwd-input-keys" c)))
+      (cons "x" (layer-keys-acc 0 (wukongcfg-layers c)
+                                (list "w_y" "w_c" "w_proj" "w_fmb" "b_fmb" "w_out" "b_out") nil))))
+
+  ;; Ordered output keys for forward plan.
+  (def wukong-fwd-output-keys ((c WukongCfg)) -> (list str)
+    (let ((_c (check-cfg! "wukong-fwd-output-keys" c))) (list "x_out")))
+
+  ;; Ordered input keys for training (forward + backward) plan: forward inputs + dx_out.
+  (def wukong-train-input-keys ((c WukongCfg)) -> (list str)
+    (append (wukong-fwd-input-keys c) (list "dx_out")))
+
+  ;; Ordered output keys for training plan: x_out, dx, + per-layer parameter gradients.
+  (def wukong-train-output-keys ((c WukongCfg)) -> (list str)
+    (let ((_c (check-cfg! "wukong-train-output-keys" c)))
+      (append (list "x_out" "dx")
+              (layer-keys-acc 0 (wukongcfg-layers c)
+                              (list "dw_y" "dw_c" "dw_proj" "dw_fmb" "db_fmb" "dw_out" "db_out") nil))))
+
+  ;; Forward PTX kernels required by wukong-fwd-plan-build for cfg targeting arch.
+  (def wukong-fwd-kernels-for ((arch str) (c WukongCfg)) -> (list WukongKSpec)
+    (let* ((_a (check-arch! "wukong-fwd-kernels-for" arch))
+           (_c (check-cfg! "wukong-fwd-kernels-for" c))
+           (dt (wukongcfg-dt c)) (act (wukongcfg-act c)))
+      (list (make-wukongkspec (wukong-bcast-mat-name dt) (wukong-bcast-mat-ptx-for arch dt) 256)
+            (make-wukongkspec (wukong-fmb-ln-act-name dt act) (wukong-fmb-ln-act-ptx-for arch dt act) 256)
+            (make-wukongkspec (wukong-concat-res-ln-name dt) (wukong-concat-res-ln-ptx-for arch dt) 256))))
+
+  ;; Portable sm_80 forward PTX kernels for cfg.
+  (def wukong-fwd-kernels ((c WukongCfg)) -> (list WukongKSpec)
+    (wukong-fwd-kernels-for "sm_80" c))
+
+  ;; Forward + backward PTX kernels required by wukong-train-plan-build for cfg targeting arch.
+  (def wukong-train-kernels-for ((arch str) (c WukongCfg)) -> (list WukongKSpec)
+    (let* ((_a (check-arch! "wukong-train-kernels-for" arch))
+           (_c (check-cfg! "wukong-train-kernels-for" c))
+           (dt (wukongcfg-dt c)) (act (wukongcfg-act c))
+           (cs-f32 (if (eq dt 'f32) nil
+                     (list (make-wukongkspec (wukong-colsum-s2-name 'f32) (wukong-colsum-s2-ptx-for arch 'f32) 256)))))
+      (append (wukong-fwd-kernels-for arch c)
+              (list (make-wukongkspec (wukong-add4-name dt) (wukong-add4-ptx-for arch dt) 256)
+                    (make-wukongkspec (wukong-colsum-s2-name dt) (wukong-colsum-s2-ptx-for arch dt) 256)
+                    (make-wukongkspec (wukong-concat-res-ln-bwd-name dt) (wukong-concat-res-ln-bwd-ptx-for arch dt) 256)
+                    (make-wukongkspec (wukong-fmb-ln-act-bwd-name dt act) (wukong-fmb-ln-act-bwd-ptx-for arch dt act) 256))
+              cs-f32)))
+
+  ;; Portable sm_80 forward + backward PTX kernels for cfg.
+  (def wukong-train-kernels ((c WukongCfg)) -> (list WukongKSpec)
+    (wukong-train-kernels-for "sm_80" c))
+
+  ;; Builds all dtype-parameterized forward + backward kernel specs for dts.
+  (def- cat-kspecs ((dts (list sym)) (arch str)) -> (list WukongKSpec)
+    (if (null dts) nil
+      (let ((dt (car dts)))
+        (append (list (make-wukongkspec (wukong-bcast-mat-name dt) (wukong-bcast-mat-ptx-for arch dt) 256)
+                      (make-wukongkspec (wukong-fmb-ln-act-name dt 'silu) (wukong-fmb-ln-act-ptx-for arch dt 'silu) 256)
+                      (make-wukongkspec (wukong-fmb-ln-act-name dt 'relu) (wukong-fmb-ln-act-ptx-for arch dt 'relu) 256)
+                      (make-wukongkspec (wukong-concat-res-ln-name dt) (wukong-concat-res-ln-ptx-for arch dt) 256)
+                      (make-wukongkspec (wukong-add4-name dt) (wukong-add4-ptx-for arch dt) 256)
+                      (make-wukongkspec (wukong-colsum-s2-name dt) (wukong-colsum-s2-ptx-for arch dt) 256)
+                      (make-wukongkspec (wukong-concat-res-ln-bwd-name dt) (wukong-concat-res-ln-bwd-ptx-for arch dt) 256)
+                      (make-wukongkspec (wukong-fmb-ln-act-bwd-name dt 'silu) (wukong-fmb-ln-act-bwd-ptx-for arch dt 'silu) 256)
+                      (make-wukongkspec (wukong-fmb-ln-act-bwd-name dt 'relu) (wukong-fmb-ln-act-bwd-ptx-for arch dt 'relu) 256))
+                (cat-kspecs (cdr dts) arch)))))
+
+  ;; Every forward + backward PTX kernel variant for arch (27 kernels for ptxas verification).
+  (def wukong-all-kernels-for ((arch str)) -> (list WukongKSpec)
+    (let ((_a (check-arch! "wukong-all-kernels-for" arch)))
+      (cat-kspecs (list 'f32 'bf16 'f16) arch)))
+
+  ;; Emits one Wukong-FM forward layer l, returning (list p-new x-next-reg WLayerAct).
+  (def- emit-fwd-layer ((p0 Wpe) (c WukongCfg) (kids (map str i64)) (refs (map str str)) (l i64) (rx str)) -> (list any)
+    (let* ((dt (wukongcfg-dt c)) (dts (str dt)) (act (wukongcfg-act c))
+           (bb (wukongcfg-b-sz c)) (nn (wukongcfg-n-tok c)) (dd (wukongcfg-d-dim c))
+           (kk (wukongcfg-k-rank c)) (nf (wukongcfg-n-fmb c)) (nl (wukongcfg-n-lcb c))
+           (nk (fx* nn kk)) (nfd (fx* nf dd)) (bn (fx* bb nn)) (eps-h (f32-hex (wukongcfg-eps c)))
+           (rwy (ref-of refs (wukong-layer-key l "w_y")))
+           (rwc (ref-of refs (wukong-layer-key l "w_c")))
+           (rwp (ref-of refs (wukong-layer-key l "w_proj")))
+           (rwf (ref-of refs (wukong-layer-key l "w_fmb")))
+           (rbf (ref-of refs (wukong-layer-key l "b_fmb")))
+           (rwo (ref-of refs (wukong-layer-key l "w_out")))
+           (rbo (ref-of refs (wukong-layer-key l "b_out")))
+           ;; 1. FMB: Y = W_y @ X ([B, K, D]), Z = X @ Y^T ([B, N, K]).
+           (p1 (alloc p0 dt (fx* bb (fx* kk nn)) nil)) (r-wyb (rref (last-reg p1)))
+           (p2 (klaunch p1 kids (wukong-bcast-mat-name dt) (wukong-bcast-mat-grid bb (fx* kk nn)) 256
+                        (list (cat "r:" dts ":" rwy) (cat "w:" dts ":" r-wyb)
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str (fx* kk nn))))))
+           (p3 (bmm p2 r-wyb rx bb kk dd nn nil nil)) (r-y (rref (last-reg p3)))
+           (p4 (bmm p3 rx r-y bb nn kk dd nil t)) (r-z (rref (last-reg p4)))
+           ;; 2. Fused FMB flatten [B, NK] -> FP32 LayerNorm -> SiLU/ReLU.
+           (p5 (alloc p4 dt (fx* bb nk) nil)) (r-h (rref (last-reg p5)))
+           (p6 (alloc p5 'f32 bb nil)) (r-fm (rref (last-reg p6)))
+           (p7 (alloc p6 'f32 bb nil)) (r-fr (rref (last-reg p7)))
+           (p8 (klaunch p7 kids (wukong-fmb-ln-act-name dt act) (wukong-fmb-ln-act-grid bb) 256
+                        (list (cat "r:" dts ":" r-z) (cat "r:f32:" rwf) (cat "r:f32:" rbf)
+                              (cat "w:" dts ":" r-h) (cat "w:f32:" r-fm) (cat "w:f32:" r-fr)
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str nk)) (cat "s:f32:" eps-h))))
+           ;; 3. FMB projection [B, NK] -> [B, Nfmb*D].
+           (p9 (gemm p8 r-h rwp bb nfd nk nil t)) (r-fmb (rref (last-reg p9)))
+           ;; 4. LCB: C = W_c @ X ([B, Nlcb, D]).
+           (p10 (alloc p9 dt (fx* bb (fx* nl nn)) nil)) (r-wcb (rref (last-reg p10)))
+           (p11 (klaunch p10 kids (wukong-bcast-mat-name dt) (wukong-bcast-mat-grid bb (fx* nl nn)) 256
+                         (list (cat "r:" dts ":" rwc) (cat "w:" dts ":" r-wcb)
+                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str (fx* nl nn))))))
+           (p12 (bmm p11 r-wcb rx bb nl dd nn nil nil)) (r-lcb (rref (last-reg p12)))
+           ;; 5. Fused Combine [FMB || LCB] + X_res -> FP32 LayerNorm -> X_next.
+           (p13 (alloc p12 dt (fx* bn dd) nil)) (xn-i (last-reg p13)) (r-xn (rref xn-i))
+           (p14 (alloc p13 'f32 bn nil)) (r-om (rref (last-reg p14)))
+           (p15 (alloc p14 'f32 bn nil)) (r-or (rref (last-reg p15)))
+           (p16 (klaunch p15 kids (wukong-concat-res-ln-name dt) (wukong-concat-res-ln-grid bb nf nl) 256
+                         (list (cat "r:" dts ":" r-fmb) (cat "r:" dts ":" r-lcb) (cat "r:" dts ":" rx)
+                               (cat "r:f32:" rwo) (cat "r:f32:" rbo) (cat "w:" dts ":" r-xn)
+                               (cat "w:f32:" r-om) (cat "w:f32:" r-or)
+                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str nf))
+                               (cat "s:u32:" (str nl)) (cat "s:u32:" (str dd)) (cat "s:f32:" eps-h)))))
+      (list p16 xn-i (make-wlayeract rx r-wyb r-wcb r-y r-z r-h r-fm r-fr r-fmb r-lcb r-om r-or))))
+
+  ;; Loops forward layers [l, L), returning (list p-end x-out-reg acts-rev).
+  (def- emit-fwd-layers ((p Wpe) (c WukongCfg) (kids (map str i64)) (refs (map str str))
+                         (l i64) (rx str) (x-reg i64) (acts (list WLayerAct))) -> (list any)
+    (if (fx>= l (wukongcfg-layers c))
+      (list p x-reg acts)
+      (let* ((res (emit-fwd-layer p c kids refs l rx))
+             (p1 (car res)) (xi (car (cdr res))) (act (car (cdr (cdr res)))))
+        (emit-fwd-layers p1 c kids refs (fx+ l 1) (rref xi) xi (cons act acts)))))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for L >= 1 Wukong-FM forward layers.
+  (def wukong-fwd-plan-build ((c WukongCfg) (kids (map str i64)) (refs (map str str))) -> WukongPlan
+    (let* ((_c (check-cfg! "wukong-fwd-plan-build" c))
+           (rx (ref-of refs "x"))
+           (res (emit-fwd-layers (make-wpe nil 0) c kids refs 0 rx -1 nil))
+           (pe (car res)) (x-out (car (cdr res))))
+      (make-wukongplan (reverse (wpe-rev pe)) (list x-out) (list "x_out") (put (map) "x_out" x-out))))
+
+  ;; Emits deterministic Stage-2 colsum [S, C] -> [C] in dtype dt, returning (cons p-new out-reg).
+  (def- emit-colsum ((p0 Wpe) (kids (map str i64)) (dt sym) (in-r str) (s i64) (cols i64)) -> (pair Wpe i64)
+    (let* ((dts (str dt))
+           (p1 (alloc p0 dt cols nil)) (oi (last-reg p1))
+           (p2 (klaunch p1 kids (wukong-colsum-s2-name dt) (wukong-colsum-s2-grid cols) 256
+                        (list (cat "r:" dts ":" in-r) (cat "w:" dts ":" (rref oi))
+                              (cat "s:u32:" (str s)) (cat "s:u32:" (str cols))))))
+      (cons p2 oi)))
+
+  ;; Emits one Wukong-FM backward layer l, returning (list p-new dx-reg grad-regs-list).
+  (def- emit-bwd-layer ((p0 Wpe) (c WukongCfg) (kids (map str i64)) (refs (map str str))
+                        (l i64) (la WLayerAct) (rdx-next str)) -> (list any)
+    (let* ((dt (wukongcfg-dt c)) (dts (str dt)) (act (wukongcfg-act c))
+           (bb (wukongcfg-b-sz c)) (nn (wukongcfg-n-tok c)) (dd (wukongcfg-d-dim c))
+           (kk (wukongcfg-k-rank c)) (nf (wukongcfg-n-fmb c)) (nl (wukongcfg-n-lcb c))
+           (nk (fx* nn kk)) (nfd (fx* nf dd)) (bn (fx* bb nn))
+           (so (wukong-num-splits bn dd)) (sf (wukong-num-splits bb nk))
+           (rwp (ref-of refs (wukong-layer-key l "w_proj")))
+           (rwf (ref-of refs (wukong-layer-key l "w_fmb")))
+           (rbf (ref-of refs (wukong-layer-key l "b_fmb")))
+           (rwo (ref-of refs (wukong-layer-key l "w_out")))
+           ;; B1. Concat+Res+LN backward (Stage 1 + Stage 2 colsum).
+           (p1 (alloc p0 dt (fx* bb nfd) nil)) (r-dfmb (rref (last-reg p1)))
+           (p2 (alloc p1 dt (fx* bb (fx* nl dd)) nil)) (r-dlcb (rref (last-reg p2)))
+           (p3 (alloc p2 dt (fx* bn dd) nil)) (r-dxres (rref (last-reg p3)))
+           (p4 (alloc p3 'f32 (fx* so dd) nil)) (r-pdwo (rref (last-reg p4)))
+           (p5 (alloc p4 'f32 (fx* so dd) nil)) (r-pdbo (rref (last-reg p5)))
+           (p6 (klaunch p5 kids (wukong-concat-res-ln-bwd-name dt) (wukong-concat-res-ln-bwd-grid so) 256
+                        (list (cat "r:" dts ":" rdx-next) (cat "r:" dts ":" (wlayeract-fmb-out la))
+                              (cat "r:" dts ":" (wlayeract-lcb-out la)) (cat "r:" dts ":" (wlayeract-rx la))
+                              (cat "r:f32:" rwo) (cat "r:f32:" (wlayeract-om la)) (cat "r:f32:" (wlayeract-or0 la))
+                              (cat "w:" dts ":" r-dfmb) (cat "w:" dts ":" r-dlcb) (cat "w:" dts ":" r-dxres)
+                              (cat "w:f32:" r-pdwo) (cat "w:f32:" r-pdbo)
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str nf))
+                              (cat "s:u32:" (str nl)) (cat "s:u32:" (str dd)) (cat "s:u32:" (str so)))))
+           (cwo (emit-colsum p6 kids 'f32 r-pdwo so dd)) (p7 (car cwo)) (dwo-i (cdr cwo))
+           (cbo (emit-colsum p7 kids 'f32 r-pdbo so dd)) (p8 (car cbo)) (dbo-i (cdr cbo))
+           ;; B2. LCB backward: dW_c = sum_b (dLCB @ X^T), dX_lcb = W_c^T @ dLCB.
+           (p9 (bmm p8 r-dlcb (wlayeract-rx la) bb nl nn dd nil t)) (r-dwcb (rref (last-reg p9)))
+           (cwc (emit-colsum p9 kids dt r-dwcb bb (fx* nl nn))) (p10 (car cwc)) (dwc-i (cdr cwc))
+           (p11 (bmm p10 (wlayeract-wcb la) r-dlcb bb nn dd nl t nil)) (r-dxlcb (rref (last-reg p11)))
+           ;; B3. FMB projection backward: dH = dFMB @ W_proj, dW_proj = dFMB^T @ H.
+           (p12 (gemm p11 r-dfmb rwp bb nk nfd nil nil)) (r-dh (rref (last-reg p12)))
+           (p13 (gemm p12 r-dfmb (wlayeract-h la) nfd nk bb t nil)) (dwp-i (last-reg p13))
+           ;; B4. FMB LN+Act backward (Stage 1 + Stage 2 colsum).
+           (p14 (alloc p13 dt (fx* bb nk) nil)) (r-dz (rref (last-reg p14)))
+           (p15 (alloc p14 'f32 (fx* sf nk) nil)) (r-pdwf (rref (last-reg p15)))
+           (p16 (alloc p15 'f32 (fx* sf nk) nil)) (r-pdbf (rref (last-reg p16)))
+           (p17 (klaunch p16 kids (wukong-fmb-ln-act-bwd-name dt act) (wukong-fmb-ln-act-bwd-grid sf) 256
+                         (list (cat "r:" dts ":" r-dh) (cat "r:" dts ":" (wlayeract-z la))
+                               (cat "r:f32:" rwf) (cat "r:f32:" rbf)
+                               (cat "r:f32:" (wlayeract-fm la)) (cat "r:f32:" (wlayeract-fr la))
+                               (cat "w:" dts ":" r-dz) (cat "w:f32:" r-pdwf) (cat "w:f32:" r-pdbf)
+                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str nk)) (cat "s:u32:" (str sf)))))
+           (cwf (emit-colsum p17 kids 'f32 r-pdwf sf nk)) (p18 (car cwf)) (dwf-i (cdr cwf))
+           (cbf (emit-colsum p18 kids 'f32 r-pdbf sf nk)) (p19 (car cbf)) (dbf-i (cdr cbf))
+           ;; B5. FMB interaction & compression backward + 4-way dX sum.
+           (p20 (bmm p19 r-dz (wlayeract-y la) bb nn dd kk nil nil)) (r-dxz (rref (last-reg p20)))
+           (p21 (bmm p20 r-dz (wlayeract-rx la) bb kk dd nn t nil)) (r-dy (rref (last-reg p21)))
+           (p22 (bmm p21 r-dy (wlayeract-rx la) bb kk nn dd nil t)) (r-dwyb (rref (last-reg p22)))
+           (cwy (emit-colsum p22 kids dt r-dwyb bb (fx* kk nn))) (p23 (car cwy)) (dwy-i (cdr cwy))
+           (p24 (bmm p23 (wlayeract-wyb la) r-dy bb nn dd kk t nil)) (r-dxy (rref (last-reg p24)))
+           (p25 (alloc p24 dt (fx* bn dd) nil)) (dx-i (last-reg p25))
+           (p26 (klaunch p25 kids (wukong-add4-name dt) (wukong-add4-grid (fx* bn dd)) 256
+                         (list (cat "r:" dts ":" r-dxres) (cat "r:" dts ":" r-dxlcb)
+                               (cat "r:" dts ":" r-dxz) (cat "r:" dts ":" r-dxy)
+                               (cat "w:" dts ":" (rref dx-i)) (cat "s:u32:" (str (fx* bn dd)))))))
+      (list p26 dx-i (list dwy-i dwc-i dwp-i dwf-i dbf-i dwo-i dbo-i))))
+
+  ;; Loops backward layers from L-1 down to 0, collecting per-layer grad reg lists in layer 0..L-1 order.
+  (def- emit-bwd-layers ((p Wpe) (c WukongCfg) (kids (map str i64)) (refs (map str str))
+                         (l i64) (acts-rev (list WLayerAct)) (rdx str) (dx-i i64)
+                         (grads-acc (list i64))) -> (list any)
+    (if (null acts-rev)
+      (list p dx-i grads-acc)
+      (let* ((res (emit-bwd-layer p c kids refs l (car acts-rev) rdx))
+             (p1 (car res)) (dxi (car (cdr res))) (gs (car (cdr (cdr res)))))
+        (emit-bwd-layers p1 c kids refs (fx- l 1) (cdr acts-rev) (rref dxi) dxi (append gs grads-acc)))))
+
+  ;; Builds a name -> reg map from parallel lists.
+  (def- zip-regs ((ns (list str)) (rs (list i64)) (acc (map str i64))) -> (map str i64)
+    (if (or (null ns) (null rs)) acc
+      (zip-regs (cdr ns) (cdr rs) (put acc (car ns) (car rs)))))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for full Wukong-FM training (forward + deterministic backward).
+  (def wukong-train-plan-build ((c WukongCfg) (kids (map str i64)) (refs (map str str))) -> WukongPlan
+    (let* ((_c (check-cfg! "wukong-train-plan-build" c))
+           (rx (ref-of refs "x"))
+           (rdx-out (ref-of refs "dx_out"))
+           (fres (emit-fwd-layers (make-wpe nil 0) c kids refs 0 rx -1 nil))
+           (pf (car fres)) (x-out (car (cdr fres))) (acts-rev (car (cdr (cdr fres))))
+           (bres (emit-bwd-layers pf c kids refs (fx- (wukongcfg-layers c) 1) acts-rev rdx-out -1 nil))
+           (pb (car bres)) (dx-i (car (cdr bres))) (gregs (car (cdr (cdr bres))))
+           (out-regs (append (list x-out dx-i) gregs))
+           (out-names (wukong-train-output-keys c)))
+      (make-wukongplan (reverse (wpe-rev pb)) out-regs out-names (zip-regs out-names out-regs (map)))))
+
+  ;; Loads every kernel spec via load-fn (name ptx threads -> (ok . kid)) into a name -> kid map.
+  (def- (load-all-kernels! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                (ks (list WukongKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (wukongkspec-name k))
+             (r (funcall load-fn nm (wukongkspec-ptx k) (wukongkspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0))
+           (cons 'err (cat "wukong-plan-compile!: non-positive kernel id for " nm)))
+          (t (load-all-kernels! load-fn (cdr ks) (put acc nm (cdr r))))))))
+
+  ;; Returns the first missing input ref key in refs, or "" when all keys are present.
+  (def- first-missing-ref ((ks (list str)) (refs (map str str))) -> str
+    (if (null ks) ""
+      (let ((v (map-get-or refs (car ks) "")))
+        (if (fx> (len v) 0) (first-missing-ref (cdr ks) refs) (car ks)))))
+
+  ;; Shared implementation for forward and training plan compilation.
+  (def- (compile-plan-impl! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                 (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                 (c WukongCfg) (refs (map str str)) (n-in i64) (train-p bool))
+    -> (pair sym any) !e
+    (cond
+      ((not (wukong-cfg-ok-p c)) (cons 'err "wukong-plan-compile!: invalid WukongCfg"))
+      ((fx< n-in 0) (cons 'err "wukong-plan-compile!: negative n-in"))
+      (t (let* ((in-ks (if train-p (wukong-train-input-keys c) (wukong-fwd-input-keys c)))
+                (miss (first-missing-ref in-ks refs)))
+           (if (fx> (len miss) 0)
+             (cons 'err (cat "wukong-plan-compile!: missing input ref for " miss))
+             (let* ((ks (if train-p (wukong-train-kernels c) (wukong-fwd-kernels c)))
+                    (kr (load-all-kernels! load-fn ks (map))))
+               (if (eq (car kr) 'err) kr
+                 (let* ((kids (cdr kr))
+                        (plan (if train-p (wukong-train-plan-build c kids refs) (wukong-fwd-plan-build c kids refs)))
+                        (pr (funcall create-fn n-in (wukongplan-out-regs plan) (wukongplan-lines plan))))
+                   (if (eq (car pr) 'err) pr
+                     (cons 'ok (make-wukonghandle (cdr pr) plan kids)))))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable Wukong-FM forward plan via caller-supplied callbacks.
+  (def (wukong-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                  (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                  (c WukongCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (compile-plan-impl! load-fn create-fn c refs n-in nil))
+
+  ;; Compiles a live CUDA-Graph-capturable Wukong-FM training (fwd + bwd) plan via callbacks.
+  (def (wukong-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                        (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                        (c WukongCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (compile-plan-impl! load-fn create-fn c refs n-in t))
+
+  ;; Executes a compiled WukongHandle via run-fn (pid in-hs donate-hs -> (ok . out-hs) | (err . msg)).
+  (def (wukong-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+                              (h WukongHandle) (in-hs (list i64)) (donate-hs (list i64)))
+    -> (pair sym any) !e
+    (funcall run-fn (wukonghandle-pid h) in-hs donate-hs))
+
+  ;; Releases a compiled WukongHandle via free-fn (pid -> (ok . any) | (err . msg)).
+  (def (wukong-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h WukongHandle))
+    -> (pair sym any) !e
+    (funcall free-fn (wukonghandle-pid h)))
+)

@@ -178,7 +178,7 @@ pub fn xae_xat_prescan_def(f: Val, smap: Val) -> Val {
             let tpset = if pairp(hdr) {
                 xae_xat_hdr_tpset_loop(tail(hdr), HashMap::new())
             } else {
-                al_map_get_or(smap, sym("__all_tparams"), HashMap::new())
+                xae_implicit_tpset(smap)
             };
             let after = tail(tail(tail(f)));
             let has_ret = (
@@ -287,11 +287,7 @@ pub fn xae_xat_audit_top_def(f: Val, smap: Val) -> Val {
     } else {
         let args = tail(f);
         let hinfo = xae_parse_fn_hdr(head(args));
-        let tpset = if pairp(head(args)) {
-            al_at(hinfo, 2)
-        } else {
-            al_map_get_or(smap, sym("__all_tparams"), HashMap::new())
-        };
+        let tpset = (if pairp(head(args)) { al_at(hinfo, 2) } else { xae_implicit_tpset(smap) });
         let effset = al_at(hinfo, 4);
         let params = head(tail(args));
         let after = tail(tail(args));
@@ -793,11 +789,7 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         let _sh = xae_t18b_chk_hdr_shorthand(head(args), fname.to_string(), smap);
         let _cns = xae_validate_constraints(cns, fname.to_string(), smap);
         let _wcns = xae_t18b_validate_where_cons(wcons, fname.to_string(), al_at(hinfo, 2), al_at(hinfo, 4), smap);
-        let tpset = if pairp(head(args)) {
-            al_at(hinfo, 2)
-        } else {
-            al_map_get_or(smap, sym("__all_tparams"), HashMap::new())
-        };
+        let tpset = (if pairp(head(args)) { al_at(hinfo, 2) } else { xae_implicit_tpset(smap) });
         let effset = al_at(hinfo, 4);
         let pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset);
         let params = al_at(pinfo, 0);
@@ -1213,7 +1205,7 @@ fn xae_eval_catch_return_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val {
 
 /// Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 /// name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-/// under `__xae_ffi:<name>`.
+/// under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 // local
 fn xae_eval_extern_c(args: Val, genv: Val) -> Val {
     if (!(pairp(args) && symbolp(head(args)) && pairp(tail(args)) && stringp(head(tail(args))))) {
@@ -1236,6 +1228,7 @@ fn xae_eval_extern_c(args: Val, genv: Val) -> Val {
         } else {
             xae_raise(concat("FFI error: duplicate extern-c binding ", aname.to_string(), " with a different C symbol or signature"))
         };
+        let _nth = xae_t21a_chk_extern_name(aname, xae_genv_structs(genv));
         let msg = concat("FFI error: cannot execute extern-c function '", aname.to_string(), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)");
         let clo = xae_make_clo_tr(
             vec![sym("_ffi_args")],
@@ -1514,7 +1507,7 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     } else if __xar_case_k == sym("module") {
         xae_raise("Module error: module must be at top level")
     } else if __xar_case_k == sym("import") {
-        xae_raise("Module error: import must be at top level")
+        xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
     } else if __xar_case_k == sym("__xa_vec_lit") {
         (apply(vec, args), genv)
     } else if __xar_case_k == sym("__xae_b_vec") || __xar_case_k == sym("__xae_b_vecp") || __xar_case_k == sym("__xae_b_vec-len") || __xar_case_k == sym("__xae_b_vec-ref") || __xar_case_k == sym("__xae_b_vec-set") || __xar_case_k == sym("__xae_b_plain-vec-p") || __xar_case_k == sym("__xae_b_raw-f64-struct-p") || __xar_case_k == sym("__xae_b_raw-i64-struct-p") || __xar_case_k == sym("__xae_b_eq") || __xar_case_k == sym("__xae_b_fx=") || __xar_case_k == sym("__xae_b_fx>=") || __xar_case_k == sym("__xae_b_fx<") || __xar_case_k == sym("__xae_b_fx-") || __xar_case_k == sym("__xae_b_fx+") || __xar_case_k == sym("__xae_b_>=") || __xar_case_k == sym("__xae_b_<") || __xar_case_k == sym("__xae_b_numberp") {

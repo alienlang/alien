@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3465,6 +3465,24 @@ func xaAirRaCspInsts(minsts any, i any, n any, blkStart any, acc any) any {
 			func() any { if ((alVecRef(alVecRef(minsts, i), 4) & 256) == 0) { return acc }; return alCons(alWrap((blkStart + alWrap((2 * alWrap((i + 1)))))), acc) }(),
 		)
 	}
+}
+
+// Whether `val` spills may take GC slots: only when the frame is counted anyway, exactly the frame finalizer's test
+// minus its own GC-slot term. Cold safepoints are left out: a GC-capable one already sets the MIR has-safepoint flag,
+// and a nogc one keeps the frame uncounted, so a GC-slot spill there would force a counted frame on an `r12`/`r13`
+// unlocked no-heap-regs function.
+func xaAirRaAllowGcSpillP(mfn any, catchP any, sps any) any {
+	return alOr(
+		(!(alVecRef(mfn, 4) == nil)),
+		func() any {
+			return alOr(
+				alAnd(catchP, func() any { return (!(alVecRef(mfn, 5) == nil)) }),
+				func() any {
+					return (!(sps == nil))
+				},
+			)
+		},
+	)
 }
 
 // Prepends the partner events of one edge-copy list (`(dst . src)` to `ein`, `(src . dst)` to `eout`; self-copies

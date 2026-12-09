@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_insts/10, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_sub_p/2, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_solve_rpo/9, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5]).
+-export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_insts/10, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_sub_p/2, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_solve_rpo/9, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5]).
 
 %% Tag-0 & constant-i64 helpers
 %% Checks whether an i64 operand is provably a multiple of 8 (low 3 tag bits == 0) for tag0/mask optimizations.
@@ -1005,7 +1005,6 @@ xa_air_opt_l_sr_overflow(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M
 
 %% Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 %% tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-% local
 % -spec xa_air_opt_l_sr_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
 xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, DefM, Subst, Ext, TmpId, Acc, Chg) ->
     case (I >= N) of
@@ -2718,65 +2717,129 @@ xa_air_opt_l_sr_binop_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB
                         xa_air_opt_l_sr_acc(Insts, I, Nins_2, Acc, Chg, true),
                         true
                     );
-                    false -> case (not al_null(xa_air_opt_l_match_bit_reassoc(Opstr, A0, A1, Ca, Cb, DefM, Tag0M))) of
-                        true -> Br = xa_air_opt_l_match_bit_reassoc(Opstr, A0, A1, Ca, Cb, DefM, Tag0M),
-                        Bk = al_car(Br),
-                        Bx = al_nth(1, Br),
-                        Bv = al_nth(2, Br),
-                        case (Bk =:= const) of
-                            true -> Nins_3 = xa_air_mk_inst(Dsts, "l.add", [['imm-i', Bv], ['imm-i', 0]], Facts, Isrc, Attrs),
-                            xa_air_opt_l_sr_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Valtbl,
-                                Blocks,
-                                case (al_mod(Bv, 8) == 0) of
-                                    true -> al_put(Tag0M, D0, true);
-                                    false -> Tag0M
-                                end,
-                                al_put(Ci64M, D0, Bv),
-                                Cb1M,
-                                NotB1M,
-                                DefM,
-                                al_put(Subst, D0, ['imm-i', Bv]),
-                                [
-                                    case al_truthy(xa_air_l_fixnum_fits(Bv)) of
-                                        true -> al_put(Fit61M, D0, true);
-                                        false -> Fit61M
-                                    end,
-                                    AllocM,
-                                    Fstore1
-                                ],
-                                TmpId,
-                                xa_air_opt_l_sr_acc(Insts, I, Nins_3, Acc, Chg, true),
-                                true
-                            );
-                            false -> case (Bk =:= copy) of
-                                true -> Cr_1 = xa_air_opt_l_copy_to_op(D0, Bx, "i64", Valtbl, Tag0M, Ci64M, DefM, Fit61M, Subst),
+                    false -> case (not al_null(xa_air_opt_l_match_mul_k(Opstr, A0, A1, Ca, Cb, DefM, Tag0M))) of
+                        true -> xa_air_opt_l_sr_mul_k(
+                            Insts,
+                            I,
+                            N,
+                            Valtbl,
+                            Blocks,
+                            Tag0M,
+                            Ci64M,
+                            Cb1M,
+                            NotB1M,
+                            DefM,
+                            Subst,
+                            Ext1,
+                            TmpId,
+                            Acc,
+                            Chg,
+                            D0,
+                            Dsts,
+                            Facts,
+                            Isrc,
+                            Attrs,
+                            xa_air_opt_l_match_mul_k(Opstr, A0, A1, Ca, Cb, DefM, Tag0M)
+                        );
+                        false -> case (not al_null(xa_air_opt_l_match_bit_reassoc(Opstr, A0, A1, Ca, Cb, DefM, Tag0M))) of
+                            true -> Br = xa_air_opt_l_match_bit_reassoc(Opstr, A0, A1, Ca, Cb, DefM, Tag0M),
+                            Bk = al_car(Br),
+                            Bx = al_nth(1, Br),
+                            Bv = al_nth(2, Br),
+                            case (Bk =:= const) of
+                                true -> Nins_3 = xa_air_mk_inst(Dsts, "l.add", [['imm-i', Bv], ['imm-i', 0]], Facts, Isrc, Attrs),
                                 xa_air_opt_l_sr_insts(
                                     Insts,
                                     al_wrap((I + 1)),
                                     N,
                                     Valtbl,
                                     Blocks,
-                                    al_nth(1, Cr_1),
-                                    al_nth(2, Cr_1),
+                                    case (al_mod(Bv, 8) == 0) of
+                                        true -> al_put(Tag0M, D0, true);
+                                        false -> Tag0M
+                                    end,
+                                    al_put(Ci64M, D0, Bv),
                                     Cb1M,
                                     NotB1M,
-                                    al_nth(3, Cr_1),
-                                    al_nth(0, Cr_1),
-                                    [al_nth(4, Cr_1), AllocM, Fstore1],
+                                    DefM,
+                                    al_put(Subst, D0, ['imm-i', Bv]),
+                                    [
+                                        case al_truthy(xa_air_l_fixnum_fits(Bv)) of
+                                            true -> al_put(Fit61M, D0, true);
+                                            false -> Fit61M
+                                        end,
+                                        AllocM,
+                                        Fstore1
+                                    ],
                                     TmpId,
-                                    xa_air_opt_l_sr_acc(Insts, I, Ins, Acc, Chg, true),
+                                    xa_air_opt_l_sr_acc(Insts, I, Nins_3, Acc, Chg, true),
                                     true
                                 );
-                                false -> Nins_4 = xa_air_mk_inst(Dsts, Opstr, [Bx, ['imm-i', Bv]], Facts, Isrc, Attrs),
-                                Ndef_1 = xa_air_opt_l_sr_record_bit_def(DefM, D0, Opstr, Bx, ['imm-i', Bv], nil, al_cons(true, Bv), Valtbl),
-                                Nt0 = case (((Opstr =:= "l.shl") andalso (Bv >= 3)) orelse
-                                    ((Opstr =:= "l.and") andalso (al_mod(Bv, 8) == 0))) of
-                                    true -> al_put(Tag0M, D0, true);
-                                    false -> Tag0M
+                                false -> case (Bk =:= copy) of
+                                    true -> Cr_1 = xa_air_opt_l_copy_to_op(D0, Bx, "i64", Valtbl, Tag0M, Ci64M, DefM, Fit61M, Subst),
+                                    xa_air_opt_l_sr_insts(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        Valtbl,
+                                        Blocks,
+                                        al_nth(1, Cr_1),
+                                        al_nth(2, Cr_1),
+                                        Cb1M,
+                                        NotB1M,
+                                        al_nth(3, Cr_1),
+                                        al_nth(0, Cr_1),
+                                        [al_nth(4, Cr_1), AllocM, Fstore1],
+                                        TmpId,
+                                        xa_air_opt_l_sr_acc(Insts, I, Ins, Acc, Chg, true),
+                                        true
+                                    );
+                                    false -> Nins_4 = xa_air_mk_inst(Dsts, Opstr, [Bx, ['imm-i', Bv]], Facts, Isrc, Attrs),
+                                    Ndef_1 = xa_air_opt_l_sr_record_bit_def(DefM, D0, Opstr, Bx, ['imm-i', Bv], nil, al_cons(true, Bv), Valtbl),
+                                    Nt0 = case (((Opstr =:= "l.shl") andalso (Bv >= 3)) orelse
+                                        ((Opstr =:= "l.and") andalso (al_mod(Bv, 8) == 0))) of
+                                        true -> al_put(Tag0M, D0, true);
+                                        false -> Tag0M
+                                    end,
+                                    xa_air_opt_l_sr_insts(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        Valtbl,
+                                        Blocks,
+                                        Nt0,
+                                        Ci64M,
+                                        Cb1M,
+                                        NotB1M,
+                                        Ndef_1,
+                                        Subst,
+                                        Ext1,
+                                        TmpId,
+                                        xa_air_opt_l_sr_acc(Insts, I, Nins_4, Acc, Chg, true),
+                                        true
+                                    )
+                                end
+                            end;
+                            false -> case (not al_null(xa_air_opt_l_match_ctz_bit(Opstr, A0, A1, DefM, Valtbl))) of
+                                true -> Cm = xa_air_opt_l_match_ctz_bit(Opstr, A0, A1, DefM, Valtbl),
+                                WOp = al_cdr(Cm),
+                                Tr = xa_air_opt_fresh_var("_sr_bt_", TmpId, Valtbl),
+                                Tv_1 = al_car(Tr),
+                                I1 = xa_air_mk_inst(
+                                    [[Tv_1, "i64"]],
+                                    case (al_car(Cm) =:= 'set-low0') of
+                                        true -> "l.add";
+                                        false -> "l.sub"
+                                    end,
+                                    [WOp, ['imm-i', 1]],
+                                    nil,
+                                    Isrc,
+                                    nil
+                                ),
+                                I2 = xa_air_mk_inst(Dsts, Opstr, [WOp, [var, Tv_1]], Facts, Isrc, Attrs),
+                                Acc0 = case al_truthy(Chg) of
+                                    true -> Acc;
+                                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
                                 end,
                                 xa_air_opt_l_sr_insts(
                                     Insts,
@@ -2784,83 +2847,44 @@ xa_air_opt_l_sr_binop_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB
                                     N,
                                     Valtbl,
                                     Blocks,
-                                    Nt0,
+                                    Tag0M,
                                     Ci64M,
                                     Cb1M,
                                     NotB1M,
-                                    Ndef_1,
+                                    DefM,
+                                    Subst,
+                                    Ext1,
+                                    al_cdr(Tr),
+                                    [I2 | al_cons(I1, Acc0)],
+                                    true
+                                );
+                                false -> xa_air_opt_l_sr_binop_facts(
+                                    Insts,
+                                    I,
+                                    N,
+                                    Valtbl,
+                                    Blocks,
+                                    Tag0M,
+                                    Ci64M,
+                                    Cb1M,
+                                    NotB1M,
+                                    DefM,
                                     Subst,
                                     Ext1,
                                     TmpId,
-                                    xa_air_opt_l_sr_acc(Insts, I, Nins_4, Acc, Chg, true),
-                                    true
+                                    AccKeep,
+                                    NchgKeep,
+                                    D0,
+                                    Opstr,
+                                    Fit61M,
+                                    AllocM,
+                                    Fstore1,
+                                    A0,
+                                    A1,
+                                    Ca,
+                                    Cb
                                 )
                             end
-                        end;
-                        false -> case (not al_null(xa_air_opt_l_match_ctz_bit(Opstr, A0, A1, DefM, Valtbl))) of
-                            true -> Cm = xa_air_opt_l_match_ctz_bit(Opstr, A0, A1, DefM, Valtbl),
-                            WOp = al_cdr(Cm),
-                            Tr = xa_air_opt_fresh_var("_sr_bt_", TmpId, Valtbl),
-                            Tv_1 = al_car(Tr),
-                            I1 = xa_air_mk_inst(
-                                [[Tv_1, "i64"]],
-                                case (al_car(Cm) =:= 'set-low0') of
-                                    true -> "l.add";
-                                    false -> "l.sub"
-                                end,
-                                [WOp, ['imm-i', 1]],
-                                nil,
-                                Isrc,
-                                nil
-                            ),
-                            I2 = xa_air_mk_inst(Dsts, Opstr, [WOp, [var, Tv_1]], Facts, Isrc, Attrs),
-                            Acc0 = case al_truthy(Chg) of
-                                true -> Acc;
-                                false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
-                            end,
-                            xa_air_opt_l_sr_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Valtbl,
-                                Blocks,
-                                Tag0M,
-                                Ci64M,
-                                Cb1M,
-                                NotB1M,
-                                DefM,
-                                Subst,
-                                Ext1,
-                                al_cdr(Tr),
-                                [I2 | al_cons(I1, Acc0)],
-                                true
-                            );
-                            false -> xa_air_opt_l_sr_binop_facts(
-                                Insts,
-                                I,
-                                N,
-                                Valtbl,
-                                Blocks,
-                                Tag0M,
-                                Ci64M,
-                                Cb1M,
-                                NotB1M,
-                                DefM,
-                                Subst,
-                                Ext1,
-                                TmpId,
-                                AccKeep,
-                                NchgKeep,
-                                D0,
-                                Opstr,
-                                Fit61M,
-                                AllocM,
-                                Fstore1,
-                                A0,
-                                A1,
-                                Ca,
-                                Cb
-                            )
                         end
                     end
                 end
@@ -4793,6 +4817,7 @@ xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
                 (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
                 (Rtn =:= "rt_b_bytes_find_byte") orelse
                 (Rtn =:= "rt_b_bytes_find_byte_in") orelse
+                (Rtn =:= "rt_b_bytes_find_html_special") orelse
                 (Rtn =:= "rt_b_bytes_u32_at") orelse
                 (Rtn =:= "rt_b_string_eq_at") orelse
                 (Rtn =:= "rt_b_char_code_at") orelse

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -773,10 +773,7 @@ func xaAirRaAllocateFastOpts(mfn any, target any, needMovesP any) any {
 	blkSpans := nth(13, scan)
 	clobMap := xaAirRaBuildClobMap(target, spList, callList, clobList)
 	csps := xaAirRaCspPositions(order, blks, blkSpans, nil)
-	allowGcP := ((!(alVecRef(mfn, 4) == nil)) ||
-		(!(alVecRef(mfn, 5) == nil)) ||
-		(!(spList == nil)) ||
-		(!(csps == nil)))
+	allowGcP := xaAirRaAllowGcSpillP(mfn, true, spList)
 	ares := xaAirRaFastAssignSafe(
 		vregs,
 		0,
@@ -2249,6 +2246,51 @@ func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveIn any, liveOut 
 	}
 }
 
+// Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+func xaAirRaChkCspInsts(minsts any, i any, n any, blkStart any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		fl := alVecRef(alVecRef(minsts, i), 4)
+		return xaAirRaChkCspInsts(
+			minsts,
+			alWrap((i + 1)),
+			n,
+			blkStart,
+			func() any { if ((fl & 256) == 0) { return m }; return alPut(m, alWrap((blkStart + alWrap((2 * alWrap((i + 1)))))), (!((fl & 1) == 0))) }(),
+		)
+	}
+}
+
+// Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+func xaAirRaChkCspMap(ord any, blks any, blkSpans any, m any) any {
+	if (ord == nil) {
+		return m
+	} else {
+		bid := alHead(ord)
+		bs := alGet(blkSpans, bid)
+		minsts := alVecRef(alVecRef(blks, bid), 4)
+		return xaAirRaChkCspMap(
+			alTail(ord),
+			blks,
+			blkSpans,
+			func() any { if (bs == nil) { return m }; return xaAirRaChkCspInsts(minsts, 0, alLen(minsts), alHead(bs), m) }(),
+		)
+	}
+}
+
+// True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+// frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+func xaAirRaChkGcCspP(ps any, cspM any) any {
+	if (ps == nil) {
+		return nil
+	} else if alTruthy(alGet(cspM, alHead(ps))) {
+		return true
+	} else {
+		return xaAirRaChkGcCspP(alTail(ps), cspM)
+	}
+}
+
 // Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 // (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 // two saves of one position, every saved register caller-saved.
@@ -2258,6 +2300,7 @@ func xaAirRaChkSavePlan(plan any, prev any, cspM any, gcFloor any, nGcSlots any,
 	} else {
 		ent := alHead(plan)
 		pos := alHead(ent)
+		gcCapP := alGet(cspM, pos)
 		__th_1 := func() any {
 			if (pos <= prev) {
 				return alCons(alCat("save plan position out of order: ", alStr(pos)), errs)
@@ -2267,13 +2310,23 @@ func xaAirRaChkSavePlan(plan any, prev any, cspM any, gcFloor any, nGcSlots any,
 				return errs
 			}
 		}()
-		__th_2 := xaAirRaChkSaveSlots(alTail(ent), gcFloor, nGcSlots, ownedM, target, map[any]any{}, pos, __th_1)
+		__th_2 := xaAirRaChkSaveSlots(
+			alTail(ent),
+			gcFloor,
+			nGcSlots,
+			gcCapP,
+			ownedM,
+			target,
+			map[any]any{},
+			pos,
+			__th_1,
+		)
 		return xaAirRaChkSavePlan(alTail(plan), pos, cspM, gcFloor, nGcSlots, ownedM, target, __th_2)
 	}
 }
 
 // Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, ownedM any, target any, seen any, pos any, errs any) any {
+func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, gcCapP any, ownedM any, target any, seen any, pos any, errs any) any {
 	if (pairs == nil) {
 		return errs
 	} else {
@@ -2288,7 +2341,7 @@ func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, ownedM any, targe
 				return "shared save slot"
 			} else if alHas(ownedM, sl) {
 				return "save slot owned by a vreg"
-			} else if alEq(rk, alSym("val")) {
+			} else if (alEq(rk, alSym("val")) && (alTruthy(gcCapP) || (nGcSlots > 0))) {
 				if (alTruthy(xaAirRaGcSlotP(sl)) && (nth(1, sl) >= gcFloor) && (nth(1, sl) < nGcSlots)) {
 					return nil
 				} else {
@@ -2304,6 +2357,7 @@ func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, ownedM any, targe
 			alTail(pairs),
 			gcFloor,
 			nGcSlots,
+			gcCapP,
 			ownedM,
 			target,
 			alPut(seen, sl, true),
@@ -2419,13 +2473,14 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 	totBytes := xaAirRaResTotalFrameBytes(res)
 	align := xaAirRaTgtStackAlign(target)
 	hasCatch := (!(alVecRef(mfn, 5) == nil))
+	cspM := xaAirRaChkCspMap(order, alVecRef(mfn, 3), xaAirRaIvinfoBlkSpans(ivinfo), map[any]any{})
 	hasSp := alOr(
 		(!(alVecRef(mfn, 4) == nil)),
 		func() any {
 			return alOr(
 				(!(xaAirRaIvinfoSafepoints(ivinfo) == nil)),
 				func() any {
-					return alOr((!(xaAirRaIvinfoCsps(ivinfo) == nil)), func() any { return hasCatch })
+					return alOr(hasCatch, func() any { return xaAirRaChkGcCspP(mapKeys(cspM), cspM) })
 				},
 			)
 		},
@@ -2548,21 +2603,82 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 			)
 		}
 	}()
-	errs18 := xaAirRaChkSavePlan(
-		plan,
-		-1,
-		xaAirRaWlSetLoop(
-			xaAirRaCspPositions(order, alVecRef(mfn, 3), xaAirRaIvinfoBlkSpans(ivinfo), nil),
-			map[any]any{},
-		),
-		gcFloor,
-		nGcSlots,
-		ownedM,
-		target,
-		errs16,
-	)
-	finalErrs := reverse(errs18)
+	errs18 := xaAirRaChkSavePlan(plan, -1, cspM, gcFloor, nGcSlots, ownedM, target, errs16)
+	errs19 := func() any { if alEqual(xaAirRaTgtName(target), "aarch64") { return xaAirRaChkA64CspBlks(alVecRef(mfn, 3), 0, alLen(alVecRef(mfn, 3)), countedP, plan, errs18) }; return errs18 }()
+	finalErrs := reverse(errs19)
 	return []any{(finalErrs == nil), finalErrs}
+}
+
+// AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+// clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+// `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+func xaAirRaChkA64CspBlks(blks any, i any, n any, countedP any, plan any, errs any) any {
+	if (i >= n) {
+		if ((!alTruthy(countedP)) && alTruthy(xaAirRaChkPlanHasGcP(plan))) {
+			return alCons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", errs)
+		} else {
+			return errs
+		}
+	} else {
+		ms := alVecRef(alVecRef(blks, i), 4)
+		return xaAirRaChkA64CspBlks(
+			blks,
+			alWrap((i + 1)),
+			n,
+			countedP,
+			plan,
+			xaAirRaChkA64CspInsts(ms, 0, alLen(ms), errs),
+		)
+	}
+}
+
+// Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+func xaAirRaChkA64CspInsts(ms any, i any, n any, errs any) any {
+	if (i >= n) {
+		return errs
+	} else {
+		mi := alVecRef(ms, i)
+		op := alVecRef(mi, 0)
+		fl := alVecRef(mi, 4)
+		bad := ((!((fl & 256) == 0)) &&
+			(!(alTruthy(func() any {
+				if alEqual(op, "l.alloc") {
+					return ((fl & 259) == 257)
+				} else {
+					return ((alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) &&
+						((fl & 3) == 3) &&
+						(alVecRef(mi, 3) == nil))
+				}
+			}()))))
+		return xaAirRaChkA64CspInsts(
+			ms,
+			alWrap((i + 1)),
+			n,
+			func() any { if alTruthy(bad) { return alCons(alCat("A64 cold safepoint on an ineligible instruction: ", alStr(op)), errs) }; return errs }(),
+		)
+	}
+}
+
+// True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+func xaAirRaChkPlanHasGcP(plan any) any {
+	if (plan == nil) {
+		return nil
+	} else if alTruthy(xaAirRaChkEntsHaveGcP(alTail(alHead(plan)))) {
+		return true
+	} else {
+		return xaAirRaChkPlanHasGcP(alTail(plan))
+	}
+}
+
+// True when one position's save entries use a GC save slot.
+func xaAirRaChkEntsHaveGcP(ents any) any {
+	if (ents == nil) {
+		return nil
+	} else if alTruthy(xaAirRaGcSlotP(nth(1, alHead(ents)))) {
+		return true
+	} else {
+		return xaAirRaChkEntsHaveGcP(alTail(ents))
+	}
 }
 
 // Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
@@ -4599,8 +4715,114 @@ func xaAirRaBsRawRoot(tx64 any) any {
 	return rawRootOk
 }
 
-// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
-// cold-safepoint plans.
+// AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+// with flags `fl` and clobbers `clobs`, all three consumed after it.
+// local
+func xaAirRaBsCspA64Mfn(op any, fl any, clobs any) any {
+	return xaAirRaMkMfn(
+		"csp_a64",
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkVreg(0, "v", "val"),
+				xaAirRaMkVreg(1, "n", "i64"),
+				xaAirRaMkVreg(2, "d", "f64"),
+				xaAirRaMkVreg(3, "r", "val"),
+				xaAirRaMkVreg(4, "s", "i64"),
+			},
+		),
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					true,
+					[]any{0, 1, 2},
+					xaAirListToVec(
+						[]any{
+							xaAirRaMkMinst(op, nil, []any{xaAirRaMkDef(3, []any{alSym("fixed"), "x0"})}, clobs, fl),
+							xaAirRaMkMinst(
+								"l.add",
+								[]any{
+									xaAirRaMkUse(0, alSym("any")),
+									xaAirRaMkUse(1, alSym("any")),
+									xaAirRaMkUse(2, alSym("any")),
+									xaAirRaMkUse(3, alSym("any")),
+								},
+								[]any{xaAirRaMkDef(4, alSym("any"))},
+								nil,
+								0,
+							),
+							xaAirRaMkMinst("ret", []any{xaAirRaMkUse(4, []any{alSym("fixed"), "x0"})}, nil, nil, 0),
+						},
+					),
+					nil,
+					nil,
+				),
+			},
+		),
+		true,
+		nil,
+		nil,
+	)
+}
+
+// True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+// local
+func xaAirRaBsCspA64RejP(op any, fl any, clobs any, ta64 any) any {
+	m := xaAirRaBsCspA64Mfn(op, fl, clobs)
+	return (nth(0, xaAirRaCheckResult(m, ta64, xaAirRaAllocate(m, ta64))) == nil)
+}
+
+// Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+// in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+// post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+// and a GC save slot in a forged uncounted result.
+// local
+func xaAirRaBsCspA64(ta64 any) any {
+	mfn := xaAirRaBsCspA64Mfn("call", 259, nil)
+	res := xaAirRaAllocate(mfn, ta64)
+	plan := xaAirRaResSavePlan(res)
+	ents := func() any { if pairp(plan) { return alTail(alHead(plan)) }; return nil }()
+	return alAnd(
+		nth(0, xaAirRaCheckResult(mfn, ta64, res)),
+		func() any {
+			return alAnd(
+				xaAirRaResCountedP(res),
+				func() any {
+					return alAnd(
+						(xaListLen(ents) == 3),
+						func() any {
+							return alAnd(
+								xaAirRaChkEntsHaveGcP(ents),
+								func() any {
+									return alAnd(
+										xaAirRaBsCspA64RejP("call.clo", 259, nil, ta64),
+										func() any {
+											return alAnd(
+												xaAirRaBsCspA64RejP("call", 258, nil, ta64),
+												func() any {
+													return alAnd(
+														xaAirRaBsCspA64RejP("call", 259, []any{"x0"}, ta64),
+														func() any {
+															return (nth(0, xaAirRaCheckResult(mfn, ta64, xaAirRaTResWith(res, 5, nil))) == nil)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+// safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 // local
 func xaAirRaBsCsp(tx64 any) any {
 	csMfn := xaAirRaMkMfn(
@@ -4635,37 +4857,7 @@ func xaAirRaBsCsp(tx64 any) any {
 		17,
 		[]any{alCons(2, []any{[]any{csReg, []any{alSym("raw-slot"), -5}, alSym("raw-int")}})},
 	)
-	bsMfn := xaAirRaMkMfn(
-		"csp_bare",
-		xaAirListToVec([]any{xaAirRaMkVreg(0, "v", "val"), xaAirRaMkVreg(1, "n", "i64"), xaAirRaMkVreg(2, "p", "ptr")}),
-		xaAirListToVec(
-			[]any{
-				xaAirRaMkMblk(
-					0,
-					"entry",
-					nil,
-					[]any{0, 1},
-					xaAirListToVec(
-						[]any{
-							xaAirRaMkMinst("l.alloc", nil, []any{xaAirRaMkDef(2, alSym("any"))}, []any{"rax", "rcx"}, 256),
-							xaAirRaMkMinst(
-								"ret",
-								[]any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any"))},
-								nil,
-								nil,
-								0,
-							),
-						},
-					),
-					nil,
-					nil,
-				),
-			},
-		),
-		nil,
-		nil,
-		nil,
-	)
+	bsMfn := xaAirRaBsCspBareMfn(256)
 	bsRes := xaAirRaAllocate(bsMfn, tx64)
 	bsBad := []any{
 		alSym("ra-result"),
@@ -4700,9 +4892,24 @@ func xaAirRaBsCsp(tx64 any) any {
 								nth(0, xaAirRaCheckResult(bsMfn, tx64, bsRes)),
 								func() any {
 									return alAnd(
-										xaAirRaResCountedP(bsRes),
+										(!alTruthy(xaAirRaResCountedP(bsRes))),
 										func() any {
-											return (nth(0, xaAirRaCheckResult(bsMfn, tx64, bsBad)) == nil)
+											return alAnd(
+												nth(0, xaAirRaCheckResult(bsMfn, tx64, bsBad)),
+												func() any {
+													return alAnd(
+														(nth(0, xaAirRaCheckResult(xaAirRaBsCspBareMfn(257), tx64, bsBad)) == nil),
+														func() any {
+															return alAnd(
+																xaAirRaBsCspUncountedP(xaAirRaBsCspPressMfn(16, nil), xaAirRaTargetX64Nhr()),
+																func() any {
+																	return xaAirRaBsCspUncountedP(xaAirRaBsCspPressMfn(16, true), xaAirRaTargetX64Nhr())
+																},
+															)
+														},
+													)
+												},
+											)
 										},
 									)
 								},
@@ -4714,6 +4921,162 @@ func xaAirRaBsCsp(tx64 any) any {
 		},
 	)
 	return cspOk
+}
+
+// One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
+// local
+func xaAirRaBsCspBareMfn(fl any) any {
+	return xaAirRaMkMfn(
+		"csp_bare",
+		xaAirListToVec([]any{xaAirRaMkVreg(0, "v", "val"), xaAirRaMkVreg(1, "n", "i64"), xaAirRaMkVreg(2, "p", "ptr")}),
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					nil,
+					[]any{0, 1},
+					xaAirListToVec(
+						[]any{
+							xaAirRaMkMinst("l.alloc", nil, []any{xaAirRaMkDef(2, alSym("any"))}, []any{"rax", "rcx"}, fl),
+							xaAirRaMkMinst(
+								"ret",
+								[]any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any"))},
+								nil,
+								nil,
+								0,
+							),
+						},
+					),
+					nil,
+					nil,
+				),
+			},
+		),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+// Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+// them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+// local
+func xaAirRaBsCspPressMfn(n any, twoP any) any {
+	defs := xaAirRaBsCspInsts(0, n, alSym("def"), nil)
+	csp := xaAirRaMkMinst("call.rt", nil, nil, nil, 258)
+	ret := xaAirRaMkMinst("ret", xaAirRaBsCspInsts(0, n, alSym("use"), nil), nil, nil, 0)
+	return xaAirRaMkMfn(
+		"csp_press",
+		xaAirListToVec(xaAirRaBsCspInsts(0, n, alSym("vreg"), nil)),
+		xaAirListToVec(
+			func() any {
+				if alTruthy(twoP) {
+					return []any{
+						xaAirRaMkMblk(
+							0,
+							"entry",
+							nil,
+							nil,
+							xaAirListToVec(xaAppendFast(defs, []any{csp, xaAirRaMkMinst("jump", nil, nil, nil, 0)})),
+							[]any{1},
+							nil,
+						),
+						xaAirRaMkMblk(1, "exit", nil, nil, xaAirListToVec([]any{ret}), nil, nil),
+					}
+				} else {
+					return []any{
+						xaAirRaMkMblk(
+							0,
+							"entry",
+							nil,
+							nil,
+							xaAirListToVec(xaAppendFast(defs, []any{csp, ret})),
+							nil,
+							nil,
+						),
+					}
+				}
+			}(),
+		),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+// Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order.
+// local
+func xaAirRaBsCspInsts(i any, n any, kind any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaAirRaBsCspInsts(
+			alWrap((i + 1)),
+			n,
+			kind,
+			alCons(func() any {
+				if alEq(kind, alSym("vreg")) {
+					return xaAirRaMkVreg(i, alCat("v", alStr(i)), "val")
+				} else if alEq(kind, alSym("def")) {
+					return xaAirRaMkMinst("h.const", nil, []any{xaAirRaMkDef(i, alSym("any"))}, nil, 0)
+				} else {
+					return xaAirRaMkUse(i, alSym("any"))
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+// no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+// local
+func xaAirRaBsCspUncountedP(mfn any, tgt any) any {
+	full := xaAirRaAllocate(mfn, tgt)
+	fast := xaAirRaAllocateFast(mfn, tgt)
+	return alAnd(
+		(!alTruthy(xaAirRaResCountedP(full))),
+		func() any {
+			return alAnd(
+				(xaAirRaResNGcSlots(full) == 0),
+				func() any {
+					return alAnd(
+						xaAirRaBsCspRawValP(0, alLen(alVecRef(mfn, 2)), xaAirRaResLocMap(full)),
+						func() any {
+							return alAnd(
+								nth(0, xaAirRaCheckResult(mfn, tgt, full)),
+								func() any {
+									return alAnd(
+										(!alTruthy(xaAirRaResCountedP(fast))),
+										func() any {
+											return alAnd(
+												(xaAirRaResNGcSlots(fast) == 0),
+												func() any {
+													return nth(0, xaAirRaCheckResult(mfn, tgt, fast))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val).
+// local
+func xaAirRaBsCspRawValP(i any, n any, locMap any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirRaRawSlotP(alGet(locMap, i))) {
+		return true
+	} else {
+		return xaAirRaBsCspRawValP(alWrap((i + 1)), n, locMap)
+	}
 }
 
 // Bench-suite fast-RA arena-exit scrubbing fixture (cold sibling laid out last); returns
@@ -5116,6 +5479,7 @@ func xaAirRaBenchSuite() any {
 	livEqOk := nth(1, tcl)
 	rawRootOk := xaAirRaBsRawRoot(tx64)
 	cspOk := xaAirRaBsCsp(tx64)
+	cspA64Ok := xaAirRaBsCspA64(ta64)
 	ccChainOk := alAnd(
 		xaAirRaCcdTestP(),
 		func() any {
@@ -5205,42 +5569,47 @@ func xaAirRaBenchSuite() any {
 																																											cspOk,
 																																											func() any {
 																																												return alAnd(
-																																													ccChainOk,
+																																													cspA64Ok,
 																																													func() any {
 																																														return alAnd(
-																																															fastAeOk,
+																																															ccChainOk,
 																																															func() any {
 																																																return alAnd(
-																																																	ceArOk,
+																																																	fastAeOk,
 																																																	func() any {
 																																																		return alAnd(
-																																																			rematOk,
+																																																			ceArOk,
 																																																			func() any {
 																																																				return alAnd(
-																																																					rematF64Ok,
+																																																					rematOk,
 																																																					func() any {
 																																																						return alAnd(
-																																																							loopCoOk,
+																																																							rematF64Ok,
 																																																							func() any {
 																																																								return alAnd(
-																																																									xaAirRaSpillHomesTest(),
+																																																									loopCoOk,
 																																																									func() any {
 																																																										return alAnd(
-																																																											xaAirRaCompactCrossingTest(tx64),
+																																																											xaAirRaSpillHomesTest(),
 																																																											func() any {
 																																																												return alAnd(
-																																																													xaAirRaCompactCrossingTest(ta64),
+																																																													xaAirRaCompactCrossingTest(tx64),
 																																																													func() any {
 																																																														return alAnd(
-																																																															(nth(0, negChk) == nil),
+																																																															xaAirRaCompactCrossingTest(ta64),
 																																																															func() any {
 																																																																return alAnd(
-																																																																	nth(0, bStressX64),
+																																																																	(nth(0, negChk) == nil),
 																																																																	func() any {
 																																																																		return alAnd(
-																																																																			nth(1, bStressX64),
+																																																																			nth(0, bStressX64),
 																																																																			func() any {
-																																																																				return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																																				return alAnd(
+																																																																					nth(1, bStressX64),
+																																																																					func() any {
+																																																																						return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																																					},
+																																																																				)
 																																																																			},
 																																																																		)
 																																																																	},
@@ -5326,6 +5695,7 @@ func xaAirRaBenchSuite() any {
 		[]any{alSym("remat"), rematOk},
 		[]any{alSym("remat-f64"), rematF64Ok},
 		[]any{alSym("loop-coalesce"), loopCoOk},
+		[]any{alSym("csp-a64"), cspA64Ok},
 		[]any{alSym("neg-caught"), (nth(0, negChk) == nil)},
 		[]any{alSym("stress-x64"), bStressX64},
 		[]any{alSym("stress-a64"), bStressA64},

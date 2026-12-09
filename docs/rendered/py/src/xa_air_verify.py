@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -904,7 +904,8 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
                                     )
                             )((
                                     e1
-                                    if ((mty is None) or al_truthy(xa_air_type_eq_p(dty, mty)))
+                                    if ((not al_truthy(xa_air_v_type_is_p(dty, "ptr"))) and
+                                        ((mty is None) or al_truthy(xa_air_type_eq_p(dty, mty))))
                                     else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.tc.load dst type mismatches imm-type")
                                 ))
                     )(xa_air_v_dst_type(head(dsts)))
@@ -928,7 +929,9 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
                     vty = xa_air_v_op_type(val_op, valtbl)
                     e1 = (
                         e0
-                        if ((mty is None) or ((not (vty is None)) and al_truthy(xa_air_type_eq_p(vty, mty))))
+                        if ((not (vty is None)) and
+                            (not al_truthy(xa_air_v_type_is_p(vty, "ptr"))) and
+                            ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty))))
                         else xa_air_v_push_err(e0, fn_name, blk_name, src, "l.tc.store value type mismatches imm-type")
                     )
                     if (al_truthy(scanned_p) and ((vty is None) or (xa_air_v_type_is_p(vty, "val") is None))):
@@ -948,7 +951,9 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
                     e1 = xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name, blk_name, src, e0)
                     e2 = (
                         e1
-                        if ((mty is None) or ((not (vty is None)) and al_truthy(xa_air_type_eq_p(vty, mty))))
+                        if ((not (vty is None)) and
+                            (not al_truthy(xa_air_v_type_is_p(vty, "ptr"))) and
+                            ((mty is None) or al_truthy(xa_air_type_eq_p(vty, mty))))
                         else xa_air_v_push_err(e1, fn_name, blk_name, src, "l.tc.store value type mismatches imm-type")
                     )
                     if (al_truthy(scanned_p) and ((vty is None) or (xa_air_v_type_is_p(vty, "val") is None))):
@@ -2887,8 +2892,14 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
             if (al_num_eq(ndsts, 1) and
                 al_truthy(xa_air_v_vec_type_p(d0ty)) and
                 al_equal(str(nth(1, d0ty)), "f64") and
-                al_equal(nth(2, d0ty), 2))
-            else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce one (vec f64 2) dst"))
+                (al_equal(nth(2, d0ty), 2) or al_equal(nth(2, d0ty), 4)))
+            else xa_air_v_push_err(
+                errs,
+                fn_name,
+                blk_name,
+                src,
+                (opstr + " must produce one (vec f64 2) or (vec f64 4) dst")
+            )
         )
         return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
     elif al_equal(opstr, "v.broadcast"):
@@ -3116,7 +3127,7 @@ def xa_air_v_typing_misc_op_p(opstr) -> bool:
                                             al_equal(opstr, "l.hl.set") or
                                             (
                                                 al_equal(opstr, "l.sym.addr") or
-                                                (al_equal(opstr, "l.alloca") or al_equal(opstr, "l.icache.flush"))
+                                                (al_equal(opstr, "l.alloca") or (al_equal(opstr, "l.icache.flush") or al_equal(opstr, "l.isa")))
                                             )
                                         )
                                     )
@@ -3251,6 +3262,8 @@ def xa_air_v_check_inst_typing_misc(inst, valtbl, blocks, data_map, fn_map, priv
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.icache.flush arg1 must have type i64")
+    elif al_equal(opstr, "l.isa"):
+        return xa_air_v_check_isa_inst(inst, valtbl, fn_name, blk_name, errs)
     else:
         return errs
 
@@ -3378,7 +3391,397 @@ def xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_
     else:
         return errs
 
-# Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
+# Check that a uniform-result operation defines only values of the requested type.
+def xa_air_v_uniform_dsts_p(dsts, ty):
+    if (dsts is None):
+        return True
+    elif al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(head(dsts)), ty)):
+        return xa_air_v_uniform_dsts_p(tail(dsts), ty)
+    else:
+        return None
+
+# Validate operands before they cross a boxed ABI, including the kind of static-data references.
+def xa_air_v_operands_typed_p(args, ty, valtbl, data_map):
+    if (args is None):
+        return True
+    elif al_truthy((
+        xa_air_v_op_is_val_p(head(args), valtbl, data_map)
+        if al_equal(ty, "val")
+        else xa_air_v_type_is_p(xa_air_v_op_type(head(args), valtbl), ty)
+    )):
+        return xa_air_v_operands_typed_p(tail(args), ty, valtbl, data_map)
+    else:
+        return None
+
+# Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+# local
+def xa_air_v_acr_clo_target_p(name):
+    return (
+        (
+            lambda s:
+                (
+                    al_equal(s, "self") or
+                    (
+                        al_equal(s, "spawn") or
+                        (
+                            al_equal(s, "send") or
+                            (
+                                al_equal(s, "recv") or
+                                (
+                                    al_equal(s, "recv_timeout") or
+                                    (
+                                        al_equal(s, "recv_mbox_raw") or
+                                        (
+                                            al_equal(s, "monitor") or
+                                            (
+                                                al_equal(s, "read_file") or
+                                                (
+                                                    al_equal(s, "write_file") or
+                                                    (
+                                                        al_equal(s, "append_file") or
+                                                        (
+                                                            al_equal(s, "bytes_write_file") or
+                                                            (
+                                                                al_equal(s, "fd_flock") or
+                                                                (
+                                                                    al_equal(s, "fd_fdatasync") or
+                                                                    (
+                                                                        al_equal(s, "fd_fsync_dir") or
+                                                                        (
+                                                                            al_equal(s, "sys_stat") or
+                                                                            (
+                                                                                al_equal(s, "sys_mkdir") or
+                                                                                (
+                                                                                    al_equal(s, "sys_rename") or
+                                                                                    (
+                                                                                        al_equal(s, "sys_unlink") or
+                                                                                        (
+                                                                                            al_equal(s, "read_line") or
+                                                                                            (
+                                                                                                al_equal(s, "sys_exec") or
+                                                                                                (
+                                                                                                    al_equal(s, "proc_spawn") or
+                                                                                                    (
+                                                                                                        al_equal(s, "proc_write") or
+                                                                                                        (
+                                                                                                            al_equal(s, "proc_read_line") or
+                                                                                                            (
+                                                                                                                al_equal(s, "proc_wait") or
+                                                                                                                (
+                                                                                                                    al_equal(s, "sys_lstat") or
+                                                                                                                    (
+                                                                                                                        al_equal(s, "sys_readlink") or
+                                                                                                                        (
+                                                                                                                            al_equal(s, "sys_getcwd") or
+                                                                                                                            (
+                                                                                                                                al_equal(s, "sys_readdir") or
+                                                                                                                                (
+                                                                                                                                    al_equal(s, "unix_listen") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(s, "unix_connect") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(s, "unix_accept") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(s, "unix_read_line") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(s, "unix_read_line_bounded") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(s, "unix_write") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(s, "unix_write_bounded") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(s, "unix_close") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(s, "future") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(s, "force") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(s, "pmap") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(s, "pmap_vec") or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(s, "pfold") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(s, "par_run") or
+                                                                                                                                                                                        (al_equal(s, "node_listen") or (al_equal(s, "node_connect") or al_equal(s, "shm_ring_call")))
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+        )(al_sub(name, 8, al_len(name)))
+        if al_truthy(string_eq_at(name, 0, "__acr_b_"))
+        else None
+    )
+
+# Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
+def xa_air_v_boxed_clo_target_p(args, fn_map):
+    name = xa_air_v_op_arg1(head(args))
+    if (not stringp(name)):
+        return None
+    else:
+        alias = string_eq_at(name, 0, "__xa_b_")
+        fn = xa_air_v_clo_local(name, fn_map)
+        if (fn is None):
+            return (
+                al_or(
+                    xa_air_v_acr_clo_target_p(name),
+                    lambda: (
+                        True
+                        if (not (xa_air_v_clo_ext(name, fn_map) is None))
+                        else (
+                            lambda bi:
+                                (pairp(bi) and al_bool((not (nth(2, bi) is None))))
+                        )(xa_builtin_info((al_sub(name, 7, al_len(name)) if al_truthy(alias) else name)))
+                    )
+                )
+                if (tail(args) is None)
+                else None
+            )
+        else:
+            return True
+
+# Resolve an explicit struct layout to the ABI type of its fields.
+def xa_air_v_struct_field_type(op):
+    if al_eq(xa_air_v_op_tag(op), sym("imm-kind")):
+        k = xa_air_v_op_arg1(op)
+        if al_equal(k, "raw-i64-struct"):
+            return "i64"
+        elif al_equal(k, "raw-f64-struct"):
+            return "f64"
+        elif (al_equal(k, "struct") or al_equal(k, "vec")):
+            return "val"
+        else:
+            return None
+    else:
+        return None
+
+# Match construction and field access to the tagged or raw struct layout.
+def xa_air_v_struct_typing_p(op, args, dsts, valtbl, data_map):
+    new_p = al_equal(op, "h.struct.new")
+    kind_p = (
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind"))
+        if al_truthy(new_p)
+        else al_bool(al_num_eq(xa_list_len(args), 3))
+    )
+    field = (xa_air_v_struct_field_type(head(args)) if al_truthy(kind_p) else "val")
+    rem = (tail(args) if al_truthy(kind_p) else args)
+    return (
+        (
+            (
+                (
+                    (
+                        xa_air_v_operands_typed_p(rem, field, valtbl, data_map)
+                        if al_truthy(new_p)
+                        else (
+                            (
+                                (
+                                    (
+                                        (
+                                            lambda idx:
+                                                al_or(xa_air_v_type_is_p(idx, "val"), lambda: xa_air_v_type_is_p(idx, "i64"))
+                                        )(xa_air_v_op_type(nth(1, rem), valtbl))
+                                        if al_truthy(xa_air_v_op_is_val_p(head(rem), valtbl, data_map))
+                                        else None
+                                    )
+                                    if (tail(tail(rem)) is None)
+                                    else None
+                                )
+                                if pairp(tail(rem))
+                                else None
+                            )
+                            if pairp(rem)
+                            else None
+                        )
+                    )
+                    if al_truthy(xa_air_v_uniform_dsts_p(dsts, ("val" if al_truthy(new_p) else field)))
+                    else None
+                )
+                if (tail(dsts) is None)
+                else None
+            )
+            if pairp(dsts)
+            else None
+        )
+        if (not (field is None))
+        else None
+    )
+
+# Match boxed closure ABI, structured control results, and machine intrinsic types.
+# Generic instruction validation also checks opcode arity and operand shape.
+def xa_air_v_extra_typing_p(op, args, dsts, valtbl, data_map, fn_map):
+    if (al_equal(op, "call.clo") or al_equal(op, "h.mv.call")):
+        return (
+            (
+                xa_air_v_operands_typed_p(args, "val", valtbl, data_map)
+                if al_truthy(xa_air_v_uniform_dsts_p(dsts, "val"))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+    elif al_equal(op, "h.clo.new"):
+        return (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_air_v_boxed_clo_target_p(args, fn_map)
+                                if al_truthy(xa_air_v_operands_typed_p(tail(args), "val", valtbl, data_map))
+                                else None
+                            )
+                            if al_truthy(xa_air_v_uniform_dsts_p(dsts, "val"))
+                            else None
+                        )
+                        if (tail(dsts) is None)
+                        else None
+                    )
+                    if pairp(dsts)
+                    else None
+                )
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+    elif (al_equal(op, "h.struct.new") or al_equal(op, "h.struct.get")):
+        return xa_air_v_struct_typing_p(op, args, dsts, valtbl, data_map)
+    elif al_equal(op, "h.case"):
+        return (
+            (
+                xa_air_v_uniform_dsts_p(dsts, "val")
+                if al_truthy(xa_air_v_op_is_val_p(head(args), valtbl, data_map))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+    elif al_equal(op, "h.catch.enter"):
+        return (
+            al_bool((dsts is None)) and
+            (
+                pairp(args) and
+                (al_bool((tail(args) is None)) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")))
+            )
+        )
+    elif al_equal(op, "h.catch.exit"):
+        return (xa_air_v_operands_typed_p(args, "val", valtbl, data_map) if (dsts is None) else None)
+    elif al_equal(op, "h.fuel"):
+        return (
+            (True if (args is None) else xa_air_v_type_is_p(xa_air_v_op_type(head(args), valtbl), "i64"))
+            if (dsts is None)
+            else None
+        )
+    elif (al_equal(op, "h.arena.enter") or al_equal(op, "l.spin-hint")):
+        return (al_bool((dsts is None)) and al_bool((args is None)))
+    elif al_equal(op, "l.cycles"):
+        return (
+            (
+                (xa_air_v_uniform_dsts_p(dsts, "i64") if (tail(dsts) is None) else None)
+                if pairp(dsts)
+                else None
+            )
+            if (args is None)
+            else None
+        )
+    elif al_equal(op, "l.cpu.has"):
+        return (
+            (
+                (
+                    (
+                        (
+                            lambda ty:
+                                al_or(xa_air_v_type_is_p(ty, "b1"), lambda: xa_air_v_raw_int_type_p(ty))
+                        )(xa_air_v_dst_type(head(dsts)))
+                        if (tail(dsts) is None)
+                        else None
+                    )
+                    if pairp(dsts)
+                    else None
+                )
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+    else:
+        return None
+
+# Identify the boxed control and machine operations checked by the extra typing rules.
+def xa_air_v_extra_typing_op_p(op):
+    return (
+        al_equal(op, "call.clo") or
+        (
+            al_equal(op, "h.mv.call") or
+            (
+                al_equal(op, "h.clo.new") or
+                (
+                    al_equal(op, "h.struct.new") or
+                    (
+                        al_equal(op, "h.struct.get") or
+                        (
+                            al_equal(op, "h.case") or
+                            (
+                                al_equal(op, "h.catch.enter") or
+                                (
+                                    al_equal(op, "h.catch.exit") or
+                                    (
+                                        al_equal(op, "h.fuel") or
+                                        (
+                                            al_equal(op, "h.arena.enter") or
+                                            (al_equal(op, "l.spin-hint") or (al_equal(op, "l.cycles") or al_equal(op, "l.cpu.has")))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
     opstr = str(xa_air_inst_op(inst))
     if al_equal(opstr, "l.fence"):
@@ -3400,10 +3803,34 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, f
         return xa_air_v_check_inst_typing_vec_b(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     elif al_truthy(xa_air_v_typing_misc_op_p(opstr)):
         return xa_air_v_check_inst_typing_misc(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
+    elif al_truthy(xa_air_v_typing_w13_op_p(opstr)):
+        return xa_air_v_check_inst_typing_w13(inst, valtbl, fn_name, blk_name, errs)
+    elif (al_equal(opstr, "l.tc.load") or al_equal(opstr, "l.tc.store")):
+        return xa_air_v_check_tc_op(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, priv_p, fn_name, blk_name, xa_air_inst_src(inst), errs)
+    elif al_truthy(xa_air_v_extra_typing_op_p(opstr)):
+        if al_truthy(xa_air_v_extra_typing_p(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, data_map, fn_map)):
+            if al_truthy(xa_air_v_any_call_op_p(opstr)):
+                return xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
+            else:
+                return errs
+        else:
+            return xa_air_v_push_err(
+                errs,
+                fn_name,
+                blk_name,
+                xa_air_inst_src(inst),
+                ("Invalid operands or destinations for " + opstr)
+            )
     elif al_truthy(xa_air_v_typing_sys_op_p(opstr)):
         return xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     else:
-        return errs
+        return xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            xa_air_inst_src(inst),
+            ("No typing rule for AIR opcode " + opstr)
+        )
 
 # Validate that every argument of call.ext/call.ext.raw is a raw machine scalar (never val), and variadic tail args are promoted (i64/ptr/f64).
 def xa_air_v_check_ext_args(cargs, idx, nfixed, valtbl, fn_name, blk_name, src, opstr, errs):
@@ -3923,12 +4350,11 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
             if al_truthy(is_catch_ent)
             else e6
         )
-        __th_2 = xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1)
-        __th_3 = xa_air_v_check_ptr_mem(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_2)
-        __th_4 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_3)
-        __th_5 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_4)
-        __th_6 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_5)
-        return xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_6)
+        __th_2 = xa_air_v_check_ptr_mem(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1)
+        __th_3 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_2)
+        __th_4 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_3)
+        __th_5 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_4)
+        return xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_5)
 
 # Returns true when every element of a return/parameter type list is tagged `val`.
 def xa_air_v_all_val_types_p(ts):
@@ -4457,6 +4883,59 @@ def xa_air_v_check_attr_caps(attrs, allowed, fn_name, blk_name, src, opstr, errs
         else:
             return xa_air_v_check_attr_caps(tail(attrs), allowed, fn_name, blk_name, src, opstr, errs, has_cap)
 
+# `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+# target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+# no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+def xa_air_v_eff_add(acc, op, args, attrs, fn_map):
+    if al_eq(acc, sym("unk")):
+        return acc
+    else:
+        opstr = str(op)
+        cn = xa_air_v_callee_name(args)
+        dep = xa_air_v_eff_dep(opstr, args, fn_map)
+        pa = xa_air_v_get_attr(attrs, "pure")
+        am = xa_air_v_cap_minus(xa_air_v_attrs_req_mask(attrs, 0), xa_air_v_clo_decl_mask(opstr, args, fn_map))
+        ext = (
+            xa_air_v_clo_ext(cn, fn_map)
+            if (al_equal(opstr, "h.clo.new") and (not al_truthy(xa_air_v_dyn_thunk_p(cn))))
+            else None
+        )
+        if ((dep is None) and al_truthy(xa_air_v_call_op_p(opstr)) and stringp(cn)):
+            return sym("unk")
+        else:
+            return cons(
+                ((head(acc) | xa_air_v_req_mask(xa_air_v_op_extra_cap(xa_air_op_info(op)), 0)) | ((am | xa_air_v_req_mask((None if (ext is None) else nth(2, ext)), 0)) | (
+                    256
+                    if ((al_equal(opstr, "call.clo") or al_equal(opstr, "tailcall.clo") or al_equal(opstr, "h.mv.call")) and
+                        ((pa is None) or (tail(pa) is None)))
+                    else 0
+                ))),
+                (tail(acc) if (dep is None) else cons(dep, tail(acc)))
+            )
+
+# `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+def xa_air_v_eff_insts(insts, i, n, fn_map, acc):
+    if (al_eq(acc, sym("unk")) or (i >= n)):
+        return acc
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        return xa_air_v_eff_insts(insts, al_wrap((i + 1)), n, fn_map, xa_air_v_eff_add(acc, xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_map))
+
+# `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+def xa_air_v_eff_blks(blocks, b, nb, fn_map, acc):
+    if (al_eq(acc, sym("unk")) or (b >= nb)):
+        return acc
+    else:
+        blk = xa_air_v_blk_at(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        a1 = xa_air_v_eff_insts(insts, 0, xa_air_v_ninsts(insts), fn_map, acc)
+        tm = xa_air_blk_term(blk)
+        return xa_air_v_eff_blks(blocks, al_wrap((b + 1)), nb, fn_map, (
+            a1
+            if (tm is None)
+            else xa_air_v_eff_add(a1, xa_air_term_op(tm), xa_air_term_args(tm), xa_air_term_attrs(tm), fn_map)
+        ))
+
 # Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn_name, blk_name, used_eff, errs):
     opstr = str(op)
@@ -4509,13 +4988,16 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
                                                 )(xa_air_v_get_attr(attrs, "pure")) if (al_equal(opstr, "call.clo") or al_equal(opstr, "tailcall.clo") or al_equal(opstr, "h.mv.call")) else ((
                                                     lambda cname:
                                                         (
-                                                            lambda ch:
+                                                            lambda local:
                                                                 (
-                                                                    ec
-                                                                    if (ch is None)
-                                                                    else xa_air_v_check_cap_allowed(xa_air_fn_caps(xa_sb_get_val(cname, fn_map)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
-                                                                )
-                                                        )((None if (cname is None) else xa_sb_has_p(cname, fn_map)))
+                                                                    lambda ext:
+                                                                        (
+                                                                            xa_air_v_check_cap_allowed((xa_air_v_fn_eff_caps(cname, local, fn_map) if al_truthy(local) else nth(2, ext)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
+                                                                            if ((al_truthy(local) or al_truthy(ext)) and (not al_truthy(xa_air_v_dyn_thunk_p(cname))))
+                                                                            else ec
+                                                                        )
+                                                                )(xa_air_v_clo_ext(cname, fn_map))
+                                                        )(xa_air_v_clo_local(cname, fn_map))
                                                 )(xa_air_v_callee_name(args)) if al_equal(opstr, "h.clo.new") else ec))
                                         )((
                                                 xa_air_v_push_err(
@@ -4530,7 +5012,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
                                             ))
                                 )(tail(cr))
                         )(head(cr))
-                )(xa_air_v_check_attr_caps(attrs, fn_caps, fn_name, blk_name, src, opstr, ea, None))
+                )(xa_air_v_check_attr_caps(attrs, xa_air_v_attr_allowed(opstr, args, fn_caps, fn_map), fn_name, blk_name, src, opstr, ea, None))
         )(xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0))
     )
     rg_a = xa_air_v_get_attr(attrs, "ret-guard")
@@ -4549,7 +5031,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
             e2 = (
                 e1
                 if al_truthy(priv_p)
-                else xa_air_v_check_cap_allowed(xa_air_fn_caps(callee), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
+                else xa_air_v_check_cap_allowed(xa_air_v_fn_eff_caps(cname, callee, fn_map), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
             )
             return cons(u2, e2)
     elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
@@ -4680,7 +5162,20 @@ def xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, data_map, allow_priv_p):
         if ((priv_p is None) and al_truthy(xa_air_v_has_attr_p(fattrs, "entry")))
         else e0a
     )
-    e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0b)
+    e0c = (
+        xa_air_v_push_err(
+            e0b,
+            fn_name,
+            None,
+            None,
+            "Function attr hw-sha1/a64-aead-hw requires privileged module"
+        )
+        if ((priv_p is None) and
+            (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) or
+                al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))))
+        else e0b
+    )
+    e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0c)
     rmvc = xa_air_v_count_mv_types(frets, 0, 0)
     e1b = (
         xa_air_v_push_err(
@@ -4925,6 +5420,11 @@ def xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p,
 
 # Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance.
 def xa_air_verify_mod_opts(mod, allow_priv_p):
+    return xa_air_verify_mod_ext_opts(mod, allow_priv_p, None)
+
+# Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+# backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
+def xa_air_verify_mod_ext_opts(mod, allow_priv_p, ext_sigs):
     funcs = xa_air_mod_funcs(mod)
     mod_attrs = xa_air_mod_attrs(mod)
     data_list = xa_air_mod_data(mod)
@@ -4938,11 +5438,25 @@ def xa_air_verify_mod_opts(mod, allow_priv_p):
     data_map = head(dm_res)
     e0 = tail(dm_res)
     fm_res = xa_air_v_build_fn_map(funcs, {}, e0)
-    fn_map = head(fm_res)
+    fn_map0 = (
+        map_put(head(fm_res), sym("xa-verify-extern-sigs"), ext_sigs)
+        if al_truthy(ext_sigs)
+        else head(fm_res)
+    )
+    fn_map = xa_air_v_attach_eff_caps(funcs, fn_map0, mod_priv_p)
     e1 = tail(fm_res)
     e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, {}, e1)
-    e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
-    errs = reverse(e2)
+    e2 = xa_air_wproof_verify_mod(
+        funcs,
+        xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
+    )
+    abi_err = xa_air_w13b_verify_abi_mod(mod)
+    e3 = (
+        e2
+        if (abi_err is None)
+        else cons(("[AIR verify] " + (str(xa_air_mod_name(mod)) + (": " + abi_err))), e2)
+    )
+    errs = reverse(e3)
     return [al_bool((errs is None)), errs]
 
 # Public entry point verifying an unprivileged air-mod record.

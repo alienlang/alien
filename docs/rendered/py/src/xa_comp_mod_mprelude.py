@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 37 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -520,9 +520,9 @@ def xa_xao_run_base_waves(forms, base_mset, start_id, pass_num, allow_pre, left)
                 nid = nth(1, bo)
                 return xa_xao_run_base_waves(nforms, base_mset, nid, (pass_num + 1), allow_pre, nth(3, bo))
 
-# Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+# Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
 # !caps: !jit
-def xa_xao_expand_priv_mod_macs(um, mod_exps):
+def xa_xao_expand_priv_mod_macs_with(um, mod_exps, sib_forms):
     sp = xa_xao_split_unit_macs(um, mod_exps, None, None, None)
     pmacs = nth(0, sp)
     emacs = nth(1, sp)
@@ -534,14 +534,20 @@ def xa_xao_expand_priv_mod_macs(um, mod_exps):
         if (al_or(xa_umac_mentions_any(emacs, pmset), lambda: xa_umac_mentions_any(others, pmset)) is None):
             return um
         else:
-            start_id = (xa_umac_max_mg_loop([um], 0) + 1)
-            comb = xa_append_fast(pmacs, cons([sym("__xa_xao_unit_sep__")], xa_append_fast(others, emacs)))
-            res = xa_xao_run_base_waves(comb, pmset, start_id, 0, None, xa_umac_total_fuel())
+            start_id = (xa_umac_max_mg_loop([sib_forms, um], 0) + 1)
+            pre = (pmacs if (sib_forms is None) else xa_append_fast(sib_forms, pmacs))
+            comb = xa_append_fast(pre, cons([sym("__xa_xao_unit_sep__")], xa_append_fast(others, emacs)))
+            res = xa_xao_run_base_waves(comb, pmset, start_id, 0, al_bool((not (sib_forms is None))), xa_umac_total_fuel())
             if (head(res) is None):
                 raise RuntimeError(("Macro expansion error: " + tail(res)))
             else:
                 new_after = xa_xao_after_sep(tail(res))
                 return xa_append_fast(pmacs, new_after)
+
+# Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+# !caps: !jit
+def xa_xao_expand_priv_mod_macs(um, mod_exps):
+    return xa_xao_expand_priv_mod_macs_with(um, mod_exps, None)
 
 # Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
 def xa_xao_index_unit_helpers(forms, uid, rmap, hmap, tmap, priv_raw, pub_raw):
@@ -677,17 +683,21 @@ def xa_xao_prescan_mods(units, seen, acc):
         else:
             return xa_xao_prescan_mods(tail(units), seen, acc)
 
-# Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-def xa_xao_other_mods_for_unit(forms, all_mods, acc):
+# Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+def xa_xao_other_mod_metas(forms, all_mods, acc):
     if (all_mods is None):
-        return xa_mod_ifm_mods(reverse(acc), None)
+        return reverse(acc)
     else:
         m = head(all_mods)
         mnm = string_downcase(nth(1, m))
         if al_truthy(xa_xao_unit_defines_mod_p(forms, mnm)):
-            return xa_xao_other_mods_for_unit(forms, tail(all_mods), acc)
+            return xa_xao_other_mod_metas(forms, tail(all_mods), acc)
         else:
-            return xa_xao_other_mods_for_unit(forms, tail(all_mods), cons(m, acc))
+            return xa_xao_other_mod_metas(forms, tail(all_mods), cons(m, acc))
+
+# Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+def xa_xao_other_mods_for_unit(forms, all_mods, acc):
+    return xa_mod_ifm_mods(xa_xao_other_mod_metas(forms, all_mods, acc), None)
 
 # Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
 def xa_xao_unit_defines_mod_p(forms, mnm):
@@ -705,9 +715,82 @@ def xa_xao_unit_defines_mod_p(forms, mnm):
         else:
             return xa_xao_unit_defines_mod_p(tail(forms), mnm)
 
-# Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-# !caps: !jit
-def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types, outer_mods):
+# Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
+def xa_xao_collect_unit_priv_macs(forms, uid, mod_exps, rmap, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        f = head(forms)
+        if (al_truthy(xa_umac_form_is_defmacro_p(f)) and
+            al_truthy(xa_proper_list_p(f)) and
+            (xa_list_len(f) >= 4) and
+            symbolp(nth(1, f)) and
+            (xa_xao_mac_exported_p(f, mod_exps) is None)):
+            return xa_xao_collect_unit_priv_macs(tail(forms), uid, mod_exps, rmap, cons(cons(uid, xa_xao_arw_mac_form(f, rmap)), acc))
+        else:
+            return xa_xao_collect_unit_priv_macs(tail(forms), uid, mod_exps, rmap, acc)
+
+# Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
+def xa_xao_filter_other_uid(tforms, self_uid, acc):
+    if (tforms is None):
+        return reverse(acc)
+    else:
+        it = head(tforms)
+        return xa_xao_filter_other_uid(tail(tforms), self_uid, (acc if al_equal(head(it), self_uid) else cons(it, acc)))
+
+# Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
+def xa_xao_strip_alias_defs(aliases, acc):
+    if (aliases is None):
+        return reverse(acc)
+    else:
+        return xa_xao_strip_alias_defs(tail(aliases), cons(nth(3, head(aliases)), acc))
+
+# Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
+def xa_xao_dedup_tagged_helpers(tforms, seen, acc):
+    if (tforms is None):
+        return cons(seen, reverse(acc))
+    else:
+        it = head(tforms)
+        uid = head(it)
+        hf = tail(it)
+        hhd = (string_downcase(str(head(hf))) if (pairp(hf) and symbolp(head(hf))) else "")
+        kind = (
+            "T:"
+            if (al_equal(hhd, "struct") or
+                al_equal(hhd, "defstruct") or
+                al_equal(hhd, "data") or
+                al_equal(hhd, "type"))
+            else "V:"
+        )
+        hnm0 = (
+            (lambda h1: string_downcase(str((head(h1) if pairp(h1) else h1))))(nth(1, hf))
+            if (pairp(hf) and pairp(tail(hf)))
+            else ""
+        )
+        k = (kind + (str(uid) + (":" + hnm0)))
+        if (not (xa_avl_get(k, seen) is None)):
+            return xa_xao_dedup_tagged_helpers(tail(tforms), seen, acc)
+        else:
+            return xa_xao_dedup_tagged_helpers(tail(tforms), xa_avl_put(k, True, seen), cons(it, acc))
+
+# Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`.
+def xa_xao_sib_forms_for_unit(uid, pmacs, hmap, tmap, pub_raw):
+    if (pmacs is None):
+        return None
+    else:
+        mmap = xa_xao_index_mac_map(pmacs, None)
+        todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
+        h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+        sib_h = xa_xao_filter_other_uid(h0, uid, None)
+        if (sib_h is None):
+            return None
+        else:
+            pal = tail(xa_xao_collect_pub_aliases(sib_h, pub_raw, None, None))
+            return xa_append_fast(xa_xao_strip_tags(sib_h, None), xa_xao_strip_alias_defs(pal, None))
+
+# Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+# expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+def xa_xao_pass1a_units(units, uid, pub_rmap, uinfo_acc, outer_types, outer_mods):
     if (units is None):
         return cons(pub_rmap, reverse(uinfo_acc))
     else:
@@ -727,10 +810,245 @@ def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types, outer_mods)
             if al_truthy(hasm)
             else u0
         )
-        um = (xa_xao_expand_priv_mod_macs(um0, mod_exps) if al_truthy(hasm) else um0)
-        priv_rmap = xa_xao_collect_priv_rmap(um, uid, None)
-        pub_rmap1 = xa_xao_collect_pub_rmap(um, uid, pub_rmap)
-        return xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons([uid, mod_exps, um, priv_rmap], uinfo_acc), outer_types, outer_mods)
+        priv_rmap = xa_xao_collect_priv_rmap(um0, uid, None)
+        pub_rmap1 = xa_xao_collect_pub_rmap(um0, uid, pub_rmap)
+        return xa_xao_pass1a_units(tail(units), (uid + 1), pub_rmap1, cons([uid, mod_exps, um0, priv_rmap, hasm], uinfo_acc), outer_types, outer_mods)
+
+# Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
+def xa_xao_index_pass1a(uinfos, pub_rmap, hmap, tmap, pub_raw):
+    if (uinfos is None):
+        return [hmap, tmap, pub_raw]
+    else:
+        ui = head(uinfos)
+        uid = nth(0, ui)
+        um0 = nth(2, ui)
+        rmap = xa_xao_merge_avl(nth(3, ui), pub_rmap)
+        hr = xa_xao_index_unit_helpers(um0, uid, rmap, hmap, tmap, None, pub_raw)
+        return xa_xao_index_pass1a(tail(uinfos), pub_rmap, nth(0, hr), nth(1, hr), tail(nth(2, hr)))
+
+# Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
+def xa_xao_mark_uids(tforms, self_uid, acc):
+    if (tforms is None):
+        return acc
+    else:
+        u = head(head(tforms))
+        return xa_xao_mark_uids(tail(tforms), self_uid, (acc if al_equal(u, self_uid) else xa_avl_put(str(u), True, acc)))
+
+# Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
+def xa_xao_pass1b_needed_uids(uinfos, pub_rmap0, hmap, tmap, acc):
+    if (uinfos is None):
+        return acc
+    else:
+        ui = head(uinfos)
+        uid = nth(0, ui)
+        mod_exps = nth(1, ui)
+        um0 = nth(2, ui)
+        rmap = xa_xao_merge_avl(nth(3, ui), pub_rmap0)
+        sp = xa_xao_split_unit_macs(um0, mod_exps, None, None, None)
+        emacs_raw = nth(1, sp)
+        acc1 = (acc if (emacs_raw is None) else xa_avl_put(str(uid), True, acc))
+        pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, None)
+        emacs = xa_xao_arw_mac_list(emacs_raw, uid, rmap, None)
+        allm = xa_append_fast(pmacs, emacs)
+        if (allm is None):
+            return xa_xao_pass1b_needed_uids(tail(uinfos), pub_rmap0, hmap, tmap, acc1)
+        else:
+            mmap = xa_xao_index_mac_map(allm, None)
+            todo = xa_xao_seed_mac_syms(allm, hmap, tmap, None)
+            h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+            return xa_xao_pass1b_needed_uids(tail(uinfos), pub_rmap0, hmap, tmap, xa_xao_mark_uids(h0, uid, acc1))
+
+# Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
+def xa_xao_arw_mac_list(ms, uid, rmap, acc):
+    if (ms is None):
+        return reverse(acc)
+    else:
+        return xa_xao_arw_mac_list(tail(ms), uid, rmap, cons(cons(uid, xa_xao_arw_mac_form(head(ms), rmap)), acc))
+
+# True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
+def xa_xao_has_pending_sib_p(tforms, self_uid, pending):
+    if (tforms is None):
+        return None
+    elif ((not al_equal(head(head(tforms)), self_uid)) and
+        (not (xa_avl_get(str(head(head(tforms))), pending) is None))):
+        return True
+    else:
+        return xa_xao_has_pending_sib_p(tail(tforms), self_uid, pending)
+
+# Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
+def xa_xao_pass1b_pending_init(uinfos, need_uids, acc):
+    if (uinfos is None):
+        return acc
+    else:
+        ui = head(uinfos)
+        uid = nth(0, ui)
+        mod_exps = nth(1, ui)
+        um0 = nth(2, ui)
+        hasm = nth(4, ui)
+        has_pm = (
+            (
+                al_bool((not (xa_avl_get(str(uid), need_uids) is None))) and
+                al_bool((not (nth(0, xa_xao_split_unit_macs(um0, mod_exps, None, None, None)) is None)))
+            )
+            if al_truthy(hasm)
+            else None
+        )
+        return xa_xao_pass1b_pending_init(tail(uinfos), need_uids, (xa_avl_put(str(uid), True, acc) if al_truthy(has_pm) else acc))
+
+# One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+# Returns `(list uinfos2 new-pending changed-p)`.
+# !caps: !jit
+def xa_xao_pass1b_wave(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, force_2, pend_acc, chg, acc):
+    if (uinfos is None):
+        return [reverse(acc), pend_acc, chg]
+    else:
+        ui = head(uinfos)
+        uid = nth(0, ui)
+        mod_exps = nth(1, ui)
+        um0 = nth(2, ui)
+        priv_rmap0 = nth(3, ui)
+        hasm = nth(4, ui)
+        if (xa_avl_get(str(uid), pending) is None):
+            return xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, pend_acc, chg, cons(ui, acc))
+        else:
+            rmap = xa_xao_merge_avl(priv_rmap0, pub_rmap0)
+            pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, None)
+            mmap = xa_xao_index_mac_map(pmacs, None)
+            todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
+            h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+            blocked = (xa_xao_has_pending_sib_p(h0, uid, pending) if (force_2 is None) else None)
+            if al_truthy(blocked):
+                return xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, xa_avl_put(str(uid), True, pend_acc), chg, cons(ui, acc))
+            else:
+                sib_h = xa_xao_filter_other_uid(h0, uid, None)
+                sib_forms = (
+                    None
+                    if (sib_h is None)
+                    else (
+                        lambda pal:
+                            xa_append_fast(xa_xao_strip_tags(sib_h, None), xa_xao_strip_alias_defs(pal, None))
+                    )(tail(xa_xao_collect_pub_aliases(sib_h, pub_raw, None, None)))
+                )
+                um = xa_xao_expand_priv_mod_macs_with(um0, mod_exps, sib_forms)
+                priv_rmap1 = (priv_rmap0 if al_eq(um, um0) else xa_xao_collect_priv_rmap(um, uid, None))
+                return xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, pend_acc, True, cons([uid, mod_exps, um, priv_rmap1, hasm], acc))
+
+# Rebuild the shared public mangling map across all units after Pass 1b waves finish.
+def xa_xao_pass1b_finish(uinfos, pub_rmap, acc):
+    if (uinfos is None):
+        return cons(pub_rmap, reverse(acc))
+    else:
+        ui = head(uinfos)
+        uid = nth(0, ui)
+        um = nth(2, ui)
+        return xa_xao_pass1b_finish(tail(uinfos), xa_xao_collect_pub_rmap(um, uid, pub_rmap), cons([uid, nth(1, ui), um, nth(3, ui)], acc))
+
+# Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+# can call a sibling helper whose own body relies on that sibling's private macro.
+# !caps: !jit
+def xa_xao_pass1b_fixpt(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, round):
+    if ((pending is None) or (round >= 16)):
+        return uinfos
+    else:
+        w = xa_xao_pass1b_wave(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, None, None, None, None)
+        uinfos1 = nth(0, w)
+        pend1 = nth(1, w)
+        chg = nth(2, w)
+        if (pend1 is None):
+            return uinfos1
+        elif (chg is None):
+            return nth(0, xa_xao_pass1b_wave(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, True, None, None, None))
+        else:
+            pub1 = head(xa_xao_pass1b_finish(uinfos1, None, None))
+            idx1 = xa_xao_index_pass1a(uinfos1, pub1, None, None, None)
+            return xa_xao_pass1b_fixpt(uinfos1, pub1, nth(0, idx1), nth(1, idx1), nth(2, idx1), pend1, (round + 1))
+
+# Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+# (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+# !caps: !jit
+def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types, outer_mods):
+    p1a = xa_xao_pass1a_units(units, uid, pub_rmap, None, outer_types, outer_mods)
+    pub0 = head(p1a)
+    uinfos0 = tail(p1a)
+    idx = xa_xao_index_pass1a(uinfos0, pub0, None, None, None)
+    need_uids = xa_xao_pass1b_needed_uids(uinfos0, pub0, nth(0, idx), nth(1, idx), None)
+    pending0 = xa_xao_pass1b_pending_init(uinfos0, need_uids, None)
+    uinfos1 = xa_xao_pass1b_fixpt(uinfos0, pub0, nth(0, idx), nth(1, idx), nth(2, idx), pending0, 0)
+    fin = xa_xao_pass1b_finish(uinfos1, pub_rmap, None)
+    return cons(head(fin), xa_append_fast(reverse(uinfo_acc), tail(fin)))
+
+# Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
+def xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, seen, acc):
+    if (uinfos is None):
+        return acc
+    else:
+        ui = head(uinfos)
+        uid = nth(0, ui)
+        mod_exps = nth(1, ui)
+        um = nth(2, ui)
+        rhit = xa_avl_get(str(uid), rmaps)
+        rmap = (None if (rhit is None) else tail(rhit))
+        pmacs = xa_xao_collect_unit_priv_macs(um, uid, mod_exps, rmap, None)
+        if (pmacs is None):
+            return xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, seen, acc)
+        else:
+            mmap = xa_xao_index_mac_map(pmacs, None)
+            todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
+            h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+            sib_h = xa_xao_filter_other_uid(h0, uid, None)
+            dd = xa_xao_dedup_tagged_helpers(sib_h, seen, None)
+            return xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, head(dd), xa_append_fast(acc, tail(dd)))
+
+# Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+# plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+def xa_xao_priv_mac_ext_refs(u0, types_avl):
+    um0 = xa_expand_modules_with_mods_opt(u0, types_avl, None, True)
+    mod_exps = xa_xao_unit_mod_exports(u0, None)
+    hr = xa_xao_index_unit_helpers(um0, 0, None, None, None, None, None)
+    hmap = nth(0, hr)
+    tmap = nth(1, hr)
+    pmacs = xa_xao_collect_unit_priv_macs(um0, 0, mod_exps, None, None)
+    if (pmacs is None):
+        return cons(None, None)
+    else:
+        mmap = xa_xao_index_mac_map(pmacs, None)
+        todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
+        helpers = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+        ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None))
+        ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0)
+        need_full = (xa_xao_unit_has_unqual_import_stk([u0]) if (not (ext_refs is None)) else None)
+        return cons(ext_refs, need_full)
+
+# Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
+def xa_xao_unit_has_unqual_import_stk(stk):
+    if (stk is None):
+        return None
+    elif (pairp(head(stk)) is None):
+        return xa_xao_unit_has_unqual_import_stk(tail(stk))
+    else:
+        f = head(head(stk))
+        rest = tail(head(stk))
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "import")):
+            if al_truthy(xa_xao_imp_has_as_p(tail(tail(f)))):
+                return xa_xao_unit_has_unqual_import_stk(cons(rest, tail(stk)))
+            else:
+                return True
+        elif (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(string_downcase(str(head(f))), "module") and
+            pairp(tail(f))):
+            return xa_xao_unit_has_unqual_import_stk(cons(tail(tail(f)), cons(rest, tail(stk))))
+        else:
+            return xa_xao_unit_has_unqual_import_stk(cons(rest, tail(stk)))
+
+# True when an `(import M ...)` option list carries `:as`.
+def xa_xao_imp_has_as_p(opts):
+    if (pairp(opts) is None):
+        return None
+    elif (symbolp(head(opts)) and al_equal(string_downcase(str(head(opts))), ":as")):
+        return True
+    else:
+        return xa_xao_imp_has_as_p(tail(opts))
 
 # Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 def xa_xao_pass2_units(uinfos, pub_rmap, mset, macs_acc, hmap, tmap, raw_pair, rmaps_acc):
@@ -865,7 +1183,22 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                 if ((not (mhit is None)) and (xa_avl_get(nm, mseen) is None)):
                     mf = tail(mhit)
                     msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop([tail(tail(tail(mf)))], None), None)
-                    return xa_xao_reach_all(xa_rev_prepend(msyms, rem), hmap, tmap, mmap, cons(xa_avl_put(nm, True, vvis), vemit), tseen, xa_avl_put(nm, True, mseen), facc)
+                    dhit = xa_avl_get(nm, hmap)
+                    is_data = (
+                        al_bool((not (dhit is None))) and
+                        (
+                            pairp(tail(dhit)) and
+                            (
+                                pairp(tail(tail(dhit))) and
+                                (
+                                    symbolp(head(tail(tail(dhit)))) and
+                                    al_equal(string_downcase(str(head(tail(tail(dhit))))), "data")
+                                )
+                            )
+                        )
+                    )
+                    todo1 = xa_rev_prepend(msyms, rem)
+                    return xa_xao_reach_all((cons(it, todo1) if al_truthy(is_data) else todo1), hmap, tmap, mmap, (vseen if al_truthy(is_data) else cons(xa_avl_put(nm, True, vvis), vemit)), tseen, xa_avl_put(nm, True, mseen), facc)
                 else:
                     hit = xa_avl_get(nm, hmap)
                     if (hit is None):
@@ -1199,7 +1532,8 @@ def xa_xao_macro_prelude(units):
     else:
         return items1
 
-# Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+# Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+# including cross-unit pure helpers called by module-private `defmacro`s.
 # !caps: !jit
 def xa_xao_macro_prelude_with_types(units, outer_types, outer_mods):
     p1 = xa_xao_pass1_units(units, 0, None, None, outer_types, outer_mods)
@@ -1213,12 +1547,18 @@ def xa_xao_macro_prelude_with_types(units, outer_types, outer_mods):
     priv_raw = head(raw_pair)
     pub_raw = tail(raw_pair)
     rmaps = nth(4, p2)
-    if (tmacs0 is None):
+    priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, None, None)
+    if ((tmacs0 is None) and (priv_ext_h is None)):
         return None
     else:
         mmap0 = xa_xao_index_mac_map(tmacs0, None)
         todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None)
-        helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None)
+        helpers0a = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None)
+        helpers0 = (
+            helpers0a
+            if (priv_ext_h is None)
+            else tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers0a, priv_ext_h), None, None))
+        )
         mgset = xa_xao_macgen_set(tmacs0, None)
         if (mgset is None):
             pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None)
@@ -1234,7 +1574,12 @@ def xa_xao_macro_prelude_with_types(units, outer_types, outer_mods):
             tmacs1 = (tmacs0 if (extra_tmacs is None) else xa_append_fast(tmacs0, reverse(extra_tmacs)))
             mmap1 = xa_xao_index_mac_map(tmacs1, None)
             todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, None))
-            helpers1 = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None)
+            helpers1a = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None)
+            helpers1 = (
+                helpers1a
+                if (priv_ext_h is None)
+                else tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers1a, priv_ext_h), None, None))
+            )
             mg_seen = xa_xao_alias_names_set(mg_aliases, None)
             pal = xa_xao_collect_pub_aliases(helpers1, pub_raw, mg_seen, None)
             items = xa_xao_wrap_pre_items(xa_append_fast(helpers1, tmacs1), None)
@@ -1462,11 +1807,12 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
     _chk3p = xa_umac_chk_no_xam_in(pitems, True)
     _nchk = xa_mod_chk_nested_modimp(uforms)
     hasm = xa_mod_has_forms_p(uforms)
-    seed_mods = (
-        xa_xao_other_mods_for_unit(uforms, outer_mods, None)
+    other_mods = (
+        xa_xao_other_mod_metas(uforms, outer_mods, None)
         if (al_truthy(hasm) and (not (outer_mods is None)))
         else None
     )
+    seed_mods = (None if (other_mods is None) else xa_mod_ifm_mods(other_mods, None))
     mres = (
         xa_expand_modules_with_mods_ext(uforms, outer_types, seed_mods, None, None)
         if al_truthy(hasm)
@@ -1483,7 +1829,7 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
     if ((xa_umac_has_defmacro_p(uforms) is None) and
         (hasm is None) and
         (xa_umac_mentions_any(uforms, pmset) is None)):
-        return [uforms, None, None, (tail(xa_mod_unit_iface(uforms, None)) if al_truthy(hasm) else None)]
+        return [uforms, None, None, None, None]
     else:
         _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None))
         start_id = (xa_umac_max_mg_loop([other_p, umforms], 0) + 1)
@@ -1508,7 +1854,58 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
             mac_names = (None if (seen_unit is None) else xa_avl_keys_stk([seen_unit], None))
             uout1 = (xa_mod_enforce_privs(xa_mh_strip(uout0)) if al_truthy(hasm) else uout0)
             _chk4 = xa_check_no_internal_ops(uout1)
-            return [xa_umac_prune_dead_helpers(uout1, hset), mac_names, imp_names, xa_umac_out_privmap(hasm, uout0)]
+            return [
+                xa_umac_prune_dead_helpers(uout1, hset),
+                mac_names,
+                imp_names,
+                xa_umac_out_privmap(hasm, uout0),
+                (head(xa_mod_unit_iface(uforms, other_mods)) if al_truthy(hasm) else None)
+            ]
+
+# Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+# special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+# A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+def xa_xao_put_type_ext_syms(syms, hmap, tmap, acc):
+    if (syms is None):
+        return acc
+    else:
+        nm = head(syms)
+        thit = xa_avl_get(nm, tmap)
+        tag = (None if (not (xa_avl_get(nm, hmap) is None)) else (("@t:" + nm) if (thit is None) else (("@c:" + nm) if al_truthy(xa_xao_alias_hit_p(thit)) else None)))
+        return xa_xao_put_type_ext_syms(tail(syms), hmap, tmap, (acc if (tag is None) else xa_avl_put(tag, True, acc)))
+
+# True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+def xa_xao_alias_hit_p(hit):
+    return (
+        pairp(hit) and
+        (
+            pairp(tail(hit)) and
+            (
+                pairp(tail(tail(hit))) and
+                (
+                    symbolp(head(tail(tail(hit)))) and
+                    al_equal(string_downcase(str(head(tail(tail(hit))))), "type")
+                )
+            )
+        )
+    )
+
+# Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+def xa_xao_collect_mac_type_ext_refs(tmacs, hmap, tmap, acc):
+    if (tmacs is None):
+        return acc
+    else:
+        all_s = xa_umac_all_syms_loop([tail(tail(tail(tail(head(tmacs)))))], None)
+        return xa_xao_collect_mac_type_ext_refs(tail(tmacs), hmap, tmap, xa_xao_put_type_ext_syms(all_s, hmap, tmap, acc))
+
+# Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+def xa_xao_add_data_type_tags(vars, acc):
+    if (vars is None):
+        return acc
+    else:
+        v = head(vars)
+        vn = string_downcase(str((head(v) if pairp(v) else v)))
+        return xa_xao_add_data_type_tags(tail(vars), xa_avl_put(("@c:" + vn), True, xa_avl_put(("@t:" + vn), True, acc)))
 
 # Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 # !caps: !jit
@@ -1929,7 +2326,7 @@ def xa_air_cli_tc_mode():
 # Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 # !caps: (!jit !io !try)
 def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p):
-    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None)
+    return xa_xao_cmod_fp_contract(xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None))
 
 # `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 # instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
@@ -2044,29 +2441,34 @@ def xa_air_prep_cmod_tail(mod1c, mres0, o2, pre_done, defer_gtyp):
 def xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
     return xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, None)
 
-# Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-# function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-def xa_air_opt_hl_fns_loop(fns, data_kinds, acc):
+# Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+def xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(
-            xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds)),
+        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, kd_ctx, cons(
+            xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds),
+                    kd_ctx
+                )
+            ),
             acc
         ))
 
-# Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+# Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 def xa_air_opt_hl_par_chunk(task):
-    return xa_air_opt_hl_fns_loop(head(task), tail(task), None)
+    sh = tail(task)
+    return xa_air_opt_hl_fns_loop(head(task), head(sh), tail(sh), None)
 
-# Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-def xa_air_opt_hl_split_loop(fns, k, nworkers, q, r, data_kinds, acc):
+# Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+def xa_air_opt_hl_split_loop(fns, k, nworkers, q, r, shared, acc):
     if (k >= nworkers):
         return xa_air_list_to_vec(reverse(acc))
     else:
         ck = al_wrap((q + (1 if (k < r) else 0)))
         pr = xa_take_drop(fns, ck, None)
-        return xa_air_opt_hl_split_loop(tail(pr), al_wrap((k + 1)), nworkers, q, r, data_kinds, cons(cons(head(pr), data_kinds), acc))
+        return xa_air_opt_hl_split_loop(tail(pr), al_wrap((k + 1)), nworkers, q, r, shared, cons(cons(head(pr), shared), acc))
 
 # Flatten ordered chunk result lists back into module function order.
 def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
@@ -2075,16 +2477,21 @@ def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
     else:
         return xa_air_opt_hl_merge_loop(res_vec, al_wrap((idx + 1)), n, xa_rev_prepend(al_at(res_vec, idx), acc_rev))
 
-# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-def xa_air_opt_hl_fns(fns, data_kinds):
+# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+# module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+def xa_air_opt_hl_fns(fns0, data_kinds0, mod_data):
+    wcr = xa_air_wproof_certify_fns(fns0, data_kinds0)
+    fns = head(wcr)
+    data_kinds = tail(wcr)
+    kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data)
     n = xa_list_len(fns)
     if (n >= 24):
         nw = 8
-        tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap((n // nw)), (n % nw), data_kinds, None)
+        tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap((n // nw)), (n % nw), cons(data_kinds, kd_ctx), None)
         res_vec = pmap_vec(xa_air_opt_hl_par_chunk, tasks)
         return xa_air_opt_hl_merge_loop(res_vec, 0, al_len(res_vec), None)
     else:
-        return xa_air_opt_hl_fns_loop(fns, data_kinds, None)
+        return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
 
 # Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 # The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
@@ -2103,7 +2510,10 @@ def xa_air_opt_compile_hmod_opts(fast_p, hmod, no_inline_p):
         hmod1 = (hmod if al_truthy(no_inline_p) else xa_air_opt_h_inline_mod(hmod))
         data_kinds = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), {})
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod1), "privileged")
-        lfns = xa_air_l_fix_effects_opts(xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds), priv_p)
+        lfns = xa_air_l_fix_effects_opts(
+            xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds, xa_air_mod_data(hmod1)),
+            priv_p
+        )
         return xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), lfns, xa_air_mod_attrs(hmod1))
 
 # Optimize and lower an AIR-H module to AIR-L with inlining enabled.
@@ -2223,11 +2633,7 @@ def xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, objpfx, idx):
             a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner")
             io = (tail(a) if (pairp(a) and stringp(tail(a))) else None)
             ofid0 = (xa_air_lbl_user_fid(io, fn_lbl_map) if stringp(io) else None)
-            owner = (
-                io
-                if (not (ofid0 is None))
-                else (xa_air_lam_owner(io) if stringp(io) else xa_air_lam_owner(fname))
-            )
+            owner = (io if (not (ofid0 is None)) else (xa_air_lam_owner(io) if stringp(io) else xa_air_lam_owner(fname)))
             ofid = (ofid0 if (not (ofid0 is None)) else xa_air_lbl_user_fid(owner, fn_lbl_map))
             flbl = xa_cat3(objpfx, "xfn_lam_", str(idx))
             clbl = (
@@ -2452,13 +2858,29 @@ def xa_dump_air_mir_jtbls_sexp(jtbls):
 # Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 # Format:
 #   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
+def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, facts, ipra, acc):
     if (funcs is None):
         return xa_join_rev(cons(")", acc))
     else:
         afn = head(funcs)
         old_data = xa_cmod_xcmdata(cmod)
-        res = xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, True)
+        res = (
+            xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, True)
+            if (facts is None)
+            else xa_be_x64_compile_fn_with_facts_ipra(
+                afn,
+                fn_lbl_map,
+                data_map,
+                cmod,
+                None,
+                True,
+                nth(0, facts),
+                nth(1, facts),
+                nth(2, facts),
+                nth(3, facts),
+                (None if (ipra is None) else al_at(ipra, 1))
+            )
+        )
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
@@ -2469,7 +2891,7 @@ def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
             n_gc_slots = nth(1, meta)
             tot_bytes = nth(2, meta)
             noguard_p = xa_air_v_has_attr_p(xa_air_fn_attrs(afn), "noguard")
-            opt = xa_peephole_for_mod(ir_list, new_cmod)
+            opt = xa_peephole_for_mod(xa_be_x64_ipra_align(ipra, afn, ir_list), new_cmod)
             ninsts = xa_norm_insts(opt)
             flbl = xa_be_x64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map)
             jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {}, None)
@@ -2478,9 +2900,14 @@ def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
                 str(tot_bytes),
                 (" t\n" if al_truthy(noguard_p) else " nil\n"),
                 xa_ir_sexp_list(ninsts),
-                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+                xa_cat4(
+                    " ",
+                    xa_dump_air_mir_jtbls_sexp(jtbls),
+                    xa_be_x64_tier2_dump_ev_data(afn, ninsts, xa_cmod_xcmdata(new_cmod)),
+                    ")\n"
+                )
             )
-            return xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, cons(entry, acc))
+            return xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, facts, xa_be_x64_ipra_record(ipra, afn, ir_list), cons(entry, acc))
 
 # Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 # stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
@@ -2503,9 +2930,23 @@ def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
     cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
     sh = xa_air_print_mod(hmod)
     sl = xa_air_print_mod(lmod)
-    smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, cons("(\n", None))
+    production_p = (o2 if al_truthy(m4b_p) else None)
+    target = xa_air_ra_target_x64()
+    nhr = (xa_be_x64_mk_nhr_ctx(lfuncs, target) if al_truthy(production_p) else None)
+    facts = (
+        [target, xa_be_x64_compute_sv_lbls(lfuncs, fn_lbl_map), xa_be_x64_compute_nogc_fns(lfuncs), nhr]
+        if al_truthy(production_p)
+        else None
+    )
+    smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, facts, (xa_be_x64_ipra_init(lfuncs, nhr) if al_truthy(production_p) else None), cons("(\n", None))
     mode_str = (("\"air-m4b-o2\"" if al_truthy(o2) else "\"air-m4b\"") if al_truthy(m4b_p) else ("\"air-o2\"" if al_truthy(o2) else "\"air\""))
-    return xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
+    return xa_cat5(
+        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, ("\n" + sh)),
+        "\n",
+        sl,
+        "\n",
+        xa_cat3(smir, xa_be_x64_mir_dump_rt_air(lmod), ")\n")
+    )
 
 # Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 # !caps: (!fs-rw !jit !io !try)
@@ -2526,6 +2967,12 @@ def xa_dump_air_mir_o2_to(forms, out_path):
 def xa_dump_air_m4b_mir_to(forms, out_path):
     src = xa_dump_air_mir_sexp_core(forms, True, None)
     _ = write_file(out_path, src)
+    return "OK"
+
+# Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
+# !caps: (!fs-rw !jit !io !try)
+def xa_dump_air_m4b_mir_o2_to(forms, out_path):
+    _ = write_file(out_path, xa_dump_air_mir_sexp_core(forms, True, True))
     return "OK"
 
 # Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
@@ -2577,12 +3024,45 @@ def xa_dump_air_a64_fns_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, nh
                 str(tot_bytes),
                 (" t\n" if al_truthy(noguard_p) else " nil\n"),
                 xa_dump_air_a64_insts(ir_list),
-                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+                xa_cat4(
+                    " ",
+                    xa_dump_air_mir_jtbls_sexp(jtbls),
+                    xa_be_a64_mir_dump_ev_data(afn, ir_list, xa_cmod_xcmdata(new_cmod)),
+                    ")\n"
+                )
             )
             return xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
 
+# Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+# xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+# `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+def xa_dump_air_a64_fns_ev_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, nhr, acc, fns):
+    if (funcs is None):
+        return cons(acc, reverse(fns))
+    else:
+        afn = head(funcs)
+        old_data = xa_cmod_xcmdata(cmod)
+        res = xa_be_a64_compile_fn_ev(afn, fn_lbl_map, data_map, cmod, target, sv_m, nhr)
+        if al_truthy(xa_air_err_p(res)):
+            raise RuntimeError(tail(res))
+        else:
+            payload = tail(res)
+            ir_list = nth(0, payload)
+            new_cmod = nth(1, payload)
+            flbl = xa_be_a64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map)
+            jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {}, None)
+            entry = xa_cat5(
+                xa_cat5("(", xa_ir_sexp_esc(flbl), " ", str(nth(1, nth(2, payload))), " "),
+                str(nth(2, nth(2, payload))),
+                (" t\n" if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(afn), "noguard")) else " nil\n"),
+                xa_dump_air_a64_insts(ir_list),
+                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), nth(3, payload), ")\n")
+            )
+            return xa_dump_air_a64_fns_ev_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc), cons(nth(4, payload), fns))
+
 # Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-# `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+# `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+# chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 # !caps: (!jit !io !try)
 def xa_dump_air_a64_mir_sexp_core(forms, o2):
     cmod0 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True)
@@ -2598,24 +3078,38 @@ def xa_dump_air_a64_mir_sexp_core(forms, o2):
     cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
     sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map)
     sh = xa_air_print_mod(hmod)
-    sl = xa_air_print_mod(lmod)
-    smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), cons("(\n", None))
+    er = xa_dump_air_a64_fns_ev_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), None, None)
+    sl = xa_air_print_mod(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), tail(er), xa_air_mod_attrs(lmod)))
     mode_str = ("\"a64-o2\"" if al_truthy(o2) else "\"a64\"")
-    return xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
+    return cons(
+        xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, "\n"),
+        cons(sh, cons("\n", cons(sl, cons("\n(\n", reverse(cons("))\n", head(er)))))))
+    )
+
+# Write the dump text chunks `chunks` to `out-path` in order.
+# !caps: (!fs-rw !io !try)
+def xa_dump_air_a64_write(out_path, chunks):
+    _w = write_file(out_path, "")
+    return xa_dump_air_a64_append(out_path, chunks)
+
+# Append each chunk of `chunks` to `out-path`, returning "OK".
+# !caps: (!fs-rw !io !try)
+def xa_dump_air_a64_append(out_path, chunks):
+    if (chunks is None):
+        return "OK"
+    else:
+        _a = append_file(out_path, head(chunks))
+        return xa_dump_air_a64_append(out_path, tail(chunks))
 
 # Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_a64_mir_to(forms, out_path):
-    src = xa_dump_air_a64_mir_sexp_core(forms, None)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_a64_mir_sexp_core(forms, None))
 
 # Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_a64_mir_o2_to(forms, out_path):
-    src = xa_dump_air_a64_mir_sexp_core(forms, True)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_a64_mir_sexp_core(forms, True))
 
 # Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
 def xa_dump_air_a64_s_lbls(routines, m):
@@ -2639,7 +3133,431 @@ def xa_dump_air_a64_s_mir_to(s_forms, out_path):
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_dump_air_a64_s_lbls(routines, {})
     smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, {}, xa_cmod_new(), xa_air_ra_target_a64(), None, None, cons("(\n", None))
-    src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n")
+    src = xa_cat3(xa_be_a64_mir_dump_head("a64-alien-s", None, lmod), smir, ")\n")
     _ = write_file(out_path, src)
     return "OK"
+
+# AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+# selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+def xa_w13_st_src(variant):
+    return ("(air-module w13st (attrs privileged)\n" + "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n" + "    (attrs (effects read write) noguard" + xa_w13_st_fn_attrs(variant) + ")\n" + "    (block b0 ((p ptr) (h i64) (x f32))\n" + "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n" + "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n" + "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n" + (
+        "      (= (d (vec i32 4)) (v.sdot acc a b))\n"
+        if al_num_eq(variant, 3)
+        else "      (= (d (vec i32 4)) (v.sdot acc a a))\n"
+    ) + "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n" + "      (= (n (vec i16 8)) (v.f16.narrow w w))\n" + "      (v.store (type (vec i32 4)) p (i 48) d)\n" + "      (v.store (type (vec i16 8)) p (i 64) n)\n" + "      (= (s f32) (l.f16.widen h))\n" + "      (= (r i64) (l.f16.narrow s)" + xa_w13_st_ret_line(variant) + ")\n" + "      (ret r))))\n")
+
+# Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+# 8: `wproof-body`), else none.
+def xa_w13_st_fn_attrs(variant):
+    if al_num_eq(variant, 2):
+        return " h-final"
+    elif al_num_eq(variant, 6):
+        return " (h-final)"
+    elif al_num_eq(variant, 7):
+        return " fpre"
+    elif al_num_eq(variant, 8):
+        return " wproof-body"
+    else:
+        return ""
+
+# Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+def xa_w13_st_ret_line(variant):
+    if al_num_eq(variant, 1):
+        return " (abi (raw-mv))"
+    elif al_num_eq(variant, 4):
+        return " (attr wproof (1))"
+    elif al_num_eq(variant, 5):
+        return " (attr fma3 t)"
+    else:
+        return ""
+
+# Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+def xa_w13_st_reject_checks(cases, bad):
+    if (cases is None):
+        return bad
+    else:
+        c = head(cases)
+        p = xa_air_parse_str(xa_w13_st_src(nth(0, c)))
+        return xa_w13_st_reject_checks(tail(cases), (
+            bad
+            if (al_truthy(xa_air_err_p(p)) and al_truthy(xa_w13_st_has_p(str(tail(p)), nth(1, c))))
+            else cons(nth(2, c), bad)
+        ))
+
+# Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+def xa_w13_st_air_checks(bad):
+    ops = [
+        cons("v.sdot", 3),
+        cons("v.f16.widen", 2),
+        cons("v.f16.narrow", 2),
+        cons("l.f16.widen", 1),
+        cons("l.f16.narrow", 1)
+    ]
+    b0 = (bad if al_truthy(xa_w13_st_ops_ok_p(ops)) else cons(sym("op-table"), bad))
+    good = [["len-lin", 3], ["len-lin", -4, [2, "n"], [1, "m"]], ["shape", "pt"]]
+    badf = [
+        ["len-lin", -1],
+        ["len-lin", 1099511627776],
+        ["len-lin", 0, [0, "n"]],
+        ["len-lin", 0, [1, "a"], [1, "b"], [1, "c"], [1, "d"], [1, "e"]],
+        ["shape", ""]
+    ]
+    b1 = (
+        b0
+        if (al_truthy(xa_w13_st_all_p(good, True)) and al_truthy(xa_w13_st_all_p(badf, None)))
+        else cons(sym("fact-schema"), b0)
+    )
+    b2 = (
+        b1
+        if (al_truthy(xa_air_fact_dyn_p(["shape", "pt"])) and
+            (not al_truthy(xa_air_fact_dyn_p(["len-lin", 3]))) and
+            al_truthy(xa_air_fact_peer_p(["len-lin", 0, [1, "n"]])) and
+            (not al_truthy(xa_air_fact_peer_p(["len-lin", 3]))))
+        else cons(sym("fact-dyn-peer"), b1)
+    )
+    p0 = xa_air_parse_str(xa_w13_st_src(0))
+    b3 = (
+        b2
+        if (al_truthy(head(p0)) and al_truthy(head(xa_air_verify_mod_opts(tail(p0), True))))
+        else cons(sym("clean-fixture"), b2)
+    )
+    b5 = xa_w13_st_reject_checks([
+        [1, "reserved (abi ...) clause", sym("abi-clause")],
+        [2, "reserved (h-final ...) clause", sym("h-final")],
+        [4, "reserved attr key wproof", sym("attr-wproof")],
+        [5, "reserved attr key fma3", sym("attr-fma3")],
+        [6, "reserved (h-final ...) clause", sym("h-final-list")],
+        [7, "reserved (fpre ...) clause", sym("fpre-atom")],
+        [8, "reserved (wproof-body ...) clause", sym("wproof-body-atom")]
+    ], b3)
+    p3 = xa_air_parse_str(xa_w13_st_src(3))
+    if (al_truthy(head(p3)) and (not al_truthy(head(xa_air_verify_mod_opts(tail(p3), True))))):
+        return b5
+    else:
+        return cons(sym("sdot-typing"), b5)
+
+# True when every reserved op of `ops` has its op-table arity.
+def xa_w13_st_ops_ok_p(ops):
+    if (ops is None):
+        return True
+    elif al_truthy((
+        lambda oi:
+            (pairp(oi) and al_equal(nth(2, oi), tail(head(ops))))
+    )(xa_air_op_info(head(head(ops))))):
+        return xa_w13_st_ops_ok_p(tail(ops))
+    else:
+        return None
+
+# True when every fact of `fs` has validity `want`.
+def xa_w13_st_all_p(fs, want):
+    if (fs is None):
+        return True
+    elif al_eq(al_bool((not (xa_air_fact_valid_p(head(fs)) is None))), want):
+        return xa_w13_st_all_p(tail(fs), want)
+    else:
+        return None
+
+# True when `s` contains `needle`.
+def xa_w13_st_has_p(s: str, needle: str) -> bool:
+    return al_bool((string_find(s, needle, 0) >= 0))
+
+# True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+# !caps: (!try)
+def xa_w13_st_raises_p(f, needle: str):
+    r = xa_try(f)
+    return (xa_w13_st_has_p(str(al_at(r, 1)), needle) if (not al_eq(al_at(r, 0), sym("ok"))) else None)
+
+# Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+def xa_w13_st_mir_forms_p(forms):
+    if (forms is None):
+        return True
+    else:
+        ins = head(forms)
+        return (
+            (
+                (
+                    (xa_w13_st_mir_forms_p(tail(forms)) if (al_len(xa_gas_inst(ins)) > 0) else None)
+                    if pairp(xa_enc_inst_raw(ins, 0, {}, None))
+                    else None
+                )
+                if (xa_inst_size(ins, 0) > 0)
+                else None
+            )
+            if (xa_be_x64_chk_one_inst(ins, 0, None) is None)
+            else None
+        )
+
+# Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
+# !caps: (!io !try)
+def xa_w13_st_be_checks(bad):
+    b2 = (
+        bad
+        if (al_equal(xa_op_id("vfnmadd231sd-xxx"), 215) and
+            al_equal(xa_op_id("pmaddwd-xx"), 217) and
+            al_equal(xa_op_id("shufps-xxi"), 221) and
+            al_equal(xa_op_id("cmpps-xxi"), 223) and
+            al_equal(xa_op_id("vcvtps2ph-xxi"), 226))
+        else cons(sym("mir-names"), bad)
+    )
+    forms = [
+        [215, 15, 8, 2],
+        [216, 2, 9, 12],
+        [217, 10, 1],
+        [218, 11, 3],
+        [219, 2, 12],
+        [220, 13, 8],
+        [221, 0, 15, 221],
+        [222, 15, 14],
+        [223, 8, 9, 3],
+        [224, 9, 15],
+        [225, 10, 2],
+        [226, 15, 8, 0]
+    ]
+    b3 = (
+        b2
+        if (al_truthy(xa_w13_st_mir_forms_p(forms)) and
+            pairp(xa_be_x64_chk_one_inst([215, 0, 1], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([217, 0, 16], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([220, 0, 256], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([221, 0, 1, -1], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([223, 0, 1, 3, 4], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst(cons(225, cons(0, 1)), 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([226, 0, 1, 1], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([999, 0, 1], 0, None)))
+        else cons(sym("mir-shapes"), b2)
+    )
+    b4 = (
+        b3
+        if (al_truthy(xa_w13_st_raises_p((lambda : xa_inst_size([999, 0, 1], 0)), "Unknown x86-64 MIR opcode: 999")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([999, 0, 1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([146, 0, 1], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([-1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([999, 0, 1, 2])), "Unknown x86-64 MIR opcode")) and
+            al_num_eq(xa_inst_size([66, 1], 0), 3) and
+            al_num_eq(xa_enc_chunks_len(xa_enc_inst_raw([66, 1], 0, {}, None), 0), 3) and
+            al_equal(xa_gas_inst([37, 1, 2]), "  imul rcx, rdx\n"))
+        else cons(sym("mir-unknown"), b3)
+    )
+    return xa_w13_st_hook_checks(xa_w13_st_layout_checks(b4))
+
+# Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+def xa_w13_st_layout_checks(bad):
+    a64 = xa_air_ra_target_a64()
+    x64 = xa_air_ra_target_x64()
+    reps = [
+        "val",
+        "f64",
+        "i64",
+        "simd",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "simd",
+        "f64",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val"
+    ]
+    la = xa_air_int_arg_layout(a64, sym("legacy"), reps, ["val", "f64", "i64"])
+    lx = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), reps, ["val", "val", "val", "val", "val", "f64"])
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            al_bool((not al_truthy(xa_air_int_fp_ret_reg_p(la, 8)))) and
+                                                                            al_bool((xa_air_int_call_layout(None, a64) is None))
+                                                                        )
+                                                                        if al_truthy(xa_air_int_fp_arg_reg_p(la, 7))
+                                                                        else None
+                                                                    )
+                                                                    if (not al_truthy(xa_air_int_fp_arg_reg_p(None, 8)))
+                                                                    else None
+                                                                )
+                                                                if al_truthy(xa_air_int_fp_arg_reg_p(None, 7))
+                                                                else None
+                                                            )
+                                                            if al_equal(xa_air_int_ret_slot(lx, 5), [sym("fp"), "xmm0"])
+                                                            else None
+                                                        )
+                                                        if al_equal(xa_air_int_ret_slot(lx, 4), [sym("mv-root"), 0])
+                                                        else None
+                                                    )
+                                                    if al_equal(xa_air_int_ret_slot(la, 2), [sym("gpr"), "x1"])
+                                                    else None
+                                                )
+                                                if al_equal(xa_air_int_ret_slot(la, 1), [sym("fp"), "d0"])
+                                                else None
+                                            )
+                                            if al_equal(xa_air_int_arg_slot(lx, 18), [sym("extra"), 5, sym("gpr")])
+                                            else None
+                                        )
+                                        if al_equal(xa_air_int_arg_slot(lx, 16), [sym("extra"), 3, sym("gpr")])
+                                        else None
+                                    )
+                                    if al_equal(xa_air_int_arg_slot(la, 18), [sym("extra"), 3, sym("gpr")])
+                                    else None
+                                )
+                                if al_equal(xa_air_int_arg_slot(la, 17), [sym("gpr"), 7])
+                                else None
+                            )
+                            if al_equal(xa_air_int_arg_slot(la, 11), [sym("extra"), 2, sym("fp")])
+                            else None
+                        )
+                        if al_equal(xa_air_int_arg_slot(la, 10), [sym("extra"), 0, sym("simd")])
+                        else None
+                    )
+                    if al_equal(xa_air_int_arg_slot(la, 9), [sym("fp"), "d7"])
+                    else None
+                )
+                if al_equal(xa_air_int_arg_slot(la, 3), [sym("fp"), "d1"])
+                else None
+            )
+            if al_equal(xa_air_int_arg_slot(la, 1), [sym("fp"), "d0"])
+            else None
+        )
+        if al_equal(xa_air_int_arg_slot(la, 0), [sym("gpr"), 0])
+        else None
+    )
+    if al_truthy(ok):
+        return bad
+    else:
+        return cons(sym("legacy-layout"), bad)
+
+# Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+# slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+# !caps: (!io !try)
+def xa_w13_st_hook_checks(bad):
+    a64 = xa_air_ra_target_a64()
+    fn = head(xa_air_mod_funcs(tail(xa_air_parse_str(xa_w13_st_src(0)))))
+    fl = xa_air_int_fn_layout(fn, a64)
+    w7 = xa_air_int_arg_layout(
+        xa_air_ra_target_win64(),
+        sym("legacy"),
+        ["f64", "f64", "f64", "f64", "f64", "f64", "f64"],
+        None
+    )
+    fr26 = xa_air_list_to_vec(cons(sym("x64-frame"), xa_w13_st_nils(25, None)))
+    frs = xa_be_x64_fr_with_scratch(fr26, xa_air_ra_target_x64())
+    ok = (
+        al_equal(xa_air_int_arg_slot(fl, 0), [sym("gpr"), 0]) and
+        (
+            al_equal(xa_air_int_arg_slot(fl, 2), [sym("fp"), "d0"]) and
+            (
+                al_equal(xa_air_int_ret_slot(fl, 0), [sym("gpr"), "x0"]) and
+                (
+                    al_bool((xa_air_int_fn_layout(fn, None) is None)) and
+                    (
+                        al_eq(xa_air_int_term_layout(None, "ret", fl, a64), fl) and
+                        (
+                            al_bool((xa_air_int_term_layout(None, "tailcall.rt", fl, a64) is None)) and
+                            (
+                                al_equal(xa_air_int_arg_slot(w7, 5), [sym("fp"), "xmm5"]) and
+                                (
+                                    al_equal(xa_air_int_arg_slot(w7, 6), [sym("extra"), 0, sym("fp")]) and
+                                    (
+                                        al_bool(al_num_eq(xa_be_x64_fr_tier2_out_bytes(fr26), 0)) and
+                                        (
+                                            al_bool(al_num_eq(al_len(frs), 29)) and
+                                            (
+                                                al_bool(al_num_eq(frs[27], 0)) and
+                                                (
+                                                    al_bool(al_num_eq(xa_be_a64_fr_tier2_out_bytes(fr26), 0)) and
+                                                    (
+                                                        al_equal(xa_cmod_fp_contract_key(xa_xao_cmod_fp_contract(xa_cmod_new())), "") and
+                                                        (
+                                                            al_equal(xa_nth_safe(11, xa_xao_cflags_put11([1, 2], 0, "fp-contract=fast", None)), "fp-contract=fast") and
+                                                            (
+                                                                al_equal(xa_xao_abi_desc_emit(None, None, True, "obj"), "obj") and
+                                                                al_equal(xa_xao_abi_entry_stale_rebuild([1, 2]), [1, 2])
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    return xa_w13_st_cflags_checks((bad if al_truthy(ok) else cons(sym("hook-plumbing"), bad)))
+
+# Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+# strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+def xa_w13_st_cflags_checks(bad):
+    fk = "fp-contract=fast"
+    cf = xa_xao_cflags_put11(None, 0, fk, None)
+    mf = xa_cmod_set_cflags(xa_cmod_new(), cf)
+    ok = (
+        al_equal(xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", True, sym("f64"), mf)), fk) and
+        (
+            al_equal(xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [None, None], mf)), fk) and
+            (
+                al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, True, None))), fk) and
+                (
+                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, True))), fk) and
+                    (
+                        al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, [None]))), fk) and
+                        (
+                            al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))), fk) and
+                            (
+                                al_equal(xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)), fk) and
+                                (
+                                    al_bool(al_num_eq(xa_list_len(xa_cflags_with_tc(None, True, None)), 7)) and
+                                    al_bool(al_num_eq(xa_list_len(xa_cflags_drop_strict([1, 2])), 8))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    if al_truthy(ok):
+        return bad
+    else:
+        return cons(sym("cflags-slot11"), bad)
+
+# `acc` with `n` nil elements prepended.
+def xa_w13_st_nils(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_w13_st_nils(al_wrap((n - 1)), cons(None, acc))
+
+# W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+# opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+# Returns t or raises with the failing labels.
+# !caps: (!io !try)
+def xa_w13_scaffold_selftest():
+    bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None))
+    if (bad is None):
+        return True
+    else:
+        raise RuntimeError(("W13-0 scaffold selftest failed: " + format_sexp(reverse(bad))))
 

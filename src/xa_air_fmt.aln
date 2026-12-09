@@ -25,7 +25,8 @@
          (xa-air-err "air-parse: invalid type form"))))
     (t (xa-air-err "air-parse: invalid type form"))))
 
-;; Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
+;; Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
+;; `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
 (def xa-air-parse-fact (form)
   (cond
     ((symbolp form)
@@ -61,6 +62,7 @@
          ((and (or (equal hd "len-is") (equal hd "len-class")) (equal n 2))
           (let ((f (list hd (if (equal hd "len-is") (nth 1 form) (xa-air-ident-str (nth 1 form))))))
             (if (xa-air-fact-valid-p f) (xa-air-ok f) (xa-air-err (cat "air-parse: invalid " (cat hd " in fact"))))))
+         ((or (equal hd "len-lin") (equal hd "shape") (equal hd "cert")) (xa-air-wproof-parse-fact hd form))
          (t (xa-air-err "air-parse: invalid fact form")))))
     (t (xa-air-err "air-parse: invalid fact form"))))
 
@@ -304,8 +306,24 @@
           (equal hd "reuse")
           (equal hd "cap")
           (equal hd "eff")
-          (equal hd "attr")))
+          (equal hd "attr")
+          (xa-air-reserved-clause-p hd)))
     nil))
+
+;; Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+(def xa-air-reserved-clause-p (hd) -> bool
+  (or (equal hd "wproof") (equal hd "wproof-body") (equal hd "wproof-calls") (equal hd "abi") (equal hd "fma3")
+      (equal hd "f16c") (equal hd "fpre") (equal hd "nz") (equal hd "u32")))
+
+;; Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`,
+;; `raw-f64-v2`, `closed-world`), rejected in parsed input as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
+(def xa-air-reserved-fn-attr-p (x) -> bool
+  (let ((k (cond
+             ((and (pairp x) (xa-air-proper-list-p x)) (xa-air-ident-str (car x)))
+             ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
+             (t nil))))
+    (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre") (equal k "mod-local")
+        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def xa-air-reserved-attr-key-p (k)
@@ -314,7 +332,8 @@
       (equal k "cap")
       (equal k "eff")
       (equal k "facts")
-      (equal k "src")))
+      (equal k "src")
+      (xa-air-reserved-clause-p k)))
 
 ;; Checks whether an attribute alist already contains a key to detect duplicate clauses.
 (def xa-air-attr-has-key-p (attrs k)
@@ -339,6 +358,7 @@
         (let ((hd (xa-air-ident-str (car cl)))
               (n (xa-list-len cl)))
           (cond
+            ((xa-air-reserved-clause-p hd) (xa-air-err (xa-cat3 "air-parse: reserved (" hd " ...) clause")))
             ((equal hd "facts")
              (let ((fr (xa-air-parse-facts-loop (cdr cl) nil)))
                (if (xa-air-err-p fr)
@@ -1081,6 +1101,8 @@
     (xa-air-ok (list effs caps (reverse attrs)))
     (let ((x (car xs)))
       (cond
+        ((xa-air-reserved-fn-attr-p x)
+         (xa-air-err (xa-cat3 "air-parse: reserved (" (xa-air-ident-str (if (pairp x) (car x) x)) " ...) clause")))
         ((and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "effects"))
          (let ((er (xa-air-parse-effs-loop (cdr x) effs)))
            (if (xa-air-err-p er) er (xa-air-parse-fn-attrs-loop (cdr xs) (cdr er) caps attrs))))
@@ -1289,6 +1311,7 @@
          ((equal hd "len-of") (cat "(len-of " (cat (xa-air-sym-repr (nth 1 f)) ")")))
          ((equal hd "len-is") (cat "(len-is " (cat (number-to-string (nth 1 f)) ")")))
          ((equal hd "len-class") (cat "(len-class " (cat (xa-air-sym-repr (nth 1 f)) ")")))
+         ((or (equal hd "len-lin") (equal hd "shape") (equal hd "cert")) (xa-air-wproof-fmt-fact f))
          (t (xa-std-format-sexp f)))))
     (t (xa-std-format-sexp f))))
 
@@ -1402,6 +1425,7 @@
         ((equal k "ord")
          (xa-cat3 "(ord " (if (stringp v) (xa-air-sym-repr v) (xa-std-format-sexp v)) ")"))
         ((equal k "reuse") (if (null v) "(reuse nil)" "(reuse t)"))
+        ((equal k "wproof") (xa-air-wproof-fmt-clause v))
         ((equal k "cap")
          (xa-cat3 "(cap " (if (stringp v) (xa-air-sym-repr v) (xa-std-format-sexp v)) ")"))
         ((equal k "eff")
@@ -1575,8 +1599,14 @@
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
-      (xa-air-fmt-fn-extra-attrs (cdr xs)
-        (cons (if (stringp x) (xa-air-sym-repr x) (xa-std-format-sexp x)) acc)))))
+      (if (equal x "mod-local")
+        (xa-air-fmt-fn-extra-attrs (cdr xs) acc)
+        (xa-air-fmt-fn-extra-attrs (cdr xs)
+          (cons (cond
+                  ((stringp x) (xa-air-sym-repr x))
+                  ((and (pairp x) (equal (car x) "wproof-body")) (xa-air-wproof-fmt-body x))
+                  (t (xa-std-format-sexp x)))
+            acc))))))
 
 ;; Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
 (def xa-air-fmt-fn-attrs (fn)
@@ -1638,3 +1668,460 @@
       (xa-air-fmt-mod-funcs funcs)
       (cons ")")
       xa-join-rev)))
+
+;;; ----------------------------------------------------------------------------
+;;; W13-C claim-fact hygiene (C-F1..C-F3, C-N1) and the defensive peer drop (helpers of xa_air_lower_tvec.aln)
+;;; ----------------------------------------------------------------------------
+
+;; Claim-fact errors of function `fn` (consed onto `acc`): C-F1 `len-lin` / `shape` only on entry and `body_0` loop
+;; parameters with peers among the same parameters and never on an instruction; C-F2 no `cert` wrapper anywhere and
+;; no claim in AIR-L (a function with no AIR-H operation beyond `h.const` / `h.refine`); C-F3 a `shape` names a
+;; `__struct_` symbol; C-N1 no `nt:` string in an attribute, a fact or an `h.const` type.
+(def xa-air-wproof-fact-errs (fn fname acc)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (l-p (not (xa-air-wproof-h-ops-p blocks 0)))
+         (e0 (xa-air-wproof-ps-errs (xa-air-fn-params fn) (xa-air-fn-params fn) t l-p fname acc))
+         (e1 (if (xa-air-wproof-nt-p (xa-air-fn-attrs fn) 4096) (cons (cat "[AIR verify] " (cat fname ": nt: string survives (C-N1)")) e0) e0)))
+    (xa-air-wproof-blk-errs blocks 0 l-p fname e1)))
+
+;; True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+(def xa-air-wproof-h-ops-p (blocks b)
+  (cond
+    ((fx>= b (vec-len blocks)) nil)
+    ((xa-air-wproof-h-insts-p (xa-air-blk-insts (vec-ref blocks b)) 0) t)
+    (t (xa-air-wproof-h-ops-p blocks (fx+ b 1)))))
+
+;; Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+(def xa-air-wproof-h-insts-p (insts i)
+  (cond
+    ((fx>= i (vec-len insts)) nil)
+    ((let ((o (str (xa-air-inst-op (vec-ref insts i)))))
+       (and (string-eq-at o 0 "h.") (not (equal o "h.const")) (not (equal o "h.refine"))))
+     t)
+    (t (xa-air-wproof-h-insts-p insts (fx+ i 1)))))
+
+;; Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+(def xa-air-wproof-blk-errs (blocks b l-p fname acc)
+  (if (fx>= b (vec-len blocks))
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (ps (xa-air-blk-params blk))
+           (e1 (xa-air-wproof-ps-errs ps ps (or (fx= b 0) (equal (xa-air-blk-name blk) "body_0")) l-p fname acc)))
+      (xa-air-wproof-blk-errs blocks (fx+ b 1) l-p fname (xa-air-wproof-inst-errs (xa-air-blk-insts blk) 0 fname e1)))))
+
+;; Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+(def xa-air-wproof-ps-errs (ps all ok-place l-p fname acc)
+  (if (null ps)
+    acc
+    (xa-air-wproof-ps-errs (cdr ps) all ok-place l-p fname
+      (xa-air-wproof-fs-errs (xa-air-v-param-facts (car ps)) all ok-place l-p fname acc))))
+
+;; Errors of the fact list `fs` of one parameter.
+(def xa-air-wproof-fs-errs (fs all ok-place l-p fname acc)
+  (if (null fs)
+    acc
+    (let* ((f (car fs))
+           (h (if (pairp f) (str (car f)) ""))
+           (e (cond
+                ((xa-air-wproof-nt-p f 256) "nt: string survives (C-N1)")
+                ((equal h "cert") "internal (cert ...) fact (C-F2)")
+                ((not (or (equal h "len-lin") (equal h "shape"))) nil)
+                (l-p "len-lin / shape claim survives into AIR-L (C-F2)")
+                ((not ok-place) "len-lin / shape claim off an entry or body_0 parameter (C-F1)")
+                ((and (equal h "shape") (not (string-eq-at (str (nth 1 f)) 0 "__struct_"))) "shape names no struct symbol (C-F3)")
+                ((and (equal h "len-lin") (not (xa-air-wproof-peers-in-p (cdr (cdr f)) all))) "len-lin peer is no parameter of the same list (C-F1)")
+                (t nil))))
+      (xa-air-wproof-fs-errs (cdr fs) all ok-place l-p fname (if (null e) acc (cons (cat "[AIR verify] " (cat fname (cat ": " e))) acc))))))
+
+;; True when every `(C P)` term of `ts` names a parameter of `ps`.
+(def xa-air-wproof-peers-in-p (ts ps)
+  (cond
+    ((null ts) t)
+    ((and (pairp (car ts)) (xa-air-wproof-param-named-p ps (str (nth 1 (car ts))))) (xa-air-wproof-peers-in-p (cdr ts) ps))
+    (t nil)))
+
+;; True when a parameter of `ps` is named `n`.
+(def xa-air-wproof-param-named-p (ps n)
+  (cond
+    ((null ps) nil)
+    ((equal (xa-air-v-param-name (car ps)) n) t)
+    (t (xa-air-wproof-param-named-p (cdr ps) n))))
+
+;; Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+(def xa-air-wproof-inst-errs (insts i fname acc)
+  (if (fx>= i (vec-len insts))
+    acc
+    (let* ((x (vec-ref insts i))
+           (e (cond
+                ((xa-air-wproof-facts-claim-p (xa-air-inst-facts x)) "claim or (cert ...) fact on an instruction (C-F1/C-F2)")
+                ((or (xa-air-wproof-nt-p (xa-air-inst-facts x) 256) (xa-air-wproof-nt-p (xa-air-inst-attrs x) 256)
+                     (and (equal (str (xa-air-inst-op x)) "h.const") (eq (xa-air-v-op-tag (car (xa-air-inst-args x))) 'imm-type)
+                          (xa-air-wproof-nt-p (xa-air-inst-args x) 64)))
+                 "nt: string survives (C-N1)")
+                (t nil))))
+      (xa-air-wproof-inst-errs insts (fx+ i 1) fname (if (null e) acc (cons (cat "[AIR verify] " (cat fname (cat ": " e))) acc))))))
+
+;; True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+(def xa-air-wproof-nt-p (x k)
+  (xa-air-wproof-nt-loop (list x) k))
+
+;; Worklist loop of xa-air-wproof-nt-p.
+(def xa-air-wproof-nt-loop (stk k)
+  (cond
+    ((or (null stk) (fx<= k 0)) nil)
+    ((pairp (car stk)) (xa-air-wproof-nt-loop (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) (fx- k 1)))
+    ((and (or (stringp (car stk)) (and (symbolp (car stk)) (not (null (car stk))))) (string-eq-at (str (car stk)) 0 "nt:")) t)
+    (t (xa-air-wproof-nt-loop (cdr stk) (fx- k 1)))))
+
+;; Defensive peer drop (Section 7.1) at the start of the AIR-L pipeline: every `len-of` fact on a parameter that names
+;; no value of `fn`, and every `len-lin` / `shape` / `cert` claim, is removed; `fn` itself when none is present.
+(def xa-air-wproof-peer-drop (fn)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (if (not (and (vecp blocks) (or (xa-air-wproof-pd-ps-p (xa-air-fn-params fn) (xa-air-fn-valtbl fn))
+                                    (xa-air-wproof-pd-blks-p blocks 0 (xa-air-fn-valtbl fn)))))
+      fn
+      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-pd-ps (xa-air-fn-params fn) (xa-air-fn-valtbl fn) nil)
+        (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+        (xa-air-list-to-vec (xa-air-wproof-pd-blks blocks 0 (xa-air-fn-valtbl fn) nil)) (xa-air-fn-valtbl fn)
+        (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))
+
+;; True for a parameter fact the peer drop removes.
+(def xa-air-wproof-pd-fact-p (f vt)
+  (or (xa-air-wproof-claim-p f)
+      (and (pairp f) (equal (str (car f)) "len-of") (pairp (cdr f)) (null (xa-air-v-val-entry (str (nth 1 f)) vt)))))
+
+;; True when a parameter of `ps` carries a fact the peer drop removes.
+(def xa-air-wproof-pd-ps-p (ps vt)
+  (cond
+    ((null ps) nil)
+    ((xa-air-wproof-pd-fs-p (xa-air-v-param-facts (car ps)) vt) t)
+    (t (xa-air-wproof-pd-ps-p (cdr ps) vt))))
+
+;; True when the fact list `fs` holds a fact the peer drop removes.
+(def xa-air-wproof-pd-fs-p (fs vt)
+  (cond
+    ((null fs) nil)
+    ((xa-air-wproof-pd-fact-p (car fs) vt) t)
+    (t (xa-air-wproof-pd-fs-p (cdr fs) vt))))
+
+;; True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+(def xa-air-wproof-pd-blks-p (blocks b vt)
+  (cond
+    ((fx>= b (vec-len blocks)) nil)
+    ((xa-air-wproof-pd-ps-p (xa-air-blk-params (vec-ref blocks b)) vt) t)
+    (t (xa-air-wproof-pd-blks-p blocks (fx+ b 1) vt))))
+
+;; Parameters `ps` with the dropped facts removed.
+(def xa-air-wproof-pd-ps (ps vt acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (fs (xa-air-wproof-pd-fs (xa-air-v-param-facts p) vt nil)))
+      (xa-air-wproof-pd-ps (cdr ps) vt (cons (if (null fs) (list (nth 0 p) (nth 1 p)) (list (nth 0 p) (nth 1 p) fs)) acc)))))
+
+;; Fact list `fs` without the dropped facts.
+(def xa-air-wproof-pd-fs (fs vt acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((xa-air-wproof-pd-fact-p (car fs) vt) (xa-air-wproof-pd-fs (cdr fs) vt acc))
+    (t (xa-air-wproof-pd-fs (cdr fs) vt (cons (car fs) acc)))))
+
+;; Blocks `b..` with the dropped parameter facts removed.
+(def xa-air-wproof-pd-blks (blocks b vt acc)
+  (if (fx>= b (vec-len blocks))
+    (reverse acc)
+    (let ((blk (vec-ref blocks b)))
+      (xa-air-wproof-pd-blks blocks (fx+ b 1) vt
+        (cons (if (xa-air-wproof-pd-ps-p (xa-air-blk-params blk) vt)
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-wproof-pd-ps (xa-air-blk-params blk) vt nil)
+                  (xa-air-blk-insts blk) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                blk)
+          acc)))))
+
+;;; ----------------------------------------------------------------------------
+;;; Text forms of the W13-C claims and internal clauses (helpers of xa_air_lower_tvec.aln)
+;;; ----------------------------------------------------------------------------
+
+;; Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
+;; internal `(cert ...)` wrapper is never accepted from input.
+(def xa-air-wproof-parse-fact (hd form)
+  (cond
+    ((equal hd "cert") (xa-air-err "air-parse: reserved (cert ...) fact"))
+    ((equal hd "shape")
+     (let ((f (list "shape" (xa-air-ident-str (nth 1 form)))))
+       (if (and (fx= (xa-list-len form) 2) (xa-air-fact-valid-p f)) (xa-air-ok f) (xa-air-err "air-parse: invalid shape in fact"))))
+    (t
+     (let* ((ts (xa-air-wproof-parse-terms (cdr (cdr form)) nil))
+            (f (if (eq ts 'bad) nil (cons "len-lin" (cons (nth 1 form) ts)))))
+       (if (and (pairp f) (xa-air-fact-valid-p f)) (xa-air-ok f) (xa-air-err "air-parse: invalid len-lin in fact"))))))
+
+;; `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+(def xa-air-wproof-parse-terms (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (car xs)) (xa-air-proper-list-p (car xs)) (fx= (xa-list-len (car xs)) 2) (numberp (nth 0 (car xs))))
+     (let ((p (xa-air-val-ident-str (nth 1 (car xs)))))
+       (if (stringp p) (xa-air-wproof-parse-terms (cdr xs) (cons (list (nth 0 (car xs)) p) acc)) 'bad)))
+    (t 'bad)))
+
+;; Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+(def xa-air-wproof-fmt-fact (f)
+  (if (equal (car f) "cert")
+    (cat "(cert " (cat (xa-air-wproof-fmt-claim (nth 1 f)) ")"))
+    (xa-air-wproof-fmt-claim f)))
+
+;; Canonical text of a `len-lin` or `shape` claim.
+(def xa-air-wproof-fmt-claim (f)
+  (cond
+    ((not (pairp f)) (xa-std-format-sexp f))
+    ((equal (car f) "shape") (cat "(shape " (cat (xa-air-sym-repr (str (nth 1 f))) ")")))
+    (t (cat "(len-lin " (cat (str (nth 1 f)) (cat (xa-air-wproof-fmt-named (cdr (cdr f)) nil) ")"))))))
+
+;; ` (C P)` texts of named `len-lin` terms.
+(def xa-air-wproof-fmt-named (ts acc)
+  (if (null ts)
+    (xa-join-rev acc)
+    (xa-air-wproof-fmt-named (cdr ts)
+      (cons (cat " (" (cat (str (nth 0 (car ts))) (cat " " (cat (xa-air-sym-repr (str (nth 1 (car ts)))) ")")))) acc))))
+
+;; Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
+;; `(shape S)` of a `shape` fact.
+(def xa-air-wproof-fmt-canon (cn)
+  (if (xa-air-wproof-shape-p cn)
+    (cat "(shape " (cat (xa-air-sym-repr (str (nth 1 cn))) ")"))
+    (cat "(len-lin " (cat (str (car cn)) (cat (xa-air-wproof-fmt-idx (cdr cn) nil) ")")))))
+
+;; ` (C J)` texts of canonical terms.
+(def xa-air-wproof-fmt-idx (ts acc)
+  (if (null ts)
+    (xa-join-rev acc)
+    (xa-air-wproof-fmt-idx (cdr ts) (cons (cat " (" (cat (str (cdr (car ts))) (cat " " (cat (str (car (car ts))) ")")))) acc))))
+
+;; Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
+;; FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
+;; generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+(def xa-air-wproof-fmt-clause (v)
+  (if (not (and (pairp v) (pairp (cdr v)) (pairp (cdr (cdr v)))))
+    "(attr wproof ?)"
+    (cat "(attr wproof (" (cat (xa-air-sym-repr (str (car v)))
+      (cat " (ops" (cat (xa-air-wproof-fmt-ops (cdr (nth 1 v)) nil)
+        (cat ") (wit" (cat (xa-air-wproof-fmt-wits (cdr (nth 2 v)) nil) ")))"))))))))
+
+;; ` V` texts of clause operands (`_` for a non-variable operand).
+(def xa-air-wproof-fmt-ops (xs acc)
+  (if (null xs)
+    (xa-join-rev acc)
+    (xa-air-wproof-fmt-ops (cdr xs) (cons (cat " " (if (stringp (car xs)) (xa-air-sym-repr (car xs)) "_")) acc))))
+
+;; ` (I KIND FACT)` texts of clause witnesses.
+(def xa-air-wproof-fmt-wits (ws acc)
+  (if (null ws)
+    (xa-join-rev acc)
+    (let ((w (car ws)))
+      (xa-air-wproof-fmt-wits (cdr ws)
+        (cons (if (and (pairp w) (pairp (cdr w)) (pairp (cdr (cdr w))) (pairp (nth 2 w)))
+                (cat " (" (cat (str (nth 0 w)) (cat " " (cat (str (nth 1 w)) (cat " " (cat (xa-air-wproof-fmt-canon (nth 2 w)) ")"))))))
+                " ?")
+          acc)))))
+
+;; Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+(def xa-air-wproof-fmt-body (x)
+  (let* ((b (if (pairp (cdr x)) (nth 1 x) nil))
+         (k (if (pairp b) (str (car b)) "checked"))
+         (es (if (and (pairp b) (pairp (cdr b))) (cdr (nth 1 b)) nil)))
+    (if (equal k "twin")
+      (cat "(wproof-body twin (entry" (cat (xa-air-wproof-fmt-entry es nil) "))"))
+      (cat "(wproof-body " (cat k ")")))))
+
+;; ` (I FACT)` texts of a twin's entry facts.
+(def xa-air-wproof-fmt-entry (es acc)
+  (if (null es)
+    (xa-join-rev acc)
+    (xa-air-wproof-fmt-entry (cdr es) (cons (cat " (" (cat (str (car (car es))) (cat " " (cat (xa-air-wproof-fmt-canon (cdr (car es))) ")")))) acc))))
+
+;;; ----------------------------------------------------------------------------
+;;; Self-test helpers (driven by xa-air-wproof-selftest in xa_air_opt_selftest.aln)
+;;; ----------------------------------------------------------------------------
+
+;; AIR-L caller text of the self-test: `len(a) = len(b) + 1` guarded by the value-word `l.eq` H2L emits (compare word
+;; `cmp`, success branch order `ord`), then `pre` instructions and the site `site` in block `ok`.
+(def xa-air-wproof-st-src (cmp ord pre site)
+  (cat "(air-module st (attrs target-independent)\n  (func c ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n"
+    (cat "      (= (r0 val) (call.rt (sym rt_b_len) a))\n      (= (r1 val) (call.rt (sym rt_b_len) b))\n"
+      (cat "      (= (v2 val) (h.const (i 1)))\n      (= (s val) (call.rt (sym rt_add2) r1 v2))\n"
+        (cat "      (= (x0 i64) (l.val.bits r0))\n      (= (x1 i64) (l.val.bits " (cat cmp (cat "))\n      (= (c0 b1) (l.eq x0 x1))\n      (br c0 "
+          (cat ord (cat "))\n    (block ok ()\n" (cat pre (cat site "\n    (block bad ()\n      (trap (sym type)))))\n")))))))))))
+
+;; First function of parsed AIR text `src`, or nil.
+(def xa-air-wproof-st-fn (src)
+  (let ((pr (xa-air-parse-str src)))
+    (if (null (car pr)) nil (car (xa-air-mod-funcs (cdr pr))))))
+
+;; `fn` with the `wproof` clause `wits` attached to every worker call (instructions and terminators).
+(def xa-air-wproof-st-attach (fn wits)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (sm (xa-air-wproof-st-sites blocks 0 wits (map))))
+    (xa-air-wproof-retarget-fn fn sm)))
+
+;; Retarget map naming each worker call of blocks `b..` with itself as the target and the claimed `wits`.
+(def xa-air-wproof-st-sites (blocks b wits acc)
+  (if (fx>= b (vec-len blocks))
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (a1 (if (and (not (null term)) (xa-air-wproof-st-call-p (str (xa-air-term-op term)) (xa-air-term-args term)))
+                 (put acc (xa-air-wproof-site-key b -1) (list (xa-air-v-callee-name (xa-air-term-args term)) wits))
+                 acc)))
+      (xa-air-wproof-st-sites blocks (fx+ b 1) wits (xa-air-wproof-st-isites (xa-air-blk-insts blk) 0 b wits a1)))))
+
+;; Instruction part of xa-air-wproof-st-sites.
+(def xa-air-wproof-st-isites (insts i b wits acc)
+  (if (fx>= i (vec-len insts))
+    acc
+    (let ((x (vec-ref insts i)))
+      (xa-air-wproof-st-isites insts (fx+ i 1) b wits
+        (if (xa-air-wproof-st-call-p (str (xa-air-inst-op x)) (xa-air-inst-args x))
+          (put acc (xa-air-wproof-site-key b i) (list (xa-air-v-callee-name (xa-air-inst-args x)) wits))
+          acc)))))
+
+;; True for a self-test call whose callee has a worker prefix (fixtures only; production uses worker sets).
+(def xa-air-wproof-st-call-p (op args)
+  (and (or (equal op "call") (equal op "tailcall")) (pairp args) (xa-air-wproof-worker-sym-p (xa-air-v-callee-name args))))
+
+;; `fn` with every `wproof` clause dropped (its `wproof-calls` attribute kept): a pass that lost the clauses.
+(def xa-air-wproof-st-strip (fn)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+      (xa-air-list-to-vec (xa-air-wproof-st-strip-blks blocks 0 nil)) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+      (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
+
+;; Blocks `b..` with clause-free terminators.
+(def xa-air-wproof-st-strip-blks (blocks b acc)
+  (if (fx>= b (vec-len blocks))
+    (reverse acc)
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk)))
+      (xa-air-wproof-st-strip-blks blocks (fx+ b 1)
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
+                (if (null term) term
+                  (xa-air-mk-term (xa-air-term-op term) (xa-air-term-args term) (xa-air-term-src term)
+                    (xa-air-wproof-drop-clause (xa-air-term-attrs term) nil)))
+                (xa-air-blk-attrs blk))
+          acc)))))
+
+;; `fn` carrying the twin attribute with entry facts `efs` (in memory; no parser accepts it).
+(def xa-air-wproof-st-twin (fn efs)
+  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+    (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+    (cons (list "wproof-body" (list "twin" (cons "entry" efs))) (xa-air-fn-attrs fn))))
+
+;; Callee of the terminator call of `fn`'s block named `bname`, else of its first call instruction, else nil.
+(def xa-air-wproof-st-callee (fn bname)
+  (let* ((b (get (xa-air-fn-blkidx fn) bname))
+         (blk (if (null b) nil (vec-ref (xa-air-fn-blocks fn) b))))
+    (if (null blk)
+      nil
+      (xa-air-wproof-st-first-call
+        (cons (list (xa-air-term-op (xa-air-blk-term blk)) (xa-air-term-args (xa-air-blk-term blk)) nil)
+          (reverse (xa-air-wproof-triples-insts (xa-air-blk-insts blk) 0 nil)))))))
+
+;; Callee of the first call triple of `ts`.
+(def xa-air-wproof-st-first-call (ts)
+  (cond
+    ((null ts) nil)
+    ((let ((o (str (car (car ts))))) (or (equal o "call") (equal o "tailcall"))) (xa-air-v-callee-name (nth 1 (car ts))))
+    (t (xa-air-wproof-st-first-call (cdr ts)))))
+
+;; True when AIR-L function `fn` (with `wits` attached unless `bare`) keeps its site in block `ok` on the worker when
+;; `keep`, or demotes it to `partner` otherwise, and the strict backstop agrees (no error exactly when kept).
+(def xa-air-wproof-st-case-p (fn wits bare keep partner)
+  (if (null fn)
+    nil
+    (let* ((f1 (if bare fn (xa-air-wproof-st-attach fn wits)))
+           (l (xa-air-wproof-l-check f1))
+           (errs (xa-air-wproof-verify-mod (list f1 (xa-air-wproof-st-callee-twin)) nil))
+           (cn (xa-air-wproof-st-callee l "ok")))
+      (if keep
+        (and (xa-air-wproof-worker-sym-p cn) (null errs))
+        (and (equal cn partner) (pairp errs) (null (xa-air-wproof-clause-of (xa-air-wproof-st-site-attrs l))))))))
+
+;; The self-test callee twin `__air_u_f` (entry fact `len(a) = 1 + len(b)`), so the backstop knows it is a worker.
+(def xa-air-wproof-st-callee-twin ()
+  (xa-air-wproof-st-twin
+    (xa-air-wproof-st-fn
+      "(air-module st (attrs target-independent)\n  (func __air_u_f ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n      (ret a))))\n")
+    (list (cons 0 (cons 1 (list (cons 1 1)))))))
+
+;; Attributes of the site in block `ok` of `fn` (terminator first, else the first call instruction).
+(def xa-air-wproof-st-site-attrs (fn)
+  (let* ((b (get (xa-air-fn-blkidx fn) "ok"))
+         (term (if (null b) nil (xa-air-blk-term (vec-ref (xa-air-fn-blocks fn) b)))))
+    (if (null term) nil (xa-air-term-attrs term))))
+
+;; Pillar C arithmetic bound pins: `x + (2^28 - 2)` and `(-200000000) + 3 * 100000000 + x` normalize, while a literal
+;; `2^28` and an accumulator `c0 + sc*k = 2^28 - 1` do not.
+(def xa-air-wproof-st-bounds-p ()
+  (let ((fn (xa-air-wproof-st-fn
+              (cat "(air-module st (attrs target-independent)\n  (func h ((x val)) -> (val)\n    (block entry ((x val))\n"
+                (cat "      (= (n val) (call.rt (sym rt_b_len) x))\n      (= (k1 val) (h.const (i 268435454)))\n"
+                  (cat "      (= (e1 val) (h.add n k1))\n      (= (m val) (h.const (i -200000000)))\n      (= (k3 val) (h.const (i 3)))\n"
+                    (cat "      (= (h8 val) (h.const (i 100000000)))\n      (= (p val) (h.mul k3 h8))\n      (= (q val) (h.add m p))\n"
+                      (cat "      (= (e2 val) (h.add q n))\n      (= (big val) (h.const (i 268435456)))\n      (= (e3 val) (h.add n big))\n"
+                        (cat "      (= (one val) (h.const (i 1)))\n      (= (w val) (h.add e1 one))\n"
+                          "      (ret n))))\n")))))))))
+    (if (null fn)
+      nil
+      (let ((fi (xa-air-wproof-h-info fn)))
+        (and (pairp (xa-air-wproof-h-eval fi (list 'var "e1"))) (pairp (xa-air-wproof-h-eval fi (list 'var "e2")))
+             (null (xa-air-wproof-h-eval fi (list 'var "e3"))) (null (xa-air-wproof-h-eval fi (list 'var "w")))
+             (equal (xa-air-wproof-lin-canon (cons 1 (list (cons "q" 2) (cons "p" 1))) (xa-sb-put "q" 1 (xa-sb-put "p" 0 (map))))
+                    (cons 1 (list (cons 0 1) (cons 1 2)))))))))
+
+;; Self-test entry: certify the parsed AIR-H module `src`, then lower its first relied-upon base body after an extra
+;; function attribute changed its text; the gate must stop with `wproof: <fn> changed after certification`.
+(def xa-air-wproof-st-changed (src)
+  (let* ((pr (xa-air-parse-str src))
+         (fns (if (null (car pr)) nil (xa-air-mod-funcs (cdr pr))))
+         (dk (if (null fns) (map) (xa-air-h2l-build-data-kinds (xa-air-mod-data (cdr pr)) (map))))
+         (wcr (xa-air-wproof-certify-fns fns dk))
+         (tbl (xa-air-wproof-tbl (cdr wcr)))
+         (fn (xa-air-wproof-st-relied (car wcr) tbl)))
+    (if (null fn)
+      "no certified body"
+      (let ((m (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                 (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                 (cons "no-loop-vec" (xa-air-fn-attrs fn)))))
+        (xa-air-print-fn (xa-air-h2l-fn-with-data m (cdr wcr)))))))
+
+;; First function of `fns` whose table entry pins its text (a base or twin something relies on), else nil.
+(def xa-air-wproof-st-relied (fns tbl)
+  (cond
+    ((or (null fns) (null tbl)) nil)
+    ((let ((e (xa-sb-get-val (xa-air-fn-name (car fns)) tbl))) (and (not (null e)) (stringp (vec-ref e 1)))) (car fns))
+    (t (xa-air-wproof-st-relied (cdr fns) tbl))))
+
+;; Self-test entry over AIR-L text `src` (driven by tests/compiler/w13c_wproof_airl_test.aln): the first function,
+;; marked a twin with entry facts `efs` when given, gets the `wproof` clause `wits` on every worker call; then
+;; xa-air-wproof-l-check runs, and the backstop verifies the clause beside the second function marked a twin with
+;; entry facts `cefs`. Returns `(callee-of-block-ok backstop-error-count)`, or `("parse-error" -1)`.
+(def xa-air-wproof-st-l (src wits efs cefs)
+  (let* ((pr (xa-air-parse-str src))
+         (fs (if (null (car pr)) nil (xa-air-mod-funcs (cdr pr)))))
+    (if (null fs)
+      (list "parse-error" -1)
+      (let* ((f0 (if (null efs) (car fs) (xa-air-wproof-st-twin (car fs) efs)))
+             (f1 (xa-air-wproof-st-attach f0 wits))
+             (l (xa-air-wproof-l-check f1))
+             (tw (if (pairp (cdr fs)) (list (xa-air-wproof-st-twin (nth 1 fs) cefs)) nil)))
+        (list (xa-air-wproof-st-callee l "ok") (xa-list-len (xa-air-wproof-verify-mod (cons f1 tw) nil)))))))
+
+;; Peer-drop pin (Section 7.1): a block parameter `len-of` fact naming a value the function lacks is removed by
+;; xa-air-wproof-peer-drop while one naming a live value stays, and a function without such facts comes back `eq`.
+(def xa-air-wproof-st-peer-drop-p ()
+  (let* ((fn (xa-air-wproof-st-fn
+               (cat "(air-module st (attrs target-independent)\n  (func h ((a val)) -> (val)\n    (block entry ((a val))\n"
+                    "      (jump k a a))\n    (block k ((x val ((len-of zz))) (y val ((len-of a))))\n      (ret x))))\n")))
+         (d (if (null fn) nil (xa-air-wproof-peer-drop fn)))
+         (ps (if (null d) nil (xa-air-blk-params (vec-ref (xa-air-fn-blocks d) 1)))))
+    (and (pairp ps) (null (xa-air-v-param-facts (nth 0 ps))) (equal (xa-air-v-param-facts (nth 1 ps)) (list (list "len-of" "a")))
+         (eq (xa-air-wproof-peer-drop d) d))))

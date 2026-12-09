@@ -9148,6 +9148,9 @@ function xavAirNegGroup40() {
       [0n, "xfn_w7c_9"],
       [15n, 11n, "xfn_w7c_9"],
       [14n, 0n, 12n, 4n],
+      [14n, 2n, 12n, 16n],
+      [22n, 2n, 13n],
+      [5n, "a", ".Lw7x"],
       [11n, 12n, 16n],
       [3n, 0n, 4n, 11n],
       [14n, 1n, 0n, -4n],
@@ -10992,7 +10995,9 @@ function xavAirNegativeTests() {
       xavAirNegGroup47(),
       xavAirNegativeTestsR67Tc216(),
       xavAirNegGroup48(),
-      xavAirNegGroup49()
+      xavAirNegGroup49(),
+      xavAirNegGroup50(),
+      xavAirNegGroup51()
     ],
     null
   );

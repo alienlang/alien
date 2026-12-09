@@ -1,6 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_smp_net_test.aln -- AlienOS SMP + VirtIO-Net guest: build, MIR verification and real /dev/kvm runs
-;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln [WORKDIR]
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln [--require-kvm] [WORKDIR]
+;;; --require-kvm fails closed on every skip (missing /dev/kvm, cc, nm or mkfifo) except a legitimate host CPU
+;;; feature skip (`skip-host`, a pre-UMIP host), so it passes on pre-UMIP KVM hosts and fails without KVM.
 ;;; Checks, for the Typed Alien-S guest and its C -O3 twin: INIT-SIPI-SIPI bring-up of 1, 2 and 4 vCPUs with
 ;;; per-CPU GS_BASE, LAPIC-timer preemption of a never-yielding domain, TLB shootdown IPIs on capability
 ;;; revocation with a clean fault on the next access, pinned 4-vCPU SMP fault/stop race stress, the virtio-net
@@ -10,10 +12,16 @@
 ;;; negative security parity of both twins (leaf_security_test.c: retired-object resurrection, INT64_MAX epoch
 ;;; wraparound, forged -1/0/negative epochs, missing rights, short and negative slices, corrupted rings and cursors,
 ;;; trap parity and a seeded differential fuzz), scripted COM1 >511-char line flushing (and a "net: ready" split by
-;;; the flush), an Alien-S bounds trap in Ring 0, RFLAGS.AC/DF never leaking from Ring-3 domains into Ring-0 C code,
-;;; fail-closed KVM_EXIT_IO port policy and strict VMM argument parsing, 27 malformed-ELF64 rejections (one a FIFO),
-;;; the build's MIR gate (alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs plus exact
-;;; `.globl` export parity, with 7 tampered-artifact rejections) and C-twin symbol parity.
+;;; the flush), an Alien-S bounds trap in Ring 0, RFLAGS.AC/DF never leaking from Ring-3 domains into Ring-0 C code
+;;; (exact sched dirty_traps == ticks - idle_ticks and the `witness` command's exact dirty_traps=3 over #UD/#PF/#GP),
+;;; host-matching SMEP/SMAP and a live Ring-3 UMIP witness (sgdt -> #GP, umip_vec=13), live CPUID-gate negatives
+;;; with SMAP or UMIP masked from the vCPUs (--nosmap / --noumip), fail-closed KVM_EXIT_IO port policy, strict VMM
+;;; CLI parsing (exit 2 with Usage:), EXIT_NO_KVM (77) propagation, regular-file script snapshots, malformed-ELF64
+;;; rejections before any KVM device is opened (rc=1 with --kvm-dev missing; exact same-page W^X fixture, executable
+;;; PT_GNU_STACK, FIFO/directory/empty/missing paths), the build's MIR gate (anchored raw-stdout alien-ir-verify
+;;; --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs, a canonical leaf map and a byte-exact 21-export
+;;; wrapper bound to it, with tampered-artifact and fake-verifier rejections), stale-output cleanup and C-twin symbol
+;;; parity.
 
 (import sh :as sh)
 (import str :as s)
@@ -29,6 +37,31 @@
   (progn
     (print (cat "[SKIP] " name ": " why))
     'skip))
+
+;; Prints one host-CPU-feature skip that --require-kvm tolerates (a pre-UMIP KVM host).
+(def- skip-host ((name str) (why str)) -> sym !io
+  (progn
+    (print (cat "[SKIP] " name ": " why))
+    'skip-host))
+
+;; True when /dev/kvm exists and opens read-write (the only valid reason to skip the live KVM checks).
+(def- kvm-available-p () -> bool (!fs-ro !exec)
+  (and (sh/exists-p "/dev/kvm")
+       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+;; True when /proc/cpuinfo advertises a host CPU flag (smep, smap, umip).
+(def- host-cpu-flag-p ((flag str)) -> bool !fs-ro
+  (if (not (sh/file-p "/proc/cpuinfo")) nil
+    (let ((ln (line-with (read-file "/proc/cpuinfo") "flags")))
+      (and (fx> (len ln) 0) (not (null (member flag (s/split-ws ln))))))))
+
+;; Host CPU protections #(smep smap umip) the live guests must report (UMIP may also be KVM-emulated).
+(def- host-prot () -> (vec bool) !fs-ro
+  (vec (host-cpu-flag-p "smep") (host-cpu-flag-p "smap") (host-cpu-flag-p "umip")))
+
+;; "1" or "0" for a boolean, as the guests print protection bits.
+(def- bit ((b bool)) -> str
+  (if b "1" "0"))
 
 ;; Number of statuses equal to `want`.
 (def- tally ((st (list sym)) (want sym)) -> i64
@@ -89,15 +122,19 @@
                    (fx>= (string-find out "net=ok mac=52:54:00:12:34:56 ip=10.0.2.15" 0) 0))
             (cat kind " boot cpus=" (str cpus)) (if (fx= (at r 0) 0) smp (cat "rc=" (str (at r 0)) " " (at r 2))))))
 
-;; LAPIC timer preemption: the vCPU-0 spinner is preempted and every sibling domain makes progress; the domains set
-;; RFLAGS.AC and DF in Ring 3, so dirty_traps > 0 with flag_leaks = 0 shows the trap stubs clear both before C code.
-(def- check-sched ((work str) (kind str) (cpus i64)) -> sym (!fs-ro !exec !io)
-  (let* ((r (vmm work kind cpus nil "sched 200 6 1000\nhalt\n"))
-         (res (line-with (at r 1) "sched result=")))
+;; LAPIC timer preemption: the vCPU-0 spinner is preempted and every sibling domain makes progress. The domains run
+;; with RFLAGS.AC and DF set in Ring 3 from their first instruction, so every non-idle tick is a dirty Ring-3 trap:
+;; the exact dirty_traps == ticks - idle_ticks with flag_leaks = 0 shows the trap stubs clear both before C code.
+(def- check-sched ((work str) (kind str) (cpus i64) (extra (list str))) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind cpus extra "sched 200 6 1000\nhalt\n"))
+         (res (line-with (at r 1) "sched result="))
+         (busy (fx- (ifield res "ticks") (ifield res "idle_ticks"))))
     (report (and (fx= (at r 0) 0) (equal (field res "result") "ok") (fx> (ifield res "spin_preempts") 10)
                    (fx> (ifield res "min_count") 0) (fx>= (ifield res "ticks") (fx* 150 cpus))
-                   (fx> (ifield res "dirty_traps") 0) (equal (field res "flag_leaks") "0"))
-            (cat kind " preemptive scheduler cpus=" (str cpus))
+                   (fx>= (ifield res "idle_ticks") 0) (fx> busy 0) (fx= (ifield res "dirty_traps") busy)
+                   (equal (field res "flag_leaks") "0"))
+            (cat kind " preemptive scheduler cpus=" (str cpus) (if (null extra) "" (cat " " (string-join extra " ")))
+                 " (dirty_traps == ticks - idle_ticks, flag_leaks=0)")
             (if (fx= (len res) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) res))))
 
 ;; Cross-vCPU TLB shootdown: every revocation IPIs the running probes, which fault on their next access.
@@ -142,43 +179,89 @@
 (def- fields ((lines (list str)) (key str)) -> (list str)
   (if (null lines) nil (cons (field (car lines) key) (fields (cdr lines) key))))
 
-;; alien-ir-verify --strict-unpriv: every AArch64 and every x86-64 emitted leaf MIR passes with zero rejections.
+;; True when raw verifier stdout starts with the PASS anchor at offset 0 and carries the exact path and mir_fns.
+(def- verify-out-ok-p ((r (vec any)) (path str) (want-n i64)) -> bool
+  (and (fx= (at r 0) 0) (s/starts-with (at r 1) "IR-VERIFY PASS (")
+       (s/contains (at r 1) (cat " air-file=" path " air_fns=0 mir_fns=" (str want-n) " mir_insts="))))
+
+;; True when raw --strict-unpriv rejection exited normally (non-zero, neither timeout 124 nor signal >= 128),
+;; printed no PASS anchor, and emitted the verifier's privileged-op rejection diagnostic.
+(def- strict-unpriv-reject-p ((r (vec any))) -> bool
+  (let* ((rc (at r 0))
+         (out (at r 1))
+         (both (cat out (at r 2))))
+    (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+         (s/contains both "IR-VERIFY FAIL (")
+         (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+
+;; True when every expected ISA leaf name appears as an xfn:<name> entry in `text`.
+(def- dump-has-all-isa-p ((text str) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((s/contains text (cat "(\"xfn:" (car names) "\"")) (dump-has-all-isa-p text (cdr names)))
+    (t nil)))
+
+;; Direct MIR verification: 45/45 unprivileged AArch64 + x86-64 --strict-unpriv, plus dual D4a ISA
+;; (x86-64-only; smp-isa.a64.airdump must not be emitted; non-strict PASS 7/7 + --strict-unpriv REJECT).
 (def- check-verify ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let ((verifier "build/alien-ir-verify"))
     (if (not (sh/exec-p verifier))
       (list (report nil "alien-ir-verify --strict-unpriv" "build/alien-ir-verify not found (build it with make)"))
       (let* ((a-path (cat work "/smp-net-leaves.a64.airdump"))
              (x-path (cat work "/smp-net-leaves.x64.airdump"))
-             (a (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" a-path) ""))
-             (x (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" x-path) ""))
-             (a-out (s/trim (cat (at a 1) (at a 2))))
-             (x-out (s/trim (cat (at x 1) (at x 2)))))
+             (i-path (cat work "/smp-isa.x64.airdump"))
+             (ia-path (cat work "/smp-isa.a64.airdump"))
+             (isa-names (list "smp_in8" "smp_in16" "smp_out8" "smp_out16" "smp_rdtsc" "smp_rdmsr" "smp_wrmsr"))
+             (has-isa (and (sh/file-p i-path) (dump-has-all-isa-p (read-file i-path) isa-names)))
+             (a (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" a-path) ""))
+             (x (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" x-path) ""))
+             (ipass (sh/exec-timeout 120 nil (list verifier "--air-file" i-path) ""))
+             (ipass-ok (and has-isa (verify-out-ok-p ipass i-path 7)))
+             (irej (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" i-path) "")))
         (list
-          (report (and (fx= (at a 0) 0) (fx>= (string-find a-out "IR-VERIFY PASS" 0) 0) (fx= (ifield a-out "mir_fns") 45))
-                  "AArch64 emitted MIR --strict-unpriv (45 leaves)" a-out)
-          (report (and (fx= (at x 0) 0) (fx>= (string-find x-out "IR-VERIFY PASS" 0) 0) (fx= (ifield x-out "mir_fns") 45))
-                  "x86-64 emitted MIR --strict-unpriv (45 leaves)" x-out))))))
+          (report (verify-out-ok-p a a-path 45) "AArch64 emitted MIR --strict-unpriv (45/45 leaves, anchored stdout)"
+                  (s/trim (cat (at a 1) (at a 2))))
+          (report (verify-out-ok-p x x-path 45) "x86-64 emitted MIR --strict-unpriv (45/45 leaves, anchored stdout)"
+                  (s/trim (cat (at x 1) (at x 2))))
+          (report ipass-ok "D4a x86-64 ISA MIR non-strict verify (7/7, all 7 leaf names, anchored stdout)"
+                  (if has-isa (s/trim (cat (at ipass 1) (at ipass 2)))
+                    (cat "missing one or more expected leaf names in " i-path)))
+          (report (and ipass-ok (strict-unpriv-reject-p irej))
+                  "D4a x86-64 ISA MIR --strict-unpriv rejects privileged l.isa ops"
+                  (if ipass-ok (s/trim (cat (at irej 1) (at irej 2)))
+                    "gated on D4a ISA non-strict verify passing first"))
+          (report (null (sys-lstat ia-path))
+                  "D4a smp-isa is x86-64-only (smp-isa.a64.airdump not emitted)"
+                  (if (null (sys-lstat ia-path)) "absent as expected" (cat "unexpected file: " ia-path))))))))
 
-;; Writes one tampered copy of the wrapper and MIR dumps for the build's MIR gate (an empty dump text leaves that
-;; dump out); returns the case directory.
-(def- mir-case ((work str) (idx i64) (wrapper str) (x64 str) (a64 str)) -> str (!fs-ro !fs)
+;; Artifact files of a --check-mir fixture, in tamper-case slot order 0..8.
+(def- gate-files () -> (list str)
+  (list "/smp-net-leaves.S" "/smp-net-leaves.elf.map" "/smp-net-leaves.x64.airdump" "/smp-net-leaves.a64.airdump"
+        "/smp-net-leaves.elf" "/smp-isa.S" "/smp-isa.elf.map" "/smp-isa.x64.airdump" "/smp-isa.elf"))
+
+;; Writes (or, for "", removes) one fixture file.
+(def- put-fixture ((path str) (text str)) -> nil (!fs-ro !fs)
+  (progn
+    (if (fx> (len text) 0) (write-file path text) (if (sys-lstat path) (sys-unlink path)))
+    nil))
+
+;; Writes each slot text to its fixture file.
+(def- put-fixtures ((d str) (names (list str)) (texts (list str))) -> nil (!fs-ro !fs)
+  (if (or (null names) (null texts)) nil
+    (progn (put-fixture (cat d (car names)) (car texts)) (put-fixtures d (cdr names) (cdr texts)))))
+
+;; Writes one (possibly tampered) copy of the gate inputs; returns the case directory.
+(def- mir-case ((work str) (idx i64) (texts (list str))) -> str (!fs-ro !fs)
   (let ((d (cat work "/mir-gate-" (str idx))))
     (sh/mkdir-p d)
-    (write-file (cat d "/smp-net-leaves.S") wrapper)
-    (cond
-      ((fx> (len x64) 0)
-       (write-file (cat d "/smp-net-leaves.x64.airdump") x64))
-      ((sh/exists-p (cat d "/smp-net-leaves.x64.airdump"))
-       (sys-unlink (cat d "/smp-net-leaves.x64.airdump")))
-      (t nil))
-    (write-file (cat d "/smp-net-leaves.a64.airdump") a64)
+    (put-fixtures d (gate-files) texts)
     d))
 
-;; Runs `build_smp_net.aln --check-mir DIR [VERIFIER]`; returns #(rc stdout stderr).
+;; Runs `build_smp_net.aln --check-mir DIR [VERIFIER]` (VERIFIER "" uses the default); returns #(rc stdout stderr).
 (def- run-gate ((dir str) (verifier str)) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 120 nil
     (append (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/smp_net_x64/build_smp_net.aln" "--check-mir" dir)
-            (if (fx= (len verifier) 0) nil (list verifier)))
+            (cond ((fx= (len verifier) 0) nil) ((equal verifier "-EMPTY-") (list "")) (t (list verifier))))
     nil))
 
 ;; Removes the dump entry whose header starts with `head` up to the next entry header `next`.
@@ -187,48 +270,230 @@
          (j (if (fx< i 0) -1 (string-find dump next (fx+ i 1)))))
     (if (fx< j 0) dump (cat (sub dump 0 i) (sub dump j (len dump))))))
 
-;; Tampered artifacts the gate must reject: (wrapper x64 a64 verifier expected-diagnostic).
-(def- mir-neg-cases ((w str) (x str) (a str)) -> (list (list str))
-  (list (list (s/replace-all w "\n.globl tlb_ack\n.set tlb_ack," "\n.globl tlb_ackz\n.set tlb_ackz,") x a ""
-              "wrapper export tlb_ackz")
-        (list (s/replace-all w ".set net_poll, smp_net_leaves+" ".set net_poll, smp_net_leaves+99999999") x a ""
-              "wrapper export net_poll")
-        (list (cat w ".globl rogue_leaf\n.set rogue_leaf, smp_net_leaves+0\n") x a "" "leaf exports in the wrapper")
-        (list w x (s/replace-all a "(\"tlb_ack\" " "(\"tlb_akc\" ") "" "do not hold the same 45 leaves")
-        (list w "" a "" "missing x86-64 or AArch64 MIR dump")
-        (list w (drop-entry x "(\"xfn:copy_bytes\" " "(\"xfn:") (drop-entry a "(\"copy_bytes\" " "\n(\"") ""
-              "do not hold the same 45 leaves")
-        (list w x a "/nonexistent/alien-ir-verify" "MIR gate fails closed")))
+;; Copy of xs with element i replaced by v.
+(def- patch-nth ((xs (list str)) (i i64) (v str) (k i64)) -> (list str)
+  (if (null xs) nil (cons (if (fx= k i) v (car xs)) (patch-nth (cdr xs) i v (fx+ k 1)))))
 
-;; First tampered case the gate accepted (or rejected for the wrong reason), or "".
-(def- run-mir-neg ((work str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !fs !exec)
+;; One tamper case: the five gate inputs with slot `slot` replaced, the default verifier and the wanted diagnostic.
+(def- tcase ((base (list str)) (slot i64) (text str) (want str)) -> (list str)
+  (append (patch-nth base slot text 0) (list "" want)))
+
+;; One verifier case: unmodified gate inputs run against `verifier`, with the wanted diagnostic ("PASS" = accept).
+(def- vcase ((base (list str)) (verifier str) (want str)) -> (list str)
+  (append base (list verifier want)))
+
+;; Writes one executable /bin/sh fake verifier per body; returns their paths in order.
+(def- write-fakes ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
+  (if (null bodies) nil
+    (let ((p (cat dir "/fake-verify-" (str idx))))
+      (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
+      (sh/chmod "755" p)
+      (cons p (write-fakes dir (cdr bodies) (fx+ idx 1))))))
+
+;; Fake verifiers: index 0 is an exact-format control (accepts 45/45 leaves + 7/7 non-strict ISA, rejects strict ISA
+;; with the verifier's privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts --strict-unpriv on
+;; the privileged ISA dump; 10 exits 1 with generic "crash" (no privileged-op diagnostic) on strict ISA; 11 reports
+;; wrong mir_fns=6 on the non-strict ISA check.
+(def- fake-verifiers ((work str)) -> (list str) (!fs-ro !fs !exec)
+  (let* ((dir (cat work "/fake-verifiers"))
+         (ln "IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=45 mir_insts=7")
+         (fail-isa "IR-VERIFY FAIL (1 ms): %s: [alien-s-x64-smp-net MIR] xfn:smp_in8@3: forbidden privileged ISA op under --strict-unpriv: 227")
+         (isa-ok (cat "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                      "  case \"$2\" in *smp-isa.x64.airdump) printf 'IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=7 mir_insts=7\\n' \"$2\" ;; *) exit 1 ;; esac\n"
+                      "else exit 1; fi"))
+         (ctl (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                   "  case \"$3\" in *smp-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;; esac\n"
+                   "  printf '" ln "\\n' \"$3\"\n"
+                   isa-ok))
+         (accept-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                 "  case \"$3\" in *smp-isa.x64.airdump) printf 'IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=7 mir_insts=7\\n' \"$3\" ;;\n"
+                                 "  *) printf '" ln "\\n' \"$3\" ;; esac\n"
+                                 isa-ok))
+         (crash-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                "  case \"$3\" in *smp-isa.x64.airdump) printf 'crash\\n' >&2; exit 1 ;; esac\n"
+                                "  printf '" ln "\\n' \"$3\"\n"
+                                isa-ok))
+         (bad-isa-count (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                             "  case \"$3\" in *smp-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;; esac\n"
+                             "  printf '" ln "\\n' \"$3\"\n"
+                             "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                             "  case \"$2\" in *smp-isa.x64.airdump) printf 'IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=6 mir_insts=7\\n' \"$2\" ;; *) exit 1 ;; esac\n"
+                             "else exit 1; fi"))
+         (arg " \"$3\"")
+         (bodies (list ctl
+                       (cat "printf '" ln "\\n'" arg " >&2")
+                       (cat "printf ' " ln "\\n'" arg)
+                       (cat "printf '" (s/replace-all ln "fns=45" "fns=44") "\\n'" arg)
+                       (cat "printf '" (s/replace-all ln "file=%s" "file=%s.x") "\\n'" arg)
+                       (cat "printf '" ln "\\n'" arg "; exit 1")
+                       (cat "printf 'note\\n" ln "\\n'" arg)
+                       (cat "printf '" ln " extra\\n'" arg)
+                       (cat "printf '" ln "'" arg)
+                       accept-isa-strict
+                       crash-isa-strict
+                       bad-isa-count)))
+    (sh/mkdir-p dir)
+    (write-fakes dir bodies 0)))
+
+;; Decimal offset recorded for sym in a leaf map text, or "" when absent.
+(def- map-off ((m str) (sym str)) -> str
+  (map-off-loop (s/split-lines m) sym))
+
+;; Tail-recursive scan of `name offset` lines for an exact first-token match.
+(def- map-off-loop ((lines (list str)) (sym str)) -> str
+  (if (null lines) ""
+    (let ((parts (s/split-ws (car lines))))
+      (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
+
+;; Dump, verifier and map tamper cases over the real gate inputs b = (wrapper map x64 a64 elf).
+(def- mir-dump-cases ((b (list str)) (fakes (list str))) -> (list (list str))
+  (let* ((m (nth 1 b)) (x (nth 2 b)) (a (nth 3 b)) (dlm "did not pass 45/45") (mp "leaf map parity")
+         (ack (cat "tlb_ack " (map-off m "tlb_ack"))) (init (cat "\nobj_init " (map-off m "obj_init") "\n"))
+         (epoch (cat "\nobj_get_epoch " (map-off m "obj_get_epoch")))
+         (init-n (or (s/parse-uint (map-off m "obj_init")) 0)))
+    (append
+      (list (tcase b 2 (s/replace-all x "(\"xfn:tlb_ack\" " "(\"xfn:tlb_akc\" ") "do not hold the same 45 leaves")
+            (tcase b 3 (s/replace-all a "(\"tlb_ack\" " "(\"tlb_akc\" ") "do not hold the same 45 leaves")
+            (tcase b 2 "" "missing or malformed x86-64 or AArch64 MIR dump")
+            (tcase b 3 (cat a "\n()\n") "missing or malformed x86-64 or AArch64 MIR dump")
+            (tcase b 2 (s/replace-all x "(xa-air-mir-dump " "(xa-air-a64-mir-dump ") "missing or malformed")
+            (append (patch-nth (patch-nth b 2 (drop-entry x "(\"xfn:copy_bytes\" " "(\"xfn:") 0) 3
+                               (drop-entry a "(\"copy_bytes\" " "\n(\"") 0)
+                    (list "" "do not hold the same 45 leaves"))
+            (tcase b 2 (s/replace-all x "(0 \"xfn:pte_encode\")" "(0 \"xfn:pte_encode\") (255 0 0)") (cat "x86-64 MIR --strict-unpriv " dlm))
+            (tcase b 3 (s/replace-all a "(lbl \"pte_encode\")" "(lbl \"pte_encode\")\n(bad_priv_op 0 0)")
+                   (cat "AArch64 MIR --strict-unpriv " dlm))
+            (vcase b "/nonexistent/w20-alien-ir-verify" "the MIR gate fails closed")
+            (vcase b "-EMPTY-" "the MIR gate fails closed")
+            (tcase b 1 "" mp) (tcase b 1 (s/replace-all m "tlb_ack " "tlb_akc ") mp)
+            (tcase b 1 (s/replace-all m init (s/replace-all init " " " 0")) mp)
+            (tcase b 1 (s/replace-all m (cat epoch init) (cat (sub init 0 (fx- (len init) 1)) epoch "\n")) mp)
+            (tcase b 1 (cat m ack "\n") mp) (tcase b 1 (s/replace-all m ack "tlb_ack 99999999") mp)
+            (tcase b 1 (s/replace-all m init (cat "\nobj_init " (str (fx+ init-n 4)) "\n")) "wrapper export parity")
+            (vcase b (nth 0 fakes) "PASS")
+            (vcase b (nth 9 fakes) "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+            (vcase b (nth 10 fakes) "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+            (vcase b (nth 11 fakes) "D4a ISA x86-64 MIR did not pass 7/7"))
+      (fake-cases b (list (nth 1 fakes) (nth 2 fakes) (nth 3 fakes) (nth 4 fakes) (nth 5 fakes) (nth 6 fakes)
+                          (nth 7 fakes) (nth 8 fakes))))))
+
+;; One rejected-verifier case per remaining fake verifier.
+(def- fake-cases ((b (list str)) (fakes (list str))) -> (list (list str))
+  (if (null fakes) nil (cons (vcase b (car fakes) "MIR --strict-unpriv did not pass 45/45") (fake-cases b (cdr fakes)))))
+
+;; Wrapper, blob and D4a ISA tamper cases over b = (w m x a elf iw im ix ielf).
+(def- mir-wrapper-cases ((b (list str))) -> (list (list str))
+  (let* ((w (nth 0 b)) (m (nth 1 b)) (elf (nth 4 b)) (iw (nth 5 b)) (im (nth 6 b)) (ix (nth 7 b)) (ielf (nth 8 b))
+         (wp "wrapper export parity")
+         (st-ack (cat "\n.globl tlb_ack\n.set tlb_ack, smp_net_leaves+" (map-off m "tlb_ack") "\n"))
+         (st-crs (cat "\n.globl cap_revoke_slot\n.set cap_revoke_slot, smp_net_leaves+" (map-off m "cap_revoke_slot") "\n"))
+         (set-init (cat ".set obj_init, smp_net_leaves+" (map-off m "obj_init") "\n"))
+         (inc (if (s/contains w "\",192,") "\",192," "\",176,")))
+    (list (tcase b 0 (s/replace-all w "\n.globl tlb_ack\n.set tlb_ack," "\n.globl tlb_ackz\n.set tlb_ackz,") wp)
+          (tcase b 0 (s/replace-all w ".set net_poll, smp_net_leaves+" ".set net_poll, smp_net_leaves+99999999") wp)
+          (tcase b 0 (cat w ".globl rogue_leaf\n.set rogue_leaf, smp_net_leaves+0\n") wp)
+          (tcase b 0 (cat w ".global rogue_leaf\n") wp)
+          (tcase b 0 (s/replace-all w "\n.globl net_poll\n" "\n.weak net_poll\n.globl net_poll\n") wp)
+          (tcase b 0 (s/replace-all w set-init (cat ".set obj_init, smp_net_leaves+" (map-off m "obj_get_epoch") "\n")) wp)
+          (tcase b 0 (s/replace-all w st-crs "\n") wp)
+          (tcase b 0 (cat (s/replace-all w st-ack "\n") (sub st-ack 1 (len st-ack))) wp)
+          (tcase b 0 (s/replace-all w ".globl net_poll\n" ".globl net_poll\r\n") wp)
+          (tcase b 0 (s/replace-all w ".set __alien_leaves_vma, " ".set __alien_leaves_vma, 1") wp)
+          (tcase b 0 (s/replace-all w "smp_leaves_name: .asciz \"aos\"" "smp_leaves_name: .asciz \"c\"") wp)
+          (tcase b 0 (s/replace-all w inc (if (equal inc "\",192,") "\",176," "\",192,")) wp)
+          (tcase b 0 "" "missing assembler wrapper")
+          (tcase b 4 (sub elf 0 1024) "missing blob or bad .incbin span")
+          (tcase b 4 "" "missing blob or bad .incbin span")
+          ;; D4a ISA dump, map, wrapper and blob tamper cases
+          (tcase b 7 (s/replace-all ix "(\"xfn:smp_in8\" " "(\"xfn:smp_in9\" ") "D4a ISA MIR dump")
+          (tcase b 7 (drop-entry ix "(\"xfn:smp_out8\" " "(\"xfn:") "D4a ISA MIR dump")
+          (tcase b 7 "" "D4a ISA MIR dump")
+          (tcase b 6 "" "leaf map parity")
+          (tcase b 6 (s/replace-all im "smp_rdtsc " "smp_rdtsc 0") "leaf map parity")
+          (tcase b 5 (s/replace-all iw ".set smp_rdtsc, smp_isa+" ".set smp_rdtsc, smp_isa+9999") wp)
+          (tcase b 5 (cat iw ".globl rogue_isa\n.set rogue_isa, smp_isa+0\n") wp)
+          (tcase b 5 "" "missing assembler wrapper")
+          (tcase b 8 (sub ielf 0 64) "missing blob or bad .incbin span")
+          (tcase b 8 "" "missing blob or bad .incbin span"))))
+
+;; First case the gate handled wrongly (accepted a tampered set, rejected for another reason, or refused the
+;; control), or "" when all behave.
+(def- run-mir-neg ((work str) (base (list str)) (cases (list (list str))) (idx i64)) -> str (!fs-ro !fs !exec)
   (if (null cases) ""
     (let* ((c (car cases))
-           (r (run-gate (mir-case work idx (nth 0 c) (nth 1 c) (nth 2 c)) (nth 3 c)))
-           (ok (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "FAIL: MIR gate: " 0) 0)
-                    (fx>= (string-find (at r 2) (nth 4 c) 0) 0))))
-      (if ok (run-mir-neg work (cdr cases) (fx+ idx 1))
-        (cat "case " (str idx) " (want \"" (nth 4 c) "\"): rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))
+           (ver (nth 9 c))
+           (want (nth 10 c))
+           (noop (and (equal ver "") (not (equal want "PASS")) (equal (patch-nth c 9 "" 0) (append base (list "" want)))))
+           (r (if noop (vec 0 "" "tamper case is a no-op (fixture precondition violated)") (run-gate (mir-case work idx c) ver)))
+           (ok (if (equal want "PASS")
+                 (and (fx= (at r 0) 0)
+                      (s/contains (at r 1) "MIR-GATE PASS x64=45/45 a64=45/45 isa=7/7 exports=28/28 parity=ok"))
+                 (and (fx= (at r 0) 1) (s/contains (at r 2) "FAIL: MIR gate: ") (s/contains (at r 2) want)
+                      (not (s/contains (at r 1) "MIR-GATE PASS"))))))
+      (if ok (run-mir-neg work base (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " (want \"" want "\"): rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))
 
-;; The build's MIR gate passed (45/45 on both targets, 21/21 exports) and rejects 7 tampered artifact sets: a
-;; renamed or out-of-blob export, an extra export, a renamed AArch64 leaf, a missing x86-64 dump, a leaf dropped
-;; from both dumps, and a missing verifier.
+;; Read work/<name> for every name, in order.
+(def- read-all ((work str) (names (list str))) -> (list str) !fs-ro
+  (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
+
+;; The build's MIR gate passed (45/45 on both targets, 7/7 D4a ISA dual gate, 28/28 exports) and handles every
+;; tampered dump, map, wrapper, blob and verifier set (including fake verifiers and unexpected A64 ISA dump).
 (def- check-mir-gate ((work str) (build-out str)) -> sym (!fs-ro !fs !exec !io)
-  (let* ((w (read-file (cat work "/smp-net-leaves.S")))
-         (x (read-file (cat work "/smp-net-leaves.x64.airdump")))
-         (a (read-file (cat work "/smp-net-leaves.a64.airdump")))
+  (let* ((base (read-all work (gate-files)))
          (pass (line-with build-out "MIR-GATE PASS"))
-         (ctl (run-gate (mir-case work 99 w x a) ""))
-         (cases (mir-neg-cases w x a))
-         (why (if (fx= (at ctl 0) 0) (run-mir-neg work cases 0) (cat "unmodified copy rejected: " (at ctl 2)))))
+         (ctl-dir (mir-case work 999 base))
+         (ctl (run-gate ctl-dir ""))
+         (cases (append (mir-dump-cases base (fake-verifiers work)) (mir-wrapper-cases base)))
+         (n (length cases))
+         (why0 (if (and (fx= (at ctl 0) 0) (s/contains (at ctl 1) "MIR-GATE PASS")) (run-mir-neg work base cases 0)
+                 (cat "unmodified copy rejected: " (at ctl 2))))
+         (bad-a64 (cat ctl-dir "/smp-isa.a64.airdump"))
+         (_ (write-file bad-a64 "(xa-air-a64-mir-dump \"bad\" nil nil ())\n"))
+         (ra (run-gate ctl-dir ""))
+         (_ (sys-unlink bad-a64))
+         (why (cond ((fx> (len why0) 0) why0)
+                    ((and (fx= (at ra 0) 1) (s/contains (at ra 2) "unexpected smp-isa.a64.airdump")) "")
+                    (t (cat "unexpected smp-isa.a64.airdump not rejected: " (str ra))))))
     (report
-      (and (equal pass "MIR-GATE PASS x64=45/45 a64=45/45 exports=21/21 parity=ok") (fx= (len why) 0))
-      "build MIR gate (45/45 x64 + 45/45 A64 --strict-unpriv, .globl export parity)"
+      (and (equal pass "MIR-GATE PASS x64=45/45 a64=45/45 isa=7/7 exports=28/28 parity=ok")
+           (fx= (len why) 0) (fx>= n 50))
+      (cat "build MIR gate (45/45 x64+A64 --strict-unpriv, 7/7 D4a ISA dual gate, "
+           (str n) " tamper/verifier cases)")
       (cond
-        ((fx= (len why) 0)
-         (cat pass ", " (str (length cases)) "/" (str (length cases)) " tampered sets rejected"))
+        ((fx= (len why) 0) (cat pass ", " (str n) "/" (str n) " tampered or fake-verifier sets handled"))
         ((fx= (len pass) 0) "build printed no MIR-GATE PASS line")
         (t why)))))
+
+;; Seeds stale regular files, or confirms the build removed each entry.
+(def- stale-files-p ((dir str) (names (list str)) (seed bool)) -> bool (!fs-ro !fs)
+  (if (null names) t
+    (let ((p (cat dir "/" (car names))))
+      (and (if seed (progn (write-file p "stale\n") t) (null (sys-lstat p)))
+           (stale-files-p dir (cdr names) seed)))))
+
+;; build_smp_net.aln must fail closed on directory blockers (mid-list and last output) while still removing every
+;; stale regular file and a dangling symlink, before compiling anything.
+(def- check-stale-cleanup ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((dir (cat work "/stale-check"))
+         (names (list "emitter.aln" "emitter" "smp-net-leaves.elf" "smp-net-leaves.S" "smp-net-leaves.x64.airdump"
+                      "smp-net-leaves.a64.airdump" "kvm_smp_net" "smpnet-c.elf"))
+         (mid (cat dir "/smp-net-leaves.elf.map"))
+         (last (cat dir "/net_linux"))
+         (dangling (cat dir "/smpnet-aos.elf"))
+         (name "build_smp_net.aln stale-artifact cleanup (regular files + dangling symlink + 2 blockers)"))
+    (cond
+      ((not (and (sh/mkdir-p mid) (sh/mkdir-p last) (stale-files-p dir names t)))
+       (report nil name "failed to seed stale fixture"))
+      ((not (fx= (at (sh/exec-timeout 10 nil (list "ln" "-sfn" "/nonexistent-w20-target" dangling) "") 0) 0))
+       (report nil name "failed to seed dangling symlink"))
+      (t
+       (let* ((r (sh/exec-timeout 120 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/smp_net_x64/build_smp_net.aln" dir) nil))
+              (ok (and (fx= (at r 0) 1) (s/contains (at r 2) "cannot remove stale build output")
+                       (not (s/contains (at r 1) "MIR-GATE PASS")) (stale-files-p dir names nil)
+                       (null (sys-lstat dangling)) (sh/dir-p mid) (sh/dir-p last))))
+         (report ok name (if ok "failed closed with zero surviving stale files" (s/trim (cat (at r 1) (at r 2))))))))))
 
 ;; Names of the wrapper's leaf exports (`.set NAME, smp_net_leaves+OFF`).
 (def- leaf-aliases ((lines (list str)) (acc (list str))) -> (list str)
@@ -322,17 +587,22 @@
              (report (and (fx= (at r 0) 0) (fx> (len line) 0)) (leaf-security-name)
                      (if (fx= (at r 0) 0) line (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))))))))))
 
-;; Runs kvm_smp_net on one malformed kernel image (it is rejected before /dev/kvm is opened); "" when the VMM
-;; exits 1 with the loader diagnostic `want`, otherwise a description of what happened instead.
-(def- reject-bad-elf ((work str) (idx i64) (img str) (want str)) -> str (!fs-ro !fs !exec)
-  (let* ((path (cat work "/bad-smp-" (str idx) ".elf"))
-         (_ (write-file path img))
-         (r (sh/exec-timeout 15 nil
-              (list (cat work "/kvm_smp_net") "--kernel" path "--cpus" "1" "--script-text" "halt\n") nil))
+;; Runs kvm_smp_net on one malformed kernel path with --kvm-dev pointing at a missing device: exit 1 (never 77)
+;; proves the loader rejected the image before any KVM device was opened. "" or what happened instead.
+(def- reject-kernel-path ((work str) (path str) (want str) (tag str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 15 nil
+              (list (cat work "/kvm_smp_net") "--kvm-dev" "/nonexistent/w20-no-kvm" "--kernel" path "--cpus" "1"
+                    "--script-text" "halt\n")
+              nil))
          (err (at r 2)))
-    (if (and (fx= (at r 0) 1) (fx>= (string-find err "cannot load PVH ELF kernel" 0) 0)
-             (fx>= (string-find err want 0) 0))
-      "" (cat "case " (str idx) " (want \"" want "\"): rc=" (str (at r 0)) " " (s/trim err)))))
+    (if (and (fx= (at r 0) 1) (s/contains err "cannot load PVH ELF kernel") (s/contains err want)) ""
+      (cat tag " (want \"" want "\"): rc=" (str (at r 0)) " " (s/trim err)))))
+
+;; Writes one malformed kernel image and requires its pre-KVM rejection.
+(def- reject-bad-elf ((work str) (idx i64) (img str) (want str)) -> str (!fs-ro !fs !exec)
+  (let ((path (cat work "/bad-smp-" (str idx) ".elf")))
+    (write-file path img)
+    (reject-kernel-path work path want (cat "case " (str idx)))))
 
 ;; Applies a list of (offset . bytes) patches to an image.
 (def- patch-all ((img str) (ps (list pair))) -> str
@@ -344,8 +614,8 @@
         (cons (fx+ ph 32) (bytes-u64 0)) (cons (fx+ ph 40) (bytes-u64 msz))))
 
 ;; Malformed program headers derived from the real image: (patches . expected diagnostic) for the PT_LOAD headers
-;; p0 (trampoline, RX), p2 (data, RW) and the PT_NOTE header pn.
-(def- elf-phdr-cases ((p0 i64) (p1 i64) (p2 i64) (pn i64) (raw str)) -> (list pair)
+;; p0 (trampoline, RX), p2 (data, RW) and the PT_NOTE header pn; wx-va is the RW start that shares p0's last page.
+(def- elf-phdr-cases ((p0 i64) (p1 i64) (p2 i64) (pn i64) (raw str) (wx-va int)) -> (list pair)
   (list (cons (list (cons (fx+ p0 4) (bytes-u32 7))) "W+X PT_LOAD")
         (cons (list (cons (fx+ p0 24) (bytes-u64 0))) "below page 0x1000")
         (cons (list (cons (fx+ p0 40) (bytes-u64 1))) "filesz > memsz")
@@ -357,13 +627,15 @@
         (cons (list (cons (fx+ p0 48) (bytes-u64 6144))) "p_align is not a power of two >= 4096")
         (cons (list (cons (fx+ p0 8) (bytes-u64 (fx+ (u32-le raw (fx+ p0 8)) 16)))) "not congruent")
         (cons (list (cons (fx+ p0 16) (bytes-u64 36864))) "not identity-linked")
-        (cons (move-seg p2 2048 34816 256) "share a 4 KiB page")
+        (cons (move-seg p2 (mod wx-va 4096) wx-va 256) "share a 4 KiB page")
         (cons (move-seg p2 0 25165824 4096) "virtio-net DMA region")
         (cons (move-seg p2 0 24576 256) "PVH start_info page")
         (cons (move-seg p2 0 67104768 8192) "out of guest RAM")
         (cons (move-seg p2 0 -4096 8192) "out of guest RAM")
         (cons (move-seg p2 0 16777216 4096) "domain pool")
-        (cons (list (cons pn (bytes-u32 2))) "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS")))
+        (cons (list (cons pn (bytes-u32 2))) "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS")
+        (cons (list (cons pn (bytes-u32 7))) "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS")
+        (cons (list (cons pn (bytes-u32 1685382481)) (cons (fx+ pn 4) (bytes-u32 7))) "executable PT_GNU_STACK")))
 
 ;; Malformed ELF headers and files: (image . expected diagnostic), from the real image `raw`.
 (def- elf-file-cases ((raw str) (pn i64) (p2 i64)) -> (list pair)
@@ -373,7 +645,10 @@
     (list (cons (patch-bytes raw 18 (sub (bytes-u32 3) 0 2)) "invalid ELF64 header")
           (cons (patch-bytes raw 16 (sub (bytes-u32 3) 0 2)) "invalid ELF64 header")
           (cons (patch-bytes raw 4 (bytes-byte 1)) "invalid ELF64 header")
+          (cons (patch-bytes raw 0 (bytes-byte 0)) "invalid ELF64 header")
           (cons (patch-bytes raw 32 (bytes-u64 0)) "program header table out of bounds")
+          (cons (patch-bytes raw 56 (sub (bytes-u32 0) 0 2)) "bad program header count")
+          (cons (patch-bytes raw 56 (sub (bytes-u32 65) 0 2)) "bad program header count")
           (cons (patch-bytes raw 24 (bytes-u64 (fx+ entry 1))) "e_entry does not match the PVH entry note")
           (cons (patch-all raw (list (cons 24 (bytes-u64 data)) (cons (fx+ note 16) (bytes-u32 data))))
                 "PVH entry not executable")
@@ -390,78 +665,171 @@
 (def- apply-cases ((raw str) (cases (list pair))) -> (list pair)
   (if (null cases) nil (cons (cons (patch-all raw (car (car cases))) (cdr (car cases))) (apply-cases raw (cdr cases)))))
 
-;; A FIFO named as the kernel must reach the loader's regular-file check (exit 1) instead of blocking open() until a
-;; writer appears: "" when it is rejected, "skip" without mkfifo, otherwise what happened instead.
-(def- reject-fifo-kernel ((work str)) -> str (!fs-ro !fs !exec)
-  (let ((mk (sh/which "mkfifo"))
-        (path (cat work "/bad-smp-fifo.elf")))
-    (cond
-      ((null mk) "skip")
-      ((and (sh/exists-p path) (not (sys-unlink path))) (cat "cannot remove a stale " path))
-      (t
-       (let ((m (sh/exec-cmd (list mk path) "")))
-         (if (not (fx= (at m 0) 0)) (cat "mkfifo failed: " (s/trim (at m 2)))
-           (let* ((r (sh/exec-timeout 15 nil
-                       (list (cat work "/kvm_smp_net") "--kernel" path "--cpus" "1" "--script-text" "halt\n") nil))
-                  (err (at r 2)))
-             (sys-unlink path)
-             (if (and (fx= (at r 0) 1) (fx>= (string-find err "not a regular file" 0) 0)) ""
-               (cat "FIFO kernel image (want \"not a regular file\"): rc=" (str (at r 0)) " " (s/trim err))))))))))
+;; Path-level kernel cases: a FIFO (O_NONBLOCK: no hang), a directory, an empty file and a missing file. Returns
+;; #(first-failure-or-"" case-count mkfifo-found).
+(def- run-bad-kernel-paths ((work str)) -> (vec any) (!fs-ro !fs !exec)
+  (let* ((fifo (cat work "/bad-smp-fifo.elf")) (empty (cat work "/bad-smp-empty.elf"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat fifo) (sys-unlink fifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk fifo) "") 0) 0)))
+         (_ (write-file empty ""))
+         (cases (append (if made (list (cons fifo "not a regular file")) nil)
+                        (list (cons work "not a regular file of a plausible size")
+                              (cons empty "not a regular file of a plausible size")
+                              (cons (cat work "/no-such-kernel.elf") "cannot open the kernel image"))))
+         (why (run-path-loop work cases)))
+    (if made (sys-unlink fifo))
+    (vec why (length cases) made)))
+
+;; Tail-recursive runner over (path . expected-error) pairs.
+(def- run-path-loop ((work str) (cases (list pair))) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((why (reject-kernel-path work (car (car cases)) (cdr (car cases)) (car (car cases)))))
+      (if (fx> (len why) 0) why (run-path-loop work (cdr cases))))))
+
+;; Read an unsigned 64-bit little-endian integer (exact) from buf at off.
+(def- u64-le ((buf str) (off i64)) -> int
+  (+ (u32-le buf off) (* (u32-le buf (fx+ off 4)) 4294967296)))
 
 ;; kvm_smp_net's ELF64 loader rejects every malformed image (header, program headers, notes, segment placement,
-;; alignment, flags, identity, 4 KiB-page W^X, PVH/DMA/domain-pool overlap, entry, a FIFO) before any vCPU or KVM use.
-(def- check-vmm-elf ((work str)) -> sym (!fs-ro !fs !exec !io)
+;; alignment, flags, identity, exact same-page 4 KiB W^X, PVH/DMA/domain-pool overlap, PT_TLS, executable stack,
+;; entry, a FIFO, a directory, empty and missing files) with exit 1 before any KVM device is opened.
+(def- check-vmm-elf ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((raw (read-file (cat work "/smpnet-aos.elf")))
          (phoff (u32-le raw 32))
          (phnum (u16-le raw 56))
          (p0 (find-phdr raw phoff 0 phnum 1 0))
          (p1 (find-phdr raw phoff 0 phnum 1 1))
          (p2 (find-phdr raw phoff 0 phnum 1 2))
-         (pn (find-phdr raw phoff 0 phnum 4 0)))
-    (if (or (fx< p0 0) (fx< p1 0) (fx< p2 0) (fx< pn 0) (not (fx= (u32-le raw (fx+ p2 4)) 6)))
-      (report nil "kvm_smp_net ELF64 loader guards" "missing PT_LOAD/PT_NOTE headers or an unexpected segment order")
-      (let* ((cases (append (apply-cases raw (elf-phdr-cases p0 p1 p2 pn raw)) (elf-file-cases raw pn p2)))
-             (why (run-elf-cases work cases 0))
-             (fifo (if (fx= (len why) 0) (reject-fifo-kernel work) ""))
-             (n (fx+ (length cases) (if (fx= (len fifo) 0) 1 0))))
-        (progn
-          (if (equal fifo "skip") (skip "kvm_smp_net FIFO kernel image" "mkfifo not found") 'pass)
-          (report (and (fx= (len why) 0) (or (fx= (len fifo) 0) (equal fifo "skip"))) "kvm_smp_net ELF64 loader guards"
-                  (cond
-                    ((fx> (len why) 0) why)
-                    ((and (fx> (len fifo) 0) (not (equal fifo "skip"))) fifo)
-                    (t (cat (str n) "/" (str n) " malformed images rejected")))))))))
+         (pn (find-phdr raw phoff 0 phnum 4 0))
+         (rx-end (if (fx>= p0 0) (+ (u64-le raw (fx+ p0 16)) (u64-le raw (fx+ p0 40))) 0))
+         (rx-last (- rx-end 1))
+         (wx-va (+ rx-end 16))
+         (same-page (and (fx>= p0 0) (= (- rx-last (mod rx-last 4096)) (- wx-va (mod wx-va 4096)))))
+         (name "kvm_smp_net pre-/dev/kvm ELF64 loader guards (rc=1 not 77)"))
+    (cond
+      ((or (fx< p0 0) (fx< p1 0) (fx< p2 0) (fx< pn 0) (not (fx= (u32-le raw (fx+ p2 4)) 6)))
+       (list (report nil name "missing PT_LOAD/PT_NOTE headers or an unexpected segment order")))
+      ((not same-page)
+       (list (report nil name "same-page W^X fixture precondition violated: rx-end+16 crossed a 4 KiB page")))
+      (t
+       (let* ((cases (append (apply-cases raw (elf-phdr-cases p0 p1 p2 pn raw wx-va)) (elf-file-cases raw pn p2)))
+              (why (run-elf-cases work cases 0))
+              (paths (if (fx= (len why) 0) (run-bad-kernel-paths work) (vec "" 0 t)))
+              (why2 (if (fx> (len why) 0) why (at paths 0)))
+              (n (fx+ (length cases) (at paths 1))))
+         (append
+           (if (at paths 2) nil (list (skip "kvm_smp_net FIFO kernel image rejection" "mkfifo not found")))
+           (list (report (fx= (len why2) 0) name
+                         (if (fx= (len why2) 0) (cat (str n) "/" (str n) " malformed kernels rejected before /dev/kvm")
+                           why2)))))))))
 
-;; kvm_smp_net refuses malformed or out-of-range command-line values with its usage exit (2).
+;; Bad option vectors appended to `--kernel K --script-text halt` (each must exit 2 with Usage:).
+(def- bad-cli-suffixes ((k str)) -> (list (list str))
+  (list (list "--cpus" "5") (list "--cpus" "0") (list "--cpus" "2x") (list "--cpus" "+1") (list "--cpus" " 1")
+        (list "--cpus" "01") (list "--cpus" "") (list "--cpus" "1" "--cpus" "2") (list "--cpus")
+        (list "--pin" "1,,2") (list "--pin" "99999") (list "--pin" "0,1,2,3,4") (list "--pin" ",1") (list "--pin" "1,")
+        (list "--pin" "0" "--pin" "1") (list "--timeout" "0") (list "--timeout" "3601") (list "--timeout" "1" "--timeout" "2")
+        (list "--bench-net" "-1") (list "--bench-net" "0") (list "--dev-cpu" "-3") (list "--dev-cpu" "1" "--dev-cpu" "2")
+        (list "--wire-cpu" "") (list "--net-mode" "fast") (list "--net-mode") (list "--net-mode" "poll" "--net-mode" "poll")
+        (list "--kvm-dev") (list "--kvm-dev" "") (list "--kvm-dev" "--quiet") (list "--kvm-dev" "/a" "--kvm-dev" "/b")
+        (list "--script-text" "x") (list "--script" "f") (list "--net-test" "--bench-net" "5")
+        (list "--net-test" "--net-test") (list "--quiet" "--quiet") (list "--nosmap" "--nosmap")
+        (list "--noumip" "--noumip") (list "--bogus") (list "-x") (list "positional") (list "--kernel" k)))
+
+;; Whole bad argument vectors (no kernel, empty or option-like kernel operand).
+(def- bad-cli-whole () -> (list (list str))
+  (list nil (list "--kernel") (list "--kernel" "") (list "--kernel" "--cpus" "1") (list "--cpus" "1")
+        (list "--script-text" "halt\n")))
+
+;; First bad CLI vector that did not exit 2 with Usage: on stderr, or "".
+(def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil)))
+      (if (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:")) (run-bad-cli exe (cdr cases) (fx+ idx 1))
+        (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
+
+;; Prefixes every suffix with a valid kernel and script.
+(def- with-base ((k str) (cases (list (list str)))) -> (list (list str))
+  (if (null cases) nil (cons (append (list "--kernel" k "--script-text" "halt\n") (car cases)) (with-base k (cdr cases)))))
+
+;; kvm_smp_net refuses malformed, repeated, conflicting or out-of-range options with exit 2 and Usage:.
 (def- check-vmm-args ((work str)) -> sym (!fs-ro !exec !io)
-  (let* ((bad (list (list "--cpus" "5") (list "--cpus" "2x") (list "--pin" "1,,2") (list "--pin" "99999")
-                    (list "--pin" "0,1,2,3,4") (list "--pin" ",1") (list "--timeout" "0") (list "--bench-net" "-1")
-                    (list "--dev-cpu" "-3") (list "--wire-cpu" "") (list "--net-mode" "fast")))
-         (rcs (map-rc work bad)))
-    (report (null (remove-zero rcs)) "kvm_smp_net strict argument parsing"
-            (if (null (remove-zero rcs)) (cat (str (length bad)) "/" (str (length bad)) " bad values exit 2")
-              (cat "accepted: " (str (remove-zero rcs)))))))
+  (let* ((k (cat work "/smpnet-aos.elf"))
+         (cases (append (with-base k (bad-cli-suffixes k)) (bad-cli-whole)))
+         (why (run-bad-cli (cat work "/kvm_smp_net") cases 0)))
+    (report (fx= (len why) 0) "kvm_smp_net strict CLI parsing (exit 2 with Usage:)"
+            (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " bad CLI cases exit 2") why))))
 
-;; Exit status (0 for the expected usage exit 2, else the argv) of the VMM for each bad argument pair.
-(def- map-rc ((work str) (bad (list (list str)))) -> (list any) (!fs-ro !exec)
-  (if (null bad) nil
-    (let ((r (sh/exec-timeout 15 nil (append (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-aos.elf")
-                                                   "--script-text" "halt\n")
-                                             (car bad)) nil)))
-      (cons (if (fx= (at r 0) 2) 0 (car bad)) (map-rc work (cdr bad))))))
+;; Tail-recursive check that each argv exits 77 with a [SKIP] diagnostic.
+(def- rc77-loop ((cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((r (sh/exec-timeout 20 nil (car cases) nil)))
+      (if (and (fx= (at r 0) 77) (s/contains (at r 2) "[SKIP] kvm_smp_net:")) (rc77-loop (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " " (str (cdr (car cases))) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
 
-;; The non-zero elements of xs.
-(def- remove-zero ((xs (list any))) -> (list any)
-  (cond ((null xs) nil) ((equal (car xs) 0) (remove-zero (cdr xs))) (t (cons (car xs) (remove-zero (cdr xs))))))
+;; EXIT_NO_KVM (77): a missing, non-KVM (/dev/null), directory, or FIFO KVM device exits 77 in every mode,
+;; after the kernel and script were validated.
+(def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let* ((v (cat work "/kvm_smp_net")) (k (cat work "/smpnet-aos.elf")) (nk "/nonexistent/w20-no-kvm")
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (base (list v "--kernel" k "--script-text" "halt\n"))
+         (cases (append
+                  (list (append base (list "--kvm-dev" nk))
+                        (append base (list "--kvm-dev" "/dev/null"))
+                        (append base (list "--kvm-dev" work))
+                        (append base (list "--kvm-dev" nk "--cpus" "4" "--nosmap" "--noumip"))
+                        (list v "--kvm-dev" nk "--kernel" k "--net-test" "--script-text" "net\nhalt\n")
+                        (list v "--kvm-dev" nk "--kernel" k "--bench-net" "10" "--script-text" "net\nhalt\n")
+                        (list v "--kvm-dev" "/dev/null" "--kernel" (cat work "/smpnet-c.elf") "--script-text" "smp\n"))
+                  (if made (list (append base (list "--kvm-dev" kfifo))) nil)))
+         (why (rc77-loop cases 0)))
+    (if made (sys-unlink kfifo))
+    (append
+      (if made nil (list (skip "kvm_smp_net FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
+      (list (report (fx= (len why) 0) "kvm_smp_net EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO)"
+                    (if (fx= (len why) 0)
+                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs exit 77")
+                      why))))))
 
-;; Fail-closed KVM_EXIT_IO policy: an unmodeled port, a 16-bit COM1 access and a read of the shutdown port each stop
-;; the VM with their own diagnostic before the guest continues.
+;; Script inputs are snapshotted regular files: a FIFO (O_NONBLOCK, no hang), a directory and a missing file exit 1
+;; before any KVM device is opened.
+(def- check-script-inputs ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let* ((fifo (cat work "/bad-script-fifo")) (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat fifo) (sys-unlink fifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk fifo) "") 0) 0)))
+         (paths (append (if made (list fifo) nil) (list work (cat work "/no-such-script"))))
+         (why (script-loop work paths)))
+    (if made (sys-unlink fifo))
+    (append (if made nil (list (skip "kvm_smp_net FIFO script rejection" "mkfifo not found")))
+            (list (report (fx= (len why) 0) "kvm_smp_net --script regular-file snapshot (FIFO, directory, missing; rc=1)"
+                          (if (fx= (len why) 0) (cat (str (length paths)) "/" (str (length paths)) " bad scripts rejected")
+                            why))))))
+
+;; Tail-recursive runner: each bad --script path must exit 1 with "cannot read".
+(def- script-loop ((work str) (paths (list str))) -> str (!fs-ro !exec)
+  (if (null paths) ""
+    (let ((r (sh/exec-timeout 15 nil (list (cat work "/kvm_smp_net") "--kvm-dev" "/nonexistent/w20-no-kvm" "--kernel"
+                                           (cat work "/smpnet-aos.elf") "--script" (car paths))
+                              nil)))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) "cannot read")) (script-loop work (cdr paths))
+        (cat (car paths) ": rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Fail-closed KVM_EXIT_IO policy: an unmodeled port, a 16-bit COM1 access, a read of the shutdown port, a COM1
+;; string input and a write to the read-only LSR each stop the VM with their own diagnostic.
 (def- check-io-policy ((work str)) -> sym (!fs-ro !exec !io)
-  (let ((why (io-cases work (list (cons "0" "access to an unmodeled I/O port")
-                                  (cons "1" "COM1 access wider than one byte")
-                                  (cons "2" "invalid shutdown port access")))))
+  (let* ((cases (list (cons "0" "access to an unmodeled I/O port") (cons "1" "COM1 access wider than one byte")
+                      (cons "2" "invalid shutdown port access") (cons "3" "COM1 string input (count != 1)")
+                      (cons "4" "write to a read-only COM1 register")))
+         (why (io-cases work cases)))
     (report (fx= (len why) 0) "kvm_smp_net KVM_EXIT_IO port policy"
-            (if (fx= (len why) 0) "unmodeled port, wide COM1 and shutdown-port read stop the VM" why))))
+            (if (fx= (len why) 0)
+              (cat (str (length cases)) "/" (str (length cases))
+                   " disallowed accesses stop the VM (unmodeled port, wide COM1, shutdown read, rep insb, LSR write)")
+              why))))
 
 ;; First failing io-test case, or "".
 (def- io-cases ((work str) (cases (list pair))) -> str (!fs-ro !exec)
@@ -485,18 +853,64 @@
             (if (fx= (at r 0) 0) (cat (str (length phases)) "/3 wire phases") (cat "rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
 ;; Verifies live kernel isolation (CR0.TS|MP, SMEP/SMAP, W^X, EFER.SCE=0, page 0 unmapped) across all 4 vCPUs.
-(def- check-prot ((work str) (kind str)) -> sym (!fs-ro !exec !io)
-  (let* ((r (vmm work kind 4 nil "prot\nprot\nprot\nhalt\n"))
+;; SMEP/SMAP must match the host CPU (SMAP 0 under --nosmap); UMIP must be 1 on a UMIP host and 0 under --noumip.
+(def- check-prot ((work str) (kind str) (hp (vec bool)) (extra (list str))) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind 4 extra "prot\nprot\nprot\nhalt\n"))
          (good (lines-with (at r 1) "prot ok "))
          (line (if (null good) "" (car good)))
-         (ok (and (fx= (at r 0) 0) (fx= (length good) 3)
+         (nosmap (not (null (member "--nosmap" extra))))
+         (noumip (not (null (member "--noumip" extra))))
+         (umip (field line "umip"))
+         (ok (and (fx= (at r 0) 0) (fx= (length good) 3) (equal (lines-with (at r 1) "prot fail") nil)
                   (equal (field line "cpus") "4") (equal (field line "cr0_ts") "1")
-                  (equal (field line "smep") "1") (equal (field line "smap") "1")
+                  (equal (field line "smep") (bit (at hp 0))) (equal (field line "smap") (bit (and (at hp 1) (not nosmap))))
+                  (cond (noumip (equal umip "0")) ((at hp 2) (equal umip "1")) (t (or (equal umip "0") (equal umip "1"))))
                   (equal (field line "wx") "1") (equal (field line "no_sce") "1")
                   (equal (field line "nmi_ist") "1") (equal (field line "flag_leaks") "0")
                   (equal (field line "page0") "unmapped"))))
-    (report ok (cat kind " 4-vCPU kernel isolation (W^X, page0, CR0.TS, SMEP/SMAP, AC/DF entry flags)")
+    (report ok (cat kind " 4-vCPU kernel isolation (W^X, page0, CR0.TS, SMEP/SMAP"
+                    (if (null extra) "" (cat " " (string-join extra " "))) ", AC/DF entry flags)")
             (if (fx= (len line) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) line))))
+
+;; Expected witness `umip umip_gp umip_vec` fields and the SGDT domain's vector; on a host without the umip flag
+;; either consistent guest outcome is accepted (reported as a host skip), and "-" marks a malformed umip field.
+(def- witness-umip-want ((hp (vec bool)) (noumip bool) (got str)) -> (vec str)
+  (cond
+    ((or noumip (and (not (at hp 2)) (equal got "0"))) (vec "0" "0" "0" "6"))
+    ((or (at hp 2) (equal got "1")) (vec "1" "1" "13" "13"))
+    (t (vec "-" "-" "-" "-"))))
+
+;; Live Ring-3 architectural witness: exactly 3 dirty Ring-3 faults (#UD, #PF, #GP with AC|DF set), flag_leaks=0,
+;; host-matching SMEP/SMAP (SMAP 0 under --nosmap) and the SGDT witness: #GP vector 13 with UMIP, #UD without.
+;; Returns the witness status and the UMIP status (`skip-host` on a pre-UMIP host whose guest sees no UMIP).
+(def- check-witness ((work str) (kind str) (cpus i64) (hp (vec bool)) (extra (list str))) -> (list sym)
+  (!fs-ro !exec !io)
+  (let* ((r (vmm work kind cpus extra "witness\nwitness\nhalt\n"))
+         (oks (lines-with (at r 1) "witness ok "))
+         (line (if (null oks) "" (car oks)))
+         (nosmap (not (null (member "--nosmap" extra))))
+         (noumip (not (null (member "--noumip" extra))))
+         (uw (witness-umip-want hp noumip (field line "umip")))
+         (tag (cat kind " cpus=" (str cpus) (if (null extra) "" (cat " " (string-join extra " ")))))
+         (base-ok (and (fx= (at r 0) 0) (fx= (length oks) 2) (null (lines-with (at r 1) "witness fail"))
+                       (equal (field line "cpus") (str cpus)) (fx= (ifield line "dirty_traps") 3)
+                       (fx= (ifield line "flag_leaks") 0) (equal (field line "smep") (bit (at hp 0)))
+                       (equal (field line "smap") (bit (and (at hp 1) (not nosmap))))
+                       (not (equal (at uw 0) "-")) (equal (field line "vecs") (cat "6,14,13," (at uw 3)))))
+         (umip-ok (and base-ok (equal (field line "umip") (at uw 0)) (equal (field line "umip_gp") (at uw 1))
+                       (equal (field line "umip_vec") (at uw 2)))))
+    (list
+      (report base-ok (cat tag " live Ring-3 AC/DF witness (dirty_traps=3 flag_leaks=0, #UD/#PF/#GP) + SMEP/SMAP")
+              (if base-ok line (cat "rc=" (str (at r 0)) " out=" line " err=" (s/trim (at r 2)))))
+      (cond
+        ((and (not (at hp 2)) (not noumip) (equal (field line "umip") "0") umip-ok)
+         (skip-host (cat tag " live Ring-3 UMIP witness (sgdt -> #GP vector=13)")
+                    "host CPU lacks umip flag (guest umip=0 umip_gp=0 umip_vec=0)"))
+        (t (report umip-ok (cat tag " live Ring-3 UMIP witness (sgdt -> " (if noumip "#UD with CPUID UMIP masked"
+                                                                           "#GP vector=13") ")")
+                   (if umip-ok (cat "umip=" (field line "umip") " umip_gp=" (field line "umip_gp")
+                                    " umip_vec=" (field line "umip_vec"))
+                     (cat "out=" line " err=" (s/trim (at r 2))))))))))
 
 ;; 4-vCPU concurrent stress: back-to-back 16-domain rapid preemption (200 us) and 192 TLB shootdowns.
 (def- check-smp-stress ((work str) (kind str)) -> sym (!fs-ro !exec !io)
@@ -789,15 +1203,25 @@
         (report (fx= (at run 0) 0) (leaf-regress-name)
                 (if (fx= (at run 0) 0) "ok" (cat (at run 1) (at run 2))))))))
 
-;; Boot, scheduler, isolation, shootdown and SMP stress checks of one guest build.
-(def- guest-checks ((work str) (kind str)) -> (list sym) (!fs-ro !exec !io)
+;; Boot, scheduler, isolation, architectural witness, shootdown and SMP stress checks of one guest build.
+(def- guest-checks ((work str) (kind str) (hp (vec bool))) -> (list sym) (!fs-ro !exec !io)
   (let* ((b1 (check-boot work kind 1)) (b2 (check-boot work kind 2)) (b4 (check-boot work kind 4))
-         (pr (check-prot work kind))
-         (s1 (check-sched work kind 1)) (s2 (check-sched work kind 2)) (s4 (check-sched work kind 4))
+         (pr (check-prot work kind hp nil))
+         (w1 (check-witness work kind 1 hp nil)) (w4 (check-witness work kind 4 hp nil))
+         (s1 (check-sched work kind 1 nil)) (s2 (check-sched work kind 2 nil)) (s4 (check-sched work kind 4 nil))
          (t2 (check-shoot work kind 2)) (t4 (check-shoot work kind 4))
          (st (check-smp-stress work kind))
          (sr (check-smp-races work kind)))
-    (list b1 b2 b4 pr s1 s2 s4 t2 t4 st sr)))
+    (append (list b1 b2 b4 pr) w1 w4 (list s1 s2 s4 t2 t4 st sr))))
+
+;; Live CPUID-gate negative checks: with SMAP masked from the vCPU CPUID the guest boots without CR4.SMAP (its trap
+;; stubs clear AC with pushfq/popfq and run no clac), still clears AC/DF (exact dirty_traps) and keeps every other
+;; protection; with UMIP masked it keeps CR4.UMIP clear and SGDT reaches #UD (the pre-UMIP host path).
+(def- cpuid-mask-checks ((work str) (kind str) (hp (vec bool))) -> (list sym) (!fs-ro !exec !io)
+  (let* ((ns (list "--nosmap")) (nu (list "--noumip"))
+         (p1 (check-prot work kind hp ns)) (w1 (check-witness work kind 2 hp ns)) (s1 (check-sched work kind 2 ns))
+         (p2 (check-prot work kind hp nu)) (w2 (check-witness work kind 1 hp nu)))
+    (append (list p1) w1 (list s1 p2) w2)))
 
 ;; Verifies the dedicated fatal NMI vector exits without returning to the serial shell.
 (def- check-nmi ((work str)) -> sym (!fs-ro !exec !io)
@@ -809,18 +1233,16 @@
                  (fx>= (string-find why "guest halted on NMI" 0) 0))
             "SMP fatal NMI gate and IST" why)))
 
-;; Runs every check on an already built work directory; returns the statuses.
-(def- run-all ((work str) (build-out str)) -> (list sym) (!fs-ro !fs !exec !io)
-  (let* ((v (check-verify work))
-         (vu (check-vnet-unit work))
-         (host (host-checks work build-out))
+;; Live /dev/kvm checks on an already built work directory; returns the statuses.
+(def- kvm-checks ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let* ((hp (host-prot))
          (io (check-io-policy work))
          (rs (check-ready-split work))
-         (lr (check-leaf-regress work))
-         (ls (check-leaf-security work))
          (cl (check-com1-long-line work))
-         (ga (guest-checks work "aos"))
-         (gc (guest-checks work "c"))
+         (ga (guest-checks work "aos" hp))
+         (gc (guest-checks work "c" hp))
+         (ma (cpuid-mask-checks work "aos" hp))
+         (mc (cpuid-mask-checks work "c" hp))
          (an (check-net work "aos" "notify"))
          (ap (check-net work "aos" "poll"))
          (cn (check-net work "c" "notify"))
@@ -834,41 +1256,75 @@
          (repn (report (car rn) "wire stdout-interleaving & stability stress (notify 3x)" (cdr rn)))
          (tr (check-trap work))
          (nmi (check-nmi work)))
-    (append v (list vu) host (list io rs lr ls cl) ga gc
-            (list (car an) (car ap) (car cn) (car cp) same repp repn tr nmi))))
+    (append (list io rs cl) ga gc ma mc (list (car an) (car ap) (car cn) (car cp) same repp repn tr nmi))))
 
-;; Checks that need no /dev/kvm: the build's MIR gate and its negative cases, C-twin symbol parity, the ELF64
-;; loader (which rejects images before opening /dev/kvm) and argument parsing.
+;; Checks that need no /dev/kvm: direct MIR verification, the build's MIR gate with its tamper and fake-verifier
+;; cases, stale-output cleanup, C-twin symbol parity, the unit and leaf probes, the pre-KVM ELF64 loader, strict CLI
+;; parsing, EXIT_NO_KVM propagation and script snapshotting.
 (def- host-checks ((work str) (build-out str)) -> (list sym) (!fs-ro !fs !exec !io)
-  (let* ((mg (check-mir-gate work build-out))
+  (let* ((v (check-verify work))
+         (mg (check-mir-gate work build-out))
+         (sc (check-stale-cleanup work))
          (ts (check-twin-symbols work))
+         (vu (check-vnet-unit work))
+         (lr (check-leaf-regress work))
+         (ls (check-leaf-security work))
          (ve (check-vmm-elf work))
-         (va (check-vmm-args work)))
-    (list mg ts ve va)))
+         (va (check-vmm-args work))
+         (nk (check-no-kvm-77 work))
+         (si (check-script-inputs work)))
+    (append v (list mg sc ts vu lr ls) ve (list va) nk si)))
 
-;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
-  (let* ((args (cdr (sys-argv)))
-         (missing (cond ((null (sh/which "cc")) (list "cc")) ((null (sh/which "as")) (list "as"))
-                        ((null (sh/which "ld")) (list "ld")) (t nil))))
+;; Builds into work and runs every check, returning #(statuses kvm-statuses).
+(def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io)
+  (let* ((b (sh/exec-timeout 600 nil (list "build/alien-run" "--lib-dir" "lib"
+                                           "examples/alien_os/smp_net_x64/build_smp_net.aln" work) nil))
+         (built (report (fx= (at b 0) 0) "build guests, VMM and leaf MIR dumps"
+                        (if (fx= (at b 0) 0) work (cat (at b 1) (at b 2))))))
+    (if (eq built 'fail) (vec (list built) nil)
+      (let* ((host (host-checks work (at b 1)))
+             (kvm (if (kvm-available-p) (kvm-checks work)
+                    (list (if require-kvm
+                            (report nil "live /dev/kvm guest runs (--require-kvm)" "/dev/kvm unavailable")
+                            (skip "live /dev/kvm guest runs" "/dev/kvm unavailable"))))))
+        (vec (cons built (append host kvm)) kvm)))))
+
+;; Parses optional --require-kvm and optional WORKDIR, returning #(ok require-kvm custom-dir).
+(def- parse-cli-args ((args (list str)) (req-kvm bool) (custom (? str))) -> (vec any)
+  (cond
+    ((null args) (vec t req-kvm custom))
+    ((equal (car args) "--require-kvm") (if req-kvm (vec nil nil nil) (parse-cli-args (cdr args) t custom)))
+    ((or (s/starts-with (car args) "-") (equal (car args) "") (not (null custom))) (vec nil nil nil))
+    (t (parse-cli-args (cdr args) req-kvm (car args)))))
+
+;; Prints the summary; exit 0 only without failures and, under --require-kvm, without any non-host skip.
+(def- summarize ((st (list sym)) (req-kvm bool)) -> i64 !io
+  (let* ((np (tally st 'pass)) (nf (tally st 'fail)) (ns (tally st 'skip)) (nh (tally st 'skip-host)))
+    (if (and req-kvm (fx> ns 0))
+      (print-err (cat "FAIL: --require-kvm failed because " (str ns) " check(s) skipped")))
+    (print (cat "smp-net: " (str np) " passed, " (str nf) " failed, " (str (fx+ ns nh)) " skipped"))
+    (print (cat "SMP-NET-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str (fx+ ns nh))))
+    (if (and (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1)))
+
+;; Preflight, build into WORKDIR (or a private temporary directory, removed afterwards), run, summarize.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((parsed (parse-cli-args (cdr (sys-argv)) nil nil))
+         (req-kvm (at parsed 1))
+         (custom (at parsed 2))
+         (missing (cond ((null (sh/which "cc")) "cc") ((null (sh/which "as")) "as") ((null (sh/which "ld")) "ld")
+                        (t ""))))
     (cond
-      ((not (sh/exec-p "build/alien-compiler"))
-       (progn (report nil "AlienOS smp-net" "build/alien-compiler not found (build it with make)") 1))
-      ((not (null missing))
-       (progn (skip "AlienOS smp-net" (cat (car missing) " not found")) 0))
+      ((not (at parsed 0)) (print-err "usage: run_os_smp_net_test.aln [--require-kvm] [WORKDIR]") 2)
+      ((not (and (sh/exec-p "build/alien-compiler") (sh/exec-p "build/alien-ir-verify") (sh/exec-p "build/alien-run")))
+       (report nil "AlienOS smp-net" "build/alien-{compiler,ir-verify,run} not found (build them with make)") 1)
+      ((fx> (len missing) 0) (summarize (list (skip "AlienOS smp-net" (cat missing " not found"))) req-kvm))
       (t
-       (let* ((work (if (pairp args) (car args) (sh/mktemp-dir "alien-smp-net-")))
-              (b (sh/exec-timeout 600 nil (list "build/alien-run" "--lib-dir" "lib"
-                                                "examples/alien_os/smp_net_x64/build_smp_net.aln" work) nil))
-              (built (report (fx= (at b 0) 0) "build guests, VMM and leaf MIR dumps"
-                             (if (fx= (at b 0) 0) work (cat (at b 1) (at b 2)))))
-              (st (cond
-                    ((eq built 'fail) (list built))
-                    ((not (sh/exists-p "/dev/kvm"))
-                     (cons built (append (check-verify work) (host-checks work (at b 1))
-                                         (list (check-vnet-unit work) (check-leaf-security work)
-                                               (skip "KVM guest runs" "/dev/kvm not found")))))
-                    (t (cons built (run-all work (at b 1)))))))
-         (print (cat "smp-net: " (str (tally st 'pass)) " passed, " (str (tally st 'fail)) " failed, "
-                     (str (tally st 'skip)) " skipped"))
-         (if (fx= (tally st 'fail) 0) 0 1))))))
+       (let ((work (if custom custom (sh/mktemp-dir "alien-smp-net-"))))
+         (if (or (null work) (not (sh/mkdir-p work)))
+           (progn (print-err "FAIL: cannot create work directory") 1)
+           (let* ((abs-w (or (sh/realpath-existing work) work))
+                  (res (xa-try (lambda () (run-suite abs-w req-kvm))))
+                  (_ (if (null custom) (sh/rm-rf abs-w))))
+             (if (not (eq (at res 0) 'ok))
+               (progn (print-err (cat "FAIL: unhandled exception: " (str (at res 1)))) 1)
+               (summarize (at (at res 1) 0) req-kvm)))))))))

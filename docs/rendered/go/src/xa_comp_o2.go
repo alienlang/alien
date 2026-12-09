@@ -3434,6 +3434,7 @@ func xaO2CseBi2P(hn any, args any, rtenv any, mset any, ctxinfo any) any {
 					"bytes-scan-atom",
 					"bytes-u32-at",
 					"bytes-crc32c",
+					"bytes-find-html-special",
 				)
 			},
 		)
@@ -4614,18 +4615,18 @@ func xaTypPredRefineFact(tp any, tgt any) any {
 // denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 // exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 // their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-func xaGtypNarrowPredNum(bn any, cur0 any, truth any) any {
+func xaGtypNarrowPredNum(bn any, cur0 any, truth any, st0 any) any {
 	cur := xaGtypNarrowCanon(cur0, nil)
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
 	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
 	if ((!(alEqual(inner, "num"))) || (xaGtypNarrowPredBnP(bn) == nil)) {
-		return xaGtypNarrowPredType(bn, cur, truth)
+		return xaGtypNarrowPredType(bn, cur, truth, st0)
 	} else if (truth == nil) {
-		return xaGtypNarrowOrPred(bn, []any{"int", "f64"}, isopt, nil)
+		return xaGtypNarrowOrPred(bn, []any{"int", "f64"}, isopt, nil, st0)
 	} else if alEqual(bn, "numberp") {
 		return alCons(true, "int")
 	} else {
-		return xaGtypNarrowPredType(bn, cur, truth)
+		return xaGtypNarrowPredType(bn, cur, truth, st0)
 	}
 }
 
@@ -4644,14 +4645,17 @@ func xaGtypNarrowCanon(cur any, opt any) any {
 }
 
 // Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
-// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
-// the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+// reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+// an f64, so a nullable `(? T)` is dead exactly when `T` is.
 func xaGtypF64pKind(tp0 any, subst any) any {
 	tp := xaGtypDeref(tp0, subst)
 	isopt := (pairp(tp) && alEqual(alHead(tp), "?"))
 	in := func() any { if alTruthy(isopt) { return xaGtypDeref(nth(1, tp), subst) }; return tp }()
 	if (alTruthy(isopt) && pairp(in) && alEqual(alHead(in), "?")) {
 		return xaGtypF64pKind(in, subst)
+	} else if alTruthy(xaMtyNtMemberP(in, xaSbGetVal(" ?st0", subst))) {
+		return alSym("keep")
 	} else if ((in == nil) ||
 		alEqual(in, 0) ||
 		alTruthy(xaStrIn(in, "f64", "float", "any", "__err__", "num"))) {

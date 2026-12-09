@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 89 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -327,7 +327,7 @@ func xaVluTmapNamesLoop(ks any, tmap any, acc any) any {
 		return xaVluTmapNamesLoop(
 			alTail(ks),
 			tmap,
-			func() any { if alTruthy(xaVecnLenVarP(v)) { return xaAvlPut(xaGtypUvKey(nth(1, v)), nm, acc) }; return acc }(),
+			func() any { if alTruthy(xaVecnLenVarP(v)) { return xaAvlPut(xaGtypUvKey(nth(1, v)), xaGtypLrPlain(nm), acc) }; return acc }(),
 		)
 	}
 }
@@ -1274,7 +1274,7 @@ func xaVluApplyVn(hn any, ft0 any, argsOrig any, argVals any, env any, state any
 	if alTruthy(nth(3, ap)) {
 		return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
 	} else {
-		dyn1 := xaGtypChkApplyClaims(alTail(argVals), remOrig, nth(1, ft0), env, state, nth(2, ap))
+		dyn1 := xaGtypChkApplyClaims(hn, alTail(argVals), remOrig, nth(1, ft0), env, state, nth(2, ap))
 		npre := func() any { if pairp(alTail(argVals)) { return (xaListLen(alTail(argVals)) - 1) }; return 0 }()
 		av := xaVluApplyUnkTail(nth(0, ap), npre, alHead(dyn1), nil)
 		r := xaGtypCallFnType(hn, ft0, av, nth(1, ap), env, state, dyn1)
@@ -1845,14 +1845,51 @@ func xaVluEvalSlice(hn any, argc any, argsOrig any, argVals any, env any, state 
 	}
 }
 
-// Dispatches the six Wave-T21 length-aware vector builtins in the generic checker.
+// Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
+// operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
+// negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
+// `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
+// bare `vec`.
 func xaVluEvalBi(hn any, argc any, argsOrig any, argVals any, env any, state any, dyn any) any {
-	if (alEqual(hn, "vec-append") && alEqual(argc, 2)) {
-		return xaVluEvalAppend(argVals, state, dyn)
-	} else if (alEqual(hn, "vec-push") && alEqual(argc, 2)) {
-		return xaVluEvalPush(argsOrig, argVals, state, dyn)
+	tps := xaVluTpOperands(hn, argc, argVals, alHead(dyn))
+	_ng := xaVluTpNegChk(hn, tps, state, dyn)
+	res := func() any {
+		if (alEqual(hn, "vec-append") && alEqual(argc, 2)) {
+			return xaVluEvalAppend(argVals, state, dyn)
+		} else if (alEqual(hn, "vec-push") && alEqual(argc, 2)) {
+			return xaVluEvalPush(argsOrig, argVals, state, dyn)
+		} else {
+			return xaVluEvalSlice(hn, argc, argsOrig, argVals, env, state, dyn)
+		}
+	}()
+	if (pairp(tps) && alTruthy(alVecRef(state, 10)) && (!(alEqual(alHead(res), "__err__")))) {
+		return alCons(xaGtypTpDerived(alHead(tps), "#vx", "vec"), alTail(res))
 	} else {
-		return xaVluEvalSlice(hn, argc, argsOrig, argVals, env, state, dyn)
+		return res
+	}
+}
+
+// The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
+// vector of `vec-append`.
+func xaVluTpOperands(hn any, argc any, argVals any, subst any) any {
+	d0 := xaGtypDeref(nth(0, argVals), subst)
+	d1 := func() any { if (alEqual(hn, "vec-append") && alEqual(argc, 2)) { return xaGtypDeref(nth(1, argVals), subst) }; return nil }()
+	r1 := func() any { if alTruthy(xaGtypVecTpP(d1)) { return []any{d1} }; return nil }()
+	if alTruthy(xaGtypVecTpP(d0)) {
+		return alCons(d0, r1)
+	} else {
+		return r1
+	}
+}
+
+// Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
+// effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
+func xaVluTpNegChk(hn any, tps any, state any, dyn any) any {
+	if (tps == nil) {
+		return true
+	} else {
+		_r := xaGtypVecrefNegChk(hn, alHead(tps), nil, state, alCons(nil, dyn))
+		return xaVluTpNegChk(hn, alTail(tps), state, dyn)
 	}
 }
 

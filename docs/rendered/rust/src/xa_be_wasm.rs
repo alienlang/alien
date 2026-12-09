@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 259 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 263 fns, 0 structs | 2 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -23,47 +25,59 @@ pub fn xa_be_wasm_tc_base() -> Val {
     4096
 }
 
-/// Lowest address of the shadow root stack (1 MiB, grows down from xa-be-wasm-shadow-hi).
+/// Lowest address of the shadow root stack (1 MiB, 192 KiB under --wasm-compact; grows down from xa-be-wasm-shadow-hi).
 pub fn xa_be_wasm_shadow_lo() -> Val {
     135168
 }
 
-/// One-past-highest shadow stack address (initial $ssp).
-pub fn xa_be_wasm_shadow_hi() -> Val {
-    1183744
+/// One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
+pub fn xa_be_wasm_shadow_hi(mc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
+        331776
+    } else {
+        1183744
+    }
 }
 
-/// Output capture buffer used by wasm32-unknown-unknown writes (1 MiB).
-pub fn xa_be_wasm_outbuf() -> Val {
-    1183744
+/// Output capture buffer used by wasm32-unknown-unknown writes, right above the shadow stack.
+pub fn xa_be_wasm_outbuf(mc: Val) -> Val {
+    xa_be_wasm_shadow_hi(mc)
 }
 
-/// Output capture buffer capacity in bytes.
-pub fn xa_be_wasm_outbuf_cap() -> Val {
-    1048576
+/// Output capture buffer capacity in bytes (1 MiB, 4 KiB under --wasm-compact).
+pub fn xa_be_wasm_outbuf_cap(mc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
+        4096
+    } else {
+        1048576
+    }
 }
 
-/// NUL-terminated last-error buffer returned by `alien_last_error` (4 KiB).
-pub fn xa_be_wasm_lasterr() -> Val {
-    2232320
+/// NUL-terminated last-error buffer returned by `alien_last_error` (4 KiB, right after the output buffer).
+pub fn xa_be_wasm_lasterr(mc: Val) -> Val {
+    (xa_be_wasm_outbuf(mc) + xa_be_wasm_outbuf_cap(mc))
 }
 
 /// Scratch cells for capture length, exit code, WASI ciovec, errno scratch and the clock result.
-pub fn xa_be_wasm_scratch() -> Val {
-    2236416
+pub fn xa_be_wasm_scratch(mc: Val) -> Val {
+    (xa_be_wasm_lasterr(mc) + 4096)
 }
 
 /// Base address of the static data image (runtime + user data).
-pub fn xa_be_wasm_data_base() -> Val {
-    2240512
+pub fn xa_be_wasm_data_base(mc: Val) -> Val {
+    (xa_be_wasm_scratch(mc) + 4096)
 }
 
-/// Initial extent of the non-moving host FFI exchange arena, placed right after static data.
-pub fn xa_be_wasm_ffi_size() -> Val {
-    4194304
+/// Initial extent of the non-moving host FFI exchange arena after static data (4 MiB, 64 KiB under --wasm-compact).
+pub fn xa_be_wasm_ffi_size(mc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
+        65536
+    } else {
+        4194304
+    }
 }
 
-/// Maximum linear memory pages (256 MiB ceiling).
+/// Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 pub fn xa_be_wasm_max_pages() -> Val {
     4096
 }
@@ -183,6 +197,11 @@ pub fn xa_be_wasm_tc_cstr_top() -> Val {
     al_wrap((xa_be_wasm_tc_base() + 70080))
 }
 
+/// Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks).
+pub fn xa_be_wasm_tc_arena_save() -> Val {
+    al_wrap((xa_be_wasm_tc_base() + 70088))
+}
+
 /// Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
 /// top, $act} at offsets 0..40.
 pub fn xa_be_wasm_host_rec_size() -> Val {
@@ -295,7 +314,7 @@ fn xa_be_wasm_asm_step(form: Val) -> Val {
     } else if (pairp(form) && symbolp(head(form))) {
         let h = string_downcase(head(form).to_string());
         let a = tail(form);
-        xa_be_wasm_str_case(h, "lget"(vec![cons(sym("xa-obj-wasm-local-get"), a)]), "lset"(vec![cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"(vec![cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"(vec![cons(sym("xa-obj-wasm-global-get"), a)]), "gset"(vec![cons(sym("xa-obj-wasm-global-set"), a)]), "i32"(vec![cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"(vec![cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"(vec![cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"(vec![cons(sym("xa-obj-wasm-op"), a)]), "mem"(vec![cons(sym("xa-obj-wasm-mem"), a)]), "call"(vec![cons(sym("xa-obj-wasm-call"), a)]), "call-fn"(vec![vec![sym("xa-obj-wasm-call"), vec![sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"(vec![cons(sym("xa-obj-wasm-return-call"), a)]), "icall"(vec![cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"(vec![cons(sym("xa-obj-wasm-return-call-indirect"), a)]), "if"(vec![cons(sym("xa-obj-wasm-if"), a)]), "else"(vec![vec![sym("xa-obj-wasm-else")]]), "end"(vec![vec![sym("xa-obj-wasm-end")]]), "br"(vec![cons(sym("xa-obj-wasm-br"), a)]), "drop"(vec![vec![sym("xa-obj-wasm-drop")]]), "ret"(vec![vec![sym("xa-obj-wasm-return")]]), "unreach"(vec![vec![sym("xa-obj-wasm-unreachable")]]), "select"(vec![vec![sym("xa-obj-wasm-select")]]), "try"(vec![cons(sym("xa-obj-wasm-try"), a)]), "catch"(vec![cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"(vec![vec![sym("xa-obj-wasm-catch-all")]]), "rethrow"(vec![cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"(vec![cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"(vec![vec![sym("xa-obj-wasm-memory-copy")]]), "mfill"(vec![vec![sym("xa-obj-wasm-memory-fill")]]), "msize"(vec![vec![sym("xa-obj-wasm-memory-size")]]), "mgrow"(vec![vec![sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
+        xa_be_wasm_str_case(h, "lget"(vec![cons(sym("xa-obj-wasm-local-get"), a)]), "lset"(vec![cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"(vec![cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"(vec![cons(sym("xa-obj-wasm-global-get"), a)]), "gset"(vec![cons(sym("xa-obj-wasm-global-set"), a)]), "i32"(vec![cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"(vec![cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"(vec![cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"(vec![cons(sym("xa-obj-wasm-op"), a)]), "mem"(vec![cons(sym("xa-obj-wasm-mem"), a)]), "call"(vec![cons(sym("xa-obj-wasm-call"), a)]), "call-fn"(vec![vec![sym("xa-obj-wasm-call"), vec![sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"(vec![cons(sym("xa-be-wasm-rcall"), a)]), "icall"(vec![cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"(vec![cons(sym("xa-be-wasm-ricall"), a)]), "if"(vec![cons(sym("xa-obj-wasm-if"), a)]), "else"(vec![vec![sym("xa-obj-wasm-else")]]), "end"(vec![vec![sym("xa-obj-wasm-end")]]), "br"(vec![cons(sym("xa-obj-wasm-br"), a)]), "drop"(vec![vec![sym("xa-obj-wasm-drop")]]), "ret"(vec![vec![sym("xa-obj-wasm-return")]]), "unreach"(vec![vec![sym("xa-obj-wasm-unreachable")]]), "select"(vec![vec![sym("xa-obj-wasm-select")]]), "try"(vec![cons(sym("xa-obj-wasm-try"), a)]), "catch"(vec![cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"(vec![vec![sym("xa-obj-wasm-catch-all")]]), "rethrow"(vec![cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"(vec![cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"(vec![vec![sym("xa-obj-wasm-memory-copy")]]), "mfill"(vec![vec![sym("xa-obj-wasm-memory-fill")]]), "msize"(vec![vec![sym("xa-obj-wasm-memory-size")]]), "mgrow"(vec![vec![sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
             vec![
                 vec![sym("xa-obj-wasm-if"), 64],
                 vec![sym("xa-obj-wasm-call"), vec![sym("xa-be-wasm-fidx"), head(a), head(tail(a))]],
@@ -460,11 +479,60 @@ pub fn xa_be_wasm_rt_sys_routines() -> Val {
                 vec![
                     vec![sym("sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("len"), 4095], -4096]],
                     vec![sym("prev"), sym("i64"), vec![sym("sym-addr"), "rt_wasm_mm_free"]],
-                    vec![sym("cur"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0]]
+                    vec![sym("cur"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0]],
+                    vec![sym("bc"), sym("i64"), vec![sym("sym-addr"), "rt_wasm_mm_brk"]],
+                    vec![sym("top"), sym("i64"), vec![sym("shl"), vec![sym("call"), "rt_wasm_memory_size"], 16]],
+                    vec![sym("zl"), sym("i64"), sym("sz")]
                 ],
                 vec![
                     sym("while"),
-                    vec![sym("!="), sym("cur"), 0],
+                    vec![
+                        sym("and"),
+                        vec![sym("!="), sym("cur"), 0],
+                        vec![sym("u<"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 8], sym("sz")]
+                    ],
+                    vec![sym("set!"), sym("prev"), sym("cur")],
+                    vec![sym("set!"), sym("cur"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("cur"), 0],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("brk"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("bc")], 0]],
+                            vec![sym("need"), sym("i64"), vec![sym("+"), sym("brk"), sym("sz")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("u>"), sym("need"), sym("top")],
+                                vec![
+                                    sym("<"),
+                                    vec![
+                                        sym("call"),
+                                        "rt_wasm_memory_grow",
+                                        vec![sym("shr"), vec![sym("-"), vec![sym("+"), sym("need"), 65535], sym("top")], 16]
+                                    ],
+                                    0
+                                ]
+                            ],
+                            vec![sym("ret"), -12]
+                        ],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("bc")], 0, sym("need")],
+                        vec![
+                            sym("set!"),
+                            sym("zl"),
+                            vec![
+                                sym("select"),
+                                vec![sym("u<"), sym("need"), sym("top")],
+                                sym("sz"),
+                                vec![sym("-"), sym("top"), sym("brk")]
+                            ]
+                        ],
+                        vec![sym("set!"), sym("cur"), sym("brk")]
+                    ],
                     vec![
                         sym("let"),
                         vec![
@@ -473,74 +541,26 @@ pub fn xa_be_wasm_rt_sys_routines() -> Val {
                         ],
                         vec![
                             sym("if"),
-                            vec![sym("u>="), sym("csz"), sym("sz")],
+                            vec![sym("u>"), sym("csz"), sym("sz")],
                             vec![
-                                sym("progn"),
+                                sym("let"),
+                                vec![vec![sym("rem"), sym("i64"), vec![sym("+"), sym("cur"), sym("sz")]]],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("rem")], 0, sym("nxt")],
                                 vec![
-                                    sym("if"),
-                                    vec![sym("u>"), sym("csz"), sym("sz")],
-                                    vec![
-                                        sym("let"),
-                                        vec![vec![sym("rem"), sym("i64"), vec![sym("+"), sym("cur"), sym("sz")]]],
-                                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("rem")], 0, sym("nxt")],
-                                        vec![
-                                            sym("store"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), sym("rem")],
-                                            8,
-                                            vec![sym("-"), sym("csz"), sym("sz")]
-                                        ],
-                                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0, sym("rem")]
-                                    ],
-                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0, sym("nxt")]
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), sym("rem")],
+                                    8,
+                                    vec![sym("-"), sym("csz"), sym("sz")]
                                 ],
-                                vec![sym("memset"), vec![sym("i64->ptr"), sym("cur")], 0, sym("sz")],
-                                vec![sym("ret"), sym("cur")]
+                                vec![sym("set!"), sym("nxt"), sym("rem")]
                             ]
                         ],
-                        vec![sym("set!"), sym("prev"), sym("cur")],
-                        vec![sym("set!"), sym("cur"), sym("nxt")]
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0, sym("nxt")]
                     ]
                 ],
-                vec![
-                    sym("let*"),
-                    vec![
-                        vec![
-                            sym("brk"),
-                            sym("i64"),
-                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_wasm_mm_brk"]], 0]
-                        ],
-                        vec![sym("top"), sym("i64"), vec![sym("shl"), vec![sym("call"), "rt_wasm_memory_size"], 16]],
-                        vec![sym("need"), sym("i64"), vec![sym("+"), sym("brk"), sym("sz")]]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("u>"), sym("need"), sym("top")],
-                        vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("pages"),
-                                    sym("i64"),
-                                    vec![sym("shr"), vec![sym("-"), vec![sym("+"), sym("need"), 65535], sym("top")], 16]
-                                ]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![sym("<"), vec![sym("call"), "rt_wasm_memory_grow", sym("pages")], 0],
-                                vec![sym("ret"), -12]
-                            ]
-                        ]
-                    ],
-                    vec![
-                        sym("store"),
-                        sym("i64"),
-                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_wasm_mm_brk"]],
-                        0,
-                        sym("need")
-                    ],
-                    vec![sym("ret"), sym("brk")]
-                ]
+                vec![sym("memset"), vec![sym("i64->ptr"), sym("cur")], 0, sym("zl")],
+                vec![sym("ret"), sym("cur")]
             ]
         ],
         vec![
@@ -551,30 +571,133 @@ pub fn xa_be_wasm_rt_sys_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("if"),
-                vec![
-                    sym("or"),
-                    vec![sym("<="), sym("len"), 0],
-                    vec![sym("!="), vec![sym("and"), sym("addr"), 4095], 0]
-                ],
-                vec![sym("ret"), -22]
-            ],
-            vec![
                 sym("let"),
                 vec![
-                    vec![sym("sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("len"), 4095], -4096]],
-                    vec![sym("head"), sym("i64"), vec![sym("sym-addr"), "rt_wasm_mm_free"]]
+                    vec![sym("bc"), sym("i64"), vec![sym("sym-addr"), "rt_wasm_mm_brk"]],
+                    vec![
+                        sym("end"),
+                        sym("i64"),
+                        vec![sym("+"), sym("addr"), vec![sym("and"), vec![sym("+"), sym("len"), 4095], -4096]]
+                    ]
                 ],
                 vec![
-                    sym("store"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), sym("addr")],
-                    0,
-                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("head")], 0]
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("<="), sym("len"), 0],
+                        vec![sym("!="), vec![sym("and"), sym("addr"), 4095], 0],
+                        vec![sym("<"), sym("addr"), vec![sym("sym-addr"), "rt_wasm_mmap_base"]],
+                        vec![sym("u>"), sym("end"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("bc")], 0]]
+                    ],
+                    vec![sym("ret"), -22]
                 ],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("addr")], 8, sym("sz")],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("head")], 0, sym("addr")],
-                vec![sym("ret"), 0]
+                vec![
+                    sym("tailcall"),
+                    "rt_wasm_fl_put",
+                    vec![sym("sym-addr"), "rt_wasm_mm_free"],
+                    sym("addr"),
+                    sym("end"),
+                    sym("bc")
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_wasm_fl_put",
+            vec![
+                vec![sym("head"), sym("i64")],
+                vec![sym("h"), sym("i64")],
+                vec![sym("end"), sym("i64")],
+                vec![sym("bc"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("pp"), sym("i64"), sym("head")],
+                    vec![sym("p"), sym("i64"), sym("head")],
+                    vec![sym("c"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("head")], 0]],
+                    vec![sym("a"), sym("i64"), sym("h")]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("u<"), vec![sym("-"), sym("c"), 1], vec![sym("-"), sym("h"), 1]],
+                    vec![sym("set!"), sym("pp"), sym("p")],
+                    vec![sym("set!"), sym("p"), sym("c")],
+                    vec![sym("set!"), sym("c"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("c")], 0]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("pe"),
+                            sym("i64"),
+                            vec![
+                                sym("select"),
+                                vec![sym("=="), sym("p"), sym("head")],
+                                0,
+                                vec![sym("+"), sym("p"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 8]]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("u>"), sym("pe"), sym("h")],
+                            vec![sym("u<"), vec![sym("-"), sym("c"), 1], vec![sym("-"), sym("end"), 1]]
+                        ],
+                        vec![sym("ret"), 0]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("c"), sym("end")],
+                        vec![
+                            sym("progn"),
+                            vec![
+                                sym("set!"),
+                                sym("end"),
+                                vec![sym("+"), sym("c"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("c")], 8]]
+                            ],
+                            vec![sym("set!"), sym("c"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("c")], 0]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("pe"), sym("h")],
+                        vec![
+                            sym("progn"),
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("h")], 8, 0],
+                            vec![sym("set!"), sym("a"), sym("p")],
+                            vec![sym("set!"), sym("p"), sym("pp")]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("bc"), 0],
+                            vec![sym("=="), sym("end"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("bc")], 0]]
+                        ],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("bc")], 0, sym("a")],
+                        vec![
+                            sym("progn"),
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("a")], 0, sym("c")],
+                            vec![
+                                sym("store"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), sym("a")],
+                                8,
+                                vec![sym("-"), sym("end"), sym("a")]
+                            ],
+                            vec![sym("set!"), sym("c"), sym("a")]
+                        ]
+                    ],
+                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0, sym("c")],
+                    vec![sym("ret"), 0]
+                ]
             ]
         ],
         vec![
@@ -1795,7 +1918,7 @@ pub fn xa_be_wasm_ssync_skip(blks: Val, infos: Val, n: Val, across: Val, bparams
     }
 }
 
-/// Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+/// Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 pub fn xa_be_wasm_rt_helper_routines() -> Val {
     vec![
         vec![
@@ -1893,65 +2016,6 @@ pub fn xa_be_wasm_rt_helper_routines() -> Val {
                     vec![sym("set!"), sym("h"), vec![sym("-"), sym("h"), sym("a")]]
                 ],
                 vec![sym("ret"), sym("h")]
-            ]
-        ],
-        vec![
-            sym("routine"),
-            "rt_wasm_fma",
-            vec![vec![sym("a"), sym("f64")], vec![sym("b"), sym("f64")], vec![sym("c"), sym("f64")]],
-            sym("->"),
-            vec![sym("f64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("p"), sym("f64"), vec![sym("fmul"), sym("a"), sym("b")]],
-                    vec![sym("sa"), sym("f64"), vec![sym("fmul"), sym("a"), vec![sym("f"), 134217729.0]]],
-                    vec![sym("ah"), sym("f64"), vec![sym("fsub"), sym("sa"), vec![sym("fsub"), sym("sa"), sym("a")]]],
-                    vec![sym("al"), sym("f64"), vec![sym("fsub"), sym("a"), sym("ah")]],
-                    vec![sym("sb"), sym("f64"), vec![sym("fmul"), sym("b"), vec![sym("f"), 134217729.0]]],
-                    vec![sym("bh"), sym("f64"), vec![sym("fsub"), sym("sb"), vec![sym("fsub"), sym("sb"), sym("b")]]],
-                    vec![sym("bl"), sym("f64"), vec![sym("fsub"), sym("b"), sym("bh")]],
-                    vec![
-                        sym("e"),
-                        sym("f64"),
-                        vec![
-                            sym("fadd"),
-                            vec![
-                                sym("fadd"),
-                                vec![
-                                    sym("fadd"),
-                                    vec![sym("fsub"), vec![sym("fmul"), sym("ah"), sym("bh")], sym("p")],
-                                    vec![sym("fmul"), sym("ah"), sym("bl")]
-                                ],
-                                vec![sym("fmul"), sym("al"), sym("bh")]
-                            ],
-                            vec![sym("fmul"), sym("al"), sym("bl")]
-                        ]
-                    ],
-                    vec![sym("s"), sym("f64"), vec![sym("fadd"), sym("p"), sym("c")]],
-                    vec![sym("bb"), sym("f64"), vec![sym("fsub"), sym("s"), sym("p")]],
-                    vec![
-                        sym("err"),
-                        sym("f64"),
-                        vec![
-                            sym("fadd"),
-                            vec![sym("fsub"), sym("p"), vec![sym("fsub"), sym("s"), sym("bb")]],
-                            vec![sym("fsub"), sym("c"), sym("bb")]
-                        ]
-                    ],
-                    vec![sym("r"), sym("f64"), vec![sym("fadd"), sym("s"), vec![sym("fadd"), sym("e"), sym("err")]]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("f=="), vec![sym("fsub"), sym("r"), sym("r")], vec![sym("f"), 0.0]],
-                    vec![
-                        sym("if"),
-                        vec![sym("f=="), vec![sym("fsub"), sym("e"), sym("e")], vec![sym("f"), 0.0]],
-                        vec![sym("ret"), sym("r")]
-                    ]
-                ],
-                vec![sym("ret"), vec![sym("fadd"), vec![sym("fmul"), sym("a"), sym("b")], sym("c")]]
             ]
         ],
         vec![
@@ -2169,7 +2233,8 @@ pub fn xa_be_wasm_stub_specs() -> Val {
                 vec![126, 126, 126, 126, 126, 126],
                 None
             ],
-            vec!["rt_wasm_host_return", None, None, None, None]
+            vec!["rt_wasm_host_return", None, None, None, None],
+            vec!["rt_wasm_sync_memlim", None, None, None, None]
         ]
     )
 }
@@ -2185,8 +2250,8 @@ pub fn xa_be_wasm_buf_append(buf: Val, cap: Val, len_addr: Val, lsrc: Val, ln: V
 }
 
 /// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
-pub fn xa_be_wasm_lasterr_append(lsrc: Val, ln: Val, lt: Val, acc: Val) -> Val {
-    xa_be_wasm_buf_append(xa_be_wasm_lasterr(), 4095, (xa_be_wasm_scratch() + 24), lsrc, ln, lt, true, acc)
+pub fn xa_be_wasm_lasterr_append(lsrc: Val, ln: Val, lt: Val, mc: Val, acc: Val) -> Val {
+    xa_be_wasm_buf_append(xa_be_wasm_lasterr(mc), 4095, (xa_be_wasm_scratch(mc) + 24), lsrc, ln, lt, true, acc)
 }
 
 /// Load the table index only after checking the untagged closure address.
@@ -2231,11 +2296,11 @@ pub fn xa_be_wasm_sync_lims(nbs: Val, acc: Val) -> Val {
 /// Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev).
 pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
     let wasi = mc.get("wasi");
-    let scr = xa_be_wasm_scratch();
+    let scr = xa_be_wasm_scratch(mc);
     xa_be_wasm_str_case(nm, "rt_gc_entry"(vec![None, xa_obj_wasm_call(xa_be_wasm_fidx("rt_gc_run", mc), None)]), "rt_call_clo"(
         vec![
             vec![126],
-            xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put(HashMap::new(), "ta", 3), mc), ricall(xa_be_wasm_clo_type()))
+            xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put(HashMap::new(), "ta", 3), mc), ricall(xa_be_wasm_clo_type(), mc))
         ]
     ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))(vec![None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"(vec![None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"(vec![None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"(vec![vec![126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
         vec![
@@ -2244,13 +2309,13 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
         ]
     ), "rt_wasm_host_write"(
         {
-            let pre = xa_be_wasm_asm(None, lget(0), i64(2), op(81), if_(64), xa_be_wasm_lasterr_append(1, 2, 3), end());
+            let pre = xa_be_wasm_asm(None, lget(0), i64(2), op(81), if_(64), xa_be_wasm_lasterr_append(1, 2, 3, mc), end());
             if al_truthy(&(wasi)) {
                 xa_be_wasm_wasi_fd_io(scr, "wasi_fd_write", mc, pre)
             } else {
                 vec![
                     vec![127],
-                    xa_be_wasm_asm(pre, lget(0), i64(1), op(81), lget(0), i64(2), op(81), op(114), op(69), if_(64), i64(-9), ret(), end(), xa_be_wasm_buf_append(xa_be_wasm_outbuf(), xa_be_wasm_outbuf_cap(), scr, 1, 2, 3, None), lget(2))
+                    xa_be_wasm_asm(pre, lget(0), i64(1), op(81), lget(0), i64(2), op(81), op(114), op(69), if_(64), i64(-9), ret(), end(), xa_be_wasm_buf_append(xa_be_wasm_outbuf(mc), xa_be_wasm_outbuf_cap(mc), scr, 1, 2, 3, None), lget(2))
                 ]
             }
         }
@@ -2264,10 +2329,7 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
         if (al_truthy(&(wasi)) && (!al_truthy(&(mc.get("lib-p"))))) {
             vec![None, xa_be_wasm_asm(None, lget(0), op(167), call_fn("wasi_proc_exit", mc), unreach())]
         } else {
-            vec![
-                None,
-                xa_be_wasm_asm(None, i32((scr + 8)), lget(0), mem(55, 3, 0), throw(xa_be_wasm_exit_tag()))
-            ]
+            vec![None, xa_be_wasm_asm(None, i32((scr + 8)), lget(0), mem(55, 3, 0), xa_be_wasm_exit_throw(mc))]
         }
     ), "rt_wasm_clock_ns"(
         if al_truthy(&(wasi)) {
@@ -2290,7 +2352,12 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
                 xa_obj_wasm_i64_const(-5, None)
             }
         ]
-    ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), else_(xa_be_wasm_compact_stub_body(nm, mc)))
+    ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), "rt_wasm_sync_memlim"(
+        vec![
+            vec![126],
+            xa_be_wasm_asm(None, msize(), op(173), i64(16), op(134), i64(4096), op(125), ltee(0), gget(xa_be_wasm_g_memlim()), op(82), if_(64), lget(0), gset(xa_be_wasm_g_memlim()), xa_be_wasm_sync_lims(vec![1, 2, 4, 8, 16]), end())
+        ]
+    ), else_(xa_be_wasm_compact_stub_body(nm, mc)))
 }
 
 /// Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).
@@ -2342,7 +2409,7 @@ pub fn xa_be_wasm_compact_stub_body(nm: Val, mc: Val) -> Val {
     xa_be_wasm_str_case(nm, "__wasm_ld64"(xa_be_wasm_ld64_k_body(0, mc)), "__wasm_ld64_o"(
         vec![
             None,
-            xa_be_wasm_asm(None, lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", mc)))
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", mc), mc))
         ]
     ), "__wasm_ld64_m5"(xa_be_wasm_ld64_k_body(-5, mc)), "__wasm_ld64_3"(xa_be_wasm_ld64_k_body(3, mc)), "__wasm_ld64_6"(xa_be_wasm_ld64_k_body(6, mc)), "__wasm_ld64_7"(xa_be_wasm_ld64_k_body(7, mc)), "__wasm_ld64_8"(xa_be_wasm_ld64_k_body(8, mc)), "__wasm_ld64_11"(xa_be_wasm_ld64_k_body(11, mc)), "__wasm_ld64_14"(xa_be_wasm_ld64_k_body(14, mc)), "__wasm_ld64_15"(xa_be_wasm_ld64_k_body(15, mc)), "__wasm_ld64_16"(xa_be_wasm_ld64_k_body(16, mc)), "__wasm_ld64_19"(xa_be_wasm_ld64_k_body(19, mc)), "__wasm_ld64_24"(xa_be_wasm_ld64_k_body(24, mc)), "__wasm_ld64_27"(xa_be_wasm_ld64_k_body(27, mc)), "__wasm_ld8"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), mem(48, 0, 0))]), "__wasm_ld8_o"(
         vec![
@@ -2357,7 +2424,7 @@ pub fn xa_be_wasm_compact_stub_body(nm: Val, mc: Val) -> Val {
     ), "__wasm_st64"(xa_be_wasm_st64_k_body(0, mc)), "__wasm_st64_o"(
         vec![
             None,
-            xa_be_wasm_asm(None, lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", mc)))
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", mc), mc))
         ]
     ), "__wasm_st64_8"(xa_be_wasm_st64_k_body(8, mc)), "__wasm_st64_16"(xa_be_wasm_st64_k_body(16, mc)), "__wasm_st64_24"(xa_be_wasm_st64_k_body(24, mc)), "__wasm_st64_32"(xa_be_wasm_st64_k_body(32, mc)), "__wasm_chk1"(xa_be_wasm_chk_body(1, mc)), "__wasm_chk2"(xa_be_wasm_chk_body(2, mc)), "__wasm_chk4"(xa_be_wasm_chk_body(4, mc)), "__wasm_chk8"(xa_be_wasm_chk_body(8, mc)), "__wasm_chk16"(xa_be_wasm_chk_body(16, mc)), "__wasm_chk16_off"(
         vec![
@@ -2402,10 +2469,15 @@ pub fn xa_be_wasm_fatal_stub_body(lbl: Val, n: Val, mc: Val) -> Val {
     xa_obj_wasm_unreachable(__th_8)
 }
 
-/// Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
-/// when it differs from TC[65496].
+/// Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
 pub fn xa_be_wasm_unwind_arena_to(tgt: Val, mc: Val, acc: Val) -> Val {
-    let __th_1 = acc;
+    let uw = xa_be_wasm_fn_info("rt_w2p_wasm_arena_unwind", mc);
+    let a0 = if uw.is_none() {
+        acc
+    } else {
+        xa_be_wasm_asm(acc, i32(xa_be_wasm_tc_arena_save()), mem(41, 3, 0), i64(0), op(82), if_(64), gget(xa_be_wasm_g_ssp()), call(nth(0, uw)), end())
+    };
+    let __th_1 = a0;
     let __th_2 = xa_obj_wasm_i32_const(xa_be_wasm_tc_arena_depth(), __th_1);
     let __th_3 = xa_obj_wasm_mem(41, 3, 0, __th_2);
     let __th_4 = xa_be_wasm_acc_append(tgt, __th_3);
@@ -2456,7 +2528,7 @@ pub fn xa_be_wasm_restore_imp_rec(mc: Val, acc: Val) -> Val {
 /// (the import result stays on the caller's operand stack). $fp is back on the caller's live frame before the unwind
 /// routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
 pub fn xa_be_wasm_host_return_body(mc: Val) -> Val {
-    xa_be_wasm_asm(None, xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
+    xa_be_wasm_asm(None, call_fn("rt_wasm_sync_memlim", mc), xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
 }
 
 /// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
@@ -2464,7 +2536,7 @@ pub fn xa_be_wasm_host_return_body(mc: Val) -> Val {
 /// import record, whose caller may still be live. Clears the flag.
 pub fn xa_be_wasm_reset_state_body(mc: Val) -> Val {
     let zero = xa_obj_wasm_i64_const(0, None);
-    xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi()), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), i32(0), gset(xa_be_wasm_g_act()))
+    xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), i32(0), gset(xa_be_wasm_g_act()))
 }
 
 /// Root a variadic tail handoff before calling code that can allocate or enter another closure.
@@ -2486,7 +2558,7 @@ pub fn xa_be_wasm_thunk_body(nm: Val, mc: Val) -> Val {
         let a0 = xa_be_wasm_asm(None, lget(2), i32(n), op(71), if_(64), lget(0), lget(2), op(173), call_fn("rt_err_arity_clo", mc), unreach(), end(), lget(0), gset(xa_be_wasm_g_clo()));
         let a1 = xa_be_wasm_thunk_args(ptys, 0, a0);
         if ((!(al_truthy(&(nth(4, info))))) && (!rvt.is_none()) && (rvt == 126)) {
-            xa_obj_wasm_return_call(nth(0, info), a1)
+            xa_be_wasm_rcall(nth(0, info), mc, a1)
         } else {
             xa_be_wasm_thunk_ret(rvt, xa_be_wasm_call_legacy(info, xa_obj_wasm_call(nth(0, info), a1)))
         }
@@ -2518,8 +2590,9 @@ pub fn xa_be_wasm_thunk_ret(rvt: Val, acc: Val) -> Val {
     }
 }
 
-/// The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-/// instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+/// The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+/// instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+/// Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 /// Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 pub fn xa_be_wasm_rt_ffi_routines() -> Val {
     vec![
@@ -2726,11 +2799,7 @@ pub fn xa_be_wasm_rt_ffi_routines() -> Val {
                             sym("extent"),
                             sym("i64"),
                             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_wasm_ffi_extent"]], 0]
-                        ],
-                        vec![sym("head"), sym("i64"), vec![sym("sym-addr"), "rt_wasm_ffi_free_head"]],
-                        vec![sym("prev"), sym("i64"), sym("head")],
-                        vec![sym("cur"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("head")], 0]],
-                        vec![sym("left-sz"), sym("i64"), 0]
+                        ]
                     ],
                     vec![
                         sym("while"),
@@ -2761,73 +2830,23 @@ pub fn xa_be_wasm_rt_ffi_routines() -> Val {
                         vec![sym("ret")]
                     ],
                     vec![
-                        sym("while"),
-                        vec![sym("and"), vec![sym("!="), sym("cur"), 0], vec![sym("u<"), sym("cur"), sym("h")]],
-                        vec![sym("set!"), sym("prev"), sym("cur")],
-                        vec![sym("set!"), sym("cur"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("and"), vec![sym("!="), sym("cur"), 0], vec![sym("u>"), sym("end"), sym("cur")]],
-                        vec![sym("ret")]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("!="), sym("prev"), sym("head")],
+                        sym("let"),
                         vec![
-                            sym("progn"),
                             vec![
-                                sym("set!"),
-                                sym("left-sz"),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 8]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![sym("u>"), vec![sym("+"), sym("prev"), sym("left-sz")], sym("h")],
-                                vec![sym("ret")]
-                            ]
-                        ]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("=="), sym("end"), sym("cur")],
-                        vec![
-                            sym("progn"),
-                            vec![
-                                sym("set!"),
-                                sym("sz"),
-                                vec![sym("+"), sym("sz"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 8]]
-                            ],
-                            vec![sym("set!"), sym("cur"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]]
-                        ]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![
-                            sym("and"),
-                            vec![sym("!="), sym("prev"), sym("head")],
-                            vec![sym("=="), vec![sym("+"), sym("prev"), sym("left-sz")], sym("h")]
-                        ],
-                        vec![
-                            sym("progn"),
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("h")], 8, 0],
-                            vec![
-                                sym("store"),
+                                sym("r"),
                                 sym("i64"),
-                                vec![sym("i64->ptr"), sym("prev")],
-                                8,
-                                vec![sym("+"), sym("left-sz"), sym("sz")]
-                            ],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0, sym("cur")]
+                                vec![
+                                    sym("call"),
+                                    "rt_wasm_fl_put",
+                                    vec![sym("sym-addr"), "rt_wasm_ffi_free_head"],
+                                    sym("h"),
+                                    sym("end"),
+                                    0
+                                ]
+                            ]
                         ],
-                        vec![
-                            sym("progn"),
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("h")], 8, sym("sz")],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("h")], 0, sym("cur")],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0, sym("h")]
-                        ]
-                    ],
-                    vec![sym("ret")]
+                        vec![sym("ret")]
+                    ]
                 ]
             ]
         ]
@@ -3109,14 +3128,33 @@ pub fn xa_be_wasm_gen_init_program(top_fn: Val, mc0: Val) -> Val {
 /// recorded in mc, program init).
 pub fn xa_be_wasm_gen_rt_init(mc: Val) -> Val {
     let tc = xa_be_wasm_tc_base();
-    let a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), throw(xa_be_wasm_exit_tag()), end(), i32(1), gset(xa_be_wasm_g_inited()), try_(64), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64(266240), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_extent", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 0), xa_be_wasm_addr64("rt_wasm_ffi_limit", 0), mem(55, 3, 8), xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 16), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 16), i64((xa_be_wasm_ffi_size() - 16)), mem(55, 3, 8), i64(xa_be_wasm_shadow_hi()), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), call_fn("xa_init_program", mc), i32(2), gset(xa_be_wasm_g_inited()), catch_all(), i32(-1), gset(xa_be_wasm_g_inited()), rethrow(0), end());
+    let a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64(266240), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_extent", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 0), xa_be_wasm_addr64("rt_wasm_ffi_limit", 0), mem(55, 3, 8), xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 16), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 16), i64((xa_be_wasm_ffi_size(mc) - 16)), mem(55, 3, 8), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), call_fn("xa_init_program", mc), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_catch(mc));
     vec!["__wasm_rt_init", None, None, None, a]
 }
 
-/// Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
-/// rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+/// Open the try of the runtime initializer (nothing under --wasm-no-eh, where a failed init traps with $inited at 1).
+pub fn xa_be_wasm_init_try(mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "no-eh"))) {
+        acc
+    } else {
+        xa_obj_wasm_try(64, acc)
+    }
+}
+
+/// Close the initializer try: a host exception marks initialization failed (-1) and propagates.
+pub fn xa_be_wasm_init_catch(mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "no-eh"))) {
+        acc
+    } else {
+        xa_be_wasm_asm(acc, catch_all(), i32(-1), gset(xa_be_wasm_g_inited()), rethrow(0), end())
+    }
+}
+
+/// Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
+/// in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
+/// shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 pub fn xa_be_wasm_enter(mc: Val, acc: Val) -> Val {
-    xa_be_wasm_asm(acc, gget(xa_be_wasm_g_act()), if_(64), call_fn("rt_wasm_reset_state", mc), end(), i32(1), gset(xa_be_wasm_g_act()))
+    xa_be_wasm_asm(acc, call_fn("rt_wasm_sync_memlim", mc), gget(xa_be_wasm_g_act()), if_(64), call_fn("rt_wasm_reset_state", mc), end(), i32(1), gset(xa_be_wasm_g_act()))
 }
 
 /// Leave wasm for the host: clear the in-wasm flag.
@@ -3144,7 +3182,7 @@ pub fn xa_be_wasm_state_locals() -> Val {
 /// export-c wrapper it follows the activation protocol, so exports called later start from clean state even after
 /// the program exited through the exit tag, a host exception (catch_all) or an uncatchable trap.
 pub fn xa_be_wasm_gen_main(entry: Val, mc: Val) -> Val {
-    let scr = xa_be_wasm_scratch();
+    let scr = xa_be_wasm_scratch(mc);
     let wasi = mc.get("wasi");
     let sv = (if al_truthy(&(wasi)) { 2 } else { 1 });
     let einfo = (if entry.is_none() { None } else { xa_be_wasm_fn_info(entry, mc) });
@@ -3187,21 +3225,27 @@ pub fn xa_be_wasm_ffi_out(ty: Val, mc: Val, acc: Val) -> Val {
     xa_be_wasm_str_case(s, "i64"("int")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i64", mc), acc)), "u64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u64", mc), acc)), "i32"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i32", mc), acc))), "u32"("c-ptr")(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))), "bool"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_bool", mc), acc))), "f64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f64", mc), acc)), "f32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f32", mc), acc)), "void"(xa_obj_wasm_drop(acc)), "c-str"(panic!("{}", "unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")), else_(panic!("{}", concat("unsupported on wasm32: export-c result type ", s))))
 }
 
-/// Zero/sentinel value of an FFI result valtype for error returns.
-pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
+/// Error sentinel value of an FFI result valtype for export-c error returns.
+pub fn xa_be_wasm_ffi_err_val(ty: Val, on_err: Val, acc: Val) -> Val {
     let vt = xa_be_wasm_ffi_vt(ty);
     let s = ty.to_string();
+    let v = (if on_err.is_none() { 0 } else { on_err });
     if (s == "void") {
         acc
     } else if (vt == 126) {
-        xa_obj_wasm_i64_const(0, acc)
+        xa_obj_wasm_i64_const(v, acc)
     } else if (vt == 124) {
         xa_obj_wasm_f64_const_bits(0, acc)
     } else if (vt == 125) {
         xa_obj_wasm_f32_const_bits(0, acc)
     } else {
-        xa_obj_wasm_i32_const(0, acc)
+        xa_obj_wasm_i32_const(v, acc)
     }
+}
+
+/// Zero/sentinel value of an FFI result valtype for error returns.
+pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
+    xa_be_wasm_ffi_err_val(ty, 0, acc)
 }
 
 /// Convert each export parameter into a val stored in frame slot i.
@@ -3250,8 +3294,8 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
             xa_be_wasm_conv(xa_be_wasm_info_rvt(info), 126, xa_be_wasm_call_legacy(info, a))
         }
     };
-    let body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch() + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr()), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc));
-    let a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_zero(ret, None), mc);
+    let body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch(mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(mc)), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc));
+    let a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_err_val(ret, xa_ffi_exp_on_error(d), None), mc);
     vec![
         csym,
         pvts,
@@ -3270,17 +3314,44 @@ pub fn xa_be_wasm_ffi_pvts(ps: Val, acc: Val) -> Val {
     }
 }
 
+/// Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
+/// ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
+pub fn xa_be_wasm_o(mc: Val, k: Val) -> Val {
+    let o = mc.get("wo");
+    if o.is_none() {
+        None
+    } else {
+        o.get(k)
+    }
+}
+
 /// Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 /// save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
-/// yield the reversed fragment dflt on the exit tag, and restore the state on every exit.
+/// yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
+/// runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+/// exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+/// top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 pub fn xa_be_wasm_helper_guard(sv: Val, bt: Val, body: Val, dflt: Val, mc: Val) -> Val {
-    xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
+    if al_truthy(&(xa_be_wasm_o(mc, "no-eh"))) {
+        xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), xa_be_wasm_acc_append(body), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
+    } else {
+        xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
+    }
+}
+
+/// Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
+pub fn xa_be_wasm_exit_throw(mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "no-eh"))) {
+        xa_obj_wasm_unreachable(acc)
+    } else {
+        xa_obj_wasm_throw(xa_be_wasm_exit_tag(), acc)
+    }
 }
 
 /// Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code, and the
 /// alien_wasm_reset recovery call). The helpers that run wasm code follow the export-c activation protocol.
 pub fn xa_be_wasm_gen_helpers(mc: Val, lib_pfx: Val) -> Val {
-    let scr = xa_be_wasm_scratch();
+    let scr = xa_be_wasm_scratch(mc);
     let init = xa_be_wasm_fidx("__wasm_rt_init", mc);
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     vec![
@@ -3311,7 +3382,7 @@ pub fn xa_be_wasm_gen_helpers(mc: Val, lib_pfx: Val) -> Val {
             None,
             vec![127],
             None,
-            xa_be_wasm_asm(None, i32(xa_be_wasm_lasterr()), mem(45, 0, 0), if_(127), i32(xa_be_wasm_lasterr()), else_(), i32(0), end())
+            xa_be_wasm_asm(None, i32(xa_be_wasm_lasterr(mc)), mem(45, 0, 0), if_(127), i32(xa_be_wasm_lasterr(mc)), else_(), i32(0), end())
         ],
         vec![
             "alien_wasm_gc_stress",
@@ -3327,7 +3398,7 @@ pub fn xa_be_wasm_gen_helpers(mc: Val, lib_pfx: Val) -> Val {
             None,
             xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress_count(), None)
         ],
-        vec!["alien_out_ptr", None, vec![127], None, xa_obj_wasm_i32_const(xa_be_wasm_outbuf(), None)],
+        vec!["alien_out_ptr", None, vec![127], None, xa_obj_wasm_i32_const(xa_be_wasm_outbuf(mc), None)],
         vec![
             "alien_out_len",
             None,
@@ -3620,25 +3691,6 @@ pub fn xa_be_wasm_type_idx(pv: Val, rv: Val, mc: Val) -> Val {
     }
 }
 
-/// Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
-/// resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
-pub fn xa_be_wasm_finish_funcs(recs: Val, amap: Val, mc: Val, acc: Val, names: Val) -> Val {
-    if recs.is_none() {
-        vec![reverse(acc), mc, reverse(names)]
-    } else {
-        let r = head(recs);
-        let tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc);
-        let pp = xa_obj_wasm_pp_body(
-            xa_be_wasm_resolve_body(nth(4, r), amap, None),
-            xa_obj_wasm_len(nth(1, r)),
-            nth(3, r),
-            nth(2, r),
-            xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
-        );
-        xa_be_wasm_finish_funcs(tail(recs), amap, tail(tr), cons(vec![head(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)], acc), cons(nth(0, r), names))
-    }
-}
-
 /// Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
 pub fn xa_be_wasm_name_by_new(names: Val, i: Val, remap: Val, m: Val) -> Val {
     if names.is_none() {
@@ -3790,29 +3842,6 @@ pub fn xa_be_wasm_gen_exports(exps: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`.
-pub fn xa_be_wasm_collect_body_refs(rev: Val, m: Val) -> Val {
-    if rev.is_none() {
-        m
-    } else {
-        let x = head(rev);
-        xa_be_wasm_collect_body_refs(tail(rev), if (pairp(x) && (al_eq(head(x), sym("a64")) || al_eq(head(x), sym("a32")))) {
-            map_put(m, nth(1, x), true)
-        } else {
-            m
-        })
-    }
-}
-
-/// Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`.
-pub fn xa_be_wasm_collect_recs_refs(recs: Val, m: Val) -> Val {
-    if recs.is_none() {
-        m
-    } else {
-        xa_be_wasm_collect_recs_refs(tail(recs), xa_be_wasm_collect_body_refs(nth(4, head(recs)), m))
-    }
-}
-
 /// Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`.
 pub fn xa_be_wasm_used_fnclos(names: Val, mod_: Val, ref_lbls: Val, acc: Val) -> Val {
     if names.is_none() {
@@ -3941,34 +3970,10 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
     }
 }
 
-/// Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
-/// `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
-pub fn xa_be_wasm_layout_data(pre_recs: Val, bclo_refs: Val, mc3: Val) -> Val {
-    let rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs));
-    let owndata = xa_be_wasm_own_data();
-    let ref_lbls = xa_be_wasm_collect_data_refs(owndata, xa_be_wasm_collect_data_refs(rtdata, xa_be_wasm_collect_recs_refs(pre_recs, HashMap::new())));
-    let udata = xa_be_wasm_user_data_for(mc3.get("cmod"), ref_lbls);
-    let data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
-    let base = xa_be_wasm_data_base();
-    let p1 = xa_be_wasm_data_pass1(data_all, base, HashMap::new());
-    let ffi_base = xa_be_wasm_align(head(p1), 65536);
-    let ffi_limit = (ffi_base + xa_be_wasm_ffi_size());
-    let mmap_base = ffi_limit;
-    let amap = {
-        let __th_1 = tail(p1);
-        let __th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(), __th_1);
-        let __th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2);
-        let __th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3);
-        xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, __th_4)
-    };
-    let p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None);
-    let segs = xa_be_wasm_segments(reverse(head(p2)), base);
-    vec![segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2)]
-}
-
-/// Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+/// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
-    let check = xa_air_verify_mod_opts(lmod, true);
+    let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
+    let check = xa_air_verify_mod_opts(lmod, ffi_priv_p);
     let _ = if al_truthy(&(head(check))) {
         true
     } else {
@@ -3987,8 +3992,8 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             "rt_intern_buf",
             "rt_cstr_to_num",
             "rt_b_cons",
-            "rt_b_vec",
             "rt_b_map_from_pairs",
+            "rt_b_vec",
             "rt_err_arity_clo",
             "rt_err_notfn",
             "rt_err_not_vec",
@@ -4007,19 +4012,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             "rt_gc_run",
             "rt_w1s_io_err",
             "rt_w1s_chk_cap",
-            "rt_u64_to_val",
-            "rt_ffi_i64_to_val",
-            "rt_ffi_u64_to_val",
-            "rt_ffi_val_to_i64",
-            "rt_ffi_val_to_u64",
-            "rt_ffi_val_to_i32",
-            "rt_ffi_val_to_u32",
-            "rt_ffi_box_f64",
-            "rt_ffi_val_to_f64",
-            "rt_ffi_val_to_f32",
-            "rt_ffi_val_to_bool",
-            "rt_ffi_bool_to_val",
-            "rt_ffi_cstr_to_val"
+            "rt_u64_to_val"
         ]
     );
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td, lmod, extra_roots, None);
@@ -4054,7 +4047,8 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         let __th_13 = xa_be_wasm_mput("ntypes", 2, __th_12);
         let __th_14 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_13);
         let __th_15 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_14);
-        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_15)
+        let __th_16 = xa_be_wasm_mput("wo", nth(8, td), __th_15);
+        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_16)
     };
     let mc0b = if al_truthy(&(wasi)) {
         head(xa_be_wasm_reg_named(vec![
@@ -4125,30 +4119,31 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             )
         )
     );
-    let dl = xa_be_wasm_layout_data(pre_recs, bclo_refs1, mc3);
+    let gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None);
+    let exports0 = cons(vec!["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None));
+    let exp_fidxs = xa_be_wasm_export_fidxs(exports0, None);
+    let dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, exp_fidxs, bclo_refs1, mc3);
     let segs = nth(0, dl);
     let amap = nth(1, dl);
     let ffi_base = nth(2, dl);
     let ffi_limit = nth(3, dl);
     let mmap_base = nth(4, dl);
     let mc4 = nth(5, dl);
+    let live_seen = nth(6, dl);
     let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
     let all_recs = xa_append_fast(pre_recs, thunks);
-    let fin = xa_be_wasm_finish_funcs(all_recs, amap, mc4, None, None);
+    let fin = xa_be_wasm_finish_funcs_live(all_recs, nimp, thunk_base, live_seen, amap, mc4, None, None);
     let mc5 = nth(1, fin);
     let imp_r = xa_be_wasm_import_types(imports, mc5, None);
     let mc6 = tail(imp_r);
     let image_pages = al_div(mmap_base, 65536);
-    let init_pages = (if (image_pages > 128) { image_pages } else { 128 });
+    let mplan = xa_be_wasm_mem_plan(image_pages, wasi, imports, mc6);
+    let init_pages = nth(0, mplan);
+    let max_pages = nth(1, mplan);
+    let imp_mem = nth(2, mplan);
     let nthunk = mc6.get("nthunk");
-    let gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None);
-    let exports0 = cons(vec!["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None));
     let tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None);
-    let shk = xa_obj_wasm_pp_shake(
-        nth(0, fin),
-        nimp,
-        xa_append_fast(tslots, xa_be_wasm_export_fidxs(exports0, None))
-    );
+    let shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, exp_fidxs));
     let remap = tail(shk);
     let exports = xa_be_wasm_remap_exports(exports0, remap, None);
     let types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk));
@@ -4157,9 +4152,20 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         cons(sym("imports"), nth(1, types)),
         cons(sym("funcs"), nth(2, types)),
         cons(sym("table"), vec![al_wrap((nthunk + 1)), al_wrap((nthunk + 1))]),
-        cons(sym("memory"), vec![init_pages, xa_be_wasm_max_pages()]),
-        cons(sym("tags"), vec![xa_be_wasm_void_type(), xa_be_wasm_void_type()]),
-        cons(sym("globals"), xa_be_wasm_globals(((init_pages * 65536) - 4096), ffi_base, ffi_limit)),
+        cons(sym("memory"), (if al_truthy(&(imp_mem)) { None } else { vec![init_pages, max_pages] })),
+        cons(
+            sym("mem-import"),
+            (if al_truthy(&(imp_mem)) { vec!["env", "memory", init_pages, max_pages] } else { None })
+        ),
+        cons(
+            sym("tags"),
+            if al_truthy(&(xa_be_wasm_o(mc6, "no-eh"))) {
+                None
+            } else {
+                vec![xa_be_wasm_void_type(), xa_be_wasm_void_type()]
+            }
+        ),
+        cons(sym("globals"), xa_be_wasm_globals(((init_pages * 65536) - 4096), ffi_base, ffi_limit, mc6)),
         cons(sym("exports"), exports),
         cons(sym("start"), None),
         cons(
@@ -4169,14 +4175,14 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         cons(sym("datas"), segs),
         cons(
             sym("names"),
-            xa_be_wasm_keep_names(xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin)), 0, remap, None)
+            if al_truthy(&(xa_be_wasm_o(mc6, "strip"))) {
+                None
+            } else {
+                xa_be_wasm_keep_names(xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin)), 0, remap, None)
+            }
         )
     ];
-    if (init_pages >= xa_be_wasm_max_pages()) {
-        panic!("{}", "xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling");
-    } else {
-        xa_obj_wasm_emit(spec)
-    }
+    xa_obj_wasm_emit(spec)
 }
 
 /// Encoder import entries with interned type indices.
@@ -4395,7 +4401,7 @@ pub fn xa_be_wasm_opt_fixture_bytes() -> Val {
                 ),
                 cons(sym("memory"), vec![1, 1]),
                 cons(sym("datas"), segments),
-                cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
+                cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0, HashMap::new())),
                 cons(
                     sym("exports"),
                     vec![vec!["forward", 0, 0], vec!["dispatch", 0, 1], vec!["entry_loop", 0, 2], vec!["memory", 2, 0]]
@@ -4820,7 +4826,7 @@ pub fn xa_be_wasm_simd_fn(fn_: Val, ty: Val, np: Val, mc: Val) -> Val {
     vec![
         ty,
         nth(2, pp),
-        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 3, HashMap::new()), nth(3, pp), None)
+        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 4, HashMap::new()), nth(3, pp), None)
     ]
 }
 
@@ -4836,8 +4842,8 @@ pub fn xa_be_wasm_simd_copy_encode(fs: Val, cases: Val, i: Val, mc: Val, bodies:
     }
 }
 
-/// Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-/// host.fma (rt_wasm_fma, function 1).
+/// Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+/// These host stubs exercise lane assembly, not the precision of the production soft helpers.
 pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
     let parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture());
     let m = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
@@ -4847,10 +4853,10 @@ pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
     } else {
         panic!("{}", xa_air_drv_join_errs(nth(1, check), ""))
     };
-    let infos = map_put(map_put(map_put(HashMap::new(), "rt_wasm_fma", vec![1]), "rt_wasm_oob_trap", vec![0]), "__wasm_chk16_off", vec![2]);
+    let infos = map_put(map_put(map_put(map_put(HashMap::new(), "rt_fma_soft_f64", vec![1]), "rt_fma_soft_f32", vec![2]), "rt_wasm_oob_trap", vec![0]), "__wasm_chk16_off", vec![3]);
     let mc = map_put(map_put(HashMap::new(), "nogc", HashMap::new()), "fns", infos);
     let chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc));
-    let copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 4, mc, vec![xa_be_wasm_simd_fn(head(fs), 0, 0, mc), vec![3, None, reverse(chk)]], vec![vec!["simd_run", 0, 3], vec!["memory", 2, 0]]);
+    let copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 5, mc, vec![xa_be_wasm_simd_fn(head(fs), 0, 0, mc), vec![3, None, reverse(chk)]], vec![vec!["simd_run", 0, 4], vec!["memory", 2, 0]]);
     xa_obj_wasm_emit(
         vec![
             cons(
@@ -4860,13 +4866,14 @@ pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
                     vec![vec![124, 124, 124], vec![124]],
                     vec![None, None],
                     vec![vec![126, 126], vec![127]],
-                    vec![vec![126], vec![126]]
+                    vec![vec![126], vec![126]],
+                    vec![vec![125, 125, 125], vec![125]]
                 ]
             ),
-            cons(sym("imports"), vec![vec!["host", "trap", 2], vec!["host", "fma", 1]]),
+            cons(sym("imports"), vec![vec!["host", "trap", 2], vec!["host", "fma", 1], vec!["host", "fma", 5]]),
             cons(sym("funcs"), head(copies)),
             cons(sym("memory"), vec![1, 1]),
-            cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
+            cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0, HashMap::new())),
             cons(sym("exports"), tail(copies))
         ]
     )
@@ -4880,37 +4887,45 @@ pub fn xa_be_wasm_simd_selftest_cli() -> Val {
     0
 }
 
+/// Mutable i64 global declaration with constant initial value v.
+pub fn xa_be_wasm_g64(v: Val) -> Val {
+    vec![126, true, reverse(xa_obj_wasm_i64_const(v, None))]
+}
+
+/// Mutable i32 global declaration with constant initial value v.
+pub fn xa_be_wasm_g32(v: Val) -> Val {
+    vec![127, true, reverse(xa_obj_wasm_i32_const(v, None))]
+}
+
 /// Global declarations (indices match xa-be-wasm-g-*).
-pub fn xa_be_wasm_globals(memlim: Val, ffi_base: Val, ffi_limit: Val) -> Val {
-    let z64 = reverse(xa_obj_wasm_i64_const(0, None));
-    let z32 = reverse(xa_obj_wasm_i32_const(0, None));
+pub fn xa_be_wasm_globals(memlim: Val, ffi_base: Val, ffi_limit: Val, mc: Val) -> Val {
     vec![
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, reverse(xa_obj_wasm_i64_const(xa_be_wasm_shadow_hi(), None))],
-        vec![126, true, z64],
-        vec![127, true, z32],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, z64],
-        vec![126, true, reverse(xa_obj_wasm_i64_const(memlim, None))],
-        vec![127, true, z32],
-        vec![126, true, reverse(xa_obj_wasm_i64_const(ffi_base, None))],
-        vec![126, true, reverse(xa_obj_wasm_i64_const(ffi_limit, None))],
-        vec![127, true, z32],
-        vec![126, true, z64],
-        vec![127, true, z32],
-        vec![126, true, z64],
-        vec![126, true, reverse(xa_obj_wasm_i64_const((memlim - 1), None))],
-        vec![126, true, reverse(xa_obj_wasm_i64_const((memlim - 2), None))],
-        vec![126, true, reverse(xa_obj_wasm_i64_const((memlim - 4), None))],
-        vec![126, true, reverse(xa_obj_wasm_i64_const((memlim - 8), None))],
-        vec![126, true, reverse(xa_obj_wasm_i64_const((memlim - 16), None))]
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(xa_be_wasm_shadow_hi(mc)),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g32(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64(memlim),
+        xa_be_wasm_g32(0),
+        xa_be_wasm_g64(ffi_base),
+        xa_be_wasm_g64(ffi_limit),
+        xa_be_wasm_g32(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g32(0),
+        xa_be_wasm_g64(0),
+        xa_be_wasm_g64((memlim - 1)),
+        xa_be_wasm_g64((memlim - 2)),
+        xa_be_wasm_g64((memlim - 4)),
+        xa_be_wasm_g64((memlim - 8)),
+        xa_be_wasm_g64((memlim - 16))
     ]
 }
 

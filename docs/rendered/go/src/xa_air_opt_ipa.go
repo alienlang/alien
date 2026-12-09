@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,8 +54,6 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
-func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
-func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -208,7 +206,8 @@ func xaAirIpaOriginName(fn any) any {
 	}
 }
 
-// Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+// for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 	if (attrs == nil) {
 		return reverse(acc)
@@ -220,13 +219,46 @@ func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 				return alOr(
 					alEqual(a, "ffi-export"),
 					func() any {
-						return alAnd(
-							pairp(a),
+						return alOr(
+							alEqual(a, "raw-mv"),
 							func() any {
-								return func() any {
-									k := alStr(alHead(a))
-									return (alEqual(k, "entry") || alEqual(k, "ffi-export") || alEqual(k, "ipa-owner"))
-								}()
+								return alOr(
+									alEqual(a, "raw-f64-v2"),
+									func() any {
+										return alOr(
+											alEqual(a, "closed-world"),
+											func() any {
+												return alOr(
+													alAnd(
+														symbolp(a),
+														func() any {
+															return func() any {
+																s := alStr(a)
+																return (alEqual(s, "raw-mv") || alEqual(s, "raw-f64-v2") || alEqual(s, "closed-world"))
+															}()
+														},
+													),
+													func() any {
+														return alAnd(
+															pairp(a),
+															func() any {
+																return func() any {
+																	k := alStr(alHead(a))
+																	return (alEqual(k, "entry") ||
+																		alEqual(k, "ffi-export") ||
+																		alEqual(k, "ipa-owner") ||
+																		alEqual(k, "raw-mv") ||
+																		alEqual(k, "raw-f64-v2") ||
+																		alEqual(k, "closed-world"))
+																}()
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
 							},
 						)
 					},
@@ -237,6 +269,20 @@ func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 		return xaAirIpaStripCloneAttrs(alTail(attrs), acc)
 	} else {
 		return xaAirIpaStripCloneAttrs(alTail(attrs), alCons(alHead(attrs), acc))
+	}
+}
+
+// Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+// flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+// sites keep their `(attr abi ...)` clause.
+func xaAirIpaTwinAttrs(attrs any) any {
+	a0 := xaAirIpaStripCloneAttrs(attrs, nil)
+	a1 := func() any { if alTruthy(xaAirVHasAttrP(attrs, "closed-world")) { return alCons("closed-world", a0) }; return a0 }()
+	a2 := func() any { if alTruthy(xaAirVHasAttrP(attrs, "raw-mv")) { return alCons("raw-mv", a1) }; return a1 }()
+	if alTruthy(xaAirVHasAttrP(attrs, "raw-f64-v2")) {
+		return alCons("raw-f64-v2", a2)
+	} else {
+		return a2
 	}
 }
 
@@ -1146,11 +1192,12 @@ func xaAirIpaGetLamTgt(lname any, lfn any, nc int64, callerAttrs any, st any) an
 }
 
 // Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-// Returns `(spec-name . st2)` or nil.
+// Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+// integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 func xaAirIpaGetHofSpec(hof any, idx int64, lname any, lfn any, nc int64, an any, callerAttrs any, st any) any {
 	hname := xaAirFnName(hof)
 	hcache := nth(2, st)
-	hkey := alCat(hname, alCat("x01", alCat(alStr(idx), alCat("x01", alCat(lname, alCat("x01", alStr(nc)))))))
+	hkey := alCat(alStr(idx), alCat(":", alCat(alStr(nc), alCat(":", alCat(alStr(alLen(hname)), alCat(":", alCat(hname, lname)))))))
 	hit := alGet(hcache, hkey)
 	if (!(hit == nil)) {
 		return alCons(hit, st)
@@ -1530,797 +1577,6 @@ func xaAirIpaSpecHof(funcs any, dataKinds any) any {
 		fm2 := xaAirSroaFnMap(r1, map[any]any{})
 		st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
 		return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
-	}
-}
-
-// Finds the instruction index defining SSA variable `nm` in `insts`, or -1.
-func xaAirIpaFindDefIdx(insts any, i int64, n int64, nm any) any {
-	if (i >= n) {
-		return -1
-	} else if alEqual(xaAirSroaDst1(alVecRef(insts, i)), nm) {
-		return i
-	} else {
-		return xaAirIpaFindDefIdx(insts, alWrap((i + 1)), n, nm)
-	}
-}
-
-// Resolves `opnd` to a constant symbol name if defined in `fn` by `(h.const (sym S))`, else nil.
-func xaAirIpaConstSymOf(opnd any, fn any) any {
-	if (!(alEq(xaAirVOpTag(opnd), alSym("var")))) {
-		return nil
-	} else {
-		ve := alGet(xaAirFnValtbl(fn), xaAirVOpArg1(opnd))
-		if ((ve == nil) || (!(alEqual(nth(5, ve), "h.const")))) {
-			return nil
-		} else {
-			ins := alVecRef(xaAirBlkInsts(alVecRef(xaAirFnBlocks(fn), nth(3, ve))), nth(4, ve))
-			args := xaAirInstArgs(ins)
-			if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
-				return alStr(xaAirVOpArg1(alHead(args)))
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
-// Scans instructions between `alloc-idx+1` and `tag-idx-1` for stores into raw-i64-struct `pnm`.
-// Returns `(sym-name slots-map del-map store-cnt)` or nil on mismatch.
-func xaAirIpaScanRawStores(insts any, i int64, end int64, pnm any, nf int64, fn any, symNm any, slots any, dels any, scnt int64) any {
-	if (i >= end) {
-		if ((!(symNm == nil)) && (alLen(slots) == nf) && (scnt == alWrap((nf + 1)))) {
-			return []any{symNm, slots, dels, scnt}
-		} else {
-			return nil
-		}
-	} else {
-		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		args := xaAirInstArgs(ins)
-		pUsed := xaAirIpaOpsRefP(args, alPut(map[any]any{}, pnm, true))
-		if (!alTruthy(pUsed)) {
-			return xaAirIpaScanRawStores(insts, alWrap((i + 1)), end, pnm, nf, fn, symNm, slots, dels, scnt)
-		} else if (!(alEqual(op, "l.store") &&
-			(xaListLen(args) == 4) &&
-			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
-			alEqual(xaAirVOpArg1(nth(1, args)), pnm))) {
-			return nil
-		} else {
-			sty := xaAirSroaImmType(nth(0, args))
-			off := xaAirSroaImmInt(nth(2, args))
-			valOp := nth(3, args)
-			if (alEqual(sty, "val") && (!(off == nil)) && (off == 8) && (symNm == nil)) {
-				sn := xaAirIpaConstSymOf(valOp, fn)
-				if (sn == nil) {
-					return nil
-				} else {
-					return xaAirIpaScanRawStores(
-						insts,
-						alWrap((i + 1)),
-						end,
-						pnm,
-						nf,
-						fn,
-						sn,
-						slots,
-						alPut(dels, i, true),
-						alWrap((scnt + 1)),
-					)
-				}
-			} else if (alEqual(sty, "i64") && (!(off == nil)) && (off >= 16) && (alMod(alWrap((off - 16)), 8) == 0)) {
-				slot := alWrap(alDiv(alWrap((off - 16)), 8))
-				if ((slot < 0) || (slot >= nf) || alHas(slots, slot)) {
-					return nil
-				} else {
-					return xaAirIpaScanRawStores(
-						insts,
-						alWrap((i + 1)),
-						end,
-						pnm,
-						nf,
-						fn,
-						symNm,
-						alPut(slots, slot, valOp),
-						alPut(dels, i, true),
-						alWrap((scnt + 1)),
-					)
-				}
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
-// Collects ordered slot operands `0..nf-1` from `slots-map`.
-func xaAirIpaSlotsList(slots any, k int64, nf int64, acc any) any {
-	if (k >= nf) {
-		return reverse(acc)
-	} else {
-		return xaAirIpaSlotsList(slots, alWrap((k + 1)), nf, alCons(alGet(slots, k), acc))
-	}
-}
-
-// Recognizes a fresh `raw-i64-struct` allocation ending at `tag-idx` in `insts`, returning `(shape ftys fops dels)` or nil.
-func xaAirIpaMatchRawRet(insts any, tagIdx int64, tagIns any, fn any, useCnt any) any {
-	targs := xaAirInstArgs(tagIns)
-	if (!((xaListLen(targs) == 2) &&
-		alEq(xaAirVOpTag(alHead(targs)), alSym("var")) &&
-		alEqual(xaAirSroaImmInt(nth(1, targs)), 5))) {
-		return nil
-	} else {
-		pnm := xaAirVOpArg1(alHead(targs))
-		aidx := xaAirIpaFindDefIdx(insts, 0, tagIdx, pnm)
-		if (aidx < 0) {
-			return nil
-		} else {
-			ains := alVecRef(insts, aidx)
-			aop := alStr(xaAirInstOp(ains))
-			aargs := xaAirInstArgs(ains)
-			sz := func() any { if (alEqual(aop, "l.alloc") && (xaListLen(aargs) == 2)) { return xaAirSroaImmInt(nth(0, aargs)) }; return nil }()
-			hdr := func() any { if (!(sz == nil)) { return xaAirSroaImmInt(nth(1, aargs)) }; return nil }()
-			nf := func() any { if ((!(sz == nil)) && (sz >= 24) && (alMod(alWrap((sz - 16)), 8) == 0)) { return alWrap(alDiv(alWrap((sz - 16)), 8)) }; return -1 }()
-			if ((nf < 1) ||
-				(nf > 4) ||
-				(hdr == nil) ||
-				(!((hdr & 255) == 152)) ||
-				(!(xaAirIpaGetCnt(useCnt, pnm) == alWrap((nf + 2))))) {
-				return nil
-			} else {
-				sr := xaAirIpaScanRawStores(
-					insts,
-					alWrap((aidx + 1)),
-					tagIdx,
-					pnm,
-					nf,
-					fn,
-					nil,
-					map[any]any{},
-					alPut(alPut(map[any]any{}, aidx, true), tagIdx, true),
-					0,
-				)
-				if (sr == nil) {
-					return nil
-				} else {
-					return []any{
-						[]any{alSym("raw-i64"), sz, hdr, nth(0, sr), nf},
-						xaAirIpaRepeat(nf, "i64", nil),
-						xaAirIpaSlotsList(nth(1, sr), 0, nf, nil),
-						nth(2, sr),
-					}
-				}
-			}
-		}
-	}
-}
-
-// Recognizes a single `ret` block's fresh aggregate return `(shape ftys fops dels)` or nil.
-func xaAirIpaMatchRetBlk(blk any, fn any, useCnt any) any {
-	term := xaAirBlkTerm(blk)
-	targs := xaAirTermArgs(term)
-	if (!(pairp(targs) && (alTail(targs) == nil) && alEq(xaAirVOpTag(alHead(targs)), alSym("var")))) {
-		return nil
-	} else {
-		rv := xaAirVOpArg1(alHead(targs))
-		insts := xaAirBlkInsts(blk)
-		ni := alLen(insts)
-		didx := func() any { if (xaAirIpaGetCnt(useCnt, rv) == 1) { return xaAirIpaFindDefIdx(insts, 0, ni, rv) }; return -1 }()
-		if (didx < 0) {
-			return nil
-		} else {
-			ins := alVecRef(insts, didx)
-			op := alStr(xaAirInstOp(ins))
-			args := xaAirInstArgs(ins)
-			na := xaListLen(args)
-			if (alEqual(op, "h.cons") && (na == 2)) {
-				return []any{[]any{alSym("cons")}, []any{"val", "val"}, args, alPut(map[any]any{}, didx, true)}
-			} else if (alEqual(op, "h.vec.new") && (na >= 1) && (na <= 5)) {
-				sym0 := func() any { if (na >= 2) { return xaAirIpaConstSymOf(alHead(args), fn) }; return nil }()
-				if (!(sym0 == nil)) {
-					return []any{
-						[]any{alSym("vec"), na, sym0},
-						xaAirIpaRepeat(alWrap((na - 1)), "val", nil),
-						alTail(args),
-						alPut(map[any]any{}, didx, true),
-					}
-				} else if (na <= 4) {
-					return []any{
-						[]any{alSym("vec"), na, nil},
-						xaAirIpaRepeat(na, "val", nil),
-						args,
-						alPut(map[any]any{}, didx, true),
-					}
-				} else {
-					return nil
-				}
-			} else if alEqual(op, "l.tag") {
-				return xaAirIpaMatchRawRet(insts, didx, ins, fn, useCnt)
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
-// Walks all blocks of `fn` verifying every `ret` returns the same fresh aggregate shape; returns `(shape ftys rmap)` or nil.
-func xaAirIpaRetScanBlks(blocks any, b int64, nb int64, fn any, useCnt any, shape any, ftys any, rmap any) any {
-	if (b >= nb) {
-		if ((shape == nil) || (alLen(rmap) == 0)) {
-			return nil
-		} else {
-			return []any{shape, ftys, rmap}
-		}
-	} else {
-		blk := alVecRef(blocks, b)
-		term := xaAirBlkTerm(blk)
-		op := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
-		if (alEqual(op, "jump") || alEqual(op, "br") || alEqual(op, "switch") || alEqual(op, "trap")) {
-			return xaAirIpaRetScanBlks(blocks, alWrap((b + 1)), nb, fn, useCnt, shape, ftys, rmap)
-		} else if alEqual(op, "ret") {
-			m := xaAirIpaMatchRetBlk(blk, fn, useCnt)
-			if ((m == nil) || ((!(shape == nil)) && (!(alEqual(shape, nth(0, m)))))) {
-				return nil
-			} else {
-				return xaAirIpaRetScanBlks(
-					blocks,
-					alWrap((b + 1)),
-					nb,
-					fn,
-					useCnt,
-					nth(0, m),
-					nth(1, m),
-					alPut(rmap, b, alCons(nth(2, m), nth(3, m))),
-				)
-			}
-		} else {
-			return nil
-		}
-	}
-}
-
-// True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
-// its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
-// needs to pass, so the whole-function use count is only taken for a function that can still match.
-func xaAirIpaRetShapeP(blocks any, b int64, nb int64) any {
-	if (b >= nb) {
-		return true
-	} else {
-		blk := alVecRef(blocks, b)
-		term := xaAirBlkTerm(blk)
-		op := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
-		if (alEqual(op, "jump") || alEqual(op, "br") || alEqual(op, "switch") || alEqual(op, "trap")) {
-			return xaAirIpaRetShapeP(blocks, alWrap((b + 1)), nb)
-		} else if (!(alEqual(op, "ret"))) {
-			return nil
-		} else {
-			targs := xaAirTermArgs(term)
-			insts := xaAirBlkInsts(blk)
-			di := func() any { if (pairp(targs) && (alTail(targs) == nil) && alEq(xaAirVOpTag(alHead(targs)), alSym("var"))) { return xaAirIpaFindDefIdx(insts, 0, alLen(insts), xaAirVOpArg1(alHead(targs))) }; return -1 }()
-			dop := func() any { if (di < 0) { return "" }; return alStr(xaAirInstOp(alVecRef(insts, di))) }()
-			if (alEqual(dop, "h.cons") || alEqual(dop, "h.vec.new") || alEqual(dop, "l.tag")) {
-				return xaAirIpaRetShapeP(blocks, alWrap((b + 1)), nb)
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
-// Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
-func xaAirIpaRetAnalyze(fn any) any {
-	if ((!(alEqual(xaAirFnRets(fn), []any{"val"}))) ||
-		(!(alTruthy(xaAirIpaRetShapeP(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn)))))) ||
-		(!(alTruthy(xaAirIpaCalleeOkP(fn, 600))))) {
-		return nil
-	} else {
-		blocks := xaAirFnBlocks(fn)
-		nb := alLen(blocks)
-		useCnt := xaAirOptCountUsesBlks(blocks, 0, nb, map[any]any{})
-		return xaAirIpaRetScanBlks(blocks, 0, nb, fn, useCnt, nil, nil, map[any]any{})
-	}
-}
-
-// Drops instruction indices in `dels` from `insts`.
-func xaAirIpaDropInstIdxs(insts any, i int64, n int64, dels any, acc any) any {
-	if (i >= n) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		return xaAirIpaDropInstIdxs(
-			insts,
-			alWrap((i + 1)),
-			n,
-			dels,
-			func() any { if alHas(dels, i) { return acc }; return alCons(alVecRef(insts, i), acc) }(),
-		)
-	}
-}
-
-// Rewrites blocks of `fn` into its unboxed multi-return clone body.
-func xaAirIpaRetCloneBlks(blocks any, b int64, nb int64, rmap any, acc any) any {
-	if (b >= nb) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		blk := alVecRef(blocks, b)
-		ri := alGet(rmap, b)
-		if (ri == nil) {
-			return xaAirIpaRetCloneBlks(blocks, alWrap((b + 1)), nb, rmap, alCons(blk, acc))
-		} else {
-			insts := xaAirBlkInsts(blk)
-			ninsts := xaAirIpaDropInstIdxs(insts, 0, alLen(insts), alTail(ri), nil)
-			t0 := xaAirBlkTerm(blk)
-			nterm := xaAirMkTerm("ret", alHead(ri), xaAirTermSrc(t0), nil)
-			return xaAirIpaRetCloneBlks(
-				blocks,
-				alWrap((b + 1)),
-				nb,
-				rmap,
-				alCons(xaAirMkBlk(
-					xaAirBlkId(blk),
-					xaAirBlkName(blk),
-					xaAirBlkParams(blk),
-					ninsts,
-					nterm,
-					xaAirBlkAttrs(blk),
-				), acc),
-			)
-		}
-	}
-}
-
-// Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-func xaAirIpaRetClone(fn any, newName any, ftys any, rmap any, callerAttrs any) any {
-	blocks := xaAirFnBlocks(fn)
-	nblks := xaAirIpaRetCloneBlks(blocks, 0, alLen(blocks), rmap, nil)
-	nattrs := xaAirIpaCloneAttrs(xaAirFnAttrs(fn), callerAttrs, xaAirIpaOriginName(fn))
-	return xaAirOptRebuildFn(
-		xaAirMkFn(
-			newName,
-			xaAirFnParams(fn),
-			ftys,
-			xaAirFnEffects(fn),
-			xaAirFnCaps(fn),
-			nblks,
-			map[any]any{},
-			nil,
-			map[any]any{},
-			nattrs,
-		),
-		nblks,
-	)
-}
-
-// True when `nm` immediately escapes in `insts` (passed to any call or compared by `h.eq`).
-func xaAirIpaVarEscapesInstsP(insts any, i int64, n int64, vset any) any {
-	if (i >= n) {
-		return nil
-	} else {
-		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		if ((alEqual(op, "call") ||
-				alEqual(op, "call.u") ||
-				alEqual(op, "call.rt") ||
-				alEqual(op, "call.clo") ||
-				alEqual(op, "h.mv.call") ||
-				alEqual(op, "h.eq")) &&
-			alTruthy(xaAirIpaOpsRefP(xaAirInstArgs(ins), vset))) {
-			return true
-		} else {
-			return xaAirIpaVarEscapesInstsP(insts, alWrap((i + 1)), n, vset)
-		}
-	}
-}
-
-// True when `nm` immediately escapes in non-cold `blocks` (direct `ret`, `tailcall*`, call arg, or `h.eq`).
-func xaAirIpaVarEscapesP(blocks any, b int64, nb int64, vset any) any {
-	if (b >= nb) {
-		return nil
-	} else {
-		blk := alVecRef(blocks, b)
-		coldP := xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")
-		insts := xaAirBlkInsts(blk)
-		term := xaAirBlkTerm(blk)
-		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
-		if ((!alTruthy(coldP)) &&
-			(alTruthy(xaAirIpaVarEscapesInstsP(insts, 0, alLen(insts), vset)) ||
-				((alEqual(top, "ret") ||
-						alEqual(top, "tailcall") ||
-						alEqual(top, "tailcall.u") ||
-						alEqual(top, "tailcall.clo")) &&
-					alTruthy(xaAirIpaOpsRefP(xaAirTermArgs(term), vset))))) {
-			return true
-		} else {
-			return xaAirIpaVarEscapesP(blocks, alWrap((b + 1)), nb, vset)
-		}
-	}
-}
-
-// Allocates fresh SSA destination specs `(name ty)` for each field type in `ftys`.
-func xaAirIpaFreshDsts(ftys any, used any, cnt int64, dsts any, vars any) any {
-	if (ftys == nil) {
-		return []any{reverse(dsts), reverse(vars), used, cnt}
-	} else {
-		fr := xaAirOptFreshVar("ipa_f", cnt, used)
-		nm := alHead(fr)
-		ncnt := alTail(fr)
-		return xaAirIpaFreshDsts(
-			alTail(ftys),
-			alPut(used, nm, true),
-			ncnt,
-			alCons([]any{nm, alHead(ftys)}, dsts),
-			alCons([]any{alSym("var"), nm}, vars),
-		)
-	}
-}
-
-// Emits raw-i64-struct field stores `off = 16 + 8*k` onto reversed `acc`.
-func xaAirIpaEmitRawStores(fvars any, pvar any, k int64, src any, acc any) any {
-	if (fvars == nil) {
-		return acc
-	} else {
-		return xaAirIpaEmitRawStores(
-			alTail(fvars),
-			pvar,
-			alWrap((k + 1)),
-			src,
-			alCons(xaAirMkInst(
-				nil,
-				"l.store",
-				[]any{
-					[]any{alSym("imm-type"), "i64"},
-					pvar,
-					[]any{alSym("imm-i"), alWrap((16 + alWrap((k * 8))))},
-					alHead(fvars),
-				},
-				nil,
-				src,
-				nil,
-			), acc),
-		)
-	}
-}
-
-// Emits local reconstruction of `r-dst` from unboxed field vars `fvars` according to `shape`, onto reversed `acc`.
-func xaAirIpaEmitRecon(shape any, rDst any, fvars any, src any, used any, cnt int64, acc any) any {
-	kind := alHead(shape)
-	if alEq(kind, alSym("cons")) {
-		return []any{alCons(xaAirMkInst([]any{rDst}, "h.cons", fvars, nil, src, nil), acc), used, cnt}
-	} else if alEq(kind, alSym("vec")) {
-		sym0 := nth(2, shape)
-		if (sym0 == nil) {
-			return []any{alCons(xaAirMkInst([]any{rDst}, "h.vec.new", fvars, nil, src, nil), acc), used, cnt}
-		} else {
-			fr := xaAirOptFreshVar("ipa_s", cnt, used)
-			snm := alHead(fr)
-			ncnt := alTail(fr)
-			u1 := alPut(used, snm, true)
-			cins := xaAirMkInst(
-				[]any{[]any{snm, "val"}},
-				"h.const",
-				[]any{[]any{alSym("imm-sym"), sym0}},
-				nil,
-				src,
-				nil,
-			)
-			vins := xaAirMkInst([]any{rDst}, "h.vec.new", alCons([]any{alSym("var"), snm}, fvars), nil, src, nil)
-			return []any{alCons(vins, alCons(cins, acc)), u1, ncnt}
-		}
-	} else if alEq(kind, alSym("raw-i64")) {
-		sz := nth(1, shape)
-		hdr := nth(2, shape)
-		sym0 := nth(3, shape)
-		f1 := xaAirOptFreshVar("ipa_s", cnt, used)
-		snm := alHead(f1)
-		u1 := alPut(used, snm, true)
-		f2 := xaAirOptFreshVar("ipa_p", alTail(f1), u1)
-		pnm := alHead(f2)
-		u2 := alPut(u1, pnm, true)
-		pvar := []any{alSym("var"), pnm}
-		cins := xaAirMkInst(
-			[]any{[]any{snm, "val"}},
-			"h.const",
-			[]any{[]any{alSym("imm-sym"), sym0}},
-			nil,
-			src,
-			nil,
-		)
-		ains := xaAirMkInst(
-			[]any{[]any{pnm, "ptr"}},
-			"l.alloc",
-			[]any{[]any{alSym("imm-i"), sz}, []any{alSym("imm-i"), hdr}},
-			nil,
-			src,
-			nil,
-		)
-		s0 := xaAirMkInst(
-			nil,
-			"l.store",
-			[]any{[]any{alSym("imm-type"), "val"}, pvar, []any{alSym("imm-i"), 8}, []any{alSym("var"), snm}},
-			nil,
-			src,
-			nil,
-		)
-		acc1 := xaAirIpaEmitRawStores(fvars, pvar, 0, src, alCons(s0, alCons(ains, alCons(cins, acc))))
-		tins := xaAirMkInst([]any{rDst}, "l.tag", []any{pvar, []any{alSym("imm-i"), 5}}, nil, src, nil)
-		return []any{alCons(tins, acc1), u2, alTail(f2)}
-	} else {
-		return []any{acc, used, cnt}
-	}
-}
-
-// Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-func xaAirIpaGetRetSpec(hname any, hfn any, info any, callerAttrs any, st any) any {
-	rcache := nth(2, st)
-	hit := alGet(rcache, hname)
-	if (!(hit == nil)) {
-		return alCons(hit, st)
-	} else if (nth(3, st) >= 24) {
-		return nil
-	} else {
-		fr := xaAirIpaFreshName("ret", nth(4, st), nth(0, st))
-		snm := alHead(fr)
-		nid := alTail(fr)
-		sfn := xaAirIpaRetClone(hfn, snm, nth(1, info), nth(2, info), callerAttrs)
-		st2 := []any{
-			alPut(nth(0, st), snm, sfn),
-			nth(1, st),
-			alPut(rcache, hname, snm),
-			alWrap((nth(3, st) + 1)),
-			nid,
-			alCons(sfn, nth(5, st)),
-		}
-		return alCons(snm, st2)
-	}
-}
-
-// Rewrites eligible fresh-aggregate return calls in one caller block.
-func xaAirIpaRetCallerInsts(insts any, i int64, n int64, caller any, callerCaps any, cblocks any, cnb any, st any, used any, cnt int64, acc any, chg any) any {
-	if (i >= n) {
-		return []any{
-			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
-			st,
-			used,
-			cnt,
-			chg,
-		}
-	} else {
-		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		args := xaAirInstArgs(ins)
-		dsts := xaAirInstDsts(ins)
-		vt := xaAirFnValtbl(caller)
-		hname := func() any {
-			if (alEqual(op, "call") &&
-				pairp(args) &&
-				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
-				pairp(dsts) &&
-				(alTail(dsts) == nil) &&
-				alEqual(alStr(xaAirVDstType(alHead(dsts))), "val") &&
-				alTruthy(xaAirIpaCallOkP(ins, vt))) {
-				return alStr(xaAirVOpArg1(alHead(args)))
-			} else {
-				return nil
-			}
-		}()
-		info := func() any { if ((hname == nil) || alEqual(hname, xaAirFnName(caller))) { return nil }; return alGet(nth(1, st), hname) }()
-		hfn := func() any { if (info == nil) { return nil }; return alGet(nth(0, st), hname) }()
-		if ((hfn == nil) ||
-			(!(alTruthy(xaAirCapAllowedP(
-				func() any {
-					c := xaAirFnCaps(hfn)
-					if numberp(c) {
-						return c
-					} else {
-						return 0
-					}
-				}(),
-				callerCaps,
-			)))) ||
-			(!(alTruthy(xaAirOptHInlineArgsMatchP(alTail(args), xaAirFnParams(hfn), vt)))) ||
-			alTruthy(xaAirIpaVarEscapesP(cblocks, 0, cnb, alPut(map[any]any{}, xaAirVDstName(alHead(dsts)), true)))) {
-			return xaAirIpaRetCallerInsts(
-				insts,
-				alWrap((i + 1)),
-				n,
-				caller,
-				callerCaps,
-				cblocks,
-				cnb,
-				st,
-				used,
-				cnt,
-				alCons(ins, acc),
-				chg,
-			)
-		} else {
-			sr := xaAirIpaGetRetSpec(hname, hfn, info, xaAirFnAttrs(caller), st)
-			if (sr == nil) {
-				return xaAirIpaRetCallerInsts(
-					insts,
-					alWrap((i + 1)),
-					n,
-					caller,
-					callerCaps,
-					cblocks,
-					cnb,
-					st,
-					used,
-					cnt,
-					alCons(ins, acc),
-					chg,
-				)
-			} else {
-				snm := alHead(sr)
-				st2 := alTail(sr)
-				ftys := nth(1, info)
-				fd := xaAirIpaFreshDsts(ftys, used, cnt, nil, nil)
-				cattrs := func() any { if (xaListLen(ftys) >= 2) { return []any{[]any{"mv-exact", true}} }; return nil }()
-				cins := xaAirMkInst(
-					nth(0, fd),
-					"call",
-					alCons([]any{alSym("imm-sym"), snm}, alTail(args)),
-					nil,
-					xaAirInstSrc(ins),
-					cattrs,
-				)
-				rc := xaAirIpaEmitRecon(
-					nth(0, info),
-					alHead(dsts),
-					nth(1, fd),
-					xaAirInstSrc(ins),
-					nth(2, fd),
-					nth(3, fd),
-					alCons(cins, acc),
-				)
-				return xaAirIpaRetCallerInsts(
-					insts,
-					alWrap((i + 1)),
-					n,
-					caller,
-					callerCaps,
-					cblocks,
-					cnb,
-					st2,
-					nth(1, rc),
-					nth(2, rc),
-					nth(0, rc),
-					true,
-				)
-			}
-		}
-	}
-}
-
-// Rewrites all blocks of `caller` for return-value SROA.
-func xaAirIpaRetCallerBlks(blocks any, b int64, nb int64, caller any, callerCaps any, st any, used any, cnt int64, acc any, chg any) any {
-	if (b >= nb) {
-		return []any{
-			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return blocks }(),
-			st,
-			chg,
-		}
-	} else {
-		blk := alVecRef(blocks, b)
-		insts := xaAirBlkInsts(blk)
-		ir := xaAirIpaRetCallerInsts(
-			insts,
-			0,
-			alLen(insts),
-			caller,
-			callerCaps,
-			blocks,
-			nb,
-			st,
-			used,
-			cnt,
-			nil,
-			nil,
-		)
-		nblk := func() any {
-			if alTruthy(nth(4, ir)) {
-				return xaAirMkBlk(
-					xaAirBlkId(blk),
-					xaAirBlkName(blk),
-					xaAirBlkParams(blk),
-					nth(0, ir),
-					xaAirBlkTerm(blk),
-					xaAirBlkAttrs(blk),
-				)
-			} else {
-				return blk
-			}
-		}()
-		return xaAirIpaRetCallerBlks(
-			blocks,
-			alWrap((b + 1)),
-			nb,
-			caller,
-			callerCaps,
-			nth(1, ir),
-			nth(2, ir),
-			nth(3, ir),
-			alCons(nblk, acc),
-			alOr(chg, func() any { return nth(4, ir) }),
-		)
-	}
-}
-
-// Applies return-value SROA call-site rewriting to one `-O2` (`loop-opt`) caller.
-func xaAirIpaRetCaller(fn any, st any) any {
-	if (!alTruthy(xaAirIpaLoopOptP(fn))) {
-		return alCons(fn, st)
-	} else {
-		blocks := xaAirFnBlocks(fn)
-		nb := alLen(blocks)
-		ccaps := func() any {
-			c := xaAirFnCaps(fn)
-			if numberp(c) {
-				return c
-			} else {
-				return 0
-			}
-		}()
-		used := func() any {
-			v := xaAirFnValtbl(fn)
-			if mapp(v) {
-				return v
-			} else {
-				return map[any]any{}
-			}
-		}()
-		r := xaAirIpaRetCallerBlks(blocks, 0, nb, fn, ccaps, st, used, 0, nil, nil)
-		if alTruthy(nth(2, r)) {
-			return alCons(xaAirOptRebuildFn(fn, nth(0, r)), nth(1, r))
-		} else {
-			return alCons(fn, nth(1, r))
-		}
-	}
-}
-
-// Builds the map of single-shape fresh-aggregate returners across `funcs`.
-func xaAirIpaBuildRetInfo(fs any, acc any) any {
-	if (fs == nil) {
-		return acc
-	} else {
-		fn := alHead(fs)
-		an := xaAirIpaRetAnalyze(fn)
-		return xaAirIpaBuildRetInfo(
-			alTail(fs),
-			func() any { if (an == nil) { return acc }; return alPut(acc, xaAirFnName(fn), an) }(),
-		)
-	}
-}
-
-// Iterates Pass B across all module functions, appending cloned unboxed return helpers.
-func xaAirIpaRetSroaLoop(fs any, orig any, st any, acc any, chg any) any {
-	if (fs == nil) {
-		if (!alTruthy(chg)) {
-			return orig
-		} else {
-			return xaAppendFast(reverse(acc), reverse(nth(5, st)))
-		}
-	} else {
-		fn := alHead(fs)
-		r := xaAirIpaRetCaller(fn, st)
-		nfn := alHead(r)
-		return xaAirIpaRetSroaLoop(
-			alTail(fs),
-			orig,
-			alTail(r),
-			alCons(nfn, acc),
-			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
-		)
-	}
-}
-
-// Pass B entry point: specializes fresh-aggregate returners for `-O2` (`loop-opt`) callers.
-func xaAirIpaRetSroa(funcs any, dataKinds any) any {
-	rinfo := xaAirIpaBuildRetInfo(funcs, map[any]any{})
-	if (alLen(rinfo) == 0) {
-		return funcs
-	} else {
-		fm := xaAirSroaFnMap(funcs, map[any]any{})
-		st := []any{fm, rinfo, map[any]any{}, 0, 0, nil}
-		return xaAirIpaRetSroaLoop(funcs, funcs, st, nil, nil)
 	}
 }
 
@@ -3351,13 +2607,136 @@ func xaAirSroaBxHasBoxP(blocks any, b any, nb any) any {
 	}
 }
 
-// f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil). Returns `fn` itself when
-// it has no box, has a catch or arena region or a handler block, or nothing changes.
-func xaAirSroaBxFn(fn any, dk any) any {
+// Raw `f64` operand an instruction triple from `i` boxes with H-to-L's own inline sequence (`l.alloc (i 16) (i 4312)`,
+// the payload stored at offset 8, `l.tag` 5, as a raw-struct field read emits it) when the pointer has no other use,
+// or nil.
+func xaAirSroaBxRawBoxOp(insts any, i int64, n int64, uses any) any {
+	if (alWrap((i + 2)) >= n) {
+		return nil
+	} else {
+		a := alVecRef(insts, i)
+		s := alVecRef(insts, alWrap((i + 1)))
+		t2 := alVecRef(insts, alWrap((i + 2)))
+		aa := xaAirInstArgs(a)
+		sa := xaAirInstArgs(s)
+		ta := xaAirInstArgs(t2)
+		p := xaAirSroaDst1(a)
+		if ((!(p == nil)) &&
+			alEqual(alStr(xaAirInstOp(a)), "l.alloc") &&
+			alEqual(xaAirSroaImmInt(nth(0, aa)), 16) &&
+			alEqual(xaAirSroaImmInt(nth(1, aa)), 4312) &&
+			(xaAirIpaGetCnt(uses, p) == 2) &&
+			alEqual(alStr(xaAirInstOp(s)), "l.store") &&
+			(xaListLen(sa) == 4) &&
+			alEqual(xaAirSroaImmType(nth(0, sa)), "f64") &&
+			alEqual(xaAirSroaVname(nth(1, sa)), p) &&
+			alEqual(xaAirSroaImmInt(nth(2, sa)), 8) &&
+			alEqual(alStr(xaAirInstOp(t2)), "l.tag") &&
+			(!(xaAirSroaDst1(t2) == nil)) &&
+			(xaListLen(ta) == 2) &&
+			alEqual(xaAirSroaVname(nth(0, ta)), p) &&
+			alEqual(xaAirSroaImmInt(nth(1, ta)), 5)) {
+			return nth(3, sa)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Instructions of one block from `i` with every inline raw box triple folded into one `h.f64.box`. Returns
+// `(insts-rev . changed)`.
+func xaAirSroaBxCanonInsts(insts any, i int64, n int64, uses any, acc any, chg any) any {
+	if (i >= n) {
+		return alCons(acc, chg)
+	} else {
+		x := xaAirSroaBxRawBoxOp(insts, i, n, uses)
+		if (x == nil) {
+			return xaAirSroaBxCanonInsts(insts, alWrap((i + 1)), n, uses, alCons(alVecRef(insts, i), acc), chg)
+		} else {
+			t2 := alVecRef(insts, alWrap((i + 2)))
+			return xaAirSroaBxCanonInsts(
+				insts,
+				alWrap((i + 3)),
+				n,
+				uses,
+				alCons(xaAirMkInst(
+					xaAirInstDsts(t2),
+					"h.f64.box",
+					[]any{x},
+					[]any{[]any{"kind", "f64"}},
+					xaAirInstSrc(t2),
+					nil,
+				), acc),
+				true,
+			)
+		}
+	}
+}
+
+// Blocks from `b` with their inline raw `f64` boxes folded (`xa-air-sroa-bx-canon-insts`), or nil when none folds.
+func xaAirSroaBxCanonBlks(blocks any, b int64, nb int64, uses any, acc any, chg any) any {
+	if (b >= nb) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		r := xaAirSroaBxCanonInsts(insts, 0, alLen(insts), uses, nil, nil)
+		return xaAirSroaBxCanonBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			uses,
+			alCons(func() any {
+				if alTruthy(alTail(r)) {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						xaAirListToVec(reverse(alHead(r))),
+						xaAirBlkTerm(blk),
+						xaAirBlkAttrs(blk),
+					)
+				} else {
+					return blk
+				}
+			}(), acc),
+			alOr(chg, func() any { return alTail(r) }),
+		)
+	}
+}
+
+// `fn` with the inline raw `f64` boxes of its field reads written as `h.f64.box`, so forwarding can drop them.
+func xaAirSroaBxCanon(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	r := xaAirSroaBxCanonBlks(
+		blocks,
+		0,
+		nb,
+		xaAirOptCountUsesBlks(blocks, 0, nb, map[any]any{}),
+		nil,
+		nil,
+	)
+	if (r == nil) {
+		return fn
+	} else {
+		return xaAirOptRebuildFn(fn, r)
+	}
+}
+
+// f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil), after folding its inline
+// raw `f64` boxes into `h.f64.box` (`xa-air-sroa-bx-canon`). Returns `fn0` itself when it has no box, has a catch or
+// arena region or a handler block, or nothing changes.
+func xaAirSroaBxFn(fn0 any, dk any) any {
+	fn := xaAirSroaBxCanon(fn0)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
 	if (!(alTruthy(xaAirSroaBxHasBoxP(blocks, 0, nb)))) {
-		return fn
+		return fn0
 	} else {
 		sc := xaAirSroaBxScan(
 			blocks,
@@ -3368,7 +2747,7 @@ func xaAirSroaBxFn(fn any, dk any) any {
 			map[any]any{},
 		)
 		if ((alLen(nth(0, sc)) == 0) || alTruthy(nth(4, sc))) {
-			return fn
+			return fn0
 		} else {
 			return xaAirSroaBxApply(fn, blocks, nb, sc)
 		}
@@ -3392,8 +2771,8 @@ func xaAirIpaStSrcB() any {
 }
 
 // Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
-// mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
-// Returns nil on success or a list of failing check names.
+// mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier, then the return-slot
+// fixtures (`xa-air-ipa-ret-selftest`). Returns nil on success or a list of failing check names.
 func xaAirIpaSelftest() any {
 	pr := xaAirParseStr(alCat("(air-module st_ipa\n", alCat(xaAirIpaStSrcA(), xaAirIpaStSrcB())))
 	if alTruthy(xaAirErrP(pr)) {
@@ -3480,7 +2859,7 @@ func xaAirIpaSelftest() any {
 					"ipa-drop-bmask",
 				),
 			},
-			nil,
+			xaAirIpaRetSelftest(),
 		)
 	}
 }

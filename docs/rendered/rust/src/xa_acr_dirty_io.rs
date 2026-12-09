@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -289,44 +289,6 @@ pub fn xa_acr_dio_reloc_targets() -> Val {
     ]
 }
 
-/// Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
-/// Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
-pub fn xa_acr_dio_asm_ir() -> Val {
-    reverse(
-        xa_asm(
-            None,
-            label("rt_acr_sys_epoll_create1"),
-            mov_ri(0, 291),
-            syscall(),
-            ret(),
-            label("rt_acr_sys_epoll_ctl"),
-            mov_rr(10, 1),
-            mov_ri(0, 233),
-            syscall(),
-            ret(),
-            label("rt_acr_sys_epoll_wait"),
-            mov_rr(10, 1),
-            mov_ri(0, 232),
-            syscall(),
-            ret(),
-            label("rt_acr_sys_eventfd2"),
-            mov_ri(0, 290),
-            syscall(),
-            ret()
-        )
-    )
-}
-
-/// Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-pub fn xa_acr_dio_asm_roots() -> Val {
-    vec![
-        vec!["rt_acr_sys_epoll_create1", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_sys_epoll_ctl", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_sys_eventfd2", vec!["i64", "i64"], vec!["i64"]]
-    ]
-}
-
 /// Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
 // local
 fn xa_acr_dio_data_forms() -> Val {
@@ -366,50 +328,10 @@ fn xa_acr_dio_data_forms() -> Val {
     ]
 }
 
-/// Emit the actor-side epoll wait and read-file wrappers.
+/// Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 // local
 fn xa_acr_dio_abi_read() -> Val {
     vec![
-        vec![
-            sym("routine"),
-            "rt_acr_epoll_wait_fd",
-            vec![
-                vec![sym("fd_i64"), sym("i64")],
-                vec![sym("events_i64"), sym("i64")],
-                vec![sym("timeout_ms_i64"), sym("i64")]
-            ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("act"), sym("i64"), vec![sym("call"), "rt_acr_current_actor"]],
-                    vec![sym("job"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 128]]],
-                    vec![
-                        sym("tmo"),
-                        sym("i64"),
-                        vec![
-                            sym("if"),
-                            vec![
-                                sym("or"),
-                                vec![sym("<"), sym("timeout_ms_i64"), 0],
-                                vec![sym(">"), sym("timeout_ms_i64"), 60000]
-                            ],
-                            60000,
-                            sym("timeout_ms_i64")
-                        ]
-                    ]
-                ],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 16, 9],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 24, sym("fd_i64")],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 32, sym("events_i64")],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 40, sym("tmo")],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 48, 0],
-                vec![sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
-                vec![sym("ret"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56]]
-            ]
-        ],
         vec![
             sym("routine"),
             "rt_acr_io_read_file",
@@ -2645,7 +2567,6 @@ pub fn xa_acr_dio_expected_sigs() -> Val {
         vec!["rt_acr_dio_fast_ensure", None, None],
         vec!["rt_acr_dio_enqueue", vec!["i64", "i64"], None],
         vec!["rt_acr_dio_submit_and_wait", vec!["i64", "i64"], None],
-        vec!["rt_acr_epoll_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_io_read_file", vec!["val"], vec!["val"]],
         vec!["rt_acr_dio_finish_write_handoff", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
         vec!["rt_acr_io_write_file", vec!["val", "val"], vec!["val"]],
@@ -2752,8 +2673,8 @@ pub fn xa_acr_dio_combined_manifest() -> Val {
         xa_append_fast(xa_acr_rt_forms(), xa_acr_dio_forms()),
         xa_append_fast(xa_acr_rt_expected_sigs(), xa_acr_dio_expected_sigs()),
         None,
-        xa_append_fast(xa_acr_rt_asm_ir(), xa_acr_dio_asm_ir()),
-        xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_dio_asm_roots()),
+        xa_acr_rt_asm_ir(),
+        xa_acr_rt_asm_roots(),
         xa_append_fast(xa_acr_rt_data_ir(), xa_acr_dio_data_ir()),
         xa_append_fast(xa_acr_rt_data_labels(), xa_acr_dio_data_labels()),
         xa_append_fast(xa_acr_rt_reloc_targets(), xa_acr_dio_reloc_targets())

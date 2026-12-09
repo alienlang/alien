@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 252 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -47,6 +47,11 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -89,6 +94,266 @@ export function xaXaoOptHooksAirX64(localSet: unknown, force_2: unknown): unknow
   }
 }
 
+/** Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable). */
+export function xaCliO2Loop(av: unknown): unknown {
+  if ((av === null)) {
+    return null;
+  } else if ((al_equal(head(av), "-O2") || al_equal(head(av), "--O2"))) {
+    return true;
+  } else {
+    return xaCliO2Loop(tail(av));
+  }
+}
+
+/** True when `-O2` or `--O2` was passed after `--` to the native compiler process. */
+/** @caps (!io !try) */
+export function xaCliO2P(): unknown {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return xaCliO2Loop(xaObjCliAfterDd(tail(al_at(r, 1n))));
+  } else {
+    return null;
+  }
+}
+
+/** Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`. */
+export function xaCliAcrLoop(av: unknown, mode: unknown): unknown {
+  if ((av === null)) {
+    return mode;
+  } else if (al_equal(head(av), "--acr-coop")) {
+    return xaCliAcrLoop(tail(av), sym("acr-coop"));
+  } else if (al_equal(head(av), "--acr")) {
+    return xaCliAcrLoop(tail(av), (al_eq(mode, sym("acr-coop")) ? mode : sym("acr")));
+  } else {
+    return xaCliAcrLoop(tail(av), mode);
+  }
+}
+
+/** Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable). */
+/** @caps (!io !try) */
+export function xaCliAcrMode(): unknown {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return xaCliAcrLoop(xaObjCliAfterDd(tail(al_at(r, 1n))), null);
+  } else {
+    return null;
+  }
+}
+
+/** Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub. */
+export function xaXaoAcrStubParams(i: unknown, n: unknown, ps: unknown, vt: unknown, vo: unknown): unknown {
+  if ((i >= n)) {
+    return [reverse(ps), vt, reverse(vo)];
+  } else {
+    const pnm = ("xp" + al_str(i));
+    return xaXaoAcrStubParams(al_wrap((i + 1n)), n, cons([pnm, "val"], ps), mapPut(vt, pnm, ["val", "param"]), cons(pnm, vo));
+  }
+}
+
+/** Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub. */
+export function xaXaoAcrStubRets(n: unknown, tys: unknown, ops: unknown): unknown {
+  if ((n <= 0n)) {
+    return cons(tys, ops);
+  } else {
+    return xaXaoAcrStubRets(al_wrap((n - 1n)), cons("val", tys), cons([sym("imm-nil")], ops));
+  }
+}
+
+/**
+ * Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
+ * `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
+ */
+export function xaXaoAcrStubFn(nm: unknown, sig: unknown): unknown {
+  const ar = nth(0n, sig);
+  const rc = nth(1n, sig);
+  const cmask = nth(2n, sig);
+  const pr = xaXaoAcrStubParams(0n, ar, null, new Map(), null);
+  const nret = ((rc < 0n) ? 8n : ((rc > 1n) ? rc : 1n));
+  const rr = xaXaoAcrStubRets(nret, null, null);
+  const attrs = ((rc < 0n) ? ["var-results"] : null);
+  const blk = xaAirMkBlk(0n, "entry", nth(0n, pr), [], xaAirMkTerm("ret", tail(rr), null, null), null);
+  return xaAirMkFn(
+    nm,
+    nth(0n, pr),
+    head(rr),
+    0n,
+    cmask,
+    [blk],
+    nth(1n, pr),
+    nth(2n, pr),
+    mapPut(new Map(), "entry", 0n),
+    attrs
+  );
+}
+
+/** Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification. */
+export function xaXaoAcrExtStubs(ks: unknown, extSigs: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    const k = head(ks);
+    return xaXaoAcrExtStubs(tail(ks), extSigs, cons(xaXaoAcrStubFn(k, (extSigs.get(k) ?? null)), acc));
+  }
+}
+
+/** Keep the first `n` elements of `xs` in order. */
+export function xaXaoTakeN(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((n <= 0n) || (xs === null))) {
+    return reverse(acc);
+  } else {
+    return xaXaoTakeN(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/**
+ * Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
+ * module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
+ * call effects afterwards.
+ */
+export function xaXaoAcrRewriteLmod(lmod: unknown, cmod0b: unknown, extSigs: unknown, preemptP: unknown): unknown {
+  if (al_truthy(xaAirRtModUsesJitP(lmod))) {
+    throw new Error("acr-compile: JIT-host compilation is not supported by the ACR runtime");
+  } else {
+    const realFns = xaAirModFuncs(lmod);
+    const nReal = xaListLen(realFns);
+    const stubs = ((extSigs === null) ? null : xaXaoAcrExtStubs(mapKeys(extSigs), extSigs, null));
+    const lmodExt = (
+      (stubs === null)
+        ? lmod
+        : xaAirMkMod(
+          xaAirModName(lmod),
+          xaAirModData(lmod),
+          xaAppendFast(realFns, stubs),
+          xaAirModAttrs(lmod)
+        )
+    );
+    const bclo0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
+    const pr = xaAcrAuditAndRewriteMod(lmodExt, cmod0b, bclo0, preemptP);
+    const lmod1 = nth(0n, pr);
+    if ((stubs === null)) {
+      return lmod1;
+    } else {
+      const kept = xaXaoTakeN(xaAirModFuncs(lmod1), nReal, null);
+      const fixed = xaAirLFixEffectsOpts(kept, null);
+      return xaAirMkMod(xaAirModName(lmod1), xaAirModData(lmod1), fixed, xaAirModAttrs(lmod1));
+    }
+  }
+}
+
+/** Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`). */
+export function xaXaoAcrFrameBytes(irList: unknown, acc: unknown): unknown {
+  if ((irList === null)) {
+    return acc;
+  } else {
+    const ins = head(irList);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    const add = ((al_equal(op, 18n) || al_equal(op, 20n)) ? 8n : (al_equal(op, 12n) ? (() => {
+      const k = nth(2n, ins);
+      if ((al_equal(nth(1n, ins), 4n) && numberp(k) && (k > 0n))) {
+        return k;
+      } else {
+        return 0n;
+      }
+    })() : (al_equal(op, 11n) ? (() => {
+      const k = nth(2n, ins);
+      if ((al_equal(nth(1n, ins), 4n) && numberp(k) && (k < 0n))) {
+        return (0n - k);
+      } else {
+        return 0n;
+      }
+    })() : (al_equal(op, 14n) ? (() => {
+      const k = nth(3n, ins);
+      if ((al_equal(nth(1n, ins), 4n) && al_equal(nth(2n, ins), 4n) && numberp(k) && (k < 0n))) {
+        return (0n - k);
+      } else {
+        return 0n;
+      }
+    })() : (al_equal(op, 31n) ? (al_equal(nth(1n, ins), 4n) ? 16n : 0n) : 0n)))));
+    return xaXaoAcrFrameBytes(tail(irList), (acc + add));
+  }
+}
+
+/** Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT. */
+export function xaXaoAcrLocLbl(s: unknown, objid: unknown): unknown {
+  if ((!stringp(s))) {
+    return s;
+  } else if (((al_len(s) >= 8n) && al_equal(al_sub(s, 0n, 8n), ".Lacr_p_"))) {
+    return (objid + ("xap_" + al_sub(s, 8n, al_len(s))));
+  } else if (((al_len(s) >= 9n) && al_equal(al_sub(s, 0n, 9n), ".Lacr_pr_"))) {
+    return (objid + ("xapr_" + al_sub(s, 9n, al_len(s))));
+  } else {
+    return s;
+  }
+}
+
+/** Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names. */
+export function xaXaoAcrLocIr(xs: unknown, objid: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    const nins = ((al_equal(op, 0n) || al_equal(op, 7n) || al_equal(op, 8n)) ? [op, xaXaoAcrLocLbl(nth(1n, ins), objid)] : ((al_equal(op, 5n) || al_equal(op, 6n)) ? [op, nth(1n, ins), xaXaoAcrLocLbl(nth(2n, ins), objid)] : ins));
+    return xaXaoAcrLocIr(tail(xs), objid, cons(nins, acc));
+  }
+}
+
+/**
+ * Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
+ * Returns `(cons flat-rev-acc max-frame)`.
+ */
+export function xaAirXaoX64FlattenIrsAcr(irs: unknown, fns: unknown, mod: unknown, objid: unknown, preemptP: unknown, jtblMap: unknown, acc: unknown, mf: unknown): unknown {
+  if ((irs === null)) {
+    return cons(acc, mf);
+  } else {
+    const opt0 = xaPeepholeForMod(head(irs), mod);
+    const fname = (pairp(fns) ? xaAirFnName(head(fns)) : "xao_fn");
+    const opt1 = (al_truthy(preemptP) ? xaAcrInlinePollX64(opt0, fname, null) : opt0);
+    const _ver = (
+      al_truthy(preemptP)
+        ? (() => {
+          const vr = xaAcrVerifyPostRaCfgNormPfx(fname, opt1, jtblMap, null, objid);
+          if ((pairp(vr) && al_truthy(head(vr)))) {
+            return true;
+          } else {
+            throw new Error(("acr-compile: post-RA CFG verification failed in " + fname));
+          }
+        })()
+        : true
+    );
+    const opt = (al_truthy(preemptP) ? xaXaoAcrLocIr(opt1, objid, null) : opt1);
+    const fb = xaXaoAcrFrameBytes(opt, 8n);
+    const mf2 = ((fb > mf) ? fb : mf);
+    return xaAirXaoX64FlattenIrsAcr(tail(irs), (pairp(fns) ? tail(fns) : null), mod, objid, preemptP, jtblMap, xaRevPrepend(opt, acc), mf2);
+  }
+}
+
+/** Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes. */
+export function xaXaoAcrBumpMfIr(objid: unknown, unitMf: unknown, buf: unknown): unknown {
+  if ((unitMf <= 4096n)) {
+    return buf;
+  } else {
+    const okLbl = (objid + "xmf_ok");
+    return xaAsm(
+      buf,
+      movRrip(0n, "acr_max_frame"),
+      movRi(1n, unitMf),
+      cmpRr(0n, 1n),
+      jcc("ge", okLbl),
+      movRipr("acr_max_frame", 1n),
+      label(okLbl)
+    );
+  }
+}
+
 /** Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator. */
 export function xaAirXaoX64FlattenIrs(irs: unknown, mod: unknown, acc: unknown): unknown {
   if ((irs === null)) {
@@ -115,13 +380,10 @@ export function xaAirXaoX64QuotesBuf(wquos: unknown, qenv: unknown, acc: unknown
 }
 
 /**
- * Build an XAO unit's `initlbl` routine (symbol/bignum interning and quoted data) and, when top-level forms exist,
- * a separate `xa_top_<objpfx>` routine calling the synthetic top-level function (skipped under `--sandbox-worker`), so
- * the linker runs every unit's init, then `rt_freeze_const_globals`, then every `xa_top_*` (constants freeze before
- * any top-level form runs). Returns `(cmod . ir)` as one peepholed IR list; slot counts stay odd so calls are
- * 16-byte aligned. Sandboxed units keep the top-level call inside `initlbl`.
+ * Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
+ * and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
  */
-export function xaAirXaoX64InitIrAs(initlbl: unknown, allowskip: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+export function xaAirXaoX64InitIrAcr(initlbl: unknown, allowskip: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown, acrMf: unknown): unknown {
   const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
   const pi = xaInitPreinternQuotes(reverse(xaCmodXcmquos(qmod0)), 0n, 0n, 0n, null, qmod0);
   const smod2 = nth(3n, pi);
@@ -131,23 +393,29 @@ export function xaAirXaoX64InitIrAs(initlbl: unknown, allowskip: unknown, cmod: 
   const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
   const buf = xaAsm(null, label(initlbl));
   const buf_2 = xaRtProWith(nslots, 0n, buf);
-  const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
-  const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
-  const buf_5 = xaAirXaoX64QuotesBuf(nth(2n, pi), qenv, buf_4);
+  const buf_3 = ((acrMf > 4096n) ? xaXaoAcrBumpMfIr(objpfx, acrMf, buf_2) : buf_2);
+  const buf_4 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_3);
+  const buf_5 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_4);
+  const buf_6 = xaAirXaoX64QuotesBuf(nth(2n, pi), qenv, buf_5);
   const hasTop = ((!(xaCmodXcmtops(smod2) === null)) ? true : xaSbHasP(topFn, fnLblMap));
   const topcode = (al_truthy(hasTop) ? xaAsm(null, call(xaBeX64FnLbl(topFn, fnLblMap))) : null);
   const splitP = (al_truthy(allowskip) ? al_bool((xaCmodSandboxP(smod2) === null)) : null);
-  const tpr = ((!al_truthy(splitP)) ? xaEmitInitTopcode(topcode, allowskip, smod2, buf_5) : ((topcode === null) ? cons(buf_5, smod2) : xaEmitInitTopcode(
+  const tpr = ((!al_truthy(splitP)) ? xaEmitInitTopcode(topcode, allowskip, smod2, buf_6) : ((topcode === null) ? cons(buf_6, smod2) : xaEmitInitTopcode(
     topcode,
     true,
     smod2,
-    xaRtProWith(nslots, 0n, xaAsm(xaRtEpiOnto(buf_5), label(("xa_top_" + objpfx))))
+    xaRtProWith(nslots, 0n, xaAsm(xaRtEpiOnto(buf_6), label(("xa_top_" + objpfx))))
   )));
   const smod2b = tail(tpr);
-  const buf_6 = xaRtEpiOnto(head(tpr));
-  const opt = xaPeepholeForMod(reverse(buf_6), smod2b);
+  const buf_7 = xaRtEpiOnto(head(tpr));
+  const opt = xaPeepholeForMod(reverse(buf_7), smod2b);
   const smod3 = xaCmodUpd(smod2b, _code, null);
   return cons(smod3, opt);
+}
+
+/** Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`. */
+export function xaAirXaoX64InitIrAs(initlbl: unknown, allowskip: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+  return xaAirXaoX64InitIrAcr(initlbl, allowskip, cmod, topFn, fnLblMap, 0n);
 }
 
 /**
@@ -236,14 +504,11 @@ export function xaAirXaoX64ParMerge(resVec: unknown, idx: unknown, nchunks: unkn
   }
 }
 
-/**
- * Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
- * else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
- */
-export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown): unknown {
+/** Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers. */
+export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, checkP: unknown): unknown {
   const nfuncs = xaListLen(funcs);
-  if ((nfuncs < 32n)) {
-    return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, null, null);
+  if ((al_truthy(checkP) || (nfuncs < 32n))) {
+    return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, checkP, null);
   } else {
     const cmodp = ((modData === null) ? cmod : xaAirPreinternDataLoop(modData, cmod));
     const nworkers = 8n;
@@ -272,8 +537,8 @@ export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap
 }
 
 /**
- * Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
- * x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
+ * Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, optional -O2 / ACR passes,
+ * AIR lowering/opt, AIR x86-64 codegen for the portable or ACR runtime) into `XAO1` text or `XAO7` binary.
  */
 /** @caps (!jit !io !try) */
 export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown, xao7P: unknown, xmeP: unknown): unknown {
@@ -284,15 +549,21 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
+  const o2 = xaCliO2P();
+  const acrMode = xaCliAcrMode();
+  const preemptP = al_eq(acrMode, sym("acr"));
   const mod0a = xaCmodNew();
+  const cflags = ((al_truthy(noTc) || al_truthy(strictTc)) ? xaCflagsWithTc(null, noTc, strictTc) : null);
   const mod0b = (
-    (al_truthy(noTc) || al_truthy(strictTc))
-      ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
+    (al_truthy(o2) || al_truthy(noTc) || al_truthy(strictTc))
+      ? xaCmodUpd(mod0a, _o2, [o2, null, null, cflags])
       : mod0a
   );
-  const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
+  const mod0c = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(mod0b) : mod0b);
+  const mod0 = xaXaoCmodFpContract(xaCmodUpd(mod0c, _objpfx, objid));
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
+  const _ffi = xaFfiValidateMod(mod1a);
   const genRefs = xaXaoGenStdRefs(xaCmodXcmfuns(mod1a));
   const mod1 = xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
@@ -303,7 +574,9 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
       : xaCheckFnCapsMod(mod1s0, null)
   );
   const mod1f = xaInferFixparams(mod1s);
-  const mod1ty = xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f));
+  const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1f), xaCmodXcmfuns(mod1f), null) : null);
+  const mod1ty0 = (al_truthy(o2) ? xaAirPrepCmodCanonTail(mod1f, mres0, true) : xaInferTypesMod(mod1f));
+  const mod1ty = xaXaoEtaWrapEffpolyMod(mod1ty0);
   const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
   const extalist1 = xaXaoGenRefExterns(genRefs, localSet, extalist);
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
@@ -317,38 +590,53 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   const fnLblMapLoc = xaAirBuildFnLblMap(mod1ty, topFn);
   const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-  const lmod = xaAirOptCompileHmod(null, hmod);
+  const lmod0 = xaAirOptCompileHmod(null, hmod);
+  const lmod = (al_truthy(acrMode) ? xaXaoAcrRewriteLmod(lmod0, mod1ty, extSigs, preemptP) : lmod0);
+  const verifyIr = xaCliVerifyIrP();
+  const _verify = (
+    al_truthy(verifyIr)
+      ? xaAirM4bRequireVerified(xaAirVerifyModExtOpts(lmod, null, extSigs))
+      : true
+  );
   const lfuncs = xaAirModFuncs(lmod);
-  const fnLblMap = xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0n);
+  const fnLblMap1 = xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0n);
+  const fnLblMap = (al_truthy(acrMode) ? xaAcrAllBcloFnLbls(fnLblMap1) : fnLblMap1);
   const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, mod1ty);
   const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
-  const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b);
+  const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b, verifyIr);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
   const cmod0c1 = xaCmodUpd(nth(1n, uPl), _code, null);
   const tRes = (
     (tail(fSp) === null)
       ? xaAirOk([null, cmod0c1])
-      : xaAirXaoX64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1)
+      : xaAirXaoX64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1, verifyIr)
   );
   const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
   const tIrs = nth(0n, tPl);
   const cmod0c = xaCmodUpd(nth(1n, tPl), _code, null);
+  const jtblMap = (
+    al_truthy(preemptP)
+      ? xaAcrExtractJtblsPfx(xaCmodXcmdata(cmod0c), null, null, new Map(), (objid + "xjtbl_"))
+      : null
+  );
+  const uFlat = (
+    al_truthy(acrMode)
+      ? xaAirXaoX64FlattenIrsAcr(uIrs, head(fSp), cmod0c, objid, preemptP, jtblMap, null, 0n)
+      : cons(xaAirXaoX64FlattenIrs(uIrs, cmod0c, null), 0n)
+  );
+  const btEndLbl = (objid + "xbt_end");
+  const tFlat = (
+    al_truthy(acrMode)
+      ? xaAirXaoX64FlattenIrsAcr(tIrs, tail(fSp), cmod0c, objid, preemptP, jtblMap, xaAsm(head(uFlat), label(btEndLbl)), tail(uFlat))
+      : cons(xaAirXaoX64FlattenIrs(tIrs, cmod0c, xaAsm(head(uFlat), label(btEndLbl))), 0n)
+  );
   const hookIr = xaXaoOptHooksAirX64(localSet, forcehooks);
   const initlbl = ("xa_init_" + objid);
-  const ipr = xaAirXaoX64InitIrAs(initlbl, true, cmod0c, topFn, fnLblMap);
+  const ipr = xaAirXaoX64InitIrAcr(initlbl, true, cmod0c, topFn, fnLblMap, (al_truthy(acrMode) ? tail(tFlat) : 0n));
   const mod5 = head(ipr);
   const initIr = tail(ipr);
-  const btEndLbl = (objid + "xbt_end");
-  const codeForms = reverse(
-    xaRevPrepend(
-      initIr,
-      xaRevPrepend(
-        hookIr,
-        xaAirXaoX64FlattenIrs(tIrs, mod5, xaAsm(xaAirXaoX64FlattenIrs(uIrs, mod5, null), label(btEndLbl)))
-      )
-    )
-  );
+  const codeForms = reverse(xaRevPrepend(initIr, xaRevPrepend(hookIr, head(tFlat))));
   const tres0 = (al_truthy(xao7P) ? xaXaoEncTextBin(codeForms) : xaXaoEncText(codeForms));
   const utePr = xaXaoExtractUserTextEnd(nth(2n, tres0), btEndLbl, null);
   const userTextEnd = head(utePr);
@@ -366,11 +654,16 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
   const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao7P)) {
-    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd);
-  } else {
-    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
-  }
+  return xaXaoAbiDescEmit(
+    mod5,
+    lmod,
+    xao7P,
+    (
+      al_truthy(xao7P)
+        ? xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd)
+        : xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
+    )
+  );
 }
 
 /** Compile one x86-64 AIR module into text-format `XAO1`. */
@@ -393,9 +686,11 @@ export function xaCompileRtXaoAirX64Fmt(xao7P: unknown): unknown {
   const rtPr = xaAirRtFullModAndLblMap("x86-64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
+  const fpre = xaBeX64FpxPreconds(rtMod);
+  const proofLabels = mapPut(rtFnLblMap, sym("xa-fpx-runtime-preconditions"), fpre);
   const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
   const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
-  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0);
+  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), proofLabels, rtDm, cmod0, null);
   const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
   const rtIrs = nth(0n, rtPl);
   const cmod1 = xaCmodUpd(nth(1n, rtPl), _code, null);
@@ -426,7 +721,7 @@ export function xaCompileRtXaoAirX64Fmt(xao7P: unknown): unknown {
     rtCode,
     xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, null))
   );
-  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
+  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsX64(rtFnLblMap, fpre), defLbls, null);
   const rtData = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC);
   const tres = (al_truthy(xao7P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
   const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));
@@ -469,6 +764,217 @@ export function xaCompileRtXaoAirX64(): unknown {
 /** Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object. */
 export function xaCompileRtXao7AirX64(): unknown {
   return xaCompileRtXaoAirX64Fmt(true);
+}
+
+/** Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par). */
+export function xaXaoAcrRtManifest(): unknown {
+  const allForms = xaAppendFast(
+    xaAcrRtForms(),
+    xaAppendFast(xaAcrDioForms(), xaAppendFast(xaAcrReactorForms(), xaAcrParForms()))
+  );
+  const allSigs = xaAppendFast(
+    xaAcrRtExpectedSigs(),
+    xaAppendFast(
+      xaAcrDioExpectedSigs(),
+      xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs())
+    )
+  );
+  const allAsm = xaAppendFast(xaAcrRtAsmIr(), xaAcrReactorX64AsmIr());
+  const allRoots = xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(true));
+  const allData = xaAppendFast(
+    xaAcrRtDataIr(),
+    xaAppendFast(
+      xaAcrDioDataIr(),
+      xaAppendFast(xaAcrReactorDataIr(), xaAppendFast(xaAcrParDataIr(), xaAcrUringDataIr()))
+    )
+  );
+  const allDlbls = xaAppendFast(
+    xaAcrRtDataLabels(),
+    xaAppendFast(
+      xaAcrDioDataLabels(),
+      xaAppendFast(xaAcrReactorDataLabels(), xaAppendFast(xaAcrParDataLabels(), xaAcrUringDataLabels()))
+    )
+  );
+  const allRelocs = xaAppendFast(
+    xaAcrRtRelocTargets(),
+    xaAppendFast(
+      xaAcrDioRelocTargets(),
+      xaAppendFast(xaAcrReactorRelocTargets(), xaAcrParRelocTargets())
+    )
+  );
+  return xaAcrMkManifest(
+    "xa_acr_xao_runtime",
+    allForms,
+    allSigs,
+    null,
+    allAsm,
+    allRoots,
+    allData,
+    allDlbls,
+    allRelocs
+  );
+}
+
+/** Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing). */
+export function xaXaoAcrGcGate(ir: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    if (al_truthy(seen)) {
+      return reverse(acc);
+    } else {
+      throw new Error("acr-xao: rt_gc_entry call to rt_gc_run missing");
+    }
+  } else if ((al_equal(head(ir), [9n, "rt_gc_run"]) || al_equal(head(ir), ["call", "rt_gc_run"]))) {
+    return xaXaoAcrGcGate(tail(ir), true, cons([head(head(ir)), "rt_acr_gc_run"], acc));
+  } else {
+    return xaXaoAcrGcGate(tail(ir), seen, cons(head(ir), acc));
+  }
+}
+
+/** Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent). */
+export function xaXaoAcrPatchMaxFrame(xs: unknown, mf: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    throw new Error("acr-xao: acr_max_frame missing from ACR runtime .data");
+  } else if ((pairp(head(xs)) &&
+    al_equal(head(head(xs)), 0n) &&
+    al_equal(nth(1n, head(xs)), "acr_max_frame"))) {
+    if ((pairp(tail(xs)) && pairp(head(tail(xs))) && al_equal(head(head(tail(xs))), 46n))) {
+      return xaAppendFast(reverse(acc), cons(head(xs), cons([46n, mf], tail(tail(xs)))));
+    } else {
+      throw new Error("acr-xao: acr_max_frame is not followed by a quad");
+    }
+  } else {
+    return xaXaoAcrPatchMaxFrame(tail(xs), mf, cons(head(xs), acc));
+  }
+}
+
+/** Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation. */
+export function xaXaoAcrLowerRt(): unknown {
+  const man = xaXaoAcrRtManifest();
+  const manifest = xaAcrPrepareManifest(man);
+  const stockRaw = tail(manifest);
+  const vr = head(manifest);
+  if ((!al_truthy(xaAcrOkP(vr)))) {
+    throw new Error(tail(vr));
+  } else {
+    const vv = tail(vr);
+    const optData = nth(0n, vv);
+    const optRforms = nth(1n, vv);
+    const optSigs = nth(2n, vv);
+    const optLbls = nth(3n, vv);
+    const asmNorm = nth(4n, vv);
+    const dataNorm = xaXaoAcrPatchMaxFrame(nth(5n, vv), 4096n, null);
+    const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
+    const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
+    const optFns0 = xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs);
+    const optFns = xaAirLFixEffectsOpts(optFns0, true);
+    const _asmOk = xaAcrCheckAsmCalls(optFns, xaAcrManAsmRoots(man));
+    const optLmod = xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]);
+    const ver = xaAcrVerifyModPar(optLmod, true);
+    if ((nth(0n, ver) === null)) {
+      throw new Error(("acr-xao: optional AIR verification failed: " + xaBeX64JoinErrs(nth(1n, ver))));
+    } else {
+      return [optFns, optData, mergedLbls, asmNorm, dataNorm];
+    }
+  }
+}
+
+/**
+ * Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
+ * handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
+ */
+export function xaCompileRtAcrXaoAirX64Fmt(xao7P: unknown): unknown {
+  const rtPr = xaAirRtFullModAndLblMap("x86-64");
+  const rtMod = head(rtPr);
+  const rtFnLblMap = tail(rtPr);
+  const fpre = xaBeX64FpxPreconds(rtMod);
+  const proofLabels = mapPut(rtFnLblMap, sym("xa-fpx-runtime-preconditions"), fpre);
+  const acrRt = xaXaoAcrLowerRt();
+  const optFns = nth(0n, acrRt);
+  const optData = nth(1n, acrRt);
+  const mergedLbls = nth(2n, acrRt);
+  const asmNorm = nth(3n, acrRt);
+  const acrData = cons([xaOpId("align8")], nth(4n, acrRt));
+  const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
+  const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
+  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), proofLabels, rtDm, cmod0, null);
+  const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
+  const rtIrs = nth(0n, rtPl);
+  const cmod1a = xaCmodUpd(nth(1n, rtPl), _code, null);
+  const optDm = xaBeX64BuildDataMapLoop(optData, new Map());
+  const optRes = xaAirXaoX64CompilePar(optFns, optData, mergedLbls, optDm, cmod1a, null);
+  const optPl = (al_truthy(xaAirErrP(optRes)) ? (() => { throw new Error(tail(optRes)); })() : tail(optRes));
+  const optIrs = nth(0n, optPl);
+  const cmod1 = xaCmodUpd(nth(1n, optPl), _code, null);
+  const needInit = (
+    al_bool((!(xaCmodXcmquos(cmod1) === null))) ||
+    (al_bool((!(xaCmodXcmsymord(cmod1) === null))) || al_bool((!(xaCmodXcmbigord(cmod1) === null))))
+  );
+  const ipr = (
+    al_truthy(needInit)
+      ? xaAirXaoX64InitIrAs("xa_init__rt_", null, cmod1, "", new Map())
+      : cons(cmod1, null)
+  );
+  const cmod2 = head(ipr);
+  const initIr = tail(ipr);
+  const trampCode = xaAppendFast(xaXaoAcrGcGate(xaAirM4bTrampolineIr(), null, null), xaAirM4bJitCompatIr());
+  const rtCode0 = xaAirXaoX64FlattenIrs(optIrs, cmod2, xaAirXaoX64FlattenIrs(rtIrs, cmod2, xaRevPrepend(asmNorm, xaRevPrepend(trampCode, null))));
+  const rtCode = reverse((al_truthy(needInit) ? xaRevPrepend(initIr, rtCode0) : rtCode0));
+  const bcloRefs = mapKeys(xaAirRtBcloTable());
+  const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(cmod2)), cmod2, null);
+  const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(cmod2)), cmod2, g2);
+  const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(cmod2)), cmod2, g3);
+  const ec1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(cmod2)), cmod2, null);
+  const ec2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(cmod2)), cmod2, ec1);
+  const ec3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(cmod2)), cmod2, ec2);
+  const extraC = xaAppendFast(reverse(xaRevPrepend(reverse(xaCmodXcmdata(cmod2)), ec3)), acrData);
+  const rtData0 = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), extraC);
+  const defLbls = xaAirM4bCollectDataLbls(
+    rtCode,
+    xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, null))
+  );
+  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsX64(rtFnLblMap, fpre), defLbls, null);
+  const rtData = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC);
+  const tres = (al_truthy(xao7P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
+  const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));
+  const mres = [0n, "", null, null];
+  const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(rtData) : xaXaoEncData(rtData));
+  if (al_truthy(xao7P)) {
+    return xaXao7Format(
+      "_runtime",
+      (al_truthy(needInit) ? "xa_init__rt_" : null),
+      true,
+      tres,
+      gres,
+      mres,
+      cres,
+      null,
+      xaCmodNew(),
+      null,
+      0n
+    );
+  } else {
+    return xaXaoFormat(
+      "_runtime",
+      (al_truthy(needInit) ? "xa_init__rt_" : "NONE"),
+      tres,
+      gres,
+      mres,
+      cres,
+      null,
+      xaCmodNew(),
+      0n
+    );
+  }
+}
+
+/** Compile the x86-64 ACR runtime into a `_runtime` `XAO1` text object. */
+export function xaCompileRtAcrXaoAirX64(): unknown {
+  return xaCompileRtAcrXaoAirX64Fmt(null);
+}
+
+/** Compile the x86-64 ACR runtime into a `_runtime` `XAO7` binary object. */
+export function xaCompileRtAcrXao7AirX64(): unknown {
+  return xaCompileRtAcrXaoAirX64Fmt(true);
 }
 
 /** Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled. */
@@ -1615,7 +2121,7 @@ export function xaXifDefTriggers(defs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas. */
+/** Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records. */
 export function xaXifModTriggers(forms: unknown, seen: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return cons(seen, acc);
@@ -1623,7 +2129,10 @@ export function xaXifModTriggers(forms: unknown, seen: unknown, acc: unknown): u
     const f = head(forms);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      al_truthy((() => {
+        const hn = stringDowncase(al_str(head(f)));
+        return (al_equal(hn, "module") || al_equal(hn, "__xa_mod_meta"));
+      })()) &&
       pairp(tail(f)))) {
       const mp = stringDowncase(al_str(nth(1n, f)));
       if ((xaAvlGet(mp, seen) === null)) {
@@ -1785,23 +2294,64 @@ export function xaXifUdefsSigTypes(defs: unknown, acc: unknown): unknown {
 }
 
 /**
+ * Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
+ * so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
+ */
+/** @caps !jit */
+export function xaXifExpandMacForms(forms0: unknown, ifm: unknown, partial: unknown): unknown {
+  if ((partial === null)) {
+    return xaExpandProgramIf(forms0, ifm);
+  } else {
+    const forms1 = xaNtDesugarForms(forms0);
+    const forms = xaNormVecLits(forms1);
+    const _chk = xaCheckNoInternalSymsOnlyOpts(forms, null);
+    const _chkx = xaUmacChkNoXamDefs(forms);
+    const _nchk = xaModChkNestedModimp(forms);
+    const hasm = xaModHasFormsP(forms);
+    const mres = (
+      al_truthy(hasm)
+        ? xaExpandModulesWithModsExt(forms, xaModIfmTypes(ifm, null), xaModIfmMods(ifm, null), ifm, true)
+        : cons(forms, null)
+    );
+    const mforms = head(mres);
+    const impUnqual = tail(mres);
+    const _pchk = (al_truthy(hasm) ? xaModEnforcePrivs(mforms) : null);
+    const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
+    const _tmc = xaTrChkMacroCollide(mforms, ifm);
+    const startId = (xaUmacMaxMgLoop([mforms], 0n) + 1n);
+    const res = xaUmacRunPassCore(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual);
+    if (al_truthy(head(res))) {
+      const out0 = nth(0n, tail(res));
+      const hset = nth(1n, tail(res));
+      const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
+      const _chk2 = xaCheckNoInternalOpsOpts(out1, null);
+      return xaNtDesugarForms(xaUmacPruneDeadHelpers(out1, hset));
+    } else {
+      throw new Error(("Macro expansion error: " + tail(res)));
+    }
+  }
+}
+
+/**
  * Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
  * and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
  */
 /** @caps (!jit !try) */
 export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, partial: unknown, xmeP: unknown): unknown {
-  const tp0 = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
-  const forms0b = xaNtDesugarForms(head(tp0));
+  const tp0 = (al_truthy(xmeP) ? xaModXaoXmeMeta(forms0) : [forms0, null, null]);
+  const forms0b = xaNtDesugarForms(nth(0n, tp0));
   const _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, null, null));
   const hasMac = xaUmacHasDefmacroP(forms0b);
   const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0b));
-  const mforms0 = (al_truthy(hasMac) ? xaExpandProgramIf(forms0b, ifm) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0b, ifm, partial) : forms0b));
+  const mforms0 = (al_truthy(hasMac) ? xaXifExpandMacForms(forms0b, ifm, partial) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0b, ifm, partial) : forms0b));
   const uif = (al_truthy(xaModHasFormsP(forms0b)) ? xaModUnitIface(forms0b, ifm) : cons(null, null));
-  const modMetas = head(uif);
+  const xmeMods = nth(2n, tp0);
+  const modMetas = ((xmeMods === null) ? head(uif) : xaAppendFast(head(uif), xmeMods));
+  const xmePriv = nth(1n, tp0);
   const privmap = (
-    (tail(tp0) === null)
+    (xmePriv === null)
       ? tail(uif)
-      : xaModPrivUnion(xaAvlKeysStk([tail(tp0)], null), tail(tp0), tail(uif))
+      : xaModPrivUnion(xaAvlKeysStk([xmePriv], null), xmePriv, tail(uif))
   );
   const tares = xaTaXifExpandIf(mforms0, ifm);
   const mforms = head(tares);
@@ -1861,7 +2411,7 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
     tgen,
     xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)))
   );
-  const mtrig = xaXifModTriggers(forms0b, null, trigs0);
+  const mtrig = xaXifModTriggers(((xmeMods === null) ? forms0b : xaAppendFast(forms0b, xmeMods)), null, trigs0);
   const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
   const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
   const mlines = xaXifMetaLines(metas, null);
@@ -1878,7 +2428,8 @@ export function xaXifItemKindP(it: unknown, kind: unknown): unknown {
 
 /**
  * Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
- * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
+ * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`,
+ * and W13-C `abi-entry` records, which are no meta forms, to `xa-xif-abi-entry-stale-items`).
  */
 export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
   if ((items === null)) {
@@ -1888,7 +2439,8 @@ export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
     return xaXifPickItemMetas(tail(items), (
       (al_truthy(xaXifItemKindP(it, "xif-meta")) &&
         (!al_truthy(xaXifDbasePinItemP(it))) &&
-        (!(al_truthy(xaTgxMetaP(nth(1n, it))))))
+        (!(al_truthy(xaTgxMetaP(nth(1n, it))))) &&
+        (!al_truthy(xaXifAbiItemP(it))))
         ? cons(nth(1n, it), acc)
         : acc
     ));
@@ -2201,8 +2753,8 @@ export function xaXifApplySigsLoop(items: unknown, ifm: unknown, mod: unknown): 
   } else {
     const it = head(items);
     if (al_truthy(xaXifItemKindP(it, "xif-sig"))) {
-      const fx = xaTrdynStubFix(nth(3n, it), ifm, mod);
-      return xaXifApplySigsLoop(tail(items), ifm, xaXifApplySigIf(nth(1n, it), head(fx), ifm, tail(fx)));
+      const fx_2 = xaTrdynStubFix(nth(3n, it), ifm, mod);
+      return xaXifApplySigsLoop(tail(items), ifm, xaXifApplySigIf(nth(1n, it), head(fx_2), ifm, tail(fx_2)));
     } else if (al_truthy(xaXifItemKindP(it, "xif-ustd"))) {
       return xaXifApplySigsLoop(tail(items), ifm, xaScanPreMarkUserStd(nth(1n, it), mod));
     } else {
@@ -3108,6 +3660,7 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 138n:
     case 207n:
@@ -3167,6 +3720,20 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     {
       return xaLeanPushSib(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
     }
+    case 210n:
+    case 211n:
+    {
+      if ((!(numberp(nth(6n, ins)) &&
+        (!(f64p(nth(6n, ins)))) &&
+        (nth(6n, ins) >= 0n) &&
+        (nth(6n, ins) <= 3n)))) {
+        return xaLeanPushInvalid(op, acc);
+      } else if ((op === 210n)) {
+        return xaLeanPushSib(210n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+      } else {
+        return xaLeanPushSib(211n, nth(3n, ins), nth(1n, ins), nth(2n, ins), nth(5n, ins), nth(4n, ins), acc);
+      }
+    }
     case 190n:
     {
       if (al_truthy(xaBeX64RmwAluP(nth(5n, ins)))) {
@@ -3205,6 +3772,8 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 131n:
     case 161n:
     case 162n:
+    case 212n:
+    case 213n:
     {
       return xaLeanPushVex(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
@@ -3215,8 +3784,9 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
       return xaLeanPushVeximm(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 164n:
+    case 214n:
     {
-      return xaLeanPushVex(164n, nth(1n, ins), nth(2n, ins), nth(2n, ins), acc);
+      return xaLeanPushVex(op, nth(1n, ins), nth(2n, ins), nth(2n, ins), acc);
     }
     case 140n:
     {
@@ -3266,7 +3836,9 @@ export function xaLeanCollectRtVexLoop(insts: unknown, pos: unknown, vbase: unkn
       (op === 188n) ||
       (op === 190n) ||
       (op === 196n) ||
-      (op === 197n))) {
+      (op === 197n) ||
+      (op === 210n) ||
+      (op === 211n))) {
       const va = al_wrap((vbase + pos));
       const nacc = xaLeanInstChecks(ins, va, tbl, acc);
       return xaLeanCollectRtVexLoop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc);
@@ -3506,5 +4078,929 @@ export function xaCheckEncSizes(codeinsts: unknown): unknown {
   const tbl1 = nth(1n, rel);
   const rcode = nth(2n, rel);
   return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0n);
+}
+
+/**
+ * Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
+ * per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/w13c_abi_entry_test).
+ */
+export function xaIrEncTileHex(insts: unknown, lbls: unknown): unknown {
+  return xaIrEncTileLoop(insts, 0n, lbls, null);
+}
+
+/** Encoding loop of xa-ir-enc-tile-hex at address `pos`. */
+export function xaIrEncTileLoop(insts: unknown, pos: unknown, lbls: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return reverse(acc);
+  } else {
+    const chs = reverse(xaEncInstRaw(head(insts), pos, lbls, null));
+    return xaIrEncTileLoop(tail(insts), al_wrap((pos + xaEncChunksLen(chs, 0n))), lbls, cons(xaChunksToHexSafe(chs), acc));
+  }
+}
+
+/** SHA-256 round constants. */
+export function xaXifShaK(): unknown {
+  return [
+    1116352408n,
+    1899447441n,
+    3049323471n,
+    3921009573n,
+    961987163n,
+    1508970993n,
+    2453635748n,
+    2870763221n,
+    3624381080n,
+    310598401n,
+    607225278n,
+    1426881987n,
+    1925078388n,
+    2162078206n,
+    2614888103n,
+    3248222580n,
+    3835390401n,
+    4022224774n,
+    264347078n,
+    604807628n,
+    770255983n,
+    1249150122n,
+    1555081692n,
+    1996064986n,
+    2554220882n,
+    2821834349n,
+    2952996808n,
+    3210313671n,
+    3336571891n,
+    3584528711n,
+    113926993n,
+    338241895n,
+    666307205n,
+    773529912n,
+    1294757372n,
+    1396182291n,
+    1695183700n,
+    1986661051n,
+    2177026350n,
+    2456956037n,
+    2730485921n,
+    2820302411n,
+    3259730800n,
+    3345764771n,
+    3516065817n,
+    3600352804n,
+    4094571909n,
+    275423344n,
+    430227734n,
+    506948616n,
+    659060556n,
+    883997877n,
+    958139571n,
+    1322822218n,
+    1537002063n,
+    1747873779n,
+    1955562222n,
+    2024104815n,
+    2227730452n,
+    2361852424n,
+    2428436474n,
+    2756734187n,
+    3204031479n,
+    3329325298n
+  ];
+}
+
+/** 32-bit right rotation of `x` by `n`. */
+export function xaXifRotr(x: unknown, n: unknown): unknown {
+  return ((x >> (n & 63n)) | al_wrap(((x & al_wrap((al_wrap((1n << (n & 63n))) - 1n))) << (al_wrap((32n - n)) & 63n))));
+}
+
+/** Message bytes of string `s` (positions `i..`) consed in reverse onto `acc`. */
+export function xaXifShaBytes(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaXifShaBytes(s, al_wrap((i + 1n)), n, cons(al_at(s, i), acc));
+  }
+}
+
+/** `k` zero bytes consed onto `acc`. */
+export function xaXifShaZeros(k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaXifShaZeros(al_wrap((k - 1n)), cons(0n, acc));
+  }
+}
+
+/** Big-endian bytes of the 64-bit bit length `bits`, the last `k` of them consed onto `acc` (low byte first). */
+export function xaXifShaLen(bits: unknown, k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaXifShaLen((bits >> 8n), al_wrap((k - 1n)), cons((bits & 255n), acc));
+  }
+}
+
+/** Padded message of `s` as a byte vector (a multiple of 64 bytes). */
+export function xaXifShaPad(s: unknown): unknown {
+  const n = al_len(s);
+  const r0 = cons(128n, xaXifShaBytes(s, 0n, n, null));
+  const z = (al_wrap((56n - al_mod(al_wrap((n + 1n)), 64n))) & 63n);
+  const r1 = xaXifShaZeros(z, r0);
+  return xaAirListToVec(xaRevPrepend(r1, xaXifShaLen(al_wrap((n * 8n)), 8n, null)));
+}
+
+/** Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`. */
+export function xaXifShaW(m: unknown, off: unknown, t: unknown, ws: unknown): unknown {
+  if ((t < 16n)) {
+    return (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4n * t))))) << 24n)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 1n))))) << 16n)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 2n))))) << 8n)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 3n))))))));
+  } else {
+    const w2 = nth(1n, ws);
+    const w7 = nth(6n, ws);
+    const w15 = nth(14n, ws);
+    const w16 = nth(15n, ws);
+    const s0 = (xaXifRotr(w15, 7n) ^ (xaXifRotr(w15, 18n) ^ (w15 >> 3n)));
+    const s1 = (xaXifRotr(w2, 17n) ^ (xaXifRotr(w2, 19n) ^ (w2 >> 10n)));
+    return (al_wrap((al_wrap((w16 + s0)) + al_wrap((w7 + s1)))) & 4294967295n);
+  }
+}
+
+/** The 64 schedule words of the block at `off`, in reverse order. */
+export function xaXifShaSched(m: unknown, off: unknown, t: unknown, ws: unknown): unknown {
+  if ((t >= 64n)) {
+    return ws;
+  } else {
+    return xaXifShaSched(m, off, al_wrap((t + 1n)), cons(xaXifShaW(m, off, t, ws), ws));
+  }
+}
+
+/** Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`. */
+export function xaXifShaRounds(st: unknown, w: unknown, t: unknown, k: unknown): unknown {
+  if ((t >= 64n)) {
+    return st;
+  } else {
+    const a = nth(0n, st);
+    const b = nth(1n, st);
+    const c = nth(2n, st);
+    const d = nth(3n, st);
+    const e = nth(4n, st);
+    const f = nth(5n, st);
+    const g = nth(6n, st);
+    const h = nth(7n, st);
+    const s1 = (xaXifRotr(e, 6n) ^ (xaXifRotr(e, 11n) ^ xaXifRotr(e, 25n)));
+    const ch = ((e & f) ^ ((e ^ 4294967295n) & g));
+    const t1 = (al_wrap((al_wrap((h + s1)) + al_wrap((ch + al_wrap((al_vec_ref(k, t) + al_vec_ref(w, t))))))) & 4294967295n);
+    const s0 = (xaXifRotr(a, 2n) ^ (xaXifRotr(a, 13n) ^ xaXifRotr(a, 22n)));
+    const mj = ((a & b) ^ ((a & c) ^ (b & c)));
+    const t2 = (al_wrap((s0 + mj)) & 4294967295n);
+    return xaXifShaRounds([(al_wrap((t1 + t2)) & 4294967295n), a, b, c, (al_wrap((d + t1)) & 4294967295n), e, f, g], w, al_wrap((t + 1n)), k);
+  }
+}
+
+/** Pairwise 32-bit sums of state lists `xs` and `ys`. */
+export function xaXifShaAdd(xs: unknown, ys: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaXifShaAdd(tail(xs), tail(ys), cons((al_wrap((head(xs) + head(ys))) & 4294967295n), acc));
+  }
+}
+
+/** Hash state after the blocks of padded message `m` from byte offset `off`. */
+export function xaXifShaBlocks(m: unknown, off: unknown, hs: unknown, k: unknown): unknown {
+  if ((off >= al_len(m))) {
+    return hs;
+  } else {
+    const w = xaAirListToVec(reverse(xaXifShaSched(m, off, 0n, null)));
+    return xaXifShaBlocks(m, al_wrap((off + 64n)), xaXifShaAdd(hs, xaXifShaRounds(hs, w, 0n, k), null), k);
+  }
+}
+
+/** Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev. */
+export function xaXifShaHex8(x: unknown, i: unknown, acc: unknown): unknown {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaXifShaHex8(x, al_wrap((i - 1n)), cons(
+      al_sub("0123456789abcdef", ((x >> (al_wrap((4n * i)) & 63n)) & 15n), al_wrap((((x >> (al_wrap((4n * i)) & 63n)) & 15n) + 1n))),
+      acc
+    ));
+  }
+}
+
+/** Lowercase hex SHA-256 digest of the byte string `s`. */
+export function xaXifSha256Hex(s: unknown): unknown {
+  const hs = xaXifShaBlocks(xaXifShaPad(s), 0n, [
+    1779033703n,
+    3144134277n,
+    1013904242n,
+    2773480762n,
+    1359893119n,
+    2600822924n,
+    528734635n,
+    1541459225n
+  ], xaXifShaK());
+  return xaJoinRev(xaXifShaHexLoop(hs, null));
+}
+
+/** Hex digits of every state word of `hs`, consed in order for xa-join-rev. */
+export function xaXifShaHexLoop(hs: unknown, acc: unknown): unknown {
+  if ((hs === null)) {
+    return acc;
+  } else {
+    return xaXifShaHexLoop(tail(hs), xaXifShaHex8(head(hs), 7n, acc));
+  }
+}
+
+/** True for one record field `(key ...)` whose key is `k`. */
+export function xaXifAbiFieldP(f: unknown, k: unknown): unknown {
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), k)));
+}
+
+/** Field `(k ...)` of `abi-entry` record `m`, else nil. */
+export function xaXifAbiField(m: unknown, k: unknown): unknown {
+  if ((!pairp(m))) {
+    return null;
+  } else if (al_truthy(xaXifAbiFieldP(head(m), k))) {
+    return head(m);
+  } else {
+    return xaXifAbiField(tail(m), k);
+  }
+}
+
+/** True for an `(abi-entry ...)` record form. */
+export function xaXifAbiEntryP(m: unknown): unknown {
+  return (pairp(m) && (symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "abi-entry")));
+}
+
+/** Record fields of `m` (after the head and the two names) without the `obj` field. */
+export function xaXifAbiNoObj(fs: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaXifAbiFieldP(head(fs), "obj"))) {
+    return xaXifAbiNoObj(tail(fs), acc);
+  } else {
+    return xaXifAbiNoObj(tail(fs), cons(head(fs), acc));
+  }
+}
+
+/**
+ * `<h16>` of `abi-entry` record `m`: the first 16 hex digits of the SHA-256 of its canonical text without the
+ * worker symbol and the `obj` field.
+ */
+export function xaXifAbiEntryH16(m: unknown): unknown {
+  return al_sub((xaXifSha256Hex(xaStdFormatSexp(cons(sym("abi-entry"), cons(nth(1n, m), xaXifAbiNoObj(tail(tail(tail(m))), null)))))), 0n, 16n);
+}
+
+/** Hidden global alias `__air_w_<h16>_<name>` of `abi-entry` record `m`. */
+export function xaXifAbiEntryWsym(m: unknown): unknown {
+  return ("__air_w_" + (xaXifAbiEntryH16(m) + ("_" + nth(1n, m))));
+}
+
+/**
+ * Record of a finalized worker of `name` in provider module `prov`: its kind, ordered parameter and result reps,
+ * dropped guards `(I FACT)`, the importer-visible target triple and semantic options, and the provider object hash.
+ */
+export function xaXifAbiEntryMk(name: unknown, prov: unknown, kind: unknown, params: unknown, rets: unknown, dropped: unknown, target: unknown, opts: unknown, obj: unknown): unknown {
+  const m0 = [
+    sym("abi-entry"),
+    name,
+    "",
+    [sym("abi"), 1n],
+    [sym("provider"), prov],
+    [sym("target"), target],
+    [sym("opts"), opts],
+    [sym("obj"), obj],
+    [sym("worker-kind"), stringToSymbol(kind)],
+    cons(sym("params"), params),
+    cons(sym("rets"), rets),
+    cons(sym("dropped-guards"), dropped)
+  ];
+  return cons(sym("abi-entry"), cons(name, cons(xaXifAbiEntryWsym(m0), tail(tail(tail(m0))))));
+}
+
+/** XIF1 metadata line of record `m`. */
+export function xaXifAbiEntryLine(m: unknown): unknown {
+  return ("M " + (xaXifEscLine(xaStdFormatSexp(m)) + "\n"));
+}
+
+/** True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`). */
+export function xaXifAbiRepsP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((symbolp(head(xs)) &&
+    al_truthy((() => {
+      const r = al_str(head(xs));
+      return (al_equal(r, "val") || (al_equal(r, "i64") || al_equal(r, "f64")));
+    })()))) {
+    return xaXifAbiRepsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index. */
+export function xaXifAbiGuardsP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((pairp(head(xs)) && numberp(head(head(xs))) && (head(head(xs)) >= 0n) && pairp(tail(head(xs))))) {
+    return xaXifAbiGuardsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
+ * `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+ */
+export function xaXifAbiEntryValidP(m: unknown): unknown {
+  const ab = xaXifAbiField(m, "abi");
+  const pv = xaXifAbiField(m, "provider");
+  const tg = xaXifAbiField(m, "target");
+  const op = xaXifAbiField(m, "opts");
+  const ob = xaXifAbiField(m, "obj");
+  const wk = xaXifAbiField(m, "worker-kind");
+  const ps = xaXifAbiField(m, "params");
+  const rs = xaXifAbiField(m, "rets");
+  const dg = xaXifAbiField(m, "dropped-guards");
+  return (
+    al_truthy(xaXifAbiEntryP(m))
+      ? (
+        al_truthy(xaProperListP(m))
+          ? (
+            stringp(nth(1n, m))
+              ? (
+                stringp(nth(2n, m))
+                  ? (
+                    pairp(ab)
+                      ? (
+                        al_equal(nth(1n, ab), 1n)
+                          ? (
+                            pairp(pv)
+                              ? (
+                                stringp(nth(1n, pv))
+                                  ? (
+                                    (al_len(nth(1n, pv)) > 0n)
+                                      ? (
+                                        pairp(tg)
+                                          ? (
+                                            stringp(nth(1n, tg))
+                                              ? (
+                                                pairp(op)
+                                                  ? (
+                                                    stringp(nth(1n, op))
+                                                      ? (
+                                                        pairp(ob)
+                                                          ? (
+                                                            stringp(nth(1n, ob))
+                                                              ? (
+                                                                (al_len(nth(1n, ob)) === 64n)
+                                                                  ? (
+                                                                    pairp(wk)
+                                                                      ? (
+                                                                        al_truthy((() => {
+                                                                          const k = al_str(nth(1n, wk));
+                                                                          return (al_equal(k, "raw-f64") || (al_equal(k, "unchecked") || al_equal(k, "raw-f64+unchecked")));
+                                                                        })())
+                                                                          ? (
+                                                                            pairp(ps)
+                                                                              ? (
+                                                                                al_truthy(xaXifAbiRepsP(tail(ps)))
+                                                                                  ? (
+                                                                                    pairp(rs)
+                                                                                      ? (
+                                                                                        al_truthy(xaXifAbiRepsP(tail(rs)))
+                                                                                          ? (
+                                                                                            pairp(dg)
+                                                                                              ? (al_truthy(xaXifAbiGuardsP(tail(dg))) ? al_equal(nth(2n, m), xaXifAbiEntryWsym(m)) : null)
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True for an interface item `(xif-meta (abi-entry ...))`. */
+export function xaXifAbiItemP(it: unknown): unknown {
+  return (
+    al_truthy(xaXifItemKindP(it, "xif-meta"))
+      ? (pairp(tail(it)) ? xaXifAbiEntryP(nth(1n, it)) : null)
+      : null
+  );
+}
+
+/**
+ * Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
+ * longer matches the record), consed in order onto `acc`.
+ */
+export function xaXifAbiEntryStaleLoop(items: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else if ((al_truthy(xaXifAbiItemP(head(items))) &&
+    (!(al_truthy(xaXifAbiEntryValidP(nth(1n, head(items)))))))) {
+    return xaXifAbiEntryStaleLoop(tail(items), acc);
+  } else {
+    return xaXifAbiEntryStaleLoop(tail(items), cons(head(items), acc));
+  }
+}
+
+/**
+ * Interface items of an XAO unit without its stale XIF1 `abi-entry` records, so a rebuilt importer never depends on a
+ * stale record and calls the checked entry; items without any record come back unchanged (`eq`).
+ */
+export function xaXifAbiEntryStaleItems(items: unknown): unknown {
+  if (al_truthy(xaXifAbiAnyP(items))) {
+    return xaXifAbiEntryStaleLoop(items, null);
+  } else {
+    return items;
+  }
+}
+
+/** True when some item of `items` is an `abi-entry` record. */
+export function xaXifAbiAnyP(items: unknown): unknown {
+  if ((items === null)) {
+    return null;
+  } else if (al_truthy(xaXifAbiItemP(head(items)))) {
+    return true;
+  } else {
+    return xaXifAbiAnyP(tail(items));
+  }
+}
+
+/**
+ * XIF1 `abi-entry` self-test: SHA-256 known answers (empty, `abc`, the 56-byte two-block vector, 64 `a`s), a built
+ * record validates and its alias carries the recomputed `<h16>` (independent of `obj`, dependent on the provider), tampered or foreign-version records are invalid,
+ * and the stale filter drops exactly the invalid records. Returns the failing labels (nil when all pass).
+ */
+export function xaXifAbiEntrySelftest(): unknown {
+  const obj = "0000000000000000000000000000000000000000000000000000000000000000";
+  const r = xaXifAbiEntryMk("rows", "m1", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0n, [sym("len-lin"), 1n, [1n, 1n]]]], "x86_64-linux", "o2", obj);
+  const r2 = xaXifAbiEntryMk("rows", "m2", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0n, [sym("len-lin"), 1n, [1n, 1n]]]], "x86_64-linux", "o2", obj);
+  const badName = cons(sym("abi-entry"), cons("other", tail(tail(r))));
+  const badAbi = xaXifAbiStSet(r, "abi", [sym("abi"), 2n]);
+  const items = [
+    [sym("xif-meta"), r],
+    [sym("xif-sig"), "f", 1n, null],
+    [sym("xif-meta"), badName],
+    [sym("xif-meta"), badAbi]
+  ];
+  const cs = [
+    cons(
+      "sha-empty",
+      al_equal(xaXifSha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    ),
+    cons(
+      "sha-abc",
+      al_equal(xaXifSha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    ),
+    cons(
+      "sha-2blk",
+      al_equal(xaXifSha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    ),
+    cons(
+      "sha-64a",
+      al_equal(xaXifSha256Hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    ),
+    cons("valid", xaXifAbiEntryValidP(r)),
+    cons("alias", al_equal(nth(2n, r), ("__air_w_" + (xaXifAbiEntryH16(r) + "_rows")))),
+    cons(
+      "obj-free-h16",
+      al_equal(xaXifAbiEntryH16(r), xaXifAbiEntryH16(xaXifAbiStSet(r, "obj", [sym("obj"), "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"])))
+    ),
+    cons(
+      "provider-h16",
+      (al_truthy(xaXifAbiEntryValidP(r2)) ? al_bool((!(al_equal(nth(2n, r), nth(2n, r2))))) : null)
+    ),
+    cons(
+      "no-provider",
+      al_bool((!(al_truthy(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", [sym("provider"), ""]))))))
+    ),
+    cons("tampered", al_bool((!al_truthy(xaXifAbiEntryValidP(badName))))),
+    cons("version", al_bool((!al_truthy(xaXifAbiEntryValidP(badAbi))))),
+    cons("stale", al_equal(xaXifAbiEntryStaleItems(items), [head(items), nth(1n, items)])),
+    cons(
+      "no-records-eq",
+      (() => {
+        const xs = [[sym("xif-sig"), "f", 1n, null]];
+        return al_eq(xaXifAbiEntryStaleItems(xs), xs);
+      })()
+    )
+  ];
+  return xaXifAbiStFails(cs, null);
+}
+
+/** Record `m` with its field `k` replaced by `f`. */
+export function xaXifAbiStSet(m: unknown, k: unknown, f: unknown): unknown {
+  return cons(
+    head(m),
+    cons(nth(1n, m), cons(nth(2n, m), xaXifAbiStSetLoop(tail(tail(tail(m))), k, f, null)))
+  );
+}
+
+/** Field replacement loop of xa-xif-abi-st-set. */
+export function xaXifAbiStSetLoop(fs: unknown, k: unknown, f: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaXifAbiFieldP(head(fs), k))) {
+    return xaXifAbiStSetLoop(tail(fs), k, f, cons(f, acc));
+  } else {
+    return xaXifAbiStSetLoop(tail(fs), k, f, cons(head(fs), acc));
+  }
+}
+
+/** Labels of the failing `(label . ok)` cases of `cs`. */
+export function xaXifAbiStFails(cs: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(tail(head(cs)))) {
+    return xaXifAbiStFails(tail(cs), acc);
+  } else {
+    return xaXifAbiStFails(tail(cs), cons(head(head(cs)), acc));
+  }
+}
+
+/** Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input). */
+export function xaXaoParseUidLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaXaoParseUidLoop(s, al_wrap((i + 1n)), n, ((acc * 10n) + (c - 48n)));
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/** Convert a unit-index string argument into its non-negative integer unit id. */
+export function xaXaoParseUid(s: unknown): unknown {
+  if ((stringp(s) && (al_len(s) > 0n))) {
+    return xaXaoParseUidLoop(s, 0n, al_len(s), 0n);
+  } else {
+    return 0n;
+  }
+}
+
+/** Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears. */
+export function xaXaoUnitHasImportStk(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else if ((pairp(head(stk)) === null)) {
+    return xaXaoUnitHasImportStk(tail(stk));
+  } else {
+    const f = head(head(stk));
+    const rest = tail(head(stk));
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "import"))) {
+      return true;
+    } else if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      pairp(tail(f)))) {
+      return xaXaoUnitHasImportStk(cons(tail(tail(f)), cons(rest, tail(stk))));
+    } else {
+      return xaXaoUnitHasImportStk(cons(rest, tail(stk)));
+    }
+  }
+}
+
+/** Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration. */
+export function xaXaoUnitHasImportP(forms: unknown): unknown {
+  return xaXaoUnitHasImportStk([forms]);
+}
+
+/** Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set. */
+export function xaXaoModExportSet(body: unknown, acc: unknown): unknown {
+  if ((pairp(body) === null)) {
+    return acc;
+  } else {
+    const f = head(body);
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "export"))) {
+      return xaXaoModExportSet(tail(body), xaXaoModExportSyms(tail(f), acc));
+    } else {
+      return xaXaoModExportSet(tail(body), acc);
+    }
+  }
+}
+
+/** Insert each symbol in an `(export ...)` tail into `acc`. */
+export function xaXaoModExportSyms(xs: unknown, acc: unknown): unknown {
+  if ((pairp(xs) === null)) {
+    return acc;
+  } else {
+    const x = head(xs);
+    return xaXaoModExportSyms(tail(xs), ((symbolp(x) && (!(x === null))) ? xaAvlPut(stringDowncase(al_str(x)), true, acc) : acc));
+  }
+}
+
+/** Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating. */
+export function xaXaoModBodyExpMacP(body: unknown, exps: unknown): unknown {
+  if ((pairp(body) === null)) {
+    return null;
+  } else {
+    const f = head(body);
+    if (al_truthy(xaUmacFormIsDefmacroP(f))) {
+      if (((xaProperListP(f) === null) || (xaListLen(f) < 4n) || (symbolp(nth(1n, f)) === null))) {
+        return true;
+      } else {
+        const mnm = stringDowncase(al_str(nth(1n, f)));
+        const allS = xaUmacAllSymsLoop([tail(tail(tail(f)))], null);
+        if ((al_truthy(xaUmacReservedP(mnm)) ||
+          (!(xaAvlGet(mnm, exps) === null)) ||
+          al_truthy(xaXaoSymInListP("defmacro", allS)))) {
+          return true;
+        } else {
+          return xaXaoModBodyExpMacP(tail(body), exps);
+        }
+      }
+    } else if (al_truthy(xaUmacHasDefmacroP([f]))) {
+      return true;
+    } else {
+      return xaXaoModBodyExpMacP(tail(body), exps);
+    }
+  }
+}
+
+/** Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`. */
+export function xaXaoUnitHasExpMacP(forms: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    if (al_truthy(xaUmacFormIsDefmacroP(f))) {
+      return true;
+    } else if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)))) {
+      const body = tail(tail(f));
+      if (al_truthy(xaXaoModBodyExpMacP(body, xaXaoModExportSet(body, null)))) {
+        return true;
+      } else {
+        return xaXaoUnitHasExpMacP(tail(forms));
+      }
+    } else if (al_truthy(xaUmacHasDefmacroP([f]))) {
+      return true;
+    } else {
+      return xaXaoUnitHasExpMacP(tail(forms));
+    }
+  }
+}
+
+/** True only for non-overridable syntax/special forms that cannot be shadowed by top-level user definitions. */
+export function xaXaoSpecialFormP(nm: unknown): unknown {
+  return al_or(
+    xaStrIn(
+      nm,
+      "t",
+      "nil",
+      "quote",
+      "quasiquote",
+      "unquote",
+      "unquote-splicing",
+      "if",
+      "cond",
+      "let",
+      "let*",
+      "progn"
+    ),
+    () => xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values")
+  );
+}
+
+/** Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings. */
+export function xaXaoCollectPubDefs(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    if ((acc === null)) {
+      return null;
+    } else {
+      return xaAvlKeysStk([acc], null);
+    }
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_truthy(xaProperListP(f)) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(al_str(head(f)));
+      if (((al_equal(hn, "def") || al_equal(hn, "defun")) && (!(xaDefHdrName(nth(1n, f)) === null)))) {
+        return xaXaoCollectPubDefs(tail(forms), xaAvlPut(stringDowncase(al_str(xaDefHdrName(nth(1n, f)))), true, acc));
+      } else if (((al_equal(hn, "struct") || al_equal(hn, "defstruct")) &&
+        (symbolp(nth(1n, f)) || (pairp(nth(1n, f)) && symbolp(head(nth(1n, f))))))) {
+        const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
+        const sn = nth(0n, hinfo);
+        const fields = xaMacStructFieldsInWith(f, null, xaStrListToAvl(nth(2n, hinfo), null));
+        const __th_1 = xaAvlPut(
+          ("@t:" + sn),
+          true,
+          xaAvlPut(sn, true, xaAvlPut(("make-" + sn), true, xaAvlPut((sn + "-p"), true, acc)))
+        );
+        const __th_2 = xaUmacAddStructOps(sn, fields, true, __th_1);
+        return xaXaoCollectPubDefs(tail(forms), __th_2);
+      } else if ((al_equal(hn, "data") &&
+        (xaListLen(f) >= 3n) &&
+        (symbolp(nth(1n, f)) || (pairp(nth(1n, f)) && symbolp(head(nth(1n, f))))))) {
+        const tn = nth(0n, xaParseTypeHdr(nth(1n, f), "Data error"));
+        const __th_1 = xaAvlPut(("@t:" + tn), true, xaAvlPut(tn, true, xaAvlPut((tn + "-p"), true, acc)));
+        const __th_2 = xaUmacAddDataOps(tail(tail(f)), true, __th_1);
+        const __th_3 = xaXaoAddDataTypeTags(tail(tail(f)), __th_2);
+        return xaXaoCollectPubDefs(tail(forms), __th_3);
+      } else if ((al_equal(hn, "type") &&
+        al_equal(xaListLen(f), 3n) &&
+        (symbolp(nth(1n, f)) || (pairp(nth(1n, f)) && symbolp(head(nth(1n, f))))))) {
+        const tn = nth(0n, xaParseTypeHdr(nth(1n, f), "Type error"));
+        return xaXaoCollectPubDefs(tail(forms), xaAvlPut(("@t:" + tn), true, xaAvlPut(tn, true, acc)));
+      } else {
+        return xaXaoCollectPubDefs(tail(forms), acc);
+      }
+    } else {
+      return xaXaoCollectPubDefs(tail(forms), acc);
+    }
+  }
+}
+
+/** Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`. */
+export function xaXaoCollectTodoExtRefs(todo: unknown, hmap: unknown, tmap: unknown, mmap: unknown, acc: unknown): unknown {
+  if ((todo === null)) {
+    return acc;
+  } else {
+    const it = head(todo);
+    const nm = tail(it);
+    const skip = (
+      al_truthy(head(it))
+        ? (
+          (!(xaAvlGet(nm, tmap) === null))
+            ? true
+            : xaStrIn(
+              nm,
+              "i64",
+              "f64",
+              "bool",
+              "str",
+              "sym",
+              "any",
+              "vec",
+              "list",
+              "map",
+              "pair",
+              "pvec",
+              "slice",
+              "fn"
+            )
+        )
+        : (
+          (!(xaAvlGet(nm, hmap) === null))
+            ? true
+            : ((!(xaAvlGet(nm, mmap) === null)) ? true : xaXaoSpecialFormP(nm))
+        )
+    );
+    return xaXaoCollectTodoExtRefs(tail(todo), hmap, tmap, mmap, (al_truthy(skip) ? acc : xaAvlPut(nm, true, acc)));
+  }
+}
+
+/** Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers. */
+export function xaXaoCollectHelpersExtRefs(helpers: unknown, hmap: unknown, tmap: unknown, mmap: unknown, acc: unknown): unknown {
+  if ((helpers === null)) {
+    if ((acc === null)) {
+      return null;
+    } else {
+      return xaAvlKeysStk([acc], null);
+    }
+  } else {
+    const hf = tail(head(helpers));
+    const hhd = ((pairp(hf) && symbolp(head(hf))) ? stringDowncase(al_str(head(hf))) : "");
+    const isDef = (
+      al_equal(hhd, "def") ||
+      (al_equal(hhd, "defun") || (al_equal(hhd, "def-") || al_equal(hhd, "defun-local")))
+    );
+    const hbody = (al_truthy(isDef) ? nth(4n, xaSplitDefunSig(tail(tail(tail(hf))))) : null);
+    const hlex = (al_truthy(isDef) ? xaUmacBindPsAvl(nth(2n, hf), null) : null);
+    const hsyms0 = (
+      al_truthy(isDef)
+        ? xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, null), null), null)
+        : null
+    );
+    const hsyms = xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0);
+    const acc1 = xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc);
+    const acc2 = (
+      al_truthy(isDef)
+        ? xaXaoPutTypeExtSyms(xaUmacAllSymsLoop([hbody], null), hmap, tmap, acc1)
+        : acc1
+    );
+    return xaXaoCollectHelpersExtRefs(tail(helpers), hmap, tmap, mmap, acc2);
+  }
+}
+
+/**
+ * Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
+ * for incremental per-unit prelude assembly in `alien-link`.
+ */
+/** @caps !jit */
+export function xaXaoUnitPreludeSlice(uforms: unknown, uidStr: unknown): unknown {
+  const u0 = xaNormVecLits(uforms);
+  const _chk1 = xaCheckNoInternalSymsOnly(u0);
+  const _chk2 = xaModChkNestedModimp(u0);
+  const _chk3 = xaUmacChkNoXamPreOnly(u0);
+  const typesAvl = xaModPrescanTypes(u0, null);
+  const types = (
+    (typesAvl === null)
+      ? null
+      : xaXaoPreTypeEntries(xaAvlKeysStk([typesAvl], null), typesAvl, null)
+  );
+  const hasm = xaModHasFormsP(u0);
+  const mods = (al_truthy(hasm) ? xaXaoModMetasToEntries(head(xaModUnitIface(u0, null)), null) : null);
+  const pubDefs = xaXaoCollectPubDefs(u0, null);
+  if ((xaUmacHasDefmacroP(u0) === null)) {
+    return [[sym("xao-unit-pre"), types, mods, null, null, null, pubDefs, null]];
+  } else if ((xaXaoUnitHasExpMacP(u0) === null)) {
+    const pr = xaXaoPrivMacExtRefs(u0, typesAvl);
+    return [[sym("xao-unit-pre"), types, mods, null, null, tail(pr), pubDefs, head(pr)]];
+  } else if (al_truthy(xaXaoUnitHasImportP(u0))) {
+    return [[sym("xao-unit-pre"), types, mods, true, null, true, pubDefs, null]];
+  } else {
+    const uid = xaXaoParseUid(uidStr);
+    const p1 = xaXaoPass1Units([u0], uid, null, null, typesAvl, null);
+    const p2 = xaXaoPass2Units(tail(p1), head(p1), null, null, null, null, cons(null, null), null);
+    const tmacs0 = nth(0n, p2);
+    const hmap = nth(1n, p2);
+    const tmap = nth(2n, p2);
+    const pubRaw = tail(nth(3n, p2));
+    if ((tmacs0 === null)) {
+      return [
+        [
+          sym("xao-unit-pre"),
+          types,
+          mods,
+          null,
+          null,
+          null,
+          pubDefs,
+          (al_truthy(hasm) ? head(xaXaoPrivMacExtRefs(u0, typesAvl)) : null)
+        ]
+      ];
+    } else if ((!(xaXaoMacgenSet(tmacs0, null) === null))) {
+      return [[sym("xao-unit-pre"), types, mods, true, null, true, pubDefs, null]];
+    } else {
+      const mmap0 = xaXaoIndexMacMap(tmacs0, null);
+      const todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, null);
+      const helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, cons(null, null), cons(null, null), null, null);
+      const ext0 = xaXaoCollectMacTypeExtRefs(
+        tmacs0,
+        hmap,
+        tmap,
+        xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, null)
+      );
+      const extRefs = xaAppendFast(
+        xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
+        (al_truthy(hasm) ? head(xaXaoPrivMacExtRefs(u0, typesAvl)) : null)
+      );
+      const pal = xaXaoCollectPubAliases(helpers0, pubRaw, null, null);
+      const items = xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), null);
+      return [[sym("xao-unit-pre"), types, mods, true, xaAppendFast(items, tail(pal)), null, pubDefs, extRefs]];
+    }
+  }
 }
 

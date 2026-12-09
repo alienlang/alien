@@ -1,0 +1,1133 @@
+/-
+OsCapstoneBridge.lean -- Compositional Lean 4.36.0 bridge proofs (C1..C7) for the
+AlienOS Capstone (`CAPSTONE-KVM-V1`), directly over the extracted Typed Alien-S leaves
+in `ExtractedUnified.lean` and the domain refinement proofs in `UnifiedRefinementProofs.lean`.
+
+Init-only Lean 4.36.0, 0 sorry, zero custom axioms, zero opaque/instance, zero native_decide/bv_decide.
+-/
+import ExtractedUnified
+import UnifiedRefinementProofs
+
+namespace AlienOSCapstoneBridge
+
+open AlienOSUnifiedExtract
+
+/-! ## Section 0: Shared BitVec & Option Helpers -/
+
+private theorem option_bind_eq_some {α β : Type} {o : Option α} {f : α → Option β} {y : β} :
+    Option.bind o f = some y ↔ ∃ x, o = some x ∧ f x = some y := by
+  cases o <;> simp
+
+private theorem slt_eq_false_iff (a b : W) : BitVec.slt a b = false ↔ b.toInt ≤ a.toInt := by
+  rw [BitVec.slt_eq_decide]
+  by_cases h : a.toInt < b.toInt
+  · simp [h]
+  · simp [h]; omega
+
+private theorem sle_eq_false_iff (a b : W) : BitVec.sle a b = false ↔ b.toInt < a.toInt := by
+  rw [BitVec.sle_eq_decide]
+  by_cases h : a.toInt ≤ b.toInt
+  · simp [h]
+  · simp [h]; omega
+
+private theorem not_eq_true_iff (b : Bool) : (¬(b = true)) ↔ b = false := by
+  cases b <;> simp
+
+private theorem if_eq_some_elim {α : Type} {c : Bool} {t e : Option α} {y : α}
+    (h : (if c = true then t else e) = some y) :
+    (c = true ∧ t = some y) ∨ (c = false ∧ e = some y) := by
+  cases c
+  · exact Or.inr ⟨rfl, h⟩
+  · exact Or.inl ⟨rfl, h⟩
+
+private theorem sle_eq_true_iff (a b : W) : BitVec.sle a b = true ↔ a.toInt ≤ b.toInt := by
+  rw [BitVec.sle_eq_decide]; simp
+
+private theorem bne_eq_false_iff (a b : W) : (a != b) = false ↔ a = b := by
+  constructor
+  · intro h; exact of_decide_eq_true (by simpa [bne] using h)
+  · intro h; subst h; simp
+
+private theorem beq_eq_false_iff (a b : W) : (a == b) = false ↔ a ≠ b := by
+  constructor
+  · intro h heq; subst heq; simp at h
+  · intro h; exact beq_false_of_ne h
+
+/-- Fast O(1)-lookup word-addressed `Slice` constructor for concrete witness proofs. -/
+def mkWordSlice (len : W) (wordAt : Nat → W) : Slice :=
+  { len := len
+    mem := fun j => BitVec.ofNat 8 ((wordAt (j / 8)).toNat >>> (8 * (j % 8))) }
+
+/-! ## Section 1: C1..C4 Compositional Kernel Invariants -/
+
+/-- **C1 (Trusted-Overlay Non-Spoofing)**: any client draw admitted by `vgpu_rect_safe`
+against the `320x168` client surface stays strictly inside `x < 320, y < 168` (disjoint
+from trusted chrome rows `168..199`), and any rectangle overlapping `y + h > 168` is
+rejected (`some 0`). -/
+theorem capstone_c1_overlay_non_spoofing (xy wh : W) :
+    (vgpu_rect_safe xy wh ((320 : W) ||| ((168 : W) <<< 16)) = some (1 : W) →
+      ∀ px py : Nat,
+        ((xy &&& (65535 : W)).toNat ≤ px ∧ px < (xy &&& (65535 : W)).toNat + (wh &&& (65535 : W)).toNat) →
+        (((xy >>> 16) &&& (65535 : W)).toNat ≤ py ∧ py < ((xy >>> 16) &&& (65535 : W)).toNat + ((wh >>> 16) &&& (65535 : W)).toNat) →
+        px < 320 ∧ py < 168) ∧
+    (168 < ((xy >>> 16) &&& (65535 : W)).toNat + ((wh >>> 16) &&& (65535 : W)).toNat →
+      vgpu_rect_safe xy wh ((320 : W) ||| ((168 : W) <<< 16)) = some (0 : W)) :=
+  ⟨fun hok px py hx hy => vgpu_rect_safe_client_never_touches_chrome xy wh hok px py hx hy,
+   fun hspoof => vgpu_rect_safe_rejects_chrome_spoof xy wh hspoof⟩
+
+/-- **C2a (Cap32 Live-Slot Refusal)**: `cap32_mint` refuses to overwrite any live slot
+(`(cur_fl &&& 1) != 0`), returning `-1` with zero mutation of `tbl`. -/
+theorem capstone_c2_cap32_live_slot_refused (tbl objs tbl' : Slice) (slot_oid rf cur_fl h : W)
+    (hfl : tbl.load ((slot_oid &&& (4294967295 : W)) <<< 5) 26 2 = some cur_fl)
+    (hlive : (cur_fl &&& (1 : W)) != (0 : W))
+    (hmint : cap32_mint tbl objs slot_oid rf = some (h, tbl')) :
+    h = (-1 : W) ∧ tbl' = tbl :=
+  cap32_mint_live_slot_fails_closed tbl objs tbl' slot_oid rf cur_fl h hfl hlive hmint
+
+/-- **C2b (Cap32 One-Shot Single-Use & ABA Non-Forgery)**: composing `cap32_mint_oneshot_single_use`
+and `cap32_revoke_then_remint_rejects_stale_aba`:
+1. Any one-shot handle minted by `cap32_mint` cannot be consumed twice.
+2. Any stale handle from before `cap32_revoke_slot` + `cap32_mint` is rejected (`some (0, tbl2)`). -/
+theorem capstone_c2_cap32_oneshot_aba :
+    (∀ (tbl objs tbl1 tbl2 : Slice) (slot_oid rf h req req2 : W),
+      cap32_mint tbl objs slot_oid rf = some (h, tbl1) →
+      h ≠ (-1 : W) →
+      ((rf >>> 32) &&& (2 : W)) != (0 : W) →
+      cap32_check_consume tbl1 objs h req = some ((1 : W), tbl2) →
+      cap32_check_consume tbl2 objs h req2 = some ((0 : W), tbl2)) ∧
+    (∀ (tbl objs tbl1 tbl2 : Slice) (slot slot_oid rf h_new req se : W),
+      tbl.load (slot <<< 5) 20 4 = some se →
+      cap32_revoke_slot tbl slot = some ((0 : W), tbl1) →
+      (slot_oid &&& (4294967295 : W)) = slot →
+      cap32_mint tbl1 objs slot_oid rf = some (h_new, tbl2) →
+      cap32_check_consume tbl2 objs (slot ||| (se <<< 32)) req = some ((0 : W), tbl2)) :=
+  ⟨fun tbl objs tbl1 tbl2 slot_oid rf h req req2 hm hne ho hc =>
+     cap32_mint_oneshot_single_use tbl objs tbl1 tbl2 slot_oid rf h req req2 hm hne ho hc,
+   fun tbl objs tbl1 tbl2 slot slot_oid rf h_new req se hse hrev hs hm =>
+     cap32_revoke_then_remint_rejects_stale_aba tbl objs tbl1 tbl2 slot slot_oid rf h_new req se hse hrev hs hm⟩
+
+/-- **C3 (Linear Moved-Page Tombstone & W^X)**: `upt_map` rejects any `W|X` mapping (`-3`)
+without mutating `pt`, and `upt_tomb` permanently marks a moved page so subsequent
+`upt_lookup` returns `-2` and repeated `upt_tomb` returns `(-2, pt')`. -/
+theorem capstone_c3_linear_tombstone_wx :
+    (∀ (pt : Slice) (va phys flags : W),
+      BitVec.slt pt.len (4096 : W) = false →
+      BitVec.ult va (1073741824 : W) = false →
+      BitVec.ule (1075838976 : W) va = false →
+      (va &&& (4095 : W)) = (0 : W) →
+      (flags &&& (3 : W)) = (3 : W) →
+      upt_map pt va phys flags = some ((-3 : W), pt)) ∧
+    (∀ (pt pt' : Slice) (va r need_w : W),
+      upt_tomb pt va = some (r, pt') →
+      r ≠ (-1 : W) → r ≠ (-2 : W) →
+      upt_lookup pt' va need_w = some ((-2 : W)) ∧ upt_tomb pt' va = some ((-2 : W), pt')) :=
+  ⟨fun pt va phys flags h1 h2 h3 h4 h5 => upt_map_wx_rejected pt va phys flags h1 h2 h3 h4 h5,
+   fun pt pt' va r need_w ht h1 h2 => upt_tomb_marks_moved_and_blocks_reuse pt pt' va r need_w ht h1 h2⟩
+
+/-- **C4 (Capability Grant No-Escalation & Monotonic Slot-Epoch)**:
+composes `cap_grant_attenuates_and_strips_grant`, `cap_grant_slot_epoch_monotonic`,
+and `cap_grant_saturated_slot_epoch_fails_closed`. -/
+theorem capstone_c4_grant_no_escalation_monotonic :
+    (∀ (caps objs caps' : Slice) (route mask r : W),
+      cap_grant caps objs route mask = some (r, caps') →
+      r ≠ (-1 : W) →
+      ((r &&& mask) = r ∧ (r &&& (32 : W)) = (0 : W)) ∧
+      ∃ prev : W,
+        caps.load ((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)) 20 4 = some prev ∧
+        (0 : Int) ≤ prev.toInt ∧ prev.toInt < 2147483646 ∧
+        caps'.load ((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)) 20 4 = some (prev + (1 : W))) ∧
+    (∀ (caps objs caps' : Slice) (route mask r prev : W),
+      caps.load ((((route >>> 16) &&& (255 : W)) <<< 10) + ((route &&& (255 : W)) <<< 5)) 20 4 = some prev →
+      (prev.toInt < 0 ∨ 2147483646 ≤ prev.toInt) →
+      cap_grant caps objs route mask = some (r, caps') →
+      r = (-1 : W) ∧ caps' = caps) :=
+  ⟨fun caps objs caps' route mask r hg hok =>
+     ⟨cap_grant_attenuates_and_strips_grant caps objs caps' route mask r hg hok,
+      cap_grant_slot_epoch_monotonic caps objs caps' route mask r hg hok⟩,
+   fun caps objs caps' route mask r prev hp hb hg =>
+     cap_grant_saturated_slot_epoch_fails_closed caps objs caps' route mask r prev hp hb hg⟩
+
+/-! ## Section 2: C4b AlienNet Extracted Leaf Specifications -/
+
+/-- **C4b.1 (`os_net_zone_v4` classification)**:
+- `169.254/16` (link-local/cloud metadata) and `100.100.100.200` -> `some 0` (reserved).
+- `127/8` (valid octets) -> `some 1` (loopback).
+- `10/8`, `100.64/10` (except `100.100.100.200`), `172.16/12`, `192.168/16` -> `some 2` (private). -/
+theorem capstone_c4b_net_zone_v4_classifies (a b c d : W)
+    (ha : (0 : Int) ≤ a.toInt ∧ a.toInt ≤ 255)
+    (hb : (0 : Int) ≤ b.toInt ∧ b.toInt ≤ 255)
+    (hc : (0 : Int) ≤ c.toInt ∧ c.toInt ≤ 255)
+    (hd : (0 : Int) ≤ d.toInt ∧ d.toInt ≤ 255) :
+    (a = (169 : W) ∧ b = (254 : W) → os_net_zone_v4 a b c d = some (0 : W)) ∧
+    (a = (100 : W) ∧ b = (100 : W) ∧ c = (100 : W) ∧ d = (200 : W) → os_net_zone_v4 a b c d = some (0 : W)) ∧
+    (a = (127 : W) → os_net_zone_v4 a b c d = some (1 : W)) ∧
+    (a = (10 : W) → os_net_zone_v4 a b c d = some (2 : W)) ∧
+    (a = (100 : W) ∧ (64 : Int) ≤ b.toInt ∧ b.toInt ≤ 127 ∧
+      ¬(b = (100 : W) ∧ c = (100 : W) ∧ d = (200 : W)) → os_net_zone_v4 a b c d = some (2 : W)) ∧
+    (a = (172 : W) ∧ (16 : Int) ≤ b.toInt ∧ b.toInt ≤ 31 → os_net_zone_v4 a b c d = some (2 : W)) ∧
+    (a = (192 : W) ∧ b = (168 : W) → os_net_zone_v4 a b c d = some (2 : W)) := by
+  have hba : BitVec.slt a (0 : W) = false := (slt_eq_false_iff _ _).mpr ha.1
+  have hba2 : BitVec.slt (255 : W) a = false := (slt_eq_false_iff _ _).mpr ha.2
+  have hbb : BitVec.slt b (0 : W) = false := (slt_eq_false_iff _ _).mpr hb.1
+  have hbb2 : BitVec.slt (255 : W) b = false := (slt_eq_false_iff _ _).mpr hb.2
+  have hbc : BitVec.slt c (0 : W) = false := (slt_eq_false_iff _ _).mpr hc.1
+  have hbc2 : BitVec.slt (255 : W) c = false := (slt_eq_false_iff _ _).mpr hc.2
+  have hbd : BitVec.slt d (0 : W) = false := (slt_eq_false_iff _ _).mpr hd.1
+  have hbd2 : BitVec.slt (255 : W) d = false := (slt_eq_false_iff _ _).mpr hd.2
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rintro ⟨rfl, rfl⟩
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
+    simp
+  · rintro ⟨rfl, rfl, rfl, rfl⟩
+    rfl
+  · rintro rfl
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
+    simp
+  · rintro rfl
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
+    simp
+  · rintro ⟨rfl, hb64, hb127, hnot_ali⟩
+    have h64 : BitVec.sle (64 : W) b = true := (sle_eq_true_iff _ _).mpr hb64
+    have h127 : BitVec.sle b (127 : W) = true := (sle_eq_true_iff _ _).mpr hb127
+    have hali : ((b == (100 : W)) && ((c == (100 : W)) && (d == (200 : W)))) = false := by
+      by_cases hb1 : b = (100 : W)
+      · subst hb1
+        by_cases hc1 : c = (100 : W)
+        · subst hc1
+          have hd1 : d ≠ (200 : W) := fun heq => hnot_ali ⟨rfl, rfl, heq⟩
+          rw [beq_false_of_ne hd1]; simp
+        · rw [beq_false_of_ne hc1]; simp
+      · rw [beq_false_of_ne hb1]; simp
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2, h64, h127, hali]
+    simp
+  · rintro ⟨rfl, hb16, hb31⟩
+    have h16 : BitVec.sle (16 : W) b = true := (sle_eq_true_iff _ _).mpr hb16
+    have h31 : BitVec.sle b (31 : W) = true := (sle_eq_true_iff _ _).mpr hb31
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2, h16, h31]
+    simp
+  · rintro ⟨rfl, rfl⟩
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
+    simp
+
+/-- **C4b.1b (`os_net_zone_v4` out-of-range octets)**:
+any octet `< 0` or `> 255` fails closed to `some 0` (reserved). -/
+theorem capstone_c4b_net_zone_v4_oob (a b c d : W)
+    (hoob : a.toInt < 0 ∨ 255 < a.toInt ∨ b.toInt < 0 ∨ 255 < b.toInt ∨
+            c.toInt < 0 ∨ 255 < c.toInt ∨ d.toInt < 0 ∨ 255 < d.toInt) :
+    os_net_zone_v4 a b c d = some (0 : W) := by
+  have hcond : ((BitVec.slt a (0 : W)) || ((BitVec.slt (255 : W) a) ||
+      ((BitVec.slt b (0 : W)) || ((BitVec.slt (255 : W) b) ||
+      ((BitVec.slt c (0 : W)) || ((BitVec.slt (255 : W) c) ||
+      ((BitVec.slt d (0 : W)) || (BitVec.slt (255 : W) d)))))))) = true := by
+    simp only [Bool.or_eq_true, BitVec.slt_eq_decide, decide_eq_true_eq]
+    rcases hoob with h | h | h | h | h | h | h | h <;> simp [h]
+  unfold os_net_zone_v4
+  rw [hcond]
+  rfl
+
+/-- **C4b.2 (`os_net_prov_ok` exact characterization)**:
+`os_net_prov_ok dom_hwm dom_fhwm dom_sinks req_sink = some 1` iff all bounds hold,
+`req_sink ∈ {8, 16}`, `dom_hwm < 3`, `dom_fhwm < 2`, not `(dom_hwm = 2 ∧ req_sink = 16)`,
+and `(dom_sinks &&& req_sink) = req_sink`. -/
+theorem capstone_c4b_net_prov_ok_iff (dom_hwm dom_fhwm dom_sinks req_sink : W) :
+    os_net_prov_ok dom_hwm dom_fhwm dom_sinks req_sink = some (1 : W) ↔
+      (0 : Int) ≤ dom_hwm.toInt ∧ dom_hwm.toInt < 3 ∧
+      (0 : Int) ≤ dom_fhwm.toInt ∧ dom_fhwm.toInt < 2 ∧
+      (0 : Int) ≤ dom_sinks.toInt ∧ dom_sinks.toInt ≤ 63 ∧
+      (req_sink = (8 : W) ∨ req_sink = (16 : W)) ∧
+      ¬(dom_hwm = (2 : W) ∧ req_sink = (16 : W)) ∧
+      (dom_sinks &&& req_sink) = req_sink := by
+  unfold os_net_prov_ok
+  constructor
+  · intro h
+    split at h
+    · cases h
+    · rename_i g1
+      split at h
+      · cases h
+      · rename_i g2
+        rw [not_eq_true_iff] at g1 g2
+        simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff,
+          slt_eq_false_iff, sle_eq_false_iff] at g1 g2
+        rcases g1 with ⟨h0, _, hf0, _, hs0, hs63, hr⟩
+        rcases g2 with ⟨h3, hf2, h216, hsink⟩
+        refine ⟨h0, h3, hf0, hf2, hs0, hs63, hr, ?_, hsink⟩
+        rintro ⟨rfl, rfl⟩
+        simp at h216
+  · rintro ⟨h0, h3, hf0, hf2, hs0, hs63, hr, h216, hsink⟩
+    have h4i : (4 : W).toInt = 4 := rfl
+    have g1 : ((BitVec.slt dom_hwm (0 : W)) || ((BitVec.slt (4 : W) dom_hwm) ||
+        ((BitVec.slt dom_fhwm (0 : W)) || ((BitVec.slt (4 : W) dom_fhwm) ||
+        ((BitVec.slt dom_sinks (0 : W)) || ((BitVec.slt (63 : W) dom_sinks) ||
+        ((req_sink != (8 : W)) && (req_sink != (16 : W))))))))) = false := by
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff,
+        slt_eq_false_iff]
+      exact ⟨h0, by omega, hf0, by omega, hs0, hs63, hr⟩
+    have h216b : ((dom_hwm == (2 : W)) && (req_sink == (16 : W))) = false := by
+      by_cases h1 : dom_hwm = (2 : W)
+      · subst h1
+        have h2 : req_sink ≠ (16 : W) := fun heq => h216 ⟨rfl, heq⟩
+        rw [beq_false_of_ne h2]; rfl
+      · rw [beq_false_of_ne h1]; rfl
+    have g2 : ((BitVec.sle (3 : W) dom_hwm) || ((BitVec.sle (2 : W) dom_fhwm) ||
+        (((dom_hwm == (2 : W)) && (req_sink == (16 : W))) ||
+        ((dom_sinks &&& req_sink) != req_sink)))) = false := by
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff, sle_eq_false_iff]
+      exact ⟨h3, hf2, h216b, hsink⟩
+    rw [g1, g2]; rfl
+
+/-- **C4b.3 (`os_net_dial_allowed_core` implies `os_net_zone_ok = some 1` and `os_net_prov_ok = some 1`)**:
+whenever `os_net_dial_allowed_core args = some 1`, the loaded arguments satisfy both
+`os_net_zone_ok req_zone cap_zones dom_untrusted lo_dev = some 1` and
+`os_net_prov_ok dom_hwm dom_fhwm dom_sinks zsink = some 1`. -/
+theorem capstone_c4b_dial_implies_zone_and_prov (args : Slice)
+    (h : os_net_dial_allowed_core args = some (1 : W)) :
+    (288 : Int) ≤ args.len.toInt ∧
+    ∃ dom_untrusted dom_hwm dom_fhwm dom_sinks cap_zones req_zone lo_dev : W,
+      args.load (120 : W) 0 8 = some dom_untrusted ∧
+      args.load (128 : W) 0 8 = some dom_hwm ∧
+      args.load (136 : W) 0 8 = some dom_fhwm ∧
+      args.load (144 : W) 0 8 = some dom_sinks ∧
+      args.load (184 : W) 0 8 = some cap_zones ∧
+      args.load (248 : W) 0 8 = some req_zone ∧
+      args.load (272 : W) 0 8 = some lo_dev ∧
+      os_net_zone_ok req_zone cap_zones dom_untrusted lo_dev = some (1 : W) ∧
+      os_net_prov_ok dom_hwm dom_fhwm dom_sinks
+        (if req_zone == (1 : W) then (8 : W) else (16 : W)) = some (1 : W) := by
+  unfold os_net_dial_allowed_core at h; dsimp only at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (288 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · rw [option_bind_eq_some] at h; rcases h with ⟨cl_z, hcl_z, h⟩
+          split at h
+          · cases h
+          · rename_i hcl_z_ok
+            have hz1 : cl_z = (1 : W) := (bne_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hcl_z_ok)
+            subst hz1
+            split at h
+            · cases h
+            · rw [option_bind_eq_some] at h; rcases h with ⟨sc, hsc, h⟩
+              split at h
+              · cases h
+              · rename_i hsc_f
+                have hsc_false : sc = false := (not_eq_true_iff _).mp hsc_f
+                subst hsc_false
+                rcases if_eq_some_elim hsc with ⟨_, hsc⟩ | ⟨_, hsc⟩
+                · cases hsc
+                · rw [option_bind_eq_some] at hsc; rcases hsc with ⟨cl_p, hcl_p, hsc⟩
+                  have hsc_eq := Option.some.inj hsc
+                  simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at hsc_eq
+                  rcases hsc_eq with ⟨hp1, _⟩
+                  subst hp1
+                  exact ⟨hlen_ge, _, _, _, _, _, _, _, by assumption, by assumption, by assumption,
+                    by assumption, by assumption, by assumption, by assumption, hcl_z, hcl_p⟩
+
+/-- **C4b.4 (`os_net_tx_chunk_ok` bounds & provenance)**:
+admission (`= some 1`) implies `args.len >= 216`, `os_net_prov_ok = some 1`,
+`1 <= chunk_len <= 65536`, `0 <= bytes_sent <= max_bytes`, and `chunk_len <= max_bytes - bytes_sent`. -/
+theorem capstone_c4b_tx_chunk_bounds (args : Slice)
+    (h : os_net_tx_chunk_ok args = some (1 : W)) :
+    (216 : Int) ≤ args.len.toInt ∧
+    ∃ dom_hwm dom_fhwm dom_sinks s_sink bytes_sent chunk_len max_bytes : W,
+      args.load (160 : W) 0 8 = some dom_hwm ∧
+      args.load (168 : W) 0 8 = some dom_fhwm ∧
+      args.load (176 : W) 0 8 = some dom_sinks ∧
+      args.load (184 : W) 0 8 = some s_sink ∧
+      args.load (192 : W) 0 8 = some bytes_sent ∧
+      args.load (200 : W) 0 8 = some chunk_len ∧
+      args.load (208 : W) 0 8 = some max_bytes ∧
+      os_net_prov_ok dom_hwm dom_fhwm dom_sinks s_sink = some (1 : W) ∧
+      (1 : Int) ≤ chunk_len.toInt ∧ chunk_len.toInt ≤ 65536 ∧
+      (0 : Int) ≤ bytes_sent.toInt ∧ bytes_sent.toInt ≤ max_bytes.toInt ∧
+      chunk_len.toInt ≤ (max_bytes - bytes_sent).toInt := by
+  unfold os_net_tx_chunk_ok at h; dsimp only at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (216 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    split at h
+    · cases h
+    · rw [option_bind_eq_some] at h; rcases h with ⟨cl_p, hcl_p, h⟩
+      split at h
+      · cases h
+      · rename_i hcl_p_ok
+        have hp1 : cl_p = (1 : W) := (bne_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hcl_p_ok)
+        subst hp1
+        split at h
+        · cases h
+        · rename_i hbnd
+          rw [not_eq_true_iff] at hbnd
+          simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
+          rcases hbnd with ⟨hbs0, _, _, _, hbm, hcl1, hcl64, hrem⟩
+          exact ⟨hlen_ge, _, _, _, _, _, _, _, by assumption, by assumption, by assumption,
+            by assumption, by assumption, by assumption, by assumption, hcl_p,
+            hcl1, hcl64, hbs0, hbm, hrem⟩
+
+/-- **C4b.5 (`os_net_rx_chunk_ok` bounds)**:
+admission (`= some 1`) implies `args.len >= 200`, `0 <= in_cls <= 3`, `0 <= in_sinks <= 63`,
+`1 <= chunk_len <= 65536`, `0 <= bytes_recv <= max_bytes`, and `chunk_len <= max_bytes - bytes_recv`. -/
+theorem capstone_c4b_rx_chunk_bounds (args : Slice)
+    (h : os_net_rx_chunk_ok args = some (1 : W)) :
+    (200 : Int) ≤ args.len.toInt ∧
+    ∃ in_cls in_sinks bytes_recv chunk_len max_bytes : W,
+      args.load (160 : W) 0 8 = some in_cls ∧
+      args.load (168 : W) 0 8 = some in_sinks ∧
+      args.load (176 : W) 0 8 = some bytes_recv ∧
+      args.load (184 : W) 0 8 = some chunk_len ∧
+      args.load (192 : W) 0 8 = some max_bytes ∧
+      (0 : Int) ≤ in_cls.toInt ∧ in_cls.toInt ≤ 3 ∧
+      (0 : Int) ≤ in_sinks.toInt ∧ in_sinks.toInt ≤ 63 ∧
+      (1 : Int) ≤ chunk_len.toInt ∧ chunk_len.toInt ≤ 65536 ∧
+      (0 : Int) ≤ bytes_recv.toInt ∧ bytes_recv.toInt ≤ max_bytes.toInt ∧
+      chunk_len.toInt ≤ (max_bytes - bytes_recv).toInt := by
+  unfold os_net_rx_chunk_ok at h; dsimp only at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (200 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · rename_i hbnd
+        rw [not_eq_true_iff] at hbnd
+        simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
+        rcases hbnd with ⟨hc0, hc3, hs0, hs63, hbr0, _, _, _, hbm, hcl1, hcl64, hrem⟩
+        exact ⟨hlen_ge, _, _, _, _, _, by assumption, by assumption, by assumption,
+          by assumption, by assumption, hc0, hc3, hs0, hs63, hcl1, hcl64, hbr0, hbm, hrem⟩
+
+/-! ## Section 3: C5 Concrete `CAPSTONE-KVM-V1` Policy Join & ObjectTable Disjointness -/
+
+/-- Minimal policy row for a domain in `CAPSTONE-KVM-V1`. -/
+structure CapstoneDomPolicy where
+  domId : Nat
+  untrusted : Nat
+  hasDma : Bool
+  hasMmio : Bool
+  hasIrq : Bool
+  hasGpu : Bool
+  hasInp : Bool
+  hasNetBrokerEp : Bool
+  netGrantCount : Nat
+
+/-- Primary 5-service `CAPSTONE-KVM-V1` policy table (synced 1-to-1 with `CAP_SVC_TABLE`
+and `CAP_DOMAIN_UNTRUSTED` emitted by `tools/os_capstone_pack.aln`):
+`files (3)`, `alien-pic (6)`, `desktop (14)`, `blk_drv (40, untrusted=1)`, `nic_drv (46, untrusted=1)`. -/
+def capstonePrimaryPolicy : List CapstoneDomPolicy :=
+  [ { domId := 3,  untrusted := 0, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := false, netGrantCount := 0 },
+    { domId := 6,  untrusted := 0, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := true,  netGrantCount := 1 },
+    { domId := 14, untrusted := 0, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := true,  hasInp := true,  hasNetBrokerEp := false, netGrantCount := 0 },
+    { domId := 40, untrusted := 1, hasDma := true,  hasMmio := true,  hasIrq := true,  hasGpu := false, hasInp := false, hasNetBrokerEp := false, netGrantCount := 0 },
+    { domId := 46, untrusted := 1, hasDma := false, hasMmio := true,  hasIrq := true,  hasGpu := false, hasInp := false, hasNetBrokerEp := true,  netGrantCount := 0 } ]
+
+/-- Negative-probe 6-service `CAPSTONE-KVM-V1` policy table (adds `alien-ai (13)` untrusted). -/
+def capstoneNegProbePolicy : List CapstoneDomPolicy :=
+  capstonePrimaryPolicy ++
+  [ { domId := 13, untrusted := 1, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := true, netGrantCount := 0 } ]
+
+/-- Fixed kernel ObjectTable IDs (synced 1-to-1 with `kernel.h` and `kcapstone.h`). -/
+def objConsole : Nat := 0
+def objSpawn : Nat := 1
+def objBlk : Nat := 2
+def objNet : Nat := 3
+def objIrqBlk : Nat := 4
+def objIrqNet : Nat := 5
+def objDma : Nat := 6
+def objShared : Nat := 7
+def objNetbroker : Nat := 8
+def objConsent : Nat := 9
+def objGpu : Nat := 10
+def objInp : Nat := 11
+def objKindNetbroker : Nat := 9
+def objDom (d : Nat) : Nat := 16 + d
+
+/-- Ordered list of fixed kernel ObjectTable IDs `0..11`. -/
+def capstoneFixedObjIds : List Nat :=
+  [objConsole, objSpawn, objBlk, objNet, objIrqBlk, objIrqNet,
+   objDma, objShared, objNetbroker, objConsent, objGpu, objInp]
+
+/-- Check pairwise distinctness of a `List Nat`. -/
+def allDistinctNat : List Nat → Bool
+  | [] => true
+  | x :: xs => !(xs.contains x) && allDistinctNat xs
+
+/-- **C5a (`CAPSTONE-KVM-V1` Primary 5-Service Policy Join)**:
+pairwise disjoint domain IDs (`3, 6, 14, 40, 46`), `nic_drv (46)` zero DMA (`V3`),
+`alien-pic (6)` zero DMA/MMIO/IRQ/GPU/INP (`K18`), and `CAP_EP_NETBROKER` strictly `{6, 46}`
+(excluding `files = 3`). -/
+theorem capstone_c5_policy_join_primary :
+    allDistinctNat (capstonePrimaryPolicy.map (fun p => p.domId)) = true ∧
+    (capstonePrimaryPolicy.filter (fun p => p.domId == 46)).all (fun p => p.hasDma == false) = true ∧
+    (capstonePrimaryPolicy.filter (fun p => p.domId == 6)).all
+      (fun p => !p.hasDma && !p.hasMmio && !p.hasIrq && !p.hasGpu && !p.hasInp) = true ∧
+    (capstonePrimaryPolicy.filter (fun p => p.hasNetBrokerEp)).map (fun p => p.domId) = [6, 46] := by
+  decide
+
+/-- **C5b (`CAPSTONE-KVM-V1` Negative-Probe 6-Service Policy Join)**:
+pairwise disjoint domain IDs (`3, 6, 14, 40, 46, 13`), `nic_drv (46)` zero DMA (`V3`),
+`alien-pic (6)` and `alien-ai (13)` zero DMA/MMIO/IRQ/GPU/INP (`K18`), `alien-ai (13)` has
+`untrusted = 1` and `netGrantCount = 0`, and `CAP_EP_NETBROKER` is strictly `{6, 46, 13}`
+(excluding `files = 3`). -/
+theorem capstone_c5_policy_join_neg_probe :
+    allDistinctNat (capstoneNegProbePolicy.map (fun p => p.domId)) = true ∧
+    (capstoneNegProbePolicy.filter (fun p => p.domId == 46)).all (fun p => p.hasDma == false) = true ∧
+    (capstoneNegProbePolicy.filter (fun p => p.domId == 6 || p.domId == 13)).all
+      (fun p => !p.hasDma && !p.hasMmio && !p.hasIrq && !p.hasGpu && !p.hasInp) = true ∧
+    (capstoneNegProbePolicy.filter (fun p => p.domId == 13)).all
+      (fun p => p.untrusted == 1 && p.netGrantCount == 0) = true ∧
+    (capstoneNegProbePolicy.filter (fun p => p.hasNetBrokerEp)).map (fun p => p.domId) = [6, 46, 13] := by
+  decide
+
+/-- **C5c (`ObjectTable` ID Disjointness)**:
+exact pinned fixed kernel object IDs (`0..11`, `OBJ_NETBROKER = 8`, `OBJ_KIND_NETBROKER = 9`)
+are pairwise distinct and disjoint from `OBJ_DOM(d) = 16 + d` for all domain IDs `d : Nat`. -/
+theorem capstone_c5_obj_ids_disjoint (oid d : Nat) (hfixed : oid ≤ 11) :
+    allDistinctNat capstoneFixedObjIds = true ∧
+    capstoneFixedObjIds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] ∧
+    objNetbroker = 8 ∧
+    objKindNetbroker = 9 ∧
+    oid ≠ objDom d ∧ objNetbroker ≠ objDom d := by
+  refine ⟨rfl, rfl, rfl, rfl, ?_, ?_⟩
+  · unfold objDom; omega
+  · unfold objDom objNetbroker; omega
+
+/-! ## Section 4: C6a Consent-Mint Admission & Positive Witness -/
+
+/-- **C6a.1 (Consent-Mint Admission Soundness)**:
+re-exports `capstone_consent_mint_admit_sound` directly over extracted `capstone_consent_mint_admit`:
+`= some 1` forces `caller_dom = owner_dom = 3 ≠ req_dom`, `state = 3`, `decision = 1`,
+`ticket_armed = 1`, `cancelled = 0`, live gens/epochs, even `picker_space_ep`, and
+`confirm_ms <= now_ms <= deadline_ms`. -/
+theorem capstone_c6a_mint_admit_sound (args : Slice)
+    (h : capstone_consent_mint_admit args = some (1 : W)) :
+    (288 : Int) ≤ args.len.toInt ∧
+    ∃ caller_dom owner_dom req_dom state decision ticket_armed cancelled
+      now_ms deadline_ms confirm_ms picker_space_ep live_space_ep : W,
+      args.load (0 : W) 0 8 = some caller_dom ∧
+      args.load (8 : W) 0 8 = some owner_dom ∧
+      args.load (16 : W) 0 8 = some req_dom ∧
+      args.load (32 : W) 0 8 = some state ∧
+      args.load (40 : W) 0 8 = some decision ∧
+      args.load (136 : W) 0 8 = some now_ms ∧
+      args.load (144 : W) 0 8 = some deadline_ms ∧
+      args.load (152 : W) 0 8 = some confirm_ms ∧
+      args.load (192 : W) 0 8 = some ticket_armed ∧
+      args.load (200 : W) 0 8 = some cancelled ∧
+      args.load (256 : W) 0 8 = some picker_space_ep ∧
+      args.load (264 : W) 0 8 = some live_space_ep ∧
+      caller_dom = (3 : W) ∧ owner_dom = (3 : W) ∧ req_dom ≠ (3 : W) ∧
+      state = (3 : W) ∧ decision = (1 : W) ∧
+      ticket_armed = (1 : W) ∧ cancelled = (0 : W) ∧
+      (picker_space_ep &&& (1 : W)) = (0 : W) ∧ picker_space_ep = live_space_ep ∧
+      confirm_ms.toInt ≤ now_ms.toInt ∧ now_ms.toInt ≤ deadline_ms.toInt := by
+  have hs := capstone_consent_mint_admit_sound args h
+  have hlen := hs.1
+  rcases hs.2 with ⟨caller_dom, owner_dom, req_dom, _, state, decision, _, _, _, _, _, _, _, _,
+    _, _, _, now_ms, deadline_ms, confirm_ms, _, _, _, _, ticket_armed, cancelled, _, _, _, _, _, _,
+    picker_space_ep, live_space_ep, _, _, hbody⟩
+  have h0 := hbody.1
+  have h1 := hbody.2.1
+  have h2 := hbody.2.2.1
+  have h4 := hbody.2.2.2.2.1
+  have h5 := hbody.2.2.2.2.2.1
+  have hb16 := hbody.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have h17 := hb16.2.1
+  have h18 := hb16.2.2.1
+  have h19 := hb16.2.2.2.1
+  have h24 := hb16.2.2.2.2.2.2.2.2.1
+  have h25 := hb16.2.2.2.2.2.2.2.2.2.1
+  have hb32 := hb16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have h32 := hb32.1
+  have h33 := hb32.2.1
+  have hp := hb32.2.2.2.2
+  have hc3 := hp.1
+  have ho3 := hp.2.1
+  have hr3 := hp.2.2.1
+  have hst := hp.2.2.2.2.1
+  have hdec := hp.2.2.2.2.2.1
+  have hp13 := hp.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have hcf := hp13.1
+  have hdl := hp13.2.1
+  have hp21 := hp13.2.2.2.2.2.2.2.2
+  have hta := hp21.1
+  have hcan := hp21.2.1
+  have hpe := hp21.2.2.2.2.2.1
+  have hps := hp21.2.2.2.2.2.2.1
+  exact ⟨hlen, caller_dom, owner_dom, req_dom, state, decision, ticket_armed, cancelled,
+    now_ms, deadline_ms, confirm_ms, picker_space_ep, live_space_ep,
+    h0, h1, h2, h4, h5, h17, h18, h19, h24, h25, h32, h33,
+    hc3, ho3, hr3, hst, hdec, hta, hcan, hpe, hps, hcf, hdl⟩
+
+/-- Concrete valid 36-word argument slice for `capstone_consent_mint_admit` (`files=3` -> `alien-pic=6`). -/
+def c6aGoodArgs : Slice :=
+  mkWordSlice (288 : W) (fun i =>
+    match i with
+    | 0  => (3 : W)     -- caller_dom = files
+    | 1  => (3 : W)     -- owner_dom = files
+    | 2  => (6 : W)     -- req_dom = alien-pic
+    | 3  => (1 : W)     -- kind = 1 (export object)
+    | 4  => (3 : W)     -- state = ARMED/CONFIRMED
+    | 5  => (1 : W)     -- decision = ALLOW
+    | 6  => (1 : W)     -- req_live
+    | 7  => (1 : W)     -- req_gen
+    | 8  => (1 : W)     -- live_req_gen
+    | 9  => (1 : W)     -- req_boot
+    | 10 => (1 : W)     -- live_boot
+    | 11 => (1 : W)     -- owner_gen
+    | 12 => (1 : W)     -- live_owner_gen
+    | 13 => (1 : W)     -- req_win_live
+    | 14 => (1 : W)     -- obj_id
+    | 15 => (1 : W)     -- bound_match
+    | 16 => (1 : W)     -- eligible
+    | 17 => (1000 : W)  -- now_ms
+    | 18 => (5000 : W)  -- deadline_ms
+    | 19 => (900 : W)   -- confirm_ms
+    | 20 => (10000 : W) -- owner_limit_ms
+    | 21 => (1 : W)     -- page_visible
+    | 22 => (0 : W)     -- framed_ro
+    | 23 => (0 : W)     -- quarantined
+    | 24 => (1 : W)     -- ticket_armed
+    | 25 => (0 : W)     -- cancelled
+    | 26 => (1 : W)     -- display_dom_gen
+    | 27 => (1 : W)     -- live_display_dom_gen
+    | 28 => (1 : W)     -- ev_m_gen
+    | 29 => (1 : W)     -- live_ev_m_gen
+    | 30 => (1 : W)     -- presented_egress_ep
+    | 31 => (1 : W)     -- live_egress_ep
+    | 32 => (2 : W)     -- picker_space_ep (even)
+    | 33 => (2 : W)     -- live_space_ep (even)
+    | 34 => (1 : W)     -- ticket_obj_meta_ep
+    | 35 => (1 : W)     -- req_obj_meta_ep
+    | _  => (0 : W))
+
+/-- **C6a.2 (Consent-Mint Positive Witness)**: `c6aGoodArgs` is admitted (`some 1`). -/
+theorem capstone_c6a_mint_positive_witness :
+    capstone_consent_mint_admit c6aGoodArgs = some (1 : W) := rfl
+
+/-! ## Section 5: C6b Export Admission, Zero-Burn Denial & Concrete Witnesses -/
+
+/-- Helper: `capstone_export_tx_ok args = some 1` implies `obj_cls < 2` (when `req_zone != 1`),
+`1 <= chunk_len <= 1400`, and `os_net_prov_ok m_hwm m_fhwm m_sinks s_sink = some 1`. -/
+private theorem export_tx_ok_guards (args : Slice)
+    (h : capstone_export_tx_ok args = some (1 : W)) :
+    (688 : Int) ≤ args.len.toInt ∧
+    ∃ req_zone obj_cls chunk_len : W,
+      args.load (432 : W) 0 8 = some req_zone ∧
+      args.load (496 : W) 0 8 = some obj_cls ∧
+      args.load (672 : W) 0 8 = some chunk_len ∧
+      (1 : Int) ≤ chunk_len.toInt ∧ chunk_len.toInt ≤ 1400 ∧
+      (req_zone ≠ (1 : W) → obj_cls.toInt < 2) := by
+  unfold capstone_export_tx_ok at h; dsimp only at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
+  · cases h
+  · have hlen_ge : (688 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hb0, h⟩
+    · cases h
+    · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hsc_f, _⟩
+      · cases h
+      · clear h
+        rename_i hsc_eq _
+        rw [hsc_f] at hsc_eq
+        rcases if_eq_some_elim hsc_eq with ⟨_, hsc_eq⟩ | ⟨_, hsc_eq⟩
+        · cases hsc_eq
+        · rw [option_bind_eq_some] at hsc_eq; rcases hsc_eq with ⟨sc76, hsc76, hsc_eq⟩
+          cases hsc_eq
+          rcases if_eq_some_elim hsc76 with ⟨_, hsc76⟩ | ⟨_, hsc76⟩
+          · cases hsc76
+          · rw [option_bind_eq_some] at hsc76; rcases hsc76 with ⟨sc75, hsc75, hsc76⟩
+            cases hsc76
+            rcases if_eq_some_elim hsc75 with ⟨_, hsc75⟩ | ⟨hs_sink_eq, hsc75⟩
+            · cases hsc75
+            · rw [option_bind_eq_some] at hsc75; rcases hsc75 with ⟨cl74, hcl74, hsc75⟩
+              have hrest := Option.some.inj hsc75
+              simp only [Bool.or_eq_false_iff, bne_eq_false_iff, slt_eq_false_iff] at hrest
+              have hcl1 : cl74 = (1 : W) := hrest.1
+              subst hcl1
+              have hprov := (capstone_c4b_net_prov_ok_iff _ _ _ _).mp hcl74
+              have ht1 := hrest.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+              have ht2 := ht1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+              have hcl_lo := ht2.1
+              have hcl_hi := ht2.2.1
+              refine ⟨hlen_ge, _, _, _, by assumption, by assumption, by assumption,
+                by simpa using hcl_lo, by simpa using hcl_hi, ?_⟩
+              intro hz
+              rw [beq_false_of_ne hz] at hs_sink_eq
+              have hss : _ = (16 : W) := (bne_eq_false_iff _ _).mp hs_sink_eq
+              rw [hss] at hprov
+              have hmhlt3 := hprov.2.1
+              have hmhne2 : _ ≠ (2 : W) := fun heq => hprov.2.2.2.2.2.2.2.1 ⟨heq, rfl⟩
+              split at hmhlt3
+              · rename_i hlt
+                simp only [hlt, ↓reduceIte] at hmhne2
+                have hne2i : _ ≠ (2 : W).toInt := fun h2 => hmhne2 (BitVec.eq_of_toInt_eq h2)
+                change _ ≠ (2 : Int) at hne2i
+                omega
+              · rename_i hlt
+                rw [not_eq_true_iff] at hlt
+                have hge := (slt_eq_false_iff _ _).mp hlt
+                simp only [hlt, Bool.false_eq_true, ↓reduceIte] at hmhne2
+                have hne2i : _ ≠ (2 : W).toInt := fun h2 => hmhne2 (BitVec.eq_of_toInt_eq h2)
+                change _ ≠ (2 : Int) at hne2i
+                omega
+
+/-- **C6b.1 (Export Admission Soundness)**:
+whenever `capstone_export_admit tbl objs args = some (1, tbl')`, all guards hold:
+`tbl.len >= 1024`, `args.len >= 688`, `os_net_zone_ok = some 1`, `capstone_export_tx_ok = some 1`
+(forcing `1 <= chunk_len <= 1400` and `obj_cls < 2` for non-loopback), and `tbl'` is obtained
+by clearing `flags` and `rights` to `0` and bumping `slot_epoch` (saturated at `2147483647`). -/
+theorem capstone_c6b_export_admit_sound (tbl objs tbl' : Slice) (args : Slice)
+    (h : capstone_export_admit tbl objs args = some ((1 : W), tbl')) :
+    (1024 : Int) ≤ tbl.len.toInt ∧ (688 : Int) ≤ args.len.toInt ∧
+    (∃ dom_untrusted cap_zones req_zone lo_dev : W,
+      args.load (312 : W) 0 8 = some dom_untrusted ∧
+      args.load (376 : W) 0 8 = some cap_zones ∧
+      args.load (432 : W) 0 8 = some req_zone ∧
+      args.load (456 : W) 0 8 = some lo_dev ∧
+      os_net_zone_ok req_zone cap_zones dom_untrusted lo_dev = some (1 : W)) ∧
+    capstone_export_tx_ok args = some (1 : W) ∧
+    (∃ req_zone obj_cls chunk_len : W,
+      args.load (432 : W) 0 8 = some req_zone ∧
+      args.load (496 : W) 0 8 = some obj_cls ∧
+      args.load (672 : W) 0 8 = some chunk_len ∧
+      (1 : Int) ≤ chunk_len.toInt ∧ chunk_len.toInt ≤ 1400 ∧
+      (req_zone ≠ (1 : W) → obj_cls.toInt < 2)) ∧
+    (∃ handle se : W, ∃ tbl1 tbl2 : Slice,
+      args.load (0 : W) 0 8 = some handle ∧
+      let off := (handle &&& (4294967295 : W)) <<< 5
+      tbl.load (off + (20 : W)) 0 4 = some se ∧
+      tbl.store (off + (26 : W)) 0 2 (0 : W) = some tbl1 ∧
+      tbl1.store (off + (16 : W)) 0 4 (0 : W) = some tbl2 ∧
+      tbl2.store (off + (20 : W)) 0 4
+        (if BitVec.slt se (2147483647 : W) then se + (1 : W) else (2147483647 : W)) = some tbl') := by
+  unfold capstone_export_admit at h; dsimp only at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
+  · cases h
+  · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨handle, h_handle, h⟩
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+    · cases h
+    · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨dom_untrusted, h_du, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨req_zone, h_rz, h⟩
+      repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+      · cases h
+      · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+        rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+        · cases h
+        · rw [option_bind_eq_some] at h; rcases h with ⟨cap_zones, h_cz, h⟩
+          rw [option_bind_eq_some] at h; rcases h with ⟨lo_dev, h_lo, h⟩
+          rw [option_bind_eq_some] at h; rcases h with ⟨cl_z, hcl_z, h⟩
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hz_ok, h⟩
+          · cases h
+          · have hz1 : cl_z = (1 : W) := (bne_eq_false_iff _ _).mp hz_ok
+            rw [hz1] at hcl_z
+            rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+            · cases h
+            · rw [option_bind_eq_some] at h; rcases h with ⟨cl_tx, hcl_tx, h⟩
+              rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨htx_ok, h⟩
+              · cases h
+              · have htx1 : cl_tx = (1 : W) := (bne_eq_false_iff _ _).mp htx_ok
+                rw [htx1] at hcl_tx
+                rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                · cases h
+                · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                  · cases h
+                  · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+                    rw [option_bind_eq_some] at h; rcases h with ⟨se, h_se, h⟩
+                    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+                    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                    · cases h
+                    · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+                      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                      · cases h
+                      · rw [option_bind_eq_some] at h; rcases h with ⟨tbl1, hst1, h⟩
+                        rw [option_bind_eq_some] at h; rcases h with ⟨tbl2, hst2, h⟩
+                        rw [option_bind_eq_some] at h; rcases h with ⟨tbl3, hst3, h⟩
+                        cases h
+                        have htxg := export_tx_ok_guards args hcl_tx
+                        exact ⟨hlen.1, hlen.2,
+                          ⟨dom_untrusted, cap_zones, req_zone, lo_dev, h_du, h_cz, h_rz, h_lo, hcl_z⟩,
+                          hcl_tx, htxg.2,
+                          ⟨handle, se, tbl1, tbl2, h_handle, h_se, hst1, hst2, hst3⟩⟩
+
+/-- **C6b.2 (Export Denial Zero-Burn)**:
+ANY denial `capstone_export_admit tbl objs args = some (0, tbl')` satisfies `tbl' = tbl`
+(never burns the one-shot capability slot or mutates `tbl`). -/
+theorem capstone_c6b_export_denial_no_burn (tbl objs tbl' : Slice) (args : Slice)
+    (h : capstone_export_admit tbl objs args = some ((0 : W), tbl')) :
+    tbl' = tbl := by
+  unfold capstone_export_admit at h; dsimp only at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+  · cases h; rfl
+  · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+    · cases h; rfl
+    · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+      · cases h; rfl
+      · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+        rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+        · cases h; rfl
+        · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+          · cases h; rfl
+          · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+            · cases h; rfl
+            · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+              rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+              · cases h; rfl
+              · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                · cases h; rfl
+                · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                  · cases h; rfl
+                  · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+                    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                    · cases h; rfl
+                    · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+                      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                      · cases h; rfl
+                      · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+                        cases h
+
+/-- Concrete valid 1-slot `tbl` (slot 0: `oid=0, cep=1, rights=1, se=1, flags=3` active+oneshot). -/
+def c6bGoodTbl : Slice :=
+  mkWordSlice (1024 : W) (fun i =>
+    match i with
+    | 0 => (0 : W)                                       -- oid = 0
+    | 1 => (1 : W)                                       -- cep = 1
+    | 2 => (1 : W) ||| ((1 : W) <<< 32)                  -- rights = 1 (lo32), se = 1 (hi32)
+    | 3 => (3 : W) <<< 16                                -- flags = 3 at byte 26 (offset +2 in word 3)
+    | _ => (0 : W))
+
+/-- Concrete valid 1-object `objs` (`oid=0` has `cur_ep = 1`). -/
+def c6bGoodObjs : Slice :=
+  mkWordSlice (16 : W) (fun i =>
+    match i with
+    | 0 => (1 : W)
+    | _ => (0 : W))
+
+/-- Concrete valid 86-word argument slice for `capstone_export_admit`
+(`alien-pic = 6`, `10.42.0.1:4242` private zone `2`, `obj_cls = 1`, `chunk_len = 64`). -/
+def c6bGoodArgsWord (i : Nat) : W :=
+  match i with
+  | 0  => (1 : W) <<< 32 -- handle: slot=0, gen=1
+  | 1  => (1 : W)        -- req_rights = 1
+  | 2  => (6 : W)        -- caller_dom = alien-pic (6)
+  | 3  => (1 : W)        -- caller_gen = 1
+  | 4  => (6 : W)        -- bind_dom = 6
+  | 5  => (1 : W)        -- bind_gen = 1
+  | 6  => (1 : W)        -- bind_a
+  | 7  => (1 : W)        -- bind_b
+  | 8  => (1 : W)        -- bind_c
+  | 9  => (1 : W)        -- bind_meta_ep = 1
+  | 10 => (16 : W)       -- bind_sink = 16 (private/public net sink)
+  | 11 => (10 : W)       -- bind_ip_a = 10
+  | 12 => (4242 : W)     -- bind_port = 4242
+  | 13 => (1 : W)        -- bind_e
+  | 14 => (1 : W)        -- req_a
+  | 15 => (1 : W)        -- req_b
+  | 16 => (1 : W)        -- req_c
+  | 17 => (1 : W)        -- req_meta_ep = 1
+  | 18 => (16 : W)       -- req_sink = 16
+  | 19 => (10 : W)       -- req_ip_a = 10
+  | 20 => (4242 : W)     -- req_port_bind = 4242
+  | 21 => (1 : W)        -- req_e
+  | 22 => (1 : W)        -- live_egress_ep = 1
+  | 23 => (1 : W)        -- cap_egress_ep = 1
+  | 24 => (2 : W)        -- live_space_ep = 2 (even)
+  | 25 => (2 : W)        -- cap_space_ep = 2
+  | 26 => (1000 : W)     -- now_ms = 1000
+  | 27 => (5000 : W)     -- expiry_ms = 5000
+  | 28 => (1 : W)        -- bind_valid = 1
+  | 29 => (1 : W)        -- net cap_active = 1
+  | 30 => (1 : W)        -- net anc_alive = 1
+  | 31 => (1 : W)        -- cap_boot = 1
+  | 32 => (1 : W)        -- live_boot = 1
+  | 33 => (1 : W)        -- cap_net_ep = 1
+  | 34 => (1 : W)        -- live_net_ep = 1
+  | 35 => (1 : W)        -- cap_slot_ep = 1
+  | 36 => (1 : W)        -- live_slot_ep = 1
+  | 37 => (0 : W)        -- net_lease = 0 (no lease expiry)
+  | 38 => (0 : W)        -- quarantined = 0
+  | 39 => (0 : W)        -- dom_untrusted = 0 (trusted alien-pic)
+  | 40 => (1 : W)        -- dom_hwm = 1
+  | 41 => (0 : W)        -- dom_fhwm = 0
+  | 42 => (16 : W)       -- dom_sinks = 16
+  | 43 => (0 : W)        -- cap_kind = 0
+  | 44 => (1 : W)        -- cap_ops = 1
+  | 45 => (0 : W)        -- cap_flags = 0
+  | 46 => (16 : W)       -- cap_sinks = 16
+  | 47 => (2 : W)        -- cap_zones = 2 (private zone bit)
+  | 48 => (8 : W)        -- cap_schemes = 8 (plaintext/tcp)
+  | 49 => (0 : W)        -- cap_tls = 0
+  | 50 => (4242 : W)     -- cap_pmin = 4242
+  | 51 => (4242 : W)     -- cap_pmax = 4242
+  | 52 => (1 : W)        -- req_op = 1
+  | 53 => (8 : W)        -- req_scheme = 8
+  | 54 => (2 : W)        -- req_zone = 2 (private 10.42.0.1)
+  | 55 => (1 : W)        -- host_match = 1
+  | 56 => (1 : W)        -- host_ip = 1
+  | 57 => (0 : W)        -- lo_dev = 0
+  | 58 => (1 : W)        -- conn_room = 1
+  | 59 => (6 : W)        -- cap_owner = 6 (alien-pic)
+  | 60 => (1 : W)        -- cap_gen = 1
+  | 61 => (4242 : W)     -- req_port = 4242
+  | 62 => (1 : W)        -- obj_cls = 1
+  | 63 => (0 : W)        -- obj_foreign = 0
+  | 64 => (16 : W)       -- obj_sinks = 16
+  | 65 => (1 : W)        -- s_anc_alive = 1
+  | 66 => (1 : W)        -- s_oneshot = 1
+  | 67 => (1 : W)        -- s_slot_active = 1
+  | 68 => (1 : W)        -- s_slot_ep = 1
+  | 69 => (1 : W)        -- s_live_slot_ep = 1
+  | 70 => (1 : W)        -- s_boot = 1
+  | 71 => (1 : W)        -- s_live_boot = 1
+  | 72 => (6 : W)        -- s_owner = 6
+  | 73 => (1 : W)        -- s_gen = 1
+  | 74 => (1 : W)        -- s_net_ep = 1
+  | 75 => (1 : W)        -- s_live_net_ep = 1
+  | 76 => (1 : W)        -- s_ifc_ep = 1
+  | 77 => (1 : W)        -- s_live_ifc_ep = 1
+  | 78 => (1 : W)        -- s_ifc_up = 1
+  | 79 => (1 : W)        -- s_conn_open = 1
+  | 80 => (0 : W)        -- s_lease = 0
+  | 81 => (0 : W)        -- s_quarantined = 0
+  | 82 => (16 : W)       -- s_sink = 16
+  | 83 => (0 : W)        -- bytes_sent = 0
+  | 84 => (64 : W)       -- chunk_len = 64
+  | 85 => (1400 : W)     -- max_bytes = 1400
+  | _  => (0 : W)
+
+/-- Mutate a single word index of `c6bGoodArgsWord`. -/
+def c6bArgsWith (idx : Nat) (val : W) : Slice :=
+  mkWordSlice (688 : W) (fun i => if i == idx then val else c6bGoodArgsWord i)
+
+/-- Mutate two word indices of `c6bGoodArgsWord`. -/
+def c6bArgsWith2 (idx1 : Nat) (val1 : W) (idx2 : Nat) (val2 : W) : Slice :=
+  mkWordSlice (688 : W) (fun i => if i == idx1 then val1 else if i == idx2 then val2 else c6bGoodArgsWord i)
+
+/-- Concrete post-burn `tbl'` obtained from `c6bGoodTbl` after burning slot 0
+(`flags = 0`, `rights = 0`, `slot_epoch = 2`). -/
+def c6bPostBurnTbl : Slice :=
+  match c6bGoodTbl.store (26 : W) 0 2 (0 : W) with
+  | some t1 =>
+    match t1.store (16 : W) 0 4 (0 : W) with
+    | some t2 =>
+      match t2.store (20 : W) 0 4 (2 : W) with
+      | some t3 => t3
+      | none => c6bGoodTbl
+    | none => c6bGoodTbl
+  | none => c6bGoodTbl
+
+/-- Concrete already-consumed `tbl` (slot 0 has `flags = 0`, `rights = 1`, `se = 1`). -/
+def c6bConsumedTbl : Slice :=
+  mkWordSlice (1024 : W) (fun i =>
+    match i with
+    | 0 => (0 : W)
+    | 1 => (1 : W)
+    | 2 => (1 : W) ||| ((1 : W) <<< 32)
+    | 3 => (0 : W)
+    | _ => (0 : W))
+
+/-- **C6b.3 (Export Positive Witness)**: `alien-pic (6)` exporting to `10.42.0.1:4242` is admitted
+and yields the exact post-burn `c6bPostBurnTbl` with `flags = 0`, `rights = 0`, and `slot_epoch = 2`. -/
+theorem capstone_c6b_export_positive_witness :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
+      some ((1 : W), c6bPostBurnTbl) ∧
+    c6bPostBurnTbl.load (26 : W) 0 2 = some (0 : W) ∧
+    c6bPostBurnTbl.load (16 : W) 0 4 = some (0 : W) ∧
+    c6bPostBurnTbl.load (20 : W) 0 4 = some (2 : W) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- **C6b.3b (Export Replay Denied)**: a 2nd `capstone_export_admit` call against the exact
+post-burn `c6bPostBurnTbl` is rejected (`some (0, c6bPostBurnTbl)`). -/
+theorem capstone_c6b_export_replay_denied :
+    capstone_export_admit c6bPostBurnTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
+      some ((0 : W), c6bPostBurnTbl) := rfl
+
+/-- **C6b.4 (Export Rejects `obj_cls = 2`)**: secret-class object (`obj_cls = 2`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_cls2 :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (2 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.5 (Export Rejects `chunk_len = 1401`)**: oversized chunk (`> 1400`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_over_1400 :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 84 (1401 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.6 (Export Rejects Wrong `cap_owner`)**: mismatched net-cap owner (`13 != 6`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_bad_owner :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 59 (13 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.7 (Export Rejects Wrong Port)**: mismatched port (`4243 != 4242`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_bad_port :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 61 (4243 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.8 (Export Rejects Stale Stream)**: stale stream `s_slot_ep` (`2 != 1`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_stale_stream :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 68 (2 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.9 (Export Rejects Untrusted Domain)**: `dom_untrusted = 1` is rejected without burn. -/
+theorem capstone_c6b_export_rejects_untrusted :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 39 (1 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.10 (Export Rejects Loopback Disabled)**: `req_zone = 1` with `lo_dev = 0` (even when
+`cap_zones = 3` includes loopback) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_loopback_disabled :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith2 47 (3 : W) 54 (1 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.11 (Export Rejects Zone Mask Mismatch)**: `cap_zones = 4` (missing bit `2` for private zone)
+is rejected without burn. -/
+theorem capstone_c6b_export_rejects_zone_mask :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 47 (4 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.12 (Export Rejects `obj_cls = 3`)**: top-secret object (`obj_cls = 3`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_cls3 :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (3 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.13 (Export Rejects Budget Exhausted)**: `bytes_sent = 1400` (`max_bytes - bytes_sent < chunk_len`)
+is rejected without burn. -/
+theorem capstone_c6b_export_rejects_budget_exhausted :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 83 (1400 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.14 (Export Rejects Already-Consumed Slot)**: slot with `flags = 0` is rejected without mutation. -/
+theorem capstone_c6b_export_rejects_consumed :
+    capstone_export_admit c6bConsumedTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
+      some ((0 : W), c6bConsumedTbl) := rfl
+
+/-! ## Section 6: C7 Universal Untrusted-Domain SSRF Impossibility -/
+
+/-- Helper: `os_net_zone_ok z cap_zones 1 lo_dev = some 0` whenever `z ∈ {0, 1, 2}`. -/
+private theorem net_zone_ok_untrusted_rejects_012 (z cap_zones lo_dev : W)
+    (hz : z = (0 : W) ∨ z = (1 : W) ∨ z = (2 : W)) :
+    os_net_zone_ok z cap_zones (1 : W) lo_dev = some (0 : W) := by
+  rcases hz with rfl | rfl | rfl
+  · unfold os_net_zone_ok; simp
+  · unfold os_net_zone_ok; simp
+  · unfold os_net_zone_ok; simp
+
+/-- **C7 (Universal Untrusted-Domain SSRF Impossibility)**:
+for EVERY RFC1918 (`10/8`, `172.16/12`, `192.168/16`), RFC6598 (`100.64/10`),
+cloud-metadata (`169.254/16`), and loopback (`127/8`) IPv4 address `(a, b, c, d)`
+and EVERY `cap_zones` and `lo_dev`, `os_net_zone_v4` classifies it into `{0, 1, 2}`
+and `os_net_zone_ok` unconditionally returns `some 0` for `untrusted = 1`.
+Note: mapping a caller-supplied IPv4 address to `req_zone` via `os_net_zone_v4` before
+invoking `os_net_dial_allowed_core` or `capstone_export_admit` is a broker C-glue obligation. -/
+theorem capstone_c7_untrusted_ssrf_impossible (a b c d cap_zones lo_dev : W)
+    (hssrf :
+      a = (10 : W) ∨
+      (a = (172 : W) ∧ (16 : Int) ≤ b.toInt ∧ b.toInt ≤ 31) ∨
+      (a = (192 : W) ∧ b = (168 : W)) ∨
+      (a = (100 : W) ∧ (64 : Int) ≤ b.toInt ∧ b.toInt ≤ 127) ∨
+      (a = (169 : W) ∧ b = (254 : W)) ∨
+      a = (127 : W)) :
+    Option.bind (os_net_zone_v4 a b c d) (fun z => os_net_zone_ok z cap_zones (1 : W) lo_dev) =
+      some (0 : W) := by
+  have hz : ∃ z, os_net_zone_v4 a b c d = some z ∧ (z = (0 : W) ∨ z = (1 : W) ∨ z = (2 : W)) := by
+    unfold os_net_zone_v4
+    split
+    · exact ⟨(0 : W), rfl, Or.inl rfl⟩
+    · split
+      · exact ⟨(0 : W), rfl, Or.inl rfl⟩
+      · rename_i hnot0
+        split
+        · exact ⟨(1 : W), rfl, Or.inr (Or.inl rfl)⟩
+        · rename_i hnot127
+          split
+          · exact ⟨(2 : W), rfl, Or.inr (Or.inr rfl)⟩
+          · rename_i hnot2
+            rw [not_eq_true_iff] at hnot0 hnot127 hnot2
+            simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, beq_eq_false_iff,
+              sle_eq_false_iff] at hnot0 hnot127 hnot2
+            have h16 : (16 : W).toInt = 16 := rfl
+            have h31 : (31 : W).toInt = 31 := rfl
+            have h64 : (64 : W).toInt = 64 := rfl
+            have h127 : (127 : W).toInt = 127 := rfl
+            rcases hnot2 with ⟨hna10, hna100, hna172, hna192⟩
+            rcases hssrf with rfl | ⟨rfl, hb16, hb31⟩ | ⟨rfl, rfl⟩ | ⟨rfl, hb64, hb127⟩ | ⟨rfl, rfl⟩ | rfl
+            · exact absurd rfl hna10
+            · rcases hna172 with h | h | h
+              · exact absurd rfl h
+              · omega
+              · omega
+            · rcases hna192 with h | h
+              · exact absurd rfl h
+              · exact absurd rfl h
+            · rcases hna100 with h | h | h
+              · exact absurd rfl h
+              · omega
+              · omega
+            · rcases hnot0 with ⟨_, _, _, h169, _⟩
+              rcases h169 with h | h
+              · exact absurd rfl h
+              · exact absurd rfl h
+            · exact absurd rfl hnot127
+  rcases hz with ⟨z, hz_eq, hz_val⟩
+  rw [hz_eq]
+  exact net_zone_ok_untrusted_rejects_012 z cap_zones lo_dev hz_val
+
+/-- **C7b (Dial Untrusted SSRF Rejection)**:
+composing `capstone_c4b_dial_implies_zone_and_prov` and `net_zone_ok_untrusted_rejects_012`,
+any dial request with `dom_untrusted = 1` (offset 120) and `req_zone ∈ {0, 1, 2}` (offset 248)
+cannot be admitted by `os_net_dial_allowed_core`.
+Note: mapping the destination IPv4 address to `req_zone` via `os_net_zone_v4` is a broker C-glue obligation. -/
+theorem capstone_c7_dial_untrusted_rejects (args : Slice) (z : W)
+    (hu : args.load (120 : W) 0 8 = some (1 : W))
+    (hz : args.load (248 : W) 0 8 = some z)
+    (hz012 : z = (0 : W) ∨ z = (1 : W) ∨ z = (2 : W)) :
+    os_net_dial_allowed_core args ≠ some (1 : W) := by
+  intro h
+  rcases (capstone_c4b_dial_implies_zone_and_prov args h).2 with
+    ⟨du, _, _, _, cz, rz, ld, hdu, _, _, _, _, hrz, _, hzo, _⟩
+  rw [hu] at hdu; cases hdu
+  rw [hz] at hrz; cases hrz
+  rw [net_zone_ok_untrusted_rejects_012 z cz ld hz012] at hzo
+  cases hzo
+
+/-- **C7c (Export Untrusted SSRF Rejection)**:
+composing `capstone_c6b_export_admit_sound` and `net_zone_ok_untrusted_rejects_012`,
+any export request with `dom_untrusted = 1` (offset 312) and `req_zone ∈ {0, 1, 2}` (offset 432)
+cannot be admitted by `capstone_export_admit` for any `tbl`, `objs`, `tbl'`.
+Note: mapping the destination IPv4 address to `req_zone` via `os_net_zone_v4` is a broker C-glue obligation. -/
+theorem capstone_c7_export_untrusted_rejects (args : Slice) (z : W)
+    (hu : args.load (312 : W) 0 8 = some (1 : W))
+    (hz : args.load (432 : W) 0 8 = some z)
+    (hz012 : z = (0 : W) ∨ z = (1 : W) ∨ z = (2 : W)) :
+    ∀ (tbl objs tbl' : Slice), capstone_export_admit tbl objs args ≠ some ((1 : W), tbl') := by
+  intro tbl objs tbl' h
+  rcases (capstone_c6b_export_admit_sound tbl objs tbl' args h).2.2.1 with
+    ⟨du, cz, rz, ld, hdu, _, hrz, _, hzo⟩
+  rw [hu] at hdu; cases hdu
+  rw [hz] at hrz; cases hrz
+  rw [net_zone_ok_untrusted_rejects_012 z cz ld hz012] at hzo
+  cases hzo
+
+end AlienOSCapstoneBridge

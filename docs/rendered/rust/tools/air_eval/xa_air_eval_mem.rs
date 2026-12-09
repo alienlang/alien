@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 185 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -489,7 +489,8 @@ pub fn xaire_fact_valid_str_p(s: Val) -> bool {
     )
 }
 
-/// Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
+/// Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`,
+/// and the W13-C claims `(len-lin K (C P) ...)` and `(shape NAME)`; the internal `(cert ...)` wrapper is rejected.
 pub fn xaire_parse_fact(form: Val) -> XaaeParseRes {
     if symbolp(form) {
         let s = symbol_to_string(form);
@@ -536,11 +537,59 @@ pub fn xaire_parse_fact(form: Val) -> XaaeParseRes {
             } else {
                 xaire_err("invalid len-of in fact")
             }
+        } else if ((hd == "len-lin") && (n >= 2)) {
+            xaire_parse_len_lin(form)
+        } else if ((hd == "shape") && (n == 2)) {
+            let nm = xaire_ident_str(nth(1, form));
+            if (stringp(nm) && (nm.len() > 0)) {
+                xaire_ok(vec!["shape", nm])
+            } else {
+                xaire_err("invalid shape in fact")
+            }
+        } else if (hd == "cert") {
+            xaire_err("air-parse: reserved (cert ...) fact")
         } else {
             xaire_err("invalid fact form")
         }
     } else {
         xaire_err("invalid fact form")
+    }
+}
+
+/// Parses a W13-C `(len-lin K (C P) ...)` claim (Section 7.2 schema: integer `|K| < 2^40`, `K >= 0` without peers, at
+/// most 4 peer terms with `1 <= C <= 2^16` naming SSA values) into `("len-lin" K (C "P") ...)`; the claim is inert
+/// and only checked dynamically under `--check-facts`.
+pub fn xaire_parse_len_lin(form: Val) -> XaaeParseRes {
+    let k = nth(1, form);
+    let ts = xaire_parse_len_lin_terms(tail(tail(form)), None);
+    if (numberp(k) &&
+        (!f64p(k)) &&
+        (k < 1099511627776) &&
+        (k > -1099511627776) &&
+        (!(al_eq(ts, sym("bad")))) &&
+        (pairp(ts) || (k >= 0)) &&
+        (xaire_list_len(ts) <= 4)) {
+        xaire_ok(cons("len-lin", cons(k, ts)))
+    } else {
+        xaire_err("invalid len-lin in fact")
+    }
+}
+
+/// `(C "P")` peer terms of a parsed `len-lin` form, or 'bad.
+pub fn xaire_parse_len_lin_terms(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(xs)) &&
+        al_truthy(&(xaire_proper_list_p(head(xs)))) &&
+        (xaire_list_len(head(xs)) == 2) &&
+        numberp(nth(0, head(xs))) &&
+        (!(f64p(nth(0, head(xs))))) &&
+        (nth(0, head(xs)) >= 1) &&
+        (nth(0, head(xs)) <= 65536) &&
+        stringp(xaire_val_ident_str(nth(1, head(xs))))) {
+        xaire_parse_len_lin_terms(tail(xs), cons(vec![nth(0, head(xs)), xaire_val_ident_str(nth(1, head(xs)))], acc))
+    } else {
+        sym("bad")
     }
 }
 
@@ -2947,6 +2996,30 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_u8_vec_set" | "rt_fbip_u8_vec_set" => {
             cons(3, u8_vec_set)
         }
+        "rt_b_u8_vec_u16_at" => {
+            cons(2, u8_vec_u16_at)
+        }
+        "rt_b_u8_vec_u32_at" => {
+            cons(2, u8_vec_u32_at)
+        }
+        "rt_b_u8_vec_u56_at" => {
+            cons(2, u8_vec_u56_at)
+        }
+        "rt_b_u8_vec_set_u16" | "rt_fbip_u8_vec_set_u16" => {
+            cons(3, u8_vec_set_u16)
+        }
+        "rt_b_u8_vec_set_u32" | "rt_fbip_u8_vec_set_u32" => {
+            cons(3, u8_vec_set_u32)
+        }
+        "rt_b_u8_vec_set_u56" | "rt_fbip_u8_vec_set_u56" => {
+            cons(3, u8_vec_set_u56)
+        }
+        "rt_b_u8_vec_copy" | "rt_fbip_u8_vec_copy" => {
+            cons(5, u8_vec_copy)
+        }
+        "rt_b_u8_vec_fill" | "rt_fbip_u8_vec_fill" => {
+            cons(4, u8_vec_fill)
+        }
         "rt_b_u8_vec_sum" => {
             cons(1, u8_vec_sum)
         }
@@ -3033,6 +3106,18 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         }
         "rt_b_i64_clz" => {
             cons(1, i64_clz)
+        }
+        "rt_b_crc32_ieee_str" => {
+            cons(4, crc32_ieee_str)
+        }
+        "rt_b_crc32_ieee_u8_vec" => {
+            cons(4, crc32_ieee_u8_vec)
+        }
+        "rt_b_adler32_update" => {
+            cons(4, adler32_update)
+        }
+        "rt_b_adler32_combine" => {
+            cons(3, adler32_combine)
         }
         _ => {
             None
@@ -3300,6 +3385,9 @@ pub fn xaire_byte_op(key: String) -> Val {
         "bytes-find-non-ascii" | "rt_b_bytes_find_non_ascii" => {
             vec!["rt_b_bytes_find_non_ascii", 2, sym("non-ascii")]
         }
+        "bytes-find-html-special" | "rt_b_bytes_find_html_special" => {
+            vec!["rt_b_bytes_find_html_special", 2, sym("html")]
+        }
         "bytes-find-byte-in" | "rt_b_bytes_find_byte_in" => {
             vec!["rt_b_bytes_find_byte_in", 4, sym("find-in")]
         }
@@ -3401,6 +3489,8 @@ pub fn xaire_byte_indexed(op: Symbol, width: Val, text: String, args: XaaeAnyLis
         (true, vec![bytes_skip_ws(text, i)])
     } else if al_eq(op, sym("atom")) {
         (true, vec![bytes_scan_atom(text, i)])
+    } else if al_eq(op, sym("html")) {
+        (true, vec![bytes_find_html_special(text, i)])
     } else if al_eq(op, sym("non-ascii")) {
         if ((i < 0) || (i > text.len())) {
             (None, vec![sym("trap"), "bounds", "Index out of bounds"])

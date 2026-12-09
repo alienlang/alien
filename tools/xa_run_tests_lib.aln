@@ -86,6 +86,9 @@
       "bench/physics3d/scene.aln" "bench/physics3d/run.aln"
       "bench/gif_webp/run.aln"
       "bench/gif_webp/alien_arm.aln"
+      "bench/media/run.aln" "bench/media/alien_arm.aln" "bench/media/gen_fixtures.aln"
+      "bench/media/gen_divergences.aln" "bench/media/classify.aln" "bench/media/gen_charts.aln"
+      "bench/verify/media/check-media-extraction.aln"
       "bench/raft/run.aln" "bench/raft/driver.aln"
       "bench/ecc_qr/alien_arm.aln" "bench/ecc_qr/run.aln"
       "bench/crypto_proto/alien_arm.aln"
@@ -144,8 +147,8 @@
       "bench/queue_rely/alien_arm.aln" "bench/queue_rely/run.aln"
       "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"))
 
-  ;; Test sources and existing check descriptors formatter manifest, part 1.
-  (def- xrt-fmt-check-test-files-a () -> (list any)
+  ;; Test source formatter manifest, part 1 (plain repository-relative paths only).
+  (def- xrt-fmt-check-test-files-a () -> (list str)
     (list
       "tests/turbo_cycle_test.aln" "tests/turbo_cycle_edge_test.aln"
       "tests/turbo_cycle_review_test.aln"
@@ -199,15 +202,24 @@
       "tests/compiler/p10_phi_clo_sroa_test.aln" "tests/compiler/p11_ipa_ret_sroa_test.aln"
       "tests/compiler/p11_autovec_v4_wasm_simd_test.aln" "tests/compiler/p11_ra_loop_opt_test.aln"
       "tests/compiler/p13_slp_divsqrt_test.aln" "tests/compiler/r16_f64vec_raw_entries_airl_test.aln" "tests/compiler/p13_simd_lane_emul_test.aln"
-      (list "p12-typefacts" "tests/compiler/p12_typefacts_debug_compat_test.aln" "run" nil)
-      (list "p12-scalar-fp-los" "tests/compiler/p12_scalar_fp_los_test.aln" "run" nil)
-      (list "p12-compile-speed-inliner" "tests/compiler/p12_compile_speed_inliner_test.aln" "run" nil)
+      "tests/compiler/x64_sib_vec_test.aln" "tests/compiler/avx2_v4f64_test.aln" "tests/compiler/avx2_wide_map_test.aln"
+      "tests/compiler/w13_x64_edge_table_test.aln" "tests/compiler/w13a_a64_cold_call_test.aln"
+      "tests/compiler/p2_rt_shake_test.aln"
+      "tests/compiler/w13c_wproof_airl_test.aln" "tests/compiler/w13c_abi_entry_test.aln"
+      "tests/compiler/w13b_layout_sites_test.aln" "tests/multi_target/w13b_mv_f64_abi_test.aln"
+      "tests/multi_target/w13a_csp_targets_test.aln"
+      "tests/compiler/p12_typefacts_debug_compat_test.aln" "tests/compiler/p12_scalar_fp_los_test.aln"
+      "tests/compiler/p12_compile_speed_inliner_test.aln" "tests/compiler/u8_vec_blit_2d_test.aln"
+      "tests/compiler/bytes_find_html_special_test.aln"
       "tests/multi_target/p10_a64_codegen_w2_test.aln" "tests/multi_target/p10_mt_apple_android_ml_test.aln"
       "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln" "tests/multi_target/p12_wasm32_opt_w2_test.aln"
+      "tests/multi_target/wasm32_serial_par_r6_test.aln" "tests/multi_target/r2_r3_crc32_adler32_test.aln"
+      "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln"
       "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
       "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
       "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
       "tests/run_alien_s_s2_mmio_test.aln" "tests/alien_s_s2_mmio_test.aln"
+      "tests/run_alien_s_s2_atomics_test.aln" "tests/alien_s_s2_atomics_selftest.aln"
       "tests/run_air_selftest.aln" "tests/run_air_m1_selftest.aln"
       "tests/run_air_m2_selftest.aln" "tests/run_air_m3_selftest.aln"
       "tests/run_air_m4b_selftest.aln"
@@ -260,8 +272,8 @@
       "tests/graph_comm_review_test.aln"
       "tests/graph_test.aln" "tests/diff_test.aln" "tests/diff_scale_test.aln"))
 
-  ;; Test sources and existing check descriptors formatter manifest, part 2.
-  (def- xrt-fmt-check-test-files-b () -> (list any)
+  ;; Test source formatter manifest, part 2 (plain repository-relative paths only).
+  (def- xrt-fmt-check-test-files-b () -> (list str)
     (list
       "tests/datetime_test.aln" "tests/datetime_cron_time.aln" "tests/markdown_test.aln"
       "tests/markdown_redos_test.aln" "tests/semver_test.aln" "tests/http1_test.aln"
@@ -287,6 +299,7 @@
       "tests/image_scale_test.aln"
       "tests/sqlite_test.aln" "tests/sqlite_scale_test.aln" "tests/sqlite_oracle_test.aln"
       "tests/git_test.aln" "tests/git_scale_test.aln" "tests/git_oracle_test.aln"
+      "tests/epi_pop_test.aln" "tests/epi_pop_edge_test.aln" "tests/epi_pop_review_test.aln"
       "tests/survival_test.aln" "tests/survival_edge_test.aln" "tests/survival_review_test.aln"
       "tests/econ_causal_test.aln" "tests/econ_causal_edge_test.aln"
       "tests/econ_causal_review_test.aln"
@@ -340,6 +353,9 @@
       "tests/x509_test.aln" "tests/x509_hostile_test.aln" "tests/x509_oracle_test.aln"
       "tests/x509_regress_test.aln"
       "tests/gif_webp_test.aln" "tests/gif_webp_hostile_test.aln" "tests/gif_oracle_test.aln"
+      "tests/media/run_media_tests.aln" "tests/media/golden_test.aln" "tests/media/png_mutants_test.aln"
+      "tests/media/vp8l_mutants_test.aln" "tests/media/routing_scale_test.aln"
+      "tests/media/w5_camera_test.aln" "tests/media/w5_admission_test.aln" "tests/media/wasm_parity_test.aln"
       "tests/raft_test.aln" "tests/raft_hostile_test.aln"
       "tests/rope_crdt_test.aln" "tests/rope_crdt_hostile_test.aln"
       "tests/rope_crdt_oracle_test.aln"
@@ -376,8 +392,8 @@
       "tests/geotech_test.aln" "tests/geotech_edge_test.aln" "tests/geotech_review_test.aln"
       "tests/quant_test.aln" "tests/quant_hostile_test.aln" "tests/quant_regress_test.aln"))
 
-  ;; Test sources and existing check descriptors formatter manifest, part 3.
-  (def- xrt-fmt-check-test-files-c () -> (list any)
+  ;; Test source formatter manifest, part 3 (plain repository-relative paths only).
+  (def- xrt-fmt-check-test-files-c () -> (list str)
     (list
       "tests/html5_test.aln" "tests/html5_hostile_test.aln" "tests/html5_regress_test.aln"
       "tests/jsonschema_test.aln" "tests/jsonschema_hostile_test.aln"
@@ -390,10 +406,11 @@
       "tests/nurbs_test.aln" "tests/nurbs_edge_test.aln" "tests/nurbs_review_test.aln"
       "tests/netflow_test.aln" "tests/netflow_edge_test.aln"
       "tests/queue_rely_test.aln" "tests/queue_rely_edge_test.aln"
-      "tests/textidx_test.aln" "tests/textidx_edge_test.aln"))
+      "tests/textidx_test.aln" "tests/textidx_edge_test.aln"
+      "tests/act_harness_common.aln" "tests/act_auth_check.aln" "tests/act_tcp_check.aln"))
 
-  ;; Formatter manifest for test sources and existing check descriptors, in the runner's original order.
-  (def xrt-fmt-check-test-files () -> (list any)
+  ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
+  (def xrt-fmt-check-test-files () -> (list str)
     (append (xrt-fmt-check-test-files-a) (append (xrt-fmt-check-test-files-b) (xrt-fmt-check-test-files-c))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
@@ -450,7 +467,10 @@
       (pkg-job "lib-sqlite-test" (list "sqlite"))
       (pkg-job "lib-git-test" (list "git"))
       (pkg-job "lib-flatbuffers-test" (list "flatbuffers"))
-      (pkg-job "lib-cheb-test" (list "cheb"))))
+      (pkg-job "lib-cheb-test" (list "cheb"))
+      (pkg-job "lib-nurbs-test" (list "nurbs"))
+      (pkg-job "lib-optics-ray-test" (list "optics_ray"))
+      (pkg-job "lib-vector-test" (list "vector"))))
 
   ;; List the second group of library jobs in submission order.
   (def- xrt-wave1-lib-jobs-b () -> (list XrtLibJobSpec)
@@ -488,6 +508,7 @@
       (pkg-job "lib-geodesy-test" (list "geodesy"))
       (pkg-job "lib-gopt-test" (list "gopt"))
       (pkg-job "lib-prox-opt-test" (list "prox_opt"))
+      (pkg-job "lib-epi-pop-test" (list "epi_pop"))
       (pkg-job "lib-survival-test" (list "survival"))
       (pkg-job "lib-econ-test" (list "econ"))
       (pkg-job "lib-milp-test" (list "milp"))
@@ -530,6 +551,7 @@
       (pkg-job "lib-binfmt-test" (list "binfmt"))
       (pkg-job "lib-bpe-test" (list "bpe"))
       (pkg-job "lib-audio-test" (list "audio"))
+      (pkg-job "lib-audio-rt-test" (list "audio_rt"))
       (pkg-job "lib-ot-test" (list "ot"))
       (pkg-job "lib-tsdb-test" (list "tsdb"))
       (pkg-job "lib-cp-test" (list "cp"))
@@ -544,6 +566,7 @@
       (pkg-job "lib-robo-test" (list "robo"))
       (pkg-job "lib-x509-test" (list "x509"))
       (pkg-job "lib-gif-test" (list "gif"))
+      (pkg-job "lib-media-test" (list "media"))
       (pkg-job "lib-automata-test" (list "automata"))
       (pkg-job "lib-bio-test" (list "bio"))
       (pkg-job "lib-raft-test" (list "raft"))

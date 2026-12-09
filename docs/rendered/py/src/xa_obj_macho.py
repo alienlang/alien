@@ -1148,7 +1148,8 @@ def xa_macho_build_header(plat, minos, sdk, text_sz, data_addr, data_sz, data_of
 
 # Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 # as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
-def xa_obj_macho_emit(bundle):
+def xa_obj_macho_emit(bundle0):
+    bundle = xa_obj_prune_bss_bundle(bundle0)
     arch = xa_obj_b_arch(bundle)
     os = xa_obj_b_os(bundle)
     _chk_arch = (

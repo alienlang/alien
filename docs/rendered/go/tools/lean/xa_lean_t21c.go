@@ -1402,7 +1402,12 @@ func xalT21cAuditVecKind(e any, vt any) any {
 			return alSym("i32vec")
 		} else if (alEq(h, alSym("u8-vec-make")) ||
 			alEq(h, alSym("u8-vec-from-list")) ||
-			alEq(h, alSym("u8-vec-set"))) {
+			alEq(h, alSym("u8-vec-set")) ||
+			alEq(h, alSym("u8-vec-set-u16")) ||
+			alEq(h, alSym("u8-vec-set-u32")) ||
+			alEq(h, alSym("u8-vec-set-u56")) ||
+			alEq(h, alSym("u8-vec-copy")) ||
+			alEq(h, alSym("u8-vec-fill"))) {
 			return alSym("u8vec")
 		} else if (alEq(h, alSym("f32-vec-make")) ||
 			alEq(h, alSym("f32-vec-from-list")) ||

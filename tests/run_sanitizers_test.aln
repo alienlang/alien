@@ -1,0 +1,464 @@
+#!/usr/bin/env alien-run
+;;; tests/run_sanitizers_test.aln -- Sanitizer gate for the shipped C sources: the Stage-0 bootstrap VM, the
+;;; standalone AlienTouch C11 core harnesses and the ml_mobile executor units (driven by their FP-environment
+;;; test, and the structural validator by the container fixtures), built with -Wall -Wextra -Werror and run under
+;;; ASan+UBSan and under
+;;; runtime-free trapping UBSan (plus a Valgrind leak check of a Stage-0 evaluation when valgrind is installed).
+;;; Usage (from the repo root): ./tests/run_sanitizers_test.aln [--strict]
+;;;   A tier whose sanitizer runtime is unavailable prints [SKIP] and the run still exits 0; --strict makes a missing
+;;;   ASan+UBSan runtime (or no usable tier at all) a failure. The ML C harnesses are not built here: they include the
+;;;   whole ext/ml/alien_ml_rt.c (a minute or more per sanitized compile) and run under tests/ml/run_ml_tests.aln.
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; One sanitizer tier: display name, short file tag, resolved compiler, and instrumentation flags.
+(struct Tier (name str) (tag str) (cc str) (flags (list str)))
+
+;; One planned check: parallel job spec plus the stdout text it must contain ("" means exit status only).
+(struct Check (spec any) (want str))
+
+;; Strict-warning build flags shared by every tier and target.
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fno-omit-frame-pointer"))
+
+;; ASan+UBSan instrumentation (first report is fatal) used for the probe and the real builds.
+(def- asan-flags () -> (list str)
+  (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+
+;; Trapping UBSan needs no sanitizer runtime library, so it still runs on hosts that lack libasan/libubsan.
+(def- trap-flags () -> (list str)
+  (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+
+;; Runtime options for sanitized runs. Stage-0 and the Touch harnesses free every heap block before exit (Valgrind
+;; reports "All heap blocks were freed"), so LeakSanitizer stays enabled.
+(def- san-env () -> any
+  (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+        (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1")))
+
+;; AlienTouch C11 core translation units linked into every Touch harness.
+(def- touch-core () -> (list str)
+  (list "am_codec" "am_layout" "am_reconcile" "am_reload" "am_runtime" "am_vm"))
+
+;; Argument-free Touch harnesses that need no GPU, GUI SDK, or generated fixtures, paired with their pass marker.
+(def- touch-harnesses () -> (list (list str))
+  (list (list "test_wave1b_core" "0 failures")
+        (list "test_ui_v1_core" "[PASS]")
+        (list "test_r60_view_order_regress" "0 mismatches")
+        (list "test_r79_vnode_admission" "0 mismatches")
+        (list "test_wave3_amev_validation" "[PASS]")))
+
+;; The ml_mobile executor units plus the FP-environment test that drives them (docs/ALIEN-ML-MOBILE-DESIGN.md); the
+;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
+(def- mlm-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
+(def- mlm-isa ((feat str)) -> (list str) (!io !exec)
+  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+        (march (cond ((equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm")
+                     ((equal feat "dotprod") "-march=armv8.2-a+dotprod")
+                     (t "-march=armv8-a"))))
+    (cond
+      ((equal m "aarch64") (list march))
+      ((equal m "arm64") (list "-mcpu=generic" march))
+      (t nil))))
+
+;; The ml_mobile tiers fenv_test runs on this host: scalar; on AArch64 also neon, dotprod and i8mm when supported.
+(def- mlm-tiers () -> (list str) (!io !fs-ro !exec)
+  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal m "aarch64")
+       (let* ((cpu (if (sh/file-p "/proc/cpuinfo") (read-file "/proc/cpuinfo") ""))
+              (dp (s/contains cpu " asimddp"))
+              (i8 (and dp (s/contains cpu " i8mm"))))
+         (cond (i8 (list "scalar" "neon" "dotprod" "i8mm"))
+               (dp (list "scalar" "neon" "dotprod"))
+               (t (list "scalar" "neon")))))
+      ((equal m "arm64")
+       (let* ((has-sys (sh/exec-p "/usr/sbin/sysctl"))
+              (r1 (if has-sys (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "") nil))
+              (r2 (if has-sys (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_I8MM") "") nil))
+              (dp (and (not (null r1)) (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "1")))
+              (i8 (and dp (not (null r2)) (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "1"))))
+         (cond (i8 (list "scalar" "neon" "dotprod" "i8mm"))
+               (dp (list "scalar" "neon" "dotprod"))
+               (t (list "scalar" "neon")))))
+      (t (list "scalar")))))
+
+;; True on an AArch64 host whose DotProd probe is unavailable (no /proc/cpuinfo, or /usr/sbin/sysctl missing or
+;; failing), so the DotProd fenv_test is skipped and counted as a skip.
+(def- mlm-dotprod-unknown () -> bool (!io !fs-ro !exec)
+  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal m "aarch64") (not (sh/file-p "/proc/cpuinfo")))
+      ((equal m "arm64")
+       (or (not (sh/exec-p "/usr/sbin/sysctl"))
+           (not (fx= (at (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "") 0) 0))))
+      (t nil))))
+
+;; One fenv_test run check per tier.
+(def- mlm-fenv-checks ((wd str) (t0 Tier) (tiers (list str))) -> (list Check)
+  (if (null tiers)
+    nil
+    (cons (make-check (vec (cat (tier-name t0) (cat " ml_mobile fenv_test " (car tiers))) (list (art wd t0 "ampk_fenv_test") (car tiers))
+                           (san-env) nil 120)
+                      "[PASS] fenv")
+          (mlm-fenv-checks wd t0 (cdr tiers)))))
+
+;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
+(def- mlm-format-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; The ml_mobile text runtime units and runtime harness (Section 10.2).
+(def- mlm-runtime-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
+        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
+        "tests/ml_mobile/runtime_harness.c"))
+
+;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).
+(def- mlm-tok-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; Write the container, plan, runtime and tokenizer fixtures into wd/mlm-{format,plan,runtime,tok};
+;; returns 0, or non-zero after [FAIL] lines when any emission fails.
+(def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
+  (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) ""))
+         (ok1 (and (fx= (at r1 0) 0) (s/contains (at r1 1) "[PASS] format fixtures written")))
+         (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_plan.aln" "--emit" (cat wd "/mlm-plan")) ""))
+         (ok2 (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] plan fixtures written")))
+         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd "/mlm-runtime")) ""))
+         (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written")))
+         (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat wd "/mlm-tok")) ""))
+         (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written"))))
+    (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
+         (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
+              (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
+                   (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1)))))))
+
+;; The run checks of one tier's format and runtime harnesses over container, plan and full text runtime paths.
+(def- mlm-format-checks ((wd str) (t0 Tier)) -> (list Check)
+  (let ((rt (art wd t0 "ampk_runtime_harness"))
+        (rdir (cat wd "/mlm-runtime")))
+    (list (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (format)")
+                           (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt"))
+                           (san-env) nil 120)
+                      "[PASS] format harness")
+          (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (plan)")
+                           (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt"))
+                           (san-env) nil 120)
+                      "[PASS] format harness")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (layout1)")
+                           (list rt "layout1") (san-env) nil 120)
+                      "[PASS] layout1 parity")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (sample)")
+                           (list rt "sample" (cat rdir "/sampler_vectors.txt")) (san-env) nil 120)
+                      "[PASS] sampler oracle")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e llama 4t)")
+                           (list rt "e2e" (cat rdir "/synth_llama.ampk") "4" "0" "path") (san-env) nil 120)
+                      "[PASS] e2e")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e q8kv 2t)")
+                           (list rt "e2e" (cat rdir "/synth_q8kv.ampk") "2" "0" "path") (san-env) nil 120)
+                      "[PASS] e2e")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (state)")
+                           (list rt "state" (cat rdir "/synth_llama.ampk") (cat rdir "/synth_nan.ampk")) (san-env) nil 120)
+                      "[PASS] state machine")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (negatives)")
+                           (list rt "negatives" (cat rdir "/bad_tok.ampk") (cat rdir "/bad_tail.ampk")
+                                 (cat rdir "/norm_ovf.ampk") (cat rdir "/gelu_ovf.ampk")) (san-env) nil 120)
+                      "[PASS] runtime negatives")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
+                           (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+                      "[PASS] admission")
+          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
+                           (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+                      "[PASS] ffi handle-table")
+          (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
+                           (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
+                      "[PASS] tok_harness"))))
+
+;; The production floating-point flags of every ml_mobile unit (Section 5.1).
+(def- mlm-flags () -> (list str)
+  (list "-Iext/ml_mobile" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
+
+;; Small Stage-0 evaluation smokes as (source expected-stdout-file); t15 carries its expectation inline.
+(def- stage0-smokes () -> (list (list str))
+  (list (list "tests/stage0_t15_smoke.aln" "")
+        (list "tests/stage0_t18_parse.aln" "tests/stage0_t18_parse.expected")
+        (list "tests/stage0_t18b_parse.aln" "tests/stage0_t18b_parse.expected")
+        (list "tests/stage0_t21a_parse.aln" "tests/stage0_t21a_parse.expected")))
+
+;; Expected stdout of a Stage-0 smoke: the `.expected` file, else the `;; Expected output:` line of the source.
+(def- smoke-want ((src str) (exp str)) -> str !fs-ro
+  (if (fx> (len exp) 0)
+    (s/trim (read-file exp))
+    (let* ((txt (read-file src))
+           (tag ";; Expected output: ")
+           (p (s/index-of txt tag))
+           (st (fx+ p (len tag)))
+           (nl (string-find txt "\n" st)))
+      (if (fx< p 0) "" (s/trim (sub txt st (if (fx< nl 0) (len txt) nl)))))))
+
+;; Probe one tier's flags and return the Tier, or print `[SKIP] <name>: <reason>` and return nil.
+(def- probe-tier ((name str) (tag str) (flags (list str))) -> (? Tier) (!io !fs-ro !exec)
+  (let ((p (sp/probe-sanitizer-flags flags nil)))
+    (if (eq (car p) 'ok)
+      (progn (print (cat "  " name ": " (cdr p))) (make-tier name tag (cdr p) flags))
+      (progn (print (cat "[SKIP] " name ": " (cdr p))) nil))))
+
+;; Path of a tier-specific artifact inside the work directory.
+(def- art ((wd str) (t0 Tier) (stem str)) -> str
+  (sh/path-join wd (cat (tier-tag t0) "_" stem)))
+
+;; Compiler argv prefix of one tier: compiler, strict warnings, then the tier's sanitizer flags.
+(def- tier-base ((t0 Tier)) -> (list str)
+  (cons (tier-cc t0) (append (strict-flags) (tier-flags t0))))
+
+;; Compile jobs for the Touch core objects of one tier, prepended to acc in order.
+(def- core-obj-specs ((wd str) (t0 Tier) (us (list str)) (acc (list any))) -> (list any)
+  (if (null us)
+    acc
+    (let ((u (car us)))
+      (core-obj-specs wd t0 (cdr us)
+        (append acc
+                (list (vec (cat (tier-name t0) " touch " u ".o")
+                           (append (tier-base t0)
+                                   (list "-Iext/touch/core" "-pthread" "-c" (cat "ext/touch/core/" u ".c")
+                                         "-o" (art wd t0 (cat u ".o"))))
+                           nil nil 300)))))))
+
+;; Compile jobs of one tier: the Stage-0 VM executable, the ml_mobile FP-environment test and each Touch core object.
+(def- compile-specs ((wd str) (t0 Tier)) -> (list any) (!io !exec)
+  (core-obj-specs wd t0 (touch-core)
+    (list (vec (cat (tier-name t0) " stage0_vm build")
+               (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
+               nil nil 300)
+          (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
+                                                                                      "-o" (art wd t0 "ampk_fenv.o")))))
+               nil nil 300)
+          (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
+                                                                                          "-o" (art wd t0 "ampk_tier_dotprod.o")))))
+               nil nil 300)
+          (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
+                                                                                          "-o" (art wd t0 "ampk_tier_i8mm.o")))))
+               nil nil 300))))
+
+;; Paths of one tier's prebuilt Touch core objects.
+(def- core-objs ((wd str) (t0 Tier) (us (list str)) (acc (list str))) -> (list str)
+  (if (null us)
+    (reverse acc)
+    (core-objs wd t0 (cdr us) (cons (art wd t0 (cat (car us) ".o")) acc))))
+
+;; Link jobs of one tier: each Touch harness against the tier's prebuilt core objects.
+(def- link-specs ((wd str) (t0 Tier) (hs (list (list str))) (acc (list any))) -> (list any)
+  (if (null hs)
+    (reverse acc)
+    (let ((h (car (car hs))))
+      (link-specs wd t0 (cdr hs)
+        (cons (vec (cat (tier-name t0) " touch " h " build")
+                   (append (tier-base t0)
+                           (cons "-Iext/touch/core"
+                                 (cons "-pthread"
+                                       (cons (cat "tests/touch/" h ".c")
+                                             (append (core-objs wd t0 (touch-core) nil)
+                                                     (list "-o" (art wd t0 h)))))))
+                   nil nil 300)
+              acc)))))
+
+;; Stage-0 evaluation checks of one tier, one per smoke source.
+(def- smoke-checks ((vm str) (nm str) (sms (list (list str))) (acc (list Check))) -> (list Check) !fs-ro
+  (if (null sms)
+    (reverse acc)
+    (let ((sm (car sms)))
+      (smoke-checks vm nm (cdr sms)
+        (cons (make-check (vec (cat nm " stage0_vm eval " (car sm)) (list vm (car sm) "(main)") (san-env) nil 120)
+                          (smoke-want (car sm) (cadr sm)))
+              acc)))))
+
+;; Touch harness run checks of one tier.
+(def- touch-checks ((wd str) (t0 Tier) (hs (list (list str))) (acc (list Check))) -> (list Check)
+  (if (null hs)
+    (reverse acc)
+    (let ((h (car hs)))
+      (touch-checks wd t0 (cdr hs)
+        (cons (make-check (vec (cat (tier-name t0) " touch " (car h)) (list (art wd t0 (car h))) (san-env) nil 120)
+                          (cadr h))
+              acc)))))
+
+;; Run checks of one tier: Stage-0 --self-test, the ml_mobile container fixtures and FP-environment test, the Stage-0
+;; evaluation smokes, and every Touch harness.
+(def- run-checks ((wd str) (t0 Tier)) -> (list Check) (!io !fs-ro !exec)
+  (let ((vm (art wd t0 "stage0_vm"))
+        (nm (tier-name t0)))
+    (cons (make-check (vec (cat nm " stage0_vm --self-test") (list vm "--self-test") (san-env) nil 300)
+                      "[stage0_vm --self-test] PASS")
+          (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
+                  (append (smoke-checks vm nm (stage0-smokes) nil)
+                          (touch-checks wd t0 (touch-harnesses) nil))))))
+
+;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
+;; Valgrind), or nil when valgrind or that tier is unavailable.
+(def- valgrind-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) !fs-ro
+  (if (or (null trap) (null vg))
+    nil
+    (list (make-check (vec "Valgrind stage0_vm eval tests/stage0_t15_smoke.aln"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "stage0_vm") "tests/stage0_t15_smoke.aln" "(main)")
+                           nil nil 300)
+                      (smoke-want "tests/stage0_t15_smoke.aln" "")))))
+
+;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
+(def- print-tail ((ls (list str)) (skip i64)) -> bool !io
+  (cond
+    ((null ls) t)
+    ((fx> skip 0) (print-tail (cdr ls) (fx- skip 1)))
+    (t (progn (print (cat "    " (car ls))) (print-tail (cdr ls) 0)))))
+
+;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout text; true on pass.
+(def- report-one ((r any) (want str)) -> bool !io
+  (let* ((out (at r 2))
+         (ok (and (fx= (at r 1) 0) (or (fx= (len want) 0) (fx>= (s/index-of out want) 0)))))
+    (if ok
+      (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)"))
+      (let ((ls (s/split-lines (cat out "\n" (at r 3)))))
+        (print (cat "[FAIL] " (at r 0) " (rc=" (str (at r 1)) (if (fx> (len want) 0) (cat ", want: " want) "") ")"))
+        (print-tail ls (fx- (length ls) 12))))
+    ok))
+
+;; Report results in submission order against their expectations; returns the failure count.
+(def- report ((res (list any)) (wants (list str)) (bad i64)) -> i64 !io
+  (if (null res)
+    bad
+    (report (cdr res) (cdr wants) (if (report-one (car res) (car wants)) bad (fx+ bad 1)))))
+
+;; One "" expectation per job, for phases that check exit status only.
+(def- no-wants ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) acc (no-wants (cdr xs) (cons "" acc))))
+
+;; Run a job list on up to 16 parallel workers and report it by exit status; returns the failure count.
+(def- run-phase ((specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
+  (report (sh/run-parallel 16 specs) (no-wants specs nil) 0))
+
+;; Concatenate the compile, link, or run jobs of every tier selected by `kind`.
+(def- tier-jobs ((wd str) (tiers (list Tier)) (kind sym) (acc (list any))) -> (list any) (!io !fs-ro !exec)
+  (if (null tiers)
+    acc
+    (let ((t0 (car tiers)))
+      (tier-jobs wd (cdr tiers) kind
+        (append acc
+                (cond
+                  ((eq kind 'compile) (compile-specs wd t0))
+                  ((eq kind 'link)
+                   (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
+                              nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list "-o" (art wd t0 "ampk_tok_harness"))))))
+                              nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
+                              nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
+                                                                                                  (art wd t0 "ampk_tier_dotprod.o")
+                                                                                                  (art wd t0 "ampk_tier_i8mm.o")
+                                                                                                  "-o" (art wd t0 "ampk_fenv_test"))))))
+                              nil nil 300)
+                         (link-specs wd t0 (touch-harnesses) nil))))))
+                  (t (run-checks wd t0))))))))
+
+;; Job specs of a check list, in order.
+(def- check-specs ((cs (list Check)) (acc (list any))) -> (list any)
+  (if (null cs) (reverse acc) (check-specs (cdr cs) (cons (check-spec (car cs)) acc))))
+
+;; Expected stdout texts of a check list, in order.
+(def- check-wants ((cs (list Check)) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (check-wants (cdr cs) (cons (check-want (car cs)) acc))))
+
+;; Build every available tier, then run all checks in parallel; returns the failure count.
+(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((cbad (run-phase (tier-jobs wd tiers 'compile nil))))
+    (if (fx> cbad 0)
+      cbad
+      (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
+        (if (fx> lbad 0)
+          lbad
+          (let* ((fbad (mlm-format-emit wd))
+                 (checks (drop-format-checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg)) (fx> fbad 0))))
+            (fx+ fbad (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0))))))))
+
+;; The checks without the container fixture replays when their fixtures could not be written (that failure is
+;; already counted).
+(def- drop-format-checks ((cs (list Check)) (drop bool)) -> (list Check)
+  (cond
+    ((or (not drop) (null cs)) cs)
+    ((s/contains (at (check-spec (car cs)) 0) "ml_mobile format_harness") (drop-format-checks (cdr cs) drop))
+    (t (cons (car cs) (drop-format-checks (cdr cs) drop)))))
+
+;; Keep the string entries of xs (resolved tool paths), in order.
+(def- strings-of ((xs (list any)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((stringp (car xs)) (strings-of (cdr xs) (cons (car xs) acc)))
+    (t (strings-of (cdr xs) acc))))
+
+;; Keep the non-nil tiers of xs, in order.
+(def- tiers-of ((xs (list (? Tier))) (acc (list Tier))) -> (list Tier)
+  (if (null xs)
+    (reverse acc)
+    (let ((t0 (car xs)))
+      (if (null t0)
+        (tiers-of (cdr xs) acc)
+        (tiers-of (cdr xs) (cons t0 acc))))))
+
+;; Print the resolved compilers found by the preflight.
+(def- print-ccs ((ccs (list str))) -> bool !io
+  (if (null ccs) t (progn (print (cat "  compiler: " (car ccs))) (print-ccs (cdr ccs)))))
+
+;; Final verdict: failures (or a --strict missing ASan+UBSan toolchain) exit 1; skips are reported, never PASS-counted.
+(def- verdict ((bad i64) (strict-bad bool) (nskip i64)) -> i64 !io
+  (cond
+    ((fx> bad 0) (progn (print "[FAIL] run_sanitizers_test") 1))
+    (strict-bad (progn (print "[FAIL] run_sanitizers_test: --strict requires a working ASan+UBSan toolchain") 1))
+    ((fx> nskip 0) (progn (print (cat "[PASS] run_sanitizers_test PASSED WITH " (str nskip) " SKIP(S)")) 0))
+    (t (progn (print "[PASS] run_sanitizers_test ALL PASSED") 0))))
+
+;; Gate entry point: preflight compilers, probe tiers, run inside a private temp dir, and print the verdict.
+(def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
+  (let* ((strict (not (null (member "--strict" (cdr (sys-argv))))))
+         (t0 (sys-time-ns)))
+    (if (not (sh/file-p "tools/bootstrap/stage0_vm.c"))
+      (progn (print "[FAIL] run_sanitizers_test: run from the repo root (tools/bootstrap/stage0_vm.c not found)") 1)
+      (let* ((_h (print "--- preflight (cc/clang/gcc; optional valgrind) ---"))
+             (ccs (strings-of (list (sh/which "cc") (sh/which "clang") (sh/which "gcc")) nil))
+             (_c (print-ccs ccs))
+             (_n (if (null ccs) (print "  (no cc/clang/gcc on PATH; probing env overrides)") nil))
+             (asan (probe-tier "ASan+UBSan" "asan" (asan-flags)))
+             (trap (probe-tier "UBSan-trap" "trap" (trap-flags)))
+             (vg (sh/which "valgrind"))
+             (vg-run (and (not (null vg)) (not (null trap))))
+             (_v (cond
+                   ((null vg) (print "[SKIP] Valgrind stage0_vm leak check: valgrind not found"))
+                   ((null trap) (print "[SKIP] Valgrind stage0_vm leak check: UBSan-trap tier unavailable"))
+                   (t (print (cat "  valgrind: " vg)))))
+             (tiers (tiers-of (list asan trap) nil))
+             (dp-unknown (mlm-dotprod-unknown))
+             (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable") nil))
+             (nskip (fx+ (fx+ (if (null asan) 1 0) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
+             (bad (if (null tiers)
+                    0
+                    (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> i64 (run-tiers wd tiers trap vg)))))
+             (ms (fx/ (- (sys-time-ns) t0) 1000000)))
+        (print (cat "SUMMARY: fail=" (str bad) " SKIP=" (str nskip) (if strict " (strict)" "") " in " (str ms) " ms"))
+        (verdict bad (and strict (or (null asan) (null tiers))) nskip)))))

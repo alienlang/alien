@@ -1,13 +1,28 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 281 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -650,10 +665,12 @@ func xaRtAeadProbeOnto(acc any) any {
 		subRi(11, 1),
 		jmp(".Laead_env_cmp"),
 		label(".Laead_env_hit"),
-		movzxRm8(0, 9, 1),
-		cmpRi(0, 0),
-		jcc("ne", ".Laead_env_lp"),
 		movzxRm8(0, 9, 0),
+		cmpRi(0, 0),
+		jcc("e", ".Laead_env_lp"),
+		movzxRm8(10, 9, 1),
+		cmpRi(10, 0),
+		jcc("ne", ".Laead_env_lp"),
 		cmpRi(0, 49),
 		jcc("e", ".Laead_env_sw"),
 		movRi(7, -65),
@@ -1927,7 +1944,57 @@ func xaAeadGcmTailOnto(acc any, nr any, p any) any {
 	return xaAeadGhashBlock(a6, 0)
 }
 
-// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+// Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+// Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+// local
+func xaAeadGcmJ0Onto(acc any, p any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(6, 8, 8),
+		movRm(1, 8, 80),
+		cmpRi(1, 12),
+		jcc("ne", alCat(p, "_j0_iv")),
+		movRm(0, 6, 0),
+		movMr(4, 256, 0),
+		movRm32(0, 6, 8),
+		movMr32(4, 264, 0),
+		movRi(0, 16777216),
+		movMr32(4, 268, 0),
+		movdquXm(11, 4, 256),
+		jmp(alCat(p, "_j0_done")),
+		label(alCat(p, "_j0_iv")),
+		pxorXx(10, 10),
+		label(alCat(p, "_iv_lp")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_iv_rem")),
+		movdquXm(0, 6, 0),
+	)
+	a1 := xaAeadGhashBlock(a0, 0)
+	a2 := xaAsm(
+		a1,
+		addRi(6, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_iv_lp")),
+		label(alCat(p, "_iv_rem")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_iv_len")),
+	)
+	a3 := xaAsm(
+		xaAeadGhashPartial(a2, alCat(p, "_iv")),
+		label(alCat(p, "_iv_len")),
+		movRm(0, 8, 80),
+		shlRi(0, 3),
+		movMr(4, 256, 0),
+		xorRr(0, 0),
+		movMr(4, 264, 0),
+		movdquXm(0, 4, 256),
+		pxorXx(10, 0),
+	)
+	a4 := xaAeadGhashMul(a3)
+	return xaAsm(a4, movdqaXx(11, 10), pshufbXx(11, 6), label(alCat(p, "_j0_done")))
+}
+
+// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
 // Leaves r8 = ctx.
 // local
 func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
@@ -1937,22 +2004,11 @@ func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
 	a1d := xaAeadLoadXmm128(a1c, 7, 0, 256, []any{0, 3254779904, 0, 0})
 	a3 := xaAeadEnc1(xaAsm(a1d, pxorXx(8, 8)), 8, nr)
 	a4 := xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a3, pshufbXx(8, 6))))
-	a5 := xaAsm(
-		a4,
-		movRm(8, 4, 272),
-		movRm(6, 8, 8),
-		movRm(0, 6, 0),
-		movMr(4, 256, 0),
-		movRm32(0, 6, 8),
-		movMr32(4, 264, 0),
-		movRi(0, 16777216),
-		movMr32(4, 268, 0),
-		movdquXm(11, 4, 256),
-		movdqaXx(0, 11),
-	)
+	a4b := xaAeadVaesSetup(xaAsm(a4, movRm(8, 4, 272)), nr, p)
+	a5 := xaAsm(xaAeadGcmJ0Onto(a4b, p), movdqaXx(0, 11))
 	a6 := xaAeadEnc1(a5, 0, nr)
 	a7 := xaAsm(
-		xaAeadVaesSetup(a6, nr, p),
+		a6,
 		movdquMx(4, 240, 0),
 		pshufbXx(11, 6),
 		pxorXx(10, 10),
@@ -2902,6 +2958,7 @@ func xaRtSha512ProbeOnto(acc any) any {
 	return xaAsm(
 		acc,
 		label("rt_sha512_hw_probe"),
+		xorRr(11, 11),
 		movRrip(8, "rt_cli_envp"),
 		cmpRi(8, 0),
 		jcc("e", ".Lshap_cpuid"),
@@ -2935,14 +2992,24 @@ func xaRtSha512ProbeOnto(acc any) any {
 		label(".Lshap_env_hit"),
 		movzxRm8(0, 9, 0),
 		cmpRi(0, 49),
-		jcc("ne", ".Lshap_env_lp"),
+		jcc("ne", ".Lshap_env_chk2"),
 		movzxRm8(0, 9, 1),
 		cmpRi(0, 0),
 		jcc("ne", ".Lshap_env_lp"),
 		addRi(4, 24),
 		movRi(0, 1),
 		ret(),
+		label(".Lshap_env_chk2"),
+		cmpRi(0, 50),
+		jcc("ne", ".Lshap_env_lp"),
+		movzxRm8(0, 9, 1),
+		cmpRi(0, 0),
+		jcc("ne", ".Lshap_env_lp"),
+		movRi(11, 1),
+		jmp(".Lshap_env_done"),
 		label(".Lshap_env_none"),
+		xorRr(11, 11),
+		label(".Lshap_env_done"),
 		addRi(4, 24),
 		label(".Lshap_cpuid"),
 		push(3),
@@ -2955,6 +3022,7 @@ func xaRtSha512ProbeOnto(acc any) any {
 		jcc("ne", ".Lshap_done"),
 		xorRr(1, 1),
 		xgetbv(),
+		movRr(10, 0),
 		andRi(0, 6),
 		cmpRi(0, 6),
 		jcc("ne", ".Lshap_done"),
@@ -2966,10 +3034,21 @@ func xaRtSha512ProbeOnto(acc any) any {
 		movRi(0, 7),
 		xorRr(1, 1),
 		cpuid(),
+		movRr(9, 3),
 		andRi(3, 264),
 		cmpRi(3, 264),
 		jcc("ne", ".Lshap_done"),
 		movRi(8, 3),
+		testRr(11, 11),
+		jcc("ne", ".Lshap_done"),
+		andRi(10, 230),
+		cmpRi(10, 230),
+		jcc("ne", ".Lshap_done"),
+		movRi(0, 3221291040),
+		andRr(9, 0),
+		cmpRr(9, 0),
+		jcc("ne", ".Lshap_done"),
+		movRi(8, 7),
 		label(".Lshap_done"),
 		pop(3),
 		movRr(0, 8),
@@ -4055,8 +4134,19 @@ func xaRtAeadNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_b_bytes_aes128_gcm_open", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal_iv", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_gcm_open_iv", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal_iv", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_open_iv", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_aead_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_aead_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_sha512", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_sha384", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) == nil)))
@@ -4064,22 +4154,1567 @@ func xaRtAeadNeededP(rtNames any) any {
 
 // Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 func xaRtAeadX64Ir() any {
-	return reverse(
-		func() any {
-			__th_1 := nil
-			__th_2 := xaRtAeadProbeOnto(__th_1)
-			__th_3 := xaRtAeadEcbOnto(__th_2)
-			__th_4 := xaRtAeadGcm128Onto(__th_3)
-			__th_5 := xaRtAeadGcm256Onto(__th_4)
-			__th_6 := xaRtAeadChacha20Onto(__th_5)
-			__th_7 := xaRtSha512ProbeOnto(__th_6)
-			__th_8 := xaRtSha512BlocksOnto(__th_7)
-			__th_9 := xaRtPqcProbeOnto(__th_8)
-			__th_10 := xaRtKeccak1xOnto(__th_9)
-			__th_11 := xaRtKeccak4xOnto(__th_10)
-			__th_12 := xaRtNttAvx2Onto(__th_11)
-			return xaRtPqmulAvx2Onto(__th_12)
-		}(),
+	return xaAppendFast(
+		reverse(
+			func() any {
+				__th_1 := nil
+				__th_2 := xaRtAeadProbeOnto(__th_1)
+				__th_3 := xaRtAeadEcbOnto(__th_2)
+				__th_4 := xaRtAeadGcm128Onto(__th_3)
+				__th_5 := xaRtAeadGcm256Onto(__th_4)
+				__th_6 := xaRtAeadChacha20Onto(__th_5)
+				__th_7 := xaRtSha512ProbeOnto(__th_6)
+				__th_8 := xaRtSha512BlocksOnto(__th_7)
+				__th_9 := xaRtPqcProbeOnto(__th_8)
+				__th_10 := xaRtKeccak1xOnto(__th_9)
+				__th_11 := xaRtKeccak4xOnto(__th_10)
+				__th_12 := xaRtNttAvx2Onto(__th_11)
+				return xaRtPqmulAvx2Onto(__th_12)
+			}(),
+		),
+		xaRtAeadSimdX64Ir(),
 	)
+}
+
+// Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
+// local
+func xaEccAdx(acc any, pfx any, dst any, src any) any {
+	return xaAeadEmitBytes(
+		acc,
+		[]any{
+			pfx,
+			(72 + func() any { if (dst >= 8) { return 4 }; return 0 }() + func() any { if (src >= 8) { return 1 }; return 0 }()),
+			15,
+			56,
+			246,
+			xaAeadModrm(dst, src),
+		},
+	)
+}
+
+// Emit a REX.W group-1 `op r64, imm8` (ext 5 = sub, 3 = sbb; imm sign-extended).
+// local
+func xaEccGrp1I8(acc any, ext any, r any, imm any) any {
+	return xaAeadEmitBytes(
+		acc,
+		[]any{
+			(72 + func() any { if (r >= 8) { return 1 }; return 0 }()),
+			131,
+			(192 + (ext * 8) + alMod(r, 8)),
+			(imm & 255),
+		},
+	)
+}
+
+// Emit `cmovc r64 dst, r64 src`.
+// local
+func xaEccCmovc(acc any, dst any, src any) any {
+	return xaAeadEmitBytes(
+		acc,
+		[]any{
+			(72 + func() any { if (dst >= 8) { return 4 }; return 0 }() + func() any { if (src >= 8) { return 1 }; return 0 }()),
+			15,
+			66,
+			xaAeadModrm(dst, src),
+		},
+	)
+}
+
+// One product row i >= 1: t[i..i+4) += a * b_i with t[i+4] fresh (rcx, rbp scratch, rax zeroed with the flags).
+// local
+func xaEccRow(acc any, i any, bb any) any {
+	t := (8 + i)
+	a0 := xaAsm(xaAeadLdq(acc, 2, bb, (8 * i)), xorRr(0, 0))
+	a1 := xaEccAdx(xaEccAdx(xaAeadMulxM(a0, 5, 1, 6, 0), 102, t, 1), 243, (t + 1), 5)
+	a2 := xaEccAdx(xaEccAdx(xaAeadMulxM(a1, 5, 1, 6, 8), 102, (t + 1), 1), 243, (t + 2), 5)
+	a3 := xaEccAdx(xaEccAdx(xaAeadMulxM(a2, 5, 1, 6, 16), 102, (t + 2), 1), 243, (t + 3), 5)
+	return xaEccAdx(
+		xaEccAdx(xaEccAdx(xaAeadMulxM(a3, (t + 4), 1, 6, 24), 102, (t + 3), 1), 243, (t + 4), 0),
+		102,
+		(t + 4),
+		0,
+	)
+}
+
+// t[0..8) in r8..r15 = [rsi] * [bb] (bb = rbx for a product, rsi for a square).
+// local
+func xaEccProd(acc any, bb any) any {
+	a0 := xaAeadMulxM(xaAeadLdq(acc, 2, bb, 0), 9, 8, 6, 0)
+	a1 := xaAsm(xaAeadMulxM(a0, 10, 1, 6, 8), addRr(9, 1))
+	a2 := xaAsm(xaAeadMulxM(a1, 11, 1, 6, 16), adcRr(10, 1))
+	a3 := xaAeadAdcRi8(xaAsm(xaAeadMulxM(a2, 12, 1, 6, 24), adcRr(11, 1)), 12, 0)
+	return xaEccRow(xaEccRow(xaEccRow(a3, 1, bb), 2, bb), 3, bb)
+}
+
+// t[0..8) in r8..r15 = [rsi]^2: the six cross products on the adcx / adox chains, doubled, plus the four squares
+// (rcx, rbp, rbx scratch).
+// local
+func xaEccSqr(acc any) any {
+	a0 := xaAeadMulxM(xaAeadMulxM(xaAeadLdq(acc, 2, 6, 0), 10, 9, 6, 8), 11, 1, 6, 16)
+	a1 := xaAsm(
+		xaAeadMulxM(xaAsm(a0, xorRr(0, 0), adcRr(10, 1)), 12, 5, 6, 24),
+		movRm(2, 6, 8),
+		adcRr(11, 5),
+	)
+	a2 := xaEccAdx(
+		xaEccAdx(xaAeadMulxM(xaAsm(xaAeadAdcRi8(a1, 12, 0), xorRr(13, 13)), 5, 1, 6, 16), 102, 11, 1),
+		243,
+		12,
+		5,
+	)
+	a3 := xaEccAdx(xaEccAdx(xaAsm(xaAeadMulxM(a2, 5, 1, 6, 24), movRm(2, 6, 16)), 102, 12, 1), 243, 13, 5)
+	a4 := xaAsm(xaAeadMulxM(xaAeadAdcRi8(a3, 13, 0), 14, 1, 6, 24), movRm(2, 6, 0), xorRr(15, 15))
+	a5 := xaEccAdx(xaEccAdx(xaEccAdx(xaEccAdx(a4, 102, 9, 9), 243, 13, 1), 102, 10, 10), 243, 14, 15)
+	a6 := xaEccAdx(
+		xaEccAdx(xaEccAdx(xaAsm(xaAeadMulx(a5, 5, 8, 2), movRm(2, 6, 8)), 102, 11, 11), 243, 9, 5),
+		102,
+		12,
+		12,
+	)
+	a7 := xaEccAdx(
+		xaEccAdx(xaEccAdx(xaAsm(xaAeadMulx(a6, 3, 1, 2), movRm(2, 6, 16)), 102, 13, 13), 243, 10, 1),
+		102,
+		14,
+		14,
+	)
+	a8 := xaEccAdx(
+		xaEccAdx(
+			xaEccAdx(xaEccAdx(xaAsm(xaAeadMulx(a7, 5, 1, 2), movRm(2, 6, 24)), 243, 11, 3), 102, 15, 15),
+			243,
+			12,
+			1,
+		),
+		243,
+		13,
+		5,
+	)
+	return xaEccAdx(xaEccAdx(xaAeadMulx(a8, 3, 1, 2), 243, 14, 1), 243, 15, 3)
+}
+
+// Store r(base)..r(base + 3) to [rdi].
+// local
+func xaEccStore4(acc any, base any) any {
+	return xaAeadStq(
+		xaAeadStq(xaAeadStq(xaAeadStq(acc, 7, 0, base), 7, 8, (base + 1)), 7, 16, (base + 2)),
+		7,
+		24,
+		(base + 3),
+	)
+}
+
+// [rdi] = r8..r11 + 38 r12..r15, folded below 2^256.
+// local
+func xaEccRed25519(acc any) any {
+	a0 := xaAsm(acc, movRi(2, 38), xorRr(0, 0))
+	a1 := xaEccAdx(xaEccAdx(xaAeadMulx(a0, 5, 1, 12), 102, 8, 1), 243, 9, 5)
+	a2 := xaEccAdx(xaEccAdx(xaAeadMulx(a1, 5, 1, 13), 102, 9, 1), 243, 10, 5)
+	a3 := xaEccAdx(xaEccAdx(xaAeadMulx(a2, 5, 1, 14), 102, 10, 1), 243, 11, 5)
+	a4 := xaEccAdx(xaEccAdx(xaEccAdx(xaAeadMulx(a3, 12, 1, 15), 102, 11, 1), 243, 12, 0), 102, 12, 0)
+	a5 := xaAsm(
+		xaAeadMulx(a4, 5, 1, 12),
+		addRr(8, 1),
+		adcRr(9, 0),
+		adcRr(10, 0),
+		adcRr(11, 0),
+		sbbRr(1, 1),
+		andRi(1, 38),
+		addRr(8, 1),
+	)
+	return xaEccStore4(a5, 8)
+}
+
+// One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
+// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3) — zero adc0 tail.
+// local
+func xaEccPstep(acc any, i any) any {
+	t := (8 + i)
+	c := func() any { if (i == 3) { return 3 }; return t }()
+	a0 := xaAsm(xaAeadMulx(xaAsm(acc, movRr(2, t)), 5, 1, 6), movRr(0, t), shlRi(0, 32), shrRi(2, 32))
+	a1 := func() any { if (i == 3) { return a0 }; return xaAsm(a0, xorRr(t, t)) }()
+	return xaAeadAdcRi8(
+		xaAsm(a1, addRr((t + 1), 0), adcRr((t + 2), 2), adcRr((t + 3), 1), adcRr((t + 4), 5)),
+		c,
+		0,
+	)
+}
+
+// Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` (four deferred-carry steps, 4-op fold, cmovc sub p).
+// local
+func xaEccRedp256Reg(acc any) any {
+	a0 := xaAsm(acc, movRi(6, -4294967295), xorRr(3, 3))
+	a1 := xaEccPstep(xaEccPstep(xaEccPstep(xaEccPstep(a0, 0), 1), 2), 3)
+	a2 := xaAsm(
+		xaAeadAdcRi8(xaAsm(a1, addRr(13, 8), adcRr(14, 9), adcRr(15, 10)), 3, 0),
+		movRr(8, 12),
+		movRr(9, 13),
+		movRr(10, 14),
+		movRr(11, 15),
+		movRi(0, 4294967295),
+	)
+	a3 := xaEccGrp1I8(xaAsm(xaEccGrp1I8(a2, 5, 12, -1), sbbRr(13, 0)), 3, 14, 0)
+	a4 := xaEccGrp1I8(xaAsm(a3, sbbRr(15, 6)), 3, 3, 0)
+	return xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
+}
+
+// [rdi] = r8..r15 * 2^-256 mod p, canonical.
+// local
+func xaEccRedp256(acc any) any {
+	return xaEccStore4(xaEccRedp256Reg(acc), 12)
+}
+
+// Reduction for field f (0 = 2^255 - 19, 1 = P-256).
+// local
+func xaEccRed(acc any, f any) any {
+	if (f == 0) {
+		return xaEccRed25519(acc)
+	} else {
+		return xaEccRedp256(acc)
+	}
+}
+
+// Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
+// local
+func xaEccExit(acc any) any {
+	return xaAsm(
+		acc,
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(6, 6),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		pop(15),
+		pop(14),
+		pop(13),
+		pop(12),
+		pop(5),
+		pop(3),
+		movRi(0, 1),
+		ret(),
+	)
+}
+
+// Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a * b in field f.
+// local
+func xaRtEccMulOnto(acc any, lbl any, f any) any {
+	a0 := xaAsm(acc, label(lbl), push(3), push(5), push(12), push(13), push(14), push(15), movRr(3, 2))
+	return xaEccExit(xaEccRed(xaEccProd(a0, 3), f))
+}
+
+// Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+// local
+func xaRtEccSqOnto(acc any, lbl any, f any) any {
+	lp := alCat(".L", lbl, "_lp")
+	a0 := xaAsm(
+		acc,
+		label(lbl),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		push(2),
+		label(lp),
+	)
+	a1 := xaEccRed(xaEccSqr(a0), f)
+	return xaEccExit(
+		xaAsm(
+			a1,
+			movRr(6, 7),
+			movRm(0, 4, 0),
+			subRi(0, 1),
+			movMr(4, 0, 0),
+			jcc("ne", lp),
+			pop(0),
+			xorRr(0, 0),
+		),
+	)
+}
+
+// Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
+// local
+func xaEccLoadOp(acc any, subP any) any {
+	a0 := xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24)
+	return xaAeadGm(
+		xaAeadGm(
+			xaAeadGm(
+				xaAeadGm(
+					a0,
+					func() any { if alTruthy(subP) { return []any{43} }; return []any{3} }(),
+					8,
+					2,
+					0,
+					nil,
+				),
+				func() any { if alTruthy(subP) { return []any{27} }; return []any{19} }(),
+				9,
+				2,
+				8,
+				nil,
+			),
+			func() any { if alTruthy(subP) { return []any{27} }; return []any{19} }(),
+			10,
+			2,
+			16,
+			nil,
+		),
+		func() any { if alTruthy(subP) { return []any{27} }; return []any{19} }(),
+		11,
+		2,
+		24,
+		nil,
+	)
+}
+
+// Fold the carry (add) or borrow (sub) of r8..r11 twice as +-38 (GF(2^255 - 19), result below 2^256).
+// local
+func xaEccFold38(acc any, subP any) any {
+	e := func() any { if alTruthy(subP) { return 3 }; return 2 }()
+	a0 := xaAsm(acc, sbbRr(0, 0), andRi(0, 38))
+	a1 := func() any { if alTruthy(subP) { return xaAsm(a0, subRr(8, 0)) }; return xaAsm(a0, addRr(8, 0)) }()
+	a2 := xaEccGrp1I8(xaEccGrp1I8(xaEccGrp1I8(a1, e, 9, 0), e, 10, 0), e, 11, 0)
+	a3 := xaAsm(a2, sbbRr(0, 0), andRi(0, 38))
+	if alTruthy(subP) {
+		return xaAsm(a3, subRr(8, 0))
+	} else {
+		return xaAsm(a3, addRr(8, 0))
+	}
+}
+
+// With rax = 0 (keep) or -1 (add p): r8..r11 += p & rax (rcx, rdx clobbered).
+// local
+func xaEccAddpMask(acc any) any {
+	return xaAsm(
+		acc,
+		movRi(1, 4294967295),
+		movRi(2, -4294967295),
+		andRr(1, 0),
+		andRr(2, 0),
+		addRr(8, 0),
+		adcRr(9, 1),
+		adcRr(10, 6),
+		adcRr(11, 2),
+	)
+}
+
+// Core add / sub body on `[rsi]` and `[rdx]` into `[rdi]` in field f (clobbers rax, rcx, rdx, rsi, r8..r11).
+// local
+func xaEccAddsubBody(acc any, f any, subP any) any {
+	a0 := xaAsm(acc, xorRr(0, 0))
+	a1 := xaEccLoadOp(a0, subP)
+	a2 := func() any {
+		if (f == 0) {
+			return xaEccFold38(a1, subP)
+		} else if alTruthy(subP) {
+			return xaEccAddpMask(xaAsm(a1, sbbRr(0, 0), xorRr(6, 6)))
+		} else {
+			return xaEccAddpMask(
+				xaEccGrp1I8(
+					xaAsm(
+						xaEccGrp1I8(
+							xaAsm(a1, adcRr(0, 0), movRi(1, 4294967295), movRi(2, -4294967295), xorRr(6, 6)),
+							5,
+							8,
+							-1,
+						),
+						sbbRr(9, 1),
+						sbbRr(10, 6),
+						sbbRr(11, 2),
+					),
+					3,
+					0,
+					0,
+				),
+			)
+		}
+	}()
+	return xaEccStore4(a2, 8)
+}
+
+// Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a + b (sub-p nil) or a - b in field f; caller-saved registers only.
+// local
+func xaRtEccAddsubOnto(acc any, lbl any, f any, subP any) any {
+	return xaAsm(
+		xaEccAddsubBody(xaAsm(acc, label(lbl)), f, subP),
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(6, 6),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		movRi(0, 1),
+		ret(),
+	)
+}
+
+// Emit `vmovq xmm_dst, r64_src` (VEX.66.0F.W1 6E /r).
+// local
+func xaEccVmovq(acc any, xmm any, gpr any) any {
+	return xaAeadEmitBytes(
+		acc,
+		[]any{
+			196,
+			(func() any { if (xmm >= 8) { return 0 }; return 128 }() + 64 + func() any { if (gpr >= 8) { return 0 }; return 32 }() + 1),
+			249,
+			110,
+			xaAeadModrm(xmm, gpr),
+		},
+	)
+}
+
+// Load the address of operand `op` (int = rsp+op, (p . off) = [rsp+po]+off, (q . off) = [rsp+qo]+off) into `reg`.
+// local
+func xaEccAddr(acc any, reg any, op any, po any, qo any) any {
+	if (!pairp(op)) {
+		return xaAsm(acc, leaRm(reg, 4, op))
+	} else {
+		so := func() any { if alEq(alHead(op), alSym("p")) { return po }; return qo }()
+		d := alTail(op)
+		a0 := xaAsm(acc, movRm(reg, 4, so))
+		if (d == 0) {
+			return a0
+		} else {
+			return xaAsm(a0, addRi(reg, d))
+		}
+	}
+}
+
+// Conditional subtract P-256 from `(rax : r8..r11)` after an addition (clobbers rax, rcx, rdx, rsi).
+// local
+func xaEccP256Csub(acc any) any {
+	return xaEccAddpMask(
+		xaEccGrp1I8(
+			xaAsm(
+				xaEccGrp1I8(
+					xaAsm(acc, adcRr(0, 0), movRi(1, 4294967295), movRi(2, -4294967295), xorRr(6, 6)),
+					5,
+					8,
+					-1,
+				),
+				sbbRr(9, 1),
+				sbbRr(10, 6),
+				sbbRr(11, 2),
+			),
+			3,
+			0,
+			0,
+		),
+	)
+}
+
+// Double `r8..r11` modulo P-256 in registers (zero memory traffic; preserves r12..r15).
+// local
+func xaEccP256DblReg(acc any) any {
+	return xaEccP256Csub(xaAsm(acc, xorRr(0, 0), addRr(8, 8), adcRr(9, 9), adcRr(10, 10), adcRr(11, 11)))
+}
+
+// Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
+// local
+func xaEccMv128(acc any) any {
+	return xaAsm(acc, movRr(8, 12), movRr(9, 13), movRr(10, 14), movRr(11, 15))
+}
+
+// Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / sqr-dbl3 / mul-dbl48 / mul-mul3).
+// local
+func xaEccEmitOp(acc any, f any, po any, qo any, ins any) any {
+	k := alHead(ins)
+	d := nth(1, ins)
+	a := nth(2, ins)
+	if alEq(k, alSym("mul")) {
+		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
+		return xaEccRed(xaEccProd(a0, 3), f)
+	} else if alEq(k, alSym("sqr")) {
+		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
+		return xaEccRed(xaEccSqr(a0), f)
+	} else if alEq(k, alSym("copy")) {
+		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
+		return xaEccStore4(
+			xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(a0, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24),
+			8,
+		)
+	} else if alEq(k, alSym("dbl")) {
+		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
+		a1 := xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(a0, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24)
+		return xaEccStore4(xaEccP256DblReg(a1), 8)
+	} else if alEq(k, alSym("mul-dbl")) {
+		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
+		a1 := xaEccMv128(xaEccRedp256Reg(xaEccProd(a0, 3)))
+		return xaEccStore4(xaEccP256DblReg(a1), 8)
+	} else if alEq(k, alSym("sqr-dbl3")) {
+		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
+		a1 := xaEccMv128(xaEccRedp256Reg(xaEccSqr(a0)))
+		return xaEccStore4(xaEccP256DblReg(xaEccP256DblReg(xaEccP256DblReg(a1))), 8)
+	} else if alEq(k, alSym("mul-dbl48")) {
+		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
+		a1 := xaEccMv128(xaEccRedp256Reg(xaEccProd(a0, 3)))
+		a2 := xaEccStore4(xaEccP256DblReg(xaEccP256DblReg(a1)), 8)
+		return xaEccStore4(xaEccAddr(xaEccP256DblReg(a2), 7, nth(4, ins), po, qo), 8)
+	} else if alEq(k, alSym("mul-mul3")) {
+		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
+		a1 := xaEccP256DblReg(xaEccMv128(xaEccRedp256Reg(xaEccProd(a0, 3))))
+		a2 := xaEccP256Csub(xaAsm(a1, xorRr(0, 0), addRr(8, 12), adcRr(9, 13), adcRr(10, 14), adcRr(11, 15)))
+		return xaEccStore4(a2, 8)
+	} else {
+		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 2, nth(3, ins), po, qo)
+		return xaEccAddsubBody(a0, f, alEq(k, alSym("sub")))
+	}
+}
+
+// Emit a sequence of fused field operations in field `f`.
+// local
+func xaEccRunSeq(acc any, f any, po any, qo any, ops any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		return xaEccRunSeq(xaEccEmitOp(acc, f, po, qo, alHead(ops)), f, po, qo, alTail(ops))
+	}
+}
+
+// Constant-time scalar swap of four 64-bit lanes between `[rsp + oa]` and `[rsp + ob]` masked by `rax`.
+// local
+func xaEccCswap4(acc any, oa any, ob any, k any) any {
+	if (k == 32) {
+		return acc
+	} else {
+		return xaEccCswap4(
+			xaAeadStq(
+				xaAeadStq(
+					xaAsm(
+						xaAeadLdq(xaAeadLdq(acc, 8, 4, (oa + k)), 9, 4, (ob + k)),
+						movRr(10, 8),
+						xorRr(10, 9),
+						andRr(10, 0),
+						xorRr(8, 10),
+						xorRr(9, 10),
+					),
+					4,
+					(oa + k),
+					8,
+				),
+				4,
+				(ob + k),
+				9,
+			),
+			oa,
+			ob,
+			(k + 8),
+		)
+	}
+}
+
+// Constant-time scalar swap of 32-byte stack slots `[rsp + oa]` and `[rsp + ob]` when `bit-off` low bit is 1.
+// local
+func xaEccCswapStk(acc any, oa any, ob any, bitOff any) any {
+	return xaEccCswap4(xaAsm(acc, movRm(0, 4, bitOff), andRi(0, 1), negR(0)), oa, ob, 0)
+}
+
+// Fused leaf epilogue: wipe `ny` 32-byte stack slots via legacy SSE2 (zero AVX transition penalty), release `fsz`
+// bytes, zero scratch GPRs and return 1.
+// local
+func xaEccFusedExit(acc any, fsz any, ny any) any {
+	return xaEccExit(xaAsm(xaAeadWipe16(xaAsm(acc, pxorXx(1, 1)), 0, (ny * 2)), addRi(4, fsz)))
+}
+
+// OR four 64-bit words at `[base + disp..disp+24]` into `dst` (clobbers `tmp`).
+// local
+func xaEccOr4(acc any, dst any, tmp any, base any, disp any) any {
+	return xaAsm(
+		xaAeadLdq(acc, dst, base, disp),
+		movRm(tmp, base, (disp + 8)),
+		orRr(dst, tmp),
+		movRm(tmp, base, (disp + 16)),
+		orRr(dst, tmp),
+		movRm(tmp, base, (disp + 24)),
+		orRr(dst, tmp),
+	)
+}
+
+// Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z).
+// local
+func xaRtP256DblOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_p256_dbl_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		subRi(4, 256),
+		movMr(4, 224, 7),
+		movMr(4, 232, 6),
+		label(".Lpdbl_lp"),
+	)
+	ops := []any{
+		[]any{alSym("sqr"), 0, alCons(alSym("p"), 64)},
+		[]any{alSym("sqr"), 32, alCons(alSym("p"), 32)},
+		[]any{alSym("mul-dbl48"), 128, alCons(alSym("p"), 0), 32, 160},
+		[]any{alSym("sub"), 96, alCons(alSym("p"), 0), 0},
+		[]any{alSym("add"), 64, alCons(alSym("p"), 0), 0},
+		[]any{alSym("mul-mul3"), 96, 96, 64},
+		[]any{alSym("sqr"), 192, 96},
+		[]any{alSym("sub"), alCons(alSym("p"), 0), 192, 160},
+		[]any{alSym("mul-dbl"), alCons(alSym("p"), 64), alCons(alSym("p"), 32), alCons(alSym("p"), 64)},
+		[]any{alSym("sub"), 160, 128, alCons(alSym("p"), 0)},
+		[]any{alSym("mul"), 160, 96, 160},
+		[]any{alSym("sqr-dbl3"), 192, 32},
+		[]any{alSym("sub"), alCons(alSym("p"), 32), 160, 192},
+	}
+	a1 := xaEccRunSeq(a0, 1, 224, 224, ops)
+	return xaEccFusedExit(
+		xaAsm(a1, movRm(0, 4, 232), subRi(0, 1), movMr(4, 232, 0), jcc("ne", ".Lpdbl_lp")),
+		256,
+		8,
+	)
+}
+
+// Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q,
+// storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (constant-time conditional negate, zero secret branches).
+// local
+func xaRtP256MaddOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_p256_madd_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		subRi(4, 320),
+		movMr(4, 256, 7),
+		movMr(4, 264, 6),
+		movMr(4, 272, 1),
+		movMr(4, 280, 2),
+		pxorXx(1, 1),
+		movdquMx(4, 0, 1),
+		movdquMx(4, 16, 1),
+	)
+	a1 := xaEccCswapStk(
+		xaEccRunSeq(
+			a0,
+			1,
+			256,
+			264,
+			[]any{[]any{alSym("copy"), 224, alCons(alSym("q"), 32)}, []any{alSym("sub"), 32, 0, 224}},
+		),
+		224,
+		32,
+		280,
+	)
+	a2 := xaEccRunSeq(
+		a1,
+		1,
+		256,
+		264,
+		[]any{
+			[]any{alSym("sqr"), 0, alCons(alSym("p"), 64)},
+			[]any{alSym("mul"), 32, alCons(alSym("q"), 0), 0},
+			[]any{alSym("mul"), 64, alCons(alSym("p"), 64), 0},
+			[]any{alSym("mul"), 64, 224, 64},
+			[]any{alSym("sub"), 0, 32, alCons(alSym("p"), 0)},
+			[]any{alSym("sub"), 32, 64, alCons(alSym("p"), 32)},
+		},
+	)
+	a3 := xaAsm(xaEccOr4(a2, 8, 9, 4, 32), movMr(4, 288, 8))
+	a4 := xaEccRunSeq(
+		a3,
+		1,
+		256,
+		264,
+		[]any{
+			[]any{alSym("sqr"), 64, 0},
+			[]any{alSym("mul"), 96, 0, 64},
+			[]any{alSym("mul"), 128, alCons(alSym("p"), 0), 64},
+			[]any{alSym("sqr"), 160, 32},
+			[]any{alSym("sub"), 160, 160, 96},
+			[]any{alSym("dbl"), 192, 128},
+			[]any{alSym("sub"), alCons(alSym("p"), 0), 160, 192},
+			[]any{alSym("sub"), 160, 128, alCons(alSym("p"), 0)},
+			[]any{alSym("mul"), 160, 32, 160},
+			[]any{alSym("mul"), 192, alCons(alSym("p"), 32), 96},
+			[]any{alSym("sub"), alCons(alSym("p"), 32), 160, 192},
+			[]any{alSym("mul"), alCons(alSym("p"), 64), alCons(alSym("p"), 64), 0},
+		},
+	)
+	a5 := xaAsm(
+		xaEccOr4(xaAsm(a4, movRm(7, 4, 256)), 8, 9, 7, 64),
+		movRr(9, 8),
+		negR(9),
+		orRr(8, 9),
+		shrRi(8, 63),
+		xorRi(8, 1),
+		movRm(10, 4, 288),
+		movRr(11, 10),
+		negR(11),
+		orRr(10, 11),
+		shrRi(10, 63),
+		xorRi(10, 1),
+		shlRi(10, 1),
+		orRr(8, 10),
+		movRm(7, 4, 272),
+		movMr(7, 0, 8),
+	)
+	return xaEccFusedExit(a5, 320, 10)
+}
+
+// Emit `rt_fe25519_ed_dbl_hw(rdi = P, rsi = count, rdx = want_t)`: `count >= 1` extended Edwards doublings of P,
+// computing T = E * H after the final iteration when public `want_t != 0`.
+// local
+func xaRtEdDblOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_fe25519_ed_dbl_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		subRi(4, 256),
+		movMr(4, 224, 7),
+		movMr(4, 232, 6),
+		movMr(4, 240, 2),
+		label(".Ledbl_lp"),
+	)
+	ops := []any{
+		[]any{alSym("sqr"), 0, alCons(alSym("p"), 0)},
+		[]any{alSym("sqr"), 32, alCons(alSym("p"), 32)},
+		[]any{alSym("sqr"), 64, alCons(alSym("p"), 64)},
+		[]any{alSym("add"), 64, 64, 64},
+		[]any{alSym("add"), 192, 0, 32},
+		[]any{alSym("add"), 96, alCons(alSym("p"), 0), alCons(alSym("p"), 32)},
+		[]any{alSym("sqr"), 96, 96},
+		[]any{alSym("sub"), 96, 192, 96},
+		[]any{alSym("sub"), 160, 0, 32},
+		[]any{alSym("add"), 128, 64, 160},
+		[]any{alSym("mul"), alCons(alSym("p"), 0), 96, 128},
+		[]any{alSym("mul"), alCons(alSym("p"), 32), 160, 192},
+		[]any{alSym("mul"), alCons(alSym("p"), 64), 128, 160},
+	}
+	a1 := xaAsm(
+		xaEccRunSeq(a0, 0, 224, 224, ops),
+		movRm(0, 4, 232),
+		subRi(0, 1),
+		movMr(4, 232, 0),
+		jcc("ne", ".Ledbl_lp"),
+		movRm(0, 4, 240),
+		cmpRi(0, 0),
+		jcc("e", ".Ledbl_dn"),
+	)
+	a2 := xaEccRunSeq(a1, 0, 224, 224, []any{[]any{alSym("mul"), alCons(alSym("p"), 96), 96, 192}})
+	return xaEccFusedExit(xaAsm(a2, label(".Ledbl_dn")), 256, 8)
+}
+
+// Emit `rt_fe25519_ed_add_hw(rdi = P, rsi = Q, rdx = neg, rcx = flags)`: extended Edwards addition P += +-Q
+// (`flags` bit 0 = want_t, bit 1 = cached 4-slot Q vs Niels 3-slot Q; constant-time masked swap for `neg`).
+// local
+func xaRtEdAddOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_fe25519_ed_add_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		subRi(4, 352),
+		movMr(4, 320, 7),
+		movMr(4, 328, 6),
+		movMr(4, 336, 2),
+		movMr(4, 344, 1),
+	)
+	a1 := xaEccCswapStk(
+		xaEccRunSeq(
+			a0,
+			0,
+			320,
+			328,
+			[]any{
+				[]any{alSym("copy"), 256, alCons(alSym("q"), 0)},
+				[]any{alSym("copy"), 288, alCons(alSym("q"), 32)},
+			},
+		),
+		256,
+		288,
+		336,
+	)
+	a2 := xaAsm(
+		xaEccRunSeq(
+			a1,
+			0,
+			320,
+			328,
+			[]any{
+				[]any{alSym("sub"), 0, alCons(alSym("p"), 32), alCons(alSym("p"), 0)},
+				[]any{alSym("add"), 32, alCons(alSym("p"), 32), alCons(alSym("p"), 0)},
+				[]any{alSym("mul"), 0, 0, 288},
+				[]any{alSym("mul"), 32, 32, 256},
+			},
+		),
+		movRm(0, 4, 344),
+		andRi(0, 2),
+		cmpRi(0, 0),
+		jcc("ne", ".Leda_c"),
+	)
+	a3 := xaAsm(
+		xaEccRunSeq(
+			a2,
+			0,
+			320,
+			328,
+			[]any{
+				[]any{alSym("mul"), 64, alCons(alSym("p"), 96), alCons(alSym("q"), 64)},
+				[]any{alSym("add"), 96, alCons(alSym("p"), 64), alCons(alSym("p"), 64)},
+			},
+		),
+		jmp(".Leda_t"),
+		label(".Leda_c"),
+	)
+	a4 := xaEccRunSeq(
+		a3,
+		0,
+		320,
+		328,
+		[]any{
+			[]any{alSym("mul"), 64, alCons(alSym("p"), 96), alCons(alSym("q"), 96)},
+			[]any{alSym("mul"), 96, alCons(alSym("p"), 64), alCons(alSym("q"), 64)},
+		},
+	)
+	a5 := xaEccCswapStk(
+		xaEccRunSeq(
+			xaAsm(a4, label(".Leda_t")),
+			0,
+			320,
+			328,
+			[]any{
+				[]any{alSym("sub"), 128, 32, 0},
+				[]any{alSym("add"), 224, 32, 0},
+				[]any{alSym("sub"), 160, 96, 64},
+				[]any{alSym("add"), 192, 96, 64},
+			},
+		),
+		160,
+		192,
+		336,
+	)
+	a6 := xaAsm(
+		xaEccRunSeq(
+			a5,
+			0,
+			320,
+			328,
+			[]any{
+				[]any{alSym("mul"), alCons(alSym("p"), 0), 128, 160},
+				[]any{alSym("mul"), alCons(alSym("p"), 32), 192, 224},
+				[]any{alSym("mul"), alCons(alSym("p"), 64), 160, 192},
+			},
+		),
+		movRm(0, 4, 344),
+		andRi(0, 1),
+		cmpRi(0, 0),
+		jcc("e", ".Leda_d"),
+	)
+	a7 := xaEccRunSeq(a6, 0, 320, 328, []any{[]any{alSym("mul"), alCons(alSym("p"), 96), 128, 224}})
+	return xaEccFusedExit(xaAsm(a7, label(".Leda_d")), 352, 11)
+}
+
+// One AVX2 masked-scan loop body for `c` 32-byte slots (2 or 3): masks `[rsi + 32*s]` by `ymm3` into `ymm(s)`.
+// local
+func xaEccLkpBody(acc any, c any, lp any) any {
+	a0 := xaAsm(
+		acc,
+		label(lp),
+		movRr(10, 9),
+		xorRr(10, 8),
+		movRr(11, 10),
+		negR(11),
+		orRr(10, 11),
+		sarRi(10, 63),
+		notR(10),
+	)
+	a1 := xaAeadVx(xaEccVmovq(a0, 3, 10), 1, 1, 2, 0, 89, 3, 3, -1)
+	a2 := xaAeadVpor(xaAeadVxm(a1, 1, 1, 1, 3, 219, 4, 6, 0, -1), 0, 0, 4)
+	a3 := xaAeadVpor(xaAeadVxm(a2, 1, 1, 1, 3, 219, 4, 6, 32, -1), 1, 1, 4)
+	a4 := func() any { if (c == 3) { return xaAeadVpor(xaAeadVxm(a3, 1, 1, 1, 3, 219, 4, 6, 64, -1), 2, 2, 4) }; return a3 }()
+	return xaAsm(a4, addRi(6, (c * 32)), addRi(9, 1), cmpRr(9, 1), jcc("b", lp))
+}
+
+// Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
+// for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
+// local
+func xaRtEccLookupOnto(acc any) any {
+	a0 := xaAsm(
+		xaAeadVzeroall(xaAsm(acc, label("rt_ecc_lookup_hw"))),
+		xorRr(9, 9),
+		cmpRi(1, 0),
+		jcc("e", ".Llkp_st"),
+		cmpRi(2, 3),
+		jcc("e", ".Llkp_c3"),
+	)
+	a1 := xaAsm(xaEccLkpBody(a0, 2, ".Llkp_2"), jmp(".Llkp_st"), label(".Llkp_c3"))
+	a2 := xaAsm(xaEccLkpBody(a1, 3, ".Llkp_3"), label(".Llkp_st"))
+	a3 := xaAsm(xaAeadYst(xaAeadYst(a2, 7, 0, 0), 7, 32, 1), cmpRi(2, 3), jcc("ne", ".Llkp_dn"))
+	a4 := xaAsm(xaAeadYst(a3, 7, 64, 2), label(".Llkp_dn"))
+	return xaAsm(
+		xaAeadVzeroall(a4),
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(6, 6),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		movRi(0, 1),
+		ret(),
+	)
+}
+
+// Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
+// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
+// local
+func xaRtEccProbeOnto(acc any) any {
+	return xaRtEnvCpuidProbeOnto(
+		acc,
+		"rt_ecc_hw_probe",
+		".Lecp_",
+		[]any{1162431553, 1330536270, 1599555679, 1027818309},
+		524576,
+		1,
+		3,
+	)
+}
+
+// True when the field VM is present in the shaken runtime routine set `rt-names`.
+func xaRtEccNeededP(rtNames any) any {
+	return (!(xaSbHasP("rt_w1d_ecc_hw_flags", rtNames) == nil))
+}
+
+// Emit the ECC probe, eight field arithmetic leaves, four fused point-op leaves and the AVX2 lookup leaf.
+func xaRtEccX64Ir() any {
+	return reverse(
+		xaRtEccLookupOnto(
+			xaRtEdAddOnto(
+				xaRtEdDblOnto(
+					xaRtP256MaddOnto(
+						xaRtP256DblOnto(
+							xaRtEccAddsubOnto(
+								xaRtEccAddsubOnto(
+									xaRtEccAddsubOnto(
+										xaRtEccAddsubOnto(
+											xaRtEccSqOnto(
+												xaRtEccMulOnto(
+													xaRtEccSqOnto(
+														xaRtEccMulOnto(xaRtEccProbeOnto(nil), "rt_fe25519_mul_hw", 0),
+														"rt_fe25519_sq_hw",
+														0,
+													),
+													"rt_p256_mont_mul_hw",
+													1,
+												),
+												"rt_p256_mont_sq_hw",
+												1,
+											),
+											"rt_fe25519_add_hw",
+											0,
+											nil,
+										),
+										"rt_fe25519_sub_hw",
+										0,
+										true,
+									),
+									"rt_p256_add_hw",
+									1,
+									nil,
+								),
+								"rt_p256_sub_hw",
+								1,
+								true,
+							),
+						),
+					),
+				),
+			),
+		),
+	)
+}
+
+// Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, [base + disp]`.
+// local
+func xaModexpAdxM(acc any, pfx any, dst any, base any, disp any) any {
+	return xaAeadEmitBytes(
+		acc,
+		alCons(pfx, alCons((72 + func() any { if (dst >= 8) { return 4 }; return 0 }() + func() any { if (base >= 8) { return 1 }; return 0 }()), alCons(15, alCons(56, alCons(246, xaAeadMemop(dst, base, disp)))))),
+	)
+}
+
+// Emit `sbb r64, [base + disp]`.
+// local
+func xaModexpSbbqM(acc any, dst any, base any, disp any) any {
+	return xaAeadGm(acc, []any{27}, dst, base, disp, nil)
+}
+
+// Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
+// local
+func xaModexpLimb(acc any, k any, lo any, hiDst any, hiPrev any) any {
+	o := (k * 8)
+	a0 := xaAeadMulxM(acc, hiDst, lo, 6, o)
+	a1 := xaModexpAdxM(a0, 102, lo, 7, o)
+	a2 := xaEccAdx(a1, 243, lo, hiPrev)
+	return xaAeadStq(a2, 7, o, lo)
+}
+
+// Emit 4 limbs `k0..k0+3` of a multiply-add loop (`[rdi + o] += [rsi + o] * rdx`).
+// local
+func xaModexpLimb4(acc any, k0 any) any {
+	return xaModexpLimb(
+		xaModexpLimb(
+			xaModexpLimb(xaModexpLimb(acc, k0, 0, 11, 10), (k0 + 1), 9, 10, 11),
+			(k0 + 2),
+			0,
+			11,
+			10,
+		),
+		(k0 + 3),
+		9,
+		10,
+		11,
+	)
+}
+
+// Emit a 16x+8x+4x-unrolled multiply-add loop (`[rdi] += [rsi] * rdx`) over `rcx` limbs (`r8 == 0`, carry in `r10`).
+// local
+func xaModexpMaddLoop(acc any, lp8 any, lp4 any, lp1c any, lp1 any, lpd any) any {
+	lp16 := alCat(lp8, "x")
+	a0 := xaAsm(acc, cmpRi(1, 16), jcc("b", alCat(lp8, "c")), label(lp16), xorRr(0, 0))
+	a1 := xaModexpLimb4(xaModexpLimb4(xaModexpLimb4(xaModexpLimb4(a0, 0), 4), 8), 12)
+	a2 := xaAsm(
+		xaEccAdx(xaEccAdx(a1, 102, 10, 8), 243, 10, 8),
+		addRi(6, 128),
+		addRi(7, 128),
+		subRi(1, 16),
+		cmpRi(1, 16),
+		jcc("ae", lp16),
+		label(alCat(lp8, "c")),
+		cmpRi(1, 8),
+		jcc("b", alCat(lp4, "c")),
+		label(lp8),
+		xorRr(0, 0),
+	)
+	a3 := xaModexpLimb4(xaModexpLimb4(a2, 0), 4)
+	a4 := xaAsm(
+		xaEccAdx(xaEccAdx(a3, 102, 10, 8), 243, 10, 8),
+		addRi(6, 64),
+		addRi(7, 64),
+		subRi(1, 8),
+		label(alCat(lp4, "c")),
+		cmpRi(1, 4),
+		jcc("b", lp1c),
+		label(lp4),
+		xorRr(0, 0),
+	)
+	a5 := xaModexpLimb4(a4, 0)
+	a6 := xaAsm(
+		xaEccAdx(xaEccAdx(a5, 102, 10, 8), 243, 10, 8),
+		addRi(6, 32),
+		addRi(7, 32),
+		subRi(1, 4),
+		label(lp1c),
+		cmpRi(1, 0),
+		jcc("e", lpd),
+		label(lp1),
+		xorRr(0, 0),
+	)
+	a7 := xaModexpLimb(a6, 0, 0, 11, 10)
+	return xaAsm(
+		xaEccAdx(xaEccAdx(xaAsm(a7, movRr(10, 11)), 102, 10, 8), 243, 10, 8),
+		addRi(6, 8),
+		addRi(7, 8),
+		subRi(1, 1),
+		jcc("ne", lp1),
+		label(lpd),
+	)
+}
+
+// Emit SOS Montgomery reduction (`t[0..2n-1]` -> canonical `dst[0..n-1]`) with `n0_inv` at `[r14 + 1040]`,
+// `[rsp+0] = dst`, `r13 = mod`, `r14 = tbuf`, `r15 = nlimbs`, `rbx = 8 * nlimbs`, local labels prefixed `pfx`.
+// local
+func xaModexpSosReduce(acc any, pfx any) any {
+	a0 := xaAsm(
+		acc,
+		xorRr(8, 8),
+		xorRr(12, 12),
+		movRr(5, 15),
+		movMr(4, 8, 14),
+		label(alCat(pfx, "ro")),
+		movRm(7, 4, 8),
+	)
+	a1 := xaAeadImulqM(xaAeadLdq(a0, 2, 7, 0), 2, 14, 1040)
+	a2 := xaAsm(a1, movRr(6, 13), movRr(1, 15), xorRr(10, 10))
+	a3 := xaModexpMaddLoop(
+		a2,
+		alCat(pfx, "r8"),
+		alCat(pfx, "r4"),
+		alCat(pfx, "r1c"),
+		alCat(pfx, "r1"),
+		alCat(pfx, "rd"),
+	)
+	a4 := xaAeadStq(
+		xaAsm(xaAeadLdq(a3, 0, 7, 0), addRr(0, 10), movRr(9, 8), adcRr(9, 8), addRr(0, 12), adcRr(9, 8)),
+		7,
+		0,
+		0,
+	)
+	a5 := xaAsm(
+		a4,
+		movRr(12, 9),
+		movRm(0, 4, 8),
+		addRi(0, 8),
+		movMr(4, 8, 0),
+		subRi(5, 1),
+		jcc("ne", alCat(pfx, "ro")),
+		movRm(7, 4, 0),
+		movRr(6, 14),
+		addRr(6, 3),
+		movRr(8, 13),
+		movRr(1, 15),
+		xorRr(9, 9),
+		label(alCat(pfx, "sb")),
+	)
+	a6 := xaAeadStq(
+		xaAsm(xaModexpSbbqM(xaAsm(xaAeadLdq(a5, 0, 6, 0), addRr(9, 9)), 0, 8, 0), sbbRr(9, 9)),
+		7,
+		0,
+		0,
+	)
+	a7 := xaAsm(
+		a6,
+		addRi(6, 8),
+		addRi(8, 8),
+		addRi(7, 8),
+		subRi(1, 1),
+		jcc("ne", alCat(pfx, "sb")),
+		movRr(0, 12),
+		addRr(9, 9),
+	)
+	a8 := xaAsm(
+		xaEccGrp1I8(a7, 3, 0, 0),
+		sbbRr(9, 9),
+		movRm(7, 4, 0),
+		movRr(6, 14),
+		addRr(6, 3),
+		movRr(1, 15),
+		label(alCat(pfx, "sl")),
+	)
+	a9 := xaAsm(xaAeadLdq(xaAeadLdq(a8, 0, 7, 0), 2, 6, 0), xorRr(2, 0), andRr(2, 9), xorRr(0, 2))
+	return xaAsm(
+		xaAeadStq(a9, 7, 0, 0),
+		addRi(7, 8),
+		addRi(6, 8),
+		subRi(1, 1),
+		jcc("ne", alCat(pfx, "sl")),
+	)
+}
+
+// Shared epilogue for `rt_mont_mul_hw` and `rt_mont_sqr_hw`: free `fsz` public stack bytes, restore callee-saved, scrub.
+// local
+func xaModexpLeafExit(acc any, fsz any) any {
+	return xaAsm(
+		acc,
+		addRi(4, fsz),
+		pop(15),
+		pop(14),
+		pop(13),
+		pop(12),
+		pop(5),
+		pop(3),
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(6, 6),
+		xorRr(7, 7),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		movRi(0, 1),
+		ret(),
+	)
+}
+
+// Emit `rt_mont_mul_hw(rdi = dst, rsi = a, rdx = b, rcx = mod, r8 = tbuf, r9 = nlimbs) -> 1`:
+// 4x-unrolled BMI2+ADX SOS Montgomery multiply; reads `n0_inv` at `[tbuf+1040]`, zero stack secrets, full GPR scrub.
+// local
+func xaRtMontMulHwOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_mont_mul_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		subRi(4, 24),
+		movMr(4, 0, 7),
+		movMr(4, 8, 2),
+		movRr(12, 6),
+		movRr(13, 1),
+		movRr(14, 8),
+		movRr(15, 9),
+		movRr(3, 9),
+		shlRi(3, 3),
+		xorRr(0, 0),
+		movRr(7, 14),
+		movRr(1, 15),
+		shlRi(1, 1),
+		label(".Lmm_z"),
+	)
+	a1 := xaAsm(
+		xaAeadStq(a0, 7, 0, 0),
+		addRi(7, 8),
+		subRi(1, 1),
+		jcc("ne", ".Lmm_z"),
+		movRr(5, 15),
+		xorRr(8, 8),
+		movMr(4, 16, 14),
+		label(".Lmm_out"),
+		movRm(0, 4, 8),
+	)
+	a2 := xaAsm(
+		xaAeadLdq(a1, 2, 0, 0),
+		addRi(0, 8),
+		movMr(4, 8, 0),
+		movRr(6, 12),
+		movRm(7, 4, 16),
+		movRr(1, 15),
+		xorRr(10, 10),
+	)
+	a3 := xaModexpMaddLoop(a2, ".Lmm_m8", ".Lmm_m4", ".Lmm_m1c", ".Lmm_m1", ".Lmm_md")
+	a4 := xaAsm(
+		xaAeadStq(a3, 7, 0, 10),
+		movRm(0, 4, 16),
+		addRi(0, 8),
+		movMr(4, 16, 0),
+		subRi(5, 1),
+		jcc("ne", ".Lmm_out"),
+	)
+	return xaModexpLeafExit(xaModexpSosReduce(a4, ".Lmm_"), 24)
+}
+
+// Emit `rt_mont_sqr_hw(rdi = dst, rsi = a, rdx = mod, rcx = tbuf, r8 = nlimbs, r9 = count) -> 1`:
+// Runs `count >= 1` consecutive BMI2+ADX SOS Montgomery squarings (triangular product + fused double/diag + SOS reduce).
+// local
+func xaRtMontSqrHwOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_mont_sqr_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		subRi(4, 40),
+		movMr(4, 0, 7),
+		movMr(4, 16, 9),
+		movRr(12, 6),
+		movRr(13, 2),
+		movRr(14, 1),
+		movRr(15, 8),
+		movRr(3, 8),
+		shlRi(3, 3),
+		label(".Lms_cnt"),
+		xorRr(0, 0),
+		movRr(7, 14),
+		movRr(1, 15),
+		shlRi(1, 1),
+		label(".Lms_z"),
+	)
+	a1 := xaAsm(
+		xaAeadStq(a0, 7, 0, 0),
+		addRi(7, 8),
+		subRi(1, 1),
+		jcc("ne", ".Lms_z"),
+		cmpRi(15, 1),
+		jcc("be", ".Lms_dg0"),
+		xorRr(8, 8),
+		movRr(5, 15),
+		subRi(5, 1),
+		movMr(4, 24, 12),
+		movRr(0, 14),
+		addRi(0, 8),
+		movMr(4, 32, 0),
+		label(".Lms_tri"),
+		movRm(6, 4, 24),
+	)
+	a2 := xaAsm(
+		xaAeadLdq(a1, 2, 6, 0),
+		addRi(6, 8),
+		movMr(4, 24, 6),
+		movRm(7, 4, 32),
+		movRr(1, 5),
+		xorRr(10, 10),
+	)
+	a3 := xaModexpMaddLoop(a2, ".Lms_t8", ".Lms_t4", ".Lms_t1c", ".Lms_t1", ".Lms_td")
+	a4 := xaAsm(
+		xaAeadStq(a3, 7, 0, 10),
+		movRm(0, 4, 32),
+		addRi(0, 16),
+		movMr(4, 32, 0),
+		subRi(5, 1),
+		jcc("ne", ".Lms_tri"),
+		label(".Lms_dg0"),
+		movRr(6, 12),
+		movRr(7, 14),
+		movRr(1, 15),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		label(".Lms_dg"),
+	)
+	a5 := xaAeadLdq(xaAeadLdq(xaAeadMulx(xaAeadLdq(a4, 2, 6, 0), 9, 0, 2), 8, 7, 0), 5, 7, 8)
+	a6 := xaAsm(
+		a5,
+		addRr(8, 8),
+		adcRr(5, 5),
+		sbbRr(2, 2),
+		negR(2),
+		orRr(8, 10),
+		movRr(10, 2),
+		addRr(11, 11),
+		adcRr(8, 0),
+		adcRr(5, 9),
+		sbbRr(11, 11),
+	)
+	a7 := xaAsm(
+		xaAeadStq(xaAeadStq(a6, 7, 0, 8), 7, 8, 5),
+		addRi(6, 8),
+		addRi(7, 16),
+		subRi(1, 1),
+		jcc("ne", ".Lms_dg"),
+	)
+	a8 := xaAsm(
+		xaModexpSosReduce(a7, ".Lms_"),
+		movRm(12, 4, 0),
+		movRm(0, 4, 16),
+		subRi(0, 1),
+		movMr(4, 16, 0),
+		jcc("ne", ".Lms_cnt"),
+	)
+	return xaModexpLeafExit(a8, 40)
+}
+
+// Emit `rt_mont_gather_hw(rdi = dst, rsi = tbl, rdx = idx, rcx = nlimbs) -> 1`:
+// Constant-time AVX2 linear masked gather over all 16 table entries (`idx` secret, `vzeroall` + GPR scrub).
+// local
+func xaRtMontGatherHwOnto(acc any) any {
+	a0 := xaAsm(
+		xaAeadVzeroall(xaAsm(acc, label("rt_mont_gather_hw"), push(3))),
+		shlRi(1, 3),
+		movRr(8, 7),
+		movRr(9, 1),
+		xorRr(0, 0),
+		label(".Lmg_z"),
+	)
+	a1 := xaAsm(
+		xaAeadStq(a0, 8, 0, 0),
+		addRi(8, 8),
+		subRi(9, 8),
+		jcc("ne", ".Lmg_z"),
+		xorRr(8, 8),
+		label(".Lmg_out"),
+		movRr(10, 8),
+		xorRr(10, 2),
+		movRr(11, 10),
+		negR(11),
+		orRr(10, 11),
+		sarRi(10, 63),
+		notR(10),
+	)
+	a2 := xaAsm(
+		xaAeadVx(xaEccVmovq(a1, 3, 10), 1, 1, 2, 0, 89, 3, 3, -1),
+		movRr(0, 7),
+		movRr(9, 1),
+		cmpRi(9, 32),
+		jcc("b", ".Lmg_1c"),
+		label(".Lmg_4"),
+	)
+	a3 := xaAeadYst(
+		xaAeadVpor(xaAeadVxm(xaAeadYld(a2, 0, 0, 0), 1, 1, 1, 3, 219, 1, 6, 0, -1), 0, 0, 1),
+		0,
+		0,
+		0,
+	)
+	a4 := xaAsm(
+		a3,
+		addRi(0, 32),
+		addRi(6, 32),
+		subRi(9, 32),
+		cmpRi(9, 32),
+		jcc("ae", ".Lmg_4"),
+		label(".Lmg_1c"),
+		cmpRi(9, 0),
+		jcc("e", ".Lmg_nx"),
+		label(".Lmg_1"),
+	)
+	a5 := xaAeadStq(
+		xaAsm(xaAeadLdq(xaAeadLdq(a4, 11, 6, 0), 3, 0, 0), andRr(11, 10), orRr(3, 11)),
+		0,
+		0,
+		3,
+	)
+	a6 := xaAsm(
+		a5,
+		addRi(0, 8),
+		addRi(6, 8),
+		subRi(9, 8),
+		jcc("ne", ".Lmg_1"),
+		label(".Lmg_nx"),
+		addRi(8, 1),
+		cmpRi(8, 16),
+		jcc("b", ".Lmg_out"),
+	)
+	return xaAsm(
+		xaAeadVzeroall(a6),
+		pop(3),
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(6, 6),
+		xorRr(7, 7),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		movRi(0, 1),
+		ret(),
+	)
+}
+
+// Emit `rt_mont_rmodn_hw(rdi = dst, rsi = mod, rdx = tmp, rcx = nlimbs) -> 1`:
+// Constant-time computation of `R mod N = 2^(64*nlimbs) mod N` via `64*nlimbs` fused x86-64 modular doublings.
+// local
+func xaRtMontRmodnHwOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_mont_rmodn_hw"),
+		push(3),
+		push(5),
+		push(12),
+		push(13),
+		push(14),
+		push(15),
+		movRr(12, 7),
+		movRr(13, 6),
+		movRr(14, 2),
+		movRr(15, 1),
+		xorRr(0, 0),
+		movRr(7, 12),
+		movRr(1, 15),
+		label(".Lmr_z"),
+	)
+	a1 := xaAsm(xaAeadStq(a0, 7, 0, 0), addRi(7, 8), subRi(1, 1), jcc("ne", ".Lmr_z"), movRi(0, 1))
+	a2 := xaAsm(
+		xaAeadStq(a1, 12, 0, 0),
+		movRr(5, 15),
+		shlRi(5, 6),
+		label(".Lmr_bit"),
+		movRr(7, 12),
+		movRr(6, 13),
+		movRr(3, 14),
+		movRr(1, 15),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		label(".Lmr_p1"),
+	)
+	a3 := xaAsm(
+		xaAeadLdq(a2, 0, 7, 0),
+		movRr(10, 0),
+		shlRi(10, 1),
+		orRr(10, 8),
+		shrRi(0, 63),
+		movRr(8, 0),
+	)
+	a4 := xaAeadStq(
+		xaAsm(xaModexpSbbqM(xaAsm(xaAeadStq(a3, 7, 0, 10), addRr(9, 9)), 10, 6, 0), sbbRr(9, 9)),
+		3,
+		0,
+		10,
+	)
+	a5 := xaAsm(
+		a4,
+		addRi(7, 8),
+		addRi(6, 8),
+		addRi(3, 8),
+		subRi(1, 1),
+		jcc("ne", ".Lmr_p1"),
+		movRr(0, 8),
+		addRr(9, 9),
+	)
+	a6 := xaAsm(
+		xaEccGrp1I8(a5, 3, 0, 0),
+		sbbRr(9, 9),
+		movRr(7, 12),
+		movRr(3, 14),
+		movRr(1, 15),
+		label(".Lmr_p2"),
+	)
+	a7 := xaAsm(xaAeadLdq(xaAeadLdq(a6, 0, 3, 0), 2, 7, 0), xorRr(2, 0), andRr(2, 9), xorRr(0, 2))
+	a8 := xaAsm(
+		xaAeadStq(a7, 7, 0, 0),
+		addRi(7, 8),
+		addRi(3, 8),
+		subRi(1, 1),
+		jcc("ne", ".Lmr_p2"),
+		subRi(5, 1),
+		jcc("ne", ".Lmr_bit"),
+	)
+	return xaAsm(
+		a8,
+		pop(15),
+		pop(14),
+		pop(13),
+		pop(12),
+		pop(5),
+		pop(3),
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(6, 6),
+		xorRr(7, 7),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		movRi(0, 1),
+		ret(),
+	)
+}
+
+// Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
+// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
+// local
+func xaRtModexpProbeOnto(acc any) any {
+	return xaRtEnvCpuidProbeOnto(
+		acc,
+		"rt_modexp_hw_probe",
+		".Lmep_",
+		[]any{1162431553, 1330536270, 1599555679, 1027886925},
+		524576,
+		1,
+		3,
+	)
+}
+
+// True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
+func xaRtModexpNeededP(rtNames any) any {
+	return (!(xaSbHasP("rt_w1d_modexp_hw_flags", rtNames) == nil))
+}
+
+// Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
+func xaRtModexpX64Ir() any {
+	return reverse(xaRtMontRmodnHwOnto(xaRtMontGatherHwOnto(xaRtMontSqrHwOnto(xaRtMontMulHwOnto(xaRtModexpProbeOnto(nil))))))
 }
 

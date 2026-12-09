@@ -14,6 +14,14 @@
 (def xav-make-rt-tables-opts ((strict-unpriv bool)) -> list
   (append (xav-make-rt-tables) (list (map) strict-unpriv)))
 
+;; Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226).
+(def xav-make-rt-tables-image () -> list
+  (append (xav-make-rt-tables) (list (map) nil t)))
+
+;; Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+(def xav-rt-image-fpx-p ((rt-tbls list)) -> bool
+  (not (null (xav-rt-tbl rt-tbls 7 nil))))
+
 ;; Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
 (def xav-amir-build-jspan-map (jtbls (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp jtbls))
@@ -256,7 +264,7 @@
 ;; Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 ;; Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 ;; raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-;; rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+;; rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 (def- xav-amir-rt-core-allow-p ((lbl str)) -> bool
   (if (fx< (len lbl) 6)
     nil
@@ -271,7 +279,12 @@
       (101 (equal lbl "rt_equal_bool"))
       (102 (or (equal lbl "rt_fx_ovf") (equal lbl "rt_fatal_str") (equal lbl "rt_f64_both")
                (equal lbl "rt_f64_box") (equal lbl "rt_f64_box_slow")
-               (equal lbl "rt_f64_to_str_raw") (equal lbl "rt_f64_unbox")))
+               (equal lbl "rt_f64_to_str_raw") (equal lbl "rt_f64_unbox")
+               (equal lbl "rt_fma_soft_f64") (equal lbl "rt_fma_soft_f32")
+               (equal lbl "rt_fmsub_soft_f64") (equal lbl "rt_fmsub_soft_f32")
+               (equal lbl "rt_fma_soft_v2f64") (equal lbl "rt_fma_soft_v4f32")
+               (equal lbl "rt_f16_to_f32") (equal lbl "rt_f32_to_f16")
+               (equal lbl "rt_f16_widen_v") (equal lbl "rt_f16_narrow_v")))
       (103 (equal lbl "rt_gc_oom"))
       (105 (equal lbl "rt_i64_to_val"))
       (109 (or (equal lbl "rt_mul2") (equal lbl "rt_mul2_fold") (equal lbl "rt_mod2")
@@ -334,8 +347,10 @@
       (else nil))))
 
 ;; Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
+;; Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
 (def- xav-amir-rt-callable-fast-p ((lbl str)) -> bool
   (cond
+    ((equal lbl "rt_err_i64_msg") nil)
     ((string-eq-at lbl 0 "rt_b_") t)
     ((xav-trap-label-p lbl) t)
     ((string-eq-at lbl 0 "rt_err_") t)
@@ -571,31 +586,40 @@
 ;; Exact fixed arity for `rt_b_*` helpers (low char buckets 'a'..'i', mirroring `xa-be-x64-rt-fixed-arity-b-lo`).
 (def- xav-amir-rt-arity-b-lo ((nm str) (c5 i64)) -> i64
   (case c5
-    (97 (cond ((equal nm "rt_b_assoc") 2) ((equal nm "rt_b_append_file") 2) ((equal nm "rt_b_at") 2) (t -1)))
+    (97 (cond ((equal nm "rt_b_assoc") 2) ((equal nm "rt_b_append_file") 2) ((equal nm "rt_b_at") 2)
+              ((equal nm "rt_b_adler32_combine") 3) ((equal nm "rt_b_adler32_update") 4) (t -1)))
     (98 (cond
           ((or (equal nm "rt_b_bytes_byte") (equal nm "rt_b_bytes_u32") (equal nm "rt_b_bytes_u64")
                (equal nm "rt_b_bytes_concat") (equal nm "rt_b_bits_to_f64")
                (equal nm "rt_b_bytes_ascii_upcase") (equal nm "rt_b_bytes_ascii_downcase")
                (equal nm "rt_b_bytes_keccak_f1600") (equal nm "rt_b_bytes_sha512") (equal nm "rt_b_bytes_sha384")
+               (equal nm "rt_b_bytes_sha1") (equal nm "rt_b_bytes_hmac_sha256_init")
                (equal nm "rt_b_bytes_keccak_f1600_4x")) 1)
           ((or (equal nm "rt_b_bytes_u32_at") (equal nm "rt_b_bytes_u64_at") (equal nm "rt_b_bytes_i64_at")
                (equal nm "rt_b_bytes_u16_at") (equal nm "rt_b_bytes_u56_at") (equal nm "rt_b_bytes_u16be_at")
                (equal nm "rt_b_bytes_u32be_at") (equal nm "rt_b_bytes_f64_at") (equal nm "rt_b_bytes_f32_at")
                (equal nm "rt_b_bytes_f64be_at") (equal nm "rt_b_bytes_skip_ws")
                (equal nm "rt_b_bytes_find_non_ascii") (equal nm "rt_b_bytes_scan_atom")
-               (equal nm "rt_b_bytes_aes128_ecb_block")) 2)
+               (equal nm "rt_b_bytes_find_html_special")
+               (equal nm "rt_b_bytes_aes128_ecb_block") (equal nm "rt_b_bytes_hmac_sha1")
+               (equal nm "rt_b_bytes_hmac_sha256_mac")) 2)
           ((or (equal nm "rt_b_bytes_patch_u32") (equal nm "rt_b_bytes_write_file")
                (equal nm "rt_b_bytes_find_byte") (equal nm "rt_b_bytes_find_json_special")
                (equal nm "rt_b_bytes_skip_json_ws") (equal nm "rt_b_bytes_from_tvec")
                (equal nm "rt_b_bytes_to_i64_vec") (equal nm "rt_b_bytes_to_f64_vec")
                (equal nm "rt_b_bytes_to_i32_vec") (equal nm "rt_b_bytes_to_f32_vec") (equal nm "rt_b_bytes_crc32c")
-               (equal nm "rt_b_bytes_keccak_absorb")) 3)
+               (equal nm "rt_b_bytes_keccak_absorb") (equal nm "rt_b_bytes_blake2b")
+               (equal nm "rt_b_bytes_modexp_ct")) 3)
           ((or (equal nm "rt_b_bytes_find_byte_in") (equal nm "rt_b_bytes_xxh32") (equal nm "rt_b_bytes_xxh64")
                (equal nm "rt_b_bytes_xxh64_low") (equal nm "rt_b_bytes_aes128_gcm_seal")
                (equal nm "rt_b_bytes_aes128_gcm_open") (equal nm "rt_b_bytes_aes256_gcm_seal")
-               (equal nm "rt_b_bytes_aes256_gcm_open") (equal nm "rt_b_bytes_chacha20_poly1305_seal")
-               (equal nm "rt_b_bytes_chacha20_poly1305_open") (equal nm "rt_b_bytes_keccak_sponge")
+               (equal nm "rt_b_bytes_aes256_gcm_open") (equal nm "rt_b_bytes_aes128_gcm_seal_iv")
+               (equal nm "rt_b_bytes_aes128_gcm_open_iv") (equal nm "rt_b_bytes_aes256_gcm_seal_iv")
+               (equal nm "rt_b_bytes_aes256_gcm_open_iv") (equal nm "rt_b_bytes_chacha20_poly1305_seal")
+               (equal nm "rt_b_bytes_chacha20_poly1305_open") (equal nm "rt_b_bytes_aes256_gcm_siv_seal")
+               (equal nm "rt_b_bytes_aes256_gcm_siv_open") (equal nm "rt_b_bytes_keccak_sponge")
                (equal nm "rt_b_bytes_keccak_xof4x")) 4)
+          ((equal nm "rt_b_bytes_blake2b_param") 5)
           (t -1)))
     (99 (cond
           ((equal nm "rt_b_cons") 2)
@@ -603,7 +627,8 @@
           ((equal nm "rt_b_cli_args") 0)
           ((or (equal nm "rt_b_car") (equal nm "rt_b_cdr") (equal nm "rt_b_cadr") (equal nm "rt_b_cddr")
                (equal nm "rt_b_caar") (equal nm "rt_b_cdar") (equal nm "rt_b_char_code")) 1)
-          ((or (equal nm "rt_b_crc32c_str") (equal nm "rt_b_crc32c_u8_vec")) 4)
+          ((or (equal nm "rt_b_crc32c_str") (equal nm "rt_b_crc32c_u8_vec")
+               (equal nm "rt_b_crc32_ieee_str") (equal nm "rt_b_crc32_ieee_u8_vec")) 4)
           (t -1)))
     (101 (if (or (equal nm "rt_b_eq") (equal nm "rt_b_equal") (equal nm "rt_b_elt")) 2 -1))
     (102 (cond
@@ -614,9 +639,11 @@
                 (equal nm "rt_b_future") (equal nm "rt_b_f64_vec_from_list") (equal nm "rt_b_f64_vec_len")
                 (equal nm "rt_b_f64_vec_sum") (equal nm "rt_b_f64_vec_sum_u") (equal nm "rt_b_f32_vec_from_list")
                 (equal nm "rt_b_f32_vec_len") (equal nm "rt_b_f32_vec_sum") (equal nm "rt_b_f64_to_bits")
-                (equal nm "rt_b_f64_vec_scale_u")) 1)
+                (equal nm "rt_b_f64_vec_scale_u") (equal nm "rt_b_f16_bits_to_f32")
+                (equal nm "rt_b_f32_to_f16_bits")) 1)
            ((or (equal nm "rt_b_f64_vec_axpy") (equal nm "rt_b_f64_vec_set") (equal nm "rt_b_f32_vec_set")
-                (equal nm "rt_b_f64_beam_sort") (equal nm "rt_b_f64_vec_dot_sel") (equal nm "rt_b_f64_vec_mul_add1")) 3)
+                (equal nm "rt_b_f64_beam_sort") (equal nm "rt_b_f64_vec_dot_sel") (equal nm "rt_b_f64_vec_mul_add1")
+                (equal nm "rt_b_f64_fma") (equal nm "rt_b_f32_fma")) 3)
            ((xav-str-starts-with-p nm "rt_b_fd_") (xav-amir-rt-arity-fd nm))
            ((or (equal nm "rt_b_f64_beam_reset") (equal nm "rt_b_f64_vec_mask_dot")) 4)
            ((or (equal nm "rt_b_f64_vec_filter_sel") (equal nm "rt_b_f64_vec_scatter_add") (equal nm "rt_b_f32_vec_dot_at")) 5)
@@ -636,7 +663,7 @@
            ((or (equal nm "rt_b_i64_vec_set") (equal nm "rt_b_i32_vec_set")) 3)
            ((or (equal nm "rt_b_i32_vec_filter_sel") (equal nm "rt_b_i32_vec_hist") (equal nm "rt_b_i64_vec_radix_part8")
                 (equal nm "rt_b_i64_vec_hash_sum") (equal nm "rt_b_i64_vec_ntt")
-                (equal nm "rt_b_i64_vec_pqmul")) 4)
+                (equal nm "rt_b_i64_vec_pqmul") (equal nm "rt_b_i64_vec_ecc")) 4)
            ((or (equal nm "rt_b_i32_vec_mask_range") (equal nm "rt_b_i32_vec_filter_range")) 5)
            ((equal nm "rt_b_i32_vec_pack_cond") 6)
            ((or (xav-str-starts-with-p nm "rt_b_i64_vec_") (xav-str-starts-with-p nm "rt_b_i32_vec_")) 2)
@@ -700,15 +727,18 @@
     (115 (cond
            ((or (equal nm "rt_b_sys_argv") (equal nm "rt_b_sys_time_ns") (equal nm "rt_b_sys_wall_seconds")
                 (equal nm "rt_b_sys_getcwd") (equal nm "rt_b_self")) 0)
-           ((equal nm "rt_b_sys_fd_write_bytes") 4)
+           ((or (equal nm "rt_b_secret_slot_aead_seal") (equal nm "rt_b_secret_slot_aead_open")) 5)
+           ((or (equal nm "rt_b_sys_fd_write_bytes") (equal nm "rt_b_secret_slot_hkdf_expand")) 4)
            ((equal nm "rt_b_strbuf_push_slice") 4)
            ((or (equal nm "rt_b_substring") (equal nm "rt_b_string_eq_at") (equal nm "rt_b_string_find")
                 (equal nm "rt_b_slice") (equal nm "rt_b_shm_ring_call") (equal nm "rt_b_sys_fd_read_ptr")
                 (equal nm "rt_b_sys_fd_read_exact_ptr") (equal nm "rt_b_sys_fd_write_ptr")
-                (equal nm "rt_b_strbuf_push_backref")) 3)
+                (equal nm "rt_b_strbuf_push_backref") (equal nm "rt_b_secret_slot_hmac_into")
+                (equal nm "rt_b_secret_slot_hkdf_iv12")) 3)
            ((or (equal nm "rt_b_string_ref") (equal nm "rt_b_string_join") (equal nm "rt_b_spawn")
                 (equal nm "rt_b_send") (equal nm "rt_b_sys_rename") (equal nm "rt_b_sys_exec")
                 (equal nm "rt_b_sys_fd_read_bytes") (equal nm "rt_b_slice_ref") (equal nm "rt_b_slice_eq")
+                (equal nm "rt_b_secret_slot_aes128_ecb") (equal nm "rt_b_secret_slot_ct_eq")
                 (xav-str-starts-with-p nm "rt_b_strbuf_push_")) 2)
            ((or (equal nm "rt_b_symbolp") (equal nm "rt_b_stringp") (equal nm "rt_b_slicep") (equal nm "rt_b_strbufp")
                 (equal nm "rt_b_string_length") (equal nm "rt_b_slice_len") (equal nm "rt_b_str")
@@ -718,22 +748,28 @@
                 (equal nm "rt_b_sys_mkdir") (equal nm "rt_b_sys_unlink") (equal nm "rt_b_sys_readdir")
                 (equal nm "rt_b_slice_to_string") (equal nm "rt_b_slice_to_symbol")
                 (equal nm "rt_b_shm_ring_attach") (equal nm "rt_b_shm_ring_close") (equal nm "rt_b_strbuf_new")
-                (equal nm "rt_b_sys_random_bytes")
+                (equal nm "rt_b_sys_random_bytes") (equal nm "rt_b_secret_slot_from_bytes")
+                (equal nm "rt_b_secret_slot_random") (equal nm "rt_b_secret_slot_len") (equal nm "rt_b_secret_slot_wipe")
                 (equal nm "rt_b_strbuf_len") (equal nm "rt_b_strbuf_to_str") (equal nm "rt_b_strbuf_clear")) 1)
            (t -1)))
     (117 (cond
            ((equal nm "rt_b_uring_probe") 0)
            ((or (equal nm "rt_b_uring_open") (equal nm "rt_b_uring_close")) 1)
-           ((or (equal nm "rt_b_uring_batch_pwrite_sync") (equal nm "rt_b_uring_ring_pread_u8")) 4)
-           ((equal nm "rt_b_uring_ring_pwrite_sync") 5)
+           ((or (equal nm "rt_b_uring_batch_pwrite_sync") (equal nm "rt_b_uring_ring_pread_u8")
+                (equal nm "rt_b_u8_vec_fill")) 4)
+           ((or (equal nm "rt_b_uring_ring_pwrite_sync") (equal nm "rt_b_u8_vec_copy_str_2d")
+                (equal nm "rt_b_u8_vec_copy")) 5)
            ((or (equal nm "rt_b_unix_read_line_bounded") (equal nm "rt_b_unix_write_bounded")
-                (equal nm "rt_b_u8_vec_set") (equal nm "rt_b_u8_vec_find") (equal nm "rt_b_u8_vec_copy_str")
+                (equal nm "rt_b_u8_vec_set") (equal nm "rt_b_u8_vec_set_u16") (equal nm "rt_b_u8_vec_set_u32")
+                (equal nm "rt_b_u8_vec_set_u56") (equal nm "rt_b_u8_vec_find") (equal nm "rt_b_u8_vec_copy_str")
                 (equal nm "rt_b_uring_batch_pread_u8")) 3)
-           ((or (equal nm "rt_b_unix_write") (equal nm "rt_b_u8_vec_make") (equal nm "rt_b_u8_vec_ref")) 2)
+           ((or (equal nm "rt_b_unix_write") (equal nm "rt_b_u8_vec_make") (equal nm "rt_b_u8_vec_ref")
+                (equal nm "rt_b_u8_vec_u16_at") (equal nm "rt_b_u8_vec_u32_at") (equal nm "rt_b_u8_vec_u56_at")) 2)
            ((or (equal nm "rt_b_unix_listen") (equal nm "rt_b_unix_accept") (equal nm "rt_b_unix_connect")
                 (equal nm "rt_b_unix_read_line") (equal nm "rt_b_unix_close") (equal nm "rt_b_u8_vecp")
                 (equal nm "rt_b_u8_vec_from_list") (equal nm "rt_b_u8_vec_len") (equal nm "rt_b_u8_vec_sum")) 1)
-           ((or (equal nm "rt_b_u8_vec_adc_rows") (equal nm "rt_b_u8_vec_hamming_rows")) 6)
+           ((or (equal nm "rt_b_u8_vec_adc_rows") (equal nm "rt_b_u8_vec_hamming_rows")
+                (equal nm "rt_b_u8_vec_blit_2d")) 6)
            (t -1)))
     (118 (cond ((or (equal nm "rt_b_vec_ref") (equal nm "rt_b_vec_make") (equal nm "rt_b_vecx_append")
                     (equal nm "rt_b_vecx_push") (equal nm "rt_b_vecx_take") (equal nm "rt_b_vecx_drop")) 2)
@@ -895,13 +931,18 @@
     ((or (equal tgt "rt_arena_enter") (equal tgt "rt_arena_exit_mv")
          (equal tgt "rt_f64_box") (equal tgt "rt_f64_box_slow") (equal tgt "rt_f64_to_str_raw")
          (equal tgt "rt_sandbox_tick") (equal tgt "rt_freeze_const_globals") (equal tgt "rt_gc_entry")
-         (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val"))
+         (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
+         (equal tgt "rt_fma_soft_f64") (equal tgt "rt_fma_soft_f32")
+         (equal tgt "rt_fmsub_soft_f64") (equal tgt "rt_fmsub_soft_f32")
+         (equal tgt "rt_f32_to_f16"))
      0)
     ((or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow") (equal tgt "rt_arena_exit")
          (equal tgt "rt_unwind_return") (equal tgt "rt_bad_ret") (equal tgt "rt_fatal_str")
          (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_vec_writable") (equal tgt "rt_w1d_strbuf_writable")
          (equal tgt "rt_f64_unbox") (equal tgt "rt_i64_to_val") (equal tgt "rt_u64_to_val")
          (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_neg")
+         (equal tgt "rt_f16_to_f32") (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")
+         (equal tgt "rt_f16_narrow_v")
          (equal tgt "rt_fbip_reverse") (equal tgt "rt_sb_longjmp")
          (equal tgt "rt_aead_hw_probe") (equal tgt "rt_aead_aes128_ecb_hw")
          (equal tgt "rt_aead_aes128_gcm_hw") (equal tgt "rt_aead_aes256_gcm_hw")
@@ -911,11 +952,12 @@
          (equal tgt "rt_mul2") (equal tgt "rt_mul2_fold") (equal tgt "rt_div2") (equal tgt "rt_mod2")
          (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool") (equal tgt "rt_str_append2")
          (equal tgt "rt_rem_slot") (equal tgt "rt_f64_both") (equal tgt "rt_arena_unwind_to_depth")
+         (equal tgt "rt_f16_widen_v")
          (equal tgt "rt_cstr_to_num") (equal tgt "rt_vref_f64s") (equal tgt "rt_vref_i64s")
          (equal tgt "rt_fbip_f64_beam_pop"))
      2)
     ((or (equal tgt "rt_slice_chk") (equal tgt "rt_str_range_to_str") (equal tgt "rt_str_range_to_sym")
-         (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani"))
+         (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani") (equal tgt "rt_sha1_blocks_shani"))
      3)
     ((or (equal tgt "rt_map_get_str_range") (equal tgt "rt_str_range_eq") (equal tgt "rt_clone_thread")) 4)
     (t 6)))
@@ -924,7 +966,7 @@
 ;; (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 (def- xav-amir-check-ind-tgt ((treg i64) (fpm xai-fp-map) (dm i64) (fn-name str) (idx i64)) -> str
   (cond
-    ((and (fx= (map-len fpm) 0) (fx= dm 0)) "")
+    ((and (xav-fpm-bare-p fpm) (fx= dm 0)) "")
     ((has fpm (fx+ treg 16))
      (cat fn-name "@" (str idx) ": forbidden indirect transfer to thread-context pointer in " (xav-reg-name treg)))
     ((has fpm treg)
@@ -945,14 +987,103 @@
   (let ((amap (xav-rt-tbl rt-tbls 7 nil)))
     (if (and (not (null amap)) (has amap tgt)) (get amap tgt) 53199)))
 
+;; Required stack-scratch byte span in `rdi` for the raw-pointer vector software helpers (48 for FMA, 32 for f16
+;; narrow, 16 for f16 widen), or 0 for every other routine.
+(def xav-amir-vec-scratch-size (tgt) -> i64
+  (cond
+    ((not (stringp tgt)) 0)
+    ((or (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")) 48)
+    ((equal tgt "rt_f16_narrow_v") 32)
+    ((equal tgt "rt_f16_widen_v") 16)
+    (t 0)))
+
+;; True when every 8-byte aligned frame slot covering `[slot, hi)` is already tagged raw (`t` or `'adr`) in `rslots`,
+;; preventing an in-place float/f16 read or write from touching uninitialized/tagged/`'fx`/`'nfx`/`'clob` slots.
+(def- xav-amir-vec-out-raw-ok-p ((rslots xai-rslots-map) (slot i64) (hi i64)) -> bool
+  (cond
+    ((fx>= slot hi) t)
+    ((let ((v (xav-rs-get rslots slot))) (or (eq v t) (eq v 'adr)))
+     (xav-amir-vec-out-raw-ok-p rslots (fx+ slot 8) hi))
+    (t nil)))
+
+;; True when some 8-byte aligned frame slot covering `[slot, hi)` is an R2-03 `'adr` address spill in `rslots`
+;; (`all` nil), or when every such slot is one (`all` t).
+(def- xav-amir-vec-adr-p ((rslots xai-rslots-map) (slot i64) (hi i64) (all bool)) -> bool
+  (cond
+    ((fx>= slot hi) all)
+    ((eq (eq (xav-rs-get rslots slot) 'adr) (not all)) (not all))
+    (t (xav-amir-vec-adr-p rslots (fx+ slot 8) hi all))))
+
+;; Verify the raw-pointer stack-scratch buffer in `rdi` (and `rsi` provenance for `rt_f16_widen_v`) before calling
+;; `rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`, or `rt_f16_widen_v`: `rdi` must be a proven
+;; known-offset frame pointer with `[buf, buf+sz)` inside the allocated stack, disjoint from the protected frame
+;; header, saved callee-saved slots, GC-root slots, and `'clob` spills. The helper reads all `sz` bytes and writes the
+;; first 16 in place, like an XMM load and store, so every footprint word must already be raw in `rslots` (`t` or
+;; `'adr`: never uninitialized, tagged or fixnum), and an `'adr` word anywhere in it needs `'adr` output words (R2-03).
+(def xav-amir-vec-scratch-err ((st xai-amir-st) (sz i64) (tgt str) (fn-name str) (idx i64)) -> str
+  (let* ((rsp (at st 0))
+         (nslots (at st 1))
+         (flags (at st 2))
+         (rslots (at st 6))
+         (soffs (at st 7))
+         (fpm (at st 10))
+         (cd (at st 13))
+         (dm (xav-cd-dead cd))
+         (framed (xav-flag-pm flags 1))
+         (has-pushi (xav-flag-pm flags 2))
+         (rbp-saved (xav-flag-pm flags 4))
+         (nhi (if (fx> (xav-hi flags) nslots) (xav-hi flags) nslots))
+         (gc-hi (fx* -8 (fx+ nhi 1)))
+         (be (xav-fp-base-ea 7 rsp framed fpm))
+         (e7 (xav-amir-check-arg-reg 7 fpm dm tgt 7 -1 -1 fn-name idx))
+         (e6 (if (equal tgt "rt_f16_widen_v") (xav-amir-check-arg-reg 6 fpm dm tgt -1 -1 -1 fn-name idx) "")))
+    (cond
+      ((not (equal e7 "")) e7)
+      ((not (equal e6 "")) e6)
+      ((not (numberp be))
+       (cat fn-name "@" (str idx) ": vector scratch buffer in rdi is not a known-offset frame pointer for " tgt))
+      ((fx< be rsp)
+       (cat fn-name "@" (str idx) ": vector scratch buffer in rdi below allocated stack rsp for " tgt))
+      ((not framed)
+       (let ((end-ea (fx+ be sz)))
+         (cond
+           ((fx> end-ea (if rbp-saved -8 0))
+            (cat fn-name "@" (str idx) ": unframed vector scratch buffer overlaps saved rbp/caller frame for " tgt))
+           ((and (not (null soffs)) (xav-amir-soffs-overlap-p soffs be end-ea))
+            (cat fn-name "@" (str idx) ": vector scratch buffer overlaps saved callee-saved register slot for " tgt))
+           (t ""))))
+      (t
+       (let* ((rbp-off (fx+ be 8))
+              (rbp-end (fx+ rbp-off sz)))
+         (cond
+           ((fx> rbp-end -8)
+            (cat fn-name "@" (str idx) ": vector scratch buffer [rbp" (str rbp-off)
+                 ".." (str rbp-end) ") overlaps protected frame header for " tgt))
+           ((xav-amir-soffs-overlap-p soffs rbp-off rbp-end)
+            (cat fn-name "@" (str idx) ": vector scratch buffer [rbp" (str rbp-off)
+                 ".." (str rbp-end) ") overlaps saved callee-saved register slot for " tgt))
+           ((and has-pushi (fx> nhi 0) (fx< rbp-off -8) (fx> rbp-end gc-hi))
+            (cat fn-name "@" (str idx) ": vector scratch buffer [rbp" (str rbp-off)
+                 ".." (str rbp-end) ") overlaps GC-root slots for " tgt))
+           ((and (not (fx= (fxand cd 1048576) 0)) (xav-amir-clob-range-p rslots rbp-off sz))
+            (cat fn-name "@" (str idx) ": vector scratch buffer [rbp" (str rbp-off)
+                 ".." (str rbp-end) ") overlaps call-clobbered spill slot for " tgt))
+           ((not (xav-amir-vec-out-raw-ok-p rslots (fxand rbp-off -8) rbp-end))
+            (cat fn-name "@" (str idx) ": vector scratch footprint [rbp" (str rbp-off)
+                 ".." (str rbp-end) ") is not pre-initialized raw scratch for " tgt))
+           ((and (xav-amir-vec-adr-p rslots (fxand rbp-off -8) rbp-end nil)
+                 (not (xav-amir-vec-adr-p rslots (fxand rbp-off -8) (fx+ rbp-off 16) t)))
+            (cat fn-name "@" (str idx) ": vector scratch reads an address spill into unmarked raw output for " tgt))
+           (t "")))))))
+
 ;; Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 ;; callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 ;; frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-;; `rt_call_clo` and variadic staged arrays, rt_b_error included: a trap label is exempt only after those).
+;; `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
 (def xav-amir-call-prov-err ((op i64) tgt (st xai-amir-st) (rt-tbls list) (fn-name str) (idx i64)) -> str
   (let* ((fpm (at st 10))
          (dm (xav-cd-dead (at st 13)))
-         (clean (and (fx= (map-len fpm) 0) (fx= dm 0))))
+         (clean (and (xav-fpm-bare-p fpm) (fx= dm 0))))
     (cond
       ((or (fx= op 59) (fx= op 60))
        (cond
@@ -982,6 +1113,8 @@
            ((not (equal we "")) we)
            (clean "")
            (t (xav-amir-check-sysv-n 2 fpm dm tgt (if (xav-amir-staged-cnt-pos-p st 7) 6 -1) -1 -1 fn-name idx)))))
+      ((fx> (xav-amir-vec-scratch-size tgt) 0)
+       (xav-amir-vec-scratch-err st (xav-amir-vec-scratch-size tgt) tgt fn-name idx))
       ((xav-trap-label-p tgt) "")
       (clean "")
       ((equal tgt "rt_alloc_clo")
@@ -1002,7 +1135,7 @@
   (let* ((fpm (at st 10))
          (cd (at st 13))
          (dm (xav-cd-dead cd)))
-    (if (and (fx= (map-len fpm) 0) (fx= cd 0))
+    (if (and (xav-fpm-bare-p fpm) (fx= cd 0))
       ""
       (let* ((mvraw (xav-cd-mv cd))
              (mvk (fxand mvraw 7))
@@ -1118,9 +1251,10 @@
 (def- xav-amir-clob-range-p ((rslots xai-rslots-map) (roff i64) (w i64)) -> bool
   (xav-amir-clob-slots-p rslots (fxand roff -8) (fx+ roff w)))
 
-;; While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
-;; reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
-;; or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+;; While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
+;; may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
+;; vector load, wider SIMD, atomic, SIB, `pop` or `rep movs` access, or a load through a frame address of unknown offset,
+;; could rebuild the dead value unmarked.
 (def xav-amir-clob-slot-err ((ins list) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
                              (fpm xai-fp-map) (rslots xai-rslots-map)) -> str
   (let ((op (car ins)))
@@ -1145,7 +1279,7 @@
             (let ((roff (fx+ (fx+ be disp) 8)))
               (cond
                 ((not (xav-amir-clob-range-p rslots roff width)) "")
-                ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= width 8) (fx= (fxand roff 7) 0)) "")
+                ((and (or (fx= op 2) (fx= op 3) (fx= op 142) (fx= op 96)) (fx= width 8) (fx= (fxand roff 7) 0)) "")
                 (t "partial, vector or atomic access to a call-clobbered spill slot")))))))
       (t ""))))
 
@@ -1423,7 +1557,14 @@
     (case op
       (18 (xav-cfm-store m (fx- (at st 0) 8) 8 (xav-cfi-src-bits a (xav-i1 ins))))
       (20 (xav-cfm-store m (fx- (at st 0) 8) 8 (xav-cfi-imm-bits (xav-i1 ins))))
-      (3 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-src-bits a (xav-i3 ins))))
+      (3
+       (let* ((k (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)))
+              (r (xav-i3 ins))
+              (sb (xav-cfi-src-bits a r))
+              (gbit (if (and (numberp k) (fx< k 0) (fx<= (fx+ k 8) -16) (xav-flag-pm (at st 2) 1)
+                             (fx= (fxand sb 1) 0) (xav-cfi-has-p (at st 15) 0 r))
+                      4 0)))
+         (xav-cfm-store m k 8 (fxor sb gbit))))
       (142 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-imm-bits (xav-i3 ins))))
       (73 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-src-bits a (xav-i3 ins))))
       ((71 150)
@@ -1540,7 +1681,7 @@
   (let* ((a (at st 14))
          (tgt (if (fx= (car ins) 9) (xav-i1 ins) nil))
          (tgc (equal tgt "rt_tail_guard_chk"))
-         (res (fxor (if tgc 0 1)
+         (res (fxor (if (or tgc (fx> (xav-amir-vec-scratch-size tgt) 0)) 0 1)
                 (if (and (xav-mv-user-call-p tgt) (not (equal tgt "rt_b_funcall"))
                          (not (and (stringp tgt) (xav-str-ends-with-p tgt "$f64"))))
                   262 0)))
@@ -1549,16 +1690,42 @@
     (values (fxor (fxand a (fxxor c3 -1)) (fxand c (fxxor res -1)))
             (fxand (fxand (at st 15) 4294967295) (fxxor (fxor c (fxshl c 16)) -1)))))
 
+;; Drop bit 4 (`G`) from every `cfm` word outside the live GC-scanned root window `[ea = -8*(nslots+2), -24]` across a
+;; call: unscanned frame slots are not updated by a moving GC, so a closure pointer in them may be stale after a call.
+(def- xav-cfm-call-drop-g (m (framed bool) (nslots i64))
+  (cond
+    ((or (null m) (eq m 'all)) m)
+    ((or (not framed) (fx<= nslots 0)) (xav-cfm-drop-g m (map-keys m) m))
+    (t
+     (let* ((lo (fx* -8 (fx+ nslots 2)))
+            (res
+              (map-fold
+                (lambda (acc (k i64) (v i64))
+                  (cond
+                    ((or (fx= (fxand v 4) 0) (and (fx>= k lo) (fx<= k -24)))
+                     acc)
+                    ((fx= v 4) (del acc k))
+                    (t (put acc k (fxand v 3)))))
+                m
+                m)))
+       (if (fx= (map-len res) 0) nil res)))))
+
 ;; `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
 ;; allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
 ;; `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
-;; xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+;; xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it, and
+;; any guarded-closure bit on an unscanned frame slot is cleared.
 (def xav-amir-cfi-words ((ins list) prev-ins (st xai-amir-st) (sw i64) (fxp i64) (nvk i64) (l2b xai-str-int-map)
                          (code-lbls xai-str-set))
   (let ((op (car ins)))
     (if (or (fx= op 9) (fx= op 59))
       (bind (a b) (xav-amir-cfi-call ins st)
-        (values a b (at st 16) 0))
+        (let* ((m0 (xav-cfm-call-drop-g (at st 16) (xav-flag-pm (at st 2) 1) (at st 1)))
+               (m1 (if (and (fx= op 9) (stringp (xav-i1 ins)) (fx> (xav-amir-vec-scratch-size (xav-i1 ins)) 0))
+                     (let ((be (xav-fp-base-ea 7 (at st 0) (xav-flag-pm (at st 2) 1) (at st 10))))
+                       (if (numberp be) (xav-cfm-store m0 be 16 -1) 'all))
+                     m0)))
+          (values a b m1 0)))
       (let ((wmask (fxand (fxshr sw 16) 65535)))
         (bind (a b) (if (and (fx= wmask 0) (not (xav-amir-cfi-regs-op-p op)))
                       (values (at st 14) (at st 15))
@@ -1652,7 +1819,8 @@
 
 ;; CFI sink kind of a direct transfer target `tgt`, one length dispatch instead of a chain of string compares: 1
 ;; rt_tail_guard, 2 rt_call_clo / rt_call_clo_vec, 3 rt_alloc_clo, 4 rt_b_funcall / rt_b_apply, 5 a runtime routine
-;; calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 0 anything else.
+;; calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 7 rt_f16_widen_v
+;; (needs half selector + cfm taint), 8 rt_f16_narrow_v / rt_fma_soft_v* (needs cfm taint), 0 anything else.
 (def xav-amir-cfi-rt-kind (tgt) -> i64
   (if (not (and (stringp tgt) (string-eq-at tgt 0 "rt_")))
     0
@@ -1665,7 +1833,10 @@
                 ((equal tgt "rt_acr_pfold") 6) (t 0)))
       (13 (cond ((equal tgt "rt_tail_guard") 1) ((equal tgt "rt_b_map_fold") 5) ((equal tgt "rt_b_pmap_vec") 5)
                 ((equal tgt "rt_acr_future") 5) (t 0)))
-      (15 (cond ((equal tgt "rt_call_clo_vec") 2) ((equal tgt "rt_acr_pmap_vec") 5) (t 0)))
+      (14 (if (equal tgt "rt_f16_widen_v") 7 0))
+      (15 (cond ((equal tgt "rt_call_clo_vec") 2) ((equal tgt "rt_acr_pmap_vec") 5)
+                ((equal tgt "rt_f16_narrow_v") 8) (t 0)))
+      (17 (if (or (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")) 8 0))
       (else 0))))
 
 ;; GPRs holding a closure that runtime routine `tgt` calls (audited against its AIR routine signature in
@@ -1697,7 +1868,7 @@
        (let* ((tgt (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins)))
               (k (xav-amir-cfi-rt-kind tgt)))
          (case k
-           (0 "")
+           ((0 7 8) "")
            (1 (xav-amir-cfi-tgt-err 11 a b (at st 17) "rt_tail_guard"))
            (2 (if (xav-amir-cfi-elig-p st 7) "" (cat "closure dispatcher " tgt " called with a forged closure value in rdi")))
            (3 (if (xav-cfi-has-p a 32 7) "" "rt_alloc_clo code pointer rdi is not the address of a user function entry"))
@@ -1733,12 +1904,13 @@
          (not (equal (mod (xav-i2 ins) 8) 4)))
         (t nil)))))
 
-;; Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
-;; `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
-;; `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
-;; bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+;; Closure tag guard ending block `[s, e)` (`eq0` / `slots0` the copy partition and rbp-slot equalities at its entry,
+;; xav-amir-copy-eq): nil, or `(blk reg mask base disp drop eq-slots)` for the successor `blk` entered when the low 3 bits
+;; matched the tag 4. Register forms `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c
+;; (`reg`; `mask` the GPRs and `eq-slots` the rbp frame slots then bit-identical to it); `(2 t base disp) (31 t 7)
+;; (10 t 4) (5|6 cc L)` and `(3 base disp t) (31 t 7) (10 t 4) (5|6 cc L)` test a frame word (`reg` -1); `drop` is t when
 ;; c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
-(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0)
+(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0 (slots0 xai-int-int-map))
   (if (fx< (fx- e s) 3)
     nil
     (let* ((i0 (at imap (fx- e 1)))
@@ -1750,17 +1922,37 @@
            (and-p (and (not lea-p) (fx= (car i1) 10) (equal (xav-i2 i1) 4) (fx= (car i2) 31) (equal (xav-i2 i2) 7)
                        (equal (xav-i1 i1) (xav-i1 i2)) (or (fx= (car i3) 1) (fx= (car i3) 2))
                        (equal (xav-i1 i3) (xav-i1 i2)) (fixnump (xav-i2 i3)) (not (equal (xav-i1 i3) (xav-i2 i3)))))
-           (blk (if (or lea-p and-p) (xav-amir-clo-match-blk i0 l2b fall-blk) -1)))
+           (st-p (and (not lea-p) (not and-p) (fx= (car i1) 10) (equal (xav-i2 i1) 4) (fx= (car i2) 31)
+                      (equal (xav-i2 i2) 7) (equal (xav-i1 i1) (xav-i1 i2)) (fx= (car i3) 3)
+                      (equal (xav-i3 i3) (xav-i1 i2)) (fixnump (xav-i1 i3)) (not (equal (xav-i1 i3) (xav-i3 i3)))
+                      (let ((tr (xav-i3 i3)))
+                        (and (fixnump tr) (fx>= tr 0) (fx< tr 16)
+                             (not (fx= tr 4)) (not (fx= tr 5)) (not (fx= tr 12)) (not (fx= tr 13))))))
+           (blk (if (or lea-p and-p st-p) (xav-amir-clo-match-blk i0 l2b fall-blk) -1)))
       (cond
         ((fx< blk 0) nil)
-        ((and and-p (fx= (car i3) 2)) (list blk -1 0 (xav-i2 i3) (xav-i3 i3) nil))
+        ((and and-p (fx= (car i3) 2)) (list blk -1 0 (xav-i2 i3) (xav-i3 i3) nil nil))
+        (st-p (list blk -1 0 (xav-i1 i3) (xav-i2 i3) (xav-amir-clo-const-p imap s (fx- e 5) (xav-i3 i3)) nil))
         (t
          (let* ((c (xav-i2 (if lea-p i2 i3)))
-                (lim (fx- e (if lea-p 3 4)))
-                (vids (xav-vid-sim-loop imap s (fx- e 1) (xav-eq-to-vids eq0 0 (map)) 16))
-                (v (get-or vids c c)))
-           (list blk c (fxand (xav-vid-match-mask-loop vids v v 0 0) 53199) 0 0
-                 (xav-amir-clo-const-p imap s (fx- lim 1) c))))))))
+                (lim (fx- e (if lea-p 3 4))))
+           (bind (vids slots1) (xav-slot-eq-sim imap s (fx- e 1) eq0 slots0)
+             (let* ((v (get-or vids c c))
+                    (gm (fxand (xav-vid-match-mask-loop vids v v 0 0) 53199)))
+               (list blk c gm 0 0
+                     (xav-amir-clo-const-p imap s (fx- lim 1) c)
+                     (xav-slot-eq-match-list slots1 (fxor gm (xav-bit c))))))))))))
+
+;; Mark every eligible rbp frame slot in `disps` (proven bit-identical to the guarded register) with bit 4 (`G`) in `m`.
+(def- xav-amir-mark-eq-slots ((st xai-amir-st) (disps xai-int-list) m)
+  (if (null disps)
+    m
+    (let ((disp (car disps)))
+      (if (xav-amir-cfi-slot-elig-p st 5 disp)
+        (let ((k (xav-amir-cfi-mem-key st 5 disp)))
+          (xav-amir-mark-eq-slots st (cdr disps)
+            (if (numberp k) (xav-cfm-put m k (fxor (xav-cfm-get m k) 4)) m)))
+        (xav-amir-mark-eq-slots st (cdr disps) m)))))
 
 ;; True when the aligned frame word at `[base+disp]` of state `st` may hold a real closure: an unforged memory-map
 ;; word holding a tagged value (no raw, uninitialized, allocation or call-clobbered slot tag) in a framed function.
@@ -1774,8 +1966,8 @@
                 (or (null tag) (eq tag 'nfx)))))))
 
 ;; Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
-;; never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
-;; eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+;; never taken, otherwise a closure-eligible guarded register, its register copies, and its bit-identical eligible rbp
+;; frame slots become guarded closures (G), and a guarded eligible frame word is marked guarded (memory-map bit 4).
 (def xav-amir-mark-clo-edges ((edges xai-edge-list) gi (acc xai-edge-list)) -> xai-edge-list
   (if (null edges)
     (reverse acc)
@@ -1787,9 +1979,10 @@
         ((nth 5 gi) (xav-amir-mark-clo-edges (cdr edges) gi acc))
         ((and (fx>= c 0) (xav-amir-cfi-elig-p st c))
          (let* ((gm (fxor (nth 2 gi) (xav-bit c)))
-                (q (if (fx= (fxand gm 1024) 0) 0 (fxand gm (fxxor 1024 65535)))))
+                (q (if (fx= (fxand gm 1024) 0) 0 (fxand gm (fxxor 1024 65535))))
+                (m2 (xav-amir-mark-eq-slots st (nth 6 gi) (at st 16))))
            (xav-amir-mark-clo-edges (cdr edges) gi
-             (cons (cons (car ed) (xav-amir-st-cfie st (at st 14) (fxor (at st 15) gm) (at st 16) (fxor (at st 17) q)))
+             (cons (cons (car ed) (xav-amir-st-cfie st (at st 14) (fxor (at st 15) gm) m2 (fxor (at st 17) q)))
                    acc))))
         ((and (fx< c 0) (xav-amir-cfi-slot-elig-p st (nth 3 gi) (nth 4 gi)))
          (let ((k (xav-amir-cfi-mem-key st (nth 3 gi) (nth 4 gi))))
@@ -1822,12 +2015,39 @@
          (xav-amir-lrip-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1)))
         (t nil)))))
 
+;; Immediate last stored into GPR `r` before `imap[i]` within the same straight-line block, following plain `mov` and
+;; `lea r, [s+0]` copies up to `rem` instructions back, or nil when a label, call, other write, or the limit comes first.
+(def- xav-amir-const-copy-src ((imap xai-inst-vec) (i i64) (r i64) (rem i64))
+  (if (or (fx< i 0) (fx< rem 0))
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 9) (fx= op 59)) nil)
+        ((fx= (fxand (xav-gpr-write-superset ins) (xav-bit r)) 0)
+         (xav-amir-const-copy-src imap (fx- i 1) r (fx- rem 1)))
+        ((and (fx= op 4) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins))) (xav-i2 ins))
+        ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (xav-i1 ins) r) (equal (xav-i2 ins) r)) 0)
+        ((and (fx= op 1) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins)))
+         (xav-amir-const-copy-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1)))
+        ((and (fx= op 14) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins)) (equal (xav-i3 ins) 0))
+         (xav-amir-const-copy-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1)))
+        (t nil)))))
+
+;; True when `rt_f16_widen_v`'s `half` selector in `rsi` (reg 6) is proven in `{0, 1}` via a same-block constant/copy
+;; or an active unsigned upper bound `<= 2`, bounding `[buf + (half << 3) .. +8)` inside the 16-byte scratch buffer.
+(def- xav-amir-half-ok-p ((st xai-amir-st) (imap xai-inst-vec) (idx i64)) -> bool
+  (let ((h (xav-amir-const-copy-src imap (fx- idx 1) 6 64)))
+    (or (and (fixnump h) (or (fx= h 0) (fx= h 1)))
+        (and (not (fx= (fxand (at st 12) 64) 0)) (fx<= (get (at st 11) 6) 2)))))
+
 ;; Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
 ;; r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
 ;; is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
 ;; (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
 ;; transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 ;; while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
+;; Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
 (def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (idx i64) (fn-name str)) -> str
   (let* ((op (car ins))
          (tgt (cond ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins)) ((or (fx= op 5) (fx= op 6)) (xav-i2 ins)) (t nil)))
@@ -1839,6 +2059,10 @@
                  (let ((l (xav-amir-lrip-src imap (fx- idx 1) ireg 24))) (if (null l) 'unknown l)))
                 (t nil))))
     (cond
+      ((equal tgt "rt_f16_widen_v")
+       (if (xav-amir-half-ok-p st imap idx)
+         ""
+         "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"))
       ((not (or (eq lbl 'unknown) (and (stringp lbl) (xav-amir-env-reader-p lbl rt-tbls)))) "")
       ((and (equal lbl fn-name) (xav-cfe-en-p (at st 17))) "")
       (t (cat "function " (if (stringp lbl) lbl "<indirect entry>") " reads r10 as its closure environment but is entered "

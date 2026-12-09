@@ -20,25 +20,30 @@
       (if (fx<= ns 0) 0 (fx+ 1 (fx/ ns 1000000)))))
 
   ;; Gather exactly one frame, rejecting trailing application bytes already received.
+  ;; Always closes the live owned TLS state before returning nil so rejected/timed-out peers cannot leak sockets.
   (def- read-frame-loop ((c tls/TLSConnection) (deadline i64) (prefix str) (want i64)
                          (have i64) (chunks (list str))) -> (? (pair tls/TLSConnection str)) !io
     (cond
-      ((and (fx>= want 0) (fx> have want)) nil)
+      ((and (fx>= want 0) (fx> have want)) (let ((_ (tls/acr-tls-close c))) nil))
       ((and (fx>= want 0) (fx= have want)) (cons c (bytes-concat (reverse chunks))))
       (t (let ((ms (remaining deadline)))
-           (if (fx= ms 0) nil
+           (if (fx= ms 0) (let ((_ (tls/acr-tls-close c))) nil)
              (let ((r (tls/acr-tls-read c ms)))
-               (if (or (null r) (not (stringp (cdr r)))) nil
-                 (let ((b (cdr r)))
-                   (if (fx>= want 0)
-                     (read-frame-loop (car r) deadline "" want (fx+ have (len b)) (cons b chunks))
-                     (let ((s (cat prefix b)))
-                       (if (fx< (len s) 4)
-                         (read-frame-loop (car r) deadline s -1 0 nil)
-                         (let ((n (bytes-u32-at s 0)))
-                           (if (fx> n (limit)) nil
-                             (read-frame-loop (car r) deadline "" n (fx- (len s) 4)
-                               (list (sub s 4 (len s)))))))))))))))))
+               (cond
+                 ((null r) nil)
+                 ((not (stringp (cdr r))) (let ((_ (tls/acr-tls-close (car r)))) nil))
+                 (t
+                  (let ((b (cdr r)))
+                    (if (fx>= want 0)
+                      (read-frame-loop (car r) deadline "" want (fx+ have (len b)) (cons b chunks))
+                      (let ((s (cat prefix b)))
+                        (if (fx< (len s) 4)
+                          (read-frame-loop (car r) deadline s -1 0 nil)
+                          (let ((n (bytes-u32-at s 0)))
+                            (if (fx> n (limit))
+                              (let ((_ (tls/acr-tls-close (car r)))) nil)
+                              (read-frame-loop (car r) deadline "" n (fx- (len s) 4)
+                                (list (sub s 4 (len s))))))))))))))))))
 
   ;; Read one size-prefixed frame with a single receive deadline.
   (def- read-frame ((c tls/TLSConnection) (ms i64)) -> (? (pair tls/TLSConnection str)) !io
@@ -68,14 +73,16 @@
   (def- client-exchange ((c tls/TLSConnection) (pin str) (peer str) (secret str) (payload str) (ms i64))
       -> (res/Result str str) !io
     (let ((r (read-frame c ms)))
-      (if (or (null r) (not (fx= (len (cdr r)) 32)))
-        (receive-error c "invalid TLS RPC challenge")
-        (let* ((body (cat (bytes-byte (len peer)) peer payload))
-               (w (write-frame (car r) (cat (proof secret (cdr r) pin body) body))))
-          (if (null w) (res/Err "TLS RPC write failed")
-            (let ((reply (read-frame w ms)))
-              (if (null reply) (receive-error w "TLS RPC denied or incomplete")
-                (let ((_ (tls/acr-tls-close (car reply)))) (res/Ok (cdr reply))))))))))
+      (cond
+        ((null r) (res/Err "invalid TLS RPC challenge"))
+        ((not (fx= (len (cdr r)) 32)) (receive-error (car r) "invalid TLS RPC challenge"))
+        (t
+         (let* ((body (cat (bytes-byte (len peer)) peer payload))
+                (w (write-frame (car r) (cat (proof secret (cdr r) pin body) body))))
+           (if (null w) (res/Err "TLS RPC write failed")
+             (let ((reply (read-frame w ms)))
+               (if (null reply) (res/Err "TLS RPC denied or incomplete")
+                 (let ((_ (tls/acr-tls-close (car reply)))) (res/Ok (cdr reply)))))))))))
 
   ;; Send one framed RPC to a pinned server, identifying this client by its configured PSK.
   ;; Use independently generated 32-byte peer keys. ms bounds the handshake and each incoming frame separately.
@@ -130,5 +137,5 @@
                   (w (if (null c) nil (write-frame c nonce))))
              (if (null w) nil
                (let ((r (read-frame w ms)))
-                 (if (null r) (let ((_ (receive-error w "incomplete TLS RPC"))) nil)
+                 (if (null r) nil
                    (dispatch (car r) (authenticate keys nonce pin (cdr r)) handler)))))))))))

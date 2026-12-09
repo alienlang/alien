@@ -1,21 +1,22 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 34 effectful]
-% effects: sys-exec=20
+% [Alien pure view (erlang) | 57 fns, 0 structs | 36 effectful]
+% effects: sys-exec=21
 -module(alien_mod).
 -export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
 
-%% Options vec (10 slots):
-%% 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
-%% Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+%% Options vec (15 slots):
+%% 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+%% 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+%% Construct the default CLI options vector expected by xal-parse-cli.
 % local
 % -spec xal_default_cli_opts() -> list().
 xal_default_cli_opts() ->
-    al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""]).
+    al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", ""]).
 
-%% Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
+%% Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 % -spec xal_parse_cli(xal_strlist(), list()) -> any().
 xal_parse_cli(Args, Opts) ->
-    case (al_len(Opts) < 10) of
-        true -> {values, nil, "Internal error: xal-parse-cli requires a 10-slot options vector"};
+    case (al_len(Opts) < 11) of
+        true -> {values, nil, "Internal error: xal-parse-cli requires an 11-slot options vector"};
         false -> case (Args =:= nil orelse Args =:= []) of
             true -> {values, Opts, nil};
             false -> Flag = al_car(Args),
@@ -26,67 +27,120 @@ xal_parse_cli(Args, Opts) ->
                     true -> xal_parse_cli(Rem, al_put(Opts, 7, true));
                     false -> case (Flag =:= "--json") of
                         true -> xal_parse_cli(Rem, al_put(Opts, 6, true));
-                        false -> case (Flag =:= "--strict-types") of
-                            true -> case (al_at(Opts, 9) =:= "notc") of
-                                true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
-                                false -> xal_parse_cli(Rem, al_put(Opts, 9, "strict"))
-                            end;
-                            false -> case (Flag =:= "--no-typecheck") of
-                                true -> case (al_at(Opts, 9) =:= "strict") of
-                                    true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
-                                    false -> xal_parse_cli(Rem, al_put(Opts, 9, "notc"))
+                        false -> case (Flag =:= "--verify-ir") of
+                            true -> xal_parse_cli(Rem, al_put(Opts, 10, true));
+                            false -> case ((Flag =:= "-O2") orelse (Flag =:= "--O2")) of
+                                true -> case (al_len(Opts) < 14) of
+                                    true -> {values, nil, "Internal error: -O2 requires a 14-slot options vector"};
+                                    false -> case (al_at(Opts, 13) =:= "acr-coop") of
+                                        true -> {values, nil, "CLI error: --acr-coop cannot be combined with -O2"};
+                                        false -> xal_parse_cli(Rem, al_put(Opts, 12, true))
+                                    end
                                 end;
-                                false -> case (Flag =:= "--manifest") of
-                                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                                        true -> {values, nil, "Missing value for --manifest"};
-                                        false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
+                                false -> case (Flag =:= "--acr") of
+                                    true -> case (al_len(Opts) < 14) of
+                                        true -> {values, nil, "Internal error: --acr requires a 14-slot options vector"};
+                                        false ->
+                                            xal_parse_cli(
+                                                Rem,
+                                                case (al_at(Opts, 13) =:= "acr-coop") of
+                                                    true -> Opts;
+                                                    false -> al_put(Opts, 13, "acr")
+                                                end
+                                            )
                                     end;
-                                    false -> case (Flag =:= "--out-elf") of
-                                        true -> case (Rem =:= nil orelse Rem =:= []) of
-                                            true -> {values, nil, "Missing value for --out-elf"};
-                                            false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
+                                    false -> case (Flag =:= "--acr-coop") of
+                                        true -> case (al_len(Opts) < 14) of
+                                            true -> {values, nil, "Internal error: --acr-coop requires a 14-slot options vector"};
+                                            false -> case al_truthy(al_at(Opts, 12)) of
+                                                true -> {values, nil, "CLI error: --acr-coop cannot be combined with -O2"};
+                                                false -> xal_parse_cli(Rem, al_put(Opts, 13, "acr-coop"))
+                                            end
                                         end;
-                                        false -> case (Flag =:= "--compiler") of
-                                            true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                true -> {values, nil, "Missing value for --compiler"};
-                                                false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 2, al_car(Rem)))
+                                        false -> case ((Flag =:= "--fp-contract=fast") orelse (Flag =:= "--fp-contract=off")) of
+                                            true -> case (al_len(Opts) < 12) of
+                                                true -> {values, nil, "Internal error: --fp-contract requires a 12-slot options vector"};
+                                                false -> xal_parse_cli(Rem, al_put(Opts, 11, al_sub(Flag, 14, al_len(Flag))))
                                             end;
-                                            false -> case (Flag =:= "--cache-dir") of
-                                                true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                    true -> {values, nil, "Missing value for --cache-dir"};
-                                                    false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 3, al_car(Rem)))
+                                            false -> case ((Flag =:= "--a64-lse") orelse (Flag =:= "--no-a64-lse")) of
+                                                true -> case (al_len(Opts) < 15) of
+                                                    true -> {values, nil, "Internal error: --a64-lse requires a 15-slot options vector"};
+                                                    false ->
+                                                        xal_parse_cli(
+                                                            Rem,
+                                                            al_put(Opts, 14, case (Flag =:= "--a64-lse") of
+                                                                true -> "on";
+                                                                false -> "off"
+                                                            end)
+                                                        )
                                                 end;
-                                                false -> case (Flag =:= "--target") of
-                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                        true -> {values, nil, "Missing value for --target"};
-                                                        false ->
-                                                            Ntgt = xal_norm_target(al_car(Rem)),
-                                                            case al_truthy(Ntgt) of
-                                                                true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
-                                                                false -> {values, nil, ("Invalid --target (expected x86_64-linux or aarch64-linux): " ++ al_car(Rem))}
-                                                            end
+                                                false -> case (Flag =:= "--strict-types") of
+                                                    true -> case (al_at(Opts, 9) =:= "notc") of
+                                                        true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
+                                                        false -> xal_parse_cli(Rem, al_put(Opts, 9, "strict"))
                                                     end;
-                                                    false -> case (Flag =:= "--workers") of
-                                                        true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                            true -> {values, nil, "Missing value for --workers"};
-                                                            false ->
-                                                                {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                                case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
-                                                                    true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
-                                                                    false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
-                                                                end
+                                                    false -> case (Flag =:= "--no-typecheck") of
+                                                        true -> case (al_at(Opts, 9) =:= "strict") of
+                                                            true -> {values, nil, "CLI error: --strict-types cannot be combined with --no-typecheck"};
+                                                            false -> xal_parse_cli(Rem, al_put(Opts, 9, "notc"))
                                                         end;
-                                                        false -> case (Flag =:= "--bss-size") of
+                                                        false -> case (Flag =:= "--manifest") of
                                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                true -> {values, nil, "Missing value for --bss-size"};
-                                                                false ->
-                                                                    {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                                    case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
-                                                                        true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
-                                                                        false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
-                                                                    end
+                                                                true -> {values, nil, "Missing value for --manifest"};
+                                                                false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
                                                             end;
-                                                            false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                            false -> case (Flag =:= "--out-elf") of
+                                                                true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                    true -> {values, nil, "Missing value for --out-elf"};
+                                                                    false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
+                                                                end;
+                                                                false -> case (Flag =:= "--compiler") of
+                                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                        true -> {values, nil, "Missing value for --compiler"};
+                                                                        false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 2, al_car(Rem)))
+                                                                    end;
+                                                                    false -> case (Flag =:= "--cache-dir") of
+                                                                        true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                            true -> {values, nil, "Missing value for --cache-dir"};
+                                                                            false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 3, al_car(Rem)))
+                                                                        end;
+                                                                        false -> case (Flag =:= "--target") of
+                                                                            true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                true -> {values, nil, "Missing value for --target"};
+                                                                                false ->
+                                                                                    Ntgt = xal_norm_target(al_car(Rem)),
+                                                                                    case al_truthy(Ntgt) of
+                                                                                        true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
+                                                                                        false -> {values, nil, ("Invalid --target (expected x86_64-linux or aarch64-linux): " ++ al_car(Rem))}
+                                                                                    end
+                                                                            end;
+                                                                            false -> case (Flag =:= "--workers") of
+                                                                                true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                    true -> {values, nil, "Missing value for --workers"};
+                                                                                    false ->
+                                                                                        {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                        case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
+                                                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
+                                                                                            false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
+                                                                                        end
+                                                                                end;
+                                                                                false -> case (Flag =:= "--bss-size") of
+                                                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                                        true -> {values, nil, "Missing value for --bss-size"};
+                                                                                        false ->
+                                                                                            {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                            case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
+                                                                                                true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
+                                                                                                false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                                                            end
+                                                                                    end;
+                                                                                    false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -2703,7 +2757,7 @@ xal_st_xif_resolution(Comp) ->
                                                                                                                                                     ) of
                                                                                                                                                         AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
                                                                                                                                                         _ ->
-                                                                                                                                                            xal_st_xif_build(
+                                                                                                                                                            case xal_st_xif_build(
                                                                                                                                                                 Comp,
                                                                                                                                                                 "cross-unit &rest packing (bare and typed, direct and apply)",
                                                                                                                                                                 [
@@ -2713,7 +2767,63 @@ xal_st_xif_resolution(Comp) ->
                                                                                                                                                                 ],
                                                                                                                                                                 "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
                                                                                                                                                                 nil
-                                                                                                                                                            )
+                                                                                                                                                            ) of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case xal_st_xif_build(
+                                                                                                                                                                        Comp,
+                                                                                                                                                                        "private defmacro with cross-unit module import",
+                                                                                                                                                                        [
+                                                                                                                                                                            "(module m1 (export f) (def f () -> i64 42))",
+                                                                                                                                                                            "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+                                                                                                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                                                                                                        ],
+                                                                                                                                                                        "42",
+                                                                                                                                                                        nil
+                                                                                                                                                                    ) of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case xal_st_xif_build(
+                                                                                                                                                                                Comp,
+                                                                                                                                                                                "private defmacro with unqualified cross-unit import",
+                                                                                                                                                                                [
+                                                                                                                                                                                    "(module m1 (export f) (def f () -> i64 40))",
+                                                                                                                                                                                    "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                                                                                                                                                                                    "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                                                                                                                ],
+                                                                                                                                                                                "42",
+                                                                                                                                                                                nil
+                                                                                                                                                                            ) of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case xal_st_xif_build(
+                                                                                                                                                                                        Comp,
+                                                                                                                                                                                        "private defmacro calling imported sibling pure helper",
+                                                                                                                                                                                        [
+                                                                                                                                                                                            "(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))",
+                                                                                                                                                                                            "(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))",
+                                                                                                                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                                                                                                                        ],
+                                                                                                                                                                                        "42",
+                                                                                                                                                                                        nil
+                                                                                                                                                                                    ) of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            xal_st_xif_build(
+                                                                                                                                                                                                Comp,
+                                                                                                                                                                                                "chained private-macro helper called by needed sibling private macro",
+                                                                                                                                                                                                [
+                                                                                                                                                                                                    "(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))",
+                                                                                                                                                                                                    "(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))",
+                                                                                                                                                                                                    "(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))"
+                                                                                                                                                                                                ],
+                                                                                                                                                                                                "42",
+                                                                                                                                                                                                nil
+                                                                                                                                                                                            )
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
                                                                                                                                                     end
                                                                                                                                             end
                                                                                                                                     end
@@ -3222,6 +3332,72 @@ xal_st_r16_xao_checks(Comp, Qemu) ->
             end
     end.
 
+%% Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+% local
+% !caps: !exec
+% -spec xal_st_verify_ir_modes(xal_strlist(), list(boolean()), list(integer())) -> string() | nil.
+xal_st_verify_ir_modes(Argv, Modes, Misses) ->
+    case (Modes =:= nil orelse Modes =:= []) of
+        true -> nil;
+        false ->
+            Verified = al_car(Modes),
+            R = sys_exec(
+                case al_truthy(Verified) of
+                    true -> (Argv ++ ["--verify-ir"]);
+                    false -> Argv
+                end,
+                ""
+            ),
+            Want = ("\"user_misses\": " ++ al_str(al_car(Misses)) ++ ","),
+            case ((al_car(R) =:= 0) andalso (string_find(al_car(al_cdr(R)), Want, 0) >= 0)) of
+                true -> xal_st_verify_ir_modes(Argv, al_cdr(Modes), al_cdr(Misses));
+                false -> ("XAO --verify-ir cache mode=" ++ al_str(Verified) ++ ": expected " ++ Want ++ "\n" ++ al_car(al_cdr(R)) ++ al_nth(2, R))
+            end
+    end.
+
+%% Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xal_st_verify_ir(string()) -> string() | nil.
+xal_st_verify_ir(Comp) ->
+    {values, Td, Err} = xal_mktemp_dir("xa_verify_ir"),
+    case al_truthy(Err) of
+        true -> Err;
+        false ->
+            Man = xal_path_join(Td, "test.manifest"),
+            Paths = xal_st_xif_write_units(
+                Td,
+                [
+                    ("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)" ++ "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+                    ("(def main () (let ((f (through bump))) (funcall f 41)))" ++ "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")
+                ],
+                0,
+                nil
+            ),
+            _W = bytes_write_file(bytes_concat(Paths), Man, 384),
+            Argv = [
+                al_car(sys_argv()),
+                "--manifest",
+                Man,
+                "--compiler",
+                Comp,
+                "--json",
+                "--out-elf",
+                xal_path_join(Td, "out.elf"),
+                "--cache-dir",
+                xal_path_join(Td, "cache")
+            ],
+            Modes = [nil, true, true, nil],
+            Misses = [2, 2, 0, 0],
+            Problem = case xal_st_verify_ir_modes(Argv, Modes, Misses) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xal_st_verify_ir_modes((Argv ++ ["--target", "aarch64-linux"]), Modes, Misses)
+            end,
+            xal_rm_temp_dir(Td),
+            Problem
+    end.
+
 %% Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_run_self_test_all(string()) -> any().
@@ -3261,15 +3437,19 @@ xal_run_self_test_all(Comp) ->
                     true -> "build/alien-compiler";
                     false -> Comp
                 end,
-                Err = case xal_st_xif_resolution(C) of
+                Err = case xal_st_verify_ir(C) of
                     AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                     _ ->
-                        xal_st_xif_t9c_cross_unit(C)
+                        case xal_st_xif_resolution(C) of
+                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                            _ ->
+                                xal_st_xif_t9c_cross_unit(C)
+                        end
                 end,
                 case al_truthy(Err) of
                     true -> Err;
                     false ->
-                        _P = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)"),
+                        _P = print("[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)"),
                         Qemu = xal_st_find_qemu(),
                         Aerr = xal_st_xif_adt_bases(C, Qemu),
                         case al_truthy(Aerr) of
@@ -3282,10 +3462,10 @@ xal_run_self_test_all(Comp) ->
                                     false -> print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                                 end,
                                 R16err = case xal_st_r16_xao_checks(C, Qemu) of
-                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                    AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                     _ ->
                                         case xal_st_xif_t14_cross_unit(C, Qemu) of
-                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                             _ ->
                                                 xal_st_t18c_xif(C)
                                         end

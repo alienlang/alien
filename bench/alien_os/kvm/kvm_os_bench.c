@@ -29,8 +29,10 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/kvm.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1021,8 +1023,110 @@ static const char *const mode_names[M_COUNT] = {"bench", "parity", "probe", "wit
 typedef struct {
     int mode, no_kvm, io_case, rounds, cpu;
     int64_t iters;
+    uint64_t timeout_sec;
     const char *kernel, *kvm_dev, *aos_elf, *aos_off, *before_elf, *before_off;
 } Opts;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    pthread_t main_thread;
+    struct kvm_run *run;
+    uint64_t timeout_sec;
+    int started, stop;
+    atomic_int timed_out;
+} K1Watchdog;
+
+static K1Watchdog g_wd = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static void k1_on_kick(int sig) { (void)sig; }
+
+static void *k1_watchdog_main(void *arg) {
+    (void)arg;
+    struct timespec dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += (time_t)g_wd.timeout_sec;
+    pthread_mutex_lock(&g_wd.mu);
+    while (!g_wd.stop) {
+        int rc = pthread_cond_timedwait(&g_wd.cv, &g_wd.mu, &dl);
+        if (rc == ETIMEDOUT) {
+            atomic_store_explicit(&g_wd.timed_out, 1, memory_order_release);
+            if (g_wd.run) __atomic_store_n(&g_wd.run->immediate_exit, 1, __ATOMIC_RELEASE);
+            pthread_kill(g_wd.main_thread, SIGUSR1);
+            struct timespec grace;
+            clock_gettime(CLOCK_MONOTONIC, &grace);
+            grace.tv_sec += 1;
+            while (!g_wd.stop) {
+                if (pthread_cond_timedwait(&g_wd.cv, &g_wd.mu, &grace) == ETIMEDOUT) {
+                    static const char msg[] = "kvm_os_bench: guest run timed out\n";
+                    ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+                    (void)ignored;
+                    _exit(124);
+                }
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_wd.mu);
+    return NULL;
+}
+
+static void k1_watchdog_start(uint64_t secs) {
+    if (secs == 0) return;
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0 || pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) != 0 ||
+        pthread_cond_init(&g_wd.cv, &attr) != 0)
+        die("pthread_cond_init");
+    pthread_condattr_destroy(&attr);
+    g_wd.main_thread = pthread_self();
+    g_wd.timeout_sec = secs;
+    g_wd.stop = 0;
+    atomic_store(&g_wd.timed_out, 0);
+    if (pthread_create(&g_wd.thread, NULL, k1_watchdog_main, NULL) != 0) die("pthread_create");
+    g_wd.started = 1;
+}
+
+static void k1_watchdog_stop(void) {
+    if (!g_wd.started || pthread_equal(pthread_self(), g_wd.thread)) return;
+    pthread_mutex_lock(&g_wd.mu);
+    g_wd.stop = 1;
+    g_wd.run = NULL;
+    pthread_cond_broadcast(&g_wd.cv);
+    pthread_mutex_unlock(&g_wd.mu);
+    pthread_join(g_wd.thread, NULL);
+    pthread_cond_destroy(&g_wd.cv);
+    g_wd.started = 0;
+}
+
+static void k1_set_vcpu_sigmask(int vcpu_fd) {
+    sigset_t kicks, cur;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_SETMASK, NULL, &cur);
+    if (mask_err) {
+        errno = mask_err;
+        die("pthread_sigmask query");
+    }
+    sigdelset(&cur, SIGUSR1);
+    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof smbuf);
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
+        fprintf(stderr, "kvm_os_bench: KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
+                strerror(errno));
+        mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+        if (mask_err) {
+            errno = mask_err;
+            die("pthread_sigmask SIG_UNBLOCK");
+        }
+    }
+}
 
 typedef struct {
     int kvm, vm, vcpu;
@@ -1041,6 +1145,9 @@ static const char *kvm_skip_reason;
 static Guest *g_live; /* the guest every exit path closes (idempotent) */
 
 static void guest_close(Guest *g) {
+    pthread_mutex_lock(&g_wd.mu);
+    if (g_wd.run == g->run) g_wd.run = NULL;
+    pthread_mutex_unlock(&g_wd.mu);
     if (g->run && g->run != MAP_FAILED) munmap(g->run, g->run_size);
     if (g->vcpu >= 0) close(g->vcpu);
     if (g->vm >= 0) close(g->vm);
@@ -1062,6 +1169,7 @@ static void aos_release(AosImage *img) {
 /* atexit teardown: every exit(), including die() and the loader and policy rejections, releases the VM fds,
  * guest RAM, the kvm_run mapping, both Alien-S snapshots and the kernel snapshot exactly once. */
 static void teardown(void) {
+    k1_watchdog_stop();
     if (g_live) guest_close(g_live);
     free(kplan.file);
     kplan.file = NULL;
@@ -1238,11 +1346,27 @@ static void guest_enter(Guest *g, uint64_t rip, uint64_t rdi, uint64_t rsi, uint
     r.rdx = rdx;
     if (ioctl(g->vcpu, KVM_SET_REGS, &r)) die("KVM_SET_REGS");
     g->ndiag = 0;
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
     int64_t t0 = now_ns();
     for (;;) {
+        if (atomic_load_explicit(&g_wd.timed_out, memory_order_acquire)) {
+            fprintf(stderr, "kvm_os_bench: guest run timed out\n");
+            exit(124);
+        }
         int rc;
-        do rc = ioctl(g->vcpu, KVM_RUN, 0);
-        while (rc < 0 && errno == EINTR);
+        do {
+            rc = ioctl(g->vcpu, KVM_RUN, 0);
+            if (rc < 0 && errno == EINTR) {
+                struct timespec zero = {0, 0};
+                (void)sigtimedwait(&kicks, NULL, &zero);
+                if (atomic_load_explicit(&g_wd.timed_out, memory_order_acquire)) {
+                    fprintf(stderr, "kvm_os_bench: guest run timed out\n");
+                    exit(124);
+                }
+            }
+        } while (rc < 0 && errno == EINTR);
         if (rc < 0) die("KVM_RUN");
         uint32_t reason = g->run->exit_reason;
         if (reason == KVM_EXIT_HLT) break;
@@ -1371,9 +1495,24 @@ static int guest_open(Guest *g, const Opts *o) {
     memset(g, 0, sizeof *g);
     g->kvm = g->vm = g->vcpu = -1;
     g_live = g;
-    g->kvm = open(o->kvm_dev, O_RDWR | O_CLOEXEC);
-    if (g->kvm < 0) return guest_unavailable(g, "/dev/kvm not available");
-    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) return guest_unavailable(g, "KVM API version != 12");
+    g->kvm = open(o->kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (g->kvm < 0) {
+        int err = errno;
+        if (err == ENOENT || err == ENODEV || err == EACCES || err == EPERM ||
+            err == EISDIR || err == ENXIO || err == ENOTDIR)
+            return guest_unavailable(g, "/dev/kvm not available");
+        die("open /dev/kvm");
+    }
+    struct stat kst;
+    if (fstat(g->kvm, &kst) != 0 || !S_ISCHR(kst.st_mode))
+        return guest_unavailable(g, "KVM device is not a character device");
+    int api = ioctl(g->kvm, KVM_GET_API_VERSION, 0);
+    if (api < 0) {
+        int err = errno;
+        if (err == ENOTTY || err == EINVAL) return guest_unavailable(g, "not a KVM device");
+        die("KVM_GET_API_VERSION");
+    }
+    if (api != 12) return guest_unavailable(g, "KVM API version != 12");
     struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
     if (!cpuid) return guest_unavailable(g, "KVM_GET_SUPPORTED_CPUID failed");
     int has_nx = 0, has_smep = 0, has_smap = 0;
@@ -1417,6 +1556,12 @@ static int guest_open(Guest *g, const Opts *o) {
     g->run_size = (size_t)msz;
     g->run = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu, 0);
     if (g->run == MAP_FAILED) die("mmap kvm_run");
+    k1_set_vcpu_sigmask(g->vcpu);
+    pthread_mutex_lock(&g_wd.mu);
+    g_wd.run = g->run;
+    if (atomic_load_explicit(&g_wd.timed_out, memory_order_acquire))
+        __atomic_store_n(&g->run->immediate_exit, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wd.mu);
     /* KVM_SET_CPUID2 must precede KVM_SET_SREGS so the vCPU advertises NX before setting EFER.NXE. */
     if (ioctl(g->vcpu, KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     free(cpuid);
@@ -1723,12 +1868,14 @@ static Result linux_run(int which, int64_t n) {
 /* ---- Driver ---- */
 static _Noreturn void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [--kernel ELF] [--kvm-dev PATH] [--no-kvm] AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU "
-            "[BEFORE_ELF BEFORE_OFFSETS]\n"
-            "       %s [--kernel ELF] [--kvm-dev PATH] --mode parity AOS_ELF AOS_OFFSETS ITERS CPU "
-            "[BEFORE_ELF BEFORE_OFFSETS]\n"
-            "       %s [--kernel ELF] [--kvm-dev PATH] --mode probe|witness|nosmap AOS_ELF AOS_OFFSETS CPU\n"
-            "       %s [--kernel ELF] [--kvm-dev PATH] --mode io_test --io-case 0..4 AOS_ELF AOS_OFFSETS CPU\n"
+            "Usage: %s [--kernel ELF] [--kvm-dev PATH] [--timeout 1..3600] [--no-kvm] AOS_ELF AOS_OFFSETS ROUNDS "
+            "ITERS CPU [BEFORE_ELF BEFORE_OFFSETS]\n"
+            "       %s [--kernel ELF] [--kvm-dev PATH] [--timeout 1..3600] --mode parity AOS_ELF AOS_OFFSETS ITERS "
+            "CPU [BEFORE_ELF BEFORE_OFFSETS]\n"
+            "       %s [--kernel ELF] [--kvm-dev PATH] [--timeout 1..3600] --mode probe|witness|nosmap AOS_ELF "
+            "AOS_OFFSETS CPU\n"
+            "       %s [--kernel ELF] [--kvm-dev PATH] [--timeout 1..3600] --mode io_test --io-case 0..4 AOS_ELF "
+            "AOS_OFFSETS CPU\n"
             "  ROUNDS 1..99, ITERS 1000..50000000; exit 77 when a KVM-only mode has no usable /dev/kvm\n",
             prog, prog, prog, prog);
     exit(2);
@@ -1738,7 +1885,7 @@ static _Noreturn void usage(const char *prog) {
  * strictly decimal in-range numbers. Any violation exits 2 with Usage: on stderr. */
 static void parse_args(int argc, char **argv, Opts *o) {
     const char *prog = argc > 0 && argv[0] ? argv[0] : "kvm_os_bench", *pos[8];
-    int npos = 0, seen_mode = 0;
+    int npos = 0, seen_mode = 0, seen_timeout = 0;
     uint64_t v;
     memset(o, 0, sizeof *o);
     o->io_case = -1;
@@ -1748,7 +1895,7 @@ static void parse_args(int argc, char **argv, Opts *o) {
             if (o->no_kvm) usage(prog);
             o->no_kvm = 1;
         } else if (!strcmp(a, "--mode") || !strcmp(a, "--kernel") || !strcmp(a, "--kvm-dev") ||
-                   !strcmp(a, "--io-case")) {
+                   !strcmp(a, "--io-case") || !strcmp(a, "--timeout")) {
             const char *val = i + 1 < argc ? argv[++i] : NULL;
             if (!k1_path_arg_valid(val)) usage(prog);
             if (!strcmp(a, "--mode")) {
@@ -1763,6 +1910,10 @@ static void parse_args(int argc, char **argv, Opts *o) {
             } else if (!strcmp(a, "--kvm-dev")) {
                 if (o->kvm_dev) usage(prog);
                 o->kvm_dev = val;
+            } else if (!strcmp(a, "--timeout")) {
+                if (seen_timeout || !k1_parse_u64_range(val, 1, 3600, &v)) usage(prog);
+                o->timeout_sec = v;
+                seen_timeout = 1;
             } else {
                 if (o->io_case >= 0 || !k1_parse_u64_range(val, 0, 4, &v)) usage(prog);
                 o->io_case = (int)v;
@@ -2303,6 +2454,19 @@ int main(int argc, char **argv) {
     Opts o;
     parse_args(argc, argv, &o);
     if (atexit(teardown)) die("atexit");
+    struct sigaction sa_kick;
+    memset(&sa_kick, 0, sizeof sa_kick);
+    sa_kick.sa_handler = k1_on_kick;
+    if (sigaction(SIGUSR1, &sa_kick, NULL) != 0) die("sigaction SIGUSR1");
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_BLOCK, &kicks, NULL);
+    if (mask_err) {
+        errno = mask_err;
+        die("pthread_sigmask");
+    }
+    k1_watchdog_start(o.timeout_sec);
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(o.cpu, &set);

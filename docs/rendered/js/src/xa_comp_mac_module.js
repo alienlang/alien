@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3209,9 +3209,9 @@ function xaTaCollectSdLoop(forms, acc) {
       const hn = stringDowncase(al_str(head(f)));
       if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), (al_equal(hn, "data") ? "Data error" : "Struct error"));
-        return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(0n, hinfo), nth(1n, hinfo), acc));
+        return xaTaCollectSdLoop(tail(forms), xaTaSdMarkNt(nth(0n, hinfo), xaNtCarrierP(f), xaAvlPut(nth(0n, hinfo), nth(1n, hinfo), acc)));
       } else if (al_truthy(xaNtMetaFormP(f))) {
-        return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(1n, f), nth(2n, f), acc));
+        return xaTaCollectSdLoop(tail(forms), xaTaSdMarkNt(nth(1n, f), true, xaAvlPut(nth(1n, f), nth(2n, f), acc)));
       } else if ((al_equal(hn, "__xa_struct_meta") || al_equal(hn, "__xa_data_meta"))) {
         const nt = ((pairp(tail(tail(tail(tail(f))))) && numberp(nth(4n, f))) ? nth(4n, f) : 0n);
         return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(1n, f), nt, acc));
@@ -3221,6 +3221,18 @@ function xaTaCollectSdLoop(forms, acc) {
     } else {
       return xaTaCollectSdLoop(tail(forms), acc);
     }
+  }
+}
+
+/**
+ * Adds newtype name `nm` (when `nt-p`, for a carrier struct or a newtype record) to the reserved ` ?nts` name set of
+ * `sdmap`, which tells `xa-ta-rw-type` a newtype from a declared struct; `xa-ta-put-decls` skips the key.
+ */
+function xaTaSdMarkNt(nm, ntP, sdmap) {
+  if (al_truthy(ntP)) {
+    return xaAvlPut(" ?nts", xaAvlPut(nm, true, xaSbGetVal(" ?nts", sdmap)), sdmap);
+  } else {
+    return sdmap;
   }
 }
 
@@ -3611,7 +3623,50 @@ function xaTaChkSize(etgt, lim) {
 function xaTaRwType(texpr, submap, sdmap, tamap, tlim) {
   const et = xaTaExpEval(texpr, submap, null, sdmap, tamap, null, (0n - tlim));
   const _n = xaTaChkSize(et, tlim);
-  return et;
+  const nts = xaSbGetVal(" ?nts", sdmap);
+  if ((nts === null)) {
+    return et;
+  } else {
+    return xaTaUnwrapNt(et, submap, nts);
+  }
+}
+
+/**
+ * Gives back the nominal `N` for every `(struct N)` reference the expansion wrote for a newtype `N` of the name set
+ * `nts`, unless a type variable of `submap` shadows `N` (there the reference keeps the newtype apart from the variable):
+ * an alias naming a newtype stands for the newtype, as the bare name does, and not for its carrier struct.
+ */
+function xaTaUnwrapNt(ty, submap, nts) {
+  if ((pairp(ty) === null)) {
+    return ty;
+  } else if ((symbolp(head(ty)) && al_equal(al_str(head(ty)), "quote"))) {
+    return ty;
+  } else if ((symbolp(head(ty)) &&
+    al_equal(stringDowncase(al_str(head(ty))), "struct") &&
+    pairp(tail(ty)) &&
+    (tail(tail(ty)) === null) &&
+    symbolp(nth(1n, ty)) &&
+    (!(nth(1n, ty) === null)))) {
+    const low = stringDowncase(al_str(nth(1n, ty)));
+    if ((al_truthy(xaSbHasP(low, nts)) && (xaAvlGet(low, submap) === null))) {
+      return nth(1n, ty);
+    } else {
+      return ty;
+    }
+  } else {
+    return xaTaUnwrapNtList(ty, submap, nts, null);
+  }
+}
+
+/** Spine walk of `xa-ta-unwrap-nt`, preserving a dotted tail. */
+function xaTaUnwrapNtList(xs, submap, nts, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(xs) === null)) {
+    return xaRevPrepend(acc, xs);
+  } else {
+    return xaTaUnwrapNtList(tail(xs), submap, nts, cons(xaTaUnwrapNt(head(xs), submap, nts), acc));
+  }
 }
 
 /** Validates a fully expanded type-alias target expression against declared types and the alias's own `tpset`. */
@@ -4182,6 +4237,8 @@ function xaTaRwDataVars(vars, submap, sdmap, tamap, tlim, acc) {
 function xaTaPutDecls(ks, src, ista, stbl) {
   if ((ks === null)) {
     return stbl;
+  } else if (al_equal(head(ks), " ?nts")) {
+    return xaTaPutDecls(tail(ks), src, ista, stbl);
   } else {
     const k = head(ks);
     const v = tail(xaAvlGet(k, src));

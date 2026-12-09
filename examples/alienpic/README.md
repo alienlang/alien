@@ -19,7 +19,7 @@
 ./build/alien-run --lib-dir lib examples/alienpic/build_web.aln --out-dir dist/alienpic
 ```
 
-Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_touch_vm.wasm`, `alienpic.ambc`, and 7 zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos (40 unique photos per world) and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
+Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_touch_core.wasm` + Direct Wasm32 AOT v3 `alienpic.aot.wasm` (`12.4 KiB` / `12,702 B` gz9, `75.9 KiB` / `77,681 B` total cold shell) and zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos (40 unique photos per world) and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
 
 Verify end-to-end with Node:
 
@@ -34,16 +34,16 @@ See [`ios/README.md`](./ios/README.md) for the complete personal Apple Developer
 ```sh
 cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/LocalSigning.xcconfig
 # Set your personal DEVELOPMENT_TEAM and PRODUCT_BUNDLE_IDENTIFIER (gitignored)
-./examples/alienpic/ios/install_iphone.sh
+./examples/alienpic/ios/install_iphone.aln
 ```
 
 ## 3. Native Android Host (Views + Compose Bridge)
 
-Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same `alienpic.ambc` by bundling `examples/alienpic/assets/photo_0..239.jpg` and `avatar_0..11.jpg` into `res/drawable/`.
+Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same app via Direct ARM64 AOT or `alienpic.ambc` (`./examples/alienpic/android/build_android_bundle.aln`) by bundling `examples/alienpic/assets/photo_0..239.jpg` and `avatar_0..11.jpg` into `res/drawable/`.
 
 ## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 
-Launch the live GitHub Pages deployment at **[https://yariv.github.io/alien/playground/](https://yariv.github.io/alien/playground/)** or see [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
+Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/playground/](https://alienlang.github.io/alien/playground/)** or see [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
 
 ```sh
 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground
@@ -57,3 +57,7 @@ To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`
 ```sh
 ./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
 ```
+
+## 4. AlienPic Studio (Opt-In Companion Mobile Pillar Bridges)
+
+See [`studio/README.md`](./studio/README.md) for the opt-in **AlienPic Studio** showcase connecting `touch.bridges` (`touch.bridge.{ml,audio,media,db}.v1`) to live `ext/ml_mobile/` bit-exact quantization and dot-product kernels with zero core `lib/touch` bloat.

@@ -1,0 +1,446 @@
+;;; lib/ml/cuda_dotcompress_bwd.aln -- Streaming, phase-split DotCompress / Pairwise Dot-Interaction Backward PTX.
+;;;
+;;; 100% pure (--caps none, 0 !dyn). Computes (dX, dW_compress, d_bias) from (dOut, X, U, W_compress)
+;;; where X is [B, F, D], U is [B, K] upper-triangular pairwise dot products (K = F*(F-1)/2),
+;;; W_compress is [K, C], and dOut is [B, C], for FP32, BF16, and FP16.
+;;;
+;;; Splits the dependent backward phases into 3 coalesced, deterministic, zero-spill streaming kernels:
+;;;   1. dc-bwd-du-ast:       dU [B, K] = dOut [B, C] @ W_compress^T [C, K] (16x16 tiled smem GEMM)
+;;;   2. dc-bwd-dw-dbias-ast: dW [K, C] = U^T [K, B] @ dOut [B, C] + dBias [C] = sum_b dOut[b, c]
+;;;                           fused in one streaming pass with deterministic b=0..B-1 order (0 atomics)
+;;;   3. dc-bwd-dx-ast:       dX [B, F, D] = sum_{j!=i} dU[b, pair(i,j)] * X[b, j, d]
+;;;                           (paired-u32 coalesced for even D, race-free row-pair ownership for odd D;
+;;;                           odd-length 16-bit masked RMW relies on 4-byte-aligned device allocation padding,
+;;;                           as all alien-ml-rt CUDA buffers are 256-byte padded)
+
+(module ml.cuda_dotcompress_bwd
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_verify :as gv)
+  (export dc-dt-ok-p dc-half-dt-p dc-num-pairs
+          dc-bwd-du-ast dc-bwd-dw-dbias-ast dc-bwd-dx-ast
+          dc-bwd-du-grid dc-bwd-dw-dbias-grid dc-bwd-dx-grid
+          dc-kernel-verified)
+
+  ;; True for the two 16-bit float dtypes.
+  (def dc-half-dt-p ((dt sym)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True for supported DotCompress backward dtypes (f32, bf16, f16).
+  (def dc-dt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (dc-half-dt-p dt)))
+
+  ;; Number of upper-triangular pairs K = F * (F - 1) / 2.
+  (def dc-num-pairs ((f i64)) -> i64
+    (fx/ (fx* f (fx- f 1)) 2))
+
+  ;; Ceiling division for positive numerator/denominator.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (let ((q (fx/ (fx+ a (fx- b 1)) b)))
+      (if (fx< q 1) 1 q)))
+
+  ;; Grid dims (gx gy gz) for dc-bwd-du (block 16x16x1).
+  (def dc-bwd-du-grid ((bsz i64) (k i64)) -> (list i64)
+    (list (ceil-div k 16) (ceil-div bsz 16) 1))
+
+  ;; Grid dims (gx gy gz) for dc-bwd-dw-dbias (block 32x8x1: 32-wide C warp, 2 K-rows/thread, 8 split-B warps).
+  ;; Caps grid-y at 65535 (CUDA gridDim.y limit); kernel loops over K with grid-stride when K > 131070 (F >= 363).
+  (def dc-bwd-dw-dbias-grid ((k i64) (c i64)) -> (list i64)
+    (let ((gy (ceil-div k 2)))
+      (list (ceil-div c 32) (if (fx> gy 65535) 65535 gy) 1)))
+
+  ;; Grid dims (gx gy gz) for dc-bwd-dx (block 128x1x1).
+  (def dc-bwd-dx-grid ((bsz i64) (f i64) (d i64) (dt sym)) -> (list i64)
+    (cond
+      ((eq dt 'f32) (list bsz (ceil-div d 128) 1))
+      ((fx= (fxand d 1) 0) (list bsz (ceil-div (fx/ d 2) 128) 1))
+      (t (list (ceil-div (fx* bsz f) 2) 1 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 16-bit & indexing AST helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Widens low (hi nil) or high (hi t) 16-bit half of u32 word w to f32.
+  (def- half-widen ((dt sym) (w any) (hi bool)) -> any
+    (let ((bits (if hi (list 'shr w '(cast u32 16)) w)))
+      (if (eq dt 'bf16) (list 'bf16-u32-to-f32 bits) (list 'f16-u32-to-f32 bits))))
+
+  ;; Narrows f32 expression e to the low 16 bits of a u32 word in dt.
+  (def- half-narrow ((dt sym) (e any)) -> any
+    (if (eq dt 'bf16) (list 'f32-to-bf16-u32 e) (list 'f32-to-f16-u32 e)))
+
+  ;; Packs two f32 values into one u32 word of two 16-bit values.
+  (def- half-pack-u32 ((dt sym) (lo any) (hi any)) -> any
+    (list 'bit-or (half-narrow dt lo) (list 'shl (half-narrow dt hi) '(cast u32 16))))
+
+  ;; Loads element idx from buf (direct f32 or 16-bit via u32 slice) widened to f32.
+  (def- load-f32 ((dt sym) (buf sym) (idx any)) -> any
+    (if (eq dt 'f32)
+      (list 'at buf idx)
+      (let ((bits (list 'shr (list 'at buf (list 'shr idx 1))
+                        (list 'cast 'u32 (list 'shl (list 'bit-and idx 1) 4)))))
+        (if (eq dt 'bf16) (list 'bf16-u32-to-f32 bits) (list 'f16-u32-to-f32 bits)))))
+
+  ;; Upper-triangular pair index for distinct i, j in [0, nf): a*nf - a*(a+1)/2 + (b - a - 1).
+  (def- pair-idx-expr ((i-sym sym) (j-sym sym) (nf-sym sym)) -> any
+    `(let* ((pa i64 (if (< ,i-sym ,j-sym) ,i-sym ,j-sym))
+            (pb i64 (if (< ,i-sym ,j-sym) ,j-sym ,i-sym)))
+       (+ (- (* pa ,nf-sym) (shr (* pa (+ pa 1)) 1)) (- (- pb pa) 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Phase 1: dU [B, K] = dOut [B, C] @ W_compress^T [C, K]
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesizes the 16x16 tiled streaming dU kernel AST for dt in {f32, bf16, f16}.
+  ;; Uses 17-stride padded sb (272 floats) to eliminate 8-way shared-memory bank conflicts.
+  ;; Guards slice lengths and positive dims (division-free: i32*i32 < 2^62) so unchecked launches never access OOB.
+  (def dc-bwd-du-ast ((dt sym)) -> any
+    (let ((sty (if (dc-half-dt-p dt) 'u32 'f32))
+          (kname (sym (cat "dc_bwd_du_" (str dt)))))
+      `(def-kernel ,kname
+         ((dout (slice ,sty global)) (w (slice ,sty global)) (du (slice f32 global mut))
+          (bsz i32) (kdim i32) (cdim i32))
+         (:block (16 16 1) :smem ((sa f32 256) (sb f32 272)))
+         (let* ((nb i64 (cast i64 bsz))
+                (nk i64 (cast i64 kdim))
+                (nc i64 (cast i64 cdim)))
+           (if (and (> nb 0) (> nk 0) (> nc 0)
+                    (>= (len dout) (* nb nc))
+                    (>= (len w) (* nk nc))
+                    (>= (len du) (* nb nk)))
+             (let* ((tx i64 (cast i64 (tid-x)))
+                    (ty i64 (cast i64 (tid-y)))
+                    (tx32 i32 (tid-x))
+                    (ty32 i32 (tid-y))
+                    (k0 i64 (* (cast i64 (bid-x)) 16))
+                    (b0 i64 (* (cast i64 (bid-y)) 16))
+                    (b i64 (+ b0 ty))
+                    (k i64 (+ k0 tx))
+                    (acc f32 0.0)
+                    (c0 i64 0))
+               (while (< c0 nc)
+                 (let ((cc i64 (+ c0 tx))
+                       (kw i64 (+ k0 ty)))
+                   (shared-put! sa (+ (* ty32 16) tx32)
+                                (if (and (< b nb) (< cc nc))
+                                  ,(load-f32 dt 'dout '(+ (* b nc) cc))
+                                  0.0))
+                   (shared-put! sb (+ (* ty32 17) tx32)
+                                (if (and (< kw nk) (< cc nc))
+                                  ,(load-f32 dt 'w '(+ (* kw nc) cc))
+                                  0.0)))
+                 (sync-threads)
+                 (let ((ti i32 0))
+                   (while (< ti 16)
+                     (set! acc (fma (shared-at sa (+ (* ty32 16) ti))
+                                    (shared-at sb (+ (* tx32 17) ti))
+                                    acc))
+                     (set! ti (+ ti 1))))
+                 (sync-threads)
+                 (set! c0 (+ c0 16)))
+               (if (and (< b nb) (< k nk))
+                 (put! du (+ (* b nk) k) acc))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Phase 2: Fused dW [K, C] = U^T @ dOut + dBias [C] = sum_b dOut[b, c]
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesizes the fused 32x8x1 in-CTA split-B streaming dW + dBias kernel AST (deterministic, 0 atomics).
+  ;; tx (0..31) gives 100% coalesced 128-byte warp loads along C; each thread accumulates 2 K-rows in registers;
+  ;; ty (0..7) splits B into 8 deterministic chunks (2x unrolled) folded once in smem at the end.
+  ;; Guards slice lengths and dims (division-free: i32*i32 < 2^62) so unchecked launches never access OOB.
+  (def dc-bwd-dw-dbias-ast ((dt sym)) -> any
+    (let ((sty (if (dc-half-dt-p dt) 'u32 'f32))
+          (kname (sym (cat "dc_bwd_dw_dbias_" (str dt)))))
+      `(def-kernel ,kname
+         ((u (slice ,sty global)) (dout (slice ,sty global))
+          (dw (slice f32 global mut)) (dbias (slice f32 global mut))
+          (bsz i32) (kdim i32) (cdim i32))
+         (:block (32 8 1) :smem ((spart f32 512) (spdb f32 256)))
+         (let* ((tx i64 (cast i64 (tid-x)))
+                (tz i64 (cast i64 (tid-y)))
+                (tx32 i32 (tid-x))
+                (tz32 i32 (tid-y))
+                (c i64 (+ (* (cast i64 (bid-x)) 32) tx))
+                (k0 i64 (* (cast i64 (bid-y)) 2))
+                (kstride i64 (* (cast i64 (gdim-y)) 2))
+                (nb i64 (cast i64 bsz))
+                (nk i64 (cast i64 kdim))
+                (nc i64 (cast i64 cdim))
+                (chunk i64 (shr (+ nb 7) 3))
+                (bstart i64 (* tz chunk))
+                (bend i64 (min (+ bstart chunk) nb))
+                (_gbad i32 0))
+           (set! _gbad (bit-or _gbad (if (>= bsz 0) 0 1)))
+           (set! _gbad (bit-or _gbad (if (>= kdim 0) 0 1)))
+           (set! _gbad (bit-or _gbad (if (> cdim 0) 0 1)))
+           (set! _gbad (bit-or _gbad (if (>= (len dbias) nc) 0 1)))
+           (set! _gbad (bit-or _gbad (if (>= (len dw) (* nk nc)) 0 1)))
+           (set! _gbad (bit-or _gbad (if (>= (len dout) (* nb nc)) 0 1)))
+           (set! _gbad (bit-or _gbad (if (>= (len u) (* nb nk)) 0 1)))
+           (if (= _gbad 0)
+             (while (or (< k0 nk) (= k0 0))
+                 (let ((a0 f32 0.0) (a1 f32 0.0) (adb f32 0.0))
+                   (if (< c nc)
+                     (if (<= (+ k0 2) nk)
+                       (let ((b i64 bstart))
+                         (while (< (+ b 1) bend)
+                           (let ((dv0 f32 ,(load-f32 dt 'dout '(+ (* b nc) c)))
+                                 (dv1 f32 ,(load-f32 dt 'dout '(+ (* (+ b 1) nc) c)))
+                                 (ub0 i64 (+ (* b nk) k0))
+                                 (ub1 i64 (+ (* (+ b 1) nk) k0)))
+                             (set! a0 (fma ,(load-f32 dt 'u 'ub0) dv0 (fma ,(load-f32 dt 'u 'ub1) dv1 a0)))
+                             (set! a1 (fma ,(load-f32 dt 'u '(+ ub0 1)) dv0 (fma ,(load-f32 dt 'u '(+ ub1 1)) dv1 a1)))
+                             (if (= k0 0) (set! adb (+ adb (+ dv0 dv1)))))
+                           (set! b (+ b 2)))
+                         (if (< b bend)
+                           (let ((dv f32 ,(load-f32 dt 'dout '(+ (* b nc) c)))
+                                 (ub i64 (+ (* b nk) k0)))
+                             (set! a0 (fma ,(load-f32 dt 'u 'ub) dv a0))
+                             (set! a1 (fma ,(load-f32 dt 'u '(+ ub 1)) dv a1))
+                             (if (= k0 0) (set! adb (+ adb dv))))))
+                       (let ((b i64 bstart))
+                         (while (< b bend)
+                           (let ((dv f32 ,(load-f32 dt 'dout '(+ (* b nc) c)))
+                                 (ub i64 (+ (* b nk) k0)))
+                             (if (< k0 nk) (set! a0 (fma ,(load-f32 dt 'u 'ub) dv a0)))
+                             (if (= k0 0) (set! adb (+ adb dv))))
+                           (set! b (+ b 1))))))
+                   (shared-put! spart (+ (* tz32 64) tx32) a0)
+                   (shared-put! spart (+ (+ (* tz32 64) 32) tx32) a1)
+                   (if (= k0 0) (shared-put! spdb (+ (* tz32 32) tx32) adb))
+                   (sync-threads)
+                   (if (and (= tz32 0) (< c nc))
+                     (progn
+                       (if (< k0 nk)
+                         (put! dw (+ (* k0 nc) c)
+                               (+ (+ (+ (shared-at spart tx32) (shared-at spart (+ tx32 64)))
+                                     (+ (shared-at spart (+ tx32 128)) (shared-at spart (+ tx32 192))))
+                                  (+ (+ (shared-at spart (+ tx32 256)) (shared-at spart (+ tx32 320)))
+                                     (+ (shared-at spart (+ tx32 384)) (shared-at spart (+ tx32 448)))))))
+                       (if (< (+ k0 1) nk)
+                         (put! dw (+ (* (+ k0 1) nc) c)
+                               (+ (+ (+ (shared-at spart (+ tx32 32)) (shared-at spart (+ tx32 96)))
+                                     (+ (shared-at spart (+ tx32 160)) (shared-at spart (+ tx32 224))))
+                                  (+ (+ (shared-at spart (+ tx32 288)) (shared-at spart (+ tx32 352)))
+                                     (+ (shared-at spart (+ tx32 416)) (shared-at spart (+ tx32 480)))))))
+                       (if (= k0 0)
+                         (put! dbias c
+                               (+ (+ (+ (shared-at spdb tx32) (shared-at spdb (+ tx32 32)))
+                                     (+ (shared-at spdb (+ tx32 64)) (shared-at spdb (+ tx32 96))))
+                                  (+ (+ (shared-at spdb (+ tx32 128)) (shared-at spdb (+ tx32 160)))
+                                     (+ (shared-at spdb (+ tx32 192)) (shared-at spdb (+ tx32 224))))))))))
+                 (sync-threads)
+                 (set! k0 (+ k0 kstride))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Phase 3: dX [B, F, D] = sum_{j!=i} dU[b, pair(i,j)] * X[b, j, d]
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits a 4-way FMA-unrolled inner loop accumulating sdu[roff+j] * sx[j*128+tid32] into acc for j < lim.
+  (def- dc-dx-f32-unroll4 ((lim sym)) -> (list any)
+    (list `(while (<= (+ j 4) ,lim)
+             (let ((a0 f32 (shared-at sdu (+ roff j)))
+                   (a1 f32 (shared-at sdu (+ roff (+ j 1))))
+                   (a2 f32 (shared-at sdu (+ roff (+ j 2))))
+                   (a3 f32 (shared-at sdu (+ roff (+ j 3)))))
+               (set! acc (fma a0 (shared-at sx (+ (* j 128) tid32))
+                              (fma a1 (shared-at sx (+ (* (+ j 1) 128) tid32))
+                                   (fma a2 (shared-at sx (+ (* (+ j 2) 128) tid32))
+                                        (fma a3 (shared-at sx (+ (* (+ j 3) 128) tid32)) acc))))))
+             (set! j (+ j 4)))
+          `(while (< j ,lim)
+             (set! acc (fma (shared-at sdu (+ roff j))
+                            (shared-at sx (+ (* j 128) tid32)) acc))
+             (set! j (+ j 1)))))
+
+  ;; FP32 body for dX: caches dU[b] and X[b, :, d_tile] in smem (F<=16, K<=512) for 0 global reads in i/j loop.
+  ;; Splits j < i and j > i to skip the diagonal (NaN-safe) while preserving 4-way FMA unrolling.
+  (def- dc-dx-body-f32 () -> any
+    `(let* ((b i64 (cast i64 (bid-x)))
+            (tid i64 (cast i64 (tid-x)))
+            (tid32 i32 (tid-x))
+            (d i64 (+ (* (cast i64 (bid-y)) 128) tid))
+            (nf i64 (cast i64 nfields))
+            (nd i64 (cast i64 edim))
+            (nk i64 (cast i64 kdim))
+            (xbase i64 (* b (* nf nd)))
+            (dubase i64 (* b nk)))
+       (if (and (<= nf 16) (<= nk 512))
+         (progn
+           (let ((k i64 tid) (nf2 i64 (* nf nf)))
+             (while (< k nf2)
+               (let ((ri i64 (/ k nf)) (rj i64 (% k nf)))
+                 (shared-put! sdu (cast i32 k)
+                              (if (= ri rj) 0.0 (at du (+ dubase ,(pair-idx-expr 'ri 'rj 'nf))))))
+               (set! k (+ k 128))))
+           (if (< d nd)
+             (let ((jf i64 0))
+               (while (< jf nf)
+                 (shared-put! sx (+ (* (cast i32 jf) 128) tid32) (at x (+ (+ xbase (* jf nd)) d)))
+                 (set! jf (+ jf 1)))))
+           (sync-threads)
+           (if (< d nd)
+             (let ((i i64 0) (nf32 i32 (cast i32 nf)))
+               (while (< i nf)
+                 (let ((acc f32 0.0) (j i32 0) (i32v i32 (cast i32 i)) (roff i32 (* (cast i32 i) nf32)))
+                   ,@(dc-dx-f32-unroll4 'i32v)
+                   (set! j (+ i32v 1))
+                   ,@(dc-dx-f32-unroll4 'nf32)
+                   (put! dx (+ (+ xbase (* i nd)) d) acc))
+                 (set! i (+ i 1))))))
+         (if (< d nd)
+           (let ((i i64 0))
+             (while (< i nf)
+               (let ((acc f32 0.0) (j i64 0))
+                 (while (< j nf)
+                   (if (!= j i)
+                     (let ((pidx i64 ,(pair-idx-expr 'i 'j 'nf)))
+                       (set! acc (fma (at du (+ dubase pidx)) (at x (+ (+ xbase (* j nd)) d)) acc))))
+                   (set! j (+ j 1)))
+                 (put! dx (+ (+ xbase (* i nd)) d) acc))
+               (set! i (+ i 1))))))))
+
+  ;; Even-D paired-u32 body for 16-bit dX: caches dU[b] and packed u32 X[b, :, w_tile] in smem (F<=16, K<=512).
+  (def- dc-dx-even-half ((dt sym)) -> any
+    `(let* ((b i64 (cast i64 (bid-x)))
+            (tid i64 (cast i64 (tid-x)))
+            (tid32 i32 (tid-x))
+            (w i64 (+ (* (cast i64 (bid-y)) 128) tid))
+            (hw i64 (shr nd 1))
+            (wbase i64 (* b (* nf hw)))
+            (dubase i64 (* b nk)))
+       (if (and (<= nf 16) (<= nk 512))
+         (progn
+           (let ((k i64 tid) (nf2 i64 (* nf nf)))
+             (while (< k nf2)
+               (let ((ri i64 (/ k nf)) (rj i64 (% k nf)))
+                 (shared-put! sdu (cast i32 k)
+                              (if (= ri rj) 0.0 (at du (+ dubase ,(pair-idx-expr 'ri 'rj 'nf))))))
+               (set! k (+ k 128))))
+           (if (< w hw)
+             (let ((jf i64 0))
+               (while (< jf nf)
+                 (shared-put! sxu (+ (* (cast i32 jf) 128) tid32) (at x (+ (+ wbase (* jf hw)) w)))
+                 (set! jf (+ jf 1)))))
+           (sync-threads)
+           (if (< w hw)
+             (let ((i i64 0) (nf32 i32 (cast i32 nf)))
+               (while (< i nf)
+                 (let ((acc0 f32 0.0) (acc1 f32 0.0) (j i32 0) (i32v i32 (cast i32 i)) (roff i32 (* (cast i32 i) nf32)))
+                   (while (< j nf32)
+                     (if (!= j i32v)
+                       (let ((duv f32 (shared-at sdu (+ roff j)))
+                             (xw u32 (shared-at sxu (+ (* j 128) tid32))))
+                         (set! acc0 (fma duv ,(half-widen dt 'xw nil) acc0))
+                         (set! acc1 (fma duv ,(half-widen dt 'xw t) acc1))))
+                     (set! j (+ j 1)))
+                   (put! dx (+ (+ wbase (* i hw)) w) ,(half-pack-u32 dt 'acc0 'acc1)))
+                 (set! i (+ i 1))))))
+         (if (< w hw)
+           (let ((i i64 0))
+             (while (< i nf)
+               (let ((acc0 f32 0.0) (acc1 f32 0.0) (j i64 0))
+                 (while (< j nf)
+                   (if (!= j i)
+                     (let* ((pidx i64 ,(pair-idx-expr 'i 'j 'nf))
+                            (duv f32 (at du (+ dubase pidx)))
+                            (xw u32 (at x (+ (+ wbase (* j hw)) w))))
+                       (set! acc0 (fma duv ,(half-widen dt 'xw nil) acc0))
+                       (set! acc1 (fma duv ,(half-widen dt 'xw t) acc1))))
+                   (set! j (+ j 1)))
+                 (put! dx (+ (+ wbase (* i hw)) w) ,(half-pack-u32 dt 'acc0 'acc1)))
+               (set! i (+ i 1))))))))
+
+  ;; Computes one scalar dX[b, i, col] into out-var for odd-D 16-bit row-pair path.
+  (def- dc-dx-odd-elem ((dt sym) (b-sym sym) (i-sym sym) (col-expr any) (out-var sym)) -> any
+    `(let ((dc i64 ,col-expr) (acc f32 0.0) (j i64 0)
+           (xb i64 (* ,b-sym (* nf nd)))
+           (dub i64 (* ,b-sym nk)))
+       (while (< j nf)
+         (if (!= j ,i-sym)
+           (let ((pidx i64 ,(pair-idx-expr i-sym 'j 'nf)))
+             (set! acc (fma (at du (+ dub pidx)) ,(load-f32 dt 'x '(+ (+ xb (* j nd)) dc)) acc))))
+         (set! j (+ j 1)))
+       (set! ,out-var acc)))
+
+  ;; Odd-D race-free row-pair body for 16-bit dX: CTA pidx owns rows (2*pidx, 2*pidx+1) of [B*F, D].
+  ;; Lone-row0 tail masked RMW relies on 4-byte-aligned device allocation padding (all alien-ml-rt buffers are 256B padded).
+  (def- dc-dx-odd-half ((dt sym)) -> any
+    `(let* ((tid i64 (cast i64 (tid-x)))
+            (hw i64 (shr nd 1))
+            (nrows i64 (* nb nf))
+            (pidx i64 (cast i64 (bid-x)))
+            (row0 i64 (shl pidx 1))
+            (wbase i64 (* pidx nd)))
+       (if (< row0 nrows)
+         (let ((b0 i64 (/ row0 nf)) (i0 i64 (% row0 nf)) (w i64 tid))
+           (while (< w hw)
+             (let ((v0 f32 0.0) (v1 f32 0.0) (c0 i64 (shl w 1)))
+               ,(dc-dx-odd-elem dt 'b0 'i0 'c0 'v0)
+               ,(dc-dx-odd-elem dt 'b0 'i0 '(+ c0 1) 'v1)
+               (put! dx (+ wbase w) ,(half-pack-u32 dt 'v0 'v1)))
+             (set! w (+ w 128)))
+           (if (= tid 0)
+             (let ((vlast f32 0.0))
+               ,(dc-dx-odd-elem dt 'b0 'i0 '(- nd 1) 'vlast)
+               (shared-put! stail 0 ,(half-narrow dt 'vlast))))))
+       (sync-threads)
+       (let ((row1 i64 (+ row0 1)))
+         (if (< row1 nrows)
+           (let ((b1 i64 (/ row1 nf)) (i1 i64 (% row1 nf)) (w i64 tid))
+             (if (= tid 0)
+               (let ((vfirst f32 0.0))
+                 ,(dc-dx-odd-elem dt 'b1 'i1 0 'vfirst)
+                 (put! dx (+ wbase hw)
+                       (bit-or (shared-at stail 0) (shl ,(half-narrow dt 'vfirst) (cast u32 16))))))
+             (while (< w hw)
+               (let ((v0 f32 0.0) (v1 f32 0.0) (c0 i64 (+ (shl w 1) 1)))
+                 ,(dc-dx-odd-elem dt 'b1 'i1 'c0 'v0)
+                 ,(dc-dx-odd-elem dt 'b1 'i1 '(+ c0 1) 'v1)
+                 (put! dx (+ (+ wbase hw) (+ w 1)) ,(half-pack-u32 dt 'v0 'v1)))
+               (set! w (+ w 128))))
+           (if (and (< row0 nrows) (= tid 0))
+             (let* ((tidx i64 (+ wbase hw))
+                    (prev u32 (at dx tidx))
+                    (hi-mask u32 (shl (cast u32 65535) (cast u32 16))))
+               (put! dx tidx (bit-or (bit-and prev hi-mask) (bit-and (shared-at stail 0) (cast u32 65535))))))))))
+
+  ;; Synthesizes the streaming dX backward kernel AST for dt in {f32, bf16, f16}.
+  ;; Guards slice lengths, positive dims, and kdim >= F*(F-1)/2 (division-free, overflow-proof) for unchecked launches.
+  (def dc-bwd-dx-ast ((dt sym)) -> any
+    (let ((sty (if (dc-half-dt-p dt) 'u32 'f32))
+          (kname (sym (cat "dc_bwd_dx_" (str dt)))))
+      `(def-kernel ,kname
+         ((du (slice f32 global)) (x (slice ,sty global)) (dx (slice ,sty global mut))
+          (bsz i32) (nfields i32) (edim i32) (kdim i32))
+         (:block (128 1 1)
+          :smem ,(if (dc-half-dt-p dt)
+                   '((sdu f32 512) (sxu u32 2048) (stail u32 1))
+                   '((sdu f32 512) (sx f32 2048))))
+         (let* ((nb i64 (cast i64 bsz))
+                (nf i64 (cast i64 nfields))
+                (nd i64 (cast i64 edim))
+                (nk i64 (cast i64 kdim))
+                (fnd i64 (* nf nd))
+                (tot i64 (* nb fnd)))
+           (if (and (> nb 0) (> nf 0) (> nd 0) (<= fnd 2147483647)
+                    (>= nk (shr (* nf (- nf 1)) 1))
+                    (>= (len du) (* nb nk))
+                    (>= (len x) tot)
+                    (>= (len dx) tot))
+             ,(if (eq dt 'f32)
+                `(if (< (cast i64 (bid-x)) nb)
+                   ,(dc-dx-body-f32))
+                `(if (= (bit-and nd 1) 0)
+                   (if (< (cast i64 (bid-x)) nb)
+                     ,(dc-dx-even-half dt))
+                   ,(dc-dx-odd-half dt))))))))
+
+  ;; Parses and verifies a DotCompress backward kernel AST, returning (ok . GirKernel) (unchecked) or (err . message).
+  (def dc-kernel-verified ((ast any)) -> (pair sym any)
+    (let ((p (fe/parse-kernel ast)))
+      (if (eq (car p) 'err)
+        p
+        (let ((v (gv/verify-kernel (cdr p))))
+          (if (eq (car v) 'err) v (cons 'ok (ir/gir-with-checked (cdr v) nil))))))))

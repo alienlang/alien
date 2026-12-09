@@ -14,14 +14,18 @@ set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 
 set(AM_SOURCES
     "${AM_ROOT}/android/am_jni_bridge.c"
+    "${AM_ROOT}/core/am_ambp_stream.c"
+    "${AM_ROOT}/core/am_layout_v2.c"
+    "${AM_ROOT}/core/am_anim.c"
     "${AM_ROOT}/core/am_codec.c"
     "${AM_ROOT}/core/am_layout.c"
+    "${AM_ROOT}/core/am_primitives.c"
     "${AM_ROOT}/core/am_reconcile.c"
     "${AM_ROOT}/core/am_runtime.c"
     "${AM_ROOT}/core/am_vm.c"
 )
 
-if(NOT ALIEN_TOUCH_RELEASE)
+if(NOT ALIEN_TOUCH_RELEASE AND NOT ALIEN_TOUCH_AOT_ONLY)
     list(APPEND AM_SOURCES "${AM_ROOT}/core/am_reload.c")
 endif()
 

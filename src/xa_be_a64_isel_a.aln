@@ -368,7 +368,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (xa-be-a64-entry-param-split (cdr params) gidx (fx+ fidx 1) eidx loc-map vmap live-m target
               (if (null loc) reg-pairs (cons (cons loc (nth fidx tfp)) reg-pairs))
               extras))
@@ -444,18 +444,20 @@
 
 ;; Resolve and emit cycle-free entry parameter and `x9` closure-self copies plus overflow parameter loads.
 (def xa-be-a64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
-  (let* ((params (xa-air-fn-params air-fn))
-         (live-m (xa-be-a64-fr-live-m fr))
-         (sp (xa-be-a64-entry-param-split params 0 0 0 loc-map vmap live-m target nil nil))
-         (clo-pairs (xa-be-a64-clo-self-pairs clo-self-vids loc-map live-m nil))
-         (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
-         (extras (nth 1 sp))
-         (has-extra-p (nth 2 sp))
-         (movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
-    (if (and (pairp movs) (eq (car movs) 'err))
-      (error (cat "A64 entry parcopy error: " (nth 1 movs)))
-      (let ((st1 (xa-be-a64-emit-parcopy-movs movs fr st)))
-        (xa-be-a64-load-extra-params has-extra-p extras fr st1)))))
+  (if (xa-air-int-fn-v2-p air-fn)
+    (xa-be-a64-emit-entry-params-v2 air-fn ra-res loc-map vmap fr target clo-self-vids st)
+    (let* ((params (xa-air-fn-params air-fn))
+           (live-m (xa-be-a64-fr-live-m fr))
+           (sp (xa-be-a64-entry-param-split params 0 0 0 loc-map vmap live-m target nil nil))
+           (clo-pairs (xa-be-a64-clo-self-pairs clo-self-vids loc-map live-m nil))
+           (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
+           (extras (nth 1 sp))
+           (has-extra-p (nth 2 sp))
+           (movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
+      (if (and (pairp movs) (eq (car movs) 'err))
+        (error (cat "A64 entry parcopy error: " (nth 1 movs)))
+        (let ((st1 (xa-be-a64-emit-parcopy-movs movs fr st)))
+          (xa-be-a64-load-extra-params has-extra-p extras fr st1))))))
 
 ;; Width wrapping on GPR
 ;; Narrow and sign- or zero-extend a GPR via `sbfm`/`ubfm`/`and-bm` for i8, i16, i32, and b1 widths.
@@ -810,11 +812,16 @@
                    (xa-be-a64-wrap-reg-width r-d dty t))))
         (xa-be-a64-store-gpr dst-xloc r-d s2)))))
 
-;; Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-(def xa-be-a64-emit-divrem (opstr d0-ty dst-xloc op-a op-b loc-map vmap fr data-map st)
+;; Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+;; Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+;; in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+(def xa-be-a64-emit-divrem (opstr d0-ty dst-xloc op-a op-b attrs loc-map vmap fr data-map st)
   (let* ((signed-p (or (equal opstr "l.sdiv") (equal opstr "l.srem")))
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
+         (nz-p (xa-be-a64-attr-flag-p attrs "nz"))
+         (u32-p (and (not signed-p) (not rem-p) (equal (str d0-ty) "i64") (xa-be-a64-attr-flag-p attrs "u32")))
          (wty (str d0-ty))
+         (sub64-p (or (equal wty "i8") (equal wty "i16") (equal wty "i32")))
          (dg (xa-be-a64-op-gpr-id dst-xloc))
          (ag (if (eq (xa-air-v-op-tag op-a) 'var)
                (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr))
@@ -822,7 +829,8 @@
          (bg (if (eq (xa-air-v-op-tag op-b) 'var)
                (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr))
                -1))
-         (need-t0 (or rem-p (fx< ag 0) (fx< bg 0)))
+         (a-const-p (eq (xa-air-v-op-tag op-a) 'imm-i))
+         (b-const-p (eq (xa-air-v-op-tag op-b) 'imm-i))
          (forb
            (let* ((f0 (if (fx>= dg 0) (list dg) nil))
                   (f1 (if (fx>= ag 0) (cons ag f0) f0)))
@@ -831,30 +839,36 @@
          (t1 (xa-be-a64-pick-gpr-temp (cons t0 forb)))
          (tmp0 (xa-be-a64-fr-tmp0 fr))
          (tmp1 (xa-be-a64-fr-tmp1 fr))
-         (ra (if (and (fx>= ag 0) (not (or (equal wty "i8") (equal wty "i16") (equal wty "i32")))) ag t0))
-         (rb (if (and (fx>= bg 0) (not (or (equal wty "i8") (equal wty "i16") (equal wty "i32")))) bg t1))
-         (save-t0 (not (fx= ra ag)))
-         (save-t1 (not (fx= rb bg)))
+         (use-s16-a (and (not rem-p) (not sub64-p) (fx< ag 0) a-const-p))
+         (use-s17-b (and (not rem-p) (not sub64-p) (fx< bg 0) b-const-p))
+         (ra (cond ((and (fx>= ag 0) (not sub64-p)) ag) (use-s16-a 16) (t t0)))
+         (rb (cond ((and (fx>= bg 0) (not sub64-p)) bg) (use-s17-b 17) (t t1)))
+         (save-t0 (and (not (fx= ra ag)) (not use-s16-a)))
+         (save-t1 (and (not (fx= rb bg)) (not use-s17-b)))
+         (load-a (not (fx= ra ag)))
+         (load-b (not (fx= rb bg)))
          (r-d (if (fx>= dg 0) dg 16))
          (s0 (if save-t0 (xa-be-a64-emit-store-off 'x ra 29 tmp0 17 st) st))
          (s1 (if save-t1 (xa-be-a64-emit-store-off 'x rb 29 tmp1 17 s0) s0))
-         (s2 (if save-t0
+         (s2 (if load-a
                (->> s1
                  (xa-be-a64-load-op-gpr op-a ra loc-map vmap fr nil data-map)
                  (xa-be-a64-wrap-reg-width ra wty signed-p))
                s1))
-         (s3 (if save-t1
+         (s3 (if load-b
                (->> s2
                  (xa-be-a64-load-op-gpr op-b rb loc-map vmap fr nil data-map)
                  (xa-be-a64-wrap-reg-width rb wty signed-p))
                s2))
-         (div-op (if signed-p 'sdiv 'udiv))
-         (lz-r (xa-be-a64-new-lbl ".La_divz_" s3))
-         (ldivz (car lz-r))
-         (s4 (->> (cdr lz-r)
-               (xa-be-a64-emit (list 'cbz rb ldivz))
-               (xa-be-a64-emit-cold (list 'lbl ldivz))
-               (xa-be-a64-emit-trap-call-cold "rt_div_zero" fr)))
+         (div-op (cond (signed-p 'sdiv) (u32-p 'udiv32) (t 'udiv)))
+         (s4 (if nz-p
+               s3
+               (let* ((lz-r (xa-be-a64-new-lbl ".La_divz_" s3))
+                      (ldivz (car lz-r)))
+                 (->> (cdr lz-r)
+                   (xa-be-a64-emit (list 'cbz rb ldivz))
+                   (xa-be-a64-emit-cold (list 'lbl ldivz))
+                   (xa-be-a64-emit-trap-call-cold "rt_div_zero" fr)))))
          (s5 (if rem-p
                (->> s4
                  (xa-be-a64-emit (list div-op 16 ra rb))
@@ -1893,7 +1907,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (let ((dst-reg (nth fidx tfp)))
               (if (eq tag 'var)
                 (let* ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op))))
@@ -2227,3 +2241,524 @@
       (xa-be-a64-emit (list 'fcmp-d ra rb))
       (xa-be-a64-emit (list 'fcsel-d r-d ra rb (if (equal opstr "l.fmin") "mi" "gt")))
       (xa-be-a64-store-fpr dst-xloc r-d fr))))
+
+;;; ============================================================================
+;;; Call argument and result protocol (moved from src/xa_be_a64_isel_b.aln; W13-B owns it)
+;;; ============================================================================
+
+;; Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
+(def xa-be-a64-emit-recv-results-ex (dsts loc-map vmap fr use-cnt-m st)
+  (if (null dsts)
+    st
+    (let* ((sp (xa-be-a64-split-recv-dsts-ex dsts loc-map vmap fr use-cnt-m 0 nil nil nil nil))
+           (gpr-ra (nth 0 sp))
+           (gpr-xl (nth 1 sp))
+           (gpr-live (nth 2 sp))
+           (fp-pairs (nth 3 sp))
+           (fp-movs (xa-be-a64-resolve-parcopy-fast fp-pairs))
+           (st1 (if (and (pairp fp-movs) (eq (car fp-movs) 'err))
+                  (error (cat "A64 recv FP parcopy error: " (nth 1 fp-movs)))
+                  (xa-be-a64-emit-parcopy-movs fp-movs fr st)))
+           (ng (xa-list-len gpr-xl)))
+      (cond
+        ((fx= ng 0) st1)
+        ((fx= ng 1) (if (car gpr-live) (xa-be-a64-store-gpr (car gpr-xl) 0 st1) st1))
+        (t (xa-be-a64-emit-mv-gpr-recv-core gpr-ra gpr-xl gpr-live fr nil st1))))))
+
+;; Lower single- or multi-value call return reception across both FPR and GPR/TC return lanes.
+(def xa-be-a64-emit-recv-results (dsts loc-map vmap fr st)
+  (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr nil st))
+
+;; Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`.
+(def xa-be-a64-emit-argv-ptr (reg argc fr st)
+  (if (fx= argc 0)
+    (xa-be-a64-emit (list 'movz reg 0 0) st)
+    (xa-be-a64-emit-add-off reg 29 (xa-be-a64-stage-argv-off fr argc) 17 st)))
+
+;; Check whether all closure-call arguments are GPR/val (eligible for the inline direct `blr` fast path).
+(def xa-be-a64-args-all-gpr-p (args valtbl)
+  (if (null args)
+    t
+    (let* ((oty (xa-air-v-op-type (car args) valtbl))
+           (rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (if (null oty) "val" oty)))))
+      (if (or (eq rk 'fp) (eq rk 'simd))
+        nil
+        (xa-be-a64-args-all-gpr-p (cdr args) valtbl)))))
+
+;; Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
+;; falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
+(def xa-be-a64-emit-call-clo-ex (dsts args loc-map vmap fr valtbl data-map use-cnt-m st)
+  (let* ((op-clo (car args))
+         (cargs (cdr args))
+         (argc (xa-list-len cargs)))
+    (if (and (fx<= argc 8) (fx<= (xa-list-len dsts) 1) (xa-be-a64-args-all-gpr-p cargs valtbl))
+      (let* ((lslow-r (xa-be-a64-new-lbl ".Lccslw_" st))
+             (lslow (car lslow-r))
+             (ldone-r (xa-be-a64-new-lbl ".Lccdn_" (cdr lslow-r)))
+             (ldone (car ldone-r))
+             (st0 (cdr ldone-r))
+             ;; Check tag == 4 and fixed arity == argc BEFORE clobbering any arg/live reg
+             (st1a (->> st0
+                     (xa-be-a64-load-op-gpr op-clo 16 loc-map vmap fr nil data-map)
+                     (xa-be-a64-emit (list 'and-bm 17 16 0 2))
+                     (xa-be-a64-emit (list 'cmp-i 17 4))
+                     (xa-be-a64-emit (list 'bcond "ne" lslow))
+                     (xa-be-a64-emit (list 'ldur-x 17 16 12))))
+             (st1 (if (fx= argc 0)
+                    (xa-be-a64-emit (list 'cbnz 17 lslow) st1a)
+                    (->> st1a
+                      (xa-be-a64-emit (list 'cmp-i 17 argc))
+                      (xa-be-a64-emit (list 'bcond "ne" lslow)))))
+             (clo-pair (if (eq (xa-air-v-op-tag op-clo) 'var)
+                         (list (cons "x9" (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op-clo)))))
+                         nil))
+             (st2 (xa-be-a64-emit-fixed-args-setup cargs clo-pair valtbl loc-map vmap fr data-map st1))
+             (st3 (if (eq (xa-air-v-op-tag op-clo) 'var)
+                    st2
+                    (xa-be-a64-load-op-gpr op-clo 9 loc-map vmap fr nil data-map st2)))
+             (st4 (->> st3
+                    (xa-be-a64-emit (list 'ldur-x 16 9 4))
+                    (xa-be-a64-emit (list 'blr 16))
+                    (xa-be-a64-emit (list 'lbl ldone))))
+             ;; Cold slow path: stage in GC slots, call rt_call_clo, scrub, jump back to ldone
+             (st5a (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map
+                     (list (cons (list 'lbl lslow) (nth 1 st4)) (nth 0 st4) (nth 2 st4))))
+             (st5b (->> st5a
+                     (xa-be-a64-load-op-gpr op-clo 0 loc-map vmap fr nil data-map)
+                     (xa-be-a64-emit-imm64 1 argc)
+                     (xa-be-a64-emit-argv-ptr 2 argc fr)
+                     (xa-be-a64-emit (list 'bl "rt_call_clo"))
+                     (xa-be-a64-scrub-stage-slots argc fr)
+                     (xa-be-a64-emit (list 'b ldone))))
+             (st5 (list (nth 1 st5b) (nth 0 st5b) (nth 2 st5b))))
+        (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st5))
+      (let* ((st0 (if (xa-be-a64-dsts-need-mv-p dsts use-cnt-m nil)
+                    (xa-be-a64-emit (list 'str-x 31 28 224) st)
+                    st))
+             (st1 (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0))
+             (st2 (xa-be-a64-load-op-gpr op-clo 0 loc-map vmap fr nil data-map st1)))
+        (->>
+          (->> st2
+            (xa-be-a64-emit-imm64 1 argc)
+            (xa-be-a64-emit-argv-ptr 2 argc fr)
+            (xa-be-a64-emit (list 'bl "rt_call_clo")))
+          (xa-be-a64-scrub-stage-slots argc fr)
+          (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m))))))
+
+;; Lower `call.clo` / `h.mv.call` using conservative full-MV reception when use counts are absent.
+(def xa-be-a64-emit-call-clo (dsts args loc-map vmap fr valtbl data-map st)
+  (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map nil st))
+
+;; Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup.
+(def xa-be-a64-emit-call-rt-ex (dsts args loc-map vmap fr valtbl data-map use-cnt-m st)
+  (let* ((rt-name (xa-air-v-callee-name args))
+         (cargs (cdr args))
+         (var-p (xa-be-a64-rt-variadic-p rt-name))
+         (st0 (if (xa-be-a64-dsts-need-mv-p dsts use-cnt-m nil)
+                (xa-be-a64-emit (list 'str-x 31 28 224) st)
+                st)))
+    (if var-p
+      (let* ((argc (xa-list-len cargs))
+             (st1 (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))
+        (->>
+          (->> st1
+            (xa-be-a64-emit-imm64 0 argc)
+            (xa-be-a64-emit-argv-ptr 1 argc fr)
+            (xa-be-a64-emit (list 'bl rt-name)))
+          (xa-be-a64-scrub-stage-slots argc fr)
+          (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m)))
+      (let ((st1 (->> st0
+                   (xa-be-a64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
+                   (xa-be-a64-emit (list 'bl rt-name)))))
+        (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st1)))))
+
+;; Lower `call.rt` using conservative full-MV reception when use counts are absent.
+(def xa-be-a64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
+  (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map nil st))
+
+;; Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
+;; `x0..x7` / `d0..d7` (+ Tier-1 `d16..d23` / Tier-2 `[sp + 8*j]` when `ins` carries `(attr abi ...)`).
+(def xa-be-a64-call-stage-args (ins args valtbl loc-map vmap fr data-map st)
+  (let ((lay (xa-air-int-call-layout ins (xa-air-ra-target-a64))))
+    (if (null lay)
+      (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st)
+      (xa-be-a64-emit-abi-args-setup lay (cdr args) nil valtbl loc-map vmap fr data-map nil st))))
+
+;; Receive the results `dsts` of a direct call instruction `ins` from their ABI registers (direct parcopy for `raw-mv`).
+(def xa-be-a64-call-recv (ins dsts loc-map vmap fr use-cnt-m st)
+  (if (xa-air-int-call-raw-mv-p ins)
+    (xa-be-a64-emit-recv-raw-mv dsts loc-map vmap fr use-cnt-m st)
+    (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st)))
+
+;;; ============================================================================
+;;; Wave 13 track B: AArch64 Tier-2 frame area, ABI lowering & `tier2-v1` evidence
+;;; ============================================================================
+
+;; Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n`.
+(def xa-be-a64-tier2-max-insts (insts i n tgt acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (m (if (or (equal op "call") (equal op "call.u"))
+                (xa-air-int-tier2-count (xa-air-int-call-layout ins tgt))
+                0)))
+      (xa-be-a64-tier2-max-insts insts (fx+ i 1) n tgt (if (fx> m acc) m acc)))))
+
+;; Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`.
+(def xa-be-a64-tier2-max-blks (blks b nb tgt acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((insts (xa-air-blk-insts (vec-ref blks b)))
+           (acc1 (xa-be-a64-tier2-max-insts insts 0 (vec-len insts) tgt acc)))
+      (xa-be-a64-tier2-max-blks blks (fx+ b 1) nb tgt acc1))))
+
+;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
+(def xa-be-a64-tier2-out-bytes (x)
+  (if (not (and (pairp x) (eq (car x) 'air-fn)))
+    0
+    (let ((blks (xa-air-fn-blocks x)))
+      (xa-air-int-tier2-bytes (xa-be-a64-tier2-max-blks blks 0 (vec-len blks) (xa-air-ra-target-a64) 0)))))
+
+;; True when AArch64 MIR list `xs` loads any incoming Tier-2 parameter from `[x29 + disp]` (`disp >= 16`).
+(def xa-be-a64-ir-has-tier2-in-p (xs)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((and (or (eq op 'ldr-d) (eq op 'ldr-x))
+              (pairp (cdr (cdr (cdr ins)))) (fx= (nth 2 ins) 29) (fx>= (nth 3 ins) 16))
+         t)
+        ((and (or (eq op 'ldp-d-off) (eq op 'ldp-off))
+              (pairp (cdr (cdr (cdr (cdr ins))))) (fx= (nth 3 ins) 29) (fx>= (nth 4 ins) 2))
+         t)
+        (t (xa-be-a64-ir-has-tier2-in-p (cdr xs)))))))
+
+;; True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters and so must stay framed.
+(def xa-be-a64-tier2-in-p (x)
+  (cond
+    ((and (pairp x) (eq (car x) 'air-fn))
+     (fx> (xa-air-int-tier2-count (xa-air-int-fn-layout x (xa-air-ra-target-a64))) 0))
+    ((pairp x) (xa-be-a64-ir-has-tier2-in-p x))
+    (t nil)))
+
+;; Split AArch64 entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`.
+(def xa-be-a64-entry-split-v2 (params pos lay loc-map vmap live-m target reg-pairs extras t2-loads has-ex)
+  (if (null params)
+    (list (reverse reg-pairs) (reverse extras) has-ex (reverse t2-loads))
+    (let* ((p (car params))
+           (pname (xa-air-v-param-name p))
+           (vid0 (xa-air-ra-vmap-get vmap pname))
+           (vid (if (null vid0) -1 vid0))
+           (live-p (and (fx>= vid 0) (has live-m vid)))
+           (loc (if live-p (xa-be-a64-ra-loc loc-map vid) nil))
+           (slot (xa-air-int-arg-slot lay pos))
+           (kind (car slot))
+           (targs (xa-air-ra-tgt-args target)))
+      (cond
+        ((eq kind 'gpr)
+         (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
+           (if (null loc) reg-pairs (cons (cons loc (nth (nth 1 slot) targs)) reg-pairs))
+           extras t2-loads has-ex))
+        ((eq kind 'fp)
+         (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
+           (if (null loc) reg-pairs (cons (cons loc (nth 1 slot)) reg-pairs))
+           extras t2-loads has-ex))
+        ((eq kind 'tier2)
+         (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
+           reg-pairs extras (if (null loc) t2-loads (cons (cons (nth 1 slot) loc) t2-loads)) has-ex))
+        ((eq kind 'extra)
+         (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
+           reg-pairs (if (null loc) extras (cons (list (nth 1 slot) (nth 2 slot) loc) extras)) t2-loads t))
+        (t
+         (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
+           reg-pairs extras t2-loads has-ex))))))
+
+;; Emit loads for incoming Tier-2 stack parameters from `[x29 + 16 + 8*j]` into their AArch64 RA locations.
+(def xa-be-a64-load-tier2-params (t2-loads fr st)
+  (if (null t2-loads)
+    st
+    (let* ((it (car t2-loads))
+           (j (car it))
+           (xloc (xa-be-a64-resolve-loc (cdr it) fr))
+           (disp (fx+ 16 (fx* 8 j)))
+           (st1 (cond
+                  ((eq (car xloc) 'fpr) (xa-be-a64-emit (list 'ldr-d (cdr xloc) 29 disp) st))
+                  ((eq (car xloc) 'gpr) (xa-be-a64-emit (list 'ldr-x (cdr xloc) 29 disp) st))
+                  (t (->> st (xa-be-a64-emit (list 'ldr-x 16 29 disp)) (xa-be-a64-store-gpr xloc 16))))))
+      (xa-be-a64-load-tier2-params (cdr t2-loads) fr st1))))
+
+;; Emit entry parameter copies for an AArch64 `raw-f64-v2` function (Tier-1 `d16..d23` + Tier-2 `[x29 + 16 + 8*j]`).
+(def xa-be-a64-emit-entry-params-v2 (air-fn ra-res loc-map vmap fr target clo-self-vids st)
+  (let* ((params (xa-air-fn-params air-fn))
+         (live-m (xa-be-a64-fr-live-m fr))
+         (lay (xa-air-int-fn-layout air-fn target))
+         (sp (xa-be-a64-entry-split-v2 params 0 lay loc-map vmap live-m target nil nil nil nil))
+         (clo-pairs (xa-be-a64-clo-self-pairs clo-self-vids loc-map live-m nil))
+         (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
+         (extras (nth 1 sp))
+         (has-extra-p (nth 2 sp))
+         (t2-loads (nth 3 sp))
+         (movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
+    (if (and (pairp movs) (eq (car movs) 'err))
+      (error (cat "A64 entry v2 parcopy error: " (nth 1 movs)))
+      (->> st
+        (xa-be-a64-emit-parcopy-movs movs fr)
+        (xa-be-a64-load-extra-params has-extra-p extras fr)
+        (xa-be-a64-load-tier2-params t2-loads fr)))))
+
+;; Split AArch64 call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras max-e t2-stores)`.
+(def xa-be-a64-split-call-args-lay (args pos lay vmap loc-map target reg-pairs imm-regs extras max-e t2-stores)
+  (if (null args)
+    (list (reverse reg-pairs) (reverse imm-regs) (reverse extras) max-e (reverse t2-stores))
+    (let* ((op (car args))
+           (tag (xa-air-v-op-tag op))
+           (slot (xa-air-int-arg-slot lay pos))
+           (kind (car slot))
+           (targs (xa-air-ra-tgt-args target)))
+      (cond
+        ((or (eq kind 'gpr) (eq kind 'fp))
+         (let ((dst-reg (if (eq kind 'gpr) (nth (nth 1 slot) targs) (nth 1 slot))))
+           (if (eq tag 'var)
+             (let ((loc (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
+               (xa-be-a64-split-call-args-lay (cdr args) (fx+ pos 1) lay vmap loc-map target
+                 (cons (cons dst-reg loc) reg-pairs) imm-regs extras max-e t2-stores))
+             (xa-be-a64-split-call-args-lay (cdr args) (fx+ pos 1) lay vmap loc-map target
+               reg-pairs (cons (cons dst-reg op) imm-regs) extras max-e t2-stores))))
+        ((eq kind 'tier2)
+         (xa-be-a64-split-call-args-lay (cdr args) (fx+ pos 1) lay vmap loc-map target
+           reg-pairs imm-regs extras max-e (cons (cons (nth 1 slot) op) t2-stores)))
+        ((eq kind 'extra)
+         (let* ((ei (nth 1 slot))
+                (rk (nth 2 slot))
+                (ne (fx+ ei (if (eq rk 'simd) 2 1))))
+           (xa-be-a64-split-call-args-lay (cdr args) (fx+ pos 1) lay vmap loc-map target
+             reg-pairs imm-regs (cons (list ei rk op) extras) (if (fx> ne max-e) ne max-e) t2-stores)))
+        (t
+         (xa-be-a64-split-call-args-lay (cdr args) (fx+ pos 1) lay vmap loc-map target
+           reg-pairs imm-regs extras max-e t2-stores))))))
+
+;; Store AArch64 Tier-2 call arguments into `[sp + 8*j]` using only `x16` (before Tier-1/ABI register parcopy).
+(def xa-be-a64-store-tier2-args (t2-stores loc-map vmap fr data-map st)
+  (if (null t2-stores)
+    st
+    (let* ((it (car t2-stores))
+           (j (car it))
+           (op (cdr it))
+           (disp (fx* 8 j))
+           (var-p (eq (xa-air-v-op-tag op) 'var))
+           (xloc (if var-p (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) nil))
+           (st1 (cond
+                  ((and var-p (eq (car xloc) 'fpr))
+                   (xa-be-a64-emit (list 'str-d (cdr xloc) 31 disp) st))
+                  ((and var-p (eq (car xloc) 'mem))
+                   (->> st (xa-be-a64-emit-load-off 'x 16 29 (cdr xloc) 17) (xa-be-a64-emit (list 'str-x 16 31 disp))))
+                  ((and var-p (eq (car xloc) 'gpr))
+                   (xa-be-a64-emit (list 'str-x (cdr xloc) 31 disp) st))
+                  (t
+                   (->> st
+                     (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
+                     (xa-be-a64-emit (list 'str-x 16 31 disp)))))))
+      (xa-be-a64-store-tier2-args (cdr t2-stores) loc-map vmap fr data-map st1))))
+
+;; Set up AArch64 arguments under layout `lay`: extras -> Tier-2 `[sp + 8*j]` -> register parcopy -> immediates.
+(def xa-be-a64-emit-abi-args-setup (lay args extra-pairs valtbl loc-map vmap fr data-map is-tail-p st)
+  (let* ((_chk (if (and is-tail-p (fx> (xa-air-int-tier2-count lay) 0))
+                 (error "A64 Tier-2 tailcall is forbidden (must demote)")
+                 nil))
+         (target (xa-air-ra-target-a64))
+         (sp (xa-be-a64-split-call-args-lay args 0 lay vmap loc-map target nil nil nil 0 nil))
+         (reg-pairs (xa-append-fast (nth 0 sp) extra-pairs))
+         (imm-regs (nth 1 sp))
+         (extras (nth 2 sp))
+         (n-qwords (nth 3 sp))
+         (t2-stores (nth 4 sp))
+         (st1 (->> st
+                (xa-be-a64-store-extra-call-args extras n-qwords loc-map vmap fr data-map)
+                (xa-be-a64-store-tier2-args t2-stores loc-map vmap fr data-map)))
+         (movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
+    (if (and (pairp movs) (eq (car movs) 'err))
+      (error (cat "A64 ABI call parcopy error: " (nth 1 movs)))
+      (->> st1
+        (xa-be-a64-emit-parcopy-movs movs fr)
+        (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))
+
+;; Build parcopy pairs for direct `raw-mv` GPR results (`x0..x7`, no marker check, no nil clamp, no mv-roots).
+(def xa-be-a64-raw-mv-gpr-pairs (ra-locs lives idx acc)
+  (cond
+    ((or (null ra-locs) (null lives)) (reverse acc))
+    ((fx>= idx 8) (error (cat "A64 raw-mv GPR recv overflow: max 8 regs, got idx " (str idx))))
+    ((car lives)
+     (xa-be-a64-raw-mv-gpr-pairs (cdr ra-locs) (cdr lives) (fx+ idx 1)
+       (cons (cons (car ra-locs) (cat "x" (str idx))) acc)))
+    (t (xa-be-a64-raw-mv-gpr-pairs (cdr ra-locs) (cdr lives) (fx+ idx 1) acc))))
+
+;; Receive `raw-mv` call results directly from `d0..d7` and `x0..x7` via parallel copies (zero TC access).
+(def xa-be-a64-emit-recv-raw-mv (dsts loc-map vmap fr use-cnt-m st)
+  (if (null dsts)
+    st
+    (let* ((sp (xa-be-a64-split-recv-dsts-ex dsts loc-map vmap fr use-cnt-m 0 nil nil nil nil))
+           (gpr-ra (nth 0 sp))
+           (gpr-live (nth 2 sp))
+           (fp-pairs (nth 3 sp))
+           (fp-movs (xa-be-a64-resolve-parcopy-fast fp-pairs))
+           (st1 (if (and (pairp fp-movs) (eq (car fp-movs) 'err))
+                  (error (cat "A64 raw-mv recv FP parcopy error: " (nth 1 fp-movs)))
+                  (xa-be-a64-emit-parcopy-movs fp-movs fr st)))
+           (gpr-pairs (xa-be-a64-raw-mv-gpr-pairs gpr-ra gpr-live 0 nil))
+           (gpr-movs (xa-be-a64-resolve-parcopy-fast gpr-pairs)))
+      (if (and (pairp gpr-movs) (eq (car gpr-movs) 'err))
+        (error (cat "A64 raw-mv recv GPR parcopy error: " (nth 1 gpr-movs)))
+        (xa-be-a64-emit-parcopy-movs gpr-movs fr st1)))))
+
+;; Scan AArch64 MIR `ir-list` before the first call for `[x29 + 16 + 8*j]` Tier-2 entry loads (single or paired).
+(def xa-be-a64-t2-scan-entry (xs idx start end acc)
+  (if (null xs)
+    (list start end (reverse acc))
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (eq op 'bl) (eq op 'blr)) (list start end (reverse acc)))
+        ((and (or (eq op 'ldr-d) (eq op 'ldr-x)) (pairp (cdr (cdr (cdr ins))))
+              (fx= (nth 2 ins) 29) (fx>= (nth 3 ins) 16) (fx= (fxmod (fx- (nth 3 ins) 16) 8) 0))
+         (let ((j (fx/ (fx- (nth 3 ins) 16) 8)))
+           (xa-be-a64-t2-scan-entry (cdr xs) (fx+ idx 1)
+             (if (fx< start 0) idx start) (fx+ idx 1) (cons (list j idx (nth 1 ins)) acc))))
+        ((and (or (eq op 'ldp-d-off) (eq op 'ldp-off)) (pairp (cdr (cdr (cdr (cdr ins)))))
+              (fx= (nth 3 ins) 29) (fx>= (nth 4 ins) 2))
+         (let ((j (fx- (nth 4 ins) 2)))
+           (xa-be-a64-t2-scan-entry (cdr xs) (fx+ idx 1)
+             (if (fx< start 0) idx start) (fx+ idx 1)
+             (cons (list (fx+ j 1) idx (nth 2 ins)) (cons (list j idx (nth 1 ins)) acc)))))
+        (t (xa-be-a64-t2-scan-entry (cdr xs) (fx+ idx 1) start end acc))))))
+
+;; Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` (single or paired stores).
+(def xa-be-a64-t2-scan-calls (xs idx cur-stores acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((and (or (eq op 'str-d) (eq op 'str-x)) (pairp (cdr (cdr (cdr ins))))
+              (fx= (nth 2 ins) 31) (fx>= (nth 3 ins) 0) (fx= (fxmod (nth 3 ins) 8) 0))
+         (let ((j (fx/ (nth 3 ins) 8)))
+           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) (cons (cons j idx) cur-stores) acc)))
+        ((and (or (eq op 'stp-d-off) (eq op 'stp-off)) (pairp (cdr (cdr (cdr (cdr ins)))))
+              (fx= (nth 3 ins) 31) (fx>= (nth 4 ins) 0))
+         (let ((j (nth 4 ins)))
+           (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1)
+             (cons (cons (fx+ j 1) idx) (cons (cons j idx) cur-stores)) acc)))
+        ((and (eq op 'bl) (pairp (cdr ins)))
+         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) nil
+           (if (null cur-stores) acc (cons (list idx (str (nth 1 ins)) (reverse cur-stores)) acc))))
+        ((or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'blr) (eq op 'ret)
+             (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-r) (eq op 'add-r) (eq op 'mov-rr))
+                  (pairp (cdr ins)) (fx= (nth 1 ins) 31)))
+         (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) nil acc))
+        (t (xa-be-a64-t2-scan-calls (cdr xs) (fx+ idx 1) cur-stores acc))))))
+
+;; Text of the `(air-fn ...) (tier2-v1 ...)` sections of one AArch64 dump entry for AIR function `afn` and `ir-list`.
+(def xa-be-a64-tier2-dump-ev (afn ir-list)
+  (let* ((tgt (xa-air-ra-target-a64))
+         (ob (xa-be-a64-tier2-out-bytes afn))
+         (m-in (xa-air-int-tier2-count (xa-air-int-fn-layout afn tgt)))
+         (ec (if (fx> m-in 0) (xa-be-a64-t2-scan-entry ir-list 0 -1 0 nil) (list 0 0 nil)))
+         (cs (if (fx> ob 0) (xa-be-a64-t2-scan-calls ir-list 0 nil nil) nil))
+         (afn-sec (cat "(air-fn " (cat (xa-ir-sexp-esc (xa-air-fn-name afn)) ") "))))
+    (cat afn-sec (xa-be-t2-fmt-section afn tgt ob ec cs))))
+
+;; Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+(def- xa-be-a64-isa-dst-xloc (dsts i loc-map vmap fr)
+  (xa-be-a64-vreg-loc (xa-air-v-dst-name (nth i dsts)) loc-map vmap fr))
+
+;; Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+(def- xa-be-a64-lower-isa-smccc (op dsts args loc-map vmap fr data-map st)
+  (let ((d0 (xa-be-a64-isa-dst-xloc dsts 0 loc-map vmap fr))
+        (d1 (xa-be-a64-isa-dst-xloc dsts 1 loc-map vmap fr))
+        (d2 (xa-be-a64-isa-dst-xloc dsts 2 loc-map vmap fr))
+        (d3 (xa-be-a64-isa-dst-xloc dsts 3 loc-map vmap fr))
+        (t0 (xa-be-a64-fr-tmp0 fr))
+        (t1 (xa-be-a64-fr-tmp1 fr))
+        (t2 (xa-be-a64-fr-tmp2 fr))
+        (t3 (xa-be-a64-fr-tmp3 fr)))
+    (->> st
+      (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t0 17)
+      (xa-be-a64-load-op-gpr (nth 1 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t1 17)
+      (xa-be-a64-load-op-gpr (nth 2 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t2 17)
+      (xa-be-a64-load-op-gpr (nth 3 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t3 17)
+      (xa-be-a64-emit-load-off 'x 0 29 t0 17)
+      (xa-be-a64-emit-load-off 'x 1 29 t1 17)
+      (xa-be-a64-emit-load-off 'x 2 29 t2 17)
+      (xa-be-a64-emit-load-off 'x 3 29 t3 17)
+      (xa-be-a64-emit (list op 0))
+      (xa-be-a64-emit-store-off 'x 0 29 t0 17)
+      (xa-be-a64-emit-store-off 'x 1 29 t1 17)
+      (xa-be-a64-emit-store-off 'x 2 29 t2 17)
+      (xa-be-a64-emit-store-off 'x 3 29 t3 17)
+      (xa-be-a64-emit-load-off 'x 16 29 t0 17)
+      (xa-be-a64-store-gpr d0 16)
+      (xa-be-a64-emit-load-off 'x 16 29 t1 17)
+      (xa-be-a64-store-gpr d1 16)
+      (xa-be-a64-emit-load-off 'x 16 29 t2 17)
+      (xa-be-a64-store-gpr d2 16)
+      (xa-be-a64-emit-load-off 'x 16 29 t3 17)
+      (xa-be-a64-store-gpr d3 16))))
+
+;; Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+;; cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+(def xa-be-a64-lower-isa (ins dsts args loc-map vmap fr data-map st)
+  (let* ((attrs (xa-air-inst-attrs ins))
+         (ka (xa-air-v-get-attr attrs "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) "")))
+    (cond
+      ((equal kind "a64-mrs")
+       (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
+              (sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) ""))
+              (sinfo (xa-air-a64-sysreg-info sname))
+              (_ok (if (and (not (null sinfo)) (not (equal (nth 1 sinfo) "wo"))) t
+                     (error (cat "xa_be_a64: disallowed mrs sysreg " sname))))
+              (d0 (xa-be-a64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+         (->> st
+           (xa-be-a64-emit (list 'mrs-sysreg 16 (nth 0 sinfo)))
+           (xa-be-a64-store-gpr d0 16))))
+      ((equal kind "a64-msr")
+       (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
+              (sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) ""))
+              (sinfo (xa-air-a64-sysreg-info sname))
+              (_ok (if (and (not (null sinfo)) (not (equal (nth 1 sinfo) "ro"))) t
+                     (error (cat "xa_be_a64: disallowed msr sysreg " sname)))))
+         (->> st
+           (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+           (xa-be-a64-emit (list 'msr-sysreg 16 (nth 0 sinfo))))))
+      ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs"))
+       (let ((d0 (xa-be-a64-isa-dst-xloc dsts 0 loc-map vmap fr))
+             (d1 (xa-be-a64-isa-dst-xloc dsts 1 loc-map vmap fr))
+             (enc (if (equal kind "a64-rndr") 22816 22817)))
+         (->> st
+           (xa-be-a64-emit (list 'mrs-sysreg 16 enc))
+           (xa-be-a64-emit (list 'cset 17 "ne"))
+           (xa-be-a64-store-gpr d1 17)
+           (xa-be-a64-store-gpr d0 16))))
+      ((equal kind "a64-hvc0") (xa-be-a64-lower-isa-smccc 'hvc dsts args loc-map vmap fr data-map st))
+      ((equal kind "a64-smc0") (xa-be-a64-lower-isa-smccc 'smc dsts args loc-map vmap fr data-map st))
+      ((equal kind "a64-wfi") (xa-be-a64-emit (list 'wfi) st))
+      ((equal kind "a64-dsb-sy") (xa-be-a64-emit (list 'dsb-sy) st))
+      ((equal kind "a64-dsb-ish") (xa-be-a64-emit (list 'dsb-ish) st))
+      ((equal kind "a64-dsb-ishst") (xa-be-a64-emit (list 'dsb-ishst) st))
+      ((equal kind "a64-isb") (xa-be-a64-emit (list 'isb) st))
+      ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac")
+           (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
+       (let ((mop (cond ((equal kind "a64-dc-cvac") 'dc-cvac)
+                        ((equal kind "a64-dc-civac") 'dc-civac)
+                        ((equal kind "a64-dc-ivac") 'dc-ivac)
+                        (t 'ic-ivau))))
+         (->> st
+           (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+           (xa-be-a64-emit (list mop 16)))))
+      (t (error (cat "xa_be_a64: unsupported or wrong-arch l.isa kind: " kind))))))

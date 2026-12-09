@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1032,8 +1032,12 @@ func xaBuiltinInfoA(name any) any {
 		return []any{2, "rt_b_assoc", "rt_clo_assoc"}
 	} else if alEqual(name, "apply") {
 		return []any{-1, "rt_b_apply", "rt_clo_apply"}
+	} else if alEqual(name, "adler32-update") {
+		return []any{4, "rt_b_adler32_update", "rt_clo_adler32_update"}
+	} else if alEqual(name, "adler32-combine") {
+		return []any{3, "rt_b_adler32_combine", "rt_clo_adler32_combine"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1065,6 +1069,8 @@ func xaBuiltinInfoB(name any) any {
 		return []any{3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"}
 	} else if alEqual(name, "bytes-find-non-ascii") {
 		return []any{2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"}
+	} else if alEqual(name, "bytes-find-html-special") {
+		return []any{2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"}
 	} else if alEqual(name, "bytes-find-byte-in") {
 		return []any{4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"}
 	} else if alEqual(name, "bytes-find-json-special") {
@@ -1120,8 +1126,12 @@ func xaBuiltinInfoC(name any) any {
 		return []any{4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"}
 	} else if alEqual(name, "crc32c-str") {
 		return []any{4, "rt_b_crc32c_str", "rt_clo_crc32c_str"}
+	} else if alEqual(name, "crc32-ieee-u8-vec") {
+		return []any{4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"}
+	} else if alEqual(name, "crc32-ieee-str") {
+		return []any{4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1213,6 +1223,8 @@ func xaBuiltinInfoF64(name any) any {
 		return []any{2, "rt_b_f64_div", "rt_clo_f64_div"}
 	} else if alEqual(name, "f64sqrt") {
 		return []any{1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"}
+	} else if alEqual(name, "f64-fma") {
+		return []any{3, "rt_b_f64_fma", "rt_clo_f64_fma"}
 	} else if alEqual(name, "f64<") {
 		return []any{2, "rt_b_f64_lt", "rt_clo_f64_lt"}
 	} else if alEqual(name, "f64>") {
@@ -1252,9 +1264,11 @@ func xaBuiltinInfoF64(name any) any {
 	}
 }
 
-// Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+// Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 func xaBuiltinInfoF32(name any) any {
-	if alEqual(name, "f32-vec-make") {
+	if alEqual(name, "f32-fma") {
+		return []any{3, "rt_b_f32_fma", "rt_clo_f32_fma"}
+	} else if alEqual(name, "f32-vec-make") {
 		return []any{2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"}
 	} else if alEqual(name, "f32-vec-from-list") {
 		return []any{1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"}
@@ -1287,7 +1301,7 @@ func xaBuiltinInfoF32(name any) any {
 	} else if alEqual(name, "f32-vec-rng-select") {
 		return []any{10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1421,6 +1435,8 @@ func xaBuiltinInfoF(name any) any {
 			return xaBuiltinInfoF64(name)
 		case 51:
 			return xaBuiltinInfoF32(name)
+		case 49:
+			return xaWordBuiltinInfo(name)
 		case 117:
 			if alEqual(name, "functionp") {
 				return []any{1, "rt_b_functionp", "rt_clo_functionp"}
@@ -1784,7 +1800,7 @@ func xaBuiltinInfoS(name any) any {
 			} else if alEqual(name, "send") {
 				return []any{2, "rt_b_send", "rt_clo_send"}
 			} else {
-				return nil
+				return xaWordBuiltinInfo(name)
 			}
 		default:
 			return nil
@@ -1886,6 +1902,8 @@ func xaBuiltinInfoI(name any) any {
 		return []any{4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"}
 	} else if alEqual(name, "i64-vec-pqmul") {
 		return []any{4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"}
+	} else if alEqual(name, "i64-vec-ecc") {
+		return []any{4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"}
 	} else if alEqual(name, "i64-popcnt") {
 		return []any{1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"}
 	} else if alEqual(name, "i64-ctz") {
@@ -1897,7 +1915,8 @@ func xaBuiltinInfoI(name any) any {
 	}
 }
 
-// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+// copies, find, sum, and the compact-code row scans.
 func xaBuiltinInfoU8(name any) any {
 	if alEqual(name, "u8-vec-make") {
 		return []any{2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"}
@@ -1913,6 +1932,26 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"}
 	} else if alEqual(name, "u8-vec-copy-str") {
 		return []any{3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"}
+	} else if alEqual(name, "u8-vec-copy-str-2d") {
+		return []any{5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"}
+	} else if alEqual(name, "u8-vec-blit-2d") {
+		return []any{8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"}
+	} else if alEqual(name, "u8-vec-u16-at") {
+		return []any{2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"}
+	} else if alEqual(name, "u8-vec-u32-at") {
+		return []any{2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"}
+	} else if alEqual(name, "u8-vec-u56-at") {
+		return []any{2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"}
+	} else if alEqual(name, "u8-vec-set-u16") {
+		return []any{3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"}
+	} else if alEqual(name, "u8-vec-set-u32") {
+		return []any{3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"}
+	} else if alEqual(name, "u8-vec-set-u56") {
+		return []any{3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"}
+	} else if alEqual(name, "u8-vec-copy") {
+		return []any{5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"}
+	} else if alEqual(name, "u8-vec-fill") {
+		return []any{4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -2895,6 +2934,25 @@ func xaAllTparamsHasP(low any, stbl any, isstypes any) any {
 	}
 }
 
+// Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+// mention of it in a type position is that declared type.
+func xaTparamShadowedP(low any, stbl any, isstypes any) any {
+	td := xaLookupTdeclInfo(low, stbl, isstypes)
+	return ((!(td == nil)) && alEqual(nth(1, td), 0))
+}
+
+// `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+// outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+// `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+func xaAllTparamsTypeP(low any, stbl any, isstypes any) any {
+	return alAnd(
+		xaAllTparamsHasP(low, stbl, isstypes),
+		func() any {
+			return (xaTparamShadowedP(low, stbl, isstypes) == nil)
+		},
+	)
+}
+
 // Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 func xaPushTargsTag(xs any, tag any, stk any) any {
 	if (xs == nil) {
@@ -3008,7 +3066,7 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 				}
 			} else if ((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) {
 				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-			} else if (alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes))) {
+			} else if (alTruthy(allow_alltp) && alTruthy(xaAllTparamsTypeP(s, stbl, isstypes))) {
 				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
 			} else {
 				td := xaLookupTdeclInfo(s, stbl, isstypes)
@@ -3277,7 +3335,7 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			} else if (((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) ||
-				(alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
+				(alTruthy(allow_alltp) && alTruthy(xaAllTparamsTypeP(s, stbl, isstypes)))) {
 				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 			} else {
 				td := xaLookupTdeclInfo(s, stbl, isstypes)
@@ -3701,6 +3759,15 @@ func xaNormOrTypeIn(ms any, stbl any, isstypes any, tpset any, allow_alltp any) 
 	return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, alCons(nil, nil))
 }
 
+// Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+// same-named newtype must not capture inside that header's scope.
+func xaNormOwnTparamP(typ any, tpset any) any {
+	return (symbolp(typ) &&
+		(!(typ == nil)) &&
+		(!(tpset == nil)) &&
+		(!(xaSbHasP(stringDowncase(alStr(typ)), tpset) == nil)))
+}
+
 // Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) any {
 	resolved := alOr(
@@ -3717,7 +3784,7 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		return xaNormTypeIn(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
 	} else if (alTruthy(xaNtNtuP(typ)) || alTruthy(xaNtNtbP(typ))) {
 		return xaNormTypeIn(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-	} else if (!(xaNtCodeOfRaw(typ, stbl) == nil)) {
+	} else if ((!(xaNtCodeOfRaw(typ, stbl) == nil)) && (xaNormOwnTparamP(typ, tpset) == nil)) {
 		return xaNtNormCode(typ, stbl)
 	} else if alTruthy(xaBorTypeP(typ)) {
 		return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -3744,7 +3811,7 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 	} else if symbolp(typ) {
 		s := stringDowncase(alStr(typ))
 		if (((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) ||
-			(alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
+			(alTruthy(allow_alltp) && alTruthy(xaAllTparamsTypeP(s, stbl, isstypes)))) {
 			return 0
 		} else if (alTruthy(xaNumPrimNameP(s)) &&
 			((!(xaLookupTdeclInfo(s, stbl, isstypes) == nil)) || alTruthy(xaTdeclAnyP(s, stbl)))) {
@@ -4198,6 +4265,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"byte",
 				"bytes-skip-ws",
 				"bytes-scan-atom",
+				"bytes-find-html-special",
 				"slice-ref",
 				"i32-vec-ref",
 				"u8-vec-ref",
@@ -4223,6 +4291,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"bytes-crc32c",
 			"u8-vec-find",
 			"ffi-write-bytes",
+			"adler32-combine",
 			"bytes-find-json-special",
 			"bytes-skip-json-ws",
 			"ffi-find-json-special",
@@ -4246,6 +4315,9 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"sys-fd-write-bytes",
 			"crc32c-u8-vec",
 			"crc32c-str",
+			"crc32-ieee-u8-vec",
+			"crc32-ieee-str",
+			"adler32-update",
 			"ffi-write-leb128",
 			"ffi-write-zigzag",
 			"ffi-write-i64-dec",
@@ -4453,7 +4525,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 2) && alEqual(hname, "ffi-read-i64-vec")) ||
 				(alEqual(argc, 3) &&
 					alTruthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
-				(alEqual(argc, 4) && alTruthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul")))) {
+				(alEqual(argc, 4) &&
+					alTruthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
 				return "i64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "i32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||
@@ -4467,8 +4540,19 @@ func xaTypBuiltinRet(hname any, argc any) any {
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
-				(alEqual(argc, 5) && alEqual(hname, "i32-vec-mask-range")) ||
+				(alEqual(argc, 3) &&
+					alTruthy(xaStrIn(
+						hname,
+						"u8-vec-set",
+						"u8-vec-set-u16",
+						"u8-vec-set-u32",
+						"u8-vec-set-u56",
+						"fd-mmap-read-u8",
+					))) ||
+				(alEqual(argc, 4) && alEqual(hname, "u8-vec-fill")) ||
+				(alEqual(argc, 5) &&
+					alTruthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
+				(alEqual(argc, 8) && alEqual(hname, "u8-vec-blit-2d")) ||
 				(alEqual(argc, 6) && alEqual(hname, "f64-vec-mask-filter"))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {

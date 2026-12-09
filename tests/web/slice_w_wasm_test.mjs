@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { decodeAmbp } from '../../ext/touch/web/am_web_codec.mjs';
+import { AlienWebPhysics, AlienWebAmbsTransport, AlienWebVarList } from '../../ext/touch/web/am_web_anim.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const runner = join(root, 'build/alien-run');
@@ -20,7 +22,15 @@ const exportNames = [
   'init', 'destroy', 'turn_state', 'instance_gen', 'out_ptr', 'buf_ptr', 'buf_cap',
   'load_bytecode', 'step', 'provide_measures', 'commit', 'abort', 'emit_recovery_reset',
   'read_effects', 'ack_effects', 'committed_view_epoch', 'committed_code_epoch', 'committed_frame_seq',
+  'anim_start_spring', 'anim_retarget_spring', 'anim_cancel',
+  'anim_active_count', 'anim_tick', 'anim_out_ptr',
+  'ambs_admit_direct', 'ambs_commit_direct', 'ambs_feed', 'ambs_commit', 'ambs_abort',
+  'varlist_out_ptr', 'varlist_init', 'varlist_set_height_anchored', 'varlist_window',
+  'prim_sticky_header', 'prim_pull_step', 'prim_sheet_step', 'prim_swipe_step',
 ];
+const devExportNames = ['hot_reload', 'hot_reload_live', 'apply_delta', 'tape_start', 'tape_stop', 'tape_count',
+  'tape_replay_reload'];
+const RELOAD_DIFF_AUTO_MIGRATE = 3;
 
 function run(script, ...args) {
   const result = spawnSync(runner, [script, ...args], { cwd: root, encoding: 'utf8', timeout: 120_000 });
@@ -83,7 +93,13 @@ function illegalCalls(w, state, dev) {
     rejects(w, 'emit_recovery_reset', readyError);
     rejects(w, 'read_effects', readyError);
     rejects(w, 'ack_effects', readyError);
-    if (dev) rejects(w, 'hot_reload', readyError, bad, bad);
+    if (dev) {
+      rejects(w, 'hot_reload', readyError, bad, bad);
+      rejects(w, 'hot_reload_live', readyError, bad, bad, 0);
+      rejects(w, 'apply_delta', readyError, bad, bad);
+      rejects(w, 'tape_start', readyError);
+      rejects(w, 'tape_replay_reload', readyError, bad, 0);
+    }
   }
   if (state !== MEASURE) rejects(w, 'provide_measures', INVALID, 0n, bad);
   if (state !== PATCH) rejects(w, 'commit', INVALID, 0n);
@@ -240,6 +256,75 @@ function exerciseCounter(w, counter, dev, profile = LEGACY) {
     assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
   }
   return first;
+}
+
+// Dev-only AmDevTape: only committed step turns are recorded; a replay re-runs them
+// through the staged AMBC's update(), and a trap rolls back to the committed frame.
+function tapBatch(w, node) {
+  const b = batch(w, 2);
+  b.writeUInt32LE(node, 24);
+  b.writeUInt32LE(1, 28);
+  return b;
+}
+
+function labels(patch) {
+  return decodeAmbp(patch, LEGACY).ops.filter((o) => o.op === 9).map((o) => o.str);
+}
+
+function exerciseTape(w, counter, double, trap) {
+  assert.equal(w.am_wasm_init(LEGACY, 0, WIDGET), 0);
+  const fresh = w.memory.buffer.byteLength;
+  assert.equal(w.am_wasm_tape_count(), 0);
+  assert.equal(w.am_wasm_load_bytecode(stage(w, BC, counter)), 0);
+  const mount = untilPatch(w, w.am_wasm_step(stage(w, AMEV, batch(w, 1))));
+  const bind = decodeAmbp(mount, LEGACY).ops.find((o) => o.op === 11 && o.ev === 2 && o.handler === 1);
+  assert(bind, 'counter tap binding');
+  commit(w);
+  const tap = () => untilPatch(w, w.am_wasm_step(stage(w, AMEV, tapBatch(w, bind.id))));
+  assert.equal(w.am_wasm_tape_replay_reload(stage(w, BC, double), RELOAD_DIFF_AUTO_MIGRATE), INVALID);
+  assert.equal(w.am_wasm_tape_start(), 0);
+  assert(w.memory.buffer.byteLength > fresh, 'tape pages grow past the tier budget');
+  for (let i = 0; i < 3; i++) { tap(); commit(w); }
+  tap();
+  assert.equal(w.am_wasm_abort(out(w).token, 1), 0);
+  assert.equal(w.am_wasm_tape_count(), 3, 'committed taps only');
+  const epoch = w.am_wasm_committed_code_epoch();
+  const replay = untilPatch(w, w.am_wasm_tape_replay_reload(stage(w, BC, double), RELOAD_DIFF_AUTO_MIGRATE));
+  assert.deepEqual(labels(replay), ['Count: 6'], 'checkpoint 0 + 3 replayed taps of +2');
+  commit(w);
+  assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
+  assert.equal(w.am_wasm_tape_count(), 3, 'a replay never re-records its history');
+  const seq = w.am_wasm_committed_frame_seq();
+  assert.equal(w.am_wasm_tape_replay_reload(stage(w, BC, trap), RELOAD_DIFF_AUTO_MIGRATE), -3);
+  const o = out(w);
+  assert.equal(o.meta1, 1, 'the first recorded turn trapped');
+  assert.equal(w.am_wasm_turn_state(), IDLE);
+  assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
+  assert.equal(w.am_wasm_committed_frame_seq(), seq);
+  assert.deepEqual(labels(tap()), ['Count: 8'], 'rolled back to the +2 code');
+  commit(w);
+  assert.equal(w.am_wasm_tape_count(), 4);
+  assert.equal(w.am_wasm_tape_stop(), 0);
+  tap(); commit(w);
+  assert.equal(w.am_wasm_tape_count(), 4, 'stopped tape records nothing');
+  untilPatch(w, w.am_wasm_hot_reload_live(stage(w, BC, counter), 0, RELOAD_DIFF_AUTO_MIGRATE));
+  commit(w);
+  assert.equal(w.am_wasm_committed_code_epoch(), epoch + 2);
+  const identity = Buffer.alloc(84);
+  identity.write('AMDP');
+  identity.writeUInt16LE(1, 4);
+  counter.copy(identity, 8, counter.length - 32);
+  counter.copy(identity, 40, counter.length - 32);
+  assert.equal(w.am_wasm_apply_delta(0, identity.length), INVALID);
+  const both = Buffer.concat([counter, identity]);
+  assert.equal(w.am_wasm_apply_delta(counter.length, stage(w, AMEV, both) - counter.length), 0);
+  assert.deepEqual(borrowed(w), counter, 'identity AMDP rebuilds the base AMBC');
+  identity[50] ^= 1;
+  assert(w.am_wasm_apply_delta(counter.length, stage(w, AMEV, Buffer.concat([counter, identity])) - counter.length) < 0);
+  w.am_wasm_destroy();
+  assert.equal(w.am_wasm_init(LEGACY, 0, WIDGET), 0);
+  assert.equal(w.am_wasm_tape_count(), 0, 'destroy drops the tape');
+  w.am_wasm_destroy();
 }
 
 // Verify profile admission for Wave 3 (DEEP_LINK) and UI (PINCH) wire events.
@@ -473,9 +558,9 @@ function checkAuditRejections(tmp, bytes, mod) {
   expectAuditRejection(tmp, replaceBody(bytes, outId, selfCall(outId, 0)), /unaudited recursive edge: am_wasm_out_ptr/u);
   const lay = debugFunctionId(mod, 'lay_fill');
   expectAuditRejection(tmp, replaceBody(bytes, lay, selfCall(lay, functionArity(bytes, lay))), /changed linked recursion witness: lay_fill/u);
-  const children = debugFunctionId(mod, 'lay_fill_children');
-  expectAuditRejection(tmp, replaceBody(bytes, children, Buffer.of(0, 65, 0, 11)),
-    /changed linked recursion witness: lay_fill_children/u);
+  const r1 = debugFunctionId(mod, 'lay_round1_iw');
+  expectAuditRejection(tmp, replaceBody(bytes, r1, Buffer.of(0, 65, 0, 11)),
+    /changed linked recursion witness: lay_round1_iw/u);
   const [genId] = exportEntry(bytes, 'am_wasm_instance_gen');
   const cycle = replaceBody(replaceBody(bytes, outId, selfCall(genId, 0)), genId, selfCall(outId, 0));
   expectAuditRejection(tmp, cycle, /call cycle at am_wasm_(?:out_ptr|instance_gen)/u);
@@ -484,6 +569,12 @@ function checkAuditRejections(tmp, bytes, mod) {
   expectAuditRejection(tmp, replaceBody(bytes, outId, leak), /missing stack restore/u);
   const early = Buffer.concat([leak.subarray(0, -1), Buffer.of(12, 0, 32, 0, 65, 16, 106, 36, 0, 65, 1, 11)]);
   expectAuditRejection(tmp, replaceBody(bytes, outId, early), /stack restore bypassed by early exit/u);
+  // Explicit `return` (op 15) without restoring stack must still be rejected.
+  const earlyRet = Buffer.of(1, 1, 127, 35, 0, 65, 16, 107, 34, 0, 36, 0, 65, 1, 15, 11);
+  expectAuditRejection(tmp, replaceBody(bytes, outId, earlyRet), /stack restore bypassed by early exit/u);
+  // Restoring stack inside a block and falling through `end` (without `return`) must be rejected.
+  const fallThrough = Buffer.of(1, 1, 127, 35, 0, 65, 16, 107, 34, 0, 36, 0, 2, 64, 32, 0, 65, 16, 106, 36, 0, 11, 65, 1, 11);
+  expectAuditRejection(tmp, replaceBody(bytes, outId, fallThrough), /control or side effect after stack restore/u);
   const [step] = exportEntry(bytes, 'am_wasm_step');
   const [, indexAt, indexEnd] = exportEntry(bytes, 'am_wasm_commit');
   const [, start, end] = section(bytes, 7);
@@ -658,6 +749,10 @@ assert(Number(process.versions.node.split('.')[0]) >= 22, 'requires Node 22 or l
 const tmp = mkdtempSync(join(tmpdir(), 'alien-slice-w-'));
 try {
   const counter = fixture(tmp, 'counter');
+  const counterSource = readFileSync(join(root, 'examples/touch/counter.aln'), 'utf8');
+  const double = fixture(tmp, 'counter-double', counterSource.replace('(+ (State-count s) 1)', '(+ (State-count s) 2)'));
+  const divTrap = fixture(tmp, 'counter-trap',
+    counterSource.replace('(+ (State-count s) 1)', '(/ 1 (- (State-count s) (State-count s)))'));
   const effects = fixture(tmp, 'effects', effectSource);
   const edge = fixture(tmp, 'depth-256', treeSource(255, 1));
   const treeOverflow = fixture(tmp, 'tree-257', treeSource(255, 2));
@@ -667,20 +762,148 @@ try {
     const log = run('ext/touch/web/build_wasm.aln', dev ? '--dev' : '--release', '--out-dir', tmp);
     const file = dev ? 'alien_touch_vm_dev.wasm' : 'alien_touch_vm.wasm';
     const bytes = readFileSync(join(tmp, file));
-    if (!dev) assert(!bytes.includes(Buffer.from('hot_reload')), 'Release retains a hot reload symbol');
+    if (!dev) {
+      for (const sym of ['hot_reload', 'tape_', 'apply_delta']) assert(!bytes.includes(Buffer.from(sym)), `Release retains ${sym}`);
+    }
     const metrics = log.match(/raw=(\d+) gzip=(\d+) stack=(\d+) bytes/u);
     assert(metrics, log);
     assert.equal(Number(metrics[1]), bytes.length);
-    assert(Number(metrics[2]) <= (dev ? 56 : 48) * 1024);
-    assert(gzipSync(bytes, { level: 6 }).length <= (dev ? 56 : 48) * 1024);
+    assert(Number(metrics[2]) <= (dev ? 60 : 48) * 1024);
+    assert(gzipSync(bytes, { level: 6 }).length <= (dev ? 60 : 48) * 1024);
     assert(Number(metrics[3]) > 0 && Number(metrics[3]) <= 192 * 1024);
     const { module: mod, instance } = await WebAssembly.instantiate(bytes, {});
     const expected = exportNames.map(n => [`am_wasm_${n}`, 'function']);
-    if (dev) expected.push(['am_wasm_hot_reload', 'function']);
+    if (dev) expected.push(...devExportNames.map(n => [`am_wasm_${n}`, 'function']));
     expected.push(['memory', 'memory']);
     assert.deepEqual(WebAssembly.Module.imports(mod), []);
     assert.deepEqual(WebAssembly.Module.exports(mod).map(e => [e.name, e.kind]).sort(), expected.sort());
     const first = exerciseCounter(instance.exports, counter, dev);
+    // Wave 12A: verify freestanding 120 Hz am_anim Wasm32 physics exports + AlienWebPhysics controller!
+    const phys = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+    let lastVal = 0, settled = false;
+    const ah = phys.startSpring(7, 23, 1, 1.0, 0.0, 2.4, 300.0, 26.0, (v, done) => { lastVal = v; if (done) settled = true; });
+    assert(ah !== 0, 'am_wasm_anim_start_spring handle');
+    assert.equal(phys.activeCount(), 1);
+    assert.equal(phys.retargetSpring(ah, 2.0), true);
+    for (let t = 0; t < 240 && !settled; t++) phys.tick(8333);
+    assert(settled && lastVal === 512, `Wasm32 120 Hz spring settles cleanly to target 2.0 (got ${lastVal})`);
+    assert.equal(phys.activeCount(), 0);
+    assert.equal(phys._cbs.size, 0, 'settled spring cleans up callback map');
+    // Negative/NaN dtUs must clamp to 0 (never wrap -1 >>> 0 = 60s jump) and same-(node,prop) slots stay isolated.
+    let c1 = 0, c2 = 0, s1 = false, s2 = false;
+    const hA = phys.startSpring(9, 23, 1, 0.0, 0.0, 1.0, 300.0, 26.0, () => { c1++; });
+    const hB = phys.startSpring(9, 23, 1, 0.0, 0.0, 2.0, 300.0, 26.0, (v, done) => { c2++; if (done) s2 = true; });
+    assert(hA !== 0 && hB !== 0 && hA !== hB, 'distinct handles for same (node, prop)');
+    phys.tick(-1);
+    phys.tick(Number.NaN);
+    assert.equal(phys.activeCount(), 2, 'negative/NaN dtUs does not jump 60s or settle springs');
+    assert.equal(phys.cancel(hA), true);
+    assert.equal(phys._cbs.size, 1, 'cancel cleans up callback map');
+    for (let t = 0; t < 240 && !s2; t++) phys.tick(8333);
+    assert(s2 && !s1 && c1 > 0 && c2 > c1, 'isolated per-slot callbacks without collision');
+    assert.equal(phys._cbs.size, 0, 'all callbacks removed after settle');
+    // R1-P1: A (slot 0, running) + B (slot 1, settles now); A's callback starts C in B's freed slot 1.
+    // B must still get its settled callback and C must NOT steal B's callback or be evicted from _cbs.
+    {
+      const p1 = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+      const got = { A: [], B: [], C: [] };
+      let hC = 0, started = false;
+      const hA1 = p1.startSpring(1, 23, 1, 0.0, 0.0, 100.0, 5.0, 1.0, (v, d) => {
+        got.A.push([v, d]);
+        if (!started) {
+          started = true;
+          hC = p1.startSpring(3, 23, 1, 10.0, 0.0, 20.0, 300.0, 26.0, (v2, d2) => got.C.push([v2, d2]));
+        }
+      });
+      const hB1 = p1.startSpring(2, 23, 1, 7.0, 0.0, 7.0, 300.0, 26.0, (v, d) => got.B.push([v, d]));
+      p1.tick(8333);
+      assert.equal(hC & 0xFFFF, hB1 & 0xFFFF, 'R1-P1 C reuses B settled slot');
+      assert.deepEqual(got.B, [[1792, true]], 'R1-P1 B receives its settled callback');
+      assert.deepEqual(got.C, [], 'R1-P1 C receives no stolen callback on start tick');
+      for (let t = 0; t < 240; t++) p1.tick(8333);
+      assert(got.C.length > 10, 'R1-P1 C receives its own animation frames');
+      assert.deepEqual(got.C.at(-1), [5120, true], 'R1-P1 C settles to target 20.0');
+      assert.equal(p1.cancel(hA1), true, 'R1-P1 cancel slow spring A');
+      assert.equal(p1.activeCount(), 0, 'R1-P1 engine idle after C settles and A canceled');
+      assert.equal(p1._cbs.size, 0, 'R1-P1 callback map clean after settle');
+    }
+    // R1-P2: B (slot 0) and B2 (slot 1) both settle in one tick; B's callback starts C1 and C2 (slots 0 & 1).
+    {
+      const p2 = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+      const got = { B: [], B2: [], C1: [], C2: [] };
+      p2.startSpring(2, 23, 1, 5.0, 0.0, 5.0, 300.0, 26.0, (v, d) => {
+        got.B.push([v, d]);
+        if (d) {
+          p2.startSpring(4, 23, 1, 0.0, 0.0, 30.0, 300.0, 26.0, (x, e) => got.C1.push([x, e]));
+          p2.startSpring(5, 23, 1, 0.0, 0.0, 40.0, 300.0, 26.0, (x, e) => got.C2.push([x, e]));
+        }
+      });
+      p2.startSpring(6, 23, 1, 9.0, 0.0, 9.0, 300.0, 26.0, (v, d) => got.B2.push([v, d]));
+      p2.tick(8333);
+      assert.deepEqual(got.B2, [[2304, true]], 'R1-P2 B2 receives its settled callback');
+      assert.deepEqual(got.C1, [], 'R1-P2 C1 not called on start tick');
+      assert.deepEqual(got.C2, [], 'R1-P2 C2 not called on start tick');
+      for (let t = 0; t < 240 && p2.activeCount() > 0; t++) p2.tick(8333);
+      assert.deepEqual(got.C1.at(-1), [7680, true], 'R1-P2 C1 settles cleanly');
+      assert.deepEqual(got.C2.at(-1), [10240, true], 'R1-P2 C2 settles cleanly');
+      assert.equal(p2._cbs.size, 0, 'R1-P2 callback map clean');
+    }
+    // R1-P4: A cancels B and starts D in B's slot during the same tick; D must not get B's stale value.
+    {
+      const p4 = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+      const got = { B: [], D: [] };
+      let hB4 = 0, done = false;
+      p4.startSpring(1, 23, 1, 0.0, 0.0, 50.0, 300.0, 26.0, () => {
+        if (!done) {
+          done = true;
+          p4.cancel(hB4);
+          p4.startSpring(4, 23, 1, 1000.0, 0.0, 1000.0, 300.0, 26.0, (v, d) => got.D.push([v, d]));
+        }
+      });
+      hB4 = p4.startSpring(2, 23, 1, 0.0, 0.0, 30.0, 300.0, 26.0, (v, d) => got.B.push([v, d]));
+      p4.tick(8333);
+      assert.deepEqual(got.D, [], 'R1-P4 D receives no stale callback from canceled B');
+      for (let t = 0; t < 240 && p4.activeCount() > 0; t++) p4.tick(8333);
+      assert.equal(p4._cbs.size, 0, 'R1-P4 callback map clean');
+    }
+    // R2: chained springs and nested value-callback starts must keep strictly 1 rAF loop (zero k-x speedup).
+    {
+      const q = [];
+      const chain = new AlienWebPhysics(instance.exports, { raf: (f) => { q.push(f); return q.length + 1000; } });
+      let frame = 0, startFrame = 0, maxPer = 0;
+      const links = [];
+      const startLink = (k) => {
+        startFrame = frame;
+        chain.startSpring(100 + k, 23, 1, 0.0, 0.0, 100.0, 300.0, 26.0, (_v, d) => {
+          if (d) { links.push(frame - startFrame); if (k < 4) startLink(k + 1); }
+        });
+      };
+      startLink(0);
+      for (frame = 1; frame <= 2000 && q.length; frame++) {
+        const fs = q.splice(0);
+        maxPer = Math.max(maxPer, fs.length);
+        for (const f of fs) f(1000 + frame * 8.333);
+      }
+      assert.equal(maxPer, 1, 'R2 chained springs never schedule duplicate rAF loops');
+      assert.equal(links.length, 5, 'R2 all 5 chained links completed');
+      assert(links.every((n) => n === links[0]), `R2 equal frames per chained link (got ${JSON.stringify(links)})`);
+      assert.equal(chain._scheduled, false, 'R2 _scheduled cleared after chain finishes');
+      // Also verify nested starts inside a value callback keep maxPer === 1 and match un-nested settle frame.
+      let calls = 0, nestedSettle = -1, maxNested = 0;
+      chain.startSpring(200, 23, 1, 0.0, 0.0, 100.0, 300.0, 26.0, (_v, d) => {
+        calls++;
+        if (calls <= 5) chain.startSpring(210 + calls, 24, 1, 0.0, 0.0, 1.0, 300.0, 26.0, () => {});
+        if (d && nestedSettle < 0) nestedSettle = frame;
+      });
+      for (frame = 1; frame <= 400 && q.length; frame++) {
+        const fs = q.splice(0);
+        maxNested = Math.max(maxNested, fs.length);
+        for (const f of fs) f(5000 + frame * 8.333);
+      }
+      assert.equal(maxNested, 1, 'R2 nested value-callback starts keep single rAF loop');
+      assert.equal(nestedSettle, links[0], `R2 nested start settles at same frame ${links[0]} (got ${nestedSettle})`);
+      assert.equal(chain._scheduled, false, 'R2 _scheduled cleared after nested starts');
+    }
     exerciseProfileEvents(instance.exports, LEGACY);
     if (dev) assert.deepEqual(first, firstRelease);
     else {
@@ -708,6 +931,167 @@ try {
     exerciseDepth(await fresh(), treeOverflow, INVALID);
     exerciseDepth(await fresh(), vmOverflow, STACK);
     exercisePoison(await fresh());
+    if (dev) exerciseTape(await fresh(), counter, double, divTrap);
+    // Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport verification!
+    {
+      const ambsInst = await WebAssembly.instantiate(mod, {});
+      const aw = ambsInst.exports;
+      assert.equal(aw.am_wasm_init(UI, 0, WIDGET), 0);
+      const applied = [];
+      let failNext = false;
+      const xport = new AlienWebAmbsTransport(ambsInst, (bp) => {
+        if (failNext) { failNext = false; return false; }
+        applied.push(Buffer.from(bp));
+        return true;
+      });
+      const mkBp = (flags, epoch, seq) => {
+        const b = Buffer.alloc(20);
+        b.write('AMBP', 0, 4, 'ascii');
+        b.writeUInt16LE(1, 4);
+        b.writeUInt16LE(flags, 6);
+        b.writeUInt32LE(epoch, 8);
+        b.writeUInt32LE(seq, 12);
+        b.writeUInt32LE(0, 16);
+        return new Uint8Array(b);
+      };
+      const mkChunk = (flags, epoch, seq, idx, total, payload) => {
+        const b = Buffer.alloc(28 + payload.length);
+        b.write('AMBS', 0, 4, 'ascii');
+        b.writeUInt16LE(2, 4);
+        b.writeUInt16LE(flags, 6);
+        b.writeUInt32LE(epoch, 8);
+        b.writeUInt32LE(seq, 12);
+        b.writeUInt16LE(idx, 16);
+        b.writeUInt16LE(total, 18);
+        b.writeUInt32LE(0, 20);
+        b.writeUInt32LE(payload.length, 24);
+        Buffer.from(payload).copy(b, 28);
+        return new Uint8Array(b);
+      };
+      // 1. Apply direct (7, 10)
+      assert.equal(xport.applyDirectGated(mkBp(1, 7, 10)), 0);
+      assert.equal(applied.length, 1);
+      // 2. Same-epoch lower-seq FULL_RESET (7, 5) MUST fail closed (-29 = AM_ERR_RELOAD_SEQ)
+      assert.equal(xport.applyDirectGated(mkBp(1, 7, 5)), -29);
+      assert.equal(applied.length, 1);
+      // 3. Start AMBS (7, 12) chunk 0 of 2 (CONTINUES=2)
+      const bp12 = mkBp(0, 7, 12);
+      assert.equal(xport.applyChunk(mkChunk(2, 7, 12, 0, 2, bp12.subarray(0, 10))), 2);
+      // 4. Direct (7, 11) while (7, 12) in flight MUST fail closed without disturbing (7, 12)!
+      assert.equal(xport.applyDirectGated(mkBp(0, 7, 11)), -29);
+      assert.equal(applied.length, 1);
+      // 5. Complete (7, 12) chunk 1 of 2 -> succeeds!
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 12, 1, 2, bp12.subarray(10))), 0);
+      assert.equal(applied.length, 2);
+      // 6. Start AMBS (7, 14) chunk 0, then apply direct (7, 15) -> invalidates (7, 14)!
+      const bp14 = mkBp(0, 7, 14);
+      assert.equal(xport.applyChunk(mkChunk(2, 7, 14, 0, 2, bp14.subarray(0, 10))), 2);
+      assert.equal(xport.applyDirectGated(mkBp(0, 7, 15)), 0);
+      assert.equal(applied.length, 3);
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 14, 1, 2, bp14.subarray(10))), -29);
+      assert.equal(applied.length, 3);
+      // 7. Envelope-vs-AMBP header mismatch MUST fail closed (-1 = AM_ERR_INVALID)
+      const badBp = mkBp(0, 7, 16);
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 17, 0, 1, badBp)), -1);
+      assert.equal(applied.length, 3);
+      // 8. Reconciler failure aborts without advancing applied watermark
+      failNext = true;
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 18, 0, 1, mkBp(0, 7, 18))), -1);
+      assert.equal(applied.length, 3);
+      // 9. New epoch FULL_RESET (8, 0) succeeds and blocks delayed (7, 18)
+      assert.equal(xport.applyChunk(mkChunk(1, 8, 0, 0, 1, mkBp(1, 8, 0))), 0);
+      assert.equal(applied.length, 4);
+      assert.equal(xport.applyDirectGated(mkBp(0, 7, 18)), -29);
+      // 10. Direct commit rollback & uncompleted/mismatched AMBS commit MUST fail closed (-29)
+      assert.equal(aw.am_wasm_ambs_commit_direct(1, 0), -29);
+      assert.equal(aw.am_wasm_ambs_commit(1, 0), -29);
+      assert.equal(aw.am_wasm_ambs_commit(9, 0), -29);
+      // 11. Stale continuation chunk from superseded (7, 18) must NOT abort active in-flight (8, 2)
+      const bp82 = mkBp(0, 8, 2);
+      assert.equal(xport.applyChunk(mkChunk(2, 8, 2, 0, 2, bp82.subarray(0, 10))), 2);
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 18, 1, 2, bp82.subarray(10))), -29);
+      assert.equal(xport.applyChunk(mkChunk(0, 8, 2, 1, 2, bp82.subarray(10))), 0);
+      assert.equal(applied.length, 5);
+      // 12. Re-entrancy into AlienWebAmbsTransport during apply callback returns AM_ERR_BUSY (-21)
+      let reenterRc = 0;
+      const rxport = new AlienWebAmbsTransport(ambsInst, () => {
+        reenterRc = rxport.applyDirectGated(mkBp(0, 8, 4));
+        return true;
+      });
+      assert.equal(rxport.applyDirectGated(mkBp(0, 8, 3)), 0);
+      assert.equal(reenterRc, -21);
+      // 13. Re-entrancy across two AlienWebAmbsTransport objects sharing one Wasm instance also returns -21
+      let crossReenterRc = 0;
+      const xportB = new AlienWebAmbsTransport(ambsInst, () => true);
+      const xportA = new AlienWebAmbsTransport(ambsInst, () => {
+        crossReenterRc = xportB.applyDirectGated(mkBp(0, 8, 6));
+        return true;
+      });
+      assert.equal(xportA.applyChunk(mkChunk(0, 8, 5, 0, 1, mkBp(0, 8, 5))), 0);
+      assert.equal(crossReenterRc, -21);
+
+      // Wave 14C: Variable-Height LazyList (AmVarList) + Sticky Headers + Gesture Reducers!
+      const vl = new AlienWebVarList(ambsInst);
+      // 1. Sticky header works BEFORE varlist_init (uses always-valid .bss wasm_varlist_out)!
+      const sh0 = vl.stickyHeader([
+        { id: 10, top: 1000, height: 400 },
+        { id: 20, top: 2000, height: 400 },
+        { id: 21, top: 2000, height: 400 },
+      ], 2100);
+      assert.equal(sh0.ok, true);
+      assert.equal(sh0.pinned, true);
+      assert.equal(sh0.id, 21n);
+      assert.equal(sh0.yOffsetQ4, 0n);
+      // Push-up offset & unsorted rejection
+      const shPush = vl.stickyHeader([
+        { id: 10, top: 1000, height: 400 },
+        { id: 20, top: 2000, height: 400 },
+      ], 1800);
+      assert.equal(shPush.id, 10n);
+      assert.equal(shPush.yOffsetQ4, -200n);
+      assert.equal(vl.stickyHeader([{ id: 1, top: 500, height: 100 }, { id: 2, top: 400, height: 100 }], 450).ok, false);
+      // 2. VarList init, anchored height update, window query & AM_ERR_VIEWPORT_ROWS clearing all 6 out fields!
+      assert.equal(vl.init(0, 1600), -1);
+      assert.equal(vl.init(4097, 1600), -1);
+      assert.equal(vl.init(1000, 1600), 0);
+      const pagesAfterInit1 = aw.memory.buffer.byteLength / 65536;
+      const upd = vl.setHeightAnchored(2, 2400, 5, 8000, 4800);
+      assert.equal(upd.ok, true);
+      assert.equal(upd.delta, 800n);
+      assert.equal(upd.newScrollQ4, 8800n);
+      const win = vl.window(8800, 4800, 1);
+      assert.equal(win.ok, true);
+      assert.equal(win.firstIdx, 4);
+      assert.equal(win.endIdx, 9);
+      assert.equal(win.contentHQ4, 1600800n);
+      // Over-budget visible rows (> 256 = AM_MAX_LAZY_ROWS) -> fails closed & zeroes all 6 wasm_varlist_out fields!
+      assert.equal(vl.init(300, 16), 0);
+      assert.equal(aw.memory.buffer.byteLength / 65536, pagesAfterInit1, 'same-tier re-init reuses dedicated 64 KiB page');
+      const winBad = vl.window(0, 4800, 2);
+      assert.equal(winBad.ok, false);
+      const rawOut = new BigInt64Array(aw.memory.buffer, aw.am_wasm_varlist_out_ptr(), 6);
+      assert.deepEqual(Array.from(rawOut), [0n, 0n, 0n, 0n, 0n, 0n], 'error zeroes all 6 out fields');
+      // 3. Gesture reducers (AM_PRIM_DRAG=0, RELEASE=1, CANCEL=2, FINISH=3, SETTLED=4, OPEN=5, INSETS=6, RESET=7)
+      const p1 = vl.pullStep(0n, 0, 2048);
+      assert.equal(p1 & 7n, 2n);
+      assert.equal(p1 / 8n, 1024n);
+      assert.equal(vl.swipeStep(vl.swipeStep(0n, 0, 220, 400, 100), 7, 0, 400, 100), 0n);
+      const shOpen = vl.sheetStep(0n, 5, 0, 0, 1000, 0, 200, 100, false);
+      assert.equal(shOpen / 8n, 800n);
+      // 4. Destroy -> re-init same tier reuses dedicated 64 KiB page with zero additional memory.grow!
+      // 3b. JS wrapper rejects out-of-range integer arguments fail-closed (no silent u32/i32/i64 wraparound)
+      assert.equal(vl.init(4294967297, 1600), -1);
+      assert.equal(vl.init(-1, 1600), -1);
+      assert.equal(vl.window(0, 4800, -1).ok, false);
+      assert.equal(vl.window((1n << 64n) + 100n, 4800, 1).ok, false);
+      assert.equal(vl.setHeightAnchored(4294967296, 2400, 0, 0, 4800).ok, false);
+      assert.equal(vl.stickyHeader([{ id: 1, top: (1n << 64n) + 100n, height: 100 }], 200).ok, false);
+      aw.am_wasm_destroy();
+      assert.equal(aw.am_wasm_init(2, 0xffffffff, 0), 0);
+      assert.equal(vl.init(50, 1600), 0);
+      assert.equal(aw.memory.buffer.byteLength / 65536, pagesAfterInit1, 'init->destroy->init reuses 64 KiB page without growing');
+      aw.am_wasm_destroy();
+    }
     process.stdout.write(log);
   }
   nativeParity(tmp, firstRelease);

@@ -347,7 +347,7 @@ func xaeXatPrescanDef(f any, smap any) any {
 			return smap
 		} else {
 			low := stringDowncase(alStr(fname))
-			tpset := func() any { if pairp(hdr) { return xaeXatHdrTpsetLoop(alTail(hdr), map[any]any{}) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+			tpset := func() any { if pairp(hdr) { return xaeXatHdrTpsetLoop(alTail(hdr), map[any]any{}) }; return xaeImplicitTpset(smap) }()
 			after := alTail(alTail(alTail(f)))
 			hasRet := (pairp(after) &&
 				symbolp(alHead(after)) &&
@@ -467,7 +467,7 @@ func xaeXatAuditTopDef(f any, smap any) any {
 	} else {
 		args := alTail(f)
 		hinfo := xaeParseFnHdr(alHead(args))
-		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return xaeImplicitTpset(smap) }()
 		effset := alAt(hinfo, 4)
 		params := alHead(alTail(args))
 		after := alTail(alTail(args))
@@ -986,7 +986,7 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		_sh := xaeT18bChkHdrShorthand(alHead(args), alStr(fname), smap)
 		_cns := xaeValidateConstraints(cns, alStr(fname), smap)
 		_wcns := xaeT18bValidateWhereCons(wcons, alStr(fname), alAt(hinfo, 2), alAt(hinfo, 4), smap)
-		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return xaeImplicitTpset(smap) }()
 		effset := alAt(hinfo, 4)
 		pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset, effset)
 		params := alAt(pinfo, 0)
@@ -1420,7 +1420,7 @@ func xaeEvalCatchReturnD(args any, lenv any, genv any, d int64) (any, any) {
 
 // Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 // name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-// under `__xae_ffi:<name>`.
+// under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 // local
 func xaeEvalExternC(args any, genv any) (any, any) {
 	if (!(pairp(args) && symbolp(alHead(args)) && pairp(alTail(args)) && stringp(alHead(alTail(args))))) {
@@ -1439,6 +1439,7 @@ func xaeEvalExternC(args any, genv any) (any, any) {
 		}
 		prev := alMapGetOr(xaeGenvStructs(genv), alSym(key), nil)
 		_dup := func() any { if ((prev == nil) || alEqual(prev, sig)) { return true }; return xaeRaise(alCat("FFI error: duplicate extern-c binding ", alStr(aname), " with a different C symbol or signature")) }()
+		_nth := xaeT21aChkExternName(aname, xaeGenvStructs(genv))
 		msg := alCat("FFI error: cannot execute extern-c function '", alStr(aname), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)")
 		clo := xaeMakeCloTr(
 			[]any{alSym("_ffi_args")},
@@ -1705,7 +1706,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 	case alSym("module"):
 		return xaeRaise("Module error: module must be at top level")
 	case alSym("import"):
-		return xaeRaise("Module error: import must be at top level")
+		return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
 	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_plain-vec-p"), alSym("__xae_b_raw-f64-struct-p"), alSym("__xae_b_raw-i64-struct-p"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_>="), alSym("__xae_b_<"), alSym("__xae_b_numberp"):

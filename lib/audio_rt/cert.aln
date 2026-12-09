@@ -1,0 +1,689 @@
+;;; audio_rt.cert -- renders and validates the audio_rt Lean certificate files (docs/ALIEN-AUDIO-DSP-DESIGN.md
+;;; section 6.4): bench/verify/audio_rt/AdspCertificates.lean (from AdspModel.lean.in plus Wave 1 kernel
+;;; sections) and bench/verify/audio_rt/AdspHelpers.lean (extracted audio_rt.voice_alloc plus frozen
+;;; AdspHelpersContract.txt). Pure: callers read and write the files.
+(module audio_rt.cert
+  (export cert-namespace cert-banner cert-model-path cert-file-path cert-contract-path cert-kernel-sections
+          cert-required-theorems cert-required-kernel-theorems cert-theorem-names cert-missing-required
+          cert-missing-kernel-required cert-spec cert-source-violations cert-axioms-block cert-render
+          cert-helpers-file-path cert-helpers-contract-path cert-helpers-begin-marker cert-helpers-end-marker
+          cert-helpers-required-theorems cert-helpers-spec cert-helpers-violations cert-helpers-missing-required)
+
+  (import audio_rt.cert_emit :as ce)
+
+  ;; True when text begins with prefix.
+  (def- starts-with ((text str) (prefix str)) -> bool
+    (and (fx>= (len text) (len prefix)) (equal (sub text 0 (len prefix)) prefix)))
+
+  ;; True for an ASCII letter or `_`, which can start an ASCII Lean identifier or keyword.
+  (def- ident-start-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; True for an ASCII decimal digit.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True for an ASCII hexadecimal digit.
+  (def- hex-p ((b i64)) -> bool
+    (or (digit-p b) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
+
+  ;; True for a byte that can continue a Lean identifier (letters, digits, `_`, `'`, `!`, `?`).
+  (def- ident-byte-p ((b i64)) -> bool
+    (or (ident-start-p b) (digit-p b) (fx= b 39) (fx= b 33) (fx= b 63)))
+
+  ;; True when byte i of s is a UTF-8 continuation byte in [lo, hi].
+  (def- utf8-cont-p ((s str) (i i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i (len s)) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
+
+  ;; RFC 3629 UTF-8 byte length (1..4) of the codepoint at s[i..), or 0 when invalid or at end.
+  (def- utf8-char-len ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      0
+      (let ((c (byte s i)))
+        (cond
+          ((fx< c 128) 1)
+          ((and (fx>= c 194) (fx<= c 223)) (if (utf8-cont-p s (fx+ i 1) 128 191) 2 0))
+          ((fx= c 224) (if (and (utf8-cont-p s (fx+ i 1) 160 191) (utf8-cont-p s (fx+ i 2) 128 191)) 3 0))
+          ((fx= c 237) (if (and (utf8-cont-p s (fx+ i 1) 128 159) (utf8-cont-p s (fx+ i 2) 128 191)) 3 0))
+          ((and (fx>= c 225) (fx<= c 239))
+           (if (and (utf8-cont-p s (fx+ i 1) 128 191) (utf8-cont-p s (fx+ i 2) 128 191)) 3 0))
+          ((fx= c 240)
+           (if (and (utf8-cont-p s (fx+ i 1) 144 191) (utf8-cont-p s (fx+ i 2) 128 191)
+                    (utf8-cont-p s (fx+ i 3) 128 191)) 4 0))
+          ((fx= c 244)
+           (if (and (utf8-cont-p s (fx+ i 1) 128 143) (utf8-cont-p s (fx+ i 2) 128 191)
+                    (utf8-cont-p s (fx+ i 3) 128 191)) 4 0))
+          ((and (fx>= c 241) (fx<= c 243))
+           (if (and (utf8-cont-p s (fx+ i 1) 128 191) (utf8-cont-p s (fx+ i 2) 128 191)
+                    (utf8-cont-p s (fx+ i 3) 128 191)) 4 0))
+          (t 0)))))
+
+  ;; True when byte b is a digit of numeral radix kind (2, 8, 10 or 16).
+  (def- radix-digit-p ((b i64) (kind i64)) -> bool
+    (cond ((fx= kind 2) (or (fx= b 48) (fx= b 49)))
+          ((fx= kind 8) (and (fx>= b 48) (fx<= b 55)))
+          ((fx= kind 16) (hex-p b))
+          (t (digit-p b))))
+
+  ;; End of Lean 4.36.0 `takeDigitsFn` from i (`_` separators allowed before a digit), or -1 on lexical error.
+  (def- take-digits ((s str) (i i64) (n i64) (kind i64) (need bool)) -> i64
+    (cond ((and (fx< i n) (fx= (byte s i) 95)) (take-digits s (fx+ i 1) n kind t))
+          ((and (fx< i n) (radix-digit-p (byte s i) kind)) (take-digits s (fx+ i 1) n kind nil))
+          (need -1)
+          (t i)))
+
+  ;; End of Lean 4.36.0 optional scientific exponent from p, or -1 on lexical error.
+  (def- sci-exp ((s str) (p i64) (n i64) (bare-dot bool)) -> i64
+    (cond
+      ((fx< p 0) -1)
+      ((fx>= p n) p)
+      ((or (fx= (byte s p) 101) (fx= (byte s p) 69))
+       (let* ((q (fx+ p 1))
+              (q2 (if (and (fx< q n) (or (fx= (byte s q) 43) (fx= (byte s q) 45))) (fx+ q 1) q)))
+         (if (and (fx< q2 n) (digit-p (byte s q2))) (take-digits s q2 n 10 nil) -1)))
+      ((and bare-dot (ident-start-p (byte s p))) -1)
+      (t p)))
+
+  ;; End of Lean 4.36.0 decimal fraction/exponent tail after integer digits ending at d, or -1 on lexical error.
+  (def- decimal-tail ((s str) (d i64) (n i64)) -> i64
+    (cond
+      ((fx< d 0) -1)
+      ((fx>= d n) d)
+      ((and (fx= (byte s d) 46) (fx< (fx+ d 1) n) (fx= (byte s (fx+ d 1)) 46)) d)
+      ((fx= (byte s d) 46)
+       (if (and (fx< (fx+ d 1) n) (digit-p (byte s (fx+ d 1))))
+         (sci-exp s (take-digits s (fx+ d 1) n 10 nil) n nil)
+         (sci-exp s (fx+ d 1) n t)))
+      ((or (fx= (byte s d) 101) (fx= (byte s d) 69)) (sci-exp s d n nil))
+      (t d)))
+
+  ;; End of a Lean 4.36.0 numeric literal starting at digit i (`0b`/`0o`/`0x`, `_` separators, `.frac`, `e` exp), or -1.
+  (def- lean-numeral-end ((s str) (i i64) (n i64)) -> i64
+    (let ((c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (cond
+        ((and (fx= (byte s i) 48) (or (fx= c1 98) (fx= c1 66))) (take-digits s (fx+ i 2) n 2 t))
+        ((and (fx= (byte s i) 48) (or (fx= c1 111) (fx= c1 79))) (take-digits s (fx+ i 2) n 8 t))
+        ((and (fx= (byte s i) 48) (or (fx= c1 120) (fx= c1 88))) (take-digits s (fx+ i 2) n 16 t))
+        (t (decimal-tail s (take-digits s (fx+ i 1) n 10 nil) n)))))
+
+  ;; Advance past a run of ASCII decimal digits from i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (scan-digits s (fx+ i 1) n) i))
+
+  ;; End of the numeral starting at digit i, falling back to plain digits on malformed literals so following tokens scan.
+  (def- scan-lean-numeral ((s str) (i i64) (n i64)) -> i64
+    (let ((e (lean-numeral-end s i n))) (if (fx> e i) e (scan-digits s (fx+ i 1) n))))
+
+  ;; True when byte b is a direct Lean 4 char escape (`\\`, `\"`, `\'`, `\r`, `\n`, `\t`).
+  (def- quotable-p ((b i64)) -> bool
+    (or (fx= b 92) (fx= b 34) (fx= b 39) (fx= b 114) (fx= b 110) (fx= b 116)))
+
+  ;; Match a Lean 4 char literal at pos (where byte is `'`), returning one past the closing `'`, or -1.
+  (def- match-char-lit ((s str) (pos i64) (n i64)) -> i64
+    (let ((p1 (fx+ pos 1)))
+      (if (fx>= p1 n)
+        -1
+        (let ((c1 (byte s p1)))
+          (cond
+            ((fx= c1 92)
+             (if (fx>= (fx+ p1 1) n)
+               -1
+               (let ((c2 (byte s (fx+ p1 1))))
+                 (cond
+                   ((and (fx= c2 120) (fx<= (fx+ p1 5) n) (hex-p (byte s (fx+ p1 2)))
+                         (hex-p (byte s (fx+ p1 3))) (fx= (byte s (fx+ p1 4)) 39))
+                    (fx+ p1 5))
+                   ((and (fx= c2 117) (fx<= (fx+ p1 7) n) (hex-p (byte s (fx+ p1 2)))
+                         (hex-p (byte s (fx+ p1 3))) (hex-p (byte s (fx+ p1 4)))
+                         (hex-p (byte s (fx+ p1 5))) (fx= (byte s (fx+ p1 6)) 39))
+                    (fx+ p1 7))
+                   ((and (quotable-p c2) (fx< (fx+ p1 2) n) (fx= (byte s (fx+ p1 2)) 39)) (fx+ p1 3))
+                   (t -1)))))
+            ((fx= c1 39) -1)
+            (t
+             (let ((ul (utf8-char-len s p1)))
+               (if (and (fx> ul 0) (fx< (fx+ p1 ul) n) (fx= (byte s (fx+ p1 ul)) 39))
+                 (fx+ p1 (fx+ ul 1))
+                 -1))))))))
+
+  ;; End of an identifier continuation run from i.
+  (def- scan-ident-cont ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident-byte-p (byte s i))) (scan-ident-cont s (fx+ i 1) n) i))
+
+  ;; Left-to-right Lean 4.36.0 token scan collecting every ASCII-started identifier token (skipping char literals and
+  ;; numeric literals so `'a'def`, `!sorry`, and `1def` always emit `def` and `sorry` as standalone tokens).
+  (def- scan-ident-tokens ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((ident-start-p c)
+           (let ((e (scan-ident-cont s (fx+ i 1) n)))
+             (scan-ident-tokens s e n (cons (sub s i e) acc))))
+          ((digit-p c) (scan-ident-tokens s (scan-lean-numeral s i n) n acc))
+          ((fx= c 39)
+           (let ((ce (match-char-lit s i n)))
+             (scan-ident-tokens s (if (fx> ce 0) ce (fx+ i 1)) n acc)))
+          (t (scan-ident-tokens s (fx+ i 1) n acc))))))
+
+  ;; All ASCII-started identifier tokens in Lean code text.
+  (def- code-tokens ((text str)) -> (list str)
+    (scan-ident-tokens text 0 (len text) nil))
+
+  ;; True for a space, tab or carriage-return byte.
+  (def- blank-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13)))
+
+  ;; The index of the first non-blank byte at or after i.
+  (def- skip-blank ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (blank-byte-p (byte text i))) (skip-blank text (fx+ i 1)) i))
+
+  ;; One past the index of the last non-blank byte before end.
+  (def- back-blank ((text str) (end i64)) -> i64
+    (if (and (fx> end 0) (blank-byte-p (byte text (fx- end 1)))) (back-blank text (fx- end 1)) end))
+
+  ;; text without leading blanks.
+  (def- trim-left ((text str)) -> str
+    (sub text (skip-blank text 0) (len text)))
+
+  ;; text without trailing blanks.
+  (def- trim-right ((text str)) -> str
+    (sub text 0 (back-blank text (len text))))
+
+  ;; Split text into lines at each newline, from position i; a final line without a newline is kept.
+  (def- split-from ((text str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len text))
+      (reverse acc)
+      (let ((nl (string-find text "\n" i)))
+        (if (fx< nl 0)
+          (reverse (cons (sub text i (len text)) acc))
+          (split-from text (fx+ nl 1) (cons (sub text i nl) acc))))))
+
+  ;; The lines of text.
+  (def- split-lines ((text str)) -> (list str)
+    (split-from text 0 nil))
+
+  ;; The Lean namespace that holds the shared model and every kernel section.
+  (def cert-namespace () -> str "AdspCertificates")
+
+  ;; The hand-written shared model, relative to the repository root.
+  (def cert-model-path () -> str "bench/verify/audio_rt/AdspModel.lean.in")
+
+  ;; The generated certificate file, relative to the repository root.
+  (def cert-file-path () -> str "bench/verify/audio_rt/AdspCertificates.lean")
+
+  ;; The frozen statement contract: every definition and theorem statement of the model, maintained by hand.
+  (def cert-contract-path () -> str "bench/verify/audio_rt/AdspContract.txt")
+
+  ;; The theorems of design section 6.4 and of the template's segmented execution that the model must keep.
+  (def cert-required-theorems () -> (list str)
+    (list "exact_eval_eq_word_eval" "mask_range" "clamp_range" "modular_range" "cost_le_bound"
+          "segments_partition" "blocks_partition" "spaced_count_le" "segments_count_le" "cost_segments_le"
+          "cost_blocks_le" "runSeg_eq_runCall" "segLen_props" "split_invariant" "split_invariant_seq"
+          "block_step_frames" "block_inputs" "block_step_run" "segLen_end" "schedOk_runCall" "completions_count"
+          "cost_blocks_run" "schedule_when" "hist_run" "fade_start_replays" "starts_count" "cost_starts_run"
+          "unit_atomic" "schedule_staged" "ring_wrap_ok" "ring_no_overflow" "when_delta_ok" "ring_fifo"
+          "contents_pushN" "writes_invisible" "contents_release" "ring_protocol" "occ_refines" "slot_refines"
+          "drain_facts" "drain_within_prefix" "malformed_skipped" "drain_budget_stop" "drain_skipped"
+          "group_atomic" "applied_frames_monotone" "drain_exact" "schedule_on_time"))
+
+  ;; The required theorems (layout, access, work) of the four checked-in Wave 1 certified kernels.
+  (def cert-required-kernel-theorems () -> (list str) (ce/wave1-required-kernel-theorems))
+
+  ;; The theorem sections of the four checked-in Wave 1 certified kernels (`adsp_w1_gain_mix`,
+  ;; `adsp_w1_biquad8`, `adsp_w2_svf16`, and `adsp_w1_delay`), each declaring `<k>_layout_ok`,
+  ;; `<k>_access_in_bounds`, and `<k>_work_bound`.
+  (def cert-kernel-sections () -> (list str) (ce/wave1-kernel-sections))
+
+  ;; The generated-file banner that heads the rendered certificate.
+  (def cert-banner () -> str
+    (cat "-- GENERATED FILE, do not edit. audio_rt.cert (lib/audio_rt/cert.aln) renders it from\n"
+         "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
+         "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
+
+  ;; Bytes consumed by a top-level `/-` opener at o: Lean 4.36.0's `whitespace` lexer consumes `/-` and the
+  ;; immediately following UTF-8 character before entering `finishCommentBlock 1` (closing `/--/`, `/-/- -/` and
+  ;; `/-/-/` alike). When `/-` ends the line, the newline is that character, so 2 bytes advance to depth 1.
+  (def- opener-len ((line str) (o i64)) -> i64
+    (if (fx< (fx+ o 2) (len line))
+      (let ((ul (utf8-char-len line (fx+ o 2)))) (fx+ 2 (if (fx> ul 0) ul 1)))
+      2))
+
+  ;; The code of one line outside comments, given the block-comment depth it starts at: the code and the depth at
+  ;; the line's end. `--` starts a line comment; `/-` (docstrings included) opens a block comment (consuming the next
+  ;; UTF-8 character via `opener-len`) and `-/` closes one, nested as in Lean. A depth-0 `--` or `/-` glued to a
+  ;; preceding token (`//-`, `\/-`, `<--`, anything not at line start, right after a closed block comment, or after a
+  ;; blank byte) fails closed by emitting `xa_glued_comment_opener`. Closing depth 1 emits a separator space so tokens
+  ;; across a stripped block comment (`'a'/- -/def`, `omega/- -/def`) can never glue together.
+  (def- code-scan ((line str) (i i64) (depth i64) (acc str)) -> (pair str i64)
+    (if (fx> depth 0)
+      (let* ((o (string-find line "/-" i))
+             (c (string-find line "-/" i)))
+        (cond ((and (fx< o 0) (fx< c 0)) (cons acc depth))
+              ((and (fx>= o 0) (or (fx< c 0) (fx< o c))) (code-scan line (fx+ o 2) (fx+ depth 1) acc))
+              (t (code-scan line (fx+ c 2) (fx- depth 1) (if (fx= depth 1) (cat acc " ") acc)))))
+      (let* ((d (string-find line "--" i))
+             (o (string-find line "/-" i))
+             (k (cond ((fx< d 0) o) ((fx< o 0) d) ((fx< d o) d) (t o))))
+        (cond ((fx< k 0) (cons (cat acc (sub line i (len line))) 0))
+              ((not (or (fx= k i) (blank-byte-p (byte line (fx- k 1)))))
+               (cons (cat acc (sub line i k) " xa_glued_comment_opener ") 0))
+              ((fx= k d) (cons (cat acc (sub line i d)) 0))
+              (t (code-scan line (fx+ o (opener-len line o)) 1 (cat acc (sub line i o))))))))
+
+  ;; The code lines of text, comments removed and line structure kept, from block-comment depth depth.
+  (def- code-lines-from ((lines (list str)) (depth i64) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((r (code-scan (car lines) 0 depth "")))
+        (code-lines-from (cdr lines) (cdr r) (cons (car r) acc)))))
+
+  ;; The code lines of a certificate source: every line, with its comments removed.
+  (def- code-lines ((text str)) -> (list str)
+    (code-lines-from (split-lines text) 0 nil))
+
+  ;; The block-comment depth at the end of lines, from depth (0 when every block comment is closed).
+  (def- final-depth ((lines (list str)) (depth i64)) -> i64
+    (if (null lines) depth (final-depth (cdr lines) (cdr (code-scan (car lines) 0 depth "")))))
+
+  ;; The end of the identifier (identifier bytes and `.`) that starts at i in text.
+  (def- ident-end ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (or (ident-byte-p (byte text i)) (fx= (byte text i) 46))) (ident-end text (fx+ i 1)) i))
+
+  ;; The name after a line-initial `theorem `, or "" when the line declares no theorem.
+  (def- theorem-name ((line str)) -> str
+    (if (starts-with line "theorem ") (sub line 8 (ident-end line 8)) ""))
+
+  ;; Collect the names of line-initial theorem declarations in order.
+  (def- collect-names ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((nm (theorem-name (car lines))))
+        (collect-names (cdr lines) (if (equal nm "") acc (cons nm acc))))))
+
+  ;; The theorems a certificate source declares, in order: every code line that starts with `theorem `.
+  (def cert-theorem-names ((text str)) -> (list str)
+    (collect-names (code-lines text) nil))
+
+  ;; True when the left-trimmed line starts with keyword as a whole word (followed by a blank or the line end).
+  (def- keyword-line-p ((line str) (keyword str)) -> bool
+    (let ((tl (trim-left line)))
+      (and (starts-with tl keyword) (or (fx= (len tl) (len keyword)) (blank-byte-p (byte tl (len keyword)))))))
+
+  ;; Words no certificate source may contain in its code (comments are not code). Together with the forbidden
+  ;; characters and the layout rule that a declaration keyword starts only a top-level line, they exclude every
+  ;; modifier, `sorryAx`, `tactic_extension`, `register_try?_tactic`, the `xa_glued_comment_opener` scanner marker,
+  ;; and every Lean 4.36.0 Init command from `rv-forbidden-command-word-p` in `bench/verify/run_verify.aln` other
+  ;; than the four declaration forms.
+  (def- forbidden-tokens () -> (list str)
+    (list "import" "axiom" "sorry" "sorryAx" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
+          "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
+          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "section" "open" "export" "universe"
+          "variable" "include" "omit" "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix"
+          "infixl" "infixr" "prefix" "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd"
+          "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"
+          "coinductive" "unif_hint" "with_weak_namespace" "end_local_scope" "seal" "unseal" "init_quot"
+          "aux_def" "reprove" "add_decl_doc" "gen_injective_theorems" "unlock_limits"
+          "declare_bitwise_int_theorems" "declare_bitwise_uint_theorems" "declare_decidable_int_quantifiers"
+          "declare_decidable_uint_quantifiers" "declare_int_theorems" "declare_uint_theorems"
+          "simproc_pattern" "builtin_simproc_pattern" "cbv_simproc_pattern" "builtin_cbv_simproc_pattern"
+          "grind_pattern" "grind_annotated" "init_grind_norm" "reset_grind_attrs" "norm_cast_add_elim"
+          "register_sym_simp" "register_sym_dsimp" "register_tactic_tag" "register_try" "register_try?"
+          "register_try?_tactic" "tactic_extension" "register_error_explanation" "set_library_suggestions"
+          "assert_not_exists" "assert_not_imported" "deprecated_module" "deprecated_syntax" "docs_to_verso"
+          "recommended_spelling" "xa_glued_comment_opener"))
+
+  ;; Characters no certificate source may contain in its code: string literals (which could hide comment
+  ;; markers from the scans), guillemet identifiers, attributes, commands, and quotations.
+  (def- forbidden-chars () -> (list str)
+    (list "\"" "«" "»" "@[" "#" "`"))
+
+  ;; The forbidden words that occur in scanned code tokens, as violation messages.
+  (def- token-violations ((code-toks (list str)) (toks (list str)) (acc (list str))) -> (list str)
+    (cond ((null toks) (reverse acc))
+          ((not (null (member (car toks) code-toks)))
+           (token-violations code-toks (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
+          (t (token-violations code-toks (cdr toks) acc))))
+
+  ;; The forbidden characters that occur in code, as violation messages.
+  (def- char-violations ((code str) (cs (list str)) (acc (list str))) -> (list str)
+    (cond ((null cs) (reverse acc))
+          ((fx>= (string-find code (car cs) 0) 0)
+           (char-violations code (cdr cs) (cons (cat "forbidden character '" (car cs) "'") acc)))
+          (t (char-violations code (cdr cs) acc))))
+
+  ;; True when a top-level line declares one name: `def`, `structure`, `inductive`, or `theorem`, one space, and
+  ;; an identifier that starts with a letter or `_`.
+  (def- decl-line-p ((line str)) -> bool
+    (let ((k (cond ((starts-with line "def ") 4) ((starts-with line "structure ") 10)
+                   ((starts-with line "inductive ") 10) ((starts-with line "theorem ") 8) (t -1))))
+      (and (fx> k 0) (fx< k (len line)) (ident-start-p (byte line k)))))
+
+  ;; True when an indented code line starts a declaration, which would hide it from the theorem and contract scans.
+  (def- hidden-decl-p ((line str)) -> bool
+    (and (fx> (len line) 0) (blank-byte-p (byte line 0))
+         (or (keyword-line-p line "theorem") (keyword-line-p line "def") (keyword-line-p line "structure")
+             (keyword-line-p line "inductive"))))
+
+  ;; The declaration keywords. Lean also starts a declaration right after the previous command ends on the same
+  ;; line (`  omega theorem t : True := trivial`), where the theorem and contract scans would not see it.
+  (def- decl-keywords () -> (list str)
+    (list "theorem" "def" "structure" "inductive"))
+
+  ;; A code line without the keyword of a top-level declaration line (the whole line otherwise).
+  (def- after-decl-keyword ((line str)) -> str
+    (cond ((not (decl-line-p line)) line)
+          ((starts-with line "def ") (sub line 4 (len line)))
+          ((starts-with line "theorem ") (sub line 8 (len line)))
+          (t (sub line 10 (len line)))))
+
+  ;; The first of words that occurs in scanned identifier tokens, or "".
+  (def- first-word-in ((toks (list str)) (words (list str))) -> str
+    (cond ((null words) "")
+          ((not (null (member (car words) toks))) (car words))
+          (t (first-word-in toks (cdr words)))))
+
+  ;; The code lines between the namespace lines that break the layout rules: every top-level line declares one
+  ;; name, no indented line starts a declaration, and no declaration keyword occurs anywhere else in a line.
+  (def- layout-violations ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))) (not (decl-line-p (car lines))))
+           (layout-violations (cdr lines) (cons (cat "an unexpected top-level line: " (car lines)) acc)))
+          ((hidden-decl-p (car lines))
+           (layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
+          ((not (equal (first-word-in (code-tokens (after-decl-keyword (car lines))) (decl-keywords)) ""))
+           (layout-violations (cdr lines)
+                              (cons (cat "a declaration keyword that does not start a line: " (trim-left (car lines))) acc)))
+          (t (layout-violations (cdr lines) acc))))
+
+  ;; The code lines that are not blank, in order.
+  (def- nonblank ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((equal (trim-right (car lines)) "") (nonblank (cdr lines) acc))
+          (t (nonblank (cdr lines) (cons (trim-right (car lines)) acc)))))
+
+  ;; The lines strictly between the first and the last of lines.
+  (def- inner ((lines (list str))) -> (list str)
+    (if (or (null lines) (null (cdr lines))) nil (reverse (cdr (reverse (cdr lines))))))
+
+  ;; Join code lines with newlines.
+  (def- join-code ((lines (list str)) (acc str)) -> str
+    (if (null lines) acc (join-code (cdr lines) (cat acc (car lines) "\n"))))
+
+  ;; Violations of the certificate source rules for one model or kernel section, or nil. The rules look only at
+  ;; code (comments removed, every block comment closed): the first code line is `namespace AdspCertificates`
+  ;; and the last is `end AdspCertificates` (the words `namespace` and `end` occur nowhere else), every other
+  ;; top-level line declares one name with `def`, `structure`, `inductive`, or `theorem`, those keywords occur
+  ;; nowhere else (no indented or mid-line declaration), and no forbidden word or character occurs (no `import`,
+  ;; `axiom`, `variable`, attribute, command, or string literal). So every theorem is `AdspCertificates.<name>`,
+  ;; and the theorem and contract scans see exactly the declarations Lean elaborates.
+  (def cert-source-violations ((text str)) -> (list str)
+    (let* ((lines (code-lines text))
+           (code (join-code lines ""))
+           (code-toks (code-tokens code))
+           (ne (nonblank lines nil))
+           (inner-toks (code-tokens (join-code (inner ne) "")))
+           (ns (cat "namespace " (cert-namespace)))
+           (en (cat "end " (cert-namespace)))
+           (v-depth (if (fx= (final-depth (split-lines text) 0) 0) nil (list "an unterminated block comment")))
+           (v-ns (if (and (not (null ne)) (equal (car ne) ns) (equal (car (reverse ne)) en)
+                          (null (member "namespace" inner-toks))
+                          (null (member "end" inner-toks)))
+                   nil
+                   (list (cat "the code must be one '" ns "' ... '" en "' block")))))
+      (append v-depth
+              (append v-ns
+                      (append (layout-violations (inner ne) nil)
+                              (append (token-violations code-toks (forbidden-tokens) nil)
+                                      (char-violations code (forbidden-chars) nil)))))))
+
+  ;; The required theorems that names lacks, in order.
+  (def- missing-from ((req (list str)) (names (list str)) (acc (list str))) -> (list str)
+    (cond ((null req) (reverse acc))
+          ((null (member (car req) names)) (missing-from (cdr req) names (cons (car req) acc)))
+          (t (missing-from (cdr req) names acc))))
+
+  ;; The required shared-model theorems that a certificate source does not declare.
+  (def cert-missing-required ((text str)) -> (list str)
+    (missing-from (cert-required-theorems) (cert-theorem-names text) nil))
+
+  ;; The required Wave 1 kernel theorems that a rendered certificate does not declare.
+  (def cert-missing-kernel-required ((text str)) -> (list str)
+    (missing-from (cert-required-kernel-theorems) (cert-theorem-names text) nil))
+
+  ;; True when a line starts a declaration that belongs to the contract.
+  (def- spec-start-p ((line str)) -> bool
+    (or (starts-with line "def ") (starts-with line "structure ") (starts-with line "inductive ")
+        (starts-with line "theorem ")))
+
+  ;; Collapse every run of blanks and newlines in text to one space, from position i.
+  (def- squash-from ((text str) (i i64) (gap bool) (acc str)) -> str
+    (cond ((fx>= i (len text)) acc)
+          ((or (blank-byte-p (byte text i)) (fx= (byte text i) 10)) (squash-from text (fx+ i 1) t acc))
+          (t (squash-from text (fx+ i 1) nil
+                          (cat acc (if (and gap (fx> (len acc) 0)) " " "") (sub text i (fx+ i 1)))))))
+
+  ;; The index of the first `:=` at bracket depth 0 in text from i (`(`, `[`, `{`, and `⟨` nest), or -1.
+  (def- assign-at-depth0 ((text str) (i i64) (depth i64)) -> i64
+    (cond ((fx>= (fx+ i 1) (len text)) -1)
+          ((and (fx= depth 0) (fx= (byte text i) 58) (fx= (byte text (fx+ i 1)) 61)) i)
+          ((or (fx= (byte text i) 40) (fx= (byte text i) 91) (fx= (byte text i) 123))
+           (assign-at-depth0 text (fx+ i 1) (fx+ depth 1)))
+          ((or (fx= (byte text i) 41) (fx= (byte text i) 93) (fx= (byte text i) 125))
+           (assign-at-depth0 text (fx+ i 1) (fx- depth 1)))
+          ((starts-with (sub text i (len text)) "⟨") (assign-at-depth0 text (fx+ i 3) (fx+ depth 1)))
+          ((starts-with (sub text i (len text)) "⟩") (assign-at-depth0 text (fx+ i 3) (fx- depth 1)))
+          (t (assign-at-depth0 text (fx+ i 1) depth))))
+
+  ;; Scan code lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside
+  ;; a definition, and 3 inside a proof. A theorem statement ends at its first `:=` at bracket depth 0 (or at the
+  ;; next top-level code line); a definition runs to the next top-level code line.
+  (def- spec-scan ((lines (list str)) (mode i64) (cur str) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse (if (fx= mode 2) (cons (squash-from cur 0 nil "") acc) acc)))
+      ((and (fx= mode 1) (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))))
+       (spec-scan lines 0 "" (cons (squash-from cur 0 nil "") acc)))
+      ((fx= mode 1)
+       (let* ((c (cat cur "\n" (car lines)))
+              (k (assign-at-depth0 c 0 0)))
+         (if (fx>= k 0)
+           (spec-scan (cdr lines) 3 "" (cons (squash-from (sub c 0 k) 0 nil "") acc))
+           (spec-scan (cdr lines) 1 c acc))))
+      ((fx= mode 2)
+       (if (and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))))
+         (spec-scan lines 0 "" (cons (squash-from cur 0 nil "") acc))
+         (spec-scan (cdr lines) 2 (cat cur "\n" (car lines)) acc)))
+      ((spec-start-p (car lines))
+       (if (starts-with (car lines) "theorem ")
+         (let ((k (assign-at-depth0 (car lines) 0 0)))
+           (if (fx>= k 0)
+             (spec-scan (cdr lines) 3 "" (cons (squash-from (sub (car lines) 0 k) 0 nil "") acc))
+             (spec-scan (cdr lines) 1 (car lines) acc)))
+         (spec-scan (cdr lines) 2 (car lines) acc)))
+      (t (spec-scan (cdr lines) mode cur acc))))
+
+  ;; Join entries, one per line.
+  (def- join-lines ((xs (list str)) (acc str)) -> str
+    (if (null xs) acc (join-lines (cdr xs) (cat acc (car xs) "\n"))))
+
+  ;; The statement contract of a certificate source: every definition's code and every theorem statement, in
+  ;; order, one per line with whitespace collapsed and comments removed. Proofs are not part of it, so any change
+  ;; to what the model claims, or to the definitions its claims use, changes the contract.
+  (def cert-spec ((text str)) -> str
+    (join-lines (spec-scan (code-lines text) 0 "" nil) ""))
+
+  ;; Render one `#print axioms` line per name.
+  (def- axioms-lines ((names (list str)) (acc str)) -> str
+    (if (null names)
+      acc
+      (axioms-lines (cdr names) (cat acc "#print axioms " (cert-namespace) "." (car names) "\n"))))
+
+  ;; The axiom audit block: a comment line, then one `#print axioms` line per theorem in order.
+  (def cert-axioms-block ((names (list str))) -> str
+    (axioms-lines names "-- Axiom audit: one report for every theorem above.\n"))
+
+  ;; Join the kernel sections, each preceded by a blank line.
+  (def- join-sections ((sections (list str)) (acc str)) -> str
+    (if (null sections) acc (join-sections (cdr sections) (cat acc "\n" (car sections)))))
+
+  ;; The certificate file: the banner, the model, every kernel section in order, then the axiom audit block for
+  ;; all of their theorems.
+  (def cert-render ((model str) (sections (list str))) -> str
+    (let* ((body (cat (cert-banner) "\n" model (join-sections sections "")))
+           (names (cert-theorem-names body)))
+      (cat body "\n" (cert-axioms-block names))))
+
+  ;; Path of the extracted-helpers Lean proof file, relative to repository root.
+  (def cert-helpers-file-path () -> str "bench/verify/audio_rt/AdspHelpers.lean")
+
+  ;; Path of the frozen statement contract for AdspHelpers.lean, relative to repository root.
+  (def cert-helpers-contract-path () -> str "bench/verify/audio_rt/AdspHelpersContract.txt")
+
+  ;; Opening delimiter marker surrounding the mechanically extracted voice_alloc region in AdspHelpers.lean.
+  (def cert-helpers-begin-marker () -> str "-- BEGIN EXTRACTED VOICE_ALLOC\n")
+
+  ;; Closing delimiter marker surrounding the mechanically extracted voice_alloc region in AdspHelpers.lean.
+  (def cert-helpers-end-marker () -> str "-- END EXTRACTED VOICE_ALLOC\n")
+
+  ;; Required headline theorems in AdspHelpers.lean (design section 6.4).
+  (def cert-helpers-required-theorems () -> (list str)
+    (list "voice_alloc_unique" "voice_alloc_bounded" "voice_alloc_steals_oldest"))
+
+  ;; Forbidden tokens inside the hand-written proof body of AdspHelpers.lean (excludes the allowlisted
+  ;; `open AlienPrelude`, `section ExtractedProofs`, `variable [AValModel]`, `end ExtractedProofs` lines which
+  ;; are checked verbatim by helper-layout-violations).
+  (def- helpers-forbidden-tokens () -> (list str)
+    (list "import" "axiom" "sorry" "sorryAx" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
+          "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
+          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "export" "universe" "include" "omit"
+          "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix" "infixl" "infixr" "prefix"
+          "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd" "run_meta" "run_elab" "simproc"
+          "dsimproc" "initialize" "builtin_initialize" "opaque_def" "coinductive" "unif_hint"
+          "with_weak_namespace" "end_local_scope" "seal" "unseal" "init_quot" "aux_def" "reprove" "add_decl_doc"
+          "gen_injective_theorems" "unlock_limits" "declare_bitwise_int_theorems" "declare_bitwise_uint_theorems"
+          "declare_decidable_int_quantifiers" "declare_decidable_uint_quantifiers" "declare_int_theorems"
+          "declare_uint_theorems" "simproc_pattern" "builtin_simproc_pattern" "cbv_simproc_pattern"
+          "builtin_cbv_simproc_pattern" "grind_pattern" "grind_annotated" "init_grind_norm" "reset_grind_attrs"
+          "norm_cast_add_elim" "register_sym_simp" "register_sym_dsimp" "register_tactic_tag" "register_try"
+          "register_try?" "register_try?_tactic" "tactic_extension" "register_error_explanation"
+          "set_library_suggestions" "assert_not_exists" "assert_not_imported" "deprecated_module"
+          "deprecated_syntax" "docs_to_verso" "recommended_spelling" "xa_glued_comment_opener"))
+
+  ;; Allowlisted non-declaration structural lines permitted inside AdspHelpers proof body.
+  (def- helper-allowed-line-p ((line str)) -> bool
+    (or (equal line "open AlienPrelude")
+        (equal line "section ExtractedProofs")
+        (equal line "variable [AValModel]")
+        (equal line "end ExtractedProofs")))
+
+  ;; True when a non-allowlisted line contains a scope/binder token anywhere (`variable`, `open`, `section`,
+  ;; `namespace`, `end`).
+  (def- helper-scope-word-p ((line str)) -> bool
+    (not (equal (first-word-in (code-tokens line) (list "variable" "open" "section" "namespace" "end")) "")))
+
+  ;; Validate every line strictly between `namespace AdspHelpers` and `end AdspHelpers` in the proof tail. An
+  ;; allowlisted line followed by an indented code line is rejected: Lean would continue that command there.
+  (def- helper-layout-violations ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((and (helper-allowed-line-p (car lines)) (not (null (cdr lines))) (fx> (len (car (cdr lines))) 0)
+            (blank-byte-p (byte (car (cdr lines)) 0)))
+       (helper-layout-violations (cdr lines) (cons (cat "an indented continuation of: " (car lines)) acc)))
+      ((helper-allowed-line-p (car lines))
+       (helper-layout-violations (cdr lines) acc))
+      ((and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))) (not (decl-line-p (car lines))))
+       (helper-layout-violations (cdr lines) (cons (cat "unexpected top-level line: " (car lines)) acc)))
+      ((hidden-decl-p (car lines))
+       (helper-layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
+      ((not (equal (first-word-in (code-tokens (after-decl-keyword (car lines))) (decl-keywords)) ""))
+       (helper-layout-violations (cdr lines)
+                                 (cons (cat "a declaration keyword that does not start a line: " (trim-left (car lines))) acc)))
+      ((helper-scope-word-p (car lines))
+       (helper-layout-violations (cdr lines) (cons (cat "forbidden scope/binder word in: " (trim-left (car lines))) acc)))
+      (t (helper-layout-violations (cdr lines) acc))))
+
+  ;; Split `post` (after END marker) into (proof-body . axiom-tail) at the first `\nend AdspHelpers\n`
+  ;; (validated to be the unique namespace end; anything after must be only `#print axioms` lines).
+  (def- split-helpers-post ((post str)) -> (pair str str)
+    (let ((k (string-find post "\nend AdspHelpers\n" 0)))
+      (if (fx< k 0)
+        (cons post "")
+        (cons (sub post 0 (fx+ k 17)) (sub post (fx+ k 17) (len post))))))
+
+  ;; Extract the proof-body portion of AdspHelpers.lean (after END marker, through `end AdspHelpers`), or "".
+  (def- helpers-proof-body ((text str)) -> str
+    (let* ((bm (cert-helpers-begin-marker))
+           (em (cert-helpers-end-marker))
+           (bi (string-find text bm 0))
+           (ei (if (fx< bi 0) -1 (string-find text em (fx+ bi (len bm))))))
+      (if (or (fx< bi 0) (fx< ei 0))
+        ""
+        (car (split-helpers-post (sub text (fx+ ei (len em)) (len text)))))))
+
+  ;; Compute the frozen statement contract of AdspHelpers.lean's proof tail (all helper definitions and
+  ;; theorem statements, comments stripped and whitespace normalized).
+  (def cert-helpers-spec ((text str)) -> str
+    (let ((body (helpers-proof-body text)))
+      (if (equal body "") "" (cert-spec body))))
+
+  ;; Required helper theorems missing from AdspHelpers.lean's comment-stripped proof body.
+  (def cert-helpers-missing-required ((text str)) -> (list str)
+    (missing-from (cert-helpers-required-theorems) (cert-theorem-names (helpers-proof-body text)) nil))
+
+  ;; Expected `#print axioms AdspHelpers.<name>` lines for every theorem in `names`.
+  (def- helpers-axioms-lines ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (helpers-axioms-lines (cdr names) (cons (cat "#print axioms AdspHelpers." (car names)) acc))))
+
+  ;; Validate all rules on AdspHelpers.lean against the freshly extracted voice_alloc Lean text:
+  ;; 1) unique BEGIN/END markers with comment-only header before BEGIN,
+  ;; 2) byte-exact equality of the delimited region with `extracted`,
+  ;; 3) closed comments, exact `namespace AdspHelpers ... end AdspHelpers` proof body, only allowlisted
+  ;;    `open AlienPrelude` / `section ExtractedProofs` / `variable [AValModel]` / `end ExtractedProofs`,
+  ;;    no `import`, `sorry`, `axiom`, string literals, or hidden declarations/variables,
+  ;; 4) exact `#print axioms AdspHelpers.<thm>` tail matching every theorem in order, and
+  ;; 5) every required headline theorem present.
+  (def cert-helpers-violations ((text str) (extracted str)) -> (list str)
+    (let* ((bm (cert-helpers-begin-marker))
+           (em (cert-helpers-end-marker))
+           (bi (string-find text bm 0))
+           (bi2 (if (fx< bi 0) -1 (string-find text bm (fx+ bi (len bm)))))
+           (ei (if (fx< bi 0) -1 (string-find text em (fx+ bi (len bm)))))
+           (ei2 (if (fx< ei 0) -1 (string-find text em (fx+ ei (len em))))))
+      (cond
+        ((or (fx< bi 0) (fx< ei 0) (fx>= bi2 0) (fx>= ei2 0))
+         (list "missing or duplicate BEGIN/END EXTRACTED VOICE_ALLOC markers"))
+        (t
+         (let* ((pre (sub text 0 bi))
+                (mid (sub text (fx+ bi (len bm)) ei))
+                (post (sub text (fx+ ei (len em)) (len text)))
+                (sp (split-helpers-post post))
+                (body (car sp))
+                (tail (cdr sp))
+                (v-pre (if (and (fx= (final-depth (split-lines pre) 0) 0) (null (nonblank (code-lines pre) nil)))
+                         nil (list "non-comment code before BEGIN EXTRACTED VOICE_ALLOC")))
+                (v-mid (if (equal mid extracted) nil
+                         (list "extracted VOICE_ALLOC region differs from fresh alien-lean output")))
+                (blines (code-lines body))
+                (bcode (join-code blines ""))
+                (bcode-toks (code-tokens bcode))
+                (bne (nonblank blines nil))
+                (binner-toks (code-tokens (join-code (inner bne) "")))
+                (v-bdepth (if (fx= (final-depth (split-lines body) 0) 0) nil
+                            (list "unterminated block comment in proof body")))
+                (v-bns (if (and (not (null bne)) (equal (car bne) "namespace AdspHelpers")
+                                (equal (car (reverse bne)) "end AdspHelpers")
+                                (null (member "namespace" binner-toks)))
+                         nil (list "proof body must be one 'namespace AdspHelpers' ... 'end AdspHelpers' block")))
+                (v-blayout (helper-layout-violations (inner bne) nil))
+                (v-btoks (token-violations bcode-toks (helpers-forbidden-tokens) nil))
+                (v-bchars (char-violations bcode (forbidden-chars) nil))
+                (tlines (nonblank (code-lines tail) nil))
+                (want-ax (helpers-axioms-lines (cert-theorem-names body) nil))
+                (v-tail (if (and (fx= (final-depth (split-lines tail) 0) 0) (equal tlines want-ax))
+                          nil (list "axiom audit tail does not match declared theorems exactly")))
+                (v-req (let ((ms (cert-helpers-missing-required text)))
+                         (if (null ms) nil (list (cat "missing required helper theorem '" (car ms) "'"))))))
+           (append v-pre (append v-mid (append v-bdepth (append v-bns
+             (append v-blayout (append v-btoks (append v-bchars (append v-tail v-req))))))))))))))

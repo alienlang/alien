@@ -107,25 +107,55 @@
                      (= (len elems) (at targets 1))) "unsupported table initializer")
           (at targets 0))))))
 
-;; The public ABI is exact, not a required subset.
+;; The public ABI is exact, not a required subset. Dev adds hot reload, AMDP
+;; delta application and the AmDevTape gesture-replay entrypoints.
 (def- expected-exports ((dev bool)) -> (list str)
   (let ((base (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap"
                     "load_bytecode" "step" "provide_measures" "commit" "abort" "emit_recovery_reset"
                     "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch"
-                    "committed_frame_seq")))
-    (prefix-names "am_wasm_" (if dev (cons "hot_reload" base) base))))
+                    "committed_frame_seq"
+                    "anim_start_spring" "anim_retarget_spring" "anim_cancel"
+                    "anim_active_count" "anim_tick" "anim_out_ptr"
+                    "ambs_admit_direct" "ambs_commit_direct"
+                    "ambs_feed" "ambs_commit" "ambs_abort"
+                    "varlist_out_ptr" "varlist_init" "varlist_set_height_anchored"
+                    "varlist_window" "prim_sticky_header"
+                    "prim_pull_step" "prim_sheet_step" "prim_swipe_step")))
+    (prefix-names "am_wasm_"
+      (if dev
+        (append (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count"
+                      "tape_replay_reload") base)
+        base))))
 
 ;; Exact wasm32 signatures, with 7e = i64 token and 7f = i32.
 (def- abi-type ((name str)) -> (tuple str str)
   (let ((args
           (cond
             ((equal name "am_wasm_init") "7f7f7f")
-            ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step")) "7f")
+            ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step"
+                              "am_wasm_anim_cancel" "am_wasm_anim_tick"
+                              "am_wasm_ambs_admit_direct" "am_wasm_ambs_feed")) "7f")
+            ((equal name "am_wasm_anim_start_spring") "7f7f7f7c7c7c7c7c")
+            ((equal name "am_wasm_anim_retarget_spring") "7f7c")
             ((includes name '("am_wasm_provide_measures" "am_wasm_abort")) "7e7f")
             ((equal name "am_wasm_commit") "7e")
-            ((equal name "am_wasm_hot_reload") "7f7f")
-            (t ""))))
-    (tuple args (if (equal name "am_wasm_destroy") "" "7f"))))
+            ((includes name '("am_wasm_hot_reload" "am_wasm_apply_delta" "am_wasm_tape_replay_reload"
+                              "am_wasm_ambs_commit_direct" "am_wasm_ambs_commit"
+                              "am_wasm_varlist_init")) "7f7f")
+            ((equal name "am_wasm_hot_reload_live") "7f7f7f")
+            ((equal name "am_wasm_varlist_set_height_anchored") "7f7f7f7e7e")
+            ((equal name "am_wasm_varlist_window") "7e7e7f")
+            ((equal name "am_wasm_prim_sticky_header") "7f7e")
+            ((equal name "am_wasm_prim_pull_step") "7e7f7e")
+            ((equal name "am_wasm_prim_sheet_step") "7e7f7e7e7e7e7e7e7f")
+            ((equal name "am_wasm_prim_swipe_step") "7e7f7e7e7e")
+            (t "")))
+        (ret
+          (cond
+            ((equal name "am_wasm_destroy") "")
+            ((includes name '("am_wasm_prim_pull_step" "am_wasm_prim_sheet_step" "am_wasm_prim_swipe_step")) "7e")
+            (t "7f"))))
+    (tuple args ret)))
 
 ;; Validate the exact export names, kinds and linked types.
 (def- check-exports ((b str) (p i64) (n i64) (expected (list str)) (mem bool)
@@ -155,7 +185,7 @@
   (let ((op (byte b p)) (q (+ p 1)))
     (cond
       ((or (= op 2) (= op 3) (= op 4))
-       (need (includes (byte b q) '(64 126 127)) "unsupported block type")
+       (need (includes (byte b q) '(64 124 125 126 127)) "unsupported block type")
        (tuple op 0 0 (+ q 1)))
       ((includes op '(12 13 16 32 33 34 35 36 63 64))
        (let ((x (leb b q))) (tuple op (at x 0) 0 (at x 1))))
@@ -166,15 +196,22 @@
          (tuple op (at ix 0) 0 (at ix 1))))
       ((= op 65) (tuple op q 0 (skip-leb b q 5)))
       ((= op 66) (tuple op 0 0 (skip-leb b q 10)))
+      ((= op 67) (tuple op 0 0 (+ q 4)))
+      ((= op 68) (tuple op 0 0 (+ q 8)))
       ((= op 252)
-       (let* ((subop (leb b q)) (x (leb b (at subop 1))))
-         (need (and (includes (at subop 0) '(10 11)) (= 0 (at x 0))) "unsupported prefixed instruction")
-         (if (= (at subop 0) 10)
-           (let ((y (leb b (at x 1))))
-             (need (= 0 (at y 0)) "unsupported memory.copy index") (tuple op 0 0 (at y 1)))
-           (tuple op 0 0 (at x 1)))))
-      ((or (includes op '(0 1 5 11 15 26 27 167 172 173 192 193 194 195 196))
-           (and (>= op 69) (<= op 90)) (and (>= op 103) (<= op 138))) (tuple op 0 0 q))
+       (let ((subop (leb b q)))
+         (if (<= (at subop 0) 7)
+           (tuple op 0 0 (at subop 1))
+           (let ((x (leb b (at subop 1))))
+             (need (and (includes (at subop 0) '(10 11)) (= 0 (at x 0))) "unsupported prefixed instruction")
+             (if (= (at subop 0) 10)
+               (let ((y (leb b (at x 1))))
+                 (need (= 0 (at y 0)) "unsupported memory.copy index") (tuple op 0 0 (at y 1)))
+               (tuple op 0 0 (at x 1)))))))
+      ;; Scalar numeric compare (69..102), arithmetic (103..166), and conversions (167..191):
+      ;; strictly non-memory, non-table, non-control-flow Wasm core opcodes.
+      ((or (includes op '(0 1 5 11 15 26 27 192 193 194 195 196))
+           (and (>= op 69) (<= op 191))) (tuple op 0 0 q))
       (t (error (cat "wasm audit: unsupported opcode " (str op)))))))
 
 ;; Stack arithmetic uses only nonnegative signed i32 constants. Check the
@@ -201,42 +238,71 @@
 
 ;; Account for all calls and reject stack pointer accesses outside the
 ;; recognized entry and restore sequences. The frame local must stay fixed.
+;; blks tracks enclosing structured block opcodes (2=block, 3=loop, 4=if).
+;; rst tracks stack-restore state:
+;;   0 = frame live (reachable)
+;;   1 = exact +size restore emitted (only pure return-value ops + return / level-0 end)
+;;   2 = statically unreachable tail after return / unreachable / unconditional br/br_table
+;;       (only end/else/unreachable allowed; loop-end stays 2 since br to loop jumps to head).
 (def- scan-body ((b str) (p i64) (id i64) (frame (tuple i64 i64 i64 i64))
                  (prev (list (tuple i64 i64 i64 i64))) (edges (map i64 bool))
                  (types (vec (tuple str str))) (ft (vec i64)) (table (list i64))
-                 (level i64) (restored bool)) -> (map i64 bool)
+                 (blks (list i64)) (rst i64)) -> (map i64 bool)
   (let* ((x (instruction b p)) (op (at x 0)) (arg (at x 1)) (q (at x 3))
+         (level (len blks))
          (size (at frame 0)) (local (at frame 1)) (adjusted (= (at frame 3) 1)))
     (need (<= q (len b)) "instruction crosses function body")
     (if (and (= op 11) (= level 0))
       (progn
         (need (= q (len b)) "trailing function instructions")
-        (need (or (not adjusted) restored) "missing stack restore at exit")
+        (need (or (not adjusted) (= rst 1) (= rst 2)) "missing stack restore at exit")
         edges)
-      (let* ((next-level (cond ((includes op '(2 3 4)) (+ level 1)) ((= op 11) (- level 1)) (t level)))
-           (next
-             (cond
-               ((= op 16) (need (< arg (len ft)) "bad direct call index") (put edges arg t))
-               ((= op 17)
-                (need (and (= 0 (at x 2)) (< arg (len types)) (not (null table)))
-                      "unknown indirect call type/table")
-                (indirect-edges id (at types arg) types ft table edges))
-               ((= op 35) (error "wasm audit: unexpected global read"))
-               ((= op 36) (need (and (= arg 0) adjusted (= level 0) (restore-p b prev local size))
-                                "unknown stack-pointer write") edges)
-               ((and (includes op '(33 34)) (= arg local))
-                (error "wasm audit: clobbered stack frame local"))
-               (t edges))))
-        ;; LLVM emits a single top-level epilogue in framed functions. Forbid
-        ;; any branch to the implicit function label or an explicit return.
-        ;; After restoring, only straight-line return-value ops may follow.
-        (need (or (not adjusted) (not (or (= op 15) (and (includes op '(12 13 14)) (>= arg level)))))
+      (let* ((next-blks
+               (cond
+                 ((includes op '(2 3 4)) (cons op blks))
+                 ((= op 11) (need (not (null blks)) "unbalanced end") (cdr blks))
+                 (t blks)))
+             (next
+               (cond
+                 ((= op 16) (need (< arg (len ft)) "bad direct call index") (put edges arg t))
+                 ((= op 17)
+                  (need (and (= 0 (at x 2)) (< arg (len types)) (not (null table)))
+                        "unknown indirect call type/table")
+                  (indirect-edges id (at types arg) types ft table edges))
+                 ((= op 35) (error "wasm audit: unexpected global read"))
+                 ((= op 36)
+                  (need (and (= arg 0) adjusted (= rst 0) (restore-p b prev local size))
+                        "unknown stack-pointer write")
+                  edges)
+                 ((and (includes op '(33 34)) (= arg local))
+                  (error "wasm audit: clobbered stack frame local"))
+                 (t edges))))
+        ;; Branches targeting function exit without restoring are forbidden;
+        ;; explicit return (op 15) is permitted only in rst == 1 (after exact restore).
+        (need (or (not adjusted)
+                  (and (not (and (includes op '(12 13 14)) (>= arg level)))
+                       (or (not (= op 15)) (= rst 1))))
               "stack restore bypassed by early exit")
-        (need (or (not restored) (includes op '(32 65 66 113))) "control or side effect after stack restore")
+        ;; After restoring (rst == 1), only pure non-trapping return-value ops or return may follow.
+        (need (or (not (= rst 1)) (= op 15) (includes op '(32 65 66 69 70 71 113 114 116 118)))
+              "control or side effect after stack restore")
+        ;; After return/unreachable/unconditional branch (rst == 2), only block-closing ops may follow.
+        (need (or (not (= rst 2)) (includes op '(0 5 11)))
+              "code after return/branch")
         (need (or (= size 0) adjusted (and (not (= op 16)) (not (= op 17))))
               "call from a leaf red-zone frame")
-        (scan-body b q id frame (cons x (if (>= (len prev) 3) (list (car prev) (car (cdr prev))) prev))
-                   next types ft table next-level (or restored (= op 36)))))))
+        (let ((next-rst
+                (cond
+                  ((= op 36) 1)
+                  ((and (= rst 1) (= op 15)) 2)
+                  ((and (= rst 0) (includes op '(0 12 14))) 2)
+                  ((and (= rst 2) (= op 5)) 0)
+                  ((and (= rst 2) (= op 11))
+                   (if (and (not (null blks)) (= (car blks) 3)) 2 0))
+                  (t rst))))
+          (scan-body b q id frame
+                     (cons x (if (>= (len prev) 3) (list (car prev) (car (cdr prev))) prev))
+                     next types ft table next-blks next-rst))))))
 
 ;; A restore must write the saved frame base plus the original frame size.
 (def- restore-p ((b str) (prev (list (tuple i64 i64 i64 i64))) (local i64) (size i64)) -> bool
@@ -255,11 +321,11 @@
         (need (not (and matches (= i caller))) "indirect recursion is not bounded")
         (indirect-edges caller sig types ft (cdr table) (if matches (put edges i t) edges))))))
 
-;; Skip local declarations; only integer locals are needed by this engine.
+;; Skip local declarations (i32/i64 plus f32/f64 for freestanding am_anim).
 (def- skip-locals ((b str) (p i64) (n i64)) -> i64
   (if (= n 0) p
     (let* ((count (leb b p)) (ty (at count 1)))
-      (need (includes (byte b ty) '(126 127)) "unsupported local type")
+      (need (includes (byte b ty) '(124 125 126 127)) "unsupported local type")
       (skip-locals b (+ ty 1) (- n 1)))))
 
 ;; Length-frame binary slices and call names before hashing the witness.
@@ -278,32 +344,39 @@
           (witness-bytes b q q names (cons (framed callee) (cons (framed (sub b start p)) acc))))
         (witness-bytes b q start names acc)))))
 
-;; Linked guard witnesses for the reviewed LLVM code shape. These include the
-;; producers of the validated flat layout tree used by the recursive passes.
-;; Re-audit changed instructions before adding a new compiler/core witness.
+;; Linked guard witnesses for the reviewed LLVM -Oz -flto code shape. These
+;; include finish_turn (which inlines am_layout_run to produce the validated
+;; flat layout tree) and every bounded recursive traversal. Re-audit changed
+;; instructions before updating any compiler/core witness.
 (def- linked-witnesses ((dev bool)) -> (map str str)
-  (let ((base
-          (map "am_layout_run" "976157821c1900f4f9534a438ef043fbdf9d86303a8258942a34caa43c038733"
-               "conf_val" "7e8b6e0196419b490e619e90d897b44cbfb780a9bcc9583f10db4448aaff0d06"
-               "lay_assign_h" "1d28a5382304d797c58b4bb1be66b43a0c6a28ad8a4943486f0f43c2ca116f5c"
-               "lay_assign_w" "1b9595715da91adc6ba8016c988150345e7e62396abf432ac8b21012bf9f29a3"
-               "lay_build_roots" "bc5f83200b07eb0a93ed479435b4406ac696291ce2235aa0c52653e6fae2d99a"
-               "lay_fill" "e27f15f1a39eaf0b791b17775ceb793b2334df01488b42dae295378a2fc066ec"
-               "lay_fill_children" "21822f337f602985e61de3592b586914c387f8d0d2c89b252e9f13cda63ccd09"
-               "lay_intrinsic_h" "20f822ebe9f67998845940355749b18a59dde65b8072276591f5112d6a97b56f"
-               "lay_intrinsic_w" "ed40fa5f9002e2bad0cc99859a2532f901e0252441d3a869ee52851fc214cf69"
-               "lay_lists" "266b5043d249de5db6306584e1fd91d7f5267520ef66c5a433eba33a0df6aa11"
-               "lay_round1" "c4399b0363146cb425c397628c1c01c5cddd4baf4c3f46284652d8f3a5ff8a22"
-               "lay_round2" "b7a6d3f9b878beea3db78a39983d765d3836aae02611dcaf52c055724abfaa09"
-               "rec_match_children" "e9182c0c04f90855da75447d5370c8ad0d19ecc3aad46233412fb202e94f344d"
-               "rec_postorder_from" "a96981ba9aa5649fbc27a1b5efccadcf82a23e9cdc9b54a241107e8bf699f32e"
-               "rec_preorder_from" "7863a576e57ce43ad96a0645cba6a1a99a55d110d3f98f59ba2e2cf16d3d4eba"
-               "val_eq_rec" "832f6c4651a8e9e67373e19ae343f71b0bd60a7b93b493c27efcd4cb42086abb")))
-    (if dev
-      (put (put (put base "dec_direct" "b0a87e347fafa7d4987fdfcfef5c5074aaf634f8c241f92b983f5c9555fdca4f")
-                "dec_generic" "62ca7d53903fe728be7d7e98a229e34210a762258dd3c7804bc500f26ca00f86")
-           "enc_val" "e6c2cafeb3d6233318ff2b1b03095b2b82e73de5ce4afdb9d457692b8c1f98b5")
-      base)))
+  (if dev
+    (map "conf_val" "3742629db058b73994d79e6baa35c7477cdc9dc46fbf5dad14390c0f5e688718"
+         "dec_direct" "24d4ef65f421e9f78b5443ece07ae5f59095dc857136ac5733a025c8595fcb84"
+         "dec_generic" "64ec9ceb3a3369ded164b1f6e6e7d0cc09fbf02af17553f5bda1284b7b3208d6"
+         "enc_val" "df49268f5e28856ad4e34ac5f460b234d9e34b70452ae0b42b8e91d2539b655c"
+         "finish_turn" "8908b58495fdf8dc297b530db4c98e84f3fd4c51408cea7897ff80c589f5f94d"
+         "lay_assign_h" "06366607707b9ba9b6f9ef144676a5b26261ae65b134d7044934d8b57cdb2539"
+         "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
+         "lay_fill" "fe2dd3c978cb31b020c7f9a27694c98e6eee6994631a52bfd4b02f2211e9ebc4"
+         "lay_round1_iw" "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b"
+         "lay_round2_ih" "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c"
+         "mig_synth_default" "753be64549087ae638e2e44d7ff0c525368d8078f3385c0f77ae045fcdc193ee"
+         "mig_val" "e406a8f6159322584ed04f2f0d6f4924d630f67ba1221a20e174e11bf636080a"
+         "rec_match_children" "c45e23bcb581ddec468b46c84eb5cf25dcfe779eb083107c8a81e2c7507d65f5"
+         "rec_postorder_from" "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
+         "rec_preorder_from" "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
+         "val_eq_rec" "a614a3d3d42f7ed51ba9f420d8ae513a9e9eb38530d274171db6e5e3407365b9")
+    (map "conf_val" "766ed25b40a9610f3b5a9d10ef3b1d920537fa0b25f0742b85b03f7f005fc1ed"
+         "finish_turn" "15d7f1c0ca1a8dd18a879787254a6b9af3eea7d83f0333946b6473ab67dbf42c"
+         "lay_assign_h" "06366607707b9ba9b6f9ef144676a5b26261ae65b134d7044934d8b57cdb2539"
+         "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
+         "lay_fill" "686693e2c3166ef956357bb538f60cf0b4052991f93da33597ba1e3b4ed170fd"
+         "lay_round1_iw" "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b"
+         "lay_round2_ih" "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c"
+         "rec_match_children" "c45e23bcb581ddec468b46c84eb5cf25dcfe779eb083107c8a81e2c7507d65f5"
+         "rec_postorder_from" "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
+         "rec_preorder_from" "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
+         "val_eq_rec" "a614a3d3d42f7ed51ba9f420d8ae513a9e9eb38530d274171db6e5e3407365b9")))
 
 ;; Bind each bounded edge to verified linked instructions, not just a symbol.
 (def- check-witness ((proofs (map str str)) (left (map str str)) (name str) (b str) (entry i64)
@@ -326,7 +399,7 @@
       (apply vec (reverse out)))
     (let* ((id (- (len ft) n)) (item (sized code p)) (b (at item 0)) (locals (leb b 0))
            (entry (skip-locals b (at locals 1) (at locals 0))) (frame (prologue b entry))
-           (edges (scan-body b (at frame 2) id frame nil (map) types ft table 0 nil))
+           (edges (scan-body b (at frame 2) id frame nil (map) types ft table nil 0))
            (name (get-or names id ""))
            (left2 (check-witness proofs left name b entry names)))
       (need (or (not (has edges id)) (has proofs name)) (cat "unaudited recursive edge: " name))
@@ -338,20 +411,23 @@
 ;; frame. Walks without a local guard run only over the validated layout tree.
 (def- recursion-frames ((name str)) -> i64
   (cond
-    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
+    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic" "mig_val" "mig_synth_default")) 66)
     ((equal name "val_eq_rec") 258)
-    ((includes name '("lay_round1" "lay_intrinsic_w" "lay_assign_w" "lay_round2" "lay_intrinsic_h" "lay_assign_h")) 258)
+    ((includes name '("lay_fill" "lay_round1_iw" "lay_assign_w" "lay_round2_ih" "lay_assign_h")) 258)
     ((includes name '("rec_match_children" "rec_preorder_from" "rec_postorder_from")) 260)
     (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
 
 ;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
+;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
+;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "22b5d8cd2585da2dbf0d5ef9f5c15ce2a64991efd61285e68f1a258ac93a6b69")
-        (tuple "am_reconcile.c" "1a8e31728e09aaed2b956d6541e21ea8704a817c01a2696c7a9e412508d8df9b")
-        (tuple "am_vm.c" "e5d92662e3a3892a518a52aace274724002e09177a12f3b56076bea58789b288")
-        (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")))
+  (list (tuple "am_layout.c" "22520d68e2c28a2a31cf9f2d8e86f6498a97f08b911382a9930f691df2739f89")
+        (tuple "am_reconcile.c" "3f68bd3cc212719f0123df4ff14de14c22f726abe8ea3bdc57f348ef0dc0eadd")
+        (tuple "am_vm.c" "0467f66fd26f0cfc4ab3f1bba487f15d67ea5b32fd29e18f02f16713dd79c0b2")
+        (tuple "am_codec.c" "d6dda920fb9c1e97efc4f0189ec1505e9e8bf697dafc59c9ab5a11a31b8b77e5")
+        (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
@@ -359,6 +435,13 @@
     (let* ((pin (car pins)) (name (at pin 0)) (bytes (read-file (cat core "/" name))))
       (need (equal (s/bytes-to-hex (sha256 bytes)) (at pin 1)) (cat "re-audit recursion after changing " name))
       (check-bound-sources core (cdr pins)))))
+
+;; Check whether a function name survived linking (not inlined into its caller).
+(def- has-name ((ids (list i64)) (names (map i64 str)) (want str)) -> bool
+  (cond
+    ((null ids) nil)
+    ((equal (get-or names (car ids) "") want) t)
+    (t (has-name (cdr ids) names want))))
 
 ;; The layout cycle's two linked names were checked exactly once in bodies.
 (def- named-id ((ids (list i64)) (names (map i64 str)) (want str)) -> i64
@@ -425,7 +508,9 @@
     (check-exports ex (at ne 1) (at ne 0) (expected-exports dev) nil sig fn-types)
     (let* ((proofs (linked-witnesses dev))
            (linked (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs))
-           (graph (collapse-fill linked names))
+           (graph (if (has-name (map-keys names) names "lay_fill_children")
+                    (collapse-fill linked names)
+                    linked))
            (max-stack (at (longest (all-ids (len graph) nil) graph names (map) (map) 0) 0)))
       (need (<= max-stack 196608) (cat "stack budget exceeded: " (str max-stack)))
       max-stack)))
@@ -482,56 +567,62 @@
 
 (def- strip-custom-sections ((b str) (drop-name-sec bool)) -> str
   (let ((drop-names (if drop-name-sec
-                      '("producers" "name" "sourceMappingURL")
-                      '("producers" "sourceMappingURL"))))
+                      '("producers" "name" "sourceMappingURL" "target_features")
+                      '("producers" "sourceMappingURL" "target_features"))))
     (strip-custom-loop b 8 drop-names (list (sub b 0 8)))))
 
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (engine (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
-                    (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
-         (src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") engine)))
-         (flags (append (list cc "--target=wasm32" "-std=c11" "-Os" "-ffreestanding" "-fno-builtin"
-                              "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                              "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" (cat "-I" core))
-                        (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
+         (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
+                     (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
+         (aux-eng (list "am_ambp_stream.c" "am_anim.c" "am_layout_v2.c" "am_primitives.c"))
+         (core-src (prefix-names (cat core "/") core-eng))
+         (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
+         (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
+                                   "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
+                                   "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                                   (cat "-I" core))
+                             (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
+         (core-flags (append base-flags (list "-Oz" "-flto")))
+         (aux-flags (append base-flags (list "-Oz" "-flto")))
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    (let ((objects (compile-files src flags tmp nil)))
+    (let ((objects (append (compile-files aux-src aux-flags tmp nil)
+                           (compile-files core-src core-flags tmp nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                            "--strip-debug" "-o" wasm) objects)))
-    (check-bound-sources core (bound-sources))
-    (let* ((audited (read-file wasm))
-           (stack (audit audited dev))
-           (bytes (strip-custom-sections audited nil))
-           (stripped (cat tmp "/stripped_" file))
-           (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
-           (raw (len bytes))
-           (gz (len (command (list gzip "-6nc" stripped)))))
-      (need (<= raw (* 1024 (if dev 135 115))) "raw size budget exceeded")
-      (need (<= gz (* 1024 (if dev 56 48))) "gzip size budget exceeded")
-      (need (sh/mkdir-p out-dir) "cannot create output directory")
-      (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
-      (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
-      0)))
+                            "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
+  (check-bound-sources core (bound-sources))
+  (let* ((audited (read-file wasm))
+         (stack (audit audited dev))
+         (bytes (strip-custom-sections audited nil))
+         (stripped (cat tmp "/stripped_" file))
+         (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
+         (raw (len bytes))
+         (gz (len (command (list gzip "-6nc" stripped)))))
+    (need (<= raw (* 1024 (if dev 145 96))) "raw size budget exceeded")
+    (need (<= gz (* 1024 (if dev 60 44))) "gzip size budget exceeded")
+    (need (sh/mkdir-p out-dir) "cannot create output directory")
+    (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
+    (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
+    0)))
 
 ;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (engine (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c"))
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
-         (flags (list cc "--target=wasm32" "-std=c11" "-Os" "-flto" "-ffreestanding" "-fno-builtin"
+         (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DALIEN_TOUCH_RELEASE"
-                      "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
+                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                      "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
     (let ((objects (compile-files src flags tmp nil)))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                             "--strip-debug" "--lto-O3" "-o" wasm) objects)))
+                             "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
     (let* ((bytes (strip-custom-sections (read-file wasm) t))
            (stripped (cat tmp "/stripped_" file))
@@ -539,8 +630,8 @@
            (raw (len bytes))
            (gz (len (command (list gzip "-6nc" stripped)))))
       (need (and (>= raw 8) (equal (sub bytes 1 4) "asm") (= (byte bytes 0) 0)) "bad Wasm header")
-      (need (<= raw (* 1024 85)) "AOT core raw size budget exceeded")
-      (need (<= gz (* 1024 38)) "AOT core gzip size budget exceeded")
+      (need (<= raw (* 1024 76)) "AOT core raw size budget exceeded")
+      (need (<= gz (* 1024 34)) "AOT core gzip size budget exceeded")
       (need (sh/mkdir-p out-dir) "cannot create output directory")
       (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish AOT core Wasm")
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))

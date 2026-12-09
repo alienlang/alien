@@ -87,7 +87,7 @@
         (let* ((low (string-downcase (str fname)))
                (tpset (if (pairp hdr)
                         (xae-xat-hdr-tpset-loop (cdr hdr) (map))
-                        (get-or smap '__all_tparams (map))))
+                        (xae-implicit-tpset smap)))
                (after (cdr (cddr f)))
                (has-ret (and (pairp after) (symbolp (car after))
                              (equal (string-downcase (str (car after))) "->")
@@ -155,7 +155,7 @@
     t
     (let* ((args (cdr f))
            (hinfo (xae-parse-fn-hdr (car args)))
-           (tpset (if (pairp (car args)) (at hinfo 2) (get-or smap '__all_tparams (map))))
+           (tpset (if (pairp (car args)) (at hinfo 2) (xae-implicit-tpset smap)))
            (effset (at hinfo 4))
            (params (cadr args))
            (after (cddr args))
@@ -499,7 +499,7 @@
            (_sh (xae-t18b-chk-hdr-shorthand (car args) (str fname) smap))
            (_cns (xae-validate-constraints cns (str fname) smap))
            (_wcns (xae-t18b-validate-where-cons wcons (str fname) (at hinfo 2) (at hinfo 4) smap))
-           (tpset (if (pairp (car args)) (at hinfo 2) (get-or smap '__all_tparams (map))))
+           (tpset (if (pairp (car args)) (at hinfo 2) (xae-implicit-tpset smap)))
            (effset (at hinfo 4))
            (pinfo (xae-parse-params-with-reqs (cadr args) "defun" smap tpset effset))
            (params (at pinfo 0))
@@ -763,7 +763,7 @@
 
 ;; Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 ;; name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-;; under `__xae_ffi:<name>`.
+;; under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 (def- xae-eval-extern-c (args genv)
   (if (not (and (pairp args) (symbolp (car args)) (pairp (cdr args)) (stringp (cadr args))))
     (xae-raise "FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
@@ -780,6 +780,7 @@
                    t
                    (xae-raise (cat "FFI error: duplicate extern-c binding " (str aname)
                                    " with a different C symbol or signature"))))
+           (_nth (xae-t21a-chk-extern-name aname (xae-genv-structs genv)))
            (msg (cat "FFI error: cannot execute extern-c function '" (str aname)
                      "' (\"" csym "\") in alien-eval interpreter (compile with --out-obj)"))
            (clo (xae-make-clo-tr (list '_ffi_args) (list (list 'error msg))
@@ -929,7 +930,7 @@
     ((if-some when-some) (xae-t18-eval-some-d (string-downcase (str hd)) args lenv genv d))
     ((if-match when-match) (xae-t18-eval-ifmatch-d (string-downcase (str hd)) args lenv genv d))
     (module (xae-raise "Module error: module must be at top level"))
-    (import (xae-raise "Module error: import must be at top level"))
+    (import (xae-raise "Module error: (import ...) is only allowed at top level or inside (module ...)"))
     (__xa_vec_lit (values (apply vec args) genv))
     ((__xae_b_vec __xae_b_vecp __xae_b_vec-len __xae_b_vec-ref __xae_b_vec-set
       __xae_b_plain-vec-p __xae_b_raw-f64-struct-p __xae_b_raw-i64-struct-p

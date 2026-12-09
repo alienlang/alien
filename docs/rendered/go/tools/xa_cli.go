@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 38 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -236,6 +236,11 @@ func xacCompilerModules() XacStrlist {
 		"xa_air_rt_w1_data_bytes.aln",
 		"xa_air_rt_w1_data_poly.aln",
 		"xa_air_rt_w1_data_aead.aln",
+		"xa_air_rt_w1_data_blake2b.aln",
+		"xa_air_rt_w1_data_sha1.aln",
+		"xa_air_rt_w1_data_hmac.aln",
+		"xa_air_rt_w1_data_modexp.aln",
+		"xa_air_rt_w1_data_siv.aln",
 		"xa_air_rt_w1_sys.aln",
 		"xa_air_rt_w1_sys_gc.aln",
 		"xa_air_rt_w1_sys_gc_b.aln",
@@ -260,6 +265,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_air_opt_airh.aln",
 		"xa_air_opt_sroa.aln",
 		"xa_air_opt_ipa.aln",
+		"xa_air_opt_ipa_ret.aln",
 		"xa_air_opt_airl_a.aln",
 		"xa_air_opt_licm.aln",
 		"xa_air_opt_loop.aln",
@@ -302,6 +308,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_be_a64_selftest_b.aln",
 		"xa_be_wasm.aln",
 		"xa_be_wasm_isel.aln",
+		"xa_be_wasm_vec.aln",
 		"xa_comp_mac.aln",
 		"xa_comp_mac_struct.aln",
 		"xa_comp_newtype.aln",
@@ -355,6 +362,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_comp_modscope.aln",
 		"xa_comp_word.aln",
 		"xa_comp_aead_x64.aln",
+		"xa_comp_aead_simd_x64.aln",
 		"xa_comp_aead_a64.aln",
 		"xa_dwarf_cfi.aln",
 		"xa_dwarf.aln",
@@ -411,6 +419,12 @@ func xacFlagForKey(opts XacOpts, k string) string {
 		return "--link-lib"
 	} else if alEqual(k, "link-dirs-rev") {
 		return "--link-dir"
+	} else if alEqual(k, "a64-lse") {
+		if alEqual(alGet(opts, "a64-lse"), "off") {
+			return "--no-a64-lse"
+		} else {
+			return "--a64-lse"
+		}
 	} else {
 		return alCat("--", k)
 	}
@@ -519,6 +533,8 @@ func xacCheckOnlyConflictErr(opts XacOpts) any {
 		return "--check-only cannot be combined with --acr"
 	} else if alTruthy(alGet(opts, "lib")) {
 		return "--check-only cannot be combined with --lib"
+	} else if alTruthy(alGet(opts, "strict-c-abi")) {
+		return "--check-only cannot be combined with --strict-c-abi"
 	} else if (!(alGet(opts, "assemble") == nil)) {
 		return "--check-only cannot be combined with --assemble"
 	} else {
@@ -1014,7 +1030,7 @@ func xacAcrConflictErr(opts XacOpts) any {
 		((!(alGet(opts, "manifest") == nil)) ||
 			(!(alGet(opts, "minos") == nil)) ||
 			(!(alGet(opts, "sdk-version") == nil)))) {
-		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2"))
+		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types, --strict-c-abi and -O2"))
 	} else if (alTruthy(xacAcrObjTargetP(opts)) && alTruthy(alGet(opts, "no-typecheck"))) {
 		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --no-typecheck"))
 	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
@@ -1035,8 +1051,12 @@ func xacAcrConflictErr(opts XacOpts) any {
 		return alCons("cli", "--acr cannot be combined with --sandbox or --safe-jit")
 	} else if alTruthy(alGet(opts, "fast")) {
 		return alCons("compile", "--acr cannot be combined with --fast")
-	} else if (alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) {
-		return alCons("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+	} else if ((alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) &&
+		alTruthy(xacA64TargetP(opts))) {
+		return alCons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
+	} else if ((alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) &&
+		alTruthy(alGet(opts, "acr-rt-qos"))) {
+		return alCons("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao")
 	} else if (!(alGet(opts, "eval-fast") == nil)) {
 		return alCons("cli", "--acr cannot be combined with --eval-fast")
 	} else if (alTruthy(alGet(opts, "compile-daemon")) ||
@@ -1162,6 +1182,32 @@ func xacOutputModeCount(opts XacOpts) int64 {
 	return alWrap((func() any { if (!(alGet(opts, "bin") == nil)) { return 1 }; return 0 }() + alWrap((func() any { if (!(alGet(opts, "out-obj") == nil)) { return 1 }; return 0 }() + alWrap((func() any { if (!(alGet(opts, "link-exe") == nil)) { return 1 }; return 0 }() + alWrap((func() any { if (!(alGet(opts, "link-shared") == nil)) { return 1 }; return 0 }() + func() any { if (!(alGet(opts, "link-staticlib") == nil)) { return 1 }; return 0 }()))))))))
 }
 
+// Return the first active `--wasm-*` flag name in opts, or nil if none is set.
+// local
+func xacFirstWasmFlag(opts XacOpts) any {
+	if alTruthy(alGet(opts, "wasm-no-eh")) {
+		return "--wasm-no-eh"
+	} else if alTruthy(alGet(opts, "wasm-no-simd")) {
+		return "--wasm-no-simd"
+	} else if alTruthy(alGet(opts, "wasm-no-tail-call")) {
+		return "--wasm-no-tail-call"
+	} else if alTruthy(alGet(opts, "wasm-compact")) {
+		return "--wasm-compact"
+	} else if alTruthy(alGet(opts, "wasm-strip")) {
+		return "--wasm-strip"
+	} else if alTruthy(alGet(opts, "wasm-embedded")) {
+		return "--wasm-embedded"
+	} else if alTruthy(alGet(opts, "wasm-import-memory")) {
+		return "--wasm-import-memory"
+	} else if (!(alGet(opts, "wasm-min-pages") == nil)) {
+		return "--wasm-min-pages"
+	} else if (!(alGet(opts, "wasm-max-pages") == nil)) {
+		return "--wasm-max-pages"
+	} else {
+		return nil
+	}
+}
+
 // Return the first active multi-target/object/link flag name in opts, or nil if none is set.
 func xacFirstMtFlag(opts XacOpts) any {
 	if (!(alGet(opts, "out-obj") == nil)) {
@@ -1174,6 +1220,8 @@ func xacFirstMtFlag(opts XacOpts) any {
 		return "--link-staticlib"
 	} else if alTruthy(alGet(opts, "lib")) {
 		return "--lib"
+	} else if alTruthy(alGet(opts, "strict-c-abi")) {
+		return "--strict-c-abi"
 	} else if (!(alGet(opts, "lib-prefix") == nil)) {
 		return "--lib-prefix"
 	} else if (!(alGet(opts, "emit-header") == nil)) {
@@ -1190,6 +1238,14 @@ func xacFirstMtFlag(opts XacOpts) any {
 		return "--link-lib"
 	} else if (!(alGet(opts, "link-dirs-rev") == nil)) {
 		return "--link-dir"
+	} else if alTruthy(xacWasmFlagsP(opts)) {
+		return xacFirstWasmFlag(opts)
+	} else if (!(alGet(opts, "a64-lse") == nil)) {
+		if alEqual(alGet(opts, "a64-lse"), "off") {
+			return "--no-a64-lse"
+		} else {
+			return "--a64-lse"
+		}
 	} else {
 		return nil
 	}
@@ -1234,6 +1290,41 @@ func xacActiveNonCompileFlag(opts XacOpts) any {
 	}
 }
 
+// Reject modes that do not compile user code through a verified native backend.
+// local
+func xacVerifyIrConflictErr(opts XacOpts) any {
+	if alTruthy(alGet(opts, "verify-ir")) {
+		other := alOr(
+			xacActiveNonCompileFlag(opts),
+			func() any {
+				return alOr(
+					func() any { if alTruthy(alGet(opts, "check-only")) { return "--check-only" }; return nil }(),
+					func() any {
+						return alOr(
+							func() any { if alTruthy(alGet(opts, "assemble")) { return "--assemble" }; return nil }(),
+							func() any {
+								return alOr(
+									func() any { if alTruthy(alGet(opts, "acr")) { return "--acr" }; return nil }(),
+									func() any {
+										return func() any { if alTruthy(xacWasmTargetP(opts)) { return "--target wasm32" }; return nil }()
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(other) {
+			return alCons("cli", alCat("--verify-ir cannot be combined with ", other))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 // !caps: !exec
 func xacMtConflictErr(opts XacOpts) any {
@@ -1271,6 +1362,8 @@ func xacMtConflictErr(opts XacOpts) any {
 		return alCons("run", alCat("--run is not supported on ", tgt, " (cross-compiled artifact; run it on the target host)"))
 	} else if ((!(alGet(opts, "android-api") == nil)) && (!alTruthy(xacAndroidTargetP(opts)))) {
 		return alCons("cli", alCat("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got ", tgt))
+	} else if ((!(alGet(opts, "a64-lse") == nil)) && (!alTruthy(xacAnyA64TargetP(opts)))) {
+		return alCons("cli", alCat(func() any { if alEqual(alGet(opts, "a64-lse"), "off") { return "--no-a64-lse" }; return "--a64-lse" }(), " is only supported on AArch64 targets; got ", tgt))
 	} else if ((!(alGet(opts, "emit-modulemap") == nil)) && (alGet(opts, "emit-header") == nil)) {
 		return alCons("cli", "--emit-modulemap requires --emit-header <path>")
 	} else if (alTruthy(ios) && (!(alGet(opts, "link-exe") == nil))) {
@@ -1299,6 +1392,8 @@ func xacMtConflictErr(opts XacOpts) any {
 		return alCons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
 	} else if ((!(alGet(opts, "emit-header") == nil)) && (!alTruthy(xacObjModeP(opts)))) {
 		return alCons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+	} else if (alTruthy(alGet(opts, "strict-c-abi")) && (!alTruthy(xacObjModeP(opts)))) {
+		return alCons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
 	} else if (((!(alGet(opts, "link-libs-rev") == nil)) || (!(alGet(opts, "link-dirs-rev") == nil))) &&
 		(alGet(opts, "link-exe") == nil) &&
 		(alGet(opts, "link-shared") == nil)) {
@@ -1319,6 +1414,29 @@ func xacMtConflictErr(opts XacOpts) any {
 		return alCons("compile", alCat("--out-elf is not supported on ", tgt, " (", xacObjOnlyHint(opts), ")"))
 	} else {
 		return nil
+	}
+}
+
+// Apply ALIEN_A64_LSE=1|0 only for AArch64 compile invocations after non-compile mode conflict checks pass.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacApplyLseEnv(opts XacOpts) XacOpts {
+	if ((alGet(opts, "a64-lse") == nil) &&
+		(xacActiveNonCompileFlag(opts) == nil) &&
+		(!(alTruthy(alGet(opts, "check-only")))) &&
+		(!(alTruthy(alGet(opts, "assemble")))) &&
+		(!(alTruthy(alGet(opts, "help")))) &&
+		alTruthy(xacAnyA64TargetP(opts))) {
+		lseEnv := xacGetenv("ALIEN_A64_LSE")
+		if alEqual(lseEnv, "1") {
+			return alNarrow[XacOpts](alPut(opts, "a64-lse", "on"))
+		} else if alEqual(lseEnv, "0") {
+			return alNarrow[XacOpts](alPut(opts, "a64-lse", "off"))
+		} else {
+			return opts
+		}
+	} else {
+		return opts
 	}
 }
 
@@ -1346,19 +1464,10 @@ func xaCliMain() int64 {
 	} else {
 		return xacLetOkWith(
 			e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()),
-			(opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts00, "args")))),
+			(opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts0, "args")))),
 			func() any {
-				lseEnv := func() any { if (alGet(opts00, "a64-lse") == nil) { return xacGetenv("ALIEN_A64_LSE") }; return nil }()
-				opts0 := func() any {
-					if alEqual(lseEnv, "1") {
-						return alPut(opts00, "a64-lse", "on")
-					} else if alEqual(lseEnv, "0") {
-						return alPut(opts00, "a64-lse", "off")
-					} else {
-						return opts00
-					}
-				}()
 				sourceOutputErr := xacSourceOutputConflictErr(opts0)
+				irErr := xacVerifyIrConflictErr(opts0)
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {
 						return nil
@@ -1366,6 +1475,8 @@ func xaCliMain() int64 {
 						return alCons("cli", "--strict-types cannot be combined with --no-typecheck")
 					} else if alTruthy(sourceOutputErr) {
 						return alCons("cli", sourceOutputErr)
+					} else if alTruthy(irErr) {
+						return irErr
 					} else if (!(xacCheckOnlyConflictErr(opts0) == nil)) {
 						return alCons("cli", xacCheckOnlyConflictErr(opts0))
 					} else if (alTruthy(alGet(opts0, "native")) &&
@@ -1422,13 +1533,14 @@ func xaCliMain() int64 {
 				if (!(preErr == nil)) {
 					return xacErrOpts(opts0, alHead(preErr), alTail(preErr), 1, t0)
 				} else {
+					opts1 := xacApplyLseEnv(opts0)
 					mres := xacMatKeys(
-						func() any { if alTruthy(alGet(opts0, "fmt-in-place")) { return []any{"file-arg", "aln-file-arg", "jit-aln"} }; return []any{"file", "file-arg", "aln-file-arg", "jit-aln"} }(),
-						opts0,
+						func() any { if alTruthy(alGet(opts1, "fmt-in-place")) { return []any{"file-arg", "aln-file-arg", "jit-aln"} }; return []any{"file", "file-arg", "aln-file-arg", "jit-aln"} }(),
+						opts1,
 						nil,
 					)
 					if (alHead(mres) == nil) {
-						rc := xacErrOpts(opts0, "cli", alHead(alTail(mres)), 1, t0)
+						rc := xacErrOpts(opts1, "cli", alHead(alTail(mres)), 1, t0)
 						xacRmTempDir(alTail(alTail(mres)))
 						return rc
 					} else {

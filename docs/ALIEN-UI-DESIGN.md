@@ -20,23 +20,49 @@ Alien has two complementary UI/Web subsystems:
 
 **Baseline Provenance:** Measured against repository commit `041fd439` (`origin/main`) using LLVM 21.1.0 `clang-21 --target=wasm32 -Os -ffreestanding -fno-builtin -DAM_NO_HOST_ALLOC` + `wasm-ld --no-entry --gc-sections --stack-first`, compressed individually with `gzip -6` (`gzip -c`), and validated in Node 22 via `WebAssembly.validate` + `WebAssembly.Module.{imports,exports}`. Measured baselines are explicitly separated from v1 release budgets:
 
-| Artifact / Metric | Measured Baseline (`041fd439`, Wave 1–2) | v1 Release Gate / Budget | Measurement Procedure / Scope |
-|---|---:|---:|---|
-| Release `alien_touch_vm.wasm` (`-DALIEN_TOUCH_RELEASE`) | 84,579 B raw / 34,727 B gzip (0 imports) | `<= 115 KiB` raw / **`<= 48 KiB` gzip**, 0 imports, exact export allowlist | 5 core C files + `am_wasm_exports.c`, `gzip -6` |
-| Dev `alien_touch_vm_dev.wasm` (with `am_reload.c`) | 94,324 B raw / 38,711 B gzip (0 imports) | `<= 135 KiB` raw / **`<= 56 KiB` gzip**, 0 imports | 6 core C files + `am_wasm_exports.c`, `gzip -6` |
-| JS Web Host (6 unminified ES modules) | Not yet built | **`<= 24 KiB` gzip** (sum of independently `gzip -6` modules) | Zero npm/bundler deps |
-| `alienpic.ambc` bytecode | 5,080 B raw (`alienpic_v2.aln`, ~2.3 KiB gzip) | `<= 12 KiB` raw / **`<= 5 KiB` gzip** | Full `AM_PROFILE_UI_V1` AlienPic app |
-| Shell glue (`index.html`, `manifest.webmanifest`, `sw.js`) | Not yet built | **`<= 5 KiB` gzip** (sum of independently `gzip -6` files) | Static release shell |
-| Total cold web shell (sum of individually gzipped assets, excl. photo artwork) | N/A | **`<= 85 KiB` gzip** (`48 + 24 + 5 + 5 = 82 KiB` + margin); actual cold HTTP transfer recorded separately | Measured via `gzip -6` per asset + recorded live HTTP transfer |
-| Dev hot-reload latency (loopback, 30 runs) | Compile only: `7–18 ms` (`alienpic_v2.aln`) | Compile `<= 25 ms`, WS binary transfer `<= 2 ms`, Wasm `hot_reload` `<= 3 ms`, **watcher-event-to-commit p95 `<= 35 ms`**, **watcher-event-to-rAF-callback (presentation proxy) p95 `<= 55 ms`** | Timed from dev-server watcher event timestamp to Wasm commit and post-commit `requestAnimationFrame` callback on Chromium loopback |
+- **Release `alien_touch_vm.wasm` (`-DALIEN_TOUCH_RELEASE`):**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** 84,579 B raw / 34,727 B gzip (0 imports)
+  - **v1 Release Gate / Budget:** `<= 115 KiB` raw / **`<= 48 KiB` gzip**, 0 imports, exact export allowlist
+  - **Measurement Procedure / Scope:** 5 core C files + `am_wasm_exports.c`, `gzip -6`
+- **Dev `alien_touch_vm_dev.wasm` (with `am_reload.c`):**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** 94,324 B raw / 38,711 B gzip (0 imports)
+  - **v1 Release Gate / Budget:** `<= 135 KiB` raw / **`<= 56 KiB` gzip**, 0 imports
+  - **Measurement Procedure / Scope:** 6 core C files + `am_wasm_exports.c`, `gzip -6`
+- **JS Web Host (6 unminified ES modules):**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** Not yet built
+  - **v1 Release Gate / Budget:** **`<= 24 KiB` gzip** (sum of independently `gzip -6` modules)
+  - **Measurement Procedure / Scope:** Zero npm/bundler deps
+- **`alienpic.ambc` bytecode:**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** 5,080 B raw (`alienpic_v2.aln`, ~2.3 KiB gzip)
+  - **v1 Release Gate / Budget:** `<= 12 KiB` raw / **`<= 5 KiB` gzip**
+  - **Measurement Procedure / Scope:** Full `AM_PROFILE_UI_V1` AlienPic app
+- **Shell glue (`index.html`, `manifest.webmanifest`, `sw.js`):**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** Not yet built
+  - **v1 Release Gate / Budget:** **`<= 5 KiB` gzip** (sum of independently `gzip -6` files)
+  - **Measurement Procedure / Scope:** Static release shell
+- **Total cold web shell (sum of individually gzipped assets, excl. photo artwork):**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** N/A
+  - **v1 Release Gate / Budget:** **`<= 85 KiB` gzip** (`48 + 24 + 5 + 5 = 82 KiB` + margin); actual cold HTTP transfer recorded separately
+  - **Measurement Procedure / Scope:** Measured via `gzip -6` per asset + recorded live HTTP transfer
+- **Dev hot-reload latency (loopback, 30 runs):**
+  - **Measured Baseline (`041fd439`, Wave 1–2):** Compile only: `7–18 ms` (`alienpic_v2.aln`)
+  - **v1 Release Gate / Budget:** Compile `<= 25 ms`, WS binary transfer `<= 2 ms`, Wasm `hot_reload` `<= 3 ms`, **watcher-event-to-commit p95 `<= 35 ms`**, **watcher-event-to-rAF-callback (presentation proxy) p95 `<= 55 ms`**
+  - **Measurement Procedure / Scope:** Timed from dev-server watcher event timestamp to Wasm commit and post-commit `requestAnimationFrame` callback on Chromium loopback
 
 ### 1.2 Explicit Three-Engine Lane Split (Non-Overlapping)
 
-| Lane | Engine | Primary Use Cases | Why This Lane |
-|---|---|---|---|
-| **Lane 1: Document & Server Web** | **AlienWeb** (`lib/web/`: SSR HTML, `web.live`, `ALNR v1`/JSON RPC) | Content sites, SEO pages, docs, auth/cookies/CSRF, CRUD dashboards, APIs | Native HTML/CSS layout (Grid/media queries/RTL/text selection) + high-throughput Alien HTTP/RPC server (`docs/ALIEN-WEB-DESIGN.md`). Never force document sites through fixed-frame `q4` layout. |
-| **Lane 2: Cross-Platform Apps & Interactive Islands** | **Alien-UI** (`ext/touch/core/` on iOS UIKit, Android Views, and Web `alien_touch_vm.wasm` + thin JS `AMBP v1` DOM host) | Single-source iOS + Android + Web apps (**AlienPic**), 10K-photo virtualized feeds, offline-first PWAs, zero-device browser playground, sandboxed SDUI widgets | One `.aln` app (`<= 12 KiB` `.ambc`), identical integer Flexbox/LazyList layout algorithm with host-supplied font metrics, `<= 85 KiB` gzipped web shell, 100% static GitHub Pages compatible, `<= 35 ms` p95 watcher-event-to-commit dev WS reload. |
-| **Lane 3: Heavy Browser Compute & Typed RPC** | **Alien `--target wasm32-web`** (`lib/web/wasm_rpc.aln`, parsers, codecs) | Typed `ALNR v1` browser clients, Markdown/crypto/ML compute modules | Full Alien language (floats, closures, maps) without UI reconciler overhead. |
+- **Lane 1: Document & Server Web:**
+  - **Engine:** **AlienWeb** (`lib/web/`: SSR HTML, `web.live`, `ALNR v1`/JSON RPC)
+  - **Primary Use Cases:** Content sites, SEO pages, docs, auth/cookies/CSRF, CRUD dashboards, APIs
+  - **Why This Lane:** Native HTML/CSS layout (Grid/media queries/RTL/text selection) + high-throughput Alien HTTP/RPC server (`docs/ALIEN-WEB-DESIGN.md`). Never force document sites through fixed-frame `q4` layout.
+- **Lane 2: Cross-Platform Apps & Interactive Islands:**
+  - **Engine:** **Alien-UI** (`ext/touch/core/` on iOS UIKit, Android Views, and Web `alien_touch_vm.wasm` + thin JS `AMBP v1` DOM host)
+  - **Primary Use Cases:** Single-source iOS + Android + Web apps (**AlienPic**), 10K-photo virtualized feeds, offline-first PWAs, zero-device browser playground, sandboxed SDUI widgets
+  - **Why This Lane:** One `.aln` app (`<= 12 KiB` `.ambc`), identical integer Flexbox/LazyList layout algorithm with host-supplied font metrics, `<= 85 KiB` gzipped web shell, 100% static GitHub Pages compatible, `<= 35 ms` p95 watcher-event-to-commit dev WS reload.
+- **Lane 3: Heavy Browser Compute & Typed RPC:**
+  - **Engine:** **Alien `--target wasm32-web`** (`lib/web/wasm_rpc.aln`, parsers, codecs)
+  - **Primary Use Cases:** Typed `ALNR v1` browser clients, Markdown/crypto/ML compute modules
+  - **Why This Lane:** Full Alien language (floats, closures, maps) without UI reconciler overhead.
 
 **Explicit Scope Deferrals (v2):** Production AOT-to-Wasm (`-DALIEN_TOUCH_EMBED_AOT` targeting `wasm32`) and `native.media_pick` (handle-based binary media transfer) are deferred to v2. v1 standardizes on `alien_touch_vm.wasm` for Web alongside VM + AOT C11 + Direct ARM64 on iOS/Android.
 
@@ -57,11 +83,30 @@ All Alien-UI protocol additions are strictly additive over Wave 1–2 (`ext/touc
 
 ### 2.1 Profile Admission & Bindability Matrix (Enforced at Every Boundary)
 
-| Profile | ID | Views (`0..N-1`) | Scalar Props | String Props | Admitted Wire Events (Ingress; **NEVER `<= max`**) | Bindable Events (`AM_BP_BIND_EVENT` / VNode) | Admitted Effects / Caps |
-|---|---:|---:|---|---|---|---|---|
-| `AM_PROFILE_LEGACY_V1` | `0` | `12` (`0..11`) | `1..17` | `100..105` | `{1..9}` | `{2, 3, 4, 5, 6}` (per Wave 1–2) | `{1..5}` / `0x01..0x10` |
-| `AM_PROFILE_WAVE3_V1` | `1` | `12` (`0..11`) | `1..22` | `100..107` | `{1..9, 11..14}` | `{2, 3, 4, 5, 6, 11, 12}` (per Wave 3 §A.4) | `{1..5}` / `0x01..0x10` |
-| **`AM_PROFILE_UI_V1`** | **`2`** | **`13` (`0..12`)** | **`1..29`** | **`100..109`** | **`{1..9, 11..18}`** | **`{2, 3, 4, 5, 6, 11, 12, 15, 16, 17, 18}`** (`18` on `AM_VIEW_NATIVE` ONLY) | **`{1..6}` / `0x01..0x20`** |
+- **`AM_PROFILE_LEGACY_V1`:**
+  - **ID:** `0`
+  - **Views (`0..N-1`):** `12` (`0..11`)
+  - **Scalar Props:** `1..17`
+  - **String Props:** `100..105`
+  - Admitted Wire Events (Ingress; **NEVER `<= max`**): `{1..9}`
+  - **Bindable Events (`AM_BP_BIND_EVENT` / VNode):** `{2, 3, 4, 5, 6}` (per Wave 1–2)
+  - **Admitted Effects / Caps:** `{1..5}` / `0x01..0x10`
+- **`AM_PROFILE_WAVE3_V1`:**
+  - **ID:** `1`
+  - **Views (`0..N-1`):** `12` (`0..11`)
+  - **Scalar Props:** `1..22`
+  - **String Props:** `100..107`
+  - Admitted Wire Events (Ingress; **NEVER `<= max`**): `{1..9, 11..14}`
+  - **Bindable Events (`AM_BP_BIND_EVENT` / VNode):** `{2, 3, 4, 5, 6, 11, 12}` (per Wave 3 §A.4)
+  - **Admitted Effects / Caps:** `{1..5}` / `0x01..0x10`
+- **`AM_PROFILE_UI_V1`:**
+  - **ID:** **`2`**
+  - **Views (`0..N-1`):** **`13` (`0..12`)**
+  - **Scalar Props:** **`1..29`**
+  - **String Props:** **`100..109`**
+  - Admitted Wire Events (Ingress; **NEVER `<= max`**): **`{1..9, 11..18}`**
+  - **Bindable Events (`AM_BP_BIND_EVENT` / VNode):** **`{2, 3, 4, 5, 6, 11, 12, 15, 16, 17, 18}`** (`18` on `AM_VIEW_NATIVE` ONLY)
+  - **Admitted Effects / Caps:** **`{1..6}` / `0x01..0x20`**
 
 **Normative Admission Boundaries (Fail-Closed, Zero State Mutation on Reject):**
 1. **Instance creation:** `am_app_init_with_config_profile(profile, host_policy_mask, slab, slab_bytes, cfg)` / `app-init-profile(...)`. Unknown `profile` (`∉ {0, 1, 2}`) returns `NULL` / `Err(AM_ERR_INVALID)` before allocation. `profile` is immutable for the instance's lifetime.
@@ -78,10 +123,14 @@ All Alien-UI protocol additions are strictly additive over Wave 1–2 (`ext/touc
 
 #### A. View Kinds (`AM_VIEW_*`)
 
-| Constant | ID | Profile Floor | Tree & Layout Invariants |
-|---|---:|---|---|
-| `AM_VIEW_BOX .. AM_VIEW_SPACER` | `0..11` | `LEGACY_V1` | Unchanged |
-| **`AM_VIEW_NATIVE`** | **`12`** | **`UI_V1`** | **Leaf node ONLY** (`children` MUST be empty; non-empty -> `AM_ERR_INVALID`). **Disallowed inside `AM_VIEW_LAZY_LIST` row subtrees in v1** (`AM_ERR_INVALID`). **Mandatory non-empty `AM_PROP_NATIVE_KIND`** (`AM_ERR_INVALID` if absent/empty). **Intrinsic layout size is `(0, 0)`**: sized strictly by `Style` constraints in `am_layout.c`, **zero `AMMQ`/`AMMR` queries**. In `am_reconcile.c`, `AM_PROP_NATIVE_KIND` is part of node match identity: changing `NATIVE_KIND` on the same key MUST emit `AM_BP_DESTROY` + `AM_BP_CREATE` (hosts never perform in-place kind swaps). |
+- **`AM_VIEW_BOX .. AM_VIEW_SPACER`:**
+  - **ID:** `0..11`
+  - **Profile Floor:** `LEGACY_V1`
+  - **Tree & Layout Invariants:** Unchanged
+- **`AM_VIEW_NATIVE`:**
+  - **ID:** **`12`**
+  - **Profile Floor:** **`UI_V1`**
+  - **Tree & Layout Invariants:** **Leaf node ONLY** (`children` MUST be empty; non-empty -> `AM_ERR_INVALID`). **Disallowed inside `AM_VIEW_LAZY_LIST` row subtrees in v1** (`AM_ERR_INVALID`). **Mandatory non-empty `AM_PROP_NATIVE_KIND`** (`AM_ERR_INVALID` if absent/empty). **Intrinsic layout size is `(0, 0)`**: sized strictly by `Style` constraints in `am_layout.c`, **zero `AMMQ`/`AMMR` queries**. In `am_reconcile.c`, `AM_PROP_NATIVE_KIND` is part of node match identity: changing `NATIVE_KIND` on the same key MUST emit `AM_BP_DESTROY` + `AM_BP_CREATE` (hosts never perform in-place kind swaps).
 
 Keep `AM_VIEW_KIND_COUNT = 12` for legacy callers; add `AM_VIEW_KIND_COUNT_UI = 13`.
 
@@ -89,15 +138,41 @@ Keep `AM_VIEW_KIND_COUNT = 12` for legacy callers; add `AM_VIEW_KIND_COUNT_UI = 
 
 Wave 1–2 owns `1..17`. Wave 3 owns `18..22`. Alien-UI v1 allocates **`23..29`**:
 
-| Constant | ID | Default | Valid Range & Target | Semantics |
-|---|---:|---:|---|---|
-| **`AM_PROP_SCALE_Q8`** | `23` | `256` (1.0×) | `[16, 4096]` (0.0625×..16.0×); any node | Compositor uniform scale around layout center `(w/2, h/2)`. Visual-only. |
-| **`AM_PROP_TRANSLATE_X_Q4`** | `24` | `0` | `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]`; any node | Compositor horizontal translation in logical Q4 points. Visual-only. |
-| **`AM_PROP_TRANSLATE_Y_Q4`** | `25` | `0` | `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]`; any node | Compositor vertical translation in logical Q4 points. Visual-only. |
-| **`AM_PROP_ROTATE_Q4`** | `26` | `0` | `[-5760, 5760]` (±360° in 1/16°); any node | Compositor 2D rotation around layout center `(w/2, h/2)`. **Positive = clockwise in y-down coordinates** (identical across UIKit, Android, CSS `rotate()`). Visual-only. |
-| **`AM_PROP_ANIM_DURATION_MS`** | `27` | `0` (instant) | `[0, 10000]`; any node | Compositor transition duration (ms) for visual property diffs (§2.2.F). |
-| **`AM_PROP_ANIM_CURVE`** | `28` | `0` | `{0=linear, 1=ease_in_out, 2=spring_snappy, 3=spring_bouncy}`; any node | Easing/spring curve paired with `AM_PROP_ANIM_DURATION_MS`. |
-| **`AM_PROP_SHEET_DETENT`** | `29` | `0` | `{0=large, 1=medium, 2=medium_and_large}`; valid on any node, **effective only on `AM_PRES_SHEET` roots** | Controls sheet detent (§2.2.G). Out-of-range fails with `AM_ERR_INVALID`; valid values on non-sheet roots are harmlessly ignored. |
+- **`AM_PROP_SCALE_Q8`:**
+  - **ID:** `23`
+  - **Default:** `256` (1.0×)
+  - **Valid Range & Target:** `[16, 4096]` (0.0625×..16.0×); any node
+  - **Semantics:** Compositor uniform scale around layout center `(w/2, h/2)`. Visual-only.
+- **`AM_PROP_TRANSLATE_X_Q4`:**
+  - **ID:** `24`
+  - **Default:** `0`
+  - **Valid Range & Target:** `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]`; any node
+  - **Semantics:** Compositor horizontal translation in logical Q4 points. Visual-only.
+- **`AM_PROP_TRANSLATE_Y_Q4`:**
+  - **ID:** `25`
+  - **Default:** `0`
+  - **Valid Range & Target:** `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]`; any node
+  - **Semantics:** Compositor vertical translation in logical Q4 points. Visual-only.
+- **`AM_PROP_ROTATE_Q4`:**
+  - **ID:** `26`
+  - **Default:** `0`
+  - **Valid Range & Target:** `[-5760, 5760]` (±360° in 1/16°); any node
+  - **Semantics:** Compositor 2D rotation around layout center `(w/2, h/2)`. **Positive = clockwise in y-down coordinates** (identical across UIKit, Android, CSS `rotate()`). Visual-only.
+- **`AM_PROP_ANIM_DURATION_MS`:**
+  - **ID:** `27`
+  - **Default:** `0` (instant)
+  - **Valid Range & Target:** `[0, 10000]`; any node
+  - **Semantics:** Compositor transition duration (ms) for visual property diffs (§2.2.F).
+- **`AM_PROP_ANIM_CURVE`:**
+  - **ID:** `28`
+  - **Default:** `0`
+  - **Valid Range & Target:** `{0=linear, 1=ease_in_out, 2=spring_snappy, 3=spring_bouncy}`; any node
+  - **Semantics:** Easing/spring curve paired with `AM_PROP_ANIM_DURATION_MS`.
+- **`AM_PROP_SHEET_DETENT`:**
+  - **ID:** `29`
+  - **Default:** `0`
+  - **Valid Range & Target:** `{0=large, 1=medium, 2=medium_and_large}`; valid on any node, **effective only on `AM_PRES_SHEET` roots**
+  - **Semantics:** Controls sheet detent (§2.2.G). Out-of-range fails with `AM_ERR_INVALID`; valid values on non-sheet roots are harmlessly ignored.
 
 **Canonical Transform Order, Host Units, Frame Isolation & Exact Pinch Mathematics (Normative):**
 1. **Matrix composition:** Around layout-box center `(w/2, h/2)`:
@@ -133,39 +208,125 @@ Wave 1–2 owns `1..17`. Wave 3 owns `18..22`. Alien-UI v1 allocates **`23..29`*
 
 Wave 1–2 owns `100..105`. Wave 3 owns `106..107`. Alien-UI v1 allocates **`108..109`**:
 
-| Constant | ID | Default | Grammar & Target | Semantics |
-|---|---:|---|---|---|
-| **`AM_PROP_NATIVE_KIND`** | `108` | **Required on `AM_VIEW_NATIVE`** | `AM_VIEW_NATIVE` only; ASCII `[a-z0-9._-]{1,64}` | Immutable identity selecting a pre-registered trusted host factory. Absent/empty or invalid grammar on `AM_VIEW_NATIVE`, or present on any other view kind, fails with `AM_ERR_INVALID`. |
-| **`AM_PROP_NATIVE_CONFIG`** | `109` | absent (`""`) | `AM_VIEW_NATIVE` only; valid UTF-8, `0..8,192` bytes, no NUL (`0x00`) | Structured config forwarded to `updateConfig(str)`. `AM_BP_UNSET_PROP 109` invokes `updateConfig("")`. Subject to unconditional aggregate cap (§3.1). Factory MUST validate schema strictly and NEVER pass bytes to `eval`, `innerHTML`, shell, or raw paths. |
+- **`AM_PROP_NATIVE_KIND`:**
+  - **ID:** `108`
+  - **Default:** **Required on `AM_VIEW_NATIVE`**
+  - **Grammar & Target:** `AM_VIEW_NATIVE` only; ASCII `[a-z0-9._-]{1,64}`
+  - **Semantics:** Immutable identity selecting a pre-registered trusted host factory. Absent/empty or invalid grammar on `AM_VIEW_NATIVE`, or present on any other view kind, fails with `AM_ERR_INVALID`.
+- **`AM_PROP_NATIVE_CONFIG`:**
+  - **ID:** `109`
+  - **Default:** absent (`""`)
+  - **Grammar & Target:** `AM_VIEW_NATIVE` only; valid UTF-8, `0..8,192` bytes, no NUL (`0x00`)
+  - **Semantics:** Structured config forwarded to `updateConfig(str)`. `AM_BP_UNSET_PROP 109` invokes `updateConfig("")`. Subject to unconditional aggregate cap (§3.1). Factory MUST validate schema strictly and NEVER pass bytes to `eval`, `innerHTML`, shell, or raw paths.
 
 #### D. Exact `AMEV` 44-Byte Wire Layout & 8-Field `AM_EVENT_TYPE_ID = 0x7D00` ABI
 
 All events share the frozen 44-byte `AMEV` record header (`am_codec.c`) and the exact 8-field `AM_EVENT_TYPE_ID = 0x7D00` `AmVal` struct (`am_runtime.c:run_update`), with ZERO VM/AOT ABI changes:
 
-| Wire Offset | Wire Type | Field Name | Mapping in `AM_EVENT_TYPE_ID = 0x7D00` | Signedness / Accessor |
-|---:|---|---|---|---|
-| `0` | `u8` | `kind` | Out-of-band struct tag `(0x7D00 << 16) \| kind` | `ev-kind` (NOT in `f[0..7]`) |
-| `1` | `u8` | `_pad` | Wire-only (MUST be `0`) | — |
-| `2..3` | `u16` | `str_len` | Trailing UTF-8 byte length (`0..4096` for UI v1) | — |
-| `4..7` | `u32` | `target_node_id` | **`f[0]`** (`i59`, non-negative `u32`) | `ev-target-node-id` |
-| `8..11` | `u32` | `handler_id` | **`f[1]`** (`i59`, non-negative `u32`) | `ev-handler-id` |
-| `12..15` | `u32` | `timestamp_ms` | Wire-only metadata (NOT in `f[0..7]`) | — |
-| `16..23` | `i64` | `arg0` | **`f[2]`** (**SIGNED `i59`**; checked `am_i_mob_in_range`) | `ev-arg0` |
-| `24..27` | `u32` | `arg1_u` | **`f[3]`** (**UNSIGNED `u32`**, zero-extended to `i59`) | `ev-arg1` (signed values packed as two's-complement `u32` bits & unpacked via DSL helper) |
-| `28..31` | `i32` | `arg2` | **`f[4]`** (**SIGNED `i32`**, sign-extended to `i59`) | `ev-arg2` |
-| `32..35` | `u32` | `arg3_u` | **`f[5]`** (**UNSIGNED `u32`**, zero-extended to `i59`) | `ev-arg3` (`origin_view_epoch` / `origin_code_epoch`) |
-| `36..39` | `u32` | `arg4_u` | **`f[6]`** (**UNSIGNED `u32`**, zero-extended to `i59`) | `ev-arg4` |
-| `40..43` | `u32` | `aux_seq` | Wire-only metadata (**MUST be `0`** for events `15..18`) | — |
-| `44..44+str_len` | `utf8` | `str` | **`f[7]`** (`AM_NIL` for non-string events; **ALWAYS a UTF-8 string including `""` when `str_len == 0`** for `{TEXT_CHANGE, EFFECT_RESULT, DEEP_LINK, NATIVE_EVENT}`) | `ev-text` |
+- **`0`:**
+  - **Wire Type:** `u8`
+  - **Field Name:** `kind`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** Out-of-band struct tag `(0x7D00 << 16) | kind`
+  - **Signedness / Accessor:** `ev-kind` (NOT in `f[0..7]`)
+- **`1`:**
+  - **Wire Type:** `u8`
+  - **Field Name:** `_pad`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** Wire-only (MUST be `0`)
+  - **Signedness / Accessor:** n/a
+- **`2..3`:**
+  - **Wire Type:** `u16`
+  - **Field Name:** `str_len`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** Trailing UTF-8 byte length (`0..4096` for UI v1)
+  - **Signedness / Accessor:** n/a
+- **`4..7`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `target_node_id`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[0]`** (`i59`, non-negative `u32`)
+  - **Signedness / Accessor:** `ev-target-node-id`
+- **`8..11`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `handler_id`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[1]`** (`i59`, non-negative `u32`)
+  - **Signedness / Accessor:** `ev-handler-id`
+- **`12..15`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `timestamp_ms`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** Wire-only metadata (NOT in `f[0..7]`)
+  - **Signedness / Accessor:** n/a
+- **`16..23`:**
+  - **Wire Type:** `i64`
+  - **Field Name:** `arg0`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[2]`** (**SIGNED `i59`**; checked `am_i_mob_in_range`)
+  - **Signedness / Accessor:** `ev-arg0`
+- **`24..27`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `arg1_u`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[3]`** (**UNSIGNED `u32`**, zero-extended to `i59`)
+  - **Signedness / Accessor:** `ev-arg1` (signed values packed as two's-complement `u32` bits & unpacked via DSL helper)
+- **`28..31`:**
+  - **Wire Type:** `i32`
+  - **Field Name:** `arg2`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[4]`** (**SIGNED `i32`**, sign-extended to `i59`)
+  - **Signedness / Accessor:** `ev-arg2`
+- **`32..35`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `arg3_u`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[5]`** (**UNSIGNED `u32`**, zero-extended to `i59`)
+  - **Signedness / Accessor:** `ev-arg3` (`origin_view_epoch` / `origin_code_epoch`)
+- **`36..39`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `arg4_u`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[6]`** (**UNSIGNED `u32`**, zero-extended to `i59`)
+  - **Signedness / Accessor:** `ev-arg4`
+- **`40..43`:**
+  - **Wire Type:** `u32`
+  - **Field Name:** `aux_seq`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** Wire-only metadata (**MUST be `0`** for events `15..18`)
+  - **Signedness / Accessor:** n/a
+- **`44..44+str_len`:**
+  - **Wire Type:** `utf8`
+  - **Field Name:** `str`
+  - **Mapping in `AM_EVENT_TYPE_ID = 0x7D00`:** **`f[7]`** (`AM_NIL` for non-string events; **ALWAYS a UTF-8 string including `""` when `str_len == 0`** for `{TEXT_CHANGE, EFFECT_RESULT, DEEP_LINK, NATIVE_EVENT}`)
+  - **Signedness / Accessor:** `ev-text`
 
 **New Events (`15..18`, Permanent Hole `10` Never Admitted, `AM_EV_KIND_MAX_UI = 18`):**
 
-| Constant | ID | Bindable Target | `f[2]` (`arg0`, signed) | `f[3]` (`arg1_u`, unsigned u32) | `f[4]` (`arg2`, signed i32) | `f[5]` (`arg3_u`, u32) | `f[6]` (`arg4_u`, u32) | `f[7]` (`str`) |
-|---|---:|---|---|---|---|---|---|---|
-| **`AM_EV_PINCH`** | `15` | Any node (nonzero target+handler) | `scale_q8` in `[16, 4096]` (**cumulative relative to `begin`**; hosts divide out initial OS scale so `begin` ALWAYS emits `256`) | `focal_x_q4` as two's-complement `u32` bits of **signed `i32`** in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` (decoded via `(pinch-fx ev)`) | `focal_y_q4` signed `i32` in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` | `origin_view_epoch` | `phase` in `{0=begin, 1=change, 2=end, 3=cancel}` | `AM_NIL` (`str_len=0`) |
-| **`AM_EV_PAN`** | `16` | Any node (nonzero target+handler) | `dx_q4` in `[MIN, MAX]` (**cumulative** since `begin` in **parent space**; `begin` emits `0`) | `vel_packed`: `(((uint32_t)(uint16_t)(int16_t)vx_pt_s) << 16) \| (uint32_t)(uint16_t)(int16_t)vy_pt_s` (**logical pt/CSS px per sec**, clamped `[-32767, 32767]`, `0` on `begin`/`cancel`) | `dy_q4` in `[MIN, MAX]` (**cumulative** since `begin` in **parent space**; `begin` emits `0`) | `origin_view_epoch` | `phase` in `{0=begin, 1=change, 2=end, 3=cancel}` | `AM_NIL` (`str_len=0`) |
-| **`AM_EV_DOUBLE_TAP`** | `17` | Any node (nonzero target+handler) | `x_q4` in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` (target untransformed layout box at tap instant) | `0` (MUST be `0`) | `y_q4` in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` (target untransformed layout box at tap instant) | `origin_view_epoch` | `0` (MUST be `0`) | `AM_NIL` (`str_len=0`) |
-| **`AM_EV_NATIVE_EVENT`** | `18` | **`AM_VIEW_NATIVE` ONLY** (binding on non-native node rejected with `AM_ERR_INVALID` at view validation) | `event_code` pinned to **signed `int32_t`** (`[-2147483648, 2147483647]`, lossless across C/Alien/Java/JS `Number`) | `arg1_u` (`0..4294967295`) | `arg2` (`[-2147483648, 2147483647]`) | `origin_view_epoch` | `0` (MUST be `0`) | Valid UTF-8 string `0..4,096` B, no NUL (`0x00`); **`""` when `str_len == 0`** |
+- **`AM_EV_PINCH`:**
+  - **ID:** `15`
+  - **Bindable Target:** Any node (nonzero target+handler)
+  - **`f[2]` (`arg0`, signed):** `scale_q8` in `[16, 4096]` (**cumulative relative to `begin`**; hosts divide out initial OS scale so `begin` ALWAYS emits `256`)
+  - **`f[3]` (`arg1_u`, unsigned u32):** `focal_x_q4` as two's-complement `u32` bits of **signed `i32`** in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` (decoded via `(pinch-fx ev)`)
+  - **`f[4]` (`arg2`, signed i32):** `focal_y_q4` signed `i32` in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]`
+  - **`f[5]` (`arg3_u`, u32):** `origin_view_epoch`
+  - **`f[6]` (`arg4_u`, u32):** `phase` in `{0=begin, 1=change, 2=end, 3=cancel}`
+  - **`f[7]` (`str`):** `AM_NIL` (`str_len=0`)
+- **`AM_EV_PAN`:**
+  - **ID:** `16`
+  - **Bindable Target:** Any node (nonzero target+handler)
+  - **`f[2]` (`arg0`, signed):** `dx_q4` in `[MIN, MAX]` (**cumulative** since `begin` in **parent space**; `begin` emits `0`)
+  - **`f[3]` (`arg1_u`, unsigned u32):** `vel_packed`: `(((uint32_t)(uint16_t)(int16_t)vx_pt_s) << 16) | (uint32_t)(uint16_t)(int16_t)vy_pt_s` (**logical pt/CSS px per sec**, clamped `[-32767, 32767]`, `0` on `begin`/`cancel`)
+  - **`f[4]` (`arg2`, signed i32):** `dy_q4` in `[MIN, MAX]` (**cumulative** since `begin` in **parent space**; `begin` emits `0`)
+  - **`f[5]` (`arg3_u`, u32):** `origin_view_epoch`
+  - **`f[6]` (`arg4_u`, u32):** `phase` in `{0=begin, 1=change, 2=end, 3=cancel}`
+  - **`f[7]` (`str`):** `AM_NIL` (`str_len=0`)
+- **`AM_EV_DOUBLE_TAP`:**
+  - **ID:** `17`
+  - **Bindable Target:** Any node (nonzero target+handler)
+  - **`f[2]` (`arg0`, signed):** `x_q4` in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` (target untransformed layout box at tap instant)
+  - **`f[3]` (`arg1_u`, unsigned u32):** `0` (MUST be `0`)
+  - **`f[4]` (`arg2`, signed i32):** `y_q4` in `[AM_Q4_COORD_MIN, AM_Q4_COORD_MAX]` (target untransformed layout box at tap instant)
+  - **`f[5]` (`arg3_u`, u32):** `origin_view_epoch`
+  - **`f[6]` (`arg4_u`, u32):** `0` (MUST be `0`)
+  - **`f[7]` (`str`):** `AM_NIL` (`str_len=0`)
+- **`AM_EV_NATIVE_EVENT`:**
+  - **ID:** `18`
+  - **Bindable Target:** **`AM_VIEW_NATIVE` ONLY** (binding on non-native node rejected with `AM_ERR_INVALID` at view validation)
+  - **`f[2]` (`arg0`, signed):** `event_code` pinned to **signed `int32_t`** (`[-2147483648, 2147483647]`, lossless across C/Alien/Java/JS `Number`)
+  - **`f[3]` (`arg1_u`, unsigned u32):** `arg1_u` (`0..4294967295`)
+  - **`f[4]` (`arg2`, signed i32):** `arg2` (`[-2147483648, 2147483647]`)
+  - **`f[5]` (`arg3_u`, u32):** `origin_view_epoch`
+  - **`f[6]` (`arg4_u`, u32):** `0` (MUST be `0`)
+  - **`f[7]` (`str`):** Valid UTF-8 string `0..4,096` B, no NUL (`0x00`); **`""` when `str_len == 0`**
 
 **Normative Gesture, Pre-Publication Ledger & Ordering Rules:**
 1. **`committed_view_epoch` & per-event silent ingress drops:** `committed_view_epoch` advances **only on `AMBP_FLAG_FULL_RESET`**. Inside `process_event`, stale `arg3_u != committed_view_epoch`, missing `target_node_id`, wrong target kind for `NATIVE_EVENT`, or mismatched `(kind, handler_id)` binding is **silently dropped per-event (`AM_OK` from `process_event`, zero `update` call, zero state mutation)** identically across all 4 engines; the enclosing `am_app_step` batch still finishes normally via `am_turn_view_and_pipeline` returning `1` (`AM_STATUS_MEASURE_PENDING`) or `2` (`AM_STATUS_PATCH_PENDING`), never `0` (whereas `am_app_step == 0` occurs exclusively on `step_inner`'s damped stale-mismatch no-op, §4.1). Structural/wire violations fail the batch with `AM_ERR_INVALID` / `AM_ERR_UTF8`.
@@ -305,12 +466,38 @@ const AmSlabConfig AM_SLAB_WIDGET = {
 
 ### 3.2 Exact Measured Arena Bytes & Fresh-Instance Wasm32 Pages (With `256 KiB` Stack)
 
-| Tier | LP64 Release Slab | LP64 Dev Slab | Wasm32 Release Slab | Wasm32 Dev Slab | Fresh-Instance Wasm32 Release Pages | Fresh-Instance Wasm32 Dev Pages | Target Workload |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **`AM_SLAB_WIDGET`** | **908,096 B** (886.8 KiB) | **940,864 B** (918.8 KiB) | **907,712 B** (886.4 KiB) | **940,480 B** (918.4 KiB) | **22 pages** (1.38 MiB) | **23 pages** (1.44 MiB) | Embedded web islands, cards, SDUI widgets |
-| `AM_SLAB_COMPACT` | 3,086,144 B (2.94 MiB) | 3,217,216 B (3.07 MiB) | 3,085,760 B (2.94 MiB) | 3,216,832 B (3.07 MiB) | **57 pages** (3.56 MiB) | **59 pages** (3.69 MiB) | Forms, counters, settings |
-| `AM_SLAB_FEED` | 6,440,768 B (6.14 MiB) | 6,833,984 B (6.52 MiB) | 6,440,384 B (6.14 MiB) | 6,833,600 B (6.52 MiB) | **110 pages** (6.88 MiB) | **116 pages** (7.25 MiB) | **AlienPic** 10K-photo feed |
-| `AM_SLAB_MAX` | 115,803,968 B (110.4 MiB) | 119,998,272 B (114.4 MiB) | N/A (native only) | N/A | N/A | N/A | Worst-case native ceiling |
+- **`AM_SLAB_WIDGET`:**
+  - **LP64 Release Slab:** **908,096 B** (886.8 KiB)
+  - **LP64 Dev Slab:** **940,864 B** (918.8 KiB)
+  - **Wasm32 Release Slab:** **907,712 B** (886.4 KiB)
+  - **Wasm32 Dev Slab:** **940,480 B** (918.4 KiB)
+  - **Fresh-Instance Wasm32 Release Pages:** **22 pages** (1.38 MiB)
+  - **Fresh-Instance Wasm32 Dev Pages:** **23 pages** (1.44 MiB)
+  - **Target Workload:** Embedded web islands, cards, SDUI widgets
+- **`AM_SLAB_COMPACT`:**
+  - **LP64 Release Slab:** 3,086,144 B (2.94 MiB)
+  - **LP64 Dev Slab:** 3,217,216 B (3.07 MiB)
+  - **Wasm32 Release Slab:** 3,085,760 B (2.94 MiB)
+  - **Wasm32 Dev Slab:** 3,216,832 B (3.07 MiB)
+  - **Fresh-Instance Wasm32 Release Pages:** **57 pages** (3.56 MiB)
+  - **Fresh-Instance Wasm32 Dev Pages:** **59 pages** (3.69 MiB)
+  - **Target Workload:** Forms, counters, settings
+- **`AM_SLAB_FEED`:**
+  - **LP64 Release Slab:** 6,440,768 B (6.14 MiB)
+  - **LP64 Dev Slab:** 6,833,984 B (6.52 MiB)
+  - **Wasm32 Release Slab:** 6,440,384 B (6.14 MiB)
+  - **Wasm32 Dev Slab:** 6,833,600 B (6.52 MiB)
+  - **Fresh-Instance Wasm32 Release Pages:** **110 pages** (6.88 MiB)
+  - **Fresh-Instance Wasm32 Dev Pages:** **116 pages** (7.25 MiB)
+  - **Target Workload:** **AlienPic** 10K-photo feed
+- **`AM_SLAB_MAX`:**
+  - **LP64 Release Slab:** 115,803,968 B (110.4 MiB)
+  - **LP64 Dev Slab:** 119,998,272 B (114.4 MiB)
+  - **Wasm32 Release Slab:** N/A (native only)
+  - **Wasm32 Dev Slab:** N/A
+  - **Fresh-Instance Wasm32 Release Pages:** N/A
+  - **Fresh-Instance Wasm32 Dev Pages:** N/A
+  - **Target Workload:** Worst-case native ceiling
 
 *(Page counts apply to first initialization of a fresh `WebAssembly.Instance`; destroy/reinit retains high-water pages cleanly without shrinking. Multi-widget pages compile `alien_touch_vm.wasm` once and share one `WebAssembly.Module`.)*
 
@@ -383,19 +570,50 @@ Every mutating export executes wrapper preflight checks in **strict fixed order 
 - **Preflight rejection invariant:** Any failure in Orders 1–3 leaves core state, token, `instance_gen`, `AmWasmOut`, and active borrowed spans **byte-identical**!
 - **Admission point:** Once Orders 1–3 pass, the call is **ADMITTED**: `AmWasmOut` is cleared to `{status: 0, flags: NONE, ...}` (invalidating prior borrowed spans), core executes, and `AmWasmOut` is populated with the outcome (malformed wire data decoded after admission returns `< 0` with cleared `AmWasmOut`). Pure getters NEVER modify `AmWasmOut` or invalidate borrowed spans.
 
-| Export | Legal State | Ordered Preflight Rejects (`AmWasmOut` UNCHANGED) | Admitted Outcome (`AmWasmOut` updated) & Next State |
-|---|---|---|---|
-| `am_wasm_init(prof, pol, tier)` | `UNINIT` | (1) `!=UNINIT` -> `-21`; (3) bad `prof`/`tier>=3` -> `-1` | `0`: `NONE` -> `IDLE_NO_CODE`; memory grow fail -> `-7 (OOM)`, stays `UNINIT` (`instance_gen` unchanged!) |
-| `am_wasm_load_bytecode(bc_len)` | `IDLE_NO_CODE` | (1) `UNINIT` -> `-1`, `IDLE_READY\|MEASURE\|PATCH` -> `-21`; (3) `bc_len > cap` -> `-1` | `0`: `NONE` (runs `init()`, commits `State`, `has_tree=false`) -> `IDLE_READY`; verify/init error `<0` -> `NONE`, stays `IDLE_NO_CODE` |
-| `am_wasm_step(amev_len)` | `IDLE_READY` | (1) `UNINIT\|IDLE_NO_CODE` -> `-1`, `MEASURE\|PATCH` -> `-16`; (2) `unacked_effects` -> `-17`; (3) `amev_len > cap` -> `-1` | `1`: `HAS_MEASURE`, `tok!=0`, `AMMQ` -> `MEASURE`; `2`: `HAS_PATCH`, `tok!=0`, `AMBP` -> `PATCH` (every normal admitted batch, including silent per-event ingress drops, structurally unchanged state, or 0-op patch, returns `1` or `2`, never `0`, and advances `frame_seq` on patch); **`0`**: EXCLUSIVELY `step_inner` damped stale-mismatch no-op (`0` state change, `0` effects, `0` epoch/seq change) -> `IDLE_READY`; `<0`: `NONE` -> `IDLE_READY` |
-| `am_wasm_provide_measures(tok, len)` | `MEASURE` | (1) `!=MEASURE` -> `-1`; (3) `tok!=active` or `len>cap` -> `-1` | `1` -> `MEASURE`; `2` -> `PATCH`; `<0`: query `am_wasm_turn_state()` -> `MEASURE` (AMMR validation error, token still live) vs `IDLE_READY` (pipeline rollback, token consumed) |
-| `am_wasm_emit_recovery_reset()` | `IDLE_READY` | (1) `UNINIT\|IDLE_NO_CODE` -> `-1`, `MEASURE\|PATCH` -> `-16`; (2) `unacked_effects` -> `-17`; (3) `!has_tree` -> `-1` | `2`: `HAS_PATCH`, `tok!=0` (MUST commit/abort!), `FULL_RESET AMBP` -> `PATCH`; `<0`: `NONE` -> `IDLE_READY` |
-| `am_wasm_commit(tok)` | `PATCH` | (1) `!=PATCH` -> `-1`; (3) `tok!=active` -> `-1` | `0`: `NONE`, commits tree/state/epochs, sets `unacked_effects` if effects emitted -> `IDLE_READY` |
-| `am_wasm_abort(tok, reason)` | `MEASURE\|PATCH` | (1) `!(MEASURE\|PATCH)` -> `-1`; (3) `tok!=active` or bad `reason` -> `-1` | `0`: `NONE`, rolls back staged turn -> `IDLE_READY` |
-| `am_wasm_read_effects()` | `IDLE_READY` | (1) `UNINIT\|IDLE_NO_CODE` -> `-1`, `MEASURE\|PATCH` -> `-16` | `0`: if `unacked_effects`, `HAS_EFFECTS`, `AMEF`, `meta0=code_epoch`; else `NONE, ptr=0, len=0` -> `IDLE_READY` |
-| `am_wasm_ack_effects()` | `IDLE_READY` | (1) `UNINIT\|IDLE_NO_CODE` -> `-1`, `MEASURE\|PATCH` -> `-16` | `0`: clears `unacked_effects` -> `IDLE_READY` |
-| `am_wasm_hot_reload(bc, vp)` *(Dev)* | `IDLE_READY` | (1) `UNINIT\|IDLE_NO_CODE` -> `-1`, `MEASURE\|PATCH` -> `-16`; (2) `unacked_effects` -> `-17`; (3) `bc>cap\|vp>cap` -> `-1` | `1` -> `MEASURE`; `2` (`tok!=0`) -> `PATCH`; `<0`: `NONE` -> `IDLE_READY` (last-good state untouched) |
-| `am_wasm_destroy()` | Any | Never fails | Zeroes `AmApp`, increments `instance_gen`, clears `AmWasmOut` -> `UNINIT` |
+- **`am_wasm_init(prof, pol, tier)`:**
+  - **Legal State:** `UNINIT`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `!=UNINIT` -> `-21`; (3) bad `prof`/`tier>=3` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `0`: `NONE` -> `IDLE_NO_CODE`; memory grow fail -> `-7 (OOM)`, stays `UNINIT` (`instance_gen` unchanged!)
+- **`am_wasm_load_bytecode(bc_len)`:**
+  - **Legal State:** `IDLE_NO_CODE`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `UNINIT` -> `-1`, `IDLE_READY|MEASURE|PATCH` -> `-21`; (3) `bc_len > cap` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `0`: `NONE` (runs `init()`, commits `State`, `has_tree=false`) -> `IDLE_READY`; verify/init error `<0` -> `NONE`, stays `IDLE_NO_CODE`
+- **`am_wasm_step(amev_len)`:**
+  - **Legal State:** `IDLE_READY`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `UNINIT|IDLE_NO_CODE` -> `-1`, `MEASURE|PATCH` -> `-16`; (2) `unacked_effects` -> `-17`; (3) `amev_len > cap` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `1`: `HAS_MEASURE`, `tok!=0`, `AMMQ` -> `MEASURE`; `2`: `HAS_PATCH`, `tok!=0`, `AMBP` -> `PATCH` (every normal admitted batch, including silent per-event ingress drops, structurally unchanged state, or 0-op patch, returns `1` or `2`, never `0`, and advances `frame_seq` on patch); **`0`**: EXCLUSIVELY `step_inner` damped stale-mismatch no-op (`0` state change, `0` effects, `0` epoch/seq change) -> `IDLE_READY`; `<0`: `NONE` -> `IDLE_READY`
+- **`am_wasm_provide_measures(tok, len)`:**
+  - **Legal State:** `MEASURE`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `!=MEASURE` -> `-1`; (3) `tok!=active` or `len>cap` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `1` -> `MEASURE`; `2` -> `PATCH`; `<0`: query `am_wasm_turn_state()` -> `MEASURE` (AMMR validation error, token still live) vs `IDLE_READY` (pipeline rollback, token consumed)
+- **`am_wasm_emit_recovery_reset()`:**
+  - **Legal State:** `IDLE_READY`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `UNINIT|IDLE_NO_CODE` -> `-1`, `MEASURE|PATCH` -> `-16`; (2) `unacked_effects` -> `-17`; (3) `!has_tree` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `2`: `HAS_PATCH`, `tok!=0` (MUST commit/abort!), `FULL_RESET AMBP` -> `PATCH`; `<0`: `NONE` -> `IDLE_READY`
+- **`am_wasm_commit(tok)`:**
+  - **Legal State:** `PATCH`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `!=PATCH` -> `-1`; (3) `tok!=active` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `0`: `NONE`, commits tree/state/epochs, sets `unacked_effects` if effects emitted -> `IDLE_READY`
+- **`am_wasm_abort(tok, reason)`:**
+  - **Legal State:** `MEASURE|PATCH`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `!(MEASURE|PATCH)` -> `-1`; (3) `tok!=active` or bad `reason` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `0`: `NONE`, rolls back staged turn -> `IDLE_READY`
+- **`am_wasm_read_effects()`:**
+  - **Legal State:** `IDLE_READY`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `UNINIT|IDLE_NO_CODE` -> `-1`, `MEASURE|PATCH` -> `-16`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `0`: if `unacked_effects`, `HAS_EFFECTS`, `AMEF`, `meta0=code_epoch`; else `NONE, ptr=0, len=0` -> `IDLE_READY`
+- **`am_wasm_ack_effects()`:**
+  - **Legal State:** `IDLE_READY`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `UNINIT|IDLE_NO_CODE` -> `-1`, `MEASURE|PATCH` -> `-16`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `0`: clears `unacked_effects` -> `IDLE_READY`
+- **`am_wasm_hot_reload(bc, vp)` *(Dev)*:**
+  - **Legal State:** `IDLE_READY`
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** (1) `UNINIT|IDLE_NO_CODE` -> `-1`, `MEASURE|PATCH` -> `-16`; (2) `unacked_effects` -> `-17`; (3) `bc>cap|vp>cap` -> `-1`
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** `1` -> `MEASURE`; `2` (`tok!=0`) -> `PATCH`; `<0`: `NONE` -> `IDLE_READY` (last-good state untouched)
+- **`am_wasm_destroy()`:**
+  - **Legal State:** Any
+  - **Ordered Preflight Rejects (`AmWasmOut` UNCHANGED):** Never fails
+  - **Admitted Outcome (`AmWasmOut` updated) & Next State:** Zeroes `AmApp`, increments `instance_gen`, clears `AmWasmOut` -> `UNINIT`
 
 **Memory, Poisoning-Trap & Stack Safety Rules:**
 1. JS NEVER calls `memory.grow` (not even `grow(0)`), refreshes typed-array views whenever `u8.buffer !== wasm.memory.buffer`, validates `(ptr >>> 0) + (len >>> 0) <= memory.buffer.byteLength`, copies retained spans via `.slice()`, and marshals `uint64_t` tokens via `BigInt` (`DataView.getBigUint64(outPtr + 8, true)`).
@@ -515,11 +733,18 @@ Six focused ES modules (`<= 24 KiB` gzip combined, zero npm/bundler deps, zero i
 
 3. **Touch-Action & Gesture Ownership Table:**
 
-| Element Binding State | Web `touch-action` | Web Behavior & Handoff Rule | iOS / Android Native Behavior |
-|---|---|---|---|
-| Neither `PINCH` nor `PAN` | `pan-y` | 100% native vertical momentum scroll | Native `UIScrollView` / `AlienScrollView` |
-| `PINCH` bound, `PAN` **NOT** bound (AlienPic feed cards: Instagram-style transient zoom + 2-finger pan) | **`pan-y`** | `{ passive: false }` `touchmove` calls `preventDefault()` ONLY when `e.touches.length >= 2`; `{ passive: false }` `wheel` calls `preventDefault()` ONLY when `e.ctrlKey`. If 1-finger scroll already claimed the stream before finger 2 arrives, the browser owns that scroll until fingers lift; a clean 2-finger pinch enters `AM_EV_PINCH` without ever binding `AM_EV_PAN` mid-gesture! AlienPic also provides a 1-tap **Inspect** button. | `UIPinchGestureRecognizer` / `ScaleGestureDetector` recognizes 2-finger pinch+focal-pan while 1-finger drag scrolls vertically. |
-| `PAN` bound (with or without `PINCH`: dedicated zoom lightbox, sliders, canvases; bound **before** `touchstart`) | **`none`** | Active pointer capture handles 1-finger pan + optional 2-finger pinch from contact start; `pointercancel`/`lostpointercapture` emits `phase = 3 (cancel)`. | Dedicated pan recognizer owns contacts from `began`. |
+- **Neither `PINCH` nor `PAN`:**
+  - **Web `touch-action`:** `pan-y`
+  - **Web Behavior & Handoff Rule:** 100% native vertical momentum scroll
+  - **iOS / Android Native Behavior:** Native `UIScrollView` / `AlienScrollView`
+- `PINCH` bound, `PAN` **NOT** bound (AlienPic feed cards: Instagram-style transient zoom + 2-finger pan):
+  - **Web `touch-action`:** **`pan-y`**
+  - **Web Behavior & Handoff Rule:** `{ passive: false }` `touchmove` calls `preventDefault()` ONLY when `e.touches.length >= 2`; `{ passive: false }` `wheel` calls `preventDefault()` ONLY when `e.ctrlKey`. If 1-finger scroll already claimed the stream before finger 2 arrives, the browser owns that scroll until fingers lift; a clean 2-finger pinch enters `AM_EV_PINCH` without ever binding `AM_EV_PAN` mid-gesture! AlienPic also provides a 1-tap **Inspect** button.
+  - **iOS / Android Native Behavior:** `UIPinchGestureRecognizer` / `ScaleGestureDetector` recognizes 2-finger pinch+focal-pan while 1-finger drag scrolls vertically.
+- `PAN` bound (with or without `PINCH`: dedicated zoom lightbox, sliders, canvases; bound **before** `touchstart`):
+  - **Web `touch-action`:** **`none`**
+  - **Web Behavior & Handoff Rule:** Active pointer capture handles 1-finger pan + optional 2-finger pinch from contact start; `pointercancel`/`lostpointercapture` emits `phase = 3 (cancel)`.
+  - **iOS / Android Native Behavior:** Dedicated pan recognizer owns contacts from `began`.
 
 ---
 
@@ -647,7 +872,7 @@ Single Alien source written with `lib/touch/dsl.aln` targeting `AM_PROFILE_UI_V1
 `examples/alienpic/ios/` separates build, sign, install, archive, export, and optional TestFlight upload with **zero hardcoded Team IDs, bundle IDs, UDIDs, certificates, or provisioning profiles in Git**:
 - `LocalSigning.xcconfig.example` -> copy to gitignored `LocalSigning.xcconfig` (`DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`).
 - Prerequisites (macOS): Xcode 16+, personal Apple Developer account signed in to Xcode, iPhone paired via USB/Wi-Fi with Developer Mode enabled (validity governed by active signing cert/profile).
-- Separated scripts: `build_ios_bundle.sh` (emits `.ambc`/AOT + AppIcon), `install_iphone.sh` (`xcodebuild` + `xcrun devicectl device install app` with log redaction), `archive_and_export_ipa.sh` (`xcodebuild archive` + `-exportArchive` via local `ExportOptions.plist`, `--upload-testflight` using `destination=upload` or Transporter).
+- Separated pure-Alien scripts: `build_ios_bundle.aln` (emits `.ambc`/AOT + AppIcon), `install_iphone.aln` (`xcodebuild` + `xcrun devicectl device install app` with log redaction), `archive_and_export_ipa.aln` (`xcodebuild archive` + `-exportArchive` via local `ExportOptions.plist`, `--upload-testflight` using `destination=upload` or Transporter).
 - Remote Apple Silicon iOS Simulator verifies UIKit + SwiftUI builds; physical iPhone signing/install runs locally on the developer's Mac; pre-push scanner audits all staged public files for secrets/IP.
 
 ---
@@ -697,24 +922,22 @@ Phase 0 (Contract Freeze: Slice U + Slice M review):
 
 3. **Slice U (ui owner: `docs/ALIEN-UI-DESIGN.md`, `examples/alienpic/`, `gh-pages`):**
    - Integrates unified `examples/alienpic/alienpic.aln` + `build_web.aln` + `examples/alienpic/ios/` (consuming M2 + W).
-   - Verifies identical `alienpic.ambc` on iOS Simulator (UIKit+SwiftUI `alienpic.world_card` + `native.share`), Android, and live GitHub Pages (`https://yariv.github.io/alien/alienpic/`, confirming `.mjs` JS MIME, `.wasm` gzip transfer, `<= 85 KiB` shell budget, PWA offline launch, zero console errors, and 0/0 OSS IP/secret hygiene hits).
+   - Verifies identical `alienpic.ambc` on iOS Simulator (UIKit+SwiftUI `alienpic.world_card` + `native.share`), Android, and live GitHub Pages (`https://alienlang.github.io/alien/alienpic/`, confirming `.mjs` JS MIME, `.wasm` gzip transfer, `<= 85 KiB` shell budget, PWA offline launch, zero console errors, and 0/0 OSS IP/secret hygiene hits).
 
 ---
 
 ## 10. Risks, Failure Modes & Mitigations
 
-| Risk | Mitigation |
-|---|---|
-| **Protocol ID or semantic admission drift** | Phase 0 frozen `proto_ids.aln` + `gen_proto_ids.aln --check` + `golden_ui_v1_vectors.json` across C11 native, C11 wasm32, Alien `app.aln`, Java, and JS. |
-| **Wasm stack overflow, trap, or ambiguous preflight error** | `--stack-first -z stack-size=262144` (`256 KiB`) + linked call-graph gate (`<= 192 KiB`) + live 256-depth test + ordered preflight checks leaving `AmWasmOut` byte-identical + `am_wasm_turn_state()`; ANY escaping Wasm exception discards instance with 0 Wasm calls. |
-| **Post-commit UI failure stranding effects or looping recovery** | Strict `read_effects()` ACK proof (`FAULTED` overrides recovery) + unconditional pre-publish gesture ledger + exact 2-attempt recovery + 3-in-10s abort breaker + `!has_tree` direct fault. |
-| **Canvas vs CSS text wrapping mismatch** | Host-owned grapheme (`Intl.Segmenter`) line plan pinned on mounted nodes + explicit `frame_w` reflow fallback with `overflow: hidden` + `"\u200B"` empty lines + cold-reset `measure_env_gen` bump. |
-| **Pinch/pan deadlocking `LazyList` vertical scrolling** | Instagram-style transient pinch-to-zoom on feed cards (fixed outer `p-clip`, signed focal points, exact Q5/Q16 `pinch-translate-delta` solving for app-clamped scale & clamping final `t0 + delta`, never binding `PAN` mid-gesture); `PAN` pre-bound only in dedicated lightbox (`touch-action: none`). |
-| **Browser activation theft or modal history races** | Trusted-provenance (`isTrusted`) single-use `activationPermit` + `registerEffect({ activationSensitive })` + strict FIFO flushed dispatch (`permit = null`); reconciled `{hostId, markerSeq}` modal history (`activeMarkerSeq`/`cleanupPending`, in-place `replaceState` on init/bfcache, zero watchdog push race). |
-| **Multi-tab PWA update pruning waiting cache or mixing versions** | Content-addressed `./v/<bundleSha12>/...` URLs + SHA-256 verified install + `caches.match(..., {cacheName})` + immutable document `client_pin` + `activated_gens`-only pruning (never prunes `installing`/`waiting` caches, fails closed on unknown pins); SW disabled in dev. |
-| **Native extension privilege escalation / XSS** | Trusted host-compiled factories, per-instance default-deny view & service allowlists, dual CSP profiles, zero `innerHTML`/`eval`, raw-text surrogate/duplicate-key JSON checks, component `https_url` validation, `<a rel="noopener noreferrer">`. |
-| **Leaked `UIHostingController` / `ComposeView` / stuck gestures** | Separated `mount_gen` + `bind_gen`, unconditional pre-publish gesture ledger + non-reentrant valid synthetic cancels (`PINCH arg0=256`, matching live `(node_id, kind)`), exception-safe cleanup scope, exact UIKit VC containment & Compose disposal. |
-| **Personal Apple signing secrets leaked to OSS git** | Gitignored `LocalSigning.xcconfig`, separated build/install/archive scripts (`ExportOptions.plist`), log redaction, and pre-push staged-content secret/IP scanner. |
+- **Protocol ID or semantic admission drift:** Phase 0 frozen `proto_ids.aln` + `gen_proto_ids.aln --check` + `golden_ui_v1_vectors.json` across C11 native, C11 wasm32, Alien `app.aln`, Java, and JS.
+- **Wasm stack overflow, trap, or ambiguous preflight error:** `--stack-first -z stack-size=262144` (`256 KiB`) + linked call-graph gate (`<= 192 KiB`) + live 256-depth test + ordered preflight checks leaving `AmWasmOut` byte-identical + `am_wasm_turn_state()`; ANY escaping Wasm exception discards instance with 0 Wasm calls.
+- **Post-commit UI failure stranding effects or looping recovery:** Strict `read_effects()` ACK proof (`FAULTED` overrides recovery) + unconditional pre-publish gesture ledger + exact 2-attempt recovery + 3-in-10s abort breaker + `!has_tree` direct fault.
+- **Canvas vs CSS text wrapping mismatch:** Host-owned grapheme (`Intl.Segmenter`) line plan pinned on mounted nodes + explicit `frame_w` reflow fallback with `overflow: hidden` + `"\u200B"` empty lines + cold-reset `measure_env_gen` bump.
+- **Pinch/pan deadlocking `LazyList` vertical scrolling:** Instagram-style transient pinch-to-zoom on feed cards (fixed outer `p-clip`, signed focal points, exact Q5/Q16 `pinch-translate-delta` solving for app-clamped scale & clamping final `t0 + delta`, never binding `PAN` mid-gesture); `PAN` pre-bound only in dedicated lightbox (`touch-action: none`).
+- **Browser activation theft or modal history races:** Trusted-provenance (`isTrusted`) single-use `activationPermit` + `registerEffect({ activationSensitive })` + strict FIFO flushed dispatch (`permit = null`); reconciled `{hostId, markerSeq}` modal history (`activeMarkerSeq`/`cleanupPending`, in-place `replaceState` on init/bfcache, zero watchdog push race).
+- **Multi-tab PWA update pruning waiting cache or mixing versions:** Content-addressed `./v/<bundleSha12>/...` URLs + SHA-256 verified install + `caches.match(..., {cacheName})` + immutable document `client_pin` + `activated_gens`-only pruning (never prunes `installing`/`waiting` caches, fails closed on unknown pins); SW disabled in dev.
+- **Native extension privilege escalation / XSS:** Trusted host-compiled factories, per-instance default-deny view & service allowlists, dual CSP profiles, zero `innerHTML`/`eval`, raw-text surrogate/duplicate-key JSON checks, component `https_url` validation, `<a rel="noopener noreferrer">`.
+- **Leaked `UIHostingController` / `ComposeView` / stuck gestures:** Separated `mount_gen` + `bind_gen`, unconditional pre-publish gesture ledger + non-reentrant valid synthetic cancels (`PINCH arg0=256`, matching live `(node_id, kind)`), exception-safe cleanup scope, exact UIKit VC containment & Compose disposal.
+- **Personal Apple signing secrets leaked to OSS git:** Gitignored `LocalSigning.xcconfig`, separated build/install/archive scripts (`ExportOptions.plist`), log redaction, and pre-push staged-content secret/IP scanner.
 
 ---
 

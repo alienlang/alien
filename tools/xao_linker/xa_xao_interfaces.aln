@@ -229,6 +229,7 @@
     ((equal fn "xa-compile-stdlib-xao-air-x64") "xa-compile-stdlib-xao7-air-x64")
     ((equal fn "xa-compile-rt-xao-a64") "xa-compile-rt-xao7-a64")
     ((equal fn "xa-compile-rt-xao-air-x64") "xa-compile-rt-xao7-air-x64")
+    ((equal fn "xa-compile-rt-acr-xao-air-x64") "xa-compile-rt-acr-xao7-air-x64")
     (t nil)))
 
 ;; Return whether a compiler argv token consumes the following argument as its value.
@@ -272,24 +273,30 @@
       (fx>= (string-find out-s "Unknown --call function" 0) 0)))
 
 ;; Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
-(def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str)) (!io !fs !exec)
-  (let ((x6-cmd (xal-xao6-cmd cmd)))
+;; `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
+(def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str) (dd xal-StrList)) (!io !fs !exec)
+  (let* ((tail (append (list "--raw" "--out" tmp-xao1) (if (null dd) nil (cons "--" dd))))
+         (x6-cmd (xal-xao6-cmd cmd)))
     (if (null x6-cmd)
-      (sys-exec (append cmd (list "--raw" "--out" tmp-xao1)) "")
-      (let* ((r6 (sys-exec (append x6-cmd (list "--raw" "--out" tmp-xao1)) ""))
+      (sys-exec (append cmd tail) "")
+      (let* ((r6 (sys-exec (append x6-cmd tail) ""))
              (rc6 (car r6)))
         (cond
           ((fx= rc6 0) r6)
           ((xal-xao6-missing-err-p (cadr r6) (nth 2 r6))
            (progn
              (sys-unlink tmp-xao1)
-             (sys-exec (append cmd (list "--raw" "--out" tmp-xao1)) "")))
+             (sys-exec (append cmd tail) "")))
           (t r6))))))
 
 ;; Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 (def xal-compile-one-xao-nt ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str)) (!io !fs !exec)
+  (xal-compile-one-xao-mode cmd out-xao2 label cache-dir tag key ts nil))
+
+;; Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
+(def- xal-compile-one-xao-mode ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str) (dd xal-StrList)) (!io !fs !exec)
   (let* ((tmp-xao1 (xal-path-join cache-dir (cat ".tmp_x1_" tag "_" ts ".xao")))
-         (res (xal-compile-one-xao-exec cmd tmp-xao1))
+         (res (xal-compile-one-xao-exec cmd tmp-xao1 dd))
          (rc (car res))
          (out-s (cadr res))
          (err-s (nth 2 res)))
@@ -430,16 +437,46 @@
                      ((xal-atomic-write-auth-ts secret txt out 420 (cat "xme" (str idx)) ts) nil)
                      (t (cat "Failed writing macro expansion for " src-path)))))))))))))
 
+;; Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+;; `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+(def xal-compiler-build-mode ((tc-mode str) (verify-ir bool) (fpc str)) -> str
+  (let ((m (if verify-ir (cat tc-mode "+verify-ir") tc-mode)))
+    (if (equal fpc "fast") (cat m "+fp-contract=fast") m)))
+
+;; Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+(def xal-compiler-build-mode-lse ((mode str) (lse str)) -> str
+  (cond
+    ((equal lse "on") (cat mode "+a64-lse"))
+    ((equal lse "off") (cat mode "+no-a64-lse"))
+    (t mode)))
+
+;; Detect the verification suffix in an internally constructed compiler build mode.
+(def xal-verify-ir-mode-p ((mode str)) -> bool
+  (fx>= (string-find mode "+verify-ir" 0) 0))
+
+;; Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
+(def- xal-build-tc-mode ((mode str)) -> str
+  (let ((i (string-find mode "+" 0)))
+    (if (fx< i 0) mode (sub mode 0 i))))
+
+;; Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
+(def- xal-build-dd-flags ((mode str)) -> xal-StrList
+  (xal-build-dd-flags-ext mode))
+
 ;; Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 (def xal-exec-compile-job-xao-nt ((job vec) (ts str)) (!io !fs !exec)
   (let ((kind (at job 0))
         (comp (at job 1))
         (out-xao2 (at job 5)))
     (if (eq kind 'base)
-      (let ((call-fn (at job 2))
-            (label (at job 3))
-            (cdir (at job 4)))
-        (xal-compile-one-xao-nt (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts))
+      (let* ((call-fn (at job 2))
+             (label (at job 3))
+             (cdir (at job 4))
+             (bmode (vec-get-or job 8 nil))
+             (dd (cond ((stringp bmode) (xal-build-dd-flags-ext bmode))
+                       (bmode (list "--verify-ir"))
+                       (t nil))))
+        (xal-compile-one-xao-mode (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts dd))
       (let* ((src-path (at job 2))
              (obj-id (at job 3))
              (meta (at job 4))
@@ -449,7 +486,8 @@
              (idx (at meta 3))
              (orig-path (vec-get-or meta 5 src-path))
              (mode-tag (vec-get-or meta 6 nil))
-             (tc-mode (vec-get-or meta 7 ""))
+             (mode (vec-get-or meta 7 ""))
+             (tc-mode (xal-build-tc-mode mode))
              (call-fn (xal-xme-call-fn
                         (cond
                           ((or (eq mode-tag t) (equal mode-tag "aarch64-linux")) "xa-compile-xao-a64")
@@ -469,14 +507,14 @@
           (progn
             (bytes-write-file ext-b ext-tmp 420)
             (bytes-write-file source src-tmp 420)
-            (let ((err (xal-compile-one-xao-nt
+            (let ((err (xal-compile-one-xao-mode
                      tc-argv
                      out-xao2
                      (cat stem " (" orig-path ")")
                      cdir
                      tag
                      (at job 7)
-                     ts)))
+                     ts (xal-build-dd-flags mode))))
               (sys-unlink ext-tmp)
               (sys-unlink src-tmp)
               err)))))))
@@ -515,6 +553,7 @@
          (sys-unlink (xal-path-join cdir (cat ".tmp_mpre_" suffix)))
          (sys-unlink (xal-path-join cdir (cat ".tmp_xme_" suffix)))
          (xal-cleanup-atomic-tmps out (cat "xme" (str idx)) ts)))
+      ((eq kind 'upre) (xal-cleanup-upre-tmps job ts))
       ((eq kind 'base)
        (let ((label (at job 3))
              (cdir (at job 4)))
@@ -533,11 +572,12 @@
          (sys-unlink (xal-path-join cdir (cat ".tmp_x1_" tag "_" ts ".xao")))
          (xal-cleanup-atomic-tmps out tag ts))))))
 
-;; Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+;; Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 (def xal-exec-compile-job-nt ((job vec) (ts str)) (!io !fs !exec)
   (cond
     ((eq (at job 0) 'iface) (xal-exec-iface-job-nt job ts))
     ((eq (at job 0) 'mexp) (xal-exec-mexp-job-nt job ts))
+    ((eq (at job 0) 'upre) (xal-exec-upre-job-nt job ts))
     (t (xal-exec-compile-job-xao-nt job ts))))
 
 ;; Run a compile job under xa-try, cleaning up all temporary files if an exception occurs.
@@ -1229,6 +1269,8 @@
                         ((xal-t15-member-p h (list "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat" "__xa_newtype_meta"))
                          (xal-xif-valid-meta2-p h m f))
                         ((xal-xu-head-p h) (xal-xu-valid-p h m f))
+                        ;; W13-C `abi-entry` records (also vetted per line by xa-xao-abi-entry-check before parsing).
+                        ((equal h "abi-entry") (xa-xao-abi-entry-form-ok-p f))
                         (t nil))))))))))
 
 ;; Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).
@@ -1539,11 +1581,13 @@
                (xal-xif-parse-loop text nxt n t nil metas sigs)))
             (t (values nil "Unknown interface line"))))))))
 
-;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+;; W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 (def xal-xif-parse ((text str))
-  (if (not (string-eq-at text 0 "XIF1\n"))
-    (values nil "Invalid interface header")
-    (xal-xif-parse-loop text 5 (len text) nil nil nil nil)))
+  (cond
+    ((not (string-eq-at text 0 "XIF1\n")) (values nil "Invalid interface header"))
+    ((not (xa-xao-abi-entry-check text)) (values nil "Invalid interface abi-entry record"))
+    (t (xal-xif-parse-loop text 5 (len text) nil nil nil nil))))
 
 ;; Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 (def xal-xif-path ((cache-dir str) (comp-key str) (h16 str)) -> str
@@ -2115,7 +2159,7 @@
                                (and has-iface (fx> (len (at sum 6)) 0))
                                (xal-xif-tgen-retry-p (at rec 1)))))
            (sib (if needs-sib
-                  (xal-xif-meta-text-for idx (at sum 5) (at sum 10) (at sum 6) ictx)
+                  (xal-xif-meta-text-refine idx (at sum 5) (at sum 10) (at sum 6) ictx)
                   ""))
            (items (cond
                     ((eq mode 'pin) (xal-xif-items-with-pins "" pin))
@@ -2906,6 +2950,13 @@
 ;; Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
   (xal-t21a-meta-text-for (at (xal-xif-mods-for self cbin pbin ibin ictx) 0) ictx))
+
+;; Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+;; the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+;; marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+;; strict producer check still runs on the final interfaces every object compile reads (fail closed).
+(def xal-xif-meta-text-refine ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
+  (xal-xif-meta-text-for self cbin pbin ibin (if (xal-t21a-any-pending-p ictx) (xal-t21a-relax-pending ictx) ictx)))
 
 ;;; Interface item text for module `self` (or "" when it references no sibling interface names)
 (def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str

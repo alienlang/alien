@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 253 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1384,34 +1384,108 @@ function xaAirOptLoopB0(iv, dk, ms, fx) {
   }
 }
 
-/** Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed, compared with 0. Returns (operand . state). */
+/**
+ * Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed (xa-air-opt-loop-fold), compared with 0.
+ * Returns (operand . state).
+ */
 function xaAirOptLoopAll(cs, ms, fx) {
   if ((tail(cs) === null)) {
     return cons(head(cs), ms);
   } else {
-    const z = xaAirOptLoopZexts(cs, ms, fx, null);
-    const a = xaAirOptLoopChain("l.and", tail(head(z)), head(head(z)), tail(z), fx);
+    const a = xaAirOptLoopFold("l.and", cs, ms, fx);
     return xaAirOptLoopEmit(tail(a), "lv_ok", "b1", "l.ne", [head(a), [sym("imm-i"), 0n]], fx);
   }
 }
 
-/** Zero-extends each `b1` operand to `i64`: returns (operands . state). */
-function xaAirOptLoopZexts(cs, ms, fx, acc) {
-  if ((cs === null)) {
-    return cons(reverse(acc), ms);
+/**
+ * Bitwise `op` (`l.and` or `l.or`) of the zero-extended `b1` operands `cs` (duplicates once) as one `i64` operand, each
+ * extension and fold step placed right after the instruction of state `ms` that defines its operand (operands defined
+ * outside `ms` fold first). Every flag of a dispatch then dies where it is made instead of all of them staying live,
+ * and spilled, until one chain at the end; the value is the same (`and` / `or` are associative, commutative and
+ * idempotent). Returns (operand . state).
+ */
+function xaAirOptLoopFold(op, cs, ms, fx) {
+  const defs = xaAirOptLoopFoldDefs(al_vec_ref(ms, 0n), new Map());
+  const s0 = xaAirOptLoopFoldOuts(op, cs, defs, new Map(), cons(null, [null, al_vec_ref(ms, 1n), al_vec_ref(ms, 2n)]), fx);
+  return xaAirOptLoopFoldWalk(op, reverse(al_vec_ref(ms, 0n)), xaAirOptLoopFoldPend(cs, defs, new Map()), head(s0), tail(s0), fx);
+}
+
+/** Map of every destination name of the instructions `insts`. */
+function xaAirOptLoopFoldDefs(insts, m) {
+  if ((insts === null)) {
+    return m;
   } else {
-    const e = xaAirOptLoopEmit(ms, "lv_z", "i64", "l.zext", [[sym("imm-type"), "i64"], head(cs)], fx);
-    return xaAirOptLoopZexts(tail(cs), tail(e), fx, cons(head(e), acc));
+    return xaAirOptLoopFoldDefs(tail(insts), xaAirOptLoopFoldDs(xaAirInstDsts(head(insts)), m));
   }
 }
 
-/** Bitwise `op` (`l.and` or `l.or`) of `i64` operands onto an accumulator operand: returns (operand . state). */
-function xaAirOptLoopChain(op, zs, acc, ms, fx) {
-  if ((zs === null)) {
+/** The map `m` with the names of destinations `ds` added. */
+function xaAirOptLoopFoldDs(ds, m) {
+  if ((ds === null)) {
+    return m;
+  } else {
+    return xaAirOptLoopFoldDs(tail(ds), mapPut(m, nth(0n, head(ds)), true));
+  }
+}
+
+/** Map of the variable operands of `cs` that `defs` defines (folded during the walk). */
+function xaAirOptLoopFoldPend(cs, defs, m) {
+  if ((cs === null)) {
+    return m;
+  } else if ((al_truthy(xaAirOptLicmVarP(head(cs))) && defs.has(nth(1n, head(cs))))) {
+    return xaAirOptLoopFoldPend(tail(cs), defs, mapPut(m, nth(1n, head(cs)), true));
+  } else {
+    return xaAirOptLoopFoldPend(tail(cs), defs, m);
+  }
+}
+
+/**
+ * Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
+ * (acc . state), acc nil before the first. Returns the pair.
+ */
+function xaAirOptLoopFoldOuts(op, cs, defs, seen, s, fx) {
+  if ((cs === null)) {
+    return s;
+  } else if ((seen.has(al_str(head(cs))) ||
+    (al_truthy(xaAirOptLicmVarP(head(cs))) && defs.has(nth(1n, head(cs)))))) {
+    return xaAirOptLoopFoldOuts(op, tail(cs), defs, seen, s, fx);
+  } else {
+    return xaAirOptLoopFoldOuts(op, tail(cs), defs, mapPut(seen, al_str(head(cs)), true), xaAirOptLoopFoldOne(op, head(cs), head(s), tail(s), fx), fx);
+  }
+}
+
+/** Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state). */
+function xaAirOptLoopFoldOne(op, c, acc, ms, fx) {
+  const z = xaAirOptLoopEmit(ms, "lv_z", "i64", "l.zext", [[sym("imm-type"), "i64"], c], fx);
+  if ((acc === null)) {
+    return z;
+  } else {
+    return xaAirOptLoopEmit(tail(z), (al_equal(op, "l.and") ? "lv_a" : "lv_or"), "i64", op, [acc, head(z)], fx);
+  }
+}
+
+/**
+ * Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
+ * flag among its destinations is folded once. Returns (acc . state).
+ */
+function xaAirOptLoopFoldWalk(op, insts, pend, acc, ms, fx) {
+  if ((insts === null)) {
     return cons(acc, ms);
   } else {
-    const e = xaAirOptLoopEmit(ms, "lv_a", "i64", op, [acc, head(zs)], fx);
-    return xaAirOptLoopChain(op, tail(zs), head(e), tail(e), fx);
+    const r = xaAirOptLoopFoldDsts(op, xaAirInstDsts(head(insts)), pend, acc, [cons(head(insts), al_vec_ref(ms, 0n)), al_vec_ref(ms, 1n), al_vec_ref(ms, 2n)], fx);
+    return xaAirOptLoopFoldWalk(op, tail(insts), al_vec_ref(r, 0n), al_vec_ref(r, 1n), al_vec_ref(r, 2n), fx);
+  }
+}
+
+/** Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state). */
+function xaAirOptLoopFoldDsts(op, ds, pend, acc, ms, fx) {
+  if ((ds === null)) {
+    return [pend, acc, ms];
+  } else if (pend.has(nth(0n, head(ds)))) {
+    const f = xaAirOptLoopFoldOne(op, [sym("var"), nth(0n, head(ds))], acc, ms, fx);
+    return xaAirOptLoopFoldDsts(op, tail(ds), mapDel(pend, nth(0n, head(ds))), head(f), tail(f), fx);
+  } else {
+    return xaAirOptLoopFoldDsts(op, tail(ds), pend, acc, ms, fx);
   }
 }
 
@@ -1843,8 +1917,7 @@ function xaAirOptLoopNobad(st, fx) {
   if (((st === null) || (al_vec_ref(st, 1n) === null))) {
     return st;
   } else {
-    const z = xaAirOptLoopZexts(al_vec_ref(st, 1n), al_vec_ref(st, 2n), fx, null);
-    const o = xaAirOptLoopChain("l.or", tail(head(z)), head(head(z)), tail(z), fx);
+    const o = xaAirOptLoopFold("l.or", al_vec_ref(st, 1n), al_vec_ref(st, 2n), fx);
     const e = xaAirOptLoopEmit(tail(o), "lv_nov", "b1", "l.eq", [head(o), [sym("imm-i"), 0n]], fx);
     return [cons(head(e), al_vec_ref(st, 0n)), null, tail(e)];
   }
@@ -3057,8 +3130,8 @@ function xaAirOptLoopWdispNames(blocks, b, nb, m) {
 }
 
 /**
- * True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
- * the ownership probe), so it can go once nothing uses that result.
+ * True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+ * ownership probe or a CPU-feature query), so it can go once nothing uses that result.
  */
 function xaAirOptLoopDeadOpP(ins) {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
@@ -3070,28 +3143,31 @@ function xaAirOptLoopDeadOpP(ins) {
       (
         al_eq(k, sym("tc-load")) ||
         (
-          al_equal(op, "l.eq") ||
+          al_equal(op, "l.cpu.has") ||
           (
-            al_equal(op, "l.ne") ||
+            al_equal(op, "l.eq") ||
             (
-              al_equal(op, "l.lt") ||
+              al_equal(op, "l.ne") ||
               (
-                al_equal(op, "l.le") ||
+                al_equal(op, "l.lt") ||
                 (
-                  al_equal(op, "l.gt") ||
+                  al_equal(op, "l.le") ||
                   (
-                    al_equal(op, "l.ge") ||
+                    al_equal(op, "l.gt") ||
                     (
-                      al_equal(op, "l.ult") ||
+                      al_equal(op, "l.ge") ||
                       (
-                        al_equal(op, "l.ule") ||
+                        al_equal(op, "l.ult") ||
                         (
-                          al_equal(op, "l.ugt") ||
+                          al_equal(op, "l.ule") ||
                           (
-                            al_equal(op, "l.uge") ||
+                            al_equal(op, "l.ugt") ||
                             (
-                              al_equal(op, "call.rt") &&
-                              al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_vec_writable")
+                              al_equal(op, "l.uge") ||
+                              (
+                                al_equal(op, "call.rt") &&
+                                al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_vec_writable")
+                              )
                             )
                           )
                         )
@@ -4311,7 +4387,14 @@ function xaAirOptLoopSelftest() {
           "loop-nested-len-prop-bce"
         ),
         xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_rev", "l.ult") === 1n)), "loop-affine-rev-bce"),
-        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 1n)), "loop-vec-fsub"),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 2n)
+              ? xaAirOptLvStDualOk(m, "lp_fsub", 2n, 1n)
+              : null
+          ),
+          "loop-vec-fsub"
+        ),
         xaAirOptLicmStCheck(xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"), "loop-novec-red"),
         xaAirOptLicmStCheck(
           xaAirOptLoopStAttrNovec(m0, "lp_fsub", "no-loop-vec", "v.sub"),

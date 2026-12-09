@@ -1249,14 +1249,17 @@
       ((null trec) nil)
       ((has seen tname) nil)
       (t
-       (let* ((tps (xae-t15-trec-tps trec))
-              (ntps (xae-proper-list-len-loop tps 0)))
-         (if (not (fx= ntps 1))
-           (cat "it has " (str ntps) " type parameters (dyn needs exactly one)")
-           (let ((merr (xae-t18b-methods-obj-safe-reason (at trec 2) (car tps) smap)))
-             (if (not (null merr))
-               merr
-               (xae-t18b-supers-obj-safe-reason (at trec 3) smap (put seen tname t))))))))))
+       (let ((own (xae-t18b-own-safe-reason trec smap)))
+         (if (not (null own)) own (xae-t18b-supers-obj-safe-reason (at trec 3) smap (put seen tname t))))))))
+
+;; Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+;; nowhere else), or nil when it passes them.
+(def- xae-t18b-own-safe-reason (trec smap)
+  (let* ((tps (xae-t15-trec-tps trec))
+         (ntps (xae-proper-list-len-loop tps 0)))
+    (if (not (fx= ntps 1))
+      (cat "it has " (str ntps) " type parameters (dyn needs exactly one)")
+      (xae-t18b-methods-obj-safe-reason (at trec 2) (car tps) smap))))
 
 ;; Checks rules O2 and O3 across every method of a 1-parameter trait, returning the first failure reason or nil.
 (def- xae-t18b-methods-obj-safe-reason (ms (tp str) smap)
@@ -1277,20 +1280,24 @@
          (cat "method " mnm " mentions Self outside its receiver"))
         (t (xae-t18b-methods-obj-safe-reason (cdr ms) tp smap))))))
 
-;; Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+;; Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+;; de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 (def- xae-t18b-supers-obj-safe-reason (sups smap seen)
   (if (not (pairp sups))
     nil
-    (let ((s (car sups)))
-      (if (not (null (xae-t18b-obj-safe-reason s smap seen)))
-        (cat "supertrait " s " is not object safe")
-        (xae-t18b-supers-obj-safe-reason (cdr sups) smap seen)))))
+    (let* ((s (car sups))
+           (trec (xae-lookup-trait s smap)))
+      (cond
+        ((has seen s) (xae-t18b-supers-obj-safe-reason (cdr sups) smap seen))
+        ((or (pairp (xae-t18b-trait-eps s smap)) (and trec (not (null (xae-t18b-own-safe-reason trec smap)))))
+         (cat "supertrait " s " is not object safe"))
+        (t (xae-t18b-supers-obj-safe-reason (append (cdr sups) (if (null trec) nil (at trec 3))) smap (put seen s t)))))))
 
 ;; Enforces Section 4.2 object safety (O1-O4) on trait `tname`, raising the exact Trait error on failure.
 (def xae-t18b-chk-object-safe ((tname str) smap) -> bool
   (let ((trec (xae-lookup-trait tname smap)))
     (if (null trec)
-      (xae-raise (cat "Type error: unknown trait " tname " in dyn type"))
+      (xae-raise (cat "Type error: unknown trait " tname " in a dyn type"))
       (let ((reason (xae-t18b-obj-safe-reason tname smap (map))))
         (if (null reason)
           t
@@ -1463,9 +1470,9 @@
       (xae-validate-type-expr (cdr (car abinds)) smap tpset effset t nil)
       (xae-t18b-validate-abind-tys (cdr abinds) smap tpset effset))))
 
-;; Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types`.
+;; Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types` (a T21A.6 impl-key marker may follow).
 (def xae-t18b-validate-pack-dyn-expr (args smap tpset effset) -> bool
-  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+  (if (not (and (pairp args) (pairp (cdr args)) (or (null (cddr args)) (not (equal (xae-t21n-pack-okey args) "")))))
     (xae-raise "Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
     (progn
       (xae-t18b-validate-dyn-type (list (car args)) smap tpset effset)
@@ -1478,11 +1485,26 @@
       (if (null sp) "vec" (cat "dyn:" (at sp 0))))
     "vec"))
 
-;; Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`.
+;; Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+;; name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+;; is identical in both engines.
+(def xae-t18b-dyn-nom ((tname str)) -> str
+  (if (and (fx> (len tname) 0) (not (fx= (at tname 0) 124)) (fx< (string-find tname "|(" 0) 0))
+    tname
+    (cat "|" (str (len tname)) ":" tname)))
+
+;; Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted).
+(def xae-t18b-dyn-unnom ((s str)) -> str
+  (let* ((c (if (and (fx> (len s) 2) (fx= (at s 0) 124)) (string-find s ":" 1) -1))
+         (n (if (fx> c 1) (xae-parse-uint-loop s 1 c 0) -1)))
+    (if (and (fx>= n 0) (fx<= (fx+ c (fx+ 1 n)) (len s))) (sub s (fx+ c 1) (fx+ c (fx+ 1 n))) s)))
+
+;; Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+;; `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
 (def xae-t18b-dyn-ok-p ((pt str) v smap) -> bool
   (let* ((tname (sub pt 4 (len pt)))
          (slots (xae-t18b-dyn-slots tname smap))
-         (tag (sym (cat "__struct_ dyn:" tname))))
+         (tag (sym (cat "__struct_ dyn:" (xae-t18b-dyn-nom tname)))))
     (and (xae-plain-vec-p v)
          (fx= (len v) (fx+ (xae-proper-list-len-loop slots 0) 2))
          (eq (at v 0) tag))))
@@ -1497,7 +1519,7 @@
 ;; Runtime dispatch for calling trait method `(tr, m)` on a `dyn` value `dval`.
 (def xae-t18b-disp-dyn (dval (tr str) (m str) arg-vals smap genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let* ((tags (string-downcase (str (at dval 0))))
-         (dyn-tr (sub tags 14 (len tags)))
+         (dyn-tr (xae-t18b-dyn-unnom (sub tags 14 (len tags))))
          (sidx (xae-t18b-dyn-method-slot dyn-tr tr m smap)))
     (cond
       ((fx< sidx 0)
@@ -1517,34 +1539,44 @@
 (def- xae-t18b-zero-list ((k i64) acc)
   (if (fx<= k 0) acc (xae-t18b-zero-list (fx- k 1) (cons 0 acc))))
 
-;; Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`.
-(def- xae-t18b-build-thunks (slots (tname str) self-val smap genv acc)
+;; Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
+;; a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
+;; whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
+;; generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+;; the positions bound to bare template variables): the static pass emits the specialization list only after checking
+;; every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+;; an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+;; base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+(def- xae-t18b-build-thunks (slots (tname str) self-val smap genv (okey str) ospecs acc)
   (if (not (pairp slots))
     (reverse acc)
     (let* ((sl (car slots))
            (otr (at sl 0))
            (mnm (at sl 1))
            (ar (at sl 2))
-           (rkey (xae-trait-resolve-val otr self-val smap)))
+           (rkey (if (equal okey "") (xae-trait-resolve-val otr self-val smap) okey))
+           (sfn (if (or (null rkey) (not (pairp ospecs))) nil (xae-t21n-pack-slot-fn ospecs otr rkey mnm))))
       (if (null rkey)
         (xae-raise (cat "Type error: type " (xae-trait-val-tyname self-val smap)
                         " does not implement trait " otr))
-        (let* ((_pc (xae-trait-par-chk otr rkey self-val smap))
-               (fn (get (xae-genv-bindings genv) (xae-impl-fn-sym otr rkey mnm))))
+        (let* ((_pc (if (null sfn)
+                      (xae-trait-par-chk otr rkey self-val smap)
+                      (xae-t21n-pack-slot-chk ospecs otr rkey self-val smap)))
+               (callee (if (null sfn) (xae-impl-fn-sym otr rkey mnm) sfn))
+               (fn (get (xae-genv-bindings genv) callee)))
           (if (not (functionp fn))
             (xae-raise (cat "Type error: impl of trait " otr " for type " rkey " defines no method " mnm))
             (let* ((extras (xae-t18b-thunk-arg-syms (fx- ar 1) 1 nil))
                    (params (cons '_d extras))
-                   (body (list (cons (xae-impl-fn-sym otr rkey mnm)
-                                     (cons (list '__xae_b_vec-ref '_d 1) extras))))
+                   (body (list (cons callee (cons (list '__xae_b_vec-ref '_d 1) extras))))
                    (ptypes (cons (cat "dyn:" tname) (xae-t18b-zero-list (fx- ar 1) nil)))
                    (clo (xae-make-clo-t params body nil genv
                           (cat "__xat_dyn_" tname "_" rkey "_" mnm) nil nil nil ptypes nil)))
-              (xae-t18b-build-thunks (cdr slots) tname self-val smap genv (cons clo acc)))))))))
+              (xae-t18b-build-thunks (cdr slots) tname self-val smap genv okey ospecs (cons clo acc)))))))))
 
 ;; Runtime check on concrete impl effects and associated types at `pack-dyn` (catches top-level mismatches pre-call).
-(def- xae-t18b-rt-chk-pack ((tname str) spec eargs abinds self-val smap) -> bool
-  (let* ((rkey (xae-trait-resolve-val tname self-val smap))
+(def- xae-t18b-rt-chk-pack ((tname str) spec eargs abinds self-val smap (okey str)) -> bool
+  (let* ((rkey (if (equal okey "") (xae-trait-resolve-val tname self-val smap) okey))
          (eps (xae-t18b-trait-eps tname smap))
          (vars (xae-t18b-trait-vars tname smap))
          (padded (xae-t18b-pad-effs eargs (xae-proper-list-len-loop eps 0)))
@@ -1578,9 +1610,10 @@
             (xae-t18b-rt-chk-pack-assocs (cdr abinds) amap tname rkey spec-str smap)))
         (xae-t18b-rt-chk-pack-assocs (cdr abinds) amap tname rkey spec-str smap)))))
 
-;; Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`.
+;; Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`; the T21A.6 pass may
+;; append an unforgeable impl-key marker for a newtype operand (`xae-t21n-pack-okey`).
 (def xae-t18b-eval-pack-dyn-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+  (if (not (and (pairp args) (pairp (cdr args)) (or (null (cddr args)) (not (equal (xae-t21n-pack-okey args) "")))))
     (xae-raise "Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
     (let* ((smap (xae-genv-structs genv))
            (spec (car args))
@@ -1596,9 +1629,10 @@
         (bind (self-val ng1) (xae-eval-nt-d (cadr args) lenv genv d)
           (let* ((smap1 (xae-genv-structs ng1))
                  (slots (xae-t18b-dyn-slots tname smap1))
-                 (thunks (xae-t18b-build-thunks slots tname self-val smap1 ng1 nil))
-                 (_rc (xae-t18b-rt-chk-pack tname spec eargs abinds self-val smap1))
-                 (tag (sym (cat "__struct_ dyn:" tname))))
+                 (okey (xae-t21n-pack-okey args))
+                 (thunks (xae-t18b-build-thunks slots tname self-val smap1 ng1 okey (xae-t21n-pack-ospecs args) nil))
+                 (_rc (xae-t18b-rt-chk-pack tname spec eargs abinds self-val smap1 okey))
+                 (tag (sym (cat "__struct_ dyn:" (xae-t18b-dyn-nom tname)))))
             (values (apply vec (cons tag (cons self-val thunks))) ng1)))))))
 
 ;;; ============================================================================
@@ -1769,7 +1803,7 @@
         (if (and (pairp d) (xae-impl-def-head-p (car d)) (pairp (cdr d)) (pairp (cddr d)) (pairp (cdr (cddr d))))
           (let* ((dargs (cdr d))
                  (params (cadr dargs))
-                 (tpset (get-or smap '__all_tparams (map)))
+                 (tpset (xae-implicit-tpset smap))
                  (after (cddr dargs))
                  (has-ret (xae-return-arrow-p after))
                  (rpair (if has-ret (xae-split-ret-refinement (cadr after) smap tpset) (cons nil nil)))
@@ -1947,7 +1981,15 @@
 (def- xae-t18b-infer-call ((h str) args env tpset ctx)
   (let ((smap (at ctx 0)))
     (cond
-      ((equal h "quote") (if (and (pairp args) (symbolp (car args)) (not (null (car args)))) 'sym nil))
+      ((equal h "quote")
+       (cond
+         ((not (pairp args)) nil)
+         ((eq (car args) t) 'bool)
+         ((and (symbolp (car args)) (not (null (car args)))) 'sym)
+         ((f64p (car args)) 'f64)
+         ((stringp (car args)) 'str)
+         ((and (numberp (car args)) (xae-fix61p (car args))) 'i64)
+         (t nil)))
       ((and (equal h "pack-dyn") (pairp args)) (list 'dyn (car args)))
       ((or (equal h "let") (equal h "let*") (equal h "par-let"))
        (if (pairp args)
@@ -1976,10 +2018,46 @@
       ((has (at ctx 2) h) (xae-t18b-infer-ctor (get (at ctx 2) h) args env tpset ctx))
       ((has (at ctx 3) h) (xae-t18b-infer-acc (get (at ctx 3) h) args env tpset ctx))
       ((has (at ctx 1) h) (xae-t18b-infer-fn-call (get (at ctx 1) h) args env tpset ctx))
-      ((or (equal h "cat") (equal h "str") (equal h "sub") (equal h "format-sexp")) 'str)
-      ((or (equal h "len") (equal h "fx+") (equal h "fx-") (equal h "fx*")) 'i64)
-      ((or (equal h "f64+") (equal h "f64-") (equal h "f64*")) 'f64)
-      (t nil))))
+      (t (xae-t18b-infer-bi h args env tpset ctx)))))
+
+;; Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+;; `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+;; receiver in both engines; nil for any other builtin.
+(def- xae-t18b-infer-bi ((h str) args env tpset ctx)
+  (cond
+    ((fx>= (xae-str-index h (list "len" "fx+" "fx-" "fx*" "fx/" "string-find" "int" "byte") 0) 0) 'i64)
+    ((fx>= (xae-str-index h (list "cat" "str" "sub" "string-downcase" "string-upcase" "format-sexp") 0) 0) 'str)
+    ((equal h "sym") 'sym)
+    ((fx>= (xae-str-index h (list "null" "pairp" "vecp" "mapp" "numberp" "stringp" "symbolp" "f64p" "not" "equal" "eq"
+                                  "<" ">" "<=" ">=" "=" "fx<" "fx>" "fx<=" "fx>=" "fx=" "f64<" "f64>" "f64=") 0) 0)
+     'bool)
+    ((fx>= (xae-str-index h (list "f64+" "f64-" "f64*" "f64/" "float") 0) 0) 'f64)
+    ((equal h "list") (xae-t18b-uniform-list-ty (xae-t18b-infer-list args env tpset ctx nil) nil))
+    ((fx>= (xae-str-index h (list "+" "-" "*") 0) 0)
+     (let ((tys (xae-t18b-infer-list args env tpset ctx nil)))
+       (cond
+         ((xae-t18b-all-named-p tys "i64") 'i64)
+         ((xae-t18b-all-named-p tys "f64") 'f64)
+         (t nil))))
+    (t nil)))
+
+;; True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+(def- xae-t18b-all-named-p (tys (want str)) -> bool
+  (cond
+    ((null tys) t)
+    ((and (symbolp (car tys)) (not (null (car tys))) (equal (string-downcase (str (car tys))) want))
+     (xae-t18b-all-named-p (cdr tys) want))
+    (t nil)))
+
+;; `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+(def- xae-t18b-uniform-list-ty (tys first)
+  (cond
+    ((null tys) (if (null first) nil (list 'list first)))
+    ((null (car tys)) nil)
+    ((null first) (xae-t18b-uniform-list-ty (cdr tys) (car tys)))
+    ((equal (string-downcase (xae-format-sexp (car tys))) (string-downcase (xae-format-sexp first)))
+     (xae-t18b-uniform-list-ty (cdr tys) first))
+    (t nil)))
 
 ;; Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
 
@@ -2175,6 +2253,9 @@
            (tname (at sp 0))
            (eargs (at sp 1))
            (abinds (at sp 2))
+           (_kt (if (null (xae-lookup-trait tname smap))
+                  (xae-raise (cat "Type error: unknown trait " tname " in a dyn type"))
+                  t))
            (_vd (xae-t18b-validate-dyn-type (list spec) smap tpset effset))
            (_ea (xae-t18b-audit-expr (cadr args) env tpset effset cns wcons ctx))
            (cty0 (xae-t18b-infer-ty (cadr args) env tpset ctx)))
@@ -2363,7 +2444,8 @@
           (if (at sp 3) (xae-t18b-audit-expr (at sp 4) env tpset effset cns wcons ctx) t))
         (xae-t18b-audit-exprs (at sp 2) env2 tpset effset cns wcons ctx)))))
 
-;; Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
+;; Walks one expression checking `(pack-dyn ...)`, forged `|__struct_ dyn:...|` tags (quoted or quasiquoted data
+;; included, as the compiler's `xa-trdyn-chk-forge`), opacity, `:where` calls, nested `(dyn ...)` and quasiquote holes.
 (def- xae-t18b-audit-expr (e env tpset effset cns wcons ctx) -> bool
   (cond
     ((vecp e)
@@ -2376,7 +2458,11 @@
          (xae-t18b-audit-exprs e env tpset effset cns wcons ctx)
          (let ((h (string-downcase (str hd))))
            (cond
-             ((or (equal h "quote") (equal h "quasiquote")) t)
+             ((or (equal h "quote") (equal h "quasiquote"))
+              (cond
+                ((xae-t18b-has-forged-dyn-p args) (xae-raise "Type error: dyn values are built only by pack-dyn"))
+                ((equal h "quasiquote") (xae-t18b-audit-exprs (xae-t12-qq-code e) env tpset effset cns wcons ctx))
+                (t t)))
              ((equal h "__xa_vec_lit")
               (if (xae-t18b-has-forged-dyn-p args) (xae-raise "Type error: dyn values are built only by pack-dyn") t))
              ((equal h "pack-dyn") (xae-t18b-audit-pack-dyn args env tpset effset cns wcons ctx))

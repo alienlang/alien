@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -238,6 +238,26 @@ pub fn xct_rs_add_unk(rs: Val) -> Val {
     map_put((if rs.is_none() { HashMap::new() } else { rs }), "unk", true)
 }
 
+/// Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+/// unattributed region for a stack address (the frame offset is lost).
+pub fn xct_mem_rs(v: Val) -> Val {
+    if xct_so(v).is_none() {
+        xct_rs(v)
+    } else {
+        xct_rs_add_unk(xct_rs(v))
+    }
+}
+
+/// Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+/// unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+pub fn xct_span_rs(rs: Val, off: i64) -> Val {
+    if (rs.is_none() || ((off & 7) == 0)) {
+        rs
+    } else {
+        xct_rs_add_unk(rs)
+    }
+}
+
 /// Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 pub fn xct_rs_join(a: Val, b: Val) -> Val {
     if (a.is_none() && b.is_none()) {
@@ -368,7 +388,7 @@ pub fn xct_and(a: Val, b: Val) -> Val {
         hz
     } else {
         (if al_truthy(&(nfx)) { nfx } else { (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }) })
-    }, xct_rs_union(xct_rs(a), xct_rs(b)), None);
+    }, xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None);
     if (al_truthy(&(xct_nn(a))) || al_truthy(&(xct_nn(b)))) {
         xct_with_nn(r)
     } else {
@@ -378,14 +398,14 @@ pub fn xct_and(a: Val, b: Val) -> Val {
 
 /// Bitwise or.
 pub fn xct_or(a: Val, b: Val) -> Val {
-    xct_mk(al_or(xct_s(a), || xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    xct_mk(al_or(xct_s(a), || xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
 }
 
 /// Bitwise xor.
 pub fn xct_xor(a: Val, b: Val) -> Val {
     let kz = ((xct_kz(a) & xct_kz(b)) | (xct_ko(a) & xct_ko(b)));
     let ko = ((xct_kz(a) & xct_ko(b)) | (xct_ko(a) & xct_kz(b)));
-    xct_mk(al_or(xct_s(a), || xct_s(b)), kz, ko, (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    xct_mk(al_or(xct_s(a), || xct_s(b)), kz, ko, (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
 }
 
 /// Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
@@ -463,7 +483,7 @@ pub fn xct_mul(a: Val, b: Val) -> Val {
     let za = xct_tz(a, 0);
     let zb = xct_tz(b, 0);
     let z = (if (al_wrap((za + zb)) > 16) { 16 } else { al_wrap((za + zb)) });
-    let rs = xct_rs_union(xct_rs(a), xct_rs(b));
+    let rs = xct_rs_union(xct_mem_rs(a), xct_mem_rs(b));
     if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) {
         xct_with_rs(xct_const((xct_ko(a) * xct_ko(b))), rs, None)
     } else {
@@ -490,7 +510,7 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
     } else if (al_truthy(&(xct_known_p(a))) && (k < 32) && xct_rs(a).is_none() && xct_so(a).is_none()) {
         xct_const(al_wrap((xct_ko(a) << (k & 63))))
     } else if (k >= 16) {
-        xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
+        xct_mk(xct_s(a), 65535, 0, None, None, xct_mem_rs(a), None)
     } else {
         let hz_nn = (if al_truthy(&(xct_hz(a))) { (xct_rs(a).is_none() && xct_so(a).is_none()) } else { None });
         let fx_nn = if (k <= 3) {
@@ -502,7 +522,7 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
         } else {
             None
         };
-        let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (if al_truthy(&(hz_nn)) { hz_nn } else { (if al_truthy(&(fx_nn)) { xct_sm(a) } else { None }) }), xct_rs(a), None);
+        let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (if al_truthy(&(hz_nn)) { hz_nn } else { (if al_truthy(&(fx_nn)) { xct_sm(a) } else { None }) }), xct_mem_rs(a), None);
         if (al_truthy(&(hz_nn)) || al_truthy(&(fx_nn))) {
             xct_with_nn(r)
         } else {
@@ -522,7 +542,7 @@ pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
             al_or(xct_hz(a), || (if al_truthy(&(arith_p)) { xct_fx(a) } else { None }))
         }
     );
-    let rs = xct_rs(a);
+    let rs = xct_mem_rs(a);
     if (k <= 0) {
         a
     } else if ((k >= 16) && al_truthy(&(xct_hz(a)))) {
@@ -540,14 +560,14 @@ pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
 
 /// Bitwise not.
 pub fn xct_not(a: Val) -> Val {
-    xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_rs(a), None)
+    xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_mem_rs(a), None)
 }
 
 /// A data-dependent scalar result of the given operands with no known bits.
 pub fn xct_data(avs: Vec<Val>) -> Val {
     let rs = xav_list_fold(
         (|acc, v| {
-            xct_rs_union(acc, xct_rs(v))
+            xct_rs_union(acc, xct_mem_rs(v))
         }),
         None,
         avs
@@ -562,7 +582,7 @@ pub fn xct_data(avs: Vec<Val>) -> Val {
 
 /// Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 pub fn xct_zext(a: Val, w: i64) -> Val {
-    let rs = xct_rs(a);
+    let rs = xct_mem_rs(a);
     if (w <= 1) {
         xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), true, true, rs, None)
     } else if (w <= 8) {
@@ -660,12 +680,22 @@ pub fn xct_viol(c: XaiCfgMap, msg: String) -> XaiCfgMap {
     }
 }
 
-/// Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+/// Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+/// and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+/// The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+/// while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+/// helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 pub fn xct_rg_get(c: XaiCfgMap, id: String) -> Val {
     let r = c.get("store").get(id);
-    if (!r.is_none()) {
+    if (id == "tcb") {
+        vec![true, true, None, "obj"]
+    } else if (!r.is_none()) {
         r
-    } else if ((id == "const") || al_truthy(&(xav_str_starts_with_p(id, "g:")))) {
+    } else if (id == "const") {
+        vec![None, None, true, "obj"]
+    } else if (al_truthy(&(xav_str_starts_with_p(id, "g:"))) &&
+        (al_truthy(&(xct_const_cell_p((&id[2..id.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) ||
+            (!al_truthy(&(c.get("unkst")))))) {
         vec![None, None, true, "obj"]
     } else {
         vec![true, true, None, "obj"]
@@ -723,6 +753,8 @@ pub fn xct_cls(kind: String, objrel: Val) -> i64 {
         } else {
             2
         }
+    } else if (objrel < 0) {
+        2
     } else if (objrel < xct_meta_end(kind)) {
         0
     } else {
@@ -750,6 +782,8 @@ pub fn xct_objrel(base: Val, disp: Val, idx_p: bool, idx_nn: bool) -> Val {
 pub fn xct_orel_w(objrel: Val, w: i64) -> Val {
     if (!numberp(objrel)) {
         objrel
+    } else if (objrel < 0) {
+        None
     } else if (((objrel < 16) && (al_wrap((objrel + w)) > 16)) ||
         ((objrel < 24) && (al_wrap((objrel + w)) > 24))) {
         vec![objrel]
@@ -761,14 +795,18 @@ pub fn xct_orel_w(objrel: Val, w: i64) -> Val {
 /// True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 pub fn xct_meta_load_p(c: XaiCfgMap, base: Val, objrel: Val) -> bool {
     if numberp(objrel) {
-        if (!xct_rs(base).is_none()) {
-            xav_list_all_p(
-                (|id: String| -> bool {
-                    let k = al_at(xct_rg_get(c, id), 3);
-                    (if al_truthy(&(xct_meta_kind_p(k))) { (objrel < xct_meta_end(k)) } else { None })
-                }),
-                map_keys(xct_rs(base))
-            )
+        if (objrel >= 0) {
+            if (!xct_rs(base).is_none()) {
+                xav_list_all_p(
+                    (|id: String| -> bool {
+                        let k = al_at(xct_rg_get(c, id), 3);
+                        (if al_truthy(&(xct_meta_kind_p(k))) { (objrel < xct_meta_end(k)) } else { None })
+                    }),
+                    map_keys(xct_rs(base))
+                )
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -863,7 +901,14 @@ pub fn xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel: Val, s: Val, fx: 
         let r = xct_rg_get(c, id);
         let k = xct_cls(al_at(r, 3), objrel);
         let c1 = (if al_truthy(&(xav_str_starts_with_p(id, "hp@"))) { xct_rg_put(c, "hp", s, s, fx, "obj") } else { (if (id == "hp") { xct_hp_join_all(c, s, fx) } else { c }) });
-        let c2 = (if (id == "unk") { xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx) } else { (if (k == 0) { xct_rg_put(c1, id, s, None, true, al_at(r, 3)) } else { (if (k == 1) { xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) } else { xct_rg_put(c1, id, s, s, fx, al_at(r, 3)) }) }) });
+        let c2 = (if (id == "unk") { {
+            let cu = xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx);
+            if (al_truthy(&(s)) && (!al_truthy(&(cu.get("unkst"))))) {
+                map_put(map_put(cu, "unkst", true), "sver", al_wrap((al_map_get_or(cu, "sver", 0) + 1)))
+            } else {
+                cu
+            }
+        } } else { (if (k == 0) { xct_rg_put(c1, id, s, None, true, al_at(r, 3)) } else { (if (k == 1) { xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) } else { xct_rg_put(c1, id, s, s, fx, al_at(r, 3)) }) }) });
         xct_rg_join_loop(c2, tail(ids), objrel, s, fx)
     }
 }
@@ -1005,19 +1050,61 @@ pub fn xct_tc_val_slot_p(off: i64) -> bool {
     (((off & 7) == 0) && (((off >= 232) && (off < 264)) || ((off >= 512) && (off < 8704))))
 }
 
-/// Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-/// written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-/// join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-/// holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+/// True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+/// belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+pub fn xct_tc_in_block_p(off: i64, w: i64) -> bool {
+    ((off >= 0) && (al_wrap((off + w)) <= 131072))
+}
+
+/// Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+/// secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+/// address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+/// and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+/// A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+/// the plain-data words it may also reach the TCB (xca-tc-p).
+pub fn xct_tc_init_av(off: i64) -> Val {
+    xct_mk(None, 0, 0, None, None, if al_truthy(&(xav_tc_clean_p(off, 8))) {
+        xct_unk_rs()
+    } else {
+        map_put(xct_unk_rs(), "tcb", true)
+    }, None)
+}
+
+/// Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+/// wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+/// the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+/// receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+/// the rounds converge, and records a violation: in the final round the map holds every store of the converged
+/// analysis, so such a read is a genuinely unwritten slot (fail closed).
 pub fn xct_tc_load(c: XaiCfgMap, off: i64, where_: String) -> Val {
     let v = c.get("gs").get(off);
     if (!v.is_none()) {
-        (c, v)
+        (c, xct_join(v, xct_tc_init_av(off)))
     } else if al_truthy(&(xct_tc_val_slot_p(off))) {
         (xct_viol(c, concat(where_, ": read of thread-context value slot ", off.to_string(), " that no analyzed code writes (fail closed)")), xct_mk(None, 7, 0, None, true, None, None))
     } else {
-        (c, xct_pub())
+        (c, xct_tc_init_av(off))
     }
+}
+
+/// Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+/// unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+pub fn xct_tc_load_span_loop(c: XaiCfgMap, slots: Vec<Val>, where_: String, s: Val, rs: Val) -> Val {
+    if slots.is_none() {
+        (c, s, rs)
+    } else {
+        let (c1, v) = xct_tc_load(c, head(slots), where_);
+        xct_tc_load_span_loop(c1, tail(slots), where_, (if al_truthy(&(s)) { s } else { (!xct_s(v).is_none()) }), xct_rs_union(rs, xct_mem_rs(v)))
+    }
+}
+
+/// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+/// joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+/// slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+/// (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
+pub fn xct_tc_load_span(c: XaiCfgMap, off: i64, w: i64, where_: String) -> Val {
+    let (c1, s, rs) = xct_tc_load_span_loop(c, xcb_span(off, w), where_, None, None);
+    (c1, xct_mk(s, 0, 0, None, (w <= 4), xct_span_rs(rs, off), None))
 }
 
 /// True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
@@ -1095,8 +1182,14 @@ pub fn xct_ptr_av(id: String, kind: String) -> Val {
 
 /// The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 /// allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+/// Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 pub fn xct_hp_av() -> Val {
     xct_ptr_av("hp", "obj")
+}
+
+/// The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+pub fn xct_hp_entry_av() -> Val {
+    xct_with_po(xct_hp_av(), 0)
 }
 
 /// Register the "hp" region as initially public (an unknown region would read as fully secret).
@@ -1112,9 +1205,15 @@ pub fn xct_hp_reg_p(v: Val) -> bool {
     )
 }
 
+/// True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+pub fn xct_hp_fresh_p(v: Val) -> bool {
+    (if al_truthy(&(xct_hp_reg_p(v))) { (xct_po(v) == 0) } else { None })
+}
+
 /// Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 /// pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-/// "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+/// "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+/// take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 pub fn xct_hp_copy(c: XaiCfgMap, idx: i64) -> Val {
     let site = concat("hp@", c.get("fn"), "@", idx.to_string());
     (xct_fld_init(xct_rg_put(c, site, None, None, true, "obj"), site, HashMap::new()), xct_with_po(xct_mk(None, 0, 0, None, None, map_put(HashMap::new(), site, true), None), 0))
@@ -1152,17 +1251,43 @@ pub fn xct_rt_kind(name: String) -> Val {
         "vntt"
     } else if ((name == "rt_b_i64_vec_pqmul") || (name == "rt_fbip_i64_vec_pqmul")) {
         "vpqmul"
+    } else if ((name == "rt_b_i64_vec_ecc") || (name == "rt_fbip_i64_vec_ecc")) {
+        "vecc"
     } else if ((name == "rt_b_bytes_keccak_f1600") ||
         (name == "rt_b_bytes_keccak_absorb") ||
         (name == "rt_b_bytes_keccak_sponge") ||
         (name == "rt_b_bytes_sha512") ||
         (name == "rt_b_bytes_sha384") ||
+        (name == "rt_b_bytes_sha1") ||
+        (name == "rt_b_bytes_hmac_sha256_init") ||
         (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_keccak_f1600_4x") ||
         (name == "rt_b_bytes_keccak_xof4x")) {
         "keccak"
-    } else if (name == "rt_b_hmac_sha256") {
+    } else if ((name == "rt_b_hmac_sha256") ||
+        (name == "rt_b_bytes_hmac_sha1") ||
+        (name == "rt_b_bytes_hmac_sha256_mac")) {
         "hmac"
+    } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {
+        "blake2b"
+    } else if (name == "rt_b_bytes_aes128_ecb_block") {
+        "aead-ecb"
+    } else if ((name == "rt_b_bytes_aes128_gcm_seal") ||
+        (name == "rt_b_bytes_aes256_gcm_seal") ||
+        (name == "rt_b_bytes_aes128_gcm_seal_iv") ||
+        (name == "rt_b_bytes_aes256_gcm_seal_iv") ||
+        (name == "rt_b_bytes_chacha20_poly1305_seal") ||
+        (name == "rt_b_bytes_aes256_gcm_siv_seal")) {
+        "aead-seal"
+    } else if ((name == "rt_b_bytes_aes128_gcm_open") ||
+        (name == "rt_b_bytes_aes256_gcm_open") ||
+        (name == "rt_b_bytes_aes128_gcm_open_iv") ||
+        (name == "rt_b_bytes_aes256_gcm_open_iv") ||
+        (name == "rt_b_bytes_chacha20_poly1305_open") ||
+        (name == "rt_b_bytes_aes256_gcm_siv_open")) {
+        "aead-open"
+    } else if (name == "rt_b_bytes_modexp_ct") {
+        "modexp"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if (name == "rt_alloc") {
@@ -1265,10 +1390,18 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_ntt(c, name, args, site, where_)
     } else if (kind == "vpqmul") {
         xct_rt_pqmul(c, name, args, site, where_)
+    } else if (kind == "vecc") {
+        xct_rt_ecc(c, name, args, site, where_)
     } else if (kind == "keccak") {
         xct_rt_keccak(c, name, args, site, where_)
     } else if (kind == "hmac") {
         xct_rt_hmac(c, name, args, site, where_)
+    } else if (kind == "blake2b") {
+        xct_rt_blake2b(c, name, args, site, where_)
+    } else if ((kind == "aead-ecb") || (kind == "aead-seal") || (kind == "aead-open")) {
+        xct_rt_aead(c, kind, name, args, site, where_)
+    } else if (kind == "modexp") {
+        xct_rt_modexp(c, name, args, site, where_)
     } else if (kind == "strcopy") {
         xct_rt_strcopy(c, name, args, site, where_)
     } else if (kind == "vmake") {
@@ -1290,15 +1423,38 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         let c1 = xct_need_fixnum(xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_), a1, name, where_);
         (xct_rg_write_loop(c1, xct_base_ids(a0), 24, xct_s(a1), None), a0)
     } else {
-        let c1 = xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_);
-        let (ms, mfx) = xct_rg_read_meta(c1, xct_base_ids(a0));
-        let (cs, cfx) = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, true);
-        (xct_rg_put(if al_truthy(&(ms)) {
-            xct_viol(c1, concat(where_, ": secret buffer length passed to ", name, " (length-dependent copy)"))
-        } else {
-            c1
-        }, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        xct_rt_sbstr(c, name, a0, site, where_)
     }
+}
+
+/// CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+/// the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+/// consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+/// last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+/// (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+/// consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+pub fn xct_rt_sbstr(c: XaiCfgMap, name: String, a0: Val, site: String, where_: String) -> Val {
+    let c1 = xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_);
+    let ids = xct_base_ids(a0);
+    let fb = (name == "rt_fbip_strbuf_to_str");
+    let (ms, mfx) = xct_rg_read_meta(c1, ids);
+    let (cs, cfx) = xct_rg_read_loop(c1, ids, 24, None, true);
+    let c2 = if al_truthy(&(ms)) {
+        xct_viol(c1, concat(where_, ": secret buffer length passed to ", name, " (length-dependent copy)"))
+    } else {
+        c1
+    };
+    let c3 = if al_truthy(&(fb)) {
+        xct_rg_write_loop(xct_rg_write_loop(c2, ids, 8, ms, true), ids, 24, cs, None)
+    } else {
+        c2
+    };
+    let sv = xct_ptr_av(site, "str");
+    (xct_rg_put(c3, site, ms, cs, None, "str"), if al_truthy(&(fb)) {
+        xct_with_rs(sv, xct_rs_union(xct_rs(sv), xct_mem_rs(a0)), None)
+    } else {
+        sv
+    })
 }
 
 /// CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
@@ -1341,7 +1497,7 @@ pub fn xct_rt_strcopy(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, 
     let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
     let rs = xav_list_fold(
         (|acc, v| {
-            xct_rs_union(acc, xct_rs(v))
+            xct_rs_union(acc, xct_mem_rs(v))
         }),
         map_put(map_put(HashMap::new(), site, true), "const", true),
         srcs
@@ -1451,6 +1607,38 @@ pub fn xct_rt_pqmul(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wh
     }
 }
 
+/// CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+/// string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+/// VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+/// fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+/// makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+pub fn xct_rt_ecc(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a3 = xct_arg(args, 3);
+    let san = (if al_truthy(&(xct_known_p(a3))) { (!((xct_ko(a3) & 32768) == 0)) } else { None });
+    let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), a1, concat("program pointer passed to ", name), where_);
+    let c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), concat("range passed to ", name), where_), a3, concat("range passed to ", name), where_);
+    let (ms, mfx) = xct_rg_read_loop(c2, append(xct_base_ids(a0), xct_base_ids(a1)), 8, None, true);
+    let (ps, pfx) = xct_rg_read_loop(c2, xct_base_ids(a1), 16, None, true);
+    let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, true);
+    let c3 = if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret vector or program length passed to ", name))
+    } else {
+        c2
+    };
+    let c4 = if al_truthy(&(ps)) {
+        xct_viol(c3, concat(where_, ": secret program passed to ", name))
+    } else {
+        c3
+    };
+    if (san.is_none() && (name == "rt_fbip_i64_vec_ecc")) {
+        (xct_rg_write_loop(c4, xct_base_ids(a0), 16, s, None), a0)
+    } else {
+        (xct_rg_put(c4, site, None, s, san, "i64vec"), xct_ptr_av(site, "i64vec"))
+    }
+}
+
 /// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 /// and `bytes-keccak-xof4x`) and the SHA-2 builtins
 /// (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
@@ -1462,6 +1650,8 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
         (name == "rt_b_bytes_sha512") ||
         (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_sha384") ||
+        (name == "rt_b_bytes_sha1") ||
+        (name == "rt_b_bytes_hmac_sha256_init") ||
         (name == "rt_b_bytes_keccak_f1600_4x")) { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
     let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
     let c2 = if (na < 3) {
@@ -1483,9 +1673,9 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
     }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 }
 
-/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-/// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-/// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+/// CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+/// be public (they select the key/state path and fix the block count and padding); the hash compression is
+/// data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let k = xct_base_ids(xct_arg(args, 0));
     let m = xct_base_ids(xct_arg(args, 1));
@@ -1504,12 +1694,121 @@ pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, whe
     } else {
         c2
     };
-    (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), 32, true)))
+    let dlen = (if (name == "rt_b_bytes_hmac_sha1") { 20 } else { 32 });
+    (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), dlen, true)))
 }
 
-/// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+/// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+/// (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+/// of data, key (and salt/personal for `-param`) join into the fresh digest string.
+pub fn xct_rt_blake2b(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let p5 = (name == "rt_b_bytes_blake2b_param");
+    let a3 = (if al_truthy(&(p5)) { xct_arg(args, 3) } else { None });
+    let a4 = (if al_truthy(&(p5)) { xct_arg(args, 4) } else { None });
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("data pointer passed to ", name), where_), a1, concat("output length passed to ", name), where_), a2, concat("key pointer passed to ", name), where_);
+    let c2 = if (!al_truthy(&(p5))) {
+        c1
+    } else {
+        xct_need_pub(xct_need_pub(c1, a3, concat("salt pointer passed to ", name), where_), a4, concat("personal pointer passed to ", name), where_)
+    };
+    let ids0 = xct_base_ids(a0);
+    let ids2 = xct_base_ids(a2);
+    let ids = if al_truthy(&(p5)) {
+        append(ids0, append(ids2, append(xct_base_ids(a3), xct_base_ids(a4))))
+    } else {
+        append(ids0, ids2)
+    };
+    let ln = if (al_truthy(&(xct_known_p(a1))) &&
+            ((xct_ko(a1) & 7) == 0) &&
+            ((xct_ko(a1) >> 3) >= 1) &&
+            ((xct_ko(a1) >> 3) <= 64)) {
+        map_put(HashMap::new(), (xct_ko(a1) >> 3), true)
+    } else {
+        None
+    };
+    let (ms, mfx) = xct_rg_read_meta(c2, ids);
+    let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
+    (xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c2
+    }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
+}
+
+/// CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+/// `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+/// length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+/// content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+/// bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+pub fn xct_rt_aead(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let ecb = (kind == "aead-ecb");
+    let opn = (kind == "aead-open");
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = (if al_truthy(&(ecb)) { None } else { xct_arg(args, 2) });
+    let a3 = (if al_truthy(&(ecb)) { None } else { xct_arg(args, 3) });
+    let c1 = xct_need_pub(xct_need_pub(c, a0, concat("key pointer passed to ", name), where_), a1, concat((if al_truthy(&(ecb)) { "block" } else { "nonce/iv" }), " pointer passed to ", name), where_);
+    let c2 = if al_truthy(&(ecb)) {
+        c1
+    } else {
+        xct_need_pub(xct_need_pub(c1, a2, concat("aad pointer passed to ", name), where_), a3, concat((if al_truthy(&(opn)) { "ciphertext" } else { "plaintext" }), " pointer passed to ", name), where_)
+    };
+    let ids0 = append(xct_base_ids(a0), xct_base_ids(a1));
+    let ids = if al_truthy(&(ecb)) {
+        ids0
+    } else {
+        append(ids0, append(xct_base_ids(a2), xct_base_ids(a3)))
+    };
+    let ln = (if al_truthy(&(ecb)) { map_put(HashMap::new(), 16, true) } else { (if ((!al_truthy(&(opn))) && (!xct_ln(a3).is_none())) { xav_list_fold(
+        (|m, n: i64| {
+            map_put(m, al_wrap((n + 16)), true)
+        }),
+        HashMap::new(),
+        map_keys(xct_ln(a3))
+    ) } else { None }) });
+    let (ms, mfx) = xct_rg_read_meta(c2, ids);
+    let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
+    let c3 = xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c2
+    }, site, None, cs, None, "str");
+    let ret = if al_truthy(&(opn)) {
+        xct_with_po(xct_mk(None, 0, 0, None, None, map_put(HashMap::new(), site, true), None), 2)
+    } else {
+        xct_with_ln(xct_ptr_av(site, "str"), ln)
+    };
+    (c3, ret)
+}
+
+/// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+/// (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+/// linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+pub fn xct_rt_modexp(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("base pointer passed to ", name), where_), a1, concat("exponent pointer passed to ", name), where_), a2, concat("modulus pointer passed to ", name), where_);
+    let ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)));
+    let (ms, mfx) = xct_rg_read_meta(c1, ids);
+    let (cs, cfx) = xct_rg_read_loop(c1, ids, 16, None, true);
+    (xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c1, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c1
+    }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)))
+}
+
+/// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 pub fn xct_hash_ln(name: String, a3: Val) -> Val {
-    if (name == "rt_b_sha256") {
+    if (name == "rt_b_bytes_sha1") {
+        map_put(HashMap::new(), 20, true)
+    } else if (name == "rt_b_bytes_hmac_sha256_init") {
+        map_put(HashMap::new(), 64, true)
+    } else if (name == "rt_b_sha256") {
         map_put(HashMap::new(), 32, true)
     } else if (name == "rt_b_bytes_sha512") {
         map_put(HashMap::new(), 64, true)
@@ -2338,14 +2637,25 @@ pub fn xct_eval_store(c: XaiCfgMap, op: String, args: Vec<Val>) -> Val {
     }
 }
 
-/// Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
-/// secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
-pub fn xct_store_taint(c: XaiCfgMap, v: Val) -> bool {
+/// True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+/// control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+pub fn xct_reach_taint(c: XaiCfgMap, v: Val) -> bool {
     if (!xct_s(v).is_none()) {
         true
     } else {
         (if (!xct_rs(v).is_none()) { xct_reach_secret_p(c, v) } else { None })
     }
+}
+
+/// Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+/// reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+/// drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+/// stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
+pub fn xct_store_taint(c: XaiCfgMap, v: Val) -> bool {
+    al_or(
+        xct_reach_taint(c, v),
+        || ((!xct_so(v).is_none()) || ((!xct_rs(v).is_none()) && xct_rs(v).contains_key("tcb")))
+    )
 }
 
 /// Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
@@ -2853,7 +3163,9 @@ pub fn xct_eval_inst(c: XaiCfgMap, ins: Val) -> XaiCfgMap {
         xct_eval_alloc(c_2, op, dst, args)
     } else if al_truthy(&(xct_float_op_p(op))) {
         xct_eval_float(c_2, op, dsts, args)
-    } else if ((op == "l.tc.load") || (op == "l.cycles") || (op == "l.cpu.has")) {
+    } else if (op == "l.tc.load") {
+        xct_def_dsts(c_2, dsts, (if al_truthy(&(c_2.get("unkst"))) { xct_top() } else { xct_pub() }))
+    } else if ((op == "l.cycles") || (op == "l.cpu.has")) {
         xct_def_dsts(c_2, dsts, xct_pub())
     } else if ((op == "l.fence") || (op == "l.spin-hint")) {
         c_2
@@ -2900,10 +3212,10 @@ pub fn xct_eval_multi(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) 
     }
 }
 
-/// A secret store into the thread control block would make later runtime decisions secret: fail closed.
+/// A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed.
 pub fn xct_eval_tcstore(c: XaiCfgMap, args: Vec<Val>) -> Val {
     let v = xct_opnd(c, xct_last(args));
-    if ((!v.is_none()) && al_truthy(&(xct_s(v)))) {
+    if ((!v.is_none()) && al_truthy(&(xct_store_taint(c, v)))) {
         xct_viol(c, concat(xct_where(c), ": secret store into the thread control block"))
     } else {
         c
@@ -2953,6 +3265,8 @@ pub fn xct_eval_call(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -
 }
 
 /// Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+/// A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+/// stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val {
     let name = xct_sym_name(head(args));
     let avs = xct_opnds(c, tail(args));
@@ -2965,22 +3279,30 @@ pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val
         xct_call_fn(c, name, avs)
     } else {
         let (c2, r, handled) = xct_rt_apply(c, name, avs, concat(c.get("fn"), "@", dst), where_);
-        if ((!al_truthy(&(handled))) &&
-            al_truthy(&(xav_list_any_p(
-                (|v| -> bool {
-                    xct_reach_secret_p(c2, v)
-                }),
-                avs
-            )))) {
+        if al_truthy(&(handled)) {
+            (c2, r)
+        } else if al_truthy(&(xav_list_any_p(
+            (|v| -> bool {
+                xct_reach_secret_p(c2, v)
+            }),
+            avs
+        ))) {
             (xct_viol(c2, concat(where_, ": call to non-CT-summarized function ", name, " with secret input")), r)
         } else {
-            (c2, r)
+            (xav_list_fold(
+                (|acc: XaiCfgMap, id: String| -> XaiCfgMap {
+                    xct_fld_kill(acc, id)
+                }),
+                c2,
+                map_keys(c2.get("fld"))
+            ), r)
         }
     }
 }
 
 /// Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-/// not yet computed).
+/// not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+/// value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 pub fn xct_edge(c: XaiCfgMap, bname: String, argforms: Vec<Val>, extra: Vec<Val>) -> XaiCfgMap {
     let b = (al_at(c.get("pf"), 3)).get(bname);
     let avs = xct_opnds(c, argforms);
@@ -3006,7 +3328,18 @@ pub fn xct_edge(c: XaiCfgMap, bname: String, argforms: Vec<Val>, extra: Vec<Val>
             extra
         ));
         let nn = xct_param_nn(cx, al_at(b, 1), argforms, avs, None);
-        let c1 = xct_bind_params(xct_edge_facts(c, bname, append(extra, nn), ps), al_at(b, 1), avs);
+        let ex = xav_list_fold(
+            (|acc: Vec<Val>, k: String| -> Vec<Val> {
+                if al_truthy(&(xct_fact_redef_p(ps, k))) {
+                    acc
+                } else {
+                    cons(k, acc)
+                }
+            }),
+            None,
+            extra
+        );
+        let c1 = xct_bind_params(xct_edge_facts(c, bname, append(ex, nn), ps), al_at(b, 1), avs);
         let reach = c1.get("reach");
         if reach.contains_key(bname) {
             c1

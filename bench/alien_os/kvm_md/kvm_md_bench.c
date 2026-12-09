@@ -138,6 +138,7 @@ static AosImage aos;
 static pthread_t main_tid;
 static int main_tid_set;
 static volatile sig_atomic_t t1_stopping;
+static volatile sig_atomic_t g_timed_out;
 static int64_t global_deadline_ns;
 static void kmd_cleanup_all(void);
 
@@ -716,7 +717,7 @@ static int env_one(const char *name) {
 
 static bool is_no_kvm_open_errno(int err) {
     return err == ENOENT || err == ENODEV || err == ENXIO ||
-           err == EACCES || err == EPERM || err == ENOTDIR;
+           err == EACCES || err == EPERM || err == EISDIR || err == ENOTDIR;
 }
 
 static bool is_no_kvm_vm_errno(int err) {
@@ -724,12 +725,22 @@ static bool is_no_kvm_vm_errno(int err) {
 }
 
 static void guest_close(VM *g) {
+    sigset_t alrm, prev_alrm;
+    int alrm_blocked = 0;
+    if (g == &vmg) {
+        alarm(0);
+        sigemptyset(&alrm);
+        sigaddset(&alrm, SIGALRM);
+        sigaddset(&alrm, SIGUSR1);
+        if (pthread_sigmask(SIG_BLOCK, &alrm, &prev_alrm) == 0) alrm_blocked = 1;
+    }
     for (int c = 0; c < 2; ++c) {
-        if (g->run[c] && g->run[c] != MAP_FAILED && g->run_size > 0) munmap(g->run[c], g->run_size);
+        struct kvm_run *run = __atomic_exchange_n(&g->run[c], NULL, __ATOMIC_ACQ_REL);
+        if (run && run != MAP_FAILED && g->run_size > 0) munmap(run, g->run_size);
         if (g->vcpu[c] >= 0) close(g->vcpu[c]);
-        g->run[c] = NULL;
         g->vcpu[c] = -1;
     }
+    if (alrm_blocked) (void)pthread_sigmask(SIG_SETMASK, &prev_alrm, NULL);
     if (g->vm >= 0) close(g->vm), g->vm = -1;
     if (g->mem && g->mem != MAP_FAILED) munmap(g->mem, G_MEM_SIZE), g->mem = NULL;
     if (g->kvm >= 0) close(g->kvm), g->kvm = -1;
@@ -993,11 +1004,9 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     int msz = ioctl(g->kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     if (msz <= 0 || (size_t)msz < sizeof(*g->run[c])) die("KVM_GET_VCPU_MMAP_SIZE");
     g->run_size = (size_t)msz;
-    g->run[c] = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu[c], 0);
-    if (g->run[c] == MAP_FAILED) {
-        g->run[c] = NULL;
-        die("mmap kvm_run");
-    }
+    struct kvm_run *run = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu[c], 0);
+    if (run == MAP_FAILED) die("mmap kvm_run");
+    __atomic_store_n(&g->run[c], run, __ATOMIC_RELEASE);
     if (ioctl(g->vcpu[c], KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     vcpu_sregs(g, c, 0);
     struct kvm_xcrs xcrs;
@@ -1026,6 +1035,35 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     return 0;
 }
 
+static void kmd_set_vcpu_sigmask(int vcpu_fd) {
+    sigset_t kicks, cur;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_SETMASK, NULL, &cur);
+    if (mask_err) {
+        errno = mask_err;
+        die("pthread_sigmask query");
+    }
+    sigdelset(&cur, SIGUSR1);
+    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof smbuf);
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
+        fprintf(stderr, "kvm_md_bench: KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
+                strerror(errno));
+        mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+        if (mask_err) {
+            errno = mask_err;
+            die("pthread_sigmask SIG_UNBLOCK");
+        }
+    }
+}
+
 static int guest_open(VM *g, const char *kvm_dev) {
     memset(g, 0, sizeof *g);
     g->kvm = g->vm = g->vcpu[0] = g->vcpu[1] = -1;
@@ -1033,11 +1071,16 @@ static int guest_open(VM *g, const char *kvm_dev) {
     if ((uintptr_t)kmd_kstart0 < G_IMG_LO || (uintptr_t)kmd_kstart0 >= G_IMG_HI)
         return kvm_skip_reason = "executable not linked -no-pie at 0x400000", -1;
     if (__stop_guest_user - __start_guest_user > 8192) return kvm_skip_reason = "user code exceeds 2 pages", -1;
-    g->kvm = open(kvm_dev, O_RDWR | O_CLOEXEC);
+    g->kvm = open(kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (g->kvm < 0) {
         g->open_errno = errno;
         if (!is_no_kvm_open_errno(g->open_errno)) die("open /dev/kvm");
         return kvm_skip_reason = "/dev/kvm not available", -1;
+    }
+    struct stat kst;
+    if (fstat(g->kvm, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
+        kvm_skip_reason = "KVM device is not a character device";
+        goto skip;
     }
     int api = ioctl(g->kvm, KVM_GET_API_VERSION, 0);
     if (api < 0) {
@@ -1126,6 +1169,7 @@ static int guest_open(VM *g, const char *kvm_dev) {
             goto skip;
         }
     free(cpuid);
+    kmd_set_vcpu_sigmask(g->vcpu[0]);
     long khz = ioctl(g->vcpu[0], KVM_GET_TSC_KHZ, 0);
     g->tsc_khz = khz > 0 ? (uint64_t)khz : 0;
     return 0;
@@ -1149,10 +1193,20 @@ static int exit_io_ok(const struct kvm_run *run, size_t run_size) {
 /* Runs vCPU c until it reports through the exit port, serving virtio MMIO exits on the way. */
 static void vcpu_go(int c, Exit *x) {
     VM *g = &vmg;
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
     for (;;) {
+        if (__atomic_load_n(&g_timed_out, __ATOMIC_ACQUIRE)) return;
+        if (c == 1 && __atomic_load_n(&t1_stopping, __ATOMIC_ACQUIRE)) return;
         if (ioctl(g->vcpu[c], KVM_RUN, 0) < 0) {
             if (errno == EINTR || errno == EAGAIN) {
-                if (c == 1 && t1_stopping) return;
+                if (errno == EINTR) {
+                    struct timespec zero = {0, 0};
+                    (void)sigtimedwait(&kicks, NULL, &zero);
+                }
+                if (__atomic_load_n(&g_timed_out, __ATOMIC_ACQUIRE)) return;
+                if (c == 1 && __atomic_load_n(&t1_stopping, __ATOMIC_ACQUIRE)) return;
                 continue;
             }
             die("KVM_RUN");
@@ -1225,7 +1279,16 @@ static struct {
 
 static void *vcpu1_main(void *arg) {
     (void)arg;
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    int alrm_err = pthread_sigmask(SIG_BLOCK, &alrm, NULL);
+    if (alrm_err) {
+        errno = alrm_err;
+        die("pthread_sigmask SIGALRM");
+    }
     pin_self(t1.cpu);
+    kmd_set_vcpu_sigmask(vmg.vcpu[1]);
     for (;;) {
         pthread_mutex_lock(&t1.mu);
         while (!t1.pending && !t1.quit) pthread_cond_wait(&t1.cv, &t1.mu);
@@ -1235,6 +1298,9 @@ static void *vcpu1_main(void *arg) {
         }
         t1.pending = 0;
         uint64_t rip = t1.rip, rdi = t1.rdi;
+        struct kvm_run *run1 = __atomic_load_n(&vmg.run[1], __ATOMIC_ACQUIRE);
+        if (run1 && !__atomic_load_n(&g_timed_out, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&run1->immediate_exit, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&t1.mu);
         Exit x;
         memset(&x, 0, sizeof x);
@@ -1250,8 +1316,10 @@ static void *vcpu1_main(void *arg) {
 }
 
 static void t1_stop(void) {
-    t1_stopping = 1;
     pthread_mutex_lock(&t1.mu);
+    __atomic_store_n(&t1_stopping, 1, __ATOMIC_RELEASE);
+    struct kvm_run *run1 = __atomic_load_n(&vmg.run[1], __ATOMIC_ACQUIRE);
+    if (run1) __atomic_store_n(&run1->immediate_exit, 1, __ATOMIC_RELEASE);
     t1.quit = 1;
     pthread_cond_broadcast(&t1.cv);
     pthread_mutex_unlock(&t1.mu);
@@ -1503,6 +1571,11 @@ static unsigned guest_watchdog_secs(const Run *rn, int64_t n) {
 /* A stuck vCPU, floor loop or peer must stop the process with a failure, never emit a sample. */
 static void guest_timed_out(int signal) {
     (void)signal;
+    __atomic_store_n(&g_timed_out, 1, __ATOMIC_RELEASE);
+    for (int c = 0; c < 2; ++c) {
+        struct kvm_run *run = __atomic_load_n(&vmg.run[c], __ATOMIC_ACQUIRE);
+        if (run && run != MAP_FAILED) __atomic_store_n(&run->immediate_exit, 1, __ATOMIC_RELEASE);
+    }
     static const char msg[] = "kvm_md_bench: guest run timed out\n";
     ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
     (void)ignored;
@@ -2741,6 +2814,22 @@ int main(int argc, char **argv) {
     struct sigaction sa_wake = {.sa_handler = kmd_wake_handler};
     sigemptyset(&sa_wake.sa_mask);
     if (sigaction(SIGUSR1, &sa_wake, NULL)) die("sigaction SIGUSR1");
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_BLOCK, &kicks, NULL);
+    if (mask_err) {
+        errno = mask_err;
+        die("pthread_sigmask SIGUSR1");
+    }
+    sigset_t alrm_unblock;
+    sigemptyset(&alrm_unblock);
+    sigaddset(&alrm_unblock, SIGALRM);
+    int alrm_err = pthread_sigmask(SIG_UNBLOCK, &alrm_unblock, NULL);
+    if (alrm_err) {
+        errno = alrm_err;
+        die("pthread_sigmask SIGALRM");
+    }
     if (opts.timeout_sec > 0u) {
         global_deadline_ns = now_ns() + (int64_t)opts.timeout_sec * 1000000000LL;
         alarm((unsigned int)opts.timeout_sec);

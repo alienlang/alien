@@ -20,6 +20,10 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: AlienPicApp
+      - path: ../../../ext/touch/core/am_ambp_stream.c
+      - path: ../../../ext/touch/core/am_anim.c
+      - path: ../../../ext/touch/core/am_layout_v2.c
+      - path: ../../../ext/touch/core/am_primitives.c
       - path: ../../../ext/touch/core/am_codec.c
       - path: ../../../ext/touch/core/am_layout.c
       - path: ../../../ext/touch/core/am_reconcile.c

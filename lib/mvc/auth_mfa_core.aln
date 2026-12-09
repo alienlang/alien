@@ -1,0 +1,578 @@
+;;; lib/mvc/auth_mfa_core.aln -- Wave 8 Track D pure MFA core and batch planner (mvc.auth_mfa_core)
+;;; 100% pure (--caps none --strict-types, --target wasm32). TOTP enrollment URIs and the replay-proof per-step rule
+;;; (D14, D15), the rolling-origin GCRA lockout charged before evaluation, recovery codes (D16), the fixed column
+;;; layouts of the seven auth tables, and the pure planner for every Track D write batch: exact counter shards,
+;;; challenge inserts and pinned consumes, the old-sid-pinned rotation batch and the standalone revocation batch.
+
+(module mvc.auth_mfa_core
+  (export
+    TOTP-PERIOD totp-enroll-uri totp-code-shape-p totp-match-step totp-accept-p
+    LockOutcome LkDeny LkCharge auth-mfa-params lockout-charge lockout-refund
+    rc-code-from-bytes rc-display rc-normalize rc-digest RcRow make-rcrow rcrow-pk rcrow-gen rcrow-kid rcrow-salt
+    rcrow-digest rcrow-ver rc-match rc-rows-of
+    T-USER T-CRED T-CHAL T-RC T-IDENT T-SESS T-CTR
+    UC-HANDLE UC-TOTP UC-TGEN UC-TLAST UC-TON UC-FAIL UC-FGEN UC-FCOUNT UC-RCGEN UC-DIRTY UC-ENROLL UC-VER
+    CC-UID CC-HASH CC-ID CC-ALG CC-PUB CC-COUNT CC-BE CC-BS CC-UV CC-SUSP CC-CREATED CC-USED CC-VER
+    HC-OWNER HC-BIND HC-NONCE HC-PURPOSE HC-UID HC-EPOCH HC-HASH HC-SEALED HC-EXP HC-VER
+    SC-OWNER SC-CLASS SC-CRED SC-UV SC-REG SC-REVOKED SC-ANON SC-EXP SC-VER
+    IC-HASH IC-ISS IC-UID IC-AT IC-VER RK-UID RK-GEN RK-KID RK-SALT RK-DIGEST RK-VER CT-ROWS CT-VER
+    dv-int dv-str dv-bool
+    UserRow make-userrow userrow-uid userrow-handle userrow-totp userrow-tgen userrow-tlast userrow-ton userrow-fail
+    userrow-fgen userrow-fcount userrow-rcgen userrow-dirty userrow-enroll userrow-ver user-row-of user-row-new
+    user-row->dbrow user-row-bump
+    ChalObs make-chalobs chalobs-pk chalobs-rv chalobs-owner chalobs-bind chalobs-nonce chalobs-purpose chalobs-uid
+    chalobs-epoch chalobs-hash chalobs-sealed chalobs-exp chal-obs-of chal-row
+    SlotObs make-slotobs slotobs-ver slotobs-owner slotobs-revoked slotobs-anon slotobs-first slotobs-exp slot-obs-of session-row
+    Ctr make-ctr ctr-shard ctr-rows ctr-ver AuthCaps make-authcaps authcaps-chal authcaps-sess authcaps-anon
+    PPre make-ppre ppre-tid ppre-pk ppre-ver ppre-col ppre-val POp PPut PDel PRevokeSid PAssert PSetRole
+    Plan make-plan plan-pre plan-ops plan-deltas plan-empty plan-add-pre plan-add-op plan-add-delta plan-merge-deltas
+    plan-consume plan-insert-chal plan-overwrite-chal plan-user-cas plan-epoch-pin plan-slot-pin plan-assert
+    plan-finish plan-merge RotIn make-rotin rotin-s1-slot rotin-s1-pk rotin-s2-pk rotin-pending rotin-extra rotin-s1-markers
+    rotin-s2-rows plan-rotation plan-revocation shard-band-cap)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import webauth :as wa)
+  (import web.ratelimit_core :as rlc)
+  (import db.types :as dbt)
+  (import mvc.auth_cbor :as cb)
+  (import mvc.auth_core :as ac)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. TOTP (D14, D15)
+  ;; ---------------------------------------------------------------------------
+
+  ;; TOTP step length in seconds.
+  (def TOTP-PERIOD () -> i64 30)
+
+  ;; True iff s is 1..64 bytes of UTF-8 with no control character (and no ':' when no-colon).
+  (def- label-ok-p ((s str) (no-colon bool)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 64) (cb/cbor-sub-utf8-p s) (label-bytes-p s 0 no-colon)))
+
+  ;; True iff no byte of s[i..] is a control character (or ':' when no-colon).
+  (def- label-bytes-p ((s str) (i i64) (no-colon bool)) -> bool
+    (or (fx>= i (len s))
+        (let ((b (byte s i)))
+          (and (fx>= b 32) (not (fx= b 127)) (not (and no-colon (fx= b 58))) (label-bytes-p s (fx+ i 1) no-colon)))))
+
+  ;; (base32 secret . otpauth:// URI) for a 20-byte secret; every encoder Err fails closed.
+  (def totp-enroll-uri ((issuer str) (account str) (secret str)) -> (res/Result (pair str str) str)
+    (cond
+      ((not (fx= (len secret) 20)) (res/Err "totp: secret must be 20 bytes"))
+      ((not (label-ok-p issuer t)) (res/Err "totp: invalid issuer"))
+      ((not (label-ok-p account nil)) (res/Err "totp: invalid account"))
+      (t (match (wa/base32-encode secret)
+           ((res/Err _) (res/Err "totp: base32 failed"))
+           ((res/Ok b32)
+            (match (wa/pct-encode issuer)
+              ((res/Err _) (res/Err "totp: escape failed"))
+              ((res/Ok pi)
+               (match (wa/pct-encode account)
+                 ((res/Err _) (res/Err "totp: escape failed"))
+                 ((res/Ok pa)
+                  (res/Ok (cons b32 (cat "otpauth://totp/" pi ":" pa "?secret=" b32 "&issuer=" pi
+                                         "&algorithm=SHA256&digits=6&period=30"))))))))))))
+
+  ;; True iff code[i..] consists solely of ASCII decimal digits '0'..'9'.
+  (def- ascii-digits-p ((code str) (i i64)) -> bool
+    (or (fx>= i (len code))
+        (let ((b (byte code i))) (and (fx>= b 48) (fx<= b 57) (ascii-digits-p code (fx+ i 1))))))
+
+  ;; True iff code is exactly 6 ASCII decimal digits (reject malformed user input as 401 before TOTP verification).
+  (def totp-code-shape-p ((code str)) -> bool
+    (and (fx= (len code) 6) (ascii-digits-p code 0)))
+
+  ;; Greatest matching step of {s-1, s, s+1} (s = floor(now/30)), all three evaluated, -1 when none; Err when the
+  ;; verifier reports malformed input (never a match).
+  (def totp-match-step ((secret str) (now-unix i64) (code str)) -> (res/Result i64 str)
+    (let* ((s (fx/ now-unix 30))
+           (r0 (wa/totp-verify-sha256 secret (fx* (fx- s 1) 30) 30 6 0 code))
+           (r1 (wa/totp-verify-sha256 secret (fx* s 30) 30 6 0 code))
+           (r2 (wa/totp-verify-sha256 secret (fx* (fx+ s 1) 30) 30 6 0 code)))
+      (if (or (step-err-p r0) (step-err-p r1) (step-err-p r2) (fx< s 1)) (res/Err "totp: malformed input")
+        (res/Ok (cond ((step-hit-p r2) (fx+ s 1)) ((step-hit-p r1) s) ((step-hit-p r0) (fx- s 1)) (t -1))))))
+
+  ;; True iff the per-step verdict is Err.
+  (def- step-err-p ((r (res/Result bool str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; True iff the per-step verdict is exactly Ok t.
+  (def- step-hit-p ((r (res/Result bool str))) -> bool (match r ((res/Ok b) (eq b t)) ((res/Err _) nil)))
+
+  ;; Accept iff a step matched and it is strictly above the last accepted step.
+  (def totp-accept-p ((m i64) (last i64)) -> bool (and (fx>= m 0) (fx> m last)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Lockout GCRA with a rolling origin (charged before evaluation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validated GCRA parameters of the MFA policy (rlc/rate-policies-validate on a single policy).
+  (def auth-mfa-params ((p rlc/RatePolicy)) -> (res/Result rlc/GcraParams str)
+    (match (rlc/rate-policies-validate (list p) (rlc/make-ratetablecfg 50 1 1 1 "aw8/mfa-rate/table-salt/0123456789"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok set)
+       (match (rlc/rate-policy-id set (rlc/ratepolicy-id p))
+         ((res/Err _) (res/Err "auth: mfa policy"))
+         ((res/Ok id) (let ((g (rlc/rate-policy-params set id))) (if (null g) (res/Err "auth: mfa policy") (res/Ok g))))))))
+
+  ;; Lockout decision: deny (Retry-After seconds) or the charged fail-tat-ms to commit before evaluating.
+  (data LockOutcome (LkDeny (retry-s i64)) (LkCharge (new-tat-ms i64)))
+
+  ;; GCRA on Unix milliseconds. Legacy uptime-relative TATs below the rolling origin count as an empty bucket.
+  ;; A stored value above now + tau indicates clock rollback and is denied.
+  (def lockout-charge ((p rlc/GcraParams) (fail-tat-ms i64) (now-ms i64)) -> LockOutcome
+    (let* ((o (fx- now-ms 86400000)) (rel (fx- fail-tat-ms o)) (tau-ms (fx/ (rlc/gcraparams-tau-ns p) 1000000)))
+      (if (or (fx< now-ms 86400000) (fx> rel (fx+ 86400000 tau-ms))) (LkDeny 60)
+        (match (rlc/gcra-decide p (fx* (if (fx< rel 0) 0 rel) 1000000) 86400000000000 1)
+          ((rlc/GcraInvalid _) (LkDeny 60))
+          ((rlc/GcraDecided d)
+           (if (rlc/gcradecision-allowed d)
+             (LkCharge (fx+ o (fx/ (rlc/gcradecision-new-tat d) 1000000)))
+             (LkDeny (let ((r (rlc/gcradecision-retry-after-s d))) (if (fx< r 1) 1 r)))))))))
+
+  ;; Refund of exactly this request's charge x: max(now-ms, x - T).
+  (def lockout-refund ((p rlc/GcraParams) (x i64) (now-ms i64)) -> i64
+    (let ((v (fx- x (fx/ (rlc/gcraparams-t-ns p) 1000000)))) (if (fx> v now-ms) v now-ms)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Recovery codes (D16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; 16-character base32 code from 10 CSPRNG bytes.
+  (def rc-code-from-bytes ((b10 str)) -> (res/Result str str)
+    (if (not (fx= (len b10) 10)) (res/Err "rc: need 10 bytes")
+      (match (wa/base32-encode b10)
+        ((res/Ok c) (if (fx= (len c) 16) (res/Ok c) (res/Err "rc: encoding")))
+        ((res/Err _) (res/Err "rc: encoding")))))
+
+  ;; Display form XXXX-XXXX-XXXX-XXXX of a 16-character code.
+  (def rc-display ((c str)) -> str (cat (sub c 0 4) "-" (sub c 4 8) "-" (sub c 8 12) "-" (sub c 12 16)))
+
+  ;; Uppercase, drop '-' and spaces; exactly 16 base32 characters or nil (a failed, charged attempt).
+  (def rc-normalize ((input str)) -> (? str)
+    (if (fx> (len input) 64) nil
+      (let ((s (rc-norm-loop (bytes-ascii-upcase input) 0 nil)))
+        (if (and (fx= (len s) 16) (rc-b32-p s 0)) s nil))))
+
+  ;; Copy bytes of s from i, skipping '-' and ' '.
+  (def- rc-norm-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len s)) (bytes-concat (reverse acc))
+      (let ((b (byte s i)))
+        (rc-norm-loop s (fx+ i 1) (if (or (fx= b 45) (fx= b 32)) acc (cons (bytes-byte b) acc))))))
+
+  ;; True iff s[i..] is in the RFC 4648 base32 alphabet.
+  (def- rc-b32-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((b (byte s i))) (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 50) (fx<= b 55))) (rc-b32-p s (fx+ i 1))))))
+
+  ;; HMAC-SHA256(k_rc, "aw8/rc/v2" || u64be uid || u64be gen || salt16 || code16).
+  (def rc-digest ((k-rc str) (uid i64) (gen i64) (salt str) (code str)) -> str
+    (crypto/hmac-sha256 k-rc (cat "aw8/rc/v2" (ac/u64be uid) (ac/u64be gen) salt code)))
+
+  ;; One stored recovery row.
+  (struct RcRow (pk i64) (gen i64) (kid i64) (salt str) (digest str) (ver i64))
+
+  ;; Fold every current-generation row with ct-eq (no early exit); the matched pk or -1.
+  (def- rc-match-loop ((ks ac/AuthKeys) (uid i64) (gen i64) (rows (list RcRow)) (code str) (hit i64)) -> i64
+    (if (null rows) hit
+      (let* ((r (car rows)) (set (ac/auth-key-set-for ks (rcrow-kid r)))
+             (ok (and (fx= (rcrow-gen r) gen) (not (null set))
+                      (crypto/ct-eq (rc-digest (if (null set) "" (ac/authkeyset-rc set)) uid gen (rcrow-salt r) code) (rcrow-digest r)))))
+        (rc-match-loop ks uid gen (cdr rows) code (if (and ok (fx< hit 0)) (rcrow-pk r) hit)))))
+
+  ;; Matched row pk of the normalized code among rows of generation gen, or -1.
+  (def rc-match ((ks ac/AuthKeys) (uid i64) (gen i64) (rows (list RcRow)) (code str)) -> i64
+    (rc-match-loop ks uid gen rows code -1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Table layouts (ids base+0..6; pk first, row-ver last, as defauth-tables declares them)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Table offset of auth_user.
+  (def T-USER () -> i64 0)
+  ;; Table offset of auth_credential.
+  (def T-CRED () -> i64 1)
+  ;; Table offset of auth_challenge.
+  (def T-CHAL () -> i64 2)
+  ;; Table offset of auth_recovery.
+  (def T-RC () -> i64 3)
+  ;; Table offset of auth_identity.
+  (def T-IDENT () -> i64 4)
+  ;; Table offset of auth_session.
+  (def T-SESS () -> i64 5)
+  ;; Table offset of auth_counter.
+  (def T-CTR () -> i64 6)
+  ;; auth_user column: user-handle (16 random bytes, secret).
+  (def UC-HANDLE () -> i64 1)
+  ;; auth_user column: totp-sealed envelope (secret).
+  (def UC-TOTP () -> i64 2)
+  ;; auth_user column: totp-gen (bound into the TOTP AAD).
+  (def UC-TGEN () -> i64 3)
+  ;; auth_user column: totp-last-step.
+  (def UC-TLAST () -> i64 4)
+  ;; auth_user column: totp-enabled.
+  (def UC-TON () -> i64 5)
+  ;; auth_user column: fail-tat-ms (lockout GCRA state).
+  (def UC-FAIL () -> i64 6)
+  ;; auth_user column: factor-gen.
+  (def UC-FGEN () -> i64 7)
+  ;; auth_user column: factor-count (passkeys plus TOTP).
+  (def UC-FCOUNT () -> i64 8)
+  ;; auth_user column: rc-gen.
+  (def UC-RCGEN () -> i64 9)
+  ;; auth_user column: dirty-gen (0 when clean).
+  (def UC-DIRTY () -> i64 10)
+  ;; auth_user column: enroll-only.
+  (def UC-ENROLL () -> i64 11)
+  ;; auth_user column: row-ver.
+  (def UC-VER () -> i64 12)
+  ;; auth_credential column: uid.
+  (def CC-UID () -> i64 1)
+  ;; auth_credential column: cred-hash (unique).
+  (def CC-HASH () -> i64 2)
+  ;; auth_credential column: cred-id.
+  (def CC-ID () -> i64 3)
+  ;; auth_credential column: alg (-7 or -8).
+  (def CC-ALG () -> i64 4)
+  ;; auth_credential column: pubkey.
+  (def CC-PUB () -> i64 5)
+  ;; auth_credential column: sign-count.
+  (def CC-COUNT () -> i64 6)
+  ;; auth_credential column: be (fixed at registration).
+  (def CC-BE () -> i64 7)
+  ;; auth_credential column: bs.
+  (def CC-BS () -> i64 8)
+  ;; auth_credential column: uv-init.
+  (def CC-UV () -> i64 9)
+  ;; auth_credential column: suspended.
+  (def CC-SUSP () -> i64 10)
+  ;; auth_credential column: created-at.
+  (def CC-CREATED () -> i64 11)
+  ;; auth_credential column: last-used-at.
+  (def CC-USED () -> i64 12)
+  ;; auth_credential column: row-ver.
+  (def CC-VER () -> i64 13)
+  ;; auth_challenge column: owner-tag.
+  (def HC-OWNER () -> i64 1)
+  ;; auth_challenge column: bind-tag.
+  (def HC-BIND () -> i64 2)
+  ;; auth_challenge column: nonce.
+  (def HC-NONCE () -> i64 3)
+  ;; auth_challenge column: purpose.
+  (def HC-PURPOSE () -> i64 4)
+  ;; auth_challenge column: uid.
+  (def HC-UID () -> i64 5)
+  ;; auth_challenge column: epoch.
+  (def HC-EPOCH () -> i64 6)
+  ;; auth_challenge column: chal-hash.
+  (def HC-HASH () -> i64 7)
+  ;; auth_challenge column: sealed (secret).
+  (def HC-SEALED () -> i64 8)
+  ;; auth_challenge column: expires-at (ordered index).
+  (def HC-EXP () -> i64 9)
+  ;; auth_challenge column: row-ver (the incarnation rv).
+  (def HC-VER () -> i64 10)
+  ;; auth_session column: owner-tag.
+  (def SC-OWNER () -> i64 1)
+  ;; auth_session column: first-class of the login record.
+  (def SC-CLASS () -> i64 2)
+  ;; auth_session column: first-cred.
+  (def SC-CRED () -> i64 3)
+  ;; auth_session column: first-uv.
+  (def SC-UV () -> i64 4)
+  ;; auth_session column: first-regressed.
+  (def SC-REG () -> i64 5)
+  ;; auth_session column: revoked.
+  (def SC-REVOKED () -> i64 6)
+  ;; auth_session column: anon-revoke.
+  (def SC-ANON () -> i64 7)
+  ;; auth_session column: expires-at (ordered index).
+  (def SC-EXP () -> i64 8)
+  ;; auth_session column: row-ver.
+  (def SC-VER () -> i64 9)
+  ;; auth_identity column: id-hash (unique).
+  (def IC-HASH () -> i64 1)
+  ;; auth_identity column: issuer.
+  (def IC-ISS () -> i64 2)
+  ;; auth_identity column: uid.
+  (def IC-UID () -> i64 3)
+  ;; auth_identity column: linked-at.
+  (def IC-AT () -> i64 4)
+  ;; auth_identity column: row-ver.
+  (def IC-VER () -> i64 5)
+  ;; auth_recovery column: uid.
+  (def RK-UID () -> i64 1)
+  ;; auth_recovery column: gen.
+  (def RK-GEN () -> i64 2)
+  ;; auth_recovery column: kid.
+  (def RK-KID () -> i64 3)
+  ;; auth_recovery column: salt.
+  (def RK-SALT () -> i64 4)
+  ;; auth_recovery column: digest (secret).
+  (def RK-DIGEST () -> i64 5)
+  ;; auth_recovery column: row-ver.
+  (def RK-VER () -> i64 6)
+  ;; auth_counter column: rows.
+  (def CT-ROWS () -> i64 1)
+  ;; auth_counter column: row-ver.
+  (def CT-VER () -> i64 2)
+
+  ;; Integer column i of a row (0 when absent or not an integer).
+  (def dv-int ((r dbt/DbRow) (i i64)) -> i64
+    (let ((vs (dbt/dbrow-vals r))) (if (fx>= i (len vs)) 0 (match (at vs i) ((dbt/DbInt n) n) (_ 0)))))
+
+  ;; Text column i of a row ("" when absent or not text).
+  (def dv-str ((r dbt/DbRow) (i i64)) -> str
+    (let ((vs (dbt/dbrow-vals r))) (if (fx>= i (len vs)) "" (match (at vs i) ((dbt/DbText s) s) (_ "")))))
+
+  ;; Boolean column i of a row (nil when absent or not a boolean).
+  (def dv-bool ((r dbt/DbRow) (i i64)) -> bool
+    (let ((vs (dbt/dbrow-vals r))) (if (fx>= i (len vs)) nil (match (at vs i) ((dbt/DbBool b) b) (_ nil)))))
+
+  ;; The auth_user row of one account (ver 0 when absent).
+  (struct UserRow (uid i64) (handle str) (totp str) (tgen i64) (tlast i64) (ton bool) (fail i64) (fgen i64) (fcount i64)
+    (rcgen i64) (dirty i64) (enroll bool) (ver i64))
+
+  ;; Decode an auth_user row.
+  (def user-row-of ((r dbt/DbRow)) -> UserRow
+    (make-userrow (dbt/dbrow-pk r) (dv-str r (UC-HANDLE)) (dv-str r (UC-TOTP)) (dv-int r (UC-TGEN)) (dv-int r (UC-TLAST))
+      (dv-bool r (UC-TON)) (dv-int r (UC-FAIL)) (dv-int r (UC-FGEN)) (dv-int r (UC-FCOUNT)) (dv-int r (UC-RCGEN))
+      (dv-int r (UC-DIRTY)) (dv-bool r (UC-ENROLL)) (dv-int r (UC-VER))))
+
+  ;; Fresh absent-row state for uid with a new user handle (ver 0, every counter 0, last step -1).
+  (def user-row-new ((uid i64) (handle str)) -> UserRow
+    (make-userrow uid handle "" 0 -1 nil 0 0 0 0 0 nil 0))
+
+  ;; Encode a UserRow at row-ver ver.
+  (def user-row->dbrow ((u UserRow) (ver i64)) -> dbt/DbRow
+    (dbt/make-dbrow (userrow-uid u)
+      (vec (dbt/DbInt (userrow-uid u)) (dbt/DbText (userrow-handle u)) (dbt/DbText (userrow-totp u)) (dbt/DbInt (userrow-tgen u))
+           (dbt/DbInt (userrow-tlast u)) (dbt/DbBool (userrow-ton u)) (dbt/DbInt (userrow-fail u)) (dbt/DbInt (userrow-fgen u))
+           (dbt/DbInt (userrow-fcount u)) (dbt/DbInt (userrow-rcgen u)) (dbt/DbInt (userrow-dirty u))
+           (dbt/DbBool (userrow-enroll u)) (dbt/DbInt ver))))
+
+  ;; True iff every counter of u is below 2^60 - 1 (so one more increment is safe).
+  (def user-row-bump ((u UserRow)) -> bool
+    (let ((m (dbt/DB-I61-MAX)))
+      (and (fx< (userrow-ver u) m) (fx< (userrow-tgen u) m) (fx< (userrow-fgen u) m) (fx< (userrow-fcount u) m)
+           (fx< (userrow-rcgen u) m))))
+
+  ;; Recovery rows of a row list.
+  (def rc-rows-of ((rs (list dbt/DbRow)) (acc (list RcRow))) -> (list RcRow)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (rc-rows-of (cdr rs) (cons (make-rcrow (dbt/dbrow-pk r) (dv-int r (RK-GEN)) (dv-int r (RK-KID)) (dv-str r (RK-SALT))
+                                     (dv-str r (RK-DIGEST)) (dv-int r (RK-VER))) acc)))))
+
+  ;; An observed challenge row (its incarnation rv is its row-ver).
+  (struct ChalObs (pk i64) (rv i64) (owner str) (bind str) (nonce str) (purpose str) (uid i64) (epoch i64) (hash str)
+    (sealed str) (exp i64))
+
+  ;; Decode an auth_challenge row.
+  (def chal-obs-of ((r dbt/DbRow)) -> ChalObs
+    (make-chalobs (dbt/dbrow-pk r) (dv-int r (HC-VER)) (dv-str r (HC-OWNER)) (dv-str r (HC-BIND)) (dv-str r (HC-NONCE))
+      (dv-str r (HC-PURPOSE)) (dv-int r (HC-UID)) (dv-int r (HC-EPOCH)) (dv-str r (HC-HASH)) (dv-str r (HC-SEALED))
+      (dv-int r (HC-EXP))))
+
+  ;; Encode an auth_challenge row.
+  (def chal-row ((c ChalObs)) -> dbt/DbRow
+    (dbt/make-dbrow (chalobs-pk c)
+      (vec (dbt/DbInt (chalobs-pk c)) (dbt/DbText (chalobs-owner c)) (dbt/DbText (chalobs-bind c)) (dbt/DbText (chalobs-nonce c))
+           (dbt/DbText (chalobs-purpose c)) (dbt/DbInt (chalobs-uid c)) (dbt/DbInt (chalobs-epoch c))
+           (dbt/DbText (chalobs-hash c)) (dbt/DbText (chalobs-sealed c)) (dbt/DbInt (chalobs-exp c)) (dbt/DbInt (chalobs-rv c)))))
+
+  ;; An observed auth_session slot; first is its login record, nil for a sid without one (row 4 then uses a1 only).
+  (struct SlotObs (ver i64) (owner str) (revoked bool) (anon bool) (first (? ac/Factor)) (exp i64))
+
+  ;; Decode an auth_session row; a first-class that names no known factor class ("" is stored for a sid without a
+  ;; login record) decodes to nil, never to a fabricated password record that would pair with any second factor.
+  (def slot-obs-of ((r dbt/DbRow)) -> SlotObs
+    (let* ((cs (dv-str r (SC-CLASS))) (c (sym cs)))
+      (make-slotobs (dv-int r (SC-VER)) (dv-str r (SC-OWNER)) (dv-bool r (SC-REVOKED)) (dv-bool r (SC-ANON))
+        (if (and (fx> (len cs) 0) (ac/auth-class-sym-p c)) (ac/make-factor c (dv-str r (SC-CRED)) (dv-bool r (SC-UV)) (dv-bool r (SC-REG))) nil)
+        (dv-int r (SC-EXP)))))
+
+  ;; Encode an auth_session row; a nil login record is stored as first-class "" (no record).
+  (def session-row ((pk i64) (owner str) (f (? ac/Factor)) (revoked bool) (anon bool) (exp i64) (ver i64)) -> dbt/DbRow
+    (dbt/make-dbrow pk
+      (vec (dbt/DbInt pk) (dbt/DbText owner) (dbt/DbText (if (null f) "" (str (ac/factor-class f)))) (dbt/DbText (if (null f) "" (ac/factor-cred f)))
+           (dbt/DbBool (and (not (null f)) (ac/factor-uv f))) (dbt/DbBool (and (not (null f)) (ac/factor-regressed f))) (dbt/DbBool revoked)
+           (dbt/DbBool anon) (dbt/DbInt exp) (dbt/DbInt ver))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Pure write planner (exact counter shards, pinned consumes, rotation and revocation batches)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Planned precondition (ver > 0 exact row-ver, 0 absent, < 0 no version check; col < 0 no column check).
+  (struct PPre (tid i64) (pk i64) (ver i64) (col i64) (val dbt/DbVal))
+
+  ;; Planned write op, mapped one to one onto the repository's RepoWriteOp by mvc.auth_flows.
+  (data POp
+    (PPut (tid i64) (row dbt/DbRow) (seq i64))
+    (PDel (tid i64) (pk i64))
+    (PRevokeSid (sid str) (exp i64))
+    (PAssert (tid i64) (pk i64) (col i64))
+    (PSetRole (uid i64) (role str)))
+
+  ;; A batch under construction: preconditions, ops and per-shard row deltas (merged into one write per shard).
+  (struct Plan (pre (list PPre)) (ops (list POp)) (deltas (list (pair i64 i64))))
+
+  ;; Observed counter shard (ver 0 when its row is absent).
+  (struct Ctr (shard i64) (rows i64) (ver i64))
+
+  ;; Capacity bands: challenge rows, rotation session rows and anonymous revocation rows (each a multiple of 16).
+  (struct AuthCaps (chal i64) (sess i64) (anon i64))
+
+  ;; Empty plan.
+  (def plan-empty () -> Plan (make-plan nil nil nil))
+
+  ;; Append one precondition.
+  (def plan-add-pre ((p Plan) (x PPre)) -> Plan (make-plan (append (plan-pre p) (list x)) (plan-ops p) (plan-deltas p)))
+
+  ;; Append one op.
+  (def plan-add-op ((p Plan) (x POp)) -> Plan (make-plan (plan-pre p) (append (plan-ops p) (list x)) (plan-deltas p)))
+
+  ;; Add delta d to shard s.
+  (def plan-add-delta ((p Plan) (s i64) (d i64)) -> Plan
+    (make-plan (plan-pre p) (plan-ops p) (plan-merge-deltas (plan-deltas p) s d nil)))
+
+  ;; Merge (s . d) into an association list of shard deltas.
+  (def plan-merge-deltas ((ds (list (pair i64 i64))) (s i64) (d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null ds) (reverse (cons (cons s d) acc)))
+      ((fx= (car (car ds)) s) (append (reverse acc) (cons (cons s (fx+ (cdr (car ds)) d)) (cdr ds))))
+      (t (plan-merge-deltas (cdr ds) s d (cons (car ds) acc)))))
+
+  ;; Pinned consume of an observed challenge row: (rv, bind-tag) precondition, delete and shard decrement.
+  (def plan-consume ((p Plan) (base i64) (c ChalObs)) -> Plan
+    (plan-add-delta
+      (plan-add-op (plan-add-pre p (make-ppre (fx+ base (T-CHAL)) (chalobs-pk c) (chalobs-rv c) (HC-BIND) (dbt/DbText (chalobs-bind c))))
+        (PDel (fx+ base (T-CHAL)) (chalobs-pk c)))
+      (ac/auth-shard (chalobs-pk c)) -1))
+
+  ;; Insert a challenge row into an empty slot: absence precondition, put and shard increment.
+  (def plan-insert-chal ((p Plan) (base i64) (c ChalObs)) -> Plan
+    (plan-add-delta
+      (plan-add-op (plan-add-pre p (make-ppre (fx+ base (T-CHAL)) (chalobs-pk c) 0 -1 (dbt/DbNull)))
+        (PPut (fx+ base (T-CHAL)) (chal-row c) 0))
+      (ac/auth-shard (chalobs-pk c)) 1))
+
+  ;; Overwrite a slot this binding already holds (observed rv and owner-tag pinned); the shard is unchanged.
+  (def plan-overwrite-chal ((p Plan) (base i64) (old-rv i64) (c ChalObs)) -> Plan
+    (plan-add-op (plan-add-pre p (make-ppre (fx+ base (T-CHAL)) (chalobs-pk c) old-rv (HC-OWNER) (dbt/DbText (chalobs-owner c))))
+      (PPut (fx+ base (T-CHAL)) (chal-row c) 0)))
+
+  ;; CAS of the auth_user row from its observed version (0 creates it) to next, written at ver + 1.
+  (def plan-user-cas ((p Plan) (base i64) (observed-ver i64) (next UserRow)) -> Plan
+    (plan-add-op (plan-add-pre p (make-ppre (fx+ base (T-USER)) (userrow-uid next) observed-ver -1 (dbt/DbNull)))
+      (PPut (fx+ base (T-USER)) (user-row->dbrow next (fx+ observed-ver 1)) 0)))
+
+  ;; Pin the framework user-epoch row of uid (table ep-tid, epoch column 1) at epoch.
+  (def plan-epoch-pin ((p Plan) (ep-tid i64) (uid i64) (epoch i64)) -> Plan
+    (plan-add-pre p (make-ppre ep-tid uid -1 1 (dbt/DbInt epoch))))
+
+  ;; Sid fence: pin a session slot absent, or at its observed non-revoked version.
+  (def plan-slot-pin ((p Plan) (base i64) (pk i64) (slot (? SlotObs))) -> Plan
+    (plan-add-pre p (if (null slot) (make-ppre (fx+ base (T-SESS)) pk 0 -1 (dbt/DbNull))
+                      (make-ppre (fx+ base (T-SESS)) pk (slotobs-ver slot) (SC-REVOKED) (dbt/DbBool nil)))))
+
+  ;; Writer-side expiry assertion on a challenge row.
+  (def plan-assert ((p Plan) (base i64) (pk i64)) -> Plan
+    (plan-add-op p (PAssert (fx+ base (T-CHAL)) pk (HC-EXP))))
+
+  ;; Per-shard capacity of the band holding shard s (1..16 challenges, 17..32 sessions, 33..48 anonymous revocations).
+  (def shard-band-cap ((caps AuthCaps) (s i64)) -> i64
+    (fx/ (cond ((fx<= s 16) (authcaps-chal caps)) ((fx<= s 32) (authcaps-sess caps)) (t (authcaps-anon caps))) 16))
+
+  ;; Observed counter of shard s (absent means rows 0 at ver 0).
+  (def- ctr-of ((cs (list Ctr)) (s i64)) -> Ctr
+    (cond ((null cs) (make-ctr s 0 0)) ((fx= (ctr-shard (car cs)) s) (car cs)) (t (ctr-of (cdr cs) s))))
+
+  ;; Append one CAS write per non-zero shard delta; Err 'full when a band would exceed its capacity.
+  (def- finish-loop ((p Plan) (base i64) (ds (list (pair i64 i64))) (cs (list Ctr)) (caps AuthCaps)) -> (res/Result Plan str)
+    (if (null ds) (res/Ok p)
+      (let* ((s (car (car ds))) (d (cdr (car ds))) (c (ctr-of cs s)) (n (fx+ (ctr-rows c) d)) (tid (fx+ base (T-CTR))))
+        (cond
+          ((fx= d 0) (finish-loop p base (cdr ds) cs caps))
+          ((and (fx> d 0) (fx> n (shard-band-cap caps s))) (res/Err "full"))
+          ((fx>= (ctr-ver c) (dbt/DB-I61-MAX)) (res/Err "full"))
+          (t (finish-loop
+               (plan-add-op (plan-add-pre p (make-ppre tid s (ctr-ver c) -1 (dbt/DbNull)))
+                 (PPut tid (dbt/make-dbrow s (vec (dbt/DbInt s) (dbt/DbInt (if (fx< n 0) 0 n)) (dbt/DbInt (fx+ (ctr-ver c) 1)))) 0))
+               base (cdr ds) cs caps))))))
+
+  ;; Close a plan: one net counter write per shard with its capacity check.
+  (def plan-finish ((p Plan) (base i64) (cs (list Ctr)) (caps AuthCaps)) -> (res/Result Plan str)
+    (finish-loop (make-plan (plan-pre p) (plan-ops p) nil) base (plan-deltas p) cs caps))
+
+  ;; Rotation inputs: the old sid S1 (its slot, owner tag, observed stepup-ok and pending rows, absolute expiry and
+  ;; uid), the epoch to pin (ep-tid, uid, epoch; uid 0 skips), the consumed pending row, the new sid S2 (slot pk,
+  ;; owner, observed slot, login record or nil for none), the rows S2 receives (marker or grace challenges) and an
+  ;; extra plan merged into the same batch (an auth_user write, a lockout success write).
+  (struct RotIn (base i64) (ep-tid i64) (s1-sid str) (s1-pk i64) (s1-owner str) (s1-slot (? SlotObs)) (s1-uid i64)
+    (s1-exp i64) (s1-markers (list ChalObs)) (pin-uid i64) (pin-epoch i64) (pending (? ChalObs)) (s2-pk i64)
+    (s2-owner str) (s2-slot (? SlotObs)) (s2-first (? ac/Factor)) (s2-exp i64) (s2-rows (list ChalObs)) (extra Plan))
+
+  ;; Insert each new challenge row for S2.
+  (def- add-chals ((p Plan) (base i64) (cs (list ChalObs))) -> Plan
+    (if (null cs) p (add-chals (plan-insert-chal p base (car cs)) base (cdr cs))))
+
+  ;; Consume each observed marker of S1.
+  (def- del-chals ((p Plan) (base i64) (cs (list ChalObs))) -> Plan
+    (if (null cs) p (del-chals (plan-consume p base (car cs)) base (cdr cs))))
+
+  ;; The old-sid-pinned rotation batch: S1 slot pinned non-revoked (or absent), the epoch pin, the pending consume
+  ;; with its Writer expiry check, S2 absent; S1 revoked (markers deleted, slot revoked or created revoked,
+  ;; OpRevokeSid) and S2 established in the same transaction, counter deltas left for plan-finish. Err "collision"
+  ;; when S2's slot is taken or S2's pk equals S1's (a 56-bit truncation collision), "revoked" when S1 is already
+  ;; revoked or held by another owner.
+  (def plan-rotation ((r RotIn)) -> (res/Result Plan str)
+    (let* ((b (rotin-base r)) (s1 (rotin-s1-slot r)) (st (fx+ b (T-SESS))))
+      (cond
+        ((or (not (null (rotin-s2-slot r))) (fx= (rotin-s1-pk r) (rotin-s2-pk r))) (res/Err "collision"))
+        ((and (not (null s1)) (or (slotobs-revoked s1) (not (crypto/ct-eq (slotobs-owner s1) (rotin-s1-owner r))))) (res/Err "revoked"))
+        ((and (not (null s1)) (fx>= (slotobs-ver s1) (dbt/DB-I61-MAX))) (res/Err "full"))
+        (t
+         (let* ((p0 (plan-slot-pin (plan-empty) b (rotin-s1-pk r) s1))
+                (p1 (if (fx> (rotin-pin-uid r) 0) (plan-epoch-pin p0 (rotin-ep-tid r) (rotin-pin-uid r) (rotin-pin-epoch r)) p0))
+                (pend (rotin-pending r))
+                (p2 (if (null pend) p1 (plan-consume (plan-assert p1 b (chalobs-pk pend)) b pend)))
+                (p3 (plan-add-pre p2 (make-ppre st (rotin-s2-pk r) 0 -1 (dbt/DbNull))))
+                (p4 (del-chals p3 b (rotin-s1-markers r)))
+                (s1-first (if (null s1) (rotin-s2-first r) (slotobs-first s1)))
+                (p5 (plan-add-op p4 (PPut st (session-row (rotin-s1-pk r) (rotin-s1-owner r) s1-first t nil (rotin-s1-exp r)
+                                               (if (null s1) 1 (fx+ (slotobs-ver s1) 1))) 0)))
+                (p6 (if (null s1) (plan-add-delta p5 (fx+ 16 (ac/auth-shard (rotin-s1-pk r))) 1) p5))
+                (p7 (plan-add-op p6 (PRevokeSid (rotin-s1-sid r) (rotin-s1-exp r))))
+                (p8 (plan-add-delta (plan-add-op p7 (PPut st (session-row (rotin-s2-pk r) (rotin-s2-owner r) (rotin-s2-first r) nil nil
+                                                              (rotin-s2-exp r) 1) 0))
+                      (fx+ 16 (ac/auth-shard (rotin-s2-pk r))) 1))
+                (p9 (add-chals p8 b (rotin-s2-rows r)))
+                (x (rotin-extra r)))
+           (res/Ok (plan-merge p9 x)))))))
+
+  ;; Concatenate two plans (preconditions, ops, shard deltas summed).
+  (def plan-merge ((a Plan) (x Plan)) -> Plan
+    (merge-ds (make-plan (append (plan-pre a) (plan-pre x)) (append (plan-ops a) (plan-ops x)) (plan-deltas a)) (plan-deltas x)))
+
+  ;; Fold a shard delta list into p.
+  (def- merge-ds ((p Plan) (ds (list (pair i64 i64)))) -> Plan
+    (if (null ds) p (merge-ds (plan-add-delta p (car (car ds)) (cdr (car ds))) (cdr ds))))
+
+  ;; The standalone revocation batch of sid (logout, af/auth-revoke-sid!): its observed markers deleted, its slot
+  ;; written revoked (created at ver 1 in the authenticated or anonymous band when absent, with no login record) and
+  ;; OpRevokeSid, together (counter deltas left for plan-finish).
+  (def plan-revocation ((base i64) (sid str) (pk i64) (owner str) (slot (? SlotObs)) (uid i64) (exp i64)
+                        (markers (list ChalObs))) -> (res/Result Plan str)
+    (let* ((st (fx+ base (T-SESS)))
+           (anon (fx= uid 0))
+           (p0 (del-chals (plan-empty) base markers))
+           (first (if (null slot) nil (slotobs-first slot)))
+           (p1 (if (null slot)
+                 (plan-add-delta (plan-add-op (plan-add-pre p0 (make-ppre st pk 0 -1 (dbt/DbNull)))
+                                   (PPut st (session-row pk owner first t anon exp 1) 0))
+                   (fx+ (if anon 32 16) (ac/auth-shard pk)) 1)
+                 (plan-add-op (plan-add-pre p0 (make-ppre st pk (slotobs-ver slot) -1 (dbt/DbNull)))
+                   (PPut st (session-row pk (slotobs-owner slot) first t (slotobs-anon slot) (slotobs-exp slot)
+                              (fx+ (slotobs-ver slot) 1)) 0)))))
+      (if (and (not (null slot)) (fx>= (slotobs-ver slot) (dbt/DB-I61-MAX))) (res/Err "full")
+        (res/Ok (plan-add-op p1 (PRevokeSid sid exp)))))))

@@ -558,9 +558,9 @@ function xaAirLCmodWrapParamGuardsRev(rparams, rptypes, body, cmod) {
 }
 
 /**
- * The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
- * `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
- * are alpha-renamed first.
+ * The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+ * (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+ * are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
  */
 /** @returns {XaAirLStrList} */
 function xaAirLCmodGuardReservedNames() {
@@ -585,6 +585,12 @@ function xaAirLCmodGuardReservedNames() {
     "__xa_b_symbolp",
     "__xa_b_pairp",
     "__xa_b_not",
+    "__xa_b_=",
+    "__xa_b_+",
+    "__xa_b_*",
+    "__xa_b_fx-",
+    "__xa_b_fxmod",
+    "__xa_b_fx/",
     "__xa_b_functionp",
     "__xa_b_mapp",
     "__xa_b_slicep",
@@ -2746,7 +2752,10 @@ function xaAirLCwRun(ks, vs, ctx) {
       return xaAirLCwRun(xaAirLCwPushSeq(nth(2n, fr), head(br), rem), tail(vs), tail(br));
     } else if (al_eq(tag, sym("thread"))) {
       return xaAirLCwThread(nth(1n, fr), nth(2n, fr), rem, vs, ctx);
-    } else if ((al_eq(tag, sym("rput")) || al_eq(tag, sym("rget")) || al_eq(tag, sym("rlit")))) {
+    } else if ((al_eq(tag, sym("rput")) ||
+      al_eq(tag, sym("rget")) ||
+      al_eq(tag, sym("rlit")) ||
+      al_eq(tag, sym("vop")))) {
       const r = xaRecCwStep(fr, vs, ctx);
       return xaAirLCwRun(rem, head(r), tail(r));
     } else {
@@ -3301,7 +3310,7 @@ function xaAirLCwDroppedKst(rnames, cg, proofs, acc) {
         ? [[pn, sym("st"), cons(nth(2n, g), nth(3n, g))]]
         : null
     );
-    const nacc = (numberp(pl) ? cons([pn, 104n, pl], xaAppendFast(sacc, acc)) : ((!(oknd === null)) ? cons([pn, sym("opt"), oknd], acc) : acc));
+    const nacc = (numberp(pl) ? cons([pn, sym("vs"), cons(104n, pl)], cons([pn, 104n, pl], xaAppendFast(sacc, acc))) : ((!(oknd === null)) ? cons([pn, sym("opt"), oknd], acc) : xaVlinSvCwDroppedVs(pn, g, ok, acc)));
     return xaAirLCwDroppedKst(tail(rnames), tail(cg), (pairp(proofs) ? tail(proofs) : null), nacc);
   }
 }
@@ -3772,13 +3781,15 @@ function xaAirLRccHead(e) {
 }
 
 /**
- * 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+ * Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
  * (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
  * builtins).
  */
 function xaAirLRccF64OpClass(hn, fnSigs) {
   if (al_truthy(xaSbHasP(hn, fnSigs))) {
     return 0n;
+  } else if ((al_equal(hn, "f64-fma") || al_equal(hn, "f32-fma"))) {
+    return 3n;
   } else if ((al_equal(hn, "f64+") ||
     al_equal(hn, "f64-") ||
     al_equal(hn, "f64*") ||
@@ -3818,30 +3829,36 @@ function xaAirLRccKnownF64P(e, fpar, fnSigs) {
       return (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "f64")));
     } else {
       return (
-        al_equal(hn, "f64+") ||
+        al_equal(hn, "f64-fma") ||
         (
-          al_equal(hn, "f64-") ||
+          al_equal(hn, "f32-fma") ||
           (
-            al_equal(hn, "f64*") ||
+            al_equal(hn, "f64+") ||
             (
-              al_equal(hn, "f64/") ||
+              al_equal(hn, "f64-") ||
               (
-                al_equal(hn, "f64sqrt") ||
+                al_equal(hn, "f64*") ||
                 (
-                  al_equal(hn, "f64") ||
+                  al_equal(hn, "f64/") ||
                   (
-                    al_equal(hn, "f64-vec-ref") ||
+                    al_equal(hn, "f64sqrt") ||
                     (
-                      al_equal(hn, "f32-vec-ref") ||
+                      al_equal(hn, "f64") ||
                       (
-                        al_equal(hn, "f64-vec-dot") ||
+                        al_equal(hn, "f64-vec-ref") ||
                         (
-                          al_equal(hn, "ffi-read-f64") ||
+                          al_equal(hn, "f32-vec-ref") ||
                           (
-                            al_equal(hn, "ffi-read-f32") ||
+                            al_equal(hn, "f64-vec-dot") ||
                             (
-                              al_equal(hn, "ffi-f64-dot-ptr") ||
-                              (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at"))
+                              al_equal(hn, "ffi-read-f64") ||
+                              (
+                                al_equal(hn, "ffi-read-f32") ||
+                                (
+                                  al_equal(hn, "ffi-f64-dot-ptr") ||
+                                  (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at"))
+                                )
+                              )
                             )
                           )
                         )
@@ -3953,6 +3970,8 @@ function xaAirLRccPushF64Args(args, cls, fpar, fnSigs, stk) {
         stk
       )
     );
+  } else if (((cls === 3n) && (xaListLen(args) === 3n))) {
+    return xaAirLRccPushNoneCtx(args, sym("f64"), stk);
   } else if (((cls === 1n) && pairp(args) && (tail(args) === null))) {
     return cons(cons(head(args), sym("f64")), stk);
   } else {
@@ -4353,7 +4372,7 @@ function xaAirLCwApply(sd, cmod, tfn) {
   const fnSigs = nth(0n, sd);
   const defs = nth(1n, sd);
   if (((!(xaCmodTraceFn(cmod) === null)) || al_truthy(xaCmodNoTypecheckP(cmod)))) {
-    return [fnSigs, xaAirLCwStripDefs(defs, null)];
+    return [fnSigs, xaVlinSvStripDefs(defs, cmod)];
   } else {
     const locals = xaCmodXcmlocals(cmod);
     const exports = xaAirLCwExportSet(xaCmodXcmexports(cmod), new Map());
@@ -4365,7 +4384,7 @@ function xaAirLCwApply(sd, cmod, tfn) {
     );
     const cands = xaAirLDualMerge(mapKeys(dset), dset, cands0);
     if (((al_len(cands) === 0n) && (!(al_truthy(xaAirLCwAnyRetguardP(defs, tfn)))))) {
-      return [fnSigs, xaAirLCwStripDefs(defs, null)];
+      return [fnSigs, xaVlinSvStripDefs(defs, cmod)];
     } else {
       const sqs = xaAirLCwSetqSets(defs, null);
       const sr = xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, new Map()));
@@ -4738,11 +4757,22 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
  * else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
  */
 function xaAirLLoopOptApply(sd, cmod) {
-  if ((!al_truthy(xaCmodO2P(cmod)))) {
-    return sd;
+  const lo = (
+    al_truthy(xaCmodO2P(cmod))
+      ? (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true)
+      : null
+  );
+  const fast = al_equal(xaCmodFpContractKey(cmod), "fp-contract=fast");
+  if ((al_truthy(lo) || al_truthy(fast))) {
+    return cons(
+      nth(0n, sd),
+      cons(
+        xaAirLLoopOptDefs(nth(1n, sd), (al_truthy(fast) ? cons(sym("fp-contract-fast"), lo) : lo), null),
+        tail(tail(sd))
+      )
+    );
   } else {
-    const tag = (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true);
-    return cons(nth(0n, sd), cons(xaAirLLoopOptDefs(nth(1n, sd), tag, null), tail(tail(sd))));
+    return sd;
   }
 }
 
@@ -4808,7 +4838,7 @@ function xaAirLLowerModCmodOpts(cmod, topFn, opts) {
     } else {
       const fns0 = head(tail(lr));
       const data = tail(tail(lr));
-      const fns = xaAirLFixEffectsOpts(fns0, hasExt);
+      const fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap);
       const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
       return xaAirOk(xaAirMkMod(mn, data, fns, mattrs));
     }

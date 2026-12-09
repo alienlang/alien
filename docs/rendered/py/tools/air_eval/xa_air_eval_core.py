@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -666,9 +666,9 @@ def xaire_bits32_to_f64(u32: Any) -> float:
     rem1 = (u % p31)
     exp = al_div(rem1, p23)
     frac = (rem1 % p23)
-    mag = ((xaire_f64_inf() if al_num_eq(frac, 0) else xaire_f64_nan()) if al_num_eq(exp, 255) else ((f64(0) if al_num_eq(frac, 0) else xaire_f64_ldexp(f64(frac), -149)) if al_num_eq(exp, 0) else xaire_f64_ldexp(f64((p23 + frac)), (exp - 150))))
-    if al_truthy(xaire_f64_nan_p(mag)):
-        return mag
+    mag = (xaire_f64_inf() if al_num_eq(exp, 255) else ((f64(0) if al_num_eq(frac, 0) else xaire_f64_ldexp(f64(frac), -149)) if al_num_eq(exp, 0) else xaire_f64_ldexp(f64((p23 + frac)), (exp - 150))))
+    if al_num_eq(exp, 255):
+        return xaire_bits_to_f64(((sign * 9223372036854775808) + 9218868437227405312 + (frac * 536870912)))
     elif al_num_eq(sign, 1):
         return (mag * f64(-1))
     else:
@@ -677,7 +677,10 @@ def xaire_bits32_to_f64(u32: Any) -> float:
 # Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
 def xaire_f64_to_bits32(x: float) -> int:
     if al_truthy(xaire_f64_nan_p(x)):
-        return 2143289344
+        u = xaire_f64_to_bits(x)
+        sign = al_div(u, 9223372036854775808)
+        payload = al_div((u % 4503599627370496), 536870912)
+        return ((sign * 2147483648) + 2139095040 + (4194304 if al_num_eq(payload, 0) else payload))
     elif al_num_eq(x, xaire_f64_inf()):
         return 2139095040
     elif al_num_eq(x, xaire_f64_ninf()):
@@ -720,6 +723,44 @@ def xaire_f64_to_bits32(x: float) -> int:
                     return (sb32 + 2139095040)
                 else:
                     return (sb32 + ((exp32 * 8388608) + (q2 - 8388608)))
+
+# Normalize the nonzero binary16 subnormal significand before rebiasing it to binary32.
+# local
+def xaire_f16_subnormal(frac: int, exp: int) -> int:
+    if (frac < 1024):
+        return xaire_f16_subnormal(al_wrap((frac << 1)), al_wrap((exp - 1)))
+    else:
+        return (al_wrap((exp << 23)) | al_wrap(((frac & 1023) << 13)))
+
+# Widen raw binary16 bits to binary32, preserving NaN sign/payload and setting the quiet bit.
+def xaire_f16_widen_bits(bits: int) -> int:
+    sign = al_wrap(((bits & 32768) << 16))
+    exp = ((bits >> 10) & 31)
+    frac = (bits & 1023)
+    mant = al_wrap((frac << 13))
+    return (sign | ((0 if al_num_eq(frac, 0) else xaire_f16_subnormal(frac, 113)) if al_num_eq(exp, 0) else ((2139095040 | (0 if al_num_eq(frac, 0) else (mant | 4194304))) if al_num_eq(exp, 31) else (al_wrap((al_wrap((exp + 112)) << 23)) | mant))))
+
+# Drop low significand bits without using the host floating-point rounding mode.
+# local
+def xaire_f16_rne(mant: int, shift: int) -> int:
+    q = (mant >> (shift & 63))
+    den = al_wrap((1 << (shift & 63)))
+    r = (mant & al_wrap((den - 1)))
+    half = (den >> 1)
+    if ((r > half) or (al_num_eq(r, half) and al_num_eq((q & 1), 1))):
+        return al_wrap((q + 1))
+    else:
+        return q
+
+# Narrow raw binary32 to binary16 with one RNE step and a positive canonical NaN.
+def xaire_f16_narrow_bits(bits: int) -> int:
+    sign = ((bits >> 16) & 32768)
+    exp = ((bits >> 23) & 255)
+    frac = (bits & 8388607)
+    if (al_num_eq(exp, 255) and (not al_num_eq(frac, 0))):
+        return 32256
+    else:
+        return (sign | (31744 if (exp >= 143) else (al_wrap((al_wrap((al_wrap((exp - 112)) << 10)) + xaire_f16_rne(frac, 13))) if (exp >= 113) else (xaire_f16_rne((frac | 8388608), al_wrap((126 - exp))) if (exp >= 102) else 0))))
 
 # Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
 def xaire_round_f32(x: float) -> float:
@@ -884,25 +925,30 @@ def xaire_f64_unpack_fin(x: float) -> XaaeIntList:
     else:
         return [sign, (p52 + frac), (exp - 1075)]
 
+# Use the portable FMA NaN rather than relying on the host's invalid-operation sign and payload.
+# local
+def xaire_fma_nan() -> float:
+    return xaire_bits_to_f64(9221120237041090560)
+
 # Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
 def xaire_fma_core(a: float, b: float, c: float, is_f32: bool) -> float:
     if (al_truthy(xaire_f64_nan_p(a)) or
         al_truthy(xaire_f64_nan_p(b)) or
         al_truthy(xaire_f64_nan_p(c))):
-        return xaire_f64_nan()
+        return xaire_fma_nan()
     elif (al_num_eq(a, xaire_f64_inf()) or
         al_num_eq(a, xaire_f64_ninf()) or
         al_num_eq(b, xaire_f64_inf()) or
         al_num_eq(b, xaire_f64_ninf())):
         if (al_num_eq(a, f64(0)) or al_num_eq(b, f64(0))):
-            return xaire_f64_nan()
+            return xaire_fma_nan()
         else:
             p = (a * b)
             pneg = al_bool((p < f64(0)))
             if (al_num_eq(c, xaire_f64_inf()) and al_truthy(pneg)):
-                return xaire_f64_nan()
+                return xaire_fma_nan()
             elif (al_num_eq(c, xaire_f64_ninf()) and (not al_truthy(pneg))):
-                return xaire_f64_nan()
+                return xaire_fma_nan()
             else:
                 return p
     elif (al_num_eq(c, xaire_f64_inf()) or al_num_eq(c, xaire_f64_ninf())):
@@ -2582,7 +2628,7 @@ def xaire_val_len(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     else:
         return (True, None)
 
-# Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+# Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     ok0, dv = xaire_deref(v, dead_gens)
     if (ok0 is None):
@@ -2658,10 +2704,53 @@ def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, 
                         sym("fact-fail"),
                         (ctx + ": expected (len-of " + (tname + (")=" + (str(tlen) + (", got " + xaire_format_val(v))))))
                     ])
+        elif al_equal(hd, "len-lin"):
+            return xaire_check_len_lin(v, fact, env, dead_gens, mem, ctx)
+        elif al_equal(hd, "shape"):
+            return xaire_check_shape(dv, str(nth(1, fact)), ctx)
         else:
             return (True, None)
     else:
         return (True, None)
+
+# Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+def xaire_len_lin_rhs(ts: Any, acc: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
+    if (ts is None):
+        return (True, acc)
+    else:
+        pn = str(nth(1, head(ts)))
+        if (not (pn in env)):
+            return (None, [sym("fact-fail"), (ctx + ": len-lin peer not in scope: " + pn)])
+        else:
+            ok, l = xaire_val_len(env.get(pn), dead_gens, mem)
+            if (ok is None):
+                return (None, l)
+            elif (not numberp(l)):
+                return (None, [sym("fact-fail"), (ctx + ": len-lin peer " + (pn + " has no length"))])
+            else:
+                return xaire_len_lin_rhs(tail(ts), (acc + (nth(0, head(ts)) * l)), env, dead_gens, mem, ctx)
+
+# Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+def xaire_check_len_lin(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
+    ok, l = xaire_val_len(v, dead_gens, mem)
+    if (ok is None):
+        return (None, l)
+    else:
+        okr, rhs = xaire_len_lin_rhs(tail(tail(fact)), nth(1, fact), env, dead_gens, mem, ctx)
+        if (okr is None):
+            return (None, rhs)
+        elif (numberp(l) and al_num_eq(l, rhs)):
+            return (True, None)
+        else:
+            return (None, [sym("fact-fail"), (ctx + ": expected len-lin length " + (str(rhs) + (", got " + str(l))))])
+
+# Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+def xaire_check_shape(dv: Any, nm: str, ctx: str):
+    ok = (al_equal(str(nth(1, dv)), nm) if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else ((lambda s0: (al_equal(s0, nm) or al_equal(s0, ("__struct_" + nm))))(str(dv[0])) if (vecp(dv) and (al_len(dv) > 0)) else None))
+    if al_truthy(ok):
+        return (True, None)
+    else:
+        return (None, [sym("fact-fail"), (ctx + ": expected (shape " + (nm + ("), got " + xaire_format_val(dv))))])
 
 # Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
 def xaire_check_facts_list(v: Any, facts: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):

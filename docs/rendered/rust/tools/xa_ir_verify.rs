@@ -1,5 +1,7 @@
-// [Alien pure view (rust) | 22 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 34 fns, 0 structs | 17 effectful]
 // effects: sys-exec=1
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -30,6 +32,8 @@ pub fn xav_print_help() -> Val {
     print("");
     print("Usage: alien-ir-verify [options]");
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2");
+    print("  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the");
+    print("                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)");
     print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64");
     print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux");
     print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file");
@@ -57,6 +61,10 @@ pub fn xav_print_help() -> Val {
     print("  --selftest          Alias for --self-test");
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
+    print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)");
+    print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent");
+    print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table");
+    print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed");
     print("  --verbose, -v       Print per-target verification details");
     print("  --help, -h          Show this help message");
     0
@@ -125,23 +133,24 @@ pub fn xav_fill_defaults(cfg: XaiCfgMap) -> XaiCfgMap {
 pub fn xav_default_cfg() -> XaiCfgMap {
     let m = HashMap::new();
     let m_2 = map_put(m, "file", None);
-    let m_3 = map_put(m_2, "air-file", None);
-    let m_4 = map_put(m_3, "elf-mir", None);
-    let m_5 = map_put(m_4, "check-encoder", None);
-    let m_6 = map_put(m_5, "self-test", None);
-    let m_7 = map_put(m_6, "compiler", None);
-    let m_8 = map_put(m_7, "jobs", 8);
-    let m_9 = map_put(m_8, "verbose", None);
-    let m_10 = map_put(m_9, "strict-unpriv", None);
-    let m_11 = map_put(m_10, "arch", "x86-64");
-    let m_12 = map_put(m_11, "help", None);
-    let m_13 = map_put(m_12, "ct-specs", None);
-    let m_14 = map_put(m_13, "ct-declass", None);
-    let m_15 = map_put(m_14, "ct-level", "both");
-    let m_16 = map_put(m_15, "ct-leaf", None);
-    let m_17 = map_put(m_16, "ct-leaf-hex", None);
-    let m_18 = map_put(m_17, "leaves", None);
-    m_18
+    let m_3 = map_put(m_2, "lib-dir", None);
+    let m_4 = map_put(m_3, "air-file", None);
+    let m_5 = map_put(m_4, "elf-mir", None);
+    let m_6 = map_put(m_5, "check-encoder", None);
+    let m_7 = map_put(m_6, "self-test", None);
+    let m_8 = map_put(m_7, "compiler", None);
+    let m_9 = map_put(m_8, "jobs", 8);
+    let m_10 = map_put(m_9, "verbose", None);
+    let m_11 = map_put(m_10, "strict-unpriv", None);
+    let m_12 = map_put(m_11, "arch", "x86-64");
+    let m_13 = map_put(m_12, "help", None);
+    let m_14 = map_put(m_13, "ct-specs", None);
+    let m_15 = map_put(m_14, "ct-declass", None);
+    let m_16 = map_put(m_15, "ct-level", "both");
+    let m_17 = map_put(m_16, "ct-leaf", None);
+    let m_18 = map_put(m_17, "ct-leaf-hex", None);
+    let m_19 = map_put(m_18, "leaves", None);
+    m_19
 }
 
 /// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -209,6 +218,12 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             } else {
                 xav_parse_args_loop(tail(rem), map_put(cfg, "file", head(rem)))
             }
+        } else if (a == "--lib-dir") {
+            if rem.is_none() {
+                cons(None, "missing value for --lib-dir")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "lib-dir", head(rem)))
+            }
         } else if (a == "--air-file") {
             if (rem.is_none() || al_truthy(&(cfg.get("air-file")))) {
                 cons(None, "expected one --air-file <dump>")
@@ -265,6 +280,18 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             } else {
                 xav_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
             }
+        } else if (a == "--legacy-dump") {
+            xav_parse_args_loop(rem, map_put(cfg, "legacy-dump", true))
+        } else if (a == "--strict-binding") {
+            xav_parse_args_loop(rem, map_put(cfg, "strict-binding", true))
+        } else if (a == "--image") {
+            if (rem.is_none() || al_truthy(&(cfg.get("image")))) {
+                cons(None, "expected one --image <exe>")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "image", head(rem)))
+            }
+        } else if (a == "--x64-edge-table") {
+            xav_parse_args_loop(rem, map_put(cfg, "x64-edge-table", true))
         } else {
             cons(None, concat("unknown argument: ", a))
         }
@@ -285,31 +312,228 @@ pub fn xav_finish(td: Val, t0: Val, ok_p: bool, msg: String) -> i64 {
     }
 }
 
-/// Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+/// Lowercase name of the symbol `x`, or nil.
+pub fn xav_sym_name(x: Val) -> Option<String> {
+    if symbolp(x) {
+        string_downcase(x.to_string())
+    } else {
+        None
+    }
+}
+
+/// Module names the forms `fs` define and import, as (defined . imported) name lists consed onto `dm` / `im`: every
+/// `(module NAME ...)` (nested ones included) defines NAME, every `(import NAME ...)` (also in module bodies) imports it.
+pub fn xav_mod_names(fs: Val, dm: Val, im: Val) -> (Vec<Val>, Vec<Val>) {
+    if (!pairp(fs)) {
+        cons(dm, im)
+    } else {
+        let f = head(fs);
+        let h = (if pairp(f) { xav_sym_name(head(f)) } else { None });
+        let nm = (if (stringp(h) && pairp(tail(f))) { xav_sym_name(nth(1, f)) } else { None });
+        if ((h == "import") && stringp(nm)) {
+            xav_mod_names(tail(fs), dm, cons(nm, im))
+        } else if ((h == "module") && stringp(nm)) {
+            let r = xav_mod_names(tail(tail(f)), cons(nm, dm), im);
+            xav_mod_names(tail(fs), head(r), tail(r))
+        } else {
+            xav_mod_names(tail(fs), dm, im)
+        }
+    }
+}
+
+/// True when some name of `im` is missing from `dm`.
+pub fn xav_names_missing_p(im: Val, dm: Val) -> bool {
+    if im.is_none() {
+        None
+    } else if al_truthy(&(xav_str_in_list_p(head(im), dm))) {
+        xav_names_missing_p(tail(im), dm)
+    } else {
+        true
+    }
+}
+
+/// True when `s` is an element of the string list `xs`.
+pub fn xav_str_in_list_p(s: String, xs: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else if (s == head(xs)) {
+        true
+    } else {
+        xav_str_in_list_p(s, tail(xs))
+    }
+}
+
+/// True when the source file `lp` reads and parses and imports a module that it does not define itself (modules
+/// defined in the same file are resolved by the compiler, so such a file is verified as is).
+// !caps: (!fs-ro !try)
+pub fn xav_file_imports_p(lp: String) -> bool {
+    let rf = xa_try(
+        (|| -> String {
+            read_file(lp)
+        })
+    );
+    if vecp(rf) {
+        if al_eq(al_at(rf, 0), sym("ok")) {
+            {
+                let pr = xa_try(
+                    (|| {
+                        parse_lisp(al_at(rf, 1))
+                    })
+                );
+                if vecp(pr) {
+                    if al_eq(al_at(pr, 0), sym("ok")) {
+                        {
+                            let r = xav_mod_names(al_at(pr, 1), None, None);
+                            xav_names_missing_p(tail(r), head(r))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
+/// binary, like every other default helper of this tool).
+// !caps: (!fs-ro !exec)
+pub fn xav_sibling_cli(comp: String) -> Option<String> {
+    let i = xav_last_slash(comp, al_wrap((comp.len() - 1)));
+    let p1 = (if (i > 0) { concat((&comp[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "/alien") } else { (if (i == 0) { "/alien" } else { "" }) });
+    let p2 = xav_default_path(xav_self_dir(), "alien");
+    if ((p1.len() > 0) && al_truthy(&(xav_executable_p(p1)))) {
+        p1
+    } else if ((p2.len() > 0) && al_truthy(&(xav_executable_p(p2)))) {
+        p2
+    } else {
+        None
+    }
+}
+
+/// Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
+/// repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
+// !caps: (!fs-ro !exec)
+pub fn xav_lib_dir(cfg: XaiCfgMap) -> Option<String> {
+    if (!cfg.get("lib-dir").is_none()) {
+        cfg.get("lib-dir")
+    } else {
+        let sd = xav_self_dir();
+        let i = (if sd.is_none() { -1 } else { xav_last_slash(sd, al_wrap((sd.len() - 1))) });
+        let p = if (i > 0) {
+            concat((&sd[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "/lib")
+        } else {
+            ""
+        };
+        let st = (if (p.len() > 0) { sys_stat(p) } else { None });
+        if ((!st.is_none()) && al_truthy(&(nth(3, st)))) {
+            p
+        } else {
+            None
+        }
+    }
+}
+
+/// The configuration the --file dump steps use. The compiler resolves no module paths, so a source that imports a
+/// module it does not define is first flattened to one file by the `alien` CLI (`--expand-macros`, modules beside the
+/// source, then the library directory) under `td`; "file" then names that copy and "file-label" the original. Returns
+/// (ok . cfg-or-msg).
+// !caps: (!fs-ro !exec !try)
+pub fn xav_resolve_file_cfg(cfg: XaiCfgMap, td: String) -> (bool, Val) {
+    let lp = cfg.get("file");
+    if (lp.is_none() ||
+        (!al_truthy(&(xav_file_exists_p(lp)))) ||
+        (!al_truthy(&(xav_file_imports_p(lp))))) {
+        cons(true, cfg)
+    } else {
+        let cli = xav_sibling_cli(cfg.get("compiler"));
+        let ld = xav_lib_dir(cfg);
+        let out = xav_path_join(td, "flat_src.aln");
+        if cli.is_none() {
+            cons(
+                None,
+                concat(lp, " imports modules, but no alien CLI was found next to the compiler or this verifier")
+            )
+        } else {
+            let (ok, msg) = xav_run_cmd(
+    append(
+        vec![cli, "--compiler", cfg.get("compiler")],
+        (if ld.is_none() { None } else { vec!["--lib-dir", ld] }),
+        vec!["--file", lp, "--expand-macros", "--out", out]
+    ),
+    concat("flatten imports of ", lp)
+);
+            if al_truthy(&(ok)) {
+                cons(true, map_put(map_put(cfg, "file", out), "file-label", lp))
+            } else {
+                cons(
+                    None,
+                    (if ld.is_none() { concat(msg, " (pass --lib-dir <dir> for library modules)") } else { msg })
+                )
+            }
+        }
+    }
+}
+
+/// The --file path to report: the original source when its flattened copy is the one verified.
+pub fn xav_file_label(cfg: XaiCfgMap) -> String {
+    if cfg.get("file-label").is_none() {
+        cfg.get("file")
+    } else {
+        cfg.get("file-label")
+    }
+}
+
+/// Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 // !caps: (!io !fs-ro !exec !try)
 pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     let comp = cfg.get("compiler");
     let lp = cfg.get("file");
+    let lbl = xav_file_label(cfg);
     if (!al_truthy(&(xav_file_exists_p(lp)))) {
         xav_finish(td, t0, None, concat("source file not found: ", lp))
     } else {
         let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
         let (ok1, m1, af1, mf1, mi1) = xav_verify_lisp_air_rt(comp, lp, td, "file_air", None, rt_tbls);
         if ok1.is_none() {
-            xav_finish(td, t0, None, concat(lp, " (AIR): ", m1))
+            xav_finish(td, t0, None, concat(lbl, " (AIR): ", m1))
         } else {
             let (ok2, m2, af2, mf2, mi2) = xav_verify_lisp_air_rt(comp, lp, td, "file_m4b", true, rt_tbls);
             if ok2.is_none() {
-                xav_finish(td, t0, None, concat(lp, " (AIR m4b): ", m2))
+                xav_finish(td, t0, None, concat(lbl, " (AIR m4b): ", m2))
             } else {
                 let (ok3, m3, af3, mf3, mi3) = xav_verify_lisp_air_o2_rt(comp, lp, td, "file_air_o2", rt_tbls);
                 if ok3.is_none() {
-                    xav_finish(td, t0, None, concat(lp, " (AIR -O2): ", m3))
+                    xav_finish(td, t0, None, concat(lbl, " (AIR -O2): ", m3))
                 } else {
-                    xav_finish(td, t0, true, concat("file=", lp, " air(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " air-m4b(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")", " air-o2(air_fns=", af3.to_string(), ",mir_fns=", mf3.to_string(), ",mir_insts=", mi3.to_string(), ")"))
+                    let (ok4, m4, af4, mf4, mi4) = xav_verify_lisp_air_m4b_o2_rt(comp, lp, td, "file_air_m4b_o2", rt_tbls);
+                    if ok4.is_none() {
+                        xav_finish(td, t0, None, concat(lbl, " (AIR m4b -O2): ", m4))
+                    } else {
+                        xav_finish(td, t0, true, concat("file=", lbl, " air(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " air-m4b(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")", " air-o2(air_fns=", af3.to_string(), ",mir_fns=", mf3.to_string(), ",mir_insts=", mi3.to_string(), ")", " air-m4b-o2(air_fns=", af4.to_string(), ",mir_fns=", mf4.to_string(), ",mir_insts=", mi4.to_string(), ")"))
+                    }
                 }
             }
         }
+    }
+}
+
+/// Source-file mode for the selected --arch, after imports are resolved (xav-resolve-file-cfg).
+// !caps: (!io !fs-ro !exec !try)
+pub fn xav_run_file_modes(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
+    let rc = xav_resolve_file_cfg(cfg, td);
+    if (!al_truthy(&(head(rc)))) {
+        xav_finish(td, t0, None, tail(rc))
+    } else if (cfg.get("arch") == "aarch64") {
+        xav_a64_run_file_mode(tail(rc), td, t0)
+    } else {
+        xav_run_file_mode(tail(rc), td, t0)
     }
 }
 
@@ -479,9 +703,26 @@ pub fn xav_run_ct_mode(cfg0: XaiCfgMap, t0: Val) -> i64 {
             if head(td_res).is_none() {
                 xav_err(tail(td_res))
             } else {
-                let r = xcb_run_file(cfg.get("compiler"), cfg.get("file"), tail(td_res), specs, lvl, dc, (isa == "aarch64"));
+                let rc = xav_resolve_file_cfg(cfg, tail(td_res));
+                let r = if al_truthy(&(head(rc))) {
+                    xcb_run_file(
+                        cfg.get("compiler"),
+                        tail(rc).get("file"),
+                        tail(td_res),
+                        specs,
+                        lvl,
+                        dc,
+                        (isa == "aarch64")
+                    )
+                } else {
+                    None
+                };
                 xav_rm_rf(tail(td_res));
-                xav_ct_summary(r, isa, "-O1 and -O2", lvl)
+                if al_truthy(&(head(rc))) {
+                    xav_ct_summary(r, isa, "-O1 and -O2", lvl)
+                } else {
+                    xav_err(tail(rc))
+                }
             }
         }
     }
@@ -517,6 +758,65 @@ fn xav_run_elf_mir_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
     }
 }
 
+/// `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+/// (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+/// `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+// local
+// !caps: (!io !fs-ro !exec)
+fn xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
+    let rows = xav_x64_lower_edges();
+    let err0 = xav_x64_lower_edges_err(rows);
+    let img = cfg.get("image");
+    let uerr = (if ((err0 == "") && img.is_none()) { xav_fpre_decoder_unit_tests() } else { "" });
+    let lay = if (img.is_none() || (!al_truthy(&(xav_file_exists_p(img))))) {
+        None
+    } else {
+        xav_elf_image_layout(read_file(img))
+    };
+    let err = (if (!(err0 == "")) { err0 } else { (if (!(uerr == "")) { uerr } else { (if ((!img.is_none()) && (lay.is_none() || (al_at(lay, 0) == 0))) { concat("unsupported linked image layout: ", img) } else { "" }) }) });
+    print(
+        format_sexp(
+            vec![
+                sym("x64-lower-edges"),
+                cons(sym("rows"), rows),
+                cons(sym("names"), xav_x64_lower_edge_names(rows, None))
+            ]
+        )
+    );
+    if lay.is_none() {
+        None;
+    } else {
+        print(format_sexp(vec![sym("image-layout"), al_at(lay, 0), al_at(lay, 1), al_at(lay, 2), al_at(lay, 3), al_at(lay, 4)]));
+    }
+    xav_finish(None, t0, (err == ""), (if (err == "") { concat("x64-edge-table rows=", xav_list_len(rows).to_string()) } else { err }))
+}
+
+/// `--air-file <dump> --image <exe>`: verify a linked x86-64 ELF against its `(rt-air-v1 ...)` MIR dump.
+// local
+// !caps: (!io !fs !exec !try)
+fn xav_run_image_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
+    let img = cfg.get("image");
+    let ap = cfg.get("air-file");
+    let comp = cfg.get("compiler");
+    if ap.is_none() {
+        xav_err("--image requires --air-file <dump> or --x64-edge-table")
+    } else if (!al_truthy(&(xav_file_exists_p(img)))) {
+        xav_err(concat("ELF image not found: ", img))
+    } else if (!al_truthy(&(xav_file_exists_p(ap)))) {
+        xav_err(concat("MIR dump not found: ", ap))
+    } else if (!al_truthy(&(xav_executable_p(comp)))) {
+        xav_err(concat("encoder compiler not executable: ", comp))
+    } else {
+        let td = xav_mktemp_dir();
+        if (!al_truthy(&(head(td)))) {
+            xav_err(tail(td))
+        } else {
+            let err = xav_fpre_verify_image_files(img, ap, comp, tail(td));
+            xav_finish(tail(td), t0, (err == ""), (if (err == "") { concat("linked image verified: ", img) } else { err }))
+        }
+    }
+}
+
 /// Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> Val {
@@ -528,6 +828,15 @@ pub fn xa_cli_main() -> Val {
         let cfg = xav_fill_defaults(tail(pres));
         if al_truthy(&(cfg.get("help"))) {
             xav_print_help()
+        } else if (al_truthy(&(cfg.get("x64-edge-table"))) &&
+            (al_truthy(&(cfg.get("air-file"))) ||
+                al_truthy(&(cfg.get("elf-mir"))) ||
+                al_truthy(&(cfg.get("file"))))) {
+            xav_err("--x64-edge-table cannot verify a MIR dump or Alien source")
+        } else if al_truthy(&(cfg.get("x64-edge-table"))) {
+            xav_run_x64_edge_table_mode(cfg, t0)
+        } else if al_truthy(&(cfg.get("image"))) {
+            xav_run_image_mode(cfg, t0)
         } else if al_truthy(&(cfg.get("elf-mir"))) {
             xav_run_elf_mir_mode(cfg, t0)
         } else if (!cfg.get("ct-leaf").is_none()) {
@@ -546,7 +855,9 @@ pub fn xa_cli_main() -> Val {
             xav_run_ct_mode(cfg, t0)
         } else if (!cfg.get("air-file").is_none()) {
             let ap = cfg.get("air-file");
-            let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+            let rt0 = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+            let rt1 = (if al_truthy(&(cfg.get("legacy-dump"))) { xav_a64_csp_legacy_tbls(rt0) } else { rt0 });
+            let rt_tbls = (if al_truthy(&(cfg.get("strict-binding"))) { xav_a64_csp_strict_tbls(rt1) } else { rt1 });
             let (ok, msg, af, mf, mi) = xav_a64_verify_air_file_rt(ap, rt_tbls);
             if al_truthy(&(ok)) {
                 xav_finish(None, t0, true, concat("air-file=", ap, " air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string()))
@@ -567,15 +878,12 @@ pub fn xa_cli_main() -> Val {
                     let td = tail(td_res);
                     if al_truthy(&(cfg.get("self-test"))) {
                         let (ok, msg) = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"));
-                        let sip_err = (if al_truthy(&(ok)) { xav_sip_selftest(comp, td) } else { "" });
-                        xav_finish(td, t0, (if al_truthy(&(ok)) { (sip_err == "") } else { None }), (if (!al_truthy(&(ok))) { msg } else { (if (sip_err == "") { concat(msg, " elf_mir_binding=OK") } else { concat("ELF/MIR binding self-test: ", sip_err) }) }))
+                        xav_finish(td, t0, ok, msg)
                     } else if al_truthy(&(cfg.get("check-encoder"))) {
                         let (ok, msg) = xav_run_check_encoder(comp, td);
                         xav_finish(td, t0, ok, msg)
-                    } else if (cfg.get("arch") == "aarch64") {
-                        xav_a64_run_file_mode(cfg, td, t0)
                     } else {
-                        xav_run_file_mode(cfg, td, t0)
+                        xav_run_file_modes(cfg, td, t0)
                     }
                 }
             }

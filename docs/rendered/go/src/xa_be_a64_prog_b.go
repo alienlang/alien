@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -185,12 +185,20 @@ func xaBeA64TrampolineIr() any {
 	return xaBeA64TrampolineIrOpts(nil)
 }
 
-// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
-func xaBeA64TrampolineIrOpts(cliMainP any) any {
+// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
+func xaBeA64TrampolineIrShaken(cliMainP any, shaniP any, crc32cP any) any {
 	return xaAppendFast(
 		xaBeA64TrampStartIrOpts(cliMainP),
-		xaAppendFast(xaBeA64TrampCoreIr(), xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIr())),
+		xaAppendFast(
+			xaBeA64TrampCoreIr(),
+			xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIrOpts(shaniP, crc32cP)),
+		),
 	)
+}
+
+// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+func xaBeA64TrampolineIrOpts(cliMainP any) any {
+	return xaBeA64TrampolineIrShaken(cliMainP, true, true)
 }
 
 // Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
@@ -967,7 +975,6 @@ func xaBeA64ExtraRootsOpts(cmod0c any, bcloFlbls any, usesJitP any, cliMainP any
 		"rt_fatal_str",
 		"rt_b_vec",
 		"rt_rem_slot",
-		"rt_w2p_alloc_vec_nil",
 		"rt_arena_unwind_to",
 		"rt_arena_unwind_to_depth",
 		"rt_sigaction_ign_pipe",
@@ -1001,7 +1008,7 @@ func xaBeA64ExtraRootsOpts(cmod0c any, bcloFlbls any, usesJitP any, cliMainP any
 	jitRoots := func() any { if alTruthy(usesJitP) { return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", baseRoots))) }; return baseRoots }()
 	r0 := xaRevPrepend(bcloFlbls, jitRoots)
 	r1 := func() any { if (xaCmodXcmbigord(cmod0c) == nil) { return r0 }; return alCons("rt_cstr_to_num", r0) }()
-	r2 := func() any { if (xaCmodXcmquos(cmod0c) == nil) { return r1 }; return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_cstr_to_num", r1))) }()
+	r2 := xaAirRtScanQuosRoots(xaCmodXcmquos(cmod0c), nil, r1)
 	return r2
 }
 
@@ -1029,7 +1036,132 @@ func xaBeA64UnusedJitCliStubs(rtMod any) any {
 		}
 	}()
 	s2 := func() any { if (xaAirRtFindFn(fns, "rt_w2s_jit_cli_cleanup") == nil) { return alCons([]any{alSym("lbl"), "rt_w2s_jit_cli_cleanup"}, alCons([]any{alSym("ret")}, s1)) }; return s1 }()
-	return xaBeA64StandaloneJitStubs(xaAirRtStandaloneJitAlts(), fns, s2)
+	alts := xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtZeroStubAlts())
+	return xaBeA64StandaloneJitStubs(alts, fns, s2)
+}
+
+// Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`.
+// local
+func xaBeA64CollectRelsLbls(rels any, m any) any {
+	if (rels == nil) {
+		return m
+	} else {
+		lbl := nth(2, alHead(rels))
+		return xaBeA64CollectRelsLbls(
+			alTail(rels),
+			func() any { if stringp(lbl) { return xaSbPut(lbl, true, m) }; return m }(),
+		)
+	}
+}
+
+// Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
+// local
+func xaBeA64CollectChunksRelLbls(chunks any, m any) any {
+	if (chunks == nil) {
+		return m
+	} else {
+		return xaBeA64CollectChunksRelLbls(alTail(chunks), xaBeA64CollectRelsLbls(nth(2, alHead(chunks)), m))
+	}
+}
+
+// Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`.
+// local
+func xaBeA64CollectUdataLbls(udata any, m any) any {
+	if (udata == nil) {
+		return m
+	} else {
+		it := alHead(udata)
+		if (pairp(it) && alEq(alHead(it), alSym("addr")) && stringp(nth(1, it))) {
+			return xaBeA64CollectUdataLbls(alTail(udata), xaSbPut(nth(1, it), true, m))
+		} else {
+			return xaBeA64CollectUdataLbls(alTail(udata), m)
+		}
+	}
+}
+
+// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+// local
+func xaBeA64RtDataKeepLblP(nm any, liveLbls any) any {
+	return alOr(
+		xaSbHasP(nm, liveLbls),
+		func() any {
+			return alOr(
+				xaRtBssBufferP(nm),
+				func() any {
+					return (alEqual(nm, "rt_jit_symtab") || ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_clo_")))
+				},
+			)
+		},
+	)
+}
+
+// Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.
+// local
+func xaBeA64MergeAlign(pendAlign any, it any) any {
+	if ((!(pendAlign == nil)) && alEq(alHead(pendAlign), alSym("align16"))) {
+		return pendAlign
+	} else {
+		return it
+	}
+}
+
+// Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+// the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
+// anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+func xaBeA64ShakeRtDataLoop(xs any, liveLbls any, pin any, keep any, pendAlign any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		op := func() any { if pairp(it) { return alHead(it) }; return nil }()
+		if (alEq(op, alSym("align8")) || alEq(op, alSym("align16"))) {
+			if (!(pin == nil)) {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, keep, nil, alCons(it, acc))
+			} else {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, keep, xaBeA64MergeAlign(pendAlign, it), acc)
+			}
+		} else if alEq(op, alSym("lbl")) {
+			nm := nth(1, it)
+			accA := func() any { if (pendAlign == nil) { return acc }; return alCons(pendAlign, acc) }()
+			if alEq(pin, alSym("roots")) {
+				if alEqual(nm, "rt_static_roots_end") {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, alCons(it, accA))
+				} else {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+				}
+			} else if alEq(pin, alSym("semi")) {
+				if alEqual(nm, "rt_peer_lock") {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+				} else {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+				}
+			} else if (alEqual(nm, "a64_static_roots_start") || alEqual(nm, "rt_static_roots_start")) {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+			} else if alEqual(nm, "rt_cli_argc") {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+			} else if alTruthy(xaBeA64RtDataKeepLblP(nm, liveLbls)) {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+			} else {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, acc)
+			}
+		} else if alTruthy(keep) {
+			return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, true, pendAlign, alCons(it, acc))
+		} else {
+			return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, nil, pendAlign, acc)
+		}
+	}
+}
+
+// Assemble AArch64 static runtime `.data` shaken directly by referenced label map `live-lbls` (full layout for JIT hosts).
+// local
+func xaBeA64RtDataShaken(bcloRefs any, jitSyms any, liveLbls any) any {
+	base := xaBeA64RtDataForOpts(bcloRefs, jitSyms)
+	if ((!(jitSyms == nil)) || (liveLbls == nil)) {
+		return base
+	} else {
+		return xaBeA64ShakeRtDataLoop(base, liveLbls, nil, nil, nil, nil)
+	}
 }
 
 // Route the original ABI entries to any standalone alternatives retained by the runtime walk.
@@ -1080,7 +1212,11 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	initIr := alTail(ipr)
 	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaBeA64MergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 	jitStubs := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64UnusedJitCliStubs(rtMod) }()
-	pfxIr := xaAppendFast(xaBeA64TrampolineIrOpts(xaAirM4bMainExportP(cmod0c)), jitStubs)
+	cliMainP := alAnd((!alTruthy(usesJitP)), func() any { return xaAirM4bMainExportP(cmod0c) })
+	rtRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64CollectChunksRelLbls(rtChunks, xaBeA64CollectChunksRelLbls(uChunks, map[any]any{})) }()
+	shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", rtRefs) })
+	crc32cP := alOr(usesJitP, func() any { return xaSbHasP("rt_crc32c_hw", rtRefs) })
+	pfxIr := xaAppendFast(xaBeA64TrampolineIrShaken(cliMainP, shaniP, crc32cP), jitStubs)
 	pfxChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0, xaBeA64StreamNew(0, nil)))
 	initChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0, xaBeA64StreamNew(0, nil)))
 	jitSyms := func() any {
@@ -1099,7 +1235,17 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	}()
 	codeChunks := alCons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, alCons(initChunk, topChunks))))
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
-	rtData := xaBeA64RtDataForOpts(bcloRefsF, jitSyms)
+	liveLbls := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else {
+			return xaBeA64CollectUdataLbls(
+				udata,
+				xaBeA64CollectChunksRelLbls(alCons(pfxChunk, alCons(initChunk, topChunks)), rtRefs),
+			)
+		}
+	}()
+	rtData := xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls)
 	jitNoteP := alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) })
 	return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP)
 }
@@ -1147,12 +1293,13 @@ func xaBeA64MergeTopFused(topRes any, mpl any, newId any) any {
 // Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
 // of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
-func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any) any {
+func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any, daemonP any) any {
 	if alTruthy(usesJitP) {
 		return xaAirRtFullRawAndLblMapFor("aarch64")
 	} else {
 		extraRoots := xaAirM4bUnbackedJitRoots(refs, bcloRefs, roots, true)
-		raw := xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, alSym("compact"), nil)
+		linkMode := alCons(alSym("compact"), xaAirRtCompactElfAlts(refs, extraRoots, daemonP))
+		raw := xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, linkMode, nil)
 		names := xaAirRtRformNamesMap(nth(1, raw), map[any]any{})
 		live := func() any {
 			if (alTruthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) &&
@@ -1161,7 +1308,7 @@ func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any) any {
 					"aarch64",
 					refs,
 					alCons("rt_sandbox_worker_main", extraRoots),
-					alSym("compact"),
+					linkMode,
 					nil,
 				)
 			} else {
@@ -1213,12 +1360,13 @@ func xaBeA64CmodWithTgt(cmod any) any {
 // Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 // !caps: (!jit !io !try)
 func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
+	verifyIr := xaCliVerifyIrP()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	sb := xaCmodSandboxP(cmod0)
 	bcloTbl := xaAirRtBcloTable()
-	if ((sb == nil) && (nF0 >= 64)) {
+	if ((verifyIr == nil) && (sb == nil) && (nF0 >= 64) && (xaAirWproofModuleProposalsP(cmod0) == nil)) {
 		sr := xaAirLScanCmod(cmod0, topFn, nil)
 		if alTruthy(xaAirErrP(sr)) {
 			panic(alTail(sr))
@@ -1302,7 +1450,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 			usesJitP := nth(4, mpl)
 			bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 			extraRoots := xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c))
-			rtPr := xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0)
+			rtPr := xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0, xaAirM4bDaemonExportP(cmod0c))
 			return xaBeA64FinishElfFromUserOpts(
 				uChunks,
 				topChunks,
@@ -1321,6 +1469,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		dataMap := xaBeA64BuildDataMapLoop(modData, map[any]any{})
 		noInl := ((!(prof == nil)) || (!(xaCmodTraceFn(cmod0) == nil)))
 		lmod := xaAirOptCompileHmodOpts(nil, hmod, noInl)
+		_verify := func() any { if alTruthy(verifyIr) { return xaAirM4bVerifyUser(lmod) }; return true }()
 		lfuncs0 := xaAirModFuncs(lmod)
 		fnLblMap := xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0)
 		lamDacc := xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
@@ -1329,11 +1478,11 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		lfuncs := func() any { if (prof == nil) { return lfuncs0 }; return xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0p), topFn, nil) }()
 		fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
 		uNhr := xaBeA64UserNhrFns(alHead(fSp), cmod0p)
-		uRes := xaBeA64CompileModPackedParNhr(alHead(fSp), fnLblMap, dataMap, cmod0p, nil, nil, uNhr)
+		uRes := xaBeA64CompileModPackedParNhr(alHead(fSp), fnLblMap, dataMap, cmod0p, nil, verifyIr, uNhr)
 		uPl := func() any { if alTruthy(xaAirErrP(uRes)) { return func() any { panic(alTail(uRes)) }() }; return alTail(uRes) }()
 		uChunks := nth(0, uPl)
 		cmod0c1 := nth(1, uPl)
-		tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModPackedParNhr(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, nil, uNhr) }()
+		tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModPackedParNhr(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, verifyIr, uNhr) }()
 		tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 		topChunks := nth(0, tPl)
 		cmod0c := nth(1, tPl)
@@ -1352,7 +1501,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		)
 		bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 		extraRoots := xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c))
-		rtPr := xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0)
+		rtPr := xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0, xaAirM4bDaemonExportP(cmod0c))
 		return xaBeA64FinishElfFromUserOpts(
 			uChunks,
 			topChunks,
@@ -1646,7 +1795,9 @@ func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
 	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
-	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0))
+	mod1r := xaScanTopLoopPre(mforms, mod0)
+	_ffi := xaFfiValidateMod(mod1r)
+	mod1 := xaRstlLowerCmod(mod1r)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 	mod1f := xaInferFixparams(mod1s)
 	mod1ty := xaInferTypesMod(mod1f)
@@ -2314,15 +2465,22 @@ func xaBeA64TrampMarshalRet(retTy any, retOff any, acc any) any {
 	}
 }
 
-// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
-func xaBeA64TrampZeroRet(retTy any, acc any) any {
+// Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical.
+func xaBeA64TrampErrRet(retTy any, onErr any, acc any) any {
 	if alEqual(retTy, "void") {
 		return acc
 	} else if (alEqual(retTy, "f64") || alEqual(retTy, "f32")) {
 		return alCons([]any{alSym("fmov-dx"), 0, 31}, acc)
-	} else {
+	} else if ((onErr == nil) || alEqual(onErr, 0)) {
 		return alCons([]any{alSym("movz"), 0, 0, 0}, acc)
+	} else {
+		return xaBeA64EmitImm64Onto(0, onErr, acc)
 	}
+}
+
+// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
+func xaBeA64TrampZeroRet(retTy any, acc any) any {
+	return xaBeA64TrampErrRet(retTy, 0, acc)
 }
 
 // Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
@@ -2377,8 +2535,8 @@ func xaBeA64TrampClearErrOnto(libP any, lseP any, done any, retry any, acc any) 
 }
 
 // Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-// with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
-func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any) any {
+// with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+func xaBeA64EmitCTrampCoreLseErr(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any, onErr any) any {
 	m := xaListLen(params)
 	clsList := xaBeA64ClassifyArgs(params, tgtDesc, 0)
 	gcBytes := xaBeA64AlignUp(alWrap((alWrap((m + 3)) * 8)), 16)
@@ -2537,13 +2695,13 @@ func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP
 		__th_21 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 70040, 17, __th_20)
 		__th_22 := alCons([]any{alSym("sub-i"), 16, 16, 1}, __th_21)
 		__th_23 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 70040, 17, __th_22)
-		__th_24 := xaBeA64TrampZeroRet(retTy, __th_23)
+		__th_24 := xaBeA64TrampErrRet(retTy, onErr, __th_23)
 		return alCons([]any{alSym("b"), epiLbl}, __th_24)
 	}()
 	a15 := func() any {
 		__th_1 := a14
 		__th_2 := alCons([]any{alSym("lbl"), failLbl}, __th_1)
-		__th_3 := xaBeA64TrampZeroRet(retTy, __th_2)
+		__th_3 := xaBeA64TrampErrRet(retTy, onErr, __th_2)
 		__th_4 := alCons([]any{alSym("lbl"), epiLbl}, __th_3)
 		__th_5 := xaBeA64TrampLoadRegs(alSym("d"), cFprs, __th_4)
 		__th_6 := xaBeA64TrampLoadRegs(alSym("x"), cGprs, __th_5)
@@ -2551,6 +2709,11 @@ func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP
 		return alCons([]any{alSym("ret")}, __th_7)
 	}()
 	return reverse(a15)
+}
+
+// Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
+func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any) any {
+	return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, 0)
 }
 
 // Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
@@ -3527,7 +3690,8 @@ func xaBeA64EmitExportCTrampLblOptsLse(exportDecl any, libPfx any, tgtDesc any, 
 	alienFn := func() any { if stringp(alienFnLbl) { return alienFnLbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }()
 	params := xaFfiExpParams(exportDecl)
 	retTy := xaFfiExpRet(exportDecl)
-	return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP)
+	onErr := xaFfiExpOnError(exportDecl)
+	return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr)
 }
 
 // Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
@@ -3842,5 +4006,259 @@ func xaBeA64EmitLinuxCMain(entryFnLbl any, nurseryBytes any) any {
 		return alCons([]any{alSym("ret")}, __th_11)
 	}()
 	return reverse(a3)
+}
+
+// Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
+// local
+func xaA64mdLoadQ(acc any, vd any, lo any, hi any) any {
+	__th_1 := xaBeA64EmitImm64Onto(9, lo, acc)
+	__th_2 := xaBeA64EmitImm64Onto(10, hi, __th_1)
+	__th_3 := alCons([]any{alSym("fmov-dx"), vd, 9}, __th_2)
+	__th_4 := alCons([]any{alSym("fmov-dx"), 23, 10}, __th_3)
+	return alCons([]any{alSym("v-zip1-d"), vd, vd, 23}, __th_4)
+}
+
+// Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
+// local
+func xaA64mdStackU32s(acc any, ws any, off any) any {
+	if (ws == nil) {
+		return acc
+	} else {
+		return xaA64mdStackU32s(
+			alCons([]any{alSym("str-w"), 12, 31, off}, xaBeA64EmitImm64Onto(12, alHead(ws), acc)),
+			alTail(ws),
+			(off + 4),
+		)
+	}
+}
+
+// Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+// and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+// local
+func xaA64mdProbeIr(lbl any) any {
+	a0 := xaA64mdStackU32s(
+		alCons([]any{alSym("sub-i"), 31, 31, 32}, []any{[]any{alSym("lbl"), lbl}}),
+		[]any{1162431553, 1330536270, 1599555679, 1229210957, 3226945},
+		0,
+	)
+	return reverse(
+		func() any {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("mov-rr"), 9, 0}, __th_1)
+			__th_3 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_2)
+			__th_4 := alCons([]any{alSym("cbz"), 9, ".La_md_ret"}, __th_3)
+			__th_5 := alCons([]any{alSym("lbl"), ".La_md_env"}, __th_4)
+			__th_6 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_5)
+			__th_7 := alCons([]any{alSym("add-i"), 9, 9, 8}, __th_6)
+			__th_8 := alCons([]any{alSym("cbz"), 10, ".La_md_aux"}, __th_7)
+			__th_9 := alCons([]any{alSym("movz"), 11, 0, 0}, __th_8)
+			__th_10 := alCons([]any{alSym("lbl"), ".La_md_cmp"}, __th_9)
+			__th_11 := alCons([]any{alSym("ldr-b"), 12, 10, 0}, __th_10)
+			__th_12 := alCons([]any{alSym("ldr-rb"), 13, 31, 11, 0}, __th_11)
+			__th_13 := alCons([]any{alSym("cmp-r"), 12, 13}, __th_12)
+			__th_14 := alCons([]any{alSym("bcond"), "ne", ".La_md_env"}, __th_13)
+			__th_15 := alCons([]any{alSym("cbz"), 13, ".La_md_ret"}, __th_14)
+			__th_16 := alCons([]any{alSym("add-i"), 10, 10, 1}, __th_15)
+			__th_17 := alCons([]any{alSym("add-i"), 11, 11, 1}, __th_16)
+			__th_18 := alCons([]any{alSym("cmp-i"), 11, 20}, __th_17)
+			__th_19 := alCons([]any{alSym("bcond"), "lo", ".La_md_cmp"}, __th_18)
+			__th_20 := alCons([]any{alSym("b"), ".La_md_ret"}, __th_19)
+			__th_21 := alCons([]any{alSym("lbl"), ".La_md_aux"}, __th_20)
+			__th_22 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_21)
+			__th_23 := alCons([]any{alSym("ldr-x"), 11, 9, 8}, __th_22)
+			__th_24 := alCons([]any{alSym("add-i"), 9, 9, 16}, __th_23)
+			__th_25 := alCons([]any{alSym("cbz"), 10, ".La_md_ret"}, __th_24)
+			__th_26 := alCons([]any{alSym("cmp-i"), 10, 16}, __th_25)
+			__th_27 := alCons([]any{alSym("bcond"), "ne", ".La_md_aux"}, __th_26)
+			__th_28 := alCons([]any{alSym("tbz"), 11, 1, ".La_md_ret"}, __th_27)
+			__th_29 := alCons([]any{alSym("movz"), 0, 5, 0}, __th_28)
+			__th_30 := alCons([]any{alSym("tbz"), 11, 4, ".La_md_ret"}, __th_29)
+			__th_31 := alCons([]any{alSym("movz"), 0, 7, 0}, __th_30)
+			__th_32 := alCons([]any{alSym("lbl"), ".La_md_ret"}, __th_31)
+			__th_33 := alCons([]any{alSym("add-i"), 31, 31, 32}, __th_32)
+			__th_34 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_33)
+			return alCons([]any{alSym("ret")}, __th_34)
+		}(),
+	)
+}
+
+// Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
+// local
+func xaA64mdCrcFoldMem(acc any, v any, kv any, off any) any {
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("v-pmull"), 4, v, kv}, __th_1)
+	__th_3 := alCons([]any{alSym("v-pmull2"), 6, v, kv}, __th_2)
+	__th_4 := alCons([]any{alSym("ldr-q"), 7, 1, off}, __th_3)
+	__th_5 := alCons([]any{alSym("v-eor"), v, 4, 6}, __th_4)
+	return alCons([]any{alSym("v-eor"), v, v, 7}, __th_5)
+}
+
+// Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
+// local
+func xaA64mdCrcFoldReg(acc any, src any, dst any, kv any) any {
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("v-pmull"), 4, src, kv}, __th_1)
+	__th_3 := alCons([]any{alSym("v-pmull2"), 7, src, kv}, __th_2)
+	__th_4 := alCons([]any{alSym("v-eor"), dst, dst, 4}, __th_3)
+	return alCons([]any{alSym("v-eor"), dst, dst, 7}, __th_4)
+}
+
+// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+// local
+func xaA64mdCrc32IeeeIr(lbl any) any {
+	a0 := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), lbl}}
+		__th_2 := alCons([]any{alSym("ldr-q"), 0, 1, 0}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-q"), 1, 1, 16}, __th_2)
+		__th_4 := alCons([]any{alSym("ldr-q"), 2, 1, 32}, __th_3)
+		__th_5 := alCons([]any{alSym("ldr-q"), 3, 1, 48}, __th_4)
+		__th_6 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_6)
+		__th_8 := alCons([]any{alSym("fmov-dx"), 4, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("v-eor"), 0, 0, 4}, __th_8)
+		__th_10 := alCons([]any{alSym("add-i"), 1, 1, 64}, __th_9)
+		__th_11 := alCons([]any{alSym("sub-i"), 2, 2, 64}, __th_10)
+		__th_12 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_11)
+		return alCons([]any{alSym("bcond"), "lo", ".La_crc_f4"}, __th_12)
+	}()
+	a1 := alCons([]any{alSym("lbl"), ".La_crc_lp64"}, xaA64mdLoadQ(a0, 5, 5708721108, 7631803798))
+	a2 := xaA64mdCrcFoldMem(
+		xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32),
+		3,
+		5,
+		48,
+	)
+	a3 := xaA64mdLoadQ(
+		func() any {
+			__th_1 := a2
+			__th_2 := alCons([]any{alSym("add-i"), 1, 1, 64}, __th_1)
+			__th_3 := alCons([]any{alSym("sub-i"), 2, 2, 64}, __th_2)
+			__th_4 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_3)
+			__th_5 := alCons([]any{alSym("bcond"), "hs", ".La_crc_lp64"}, __th_4)
+			return alCons([]any{alSym("lbl"), ".La_crc_f4"}, __th_5)
+		}(),
+		6,
+		6259578832,
+		3433693342,
+	)
+	a4 := xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
+	a5 := func() any {
+		__th_1 := alCons([]any{alSym("lbl"), ".La_crc_lp16"}, a4)
+		__th_2 := alCons([]any{alSym("cmp-i"), 2, 16}, __th_1)
+		__th_3 := alCons([]any{alSym("bcond"), "lo", ".La_crc_red"}, __th_2)
+		__th_4 := alCons([]any{alSym("v-pmull"), 4, 3, 6}, __th_3)
+		__th_5 := alCons([]any{alSym("v-pmull2"), 7, 3, 6}, __th_4)
+		__th_6 := alCons([]any{alSym("ldr-q"), 16, 1, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("v-eor"), 3, 4, 7}, __th_6)
+		__th_8 := alCons([]any{alSym("v-eor"), 3, 3, 16}, __th_7)
+		__th_9 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_8)
+		__th_10 := alCons([]any{alSym("sub-i"), 2, 2, 16}, __th_9)
+		__th_11 := alCons([]any{alSym("b"), ".La_crc_lp16"}, __th_10)
+		__th_12 := alCons([]any{alSym("lbl"), ".La_crc_red"}, __th_11)
+		__th_13 := alCons([]any{alSym("v-movi0"), 17}, __th_12)
+		__th_14 := alCons([]any{alSym("v-ext"), 4, 3, 17, 8}, __th_13)
+		__th_15 := alCons([]any{alSym("v-ext"), 18, 6, 17, 8}, __th_14)
+		__th_16 := alCons([]any{alSym("v-pmull"), 3, 3, 18}, __th_15)
+		return alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_16)
+	}()
+	a6 := xaA64mdLoadQ(xaA64mdLoadQ(a5, 5, 5969371428, 0), 19, 4294967295, 0)
+	a7 := func() any {
+		__th_1 := a6
+		__th_2 := alCons([]any{alSym("v-ext"), 4, 3, 17, 4}, __th_1)
+		__th_3 := alCons([]any{alSym("v-and"), alSym("b16"), 3, 3, 19}, __th_2)
+		__th_4 := alCons([]any{alSym("v-pmull"), 3, 3, 5}, __th_3)
+		return alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_4)
+	}()
+	a8 := xaA64mdLoadQ(xaA64mdLoadQ(a7, 5, 8439010881, 0), 6, 7976584769, 0)
+	return reverse(
+		func() any {
+			__th_1 := a8
+			__th_2 := alCons([]any{alSym("v-mov"), 4, 3}, __th_1)
+			__th_3 := alCons([]any{alSym("v-and"), alSym("b16"), 3, 3, 19}, __th_2)
+			__th_4 := alCons([]any{alSym("v-pmull"), 3, 3, 5}, __th_3)
+			__th_5 := alCons([]any{alSym("v-and"), alSym("b16"), 3, 3, 19}, __th_4)
+			__th_6 := alCons([]any{alSym("v-pmull"), 3, 3, 6}, __th_5)
+			__th_7 := alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_6)
+			__th_8 := alCons([]any{alSym("v-umov-d"), 0, 3, 0}, __th_7)
+			__th_9 := alCons([]any{alSym("ubfm"), 0, 0, 32, 63}, __th_8)
+			__th_10 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_9)
+			__th_11 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_10)
+			__th_12 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_11)
+			return alCons([]any{alSym("ret")}, __th_12)
+		}(),
+	)
+}
+
+// Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+// Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+// local
+func xaA64mdAdler32Ir(lbl any) any {
+	a0 := xaA64mdLoadQ([]any{[]any{alSym("lbl"), lbl}}, 4, 71777214294589695, 71777214294589695)
+	a1 := xaA64mdLoadQ(a0, 5, 2814801307631632, 562967133683720)
+	a2 := xaA64mdLoadQ(a1, 6, 2533322035888143, 281487861940231)
+	return reverse(
+		func() any {
+			__th_1 := a2
+			__th_2 := alCons([]any{alSym("ubfm"), 4, 0, 0, 15}, __th_1)
+			__th_3 := alCons([]any{alSym("ubfm"), 5, 0, 16, 31}, __th_2)
+			__th_4 := alCons([]any{alSym("movz"), 8, 65521, 0}, __th_3)
+			__th_5 := alCons([]any{alSym("lbl"), ".La_adl_out"}, __th_4)
+			__th_6 := alCons([]any{alSym("ubfm"), 6, 2, 4, 63}, __th_5)
+			__th_7 := alCons([]any{alSym("cmp-i"), 6, 128}, __th_6)
+			__th_8 := alCons([]any{alSym("bcond"), "ls", ".La_adl_k"}, __th_7)
+			__th_9 := alCons([]any{alSym("movz"), 6, 128, 0}, __th_8)
+			__th_10 := alCons([]any{alSym("lbl"), ".La_adl_k"}, __th_9)
+			__th_11 := alCons([]any{alSym("movz"), 7, 16, 0}, __th_10)
+			__th_12 := alCons([]any{alSym("mul"), 7, 6, 7}, __th_11)
+			__th_13 := alCons([]any{alSym("sub-r"), 2, 2, 7}, __th_12)
+			__th_14 := alCons([]any{alSym("fmov-dx"), 0, 4}, __th_13)
+			__th_15 := alCons([]any{alSym("fmov-dx"), 1, 5}, __th_14)
+			__th_16 := alCons([]any{alSym("v-movi0"), 2}, __th_15)
+			__th_17 := alCons([]any{alSym("lbl"), ".La_adl_in"}, __th_16)
+			__th_18 := alCons([]any{alSym("ldr-q"), 3, 1, 0}, __th_17)
+			__th_19 := alCons([]any{alSym("v-add"), alSym("s4"), 2, 2, 0}, __th_18)
+			__th_20 := alCons([]any{alSym("v-and"), alSym("b16"), 7, 3, 4}, __th_19)
+			__th_21 := alCons([]any{alSym("v-ushr"), alSym("h8"), 16, 3, 8}, __th_20)
+			__th_22 := alCons([]any{alSym("v-add"), alSym("h8"), 17, 7, 16}, __th_21)
+			__th_23 := alCons([]any{alSym("v-saddlp-s4"), 17, 17}, __th_22)
+			__th_24 := alCons([]any{alSym("v-add"), alSym("s4"), 0, 0, 17}, __th_23)
+			__th_25 := alCons([]any{alSym("v-mul"), alSym("h8"), 18, 7, 5}, __th_24)
+			__th_26 := alCons([]any{alSym("v-mla"), alSym("h8"), 18, 16, 6}, __th_25)
+			__th_27 := alCons([]any{alSym("v-saddlp-s4"), 18, 18}, __th_26)
+			__th_28 := alCons([]any{alSym("v-add"), alSym("s4"), 1, 1, 18}, __th_27)
+			__th_29 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_28)
+			__th_30 := alCons([]any{alSym("sub-i"), 6, 6, 1}, __th_29)
+			__th_31 := alCons([]any{alSym("cbnz"), 6, ".La_adl_in"}, __th_30)
+			__th_32 := alCons([]any{alSym("v-shl-s4"), 2, 2, 4}, __th_31)
+			__th_33 := alCons([]any{alSym("v-add"), alSym("s4"), 1, 1, 2}, __th_32)
+			__th_34 := alCons([]any{alSym("v-addv"), alSym("s4"), 0, 0}, __th_33)
+			__th_35 := alCons([]any{alSym("v-umov-s"), 4, 0, 0}, __th_34)
+			__th_36 := alCons([]any{alSym("v-addv"), alSym("s4"), 1, 1}, __th_35)
+			__th_37 := alCons([]any{alSym("v-umov-s"), 5, 1, 0}, __th_36)
+			__th_38 := alCons([]any{alSym("udiv"), 9, 4, 8}, __th_37)
+			__th_39 := alCons([]any{alSym("msub"), 4, 9, 8, 4}, __th_38)
+			__th_40 := alCons([]any{alSym("udiv"), 9, 5, 8}, __th_39)
+			__th_41 := alCons([]any{alSym("msub"), 5, 9, 8, 5}, __th_40)
+			__th_42 := alCons([]any{alSym("cbnz"), 2, ".La_adl_out"}, __th_41)
+			__th_43 := alCons([]any{alSym("movz"), 9, 1, 1}, __th_42)
+			__th_44 := alCons([]any{alSym("madd"), 0, 5, 9, 4}, __th_43)
+			__th_45 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_44)
+			return alCons([]any{alSym("ret")}, __th_45)
+		}(),
+	)
+}
+
+// Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
+func xaA64MediaLeafIr(fname any, lbl any) any {
+	if alEqual(fname, "rt_media_hw_probe") {
+		return xaA64mdProbeIr(lbl)
+	} else if alEqual(fname, "rt_crc32_ieee_hw") {
+		return xaA64mdCrc32IeeeIr(lbl)
+	} else if alEqual(fname, "rt_adler32_hw") {
+		return xaA64mdAdler32Ir(lbl)
+	} else {
+		panic(alCat("xa-a64-media-leaf-ir: unknown a64-media-hw leaf ", fname))
+	}
 }
 

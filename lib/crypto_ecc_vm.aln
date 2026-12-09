@@ -1,0 +1,90 @@
+;;; crypto_ecc_vm: Compile-time assembler helpers for the `i64-vec-ecc` field VM programs of
+;;; crypto_field25519 and crypto_p256. Internal to the crypto libraries: every helper runs at macro-expansion
+;;; time only, so a program is a static string constant and a lo / hi index is an integer literal (tree-shaken away at
+;;; run time).
+;;;
+;;; A program list is ((name . (w0 w1 ...)) ...) where each instruction word w is built by `ecc-w` (op one of mul sqr
+;;; add sub cswap cmov pack unpack ldc lookup copy cneg; d, a, b lane offsets, except the SQR count b and the 0-based
+;;; data block slot index a of ldc / lookup). Data blocks ((name . (slot ...)) ...) follow the instructions (padded to
+;;; a 32-byte boundary), each slot a 256-bit integer written as 32 little-endian bytes; `ecc-assemble` relocates ldc and
+;;; lookup block indices by the padded instruction base automatically.
+
+(module crypto_ecc_vm
+  (export ecc-w ecc-block-at ecc-assemble ecc-range)
+
+  ;; Opcode number of an instruction mnemonic.
+  (def- op-code ((op sym)) -> int
+    (cond ((eq op 'mul) 0) ((eq op 'sqr) 1) ((eq op 'add) 2) ((eq op 'sub) 3) ((eq op 'cswap) 4) ((eq op 'cmov) 5)
+          ((eq op 'pack) 6) ((eq op 'unpack) 7) ((eq op 'ldc) 8) ((eq op 'lookup) 9) ((eq op 'copy) 10)
+          ((eq op 'cneg) 11) ((eq op 'pdbl) 12) ((eq op 'pmadd) 13) ((eq op 'invn) 14) ((eq op 'straus) 15)
+          (t (error (cat "ecc-vm: unknown op " (str op))))))
+
+  ;; Encode one 64-bit instruction word for field f (0 = 2^255 - 19, 1 = P-256).
+  ;; For ldc / lookup, pass the 0-based block slot index in a; `ecc-assemble` adds the padded base.
+  (def ecc-w ((f int) (op sym) (d int) (a int) (b int) (c int) (e int)) -> int
+    (+ (op-code op) (* 32 f) (* 64 d) (* 524288 a) (* 34359738368 b) (* 281474976710656 c) (* 72057594037927936 e)))
+
+  ;; 0-based slot index of data block name in blocks.
+  (def- block-at-loop ((name sym) (blocks (list (pair sym (list int)))) (off int)) -> int
+    (cond ((null blocks) (error (cat "ecc-vm: unknown block " (str name))))
+          ((eq (car (car blocks)) name) off)
+          (t (block-at-loop name (cdr blocks) (+ off (length (cdr (car blocks))))))))
+
+  ;; Return the 0-based slot index of data block name in blocks.
+  (def ecc-block-at ((name sym) (blocks (list (pair sym (list int))))) -> int
+    (block-at-loop name blocks 0))
+
+  ;; Total instruction count of the program list.
+  (def- prog-len ((progs (list (pair sym (list int)))) (acc int)) -> int
+    (if (null progs) acc (prog-len (cdr progs) (+ acc (length (cdr (car progs)))))))
+
+  ;; (lo . hi) instruction range of program name, counted from lo.
+  (def- range-of ((progs (list (pair sym (list int)))) (name sym) (lo int)) -> (pair int int)
+    (cond ((null progs) (error (cat "ecc-vm: unknown program " (str name))))
+          ((eq (car (car progs)) name) (cons lo (+ lo (length (cdr (car progs))))))
+          (t (range-of (cdr progs) name (+ lo (length (cdr (car progs))))))))
+
+  ;; Eight little-endian bytes of a non-negative integer below 2^64.
+  (def- u64-le ((w int)) -> str
+    (cat (bytes-u32 (mod w 4294967296)) (bytes-u32 (mod (/ w 4294967296) 4294967296))))
+
+  ;; 32 little-endian bytes of a non-negative integer below 2^256.
+  (def- u256-le ((v int)) -> str
+    (cat (u64-le (mod v 18446744073709551616)) (u64-le (mod (/ v 18446744073709551616) 18446744073709551616))
+         (u64-le (mod (/ v 340282366920938463463374607431768211456) 18446744073709551616))
+         (u64-le (/ v 6277101735386680763835789423207666416102355444464034512896))))
+
+  ;; Relocate ldc (op 8), lookup (op 9) and straus (op 15) words by adding base to field a (bits 19..34).
+  (def- reloc-word ((w int) (base int)) -> int
+    (let ((op (mod w 32))) (if (or (= op 8) (= op 9) (= op 15)) (+ w (* 524288 base)) w)))
+
+  ;; Encoded words of the instruction lists of progs, in reverse onto acc.
+  (def- emit-progs ((progs (list (pair sym (list int)))) (base int) (acc (list str))) -> (list str)
+    (if (null progs) acc (emit-progs (cdr progs) base (emit-words (cdr (car progs)) base acc))))
+
+  ;; Encoded words of ws, in reverse onto acc.
+  (def- emit-words ((ws (list int)) (base int) (acc (list str))) -> (list str)
+    (if (null ws) acc (emit-words (cdr ws) base (cons (u64-le (reloc-word (car ws) base)) acc))))
+
+  ;; Slot bytes of every data block, in reverse onto acc.
+  (def- emit-blocks ((blocks (list (pair sym (list int)))) (acc (list str))) -> (list str)
+    (if (null blocks) acc (emit-blocks (cdr blocks) (emit-slots (cdr (car blocks)) acc))))
+
+  ;; Slot bytes of xs, in reverse onto acc.
+  (def- emit-slots ((xs (list int)) (acc (list str))) -> (list str)
+    (if (null xs) acc (emit-slots (cdr xs) (cons (u256-le (car xs)) acc))))
+
+  ;; Zero words from instruction n up to the 32-byte boundary at 4 base words.
+  (def- emit-pad ((n int) (base int) (acc (list str))) -> (list str)
+    (if (>= n (* 4 base)) acc (emit-pad (+ n 1) base (cons (u64-le 0) acc))))
+
+  ;; Assemble the static program string: every instruction word (relocating ldc / lookup block indices),
+  ;; zero padding to a 32-byte boundary, then the data blocks.
+  (def ecc-assemble ((progs (list (pair sym (list int)))) (blocks (list (pair sym (list int))))) -> str
+    (let* ((n (prog-len progs 0))
+           (base (/ (+ n 3) 4)))
+      (bytes-concat (reverse (emit-blocks blocks (emit-pad n base (emit-progs progs base nil)))))))
+
+  ;; Return lo (k = 0) or hi (k = 1) of the instruction range of program name in progs.
+  (def ecc-range ((progs (list (pair sym (list int)))) (name sym) (k int)) -> int
+    (let ((r (range-of progs name 0))) (if (= k 0) (car r) (cdr r)))))

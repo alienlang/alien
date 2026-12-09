@@ -312,7 +312,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (xa-be-x64-entry-param-split (cdr params) gidx (fx+ fidx 1) eidx loc-map vmap live-m target
               (if (null loc) reg-pairs (cons (cons loc (nth fidx tfp)) reg-pairs))
               extras))
@@ -392,18 +392,20 @@
 
 ;; Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 (def xa-be-x64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
-  (let* ((params (xa-air-fn-params air-fn))
-         (live-m (xa-be-x64-fr-live-m fr))
-         (sp (xa-be-x64-entry-param-split params 0 0 0 loc-map vmap live-m target nil nil))
-         (clo-pairs (xa-be-x64-clo-self-pairs clo-self-vids loc-map live-m nil))
-         (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
-         (extras (nth 1 sp))
-         (has-extra-p (nth 2 sp))
-         (movs (if (null reg-pairs) nil (xa-be-x64-resolve-parcopy-fr reg-pairs fr))))
-    (if (and (pairp movs) (eq (car movs) 'err))
-      (error (cat "Entry parcopy error: " (nth 1 movs)))
-      (let ((st1 (xa-be-x64-emit-parcopy-movs movs fr st)))
-        (xa-be-x64-load-extra-params has-extra-p extras fr st1)))))
+  (if (xa-air-int-fn-v2-p air-fn)
+    (xa-be-x64-emit-entry-params-v2 air-fn ra-res loc-map vmap fr target clo-self-vids st)
+    (let* ((params (xa-air-fn-params air-fn))
+           (live-m (xa-be-x64-fr-live-m fr))
+           (sp (xa-be-x64-entry-param-split params 0 0 0 loc-map vmap live-m target nil nil))
+           (clo-pairs (xa-be-x64-clo-self-pairs clo-self-vids loc-map live-m nil))
+           (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
+           (extras (nth 1 sp))
+           (has-extra-p (nth 2 sp))
+           (movs (if (null reg-pairs) nil (xa-be-x64-resolve-parcopy-fr reg-pairs fr))))
+      (if (and (pairp movs) (eq (car movs) 'err))
+        (error (cat "Entry parcopy error: " (nth 1 movs)))
+        (let ((st1 (xa-be-x64-emit-parcopy-movs movs fr st)))
+          (xa-be-x64-load-extra-params has-extra-p extras fr st1))))))
 
 ;; Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 (def xa-be-x64-mul-lea-sc (imm)
@@ -815,47 +817,34 @@
 
 ;; Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 ;; and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-(def xa-be-x64-emit-divrem (opstr d0-ty dst-xloc op-a op-b loc-map vmap fr data-map st)
+;; Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+;; 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+;; (skipped when numerator is a known non-INT64_MIN immediate).
+(def xa-be-x64-emit-divrem (opstr d0-ty dst-xloc op-a op-b attrs loc-map vmap fr data-map st)
   (let* ((signed-p (or (equal opstr "l.sdiv") (equal opstr "l.srem")))
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
+         (nz-p (xa-be-x64-attr-flag-p attrs "nz"))
          (wty (str d0-ty))
-         (lz-r (xa-be-x64-new-lbl ".Ldivz_" st))
-         (ldivz (car lz-r))
-         ;; Load divisor into r11 FIRST so op-b in rax is never clobbered by loading op-a into rax!
-         (st1 (->> (cdr lz-r)
+         (u32-p (and (not signed-p) (not rem-p) (equal wty "i64") (xa-be-x64-attr-flag-p attrs "u32")))
+         (st0 (->> st
                 (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map)
                 (xa-be-x64-load-op-gpr op-a 0 loc-map vmap fr nil data-map)
                 (xa-be-x64-wrap-reg-width 11 wty signed-p)
-                (xa-be-x64-wrap-reg-width 0 wty signed-p)
-                (xa-be-x64-emit (list 28 11 11))
-                (xa-be-x64-emit (list 5 "e" ldivz))
-                (xa-be-x64-emit-cold (list 0 ldivz))
-                (xa-be-x64-emit-trap-call-cold "rt_div_zero" fr))))
+                (xa-be-x64-wrap-reg-width 0 wty signed-p)))
+         (st1 (if nz-p
+                st0
+                (let* ((lz-r (xa-be-x64-new-lbl ".Ldivz_" st0)) (ldivz (car lz-r)))
+                  (->> (cdr lz-r)
+                    (xa-be-x64-emit (list 28 11 11))
+                    (xa-be-x64-emit (list 5 "e" ldivz))
+                    (xa-be-x64-emit-cold (list 0 ldivz))
+                    (xa-be-x64-emit-trap-call-cold "rt_div_zero" fr))))))
     (if signed-p
-      (let* ((l1 (xa-be-x64-new-lbl ".Ldivok_" st1))
-             (lok (car l1))
-             (l2 (xa-be-x64-new-lbl ".Ldivdn_" (cdr l1)))
-             (ldn (car l2))
-             (res-r (if rem-p 2 0))
-             (st2 (->> (cdr l2)
-                    ;; Check INT64_MIN / -1
-                    (xa-be-x64-emit (list 10 11 -1))
-                    (xa-be-x64-emit (list 5 "ne" lok))
-                    (xa-be-x64-emit (list 4 2 -9223372036854775808))
-                    (xa-be-x64-emit (list 22 0 2))
-                    (xa-be-x64-emit (list 5 "ne" lok))
-                    (xa-be-x64-emit (list 4 res-r (if rem-p 0 -9223372036854775808)))
-                    (xa-be-x64-emit (list 7 ldn))
-                    (xa-be-x64-emit (list 0 lok))
-                    (xa-be-x64-emit (list 52))
-                    (xa-be-x64-emit (list 66 11))
-                    (xa-be-x64-emit (list 0 ldn))
-                    (xa-be-x64-wrap-reg-width res-r wty signed-p))))
-        (xa-be-x64-store-gpr dst-xloc res-r st2))
+      (xa-be-x64-emit-divrem-signed rem-p wty dst-xloc op-a st1)
       (let* ((res-r (if rem-p 2 0))
              (st2 (->> st1
-                    (xa-be-x64-emit (list 27 2 2))
-                    (xa-be-x64-emit (list 65 11))
+                    (xa-be-x64-emit (list 163 2 2))
+                    (xa-be-x64-emit (list (if u32-p 238 65) 11))
                     (xa-be-x64-wrap-reg-width res-r wty t))))
         (xa-be-x64-store-gpr dst-xloc res-r st2)))))
 
@@ -1710,10 +1699,12 @@
 ;; Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
 ;; (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 (def xa-be-x64-lower-inst-op-c (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
-  (let ((saves (xa-be-x64-csp-saves ctx ipos)))
+  (let* ((saves (xa-be-x64-csp-saves ctx ipos))
+         (st0 (xa-be-x64-emit-csp-saves-in nil saves fr st)))
     (xa-be-x64-emit-csp-restores-in nil saves fr
-      (xa-be-x64-lower-call-op ins ctx (xa-be-x64-emit-csp-saves-in nil saves fr st) opstr args dsts data-map loc-map
-        vmap fr valtbl))))
+      (if (and (or (equal opstr "call") (equal opstr "call.u")) (not (null (xa-air-int-abi-attr ins))))
+        (xa-be-x64-lower-abi-call ins ctx st0 args dsts data-map loc-map vmap fr valtbl)
+        (xa-be-x64-lower-call-op ins ctx st0 opstr args dsts data-map loc-map vmap fr valtbl)))))
 
 ;; Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 (def xa-be-x64-emit-alloc-hdr (r-dst hdr st)
@@ -2055,7 +2046,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (let ((dst-reg (nth fidx tfp)))
               (if (eq tag 'var)
                 (let* ((loc0 (get loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op))))

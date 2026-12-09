@@ -735,6 +735,26 @@
               (let ((r64 i64 (mmio-load-u64 regs 8)))
                 (fence-acq)
                 (return (if (and (= r32 val) (= r64 -2401053089206453570)) 42 19))))))
+        (if (= mode 8)
+          (return (if (= (mmio-load-u8 regs off) val) 42 21)))
+        (if (= mode 9)
+          (return (if (= (mmio-load-u16 regs off) val) 42 22)))
+        (if (= mode 10)
+          (let ((has_nxt i64 (if (and (>= (len regs) 2) (>= off 0) (<= off (- (len regs) 2))) 1 0))
+                (nxt_before i64 0))
+            (if (= has_nxt 1) (set! nxt_before (at regs (+ off 1))))
+            (mmio-put-u8! regs off val)
+            (if (!= (mmio-load-u8 regs off) val) (return 23))
+            (if (and (= has_nxt 1) (!= (at regs (+ off 1)) nxt_before)) (return 24))
+            (return 42)))
+        (if (= mode 11)
+          (let ((has_nxt i64 (if (and (>= (len regs) 4) (>= off 0) (<= off (- (len regs) 4))) 1 0))
+                (nxt_before i64 0))
+            (if (= has_nxt 1) (set! nxt_before (load-u16 regs (+ off 2))))
+            (mmio-put-u16! regs off val)
+            (if (!= (mmio-load-u16 regs off) val) (return 25))
+            (if (and (= has_nxt 1) (!= (load-u16 regs (+ off 2)) nxt_before)) (return 26))
+            (return 42)))
         (return 20)))))
 
 ;; Emits the parameterized S2 trap-boundary probe ELF for `target` and `variant` ("o0", "opt", or "fast").
@@ -1138,4 +1158,421 @@
     (xa-s2m-check-a64-volatile a64-full "full")
     (xa-s2m-check-a64-volatile a64-fast "fast"))
   (xa-s2m-check-layer0-codegen)
+  (xa-s2m-check-d4a-static)
   "ok")
+
+;; Checks that lowering `forms` on `target` fails closed with an error containing `want`.
+(def- xa-s2m-assert-lower-reject (tag forms target want) !try
+  (let* ((rs (xa-air-rt-s-expand-mod forms))
+         (r (xa-try (lambda () (xa-air-rt-lower-mod "d4a_neg" rs target)))))
+    (xa-s2m-assert (not (eq (at r 0) 'ok)) (cat tag ": expected lowering rejection"))
+    (xa-s2m-assert (>= (string-find (str (at r 1)) want 0) 0)
+      (cat tag ": expected '" want "', got: " (str (at r 1))))))
+
+;; True when x86-64 MIR instruction list `ir` contains opcode `op`.
+(def- xa-s2m-x64-has-op-p (ir op)
+  (cond ((null ir) nil)
+        ((and (pairp (car ir)) (fx= (car (car ir)) op)) t)
+        (t (xa-s2m-x64-has-op-p (cdr ir) op))))
+
+;; Negative tests for D4a: MMIO u8/u16, AArch64 sysreg allowlist & direction, non-priv l.isa, wrong-arch & wasm32.
+(def- xa-s2m-check-d4a-neg () !try
+  (xa-os-s-assert-reject "mmio-put-u8-ro"
+    '((def f ((r (slice u8))) -> i64 (mmio-put-u8! r 0 1) (return 0))) "requires a (slice u8 mut)")
+  (xa-os-s-assert-reject "mmio-put-u16-ro"
+    '((def f ((r (slice u8))) -> i64 (mmio-put-u16! r 0 1) (return 0))) "requires a (slice u8 mut)")
+  (xa-os-s-assert-reject "a64-mrs-disallowed-sctlr"
+    '((def f () -> i64 (return (a64-mrs SCTLR_EL1)))) "disallowed or unknown AArch64 sysreg")
+  (xa-os-s-assert-reject "a64-mrs-disallowed-ttbr0"
+    '((def f () -> i64 (return (a64-mrs TTBR0_EL1)))) "disallowed or unknown AArch64 sysreg")
+  (xa-os-s-assert-reject "a64-mrs-disallowed-foo"
+    '((def f () -> i64 (return (a64-mrs FOO_EL1)))) "disallowed or unknown AArch64 sysreg")
+  (xa-os-s-assert-reject "a64-mrs-write-only"
+    '((def f () -> i64 (return (a64-mrs ICC_EOIR1_EL1)))) "cannot read write-only AArch64 sysreg")
+  (xa-os-s-assert-reject "a64-msr-read-only-cntvct"
+    '((def f ((v i64)) -> i64 (a64-msr! CNTVCT_EL0 v) (return 0))) "cannot write read-only AArch64 sysreg")
+  (xa-os-s-assert-reject "a64-msr-read-only-mpidr"
+    '((def f ((v i64)) -> i64 (a64-msr! MPIDR_EL1 v) (return 0))) "cannot write read-only AArch64 sysreg")
+  (xa-os-s-assert-reject "let-mv-wrong-arity"
+    '((def f () -> i64 (let-mv ((a i64)) (x64-rdrand) (return a)))) "wrong let-mv binding count")
+  (xa-s2m-assert-lower-reject "x64-in8-on-a64"
+    '((def f ((p i64)) -> i64 (return (x64-in8 p)))) "aarch64" "not supported on this target")
+  (xa-s2m-assert-lower-reject "a64-wfi-on-x64"
+    '((def f () -> i64 (a64-wfi) (return 0))) "x86-64" "not supported on this target")
+  (xa-s2m-assert-lower-reject "x64-rdtsc-on-wasm32"
+    '((def f () -> i64 (return (x64-rdtsc)))) "wasm32" "not supported on this target")
+  (xa-s2m-assert-lower-reject "mmio-u8-on-wasm32"
+    '((def f ((r (slice u8))) -> i64 (return (mmio-load-u8 r 0)))) "wasm32" "not supported on wasm32")
+  (let* ((pu (xa-air-parse-str
+               "(air-module unpriv-isa
+                 (func f () -> (i64) (attrs (effects read write sync) noguard no-tc)
+                   (block entry () (= (ts i64) (l.isa) (attr isa \"x64-rdtsc\")) (ret ts))))"))
+         (mu (if (car pu) (cdr pu) (error (str (cdr pu)))))
+         (pp (xa-air-parse-str
+               "(air-module priv-isa (attrs privileged)
+                 (func f () -> (i64) (attrs (effects read write sync) noguard no-tc)
+                   (block entry () (= (ts i64) (l.isa) (attr isa \"x64-rdtsc\")) (ret ts))))"))
+         (mp (if (car pp) (cdr pp) (error (str (cdr pp))))))
+    (xa-s2m-assert (not (car (xa-air-verify-mod-opts mu t))) "non-privileged module using l.isa must fail verify")
+    (xa-s2m-assert (not (car (xa-air-verify-mod-opts mp nil))) "privileged module without allow-priv must fail verify")
+    (xa-s2m-assert (car (xa-air-verify-mod-opts mp t)) "privileged module using l.isa must pass verify")
+    (xa-s2m-assert (not (null (xa-be-wasm-fn-unsup (car (xa-air-mod-funcs mp)) (map))))
+      "Wasm must reject l.isa")))
+
+;; Verifies x86-64 privileged & ISA intrinsics compile cleanly and emit exact MIR opcodes 227..237, 68, 103.
+(def- xa-s2m-check-d4a-x64-codegen ()
+  (let* ((src '((def d4a_x64_all ((p i64) (v i64) (m i64)) -> i64
+                  (let* ((a i64 (x64-in8 p))
+                         (b i64 (x64-in16 p))
+                         (c i64 (x64-in32 p))
+                         (d i64 (x64-rdmsr m))
+                         (e i64 (x64-rdtsc)))
+                    (x64-out8! p v)
+                    (x64-out16! p v)
+                    (x64-out32! p v)
+                    (x64-wrmsr! m v)
+                    (let-mv ((r0 i64) (ok0 i64)) (x64-rdrand)
+                      (let-mv ((r1 i64) (ok1 i64)) (x64-rdseed)
+                        (let-mv ((ea i64) (eb i64) (ec i64) (ed i64)) (x64-cpuid 0 0)
+                          (x64-hlt)
+                          (return (+ (+ (+ a b) (+ c d)) (+ (+ e r0) (+ (+ ok0 r1) (+ (+ ok1 ea) (+ eb (+ ec ed))))))))))))))
+         (rs (xa-air-rt-s-expand-mod src))
+         (labels (xa-os-s-build-labels rs (map)))
+         (m (cdr (xa-s2m-lower-opt rs "x86-64")))
+         (ir (car (xa-s2m-compile-irs m labels "x86-64" nil))))
+    (xa-s2m-assert (car (xa-air-verify-mod-opts m t)) "x64 D4a AIR verify")
+    (xa-s2m-assert (and (xa-s2m-x64-has-op-p ir 227) (xa-s2m-x64-has-op-p ir 228) (xa-s2m-x64-has-op-p ir 229)
+                        (xa-s2m-x64-has-op-p ir 230) (xa-s2m-x64-has-op-p ir 231) (xa-s2m-x64-has-op-p ir 232)
+                        (xa-s2m-x64-has-op-p ir 233) (xa-s2m-x64-has-op-p ir 234) (xa-s2m-x64-has-op-p ir 235)
+                        (xa-s2m-x64-has-op-p ir 236) (xa-s2m-x64-has-op-p ir 237)
+                        (xa-s2m-x64-has-op-p ir 68) (xa-s2m-x64-has-op-p ir 103))
+      "x64 D4a MIR must emit all ISA opcodes 227..237, 68, 103")))
+
+;; Verifies AArch64 privileged & ISA intrinsics compile cleanly and emit exact ARMv8-A 32-bit instruction words.
+(def- xa-s2m-check-d4a-a64-codegen ()
+  (let* ((src '((def d4a_a64_all ((a i64) (b i64) (c i64) (d i64)) -> i64
+                  (let* ((t0 i64 (a64-mrs CNTVCT_EL0))
+                         (f0 i64 (a64-mrs CNTFRQ_EL0))
+                         (mp i64 (a64-mrs MPIDR_EL1))
+                         (is i64 (a64-mrs ID_AA64ISAR0_EL1))
+                         (iar i64 (a64-mrs ICC_IAR1_EL1)))
+                    (a64-msr! CNTV_CTL_EL0 a)
+                    (a64-msr! ICC_EOIR1_EL1 iar)
+                    (a64-dc-cvac a)
+                    (a64-dc-civac a)
+                    (a64-dc-ivac a)
+                    (a64-ic-ivau a)
+                    (a64-dsb-sy)
+                    (a64-dsb-ish)
+                    (a64-dsb-ishst)
+                    (a64-isb)
+                    (a64-wfi)
+                    (let-mv ((r0 i64) (ok0 i64)) (a64-rndr)
+                      (let-mv ((r1 i64) (ok1 i64)) (a64-rndrrs)
+                        (let-mv ((h0 i64) (h1 i64) (h2 i64) (h3 i64)) (a64-hvc0 a b c d)
+                          (let-mv ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (a64-smc0 h0 h1 h2 h3)
+                            (return (+ (+ t0 f0) (+ (+ mp is) (+ (+ r0 ok0) (+ (+ r1 ok1) (+ (+ s0 s1) (+ s2 s3)))))))))))))))
+         (rs (xa-air-rt-s-expand-mod src))
+         (labels (xa-os-s-build-labels rs (map)))
+         (m (cdr (xa-s2m-lower-opt rs "aarch64")))
+         (ir (car (xa-s2m-compile-irs m labels "aarch64" nil)))
+         (ws (xa-s2m-a64-fn-words ir)))
+    (xa-s2m-assert (car (xa-air-verify-mod-opts m t)) "a64 D4a AIR verify")
+    ;; Verify exact ARMv8-A 32-bit instruction words (all sysregs/cache ops use scratch x16 = 16).
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577471056 0) 1) "mrs x16, CNTVCT_EL0")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577470992 0) 1) "mrs x16, CNTFRQ_EL0")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577217200 0) 1) "mrs x16, MPIDR_EL1")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577218576 0) 1) "mrs x16, ID_AA64ISAR0_EL1")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577269264 0) 1) "mrs x16, ICC_IAR1_EL1")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3575374640 0) 1) "msr CNTV_CTL_EL0, x16")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3575172144 0) 1) "msr ICC_EOIR1_EL1, x16")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577422864 0) 1) "mrs x16, RNDR")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3577422896 0) 1) "mrs x16, RNDRRS")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3574299184 0) 1) "dc cvac, x16")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3574300208 0) 1) "dc civac, x16")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3574101552 0) 1) "dc ivac, x16")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3574297904 0) 1) "ic ivau, x16")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3573759903 0) 1) "dsb sy")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3573758879 0) 1) "dsb ish")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3573758623 0) 1) "dsb ishst")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3573759967 0) 1) "isb")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3573751935 0) 1) "wfi")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3556769794 0) 1) "hvc #0")
+    (xa-s2m-assert (= (xa-s2m-word-count ws 3556769795 0) 1) "smc #0")))
+
+;; D4a x86-64 MIR-verifier source covering all opcodes 227..237, 68, and 103.
+(def xa-s2m-d4a-x64-mir-src ()
+  '((def d4a_mir_io ((p i64) (v i64)) -> i64
+      (x64-out8! v p) (x64-out16! p v) (x64-out32! p v)
+      (return (+ (x64-in8 v) (+ (x64-in16 p) (x64-in32 p)))))
+    (def d4a_mir_msr ((m i64) (v i64)) -> i64
+      (x64-wrmsr! v m)
+      (return (+ (x64-rdmsr v) (x64-rdtsc))))
+    (def d4a_mir_cp ((l i64) (s i64)) -> i64
+      (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid s l)
+        (let-mv ((v i64) (k i64)) (x64-rdrand)
+          (let-mv ((v2 i64) (k2 i64)) (x64-rdseed)
+            (x64-hlt)
+            (return (+ (+ (+ a b) (+ c d)) (+ (+ v k) (+ v2 k2))))))))))
+
+;; D4a AArch64 MIR-verifier source covering hvc/smc, sysreg mrs/msr, cache ops, barriers, wfi, and rndrrs.
+(def xa-s2m-d4a-a64-mir-src ()
+  '((def d4a_mir_hv2 ((a i64) (b i64) (c i64) (d i64)) -> i64
+      (let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-hvc0 1 2 3 4)
+        (return (+ (+ (+ a b) (+ c d)) (+ (+ r0 r1) (+ r2 r3))))))
+    (def d4a_mir_sm2 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64
+      (let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-smc0 a b c d)
+        (return (+ (+ (+ a b) (+ c d)) (+ (+ e f) (+ (+ r0 r1) (+ r2 r3)))))))
+    (def d4a_mir_ms2 ((a i64)) -> i64
+      (a64-msr! CNTV_CTL_EL0 a) (a64-msr! ICC_PMR_EL1 a)
+      (a64-dc-cvac a) (a64-dc-civac a) (a64-dc-ivac a) (a64-ic-ivau a)
+      (a64-dsb-sy) (a64-dsb-ish) (a64-dsb-ishst) (a64-isb) (a64-wfi)
+      (let-mv ((v i64) (k i64)) (a64-rndrrs)
+        (return (+ (a64-mrs CNTVCT_EL0) (+ v k)))))))
+
+;; True when x86-64 MIR instruction list `ir` contains exact 3-element `(op r r)` (same reg for dst and src).
+(def- xa-s2m-x64-has-self-op-p (ir op)
+  (cond ((null ir) nil)
+        ((and (pairp (car ir)) (fx= (car (car ir)) op) (pairp (cdr (car ir))) (pairp (cddr (car ir)))
+              (fixnump (nth 1 (car ir))) (fixnump (nth 2 (car ir))) (fx= (nth 1 (car ir)) (nth 2 (car ir))))
+         t)
+        (t (xa-s2m-x64-has-self-op-p (cdr ir) op))))
+
+;; Scans x86-64 MIR after `(235 0)` (`rdrand`) and returns the register tested by the next `test r, r` (28) or `cmp r, 0` (29), or -1.
+(def- xa-s2m-x64-post-rdrand-test-reg (ir seen)
+  (cond
+    ((null ir) -1)
+    ((and (not seen) (pairp (car ir)) (fx= (car (car ir)) 235))
+     (xa-s2m-x64-post-rdrand-test-reg (cdr ir) t))
+    ((and seen (pairp (car ir)) (or (fx= (car (car ir)) 28) (fx= (car (car ir)) 29)))
+     (nth 1 (car ir)))
+    (t (xa-s2m-x64-post-rdrand-test-reg (cdr ir) seen))))
+
+;; Scans AArch64 MIR after `(hvc 0)`/`(smc 0)`: verifies `x4..x17` (262128) are never read before being written,
+;; and that live-across parameters are read from callee-saved `x19..x25` or frame reloads (`ldur-x _ 29 _`).
+(def- xa-s2m-a64-check-smccc-liveness (ir seen clob saved-read tag)
+  (if (null ir)
+    (progn
+      (xa-s2m-assert seen (cat tag ": missing hvc/smc instruction"))
+      (xa-s2m-assert saved-read (cat tag ": live-across values must be preserved in x19..x25 or frame slots")))
+    (let* ((ins (car ir))
+           (op (if (pairp ins) (car ins) nil)))
+      (if (not seen)
+        (if (or (eq op 'hvc) (eq op 'smc))
+          (xa-s2m-a64-check-smccc-liveness (cdr ir) t 262128 nil tag)
+          (xa-s2m-a64-check-smccc-liveness (cdr ir) nil 0 nil tag))
+        (let* ((rm (case op
+                     ((add-r sub-r adds-r subs-r cmp-r)
+                      (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
+                     ((mov-rr add-i sub-i) (fxshl 1 (nth 2 ins)))
+                     ((stur-x str-x) (fxshl 1 (nth 1 ins)))
+                     (else 0)))
+               (wm (case op
+                     ((add-r sub-r mov-rr add-i sub-i ldur-x ldr-x movz) (fxshl 1 (nth 1 ins)))
+                     (else 0)))
+               (is-cs-read (or (not (fx= (fxand rm 66584576) 0))
+                               (and (eq op 'ldur-x) (fx= (nth 2 ins) 29)))))
+          (xa-s2m-assert (fx= (fxand rm clob) 0)
+            (cat tag ": reads clobbered x4..x17 across hvc/smc in " (str ins)))
+          (xa-s2m-a64-check-smccc-liveness (cdr ir) t (fxand clob (fxxor wm 262128))
+            (or saved-read is-cs-read) tag))))))
+
+;; Verifies liveness and flag preservation across D4a intrinsics on both x86-64 and AArch64.
+(def- xa-s2m-check-d4a-liveness () !try
+  ;; 1. x86-64: (- (x64-rdtsc) (x64-rdtsc)) must not collapse to `sub r, r`, and `in8` loop must not keep `s` in rax.
+  (let* ((src '((def d4a_tsub () -> i64 (return (- (x64-rdtsc) (x64-rdtsc))))
+                (def d4a_lp ((p i64) (n i64)) -> i64
+                  (let ((s i64 0) (i i64 0))
+                    (while (< i n) (set! s (+ s (x64-in8 p))) (set! i (+ i 1)))
+                    (return s)))))
+         (rs (xa-air-rt-s-expand-mod src))
+         (labels (xa-os-s-build-labels rs (map)))
+         (m (cdr (xa-s2m-lower-opt rs "x86-64")))
+         (irs (xa-s2m-compile-irs m labels "x86-64" nil)))
+    (xa-s2m-assert (not (xa-s2m-x64-has-self-op-p (nth 0 irs) 24))
+      "x64 (- (x64-rdtsc) (x64-rdtsc)) must not emit sub r, r")
+    (xa-s2m-assert (not (xa-s2m-x64-has-self-op-p (nth 1 irs) 23))
+      "x64 in8 loop accumulator must not clobber rax (add rax, rax)"))
+  ;; 2. x86-64: b1 compare result live across x64-rdrand must not reside in rax/rcx/rdx.
+  (let* ((p (xa-air-parse-str
+              "(air-module fl_x64 (attrs privileged)
+                (func f ((a i64) (b i64)) -> (i64) (attrs (effects read write sync) noguard no-tc)
+                  (block entry ((a i64) (b i64))
+                    (= (c b1) (l.lt a b))
+                    (= ((rv i64) (ok i64)) (l.isa) (attr isa \"x64-rdrand\"))
+                    (br c t_blk f_blk))
+                  (block t_blk () (ret rv))
+                  (block f_blk () (ret ok))))"))
+         (m (if (car p) (cdr p) (error (str (cdr p)))))
+         (ir (car (xa-s2m-compile-irs m (map) "x86-64" nil)))
+         (tr (xa-s2m-x64-post-rdrand-test-reg ir nil)))
+    (xa-s2m-assert (and (fx>= tr 0) (not (fx= tr 0)) (not (fx= tr 1)) (not (fx= tr 2)))
+      (cat "x64 flag/b1 across rdrand must not test clobbered reg " (str tr))))
+  ;; 3. AArch64: hv2 and sm2 must not keep live values in x0..x17 across hvc #0 / smc #0.
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-s2m-d4a-a64-mir-src)))
+         (labels (xa-os-s-build-labels rs (map)))
+         (m (cdr (xa-s2m-lower-opt rs "aarch64")))
+         (irs (xa-s2m-compile-irs m labels "aarch64" nil)))
+    (xa-s2m-a64-check-smccc-liveness (nth 0 irs) nil 0 nil "a64-hv2")
+    (xa-s2m-a64-check-smccc-liveness (nth 1 irs) nil 0 nil "a64-sm2"))
+  ;; 4. AArch64: b1 compare result live across a64-rndr must survive NZCV clobber.
+  (let* ((p (xa-air-parse-str
+              "(air-module fl_a64 (attrs privileged)
+                (func f ((a i64) (b i64)) -> (i64) (attrs (effects read write sync) noguard no-tc)
+                  (block entry ((a i64) (b i64))
+                    (= (c b1) (l.lt a b))
+                    (= ((rv i64) (ok i64)) (l.isa) (attr isa \"a64-rndr\"))
+                    (br c t_blk f_blk))
+                  (block t_blk () (ret rv))
+                  (block f_blk () (ret ok))))"))
+         (m (if (car p) (cdr p) (error (str (cdr p)))))
+         (ir (car (xa-s2m-compile-irs m (map) "aarch64" nil))))
+    (xa-s2m-assert (car (xa-air-verify-mod-opts m t)) "a64 flag-across-rndr AIR verify")
+    (xa-s2m-assert (not (xa-s2m-a64-has-bcond-after-rndr-p ir nil))
+      "a64 b1 across a64-rndr must not branch directly on clobbered NZCV"))
+  ;; 5. AArch64: deep-frame a64-rndr must preserve cset x17, ne before storing x16 to a deep frame slot.
+  (xa-s2m-check-a64-rndr-deep-frame))
+
+;; Builds linear `(= (v_i i64) (l.add prev (i k)))` chains to force deep-frame spills (>256 B) on AArch64.
+(def- xa-s2m-a64-deep-defs (i n acc)
+  (if (fx>= i n) acc
+    (let ((prev (if (fx= i 0) "a" (cat "v" (str (fx- i 1))))))
+      (xa-s2m-a64-deep-defs (fx+ i 1) n (cat acc " (= (v" (str i) " i64) (l.add " prev " (i " (str (fx+ i 1)) ")))")))))
+
+;; Builds linear sum chain keeping `v0..v_{n-1}` live across `a64-rndr`.
+(def- xa-s2m-a64-deep-sums (i n acc)
+  (if (fx>= i n) acc
+    (let ((prev (if (fx= i 1) "v0" (cat "s" (str (fx- i 1))))))
+      (xa-s2m-a64-deep-sums (fx+ i 1) n (cat acc " (= (s" (str i) " i64) (l.add " prev " v" (str i) "))")))))
+
+;; True when `ir` contains `(cset 17 "ne")` immediately after `(mrs-sysreg 16 22816)`.
+(def- xa-s2m-a64-has-rndr-cset-p (ir)
+  (cond
+    ((or (null ir) (null (cdr ir))) nil)
+    ((and (equal (car ir) '(mrs-sysreg 16 22816)) (equal (cadr ir) '(cset 17 "ne"))) t)
+    (t (xa-s2m-a64-has-rndr-cset-p (cdr ir)))))
+
+;; Verifies deep-frame `a64-rndr` stores `x17` before `x16` so deep-frame address math never clobbers the validity flag.
+(def- xa-s2m-check-a64-rndr-deep-frame () !try
+  (let* ((n 60)
+         (src (cat "(air-module rndr_deep (attrs privileged)"
+                   " (func f_deep ((a i64)) -> (i64) (attrs (effects read write sync) noguard no-tc)"
+                   " (block entry ((a i64))"
+                   (xa-s2m-a64-deep-defs 0 n "")
+                   " (= ((rv i64) (ok i64)) (l.isa) (attr isa \"a64-rndr\"))"
+                   (xa-s2m-a64-deep-sums 1 n "")
+                   " (= (r1 i64) (l.add s" (str (fx- n 1)) " rv))"
+                   " (= (r2 i64) (l.add r1 ok)) (ret r2))))"))
+         (p (xa-air-parse-str src))
+         (m (if (car p) (cdr p) (error (str (cdr p)))))
+         (ir (car (xa-s2m-compile-irs m (map) "aarch64" nil))))
+    (xa-s2m-assert (car (xa-air-verify-mod-opts m t)) "a64 deep-frame rndr AIR verify")
+    (xa-s2m-assert (xa-s2m-a64-has-rndr-cset-p ir)
+      "a64 deep-frame a64-rndr must keep (cset 17 \"ne\") intact without x17 clobber")))
+
+;; True when AArch64 MIR branches with `bcond` after `mrs-sysreg RNDR` without an intervening `cmp`/`tst`.
+(def- xa-s2m-a64-has-bcond-after-rndr-p (ir after-rndr)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'mrs-sysreg) (equal (nth 2 (car ir)) 22816))
+     (xa-s2m-a64-has-bcond-after-rndr-p (cdr ir) t))
+    ((and after-rndr (pairp (car ir)) (or (eq (car (car ir)) 'cmp-i) (eq (car (car ir)) 'cmp-r) (eq (car (car ir)) 'tst-r)))
+     nil)
+    ((and after-rndr (pairp (car ir)) (eq (car (car ir)) 'bcond)) t)
+    (t (xa-s2m-a64-has-bcond-after-rndr-p (cdr ir) after-rndr))))
+
+;; Runs all static D4a checks (negative forms, MMIO u8/u16, x64 + AArch64 ISA codegen, encodings, and liveness).
+(def xa-s2m-check-d4a-static () !try
+  (xa-s2m-check-d4a-neg)
+  (xa-s2m-check-d4a-x64-codegen)
+  (xa-s2m-check-d4a-a64-codegen)
+  (xa-s2m-check-d4a-liveness)
+  (let* ((mmio-src '((def d4a_mmio_8_16 ((r (slice u8 mut)) (v i64)) -> i64
+                       (let* ((a i64 (mmio-load-u8 r 0))
+                              (b i64 (mmio-load-u16 r 2)))
+                         (mmio-put-u8! r 0 v)
+                         (mmio-put-u16! r 2 v)
+                         (return (+ a b))))))
+         (rs (xa-air-rt-s-expand-mod mmio-src))
+         (labels (xa-os-s-build-labels rs (map)))
+         (mx (cdr (xa-s2m-lower-opt rs "x86-64")))
+         (ma (cdr (xa-s2m-lower-opt rs "aarch64")))
+         (irx (car (xa-s2m-compile-irs mx labels "x86-64" nil)))
+         (ira (car (xa-s2m-compile-irs ma labels "aarch64" nil))))
+    (xa-s2m-assert (equal (xa-s2m-x64-mem-counts irx 0 0 0 0 0 0 0 0) '(1 1 0 0 1 1 0 0)) "x64 u8/u16 MMIO exact widths")
+    (xa-s2m-assert (equal (xa-s2m-a64-mem-counts ira 0 0 0 0 0 0 0 0 0) '(1 1 0 0 1 1 0 0 0)) "a64 u8/u16 MMIO exact widths"))
+  "ok")
+
+;; Emits a standalone native ELF running user-space-safe D4a ISA intrinsics on `target` (`"x86-64"` or `"aarch64"`).
+;; On x86-64, checks 12 values live across cpuid/rdtsc/rdrand/rdseed and gates rdrand/rdseed on CPUID feature bits:
+;; exit 42 = all ran, 43 = rdseed skipped, 44 = rdrand skipped, 45 = both skipped.
+(def xa-s2m-emit-d4a-live (target out) !fs-rw
+  (let* ((src (if (equal target "x86-64")
+                '((def d4a_live () -> i64
+                    (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 0 0)
+                      (if (or (< a 1) (= b 0) (= c 0) (= d 0)) (return 12))
+                      (let* ((x1 i64 (+ a 11)) (x2 i64 (+ b 12)) (x3 i64 (+ c 13)) (x4 i64 (+ d 14))
+                             (x5 i64 (* a 3)) (x6 i64 (* b 5)) (x7 i64 (* c 7)) (x8 i64 (* d 9))
+                             (x9 i64 (- a b)) (x10 i64 (- c d)) (x11 i64 (+ a c)) (x12 i64 (+ b d))
+                             (t1 i64 (x64-rdtsc)))
+                        (let-mv ((a2 i64) (b2 i64) (c2 i64) (d2 i64)) (x64-cpuid 0 0)
+                          (let-mv ((f1a i64) (f1b i64) (f1c i64) (f1d i64)) (x64-cpuid 1 0)
+                            (let ((has-rr i64 (bit-and (shr f1c 30) 1))
+                                  (has-rs i64 0)
+                                  (skip i64 0))
+                              (if (>= a2 7)
+                                (let-mv ((f7a i64) (f7b i64) (f7c i64) (f7d i64)) (x64-cpuid 7 0)
+                                  (set! has-rs (bit-and (shr f7b 18) 1))))
+                              (if (= has-rr 1)
+                                (let ((tries i64 0) (got i64 0))
+                                  (while (and (< tries 16) (= got 0))
+                                    (let-mv ((rv i64) (ok i64)) (x64-rdrand)
+                                      (if (and (= ok 0) (!= rv 0)) (return 15))
+                                      (if (and (!= ok 0) (!= ok 1)) (return 14))
+                                      (if (= ok 1) (set! got 1)))
+                                    (set! tries (+ tries 1)))
+                                  (if (= got 0) (return 13)))
+                                (set! skip (+ skip 2)))
+                              (if (= has-rs 1)
+                                (let-mv ((sv i64) (sok i64)) (x64-rdseed)
+                                  (if (and (= sok 0) (!= sv 0)) (return 16))
+                                  (if (and (!= sok 0) (!= sok 1)) (return 17)))
+                                (set! skip (+ skip 1)))
+                              (let ((t2 i64 (x64-rdtsc)))
+                                (if (or (<= t1 0) (< t2 t1)) (return 11))
+                                (if (!= x1 (+ a2 11)) (return 1))
+                                (if (!= x2 (+ b2 12)) (return 2))
+                                (if (!= x3 (+ c2 13)) (return 3))
+                                (if (!= x4 (+ d2 14)) (return 4))
+                                (if (!= x5 (* a2 3)) (return 5))
+                                (if (!= x6 (* b2 5)) (return 6))
+                                (if (!= x7 (* c2 7)) (return 7))
+                                (if (!= x8 (* d2 9)) (return 8))
+                                (if (!= x9 (- a2 b2)) (return 9))
+                                (if (!= x10 (- c2 d2)) (return 10))
+                                (if (!= x11 (+ a2 c2)) (return 18))
+                                (if (!= x12 (+ b2 d2)) (return 19))
+                                (return (+ 42 skip))))))))))
+                '((def d4a_live () -> i64
+                    (let ((frq i64 (a64-mrs CNTFRQ_EL0))
+                          (t1 i64 (a64-mrs CNTVCT_EL0)))
+                      (a64-dsb-sy)
+                      (a64-dsb-ish)
+                      (a64-dsb-ishst)
+                      (a64-isb)
+                      (let ((t2 i64 (a64-mrs CNTVCT_EL0)))
+                        (if (or (<= frq 0) (< t2 t1)) (return 16))
+                        (return 42)))))))
+         (rs (xa-air-rt-s-expand-mod src))
+         (m (cdr (xa-s2m-lower-opt rs target)))
+         (labels (xa-os-s-build-labels rs (map)))
+         (fns (xa-s2m-compile-irs m labels target nil))
+         (packed
+           (if (equal target "x86-64")
+             (let ((entry (reverse (xa-asm nil (label "_start") (call "d4a_live")
+                                     (mov-rr 7 0) (mov-ri 0 60) (syscall)))))
+               (xa-emit-elf-packed (append entry (car fns)) nil 0))
+             (let ((entry '((lbl "_start") (bl "d4a_live") (movz 8 93 0) (svc 0))))
+               (xa-be-a64-emit-elf (append entry (car fns)) nil 0)))))
+    (xa-write-elf-raw out packed)
+    "ok"))

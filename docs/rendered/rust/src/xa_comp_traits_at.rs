@@ -564,7 +564,7 @@ pub fn xa_trat_norm_proj(p: Val, ctx: Val, self_: Val, bud: Val, path: Val) -> V
     let tlow = xa_trat_owner(alow, ctx);
     let trec = xa_trmp_trec(tlow, ctx);
     let _ar = xa_trmp_chk_arity(head(p).to_string(), xa_trmp_trec_n(trec), xa_list_len(tail(p)));
-    let key = concat("normalize|", concat(tlow, concat("|", concat(format_sexp(xa_trmp_keys(tail(p), None)), concat("|", alow)))));
+    let key = concat("normalize|", xa_tr_k3(tlow, format_sexp(xa_trmp_keys(tail(p), None)), alow));
     let _b = (if (bud <= 0) { xa_trat_budget_err(tlow, ctx) } else { true });
     let _c = if al_truthy(&(xa_str_in_list_p(key, path))) {
         panic!("{}", concat("Type error: trait resolution for ", concat(xa_tr_trait_disp(tlow, ctx), " is cyclic")))
@@ -587,17 +587,12 @@ pub fn xa_trat_lookup(alow: Val, tlow: Val, tys: Val, ctx: Val, self_: Val) -> V
         sym("fail")
     };
     let ident = (if al_truthy(&(xa_trmp_closed_tuple_p(tys))) { xa_trmp_tuple_ident(tys) } else { None });
-    let ab = if ident.is_none() {
-        None
-    } else {
-        xa_avl_get(concat("ab:", concat(tlow, concat("|", ident))), ctx)
-    };
+    let ab = (if ident.is_none() { None } else { xa_avl_get(concat("ab:", xa_tr_k2(tlow, ident)), ctx) });
     if (al_eq(sh, sym("fail"))).is_none() {
         xa_trat_bound_in(alow, nth(2, self_), sh)
     } else if (!ab.is_none()) {
         xa_trat_must_bind(alow, tlow, tys, xa_trat_bound_in(alow, tail(ab), None), ctx)
-    } else if (al_truthy(&(ident)) &&
-        al_truthy(&(xa_sb_has_p(concat("i:", concat(tlow, concat("|", ident))), ctx)))) {
+    } else if (al_truthy(&(ident)) && al_truthy(&(xa_sb_has_p(concat("i:", xa_tr_k2(tlow, ident)), ctx)))) {
         xa_trat_must_bind(alow, tlow, tys, None, ctx)
     } else {
         xa_trat_lookup_pp(alow, tys, xa_trmp_pp_of(tlow, ctx), ctx)

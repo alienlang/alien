@@ -69,6 +69,9 @@
         (store i64 (i64->ptr (+ tc 122968)) 0 0)
         (store i64 (i64->ptr (+ tc 122976)) 0 0)
         (store i64 (i64->ptr (+ tc 184)) 0 0)
+        (let ((pol i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0)))
+          (store i64 (i64->ptr (+ tc 122992)) 0 (if (< pol 0) (- 0 pol) pol)))
+        (store i64 (i64->ptr (+ tc 123000)) 0 0)
         (ret (call "rt_acr_ctx_init_frame" top (sym-addr "rt_acr_actor_entry") ns (+ ns nsz)))))))
 
 ;; Build locked mailbox admission, inline publication, and enqueue forms.
@@ -697,7 +700,8 @@
   ;; not-yet-due earliest deadline (heap[0]) an O(1) check however many actors sleep, and pops each expired
   ;; entry in O(log N) (at most 1024 per scan, so a mass expiry never holds w.lock for long). An entry holds
   ;; one descriptor reference (taken at insert, act+144 0 -> 1) dropped at pop or exact removal.
-  '(let ((tk i64 (+ (load i64 (i64->ptr w) 144) 1)))
+  '(let ((tk i64 (+ (load i64 (i64->ptr w) 144) 1))
+         (streak i64 0))
     (store i64 (i64->ptr w) 144 tk)
     (let ((th i64 (load i64 (i64->ptr w) 24))
           (now i64 0))
@@ -742,7 +746,8 @@
         (set! act (call "rt_acr_pop_ready" w)))
       ;; Also service FIFO every 16th turn: detached receivers can keep filling runnext without
       ;; direct handoffs, which would otherwise leave the handoff streak at zero indefinitely.
-      (let ((streak i64 (load i64 (i64->ptr w) 120)))
+      (progn
+        (set! streak (load i64 (i64->ptr w) 120))
         (store i64 (i64->ptr w) 120 0)
         (if (and (!= (load i64 (i64->ptr w) 8) 0)
                  (or (!= pushed_timer 0) (>= streak 64) (== (and tk 15) 0)))
@@ -779,9 +784,10 @@
     (call-void "rt_spin_unlock" w)
     (if (!= wake_peer_t 0)
       (call-void "rt_acr_wake_sleeping_peer" w))
-    ;; Periodic non-blocking integrated epoll shard poll under CPU saturation (plus peer steal-poll every 64 ticks).
+    ;; Periodic non-blocking integrated epoll shard poll under CPU saturation or after a direct I/O handoff
+    ;; burst (streak >= 8), keeping the runq fed without blocking epoll_pwait2 while preserving w+144 timer ticks.
     (impl (acr-no-reactor (progn)) (portable
-      (if (and (!= act 0) (== sim 0) (== (and tk 7) 0)
+      (if (and (!= act 0) (== sim 0) (or (== (and tk 7) 0) (>= streak 8))
                (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
         (progn
           (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
@@ -894,7 +900,10 @@
                   (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)
                   ;; A message-pool trim deferred by its idle hysteresis still runs: wake once it is due.
                   (let ((td i64 (call "rt_acr_msg_trim_due")))
-                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
+                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))
+                  ;; So does a deferred old-gen pool trim.
+                  (let ((tdo i64 (call "rt_acr_old_trim_due")))
+                    (if (and (> tdo 0) (or (== min_dl 0) (< tdo min_dl))) (set! min_dl tdo)))))
               (set! ran 0)
               (if (== smode 2)
                 (impl (acr-no-reactor (progn)) (portable
@@ -951,15 +960,17 @@
     (let ((yk i64 (load i64 (i64->ptr (+ atc 122928)) 0)))
       (if (== yk 1)
         (let ((wake_p i64 0))
-          ;; YIELD_PREEMPT: re-enqueue at FIFO tail.
+          ;; YIELD_PREEMPT: re-enqueue at FIFO tail; keep w.lock across next select when no peer wake is needed.
           (call-void "rt_spin_lock" w)
           (store i64 (i64->ptr act) 16 0)
           (call-void "rt_acr_runq_push_locked" w act)
           (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
             (set! wake_p 1))
-          (call-void "rt_spin_unlock" w)
           (if (!= wake_p 0)
-            (call-void "rt_acr_wake_sleeping_peer" w)))
+            (progn
+              (call-void "rt_spin_unlock" w)
+              (call-void "rt_acr_wake_sleeping_peer" w))
+            (set! w_locked 1)))
         (if (or (== yk 2) (== yk 6))
           (let* ((park_dl i64 (load i64 (i64->ptr (+ atc 122936)) 0))
                  (stk_c i64 (load i64 (i64->ptr act) 40))
@@ -1005,27 +1016,35 @@
               ;; the snapshot, then recv checks the kill flag before touching mail or user code.
               (if (!= detach 0) (store i64 (i64->ptr act) 32 0))
               (if (!= sdet 0) (store i64 (i64->ptr act) 40 0))
-              (call-void "rt_spin_lock" w)
-              (if (or (!= (load i64 (i64->ptr act) 168) 0)
-                      (== (load-acq i64 (i64->ptr act) 192) 2))
-                (progn
-                  (call-void "rt_acr_timer_remove_locked" w act)
-                  (store i64 (i64->ptr act) 16 0)
-                  (store i64 (i64->ptr act) 128 0)
-                  (call-void "rt_acr_runq_push_locked" w act)
-                  (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
-                    (set! wake_p 1)))
-                (progn
-                  (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
-                  (store-rel i64 (i64->ptr act) 16 4)
-                  ;; rt_acr_park_timer_locked keys an absolute deadline in the heap or queues a relative one
-                  ;; unarmed; 0 = no heap memory: requeue instead, so recv rechecks it and never oversleeps.
-                  (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
-                    (progn
-                      (store i64 (i64->ptr act) 16 0)
-                      (store i64 (i64->ptr act) 128 0)
-                      (call-void "rt_acr_runq_push_locked" w act)))))
-              (call-void "rt_spin_unlock" w)
+              ;; A timer-free park changes no worker-owned queue. The mailbox lock still serializes wake and kill
+              ;; with publication of the off-stack actor. Never skip the worker lock for an existing heap member.
+              (let ((ready i64 (if (or (!= (load i64 (i64->ptr act) 168) 0)
+                                       (== (load-acq i64 (i64->ptr act) 192) 2)) 1 0)))
+                (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (load i64 (i64->ptr act) 144) 0))
+                  (progn
+                    (store i64 (i64->ptr act) 128 0)
+                    (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                    (store-rel i64 (i64->ptr act) 16 4))
+                  (progn
+                    (call-void "rt_spin_lock" w)
+                    (if (!= ready 0)
+                      (progn
+                        (call-void "rt_acr_timer_remove_locked" w act)
+                        (store i64 (i64->ptr act) 16 0)
+                        (store i64 (i64->ptr act) 128 0)
+                        (call-void "rt_acr_runq_push_locked" w act)
+                        (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
+                          (set! wake_p 1)))
+                      (progn
+                        (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                        (store-rel i64 (i64->ptr act) 16 4)
+                        ;; On timer allocation failure, requeue so recv rechecks the clock.
+                        (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
+                          (progn
+                            (store i64 (i64->ptr act) 16 0)
+                            (store i64 (i64->ptr act) 128 0)
+                            (call-void "rt_acr_runq_push_locked" w act)))))
+                    (call-void "rt_spin_unlock" w))))
               (call-void "rt_spin_unlock" mlk)
               (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
               (if (!= sdet 0)
@@ -1038,12 +1057,13 @@
           (if (or (== yk 3) (== yk 4))
             (call-void "rt_acr_reap_actor" w act (if (== yk 3) 0 1))
             (if (== yk 5)
-              (let ((mlk i64 (+ act 64))
-                    (wake_p i64 0))
-                ;; YIELD_PARK_IO: distinct state 5 (ST_WAITING_IO) so recv/force_exit cannot prematurely wake I/O.
-                (call-void "rt_spin_lock" mlk)
+              (let ((wake_p i64 0))
+                ;; YIELD_PARK_IO: state 5 (ST_WAITING_IO). w.lock alone serializes park commit against every I/O
+                ;; wake path (wake_from_io, wake_local_io, wake_batch_on_worker), and stays held into the next
+                ;; worker_select whenever no sleeping peer needs to be signaled outside the lock.
                 (call-void "rt_spin_lock" w)
-                (call-void "rt_acr_timer_remove_locked" w act)
+                (if (!= (load i64 (i64->ptr act) 144) 0)
+                  (call-void "rt_acr_timer_remove_locked" w act))
                 (if (!= (load-acq i64 (i64->ptr act) 216) 0)
                   (progn
                     (store i64 (i64->ptr act) 16 0)
@@ -1055,10 +1075,11 @@
                     (store i64 (i64->ptr act) 16 5)
                     (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
                     (store i64 (i64->ptr act) 128 0)))
-                (call-void "rt_spin_unlock" w)
-                (call-void "rt_spin_unlock" mlk)
                 (if (!= wake_p 0)
-                  (call-void "rt_acr_wake_sleeping_peer" w)))
+                  (progn
+                    (call-void "rt_spin_unlock" w)
+                    (call-void "rt_acr_wake_sleeping_peer" w))
+                  (set! w_locked 1)))
               (sys-void exit_group 125))))))))
 
 ;; Build the adaptive post-run spin of an idle worker (W=1 too: native main is its own thread).
@@ -1108,7 +1129,9 @@
             (probing i64 0)
             ;; 1 once this worker has run an actor since it last slept: only then is a burst of follow-up work likely
             ;; enough to be worth the adaptive spin (a worker back from a nap or an idle wake just probes and naps).
-            (ran i64 0))
+            (ran i64 0)
+            ;; 1 when the preceding park/yield kept w.lock held directly into the next selection pass.
+            (w_locked i64 0))
         (impl (acr-no-reactor (progn)) (portable
           (set! oa_i (ptr->i64 (alloca 8)))
           (set! pdl_i (ptr->i64 (alloca 8)))))
@@ -1123,7 +1146,7 @@
                 (pushed_timer i64 0)
                 (wake_peer_t i64 0)
                 (sim i64 (load i64 (i64->ptr w) 184)))
-            (call-void "rt_spin_lock" w)
+            (if (== w_locked 0) (call-void "rt_spin_lock" w) (set! w_locked 0))
             ,(xa-acr-rt-sched-worker-select)
             ,(xa-acr-rt-sched-worker-poll)
             ;; Work-stealing: when local runq is empty, probe victims (rt_acr_try_steal gates on depth and progress).
@@ -1168,8 +1191,12 @@
                     (store val (i64->ptr ntc) 65480 (nil))
                     (store-rel i64 (i64->ptr act) 192 2)))
                 (if (!= started 0)
-                  (call-void "rt_acr_tc_snapshot" ntc
-                    (+ (+ (load i64 (i64->ptr act) 40) (load i64 (i64->ptr act) 48)) 2560) 1))
+                  (progn
+                    (call-void "rt_acr_tc_snapshot" ntc
+                      (+ (+ (load i64 (i64->ptr act) 40) (load i64 (i64->ptr act) 48)) 2560) 1)
+                    (let ((pol i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0)))
+                      (store i64 (i64->ptr (+ ntc 122992)) 0 (if (< pol 0) (- 0 pol) pol)))
+                    (store i64 (i64->ptr (+ ntc 123000)) 0 0)))
                 (store-rel i64 (i64->ptr act) 32 ntc)))
             (if (and (== (load i64 (i64->ptr act) 24) 0) (== (load i64 (i64->ptr act) 40) 0))
               (let-mv ((fstk i64) (_ftc i64) (_fns i64) (_frb i64)) (call "rt_acr_alloc_actor_region")
@@ -1205,30 +1232,84 @@
           (if (!= wk 0)
             (call-void "rt_acr_signal_worker" sw wk)))))
 
-    ;; Park until one act.io_done (+216) wake token can be CONSUMED (xchg, a full barrier on both arches).
-    ;; The token is one-shot, never a sticky flag: every completer publishes its own completion word with
-    ;; release (reactor waiter+56, dirty job+120, future node+16) BEFORE waking, so callers loop on that word.
-    ;; Completers wake after publishing, so a still-running actor can see its word and move on before that
-    ;; wake lands. Consuming makes such a late wake cost the next wait one spurious iteration; a sticky flag
-    ;; instead satisfied the next park while its dirty job was still queued (the caller then freed buffers
-    ;; through stale result words and reused the job frame the worker was still writing).
+    ;; Park until one act.io_done (+216) wake token can be CONSUMED (xchg, a full barrier on both arches),
+    ;; or a direct local wake sets act+128 = 1 under w.lock. When w has an initialized FIFO actor ready
+    ;; (unseeded, streak < 15), commit act to ST_WAITING_IO and switch straight to next, holding w.lock across
+    ;; rt_acr_ctx_switch (released via w+96 = w - 64 in finish_handoff) to halve wrgsbase/ctx_switch traffic.
     (routine "rt_acr_park_wait_io" ((act i64)) -> ()
       (attrs noguard)
-      (while (== (xchg i64 (i64->ptr act) 216 0) 0)
+      (while (== (if (== (load-acq i64 (i64->ptr act) 216) 0) 0 (xchg i64 (i64->ptr act) 216 0)) 0)
         (if (< (load i64 (i64->ptr act) 8) 0)
           (progn
             (call-void "rt_acr_sim_release")
             (sys-void futex (+ act 216) 128 0 0 0 0))
           (let* ((tc i64 (tc-load base))
                  (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
-                 (sched_rsp i64 (load i64 (i64->ptr w) 40))
-                 (sched_tc i64 (load i64 (i64->ptr w) 48)))
-            (store i64 (i64->ptr (+ tc 122928)) 0 5)
-            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
-            (call-void "rt_acr_finish_handoff"))))
+                 (streak i64 (load i64 (i64->ptr w) 120))
+                 (handed i64 0))
+            (if (and (== (load i64 (i64->ptr w) 184) 0)
+                     (< streak 15)
+                     (== (load i64 (i64->ptr act) 144) 0)
+                     (!= (load-acq i64 (i64->ptr w) 8) 0))
+              (progn
+                (call-void "rt_spin_lock" w)
+                (if (!= (load-acq i64 (i64->ptr act) 216) 0)
+                  (progn
+                    (call-void "rt_spin_unlock" w)
+                    (continue)))
+                (let ((next i64 (load i64 (i64->ptr w) 8)))
+                  (if (and (!= next 0) (!= next act)
+                           (!= (load i64 (i64->ptr next) 24) 0)
+                           (!= (load i64 (i64->ptr next) 32) 0))
+                    (let ((nxt i64 (load i64 (i64->ptr next) 56))
+                          (ntc i64 (load i64 (i64->ptr next) 32)))
+                      (store i64 (i64->ptr next) 56 0)
+                      (store i64 (i64->ptr w) 8 nxt)
+                      (call-void "rt_acr_runq_dec_locked" w 1)
+                      (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
+                      (store i64 (i64->ptr act) 16 5)
+                      (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                      (store i64 (i64->ptr act) 128 0)
+                      (store i64 (i64->ptr (+ ntc 122896)) 0 w)
+                      (store i64 (i64->ptr next) 16 1)
+                      (store i64 (i64->ptr (+ ntc 122912)) 0 0)
+                      (store i64 (i64->ptr (+ ntc 122928)) 0 0)
+                      (store i64 (i64->ptr (+ ntc 122880)) 0
+                        (if (== (load-acq i64 (i64->ptr next) 192) 2) 0
+                          (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0)))
+                      (store i64 (i64->ptr w) 88 next)
+                      (store i64 (i64->ptr w) 96 (- w 64))
+                      (store i64 (i64->ptr w) 120 (+ streak 1))
+                      (set! handed 1)
+                      (call-void "rt_acr_ctx_switch" (+ act 24) (load i64 (i64->ptr next) 24) ntc)
+                      (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+                        (if (!= w2 0)
+                          (let ((prev i64 (load i64 (i64->ptr w2) 96)))
+                            (if (!= prev 0)
+                              (progn (store i64 (i64->ptr w2) 96 0) (store-rel i64 (i64->ptr prev) 64 0)))))))
+                    (call-void "rt_spin_unlock" w)))))
+            (if (== handed 0)
+              (let ((sched_rsp i64 (load i64 (i64->ptr w) 40))
+                    (sched_tc i64 (load i64 (i64->ptr w) 48)))
+                (store i64 (i64->ptr (+ tc 122928)) 0 5)
+                (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+                (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+                  (if (!= w2 0)
+                    (let ((prev i64 (load i64 (i64->ptr w2) 96)))
+                      (if (!= prev 0)
+                        (progn (store i64 (i64->ptr w2) 96 0) (store-rel i64 (i64->ptr prev) 64 0))))))))
+            (if (!= (load i64 (i64->ptr act) 128) 0)
+              (progn
+                (store i64 (i64->ptr act) 128 0)
+                (break))))))
       ;; If a forced exit (act+192 == 2) arrived while parked in ST_WAITING_IO, force immediate check on next poll.
       (if (and (>= (load i64 (i64->ptr act) 8) 0) (== (load-acq i64 (i64->ptr act) 192) 2))
         (store i64 (i64->ptr (+ (tc-load base) 122880)) 0 0)))
+    ))
+
+;; Emit cross-thread I/O wake helper.
+(def- xa-acr-rt-sched-io-wake ()
+  '(
 
     ;; Race-free dirty-I/O / epoll wake helper: sets act.io_done=1 and wakes ST_WAITING_IO (5) or native main.
     (routine "rt_acr_wake_from_io" ((act i64)) -> ()
@@ -1511,6 +1592,9 @@
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
                (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 64))
                (nw i64 (if (!= sim_seed 0) 1 nw_env))
+               ;; Budget of GC-grown nurseries under the automatic policy (rt_acr_nursery_auto): 4 MiB per worker,
+               ;; at least 32 MiB (at most 256 MiB at the 64-worker maximum).
+               (nur_budget i64 (if (< nw 8) 33554432 (* nw 4194304)))
                (budget i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_budget")) 17 2000 1 100000000))
                (stk_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_stack_kb")) 19 256 64 2048))
                ;; Guard margin below the TC+504 stack limit: the 4 KiB PROT_NONE page, 256 KiB headroom for the stock
@@ -1562,16 +1646,21 @@
               (store i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0 fail_reattach)))
           (store-rel i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0 slab_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
-          (let* ((max_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 262144 0 262144))
+          ;; A negative cap selects the automatic nursery growth policy; an explicit cap selects size alone.
+          (let* ((raw_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 -1 0 262144))
+                 (max_nur i64 (if (< raw_nur 0) 262144 raw_nur))
                  (main_nur i64 (tc-load nursery-size))
-                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur)))
-            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0 (if (== slab_en 0) 0 (and cap -16384))))
+                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur))
+                 (aligned i64 (and cap -16384)))
+            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0
+              (if (== slab_en 0) 0 (if (< raw_nur 0) (- 0 aligned) aligned))))
           (store-rel i64 (i64->ptr (sym-addr "acr_tc_cache")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ msg_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ old_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_pool_cap")) 0 pool_cap)
           (store-rel i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0 steal_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
+          (store-rel i64 (i64->ptr (sym-addr "acr_nur_budget")) 0 nur_budget)
           (store-rel i64 (i64->ptr (sym-addr "acr_slice_budget")) 0 budget)
           (store-rel i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0 stk_bytes)
           (store-rel i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0 guard_bytes)
@@ -1848,7 +1937,11 @@
                 (store i64 (i64->ptr (+ tc1 122968)) 0 ns)
                 (progn
                   (store i64 (i64->ptr (+ tc1 122968)) 0 0)
-                  (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz))))
+                  (if (and (!= ns 0) (> nsz 0))
+                    (progn
+                      (sys-void munmap ns nsz)
+                      ;; A slab actor's external nursery is a GC-grown one rt_acr_nursery_grow counted.
+                      (if (!= slab1 0) (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- 0 nsz)))))))
               (if (!= keep_rb 0)
                 (store i64 (i64->ptr (+ tc1 122976)) 0 rb)
                 (progn
@@ -2831,8 +2924,7 @@
           (progn
             (store i64 (i64->ptr oa_i) 0 0)
             (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_i)
-            (set! act (load i64 (i64->ptr oa_i) 0))))
-        (if (== act 0)
+            (set! act (load i64 (i64->ptr oa_i) 0)))
           (progn
             (store i64 (i64->ptr oa_i) 0 0)
             (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
@@ -2849,6 +2941,7 @@
     ,@(xa-acr-rt-sched-slot-oom)
     ,@(xa-acr-rt-sched-worker-loop)
     ,@(xa-acr-rt-sched-io-and-sim)
+    ,@(xa-acr-rt-sched-io-wake)
     ,@(xa-acr-rt-sched-platform-probes)
     ,@(xa-acr-rt-sched-vdso-elf)
     ,@(xa-acr-rt-sched-vdso-clock)

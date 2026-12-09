@@ -6254,4 +6254,1578 @@ theorem wave18_nonvacuity_witness :
     | apply And.intro
   all_goals first | rfl | decide
 
+/- T35 and T37: live projection of the frame table, with one phase per live frame. An owned
+   or staged frame is charged to its owner; a queued frame is charged to its last sender
+   (T36 and the T35<->T36 bridge prove the source finds it by tombstone generation). Staging
+   also stands for its unique pending transfer record; a queued phase stands for one live
+   queue entry. Dead records are evictable and do not contribute to live counts. -/
+inductive W19Phase where
+  | owned (dom : Nat) (pinned : Bool)
+  | staged (src dst ch : Nat) (pinned : Bool)
+  | queued (src dst ch : Nat) (pinned : Bool)
+  deriving DecidableEq
+
+structure W19Limits where
+  frameCap : Nat := 256
+  queueCap : Nat := 64
+  domFrames : Option Nat := none
+  domXfers : Option Nat := none
+
+def w19Quota (cap : Nat) (override : Option Nat) : Nat :=
+  match override with
+  | none => (cap + 1) / 2
+  | some q => min q cap
+
+inductive W19Count where
+  | live
+  | custody (dom : Nat)
+  | pending (src : Nat)
+  | load (ch : Nat)
+
+def w19Counts : W19Count → W19Phase → Bool
+  | .live, _ => true
+  | .custody d, .owned src _ | .custody d, .staged src _ _ _ | .custody d, .queued src _ _ _ => src == d
+  | .pending d, .staged src _ _ _ => src == d
+  | .load c, .staged _ _ ch _ | .load c, .queued _ _ ch _ => ch == c
+  | _, _ => false
+
+def w19Count (c : W19Count) (fs : List W19Phase) : Nat := fs.countP (w19Counts c)
+
+def w19Bound (q : W19Limits) : W19Count → Nat
+  | .live => q.frameCap
+  | .custody _ => w19Quota q.frameCap q.domFrames
+  | .pending _ => w19Quota q.queueCap q.domXfers
+  | .load _ => q.queueCap
+
+structure W19State (A : Type) where
+  frames : List W19Phase
+  rest : A
+  deriving DecidableEq
+
+def W19Inv (q : W19Limits) (fs : List W19Phase) : Prop :=
+  ∀ c, w19Count c fs ≤ w19Bound q c
+
+inductive W19Edit where
+  | send (src dst ch : Nat)
+  | reserve (src dst ch : Nat)
+  | commit (src : Nat) (deliver : Bool)
+  | abort (src : Nat)
+  | recv (dst ch : Nat)
+  | release (dom : Nat)
+
+inductive W19Outcome where
+  | ok | empty | denied | limit
+  deriving DecidableEq
+
+-- Model the quota and phase guards after handle, authority, sequence and effect checks.
+-- The caller supplies the selected row (for recv, the oldest valid addressed queue entry).
+def w19Plan (q : W19Limits) (fs : List W19Phase) : W19Edit → W19Phase →
+    W19Outcome × List W19Phase
+  | .send src dst ch, .owned dom p =>
+      if src ≠ dom ∨ src = dst then (.denied, [])
+      else if w19Count (.load ch) fs ≥ q.queueCap then (.limit, [])
+      else (.ok, [.queued src dst ch p])
+  | .reserve src dst ch, .owned dom p =>
+      if src ≠ dom ∨ src = dst then (.denied, [])
+      else if w19Count (.load ch) fs ≥ q.queueCap ∨
+          w19Count (.pending src) fs ≥ w19Bound q (.pending src) then (.limit, [])
+      else (.ok, [.staged src dst ch p])
+  | .commit src deliver, .staged dom dst ch p =>
+      if src ≠ dom then (.denied, [])
+      else if deliver then (.ok, [.queued src dst ch p]) else (.ok, [])
+  | .abort src, .staged dom _ _ p =>
+      if src ≠ dom then (.denied, []) else (.ok, [.owned src p])
+  | .recv dst ch, .queued _ to c p =>
+      if dst ≠ to ∨ ch ≠ c then (.empty, [])
+      else if w19Count (.custody dst) fs + 1 > w19Bound q (.custody dst) then (.limit, [])
+      else (.ok, [.owned dst p])
+  | .release dom, .owned src _ =>
+      if dom = src then (.ok, []) else (.denied, [])
+  | .recv _ _, _ => (.empty, [])
+  | _, _ => (.denied, [])
+
+def w19At (q : W19Limits) (pre : List W19Phase) (row : W19Phase) (post : List W19Phase)
+    (op : W19Edit) (before after : A) : W19State A × W19Outcome :=
+  let fs := pre ++ row :: post
+  let (out, new) := w19Plan q fs op row
+  if out = .ok then (⟨pre ++ new ++ post, after⟩, out) else (⟨fs, before⟩, out)
+
+-- Ordinary and DMA allocation share the same quota; only the pinned bit differs.
+def w19Alloc (q : W19Limits) (s : W19State A) (d n : Nat) (pinned : Bool) (after : A) :
+    W19State A × W19Outcome :=
+  if n = 0 ∨ n > 16 then (s, .denied)
+  else if w19Count (.custody d) s.frames + n > w19Bound q (.custody d) ∨
+      s.frames.length + n > q.frameCap then (s, .limit)
+  else (⟨s.frames ++ List.replicate n (.owned d pinned), after⟩, .ok)
+
+-- A crash reclaims by recorded owner: in-flight frames survive their sender's crash,
+-- but not their destination's. Staged frames belong to the source, not the destination.
+def w19RecordedOwner : W19Phase → Nat
+  | .owned d _ | .staged d _ _ _ | .queued _ d _ _ => d
+
+def w19Crash (s : W19State A) (d : Nat) (after : A) : W19State A :=
+  ⟨s.frames.filter (fun f => w19RecordedOwner f != d), after⟩
+
+inductive W19Step (q : W19Limits) : W19State A → W19State A → Prop where
+  | unchanged (s) : W19Step q s s
+  | alloc (s d n p after) : W19Step q s (w19Alloc q s d n p after).1
+  | edit (pre row post op before after) :
+      W19Step q ⟨pre ++ row :: post, before⟩ (w19At q pre row post op before after).1
+  | crash (s d after) : W19Step q s (w19Crash s d after)
+
+inductive W19Reach (q : W19Limits) (boot : A) : W19State A → Prop where
+  | boot : W19Reach q boot ⟨[], boot⟩
+  | step : W19Reach q boot s → W19Step q s t → W19Reach q boot t
+
+private theorem w19_count_split (c : W19Count) (l r : List W19Phase) (f : W19Phase) :
+    w19Count c (l ++ f :: r) = w19Count c (l ++ r) + if w19Counts c f then 1 else 0 := by
+  simp only [w19Count, List.countP_append, List.countP_cons]
+  omega
+
+private theorem w19_count_replace (c : W19Count) (l r new : List W19Phase) :
+    w19Count c (l ++ new ++ r) = w19Count c (l ++ r) + w19Count c new := by
+  simp only [w19Count, List.countP_append]
+  omega
+
+private theorem w19_plan_preserves (q : W19Limits) (l r : List W19Phase) (f : W19Phase)
+    (op : W19Edit) (new : List W19Phase) (h : W19Inv q (l ++ f :: r))
+    (hp : w19Plan q (l ++ f :: r) op f = (.ok, new)) : W19Inv q (l ++ new ++ r) := by
+  intro c
+  have hc := h c
+  rw [w19_count_replace]
+  rw [w19_count_split] at hc
+  cases op <;> cases f <;> simp only [w19Plan] at hp <;>
+    (repeat' (split at hp)) <;> simp at hp
+  all_goals
+    subst new
+    try simp only [w19_count_split, not_or, Decidable.not_not] at *
+    cases c <;> simp_all [w19Count, w19Counts, w19Bound]
+  all_goals first | omega | grind
+
+private theorem w19_alloc_preserves (q : W19Limits) (s : W19State A) (d n : Nat)
+    (p : Bool) (a : A) (h : W19Inv q s.frames) : W19Inv q (w19Alloc q s d n p a).1.frames := by
+  unfold w19Alloc
+  split
+  · exact h
+  split
+  · exact h
+  rename_i room
+  intro c
+  have hc := h c
+  have hd := (not_or.mp room).1
+  have hl := (not_or.mp room).2
+  cases c with
+  | live => simpa [w19Count, show w19Counts .live = fun _ => true from rfl, w19Bound] using
+      Nat.le_of_not_gt hl
+  | custody d' =>
+    by_cases e : d = d'
+    · subst d'
+      simpa [w19Count, w19Counts, List.countP_replicate] using Nat.le_of_not_gt hd
+    · simpa [w19Count, w19Counts, List.countP_replicate, e] using hc
+  | pending _ => simpa [w19Count, w19Counts, List.countP_replicate] using hc
+  | load _ => simpa [w19Count, w19Counts, List.countP_replicate] using hc
+
+private theorem w19_step_preserves (q : W19Limits) {s t : W19State A}
+    (hs : W19Inv q s.frames) (h : W19Step q s t) : W19Inv q t.frames := by
+  cases h with
+  | unchanged => exact hs
+  | alloc _ d n p a => exact w19_alloc_preserves q _ d n p a hs
+  | edit l f r op b a =>
+      unfold w19At
+      cases he : w19Plan q (l ++ f :: r) op f with
+      | mk out new =>
+        cases out <;> simp [he]
+        · simpa using w19_plan_preserves q l r f op new hs he
+        all_goals exact hs
+  | crash s d a =>
+      intro c
+      apply Nat.le_trans _ (hs c)
+      simp only [w19Crash, w19Count, List.countP_filter]
+      exact List.countP_mono_left (fun _ _ hp => (Bool.and_eq_true_iff.mp hp).1)
+
+private theorem w19_reach_preserves (q : W19Limits) {boot : A} {s : W19State A}
+    (h : W19Reach q boot s) : W19Inv q s.frames := by
+  induction h with
+  | boot => intro c; exact Nat.zero_le _
+  | step _ h ih => exact w19_step_preserves q ih h
+
+private theorem w19_same_charge (q : W19Limits) (l r : List W19Phase) (d dst ch : Nat)
+    (p : Bool) (b a : A) :
+    let charge := w19Count (.custody d)
+    let own := W19Phase.owned d p
+    let staged := W19Phase.staged d dst ch p
+    charge (w19At q l own r (.send d dst ch) b a).1.frames = charge (l ++ own :: r) ∧
+    charge (w19At q l own r (.reserve d dst ch) b a).1.frames = charge (l ++ own :: r) ∧
+    charge (w19At q l staged r (.commit d true) b a).1.frames = charge (l ++ staged :: r) ∧
+    charge (w19At q l staged r (.abort d) b a).1.frames = charge (l ++ staged :: r) ∧
+    charge (w19At q l staged r (.commit d false) b a).1.frames + 1 = charge (l ++ staged :: r) := by
+  dsimp only
+  by_cases hdst : d = dst
+  · simp [w19At, w19Plan, hdst]
+    simp [w19Count, w19Counts, Nat.add_assoc]
+  · by_cases hload : w19Count (.load ch) (l ++ .owned d p :: r) ≥ q.queueCap <;>
+      by_cases hcap : w19Count (.pending d) (l ++ .owned d p :: r) ≥ w19Bound q (.pending d) <;>
+      simp [w19At, w19Plan, *] <;> simp [w19Count, w19Counts, Nat.add_assoc]
+
+private theorem w19_recv_exact (q : W19Limits) (l r : List W19Phase) (src dst ch : Nat)
+    (p : Bool) (b a : A) (hne : src ≠ dst) :
+    let fs := l ++ .queued src dst ch p :: r
+    let res := w19At q l (.queued src dst ch p) r (.recv dst ch) b a
+    (w19Count (.custody dst) fs ≥ w19Bound q (.custody dst) → res = (⟨fs, b⟩, .limit)) ∧
+    (w19Count (.custody dst) fs < w19Bound q (.custody dst) →
+      res = (⟨l ++ .owned dst p :: r, a⟩, .ok) ∧
+      w19Count (.custody src) res.1.frames + 1 = w19Count (.custody src) fs ∧
+      w19Count (.custody dst) res.1.frames = w19Count (.custody dst) fs + 1 ∧
+      (∀ d, d ≠ src → d ≠ dst → w19Count (.custody d) res.1.frames = w19Count (.custody d) fs) ∧
+      res.1.frames.length = fs.length) := by
+  dsimp only
+  constructor
+  · intro h
+    have h' : w19Bound q (.custody dst) < w19Count (.custody dst) (l ++ .queued src dst ch p :: r) + 1 := by omega
+    simp [w19At, w19Plan, h']
+  · intro h
+    have h' : ¬(w19Bound q (.custody dst) < w19Count (.custody dst) (l ++ .queued src dst ch p :: r) + 1) := by omega
+    have hr : w19At q l (.queued src dst ch p) r (.recv dst ch) b a =
+        (⟨l ++ .owned dst p :: r, a⟩, .ok) := by simp [w19At, w19Plan, h']
+    rw [hr]
+    simp [w19Count, w19Counts, hne, Ne.symm hne, Nat.add_assoc]
+    intro d hs hd
+    simp [w19Counts, Ne.symm hs, Ne.symm hd]
+
+/-- T35: all steps preserve bounded live custody; an addressed receive is all-or-nothing. -/
+theorem sdk_frame_custody_conserved (q : W19Limits) (boot : A) :
+    (∀ s, W19Reach q boot s → s.frames.length ≤ q.frameCap ∧
+      ∀ d, w19Count (.custody d) s.frames ≤ w19Quota q.frameCap q.domFrames) ∧
+    (∀ l r d dst ch p (b a : A),
+      let charge := w19Count (.custody d)
+      let own := W19Phase.owned d p
+      let staged := W19Phase.staged d dst ch p
+      charge (w19At q l own r (.send d dst ch) b a).1.frames = charge (l ++ own :: r) ∧
+      charge (w19At q l own r (.reserve d dst ch) b a).1.frames = charge (l ++ own :: r) ∧
+      charge (w19At q l staged r (.commit d true) b a).1.frames = charge (l ++ staged :: r) ∧
+      charge (w19At q l staged r (.abort d) b a).1.frames = charge (l ++ staged :: r) ∧
+      charge (w19At q l staged r (.commit d false) b a).1.frames + 1 = charge (l ++ staged :: r)) ∧
+    (∀ l r src dst ch p (b a : A), src ≠ dst →
+      let fs := l ++ .queued src dst ch p :: r
+      let res := w19At q l (.queued src dst ch p) r (.recv dst ch) b a
+      (w19Count (.custody dst) fs ≥ w19Bound q (.custody dst) → res = (⟨fs, b⟩, .limit)) ∧
+      (w19Count (.custody dst) fs < w19Bound q (.custody dst) →
+        res = (⟨l ++ .owned dst p :: r, a⟩, .ok) ∧
+        w19Count (.custody src) res.1.frames + 1 = w19Count (.custody src) fs ∧
+        w19Count (.custody dst) res.1.frames = w19Count (.custody dst) fs + 1 ∧
+        (∀ d, d ≠ src → d ≠ dst → w19Count (.custody d) res.1.frames = w19Count (.custody d) fs) ∧
+        res.1.frames.length = fs.length)) := by
+  refine ⟨?_, w19_same_charge q, w19_recv_exact q⟩
+  intro s hs
+  have h := w19_reach_preserves q hs
+  refine ⟨?_, fun d => h (.custody d)⟩
+  simpa [w19Count, show w19Counts .live = fun _ => true from rfl, w19Bound] using h .live
+
+-- Partition channel load into the selected sender's reservations and all other load,
+-- including queued messages from that same sender.
+def w19OtherLoad (d ch : Nat) (fs : List W19Phase) : Nat :=
+  fs.countP (fun f => w19Counts (.load ch) f && !(w19Counts (.pending d) f))
+
+def w19PendingOn (ch : Nat) (fs : List W19Phase) : Nat :=
+  fs.countP (fun f => match f with | .staged _ _ c _ => c == ch | _ => false)
+
+private theorem w19_load_le (d ch : Nat) (fs : List W19Phase) :
+    w19Count (.load ch) fs ≤ w19Count (.pending d) fs + w19OtherLoad d ch fs := by
+  induction fs with
+  | nil => simp [w19Count, w19OtherLoad]
+  | cons f fs ih =>
+    cases hc : w19Counts (.load ch) f <;> cases hp : w19Counts (.pending d) f <;>
+      simp [w19Count, w19OtherLoad, hc, hp] at * <;> omega
+
+/-- T37: the global sender cap and per-channel load bound imply constructive admission
+    for an eligible peer when the other load is below the residual channel capacity. At
+    the default limits (cap 32 of 64) one sender's reservations leave 32 slots, and any
+    below-cap sender is admitted while the remaining load is below 32. -/
+theorem sdk_reservation_cap_and_headroom (q : W19Limits) (boot : A) :
+    (∀ s, W19Reach q boot s →
+      (∀ d, w19Count (.pending d) s.frames ≤ w19Quota q.queueCap q.domXfers) ∧
+      (∀ ch, w19PendingOn ch s.frames ≤ w19Count (.load ch) s.frames ∧
+        w19Count (.load ch) s.frames ≤ q.queueCap) ∧
+      (∀ d ch, q.queueCap - w19Quota q.queueCap q.domXfers - w19OtherLoad d ch s.frames ≤
+        q.queueCap - w19Count (.load ch) s.frames)) ∧
+    (∀ l r src dst ch p (b a : A), src ≠ dst →
+      let f := W19Phase.owned src p
+      let fs := l ++ f :: r
+      let res := w19At q l f r (.reserve src dst ch) b a
+      (w19Count (.pending src) fs ≥ w19Bound q (.pending src) → res = (⟨fs, b⟩, .limit)) ∧
+      (w19Count (.pending src) fs < w19Bound q (.pending src) →
+        W19Reach q boot ⟨fs, b⟩ →
+        (∃ d, w19OtherLoad d ch fs < q.queueCap - w19Quota q.queueCap q.domXfers) →
+        res = (⟨l ++ .staged src dst ch p :: r, a⟩, .ok))) ∧
+    (∀ s, W19Reach ({} : W19Limits) boot s → ∀ src ch,
+      w19Quota 64 none = 32 ∧ w19Count (.pending src) s.frames ≤ 32 ∧
+      32 - w19OtherLoad src ch s.frames ≤ 64 - w19Count (.load ch) s.frames) ∧
+    (∀ l r src d dst ch p (b a : A), d ≠ dst →
+      W19Reach ({} : W19Limits) boot ⟨l ++ .owned d p :: r, b⟩ →
+      w19Count (.pending d) (l ++ .owned d p :: r) < 32 →
+      w19OtherLoad src ch (l ++ .owned d p :: r) < 32 →
+      w19At ({} : W19Limits) l (.owned d p) r (.reserve d dst ch) b a =
+        (⟨l ++ .staged d dst ch p :: r, a⟩, .ok)) := by
+  have hq : w19Quota ({} : W19Limits).queueCap ({} : W19Limits).domXfers = 32 := rfl
+  have hc : ({} : W19Limits).queueCap = 64 := rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro s hs
+    have h := w19_reach_preserves q hs
+    refine ⟨fun d => h (.pending d), fun ch => ⟨?_, h (.load ch)⟩, ?_⟩
+    · apply List.countP_mono_left
+      intro f _ hf
+      cases f <;> simp_all [w19Counts]
+    · intro d ch
+      have hp := h (.pending d)
+      have hl := w19_load_le d ch s.frames
+      simp only [w19Bound] at hp
+      omega
+  · intro l r src dst ch p b a hne
+    dsimp only
+    constructor
+    · intro h
+      simp [w19At, w19Plan, hne, h]
+    · intro hp hr ⟨d, hother⟩
+      have hd := w19_reach_preserves q hr (.pending d)
+      have hl := w19_load_le d ch (l ++ .owned src p :: r)
+      simp only [w19Bound] at hd
+      have hch : ¬ w19Count (.load ch) (l ++ .owned src p :: r) ≥ q.queueCap := by omega
+      simp [w19At, w19Plan, hne, hch, Nat.not_le.mpr hp]
+  · intro s hs src ch
+    have hp := w19_reach_preserves _ hs (.pending src)
+    have hl := w19_reach_preserves _ hs (.load ch)
+    have hle := w19_load_le src ch s.frames
+    simp only [w19Bound, hq] at hp hl
+    exact ⟨rfl, hp, by omega⟩
+  · intro l r src d dst ch p b a hne hr hp hother
+    have hd := w19_reach_preserves _ hr (.pending src)
+    have hl := w19_load_le src ch (l ++ .owned d p :: r)
+    simp only [w19Bound, hq] at hd
+    have hch : ¬ w19Count (.load ch) (l ++ .owned d p :: r) ≥ ({} : W19Limits).queueCap := by
+      rw [hc]; omega
+    have hcap : ¬ w19Count (.pending d) (l ++ .owned d p :: r) ≥ w19Bound ({} : W19Limits) (.pending d) := by
+      simp only [w19Bound, hq]; omega
+    simp [w19At, w19Plan, hne, hch, hcap]
+
+/- T36: the frame row's owner is a name, while each tombstone is keyed by name and
+   stores an instance generation and the last frame generation held by that instance. -/
+inductive W19FrameState where
+  | owned | staged | queued | free | reclaimed
+  deriving DecidableEq
+
+structure W19Frame where
+  owner : Nat
+  state : W19FrameState
+  moves : Nat
+  tombs : Nat → Option (Nat × Nat)
+
+def w19NewFrame (d : Nat) : W19Frame := ⟨d, .owned, 0, fun _ => none⟩
+
+def w19Stamp (f : W19Frame) (inst dst : Nat) : W19Frame :=
+  if f.owner = dst then f else
+    { f with tombs := fun d => if d = f.owner then some (inst, f.moves) else f.tombs d }
+
+inductive W19FrameEvent where
+  | queue (inst dst : Nat) -- send or successful commit
+  | stage | receive | abort | release
+  | crash (kernel : Nat)
+  | quarantine (inst kernel : Nat)
+
+def w19UpdateFrame (f : W19Frame) : W19FrameEvent → W19Frame
+  | .queue inst dst => { w19Stamp f inst dst with owner := dst, state := .queued, moves := f.moves + 1 }
+  | .stage => { f with state := .staged }
+  | .receive => { f with state := .owned }
+  | .abort => { f with state := .owned, moves := f.moves + 1 }
+  | .release => { f with state := .free }
+  | .crash kernel => { f with owner := kernel, state := .reclaimed }
+  | .quarantine inst kernel => { w19Stamp f inst kernel with owner := kernel, state := .reclaimed }
+
+def W19EarlierTombs (f : W19Frame) : Prop :=
+  ∀ d inst k, f.tombs d = some (inst, k) → k < f.moves
+
+-- A reclaimed row is not revived: new allocation uses a fresh row with no tombstones.
+def w19Live (f : W19Frame) : Prop := f.state ≠ .free ∧ f.state ≠ .reclaimed
+
+-- Separate the custody model's sender tag from the source test on the frame record.
+-- On a queued trace moves is positive, so k + 1 = moves is exactly k = moves - 1.
+def w19QueuedCharge (f : W19Frame) (d : Nat) : Prop :=
+  f.state = .queued ∧ ∃ inst k, f.tombs d = some (inst, k) ∧ k + 1 = f.moves
+
+def w19SenderTag (f : W19Frame) : W19FrameEvent → Option Nat
+  | .queue _ _ => some f.owner
+  | _ => none
+
+inductive W19FrameReach : W19Frame → Option Nat → Prop where
+  | alloc (d : Nat) : W19FrameReach (w19NewFrame d) none
+  | step (op : W19FrameEvent) : W19FrameReach f sender → w19Live f →
+      (∀ inst dst, op = .queue inst dst → f.owner ≠ dst) →
+      W19FrameReach (w19UpdateFrame f op) (w19SenderTag f op)
+
+def w19WasHolder (f : Option W19Frame) (d inst k : Nat) : Bool :=
+  match f.bind (fun row => row.tombs d) with
+  | none => false
+  | some (gen, last) => decide (gen = inst ∧ k ≤ last)
+
+def w19Foreign (f : Option W19Frame) (d : Nat) : Prop :=
+  match f with
+  | none => True
+  | some row => row.owner ≠ d
+
+def w19DeniedText (h : String) : String := "ERR_PERM: frame handle " ++ h ++ " is not held by caller"
+
+def w19MovedText (h : String) : String := "ERR_MOVED: handle " ++ h ++ " used after move"
+
+def w19ForeignError (f : Option W19Frame) (d inst k : Nat) (h : String) : String :=
+  if w19WasHolder f d inst k then w19MovedText h else w19DeniedText h
+
+-- An error exposes the complete message, not just the registry token. none means owner success.
+def w19CheckHandle (f : Option W19Frame) (d inst k : Nat) (h : String) : Option String :=
+  let fid := String.ofList (h.toList.takeWhile (· != '@'))
+  match f with
+  | none => some (w19ForeignError none d inst k h)
+  | some row =>
+    if row.owner ≠ d then some (w19ForeignError f d inst k h)
+    else if row.state = .free then some ("ERR_MOVED: frame " ++ fid ++ " is free")
+    else if row.state = .reclaimed then some ("ERR_MOVED: frame " ++ fid ++ " is reclaimed")
+    else if k < row.moves then some (w19MovedText h)
+    else if row.moves < k then some ("ERR_PERM: " ++ h ++ " was never issued")
+    else if row.state = .staged then some ("ERR_MOVED: handle " ++ h ++ " is staged for transfer")
+    else if row.state = .queued then some ("ERR_STATE: frame " ++ fid ++ " is queued; call ipc_recv")
+    else none
+
+inductive W19Status where
+  | live | bad | stopped
+  deriving DecidableEq
+
+-- The gate's verdict is part of the principal. `detail` is the registry message for a
+-- rejected principal and the domain's own lifecycle state for a stopped one.
+structure W19Caller where
+  dom : Nat
+  inst : Nat
+  status : W19Status
+  detail : String
+
+inductive W19Life where
+  | running | quiescing | recovering | failed
+  deriving DecidableEq
+
+def W19Life.text : W19Life → String
+  | .running => "RUNNING" | .quiescing => "QUIESCING" | .recovering => "RECOVERING" | .failed => "FAILED"
+
+-- `ref-principal-err` after the boot-id check, from the caller's own registry entry:
+-- an unknown name, then a stale generation, then a non-running lifecycle state.
+def w19Gate (reg : Option (Nat × W19Life)) (dom inst : Nat) : W19Caller :=
+  match reg with
+  | none => ⟨dom, inst, .bad, "unknown domain " ++ toString dom⟩
+  | some (gen, life) =>
+    if inst ≠ gen then ⟨dom, inst, .bad, "stale domain generation"⟩
+    else if life ≠ .running then ⟨dom, inst, .stopped, life.text⟩
+    else ⟨dom, inst, .live, ""⟩
+
+def w19StateText (p : W19Caller) : String := "ERR_STATE: " ++ toString p.dom ++ " is " ++ p.detail
+
+-- Project the principal and parse gates ahead of the owner-first dispatch. The caller's
+-- name and instance come from the principal, and the non-live verdicts never read the frame.
+def w19Observe (p : W19Caller) (formed : Bool) (f : Option W19Frame) (k : Nat) (h : String) :
+    Option String :=
+  match p.status with
+  | .bad => some ("ERR_PRINCIPAL: " ++ p.detail)
+  | .stopped => some (w19StateText p)
+  | .live => if formed then w19CheckHandle f p.dom p.inst k h else some "ERR_ARG: malformed frame handle"
+
+private theorem w19_foreign_observation (p : W19Caller) (f : Option W19Frame) (k : Nat) (h : String)
+    (hp : p.status = .live) (hf : w19Foreign f p.dom) :
+    w19Observe p true f k h = some (w19ForeignError f p.dom p.inst k h) := by
+  cases f with
+  | none => simp [w19Observe, hp, w19CheckHandle]
+  | some row =>
+    change row.owner ≠ p.dom at hf
+    simp [w19Observe, hp, w19CheckHandle, hf]
+
+private theorem w19_queue_stamp (f : W19Frame) (inst dst : Nat) (hne : f.owner ≠ dst)
+    (old : W19EarlierTombs f) :
+    let next := w19UpdateFrame f (.queue inst dst)
+    (∀ d, next.tombs d = if d = f.owner then some (inst, f.moves) else f.tombs d) ∧
+    (∀ d i k, next.tombs d = some (i, k) → k + 1 = next.moves → d = f.owner ∧ i = inst) ∧
+    W19EarlierTombs next := by
+  dsimp only
+  constructor
+  · intro d; simp [w19UpdateFrame, w19Stamp, hne]
+  constructor
+  · intro d i k ht hm
+    simp [w19UpdateFrame, w19Stamp, hne] at ht hm
+    by_cases hd : d = f.owner
+    · simp [hd] at ht
+      exact ⟨hd, ht.1.symm⟩
+    · rw [ite_eq_right hd] at ht
+      have := old d i k ht
+      omega
+  · intro d i k ht
+    simp [w19UpdateFrame, w19Stamp, hne] at ht ⊢
+    split at ht
+    · simp at ht; omega
+    · have := old d i k ht; omega
+
+private theorem w19_history_step (f : W19Frame) (op : W19FrameEvent)
+    (h : W19EarlierTombs f) : w19Live (w19UpdateFrame f op) → W19EarlierTombs (w19UpdateFrame f op) := by
+  cases op with
+  | queue inst dst =>
+    intro _
+    by_cases hd : f.owner = dst
+    · intro d i k ht
+      have := h d i k (by simpa [w19UpdateFrame, w19Stamp, hd] using ht)
+      simp [w19UpdateFrame]; omega
+    · exact (w19_queue_stamp f inst dst hd h).2.2
+  | stage | receive => intro _; exact h
+  | abort => intro _ d i k ht; exact Nat.lt_succ_of_lt (h d i k ht)
+  | release | crash | quarantine => simp [w19UpdateFrame, w19Live]
+
+/-- T36: a well-formed foreign probe by a live caller has one uniform `ERR_PERM` result
+    except for the exact former instance at or below its last recorded generation; this
+    covers frames reclaimed by a receiver crash and successor incarnations. A non-live
+    caller's text is a function of the principal alone. Reachable queued stamps justify
+    the T35 sender tag. -/
+theorem sdk_incarnation_tombstone_isolation :
+    (∀ (p : W19Caller) f k h, p.status = .live → w19Foreign f p.dom →
+      w19Observe p true f k h = some (w19ForeignError f p.dom p.inst k h) ∧
+      (w19WasHolder f p.dom p.inst k = true ↔
+        ∃ row last, f = some row ∧ row.tombs p.dom = some (p.inst, last) ∧ k ≤ last) ∧
+      (w19WasHolder f p.dom p.inst k = false →
+        w19Observe p true f k h = some (w19DeniedText h) ∧
+        w19Observe p true f k h = w19Observe p true none k h) ∧
+      (w19WasHolder f p.dom p.inst k = true → w19Observe p true f k h = some (w19MovedText h))) ∧
+    (∀ (p : W19Caller) f g k h, p.status = .live → w19Foreign f p.dom → w19Foreign g p.dom →
+      w19WasHolder f p.dom p.inst k = false → w19WasHolder g p.dom p.inst k = false →
+      w19Observe p true f k h = w19Observe p true g k h) ∧
+    (∀ (p : W19Caller) f kernel k h, p.status = .live → p.dom ≠ kernel → f.tombs p.dom = none →
+      w19Observe p true (some (w19UpdateFrame f (.crash kernel))) k h = some (w19DeniedText h)) ∧
+    (∀ (p : W19Caller) row k h gen last, p.status = .live → row.owner ≠ p.dom →
+      row.tombs p.dom = some (gen, last) → p.inst ≠ gen →
+      w19Observe p true (some row) k h = some (w19DeniedText h)) ∧
+    (∀ (p : W19Caller) formed f k h, p.status ≠ .live →
+      w19Observe p formed f k h =
+        some (if p.status = .stopped then w19StateText p else "ERR_PRINCIPAL: " ++ p.detail)) ∧
+    (∀ (p p' : W19Caller), p.status = .stopped → p'.status = .stopped → p.dom = p'.dom →
+      p.detail = p'.detail → ∀ formed f k h formed' g k' h',
+        w19Observe p formed f k h = w19Observe p' formed' g k' h') ∧
+    (∀ gen life dom inst, inst ≠ gen → (w19Gate (some (gen, life)) dom inst).status = .bad) ∧
+    (∀ gen life dom, life ≠ .running →
+      w19Gate (some (gen, life)) dom gen = ⟨dom, gen, .stopped, life.text⟩) ∧
+    (∀ f inst kernel d,
+      (w19UpdateFrame f (.crash kernel)).tombs d = f.tombs d ∧
+      (w19UpdateFrame f (.quarantine inst kernel)).tombs d =
+        if f.owner ≠ kernel ∧ d = f.owner then some (inst, f.moves) else f.tombs d) ∧
+    (∀ f inst dst, f.owner ≠ dst → W19EarlierTombs f →
+      let next := w19UpdateFrame f (.queue inst dst)
+      next.tombs f.owner = some (inst, f.moves) ∧
+      (∀ d i k, next.tombs d = some (i, k) → k + 1 = next.moves → d = f.owner ∧ i = inst)) ∧
+    (∀ d, W19EarlierTombs (w19NewFrame d)) ∧
+    (∀ f op, W19EarlierTombs f → w19Live (w19UpdateFrame f op) → W19EarlierTombs (w19UpdateFrame f op)) ∧
+    (∀ f sender, W19FrameReach f sender → (w19Live f → W19EarlierTombs f) ∧
+      ∀ d ch pinned, w19QueuedCharge f d ↔
+        (sender.map (fun src => w19Counts (.custody d) (.queued src f.owner ch pinned))).getD false = true) := by
+  have foreign := w19_foreign_observation
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, w19_history_step, ?_⟩
+  · intro p f k h hp hf
+    have ho := foreign p f k h hp hf
+    refine ⟨ho, ?_, fun hn => ?_, fun hm => by simp [ho, w19ForeignError, hm]⟩
+    · cases f with
+      | none => simp [w19WasHolder]
+      | some row =>
+        cases ht : row.tombs p.dom with
+        | none => simp [w19WasHolder, ht]
+        | some pair =>
+          obtain ⟨gen, last⟩ := pair
+          simp [w19WasHolder, ht]
+          exact ⟨fun ⟨hg, hk⟩ => ⟨last, ⟨hg, rfl⟩, hk⟩, fun ⟨_, ⟨hg, he⟩, hk⟩ => ⟨hg, he ▸ hk⟩⟩
+    · have hnone := foreign p none k h hp trivial
+      have hn0 : w19WasHolder none p.dom p.inst k = false := rfl
+      rw [ho, hnone]
+      simp [w19ForeignError, hn, hn0]
+  · intro p f g k h hp hf hg hnf hng
+    simp [foreign p f k h hp hf, foreign p g k h hp hg, w19ForeignError, hnf, hng]
+  · intro p f kernel k h hp hk ht
+    have hf : w19Foreign (some (w19UpdateFrame f (.crash kernel))) p.dom := by
+      change kernel ≠ p.dom; exact Ne.symm hk
+    rw [foreign p _ k h hp hf]
+    simp [w19ForeignError, w19WasHolder, w19UpdateFrame, ht]
+  · intro p row k h gen last hp ho ht hi
+    simp [foreign p (some row) k h hp ho, w19ForeignError, w19WasHolder, ht, Ne.symm hi]
+  · intro p formed f k h hp
+    cases hs : p.status <;> simp_all [w19Observe]
+  · intro p p' hp hp' hd hdt formed f k h formed' g k' h'
+    simp [w19Observe, hp, hp', w19StateText, hd, hdt]
+  · intro gen life dom inst hi
+    simp [w19Gate, hi]
+  · intro gen life dom hl
+    simp [w19Gate, hl]
+  · intro f inst kernel d
+    by_cases hh : f.owner = kernel <;> simp [w19UpdateFrame, w19Stamp, hh]
+  · intro f inst dst hd hs
+    obtain ⟨hwrite, hlast, _⟩ := w19_queue_stamp f inst dst hd hs
+    exact ⟨by simpa using hwrite f.owner, hlast⟩
+  · intro d x inst k h; simp [w19NewFrame] at h
+  · intro f sender reach
+    induction reach with
+    | alloc d =>
+      refine ⟨?_, fun _ _ _ => by simp [w19QueuedCharge, w19NewFrame]⟩
+      intro _ x inst k h
+      simp [w19NewFrame] at h
+    | @step f _ op _ live admitted ih =>
+      have hOld := ih.1 live
+      refine ⟨w19_history_step f op hOld, ?_⟩
+      cases op with
+      | queue inst dst =>
+        obtain ⟨hwrite, hlast, _⟩ := w19_queue_stamp f inst dst (admitted inst dst rfl) hOld
+        intro d ch pinned
+        change w19QueuedCharge (w19UpdateFrame f (.queue inst dst)) d ↔ (f.owner == d) = true
+        constructor
+        · rintro ⟨_, i, k, ht, hk⟩
+          simpa using (hlast d i k ht hk).1.symm
+        · intro h
+          have hd : f.owner = d := by simpa using h
+          subst d
+          exact ⟨rfl, inst, f.moves, by simpa using hwrite f.owner, rfl⟩
+      | stage | receive | abort | release | crash | quarantine =>
+        intro d ch pinned
+        simp [w19QueuedCharge, w19UpdateFrame, w19SenderTag]
+
+/- T35<->T36 bridge: one unified frame table. Each row carries the T36 frame record
+   (owner, state, moves, tombs), the destination and channel of its pending transfer or
+   queue entry, and its pinned bit. `sender` is ghost data read only by the abstraction:
+   the row invariant proves that it is the unique name whose tombstone passes the
+   source's `moves - 1` test, so it adds no information. Dead rows stay until evicted. -/
+structure W19Row where
+  frame : W19Frame
+  dst : Nat
+  ch : Nat
+  pinned : Bool
+  sender : Nat
+
+def w19RowPhase (r : W19Row) : Option W19Phase :=
+  match r.frame.state with
+  | .owned => some (.owned r.frame.owner r.pinned)
+  | .staged => some (.staged r.frame.owner r.dst r.ch r.pinned)
+  | .queued => some (.queued r.sender r.frame.owner r.ch r.pinned)
+  | .free | .reclaimed => none
+
+def w19Abs (rows : List W19Row) : List W19Phase := rows.filterMap w19RowPhase
+
+-- `custody-p` on the row itself: owned and staged frames charge the owner, and a queued
+-- frame charges the name whose tombstone holds the previous generation.
+def w19CustodyP (f : W19Frame) (d : Nat) : Bool :=
+  match f.state, f.tombs d with
+  | .owned, _ | .staged, _ => f.owner == d
+  | .queued, some (_, k) => k + 1 == f.moves
+  | _, _ => false
+
+def w19SrcCustody (d : Nat) (rows : List W19Row) : Nat := rows.countP (fun r => w19CustodyP r.frame d)
+
+-- The T35 guards evaluated on the unified table: the receive quota uses the source's own
+-- tombstone count. Send and commit stamp the caller instance `inst`; quarantine and crash
+-- hand the frame to `kernel`.
+def w19UPlan (q : W19Limits) (kernel : Nat) (rows : List W19Row) (inst : Nat) :
+    W19Edit → W19Row → W19Outcome × W19Row
+  | .send src dst ch, r =>
+      if r.frame.state ≠ .owned ∨ src ≠ r.frame.owner ∨ src = dst then (.denied, r)
+      else if w19Count (.load ch) (w19Abs rows) ≥ q.queueCap then (.limit, r)
+      else (.ok, { r with frame := w19UpdateFrame r.frame (.queue inst dst), ch := ch, sender := src })
+  | .reserve src dst ch, r =>
+      if r.frame.state ≠ .owned ∨ src ≠ r.frame.owner ∨ src = dst then (.denied, r)
+      else if w19Count (.load ch) (w19Abs rows) ≥ q.queueCap ∨
+          w19Count (.pending src) (w19Abs rows) ≥ w19Bound q (.pending src) then (.limit, r)
+      else (.ok, { r with frame := w19UpdateFrame r.frame .stage, dst := dst, ch := ch })
+  | .commit src deliver, r =>
+      if r.frame.state ≠ .staged ∨ src ≠ r.frame.owner then (.denied, r)
+      else if deliver then
+        (.ok, { r with frame := w19UpdateFrame r.frame (.queue inst r.dst), sender := src })
+      else (.ok, { r with frame := w19UpdateFrame r.frame (.quarantine inst kernel) })
+  | .abort src, r =>
+      if r.frame.state ≠ .staged ∨ src ≠ r.frame.owner then (.denied, r)
+      else (.ok, { r with frame := w19UpdateFrame r.frame .abort })
+  | .recv dst ch, r =>
+      if r.frame.state ≠ .queued ∨ dst ≠ r.frame.owner ∨ ch ≠ r.ch then (.empty, r)
+      else if w19SrcCustody dst rows + 1 > w19Bound q (.custody dst) then (.limit, r)
+      else (.ok, { r with frame := w19UpdateFrame r.frame .receive })
+  | .release dom, r =>
+      if r.frame.state ≠ .owned ∨ dom ≠ r.frame.owner then (.denied, r)
+      else (.ok, { r with frame := w19UpdateFrame r.frame .release })
+
+def w19UAt (q : W19Limits) (kernel : Nat) (pre : List W19Row) (r : W19Row) (post : List W19Row)
+    (inst : Nat) (op : W19Edit) : List W19Row × W19Outcome :=
+  let res := w19UPlan q kernel (pre ++ r :: post) inst op r
+  if res.1 = .ok then (pre ++ res.2 :: post, res.1) else (pre ++ r :: post, res.1)
+
+def w19FreshRow (d : Nat) (pinned : Bool) : W19Row := ⟨w19NewFrame d, 0, 0, pinned, 0⟩
+
+def w19UAlloc (q : W19Limits) (rows : List W19Row) (d n : Nat) (pinned : Bool) :
+    List W19Row × W19Outcome :=
+  if n = 0 ∨ n > 16 then (rows, .denied)
+  else if w19SrcCustody d rows + n > w19Bound q (.custody d) ∨
+      (w19Abs rows).length + n > q.frameCap then (rows, .limit)
+  else (rows ++ List.replicate n (w19FreshRow d pinned), .ok)
+
+def w19Held : W19FrameState → Bool
+  | .owned | .staged | .queued => true
+  | .free | .reclaimed => false
+
+-- `crash-fold`: only held frames whose recorded owner is the crashed name are reclaimed.
+def w19CrashRow (d kernel : Nat) (r : W19Row) : W19Row :=
+  if w19Held r.frame.state && r.frame.owner == d then
+    { r with frame := w19UpdateFrame r.frame (.crash kernel) }
+  else r
+
+inductive W19UStep (q : W19Limits) (kernel : Nat) : List W19Row → List W19Row → Prop where
+  | unchanged (rows) : W19UStep q kernel rows rows
+  | alloc (rows d n p) : W19UStep q kernel rows (w19UAlloc q rows d n p).1
+  | edit (pre r post inst op) :
+      W19UStep q kernel (pre ++ r :: post) (w19UAt q kernel pre r post inst op).1
+  | crash (rows d) : W19UStep q kernel rows (rows.map (w19CrashRow d kernel))
+  | evict (pre r post) : w19RowPhase r = none → W19UStep q kernel (pre ++ r :: post) (pre ++ post)
+
+inductive W19UReach (q : W19Limits) (kernel : Nat) : List W19Row → Prop where
+  | boot : W19UReach q kernel []
+  | step : W19UReach q kernel rows → W19UStep q kernel rows rows' → W19UReach q kernel rows'
+
+def W19RowInv (r : W19Row) : Prop :=
+  (w19Live r.frame → W19EarlierTombs r.frame) ∧
+  (r.frame.state = .staged → r.dst ≠ r.frame.owner) ∧
+  (r.frame.state = .queued → r.sender ≠ r.frame.owner ∧ ∀ d, w19CustodyP r.frame d = (r.sender == d))
+
+private theorem w19_abs_split (pre post : List W19Row) (r : W19Row) :
+    w19Abs (pre ++ r :: post) = w19Abs pre ++ (w19RowPhase r).toList ++ w19Abs post := by
+  cases h : w19RowPhase r <;> simp [w19Abs, List.filterMap_append, h]
+
+private theorem w19_custodyP_iff (f : W19Frame) (d : Nat) (h : f.state = .queued) :
+    w19CustodyP f d = true ↔ w19QueuedCharge f d := by
+  unfold w19CustodyP w19QueuedCharge
+  rw [h]
+  cases f.tombs d with
+  | none => simp
+  | some pair =>
+    obtain ⟨i, k⟩ := pair
+    simp only [beq_iff_eq, true_and]
+    exact ⟨fun hk => ⟨i, k, rfl, hk⟩, fun ⟨_, _, he, hk⟩ => by cases he; exact hk⟩
+
+private theorem w19_custody_row (r : W19Row) (hr : W19RowInv r) (d : Nat) :
+    w19CustodyP r.frame d = ((w19RowPhase r).map (w19Counts (.custody d))).getD false := by
+  cases hs : r.frame.state
+  case queued => rw [(hr.2.2 hs).2 d]; simp [w19RowPhase, hs, w19Counts]
+  all_goals simp [w19RowPhase, w19CustodyP, w19Counts, hs]
+
+private theorem w19_src_custody (rows : List W19Row) (h : ∀ r ∈ rows, W19RowInv r) (d : Nat) :
+    w19SrcCustody d rows = w19Count (.custody d) (w19Abs rows) := by
+  induction rows with
+  | nil => rfl
+  | cons r rows ih =>
+    have e := w19_abs_split [] rows r
+    simp only [List.nil_append] at e
+    have ih' := ih (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    simp only [w19SrcCustody, w19Count, List.countP_cons] at ih' ⊢
+    rw [e, w19_custody_row r (h r (List.mem_cons_self ..)) d, ih']
+    cases w19RowPhase r <;> simp [w19Abs, List.countP_cons]
+
+private theorem w19_uplan_dead (q : W19Limits) (kernel : Nat) (rows : List W19Row) (inst : Nat)
+    (op : W19Edit) (r : W19Row) (h : w19RowPhase r = none) : (w19UPlan q kernel rows inst op r).1 ≠ .ok := by
+  cases hs : r.frame.state <;> simp [w19RowPhase, hs] at h <;> cases op <;> simp [w19UPlan, hs]
+
+-- A queued row produced by a send or commit: the stamp makes the sender the unique charge.
+private theorem w19_queue_row (r : W19Row) (inst dst src : Nat) (hr : W19RowInv r)
+    (hl : w19Live r.frame) (hsrc : src = r.frame.owner) (hne : r.frame.owner ≠ dst) (ch : Nat) :
+    W19RowInv { r with frame := w19UpdateFrame r.frame (.queue inst dst), ch := ch, sender := src } := by
+  have old := hr.1 hl
+  obtain ⟨hwrite, _, hearly⟩ := w19_queue_stamp r.frame inst dst hne old
+  refine ⟨fun _ => hearly, fun h => by simp [w19UpdateFrame] at h, fun _ => ⟨?_, fun d => ?_⟩⟩
+  · simp only [w19UpdateFrame]; omega
+  · subst hsrc
+    show w19CustodyP (w19UpdateFrame r.frame (.queue inst dst)) d = (r.frame.owner == d)
+    unfold w19CustodyP
+    rw [hwrite d]
+    by_cases hd : d = r.frame.owner
+    · subst hd; simp [w19UpdateFrame]
+    · simp only [hd, ite_false]
+      have hb : (r.frame.owner == d) = false := by simp; exact Ne.symm hd
+      cases ht : r.frame.tombs d with
+      | none => rw [hb]; rfl
+      | some pair =>
+        obtain ⟨i, k⟩ := pair
+        have := old d i k ht
+        show (k + 1 == r.frame.moves + 1) = (r.frame.owner == d)
+        rw [hb]; simp; omega
+
+private theorem w19_plan_ok {q : W19Limits} {kernel : Nat} {rows : List W19Row} {inst : Nat}
+    {op : W19Edit} {r r' : W19Row} {ph : W19Phase} (hp : w19UPlan q kernel rows inst op r = (.ok, r'))
+    (ha : w19Plan q (w19Abs rows) op ph = (.ok, (w19RowPhase r').toList)) (hi : W19RowInv r') :
+    w19Plan q (w19Abs rows) op ph = ((w19UPlan q kernel rows inst op r).1,
+      if (w19UPlan q kernel rows inst op r).1 = .ok then
+        (w19RowPhase (w19UPlan q kernel rows inst op r).2).toList else []) ∧
+    ((w19UPlan q kernel rows inst op r).1 = .ok → W19RowInv (w19UPlan q kernel rows inst op r).2) := by
+  rw [hp, ha]; exact ⟨rfl, fun _ => hi⟩
+
+private theorem w19_plan_fail {q : W19Limits} {kernel : Nat} {rows : List W19Row} {inst : Nat}
+    {op : W19Edit} {r : W19Row} {ph : W19Phase} (out : W19Outcome) (hne : out ≠ .ok)
+    (hp : w19UPlan q kernel rows inst op r = (out, r))
+    (ha : w19Plan q (w19Abs rows) op ph = (out, [])) :
+    w19Plan q (w19Abs rows) op ph = ((w19UPlan q kernel rows inst op r).1,
+      if (w19UPlan q kernel rows inst op r).1 = .ok then
+        (w19RowPhase (w19UPlan q kernel rows inst op r).2).toList else []) ∧
+    ((w19UPlan q kernel rows inst op r).1 = .ok → W19RowInv (w19UPlan q kernel rows inst op r).2) := by
+  rw [hp, ha]; exact ⟨by simp [hne], fun h => absurd h hne⟩
+
+-- Each guarded unified edit yields the T35 outcome, abstracts to T35's replacement rows on
+-- success, and preserves the row invariant.
+private theorem w19_uplan_abs (q : W19Limits) (kernel : Nat) (rows : List W19Row) (inst : Nat)
+    (op : W19Edit) (r : W19Row) (ph : W19Phase) (hph : w19RowPhase r = some ph) (hr : W19RowInv r)
+    (hc : ∀ d, w19SrcCustody d rows = w19Count (.custody d) (w19Abs rows)) :
+    w19Plan q (w19Abs rows) op ph = ((w19UPlan q kernel rows inst op r).1,
+      if (w19UPlan q kernel rows inst op r).1 = .ok then
+        (w19RowPhase (w19UPlan q kernel rows inst op r).2).toList else []) ∧
+    ((w19UPlan q kernel rows inst op r).1 = .ok → W19RowInv (w19UPlan q kernel rows inst op r).2) := by
+  have live : w19Live r.frame := by
+    constructor <;> intro h <;> simp [w19RowPhase, h] at hph
+  have dead : ∀ (f : W19Frame), f.state = .free ∨ f.state = .reclaimed → W19RowInv { r with frame := f } :=
+    fun f hf => ⟨fun hl => by cases hf <;> simp_all [w19Live], fun h => by cases hf <;> simp_all,
+      fun h => by cases hf <;> simp_all⟩
+  cases hs : r.frame.state <;> simp [w19RowPhase, hs] at hph <;> subst hph
+  · cases op with
+    | send src dst ch =>
+      by_cases h1 : src ≠ r.frame.owner ∨ src = dst
+      · exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs, h1]) (by simp [w19Plan, h1])
+      · have hsrc : src = r.frame.owner := Decidable.of_not_not (not_or.mp h1).1
+        have hnd : r.frame.owner ≠ dst := hsrc ▸ (not_or.mp h1).2
+        subst hsrc
+        by_cases h2 : w19Count (.load ch) (w19Abs rows) ≥ q.queueCap
+        · exact w19_plan_fail .limit (by decide) (by simp [w19UPlan, hs, hnd, h2])
+            (by simp [w19Plan, hnd, h2])
+        · exact w19_plan_ok (by simp [w19UPlan, hs, hnd, h2])
+            (by simp [w19Plan, hnd, h2, w19RowPhase, w19UpdateFrame])
+            (w19_queue_row r inst dst _ hr live rfl hnd ch)
+    | reserve src dst ch =>
+      by_cases h1 : src ≠ r.frame.owner ∨ src = dst
+      · exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs, h1]) (by simp [w19Plan, h1])
+      · have hsrc : src = r.frame.owner := Decidable.of_not_not (not_or.mp h1).1
+        have hnd : r.frame.owner ≠ dst := hsrc ▸ (not_or.mp h1).2
+        subst hsrc
+        by_cases h2 : w19Count (.load ch) (w19Abs rows) ≥ q.queueCap ∨
+            w19Count (.pending r.frame.owner) (w19Abs rows) ≥ w19Bound q (.pending r.frame.owner)
+        · exact w19_plan_fail .limit (by decide) (by simp [w19UPlan, hs, hnd, h2])
+            (by simp [w19Plan, hnd, h2])
+        · exact w19_plan_ok (r' := { r with frame := w19UpdateFrame r.frame .stage, dst := dst, ch := ch })
+            (by simp [w19UPlan, hs, hnd, h2]) (by simp [w19Plan, hnd, h2, w19RowPhase, w19UpdateFrame])
+            ⟨fun _ => hr.1 live, fun _ => Ne.symm hnd, fun h => by simp [w19UpdateFrame] at h⟩
+    | release dom =>
+      by_cases h1 : dom ≠ r.frame.owner
+      · exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs, h1]) (by simp [w19Plan, h1])
+      · have hd : dom = r.frame.owner := Decidable.of_not_not h1
+        subst hd
+        exact w19_plan_ok (r' := { r with frame := w19UpdateFrame r.frame .release })
+          (by simp [w19UPlan, hs]) (by simp [w19Plan, w19RowPhase, w19UpdateFrame]) (dead _ (Or.inl rfl))
+    | recv dst ch => exact w19_plan_fail .empty (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | commit src deliver =>
+      exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | abort src => exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+  · have hdst := hr.2.1 hs
+    cases op with
+    | commit src deliver =>
+      by_cases h1 : src ≠ r.frame.owner
+      · exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs, h1]) (by simp [w19Plan, h1])
+      · have hsrc : src = r.frame.owner := Decidable.of_not_not h1
+        subst hsrc
+        cases deliver with
+        | true =>
+          exact w19_plan_ok (by simp [w19UPlan, hs])
+            (by simp [w19Plan, w19RowPhase, w19UpdateFrame])
+            (w19_queue_row r inst r.dst _ hr live rfl (Ne.symm hdst) r.ch)
+        | false =>
+          exact w19_plan_ok (r' := { r with frame := w19UpdateFrame r.frame (.quarantine inst kernel) })
+            (by simp [w19UPlan, hs]) (by simp [w19Plan, w19RowPhase, w19UpdateFrame]) (dead _ (Or.inr rfl))
+    | abort src =>
+      by_cases h1 : src ≠ r.frame.owner
+      · exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs, h1]) (by simp [w19Plan, h1])
+      · have hsrc : src = r.frame.owner := Decidable.of_not_not h1
+        subst hsrc
+        refine w19_plan_ok (r' := { r with frame := w19UpdateFrame r.frame .abort })
+          (by simp [w19UPlan, hs]) (by simp [w19Plan, w19RowPhase, w19UpdateFrame])
+          ⟨fun _ d i k ht => ?_, fun h => by simp [w19UpdateFrame] at h, fun h => by simp [w19UpdateFrame] at h⟩
+        have := hr.1 live d i k ht
+        simp only [w19UpdateFrame]; omega
+    | send src dst ch =>
+      exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | reserve src dst ch =>
+      exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | release dom => exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | recv dst ch => exact w19_plan_fail .empty (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+  · cases op with
+    | recv dst ch =>
+      by_cases h1 : dst ≠ r.frame.owner ∨ ch ≠ r.ch
+      · exact w19_plan_fail .empty (by decide) (by simp [w19UPlan, hs, h1]) (by simp [w19Plan, h1])
+      · have hd : dst = r.frame.owner := Decidable.of_not_not (not_or.mp h1).1
+        have hch : ch = r.ch := Decidable.of_not_not (not_or.mp h1).2
+        subst hd hch
+        by_cases h2 : w19SrcCustody r.frame.owner rows + 1 > w19Bound q (.custody r.frame.owner)
+        · exact w19_plan_fail .limit (by decide) (by simp [w19UPlan, hs, h2])
+            (by simp [w19Plan, ← hc, h2])
+        · exact w19_plan_ok (r' := { r with frame := w19UpdateFrame r.frame .receive })
+            (by simp [w19UPlan, hs, h2]) (by simp [w19Plan, ← hc, h2, w19RowPhase, w19UpdateFrame])
+            ⟨fun _ => hr.1 live, fun h => by simp [w19UpdateFrame] at h,
+              fun h => by simp [w19UpdateFrame] at h⟩
+    | send src dst ch =>
+      exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | reserve src dst ch =>
+      exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | commit src deliver =>
+      exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | abort src => exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+    | release dom => exact w19_plan_fail .denied (by decide) (by simp [w19UPlan, hs]) (by simp [w19Plan])
+
+private theorem w19_abs_fresh (d : Nat) (p : Bool) (n : Nat) :
+    w19Abs (List.replicate n (w19FreshRow d p)) = List.replicate n (.owned d p) := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    have h1 : w19RowPhase (w19FreshRow d p) = some (.owned d p) := rfl
+    simp only [w19Abs, List.replicate_succ, List.filterMap_cons, h1] at ih ⊢
+    rw [ih]
+
+private theorem w19_abs_crash (d kernel : Nat) (rows : List W19Row) :
+    w19Abs (rows.map (w19CrashRow d kernel)) = (w19Abs rows).filter (fun f => w19RecordedOwner f != d) := by
+  induction rows with
+  | nil => rfl
+  | cons r rows ih =>
+    simp only [List.map_cons, w19Abs, List.filterMap_cons] at ih ⊢
+    cases hs : r.frame.state <;> by_cases ho : r.frame.owner = d <;>
+      simp [w19CrashRow, w19RowPhase, w19Held, hs, ho, w19UpdateFrame, w19RecordedOwner, ih]
+
+private theorem w19_src_split (d : Nat) (pre post : List W19Row) (r : W19Row) :
+    w19SrcCustody d (pre ++ r :: post) = w19SrcCustody d (pre ++ post) + if w19CustodyP r.frame d then 1 else 0 := by
+  simp only [w19SrcCustody, List.countP_append, List.countP_cons]; omega
+
+-- Step-level simulation: every unified step is a T35 step of the abstraction.
+private theorem w19_ustep_refines (q : W19Limits) (kernel : Nat) {rows rows' : List W19Row}
+    (hinv : ∀ r ∈ rows, W19RowInv r) (h : W19UStep q kernel rows rows') :
+    (∀ r ∈ rows', W19RowInv r) ∧ W19Step q (⟨w19Abs rows, ()⟩ : W19State Unit) ⟨w19Abs rows', ()⟩ := by
+  have hc := w19_src_custody rows hinv
+  cases h with
+  | unchanged => exact ⟨hinv, .unchanged _⟩
+  | alloc _ d n p =>
+    have he : (⟨w19Abs (w19UAlloc q rows d n p).1, ()⟩ : W19State Unit) =
+        (w19Alloc q ⟨w19Abs rows, ()⟩ d n p ()).1 := by
+      unfold w19UAlloc w19Alloc
+      rw [hc d]
+      split
+      · rfl
+      split
+      · rfl
+      · have hf := w19_abs_fresh d p n
+        simp only [w19Abs] at hf
+        simp [w19Abs, List.filterMap_append, hf]
+    refine ⟨?_, he ▸ .alloc _ d n p ()⟩
+    unfold w19UAlloc
+    split
+    · exact hinv
+    split
+    · exact hinv
+    intro r hr
+    rcases List.mem_append.mp hr with hr | hr
+    · exact hinv r hr
+    · rw [List.eq_of_mem_replicate hr]
+      exact ⟨fun _ _ _ _ h => by simp [w19FreshRow, w19NewFrame] at h,
+        fun h => by simp [w19FreshRow, w19NewFrame] at h, fun h => by simp [w19FreshRow, w19NewFrame] at h⟩
+  | edit pre r post inst op =>
+    have hr := hinv r (by simp)
+    cases hph : w19RowPhase r with
+    | none =>
+      have hno := w19_uplan_dead q kernel (pre ++ r :: post) inst op r hph
+      have e : (w19UAt q kernel pre r post inst op).1 = pre ++ r :: post := by simp [w19UAt, hno]
+      rw [e]
+      exact ⟨hinv, .unchanged _⟩
+    | some ph =>
+      obtain ⟨hplan, hnew⟩ := w19_uplan_abs q kernel (pre ++ r :: post) inst op r ph hph hr hc
+      have hfs : w19Abs (pre ++ r :: post) = w19Abs pre ++ ph :: w19Abs post := by
+        simp [w19_abs_split, hph]
+      have key : (w19At q (w19Abs pre) ph (w19Abs post) op () ()).1 =
+          ⟨w19Abs (w19UAt q kernel pre r post inst op).1, ()⟩ := by
+        unfold w19At w19UAt
+        rw [← hfs]
+        simp only [hplan]
+        by_cases hok : (w19UPlan q kernel (pre ++ r :: post) inst op r).1 = .ok <;>
+          simp [hok, w19_abs_split, hph]
+      refine ⟨?_, ?_⟩
+      · intro x hx
+        unfold w19UAt at hx
+        by_cases hok : (w19UPlan q kernel (pre ++ r :: post) inst op r).1 = .ok
+        · simp only [hok, ite_true] at hx
+          rcases List.mem_append.mp hx with hx | hx
+          · exact hinv x (by simp [hx])
+          · rcases List.mem_cons.mp hx with hx | hx
+            · exact hx ▸ hnew hok
+            · exact hinv x (by simp [hx])
+        · simp only [hok, ite_false] at hx
+          exact hinv x hx
+      · rw [hfs, ← key]
+        exact .edit _ _ _ _ _ _
+  | crash _ d =>
+    refine ⟨?_, ?_⟩
+    · intro x hx
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+      unfold w19CrashRow
+      split
+      · exact ⟨fun h => by simp [w19UpdateFrame, w19Live] at h, fun h => by simp [w19UpdateFrame] at h,
+          fun h => by simp [w19UpdateFrame] at h⟩
+      · exact hinv y hy
+    · rw [w19_abs_crash]
+      exact .crash _ d ()
+  | evict pre r post hdead =>
+    refine ⟨fun x hx => hinv x ?_, ?_⟩
+    · rcases List.mem_append.mp hx with h | h <;> simp [h]
+    · have e : w19Abs (pre ++ post) = w19Abs (pre ++ r :: post) := by
+        rw [w19_abs_split, hdead]; simp [w19Abs, List.filterMap_append]
+      rw [e]
+      exact .unchanged _
+
+private theorem w19_ureach (q : W19Limits) (kernel : Nat) {rows : List W19Row}
+    (h : W19UReach q kernel rows) :
+    (∀ r ∈ rows, W19RowInv r) ∧ W19Reach q () (⟨w19Abs rows, ()⟩ : W19State Unit) := by
+  induction h with
+  | boot => exact ⟨(fun _ h => by simp at h), W19Reach.boot⟩
+  | step _ hs ih =>
+    have := w19_ustep_refines q kernel ih.1 hs
+    exact ⟨this.1, .step ih.2 this.2⟩
+
+private theorem w19_crash_custody (kernel d : Nat) (rows : List W19Row) (h : ∀ r ∈ rows, W19RowInv r) :
+    w19SrcCustody d (rows.map (w19CrashRow d kernel)) =
+      rows.countP (fun r => r.frame.state == .queued && r.sender == d) := by
+  induction rows with
+  | nil => rfl
+  | cons r rows ih =>
+    have hr := h r (by simp)
+    have ih' := ih (fun x hx => h x (by simp [hx]))
+    simp only [w19SrcCustody, List.map_cons, List.countP_cons] at ih' ⊢
+    rw [ih']
+    congr 1
+    cases hs : r.frame.state
+    case queued =>
+      obtain ⟨hne, hcp⟩ := hr.2.2 hs
+      by_cases ho : r.frame.owner = d
+      · have : r.sender ≠ d := ho ▸ hne
+        simp [w19CrashRow, w19Held, hs, ho, w19UpdateFrame, w19CustodyP, this]
+      · simp [w19CrashRow, w19Held, hs, ho, hcp]
+    all_goals by_cases ho : r.frame.owner = d <;>
+      simp [w19CrashRow, w19Held, hs, ho, w19UpdateFrame, w19CustodyP]
+
+/-- T35<->T36 bridge: every unified step, including quota rejection, send, reserve, commit,
+    quarantine, abort, receive, release, crash and eviction, is a T35 step of the live
+    projection. On every reachable unified table the source's tombstone count equals T35's
+    charge, so the T35 bounds hold for it, and each queued frame is charged to exactly one
+    name: its recorded sender. That charge survives the sender's crash and ends only when
+    the frame is received or its receiver crashes. -/
+theorem sdk_custody_tombstone_refinement (q : W19Limits) (kernel : Nat) :
+    (∀ rows rows', (∀ r ∈ rows, W19RowInv r) → W19UStep q kernel rows rows' →
+      (∀ r ∈ rows', W19RowInv r) ∧ W19Step q (⟨w19Abs rows, ()⟩ : W19State Unit) ⟨w19Abs rows', ()⟩) ∧
+    (∀ rows, W19UReach q kernel rows →
+      W19Reach q () (⟨w19Abs rows, ()⟩ : W19State Unit) ∧ (w19Abs rows).length ≤ q.frameCap ∧
+      (∀ d, w19SrcCustody d rows = w19Count (.custody d) (w19Abs rows) ∧
+        w19SrcCustody d rows ≤ w19Quota q.frameCap q.domFrames) ∧
+      (∀ r ∈ rows, r.frame.state = .queued →
+        r.sender ≠ r.frame.owner ∧ ∀ d, (w19QueuedCharge r.frame d ↔ d = r.sender)) ∧
+      (∀ d, w19SrcCustody d (rows.map (w19CrashRow d kernel)) =
+        rows.countP (fun r => r.frame.state == .queued && r.sender == d))) ∧
+    (∀ pre r post inst, r.frame.state = .queued →
+      w19SrcCustody r.frame.owner (pre ++ r :: post) ≥ w19Bound q (.custody r.frame.owner) →
+      w19UAt q kernel pre r post inst (.recv r.frame.owner r.ch) = (pre ++ r :: post, .limit)) ∧
+    (∀ pre r post inst, W19UReach q kernel (pre ++ r :: post) → r.frame.state = .queued →
+      w19SrcCustody r.frame.owner (pre ++ r :: post) < w19Bound q (.custody r.frame.owner) →
+      let res := w19UAt q kernel pre r post inst (.recv r.frame.owner r.ch)
+      res.2 = .ok ∧
+      w19SrcCustody r.frame.owner res.1 = w19SrcCustody r.frame.owner (pre ++ r :: post) + 1 ∧
+      w19SrcCustody r.sender res.1 + 1 = w19SrcCustody r.sender (pre ++ r :: post)) ∧
+    (∀ r d, r.frame.state = .queued → w19CustodyP (w19CrashRow r.frame.owner kernel r).frame d = false) := by
+  refine ⟨fun _ _ hinv h => w19_ustep_refines q kernel hinv h, ?_, ?_, ?_, ?_⟩
+  · intro rows hreach
+    obtain ⟨hinv, habs⟩ := w19_ureach q kernel hreach
+    have hc := w19_src_custody rows hinv
+    obtain ⟨hlen, hquota⟩ := (sdk_frame_custody_conserved q ()).1 _ habs
+    refine ⟨habs, hlen, fun d => ⟨hc d, hc d ▸ hquota d⟩, ?_, fun d => w19_crash_custody kernel d rows hinv⟩
+    intro r hr hs
+    obtain ⟨hne, hcp⟩ := (hinv r hr).2.2 hs
+    refine ⟨hne, fun d => ?_⟩
+    rw [← w19_custodyP_iff _ d hs, hcp d, beq_iff_eq]
+    exact eq_comm
+  · intro pre r post inst hs hge
+    have : w19Bound q (.custody r.frame.owner) < w19SrcCustody r.frame.owner (pre ++ r :: post) + 1 := by omega
+    simp [w19UAt, w19UPlan, hs, this]
+  · intro pre r post inst hreach hs hlt
+    obtain ⟨hinv, _⟩ := w19_ureach q kernel hreach
+    obtain ⟨hne, hcp⟩ := (hinv r (by simp)).2.2 hs
+    have hn : ¬ w19SrcCustody r.frame.owner (pre ++ r :: post) + 1 > w19Bound q (.custody r.frame.owner) := by
+      omega
+    have hplan : w19UPlan q kernel (pre ++ r :: post) inst (.recv r.frame.owner r.ch) r =
+        (.ok, { r with frame := w19UpdateFrame r.frame .receive }) := by
+      simp [w19UPlan, hs, hn]
+    have hown : ∀ d, w19CustodyP (w19UpdateFrame r.frame .receive) d = (r.frame.owner == d) :=
+      fun _ => rfl
+    dsimp only
+    simp only [w19UAt, hplan, ite_true]
+    refine ⟨by simp, ?_, ?_⟩
+    · rw [w19_src_split r.frame.owner pre post { r with frame := w19UpdateFrame r.frame .receive },
+        w19_src_split r.frame.owner pre post r]
+      simp only [hown, hcp]
+      simp [hne]
+    · rw [w19_src_split r.sender pre post { r with frame := w19UpdateFrame r.frame .receive },
+        w19_src_split r.sender pre post r]
+      simp only [hown, hcp]
+      simp [Ne.symm hne]
+  · intro r d hs
+    have e : w19CrashRow r.frame.owner kernel r = { r with frame := w19UpdateFrame r.frame (.crash kernel) } := by
+      simp [w19CrashRow, w19Held, hs]
+    rw [e]
+    rfl
+
+/- T38: `vec-push` appends one element; on a full ring `ref-audit` first takes the tail.
+   The event type is arbitrary: formatting and the size of an individual line are separate. -/
+def w19AuditPush (ring : List E) (entry : E) : List E :=
+  (if ring.length < 64 then ring else ring.tail) ++ [entry]
+
+def w19Recent (events : List E) : List E := events.drop (events.length - 64)
+
+private theorem w19_recent_push (seen : List E) (e : E) :
+    w19AuditPush (w19Recent seen) e = w19Recent (seen ++ [e]) := by
+  unfold w19AuditPush w19Recent
+  rw [List.length_drop, List.length_append, List.length_singleton,
+    List.drop_append_of_le_length (by omega : seen.length + 1 - 64 ≤ seen.length)]
+  split
+  · congr 2
+    omega
+  · rw [← List.drop_add_one_eq_tail_drop]
+    congr 2
+    omega
+
+private theorem w19_recent_fold (seen events : List E) :
+    events.foldl w19AuditPush (w19Recent seen) = w19Recent (seen ++ events) := by
+  induction events generalizing seen with
+  | nil => simp
+  | cons e events ih =>
+    rw [List.foldl_cons, w19_recent_push, ih]
+    simp
+
+-- One suspended host import record, as `xa-be-wasm-restore-imp-rec` reads it back: the
+-- record's own shadow-stack position, then the saved `$fp`, arena depth, FFI cleanup
+-- head and c-str top (offsets 8, 16, 24 and 32).
+structure W19ImportRec where
+  shadowDepth : Nat
+  framePtr : Nat
+  arenaMark : Nat
+  ffiMark : Nat
+  cstrTop : Nat
+  deriving DecidableEq
+
+-- Transient execution state, field by field: `imports` is the `$imp_rec` chain (innermost
+-- first), `shadowDepth` is `$ssp` below `xa-be-wasm-shadow-hi`, `framePtr` is `$fp`,
+-- `arenas` is the with-arena stack (depth at TC[65496]), `ffiChain` is the FFI cleanup
+-- list (head at TC[70064]), `cstrTop` is TC[70080] and `active` is the in-wasm flag
+-- `$act`. Heap objects, the GC-rooted FFI state slot and host-held snapshots are not
+-- scratch, and nothing here models erasing linear memory.
+structure W19Scratch where
+  imports : List W19ImportRec := []
+  shadowDepth : Nat := 0
+  framePtr : Nat := 0
+  arenas : List Nat := []
+  ffiChain : List Nat := []
+  cstrTop : Nat := 0
+  active : Bool := false
+  deriving DecidableEq
+
+structure W19Wasm (S K : Type) where
+  scratch : W19Scratch
+  hostSnapshot : Option S
+  serviceRoot : Option K
+
+-- `rt_arena_unwind_to_depth` and `rt_ffi_cleanup_unwind`: pop the innermost record until
+-- only `mark` records remain. A stack at or below its mark is left alone, as the guarded
+-- calls in `xa-be-wasm-unwind-arena-to` and `xa-be-wasm-unwind-ffi-to` skip it.
+def w19UnwindTo (mark : Nat) : List Nat → List Nat
+  | [] => []
+  | x :: rest => if rest.length < mark then x :: rest else w19UnwindTo mark rest
+
+-- `rt_wasm_reset_state`: with no suspended import record, return to the idle baseline;
+-- otherwise roll back to the innermost record's marks, which need not be zero. Both
+-- branches clear `$act`; neither pops an import record.
+def w19ResetState (s : W19Scratch) : W19Scratch :=
+  match s.imports with
+  | [] =>
+    { s with shadowDepth := 0, framePtr := 0, arenas := w19UnwindTo 0 s.arenas,
+             ffiChain := w19UnwindTo 0 s.ffiChain, cstrTop := 0, active := false }
+  | r :: _ =>
+    { s with shadowDepth := r.shadowDepth, framePtr := r.framePtr,
+             arenas := w19UnwindTo r.arenaMark s.arenas, ffiChain := w19UnwindTo r.ffiMark s.ffiChain,
+             cstrTop := r.cstrTop, active := false }
+
+-- The `alien_wasm_reset` export first stores 0 into `$imp_rec`, then runs the reset body.
+def w19WasmReset (s : W19Scratch) : W19Scratch := w19ResetState { s with imports := [] }
+
+def w19RuntimeReset (w : W19Wasm S K) : W19Wasm S K := { w with scratch := w19WasmReset w.scratch }
+
+-- Run a top-level service handler starting from idle. The idle test represents this
+-- model's starting condition, not an extra check in the Wasm export wrapper.
+def w19RunFromIdle (w : W19Wasm S K) (run : K → K × R) : Option (W19Wasm S K × R) :=
+  if w.scratch = {} then w.serviceRoot.map fun k =>
+    let (next, reply) := run k
+    ({ w with serviceRoot := some next }, reply)
+  else none
+
+-- Snapshot `reset` omits the prior state in the browser and calls `os-boot` in the shell.
+-- A normal command with a supplied (validated) snapshot continues from that snapshot.
+def w19SnapshotStep (seed : S) (supplied : Option S) (reboot : Bool) (run : S → S) : S :=
+  let current := supplied.getD seed
+  if reboot then seed else run current
+
+-- A fresh instance has no rooted service. After a workload, os_k_boot on the old
+-- instance returns -6; it is not a substitute for a fresh instance. Wire/manifest errors
+-- and the replay of a successful boot before the first request are outside this projection.
+def w19NewInstance (w : W19Wasm S K) : W19Wasm S K := ⟨{}, w.hostSnapshot, none⟩
+
+def w19BootAfterWork (w : W19Wasm S K) (fresh : K) : W19Wasm S K × Int :=
+  match w.serviceRoot with
+  | none => ({ w with serviceRoot := some fresh }, 0)
+  | some _ => (w, -6)
+
+-- Reference service boot seeds configuration caps and one audit line, not workload data.
+structure W19Workload where
+  caps : List Nat
+  frames : List (Nat × Nat) -- frame ID and generation
+  tombs : List (Nat × Nat) -- domain and instance
+  reservations : List Nat
+  audit : List Nat
+  replies : List Nat
+
+def w19RefBoot (caps : List Nat) (bootEntry : Nat) : W19Workload :=
+  ⟨caps, [], [], [], w19AuditPush [] bootEntry, []⟩
+
+private theorem w19_unwind_drop (mark : Nat) (s : List Nat) :
+    w19UnwindTo mark s = s.drop (s.length - mark) := by
+  induction s with
+  | nil => simp [w19UnwindTo]
+  | cons x rest ih =>
+    simp only [w19UnwindTo, List.length_cons]
+    split
+    · rw [show rest.length + 1 - mark = 0 by omega]; rfl
+    · rw [ih, show rest.length + 1 - mark = (rest.length - mark) + 1 by omega]; rfl
+
+private theorem w19_unwind_mark (top below : List Nat) :
+    w19UnwindTo below.length (top ++ below) = below := by
+  rw [w19_unwind_drop, List.length_append, Nat.add_sub_cancel, List.drop_left]
+
+/-- T38: exact bounded FIFO suffix, mark-bounded and top-level Wasm unwinding, recovery of
+    the next service call, and separation of recovery from a clean application boot. A
+    reset discards neither persistent state slot. -/
+theorem sdk_audit_fifo_and_wasm_recovery :
+    (∀ (seen events : List E),
+      let ring := events.foldl w19AuditPush (w19Recent seen)
+      ring = (seen ++ events).drop ((seen ++ events).length - 64) ∧
+      ring.length = min (seen ++ events).length 64 ∧ ring.length ≤ 64) ∧
+    (∀ (ring : List E) e, ring.length = 64 → w19AuditPush ring e = ring.tail ++ [e]) ∧
+    (∀ mark (s : List Nat), w19UnwindTo mark s = s.drop (s.length - mark)) ∧
+    (∀ (s : List Nat), w19UnwindTo 0 s = []) ∧
+    (∀ (top below : List Nat), w19UnwindTo below.length (top ++ below) = below) ∧
+    (∀ (s : W19Scratch) r rs (topA belowA topF belowF : List Nat), s.imports = r :: rs →
+      s.arenas = topA ++ belowA → belowA.length = r.arenaMark →
+      s.ffiChain = topF ++ belowF → belowF.length = r.ffiMark →
+      w19ResetState s =
+        { s with shadowDepth := r.shadowDepth, framePtr := r.framePtr, arenas := belowA,
+                 ffiChain := belowF, cstrTop := r.cstrTop, active := false }) ∧
+    (∀ (s : W19Scratch), w19WasmReset s = {}) ∧
+    (∀ (w : W19Wasm S K), w19RuntimeReset w = ⟨{}, w.hostSnapshot, w.serviceRoot⟩) ∧
+    (∀ (w : W19Wasm S K) old (run : K → K × R), w.serviceRoot = some old →
+      w19RunFromIdle (w19RuntimeReset w) run = some (⟨{}, w.hostSnapshot, some (run old).1⟩, (run old).2)) ∧
+    (∀ (seed old : S) run, w19SnapshotStep seed (some old) true run = seed ∧
+      w19SnapshotStep seed none false run = run seed) ∧
+    (∀ (w : W19Wasm S K) (fresh : K),
+      w19BootAfterWork (w19NewInstance w) fresh = (⟨{}, w.hostSnapshot, some fresh⟩, 0) ∧
+      (w.serviceRoot.isSome → w19BootAfterWork (w19RuntimeReset w) fresh = (w19RuntimeReset w, -6))) ∧
+    (∀ (w : W19Wasm S W19Workload) caps bootEntry,
+      let booted := w19BootAfterWork (w19NewInstance w) (w19RefBoot caps bootEntry)
+      booted.1.serviceRoot = some ⟨caps, [], [], [], [bootEntry], []⟩) := by
+  have empty : ∀ xs, w19UnwindTo 0 xs = [] := by
+    intro xs
+    rw [w19_unwind_drop, Nat.sub_zero, List.drop_length]
+  have idle (s : W19Scratch) : w19WasmReset s = {} := by
+    simp [w19WasmReset, w19ResetState, empty]
+  have reset (w : W19Wasm S K) : w19RuntimeReset w = ⟨{}, w.hostSnapshot, w.serviceRoot⟩ := by
+    simp [w19RuntimeReset, idle]
+  refine ⟨?_, ?_, w19_unwind_drop, empty, w19_unwind_mark, ?_, idle, reset, ?_,
+    fun _ _ _ => ⟨rfl, rfl⟩, ?_, fun _ _ _ => rfl⟩
+  · intro seen events
+    dsimp only
+    rw [w19_recent_fold]
+    unfold w19Recent
+    simp only [List.length_drop]
+    exact ⟨True.intro, by omega, by omega⟩
+  · intro ring e h
+    simp [w19AuditPush, h]
+  · intro s r rs topA belowA topF belowF hi ha hma hf hmf
+    simp only [w19ResetState, hi, ha, hf, ← hma, ← hmf, w19_unwind_mark]
+  · intro w old run h
+    rw [reset]
+    simp [w19RunFromIdle, h]
+  · intro w fresh
+    refine ⟨rfl, ?_⟩
+    cases h : w.serviceRoot <;> simp [h, w19BootAfterWork, w19RuntimeReset]
+
+/- W19 concrete traces execute the same guards as the general theorems. The auxiliary
+   state is different on tentative success to detect any rejected operation that adopts it. -/
+private def w19EditAt (q : W19Limits) (s : W19State A) (i : Nat) (op : W19Edit) (after : A) :
+    W19State A × W19Outcome :=
+  match s.frames.drop i with
+  | [] => (s, .empty)
+  | f :: r => w19At q (s.frames.take i) f r op s.rest after
+
+private theorem w19_editAt_step (q : W19Limits) (s : W19State A) (i : Nat) (op : W19Edit) (a : A) :
+    W19Step q s (w19EditAt q s i op a).1 := by
+  unfold w19EditAt
+  split
+  · exact .unchanged s
+  rename_i f r he
+  have he' : (⟨s.frames.take i ++ f :: r, s.rest⟩ : W19State A) = s := by
+    rw [← he, List.take_append_drop]
+  have hs := W19Step.edit (q := q) (s.frames.take i) f r op s.rest a
+  rwa [he'] at hs
+
+private def w19Default : W19Limits := {}
+private def w19Empty : W19State Nat := ⟨[], 0⟩
+
+private def w19AllocBlocks (s : W19State Nat) (dom : Nat) : Nat → W19State Nat
+  | 0 => s
+  | n + 1 => (w19Alloc w19Default (w19AllocBlocks s dom n) dom 16 false 0).1
+
+private theorem w19_alloc_blocks_reachable {s : W19State Nat} (h : W19Reach w19Default 0 s) (d n : Nat) :
+    W19Reach w19Default 0 (w19AllocBlocks s d n) := by
+  induction n with
+  | zero => exact h
+  | succ n ih => exact .step ih (.alloc (w19AllocBlocks s d n) d 16 false 0)
+
+private def w19ReserveBlock (s : W19State Nat) (src dst ch start : Nat) : Nat → W19State Nat
+  | 0 => s
+  | n + 1 => (w19EditAt w19Default (w19ReserveBlock s src dst ch start n) (start + n) (.reserve src dst ch) 0).1
+
+private theorem w19_reserve_block_reachable {s : W19State Nat} (h : W19Reach w19Default 0 s)
+    (src dst ch start n : Nat) : W19Reach w19Default 0 (w19ReserveBlock s src dst ch start n) := by
+  induction n with
+  | zero => exact h
+  | succ n ih => exact .step ih (w19_editAt_step w19Default _ _ _ _)
+
+private def w19Dma : W19State Nat := (w19Alloc w19Default w19Empty 1 1 true 0).1
+private def w19Full : W19State Nat :=
+  (w19EditAt w19Default (w19AllocBlocks w19Dma 2 8) 0 (.send 1 2 0) 7).1
+
+private def w19RecvRoom : W19State Nat := (w19EditAt w19Default w19Full 1 (.release 2) 8).1
+
+-- Two domains at their 128-frame quota fill the 256-frame table for everybody else.
+private def w19Table256 : W19State Nat := w19AllocBlocks (w19AllocBlocks w19Empty 1 8) 2 8
+
+private def w19ReserveBase : W19State Nat :=
+  (w19Alloc w19Default (w19Alloc w19Default (w19AllocBlocks w19Empty 1 2) 1 1 false 0).1 2 1 false 0).1
+
+private def w19Capped : W19State Nat := w19ReserveBlock w19ReserveBase 1 3 0 0 32
+private def w19Over64 : W19State Nat :=
+  w19ReserveBlock (w19ReserveBlock (w19AllocBlocks (w19AllocBlocks w19Capped 3 2) 4 2)
+    3 2 0 34 32) 4 2 1 66 1
+
+private def w19TombQueued : W19Frame := w19UpdateFrame (w19NewFrame 1) (.queue 7 2)
+private def w19TombReturned : W19Frame :=
+  w19UpdateFrame (w19UpdateFrame w19TombQueued .receive) (.queue 4 1)
+
+-- Unified-table traces with kernel name 0 and caller instance 7 (receiver instance 3 or 5).
+private def w19UEditAt (q : W19Limits) (rows : List W19Row) (i inst : Nat) (op : W19Edit) :
+    List W19Row × W19Outcome :=
+  match rows.drop i with
+  | [] => (rows, .empty)
+  | r :: post => w19UAt q 0 (rows.take i) r post inst op
+
+private theorem w19_uedit_step (q : W19Limits) (rows : List W19Row) (i inst : Nat) (op : W19Edit) :
+    W19UStep q 0 rows (w19UEditAt q rows i inst op).1 := by
+  unfold w19UEditAt
+  split
+  · exact .unchanged rows
+  rename_i r post he
+  have he' : rows.take i ++ r :: post = rows := by rw [← he, List.take_append_drop]
+  have hs := W19UStep.edit (q := q) (kernel := 0) (rows.take i) r post inst op
+  rwa [he'] at hs
+
+private def w19U1 : List W19Row := (w19UAlloc w19Default [] 1 4 false).1
+private def w19U2 : List W19Row := (w19UEditAt w19Default w19U1 0 7 (.send 1 2 0)).1
+private def w19U3 : List W19Row := (w19UEditAt w19Default w19U2 1 7 (.reserve 1 2 0)).1
+private def w19U4 : List W19Row := (w19UEditAt w19Default w19U3 1 7 (.commit 1 false)).1
+private def w19U5 : List W19Row :=
+  (w19UEditAt w19Default (w19UEditAt w19Default w19U4 2 7 (.reserve 1 2 0)).1 2 7 (.abort 1)).1
+private def w19U6 : List W19Row := (w19UEditAt w19Default w19U5 3 7 (.release 1)).1
+private def w19USenderDown : List W19Row := w19U6.map (w19CrashRow 1 0)
+private def w19UReceiverDown : List W19Row := w19USenderDown.map (w19CrashRow 2 0)
+private def w19UCommit : List W19Row := (w19UEditAt w19Default w19U3 1 7 (.commit 1 true)).1
+
+private def w19UAllocBlocks (rows : List W19Row) (dom : Nat) : Nat → List W19Row
+  | 0 => rows
+  | n + 1 => (w19UAlloc w19Default (w19UAllocBlocks rows dom n) dom 16 false).1
+
+private def w19UTable256 : List W19Row := w19UAllocBlocks (w19UAllocBlocks [] 1 8) 2 8
+
+-- A one-frame quota makes a receiver that already holds one frame full.
+private def w19Q1 : W19Limits := { domFrames := some 1 }
+private def w19UFull : List W19Row :=
+  (w19UEditAt w19Q1 (w19UAlloc w19Q1 (w19UAlloc w19Q1 [] 2 1 false).1 1 1 true).1 1 7 (.send 1 2 0)).1
+private def w19URoom : List W19Row := (w19UEditAt w19Q1 w19UFull 0 3 (.release 2)).1
+
+private def w19DirtyWork : W19Workload := ⟨[99], [(94, 7)], [(1, 7)], [95], [96], [97]⟩
+private def w19FreshWork : W19Workload := w19RefBoot [1] 0
+-- One suspended import record holds the outer marks: one arena and one FFI buffer.
+private def w19DirtyScratch : W19Scratch := ⟨[⟨9, 8, 1, 1, 3⟩], 2, 3, [4, 40], [5, 50], 6, true⟩
+private def w19DirtyWasm : W19Wasm W19Workload W19Workload :=
+  ⟨w19DirtyScratch, some w19DirtyWork, some w19DirtyWork⟩
+
+private def w19ReplyStep (s : W19Workload) : W19Workload × List Nat :=
+  ({ s with replies := s.replies ++ [98] }, s.replies)
+
+private def w19States (rows : List W19Row) : List W19FrameState := rows.map (·.frame.state)
+
+/-- Closed kernel-checked witnesses, including the global table cap, full quotas, every
+    unified edit, sender and receiver crashes, direct use of the default T37 admission
+    result, and the distinction between recovering Wasm execution and replacing the
+    application state. -/
+theorem wave19_nonvacuity_witness :
+    W19FrameReach w19TombReturned (some 2) ∧
+    w19QueuedCharge w19TombReturned 2 ∧ ¬ w19QueuedCharge w19TombReturned 1 ∧
+    W19Reach w19Default 0 w19Full ∧ W19Reach w19Default 0 w19Table256 ∧
+    W19Reach w19Default 0 w19Capped ∧ W19Reach w19Default 0 w19Over64 ∧
+    W19UReach w19Default 0 w19UReceiverDown ∧ W19UReach w19Default 0 w19UCommit ∧
+    W19UReach w19Q1 0 w19UFull ∧
+    w19At w19Default (w19Capped.frames.take 33) (.owned 2 false) (w19Capped.frames.drop 34)
+      (.reserve 2 3 0) 0 99 =
+      (⟨w19Capped.frames.take 33 ++ .staged 2 3 0 false :: w19Capped.frames.drop 34, 99⟩, .ok) ∧
+    w19Quota 256 none = 128 ∧ w19Quota 256 (some 900) = 256 ∧
+    w19Quota 64 none = 32 ∧ w19Quota 64 (some 900) = 64 ∧
+    w19Dma.frames = [.owned 1 true] ∧
+    w19Full.frames.head? = some (.queued 1 2 0 true) ∧
+    w19Count (.custody 1) w19Full.frames = 1 ∧ w19Count (.custody 2) w19Full.frames = 128 ∧
+    w19EditAt w19Default w19Full 0 (.recv 2 0) 99 = (w19Full, .limit) ∧
+    w19EditAt w19Default w19Full 0 (.recv 2 1) 99 = (w19Full, .empty) ∧
+    w19Alloc w19Default w19Full 2 1 false 99 = (w19Full, .limit) ∧
+    w19Alloc w19Default w19Full 2 1 true 99 = (w19Full, .limit) ∧
+    (let r := w19EditAt w19Default w19RecvRoom 0 (.recv 2 0) 99
+     r.2 = .ok ∧ r.1.frames.head? = some (.owned 2 true) ∧ r.1.rest = 99 ∧
+      w19Count (.custody 1) r.1.frames = 0 ∧ w19Count (.custody 2) r.1.frames = 128) ∧
+    (w19Crash w19Full 1 0).frames.head? = some (.queued 1 2 0 true) ∧
+    (w19Crash w19Full 2 0).frames = [] ∧
+    w19Table256.frames.length = 256 ∧ w19Count (.custody 3) w19Table256.frames = 0 ∧
+    w19Alloc w19Default w19Table256 3 1 false 99 = (w19Table256, .limit) ∧
+    w19Alloc w19Default w19Table256 3 1 true 99 = (w19Table256, .limit) ∧
+    (w19Abs w19UTable256).length = 256 ∧ w19SrcCustody 3 w19UTable256 = 0 ∧
+    (w19UAlloc w19Default w19UTable256 3 1 true).2 = .limit ∧
+    w19States (w19UAlloc w19Default w19UTable256 3 1 true).1 = w19States w19UTable256 ∧
+    w19Count (.pending 1) w19Capped.frames = 32 ∧
+    64 - w19Count (.load 0) w19Capped.frames = 32 ∧
+    w19EditAt w19Default w19Capped 32 (.reserve 1 3 1) 99 = (w19Capped, .limit) ∧
+    (w19EditAt w19Default w19Capped 0 (.commit 1 true) 99).1.frames.head? = some (.queued 1 3 0 false) ∧
+    (w19EditAt w19Default w19Capped 0 (.abort 1) 99).1.frames.head? = some (.owned 1 false) ∧
+    w19Count (.pending 1) (w19EditAt w19Default w19Capped 0 (.commit 1 false) 99).1.frames = 31 ∧
+    w19Count (.pending 1) (w19Crash w19Capped 1 0).frames = 0 ∧
+    w19Count (.pending 1) (w19Crash w19Capped 3 0).frames = 32 ∧
+    w19PendingOn 0 w19Over64.frames + w19PendingOn 1 w19Over64.frames = 65 ∧
+    w19EditAt w19Default w19Over64 67 (.reserve 4 2 0) 99 = (w19Over64, .limit) ∧
+    w19States w19U6 = [.queued, .reclaimed, .owned, .free] ∧
+    w19U6.map (fun r => (r.frame.moves, r.frame.tombs 1)) =
+      [(1, some (7, 0)), (0, some (7, 0)), (1, none), (0, none)] ∧
+    w19Abs w19U6 = [.queued 1 2 0 false, .owned 1 false] ∧
+    w19SrcCustody 1 w19U6 = 2 ∧ w19SrcCustody 2 w19U6 = 0 ∧
+    w19States w19USenderDown = [.queued, .reclaimed, .reclaimed, .free] ∧
+    w19Abs w19USenderDown = [.queued 1 2 0 false] ∧ w19SrcCustody 1 w19USenderDown = 1 ∧
+    w19States w19UReceiverDown = [.reclaimed, .reclaimed, .reclaimed, .free] ∧
+    w19Abs w19UReceiverDown = [] ∧ w19SrcCustody 1 w19UReceiverDown = 0 ∧
+    w19Observe ⟨2, 5, .live, ""⟩ true (w19UReceiverDown.head?.map (·.frame)) 1 "f1@1" =
+      some (w19DeniedText "f1@1") ∧
+    w19SrcCustody 1 w19UCommit = 4 ∧
+    (let r := w19UEditAt w19Default w19UCommit 1 3 (.recv 2 0)
+     r.2 = .ok ∧ w19SrcCustody 1 r.1 = 3 ∧ w19SrcCustody 2 r.1 = 1) ∧
+    w19Quota 256 (some 1) = 1 ∧
+    w19States w19UFull = [.owned, .queued] ∧
+    w19SrcCustody 1 w19UFull = 1 ∧ w19SrcCustody 2 w19UFull = 1 ∧
+    (w19UEditAt w19Q1 w19UFull 1 3 (.recv 2 0)).2 = .limit ∧
+    w19States (w19UEditAt w19Q1 w19UFull 1 3 (.recv 2 0)).1 = [.owned, .queued] ∧
+    (w19UEditAt w19Q1 w19URoom 1 3 (.recv 2 0)).2 = .ok ∧
+    w19Observe ⟨1, 7, .live, ""⟩ true (some w19TombQueued) 0 "f1@0" = some (w19MovedText "f1@0") ∧
+    w19Observe ⟨1, 8, .live, ""⟩ true (some w19TombQueued) 0 "f1@0" = some (w19DeniedText "f1@0") ∧
+    w19Observe ⟨1, 7, .live, ""⟩ true (some w19TombQueued) 1 "f1@1" = some (w19DeniedText "f1@1") ∧
+    w19Observe ⟨3, 7, .live, ""⟩ true (some w19TombQueued) 0 "f1@0" =
+      w19Observe ⟨3, 7, .live, ""⟩ true none 0 "f1@0" ∧
+    w19Observe (w19Gate (some (5, .running)) 2 4) true (some w19TombQueued) 0 "f1@0" =
+      some "ERR_PRINCIPAL: stale domain generation" ∧
+    w19Observe (w19Gate (some (4, .failed)) 2 4) true (some w19TombQueued) 0 "f1@0" =
+      some "ERR_STATE: 2 is FAILED" ∧
+    w19Observe (w19Gate (some (4, .failed)) 2 4) false none 9 "!" = some "ERR_STATE: 2 is FAILED" ∧
+    w19Observe (w19Gate (some (4, .running)) 2 4) false (some w19TombQueued) 0 "!" =
+      some "ERR_ARG: malformed frame handle" ∧
+    w19Observe ⟨1, 7, .live, ""⟩ true (some w19TombReturned) 2 "f1@2" =
+      some "ERR_STATE: frame f1 is queued; call ipc_recv" ∧
+    w19Observe ⟨1, 8, .live, ""⟩ true (some (w19UpdateFrame (w19NewFrame 1) .release)) 0 "f1@0" =
+      some "ERR_MOVED: frame f1 is free" ∧
+    (w19UpdateFrame (w19NewFrame 0) (.quarantine 1 0)).tombs 0 = none ∧
+    (w19UpdateFrame (w19NewFrame 1) (.quarantine 7 0)).tombs 1 = some (7, 0) ∧
+    (w19UpdateFrame w19TombQueued (.crash 0)).tombs 1 = some (7, 0) ∧
+    (w19UpdateFrame w19TombQueued (.crash 0)).tombs 2 = none ∧
+    (List.range 64).foldl w19AuditPush [] = List.range 64 ∧
+    (List.range 65).foldl w19AuditPush [] = (List.range 65).tail ∧
+    w19ResetState w19DirtyScratch = ⟨[⟨9, 8, 1, 1, 3⟩], 9, 8, [40], [50], 3, false⟩ ∧
+    w19WasmReset w19DirtyScratch = {} ∧
+    w19RuntimeReset w19DirtyWasm = ⟨{}, some w19DirtyWork, some w19DirtyWork⟩ ∧
+    w19RunFromIdle w19DirtyWasm w19ReplyStep = none ∧
+    ((w19RuntimeReset w19DirtyWasm).serviceRoot.map W19Workload.replies) = some [97] ∧
+    w19RunFromIdle (w19RuntimeReset w19DirtyWasm) w19ReplyStep =
+      some (⟨{}, some w19DirtyWork, some { w19DirtyWork with replies := [97, 98] }⟩, [97]) ∧
+    w19BootAfterWork (w19RuntimeReset w19DirtyWasm) w19FreshWork = (w19RuntimeReset w19DirtyWasm, -6) ∧
+    w19BootAfterWork (w19NewInstance w19DirtyWasm) w19FreshWork = (⟨{}, some w19DirtyWork, some w19FreshWork⟩, 0) ∧
+    w19SnapshotStep w19FreshWork (some w19DirtyWork) true id = w19FreshWork ∧
+    (w19SnapshotStep w19FreshWork (some w19DirtyWork) false id).frames = [(94, 7)] := by
+  have hDma : W19Reach w19Default 0 w19Dma := .step .boot (.alloc w19Empty 1 1 true 0)
+  have hFull : W19Reach w19Default 0 w19Full :=
+    .step (w19_alloc_blocks_reachable hDma 2 8) (w19_editAt_step w19Default _ _ _ _)
+  have hTable : W19Reach w19Default 0 w19Table256 :=
+    w19_alloc_blocks_reachable (w19_alloc_blocks_reachable .boot 1 8) 2 8
+  have hBase : W19Reach w19Default 0 w19ReserveBase :=
+    .step (.step (w19_alloc_blocks_reachable .boot 1 2) (.alloc _ 1 1 false 0)) (.alloc _ 2 1 false 0)
+  have hCap : W19Reach w19Default 0 w19Capped := w19_reserve_block_reachable hBase 1 3 0 0 32
+  have hOver : W19Reach w19Default 0 w19Over64 := w19_reserve_block_reachable
+    (w19_reserve_block_reachable (w19_alloc_blocks_reachable (w19_alloc_blocks_reachable hCap 3 2) 4 2)
+      3 2 0 34 32) 4 2 1 66 1
+  have hSplit : w19Capped = ⟨w19Capped.frames.take 33 ++ .owned 2 false :: w19Capped.frames.drop 34, 0⟩ := by
+    decide +kernel
+  have hCap' : W19Reach w19Default 0
+      ⟨w19Capped.frames.take 33 ++ .owned 2 false :: w19Capped.frames.drop 34, 0⟩ := by
+    rw [← hSplit]; exact hCap
+  have hFair := (sdk_reservation_cap_and_headroom w19Default (0 : Nat)).2.2.2
+    (w19Capped.frames.take 33) (w19Capped.frames.drop 34) 1 2 3 0 false 0 99 (by decide)
+    hCap' (by decide +kernel) (by decide +kernel)
+  have hU6 : W19UReach w19Default 0 w19U6 :=
+    .step (.step (.step (.step (.step (.step (.step .boot (.alloc [] 1 4 false))
+      (w19_uedit_step _ _ _ _ _)) (w19_uedit_step _ _ _ _ _)) (w19_uedit_step _ _ _ _ _))
+      (w19_uedit_step _ _ _ _ _)) (w19_uedit_step _ _ _ _ _)) (w19_uedit_step _ _ _ _ _)
+  have hDown : W19UReach w19Default 0 w19UReceiverDown := .step (.step hU6 (.crash _ 1)) (.crash _ 2)
+  have hCommit : W19UReach w19Default 0 w19UCommit :=
+    .step (.step (.step (.step .boot (.alloc [] 1 4 false)) (w19_uedit_step _ _ _ _ _))
+      (w19_uedit_step _ _ _ _ _)) (w19_uedit_step _ _ _ _ _)
+  have hUFull : W19UReach w19Q1 0 w19UFull :=
+    .step (.step (.step .boot (.alloc [] 2 1 false)) (.alloc _ 1 1 true)) (w19_uedit_step _ _ _ _ _)
+  have hFirst : W19FrameReach w19TombQueued (some 1) :=
+    .step (.queue 7 2) (.alloc 1) (by simp [w19Live, w19NewFrame]) (by intro i d h; cases h; decide)
+  have hRecv : W19FrameReach (w19UpdateFrame w19TombQueued .receive) none :=
+    .step .receive hFirst (by simp [w19Live, w19TombQueued, w19UpdateFrame]) (by intro i d h; cases h)
+  have hReturn : W19FrameReach w19TombReturned (some 2) :=
+    .step (.queue 4 1) hRecv (by simp [w19Live, w19UpdateFrame]) (by intro i d h; cases h; decide)
+  have hLatest : w19QueuedCharge w19TombReturned 2 := ⟨rfl, 4, 1, rfl, rfl⟩
+  have hEarlier : ¬ w19QueuedCharge w19TombReturned 1 := by
+    rintro ⟨_, i, k, ht, hk⟩
+    change some (7, 0) = some (i, k) at ht
+    cases ht
+    exact (by decide : (1 : Nat) ≠ 2) hk
+  refine ⟨hReturn, hLatest, hEarlier, hFull, hTable, hCap, hOver, hDown, hCommit, hUFull, hFair, ?_⟩
+  repeat' apply And.intro
+  all_goals first | decide +kernel | rfl
+
 end AlienOS

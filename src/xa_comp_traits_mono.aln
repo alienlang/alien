@@ -522,13 +522,13 @@
   (let ((ident (xa-tr-ty-ident ty)))
     (cond
       ((> d (xa-tr-depth-cap)) nil)
-      ((and ident (xa-sb-has-p (cat "i:" (cat tlow (cat "|" ident))) ctx)) t)
+      ((and ident (xa-sb-has-p (cat "i:" (xa-tr-k2 tlow ident)) ctx)) t)
       (t (xa-tr-has-pimpl-p tlow ty ctx d)))))
 
 ;; Resolution of one trait obligation through the parameterized impl of the type's own constructor.
 (def xa-tr-has-pimpl-p (tlow ty ctx d)
   (let* ((head (if (and (pairp ty) (xa-proper-list-p ty)) (xa-tr-ty-head ty) nil))
-         (pr (if (null head) nil (xa-avl-get (cat "p:" (cat tlow (cat "|" head))) ctx))))
+         (pr (if (null head) nil (xa-avl-get (cat "p:" (xa-tr-k2 tlow head)) ctx))))
     (if (null pr)
       nil
       (let* ((rec (cdr pr))
@@ -617,19 +617,19 @@
                 p)
           acc)))))
 
-;; Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
-;; type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+;; Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
+;; so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
 (def xa-tr-spec-owner-loop (names acc)
   (if (null names)
     acc
-    (xa-tr-spec-owner-loop (cdr names) (cat acc (cat "|" (car names))))))
+    (xa-tr-spec-owner-loop (cdr names) (cat acc (cat "|" (xa-tr-klen (car names)))))))
 
 ;; Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap
 ;; overflow. `benv` carries the complete type substitution of a parameterized impl's instance, which binds
 ;; every type parameter of its template rather than only the constrained ones; `owner` names the module that
 ;; wrote such an impl, so the generated helper keeps that module's privacy.
 (def xa-tr-enqueue (fnlow spec names tyargs benv owner st)
-  (let* ((okey (xa-tr-spec-owner-loop names fnlow))
+  (let* ((okey (xa-tr-spec-owner-loop names (xa-tr-klen fnlow)))
          (prev (xa-avl-get (cat "s:" spec) (nth 0 st))))
     (cond
       ((and (not (null prev)) (equal (cdr prev) okey)) st)
@@ -815,7 +815,7 @@
   (let ((ident (xa-tr-ty-ident dty)))
     (if (null ident)
       nil
-      (xa-avl-get (cat "im:" (cat tlow (cat "|" (cat ident (cat "|" hn))))) ctx))))
+      (xa-avl-get (cat "im:" (xa-tr-k3 tlow ident hn)) ctx))))
 
 ;; Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. A receiver
 ;; typed by a type parameter is only legal inside a template's abstract check copy, and only when the trait is
@@ -867,7 +867,7 @@
 ;; template's own type variables are shown to cover the impl's element constraints.
 (def xa-tr-rw-bmethod (hn args tps ctx st tlow tdisp tp mrec dty rty)
   (let* ((head (if (and (pairp dty) (xa-proper-list-p dty)) (xa-tr-ty-head dty) nil))
-         (pr (if (null head) nil (xa-avl-get (cat "p:" (cat tlow (cat "|" head))) ctx)))
+         (pr (if (null head) nil (xa-avl-get (cat "p:" (xa-tr-k2 tlow head)) ctx)))
          (_im (cond
                 (pr t)
                 ((and head (xa-trxu-pimpl-refusal tlow (xa-tr-zenc head) ctx))
@@ -934,7 +934,7 @@
 (def xa-tr-chk-abs-loop (traits ty h ctx)
   (cond
     ((null traits) t)
-    ((xa-sb-has-p (cat "p:" (cat (string-downcase (car traits)) (cat "|" h))) ctx)
+    ((xa-sb-has-p (cat "p:" (xa-tr-k2 (string-downcase (car traits)) h)) ctx)
      (xa-tr-chk-abs-loop (cdr traits) ty h ctx))
     (t
      (error (cat "Type error: type " (cat (xa-tr-ty-show ty)

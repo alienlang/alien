@@ -231,6 +231,22 @@
           ((equal tier "O2 retire ZC") "3") ((equal tier "O2 lost NOTIF") "4") ((equal tier "O2 unsubmitted ZC") "5")
           ((equal tier "O2 stalled ZC") "6") (t "0")))))
 
+;; Pick the extra population/cap case for the RSS fixture without altering the ordinary matrix.
+(def- rss-fixture-mode ((tier str)) -> str
+  (cond ((equal tier "O2 explicit nursery") "wide")
+        ((equal tier "O2 odd nursery") "odd")
+        ((equal tier "O2 sparse nursery") "sparse")
+        (t "")))
+
+;; Pin slab geometry and distinguish absent, empty, malformed, and numeric nursery caps.
+(def- rss-fixture-env ((tier str) (mode str)) -> (list (pair str (? str)))
+  (list (cons "ALIEN_ACR_NURSERY_MAX" (cond ((equal mode "wide") "262144")
+                                     ((equal tier "O2 empty nursery cap") "")
+                                     ((equal tier "O2 malformed nursery cap") "auto")
+                                     (t nil)))
+        (cons "ALIEN_ACR_NURSERY_KB" (if (equal mode "odd") "63" "16"))
+        (cons "ALIEN_ACR_TC_CACHE" "1024") (cons "ALIEN_ACR_SLAB" "1") (cons "ALIEN_ACR_GUARD_PAGES" "0")))
+
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
 ;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
 ;; and W=1 cells of t16_guard_headroom; ALIEN_ACR_MAX_LIVE=256 for t42_acr_sessions), recording pass/fail and stdout.
@@ -239,10 +255,12 @@
                             (equal name "t27_large_frame_stack_guard")
                             (and (equal name "t16_guard_headroom") (fx= workers 1))))
          (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
+         (rss-mode (rss-fixture-mode tier))
          ;; t42_acr_sessions counts free live-actor slots, which needs a small ALIEN_ACR_MAX_LIVE.
          (env1 (cond
                  (small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0))
                  ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
+                 ((equal name "t_w14a_rss_scale") (append (rss-fixture-env tier rss-mode) env0))
                  (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
          (t61-p (equal name "t61_acr_darwin_kqueue"))
@@ -337,12 +355,18 @@
                  (append (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")) base-env))
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
+                ((equal tier "O2 old-pool=3M")
+                 (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "3145728") base-env))
+                ((equal tier "O2 tc-cache=0")
+                 (cons (cons "ALIEN_ACR_TC_CACHE" "0") base-env))
                 (t base-env)))
          (flock-mode (and (equal name "t_w12a_dio_flock_mir") (equal tier "O2")
                        (if (fx= workers 4) "cpu" "fair")))
          (args (cond
                  (flock-mode (list "--" flock-mode))
-                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p
+                 ((not (equal rss-mode "")) (list "--" rss-mode))
+                 ((equal tier "O2 old-pool=3M") (list "--" "--idle-trim-cap3m"))
+                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p (equal tier "O2 GC64K")
                       (and (equal name "t_w13d_linux_scale") (equal tier "O2"))) (list "--gc-size" "65536"))
                  (t nil)))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
@@ -487,9 +511,32 @@
                      (u4 (run-acr-matrix-cell (car u1) name "O2 uring send" bin-o2 4 nil verbose (cdr u1)))
                      (p4 (run-acr-matrix-cell (car u4) name "O2 uring pool=0" bin-o2 4 nil verbose (cdr u4))))
                 (car (run-acr-matrix-cell (car p4) name "O2 epoll" bin-o2 4 nil verbose (cdr p4)))))
+             ((equal name "t_w14a_rss_scale")
+              (let* ((wide (run-acr-matrix-cell (car r) name "O2 explicit nursery" bin-o2 4 nil verbose (cdr r)))
+                     (odd (run-acr-matrix-cell (car wide) name "O2 odd nursery" bin-o2 4 nil verbose (cdr wide)))
+                     (sparse (run-acr-matrix-cell (car odd) name "O2 sparse nursery" bin-o2 4 nil verbose (cdr odd)))
+                     (empty (run-acr-matrix-cell (car sparse) name "O2 empty nursery cap" bin-o2 4 nil verbose (cdr sparse))))
+                (car (run-acr-matrix-cell (car empty) name "O2 malformed nursery cap" bin-o2 4 nil verbose (cdr empty)))))
              ((equal name "t65_acr_oldgen_pool_inline_poll")
               (let ((p4 (run-acr-matrix-cell (car r) name "O2 old-pool=0" bin-o2 4 nil verbose (cdr r))))
-                (car p4)))
+                (car (run-acr-matrix-cell (car p4) name "O2 old-pool=3M" bin-o2 1 nil verbose (cdr p4)))))
+             ;; t68: every recv park detaching its TC (grown nurseries must stay warm), GC64K parity, 8 workers.
+             ((equal name "t68_acr_keepalive_nursery_pid_alive")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 tc-cache=0" bin-o2 1 nil verbose (cdr r)))
+                     (c4 (run-acr-matrix-cell (car c1) name "O2 tc-cache=0" bin-o2 4 nil verbose (cdr c1)))
+                     (g4 (run-acr-matrix-cell (car c4) name "O2 GC64K" bin-o2 4 nil verbose (cdr c4))))
+                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
+             ;; t69: medium strbuf nursery jump & scan-loop parity under tc-cache=0, GC64K, and 8 workers.
+             ((equal name "t69_acr_medium_strbuf_nursery")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 tc-cache=0" bin-o2 1 nil verbose (cdr r)))
+                     (c4 (run-acr-matrix-cell (car c1) name "O2 tc-cache=0" bin-o2 4 nil verbose (cdr c1)))
+                     (g4 (run-acr-matrix-cell (car c4) name "O2 GC64K" bin-o2 4 nil verbose (cdr c4))))
+                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
+             ;; t70: asymmetric-barrier TCP hazard pins, direct I/O handoff, close/ABA races, and deferred timeouts.
+             ((equal name "t70_acr_tcp_pin_close_stress")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
+                     (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1))))
+                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -908,6 +955,9 @@
                                  "t65_acr_oldgen_pool_inline_poll"
                                  "t66_acr_uring_p2"
                                  "t67_acr_msg_mag_uring_send"
+                                 "t68_acr_keepalive_nursery_pid_alive"
+                                 "t69_acr_medium_strbuf_nursery"
+                                 "t70_acr_tcp_pin_close_stress"
                                  "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
@@ -980,6 +1030,7 @@
                                     "t63_acr_quic_rfc9001"
                                     "t64_acr_quic_pq_hw_aead"
                                     "t_w8_acr_ffi_hoist_poll"
+                                    "t_acr_o2_ffi_ptr_loop"
                                     "t_w11d_quic_gso_qpack_ku"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
@@ -1026,8 +1077,10 @@
                                     "t_w11e_grpc_bidi_health"
                                     "t_w11e_http_pool_psk"
                                     "t_w13e_browser_pool"
+                                    "t_w14a_rss_scale"
                                     "t_w12e_grpc_h3_psk"
                                     "t_w13h_h3_browser_echo"
+                                    "t_w14b_quic_tx_chunked"
                                     "t_w11e_raft_wal_membership"
                                     "t_w12c_raft_perf"
                                     "t_r98_acr_jtbl_restore" "t_w65_peer_signal"))

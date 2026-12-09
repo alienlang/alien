@@ -1363,6 +1363,7 @@ func xacEmitAirAllowedKeyP(k string) bool {
 		alEqual(k, "o2") ||
 		alEqual(k, "o1-set") ||
 		alEqual(k, "strict-types") ||
+		alEqual(k, "fp-contract") ||
 		alEqual(k, "json") ||
 		alEqual(k, "assemble"))
 }
@@ -1442,7 +1443,9 @@ func xacDoEmitAir(opts XacOpts, selfDir string, t0 int64) int64 {
 							xacEmitAirArgsStr(opts),
 							"--raw",
 						}
-						cmd := func() any { if alTruthy(alGet(opts, "strict-types")) { return append(cmd0, []any{"--strict-types"}) }; return cmd0 }()
+						cmd1 := func() any { if alTruthy(alGet(opts, "strict-types")) { return append(cmd0, []any{"--strict-types"}) }; return cmd0 }()
+						fpc := alGet(opts, "fp-contract")
+						cmd := func() any { if (fpc == nil) { return cmd1 }; return append(cmd1, []any{"--", alCat("--fp-contract=", fpc)}) }()
 						ex := sysExec(cmd, "")
 						rc := nth(0, ex)
 						out := nth(1, ex)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 196 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -384,14 +384,21 @@ func xaCliStrictTypesP() any {
 	}
 }
 
-// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
 	pend := xaNthSafe(7, cflags)
 	mt := xaNthSafe(9, cflags)
 	acr := xaNthSafe(10, cflags)
 	if ((noTc == nil) && (strictTc == nil)) {
 		return cflags
-	} else if (!(acr == nil)) {
+	} else {
+		return xaCflagsKeep11(xaCflagsTcCore(cflags, noTc, strictTc, pend, mt, acr), cflags)
+	}
+}
+
+// Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+func xaCflagsTcCore(cflags any, noTc any, strictTc any, pend any, mt any, acr any) any {
+	if (!(acr == nil)) {
 		return []any{
 			xaNthSafe(0, cflags),
 			xaNthSafe(1, cflags),
@@ -453,6 +460,17 @@ func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
 			pend,
 			true,
 		}
+	}
+}
+
+// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+func xaCflagsKeep11(ncf any, cf any) any {
+	k := xaNthSafe(11, cf)
+	if (k == nil) {
+		return ncf
+	} else {
+		return xaXaoCflagsPut11(ncf, 0, k, nil)
 	}
 }
 
@@ -529,40 +547,78 @@ func xaCmodSdkVer(mod any) any {
 	}
 }
 
-// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+// Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+func xaMtOptsWithStrictCAbi(mo any, strictP any) any {
+	if (strictP == nil) {
+		return mo
+	} else {
+		return []any{
+			func() any { if pairp(mo) { return xaNthSafe(0, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(1, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(2, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(3, mo) }; return "" }(),
+			func() any { if pairp(mo) { return xaNthSafe(4, mo) }; return 0 }(),
+			func() any { if pairp(mo) { return xaNthSafe(5, mo) }; return 0 }(),
+			func() any { if pairp(mo) { return xaNthSafe(6, mo) }; return nil }(),
+			true,
+		}
+	}
+}
+
+// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+// !caps: (!io !try)
+func xaMtOptsMkCli(tgtDesc any, outObjP any, libModeP any, libPrefix any, minos any, sdkVer any, lseMode any) any {
+	return xaMtOptsWithStrictCAbi(
+		xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode),
+		xaFfiCliStrictCAbiP(),
+	)
+}
+
+// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+func xaCmodStrictCAbiP(mod any) any {
+	mo := xaCmodMtOpts(mod)
+	return (pairp(mo) && (!(xaNthSafe(7, mo) == nil)))
+}
+
+// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 func xaCflagsWithMt(cflags any, mtOpts any) any {
 	if (mtOpts == nil) {
 		return cflags
 	} else {
 		acr := xaNthSafe(10, cflags)
-		if (!(acr == nil)) {
-			return []any{
-				xaNthSafe(0, cflags),
-				xaNthSafe(1, cflags),
-				xaNthSafe(2, cflags),
-				xaNthSafe(3, cflags),
-				xaNthSafe(4, cflags),
-				xaNthSafe(5, cflags),
-				xaNthSafe(6, cflags),
-				xaNthSafe(7, cflags),
-				xaNthSafe(8, cflags),
-				mtOpts,
-				acr,
-			}
-		} else {
-			return []any{
-				xaNthSafe(0, cflags),
-				xaNthSafe(1, cflags),
-				xaNthSafe(2, cflags),
-				xaNthSafe(3, cflags),
-				xaNthSafe(4, cflags),
-				xaNthSafe(5, cflags),
-				xaNthSafe(6, cflags),
-				xaNthSafe(7, cflags),
-				xaNthSafe(8, cflags),
-				mtOpts,
-			}
-		}
+		return xaCflagsKeep11(
+			func() any {
+				if (!(acr == nil)) {
+					return []any{
+						xaNthSafe(0, cflags),
+						xaNthSafe(1, cflags),
+						xaNthSafe(2, cflags),
+						xaNthSafe(3, cflags),
+						xaNthSafe(4, cflags),
+						xaNthSafe(5, cflags),
+						xaNthSafe(6, cflags),
+						xaNthSafe(7, cflags),
+						xaNthSafe(8, cflags),
+						mtOpts,
+						acr,
+					}
+				} else {
+					return []any{
+						xaNthSafe(0, cflags),
+						xaNthSafe(1, cflags),
+						xaNthSafe(2, cflags),
+						xaNthSafe(3, cflags),
+						xaNthSafe(4, cflags),
+						xaNthSafe(5, cflags),
+						xaNthSafe(6, cflags),
+						xaNthSafe(7, cflags),
+						xaNthSafe(8, cflags),
+						mtOpts,
+					}
+				}
+			}(),
+			cflags,
+		)
 	}
 }
 
@@ -571,24 +627,27 @@ func xaCmodAcrPreemptP(mod any) any {
 	return (!(xaNthSafe(10, xaCmodCflags(mod)) == nil))
 }
 
-// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 func xaCmodWithAcrPreempt(mod any) any {
 	cf := xaCmodCflags(mod)
 	return xaCmodSetCflags(
 		mod,
-		[]any{
-			xaNthSafe(0, cf),
-			xaNthSafe(1, cf),
-			xaNthSafe(2, cf),
-			xaNthSafe(3, cf),
-			xaNthSafe(4, cf),
-			xaNthSafe(5, cf),
-			xaNthSafe(6, cf),
-			xaNthSafe(7, cf),
-			xaNthSafe(8, cf),
-			xaNthSafe(9, cf),
-			true,
-		},
+		xaCflagsKeep11(
+			[]any{
+				xaNthSafe(0, cf),
+				xaNthSafe(1, cf),
+				xaNthSafe(2, cf),
+				xaNthSafe(3, cf),
+				xaNthSafe(4, cf),
+				xaNthSafe(5, cf),
+				xaNthSafe(6, cf),
+				xaNthSafe(7, cf),
+				xaNthSafe(8, cf),
+				xaNthSafe(9, cf),
+				true,
+			},
+			cf,
+		),
 	)
 }
 
@@ -600,19 +659,22 @@ func xaTraceCacheRetcounts(mod any) any {
 		cf := xaCmodCflags(mod)
 		return xaCmodSetCflags(
 			mod,
-			xaCflagsWithTc(
-				[]any{
-					nth(0, cf),
-					nth(1, cf),
-					nth(2, cf),
-					nth(3, cf),
-					xaTraceRetcounts(mod),
-					xaNthSafe(5, cf),
-					nil,
-					xaNthSafe(7, cf),
-				},
-				xaNthSafe(6, cf),
-				xaNthSafe(8, cf),
+			xaCflagsKeep11(
+				xaCflagsWithTc(
+					[]any{
+						nth(0, cf),
+						nth(1, cf),
+						nth(2, cf),
+						nth(3, cf),
+						xaTraceRetcounts(mod),
+						xaNthSafe(5, cf),
+						nil,
+						xaNthSafe(7, cf),
+					},
+					xaNthSafe(6, cf),
+					xaNthSafe(8, cf),
+				),
+				cf,
 			),
 		)
 	}
@@ -2121,6 +2183,35 @@ func xaParAddEventDefs(evts any, tbl any, acc any) any {
 	}
 }
 
+// Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+// local
+func xaParPackStrWord(s any, lo any, hi any, shift any, acc any) any {
+	if (lo >= hi) {
+		return acc
+	} else {
+		return xaParPackStrWord(
+			s,
+			alWrap((lo + 1)),
+			hi,
+			alWrap((shift + 8)),
+			(acc | alWrap(alShl(alAt(s, lo), shift))),
+		)
+	}
+}
+
+// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+// local
+func xaParPackStr(s any, pos any, cacc any, revIdx any, pkFwd any, relsFwd any) any {
+	if (pos <= 0) {
+		return xaParPackCacc(cacc, revIdx, pkFwd, relsFwd)
+	} else {
+		k := func() any { if (pos >= 6) { return 6 }; return pos }()
+		lo := alWrap((pos - k))
+		w := xaParPackStrWord(s, lo, pos, 0, alWrap(alShl(k, 56)))
+		return xaParPackStr(s, lo, cacc, alWrap((revIdx + 1)), alCons(w, pkFwd), relsFwd)
+	}
+}
+
 // Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 func xaParPackCacc(cacc any, revIdx any, pkFwd any, relsFwd any) any {
 	if (cacc == nil) {
@@ -2134,6 +2225,8 @@ func xaParPackCacc(cacc any, revIdx any, pkFwd any, relsFwd any) any {
 				alCons(0, pkFwd),
 				alCons(alCons(revIdx, el), relsFwd),
 			)
+		} else if stringp(el) {
+			return xaParPackStr(el, alLen(el), alTail(cacc), revIdx, pkFwd, relsFwd)
 		} else {
 			return xaParPackCacc(alTail(cacc), alWrap((revIdx + 1)), alCons(el, pkFwd), relsFwd)
 		}

@@ -34,7 +34,7 @@ SECTIONS {
     } :data
     ASSERT(__bss_end <= 0x400000, "kernel data overlaps the Alien-S leaves")
     ASSERT(__alien_leaves_vma == 0x4000b0 || __alien_leaves_vma == 0x4000c0, "unexpected Alien-S leaves VMA")
-    .alien.leaves __alien_leaves_vma : { *(.alien.leaves) } :leaves
+    .alien.leaves __alien_leaves_vma : { *(.alien.leaves) . = ALIGN(16); *(.alien.isa) . = ALIGN(16); *(.alien.capstone) } :leaves
     __alien_leaves_end = .;
     ASSERT(__alien_leaves_end <= 0x600000, "Alien-S leaves exceed their 2 MiB W^X window")
     __image_end = .;

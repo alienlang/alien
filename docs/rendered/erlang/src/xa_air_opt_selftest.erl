@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0]).
+-export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0, xa_air_opt_st_scan_iv_selftest/0, xa_air_wproof_selftest/0, xa_air_wproof_st_fails/2]).
 
 %% Self-test helper looking up an optimized function record by name in an AIR module.
 xa_air_opt_st_find_fn(Mod, Fname) ->
@@ -2172,7 +2172,8 @@ xa_air_opt_st_ffi_mv_checks() ->
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_diamond_p(), "w10b-join-diamond-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
-        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept")
+        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept"),
+        xa_air_opt_st_check(al_null(xa_air_wproof_selftest()), "w13c-wproof")
     ].
 
 %% Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
@@ -2518,7 +2519,7 @@ xa_air_opt_selftest() ->
     Fails = (xa_air_opt_st_collect_fails(
     (Checks ++ (xa_air_opt_st_loop_rp8c3_checks() ++ xa_air_opt_st_w6c_checks())),
     nil
-) ++ (xa_air_opt_licm_selftest() ++ (xa_air_opt_kb_selftest() ++ (xa_air_opt_loop_selftest() ++ (xa_air_opt_lv_selftest() ++ (xa_air_sroa_selftest() ++ xa_air_ipa_selftest())))))),
+) ++ (xa_air_opt_licm_selftest() ++ (xa_air_opt_kb_selftest() ++ (xa_air_opt_loop_selftest() ++ (xa_air_opt_lv_selftest() ++ (xa_air_sroa_selftest() ++ (xa_air_ipa_selftest() ++ xa_air_opt_st_scan_iv_selftest()))))))),
     case (Fails =:= nil orelse Fails =:= []) of
         true -> [true, "xa-air-opt-selftest", al_wrap((xa_list_len(Checks) + 2))];
         false -> [nil, "xa-air-opt-selftest", Fails]
@@ -3177,6 +3178,306 @@ xa_air_sroa_bx_selftest() ->
                 ],
                 nil
             )
+    end.
+
+%% Fixtures for l.i64.to.ptr CSE, GVN l.le threading, loop-IV Tarski interval prover, and 4x scan-loop unrolling.
+% local
+xa_air_opt_st_scan_iv_src() ->
+    ("(air-module st_scan_iv (attrs privileged)\n" ++ "  (func si_i2p_cse ((b i64)) -> (i64) (attrs (effects read write) noguard no-tc)\n" ++ "    (block entry ((b i64)) (= (p1 ptr) (l.i64.to.ptr b)) (l.store (type i64) p1 (i 0) (i 7))\n" ++ "      (= (p2 ptr) (l.i64.to.ptr b)) (= (v i64) (l.load (type i64) p2 (i 8))) (ret v)))\n" ++ "  (func si_i2p_sp ((b i64) (x val)) -> (i64) (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((b i64) (x val)) (= (p1 ptr) (l.i64.to.ptr b)) (= (v1 i64) (l.load (type i64) p1 (i 0)))\n" ++ "      (= (r val) (call.rt (sym rt_b_cons) x x)) (= (p2 ptr) (l.i64.to.ptr b))\n" ++ "      (= (v2 i64) (l.load (type i64) p2 (i 8))) (= (s i64) (l.add v1 v2)) (ret s)))\n" ++ "  (func si_iv_bce ((b i64) (n i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n" ++ "    (block entry ((b i64) (n i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n" ++ "      (br bad er ok))\n" ++ "    (block er () (ret (i -1)))\n" ++ "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp (i 0) (i 0))))\n" ++ "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n" ++ "    (block trp () (attrs cold) (trap (sym bounds)))\n" ++ "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n" ++ "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n" ++ "    (block dn ((res i64)) (ret res)))\n" ++ "  (func si_iv_neg_keep ((b i64) (n i64) (i0 i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n" ++ "    (block entry ((b i64) (n i64) (i0 i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n" ++ "      (br bad er ok))\n" ++ "    (block er () (ret (i -1)))\n" ++ "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp i0 (i 0))))\n" ++ "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n" ++ "    (block trp () (attrs cold) (trap (sym bounds)))\n" ++ "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n" ++ "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n" ++ "    (block dn ((res i64)) (ret res)))\n" ++ "  (func si_ctz_nn ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n" ++ "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (lp (i 0))))\n" ++ "    (block lp ((off i64)) (attrs loop-header) (= (w i64) (l.load (type i64) p off))\n" ++ "      (= (ne b1) (l.ne w (i -1))) (br ne hit nxt))\n" ++ "    (block hit () (= (sh i64) (l.shl off (i 3))) (= (nw i64) (l.xor w (i -1)))\n" ++ "      (= (tz i64) (l.ctz nw)) (= (r i64) (l.add sh tz)) (jump (chk r)))\n" ++ "    (block nxt () (= (o2 i64) (l.add off (i 8))) (= (go b1) (l.le o2 (i 1016))) (br go (lp o2) miss))\n" ++ "    (block miss () (ret (i -3)))\n" ++ "    (block chk ((v i64)) (= (neg b1) (l.lt v (i 0))) (br neg miss (ok v)))\n" ++ "    (block ok ((v2 i64)) (ret v2)))\n" ++ "  (func si_gvn_le_jt ((x i64) (y i64)) -> (i64) (attrs (effects) noguard no-tc)\n" ++ "    (block entry ((x i64) (y i64)) (= (c0 b1) (l.le x (i 4064))) (br c0 b1 jn))\n" ++ "    (block b1 () (= (c1 b1) (l.eq y (i 0))) (br c1 ret0 jn))\n" ++ "    (block ret0 () (ret (i 0)))\n" ++ "    (block jn () (= (c2 b1) (l.le x (i 4064))) (br c2 t2 f2))\n" ++ "    (block t2 () (ret (i 1)))\n" ++ "    (block f2 () (ret (i 2))))\n" ++ "  (func si_scan_u4 ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n" ++ "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n" ++ "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n" ++ "    (block body () (= (w0 i64) (l.load (type i64) p g)) (= (g1 i64) (l.add g (i 8)))\n" ++ "      (= (w1 i64) (l.load (type i64) p g1)) (= (o0 i64) (l.or w0 w1))\n" ++ "      (= (z b1) (l.eq o0 (i 0))) (br z lat hit))\n" ++ "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n" ++ "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n" ++ "    (block dn ((r i64)) (ret r)))\n" ++ "  (func si_scan_vol_keep ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n" ++ "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n" ++ "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n" ++ "    (block body () (= (w0 i64) (l.load (type i64) p g) (attr volatile t))\n" ++ "      (= (z b1) (l.eq w0 (i 0))) (br z lat hit))\n" ++ "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n" ++ "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n" ++ "    (block dn ((r i64)) (ret r)))\n" ++ "  (func si_irred_keep ((b i64) (n i64) (f i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n" ++ "    (block entry ((b i64) (n i64) (f i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 100)))\n" ++ "      (br bad er ok))\n" ++ "    (block er () (ret (i -1)))\n" ++ "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp disp))\n" ++ "    (block trp () (attrs cold) (trap (sym bounds)))\n" ++ "    (block disp () (= (cf b1) (l.eq f (i 0))) (br cf (ba i) (bb (i 200))))\n" ++ "    (block ba ((x i64)) (= (lt10 b1) (l.lt x (i 10))) (br lt10 (bb (i 500)) (hdr x)))\n" ++ "    (block bb ((y i64)) (= (gt300 b1) (l.gt y (i 300))) (br gt300 (ba y) (dn y)))\n" ++ "    (block dn ((r i64)) (ret r)))\n" ++ "  (func si_same_tgt_keep ((c i64)) -> (i64) (attrs (effects) noguard no-tc)\n" ++ "    (block entry ((c i64)) (= (b b1) (l.eq c (i 0))) (br b (jn (i 0)) (jn (i 100))))\n" ++ "    (block jn ((x i64)) (= (lt b1) (l.lt x (i 10))) (br lt t1 f1))\n" ++ "    (block t1 () (ret (i 1)))\n" ++ "    (block f1 () (ret (i 2))))\n" ++ "  (func si_gvn_attr_keep ((x i64)) -> (i64) (attrs (effects) noguard no-tc)\n" ++ "    (block entry ((x i64)) (= (c1 b1) (l.le x (i 10)) (attr ct secret))\n" ++ "      (= (c2 b1) (l.le x (i 10)) (attr ct secret)) (br c1 b1 b2))\n" ++ "    (block b1 () (br c2 t1 f1))\n" ++ "    (block b2 () (ret (i 0)))\n" ++ "    (block t1 () (ret (i 1)))\n" ++ "    (block f1 () (ret (i 2)))))\n").
+
+%% Unit checks for signed 64-bit interval arithmetic overflow guards at +-2^62 and INT64_MIN/MAX.
+% local
+xa_air_opt_st_srng_binop_checks() ->
+    P62 = 4611686018427387904,
+    N62 = -4611686018427387904,
+    Imax = 9223372036854775807,
+    Imin = -9223372036854775808,
+    [
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(nil, al_cons(0, P62), al_cons(0, (P62 - 1))) =:= al_cons(0, Imax)),
+            "srng-add-2p62-ok"
+        ),
+        xa_air_opt_licm_st_check(
+            al_null(xa_air_opt_l_dp_srng_binop(nil, al_cons(0, P62), al_cons(0, P62))),
+            "srng-add-2p62-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(nil, al_cons(N62, 0), al_cons(N62, 0)) =:= al_cons(Imin, 0)),
+            "srng-add-n2p62-ok"
+        ),
+        xa_air_opt_licm_st_check(
+            al_null(xa_air_opt_l_dp_srng_binop(nil, al_cons(Imin, 0), al_cons(-1, 0))),
+            "srng-add-imin-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(true, al_cons(-1, -1), al_cons(Imin, Imin)) =:= al_cons(Imax, Imax)),
+            "srng-sub-imin-ok"
+        ),
+        xa_air_opt_licm_st_check(
+            al_null(xa_air_opt_l_dp_srng_binop(true, al_cons(0, 0), al_cons(Imin, Imin))),
+            "srng-sub-imin-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            al_null(xa_air_opt_l_dp_srng_binop(true, al_cons(-2, 0), al_cons(0, Imax))),
+            "srng-sub-imax-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            al_null(xa_air_opt_l_dp_srng_binop(nil, al_cons(10, 5), al_cons(0, 1))),
+            "srng-inv-lo-hi-reject"
+        )
+    ].
+
+%% Regression checks for l.i64.to.ptr CSE, GVN l.le threading, loop-IV BCE/ctz proofs, and 4x scan unrolling.
+xa_air_opt_st_scan_iv_selftest() ->
+    Pr = xa_air_parse_str(xa_air_opt_st_scan_iv_src()),
+    case al_truthy(xa_air_err_p(Pr)) of
+        true -> [("scan-iv-parse: " ++ al_str(al_cdr(Pr)))];
+        false ->
+            M0 = al_cdr(Pr),
+            V0 = xa_air_verify_mod_opts(M0, true),
+            Lo = xa_air_opt_l_mod(M0),
+            M = case al_truthy(xa_air_err_p(Lo)) of
+                true -> nil;
+                false -> al_cdr(Lo)
+            end,
+            V1 = case (M =:= nil orelse M =:= []) of
+                true -> [nil, nil];
+                false -> xa_air_verify_mod_opts(M, true)
+            end,
+            FCse = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_i2p_cse")
+            end,
+            FSp = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_i2p_sp")
+            end,
+            FBce = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_iv_bce")
+            end,
+            FNeg = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_iv_neg_keep")
+            end,
+            FCtz = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_ctz_nn")
+            end,
+            FGjt = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_gvn_le_jt")
+            end,
+            FU4 = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_scan_u4")
+            end,
+            FVol = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_scan_vol_keep")
+            end,
+            FIrr = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_irred_keep")
+            end,
+            FSame = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_same_tgt_keep")
+            end,
+            FAttr = case (M =:= nil orelse M =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn(M, "si_gvn_attr_keep")
+            end,
+            xa_air_opt_licm_st_fails(
+                ([
+                    xa_air_opt_licm_st_check((not al_null(al_car(V0))), "scan-iv-in-verify"),
+                    xa_air_opt_licm_st_check((not al_null(al_car(V1))), "scan-iv-out-verify"),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FCse) of
+                            true ->
+                                (xa_air_opt_st_count_op(FCse, "l.i64.to.ptr") =:= 1);
+                            false -> nil
+                        end,
+                        "scan-iv-i2p-cse"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FSp) of
+                            true ->
+                                (xa_air_opt_st_count_op(FSp, "l.i64.to.ptr") =:= 2);
+                            false -> nil
+                        end,
+                        "scan-iv-i2p-sp-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FBce) of true -> (xa_air_opt_st_count_op(FBce, "l.ugt") =:= 0); false -> nil end,
+                        "scan-iv-bce-folded"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FNeg) of true -> (xa_air_opt_st_count_op(FNeg, "l.ugt") =:= 1); false -> nil end,
+                        "scan-iv-neg-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FCtz) of true -> (xa_air_opt_st_count_op(FCtz, "l.lt") =:= 0); false -> nil end,
+                        "scan-iv-ctz-nn-folded"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FGjt) of true -> (xa_air_opt_st_count_op(FGjt, "l.le") =:= 1); false -> nil end,
+                        "scan-iv-gvn-le-jt"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FU4) of true -> (xa_air_opt_st_count_op(FU4, "l.load") =:= 10); false -> nil end,
+                        "scan-iv-unroll4"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FVol) of true -> (xa_air_opt_st_count_op(FVol, "l.load") =:= 1); false -> nil end,
+                        "scan-iv-vol-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FIrr) of true -> (xa_air_opt_st_count_op(FIrr, "l.ugt") =:= 1); false -> nil end,
+                        "scan-iv-irred-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FSame) of true -> (xa_air_opt_st_count_op(FSame, "l.lt") =:= 1); false -> nil end,
+                        "scan-iv-same-tgt-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        case al_truthy(FAttr) of true -> (xa_air_opt_st_count_op(FAttr, "l.le") =:= 2); false -> nil end,
+                        "scan-iv-gvn-attr-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (xa_be_x64_drop_dead_blks(
+                            [[0, "fn"], [5, "e", 10], [4, 0, 1], [21], [4, 0, 99], [21], [0, 10], [4, 0, 2], [21]],
+                            nil
+                        ) =:= [[0, "fn"], [5, "e", 10], [4, 0, 1], [21], [0, 10], [4, 0, 2], [21]]),
+                        "x64-ddb-unlabeled-bs"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (xa_be_x64_drop_dead_blks(
+                            [
+                                [0, "fn"],
+                                [5, "e", 100000],
+                                [0, 1],
+                                [4, 0, 1],
+                                [21],
+                                [4, 0, 99],
+                                [21],
+                                [0, 100000],
+                                [4, 0, 2],
+                                [21]
+                            ],
+                            nil
+                        ) =:= [[0, "fn"], [5, "e", 100000], [0, 1], [4, 0, 1], [21], [0, 100000], [4, 0, 2], [21]]),
+                        "x64-ddb-unlabeled-map"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (xa_be_x64_drop_dead_blks(
+                            [[0, "fn"], [4, 0, 1], [21], [0, 70000], [4, 0, 7], [21]],
+                            al_put(#{}, 70000, true)
+                        ) =:= [[0, "fn"], [4, 0, 1], [21], [0, 70000], [4, 0, 7], [21]]),
+                        "x64-ddb-ref0-kept"
+                    )
+                ] ++ xa_air_opt_st_srng_binop_checks()),
+                (xa_air_opt_su_selftest() ++ xa_air_opt_kd_selftest())
+            )
+    end.
+
+%% W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+%% its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+%% substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+%% address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+%% peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+xa_air_wproof_selftest() ->
+    Site = "      (tailcall (sym __air_u_f) a b d))",
+    W1 = [[0, "w12", [1 | [al_cons(1, 1)]]]],
+    W2 = [[0, "w12", [2 | [al_cons(1, 1)]]]],
+    Tw = [[0 | [1 | [al_cons(1, 1)]]]],
+    FOk = xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", Site)),
+    F3 = xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", Site)),
+    W3 = [[0, "w3", [1 | [al_cons(1, 1)]]]],
+    Cs = [
+        al_cons("pos", xa_air_wproof_st_case_p(FOk, W1, nil, true, nil)),
+        al_cons("other-value", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", Site)),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("polarity", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "bad ok", "", Site)),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("constant", xa_air_wproof_st_case_p(FOk, W2, nil, nil, "f")),
+        al_cons("substitution", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("kill", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "      (= (k val) (call (sym g) a))\n", Site)),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("no-clause", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_strip(xa_air_wproof_st_attach(FOk, W1)),
+            nil,
+            true,
+            nil,
+            "f"
+        )),
+        al_cons("user-name", begin
+            L = xa_air_wproof_l_check(FOk),
+            ((xa_air_wproof_st_callee(L, "ok") =:= "__air_u_f") andalso
+                al_null(xa_air_wproof_verify_mod([FOk], nil)))
+        end),
+        al_cons("w3-twin", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(F3, Tw), W3, nil, true, nil)),
+        al_cons("w3-checked", xa_air_wproof_st_case_p(F3, W3, nil, nil, "f")),
+        al_cons("w3-constant", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(F3, Tw), W2, nil, nil, "f")),
+        al_cons("w3-peer", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(F3, [[0 | [1 | [al_cons(2, 1)]]]]), W3, nil, nil, "f")),
+        al_cons("partners", ((xa_air_wproof_partner("__air_u_f") =:= "f") andalso
+            (xa_air_wproof_partner("__air_lamu_f_f64") =:= "__air_lam_f_f64"))),
+        al_cons("u2", al_pairp(xa_air_wproof_verify_mod(
+            [
+                xa_air_wproof_st_fn(
+                    xa_air_wproof_st_src(
+                        "s",
+                        "ok bad",
+                        "      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+                        "      (ret k))"
+                    )
+                ),
+                xa_air_wproof_st_callee_twin()
+            ],
+            nil
+        ))),
+        al_cons("cert-parse", al_null(al_car(xa_air_parse_str(
+            xa_air_wproof_st_src(
+                "s",
+                "ok bad",
+                "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+                "      (ret k))"
+            )
+        )))),
+        al_cons("bounds", xa_air_wproof_st_bounds_p()),
+        al_cons("peer-drop", xa_air_wproof_st_peer_drop_p())
+    ],
+    xa_air_wproof_st_fails(Cs, nil).
+
+%% Labels of the failing `(label . ok)` cases of `cs`.
+xa_air_wproof_st_fails(Cs, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(al_cdr(al_car(Cs))) of
+            true -> xa_air_wproof_st_fails(al_cdr(Cs), Acc);
+            false -> xa_air_wproof_st_fails(al_cdr(Cs), al_cons(al_car(al_car(Cs)), Acc))
+        end
     end.
 
 %% Alien semantics helpers

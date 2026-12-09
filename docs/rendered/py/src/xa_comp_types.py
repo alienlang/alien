@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -186,10 +186,15 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
 # or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
 # `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 # A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
-# narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+# narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+# its erased base (`xa-typ-pred-refine-nt`).
 def xa_typ_pred_refine_one(tp, tgt):
     if (al_truthy(xa_sym_lit_p(tgt)) or (pairp(tgt) and al_eq(head(tgt), sym("sym-not")))):
         return xa_sym_mono_refine(tp, tgt)
+    elif al_truthy(xa_nt_code_p(tp)):
+        return xa_typ_pred_refine_nt(tp, tgt)
+    elif (al_truthy(xa_typ_is_opt_p(tp)) and al_truthy(xa_nt_code_p(xa_typ_opt_inner(tp)))):
+        return xa_typ_pred_refine_nt(xa_typ_opt_inner(tp), tgt)
     elif al_equal(tgt, "f64"):
         if (al_equal(tp, 1) or
             (stringp(tp) and
@@ -217,6 +222,26 @@ def xa_typ_pred_refine_one(tp, tgt):
             return 1
         elif al_truthy(xa_str_in(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")):
             return 1
+        else:
+            return sym("dead")
+
+# Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+# predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+# stays itself (never the bare scalar, which would drop its identity) when its representation class
+# (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+# only when the class cannot.
+def xa_typ_pred_refine_nt(c, tgt):
+    cls = xa_nt_code_cls(c)
+    if al_equal(cls, "o"):
+        return c
+    elif al_equal(tgt, "f64"):
+        if al_equal(cls, "f"):
+            return c
+        else:
+            return sym("dead")
+    else:
+        if al_equal(cls, "i"):
+            return c
         else:
             return sym("dead")
 
@@ -808,7 +833,7 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
     elif al_equal(hn0, "__xa_future"):
         return xa_typ_cont("future", kstk, state)
     elif al_truthy(xa_nt_cast_head_p(hn0)):
-        return xa_typ_cont(xa_nt_cast_code(args, nth(2, state)), kstk, state)
+        return xa_typ_cont(xa_nt_cast_code(args, nth(2, state), head(state)), kstk, state)
     elif (not (xa_sb_has_p(hn0, env) is None)):
         return xa_typ_cont(0, kstk, state)
     elif al_truthy(xa_sb_has_p(hn0, nth(5, state))):
@@ -1369,8 +1394,11 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
         return 1
     elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "u8-vec-len", "u8-vec-sum"))):
         return "u8-vec"
-    elif ((al_equal(argc, 2) and al_equal(hn, "u8-vec-ref")) or
-        (al_equal(argc, 3) and al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-find")))):
+    elif ((al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) or
+        (al_equal(argc, 3) and
+            al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) or
+        (al_equal(argc, 4) and al_equal(hn, "u8-vec-fill"))):
         if al_equal(idx, 0):
             return "u8-vec"
         else:
@@ -1384,6 +1412,23 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return 1
         else:
             return "str"
+    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy-str-2d")):
+        if al_equal(idx, 0):
+            return "u8-vec"
+        elif al_equal(idx, 4):
+            return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy")):
+        if (al_equal(idx, 0) or al_equal(idx, 2)):
+            return "u8-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-blit-2d")):
+        if (al_equal(idx, 0) or al_equal(idx, 3)):
+            return "u8-vec"
+        else:
+            return 1
     else:
         return None
 
@@ -1516,7 +1561,8 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                         return 1
             elif ((al_equal(argc, 4) and al_equal(hn, "bytes-find-byte-in")) or
                 (al_equal(argc, 3) and
-                    al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))):
+                    al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws"))) or
+                (al_equal(argc, 2) and al_equal(hn, "bytes-find-html-special"))):
                 if al_equal(idx, 0):
                     return "str"
                 else:
@@ -1589,7 +1635,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             if (al_equal(argc, 2) and al_equal(idx, 1) and al_equal(hn, "at")):
                 return 1
             else:
-                return 0
+                return xa_word_arg_type(hn, argc, idx)
         else:
             return 0
 
@@ -2602,7 +2648,9 @@ def xa_gtyp_sym_type(low, st0):
         return xa_norm_sym_type(low)
 
 # Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
-# `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
+# `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
+# to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name; in
+# a type argument slot its generic type uses as a vector length or row, a shadowed implicit parameter stays itself.
 def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
     if ((rawt is None) or al_equal(rawt, 0)):
         return xa_gtyp_raw_cont(None, tmap, st0, kstk)
@@ -2643,8 +2691,12 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
             return xa_gtyp_raw_cont(tail(thit), tmap, st0, kstk)
         else:
             alltp = xa_sb_get_val(" ?all_tparams", st0)
-            if al_truthy(xa_sb_has_p(low, alltp)):
+            if (xa_sb_has_p(low, alltp) is None):
+                return xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(low, st0)), tmap, st0, kstk)
+            elif (xa_tparam_shadowed_p(low, st0, True) is None):
                 return xa_gtyp_raw_cont(["tp", low], tmap, st0, kstk)
+            elif al_truthy(xa_gtyp_lr_slot_p(kstk, st0)):
+                return xa_gtyp_raw_cont(xa_gtyp_lr_term(low, tmap), tmap, st0, kstk)
             else:
                 return xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(low, st0)), tmap, st0, kstk)
     elif (pairp(rawt) and symbolp(head(rawt))):
@@ -2774,6 +2826,16 @@ def xa_gtyp_skolem_tmap(tps, acc):
     else:
         return xa_gtyp_skolem_tmap(tail(tps), xa_avl_put(head(tps), ["tp", head(tps)], acc))
 
+# Rigid map of the plain (non-effect) parameters of type metadata `tm` (` ?typmeta:<n>`) for reading the raw field
+# types of an instance whose arguments are unknown: each stays the declaration's own parameter even where a declared
+# nullary type shares its name. Nil for a non-generic declaration.
+def xa_gtyp_tm_own_tmap(tm):
+    tps = (None if ((tm is None) or (pairp(nth(1, tm)) is None)) else xa_nt_plain_tps(nth(1, tm), None))
+    if (tps is None):
+        return None
+    else:
+        return xa_gtyp_skolem_tmap(tps, None)
+
 # Instantiates a list of raw surface type expressions under a type-parameter substitution map `tmap`.
 def xa_gtyp_raw_list(xs, tmap, st0, acc):
     if (xs is None):
@@ -2789,22 +2851,221 @@ def xa_gtyp_bind_tmap(tps, targs, tmap):
         return xa_gtyp_bind_tmap(tail(tps), tail(targs), xa_avl_put(head(tps), head(targs), tmap))
 
 # Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
-def xa_gtyp_fresh_tmap_loop(stk, alltp, tmap, gid):
+# With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
+# that type in a type-name position (`xa-tparam-shadowed-p`), but a vector length or record row variable spelled
+# with it is still the implicit parameter and gets its variable under `xa-gtyp-lr-key`; `stk` is then the signature
+# `(rawps rawret)`. A nil `st0` marks `alltp` as the signature's own header scope.
+def xa_gtyp_fresh_tmap_loop(stk, alltp, tmap, gid, st0):
+    return xa_gtyp_fresh_tmap_walk(stk, alltp, tmap, gid, st0, stk, None)
+
+# Worker of `xa-gtyp-fresh-tmap-loop`: `shd` collects the shadowed names met in `sig`, which then binds those it uses
+# as lengths or rows (`xa-gtyp-fresh-lr-loop`).
+def xa_gtyp_fresh_tmap_walk(stk, alltp, tmap, gid, st0, sig, shd):
     if ((alltp is None) or (stk is None)):
-        return cons(tmap, gid)
+        if (shd is None):
+            return cons(tmap, gid)
+        else:
+            return xa_gtyp_fresh_lr_loop(xa_gtyp_lr_roots(sig), shd, tmap, gid, st0)
     else:
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
             low = string_downcase(str(x))
-            if ((not (xa_sb_has_p(low, alltp) is None)) and (xa_sb_has_p(low, tmap) is None)):
-                return xa_gtyp_fresh_tmap_loop(rem, alltp, xa_avl_put(low, ["uv", gid], tmap), (gid + 1))
+            if ((xa_sb_has_p(low, alltp) is None) or (not (xa_sb_has_p(low, tmap) is None))):
+                return xa_gtyp_fresh_tmap_walk(rem, alltp, tmap, gid, st0, sig, shd)
+            elif ((st0 is None) or (xa_tparam_shadowed_p(low, st0, True) is None)):
+                return xa_gtyp_fresh_tmap_walk(rem, alltp, xa_avl_put(low, ["uv", gid], tmap), (gid + 1), st0, sig, shd)
             else:
-                return xa_gtyp_fresh_tmap_loop(rem, alltp, tmap, gid)
+                return xa_gtyp_fresh_tmap_walk(rem, alltp, tmap, gid, st0, sig, xa_avl_put(low, True, shd))
         elif pairp(x):
-            return xa_gtyp_fresh_tmap_loop(cons(head(x), cons(tail(x), rem)), alltp, tmap, gid)
+            return xa_gtyp_fresh_tmap_walk(cons(head(x), cons(tail(x), rem)), alltp, tmap, gid, st0, sig, shd)
         else:
-            return xa_gtyp_fresh_tmap_loop(rem, alltp, tmap, gid)
+            return xa_gtyp_fresh_tmap_walk(rem, alltp, tmap, gid, st0, sig, shd)
+
+# `tmap` key of an implicit parameter used as a vector length or record row variable while a declared nullary type
+# of the same name shadows it in type-name positions, so the two meanings of one spelling never share an entry.
+def xa_gtyp_lr_key(nm):
+    return (" ?lr:" + nm)
+
+# Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
+def xa_gtyp_lr_plain(k):
+    if (stringp(k) and (al_len(k) > 5) and al_truthy(string_eq_at(k, 0, " ?lr:"))):
+        return al_sub(k, 5, al_len(k))
+    else:
+        return k
+
+# Binding `(t . term)` of length or row variable `nm` in `tmap`: its own entry (a header parameter, or an implicit
+# one no declared type shadows), else its `xa-gtyp-lr-key` entry, else nil.
+def xa_gtyp_lr_get(nm, tmap):
+    hit = xa_avl_get(nm, tmap)
+    if ((not (hit is None)) or (tmap is None) or (stringp(nm) is None)):
+        return hit
+    else:
+        return xa_avl_get(xa_gtyp_lr_key(nm), tmap)
+
+# `xa-gtyp-lr-plain` of every key in `ks`, in order.
+def xa_gtyp_lr_plain_list(ks, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        return xa_gtyp_lr_plain_list(tail(ks), cons(xa_gtyp_lr_plain(head(ks)), acc))
+
+# Role-scan worklist (`xa-vecn-roles-push`) of a signature `(rawps rawret)`: each parameter type, then the result.
+def xa_gtyp_lr_roots(sig):
+    return xa_vecn_roles_push_args(head(sig), ([cons(nth(1, sig), None)] if pairp(tail(sig)) else None))
+
+# Gives each name of `shd` that the role-scan worklist `stk` meets as a vector length or a record row variable a
+# fresh variable under its `xa-gtyp-lr-key`. Returns `(tmap . gid)`.
+def xa_gtyp_fresh_lr_loop(stk, shd, tmap, gid, st0):
+    if (stk is None):
+        return cons(tmap, gid)
+    else:
+        it = head(stk)
+        typ = head(it)
+        rem = tail(stk)
+        if ((not (tail(it) is None)) and symbolp(typ) and (not (typ is None))):
+            low = string_downcase(str(typ))
+            k = xa_gtyp_lr_key(low)
+            if ((not (xa_sb_has_p(low, shd) is None)) and (xa_sb_has_p(k, tmap) is None)):
+                return xa_gtyp_fresh_lr_loop(rem, shd, xa_avl_put(k, ["uv", gid], tmap), (gid + 1), st0)
+            else:
+                return xa_gtyp_fresh_lr_loop(rem, shd, tmap, gid, st0)
+        elif (pairp(typ) and al_truthy(xa_proper_list_p(typ))):
+            return xa_gtyp_fresh_lr_loop(xa_gtyp_lr_push(typ, rem, st0), shd, tmap, gid, st0)
+        else:
+            return xa_gtyp_fresh_lr_loop(rem, shd, tmap, gid, st0)
+
+# `xa-vecn-roles-push` of `typ`, except that each argument of a generic declared type application is pushed in the
+# role its parameter has inside that declaration (`xa-gtyp-tparam-role`).
+def xa_gtyp_lr_push(typ, rem, st0):
+    if (xa_gtyp_gen_app_tm(typ, st0) is None):
+        return xa_vecn_roles_push(typ, rem)
+    else:
+        return xa_gtyp_lr_push_targs(string_downcase(str(head(typ))), tail(typ), 0, st0, rem)
+
+# Type metadata (` ?typmeta:<name>`) of `typ` when it applies a declared generic struct, ADT or newtype, else nil
+# (a length-indexed vector, a record, a builtin container, or a non-generic head).
+def xa_gtyp_gen_app_tm(typ, st0):
+    h = head(typ)
+    hs = (string_downcase(str(h)) if (symbolp(h) and (not (h is None))) else None)
+    tm = (None if (hs is None) else xa_sb_get_val((" ?typmeta:" + hs), st0))
+    if ((tm is None) or
+        (not (nth(0, tm) > 0)) or
+        (not (xa_vecn_parse(typ) is None)) or
+        al_truthy(xa_rec_type_p(typ))):
+        return None
+    else:
+        return tm
+
+# Pushes the type arguments `args` of generic type `hs`, from parameter index `idx` on, each in its parameter's role.
+def xa_gtyp_lr_push_targs(hs, args, idx, st0, rem):
+    if (pairp(args) is None):
+        return rem
+    else:
+        return xa_gtyp_lr_push_targs(hs, tail(args), (idx + 1), st0, cons(cons(head(args), xa_gtyp_tparam_role(hs, idx, st0)), rem))
+
+# Role of the `idx`-th parameter of declared generic type `hs` inside its own definition: t when it only names vector
+# lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter). Passing it
+# as an argument of a declared generic type counts as that type's own parameter's uses, followed transitively
+# (`xa-gtyp-trole-loop`), so nested and self- or mutually recursive length- or row-indexed types keep the role.
+def xa_gtyp_tparam_role(hs, idx, st0):
+    tm = xa_sb_get_val((" ?typmeta:" + hs), st0)
+    p = (None if ((tm is None) or (not (nth(0, tm) > 0))) else xa_nth_safe(idx, nth(1, tm)))
+    if (stringp(p) is None):
+        return None
+    else:
+        return xa_gtyp_trole_loop([cons(p, xa_gtyp_tm_role_items(tm))], xa_avl_put(xa_gtyp_trole_key(hs, idx), True, None), st0, None, None, None)
+
+# Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT.
+def xa_gtyp_tm_role_items(tm):
+    return xa_vecn_roles_push_args(
+        (xa_data_vars_raw_types(nth(2, tm), None) if al_truthy(nth(3, tm)) else nth(2, tm)),
+        None
+    )
+
+# Visited-set key of the `idx`-th parameter of declared generic type `hs` in `xa-gtyp-trole-loop`.
+def xa_gtyp_trole_key(hs, idx):
+    return (hs + (" " + str(idx)))
+
+# Explicit-stack worker of `xa-gtyp-tparam-role`. Each frame `(p . items)` scans role-scan items `(typ . role)` of one
+# declaration for uses of its parameter `p`, accumulating length (`ln`), row (`rw`) and value (`vl`) uses; `vis` holds
+# the `(type, index)` parameters already opened, so a recursive type ends. A value use settles the role at nil.
+def xa_gtyp_trole_loop(frs, vis, st0, ln, rw, vl):
+    if ((frs is None) or al_truthy(vl)):
+        if al_truthy(vl):
+            return None
+        elif al_truthy(ln):
+            return True
+        elif al_truthy(rw):
+            return sym("row")
+        else:
+            return None
+    elif (tail(head(frs)) is None):
+        return xa_gtyp_trole_loop(tail(frs), vis, st0, ln, rw, vl)
+    else:
+        p = head(head(frs))
+        it = head(tail(head(frs)))
+        typ = head(it)
+        role = tail(it)
+        frs1 = cons(cons(p, tail(tail(head(frs)))), tail(frs))
+        if (al_eq(role, sym("row")) and symbolp(typ)):
+            return xa_gtyp_trole_loop(frs1, vis, st0, ln, (rw if al_truthy(rw) else al_equal(string_downcase(str(typ)), p)), vl)
+        elif (al_truthy(role) and symbolp(typ)):
+            return xa_gtyp_trole_loop(frs1, vis, st0, (ln if al_truthy(ln) else al_equal(xa_vecn_len_sym_name(typ), p)), rw, vl)
+        elif symbolp(typ):
+            return xa_gtyp_trole_loop(frs1, vis, st0, ln, rw, al_equal(string_downcase(str(typ)), p))
+        elif (pairp(typ) and al_truthy(xa_proper_list_p(typ))):
+            tm = xa_gtyp_gen_app_tm(typ, st0)
+            if (tm is None):
+                return xa_gtyp_trole_loop(cons(cons(p, xa_vecn_roles_push(typ, tail(head(frs1)))), tail(frs1)), vis, st0, ln, rw, vl)
+            else:
+                return xa_gtyp_trole_targs(string_downcase(str(head(typ))), tm, tail(typ), 0, frs1, vis, st0, ln, rw, vl)
+        else:
+            return xa_gtyp_trole_loop(frs1, vis, st0, ln, rw, vl)
+
+# Scans the arguments `args` of a declared generic application `hs` (metadata `tm`) from parameter index `idx` on, for
+# the parameter `p` of the top frame of `frs`. An argument spelling exactly `p` opens a frame below the top one for
+# `hs`'s own parameter at that index, once per `vis` entry; every other argument is pushed in value position.
+def xa_gtyp_trole_targs(hs, tm, args, idx, frs, vis, st0, ln, rw, vl):
+    if (pairp(args) is None):
+        return xa_gtyp_trole_loop(frs, vis, st0, ln, rw, vl)
+    else:
+        a = head(args)
+        top = head(frs)
+        q = xa_nth_safe(idx, nth(1, tm))
+        k = xa_gtyp_trole_key(hs, idx)
+        if ((a is None) or
+            (symbolp(a) is None) or
+            (stringp(q) is None) or
+            (al_equal(string_downcase(str(a)), head(top)) is None)):
+            return xa_gtyp_trole_targs(hs, tm, tail(args), (idx + 1), cons(cons(head(top), cons(cons(a, None), tail(top))), tail(frs)), vis, st0, ln, rw, vl)
+        elif (not (xa_sb_has_p(k, vis) is None)):
+            return xa_gtyp_trole_targs(hs, tm, tail(args), (idx + 1), frs, vis, st0, ln, rw, vl)
+        else:
+            return xa_gtyp_trole_targs(hs, tm, tail(args), (idx + 1), cons(top, cons(cons(q, xa_gtyp_tm_role_items(tm)), tail(frs))), xa_avl_put(k, True, vis), st0, ln, rw, vl)
+
+# True when the innermost frame of `xa-gtyp-raw-eval`'s stack `kstk` is a type argument slot that its declared
+# generic type uses as a vector length or record row variable (`xa-gtyp-tparam-role`).
+def xa_gtyp_lr_slot_p(kstk, st0):
+    fr = (head(kstk) if pairp(kstk) else None)
+    return (
+        pairp(fr) and
+        (
+            al_equal(head(fr), 0) and
+            (
+                stringp(nth(1, fr)) and
+                al_bool((not (xa_gtyp_tparam_role(nth(1, fr), xa_list_len(nth(2, fr)), st0) is None)))
+            )
+        )
+    )
+
+# Term of implicit length or row variable `low` in `tmap` (`xa-gtyp-lr-get`), else its rigid `("tp" low)`.
+def xa_gtyp_lr_term(low, tmap):
+    h = xa_gtyp_lr_get(low, tmap)
+    if (h is None):
+        return ["tp", low]
+    else:
+        return tail(h)
 
 # Marks type parameters absent from a variant's fields as bottom, so joins can use the other variant's payload type.
 def xa_gtyp_variant_bottom(params, used, tmap):
@@ -2819,7 +3080,7 @@ def xa_gtyp_variant_bottom(params, used, tmap):
 
 # Refines a variant's return type without constraining any type parameter that its fields actually use.
 def xa_gtyp_variant_tmap(params, fields, tmap):
-    return xa_gtyp_variant_bottom(params, head(xa_gtyp_fresh_tmap_loop([fields], xa_str_list_to_avl(params, None), None, 0)), tmap)
+    return xa_gtyp_variant_bottom(params, head(xa_gtyp_fresh_tmap_loop([fields], xa_str_list_to_avl(params, None), None, 0, None)), tmap)
 
 # Allocates fresh unification variables for an explicit list of generic type-parameter names.
 def xa_gtyp_fresh_from_list(tps, tmap, gid):

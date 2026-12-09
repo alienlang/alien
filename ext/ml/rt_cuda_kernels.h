@@ -6,6 +6,44 @@
 #endif
 #include "rt_ptx_entry.h"
 
+/* Per-DSO reference table for loaded CUDA driver handles so closing DSO A clears A's optional
+ * symbols immediately without disturbing another live session holding DSO B. */
+typedef struct {
+    void *dl_handle;
+    int refs;
+} RtCuDlRef;
+
+static RtCuDlRef g_cu_dl_refs[64];
+
+static void rt_cu_dl_ref_inc(void *h) {
+    if (!h) return;
+    int free_idx = -1;
+    for (int i = 0; i < 64; ++i) {
+        if (g_cu_dl_refs[i].dl_handle == h) {
+            g_cu_dl_refs[i].refs++;
+            return;
+        }
+        if (free_idx < 0 && g_cu_dl_refs[i].refs == 0) free_idx = i;
+    }
+    if (free_idx >= 0) {
+        g_cu_dl_refs[free_idx].dl_handle = h;
+        g_cu_dl_refs[free_idx].refs = 1;
+    }
+}
+
+static int rt_cu_dl_ref_dec(void *h) {
+    if (!h) return 0;
+    for (int i = 0; i < 64; ++i) {
+        if (g_cu_dl_refs[i].dl_handle == h && g_cu_dl_refs[i].refs > 0) {
+            g_cu_dl_refs[i].refs--;
+            int rem = g_cu_dl_refs[i].refs;
+            if (rem == 0) g_cu_dl_refs[i].dl_handle = NULL;
+            return rem;
+        }
+    }
+    return 0;
+}
+
 static inline size_t rt_cuda_align_alloc(size_t nbytes) {
     if (nbytes < 256u) return 256u;
     if (nbytes <= (1u << 20)) {
@@ -61,8 +99,13 @@ static void rt_cuda_sanitize_name(char *dst, size_t dst_sz, const char *src) {
 
 static bool rt_cuda_cast_ensure(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
+static void rt_cu_pool_cap_from_env(RtState *st); /* CR11-W5 */
+static bool rt_cu_pool_join_hook(void *st); /* CR11-W5 */
+
 static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
                          char *errbuf, size_t errsz) {
+    rt_cu_pool_cap_from_env(st); /* CR11-W5 */
+    st->cu_pool_join_fn = rt_cu_pool_join_hook;
     if (device_id < 0) {
         st->is_cuda = false;
         if (errbuf && errsz > 0) {
@@ -129,6 +172,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuDeviceGetCount", &cu.cuDeviceGetCount);
     rt_cuda_load_opt_sym(h, "cuDeviceGetName", &cu.cuDeviceGetName);
     rt_cuda_load_opt_sym(h, "cuDeviceGetAttribute", &cu.cuDeviceGetAttribute);
+    rt_cuda_load_opt_sym(h, "cuFuncGetAttribute", &cu.cuFuncGetAttribute);
+    rt_cuda_load_opt_sym(h, "cuFuncSetAttribute", &cu.cuFuncSetAttribute);
     rt_cuda_load_opt_sym(h, "cuEventElapsedTime", &cu.cuEventElapsedTime);
     rt_cuda_load_opt_sym(h, "cuMemsetD16Async", &cu.cuMemsetD16Async);
     rt_cuda_load_opt_sym(h, "cuMemsetD16_v2", &cu.cuMemsetD16_v2);
@@ -138,6 +183,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoDAsync_v2", &cu.cuMemcpyDtoDAsync_v2);
     rt_cuda_load_opt_sym(h, "cuStreamBeginCapture_v2", &cu.cuStreamBeginCapture_v2);
     rt_cuda_load_opt_sym(h, "cuStreamEndCapture", &cu.cuStreamEndCapture);
+    rt_cuda_load_opt_sym(h, "cuStreamIsCapturing", &cu.cuStreamIsCapturing);
     rt_cuda_load_opt_sym(h, "cuGraphInstantiateWithFlags", &cu.cuGraphInstantiateWithFlags);
     rt_cuda_load_opt_sym(h, "cuGraphLaunch", &cu.cuGraphLaunch);
     rt_cuda_load_opt_sym(h, "cuGraphExecDestroy", &cu.cuGraphExecDestroy);
@@ -202,12 +248,24 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
 
     char sm_arch[16];
     snprintf(sm_arch, sizeof(sm_arch), "sm_80");
+    cu.max_smem_per_block = 49152;
+    cu.max_smem_per_block_optin = 49152;
     if (cu.cuDeviceGetAttribute) {
         int cc_major = 0, cc_minor = 0;
         if (cu.cuDeviceGetAttribute(&cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cu.dev) == CUDA_SUCCESS &&
             cu.cuDeviceGetAttribute(&cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cu.dev) == CUDA_SUCCESS &&
             cc_major > 0 && cc_major < 100 && cc_minor >= 0 && cc_minor < 10) {
             snprintf(sm_arch, sizeof(sm_arch), "sm_%d%d", cc_major, cc_minor);
+        }
+        int smem_std = 0, smem_opt = 0;
+        if (cu.cuDeviceGetAttribute(&smem_std, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, cu.dev) == CUDA_SUCCESS &&
+            smem_std > 0) {
+            cu.max_smem_per_block = smem_std;
+            cu.max_smem_per_block_optin = smem_std;
+        }
+        if (cu.cuDeviceGetAttribute(&smem_opt, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, cu.dev) == CUDA_SUCCESS &&
+            smem_opt > cu.max_smem_per_block_optin) {
+            cu.max_smem_per_block_optin = smem_opt;
         }
     }
 
@@ -256,6 +314,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     cu.loaded = true;
     st->cu = cu;
     st->is_cuda = true;
+    rt_cu_dl_ref_inc(st->cu.dl_handle);
     st->device_id = device_id;
     st->device_count = dev_count;
     rt_cuda_sanitize_name(st->device_name, sizeof(st->device_name), raw_name);
@@ -278,6 +337,7 @@ static void rt_hstu_fast_unbind(const RtState *st); /* rt_cuda_hstu_fast.h (CR6-
 static void rt_topk_fast_unbind(const RtState *st); /* rt_cuda_topk_fast.h (CR7-W2) */
 static void rt_cuda_cast_unbind(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
+static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle); /* rt_nccl_p2p.h */
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
@@ -292,6 +352,8 @@ static void rt_cuda_shutdown(RtState *st) {
         if (st->cu.stream) (void)rt_cuda_sync(st);
         /* 3. Libraries: release engine cuBLASLt caches before tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
+        if (st->cu.qm_teardown) st->cu.qm_teardown(st);
+        if (st->cu.fp8_lt_teardown) st->cu.fp8_lt_teardown(st);
         rt_cublas_shutdown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
@@ -447,6 +509,12 @@ static void rt_cuda_shutdown(RtState *st) {
                 st->kernels[i].in_use = false;
             }
         }
+        (void)rt_dlpack_pool_sync(st);
+        if (st->dlpack_pool_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(st->dlpack_pool_ev);
+            st->dlpack_pool_ev = NULL;
+        }
+        st->dlpack_pool_ev_pending = false;
         for (int i = 0; i < st->cu_pool_len; ++i) {
             if (st->cu_pool[i].dev_ptr) {
                 st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
@@ -469,6 +537,7 @@ static void rt_cuda_shutdown(RtState *st) {
     }
 
     if (st->cu.dl_handle) {
+        if (rt_cu_dl_ref_dec(st->cu.dl_handle) == 0) rt_nccl_p2p_on_cuda_dlclose(st->cu.dl_handle);
         dlclose(st->cu.dl_handle);
         st->cu.dl_handle = NULL;
     }
@@ -483,11 +552,73 @@ static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes);
 static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes);
 static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
 static void rt_streams_release_dev(RtState *st, CUdeviceptr p); /* rt_cuda_streams.h */
+static bool rt_streams_wait_comm(RtState *st, bool teardown); /* rt_cuda_streams.h */
+static bool rt_streams_sync_local(RtState *st); /* rt_cuda_streams.h */
+static void rt_streams_free_parked(RtState *st); /* rt_cuda_streams.h */
 static bool rt_streams_has_parked(const RtState *st); /* rt_cuda_streams.h */
+static bool rt_plan_join_async_all(RtState *st); /* rt_plan.h (CR11-W5) */
+
+/* CR11-W5: records a block handed out during a plan's own CUDA Graph capture (rt_cuda_cg_patch.h
+ * proves single ownership from it). A failed growth marks the log incomplete: patching then
+ * treats every captured output as shared and keeps it staged. */
+static void rt_cg_alloc_log_note(RtState *st, CUdeviceptr p, size_t bytes) {
+    RtCgAllocLog *lg = &st->cg_alloc_log;
+    if (!lg->active || lg->overflow) return;
+    if (lg->n == lg->cap) {
+        int cap = lg->cap ? lg->cap * 2 : 256;
+        CUdeviceptr *np = lg->cap < (1 << 24) ? (CUdeviceptr *)realloc(lg->ptrs, (size_t)cap * sizeof(*np)) : NULL;
+        if (np) lg->ptrs = np;
+        size_t *nb = np ? (size_t *)realloc(lg->bytes, (size_t)cap * sizeof(*nb)) : NULL;
+        if (nb) lg->bytes = nb;
+        if (!np || !nb) { lg->overflow = true; return; }
+        lg->cap = cap;
+    }
+    lg->ptrs[lg->n] = p;
+    lg->bytes[lg->n] = bytes;
+    lg->n++;
+}
+
+/* CR11-W5: opens (or with on == false closes and frees) the capture allocation log. */
+static void rt_cg_alloc_log_set(RtState *st, bool on) {
+    RtCgAllocLog *lg = &st->cg_alloc_log;
+    free(lg->ptrs);
+    free(lg->bytes);
+    memset(lg, 0, sizeof(*lg));
+    lg->active = on;
+}
+
+/* CR11-W5: proves no queued work can still touch an idle pooled block before it goes back to the
+ * driver: joins every unjoined PLAN_RUN ASYNC / DLPack async replay on the stream it ran on, the comm
+ * streams, the selected stream (possibly an adopted caller stream the stream table does not track)
+ * and the session's known streams, and only then frees the parked pool-full blocks (as
+ * rt_streams_drain_all, with the selected stream joined first). False when a join failed or timed out. */
+static bool rt_cu_pool_join(RtState *st) {
+    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_dlpack_pool_sync(st) ||
+        !rt_plan_join_async_all(st)) {
+        return false;
+    }
+    if (!rt_streams_wait_comm(st, false)) return false;
+    if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return false;
+    }
+    if (!rt_streams_sync_local(st)) return false;
+    rt_streams_free_parked(st);
+    return true;
+}
+
+/* rt_cu_pool_join behind the RtState hook rt_common.h's rt_cuda_retry_oom calls. */
+static bool rt_cu_pool_join_hook(void *st) {
+    return rt_cu_pool_join((RtState *)st);
+}
 
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
     if (!rt_cgraph_reserve_owned(st)) return false;
+    if (!st->cu.is_capturing && st->dlpack_pool_ev_pending &&
+        !(st->dlpack_eager_active && st->dlpack_eager_stream == st->cu.stream)) {
+        if (!rt_dlpack_pool_wait_stream(st, st->cu.stream)) return false;
+    }
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].alloc_bytes == alloc) {
             CUdeviceptr p = st->cu_pool[i].dev_ptr;
@@ -497,6 +628,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
             st->cu_pool_bytes -= alloc;
             st->cuda_reuses++;
             rt_cgraph_note_alloc(st, p);
+            rt_cg_alloc_log_note(st, p, alloc); /* CR11-W5 */
             *out_ptr = p;
             *out_alloc = alloc;
             return true;
@@ -508,13 +640,17 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
         /* Parked pool-full frees (rt_cuda_streams.h) are reclaimable VRAM too. */
         if ((st->cu_pool_len > 0 || rt_streams_has_parked(st)) && !st->cu.is_capturing) {
             /* A pooled block may last have been used on any stream (STREAM_SET, comm stream),
-             * not just the selected one: drain all of them before cuMemFree. */
-            if (!rt_streams_drain_all(st, false)) return false;
+             * not just the selected one: drain all of them before cuMemFree (CR11-W5: and join any
+             * pending async replay and the selected caller stream). */
+            if (!rt_cu_pool_join(st)) return false;
             for (int i = 0; i < st->cu_pool_len; ++i) {
                 if (st->cu_pool[i].dev_ptr) {
                     st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
                 }
             }
+            st->cu_pool_oom_flushes++; /* CR11-W5 */
+            st->cu_pool_trimmed_bytes += st->cu_pool_bytes;
+            st->cu_pool_evictions += (uint64_t)st->cu_pool_len;
             st->cu_pool_len = 0;
             st->cu_pool_bytes = 0;
             if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) return false;
@@ -525,20 +661,151 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     st->last_alloc_free_epoch = 0;
     st->cuda_allocs++;
     rt_cgraph_note_alloc(st, p);
+    rt_cg_alloc_log_note(st, p, alloc); /* CR11-W5 */
     *out_ptr = p;
     *out_alloc = alloc;
     return true;
 }
 
+/* CR11-W5: true while idle cu_pool blocks may be returned to the driver: never inside a capture
+ * (pool blocks may back captured work), during PLAN_RUN's pre-capture warm-up reservation, or once
+ * the session is poisoned (in-flight work may still touch them; the context release reclaims). */
+static bool rt_cu_pool_reclaimable(const RtState *st) {
+    return st->is_cuda && st->cu.loaded && st->cu.cuMemFree_v2 && !st->cu.is_capturing && !st->poisoned &&
+           st->plan_pool_limit == 0;
+}
+
+/* CR11-W5: frees idle cu_pool blocks, oldest free first, until at most target_bytes stay cached.
+ * rt_cu_pool_join runs once first (a parked block may last have been used on any stream), so no
+ * kernel can still read a freed block. Returns the bytes released; *ok (optional) is false when
+ * the join failed (nothing was freed, the pool stays above target). */
+static size_t rt_cu_pool_trim_bytes(RtState *st, size_t target_bytes, bool *ok) {
+    if (ok) *ok = true;
+    if (!rt_cu_pool_reclaimable(st) || st->cu_pool_bytes <= target_bytes || st->cu_pool_len == 0) return 0;
+    if (!rt_cu_pool_join(st)) {
+        if (ok) *ok = false;
+        return 0;
+    }
+    size_t freed = 0;
+    while (st->cu_pool_len > 0 && st->cu_pool_bytes > target_bytes) {
+        int v = 0;
+        if (target_bytes > 0) {
+            for (int i = 1; i < st->cu_pool_len; ++i)
+                if (st->cu_pool[i].free_epoch < st->cu_pool[v].free_epoch) v = i;
+        } else {
+            v = st->cu_pool_len - 1;
+        }
+        CudaPoolEntry e = st->cu_pool[v];
+        st->cu_pool[v] = st->cu_pool[st->cu_pool_len - 1];
+        st->cu_pool_len--;
+        st->cu_pool_bytes = st->cu_pool_bytes >= e.alloc_bytes ? st->cu_pool_bytes - e.alloc_bytes : 0;
+        if (e.dev_ptr) (void)st->cu.cuMemFree_v2(e.dev_ptr);
+        freed += e.alloc_bytes;
+        st->cu_pool_evictions++;
+    }
+    if (st->cu_pool_len == 0) st->cu_pool_bytes = 0;
+    st->cu_pool_trims++;
+    st->cu_pool_trimmed_bytes += freed;
+    return freed;
+}
+
+/* CR11-W5: brings idle cu_pool bytes back under the cap, with hysteresis (down to 3/4 of it) so a
+ * steady stream of frees just above the cap does not drain the streams on every free. */
+static void rt_cu_pool_enforce_cap(RtState *st) {
+    size_t cap = st->cu_pool_cap_bytes;
+    if (cap == 0 || st->cu_pool_bytes <= cap) return;
+    if (st->cu_pool_cap_backoff > 0) { /* a busy comm stream: do not pay its bounded wait on every free */
+        st->cu_pool_cap_backoff--;
+        return;
+    }
+    bool ok = true;
+    (void)rt_cu_pool_trim_bytes(st, cap - cap / 4u, &ok);
+    if (!ok) st->cu_pool_cap_backoff = 64;
+}
+
+/* CR11-W5: strict decimal MiB count for ALIEN_ML_CU_POOL_MAX_MB / CU_POOL_CAP / CU_POOL_TRIM
+ * (no sign, no suffix, at most RT_CU_POOL_MAX_MB). False on anything else. */
+#define RT_CU_POOL_MAX_MB (UINT64_C(1) << 24)
+static bool rt_cu_pool_parse_mb(const char *s, uint64_t *out_mb) {
+    if (!s || !*s || strlen(s) > 9) return false;
+    uint64_t v = 0;
+    for (const char *c = s; *c; ++c) {
+        if (*c < '0' || *c > '9') return false;
+        v = v * 10u + (uint64_t)(*c - '0');
+    }
+    if (v > RT_CU_POOL_MAX_MB) return false;
+    *out_mb = v;
+    return true;
+}
+
+/* CR11-W5 C API: sets the idle-pool cap in MiB (0 = unbounded) and trims down to it right away.
+ * False when the trim's stream join failed (the cap is set, the pool may still exceed it). */
+static bool rt_ctx_set_pool_cap_mb(RtState *st, uint64_t mb) {
+    bool ok = true;
+    if (mb > RT_CU_POOL_MAX_MB) mb = RT_CU_POOL_MAX_MB;
+    st->cu_pool_cap_bytes = (size_t)(mb << 20);
+    st->cu_pool_cap_backoff = 0;
+    if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes)
+        (void)rt_cu_pool_trim_bytes(st, st->cu_pool_cap_bytes, &ok);
+    return ok;
+}
+
+/* CR11-W5 C API: frees idle pooled blocks until at most target_bytes stay cached; returns the bytes
+ * freed, *ok false when the stream join failed. */
+static size_t rt_ctx_trim_pool(RtState *st, size_t target_bytes, bool *ok) {
+    st->cu_pool_cap_backoff = 0;
+    return rt_cu_pool_trim_bytes(st, target_bytes, ok);
+}
+
+/* CR11-W5: pool telemetry snapshot shared by INFO, CU_POOL_STATS and the in-process C ABI. */
+typedef struct {
+    uint64_t pool_bytes, cap_bytes, entries, trims, trimmed_bytes, evictions, oom_flushes;
+} RtCtxPoolStats;
+
+/* CR11-W5 C API: fills *out from the session's pool counters. */
+static void rt_ctx_pool_stats(const RtState *st, RtCtxPoolStats *out) {
+    out->pool_bytes = st->cu_pool_bytes;
+    out->cap_bytes = st->cu_pool_cap_bytes;
+    out->entries = (uint64_t)st->cu_pool_len;
+    out->trims = st->cu_pool_trims;
+    out->trimmed_bytes = st->cu_pool_trimmed_bytes;
+    out->evictions = st->cu_pool_evictions;
+    out->oom_flushes = st->cu_pool_oom_flushes;
+}
+
+/* CR11-W5: reads ALIEN_ML_CU_POOL_MAX_MB once per session (malformed values are ignored, unbounded). */
+static void rt_cu_pool_cap_from_env(RtState *st) {
+    const char *e = getenv("ALIEN_ML_CU_POOL_MAX_MB");
+    uint64_t mb = 0;
+    if (!e || !*e) return;
+    if (!rt_cu_pool_parse_mb(e, &mb)) {
+        fprintf(stderr, "[alien-ml-rt] ignoring malformed ALIEN_ML_CU_POOL_MAX_MB=%s\n", e);
+        return;
+    }
+    st->cu_pool_cap_bytes = (size_t)(mb << 20);
+}
+
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (ptr == 0) return;
     if (rt_cgraph_park_free(st, ptr, alloc_bytes)) return;
+    /* CR11-W5: a block larger than the whole idle cap is never parked. It goes back to the driver only
+     * once rt_cu_pool_join proved no async replay or adopted caller stream can still touch it; a failed
+     * join frees nothing here and falls back to the regular pool-or-park path below. */
+    if (st->cu_pool_cap_bytes && alloc_bytes > st->cu_pool_cap_bytes && rt_cu_pool_reclaimable(st)) {
+        if (rt_cu_pool_join(st)) {
+            (void)st->cu.cuMemFree_v2(ptr);
+            st->cu_pool_evictions++;
+            st->cu_pool_trimmed_bytes += alloc_bytes;
+            return;
+        }
+    }
     if (st->cu_pool_len < rt_cu_pool_limit(st)) { /* CR5-W1 */
         st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
         st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
         st->cu_pool[st->cu_pool_len].free_epoch = st->comp_epoch ? st->comp_epoch : 1u;
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
+        if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes) rt_cu_pool_enforce_cap(st);
     } else {
         /* The block may still be in use on any stream, not only the selected one. */
         rt_streams_release_dev(st, ptr);
@@ -869,6 +1136,15 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         k->cu_fn = fn;
         k->ptx_nparams = ptx_nparams;
         k->cpu_nargs = -1;
+        k->static_smem_bytes = smem_bytes;
+        k->configured_max_dyn_smem = 0u;
+        if (st->cu.cuFuncGetAttribute) {
+            int st_smem = 0;
+            if (st->cu.cuFuncGetAttribute(&st_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS &&
+                st_smem >= 0) {
+                k->static_smem_bytes = (uint32_t)st_smem;
+            }
+        }
         /* CR5-W1: only a byte-exact generated axis sum reroutes to the tiled kernel, which is
          * loaded now (never mid-capture). A user kernel sharing the name runs as loaded. */
         k->colred = rt_colred_kernel_tag(code, code_len, name, ptx_nparams, bx, by, bz, naliases);
@@ -1116,9 +1392,93 @@ static void rt_kernel_slot_ptrs(RtState *st, int nargs, const int *slots, RtSlot
         out[i] = (slots[i] > 0 && slots[i] < RT_MAX_SLOTS) ? &st->slots[slots[i]] : NULL;
 }
 
+/* Parses an optional trailing "smem=<u32>" token for KERNEL_LAUNCH. */
+static bool rt_parse_smem_opt(const char *tok, uint32_t *out_smem) {
+    if (!tok || !out_smem || strncmp(tok, "smem=", 5) != 0 || tok[5] == '\0') return false;
+    uint64_t v = 0;
+    if (!rt_parse_u64(tok + 5, &v) || v > (uint64_t)UINT32_MAX) return false;
+    *out_smem = (uint32_t)v;
+    return true;
+}
+
+/* Pure validation of dynamic shared memory against device opt-in limits and capture state
+ * without mutating driver attributes (so failed PLAN_CREATE calls leave zero side effects). */
+static bool rt_cuda_kernel_validate_smem(const RtState *st, const RtKernel *k, uint32_t smem_bytes,
+                                         bool *out_needs_optin, char *errcode, char *errbuf, size_t errsz) {
+    if (out_needs_optin) *out_needs_optin = false;
+    if (smem_bytes == 0u) return true;
+    if (!k || !k->is_ptx) {
+        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dynamic smem=%u requires PTX kernel", smem_bytes);
+        return false;
+    }
+    if (!st->is_cuda || !st->cu.loaded) {
+        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
+        return false;
+    }
+    uint32_t base_max = st->cu.max_smem_per_block > 0 ? (uint32_t)st->cu.max_smem_per_block : 49152u;
+    uint32_t optin_max = st->cu.max_smem_per_block_optin > 0 ? (uint32_t)st->cu.max_smem_per_block_optin : base_max;
+    if (optin_max < base_max) optin_max = base_max;
+    uint64_t total_smem = (uint64_t)smem_bytes + (uint64_t)k->static_smem_bytes;
+    if (total_smem > (uint64_t)optin_max || smem_bytes > (uint32_t)INT_MAX) {
+        if (errcode) strcpy(errcode, "ERR_BAD_ARG");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "dynamic smem=%u + static=%u exceeds device max optin=%u",
+                     smem_bytes, k->static_smem_bytes, optin_max);
+        }
+        return false;
+    }
+    if (total_smem > (uint64_t)base_max && smem_bytes > k->configured_max_dyn_smem) {
+        if (!st->cu.cuFuncSetAttribute) {
+            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "dynamic smem=%u exceeds %u and cuFuncSetAttribute unavailable",
+                         smem_bytes, base_max);
+            }
+            return false;
+        }
+        if (st->cu.is_capturing) {
+            if (errcode) strcpy(errcode, "ERR_CAPTURE");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "dynamic smem=%u must be configured before CUDA Graph capture", smem_bytes);
+            }
+            return false;
+        }
+        if (out_needs_optin) *out_needs_optin = true;
+    }
+    return true;
+}
+
+/* Validates dynamic shared memory against device opt-in limits and configures cuFuncSetAttribute
+ * before CUDA Graph capture when total smem exceeds the 48 KiB default limit. */
+static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    bool needs_optin = false;
+    if (!rt_cuda_kernel_validate_smem(st, k, smem_bytes, &needs_optin, errcode, errbuf, errsz)) {
+        return false;
+    }
+    if (needs_optin) {
+        CUresult r = st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                               (int)smem_bytes);
+        if (r != CUDA_SUCCESS) {
+            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=%u) failed: %d",
+                         smem_bytes, r);
+            }
+            return false;
+        }
+        (void)st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        k->configured_max_dyn_smem = smem_bytes;
+    }
+    return true;
+}
+
 static bool rt_kernel_launch(RtState *st, int kid,
                              uint32_t gx, uint32_t gy, uint32_t gz,
                              uint32_t bx, uint32_t by, uint32_t bz,
+                             uint32_t dyn_smem_bytes,
                              bool checked, bool sync_after, bool plan_launch, int nargs,
                              const AlienArg *args, RtSlot *const *arg_slot_ptrs,
                              uint32_t *out_err_flag, bool *submitted,
@@ -1240,6 +1600,10 @@ static bool rt_kernel_launch(RtState *st, int kid,
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
             return false;
         }
+        if (dyn_smem_bytes > 0u &&
+            !rt_cuda_kernel_prepare_smem(st, k, dyn_smem_bytes, errcode, errbuf, errsz)) {
+            return false;
+        }
 
         /* The driver copies argument values during cuLaunchKernel, even though
          * execution is deferred. The protocol already bounds nargs. */
@@ -1271,7 +1635,8 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
         /* CR5-W1: a generated axis sum whose launch is proven equivalent runs block-tiled. */
         bool colred_ok = false;
-        if (rt_colred_kernel_hook(st, k, gx, gy, gz, checked, sync_after, nargs, args, arg_slot_ptrs,
+        if (dyn_smem_bytes == 0u &&
+            rt_colred_kernel_hook(st, k, gx, gy, gz, checked, sync_after, nargs, args, arg_slot_ptrs,
                                   submitted, &colred_ok, errcode, errbuf, errsz))
             return colred_ok;
         if (checked) {
@@ -1285,10 +1650,10 @@ static bool rt_kernel_launch(RtState *st, int kid,
             params[p_idx++] = &err_dev;
         }
 
-        /* ptx_emit.aln declares all :smem arrays as static .shared, so pass 0
-         * for dynamic sharedMemBytes to avoid doubling per-block smem allocation. */
+        /* ptx_emit.aln declares :smem arrays as static .shared (dyn_smem_bytes == 0);
+         * explicit smem=<bytes> passes dynamic shared memory (up to device opt-in). */
         CUresult r = st->cu.cuLaunchKernel(k->cu_fn, gx, gy, gz, bx, by, bz,
-                                           0, st->cu.stream, params, NULL);
+                                           dyn_smem_bytes, st->cu.stream, params, NULL);
         if (r == CUDA_SUCCESS) {
             if (submitted) *submitted = true;
             st->cuda_launches++;
@@ -1310,6 +1675,12 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
         if (out_err_flag) *out_err_flag = err_val;
         return true;
+    }
+
+    if (dyn_smem_bytes > 0u) {
+        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dynamic smem=%u requires PTX kernel", dyn_smem_bytes);
+        return false;
     }
 
     _Atomic uint32_t err_flag = 0;
@@ -1407,7 +1778,8 @@ static const char RT_CUDA_HALF_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
     "  shl.b64 %rd11, %rd10, 5; add.u64 %rd12, %rd0, %rd11;\n"
@@ -1420,34 +1792,42 @@ static const char RT_CUDA_HALF_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
     "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
     "  cvt.rn.bf16.f32 %h0, %f8;\n"
     "  shl.b64 %rd11, %rd10, 1; add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h0;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<10>; .reg .u64 %rd<14>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<16>; .reg .u64 %rd<14>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
-    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11;\n"
-    "  ld.global.v2.u32 {%r4, %r5}, [%rd12];\n"
-    "  shl.b32 %r6, %r4, 16; and.b32 %r7, %r4, 0xffff0000;\n"
-    "  shl.b32 %r8, %r5, 16; and.b32 %r9, %r5, 0xffff0000;\n"
-    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
-    "  st.global.v4.u32 [%rd13], {%r6, %r7, %r8, %r9};\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.u32 {%r4, %r5, %r6, %r7}, [%rd12];\n"
+    "  shl.b32 %r8, %r4, 16; and.b32 %r9, %r4, 0xffff0000;\n"
+    "  shl.b32 %r10, %r5, 16; and.b32 %r11, %r5, 0xffff0000;\n"
+    "  shl.b32 %r12, %r6, 16; and.b32 %r13, %r6, 0xffff0000;\n"
+    "  shl.b32 %r14, %r7, 16; and.b32 %r15, %r7, 0xffff0000;\n"
+    "  shl.b64 %rd11, %rd10, 5; add.u64 %rd13, %rd1, %rd11;\n"
+    "  st.global.v4.u32 [%rd13], {%r8, %r9, %r10, %r11};\n"
+    "  st.global.v4.u32 [%rd13 + 16], {%r12, %r13, %r14, %r15};\n"
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
-    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
     "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.u32 [%rd13], %r5;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f32_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1456,7 +1836,8 @@ static const char RT_CUDA_HALF_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
     "  shl.b64 %rd11, %rd10, 5; add.u64 %rd12, %rd0, %rd11;\n"
@@ -1469,34 +1850,42 @@ static const char RT_CUDA_HALF_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
     "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
     "  cvt.rn.f16.f32 %h0, %f8;\n"
     "  shl.b64 %rd11, %rd10, 1; add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h0;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<2>; .reg .u64 %rd<14>; .reg .f32 %f<5>; .reg .b16 %h<5>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<9>; .reg .b16 %h<9>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
-    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11;\n"
-    "  ld.global.v2.b32 {%b0, %b1}, [%rd12];\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
     "  mov.b32 {%h0, %h1}, %b0; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;\n"
     "  mov.b32 {%h2, %h3}, %b1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;\n"
-    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
+    "  mov.b32 {%h4, %h5}, %b2; cvt.f32.f16 %f4, %h4; cvt.f32.f16 %f5, %h5;\n"
+    "  mov.b32 {%h6, %h7}, %b3; cvt.f32.f16 %f6, %h6; cvt.f32.f16 %f7, %h7;\n"
+    "  shl.b64 %rd11, %rd10, 5; add.u64 %rd13, %rd1, %rd11;\n"
     "  st.global.v4.f32 [%rd13], {%f0, %f1, %f2, %f3};\n"
+    "  st.global.v4.f32 [%rd13 + 16], {%f4, %f5, %f6, %f7};\n"
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
-    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
-    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h4, [%rd12];\n"
-    "  cvt.f32.f16 %f4, %h4;\n"
-    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h8, [%rd12];\n"
+    "  cvt.f32.f16 %f8, %h8;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f64_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1557,31 +1946,59 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<6>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<3>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "L_L:\n"
-    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  shl.b32 %r4, %b0, 16; mov.b32 %f0, %r4; and.b32 %r5, %b0, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b0, %f1, %f0;\n"
+    "  shl.b32 %r4, %b1, 16; mov.b32 %f0, %r4; and.b32 %r5, %b1, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b1, %f1, %f0;\n"
+    "  shl.b32 %r4, %b2, 16; mov.b32 %f0, %r4; and.b32 %r5, %b2, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b2, %f1, %f0;\n"
+    "  shl.b32 %r4, %b3, 16; mov.b32 %f0, %r4; and.b32 %r5, %b3, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b3, %f1, %f0;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.rn.f16.f32 %hb0, %f0;\n"
-    "  add.u64 %rd12, %rd1, %rd9; st.global.u16 [%rd12], %hb0;\n"
-    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %hb0;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<3>; .reg .b16 %h<3>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "L_L:\n"
-    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
-    "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h1, %f0;\n"
-    "  add.u64 %rd12, %rd1, %rd9; st.global.u16 [%rd12], %h1;\n"
-    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  mov.b32 {%h0, %h1}, %b0; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b0, %f1, %f0;\n"
+    "  mov.b32 {%h0, %h1}, %b1; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b1, %f1, %f0;\n"
+    "  mov.b32 {%h0, %h1}, %b2; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b2, %f1, %f0;\n"
+    "  mov.b32 {%h0, %h1}, %b3; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b3, %f1, %f0;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
+    "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h2, %f0;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h2;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_copy_u16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1590,7 +2007,8 @@ static const char RT_CUDA_HALF_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
     "  shl.b64 %rd11, %rd10, 4;\n"
@@ -1599,10 +2017,12 @@ static const char RT_CUDA_HALF_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
     "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_TAIL_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
     "  shl.b64 %rd11, %rd10, 1;\n"
     "  add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h0;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_TAIL_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_copy_strided_u16(\n"
@@ -1610,9 +2030,10 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .param .s64 p_in_off, .param .s64 p_out_off, .param .s32 p_rank,\n"
     "  .param .align 8 .b8 p_dims[64], .param .align 8 .b8 p_ist[64], .param .align 8 .b8 p_ost[64]\n"
     ") {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<15>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<4>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<15>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank];\n"
+    "  setp.lt.s32 %p2, %rs0, 0; @%p2 neg.s32 %rs0, %rs0;\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
@@ -1629,8 +2050,13 @@ static const char RT_CUDA_HALF_PTX[] =
     "  mad.lo.s64 %sd3, %sd9, %sd7, %sd3; mad.lo.s64 %sd4, %sd9, %sd8, %sd4;\n"
     "  sub.s32 %rs1, %rs1, 1; bra L_LOOP;\n"
     "L_DONE:\n"
+    "  @%p2 bra L_VEC8;\n"
     "  shl.b64 %rd11, %sd3, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  shl.b64 %rd13, %sd4, 1; add.u64 %rd14, %rd1, %rd13; st.global.u16 [%rd14], %h0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_OUTER;\n"
+    "L_VEC8:\n"
+    "  shl.b64 %rd11, %sd3, 4; add.u64 %rd12, %rd0, %rd11; ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  shl.b64 %rd13, %sd4, 4; add.u64 %rd14, %rd1, %rd13; st.global.v4.b32 [%rd14], {%b0, %b1, %b2, %b3};\n"
     "  add.u64 %rd7, %rd7, %rd8; bra L_OUTER;\n"
     "L_END: ret;\n"
     "}\n";
@@ -1679,15 +2105,15 @@ static bool rt_cuda_half_legacy_fn(const RtState *st, RtDtype src, RtDtype dst, 
     *fn = NULL;
     *vec_shift = 0u;
     if (src == DT_F32 && dst == DT_BF16)       { *fn = st->cu.fn_f32_to_bf16; *vec_shift = 3u; }
-    else if (src == DT_BF16 && dst == DT_F32)  { *fn = st->cu.fn_bf16_to_f32; *vec_shift = 2u; }
+    else if (src == DT_BF16 && dst == DT_F32)  { *fn = st->cu.fn_bf16_to_f32; *vec_shift = 3u; }
     else if (src == DT_F32 && dst == DT_F16)   { *fn = st->cu.fn_f32_to_f16;  *vec_shift = 3u; }
-    else if (src == DT_F16 && dst == DT_F32)   { *fn = st->cu.fn_f16_to_f32;  *vec_shift = 2u; }
+    else if (src == DT_F16 && dst == DT_F32)   { *fn = st->cu.fn_f16_to_f32;  *vec_shift = 3u; }
     else if (src == DT_F64 && dst == DT_BF16)  *fn = st->cu.fn_f64_to_bf16;
     else if (src == DT_BF16 && dst == DT_F64)  *fn = st->cu.fn_bf16_to_f64;
     else if (src == DT_F64 && dst == DT_F16)   *fn = st->cu.fn_f64_to_f16;
     else if (src == DT_F16 && dst == DT_F64)   *fn = st->cu.fn_f16_to_f64;
-    else if (src == DT_BF16 && dst == DT_F16)  *fn = st->cu.fn_bf16_to_f16;
-    else if (src == DT_F16 && dst == DT_BF16)  *fn = st->cu.fn_f16_to_bf16;
+    else if (src == DT_BF16 && dst == DT_F16)  { *fn = st->cu.fn_bf16_to_f16; *vec_shift = 3u; }
+    else if (src == DT_F16 && dst == DT_BF16)  { *fn = st->cu.fn_f16_to_bf16; *vec_shift = 3u; }
     else if ((src == DT_BF16 && dst == DT_BF16) ||
              (src == DT_F16  && dst == DT_F16)) { *fn = st->cu.fn_copy_u16; *vec_shift = 3u; }
     else return false;
@@ -1708,7 +2134,8 @@ static bool rt_cuda_half_legacy_launch(RtState *st, RtDtype sdt, RtDtype ddt, CU
     }
     void *params[3] = { &in_p, &out_p, &n };
     unsigned int bx = 256u;
-    uint64_t work = (vec_shift > 0u) ? ((n >> vec_shift) > 0 ? (n >> vec_shift) : 1ULL) : n;
+    bool aligned16 = ((in_p | out_p) & (CUdeviceptr)15) == 0;
+    uint64_t work = (vec_shift > 0u && aligned16) ? ((n >> vec_shift) > 0 ? (n >> vec_shift) : 1ULL) : n;
     unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
@@ -1870,11 +2297,39 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
     uint64_t n = (uint64_t)iter_n;
     CUdeviceptr in_p = src->dev_ptr;
     CUdeviceptr out_p = st->slots[out_slot].dev_ptr;
-    int32_t rk32 = (int32_t)rank;
-    void *params[9] = { &in_p, &out_p, &n, &in_off, &out_off, &rk32, dims, ist, ost };
     unsigned int bx = 256u;
-    unsigned int gx = rt_cuda_grid_1d_capped(n, bx);
-    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    CUresult r;
+    if (rank == 1 && ist[0] == 1 && ost[0] == 1 && in_off == 0 && out_off == 0 &&
+        ((in_p | out_p) & 15ULL) == 0ULL) {
+        void *cparams[3] = { &in_p, &out_p, &n };
+        uint64_t work = (n >> 3) > 0 ? (n >> 3) : 1ULL;
+        unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
+        r = st->cu.cuLaunchKernel(st->cu.fn_copy_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, cparams, NULL);
+    } else {
+        bool vec8_ok = (rank >= 1 && ist[rank - 1] == 1 && ost[rank - 1] == 1 &&
+                        (dims[rank - 1] % 8) == 0 && in_off >= 0 && out_off >= 0 &&
+                        (in_off % 8) == 0 && (out_off % 8) == 0 &&
+                        ((in_p | out_p) & 15ULL) == 0ULL);
+        for (int d = 0; vec8_ok && d < rank - 1; ++d) {
+            if ((ist[d] % 8) != 0 || (ost[d] % 8) != 0) vec8_ok = false;
+        }
+        int32_t rk32 = (int32_t)rank;
+        int64_t eff_in_off = in_off, eff_out_off = out_off;
+        if (vec8_ok) {
+            rk32 = -rk32;
+            n /= 8ULL;
+            dims[rank - 1] /= 8;
+            eff_in_off /= 8;
+            eff_out_off /= 8;
+            for (int d = 0; d < rank - 1; ++d) {
+                ist[d] /= 8;
+                ost[d] /= 8;
+            }
+        }
+        void *params[9] = { &in_p, &out_p, &n, &eff_in_off, &eff_out_off, &rk32, dims, ist, ost };
+        unsigned int gx = rt_cuda_grid_1d_capped(n, bx);
+        r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    }
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
@@ -1901,7 +2356,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -1913,12 +2369,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  add.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_sub_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1927,7 +2385,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -1939,12 +2398,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  sub.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_mul_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1953,7 +2414,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -1965,12 +2427,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  mul.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_div_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1979,7 +2443,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -1991,12 +2456,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  div.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_max_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2005,7 +2472,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -2017,12 +2485,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  max.NaN.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_bcast_f32(\n"
@@ -2042,7 +2512,10 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mad.lo.u64 %rd11, %rd7, %rd8, %rd9; mul.lo.u64 %rd12, %rd10, %rd8;\n"
     "  setp.eq.s32 %p6, %rs0, 0; setp.eq.s32 %p7, %rs0, 1; setp.ne.s32 %p8, %rs2, 0;\n"
     "  mov.f32 %fs0, 0f00000000; @%p6 ld.global.f32 %fs0, [%rd1];\n"
-    "  and.b64 %rd13, %rd4, 3; setp.eq.u64 %p9, %rd13, 0; @!%p9 bra L_SCAL_ROW;\n"
+    "  and.b64 %rd13, %rd4, 3; or.b64 %rd14, %rd0, %rd2;\n"
+    "  setp.eq.s32 %p2, %rs0, 2; @%p2 or.b64 %rd14, %rd14, %rd1;\n"
+    "  and.b64 %rd14, %rd14, 15; or.b64 %rd13, %rd13, %rd14;\n"
+    "  setp.eq.u64 %p9, %rd13, 0; @!%p9 bra L_SCAL_ROW;\n"
     "  shr.b64 %rd14, %rd4, 2;\n"
     "L_VROW:\n"
     "  setp.ge.u64 %p0, %rd5, %rd3; @%p0 bra L_END;\n"
@@ -2119,7 +2592,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3fb8aa3b;\n"
+    "  shr.b64 %rd9, %rd2, 2; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3fb8aa3b;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -2132,10 +2606,12 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
     "  mul.rn.f32 %f8, %f8, %f9; ex2.approx.f32 %f8, %f8;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_rsqrt_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2144,7 +2620,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3f800000;\n"
+    "  shr.b64 %rd9, %rd2, 2; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3f800000;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -2157,10 +2634,12 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
     "  sqrt.rn.f32 %f8, %f8; div.rn.f32 %f8, %f9, %f8;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     /* silu(-Inf) is +0 (matching rt_silu_libm_f32), not -Inf * 0 = NaN: every lane selects 0 for an exact -Inf input. */
@@ -2170,7 +2649,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f14, 0f3fb8aa3b; mov.f32 %f15, 0f3f800000;\n"
+    "  shr.b64 %rd9, %rd2, 2; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7; mov.f32 %f14, 0f3fb8aa3b; mov.f32 %f15, 0f3f800000;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -2195,6 +2675,7 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f0, [%rd12];\n"
     "  abs.f32 %f8, %f0; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
@@ -2202,6 +2683,7 @@ static const char RT_CUDA_VEC_PTX[] =
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f4, %f0, %f10;\n"
     "  setp.eq.f32 %p3, %f0, 0fFF800000; selp.f32 %f4, 0f00000000, %f4, %p3;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_tril_mask_f32(.param .u64 p_out, .param .u64 p_s) {\n"
@@ -2648,7 +3130,8 @@ static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
     CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, po = st->slots[out_slot].dev_ptr;
     void *params[4] = { &pa, &pb, &po, &n };
     unsigned int bx = 256u;
-    uint64_t work = (n >> 2) > 0 ? (n >> 2) : 1ULL;
+    bool aligned16 = ((pa | pb | po) & (CUdeviceptr)15) == 0;
+    uint64_t work = aligned16 ? ((n >> 2) > 0 ? (n >> 2) : 1ULL) : n;
     unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
@@ -2702,7 +3185,8 @@ static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t
     CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, po = st->slots[out_slot].dev_ptr;
     void *params[8] = { &pa, &pb, &po, &ur, &uc, &mode, &op_code, &swap };
     unsigned int bx = 256u;
-    uint64_t col_work = ((uc & 3ULL) == 0) ? (uc >> 2) : uc;
+    bool aligned16 = ((pa | po | (mode == 2 ? pb : (CUdeviceptr)0)) & (CUdeviceptr)15) == 0;
+    uint64_t col_work = (aligned16 && (uc & 3ULL) == 0) ? (uc >> 2) : uc;
     unsigned int gx = rt_cuda_grid_1d_capped(col_work, bx);
     if (gx > 4096u) gx = 4096u;
     unsigned int gy = (ur > 65535ULL) ? 65535u : (unsigned int)ur;
@@ -2746,7 +3230,8 @@ static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
     CUdeviceptr pi = in->dev_ptr, po = st->slots[out_slot].dev_ptr;
     void *params[3] = { &pi, &po, &n };
     unsigned int bx = 256u;
-    uint64_t work = (n >> 2) > 0 ? (n >> 2) : 1ULL;
+    bool aligned16 = ((pi | po) & (CUdeviceptr)15) == 0;
+    uint64_t work = aligned16 ? ((n >> 2) > 0 ? (n >> 2) : 1ULL) : n;
     unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {

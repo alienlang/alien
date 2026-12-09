@@ -360,9 +360,33 @@ func xaoPureOpP(sym any) any {
 		return true
 	case alSym("u8-vec-set"):
 		return true
+	case alSym("u8-vec-u16-at"):
+		return true
+	case alSym("u8-vec-u32-at"):
+		return true
+	case alSym("u8-vec-u56-at"):
+		return true
+	case alSym("u8-vec-set-u16"):
+		return true
+	case alSym("u8-vec-set-u32"):
+		return true
+	case alSym("u8-vec-set-u56"):
+		return true
+	case alSym("u8-vec-copy"):
+		return true
+	case alSym("u8-vec-fill"):
+		return true
 	case alSym("u8-vec-find"):
 		return true
 	case alSym("u8-vec-sum"):
+		return true
+	case alSym("crc32-ieee-str"):
+		return true
+	case alSym("crc32-ieee-u8-vec"):
+		return true
+	case alSym("adler32-update"):
+		return true
+	case alSym("adler32-combine"):
 		return true
 	default:
 		return nil

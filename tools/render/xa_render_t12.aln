@@ -42,9 +42,9 @@
     (string-join (reverse acc) " | ")
     (xar-t12-sym-tick-join (cdr names) (cons (cat "'" (car names)) acc))))
 
-;; `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20.
+;; `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 (def xar-t12-sym-cmt (names) -> str
-  (cat " /* " (xar-t12-sym-tick-join names nil) " */"))
+  (cat " /* " (xar-sanitize-comment (xar-t12-sym-tick-join names nil) t) " */"))
 
 ;; Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
 ;; TypeScript/JavaScript literal unions both need.
@@ -109,9 +109,9 @@
         (t "")))
     ""))
 
-;; `/* len=N */` provenance comment for a symbolic length, the counterpart of `xar-len-cmt`.
+;; `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 (def xar-t12-len-cmt-s ((s str)) -> str
-  (cat " /* len=" s " */"))
+  (cat " /* len=" (xar-sanitize-comment s t) " */"))
 
 ;; Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 (def xar-t12-len-ident ((s str) kw) -> str

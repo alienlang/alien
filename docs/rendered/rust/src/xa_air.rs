@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 269 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1422,6 +1422,87 @@ pub fn xa_air_fact_valid_p(f: Val) -> Val {
             (numberp(k) && (f64p(k).is_none() && ((k >= 0) && (k <= 1048576))))
         } else if ((hd == "len-class") && (n == 2)) {
             (stringp(nth(1, f)) && ((nth(1, f)).len() > 0))
+        } else if ((hd == "len-lin") && (n >= 2) && (n <= 6)) {
+            xa_air_fact_len_lin_ok_p(nth(1, f), tail(tail(f)))
+        } else if ((hd == "shape") && (n == 2)) {
+            (stringp(nth(1, f)) && ((nth(1, f)).len() > 0))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+pub fn xa_air_fact_len_lin_term_ok_p(tm: Val) -> Val {
+    if pairp(tm) {
+        if al_truthy(&(xa_air_proper_list_p(tm))) {
+            if (xa_list_len(tm) == 2) {
+                {
+                    let c = nth(0, tm);
+                    let p = nth(1, tm);
+                    (
+                        numberp(c) &&
+                        (f64p(c).is_none() && ((c >= 1) && ((c <= 65536) && (stringp(p) && (p.len() > 0)))))
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+/// 0..4 well-formed peer terms.
+pub fn xa_air_fact_len_lin_ok_p(k: Val, terms: Val) -> Val {
+    if numberp(k) {
+        if f64p(k).is_none() {
+            if (k < 1099511627776) {
+                if (k > -1099511627776) {
+                    if (pairp(terms) || (k >= 0)) {
+                        (if (xa_list_len(terms) <= 4) { xa_air_fact_len_lin_terms_ok_p(terms) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+pub fn xa_air_fact_len_lin_terms_ok_p(terms: Val) -> Val {
+    if terms.is_none() {
+        true
+    } else if (!pairp(terms)) {
+        None
+    } else if al_truthy(&(xa_air_fact_len_lin_term_ok_p(head(terms)))) {
+        xa_air_fact_len_lin_terms_ok_p(tail(terms))
+    } else {
+        None
+    }
+}
+
+/// True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+/// such facts must be dropped or renamed whenever their carrier is copied out of that function.
+pub fn xa_air_fact_peer_p(f: Val) -> Val {
+    if pairp(f) {
+        if al_truthy(&(xa_air_fact_valid_p(f))) {
+            ((head(f) == "len-of") || ((head(f) == "len-lin") && pairp(tail(tail(f)))))
         } else {
             None
         }
@@ -1436,8 +1517,10 @@ pub fn xa_air_fact_dyn_p(f: Val) -> Val {
         None
     } else if stringp(f) {
         ((f == "fix") || (f == "nonzero"))
-    } else if ((head(f) == "len-is") || (head(f) == "len-class")) {
+    } else if ((head(f) == "len-is") || (head(f) == "len-class") || (head(f) == "len-lin")) {
         None
+    } else if (head(f) == "shape") {
+        true
     } else {
         true
     }
@@ -1680,6 +1763,10 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 3, 3, 0, 0]
     } else if (op == "l.fmsub") {
         vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "l.f16.widen") {
+        vec!["l", "op", 1, 1, 0, 0]
+    } else if (op == "l.f16.narrow") {
+        vec!["l", "op", 1, 1, 0, 0]
     } else if (op == "l.fcmp") {
         vec!["l", "op", 2, 3, 0, 0]
     } else if (op == "l.fmin") {
@@ -1708,6 +1795,8 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 1, 1, 0, 1024]
     } else if (op == "l.icache.flush") {
         vec!["l", "op", 2, 2, 128, 1024]
+    } else if (op == "l.isa") {
+        vec!["l", "op", 0, 4, 131, 1552]
     } else if (op == "l.le") {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "l.lt") {
@@ -1870,8 +1959,9 @@ pub fn xa_air_op_info_l(op: Val) -> Val {
 
 /// Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 /// double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-/// `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
-/// `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+/// `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+/// lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+/// `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
 pub fn xa_air_op_info_v(op: Val) -> Val {
     if (op == "v.load") {
         vec!["l", "op", 3, 3, 1, 16]
@@ -1899,6 +1989,12 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.fma") {
         vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "v.sdot") {
+        vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "v.f16.widen") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.f16.narrow") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.broadcast") {
         vec!["l", "op", 1, 2, 0, 0]
     } else if (op == "v.cmpeq") {
@@ -2506,6 +2602,115 @@ pub fn xa_air_v_vec_type_p(ty: Val) -> Val {
     (pairp(ty) && ((head(ty) == sym("vec")) && (pairp(tail(ty)) && pairp(tail(tail(ty))))))
 }
 
+/// Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
+pub fn xa_air_v_typing_w13_op_p(opstr: Val) -> bool {
+    (
+        (opstr == "v.sdot") ||
+        (
+            (opstr == "v.f16.widen") ||
+            ((opstr == "v.f16.narrow") || ((opstr == "l.f16.widen") || (opstr == "l.f16.narrow")))
+        )
+    )
+}
+
+/// True when `ty` is exactly the vector type `(vec EL N)`.
+pub fn xa_air_v_vec_shape_p(ty: Val, el: String, n: i64) -> bool {
+    if al_truthy(&(xa_air_v_vec_type_p(ty))) {
+        (((nth(1, ty)).to_string() == el) && (nth(2, ty) == n))
+    } else {
+        None
+    }
+}
+
+/// Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+/// the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+pub fn xa_air_v_check_inst_typing_w13(inst: Val, valtbl: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
+    let opstr = xa_air_inst_op(inst).to_string();
+    let args = xa_air_inst_args(inst);
+    let dsts = xa_air_inst_dsts(inst);
+    let src = xa_air_inst_src(inst);
+    let d0ty = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_type(head(dsts)) } else { None });
+    let nargs = xa_list_len(args);
+    let t0 = (if (nargs >= 1) { xa_air_v_op_type(nth(0, args), valtbl) } else { None });
+    let t1 = (if (nargs >= 2) { xa_air_v_op_type(nth(1, args), valtbl) } else { None });
+    let t2 = (if (nargs >= 3) { xa_air_v_op_type(nth(2, args), valtbl) } else { None });
+    let ok = (if (opstr == "v.sdot") { if (nargs == 3) {
+        if al_truthy(&(xa_air_v_vec_shape_p(d0ty, "i32", 4))) {
+            if al_truthy(&(xa_air_v_vec_shape_p(t0, "i32", 4))) {
+                al_or(
+                    if al_truthy(&(xa_air_v_vec_shape_p(t1, "i16", 8))) {
+                        xa_air_v_vec_shape_p(t2, "i16", 8)
+                    } else {
+                        None
+                    },
+                    || if al_truthy(&(xa_air_v_vec_shape_p(t1, "i8", 16))) {
+                        xa_air_v_vec_shape_p(t2, "i8", 16)
+                    } else {
+                        None
+                    }
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    } } else { (if (opstr == "v.f16.widen") { {
+        let h = nth(1, args);
+        if (nargs == 2) {
+            if al_truthy(&(xa_air_v_vec_shape_p(d0ty, "f32", 4))) {
+                if al_truthy(&(xa_air_v_vec_shape_p(t0, "i16", 8))) {
+                    (
+                        al_eq(xa_air_v_op_tag(h), sym("imm-i")) &&
+                        ((xa_air_v_op_arg1(h) == 0) || (xa_air_v_op_arg1(h) == 1))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } } else { (if (opstr == "v.f16.narrow") { if (nargs == 2) {
+        if al_truthy(&(xa_air_v_vec_shape_p(d0ty, "i16", 8))) {
+            if al_truthy(&(xa_air_v_vec_shape_p(t0, "f32", 4))) {
+                xa_air_v_vec_shape_p(t1, "f32", 4)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    } } else { (if (opstr == "l.f16.widen") { if (nargs == 1) {
+        if al_truthy(&(xa_air_v_type_is_p(d0ty, "f32"))) {
+            xa_air_v_type_is_p(t0, "i64")
+        } else {
+            None
+        }
+    } else {
+        None
+    } } else { if (nargs == 1) {
+        if al_truthy(&(xa_air_v_type_is_p(d0ty, "i64"))) {
+            xa_air_v_type_is_p(t0, "f32")
+        } else {
+            None
+        }
+    } else {
+        None
+    } }) }) }) });
+    if al_truthy(&(ok)) {
+        errs
+    } else {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " has invalid operand or result types"))
+    }
+}
+
 /// Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 pub fn xa_air_v_extract_part_bytes_ok_p(vty: Val) -> Val {
     let ety = (nth(1, vty)).to_string();
@@ -2735,6 +2940,238 @@ pub fn xa_air_v_call_op_p(opstr: Val) -> Val {
         (opstr == "call") ||
         ((opstr == "call.u") || ((opstr == "tailcall") || (opstr == "tailcall.u")))
     )
+}
+
+/// Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+/// packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+pub fn xa_air_v_eff_dep(opstr: Val, args: Val, fn_map: Val) -> Val {
+    let clo = (opstr == "h.clo.new");
+    let cn = if (al_truthy(&(clo)) || al_truthy(&(xa_air_v_call_op_p(opstr)))) {
+        xa_air_v_callee_name(args)
+    } else {
+        None
+    };
+    if (stringp(cn) &&
+        (!(al_truthy(&(clo)) && al_truthy(&(xa_air_v_dyn_thunk_p(cn))))) &&
+        (!(if al_truthy(&(clo)) { xa_air_v_clo_local(cn, fn_map) } else { xa_sb_get_val(cn, fn_map) }).is_none())) {
+        cn
+    } else {
+        None
+    }
+}
+
+/// True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+/// backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+/// map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+pub fn xa_air_v_clo_builtin_name_p(name: Val) -> Val {
+    al_or(string_eq_at(name, 0, "__xa_b_"), || string_eq_at(name, 0, "__acr_b_"))
+}
+
+/// Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+/// closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+pub fn xa_air_v_clo_local(name: Val, fn_map: Val) -> Val {
+    if (stringp(name) && (!al_truthy(&(xa_air_v_clo_builtin_name_p(name))))) {
+        xa_sb_get_val(name, fn_map)
+    } else {
+        None
+    }
+}
+
+/// Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+/// function nor a builtin closure, or nil.
+pub fn xa_air_v_clo_ext(name: Val, fn_map: Val) -> Val {
+    if (stringp(name) &&
+        (!al_truthy(&(xa_air_v_clo_builtin_name_p(name)))) &&
+        (xa_sb_get_val(name, fn_map)).is_none()) {
+        xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
+    } else {
+        None
+    }
+}
+
+/// True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+/// and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+pub fn xa_air_v_dyn_thunk_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm.len() > 10) &&
+            ((&nm[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_dyn_")
+        )
+    )
+}
+
+/// True for a capability mask, a fixnum in 0..1023.
+pub fn xa_air_v_cap_mask_p(m: Val) -> Val {
+    (numberp(m) && ((m >= 0) && (m <= 1023)))
+}
+
+/// Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+/// copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+pub fn xa_air_v_clo_decl_mask(opstr: Val, args: Val, fn_map: Val) -> Val {
+    let dep = (if (opstr == "h.clo.new") { xa_air_v_eff_dep(opstr, args, fn_map) } else { None });
+    let d = (if dep.is_none() { None } else { xa_air_fn_caps(xa_sb_get_val(dep, fn_map)) });
+    if al_truthy(&(xa_air_v_cap_mask_p(d))) {
+        d
+    } else {
+        0
+    }
+}
+
+/// Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+/// masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+/// Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+pub fn xa_air_v_attr_allowed(opstr: Val, args: Val, fn_caps: Val, fn_map: Val) -> Val {
+    if ((opstr == "h.clo.new") &&
+        al_truthy(&(xa_air_v_cap_mask_p(fn_caps))) &&
+        (!(xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map)).is_none())) {
+        (fn_caps | xa_air_v_clo_decl_mask(opstr, args, fn_map))
+    } else {
+        fn_caps
+    }
+}
+
+/// Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+pub fn xa_air_v_cap_minus(req: Val, allowed: Val) -> Val {
+    al_wrap((req - (req & (if ((allowed & 4) == 0) { allowed } else { (allowed | 2) }))))
+}
+
+/// The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+/// (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+pub fn xa_air_v_attach_eff_caps(funcs: Val, fn_map: Val, priv_p: Val) -> Val {
+    if al_truthy(&(priv_p)) {
+        fn_map
+    } else {
+        map_put(fn_map, sym("xa-verify-eff-caps"), xa_air_v_eff_caps_map(funcs, fn_map))
+    }
+}
+
+/// Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+pub fn xa_air_v_req_mask(req: Val, acc: Val) -> Val {
+    if req.is_none() {
+        acc
+    } else if pairp(req) {
+        xa_air_v_req_mask(tail(req), (acc | xa_air_v_cap_atom_mask(head(req))))
+    } else {
+        (acc | xa_air_v_cap_atom_mask(req))
+    }
+}
+
+/// Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+/// rejects, charges all 10 bits.
+pub fn xa_air_v_cap_atom_mask(r: Val) -> Val {
+    if numberp(r) {
+        r
+    } else if pairp(r) {
+        1023
+    } else {
+        let b = xa_air_cap_bit(r.to_string());
+        if (b == 0) {
+            1023
+        } else {
+            b
+        }
+    }
+}
+
+/// Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+pub fn xa_air_v_attrs_req_mask(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        acc
+    } else {
+        let a = head(attrs);
+        xa_air_v_attrs_req_mask(tail(attrs), (if (!pairp(a)) { acc } else { (if ((head(a).to_string() == "cap") && pairp(tail(a))) { xa_air_v_req_mask(nth(1, a), acc) } else { (if (head(a).to_string() == "caps") { xa_air_v_req_mask(tail(a), acc) } else { acc }) }) }))
+    }
+}
+
+/// Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+/// name repeats).
+pub fn xa_air_v_eff_seed(ss: Val, em: Val) -> Val {
+    if ss.is_none() {
+        em
+    } else {
+        let s = head(ss);
+        xa_air_v_eff_seed(tail(ss), map_put(em, head(s), ((if em.contains_key(head(s)) { em.get(head(s)) } else { 0 }) | nth(1, s))))
+    }
+}
+
+/// Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+/// sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+pub fn xa_air_v_eff_fp(ss: Val, em: Val) -> Val {
+    let r = xa_air_v_eff_sweep(ss, em, None);
+    if al_truthy(&(tail(r))) {
+        xa_air_v_eff_fp(ss, head(r))
+    } else {
+        head(r)
+    }
+}
+
+/// One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+pub fn xa_air_v_eff_sweep(ss: Val, em: Val, chg: Val) -> Val {
+    if ss.is_none() {
+        cons(em, chg)
+    } else {
+        let s = head(ss);
+        let old = em.get(head(s));
+        let new = xa_air_v_eff_deps_or(tail(tail(s)), em, old);
+        if (new == old) {
+            xa_air_v_eff_sweep(tail(ss), em, chg)
+        } else {
+            xa_air_v_eff_sweep(tail(ss), map_put(em, head(s), new), true)
+        }
+    }
+}
+
+/// `acc` OR'ed with the masks in `em` of the names `deps`.
+pub fn xa_air_v_eff_deps_or(deps: Val, em: Val, acc: Val) -> Val {
+    if deps.is_none() {
+        acc
+    } else {
+        xa_air_v_eff_deps_or(tail(deps), em, (acc | (if em.contains_key(head(deps)) { em.get(head(deps)) } else { 1023 })))
+    }
+}
+
+/// `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+/// caps alone (every bit when not a mask) for a body with a direct call out of the module.
+pub fn xa_air_v_eff_summs(funcs: Val, fn_map: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        acc
+    } else {
+        let f = head(funcs);
+        let d = xa_air_fn_caps(f);
+        let bs = xa_air_fn_blocks(f);
+        let s = if numberp(d) {
+            xa_air_v_eff_blks(bs, 0, xa_air_v_nblks(bs), fn_map, cons((d & 256), None))
+        } else {
+            sym("unk")
+        };
+        xa_air_v_eff_summs(tail(funcs), fn_map, cons(
+            cons(
+                xa_air_fn_name(f),
+                (if al_eq(s, sym("unk")) { vec![(if numberp(d) { d } else { 1023 })] } else { s })
+            ),
+            acc
+        ))
+    }
+}
+
+/// Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+/// (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+pub fn xa_air_v_eff_caps_map(funcs: Val, fn_map: Val) -> Val {
+    let ss = xa_air_v_eff_summs(funcs, fn_map, None);
+    xa_air_v_eff_fp(ss, xa_air_v_eff_seed(ss, HashMap::new()))
+}
+
+/// Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+/// xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+pub fn xa_air_v_fn_eff_caps(name: Val, f: Val, fn_map: Val) -> Val {
+    let em = xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map);
+    let m = (if ((!em.is_none()) && em.contains_key(name)) { em.get(name) } else { None });
+    if numberp(m) {
+        m
+    } else {
+        xa_air_fn_caps(f)
+    }
 }
 
 /// Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
@@ -3732,5 +4169,217 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
             )
         )
     )
+}
+
+/// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+pub fn xa_air_isa_info(kind: Val) -> Val {
+    if ((kind == "x64-in8") || (kind == "x64-in16") || (kind == "x64-in32") || (kind == "x64-rdmsr")) {
+        vec!["x64", 1, 1, None]
+    } else if ((kind == "x64-out8") ||
+        (kind == "x64-out16") ||
+        (kind == "x64-out32") ||
+        (kind == "x64-wrmsr")) {
+        vec!["x64", 2, 0, None]
+    } else if (kind == "x64-cpuid") {
+        vec!["x64", 2, 4, None]
+    } else if (kind == "x64-rdtsc") {
+        vec!["x64", 0, 1, None]
+    } else if ((kind == "x64-rdrand") || (kind == "x64-rdseed")) {
+        vec!["x64", 0, 2, None]
+    } else if (kind == "x64-hlt") {
+        vec!["x64", 0, 0, None]
+    } else if (kind == "a64-mrs") {
+        vec!["a64", 0, 1, "r"]
+    } else if (kind == "a64-msr") {
+        vec!["a64", 1, 0, "w"]
+    } else if ((kind == "a64-rndr") || (kind == "a64-rndrrs")) {
+        vec!["a64", 0, 2, None]
+    } else if ((kind == "a64-hvc0") || (kind == "a64-smc0")) {
+        vec!["a64", 4, 4, None]
+    } else if ((kind == "a64-wfi") ||
+        (kind == "a64-dsb-sy") ||
+        (kind == "a64-dsb-ish") ||
+        (kind == "a64-dsb-ishst") ||
+        (kind == "a64-isb")) {
+        vec!["a64", 0, 0, None]
+    } else if ((kind == "a64-dc-cvac") ||
+        (kind == "a64-dc-civac") ||
+        (kind == "a64-dc-ivac") ||
+        (kind == "a64-ic-ivau")) {
+        vec!["a64", 1, 0, None]
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively compares two strings of equal length ASCII case-insensitively.
+// local
+fn xa_air_ascii_eq_ci_loop(a: Val, b: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ca = al_at(a, i);
+        let cb = al_at(b, i);
+        let ua = (if ((ca >= 97) && (ca <= 122)) { al_wrap((ca - 32)) } else { ca });
+        let ub = (if ((cb >= 97) && (cb <= 122)) { al_wrap((cb - 32)) } else { cb });
+        if (ua == ub) {
+            xa_air_ascii_eq_ci_loop(a, b, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when string `a` equals ASCII uppercase string `b` case-insensitively.
+// local
+fn xa_air_ascii_eq_ci(a: Val, b: Val) -> Val {
+    if stringp(a) {
+        (if (a.len() == b.len()) { xa_air_ascii_eq_ci_loop(a, b, 0, b.len()) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+pub fn xa_air_a64_sysreg_info(name: Val) -> Val {
+    if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTVCT_EL0"))) {
+        vec![24322, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTFRQ_EL0"))) {
+        vec![24320, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTV_CTL_EL0"))) {
+        vec![24345, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTV_CVAL_EL0"))) {
+        vec![24346, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTV_TVAL_EL0"))) {
+        vec![24344, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "MPIDR_EL1"))) {
+        vec![16389, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ID_AA64ISAR0_EL1"))) {
+        vec![16432, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "RNDR"))) {
+        vec![22816, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "RNDRRS"))) {
+        vec![22817, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_PMR_EL1"))) {
+        vec![16944, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IAR0_EL1"))) {
+        vec![17984, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_EOIR0_EL1"))) {
+        vec![17985, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_HPPIR0_EL1"))) {
+        vec![17986, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_BPR0_EL1"))) {
+        vec![17987, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_DIR_EL1"))) {
+        vec![18009, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_RPR_EL1"))) {
+        vec![18011, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_SGI1R_EL1"))) {
+        vec![18013, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_ASGI1R_EL1"))) {
+        vec![18014, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_SGI0R_EL1"))) {
+        vec![18015, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IAR1_EL1"))) {
+        vec![18016, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_EOIR1_EL1"))) {
+        vec![18017, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_HPPIR1_EL1"))) {
+        vec![18018, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_BPR1_EL1"))) {
+        vec![18019, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_CTLR_EL1"))) {
+        vec![18020, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_SRE_EL1"))) {
+        vec![18021, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IGRPEN0_EL1"))) {
+        vec![18022, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IGRPEN1_EL1"))) {
+        vec![18023, "rw"]
+    } else {
+        None
+    }
+}
+
+/// Checks that every operand in `args` has type `i64` for `l.isa`.
+// local
+fn xa_air_v_check_isa_args(args: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
+    if args.is_none() {
+        errs
+    } else {
+        let ty = xa_air_v_op_type(head(args), valtbl);
+        let e1 = if ((!ty.is_none()) && al_truthy(&(xa_air_v_type_is_p(ty, "i64")))) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa operands must have type i64")
+        };
+        xa_air_v_check_isa_args(tail(args), valtbl, fn_name, blk_name, src, e1)
+    }
+}
+
+/// Checks that every destination in `dsts` has type `i64` for `l.isa`.
+// local
+fn xa_air_v_check_isa_dsts(dsts: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
+    if dsts.is_none() {
+        errs
+    } else {
+        let ty = xa_air_v_dst_type(head(dsts));
+        let e1 = if al_truthy(&(xa_air_v_type_is_p(ty, "i64"))) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa destinations must have type i64")
+        };
+        xa_air_v_check_isa_dsts(tail(dsts), fn_name, blk_name, src, e1)
+    }
+}
+
+/// Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+pub fn xa_air_v_check_isa_inst(inst: Val, valtbl: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
+    let attrs = xa_air_inst_attrs(inst);
+    let args = xa_air_inst_args(inst);
+    let dsts = xa_air_inst_dsts(inst);
+    let src = xa_air_inst_src(inst);
+    let ka = xa_air_v_get_attr(attrs, "isa");
+    let kind = (if ((!ka.is_none()) && stringp(tail(ka))) { tail(ka) } else { None });
+    let info = (if kind.is_none() { None } else { xa_air_isa_info(kind) });
+    if info.is_none() {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa requires valid (attr isa ...) kind")
+    } else {
+        let nargs = nth(1, info);
+        let ndsts = nth(2, info);
+        let sdir = nth(3, info);
+        let e1 = if (xa_list_len(args) == nargs) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, concat("l.isa wrong arg count for ", kind))
+        };
+        let e2 = if (xa_list_len(dsts) == ndsts) {
+            e1
+        } else {
+            xa_air_v_push_err(e1, fn_name, blk_name, src, concat("l.isa wrong dst count for ", kind))
+        };
+        let e3 = xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, e2);
+        let e4 = xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, e3);
+        let sa = xa_air_v_get_attr(attrs, "sysreg");
+        if sdir.is_none() {
+            if sa.is_none() {
+                e4
+            } else {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, concat("l.isa unexpected sysreg attr for ", kind))
+            }
+        } else {
+            let sname = (if ((!sa.is_none()) && stringp(tail(sa))) { tail(sa) } else { None });
+            let sinfo = (if sname.is_none() { None } else { xa_air_a64_sysreg_info(sname) });
+            if sinfo.is_none() {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, "l.isa unknown or disallowed AArch64 sysreg")
+            } else if ((sdir == "r") && (nth(1, sinfo) == "wo")) {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, concat("l.isa cannot read write-only sysreg ", sname))
+            } else if ((sdir == "w") && (nth(1, sinfo) == "ro")) {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, concat("l.isa cannot write read-only sysreg ", sname))
+            } else {
+                e4
+            }
+        }
+    }
 }
 

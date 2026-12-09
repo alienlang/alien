@@ -169,7 +169,7 @@ export function xaeT12LenSymP(x: unknown): boolean {
 
 /** Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently. */
 export function xaeT12ChkLenvarScope(x: unknown, tpset: unknown, texpr: unknown): unknown {
-  if ((al_truthy(xaeT12LenSymP(x)) && (!tpset.has(stringDowncase(al_str(x)))))) {
+  if ((al_truthy(xaeT12LenSymP(x)) && (!(al_truthy(xaeLrTpP(tpset, stringDowncase(al_str(x)))))))) {
     return xaeRaise(("Type error: undeclared length variable " + stringDowncase(al_str(x)) + " in " + xaeFormatSexp(texpr)));
   } else {
     return true;

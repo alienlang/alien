@@ -56,22 +56,26 @@
     (207 3)
     (4 (xa-movri-size (nth 1 ins) (nth 2 ins)))
     (5 6)
-    ((6 8 52 53 54 68 75) 2)
+    ((6 8 52 53 54 68 75 228 231 233 234) 2)
     ((7 9 69 79 80 92 93) 5)
     ((10 11 12 31 32 33) (xa-aluri-size (nth 1 ins) (nth 2 ins)))
     (13 (xa-testri-size (nth 1 ins) (nth 2 ins)))
     ((15 16 17) 7)
     ((18 19) (fx+ 1 (xa-reg-hi (nth 1 ins))))
     (20 (xa-pushi-size (nth 1 ins)))
-    (21 1)
+    ((21 227 229 230 232 237) 1)
     ((34 35 36) (xa-shiftri-size (nth 2 ins)))
-    ((37 76 78 139) 4)
+    ((37 76 78 139 235 236) 4)
     (189 5)
     (38 (fx+ 3 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     (40 (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     ((41 43 45 188 190) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
     ((42 44 187) (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
-    ((196 197) (fx+ (xa-xidx-rex-len ins) (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (nth 4 ins)))))
+    ((196 197 210 211) (xa-xidx-size ins))
+    ((215 216 225) 5)
+    (226 6)
+    ((217 218 219 222 224 221 223) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
+    (220 (if (fx>= (nth 1 ins) 8) 6 5))
     ((46 47) 8)
     (48 (len (nth 1 ins)))
     (49 (nth 1 ins))
@@ -113,19 +117,21 @@
     (151
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
-    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209)
+    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209 240 241 242)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
-    ((164 165 166 167 172 173 174 175 176 177 178) 5)
+    ((164 165 166 167 172 173 174 175 176 177 178 212 213 214) 5)
     (168 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     ((169 170 198 200 202) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
     (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
-    ((155 156)
+    ((155 156 239)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
     (157
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     (163 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
-    (else 3)))
+    (238 (if (fx>= (nth 1 ins) 8) 3 2))
+    ((1 22 23 24 25 26 27 28 29 30 55 56 57 58 61 62 63 64 65 66 67 182) 3)
+    (else (xa-x64-mir-unknown-err (car ins)))))
 
 ;; Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
 (def xa-pushi-size (imm) (if (xa-i8-fits imm) 2 5))
@@ -296,7 +302,8 @@
     (77 (xa-enc-imulrri-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (78 (xa-enc-bsf-raw (nth 1 ins) (nth 2 ins) acc))
     (79 (xa-enc-pfx-rexw-xr-raw 102 110 (nth 1 ins) (nth 2 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    ((61 62 63 64 65 66) (xa-enc-unary-raw op (nth 1 ins) acc))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encodes mid opcodes (GS, locks, SSE2 scalar, VEX and indexed ops) into packed byte chunks.
 (def- xa-enc-inst-raw-mid (ins vaddr lbls acc)
@@ -332,7 +339,7 @@
     (107 (xa-enc-vex-ymem-raw 1 17 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (108 (xa-enc-vex-yyy-raw 1 0 88 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (109 (xa-enc-vex-yyy-raw 1 0 89 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-    (110 (xa-enc-vex-yyy-raw 2 1 184 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (110 (xa-enc-vex-rrr-pp-raw 2 1 1 (if (equal (nth 4 ins) 0) 0 1) 184 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (111 (xa-enc-vex-ymem-raw 2 25 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (112 (xa-enc-vextractf128-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (113 (xa-enc-vex-yyy-raw 1 0 239 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
@@ -347,12 +354,12 @@
     (122 (xa-enc-vex-ymem-pp-raw 1 0 17 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (123 (xa-enc-vex-yyy-pp-raw 1 0 0 88 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (124 (xa-enc-vex-yyy-pp-raw 1 0 0 89 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-    (125 (xa-enc-vex-yyy-pp-raw 2 1 0 184 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (125 (xa-enc-vex-rrr-pp-raw 2 1 0 (if (equal (nth 4 ins) 0) 0 1) 184 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (126 (xa-enc-vex-ymem-pp-raw 2 1 24 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (127 (xa-enc-vex-ymem-pp-raw 1 2 111 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (128 (xa-enc-vex-ymem-pp-raw 1 2 127 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (129 (xa-enc-vex-yyy-pp-raw 1 1 0 254 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encodes high opcodes (32-bit, AVX, SHA-NI and GS-base ops) into packed byte chunks.
 (def- xa-enc-inst-raw-high (ins vaddr lbls acc)
@@ -392,6 +399,10 @@
     (158 (xa-enc-0f38-xx-raw 203 (nth 1 ins) (nth 2 ins) acc))
     (159 (xa-enc-0f38-xx-raw 204 (nth 1 ins) (nth 2 ins) acc))
     (160 (xa-enc-0f38-xx-raw 205 (nth 1 ins) (nth 2 ins) acc))
+    (239 (xa-enc-0f3a-xxi-raw 204 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (240 (xa-enc-0f38-xx-raw 200 (nth 1 ins) (nth 2 ins) acc))
+    (241 (xa-enc-0f38-xx-raw 201 (nth 1 ins) (nth 2 ins) acc))
+    (242 (xa-enc-0f38-xx-raw 202 (nth 1 ins) (nth 2 ins) acc))
     (161 (xa-enc-vex-rrr-pp-raw 2 1 1 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (162 (xa-enc-vex-rrr-pp-raw 2 1 0 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (163 (xa-enc-xorrr32-raw (nth 1 ins) (nth 2 ins) acc))
@@ -431,16 +442,36 @@
     ;; divpd / sqrtpd xmm, xmm (66 [REX] 0F 5E / 51 /r): the lane-wise IEEE-754 v.div / v.sqrt of (vec f64 2).
     (208 (xa-enc-xx-raw 102 94 (nth 1 ins) (nth 2 ins) acc))
     (209 (xa-enc-xx-raw 102 81 (nth 1 ins) (nth 2 ins) acc))
+    ;; vsubpd / vdivpd ymm, ymm, ymm (VEX.256.66.0F 5C / 5E /r) and vsqrtpd ymm, ymm (VEX.256.66.0F 51 /r, vvvv
+    ;; 1111): the lane-wise IEEE-754 v.sub / v.div / v.sqrt of (vec f64 4), each lane exactly the scalar op.
+    (212 (xa-enc-vex-yyy-raw 1 0 92 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (213 (xa-enc-vex-yyy-raw 1 0 94 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (214 (xa-enc-vex-yy-pp-raw 1 1 81 (nth 1 ins) (nth 2 ins) acc))
     (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (187 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
     (188 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
     ;; movsd / movss xmm, [base + idx*2^sc + disp] (F2 / F3 [REX] 0F 10 /r SIB): (196|197 xmm base idx disp sc).
-    (196 (xa-enc-pfx-xidx-raw 242 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
-    (197 (xa-enc-pfx-xidx-raw 243 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
+    (196 (xa-enc-pfx-xidx-raw 242 16 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
+    (197 (xa-enc-pfx-xidx-raw 243 16 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
+    ;; SIB vector moves: (210 x base idx disp sc kind) load / (211 base idx x disp sc kind) store, xa-enc-vsib-raw.
+    ((210 211) (xa-enc-vsib-raw ins acc))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-enc-fpx-raw op ins acc))
+    (227 (cons (xa-pk1 236) acc))
+    (228 (cons (xa-pk2 102 237) acc))
+    (229 (cons (xa-pk1 237) acc))
+    (230 (cons (xa-pk1 238) acc))
+    (231 (cons (xa-pk2 102 239) acc))
+    (232 (cons (xa-pk1 239) acc))
+    (233 (cons (xa-pk2 15 50) acc))
+    (234 (cons (xa-pk2 15 48) acc))
+    (235 (let ((r (xa-chk-reg16 (nth 1 ins) "rdrand"))) (cons (xa-pk4 (fxor 72 (xa-reg-hi r)) 15 199 (fxor 240 (fxand r 7))) acc)))
+    (236 (let ((r (xa-chk-reg16 (nth 1 ins) "rdseed"))) (cons (xa-pk4 (fxor 72 (xa-reg-hi r)) 15 199 (fxor 248 (fxand r 7))) acc)))
+    (237 (cons (xa-pk1 244) acc))
+    (238 (xa-enc-div32-raw (nth 1 ins) acc))
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 ;; Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
@@ -710,7 +741,7 @@
       (cons (xa-pk1 ib) (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 58 opc3 mrm) acc))
       (cons (xa-pk6 pfx 15 58 opc3 mrm ib) acc))))
 
-;; Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+;; Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 (def xa-enc-0f38-xx-raw (opc3 xdst xsrc acc)
   (let* ((d (xa-chk-reg16 xdst "0f38-xx"))
          (s (xa-chk-reg16 xsrc "0f38-xx"))
@@ -720,6 +751,18 @@
     (if (or (= dhi 1) (= shi 1))
       (cons (xa-pk5 (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
       (cons (xa-pk4 15 56 opc3 mrm) acc))))
+
+;; Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+(def xa-enc-0f3a-xxi-raw (opc3 xdst xsrc imm8 acc)
+  (let* ((d (xa-chk-reg16 xdst "0f3a-xxi"))
+         (s (xa-chk-reg16 xsrc "0f3a-xxi"))
+         (ib (xa-chk-u8 imm8 "0f3a-xxi"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk6 (xa-rex 0 dhi 0 shi) 15 58 opc3 mrm ib) acc)
+      (cons (xa-pk5 15 58 opc3 mrm ib) acc))))
 
 ;; Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
 (def xa-enc-0f-xx-raw (opc2 xdst xsrc acc)
@@ -790,6 +833,35 @@
          (b2 (xa-vex-b2-pp 0 0 1 pp))
          (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo src))))
     (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
+
+;; Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+(def xa-enc-fpx-raw (op ins acc)
+  (let* ((d (xa-chk-reg16 (nth 1 ins) "fpx"))
+         (s (nth 2 ins))
+         (u (nth 3 ins)))
+    (case op
+      ((215 216)
+       (xa-enc-vex-rrr-pp-raw 2 1 (if (fx= op 215) 1 0) 0 189 d
+         (xa-chk-reg16 s "vfnmadd231") (xa-chk-reg16 u "vfnmadd231") acc))
+      ((217 218 219 222 224)
+       (xa-enc-xx-raw 102 (case op (217 245) (218 96) (219 104) (222 107) (else 223)) d s acc))
+      (220
+       (let* ((imm (xa-chk-u8 s "psraw")) (m (xa-modrm 3 4 (xa-reg-lo d))))
+         (if (fx>= d 8) (cons (xa-pk6 102 65 15 113 m imm) acc) (cons (xa-pk5 102 15 113 m imm) acc))))
+      ((221 223)
+       (let* ((r (xa-chk-reg16 s "shufps/cmpps")) (imm (xa-chk-u8 u "shufps/cmpps"))
+              (opc (if (fx= op 221) 198 194)) (m (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo r))))
+         (if (or (fx>= d 8) (fx>= r 8))
+           (cons (xa-pk5 (xa-rex 0 (xa-reg-hi d) 0 (xa-reg-hi r)) 15 opc m imm) acc)
+           (cons (xa-pk4 15 opc m imm) acc))))
+      (225 (xa-enc-vex-rrr-pp-raw 2 1 0 0 19 d 0 (xa-chk-reg16 s "vcvtph2ps") acc))
+      (else
+       (let* ((r (xa-chk-reg16 s "vcvtps2ph"))
+              (b1 (xa-vex-b1 (xa-reg-hi r) (xa-reg-hi d) 3))
+              (m (xa-modrm 3 (xa-reg-lo r) (xa-reg-lo d))))
+         (if (equal u 0)
+           (cons (xa-pk6 196 b1 121 29 m 0) acc)
+           (error "vcvtps2ph requires the RNE immediate 0")))))))
 
 ;; Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
 (def xa-enc-vextractf128-raw (xdst ysrc imm8 acc)
@@ -1005,28 +1077,70 @@
          (let ((d32 (xa-chk-i32 disp "idxop-disp32")))
            (cons (xa-pk-u32 d32) (cons (xa-pk4 rex opc (xa-modrm 2 rl 4) sib) acc))))))))
 
-;; Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
-;; register, the index or the base is an extended register (REX.R / REX.X / REX.B).
-(def xa-xidx-rex-len (ins)
-  (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 1 0))
+;; Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
+;; store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
+;; a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
+(def xa-xidx-size (ins)
+  (fx+ (if (or (and (fx>= (car ins) 210) (fx>= (nth 6 ins) 2)) (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)
+               (fx>= (nth 3 ins) 8))
+         4
+         3)
+       (xa-idx-disp-tail-len (if (fx= (car ins) 211) (nth 1 ins) (nth 2 ins)) (nth 4 ins))))
 
-;; Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
-;; rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
-(def xa-enc-pfx-xidx-raw (pfx xmm base idx sc disp acc)
+;; Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
+;; 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
+;; rsp index is rejected and r12 is a legal index.
+(def xa-enc-pfx-xidx-raw (pfx opc2 xmm base idx sc disp acc)
   (let* ((x (xa-chk-reg16 xmm "pfx-xidx"))
          (b (xa-chk-reg16 base "pfx-xidx"))
-         (i (xa-chk-reg16 idx "pfx-xidx"))
-         (_i (if (fx= i 4) (error "x86-64 SIB index cannot be rsp (reg 4)") i))
-         (_sc (if (and (fx>= sc 0) (fx<= sc 3)) sc (error (cat "Invalid SIB scale log2: " (str sc)))))
-         (rex (xa-rex 0 (xa-reg-hi x) (xa-reg-hi i) (xa-reg-hi b)))
-         (rl (xa-reg-lo x))
-         (bl (xa-reg-lo b))
-         (sib (fx+ (fx+ (fx* _sc 64) (fx* (xa-reg-lo i) 8)) bl))
-         (a1 (if (fx= rex 64) (cons (xa-pk3 pfx 15 16) acc) (cons (xa-pk4 pfx rex 15 16) acc))))
+         (i (xa-chk-sib-idx idx sc))
+         (rex (xa-rex 0 (xa-reg-hi x) (xa-reg-hi i) (xa-reg-hi b))))
+    (xa-enc-sib-tail-raw (xa-reg-lo x) b i sc disp
+      (if (fx= rex 64) (cons (xa-pk3 pfx 15 opc2) acc) (cons (xa-pk4 pfx rex 15 opc2) acc)))))
+
+;; Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
+(def xa-chk-sib-idx (idx sc)
+  (let ((i (xa-chk-reg16 idx "sib-index")))
     (cond
-      ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) a1))
-      ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) a1))
-      (t (cons (xa-pk-u32 (xa-chk-i32 disp "xidx-disp32")) (cons (xa-pk2 (xa-modrm 2 rl 4) sib) a1))))))
+      ((fx= i 4) (error "x86-64 SIB index cannot be rsp (reg 4)"))
+      ((and (fx>= sc 0) (fx<= sc 3)) i)
+      (t (error (cat "Invalid SIB scale log2: " (str sc)))))))
+
+;; Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
+;; rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
+(def xa-enc-sib-tail-raw (rl b i sc disp acc)
+  (let ((bl (xa-reg-lo b))
+        (sib (fx+ (fx+ (fx* sc 64) (fx* (xa-reg-lo i) 8)) (xa-reg-lo b))))
+    (cond
+      ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) acc))
+      ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) acc))
+      (t (cons (xa-pk-u32 (xa-chk-i32 disp "sib-disp32")) (cons (xa-pk2 (xa-modrm 2 rl 4) sib) acc))))))
+
+;; Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
+;; movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm and 3 vmovdqu ymm (3-byte VEX.256 66/F3 0F carrying
+;; ~R, ~X and ~B; vvvv unused).
+(def xa-enc-vsib-raw (ins acc)
+  (let* ((st-p (fx= (car ins) 211))
+         (x (if st-p (nth 3 ins) (nth 1 ins)))
+         (b (if st-p (nth 1 ins) (nth 2 ins)))
+         (i (if st-p (nth 2 ins) (nth 3 ins)))
+         (k (nth 6 ins))
+         (opc
+           (cond
+             ((fx= (fxand k 1) 0) (if st-p 17 16))
+             (st-p 127)
+             (t 111))))
+    (cond
+      ((not (and (fx>= k 0) (fx<= k 3))) (error (cat "Invalid SIB vector move kind (0..3): " (str k))))
+      ((fx< k 2) (xa-enc-pfx-xidx-raw (if (fx= k 0) 102 243) opc x b i (nth 5 ins) (nth 4 ins) acc))
+      (t
+       (let ((xc (xa-chk-reg16 x "vsib"))
+             (bc (xa-chk-reg16 b "vsib"))
+             (ic (xa-chk-sib-idx i (nth 5 ins))))
+         (xa-enc-sib-tail-raw (xa-reg-lo xc) bc ic (nth 5 ins) (nth 4 ins)
+           (cons (xa-pk4 196 (fxxor (xa-vex-b1 (xa-reg-hi xc) (xa-reg-hi bc) 1) (fxshl (xa-reg-hi ic) 6))
+                   (xa-vex-b2-pp 0 0 1 (fx- k 1)) opc)
+                 acc)))))))
 
 ;; Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
 (def xa-enc-setcc-raw (cc dst acc)
@@ -1117,6 +1231,11 @@
          (mrm (xa-modrm 3 (xa-unary-ext op) (xa-reg-lo dst))))
     (cons (xa-pk3 rex 247 mrm) acc)))
 
+;; Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+(def xa-enc-div32-raw (dst acc)
+  (let ((mrm (xa-modrm 3 6 (xa-reg-lo dst))))
+    (if (fx>= dst 8) (cons (xa-pk3 65 247 mrm) acc) (cons (xa-pk2 247 mrm) acc))))
+
 ;; Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
 (def xa-enc-testri-raw (dst imm acc)
   (if (and (>= imm 0) (<= imm 127))
@@ -1160,8 +1279,9 @@
         (else (if (numberp op) (xa-pass1-loop rest (fx+ pos (xa-inst-size ins pos)) vbase tbl) nil))))))
 
 ;; Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
-;; position and label table, returning `(numeric-insts size . labels)` for pass 2.
-(def- xa-pass1-data (insts pos vbase tbl)
+;; position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+;; sizes its data the same way, so a per-module XAO build must link it.
+(def xa-pass1-data (insts pos vbase tbl)
   (let ((p1 (xa-pass1-loop insts pos vbase tbl)))
     (if (null p1)
       (let ((norm (xa-norm-insts-loop insts nil)))
@@ -2012,7 +2132,7 @@
 
 ;; Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 ;; initialized records, or members of a range traversed through start/end labels.
-(def- xa-rt-bss-buffer-p (lbl)
+(def xa-rt-bss-buffer-p (lbl)
   (or (equal lbl "rt_actor_buckets") (equal lbl "rt_pool_l0_inline_job")
       (equal lbl "rt_pool_l1_inline_job") (equal lbl "rt_peer_buckets")
       (equal lbl "rt_conn_pend") (equal lbl "rt_hs_slots")
@@ -2620,7 +2740,7 @@
   (let ((op (car ins)))
     (case op
       ((19) nil)
-      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 52 56 57 58 61 62 63 64 65 66 67 69
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 52 56 57 58 61 62 63 64 65 66 238 67 69
         70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183)
        (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
       ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))

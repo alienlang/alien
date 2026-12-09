@@ -29,9 +29,10 @@
     (if (finite? x) (r/Ok x) (r/Err "non-finite numerical result")))
 
   ;; Expands ascending polynomial coefficients into a left-nested typed Horner chain (1 live accumulator, zero spills).
+  ;; The accumulator leads each product (acc x = x acc), so its dying register takes the product without a copy.
   (defmacro horner (x &rest cs)
     (let ((go (lambda (self co)
-                (if (null (cdr co)) (car co) `(f64+ (f64* ,x ,(self self (cdr co))) ,(car co))))))
+                (if (null (cdr co)) (car co) `(f64+ (f64* ,(self self (cdr co)) ,x) ,(car co))))))
       (go go cs)))
 
   ;; Evaluates the symmetric RF Taylor correction, including all terms of degree at most five.
@@ -148,28 +149,46 @@
              (beta (f64* (f64sqrt p) pl)))
         (f64* fac (rc-roots alpha beta)))))
 
-  ;; Carlson RJ duplication loop; branches directly on the 6e-4 far screen without boxing a boolean.
+  ;; Carlson RJ duplication loop; branches directly on the 6e-4 far screen without boxing a boolean. Every step
+  ;; leaves through a tail call of rj-step, so no f64 state of the loop has to survive a call (spill-free).
   (def- rj-dup ((x f64) (y f64) (z f64) (p f64) (fac f64) (sum f64) (left i64)) -> f64
     (let* ((a (f64* 0.2 (f64+ (f64+ (f64+ x y) z) (f64* 2.0 p))))
            (nx (f64- a x)) (ny (f64- a y)) (nz (f64- a z)) (np (f64- a p)) (c (f64* 0.0006 a)) (mc (f64- 0.0 c)))
       (if (and (f64> a 1e-300)
                (or (f64> nx c) (f64< nx mc) (f64> ny c) (f64< ny mc)
                    (f64> nz c) (f64< nz mc) (f64> np c) (f64< np mc)))
-        (if (fx= left 0) (invalid)
-          (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z)) (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz)))
-                 (pl (f64+ p l)) (delta (rj-delta sx sy sz p pl fac)))
-            (rj-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l)) (f64* 0.25 pl)
-              (f64* 0.25 fac) (f64+ sum delta) (fx- left 1))))
+        (if (fx= left 0) (invalid) (rj-step x y z p fac sum left))
         (let ((dx (f64/ nx a)) (dy (f64/ ny a)) (dz (f64/ nz a)) (dp (f64/ np a)))
           (cond
             ((and (f64< dx 0.0005) (f64> dx -0.0005) (f64< dy 0.0005) (f64> dy -0.0005)
                   (f64< dz 0.0005) (f64> dz -0.0005) (f64< dp 0.0005) (f64> dp -0.0005))
              (rj-final dx dy dz dp a fac sum))
             ((fx= left 0) (invalid))
-            (t (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z)) (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz)))
-                      (pl (f64+ p l)) (delta (rj-delta sx sy sz p pl fac)))
-                 (rj-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l)) (f64* 0.25 pl)
-                   (f64* 0.25 fac) (f64+ sum delta) (fx- left 1)))))))))
+            (t (rj-step x y z p fac sum left)))))))
+
+  ;; One RJ duplication step. The equal and near-equal RC increments (the converging steps) are rc-roots' first two
+  ;; arms evaluated inline, the wide and far ones go to rj-step-slow, and every arm tail-calls rj-dup.
+  (def- rj-step ((x f64) (y f64) (z f64) (p f64) (fac f64) (sum f64) (left i64)) -> f64
+    (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z)) (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz)))
+           (pl (f64+ p l)))
+      (if (or (f64< pl 1e-140) (f64> pl 1e140)) (rj-step-slow x y z p fac sum left l pl)
+        (let* ((alpha (f64+ (f64* p (f64+ sx (f64+ sy sz))) (f64* sx (f64* sy sz))))
+               (beta (f64* (f64sqrt p) pl)))
+          (cond
+            ((f64= alpha beta)
+             (rj-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l)) (f64* 0.25 pl)
+               (f64* 0.25 fac) (f64+ sum (f64* fac (f64/ 1.0 beta))) (fx- left 1)))
+            ((f64< (fabs (f64- alpha beta)) (f64* 0.015625 alpha))
+             (let* ((d (f64/ (f64- alpha beta) alpha)) (q (f64* d (f64- 2.0 d))))
+               (rj-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l)) (f64* 0.25 pl)
+                 (f64* 0.25 fac) (f64+ sum (f64* fac (f64/ (rc-local q) alpha))) (fx- left 1))))
+            (t (rj-step-slow x y z p fac sum left l pl)))))))
+
+  ;; The general RJ duplication step through rj-delta (wide increments and far RC arguments), then rj-dup.
+  (def- rj-step-slow ((x f64) (y f64) (z f64) (p f64) (fac f64) (sum f64) (left i64) (l f64) (pl f64)) -> f64
+    (let ((delta (rj-delta (f64sqrt x) (f64sqrt y) (f64sqrt z) p pl fac)))
+      (rj-dup (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l)) (f64* 0.25 pl)
+        (f64* 0.25 fac) (f64+ sum delta) (fx- left 1))))
 
   ;; Admits the positive real Carlson domain, including at most one zero.
   (def- xyz? ((x f64) (y f64) (z f64)) -> bool
@@ -353,7 +372,7 @@
   (def- ellipe ((p f64)) -> f64
     (cond
       ((f64= p 1.0) 1.0)
-      ((f64< p -1e16) (f64sqrt (f64- 1.0 p)))
+      ((f64< p -1e19) (f64sqrt (f64- 1.0 p)))
       (t (f64- (ellipk p) (f64* (f64/ p 3.0) (rd 0.0 (f64- 1.0 p) 1.0))))))
 
   ;; Checks the complete first-kind domain, including the logarithmic pole.
@@ -404,15 +423,20 @@
     (if (or (not (f64< x 4503599627370496.0)) (f64< x 0.0)) x (f64 (f64->int x))))
 
   ;; Restores half-period contributions after a principal-amplitude evaluation.
+  ;; Uses cosine sign consistency to align turns with exact trig reduction at odd half-multiples of pi.
   (def- legendre-inc ((phi f64) (p f64) (h f64) (kind i64)) -> f64
     (let* ((a (fabs phi))
            (s (m/sin a))
            (c (m/cos a))
-           (turns (if (f64< a 1.5707963267948966) 0.0 (floor-nonneg (f64+ 0.5 (f64/ a 3.141592653589793)))))
-           (even (or (f64= turns 0.0) (f64= turns (f64* 2.0 (floor-nonneg (f64* 0.5 turns))))))
-           (sg (if even 1.0 -1.0))
-           (sr (f64* sg s))
-           (cr (f64* sg c))
+           (t0 (if (not (f64> a 1.5707963267948966)) 0.0 (floor-nonneg (f64+ 0.5 (f64/ a 3.141592653589793)))))
+           (e0 (or (f64= t0 0.0) (f64= t0 (f64* 2.0 (floor-nonneg (f64* 0.5 t0))))))
+           (sg0 (if e0 1.0 -1.0))
+           (sr0 (f64* sg0 s))
+           (cr0 (f64* sg0 c))
+           (flip (and (f64< cr0 0.0) (f64< t0 4503599627370496.0)))
+           (turns (if flip (f64+ t0 (if (f64< sr0 0.0) -1.0 1.0)) t0))
+           (sr (if flip (f64- 0.0 sr0) sr0))
+           (cr (if flip (f64- 0.0 cr0) cr0))
            (local
              (cond
                ((and (fx= kind 1) (f64= p 1.0)) sr)

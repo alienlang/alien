@@ -1018,7 +1018,7 @@ func xaeT21NormVecLen(kind string, expr any) string {
 func xaeT21ChkNames(ns any, tpset any, texpr any) any {
 	if (ns == nil) {
 		return true
-	} else if alHas(tpset, alHead(ns)) {
+	} else if alTruthy(xaeLrTpP(tpset, alHead(ns))) {
 		return xaeT21ChkNames(alTail(ns), tpset, texpr)
 	} else {
 		return xaeRaise(alCat("Type error: undeclared length variable ", alHead(ns), " in ", xaeFormatSexp(texpr)))

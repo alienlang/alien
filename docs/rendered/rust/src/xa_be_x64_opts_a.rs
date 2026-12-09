@@ -215,8 +215,11 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
         41 | 43 | 45 | 188 | 190 => {
             (live | (al_wrap((1 << (head(tail(ins)) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))))
         }
-        196 | 197 => {
+        196 | 197 | 210 => {
             (live | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
+        }
+        211 => {
+            (live | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))
         }
         52 => {
             ((live & (131071 ^ 4)) | 1)
@@ -233,7 +236,7 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
         63 | 64 => {
             ((live & (131071 ^ 5)) | (1 | al_wrap((1 << (head(tail(ins)) & 63)))))
         }
-        65 | 66 => {
+        65 | 66 | 238 => {
             (live | (5 | al_wrap((1 << (head(tail(ins)) & 63)))))
         }
         68 => {
@@ -272,7 +275,7 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
         96 | 98 | 107 | 115 | 122 | 128 | 151 => {
             (live | al_wrap((1 << (head(tail(ins)) & 63))))
         }
-        82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             live
         }
         _ => {
@@ -294,7 +297,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             5 | 6 => {
                 cons((u | al_wrap((k << 17))), rev_body)
             }
-            0 | 51 | 191 | 75 | 186 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+            0 | 51 | 191 | 75 | 186 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
                 xa_be_x64_lv_body_ud(rem, u, k, call_arity_m)
             }
             9 => {
@@ -396,7 +399,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             63 | 64 => {
                 xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 5)) | (1 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 5), call_arity_m)
             }
-            65 | 66 => {
+            65 | 66 | 238 => {
                 xa_be_x64_lv_body_ud(rem, (u | (5 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
             }
             68 => {
@@ -425,8 +428,11 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
                 xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m)
             }
-            196 | 197 => {
+            196 | 197 | 210 => {
                 xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m)
+            }
+            211 => {
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
             }
             _ => {
                 xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m)
@@ -1117,8 +1123,15 @@ pub fn xa_be_x64_lv_sc_rw_mask(ins: Val, off: Val) -> Val {
         40 | 42 | 44 | 187 | 120 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
         }
-        196 | 197 => {
+        196 | 197 | 210 => {
             (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+        }
+        211 => {
+            if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+                -1
+            } else {
+                (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
+            }
         }
         148 => {
             if ((nth(2, ins) == 5) && (nth(5, ins) < 0)) {
@@ -1363,8 +1376,11 @@ fn xa_be_x64_lv_straight_rw_mask(ins: Val) -> Val {
         40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 190 | 120 | 148 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
         }
-        196 | 197 => {
+        196 | 197 | 210 => {
             (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+        }
+        211 => {
+            (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
         76 | 145 => {
             (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
@@ -2603,7 +2619,11 @@ fn xa_be_x64_ddb_index(xs: Val, after_term: Val, all_m: Val, addr_m: Val, dead: 
                     map_put(all_m, l, true)
                 } else {
                     all_m
-                }, addr_m, dead, tramps)
+                }, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             7 | 8 => {
                 let l = nth(1, ins);
@@ -2611,7 +2631,11 @@ fn xa_be_x64_ddb_index(xs: Val, after_term: Val, all_m: Val, addr_m: Val, dead: 
                     map_put(all_m, l, true)
                 } else {
                     all_m
-                }, addr_m, dead, tramps)
+                }, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             15 | 16 | 17 | 47 => {
                 let l = (if (op <= 16) { nth(2, ins) } else { nth(1, ins) });
@@ -2623,16 +2647,28 @@ fn xa_be_x64_ddb_index(xs: Val, after_term: Val, all_m: Val, addr_m: Val, dead: 
                     map_put(addr_m, l, true)
                 } else {
                     addr_m
-                }, dead, tramps)
+                }, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             21 | 60 | 75 => {
-                xa_be_x64_ddb_index(rest, true, all_m, addr_m, dead, tramps)
+                xa_be_x64_ddb_index(rest, true, all_m, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             51 | 191 => {
                 xa_be_x64_ddb_index(rest, after_term, all_m, addr_m, dead, tramps)
             }
             _ => {
-                xa_be_x64_ddb_index(rest, None, all_m, addr_m, dead, tramps)
+                xa_be_x64_ddb_index(rest, None, all_m, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
         }
     }
@@ -2677,6 +2713,11 @@ fn xa_be_x64_ddb_index_bs(xs: Val, after_term: Val, all_m: Val, sb: Vec<i64>, lo
             5 | 6 | 7 | 8 | 15 | 16 | 17 | 47 => {
                 let l = (if ((op == 5) || (op == 6) || (op == 15) || (op == 16)) { nth(2, ins) } else { nth(1, ins) });
                 let term_p = ((op == 7) || (op == 8));
+                let dead1 = if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                };
                 let addr_m1 = if ((op == 15) || (op == 16) || (op == 17) || (op == 47)) {
                     if (al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) && (!addr_m.contains_key(l))) {
                         map_put(addr_m, l, true)
@@ -2687,23 +2728,31 @@ fn xa_be_x64_ddb_index_bs(xs: Val, after_term: Val, all_m: Val, sb: Vec<i64>, lo
                     addr_m
                 };
                 if (numberp(l) && (l >= lo) && (l <= hi)) {
-                    xa_be_x64_ddb_index_bs(rest, term_p, all_m, i64_vec_set(sb, al_wrap((l - lo)), 1), lo, hi, addr_m1, dead, tramps)
+                    xa_be_x64_ddb_index_bs(rest, term_p, all_m, i64_vec_set(sb, al_wrap((l - lo)), 1), lo, hi, addr_m1, dead1, tramps)
                 } else {
                     xa_be_x64_ddb_index_bs(rest, term_p, if (al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) && (!all_m.contains_key(l))) {
                         map_put(all_m, l, true)
                     } else {
                         all_m
-                    }, sb, lo, hi, addr_m1, dead, tramps)
+                    }, sb, lo, hi, addr_m1, dead1, tramps)
                 }
             }
             21 | 60 | 75 => {
-                xa_be_x64_ddb_index_bs(rest, true, all_m, sb, lo, hi, addr_m, dead, tramps)
+                xa_be_x64_ddb_index_bs(rest, true, all_m, sb, lo, hi, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
             51 | 191 => {
                 xa_be_x64_ddb_index_bs(rest, after_term, all_m, sb, lo, hi, addr_m, dead, tramps)
             }
             _ => {
-                xa_be_x64_ddb_index_bs(rest, None, all_m, sb, lo, hi, addr_m, dead, tramps)
+                xa_be_x64_ddb_index_bs(rest, None, all_m, sb, lo, hi, addr_m, if (al_truthy(&(after_term)) && (dead.is_none() || (!(al_eq(head(dead), sym("unlabeled-dead")))))) {
+                    cons(sym("unlabeled-dead"), dead)
+                } else {
+                    dead
+                }, tramps)
             }
         }
     }
@@ -3125,6 +3174,20 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     xa_be_x64_dss_scan(tail(xs), used_m)
                 }
             }
+            210 => {
+                if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+                    sym("bail")
+                } else {
+                    xa_be_x64_dss_scan(tail(xs), used_m)
+                }
+            }
+            211 => {
+                if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+                    sym("bail")
+                } else {
+                    xa_be_x64_dss_scan(tail(xs), used_m)
+                }
+            }
             _ => {
                 xa_be_x64_dss_scan(tail(xs), used_m)
             }
@@ -3302,7 +3365,7 @@ pub fn xa_be_x64_lea_cse(xs: Val, ref_: Val, lm: Val, acc: Val) -> Val {
             xa_be_x64_lea_cse(r1, ref_, (if lm.is_none() { lm } else { xa_be_x64_lcse_kill(lm, nth(2, ins), None) }), cons(ins, acc))
         } else if al_truthy(&({
             match op {
-                79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 105 | 106 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 116 | 117 | 118 | 119 | 121 | 123 | 124 | 125 | 126 | 127 | 129 | 130 | 131 | 133 | 134 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+                79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 105 | 106 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 116 | 117 | 118 | 119 | 121 | 123 | 124 | 125 | 126 | 127 | 129 | 130 | 131 | 133 | 134 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
                     true
                 }
                 _ => {
@@ -3702,7 +3765,7 @@ pub fn xa_be_x64_loop_layout(xs: Val, ref_: Val, cold_first: Val, has51_p: Val, 
 fn xa_be_x64_fcs_write_cs_mask(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 52 | 63 | 64 | 65 | 66 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 52 | 63 | 64 | 65 | 66 | 238 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             0
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 | 183 | 187 | 189 => {
@@ -3908,7 +3971,7 @@ fn xa_be_x64_fcs_validate(xs: Val, cands: Val, save_m: Val) -> Val {
             HashMap::new()
         } else if ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
             HashMap::new()
-        } else if (((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 190)) &&
+        } else if (((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 190) || (op == 211)) &&
             ((nth(1, ins) == 5) || (nth(2, ins) == 5))) {
             HashMap::new()
         } else {
@@ -4032,7 +4095,7 @@ fn xa_be_x64_fcs_subst_ins(ins: Val, dup_m: Val) -> Val {
         4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 137 | 183 => {
             cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), nth(2, ins)])
         }
-        57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 | 141 => {
+        57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 138 | 207 | 141 => {
             cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m)])
         }
         142 => {
@@ -4329,7 +4392,7 @@ fn xa_be_x64_crf_rw11(ins: Val, cs: Val, save_off: Val) -> Val {
             11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 67 | 137 | 138 | 207 | 141 | 183 => {
                 (xa_be_x64_crf_wk(nth(1, ins), cs) | xa_be_x64_crf_rd(nth(1, ins), cs))
             }
-            10 | 13 | 63 | 64 | 65 | 66 | 142 => {
+            10 | 13 | 63 | 64 | 65 | 66 | 238 | 142 => {
                 xa_be_x64_crf_rd(nth(1, ins), cs)
             }
             22 | 28 => {

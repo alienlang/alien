@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 253 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1142,30 +1142,85 @@ def xa_air_opt_loop_b0(iv, dk, ms, fx):
     else:
         return cons(a0, ms)
 
-# Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed, compared with 0. Returns (operand . state).
+# Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed (xa-air-opt-loop-fold), compared with 0.
+# Returns (operand . state).
 def xa_air_opt_loop_all(cs, ms, fx):
     if (tail(cs) is None):
         return cons(head(cs), ms)
     else:
-        z = xa_air_opt_loop_zexts(cs, ms, fx, None)
-        a = xa_air_opt_loop_chain("l.and", tail(head(z)), head(head(z)), tail(z), fx)
+        a = xa_air_opt_loop_fold("l.and", cs, ms, fx)
         return xa_air_opt_loop_emit(tail(a), "lv_ok", "b1", "l.ne", [head(a), [sym("imm-i"), 0]], fx)
 
-# Zero-extends each `b1` operand to `i64`: returns (operands . state).
-def xa_air_opt_loop_zexts(cs, ms, fx, acc):
-    if (cs is None):
-        return cons(reverse(acc), ms)
-    else:
-        e = xa_air_opt_loop_emit(ms, "lv_z", "i64", "l.zext", [[sym("imm-type"), "i64"], head(cs)], fx)
-        return xa_air_opt_loop_zexts(tail(cs), tail(e), fx, cons(head(e), acc))
+# Bitwise `op` (`l.and` or `l.or`) of the zero-extended `b1` operands `cs` (duplicates once) as one `i64` operand, each
+# extension and fold step placed right after the instruction of state `ms` that defines its operand (operands defined
+# outside `ms` fold first). Every flag of a dispatch then dies where it is made instead of all of them staying live,
+# and spilled, until one chain at the end; the value is the same (`and` / `or` are associative, commutative and
+# idempotent). Returns (operand . state).
+def xa_air_opt_loop_fold(op, cs, ms, fx):
+    defs = xa_air_opt_loop_fold_defs(ms[0], {})
+    s0 = xa_air_opt_loop_fold_outs(op, cs, defs, {}, cons(None, [None, ms[1], ms[2]]), fx)
+    return xa_air_opt_loop_fold_walk(op, reverse(ms[0]), xa_air_opt_loop_fold_pend(cs, defs, {}), head(s0), tail(s0), fx)
 
-# Bitwise `op` (`l.and` or `l.or`) of `i64` operands onto an accumulator operand: returns (operand . state).
-def xa_air_opt_loop_chain(op, zs, acc, ms, fx):
-    if (zs is None):
+# Map of every destination name of the instructions `insts`.
+def xa_air_opt_loop_fold_defs(insts, m):
+    if (insts is None):
+        return m
+    else:
+        return xa_air_opt_loop_fold_defs(tail(insts), xa_air_opt_loop_fold_ds(xa_air_inst_dsts(head(insts)), m))
+
+# The map `m` with the names of destinations `ds` added.
+def xa_air_opt_loop_fold_ds(ds, m):
+    if (ds is None):
+        return m
+    else:
+        return xa_air_opt_loop_fold_ds(tail(ds), map_put(m, nth(0, head(ds)), True))
+
+# Map of the variable operands of `cs` that `defs` defines (folded during the walk).
+def xa_air_opt_loop_fold_pend(cs, defs, m):
+    if (cs is None):
+        return m
+    elif (al_truthy(xa_air_opt_licm_var_p(head(cs))) and (nth(1, head(cs)) in defs)):
+        return xa_air_opt_loop_fold_pend(tail(cs), defs, map_put(m, nth(1, head(cs)), True))
+    else:
+        return xa_air_opt_loop_fold_pend(tail(cs), defs, m)
+
+# Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
+# (acc . state), acc nil before the first. Returns the pair.
+def xa_air_opt_loop_fold_outs(op, cs, defs, seen, s, fx):
+    if (cs is None):
+        return s
+    elif ((str(head(cs)) in seen) or
+        (al_truthy(xa_air_opt_licm_var_p(head(cs))) and (nth(1, head(cs)) in defs))):
+        return xa_air_opt_loop_fold_outs(op, tail(cs), defs, seen, s, fx)
+    else:
+        return xa_air_opt_loop_fold_outs(op, tail(cs), defs, map_put(seen, str(head(cs)), True), xa_air_opt_loop_fold_one(op, head(cs), head(s), tail(s), fx), fx)
+
+# Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
+def xa_air_opt_loop_fold_one(op, c, acc, ms, fx):
+    z = xa_air_opt_loop_emit(ms, "lv_z", "i64", "l.zext", [[sym("imm-type"), "i64"], c], fx)
+    if (acc is None):
+        return z
+    else:
+        return xa_air_opt_loop_emit(tail(z), ("lv_a" if al_equal(op, "l.and") else "lv_or"), "i64", op, [acc, head(z)], fx)
+
+# Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
+# flag among its destinations is folded once. Returns (acc . state).
+def xa_air_opt_loop_fold_walk(op, insts, pend, acc, ms, fx):
+    if (insts is None):
         return cons(acc, ms)
     else:
-        e = xa_air_opt_loop_emit(ms, "lv_a", "i64", op, [acc, head(zs)], fx)
-        return xa_air_opt_loop_chain(op, tail(zs), head(e), tail(e), fx)
+        r = xa_air_opt_loop_fold_dsts(op, xa_air_inst_dsts(head(insts)), pend, acc, [cons(head(insts), ms[0]), ms[1], ms[2]], fx)
+        return xa_air_opt_loop_fold_walk(op, tail(insts), r[0], r[1], r[2], fx)
+
+# Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
+def xa_air_opt_loop_fold_dsts(op, ds, pend, acc, ms, fx):
+    if (ds is None):
+        return [pend, acc, ms]
+    elif (nth(0, head(ds)) in pend):
+        f = xa_air_opt_loop_fold_one(op, [sym("var"), nth(0, head(ds))], acc, ms, fx)
+        return xa_air_opt_loop_fold_dsts(op, tail(ds), map_del(pend, nth(0, head(ds))), head(f), tail(f), fx)
+    else:
+        return xa_air_opt_loop_fold_dsts(op, tail(ds), pend, acc, ms, fx)
 
 # True when every latch block in `latches` passes `(var pname)` unchanged at parameter index `k` of header `hname`.
 def xa_air_opt_loop_all_latches_inv_p(latches, hname, pname, k: int, blocks):
@@ -1521,8 +1576,7 @@ def xa_air_opt_loop_nobad(st, fx):
     if ((st is None) or (st[1] is None)):
         return st
     else:
-        z = xa_air_opt_loop_zexts(st[1], st[2], fx, None)
-        o = xa_air_opt_loop_chain("l.or", tail(head(z)), head(head(z)), tail(z), fx)
+        o = xa_air_opt_loop_fold("l.or", st[1], st[2], fx)
         e = xa_air_opt_loop_emit(tail(o), "lv_nov", "b1", "l.eq", [head(o), [sym("imm-i"), 0]], fx)
         return [cons(head(e), st[0]), None, tail(e)]
 
@@ -2515,8 +2569,8 @@ def xa_air_opt_loop_wdisp_names(blocks, b: int, nb: int, m):
     else:
         return xa_air_opt_loop_wdisp_names(blocks, al_wrap((b + 1)), nb, m)
 
-# True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-# the ownership probe), so it can go once nothing uses that result.
+# True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+# ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 def xa_air_opt_loop_dead_op_p(ins):
     op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
     k = xa_air_opt_licm_op_class(op)
@@ -2527,28 +2581,31 @@ def xa_air_opt_loop_dead_op_p(ins):
             (
                 al_eq(k, sym("tc-load")) or
                 (
-                    al_equal(op, "l.eq") or
+                    al_equal(op, "l.cpu.has") or
                     (
-                        al_equal(op, "l.ne") or
+                        al_equal(op, "l.eq") or
                         (
-                            al_equal(op, "l.lt") or
+                            al_equal(op, "l.ne") or
                             (
-                                al_equal(op, "l.le") or
+                                al_equal(op, "l.lt") or
                                 (
-                                    al_equal(op, "l.gt") or
+                                    al_equal(op, "l.le") or
                                     (
-                                        al_equal(op, "l.ge") or
+                                        al_equal(op, "l.gt") or
                                         (
-                                            al_equal(op, "l.ult") or
+                                            al_equal(op, "l.ge") or
                                             (
-                                                al_equal(op, "l.ule") or
+                                                al_equal(op, "l.ult") or
                                                 (
-                                                    al_equal(op, "l.ugt") or
+                                                    al_equal(op, "l.ule") or
                                                     (
-                                                        al_equal(op, "l.uge") or
+                                                        al_equal(op, "l.ugt") or
                                                         (
-                                                            al_equal(op, "call.rt") and
-                                                            al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_vec_writable")
+                                                            al_equal(op, "l.uge") or
+                                                            (
+                                                                al_equal(op, "call.rt") and
+                                                                al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_vec_writable")
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -3583,7 +3640,11 @@ def xa_air_opt_loop_selftest():
                     "loop-affine-rev-bce"
                 ),
                 xa_air_opt_licm_st_check(
-                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub"), 1)),
+                    (
+                        xa_air_opt_lv_st_dual_ok(m, "lp_fsub", 2, 1)
+                        if al_num_eq(xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub"), 2)
+                        else None
+                    ),
                     "loop-vec-fsub"
                 ),
                 xa_air_opt_licm_st_check(

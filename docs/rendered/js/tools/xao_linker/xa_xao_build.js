@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 52 effectful]
-// effects: sys-exec=7, spawn=2
+// [Alien pure view (js) | 170 fns, 0 structs | 62 effectful]
+// effects: sys-exec=9, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,10 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
   if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
@@ -321,22 +325,30 @@ function xalAnyHasDefmacroLoop(fstats) {
   return xalAnyHasDefmacroLoopWith(fstats, null);
 }
 
-/** Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order. */
+/** Read every manifest unit source (reusing in-memory src-map when present, verified against scan-time SHA-256), returning digests and sources in order. */
 /** @param {XalVeclist} fstats @param {XalStrlist} shasRev @param {XalStrlist} srcsRev @caps (!fs-ro !try) */
-function xalPackageUnitSrcsLoop(fstats, shasRev, srcsRev) {
+function xalPackageUnitSrcsLoopWith(fstats, srcMap, shasRev, srcsRev) {
   if ((fstats === null)) {
     return [reverse(shasRev), reverse(srcsRev), null];
   } else {
     const fs = head(fstats);
+    const idx = al_at(fs, 0n);
     const p = al_at(fs, 1n);
     const h16 = al_at(fs, 4n);
-    const src = xalReadMatchingSource(p, h16);
+    const cached = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
+    const src = (al_truthy(cached) ? cached : xalReadMatchingSource(p, h16));
     if ((src === null)) {
       return [null, null, ("Source changed during XAO build: " + p)];
     } else {
-      return xalPackageUnitSrcsLoop(tail(fstats), cons(h16, shasRev), cons(src, srcsRev));
+      return xalPackageUnitSrcsLoopWith(tail(fstats), srcMap, cons(h16, shasRev), cons(src, srcsRev));
     }
   }
+}
+
+/** Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order. */
+/** @param {XalVeclist} fstats @param {XalStrlist} shasRev @param {XalStrlist} srcsRev @caps (!fs-ro !try) */
+function xalPackageUnitSrcsLoop(fstats, shasRev, srcsRev) {
+  return xalPackageUnitSrcsLoopWith(fstats, null, shasRev, srcsRev);
 }
 
 /** Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items. */
@@ -362,7 +374,8 @@ function xalPreludeMacroNamesLoop(items, acc) {
           return xalPreludeMacroNamesLoop(tail(items), acc);
         }
       } else if ((al_equal(tag, "xao-pre-alias") ||
-        (al_equal(tag, "xao-pre-types") && pairp(tail(it)) && (tail(tail(it)) === null)))) {
+        (al_equal(tag, "xao-pre-types") && pairp(tail(it)) && (tail(tail(it)) === null)) ||
+        (al_equal(tag, "xao-pre-mods") && pairp(tail(it)) && (tail(tail(it)) === null)))) {
         return xalPreludeMacroNamesLoop(tail(items), acc);
       } else {
         return null;
@@ -437,18 +450,136 @@ function xalUnitNeedsMexpP(src, pmset) {
   }
 }
 
-/** Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit. */
-/** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {string} preSha @returns {string} */
-function xalXmePath(cacheDir, compKey, idx, srcSha, preSha) {
+/** Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit using narrow keys. */
+/** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {string} typesSha @param {string} macSha @param {string} modsSha @returns {string} */
+function xalXmePathNarrow(cacheDir, compKey, idx, srcSha, typesSha, macSha, modsSha) {
   return xalPathJoin(
     cacheDir,
-    ("xme_" + xalSha256MultiHex([compKey, "xme4", al_str(idx), srcSha, preSha]) + ".xme")
+    ("xme_" + xalSha256MultiHex([compKey, "xme6", al_str(idx), srcSha, typesSha, macSha, modsSha]) + ".xme")
   );
 }
 
-/** Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses. */
-/** @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} prePath @param {string} preSha @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrset} queued @param {XalVeclist} jobsRev @param {readonly unknown[]} entriesRev @caps (!fs-ro !try) */
-function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev) {
+/** Index `(mname exps typs nullaries macs)` entries of `(xao-pre-mods (...))` into `lowercase-mname -> formatted-entry`. */
+function xalIndexPreModEntries(ents, acc) {
+  if ((!pairp(ents))) {
+    return acc;
+  } else {
+    const e = head(ents);
+    return xalIndexPreModEntries(tail(ents), ((pairp(e) && stringp(head(e))) ? mapPut(acc, stringDowncase(head(e)), formatSexp(e)) : acc));
+  }
+}
+
+/** Partition parsed macro prelude forms into `(types-sha mod-map all-mods-sha mac-items-sha)` for narrow `.xme` keys. */
+function xalSplitPreludeParts(items, typesSha, modMap, allModsSha, macAcc) {
+  if ((!pairp(items))) {
+    return [typesSha, modMap, allModsSha, xalSha256MultiHex(reverse(macAcc))];
+  } else {
+    const it = head(items);
+    if ((pairp(it) && symbolp(head(it)))) {
+      const tag = stringDowncase(al_str(head(it)));
+      if ((al_equal(tag, "xao-pre-types") && pairp(tail(it)) && (tail(tail(it)) === null))) {
+        return xalSplitPreludeParts(tail(items), xalSha256Hex(formatSexp(it)), modMap, allModsSha, macAcc);
+      } else if ((al_equal(tag, "xao-pre-mods") && pairp(tail(it)) && (tail(tail(it)) === null))) {
+        return xalSplitPreludeParts(tail(items), typesSha, xalIndexPreModEntries(head(tail(it)), modMap), xalSha256Hex(formatSexp(it)), macAcc);
+      } else {
+        return xalSplitPreludeParts(tail(items), typesSha, modMap, allModsSha, cons(formatSexp(it), macAcc));
+      }
+    } else {
+      return xalSplitPreludeParts(tail(items), typesSha, modMap, allModsSha, cons(formatSexp(it), macAcc));
+    }
+  }
+}
+
+/** Parse `pre-txt` into its narrow-key prelude components; falls back cleanly to hashing full `pre-txt` if unparsable. */
+/** @param {string} preTxt @param {string} preSha @caps !try @returns {readonly unknown[]} */
+function xalSplitPrelude(preTxt, preSha) {
+  const pr = xalDupParse(preTxt);
+  if (al_truthy(head(pr))) {
+    return xalSplitPreludeParts(tail(pr), "", new Map(), "", null);
+  } else {
+    return [preSha, new Map(), preSha, preSha];
+  }
+}
+
+/**
+ * Scan a unit's source for `(module ...)`, `(import M ...)`, and `M/...` references to modules in `mod-map`.
+ * Returns `(values has-mod-imp ref-set conservative-p)`.
+ */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {ReadonlyMap<string, string>} modMap @param {boolean} afterLp @param {boolean} wantImp @param {boolean} hasMi @param {XalStrset} refs */
+function xalUnitModRefsLoop(s, i, n, modMap, afterLp, wantImp, hasMi, refs) {
+  if ((i >= n)) {
+    return [hasMi, refs, null];
+  } else {
+    const c = al_at(s, i);
+    if (((c === 32n) || (c === 10n) || (c === 9n) || (c === 13n))) {
+      return xalUnitModRefsLoop(s, bytesSkipWs(s, al_wrap((i + 1n))), n, modMap, afterLp, wantImp, hasMi, refs);
+    } else if ((c < 32n)) {
+      return [true, refs, true];
+    } else if ((c === 59n)) {
+      return xalUnitModRefsLoop(s, xalMacSkipCmt(s, al_wrap((i + 1n)), n), n, modMap, afterLp, wantImp, hasMi, refs);
+    } else if ((c === 34n)) {
+      return xalUnitModRefsLoop(s, xalMacSkipStr(s, al_wrap((i + 1n)), n), n, modMap, null, null, hasMi, refs);
+    } else if (((c === 124n) || (c === 92n))) {
+      return [true, refs, true];
+    } else if ((c === 40n)) {
+      return xalUnitModRefsLoop(s, al_wrap((i + 1n)), n, modMap, true, null, hasMi, refs);
+    } else if (al_truthy(xalPrescanDelimP(c))) {
+      return xalUnitModRefsLoop(s, al_wrap((i + 1n)), n, modMap, null, null, hasMi, refs);
+    } else {
+      const e = xalPrescanAtomEnd(s, i, n);
+      if (((e < n) &&
+        ((al_at(s, e) === 124n) ||
+          (al_at(s, e) === 92n) ||
+          ((al_at(s, e) < 32n) &&
+            (!((al_at(s, e) === 9n) || (al_at(s, e) === 10n) || (al_at(s, e) === 13n))))))) {
+        return [true, refs, true];
+      } else {
+        const tok = stringDowncase(al_sub(s, i, e));
+        const sl = stringFind(tok, "/", 0n);
+        const pfx = ((sl > 0n) ? al_sub(tok, 0n, sl) : "");
+        const refs1 = (al_truthy(wantImp) ? mapPut(refs, tok, true) : refs);
+        const refs2 = (((sl > 0n) && modMap.has(pfx)) ? mapPut(refs1, pfx, true) : refs1);
+        const isImp = (al_truthy(afterLp) ? al_equal(tok, "import") : null);
+        const isMod = (al_truthy(afterLp) ? al_equal(tok, "module") : null);
+        return xalUnitModRefsLoop(s, e, n, modMap, null, isImp, (al_truthy(hasMi) ? hasMi : (al_truthy(isImp) ? isImp : isMod)), refs2);
+      }
+    }
+  }
+}
+
+/** Compute narrow `(values unit-types-sha unit-mods-sha)` for one unit against `pre-parts`. */
+/** @param {string} src @param {readonly unknown[]} preParts */
+function xalUnitNarrowPreShas(src, preParts) {
+  const typesSha = al_at(preParts, 0n);
+  const modMap = al_at(preParts, 1n);
+  const allModsSha = al_at(preParts, 2n);
+  const n = al_len(src);
+  const [hasMi, refs, consP] = xalUnitModRefsLoop(src, xalSkipShebang(src, n), n, modMap, null, null, null, new Map());
+  if ((!al_truthy(hasMi))) {
+    return ["", ""];
+  } else if (al_truthy(consP)) {
+    return [typesSha, allModsSha];
+  } else {
+    const ks = xalSortStrList(mapKeys(refs));
+    const ms = xalRefModEntriesLoop(ks, modMap, null);
+    return [typesSha, ((ms === null) ? "" : xalSha256MultiHex(ms))];
+  }
+}
+
+/** Collect deterministic `"mname:entry"` strings for sorted referenced module names `ks`. */
+/** @param {XalStrlist} ks @param {ReadonlyMap<string, string>} modMap @param {XalStrlist} acc @returns {XalStrlist} */
+function xalRefModEntriesLoop(ks, modMap, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    const k = head(ks);
+    return xalRefModEntriesLoop(tail(ks), modMap, cons((k + ":" + al_map_get_or(modMap, k, "")), acc));
+  }
+}
+
+/** Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses. */
+/** @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} prePath @param {string} preSha @param {readonly unknown[]} preParts @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrset} queued @param {XalVeclist} jobsRev @param {readonly unknown[]} entriesRev @caps (!fs-ro !try) */
+function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev) {
   if ((fstats === null)) {
     return [reverse(jobsRev), reverse(entriesRev)];
   } else {
@@ -460,9 +591,10 @@ function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKe
     const srcSha = head(srcShas);
     const src = head(srcs);
     if ((!(al_truthy(xalUnitNeedsMexpP(src, pmset))))) {
-      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, cons(cons(null, fs), entriesRev));
+      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued, jobsRev, cons(cons(null, fs), entriesRev));
     } else {
-      const xp = xalXmePath(cacheDir, compKey, idx, srcSha, preSha);
+      const [uTypesSha, uModsSha] = xalUnitNarrowPreShas(src, preParts);
+      const xp = xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, al_at(preParts, 3n), uModsSha);
       const need = (al_bool((!queued.has(xp))) && al_bool((!(al_truthy(xalAuthenticP(secret, xp))))));
       const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
       const jobs2 = (
@@ -482,7 +614,7 @@ function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKe
           )
           : jobsRev
       );
-      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(cons(true, xp), entriesRev));
+      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(cons(true, xp), entriesRev));
     }
   }
 }
@@ -517,7 +649,351 @@ function xalXmeLoadFstats(entries, secret, idx, pathsRev, fstatsRev, mowners, io
   }
 }
 
-/** When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err). */
+/** Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear. */
+/** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {boolean} mayMac @returns {string} */
+function xalUprePath(cacheDir, compKey, idx, srcSha, mayMac) {
+  const parts = (al_truthy(mayMac) ? [compKey, "xpu4", al_str(idx), srcSha] : [compKey, "xpu4", srcSha]);
+  return xalPathJoin(cacheDir, ("xpu_" + xalSha256MultiHex(parts) + ".xpu"));
+}
+
+/** Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record. */
+/** @param {string} txt @caps !try */
+function xalParseUpre(txt) {
+  const r = tryParseLisp(txt);
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)) && (tail(al_at(r, 1n)) === null))) {
+    const f = head(al_at(r, 1n));
+    if ((pairp(f) &&
+      al_truthy(xalXifProperListP(f)) &&
+      (xalListLen(f) === 8n) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(al_str(head(f))), "xao-unit-pre"))) {
+      return f;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Clean up temporary files created by a failed or aborted `'upre` job. */
+/** @param {readonly unknown[]} job @param {string} ts @caps !fs */
+function xalCleanupUpreTmps(job, ts) {
+  const meta = al_at(job, 4n);
+  const cdir = al_at(meta, 0n);
+  const idx = al_at(meta, 1n);
+  const suffix = ("p" + al_str(idx) + "_" + ts + ".aln");
+  sysUnlink(xalPathJoin(cdir, (".tmp_upresrc_" + suffix)));
+  sysUnlink(xalPathJoin(cdir, (".tmp_upreout_" + suffix)));
+  return xalCleanupAtomicTmps(al_at(job, 5n), ("upre" + al_str(idx)), ts);
+}
+
+/** Execute a `'upre` job: verify source, run `xa-xao-unit-prelude-slice`, validate, and HMAC-cache `.xpu`. */
+/** @param {readonly unknown[]} job @param {string} ts @caps (!io !fs !exec) */
+function xalExecUpreJobNt(job, ts) {
+  const comp = al_at(job, 1n);
+  const srcPath = al_at(job, 2n);
+  const meta = al_at(job, 4n);
+  const out = al_at(job, 5n);
+  const secret = al_at(job, 7n);
+  const cdir = al_at(meta, 0n);
+  const idx = al_at(meta, 1n);
+  const srcH16 = al_at(meta, 2n);
+  const srcSha = al_at(meta, 3n);
+  const source = xalReadMatchingSourceNotry(srcPath, srcH16);
+  const suffix = ("p" + al_str(idx) + "_" + ts + ".aln");
+  const srcTmp = xalPathJoin(cdir, (".tmp_upresrc_" + suffix));
+  const outTmp = xalPathJoin(cdir, (".tmp_upreout_" + suffix));
+  if (((source === null) || (!(al_equal(xalSha256Hex(source), srcSha))))) {
+    return ("Source changed during XAO build: " + srcPath);
+  } else {
+    bytesWriteFile(source, srcTmp, 420n);
+    const res = sysExec(
+      [
+        comp,
+        "--call",
+        "xa-xao-unit-prelude-slice",
+        "--aln-file-arg",
+        srcTmp,
+        "--arg",
+        al_str(idx),
+        "--format-program",
+        "--out",
+        outTmp
+      ],
+      ""
+    );
+    const rc = head(res);
+    sysUnlink(srcTmp);
+    if ((!(rc === 0n))) {
+      sysUnlink(outTmp);
+      if (al_truthy(xalXao6MissingErrP(head(tail(res)), nth(2n, res)))) {
+        return "__xal_upre_unsupported__";
+      } else {
+        return bytesConcat(
+          [
+            "Compiler failed for ",
+            srcPath,
+            " (prelude slice, rc=",
+            al_str(rc),
+            "):\nstdout: ",
+            xalTailStr(head(tail(res)), 800n),
+            "\nstderr: ",
+            xalTailStr(nth(2n, res), 800n)
+          ]
+        );
+      }
+    } else {
+      const st = sysStat(outTmp);
+      if (((st === null) || (head(st) <= 0n))) {
+        sysUnlink(outTmp);
+        return ("Compiler produced empty prelude slice for " + srcPath);
+      } else {
+        const txt = readFile(outTmp);
+        sysUnlink(outTmp);
+        if ((xalParseUpre(txt) === null)) {
+          return ("Compiler produced malformed prelude slice for " + srcPath);
+        } else if (al_truthy(xalAtomicWriteAuthTs(secret, txt, out, 420n, ("upre" + al_str(idx)), ts))) {
+          return null;
+        } else {
+          return ("Failed writing prelude slice for " + srcPath);
+        }
+      }
+    }
+  }
+}
+
+/** Probe cached per-unit `.xpu` slices and queue parallel `'upre` jobs for misses. */
+/** @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrset} queued @param {XalVeclist} jobsRev @param {readonly unknown[]} entriesRev @caps (!fs-ro !try) */
+function xalUpreCollectLoop(fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev) {
+  if ((fstats === null)) {
+    return [reverse(jobsRev), reverse(entriesRev)];
+  } else {
+    const fs = head(fstats);
+    const idx = al_at(fs, 0n);
+    const p = al_at(fs, 1n);
+    const sz = al_at(fs, 2n);
+    const h16 = al_at(fs, 4n);
+    const srcSha = head(srcShas);
+    const src = head(srcs);
+    const xp = xalUprePath(cacheDir, compKey, idx, srcSha, xalMayHaveDefmacroP(src));
+    const hit = xalReadAuthentic(secret, xp);
+    if (al_truthy(hit)) {
+      return xalUpreCollectLoop(tail(fstats), tail(srcShas), tail(srcs), compKey, cacheDir, compilerBin, secret, queued, jobsRev, cons(cons(sym("hit"), hit), entriesRev));
+    } else {
+      const need = al_bool((!queued.has(xp)));
+      const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
+      const jobs2 = (
+        al_truthy(need)
+          ? cons([sym("upre"), compilerBin, p, null, [cacheDir, idx, h16, srcSha], xp, sz, secret], jobsRev)
+          : jobsRev
+      );
+      return xalUpreCollectLoop(tail(fstats), tail(srcShas), tail(srcs), compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(cons(sym("miss"), xp), entriesRev));
+    }
+  }
+}
+
+/** Merge `(name arity)` type pairs into `tmap` (last definition wins, matching `xa-xao-prescan-types`). */
+function xalUpreMergeTypes(ts, tmap) {
+  if ((!pairp(ts))) {
+    return tmap;
+  } else {
+    const e = head(ts);
+    const nm = ((pairp(e) && stringp(head(e))) ? stringDowncase(head(e)) : "");
+    return xalUpreMergeTypes(tail(ts), ((al_len(nm) === 0n) ? tmap : mapPut(tmap, nm, e)));
+  }
+}
+
+/** Convert a merged type-entry map into a deterministically sorted list of `(name arity)` pairs. */
+/** @param {XalStrlist} ks */
+function xalUpreTypesList(ks, tmap, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    return xalUpreTypesList(tail(ks), tmap, cons((tmap.get(head(ks)) ?? null), acc));
+  }
+}
+
+/** Insert a list of lowercase symbol names into a set map. */
+function xalUprePutStrs(xs, acc) {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    return xalUprePutStrs(tail(xs), (stringp(head(xs)) ? mapPut(acc, stringDowncase(head(xs)), true) : acc));
+  }
+}
+
+/** Insert qualified `mname/exp` names for each module's export list into `pub-set`. */
+function xalUprePutModPubs(ms, pubSet) {
+  if ((!pairp(ms))) {
+    return pubSet;
+  } else {
+    const e = head(ms);
+    const mnm = ((pairp(e) && stringp(head(e))) ? stringDowncase(head(e)) : "");
+    const exps = ((pairp(e) && pairp(tail(e))) ? head(tail(e)) : null);
+    return xalUprePutModPubs(tail(ms), ((al_len(mnm) === 0n) ? pubSet : xalUprePutModExps(mnm, exps, pubSet)));
+  }
+}
+
+/** Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`. */
+/** @param {string} mnm */
+function xalUprePutModExps(mnm, exps, pubSet) {
+  if ((!pairp(exps))) {
+    return pubSet;
+  } else {
+    return xalUprePutModExps(mnm, tail(exps), (
+      stringp(head(exps))
+        ? (() => {
+          const q = (mnm + "/" + stringDowncase(head(exps)));
+          return mapPut(mapPut(pubSet, q, true), ("@t:" + q), true);
+        })()
+        : pubSet
+    ));
+  }
+}
+
+/** Return true if any external macro reference in `refs` matches a public definition in `pub-set`. */
+/** @param {XalStrlist} refs @returns {boolean} */
+function xalUpreRefsHitPubP(refs, pubSet) {
+  if ((refs === null)) {
+    return null;
+  } else if (pubSet.has(head(refs))) {
+    return true;
+  } else {
+    return xalUpreRefsHitPubP(tail(refs), pubSet);
+  }
+}
+
+/** Merge `(mname exps typs nullaries macs)` entries from one unit slice, rejecting duplicate module names. */
+function xalUpreMergeMods(ms, seen, accRev) {
+  if ((!pairp(ms))) {
+    return [seen, accRev, null];
+  } else {
+    const e = head(ms);
+    const nm = ((pairp(e) && stringp(head(e))) ? stringDowncase(head(e)) : "");
+    if ((al_len(nm) === 0n)) {
+      return xalUpreMergeMods(tail(ms), seen, accRev);
+    } else if (seen.has(nm)) {
+      return [seen, accRev, ("Module error: duplicate module " + nm)];
+    } else {
+      return xalUpreMergeMods(tail(ms), mapPut(seen, nm, true), cons(e, accRev));
+    }
+  }
+}
+
+/** Merge self-contained `xao-pre-item`/`xao-pre-alias` items, flagging duplicate exported macro names as `dup-p`. */
+function xalUpreMergeItems(items, mseen, accRev, dupP) {
+  if ((!pairp(items))) {
+    return [mseen, accRev, dupP];
+  } else {
+    const it = head(items);
+    const isMac = (
+      pairp(it)
+        ? (
+          symbolp(head(it))
+            ? (
+              al_equal(stringDowncase(al_str(head(it))), "xao-pre-item")
+                ? (
+                  pairp(tail(it))
+                    ? (
+                      pairp(tail(tail(it)))
+                        ? (() => {
+                          const fm = nth(2n, it);
+                          return (
+                            pairp(fm) &&
+                            (
+                              symbolp(head(fm)) &&
+                              (
+                                al_equal(stringDowncase(al_str(head(fm))), "defmacro") &&
+                                (pairp(tail(fm)) && symbolp(nth(1n, fm)))
+                              )
+                            )
+                          );
+                        })()
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const mnm = (al_truthy(isMac) ? stringDowncase(al_str(nth(1n, nth(2n, it)))) : "");
+    if ((al_truthy(isMac) && mseen.has(mnm))) {
+      return xalUpreMergeItems(tail(items), mseen, cons(it, accRev), true);
+    } else {
+      return xalUpreMergeItems(tail(items), (al_truthy(isMac) ? mapPut(mseen, mnm, true) : mseen), cons(it, accRev), dupP);
+    }
+  }
+}
+
+/** Format a list of S-expressions separated by newlines. */
+/** @returns {string} */
+function xalFormatSexpLines(xs, acc) {
+  if ((xs === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xalFormatSexpLines(tail(xs), cons("\n", cons(formatSexp(head(xs)), acc)));
+  }
+}
+
+/**
+ * Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
+ * Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+ */
+/** @caps (!fs-ro !try) */
+function xalUpreLoadMerge(entries, secret, tmap, mseen, modsRev, macseen, itemsRev, pubSet, extSet, hasExp, needFull) {
+  if ((entries === null)) {
+    const typesList = ((al_len(tmap) === 0n) ? null : xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, null));
+    const hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet);
+    if ((al_truthy(needFull) || al_truthy(hitPub))) {
+      return [sym("full"), "", null];
+    } else if ((!al_truthy(hasExp))) {
+      const i1 = ((modsRev === null) ? null : [[sym("xao-pre-mods"), reverse(modsRev)]]);
+      const i2 = ((typesList === null) ? i1 : cons([sym("xao-pre-types"), typesList], i1));
+      if ((i2 === null)) {
+        return [sym("empty"), "", null];
+      } else {
+        return [sym("priv-only"), xalFormatSexpLines(i2, null), null];
+      }
+    } else {
+      const i0 = reverse(itemsRev);
+      const i1 = ((modsRev === null) ? i0 : cons([sym("xao-pre-mods"), reverse(modsRev)], i0));
+      const i2 = ((typesList === null) ? i1 : cons([sym("xao-pre-types"), typesList], i1));
+      return [sym("ok"), xalFormatSexpLines(i2, null), null];
+    }
+  } else {
+    const ent = head(entries);
+    const txt = (al_eq(head(ent), sym("hit")) ? tail(ent) : xalReadAuthentic(secret, tail(ent)));
+    if ((txt === null)) {
+      return [sym("full"), "", ("Cannot read cached prelude slice: " + (al_eq(head(ent), sym("hit")) ? "<hit>" : tail(ent)))];
+    } else {
+      const f = xalParseUpre(txt);
+      if ((f === null)) {
+        return [sym("full"), "", "Malformed cached prelude slice"];
+      } else {
+        const tmap2 = xalUpreMergeTypes(nth(1n, f), tmap);
+        const [mseen2, mods2, merr] = xalUpreMergeMods(nth(2n, f), mseen, modsRev);
+        if (al_truthy(merr)) {
+          return [sym("full"), "", merr];
+        } else {
+          const [macseen2, items2, dupP] = xalUpreMergeItems(nth(4n, f), macseen, itemsRev, null);
+          const pub2 = xalUprePutModPubs(nth(2n, f), xalUprePutStrs(nth(6n, f), pubSet));
+          const ext2 = xalUprePutStrs(nth(7n, f), extSet);
+          return xalUpreLoadMerge(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (al_truthy(hasExp) ? hasExp : al_bool((!(nth(3n, f) === null)))), (al_truthy(needFull) ? needFull : ((!(nth(5n, f) === null)) ? true : dupP)));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
+ * whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+ * and expand affected units in parallel (.xme).
+ */
 /** @caps (!io !fs !exec !actors !try) */
 function xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir, compilerBin, secret, nw) {
   const [hasMac, herr] = xalAnyHasDefmacroLoopWith(fstats, srcMap);
@@ -526,8 +1002,33 @@ function xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir,
   } else if ((hasMac === null)) {
     return [userPaths, fstats, srcMap, "", new Map(), new Map(), null];
   } else {
-    const [effP, effF, preTxt, xmeM, xmeI, err] = xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw);
-    return [effP, effF, null, preTxt, xmeM, xmeI, err];
+    const [srcShas, srcs, cerr] = xalPackageUnitSrcsLoopWith(fstats, srcMap, null, null);
+    if (al_truthy(cerr)) {
+      return [null, null, null, "", new Map(), new Map(), cerr];
+    } else {
+      const ts = al_str(sysTimeNs());
+      const [ujobs, uentries] = xalUpreCollectLoop(fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
+      const uerr = xalRunCompileJobs(ujobs, nw);
+      if ((al_truthy(uerr) && al_equal(uerr, "__xal_upre_unsupported__"))) {
+        const [effP, effF, preTxt, xmeM, xmeI, err] = xalPrepareMacroFstatsFull(userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
+        return [effP, effF, ((al_len(preTxt) === 0n) ? srcMap : null), preTxt, xmeM, xmeI, err];
+      } else if (al_truthy(uerr)) {
+        return [null, null, null, "", new Map(), new Map(), uerr];
+      } else {
+        const [ust, preTxt, merr] = xalUpreLoadMerge(uentries, secret, new Map(), new Map(), null, new Map(), null, new Map(), new Map(), null, null);
+        if (al_truthy(merr)) {
+          return [null, null, null, "", new Map(), new Map(), merr];
+        } else if (al_eq(ust, sym("empty"))) {
+          return [userPaths, fstats, srcMap, "", new Map(), new Map(), null];
+        } else if ((al_eq(ust, sym("ok")) || al_eq(ust, sym("priv-only")))) {
+          const [effP, effF, pt, xmeM, xmeI, err] = xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
+          return [effP, effF, null, pt, xmeM, xmeI, err];
+        } else {
+          const [effP, effF, pt, xmeM, xmeI, err] = xalPrepareMacroFstatsFull(userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
+          return [effP, effF, ((al_len(pt) === 0n) ? srcMap : null), pt, xmeM, xmeI, err];
+        }
+      }
+    }
   }
 }
 
@@ -623,7 +1124,7 @@ function xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts) {
   }
 }
 
-/** Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel. */
+/** Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel, using narrow per-unit keys. */
 /** @param {string} preTxt @param {XalStrlist} userPaths @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {bigint} nw @param {string} ts @caps (!io !fs !exec !actors !try) */
 function xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts) {
   if ((al_len(preTxt) === 0n)) {
@@ -648,7 +1149,8 @@ function xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, com
       return [null, null, "", new Map(), new Map(), ("Failed writing macro prelude cache: " + prePath)];
     } else {
       const pmset = xalPreludeMacroNames(preTxt);
-      const [jobs, entries] = xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
+      const preParts = xalSplitPrelude(preTxt, preSha);
+      const [jobs, entries] = xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
       const jerr = xalRunCompileJobs(jobs, nw);
       if (al_truthy(jerr)) {
         return [null, null, "", new Map(), new Map(), jerr];
@@ -664,47 +1166,41 @@ function xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, com
   }
 }
 
+/** Fallback whole-manifest prelude extraction (used only when a unit has cross-unit macro helpers/generators). */
+/** @param {XalStrlist} userPaths @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {bigint} nw @param {string} ts @caps (!io !fs !exec !actors !try) */
+function xalPrepareMacroFstatsFull(userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts) {
+  const memoPath = xalPreludeMemoPath(cacheDir, compKey, srcShas);
+  const memo = xalReadAuthentic(secret, memoPath);
+  if ((!(memo === null))) {
+    return xalMacroFstatsFromPrelude(memo, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
+  } else {
+    const [preTxt, perr] = xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts);
+    if (al_truthy(perr)) {
+      return [null, null, "", new Map(), new Map(), perr];
+    } else {
+      const mw = xaTry(
+        (() => {
+          return xalAtomicWriteAuthTs(secret, preTxt, memoPath, 420n, "xmq", ts);
+        })
+      );
+      if ((al_eq(al_at(mw, 0n), sym("ok")) && al_truthy(al_at(mw, 1n)))) {
+        null;
+      } else {
+        xalCleanupAtomicTmps(memoPath, "xmq", ts);
+      }
+      return xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
+    }
+  }
+}
+
 /**
- * When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
+ * When any manifest file has a defmacro, extract (or reuse per-unit slices) shared macro prelude (.xmp) and expand only
  * affected units in parallel (.xme).
  */
 /** @param {XalStrlist} userPaths @param {XalVeclist} fstats @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {bigint} nw @caps (!io !fs !exec !actors !try) */
 function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw) {
-  const [hasMac, herr] = xalAnyHasDefmacroLoop(fstats);
-  if (al_truthy(herr)) {
-    return [null, null, "", new Map(), new Map(), herr];
-  } else if ((hasMac === null)) {
-    return [userPaths, fstats, "", new Map(), new Map(), null];
-  } else {
-    const [srcShas, srcs, cerr] = xalPackageUnitSrcsLoop(fstats, null, null);
-    if (al_truthy(cerr)) {
-      return [null, null, "", new Map(), new Map(), cerr];
-    } else {
-      const ts = al_str(sysTimeNs());
-      const memoPath = xalPreludeMemoPath(cacheDir, compKey, srcShas);
-      const memo = xalReadAuthentic(secret, memoPath);
-      if ((!(memo === null))) {
-        return xalMacroFstatsFromPrelude(memo, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
-      } else {
-        const [preTxt, perr] = xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts);
-        if (al_truthy(perr)) {
-          return [null, null, "", new Map(), new Map(), perr];
-        } else {
-          const mw = xaTry(
-            (() => {
-              return xalAtomicWriteAuthTs(secret, preTxt, memoPath, 420n, "xmq", ts);
-            })
-          );
-          if ((al_eq(al_at(mw, 0n), sym("ok")) && al_truthy(al_at(mw, 1n)))) {
-            null;
-          } else {
-            xalCleanupAtomicTmps(memoPath, "xmq", ts);
-          }
-          return xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
-        }
-      }
-    }
-  }
+  const [effP, effF, _sm, preTxt, xmeM, xmeI, err] = xalPrepareMacroFstatsWith(userPaths, fstats, null, compKey, cacheDir, compilerBin, secret, nw);
+  return [effP, effF, preTxt, xmeM, xmeI, err];
 }
 
 /** Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses. */
@@ -1961,7 +2457,85 @@ function xalPreflightAndKey(cacheDir, outElf, target, tcMode, bytes, workers) {
   }
 }
 
-/** Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`). */
+/** Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key. */
+/** @param {string} tcMode @param {boolean} verifyIr @param {string} fpc @param {boolean} o2 @param {string} acrMode @param {string} a64Lse @returns {string} */
+function xalCompilerBuildModeEx(tcMode, verifyIr, fpc, o2, acrMode, a64Lse) {
+  const m0 = xalCompilerBuildMode(tcMode, verifyIr, fpc);
+  const m1 = (al_truthy(o2) ? (m0 + "+O2") : m0);
+  const m2 = (al_equal(acrMode, "acr") ? (m1 + "+acr") : (al_equal(acrMode, "acr-coop") ? (m1 + "+acr-coop") : m1));
+  return xalCompilerBuildModeLse(m2, a64Lse);
+}
+
+/** Detect the `+O2` optimization suffix in a compiler build mode. */
+/** @param {string} mode @returns {boolean} */
+function xalO2ModeP(mode) {
+  return al_bool((stringFind(mode, "+O2", 0n) >= 0n));
+}
+
+/** Recover the ACR runtime mode (`"acr-coop"`, `"acr"`, or `""`) from a compiler build mode. */
+/** @param {string} mode @returns {string} */
+function xalAcrModeOf(mode) {
+  if ((stringFind(mode, "+acr-coop", 0n) >= 0n)) {
+    return "acr-coop";
+  } else if ((stringFind(mode, "+acr", 0n) >= 0n)) {
+    return "acr";
+  } else {
+    return "";
+  }
+}
+
+/** Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode. */
+// local
+/** @param {string} mode @returns {unknown} */
+function xalA64LseDdFlag(mode) {
+  if ((stringFind(mode, "+no-a64-lse", 0n) >= 0n)) {
+    return "--no-a64-lse";
+  } else if ((stringFind(mode, "+a64-lse", 0n) >= 0n)) {
+    return "--a64-lse";
+  } else {
+    return null;
+  }
+}
+
+/** Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`). */
+/** @param {string} mode @returns {XalStrlist} */
+function xalBuildDdFlagsExt(mode) {
+  const acr = xalAcrModeOf(mode);
+  const lse = xalA64LseDdFlag(mode);
+  return append(
+    (al_truthy(xalVerifyIrModeP(mode)) ? ["--verify-ir"] : null),
+    append(
+      ((stringFind(mode, "+fp-contract=fast", 0n) >= 0n) ? ["--fp-contract=fast"] : null),
+      append(
+        (al_truthy(xalO2ModeP(mode)) ? ["-O2"] : null),
+        append(
+          (al_equal(acr, "acr") ? ["--acr"] : (al_equal(acr, "acr-coop") ? ["--acr-coop"] : null)),
+          (al_truthy(lse) ? [lse] : null)
+        )
+      )
+    )
+  );
+}
+
+/** Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes. */
+/** @param {string} target @param {string} compKey @returns {string} */
+function xalRtAcrKey(target, compKey, compBytes) {
+  if (stringp(compBytes)) {
+    return xalHash16Multi([xalCacheFormatVer(), target, "acr-rt1", sha256(compBytes)]);
+  } else {
+    return compKey;
+  }
+}
+
+/** Probe before using the post-delimiter flag that older compilers would silently ignore. */
+// local
+/** @param {string} compiler @caps !exec @returns {boolean} */
+function xalCompilerVerifyIrP(compiler) {
+  const r = sysExec([compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"], "");
+  return (al_bool((head(r) === 0n)) && al_equal(nth(1n, r), "t\n"));
+}
+
+/** Build with a compiler mode that encodes typechecking and optional IR verification for the cache. */
 /** @caps (!io !fs !exec !actors !try) */
 function xalBuildManifestTargetTc(manifestPath, outElf, compilerBin, cacheDir, wbPair, target, tcMode) {
   const ntgt = xalNormTarget((((target === null) || al_equal(target, "")) ? "x86_64-linux" : target));
@@ -2092,7 +2666,7 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
       bj0(
         (
           (al_truthy(includeStdlib) && (!al_truthy(stdHit)))
-            ? [[sym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000n, secret]]
+            ? [[sym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000n, secret, tcMode]]
             : null
         )
       ),
@@ -2183,14 +2757,18 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
           nw
         )
       ),
+      sovr(xalStdlibOverrides(sums, gmap0, new Map())),
       ictx(
         xalXifWithPins(
-          xalXifContext(imap, nUser, xalStdlibOverrides(sums, gmap0, new Map())),
+          xalXifContext(imap, nUser, xalSigStdlibOverrides(0n, nUser, imap, gmap0, sovr)),
           xalDbasePins(imap0, nUser)
         )
       ),
-      gmap(xalXifSeedGmap(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), gmap1)),
-      cmap2(xalXifSeedImplCaps(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), cmap)),
+      (() => {
+        const [gmap, umap2, cmap1] = xalSigOverrideSigs(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), al_at(ictx, 4n), sovr, xalXifSeedGmap(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), gmap1), umap, cmap);
+        return null;
+      })(),
+      cmap2(xalXifSeedImplCaps(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), cmap1)),
       raws0(
         (() => {
           const m0 = (al_truthy(rtRaw) ? mapPut(new Map(), rtX2, rtRaw) : new Map());
@@ -2202,7 +2780,7 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
         })()
       ),
       (() => {
-        const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap2, secret, ictx, cons(target, tcMode)], raws0);
+        const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap2, cmap2, secret, ictx, cons(target, tcMode)], raws0);
         return null;
       })(),
       failIf(xalRunCompileJobs(compJobs, nw)),
@@ -2242,16 +2820,64 @@ function xalPipeFail(err) {
   return [null, null, 0n, 0n, err, null];
 }
 
-/** Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan. */
+/** Probe the exact compiler snapshot used for the cache key before enabling verified jobs. */
 /** @caps (!io !fs !exec !actors !try) */
-function xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode) {
-  const rtX2 = xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"));
+function xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode) {
+  if ((al_truthy(isA64) && (!(al_equal(xalAcrModeOf(tcMode), ""))))) {
+    return xalFailStaged(stageInfo, "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only");
+  } else if ((al_truthy(isA64) && al_truthy(xalO2ModeP(tcMode)))) {
+    return xalFailStaged(stageInfo, "-O2 in alien-link is currently supported for x86_64-linux only");
+  } else if ((al_truthy(xalVerifyIrModeP(tcMode)) && (!al_truthy(xalCompilerVerifyIrP(compilerBin))))) {
+    return xalFailStaged(stageInfo, "Compiler does not support --verify-ir");
+  } else {
+    return xalRunMissBuildChecked(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
+  }
+}
+
+/** Execute the object pipeline with the accepted compiler and save the authenticated plan. */
+// local
+/** @caps (!io !fs !exec !actors !try) */
+function xalRunMissBuildChecked(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode) {
+  const acrP = al_bool((!(al_equal(xalAcrModeOf(tcMode), ""))));
+  const rtX2 = (
+    al_truthy(acrP)
+      ? xalPathJoin(cacheDir, ("_runtime_acr_" + xalRtAcrKey(target, compKey, compBytes) + ".xao2"))
+      : xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"))
+  );
   const rtRaw = xalReadAuthentic(secret, rtX2);
   const rtHit = al_bool((!(rtRaw === null)));
-  const rtEntry = (al_equal(target, "aarch64-linux") ? "xa-compile-rt-xao-a64" : "xa-compile-rt-xao-air-x64");
+  const rtEntry = (al_equal(target, "aarch64-linux") ? "xa-compile-rt-xao-a64" : (al_truthy(acrP) ? "xa-compile-rt-acr-xao-air-x64" : "xa-compile-rt-xao-air-x64"));
+  const rtBmode = (
+    al_truthy(isA64)
+      ? ((stringFind(tcMode, "+no-a64-lse", 0n) >= 0n) ? "+no-a64-lse" : ((stringFind(tcMode, "+a64-lse", 0n) >= 0n) ? "+a64-lse" : null))
+      : null
+  );
   const rtJob = (
     (!al_truthy(rtHit))
-      ? [sym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000n, secret]
+      ? (
+        al_truthy(rtBmode)
+          ? [
+            sym("base"),
+            compilerBin,
+            rtEntry,
+            (al_truthy(acrP) ? "_runtime_acr" : "_runtime"),
+            cacheDir,
+            rtX2,
+            200000n,
+            secret,
+            rtBmode
+          ]
+          : [
+            sym("base"),
+            compilerBin,
+            rtEntry,
+            (al_truthy(acrP) ? "_runtime_acr" : "_runtime"),
+            cacheDir,
+            rtX2,
+            200000n,
+            secret
+          ]
+      )
       : null
   );
   const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);
@@ -2310,13 +2936,13 @@ function xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes) {
 /** @caps (!io !fs !exec !actors !try) */
 function xalRunMissWithCompiler(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode) {
   if ((!(compilerBin === null))) {
-    return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
+    return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
   } else if ((compBytes === null)) {
     return xalFailStaged(stageInfo, "Cannot write the native compiler snapshot");
   } else {
     const cachedSnap = xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes);
     if (al_truthy(cachedSnap)) {
-      return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, cachedSnap, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
+      return xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, cachedSnap, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
     } else {
       const [dir, err] = xalOutputStaging(outElf);
       if (al_truthy(err)) {
@@ -2329,7 +2955,7 @@ function xalRunMissWithCompiler(userPaths, fstats, srcMap, mkey, planPath, manif
           })
         );
         if (al_eq(al_at(written, 0n), sym("ok"))) {
-          const [stats, buildErr] = xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, snapshot, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
+          const [stats, buildErr] = xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, snapshot, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
           xalRmTempDir(dir);
           return [stats, buildErr];
         } else {
@@ -3142,6 +3768,51 @@ function xalXifSeedImplCaps(names, smap, cmap) {
         })()
         : cmap
     ));
+  }
+}
+
+/**
+ * Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+ * generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+ * time like a top-level `def`, but only the `def` reaches the source scan's override set.
+ */
+/** @param {bigint} i @param {bigint} n @param {XalIdxvecmap} imap @param {XalIntmap} std @param {XalStrset} acc @returns {XalStrset} */
+function xalSigStdlibOverrides(i, n, imap, std, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xalSigStdlibOverrides(al_wrap((i + 1n)), n, imap, std, xalSigOverridesOf(al_at((imap.get(i) ?? null), 2n), std, acc));
+  }
+}
+
+/** One unit's signature loop of `xal-sig-stdlib-overrides`. */
+/** @param {XalVeclist} sigs @param {XalIntmap} std @param {XalStrset} acc @returns {XalStrset} */
+function xalSigOverridesOf(sigs, std, acc) {
+  if ((sigs === null)) {
+    return acc;
+  } else {
+    const low = stringDowncase(al_at(head(sigs), 0n));
+    return xalSigOverridesOf(tail(sigs), std, (std.has(low) ? mapPut(acc, low, true) : acc));
+  }
+}
+
+/**
+ * Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+ * own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+ * so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+ */
+/** @param {XalStrlist} names @param {XalVecmap} smap @param {XalStrset} ovr @param {XalStrset} sovr @param {XalIntmap} gmap @param {XalIntmap} umap @param {XalIntmap} cmap */
+function xalSigOverrideSigs(names, smap, ovr, sovr, gmap, umap, cmap) {
+  if ((names === null)) {
+    return [gmap, umap, cmap];
+  } else {
+    const nm = head(names);
+    const low = stringDowncase(nm);
+    if ((ovr.has(low) && (!sovr.has(low)))) {
+      return xalSigOverrideSigs(tail(names), smap, ovr, sovr, mapPut(gmap, nm, al_at((smap.get(nm) ?? null), 1n)), (umap.has(nm) ? mapDel(umap, nm) : umap), xalT18cDelBor((cmap.has(nm) ? mapDel(cmap, nm) : cmap), nm));
+    } else {
+      return xalSigOverrideSigs(tail(names), smap, ovr, sovr, gmap, umap, cmap);
+    }
   }
 }
 

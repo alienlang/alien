@@ -19,21 +19,19 @@ If KVM is unavailable, or with `ALIEN_KVM_MD_NO_KVM=1`, the guest arms print `[S
 
 ## Files
 
-| File | Role |
-| --- | --- |
-| [`kvm_md.h`](kvm_md.h) | Guest physical layout, descriptor and TCB layouts, syscall numbers (shared by C and assembly) |
-| [`kvm_md_stubs.S`](kvm_md_stubs.S) | Per-vCPU Ring-0 entry stubs (SYSCALL, 32 exception vectors, 3 IPI vectors), floors, and the Ring-3 domain code |
-| [`kvm_md_kernels.aln`](kvm_md_kernels.aln) | Typed Alien-S handlers, strict MIR emitter, `.elf.map` and `.S` export wrapper generator |
-| [`kvm_md_build.aln`](kvm_md_build.aln) | Gated scratch builder (`20/20` x86-64 + `20/20` AArch64 `--strict-unpriv` MIR gate, `.globl`/map parity, `--check-mir`, stale cleanup, embedded AOS build) |
-| [`kvm_md_policy.h`](kvm_md_policy.h) | Pure host-side fail-closed `KVM_EXIT_IO` port/width/direction policy, overflow-safe `kvm_run` payload bounds, layout parity, and strict CLI parsers |
-| [`kvm_md_policy_test.c`](kvm_md_policy_test.c) | `-DNDEBUG`-guarded unit test suite for `kvm_md_policy.h` |
-| [`kvm_md_c_kernel.h`](kvm_md_c_kernel.h) | Bare-metal C twin of every handler (same checks; a failed check traps with `ud2`) |
-| [`kvm_md_virtio.h`](kvm_md_virtio.h) | Fail-closed virtio-mmio block device model (status lifecycle, DMA window, bounded avail work) and its self-check |
-| [`kvm_md_bench.c`](kvm_md_bench.c) | VMM: pre-`/dev/kvm` ELF64 loader (embedded and `--kernel`), VM/vCPU setup, page tables, virtio-mmio device model, witnesses, probes, fuzz, direct-call arms, timing loop |
-| [`kvm_md_linux.c`](kvm_md_linux.c) | Host Linux arms, each in a freshly spawned measurement process |
-| [`../run_kvm_md_bench.aln`](../run_kvm_md_bench.aln) | Pure-Alien driver: builds, runs, pools processes, checks checksums, prints tables, writes JSON and SVG |
-| [`../../../tests/run_os_kvm_md_test.aln`](../../../tests/run_os_kvm_md_test.aln) | Standalone K3 hardening and functional parity suite (`--require-kvm`) |
-| [`../kvm_md_results.json`](../kvm_md_results.json) | Committed results (schema `alien-os-kvm-md-bench/1`, raw samples included) |
+- **[`kvm_md.h`](kvm_md.h):** Guest physical layout, descriptor and TCB layouts, syscall numbers (shared by C and assembly)
+- **[`kvm_md_stubs.S`](kvm_md_stubs.S):** Per-vCPU Ring-0 entry stubs (SYSCALL, 32 exception vectors, 3 IPI vectors), floors, and the Ring-3 domain code
+- **[`kvm_md_kernels.aln`](kvm_md_kernels.aln):** Typed Alien-S handlers, strict MIR emitter, `.elf.map` and `.S` export wrapper generator
+- **[`kvm_md_build.aln`](kvm_md_build.aln):** Gated scratch builder (`20/20` x86-64 + `20/20` AArch64 `--strict-unpriv` MIR gate, `.globl`/map parity, `--check-mir`, stale cleanup, embedded AOS build)
+- **[`kvm_md_policy.h`](kvm_md_policy.h):** Pure host-side fail-closed `KVM_EXIT_IO` port/width/direction policy, overflow-safe `kvm_run` payload bounds, layout parity, and strict CLI parsers
+- **[`kvm_md_policy_test.c`](kvm_md_policy_test.c):** `-DNDEBUG`-guarded unit test suite for `kvm_md_policy.h`
+- **[`kvm_md_c_kernel.h`](kvm_md_c_kernel.h):** Bare-metal C twin of every handler (same checks; a failed check traps with `ud2`)
+- **[`kvm_md_virtio.h`](kvm_md_virtio.h):** Fail-closed virtio-mmio block device model (status lifecycle, DMA window, bounded avail work) and its self-check
+- **[`kvm_md_bench.c`](kvm_md_bench.c):** VMM: pre-`/dev/kvm` ELF64 loader (embedded and `--kernel`), VM/vCPU setup, page tables, virtio-mmio device model, witnesses, probes, fuzz, direct-call arms, timing loop
+- **[`kvm_md_linux.c`](kvm_md_linux.c):** Host Linux arms, each in a freshly spawned measurement process
+- **[`../run_kvm_md_bench.aln`](../run_kvm_md_bench.aln):** Pure-Alien driver: builds, runs, pools processes, checks checksums, prints tables, writes JSON and SVG
+- **[`../../../tests/run_os_kvm_md_test.aln`](../../../tests/run_os_kvm_md_test.aln):** Standalone K3 hardening and functional parity suite (`--require-kvm`)
+- **[`../kvm_md_results.json`](../kvm_md_results.json):** Committed results (schema `alien-os-kvm-md-bench/1`, raw samples included)
 
 ## Guest design
 
@@ -46,16 +44,30 @@ If KVM is unavailable, or with `ALIEN_KVM_MD_NO_KVM=1`, the guest arms print `[S
 
 ## Workloads and arms
 
-| Workload | One iteration | Arms |
-| --- | --- | --- |
-| `cr3_pcid_ipc` | A calls B and B replies: 2 SYSCALL, 2 capability checks, 2 ring pushes and pops, 2 `CR3` switches, 2 SYSRET | `floor`, `aos`, `c` with and without PCID; `aos_sip`, `c_sip`; Linux `pipe2`, `AF_UNIX`, `eventfd`, `futex`, `io_uring` (one core); ACR actor ping |
-| `pf_demand_page` | Ring-3 write to an unmapped page: `#PF`, frame alloc, PTE, zero 4 KiB, `IRETQ`; read back; unmap syscall with `INVLPG` | `floor_exc` (`int3` round trip), `aos`, `c`, `*_sip`; Linux `mmap`+touch+`munmap`, `MADV_DONTNEED`+touch |
-| `fault_respawn` | A calls B with a crash request; B faults (`#PF` on odd, `#GP` on even iterations) and is torn down and respawned | `aos`, `c`, `*_sip`; Linux `fork` or `posix_spawn` + `SIGSEGV` + `waitpid`; ACR supervisor restart |
-| `virtio_mmio_io` | 512 B write and read-back of one sector with `InterruptStatus` read and ACK (6 MMIO exits) | `floor_mmio` (6 trapped writes), `aos`, `c`; Linux `pwrite`+`pread` (tmpfs, `O_DIRECT`), `io_uring` |
-| `virtio_mmio_io_poll` | the same with used-ring polling (2 MMIO exits) | `floor_mmio` (2 trapped writes), `aos`, `c`; the same Linux arms |
-| `smp_tlb_shootdown` | vCPU 0 retargets a shared PTE, IPIs vCPU 1, waits for the acknowledgement after vCPU 1's `INVLPG` | `floor_ipi`, `aos`, `c`; Linux `mprotect` RW to RO with a peer thread reading the page on the other core (only the downgrade is timed), and without the peer |
-| `smp_ipc` | cross-core request through a sequence-tagged SPSC ring and an IPI, reply ring polled | `floor_ipi`, `aos`, `c`; Linux `pipe2`, `AF_UNIX`, `eventfd`, `futex`, `io_uring` across two cores |
-| `smp_ipc_poll` | the same against a Ring-0 polling server on vCPU 1 (no IPI) | `aos`, `c`; Linux shared-memory spin ring between two processes |
+- **`cr3_pcid_ipc`:**
+  - **One iteration:** A calls B and B replies: 2 SYSCALL, 2 capability checks, 2 ring pushes and pops, 2 `CR3` switches, 2 SYSRET
+  - **Arms:** `floor`, `aos`, `c` with and without PCID; `aos_sip`, `c_sip`; Linux `pipe2`, `AF_UNIX`, `eventfd`, `futex`, `io_uring` (one core); ACR actor ping
+- **`pf_demand_page`:**
+  - **One iteration:** Ring-3 write to an unmapped page: `#PF`, frame alloc, PTE, zero 4 KiB, `IRETQ`; read back; unmap syscall with `INVLPG`
+  - **Arms:** `floor_exc` (`int3` round trip), `aos`, `c`, `*_sip`; Linux `mmap`+touch+`munmap`, `MADV_DONTNEED`+touch
+- **`fault_respawn`:**
+  - **One iteration:** A calls B with a crash request; B faults (`#PF` on odd, `#GP` on even iterations) and is torn down and respawned
+  - **Arms:** `aos`, `c`, `*_sip`; Linux `fork` or `posix_spawn` + `SIGSEGV` + `waitpid`; ACR supervisor restart
+- **`virtio_mmio_io`:**
+  - **One iteration:** 512 B write and read-back of one sector with `InterruptStatus` read and ACK (6 MMIO exits)
+  - **Arms:** `floor_mmio` (6 trapped writes), `aos`, `c`; Linux `pwrite`+`pread` (tmpfs, `O_DIRECT`), `io_uring`
+- **`virtio_mmio_io_poll`:**
+  - **One iteration:** the same with used-ring polling (2 MMIO exits)
+  - **Arms:** `floor_mmio` (2 trapped writes), `aos`, `c`; the same Linux arms
+- **`smp_tlb_shootdown`:**
+  - **One iteration:** vCPU 0 retargets a shared PTE, IPIs vCPU 1, waits for the acknowledgement after vCPU 1's `INVLPG`
+  - **Arms:** `floor_ipi`, `aos`, `c`; Linux `mprotect` RW to RO with a peer thread reading the page on the other core (only the downgrade is timed), and without the peer
+- **`smp_ipc`:**
+  - **One iteration:** cross-core request through a sequence-tagged SPSC ring and an IPI, reply ring polled
+  - **Arms:** `floor_ipi`, `aos`, `c`; Linux `pipe2`, `AF_UNIX`, `eventfd`, `futex`, `io_uring` across two cores
+- **`smp_ipc_poll`:**
+  - **One iteration:** the same against a Ring-0 polling server on vCPU 1 (no IPI)
+  - **Arms:** `aos`, `c`; Linux shared-memory spin ring between two processes
 
 `floor` arms run the identical stubs and hardware path with no kernel work: null IPC handlers, an `int3` exception round trip (`#UD` would not work because KVM always intercepts it), trapped writes to an ignored device register, and an assembly IPI plus acknowledgement.
 
@@ -91,23 +103,73 @@ These charts describe the checked-in benchmark snapshot, not the latest audit me
 
 AMD EPYC-Genoa (the CPUID string of a KVM virtual CPU: the host is a VM, so this guest is nested), Linux 6.16.1, cores 36 and 37, 3 VMM processes x 9 rounds, base 200000 iterations, guest TSC 1,547,672 kHz. The table below matches the committed [`bench/alien_os/kvm_md_results.json`](../kvm_md_results.json) baseline capture (cores 36-37); subsequent post-hardening verification sweeps intentionally left that committed JSON and SVG unchanged (see the post-hardening bullet below). Figures are median TSC cycles per iteration, with ns in parentheses. "Paired" counts the rounds in which AlienOS beat C in the same process and round (27 pairs).
 
-| Workload | Floor | AlienOS | C `-O3` | AlienOS/C (paired) | Matched Linux | AlienOS speedup |
-| --- | ---: | ---: | ---: | ---: | --- | ---: |
-| `cr3_pcid_ipc` (PCID) | 349.5 | **353.6** (228.5 ns) | 356.6 | **0.99x** (23/27) | `pipe2`, 3579.1 | **10.1x** |
-| `cr3_pcid_ipc` (no PCID) | 786.5 | **797.8** (515.5 ns) | 806.7 | **0.99x** (20/27) | | 4.5x |
-| `pf_demand_page` | 171.4 (`int3`) | 712.5 (460.4 ns) | 715.3 | 1.00x (14/27) | `mmap`+touch+`munmap`, 3431.9 | **4.8x** (2.1x vs `MADV_DONTNEED`) |
-| `fault_respawn` | | 1182.1 (763.8 ns) | 1173.2 | 1.01x (8/27) | `fork`+`SIGSEGV`+`waitpid`, 125865.8 | **106x** |
-| `virtio_mmio_io` (6 exits) | 96902.1 | 97970.4 | 97782.5 | 1.00x (12/27) | `pwrite`+`pread` tmpfs, 479.4 | 0.005x (1.7x vs `O_DIRECT`) |
-| `virtio_mmio_io_poll` (2 exits) | 32487.0 | 33094.7 | 32969.4 | 1.00x (3/27) | same | 0.014x (5.0x vs `O_DIRECT`) |
-| `smp_tlb_shootdown` | 37690.0 | 37594.0 | 37591.3 | 1.00x (18/27) | `mprotect` RW to RO with a remote reader, 7076.4 | 0.19x |
-| `smp_ipc` (IPI) | 37482.6 | 37889.6 | 37892.5 | 1.00x (11/27) | `futex`, two cores, 11232.6 | 0.30x |
-| `smp_ipc_poll` | 834.7 | **1063.1** (686.9 ns) | 1110.6 | **0.96x** (24/27) | shared-memory spin, 995.6 | 0.94x |
+- **`cr3_pcid_ipc` (PCID):**
+  - **Floor:** 349.5
+  - **AlienOS:** **353.6** (228.5 ns)
+  - **C `-O3`:** 356.6
+  - **AlienOS/C (paired):** **0.99x** (23/27)
+  - **Matched Linux:** `pipe2`, 3579.1
+  - **AlienOS speedup:** **10.1x**
+- **`cr3_pcid_ipc` (no PCID):**
+  - **Floor:** 786.5
+  - **AlienOS:** **797.8** (515.5 ns)
+  - **C `-O3`:** 806.7
+  - **AlienOS/C (paired):** **0.99x** (20/27)
+  - **AlienOS speedup:** 4.5x
+- **`pf_demand_page`:**
+  - **Floor:** 171.4 (`int3`)
+  - **AlienOS:** 712.5 (460.4 ns)
+  - **C `-O3`:** 715.3
+  - **AlienOS/C (paired):** 1.00x (14/27)
+  - **Matched Linux:** `mmap`+touch+`munmap`, 3431.9
+  - **AlienOS speedup:** **4.8x** (2.1x vs `MADV_DONTNEED`)
+- **`fault_respawn`:**
+  - **AlienOS:** 1182.1 (763.8 ns)
+  - **C `-O3`:** 1173.2
+  - **AlienOS/C (paired):** 1.01x (8/27)
+  - **Matched Linux:** `fork`+`SIGSEGV`+`waitpid`, 125865.8
+  - **AlienOS speedup:** **106x**
+- **`virtio_mmio_io` (6 exits):**
+  - **Floor:** 96902.1
+  - **AlienOS:** 97970.4
+  - **C `-O3`:** 97782.5
+  - **AlienOS/C (paired):** 1.00x (12/27)
+  - **Matched Linux:** `pwrite`+`pread` tmpfs, 479.4
+  - **AlienOS speedup:** 0.005x (1.7x vs `O_DIRECT`)
+- **`virtio_mmio_io_poll` (2 exits):**
+  - **Floor:** 32487.0
+  - **AlienOS:** 33094.7
+  - **C `-O3`:** 32969.4
+  - **AlienOS/C (paired):** 1.00x (3/27)
+  - **Matched Linux:** same
+  - **AlienOS speedup:** 0.014x (5.0x vs `O_DIRECT`)
+- **`smp_tlb_shootdown`:**
+  - **Floor:** 37690.0
+  - **AlienOS:** 37594.0
+  - **C `-O3`:** 37591.3
+  - **AlienOS/C (paired):** 1.00x (18/27)
+  - **Matched Linux:** `mprotect` RW to RO with a remote reader, 7076.4
+  - **AlienOS speedup:** 0.19x
+- **`smp_ipc` (IPI):**
+  - **Floor:** 37482.6
+  - **AlienOS:** 37889.6
+  - **C `-O3`:** 37892.5
+  - **AlienOS/C (paired):** 1.00x (11/27)
+  - **Matched Linux:** `futex`, two cores, 11232.6
+  - **AlienOS speedup:** 0.30x
+- **`smp_ipc_poll`:**
+  - **Floor:** 834.7
+  - **AlienOS:** **1063.1** (686.9 ns)
+  - **C `-O3`:** 1110.6
+  - **AlienOS/C (paired):** **0.96x** (24/27)
+  - **Matched Linux:** shared-memory spin, 995.6
+  - **AlienOS speedup:** 0.94x
 
 - **Committed baseline vs C `-O3`**: In the committed cores 36-37 run, AlienOS leads C `-O3` on `cr3_pcid_ipc` with PCID (`0.992x`, 23/27), `cr3_pcid_ipc` without PCID (`0.989x`, 20/27), and `smp_ipc_poll` (`0.957x`, 24/27); sits within the noise band on `pf_demand_page` (`0.996x`, 14/27), `smp_tlb_shootdown` (`1.000x`, 18/27), `smp_ipc` (`1.000x`, 11/27), and `virtio_mmio_io` (`+0.2%`, 12/27); and shows small consistent gaps on `virtio_mmio_io_poll` (`+0.4%`, 3/27) and `fault_respawn` (`+0.8%`, 8/27).
 - **Post-hardening paired 11-round A/B verification (CPUs 16-19)**: After elevating K3 to the full hardening bar (fail-closed `20/20` x86-64 + `20/20` AArch64 `--strict-unpriv` MIR gate with anchored verifier stdout checks, `.globl`/`.elf.map` export parity, and stale-artifact cleanup; pre-`/dev/kvm` validate-then-copy ELF64 loader over embedded and `--kernel`/`--offsets`/`--layout` images with `O_NONBLOCK` FIFO rejection and 4 KiB page-level W^X; shared fail-closed `KVM_EXIT_IO` and overflow-safe payload policy with `EXIT_NO_KVM = 77`, fail-closed `KMD_REQUIRE_KVM=1` exit `1`, strict CLI exit-2 parsing, and bounded teardown; guest Ring-0 CPUID SMEP/SMAP/UMIP preflight before installing 32 distinct `cld; clac`-prefixed IDT stubs for both vCPU0 and vCPU1 with exact Ring-3 `USER_CS64` checks, canonical CPL0 `DS/ES/SS = 0x10` reload, single-use `PC_SAVED_RSP`, and witness-gated `PC_WITNESS_RFL` capture so regular benchmark exceptions skip `pushfq`; live Ring-3 `dirty_traps=3 flag_leaks=0` where SYSCALL `PC_ENTRY_RFL` captures raw pre-scrub CPL0 `RFLAGS` before any `cld`/`clac`, `#UD`/`#PF` `F_RFL` (`PC_TRAP_RFL`) preserves raw pre-scrub Ring-3 `RFLAGS` while `PC_ENTRY_RFL` samples post-stub `cld; clac` CPL0 `RFLAGS`, plus DF guard-page preservation and conditional `CR4.UMIP` `sgdt -> #GP`), a paired 11-round interleaved A/B KVM run (`ITERS=200000`, vCPU0=16, vCPU1=17, guest TSC 1,547,672 kHz, `KMD_NO_LINUX=1`) measured the following Before vs After medians (with IQR spreads in cycles/iter):
   - `cr3_pcid_ipc`: PCID AlienOS `359.73` (IQR `8.37`) -> `364.57` (IQR `70.40`, `+1.35%`, within IQR noise; vs C `-O3` `361.63`, IQR `53.18`, `+0.81%`, `4/11` paired wins; SIP `14.91` vs `15.34`, `-2.82%`, `9/11` paired wins). No-PCID AlienOS `801.46` (IQR `29.80`) -> `833.95` (IQR `50.50`, `+4.05%`, within IQR noise; vs C `-O3` `818.74`, IQR `78.28`, `+1.86%`, `4/11` paired wins; floor no-PCID `777.25` -> `802.99`, IQR `105.23`).
   - `pf_demand_page`: AlienOS `739.06` (IQR `19.03`) -> `791.74` (IQR `21.72`, `+7.13%`), C `-O3` `731.54` (IQR `22.69`) -> `794.25` (IQR `27.42`, `+8.57%`), and `floor_exc` `176.28` (IQR `2.14`) -> `247.11` (IQR `9.84`, `+70.83` cycles symmetrically from unconditional canonical CPL0 `DS/ES/SS = 0x10` reload and single-use `PC_SAVED_RSP` consumption on every exception; witness `pushfq` is gated off the hot path). AlienOS beats C `-O3` by `-0.32%` (`7/11` paired wins; SIP `66.74` vs `67.03`, `-0.44%`, `7/11` paired wins).
-  - `fault_respawn`: AlienOS `1397.40` (IQR `37.41`) -> `1406.24` (IQR `70.57`, `+0.63%`), C `-O3` `1312.13` (IQR `41.80`) -> `1380.90` (IQR `44.60`, `+5.24%`). After hardening, AlienOS trails C `-O3` by `+1.84%` (`1406.24` vs `1380.90`, `1/11` paired wins; SIP `392.10` vs `334.39`, `+17.26%`, `0/11` paired wins, where GCC `-O3` fuses memory-operand `or` and strength-reduces the 128-group teardown pointer).
+  - `fault_respawn`: AlienOS `1397.40` (IQR `37.41`) -> `1406.24` (IQR `70.57`, `+0.63%`), C `-O3` `1312.13` (IQR `41.80`) -> `1380.90` (IQR `44.60`, `+5.24%`). Immediately after hardening, AlienOS trailed C `-O3` by `+1.84%` (`1/11` paired wins; SIP `392.10` vs `334.39`, `+17.26%`, `0/11`). General-purpose AIR-L/RA/x86-64 codegen improvements (reducible loop-IV BCE, unattributed `i64` comparison GVN and complements, counted early-exit scan-loop unrolling with exact `0..U-1` tails, inner-loop RPO depth, and unlabeled post-terminator dead-block stripping) then flipped `fault_respawn` to an **11/11 paired sweep beating C `-O3` on both KVM (`1298.00` vs `1348.14` cyc/iter, `-3.72%`, `-8.01%` vs pre-optimization `1410.95`) and SIP (`293.48` vs `339.95` cyc/iter, `-13.67%`, `-24.92%` vs `390.89`)** with zero regressions across the other seven K3 workloads.
   - `smp_ipc_poll`: AlienOS `1043.39` (IQR `21.81`) -> `1031.92` (IQR `37.18`, `-1.10%`), beating C `-O3` `1084.48` (IQR `43.11`) by `-4.85%` (`11/11` paired wins).
   - `virtio_mmio_io`, `virtio_mmio_io_poll`, `smp_tlb_shootdown`, and `smp_ipc`: all stayed flat within `-0.75%..+0.53%` nested-KVM exit noise (After vs Before: `virtio_mmio_io` `100159.85` IQR `805.35` vs `100814.32`, `-0.65%`, `9/11` wins; `virtio_mmio_io_poll` `33996.58` IQR `503.87` vs `33817.27`, `+0.53%`, `4/11`; `smp_tlb_shootdown` `37773.80` IQR `720.87` vs `38059.63`, `-0.75%`, `6/11` wins; `smp_ipc` `37590.72` IQR `420.03` vs `37666.34`, `-0.20%`, `7/11` wins).
   - Committed [`bench/alien_os/kvm_md_results.json`](../kvm_md_results.json) and published SVGs were intentionally left unchanged.

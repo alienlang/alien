@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 32 fns, 3 structs | 21 effectful]
+# [Alien pure view (python) | 34 fns, 3 structs | 21 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -62,7 +62,7 @@ def acr_grpc_tls__grpc_send[M](to: Pid[M], msg: M) -> bool:
     r = xa_try((lambda : (send(to, msg), True)[-1]))
     return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
-# A single TLS application direction; each actor owns only its own record keys and sequence.
+# A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
 @dataclass(frozen=True)
 class AcrGrpcTls__GrpcTlsDir:
     secret: str
@@ -70,6 +70,9 @@ class AcrGrpcTls__GrpcTlsDir:
     iv: str
     seq_hi: int
     seq_lo: int
+    cipher: int
+    key_slot: int
+    sec_slot: int
 
 # Create an I/O deadline once, not once per record or TCP wait.
 # !caps: !io
@@ -104,10 +107,28 @@ def acr_grpc_tls__tls_dir_count_ge(d: AcrGrpcTls__GrpcTlsDir, n: int) -> bool:
         )
     )
 
+# Effective key-length tag of a direction for RFC 8446 5.5 record budgets.
+# local
+def acr_grpc_tls__tls_dir_klen(d: AcrGrpcTls__GrpcTlsDir) -> int:
+    if (acr_grpc_tls__grpctlsdir_key_slot(d) > 0):
+        return tpq.tls_slot_klen_tag(acr_grpc_tls__grpctlsdir_cipher(d))
+    else:
+        return al_len(acr_grpc_tls__grpctlsdir_key(d))
+
+# Wipe a direction's SecretSlots deterministically on actor exit/teardown.
+# local
+def acr_grpc_tls__tls_dir_wipe_bang(d: AcrGrpcTls__GrpcTlsDir) -> bool:
+    return tpq.tls_slot_wipe_all_bang(
+        acr_grpc_tls__grpctlsdir_key_slot(d),
+        acr_grpc_tls__grpctlsdir_sec_slot(d),
+        0,
+        0
+    )
+
 # The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
 # local
 def acr_grpc_tls__tls_dir_tx_full(d: AcrGrpcTls__GrpcTlsDir) -> bool:
-    return acr_grpc_tls__tls_dir_count_ge(d, al_wrap((tls.acr_tls_record_limit(al_len(acr_grpc_tls__grpctlsdir_key(d)), None) - 1)))
+    return acr_grpc_tls__tls_dir_count_ge(d, al_wrap((tls.acr_tls_record_limit(acr_grpc_tls__tls_dir_klen(d), None) - 1)))
 
 # Advance after exactly one successfully authenticated or transmitted record.
 def acr_grpc_tls__tls_dir_next(d: AcrGrpcTls__GrpcTlsDir) -> AcrGrpcTls__GrpcTlsDir:
@@ -120,37 +141,73 @@ def acr_grpc_tls__tls_dir_next(d: AcrGrpcTls__GrpcTlsDir) -> AcrGrpcTls__GrpcTls
     else:
         return acr_grpc_tls__grpctlsdir_with_seq_lo(d, lo)
 
-# KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
-# direction at sequence zero.
+# KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
 def acr_grpc_tls__tls_dir_rotate(d: AcrGrpcTls__GrpcTlsDir) -> AcrGrpcTls__GrpcTlsDir:
-    nx = tpq.tls_next_traffic(acr_grpc_tls__grpctlsdir_secret(d), acr_grpc_tls__grpctlsdir_key(d))
-    return acr_grpc_tls__make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0)
-
-# XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-# local
-def acr_grpc_tls__tls_nonce_xor(iv: str, seq: str, i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
+    if (acr_grpc_tls__grpctlsdir_sec_slot(d) > 0):
+        nx = tpq.tls_slot_next_traffic(
+            acr_grpc_tls__grpctlsdir_cipher(d),
+            acr_grpc_tls__grpctlsdir_sec_slot(d),
+            acr_grpc_tls__grpctlsdir_key_slot(d)
+        )
+        return acr_grpc_tls__make_grpctlsdir(
+            "",
+            "",
+            al_at(nx, 2),
+            0,
+            0,
+            acr_grpc_tls__grpctlsdir_cipher(d),
+            al_at(nx, 1),
+            al_at(nx, 0)
+        )
     else:
-        return acr_grpc_tls__tls_nonce_xor(iv, seq, al_wrap((i - 1)), cons(bytes_byte((al_at(iv, i) ^ al_at(seq, i))), acc))
+        nx = tpq.tls_next_traffic(acr_grpc_tls__grpctlsdir_secret(d), acr_grpc_tls__grpctlsdir_key(d))
+        return acr_grpc_tls__make_grpctlsdir(
+            al_at(nx, 0),
+            al_at(nx, 1),
+            al_at(nx, 2),
+            0,
+            0,
+            acr_grpc_tls__grpctlsdir_cipher(d),
+            0,
+            0
+        )
+
+# XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
+# local
+# !unique: sb: !strbuf
+def acr_grpc_tls__tls_nonce_xor(iv: str, seq: str, i: int, sb: Strbuf) -> str:
+    if (i >= 12):
+        return strbuf_to_str(sb)
+    else:
+        return acr_grpc_tls__tls_nonce_xor(iv, seq, al_wrap((i + 1)), strbuf_push_byte_bang(sb, (al_at(iv, i) ^ al_at(seq, i))))
 
 # Derive the nonce from the current direction's record sequence.
 # local
 def acr_grpc_tls__tls_dir_nonce(d: AcrGrpcTls__GrpcTlsDir) -> str:
-    return acr_grpc_tls__tls_nonce_xor(acr_grpc_tls__grpctlsdir_iv(d), (gc.u32_be(0) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_hi(d)) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_lo(d))), 11, None)
+    return acr_grpc_tls__tls_nonce_xor(acr_grpc_tls__grpctlsdir_iv(d), (gc.u32_be(0) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_hi(d)) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_lo(d))), 0, strbuf_new(12))
 
-# Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+# Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD.
 # !caps: !io
 def acr_grpc_tls__tls_record_write(fd: int, d: AcrGrpcTls__GrpcTlsDir, typ: int, body: str, until: int) -> bool:
     if ((not al_truthy(acr_grpc_tls__tls_dir_live(d))) or
-        al_truthy(acr_grpc_tls__tls_dir_count_ge(d, tls.acr_tls_record_limit(al_len(acr_grpc_tls__grpctlsdir_key(d)), None)))):
+        al_truthy(acr_grpc_tls__tls_dir_count_ge(d, tls.acr_tls_record_limit(acr_grpc_tls__tls_dir_klen(d), None)))):
         return None
     else:
-        key = acr_grpc_tls__grpctlsdir_key(d)
         nonce = acr_grpc_tls__tls_dir_nonce(d)
         header = (bytes_byte(23) + gc.u16_be(771) + gc.u16_be(al_wrap((al_len(body) + 17))))
         inner = (body + bytes_byte(typ))
-        wire = (header + tpq.tls_record_seal(key, nonce, header, inner))
+        ct = (
+            tpq.tls_slot_seal(
+                acr_grpc_tls__grpctlsdir_cipher(d),
+                acr_grpc_tls__grpctlsdir_key_slot(d),
+                nonce,
+                header,
+                inner
+            )
+            if (acr_grpc_tls__grpctlsdir_key_slot(d) > 0)
+            else tpq.tls_record_seal(acr_grpc_tls__grpctlsdir_key(d), nonce, header, inner)
+        )
+        wire = (header + ct)
         left = acr_grpc_tls__tls_left(until)
         return (
             al_bool((not al_num_eq(left, 0))) and
@@ -218,7 +275,7 @@ def acr_grpc_tls__tls_record_read(fd: int, d: AcrGrpcTls__GrpcTlsDir, raw: str, 
     buf = (
         acr_grpc_tls__tls_fill(fd, raw, 5, until)
         if (al_truthy(acr_grpc_tls__tls_dir_live(d)) and
-            (not al_truthy(acr_grpc_tls__tls_dir_count_ge(d, tls.acr_tls_record_limit(al_len(acr_grpc_tls__grpctlsdir_key(d)), True)))))
+            (not al_truthy(acr_grpc_tls__tls_dir_count_ge(d, tls.acr_tls_record_limit(acr_grpc_tls__tls_dir_klen(d), True)))))
         else None
     )
     if ((buf is None) or (not al_num_eq(al_at(buf, 0), 23)) or (not al_num_eq(gc.rd_u16(buf, 1), 771))):
@@ -235,9 +292,18 @@ def acr_grpc_tls__tls_record_read(fd: int, d: AcrGrpcTls__GrpcTlsDir, raw: str, 
         else:
             header = al_sub(all, 0, 5)
             wire = al_sub(all, 5, al_wrap((5 + n)))
-            key = acr_grpc_tls__grpctlsdir_key(d)
             nonce = acr_grpc_tls__tls_dir_nonce(d)
-            inner = tpq.tls_record_open(key, nonce, header, wire)
+            inner = (
+                tpq.tls_slot_open(
+                    acr_grpc_tls__grpctlsdir_cipher(d),
+                    acr_grpc_tls__grpctlsdir_key_slot(d),
+                    nonce,
+                    header,
+                    wire
+                )
+                if (acr_grpc_tls__grpctlsdir_key_slot(d) > 0)
+                else tpq.tls_record_open(acr_grpc_tls__grpctlsdir_key(d), nonce, header, wire)
+            )
             rec = (None if (inner is None) else acr_grpc_tls__tls_inner(inner, al_wrap((al_len(inner) - 1))))
             if (rec is None):
                 return None
@@ -402,13 +468,13 @@ def acr_grpc_tls__tls_write_owed(fd: int, d: AcrGrpcTls__GrpcTlsDir, until: int)
         match __xar_m:
             case AcrGrpcTls__GrpcTlsPeerUpdated():
                 next = acr_grpc_tls__tls_write_update(fd, d, None, until)
-                if (next is None):
-                    return None
-                else:
-                    return acr_grpc_tls__tls_write_owed(fd, next, until)
+                res = (None if (next is None) else acr_grpc_tls__tls_write_owed(fd, next, until))
+                if ((not (next is None)) and (res is None)):
+                    acr_grpc_tls__tls_dir_wipe_bang(next)
+                return res
 
 # Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
-# KeyUpdate before a key reaches its record budget.
+# KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
 # local
 # !caps: (!io !actors)
 def acr_grpc_tls__tls_write_data(fd: int, d: AcrGrpcTls__GrpcTlsDir, data: str, off: int, until: int) -> AcrGrpcTls__GrpcTlsDir | None:
@@ -420,13 +486,23 @@ def acr_grpc_tls__tls_write_data(fd: int, d: AcrGrpcTls__GrpcTlsDir, data: str, 
         ready = (
             owed
             if ((owed is None) or (not al_truthy(acr_grpc_tls__tls_dir_tx_full(owed))))
-            else acr_grpc_tls__tls_write_update(fd, owed, None, until)
+            else (
+                lambda r:
+                    ((acr_grpc_tls__tls_dir_wipe_bang(owed), None)[-1] if (r is None) else r)
+            )(acr_grpc_tls__tls_write_update(fd, owed, None, until))
         )
-        if ((not (ready is None)) and
-            al_truthy(acr_grpc_tls__tls_record_write(fd, ready, 23, al_sub(data, off, end), until))):
-            return acr_grpc_tls__tls_write_data(fd, acr_grpc_tls__tls_dir_next(ready), data, end, until)
-        else:
+        if (ready is None):
             return None
+        elif (not al_truthy(acr_grpc_tls__tls_record_write(fd, ready, 23, al_sub(data, off, end), until))):
+            acr_grpc_tls__tls_dir_wipe_bang(ready)
+            return None
+        else:
+            res = acr_grpc_tls__tls_write_data(fd, acr_grpc_tls__tls_dir_next(ready), data, end, until)
+            if (res is None):
+                acr_grpc_tls__tls_dir_wipe_bang(ready)
+                return None
+            else:
+                return res
 
 # Serialize all writes and close_notify. A failed or partial record write closes the socket
 # without attempting another encrypted record at that record number.
@@ -441,6 +517,7 @@ def acr_grpc_tls__tls_writer_loop(fd: int, d: AcrGrpcTls__GrpcTlsDir | None, clo
             if (d is None)
             else acr_grpc_tls__tls_write_data(fd, d, data, 0, acr_grpc_tls__tls_until(ms))
         )
+        _w = (acr_grpc_tls__tls_dir_wipe_bang(d) if ((not (d is None)) and (next is None)) else None)
         done = (closed if ((d is None) or (not (next is None))) else net.acr_tcp_close(fd))
         if al_truthy(acr_grpc_tls__grpc_send(reply, h2.h2trwriteres(me, (None if (next is None) else al_len(data))))):
             return acr_grpc_tls__tls_writer_loop(fd, next, done)
@@ -448,6 +525,7 @@ def acr_grpc_tls__tls_writer_loop(fd: int, d: AcrGrpcTls__GrpcTlsDir | None, clo
             if (next is None):
                 None
             else:
+                acr_grpc_tls__tls_dir_wipe_bang(next)
                 net.acr_tcp_close(fd)
             return sym("reply-failed")
     elif isinstance(__xar_msg, AcrGrpcTls__GrpcTlsKeyUpdate):
@@ -462,7 +540,7 @@ def acr_grpc_tls__tls_writer_loop(fd: int, d: AcrGrpcTls__GrpcTlsDir | None, clo
         done = (
             closed
             if (d is None)
-            else (acr_grpc_tls__tls_record_write(fd, d, 21, gc.u16_be(256), acr_grpc_tls__tls_until(500)), net.acr_tcp_close(fd))[-1]
+            else (acr_grpc_tls__tls_record_write(fd, d, 21, gc.u16_be(256), acr_grpc_tls__tls_until(500)), acr_grpc_tls__tls_dir_wipe_bang(d), net.acr_tcp_close(fd))[-1]
         )
         acr_grpc_tls__grpc_send(reply, h2.h2trcloseres(me, done))
         if al_truthy(done):
@@ -480,6 +558,8 @@ def acr_grpc_tls__tls_writer_update(fd: int, d: AcrGrpcTls__GrpcTlsDir | None, c
         return acr_grpc_tls__tls_writer_loop(fd, None, closed)
     else:
         next = acr_grpc_tls__tls_write_update(fd, d, request, acr_grpc_tls__tls_until(1500))
+        if (next is None):
+            acr_grpc_tls__tls_dir_wipe_bang(d)
         return acr_grpc_tls__tls_writer_loop(fd, next, (net.acr_tcp_close(fd) if (next is None) else None))
 
 # Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
@@ -543,7 +623,12 @@ def acr_grpc_tls__tls_read_data(fd: int, d: AcrGrpcTls__GrpcTlsDir, raw: str, cl
             if (up is None):
                 return None
             else:
-                return acr_grpc_tls__tls_read_data(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1)))
+                r2 = acr_grpc_tls__tls_read_data(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1)))
+                if (r2 is None):
+                    acr_grpc_tls__tls_dir_wipe_bang(head(up))
+                    return None
+                else:
+                    return r2
         elif (not al_num_eq(acr_grpc_tls__grpctlspost_have(p), 0)):
             return None
         elif (al_num_eq(typ, 23) and (al_len(body) > 0)):
@@ -569,6 +654,7 @@ def acr_grpc_tls__tls_reader_loop(fd: int, d: AcrGrpcTls__GrpcTlsDir, buf: str, 
             else acr_grpc_tls__tls_read_data(fd, d, raw, client, writer, acr_grpc_tls__tls_until(ms), acr_grpc_tls__make_grpctlspost(None, 0, 4), 32)
         )
         if ((r is None) or al_num_eq(al_len(al_at(r, 1)), 0)):
+            acr_grpc_tls__tls_dir_wipe_bang(d)
             if (r is None):
                 net.acr_tcp_close(fd)
             acr_grpc_tls__grpc_send(reply, h2.h2trreadres(me, (None if (r is None) else "")))
@@ -580,8 +666,10 @@ def acr_grpc_tls__tls_reader_loop(fd: int, d: AcrGrpcTls__GrpcTlsDir, buf: str, 
             if al_truthy(acr_grpc_tls__grpc_send(reply, h2.h2trreadres(me, al_sub(data, 0, take)))):
                 return acr_grpc_tls__tls_reader_loop(fd, al_at(r, 0), al_sub(data, take, n), al_at(r, 2), client, writer)
             else:
+                acr_grpc_tls__tls_dir_wipe_bang(al_at(r, 0))
                 return sym("reply-failed")
     elif False:
+        acr_grpc_tls__tls_dir_wipe_bang(d)
         acr_grpc_tls__grpc_send(reply, h2.h2trcloseres(me, True))
         return sym("closed")
     elif False:
@@ -597,6 +685,8 @@ def acr_grpc_tls__tls_reader_loop(fd: int, d: AcrGrpcTls__GrpcTlsDir, buf: str, 
 def acr_grpc_tls__tls_start_split(fd: int, out: AcrGrpcTls__GrpcTlsDir, in_: AcrGrpcTls__GrpcTlsDir, raw: str, client: bool) -> P:
     w = xa_try((lambda : spawn((lambda : acr_grpc_tls__tls_writer_loop(fd, out, None)), None)))
     if (not (vecp(w) and al_eq(al_at(w, 0), sym("ok")))):
+        acr_grpc_tls__tls_dir_wipe_bang(out)
+        acr_grpc_tls__tls_dir_wipe_bang(in_)
         net.acr_tcp_close(fd)
         result = None
     else:
@@ -604,6 +694,8 @@ def acr_grpc_tls__tls_start_split(fd: int, out: AcrGrpcTls__GrpcTlsDir, in_: Acr
         w_cmd: Pid[h2.H2transportcmd] = al_at(w, 1)
         r = xa_try((lambda : spawn((lambda : acr_grpc_tls__tls_reader_loop(fd, in_, "", raw, client, w_ctl)), None)))
         if (not (vecp(r) and al_eq(al_at(r, 0), sym("ok")))):
+            acr_grpc_tls__tls_dir_wipe_bang(out)
+            acr_grpc_tls__tls_dir_wipe_bang(in_)
             net.acr_tcp_close(fd)
             sup.exit_actor(w_cmd, sym("kill"))
             result = None
@@ -624,8 +716,27 @@ def acr_grpc_tls__tls_split(conn: tls.Tlsconnection) -> P:
     else:
         __xar_m = owned
         if False:
-            c = acr_grpc_tls__make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2))
-            s = acr_grpc_tls__make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2))
+            sl = tls.acr_tls_dir_slots(owned)
+            c = acr_grpc_tls__make_grpctlsdir(
+                cs,
+                ck,
+                ci,
+                al_at(cq, 1),
+                al_at(cq, 2),
+                al_at(sl, 0),
+                al_at(sl, 1),
+                al_at(sl, 3)
+            )
+            s = acr_grpc_tls__make_grpctlsdir(
+                ss,
+                sk,
+                si,
+                al_at(sq, 1),
+                al_at(sq, 2),
+                al_at(sl, 0),
+                al_at(sl, 2),
+                al_at(sl, 4)
+            )
             raw = tls.acr_tls_read_ahead(owned)
             out = (c if al_truthy(client) else s)
             in_ = (s if al_truthy(client) else c)
@@ -635,6 +746,8 @@ def acr_grpc_tls__tls_split(conn: tls.Tlsconnection) -> P:
                 else out
             )
             if (ready is None):
+                acr_grpc_tls__tls_dir_wipe_bang(out)
+                acr_grpc_tls__tls_dir_wipe_bang(in_)
                 net.acr_tcp_close(fd)
                 result = None
             else:

@@ -5,7 +5,8 @@
 
 (module png_zlib
   (export PngInflated PngInfStr PngInfChunks
-          crc32-range adler32-update-u8 zlib-inflate-png zlib-inflate-png-slices)
+          crc32-range adler32-update-u8 zlib-inflate-png zlib-inflate-png-slices
+          png-zlib-check-selftest)
   (import result :as res)
   (import deflate :as z)
 
@@ -15,102 +16,24 @@
     (PngInfChunks (olen i64) (chunks (vec u8-vec))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Zero-copy static RO-data slice-by-8 IEEE CRC-32 and 4x-unrolled u8-vec Adler-32
+  ;; Hardware-accelerated IEEE CRC-32 (R2) and RFC 1950 Adler-32 (R3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Compile-time 8192-byte static RO-data slice-by-8 IEEE CRC-32 table (T0..T7, 256 LE u32s each).
-  (defmacro make-crc8-lut ()
-    (let* ((crc-bit (lambda (self c k)
-                      (if (fx= k 0) c
-                        (self self (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx- k 1)))))
-           (u32-s (lambda (v)
-                    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
-                         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
-           (mk-t0 (lambda (self i acc)
-                    (if (fx>= i 256) (reverse acc)
-                      (self self (fx+ i 1) (cons (crc-bit crc-bit i 8) acc)))))
-           (t0-list (mk-t0 mk-t0 0 nil))
-           (t0-vec (apply vec t0-list))
-           (step-row (lambda (self prev acc)
-                       (if (null prev) (reverse acc)
-                         (let ((p (car prev)))
-                           (self self (cdr prev)
-                                 (cons (fxxor (vec-ref t0-vec (fxand p 255)) (fxshr p 8)) acc))))))
-           (pack-row (lambda (self xs acc)
-                       (if (null xs) (bytes-concat (reverse acc))
-                         (self self (cdr xs) (cons (u32-s (car xs)) acc)))))
-           (build-all (lambda (self row k acc)
-                        (if (fx>= k 8) (bytes-concat (reverse acc))
-                          (let ((s (pack-row pack-row row nil)))
-                            (self self (if (fx< k 7) (step-row step-row row nil) nil) (fx+ k 1) (cons s acc)))))))
-      (build-all build-all t0-list 0 nil)))
-
-  ;; Static RO-data 8x256 LE u32 slice-by-8 IEEE CRC-32 table (zero runtime allocation or per-chunk rebuild).
-  (def- crc8-lut () -> str
-    (make-crc8-lut))
-
-  ;; Byte-by-byte CRC-32 over s[i .. n) using T0 in static RO-data tb.
-  (def- crc-loop1 ((tb str) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx>= i n)
-      c
-      (let ((idx (fxand (fxxor c (byte s i)) 255)))
-        (crc-loop1 tb s (fx+ i 1) n (fxxor (bytes-u32-at tb (fxshl idx 2)) (fxshr c 8))))))
-
-  ;; Slicing-by-8 CRC-32 over s[i .. n) using two bytes-u32-at loads and static RO-data table tb.
-  (def- crc-loop8 ((tb str) (s str) (i i64) (n i64) (c i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let ((u (fxxor c (bytes-u32-at s i)))
-             (w (bytes-u32-at s (fx+ i 4))))
-         (crc-loop8 tb s (fx+ i 8) n
-                    (fxxor (fxxor (fxxor (bytes-u32-at tb (fx+ 7168 (fxshl (fxand u 255) 2)))
-                                         (bytes-u32-at tb (fx+ 6144 (fxshl (fxand (fxshr u 8) 255) 2))))
-                                  (fxxor (bytes-u32-at tb (fx+ 5120 (fxshl (fxand (fxshr u 16) 255) 2)))
-                                         (bytes-u32-at tb (fx+ 4096 (fxshl (fxshr u 24) 2)))))
-                           (fxxor (fxxor (bytes-u32-at tb (fx+ 3072 (fxshl (fxand w 255) 2)))
-                                         (bytes-u32-at tb (fx+ 2048 (fxshl (fxand (fxshr w 8) 255) 2))))
-                                  (fxxor (bytes-u32-at tb (fx+ 1024 (fxshl (fxand (fxshr w 16) 255) 2)))
-                                         (bytes-u32-at tb (fxshl (fxshr w 24) 2))))))))
-      ((fx<= (fx+ i 4) n)
-       (let ((u (fxxor c (bytes-u32-at s i))))
-         (crc-loop1 tb s (fx+ i 4) n
-                    (fxxor (fxxor (bytes-u32-at tb (fx+ 3072 (fxshl (fxand u 255) 2)))
-                                  (bytes-u32-at tb (fx+ 2048 (fxshl (fxand (fxshr u 8) 255) 2))))
-                           (fxxor (bytes-u32-at tb (fx+ 1024 (fxshl (fxand (fxshr u 16) 255) 2)))
-                                  (bytes-u32-at tb (fxshl (fxshr u 24) 2)))))))
-      (t (crc-loop1 tb s i n c))))
-
-  ;; Continues a running IEEE CRC-32 over s[start .. end) with zero copy and zero table allocation.
+  ;; Continues a running IEEE CRC-32 over s[start .. end) using hardware-accelerated crc32-ieee-str.
   (def crc32-range ((crc i64) (s str) (start i64) (end i64)) -> i64
     (let* ((n (len s))
            (a (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
            (b (cond ((fx< end a) a) ((fx> end n) n) (t end)))
-           (c0 (fxxor (mod crc 4294967296) 4294967295)))
-      (fxxor (crc-loop8 (crc8-lut) s a b c0) 4294967295)))
+           (seed (mod crc 4294967296)))
+      (crc32-ieee-str seed s a (fx- b a))))
 
-  ;; 4x-unrolled Adler-32 over u8-vec v[i .. n), reducing mod 65521 every 5552 bytes.
-  (def- adler-u8-loop ((v u8-vec) (i i64) (n i64) (a i64) (b i64) (k i64)) -> i64
-    (cond
-      ((fx>= i n) (fxor (fxshl (fxmod b 65521) 16) (fxmod a 65521)))
-      ((fx<= k 0) (adler-u8-loop v i n (fxmod a 65521) (fxmod b 65521) 5552))
-      ((and (fx<= (fx+ i 4) n) (fx>= k 4))
-       (let* ((a1 (fx+ a (u8-vec-ref v i)))
-              (b1 (fx+ b a1))
-              (a2 (fx+ a1 (u8-vec-ref v (fx+ i 1))))
-              (b2 (fx+ b1 a2))
-              (a3 (fx+ a2 (u8-vec-ref v (fx+ i 2))))
-              (b3 (fx+ b2 a3))
-              (a4 (fx+ a3 (u8-vec-ref v (fx+ i 3)))))
-         (adler-u8-loop v (fx+ i 4) n a4 (fx+ b3 a4) (fx- k 4))))
-      (t (let ((a2 (fx+ a (u8-vec-ref v i))))
-           (adler-u8-loop v (fx+ i 1) n a2 (fx+ b a2) (fx- k 1))))))
-
-  ;; Continues a running RFC 1950 Adler-32 over the first n bytes of u8-vec v.
+  ;; Continues a running RFC 1950 Adler-32 over the first n bytes of u8-vec v using hardware-accelerated adler32-update.
   (def adler32-update-u8 ((adler i64) (v u8-vec) (n i64)) -> i64
     (let* ((vl (u8-vec-len v))
            (k (cond ((fx< n 0) 0) ((fx> n vl) vl) (t n)))
-           (a0 (mod adler 4294967296)))
-      (adler-u8-loop v 0 k (fxmod (fxand a0 65535) 65521) (fxmod (fxshr a0 16) 65521) 5552)))
+           (a0 (mod adler 4294967296))
+           (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
+      (if (fx<= k 0) s0 (adler32-update s0 v 0 k))))
 
   ;; ---------------------------------------------------------------------------
   ;; > 64 MiB chunked 32 KiB u8-vec RFC 1950/1951 inflate fallback (<= 2 GiB)
@@ -287,28 +210,36 @@
                       (npos (if (fx< nsi ns) (i64-vec-ref (cctx-starts cx) nsi) e)))
                  (refill-s src cx nsi npos bb bc))))))))
 
-  ;; Copies the first k bytes of src into a fresh k-byte affine u8-vec.
+  ;; Copies the first k bytes of src into a fresh k-byte affine u8-vec using native u8-vec-copy.
   (def- copy-u8-prefix ((dst !u8-vec) (src u8-vec) (i i64) (k i64)) -> !u8-vec
-    (if (fx>= i k) dst (copy-u8-prefix (u8-vec-set dst i (u8-vec-ref src i)) src (fx+ i 1) k)))
+    (if (fx>= i k) dst (u8-vec-copy dst i src i (fx- k i))))
 
   ;; Copies k bytes of string src[d..d+k) into page pg[o..o+k) using native u8-vec-copy-str (k <= 32768).
   (def- copy-str-pg ((pg !u8-vec) (src str) (d i64) (o i64) (k i64)) -> !u8-vec
     (if (fx<= k 0) pg (u8-vec-copy-str pg o (sub src d (fx+ d k)))))
 
-  ;; Fills k consecutive bytes at pg[o..o+k) with byte b (distance-1 RLE fast path).
+  ;; Fills k consecutive bytes at pg[o..o+k) with byte b using native u8-vec-fill (distance-1 RLE fast path).
   (def- fill-u8-pg ((pg !u8-vec) (o i64) (b i64) (k i64)) -> !u8-vec
-    (if (fx<= k 0) pg (fill-u8-pg (u8-vec-set pg o b) (fx+ o 1) b (fx- k 1))))
+    (if (fx<= k 0) pg (u8-vec-fill pg o k b)))
 
-  ;; Copies k match bytes within current 32 KiB page from q to o.
+  ;; Copies k match bytes within current 32 KiB page from q to o (doubling u8-vec-copy for overlapping periodic runs).
   (def- copy-in-pg ((pg !u8-vec) (o i64) (q i64) (k i64)) -> !u8-vec
-    (if (fx<= k 0) pg (copy-in-pg (u8-vec-set pg o (u8-vec-ref pg q)) (fx+ o 1) (fx+ q 1) (fx- k 1))))
+    (if (fx<= k 0)
+      pg
+      (let* ((dist (fx- o q))
+             (step (if (fx< dist k) dist k))
+             ((pg1 !u8-vec) (u8-vec-copy pg o pg q step)))
+        (copy-in-pg pg1 (fx+ o step) q (fx- k step)))))
 
-  ;; Copies k match bytes spanning prev (0..32767) into current page pg (>= 32768).
+  ;; Copies k match bytes spanning prev (0..32767) into current page pg (>= 32768) via native u8-vec-copy.
   (def- copy-cross-pg ((pg !u8-vec) (prev u8-vec) (o i64) (q i64) (k i64)) -> !u8-vec
     (if (fx<= k 0)
       pg
-      (let ((b (if (fx< q 32768) (u8-vec-ref prev q) (u8-vec-ref pg (fx- q 32768)))))
-        (copy-cross-pg (u8-vec-set pg o b) prev (fx+ o 1) (fx+ q 1) (fx- k 1)))))
+      (let* ((avail (fx- 32768 q))
+             (k1 (if (fx< k avail) k avail))
+             ((pg1 !u8-vec) (u8-vec-copy pg o prev q k1))
+             (k2 (fx- k k1)))
+        (if (fx<= k2 0) pg1 (copy-in-pg pg1 (fx+ o k1) 0 k2)))))
 
   ;; Copies k match bytes at distance dist into pg at page offset po (po + k <= 32768).
   (def- copy-match-pg ((pg !u8-vec) (prev u8-vec) (po i64) (dist i64) (k i64)) -> !u8-vec
@@ -542,16 +473,34 @@
            ((HErr m) (InfCFail m))
            ((HOk dt) (infc-codes src si pos bb bc pg cx done olen adler lim lt dt fin)))))))
 
-  ;; Packs non-empty (start . end) IDAT slice pairs into flat (starts . ends) i64-vecs for zero-copy streaming.
-  (def- pack-slices ((xs (list (pair i64 i64))) (i i64) (st !i64-vec) (en !i64-vec)) -> (pair i64-vec i64-vec)
+  ;; Validates every (start . end) slice against slen, checks sum == tot-idat without overflow by decrementing rem,
+  ;; and returns the count of non-empty slices.
+  (def- validate-slices ((xs (list (pair i64 i64))) (slen i64) (rem i64) (ne i64)) -> (res/Result i64 str)
+    (if (null xs)
+      (if (fx= rem 0) (res/Ok ne) (res/Err "png: IDAT total mismatch"))
+      (let* ((sl (car xs))
+             (a (car sl))
+             (b (cdr sl)))
+        (if (or (fx< a 0) (fx< b a) (fx> b slen))
+          (res/Err "png: invalid IDAT range")
+          (let ((d (fx- b a)))
+            (if (fx> d rem)
+              (res/Err "png: IDAT total mismatch")
+              (validate-slices (cdr xs) slen (fx- rem d) (if (fx> d 0) (fx+ ne 1) ne))))))))
+
+  ;; Packs only non-empty (start . end) IDAT slice pairs into flat (starts . ends) i64-vecs for zero-copy streaming.
+  (def- pack-nonempty-slices ((xs (list (pair i64 i64))) (i i64) (st !i64-vec) (en !i64-vec)) -> (pair i64-vec i64-vec)
     (if (null xs)
       (cons st en)
-      (let ((sl (car xs)))
-        (pack-slices (cdr xs) (fx+ i 1) (i64-vec-set st i (car sl)) (i64-vec-set en i (cdr sl))))))
+      (let* ((sl (car xs)) (a (car sl)) (b (cdr sl)))
+        (if (fx> b a)
+          (pack-nonempty-slices (cdr xs) (fx+ i 1) (i64-vec-set st i a) (i64-vec-set en i b))
+          (pack-nonempty-slices (cdr xs) i st en)))))
 
-  ;; Counts elements in a slice list.
-  (def- list-cnt ((xs (list (pair i64 i64))) (acc i64)) -> i64
-    (if (null xs) acc (list-cnt (cdr xs) (fx+ acc 1))))
+  ;; Returns the first non-empty (start . end) slice from a validated slice list with at least one non-empty slice.
+  (def- first-nonempty-slice ((xs (list (pair i64 i64)))) -> (pair i64 i64)
+    (let ((sl (car xs)))
+      (if (fx> (cdr sl) (car sl)) sl (first-nonempty-slice (cdr xs)))))
 
   ;; True iff any unread bytes remain in slices at or after (si, pos).
   (def- slices-more? ((cx CCtx) (si i64) (pos i64)) -> bool
@@ -560,74 +509,215 @@
            (or (fx< pos (i64-vec-ref (cctx-ends cx) si))
                (fx< (fx+ si 1) ns)))))
 
-  ;; Appends all (start . end) IDAT slices (combined length <= 64 MiB) into affine strbuf sb.
+  ;; Appends all non-empty (start . end) IDAT slices into affine strbuf sb.
   (def- join-slices ((sb !strbuf) (src str) (xs (list (pair i64 i64)))) -> str
     (if (null xs)
       (strbuf-to-str sb)
-      (let ((sl (car xs)))
-        (join-slices (strbuf-push-slice! sb src (car sl) (cdr sl)) src (cdr xs)))))
+      (let* ((sl (car xs)) (a (car sl)) (b (cdr sl)))
+        (if (fx> b a)
+          (join-slices (strbuf-push-slice! sb src a b) src (cdr xs))
+          (join-slices sb src (cdr xs))))))
 
-  ;; Zero-copy 32 KiB u8-vec chunked zlib inflate across arbitrary IDAT slices (supports >64 MiB IDAT and >64 MiB output).
-  (def- zlib-inflate-slices-large ((src str) (slices (list (pair i64 i64)))
-                                   (expected i64)) -> (res/Result PngInflated str)
-    (let ((ns (list-cnt slices 0)))
-      (if (fx<= ns 0)
-        (res/Err "zlib: truncated header")
-        (let* ((se (pack-slices slices 0 (i64-vec-make ns 0) (i64-vec-make ns 0)))
-               (cx0 (make-cctx (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (car se) (cdr se) ns))
-               (p0 (i64-vec-ref (car se) 0)))
-          (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx0 0 p0 0 0)
-            (if (fx< c1 16)
-              (res/Err "zlib: truncated header")
-              (let ((cmf (fxand b1 255))
-                    (flg (fxand (fxshr b1 8) 255)))
-                (cond
-                  ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: unsupported compression method"))
-                  ((fx> (fxshr cmf 4) 7) (res/Err "zlib: invalid window size"))
-                  ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
-                  ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
-                  (t (let ((cap (if (fx> expected 2147483648) 2147483648 expected)))
-                       (match (infc-block src s1 p1 (fxshr b1 16) (fx- c1 16) (u8-vec-make 32768 0) cx0 nil 0 1 cap)
-                         ((InfCFail m) (res/Err m))
-                         ((InfCDone olen chunks ad s2 p2 b2 c2)
-                          (let* ((drop (fxand c2 7))
-                                 (ba (fxshr b2 drop))
-                                 (ca (fx- c2 drop)))
-                            (bind ((s3 i64) (p3 i64) (b3 i64) (c3 i64)) (refill-s src cx0 s2 p2 ba ca)
-                              (if (fx< c3 32)
-                                (res/Err "zlib: truncated adler-32 trailer")
-                                (let ((want-ad (fxor (fxor (fxshl (fxand b3 255) 24) (fxshl (fxand (fxshr b3 8) 255) 16))
-                                                     (fxor (fxshl (fxand (fxshr b3 16) 255) 8) (fxand (fxshr b3 24) 255)))))
-                                  (cond
-                                    ((not (fx= want-ad ad)) (res/Err "zlib: adler-32 mismatch"))
-                                    ((or (fx> (fx- c3 32) 0) (slices-more? cx0 s3 p3))
-                                     (res/Err "zlib: trailing data after stream"))
-                                    ((not (fx= olen expected)) (res/Err "png: decompressed scanline byte count mismatch"))
-                                    (t (res/Ok (PngInfChunks olen chunks))))))))))))))))))))
+  ;; Zero-copy 32 KiB u8-vec chunked zlib inflate across validated non-empty IDAT slices with explicit packed-span cap.
+  (def- zlib-inflate-slices-large-with ((src str) (slices (list (pair i64 i64))) (ne i64)
+                                        (expected i64) (span-cap i64)) -> (res/Result PngInflated str)
+    (cond
+      ((fx<= ne 0) (res/Err "png: empty IDAT stream"))
+      ((fx> ne span-cap) (res/Err "png: IDAT packed-span limit exceeded"))
+      (t
+       (let* ((se (pack-nonempty-slices slices 0 (i64-vec-make ne 0) (i64-vec-make ne 0)))
+              (cx0 (make-cctx (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (car se) (cdr se) ne))
+              (p0 (i64-vec-ref (car se) 0)))
+         (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx0 0 p0 0 0)
+           (if (fx< c1 16)
+             (res/Err "zlib: truncated header")
+             (let ((cmf (fxand b1 255))
+                   (flg (fxand (fxshr b1 8) 255)))
+               (cond
+                 ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: unsupported compression method"))
+                 ((fx> (fxshr cmf 4) 7) (res/Err "zlib: invalid window size"))
+                 ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
+                 ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
+                 (t (let ((cap (if (fx> expected 2147483648) 2147483648 expected)))
+                      (match (infc-block src s1 p1 (fxshr b1 16) (fx- c1 16) (u8-vec-make 32768 0) cx0 nil 0 1 cap)
+                        ((InfCFail m) (res/Err m))
+                        ((InfCDone olen chunks ad s2 p2 b2 c2)
+                         (let* ((drop (fxand c2 7))
+                                (ba (fxshr b2 drop))
+                                (ca (fx- c2 drop)))
+                           (bind ((s3 i64) (p3 i64) (b3 i64) (c3 i64)) (refill-s src cx0 s2 p2 ba ca)
+                             (if (fx< c3 32)
+                               (res/Err "zlib: truncated adler-32 trailer")
+                               (let ((want-ad (fxor (fxor (fxshl (fxand b3 255) 24) (fxshl (fxand (fxshr b3 8) 255) 16))
+                                                    (fxor (fxshl (fxand (fxshr b3 16) 255) 8) (fxand (fxshr b3 24) 255)))))
+                                 (cond
+                                   ((not (fx= want-ad ad)) (res/Err "zlib: adler-32 mismatch"))
+                                   ((or (fx> (fx- c3 32) 0) (slices-more? cx0 s3 p3))
+                                    (res/Err "zlib: trailing data after stream"))
+                                   ((not (fx= olen expected)) (res/Err "png: decompressed scanline byte count mismatch"))
+                                   (t (res/Ok (PngInfChunks olen chunks))))))))))))))))))))
+
+  ;; Parameterized IDAT slice inflater (enforces range/total/expected checks before routing and packed-span cap on large path).
+  (def- zlib-inflate-png-slices-with ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
+                                      (expected i64) (one-shot-cap i64) (span-cap i64)) -> (res/Result PngInflated str)
+    (cond
+      ((fx<= expected 0) (res/Err "png: non-positive expected size"))
+      ((fx< tot-idat 0) (res/Err "png: IDAT total mismatch"))
+      (t
+       (match (validate-slices slices (len src) tot-idat 0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ne)
+          (cond
+            ((fx= ne 0) (res/Err "png: empty IDAT stream"))
+            ((and (fx<= expected one-shot-cap) (fx<= tot-idat one-shot-cap))
+             (let ((zdata (if (fx= ne 1)
+                            (let ((sl (first-nonempty-slice slices)))
+                              (if (and (fx= (car sl) 0) (fx= (cdr sl) (len src))) src (sub src (car sl) (cdr sl))))
+                            (join-slices (strbuf-new tot-idat) src slices))))
+               (match (z/zlib-decompress-limit zdata expected)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok raw)
+                  (if (not (fx= (len raw) expected))
+                    (res/Err "png: decompressed scanline byte count mismatch")
+                    (res/Ok (PngInfStr raw)))))))
+            (t (zlib-inflate-slices-large-with src slices ne expected span-cap))))))))
 
   ;; Inflates single or multi-IDAT PNG zlib stream across slice spans bounded strictly by expected bytes.
   ;; Uses fast deflate/zlib-decompress-limit when both combined IDAT and expected output fit in <= 64 MiB;
   ;; streams directly across slices via 32 KiB u8-vec chunked inflate when either exceeds 64 MiB.
   (def zlib-inflate-png-slices ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                 (expected i64)) -> (res/Result PngInflated str)
-    (cond
-      ((null slices) (res/Err "png: empty IDAT stream"))
-      ((and (fx<= expected 67108864) (fx<= tot-idat 67108864))
-       (let ((zdata (if (null (cdr slices))
-                      (let ((sl (car slices)))
-                        (if (and (fx= (car sl) 0) (fx= (cdr sl) (len src))) src (sub src (car sl) (cdr sl))))
-                      (join-slices (strbuf-new tot-idat) src slices))))
-         (match (z/zlib-decompress-limit zdata expected)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw)
-            (if (not (fx= (len raw) expected))
-              (res/Err "png: decompressed scanline byte count mismatch")
-              (res/Ok (PngInfStr raw)))))))
-      (t (zlib-inflate-slices-large src slices expected))))
+    (zlib-inflate-png-slices-with src slices tot-idat expected 67108864 33554432))
 
   ;; Inflates a single-range PNG IDAT zlib stream src[start..end) bounded strictly by expected bytes.
   (def zlib-inflate-png ((src str) (start i64) (end i64) (expected i64)) -> (res/Result PngInflated str)
-    (let ((slen (len src)))
-      (if (or (fx< start 0) (fx< end start) (fx> end slen))
-        (res/Err "zlib: invalid input range")
-        (zlib-inflate-png-slices src (list (cons start end)) (fx- end start) expected)))))
+    (cond
+      ((fx<= expected 0) (res/Err "png: non-positive expected size"))
+      ((or (fx< start 0) (fx< end start) (fx> end (len src))) (res/Err "png: invalid IDAT range"))
+      (t (zlib-inflate-png-slices src (list (cons start end)) (fx- end start) expected))))
+
+  ;; Reassembles inflated chunks into a flat string for small self-check verification.
+  (def- chunks-to-str ((chunks (vec u8-vec)) (ci i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= ci n)
+      (strbuf-to-str sb)
+      (let ((pg (vec-ref chunks ci)))
+        (chunks-to-str chunks (fx+ ci 1) n (strbuf-push-str! sb (bytes-from-tvec pg 0 (u8-vec-len pg)))))))
+
+  ;; Verifies a PngInflated value matches expected raw string and expected variant (want-chunks).
+  (def- selftest-match? ((inf PngInflated) (want str) (want-chunks bool)) -> bool
+    (match inf
+      ((PngInfStr raw) (and (not want-chunks) (equal raw want)))
+      ((PngInfChunks olen chunks)
+       (and want-chunks (fx= olen (len want))
+            (equal (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)) want)))))
+
+  ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
+  (def- push-be32-sb ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Builds a deterministic zlib stream: stored block (prefix) + fixed-Huffman match (len=258, dist=3, EOB).
+  ;; Exercises copy-in-pg (len(prefix)=3 -> po=3, dist=3, k=258) and copy-cross-pg (len(prefix)=32768 -> k1=3, k2=255).
+  (def- make-dist3-len258-zlib ((prefix str) (tail-byte0 i64) (tail-byte1 i64) (tail-byte2 i64)) -> (pair str str)
+    (let* ((plen (len prefix))
+           (nlen (fxxor plen 65535))
+           ((wb !strbuf) (strbuf-new (fx+ plen 258)))
+           ((wb1 !strbuf) (strbuf-push-str! wb prefix))
+           (pat (cat (bytes-byte tail-byte0) (bytes-byte tail-byte1) (bytes-byte tail-byte2)))
+           ((wb2 !strbuf) (push-rep-str wb1 pat 86))
+           (want (strbuf-to-str wb2))
+           (ad (adler32-update 1 want 0 (len want)))
+           ((zb !strbuf) (strbuf-new (fx+ plen 14)))
+           ((z1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! zb 120) 1))
+           ((z2 !strbuf) (strbuf-push-byte! z1 0))
+           ((z3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z2 (fxand plen 255)) (fxshr plen 8)))
+           ((z4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z3 (fxand nlen 255)) (fxshr nlen 8)))
+           ((z5 !strbuf) (strbuf-push-str! z4 prefix))
+           ((z6 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! z5 27) 69) 0))
+           (zstr (strbuf-to-str (push-be32-sb z6 ad))))
+      (cons zstr want)))
+
+  ;; Pushes s into affine strbuf sb k times.
+  (def- push-rep-str ((sb !strbuf) (s str) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+  ;; Verifies a PngInflated chunked result matches want bytes and exact 32 KiB page sizing.
+  (def- selftest-chunks-layout? ((inf PngInflated) (want str) (want-pages i64) (want-last i64)) -> bool
+    (match inf
+      ((PngInfStr _) nil)
+      ((PngInfChunks olen chunks)
+       (and (fx= olen (len want))
+            (fx= (vec-len chunks) want-pages)
+            (fx= (u8-vec-len (vec-ref chunks (fx- want-pages 1))) want-last)
+            (or (fx<= want-pages 1) (fx= (u8-vec-len (vec-ref chunks 0)) 32768))
+            (equal (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)) want)))))
+
+  ;; Reduced-ceiling self-check for packed-span limit guard, routing boundaries, and overlapping page matches.
+  (def png-zlib-check-selftest () -> (res/Result i64 str)
+    (let* ((payload "hello-world-png-zlib-routing-check")
+           (plen (len payload))
+           (zbytes (z/zlib-compress payload))
+           (zlen (len zbytes))
+           (c1 (fx/ zlen 3))
+           (c2 (fx* c1 2))
+           ;; 3 non-empty spans + 6 empty spans (> span-cap 4 total, <= 4 non-empty): must decode on large path.
+           (sp-empty (list (cons 0 0) (cons 0 c1) (cons c1 c1) (cons c1 c1) (cons c1 c2)
+                           (cons c2 c2) (cons c2 c2) (cons c2 zlen) (cons zlen zlen)))
+           ;; Exactly 4 non-empty spans (= span-cap 4): must succeed on large path.
+           (sp-four (list (cons 0 2) (cons 2 4) (cons 4 6) (cons 6 zlen)))
+           ;; 5 non-empty spans (> span-cap 4 non-empty): must fail on large path, succeed on one-shot path.
+           (sp-five (list (cons 0 2) (cons 2 4) (cons 4 6) (cons 6 8) (cons 8 zlen)))
+           ;; Independent cutoff crossings: (a) tot-idat > cap while expected <= cap, (b) expected > cap while tot-idat <= cap.
+           (small-p "abcd")
+           (small-z (z/zlib-compress small-p))
+           (rep-p "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (rep-z (z/zlib-compress rep-p))
+           ;; Case 8: in-page overlapping period-3 doubling match (copy-in-pg: po=3, dist=3, k=258).
+           (c8 (make-dist3-len258-zlib "ABC" 65 66 67))
+           (z8 (car c8))
+           (w8 (cdr c8))
+           ;; Case 9: page-crossing overlapping period-3 doubling match (copy-cross-pg: k1=3 from prev, k2=255 in pg).
+           (p9 (cat (bytes-from-tvec (u8-vec-make 32765 65) 0 32765) "XYZ"))
+           (c9 (make-dist3-len258-zlib p9 88 89 90))
+           (z9 (car c9))
+           (w9 (cdr c9))
+           ;; Case 10: destination page-boundary split (32767B prefix ending in XYZ -> writes 1B before rollover + 257B after).
+           (p10 (cat (bytes-from-tvec (u8-vec-make 32764 66) 0 32764) "XYZ"))
+           (c10 (make-dist3-len258-zlib p10 88 89 90))
+           (z10 (car c10))
+           (w10 (cdr c10))
+           (bcap (if (fx> plen zlen) plen zlen))
+           (r1 (zlib-inflate-png-slices-with zbytes sp-empty zlen plen 4 4))
+           (r2 (zlib-inflate-png-slices-with zbytes sp-four zlen plen 4 4))
+           (r3 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 4 4))
+           (r4 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 65536 4))
+           (r5 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen bcap 4))
+           (r6 (zlib-inflate-png-slices-with small-z (list (cons 0 (len small-z))) (len small-z) (len small-p) (len small-p) 4))
+           (r7 (zlib-inflate-png-slices-with rep-z (list (cons 0 (len rep-z))) (len rep-z) (len rep-p) (len rep-z) 4))
+           (r8 (zlib-inflate-png-slices-with z8 (list (cons 0 (len z8))) (len z8) (len w8) 4 4))
+           (r9 (zlib-inflate-png-slices-with z9 (list (cons 0 (len z9))) (len z9) (len w9) 4 4))
+           (r10 (zlib-inflate-png-slices-with z10 (list (cons 0 (len z10))) (len z10) (len w10) 4 4)))
+      (cond
+        ((not (match r1 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
+         (res/Err "selftest: empty-padded spans within packed-span cap failed"))
+        ((not (match r2 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
+         (res/Err "selftest: exact span-cap non-empty spans failed"))
+        ((not (match r3 ((res/Ok _) nil) ((res/Err e) (equal e "png: IDAT packed-span limit exceeded"))))
+         (res/Err "selftest: over-cap non-empty spans did not return packed-span limit error"))
+        ((not (match r4 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
+         (res/Err "selftest: over-cap spans on one-shot route failed"))
+        ((not (match r5 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
+         (res/Err "selftest: at-threshold route did not return flat PngInfStr"))
+        ((not (match r6 ((res/Ok v) (selftest-match? v small-p t)) ((res/Err _) nil)))
+         (res/Err "selftest: tot-idat-only over threshold did not route to PngInfChunks"))
+        ((not (match r7 ((res/Ok v) (selftest-match? v rep-p t)) ((res/Err _) nil)))
+         (res/Err "selftest: expected-only over threshold did not route to PngInfChunks"))
+        ((not (match r8 ((res/Ok v) (selftest-chunks-layout? v w8 1 261)) ((res/Err _) nil)))
+         (res/Err "selftest: in-page overlapping period-3 match failed"))
+        ((not (match r9 ((res/Ok v) (selftest-chunks-layout? v w9 2 258)) ((res/Err _) nil)))
+         (res/Err "selftest: cross-page overlapping period-3 match failed"))
+        ((not (match r10 ((res/Ok v) (selftest-chunks-layout? v w10 2 257)) ((res/Err _) nil)))
+         (res/Err "selftest: destination page-boundary split match failed"))
+        (t (res/Ok 10))))))

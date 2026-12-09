@@ -182,9 +182,9 @@ func xarT12SymTickJoin(names any, acc any) any {
 	}
 }
 
-// `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20.
+// `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 func xarT12SymCmt(names any) string {
-	return alCat(" /* ", xarT12SymTickJoin(names, nil), " */")
+	return alCat(" /* ", xarSanitizeComment(xarT12SymTickJoin(names, nil), true), " */")
 }
 
 // Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
@@ -276,9 +276,9 @@ func xarT12PrimVecLenSym(args any, stbl any, tpset any) string {
 	}
 }
 
-// `/* len=N */` provenance comment for a symbolic length, the counterpart of `xar-len-cmt`.
+// `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 func xarT12LenCmtS(s string) string {
-	return alCat(" /* len=", s, " */")
+	return alCat(" /* len=", xarSanitizeComment(s, true), " */")
 }
 
 // Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.

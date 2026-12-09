@@ -10,11 +10,13 @@
           ins-add-w-imm ins-sub-w-imm ins-subs-w-imm ins-cmp-w-imm ins-cmp-w-reg
           ins-add-reg ins-sub-reg ins-adds-reg ins-subs-reg ins-add-ext ins-sub-ext
           ins-and-reg ins-orr-reg ins-orr-lsl ins-eor-reg
-          ins-and-7 ins-and-1 ins-and-not7 ins-and-lowbits ins-tst-7 ins-tst-w-7
-          ins-lsl3 ins-asr3 ins-lsr3 ins-lsl5 ins-asr5 ins-lsl-imm ins-asr61
-          ins-mul ins-smulh ins-sdiv ins-msub ins-negs
+          ins-and-7 ins-and-1 ins-and-not7 ins-and-lowbits ins-tst-7 ins-tst-w-7 ins-tst-6
+          ins-lsl3 ins-asr3 ins-lsr3 ins-lsr4 ins-lsl5 ins-asr5 ins-lsl-imm ins-asr61
+          ins-asr-imm ins-sub-asr63 ins-lsrv-w
+          ins-mul ins-smulh ins-sdiv ins-udiv ins-msub ins-negs
           ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
-          ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrb
+          ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrb ins-strb
+          ins-ldrb-post1 ins-strb-post1
           ins-ldr-x-post8 ins-str-x-post8 ins-ldr-x-reg-lsl3
           ins-stp ins-ldp ins-stp-pre ins-ldp-post ins-stp-post
           ins-b ins-bl ins-bcond ins-cbz ins-cbnz ins-tbz ins-tbnz ins-adrp0
@@ -143,7 +145,11 @@
   (def ins-tst-w-7 ((rn i64)) -> i64
     (fxor 1912604703 (fxshl rn 5)))
 
-  ;; LSL/ASR/LSR #3.
+  ;; TST Xn, #6 (ANDS XZR, Xn, #6: 0xF27F041F; zero iff tag in {0, 1}).
+  (def ins-tst-6 ((rn i64)) -> i64
+    (fxor 4068410399 (fxshl rn 5)))
+
+  ;; LSL/ASR/LSR #3 and LSR #4 for tagged fixnums and 16-byte work charges.
   (def ins-lsl3 ((rd i64) (rn i64)) -> i64
     (fxor 3548246016 (fxor (fxshl rn 5) rd)))
 
@@ -152,6 +158,9 @@
 
   (def ins-lsr3 ((rd i64) (rn i64)) -> i64
     (fxor 3544448000 (fxor (fxshl rn 5) rd)))
+
+  (def ins-lsr4 ((rd i64) (rn i64)) -> i64
+    (fxor 3544513536 (fxor (fxshl rn 5) rd)))
 
   ;; LSL Xd, Xn, #5 (UBFM Xd, Xn, #59, #58) & ASR Xd, Xn, #5 (SBFM Xd, Xn, #5, #63).
   (def ins-lsl5 ((rd i64) (rn i64)) -> i64
@@ -167,9 +176,21 @@
                 (fxor (fxshl (fxand (- 63 sh) 63) 10)
                       (fxor (fxshl rn 5) rd)))))
 
+  ;; ASR Xd, Xn, #sh extracts the signed quotient from a high product.
+  (def ins-asr-imm ((rd i64) (rn i64) (sh i64)) -> i64
+    (fxor 2470509568 (fxor (fxshl (fxand sh 63) 16) (fxor (fxshl rn 5) rd))))
+
+  ;; SUB Xd, Xn, Xm, ASR #63 adds one iff Xm is negative.
+  (def ins-sub-asr63 ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 3414227968 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
   ;; ASR Xd, Xn, #61 (SBFM Xd, Xn, #61, #63) for exact 59-bit overflow check.
   (def ins-asr61 ((rd i64) (rn i64)) -> i64
     (fxor 2474507264 (fxor (fxshl rn 5) rd)))
+
+  ;; LSRV Wd, Wn, Wm (32-bit logical right shift by register: 0x1AC02400).
+  (def ins-lsrv-w ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 448799744 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
 
   ;; MUL Xd, Xn, Xm (MADD Xd, Xn, Xm, XZR: 0x9B007C00) & SMULH (0x9B407C00).
   (def ins-mul ((rd i64) (rn i64) (rm i64)) -> i64
@@ -178,9 +199,12 @@
   (def ins-smulh ((rd i64) (rn i64) (rm i64)) -> i64
     (fxor 2604694528 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
 
-  ;; SDIV Xd, Xn, Xm (0x9AC00C00) & MSUB Xd, Xn, Xm, Xa (0x9B008000).
+  ;; SDIV (0x9AC00C00), UDIV (0x9AC00800), & MSUB (0x9B008000).
   (def ins-sdiv ((rd i64) (rn i64) (rm i64)) -> i64
     (fxor 2596277248 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
+
+  (def ins-udiv ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 2596276224 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
 
   (def ins-msub ((rd i64) (rn i64) (rm i64) (ra i64)) -> i64
     (fxor 2600501248 (fxor (fxshl rm 16) (fxor (fxshl ra 10) (fxor (fxshl rn 5) rd)))))
@@ -239,6 +263,16 @@
 
   (def ins-ldrb ((rt i64) (rn i64) (uimm12 i64)) -> i64
     (fxor 960495616 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  (def ins-strb ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 956301312 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; Post-indexed LDRB/STRB Wt, [Xn], #1 (rt != rn).
+  (def ins-ldrb-post1 ((rt i64) (rn i64)) -> i64
+    (fxor 943723520 (fxor (fxshl rn 5) rt)))
+
+  (def ins-strb-post1 ((rt i64) (rn i64)) -> i64
+    (fxor 939529216 (fxor (fxshl rn 5) rt)))
 
   ;; Post-indexed LDR/STR Xt, [Xn], #8 & indexed LDR Xt, [Xn, Xm, LSL #3].
   (def ins-ldr-x-post8 ((rt i64) (rn i64)) -> i64

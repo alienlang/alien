@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_vlu_subst_work/2, xa_vlu_subst_work_n/3, xa_vlu_subst_terms/4, xa_vlu_deref_len/2, xa_vlu_fresh_len/4, xa_vlu_fresh_terms/5, xa_vlu_inst_poly_len/4, xa_vlu_inst_poly_terms/5, xa_vlu_len_has_uv_ge_p/3, xa_vlu_terms_uv_ge_p/2, xa_vlu_len_has_uv_in_p/2, xa_vlu_terms_uv_in_p/2, xa_vlu_push_vars/2, xa_vlu_tmap_names/2, xa_vlu_tmap_names_loop/3, xa_vlu_note_tmap_names/2, xa_vlu_uv_disp_name/2, xa_vlu_map_disp_terms/3, xa_vlu_fmt_slot/2, xa_vlu_fmt_len/2, xa_vlu_type_has_vn_p/2, xa_vlu_has_vn_loop/3, xa_vlu_widen_call_ret/2, xa_vlu_widen_vn_eval/3, xa_vlu_widen_vn_cont/3, xa_vlu_facts/1, xa_vlu_add_fact/2, xa_vlu_param_facts/2, xa_vlu_ret_facts/2, xa_vlu_ret_or_facts/2, xa_vlu_with_facts/3, xa_vlu_tx_open/1, xa_vlu_tx_restore/2, xa_vlu_tx_add/3, xa_vlu_tx_absorb_len/2, xa_vlu_tx_absorb_terms/2, xa_vlu_tx_absorb_slot/2, xa_vlu_tx_absorb_type/2, xa_vlu_tx_absorb_loop/4, xa_vlu_div_exact/2, xa_vlu_div_terms/3, xa_vlu_split_flex/3, xa_vlu_solve_one_var/5, xa_vlu_solve_pass/5, xa_vlu_solve_fix/3, xa_vlu_any_absorbed_p/2, xa_vlu_chk_rem/3, xa_vlu_or_has_vn_p/2, xa_vlu_abs_merge/2, xa_vlu_abs_merge_ks/2, xa_vlu_strip_branches/2, xa_vlu_or_some_probe/6, xa_vlu_or_some/4, xa_vlu_filter_branches/6, xa_vlu_pick_disj/9, xa_vlu_push_branch_states/7, xa_vlu_replay_pairs/2, xa_vlu_search_disjs/3, xa_vlu_tx_commit/1, xa_vlu_tx_trial_ok_p/1, xa_vlu_tx_raise/2, xa_vlu_tx_commit_or_raise/1, xa_vlu_chk_arg_pairs_tmap/6, xa_vlu_apply_unk_tail/4, xa_vlu_apply_vn/7, xa_vlu_unshadowed_bi_p/3, xa_vlu_len_bi_kind/1, xa_vlu_var_vec_len/4, xa_vlu_len_expr/4, xa_vlu_le_eval/7, xa_vlu_le_cont/7, xa_vlu_env_bind_len/7, xa_vlu_bi_p/2, xa_vlu_or_vec_info/4, xa_vlu_vec_info/2, xa_vlu_tuple_elem/2, xa_vlu_tuple_elem_loop/3, xa_vlu_mk_vec_res/4, xa_vlu_elem_unify_nom/6, xa_vlu_eval_append/3, xa_vlu_eval_push/4, xa_vlu_push_chk_elem/6, xa_vlu_chk_idx_arg/4, xa_vlu_eval_slice/7, xa_vlu_eval_bi/7, xa_vlu_mono_vec_kind/1, xa_vlu_mono_chk_bi/5]).
+-export([xa_vlu_subst_work/2, xa_vlu_subst_work_n/3, xa_vlu_subst_terms/4, xa_vlu_deref_len/2, xa_vlu_fresh_len/4, xa_vlu_fresh_terms/5, xa_vlu_inst_poly_len/4, xa_vlu_inst_poly_terms/5, xa_vlu_len_has_uv_ge_p/3, xa_vlu_terms_uv_ge_p/2, xa_vlu_len_has_uv_in_p/2, xa_vlu_terms_uv_in_p/2, xa_vlu_push_vars/2, xa_vlu_tmap_names/2, xa_vlu_tmap_names_loop/3, xa_vlu_note_tmap_names/2, xa_vlu_uv_disp_name/2, xa_vlu_map_disp_terms/3, xa_vlu_fmt_slot/2, xa_vlu_fmt_len/2, xa_vlu_type_has_vn_p/2, xa_vlu_has_vn_loop/3, xa_vlu_widen_call_ret/2, xa_vlu_widen_vn_eval/3, xa_vlu_widen_vn_cont/3, xa_vlu_facts/1, xa_vlu_add_fact/2, xa_vlu_param_facts/2, xa_vlu_ret_facts/2, xa_vlu_ret_or_facts/2, xa_vlu_with_facts/3, xa_vlu_tx_open/1, xa_vlu_tx_restore/2, xa_vlu_tx_add/3, xa_vlu_tx_absorb_len/2, xa_vlu_tx_absorb_terms/2, xa_vlu_tx_absorb_slot/2, xa_vlu_tx_absorb_type/2, xa_vlu_tx_absorb_loop/4, xa_vlu_div_exact/2, xa_vlu_div_terms/3, xa_vlu_split_flex/3, xa_vlu_solve_one_var/5, xa_vlu_solve_pass/5, xa_vlu_solve_fix/3, xa_vlu_any_absorbed_p/2, xa_vlu_chk_rem/3, xa_vlu_or_has_vn_p/2, xa_vlu_abs_merge/2, xa_vlu_abs_merge_ks/2, xa_vlu_strip_branches/2, xa_vlu_or_some_probe/6, xa_vlu_or_some/4, xa_vlu_filter_branches/6, xa_vlu_pick_disj/9, xa_vlu_push_branch_states/7, xa_vlu_replay_pairs/2, xa_vlu_search_disjs/3, xa_vlu_tx_commit/1, xa_vlu_tx_trial_ok_p/1, xa_vlu_tx_raise/2, xa_vlu_tx_commit_or_raise/1, xa_vlu_chk_arg_pairs_tmap/6, xa_vlu_apply_unk_tail/4, xa_vlu_apply_vn/7, xa_vlu_unshadowed_bi_p/3, xa_vlu_len_bi_kind/1, xa_vlu_var_vec_len/4, xa_vlu_len_expr/4, xa_vlu_le_eval/7, xa_vlu_le_cont/7, xa_vlu_env_bind_len/7, xa_vlu_bi_p/2, xa_vlu_or_vec_info/4, xa_vlu_vec_info/2, xa_vlu_tuple_elem/2, xa_vlu_tuple_elem_loop/3, xa_vlu_mk_vec_res/4, xa_vlu_elem_unify_nom/6, xa_vlu_eval_append/3, xa_vlu_eval_push/4, xa_vlu_push_chk_elem/6, xa_vlu_chk_idx_arg/4, xa_vlu_eval_slice/7, xa_vlu_eval_bi/7, xa_vlu_tp_operands/4, xa_vlu_tp_neg_chk/4, xa_vlu_mono_vec_kind/1, xa_vlu_mono_chk_bi/5]).
 
 %% Expands a length slot under `subst` into a bounded work form `(list c0 terms)`
 %% for solving and canonicalization; returns `nil` on budget overflow or unknown `nil`.
@@ -196,7 +196,7 @@ xa_vlu_tmap_names_loop(Ks, Tmap, Acc) ->
                 al_cdr(Ks),
                 Tmap,
                 case al_truthy(xa_vecn_len_var_p(V)) of
-                    true -> xa_avl_put(xa_gtyp_uv_key(al_nth(1, V)), Nm, Acc);
+                    true -> xa_avl_put(xa_gtyp_uv_key(al_nth(1, V)), xa_gtyp_lr_plain(Nm), Acc);
                     false -> Acc
                 end
             )
@@ -1228,7 +1228,7 @@ xa_vlu_apply_vn(Hn, Ft0, ArgsOrig, ArgVals, Env, State, Dyn) ->
     case al_truthy(al_nth(3, Ap)) of
         true -> xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, al_nth(2, Ap));
         false ->
-            Dyn1 = xa_gtyp_chk_apply_claims(al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap)),
+            Dyn1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap)),
             Npre = case al_pairp(al_cdr(ArgVals)) of
                 true -> (xa_list_len(al_cdr(ArgVals)) - 1);
                 false -> 0
@@ -1878,14 +1878,53 @@ end, Dyn1);
             end
     end.
 
-%% Dispatches the six Wave-T21 length-aware vector builtins in the generic checker.
+%% Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
+%% operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
+%% negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
+%% `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
+%% bare `vec`.
 xa_vlu_eval_bi(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
-    case ((Hn =:= "vec-append") andalso (Argc =:= 2)) of
+    Tps = xa_vlu_tp_operands(Hn, Argc, ArgVals, al_car(Dyn)),
+    _Ng = xa_vlu_tp_neg_chk(Hn, Tps, State, Dyn),
+    Res = case ((Hn =:= "vec-append") andalso (Argc =:= 2)) of
         true -> xa_vlu_eval_append(ArgVals, State, Dyn);
         false -> case ((Hn =:= "vec-push") andalso (Argc =:= 2)) of
             true -> xa_vlu_eval_push(ArgsOrig, ArgVals, State, Dyn);
             false -> xa_vlu_eval_slice(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn)
         end
+    end,
+    case ((is_list(Tps) andalso Tps =/= []) andalso
+        al_truthy(al_at(State, 10)) andalso
+        (not (al_car(Res) =:= "__err__"))) of
+        true -> al_cons(xa_gtyp_tp_derived(al_car(Tps), "#vx", "vec"), al_cdr(Res));
+        false -> Res
+    end.
+
+%% The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
+%% vector of `vec-append`.
+xa_vlu_tp_operands(Hn, Argc, ArgVals, Subst) ->
+    D0 = xa_gtyp_deref(al_nth(0, ArgVals), Subst),
+    D1 = case ((Hn =:= "vec-append") andalso (Argc =:= 2)) of
+        true -> xa_gtyp_deref(al_nth(1, ArgVals), Subst);
+        false -> nil
+    end,
+    R1 = case al_truthy(xa_gtyp_vec_tp_p(D1)) of
+        true -> [D1];
+        false -> nil
+    end,
+    case al_truthy(xa_gtyp_vec_tp_p(D0)) of
+        true -> al_cons(D0, R1);
+        false -> R1
+    end.
+
+%% Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
+%% effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
+xa_vlu_tp_neg_chk(Hn, Tps, State, Dyn) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> true;
+        false ->
+            _R = xa_gtyp_vecref_neg_chk(Hn, al_car(Tps), nil, State, al_cons(nil, Dyn)),
+            xa_vlu_tp_neg_chk(Hn, al_cdr(Tps), State, Dyn)
     end.
 
 %% Maps a mono-checker type code to its vector family string, `'unk`, or `'bad`.

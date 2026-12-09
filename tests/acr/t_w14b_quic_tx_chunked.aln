@@ -1,0 +1,371 @@
+;;; O(1) chunked QUIC send queue: STREAM frame carving across chunk boundaries for 1, 7, 1137 and 1200 byte payload
+;;; rooms, empty writes, a FIN-only trailing write, RESET_STREAM dropping queued chunks, stream and connection flow
+;;; credit, abort-stream parity, linear scaling of the queue, and multi-MiB streams over live QUIC and HTTP/3.
+(import acr_quic :as q)
+(import acr_h3 :as h3)
+(import acr_quic_wire :as w)
+(import acr_quic_tx :as qtx)
+
+;; Stop on the first failed assertion so one broken frame cannot be hidden by later ones.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "w14b: " label))))
+
+;; Require setup or request success before using its result.
+(def- (need a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "w14b: " label)) v))
+
+;; 64 KiB of pseudo-random bytes: a SHA-256 chain, so every chunk carved from it is distinct.
+(def- noise-loop ((h str) (left i64) (acc (list str))) -> str
+  (if (fx= left 0) (bytes-concat acc) (noise-loop (sha256 h) (fx- left 1) (cons h acc))))
+
+;; The shared 64 KiB source every test chunk is cut from.
+(def- noise () -> str (noise-loop (sha256 "w14b") 2048 nil))
+
+;; Chunk i of size n from src (n <= 32768): a window starting at a per-chunk offset.
+(def- chunk ((src str) (i i64) (n i64)) -> str
+  (let ((o (fxmod (fx* i 4099) 32768))) (sub src o (fx+ o n))))
+
+;; Chunks base, base+1, ... prepended to acc until k are taken, then put in order.
+(def- chunks-loop ((src str) (base i64) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx= k 0) (reverse acc) (chunks-loop src (fx+ base 1) (fx- k 1) n (cons (chunk src base n) acc))))
+
+;; k chunks of n bytes each, the i-th one being chunk base + i.
+(def- chunks ((src str) (base i64) (k i64) (n i64)) -> (list str) (chunks-loop src base k n nil))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure send-queue checks
+;; ---------------------------------------------------------------------------
+
+;; Connection flow state with peer-max-data credit cmax and nothing sent yet.
+(def- flow ((cmax i64)) -> w/QFlow
+  (w/make-qflow cmax 0 65536 0 0 0 0 0 0 0 0 0 0 0 100 100 0 0 2 nil nil 1200))
+
+;; STREAM frame header bytes fill-one-stream reserves for sid at offset off.
+(def- hdr ((sid i64) (off i64)) -> i64
+  (fx+ 3 (fx+ (w/vlq-len sid) (if (fx> off 0) (w/vlq-len off) 0))))
+
+;; Append every chunk of xs (FIN on the last when fin).
+(def- append-all ((st w/QStream) (xs (list str)) (fin bool)) -> w/QStream
+  (if (null xs) st (append-all (qtx/stream-append-tx st (car xs) (and fin (null (cdr xs)))) (cdr xs) fin)))
+
+;; Total length of xs.
+(def- total ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (len (car xs))))))
+
+;; A drained stream: final stream and flow state, payload pieces (reversed), frames carved and frames with FIN.
+(struct Drained (st w/QStream) (fl w/QFlow) (pieces (list str)) (frames i64) (fins i64))
+
+;; Carve frames of at most k payload bytes until the stream stops making progress, checking every frame: it starts
+;; at the stream's send offset, carries min(k, unsent) bytes (credit allowing), and only the last one carries FIN.
+(def- drain ((st w/QStream) (fl w/QFlow) (sid i64) (k i64) (acc (list str)) (frames i64) (fins i64)) -> Drained
+  (let* ((off (w/qstream-tx-off st))
+         (un (w/qstream-tx-unsent st))
+         (credit (w/imin (fx- (w/qstream-tx-max st) off) (fx- (w/qflow-peer-max-data fl) (w/qflow-tx-data fl))))
+         (fs (qtx/fill-one-stream st fl sid (fx+ k (hdr sid off)))))
+    (if (not (qtx/fillstep-ok fs)) (make-drained st fl acc frames fins)
+      (let* ((d (qtx/fillstep-data fs))
+             (st2 (qtx/fillstep-st fs)))
+        (check (cat "frame offset at " (str off)) (fx= (qtx/fillstep-off fs) off))
+        (check (cat "frame size at " (str off) " room " (str k)) (fx= (len d) (w/imin k (w/imin un credit))))
+        (check "unsent bytes shrink by the frame" (fx= (w/qstream-tx-unsent st2) (fx- un (len d))))
+        (check "send offset advances by the frame" (fx= (w/qstream-tx-off st2) (fx+ off (len d))))
+        (check "flow accounting matches" (fx= (w/qflow-tx-data (qtx/fillstep-fl fs)) (fx+ (w/qflow-tx-data fl) (len d))))
+        (check "FIN only on the frame draining the queue" (or (not (qtx/fillstep-fin fs)) (fx= (w/qstream-tx-unsent st2) 0)))
+        (check "frame size accounting" (fx= (qtx/fillstep-used fs) (fx+ (hdr sid off) (len d))))
+        (check "more flag matches stream-sendable" (eq (qtx/fillstep-more fs) (w/stream-sendable st2)))
+        (drain st2 (qtx/fillstep-fl fs) sid k (cons d acc) (fx+ frames 1) (fx+ fins (if (qtx/fillstep-fin fs) 1 0)))))))
+
+;; Chunks with empty writes and sizes around every room: 0, 1, 3, 1136, 1137, 1138, 1200, 5000 and 7 bytes.
+(def- mixed ((src str)) -> (list str)
+  (list "" (chunk src 1 1) (chunk src 2 3) "" (chunk src 3 1136) (chunk src 4 1137) (chunk src 5 1138) ""
+        (chunk src 6 1200) (chunk src 7 5000) (chunk src 8 7) ""))
+
+;; Queue xs with FIN, drain it at payload room k and check the payload, the single FIN and the drained state.
+(def- room-case ((src str) (xs (list str)) (k i64)) -> i64
+  (let* ((st0 (append-all (w/new-stream 4 1000000000 65536) xs t))
+         (_q (check "queued bytes counted" (fx= (w/qstream-tx-unsent st0) (total xs 0))))
+         (dr (drain st0 (flow 1000000000) 4 k nil 0 0))
+         (st (drained-st dr))
+         (got (bytes-concat (reverse (drained-pieces dr)))))
+    (check (cat "room " (str k) ": payload is byte-exact") (equal got (bytes-concat xs)))
+    (check (cat "room " (str k) ": exactly one FIN") (fx= (drained-fins dr) 1))
+    (check (cat "room " (str k) ": drained, FIN sent, nothing left") (and (w/stream-tx-done st) (not (w/stream-sendable st))))
+    (check (cat "room " (str k) ": queue emptied") (and (null (w/qstream-tx-q st)) (null (w/qstream-tx-rq st)) (fx= (len (w/qstream-tx-head st)) 0)))
+    (drained-frames dr)))
+
+;; Interleave appends with frames: append chunk i, carve up to two frames, repeat, then drain; byte-exact at k.
+(def- interleave ((st w/QStream) (fl w/QFlow) (xs (list str)) (k i64) (acc (list str))) -> (pair w/QStream (list str))
+  (if (null xs)
+    (let ((dr (drain (qtx/stream-append-tx st "" t) fl 0 k acc 0 0))) (cons (drained-st dr) (drained-pieces dr)))
+    (let* ((st1 (qtx/stream-append-tx st (car xs) nil))
+           (d1 (drain-n st1 fl k 2 acc)))
+      (interleave (car d1) (car (cdr d1)) (cdr xs) k (cdr (cdr d1))))))
+
+;; Carve at most n frames of room k, returning (stream . (flow . pieces)).
+(def- drain-n ((st w/QStream) (fl w/QFlow) (k i64) (n i64) (acc (list str))) -> (pair w/QStream (pair w/QFlow (list str)))
+  (let ((fs (qtx/fill-one-stream st fl 0 (fx+ k (hdr 0 (w/qstream-tx-off st))))))
+    (if (or (fx= n 0) (not (qtx/fillstep-ok fs))) (cons st (cons fl acc))
+      (drain-n (qtx/fillstep-st fs) (qtx/fillstep-fl fs) k (fx- n 1) (cons (qtx/fillstep-data fs) acc)))))
+
+;; FIN-only trailing write, a room below the header, RESET_STREAM dropping queued chunks, flow credit limits.
+(def- edge-checks ((src str)) -> i64
+  (let* ((xs (chunks src 20 3 900))
+         (a (drain (append-all (w/new-stream 0 1000000 65536) xs nil) (flow 1000000) 0 1137 nil 0 0))
+         (sa (drained-st a))
+         (_n (check "all data sent, no FIN yet" (and (fx= (w/qstream-tx-unsent sa) 0) (not (w/qstream-tx-fin-sent sa)))))
+         (fo (qtx/stream-append-tx sa "" t))
+         (_s (check "a FIN-only write makes the stream sendable" (w/stream-sendable fo)))
+         (_e (fin-only-checks sa fo (drained-fl a)))
+         (ff (qtx/fill-one-stream fo (drained-fl a) 0 1200))
+         (_f (check "FIN-only frame: empty payload at the final offset"
+               (and (qtx/fillstep-ok ff) (qtx/fillstep-fin ff) (fx= (len (qtx/fillstep-data ff)) 0)
+                    (fx= (qtx/fillstep-off ff) 2700) (w/stream-tx-done (qtx/fillstep-st ff)))))
+         (busy (append-all (w/new-stream 0 1000000 65536) xs t))
+         (tiny (qtx/fill-one-stream busy (flow 1000000) 0 3))
+         (_t (check "a room below the frame header carves nothing" (and (not (qtx/fillstep-ok tiny)) (eq (qtx/fillstep-st tiny) busy))))
+         (p1 (qtx/fill-one-stream busy (flow 1000000) 0 1000))
+         (rs (qtx/stream-reset-tx (qtx/fillstep-st p1)))
+         (_r (check "RESET_STREAM drops every queued chunk and keeps the final size"
+               (and (w/qstream-tx-reset rs) (fx= (w/qstream-tx-unsent rs) 0) (null (w/qstream-tx-q rs)) (null (w/qstream-tx-rq rs))
+                    (fx= (w/qstream-tx-off rs) (len (qtx/fillstep-data p1))) (not (w/stream-sendable rs))
+                    (not (qtx/fillstep-ok (qtx/fill-one-stream rs (flow 1000000) 0 1200))))))
+         (lim (drain (append-all (w/new-stream 0 2000 65536) xs t) (flow 1000000) 0 1200 nil 0 0))
+         (_l (check "stream credit stops the queue at tx-max with FIN unsent"
+               (and (fx= (w/qstream-tx-off (drained-st lim)) 2000) (fx= (w/qstream-tx-unsent (drained-st lim)) 700)
+                    (fx= (drained-fins lim) 0) (w/stream-sendable (drained-st lim)))))
+         (more (drain (w/qstream-with-tx-max (drained-st lim) 1000000) (drained-fl lim) 0 1200 (drained-pieces lim) 0 0))
+         (_m (check "MAX_STREAM_DATA resumes the queue byte-exact"
+               (and (equal (bytes-concat (reverse (drained-pieces more))) (bytes-concat xs)) (fx= (drained-fins more) 1))))
+         (cl (drain (append-all (w/new-stream 0 1000000 65536) xs t) (flow 1500) 0 1200 nil 0 0))
+         (_c (check "connection credit stops the queue at MAX_DATA" (fx= (w/qflow-tx-data (drained-fl cl)) 1500)))
+         (iv (interleave (w/new-stream 0 1000000000 65536) (flow 1000000000) (chunks src 30 40 1500) 1137 nil))
+         (_i (check "interleaved appends and frames are byte-exact"
+               (and (equal (bytes-concat (reverse (cdr iv))) (bytes-concat (chunks src 30 40 1500))) (w/stream-tx-done (car iv))))))
+    (fx+ (drained-frames more) (len (cdr iv)))))
+
+;; A pending FIN-only frame never fits below its header (FIN stays unsent) and fits exactly at it; empty writes
+;; latch FIN and return the stream itself when nothing changes.
+(def- fin-only-checks ((sa w/QStream) (fo w/QStream) (fl w/QFlow)) -> i64
+  (let ((h (hdr 0 (w/qstream-tx-off fo))))
+    (check "FIN-only header is 6 bytes at offset 2700" (fx= h 6))
+    (check "FIN-only frame below its header carves nothing and keeps FIN unsent"
+      (all-rooms-refused fo fl (list 0 3 (fx- h 1))))
+    (let ((fx (qtx/fill-one-stream fo fl 0 h)))
+      (check "FIN-only frame fits exactly at its header"
+        (and (qtx/fillstep-ok fx) (qtx/fillstep-fin fx) (fx= (qtx/fillstep-used fx) h)
+             (w/qstream-tx-fin-sent (qtx/fillstep-st fx)))))
+    (check "an empty write without FIN keeps a requested FIN"
+      (let ((s2 (qtx/stream-append-tx fo "" nil))) (and (eq s2 fo) (w/qstream-tx-fin s2))))
+    (check "a repeated FIN-only write returns the stream itself" (eq (qtx/stream-append-tx fo "" t) fo))
+    (check "an empty write without FIN on an open stream returns it unchanged"
+      (let ((s3 (qtx/stream-append-tx sa "" nil))) (and (eq s3 sa) (not (w/qstream-tx-fin s3)))))
+    (check "FIN latches across a later data write"
+      (w/qstream-tx-fin (qtx/stream-append-tx (qtx/stream-append-tx (w/new-stream 0 1000 1000) "ab" t) "cd" nil)))
+    h))
+
+;; Every room in ks refuses the FIN-only stream fo, leaving it untouched with FIN unsent.
+(def- all-rooms-refused ((fo w/QStream) (fl w/QFlow) (ks (list i64))) -> bool
+  (if (null ks) t
+    (let ((fs (qtx/fill-one-stream fo fl 0 (car ks))))
+      (and (not (qtx/fillstep-ok fs)) (eq (qtx/fillstep-st fs) fo) (fx= (qtx/fillstep-used fs) 0)
+           (not (w/qstream-tx-fin-sent (qtx/fillstep-st fs))) (all-rooms-refused fo fl (cdr ks))))))
+
+;; abort-stream parity with Wave 13H: RESET_STREAM (4) only while bytes or FIN are unsent, STOP_SENDING (5) once.
+(def- abort-checks () -> i64
+  (let* ((cfg (q/quic-config-with-windows (q/quic-client-config "pin" "h3") 65536 65536))
+         (done (frame-types (q/quic-debug-abort cfg t t 60000) nil))
+         (open (frame-types (q/quic-debug-abort cfg nil t 60000) nil)))
+    (check "abort after FIN sent and tx-unsent 0: no RESET_STREAM" (and (fx= (count-of done 4 0) 0) (fx= (count-of done 5 0) 1)))
+    (check "abort with queued bytes: one RESET_STREAM" (and (fx= (count-of open 4 0) 1) (fx= (count-of open 5 0) 1)))
+    (fx+ (len done) (len open))))
+
+;; Frame type bytes of fs in queue order.
+(def- frame-types ((fs (list q/QFrame)) (acc (list i64))) -> (list i64)
+  (if (null fs) (reverse acc) (frame-types (cdr fs) (cons (byte (q/quic-encode-frame (car fs)) 0) acc))))
+
+;; Occurrences of x in xs.
+(def- count-of ((xs (list i64)) (x i64) (acc i64)) -> i64
+  (if (null xs) acc (count-of (cdr xs) x (if (fx= (car xs) x) (fx+ acc 1) acc))))
+
+;; Nanoseconds to queue xs one write at a time, interleaved with 1137-byte frames as a cwnd-limited sender would,
+;; then drain everything; checks the byte count.
+(def- queue-ns ((xs (list str))) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (iv (interleave (w/new-stream 0 1000000000000 65536) (flow 1000000000000) xs 1137 nil))
+         (ns (fx- (sys-time-ns) t0)))
+    (check "scaling payload size" (fx= (total (cdr iv) 0) (total xs 0)))
+    ns))
+
+;; Best of n timings of queue-ns.
+(def- best-ns ((xs (list str)) (n i64) (best i64)) -> i64 !io
+  (if (fx= n 0) best (let ((v (queue-ns xs))) (best-ns xs (fx- n 1) (if (or (fx< best 0) (fx< v best)) v best)))))
+
+;; 4x the data must cost well under the 16x a quadratic append or slice would: returns the ratio x10.
+(def- scaling-check ((src str)) -> i64 !io
+  (let* ((small (best-ns (chunks src 0 64 8192) 3 -1))
+         (big (best-ns (chunks src 0 256 8192) 3 -1))
+         (r10 (fx/ (fx* big 10) (w/imax small 1))))
+    (check (cat "256 x 8 KiB queue costs " (str r10) "/10 x 64 x 8 KiB (limit 10x)") (fx<= r10 100))
+    r10))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+
+;; Tree of packets numbered pns (send time = number, size 1).
+(def- sn-build ((pns (list i64)) (st (w/SentTree i64))) -> (w/SentTree i64)
+  (if (null pns) st (sn-build (cdr pns) (w/sn-put st (w/make-qsent (car pns) (car pns) 1 nil)))))
+
+;; n pseudo-random packet numbers in [-500, 4500) from seed x, plus both fixnum extremes and their neighbours.
+(def- pn-keys ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) (append (list -1152921504606846976 -1152921504606846975 1152921504606846974 1152921504606846975) acc)
+    (pn-keys (lcg x) (fx- n 1) (cons (fx- (fxmod x 5000) 500) acc))))
+
+;; n pseudo-random (hi . lo) ranges (some malformed lo > hi) from seed x, plus by x mod 3 one range reaching a fixnum
+;; extreme but stopping one short of the other.
+(def- pn-ranges ((x i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx= n 0)
+    (case (fxmod x 3)
+      (0 (cons (cons 1152921504606846974 -1152921504606846976) acc))
+      (1 (cons (cons 1152921504606846975 -1152921504606846975) acc))
+      (t acc))
+    (let ((y (lcg x))) (pn-ranges (lcg y) (fx- n 1) (cons (cons (fx- (fxmod x 5200) 600) (fx- (fxmod y 5200) 700)) acc)))))
+
+;; True when pn lies in some (hi . lo) range of rs.
+(def- in-any ((rs (list (pair i64 i64))) (pn i64)) -> bool
+  (and (not (null rs)) (or (and (fx<= (cdr (car rs)) pn) (fx<= pn (car (car rs)))) (in-any (cdr rs) pn))))
+
+;; Packet numbers of ps not covered by rs, in order.
+(def- survivors ((ps (list (w/QSent i64))) (rs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (null ps) (reverse acc)
+    (survivors (cdr ps) rs (if (in-any rs (w/qsent-pn (car ps))) acc (cons (w/qsent-pn (car ps)) acc)))))
+
+;; Packet numbers of ps, in order.
+(def- pns-of ((ps (list (w/QSent i64))) (acc (list i64))) -> (list i64)
+  (if (null ps) (reverse acc) (pns-of (cdr ps) (cons (w/qsent-pn (car ps)) acc))))
+
+;; ACK range cuts against a membership model: k random trees and range sets, each cut leaving exactly the uncovered
+;; packets with the cached count and latest send time intact, and acked-packets agreeing on what was removed.
+(def- sent-checks ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc
+    (let* ((st (sn-build (pn-keys x 300 nil) (w/SnTip)))
+           (rs (pn-ranges (lcg (fx+ x 7)) (fx+ 1 (fxmod x 9)) nil))
+           (cut (w/sn-del-acked st rs))
+           (left (pns-of (w/sn-all cut nil) nil))
+           (want (survivors (w/sn-all st nil) rs nil)))
+      (check (cat "SentTree range cut " (str k) " leaves exactly the unacknowledged packets") (equal left want))
+      (check "SentTree cached count after the cut" (fx= (w/sn-count cut) (len want)))
+      (check "acked-packets matches the cut" (fx= (len (w/acked-packets st rs)) (fx- (w/sn-count st) (len want))))
+      (check "SentTree cached latest send time after the cut"
+        (fx= (w/sn-tmax cut) (if (null left) -1 (w/imax -1 (car left)))))
+      (sent-checks (lcg (lcg x)) (fx- k 1) (fx+ acc (len want))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Live QUIC and HTTP/3 transfers
+;; ---------------------------------------------------------------------------
+
+;; A received stream: its SHA-256, byte count and whether it ended with FIN.
+(data Report (Got (sid i64) (hash str) (n i64) (fin bool)))
+
+;; Read sid to FIN, returning (pieces reversed . fin).
+(def- read-all ((c q/QuicConn) (sid i64) (acc (list str))) -> (pair (list str) bool) (!io !actors)
+  (let ((r (q/quic-stream-recv c sid 20000)))
+    (cond
+      ((null r) (cons acc nil))
+      ((cdr r) (cons (cons (car r) acc) t))
+      (t (read-all c sid (cons (car r) acc))))))
+
+;; Server: accept one connection, then report every bidi stream it reads to FIN to the test actor.
+(def- sink ((l q/QuicListener) (n i64) (to (pid Report))) -> bool (!io !actors)
+  (let ((c (need "sink accept" (q/quic-accept l 20000)))) (sink-streams c n to)))
+
+;; Report n client streams.
+(def- sink-streams ((c q/QuicConn) (n i64) (to (pid Report))) -> bool (!io !actors)
+  (if (fx= n 0) (progn (recv-match ((:after 5000) t)))
+    (let ((sid (q/quic-accept-stream c 20000)))
+      (if (fx< sid 0) (progn (send to (Got -1 "" 0 nil)) nil)
+        (let* ((r (read-all c sid nil)) (body (bytes-concat (reverse (car r)))))
+          (send to (Got sid (sha256 body) (len body) (cdr r)))
+          (sink-streams c (fx- n 1) to))))))
+
+;; Queue every chunk of xs on sid with quic-stream-send-async; fin-last puts FIN on the last chunk, otherwise a
+;; separate empty FIN-only write follows.
+(def- send-all ((c q/QuicConn) (sid i64) (xs (list str)) (fin-last bool)) -> bool (!io !actors)
+  (cond
+    ((null xs) (q/quic-stream-send c sid "" t))
+    ((and fin-last (null (cdr xs))) (q/quic-stream-send-async c sid (car xs) t))
+    (t (q/quic-stream-send-async c sid (car xs) nil) (send-all c sid (cdr xs) fin-last))))
+
+;; Send xs on a fresh bidi stream and wait for the sink's report; returns elapsed ms, checking the SHA-256.
+(def- live-stream ((c q/QuicConn) (label str) (xs (list str)) (fin-last bool)) -> i64 (!io !actors)
+  (let* ((want (bytes-concat xs))
+         (t0 (sys-time-ns))
+         (sid (q/quic-open-stream c t))
+         (_o (check (cat label ": stream opened") (fx>= sid 0)))
+         (_s (check (cat label ": queued") (send-all c sid xs fin-last)))
+         (ms (recv-match
+               ((Got s h n fin)
+                (check (cat label ": " (str n) " of " (str (len want)) " bytes, FIN " (if fin "seen" "missing"))
+                  (and (fx= s sid) fin (fx= n (len want)) (equal h (sha256 want))))
+                (fx/ (fx- (sys-time-ns) t0) 1000000))
+               ((:after 120000) (error (cat "w14b: " label ": timed out"))))))
+    (print (cat "  " label ": " (str (len want)) " B in " (str ms) " ms"))
+    ms))
+
+;; Live QUIC: 256 KiB, then 2 MiB as 256 x 8 KiB twice (FIN-only trailing write) and 1 MiB as 1,000 x 1 KiB (FIN on
+;; the last chunk); 8x the data must take well under the 64x a quadratic send queue would (the old flat buffer took
+;; about 40x). The best of the two 2 MiB runs is used so one scheduling pause cannot fail it. Returns total ms.
+(def- quic-checks ((id q/QuicIdentity) (src str)) -> i64 (!io !actors !fs-ro)
+  (let* ((l (need "listener" (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "w14b"))))
+         (me (self))
+         (_s (spawn (lambda () (sink l 4 me)) nil))
+         (c (need "connect" (q/quic-connect "127.0.0.1" (q/quic-listener-port l) (q/quic-client-config (q/quicidentity-pub id) "w14b") 20000)))
+         (small (live-stream c "QUIC 32 x 8 KiB" (chunks src 100 32 8192) nil))
+         (big1 (live-stream c "QUIC 256 x 8 KiB" (chunks src 200 256 8192) nil))
+         (big2 (live-stream c "QUIC 256 x 8 KiB again" (chunks src 300 256 8192) nil))
+         (big (w/imin big1 big2))
+         (kib (live-stream c "QUIC 1000 x 1 KiB" (chunks src 500 1000 1024) t)))
+    (check (cat "2 MiB took " (str big) " ms vs " (str small) " ms for 256 KiB (limit 24x)") (fx<= big (fx* 24 (w/imax small 5))))
+    (q/quic-close c 0 "done")
+    (q/quic-listener-close l)
+    (fx+ (fx+ small big) kib)))
+
+;; HTTP/3 handler: POST /echo returns the body; GET /big returns 2 MiB made of 256 x 8 KiB chunks.
+(def- handler ((r h3/H3Request)) -> h3/H3Response
+  (let ((p (h3/h3request-path r)))
+    (cond
+      ((and (equal (h3/h3request-method r) "POST") (equal p "/echo")) (h3/make-h3response 200 nil (h3/h3request-body r)))
+      ((equal p "/big") (h3/make-h3response 200 nil (bytes-concat (chunks (noise) 200 256 8192))))
+      (t (h3/make-h3response 404 nil "not found")))))
+
+;; Live HTTP/3: a 2 MiB response (server send queue) and a 1 MiB POST echo (both directions); returns total ms.
+(def- h3-checks ((id q/QuicIdentity) (src str)) -> i64 (!io !actors !fs-ro)
+  (let* ((srv (need "H3 listener" (h3/acr-h3-start "127.0.0.1" 0 (q/quic-server-config id "h3") handler)))
+         (cl (need "H3 client" (h3/acr-h3-connect "127.0.0.1" (h3/acr-h3-port srv) (q/quic-client-config (q/quicidentity-pub id) "h3") 20000)))
+         (t0 (sys-time-ns))
+         (big (need "GET /big" (h3/acr-h3-request cl "GET" "/big" nil "" 120000)))
+         (t1 (sys-time-ns))
+         (body (bytes-concat (chunks src 500 1000 1024)))
+         (echo (need "POST /echo" (h3/acr-h3-request cl "POST" "/echo" nil body 120000)))
+         (t2 (sys-time-ns)))
+    (check "HTTP/3 2 MiB response is byte-exact"
+      (and (fx= (h3/h3response-status big) 200) (equal (sha256 (h3/h3response-body big)) (sha256 (bytes-concat (chunks src 200 256 8192))))))
+    (check "HTTP/3 1 MiB echo is byte-exact" (and (fx= (h3/h3response-status echo) 200) (equal (h3/h3response-body echo) body)))
+    (print (cat "  HTTP/3 GET 2 MiB in " (str (fx/ (fx- t1 t0) 1000000)) " ms, POST echo 1 MiB in " (str (fx/ (fx- t2 t1) 1000000)) " ms"))
+    (check "HTTP/3 shutdown" (and (h3/acr-h3-close cl) (h3/acr-h3-stop srv)))
+    (fx/ (fx- t2 t0) 1000000)))
+
+;; Entry point: pure queue checks first, then live QUIC and HTTP/3 transfers.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro)
+  (let* ((src (noise))
+         (rooms (fx+ (fx+ (room-case src (mixed src) 1) (room-case src (mixed src) 7))
+                     (fx+ (room-case src (mixed src) 1137) (room-case src (mixed src) 1200))))
+         (big-rooms (room-case src (chunks src 40 64 8192) 1137))
+         (edge (edge-checks src))
+         (ab (abort-checks))
+         (sc (scaling-check src))
+         (sn (sent-checks 11 60 0))
+         (id (q/quic-new-identity))
+         (qm (quic-checks id src))
+         (hm (h3-checks id src)))
+    (print (cat "PASS t_w14b_quic_tx_chunked frames=" (str rooms) "," (str big-rooms) " edge=" (str edge) " abort=" (str ab)
+                 " scale-x10=" (str sc) " sent=" (str sn) " quic-ms=" (str qm) " h3-ms=" (str hm)))
+    0))

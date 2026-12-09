@@ -60,6 +60,8 @@
     "async function makeInst() {\n"
     "  const instance = await WebAssembly.instantiate(mod, {});\n"
     "  const e = instance.exports;\n"
+    "  assert.ok(rawBytes.length <= 475000, 'alien_os_live.wasm raw size must stay <= 475000 B, got ' + rawBytes.length);\n"
+    "  assert.ok(e.memory.buffer.byteLength <= 16 * 65536, 'initial linear memory must stay <= 16 pages (1 MiB)');\n"
     "  assert.strictEqual(e.alien_lib_init(), 0);\n"
     "  const writeMem = (str) => {\n"
     "    const b = TE.encode(str);\n"
@@ -114,6 +116,7 @@
   (cat
     "async function testBootAndTamper() {\n"
     "  assert.strictEqual(WebAssembly.Module.imports(mod).length, 0, 'zero external imports');\n"
+    "  assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'name section must be stripped');\n"
     "  const expNames = new Set(WebAssembly.Module.exports(mod).map(x => x.name));\n"
     "  for (const req of ['os_k_boot', 'os_k_exec', 'os_k_read', 'os_k_exec_ep', 'os_k_read_ep']) {\n"
     "    assert(expNames.has(req), 'missing export ' + req);\n"
@@ -416,12 +419,26 @@
     "  assert.strictEqual(Number(e.os_k_exec(bp, BigInt(bad.length))), -1, 'invalid UTF-8 request refused');\n"
     "  e.alien_wasm_free(bp, bad.length);\n"
     "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"principal\":' + '['.repeat(100000) + ']'.repeat(100000) + '}'), -1, 'deep nesting refused');\n"
+    "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"s\":\"x\\\\\"\",\"d\":' + '['.repeat(33) + ']'.repeat(33) + '}'), -1, 'escaped quote + deep nesting refused');\n"
+    "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"s\":\"x\\\\\\\\\",\"d\":' + '['.repeat(33) + ']'.repeat(33) + '}'), -1, 'escaped backslash + deep nesting refused');\n"
+    "  assert.strictEqual(k.kExecRaw('{\"a\":['.repeat(16) + '{}' + ']}'.repeat(16)), -1, 'mixed {/[ nesting depth 33 refused');\n"
+    "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"s\":\"' + 'a'.repeat(524200) + '\"}'), -1, '512 KiB max-wire flat string O(1)-stack refused');\n"
+    "  // Exact depth 32 passes json-depth-ok-p into os-service-exec (commits req_id=3), whereas depth 33 routes via sentinel '{' (-1, uncommitted).\n"
+    "  const d32 = '{\"req_id\":3,\"principal\":' + JSON.stringify(ps.studio) + ',\"op\":\"clock_ns\",\"args\":' + '['.repeat(31) + '1' + ']'.repeat(31) + '}';\n"
+    "  const d33 = '{\"req_id\":4,\"principal\":' + JSON.stringify(ps.studio) + ',\"op\":\"clock_ns\",\"args\":' + '['.repeat(32) + '1' + ']'.repeat(32) + '}';\n"
+    "  assert.strictEqual(k.kExecRaw(d32), 3, 'exact JSON depth 32 accepted by json-depth-ok-p');\n"
+    "  assert.strictEqual(k.kExecRaw(d33), -1, 'exact JSON depth 33 rejected by json-depth-ok-p');\n"
+    "  assert.strictEqual(k.kRead(4).rc, -2, 'depth 33 committed nothing');\n"
+    "  // Brackets and escapes inside string literals + 1 MiB leading whitespace are accepted.\n"
+    "  const brkReq = JSON.stringify({ req_id: 4, principal: ps.studio, op: 'fs_write', args: ['c3', '/work/brk.txt', 'a\\\\\"' + '['.repeat(36), 50, 0, true] });\n"
+    "  assert.strictEqual(k.kExecRaw(brkReq), 4, 'brackets + escaped quote inside string literal accepted');\n"
+    "  assert.strictEqual(JSON.parse(k.kRead(4).text).ok, true, 'brackets string fs_write succeeded');\n"
     "  const bigId = '{\"req_id\":99999999999999999999999,\"principal\":' + JSON.stringify(ps.studio) + ',\"op\":\"yield\",\"args\":[1]}';\n"
     "  assert.strictEqual(k.kExecRaw(bigId), -1, 'oversized req_id refused');\n"
-    "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"req_id\":3,\"principal\":1,\"op\":\"yield\",\"args\":[1]}'), -1, 'duplicate keys refused');\n"
-    "  const req3 = JSON.stringify({ req_id: 3, principal: ps.studio, op: 'clock_ns', args: [] });\n"
-    "  assert.strictEqual(k.kExecRaw(req3), 3, 'next id still accepted after hostile bodies');\n"
-    "  assert.strictEqual(JSON.parse(k.kRead(3).text).output, 6000000, 'hostile bodies never advanced the clock');\n"
+    "  assert.strictEqual(k.kExecRaw('{\"req_id\":5,\"req_id\":5,\"principal\":1,\"op\":\"yield\",\"args\":[1]}'), -1, 'duplicate keys refused');\n"
+    "  const req5 = ' '.repeat(524000) + JSON.stringify({ req_id: 5, principal: ps.studio, op: 'clock_ns', args: [] });\n"
+    "  assert.strictEqual(k.kExecRaw(req5), 5, '512 KiB whitespace O(1)-stack + next id accepted after hostile bodies');\n"
+    "  assert.strictEqual(JSON.parse(k.kRead(5).text).output, 6000000, 'hostile bodies never advanced the clock');\n"
     "  k.freeMem(m);\n"
     "  e.alien_wasm_free(out, 4096);\n"
     "  return probes.length;\n"
@@ -542,8 +559,8 @@
     (if (null work)
       (progn (print-err "FAIL: mktemp-dir failed") 1)
       (let* ((wasm-out (cat work "/alien_os_live.wasm"))
-             (cmd (list (cat root "/build/alien") "--target" "wasm32-web" "-O2" "--lib"
-                        "--lib-dir" (cat root "/lib")
+             (cmd (list (cat root "/build/alien") "--target" "wasm32-web" "-O2" "--lib" "--wasm-strip"
+                        "--wasm-compact" "--wasm-min-pages" "16" "--lib-dir" (cat root "/lib")
                         "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
                         "--out-obj" wasm-out))
              (br (sh/exec-cmd cmd ""))

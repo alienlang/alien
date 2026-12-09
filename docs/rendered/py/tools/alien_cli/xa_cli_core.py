@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 50 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1501,6 +1501,8 @@ def xac_print_help() -> int:
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+    print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
+    xac_print_help_wasm()
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
     print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)")
@@ -1516,6 +1518,7 @@ def xac_print_help() -> int:
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     print("  --check-contracts         Enable runtime requires/ensures contract checks")
+    print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds")
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     print("                            (preserves runtime type/memory safety guards and capability checks)")
     print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
@@ -1562,6 +1565,31 @@ def xac_print_help() -> int:
     print("  --workers <N>             Parallel compile workers for --xao-cache")
     print("  --compiler, --native-compiler <path>")
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+    xac_print_help_run()
+    print("  --help, -h                Show this help message")
+    return 0
+
+# Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+# !caps: !io
+def xac_print_help_wasm() -> int:
+    print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)")
+    print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()")
+    print("                            from top level before the instance is reused")
+    print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)")
+    print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect")
+    print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)")
+    print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
+    print("  --wasm-strip              wasm32: omit the custom name section")
+    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
+    print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+    print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
+    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
+    print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
+    return 0
+
+# Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+# !caps: !io
+def xac_print_help_run() -> int:
     print("")
     print("Execution (--run / --call / --jit-aln):")
     print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT")
@@ -1573,7 +1601,6 @@ def xac_print_help() -> int:
     print("  --bench <N>               Run benchmark loop N iterations")
     print("  --gc-stats                Print GC statistics")
     print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
-    print("  --help, -h                Show this help message")
     return 0
 
 # Construct the initial (empty) CLI options map.
@@ -1628,6 +1655,13 @@ def xac_take_gc_size(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[An
             return cons(None, ("invalid " + flag + " (expected a byte count from 1 to 4294967296): " + raw))
         else:
             return xac_parse_args_loop(tail(rest), map_put(opts, "gc-size", raw))
+
+# Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+def xac_set_fp_contract(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (al_equal(val, "fast") or al_equal(val, "off")):
+        return xac_parse_args_loop(rest, map_put(opts, "fp-contract", val))
+    else:
+        return cons(None, ("invalid --fp-contract value: " + val + " (expected fast or off)"))
 
 # Validate and store a --runtime value ("stock" or "acr") into opts.
 def xac_set_runtime(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
@@ -1802,6 +1836,35 @@ def xac_wasm_target_p(opts: XacOpts) -> bool:
     return (
         al_equal(opts.get("target"), "wasm32-unknown-unknown") or
         al_equal(opts.get("target"), "wasm32-wasi")
+    )
+
+# Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+# -import-memory/-min-pages/-max-pages) is set.
+def xac_wasm_flags_p(opts: XacOpts) -> bool:
+    return al_or(
+        opts.get("wasm-no-eh"),
+        lambda: al_or(
+            opts.get("wasm-no-simd"),
+            lambda: al_or(
+                opts.get("wasm-no-tail-call"),
+                lambda: al_or(
+                    opts.get("wasm-compact"),
+                    lambda: al_or(
+                        opts.get("wasm-strip"),
+                        lambda: al_or(
+                            opts.get("wasm-embedded"),
+                            lambda: al_or(
+                                opts.get("wasm-import-memory"),
+                                lambda: (
+                                    al_bool((not (opts.get("wasm-min-pages") is None))) or
+                                    al_bool((not (opts.get("wasm-max-pages") is None)))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 
 # Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2131,10 +2194,14 @@ def xac_bool_flag_key(a: str) -> Any:
         return "check-only"
     elif al_equal(a, "--check-contracts"):
         return "check-contracts"
+    elif al_equal(a, "--verify-ir"):
+        return "verify-ir"
     elif al_equal(a, "--no-typecheck"):
         return "no-typecheck"
     elif al_equal(a, "--strict-types"):
         return "strict-types"
+    elif al_equal(a, "--strict-c-abi"):
+        return "strict-c-abi"
     elif al_equal(a, "--acr-coop"):
         return "acr-coop"
     elif al_equal(a, "--acr-rt-qos"):
@@ -2143,6 +2210,20 @@ def xac_bool_flag_key(a: str) -> Any:
         return "no-actor-fastpath"
     elif al_equal(a, "--lib"):
         return "lib"
+    elif al_equal(a, "--wasm-no-eh"):
+        return "wasm-no-eh"
+    elif al_equal(a, "--wasm-no-simd"):
+        return "wasm-no-simd"
+    elif al_equal(a, "--wasm-no-tail-call"):
+        return "wasm-no-tail-call"
+    elif al_equal(a, "--wasm-compact"):
+        return "wasm-compact"
+    elif al_equal(a, "--wasm-strip"):
+        return "wasm-strip"
+    elif al_equal(a, "--wasm-import-memory"):
+        return "wasm-import-memory"
+    elif al_equal(a, "--wasm-embedded"):
+        return "wasm-embedded"
     elif al_equal(a, "--auto-xao"):
         return "auto-xao"
     elif al_equal(a, "--raw"):
@@ -2246,6 +2327,18 @@ def xac_str_flag_key(a: str) -> Any:
     else:
         return None
 
+# Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+def xac_take_wasm_pages(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, ("missing value for " + flag + " (expected integer 1..65536)"))
+    else:
+        raw = head(rest)
+        n = xac_parse_uint(raw)
+        if ((not (n is None)) and (n >= 1) and (n <= 65536)):
+            return xac_parse_args_loop(tail(rest), map_put(opts, key, str(n)))
+        else:
+            return cons(None, (flag + " expects a page count from 1 to 65536, got: " + raw))
+
 # Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 # local
 def xac_uint_flag_key(a: str) -> Any:
@@ -2290,12 +2383,18 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_runtime(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--runtime=")):
             return xac_set_runtime(al_sub(a, 10, al_len(a)), rest, opts)
+        elif al_truthy(xac_starts_with_p(a, "--fp-contract=")):
+            return xac_set_fp_contract(al_sub(a, 14, al_len(a)), rest, opts)
         elif al_equal(a, "--acr-workers"):
             return xac_take_acr_workers(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--acr-workers=")):
             return xac_set_acr_workers(al_sub(a, 14, al_len(a)), rest, opts)
         elif al_equal(a, "--target"):
             return xac_take_target(rest, opts)
+        elif al_equal(a, "--wasm-min-pages"):
+            return xac_take_wasm_pages(a, rest, opts, "wasm-min-pages")
+        elif al_equal(a, "--wasm-max-pages"):
+            return xac_take_wasm_pages(a, rest, opts, "wasm-max-pages")
         elif al_equal(a, "--a64-lse"):
             return xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
         elif al_equal(a, "--no-a64-lse"):

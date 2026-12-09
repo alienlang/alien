@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W13-C C3 negative: slot 0 of a fresh struct is replaced (a functional `vec-set` through an untyped alias) before
+;; the call, so the argument has no W1 `shape` witness; the call keeps the checked entry and its struct guard still
+;; rejects the value at -O1 and -O2, while an untouched constructor pair reaches the guard-free twin. A caller that
+;; checks only `vecp`, the length and slot 0 proves no plain-struct layout either (`vecp` also admits raw structs).
+(struct Sc (tag str) (pts i64))
+
+;; Exported loop over two `Sc` parameters.
+(def tot ((a Sc) (b Sc) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (tot a b (fx- n 1) (fx+ acc (fx+ (Sc-pts a) (Sc-pts b))))))
+
+;; Untyped identity, so a forged value can reach the typed entry at runtime.
+(def anyv (x) x)
+
+;; Message of the error `f` raises, else its value.
+(def err-msg (f) !try (at (xa-try f) 1))
+
+;; Replaces slot 0 of a fresh `Sc` before calling the loop.
+(def forged () !try
+  (let ((s (make-Sc "a" 1)))
+    (tot (anyv (vec-set (anyv s) 0 'zz)) (make-Sc "b" 2) 3 0)))
+
+;; Untyped caller whose guards are language-level only (`vecp`, `vec-len`, slot 0), never a `shape` witness.
+(def lang-caller (v)
+  (if (and (vecp v) (fx= (vec-len v) 3) (eq (vec-ref v 0) '__struct_sc)) (tot v v 2 0) -1))
+
+(def main () !try
+  (list (err-msg forged) (tot (make-Sc "c" 1) (make-Sc "d" 2) 3 0) (lang-caller (anyv (make-Sc "e" 4)))
+        (lang-caller (anyv (vec 1 2 3)))))

@@ -45,7 +45,8 @@ extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void)
 extern void isr_21(void), isr_22(void), isr_23(void), isr_24(void), isr_25(void), isr_26(void), isr_27(void);
 extern void isr_28(void), isr_29(void), isr_30(void), isr_31(void);
 extern void isr_48(void), isr_64(void), isr_65(void), isr_255(void), isr_other(void);
-extern u8 u_spin[], u_count[], u_probe[], user_code_start[], ap_tramp_start[];
+extern u8 u_spin[], u_count[], u_probe[], u_dirty_ud[], u_dirty_pf[], u_dirty_gp[], u_umip[], user_code_start[];
+extern u8 ap_tramp_start[];
 extern u8 __kernel_text_start[], __kernel_text_end[], __kernel_ro_end[], __alien_leaves_vma[], __alien_leaves_end[];
 extern u64 kernel_pml4[512], kernel_pdpt[512], kernel_pd[512], kernel_pd_mmio[512];
 extern u32 boot_info;
@@ -63,6 +64,10 @@ extern u8 __image_end[];
 #define KIND_SPIN 1
 #define KIND_COUNT 2
 #define KIND_PROBE 3
+#define KIND_DIRTY_UD 4 /* `witness` domains: AC|DF then #UD, #PF, #GP; SGDT (UMIP witness) */
+#define KIND_DIRTY_PF 5
+#define KIND_DIRTY_GP 6
+#define KIND_UMIP 7
 #define LVT_MASKED 0x10000u
 #define LVT_PERIODIC 0x20000u
 #define UVA(sym) (U_CODE + (u64)((sym) - user_code_start))
@@ -101,6 +106,7 @@ struct percpu {
     volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd;
     volatile u64 cr0, cr4, efer, prot_gen;
     u64 tick_cycles, ticks, shoot_ipis, faults, kicks, dirty_traps;
+    u64 dirty_faults; /* Ring-3 domain faults (not ticks or IPIs) whose saved RFLAGS had both AC and DF set */
 } __attribute__((aligned(64)));
 
 _Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
@@ -137,23 +143,19 @@ void *memcpy(void *dst, const void *src, size_t len) {
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
     return dst;
 }
-static inline void out8(u16 port, u8 v) { __asm__ volatile("outb %0,%1" : : "a"(v), "Nd"(port)); }
-static inline void out16(u16 port, u16 v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(port)); }
-static inline u8 in8(u16 port) {
-    u8 v;
-    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-static inline u16 in16(u16 port) {
-    u16 v;
-    __asm__ volatile("inw %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-static inline u64 rdtsc(void) {
-    u32 lo, hi;
-    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    return ((u64)hi << 32) | lo;
-}
+extern i64 smp_in8(i64 port);
+extern i64 smp_in16(i64 port);
+extern i64 smp_out8(i64 port, i64 val);
+extern i64 smp_out16(i64 port, i64 val);
+extern i64 smp_rdtsc(void);
+extern i64 smp_rdmsr(i64 msr);
+extern i64 smp_wrmsr(i64 msr, i64 val);
+
+static inline void out8(u16 port, u8 v) { (void)smp_out8((i64)port, (i64)v); }
+static inline void out16(u16 port, u16 v) { (void)smp_out16((i64)port, (i64)v); }
+static inline u8 in8(u16 port) { return (u8)smp_in8((i64)port); }
+static inline u16 in16(u16 port) { return (u16)smp_in16((i64)port); }
+static inline u64 rdtsc(void) { return (u64)smp_rdtsc(); }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
 static inline u64 read_rflags(void) {
     u64 f;
@@ -165,14 +167,8 @@ static inline u64 read_rflags(void) {
 static inline void check_entry_flags(void) {
     if (read_rflags() & (RFLAGS_AC | RFLAGS_DF)) __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
 }
-static inline u64 rdmsr(u32 msr) {
-    u32 lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return ((u64)hi << 32) | lo;
-}
-static inline void wrmsr(u32 msr, u64 v) {
-    __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32)));
-}
+static inline u64 rdmsr(u32 msr) { return (u64)smp_rdmsr((i64)msr); }
+static inline void wrmsr(u32 msr, u64 v) { (void)smp_wrmsr((i64)msr, (i64)v); }
 static inline u64 read_cr2(void) {
     u64 v;
     __asm__ volatile("mov %%cr2, %0" : "=r"(v));
@@ -589,8 +585,10 @@ void trap_dispatch(u64 *f) {
         lapic_eoi(LAPIC, LAPIC_LEN);
         if (__atomic_load_n(&percpu[cpu_id()].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 0);
     } else if (vec == VEC_SPURIOUS) {
-    } else if (user && vec < 32 && (DOMAIN_FAULT_VECS >> vec & 1u)) domain_fault(f, vec);
-    else kernel_trap(f);
+    } else if (user && vec < 32 && (DOMAIN_FAULT_VECS >> vec & 1u)) {
+        if ((f[F_RFLAGS] & (RFLAGS_AC | RFLAGS_DF)) == (RFLAGS_AC | RFLAGS_DF)) ++percpu[cpu_id()].dirty_faults;
+        domain_fault(f, vec);
+    } else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
     /* The caller has interrupts disabled until both the timer and accounting are ready. */
@@ -622,12 +620,15 @@ _Noreturn void ap_main(u64 apic) {
 static u8 *dom_base(unsigned d) { return (u8 *)(uintptr_t)(G_DOM_POOL + (u64)d * DOM_BYTES); }
 static u8 *dom_pt(unsigned d) { return dom_base(d) + 0x3000; }
 static u8 *dom_data(unsigned d) { return dom_base(d) + 0x4000; }
+/* Spinning and counting domains start with RFLAGS.AC|DF already set (as their DIRTY_FLAGS prologue sets them), so
+ * every tick that interrupts one is a dirty Ring-3 trap and `sched` can require dirty_traps == ticks - idle_ticks. */
 static void dom_ctx(unsigned d, u8 *entry) {
     u8 *c = st + ST_DOM(d) + D_CTX;
+    int dirty = entry == u_spin || entry == u_count;
     memset(c, 0, CTX_BYTES);
     p64(c, 8 * F_RIP, UVA(entry));
     p64(c, 8 * F_CS, USEL_CODE);
-    p64(c, 8 * F_RFLAGS, 0x202);
+    p64(c, 8 * F_RFLAGS, dirty ? 0x202 | RFLAGS_AC | RFLAGS_DF : 0x202);
     p64(c, 8 * F_RSP, U_DATA + 4096);
     p64(c, 8 * F_SS, USEL_DATA);
 }
@@ -648,7 +649,13 @@ static void dom_create(unsigned d, unsigned kind, u32 aff) {
     p32(e, D_AFF, aff);
     p32(e, D_KIND, kind);
     p64(e, D_CR3, pml4);
-    dom_ctx(d, kind == KIND_SPIN ? u_spin : kind == KIND_PROBE ? u_probe : u_count);
+    dom_ctx(d, kind == KIND_SPIN       ? u_spin
+               : kind == KIND_PROBE    ? u_probe
+               : kind == KIND_DIRTY_UD ? u_dirty_ud
+               : kind == KIND_DIRTY_PF ? u_dirty_pf
+               : kind == KIND_DIRTY_GP ? u_dirty_gp
+               : kind == KIND_UMIP     ? u_umip
+                                       : u_count);
 }
 static void st_reset(void) {
     memset(st, 0, sizeof st);
@@ -656,7 +663,7 @@ static void st_reset(void) {
         p64(st, ST_CPU(c) + P_CUR, (u64)-1);
         p64(st, ST_CPU(c) + P_LAST, (u64)-1);
         percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
-        percpu[c].dirty_traps = 0;
+        percpu[c].dirty_traps = percpu[c].dirty_faults = 0;
     }
 }
 /* Posts a timer start to the APs in `mask` (each programs its own LAPIC) and kicks them out of HLT. */
@@ -1017,6 +1024,64 @@ static void cmd_shoot(u64 iters) {
     print("\n");
 }
 
+/* Checks one `witness` domain's fault record: vector, error code, faulting vCPU 0 and a RIP inside its stub. */
+static int witness_fault_ok(unsigned d, u32 vec, u64 err, u8 *entry) {
+    const u8 *e = st + ST_DOM(d);
+    u64 rip = g64(e, D_FRIP);
+    return g32(e, D_STATE) == DS_FAULTED && g32(e, D_FVEC) == vec && g64(e, D_FERR) == err && g32(e, D_FCPU) == 0 &&
+           rip >= UVA(entry) && rip < UVA(entry) + 16;
+}
+/* Live Ring-3 architectural witness on vCPU 0: three domains set RFLAGS.AC|DF and raise #UD, #PF (read of the
+ * unmapped shared page) and #GP (CPL-3 HLT), and a fourth runs SGDT. Exactly 3 dirty domain faults with
+ * flag_leaks=0 shows the stubs clear AC and DF before any C code; umip_vec is the SGDT fault vector (13 = #GP)
+ * when the live CR4.UMIP is set, else SGDT must store the GDTR and reach #UD (umip_gp=0 umip_vec=0). */
+static void cmd_witness(void) {
+    static const unsigned kinds[4] = {KIND_DIRTY_UD, KIND_DIRTY_PF, KIND_DIRTY_GP, KIND_UMIP};
+    u64 cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    int umip = (cr4 >> 11) & 1;
+    st_reset();
+    for (unsigned d = 0; d < 4; ++d) dom_create(d, kinds[d], 1u); /* zeroes each domain's pages, incl. the GDTR slot */
+    u64 t0 = rdtsc();
+    int faulted = 0;
+    start_timer(&percpu[0], lapic_khz); /* 1 ms quantum on vCPU 0 only */
+    while (!faulted && rdtsc() - t0 < 2000ull * tsc_khz) {
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+        faulted = 1;
+        spin_lock(&sched_lock);
+        for (unsigned d = 0; d < 4; ++d)
+            if (g32(st, ST_DOM(d) + D_STATE) != DS_FAULTED) faulted = 0;
+        spin_unlock(&sched_lock);
+    }
+    spin_lock(&sched_lock);
+    __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
+    spin_unlock(&sched_lock);
+    while (!__atomic_load_n(&percpu[0].stopped, __ATOMIC_ACQUIRE)) __asm__ volatile("sti; hlt; cli" ::: "memory");
+    u32 uvec = g32(st, ST_DOM(3) + D_FVEC);
+    u16 gdt_limit;
+    memcpy(&gdt_limit, dom_data(3) + 0x10, 2);
+    int umip_ok = umip ? witness_fault_ok(3, 13, 0, u_umip) : witness_fault_ok(3, 6, 0, u_umip) && gdt_limit != 0;
+    u64 dirty = percpu[0].dirty_faults, leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
+    int ok = faulted && witness_fault_ok(0, 6, 0, u_dirty_ud) && witness_fault_ok(1, 14, 4, u_dirty_pf) &&
+             g64(st, ST_DOM(1) + D_FCR2) == U_SHARED && witness_fault_ok(2, 13, 0, u_dirty_gp) && umip_ok &&
+             dirty == 3 && leaks == 0 && (cr4 & cr4_prot_bits) == cr4_prot_bits;
+    print(ok ? "witness ok" : "witness fail");
+    kv("cpus", ncpu);
+    kv("dirty_traps", dirty);
+    kv("flag_leaks", leaks);
+    kv("smep", (cr4 >> 20) & 1);
+    kv("smap", (cr4 >> 21) & 1);
+    kv("umip", (u64)umip);
+    kv("umip_gp", (u64)(umip && uvec == 13));
+    kv("umip_vec", umip ? uvec : 0);
+    print(" vecs=");
+    for (unsigned d = 0; d < 4; ++d) {
+        if (d) print(",");
+        num(g32(st, ST_DOM(d) + D_FVEC));
+    }
+    print("\n");
+}
+
 /* ---- Network service ---- */
 static int port_entry(u64 port) {
     for (int i = 0; i < 4; ++i)
@@ -1145,6 +1210,7 @@ static void dispatch(char *line) {
     if (!*cmd) return;
     if (eq(cmd, "smp")) cmd_smp();
     else if (eq(cmd, "prot")) cmd_prot();
+    else if (eq(cmd, "witness")) cmd_witness();
     else if (eq(cmd, "sched")) {
         u64 ms = arg(&rest, 200), n = arg(&rest, 6), q = arg(&rest, 1000);
         cmd_sched(ms, n, q);
@@ -1168,18 +1234,23 @@ static void dispatch(char *line) {
         u64 k = arg(&rest, 9);
         print("io-test: issuing a rejected port access\n");
         while (!(in8(0x3fd) & 0x40)) pause(); /* let the line above reach the VMM first */
+        u8 buf[4];
+        u8 *p = buf;
+        size_t n = 2;
         if (k == 0) (void)in8(0x80);          /* unmodeled port */
         else if (k == 1) (void)in16(0x3f8);   /* COM1 is byte-wide */
         else if (k == 2) (void)in8(G_SHUTDOWN_PORT);
+        else if (k == 3) __asm__ volatile("rep insb" : "+D"(p), "+c"(n) : "d"((u16)0x3f8) : "memory"); /* count 2 */
+        else if (k == 4) out8(0x3fd, 0);      /* LSR is read-only */
         else {
-            print("error: usage: io-test <0|1|2>\n");
+            print("error: usage: io-test <0..4>\n");
             return;
         }
         panic("rejected port access returned");
     } else if (eq(cmd, "halt")) {
         print("halt\n");
         poweroff(0);
-    } else if (eq(cmd, "help")) print("help smp prot sched shoot net netcap trap nmi-test io-test halt\n");
+    } else if (eq(cmd, "help")) print("help smp prot witness sched shoot net netcap trap nmi-test io-test halt\n");
     else print("error: unknown command\n");
 }
 

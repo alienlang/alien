@@ -8,24 +8,52 @@ This directory contains **auto-generated, human-readable views** of Alien's own 
 
 Each language subdirectory mirrors the modular source layout (`src/` excluding assembled `src/xa_compiler_all.aln`, plus `tools/`, `lib/`, and `examples/`):
 
-| Directory | Language | Extension | Notes |
-|---|---|---|---|
-| `py/` | Python 3 (PEP 484) | `.py` | `#` docblocks, `dataclass` structs/ADTs, `match`, `ast.parse`-validated |
-| `js/` | JavaScript (JSDoc) | `.js` | `/** ... */` docblocks, `node --check`-validated |
-| `ts/` | TypeScript | `.ts` | `/** ... */` docblocks, typed interfaces & namespaces |
-| `rust/` | Rust-style | `.rs` | `///` rustdoc comments, `pub enum` / `pub struct` / `match` |
-| `go/` | Go | `.go` | `//` godoc comments, generic structs & sealed interfaces, `gofmt`-validated |
-| `erlang/` | Erlang | `.erl` | `%%` doc comments, `-module`/`-export`/`-record`, tagged-tuple ADTs, native `spawn`/`!`/`receive` |
-| `cpp/` *(opt-in)* | C++20 | `.cpp` | Opt-in via `--langs cpp`; `///` docblocks, `namespace`, `struct`/`std::variant` ADTs, `std::optional`, `g++ -std=c++20`-validated |
+- **`py/`:**
+  - **Language:** Python 3 (PEP 484)
+  - **Extension:** `.py`
+  - **Notes:** `#` docblocks, `dataclass` structs/ADTs, `match`, `ast.parse`-validated
+- **`js/`:**
+  - **Language:** JavaScript (JSDoc)
+  - **Extension:** `.js`
+  - **Notes:** `/** ... */` docblocks, `node --check`-validated
+- **`ts/`:**
+  - **Language:** TypeScript
+  - **Extension:** `.ts`
+  - **Notes:** `/** ... */` docblocks, typed interfaces & namespaces
+- **`rust/`:**
+  - **Language:** Rust-style
+  - **Extension:** `.rs`
+  - **Notes:** `///` rustdoc comments, `pub enum` / `pub struct` / `match`
+- **`go/`:**
+  - **Language:** Go
+  - **Extension:** `.go`
+  - **Notes:** `//` godoc comments, generic structs & sealed interfaces, `gofmt`-validated
+- **`erlang/`:**
+  - **Language:** Erlang
+  - **Extension:** `.erl`
+  - **Notes:** `%%` doc comments, `-module`/`-export`/`-record`, tagged-tuple ADTs, native `spawn`/`!`/`receive`
+- **`cpp/`:**
+  - **Language:** C++20
+  - **Extension:** `.cpp`
+  - **Notes:** `///` docblocks, `namespace`, `struct`/`std::variant` ADTs, `std::optional`, `g++ -std=c++20`-validated
+- **`swift/`:**
+  - **Language:** Swift
+  - **Extension:** `.swift`
+  - **Notes:** `///` docblocks, structs/enums/switch
+- **`kotlin/`:**
+  - **Language:** Kotlin
+  - **Extension:** `.kt`
+  - **Notes:** `/** ... */` KDoc, data classes/sealed interfaces/when
 
 ## Incremental Regeneration
 
 `make all` automatically re-renders any changed `.aln` source files via `./tools/scripts/render-src.aln` (pass `NO_RENDER=1` to skip). You can also invoke it directly:
 
 ```bash
-make render-src                              # incremental update (changed files only, -j 4)
+make render-src                                    # incremental update (changed files only, -j 4)
+RENDER_LANGS="py go" make render-src               # render selected languages via $RENDER_LANGS
 ./tools/scripts/render-src.aln --force -j 8        # force full regeneration
-./tools/scripts/render-src.aln --langs "py go"     # render selected languages only
+./tools/scripts/render-src.aln --langs "py go"     # render selected languages directly
 ```
 
 See [CLI & Tooling: Human Code-Review Rendering](../cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) for details.

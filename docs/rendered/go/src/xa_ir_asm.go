@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -265,6 +265,12 @@ func xaOpIdBad(op string) int64 {
 	panic(alCat("Unknown IR opcode: ", op))
 }
 
+// Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+// negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+func xaX64MirUnknownErr(op any) any {
+	panic(alCat("Unknown x86-64 MIR opcode: ", alStr(op)))
+}
+
 // Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 func xaOpIdA(op string) int64 {
 	if alEqual(op, "add-ri") {
@@ -320,6 +326,8 @@ func xaOpIdC(op string) int64 {
 		return 116
 	} else if alEqual(op, "cvtsd2ss-xx") {
 		return 117
+	} else if alEqual(op, "cmpps-xxi") {
+		return 223
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -489,6 +497,18 @@ func xaOpIdP(op string) int64 {
 		return 157
 	} else if alEqual(op, "pxor-xx") {
 		return 168
+	} else if alEqual(op, "pmaddwd-xx") {
+		return 217
+	} else if alEqual(op, "punpcklbw-xx") {
+		return 218
+	} else if alEqual(op, "punpckhbw-xx") {
+		return 219
+	} else if alEqual(op, "psraw-xi") {
+		return 220
+	} else if alEqual(op, "packssdw-xx") {
+		return 222
+	} else if alEqual(op, "pandn-xx") {
+		return 224
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -534,6 +554,16 @@ func xaOpIdS(op string) int64 {
 		return 159
 	} else if alEqual(op, "sha256msg2-xx") {
 		return 160
+	} else if alEqual(op, "sha1rnds4-xxi") {
+		return 239
+	} else if alEqual(op, "sha1nexte-xx") {
+		return 240
+	} else if alEqual(op, "sha1msg1-xx") {
+		return 241
+	} else if alEqual(op, "sha1msg2-xx") {
+		return 242
+	} else if alEqual(op, "shufps-xxi") {
+		return 221
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -561,6 +591,20 @@ func xaOpIdV(op string) int64 {
 		return 112
 	} else if alEqual(op, "vpxor-yyy") {
 		return 113
+	} else if alEqual(op, "vsubpd-yyy") {
+		return 212
+	} else if alEqual(op, "vdivpd-yyy") {
+		return 213
+	} else if alEqual(op, "vsqrtpd-yy") {
+		return 214
+	} else if alEqual(op, "vfnmadd231sd-xxx") {
+		return 215
+	} else if alEqual(op, "vfnmadd231ss-xxx") {
+		return 216
+	} else if alEqual(op, "vcvtph2ps-xx") {
+		return 225
+	} else if alEqual(op, "vcvtps2ph-xxi") {
+		return 226
 	} else {
 		return xaOpIdV2(op)
 	}
@@ -651,6 +695,8 @@ func xaOpId(op any) int64 {
 		case 100:
 			if alEqual(op, "div-r") {
 				return 65
+			} else if alEqual(op, "div-r32") {
+				return 238
 			} else if alEqual(op, "divsd-xx") {
 				return 89
 			} else if alEqual(op, "divpd-xx") {
@@ -664,6 +710,12 @@ func xaOpId(op any) int64 {
 			} else {
 				return xaOpIdBad(op)
 			}
+		case 104:
+			if alEqual(op, "hlt") {
+				return 237
+			} else {
+				return xaOpIdBad(op)
+			}
 		case 105:
 			if alEqual(op, "imul-rr") {
 				return 37
@@ -673,6 +725,12 @@ func xaOpId(op any) int64 {
 				return 66
 			} else if alEqual(op, "imul-rri") {
 				return 77
+			} else if alEqual(op, "in-al-dx") {
+				return 227
+			} else if alEqual(op, "in-ax-dx") {
+				return 228
+			} else if alEqual(op, "in-eax-dx") {
+				return 229
 			} else {
 				return xaOpIdBad(op)
 			}
@@ -723,6 +781,12 @@ func xaOpId(op any) int64 {
 				return 25
 			} else if alEqual(op, "or-ri") {
 				return 32
+			} else if alEqual(op, "out-dx-al") {
+				return 230
+			} else if alEqual(op, "out-dx-ax") {
+				return 231
+			} else if alEqual(op, "out-dx-eax") {
+				return 232
 			} else {
 				return xaOpIdBad(op)
 			}
@@ -751,6 +815,12 @@ func xaOpId(op any) int64 {
 				return 183
 			} else if alEqual(op, "rdgsbase") {
 				return 177
+			} else if alEqual(op, "rdmsr") {
+				return 233
+			} else if alEqual(op, "rdrand-r") {
+				return 235
+			} else if alEqual(op, "rdseed-r") {
+				return 236
 			} else {
 				return xaOpIdBad(op)
 			}
@@ -779,6 +849,8 @@ func xaOpId(op any) int64 {
 		case 119:
 			if alEqual(op, "wrgsbase") {
 				return 178
+			} else if alEqual(op, "wrmsr") {
+				return 234
 			} else {
 				return xaOpIdBad(op)
 			}
@@ -2392,7 +2464,7 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
 		return nil
 	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == reg)
@@ -2435,7 +2507,7 @@ func xaPeepEflagsDeadP(xs any, depth any) any {
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 196, 197, 56, 70, 71, 135, 136, 142, 150:
+			case 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 196, 197, 210, 211, 56, 70, 71, 135, 136, 142, 150:
 				return xaPeepEflagsDeadP(alTail(xs), alWrap((depth - 1)))
 			default:
 				return nil
@@ -3314,9 +3386,9 @@ func xaGcdMemop(ins any) any {
 		return []any{nth(1, ins), nth(2, ins), 8, 3}
 	case 14:
 		return []any{nth(2, ins), nth(3, ins), 0, 4}
-	case 40, 42, 44, 187, 196, 197, 120, 148:
+	case 40, 42, 44, 187, 196, 197, 210, 120, 148:
 		return []any{nth(2, ins), nil, nil, 5}
-	case 41, 43, 45, 188, 190:
+	case 41, 43, 45, 188, 190, 211:
 		return []any{nth(1, ins), nil, nil, 5}
 	default:
 		return nil
@@ -3327,11 +3399,11 @@ func xaGcdMemop(ins any) any {
 func xaGcdRegpos(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186:
+	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186, 227, 228, 229, 230, 231, 232, 233, 234, 237:
 		return nil
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163:
 		return []any{1, 2}
-	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178:
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
 		return []any{1}
 	case 2, 14, 38, 135, 143:
 		return []any{1}
@@ -3341,13 +3413,15 @@ func xaGcdRegpos(op any) any {
 		return []any{2}
 	case 40, 42, 44, 187, 120, 148:
 		return []any{1, 3}
-	case 196, 197:
+	case 196, 197, 210:
 		return []any{3}
+	case 211:
+		return []any{2}
 	case 41, 43, 45, 188, 190:
 		return []any{2, 3}
 	case 76, 145:
 		return []any{2, 3}
-	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209:
+	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 239, 240, 241, 242:
 		return nil
 	default:
 		return alSym("unk")
@@ -3674,7 +3748,7 @@ func xaGcdFwd(xs any, i any, gen any, kill any, evs any, st any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
-		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207:
+		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 238, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207:
 			if (alEq(alHead(alTail(ins)), 5) || (!(alVecRef(st, 5) == nil))) {
 				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
 			} else {
@@ -4536,8 +4610,10 @@ func xaGasInstLow(op any, ins any) any {
 		return "  rdtsc\n"
 	case 69:
 		return xaCat5("  popcnt ", xaRegName(nth(1, ins)), ", ", xaRegName(nth(2, ins)), "\n")
-	default:
+	case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
+	default:
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -4639,7 +4715,7 @@ func xaGasInstMid(op any, ins any) any {
 	case 109:
 		return xaGasYyy("  vmulpd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 110:
-		return xaGasYyy("  vfmadd231pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+		return xaGasPackedFma("  vfmadd231pd ", ins)
 	case 111:
 		return xaGasYm("  vbroadcastsd ", "qword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 112:
@@ -4665,7 +4741,7 @@ func xaGasInstMid(op any, ins any) any {
 	case 119:
 		return xaGasXx("  mulss ", nth(1, ins), nth(2, ins))
 	default:
-		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -4717,6 +4793,32 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaGasXidx("  movsd ", "qword ptr ", ins)
 	case 197:
 		return xaGasXidx("  movss ", "dword ptr ", ins)
+	case 210, 211:
+		return xaGasVsib(ins)
+	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+		return xaGasFpx(op, ins)
+	case 227:
+		return "  in al, dx\n"
+	case 228:
+		return "  in ax, dx\n"
+	case 229:
+		return "  in eax, dx\n"
+	case 230:
+		return "  out dx, al\n"
+	case 231:
+		return "  out dx, ax\n"
+	case 232:
+		return "  out dx, eax\n"
+	case 233:
+		return "  rdmsr\n"
+	case 234:
+		return "  wrmsr\n"
+	case 235:
+		return xaCat3("  rdrand ", xaRegName(nth(1, ins)), "\n")
+	case 236:
+		return xaCat3("  rdseed ", xaRegName(nth(1, ins)), "\n")
+	case 237:
+		return "  hlt\n"
 	case 191:
 		if pairp(alTail(ins)) {
 			return alCat("  .skip ", alStr(nth(1, ins)), ", 0x90\n")
@@ -4761,7 +4863,7 @@ func xaGasInstHigh(op any, ins any) any {
 	case 124:
 		return xaGasYyy("  vmulps ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 125:
-		return xaGasYyy("  vfmadd231ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+		return xaGasPackedFma("  vfmadd231ps ", ins)
 	case 126:
 		return xaGasYm("  vbroadcastss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 127:
@@ -4840,6 +4942,20 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaGasXx("  sha256msg1 ", nth(1, ins), nth(2, ins))
 	case 160:
 		return xaGasXx("  sha256msg2 ", nth(1, ins), nth(2, ins))
+	case 239:
+		return xaCat5(
+			"  sha1rnds4 ",
+			xaXmmName(nth(1, ins)),
+			", ",
+			xaXmmName(nth(2, ins)),
+			xaCat3(", ", alStr(nth(3, ins)), "\n"),
+		)
+	case 240:
+		return xaGasXx("  sha1nexte ", nth(1, ins), nth(2, ins))
+	case 241:
+		return xaGasXx("  sha1msg1 ", nth(1, ins), nth(2, ins))
+	case 242:
+		return xaGasXx("  sha1msg2 ", nth(1, ins), nth(2, ins))
 	case 161:
 		return xaGasXxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 162:
@@ -4920,6 +5036,14 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaGasXx("  divpd ", nth(1, ins), nth(2, ins))
 	case 209:
 		return xaGasXx("  sqrtpd ", nth(1, ins), nth(2, ins))
+	case 212:
+		return xaGasYyy("  vsubpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 213:
+		return xaGasYyy("  vdivpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 214:
+		return xaCat5("  vsqrtpd ", xaYmmName(nth(1, ins)), ", ", xaYmmName(nth(2, ins)), "\n")
+	case 238:
+		return xaCat3("  div ", xaReg32Name(nth(1, ins)), "\n")
 	case 186:
 		__xar_case_k_2 := nth(1, ins)
 		switch __xar_case_k_2 {
@@ -4932,8 +5056,10 @@ func xaGasInstHigh(op any, ins any) any {
 		default:
 			panic(alCat("xa-gas-inst: invalid fence kind: ", alStr(nth(1, ins))))
 		}
+	case 182:
+		panic("xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object")
 	default:
-		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -4993,6 +5119,39 @@ func xaGasXidx(pfx any, ptr any, ins any) any {
 	return xaCat5(pfx, xaXmmName(nth(1, ins)), alCat(", ", ptr), m, "\n")
 }
 
+// Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
+// movupd / movdqu (xmmword, kinds 0 / 1) or vmovupd / vmovdqu (ymmword, kinds 2 / 3).
+func xaGasVsib(ins any) any {
+	stP := (alHead(ins) == 211)
+	k := nth(6, ins)
+	r := func() any { if alTruthy(stP) { return nth(3, ins) }; return nth(1, ins) }()
+	rn := func() any { if (k >= 2) { return xaYmmName(r) }; return xaXmmName(r) }()
+	m := alCat(func() any { if (k >= 2) { return "ymmword ptr " }; return "xmmword ptr " }(), xaGasIdxmemDisp(
+		func() any { if alTruthy(stP) { return nth(1, ins) }; return nth(2, ins) }(),
+		func() any { if alTruthy(stP) { return nth(2, ins) }; return nth(3, ins) }(),
+		alWrap(alShl(1, nth(5, ins))),
+		nth(4, ins),
+	))
+	mn := func() any {
+		__xar_case_k := k
+		switch __xar_case_k {
+		case 0:
+			return "  movupd "
+		case 1:
+			return "  movdqu "
+		case 2:
+			return "  vmovupd "
+		default:
+			return "  vmovdqu "
+		}
+	}()
+	if alTruthy(stP) {
+		return xaCat5(mn, m, ", ", rn, "\n")
+	} else {
+		return xaCat5(mn, rn, ", ", m, "\n")
+	}
+}
+
 // Render an indexed SIB register-to-memory store with optional displacement in GAS.
 func xaGasXrDisp(pfx any, base any, idx any, sc any, disp any, rname any) any {
 	m := xaGasIdxmemDisp(base, idx, sc, disp)
@@ -5040,6 +5199,58 @@ func xaGasYyy(pfx any, ydst any, ysrc1 any, ysrc2 any) any {
 // Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
 func xaGasXxx(pfx any, dst any, src1 any, src2 any) any {
 	return xaCat5(pfx, xaXmmName(dst), ", ", xaXmmName(src1), xaCat3(", ", xaXmmName(src2), "\n"))
+}
+
+// Packed FMA defaults to YMM for legacy runtime kernels; an explicit zero selects XMM.
+// local
+func xaGasPackedFma(pfx any, ins any) any {
+	d := nth(1, ins)
+	a := nth(2, ins)
+	b := nth(3, ins)
+	if alEqual(nth(4, ins), 0) {
+		return xaGasXxx(pfx, d, a, b)
+	} else {
+		return xaGasYyy(pfx, d, a, b)
+	}
+}
+
+// Render the SIMD forms used by signed dot, scalar negated FMA and F16C conversion.
+func xaGasFpx(op any, ins any) any {
+	d := nth(1, ins)
+	s := nth(2, ins)
+	u := nth(3, ins)
+	pfx := nth(
+		alWrap((op - 215)),
+		[]any{
+			"  vfnmadd231sd ",
+			"  vfnmadd231ss ",
+			"  pmaddwd ",
+			"  punpcklbw ",
+			"  punpckhbw ",
+			"  psraw ",
+			"  shufps ",
+			"  packssdw ",
+			"  cmpps ",
+			"  pandn ",
+			"  vcvtph2ps ",
+			"  vcvtps2ph ",
+		},
+	)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 215, 216:
+		return xaGasXxx(pfx, d, s, u)
+	case 220:
+		return xaCat5(pfx, xaXmmName(d), ", ", alStr(s), "\n")
+	case 221, 223, 226:
+		if ((op == 226) && (!(alEqual(u, 0)))) {
+			panic("vcvtps2ph requires the RNE immediate 0")
+		} else {
+			return alCat(pfx, xaXmmName(d), ", ", xaXmmName(s), ", ", alStr(u), "\n")
+		}
+	default:
+		return xaGasXx(pfx, d, s)
+	}
 }
 
 // Format a generic two-operand Intel-syntax GAS ALU instruction line.

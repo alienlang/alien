@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,6 +14,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
@@ -817,7 +818,7 @@ fn xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag() -> Val {
         vec![sym("lbl"), "r6_tco"],
         vec![sym("stp-pre"), 29, 30, 31, -2],
         vec![sym("mov-rr"), 29, 31],
-        vec![sym("bl"), "rt_str_range_to_sym"],
+        vec![sym("bl"), "rt_b_cons"],
         vec![sym("str-x"), 31, 28, 224],
         vec![sym("ldur-x"), 19, 29, -16],
         vec![sym("mov-rr"), 31, 29],
@@ -841,7 +842,8 @@ fn xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag() -> Val {
     ]
 }
 
-/// Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+/// Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+/// caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 // local
 fn xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco: Val) -> Val {
     let tco_esc_ir = vec![
@@ -849,13 +851,24 @@ fn xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco: Val) -> Val {
         vec![sym("stp-pre"), 29, 30, 31, -2],
         vec![sym("mov-rr"), 29, 31],
         vec![sym("add-i"), 0, 29, 16],
-        vec![sym("bl"), "rt_str_range_to_sym"],
+        vec![sym("bl"), "rt_b_cons"],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let tco_raise_ir = vec![
+        vec![sym("lbl"), "r6_tco_raise"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("bl"), "rt_b_vec_ref"],
+        vec![sym("str-x"), 31, 28, 224],
+        vec![sym("ldur-x"), 19, 29, -16],
         vec![sym("mov-rr"), 31, 29],
         vec![sym("ldp-post"), 29, 30, 31, 2],
         vec![sym("ret")]
     ];
     let tco_esc_out = xa_be_a64_peep_sibling_tco(tco_esc_ir, fr_tco, None, None);
-    tco_esc_out
+    xa_append_fast(tco_esc_out, xa_be_a64_peep_sibling_tco(tco_raise_ir, fr_tco, None, None))
 }
 
 /// Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
@@ -1015,9 +1028,17 @@ fn xa_be_a64_r6_codegen_selftest_cold_call_shrink_wrap(kt_out: Val, tag_out: Val
             (xa_be_a64_ir_count_op_loop(mv_keep_out, sym("str-x"), 0) == 1)
         )
     );
-    let ok_tco = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_out, vec![sym("b"), "rt_str_range_to_sym"]))) {
+    let ok_tco = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_out, vec![sym("b"), "rt_b_cons"]))) {
         if (!(al_truthy(&(xa_be_a64_ir_has_op_p(tco_out, sym("bl")))))) {
-            xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("bl"), "rt_str_range_to_sym"])
+            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("bl"), "rt_b_cons"]))) {
+                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("bl"), "rt_b_vec_ref"]))) {
+                    (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("b"), "rt_b_vec_ref"])))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -4029,6 +4050,218 @@ pub fn xa_be_a64_mmio_selftest() -> Val {
         true
     } else {
         panic!("{}", "a64 selftest: MMIO volatile load/store and hardware I/O fence regression");
+    }
+}
+
+/// AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+/// `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+pub fn xa_be_a64_w13a_fn_src(nm: Val, call: Val, blk_attr: Val) -> Val {
+    concat("(func ", concat(nm, concat(" ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) ", concat("(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) ", concat("(block slow () (attrs ", concat(blk_attr, concat(") ", concat(call, concat(" (jump j r)) ", concat("(block fast () (jump j y)) ", "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))"))))))))))
+}
+
+/// Parsed AIR-L function of xa-be-a64-w13a-fn-src.
+pub fn xa_be_a64_w13a_fn(nm: Val, call: Val, blk_attr: Val) -> Val {
+    tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_be_a64_w13a_fn_src(nm, call, blk_attr)))))
+}
+
+/// MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1.
+pub fn xa_be_a64_w13a_op_flags(blks: Val, i: Val, op: Val) -> Val {
+    if (i >= blks.len()) {
+        -1
+    } else {
+        let r = xa_be_a64_w13a_op_flags_insts((al_vec_ref(blks, i))[4], 0, op);
+        if (r >= 0) {
+            r
+        } else {
+            xa_be_a64_w13a_op_flags(blks, al_wrap((i + 1)), op)
+        }
+    }
+}
+
+/// MIR flags of the first instruction named `op` in minsts from `j`, or -1.
+pub fn xa_be_a64_w13a_op_flags_insts(ms: Val, j: Val, op: Val) -> Val {
+    if (j >= ms.len()) {
+        -1
+    } else if ((al_vec_ref(ms, j))[0] == op) {
+        (al_vec_ref(ms, j))[4]
+    } else {
+        xa_be_a64_w13a_op_flags_insts(ms, al_wrap((j + 1)), op)
+    }
+}
+
+/// MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`.
+pub fn xa_be_a64_w13a_call_flags(f: Val, op: Val, nhr_m: Val) -> Val {
+    let mir = xa_be_a64_build_mir_with_scan_nhr(f, xa_air_ra_target_a64(), HashMap::new(), nhr_m);
+    xa_be_a64_w13a_op_flags((nth(0, mir))[3], 0, op)
+}
+
+/// True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256).
+pub fn xa_be_a64_w13a_csp_is_p(f: Val, op: Val, nhr_m: Val, want_p: Val) -> Val {
+    let fl = xa_be_a64_w13a_call_flags(f, op, nhr_m);
+    if (fl >= 0) {
+        (if al_truthy(&(want_p)) { ((fl & 259) == 259) } else { ((fl & 256) == 0) })
+    } else {
+        None
+    }
+}
+
+/// MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+/// call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+/// ordinary. Returns nil or the first failing label.
+pub fn xa_be_a64_w13a_mir_checks() -> Val {
+    let rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold");
+    let ng = xa_be_a64_w13a_fn("f_ng", "(= (r val) (call.rt (sym rt_b_ge) x y))", "cold");
+    let cl = xa_be_a64_w13a_fn("f_cl", "(= (r val) (call.clo y x))", "cold");
+    let us = xa_be_a64_w13a_fn("f_us", "(= (r val) (call (sym g) x y))", "cold");
+    let hd = xa_be_a64_w13a_fn("f_hd", "(= (r val) (call.rt (sym rt_add2) x y))", "handler");
+    let ht = xa_be_a64_w13a_fn("f_ht", "(= (r val) (call.rt (sym rt_add2) x y))", "loop-header");
+    if (!(al_truthy(&(xa_be_a64_w13a_csp_is_p(rt, "call.rt", None, true))))) {
+        "cold call.rt is not a cold safepoint"
+    } else if (!(al_truthy(&(xa_be_a64_w13a_csp_is_p(us, "call", None, true))))) {
+        "cold call is not a cold safepoint"
+    } else if (!(al_truthy(&(xa_be_a64_w13a_csp_is_p(ng, "call.rt", None, None))))) {
+        "nogc call.rt became a cold safepoint"
+    } else if (!(al_truthy(&(xa_be_a64_w13a_csp_is_p(cl, "call.clo", None, None))))) {
+        "call.clo became a cold safepoint"
+    } else if (!(al_truthy(&(xa_be_a64_w13a_csp_is_p(us, "call", map_put(HashMap::new(), "g", true), None))))) {
+        "NHR-demoted call became a cold safepoint"
+    } else if al_truthy(&(xa_be_a64_cold_csp_ok_p(hd))) {
+        "handler function admitted cold safepoints"
+    } else if (!(al_truthy(&(xa_be_a64_w13a_csp_is_p(ht, "call.rt", None, None))))) {
+        "hot-block call became a cold safepoint"
+    } else if (!(al_truthy(&(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_a64()))) &&
+        al_truthy(&(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64()))) &&
+        (!al_truthy(&(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64_nhr())))))) {
+        "loop-exit cold-call target predicate"
+    } else {
+        None
+    }
+}
+
+/// Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+/// compile error.
+pub fn xa_be_a64_w13a_compile(f: Val, fast_p: Val) -> Val {
+    let r = xa_be_a64_compile_fn_with_tgt(
+        f,
+        HashMap::new(),
+        HashMap::new(),
+        xa_cmod_new(),
+        fast_p,
+        true,
+        xa_air_ra_target_a64()
+    );
+    if al_truthy(&(xa_air_err_p(r))) {
+        None
+    } else {
+        nth(0, tail(r))
+    }
+}
+
+/// Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+/// reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+/// and the site. Returns nil or the first failing label.
+pub fn xa_be_a64_w13a_emit_checks() -> Val {
+    let f_rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold");
+    let ir = xa_be_a64_w13a_compile(f_rt, None);
+    let ir_fast = xa_be_a64_w13a_compile(f_rt, true);
+    let v = (if ir.is_none() { vec![] } else { xa_air_list_to_vec(ir) });
+    let ev = (if ir.is_none() { "" } else { xa_be_a64_csp_ev_text(v) });
+    let pr = xa_std_parse_lisp(ev);
+    if ir.is_none() {
+        "f_rt fixture failed to compile"
+    } else if ir_fast.is_none() {
+        "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator"
+    } else if (string_find(ev, "(site ", 0) < 0) {
+        concat("no site record in the evidence: ", ev)
+    } else if (string_find(ev, "(call \"rt_add2\") 1)", 0) < 0) {
+        concat("rt_add2 call record missing: ", ev)
+    } else if (!(pairp(pr) && (xa_list_len(head(pr)) >= 7))) {
+        concat("evidence does not parse: ", ev)
+    } else if (string_find(xa_be_a64_mir_dump_ev(None, ir), " (ev 1 (csp-v1 ", 0) < 0) {
+        "dump evidence element shape"
+    } else if (!(xa_be_a64_mir_dump_root() == "xa-air-a64-mir-dump-v2")) {
+        "dump root is not -v2"
+    } else if (string_find(
+        xa_be_a64_mir_dump_head("a64-alien-s", None, None),
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil",
+        0
+    ) < 0) {
+        "Typed Alien-S dump head"
+    } else if al_truthy(&(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), true, None))) {
+        "fast-RA / sandbox compile admitted cold safepoints"
+    } else if al_truthy(&(xa_be_a64_csp_mode_ok_p(
+        xa_cmod_new(),
+        None,
+        xa_sb_put("__acr_b_self", vec!["rt_acr_self", "rt_acr_clo_self", 0], HashMap::new())
+    ))) {
+        "ACR compile admitted cold safepoints"
+    } else if (!(al_truthy(&(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), None, None))))) {
+        "stock compile refused cold safepoints"
+    } else {
+        None
+    }
+}
+
+/// Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap.
+pub fn xa_be_a64_w13a_ev_fixture() -> Val {
+    vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 32],
+        vec![sym("movz"), 16, 3, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("movz"), 16, 7, 0],
+        vec![sym("stp-off"), 16, 16, 29, -4],
+        vec![sym("cbz"), 0, 9],
+        vec![sym("stur-x"), 1, 29, -32],
+        vec![sym("mov-rr"), 0, 19],
+        vec![sym("bl"), "rt_add2"],
+        vec![sym("mov-rr"), 2, 0],
+        vec![sym("ldur-x"), 1, 29, -32],
+        vec![sym("movz"), 16, 7, 0],
+        vec![sym("stur-x"), 16, 29, -32],
+        vec![sym("mov-rr"), 0, 1],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")],
+        vec![sym("lbl"), 9],
+        vec![sym("bl"), "rt_err_type"],
+        vec![sym("brk"), 0]
+    ]
+}
+
+/// Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site.
+pub fn xa_be_a64_w13a_ev_checks() -> Val {
+    let v = xa_air_list_to_vec(xa_be_a64_w13a_ev_fixture());
+    let ev = xa_be_a64_csp_ev_text(v);
+    let want = concat("(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))", " (site 11 (plan (\"x1\" val -32))))");
+    if (ev == want) {
+        None
+    } else {
+        concat("fixture evidence ", ev, " != ", want)
+    }
+}
+
+/// W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+/// else an error naming the first failing check.
+pub fn xa_be_a64_w13a_csp_selftest() -> Val {
+    let e1 = xa_be_a64_w13a_mir_checks();
+    if (!e1.is_none()) {
+        panic!("{}", concat("w13a csp selftest (MIR): ", e1));
+    } else {
+        let e2 = xa_be_a64_w13a_emit_checks();
+        if (!e2.is_none()) {
+            panic!("{}", concat("w13a csp selftest (emit): ", e2));
+        } else {
+            let e3 = xa_be_a64_w13a_ev_checks();
+            if (!e3.is_none()) {
+                panic!("{}", concat("w13a csp selftest (evidence): ", e3));
+            } else {
+                true
+            }
+        }
     }
 }
 

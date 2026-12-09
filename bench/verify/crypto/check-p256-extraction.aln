@@ -13,15 +13,19 @@
         "  (def- limbs-lt-bit " "  (defmacro fe-let* " "  (defmacro p256-mont26 " "  (defmacro split26 "
         "  (def- fe-sub-p-if-ge " "  (def- fe-wide " "  (def- fe-add " "  (def- fe-addl " "  (def- fe-sub "
         "  (def- fe-mulk " "  (def- fe-neg " "  (def- fe-mul " "  (def- fe-sqr " "  (def- fe-csel " "  (def- fe-one "
-        "  (def- fe-r2 " "  (def- fe-canon " "  (def- fe-from-mont " "  (def- fe-lt-p " "  (def- fe-to-mont "
+        "  (def- fe-r2 " "  (def- fe-b " "  (def- fe-sqrs " "  (def- fe-pow-x30 " "  (def- fe-pow-x32 "
+        "  (def- fe-sqrt " "  (def- fe-canon " "  (def- fe-from-mont " "  (def- fe-lt-p " "  (def- fe-to-mont "
+        "  (def- fe-eq " "  (def- limbs-eq " "  (def- limb-at " "  (def- odd-digit "
         "  (def- sn-sub-n-if-ge " "  (def- sn-neg " "  (def- sn-add " "  (def- sn-mul " "  (def- sn-r2 "
-        "  (def- sn-reduce " "  (def p256-fe-add " "  (def p256-fe-sub " "  (def p256-fe-neg " "  (def p256-fe-mul "
+        "  (def- sn-reduce " "  (def- divsteps " "  (def- fe-r3 "
+        "  (def p256-fe-add " "  (def p256-fe-sub " "  (def p256-fe-neg " "  (def p256-fe-mul "
         "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))
 
 ;; Extractor roots: every definition the proofs name, with their callees pulled in by alien-lean.
 (def- roots () -> str
   (cat "p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel,p256-scalar-add-n,"
-       "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-from-mont,fe-to-mont,fe-lt-p,ct-eq-mask,ct-zero-mask,"
+       "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-b,fe-r3,fe-sqrs,fe-pow-x30,fe-pow-x32,fe-sqrt,"
+       "fe-from-mont,fe-to-mont,fe-lt-p,fe-eq,limbs-eq,ct-eq-mask,ct-zero-mask,limb-at,odd-digit,divsteps,"
        "sn-neg,sn-r2,sn-reduce"))
 
 ;; True when line starts with one of the declaration heads.
@@ -59,7 +63,8 @@
       (let ((r1 (sh/exec-cmd (list alien "--expand-macros" "--file" input "--lib-dir" "lib" "--out" expanded) "")))
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)
-          (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (roots) "--module" "P256Extracted" "--out" out)
+          (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (roots) "--module" "P256Extracted"
+                                       "--import-prelude" "--out" out)
                                  "")))
             (if (not (fx= (at r2 0) 0))
               (progn (print-err (cat "[FAIL] alien-lean P256Extracted: " (at r2 1) (at r2 2))) 1)

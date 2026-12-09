@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1161,9 +1161,215 @@ pub fn xa_obj_elf_size_funcs(defs: Val, nxt: Val, acc: Val) -> Val {
     }
 }
 
+/// True when a symbol/reloc section tag denotes `.bss`.
+// local
+fn xa_obj_bss_sec_p(sec: Val) -> Val {
+    (al_eq(sec, sym("bss")) || (sec == "bss"))
+}
+
+/// True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+// local
+fn xa_obj_rt_bss_prunable_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm == "rt_actor_buckets") ||
+            (
+                (nm == "rt_pool_l0_inline_job") ||
+                (
+                    (nm == "rt_pool_l1_inline_job") ||
+                    (
+                        (nm == "rt_peer_buckets") ||
+                        (
+                            (nm == "rt_conn_pend") ||
+                            (
+                                (nm == "rt_hs_slots") ||
+                                (
+                                    (nm == "rt_unix_fd_tab") ||
+                                    (
+                                        (nm == "rt_shm_tab") ||
+                                        (
+                                            (nm == "rt_proc_tab") ||
+                                            (
+                                                (nm == "rt_mmap_tab") ||
+                                                (
+                                                    (nm == "rt_uring_tab") ||
+                                                    ((nm == "rt_pal_futex_table") || ((nm == "rt_lib_init_errbuf") || (nm == "rt_lib_pool_thr")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+// local
+fn xa_obj_bss_treloc_refs(trelocs: Val, m: Val) -> Val {
+    if trelocs.is_none() {
+        m
+    } else {
+        let nm = xa_obj_tr_sname(head(trelocs));
+        xa_obj_bss_treloc_refs(tail(trelocs), (if stringp(nm) { map_put(m, nm, true) } else { m }))
+    }
+}
+
+/// Mark every target symbol referenced by `.data` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+// local
+fn xa_obj_bss_dreloc_refs(drelocs: Val, m: Val) -> Val {
+    if drelocs.is_none() {
+        m
+    } else {
+        let nm = xa_obj_dr_sname(head(drelocs));
+        xa_obj_bss_dreloc_refs(tail(drelocs), (if stringp(nm) { map_put(m, nm, true) } else { m }))
+    }
+}
+
+/// True when any global symbol definition resides in `.bss`.
+// local
+fn xa_obj_has_bss_global_p(gdefs: Val) -> Val {
+    if gdefs.is_none() {
+        None
+    } else if al_truthy(&(xa_obj_bss_sec_p(xa_obj_sym_sec(head(gdefs))))) {
+        true
+    } else {
+        xa_obj_has_bss_global_p(tail(gdefs))
+    }
+}
+
+/// Drop the first `n` elements of list `xs`.
+// local
+fn xa_obj_bss_drop(xs: Val, n: Val) -> Val {
+    if ((n <= 0) || xs.is_none()) {
+        xs
+    } else {
+        xa_obj_bss_drop(tail(xs), al_wrap((n - 1)))
+    }
+}
+
+/// Partition local-defs into `(non-bss base-sym bss-syms)`, or `nil` if any non-base `.bss` symbol is not prunable.
+// local
+fn xa_obj_split_bss_locals(locals: Val, non_bss: Val, base_sym: Val, bss_syms: Val) -> Val {
+    if locals.is_none() {
+        vec![reverse(non_bss), base_sym, bss_syms]
+    } else {
+        let s = head(locals);
+        if (!al_truthy(&(xa_obj_bss_sec_p(xa_obj_sym_sec(s))))) {
+            xa_obj_split_bss_locals(tail(locals), cons(s, non_bss), base_sym, bss_syms)
+        } else {
+            let nm = xa_obj_sym_name(s);
+            if ((nm == "xa_bss_base") && (xa_obj_sym_off(s) == 0) && (xa_obj_sym_size(s) == 0)) {
+                xa_obj_split_bss_locals(tail(locals), non_bss, s, bss_syms)
+            } else if al_truthy(&(xa_obj_rt_bss_prunable_p(nm))) {
+                xa_obj_split_bss_locals(tail(locals), non_bss, base_sym, cons(s, bss_syms))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Tail-recursively insert `.bss` symbol `sym` into offset-ascending list `sorted`.
+// local
+fn xa_obj_bss_insert(sym_2: Val, sorted: Val, rev_pfx: Val) -> Val {
+    if (sorted.is_none() || (xa_obj_sym_off(sym_2) <= xa_obj_sym_off(head(sorted)))) {
+        xa_rev_prepend(rev_pfx, cons(sym_2, sorted))
+    } else {
+        xa_obj_bss_insert(sym_2, tail(sorted), cons(head(sorted), rev_pfx))
+    }
+}
+
+/// Sort prunable `.bss` symbols in ascending section-offset order.
+// local
+fn xa_obj_bss_sort(syms: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        acc
+    } else {
+        xa_obj_bss_sort(tail(syms), xa_obj_bss_insert(head(syms), acc, None))
+    }
+}
+
+/// Compact contiguous 16-byte-aligned runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`.
+// local
+fn xa_obj_compact_bss_syms(sorted: Val, bss_sz: Val, ref_m: Val, prev_end: Val, new_off: Val, acc: Val) -> Val {
+    if sorted.is_none() {
+        if (prev_end == bss_sz) {
+            cons(new_off, reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let s = head(sorted);
+        let off = xa_obj_sym_off(s);
+        let next_off = (if pairp(tail(sorted)) { xa_obj_sym_off(head(tail(sorted))) } else { bss_sz });
+        let span = al_wrap((next_off - off));
+        let orig_sz = xa_obj_sym_size(s);
+        if ((!(off == prev_end)) ||
+            (span <= 0) ||
+            (!((span & 15) == 0)) ||
+            (orig_sz < 0) ||
+            (orig_sz > span)) {
+            None
+        } else if ref_m.contains_key(xa_obj_sym_name(s)) {
+            let s1 = xa_append_fast(vec![nth(0, s), nth(1, s), new_off, orig_sz, nth(4, s)], xa_obj_bss_drop(s, 5));
+            xa_obj_compact_bss_syms(tail(sorted), bss_sz, ref_m, next_off, al_wrap((new_off + span)), cons(s1, acc))
+        } else {
+            xa_obj_compact_bss_syms(tail(sorted), bss_sz, ref_m, next_off, new_off, acc)
+        }
+    }
+}
+
+/// Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+/// emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+/// is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
+pub fn xa_obj_prune_bss_bundle(bundle: Val) -> Val {
+    let bss_sz = xa_obj_b_bss(bundle);
+    let trelocs = xa_obj_b_trelocs(bundle);
+    let drelocs = xa_obj_b_drelocs(bundle);
+    let local_defs = xa_obj_b_locals(bundle);
+    let global_defs = xa_obj_b_globals(bundle);
+    if ((!al_truthy(&(xa_obj_b_lib_p(bundle)))) ||
+        (!numberp(bss_sz)) ||
+        (bss_sz <= 0) ||
+        al_truthy(&(xa_obj_has_bss_global_p(global_defs)))) {
+        bundle
+    } else {
+        let ref_m = xa_obj_bss_dreloc_refs(drelocs, xa_obj_bss_treloc_refs(trelocs, HashMap::new()));
+        if ref_m.contains_key("xa_bss_base") {
+            bundle
+        } else {
+            let sp = xa_obj_split_bss_locals(local_defs, None, None, None);
+            if (sp.is_none() || (nth(2, sp)).is_none()) {
+                bundle
+            } else {
+                let res = xa_obj_compact_bss_syms(xa_obj_bss_sort(nth(2, sp), None), bss_sz, ref_m, 0, 0, None);
+                if (res.is_none() || (head(res) == bss_sz)) {
+                    bundle
+                } else {
+                    let base_sym = nth(1, sp);
+                    let bss_defs = (if base_sym.is_none() { tail(res) } else { cons(base_sym, tail(res)) });
+                    let new_locals = xa_append_fast(nth(0, sp), bss_defs);
+                    let tail_2 = xa_obj_bss_drop(bundle, 15);
+                    xa_append_fast(
+                        xa_obj_mk_bundle(xa_obj_b_arch(bundle), xa_obj_b_os(bundle), xa_obj_b_fmt(bundle), xa_obj_b_lib_p(bundle), xa_obj_b_lib_pfx(bundle), xa_obj_b_minos(bundle), xa_obj_b_sdk(bundle), xa_obj_b_text(bundle), xa_obj_b_data(bundle), head(res), trelocs, drelocs, new_locals, global_defs, xa_obj_b_exts(bundle)),
+                        tail_2
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 /// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
-pub fn xa_obj_elf_emit(bundle: Val) -> Val {
+pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
+    let bundle = xa_obj_prune_bss_bundle(bundle0);
     let arch = xa_obj_b_arch(bundle);
     let text_p = xa_obj_b_text(bundle);
     let data_p = xa_obj_b_data(bundle);

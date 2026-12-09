@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 250 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 251 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1751,8 +1751,9 @@ def xa_air_sroa_loop_grp_p(ps, cand, blocks, blkidx):
     else:
         return xa_air_sroa_loop_grp_p(tail(ps), cand, blocks, blkidx)
 
-# One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root, a
-# parameter on a CFG cycle, or (unless `ext-ok`) with an entry value feeding it.
+# One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
+# or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
+# shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
 def xa_air_sroa_mk_group(ps, bx, inc, alias, roots, cand, cvm, ext_ok):
     fe = xa_air_sroa_gf(ps, inc, alias, roots, cand, cons({}, None))
     fs = map_keys(head(fe))
@@ -1760,7 +1761,7 @@ def xa_air_sroa_mk_group(ps, bx, inc, alias, roots, cand, cvm, ext_ok):
     if ((r0 is None) or
         (al_truthy(tail(fe)) and (not al_truthy(ext_ok))) or
         (not al_truthy(xa_air_sroa_shapes_ok(fs, roots, r0))) or
-        (not al_truthy(xa_air_sroa_loop_grp_p(ps, cand, head(bx), tail(bx))))):
+        (al_truthy(tail(fe)) and (not al_truthy(xa_air_sroa_loop_grp_p(ps, cand, head(bx), tail(bx)))))):
         return None
     else:
         sp = (
@@ -3325,43 +3326,46 @@ def xa_air_opt_sroa_inl_rt_p(rt_name, data_kinds):
         lambda: (
             al_or(
                 xa_word_rt_bitop_p(rt_name),
-                lambda: (
-                    al_equal(rt_name, "rt_val_to_raw_i64") or
-                    (
-                        al_equal(rt_name, "rt_i64_to_val") or
+                lambda: al_or(
+                    xa_word_rt_fix_p(rt_name),
+                    lambda: (
+                        al_equal(rt_name, "rt_val_to_raw_i64") or
                         (
-                            al_equal(rt_name, "rt_b_vec_ref") or
+                            al_equal(rt_name, "rt_i64_to_val") or
                             (
-                                al_equal(rt_name, "rt_b_f64") or
+                                al_equal(rt_name, "rt_b_vec_ref") or
                                 (
-                                    al_equal(rt_name, "rt_b_f64_add") or
+                                    al_equal(rt_name, "rt_b_f64") or
                                     (
-                                        al_equal(rt_name, "rt_b_f64_sub") or
+                                        al_equal(rt_name, "rt_b_f64_add") or
                                         (
-                                            al_equal(rt_name, "rt_b_f64_mul") or
+                                            al_equal(rt_name, "rt_b_f64_sub") or
                                             (
-                                                al_equal(rt_name, "rt_b_f64_div") or
+                                                al_equal(rt_name, "rt_b_f64_mul") or
                                                 (
-                                                    al_equal(rt_name, "rt_b_f64_lt") or
+                                                    al_equal(rt_name, "rt_b_f64_div") or
                                                     (
-                                                        al_equal(rt_name, "rt_b_f64_gt") or
+                                                        al_equal(rt_name, "rt_b_f64_lt") or
                                                         (
-                                                            al_equal(rt_name, "rt_b_f64_eq") or
+                                                            al_equal(rt_name, "rt_b_f64_gt") or
                                                             (
-                                                                al_equal(rt_name, "rt_b_f64_sqrt") or
+                                                                al_equal(rt_name, "rt_b_f64_eq") or
                                                                 (
-                                                                    al_equal(rt_name, "rt_b_f64_to_int") or
+                                                                    al_equal(rt_name, "rt_b_f64_sqrt") or
                                                                     (
-                                                                        al_equal(rt_name, "rt_b_f64_to_bits") or
+                                                                        al_equal(rt_name, "rt_b_f64_to_int") or
                                                                         (
-                                                                            al_equal(rt_name, "rt_b_bits_to_f64") or
+                                                                            al_equal(rt_name, "rt_b_f64_to_bits") or
                                                                             (
-                                                                                al_equal(rt_name, "rt_b_f64_vec_ref") or
+                                                                                al_equal(rt_name, "rt_b_bits_to_f64") or
                                                                                 (
-                                                                                    al_equal(rt_name, "rt_b_f32_vec_ref") or
+                                                                                    al_equal(rt_name, "rt_b_f64_vec_ref") or
                                                                                     (
-                                                                                        al_equal(rt_name, "rt_b_i64_vec_ref") or
-                                                                                        (al_equal(rt_name, "rt_b_i32_vec_ref") or al_equal(rt_name, "rt_b_u8_vec_ref"))
+                                                                                        al_equal(rt_name, "rt_b_f32_vec_ref") or
+                                                                                        (
+                                                                                            al_equal(rt_name, "rt_b_i64_vec_ref") or
+                                                                                            (al_equal(rt_name, "rt_b_i32_vec_ref") or al_equal(rt_name, "rt_b_u8_vec_ref"))
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -3395,9 +3399,27 @@ def xa_air_opt_sroa_fn_dk(fn, dk):
         return fn
 
 # Optimizes an isolated function (after `-O2` SROA and f64 box forwarding with the module data kinds `dk`, the
-# H-to-L data-kind table its caller lowers with).
+# H-to-L data-kind table its caller lowers with). A `loop-opt` function whose cleaned-up CFG then threads a constant
+# tag dispatch (`xa-air-sroa-tt-clean`) runs SROA, box forwarding and the AIR-H pipeline once more on the result.
 def xa_air_opt_h_fn_dk(fn, dk):
-    return xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(fn, dk), None)
+    return xa_air_opt_h_fn_dk_lit(fn, dk, None)
+
+# `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
+# `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+# already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
+def xa_air_opt_h_fn_dk_lit(fn, dk, literals):
+    if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "h-final")):
+        return fn
+    else:
+        h1 = xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(fn, dk), literals)
+        if (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(h1), "loop-opt"))):
+            return h1
+        else:
+            t1 = xa_air_sroa_tt_clean(h1)
+            if al_eq(t1, h1):
+                return h1
+            else:
+                return xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(t1, dk), literals)
 
 # Self-test fixture functions, part 1: a raw struct read through a join, its cold slow path and its header check (all
 # replaced), the same struct returned (kept), the same struct in a function without `loop-opt` (untouched), and a
@@ -3408,9 +3430,10 @@ def xa_air_sroa_st_src_a():
     return ("  (func sroa_raw ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((a i64) (b i64))\n" + alloc + "      (jump j r))\n" + reads + "  (func sroa_noattr ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((a i64) (b i64))\n" + alloc + "      (jump j r))\n" + reads + "  (func sroa_ret ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((a i64) (b i64))\n" + alloc + "      (ret r)))\n" + "  (func sroa_vecp ((a i64) (b i64) (y val) (n val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((a i64) (b i64) (y val) (n val))\n" + alloc + "      (= (kv b1) (h.is (kind vec) r))\n      (br kv yes no))\n" + "    (block yes ()\n      (ret y))\n    (block no ()\n      (ret n)))\n")
 
 # Self-test fixture functions, part 2: a pair forwarded through a block parameter (replaced), two pairs merged at a join
-# (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
+# (replaced: an acyclic phi group) and returned from it (kept), a pair compared by identity (kept), and a tuple read by
+# constant index and length (replaced).
 def xa_air_sroa_st_src_b():
-    return ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" + "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" + "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" + "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" + "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" + "    (block n ()\n      (ret b)))\n" + "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" + "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" + "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" + "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" + "    (block bad ()\n      (ret v)))\n")
+    return ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" + "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" + "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" + "  (func sroa_merge_esc ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (ret d)))\n" + "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" + "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" + "    (block n ()\n      (ret b)))\n" + "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" + "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" + "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" + "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" + "    (block bad ()\n      (ret v)))\n")
 
 # Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
 # is an escape) and a raw struct holding a non-fixnum 64-bit literal compared by `l.eq` (replaced, never folded).
@@ -3536,8 +3559,12 @@ def xa_air_sroa_selftest():
                     "sroa-pair-param-replaced"
                 ),
                 xa_air_opt_licm_st_check(
-                    al_bool(al_num_eq(xa_air_sroa_st_n(m, "sroa_merge", "h.cons"), 2)),
-                    "sroa-merged-pairs-kept"
+                    al_bool(al_num_eq(xa_air_sroa_st_n(m, "sroa_merge", "h.cons"), 0)),
+                    "sroa-merged-pairs-replaced"
+                ),
+                xa_air_opt_licm_st_check(
+                    al_bool(al_num_eq(xa_air_sroa_st_n(m, "sroa_merge_esc", "h.cons"), 2)),
+                    "sroa-merged-returned-kept"
                 ),
                 xa_air_opt_licm_st_check(
                     al_bool(al_num_eq(xa_air_sroa_st_n(m, "sroa_eq", "h.cons"), 1)),

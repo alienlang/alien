@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 43 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -36,6 +36,7 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
@@ -781,7 +782,7 @@ def xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag():
         [sym("lbl"), "r6_tco"],
         [sym("stp-pre"), 29, 30, 31, -2],
         [sym("mov-rr"), 29, 31],
-        [sym("bl"), "rt_str_range_to_sym"],
+        [sym("bl"), "rt_b_cons"],
         [sym("str-x"), 31, 28, 224],
         [sym("ldur-x"), 19, 29, -16],
         [sym("mov-rr"), 31, 29],
@@ -804,7 +805,8 @@ def xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag():
         tco_out
     ]
 
-# Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+# Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+# caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 # local
 def xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco):
     tco_esc_ir = [
@@ -812,13 +814,24 @@ def xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco):
         [sym("stp-pre"), 29, 30, 31, -2],
         [sym("mov-rr"), 29, 31],
         [sym("add-i"), 0, 29, 16],
-        [sym("bl"), "rt_str_range_to_sym"],
+        [sym("bl"), "rt_b_cons"],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ]
+    tco_raise_ir = [
+        [sym("lbl"), "r6_tco_raise"],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("bl"), "rt_b_vec_ref"],
+        [sym("str-x"), 31, 28, 224],
+        [sym("ldur-x"), 19, 29, -16],
         [sym("mov-rr"), 31, 29],
         [sym("ldp-post"), 29, 30, 31, 2],
         [sym("ret")]
     ]
     tco_esc_out = xa_be_a64_peep_sibling_tco(tco_esc_ir, fr_tco, None, None)
-    return tco_esc_out
+    return xa_append_fast(tco_esc_out, xa_be_a64_peep_sibling_tco(tco_raise_ir, fr_tco, None, None))
 
 # Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
 # Evaluates bindings `cc-ok-ir` through `ok-adv` in order and returns the list (ok-kt ok-tag ok-rng ok-rng2 ok-rng-bad ok-madd ok-sink ok-mv ok-tco ok-cc ok-adv) consumed by later checks.
@@ -967,11 +980,19 @@ def xa_be_a64_r6_codegen_selftest_cold_call_shrink_wrap(kt_out, tag_out, rng_out
     )
     ok_tco = (
         (
-            xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("bl"), "rt_str_range_to_sym"])
+            (
+                (
+                    al_bool((not al_truthy(xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("b"), "rt_b_vec_ref"]))))
+                    if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("bl"), "rt_b_vec_ref"]))
+                    else None
+                )
+                if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("bl"), "rt_b_cons"]))
+                else None
+            )
             if (not al_truthy(xa_be_a64_ir_has_op_p(tco_out, sym("bl"))))
             else None
         )
-        if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_out, [sym("b"), "rt_str_range_to_sym"]))
+        if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_out, [sym("b"), "rt_b_cons"]))
         else None
     )
     ok_cc = (
@@ -3797,4 +3818,190 @@ def xa_be_a64_mmio_selftest():
         return True
     else:
         raise RuntimeError("a64 selftest: MMIO volatile load/store and hardware I/O fence regression")
+
+# AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+# `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+def xa_be_a64_w13a_fn_src(nm, call, blk_attr):
+    return ("(func " + (nm + (" ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) " + ("(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) " + ("(block slow () (attrs " + (blk_attr + (") " + (call + (" (jump j r)) " + ("(block fast () (jump j y)) " + "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))"))))))))))
+
+# Parsed AIR-L function of xa-be-a64-w13a-fn-src.
+def xa_be_a64_w13a_fn(nm, call, blk_attr):
+    return tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_be_a64_w13a_fn_src(nm, call, blk_attr)))))
+
+# MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1.
+def xa_be_a64_w13a_op_flags(blks, i, op):
+    if (i >= al_len(blks)):
+        return -1
+    else:
+        r = xa_be_a64_w13a_op_flags_insts((al_vec_ref(blks, i))[4], 0, op)
+        if (r >= 0):
+            return r
+        else:
+            return xa_be_a64_w13a_op_flags(blks, al_wrap((i + 1)), op)
+
+# MIR flags of the first instruction named `op` in minsts from `j`, or -1.
+def xa_be_a64_w13a_op_flags_insts(ms, j, op):
+    if (j >= al_len(ms)):
+        return -1
+    elif al_equal((al_vec_ref(ms, j))[0], op):
+        return (al_vec_ref(ms, j))[4]
+    else:
+        return xa_be_a64_w13a_op_flags_insts(ms, al_wrap((j + 1)), op)
+
+# MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`.
+def xa_be_a64_w13a_call_flags(f, op, nhr_m):
+    mir = xa_be_a64_build_mir_with_scan_nhr(f, xa_air_ra_target_a64(), {}, nhr_m)
+    return xa_be_a64_w13a_op_flags((nth(0, mir))[3], 0, op)
+
+# True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256).
+def xa_be_a64_w13a_csp_is_p(f, op, nhr_m, want_p):
+    fl = xa_be_a64_w13a_call_flags(f, op, nhr_m)
+    return (
+        (
+            al_bool(al_num_eq((fl & 259), 259))
+            if al_truthy(want_p)
+            else al_bool(al_num_eq((fl & 256), 0))
+        )
+        if (fl >= 0)
+        else None
+    )
+
+# MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+# call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+# ordinary. Returns nil or the first failing label.
+def xa_be_a64_w13a_mir_checks():
+    rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold")
+    ng = xa_be_a64_w13a_fn("f_ng", "(= (r val) (call.rt (sym rt_b_ge) x y))", "cold")
+    cl = xa_be_a64_w13a_fn("f_cl", "(= (r val) (call.clo y x))", "cold")
+    us = xa_be_a64_w13a_fn("f_us", "(= (r val) (call (sym g) x y))", "cold")
+    hd = xa_be_a64_w13a_fn("f_hd", "(= (r val) (call.rt (sym rt_add2) x y))", "handler")
+    ht = xa_be_a64_w13a_fn("f_ht", "(= (r val) (call.rt (sym rt_add2) x y))", "loop-header")
+    if (not al_truthy(xa_be_a64_w13a_csp_is_p(rt, "call.rt", None, True))):
+        return "cold call.rt is not a cold safepoint"
+    elif (not al_truthy(xa_be_a64_w13a_csp_is_p(us, "call", None, True))):
+        return "cold call is not a cold safepoint"
+    elif (not al_truthy(xa_be_a64_w13a_csp_is_p(ng, "call.rt", None, None))):
+        return "nogc call.rt became a cold safepoint"
+    elif (not al_truthy(xa_be_a64_w13a_csp_is_p(cl, "call.clo", None, None))):
+        return "call.clo became a cold safepoint"
+    elif (not al_truthy(xa_be_a64_w13a_csp_is_p(us, "call", map_put({}, "g", True), None))):
+        return "NHR-demoted call became a cold safepoint"
+    elif al_truthy(xa_be_a64_cold_csp_ok_p(hd)):
+        return "handler function admitted cold safepoints"
+    elif (not al_truthy(xa_be_a64_w13a_csp_is_p(ht, "call.rt", None, None))):
+        return "hot-block call became a cold safepoint"
+    elif (not (al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_a64())) and
+        al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64())) and
+        (not al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64_nhr()))))):
+        return "loop-exit cold-call target predicate"
+    else:
+        return None
+
+# Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+# compile error.
+def xa_be_a64_w13a_compile(f, fast_p):
+    r = xa_be_a64_compile_fn_with_tgt(f, {}, {}, xa_cmod_new(), fast_p, True, xa_air_ra_target_a64())
+    if al_truthy(xa_air_err_p(r)):
+        return None
+    else:
+        return nth(0, tail(r))
+
+# Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+# reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+# and the site. Returns nil or the first failing label.
+def xa_be_a64_w13a_emit_checks():
+    f_rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold")
+    ir = xa_be_a64_w13a_compile(f_rt, None)
+    ir_fast = xa_be_a64_w13a_compile(f_rt, True)
+    v = ([] if (ir is None) else xa_air_list_to_vec(ir))
+    ev = ("" if (ir is None) else xa_be_a64_csp_ev_text(v))
+    pr = xa_std_parse_lisp(ev)
+    if (ir is None):
+        return "f_rt fixture failed to compile"
+    elif (ir_fast is None):
+        return "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator"
+    elif (string_find(ev, "(site ", 0) < 0):
+        return ("no site record in the evidence: " + ev)
+    elif (string_find(ev, "(call \"rt_add2\") 1)", 0) < 0):
+        return ("rt_add2 call record missing: " + ev)
+    elif (not (pairp(pr) and (xa_list_len(head(pr)) >= 7))):
+        return ("evidence does not parse: " + ev)
+    elif (string_find(xa_be_a64_mir_dump_ev(None, ir), " (ev 1 (csp-v1 ", 0) < 0):
+        return "dump evidence element shape"
+    elif (not al_equal(xa_be_a64_mir_dump_root(), "xa-air-a64-mir-dump-v2")):
+        return "dump root is not -v2"
+    elif (string_find(
+        xa_be_a64_mir_dump_head("a64-alien-s", None, None),
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil",
+        0
+    ) < 0):
+        return "Typed Alien-S dump head"
+    elif al_truthy(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), True, None)):
+        return "fast-RA / sandbox compile admitted cold safepoints"
+    elif al_truthy(xa_be_a64_csp_mode_ok_p(
+        xa_cmod_new(),
+        None,
+        xa_sb_put("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0], {})
+    )):
+        return "ACR compile admitted cold safepoints"
+    elif (not al_truthy(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), None, None))):
+        return "stock compile refused cold safepoints"
+    else:
+        return None
+
+# Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap.
+def xa_be_a64_w13a_ev_fixture():
+    return [
+        [sym("lbl"), "f"],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("sub-i"), 31, 31, 32],
+        [sym("movz"), 16, 3, 0],
+        [sym("stp-off"), 19, 16, 29, -2],
+        [sym("movz"), 16, 7, 0],
+        [sym("stp-off"), 16, 16, 29, -4],
+        [sym("cbz"), 0, 9],
+        [sym("stur-x"), 1, 29, -32],
+        [sym("mov-rr"), 0, 19],
+        [sym("bl"), "rt_add2"],
+        [sym("mov-rr"), 2, 0],
+        [sym("ldur-x"), 1, 29, -32],
+        [sym("movz"), 16, 7, 0],
+        [sym("stur-x"), 16, 29, -32],
+        [sym("mov-rr"), 0, 1],
+        [sym("ldur-x"), 19, 29, -16],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")],
+        [sym("lbl"), 9],
+        [sym("bl"), "rt_err_type"],
+        [sym("brk"), 0]
+    ]
+
+# Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site.
+def xa_be_a64_w13a_ev_checks():
+    v = xa_air_list_to_vec(xa_be_a64_w13a_ev_fixture())
+    ev = xa_be_a64_csp_ev_text(v)
+    want = ("(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))" + " (site 11 (plan (\"x1\" val -32))))")
+    if al_equal(ev, want):
+        return None
+    else:
+        return ("fixture evidence " + ev + " != " + want)
+
+# W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+# else an error naming the first failing check.
+def xa_be_a64_w13a_csp_selftest():
+    e1 = xa_be_a64_w13a_mir_checks()
+    if (not (e1 is None)):
+        raise RuntimeError(("w13a csp selftest (MIR): " + e1))
+    else:
+        e2 = xa_be_a64_w13a_emit_checks()
+        if (not (e2 is None)):
+            raise RuntimeError(("w13a csp selftest (emit): " + e2))
+        else:
+            e3 = xa_be_a64_w13a_ev_checks()
+            if (not (e3 is None)):
+                raise RuntimeError(("w13a csp selftest (evidence): " + e3))
+            else:
+                return True
 

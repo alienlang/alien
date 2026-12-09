@@ -2266,12 +2266,7 @@ xa_compile_air_m4b_elf_dbg(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, Trace
         nil
     ),
     Mod1c = xa_cmod_upd(al_at(Hd, 0), ':dbg', xa_dws_ctx(al_nth(1, Dbg))),
-    Mres0 = al_at(Hd, 1),
-    R = al_try(fun() -> xa_air_m4b_overlap_elf(Mod1c, Mres0, O2, Prof) end),
-    Cap = case (al_at(R, 0) =:= ok) of
-        true -> al_at(R, 1);
-        false -> xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(Mod1c, Mres0, O2), Prof)
-    end,
+    Cap = xa_air_m4b_elf_from_prep(Mod1c, al_at(Hd, 1), O2, Prof),
     case ((is_tuple(Cap) andalso element(1, Cap) =:= al_vec) andalso
         (al_at(Cap, 0) =:= 'xa-dwarf-capture')) of
         true -> xa_dwarf_elf_from_capture(Cap, Dbg, nil);

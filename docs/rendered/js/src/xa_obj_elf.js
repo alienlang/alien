@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 105 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 116 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1202,11 +1202,222 @@ function xaObjElfSizeFuncs(defs, nxt, acc) {
   }
 }
 
+/** True when a symbol/reloc section tag denotes `.bss`. */
+// local
+function xaObjBssSecP(sec) {
+  return (al_eq(sec, sym("bss")) || al_equal(sec, "bss"));
+}
+
+/** True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`. */
+// local
+function xaObjRtBssPrunableP(nm) {
+  return (
+    stringp(nm) &&
+    (
+      al_equal(nm, "rt_actor_buckets") ||
+      (
+        al_equal(nm, "rt_pool_l0_inline_job") ||
+        (
+          al_equal(nm, "rt_pool_l1_inline_job") ||
+          (
+            al_equal(nm, "rt_peer_buckets") ||
+            (
+              al_equal(nm, "rt_conn_pend") ||
+              (
+                al_equal(nm, "rt_hs_slots") ||
+                (
+                  al_equal(nm, "rt_unix_fd_tab") ||
+                  (
+                    al_equal(nm, "rt_shm_tab") ||
+                    (
+                      al_equal(nm, "rt_proc_tab") ||
+                      (
+                        al_equal(nm, "rt_mmap_tab") ||
+                        (
+                          al_equal(nm, "rt_uring_tab") ||
+                          (
+                            al_equal(nm, "rt_pal_futex_table") ||
+                            (al_equal(nm, "rt_lib_init_errbuf") || al_equal(nm, "rt_lib_pool_thr"))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target. */
+// local
+function xaObjBssTrelocRefs(trelocs, m) {
+  if ((trelocs === null)) {
+    return m;
+  } else {
+    const nm = xaObjTrSname(head(trelocs));
+    return xaObjBssTrelocRefs(tail(trelocs), (stringp(nm) ? mapPut(m, nm, true) : m));
+  }
+}
+
+/** Mark every target symbol referenced by `.data` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target. */
+// local
+function xaObjBssDrelocRefs(drelocs, m) {
+  if ((drelocs === null)) {
+    return m;
+  } else {
+    const nm = xaObjDrSname(head(drelocs));
+    return xaObjBssDrelocRefs(tail(drelocs), (stringp(nm) ? mapPut(m, nm, true) : m));
+  }
+}
+
+/** True when any global symbol definition resides in `.bss`. */
+// local
+function xaObjHasBssGlobalP(gdefs) {
+  if ((gdefs === null)) {
+    return null;
+  } else if (al_truthy(xaObjBssSecP(xaObjSymSec(head(gdefs))))) {
+    return true;
+  } else {
+    return xaObjHasBssGlobalP(tail(gdefs));
+  }
+}
+
+/** Drop the first `n` elements of list `xs`. */
+// local
+function xaObjBssDrop(xs, n) {
+  if (((n <= 0n) || (xs === null))) {
+    return xs;
+  } else {
+    return xaObjBssDrop(tail(xs), al_wrap((n - 1n)));
+  }
+}
+
+/** Partition local-defs into `(non-bss base-sym bss-syms)`, or `nil` if any non-base `.bss` symbol is not prunable. */
+// local
+function xaObjSplitBssLocals(locals, nonBss, baseSym, bssSyms) {
+  if ((locals === null)) {
+    return [reverse(nonBss), baseSym, bssSyms];
+  } else {
+    const s = head(locals);
+    if ((!al_truthy(xaObjBssSecP(xaObjSymSec(s))))) {
+      return xaObjSplitBssLocals(tail(locals), cons(s, nonBss), baseSym, bssSyms);
+    } else {
+      const nm = xaObjSymName(s);
+      if ((al_equal(nm, "xa_bss_base") && (xaObjSymOff(s) === 0n) && (xaObjSymSize(s) === 0n))) {
+        return xaObjSplitBssLocals(tail(locals), nonBss, s, bssSyms);
+      } else if (al_truthy(xaObjRtBssPrunableP(nm))) {
+        return xaObjSplitBssLocals(tail(locals), nonBss, baseSym, cons(s, bssSyms));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Tail-recursively insert `.bss` symbol `sym` into offset-ascending list `sorted`. */
+// local
+function xaObjBssInsert(sym_2, sorted, revPfx) {
+  if (((sorted === null) || (xaObjSymOff(sym_2) <= xaObjSymOff(head(sorted))))) {
+    return xaRevPrepend(revPfx, cons(sym_2, sorted));
+  } else {
+    return xaObjBssInsert(sym_2, tail(sorted), cons(head(sorted), revPfx));
+  }
+}
+
+/** Sort prunable `.bss` symbols in ascending section-offset order. */
+// local
+function xaObjBssSort(syms, acc) {
+  if ((syms === null)) {
+    return acc;
+  } else {
+    return xaObjBssSort(tail(syms), xaObjBssInsert(head(syms), acc, null));
+  }
+}
+
+/** Compact contiguous 16-byte-aligned runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`. */
+// local
+function xaObjCompactBssSyms(sorted, bssSz, refM, prevEnd, newOff, acc) {
+  if ((sorted === null)) {
+    if ((prevEnd === bssSz)) {
+      return cons(newOff, reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const s = head(sorted);
+    const off = xaObjSymOff(s);
+    const nextOff = (pairp(tail(sorted)) ? xaObjSymOff(head(tail(sorted))) : bssSz);
+    const span = al_wrap((nextOff - off));
+    const origSz = xaObjSymSize(s);
+    if (((!(off === prevEnd)) ||
+      (span <= 0n) ||
+      (!((span & 15n) === 0n)) ||
+      (origSz < 0n) ||
+      (origSz > span))) {
+      return null;
+    } else if (refM.has(xaObjSymName(s))) {
+      const s1 = xaAppendFast([nth(0n, s), nth(1n, s), newOff, origSz, nth(4n, s)], xaObjBssDrop(s, 5n));
+      return xaObjCompactBssSyms(tail(sorted), bssSz, refM, nextOff, al_wrap((newOff + span)), cons(s1, acc));
+    } else {
+      return xaObjCompactBssSyms(tail(sorted), bssSz, refM, nextOff, newOff, acc);
+    }
+  }
+}
+
+/**
+ * Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+ * emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+ * is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
+ */
+function xaObjPruneBssBundle(bundle) {
+  const bssSz = xaObjBBss(bundle);
+  const trelocs = xaObjBTrelocs(bundle);
+  const drelocs = xaObjBDrelocs(bundle);
+  const localDefs = xaObjBLocals(bundle);
+  const globalDefs = xaObjBGlobals(bundle);
+  if (((!al_truthy(xaObjBLibP(bundle))) ||
+    (!numberp(bssSz)) ||
+    (bssSz <= 0n) ||
+    al_truthy(xaObjHasBssGlobalP(globalDefs)))) {
+    return bundle;
+  } else {
+    const refM = xaObjBssDrelocRefs(drelocs, xaObjBssTrelocRefs(trelocs, new Map()));
+    if (refM.has("xa_bss_base")) {
+      return bundle;
+    } else {
+      const sp = xaObjSplitBssLocals(localDefs, null, null, null);
+      if (((sp === null) || (nth(2n, sp) === null))) {
+        return bundle;
+      } else {
+        const res = xaObjCompactBssSyms(xaObjBssSort(nth(2n, sp), null), bssSz, refM, 0n, 0n, null);
+        if (((res === null) || (head(res) === bssSz))) {
+          return bundle;
+        } else {
+          const baseSym = nth(1n, sp);
+          const bssDefs = ((baseSym === null) ? tail(res) : cons(baseSym, tail(res)));
+          const newLocals = xaAppendFast(nth(0n, sp), bssDefs);
+          const tail_2 = xaObjBssDrop(bundle, 15n);
+          return xaAppendFast(
+            xaObjMkBundle(xaObjBArch(bundle), xaObjBOs(bundle), xaObjBFmt(bundle), xaObjBLibP(bundle), xaObjBLibPfx(bundle), xaObjBMinos(bundle), xaObjBSdk(bundle), xaObjBText(bundle), xaObjBData(bundle), head(res), trelocs, drelocs, newLocals, globalDefs, xaObjBExts(bundle)),
+            tail_2
+          );
+        }
+      }
+    }
+  }
+}
+
 /**
  * Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
  * Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
  */
-function xaObjElfEmit(bundle) {
+function xaObjElfEmit(bundle0) {
+  const bundle = xaObjPruneBssBundle(bundle0);
   const arch = xaObjBArch(bundle);
   const textP = xaObjBText(bundle);
   const dataP = xaObjBData(bundle);

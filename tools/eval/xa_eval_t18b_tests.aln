@@ -10,6 +10,7 @@
        (xae-test-t18b-dyn-rt)
        (xae-test-t18b-dyn-diamond)
        (xae-test-t18b-dyn-errors)
+       (xae-test-t18b-pack-dyn-recv)
        (xae-test-t18b-dyn-opacity)))
 
 ;; Suite 20 part 1: effect-polymorphic traits, concrete & parameterized :where impls, effect normal form,
@@ -295,6 +296,22 @@
        (def f ((d (dyn Sub))) -> i64 0)"
       "Trait error: trait sub is not object safe: supertrait base is not object safe"
       (xae-make-env))
+    ;; O4 as the compiler checks it: an effect-parameterized supertrait is not object safe, and the reason names the
+    ;; transitive supertrait that fails, not the direct one above it.
+    (xae-assert-err-msg "t18b-dyn-o4-effect-super"
+      "(trait (Src s !e) (rd ((x s)) -> i64 !e))
+       (trait (Mid s) :super (Src s) (m1 ((x s)) -> i64))
+       (trait (Top s) :super (Mid s) (m2 ((x s)) -> i64))
+       (def f ((d (dyn Top))) -> i64 0)"
+      "Trait error: trait top is not object safe: supertrait src is not object safe"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-o4-transitive-super"
+      "(trait (Bad s) (mk ((x s)) -> s))
+       (trait (Mid s) :super (Bad s) (m1 ((x s)) -> i64))
+       (trait (Top s) :super (Mid s) (m2 ((x s)) -> i64))
+       (def f ((d (dyn Top))) -> i64 0)"
+      "Trait error: trait top is not object safe: supertrait bad is not object safe"
+      (xae-make-env))
     (xae-assert-err-msg "t18b-dyn-unbound-assoc"
       "(trait (Seq s) (:type Elem) (seq-head ((xs s)) -> (? Elem)))
        (def f ((d (dyn Seq))) -> i64 0)"
@@ -304,12 +321,6 @@
       "(trait (Source s !e) (rk ((x s)) -> i64 !e))
        (def f ((d (dyn (Source !dyn)))) -> i64 0)"
       "Type error: !dyn is not an effect argument of (dyn source)"
-      (xae-make-env))
-    (xae-assert-err-msg "t18b-pack-dyn-unannotated-operand"
-      "(trait (Source s) (rk ((x s)) -> i64))
-       (def f (x) (pack-dyn Source x))
-       42"
-      "Type error: pack-dyn needs a statically known receiver type for trait source; annotate the operand"
       (xae-make-env))
     (xae-assert-err-msg "t18b-pack-dyn-covariant-mismatch-dead-def"
       "(trait (Source s !e) (rk ((x s)) -> i64 !e))
@@ -386,6 +397,52 @@
     (xae-assert-err-msg "t18b-dyn-reserved-struct-name"
       "(struct dyn (x i64))"
       "Struct error: invalid type name dyn"
+      (xae-make-env))))
+
+;; Suite 20 part 5b: pack-dyn receiver inference: the operand shapes the compiler's `xa-tr-builtin-ty` and
+;; `xa-tr-quote-ty` type, and the ones both engines refuse.
+(def xae-test-t18b-pack-dyn-recv () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t18b-pack-dyn-unannotated-operand"
+      "(trait (Source s) (rk ((x s)) -> i64))
+       (def f (x) (pack-dyn Source x))
+       42"
+      "Type error: pack-dyn needs a statically known receiver type for trait source; annotate the operand"
+      (xae-make-env))
+    ;; Builtin-call and quoted-literal operands resolve the receiver the compiler's `xa-tr-builtin-ty` gives them
+    ;; (a macro template typically splices `(+ ,e 1)`; `'t` is the boolean, as in `xa-tr-quote-ty`), and a mixed `+`
+    ;; still fails closed in both engines.
+    (xae-assert-run "t18b-pack-dyn-builtin-operand-receivers"
+      "(trait (Get a) (get-v ((x a)) -> str))
+       (impl (Get i64) (def get-v ((x i64)) -> str (cat \"i\" (str x))))
+       (impl (Get bool) (def get-v ((x bool)) -> str (if x \"T\" \"F\")))
+       (impl (Get str) (def get-v ((x str)) -> str (cat \"s\" x)))
+       (impl (Get f64) (def get-v ((x f64)) -> str \"f\"))
+       (impl ((a Get)) (Get (list a)) (def get-v ((x (list a))) -> str (cat \"L\" (str (len x)))))
+       (def use ((d (dyn Get))) -> str (get-v d))
+       (defmacro pk1 (e) `(pack-dyn Get (+ ,e 1)))
+       (def f ((n i64) (g f64)) -> (list str)
+         (list (use (pk1 n)) (use (pack-dyn Get (< n 2))) (use (pack-dyn Get (format-sexp n)))
+               (use (pack-dyn Get (- g 1.0))) (use (pack-dyn Get 2.5)) (use (pack-dyn Get (list n n)))
+               (use (pack-dyn Get '7)) (use (pack-dyn Get (fx/ n 2))) (use (pack-dyn Get 't))))
+       (f 5 3.0)"
+      (list "i6" "F" "s5" "f" "f" "L2" "i7" "i2" "T")
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-pack-dyn-mixed-arith-operand"
+      "(trait (Get a) (get-v ((x a)) -> i64))
+       (impl (Get i64) (def get-v ((x i64)) -> i64 x))
+       (def f ((n i64) (g f64)) (pack-dyn Get (+ n g)))
+       42"
+      "Type error: pack-dyn needs a statically known receiver type for trait get; annotate the operand"
+      (xae-make-env))
+    ;; `'t` never packs as a `sym`: with only `(Get sym)` declared, the static audit rejects the pack even in a dead
+    ;; definition, exactly as the compiler does (it used to pass the audit and fail only when called).
+    (xae-assert-err-msg "t18b-pack-dyn-quoted-t-is-bool"
+      "(trait (Get a) (get-v ((x a)) -> str))
+       (impl (Get sym) (def get-v ((x sym)) -> str \"SYM\"))
+       (def f () (pack-dyn Get 't))
+       42"
+      "Type error: type bool does not implement trait get"
       (xae-make-env))))
 
 ;; Suite 20 part 6: static (dyn Trait) opacity checks on builtins, type patterns, record patterns, and legal container storage.

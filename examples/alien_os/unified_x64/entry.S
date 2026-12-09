@@ -24,8 +24,10 @@ boot32:
     mov %ax, %es
     mov %ax, %ss
     mov $bsp_boot_stack_top, %esp
-    test %ebx, %ebx
-    jz boot_reject
+    pushl $2                  /* known RFLAGS: AC=DF=IF=TF=NT=0, IOPL 0 */
+    popfl
+    cmp $0x1000, %ebx
+    jb boot_reject
     cmp $(0x7000 - 64), %ebx
     jae boot_reject
     cmpl $0x336ec578, (%ebx)
@@ -152,6 +154,8 @@ ap_tramp32:
     mov %ax, %es
     mov %ax, %ss
     mov $ap_boot_stack_top, %esp
+    pushl $2                  /* known RFLAGS on every AP */
+    popfl
     call enter_long_mode32
     ljmp $0x18, $ap64
 .balign 8
@@ -241,6 +245,8 @@ ISR_NOERR 64
 ISR_NOERR 65
 ISR_NOERR 80
 ISR_NOERR 81
+ISR_NOERR 82
+ISR_NOERR 83
 ISR_NOERR 255
 .global isr_other
 isr_other:

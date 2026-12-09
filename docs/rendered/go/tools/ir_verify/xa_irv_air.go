@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -355,14 +355,22 @@ func xavAirFnHasAllocEffP(attrs any) bool {
 	}
 }
 
-// Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
+// Parse type forms, preserving lane type and count for vector operations with mixed shapes.
 func xavAirTypeStr(ty any) string {
-	if symbolp(ty) {
-		return alStr(ty)
-	} else if stringp(ty) {
-		return stringDowncase(ty)
-	} else if (pairp(ty) && (alEqual(xavAirId(alHead(ty)), "v") || alEqual(xavAirId(alHead(ty)), "vec"))) {
-		return "vec"
+	if (symbolp(ty) || stringp(ty)) {
+		s := func() any { if symbolp(ty) { return alStr(ty) }; return stringDowncase(ty) }()
+		if alTruthy(xavAirVecTyP(s)) {
+			return "unknown"
+		} else {
+			return s
+		}
+	} else if (pairp(ty) &&
+		(xavListLen(ty) == 3) &&
+		(alEqual(xavAirId(alHead(ty)), "v") || alEqual(xavAirId(alHead(ty)), "vec")) &&
+		alTruthy(xavAirTyInP(xavAirId(nth(1, ty)), "scalar")) &&
+		alTruthy(fixnump(nth(2, ty))) &&
+		(nth(2, ty) > 0)) {
+		return alCat("vec:", xavAirId(nth(1, ty)), ":", alStr(nth(2, ty)))
 	} else {
 		return "unknown"
 	}
@@ -1627,6 +1635,7 @@ func xavAirOpRows() []any {
 		[]any{"l.hl.set", 1, 1, true},
 		[]any{"l.i64.to.ptr", 1, 1, true},
 		[]any{"l.icache.flush", 2, 2, true},
+		[]any{"l.isa", 0, 4, true},
 		[]any{"l.le", 2, 2, nil},
 		[]any{"l.lt", 2, 2, nil},
 		[]any{"l.load", 3, 3, nil},
@@ -1693,6 +1702,11 @@ func xavAirOpRows() []any {
 		[]any{"v.max", 2, 2, nil},
 		[]any{"v.div", 2, 2, nil},
 		[]any{"v.sqrt", 1, 1, nil},
+		[]any{"v.sdot", 3, 3, nil},
+		[]any{"v.f16.widen", 2, 2, nil},
+		[]any{"v.f16.narrow", 2, 2, nil},
+		[]any{"l.f16.widen", 1, 1, nil},
+		[]any{"l.f16.narrow", 1, 1, nil},
 		[]any{"v.or", 2, 2, nil},
 		[]any{"v.and", 2, 2, nil},
 		[]any{"v.xor", 2, 2, nil},
@@ -1803,9 +1817,9 @@ func xavAirTcSlotRow(name string, rows []any) any {
 	}
 }
 
-// Static builtin closure names: every xa-builtin-info entry with a closure label (src/xa_comp_analysis.aln, the
-// ffi-* and shm-ring-* builtins included) plus the xa-air-l-builtin-sym-p helper tables (src/xa_air_lower.aln);
-// every entry is a 0-capture runtime closure taking and returning tagged vals.
+// Static builtin closure names, covering every xa-builtin-info entry (src/xa_comp_mac.aln) whose closure label
+// xa-air-rt-bclo-table (src/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
+// (src/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
 func xavAirBuiltinCloNames() XaiStrList {
 	return []any{
 		"*",
@@ -1833,6 +1847,8 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"__xa_str_range_eq",
 		"__xa_str_range_to_str",
 		"__xa_str_range_to_sym",
+		"adler32-combine",
+		"adler32-update",
 		"append",
 		"append-file",
 		"apply",
@@ -1849,6 +1865,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"bytes-f64be-at",
 		"bytes-find-byte",
 		"bytes-find-byte-in",
+		"bytes-find-html-special",
 		"bytes-find-json-special",
 		"bytes-find-non-ascii",
 		"bytes-i64-at",
@@ -1880,6 +1897,8 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"char-code-at",
 		"cli-args",
 		"cons",
+		"crc32-ieee-str",
+		"crc32-ieee-u8-vec",
 		"crc32c-str",
 		"crc32c-u8-vec",
 		"del",
@@ -1887,6 +1906,9 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"eq",
 		"equal",
 		"error",
+		"f16-bits->f32",
+		"f32->f16-bits",
+		"f32-fma",
 		"f32-vec-add",
 		"f32-vec-dot",
 		"f32-vec-from-list",
@@ -1904,6 +1926,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"f64->bits",
 		"f64->int",
 		"f64->str",
+		"f64-fma",
 		"f64-vec-add",
 		"f64-vec-axpy",
 		"f64-vec-dot",
@@ -2186,6 +2209,68 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"xa-jit-sandbox-stats",
 		"xa-try",
 		"xa-write-elf-raw",
+		"bytes-crc32c",
+		"bytes-from-tvec",
+		"bytes-to-f32-vec",
+		"bytes-to-f64-vec",
+		"bytes-to-i32-vec",
+		"bytes-to-i64-vec",
+		"f16-bits->f32",
+		"f32->f16-bits",
+		"f32-fma",
+		"f64-fma",
+		"f32-beam-search",
+		"f32-beam-step",
+		"f32-vec-dot-at",
+		"f32-vec-dot-batch",
+		"f32-vec-dot-rows",
+		"f32-vec-rng-select",
+		"f64-beam-merge",
+		"f64-beam-pop",
+		"f64-beam-reset",
+		"f64-beam-sort",
+		"f64-vec-dot-sel",
+		"f64-vec-filter-sel",
+		"f64-vec-mask-dot",
+		"f64-vec-mask-filter",
+		"f64-vec-mul-add1",
+		"f64-vec-scatter-add",
+		"f64-vec-scatter-add2",
+		"fd-mmap-read-f32-vec",
+		"fd-mmap-read-i32-vec",
+		"i32-vec-filter-range",
+		"i32-vec-filter-sel",
+		"i32-vec-hist",
+		"i32-vec-mask-range",
+		"i32-vec-pack-cond",
+		"i64-vec-count-distinct-sel",
+		"i64-vec-ecc",
+		"i64-vec-hash-sum",
+		"i64-vec-ntt",
+		"i64-vec-pqmul",
+		"i64-vec-radix-part8",
+		"u8-vec-adc-rows",
+		"u8-vec-blit-2d",
+		"u8-vec-copy",
+		"u8-vec-copy-str-2d",
+		"u8-vec-fill",
+		"u8-vec-hamming-rows",
+		"u8-vec-set-u16",
+		"u8-vec-set-u32",
+		"u8-vec-set-u56",
+		"u8-vec-u16-at",
+		"u8-vec-u32-at",
+		"u8-vec-u56-at",
+		"uring-close",
+		"uring-open",
+		"uring-ring-pread-u8",
+		"uring-ring-pwrite-sync",
+		"vec-append",
+		"vec-drop",
+		"vec-push",
+		"vec-sub",
+		"vec-tail",
+		"vec-take",
 	}
 }
 
@@ -2208,8 +2293,13 @@ func xavAirVarOpndP(x any) bool {
 	return (symbolp(x) && (!(x == nil)) && (!(alEq(x, true))))
 }
 
-// Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
-// (v ELEM LANES) SIMD type to.
+// Recognize canonical lane-typed vectors, excluding malformed vector type forms.
+// local
+func xavAirVecTyP(ty any) bool {
+	return (stringp(ty) && alTruthy(xavStrStartsWithP(ty, "vec:")))
+}
+
+// Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
 func xavAirValidTyP(ty any) bool {
 	return (stringp(ty) &&
 		(alEqual(ty, "val") ||
@@ -2221,7 +2311,7 @@ func xavAirValidTyP(ty any) bool {
 			alEqual(ty, "b1") ||
 			alEqual(ty, "f64") ||
 			alEqual(ty, "f32") ||
-			alEqual(ty, "vec")))
+			alTruthy(xavAirVecTyP(ty))))
 }
 
 // Unboxed raw integer types i8..i64 (xa-air-v-raw-int-type-p).
@@ -2250,6 +2340,8 @@ func xavAirBitcastBytes(ty any) int64 {
 func xavAirTyInP(ty any, cls string) bool {
 	if (!stringp(ty)) {
 		return nil
+	} else if alEqual(cls, "vec") {
+		return xavAirVecTyP(ty)
 	} else if alEqual(cls, "raw-int") {
 		return xavAirRawIntTyP(ty)
 	} else if alEqual(cls, "float") {
@@ -2632,7 +2724,7 @@ func xavAirMemValueErr(dsts XaiStrPairList, op string, mty string, rem any, valT
 	if alTruthy(xavAirMemLoadOpP(op)) {
 		if (!(pairp(dsts) && (alTail(dsts) == nil))) {
 			return alCat(op, " requires exactly 1 destination")
-		} else if (alEqual(op, "v.load") && (!(alEqual(d0, "vec")))) {
+		} else if (alEqual(op, "v.load") && (!alTruthy(xavAirVecTyP(d0)))) {
 			return "v.load must produce a vec destination"
 		} else if (!(alEqual(d0, mty))) {
 			return alCat(op, " destination type ", xavAirTyName(d0), " mismatches (type ", mty, ")")
@@ -2676,7 +2768,7 @@ func xavAirMemValueErr(dsts XaiStrPairList, op string, mty string, rem any, valT
 			xavAirNoDstErr(dsts, op),
 			func() any {
 				return alOr(
-					func() any { if alEqual(mty, "vec") { return nil }; return "v.store (type T) must be a vector type" }(),
+					func() any { if alTruthy(xavAirVecTyP(mty)) { return nil }; return "v.store (type T) must be a vector type" }(),
 					func() any {
 						return xavAirOpndInErr(xavAirNthOpnd(rem, 2), "vec", valTy, "v.store value")
 					},
@@ -3281,8 +3373,66 @@ func xavAirHTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 	}
 }
 
-// Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
-// operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
+// Check the mixed-shape signed dot and binary16 forms without relying on a compiler-side type check.
+// local
+func xavAirFpxTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrMap) *string {
+	a := xavAirNthOpnd(args, 0)
+	b := xavAirNthOpnd(args, 1)
+	ty := xavAirOpndTy(b, valTy)
+	if alEqual(op, "l.f16.widen") {
+		return alOr(xavAirDst1Err(dsts, "f32", op), func() any { return xavAirOpndInErr(a, "i64", valTy, op) })
+	} else if alEqual(op, "l.f16.narrow") {
+		return alOr(xavAirDst1Err(dsts, "i64", op), func() any { return xavAirOpndInErr(a, "f32", valTy, op) })
+	} else if alEqual(op, "v.f16.widen") {
+		return alOr(
+			xavAirDst1Err(dsts, "vec:f32:4", op),
+			func() any {
+				return alOr(
+					xavAirOpndInErr(a, "vec:i16:8", valTy, op),
+					func() any {
+						return func() any {
+							if (alTruthy(xavAirIntImmP(b)) &&
+								(xavListLen(b) == 2) &&
+								(alEqual(nth(1, b), 0) || alEqual(nth(1, b), 1))) {
+								return nil
+							} else {
+								return "v.f16.widen requires an (i 0) or (i 1) half selector"
+							}
+						}()
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "v.f16.narrow") {
+		return alOr(
+			xavAirDst1Err(dsts, "vec:i16:8", op),
+			func() any {
+				return xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0)
+			},
+		)
+	} else {
+		return alOr(
+			xavAirDst1Err(dsts, "vec:i32:4", op),
+			func() any {
+				return alOr(
+					xavAirOpndInErr(a, "vec:i32:4", valTy, op),
+					func() any {
+						return func() any {
+							if ((alEqual(ty, "vec:i16:8") || alEqual(ty, "vec:i8:16")) &&
+								alEqual(ty, xavAirOpndTy(xavAirNthOpnd(args, 2), valTy))) {
+								return nil
+							} else {
+								return "v.sdot requires matching i8x16 or i16x8 operands"
+							}
+						}()
+					},
+				)
+			},
+		)
+	}
+}
+
+// Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrMap) *string {
 	mty := xavAirLeadTy(args)
 	rem := xavAirAfterTy(args)
@@ -3328,7 +3478,7 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 			},
 		)
 	} else if alEqual(op, "v.extract") {
-		if (!(stringp(mty) && (alEqual(mty, "vec") || alTruthy(xavAirTyInP(mty, "scalar"))))) {
+		if (!(stringp(mty) && (alTruthy(xavAirVecTyP(mty)) || alTruthy(xavAirTyInP(mty, "scalar"))))) {
 			return "v.extract needs a leading lane or vector (type T)"
 		} else if (!(pairp(dsts) && (alTail(dsts) == nil) && alEqual(d0, mty))) {
 			return "v.extract needs one destination of its (type T)"
@@ -3543,6 +3693,12 @@ func xavAirOpTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStr
 				return xavAirCloNewErr(args, valTy, sigm, bclos)
 			},
 		)
+	} else if (alEqual(op, "v.sdot") ||
+		alEqual(op, "v.f16.widen") ||
+		alEqual(op, "v.f16.narrow") ||
+		alEqual(op, "l.f16.widen") ||
+		alEqual(op, "l.f16.narrow")) {
+		return xavAirFpxTypingErr(dsts, op, args, valTy)
 	} else if alTruthy(xavAirOpFamilyP(op, "v.")) {
 		return xavAirVTypingErr(dsts, op, args, valTy)
 	} else if alTruthy(xavAirOpFamilyP(op, "h.")) {
@@ -4488,16 +4644,26 @@ func xavAirVerifyModOpts(modForm any, allowEmpty bool) (any, any, any) {
 				if (okG == nil) {
 					return nil, errG, 0
 				} else {
-					return xavAirVerifyFnsLoop(
-						fns,
-						fnEffMap,
-						0,
-						[]any{
-							xavAirBuildOpMap(xavAirOpRows(), map[any]any{}),
-							sigm,
-							xavAirBuildStrSet(xavAirBuiltinCloNames(), map[any]any{}),
-						},
-					)
+					okF, msgF, nf := xavAirVerifyFnsLoop(
+	fns,
+	fnEffMap,
+	0,
+	[]any{
+		xavAirBuildOpMap(xavAirOpRows(), map[any]any{}),
+		sigm,
+		xavAirBuildStrSet(xavAirBuiltinCloNames(), map[any]any{}),
+	},
+)
+					if (okF == nil) {
+						return nil, msgF, nf
+					} else {
+						okA, msgA := xavT2CheckAirAbiMod(modForm)
+						if (okA == nil) {
+							return nil, msgA, nf
+						} else {
+							return true, "OK", nf
+						}
+					}
 				}
 			}
 		}

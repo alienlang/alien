@@ -1460,7 +1460,8 @@ pub fn xa_mac_mat_resolve(rt: Val, stbl: Val) -> Val {
         None
     } else if symbolp(rt) {
         let s = string_downcase(rt.to_string());
-        if (al_truthy(&(xa_all_tparams_has_p(s, stbl, None))) || al_truthy(&(xa_mac_fn_tparam_p(s, stbl)))) {
+        if (al_truthy(&(xa_all_tparams_type_p(s, stbl, None))) ||
+            al_truthy(&(xa_mac_fn_tparam_p(s, stbl)))) {
             None
         } else {
             let d = xa_sb_get_val(concat("__data_type:", s), stbl);

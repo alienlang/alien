@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 75 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -77,16 +77,64 @@ function xaWordBuiltinInfo(name) {
     return [4n, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"];
   } else if (al_equal(name, "bytes-aes256-gcm-open")) {
     return [4n, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"];
+  } else if (al_equal(name, "bytes-aes128-gcm-seal-iv")) {
+    return [4n, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv"];
+  } else if (al_equal(name, "bytes-aes128-gcm-open-iv")) {
+    return [4n, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv"];
+  } else if (al_equal(name, "bytes-aes256-gcm-seal-iv")) {
+    return [4n, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv"];
+  } else if (al_equal(name, "bytes-aes256-gcm-open-iv")) {
+    return [4n, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-seal")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
+  } else if (al_equal(name, "bytes-aes256-gcm-siv-seal")) {
+    return [4n, "rt_b_bytes_aes256_gcm_siv_seal", "rt_clo_bytes_aes256_gcm_siv_seal"];
+  } else if (al_equal(name, "bytes-aes256-gcm-siv-open")) {
+    return [4n, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"];
+  } else if (al_equal(name, "secret-slot-from-bytes")) {
+    return [1n, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"];
+  } else if (al_equal(name, "secret-slot-random")) {
+    return [1n, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"];
+  } else if (al_equal(name, "secret-slot-len")) {
+    return [1n, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"];
+  } else if (al_equal(name, "secret-slot-wipe!")) {
+    return [1n, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"];
+  } else if (al_equal(name, "secret-slot-aead-seal")) {
+    return [5n, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"];
+  } else if (al_equal(name, "secret-slot-aead-open")) {
+    return [5n, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"];
+  } else if (al_equal(name, "secret-slot-hmac-into")) {
+    return [3n, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"];
+  } else if (al_equal(name, "secret-slot-hkdf-expand")) {
+    return [4n, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand"];
+  } else if (al_equal(name, "secret-slot-hkdf-iv12")) {
+    return [3n, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12"];
+  } else if (al_equal(name, "secret-slot-aes128-ecb")) {
+    return [2n, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb"];
+  } else if (al_equal(name, "secret-slot-ct-eq")) {
+    return [2n, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq"];
   } else if (al_equal(name, "bytes-keccak-f1600")) {
     return [1n, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"];
   } else if (al_equal(name, "bytes-sha512")) {
     return [1n, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"];
   } else if (al_equal(name, "bytes-sha384")) {
     return [1n, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"];
+  } else if (al_equal(name, "bytes-sha1")) {
+    return [1n, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"];
+  } else if (al_equal(name, "bytes-hmac-sha1")) {
+    return [2n, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"];
+  } else if (al_equal(name, "bytes-hmac-sha256-init")) {
+    return [1n, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init"];
+  } else if (al_equal(name, "bytes-hmac-sha256-mac")) {
+    return [2n, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac"];
+  } else if (al_equal(name, "bytes-blake2b")) {
+    return [3n, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"];
+  } else if (al_equal(name, "bytes-blake2b-param")) {
+    return [5n, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"];
+  } else if (al_equal(name, "bytes-modexp-ct")) {
+    return [3n, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"];
   } else if (al_equal(name, "bytes-keccak-absorb")) {
     return [3n, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
   } else if (al_equal(name, "bytes-keccak-sponge")) {
@@ -99,12 +147,24 @@ function xaWordBuiltinInfo(name) {
     return [1n, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
   } else if (al_equal(name, "bits->f64")) {
     return [1n, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
+  } else if (al_equal(name, "f16-bits->f32")) {
+    return [1n, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"];
+  } else if (al_equal(name, "f32->f16-bits")) {
+    return [1n, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"];
   } else if (al_equal(name, "i64-popcnt")) {
     return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
   } else if (al_equal(name, "i64-ctz")) {
     return [1n, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
   } else if (al_equal(name, "i64-clz")) {
     return [1n, "rt_b_i64_clz", "rt_clo_i64_clz"];
+  } else if (al_equal(name, "crc32-ieee-str")) {
+    return [4n, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
+  } else if (al_equal(name, "crc32-ieee-u8-vec")) {
+    return [4n, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
+  } else if (al_equal(name, "adler32-update")) {
+    return [4n, "rt_b_adler32_update", "rt_clo_adler32_update"];
+  } else if (al_equal(name, "adler32-combine")) {
+    return [3n, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
   } else {
     return null;
   }
@@ -135,7 +195,10 @@ function xaWordPure2P(hn) {
     "bytes-u56-at",
     "bytes-u16be-at",
     "bytes-u32be-at",
-    "fxmulhi"
+    "fxmulhi",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at"
   );
 }
 
@@ -162,8 +225,14 @@ function xaWordAead4P(hn) {
     "bytes-aes128-gcm-open",
     "bytes-aes256-gcm-seal",
     "bytes-aes256-gcm-open",
+    "bytes-aes128-gcm-seal-iv",
+    "bytes-aes128-gcm-open-iv",
+    "bytes-aes256-gcm-seal-iv",
+    "bytes-aes256-gcm-open-iv",
     "bytes-chacha20-poly1305-seal",
-    "bytes-chacha20-poly1305-open"
+    "bytes-chacha20-poly1305-open",
+    "bytes-aes256-gcm-siv-seal",
+    "bytes-aes256-gcm-siv-open"
   );
 }
 
@@ -193,6 +262,44 @@ function xaWordSha512P(hn) {
   return xaStrIn(hn, "bytes-sha512", "bytes-sha384");
 }
 
+/** The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`. */
+function xaWordBlake2bP(hn, argc) {
+  if (al_equal(hn, "bytes-blake2b")) {
+    return al_equal(argc, 3n);
+  } else if (al_equal(hn, "bytes-blake2b-param")) {
+    return al_equal(argc, 5n);
+  } else {
+    return null;
+  }
+}
+
+/** The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`. */
+function xaWordSha1P(hn, argc) {
+  if (al_equal(hn, "bytes-sha1")) {
+    return al_equal(argc, 1n);
+  } else if (al_equal(hn, "bytes-hmac-sha1")) {
+    return al_equal(argc, 2n);
+  } else {
+    return null;
+  }
+}
+
+/** The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`. */
+function xaWordHmacKeyedP(hn, argc) {
+  if (al_equal(hn, "bytes-hmac-sha256-init")) {
+    return al_equal(argc, 1n);
+  } else if (al_equal(hn, "bytes-hmac-sha256-mac")) {
+    return al_equal(argc, 2n);
+  } else {
+    return null;
+  }
+}
+
+/** The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`. */
+function xaWordModexpP(hn, argc) {
+  return (al_equal(hn, "bytes-modexp-ct") && al_equal(argc, 3n));
+}
+
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
  * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
@@ -217,18 +324,55 @@ function xaWordRetType(hn, argc) {
       return 1n;
     }
   } else if ((al_equal(argc, 4n) &&
-    al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+    al_truthy(xaStrIn(
+      hn,
+      "bytes-aes128-gcm-seal",
+      "bytes-aes256-gcm-seal",
+      "bytes-aes128-gcm-seal-iv",
+      "bytes-aes256-gcm-seal-iv",
+      "bytes-chacha20-poly1305-seal",
+      "bytes-aes256-gcm-siv-seal"
+    )))) {
+    return "str";
+  } else if ((al_equal(argc, 1n) &&
+    al_truthy(xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")))) {
+    return 1n;
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "secret-slot-aead-seal"))) {
+    return "str";
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hmac-into"))) {
+    return 1n;
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
+    return 1n;
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hkdf-iv12"))) {
+    return "str";
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-aes128-ecb"))) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "f64->bits"))) {
     return "int";
-  } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
+  } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "bits->f64", "f16-bits->f32")))) {
+    return "f64";
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "f32->f16-bits"))) {
+    return 1n;
+  } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "f64-fma", "f32-fma")))) {
     return "f64";
   } else if (al_truthy(xaWordKeccakP(hn, argc))) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
     return "str";
-  } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
+  } else if (al_truthy(xaWordBlake2bP(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordSha1P(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordModexpP(hn, argc))) {
+    return "str";
+  } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
     return "i64-vec";
+  } else if (((al_equal(argc, 4n) &&
+      al_truthy(xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) ||
+    (al_equal(argc, 3n) && al_equal(hn, "adler32-combine")))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -267,7 +411,38 @@ function xaWordArgType(hn, argc, idx) {
     }
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordAead4P(hn)))) {
     return "str";
-  } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "secret-slot-from-bytes"))) {
+    return "str";
+  } else if ((al_equal(argc, 1n) &&
+    al_truthy(xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!")))) {
+    return 1n;
+  } else if ((al_equal(argc, 5n) && al_truthy(xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open")))) {
+    if ((idx < 2n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")))) {
+    if ((idx < 2n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
+    if (al_equal(idx, 2n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-aes128-ecb"))) {
+    if (al_equal(idx, 0n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-ct-eq"))) {
+    return 1n;
+  } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "bits->f64", "f16-bits->f32")))) {
     return "int";
   } else if (al_truthy(xaWordKeccakP(hn, argc))) {
     if (al_equal(idx, 0n)) {
@@ -276,6 +451,18 @@ function xaWordArgType(hn, argc, idx) {
       return 1n;
     }
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
+    return "str";
+  } else if (al_truthy(xaWordBlake2bP(hn, argc))) {
+    if (al_equal(idx, 1n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if (al_truthy(xaWordSha1P(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordModexpP(hn, argc))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
     if (al_equal(idx, 0n)) {
@@ -289,6 +476,34 @@ function xaWordArgType(hn, argc, idx) {
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ecc"))) {
+    if (al_equal(idx, 0n)) {
+      return "i64-vec";
+    } else if (al_equal(idx, 1n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "crc32-ieee-str"))) {
+    if (al_equal(idx, 1n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "crc32-ieee-u8-vec"))) {
+    if (al_equal(idx, 1n)) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "adler32-update"))) {
+    if (al_equal(idx, 1n)) {
+      return 0n;
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "adler32-combine"))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -341,7 +556,13 @@ function xaWordRtKind(rtn) {
     "rt_b_bytes_aes128_ecb_block",
     "rt_b_bytes_aes128_gcm_seal",
     "rt_b_bytes_aes256_gcm_seal",
+    "rt_b_bytes_aes128_gcm_seal_iv",
+    "rt_b_bytes_aes256_gcm_seal_iv",
     "rt_b_bytes_chacha20_poly1305_seal",
+    "rt_b_bytes_aes256_gcm_siv_seal",
+    "rt_b_secret_slot_aead_seal",
+    "rt_b_secret_slot_aes128_ecb",
+    "rt_b_secret_slot_hkdf_iv12",
     "rt_b_strbuf_to_str",
     "rt_fbip_strbuf_to_str",
     "rt_b_bytes_keccak_f1600",
@@ -349,13 +570,47 @@ function xaWordRtKind(rtn) {
     "rt_b_bytes_keccak_sponge",
     "rt_b_bytes_sha512",
     "rt_b_bytes_sha384",
+    "rt_b_bytes_sha1",
+    "rt_b_bytes_hmac_sha1",
+    "rt_b_bytes_hmac_sha256_init",
+    "rt_b_bytes_hmac_sha256_mac",
+    "rt_b_bytes_blake2b",
+    "rt_b_bytes_blake2b_param",
+    "rt_b_bytes_modexp_ct",
     "rt_b_bytes_keccak_f1600_4x",
     "rt_b_bytes_keccak_xof4x"
   ))) {
     return "string";
   } else if ((al_truthy(xaWordRtBitopP(rtn)) ||
-    al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")))) {
+    al_truthy(xaStrIn(
+      rtn,
+      "rt_b_bytes_xxh32",
+      "rt_b_bytes_xxh64_low",
+      "rt_b_crc32_ieee_str",
+      "rt_b_crc32_ieee_u8_vec",
+      "rt_b_adler32_update",
+      "rt_b_adler32_combine",
+      "rt_b_secret_slot_from_bytes",
+      "rt_b_secret_slot_random",
+      "rt_b_secret_slot_len",
+      "rt_b_secret_slot_hmac_into",
+      "rt_b_secret_slot_hkdf_expand"
+    )))) {
     return "fix";
+  } else if (al_truthy(xaStrIn(
+    rtn,
+    "rt_b_u8_vec_set_u16",
+    "rt_fbip_u8_vec_set_u16",
+    "rt_b_u8_vec_set_u32",
+    "rt_fbip_u8_vec_set_u32",
+    "rt_b_u8_vec_set_u56",
+    "rt_fbip_u8_vec_set_u56",
+    "rt_b_u8_vec_copy",
+    "rt_fbip_u8_vec_copy",
+    "rt_b_u8_vec_fill",
+    "rt_fbip_u8_vec_fill"
+  ))) {
+    return "u8-vec";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
     return "strbuf";
   } else {
@@ -383,11 +638,11 @@ function xaWordStrbufRtP(rtn) {
 
 /**
  * AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
- * fresh boxed vector, a string builder), else nil.
+ * fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
  */
 function xaWordRtKindFact(rtn) {
   const k = xaWordRtKind(rtn);
-  if ((al_equal(k, "vec") || al_equal(k, "strbuf"))) {
+  if ((al_equal(k, "vec") || al_equal(k, "strbuf") || al_equal(k, "u8-vec"))) {
     return ["kind", k];
   } else {
     return null;
@@ -403,7 +658,10 @@ function xaWordRtFixP(rtn) {
     "rt_b_bytes_u56_at",
     "rt_b_bytes_u16be_at",
     "rt_b_bytes_u32be_at",
-    "rt_b_fxmulhi"
+    "rt_b_fxmulhi",
+    "rt_b_u8_vec_u16_at",
+    "rt_b_u8_vec_u32_at",
+    "rt_b_u8_vec_u56_at"
   );
 }
 
@@ -434,7 +692,16 @@ function xaWordRtNogcP(rtn) {
             "rt_aead_aes128_ecb_hw",
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2"
+            "rt_aead_chacha20_avx2",
+            "rt_aead_chacha20_avx512",
+            "rt_aead_aes256_gcm_siv_hw",
+            "rt_media_hw_probe",
+            "rt_crc32_ieee_hw",
+            "rt_adler32_hw",
+            "rt_b_crc32_ieee_str",
+            "rt_b_crc32_ieee_u8_vec",
+            "rt_b_adler32_update",
+            "rt_b_adler32_combine"
           )
       )
     )
@@ -457,7 +724,16 @@ function xaWordRtArity2P(rtn) {
             : al_or(
               xaWordRtF64P(rtn),
               () => al_or(
-                xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                xaStrIn(
+                  rtn,
+                  "rt_b_f64_vec_make",
+                  "rt_b_vec_make",
+                  "rt_b_bytes_aes128_ecb_block",
+                  "rt_b_bytes_hmac_sha1",
+                  "rt_b_bytes_hmac_sha256_mac",
+                  "rt_b_secret_slot_aes128_ecb",
+                  "rt_b_secret_slot_ct_eq"
+                ),
                 () => (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"))
               )
             )
@@ -492,12 +768,21 @@ function xaWordRtArity1P(rtn) {
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
+            "rt_aead_chacha20_avx512",
+            "rt_aead_aes256_gcm_siv_hw",
             "rt_b_bytes_keccak_f1600",
             "rt_b_bytes_sha512",
             "rt_b_bytes_sha384",
+            "rt_b_bytes_sha1",
+            "rt_b_bytes_hmac_sha256_init",
             "rt_sha512_hw_probe",
             "rt_b_bytes_keccak_f1600_4x",
-            "rt_pqc_hw_probe"
+            "rt_pqc_hw_probe",
+            "rt_media_hw_probe",
+            "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_random",
+            "rt_b_secret_slot_len",
+            "rt_b_secret_slot_wipe"
           )
       )
     )
@@ -505,7 +790,7 @@ function xaWordRtArity1P(rtn) {
 }
 
 /**
- * The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+ * The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
  * forms, each returning an i64-vec or raising.
  */
 function xaWordNttRtP(rtn) {
@@ -514,18 +799,53 @@ function xaWordNttRtP(rtn) {
     "rt_b_i64_vec_ntt",
     "rt_fbip_i64_vec_ntt",
     "rt_b_i64_vec_pqmul",
-    "rt_fbip_i64_vec_pqmul"
+    "rt_fbip_i64_vec_pqmul",
+    "rt_b_i64_vec_ecc",
+    "rt_fbip_i64_vec_ecc"
   );
 }
 
-/** Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin. */
+/**
+ * Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
+ * SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
+ */
 function xaWordRtArity3P(rtn) {
-  return al_equal(rtn, "rt_b_bytes_keccak_absorb");
+  return xaStrIn(
+    rtn,
+    "rt_b_bytes_keccak_absorb",
+    "rt_b_bytes_blake2b",
+    "rt_b_bytes_modexp_ct",
+    "rt_b_adler32_combine",
+    "rt_crc32_ieee_hw",
+    "rt_b_secret_slot_hmac_into",
+    "rt_b_secret_slot_hkdf_iv12",
+    "rt_b_u8_vec_set_u16",
+    "rt_fbip_u8_vec_set_u16",
+    "rt_b_u8_vec_set_u32",
+    "rt_fbip_u8_vec_set_u32",
+    "rt_b_u8_vec_set_u56",
+    "rt_fbip_u8_vec_set_u56"
+  );
+}
+
+/**
+ * Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
+ * and u8-vec-copy.
+ */
+function xaWordRtArity5P(rtn) {
+  return xaStrIn(
+    rtn,
+    "rt_b_bytes_blake2b_param",
+    "rt_b_secret_slot_aead_seal",
+    "rt_b_secret_slot_aead_open",
+    "rt_b_u8_vec_copy",
+    "rt_fbip_u8_vec_copy"
+  );
 }
 
 /**
  * Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
- * Keccak sponge, the NTT and the SHA-512 hardware compressor.
+ * Keccak sponge, the NTT, the SHA-512 hardware compressor, IEEE CRC-32 / Adler-32 checksums, and u8-vec-fill.
  */
 function xaWordRtArity4P(rtn) {
   return xaStrIn(
@@ -537,16 +857,32 @@ function xaWordRtArity4P(rtn) {
     "rt_b_bytes_aes128_gcm_open",
     "rt_b_bytes_aes256_gcm_seal",
     "rt_b_bytes_aes256_gcm_open",
+    "rt_b_bytes_aes128_gcm_seal_iv",
+    "rt_b_bytes_aes128_gcm_open_iv",
+    "rt_b_bytes_aes256_gcm_seal_iv",
+    "rt_b_bytes_aes256_gcm_open_iv",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_bytes_chacha20_poly1305_open",
+    "rt_b_bytes_aes256_gcm_siv_seal",
+    "rt_b_bytes_aes256_gcm_siv_open",
+    "rt_b_secret_slot_hkdf_expand",
     "rt_b_bytes_keccak_sponge",
     "rt_b_i64_vec_ntt",
     "rt_fbip_i64_vec_ntt",
     "rt_sha512_blocks_hw",
+    "rt_sha512_blocks_avx512",
     "rt_b_bytes_keccak_xof4x",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",
-    "rt_fbip_i64_vec_pqmul"
+    "rt_fbip_i64_vec_pqmul",
+    "rt_b_i64_vec_ecc",
+    "rt_fbip_i64_vec_ecc",
+    "rt_b_crc32_ieee_str",
+    "rt_b_crc32_ieee_u8_vec",
+    "rt_b_adler32_update",
+    "rt_adler32_hw",
+    "rt_b_u8_vec_fill",
+    "rt_fbip_u8_vec_fill"
   );
 }
 
@@ -570,7 +906,31 @@ function xaWordAbiSelftest() {
     al_truthy(xaWordAbiArityOkP("rt_b_i64_popcnt", 1n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_i64_ctz", 1n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_i64_clz", 1n)) &&
-    al_truthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1n)))) {
+    al_truthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_sha1", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_adler32_update", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_adler32_combine", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_u16_at", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_u32_at", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_u56_at", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_set_u16", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_set_u16", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_set_u32", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_set_u32", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_set_u56", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_set_u56", 3n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_copy", 5n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_u8_vec_fill", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4n)))) {
     return true;
   } else {
     throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
@@ -603,6 +963,32 @@ function xaWordPushfRtWidth(rtn) {
   }
 }
 
+/** Byte width of an inline u8-vec little-endian word load (`rt_b_u8_vec_u{16,32,56}_at`), or 0. */
+function xaWordU8loadWidth(rtn) {
+  if (al_equal(rtn, "rt_b_u8_vec_u16_at")) {
+    return 2n;
+  } else if (al_equal(rtn, "rt_b_u8_vec_u32_at")) {
+    return 4n;
+  } else if (al_equal(rtn, "rt_b_u8_vec_u56_at")) {
+    return 7n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Byte width of an affine inline u8-vec little-endian word store (`rt_fbip_u8_vec_set_u{16,32,56}`), or 0. */
+function xaWordU8setWidth(rtn) {
+  if (al_equal(rtn, "rt_fbip_u8_vec_set_u16")) {
+    return 2n;
+  } else if (al_equal(rtn, "rt_fbip_u8_vec_set_u32")) {
+    return 4n;
+  } else if (al_equal(rtn, "rt_fbip_u8_vec_set_u56")) {
+    return 7n;
+  } else {
+    return 0n;
+  }
+}
+
 /**
  * Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. The 64-bit
  * loads (`i64s` signed, `u64` unsigned) return a BigInt for a word outside the fixnum range.
@@ -629,8 +1015,8 @@ function xaWordLoadRtKind(rtn) {
 
 /**
  * Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
- * an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`, each with two tagged
- * `val` arguments.
+ * a u8-vec LE word load, an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`,
+ * each with two tagged `val` arguments.
  */
 function xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst) {
   return (
@@ -639,11 +1025,11 @@ function xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst) {
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val")
           ? (
             al_equal(xaAirVOpType(nth(2n, args), valtbl), "val")
-              ? ((!(xaWordLoadRtKind(cname) === null)) ? xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "string") : (al_equal(cname, "rt_b_fxmulhi") ? al_bool((!(dst === null))) : ((xaWordPushRtWidth(cname) > 0n) ? (
+              ? ((!(xaWordLoadRtKind(cname) === null)) ? xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "string") : ((xaWordU8loadWidth(cname) > 0n) ? (al_bool((!(dst === null))) && al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))) : (al_equal(cname, "rt_b_fxmulhi") ? al_bool((!(dst === null))) : ((xaWordPushRtWidth(cname) > 0n) ? (
                 al_truthy(stringEqAt(cname, 0n, "rt_fbip_"))
                   ? (al_bool((!(dst === null))) && al_eq(xaAirVOpTag(nth(1n, args)), sym("var")))
                   : null
-              ) : ((xaWordPushfRtWidth(cname) > 0n) ? xaAirH2lWordPushfP(cname, args, valtbl, dst) : null))))
+              ) : ((xaWordPushfRtWidth(cname) > 0n) ? xaAirH2lWordPushfP(cname, args, valtbl, dst) : null)))))
               : null
           )
           : null
@@ -691,9 +1077,14 @@ function xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks,
       : al_or(xaAirH2lOpIsKindP(a2, kmap, "fix"), () => xaAirH2lOpKnownFixP(a2, valtbl, blocks))
   );
   const lk = xaWordLoadRtKind(cname);
+  const u8w = xaWordU8loadWidth(cname);
   if ((!(lk === null))) {
     const ck = xaAirH2lConstNonnegIdx(a2, null, c2, 268435450n);
     return xaAirH2lEmitStrWord(a1, a2, null, true, kf2, ck, lk, cname, dst, st);
+  } else if ((u8w > 0n)) {
+    const ck = xaAirH2lConstNonnegIdx(a2, null, c2, 268435450n);
+    const kv = xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "u8-vec");
+    return xaAirH2lWordEmitU8load(a1, a2, kv, kf2, ck, u8w, cname, dst, st);
   } else if (al_equal(cname, "rt_b_fxmulhi")) {
     const c1 = xaAirH2lConstFixnum(a1, valtbl, blocks);
     return xaAirH2lWordEmitMulhi(a1, a2, ((!(c1 === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks)), ((!(c2 === null)) ? true : kf2), c1, c2, dst, st);
@@ -1416,5 +1807,346 @@ function xaAirH2lWordEmitBitop(cname, xOp, kf, dst, st) {
     const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
     return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st4);
   }
+}
+
+/**
+ * Emit exact little-endian load of `width` (2, 4, or 7) bytes from u8-vec `v-op` at raw index `ui-op` or constant
+ * `const-k`; width 7 composes i32 + i16 + i8 so byte `off + 7` is never read. Returns `(i64-var . state)`.
+ */
+function xaAirH2lWordU8loadRaw(vOp, uiOp, constK, width, st) {
+  const hasCk = al_bool((!(constK === null)));
+  if ((width === 2n)) {
+    const lr = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFresh(
+          "i16",
+          "l.load",
+          [[sym("imm-type"), "i16"], vOp, [sym("imm-i"), (11n + constK)]],
+          st
+        )
+        : xaAirH2lEmitFresh(
+          "i16",
+          "l.loadx",
+          [[sym("imm-type"), "i16"], vOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), 11n]],
+          st
+        )
+    );
+    return xaAirH2lEmitFresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(lr)]], tail(lr));
+  } else if ((width === 4n)) {
+    const lr = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFresh(
+          "i32",
+          "l.load",
+          [[sym("imm-type"), "i32"], vOp, [sym("imm-i"), (11n + constK)]],
+          st
+        )
+        : xaAirH2lEmitFresh(
+          "i32",
+          "l.loadx",
+          [[sym("imm-type"), "i32"], vOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), 11n]],
+          st
+        )
+    );
+    return xaAirH2lEmitFresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(lr)]], tail(lr));
+  } else {
+    const l0 = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFresh(
+          "i32",
+          "l.load",
+          [[sym("imm-type"), "i32"], vOp, [sym("imm-i"), (11n + constK)]],
+          st
+        )
+        : xaAirH2lEmitFresh(
+          "i32",
+          "l.loadx",
+          [[sym("imm-type"), "i32"], vOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), 11n]],
+          st
+        )
+    );
+    const z0 = xaAirH2lEmitFresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(l0)]], tail(l0));
+    const l1 = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFresh(
+          "i16",
+          "l.load",
+          [[sym("imm-type"), "i16"], vOp, [sym("imm-i"), (15n + constK)]],
+          tail(z0)
+        )
+        : xaAirH2lEmitFresh(
+          "i16",
+          "l.loadx",
+          [[sym("imm-type"), "i16"], vOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), 15n]],
+          tail(z0)
+        )
+    );
+    const z1 = xaAirH2lEmitFresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(l1)]], tail(l1));
+    const s1 = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(z1)], [sym("imm-i"), 32n]], tail(z1));
+    const o1 = xaAirH2lEmitFresh("i64", "l.or", [[sym("var"), head(z0)], [sym("var"), head(s1)]], tail(s1));
+    const l2 = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFresh(
+          "i8",
+          "l.load",
+          [[sym("imm-type"), "i8"], vOp, [sym("imm-i"), (17n + constK)]],
+          tail(o1)
+        )
+        : xaAirH2lEmitFresh(
+          "i8",
+          "l.loadx",
+          [[sym("imm-type"), "i8"], vOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), 17n]],
+          tail(o1)
+        )
+    );
+    const z2 = xaAirH2lEmitFresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(l2)]], tail(l2));
+    const s2 = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(z2)], [sym("imm-i"), 48n]], tail(z2));
+    return xaAirH2lEmitFresh("i64", "l.or", [[sym("var"), head(o1)], [sym("var"), head(s2)]], tail(s2));
+  }
+}
+
+/**
+ * Checked inline u8-vec little-endian word read (`u8-vec-u{16,32,56}-at`) into fixnum `dst`: bad offsets hit the
+ * shared `bounds` trap and wrong receivers delegate cold to `rtn`, keeping zero calls and zero joins on the hot path.
+ */
+function xaAirH2lWordEmitU8load(vOp, idxOp, knownV, knownFix, constK, width, rtn, dst, st) {
+  const src = xaAirH2lStSrc(st);
+  const hasCk = al_bool((!(constK === null)));
+  const brg = (al_truthy(knownV) ? cons(null, st) : xaAirH2lFreshBlk(st));
+  const brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(brg));
+  const tblk = head(brt);
+  const st1 = (al_truthy(knownV) ? tail(brt) : xaAirH2lEmitSubtagGuard(vOp, 248n, head(brg), src, tail(brt)));
+  const st2 = ((al_truthy(hasCk) || al_truthy(knownFix)) ? st1 : xaAirH2lEmitFixGuard(idxOp, tblk, src, st1));
+  const uir = xaAirH2lWordRawIdx(idxOp, null, constK, st2);
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]], tail(uir));
+  const cr = (
+    al_truthy(hasCk)
+      ? (() => {
+        const c1 = xaAirH2lEmitFresh(
+          "b1",
+          "l.ult",
+          [[sym("imm-i"), (constK + (width - 1n))], [sym("var"), head(lr)]],
+          tail(lr)
+        );
+        const brl = xaAirH2lFreshBlk(tail(c1));
+        return cons(
+          head(brl),
+          cons(null, xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c1), head(brl), null, tblk, null, src), tail(brl)))
+        );
+      })()
+      : xaAirH2lWordBoundsTr(head(uir), head(lr), width, null, tblk, src, tail(lr))
+  );
+  const st5 = xaAirH2lFinishLocalTrapBlk("bounds", tblk, src, tail(tail(cr)));
+  const st6 = (
+    al_truthy(knownV)
+      ? st5
+      : xaAirH2lCloseTrapCall(rtn, vOp, idxOp, src, xaAirH2lOpenBlk(head(brg), null, ["cold"], st5))
+  );
+  const st7 = xaAirH2lOpenBlk(head(cr), null, null, st6);
+  const zr = xaAirH2lWordU8loadRaw(vOp, head(uir), constK, width, st7);
+  const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3n]], tail(zr));
+  return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+}
+
+/**
+ * Emit exact little-endian store of the low `width` (2, 4, or 7) bytes of `raw-op` into u8-vec `v-op` at raw index
+ * `ui-op` or constant `const-k`; width 7 uses exact 4+2+1 stores so byte `off + 7` is never touched.
+ */
+function xaAirH2lWordU8setStore(vOp, uiOp, constK, rawOp, width, st) {
+  const hasCk = al_bool((!(constK === null)));
+  if ((width === 2n)) {
+    const t16 = xaAirH2lEmitFresh("i16", "l.trunc", [[sym("imm-type"), "i16"], rawOp], st);
+    if (al_truthy(hasCk)) {
+      return xaAirH2lEmitFacts(
+        null,
+        "l.store",
+        [[sym("imm-type"), "i16"], vOp, [sym("imm-i"), (11n + constK)], [sym("var"), head(t16)]],
+        null,
+        null,
+        tail(t16)
+      );
+    } else {
+      return xaAirH2lEmitFacts(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i16"],
+          vOp,
+          uiOp,
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 11n],
+          [sym("var"), head(t16)]
+        ],
+        null,
+        null,
+        tail(t16)
+      );
+    }
+  } else if ((width === 4n)) {
+    const t32 = xaAirH2lEmitFresh("i32", "l.trunc", [[sym("imm-type"), "i32"], rawOp], st);
+    if (al_truthy(hasCk)) {
+      return xaAirH2lEmitFacts(
+        null,
+        "l.store",
+        [[sym("imm-type"), "i32"], vOp, [sym("imm-i"), (11n + constK)], [sym("var"), head(t32)]],
+        null,
+        null,
+        tail(t32)
+      );
+    } else {
+      return xaAirH2lEmitFacts(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i32"],
+          vOp,
+          uiOp,
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 11n],
+          [sym("var"), head(t32)]
+        ],
+        null,
+        null,
+        tail(t32)
+      );
+    }
+  } else {
+    const t32 = xaAirH2lEmitFresh("i32", "l.trunc", [[sym("imm-type"), "i32"], rawOp], st);
+    const s1 = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFacts(
+          null,
+          "l.store",
+          [[sym("imm-type"), "i32"], vOp, [sym("imm-i"), (11n + constK)], [sym("var"), head(t32)]],
+          null,
+          null,
+          tail(t32)
+        )
+        : xaAirH2lEmitFacts(
+          null,
+          "l.storex",
+          [
+            [sym("imm-type"), "i32"],
+            vOp,
+            uiOp,
+            [sym("imm-i"), 1n],
+            [sym("imm-i"), 11n],
+            [sym("var"), head(t32)]
+          ],
+          null,
+          null,
+          tail(t32)
+        )
+    );
+    const r32 = xaAirH2lEmitFresh("i64", "l.shr", [rawOp, [sym("imm-i"), 32n]], s1);
+    const t16 = xaAirH2lEmitFresh("i16", "l.trunc", [[sym("imm-type"), "i16"], [sym("var"), head(r32)]], tail(r32));
+    const s2 = (
+      al_truthy(hasCk)
+        ? xaAirH2lEmitFacts(
+          null,
+          "l.store",
+          [[sym("imm-type"), "i16"], vOp, [sym("imm-i"), (15n + constK)], [sym("var"), head(t16)]],
+          null,
+          null,
+          tail(t16)
+        )
+        : xaAirH2lEmitFacts(
+          null,
+          "l.storex",
+          [
+            [sym("imm-type"), "i16"],
+            vOp,
+            uiOp,
+            [sym("imm-i"), 1n],
+            [sym("imm-i"), 15n],
+            [sym("var"), head(t16)]
+          ],
+          null,
+          null,
+          tail(t16)
+        )
+    );
+    const r48 = xaAirH2lEmitFresh("i64", "l.shr", [rawOp, [sym("imm-i"), 48n]], s2);
+    const t8 = xaAirH2lEmitFresh("i8", "l.trunc", [[sym("imm-type"), "i8"], [sym("var"), head(r48)]], tail(r48));
+    if (al_truthy(hasCk)) {
+      return xaAirH2lEmitFacts(
+        null,
+        "l.store",
+        [[sym("imm-type"), "i8"], vOp, [sym("imm-i"), (17n + constK)], [sym("var"), head(t8)]],
+        null,
+        null,
+        tail(t8)
+      );
+    } else {
+      return xaAirH2lEmitFacts(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i8"],
+          vOp,
+          uiOp,
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 17n],
+          [sym("var"), head(t8)]
+        ],
+        null,
+        null,
+        tail(t8)
+      );
+    }
+  }
+}
+
+/**
+ * Inline affine FBIP u8-vec word store (`rt_fbip_u8_vec_set_u{16,32,56}`), structured for `xa-air-opt-pwf` writable-flag
+ * threading: checks sandbox != 2, subtag 248 (when unproven), `rt_w1d_vec_writable`, overflow-safe bounds, and fixnum
+ * value BEFORE any byte store; non-writable, sandboxed, or invalid calls delegate cold to the runtime entry.
+ */
+function xaAirH2lWordEmitU8set(width, args, knownV, knownI, knownX, constK, dst, st) {
+  const v = nth(1n, args);
+  const idx = nth(2n, args);
+  const x = nth(3n, args);
+  const hasCk = al_bool((!(constK === null)));
+  const src = xaAirH2lStSrc(st);
+  const slow = xaAirH2lFreshBlk(st);
+  const fail = head(slow);
+  const join = xaAirH2lFreshBlk(tail(slow));
+  const sbm = xaAirH2lEmitFresh(
+    "i64",
+    "l.tc.load",
+    [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+    tail(join)
+  );
+  const s0 = xaAirH2lWordGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
+  const s1 = (al_truthy(knownV) ? s0 : xaAirH2lEmitSubtagGuard(v, 248n, fail, src, s0));
+  const s3 = xaAirH2lWordOwnerGuard(v, fail, src, s1);
+  const s4 = ((al_truthy(hasCk) || al_truthy(knownI)) ? s3 : xaAirH2lEmitFixGuard(idx, fail, src, s3));
+  const lenr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], v, [sym("imm-i"), 3n]], s4);
+  const br = (
+    al_truthy(hasCk)
+      ? cons(
+        null,
+        xaAirH2lWordGuard("l.ult", [[sym("imm-i"), (constK + (width - 1n))], [sym("var"), head(lenr)]], fail, src, tail(lenr))
+      )
+      : (() => {
+        const iw = xaAirH2lEmitFresh("i64", "l.val.bits", [idx], tail(lenr));
+        const ui = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3n]], tail(iw));
+        const sb1 = xaAirH2lWordGuard("l.ult", [[sym("var"), head(ui)], [sym("var"), head(lenr)]], fail, src, tail(ui));
+        const lst = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(ui)], [sym("imm-i"), (width - 1n)]], sb1);
+        return cons(
+          [sym("var"), head(ui)],
+          xaAirH2lWordGuard("l.ult", [[sym("var"), head(lst)], [sym("var"), head(lenr)]], fail, src, tail(lst))
+        );
+      })()
+  );
+  const s6 = (al_truthy(knownX) ? tail(br) : xaAirH2lEmitFixGuard(x, fail, src, tail(br)));
+  const xw = xaAirH2lEmitFresh("i64", "l.val.bits", [x], s6);
+  const raw = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(xw)], [sym("imm-i"), 3n]], tail(xw));
+  const s7 = xaAirH2lWordU8setStore(v, head(br), constK, [sym("var"), head(raw)], width, tail(raw));
+  const s8 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(v)], src), s7);
+  const s9 = xaAirH2lOpenBlk(fail, null, ["cold"], s8);
+  const ret = xaAirH2lEmitFresh("val", "call.rt", args, s9);
+  const s10 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
+  return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s10);
 }
 

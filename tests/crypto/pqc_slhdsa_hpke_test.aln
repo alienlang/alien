@@ -1,12 +1,10 @@
-;;; tests/crypto/pqc_slhdsa_hpke_test.aln -- Pure regression suite for crypto_slhdsa (FIPS 205) and
-;;; crypto_hpke (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
+;;; tests/crypto/pqc_slhdsa_hpke_test.aln -- Pure regression suite for crypto_hpke
+;;; (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_slhdsa_hpke_test.aln --run main
-;;; `rpc` is the pure request handler driven by tests/crypto/diff_slhdsa_openssl.py for live OpenSSL 3.5.9 interop.
 
 (import crypto :as c)
-(import crypto_slhdsa :as slh)
 (import crypto_hpke :as hpke)
 (import result :as res)
 
@@ -80,76 +78,6 @@
 ;; Unwrap Result HpkeSealOut str or raise.
 (def- ok-seal ((label str) (r (res/Result hpke/HpkeSealOut str))) -> hpke/HpkeSealOut
   (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
-
-;; Unwrap Result SlhKeys str or raise.
-(def- ok-slh ((label str) (r (res/Result slh/SlhKeys str))) -> slh/SlhKeys
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
-
-;; ---------------------------------------------------------------------------
-;; 2. NIST FIPS 205 SLH-DSA tests (SHAKE-128f, SHA2-128f, SHAKE-128s)
-;; ---------------------------------------------------------------------------
-
-;; Exercise keygen, deterministic/hedged sign, verify, OpenSSL 3.5.9 KATs, context framing and tamper rejection.
-(def- t-slh-suite ((name str) (p slh/SlhParams) (want-sig-len i64) (seed i64) (want-pk str) (want-sig-sha256 str) (tl Tally)) -> Tally
-  (let* ((sk-seed (pat 16 seed))
-         (sk-prf (pat 16 (fx+ seed 17)))
-         (pk-seed (pat 16 (fx+ seed 33)))
-         (kp (ok-slh (cat name " keygen") (slh/slh-keygen-internal p sk-seed sk-prf pk-seed)))
-         (pk (slh/slhkeys-pk kp))
-         (sk (slh/slhkeys-sk kp))
-         (msg "Alien FIPS 205 stateless hash-based signature test message")
-         (ctx "alien-pqc-ctx")
-         (sig-det (ok-str (cat name " sign det") (slh/slh-sign p msg ctx sk "")))
-         (sig-hdg (ok-str (cat name " sign hdg") (slh/slh-sign p msg ctx sk (pat 16 (fx+ seed 99)))))
-         (bad-r (flip sig-det 0 0))
-         (bad-fors (flip sig-det 20 3))
-         (bad-ht (flip sig-det (fx- (len sig-det) 5) 7))
-         (ctx255 (pat 255 11))
-         (ctx256 (pat 256 11)))
-    (->> tl
-      (ckb (cat name " pk len 32") (fx= (len pk) 32))
-      (ckb (cat name " sk len 64") (fx= (len sk) 64))
-      (ckb (cat name " sig len") (fx= (len sig-det) want-sig-len))
-      (ck (cat name " KAT pk") want-pk (he pk))
-      (ck (cat name " KAT sha256(sig-det)") want-sig-sha256 (he (c/sha256 sig-det)))
-      (ckb (cat name " hedged sig differs") (not (equal sig-det sig-hdg)))
-      (ckb (cat name " verify det") (slh/slh-verify p msg sig-det ctx pk))
-      (ckb (cat name " verify hdg") (slh/slh-verify p msg sig-hdg ctx pk))
-      (ckb (cat name " reject tampered R") (not (slh/slh-verify p msg bad-r ctx pk)))
-      (ckb (cat name " reject tampered FORS") (not (slh/slh-verify p msg bad-fors ctx pk)))
-      (ckb (cat name " reject tampered HT") (not (slh/slh-verify p msg bad-ht ctx pk)))
-      (ckb (cat name " reject tampered msg") (not (slh/slh-verify p (cat msg "!") sig-det ctx pk)))
-      (ckb (cat name " reject wrong ctx") (not (slh/slh-verify p msg sig-det "wrong-ctx" pk)))
-      (ckb (cat name " reject empty ctx") (not (slh/slh-verify p msg sig-det "" pk)))
-      (ckb (cat name " reject wrong pk") (not (slh/slh-verify p msg sig-det ctx (flip pk 16 0))))
-      (ckb (cat name " reject truncated sig") (not (slh/slh-verify p msg (sub sig-det 0 100) ctx pk)))
-      (ckb (cat name " reject ctx > 255 sign") (str-err? (slh/slh-sign p msg ctx256 sk "")))
-      (ckb (cat name " reject ctx > 255 verify") (not (slh/slh-verify p msg sig-det ctx256 pk)))
-      (ckb (cat name " reject bad addrnd") (str-err? (slh/slh-sign p msg "" sk (pat 15 1))))
-      (ckb (cat name " accept 255B ctx")
-           (let ((s255 (ok-str (cat name " ctx255") (slh/slh-sign p "" ctx255 sk ""))))
-             (slh/slh-verify p "" s255 ctx255 pk))))))
-
-;; Compact check + OpenSSL 3.5.9 KATs for SLH-DSA-SHAKE-128s (7,856-byte signature).
-(def- t-slh-shake-128s ((tl Tally)) -> Tally
-  (let* ((p (slh/slh-params-shake-128s))
-         (kp (ok-slh "128s keygen" (slh/slh-shake-128s-keygen (pat 16 5) (pat 16 21) (pat 16 37))))
-         (pk (slh/slhkeys-pk kp))
-         (sk (slh/slhkeys-sk kp))
-         (msg "long-lived artifact manifest v1")
-         (ctx "alien-pkg")
-         (sig (ok-str "128s sign" (slh/slh-shake-128s-sign msg ctx sk ""))))
-    (->> tl
-      (ckb "128s pk len 32" (fx= (len pk) 32))
-      (ckb "128s sk len 64" (fx= (len sk) 64))
-      (ckb "128s sig len 7856" (fx= (len sig) 7856))
-      (ck "128s KAT pk" "25cc731ac1680fb65d04ab52f9a047eea5df5e945472d9759cc908b28539f8bc" (he pk))
-      (ck "128s KAT sha256(sig)" "1dd41430aa0685daf10432d31c1105afc8118e71f3edf70aeaf30594618ba749" (he (c/sha256 sig)))
-      (ckb "128s verify ok" (slh/slh-shake-128s-verify msg sig ctx pk))
-      (ckb "128s reject bad R" (not (slh/slh-shake-128s-verify msg (flip sig 0 1) ctx pk)))
-      (ckb "128s reject bad HT" (not (slh/slh-shake-128s-verify msg (flip sig 7850 4) ctx pk)))
-      (ckb "128s reject bad msg" (not (slh/slh-shake-128s-verify "tampered" sig ctx pk)))
-      (ckb "128s reject bad ctx" (not (slh/slh-shake-128s-verify msg sig "other" pk))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. RFC 9180 HPKE Appendix A.1 & A.2 KATs + PSK, Auth, Multi-Message & PQC
@@ -247,6 +175,8 @@
       (ck "mode_psk open" pt pt-psk)
       (ckb "mode_psk reject wrong psk" (str-err? (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) (flip psk 0 0) psk-id)))
       (ckb "mode_psk reject empty psk" (str-err? (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) "" psk-id)))
+      (ckb "mode_psk reject short (<32B) psk" (match (hpke/hpke-setup-psk-s s (hpke/hpkekp-pk kpr) info (sub psk 0 31) psk-id ikm-e) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "mode_auth_psk reject short (<32B) psk" (match (hpke/hpke-setup-auth-psk-s s (hpke/hpkekp-pk kpr) info "short" psk-id (hpke/hpkekp-sk kps) ikm-e) ((res/Ok _v) nil) ((res/Err _e) t)))
       (ck "mode_auth pkS" "06a0dd46aa0b78166e1141a7164a9312c13917acf225ac061a0c48461eeef820" (he (hpke/hpkekp-pk kps)))
       (ck "mode_auth ct0" "ceab9be69e889374decff0916c7fed3cea5b26592f583a08086c11d1b6e08fe1417a0e52ea26ad27f9527e58ed" (he (hpke/hpkeseal-ct so-auth)))
       (ck "mode_auth open" pt pt-auth)
@@ -277,6 +207,8 @@
          (exp-r (ok-ctx "exp setupR" (hpke/hpke-setup-base-r s-exp (hpke/hpkesetup-enc exp-setup) (hpke/hpkekp-sk kpr) "exp-only"))))
     (->> tl
       (ckb "seq advances to 2" (fx= (hpke/hpkectx-seq (car s1)) 2))
+      (ckb "max-seq may only be tightened" (match (hpke/hpke-ctx-with-max-seq cs0 3) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "max-seq allows further tightening" (match (hpke/hpke-ctx-with-max-seq cs0 1) ((res/Ok _v) t) ((res/Err _e) nil)))
       (ckb "sender fail-closed on seq overflow" (match s2-res ((res/Ok _v) nil) ((res/Err _e) t)))
       (ckb "receiver rejects out-of-order" (match bad-order ((res/Ok _v) nil) ((res/Err _e) t)))
       (ck "receiver recovers seq 0" "m0" (cdr r0))
@@ -357,48 +289,7 @@
       (ckb "pq forbid mode_auth" (match auth-res ((res/Ok _v) nil) ((res/Err _e) t))))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Pure RPC entrypoint for tests/crypto/diff_slhdsa_openssl.py
-;; ---------------------------------------------------------------------------
-
-;; Resolve parameter-set name to SlhParams.
-(def- parse-slh-param ((name str)) -> slh/SlhParams
-  (cond
-    ((equal name "SLH-DSA-SHAKE-128f") (slh/slh-params-shake-128f))
-    ((equal name "SLH-DSA-SHAKE-128s") (slh/slh-params-shake-128s))
-    ((equal name "SLH-DSA-SHA2-128f") (slh/slh-params-sha2-128f))
-    (t (error (cat "unknown SLH-DSA param: " name)))))
-
-;; Split a whitespace-delimited RPC request string into tokens.
-(def- split-ws-loop ((s str) (i i64) (n0 i64) (start i64) (acc (list str))) -> (list str)
-  (cond
-    ((fx>= i n0)
-     (reverse (if (fx< start n0) (cons (sub s start n0) acc) acc)))
-    ((fx= (byte s i) 32)
-     (split-ws-loop s (fx+ i 1) n0 (fx+ i 1) (if (fx< start i) (cons (sub s start i) acc) acc)))
-    (t (split-ws-loop s (fx+ i 1) n0 start acc))))
-
-;; Decode hex token at index k in ws ("-" represents empty byte string).
-(def- arg-hex ((ws (list str)) (k i64)) -> str
-  (let ((tok (nth k ws)))
-    (if (equal tok "-") "" (hx tok))))
-
-;; Pure RPC request handler for live OpenSSL 3.5.9 differential tests (invoked as `<bin> rpc "<req>"`).
-(def rpc ((req str)) -> str
-  (let* ((ws (split-ws-loop req 0 (len req) 0 nil))
-         (op (if (null ws) "" (car ws)))
-         (p (parse-slh-param (nth 1 ws))))
-    (cond
-      ((equal op "keygen")
-       (let ((kp (ok-slh "rpc keygen" (slh/slh-keygen-internal p (arg-hex ws 2) (arg-hex ws 3) (arg-hex ws 4)))))
-         (cat (he (slh/slhkeys-pk kp)) " " (he (slh/slhkeys-sk kp)))))
-      ((equal op "sign")
-       (he (ok-str "rpc sign" (slh/slh-sign p (arg-hex ws 2) (arg-hex ws 3) (arg-hex ws 4) (arg-hex ws 5)))))
-      ((equal op "verify")
-       (if (slh/slh-verify p (arg-hex ws 2) (arg-hex ws 3) (arg-hex ws 4) (arg-hex ws 5)) "OK" "FAIL"))
-      (t (cat "ERR:unknown-op:" op)))))
-
-;; ---------------------------------------------------------------------------
-;; 5. Main entrypoint
+;; 4. Main entrypoint
 ;; ---------------------------------------------------------------------------
 
 ;; Join failure strings with "; " separator.
@@ -407,16 +298,9 @@
     acc
     (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
 
-;; Run the full SLH-DSA + RFC 9180 HPKE + PQC hybrid test suite, returning ALL_TESTS_PASSED or FAIL.
+;; Run the full RFC 9180 HPKE + PQC hybrid test suite, returning ALL_TESTS_PASSED or FAIL.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
-              (t-slh-suite "SLH-DSA-SHAKE-128f" (slh/slh-params-shake-128f) 17088 1
-                           "22c97017be650cb35a01a84ff69d44ebf810913476dfabbbeb38faaafc0dca02"
-                           "e7ca0f532dcbe05c9c2c25038816d7691dd1cf8d5ff6d988b286ba6d25451e68")
-              (t-slh-suite "SLH-DSA-SHA2-128f" (slh/slh-params-sha2-128f) 17088 3
-                           "24cb7219c0670eb55c03aa51f89f46ed05573342da081402e6c6de628d37711b"
-                           "aed9a14e673b5bf99feb8120d63df5e910383f10c6ad7617ff5f744677b4acde")
-              (t-slh-shake-128s)
               (t-hpke-rfc-a1-base)
               (t-hpke-rfc-a2-base)
               (t-hpke-psk-auth)

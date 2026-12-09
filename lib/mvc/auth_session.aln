@@ -1,0 +1,989 @@
+;;; lib/mvc/auth_session.aln -- Wave 8 Track D repository-backed session state machine (mvc.auth_session)
+;;; --acr --strict-types. The split seam of mvc.auth_flows (design section 9.1): Writer-snapshot reads, the plan to
+;;; batch mapping, single-use challenges (begin into an empty or own slot, pinned consume with ct-eq of the binding
+;;; tag), the sid fence, the atomic old-sid-pinned rotation batch (with the lockout step 5 no-refund retry), the
+;;; standalone revocation batch, the privilege-change barrier (default role installed under an absence pin,
+;;; repo-bump-user-epoch! with role "", on-revoke hooks, generation-specific Batch C), the step-up pins of sensitive
+;;; batches, the begin-admission actor (in-memory GCRA only), the maintenance actor (expired-row sweep, fair
+;;; dirty-cursor repair, rate-limited on-demand repair) and the single-flight JWKS cache actor. Every send of a
+;;; long-lived actor is inside xa-try, every call carries an absolute deadline, and no message carries a closure or a
+;;; key.
+
+(module mvc.auth_session
+  (export
+    AuthRevokeMsg AuthRevoke AuthAppMsg AppEmailOwner AppCreateAccount AuthHookReply HookAck HookUid app-hook-uid st-hook-start
+    AuthRevokeHook AuthStore make-authstore authstore-repo authstore-base authstore-keys authstore-caps
+    authstore-default-role authstore-hooks
+    st-rand st-get st-index st-user st-epoch st-run st-finish-run st-chal st-new-chal st-begin st-consume st-consume-obs st-slot
+    st-markers st-marker-ok st-sens-pins st-sens-pins-of st-fence st-epoch-ensure st-rotate st-revoke-sid st-barrier st-hooks
+    st-clear-dirty st-repair st-privilege-barrier st-err-status st-sens-status st-denied-p st-consume-pinned jwks-refresh-doc
+    LkRetry LkNone LkTotp LkRc
+    MaintMsg MaintReply admit-start maint-start maint-admit maint-repair maint-stop
+    JwksMsg JwksReply jwks-start jwks-get jwks-stop jwks-probe)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import acr_net :as net)
+  (import db.types :as dbt)
+  (import mvc.core :as core)
+  (import mvc.types :as mvc)
+  (import mvc.session :as sess)
+  (import mvc.migrate :as mig)
+  (import mvc.model :as mdl)
+  (import web.ratelimit_core :as rlc)
+  (import web.client_core :as cc)
+  (import web.client :as wc)
+  (import web.oidc :as oidc)
+  (import mvc.auth_core :as ac)
+  (import mvc.auth_mfa_core :as mf)
+  (import mvc.auth_oidc :as ao)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Store, randomness, reads and batches
+  ;; ---------------------------------------------------------------------------
+
+  ;; Revocation hook protocol (plain data, zero closures): (uid, revoked sid or nil for a uid-wide change, new epoch);
+  ;; the hook actor answers HookAck ok only after its own acknowledgements (for example AlienLive retirement).
+  (data AuthRevokeMsg (AuthRevoke (ref i64) (uid i64) (sid (? str)) (epoch i64) (deadline-ms i64) (reply (pid AuthHookReply))))
+
+  ;; App account hooks (plain data): the uid owning a verified email in a tenant, or a freshly created account.
+  (data AuthAppMsg
+    (AppEmailOwner (ref i64) (tenant str) (email str) (deadline-ms i64) (reply (pid AuthHookReply)))
+    ;; The app must include these preconditions in the Writer batch that publishes the account.
+    (AppCreateAccount (ref i64) (tenant str) (iss str) (email str) (pre (list mdl/RowPrecondition)) (deadline-ms i64) (reply (pid AuthHookReply))))
+
+  ;; Hook replies.
+  (data AuthHookReply (HookAck (ref i64) (ok bool)) (HookUid (ref i64) (uid (? i64))))
+
+  ;; A revocation hook: the pid of an actor speaking AuthRevokeMsg.
+  (type AuthRevokeHook (pid AuthRevokeMsg))
+
+  ;; Per-request store view: repository, base table id, key schedule, capacity bands, default role and hooks.
+  ;; Assembled inside the actor that uses it (never sent).
+  (struct AuthStore (repo mdl/MvcRepo) (base i64) (keys ac/AuthKeys) (caps mf/AuthCaps) (default-role str)
+    (hooks (list (pid AuthRevokeMsg))))
+
+  ;; n CSPRNG bytes, or nil when the draw raised (callers fail closed).
+  (def st-rand ((n i64)) -> (? str) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () (sys-random-bytes n))))
+      ((res/Ok bs) (if (and (stringp bs) (fx= (len bs) n)) bs nil))
+      (_ nil)))
+
+  ;; One row from the authoritative Writer snapshot.
+  (def st-get ((s AuthStore) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) str) (!io !actors)
+    (match (mdl/repo-compound-read-writer (authstore-repo s) (list (mdl/SubGet tid pk)))
+      ((res/Ok vs) (if (null vs) (res/Err "read") (match (car vs) ((mdl/ValOptRow r) (res/Ok r)) (_ (res/Err "read")))))
+      ((res/Err e) (res/Err (core/repo-err-msg e)))))
+
+  ;; Rows of one ordered or unique index read from the Writer snapshot.
+  (def st-index ((s AuthStore) (op mdl/ReadSubOp)) -> (res/Result (list dbt/DbRow) str) (!io !actors)
+    (match (mdl/repo-compound-read-writer (authstore-repo s) (list op))
+      ((res/Ok vs) (if (null vs) (res/Err "read") (match (car vs) ((mdl/ValRows rs) (res/Ok rs)) (_ (res/Err "read")))))
+      ((res/Err e) (res/Err (core/repo-err-msg e)))))
+
+  ;; The auth_user row of uid (a fresh zero row at ver 0 when absent; its handle is drawn by the creator).
+  (def st-user ((s AuthStore) (uid i64)) -> (res/Result mf/UserRow str) (!io !actors)
+    (match (st-get s (fx+ (authstore-base s) (mf/T-USER)) uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (res/Ok (if (null r) (mf/user-row-new uid "") (mf/user-row-of r))))))
+
+  ;; (epoch . role) of uid in the framework user-epoch table, or nil when absent.
+  (def st-epoch ((s AuthStore) (uid i64)) -> (res/Result (? (pair i64 str)) str) (!io !actors)
+    (match (st-get s (mig/MVC-TBL-USER-EPOCHS) uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (res/Ok (if (null r) nil (cons (mf/dv-int r 1) (mf/dv-str r 2)))))))
+
+  ;; Planned precondition as a RowPrecondition.
+  (def- pre->rp ((x mf/PPre)) -> mdl/RowPrecondition
+    (mdl/make-rowprecondition (mf/ppre-tid x) (mf/ppre-pk x) (mf/ppre-ver x) (mf/ppre-col x) (mf/ppre-val x)))
+
+  ;; Planned op as a RepoWriteOp.
+  (def- op->wo ((x mf/POp)) -> mdl/RepoWriteOp
+    (match x
+      ((mf/PPut tid row seq) (mdl/OpPutRow tid row seq))
+      ((mf/PDel tid pk) (mdl/OpDelRow tid pk))
+      ((mf/PRevokeSid sid e) (mdl/OpRevokeSid sid e))
+      ((mf/PAssert tid pk c) (mdl/OpAssertNotExpired tid pk c))
+      ((mf/PSetRole u r) (mdl/OpSetUserRole u r))))
+
+  ;; Map preconditions.
+  (def- pres ((xs (list mf/PPre)) (acc (list mdl/RowPrecondition))) -> (list mdl/RowPrecondition)
+    (if (null xs) (reverse acc) (pres (cdr xs) (cons (pre->rp (car xs)) acc))))
+
+  ;; Map ops.
+  (def- wops ((xs (list mf/POp)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+    (if (null xs) (reverse acc) (wops (cdr xs) (cons (op->wo (car xs)) acc))))
+
+  ;; Run a finished plan as one atomic batch.
+  (def st-run ((s AuthStore) (p mf/Plan)) -> (res/Result mdl/WriteBatchResult str) (!io !actors)
+    (match (mdl/repo-write-batch-sync (authstore-repo s) (pres (mf/plan-pre p) nil) (wops (mf/plan-ops p) nil))
+      ((res/Ok w) (res/Ok w))
+      ((res/Err e) (res/Err (core/repo-err-msg e)))))
+
+  ;; Observed counters of the shards a plan touches.
+  (def- ctrs ((s AuthStore) (ds (list (pair i64 i64))) (acc (list mf/Ctr))) -> (res/Result (list mf/Ctr) str) (!io !actors)
+    (if (null ds) (res/Ok acc)
+      (match (st-get s (fx+ (authstore-base s) (mf/T-CTR)) (car (car ds)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok r) (ctrs s (cdr ds) (cons (if (null r) (mf/make-ctr (car (car ds)) 0 0)
+                                              (mf/make-ctr (car (car ds)) (mf/dv-int r (mf/CT-ROWS)) (mf/dv-int r (mf/CT-VER)))) acc))))))
+
+  ;; Read the plan's counter shards, merge one net write per shard (capacity checked) and run; Err "full" before
+  ;; sending when a band is exhausted. A batch lost to a counter shard CAS (a version conflict while a shard moved)
+  ;; re-reads the shards and retries at most 3 times, then fails with Err "contended: ..." (503).
+  (def st-finish-run ((s AuthStore) (p mf/Plan)) -> (res/Result mdl/WriteBatchResult str) (!io !actors)
+    (finish-try s p 0))
+
+  ;; One attempt of st-finish-run.
+  (def- finish-try ((s AuthStore) (p mf/Plan) (attempt i64)) -> (res/Result mdl/WriteBatchResult str) (!io !actors)
+    (match (ctrs s (mf/plan-deltas p) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cs) (match (mf/plan-finish p (authstore-base s) cs (authstore-caps s))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok fp) (match (st-run s fp)
+                                    ((res/Ok w) (res/Ok w))
+                                    ((res/Err e) (finish-lost s p cs e attempt))))))))
+
+  ;; A failed finish: retry only a version conflict while one of the plan's shards moved (a lost shard CAS).
+  (def- finish-lost ((s AuthStore) (p mf/Plan) (cs (list mf/Ctr)) (e str) (attempt i64)) -> (res/Result mdl/WriteBatchResult str)
+      (!io !actors)
+    (if (or (null (mf/plan-deltas p)) (not (or (fx>= (string-find e "stale row-ver" 0) 0) (fx>= (string-find e "row already exists" 0) 0))))
+      (res/Err e)
+      (match (ctrs s (mf/plan-deltas p) nil)
+        ((res/Err _) (res/Err e))
+        ((res/Ok cs2) (cond ((ctrs-same cs cs2) (res/Err e))
+                            ((fx>= attempt 3) (res/Err (cat "contended: " e)))
+                            (t (finish-try s p (fx+ attempt 1))))))))
+
+  ;; True iff two observations of the same shards carry the same versions.
+  (def- ctrs-same ((a (list mf/Ctr)) (b (list mf/Ctr))) -> bool
+    (cond ((and (null a) (null b)) t) ((or (null a) (null b)) nil)
+          ((not (fx= (mf/ctr-ver (car a)) (mf/ctr-ver (car b)))) nil) (t (ctrs-same (cdr a) (cdr b)))))
+
+  ;; HTTP status for a failed batch: 503 for capacity, contention or availability, 409 for a lost pin or conflict.
+  (def st-err-status ((e str)) -> i64
+    (cond ((equal e "full") 503) ((string-eq-at e 0 "contended") 503) ((fx>= (string-find e "unique" 0) 0) 409)
+          ((fx>= (string-find e "timeout" 0) 0) 503) (t 409)))
+
+  ;; True iff a failed batch was refused by a commit-time authority check: a Writer expiry assertion
+  ;; (OpAssertNotExpired), a pin, or a column precondition (sid fence, user epoch, marker binding tag).
+  (def st-denied-p ((e str)) -> bool
+    (or (fx>= (string-find e "expired pk=" 0) 0) (fx>= (string-find e "pin failed:" 0) 0)
+        (fx>= (string-find e "ownership precondition failed" 0) 0)))
+
+  ;; HTTP status for a failed sensitive batch (section 5.7): 503 capacity or availability, 409 a unique-index or
+  ;; version conflict, 403 when its pins or Writer checks refused it.
+  (def st-sens-status ((e str)) -> i64
+    (cond ((fx= (st-err-status e) 503) 503) ((fx>= (string-find e "unique" 0) 0) 409) ((st-denied-p e) 403) (t 409)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Single-use challenges (section 5.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; The slot row of (purpose, sid), or nil.
+  (def st-chal ((s AuthStore) (p str) (sid str)) -> (res/Result (? mf/ChalObs) str) (!io !actors)
+    (match (st-get s (fx+ (authstore-base s) (mf/T-CHAL)) (ac/auth-chal-pk (authstore-keys s) p sid))
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (res/Ok (if (null r) nil (mf/chal-obs-of r))))))
+
+  ;; A fresh incarnation for (purpose, sid): rv and nonce drawn now, sealed computed from (pk, rv), expiring at the given Unix second.
+  (def st-new-chal ((s AuthStore) (p str) (sid str) (uid i64) (epoch i64) (hash str)
+                    (sealer (fn (i64 i64) (res/Result str str) !pure)) (exp i64)) -> (? mf/ChalObs) (!fs-ro !try)
+    (let* ((ks (authstore-keys s)) (pk (ac/auth-chal-pk ks p sid)) (rvb (st-rand 7)) (nonce (st-rand 16))
+           (rv (if (null rvb) 0 (ac/auth-rv-from-bytes rvb))))
+      (if (or (null nonce) (fx<= rv 0)) nil
+        (match (funcall sealer pk rv)
+          ((res/Err _) nil)
+          ((res/Ok sealed) (mf/make-chalobs pk rv (ac/auth-chal-owner ks p sid) (ac/auth-chal-bind ks p sid nonce rv) nonce p uid
+                             epoch hash sealed exp))))))
+
+  ;; Begin: write a fresh incarnation into an empty slot (counted) or over this binding's own slot; a slot held by
+  ;; another owner tag (a truncation collision) is never overwritten (503); extra (for example the sid fence) joins the batch.
+  (def st-begin ((s AuthStore) (p str) (sid str) (uid i64) (epoch i64) (hash str)
+                 (sealer (fn (i64 i64) (res/Result str str) !pure)) (exp i64) (extra mf/Plan)) -> (res/Result mf/ChalObs i64)
+      (!io !actors !fs-ro !try)
+    (match (st-chal s p sid)
+      ((res/Err _) (res/Err 503))
+      ((res/Ok old)
+       (let ((c (st-new-chal s p sid uid epoch hash sealer exp)) (b (authstore-base s)))
+         (cond
+           ((null c) (res/Err 503))
+           ((and (not (null old)) (not (crypto/ct-eq (mf/chalobs-owner old) (mf/chalobs-owner c)))) (res/Err 503))
+           (t (let ((pl (mf/plan-merge (if (null old) (mf/plan-insert-chal (mf/plan-empty) b c) (mf/plan-overwrite-chal (mf/plan-empty) b (mf/chalobs-rv old) c)) extra)))
+                (match (st-finish-run s pl)
+                  ((res/Ok _) (res/Ok c))
+                  ((res/Err e) (res/Err (st-err-status e)))))))))))
+
+  ;; Consume-on-use: read the row, then st-consume-obs on exactly that incarnation (no epoch check). 400 absent.
+  (def st-consume ((s AuthStore) (p str) (sid str) (now i64)) -> (res/Result mf/ChalObs i64) (!io !actors)
+    (match (st-chal s p sid)
+      ((res/Err _) (res/Err 503))
+      ((res/Ok c) (if (null c) (res/Err 400) (st-consume-obs s p sid c 0 0 now)))))
+
+  ;; Consume of an already-read incarnation c: ct-eq of its binding tag, then the delete pinned to exactly
+  ;; (c.rv, c.bind-tag) with no re-read, so a superseded finish can never delete a replacement (no ABA). The row is
+  ;; used only if the delete committed; then expiry and purpose (400) and, for an authenticated session (uid > 0) and
+  ;; a row bound to a uid, that uid and the session epoch (403). 409 lost pin, 503 capacity or contention.
+  (def st-consume-obs ((s AuthStore) (p str) (sid str) (c mf/ChalObs) (uid i64) (epoch i64) (now i64)) -> (res/Result mf/ChalObs i64)
+      (!io !actors)
+    (st-consume-pinned s p sid c uid epoch now (mf/plan-empty)))
+
+  ;; Consume an observed flow with additional authority pins checked atomically with its deletion.
+  (def st-consume-pinned ((s AuthStore) (p str) (sid str) (c mf/ChalObs) (uid i64) (epoch i64) (now i64) (pins mf/Plan))
+      -> (res/Result mf/ChalObs i64) (!io !actors)
+    (let ((ks (authstore-keys s)))
+      (if (or (not (fx= (mf/chalobs-pk c) (ac/auth-chal-pk ks p sid)))
+              (not (ac/auth-chal-bind-ok-p ks p sid (mf/chalobs-nonce c) (mf/chalobs-rv c) (mf/chalobs-bind c))))
+        (res/Err 400)
+        (match (st-finish-run s (mf/plan-consume pins (authstore-base s) c))
+          ((res/Err e) (res/Err (if (fx= (st-err-status e) 503) 503 409)))
+          ((res/Ok _)
+           (cond
+             ((or (fx> now (mf/chalobs-exp c)) (not (equal (mf/chalobs-purpose c) p))) (res/Err 400))
+             ((and (fx> uid 0) (fx> (mf/chalobs-uid c) 0)
+                   (or (not (fx= (mf/chalobs-uid c) uid)) (not (fx= (mf/chalobs-epoch c) epoch))))
+              (res/Err 403))
+             (t (res/Ok c))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Sid fence, markers and commit-time authorization (section 5.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff sid has a revoked auth_session slot under the previous master key (rotation-window revocation fence).
+  (def- prev-slot-revoked-p ((s AuthStore) (sid str)) -> (res/Result bool str) (!io !actors)
+    (let ((prev (ac/authkeys-prev (authstore-keys s))))
+      (if (null prev) (res/Ok nil)
+        (match (st-get s (fx+ (authstore-base s) (mf/T-SESS)) (ac/auth-chal-pk-for prev "sess" sid))
+          ((res/Err e) (res/Err e))
+          ((res/Ok r)
+           (if (null r) (res/Ok nil)
+             (let ((o (mf/slot-obs-of r)))
+               (res/Ok (and (crypto/ct-eq (mf/slotobs-owner o) (ac/auth-chal-owner-for prev "sess" sid))
+                            (mf/slotobs-revoked o))))))))))
+
+  ;; The auth_session slot of sid (nil when absent); a slot of another owner tag or a slot revoked under prev reads as revoked.
+  (def st-slot ((s AuthStore) (sid str)) -> (res/Result (? mf/SlotObs) str) (!io !actors)
+    (let ((ks (authstore-keys s)))
+      (match (st-get s (fx+ (authstore-base s) (mf/T-SESS)) (ac/auth-chal-pk ks "sess" sid))
+        ((res/Err e) (res/Err e))
+        ((res/Ok r)
+         (let ((cur (if (null r) nil
+                      (let ((o (mf/slot-obs-of r)))
+                        (if (crypto/ct-eq (mf/slotobs-owner o) (ac/auth-chal-owner ks "sess" sid)) o
+                          (mf/make-slotobs (mf/slotobs-ver o) (mf/slotobs-owner o) t (mf/slotobs-anon o) (mf/slotobs-first o)
+                            (mf/slotobs-exp o)))))))
+           (if (and (not (null cur)) (mf/slotobs-revoked cur))
+             (res/Ok cur)
+             (match (prev-slot-revoked-p s sid)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rev) (res/Ok (if rev (mf/make-slotobs 0 "" t nil nil 0) cur))))))))))
+
+  ;; Owned challenge row of (purpose, sid) whose binding tag verifies, or nil.
+  (def st-marker-ok ((s AuthStore) (p str) (sid str)) -> (? mf/ChalObs) (!io !actors)
+    (match (st-chal s p sid)
+      ((res/Ok c) (if (and (not (null c)) (ac/auth-chal-bind-ok-p (authstore-keys s) p sid (mf/chalobs-nonce c) (mf/chalobs-rv c)
+                                                                (mf/chalobs-bind c))) c nil))
+      ((res/Err _) nil)))
+
+  ;; The stepup-ok and pending rows of sid present in the Writer snapshot (deleted by every revocation of sid).
+  (def st-markers ((s AuthStore) (sid str) (skip-pending bool)) -> (list mf/ChalObs) (!io !actors)
+    (let ((m (st-marker-ok s "stepup-ok" sid)) (pd (if skip-pending nil (st-marker-ok s "pending" sid))))
+      (append (if (null m) nil (list m)) (if (null pd) nil (list pd)))))
+
+  ;; Commit-time authority of a sensitive batch: the sid's stepup-ok marker for (uid, epoch) with assurance >= need
+  ;; and the commit margin now + 10 <= expires-at; Ok the pins (marker incarnation, user epoch, sid fence) and the
+  ;; Writer expiry check, or Err 403.
+  (def st-sens-pins ((s AuthStore) (sd mvc/SessionData) (need i64) (now i64)) -> (res/Result (pair mf/Plan ac/Factor) i64) (!io !actors)
+    (let ((m (st-marker-ok s "stepup-ok" (mvc/sessiondata-sid sd))))
+      (if (null m) (res/Err 403) (st-sens-pins-of s sd m need now))))
+
+  ;; st-sens-pins over one already-read, binding-verified marker m (callers that sealed or checked a specific
+  ;; incarnation pin exactly that one, with no second read).
+  (def st-sens-pins-of ((s AuthStore) (sd mvc/SessionData) (m mf/ChalObs) (need i64) (now i64)) -> (res/Result (pair mf/Plan ac/Factor) i64)
+      (!io !actors)
+    (let ((sid (mvc/sessiondata-sid sd)) (b (authstore-base s)) (fa (ac/auth-factor-decode (mf/chalobs-sealed m))))
+      (cond
+        ((or (null fa) (not (fx= (mf/chalobs-uid m) (mvc/sessiondata-uid sd))) (not (fx= (mf/chalobs-epoch m) (mvc/sessiondata-epoch sd)))
+             (fx< (cdr fa) need) (fx> (fx+ now 10) (mf/chalobs-exp m)) (not (equal (mf/chalobs-purpose m) "stepup-ok")))
+         (res/Err 403))
+        (t (match (st-slot s sid)
+             ((res/Err _) (res/Err 503))
+             ((res/Ok slot)
+              (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 403)
+                (let* ((p0 (mf/plan-add-pre (mf/plan-empty)
+                             (mf/make-ppre (fx+ b (mf/T-CHAL)) (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/HC-BIND) (dbt/DbText (mf/chalobs-bind m)))))
+                       (p1 (mf/plan-epoch-pin p0 (mig/MVC-TBL-USER-EPOCHS) (mvc/sessiondata-uid sd) (mvc/sessiondata-epoch sd)))
+                       (p2 (mf/plan-slot-pin p1 b (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot)))
+                  (res/Ok (cons (mf/plan-assert p2 b (mf/chalobs-pk m)) (car fa)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Rotation, revocation and the privilege-change barrier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ask every on-revoke hook actor in turn (2 s deadline each, sends inside xa-try); t only when all acknowledged t.
+  (def st-hooks ((s AuthStore) (uid i64) (sid (? str)) (epoch i64)) -> bool (!io !actors !try)
+    (hooks-loop (authstore-hooks s) uid sid epoch t))
+
+  ;; One hook call after another (every hook runs even after a failure).
+  (def- hooks-loop ((hs (list (pid AuthRevokeMsg))) (uid i64) (sid (? str)) (epoch i64) (ok bool)) -> bool (!io !actors !try)
+    (if (null hs) ok
+      (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (fx+ (now-ms) 2000)))
+        (drain-hook-replies)
+        (hooks-loop (cdr hs) uid sid epoch
+          (and (safe-send (car hs) (AuthRevoke ref uid sid epoch dl me))
+               (recv-match ((HookAck r v) :when (fx= r ref) (and ok v)) ((:after 2000) nil)))))))
+
+  ;; Hook actor loop: answer each AuthRevoke with f's verdict (nil when f raised); exit when root is dead.
+  (def- (hook-loop !e) ((f (fn (i64 (? str) i64) bool !e)) (root (pid sym))) -> bool (!actors !try !e)
+    (if (not (__acr_rt_pid_alive root)) t
+      (recv-match
+        ((AuthRevoke ref uid sid ep _dl reply)
+         (let ((ok (match (res/from-try (xa-try (lambda () -> bool (funcall f uid sid ep)))) ((res/Ok v) (eq v t)) ((res/Err _) nil))))
+           (safe-send reply (HookAck ref ok))
+           (hook-loop f root)))
+        ((:after 1000) (hook-loop f root)))))
+
+  ;; Spawn a revocation hook actor around f, a lambda literal or named function at the call site (the closure is
+  ;; captured at spawn and never stored or sent).
+  (def (st-hook-start !e) ((f (fn (i64 (? str) i64) bool !e)) (root (pid sym))) -> (pid AuthRevokeMsg) (!actors !try !e)
+    (let (((p (pid AuthRevokeMsg)) (spawn (lambda () (hook-loop f root)) nil))) p))
+
+  ;; Drop stale hook replies before a new call.
+  (def- drain-hook-replies () -> bool !actors
+    (recv-match ((HookAck _ _) (drain-hook-replies)) ((HookUid _ _) (drain-hook-replies)) ((:after 0) t)))
+
+  ;; Ask the app account actor (5 s deadline): email-owner when iss is "", else create-account; the uid it answers,
+  ;; or nil (no actor, a refusal or a timeout).
+  (def app-hook-uid ((app (? (pid AuthAppMsg))) (tenant str) (iss str) (email str) (fence mf/Plan)) -> (? i64) (!io !actors !try)
+    (if (null app) nil
+      (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (fx+ (now-ms) 5000)))
+        (drain-hook-replies)
+        (if (not (safe-send app (if (equal iss "") (AppEmailOwner ref tenant email dl me) (AppCreateAccount ref tenant iss email (pres (mf/plan-pre fence) nil) dl me)))) nil
+          (recv-match ((HookUid r u) :when (fx= r ref) u) ((:after 5000) nil))))))
+
+  ;; New S2 rows of a rotation: (purpose uid epoch sealed ttl) specs keyed by the new sid.
+  (def- s2-rows ((s AuthStore) (sid2 str) (specs (list (tuple str i64 i64 str i64))) (now i64) (acc (list mf/ChalObs)))
+      -> (res/Result (list mf/ChalObs) i64) (!fs-ro !try)
+    (if (null specs) (res/Ok (reverse acc))
+      (let* ((sp (car specs))
+             (sealed (at sp 3))
+             (c (st-new-chal s (at sp 0) sid2 (at sp 1) (at sp 2) "" (lambda ((_pk i64) (_rv i64)) -> (res/Result str str) (res/Ok sealed))
+                  (fx+ now (at sp 4)))))
+        (if (null c) (res/Err 503) (s2-rows s sid2 (cdr specs) now (cons c acc))))))
+
+  ;; The lockout step 5 retry of a second-factor success write carried as a rotation's extra plan (section 5.5): the
+  ;; auth_user version that write pins and the attempt-kind fence. LkTotp: the step-1 totp-gen, the matched step m
+  ;; and the re-sealed envelope (nil keeps it) at totp-gen ntgen; LkRc: the step-1 rc-gen and the matched row pk.
+  (data LkRetry
+    (LkNone)
+    (LkTotp (uid i64) (ver i64) (tgen i64) (m i64) (totp (? str)) (ntgen i64))
+    (LkRc (uid i64) (ver i64) (rcgen i64) (rpk i64)))
+
+  ;; One rotation request: old and new session data, clock, target (uid, epoch, pin), the pending row it consumes,
+  ;; the login record, the S2 row specs, the extra plan and the lockout retry describing that extra plan.
+  (struct RotReq (old mvc/SessionData) (sd2 mvc/SessionData) (now i64) (uid i64) (epoch i64) (pin bool)
+    (pending (? mf/ChalObs)) (first (? ac/Factor)) (specs (list (tuple str i64 i64 str i64))) (extra mf/Plan) (lk LkRetry))
+
+  ;; rq with the extra plan replaced by the rebuilt no-refund write (the retry happens once: no further rebuild).
+  (def- rq-with-extra ((rq RotReq) (x mf/Plan)) -> RotReq
+    (make-rotreq (rotreq-old rq) (rotreq-sd2 rq) (rotreq-now rq) (rotreq-uid rq) (rotreq-epoch rq) (rotreq-pin rq) (rotreq-pending rq)
+      (rotreq-first rq) (rotreq-specs rq) x (LkNone)))
+
+  ;; The atomic old-sid-pinned rotation to (uid, epoch) (section 5.7 steps 1..3): a fresh sid S2 from the request's
+  ;; entropy, one batch that pins S1 non-revoked (and the epoch when pin), revokes S1 and establishes S2 with its
+  ;; login record first, its specs rows and the extra plan; then the barrier and the hooks for S1. 401 when S1 was
+  ;; revoked or a pin or Writer check failed (never retried over revoked = t), 503 on capacity, a lost counter race,
+  ;; or a barrier or hook failure (S2 is then never released). lk lets a lost lockout success CAS retry once.
+  (def st-rotate ((s AuthStore) (old mvc/SessionData) (entropy mvc/MvcEntropy) (now i64) (uid i64) (epoch i64) (pin bool)
+                  (pending (? mf/ChalObs)) (first (? ac/Factor)) (specs (list (tuple str i64 i64 str i64))) (extra mf/Plan)
+                  (lk LkRetry)) -> (res/Result mvc/SessionData i64) (!io !actors !fs-ro !try)
+    (match (sess/session-rotate-data (mvc/make-sessiondata (mvc/sessiondata-sid old) uid epoch (mvc/sessiondata-abs-exp old)
+                                       (mvc/FlashNone) t) entropy now)
+      ((res/Err _) (res/Err 503))
+      ((res/Ok sd2) (rotate-try s (make-rotreq old sd2 now uid epoch pin pending first specs extra lk) 0))))
+
+  ;; One rotation attempt; a failed batch is 401 when refused by a pin or Writer check, rebuilds a lost lockout write
+  ;; once (lk), and otherwise re-reads S1 and retries (at most 3 attempts) only while it is non-revoked.
+  (def- rotate-try ((s AuthStore) (rq RotReq) (attempt i64)) -> (res/Result mvc/SessionData i64) (!io !actors !fs-ro !try)
+    (let* ((ks (authstore-keys s)) (old (rotreq-old rq)) (sid1 (mvc/sessiondata-sid old)) (sid2 (mvc/sessiondata-sid (rotreq-sd2 rq)))
+           (b (authstore-base s)) (r1 (st-slot s sid1)) (r2 (st-get s (fx+ b (mf/T-SESS)) (ac/auth-chal-pk ks "sess" sid2)))
+           (rr (s2-rows s sid2 (rotreq-specs rq) (rotreq-now rq) nil)) (rows (match rr ((res/Ok xs) xs) ((res/Err _) nil))))
+      (match r1
+             ((res/Err _) (res/Err 503))
+             ((res/Ok slot1)
+              (cond
+                ((and (not (null slot1)) (mf/slotobs-revoked slot1)) (res/Err 401))
+                ((or (match rr ((res/Err _) t) ((res/Ok _) nil)) (match r2 ((res/Ok x) (not (null x))) ((res/Err _) t))) (res/Err 503))
+                (t (match (mf/plan-rotation (rot-in s rq slot1 rows))
+                     ((res/Err e) (res/Err (if (equal e "revoked") 401 503)))
+                     ((res/Ok fp)
+                      (match (st-finish-run s fp)
+                        ((res/Ok _) (rotate-release s rq))
+                        ((res/Err e) (rotate-lost s rq e attempt)))))))))))
+
+  ;; The rotation batch inputs of rq over the observed S1 slot and the S2 rows. S2's login record is the login's
+  ;; first factor, else S1's record copied; a slotless S1 copies none (nil), so a step-up or privilege change can
+  ;; never mint a record that a later step-up pairs with (row 4: a sid without a login record gets a1 only).
+  (def- rot-in ((s AuthStore) (rq RotReq) (slot1 (? mf/SlotObs)) (rows (list mf/ChalObs))) -> mf/RotIn (!io !actors)
+    (let* ((ks (authstore-keys s)) (old (rotreq-old rq)) (sid1 (mvc/sessiondata-sid old)) (sid2 (mvc/sessiondata-sid (rotreq-sd2 rq)))
+           (first (rotreq-first rq)) (pending (rotreq-pending rq))
+           (rec (if (null first) (if (null slot1) nil (mf/slotobs-first slot1)) first)))
+      (mf/make-rotin (authstore-base s) (mig/MVC-TBL-USER-EPOCHS) sid1 (ac/auth-chal-pk ks "sess" sid1) (ac/auth-chal-owner ks "sess" sid1)
+        slot1 (mvc/sessiondata-uid old) (mvc/sessiondata-abs-exp old) (st-markers s sid1 (not (null pending)))
+        (if (rotreq-pin rq) (rotreq-uid rq) 0) (rotreq-epoch rq) pending (ac/auth-chal-pk ks "sess" sid2) (ac/auth-chal-owner ks "sess" sid2)
+        nil rec (mvc/sessiondata-abs-exp old) rows (sid-absence (rotreq-extra rq) sid1))))
+
+  ;; Step 3 after the committed rotation: the revoke barrier and the hooks for S1; S2 is released only when both
+  ;; succeeded (503 otherwise: S1 is already refused everywhere).
+  (def- rotate-release ((s AuthStore) (rq RotReq)) -> (res/Result mvc/SessionData i64) (!io !actors !try)
+    (let ((old (rotreq-old rq)))
+      (match (mdl/repo-revoke-sid! (authstore-repo s) (mvc/sessiondata-uid old) (mvc/sessiondata-sid old) (mvc/sessiondata-abs-exp old))
+        ((res/Err _) (res/Err 503))
+        ((res/Ok _) (if (st-hooks s (mvc/sessiondata-uid old) (mvc/sessiondata-sid old) (rotreq-epoch rq)) (res/Ok (rotreq-sd2 rq)) (res/Err 503))))))
+
+  ;; A failed rotation batch: 401 when a pin or Writer check refused it (S1 revoked, an epoch bump, an expired or
+  ;; replaced pending row); a lost lockout success CAS rebuilds the no-refund write once or fails closed (401) on its
+  ;; fence; anything else re-reads S1 and retries.
+  (def- rotate-lost ((s AuthStore) (rq RotReq) (e str) (attempt i64)) -> (res/Result mvc/SessionData i64) (!io !actors !fs-ro !try)
+    (if (or (st-denied-p e) (and (match (rotreq-lk rq) ((LkNone) t) (_ nil)) (string-eq-at e 0 "not-found: row not found pk="))) (res/Err 401)
+      (match (lk-rebuild s (rotreq-lk rq))
+        ((res/Err st) (res/Err st))
+        ((res/Ok np) (if (null np) (rotate-retry s rq attempt) (rotate-try s (rq-with-extra rq np) attempt))))))
+
+  ;; Lockout step 5 on a lost success CAS (section 5.5): re-read auth_user; Ok nil when its version is unchanged (the
+  ;; batch lost elsewhere), Err 401 when the attempt-kind fence fails (the charge stands), else Ok the success write
+  ;; against the new version with fail-tat-ms exactly as read (no refund).
+  (def- lk-rebuild ((s AuthStore) (lk LkRetry)) -> (res/Result (? mf/Plan) i64) (!io !actors)
+    (match lk
+      ((LkNone) (res/Ok nil))
+      ((LkTotp uid ver tgen m totp ntgen)
+       (match (st-user s uid)
+         ((res/Err _) (res/Err 503))
+         ((res/Ok u)
+          (cond
+            ((fx= (mf/userrow-ver u) ver) (res/Ok nil))
+            ((or (not (fx= (mf/userrow-tgen u) tgen)) (not (mf/userrow-ton u)) (fx>= (mf/userrow-tlast u) m)) (res/Err 401))
+            ((not (mf/user-row-bump u)) (res/Err 503))
+            (t (res/Ok (mf/plan-user-cas (mf/plan-empty) (authstore-base s) (mf/userrow-ver u)
+                         (mf/make-userrow uid (mf/userrow-handle u) (if (null totp) (mf/userrow-totp u) totp) ntgen m t (mf/userrow-fail u)
+                           (mf/userrow-fgen u) (mf/userrow-fcount u) (mf/userrow-rcgen u) (mf/userrow-dirty u) (mf/userrow-enroll u)
+                           (mf/userrow-ver u)))))))))
+      ((LkRc uid ver rcgen rpk) (lk-rebuild-rc s uid ver rcgen rpk))))
+
+  ;; The recovery branch of lk-rebuild: the fence is rc-gen unchanged and the matched row still present (same uid and
+  ;; generation); the write is the user CAS (row unchanged) plus the matched row's pinned delete.
+  (def- lk-rebuild-rc ((s AuthStore) (uid i64) (ver i64) (rcgen i64) (rpk i64)) -> (res/Result (? mf/Plan) i64) (!io !actors)
+    (match (st-user s uid)
+      ((res/Err _) (res/Err 503))
+      ((res/Ok u)
+       (cond
+         ((fx= (mf/userrow-ver u) ver) (res/Ok nil))
+         ((not (fx= (mf/userrow-rcgen u) rcgen)) (res/Err 401))
+         ((not (mf/user-row-bump u)) (res/Err 503))
+         (t (let ((t0 (fx+ (authstore-base s) (mf/T-RC))))
+              (match (st-get s t0 rpk)
+                ((res/Err _) (res/Err 503))
+                ((res/Ok r)
+                 (if (or (null r) (not (fx= (mf/dv-int r (mf/RK-UID)) uid)) (not (fx= (mf/dv-int r (mf/RK-GEN)) rcgen))) (res/Err 401)
+                   (res/Ok (mf/plan-add-op (mf/plan-add-pre (mf/plan-user-cas (mf/plan-empty) (authstore-base s) (mf/userrow-ver u) u)
+                                             (mf/make-ppre t0 rpk (mf/dv-int r (mf/RK-VER)) -1 (dbt/DbNull)))
+                             (mf/PDel t0 rpk))))))))))))
+
+  ;; Retry a rotation only while S1 is still observed non-revoked and its epoch and pending pins still hold (401
+  ;; otherwise, never retried); after the third attempt 503.
+  (def- rotate-retry ((s AuthStore) (rq RotReq) (attempt i64)) -> (res/Result mvc/SessionData i64) (!io !actors !fs-ro !try)
+    (let* ((old (rotreq-old rq)) (pin (rotreq-pin rq)) (pending (rotreq-pending rq)) (uid (rotreq-uid rq))
+           (sl (st-slot s (mvc/sessiondata-sid old)))
+           (ep (if pin (st-epoch s uid) (res/Ok nil)))
+           (pd (if (null pending) nil (st-chal s (mf/chalobs-purpose pending) (mvc/sessiondata-sid old)))))
+      (cond
+        ((match sl ((res/Ok x) (and (not (null x)) (mf/slotobs-revoked x))) ((res/Err _) t)) (res/Err 401))
+        ((match ep ((res/Ok e) (and pin (or (null e) (not (fx= (car e) (rotreq-epoch rq)))))) ((res/Err _) t)) (res/Err 401))
+        ((and (not (null pending))
+              (or (fx> (rotreq-now rq) (mf/chalobs-exp pending))
+                  (match pd ((res/Ok x) (or (null x) (not (fx= (mf/chalobs-rv x) (mf/chalobs-rv pending))))) ((res/Err _) t))))
+         (res/Err 401))
+        ((fx>= attempt 2) (res/Err 503))
+        (t (rotate-try s rq (fx+ attempt 1))))))
+
+  ;; Standalone revocation of sid (logout, af/auth-revoke-sid!): one batch deleting its markers, writing its slot
+  ;; revoked (created in the authenticated or anonymous band when absent) and OpRevokeSid; retried at most 3 times;
+  ;; a full band or a slot held by another owner tag (a pk collision) answers 503 with nothing written. Then the
+  ;; barrier and the hooks, whose failure also answers 503 (the sid is already refused by every later fence read).
+  (def st-revoke-sid ((s AuthStore) (uid i64) (sid str) (exp i64) (attempt i64)) -> (res/Result bool i64) (!io !actors !try)
+    (let* ((ks (authstore-keys s)) (pk (ac/auth-chal-pk ks "sess" sid)) (owner (ac/auth-chal-owner ks "sess" sid)))
+      (match (st-get s (fx+ (authstore-base s) (mf/T-SESS)) pk)
+        ((res/Err _) (res/Err 503))
+        ((res/Ok r)
+         (let ((slot (if (null r) nil (mf/slot-obs-of r))))
+           (if (and (not (null slot)) (not (crypto/ct-eq (mf/slotobs-owner slot) owner))) (res/Err 503)
+             (match (mf/plan-revocation (authstore-base s) sid pk owner slot uid exp (st-markers s sid nil))
+               ((res/Err _) (res/Err 503))
+               ((res/Ok p)
+                (match (st-finish-run s p)
+                  ((res/Err e) (if (or (fx= (st-err-status e) 503) (fx>= attempt 2)) (res/Err 503) (st-revoke-sid s uid sid exp (fx+ attempt 1))))
+                  ((res/Ok _)
+                   (match (mdl/repo-revoke-sid! (authstore-repo s) uid sid exp)
+                     ((res/Err _) (res/Err 503))
+                     ((res/Ok _) (if (st-hooks s uid sid 0) (res/Ok t) (res/Err 503))))))))))))))
+
+  ;; Pin the SID's absence from the indexed revocation table, including framework-only revocations.
+  (def- sid-absence ((p mf/Plan) (sid str)) -> mf/Plan
+    (mf/plan-add-pre p (mf/make-ppre (mig/MVC-TBL-REVOKED-SIDS) 0 0 1 (dbt/DbText sid))))
+
+  ;; Require both the observed non-revoked slot and absence from the repository revocation index.
+  (def st-fence ((s AuthStore) (sid str)) -> (res/Result mf/Plan i64) (!io !actors)
+    (match (st-slot s sid)
+      ((res/Err _) (res/Err 503))
+      ((res/Ok slot)
+       (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
+         (match (st-index s (mdl/SubIndexEq (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_sid" (dbt/DbText sid) 1))
+           ((res/Err _) (res/Err 503))
+           ((res/Ok rs)
+            (if (not (null rs)) (res/Err 401)
+              (res/Ok (sid-absence (mf/plan-slot-pin (mf/plan-empty) (authstore-base s)
+                                    (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot) sid)))))))))
+
+  ;; The epoch of uid, first installing the default role (epoch 1) under an absence pin when its row is absent.
+  (def st-epoch-ensure ((s AuthStore) (uid i64)) -> (res/Result i64 str) (!io !actors)
+    (match (st-epoch s uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ep)
+       (if (not (null ep)) (res/Ok (car ep))
+         (progn
+           (mdl/repo-write-batch-sync (authstore-repo s) (list (mdl/make-rowprecondition (mig/MVC-TBL-USER-EPOCHS) uid 0 -1 (dbt/DbNull)))
+             (list (mdl/OpSetUserRole uid (authstore-default-role s))))
+           (match (st-epoch s uid) ((res/Ok e2) (if (null e2) (res/Err "epoch") (res/Ok (car e2)))) ((res/Err e) (res/Err e))))))))
+
+  ;; Barrier B: install the default role under an absence pin when the epoch row is absent (a concurrent role write
+  ;; wins), then repo-bump-user-epoch! with role "" (the Writer keeps its role); the new epoch e'.
+  (def st-barrier ((s AuthStore) (uid i64)) -> (res/Result i64 str) (!io !actors)
+    (let ((repo (authstore-repo s)) (et (mig/MVC-TBL-USER-EPOCHS)))
+      (match (st-epoch s uid)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ep)
+         (if (null ep)
+           (match (mdl/repo-write-batch-sync repo (list (mdl/make-rowprecondition et uid 0 -1 (dbt/DbNull)))
+                    (list (mdl/OpSetUserRole uid (authstore-default-role s))))
+             (_ t))
+           t)
+         (match (mdl/repo-bump-user-epoch! repo uid "")
+           ((res/Err e) (res/Err (core/repo-err-msg e)))
+           ((res/Ok w) (let ((ids (mdl/writebatchresult-allocated-ids w))) (if (null ids) (res/Err "epoch") (res/Ok (car ids))))))))))
+
+  ;; A privilege change can rotate only from its Batch A epoch. If another bump won, finish repair at the
+  ;; barrier's epoch and return nil to forbid rotation, even though the durable work succeeded.
+  (def st-privilege-barrier ((s AuthStore) (uid i64) (gen i64) (a-epoch i64)) -> (res/Result (? i64) str) (!io !actors !try)
+    (match (st-barrier s uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e2)
+        (cond
+          ((fx= e2 (fx+ a-epoch 1)) (res/Ok e2))
+          ((and (st-hooks s uid nil e2) (st-clear-dirty s uid gen))
+           (res/Ok nil))
+          (t (res/Err "repair"))))))
+
+  ;; Batch C: clear dirty-gen only if it still equals gen (CAS on the version read now).
+  (def st-clear-dirty ((s AuthStore) (uid i64) (gen i64)) -> bool (!io !actors)
+    (match (st-user s uid)
+      ((res/Err _) nil)
+      ((res/Ok u)
+       (cond
+         ((not (fx= (mf/userrow-dirty u) gen)) t)
+         ((fx= (mf/userrow-ver u) 0) t)
+         (t (let ((n (mf/make-userrow uid (mf/userrow-handle u) (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u)
+                       (mf/userrow-ton u) (mf/userrow-fail u) (mf/userrow-fgen u) (mf/userrow-fcount u) (mf/userrow-rcgen u) 0
+                       (mf/userrow-enroll u) 0)))
+              (match (st-run s (mf/plan-user-cas (mf/plan-empty) (authstore-base s) (mf/userrow-ver u) n)) ((res/Ok _) t) ((res/Err _) nil))))))))
+
+  ;; Repair of a recorded generation (steps 2, 4 and 5; no rotation): the new epoch, or Err.
+  (def st-repair ((s AuthStore) (uid i64) (gen i64)) -> (res/Result i64 str) (!io !actors !try)
+    (match (st-barrier s uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e2) (if (and (st-hooks s uid nil e2) (st-clear-dirty s uid gen)) (res/Ok e2) (res/Err "repair")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Begin-admission actor and maintenance actor (expired-row sweep, fair dirty-cursor repair)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maintenance protocol (plain data; every call carries an absolute deadline). The admission actor answers MtAdmit
+  ;; and MtStop; the maintenance actor answers MtRepair and MtStop.
+  (data MaintMsg
+    (MtAdmit (ref i64) (anon bool) (deadline-ms i64) (reply (pid MaintReply)))
+    (MtRepair (uid i64))
+    (MtStop (ref i64) (reply (pid MaintReply))))
+
+  ;; Maintenance replies.
+  (data MaintReply (MtAdmitted (ref i64) (ok bool)) (MtStopped (ref i64)))
+
+  ;; Admission actor state: GCRA tats of the two admission classes (ns).
+  (struct AdSt (anon-tat i64) (auth-tat i64))
+
+  ;; One in-flight maintenance tick, advanced one unit at a time: phase 'chal or 'sess (sweep pages left in the
+  ;; table, the tick's Writer-clock seconds) or 'repair (the dirty rows still to repair and whether their page was
+  ;; full); catch records a sweep that spent its whole page budget on full pages.
+  (struct MtWork (phase sym) (left i64) (now i64) (catch bool) (rows (list dbt/DbRow)) (rfull bool))
+
+  ;; Maintenance actor state: the next tick, the dirty cursor, the catch-up flag, the next dirty repair pass (repair
+  ;; stays on the 5 s interval even in sweep catch-up mode), the per-uid MtRepair cooldown (uid to the ms its last
+  ;; on-demand repair ended) and the in-flight tick.
+  (struct MtSt (next-tick-ms i64) (cur-gen i64) (cur-uid i64) (catch-up bool) (next-repair-ms i64) (cool (map i64 i64))
+    (w (? MtWork)))
+
+  ;; st with the in-flight tick w.
+  (def- mt-with-w ((st MtSt) (w (? MtWork))) -> MtSt
+    (make-mtst (mtst-next-tick-ms st) (mtst-cur-gen st) (mtst-cur-uid st) (mtst-catch-up st) (mtst-next-repair-ms st) (mtst-cool st) w))
+
+  ;; st with the cooldown map c.
+  (def- mt-with-cool ((st MtSt) (c (map i64 i64))) -> MtSt
+    (make-mtst (mtst-next-tick-ms st) (mtst-cur-gen st) (mtst-cur-uid st) (mtst-catch-up st) (mtst-next-repair-ms st) c (mtst-w st)))
+
+  ;; st with the dirty cursor (gen, uid).
+  (def- mt-cursor ((st MtSt) (gen i64) (uid i64)) -> MtSt
+    (make-mtst (mtst-next-tick-ms st) gen uid (mtst-catch-up st) (mtst-next-repair-ms st) (mtst-cool st) (mtst-w st)))
+
+  ;; End of a tick: the next one at once after a catch-up sweep, otherwise in 5 s; rep schedules the next repair
+  ;; pass 5 s from now.
+  (def- mt-finish ((st MtSt) (catch bool) (rep bool)) -> MtSt !io
+    (make-mtst (fx+ (now-ms) (if catch 0 5000)) (mtst-cur-gen st) (mtst-cur-uid st) catch
+      (if rep (fx+ (now-ms) 5000) (mtst-next-repair-ms st)) (mtst-cool st) nil))
+
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the registration-free liveness probe.
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+  ;; Monotonic milliseconds (deadlines and ticks).
+  (def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+  ;; Non-raising send.
+  (def- (safe-send m) ((p (pid m)) (msg m)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send p msg) t))))) (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Admit one begin under the class's GCRA (monotonic ns, always below 2^59).
+  (def- admit ((st AdSt) (anon bool) (pa rlc/GcraParams) (pu rlc/GcraParams)) -> (pair bool AdSt) !io
+    (let* ((now (net/acr-monotonic-ns)) (tat (if anon (adst-anon-tat st) (adst-auth-tat st)))
+           (d (rlc/gcra-decide (if anon pa pu) (if (fx> tat (fx+ now 4503599627370496)) now tat) now 1)))
+      (match d
+        ((rlc/GcraInvalid _) (cons nil st))
+        ((rlc/GcraDecided g)
+         (if (not (rlc/gcradecision-allowed g)) (cons nil st)
+           (cons t (if anon (make-adst (rlc/gcradecision-new-tat g) (adst-auth-tat st)) (make-adst (adst-anon-tat st) (rlc/gcradecision-new-tat g)))))))))
+
+  ;; Admission loop: in-memory GCRA only (zero repository or hook I/O), so no sweep, repair or slow hook can delay a
+  ;; begin; admission answered only before its deadline (dropped otherwise), a stray MtRepair dropped, exit on MtStop
+  ;; or when root is dead (probed at least once per second).
+  (def- admit-loop ((pa rlc/GcraParams) (pu rlc/GcraParams) (root (pid sym)) (st AdSt)) -> bool (!io !actors !try)
+    (if (not (__acr_rt_pid_alive root)) t
+      (recv-match
+        ((MtStop ref r) (safe-send r (MtStopped ref)) t)
+        ((MtAdmit ref anon dl r)
+         (if (fx> (now-ms) dl) (admit-loop pa pu root st)
+           (let ((d (admit st anon pa pu))) (safe-send r (MtAdmitted ref (car d))) (admit-loop pa pu root (cdr d)))))
+        ((MtRepair _) (admit-loop pa pu root st))
+        ((:after 1000) (admit-loop pa pu root st)))))
+
+  ;; Spawn the dedicated begin-admission actor (owned by AuthSvc next to the maintenance actor).
+  (def admit-start ((pa rlc/GcraParams) (pu rlc/GcraParams) (root (pid sym))) -> (pid MaintMsg) (!io !actors !try)
+    (let (((p (pid MaintMsg)) (spawn (lambda () (admit-loop pa pu root (make-adst 0 0))) nil))) p))
+
+  ;; Group expired rows by shard and delete each shard's rows with their pinned preconditions in one batch.
+  (def- sweep-batch ((s AuthStore) (rows (list dbt/DbRow)) (sess bool)) -> i64 (!io !actors)
+    (sweep-shards s rows sess 1 0))
+
+  ;; Shards 1..16 of a sweep page.
+  (def- sweep-shards ((s AuthStore) (rows (list dbt/DbRow)) (sess bool) (shard i64) (n i64)) -> i64 (!io !actors)
+    (if (fx> shard 16) n
+      (let ((p (sweep-plan (authstore-base s) rows sess shard (mf/plan-empty) 0)))
+        (sweep-shards s rows sess (fx+ shard 1)
+          (if (null (mf/plan-ops p)) n (match (st-finish-run s p) ((res/Ok _) (fx+ n (len (mf/plan-ops p)))) ((res/Err _) n)))))))
+
+  ;; Pinned deletes of one shard's rows (challenges by (rv, bind-tag), sessions by row-ver and band).
+  (def- sweep-plan ((base i64) (rows (list dbt/DbRow)) (sess bool) (shard i64) (p mf/Plan) (k i64)) -> mf/Plan
+    (if (null rows) p
+      (let ((r (car rows)))
+        (if (not (fx= (ac/auth-shard (dbt/dbrow-pk r)) shard)) (sweep-plan base (cdr rows) sess shard p k)
+          (sweep-plan base (cdr rows) sess shard
+            (if sess
+              (mf/plan-add-delta (mf/plan-add-op (mf/plan-add-pre p (mf/make-ppre (fx+ base (mf/T-SESS)) (dbt/dbrow-pk r) (mf/dv-int r (mf/SC-VER)) -1 (dbt/DbNull)))
+                                   (mf/PDel (fx+ base (mf/T-SESS)) (dbt/dbrow-pk r)))
+                (fx+ (if (mf/dv-bool r (mf/SC-ANON)) 32 16) shard) -1)
+              (mf/plan-consume p base (mf/chal-obs-of r)))
+            (fx+ k 1))))))
+
+  ;; One sweep page of up to 200 expired rows of the challenge (or session) table; t when the page was full.
+  (def- sweep-page ((s AuthStore) (now i64) (sess bool)) -> bool (!io !actors)
+    (let* ((b (authstore-base s)) (tid (fx+ b (if sess (mf/T-SESS) (mf/T-CHAL))))
+           (rs (st-index s (mdl/SubIndexRangeAsc tid (if sess "auth_session_expires-at" "auth_challenge_expires-at")
+                             (dbt/DbInt 0) (dbt/DbInt now) 200))))
+      (match rs
+        ((res/Err _) nil)
+        ((res/Ok rows) (progn (sweep-batch s rows sess) (fx>= (len rows) 200))))))
+
+  ;; Sweep pages per table in this tick: 5, or 25 in catch-up mode.
+  (def- mt-pages ((st MtSt)) -> i64 (if (mtst-catch-up st) 25 5))
+
+  ;; Start a due tick at the challenge table (Writer clock seconds, 0 when the clock is unavailable).
+  (def- mt-tick-start ((s AuthStore) (st MtSt)) -> MtWork (!io !actors)
+    (make-mtwork 'chal (mt-pages st) (fx/ (match (mdl/repo-now-ms (authstore-repo s)) ((res/Ok ms) ms) ((res/Err _) 0)) 1000) nil nil nil))
+
+  ;; One sweep page: a full page continues the table until its page budget is spent (catch-up), then the session
+  ;; table, then the repair read.
+  (def- mt-sweep ((s AuthStore) (st MtSt) (w MtWork) (sess bool)) -> MtSt (!io !actors !try)
+    (let ((full (sweep-page s (mtwork-now w) sess)) (left (fx- (mtwork-left w) 1)))
+      (cond
+        ((and full (fx> left 0)) (mt-with-w st (make-mtwork (mtwork-phase w) left (mtwork-now w) (mtwork-catch w) nil nil)))
+        ((not sess) (mt-with-w st (make-mtwork 'sess (mt-pages st) (mtwork-now w) (or (mtwork-catch w) full) nil nil)))
+        (t (mt-repair-read s st (or (mtwork-catch w) full))))))
+
+  ;; Once per 5 s after the sweep, the fair repair page: up to 32 dirty rows strictly after the cursor (wrapping
+  ;; when the page is short); otherwise the tick ends.
+  (def- mt-repair-read ((s AuthStore) (st MtSt) (catch bool)) -> MtSt (!io !actors !try)
+    (if (fx< (now-ms) (mtst-next-repair-ms st)) (mt-finish st catch nil)
+      (match (st-index s (mdl/SubIndexRangeAfter (fx+ (authstore-base s) (mf/T-USER)) "auth_user_dirty-gen" (dbt/DbInt 1)
+                           (dbt/DbInt (dbt/DB-I61-MAX)) (dbt/DbInt (mtst-cur-gen st)) (mtst-cur-uid st) 32))
+        ((res/Err _) (mt-finish st catch t))
+        ((res/Ok rows) (mt-with-w st (make-mtwork 'repair 0 0 catch rows (fx>= (len rows) 32)))))))
+
+  ;; One row of the repair page (a failure leaves dirty-gen for the next pass), every attempted row advancing the
+  ;; cursor whether its repair succeeded or not; a short page wraps the cursor once it is done.
+  (def- mt-repair-step ((s AuthStore) (st MtSt) (w MtWork)) -> MtSt (!io !actors !try)
+    (let ((rows (mtwork-rows w)))
+      (if (null rows) (mt-finish (if (mtwork-rfull w) st (mt-cursor st 0 0)) (mtwork-catch w) t)
+        (let* ((r (car rows)) (g (mf/dv-int r (mf/UC-DIRTY))) (u (dbt/dbrow-pk r)))
+          (st-repair s u g)
+          (mt-with-w (mt-cursor st g u) (make-mtwork 'repair 0 0 (mtwork-catch w) (cdr rows) (mtwork-rfull w)))))))
+
+  ;; One unit of maintenance work: start a due tick, one sweep page, the repair page read or one row repair.
+  (def- mt-step ((s AuthStore) (st MtSt)) -> MtSt (!io !actors !try)
+    (let ((w (mtst-w st)))
+      (if (null w) (mt-with-w st (mt-tick-start s st))
+        (case (mtwork-phase w)
+          (chal (mt-sweep s st w nil))
+          (sess (mt-sweep s st w t))
+          (else (mt-repair-step s st w))))))
+
+  ;; Cooldown entries younger than 1 s at now.
+  (def- cool-prune ((c (map i64 i64)) (ks (list i64)) (now i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ks) acc
+      (let ((v (get-or c (car ks) -1)))
+        (cool-prune c (cdr ks) now (if (and (fx>= v 0) (fx< (fx- now v) 1000)) (put acc (car ks) v) acc)))))
+
+  ;; Rate-limited on-demand repair of uid: at most one per uid per second after the previous one ended, the cooldown
+  ;; map bounded at 1,024 uids (a full map first drops expired entries; a uid that still finds no room is left to the
+  ;; fair 5 s pass), so a request flood from dirty users cannot queue endless hook calls.
+  (def- mt-repair-now ((s AuthStore) (st MtSt) (uid i64)) -> MtSt (!io !actors !try)
+    (let* ((now (now-ms)) (cool (mtst-cool st)) (last (get-or cool uid -1))
+           (c1 (if (and (fx< last 0) (fx>= (len cool) 1024)) (cool-prune cool (map-keys cool) now (map)) cool)))
+      (cond
+        ((and (fx>= last 0) (fx< (fx- now last) 1000)) st)
+        ((and (fx< last 0) (fx>= (len c1) 1024)) (mt-with-cool st c1))
+        (t (progn
+             (match (st-user s uid)
+               ((res/Ok u) (if (fx> (mf/userrow-dirty u) 0) (st-repair s uid (mf/userrow-dirty u)) (res/Ok 0)))
+               ((res/Err e) (res/Err e)))
+             (mt-with-cool st (put c1 uid (now-ms))))))))
+
+  ;; A pending MtStop, taken by selective receive ahead of any queued repair request and answered; t when stopping.
+  (def- mt-stop-p () -> bool (!actors !try)
+    (recv-match ((MtStop ref r) (safe-send r (MtStopped ref)) t) ((:after 0) nil)))
+
+  ;; One message within wait ms: MtStop answers and stops (nil), MtRepair runs the rate-limited repair and a stray
+  ;; MtAdmit is refused at once.
+  (def- mt-msg ((s AuthStore) (st MtSt) (wait i64)) -> (? MtSt) (!io !actors !try)
+    (recv-match
+      ((MtStop ref r) (safe-send r (MtStopped ref)) nil)
+      ((MtRepair uid) (mt-repair-now s st uid))
+      ((MtAdmit ref _ _ r) (safe-send r (MtAdmitted ref nil)) st)
+      ((:after wait) st)))
+
+  ;; Milliseconds until the next tick, clamped to [0, 1000] (root is probed at least once per second).
+  (def- mt-wait ((st MtSt)) -> i64 !io
+    (let ((w (fx- (mtst-next-tick-ms st) (now-ms)))) (cond ((fx< w 0) 0) ((fx> w 1000) 1000) (t w))))
+
+  ;; Maintenance loop: a pending stop first, then at most one message, then (while a tick is due or in flight) one
+  ;; unit of work, so stop and repair requests are drained between every sweep page and every row repair; exit
+  ;; when root is dead.
+  (def- maint-loop ((s AuthStore) (root (pid sym)) (st MtSt)) -> bool (!io !actors !try)
+    (cond
+      ((not (__acr_rt_pid_alive root)) t)
+      ((mt-stop-p) t)
+      (t (let* ((due (or (not (null (mtst-w st))) (fx>= (now-ms) (mtst-next-tick-ms st))))
+                (st2 (mt-msg s st (if due 0 (mt-wait st)))))
+           (if (null st2) t (maint-loop s root (if due (mt-step s st2) st2)))))))
+
+  ;; Spawn the maintenance actor (first tick at once, so a crash between Batch A and B is repaired after restart).
+  (def maint-start ((s AuthStore) (root (pid sym))) -> (pid MaintMsg) (!io !actors !try)
+    (let (((p (pid MaintMsg)) (spawn (lambda () (maint-loop s root (make-mtst 0 0 0 nil 0 (map) nil))) nil))) p))
+
+  ;; Ask the admission actor for one begin token (200 ms deadline); nil on denial or timeout (the begin answers 503).
+  (def maint-admit ((m (pid MaintMsg)) (anon bool)) -> bool (!io !actors !try)
+    (let* ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)) (dl (fx+ (now-ms) 200)))
+      (drain-maint)
+      (and (safe-send m (MtAdmit ref anon dl me))
+           (recv-match ((MtAdmitted r ok) :when (fx= r ref) ok) ((:after 200) nil)))))
+
+  ;; Drop stale maintenance replies before a new call.
+  (def- drain-maint () -> bool !actors
+    (recv-match ((MtAdmitted _ _) (drain-maint)) ((MtStopped _) (drain-maint)) ((:after 0) t)))
+
+  ;; Ask the maintenance actor to repair uid now (fire and forget; deduplicated per uid by the actor).
+  (def maint-repair ((m (pid MaintMsg)) (uid i64)) -> bool (!actors !try) (safe-send m (MtRepair uid)))
+
+  ;; Stop the admission or maintenance actor (idempotent; bounded by deadline-ms).
+  (def maint-stop ((m (pid MaintMsg)) (deadline-ms i64)) -> bool (!io !actors !try)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)))
+      (if (not (__acr_rt_pid_alive m)) t
+        (and (safe-send m (MtStop ref me)) (recv-match ((MtStopped r) :when (fx= r ref) t) ((:after deadline-ms) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Single-flight JWKS cache actor (section 5.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; JWKS protocol (plain data).
+  (data JwksMsg
+    (JwGet (ref i64) (provider str) (kid (? str)) (deadline-ms i64) (reply (pid JwksReply)))
+    (JwResult (provider str) (gen i64) (doc (? str)))
+    (JwExit (provider str) (gen i64))
+    (JwProbe (ref i64) (provider str) (reply (pid JwksReply)))
+    (JwStop (ref i64) (reply (pid JwksReply))))
+
+  ;; JWKS replies: a document (nil = 503 or 401), a probe (state, fetch-gen, fetcher) and the stop acknowledgement.
+  (data JwksReply (JwDoc (ref i64) (doc (? str))) (JwState (ref i64) (state sym) (gen i64) (fetcher (? (pid sym))))
+    (JwStopped (ref i64)))
+
+  ;; One waiter of an in-flight fetch.
+  (struct JwWait (ref i64) (kid (? str)) (deadline-ms i64) (reply (pid JwksReply)))
+
+  ;; One provider slot: 'idle, 'fetching or 'reclaiming; cached document and times; current fetch.
+  (struct JwSlot (state sym) (doc (? str)) (fetched-ms i64) (attempt-ms i64) (gen i64) (fetcher (? (pid sym))) (deadline-ms i64)
+    (waiters (list JwWait)))
+
+  ;; Fresh idle slot (its last attempt 60 s before monotonic time 0, so a fresh host never throttles a first fetch).
+  (def- jw-empty () -> JwSlot (make-jwslot 'idle nil 0 -60000 0 nil 0 nil))
+
+  ;; Copy of a slot with a new state, fetcher, deadline and waiters.
+  (def- jw-with ((sl JwSlot) (state sym) (f (? (pid sym))) (dl i64) (ws (list JwWait))) -> JwSlot
+    (make-jwslot state (jwslot-doc sl) (jwslot-fetched-ms sl) (jwslot-attempt-ms sl) (jwslot-gen sl) f dl ws))
+
+  ;; True iff the cached document is younger than one hour.
+  (def- jw-fresh-p ((doc (? str)) (fetched-ms i64) (now i64)) -> bool
+    (and (not (null doc)) (fx< (fx- now fetched-ms) 3600000)))
+
+  ;; Select a successful refresh, or a still-fresh fallback for a failed refresh.
+  (def jwks-refresh-doc ((doc (? str)) (cached (? str)) (fetched-ms i64) (now i64)) -> (? str)
+    (if (null doc) (if (jw-fresh-p cached fetched-ms now) cached nil) doc))
+
+  ;; True iff the slot is fresh and lists the requested key, when specified.
+  (def- jw-slot-fresh-p ((sl JwSlot) (kid (? str)) (now i64)) -> bool
+    (let ((d (jwslot-doc sl)))
+      (and (jw-fresh-p d (jwslot-fetched-ms sl) now) (not (null d)) (or (null kid) (ao/oidc-jwks-has-kid d kid)))))
+
+  ;; Answer every waiter (dropping those past their deadline).
+  (def- jw-answer ((ws (list JwWait)) (doc (? str)) (now i64)) -> bool (!actors !try)
+    (if (null ws) t
+      (progn (if (fx<= now (jwwait-deadline-ms (car ws))) (safe-send (jwwait-reply (car ws)) (JwDoc (jwwait-ref (car ws)) doc)) nil)
+             (jw-answer (cdr ws) doc now))))
+
+  ;; Fetcher body: one bounded GET of the JWKS URI, then the result and JwExit (both inside xa-try). Only a 200 body
+  ;; that parses to at least one usable key is a document; anything else is nil, so the cache keeps its last good one.
+  (def- jw-fetch ((c wc/Client) (cache (pid JwksMsg)) (p str) (url str) (gen i64)) -> bool (!io !actors !fs-ro !try)
+    (let* ((r (wc/client-request c (cc/make-clientreq "GET" url (list (cons "accept" "application/json")) "" nil (cat "oidc:" p) nil)))
+           (doc (match r ((cc/ClientOk st _ body _ _) (if (and (fx= st 200) (fx<= (len body) 65536) (ao/oidc-jwks-usable-p body)) body nil)) (_ nil))))
+      (safe-send cache (JwResult p gen doc))
+      (safe-send cache (JwExit p gen))))
+
+  ;; Start a fetch for slot p (only from 'idle and at most once per 60 s), registering the waiter.
+  (def- jw-start ((c wc/Client) (me (pid JwksMsg)) (ps (list ao/OidcProvider)) (p str) (sl JwSlot) (w (? JwWait)) (to i64) (now i64)) -> JwSlot
+      (!io !actors !fs-ro !try)
+    (let ((pr (ao/oidc-find-provider ps p)) (ws (if (null w) (jwslot-waiters sl) (cons w (jwslot-waiters sl)))))
+      (cond
+        ((null pr) (progn (jw-answer ws nil now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil)))
+        ((or (not (eq (jwslot-state sl) 'idle)) (fx< (fx- now (jwslot-attempt-ms sl)) 60000))
+         (if (eq (jwslot-state sl) 'fetching) (jw-with sl 'fetching (jwslot-fetcher sl) (jwslot-deadline-ms sl) ws)
+           (progn (jw-answer ws (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil))))
+        (t (let* ((gen (fx+ (jwslot-gen sl) 1)) (url (oidc/oidcdiscovery-jwks-uri (ao/oidcprovider-disc pr)))
+                  ((f (pid sym)) (spawn (lambda () (jw-fetch c me p url gen)) nil)))
+             (make-jwslot 'fetching (jwslot-doc sl) (jwslot-fetched-ms sl) now gen f (fx+ now to) ws))))))
+
+  ;; Maintenance after every message: an in-flight fetch past its deadline or whose fetcher died is cleared (waiters
+  ;; answered from a cache younger than 1 h, else nil) and enters 'reclaiming; a reclaiming slot idles once its
+  ;; fetcher is gone.
+  (def- jw-check ((sl JwSlot) (now i64)) -> JwSlot (!actors !try)
+    (let* ((f (jwslot-fetcher sl)) (live (jw-alive-p f)))
+      (cond
+        ((and (eq (jwslot-state sl) 'fetching) (or (fx> now (jwslot-deadline-ms sl)) (not live)))
+         (progn (jw-answer (jwslot-waiters sl) (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now)
+                (jw-with sl (if live 'reclaiming 'idle) (if live f nil) 0 nil)))
+        ((and (eq (jwslot-state sl) 'reclaiming) (not live)) (jw-with sl 'idle nil 0 nil))
+        (t sl))))
+
+  ;; True iff the optional fetcher pid is alive.
+  (def- jw-alive-p ((x (? (pid sym)))) -> bool !actors (and (not (null x)) (__acr_rt_pid_alive x)))
+
+  ;; Check every slot.
+  (def- jw-check-all ((slots (map str JwSlot)) (ks (list str)) (now i64)) -> (map str JwSlot) (!actors !try)
+    (if (null ks) slots (jw-check-all (put slots (car ks) (jw-check (get-or slots (car ks) (jw-empty)) now)) (cdr ks) now)))
+
+  ;; Apply a fetch result: accepted only for the current gen; the slot stays 'reclaiming until JwExit (both paths).
+  (def- jw-result ((sl JwSlot) (gen i64) (doc (? str)) (now i64)) -> JwSlot (!actors !try)
+    (if (or (not (fx= gen (jwslot-gen sl))) (not (eq (jwslot-state sl) 'fetching))) sl
+      (let ((nd (jwks-refresh-doc doc (jwslot-doc sl) (jwslot-fetched-ms sl) now)) (nf (if (null doc) (jwslot-fetched-ms sl) now)))
+        (jw-answer-kids (jwslot-waiters sl) nd now)
+        (make-jwslot 'reclaiming nd nf (jwslot-attempt-ms sl) gen (jwslot-fetcher sl) 0 nil))))
+
+  ;; Answer each waiter with the document only when it lists the waiter's kid (else nil: the generic 401).
+  (def- jw-answer-kids ((ws (list JwWait)) (doc (? str)) (now i64)) -> bool (!actors !try)
+    (if (null ws) t
+      (let* ((w (car ws)) (k (jwwait-kid w)))
+        (jw-answer (list w) (if (and (not (null doc)) (or (null k) (ao/oidc-jwks-has-kid doc k))) doc nil) now)
+        (jw-answer-kids (cdr ws) doc now))))
+
+  ;; JWKS cache loop (at most 16 providers, 64 waiters each; a lookup of an unconfigured provider creates no slot).
+  (def- jw-loop ((c wc/Client) (ps (list ao/OidcProvider)) (to i64) (root (pid sym)) (slots (map str JwSlot))) -> bool (!io !actors !fs-ro !try)
+    (let* (((me (pid JwksMsg)) (self)) (now (now-ms)) (sl1 (jw-check-all slots (map-keys slots) now)))
+      (if (not (__acr_rt_pid_alive root)) t
+        (recv-match
+          ((JwStop ref r) (safe-send r (JwStopped ref)) t)
+          ((JwGet ref p kid dl r)
+           (let ((sl (get-or sl1 p (jw-empty))) (w (make-jwwait ref kid dl r)) (now (now-ms)))
+             (cond
+               ((fx> now dl) (jw-loop c ps to root sl1))
+               ((null (ao/oidc-find-provider ps p)) (progn (safe-send r (JwDoc ref nil)) (jw-loop c ps to root sl1)))
+               ((jw-slot-fresh-p sl kid now) (progn (safe-send r (JwDoc ref (jwslot-doc sl))) (jw-loop c ps to root sl1)))
+               ((fx>= (len (jwslot-waiters sl)) 64) (progn (safe-send r (JwDoc ref nil)) (jw-loop c ps to root sl1)))
+               (t (jw-loop c ps to root (put sl1 p (jw-start c me ps p sl w to now)))))))
+          ((JwResult p gen doc) (jw-loop c ps to root (put sl1 p (jw-result (get-or sl1 p (jw-empty)) gen doc (now-ms)))))
+          ((JwExit p gen)
+           (let ((sl (get-or sl1 p (jw-empty))))
+             (jw-loop c ps to root (if (and (fx= gen (jwslot-gen sl)) (not (eq (jwslot-state sl) 'fetching))) (put sl1 p (jw-with sl 'idle nil 0 nil)) sl1))))
+          ((JwProbe ref p r)
+           (let ((sl (get-or sl1 p (jw-empty)))) (safe-send r (JwState ref (jwslot-state sl) (jwslot-gen sl) (jwslot-fetcher sl))) (jw-loop c ps to root sl1)))
+          ((:after 1000) (jw-loop c ps to root sl1))))))
+
+  ;; Spawn the JWKS cache actor over the dedicated OIDC client (fetch timeout to-ms).
+  (def jwks-start ((c wc/Client) (ps (list ao/OidcProvider)) (to-ms i64) (root (pid sym))) -> (pid JwksMsg) (!io !actors !fs-ro !try)
+    (let (((p (pid JwksMsg)) (spawn (lambda () (jw-loop c ps to-ms root (map))) nil))) p))
+
+  ;; Drop stale JWKS replies.
+  (def- drain-jw () -> bool !actors
+    (recv-match ((JwDoc _ _) (drain-jw)) ((JwState _ _ _ _) (drain-jw)) ((JwStopped _) (drain-jw)) ((:after 0) t)))
+
+  ;; JWKS document of provider p listing kid (10 s deadline); nil on timeout, overload or an unknown kid.
+  (def jwks-get ((j (pid JwksMsg)) (p str) (kid (? str)) (wait-ms i64)) -> (? str) (!io !actors !try)
+    (let* ((ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)) (dl (fx+ (now-ms) wait-ms)))
+      (drain-jw)
+      (if (not (safe-send j (JwGet ref p kid dl me))) nil
+        (recv-match ((JwDoc r d) :when (fx= r ref) d) ((:after (fx+ wait-ms 100)) nil)))))
+
+  ;; Slot state of provider p: (state . fetcher), for tests and the operator report.
+  (def jwks-probe ((j (pid JwksMsg)) (p str)) -> (pair sym (? (pid sym))) (!io !actors !try)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)))
+      (drain-jw)
+      (if (not (safe-send j (JwProbe ref p me))) (cons 'gone nil)
+        (recv-match ((JwState r st _ f) :when (fx= r ref) (cons st f)) ((:after 2000) (cons 'gone nil))))))
+
+  ;; Stop the JWKS cache actor.
+  (def jwks-stop ((j (pid JwksMsg)) (deadline-ms i64)) -> bool (!io !actors !try)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid JwksReply)) (self)))
+      (if (not (__acr_rt_pid_alive j)) t
+        (and (safe-send j (JwStop ref me)) (recv-match ((JwStopped r) :when (fx= r ref) t) ((:after deadline-ms) nil)))))))

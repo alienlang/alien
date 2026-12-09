@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5829,21 +5829,1200 @@ fn xa_air_rt_w1n_bits_routines() -> Val {
     ]
 }
 
+/// Build the integer accumulator helpers for a single round-to-nearest-even FMA.
+// local
+fn xa_air_rt_w1n_fmx_acc_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_fmx_src_word",
+            vec![vec![sym("lo"), sym("i64")], vec![sym("hi"), sym("i64")], vec![sym("i"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("ret"),
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("i"), 0],
+                    sym("lo"),
+                    vec![sym("if"), vec![sym("=="), sym("i"), 1], sym("hi"), 0]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fmx_align",
+            vec![
+                vec![sym("dst"), sym("ptr")],
+                vec![sym("lo"), sym("i64")],
+                vec![sym("hi"), sym("i64")],
+                vec![sym("shift"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("words"), sym("i64"), vec![sym("sar"), sym("shift"), 6]],
+                    vec![sym("bits"), sym("i64"), vec![sym("and"), sym("shift"), 63]],
+                    vec![sym("i"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), 3],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("k"), sym("i64"), vec![sym("-"), sym("i"), sym("words")]],
+                            vec![
+                                sym("here"),
+                                sym("i64"),
+                                vec![sym("shl"), vec![sym("call"), "rt_fmx_src_word", sym("lo"), sym("hi"), sym("k")], sym("bits")]
+                            ],
+                            vec![
+                                sym("prev"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("bits"), 0],
+                                    0,
+                                    vec![
+                                        sym("shr"),
+                                        vec![sym("call"), "rt_fmx_src_word", sym("lo"), sym("hi"), vec![sym("-"), sym("k"), 1]],
+                                        vec![sym("-"), 64, sym("bits")]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            sym("dst"),
+                            vec![sym("shl"), sym("i"), 3],
+                            vec![sym("or"), sym("here"), sym("prev")]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("<"), sym("shift"), 0],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("d"), sym("i64"), vec![sym("-"), 0, sym("shift")]],
+                        vec![
+                            sym("lost"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), sym("d"), 128],
+                                vec![sym("or"), sym("lo"), sym("hi")],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">"), sym("d"), 64],
+                                    vec![sym("or"), sym("lo"), vec![sym("shl"), sym("hi"), vec![sym("-"), 128, sym("d")]]],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("=="), sym("d"), 64],
+                                        sym("lo"),
+                                        vec![sym("shl"), sym("lo"), vec![sym("-"), 64, sym("d")]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("lost"), 0],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            sym("dst"),
+                            0,
+                            vec![sym("or"), vec![sym("load"), sym("i64"), sym("dst"), 0], 1]
+                        ]
+                    ]
+                ]
+            ],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fmx_combine",
+            vec![vec![sym("x"), sym("ptr")], vec![sym("y"), sym("ptr")], vec![sym("sub"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("i"), sym("i64"), 0], vec![sym("carry"), sym("i64"), 0]],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), 24],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("a"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), sym("i")]],
+                            vec![sym("b"), sym("i64"), vec![sym("load"), sym("i64"), sym("y"), sym("i")]],
+                            vec![
+                                sym("mid"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("sub"), 0],
+                                    vec![sym("+"), sym("a"), sym("b")],
+                                    vec![sym("-"), sym("a"), sym("b")]
+                                ]
+                            ],
+                            vec![
+                                sym("out"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("sub"), 0],
+                                    vec![sym("+"), sym("mid"), sym("carry")],
+                                    vec![sym("-"), sym("mid"), sym("carry")]
+                                ]
+                            ],
+                            vec![
+                                sym("wrap"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("sub"), 0],
+                                    vec![
+                                        sym("select"),
+                                        vec![sym("or"), vec![sym("u<"), sym("mid"), sym("a")], vec![sym("u<"), sym("out"), sym("mid")]],
+                                        1,
+                                        0
+                                    ],
+                                    vec![
+                                        sym("select"),
+                                        vec![sym("or"), vec![sym("u<"), sym("a"), sym("b")], vec![sym("u<"), sym("mid"), sym("carry")]],
+                                        1,
+                                        0
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![sym("store"), sym("i64"), sym("x"), sym("i"), sym("out")],
+                        vec![sym("set!"), sym("carry"), sym("wrap")],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 8]]
+                    ]
+                ]
+            ],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fmx_round",
+            vec![
+                vec![sym("x"), sym("ptr")],
+                vec![sym("top_exp"), sym("i64")],
+                vec![sym("frac"), sym("i64")],
+                vec![sym("bias"), sym("i64")],
+                vec![sym("sign"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("lo"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), 0]],
+                    vec![sym("mid"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), 8]],
+                    vec![sym("hi"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), 16]],
+                    vec![
+                        sym("lead"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("hi"), 0],
+                            vec![sym("-"), 191, vec![sym("clz"), sym("hi")]],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("mid"), 0],
+                                vec![sym("-"), 127, vec![sym("clz"), sym("mid")]],
+                                vec![sym("-"), 63, vec![sym("clz"), sym("lo")]]
+                            ]
+                        ]
+                    ],
+                    vec![sym("exp"), sym("i64"), vec![sym("+"), sym("top_exp"), vec![sym("-"), sym("lead"), 190]]],
+                    vec![sym("emin"), sym("i64"), vec![sym("-"), 1, sym("bias")]],
+                    vec![
+                        sym("e"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("<"), sym("exp"), sym("emin")], sym("emin"), sym("exp")]
+                    ],
+                    vec![
+                        sym("shift"),
+                        sym("i64"),
+                        vec![sym("-"), vec![sym("+"), 190, vec![sym("-"), sym("e"), sym("top_exp")]], sym("frac")]
+                    ],
+                    vec![sym("hidden"), sym("i64"), vec![sym("shl"), 1, sym("frac")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">"), sym("exp"), sym("bias")],
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("or"),
+                            sym("sign"),
+                            vec![sym("shl"), vec![sym("+"), vec![sym("*"), sym("bias"), 2], 1], sym("frac")]
+                        ]
+                    ]
+                ],
+                vec![sym("if"), vec![sym(">"), sym("shift"), 192], vec![sym("ret"), sym("sign")]],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("gidx"), sym("i64"), vec![sym("-"), sym("shift"), 1]],
+                        vec![sym("word"), sym("i64"), vec![sym("sar"), sym("gidx"), 6]],
+                        vec![sym("k"), sym("i64"), vec![sym("and"), sym("gidx"), 63]],
+                        vec![
+                            sym("cur"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), sym("x"), vec![sym("shl"), sym("word"), 3]]
+                        ],
+                        vec![
+                            sym("above"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("<"), sym("word"), 2],
+                                vec![sym("load"), sym("i64"), sym("x"), vec![sym("shl"), vec![sym("+"), sym("word"), 1], 3]],
+                                0
+                            ]
+                        ],
+                        vec![
+                            sym("q"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("k"), 63],
+                                sym("above"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym("shr"), sym("cur"), vec![sym("+"), sym("k"), 1]],
+                                    vec![sym("shl"), sym("above"), vec![sym("-"), 63, sym("k")]]
+                                ]
+                            ]
+                        ],
+                        vec![sym("guard"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("cur"), sym("k")], 1]],
+                        vec![
+                            sym("sticky"),
+                            sym("i64"),
+                            vec![
+                                sym("or"),
+                                vec![sym("and"), sym("cur"), vec![sym("-"), vec![sym("shl"), 1, sym("k")], 1]],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("word"), 2],
+                                    vec![sym("or"), sym("lo"), sym("mid")],
+                                    vec![sym("if"), vec![sym("=="), sym("word"), 1], sym("lo"), 0]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("r"),
+                            sym("i64"),
+                            vec![
+                                sym("+"),
+                                sym("q"),
+                                vec![
+                                    sym("and"),
+                                    sym("guard"),
+                                    vec![
+                                        sym("select"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("!="), sym("sticky"), 0],
+                                            vec![sym("!="), vec![sym("and"), sym("q"), 1], 0]
+                                        ],
+                                        1,
+                                        0
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("u>="), sym("r"), vec![sym("shl"), sym("hidden"), 1]],
+                        vec![
+                            sym("progn"),
+                            vec![sym("set!"), sym("r"), vec![sym("shr"), sym("r"), 1]],
+                            vec![sym("set!"), sym("e"), vec![sym("+"), sym("e"), 1]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("e"), sym("bias")],
+                        vec![
+                            sym("ret"),
+                            vec![
+                                sym("or"),
+                                sym("sign"),
+                                vec![sym("shl"), vec![sym("+"), vec![sym("*"), sym("bias"), 2], 1], sym("frac")]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("or"),
+                            sym("sign"),
+                            vec![
+                                sym("if"),
+                                vec![sym("u<"), sym("r"), sym("hidden")],
+                                sym("r"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym("shl"), vec![sym("+"), sym("e"), sym("bias")], sym("frac")],
+                                    vec![sym("and"), sym("r"), vec![sym("-"), sym("hidden"), 1]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Build the binary32/binary64 core, handling special values before changing a product sign.
+// local
+fn xa_air_rt_w1n_fmx_core_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_fmx_nan",
+            vec![
+                vec![sym("a"), sym("i64")],
+                vec![sym("b"), sym("i64")],
+                vec![sym("c"), sym("i64")],
+                vec![sym("inf"), sym("i64")],
+                vec![sym("quiet"), sym("i64")],
+                vec![sym("mode"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("mode"), 2],
+                vec![sym("ret"), vec![sym("or"), sym("inf"), sym("quiet")]]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("sign"), sym("i64"), vec![sym("+"), sym("inf"), vec![sym("shl"), sym("quiet"), 1]]],
+                    vec![sym("abs"), sym("i64"), vec![sym("-"), sym("sign"), 1]],
+                    vec![sym("aa"), sym("i64"), vec![sym("and"), sym("a"), sym("abs")]],
+                    vec![sym("bb"), sym("i64"), vec![sym("and"), sym("b"), sym("abs")]],
+                    vec![sym("cc"), sym("i64"), vec![sym("and"), sym("c"), sym("abs")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("mode"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("if"),
+                            vec![sym("u>"), sym("aa"), sym("inf")],
+                            vec![sym("ret"), vec![sym("or"), sym("a"), sym("quiet")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("u>"), sym("bb"), sym("inf")],
+                            vec![sym("ret"), vec![sym("or"), sym("b"), sym("quiet")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("u>"), sym("cc"), sym("inf")],
+                            vec![sym("ret"), vec![sym("or"), sym("c"), sym("quiet")]]
+                        ],
+                        vec![sym("ret"), vec![sym("or"), sym("sign"), vec![sym("or"), sym("inf"), sym("quiet")]]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("u>"), sym("cc"), sym("inf")],
+                        vec![sym("=="), vec![sym("and"), sym("c"), sym("quiet")], 0]
+                    ],
+                    vec![sym("ret"), vec![sym("or"), sym("c"), sym("quiet")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("u>"), sym("aa"), sym("inf")],
+                        vec![sym("=="), vec![sym("and"), sym("a"), sym("quiet")], 0]
+                    ],
+                    vec![sym("ret"), vec![sym("or"), sym("a"), sym("quiet")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("u>"), sym("bb"), sym("inf")],
+                        vec![sym("=="), vec![sym("and"), sym("b"), sym("quiet")], 0]
+                    ],
+                    vec![sym("ret"), vec![sym("or"), sym("b"), sym("quiet")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("and"), vec![sym("=="), sym("aa"), sym("inf")], vec![sym("=="), sym("bb"), 0]],
+                        vec![sym("and"), vec![sym("=="), sym("aa"), 0], vec![sym("=="), sym("bb"), sym("inf")]]
+                    ],
+                    vec![sym("ret"), vec![sym("or"), sym("inf"), sym("quiet")]]
+                ],
+                vec![sym("if"), vec![sym("u>"), sym("cc"), sym("inf")], vec![sym("ret"), sym("c")]],
+                vec![sym("if"), vec![sym("u>"), sym("aa"), sym("inf")], vec![sym("ret"), sym("a")]],
+                vec![sym("if"), vec![sym("u>"), sym("bb"), sym("inf")], vec![sym("ret"), sym("b")]],
+                vec![sym("ret"), vec![sym("or"), sym("inf"), sym("quiet")]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fmx_soft_core",
+            vec![
+                vec![sym("a"), sym("i64")],
+                vec![sym("b"), sym("i64")],
+                vec![sym("c"), sym("i64")],
+                vec![sym("frac"), sym("i64")],
+                vec![sym("neg"), sym("i64")],
+                vec![sym("mode"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("bias"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("frac"), 52], 1023, 127]],
+                    vec![sym("expmask"), sym("i64"), vec![sym("+"), vec![sym("*"), sym("bias"), 2], 1]],
+                    vec![sym("one"), sym("i64"), vec![sym("shl"), 1, sym("frac")]],
+                    vec![sym("fm"), sym("i64"), vec![sym("-"), sym("one"), 1]],
+                    vec![sym("inf"), sym("i64"), vec![sym("shl"), sym("expmask"), sym("frac")]],
+                    vec![sym("signbit"), sym("i64"), vec![sym("+"), sym("inf"), sym("one")]],
+                    vec![sym("aa"), sym("i64"), vec![sym("and"), sym("a"), vec![sym("-"), sym("signbit"), 1]]],
+                    vec![sym("bb"), sym("i64"), vec![sym("and"), sym("b"), vec![sym("-"), sym("signbit"), 1]]],
+                    vec![sym("cc"), sym("i64"), vec![sym("and"), sym("c"), vec![sym("-"), sym("signbit"), 1]]],
+                    vec![
+                        sym("ps"),
+                        sym("i64"),
+                        vec![
+                            sym("xor"),
+                            vec![sym("and"), vec![sym("xor"), sym("a"), sym("b")], sym("signbit")],
+                            vec![sym("if"), vec![sym("=="), sym("neg"), 0], 0, sym("signbit")]
+                        ]
+                    ],
+                    vec![sym("cs"), sym("i64"), vec![sym("and"), sym("c"), sym("signbit")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("u>"), sym("aa"), sym("inf")],
+                        vec![sym("u>"), sym("bb"), sym("inf")],
+                        vec![sym("u>"), sym("cc"), sym("inf")]
+                    ],
+                    vec![
+                        sym("tailcall"),
+                        "rt_fmx_nan",
+                        vec![
+                            sym("if"),
+                            vec![sym("and"), vec![sym("=="), sym("mode"), 1], vec![sym("!="), sym("neg"), 0]],
+                            vec![sym("xor"), sym("a"), sym("signbit")],
+                            sym("a")
+                        ],
+                        sym("b"),
+                        sym("c"),
+                        sym("inf"),
+                        vec![sym("shr"), sym("one"), 1],
+                        sym("mode")
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("=="), sym("aa"), sym("inf")], vec![sym("=="), sym("bb"), sym("inf")]],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![sym("=="), sym("aa"), 0],
+                                vec![sym("=="), sym("bb"), 0],
+                                vec![sym("and"), vec![sym("=="), sym("cc"), sym("inf")], vec![sym("!="), sym("ps"), sym("cs")]]
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_fmx_nan",
+                                sym("a"),
+                                sym("b"),
+                                sym("c"),
+                                sym("inf"),
+                                vec![sym("shr"), sym("one"), 1],
+                                sym("mode")
+                            ]
+                        ],
+                        vec![sym("ret"), vec![sym("or"), sym("ps"), sym("inf")]]
+                    ]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("cc"), sym("inf")], vec![sym("ret"), sym("c")]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("=="), sym("aa"), 0], vec![sym("=="), sym("bb"), 0]],
+                    vec![
+                        sym("ret"),
+                        vec![sym("if"), vec![sym("=="), sym("cc"), 0], vec![sym("and"), sym("ps"), sym("cs")], sym("c")]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("ae"), sym("i64"), vec![sym("shr"), sym("aa"), sym("frac")]],
+                        vec![sym("be"), sym("i64"), vec![sym("shr"), sym("bb"), sym("frac")]],
+                        vec![sym("ce"), sym("i64"), vec![sym("shr"), sym("cc"), sym("frac")]],
+                        vec![
+                            sym("as"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("ae"), 0],
+                                sym("aa"),
+                                vec![sym("or"), sym("one"), vec![sym("and"), sym("aa"), sym("fm")]]
+                            ]
+                        ],
+                        vec![
+                            sym("bs"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("be"), 0],
+                                sym("bb"),
+                                vec![sym("or"), sym("one"), vec![sym("and"), sym("bb"), sym("fm")]]
+                            ]
+                        ],
+                        vec![
+                            sym("cm"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("ce"), 0],
+                                sym("cc"),
+                                vec![sym("or"), sym("one"), vec![sym("and"), sym("cc"), sym("fm")]]
+                            ]
+                        ],
+                        vec![sym("plo"), sym("i64"), vec![sym("*"), sym("as"), sym("bs")]],
+                        vec![
+                            sym("phi"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym("=="), sym("frac"), 52], vec![sym("umulh"), sym("as"), sym("bs")], 0]
+                        ],
+                        vec![
+                            sym("pbit"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("phi"), 0],
+                                vec![sym("-"), 63, vec![sym("clz"), sym("plo")]],
+                                vec![sym("-"), 127, vec![sym("clz"), sym("phi")]]
+                            ]
+                        ],
+                        vec![
+                            sym("cbit"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym("=="), sym("cm"), 0], 0, vec![sym("-"), 63, vec![sym("clz"), sym("cm")]]]
+                        ],
+                        vec![
+                            sym("pe"),
+                            sym("i64"),
+                            vec![
+                                sym("-"),
+                                vec![
+                                    sym("+"),
+                                    vec![sym("if"), vec![sym("=="), sym("ae"), 0], 1, sym("ae")],
+                                    vec![sym("if"), vec![sym("=="), sym("be"), 0], 1, sym("be")]
+                                ],
+                                vec![sym("*"), 2, vec![sym("+"), sym("bias"), sym("frac")]]
+                            ]
+                        ],
+                        vec![
+                            sym("qe"),
+                            sym("i64"),
+                            vec![
+                                sym("-"),
+                                vec![sym("if"), vec![sym("=="), sym("ce"), 0], 1, sym("ce")],
+                                vec![sym("+"), sym("bias"), sym("frac")]
+                            ]
+                        ],
+                        vec![sym("pt"), sym("i64"), vec![sym("+"), sym("pe"), sym("pbit")]],
+                        vec![sym("ct"), sym("i64"), vec![sym("+"), sym("qe"), sym("cbit")]],
+                        vec![
+                            sym("top_exp"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("or"), vec![sym("=="), sym("cm"), 0], vec![sym(">="), sym("pt"), sym("ct")]],
+                                sym("pt"),
+                                sym("ct")
+                            ]
+                        ],
+                        vec![sym("x"), sym("ptr"), vec![sym("alloca"), 24]],
+                        vec![sym("y"), sym("ptr"), vec![sym("alloca"), 24]]
+                    ],
+                    vec![
+                        sym("call-void"),
+                        "rt_fmx_align",
+                        sym("x"),
+                        sym("plo"),
+                        sym("phi"),
+                        vec![sym("+"), 190, vec![sym("-"), sym("pe"), sym("top_exp")]]
+                    ],
+                    vec![
+                        sym("call-void"),
+                        "rt_fmx_align",
+                        sym("y"),
+                        sym("cm"),
+                        0,
+                        vec![sym("+"), 190, vec![sym("-"), sym("qe"), sym("top_exp")]]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("xh"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), 16]],
+                            vec![sym("yh"), sym("i64"), vec![sym("load"), sym("i64"), sym("y"), 16]],
+                            vec![sym("xm"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), 8]],
+                            vec![sym("ym"), sym("i64"), vec![sym("load"), sym("i64"), sym("y"), 8]],
+                            vec![sym("xl"), sym("i64"), vec![sym("load"), sym("i64"), sym("x"), 0]],
+                            vec![sym("yl"), sym("i64"), vec![sym("load"), sym("i64"), sym("y"), 0]],
+                            vec![sym("other"), sym("i64"), vec![sym("select"), vec![sym("!="), sym("ps"), sym("cs")], 1, 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("other"), 0],
+                                vec![sym("=="), sym("xh"), sym("yh")],
+                                vec![sym("=="), sym("xm"), sym("ym")],
+                                vec![sym("=="), sym("xl"), sym("yl")]
+                            ],
+                            vec![sym("ret"), 0]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("other"), 0],
+                                vec![
+                                    sym("or"),
+                                    vec![sym("u<"), sym("xh"), sym("yh")],
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("=="), sym("xh"), sym("yh")],
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("u<"), sym("xm"), sym("ym")],
+                                            vec![sym("and"), vec![sym("=="), sym("xm"), sym("ym")], vec![sym("u<"), sym("xl"), sym("yl")]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_fmx_combine", sym("y"), sym("x"), 1],
+                                vec![
+                                    sym("ret"),
+                                    vec![sym("call"), "rt_fmx_round", sym("y"), sym("top_exp"), sym("frac"), sym("bias"), sym("cs")]
+                                ]
+                            ]
+                        ],
+                        vec![sym("call-void"), "rt_fmx_combine", sym("x"), sym("y"), sym("other")],
+                        vec![
+                            sym("ret"),
+                            vec![sym("call"), "rt_fmx_round", sym("x"), sym("top_exp"), sym("frac"), sym("bias"), sym("ps")]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Build an ABI adapter that only bitcasts FP operands before entering the integer core.
+// local
+fn xa_air_rt_w1n_fmx_scalar(name: Val, ty: Val, frac: Val, neg: Val, from_bits: Val, to_bits: Val) -> Val {
+    let a = vec![to_bits, sym("a")];
+    let b = vec![to_bits, sym("b")];
+    let c = vec![to_bits, sym("c")];
+    let aa = (if al_eq(ty, sym("f32")) { vec![sym("zext"), sym("i64"), a] } else { a });
+    let bb = (if al_eq(ty, sym("f32")) { vec![sym("zext"), sym("i64"), b] } else { b });
+    let cc = (if al_eq(ty, sym("f32")) { vec![sym("zext"), sym("i64"), c] } else { c });
+    vec![
+        sym("routine"),
+        name,
+        vec![vec![sym("a"), ty], vec![sym("b"), ty], vec![sym("c"), ty]],
+        sym("->"),
+        vec![ty],
+        vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("impl"),
+            vec![sym("x86-64"), xa_air_rt_w1n_fmx_ret(ty, from_bits, aa, bb, cc, frac, neg, 0)],
+            vec![sym("wasm32"), xa_air_rt_w1n_fmx_ret(ty, from_bits, aa, bb, cc, frac, neg, 2)],
+            vec![sym("portable"), xa_air_rt_w1n_fmx_ret(ty, from_bits, aa, bb, cc, frac, neg, 1)]
+        ]
+    ]
+}
+
+/// Build the bitcast and call for the target-specific NaN policy of an ABI adapter.
+// local
+fn xa_air_rt_w1n_fmx_ret(ty: Val, from_bits: Val, a: Val, b: Val, c: Val, frac: Val, neg: Val, mode: Val) -> Val {
+    let bits = vec![sym("call"), "rt_fmx_soft_core", a, b, c, frac, neg, mode];
+    vec![
+        sym("ret"),
+        vec![from_bits, (if al_eq(ty, sym("f32")) { vec![sym("trunc"), sym("i32"), bits] } else { bits })]
+    ]
+}
+
+/// Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+/// `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
+// local
+fn xa_air_rt_w1n_fmx_vector(name: Val, helper: Val, ty: Val, lanes: Val, width: Val) -> Val {
+    vec![
+        sym("routine"),
+        name,
+        vec![vec![sym("buf"), sym("i64")]],
+        sym("->"),
+        vec![sym("i64")],
+        vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("let"),
+            vec![vec![sym("i"), sym("i64"), 0]],
+            vec![
+                sym("while"),
+                vec![sym("<"), sym("i"), lanes],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("off"), sym("i64"), vec![sym("*"), sym("i"), width]]],
+                    vec![
+                        sym("store"),
+                        ty,
+                        vec![sym("i64->ptr"), sym("buf")],
+                        sym("off"),
+                        vec![
+                            sym("call"),
+                            helper,
+                            vec![sym("load"), ty, vec![sym("i64->ptr"), sym("buf")], sym("off")],
+                            vec![sym("load"), ty, vec![sym("i64->ptr"), sym("buf")], vec![sym("+"), sym("off"), 16]],
+                            vec![sym("load"), ty, vec![sym("i64->ptr"), sym("buf")], vec![sym("+"), sym("off"), 32]]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ]
+            ]
+        ],
+        vec![sym("ret"), sym("buf")]
+    ]
+}
+
+/// Collect the scalar and vector ABI adapters and the shared integer FMA routines.
+// local
+fn xa_air_rt_w1n_fmx_routines() -> Val {
+    xa_append_fast(
+        xa_air_rt_w1n_fmx_acc_routines(),
+        xa_append_fast(
+            xa_air_rt_w1n_fmx_core_routines(),
+            vec![
+                xa_air_rt_w1n_fmx_scalar("rt_fma_soft_f64", sym("f64"), 52, 0, sym("bits->f64"), sym("f64->bits")),
+                xa_air_rt_w1n_fmx_scalar("rt_fma_soft_f32", sym("f32"), 23, 0, sym("bits->f32"), sym("f32->bits")),
+                xa_air_rt_w1n_fmx_scalar("rt_fmsub_soft_f64", sym("f64"), 52, 1, sym("bits->f64"), sym("f64->bits")),
+                xa_air_rt_w1n_fmx_scalar("rt_fmsub_soft_f32", sym("f32"), 23, 1, sym("bits->f32"), sym("f32->bits")),
+                xa_air_rt_w1n_fmx_vector("rt_fma_soft_v2f64", "rt_fma_soft_f64", sym("f64"), 2, 8),
+                xa_air_rt_w1n_fmx_vector("rt_fma_soft_v4f32", "rt_fma_soft_f32", sym("f32"), 4, 4)
+            ]
+        )
+    )
+}
+
+/// Build scalar bit conversions and in-place vector adapters without FP arithmetic or heap allocation.
+// local
+fn xa_air_rt_w1n_f16_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_f16_widen_bits",
+            vec![vec![sym("bits"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("sign"), sym("i64"), vec![sym("shl"), vec![sym("and"), sym("bits"), 32768], 16]],
+                    vec![sym("exp"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("bits"), 10], 31]],
+                    vec![sym("frac"), sym("i64"), vec![sym("and"), sym("bits"), 1023]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("exp"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("if"), vec![sym("=="), sym("frac"), 0], vec![sym("ret"), sym("sign")]],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("shift"), sym("i64"), vec![sym("-"), vec![sym("clz"), sym("frac")], 53]]],
+                            vec![
+                                sym("ret"),
+                                vec![
+                                    sym("or"),
+                                    sym("sign"),
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("shl"), vec![sym("-"), 113, sym("shift")], 23],
+                                        vec![sym("shl"), vec![sym("and"), vec![sym("shl"), sym("frac"), sym("shift")], 1023], 13]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("exp"), 31],
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("or"),
+                            sym("sign"),
+                            vec![
+                                sym("or"),
+                                2139095040,
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("frac"), 0],
+                                    0,
+                                    vec![sym("or"), vec![sym("shl"), sym("frac"), 13], 4194304]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("or"),
+                        sym("sign"),
+                        vec![
+                            sym("or"),
+                            vec![sym("shl"), vec![sym("+"), sym("exp"), 112], 23],
+                            vec![sym("shl"), sym("frac"), 13]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_f16_narrow_bits",
+            vec![vec![sym("bits"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("sign"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("bits"), 16], 32768]],
+                    vec![sym("exp"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("bits"), 23], 255]],
+                    vec![sym("frac"), sym("i64"), vec![sym("and"), sym("bits"), 8388607]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("=="), sym("exp"), 255], vec![sym("!="), sym("frac"), 0]],
+                    vec![sym("ret"), 32256]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">="), sym("exp"), 143],
+                    vec![sym("ret"), vec![sym("or"), sym("sign"), 31744]]
+                ],
+                vec![sym("if"), vec![sym("<"), sym("exp"), 102], vec![sym("ret"), sym("sign")]],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("he"), sym("i64"), vec![sym("-"), sym("exp"), 112]],
+                        vec![
+                            sym("shift"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym(">"), sym("he"), 0], 13, vec![sym("-"), 14, sym("he")]]
+                        ],
+                        vec![sym("sig"), sym("i64"), vec![sym("or"), sym("frac"), 8388608]],
+                        vec![sym("q"), sym("i64"), vec![sym("shr"), sym("sig"), sym("shift")]],
+                        vec![sym("half"), sym("i64"), vec![sym("shl"), 1, vec![sym("-"), sym("shift"), 1]]],
+                        vec![
+                            sym("rem"),
+                            sym("i64"),
+                            vec![sym("and"), sym("sig"), vec![sym("-"), vec![sym("shl"), sym("half"), 1], 1]]
+                        ],
+                        vec![
+                            sym("inc"),
+                            sym("i64"),
+                            vec![
+                                sym("select"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym(">"), sym("rem"), sym("half")],
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("=="), sym("rem"), sym("half")],
+                                        vec![sym("!="), vec![sym("and"), sym("q"), 1], 0]
+                                    ]
+                                ],
+                                1,
+                                0
+                            ]
+                        ],
+                        vec![
+                            sym("base"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym(">"), sym("he"), 0], vec![sym("shl"), vec![sym("-"), sym("he"), 1], 10], 0]
+                        ]
+                    ],
+                    vec![
+                        sym("ret"),
+                        vec![sym("or"), sym("sign"), vec![sym("+"), sym("base"), vec![sym("+"), sym("q"), sym("inc")]]]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_f16_to_f32",
+            vec![vec![sym("bits"), sym("i64")]],
+            sym("->"),
+            vec![sym("f32")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("ret"),
+                vec![
+                    sym("bits->f32"),
+                    vec![sym("trunc"), sym("i32"), vec![sym("call"), "rt_f16_widen_bits", sym("bits")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_f32_to_f16",
+            vec![vec![sym("x"), sym("f32")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("tailcall"),
+                "rt_f16_narrow_bits",
+                vec![sym("zext"), sym("i64"), vec![sym("f32->bits"), sym("x")]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_f16_widen_v",
+            vec![vec![sym("buf"), sym("i64")], vec![sym("half"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("n"), sym("i64"), 0]],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("n"), 4],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("i"),
+                                sym("i64"),
+                                vec![sym("if"), vec![sym("=="), sym("half"), 0], vec![sym("-"), 3, sym("n")], sym("n")]
+                            ],
+                            vec![
+                                sym("src"),
+                                sym("i64"),
+                                vec![sym("+"), vec![sym("shl"), sym("half"), 3], vec![sym("shl"), sym("i"), 1]]
+                            ],
+                            vec![
+                                sym("h"),
+                                sym("i64"),
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i16"), vec![sym("i64->ptr"), sym("buf")], sym("src")]
+                                ]
+                            ],
+                            vec![sym("f"), sym("i64"), vec![sym("call"), "rt_f16_widen_bits", sym("h")]]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("i32"),
+                            vec![sym("i64->ptr"), sym("buf")],
+                            vec![sym("shl"), sym("i"), 2],
+                            vec![sym("trunc"), sym("i32"), sym("f")]
+                        ],
+                        vec![sym("set!"), sym("n"), vec![sym("+"), sym("n"), 1]]
+                    ]
+                ]
+            ],
+            vec![sym("ret"), sym("buf")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_f16_narrow_v",
+            vec![vec![sym("buf"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("i"), sym("i64"), 0]],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), 8],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("f"),
+                                sym("i64"),
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("buf")], vec![sym("shl"), sym("i"), 2]]
+                                ]
+                            ],
+                            vec![sym("h"), sym("i64"), vec![sym("call"), "rt_f16_narrow_bits", sym("f")]]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("i16"),
+                            vec![sym("i64->ptr"), sym("buf")],
+                            vec![sym("shl"), sym("i"), 1],
+                            vec![sym("trunc"), sym("i16"), sym("h")]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ]
+            ],
+            vec![sym("ret"), sym("buf")]
+        ]
+    ]
+}
+
+/// Provide boxed entry points for callers that cannot inline the raw numeric operations.
+// local
+fn xa_air_rt_w1n_fpx_builtins() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_b_f64_fma",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")], vec![sym("c"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("x"), sym("f64"), vec![sym("call"), "rt_f64_unbox", sym("a")]],
+                    vec![sym("y"), sym("f64"), vec![sym("call"), "rt_f64_unbox", sym("b")]],
+                    vec![sym("z"), sym("f64"), vec![sym("call"), "rt_f64_unbox", sym("c")]]
+                ],
+                vec![sym("tailcall"), "rt_f64_box", vec![sym("fma"), sym("x"), sym("y"), sym("z")]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_f32_fma",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")], vec![sym("c"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("x"), sym("f32"), vec![sym("f64->f32"), vec![sym("call"), "rt_f64_unbox", sym("a")]]],
+                    vec![sym("y"), sym("f32"), vec![sym("f64->f32"), vec![sym("call"), "rt_f64_unbox", sym("b")]]],
+                    vec![sym("z"), sym("f32"), vec![sym("f64->f32"), vec![sym("call"), "rt_f64_unbox", sym("c")]]]
+                ],
+                vec![
+                    sym("tailcall"),
+                    "rt_f64_box",
+                    vec![sym("f32->f64"), vec![sym("f32-fma"), sym("x"), sym("y"), sym("z")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_f16_bits_to_f32",
+            vec![vec![sym("h"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("bits"), sym("i64"), vec![sym("call"), "rt_val_to_i64", sym("h")]]],
+                vec![
+                    sym("tailcall"),
+                    "rt_f64_box",
+                    vec![sym("f32->f64"), vec![sym("call"), "rt_f16_to_f32", sym("bits")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_f32_to_f16_bits",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("f"), sym("f32"), vec![sym("f64->f32"), vec![sym("call"), "rt_f64_unbox", sym("x")]]],
+                    vec![sym("h"), sym("i64"), vec![sym("call"), "rt_f32_to_f16", sym("f")]]
+                ],
+                vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("h"), 3]]]
+            ]
+        ]
+    ]
+}
+
 /// Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
 /// the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
 /// canonical runtime order.
 // local
 fn xa_air_rt_w1n_flt_routines() -> Val {
-    let __th_1 = xa_append_fast(xa_air_rt_w1n_flt_part_10(), xa_air_rt_w1n_bits_routines());
-    let __th_2 = xa_append_fast(xa_air_rt_w1n_flt_part_9(), __th_1);
-    let __th_3 = xa_append_fast(xa_air_rt_w1n_flt_part_8(), __th_2);
-    let __th_4 = xa_append_fast(xa_air_rt_w1n_flt_part_7(), __th_3);
-    let __th_5 = xa_append_fast(xa_air_rt_w1n_flt_part_6(), __th_4);
-    let __th_6 = xa_append_fast(xa_air_rt_w1n_flt_part_5(), __th_5);
-    let __th_7 = xa_append_fast(xa_air_rt_w1n_flt_part_4(), __th_6);
-    let __th_8 = xa_append_fast(xa_air_rt_w1n_flt_part_3(), __th_7);
-    let __th_9 = xa_append_fast(xa_air_rt_w1n_flt_part_2(), __th_8);
-    xa_append_fast(xa_air_rt_w1n_flt_part_1(), __th_9)
+    let __th_1 = xa_append_fast(xa_air_rt_w1n_fmx_routines(), xa_air_rt_w1n_fpx_builtins());
+    let __th_2 = xa_append_fast(xa_air_rt_w1n_f16_routines(), __th_1);
+    let __th_3 = xa_append_fast(xa_air_rt_w1n_bits_routines(), __th_2);
+    let __th_4 = xa_append_fast(xa_air_rt_w1n_flt_part_10(), __th_3);
+    let __th_5 = xa_append_fast(xa_air_rt_w1n_flt_part_9(), __th_4);
+    let __th_6 = xa_append_fast(xa_air_rt_w1n_flt_part_8(), __th_5);
+    let __th_7 = xa_append_fast(xa_air_rt_w1n_flt_part_7(), __th_6);
+    let __th_8 = xa_append_fast(xa_air_rt_w1n_flt_part_6(), __th_7);
+    let __th_9 = xa_append_fast(xa_air_rt_w1n_flt_part_5(), __th_8);
+    let __th_10 = xa_append_fast(xa_air_rt_w1n_flt_part_4(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_w1n_flt_part_3(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_w1n_flt_part_2(), __th_11);
+    xa_append_fast(xa_air_rt_w1n_flt_part_1(), __th_12)
 }
 
 /// Raw-f64 reductions of `f64-vec-sum` and `f64-vec-dot` (the boxed rt_b_f64_vec_sum / rt_b_f64_vec_dot box these

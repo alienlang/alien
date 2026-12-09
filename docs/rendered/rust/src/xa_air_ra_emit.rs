@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -327,7 +327,7 @@ pub fn xa_air_ra_allocate_fast_opts(mfn: Val, target: Val, need_moves_p: Val) ->
     let blk_spans = nth(13, scan);
     let clob_map = xa_air_ra_build_clob_map(target, sp_list, call_list, clob_list);
     let csps = xa_air_ra_csp_positions(order, blks, blk_spans, None);
-    let allow_gc_p = ((!mfn[4].is_none()) || ((!mfn[5].is_none()) || ((!sp_list.is_none()) || (!csps.is_none()))));
+    let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, true, sp_list);
     let ares = xa_air_ra_fast_assign_safe(vregs, 0, vregs.len(), target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, HashMap::new(), 0, 0, HashMap::new(), None, HashMap::new());
     let ivs = nth(4, ares);
     let ivinfo = vec![
@@ -1509,6 +1509,44 @@ pub fn xa_air_ra_chk_precise_blks(ord: Val, blks: Val, blk_spans: Val, live_in: 
     }
 }
 
+/// Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+pub fn xa_air_ra_chk_csp_insts(minsts: Val, i: Val, n: Val, blk_start: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let fl = (al_vec_ref(minsts, i))[4];
+        xa_air_ra_chk_csp_insts(minsts, al_wrap((i + 1)), n, blk_start, if ((fl & 256) == 0) {
+            m
+        } else {
+            map_put(m, al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), (!((fl & 1) == 0)))
+        })
+    }
+}
+
+/// Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+pub fn xa_air_ra_chk_csp_map(ord: Val, blks: Val, blk_spans: Val, m: Val) -> Val {
+    if ord.is_none() {
+        m
+    } else {
+        let bid = head(ord);
+        let bs = blk_spans.get(bid);
+        let minsts = (al_vec_ref(blks, bid))[4];
+        xa_air_ra_chk_csp_map(tail(ord), blks, blk_spans, (if bs.is_none() { m } else { xa_air_ra_chk_csp_insts(minsts, 0, minsts.len(), head(bs), m) }))
+    }
+}
+
+/// True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+/// frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+pub fn xa_air_ra_chk_gc_csp_p(ps: Val, csp_m: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if al_truthy(&(csp_m.get(head(ps)))) {
+        true
+    } else {
+        xa_air_ra_chk_gc_csp_p(tail(ps), csp_m)
+    }
+}
+
 /// Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 /// (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 /// two saves of one position, every saved register caller-saved.
@@ -1518,14 +1556,15 @@ pub fn xa_air_ra_chk_save_plan(plan: Val, prev: Val, csp_m: Val, gc_floor: Val, 
     } else {
         let ent = head(plan);
         let pos = head(ent);
+        let gc_cap_p = csp_m.get(pos);
         let __th_1 = (if (pos <= prev) { cons(concat("save plan position out of order: ", pos.to_string()), errs) } else { (if (!csp_m.contains_key(pos)) { cons(concat("save plan position is no cold safepoint: ", pos.to_string()), errs) } else { errs }) });
-        let __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, owned_m, target, HashMap::new(), pos, __th_1);
+        let __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, HashMap::new(), pos, __th_1);
         xa_air_ra_chk_save_plan(tail(plan), pos, csp_m, gc_floor, n_gc_slots, owned_m, target, __th_2)
     }
 }
 
 /// Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-pub fn xa_air_ra_chk_save_slots(pairs: Val, gc_floor: Val, n_gc_slots: Val, owned_m: Val, target: Val, seen: Val, pos: Val, errs: Val) -> Val {
+pub fn xa_air_ra_chk_save_slots(pairs: Val, gc_floor: Val, n_gc_slots: Val, gc_cap_p: Val, owned_m: Val, target: Val, seen: Val, pos: Val, errs: Val) -> Val {
     if pairs.is_none() {
         errs
     } else {
@@ -1534,12 +1573,12 @@ pub fn xa_air_ra_chk_save_slots(pairs: Val, gc_floor: Val, n_gc_slots: Val, owne
         let rk = nth(2, head(pairs));
         let bad = (if (!(stringp(reg) &&
             (al_truthy(&(xa_air_ra_tgt_is_scratch_p(target, reg))) ||
-                al_truthy(&(xa_air_ra_tgt_is_fp_p(target, reg)))))) { "saved register not caller-saved" } else { (if seen.contains_key(sl) { "shared save slot" } else { (if owned_m.contains_key(sl) { "save slot owned by a vreg" } else { (if al_eq(rk, sym("val")) { if (al_truthy(&(xa_air_ra_gc_slot_p(sl))) && (nth(1, sl) >= gc_floor) && (nth(1, sl) < n_gc_slots)) {
+                al_truthy(&(xa_air_ra_tgt_is_fp_p(target, reg)))))) { "saved register not caller-saved" } else { (if seen.contains_key(sl) { "shared save slot" } else { (if owned_m.contains_key(sl) { "save slot owned by a vreg" } else { (if (al_eq(rk, sym("val")) && (al_truthy(&(gc_cap_p)) || (n_gc_slots > 0))) { if (al_truthy(&(xa_air_ra_gc_slot_p(sl))) && (nth(1, sl) >= gc_floor) && (nth(1, sl) < n_gc_slots)) {
             None
         } else {
             "val save outside the GC save area"
         } } else { (if (al_truthy(&(xa_air_ra_raw_slot_p(sl))) && (nth(1, sl) >= 0)) { None } else { "raw save not in a raw slot" }) }) }) }) });
-        xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, owned_m, target, map_put(seen, sl, true), pos, if bad.is_none() {
+        xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, map_put(seen, sl, true), pos, if bad.is_none() {
             errs
         } else {
             cons(concat(bad, concat(" at pos ", pos.to_string())), errs)
@@ -1649,13 +1688,18 @@ pub fn xa_air_ra_check_result_core(mfn: Val, target: Val, res: Val, pr: Val) -> 
     let tot_bytes = xa_air_ra_res_total_frame_bytes(res);
     let align = xa_air_ra_tgt_stack_align(target);
     let has_catch = (!mfn[5].is_none());
+    let csp_m = xa_air_ra_chk_csp_map(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), HashMap::new());
     let has_sp = if (!mfn[4].is_none()) {
         true
     } else {
         if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) {
             true
         } else {
-            (if (!xa_air_ra_ivinfo_csps(ivinfo).is_none()) { true } else { has_catch })
+            if al_truthy(&(has_catch)) {
+                has_catch
+            } else {
+                xa_air_ra_chk_gc_csp_p(map_keys(csp_m), csp_m)
+            }
         }
     };
     let errs1 = (if al_truthy(&(counted_p)) { xa_air_ra_chk_saved_root_slots_order(saved_roots, 0, errs0) } else { (if (!(n_gc_slots == 0)) { cons("uncounted frame must have n-gc-slots = 0", errs0) } else { errs0 }) });
@@ -1740,12 +1784,79 @@ pub fn xa_air_ra_check_result_core(mfn: Val, target: Val, res: Val, pr: Val) -> 
     } else {
         xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), xa_air_ra_mfn_blks(mfn).len(), acfg_id_map, acfg_arena_in, acfg_cstk_in, errs16a)
     };
-    let errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(
-        xa_air_ra_csp_positions(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), None),
-        HashMap::new()
-    ), gc_floor, n_gc_slots, owned_m, target, errs16);
-    let final_errs = reverse(errs18);
+    let errs18 = xa_air_ra_chk_save_plan(plan, -1, csp_m, gc_floor, n_gc_slots, owned_m, target, errs16);
+    let errs19 = if (xa_air_ra_tgt_name(target) == "aarch64") {
+        xa_air_ra_chk_a64_csp_blks(mfn[3], 0, mfn[3].len(), counted_p, plan, errs18)
+    } else {
+        errs18
+    };
+    let final_errs = reverse(errs19);
     vec![final_errs.is_none(), final_errs]
+}
+
+/// AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+/// clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+/// `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+pub fn xa_air_ra_chk_a64_csp_blks(blks: Val, i: Val, n: Val, counted_p: Val, plan: Val, errs: Val) -> Val {
+    if (i >= n) {
+        if ((!al_truthy(&(counted_p))) && al_truthy(&(xa_air_ra_chk_plan_has_gc_p(plan)))) {
+            cons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", errs)
+        } else {
+            errs
+        }
+    } else {
+        let ms = (al_vec_ref(blks, i))[4];
+        xa_air_ra_chk_a64_csp_blks(blks, al_wrap((i + 1)), n, counted_p, plan, xa_air_ra_chk_a64_csp_insts(ms, 0, ms.len(), errs))
+    }
+}
+
+/// Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+pub fn xa_air_ra_chk_a64_csp_insts(ms: Val, i: Val, n: Val, errs: Val) -> Val {
+    if (i >= n) {
+        errs
+    } else {
+        let mi = al_vec_ref(ms, i);
+        let op = mi[0];
+        let fl = mi[4];
+        let bad = (
+            (!((fl & 256) == 0)) &&
+            (!(al_truthy(&(if (op == "l.alloc") {
+                ((fl & 259) == 257)
+            } else {
+                (
+                    ((op == "call") || ((op == "call.u") || (op == "call.rt"))) &&
+                    (((fl & 3) == 3) && mi[3].is_none())
+                )
+            }))))
+        );
+        xa_air_ra_chk_a64_csp_insts(ms, al_wrap((i + 1)), n, if al_truthy(&(bad)) {
+            cons(concat("A64 cold safepoint on an ineligible instruction: ", op.to_string()), errs)
+        } else {
+            errs
+        })
+    }
+}
+
+/// True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+pub fn xa_air_ra_chk_plan_has_gc_p(plan: Val) -> Val {
+    if plan.is_none() {
+        None
+    } else if al_truthy(&(xa_air_ra_chk_ents_have_gc_p(tail(head(plan))))) {
+        true
+    } else {
+        xa_air_ra_chk_plan_has_gc_p(tail(plan))
+    }
+}
+
+/// True when one position's save entries use a GC save slot.
+pub fn xa_air_ra_chk_ents_have_gc_p(ents: Val) -> Val {
+    if ents.is_none() {
+        None
+    } else if al_truthy(&(xa_air_ra_gc_slot_p(nth(1, head(ents))))) {
+        true
+    } else {
+        xa_air_ra_chk_ents_have_gc_p(tail(ents))
+    }
 }
 
 /// Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
@@ -3617,8 +3728,107 @@ fn xa_air_ra_bs_raw_root(tx64: Val) -> Val {
     raw_root_ok
 }
 
-/// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
-/// cold-safepoint plans.
+/// AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+/// with flags `fl` and clobbers `clobs`, all three consumed after it.
+// local
+fn xa_air_ra_bs_csp_a64_mfn(op: Val, fl: Val, clobs: Val) -> Val {
+    xa_air_ra_mk_mfn(
+        "csp_a64",
+        xa_air_list_to_vec(
+            vec![
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "d", "f64"),
+                xa_air_ra_mk_vreg(3, "r", "val"),
+                xa_air_ra_mk_vreg(4, "s", "i64")
+            ]
+        ),
+        xa_air_list_to_vec(
+            vec![
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    true,
+                    vec![0, 1, 2],
+                    xa_air_list_to_vec(
+                        vec![
+                            xa_air_ra_mk_minst(op, None, vec![xa_air_ra_mk_def(3, vec![sym("fixed"), "x0"])], clobs, fl),
+                            xa_air_ra_mk_minst(
+                                "l.add",
+                                vec![
+                                    xa_air_ra_mk_use(0, sym("any")),
+                                    xa_air_ra_mk_use(1, sym("any")),
+                                    xa_air_ra_mk_use(2, sym("any")),
+                                    xa_air_ra_mk_use(3, sym("any"))
+                                ],
+                                vec![xa_air_ra_mk_def(4, sym("any"))],
+                                None,
+                                0
+                            ),
+                            xa_air_ra_mk_minst("ret", vec![xa_air_ra_mk_use(4, vec![sym("fixed"), "x0"])], None, None, 0)
+                        ]
+                    ),
+                    None,
+                    None
+                )
+            ]
+        ),
+        true,
+        None,
+        None
+    )
+}
+
+/// True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+// local
+fn xa_air_ra_bs_csp_a64_rej_p(op: Val, fl: Val, clobs: Val, ta64: Val) -> Val {
+    let m = xa_air_ra_bs_csp_a64_mfn(op, fl, clobs);
+    (nth(0, xa_air_ra_check_result(m, ta64, xa_air_ra_allocate(m, ta64)))).is_none()
+}
+
+/// Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+/// in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+/// post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+/// and a GC save slot in a forged uncounted result.
+// local
+fn xa_air_ra_bs_csp_a64(ta64: Val) -> Val {
+    let mfn = xa_air_ra_bs_csp_a64_mfn("call", 259, None);
+    let res = xa_air_ra_allocate(mfn, ta64);
+    let plan = xa_air_ra_res_save_plan(res);
+    let ents = (if pairp(plan) { tail(head(plan)) } else { None });
+    if al_truthy(&(nth(0, xa_air_ra_check_result(mfn, ta64, res)))) {
+        if al_truthy(&(xa_air_ra_res_counted_p(res))) {
+            if (xa_list_len(ents) == 3) {
+                if al_truthy(&(xa_air_ra_chk_ents_have_gc_p(ents))) {
+                    if al_truthy(&(xa_air_ra_bs_csp_a64_rej_p("call.clo", 259, None, ta64))) {
+                        if al_truthy(&(xa_air_ra_bs_csp_a64_rej_p("call", 258, None, ta64))) {
+                            if al_truthy(&(xa_air_ra_bs_csp_a64_rej_p("call", 259, vec!["x0"], ta64))) {
+                                (nth(0, xa_air_ra_check_result(mfn, ta64, xa_air_ra_t_res_with(res, 5, None)))).is_none()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+/// safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 // local
 fn xa_air_ra_bs_csp(tx64: Val) -> Val {
     let cs_mfn = xa_air_ra_mk_mfn(
@@ -3649,43 +3859,7 @@ fn xa_air_ra_bs_csp(tx64: Val) -> Val {
     let cs_res = xa_air_ra_allocate(cs_mfn, tx64);
     let cs_reg = xa_air_ra_res_loc_map(cs_res).get(0);
     let cs_bad = xa_air_ra_t_res_with(xa_air_ra_t_res_with(cs_res, 10, 0), 17, vec![cons(2, vec![vec![cs_reg, vec![sym("raw-slot"), -5], sym("raw-int")]])]);
-    let bs_mfn = xa_air_ra_mk_mfn(
-        "csp_bare",
-        xa_air_list_to_vec(
-            vec![
-                xa_air_ra_mk_vreg(0, "v", "val"),
-                xa_air_ra_mk_vreg(1, "n", "i64"),
-                xa_air_ra_mk_vreg(2, "p", "ptr")
-            ]
-        ),
-        xa_air_list_to_vec(
-            vec![
-                xa_air_ra_mk_mblk(
-                    0,
-                    "entry",
-                    None,
-                    vec![0, 1],
-                    xa_air_list_to_vec(
-                        vec![
-                            xa_air_ra_mk_minst("l.alloc", None, vec![xa_air_ra_mk_def(2, sym("any"))], vec!["rax", "rcx"], 256),
-                            xa_air_ra_mk_minst(
-                                "ret",
-                                vec![xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(1, sym("any"))],
-                                None,
-                                None,
-                                0
-                            )
-                        ]
-                    ),
-                    None,
-                    None
-                )
-            ]
-        ),
-        None,
-        None,
-        None
-    );
+    let bs_mfn = xa_air_ra_bs_csp_bare_mfn(256);
     let bs_res = xa_air_ra_allocate(bs_mfn, tx64);
     let bs_bad = vec![
         sym("ra-result"),
@@ -3711,8 +3885,20 @@ fn xa_air_ra_bs_csp(tx64: Val) -> Val {
         if stringp(cs_reg) {
             if (nth(0, xa_air_ra_check_result(cs_mfn, tx64, cs_bad))).is_none() {
                 if al_truthy(&(nth(0, xa_air_ra_check_result(bs_mfn, tx64, bs_res)))) {
-                    if al_truthy(&(xa_air_ra_res_counted_p(bs_res))) {
-                        (nth(0, xa_air_ra_check_result(bs_mfn, tx64, bs_bad))).is_none()
+                    if (!al_truthy(&(xa_air_ra_res_counted_p(bs_res)))) {
+                        if al_truthy(&(nth(0, xa_air_ra_check_result(bs_mfn, tx64, bs_bad)))) {
+                            if (nth(0, xa_air_ra_check_result(xa_air_ra_bs_csp_bare_mfn(257), tx64, bs_bad))).is_none() {
+                                if al_truthy(&(xa_air_ra_bs_csp_uncounted_p(xa_air_ra_bs_csp_press_mfn(16, None), xa_air_ra_target_x64_nhr()))) {
+                                    xa_air_ra_bs_csp_uncounted_p(xa_air_ra_bs_csp_press_mfn(16, true), xa_air_ra_target_x64_nhr())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -3729,6 +3915,150 @@ fn xa_air_ra_bs_csp(tx64: Val) -> Val {
         None
     };
     csp_ok
+}
+
+/// One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
+// local
+fn xa_air_ra_bs_csp_bare_mfn(fl: Val) -> Val {
+    xa_air_ra_mk_mfn(
+        "csp_bare",
+        xa_air_list_to_vec(
+            vec![
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "p", "ptr")
+            ]
+        ),
+        xa_air_list_to_vec(
+            vec![
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    None,
+                    vec![0, 1],
+                    xa_air_list_to_vec(
+                        vec![
+                            xa_air_ra_mk_minst("l.alloc", None, vec![xa_air_ra_mk_def(2, sym("any"))], vec!["rax", "rcx"], fl),
+                            xa_air_ra_mk_minst(
+                                "ret",
+                                vec![xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(1, sym("any"))],
+                                None,
+                                None,
+                                0
+                            )
+                        ]
+                    ),
+                    None,
+                    None
+                )
+            ]
+        ),
+        None,
+        None,
+        None
+    )
+}
+
+/// Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+/// them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+// local
+fn xa_air_ra_bs_csp_press_mfn(n: Val, two_p: Val) -> Val {
+    let defs = xa_air_ra_bs_csp_insts(0, n, sym("def"), None);
+    let csp = xa_air_ra_mk_minst("call.rt", None, None, None, 258);
+    let ret = xa_air_ra_mk_minst("ret", xa_air_ra_bs_csp_insts(0, n, sym("use"), None), None, None, 0);
+    xa_air_ra_mk_mfn(
+        "csp_press",
+        xa_air_list_to_vec(xa_air_ra_bs_csp_insts(0, n, sym("vreg"), None)),
+        xa_air_list_to_vec(
+            if al_truthy(&(two_p)) {
+                vec![
+                    xa_air_ra_mk_mblk(
+                        0,
+                        "entry",
+                        None,
+                        None,
+                        xa_air_list_to_vec(xa_append_fast(defs, vec![csp, xa_air_ra_mk_minst("jump", None, None, None, 0)])),
+                        vec![1],
+                        None
+                    ),
+                    xa_air_ra_mk_mblk(1, "exit", None, None, xa_air_list_to_vec(vec![ret]), None, None)
+                ]
+            } else {
+                vec![
+                    xa_air_ra_mk_mblk(
+                        0,
+                        "entry",
+                        None,
+                        None,
+                        xa_air_list_to_vec(xa_append_fast(defs, vec![csp, ret])),
+                        None,
+                        None
+                    )
+                ]
+            }
+        ),
+        None,
+        None,
+        None
+    )
+}
+
+/// Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order.
+// local
+fn xa_air_ra_bs_csp_insts(i: Val, n: Val, kind: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xa_air_ra_bs_csp_insts(al_wrap((i + 1)), n, kind, cons(
+            (if al_eq(kind, sym("vreg")) { xa_air_ra_mk_vreg(i, concat("v", i.to_string()), "val") } else { (if al_eq(kind, sym("def")) { xa_air_ra_mk_minst("h.const", None, vec![xa_air_ra_mk_def(i, sym("any"))], None, 0) } else { xa_air_ra_mk_use(i, sym("any")) }) }),
+            acc
+        ))
+    }
+}
+
+/// Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+/// no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+// local
+fn xa_air_ra_bs_csp_uncounted_p(mfn: Val, tgt: Val) -> Val {
+    let full = xa_air_ra_allocate(mfn, tgt);
+    let fast = xa_air_ra_allocate_fast(mfn, tgt);
+    if (!al_truthy(&(xa_air_ra_res_counted_p(full)))) {
+        if (xa_air_ra_res_n_gc_slots(full) == 0) {
+            if al_truthy(&(xa_air_ra_bs_csp_raw_val_p(0, mfn[2].len(), xa_air_ra_res_loc_map(full)))) {
+                if al_truthy(&(nth(0, xa_air_ra_check_result(mfn, tgt, full)))) {
+                    if (!al_truthy(&(xa_air_ra_res_counted_p(fast)))) {
+                        if (xa_air_ra_res_n_gc_slots(fast) == 0) {
+                            nth(0, xa_air_ra_check_result(mfn, tgt, fast))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val).
+// local
+fn xa_air_ra_bs_csp_raw_val_p(i: Val, n: Val, loc_map: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xa_air_ra_raw_slot_p(loc_map.get(i)))) {
+        true
+    } else {
+        xa_air_ra_bs_csp_raw_val_p(al_wrap((i + 1)), n, loc_map)
+    }
 }
 
 /// Bench-suite fast-RA arena-exit scrubbing fixture (cold sibling laid out last); returns
@@ -4131,6 +4461,7 @@ pub fn xa_air_ra_bench_suite() -> Val {
     let liv_eq_ok = nth(1, tcl);
     let raw_root_ok = xa_air_ra_bs_raw_root(tx64);
     let csp_ok = xa_air_ra_bs_csp(tx64);
+    let csp_a64_ok = xa_air_ra_bs_csp_a64(ta64);
     let cc_chain_ok = if al_truthy(&(xa_air_ra_ccd_test_p())) {
         if al_truthy(&(xa_air_ra_cc_chain_ok_p(64, tx64))) {
             if al_truthy(&(xa_air_ra_cc_chain_ok_p(65, tx64))) {
@@ -4178,19 +4509,23 @@ pub fn xa_air_ra_bench_suite() -> Val {
                                                                                 if al_truthy(&(raw_root_ok)) {
                                                                                     if al_truthy(&(liv_eq_ok)) {
                                                                                         if al_truthy(&(csp_ok)) {
-                                                                                            if al_truthy(&(cc_chain_ok)) {
-                                                                                                if al_truthy(&(fast_ae_ok)) {
-                                                                                                    if al_truthy(&(ce_ar_ok)) {
-                                                                                                        if al_truthy(&(remat_ok)) {
-                                                                                                            if al_truthy(&(remat_f64_ok)) {
-                                                                                                                if al_truthy(&(loop_co_ok)) {
-                                                                                                                    if al_truthy(&(xa_air_ra_spill_homes_test())) {
-                                                                                                                        if al_truthy(&(xa_air_ra_compact_crossing_test(tx64))) {
-                                                                                                                            if al_truthy(&(xa_air_ra_compact_crossing_test(ta64))) {
-                                                                                                                                if (nth(0, neg_chk)).is_none() {
-                                                                                                                                    if al_truthy(&(nth(0, b_stress_x64))) {
-                                                                                                                                        if al_truthy(&(nth(1, b_stress_x64))) {
-                                                                                                                                            (if al_truthy(&(nth(0, b_stress_a64))) { nth(1, b_stress_a64) } else { None })
+                                                                                            if al_truthy(&(csp_a64_ok)) {
+                                                                                                if al_truthy(&(cc_chain_ok)) {
+                                                                                                    if al_truthy(&(fast_ae_ok)) {
+                                                                                                        if al_truthy(&(ce_ar_ok)) {
+                                                                                                            if al_truthy(&(remat_ok)) {
+                                                                                                                if al_truthy(&(remat_f64_ok)) {
+                                                                                                                    if al_truthy(&(loop_co_ok)) {
+                                                                                                                        if al_truthy(&(xa_air_ra_spill_homes_test())) {
+                                                                                                                            if al_truthy(&(xa_air_ra_compact_crossing_test(tx64))) {
+                                                                                                                                if al_truthy(&(xa_air_ra_compact_crossing_test(ta64))) {
+                                                                                                                                    if (nth(0, neg_chk)).is_none() {
+                                                                                                                                        if al_truthy(&(nth(0, b_stress_x64))) {
+                                                                                                                                            if al_truthy(&(nth(1, b_stress_x64))) {
+                                                                                                                                                (if al_truthy(&(nth(0, b_stress_a64))) { nth(1, b_stress_a64) } else { None })
+                                                                                                                                            } else {
+                                                                                                                                                None
+                                                                                                                                            }
                                                                                                                                         } else {
                                                                                                                                             None
                                                                                                                                         }
@@ -4309,6 +4644,7 @@ pub fn xa_air_ra_bench_suite() -> Val {
         vec![sym("remat"), remat_ok],
         vec![sym("remat-f64"), remat_f64_ok],
         vec![sym("loop-coalesce"), loop_co_ok],
+        vec![sym("csp-a64"), csp_a64_ok],
         vec![sym("neg-caught"), (nth(0, neg_chk)).is_none()],
         vec![sym("stress-x64"), b_stress_x64],
         vec![sym("stress-a64"), b_stress_a64]

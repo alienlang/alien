@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 47 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -378,21 +378,6 @@ function xaAcrA64MadviseIr() {
   ];
 }
 
-/**
- * Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
- * Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
- */
-function xaAcrA64DioAsmIr() {
-  return [
-    [sym("lbl"), "rt_acr_sys_epoll_wait"],
-    [sym("movz"), 4n, 0n, 0n],
-    [sym("movz"), 5n, 8n, 0n],
-    [sym("movz"), 8n, 22n, 0n],
-    [sym("svc"), 0n],
-    [sym("ret")]
-  ];
-}
-
 /** Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin. */
 // local
 function xaAcrA64DescReleaseIr() {
@@ -443,7 +428,7 @@ function xaAcrA64ClearIr() {
   return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16);
 }
 
-/** Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend. */
+/** Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend. */
 function xaAcrA64SwitchRuntimeIr() {
   return xaAppendFast(
     xaAcrA64SwitchIr(),
@@ -453,10 +438,7 @@ function xaAcrA64SwitchRuntimeIr() {
         xaAcrA64RtInitFrameIr(),
         xaAppendFast(
           xaAcrA64PollIr(),
-          xaAppendFast(
-            xaAcrA64DescReleaseIr(),
-            xaAppendFast(xaAcrA64ClearIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr()))
-          )
+          xaAppendFast(xaAcrA64DescReleaseIr(), xaAppendFast(xaAcrA64ClearIr(), xaAcrA64MadviseIr()))
         )
       )
     )

@@ -7,6 +7,9 @@
   (import touch.ui :as ui)
   (import touch.layout :as lay)
   (import touch.codec :as cod)
+  (import touch.reconcile_wire :as rw)
+  (import touch.reconcile_dryrun :as dr)
+  (import touch.reconcile_props :as rp)
   (import result :as res)
   (export MountedNode make-mountednode mountednode-p
           mountednode-node-id mountednode-kind mountednode-key
@@ -101,212 +104,19 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Return true iff integer x appears in list xs.
-  (def- int-in-list? ((x i64) (xs (list i64))) -> bool
-    (cond
-      ((null xs) nil)
-      ((= (car xs) x) t)
-      (t (int-in-list? x (cdr xs)))))
+  ;; LIS, Fenwick-tree and move-planner helpers live in touch.reconcile_wire so
+  ;; this file stays within the 1,550 LOC comfort cap. The public API wrappers
+  ;; below preserve the exact names and signatures reconcile.aln previously
+  ;; exported (compute-lis-indices, plan-child-moves).
 
-  ;; Return 0-based index of x in xs, or -1 if absent.
-  (def- index-of-int ((x i64) (xs (list i64)) (i i64)) -> i64
-    (cond
-      ((null xs) -1)
-      ((= (car xs) x) i)
-      (t (index-of-int x (cdr xs) (+ i 1)))))
-
-  ;; Remove the first occurrence of x from xs.
-  (def- remove-int ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null xs) (reverse acc))
-      ((= (car xs) x) (append (reverse acc) (cdr xs)))
-      (t (remove-int x (cdr xs) (cons (car xs) acc)))))
-
-  ;; Insert x into xs at 0-based position idx.
-  (def- insert-int-at ((x i64) (idx i64) (xs (list i64)) (acc (list i64))) -> (list i64)
-    (if (or (<= idx 0) (null xs))
-      (append (reverse acc) (cons x xs))
-      (insert-int-at x (- idx 1) (cdr xs) (cons (car xs) acc))))
-
-  ;; Return the maximum of two integers.
-  (def- max2 ((a i64) (b i64)) -> i64
-    (if (> a b) a b))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Exact deterministic LIS (lower_bound on tails[] + prev[]) and move planner
-  ;; ---------------------------------------------------------------------------
-
-  ;; Binary search smallest pos in [lo, hi) where vals[tp[pos]] >= key, storing result at tp[slot].
-  (def- lis-lb-slot ((vals i64-vec) (tp !i64-vec) (lo i64) (hi i64)
-                     (key i64) (slot i64)) -> !i64-vec
-    (if (>= lo hi)
-      (i64-vec-set tp slot lo)
-      (let* ((mid (+ lo (/ (- hi lo) 2)))
-             (v (i64-vec-ref vals (i64-vec-ref tp mid))))
-        (if (< v key)
-          (lis-lb-slot vals tp (+ mid 1) hi key slot)
-          (lis-lb-slot vals tp lo mid key slot)))))
-
-  ;; Populate tails[0..n-1], prev[n..2n-1], and tlen at tp[2n] in-place via FBIP.
-  (def- lis-fill-packed ((vals i64-vec) (tp !i64-vec) (i i64) (n i64) (tlen i64)) -> !i64-vec
-    (if (>= i n)
-      (i64-vec-set tp (* 2 n) tlen)
-      (let* ((key (i64-vec-ref vals i))
-             (slot (* 2 n))
-             ((tp1 !i64-vec) (lis-lb-slot vals tp 0 tlen key slot))
-             (pos (i64-vec-ref tp1 slot))
-             (pidx (if (> pos 0) (i64-vec-ref tp1 (- pos 1)) -1))
-             ((tp2 !i64-vec) (i64-vec-set tp1 (+ n i) pidx))
-             ((tp3 !i64-vec) (i64-vec-set tp2 pos i))
-             (ntlen (if (= pos tlen) (+ tlen 1) tlen)))
-        (lis-fill-packed vals tp3 (+ i 1) n ntlen))))
-
-  ;; Reconstruct LIS values by walking packed prev[] links backward from cur.
-  (def- lis-reconstruct ((vals i64-vec) (tp i64-vec) (n i64)
-                         (cur i64) (acc (list i64))) -> (list i64)
-    (if (< cur 0)
-      acc
-      (lis-reconstruct vals tp n (i64-vec-ref tp (+ n cur))
-                       (cons (i64-vec-ref vals cur) acc))))
-
-  ;; Mark LIS elements in marks[vals[cur]] = 1 by walking packed prev[] links backward.
-  (def- lis-mark-loop ((vals i64-vec) (tp i64-vec) (n i64)
-                       (cur i64) (marks !i64-vec)) -> !i64-vec
-    (if (< cur 0)
-      marks
-      (lis-mark-loop vals tp n (i64-vec-ref tp (+ n cur))
-                     (i64-vec-set marks (i64-vec-ref vals cur) 1))))
-
-  ;; Compute exact deterministic LIS values over old-indices using lower_bound on tails[] + prev[].
+  ;; Compute exact deterministic LIS values over old-indices (thin wrapper over touch.reconcile_wire).
   (def compute-lis-indices ((old-indices (list i64))) -> (list i64)
-    (let ((n (len old-indices)))
-      (if (= n 0)
-        nil
-        (let* ((vals (i64-vec-from-list old-indices))
-               (tp (lis-fill-packed vals (i64-vec-make (+ (* 2 n) 1) -1) 0 n 0))
-               (tlen (i64-vec-ref tp (* 2 n))))
-          (if (<= tlen 0)
-            nil
-            (lis-reconstruct vals tp n (i64-vec-ref tp (- tlen 1)) nil))))))
+    (rw/compute-lis-indices old-indices))
 
-  ;; Compute LIS membership mask (marks[old_idx] = 1 iff in LIS) for a permutation of 0..k-1.
-  (def- compute-lis-mask ((old-indices (list i64)) (k i64)) -> i64-vec
-    (let* ((vals (i64-vec-from-list old-indices))
-           (tp (lis-fill-packed vals (i64-vec-make (+ (* 2 k) 1) -1) 0 k 0))
-           (tlen (i64-vec-ref tp (* 2 k))))
-      (if (<= tlen 0)
-        (i64-vec-make k 0)
-        (lis-mark-loop vals tp k (i64-vec-ref tp (- tlen 1)) (i64-vec-make k 0)))))
-
-  ;; Initialize 1-indexed Fenwick tree bit[1..k] representing an array of k ones.
-  (def- bit-init ((bit !i64-vec) (i i64) (k i64)) -> !i64-vec
-    (if (> i k)
-      bit
-      (bit-init (i64-vec-set bit i (fxand i (fx- 0 i))) (+ i 1) k)))
-
-  ;; Decrement 1-indexed Fenwick tree entry idx1 by 1 in O(log k).
-  (def- bit-dec ((bit !i64-vec) (idx1 i64) (k i64)) -> !i64-vec
-    (if (> idx1 k)
-      bit
-      (let ((cur (i64-vec-ref bit idx1)))
-        (bit-dec (i64-vec-set bit idx1 (- cur 1))
-                 (+ idx1 (fxand idx1 (fx- 0 idx1)))
-                 k))))
-
-  ;; Compute prefix sum of bit[1..idx1] in O(log k), writing result into scratch slot bit[0].
-  (def- bit-sum-slot0 ((bit !i64-vec) (idx1 i64) (acc i64)) -> !i64-vec
-    (if (<= idx1 0)
-      (i64-vec-set bit 0 acc)
-      (let ((cur (i64-vec-ref bit idx1)))
-        (bit-sum-slot0 bit
-                       (- idx1 (fxand idx1 (fx- 0 idx1)))
-                       (+ acc cur)))))
-
-  ;; The Fenwick tree counts unmoved positions in the old order. Each moved
-  ;; block sits just before its rightmost LIS anchor, or at the end if none.
-  ;; The next move's rank is the unmoved prefix before that block or anchor.
-  (def- plan-moves-bit ((rev-ids (list i64)) (rev-pos (list i64)) (in-lis i64-vec)
-                        (bit !i64-vec) (k i64) (active-r i64) (end-cnt i64)
-                        (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null rev-ids)
-      (reverse acc)
-      (let ((u (car rev-ids))
-            (p (car rev-pos)))
-        (if (= (i64-vec-ref in-lis p) 1)
-          (plan-moves-bit (cdr rev-ids) (cdr rev-pos) in-lis bit k p 0 acc)
-          (let* (((bit1 !i64-vec) (bit-dec bit (+ p 1) k)))
-            (if (< active-r 0)
-              (plan-moves-bit (cdr rev-ids) (cdr rev-pos) in-lis bit1 k
-                              active-r (+ end-cnt 1)
-                              (cons (cons u (- (- k 1) end-cnt)) acc))
-              (let* (((bit2 !i64-vec) (bit-sum-slot0 bit1 active-r 0))
-                     (tidx (i64-vec-ref bit2 0)))
-                (plan-moves-bit (cdr rev-ids) (cdr rev-pos) in-lis bit2 k
-                                active-r end-cnt (cons (cons u tidx) acc)))))))))
-
-  ;; Preserve the public helper's list-splice semantics for non-permutations
-  ;; and non-monotonic anchors, which the tree reconciler never produces.
-  (def- plan-moves-rtl ((rev-target (list i64)) (cur (list i64)) (right-anchor i64)
-                        (lis-ids (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null rev-target)
-      (reverse acc)
-      (let ((u (car rev-target)))
-        (if (int-in-list? u lis-ids)
-          (plan-moves-rtl (cdr rev-target) cur u lis-ids acc)
-          (let* ((cur1 (remove-int u cur nil))
-                 (tidx (if (= right-anchor -1)
-                         (len cur1)
-                         (index-of-int right-anchor cur1 0)))
-                 (cur2 (insert-int-at u tidx cur1 nil)))
-            (plan-moves-rtl (cdr rev-target) cur2 u lis-ids
-                            (cons (cons u tidx) acc)))))))
-
-  ;; Index each integer in cur-ids to its 0-based position in a unique HAMT map.
-  (def- build-id-pos-map ((xs (list i64)) (i i64) (m (!map i64 i64))) -> (!map i64 i64)
-    (if (null xs)
-      m
-      (build-id-pos-map (cdr xs) (+ i 1) (put m (car xs) i))))
-
-  ;; Mark positions of lis-ids in a k-element mask vector using pos-map.
-  (def- mark-lis-from-ids ((lis-ids (list i64)) (pos-map (map i64 i64))
-                           (marks !i64-vec)) -> !i64-vec
-    (if (null lis-ids)
-      marks
-      (let ((p (get-or pos-map (car lis-ids) -1)))
-        (if (>= p 0)
-          (mark-lis-from-ids (cdr lis-ids) pos-map (i64-vec-set marks p 1))
-          (mark-lis-from-ids (cdr lis-ids) pos-map marks)))))
-
-  ;; Translate target IDs to positions, checking uniqueness and ordered anchors.
-  (def- prep-target-pos ((tids (list i64)) (pos-map (map i64 i64)) (in-lis i64-vec)
-                         (seen !i64-vec) (prev-lis i64) (rev-pos (list i64))) -> (res/Option (list i64))
-    (if (null tids)
-      (res/Some rev-pos)
-      (let ((pos (get-or pos-map (car tids) -1)))
-        (if (or (< pos 0) (= (i64-vec-ref seen pos) 1))
-          (res/None)
-          (let ((anchor (= (i64-vec-ref in-lis pos) 1)))
-            (if (and anchor (<= pos prev-lis))
-              (res/None)
-              (prep-target-pos (cdr tids) pos-map in-lis (i64-vec-set seen pos 1)
-                               (if anchor pos prev-lis) (cons pos rev-pos))))))))
-
-  ;; Plan exact right-to-left neighbor-anchor OP_MOVE_CHILD sequence for retained children.
+  ;; Plan exact right-to-left neighbor-anchor OP_MOVE_CHILD sequence (thin wrapper over touch.reconcile_wire).
   (def plan-child-moves ((cur-ids (list i64)) (target-ids (list i64))
                          (lis-ids (list i64))) -> (list (pair i64 i64))
-    (let ((k (len cur-ids))
-          (rev-target (reverse target-ids)))
-      (if (or (<= k 1) (not (= k (len target-ids))))
-        (plan-moves-rtl rev-target cur-ids -1 lis-ids nil)
-        (let ((pos-map (build-id-pos-map cur-ids 0 (map))))
-          ;; The original planner reserves -1 for end-of-list, even on raw input.
-          (if (or (not (= (len pos-map) k)) (has pos-map -1))
-            (plan-moves-rtl rev-target cur-ids -1 lis-ids nil)
-            (let ((in-lis (mark-lis-from-ids lis-ids pos-map (i64-vec-make k 0))))
-              (match (prep-target-pos target-ids pos-map in-lis (i64-vec-make k 0) -1 nil)
-                ((res/None) (plan-moves-rtl rev-target cur-ids -1 lis-ids nil))
-                ((res/Some rev-pos)
-                 (plan-moves-bit rev-target rev-pos in-lis
-                                 (bit-init (i64-vec-make (+ k 1) 0) 1 k) k -1 0 nil)))))))))
+    (rw/plan-child-moves cur-ids target-ids lis-ids))
 
   ;; ---------------------------------------------------------------------------
   ;; Validation: duplicate keys, duplicate field_id/list_id, depth cap
@@ -561,91 +371,9 @@
           (res/Some (cons (at e 1) (at e 2)))
           (find-text-edit (cdr edits) nid)))))
 
-  ;; Sort PropI32 list by ascending prop-id using insertion sort.
-  (def- insert-prop-i32-sorted ((x ui/PropI32) (xs (list ui/PropI32))) -> (list ui/PropI32)
-    (cond
-      ((null xs) (list x))
-      ((< (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs))) (cons x xs))
-      ((= (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs)))
-       (cons x (cdr xs)))
-      (t (cons (car xs) (insert-prop-i32-sorted x (cdr xs))))))
-
-  ;; Return sorted copy of PropI32 list.
-  (def- sort-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (insert-prop-i32-sorted (car xs) (sort-props-i32 (cdr xs)))))
-
-  ;; Keep non-default scalars and the required ScrollView content extent.
-  (def- keep-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
-    (cond
-      ((null xs) nil)
-      ((null (cdr xs))
-       (let* ((x (car xs)) (pid (ui/propi32-prop-id x)))
-         (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                 (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-           xs nil)))
-      (t
-       (let* ((x (car xs)) (pid (ui/propi32-prop-id x)) (rest (keep-props-i32 (cdr xs))))
-         (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                 (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-           (cons x rest) rest)))))
-
-  ;; Sort PropStr list by ascending prop-id using insertion sort.
-  (def- insert-prop-str-sorted ((x ui/PropStr) (xs (list ui/PropStr))) -> (list ui/PropStr)
-    (cond
-      ((null xs) (list x))
-      ((< (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs))) (cons x xs))
-      ((= (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs)))
-       (cons x (cdr xs)))
-      (t (cons (car xs) (insert-prop-str-sorted x (cdr xs))))))
-
-  ;; Return sorted copy of PropStr list.
-  (def- sort-props-str ((xs (list ui/PropStr))) -> (list ui/PropStr)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (insert-prop-str-sorted (car xs) (sort-props-str (cdr xs)))))
-
-  ;; Preserve explicit text on a controlled field even when the value is empty.
-  (def- keep-props-str ((xs (list ui/PropStr)) (is-field bool)) -> (list ui/PropStr)
-    (cond
-      ((null xs) nil)
-      ((null (cdr xs))
-       (let ((x (car xs)))
-         (if (or (and is-field (= (ui/propstr-prop-id x) (p/AM-PROP-TEXT)))
-                 (> (len (ui/propstr-val x)) 0))
-           xs nil)))
-      (t
-       (let* ((x (car xs)) (rest (keep-props-str (cdr xs) is-field)))
-         (if (or (and is-field (= (ui/propstr-prop-id x) (p/AM-PROP-TEXT)))
-                 (> (len (ui/propstr-val x)) 0))
-           (cons x rest) rest)))))
-
-  ;; Supply the mandatory TEXT half of the field pair when omitted by the app.
-  (def- field-text-default ((xs (list ui/PropStr))) -> (list ui/PropStr)
-    (cond
-      ((null xs) (list (ui/make-propstr (p/AM-PROP-TEXT) "")))
-      ((= (ui/propstr-prop-id (car xs)) (p/AM-PROP-TEXT)) xs)
-      (t (cons (car xs) (field-text-default (cdr xs))))))
-
-  ;; Sort EventBind list by ascending ev-kind.
-  (def- insert-bind-sorted ((x ui/EventBind) (xs (list ui/EventBind))) -> (list ui/EventBind)
-    (cond
-      ((null xs) (list x))
-      ((< (ui/eventbind-ev-kind x) (ui/eventbind-ev-kind (car xs)))
-       (cons x xs))
-      ((= (ui/eventbind-ev-kind x) (ui/eventbind-ev-kind (car xs)))
-       (cons x (cdr xs)))
-      (t (cons (car xs) (insert-bind-sorted x (cdr xs))))))
-
-  ;; Return sorted copy of EventBind list without its handler-0 entries: am_rt_mk_vnode drops those, so they never
-  ;; reach the snapshot or emit OP_BIND_EVENT.
-  (def- sort-binds ((xs (list ui/EventBind))) -> (list ui/EventBind)
-    (cond
-      ((null xs) nil)
-      ((= (ui/eventbind-handler-id (car xs)) 0) (sort-binds (cdr xs)))
-      ((null (cdr xs)) xs)
-      (t (insert-bind-sorted (car xs) (sort-binds (cdr xs))))))
+  ;; Prop/bind sort, keep-filter and field-text default helpers live in
+  ;; touch.reconcile_props so this module stays below the 1,550 LOC cap.
+  ;; The incremental diff reaches them via rp/.
 
   ;; The comparable value of a scalar prop: RGBA and FIELD_ID carry raw u32 bits (am_rt_mk_vnode stores -1 and
   ;; 4294967295 as one i32), so respelling one never emits a SET_PROP_I32; every other prop compares as is.
@@ -823,13 +551,13 @@
     (let* ((vn (lay/layoutnode-vnode ln))
            (kind (ui/vnode-kind vn))
            (is-tf (= kind (p/AM-VIEW-TEXT-FIELD)))
-           (raw-pi (keep-props-i32 (ui/vnode-props-i32 vn)))
-           (pi0 (sort-props-i32 (if is-tf
+           (raw-pi (rp/keep-props-i32 (ui/vnode-props-i32 vn)))
+           (pi0 (rp/sort-props-i32 (if is-tf
                                  (cons (ui/make-propi32 (p/AM-PROP-TEXT-REV) 1) raw-pi)
                                  raw-pi)))
-           (raw-ps (keep-props-str (ui/vnode-props-str vn) is-tf))
-           (ps0 (sort-props-str (if is-tf (field-text-default raw-ps) raw-ps)))
-           (bs0 (sort-binds (ui/vnode-binds vn)))
+           (raw-ps (rp/keep-props-str (ui/vnode-props-str vn) is-tf))
+           (ps0 (rp/sort-props-str (if is-tf (rp/field-text-default raw-ps) raw-ps)))
+           (bs0 (rp/sort-binds (ui/vnode-binds vn)))
            (prop-ops (append (diff-props-i32 nid is-tf nil pi0 nil)
                              (diff-props-str nid is-tf is-tf nil ps0 nil)))
            (bind-ops (diff-binds nid nil bs0 nil))
@@ -1204,9 +932,9 @@
                                                             (build-old-to-kept ret-flags 0 m 0 (i64-vec-make m -1))
                                                             nil)))
                              (rev-idxs (if all-kept rev-orig-idxs (reverse fwd-idxs)))
-                             (in-lis (compute-lis-mask fwd-idxs kept-cnt))
-                             ((bit0 !i64-vec) (bit-init (i64-vec-make (+ kept-cnt 1) 0) 1 kept-cnt))
-                             (moves (plan-moves-bit rev-ret-ids rev-idxs in-lis bit0 kept-cnt -1 0 nil)))
+                             (in-lis (rw/compute-lis-mask fwd-idxs kept-cnt))
+                             ((bit0 !i64-vec) (rw/bit-init (i64-vec-make (+ kept-cnt 1) 0) 1 kept-cnt))
+                             (moves (rw/plan-moves-bit rev-ret-ids rev-idxs in-lis bit0 kept-cnt -1 0 nil)))
                         (append-move-ops nid moves acc2)))))
          (reconcile-matched-loop nid new-cs matched-opts 0 edits acc3 nil)))))
 
@@ -1233,7 +961,7 @@
                              ((res/Some pr) (cdr pr))))
            (force-text (and is-tf (not (equal cur-text submitted-text))))
            (next-core-rev (if force-text
-                            (fxor (+ (max2 host-rev (mountednode-last-core-rev old)) 1) 1)
+                            (fxor (+ (rw/max2 host-rev (mountednode-last-core-rev old)) 1) 1)
                             (mountednode-last-core-rev old)))
            (rev-rollover (and is-tf (>= next-core-rev (p/AM-ROLLOVER-LIMIT))))
            (sgen-rollover (match (lay/layoutnode-list-window ln)
@@ -1242,17 +970,17 @@
            (vn-pi (ui/vnode-props-i32 vn))
            (pi0 (if (and (not is-tf) (null vn-pi))
                   nil
-                  (let ((raw-pi (keep-props-i32 vn-pi)))
-                    (sort-props-i32 (if is-tf
+                  (let ((raw-pi (rp/keep-props-i32 vn-pi)))
+                    (rp/sort-props-i32 (if is-tf
                                       (cons (ui/make-propi32 (p/AM-PROP-TEXT-REV) next-core-rev) raw-pi)
                                       raw-pi)))))
            (vn-ps (ui/vnode-props-str vn))
            (ps0 (if (and (not is-tf) (null vn-ps))
                   nil
-                  (let ((raw-ps (keep-props-str vn-ps is-tf)))
-                    (sort-props-str (if is-tf (field-text-default raw-ps) raw-ps)))))
+                  (let ((raw-ps (rp/keep-props-str vn-ps is-tf)))
+                    (rp/sort-props-str (if is-tf (rp/field-text-default raw-ps) raw-ps)))))
            (vn-bs (ui/vnode-binds vn))
-           (bs0 (if (null vn-bs) nil (sort-binds vn-bs)))
+           (bs0 (if (null vn-bs) nil (rp/sort-binds vn-bs)))
            (old-pi (mountednode-props-i32 old))
            (old-ps (mountednode-props-str old))
            (old-bs (mountednode-binds old))
@@ -1541,145 +1269,9 @@
                      ((res/Some node) (ordered-node-ops node by-node pre nil)))))
         (reverse (ordered-pres-ops pres by-node pre main)))))
 
-  ;; Pack bytes and ops in one fixnum so the sizing walk needs no accumulator
-  ;; allocations. Check after each addition, well before the op field can carry.
-  (def- reset-cost ((bytes i64) (ops i64)) -> i64
-    (+ (fxshl bytes 20) ops))
-
-  ;; Reject a reset budget that requires the exact encoder to decide the error.
-  (def- reset-cost-fits? ((cost i64)) -> bool
-    (and (>= cost 0)
-         (<= (fxand cost 1048575) (p/AM-MAX-PATCH-OPS))
-         (<= (fxshr cost 20) 4194304)))
-
-  ;; Count and validate i32 props that would survive default-value filtering.
-  (def- dry-run-props-i32 ((profile i64) (ps (list ui/PropI32)) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
-      acc
-      (let* ((x (car ps))
-             (pid (ui/propi32-prop-id x)))
-        (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-          (if (not (p/am-profile-prop-i32-p profile pid))
-            -1
-            (let ((na (+ acc (reset-cost 11 1))))
-              (if (reset-cost-fits? na) (dry-run-props-i32 profile (cdr ps) na) -1)))
-          (dry-run-props-i32 profile (cdr ps) acc)))))
-
-  ;; Dry-run count and validate string props into packed (bytes << 20 | ops), or -1 on fallback; their UTF-8
-  ;; was already admitted (validate-profile-all, or layout's view admission).
-  (def- dry-run-props-str ((profile i64) (ps (list ui/PropStr)) (is-tf bool) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
-      acc
-      (let* ((x (car ps))
-             (pid (ui/propstr-prop-id x))
-             (val (ui/propstr-val x))
-             (slen (len val)))
-        (if (or (and is-tf (= pid (p/AM-PROP-TEXT))) (> slen 0))
-          (if (or (not (p/am-profile-prop-str-p profile pid)) (> slen 65535))
-            -1
-            (let ((na (+ acc (reset-cost (+ 9 slen) 1))))
-              (if (reset-cost-fits? na) (dry-run-props-str profile (cdr ps) is-tf na) -1)))
-          (dry-run-props-str profile (cdr ps) is-tf acc)))))
-
-  ;; Dry-run count and validate event bindings into packed (bytes << 20 | ops), or -1 on fallback; a handler-0 binding
-  ;; costs nothing, as am_rt_mk_vnode drops it (sort-binds) before any OP_BIND_EVENT.
-  (def- dry-run-binds ((profile i64) (bs (list ui/EventBind)) (acc i64)) -> i64
-    (cond
-      ((or (null bs) (< acc 0)) acc)
-      ((= (ui/eventbind-handler-id (car bs)) 0) (dry-run-binds profile (cdr bs) acc))
-      ((not (p/am-profile-event-admitted-p profile (ui/eventbind-ev-kind (car bs)))) -1)
-      (t (let ((na (+ acc (reset-cost 10 1))))
-           (if (reset-cost-fits? na) (dry-run-binds profile (cdr bs) na) -1)))))
-
-  ;; Dry-run count and validate one LayoutNode subtree into packed (bytes << 20 | ops), or -1.
-  (def- dry-run-node ((profile i64) (ln lay/LayoutNode) (is-child bool) (acc i64)) -> i64
-    (if (< acc 0)
-      -1
-      (let* ((vn (lay/layoutnode-vnode ln))
-             (kind (ui/vnode-kind vn))
-             (fr (lay/layoutnode-frame ln))
-             (fx (lay/frame-x-q4 fr))
-             (fy (lay/frame-y-q4 fr))
-             (fw (lay/frame-w-q4 fr))
-             (fh (lay/frame-h-q4 fr)))
-        (if (or (not (p/am-profile-view-admitted-p profile kind))
-                (< fw 0) (< fh 0)
-                (< fx (p/AM-Q4-COORD-MIN)) (> fx (p/AM-Q4-COORD-MAX))
-                (< fy (p/AM-Q4-COORD-MIN)) (> fy (p/AM-Q4-COORD-MAX))
-                (> fw (p/AM-Q4-COORD-MAX)) (> fh (p/AM-Q4-COORD-MAX)))
-          -1
-          (let* ((is-tf (= kind (p/AM-VIEW-TEXT-FIELD)))
-                 ;; CREATE (6) and SET_FRAME (21), plus INSERT_CHILD (13).
-                 ;; Budget both synthetic TEXT_REV (11) and empty TEXT (9) on
-                 ;; fields; duplicate prop IDs can only reduce the wire cost.
-                 (base-add (+ (if is-child (reset-cost 40 3) (reset-cost 27 2))
-                              (if is-tf (reset-cost 20 2) 0)))
-                 (vn-pi (ui/vnode-props-i32 vn))
-                 (vn-ps (ui/vnode-props-str vn))
-                 (vn-bs (ui/vnode-binds vn))
-                 (a1 (+ acc base-add))
-                 (a2 (if (null vn-pi) a1 (dry-run-props-i32 profile vn-pi a1)))
-                 (a3 (if (null vn-ps) a2 (dry-run-props-str profile vn-ps is-tf a2)))
-                 (a4 (if (null vn-bs) a3 (dry-run-binds profile vn-bs a3)))
-                 (a5 (match (lay/layoutnode-list-window ln)
-                       ((res/None) a4)
-                       ((res/Some lw)
-                        (if (< a4 0)
-                          -1
-                          (let ((lid (lay/listwindowinfo-list-id lw))
-                                (fi (lay/listwindowinfo-first-idx lw))
-                                (ei (lay/listwindowinfo-end-idx lw))
-                                (rsy (lay/listwindowinfo-restore-scroll-y-q4 lw))
-                                (ch (lay/listwindowinfo-content-h-q4 lw))
-                                (woy (lay/listwindowinfo-window-origin-y-q4 lw)))
-                            (if (or (= lid 0) (< fi 0) (< ei fi)
-                                    (> (- ei fi) (p/AM-MAX-LAZY-ROWS))
-                                    (< rsy 0) (< ch 0) (< woy 0))
-                              -1
-                              (+ a4 (reset-cost 57 1))))))))
-                 (a6 (match (lay/layoutnode-scroll-info ln)
-                       ((res/None) a5)
-                       ((res/Some si)
-                        (if (or (< a5 0) (< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
-                          -1
-                          (+ a5 (reset-cost 17 1)))))))
-            (if (reset-cost-fits? a6)
-              (let ((kids (lay/layoutnode-children ln)))
-                (if (null kids) a6 (dry-run-children profile kids a6)))
-              -1))))))
-
-  ;; Dry-run count and validate child LayoutNodes into packed (bytes << 20 | ops).
-  (def- dry-run-children ((profile i64) (cs (list lay/LayoutNode)) (acc i64)) -> i64
-    (if (or (null cs) (< acc 0))
-      acc
-      (dry-run-children profile (cdr cs) (dry-run-node profile (car cs) t acc))))
-
-  ;; Dry-run count and validate presentation entries and their subtrees into packed (bytes << 20 | ops); titles
-  ;; were already admitted as UTF-8 (validate-profile-all, or layout's view admission).
-  (def- dry-run-pres ((profile i64) (ps (list (tuple i64 lay/LayoutNode i64 str))) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
-      acc
-      (let* ((e (car ps))
-             (pk (at e 2))
-             (title (at e 3))
-             (tlen (len title)))
-        (if (or (< pk 1) (> pk 3) (> tlen 65535))
-          -1
-          (dry-run-pres profile (cdr ps) (dry-run-node profile (at e 1) nil (+ acc (reset-cost (+ 11 tlen) 0))))))))
-
-  ;; Prove a FULL_RESET fits without mounting or encoding it. The sizing walk
-  ;; uses conservative bounds; an inconclusive result defers to the encoder.
-  (def- dry-run-reset-fits? ((profile i64) (root (res/Option lay/LayoutNode))
-                             (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
-    (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
-      nil
-      (let* ((has-root (res/some-p root))
-             (a0 (reset-cost (+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))
-             (a1 (match root
-                   ((res/None) a0)
-                   ((res/Some rn) (dry-run-node profile rn nil a0)))))
-        (reset-cost-fits? (dry-run-pres profile pres a1)))))
+  ;; FULL_RESET wire-sizing dry-run helpers (reset-cost, reset-cost-fits?,
+  ;; dry-run-*) live in touch.reconcile_dryrun to keep this file below the
+  ;; 1,550 LOC comfort cap. The incremental pass reaches them via dr/.
 
   ;; Execute one full or incremental reconcile pass and encode AMBP v1. oom-guard applies §3.1 guard 2 to a
   ;; reconcile FULL_RESET (am_reconcile_emit); recovery resets keep AM_ERR_FRAME_LIMIT like am_reconcile_recovery.
@@ -1804,7 +1396,7 @@
             (cond
               (must-reset
                (emit-full-reset-output profile next-root next-pres next-view-epoch measure-env-gen))
-              ((dry-run-reset-fits? profile next-root next-pres)
+              ((dr/dry-run-reset-fits? profile next-root next-pres)
                (reconcile-incremental profile prev next-root next-pres next-view-epoch measure-env-gen edits (res/None)))
               (t
                (match (emit-full-reset-output profile next-root next-pres next-view-epoch measure-env-gen)

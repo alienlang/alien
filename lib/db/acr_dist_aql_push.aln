@@ -7,15 +7,20 @@
 ;;;   66 AGG          i61 lo, i61 hi, u32 agg column, i61 group column (-1: none), i61 bucket width, predicate
 ;;;                   -> u32 n, per group: key value, i61 rows, i61 count, SUM value, MIN value, MAX value
 ;;;   67 TOPK         i61 lo, i61 hi, u32 k, u32 keys, keys x (u32 column, u8 desc), predicate -> rows (as 65)
-;;;   69 BJOIN        i61 lo, i61 hi, u32 limit, u8 LEFT, u32 probe column, u32 build key column, u32 build width,
-;;;                   u32 n, n build rows, predicate -> joined rows probe ++ build (as 65, cursor = next probe pk)
+;;;   69 BJOIN        i61 lo, i61 hi, u32 limit, u32 skip, u8 LEFT, u32 probe column, u32 build key column, u32 build
+;;;                   width, u32 n, n build rows, predicate -> joined rows probe ++ build (as 65); a page may stop inside
+;;;                   one probe row's matches (cursor = that probe pk) and the next request skips the skip rows of the
+;;;                   probe row at lo that the coordinator already holds
 ;;;   70 CJOIN        i61 lo, i61 hi, u32 limit, u8 aggregate, predicate over (id, val, ver, body) -> KV x document
 ;;;                   rows joined on id (as 65), or i61 COUNT, i61 SUM(val), i61 body bytes
 ;;;   71 SIDX         i61 lo, i61 hi, u32 limit, i61 val lo, i61 val hi -> rows (as 65), served by the node from a
 ;;;                   sorted (val, pk) index built here (daq-sidx-index) from the committed snapshot
 ;;; The primary key range [lo, hi] is a pushed-down pk bound, rows outside the node's ownership are never read, and
-;;; every reply starts with status 0 (2 for a malformed request). GROUP BY buckets an integer column by floor
-;;; division (non-integers form the NULL group); TOPK orders by the keys with pk ascending as the final tie-break.
+;;; every reply starts with status 0 (2 for a malformed request). Join pages are bounded by bytes as well as rows, so
+;;; wide or long joined rows never push a reply past the frame limit. A column index outside u32 is sent as
+;;; 0xFFFFFFFF, which every row reads as NULL exactly like an out-of-range column in db.aql. GROUP BY buckets an
+;;; integer column by floor division (non-integers form the NULL group); TOPK orders by the keys with pk ascending as
+;;; the final tie-break.
 (module db.acr_dist_aql_push
   (export
     daq-op-scan daq-op-agg daq-op-topk daq-scan-limit daq-max-groups
@@ -67,6 +72,10 @@
   ;; Little-endian IEEE-754 bits of a double.
   (def- f64-bytes ((x f64)) -> str (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
 
+  ;; u32 bytes of a column index; one outside [0, 2^32) becomes 0xFFFFFFFF (a column no row has, read as NULL like
+  ;; any out-of-range column) instead of wrapping onto a real column.
+  (def- col32 ((c i64)) -> str (bytes-u32 (if (or (fx< c 0) (fx> c 4294967295)) 4294967295 c)))
+
   ;; Encode a value: u8 tag (0 NULL, 1 INT, 2 REAL, 3 TEXT, 4 BOOL, 5 BYTES) then its payload.
   (def daq-enc-val ((v dbt/DbVal)) -> str
     (match v
@@ -105,14 +114,14 @@
       ((aq/AqlGt c v) (cmp-bytes 5 c v))
       ((aq/AqlGe c v) (cmp-bytes 6 c v))
       ((aq/AqlBetween c lo hi) (cat (cmp-bytes 7 c lo) (daq-enc-val hi)))
-      ((aq/AqlIsNull c) (cat (bytes-byte 8) (bytes-u32 c)))
-      ((aq/AqlIn c vs) (cat (bytes-byte 9) (bytes-u32 c) (bytes-u32 (len vs)) (bytes-concat (vals-parts vs nil))))
+      ((aq/AqlIsNull c) (cat (bytes-byte 8) (col32 c)))
+      ((aq/AqlIn c vs) (cat (bytes-byte 9) (col32 c) (bytes-u32 (len vs)) (bytes-concat (vals-parts vs nil))))
       ((aq/AqlAnd a b) (cat (bytes-byte 10) (daq-enc-pred a) (daq-enc-pred b)))
       ((aq/AqlOr a b) (cat (bytes-byte 11) (daq-enc-pred a) (daq-enc-pred b)))
       ((aq/AqlNot a) (cat (bytes-byte 12) (daq-enc-pred a)))))
 
   ;; Comparison node bytes.
-  (def- cmp-bytes ((tag i64) (c i64) (v dbt/DbVal)) -> str (cat (bytes-byte tag) (bytes-u32 c) (daq-enc-val v)))
+  (def- cmp-bytes ((tag i64) (c i64) (v dbt/DbVal)) -> str (cat (bytes-byte tag) (col32 c) (daq-enc-val v)))
 
   ;; Encoded values in order.
   (def- vals-parts ((vs (list dbt/DbVal)) (acc (list str))) -> (list str)
@@ -158,7 +167,7 @@
 
   ;; AGG body (gcol -1 aggregates without grouping; width >= 1 buckets the group column by floor division).
   (def daq-agg-body ((lo i64) (hi i64) (acol i64) (gcol i64) (width i64) (p aq/AqlPred)) -> str
-    (cat (i61 lo) (i61 hi) (bytes-u32 acol) (i61 gcol) (i61 width) (daq-enc-pred p)))
+    (cat (i61 lo) (i61 hi) (col32 acol) (i61 gcol) (i61 width) (daq-enc-pred p)))
 
   ;; TOPK body for (column . desc) sort keys.
   (def daq-topk-body ((lo i64) (hi i64) (k i64) (keys (list (pair i64 bool))) (p aq/AqlPred)) -> str
@@ -166,7 +175,7 @@
 
   ;; Encoded sort keys.
   (def- key-parts ((ks (list (pair i64 bool))) (acc (list str))) -> (list str)
-    (if (null ks) (reverse acc) (key-parts (cdr ks) (cons (cat (bytes-u32 (car (car ks))) (bytes-byte (if (cdr (car ks)) 1 0))) acc))))
+    (if (null ks) (reverse acc) (key-parts (cdr ks) (cons (cat (col32 (car (car ks))) (bytes-byte (if (cdr (car ks)) 1 0))) acc))))
 
   ;; Decode n sort keys at off as (next offset . keys).
   (def- dec-keys ((b str) (off i64) (n i64) (acc (list (pair i64 bool)))) -> (pair i64 (list (pair i64 bool)))
@@ -310,19 +319,26 @@
         (let ((r (scan-rows snap owned (cdr p) (car bd) (cdr bd) limit nil)))
           (rows-reply (fx>= (car r) 0) (if (fx>= (car r) 0) (car r) 0) (reverse (cdr r)))))))
 
-  ;; Group accumulator: aggregates of integer buckets, plus the NULL group (seen once any row fell into it).
-  (struct GAcc (ints (map i64 aq/AqlAgg)) (nul aq/AqlAgg) (seen bool))
+  ;; Group accumulator: aggregates of integer buckets, NULL group (seen once any row fell into it) and group count.
+  (struct GAcc (ints (map i64 aq/AqlAgg)) (nul aq/AqlAgg) (seen bool) (ng i64))
 
   ;; One aggregate step, raising on 61-bit overflow.
   (def- step ((a aq/AqlAgg) (v dbt/DbVal)) -> aq/AqlAgg
     (match (aq/aql-agg-step a v) ((res/Ok x) x) ((res/Err _) (error "AQL pushdown: aggregate overflow"))))
 
-  ;; Fold one row's acol value into its bucket (every row is the NULL group when ungrouped).
+  ;; Fold one row's acol value into its bucket (every row is the NULL group when ungrouped), failing immediately once
+  ;; the bucket count exceeds daq-max-groups.
   (def- group-step ((g GAcc) (vs (vec dbt/DbVal)) (acol i64) (gcol i64) (width i64)) -> GAcc
     (let ((v (vec-get-or vs acol (dbt/DbNull))))
       (match (if (fx< gcol 0) (dbt/DbNull) (daq-bucket (vec-get-or vs gcol (dbt/DbNull)) width))
-        ((dbt/DbInt key) (make-gacc (put (gacc-ints g) key (step (get-or (gacc-ints g) key (aq/aql-agg-empty)) v)) (gacc-nul g) (gacc-seen g)))
-        (_ (make-gacc (gacc-ints g) (step (gacc-nul g) v) t)))))
+        ((dbt/DbInt key)
+         (let* ((m (gacc-ints g)) (ng (if (has m key) (gacc-ng g) (fx+ (gacc-ng g) 1))))
+           (if (fx> ng (daq-max-groups)) (error "AQL pushdown: too many groups")
+             (make-gacc (put m key (step (get-or m key (aq/aql-agg-empty)) v)) (gacc-nul g) (gacc-seen g) ng))))
+        (_
+         (let ((ng (if (gacc-seen g) (gacc-ng g) (fx+ (gacc-ng g) 1))))
+           (if (fx> ng (daq-max-groups)) (error "AQL pushdown: too many groups")
+             (make-gacc (gacc-ints g) (step (gacc-nul g) v) t ng)))))))
 
   ;; Partial of one aggregate under key.
   (def- part-of ((key dbt/DbVal) (a aq/AqlAgg)) -> DaqPart
@@ -339,7 +355,7 @@
     (let* ((bd (bounds b)) (acol (rd-u32 b 16)) (gcol (rd-i61 b 20)) (width (rd-i61 b 28)) (p (daq-dec-pred b 36 0)))
       (if (or (fx< width 1) (not (fx= (car p) (len b)))) (error "AQL pushdown: bad aggregate")
         (let* ((g (fold-owned snap owned (cdr p) (car bd) (cdr bd)
-                    (lambda ((x GAcc) (vs (vec dbt/DbVal))) -> GAcc (group-step x vs acol gcol width)) (make-gacc (map) (aq/aql-agg-empty) nil)))
+                    (lambda ((x GAcc) (vs (vec dbt/DbVal))) -> GAcc (group-step x vs acol gcol width)) (make-gacc (map) (aq/aql-agg-empty) nil 0)))
                (ps (int-parts (gacc-ints g) (map-keys (gacc-ints g)) (if (gacc-seen g) (list (part-of (dbt/DbNull) (gacc-nul g))) nil))))
           (if (fx> (len ps) (daq-max-groups)) (error "AQL pushdown: too many groups")
             (cat (bytes-byte 0) (bytes-u32 (len ps)) (bytes-concat (part-strs ps nil))))))))
@@ -406,11 +422,34 @@
     (if (null rows) (cons -1 acc)
       (let ((x (funcall f acc (car rows)))) (if (null x) (cons (dbt/dbrow-pk (car rows)) acc) (walk-chunk (cdr rows) f x)))))
 
-  ;; Output page under construction: joined rows newest first and their count.
-  (struct JAcc (rows (list dbt/DbRow)) (n i64))
+  ;; Entry bytes one join page may carry (with its header the reply stays well inside the 1 MiB ALNR frame limit); a
+  ;; page always takes its first row, and one joined row always fits a frame.
+  (def- page-bytes () -> i64 786432)
 
-  ;; Row page reply of a finished walk (more when a row was refused, its pk is the next cursor).
-  (def- walk-reply ((r (pair i64 JAcc))) -> str (rows-reply (fx>= (car r) 0) (if (fx>= (car r) 0) (car r) 0) (reverse (jacc-rows (cdr r)))))
+  ;; Output page under construction: joined rows newest first, nb (the row count in the low 13 bits, at most 4096,
+  ;; and an upper bound on the rows' entry bytes above them), and the pk of the probe row the page stopped inside
+  ;; (-1: none).
+  (struct JAcc (rows (list dbt/DbRow)) (nb i64) (cut i64))
+
+  ;; Encoded bytes of values vs[i..] on top of acc (a REAL counted as its longest shortest-round-trip text).
+  (def- vals-bytes ((vs (vec dbt/DbVal)) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len vs)) acc
+      (vals-bytes vs (fx+ i 1)
+        (fx+ acc (match (at vs i) (dbt/DbNull 1) ((dbt/DbBool _) 2) ((dbt/DbInt _) 9) ((dbt/DbReal _) 32) ((dbt/DbText s) (fx+ 5 (len s))) ((dbt/DbBytes s) (fx+ 5 (len s))))))))
+
+  ;; True when page a (at most limit rows and page-bytes entry bytes) has no room for a row of sz entry bytes (u32
+  ;; size, u32 schema, i61 pk, u16 count and the values); an empty page always has room.
+  (def- page-full-p ((a JAcc) (sz i64) (limit i64)) -> bool
+    (let ((nb (jacc-nb a))) (and (fx> (fxand nb 8191) 0) (or (fx>= (fxand nb 8191) limit) (fx> (fx+ (fxshr nb 13) sz) (page-bytes))))))
+
+  ;; Page a with row r of sz entry bytes appended.
+  (def- page-add ((a JAcc) (r dbt/DbRow) (sz i64)) -> JAcc (make-jacc (cons r (jacc-rows a)) (fx+ (jacc-nb a) (fx+ 1 (fxshl sz 13))) (jacc-cut a)))
+
+  ;; Row page reply of a finished walk: more when the page stopped inside a probe row (the cursor stays on it) or a
+  ;; row was refused (its pk is the next cursor).
+  (def- walk-reply ((r (pair i64 JAcc))) -> str
+    (let* ((a (cdr r)) (cur (if (fx>= (jacc-cut a) 0) (jacc-cut a) (car r))))
+      (rows-reply (fx>= cur 0) (if (fx>= cur 0) cur 0) (reverse (jacc-rows a)))))
 
   ;; Broadcast hash join (69 BJOIN) over the owned KV rows.
   (def daq-op-bjoin () -> i64 69)
@@ -427,11 +466,13 @@
   ;; Most build rows one BJOIN request may ship.
   (def daq-max-build () -> i64 65536)
 
-  ;; BJOIN body: pk bounds, output row limit, u8 LEFT, probe column, build key column, build width, build row count,
-  ;; the build rows encoded once by daq-enc-build, and the probe predicate.
-  (def daq-bjoin-body ((lo i64) (hi i64) (limit i64) (left bool) (pcol i64) (bcol i64) (width i64) (n i64) (build str) (p aq/AqlPred)) -> str
-    (cat (i61 lo) (i61 hi) (bytes-u32 limit) (bytes-byte (if left 1 0)) (bytes-u32 pcol) (bytes-u32 bcol) (bytes-u32 width) (bytes-u32 n) build
-      (daq-enc-pred p)))
+  ;; BJOIN body: pk bounds, output row limit, rows of the probe row at lo to skip (already delivered by a page that
+  ;; stopped inside it), u8 LEFT, probe column, build key column, build width, build row count, the build rows
+  ;; encoded once by daq-enc-build, and the probe predicate.
+  (def daq-bjoin-body ((lo i64) (hi i64) (limit i64) (skip i64) (left bool) (pcol i64) (bcol i64) (width i64) (n i64) (build str) (p aq/AqlPred))
+      -> str
+    (cat (i61 lo) (i61 hi) (bytes-u32 limit) (bytes-u32 skip) (bytes-byte (if left 1 0)) (col32 pcol) (col32 bcol) (bytes-u32 width)
+      (bytes-u32 n) build (daq-enc-pred p)))
 
   ;; Encoded build relation: exactly width values per row (missing ones NULL, extra ones dropped).
   (def daq-enc-build ((build (list (vec dbt/DbVal))) (width i64)) -> str (bytes-concat (build-parts build width nil)))
@@ -444,11 +485,13 @@
   (def- row-vals ((r (vec dbt/DbVal)) (i i64) (w i64) (acc (list str))) -> (list str)
     (if (fx>= i w) (reverse acc) (row-vals r (fx+ i 1) w (cons (daq-enc-val (vec-get-or r i (dbt/DbNull))) acc))))
 
-  ;; Decode n build rows of width w into key -> rows (newest first); NULL / NaN keys never match, as in aql-hash-join.
-  (def- dec-build ((b str) (off i64) (n i64) (w i64) (bcol i64) (ht (map str (list (vec dbt/DbVal))))) -> (pair i64 (map str (list (vec dbt/DbVal))))
+  ;; Decode n build rows of width w into key -> (row . encoded value bytes) entries (newest first); NULL / NaN keys
+  ;; never match, as in aql-hash-join.
+  (def- dec-build ((b str) (off i64) (n i64) (w i64) (bcol i64) (ht (map str (list (pair (vec dbt/DbVal) i64)))))
+      -> (pair i64 (map str (list (pair (vec dbt/DbVal) i64))))
     (if (fx= n 0) (cons off ht)
       (let* ((x (dec-vals b off w nil)) (r (apply vec (cdr x))) (k (aq/aql-key-str (vec-get-or r bcol (dbt/DbNull)))))
-        (dec-build b (car x) (fx- n 1) w bcol (if (null k) ht (put ht k (cons r (get-or ht k nil))))))))
+        (dec-build b (car x) (fx- n 1) w bcol (if (null k) ht (put ht k (cons (cons r (vals-bytes r 0 0)) (get-or ht k nil))))))))
 
   ;; l ++ r as a fresh row.
   (def- concat-row ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal) (apply vec (append (vals-list l (fx- (len l) 1) nil) (vals-list r (fx- (len r) 1) nil))))
@@ -456,27 +499,40 @@
   ;; Elements v[0..i] onto acc.
   (def- vals-list ((v (vec dbt/DbVal)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal) (if (fx< i 0) acc (vals-list v (fx- i 1) (cons (at v i) acc))))
 
-  ;; Joined output rows of probe row l (pk) onto acc, newest first: one per match in build order, or the NULL-padded
-  ;; row for an unmatched LEFT probe.
-  (def- emit ((pk i64) (l (vec dbt/DbVal)) (ms (list (vec dbt/DbVal))) (pad (? (vec dbt/DbVal))) (a JAcc)) -> JAcc
-    (cond ((not (null ms)) (emit pk l (cdr ms) nil (make-jacc (cons (dbt/make-dbrow pk (concat-row l (car ms))) (jacc-rows a)) (fx+ (jacc-n a) 1))))
+  ;; Joined output rows of probe row l (pk) onto page a: one per (build row . value bytes) match of ms in build order,
+  ;; or the NULL-padded row pad of an unmatched LEFT probe; base is l's entry bytes without build values (-1 until
+  ;; first needed). Once the page is full it stops with the cut at pk (the rest of ms follows on the next page).
+  (def- emit ((pk i64) (l (vec dbt/DbVal)) (base i64) (ms (list (pair (vec dbt/DbVal) i64))) (pad (? (vec dbt/DbVal))) (limit i64) (a JAcc))
+      -> JAcc
+    (cond ((not (null ms))
+           (let* ((b0 (if (fx< base 0) (vals-bytes l 0 18) base)) (sz (fx+ b0 (cdr (car ms)))))
+             (if (page-full-p a sz limit) (make-jacc (jacc-rows a) (jacc-nb a) pk)
+               (emit pk l b0 (cdr ms) nil limit (page-add a (dbt/make-dbrow pk (concat-row l (car (car ms)))) sz)))))
           ((null pad) a)
-          (t (make-jacc (cons (dbt/make-dbrow pk (concat-row l pad)) (jacc-rows a)) (fx+ (jacc-n a) 1)))))
+          (t (let ((sz (fx+ (vals-bytes l 0 18) (len pad))))
+               (if (page-full-p a sz limit) (make-jacc (jacc-rows a) (jacc-nb a) pk) (page-add a (dbt/make-dbrow pk (concat-row l pad)) sz))))))
+
+  ;; xs without its first n elements.
+  (def- drop-n ((xs (list (pair (vec dbt/DbVal) i64))) (n i64)) -> (list (pair (vec dbt/DbVal) i64))
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
 
   ;; BJOIN: probe every owned KV row matching p from the cursor on against the shipped build relation, page by page
-  ;; (a probe row's matches never straddle two pages); output rows are probe ++ build in pk then build order.
+  ;; (bounded by rows and bytes; a page may stop inside one probe row's matches, and the next request then skips the
+  ;; rows of that probe row already delivered); output rows are probe ++ build in pk then build order.
   (def- serve-bjoin ((snap st/DbSnap) (b str) (owned (fn (i64) bool))) -> str
-    (let* ((bd (bounds b)) (limit (rd-u32 b 16)) (left (fx= (rd-u8 b 20) 1)) (pcol (rd-u32 b 21)) (bcol (rd-u32 b 25)) (w (rd-u32 b 29)) (n (rd-u32 b 33)))
+    (let* ((bd (bounds b)) (lo (car bd)) (limit (rd-u32 b 16)) (skip (rd-u32 b 20)) (left (fx= (rd-u8 b 24) 1)) (pcol (rd-u32 b 25)) (bcol (rd-u32 b 29))
+           (w (rd-u32 b 33)) (n (rd-u32 b 37)))
       (if (or (fx< limit 1) (fx> limit (daq-scan-limit)) (fx< w 1) (fx> w 64) (fx> n (daq-max-build))) (error "AQL pushdown: bad join")
-        (let* ((bx (dec-build b 37 n w bcol (map))) (p (daq-dec-pred b (car bx) 0)) (ht (cdr bx)) (pad (if left (apply vec (nulls w nil)) nil)))
+        (let* ((bx (dec-build b 41 n w bcol (map))) (p (daq-dec-pred b (car bx) 0)) (ht (cdr bx)) (pad (if left (apply vec (nulls w nil)) nil)))
           (if (not (fx= (car p) (len b))) (error "AQL pushdown: trailing join bytes")
-            (walk-reply (walk snap 1 (car bd) (cdr bd)
+            (walk-reply (walk snap 1 lo (cdr bd)
                           (lambda ((a JAcc) (r dbt/DbRow)) -> (? JAcc)
                             (cond ((not (hit-p r owned (cdr p))) a)
-                                  ((fx>= (jacc-n a) limit) nil)
-                                  (t (let* ((vs (dbt/dbrow-vals r)) (k (aq/aql-key-str (vec-get-or vs pcol (dbt/DbNull)))))
-                                       (emit (dbt/dbrow-pk r) vs (if (null k) nil (reverse (get-or ht k nil))) pad a)))))
-                          (make-jacc nil 0))))))))
+                                  ((or (fx>= (fxand (jacc-nb a) 8191) limit) (fx>= (jacc-cut a) 0)) nil)
+                                  (t (let* ((vs (dbt/dbrow-vals r)) (k (aq/aql-key-str (vec-get-or vs pcol (dbt/DbNull)))) (pk (dbt/dbrow-pk r))
+                                            (ms (if (null k) nil (reverse (get-or ht k nil)))))
+                                       (if (and (fx> skip 0) (fx= pk lo)) (emit pk vs -1 (drop-n ms skip) nil limit a) (emit pk vs -1 ms pad limit a))))))
+                          (make-jacc nil 0 -1))))))))
 
   ;; n NULLs.
   (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal) (if (fx<= n 0) acc (nulls (fx- n 1) (cons (dbt/DbNull) acc))))
@@ -492,6 +548,9 @@
       (match (st/db-snap-get snap 1 (dbt/dbrow-pk d))
         ((res/Ok r) (let ((v (dbt/dbrow-vals r))) (vec (vec-get-or v 0 (dbt/DbNull)) (vec-get-or v 1 (dbt/DbNull)) (vec-get-or v 2 (dbt/DbNull)) (vec-get-or (dbt/dbrow-vals d) 2 (dbt/DbNull)))))
         ((res/Err _) nil))))
+
+  ;; Entry bytes bound of a joined row (id, val, ver, body): header, three integer cells and the body.
+  (def- cjoin-bytes ((j (vec dbt/DbVal))) -> i64 (fx+ 50 (match (at j 3) ((dbt/DbText s) (len s)) ((dbt/DbBytes s) (len s)) (_ 27))))
 
   ;; Joined COUNT, SUM(val) and total body bytes of one CJOIN aggregate.
   (struct CAgg (n i64) (sum i64) (bytes i64))
@@ -515,9 +574,11 @@
             (t (walk-reply (walk snap 3 (car bd) (cdr bd)
                              (lambda ((a JAcc) (d dbt/DbRow)) -> (? JAcc)
                                (let ((j (cjoin-row snap d owned)))
-                                 (cond ((or (null j) (not (fx= (aq/aql-pred-eval q j) 1))) a) ((fx>= (jacc-n a) limit) nil)
-                                       (t (make-jacc (cons (dbt/make-dbrow (dbt/dbrow-pk d) j) (jacc-rows a)) (fx+ (jacc-n a) 1))))))
-                             (make-jacc nil 0)))))))
+                                 (cond ((or (null j) (not (fx= (aq/aql-pred-eval q j) 1))) a) ((fx>= (fxand (jacc-nb a) 8191) limit) nil)
+                                       (t (let* ((nb (jacc-nb a)) (sz (cjoin-bytes j)))
+                                            (if (and (fx> nb 0) (fx> (fx+ (fxshr nb 13) sz) (page-bytes))) nil
+                                              (make-jacc (cons (dbt/make-dbrow (dbt/dbrow-pk d) j) (jacc-rows a)) (fx+ nb (fx+ 1 (fxshl sz 13))) -1)))))))
+                             (make-jacc nil 0 -1)))))))
 
   ;; Decode a CJOIN aggregate reply into (COUNT, SUM(val), body bytes), or nil.
   (def daq-dec-cjoin-agg ((r str)) -> (? (tuple i64 i64 i64))
@@ -545,14 +606,41 @@
           ((fx= (i64-vec-ref ok i) 1) (compact xs ok (i64-vec-set out j (i64-vec-ref xs i)) (fx+ i 1) (fx+ j 1)))
           (t (compact xs ok out (fx+ i 1) j))))
 
+  ;; Collect up to need owned pks in [cur, hi] from the (val, pk) index for exact value v, seeking past cursor pk.
+  (def- sidx-eq-pks ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (cur i64) (hi i64) (need i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= need 0) (fx> cur hi)) (reverse acc)
+      (let ((raw (if (fx= cur (dbt/DB-I61-MIN)) (bt/ord-range tr v v 512) (bt/ord-range-after tr v v v (fx- cur 1) 512))))
+        (if (null raw) (reverse acc) (sidx-eq-take tr v owned raw hi need acc)))))
+
+  ;; Filter one ascending pk chunk for sidx-eq-pks, stopping as soon as pk > hi or need reaches 0.
+  (def- sidx-eq-take ((tr bt/OrdTree) (v dbt/DbVal) (owned (fn (i64) bool)) (raw (list i64)) (hi i64) (need i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((or (fx<= need 0) (null raw)) (reverse acc))
+      ((fx> (car raw) hi) (reverse acc))
+      ((null (cdr raw))
+       (let* ((k (car raw)) (ok (funcall owned k)) (acc1 (if ok (cons k acc) acc)) (n1 (if ok (fx- need 1) need)))
+         (if (or (fx<= n1 0) (fx>= k hi)) (reverse acc1) (sidx-eq-pks tr v owned (fx+ k 1) hi n1 acc1))))
+      ((funcall owned (car raw)) (sidx-eq-take tr v owned (cdr raw) hi (fx- need 1) (cons (car raw) acc)))
+      (t (sidx-eq-take tr v owned (cdr raw) hi need acc))))
+
   ;; SIDX: owned KV rows with pk in [cursor, hi] and vlo <= val <= vhi, located through the index and returned in pk
-  ;; order, at most limit per page (more set, cursor at the next match).
+  ;; order, at most limit per page (more set, cursor at the next match). Equality lookups seek by (val, cursor); wide
+  ;; ranges exceeding 65,536 index entries fall back to bounded pk-order cursor scanning to avoid quadratic rescans.
   (def daq-sidx-serve ((snap st/DbSnap) (tr bt/OrdTree) (b str) (owned (fn (i64) bool))) -> str
     (let* ((bd (bounds b)) (limit (rd-u32 b 16)) (vlo (rd-i61 b 20)) (vhi (rd-i61 b 28)))
-      (if (or (fx< limit 1) (fx> limit (daq-scan-limit)) (not (fx= (len b) 36))) (error "AQL pushdown: bad index lookup")
-        (let* ((ks (if (fx> vlo vhi) nil (map-keys (pk-set (bt/ord-range tr (dbt/DbInt vlo) (dbt/DbInt vhi) -1) owned (car bd) (cdr bd) (map)))))
-               (pg (take-pks ks limit nil)))
-          (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil))))))
+      (cond
+        ((or (fx< limit 1) (fx> limit (daq-scan-limit)) (not (fx= (len b) 36))) (error "AQL pushdown: bad index lookup"))
+        ((fx> vlo vhi) (rows-reply nil 0 nil))
+        ((fx= vlo vhi)
+         (let ((pg (take-pks (sidx-eq-pks tr (dbt/DbInt vlo) owned (car bd) (cdr bd) (fx+ limit 1) nil) limit nil)))
+           (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil))))
+        (t
+         (let ((raw (bt/ord-range tr (dbt/DbInt vlo) (dbt/DbInt vhi) 65537)))
+           (if (fx> (len raw) 65536)
+             (let ((r (scan-rows snap owned (aq/AqlBetween 1 (dbt/DbInt vlo) (dbt/DbInt vhi)) (car bd) (cdr bd) limit nil)))
+               (rows-reply (fx>= (car r) 0) (if (fx>= (car r) 0) (car r) 0) (reverse (cdr r))))
+             (let* ((ks (map-keys (pk-set raw owned (car bd) (cdr bd) (map)))) (pg (take-pks ks limit nil)))
+               (rows-reply (not (null (cdr pg))) (if (null (cdr pg)) 0 (car (cdr pg))) (pk-rows snap (car pg) nil)))))))))
 
   ;; Owned pks of ps inside [lo, hi] as a set.
   (def- pk-set ((ps (list i64)) (owned (fn (i64) bool)) (lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)

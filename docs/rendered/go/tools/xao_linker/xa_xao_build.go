@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 52 effectful]
-// effects: sys-exec=7, spawn=2
+// [Alien pure view (go) | 170 fns, 0 structs | 62 effectful]
+// effects: sys-exec=9, spawn=2
 package alien
 
 // Alien semantics helpers used below
@@ -172,6 +172,16 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -182,6 +192,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alRecv() any { return nil }
 func alValues(xs ...any) []any { return xs }
 
@@ -376,22 +393,30 @@ func xalAnyHasDefmacroLoop(fstats any) any {
 	return xalAnyHasDefmacroLoopWith(fstats, nil)
 }
 
-// Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
+// Read every manifest unit source (reusing in-memory src-map when present, verified against scan-time SHA-256), returning digests and sources in order.
 // !caps: (!fs-ro !try)
-func xalPackageUnitSrcsLoop(fstats XalVeclist, shasRev XalStrlist, srcsRev XalStrlist) (any, any, any) {
+func xalPackageUnitSrcsLoopWith(fstats XalVeclist, srcMap any, shasRev XalStrlist, srcsRev XalStrlist) (any, any, any) {
 	if (fstats == nil) {
 		return reverse(shasRev), reverse(srcsRev), nil
 	} else {
 		fs := alHead(fstats)
+		idx := alAt(fs, 0)
 		p := alAt(fs, 1)
 		h16 := alAt(fs, 4)
-		src := xalReadMatchingSource(p, h16)
+		cached := func() any { if alTruthy(srcMap) { return alGet(srcMap, idx) }; return nil }()
+		src := alOr(cached, func() any { return xalReadMatchingSource(p, h16) })
 		if (src == nil) {
 			return nil, nil, alCat("Source changed during XAO build: ", p)
 		} else {
-			return xalPackageUnitSrcsLoop(alTail(fstats), alCons(h16, shasRev), alCons(src, srcsRev))
+			return xalPackageUnitSrcsLoopWith(alTail(fstats), srcMap, alCons(h16, shasRev), alCons(src, srcsRev))
 		}
 	}
+}
+
+// Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
+// !caps: (!fs-ro !try)
+func xalPackageUnitSrcsLoop(fstats XalVeclist, shasRev XalStrlist, srcsRev XalStrlist) any {
+	return xalPackageUnitSrcsLoopWith(fstats, nil, shasRev, srcsRev)
 }
 
 // Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items.
@@ -417,7 +442,8 @@ func xalPreludeMacroNamesLoop(items any, acc any) any {
 					return xalPreludeMacroNamesLoop(alTail(items), acc)
 				}
 			} else if (alEqual(tag, "xao-pre-alias") ||
-				(alEqual(tag, "xao-pre-types") && pairp(alTail(it)) && (alTail(alTail(it)) == nil))) {
+				(alEqual(tag, "xao-pre-types") && pairp(alTail(it)) && (alTail(alTail(it)) == nil)) ||
+				(alEqual(tag, "xao-pre-mods") && pairp(alTail(it)) && (alTail(alTail(it)) == nil))) {
 				return xalPreludeMacroNamesLoop(alTail(items), acc)
 			} else {
 				return nil
@@ -491,17 +517,168 @@ func xalUnitNeedsMexpP(src any, pmset any) any {
 	}
 }
 
-// Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
-func xalXmePath(cacheDir string, compKey string, idx int64, srcSha string, preSha string) string {
+// Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit using narrow keys.
+func xalXmePathNarrow(cacheDir string, compKey string, idx int64, srcSha string, typesSha string, macSha string, modsSha string) string {
 	return xalPathJoin(
 		cacheDir,
-		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme4", alStr(idx), srcSha, preSha}), ".xme"),
+		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme6", alStr(idx), srcSha, typesSha, macSha, modsSha}), ".xme"),
 	)
 }
 
-// Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
+// Index `(mname exps typs nullaries macs)` entries of `(xao-pre-mods (...))` into `lowercase-mname -> formatted-entry`.
+func xalIndexPreModEntries(ents any, acc any) any {
+	if (!pairp(ents)) {
+		return acc
+	} else {
+		e := alHead(ents)
+		return xalIndexPreModEntries(
+			alTail(ents),
+			func() any { if (pairp(e) && stringp(alHead(e))) { return alPut(acc, stringDowncase(alHead(e)), formatSexp(e)) }; return acc }(),
+		)
+	}
+}
+
+// Partition parsed macro prelude forms into `(types-sha mod-map all-mods-sha mac-items-sha)` for narrow `.xme` keys.
+func xalSplitPreludeParts(items any, typesSha any, modMap any, allModsSha any, macAcc any) any {
+	if (!pairp(items)) {
+		return []any{typesSha, modMap, allModsSha, xalSha256MultiHex(reverse(macAcc))}
+	} else {
+		it := alHead(items)
+		if (pairp(it) && symbolp(alHead(it))) {
+			tag := stringDowncase(alStr(alHead(it)))
+			if (alEqual(tag, "xao-pre-types") && pairp(alTail(it)) && (alTail(alTail(it)) == nil)) {
+				return xalSplitPreludeParts(alTail(items), xalSha256Hex(formatSexp(it)), modMap, allModsSha, macAcc)
+			} else if (alEqual(tag, "xao-pre-mods") && pairp(alTail(it)) && (alTail(alTail(it)) == nil)) {
+				return xalSplitPreludeParts(
+					alTail(items),
+					typesSha,
+					xalIndexPreModEntries(alHead(alTail(it)), modMap),
+					xalSha256Hex(formatSexp(it)),
+					macAcc,
+				)
+			} else {
+				return xalSplitPreludeParts(
+					alTail(items),
+					typesSha,
+					modMap,
+					allModsSha,
+					alCons(formatSexp(it), macAcc),
+				)
+			}
+		} else {
+			return xalSplitPreludeParts(
+				alTail(items),
+				typesSha,
+				modMap,
+				allModsSha,
+				alCons(formatSexp(it), macAcc),
+			)
+		}
+	}
+}
+
+// Parse `pre-txt` into its narrow-key prelude components; falls back cleanly to hashing full `pre-txt` if unparsable.
+// !caps: !try
+func xalSplitPrelude(preTxt string, preSha string) []any {
+	pr := xalDupParse(preTxt)
+	if alTruthy(alHead(pr)) {
+		return xalSplitPreludeParts(alTail(pr), "", map[any]any{}, "", nil)
+	} else {
+		return []any{preSha, map[any]any{}, preSha, preSha}
+	}
+}
+
+// Scan a unit's source for `(module ...)`, `(import M ...)`, and `M/...` references to modules in `mod-map`.
+// Returns `(values has-mod-imp ref-set conservative-p)`.
+func xalUnitModRefsLoop(s string, i int64, n int64, modMap map[string]string, afterLp bool, wantImp bool, hasMi bool, refs XalStrset) (any, any, any) {
+	if (i >= n) {
+		return hasMi, refs, nil
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+			return xalUnitModRefsLoop(s, bytesSkipWs(s, alWrap((i + 1))), n, modMap, afterLp, wantImp, hasMi, refs)
+		} else if (c < 32) {
+			return true, refs, true
+		} else if (c == 59) {
+			return xalUnitModRefsLoop(
+				s,
+				xalMacSkipCmt(s, alWrap((i + 1)), n),
+				n,
+				modMap,
+				afterLp,
+				wantImp,
+				hasMi,
+				refs,
+			)
+		} else if (c == 34) {
+			return xalUnitModRefsLoop(s, xalMacSkipStr(s, alWrap((i + 1)), n), n, modMap, nil, nil, hasMi, refs)
+		} else if ((c == 124) || (c == 92)) {
+			return true, refs, true
+		} else if (c == 40) {
+			return xalUnitModRefsLoop(s, alWrap((i + 1)), n, modMap, true, nil, hasMi, refs)
+		} else if alTruthy(xalPrescanDelimP(c)) {
+			return xalUnitModRefsLoop(s, alWrap((i + 1)), n, modMap, nil, nil, hasMi, refs)
+		} else {
+			e := xalPrescanAtomEnd(s, i, n)
+			if ((e < n) &&
+				((alAt(s, e) == 124) ||
+					(alAt(s, e) == 92) ||
+					((alAt(s, e) < 32) && (!((alAt(s, e) == 9) || (alAt(s, e) == 10) || (alAt(s, e) == 13)))))) {
+				return true, refs, true
+			} else {
+				tok := stringDowncase(alSub(s, i, e))
+				sl := stringFind(tok, "/", 0)
+				pfx := func() any { if (sl > 0) { return alSub(tok, 0, sl) }; return "" }()
+				refs1 := func() any { if alTruthy(wantImp) { return alPut(refs, tok, true) }; return refs }()
+				refs2 := func() any { if ((sl > 0) && alHas(modMap, pfx)) { return alPut(refs1, pfx, true) }; return refs1 }()
+				isImp := alAnd(afterLp, func() any { return alEqual(tok, "import") })
+				isMod := alAnd(afterLp, func() any { return alEqual(tok, "module") })
+				return xalUnitModRefsLoop(
+					s,
+					e,
+					n,
+					modMap,
+					nil,
+					isImp,
+					alOr(hasMi, func() any { return alOr(isImp, func() any { return isMod }) }),
+					refs2,
+				)
+			}
+		}
+	}
+}
+
+// Compute narrow `(values unit-types-sha unit-mods-sha)` for one unit against `pre-parts`.
+func xalUnitNarrowPreShas(src string, preParts []any) any {
+	typesSha := alAt(preParts, 0)
+	modMap := alAt(preParts, 1)
+	allModsSha := alAt(preParts, 2)
+	n := alLen(src)
+	hasMi, refs, consP := xalUnitModRefsLoop(src, xalSkipShebang(src, n), n, modMap, nil, nil, nil, map[any]any{})
+	if (!alTruthy(hasMi)) {
+		return alValues("", "")
+	} else if alTruthy(consP) {
+		return alValues(typesSha, allModsSha)
+	} else {
+		ks := xalSortStrList(mapKeys(refs))
+		ms := xalRefModEntriesLoop(ks, modMap, nil)
+		return alValues(typesSha, func() any { if (ms == nil) { return "" }; return xalSha256MultiHex(ms) }())
+	}
+}
+
+// Collect deterministic `"mname:entry"` strings for sorted referenced module names `ks`.
+func xalRefModEntriesLoop(ks XalStrlist, modMap map[string]string, acc XalStrlist) XalStrlist {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		k := alHead(ks)
+		return xalRefModEntriesLoop(alTail(ks), modMap, alCons(alCat(k, ":", alMapGetOr(modMap, k, "")), acc))
+	}
+}
+
+// Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 // !caps: (!fs-ro !try)
-func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, pmset any, prePath string, preSha string, compKey string, cacheDir string, compilerBin string, secret string, queued XalStrset, jobsRev XalVeclist, entriesRev []any) (any, any) {
+func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, pmset any, prePath string, preSha string, preParts []any, compKey string, cacheDir string, compilerBin string, secret string, queued XalStrset, jobsRev XalVeclist, entriesRev []any) (any, any) {
 	if (fstats == nil) {
 		return reverse(jobsRev), reverse(entriesRev)
 	} else {
@@ -520,6 +697,7 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				pmset,
 				prePath,
 				preSha,
+				preParts,
 				compKey,
 				cacheDir,
 				compilerBin,
@@ -529,7 +707,8 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				alCons(alCons(nil, fs), entriesRev),
 			)
 		} else {
-			xp := xalXmePath(cacheDir, compKey, idx, srcSha, preSha)
+			uTypesSha, uModsSha := xalUnitNarrowPreShas(src, preParts)
+			xp := xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, alAt(preParts, 3), uModsSha)
 			need := ((!(alHas(queued, xp))) && (!(alTruthy(xalAuthenticP(secret, xp)))))
 			queued2 := func() any { if alTruthy(need) { return alPut(queued, xp, true) }; return queued }()
 			jobs2 := func() any {
@@ -555,6 +734,7 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				pmset,
 				prePath,
 				preSha,
+				preParts,
 				compKey,
 				cacheDir,
 				compilerBin,
@@ -611,7 +791,390 @@ func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrli
 	}
 }
 
-// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err).
+// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
+func xalUprePath(cacheDir string, compKey string, idx int64, srcSha string, mayMac bool) string {
+	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu4", alStr(idx), srcSha} }; return []any{compKey, "xpu4", srcSha} }()
+	return xalPathJoin(cacheDir, alCat("xpu_", xalSha256MultiHex(parts), ".xpu"))
+}
+
+// Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record.
+// !caps: !try
+func xalParseUpre(txt string) any {
+	r := tryParseLisp(txt)
+	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1)) && (alTail(alAt(r, 1)) == nil)) {
+		f := alHead(alAt(r, 1))
+		if (pairp(f) &&
+			alTruthy(xalXifProperListP(f)) &&
+			(xalListLen(f) == 8) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "xao-unit-pre")) {
+			return f
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Clean up temporary files created by a failed or aborted `'upre` job.
+// !caps: !fs
+func xalCleanupUpreTmps(job []any, ts string) any {
+	meta := alAt(job, 4)
+	cdir := alAt(meta, 0)
+	idx := alAt(meta, 1)
+	suffix := alCat("p", alStr(idx), "_", ts, ".aln")
+	sysUnlink(xalPathJoin(cdir, alCat(".tmp_upresrc_", suffix)))
+	sysUnlink(xalPathJoin(cdir, alCat(".tmp_upreout_", suffix)))
+	return xalCleanupAtomicTmps(alAt(job, 5), alCat("upre", alStr(idx)), ts)
+}
+
+// Execute a `'upre` job: verify source, run `xa-xao-unit-prelude-slice`, validate, and HMAC-cache `.xpu`.
+// !caps: (!io !fs !exec)
+func xalExecUpreJobNt(job []any, ts string) any {
+	comp := alAt(job, 1)
+	srcPath := alAt(job, 2)
+	meta := alAt(job, 4)
+	out := alAt(job, 5)
+	secret := alAt(job, 7)
+	cdir := alAt(meta, 0)
+	idx := alAt(meta, 1)
+	srcH16 := alAt(meta, 2)
+	srcSha := alAt(meta, 3)
+	source := xalReadMatchingSourceNotry(srcPath, srcH16)
+	suffix := alCat("p", alStr(idx), "_", ts, ".aln")
+	srcTmp := xalPathJoin(cdir, alCat(".tmp_upresrc_", suffix))
+	outTmp := xalPathJoin(cdir, alCat(".tmp_upreout_", suffix))
+	if ((source == nil) || (!(alEqual(xalSha256Hex(source), srcSha)))) {
+		return alCat("Source changed during XAO build: ", srcPath)
+	} else {
+		bytesWriteFile(source, srcTmp, 420)
+		res := sysExec(
+			[]any{
+				comp,
+				"--call",
+				"xa-xao-unit-prelude-slice",
+				"--aln-file-arg",
+				srcTmp,
+				"--arg",
+				alStr(idx),
+				"--format-program",
+				"--out",
+				outTmp,
+			},
+			"",
+		)
+		rc := alHead(res)
+		sysUnlink(srcTmp)
+		if (!(rc == 0)) {
+			sysUnlink(outTmp)
+			if alTruthy(xalXao6MissingErrP(alHead(alTail(res)), nth(2, res))) {
+				return "__xal_upre_unsupported__"
+			} else {
+				return bytesConcat(
+					[]any{
+						"Compiler failed for ",
+						srcPath,
+						" (prelude slice, rc=",
+						alStr(rc),
+						"):\nstdout: ",
+						xalTailStr(alHead(alTail(res)), 800),
+						"\nstderr: ",
+						xalTailStr(nth(2, res), 800),
+					},
+				)
+			}
+		} else {
+			st := sysStat(outTmp)
+			if ((st == nil) || (alHead(st) <= 0)) {
+				sysUnlink(outTmp)
+				return alCat("Compiler produced empty prelude slice for ", srcPath)
+			} else {
+				txt := readFile(outTmp)
+				sysUnlink(outTmp)
+				if (xalParseUpre(txt) == nil) {
+					return alCat("Compiler produced malformed prelude slice for ", srcPath)
+				} else if alTruthy(xalAtomicWriteAuthTs(secret, txt, out, 420, alCat("upre", alStr(idx)), ts)) {
+					return nil
+				} else {
+					return alCat("Failed writing prelude slice for ", srcPath)
+				}
+			}
+		}
+	}
+}
+
+// Probe cached per-unit `.xpu` slices and queue parallel `'upre` jobs for misses.
+// !caps: (!fs-ro !try)
+func xalUpreCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, compKey string, cacheDir string, compilerBin string, secret string, queued XalStrset, jobsRev XalVeclist, entriesRev []any) (any, any) {
+	if (fstats == nil) {
+		return reverse(jobsRev), reverse(entriesRev)
+	} else {
+		fs := alHead(fstats)
+		idx := alAt(fs, 0)
+		p := alAt(fs, 1)
+		sz := alAt(fs, 2)
+		h16 := alAt(fs, 4)
+		srcSha := alHead(srcShas)
+		src := alHead(srcs)
+		xp := xalUprePath(cacheDir, compKey, idx, srcSha, xalMayHaveDefmacroP(src))
+		hit := xalReadAuthentic(secret, xp)
+		if alTruthy(hit) {
+			return xalUpreCollectLoop(
+				alTail(fstats),
+				alTail(srcShas),
+				alTail(srcs),
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				queued,
+				jobsRev,
+				alCons(alCons(alSym("hit"), hit), entriesRev),
+			)
+		} else {
+			need := (!(alHas(queued, xp)))
+			queued2 := func() any { if alTruthy(need) { return alPut(queued, xp, true) }; return queued }()
+			jobs2 := func() any { if alTruthy(need) { return alCons([]any{alSym("upre"), compilerBin, p, nil, []any{cacheDir, idx, h16, srcSha}, xp, sz, secret}, jobsRev) }; return jobsRev }()
+			return xalUpreCollectLoop(
+				alTail(fstats),
+				alTail(srcShas),
+				alTail(srcs),
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				queued2,
+				jobs2,
+				alCons(alCons(alSym("miss"), xp), entriesRev),
+			)
+		}
+	}
+}
+
+// Merge `(name arity)` type pairs into `tmap` (last definition wins, matching `xa-xao-prescan-types`).
+func xalUpreMergeTypes(ts any, tmap any) any {
+	if (!pairp(ts)) {
+		return tmap
+	} else {
+		e := alHead(ts)
+		nm := func() any { if (pairp(e) && stringp(alHead(e))) { return stringDowncase(alHead(e)) }; return "" }()
+		return xalUpreMergeTypes(
+			alTail(ts),
+			func() any { if (alLen(nm) == 0) { return tmap }; return alPut(tmap, nm, e) }(),
+		)
+	}
+}
+
+// Convert a merged type-entry map into a deterministically sorted list of `(name arity)` pairs.
+func xalUpreTypesList(ks XalStrlist, tmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		return xalUpreTypesList(alTail(ks), tmap, alCons(alGet(tmap, alHead(ks)), acc))
+	}
+}
+
+// Insert a list of lowercase symbol names into a set map.
+func xalUprePutStrs(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return acc
+	} else {
+		return xalUprePutStrs(
+			alTail(xs),
+			func() any { if stringp(alHead(xs)) { return alPut(acc, stringDowncase(alHead(xs)), true) }; return acc }(),
+		)
+	}
+}
+
+// Insert qualified `mname/exp` names for each module's export list into `pub-set`.
+func xalUprePutModPubs(ms any, pubSet any) any {
+	if (!pairp(ms)) {
+		return pubSet
+	} else {
+		e := alHead(ms)
+		mnm := func() any { if (pairp(e) && stringp(alHead(e))) { return stringDowncase(alHead(e)) }; return "" }()
+		exps := func() any { if (pairp(e) && pairp(alTail(e))) { return alHead(alTail(e)) }; return nil }()
+		return xalUprePutModPubs(
+			alTail(ms),
+			func() any { if (alLen(mnm) == 0) { return pubSet }; return xalUprePutModExps(mnm, exps, pubSet) }(),
+		)
+	}
+}
+
+// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
+func xalUprePutModExps(mnm string, exps any, pubSet any) any {
+	if (!pairp(exps)) {
+		return pubSet
+	} else {
+		return xalUprePutModExps(
+			mnm,
+			alTail(exps),
+			func() any {
+				if stringp(alHead(exps)) {
+					q := alCat(mnm, "/", stringDowncase(alHead(exps)))
+					return alPut(alPut(pubSet, q, true), alCat("@t:", q), true)
+				} else {
+					return pubSet
+				}
+			}(),
+		)
+	}
+}
+
+// Return true if any external macro reference in `refs` matches a public definition in `pub-set`.
+func xalUpreRefsHitPubP(refs XalStrlist, pubSet any) bool {
+	if (refs == nil) {
+		return nil
+	} else if alHas(pubSet, alHead(refs)) {
+		return true
+	} else {
+		return xalUpreRefsHitPubP(alTail(refs), pubSet)
+	}
+}
+
+// Merge `(mname exps typs nullaries macs)` entries from one unit slice, rejecting duplicate module names.
+func xalUpreMergeMods(ms any, seen any, accRev any) (any, any, any) {
+	if (!pairp(ms)) {
+		return seen, accRev, nil
+	} else {
+		e := alHead(ms)
+		nm := func() any { if (pairp(e) && stringp(alHead(e))) { return stringDowncase(alHead(e)) }; return "" }()
+		if (alLen(nm) == 0) {
+			return xalUpreMergeMods(alTail(ms), seen, accRev)
+		} else if alHas(seen, nm) {
+			return seen, accRev, alCat("Module error: duplicate module ", nm)
+		} else {
+			return xalUpreMergeMods(alTail(ms), alPut(seen, nm, true), alCons(e, accRev))
+		}
+	}
+}
+
+// Merge self-contained `xao-pre-item`/`xao-pre-alias` items, flagging duplicate exported macro names as `dup-p`.
+func xalUpreMergeItems(items any, mseen any, accRev any, dupP any) (any, any, any) {
+	if (!pairp(items)) {
+		return mseen, accRev, dupP
+	} else {
+		it := alHead(items)
+		isMac := alAnd(
+			pairp(it),
+			func() any {
+				return alAnd(
+					symbolp(alHead(it)),
+					func() any {
+						return alAnd(
+							alEqual(stringDowncase(alStr(alHead(it))), "xao-pre-item"),
+							func() any {
+								return alAnd(
+									pairp(alTail(it)),
+									func() any {
+										return alAnd(
+											pairp(alTail(alTail(it))),
+											func() any {
+												return func() any {
+													fm := nth(2, it)
+													return (pairp(fm) &&
+														symbolp(alHead(fm)) &&
+														alEqual(stringDowncase(alStr(alHead(fm))), "defmacro") &&
+														pairp(alTail(fm)) &&
+														symbolp(nth(1, fm)))
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		mnm := func() any { if alTruthy(isMac) { return stringDowncase(alStr(nth(1, nth(2, it)))) }; return "" }()
+		if (alTruthy(isMac) && alHas(mseen, mnm)) {
+			return xalUpreMergeItems(alTail(items), mseen, alCons(it, accRev), true)
+		} else {
+			return xalUpreMergeItems(
+				alTail(items),
+				func() any { if alTruthy(isMac) { return alPut(mseen, mnm, true) }; return mseen }(),
+				alCons(it, accRev),
+				dupP,
+			)
+		}
+	}
+}
+
+// Format a list of S-expressions separated by newlines.
+func xalFormatSexpLines(xs any, acc any) string {
+	if (xs == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return xalFormatSexpLines(alTail(xs), alCons("\n", alCons(formatSexp(alHead(xs)), acc)))
+	}
+}
+
+// Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
+// Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+// !caps: (!fs-ro !try)
+func xalUpreLoadMerge(entries any, secret any, tmap any, mseen any, modsRev any, macseen any, itemsRev any, pubSet any, extSet any, hasExp any, needFull any) (any, any, any) {
+	if (entries == nil) {
+		typesList := func() any { if (alLen(tmap) == 0) { return nil }; return xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, nil) }()
+		hitPub := xalUpreRefsHitPubP(mapKeys(extSet), pubSet)
+		if (alTruthy(needFull) || alTruthy(hitPub)) {
+			return alSym("full"), "", nil
+		} else if (!alTruthy(hasExp)) {
+			i1 := func() any { if (modsRev == nil) { return nil }; return []any{[]any{alSym("xao-pre-mods"), reverse(modsRev)}} }()
+			i2 := func() any { if (typesList == nil) { return i1 }; return alCons([]any{alSym("xao-pre-types"), typesList}, i1) }()
+			if (i2 == nil) {
+				return alSym("empty"), "", nil
+			} else {
+				return alSym("priv-only"), xalFormatSexpLines(i2, nil), nil
+			}
+		} else {
+			i0 := reverse(itemsRev)
+			i1 := func() any { if (modsRev == nil) { return i0 }; return alCons([]any{alSym("xao-pre-mods"), reverse(modsRev)}, i0) }()
+			i2 := func() any { if (typesList == nil) { return i1 }; return alCons([]any{alSym("xao-pre-types"), typesList}, i1) }()
+			return alSym("ok"), xalFormatSexpLines(i2, nil), nil
+		}
+	} else {
+		ent := alHead(entries)
+		txt := func() any { if alEq(alHead(ent), alSym("hit")) { return alTail(ent) }; return xalReadAuthentic(secret, alTail(ent)) }()
+		if (txt == nil) {
+			return alSym("full"), "", alCat("Cannot read cached prelude slice: ", func() any { if alEq(alHead(ent), alSym("hit")) { return "<hit>" }; return alTail(ent) }())
+		} else {
+			f := xalParseUpre(txt)
+			if (f == nil) {
+				return alSym("full"), "", "Malformed cached prelude slice"
+			} else {
+				tmap2 := xalUpreMergeTypes(nth(1, f), tmap)
+				mseen2, mods2, merr := xalUpreMergeMods(nth(2, f), mseen, modsRev)
+				if alTruthy(merr) {
+					return alSym("full"), "", merr
+				} else {
+					macseen2, items2, dupP := xalUpreMergeItems(nth(4, f), macseen, itemsRev, nil)
+					pub2 := xalUprePutModPubs(nth(2, f), xalUprePutStrs(nth(6, f), pubSet))
+					ext2 := xalUprePutStrs(nth(7, f), extSet)
+					return xalUpreLoadMerge(
+						alTail(entries),
+						secret,
+						tmap2,
+						mseen2,
+						mods2,
+						macseen2,
+						items2,
+						pub2,
+						ext2,
+						alOr(hasExp, func() any { return (!(nth(3, f) == nil)) }),
+						alOr(needFull, func() any { return alOr((!(nth(5, f) == nil)), func() any { return dupP }) }),
+					)
+				}
+			}
+		}
+	}
+}
+
+// When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
+// whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+// and expand affected units in parallel (.xme).
 // !caps: (!io !fs !exec !actors !try)
 func xalPrepareMacroFstatsWith(userPaths any, fstats any, srcMap any, compKey any, cacheDir any, compilerBin any, secret any, nw any) any {
 	hasMac, herr := xalAnyHasDefmacroLoopWith(fstats, srcMap)
@@ -620,8 +1183,90 @@ func xalPrepareMacroFstatsWith(userPaths any, fstats any, srcMap any, compKey an
 	} else if (hasMac == nil) {
 		return alValues(userPaths, fstats, srcMap, "", map[any]any{}, map[any]any{}, nil)
 	} else {
-		effP, effF, preTxt, xmeM, xmeI, err := xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw)
-		return alValues(effP, effF, nil, preTxt, xmeM, xmeI, err)
+		srcShas, srcs, cerr := xalPackageUnitSrcsLoopWith(fstats, srcMap, nil, nil)
+		if alTruthy(cerr) {
+			return alValues(nil, nil, nil, "", map[any]any{}, map[any]any{}, cerr)
+		} else {
+			ts := alStr(sysTimeNs())
+			ujobs, uentries := xalUpreCollectLoop(
+	fstats,
+	srcShas,
+	srcs,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	map[any]any{},
+	nil,
+	nil,
+)
+			uerr := xalRunCompileJobs(ujobs, nw)
+			if (alTruthy(uerr) && alEqual(uerr, "__xal_upre_unsupported__")) {
+				effP, effF, preTxt, xmeM, xmeI, err := xalPrepareMacroFstatsFull(
+	userPaths,
+	fstats,
+	srcShas,
+	srcs,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	nw,
+	ts,
+)
+				return alValues(effP, effF, func() any { if (alLen(preTxt) == 0) { return srcMap }; return nil }(), preTxt, xmeM, xmeI, err)
+			} else if alTruthy(uerr) {
+				return alValues(nil, nil, nil, "", map[any]any{}, map[any]any{}, uerr)
+			} else {
+				ust, preTxt, merr := xalUpreLoadMerge(
+	uentries,
+	secret,
+	map[any]any{},
+	map[any]any{},
+	nil,
+	map[any]any{},
+	nil,
+	map[any]any{},
+	map[any]any{},
+	nil,
+	nil,
+)
+				if alTruthy(merr) {
+					return alValues(nil, nil, nil, "", map[any]any{}, map[any]any{}, merr)
+				} else if alEq(ust, alSym("empty")) {
+					return alValues(userPaths, fstats, srcMap, "", map[any]any{}, map[any]any{}, nil)
+				} else if (alEq(ust, alSym("ok")) || alEq(ust, alSym("priv-only"))) {
+					effP, effF, pt, xmeM, xmeI, err := xalMacroFstatsFromPrelude(
+	preTxt,
+	userPaths,
+	fstats,
+	srcShas,
+	srcs,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	nw,
+	ts,
+)
+					return alValues(effP, effF, nil, pt, xmeM, xmeI, err)
+				} else {
+					effP, effF, pt, xmeM, xmeI, err := xalPrepareMacroFstatsFull(
+	userPaths,
+	fstats,
+	srcShas,
+	srcs,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	nw,
+	ts,
+)
+					return alValues(effP, effF, func() any { if (alLen(pt) == 0) { return srcMap }; return nil }(), pt, xmeM, xmeI, err)
+				}
+			}
+		}
 	}
 }
 
@@ -716,7 +1361,7 @@ func xalExtractMacroPrelude(srcs XalStrlist, compilerBin string, cacheDir string
 	}
 }
 
-// Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
+// Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel, using narrow per-unit keys.
 // !caps: (!io !fs !exec !actors !try)
 func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, compKey string, cacheDir string, compilerBin string, secret string, nw int64, ts string) (any, any, any, any, any, any) {
 	if (alLen(preTxt) == 0) {
@@ -743,6 +1388,7 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVe
 			return nil, nil, "", map[any]any{}, map[any]any{}, alCat("Failed writing macro prelude cache: ", prePath)
 		} else {
 			pmset := xalPreludeMacroNames(preTxt)
+			preParts := xalSplitPrelude(preTxt, preSha)
 			jobs, entries := xalXmeCollectLoop(
 	fstats,
 	srcShas,
@@ -750,6 +1396,7 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVe
 	pmset,
 	prePath,
 	preSha,
+	preParts,
 	compKey,
 	cacheDir,
 	compilerBin,
@@ -773,69 +1420,63 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVe
 	}
 }
 
-// When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
-// affected units in parallel (.xme).
+// Fallback whole-manifest prelude extraction (used only when a unit has cross-unit macro helpers/generators).
 // !caps: (!io !fs !exec !actors !try)
-func xalPrepareMacroFstats(userPaths XalStrlist, fstats XalVeclist, compKey string, cacheDir string, compilerBin string, secret string, nw int64) any {
-	hasMac, herr := xalAnyHasDefmacroLoop(fstats)
-	if alTruthy(herr) {
-		return alValues(nil, nil, "", map[any]any{}, map[any]any{}, herr)
-	} else if (hasMac == nil) {
-		return alValues(userPaths, fstats, "", map[any]any{}, map[any]any{}, nil)
+func xalPrepareMacroFstatsFull(userPaths XalStrlist, fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, compKey string, cacheDir string, compilerBin string, secret string, nw int64, ts string) (any, any, any, any, any, any) {
+	memoPath := xalPreludeMemoPath(cacheDir, compKey, srcShas)
+	memo := xalReadAuthentic(secret, memoPath)
+	if (!(memo == nil)) {
+		return xalMacroFstatsFromPrelude(
+			memo,
+			userPaths,
+			fstats,
+			srcShas,
+			srcs,
+			compKey,
+			cacheDir,
+			compilerBin,
+			secret,
+			nw,
+			ts,
+		)
 	} else {
-		srcShas, srcs, cerr := xalPackageUnitSrcsLoop(fstats, nil, nil)
-		if alTruthy(cerr) {
-			return alValues(nil, nil, "", map[any]any{}, map[any]any{}, cerr)
+		preTxt, perr := xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts)
+		if alTruthy(perr) {
+			return nil, nil, "", map[any]any{}, map[any]any{}, perr
 		} else {
-			ts := alStr(sysTimeNs())
-			memoPath := xalPreludeMemoPath(cacheDir, compKey, srcShas)
-			memo := xalReadAuthentic(secret, memoPath)
-			if (!(memo == nil)) {
-				return xalMacroFstatsFromPrelude(
-					memo,
-					userPaths,
-					fstats,
-					srcShas,
-					srcs,
-					compKey,
-					cacheDir,
-					compilerBin,
-					secret,
-					nw,
-					ts,
-				)
+			mw := xaTry(
+				func() any {
+					return xalAtomicWriteAuthTs(secret, preTxt, memoPath, 420, "xmq", ts)
+				},
+			)
+			if (alEq(alAt(mw, 0), alSym("ok")) && alTruthy(alAt(mw, 1))) {
+				_ = nil
 			} else {
-				preTxt, perr := xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts)
-				if alTruthy(perr) {
-					return alValues(nil, nil, "", map[any]any{}, map[any]any{}, perr)
-				} else {
-					mw := xaTry(
-						func() any {
-							return xalAtomicWriteAuthTs(secret, preTxt, memoPath, 420, "xmq", ts)
-						},
-					)
-					if (alEq(alAt(mw, 0), alSym("ok")) && alTruthy(alAt(mw, 1))) {
-						_ = nil
-					} else {
-						xalCleanupAtomicTmps(memoPath, "xmq", ts)
-					}
-					return xalMacroFstatsFromPrelude(
-						preTxt,
-						userPaths,
-						fstats,
-						srcShas,
-						srcs,
-						compKey,
-						cacheDir,
-						compilerBin,
-						secret,
-						nw,
-						ts,
-					)
-				}
+				xalCleanupAtomicTmps(memoPath, "xmq", ts)
 			}
+			return xalMacroFstatsFromPrelude(
+				preTxt,
+				userPaths,
+				fstats,
+				srcShas,
+				srcs,
+				compKey,
+				cacheDir,
+				compilerBin,
+				secret,
+				nw,
+				ts,
+			)
 		}
 	}
+}
+
+// When any manifest file has a defmacro, extract (or reuse per-unit slices) shared macro prelude (.xmp) and expand only
+// affected units in parallel (.xme).
+// !caps: (!io !fs !exec !actors !try)
+func xalPrepareMacroFstats(userPaths XalStrlist, fstats XalVeclist, compKey string, cacheDir string, compilerBin string, secret string, nw int64) (any, any, any, any, any, any) {
+	effP, effF, _, preTxt, xmeM, xmeI, err := xalPrepareMacroFstatsWith(userPaths, fstats, nil, compKey, cacheDir, compilerBin, secret, nw)
+	return effP, effF, preTxt, xmeM, xmeI, err
 }
 
 // Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
@@ -2116,7 +2757,95 @@ func xalPreflightAndKey(cacheDir string, outElf string, target string, tcMode st
 	}
 }
 
-// Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
+// Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+func xalCompilerBuildModeEx(tcMode string, verifyIr bool, fpc string, o2 bool, acrMode string, a64Lse string) string {
+	m0 := xalCompilerBuildMode(tcMode, verifyIr, fpc)
+	m1 := func() any { if alTruthy(o2) { return alCat(m0, "+O2") }; return m0 }()
+	m2 := func() any {
+		if alEqual(acrMode, "acr") {
+			return alCat(m1, "+acr")
+		} else if alEqual(acrMode, "acr-coop") {
+			return alCat(m1, "+acr-coop")
+		} else {
+			return m1
+		}
+	}()
+	return xalCompilerBuildModeLse(m2, a64Lse)
+}
+
+// Detect the `+O2` optimization suffix in a compiler build mode.
+func xalO2ModeP(mode string) bool {
+	return (stringFind(mode, "+O2", 0) >= 0)
+}
+
+// Recover the ACR runtime mode (`"acr-coop"`, `"acr"`, or `""`) from a compiler build mode.
+func xalAcrModeOf(mode string) string {
+	if (stringFind(mode, "+acr-coop", 0) >= 0) {
+		return "acr-coop"
+	} else if (stringFind(mode, "+acr", 0) >= 0) {
+		return "acr"
+	} else {
+		return ""
+	}
+}
+
+// Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+// local
+func xalA64LseDdFlag(mode string) any {
+	if (stringFind(mode, "+no-a64-lse", 0) >= 0) {
+		return "--no-a64-lse"
+	} else if (stringFind(mode, "+a64-lse", 0) >= 0) {
+		return "--a64-lse"
+	} else {
+		return nil
+	}
+}
+
+// Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
+func xalBuildDdFlagsExt(mode string) XalStrlist {
+	acr := xalAcrModeOf(mode)
+	lse := xalA64LseDdFlag(mode)
+	return append(
+		func() any { if alTruthy(xalVerifyIrModeP(mode)) { return []any{"--verify-ir"} }; return nil }(),
+		append(
+			func() any { if (stringFind(mode, "+fp-contract=fast", 0) >= 0) { return []any{"--fp-contract=fast"} }; return nil }(),
+			append(
+				func() any { if alTruthy(xalO2ModeP(mode)) { return []any{"-O2"} }; return nil }(),
+				append(
+					func() any {
+						if alEqual(acr, "acr") {
+							return []any{"--acr"}
+						} else if alEqual(acr, "acr-coop") {
+							return []any{"--acr-coop"}
+						} else {
+							return nil
+						}
+					}(),
+					func() any { if alTruthy(lse) { return []any{lse} }; return nil }(),
+				),
+			),
+		),
+	)
+}
+
+// Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
+func xalRtAcrKey(target string, compKey string, compBytes any) string {
+	if stringp(compBytes) {
+		return xalHash16Multi([]any{xalCacheFormatVer(), target, "acr-rt1", sha256(compBytes)})
+	} else {
+		return compKey
+	}
+}
+
+// Probe before using the post-delimiter flag that older compilers would silently ignore.
+// local
+// !caps: !exec
+func xalCompilerVerifyIrP(compiler string) bool {
+	r := sysExec([]any{compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"}, "")
+	return ((alHead(r) == 0) && alEqual(nth(1, r), "t\n"))
+}
+
+// Build with a compiler mode that encodes typechecking and optional IR verification for the cache.
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any, tcMode any) any {
 	ntgt := xalNormTarget(func() any { if ((target == nil) || alEqual(target, "")) { return "x86_64-linux" }; return target }())
@@ -2262,7 +2991,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 					}
 				}(),
 			),
-			bj0(func() any { if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) { return []any{[]any{alSym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000, secret}} }; return nil }()),
+			bj0(func() any { if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) { return []any{[]any{alSym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000, secret, tcMode}} }; return nil }()),
 			baseJobs(func() any { if alTruthy(rtSeqJob) { return alCons(rtSeqJob, bj0) }; return bj0 }()),
 			func() any {
 				_, _ = xalXifCollectLoopWith(
@@ -2344,14 +3073,26 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 					nw,
 				),
 			),
+			sovr(xalStdlibOverrides(sums, gmap0, map[any]any{})),
 			ictx(
 				xalXifWithPins(
-					xalXifContext(imap, nUser, xalStdlibOverrides(sums, gmap0, map[any]any{})),
+					xalXifContext(imap, nUser, xalSigStdlibOverrides(0, nUser, imap, gmap0, sovr)),
 					xalDbasePins(imap0, nUser),
 				),
 			),
-			gmap(xalXifSeedGmap(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), gmap1)),
-			cmap2(xalXifSeedImplCaps(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), cmap)),
+			func() any {
+				_, _, _ = xalSigOverrideSigs(
+				mapKeys(alAt(ictx, 2)),
+				alAt(ictx, 2),
+				alAt(ictx, 4),
+				sovr,
+				xalXifSeedGmap(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), gmap1),
+				umap,
+				cmap,
+			)
+				return nil
+			}(),
+			cmap2(xalXifSeedImplCaps(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), cmap1)),
 			raws0(
 				func() any {
 					m0 := func() any { if alTruthy(rtRaw) { return alPut(map[any]any{}, rtX2, rtRaw) }; return map[any]any{} }()
@@ -2369,7 +3110,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 				hashes,
 				sizes,
 				sums,
-				[]any{compilerBin, compKey, cacheDir, gmap, umap, cmap2, secret, ictx, alCons(target, tcMode)},
+				[]any{compilerBin, compKey, cacheDir, gmap, umap2, cmap2, secret, ictx, alCons(target, tcMode)},
 				raws0,
 			)
 				return nil
@@ -2410,20 +3151,105 @@ func xalPipeFail(err any) []any {
 	return []any{nil, nil, 0, 0, err, nil}
 }
 
-// Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
 // !caps: (!io !fs !exec !actors !try)
-func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any, tcMode any) any {
-	rtX2 := xalPathJoin(cacheDir, alCat("_runtime_", compKey, ".xao2"))
+func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compBytes any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any, tcMode any) any {
+	if (alTruthy(isA64) && (!(alEqual(xalAcrModeOf(tcMode), "")))) {
+		return xalFailStaged(
+			stageInfo,
+			"--acr / --acr-coop in alien-link is currently supported for x86_64-linux only",
+		)
+	} else if (alTruthy(isA64) && alTruthy(xalO2ModeP(tcMode))) {
+		return xalFailStaged(stageInfo, "-O2 in alien-link is currently supported for x86_64-linux only")
+	} else if (alTruthy(xalVerifyIrModeP(tcMode)) && (!alTruthy(xalCompilerVerifyIrP(compilerBin)))) {
+		return xalFailStaged(stageInfo, "Compiler does not support --verify-ir")
+	} else {
+		return xalRunMissBuildChecked(
+			userPaths,
+			fstats,
+			srcMap,
+			mkey,
+			planPath,
+			manifestPath,
+			outElf,
+			compilerBin,
+			compBytes,
+			compKey,
+			compilerLabel,
+			secret,
+			target,
+			isA64,
+			cacheDir,
+			nw,
+			bssSize,
+			tTot0,
+			tScan0,
+			stageInfo,
+			tcMode,
+		)
+	}
+}
+
+// Execute the object pipeline with the accepted compiler and save the authenticated plan.
+// local
+// !caps: (!io !fs !exec !actors !try)
+func xalRunMissBuildChecked(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compBytes any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any, tcMode any) any {
+	acrP := (!(alEqual(xalAcrModeOf(tcMode), "")))
+	rtX2 := func() any { if alTruthy(acrP) { return xalPathJoin(cacheDir, alCat("_runtime_acr_", xalRtAcrKey(target, compKey, compBytes), ".xao2")) }; return xalPathJoin(cacheDir, alCat("_runtime_", compKey, ".xao2")) }()
 	rtRaw := xalReadAuthentic(secret, rtX2)
 	rtHit := (!(rtRaw == nil))
 	rtEntry := func() any {
 		if alEqual(target, "aarch64-linux") {
 			return "xa-compile-rt-xao-a64"
+		} else if alTruthy(acrP) {
+			return "xa-compile-rt-acr-xao-air-x64"
 		} else {
 			return "xa-compile-rt-xao-air-x64"
 		}
 	}()
-	rtJob := func() any { if (!alTruthy(rtHit)) { return []any{alSym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000, secret} }; return nil }()
+	rtBmode := func() any {
+		if alTruthy(isA64) {
+			if (stringFind(tcMode, "+no-a64-lse", 0) >= 0) {
+				return "+no-a64-lse"
+			} else if (stringFind(tcMode, "+a64-lse", 0) >= 0) {
+				return "+a64-lse"
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}()
+	rtJob := func() any {
+		if (!alTruthy(rtHit)) {
+			if alTruthy(rtBmode) {
+				return []any{
+					alSym("base"),
+					compilerBin,
+					rtEntry,
+					func() any { if alTruthy(acrP) { return "_runtime_acr" }; return "_runtime" }(),
+					cacheDir,
+					rtX2,
+					200000,
+					secret,
+					rtBmode,
+				}
+			} else {
+				return []any{
+					alSym("base"),
+					compilerBin,
+					rtEntry,
+					func() any { if alTruthy(acrP) { return "_runtime_acr" }; return "_runtime" }(),
+					cacheDir,
+					rtX2,
+					200000,
+					secret,
+				}
+			}
+		} else {
+			return nil
+		}
+	}()
 	rtPid := func() any { if (alTruthy(rtJob) && (nw > 1)) { return spawn(xalRtCompileWorker, []any{self(), rtJob}) }; return nil }()
 	rtSeqJob := func() any { if (alTruthy(rtJob) && (nw <= 1)) { return rtJob }; return nil }()
 	pres := xalT21aRunPipe(
@@ -2510,6 +3336,7 @@ func xalRunMissWithCompiler(userPaths any, fstats any, srcMap any, mkey any, pla
 			manifestPath,
 			outElf,
 			compilerBin,
+			compBytes,
 			compKey,
 			compilerLabel,
 			secret,
@@ -2537,6 +3364,7 @@ func xalRunMissWithCompiler(userPaths any, fstats any, srcMap any, mkey any, pla
 				manifestPath,
 				outElf,
 				cachedSnap,
+				compBytes,
 				compKey,
 				compilerLabel,
 				secret,
@@ -2571,6 +3399,7 @@ func xalRunMissWithCompiler(userPaths any, fstats any, srcMap any, mkey any, pla
 	manifestPath,
 	outElf,
 	snapshot,
+	compBytes,
 	compKey,
 	compilerLabel,
 	secret,
@@ -3245,6 +4074,62 @@ func xalXifSeedImplCaps(names XalStrlist, smap XalVecmap, cmap XalIntmap) XalInt
 				}
 			}(),
 		)
+	}
+}
+
+// Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+// generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+// time like a top-level `def`, but only the `def` reaches the source scan's override set.
+func xalSigStdlibOverrides(i int64, n int64, imap XalIdxvecmap, std XalIntmap, acc XalStrset) XalStrset {
+	if (i >= n) {
+		return acc
+	} else {
+		return xalSigStdlibOverrides(
+			alWrap((i + 1)),
+			n,
+			imap,
+			std,
+			xalSigOverridesOf(alAt(alGet(imap, i), 2), std, acc),
+		)
+	}
+}
+
+// One unit's signature loop of `xal-sig-stdlib-overrides`.
+func xalSigOverridesOf(sigs XalVeclist, std XalIntmap, acc XalStrset) XalStrset {
+	if (sigs == nil) {
+		return acc
+	} else {
+		low := stringDowncase(alAt(alHead(sigs), 0))
+		return xalSigOverridesOf(
+			alTail(sigs),
+			std,
+			func() any { if alHas(std, low) { return alPut(acc, low, true) }; return acc }(),
+		)
+	}
+}
+
+// Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+// own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+// so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+func xalSigOverrideSigs(names XalStrlist, smap XalVecmap, ovr XalStrset, sovr XalStrset, gmap XalIntmap, umap XalIntmap, cmap XalIntmap) (any, any, any) {
+	if (names == nil) {
+		return gmap, umap, cmap
+	} else {
+		nm := alHead(names)
+		low := stringDowncase(nm)
+		if (alHas(ovr, low) && (!(alHas(sovr, low)))) {
+			return xalSigOverrideSigs(
+				alTail(names),
+				smap,
+				ovr,
+				sovr,
+				alPut(gmap, nm, alAt(alGet(smap, nm), 1)),
+				func() any { if alHas(umap, nm) { return alDel(umap, nm) }; return umap }(),
+				xalT18cDelBor(func() any { if alHas(cmap, nm) { return alDel(cmap, nm) }; return cmap }(), nm),
+			)
+		} else {
+			return xalSigOverrideSigs(alTail(names), smap, ovr, sovr, gmap, umap, cmap)
+		}
 	}
 }
 

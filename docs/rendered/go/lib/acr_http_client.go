@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 19 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 25 fns, 2 structs | 15 effectful]
 package acr_http_client
 
 // Alien semantics helpers used below
@@ -188,7 +188,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_client
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
 
 // import acr_net as net
 
@@ -709,6 +709,248 @@ func httpsFetchDialImpl[K any, U any](dialIp string, port int64, sni string, met
 		} else {
 			return tlsExchangeOnce(conn, sni, port, method, reqPath, headers, body, timeoutMs)
 		}
+	}
+}
+
+// Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+// count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+type HttpRespEx struct {
+	Status int64
+	Version string
+	HeaderList []struct{ Head string; Tail string }
+	HeadBytes int64
+	Body string
+	KeepAlive bool
+}
+
+func makeHttprespex(status int64, version string, headerList []struct{ Head string; Tail string }, headBytes int64, body string, keepAlive bool) HttpRespEx {
+	return HttpRespEx{Status: status, Version: version, HeaderList: headerList, HeadBytes: headBytes, Body: body, KeepAlive: keepAlive}
+}
+
+// Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+// EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+type HttpReadEx struct {
+	Tag AlSym
+	Why string
+	Resp *HttpRespEx
+	Rest string
+	Src Dlsrc
+}
+
+func makeHttpreadex(tag AlSym, why string, resp *HttpRespEx, rest string, src Dlsrc) HttpReadEx {
+	return HttpReadEx{Tag: tag, Why: why, Resp: resp, Rest: rest, Src: src}
+}
+
+// HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+// head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+// local
+func exFail(r Dlres, first bool, big AlSym) HttpReadEx {
+	tg := dlresTag(r)
+	return makeHttpreadex(
+		func() any {
+			if alEq(tg, alSym("timeout")) {
+				return alSym("timeout")
+			} else if alEq(tg, alSym("too-large")) {
+				return big
+			} else if (alTruthy(first) && alEq(tg, alSym("eof"))) {
+				return alSym("closed")
+			} else if (alTruthy(first) && alEq(tg, alSym("err"))) {
+				return alSym("reset0")
+			} else if (alEq(tg, alSym("err")) ||
+				alEq(tg, alSym("err-partial")) ||
+				alEq(tg, alSym("eof")) ||
+				alEq(tg, alSym("eof-partial"))) {
+				return alSym("reset")
+			} else {
+				return alSym("protocol")
+			}
+		}(),
+		dlresData(r),
+		nil,
+		"",
+		dlresSrc(r),
+	)
+}
+
+// Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order.
+// local
+func rawHeaderList(blk string, i int64, n int64, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		e0 := stringFind(blk, "\r\n", i)
+		e := func() any { if ((e0 < 0) || (e0 > n)) { return n }; return e0 }()
+		c := bytesFindByte(blk, i, 58)
+		return rawHeaderList(
+			blk,
+			alWrap((e + 2)),
+			n,
+			func() any { if ((c < 0) || (c > e)) { return acc }; return alCons(alCons(alSub(blk, i, c), httpTrimOws(alSub(blk, alWrap((c + 1)), e))), acc) }(),
+		)
+	}
+}
+
+// One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+// interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+// cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+// !caps: !io
+func readHttpResponseEx(s Dlsrc, buf string, method string, dl int64, maxHead int64, maxBody int64) HttpReadEx {
+	return respExLoop(s, buf, method, dl, maxHead, maxBody, 0, 0)
+}
+
+// read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection).
+// !caps: !io
+func tlsReadHttpResponseEx(conn tls.Tlsconnection, buf string, method string, dl int64, maxHead int64, maxBody int64) HttpReadEx {
+	return readHttpResponseEx(dltls(conn), buf, method, dl, maxHead, maxBody)
+}
+
+// Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed.
+// local
+// !caps: !io
+func respExLoop(s Dlsrc, buf string, method string, dl int64, maxHead int64, maxBody int64, used int64, n int64) HttpReadEx {
+	hr := func() any { if (alWrap((maxHead - used)) < 4) { return makeDlres(alSym("too-large"), "head too large", "", s) }; return readHeaderRangeDl(s, buf, "\r\n\r\n", alWrap((alWrap((maxHead - used)) - 4)), dl) }()
+	if (!(alEq(dlresTag(hr), alSym("ok")))) {
+		return exFail(hr, (used == 0), alSym("head-too-large"))
+	} else {
+		blk := dlresData(hr)
+		s1 := dlresSrc(hr)
+		fc0 := stringFind(blk, "\r\n", 0)
+		fc := func() any { if (fc0 < 0) { return alLen(blk) }; return fc0 }()
+		hs := func() any { if (fc0 < 0) { return alLen(blk) }; return alWrap((fc0 + 2)) }()
+		sl := func() any { if alTruthy(httpHeadFramingOkP(blk)) { return parseStatusLine(alSub(blk, 0, fc)) }; return []any{alSym("err"), "invalid header framing", 0, ""} }()
+		hm := httpParseHeaders(blk, hs, alLen(blk))
+		st := alAt(sl, 2)
+		if ((!(alEq(alAt(sl, 0), alSym("ok")))) || (hm == nil)) {
+			return makeHttpreadex(alSym("protocol"), "malformed response head", nil, "", s1)
+		} else if (st == 101) {
+			return makeHttpreadex(alSym("protocol"), "switching-protocols", nil, "", s1)
+		} else if ((st >= 100) && (st < 200)) {
+			if (n >= 8) {
+				return makeHttpreadex(alSym("head-too-large"), "too many interim heads", nil, "", s1)
+			} else {
+				return respExLoop(
+					s1,
+					dlresRest(hr),
+					method,
+					dl,
+					maxHead,
+					maxBody,
+					alWrap((used + alWrap((alLen(blk) + 4)))),
+					alWrap((n + 1)),
+				)
+			}
+		} else {
+			return respExBody(
+				s1,
+				dlresRest(hr),
+				method,
+				dl,
+				maxBody,
+				alAt(sl, 1),
+				st,
+				hm,
+				rawHeaderList(blk, hs, alLen(blk), nil),
+				alWrap((alLen(blk) + 4)),
+			)
+		}
+	}
+}
+
+// Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+// a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+// local
+// !caps: !io
+func respExBody(s Dlsrc, rest string, method string, dl int64, maxBody int64, ver string, status int64, hm Httpheaders, hl []struct{ Head string; Tail string }, hb int64) HttpReadEx {
+	hasTe := alHas(hm, "transfer-encoding")
+	hasCl := alHas(hm, "content-length")
+	te0 := func() any { if alTruthy(hasTe) { return alGet(hm, "transfer-encoding") }; return "" }()
+	te := func() any { if stringp(te0) { return te0 }; return "" }()
+	cl0 := func() any { if alTruthy(hasCl) { return alGet(hm, "content-length") }; return "" }()
+	cl := func() any { if stringp(cl0) { return httpParseNonnegInt(cl0) }; return -1 }()
+	noBody := (alEqual(method, "HEAD") ||
+		(status == 204) ||
+		(status == 304) ||
+		(alEqual(method, "CONNECT") && (status >= 200) && (status < 300)))
+	br := func() any {
+		if alTruthy(noBody) {
+			return makeDlres(alSym("ok"), "", rest, s)
+		} else if (alTruthy(hasTe) && alTruthy(hasCl)) {
+			return makeDlres(alSym("bad"), "transfer-encoding with content-length", "", s)
+		} else if alTruthy(hasTe) {
+			if alEqual(httpAsciiLower(httpTrimOws(te)), "chunked") {
+				return readChunkedLoopDl(s, rest, maxBody, dl, 0, nil)
+			} else {
+				return makeDlres(alSym("bad"), "unsupported transfer encoding", "", s)
+			}
+		} else if (alTruthy(hasCl) && (cl < 0)) {
+			return makeDlres(alSym("bad"), "invalid content length", "", s)
+		} else if (alTruthy(hasCl) && (cl > maxBody)) {
+			return makeDlres(alSym("too-large"), "body too large", "", s)
+		} else if alTruthy(hasCl) {
+			return readExactLoopDl(s, rest, cl, dl)
+		} else {
+			return readUntilEofDl(
+				s,
+				func() any { if alEqual(rest, "") { return nil }; return []any{rest} }(),
+				alLen(rest),
+				maxBody,
+				dl,
+			)
+		}
+	}()
+	if (!(alEq(dlresTag(br), alSym("ok")))) {
+		return exFail(br, nil, alSym("body-too-large"))
+	} else {
+		return makeHttpreadex(
+			alSym("ok"),
+			"",
+			makeHttprespex(
+				status,
+				ver,
+				hl,
+				hb,
+				dlresData(br),
+				alAnd(
+					(!alTruthy(noBody)),
+					func() any {
+						return alAnd(
+							(!(alEqual(method, "CONNECT"))),
+							func() any {
+								return alAnd(
+									alOr(hasTe, func() any { return hasCl }),
+									func() any {
+										return alAnd(
+											(alLen(dlresRest(br)) == 0),
+											func() any {
+												return alAnd(
+													(!(alTruthy(hasTe) && alEqual(ver, "HTTP/1.0"))),
+													func() any {
+														return alAnd(
+															func() any {
+																_ = dlresSrc(br)
+																if false {
+																	return (alLen(tls.acrTlsReadAhead(c)) == 0)
+																}
+																return true
+															}(),
+															func() any {
+																return httpShouldKeepAliveP(ver, hm)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				),
+			),
+			dlresRest(br),
+			dlresSrc(br),
+		)
 	}
 }
 

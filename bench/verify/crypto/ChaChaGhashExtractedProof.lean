@@ -7,12 +7,11 @@ import ChaChaGhashAesProofs
   including the 61-bit fixnum bounds and both inverse laws. The 20-round composition uses the RFC
   round schedule from ChaChaGhashAesProofs; block I/O and round scheduling are not extracted.
 
-  For GHASH, the extraction reduces every degree-at-most-254 polynomial product to its exact
-  remainder modulo x^128 + x^7 + x^2 + x + 1 in NIST bit order. The proof uses a symbolic fixnum
-  bridge and XOR-linearity to lift the 255 kernel-checked basis cases. The extracted multiplier
-  has universal zero laws and kernel-checked NIST and boundary vectors, but the carry-less
-  Karatsuba multiplication itself is not yet proved equivalent to the polynomial product for
-  all operands. Thus the vectors do not imply universal field laws for the extracted multiplier.
+  For GHASH, the extracted radix-eight leaf and both Karatsuba levels compute the carry-less
+  polynomial product on every pair of 128-bit operands. The extracted reducer then computes
+  the exact remainder modulo x^128 + x^7 + x^2 + x + 1 in NIST bit order. Its proof uses a
+  symbolic fixnum bridge and XOR-linearity to lift the 255 kernel-checked basis cases. The
+  complete multiplication also agrees with NIST SP 800-38D Algorithm 1.
 -/
 
 set_option maxRecDepth 100000
@@ -20,6 +19,7 @@ set_option linter.unusedSimpArgs false
 
 namespace ChaChaGhashExtractedProof
 
+open AlienPrelude
 open ChaChaGhashExtracted
 open ChaChaGhashAesProofs (Q S16 qr invQr qrN qrN_toNat invQr_qr qr_invQr
   rounds chachaInit rfcKey rfcNonce chacha_rfc8439_2_3_2_rounds
@@ -754,6 +754,816 @@ theorem ghash_reduce_exact (p : Nat) (hp : p < 2 ^ 255) : ghashReduceExt p = rev
     rw [show 254 - (254 - j) = j by omega, monomial_reflect] at h
     simpa only [hb, ite_true] using h
 
+
+/-! ## Carry-less polynomial multiplication -/
+
+/-- Multiply by the low `n` coefficients of `y` over GF(2), with bit zero as the constant term. -/
+def polyProduct (n x y : Nat) : Nat :=
+  xsum (fun j => if y.testBit j then x <<< j else 0) n
+
+private theorem poly_zero_right (n x : Nat) : polyProduct n x 0 = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    change polyProduct n x 0 ^^^ (if (0 : Nat).testBit n then x <<< n else 0) = 0
+    simp [ih]
+
+private theorem poly_xor_left (n a b y : Nat) :
+    polyProduct n (a ^^^ b) y = polyProduct n a y ^^^ polyProduct n b y := by
+  unfold polyProduct
+  rw [← ChaChaGhashAesProofs.xsum_xor]
+  apply xsum_congr
+  intro j _
+  cases y.testBit j <;> simp [Nat.shiftLeft_xor_distrib]
+
+private theorem poly_xor_right (n x a b : Nat) :
+    polyProduct n x (a ^^^ b) = polyProduct n x a ^^^ polyProduct n x b := by
+  unfold polyProduct
+  rw [← ChaChaGhashAesProofs.xsum_xor]
+  apply xsum_congr
+  intro j _
+  simp only [Nat.testBit_xor]
+  cases a.testBit j <;> cases b.testBit j <;> simp
+
+private theorem poly_shift_left (n x y k : Nat) :
+    polyProduct n (x <<< k) y = polyProduct n x y <<< k := by
+  unfold polyProduct
+  rw [xsum_lin (· <<< k) (fun _ _ => Nat.shiftLeft_xor_distrib) (Nat.zero_shiftLeft _)]
+  apply xsum_congr
+  intro j _
+  cases y.testBit j <;> simp [Nat.shiftLeft_add, Nat.add_comm, ← Nat.shiftLeft_add]
+
+private theorem poly_step (n x y : Nat) :
+    polyProduct (n + 1) x y =
+      (if y.testBit 0 then x else 0) ^^^ (polyProduct n x (y >>> 1) <<< 1) := by
+  induction n with
+  | zero => simp [polyProduct, xsum]
+  | succ n ih =>
+    change (polyProduct (n + 1) x y ^^^ (if y.testBit (n + 1) then x <<< (n + 1) else 0)) = _
+    change _ = _ ^^^ ((polyProduct n x (y >>> 1) ^^^
+      (if (y >>> 1).testBit n then x <<< n else 0)) <<< 1)
+    rw [ih, Nat.shiftLeft_xor_distrib, ← Nat.xor_assoc, Nat.testBit_shiftRight, Nat.add_comm 1 n]
+    congr 1
+    by_cases h : y.testBit (n + 1) <;> simp [h, Nat.shiftLeft_add]
+
+private theorem poly_width (m n x y : Nat) (hm : y < 2 ^ m) (hmn : m ≤ n) :
+    polyProduct n x y = polyProduct m x y := by
+  induction n with
+  | zero => rw [show m = 0 by omega]
+  | succ n ih =>
+    by_cases h : m ≤ n
+    · change polyProduct n x y ^^^ (if y.testBit n then x <<< n else 0) = _
+      rw [ih h, Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hm (Nat.pow_le_pow_right (by decide) h))]
+      simp
+    · rw [show m = n + 1 by omega]
+
+private theorem poly_shift_right (n x y k : Nat) :
+    polyProduct (n + k) x (y <<< k) = polyProduct n x y <<< k := by
+  induction k with
+  | zero => simp
+  | succ k ih =>
+    rw [Nat.add_succ, poly_step, Nat.shiftLeft_add y k 1]
+    have h : ((y <<< k) <<< 1) >>> 1 = y <<< k := by
+      simp [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
+    have hb : ((y <<< k) <<< 1).testBit 0 = false := by simp
+    rw [h, ih, hb]
+    simp only [Bool.false_eq_true, ite_false, Nat.zero_xor, ← Nat.shiftLeft_add]
+
+private theorem poly_split (n k x y : Nat) :
+    polyProduct (n + k) x y = polyProduct k x (y % 2 ^ k) ^^^
+      (polyProduct n x (y >>> k) <<< k) := by
+  have splitY : y % 2 ^ k ^^^ ((y >>> k) <<< k) = y := by
+    apply Nat.eq_of_testBit_eq
+    intro i
+    simp only [Nat.testBit_xor, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+    by_cases h : i < k
+    · simp [h, show ¬ k ≤ i by omega]
+    · simp [h, show i ≥ k by omega, show k + (i - k) = i by omega]
+  conv => lhs; rw [← splitY]
+  rw [poly_xor_right, poly_shift_right, poly_width k (n + k) x _ (Nat.mod_lt _ (Nat.two_pow_pos _)) (by omega)]
+
+private theorem poly_lt (n m x y : Nat) (hx : x < 2 ^ m) : polyProduct n x y < 2 ^ (m + n - 1) := by
+  apply ChaChaGhashAesProofs.xsum_lt
+  intro j hj
+  split
+  · rw [Nat.shiftLeft_eq, show m + n - 1 = m + j + (n - 1 - j) by omega, Nat.pow_add]
+    calc
+      x * 2 ^ j < 2 ^ m * 2 ^ j := Nat.mul_lt_mul_of_pos_right hx (Nat.two_pow_pos _)
+      _ ≤ 2 ^ (m + j) * 2 ^ (n - 1 - j) := by
+        rw [Nat.pow_add]
+        exact Nat.le_mul_of_pos_right _ (Nat.two_pow_pos _)
+  · exact Nat.two_pow_pos _
+
+/-! ### The radix-eight 32-by-16 leaf -/
+
+/-- A base-eight digit, using blocks of three binary coefficients. -/
+private def digit8 (x i : Nat) : Nat := (x / 8 ^ i) % 8
+
+private theorem digit8_succ (x i : Nat) : digit8 x (i + 1) = digit8 (x / 8) i := by
+  simp only [digit8, Nat.div_div_eq_div_mul, Nat.pow_succ, Nat.mul_comm (8 ^ i) 8]
+
+private theorem digit8_add (x y : Nat) (h : ∀ i, digit8 x i + digit8 y i < 8) (i : Nat) :
+    digit8 (x + y) i = digit8 x i + digit8 y i := by
+  have h0 : x % 8 + y % 8 < 8 := by simpa [digit8] using h 0
+  induction i generalizing x y with
+  | zero => simp [digit8, Nat.add_mod x y 8, Nat.mod_eq_of_lt h0]
+  | succ i ih =>
+    have hd : (x + y) / 8 = x / 8 + y / 8 := by omega
+    rw [digit8_succ, digit8_succ, digit8_succ, hd]
+    exact ih _ _ (fun j => by simpa only [← digit8_succ] using h (j + 1)) (h (1 : Nat))
+
+private theorem digit8_shl_zero (x : Nat) : digit8 (x <<< 3) 0 = 0 := by
+  rw [Nat.shiftLeft_eq]
+  simp [digit8]
+
+private theorem digit8_shl_succ (x i : Nat) : digit8 (x <<< 3) (i + 1) = digit8 x i := by
+  rw [digit8_succ, Nat.shiftLeft_eq]
+  simp
+
+private theorem bit_digit8 (x i : Nat) :
+    x.testBit (3 * i) = decide (digit8 x i % 2 = 1) := by
+  rw [Nat.testBit_eq_decide_div_mod_eq, digit8, Nat.pow_mul, Nat.mod_mod_of_dvd _ (by decide : 2 ∣ 8)]
+
+private theorem poly_radix_step (n x y : Nat) (hy : y % 8 ≤ 1) :
+    polyProduct (3 * (n + 1)) x y =
+      (if y % 8 = 1 then x else 0) ^^^ (polyProduct (3 * n) x (y / 8) <<< 3) := by
+  have h0 : y.testBit 0 = decide (y % 8 = 1) := by
+    rw [Nat.testBit_zero]
+    by_cases h : y % 8 = 1
+    · simp [h, show y % 2 = 1 by omega]
+    · simp [h, show y % 2 = 0 by omega]
+  have h1 : (y >>> 1).testBit 0 = false := by
+    rw [Nat.testBit_shiftRight, Nat.testBit_eq_decide_div_mod_eq]
+    exact decide_eq_false (by omega)
+  have h2 : ((y >>> 1) >>> 1).testBit 0 = false := by
+    rw [Nat.testBit_shiftRight, Nat.testBit_shiftRight, Nat.testBit_eq_decide_div_mod_eq]
+    exact decide_eq_false (by omega)
+  rw [show 3 * (n + 1) = 3 * n + 1 + 1 + 1 by omega, poly_step, poly_step, poly_step, h0, h1, h2]
+  simp [Nat.shiftRight_add, ← Nat.shiftLeft_add, Nat.shiftRight_eq_div_pow, Nat.div_div_eq_div_mul]
+
+/-- The radix-eight multiplication has at most `n` summands in each digit. For `n < 8`, each
+digit retains its parity independently, exactly the corresponding carry-less coefficient. -/
+private theorem radix_product (n x y : Nat) (hn : n < 8) (hy : y < 8 ^ n)
+    (sx : ∀ i, digit8 x i ≤ 1) (sy : ∀ i, digit8 y i ≤ 1) :
+    (∀ i, digit8 (x * y) i ≤ n) ∧
+    (∀ i, (x * y).testBit (3 * i) = (polyProduct (3 * n) x y).testBit (3 * i)) := by
+  induction n generalizing y with
+  | zero =>
+    have : y = 0 := by simpa using hy
+    subst y
+    simp [poly_zero_right, digit8]
+  | succ n ih =>
+    have hy0 : y % 8 ≤ 1 := by simpa [digit8] using sy 0
+    have hy' : y / 8 < 8 ^ n := by
+      rw [Nat.div_lt_iff_lt_mul (by decide), ← Nat.pow_succ]
+      exact hy
+    obtain ⟨hb, he⟩ := ih (y / 8) (by omega) hy' (fun i => digit8_succ y i ▸ sy (i + 1))
+    let lo := if y % 8 = 1 then x else 0
+    let hi := (x * (y / 8)) <<< 3
+    let ph := polyProduct (3 * n) x (y / 8) <<< 3
+    have hm : x * y = lo + hi := by
+      have e : y = y % 8 + 8 * (y / 8) := by omega
+      conv => lhs; rw [e]
+      simp only [lo, hi, Nat.mul_add, Nat.shiftLeft_eq, Nat.reducePow]
+      have en : x * (8 * (y / 8)) = x * (y / 8) * 8 := by ac_rfl
+      rw [en]
+      by_cases h : y % 8 = 1
+      · simp [h]
+      · simp [h, show y % 8 = 0 by omega]
+    have hl (i : Nat) : digit8 lo i ≤ 1 := by
+      by_cases h : y % 8 = 1
+      · simpa only [lo, h, ite_true] using sx i
+      · simp [lo, h, digit8]
+    have hh (i : Nat) : digit8 hi i ≤ n := by
+      cases i with
+      | zero => simp [hi, digit8_shl_zero]
+      | succ i => simpa only [hi, digit8_shl_succ] using hb i
+    have hbit (i : Nat) : hi.testBit (3 * i) = ph.testBit (3 * i) := by
+      cases i with
+      | zero => simp [hi, ph]
+      | succ i =>
+        simp only [hi, ph, Nat.testBit_shiftLeft, show 3 ≤ 3 * (i + 1) by omega,
+          decide_true, Bool.true_and, show 3 * (i + 1) - 3 = 3 * i by omega, he]
+    have hd i := digit8_add lo hi (fun j => by have := hl j; have := hh j; omega) i
+    refine ⟨fun i => ?_, fun i => ?_⟩
+    · rw [hm, hd]; have := hl i; have := hh i; omega
+    · rw [hm, poly_radix_step _ _ _ hy0]
+      change (lo + hi).testBit (3 * i) = (lo ^^^ ph).testBit (3 * i)
+      rw [Nat.testBit_xor, ← hbit, bit_digit8, hd, bit_digit8 lo, bit_digit8 hi]
+      generalize digit8 lo i = a
+      generalize digit8 hi i = b
+      have parity (z : Nat) : z % 2 = 0 ∨ z % 2 = 1 := by omega
+      rcases parity a with ha | ha <;> rcases parity b with hb | hb <;>
+        simp [Nat.add_mod a b 2, ha, hb]
+
+/-- Mask of the binary coefficient positions congruent to `r` modulo three. -/
+private def stripeMask (r : Nat) : Nat → Nat
+  | 0 => 0
+  | w + 1 => stripeMask r w ^^^ (if w % 3 = r then 2 ^ w else 0)
+
+private theorem stripeMask_bit (w r k : Nat) :
+    (stripeMask r w).testBit k = (decide (k < w) && decide (k % 3 = r)) := by
+  induction w with
+  | zero => simp [stripeMask]
+  | succ w ih =>
+    rw [stripeMask, Nat.testBit_xor, ih]
+    have hb : (if w % 3 = r then 2 ^ w else 0).testBit k =
+        (decide (w % 3 = r) && decide (w = k)) := by
+      by_cases h : w % 3 = r <;> simp [h, Nat.testBit_two_pow]
+    rw [hb]
+    by_cases e : w = k
+    · subst w
+      simp
+    · have h : (k < w + 1) = (k < w) := propext (by omega)
+      simp [e, h]
+
+private def stripe (w r x : Nat) : Nat := x &&& stripeMask r w
+
+private theorem stripe_bit (w r x k : Nat) :
+    (stripe w r x).testBit k = (x.testBit k && (decide (k < w) && decide (k % 3 = r))) := by
+  rw [stripe, Nat.testBit_and, stripeMask_bit]
+
+private theorem stripe_lt (w r x : Nat) : stripe w r x < 2 ^ w := by
+  apply Nat.lt_pow_two_of_testBit
+  intro k hk
+  simp [stripe_bit, show ¬ k < w by omega]
+
+private theorem stripe_xor (w r x y : Nat) : stripe w r (x ^^^ y) = stripe w r x ^^^ stripe w r y := by
+  exact Nat.and_xor_distrib_right
+
+private theorem stripe_split (w x : Nat) (hx : x < 2 ^ w) :
+    stripe w 0 x ^^^ stripe w 1 x ^^^ stripe w 2 x = x := by
+  apply Nat.eq_of_testBit_eq
+  intro k
+  simp only [Nat.testBit_xor, stripe_bit]
+  by_cases h : k < w
+  · have hr : k % 3 = 0 ∨ k % 3 = 1 ∨ k % 3 = 2 := by omega
+    rcases hr with hr | hr | hr <;> cases x.testBit k <;> simp [h, hr]
+  · have hb : x.testBit k = false := Nat.testBit_lt_two_pow
+      (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega)))
+    simp [hb]
+
+private theorem stripe_shift (w r x : Nat) (hr : r < 3) :
+    ((stripe w r x >>> r) <<< r) = stripe w r x := by
+  apply Nat.eq_of_testBit_eq
+  intro k
+  simp only [Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+  by_cases hk : r ≤ k
+  · simp [hk, show r + (k - r) = k by omega]
+  · simp [hk, stripe_bit, show k % 3 ≠ r by omega]
+
+private theorem stripe_shift_bit (w r x k : Nat) (hk : k % 3 ≠ 0) :
+    (stripe w r x >>> r).testBit k = false := by
+  simp [Nat.testBit_shiftRight, stripe_bit, show (r + k) % 3 ≠ r by omega]
+
+private theorem stripe_digits (w r x i : Nat) :
+    digit8 (stripe w r x >>> r) i ≤ 1 := by
+  suffices digit8 (stripe w r x >>> r) i < 2 ^ 1 by omega
+  apply Nat.lt_pow_two_of_testBit
+  intro k hk
+  unfold digit8
+  rw [show 8 ^ i = 2 ^ (3 * i) by rw [Nat.pow_mul]]
+  change (((stripe w r x >>> r) / 2 ^ (3 * i)) % 2 ^ 3).testBit k = false
+  rw [Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
+  by_cases h : k < 3
+  · simp [h, stripe_shift_bit _ _ _ _ (by omega : (k + 3 * i) % 3 ≠ 0)]
+  · simp [h]
+
+private theorem stripe_poly_off (x y r s k : Nat) (hk : k % 3 ≠ (r + s) % 3) :
+    (polyProduct 16 (stripe 32 r x) (stripe 16 s y)).testBit k = false := by
+  unfold polyProduct
+  rw [ChaChaGhashAesProofs.testBit_xsum]
+  have hz : xsum (fun _ => 0) 16 = 0 := by decide
+  rw [xsum_congr _ (fun _ => 0) _ ?_, hz, Nat.zero_testBit]
+  intro j _
+  by_cases hs : j % 3 = s
+  · by_cases ht : (stripe 16 s y).testBit j
+    · rw [ite_eq_left ht, Nat.testBit_shiftLeft]
+      by_cases h : j ≤ k
+      · have hr : (k - j) % 3 ≠ r := by omega
+        simp [stripe_bit, hr]
+      · simp [h]
+    · simp [ht]
+  · simp [stripe_bit, hs]
+
+/-- A stripe of the ordinary integer product retains the carry-less terms of that residue.
+The right input has at most six base-eight digits after its residue shift. -/
+private theorem stripe_product (x y r s : Nat) (hr : r < 3) (hs : s < 3) :
+    stripe 48 ((r + s) % 3) (stripe 32 r x * stripe 16 s y) =
+      polyProduct 16 (stripe 32 r x) (stripe 16 s y) := by
+  apply Nat.eq_of_testBit_eq
+  intro k
+  by_cases hk : k % 3 = (r + s) % 3
+  · by_cases hw : k < 48
+    · simp only [stripe_bit, hk, hw, decide_true, Bool.and_true]
+      let a := stripe 32 r x >>> r
+      let b := stripe 16 s y >>> s
+      have ha : a <<< r = stripe 32 r x := stripe_shift _ _ _ hr
+      have hb : b <<< s = stripe 16 s y := stripe_shift _ _ _ hs
+      have hbnd : b < 8 ^ 6 := by
+        unfold b
+        rw [Nat.shiftRight_eq_div_pow]
+        exact Nat.lt_trans (Nat.lt_of_le_of_lt (Nat.div_le_self ..) (stripe_lt 16 s y)) (by decide)
+      have e := (radix_product 6 a b (by decide) hbnd
+        (stripe_digits _ _ _) (stripe_digits _ _ _)).2
+      rw [← ha, ← hb, ← poly_width 16 (18 + s) _ _ (show b <<< s < 2 ^ 16 by rw [hb]; exact stripe_lt 16 s y) (by omega),
+        poly_shift_right, poly_shift_left, ← Nat.shiftLeft_add]
+      have hm : (a <<< r) * (b <<< s) = (a * b) <<< (r + s) := by
+        simp only [Nat.shiftLeft_eq, Nat.pow_add]
+        ac_rfl
+      rw [hm]
+      by_cases h : r + s ≤ k
+      · have he : k - (r + s) = 3 * ((k - (r + s)) / 3) := by omega
+        simp only [Nat.testBit_shiftLeft, h, decide_true, Bool.true_and]
+        rw [he]
+        exact e _
+      · simp [Nat.testBit_shiftLeft, h]
+    · have hp : polyProduct 16 (stripe 32 r x) (stripe 16 s y) < 2 ^ 47 :=
+        poly_lt _ _ _ _ (stripe_lt 32 r x)
+      have hpk : (polyProduct 16 (stripe 32 r x) (stripe 16 s y)).testBit k = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hp (Nat.pow_le_pow_right (by decide) (by omega)))
+      simp [stripe_bit, hw, hpk]
+  · simp [stripe_bit, hk, stripe_poly_off _ _ _ _ _ hk]
+
+private theorem stripe_or_three (a b c : Nat) :
+    stripe 48 0 a ||| stripe 48 1 b ||| stripe 48 2 c =
+      stripe 48 0 a ^^^ stripe 48 1 b ^^^ stripe 48 2 c := by
+  apply Nat.eq_of_testBit_eq
+  intro k
+  simp only [Nat.testBit_or, Nat.testBit_xor, stripe_bit]
+  have hr : k % 3 = 0 ∨ k % 3 = 1 ∨ k % 3 = 2 := by omega
+  rcases hr with hr | hr | hr <;> simp [hr]
+
+private theorem stripe_product_join (x y : Nat) (hx : x < 2 ^ 32) (hy : y < 2 ^ 16) :
+    let xa := stripe 32 0 x
+    let xb := stripe 32 1 x
+    let xc := stripe 32 2 x
+    let ya := stripe 16 0 y
+    let yb := stripe 16 1 y
+    let yc := stripe 16 2 y
+    stripe 48 0 (xa * ya ^^^ xb * yc ^^^ xc * yb) |||
+      stripe 48 1 (xa * yb ^^^ xb * ya ^^^ xc * yc) |||
+      stripe 48 2 (xa * yc ^^^ xb * yb ^^^ xc * ya) = polyProduct 16 x y := by
+  dsimp only
+  rw [stripe_or_three]
+  simp only [stripe_xor,
+    stripe_product x y 0 0 (by decide) (by decide),
+    stripe_product x y 1 2 (by decide) (by decide),
+    stripe_product x y 2 1 (by decide) (by decide),
+    stripe_product x y 0 1 (by decide) (by decide),
+    stripe_product x y 1 0 (by decide) (by decide),
+    stripe_product x y 2 2 (by decide) (by decide),
+    stripe_product x y 0 2 (by decide) (by decide),
+    stripe_product x y 1 1 (by decide) (by decide),
+    stripe_product x y 2 0 (by decide) (by decide)]
+  conv => rhs; rw [← stripe_split 32 x hx, ← stripe_split 16 y hy]
+  simp only [poly_xor_left, poly_xor_right]
+  ac_rfl
+
+private theorem leaf_mul_bound (a b : Nat) (ha : a < 2 ^ 32) (hb : b < 2 ^ 16) : a * b < 2 ^ 48 := by
+  exact Nat.mul_lt_mul_of_lt_of_lt (c := 2 ^ 32) (d := 2 ^ 16) ha hb
+
+private theorem leaf_mul_cast (a b : Nat) (ha : a < 2 ^ 32) (hb : b < 2 ^ 16) :
+    aFxMulInt (a : Int) (b : Int) = (a * b : Nat) := by
+  have := leaf_mul_bound a b ha hb
+  exact mul_nat _ _ (by omega) (by omega) (by omega)
+
+private theorem leaf_and_cast (a b : Nat) (ha : a < 2 ^ 48) (hb : b < 2 ^ 48) :
+    aFxAndInt (a : Int) (b : Int) = (a &&& b : Nat) := and_nat _ _ (by omega) (by omega)
+
+private theorem leaf_xor_cast (a b : Nat) (ha : a < 2 ^ 48) (hb : b < 2 ^ 48) :
+    aFxXorInt (a : Int) (b : Int) = (a ^^^ b : Nat) := xor_nat _ _ (by omega) (by omega)
+
+private theorem leaf_or_cast (a b : Nat) (ha : a < 2 ^ 48) (hb : b < 2 ^ 48) :
+    aFxOrInt (a : Int) (b : Int) = (a ||| b : Nat) := or_nat _ _ (by omega) (by omega)
+
+private theorem clmul_leaf_stripe (x y : Nat) (hx : x < 2 ^ 32) (hy : y < 2 ^ 16) :
+    clmul_32x16_typed (stripe 32 0 x : Int) (stripe 32 1 x : Int) (stripe 32 2 x : Int) (y : Int) =
+      (polyProduct 16 x y : Int) := by
+  have hy48 : y < 2 ^ 48 := by omega
+  have e0 : aFxAndInt (y : Int) 37449 = (stripe 16 0 y : Int) := leaf_and_cast _ 37449 hy48 (by decide)
+  have e1 : aFxAndInt (y : Int) 9362 = (stripe 16 1 y : Int) := leaf_and_cast _ 9362 hy48 (by decide)
+  have e2 : aFxAndInt (y : Int) 18724 = (stripe 16 2 y : Int) := leaf_and_cast _ 18724 hy48 (by decide)
+  have eo0 (a : Nat) (ha : a < 2 ^ 48) :
+      aFxAndInt (a : Int) 40210710958665 = (stripe 48 0 a : Int) := leaf_and_cast _ 40210710958665 ha (by decide)
+  have eo1 (a : Nat) (ha : a < 2 ^ 48) :
+      aFxAndInt (a : Int) 80421421917330 = (stripe 48 1 a : Int) := leaf_and_cast _ 80421421917330 ha (by decide)
+  have eo2 (a : Nat) (ha : a < 2 ^ 48) :
+      aFxAndInt (a : Int) 160842843834660 = (stripe 48 2 a : Int) := leaf_and_cast _ 160842843834660 ha (by decide)
+  simp only [clmul_32x16_typed, e0, e1, e2, leaf_mul_cast _ _ (stripe_lt 32 ..) (stripe_lt 16 ..)]
+  simp (disch := (repeat' first
+      | apply stripe_lt
+      | apply leaf_mul_bound
+      | apply Nat.xor_lt_two_pow
+      | apply Nat.or_lt_two_pow))
+    only [leaf_xor_cast, eo0, eo1, eo2, leaf_or_cast]
+  exact congrArg (fun n : Nat => (n : Int)) (stripe_product_join x y hx hy)
+
+/-- The extracted radix-eight leaf computes all 47 coefficients of a 32-by-16 carry-less product.
+The three pre-masked first arguments are the coefficient stripes of the same input. -/
+theorem clmul_32x16_exact (x y : Nat) (hx : x < 2 ^ 32) (hy : y < 2 ^ 16) :
+    clmul_32x16_typed ((x &&& 1227133513 : Nat) : Int) ((x &&& 2454267026 : Nat) : Int)
+      ((x &&& 613566756 : Nat) : Int) (y : Int) = (polyProduct 16 x y : Int) :=
+  clmul_leaf_stripe x y hx hy
+
+/-! ### Word assembly and Karatsuba -/
+
+private theorem shr_bound (w k x : Nat) (hx : x < 2 ^ (w + k)) : x >>> k < 2 ^ w := by
+  rwa [Nat.shiftRight_eq_div_pow, Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add]
+
+private theorem shr_shl_cancel (x k : Nat) : (x <<< k) >>> k = x := by
+  simp [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, Nat.two_pow_pos]
+
+private theorem shift_16_32 (x : Nat) : (x <<< 16) >>> 32 = x >>> 16 := by
+  calc
+    _ = ((x <<< 16) >>> 16) >>> 16 := Nat.shiftRight_add _ _ _
+    _ = _ := by rw [shr_shl_cancel]
+
+/-- The leaf calls and product-word assembly that are inlined by the extractor. -/
+private def clmul32Words (x y : Int) : Int × Int :=
+  let xa := aFxAndInt x 1227133513
+  let xb := aFxAndInt x 2454267026
+  let xc := aFxAndInt x 613566756
+  let lo := clmul_32x16_typed xa xb xc (aFxAndInt y 65535)
+  let hi := clmul_32x16_typed xa xb xc (aFxShrInt y 16)
+  (aFxAndInt (aFxXorInt lo (aFxShlInt hi 16)) 4294967295,
+    aFxXorInt (aFxShrInt hi 16) (aFxShrInt lo 32))
+
+private theorem clmul32Words_exact (x y : Nat) (hx : x < 2 ^ 32) (hy : y < 2 ^ 32) :
+    clmul32Words (x : Int) (y : Int) =
+      ((pword (polyProduct 32 x y) 0 : Int), (pword (polyProduct 32 x y) 1 : Int)) := by
+  have exa : aFxAndInt (x : Int) 1227133513 = (stripe 32 0 x : Int) :=
+    leaf_and_cast x 1227133513 (by omega) (by decide)
+  have exb : aFxAndInt (x : Int) 2454267026 = (stripe 32 1 x : Int) :=
+    leaf_and_cast x 2454267026 (by omega) (by decide)
+  have exc : aFxAndInt (x : Int) 613566756 = (stripe 32 2 x : Int) :=
+    leaf_and_cast x 613566756 (by omega) (by decide)
+  have elo : aFxAndInt (y : Int) 65535 = ((y % 2 ^ 16 : Nat) : Int) := by
+    rw [← Nat.and_two_pow_sub_one_eq_mod]
+    exact leaf_and_cast y 65535 (by omega) (by decide)
+  have ehi : aFxShrInt (y : Int) 16 = ((y >>> 16 : Nat) : Int) :=
+    shr_nat y 16 (by omega) (by decide)
+  let lo := polyProduct 16 x (y % 2 ^ 16)
+  let hi := polyProduct 16 x (y >>> 16)
+  have hlo : lo < 2 ^ 47 := poly_lt _ _ _ _ hx
+  have hhi : hi < 2 ^ 47 := poly_lt _ _ _ _ hx
+  have heq : polyProduct 32 x y = lo ^^^ (hi <<< 16) := poly_split 16 16 x y
+  simp only [clmul32Words, exa, exb, exc, elo, ehi, clmul_leaf_stripe _ _ hx (Nat.mod_lt _ (by decide)),
+    clmul_leaf_stripe _ _ hx (shr_bound 16 16 y hy), heq]
+  congr 1
+  · change aFxAndInt (aFxXorInt (lo : Int) (aFxShlInt (hi : Int) 16)) 4294967295 =
+      (maskW (lo ^^^ (hi <<< 16)) : Int)
+    have es : toU61 (aFxShlInt (hi : Int) 16) = (hi <<< 16) % 2 ^ 61 := by
+      change toU61 (aFxShlInt (hi : Int) ((16 : Nat) : Int)) = _
+      simpa only [Nat.mod_eq_of_lt (by omega : hi < 2 ^ 61)] using low_shl hi 16 (by decide)
+    simp only [and_mask32_toU61, low_xor, nat_mod61 lo, Nat.mod_eq_of_lt (by omega : lo < 2 ^ 61),
+      es, Nat.and_xor_distrib_right, mod61_and_mask32, maskW, Int.ofNat_eq_natCast]
+  · change aFxXorInt (aFxShrInt (hi : Int) 16) (aFxShrInt (lo : Int) 32) =
+      (maskW ((lo ^^^ (hi <<< 16)) >>> 32) : Int)
+    have hl : lo >>> 32 < 2 ^ 32 := shr_bound 32 32 lo (by omega)
+    have hh : hi >>> 16 < 2 ^ 32 := shr_bound 32 16 hi (by omega)
+    have sl : aFxShrInt (lo : Int) 32 = ((lo >>> 32 : Nat) : Int) :=
+      shr_nat _ _ (by omega) (by decide)
+    have sh : aFxShrInt (hi : Int) 16 = ((hi >>> 16 : Nat) : Int) :=
+      shr_nat _ _ (by omega) (by decide)
+    rw [sl, sh, cast_xor _ _ hh hl, Nat.shiftRight_xor_distrib, shift_16_32,
+      maskW, mask32, Nat.mod_eq_of_lt (Nat.xor_lt_two_pow hl hh), Nat.xor_comm]
+
+/-- Both limbs of the extracted 32-by-32 product, on all 32-bit operands. -/
+theorem clmul_32x32_word_exact (i x y : Nat) (hi : i < 2) (hx : x < 2 ^ 32) (hy : y < 2 ^ 32) :
+    clmul_32x32_word_typed (i : Int) (x : Int) (y : Int) =
+      (((polyProduct 32 x y >>> (32 * i)) &&& 4294967295 : Nat) : Int) := by
+  have ex := clmul32Words_exact x y hx hy
+  have h : i = 0 ∨ i = 1 := by omega
+  rcases h with rfl | rfl
+  · change (clmul32Words (x : Int) (y : Int)).1 = _
+    exact congrArg Prod.fst ex
+  · change (clmul32Words (x : Int) (y : Int)).2 = _
+    exact congrArg Prod.snd ex
+
+private def join (k lo hi : Nat) : Nat := lo ^^^ (hi <<< k)
+
+private theorem join_mod (k lo hi : Nat) (h : lo < 2 ^ k) : join k lo hi % 2 ^ k = lo := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [join, Nat.testBit_mod_two_pow, Nat.testBit_xor, Nat.testBit_shiftLeft]
+  by_cases hi : i < k
+  · simp [hi, show ¬ k ≤ i by omega]
+  · have hb : lo.testBit i = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by omega)))
+    simp [hi, hb]
+
+private theorem join_shr (k lo hi : Nat) (h : lo < 2 ^ k) : join k lo hi >>> k = hi := by
+  rw [join, Nat.shiftRight_xor_distrib, shr_shl_cancel, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt h, Nat.zero_xor]
+
+private theorem join_lt (k lo hi : Nat) (hl : lo < 2 ^ k) (hh : hi < 2 ^ k) : join k lo hi < 2 ^ (k + k) :=
+  Nat.xor_lt_two_pow (Nat.lt_of_lt_of_le hl (Nat.pow_le_pow_right (by decide) (by omega))) (ChaChaGhashAesProofs.shl_lt _ _ _ hh)
+
+private theorem join_xor (k a b c d : Nat) : join k (a ^^^ b) (c ^^^ d) = join k a c ^^^ join k b d := by
+  simp only [join, Nat.shiftLeft_xor_distrib]
+  ac_rfl
+
+/-- Karatsuba in coefficient order, valid independently of the size of the extracted limbs. -/
+private theorem poly_karatsuba (k a b c d : Nat) (hc : c < 2 ^ k) :
+    let lo := polyProduct k a c
+    let hi := polyProduct k b d
+    let mid := polyProduct k (a ^^^ b) (c ^^^ d)
+    polyProduct (k + k) (join k a b) (join k c d) =
+      lo ^^^ ((mid ^^^ (lo ^^^ hi)) <<< k) ^^^ (hi <<< (k + k)) := by
+  dsimp only
+  rw [poly_split, join_mod _ _ _ hc, join_shr _ _ _ hc]
+  simp only [join, poly_xor_left, poly_xor_right, poly_shift_left, Nat.shiftLeft_xor_distrib, ← Nat.shiftLeft_add]
+  have h (l u v r : Nat) : (l ^^^ u) ^^^ (v ^^^ r) ^^^ (l ^^^ r) = v ^^^ u := by
+    calc
+      _ = (v ^^^ u) ^^^ (l ^^^ l) ^^^ (r ^^^ r) := by ac_rfl
+      _ = _ := by simp
+  rw [h]
+  ac_rfl
+
+private theorem pword_shl (p k i : Nat) :
+    pword (p <<< (32 * k)) i = if k ≤ i then pword p (i - k) else 0 := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  by_cases hk : k ≤ i
+  · simp only [hk, ite_true, pword, maskW, mask32, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight,
+      Nat.testBit_shiftLeft, show 32 * k ≤ 32 * i + j by omega, decide_true, Bool.true_and,
+      show 32 * i + j - 32 * k = 32 * (i - k) + j by omega]
+  · rw [ite_eq_right hk]
+    simp only [pword, maskW, mask32, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftLeft,
+      Nat.zero_testBit]
+    by_cases hj : j < 32
+    · simp [show ¬ 32 * k ≤ 32 * i + j by omega]
+    · simp [hj]
+
+private theorem pword_zero_above (p n i : Nat) (hp : p < 2 ^ (32 * n)) (hi : n ≤ i) : pword p i = 0 := by
+  have h : p < 2 ^ (32 * i) := Nat.lt_of_lt_of_le hp (Nat.pow_le_pow_right (by decide) (by omega))
+  simp [pword, maskW, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt h]
+
+/-- Select a limb of the Karatsuba reconstruction. Each limb function covers two halves. -/
+private def karatsubaWord (n : Nat) (lo hi mid : Nat → Int) (i : Nat) : Int :=
+  if i < n then lo i
+  else if i < 2 * n then
+    aFxXorInt (lo i) (aFxXorInt (mid (i - n)) (aFxXorInt (lo (i - n)) (hi (i - n))))
+  else if i < 3 * n then
+    aFxXorInt (hi (i - 2 * n)) (aFxXorInt (mid (i - n)) (aFxXorInt (lo (i - n)) (hi (i - n))))
+  else hi (i - 2 * n)
+
+private theorem karatsubaWord_exact (n i lo hi mid : Nat) (l h m : Nat → Int) (hi' : i < 4 * n)
+    (hlo : lo < 2 ^ (32 * (2 * n))) (hhi : hi < 2 ^ (32 * (2 * n))) (hmid : mid < 2 ^ (32 * (2 * n)))
+    (el : ∀ j, j < 2 * n → l j = (pword lo j : Int))
+    (eh : ∀ j, j < 2 * n → h j = (pword hi j : Int))
+    (em : ∀ j, j < 2 * n → m j = (pword mid j : Int)) :
+    karatsubaWord n l h m i =
+      (pword (lo ^^^ ((mid ^^^ (lo ^^^ hi)) <<< (32 * n)) ^^^ (hi <<< (32 * (2 * n)))) i : Int) := by
+  rw [pword_xor, pword_xor, pword_shl, pword_shl]
+  by_cases h1 : i < n
+  · simp [karatsubaWord, h1, show ¬ n ≤ i by omega, show ¬ 2 * n ≤ i by omega, el i (by omega : i < 2 * n)]
+  · by_cases h2 : i < 2 * n
+    · have il : i - n < 2 * n := by omega
+      simp (disch := repeat' first | apply pword_lt | apply Nat.xor_lt_two_pow)
+        only [karatsubaWord, h1, h2, ite_false, ite_true, show n ≤ i by omega, show ¬ 2 * n ≤ i by omega,
+          el i h2, el (i - n) il, eh (i - n) il, em (i - n) il, Nat.xor_zero, pword_xor, cast_xor]
+    · have hz := pword_zero_above _ _ _ hlo (by omega : 2 * n ≤ i)
+      by_cases h3 : i < 3 * n
+      · have im : i - n < 2 * n := by omega
+        have ih : i - 2 * n < 2 * n := by omega
+        simp (disch := repeat' first | apply pword_lt | apply Nat.xor_lt_two_pow)
+          only [karatsubaWord, h1, h2, h3, ite_false, ite_true, show n ≤ i by omega, show 2 * n ≤ i by omega,
+            em (i - n) im, el (i - n) im, eh (i - n) im, eh (i - 2 * n) ih, hz, Nat.zero_xor, pword_xor, cast_xor]
+        rw [Nat.xor_comm]
+      · have ih : i - 2 * n < 2 * n := by omega
+        have im : 2 * n ≤ i - n := by omega
+        simp [karatsubaWord, h1, h2, h3, show n ≤ i by omega, show 2 * n ≤ i by omega, eh _ ih, hz,
+          pword_xor, pword_zero_above _ _ _ hlo im, pword_zero_above _ _ _ hhi im, pword_zero_above _ _ _ hmid im]
+
+private def clmul64Reconstructed (i : Nat) (a b c d : Int) : Int :=
+  karatsubaWord 1
+    (fun j => clmul_32x32_word_typed (j : Int) a c)
+    (fun j => clmul_32x32_word_typed (j : Int) b d)
+    (fun j => clmul_32x32_word_typed (j : Int) (aFxXorInt a b) (aFxXorInt c d)) i
+
+private theorem clmul64_reconstructed (i : Nat) (a b c d : Int) (hi : i < 4) :
+    clmul_64x64_word_typed (i : Int) b a d c = clmul64Reconstructed i a b c d := by
+  have h : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+  rcases h with rfl | rfl | rfl | rfl <;> rfl
+
+private theorem clmul64Word_eq (i a b c d : Nat) (hi : i < 4)
+    (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) (hc : c < 2 ^ 32) (hd : d < 2 ^ 32) :
+    clmul_64x64_word_typed (i : Int) (b : Int) (a : Int) (d : Int) (c : Int) =
+      (pword (polyProduct 64 (join 32 a b) (join 32 c d)) i : Int) := by
+  rw [clmul64_reconstructed _ _ _ _ _ hi, clmul64Reconstructed, poly_karatsuba 32 _ _ _ _ hc,
+    cast_xor _ _ ha hb, cast_xor _ _ hc hd]
+  apply karatsubaWord_exact 1
+  · exact hi
+  · exact Nat.lt_trans (poly_lt 32 32 _ _ ha) (by decide)
+  · exact Nat.lt_trans (poly_lt 32 32 _ _ hb) (by decide)
+  · exact Nat.lt_trans (poly_lt 32 32 _ _ (Nat.xor_lt_two_pow ha hb)) (by decide)
+  · exact fun j hj => clmul_32x32_word_exact j a c hj ha hc
+  · exact fun j hj => clmul_32x32_word_exact j b d hj hb hd
+  · exact fun j hj => clmul_32x32_word_exact j _ _ hj (Nat.xor_lt_two_pow ha hb) (Nat.xor_lt_two_pow hc hd)
+
+/-- Each of the four words of the extracted 64-by-64 Karatsuba product, least significant first. -/
+theorem clmul_64x64_word_exact (i a b c d : Nat) (hi : i < 4)
+    (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) (hc : c < 2 ^ 32) (hd : d < 2 ^ 32) :
+    clmul_64x64_word_typed (i : Int) (b : Int) (a : Int) (d : Int) (c : Int) =
+      (((polyProduct 64 (a ^^^ (b <<< 32)) (c ^^^ (d <<< 32)) >>> (32 * i)) &&& 4294967295 : Nat) : Int) :=
+  clmul64Word_eq i a b c d hi ha hb hc hd
+
+/-! ### The inlined 128-by-128 product and reduction -/
+
+/-- Select a little-endian word of the extracted GHASH product from two big-endian limb tuples. -/
+def ghashProductWord (i : Nat) (a0 a1 a2 a3 b0 b1 b2 b3 : Int) : Int :=
+  karatsubaWord 2
+    (fun j => clmul_64x64_word_typed (j : Int) a2 a3 b2 b3)
+    (fun j => clmul_64x64_word_typed (j : Int) a0 a1 b0 b1)
+    (fun j => clmul_64x64_word_typed (j : Int)
+      (aFxXorInt a0 a2) (aFxXorInt a1 a3) (aFxXorInt b0 b2) (aFxXorInt b1 b3)) i
+
+private theorem ghashWord_reconstructed (i a0 a1 a2 a3 b0 b1 b2 b3 : Int) :
+    ghash_mul_word_typed i a0 a1 a2 a3 b0 b1 b2 b3 =
+      ghash_reduce_word_typed i
+        (ghashProductWord 0 a0 a1 a2 a3 b0 b1 b2 b3) (ghashProductWord 1 a0 a1 a2 a3 b0 b1 b2 b3)
+        (ghashProductWord 2 a0 a1 a2 a3 b0 b1 b2 b3) (ghashProductWord 3 a0 a1 a2 a3 b0 b1 b2 b3)
+        (ghashProductWord 4 a0 a1 a2 a3 b0 b1 b2 b3) (ghashProductWord 5 a0 a1 a2 a3 b0 b1 b2 b3)
+        (ghashProductWord 6 a0 a1 a2 a3 b0 b1 b2 b3) (ghashProductWord 7 a0 a1 a2 a3 b0 b1 b2 b3) := rfl
+
+private theorem join_pword_pair (p i : Nat) :
+    join 32 (pword p i) (pword p (i + 1)) = (p >>> (32 * i)) % 2 ^ 64 := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  simp only [join, pword, maskW, mask32, Nat.testBit_xor, Nat.testBit_shiftLeft, Nat.testBit_mod_two_pow,
+    Nat.testBit_shiftRight]
+  by_cases h1 : j < 32
+  · simp [h1, show j < 64 by omega, show ¬ 32 ≤ j by omega]
+  · by_cases h2 : j < 64
+    · simp [h1, h2, show 32 ≤ j by omega, show j - 32 < 32 by omega, show 32 * (i + 1) + (j - 32) = 32 * i + j by omega]
+    · simp [h1, h2, show ¬ j - 32 < 32 by omega]
+
+private theorem join_four_words (p : Nat) (hp : p < 2 ^ 128) :
+    join 64 (join 32 (pword p 0) (pword p 1)) (join 32 (pword p 2) (pword p 3)) = p := by
+  rw [join_pword_pair p 0, join_pword_pair p 2]
+  change join 64 (p % 2 ^ 64) ((p >>> 64) % 2 ^ 64) = p
+  rw [Nat.mod_eq_of_lt (shr_bound 64 64 p hp)]
+  apply Nat.eq_of_testBit_eq
+  intro j
+  simp only [join, Nat.testBit_xor, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+  by_cases hj : j < 64
+  · simp [hj, show ¬ 64 ≤ j by omega]
+  · simp [hj, show 64 ≤ j by omega, show 64 + (j - 64) = j by omega]
+
+private theorem ghashProductWord_exact (i a b : Nat) (hi : i < 8) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    ghashProductWord i (pword a 3) (pword a 2) (pword a 1) (pword a 0)
+      (pword b 3) (pword b 2) (pword b 1) (pword b 0) = (pword (polyProduct 128 a b) i : Int) := by
+  let al := join 32 (pword a 0) (pword a 1)
+  let ah := join 32 (pword a 2) (pword a 3)
+  let bl := join 32 (pword b 0) (pword b 1)
+  let bh := join 32 (pword b 2) (pword b 3)
+  have ba : al < 2 ^ 64 := join_lt _ _ _ (pword_lt ..) (pword_lt ..)
+  have bh' : ah < 2 ^ 64 := join_lt _ _ _ (pword_lt ..) (pword_lt ..)
+  have bb : bl < 2 ^ 64 := join_lt _ _ _ (pword_lt ..) (pword_lt ..)
+  have e : polyProduct 128 a b = polyProduct (64 + 64) (join 64 al ah) (join 64 bl bh) := by
+    rw [show join 64 al ah = a from join_four_words a ha, show join 64 bl bh = b from join_four_words b hb]
+  rw [e, poly_karatsuba _ _ _ _ _ bb]
+  simp only [ghashProductWord, cast_xor _ _ (pword_lt ..) (pword_lt ..)]
+  apply karatsubaWord_exact 2
+  · exact hi
+  · exact Nat.lt_trans (poly_lt 64 64 _ _ ba) (by decide)
+  · exact Nat.lt_trans (poly_lt 64 64 _ _ bh') (by decide)
+  · exact Nat.lt_trans (poly_lt 64 64 _ _ (Nat.xor_lt_two_pow ba bh')) (by decide)
+  · intro j hj
+    exact clmul64Word_eq j _ _ _ _ hj (pword_lt ..) (pword_lt ..) (pword_lt ..) (pword_lt ..)
+  · intro j hj
+    exact clmul64Word_eq j _ _ _ _ hj (pword_lt ..) (pword_lt ..) (pword_lt ..) (pword_lt ..)
+  · intro j hj
+    simp only [al, ah, bl, bh, ← join_xor, Nat.xor_comm (pword a 3), Nat.xor_comm (pword a 2),
+      Nat.xor_comm (pword b 3), Nat.xor_comm (pword b 2)]
+    exact clmul64Word_eq j _ _ _ _ hj
+      (Nat.xor_lt_two_pow (pword_lt ..) (pword_lt ..)) (Nat.xor_lt_two_pow (pword_lt ..) (pword_lt ..))
+      (Nat.xor_lt_two_pow (pword_lt ..) (pword_lt ..)) (Nat.xor_lt_two_pow (pword_lt ..) (pword_lt ..))
+
+/-- Every word of the unreduced 128-by-128 product matches the carry-less coefficient
+convolution on the NIST-ordered operand bits. -/
+theorem ghash_product_word_exact (i a b : Nat) (hi : i < 8) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    let (a0, a1, a2, a3) := lanes a
+    let (b0, b1, b2, b3) := lanes b
+    ghashProductWord i a0 a1 a2 a3 b0 b1 b2 b3 =
+      (((polyProduct 128 a b >>> (32 * i)) &&& 4294967295 : Nat) : Int) :=
+  ghashProductWord_exact i a b hi ha hb
+
+private theorem ghash_ext_lane (i : Int) (a b : Nat) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    (ghash_mul_word_typed i (pword a 3) (pword a 2) (pword a 1) (pword a 0)
+      (pword b 3) (pword b 2) (pword b 1) (pword b 0)).toNat =
+        ghashReduceLaneExt (polyProduct 128 a b) i := by
+  rw [ghashWord_reconstructed]
+  simp only [ghashProductWord_exact _ _ _ (by decide : 0 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 1 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 2 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 3 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 4 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 5 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 6 < 8) ha hb,
+    ghashProductWord_exact _ _ _ (by decide : 7 < 8) ha hb]
+  rfl
+
+private theorem reduce_lane_lt (p : Nat) (i : Int) : ghashReduceLaneExt p i < 2 ^ 32 := by
+  rw [reduceLane_exact, reduceLane, reduceWordSpec]
+  split
+  · exact Nat.xor_lt_two_pow (Nat.xor_lt_two_pow (shiftWord_lt ..) (taps_lt _ (maskW_lt _)))
+      (taps_lt _ (shiftWord_lt ..))
+  · split
+    · exact Nat.xor_lt_two_pow (shiftWord_lt ..) (mixWord_lt _ _ (shiftWord_lt ..))
+    · split <;> exact Nat.xor_lt_two_pow (shiftWord_lt ..) (mixWord_lt _ _ (shiftWord_lt ..))
+
+private theorem pack_or_xor (a b k : Nat) (hb : b < 2 ^ k) :
+    (a <<< k) ||| b = (a <<< k) ^^^ b := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  simp only [Nat.testBit_or, Nat.testBit_xor, Nat.testBit_shiftLeft]
+  by_cases h : k ≤ j
+  · simp [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by decide) h))]
+  · simp [h]
+
+private theorem pack_reduction (a b c d : Nat) (hb : b < 2 ^ 32) (hc : c < 2 ^ 32) (hd : d < 2 ^ 32) :
+    (a <<< 96) ||| (b <<< 64) ||| (c <<< 32) ||| d = ((a <<< 96 ^^^ b <<< 64) ^^^ c <<< 32) ^^^ d := by
+  have hc' : (c <<< 32) ||| d < 2 ^ 64 :=
+    Nat.or_lt_two_pow (ChaChaGhashAesProofs.shl_lt c 32 32 hc) (by omega)
+  have hb' : (b <<< 64) ||| ((c <<< 32) ||| d) < 2 ^ 96 :=
+    Nat.or_lt_two_pow (ChaChaGhashAesProofs.shl_lt b 64 32 hb) (by omega)
+  rw [Nat.or_assoc ((a <<< 96) ||| (b <<< 64)) (c <<< 32) d,
+    Nat.or_assoc (a <<< 96) (b <<< 64) ((c <<< 32) ||| d),
+    pack_or_xor a _ 96 hb', pack_or_xor b _ 64 hc', pack_or_xor c d 32 hd,
+    Nat.xor_assoc (a <<< 96 ^^^ b <<< 64) (c <<< 32) d,
+    Nat.xor_assoc (a <<< 96) (b <<< 64) (c <<< 32 ^^^ d)]
+
+/-- All eight words passed by the extracted multiplier to the reducer are the unreduced
+carry-less product of the two NIST-ordered operands. -/
+theorem ghash_mul_reduce_product (a b : Nat) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    ghashMulExt a b = ghashReduceExt (polyProduct 128 a b) := by
+  change
+    ((ghash_mul_word_typed 0 (pword a 3) (pword a 2) (pword a 1) (pword a 0)
+      (pword b 3) (pword b 2) (pword b 1) (pword b 0)).toNat <<< 96) |||
+    ((ghash_mul_word_typed 1 (pword a 3) (pword a 2) (pword a 1) (pword a 0)
+      (pword b 3) (pword b 2) (pword b 1) (pword b 0)).toNat <<< 64) |||
+    ((ghash_mul_word_typed 2 (pword a 3) (pword a 2) (pword a 1) (pword a 0)
+      (pword b 3) (pword b 2) (pword b 1) (pword b 0)).toNat <<< 32) |||
+    (ghash_mul_word_typed 3 (pword a 3) (pword a 2) (pword a 1) (pword a 0)
+      (pword b 3) (pword b 2) (pword b 1) (pword b 0)).toNat = _
+  simp only [ghash_ext_lane _ a b ha hb, ghashReduceExt]
+  exact pack_reduction _ _ _ _ (reduce_lane_lt ..) (reduce_lane_lt ..) (reduce_lane_lt ..)
+
+/-- On every pair of 128-bit NIST-ordered operands, the extracted GHASH result is the exact
+remainder of their polynomial product modulo `x^128 + x^7 + x^2 + x + 1`. -/
+theorem ghash_mul_exact (a b : Nat) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    ghashMulExt a b = rev128 (polyRemainder (polyProduct 128 a b)) := by
+  rw [ghash_mul_reduce_product a b ha hb, ghash_reduce_exact _ (poly_lt 128 128 _ _ ha)]
+
+private theorem poly_basis (n i j : Nat) (hj : j < n) : polyProduct n (2 ^ i) (2 ^ j) = 2 ^ (i + j) := by
+  unfold polyProduct
+  rw [ChaChaGhashAesProofs.xsum_single _ n j hj]
+  · simp [Nat.testBit_two_pow, Nat.shiftLeft_eq, Nat.pow_add]
+  · intro k _ hk
+    simp [Nat.testBit_two_pow, Ne.symm hk]
+
+private theorem reduce_poly_gfmul (a b : Nat) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    ghashReduceExt (polyProduct 128 a b) = gfmul a b := by
+  open ChaChaGhashAesProofs (gf_xor_left gf_xor_right gf_zero_left gf_zero_right gf_pow_right
+    mulXn_pow127 mulXn_add ONE128_eq) in
+  have rz : ghashReduceExt 0 = 0 := by decide
+  have plz (y : Nat) : polyProduct 128 0 y = 0 := by
+    have h := poly_xor_left 128 0 0 y
+    simpa using h
+  have bl (i j : Nat) (hi : i < 128) (hj : j < 128) :
+      ghashReduceExt (polyProduct 128 (2 ^ i) (2 ^ j)) = gfmul (2 ^ i) (2 ^ j) := by
+    have he := ghash_reduce_monomial (254 - (i + j)) (by omega)
+    rw [show 254 - (254 - (i + j)) = i + j by omega] at he
+    have hi' : mulXn (127 - i) ONE128 = 2 ^ i := by
+      rw [ONE128_eq, mulXn_pow127 _ (by omega), show 127 - (127 - i) = i by omega]
+    rw [poly_basis _ _ _ hj, he, gf_pow_right _ _ (Nat.pow_lt_pow_right (by decide) hi) hj]
+    conv => rhs; arg 2; rw [← hi']
+    rw [← mulXn_add, show 127 - j + (127 - i) = 254 - (i + j) by omega]
+  refine ChaChaGhashAesProofs.lin_ext (fun x => ghashReduceExt (polyProduct 128 x b))
+    (fun x => gfmul x b) ?_ ?_ ?_ ?_ 128 ?_ a ha
+  · intro x y
+    rw [poly_xor_left, ghash_reduce_xor]
+  · exact fun x y => gf_xor_left x y b
+  · rw [plz, rz]
+  · exact gf_zero_left b
+  · intro i hi
+    refine ChaChaGhashAesProofs.lin_ext (fun x => ghashReduceExt (polyProduct 128 (2 ^ i) x))
+      (gfmul (2 ^ i)) ?_ ?_ ?_ ?_ 128 ?_ b hb
+    · intro x y
+      rw [poly_xor_right, ghash_reduce_xor]
+    · exact gf_xor_right _
+    · rw [poly_zero_right, rz]
+    · exact gf_zero_right _
+    · exact fun j hj => bl i j hi hj
+
+/-- The extracted multiplier also agrees with NIST SP 800-38D Algorithm 1 for all pairs of
+128-bit inputs. -/
+theorem ghash_mul_eq_gfmul (a b : Nat) (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) :
+    ghashMulExt a b = gfmul a b := by
+  rw [ghash_mul_reduce_product a b ha hb, reduce_poly_gfmul a b ha hb]
+
 #print axioms wrap_id
 #print axioms wrap_nat
 #print axioms toU61_nat
@@ -802,5 +1612,12 @@ theorem ghash_reduce_exact (p : Nat) (hp : p < 2 ^ 255) : ghashReduceExt p = rev
 #print axioms shr128_word_bit
 #print axioms ghash_reduce_xor
 #print axioms ghash_reduce_exact
+#print axioms clmul_32x16_exact
+#print axioms clmul_32x32_word_exact
+#print axioms clmul_64x64_word_exact
+#print axioms ghash_product_word_exact
+#print axioms ghash_mul_reduce_product
+#print axioms ghash_mul_exact
+#print axioms ghash_mul_eq_gfmul
 
 end ChaChaGhashExtractedProof

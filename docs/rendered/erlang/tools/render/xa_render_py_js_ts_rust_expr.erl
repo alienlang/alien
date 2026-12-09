@@ -467,6 +467,12 @@ xar_helper_names() ->
         "al_map_fold",
         "al_vec_get_or",
         "al_list_head_or",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
+        "al_soft_fma",
+        "al_round_f32",
         "al_div",
         "al_mod",
         "al_wrap",
@@ -697,7 +703,7 @@ xar_render_prelude(Body, Lang) ->
                     end
                 end
             end,
-            (T15Pre ++ T21Pre ++ Cmt ++ "Alien semantics helpers used below\n" ++ Code)
+            (T15Pre ++ T21Pre ++ Cmt ++ "Alien semantics helpers used below\n" ++ Code ++ xar_pjtr_fpx_prelude(Used, Lang))
     end.
 
 %% Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
@@ -2170,63 +2176,66 @@ xar_render_builtin_expr(Expr, Env, Stbl, Lang) ->
                                 end,
                                 Fn = xar_env_lookup_in_opt(Hn, Env, Stbl, Lang, nil),
                                 (Fn ++ "(" ++ string_join(Vals, ", ") ++ ")");
-                                false -> case (Hn =:= "quote") of
-                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                        true -> xar_render_quote(al_car(Args), Lang);
-                                        false -> xar_lit_nil(Lang)
-                                    end;
-                                    false -> case (Hn =:= "quasiquote") of
+                                false -> case al_truthy(xar_fpx_builtin_p(Hn)) of
+                                    true -> xar_pjtr_m_call_list(xar_fpx_helper(Hn, N, Lang), Args, Env, Stbl, Lang);
+                                    false -> case (Hn =:= "quote") of
                                         true -> case (is_list(Args) andalso Args =/= []) of
-                                            true -> xar_render_qq(al_car(Args), Env, Stbl, Lang, 1);
+                                            true -> xar_render_quote(al_car(Args), Lang);
                                             false -> xar_lit_nil(Lang)
                                         end;
-                                        false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
-                                            true -> ("unquote(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
-                                            false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
-                                                true -> ("unquote_splicing(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
-                                                false -> case (Hn =:= "->>") of
-                                                    true -> xar_render_expr(xar_desugar_thread(Args, Env), Env, Stbl, Lang);
-                                                    false -> case (Hn =:= "__xa_vec_lit") of
-                                                        true -> Inner = string_join(xar_render_expr_list(Args, Env, Stbl, Lang, nil), ", "),
-                                                        case (Lang =:= "rust") of
-                                                            true -> ("vec![" ++ Inner ++ "]");
-                                                            false -> ("[" ++ Inner ++ "]")
-                                                        end;
-                                                        false -> case al_truthy(xar_str_eq2(Hn, "and", "or")) of
-                                                            true -> xar_render_andor(Hn, Args, Env, Stbl, Lang);
-                                                            false -> case ((Hn =:= "eq") andalso (N =:= 2)) of
-                                                                true -> xar_pjtr_m_call_list("al_eq", Args, Env, Stbl, Lang);
-                                                                false -> case ((Hn =:= "equal") andalso
-                                                                    (N =:= 2) andalso
-                                                                    ((Lang =:= "py") orelse al_truthy(xar_str_eq2(Lang, "js", "ts")))) of
-                                                                    true -> xar_pjtr_m_call_list("al_equal", Args, Env, Stbl, Lang);
-                                                                    false -> case ((Hn =:= "f64/") andalso (Lang =:= "py") andalso (N >= 2)) of
-                                                                        true -> Vals_1 = xar_py_float_vals(Args, xar_render_expr_list(Args, Env, Stbl, Lang, nil), nil),
-                                                                        xar_render_helper_fold("al_div", al_cdr(Vals_1), al_car(Vals_1));
-                                                                        false -> case ((Hn =:= "/") andalso (N >= 2)) of
-                                                                            true -> Vals_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                            xar_render_helper_fold("al_div", al_cdr(Vals_2), al_car(Vals_2));
-                                                                            false -> case ((Hn =:= "fx/") andalso (N >= 2) andalso (not (Lang =:= "py"))) of
-                                                                                true -> Vals_3 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                xar_fx_wrap(xar_render_helper_fold("al_div", al_cdr(Vals_3), al_car(Vals_3)));
-                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "mod", "fxmod")) andalso (N >= 2) andalso (not (Lang =:= "py"))) of
-                                                                                    true -> Vals_4 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                    xar_render_helper_fold("al_mod", al_cdr(Vals_4), al_car(Vals_4));
-                                                                                    false -> case al_truthy(xar_raw_bool_call_p(Hn, N)) of
-                                                                                        true -> xar_wrap_al_bool(xar_render_raw_bool_call(Hn, Args, N, Env, Stbl, Lang), Lang);
-                                                                                        false -> case al_truthy(xar_infix_op(Hn, Lang)) of
-                                                                                            true -> xar_render_infix(Hn, Args, Env, Stbl, Lang);
-                                                                                            false -> case ((Hn =:= "if") andalso (N >= 2)) of
-                                                                                                true -> xar_fmt_cond_expr(
-                                                                                                    xar_render_cond(al_car(Args), Env, Stbl, Lang),
-                                                                                                    xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
-                                                                                                    case (N >= 3) of
-                                                                                                        true -> xar_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl, Lang);
-                                                                                                        false -> xar_lit_nil(Lang)
-                                                                                                    end,
-                                                                                                    Lang
-                                                                                                );
-                                                                                                false -> xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang)
+                                        false -> case (Hn =:= "quasiquote") of
+                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                true -> xar_render_qq(al_car(Args), Env, Stbl, Lang, 1);
+                                                false -> xar_lit_nil(Lang)
+                                            end;
+                                            false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
+                                                true -> ("unquote(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
+                                                false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
+                                                    true -> ("unquote_splicing(" ++ xar_render_expr(al_car(Args), Env, Stbl, Lang) ++ ")");
+                                                    false -> case (Hn =:= "->>") of
+                                                        true -> xar_render_expr(xar_desugar_thread(Args, Env), Env, Stbl, Lang);
+                                                        false -> case (Hn =:= "__xa_vec_lit") of
+                                                            true -> Inner = string_join(xar_render_expr_list(Args, Env, Stbl, Lang, nil), ", "),
+                                                            case (Lang =:= "rust") of
+                                                                true -> ("vec![" ++ Inner ++ "]");
+                                                                false -> ("[" ++ Inner ++ "]")
+                                                            end;
+                                                            false -> case al_truthy(xar_str_eq2(Hn, "and", "or")) of
+                                                                true -> xar_render_andor(Hn, Args, Env, Stbl, Lang);
+                                                                false -> case ((Hn =:= "eq") andalso (N =:= 2)) of
+                                                                    true -> xar_pjtr_m_call_list("al_eq", Args, Env, Stbl, Lang);
+                                                                    false -> case ((Hn =:= "equal") andalso
+                                                                        (N =:= 2) andalso
+                                                                        ((Lang =:= "py") orelse al_truthy(xar_str_eq2(Lang, "js", "ts")))) of
+                                                                        true -> xar_pjtr_m_call_list("al_equal", Args, Env, Stbl, Lang);
+                                                                        false -> case ((Hn =:= "f64/") andalso (Lang =:= "py") andalso (N >= 2)) of
+                                                                            true -> Vals_1 = xar_py_float_vals(Args, xar_render_expr_list(Args, Env, Stbl, Lang, nil), nil),
+                                                                            xar_render_helper_fold("al_div", al_cdr(Vals_1), al_car(Vals_1));
+                                                                            false -> case ((Hn =:= "/") andalso (N >= 2)) of
+                                                                                true -> Vals_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                                                xar_render_helper_fold("al_div", al_cdr(Vals_2), al_car(Vals_2));
+                                                                                false -> case ((Hn =:= "fx/") andalso (N >= 2) andalso (not (Lang =:= "py"))) of
+                                                                                    true -> Vals_3 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                                                    xar_fx_wrap(xar_render_helper_fold("al_div", al_cdr(Vals_3), al_car(Vals_3)));
+                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "mod", "fxmod")) andalso (N >= 2) andalso (not (Lang =:= "py"))) of
+                                                                                        true -> Vals_4 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
+                                                                                        xar_render_helper_fold("al_mod", al_cdr(Vals_4), al_car(Vals_4));
+                                                                                        false -> case al_truthy(xar_raw_bool_call_p(Hn, N)) of
+                                                                                            true -> xar_wrap_al_bool(xar_render_raw_bool_call(Hn, Args, N, Env, Stbl, Lang), Lang);
+                                                                                            false -> case al_truthy(xar_infix_op(Hn, Lang)) of
+                                                                                                true -> xar_render_infix(Hn, Args, Env, Stbl, Lang);
+                                                                                                false -> case ((Hn =:= "if") andalso (N >= 2)) of
+                                                                                                    true -> xar_fmt_cond_expr(
+                                                                                                        xar_render_cond(al_car(Args), Env, Stbl, Lang),
+                                                                                                        xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
+                                                                                                        case (N >= 3) of
+                                                                                                            true -> xar_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl, Lang);
+                                                                                                            false -> xar_lit_nil(Lang)
+                                                                                                        end,
+                                                                                                        Lang
+                                                                                                    );
+                                                                                                    false -> xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang)
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end

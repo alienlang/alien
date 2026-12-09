@@ -490,6 +490,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 			bre := xaAirLFreshBlk("els_", alTail(brt))
 			elsB := alHead(bre)
 			st1 := xaAirOptKbSpGuard(tst, env, thnB, alTail(bre))
+			vg := xaVlinSvIfGuard(tst, env, fnSigs, st1)
 			return xaAirLEvalCond(
 				tst,
 				env,
@@ -497,7 +498,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 				elsB,
 				true,
 				true,
-				alCons([]any{alSym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv}, kstk),
+				alCons([]any{alSym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv, vg}, kstk),
 				st1,
 			)
 		}
@@ -853,7 +854,9 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 			} else if ((alEq(tag, alSym("prim-h")) || alEq(tag, alSym("prim-call-rt"))) &&
 				((argc == 3) ||
 					alTruthy(stringEqAt(xaBiName(hn), 0, "strbuf-")) ||
-					(xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0)) &&
+					(xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0) ||
+					((argc == 4) && alEqual(xaBiName(hn), "u8-vec-fill")) ||
+					((argc == 5) && alEqual(xaBiName(hn), "u8-vec-copy-str-2d"))) &&
 				(!(xaAirLFbipUpdLbl(hn, args, env, st) == nil))) {
 				return xaAirLEvalArgs(
 					args,
@@ -1070,10 +1073,14 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 
 // Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
 // gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
-// diversity selection), else -1.
+// diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 func xaAirLRoUpdIdx(bn any, argc any) any {
 	if ((argc == 8) && alEqual(bn, "f32-vec-dot-batch")) {
 		return 7
+	} else if ((argc == 8) && alEqual(bn, "u8-vec-blit-2d")) {
+		return 0
+	} else if ((argc == 5) && alEqual(bn, "u8-vec-copy")) {
+		return 0
 	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
 		return 6
 	} else if ((argc == 6) && (alEqual(bn, "u8-vec-hamming-rows") || alEqual(bn, "u8-vec-adc-rows"))) {
@@ -1085,7 +1092,8 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
 		((argc == 10) && alEqual(bn, "f32-beam-step")) ||
 		((argc == 10) && alEqual(bn, "f32-beam-search")) ||
-		((argc == 4) && (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul")))) {
+		((argc == 4) &&
+			(alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul") || alEqual(bn, "i64-vec-ecc")))) {
 		return 0
 	} else {
 		return -1
@@ -1093,11 +1101,13 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 }
 
 // Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-// `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(bn any) any {
 	if alEqual(bn, "f32-vec-rng-select") {
 		return "i32-vec"
-	} else if (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul")) {
+	} else if (alEqual(bn, "u8-vec-blit-2d") || alEqual(bn, "u8-vec-copy")) {
+		return "u8-vec"
+	} else if (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul") || alEqual(bn, "i64-vec-ecc")) {
 		return "i64-vec"
 	} else {
 		return "f64-vec"
@@ -1120,9 +1130,16 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 			alEqual(bn, "f32-vec-set") ||
 			alEqual(bn, "i32-vec-set") ||
 			alEqual(bn, "u8-vec-set") ||
+			alEqual(bn, "u8-vec-set-u16") ||
+			alEqual(bn, "u8-vec-set-u32") ||
+			alEqual(bn, "u8-vec-set-u56") ||
 			alEqual(bn, "u8-vec-copy-str") ||
 			alEqual(bn, "map-put") ||
 			alEqual(bn, "ffi-read-f64-vec-into!"))) {
+		return 0
+	} else if ((argc == 4) && alEqual(bn, "u8-vec-fill")) {
+		return 0
+	} else if ((argc == 5) && alEqual(bn, "u8-vec-copy-str-2d")) {
 		return 0
 	} else {
 		return -1
@@ -1195,10 +1212,11 @@ func xaAirLUniqCallBase(hn any, st any) any {
 // inside the closure body also updates in place (the closure's own ownership maps start empty).
 func xaAirLStInheritUret(st any, stLam any) any {
 	ut := xaAirLNthOrNil(xaAirLStFbip(st), 5)
-	if (ut == nil) {
+	km := func() any { if alTruthy(xaVlinSvNotcP(st)) { return xaSbPut(" ?notc", true, map[any]any{}) }; return nil }()
+	if ((ut == nil) && (km == nil)) {
 		return stLam
 	} else {
-		return xaAirLStSetFbip(stLam, []any{nil, nil, nil, nil, nil, ut})
+		return xaAirLStSetFbip(stLam, []any{nil, nil, km, nil, nil, ut})
 	}
 }
 
@@ -1249,6 +1267,26 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 	} else if alEqual(bn, "u8-vec-copy-str") {
 		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
 			return "rt_fbip_u8_vec_copy_str"
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "u8-vec-copy-str-2d") {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
+			return "rt_fbip_u8_vec_copy_str_2d"
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "u8-vec-fill") {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
+			return "rt_fbip_u8_vec_fill"
+		} else {
+			return nil
+		}
+	} else if (alEqual(bn, "u8-vec-set-u16") ||
+		alEqual(bn, "u8-vec-set-u32") ||
+		alEqual(bn, "u8-vec-set-u56")) {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
+			return alCat("rt_fbip_", alSub(nth(1, xaBuiltinInfo(bn)), 5, alLen(nth(1, xaBuiltinInfo(bn)))))
 		} else {
 			return nil
 		}
@@ -1539,7 +1577,7 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 		if (!(vh == nil)) {
 			return xaAirLReturn([]any{alSym("ok"), xaAirLLookupVar(vh, st)}, inTail, wantMv, kstk, st)
 		} else if (!(fh == nil)) {
-			fcaps := nth(2, fh)
+			fcaps := func() any { if alTruthy(xaAirVDynThunkP(nm)) { return 0 }; return nth(2, fh) }()
 			attrs := xaAirLCapsAttrs(fcaps)
 			st0 := xaAirLStAddCap(st, fcaps)
 			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
@@ -2432,7 +2470,8 @@ func xaAirLContIfAfterTest(vres any, fr any, rem any, st any) any {
 		fenv := nth(5, vres)
 		if (alTruthy(ht) && alTruthy(hf)) {
 			st1 := xaAirLOpenBlkMut(thnB, nil, nil, st)
-			ar := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar0 := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar := xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8), alHead(ar0), alTail(ar0))
 			return xaAirLEval(
 				thn,
 				alHead(ar),
@@ -2443,7 +2482,8 @@ func xaAirLContIfAfterTest(vres any, fr any, rem any, st any) any {
 			)
 		} else if alTruthy(ht) {
 			st1 := xaAirLOpenBlkMut(thnB, nil, nil, st)
-			ar := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar0 := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar := xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8), alHead(ar0), alTail(ar0))
 			return xaAirLEval(thn, alHead(ar), inTail, wantMv, rem, alTail(ar))
 		} else if alTruthy(hf) {
 			st1 := xaAirLOpenBlkMut(elsB, nil, nil, st)
@@ -3629,7 +3669,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 				nth(1, bi),
 				nth(2, bi),
 				nth(3, bi),
-				xaAirLDefFnAttrs(defItem, retcnt),
+				xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt)),
 			)
 			return alCons(xaAirOk(fn), st2)
 		}
@@ -3639,7 +3679,9 @@ func xaAirLLowerDef(defItem any, st any) any {
 // Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 // (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 func xaAirLDefFnAttrs(defItem any, retcnt any) any {
-	lo := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
+	tag := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
+	fast := (pairp(tag) && alEq(alHead(tag), alSym("fp-contract-fast")))
+	lo := func() any { if alTruthy(fast) { return alTail(tag) }; return tag }()
 	a0 := func() any {
 		if alEq(lo, alSym("no-vec")) {
 			return []any{"loop-opt", "no-loop-vec"}
@@ -3651,10 +3693,11 @@ func xaAirLDefFnAttrs(defItem any, retcnt any) any {
 			return nil
 		}
 	}()
+	a := func() any { if alTruthy(fast) { return alCons("fp-contract-fast", a0) }; return a0 }()
 	if (retcnt < 0) {
-		return alCons("var-results", a0)
+		return alCons("var-results", a)
 	} else {
-		return a0
+		return a
 	}
 }
 
@@ -3874,10 +3917,14 @@ func xaAirLS1Specs(names any, ptys any, facts any, acc any) any {
 func xaAirLS1KmCopy(v any, nv any, st any) any {
 	km := xaAirLNthOrNil(xaAirLStFbip(st), 2)
 	hit := func() any { if (km == nil) { return nil }; return xaSbGetVal(v, km) }()
-	return xaAirLSaccCopy(
+	return xaVlinSvCopyVs(
 		v,
 		nv,
-		func() any { if (hit == nil) { return st }; return xaAirLStSetFbipAt(st, 2, xaSbPut(nv, hit, km)) }(),
+		xaAirLSaccCopy(
+			v,
+			nv,
+			func() any { if (hit == nil) { return st }; return xaAirLStSetFbipAt(st, 2, xaSbPut(nv, hit, km)) }(),
+		),
 	)
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 178 fns, 0 structs | 12 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -58,6 +58,26 @@ def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range retu
     k = i + len(v) if i < 0 else i
     return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+def al_round_f32(x):
+    import math, struct
+    try:
+        return struct.unpack('>f', struct.pack('>f', x))[0]
+    except OverflowError:
+        return math.copysign(math.inf, x)
+def al_f64_fma(a, b, c):
+    from math import fma  # Python 3.13+; no unfused fallback.
+    return fma(a, b, c)
+def al_f32_fma(a, b, c):
+    import math, struct
+    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)
+    p = a * b  # The binary32 product is exact in binary64.
+    if abs(p) < abs(c): p, c = c, p
+    s = p + c
+    if not math.isfinite(s): return s
+    err = c - (s - p)  # FastTwoSum residual.
+    if err != 0 and struct.pack('>d', s)[-1] & 1 == 0:
+        s = math.nextafter(s, math.copysign(math.inf, err))
+    return al_round_f32(s)
 
 # Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
 def xae_bmac_wrap_arg(expr, kind, bname):
@@ -132,6 +152,32 @@ def xae_bmac_build(fname, bname, caps, op, kinds, asym, gsym):
 # macro
 def xae_def_b(fname, bname, op, *kinds):
     return xae_bmac_build(fname, bname, None, op, kinds, sym("a#"), sym("g#"))
+
+# Normalize only FMA NaNs so the source and AIR evaluators model the portable Wasm result.
+# local
+def xae_fma_result(x: float) -> float:
+    if al_num_eq(x, x):
+        return x
+    else:
+        return bits_to_f64(9221120237041090560)
+
+# Delegate to the native exact fallback or fused instruction, not a multiply and add.
+# local
+def xae_fma64(a: float, b: float, c: float) -> float:
+    return xae_fma_result(al_f64_fma(a, b, c))
+
+# Round inputs and result at binary32 precision through the public builtin.
+# local
+def xae_fma32(a: float, b: float, c: float) -> float:
+    return xae_fma_result(al_f32_fma(a, b, c))
+
+xae_def_b(xae_b_f64_fma, "f64-fma", xae_fma64, f64num_f64, f64num_f64, f64num_f64)
+
+xae_def_b(xae_b_f32_fma, "f32-fma", xae_fma32, f64num_f64, f64num_f64, f64num_f64)
+
+xae_def_b(xae_b_f16_widen, "f16-bits->f32", f16_bits_to_f32, int)
+
+xae_def_b(xae_b_f16_narrow, "f32->f16-bits", f32_to_f16_bits, f64num_f64)
 
 # Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.
 # macro

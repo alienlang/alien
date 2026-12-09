@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 60 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -524,39 +524,6 @@ function xaAcrCPatchMaxFrame(xs: unknown, mf: unknown, acc: unknown): unknown {
   }
 }
 
-/** Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln). */
-export function xaAcrCDropDioEpollForms(forms: unknown, acc: unknown): unknown {
-  if ((forms === null)) {
-    return reverse(acc);
-  } else {
-    const f = head(forms);
-    const isEp = (
-      pairp(f) &&
-      (
-        al_equal(xaAirRtKwStr(head(f)), "routine") &&
-        (pairp(tail(f)) && al_equal(nth(1n, f), "rt_acr_epoll_wait_fd"))
-      )
-    );
-    return xaAcrCDropDioEpollForms(tail(forms), (al_truthy(isEp) ? acc : cons(f, acc)));
-  }
-}
-
-/** Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln). */
-export function xaAcrCDropDioEpollSigs(sigs: unknown, acc: unknown): unknown {
-  if ((sigs === null)) {
-    return reverse(acc);
-  } else {
-    const s = head(sigs);
-    return xaAcrCDropDioEpollSigs(tail(sigs), (al_equal(head(s), "rt_acr_epoll_wait_fd") ? acc : cons(s, acc)));
-  }
-}
-
-/** Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln. */
-// local
-function xaAcrCLegacyEpollWaitAsm(): unknown {
-  return reverse(xaAsm(null, label("rt_acr_sys_epoll_wait"), movRr(10n, 1n), movRi(0n, 232n), syscall(), ret()));
-}
-
 /** Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation. */
 // local
 function xaAcrCFullManifest(): unknown {
@@ -570,19 +537,17 @@ function xaAcrCFullManifest(): unknown {
  */
 // local
 function xaAcrCFullManifestR15(r15P: unknown): unknown {
-  const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
-  const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
   const allForms = xaAppendFast(
     xaAcrRtForms(),
     xaAppendFast(
-      dioForms,
+      xaAcrDioForms(),
       xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrParForms(), xaAcrLibForms()))
     )
   );
   const allSigs = xaAppendFast(
     xaAcrRtExpectedSigs(),
     xaAppendFast(
-      dioSigs,
+      xaAcrDioExpectedSigs(),
       xaAppendFast(
         xaAcrReactorExpectedSigs(),
         xaAppendFast(xaAcrParExpectedSigs(), xaAcrLibExpectedSigs())
@@ -591,18 +556,9 @@ function xaAcrCFullManifestR15(r15P: unknown): unknown {
   );
   const allAsm = xaAppendFast(
     (al_truthy(r15P) ? xaAcrRtAsmIrR15() : xaAcrRtAsmIr()),
-    xaAppendFast(
-      (al_truthy(r15P) ? xaAcrReactorX64AsmIrAndroid() : xaAcrReactorX64AsmIr()),
-      xaAcrCLegacyEpollWaitAsm()
-    )
+    (al_truthy(r15P) ? xaAcrReactorX64AsmIrAndroid() : xaAcrReactorX64AsmIr())
   );
-  const allRoots = xaAppendFast(
-    xaAcrRtAsmRoots(),
-    xaAppendFast(
-      xaAcrReactorAsmRoots(true),
-      [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-    )
-  );
+  const allRoots = xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(true));
   const allData = xaAppendFast(
     xaAcrRtDataIr(),
     xaAppendFast(
@@ -648,14 +604,16 @@ export function xaAcrFrontOpts(forms: unknown, o2P: unknown, preemptP: unknown, 
     return xaAcrFront(forms, o2P, preemptP, jitMsg);
   } else {
     const cmod00 = xaAirPrepCmodOpts(forms, capsStr, true, null, true, o2P, contracts, null, true);
-    const _bchk = xaBorpAcrReject(cmod00);
     const cmod01 = ((dbg === null) ? cmod00 : xaCmodUpd(cmod00, _dbg, dbg));
     const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod01) : cmod01);
     const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
     const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
     const parP = (
       al_bool((xaCmodSandboxP(cmod0) === null)) &&
-      (al_bool((xaCmodCaps(cmod0) === null)) && al_bool((nF0 >= 160n)))
+      (
+        al_bool((xaCmodCaps(cmod0) === null)) &&
+        (al_bool((nF0 >= 160n)) && al_bool((xaAirWproofModuleProposalsP(cmod0) === null)))
+      )
     );
     const lw = xaAcrCFrontLower(cmod0, topFn, xaAirBuildFnLblMap(cmod0, topFn), parP);
     const cmod0b = nth(1n, lw);
@@ -1424,9 +1382,9 @@ function xaAcrLibStopRoutines(): unknown {
   ];
 }
 
-/** Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state. */
+/** Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs. */
 // local
-function xaAcrLibFreeRoutines(): unknown {
+function xaAcrLibFreeReactorRoutines(): unknown {
   return [
     [
       sym("routine"),
@@ -1504,6 +1462,11 @@ function xaAcrLibFreeRoutines(): unknown {
             sym("i64"),
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n]
           ],
+          [
+            sym("pins"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0n]
+          ],
           [sym("i"), sym("i64"), 0n]
         ],
         [
@@ -1537,6 +1500,11 @@ function xaAcrLibFreeRoutines(): unknown {
           sym("if"),
           [sym("!="), sym("rbufs"), 0n],
           [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840n]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("pins"), 0n],
+          [sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 4096n]
         ],
         [
           sym("let"),
@@ -1606,6 +1574,8 @@ function xaAcrLibFreeRoutines(): unknown {
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0n, 0n],
@@ -1620,7 +1590,14 @@ function xaAcrLibFreeRoutines(): unknown {
         ],
         [sym("ret")]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free. */
+// local
+function xaAcrLibFreeSchedRoutines(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_lib_zero_words",
@@ -1681,11 +1658,11 @@ function xaAcrLibFreeRoutines(): unknown {
         [[sym("b"), sym("i64"), 0n]],
         [
           sym("while"),
-          [sym("<"), sym("b"), 4n],
+          [sym("<"), sym("b"), 6n],
           [
             sym("let*"),
             [
-              [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 127536n, [sym("shl"), sym("b"), 4n]]]],
+              [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 127792n, [sym("shl"), sym("b"), 4n]]]],
               [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n]],
               [sym("sz"), sym("i64"), [sym("shl"), 65536n, sym("b")]]
             ],
@@ -1911,9 +1888,9 @@ function xaAcrLibGateRoutines(): unknown {
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_batches"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_free"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_cur"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_end"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_batches"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_attached"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nur_grown"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_ptr"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_end"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_ptr"]], 0n, 0n],
@@ -2233,8 +2210,11 @@ export function xaAcrLibForms(): unknown {
     xaAppendFast(
       xaAcrLibStopRoutines(),
       xaAppendFast(
-        xaAcrLibFreeRoutines(),
-        xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+        xaAcrLibFreeReactorRoutines(),
+        xaAppendFast(
+          xaAcrLibFreeSchedRoutines(),
+          xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+        )
       )
     )
   );
@@ -2369,6 +2349,21 @@ export function xaAcrLibShutdownGateX64(ir: unknown, acc: unknown): unknown {
   }
 }
 
+/** Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs. */
+// local
+function xaAcrX64ShaniTrampIr(t2: unknown, rtMod: unknown, optFns: unknown, userLfuncs: unknown): unknown {
+  const refs = xaAirRtShakeScanModFns(
+    xaAirModFuncs(rtMod),
+    xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, null))
+  );
+  const t2b = ((!(xaAirRtInListP("rt_crc32c_hw", refs) === null)) ? xaRtCrc32cHwOnto(t2) : t2);
+  if ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null))) {
+    return xaAirM4bTrampShaniOnlyIr(t2b);
+  } else {
+    return t2b;
+  }
+}
+
 /**
  * Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
  * TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
@@ -2378,6 +2373,12 @@ export function xaAcrLibShutdownGateX64(ir: unknown, acc: unknown): unknown {
  */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown): unknown {
+  return xaAcrCompileX64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, null);
+}
+
+/** `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown, fpContract: unknown): unknown {
   const td0 = (stringp(td) ? xaTgtLookup(td) : td);
   const _tchk = (
     (td0 === null)
@@ -2391,14 +2392,15 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       : (() => { throw new Error(("acr-compile-x64-obj: not an x86-64 Android target: " + al_str(td))); })()
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMtOpts(
+  const s1 = xaAirM4bStage1UserMtFpc(
     forms,
     "all",
     true,
     true,
     o2P,
-    xaMtOptsMk(td1, true, libP, pfx, null, null),
-    preemptP
+    xaMtOptsMkCli(td1, true, libP, pfx, null, null, null),
+    preemptP,
+    fpContract
   );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
@@ -2475,7 +2477,7 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
       const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
       const pswap = xaObjX64AndroidPthreadSwap(true, xaAirModFuncs(rtMod));
-      const rr = xaObjX64CompileFnsTd(head(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1, null);
+      const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1);
       const cmod1 = head(rr);
       const rtIrs = tail(rr);
       const optDm = xaAirBuildDataMapLoop(optData, new Map());
@@ -2490,8 +2492,9 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const t0 = xaAirM4bTrampCloIrOpts(null, true);
       const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
+      const t3 = xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs);
       const trampIr = xaRtFfiBmi2MaybeAppend(
-        xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap)),
+        xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), null, null), tail(pswap)),
         rtMod
       );
       const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
@@ -2593,9 +2596,7 @@ export function xaAcrCompileX64ObjCli(): unknown {
       : (() => { throw new Error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>"); })()
   );
   const forms = xaObjReadFormsLoop([filePath], null);
-  const __th_1 = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt));
-  const __th_2 = xaAcrCompileX64ObjTd(forms, tgt, o2, true, libP, libPfx, __th_1);
-  return xaAcrObjWriteOutputs(opts, outObj, __th_2);
+  return xaAcrObjWriteOutputs(opts, outObj, xaAcrCompileX64ObjTdFpc(forms, tgt, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt)), (opts.get("fp-contract") ?? null)));
 }
 
 /** Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj. */

@@ -189,7 +189,11 @@
                     (xa-be-a64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map))))
          (ng (xa-list-len gpr-items))
          (no-tc-p (and (fx> (vec-len ctx) 14) (at ctx 14)))
-         (epi-info (if (and (null fp-items) (fx<= ng 1) (fx> (vec-len ctx) 12)) (at ctx 12) nil)))
+         (raw-mv-p (xa-air-int-fn-raw-mv-p air-fn))
+         (_rmv-chk (if (and raw-mv-p (or (fx> ng 8) (fx> (fx+ ng (xa-list-len fp-items)) 8)))
+                     (error (cat "A64 raw-mv ret overflow: ng=" (str ng)))
+                     nil))
+         (epi-info (if (and (not raw-mv-p) (null fp-items) (fx<= ng 1) (fx> (vec-len ctx) 12)) (at ctx 12) nil)))
     (cond
       ((fx= ng 0)
        (let ((s0 (xa-be-a64-emit (list 'movz 0 7 0) st-fp)))
@@ -198,7 +202,7 @@
            (let* ((s1 (if (and (not (null epi-info)) (fx= bid (nth 0 epi-info)))
                         (xa-be-a64-emit (list 'lbl (nth 1 epi-info)) s0)
                         s0))
-                  (s2 (if no-tc-p s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
+                  (s2 (if (or no-tc-p raw-mv-p) s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
              (->> s2
                (xa-be-a64-emit-prof-exit fr)
                (xa-be-a64-emit-epilogue fr)
@@ -213,13 +217,13 @@
            (let* ((s1 (if (and (not (null epi-info)) (fx= bid (nth 0 epi-info)))
                         (xa-be-a64-emit (list 'lbl (nth 1 epi-info)) s0)
                         s0))
-                  (s2 (if no-tc-p s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
+                  (s2 (if (or no-tc-p raw-mv-p) s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
              (->> s2
                (xa-be-a64-emit-prof-exit fr)
                (xa-be-a64-emit-epilogue fr)
                (xa-be-a64-emit (list 'ret)))))))
       (t
-       (let* ((st1 (xa-be-a64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp))
+       (let* ((st1 (if raw-mv-p st-fp (xa-be-a64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp)))
               (tret '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"))
               (mv-pairs (xa-be-a64-typed-reg-pairs gpr-items tret nil vmap loc-map nil nil))
               (reg-pairs (car mv-pairs))
@@ -230,13 +234,15 @@
                      (xa-be-a64-emit-parcopy-movs movs fr st1)))
               (st3 (xa-be-a64-load-imm-typed-args imm-items loc-map vmap fr data-map st2))
               (frameless-p (xa-be-a64-fr-frameless-p fr))
-              (st4 (->> st3
-                     (xa-be-a64-emit-imm64 16 ng)
-                     (xa-be-a64-emit (list 'str-x 16 28 216))
-                     (xa-be-a64-emit (if frameless-p
-                                       (list 'mov-rr 16 29)
-                                       (list 'ldr-x 16 29 0)))
-                     (xa-be-a64-emit (list 'str-x 16 28 224)))))
+              (st4 (if (or no-tc-p raw-mv-p)
+                     st3
+                     (->> st3
+                       (xa-be-a64-emit-imm64 16 ng)
+                       (xa-be-a64-emit (list 'str-x 16 28 216))
+                       (xa-be-a64-emit (if frameless-p
+                                         (list 'mov-rr 16 29)
+                                         (list 'ldr-x 16 29 0)))
+                       (xa-be-a64-emit (list 'str-x 16 28 224))))))
          (->> st4
            (xa-be-a64-emit-prof-exit fr)
            (xa-be-a64-emit-epilogue fr)
@@ -1359,8 +1365,11 @@
          (let* ((cname (xa-air-v-callee-name args))
                 (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
                 (tg (xa-be-a64-retguard-code (xa-air-term-attrs term)))
-                (st1 (->> st
-                       (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                (lay (xa-air-int-call-layout term (xa-air-ra-target-a64)))
+                (st0 (if (null lay)
+                       (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st)
+                       (xa-be-a64-emit-abi-args-setup lay (cdr args) nil valtbl loc-map vmap fr data-map t st)))
+                (st1 (->> st0
                        (xa-be-a64-emit-prof-exit fr)
                        (xa-be-a64-emit-epilogue fr))))
            (if (null tg)
@@ -1485,9 +1494,7 @@
               (xa-be-a64-stage-argv-loop targs 0 argc fr loc-map vmap data-map)
               (xa-be-a64-emit-imm64 0 argc)
               (xa-be-a64-emit-argv-ptr 1 argc fr)
-              (xa-be-a64-emit (list 'bl "rt_b_error"))
-              (xa-be-a64-scrub-stage-slots argc fr)
-              (xa-be-a64-emit-mv-fwd-epilogue fr))))
+              (xa-be-a64-emit-trap-call "rt_b_error" fr))))
          ((and (equal kind "i64") (pairp (cdr args)))
           (->> st
             (xa-be-a64-load-op-gpr (nth 1 args) 0 loc-map vmap fr nil data-map)
@@ -2077,8 +2084,9 @@
 
 ;; Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 ;; (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
-(def- xa-be-a64-lower-blk-insts-op (insts i n bstart air-fn ctx st ins op0 c0)
-  (let ((rot (if (and (fx= c0 108) (fx> (len op0) 2) (fx= (char-code-at op0 2) 115))
+(def- xa-be-a64-lower-blk-insts-op (insts i n bstart air-fn ctx st0 ins op0 c0)
+  (let* ((st (xa-be-a64-ev-mark ctx i st0))
+         (rot (if (and (fx= c0 108) (fx> (len op0) 2) (fx= (char-code-at op0 2) 115))
                (xa-be-a64-try-rotate insts i n air-fn ctx st)
                nil)))
     (if (null rot)
@@ -2268,7 +2276,7 @@
            (ivinfo (xa-air-ra-res-ivinfo (at ctx 5)))
            (bsh (get (xa-air-ra-ivinfo-blk-spans ivinfo) bid))
            (bstart (if (null bsh) 0 (car bsh)))
-           (st0 (xa-be-a64-emit (list 'lbl blbl) st))
+           (st0 (xa-be-a64-emit (list 'lbl blbl) (xa-be-a64-ev-mark ctx (fx- -1 bid) st)))
            (jmap (if (fx> (vec-len ctx) 11) (at ctx 11) nil))
            (jlbl (if (null jmap) nil (get jmap bid)))
            (st0a (if (null jlbl) st0 (xa-be-a64-emit (list 'lbl jlbl) st0)))
@@ -2290,7 +2298,7 @@
                    (xa-be-a64-match-br-fusion insts ni term (at ctx 8) air-fn ctx from-bjoin-p)
                    nil))
            (emit-n (cond ((pairp bfus) (fx- ni 2)) ((eq bfus 'fuse) (fx- ni 1)) (t ni)))
-           (st2 (xa-be-a64-lower-blk-insts insts 0 emit-n bstart air-fn ctx st1))
+           (st2 (xa-be-a64-ev-mark ctx ni (xa-be-a64-lower-blk-insts insts 0 emit-n bstart air-fn ctx st1)))
            (st3 (cond
                   ((pairp bfus)
                    (let ((fk (car bfus))
@@ -2305,6 +2313,14 @@
                    (xa-be-a64-lower-fused-br bid (xa-air-v-inst-at insts (fx- ni 1)) term next-bid air-fn ctx st2))
                   (t (xa-be-a64-lower-term bid term next-bid air-fn ctx st2)))))
       (xa-be-a64-lower-blks-loop (cdr ord) air-fn ctx st3))))
+
+;; `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+;; dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+;; `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+(def xa-be-a64-ev-mark (ctx k st)
+  (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
+    (let ((m (list 'air-mark k))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
+    st))
 
 ;; Defer non-entry `cold` blocks after hot blocks to improve I-cache locality and keep branches short.
 (def xa-be-a64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
@@ -2396,7 +2412,7 @@
            errs
            (cons (cat "invalid movw operand at #" (str idx)) errs)))
         ((mov-rr mvn-r neg-r clz rbit rev rev32 fsqrt-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
-                 fsqrt-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd cnt-8b addv-8b
+                 fsqrt-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
                  ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
                  ldaxr-x ldaxr-w ldaxr-h ldaxr-b fcmp-d fcmp-s cmp-r cmp-sp cmp-r-asr63 tst-r)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)))
@@ -2411,8 +2427,8 @@
            errs
            (cons (cat "invalid stlxr operand at #" (str idx)) errs)))
         ((add-r adds-r sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
-                sdiv udiv lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
-                crc32cb crc32ch crc32cw crc32cx v-sha256h v-sha256h2 v-sha256su1
+                sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
+                crc32cb crc32ch crc32cw crc32cx v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
                 casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
                 swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins))
@@ -2586,16 +2602,21 @@
               (not (null (nth 3 ins))))
        errs
        (cons (cat "invalid adr-str-x operand at #" (str idx)) errs)))
-    ((br blr msr-tpidr mrs-tpidr mrs-cntvct dc-cvau ic-ivau mrs-ctr-el0)
+    ((br blr msr-tpidr mrs-tpidr mrs-cntvct dc-cvau dc-cvac dc-civac dc-ivac ic-ivau mrs-ctr-el0)
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid single-reg operand at #" (str idx)) errs)))
-    ((ret nop align8 align16 align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex) errs)
-    ((svc brk)
+    ((mrs-sysreg msr-sysreg)
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-fx-p (nth 2 ins))
+              (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 32767))
+       errs
+       (cons (cat "invalid sysreg operand at #" (str idx)) errs)))
+    ((ret nop align8 align16 align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex) errs)
+    ((svc hvc smc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
        (cons (cat "invalid svc/brk imm at #" (str idx)) errs)))
-    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor
+    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor
       v-bsl)
      (if (and (xa-be-a64-chk-v-arr-p op (nth 1 ins))
               (xa-be-a64-chk-reg31-p (nth 2 ins))
@@ -2603,7 +2624,12 @@
               (xa-be-a64-chk-reg31-p (nth 4 ins)))
        errs
        (cons (cat "invalid NEON 3-reg operand at #" (str idx)) errs)))
-    ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha256su0)
+    ((v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4)
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins))
+              (xa-be-a64-chk-reg31-p (nth 3 ins)))
+       errs
+       (cons (cat "invalid signed-dot 3-reg operand at #" (str idx)) errs)))
+    ((v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-addp-d v-faddp-d v-rev32 v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)))
        errs
        (cons (cat "invalid NEON 2-reg operand at #" (str idx)) errs)))
@@ -2651,6 +2677,7 @@
 ;; xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 (def xa-be-a64-chk-v-arr-p (op arr)
   (case op
+    (v-fmls (or (eq arr 's4) (eq arr 'd2)))
     ((v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
     ((v-mul v-mla v-smin v-smax)
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))

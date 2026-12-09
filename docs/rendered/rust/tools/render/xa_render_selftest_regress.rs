@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 62 fns, 0 structs | 24 effectful]
-// effects: sys-exec=16
+// effects: sys-exec=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -56,24 +56,24 @@ pub fn xar_st_wave2_typing(td: Val) -> Val {
                         let nodeb = xar_which_cached("node", td);
                         let py_want = "[42, 7, 99, 5, 20]";
                         let js_want = "42,7,99,5,20";
-                        let pr = if (pyb == "") {
-                            {
-                                xar_skip("python3", "wave2-typing python", concat(td, "/x"));
-                                vec![0, py_want, ""]
-                            }
-                        } else {
-                            sys_exec(vec![pyb, "-"], concat(py, "\nprint(use_mod())\n"))
-                        };
-                        let jr = if (nodeb == "") {
-                            {
-                                xar_skip("node", "wave2-typing node", concat(td, "/x"));
-                                vec![0, js_want, ""]
-                            }
-                        } else {
-                            sys_exec(vec![nodeb, "-"], concat(js, "\nconsole.log(useMod().map(String).join(','));\n"))
-                        };
-                        let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
-                        let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
+                        let (py_run, py_det) = xar_exec_expect(
+                        "python3",
+                        pyb,
+                        vec![pyb, "-"],
+                        concat(py, "\nprint(use_mod())\n"),
+                        py_want,
+                        "wave2-typing python",
+                        concat(td, "/x")
+                    );
+                        let (js_run, js_det) = xar_exec_expect(
+                        "node",
+                        nodeb,
+                        vec![nodeb, "-"],
+                        concat(js, "\nconsole.log(useMod().map(String).join(','));\n"),
+                        js_want,
+                        "wave2-typing node",
+                        concat(td, "/x")
+                    );
                         let py_chk = xar_has_all(
                             py,
                             "# Integer score alias.\ntype Score = int",
@@ -258,22 +258,14 @@ pub fn xar_st_wave2_typing(td: Val) -> Val {
                             "wave2-typing-all-langs",
                             all_ok,
                             if al_truthy(&(all_ok)) {
-                                "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok"
+                                concat("fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok", xar_live_skip_note(py_det, js_det))
                             } else {
                                 concat(xar_st_m_okstrs(
                                     "py_syn"(py_syn_ok, py_syn_err),
                                     "js_syn"(js_syn_ok, js_syn_err),
                                     "gofmt"(go_fmt_ok, go_fmt_err),
                                     "erlc"(erlc_ok, erlc_err)
-                                ), " py_run=", if al_truthy(&(py_run)) {
-                                    "t"
-                                } else {
-                                    concat("nil:", xar_trim(head(tail(pr))), "|", xar_trim(nth(2, pr)))
-                                }, " js_run=", if al_truthy(&(js_run)) {
-                                    "t"
-                                } else {
-                                    concat("nil:", xar_trim(head(tail(jr))), "|", xar_trim(nth(2, jr)))
-                                }, xar_st_m_flags(
+                                ), " py_run=", (if al_truthy(&(py_run)) { "t" } else { concat("nil:", py_det) }), " js_run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil:", js_det) }), xar_st_m_flags(
                                     "py"(py_chk),
                                     "js"(js_chk),
                                     "ts"(ts_chk),
@@ -632,22 +624,24 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                         let nodeb = xar_which_cached("node", td);
                         let py_want = "47";
                         let js_want = "47";
-                        let pr = if (pyb == "") {
-                            {
-                                xar_skip("python3", "t7-types python", concat(td, "/x"));
-                                vec![0, py_want, ""]
-                            }
-                        } else {
-                            sys_exec(vec![pyb, "-"], concat(py, "\nprint(t7_demo())\n"))
-                        };
-                        let jr = if (nodeb == "") {
-                            {
-                                xar_skip("node", "t7-types node", concat(td, "/x"));
-                                vec![0, js_want, ""]
-                            }
-                        } else {
-                            sys_exec(vec![nodeb, "-"], concat(js, "\nconsole.log(String(t7Demo()));\n"))
-                        };
+                        let (py_run0, py_det) = xar_exec_expect(
+                        "python3",
+                        pyb,
+                        vec![pyb, "-"],
+                        concat(py, "\nprint(t7_demo())\n"),
+                        py_want,
+                        "t7-types python",
+                        concat(td, "/x")
+                    );
+                        let (js_run, js_det) = xar_exec_expect(
+                        "node",
+                        nodeb,
+                        vec![nodeb, "-"],
+                        concat(js, "\nconsole.log(String(t7Demo()));\n"),
+                        js_want,
+                        "t7-types node",
+                        concat(td, "/x")
+                    );
                         let py_any_src = "(def any-tup ((x tuple) (y (? any))) -> (? any) (if (null y) nil x))\n";
                         let py_any_p = xar_parse_lisp(py_any_src);
                         let py_any_ok = if (head(py_any_p).is_none() || (pyb == "")) {
@@ -659,12 +653,7 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                                 ((head(rr) == 0) && (xar_trim(head(tail(rr))) == "(1,)"))
                             }
                         };
-                        let py_run = if al_truthy(&(py_any_ok)) {
-                            ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want))
-                        } else {
-                            None
-                        };
-                        let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
+                        let py_run = (if al_truthy(&(py_any_ok)) { py_run0 } else { None });
                         let py_chk = xar_st_m_chk(
                             py,
                             _has(
@@ -883,7 +872,7 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                             "t7-types-all-langs",
                             ok,
                             if al_truthy(&(ok)) {
-                                "all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok"
+                                concat("all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok", xar_live_skip_note(py_det, js_det))
                             } else {
                                 concat(xar_st_m_okstrs(
                                     "py-syn"(py_syn_ok, py_syn_err),
@@ -891,7 +880,7 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                                     "ts"(ts_ok, ts_err),
                                     "go"(go_ok, go_err),
                                     "erl"(erl_ok, erl_err)
-                                ), " py-run=", (if al_truthy(&(py_run)) { "t" } else { concat("nil(", head(tail(pr)), "|", nth(2, pr), ")") }), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags(
+                                ), " py-run=", (if al_truthy(&(py_run)) { "t" } else { concat("nil(", py_det, ")") }), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", js_det, ")") }), xar_st_m_flags(
                                     "py"(py_chk),
                                     "js"(js_chk),
                                     "ts-c"(ts_chk),
@@ -1108,15 +1097,15 @@ pub fn xar_st_neon_r1_r9(td: Val) -> Val {
                             let ok7 = xar_st_run_py(td, "r7 wildcard", r7_py, "print(main())", "2");
                             let ok8p = xar_st_run_py(td, "r8 f64-vec py", r8_py, "print(main())", "[2, 2.5]");
                             let nodeb = xar_which_cached("node", td);
-                            let jr8 = if (nodeb == "") {
-                                {
-                                    xar_skip("node", "r8 f64-vec js", concat(td, "/x"));
-                                    vec![0, "2,2.5", ""]
-                                }
-                            } else {
-                                sys_exec(vec![nodeb, "-"], concat(r8_js, "\nconsole.log(main().map(String).join(','));\n"))
-                            };
-                            let ok8j = ((head(jr8) == 0) && (xar_trim(head(tail(jr8))) == "2,2.5"));
+                            let ok8j = xar_exec_expect_ok(
+                                "node",
+                                nodeb,
+                                vec![nodeb, "-"],
+                                concat(r8_js, "\nconsole.log(main().map(String).join(','));\n"),
+                                "2,2.5",
+                                "r8 f64-vec js",
+                                concat(td, "/x")
+                            );
                             let txt_ok = if al_truthy(&(xar_st_m_chk(
                                     r2_rs,
                                     _has("#[repr(transparent)]", "pub struct Score(pub i64);"),
@@ -1327,15 +1316,15 @@ pub fn xar_st_neon_r10_r17(td: Val) -> Val {
                         let ok13p = xar_st_run_py(td, "r13 py gbox", r13_py, "print(main())", "9");
                         let ok14p = xar_st_run_py(td, "r14 py f64div", r14_py, "print(main())", "[inf, 7]");
                         let nodeb = xar_which_cached("node", td);
-                        let jr15 = if (nodeb == "") {
-                            {
-                                xar_skip("node", "r15 js quote match", concat(td, "/x"));
-                                vec![0, "list,vec,miss", ""]
-                            }
-                        } else {
-                            sys_exec(vec![nodeb, "-"], concat(r15_js, "\nconsole.log(main().join(','));\n"))
-                        };
-                        let ok15j = ((head(jr15) == 0) && (xar_trim(head(tail(jr15))) == "list,vec,miss"));
+                        let ok15j = xar_exec_expect_ok(
+                            "node",
+                            nodeb,
+                            vec![nodeb, "-"],
+                            concat(r15_js, "\nconsole.log(main().join(','));\n"),
+                            "list,vec,miss",
+                            "r15 js quote match",
+                            concat(td, "/x")
+                        );
                         let ok17b = xar_st_r17_improper_case_ok(tail(p17b), vec!["py", "js", "ts", "rust", "go", "erl"]);
                         let txt_ok = if al_truthy(&(xar_has_all(r10_erl, "al_f64(", "error:badarg ->", "_h"))) {
                             if al_truthy(&(xar_has_all(
@@ -2599,16 +2588,16 @@ pub fn xar_st_t9a_types_all_langs(td: Val) -> Val {
                         ),
                         {
                             let nodeb = xar_which_cached("node", td);
-                            let jr = if (nodeb == "") {
-                                {
-                                    xar_skip("node", "t9a-types node", concat(td, "/x"));
-                                    vec![0, "19", ""]
-                                }
-                            } else {
-                                sys_exec(vec![nodeb, "-"], concat(js, "\n", xar_st_t9a_js_tail()))
-                            };
+                            let (js_run, js_det) = xar_exec_expect(
+                            "node",
+                            nodeb,
+                            vec![nodeb, "-"],
+                            concat(js, "\n", xar_st_t9a_js_tail()),
+                            "19",
+                            "t9a-types node",
+                            concat(td, "/x")
+                        );
                             let py_run = xar_st_run_py(td, "t9a-types python", py, xar_st_t9a_py_tail(), "19");
-                            let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "19"));
                             let py_chk = xar_st_t9a_py_ok(py);
                             let js_chk = xar_st_t9a_js_ok(js);
                             let ts_chk = xar_st_t9a_ts_ok(ts);
@@ -2693,7 +2682,7 @@ pub fn xar_st_t9a_types_all_langs(td: Val) -> Val {
                                 "t9a-types-all-langs",
                                 ok,
                                 if al_truthy(&(ok)) {
-                                    "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+                                    concat("closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok", xar_live_skip_note(js_det, ""))
                                 } else {
                                     concat(xar_st_m_okstrs(
                                         "py-syn"(py_syn_ok, py_syn_err),
@@ -2704,7 +2693,7 @@ pub fn xar_st_t9a_types_all_langs(td: Val) -> Val {
                                         "erl"(erl_ok, erl_err),
                                         "cpp"(cpp_ok, cpp_err),
                                         "cppx"(cppx_ok, cppx_err)
-                                    ), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags(
+                                    ), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", js_det, ")") }), xar_st_m_flags(
                                         "py"(py_chk),
                                         "js"(js_chk),
                                         "ts-c"(ts_chk),
@@ -3054,16 +3043,16 @@ pub fn xar_st_t9a_fixes(td: Val) -> Val {
                         ),
                         {
                             let nodeb = xar_which_cached("node", td);
-                            let jr = if (nodeb == "") {
-                                {
-                                    xar_skip("node", "t9a-fixes node", concat(td, "/x"));
-                                    vec![0, "44", ""]
-                                }
-                            } else {
-                                sys_exec(vec![nodeb, "-"], concat(js, "\n", xar_st_t9a_fix_js_tail()))
-                            };
+                            let (js_run, js_det) = xar_exec_expect(
+                            "node",
+                            nodeb,
+                            vec![nodeb, "-"],
+                            concat(js, "\n", xar_st_t9a_fix_js_tail()),
+                            "44",
+                            "t9a-fixes node",
+                            concat(td, "/x")
+                        );
                             let py_run = xar_st_run_py(td, "t9a-fixes python", py, xar_st_t9a_fix_py_tail(), "44");
-                            let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "44"));
                             let py_chk = xar_st_t9a_fix_py_ok(py);
                             let js_chk = xar_st_t9a_fix_js_ok(js);
                             let ts_chk = xar_st_t9a_fix_ts_ok(ts);
@@ -3141,7 +3130,7 @@ pub fn xar_st_t9a_fixes(td: Val) -> Val {
                                 "t9a-fixes",
                                 ok,
                                 if al_truthy(&(ok)) {
-                                    "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)"
+                                    concat("H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)", xar_live_skip_note(js_det, ""))
                                 } else {
                                     concat(xar_st_m_okstrs(
                                         "py-syn"(py_syn_ok, py_syn_err),
@@ -3152,7 +3141,7 @@ pub fn xar_st_t9a_fixes(td: Val) -> Val {
                                         "erl"(erl_ok, erl_err),
                                         "cpp"(cpp_ok, cpp_err),
                                         "or-cpp"(orc_ok, orc_err)
-                                    ), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags(
+                                    ), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", js_det, ")") }), xar_st_m_flags(
                                         "py"(py_chk),
                                         "js"(js_chk),
                                         "ts-c"(ts_chk),

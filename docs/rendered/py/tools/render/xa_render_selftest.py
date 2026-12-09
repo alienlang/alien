@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 89 fns, 0 structs | 67 effectful]
-# effects: sys-exec=36
+# [Alien pure view (python) | 93 fns, 0 structs | 70 effectful]
+# effects: sys-exec=20
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -499,6 +499,37 @@ def xar_okstr(ok, err):
     else:
         return "nil"
 
+# Run an optional tool and compare trimmed stdout against `want`, returning (values ok-p detail-str).
+# When `tool-path` is empty, logs `[SKIP]` and returns `(values t "SKIPPED")` without substituting expected stdout.
+# !caps: (!io !fs !exec)
+def xar_exec_expect(tool_name, tool_path, argv, stdin_s, want, label, ref_path):
+    if al_equal(tool_path, ""):
+        xar_skip(tool_name, label, ref_path)
+        return (True, "SKIPPED")
+    else:
+        res = sys_exec(argv, stdin_s)
+        rc = head(res)
+        got = xar_trim(head(tail(res)))
+        err = xar_trim(nth(2, res))
+        if (al_num_eq(rc, 0) and al_equal(got, want)):
+            return (True, got)
+        else:
+            return (None, ("rc=" + str(rc) + " got=" + got + " err=" + err))
+
+# Boolean form of `xar-exec-expect` for `let*` bindings: true when the live run matched `want` or the
+# optional tool is absent (an explicit `[SKIP]` is logged; expected stdout is never substituted).
+# !caps: (!io !fs !exec)
+def xar_exec_expect_ok(tool_name, tool_path, argv, stdin_s, want, label, ref_path):
+    ok, _det = xar_exec_expect(tool_name, tool_path, argv, stdin_s, want, label, ref_path)
+    return ok
+
+# Return a parenthetical note when either optional live-execution detail is "SKIPPED", or "" when both ran.
+def xar_live_skip_note(d1, d2):
+    if (al_equal(d1, "SKIPPED") or al_equal(d2, "SKIPPED")):
+        return " (optional live exec SKIPPED)"
+    else:
+        return ""
+
 # Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 # !caps: (!io !fs !exec)
 def xar_preflight_td(td):
@@ -880,7 +911,8 @@ def xar_st_effects_pure_by_default(td):
 # !caps: (!io !fs !exec)
 def xar_st_mini_alien(td):
     if (not al_truthy(xar_regular_file_p("bench/mini_alien.aln"))):
-        return xar_st_report("stress-mini-alien", True, "skipped (bench/mini_alien.aln not in cwd)")
+        xar_skip("bench/mini_alien.aln", "stress-mini-alien", (td + "/x"))
+        return True
     else:
         t0 = sys_time_ns()
         return xar_with_parsed(
@@ -1956,7 +1988,10 @@ def xar_st_float_literals(td):
         "float-literals",
         forms,
         xar_st_float_src(),
-        xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), xar_st_float_check(td, py, js, ts, rs))
+        xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), (
+            lambda lits_ok, builtins_ok:
+                (builtins_ok if al_truthy(lits_ok) else None)
+        )(xar_st_float_check(td, py, js, ts, rs), xar_st_fpx_check(td)))
     )
 
 # Syntax-check and optionally execute rendered Python and JS float-literal output, asserting exact
@@ -1971,16 +2006,8 @@ def xar_st_float_check(td, py, js, ts, rs):
     js_ok, js_err = xar_validate_js(jsp)
     pyb = xar_which_cached("python3", td)
     nodeb = xar_which_cached("node", td)
-    pr = (
-        (xar_skip("python3", "float-literals python execution", pyp), [0, "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", ""])[-1]
-        if al_equal(pyb, "")
-        else sys_exec([pyb, "-"], (py + "\nprint(plain())\n"))
-    )
-    jr = (
-        (xar_skip("node", "float-literals node execution", jsp), [0, "1.5,1e+22,5e-324,0.1,100000,0.25", ""])[-1]
-        if al_equal(nodeb, "")
-        else sys_exec([nodeb, "-"], (js + "\nconsole.log(plain().join(\",\"));\n"))
-    )
+    py_run, py_det = xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(plain())\n"), "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", "float-literals python execution", pyp)
+    js_run, js_det = xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(plain().join(\",\"));\n"), "1.5,1e+22,5e-324,0.1,100000,0.25", "float-literals node execution", jsp)
     txt_ok = (
         (
             (
@@ -2010,16 +2037,7 @@ def xar_st_float_check(td, py, js, ts, rs):
         ))
         else None
     )
-    run_ok = (
-        al_bool(al_num_eq(head(pr), 0)) and
-        (
-            al_equal(xar_trim(head(tail(pr))), "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]") and
-            (
-                al_bool(al_num_eq(head(jr), 0)) and
-                al_equal(xar_trim(head(tail(jr))), "1.5,1e+22,5e-324,0.1,100000,0.25")
-            )
-        )
-    )
+    run_ok = (js_run if al_truthy(py_run) else None)
     ok = (
         ((run_ok if al_truthy(txt_ok) else None) if al_truthy(js_ok) else None)
         if al_truthy(py_ok)
@@ -2028,12 +2046,78 @@ def xar_st_float_check(td, py, js, ts, rs):
     xar_safe_unlink(pyp)
     xar_safe_unlink(jsp)
     return xar_st_report("float-literals", ok, (
-        "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols"
+        ("f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols" + xar_live_skip_note(py_det, js_det))
         if al_truthy(ok)
-        else ("txt=" + xar_st_m_tf(txt_ok) + " run=" + xar_st_m_tf(run_ok) + " py_err=" + py_err + " js_err=" + js_err + " py=" + xar_trim(head(tail(pr))) + " js=" + xar_trim(head(tail(jr))) + "\n" + py)
+        else ("txt=" + xar_st_m_tf(txt_ok) + " run=" + xar_st_m_tf(run_ok) + " py_err=" + py_err + " js_err=" + js_err + " py=" + py_det + " js=" + js_det + "\n" + py)
     ))
 
-# JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+# Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
+# local
+# !caps: (!io !fs !exec)
+def xar_st_fpx_check(td):
+    return xar_with_parsed(
+        "float-builtins",
+        forms,
+        ("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n" + "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n" + "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n" + "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n" + "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+        xar_st_m_render(forms, py("py")(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")), (
+            lambda txt_ok:
+                (
+                    lambda nodeb:
+                        (
+                            lambda pyb:
+                                (
+                                    lambda js_ok, js_det:
+                                        (
+                                            lambda py_ok, py_det:
+                                                (
+                                                    lambda py_fma:
+                                                        (
+                                                            lambda dfma_ok:
+                                                                xar_st_report("float-builtins", (
+                                                                    ((dfma_ok if al_truthy(py_ok) else None) if al_truthy(js_ok) else None)
+                                                                    if al_truthy(txt_ok)
+                                                                    else None
+                                                                ), ("mappings=" + xar_st_m_tf(txt_ok) + "; Python=" + py_det + "; Node=" + js_det))
+                                                        )(xar_exec_expect_ok("Python 3.13+ with math.fma", py_fma, [py_fma, "-"], (py + "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"), "ok", "float-builtins Python f64-fma execution", xar_path_join(td, "fpx-f64.py")))
+                                                )((
+                                                        ""
+                                                        if al_equal(pyb, "")
+                                                        else (
+                                                            lambda probe:
+                                                                (pyb if al_num_eq(head(probe), 0) else "")
+                                                        )(sys_exec([pyb, "-c", "from math import fma"], ""))
+                                                    ))
+                                        )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n" + "assert math.copysign(1, widen_half(0x18000)) == -1\n" + "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n" + "print('ok')\n"), "ok", "float-builtins python execution", xar_path_join(td, "fpx.py"))))
+                                )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n" + "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n" + "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n" + "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"), "true", "float-builtins node execution", xar_path_join(td, "fpx.js"))))
+                        )(xar_which_cached("python3", td))
+                )(xar_which_cached("node", td))
+        )((
+                (
+                    (
+                        (
+                            xar_has_all(
+                                go,
+                                "import alMath \"math\"",
+                                "alMath.FMA",
+                                "alMath.Nextafter",
+                                "alMath.Float32bits",
+                                "alF16Narrow(alNegZero())"
+                            )
+                            if al_truthy(xar_has_all(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)"))
+                            else None
+                        )
+                        if al_truthy(xar_has_all(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()"))
+                        else None
+                    )
+                    if al_truthy(xar_has_all(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n"))
+                    else None
+                )
+                if al_truthy(xar_has_all(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)"))
+                else None
+            )))
+    )
+
+# JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 # and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 # !caps: (!io !fs !exec)
 def xar_st_js_ints(td):
@@ -2044,41 +2128,27 @@ def xar_st_js_ints(td):
     else:
         forms = tail(pres)
         return xar_st_m_render(forms, js("js")(ts("ts")), (
-            lambda nodeb:
+            lambda nodeb, want:
                 (
-                    lambda want:
+                    lambda js_run, js_det:
                         (
-                            lambda jr:
-                                (
-                                    lambda ok:
-                                        xar_st_report("js-integers", ok, (
-                                            "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
-                                            if al_truthy(ok)
-                                            else ("js=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)))
-                                        ))
-                                )((
-                                        (
-                                            (
-                                                xar_str_contains_p(ts, "bigint")
-                                                if al_truthy(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))
-                                                else None
-                                            )
-                                            if al_equal(xar_trim(head(tail(jr))), want)
-                                            else None
-                                        )
-                                        if al_num_eq(head(jr), 0)
-                                        else None
-                                    ))
+                            lambda ok:
+                                xar_st_report("js-integers", ok, (
+                                    ("js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws" + xar_live_skip_note(js_det, ""))
+                                    if al_truthy(ok)
+                                    else ("js=" + js_det)
+                                ))
                         )((
-                                (xar_skip("node", "js-integers execution", (td + "/x")), [0, want, ""])[-1]
-                                if al_equal(nodeb, "")
-                                else sys_exec(
-                                    [nodeb, "-"],
-                                    (js + "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n" + "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n")
+                                (
+                                    xar_str_contains_p(ts, "bigint")
+                                    if al_truthy(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))
+                                    else None
                                 )
+                                if al_truthy(js_run)
+                                else None
                             ))
-                )("15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30")
-        )(xar_which_cached("node", td)))
+                )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n" + "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n"), want, "js-integers execution", (td + "/x"))))
+        )(xar_which_cached("node", td), "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30"))
 
 # Self-test verifying UTF-8 byte-string semantics for `len`/`at`/`byte`/`sub` under Python/Node and
 # confirming a `nil` `case` key never matches.
@@ -2090,60 +2160,38 @@ def xar_st_bytes_case(td):
         forms,
         src,
         xar_st_m_render(forms, py("py")(js("js"), rs("rust")), (
-            lambda pyb:
+            lambda pyb, nodeb:
                 (
-                    lambda nodeb:
+                    lambda py_run, py_det:
                         (
-                            lambda pr:
+                            lambda js_run, js_det:
                                 (
-                                    lambda jr:
+                                    lambda ok:
+                                        xar_st_report("bytes-and-nil-case", ok, (
+                                            ("py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches" + xar_live_skip_note(py_det, js_det))
+                                            if al_truthy(ok)
+                                            else ("py=" + py_det + " js=" + js_det)
+                                        ))
+                                )((
                                         (
-                                            lambda ok:
-                                                xar_st_report("bytes-and-nil-case", ok, (
-                                                    "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
-                                                    if al_truthy(ok)
-                                                    else ("py=" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)))
-                                                ))
-                                        )((
+                                            (
                                                 (
-                                                    (
-                                                        (
-                                                            (
-                                                                (
-                                                                    xar_st_m_chk(rs, _has("approximate: byte-string sub"), _no("None =>"))
-                                                                    if (not al_truthy(xar_str_contains_p(js, "case null")))
-                                                                    else None
-                                                                )
-                                                                if (not al_truthy(xar_str_contains_p(py, "case None")))
-                                                                else None
-                                                            )
-                                                            if al_equal(xar_trim(head(tail(jr))), "6,195,195,3 9 3 1 1 9")
-                                                            else None
-                                                        )
-                                                        if al_num_eq(head(jr), 0)
-                                                        else None
-                                                    )
-                                                    if al_equal(xar_trim(head(tail(pr))), "[6, 195, 195, 3] 9 3 1 1 9")
+                                                    xar_st_m_chk(rs, _has("approximate: byte-string sub"), _no("None =>"))
+                                                    if (not al_truthy(xar_str_contains_p(js, "case null")))
                                                     else None
                                                 )
-                                                if al_num_eq(head(pr), 0)
+                                                if (not al_truthy(xar_str_contains_p(py, "case None")))
                                                 else None
-                                            ))
-                                )((
-                                        (xar_skip("node", "bytes-and-nil-case javascript execution", (td + "/x")), [0, "6,195,195,3 9 3 1 1 9", ""])[-1]
-                                        if al_equal(nodeb, "")
-                                        else sys_exec(
-                                            [nodeb, "-"],
-                                            (js + "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n")
+                                            )
+                                            if al_truthy(js_run)
+                                            else None
                                         )
+                                        if al_truthy(py_run)
+                                        else None
                                     ))
-                        )((
-                                (xar_skip("python3", "bytes-and-nil-case python execution", (td + "/x")), [0, "[6, 195, 195, 3] 9 3 1 1 9", ""])[-1]
-                                if al_equal(pyb, "")
-                                else sys_exec([pyb, "-"], (py + "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"))
-                            ))
-                )(xar_which_cached("node", td))
-        )(xar_which_cached("python3", td)))
+                        )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n"), "6,195,195,3 9 3 1 1 9", "bytes-and-nil-case javascript execution", (td + "/x"))))
+                )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"), "[6, 195, 195, 3] 9 3 1 1 9", "bytes-and-nil-case python execution", (td + "/x"))))
+        )(xar_which_cached("python3", td), xar_which_cached("node", td)))
     )
 
 # Self-test verifying that `let`/`par-let` bindings never capture outer top-level or imported module
@@ -2250,61 +2298,54 @@ def xar_st_thread_last(td):
                                 (
                                     lambda pyb:
                                         (
-                                            lambda pr:
+                                            lambda py_ok, py_det:
                                                 (
                                                     lambda _u:
                                                         (
-                                                            lambda py_ok:
+                                                            lambda js_chk:
                                                                 (
-                                                                    lambda js_chk:
+                                                                    lambda rs_chk:
                                                                         (
-                                                                            lambda rs_chk:
+                                                                            lambda cmp_chk:
                                                                                 (
-                                                                                    lambda cmp_chk:
+                                                                                    lambda bad_chk:
                                                                                         (
-                                                                                            lambda bad_chk:
-                                                                                                (
-                                                                                                    lambda ok:
-                                                                                                        xar_st_report("thread-last-render", ok, (
-                                                                                                            "py=15,1,2,3,85 js/rs/compact/bad-step ok"
-                                                                                                            if al_truthy(ok)
-                                                                                                            else ("py=" + xar_trim(nth(1, pr)) + xar_st_m_flags("js"(js_chk), "rs"(rs_chk), "cmp"(cmp_chk), "bad"(bad_chk)))
-                                                                                                        ))
-                                                                                                )((
-                                                                                                        (
-                                                                                                            ((bad_chk if al_truthy(cmp_chk) else None) if al_truthy(rs_chk) else None)
-                                                                                                            if al_truthy(js_chk)
-                                                                                                            else None
-                                                                                                        )
-                                                                                                        if al_truthy(py_ok)
-                                                                                                        else None
-                                                                                                    ))
+                                                                                            lambda ok:
+                                                                                                xar_st_report("thread-last-render", ok, (
+                                                                                                    ("py=15,1,2,3,85 js/rs/compact/bad-step ok" + xar_live_skip_note(py_det, ""))
+                                                                                                    if al_truthy(ok)
+                                                                                                    else ("py=" + py_det + xar_st_m_flags("js"(js_chk), "rs"(rs_chk), "cmp"(cmp_chk), "bad"(bad_chk)))
+                                                                                                ))
                                                                                         )((
-                                                                                                al_bool((not al_truthy(xar_thread_step_ok_p(42)))) and
                                                                                                 (
-                                                                                                    al_bool((not al_truthy(xar_thread_step_ok_p(True)))) and
+                                                                                                    ((bad_chk if al_truthy(cmp_chk) else None) if al_truthy(rs_chk) else None)
+                                                                                                    if al_truthy(js_chk)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_truthy(py_ok)
+                                                                                                else None
+                                                                                            ))
+                                                                                )((
+                                                                                        al_bool((not al_truthy(xar_thread_step_ok_p(42)))) and
+                                                                                        (
+                                                                                            al_bool((not al_truthy(xar_thread_step_ok_p(True)))) and
+                                                                                            (
+                                                                                                al_bool((not al_truthy(xar_thread_step_ok_p([True, 1])))) and
+                                                                                                (
+                                                                                                    al_bool((not al_truthy(xar_thread_step_ok_p([None, 2])))) and
                                                                                                     (
-                                                                                                        al_bool((not al_truthy(xar_thread_step_ok_p([True, 1])))) and
-                                                                                                        (
-                                                                                                            al_bool((not al_truthy(xar_thread_step_ok_p([None, 2])))) and
-                                                                                                            (
-                                                                                                                al_bool((not al_truthy(xar_thread_step_ok_p([42, 2])))) and
-                                                                                                                al_bool((not al_truthy(xar_thread_step_ok_p([sym("let"), [[sym("x"), 1]], sym("x")]))))
-                                                                                                            )
-                                                                                                        )
+                                                                                                        al_bool((not al_truthy(xar_thread_step_ok_p([42, 2])))) and
+                                                                                                        al_bool((not al_truthy(xar_thread_step_ok_p([sym("let"), [[sym("x"), 1]], sym("x")]))))
                                                                                                     )
                                                                                                 )
-                                                                                            ))
-                                                                                )(xar_str_contains_p(cmp_out, "(->> 5 inc (- 20) inc)"))
-                                                                        )(xar_has_all(rs_out, "__th_1", "inc("))
-                                                                )(xar_has_all(js_out, "__th_1", "inc("))
-                                                        )((al_bool(al_num_eq(head(pr), 0)) and al_equal(xar_trim(nth(1, pr)), "15\n1\n2\n3\n85")))
+                                                                                            )
+                                                                                        )
+                                                                                    ))
+                                                                        )(xar_str_contains_p(cmp_out, "(->> 5 inc (- 20) inc)"))
+                                                                )(xar_has_all(rs_out, "__th_1", "inc("))
+                                                        )(xar_has_all(js_out, "__th_1", "inc("))
                                                 )(xar_safe_unlink(py_p))
-                                        )((
-                                                (xar_skip("python3", "thread-last-render python execution", (td + "/x")), [0, "15\n1\n2\n3\n85", ""])[-1]
-                                                if al_equal(pyb, "")
-                                                else sys_exec([pyb, py_p], "")
-                                            ))
+                                        )(*(xar_exec_expect("python3", pyb, [pyb, py_p], "", "15\n1\n2\n3\n85", "thread-last-render python execution", (td + "/x"))))
                                 )(xar_which_cached("python3", td))
                         )(write_file(py_p, py_out))
                 )(xar_path_join(td, "th.py"))
@@ -2412,7 +2453,7 @@ def xar_st_reader_parity(td):
     clash_src = "(def |a b| (x) x)\n(def a_b (x) (|a b| x))\n(def |a-b| (x) (a_b x))\n(def |a;b| (x) x)\n(def main () (list (|a b| 1) (a_b 2) (|a-b| 3) (|a;b| 4)))\n"
     cres = xar_parse_lisp(clash_src)
     if (cp is None):
-        print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
+        xar_skip("tests/reader_corpus.aln", "reader-corpus", (td + "/x"))
     else:
         print((("[PASS] " if (e2 is None) else "[FAIL] ") + "reader-corpus " + cp + ("" if (e2 is None) else (": " + e2))))
     ok1 = al_bool((e1 is None))
@@ -2644,56 +2685,34 @@ def xar_st_sym_case(td):
     else:
         forms = tail(pres)
         return xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), (
-            lambda pyb:
+            lambda pyb, nodeb:
                 (
-                    lambda nodeb:
+                    lambda py_run, py_det:
                         (
-                            lambda pr:
+                            lambda js_run, js_det:
                                 (
-                                    lambda jr:
-                                        (
-                                            lambda ok:
-                                                xar_st_report("symbol-case-keys", ok, (
-                                                    "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
-                                                    if al_truthy(ok)
-                                                    else ("py=" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)))
-                                                ))
-                                        )((
-                                                (
-                                                    (
-                                                        (
-                                                            (
-                                                                xar_st_m_chk(rs, _has("== sym(\"a\")"), _no("const sym"))
-                                                                if al_truthy(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))
-                                                                else None
-                                                            )
-                                                            if al_equal(xar_trim(head(tail(jr))), (want + " 0,0,0,12,0,-7,5,0"))
-                                                            else None
-                                                        )
-                                                        if al_num_eq(head(jr), 0)
-                                                        else None
-                                                    )
-                                                    if al_equal(xar_trim(head(tail(pr))), want)
-                                                    else None
-                                                )
-                                                if al_num_eq(head(pr), 0)
-                                                else None
-                                            ))
+                                    lambda ok:
+                                        xar_st_report("symbol-case-keys", ok, (
+                                            ("symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)" + xar_live_skip_note(py_det, js_det))
+                                            if al_truthy(ok)
+                                            else ("py=" + py_det + " js=" + js_det)
+                                        ))
                                 )((
-                                        (xar_skip("node", "symbol-case-keys javascript execution", (td + "/x")), [0, (want + " 0,0,0,12,0,-7,5,0"), ""])[-1]
-                                        if al_equal(nodeb, "")
-                                        else sys_exec(
-                                            [nodeb, "-"],
-                                            (js + "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n")
+                                        (
+                                            (
+                                                xar_st_m_chk(rs, _has("== sym(\"a\")"), _no("const sym"))
+                                                if al_truthy(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))
+                                                else None
+                                            )
+                                            if al_truthy(js_run)
+                                            else None
                                         )
+                                        if al_truthy(py_run)
+                                        else None
                                     ))
-                        )((
-                                (xar_skip("python3", "symbol-case-keys python execution", (td + "/x")), [0, want, ""])[-1]
-                                if al_equal(pyb, "")
-                                else sys_exec([pyb, "-"], (py + "\nprint(\",\".join(map(str, main())))\n"))
-                            ))
-                )(xar_which_cached("node", td))
-        )(xar_which_cached("python3", td)))
+                        )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n"), (want + " 0,0,0,12,0,-7,5,0"), "symbol-case-keys javascript execution", (td + "/x"))))
+                )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(\",\".join(map(str, main())))\n"), want, "symbol-case-keys python execution", (td + "/x"))))
+        )(xar_which_cached("python3", td), xar_which_cached("node", td)))
 
 # Self-test verifying `;;` docblock preservation, escaping, indentation, `--annotate` interplay, and banner/header filtering across py/js/ts/rust.
 # !caps: (!io !fs !exec)
@@ -3114,9 +3133,9 @@ def xar_st_containers_and_helpers(td):
                                                         (
                                                             lambda js_drv:
                                                                 (
-                                                                    lambda pr:
+                                                                    lambda py_run, py_det:
                                                                         (
-                                                                            lambda jr:
+                                                                            lambda js_run, js_det:
                                                                                 (
                                                                                     lambda py_ok:
                                                                                         (
@@ -3154,9 +3173,9 @@ def xar_st_containers_and_helpers(td):
                                                                                                                                                                                 )(xar_t18b_test_run(td))
                                                                                                                                                                         )(xar_t15_test_run(td))
                                                                                                                                                                 )(xar_st_report("containers-and-helpers", ok, (
-                                                                                                                                                                        "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
+                                                                                                                                                                        ("pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok" + xar_live_skip_note(py_det, js_det))
                                                                                                                                                                         if al_truthy(ok)
-                                                                                                                                                                        else ("py=" + str(py_ok) + ":" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + str(js_ok) + ":" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + " ts=" + str(ts_ok) + " rs=" + str(rs_ok) + " go=" + str(go_ok) + ":" + go_fmt_err + " erl=" + str(erl_ok) + ":" + erlc_err + " cmp=" + str(cmp_ok) + " sh=" + str(sh_ok))
+                                                                                                                                                                        else ("py=" + str(py_ok) + ":" + py_det + " js=" + str(js_ok) + ":" + js_det + " ts=" + str(ts_ok) + " rs=" + str(rs_ok) + " go=" + str(go_ok) + ":" + go_fmt_err + " erl=" + str(erl_ok) + ":" + erlc_err + " cmp=" + str(cmp_ok) + " sh=" + str(sh_ok))
                                                                                                                                                                     )))
                                                                                                                                                         )((
                                                                                                                                                                 (
@@ -3257,42 +3276,22 @@ def xar_st_containers_and_helpers(td):
                                                                                                         "al_vec_get_or",
                                                                                                         "al_list_head_or"
                                                                                                     ))
-                                                                                        )((
-                                                                                                (
-                                                                                                    xar_str_contains_p(js, "tryParseLisp(s)")
-                                                                                                    if al_equal(xar_trim(head(tail(jr))), js_want)
-                                                                                                    else None
-                                                                                                )
-                                                                                                if al_num_eq(head(jr), 0)
-                                                                                                else None
-                                                                                            ))
+                                                                                        )((xar_str_contains_p(js, "tryParseLisp(s)") if al_truthy(js_run) else None))
                                                                                 )((
-                                                                                        (
-                                                                                            xar_has_all(
-                                                                                                py,
-                                                                                                "pv: list[int]",
-                                                                                                "uv: list[str]",
-                                                                                                "um: dict[str, int]",
-                                                                                                "pr: tuple[str, int]",
-                                                                                                "u: list[int] = v  # !unique",
-                                                                                                "try_parse_lisp(s)"
-                                                                                            )
-                                                                                            if al_equal(xar_trim(head(tail(pr))), py_want)
-                                                                                            else None
+                                                                                        xar_has_all(
+                                                                                            py,
+                                                                                            "pv: list[int]",
+                                                                                            "uv: list[str]",
+                                                                                            "um: dict[str, int]",
+                                                                                            "pr: tuple[str, int]",
+                                                                                            "u: list[int] = v  # !unique",
+                                                                                            "try_parse_lisp(s)"
                                                                                         )
-                                                                                        if al_num_eq(head(pr), 0)
+                                                                                        if al_truthy(py_run)
                                                                                         else None
                                                                                     ))
-                                                                        )((
-                                                                                (xar_skip("node", "containers-and-helpers node", (td + "/x")), [0, js_want, ""])[-1]
-                                                                                if al_equal(nodeb, "")
-                                                                                else sys_exec([nodeb, "-"], js_drv)
-                                                                            ))
-                                                                )((
-                                                                        (xar_skip("python3", "containers-and-helpers python", (td + "/x")), [0, py_want, ""])[-1]
-                                                                        if al_equal(pyb, "")
-                                                                        else sys_exec([pyb, "-"], py_drv)
-                                                                    ))
+                                                                        )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], js_drv, js_want, "containers-and-helpers node", (td + "/x"))))
+                                                                )(*(xar_exec_expect("python3", pyb, [pyb, "-"], py_drv, py_want, "containers-and-helpers python", (td + "/x"))))
                                                         )((js + "\nfunction _chk(fn) { try { fn(); return 'bad'; } catch (e) { return e instanceof TypeError ? 'ok' : 'bad:' + e; } }\n" + "console.log(runDemo().map(String).join(',')" + " + '|' + _chk(() => al_vec_get_or([10n, 20n], 5.5, -1n))" + " + '|' + _chk(() => al_vec_get_or([10n, 20n], true, -1n))" + " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))" + " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))" + " + '|' + _chk(() => al_list_head_or('abc', -1n))" + " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n"))
                                                 )((py + "\ndef _chk(fn):\n" + "    try:\n" + "        fn()\n" + "        return 'bad'\n" + "    except TypeError:\n" + "        return 'ok'\n" + "print(\",\".join(map(str, run_demo()))" + " + '|' + _chk(lambda: al_vec_get_or([10,20], 5.5, -1))" + " + '|' + _chk(lambda: al_vec_get_or([10,20], True, -1))" + " + '|' + _chk(lambda: al_vec_get_or('hello', 0, -1))" + " + '|' + _chk(lambda: al_map_get_or([0, 20], 0, 99))" + " + '|' + _chk(lambda: al_list_head_or('abc', -1))" + " + '|' + _chk(lambda: al_list_head_or(42, -1)))\n"))
                                         )("1,null,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok")
@@ -3320,76 +3319,47 @@ def xar_st_r4_10_match(td):
             js_ok,
             js_err,
             (
-                lambda pyb:
+                lambda pyb, nodeb, py_want, js_want:
                     (
-                        lambda nodeb:
+                        lambda py_run, py_det:
                             (
-                                lambda py_want:
+                                lambda js_run, js_det:
                                     (
-                                        lambda pr:
+                                        lambda rs_ok:
                                             (
-                                                lambda js_want:
+                                                lambda ts_ok:
                                                     (
-                                                        lambda jr:
+                                                        lambda py_txt:
                                                             (
-                                                                lambda py_run:
+                                                                lambda ok:
+                                                                    xar_st_report("r4-10-match-or-cons-rust", ok, (
+                                                                        ("or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok" + xar_live_skip_note(py_det, js_det))
+                                                                        if al_truthy(ok)
+                                                                        else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py_run=" + py_det + " js_run=" + js_det + xar_st_m_flags("rs"(rs_ok), "ts"(ts_ok), "py_txt"(py_txt)))
+                                                                    ))
+                                                            )((
                                                                     (
-                                                                        lambda js_run:
+                                                                        (
                                                                             (
-                                                                                lambda rs_ok:
-                                                                                    (
-                                                                                        lambda ts_ok:
-                                                                                            (
-                                                                                                lambda py_txt:
-                                                                                                    (
-                                                                                                        lambda ok:
-                                                                                                            xar_st_report("r4-10-match-or-cons-rust", ok, (
-                                                                                                                "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
-                                                                                                                if al_truthy(ok)
-                                                                                                                else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py_run=" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js_run=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + xar_st_m_flags("rs"(rs_ok), "ts"(ts_ok), "py_txt"(py_txt)))
-                                                                                                            ))
-                                                                                                    )((
-                                                                                                            (
-                                                                                                                (
-                                                                                                                    (
-                                                                                                                        ((py_txt if al_truthy(ts_ok) else None) if al_truthy(rs_ok) else None)
-                                                                                                                        if al_truthy(js_run)
-                                                                                                                        else None
-                                                                                                                    )
-                                                                                                                    if al_truthy(py_run)
-                                                                                                                    else None
-                                                                                                                )
-                                                                                                                if al_truthy(js_ok)
-                                                                                                                else None
-                                                                                                            )
-                                                                                                            if al_truthy(py_ok)
-                                                                                                            else None
-                                                                                                        ))
-                                                                                            )(xar_st_m_chk(py, _has("case A(x, y) | B(y, x):", "case [a, b, *rest]:"), _no("*[")))
-                                                                                    )(xar_has_all(ts, "const x = __xar_m.x;", "const y = __xar_m.y;"))
-                                                                            )(xar_st_m_chk(rs, _has("E::A(x, y) | E::B(y, x) =>", "is_pair(__xar_m)", ".is_none()"), _no("y_2", "x_2", "===", "null")))
-                                                                    )((al_bool(al_num_eq(head(jr), 0)) and al_equal(xar_trim(head(tail(jr))), js_want)))
-                                                            )((al_bool(al_num_eq(head(pr), 0)) and al_equal(xar_trim(head(tail(pr))), py_want)))
-                                                    )((
-                                                            (xar_skip("node", "r4-10 node execution", (td + "/x")), [0, js_want, ""])[-1]
-                                                            if al_equal(nodeb, "")
-                                                            else sys_exec(
-                                                                [nodeb, "-"],
-                                                                (js + "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), " + "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n")
-                                                            )
-                                                        ))
-                                            )("7,7,7,0,8,8")
-                                    )((
-                                            (xar_skip("python3", "r4-10 python execution", (td + "/x")), [0, py_want, ""])[-1]
-                                            if al_equal(pyb, "")
-                                            else sys_exec(
-                                                [pyb, "-"],
-                                                (py + "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), " + "fexpr(A(10, 3)), fexpr(B(3, 10)), " + "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n")
-                                            )
-                                        ))
-                            )("7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope")
-                    )(xar_which_cached("node", td))
-            )(xar_which_cached("python3", td))
+                                                                                ((py_txt if al_truthy(ts_ok) else None) if al_truthy(rs_ok) else None)
+                                                                                if al_truthy(js_run)
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(py_run)
+                                                                            else None
+                                                                        )
+                                                                        if al_truthy(js_ok)
+                                                                        else None
+                                                                    )
+                                                                    if al_truthy(py_ok)
+                                                                    else None
+                                                                ))
+                                                    )(xar_st_m_chk(py, _has("case A(x, y) | B(y, x):", "case [a, b, *rest]:"), _no("*[")))
+                                            )(xar_has_all(ts, "const x = __xar_m.x;", "const y = __xar_m.y;"))
+                                    )(xar_st_m_chk(rs, _has("E::A(x, y) | E::B(y, x) =>", "is_pair(__xar_m)", ".is_none()"), _no("y_2", "x_2", "===", "null")))
+                            )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), " + "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n"), js_want, "r4-10 node execution", (td + "/x"))))
+                    )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), " + "fexpr(A(10, 3)), fexpr(B(3, 10)), " + "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n"), py_want, "r4-10 python execution", (td + "/x"))))
+            )(xar_which_cached("python3", td), xar_which_cached("node", td), "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope", "7,7,7,0,8,8")
         ))
 
 # Tests whether rendering a parsed program in `lang` fails closed (raises) instead of producing output.
@@ -3434,87 +3404,61 @@ def xar_st_else_or_patterns(td):
             js_ok,
             js_err,
             (
-                lambda pyb:
+                lambda pyb, nodeb, py_want, js_want:
                     (
-                        lambda nodeb:
+                        lambda py_run, py_det:
                             (
-                                lambda py_want:
+                                lambda js_run, js_det:
                                     (
-                                        lambda pr:
+                                        lambda rs_ok:
                                             (
-                                                lambda js_want:
+                                                lambda er_ok:
                                                     (
-                                                        lambda jr:
+                                                        lambda go_ok:
                                                             (
-                                                                lambda py_run:
+                                                                lambda rej_asym:
                                                                     (
-                                                                        lambda js_run:
+                                                                        lambda rej_guard:
                                                                             (
-                                                                                lambda rs_ok:
+                                                                                lambda ok:
+                                                                                    xar_st_report("else-or-pattern-semantics", ok, (
+                                                                                        ("nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed" + xar_live_skip_note(py_det, js_det))
+                                                                                        if al_truthy(ok)
+                                                                                        else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py_run=" + py_det + " js_run=" + js_det + xar_st_m_flags("rs"(rs_ok), "erl"(er_ok), "go"(go_ok), "rej_asym"(rej_asym), "rej_guard"(rej_guard)))
+                                                                                    ))
+                                                                            )((
                                                                                     (
-                                                                                        lambda er_ok:
+                                                                                        (
                                                                                             (
-                                                                                                lambda go_ok:
+                                                                                                (
                                                                                                     (
-                                                                                                        lambda rej_asym:
-                                                                                                            (
-                                                                                                                lambda rej_guard:
-                                                                                                                    (
-                                                                                                                        lambda ok:
-                                                                                                                            xar_st_report("else-or-pattern-semantics", ok, (
-                                                                                                                                "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed"
-                                                                                                                                if al_truthy(ok)
-                                                                                                                                else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py_run=" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js_run=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + xar_st_m_flags("rs"(rs_ok), "erl"(er_ok), "go"(go_ok), "rej_asym"(rej_asym), "rej_guard"(rej_guard)))
-                                                                                                                            ))
-                                                                                                                    )((
-                                                                                                                            (
-                                                                                                                                (
-                                                                                                                                    (
-                                                                                                                                        (
-                                                                                                                                            (
-                                                                                                                                                ((rej_guard if al_truthy(rej_asym) else None) if al_truthy(go_ok) else None)
-                                                                                                                                                if al_truthy(er_ok)
-                                                                                                                                                else None
-                                                                                                                                            )
-                                                                                                                                            if al_truthy(rs_ok)
-                                                                                                                                            else None
-                                                                                                                                        )
-                                                                                                                                        if al_truthy(js_run)
-                                                                                                                                        else None
-                                                                                                                                    )
-                                                                                                                                    if al_truthy(py_run)
-                                                                                                                                    else None
-                                                                                                                                )
-                                                                                                                                if al_truthy(js_ok)
-                                                                                                                                else None
-                                                                                                                            )
-                                                                                                                            if al_truthy(py_ok)
-                                                                                                                            else None
-                                                                                                                        ))
-                                                                                                            )(xar_st_render_raises_all_p(forms, ["rust", "erl"]))
-                                                                                                    )(xar_st_render_raises_all_p(aforms, ["py", "js", "ts", "rust", "go", "erl"]))
-                                                                                            )(xar_has_all(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2"))
-                                                                                    )(al_bool((not al_truthy(xar_str_contains_p(er, "{wrapelse, _} -> Else")))))
-                                                                            )(al_bool((not al_truthy(xar_str_contains_p(rs, "WrapElse(_)")))))
-                                                                    )((al_bool(al_num_eq(head(jr), 0)) and al_equal(xar_trim(head(tail(jr))), js_want)))
-                                                            )((al_bool(al_num_eq(head(pr), 0)) and al_equal(xar_trim(head(tail(pr))), py_want)))
-                                                    )((
-                                                            (xar_skip("node", "else-pattern node execution", (td + "/x")), [0, js_want, ""])[-1]
-                                                            if al_equal(nodeb, "")
-                                                            else sys_exec(
-                                                                [nodeb, "-"],
-                                                                (js + "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n")
-                                                            )
-                                                        ))
-                                            )("99,4,1,5,8 0 3 0")
-                                    )((
-                                            (xar_skip("python3", "else-pattern python execution", (td + "/x")), [0, py_want, ""])[-1]
-                                            if al_equal(pyb, "")
-                                            else sys_exec([pyb, "-"], (py + "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))
-                                        ))
-                            )("[99, 4, 1, 5, 8] 0 3 0")
-                    )(xar_which_cached("node", td))
-            )(xar_which_cached("python3", td))
+                                                                                                        ((rej_guard if al_truthy(rej_asym) else None) if al_truthy(go_ok) else None)
+                                                                                                        if al_truthy(er_ok)
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_truthy(rs_ok)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_truthy(js_run)
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(py_run)
+                                                                                            else None
+                                                                                        )
+                                                                                        if al_truthy(js_ok)
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_truthy(py_ok)
+                                                                                    else None
+                                                                                ))
+                                                                    )(xar_st_render_raises_all_p(forms, ["rust", "erl"]))
+                                                            )(xar_st_render_raises_all_p(aforms, ["py", "js", "ts", "rust", "go", "erl"]))
+                                                    )(xar_has_all(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2"))
+                                            )(al_bool((not al_truthy(xar_str_contains_p(er, "{wrapelse, _} -> Else")))))
+                                    )(al_bool((not al_truthy(xar_str_contains_p(rs, "WrapElse(_)")))))
+                            )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"), js_want, "else-pattern node execution", (td + "/x"))))
+                    )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"), py_want, "else-pattern python execution", (td + "/x"))))
+            )(xar_which_cached("python3", td), xar_which_cached("node", td), "[99, 4, 1, 5, 8] 0 3 0", "99,4,1,5,8 0 3 0")
         )))
 
 # R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
@@ -3536,59 +3480,33 @@ def xar_st_r4_11_sem(td):
             js_ok,
             js_err,
             (
-                lambda pyb:
+                lambda pyb, nodeb, py_want, js_want:
                     (
-                        lambda nodeb:
+                        lambda py_run, py_det:
                             (
-                                lambda py_want:
+                                lambda js_run, js_det:
                                     (
-                                        lambda pr:
+                                        lambda ts_ok:
                                             (
-                                                lambda js_want:
+                                                lambda ok:
+                                                    xar_st_report("r4-11-sem-parity", ok, (
+                                                        ("py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien" + xar_live_skip_note(py_det, js_det))
+                                                        if al_truthy(ok)
+                                                        else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py=" + py_det + " js=" + js_det + " ts=" + xar_st_m_tf(ts_ok))
+                                                    ))
+                                            )((
                                                     (
-                                                        lambda jr:
-                                                            (
-                                                                lambda py_run:
-                                                                    (
-                                                                        lambda js_run:
-                                                                            (
-                                                                                lambda ts_ok:
-                                                                                    (
-                                                                                        lambda ok:
-                                                                                            xar_st_report("r4-11-sem-parity", ok, (
-                                                                                                "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
-                                                                                                if al_truthy(ok)
-                                                                                                else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py=" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + " ts=" + xar_st_m_tf(ts_ok))
-                                                                                            ))
-                                                                                    )((
-                                                                                            (
-                                                                                                ((ts_ok if al_truthy(js_run) else None) if al_truthy(py_run) else None)
-                                                                                                if al_truthy(js_ok)
-                                                                                                else None
-                                                                                            )
-                                                                                            if al_truthy(py_ok)
-                                                                                            else None
-                                                                                        ))
-                                                                            )(xar_has_all(ts, "0n", "1n", "al_bool", "al_eq", "al_equal", "& 63n"))
-                                                                    )((al_bool(al_num_eq(head(jr), 0)) and al_equal(xar_trim(head(tail(jr))), js_want)))
-                                                            )((al_bool(al_num_eq(head(pr), 0)) and al_equal(xar_trim(head(tail(pr))), py_want)))
-                                                    )((
-                                                            (xar_skip("node", "r4-11 node execution", (td + "/x")), [0, js_want, ""])[-1]
-                                                            if al_equal(nodeb, "")
-                                                            else sys_exec(
-                                                                [nodeb, "-"],
-                                                                (js + "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n")
-                                                            )
-                                                        ))
-                                            )("null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9")
-                                    )((
-                                            (xar_skip("python3", "r4-11 python execution", (td + "/x")), [0, py_want, ""])[-1]
-                                            if al_equal(pyb, "")
-                                            else sys_exec([pyb, "-"], (py + "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"))
-                                        ))
-                            )("[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]")
-                    )(xar_which_cached("node", td))
-            )(xar_which_cached("python3", td))
+                                                        ((ts_ok if al_truthy(js_run) else None) if al_truthy(py_run) else None)
+                                                        if al_truthy(js_ok)
+                                                        else None
+                                                    )
+                                                    if al_truthy(py_ok)
+                                                    else None
+                                                ))
+                                    )(xar_has_all(ts, "0n", "1n", "al_bool", "al_eq", "al_equal", "& 63n"))
+                            )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n"), js_want, "r4-11 node execution", (td + "/x"))))
+                    )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"), py_want, "r4-11 python execution", (td + "/x"))))
+            )(xar_which_cached("python3", td), xar_which_cached("node", td), "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]", "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9")
         ))
 
 # Rev-FixR5R4Tools H5, M1, M3, M4, L1, L2: live Python + Node parity for numeric match patterns,
@@ -3611,59 +3529,33 @@ def xar_st_rev_parity(td):
             js_ok,
             js_err,
             (
-                lambda pyb:
+                lambda pyb, nodeb, py_want, js_want:
                     (
-                        lambda nodeb:
+                        lambda py_run, py_det:
                             (
-                                lambda py_want:
+                                lambda js_run, js_det:
                                     (
-                                        lambda pr:
+                                        lambda py_txt:
                                             (
-                                                lambda js_want:
+                                                lambda ok:
+                                                    xar_st_report("rev-h5-m1-m3-m4-l1-l2", ok, (
+                                                        ("H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok" + xar_live_skip_note(py_det, js_det))
+                                                        if al_truthy(ok)
+                                                        else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py=" + py_det + " js=" + js_det + " txt=" + xar_st_m_tf(py_txt))
+                                                    ))
+                                            )((
                                                     (
-                                                        lambda jr:
-                                                            (
-                                                                lambda py_run:
-                                                                    (
-                                                                        lambda js_run:
-                                                                            (
-                                                                                lambda py_txt:
-                                                                                    (
-                                                                                        lambda ok:
-                                                                                            xar_st_report("rev-h5-m1-m3-m4-l1-l2", ok, (
-                                                                                                "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
-                                                                                                if al_truthy(ok)
-                                                                                                else (xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)) + " py=" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + " txt=" + xar_st_m_tf(py_txt))
-                                                                                            ))
-                                                                                    )((
-                                                                                            (
-                                                                                                ((py_txt if al_truthy(js_run) else None) if al_truthy(py_run) else None)
-                                                                                                if al_truthy(js_ok)
-                                                                                                else None
-                                                                                            )
-                                                                                            if al_truthy(py_ok)
-                                                                                            else None
-                                                                                        ))
-                                                                            )(xar_st_m_chk(py, _has("al_num_eq(", "rest = rest or None"), _no("case 1:")))
-                                                                    )((al_bool(al_num_eq(head(jr), 0)) and al_equal(xar_trim(head(tail(jr))), js_want)))
-                                                            )((al_bool(al_num_eq(head(pr), 0)) and al_equal(xar_trim(head(tail(pr))), py_want)))
-                                                    )((
-                                                            (xar_skip("node", "rev-parity node execution", (td + "/x")), [0, js_want, ""])[-1]
-                                                            if al_equal(nodeb, "")
-                                                            else sys_exec([nodeb, "-"], (js + "\nconsole.log(semExtra().map(String).join(\",\"));\n"))
-                                                        ))
-                                            )("Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null")
-                                    )((
-                                            (xar_skip("python3", "rev-parity python execution", (td + "/x")), [0, py_want, ""])[-1]
-                                            if al_equal(pyb, "")
-                                            else sys_exec(
-                                                [pyb, "-"],
-                                                (py + "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n")
-                                            )
-                                        ))
-                            )("[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]")
-                    )(xar_which_cached("node", td))
-            )(xar_which_cached("python3", td))
+                                                        ((py_txt if al_truthy(js_run) else None) if al_truthy(py_run) else None)
+                                                        if al_truthy(js_ok)
+                                                        else None
+                                                    )
+                                                    if al_truthy(py_ok)
+                                                    else None
+                                                ))
+                                    )(xar_st_m_chk(py, _has("al_num_eq(", "rest = rest or None"), _no("case 1:")))
+                            )(*(xar_exec_expect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(semExtra().map(String).join(\",\"));\n"), js_want, "rev-parity node execution", (td + "/x"))))
+                    )(*(xar_exec_expect("python3", pyb, [pyb, "-"], (py + "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n"), py_want, "rev-parity python execution", (td + "/x"))))
+            )(xar_which_cached("python3", td), xar_which_cached("node", td), "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]", "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null")
         ))
 
 # Sol-5: compact mode must track quasiquote/unquote nesting depth and decode pipe-escaped binders like |cat|.
@@ -3858,7 +3750,7 @@ def xar_st_wave2_edge_checks(td):
                                                                                         )(nth(2, pyc_res))
                                                                                 )(al_bool(al_num_eq(head(pyc_res), 0)))
                                                                         )((
-                                                                                (xar_skip("python3", "wave2-edge python compile", (td + "/x")), [0, "", ""])[-1]
+                                                                                (xar_skip("python3", "wave2-edge python compile", (td + "/x")), [0, "", "SKIPPED"])[-1]
                                                                                 if al_equal(pyb, "")
                                                                                 else sys_exec([pyb, "-c", "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')", pyp], "")
                                                                             ))

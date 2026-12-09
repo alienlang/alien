@@ -1412,7 +1412,7 @@ function xrtDupNamesOnly(names) {
   return xrtFindSortedDups(s.sortStrings(names), null, null, xrtDupDefsAllow(), null);
 }
 
-/** Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals. */
+/** Check each tools/ *.aln file individually for duplicate top-level definitions and unterminated literals. */
 /** @param {string} rootDir @param {XrtStrList} files @param {XrtStrList} outRev @param {boolean} failP @caps !fs-ro @returns {[boolean, XrtStrList]} */
 function xrtDupDefsToolsLoop(rootDir, files, outRev, failP) {
   if ((files === null)) {
@@ -1431,7 +1431,7 @@ function xrtDupDefsToolsLoop(rootDir, files, outRev, failP) {
   }
 }
 
-/** Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs. */
+/** Check tools/ *.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs. */
 /** @param {string} rootDir @caps !fs-ro @returns {XrtCmdRes} */
 function xrtDupDefsCheck(rootDir) {
   const toolFiles = xrtListMatchingFiles(rootDir, "tools", "", ".aln", null);
@@ -1713,6 +1713,11 @@ function xrtCompilerModules() {
     "src/xa_air_rt_w1_data_bytes.aln",
     "src/xa_air_rt_w1_data_poly.aln",
     "src/xa_air_rt_w1_data_aead.aln",
+    "src/xa_air_rt_w1_data_blake2b.aln",
+    "src/xa_air_rt_w1_data_sha1.aln",
+    "src/xa_air_rt_w1_data_hmac.aln",
+    "src/xa_air_rt_w1_data_modexp.aln",
+    "src/xa_air_rt_w1_data_siv.aln",
     "src/xa_air_rt_w1_sys.aln",
     "src/xa_air_rt_w1_sys_gc.aln",
     "src/xa_air_rt_w1_sys_gc_b.aln",
@@ -1737,6 +1742,7 @@ function xrtCompilerModules() {
     "src/xa_air_opt_airh.aln",
     "src/xa_air_opt_sroa.aln",
     "src/xa_air_opt_ipa.aln",
+    "src/xa_air_opt_ipa_ret.aln",
     "src/xa_air_opt_airl_a.aln",
     "src/xa_air_opt_licm.aln",
     "src/xa_air_opt_loop.aln",
@@ -1779,6 +1785,7 @@ function xrtCompilerModules() {
     "src/xa_be_a64_selftest_b.aln",
     "src/xa_be_wasm.aln",
     "src/xa_be_wasm_isel.aln",
+    "src/xa_be_wasm_vec.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
     "src/xa_comp_newtype.aln",
@@ -1832,6 +1839,7 @@ function xrtCompilerModules() {
     "src/xa_comp_modscope.aln",
     "src/xa_comp_word.aln",
     "src/xa_comp_aead_x64.aln",
+    "src/xa_comp_aead_simd_x64.aln",
     "src/xa_comp_aead_a64.aln",
     "src/xa_dwarf_cfi.aln",
     "src/xa_dwarf.aln",
@@ -2064,11 +2072,14 @@ function xrtVerifySummarySelftest(repoRoot, needCd, scriptPath) {
   }
 }
 
-/** Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing). */
+/**
+ * Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
+ * extra-env pairs are appended after PATH, e.g. UPDATE_BENCH_DOCS=0 so gate runs never rewrite tracked results or docs.
+ */
 /** @param {string} repoRoot @param {boolean} needCd @param {string} scriptPath @param {XrtStrList} extraArgs @caps (!fs-ro !exec) @returns {XrtCmdRes} */
-function xrtRunVerifyCmd(repoRoot, needCd, scriptPath, extraArgs) {
+function xrtRunVerifyCmd(repoRoot, needCd, scriptPath, extraArgs, extraEnv) {
   const alnAbs = sh.pathJoin(repoRoot, "bench/verify/run_verify.aln");
-  const envp = [cons("PATH", scriptPath)];
+  const envp = cons(cons("PATH", scriptPath), extraEnv);
   if ((!al_truthy(sh.fileP(alnAbs)))) {
     return [1n, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"];
   } else {
@@ -2076,24 +2087,43 @@ function xrtRunVerifyCmd(repoRoot, needCd, scriptPath, extraArgs) {
   }
 }
 
-/** Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing). */
+/**
+ * Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+ * build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
+ */
 /** @param {string} repoRoot @param {boolean} needCd @param {string} scriptPath @param {string} kind @param {string} be @caps (!fs-ro !exec) @returns {XrtCmdRes} */
 function xrtTcpCheck(repoRoot, needCd, scriptPath, kind, be) {
   const isWire = al_equal(kind, "wire");
   const labelBase = (al_truthy(isWire) ? "tcp-wire-and-mailbox-cap" : "tcp-handshake-negative-auth");
-  const shRel = (al_truthy(isWire) ? "tests/act_tcp_check.sh" : "tests/act_auth_check.sh");
+  const srcRel = (al_truthy(isWire) ? "tests/act_tcp_check.aln" : "tests/act_auth_check.aln");
   const pfx = (al_truthy(isWire) ? "acttcp" : "actauth");
-  if (((!(al_equal(be, "aarch64"))) && (xrtWhichInPath("python3", scriptPath) === null))) {
-    return [0n, ("[SKIP] " + labelBase + " (" + be + "): python3 not found\n"), ""];
+  const td = sh.mktempDir(pfx);
+  if ((td === null)) {
+    return [1n, "", (labelBase + ": failed to create temp dir\n")];
   } else {
-    const td = sh.mktempDir(pfx);
-    if ((td === null)) {
-      return [1n, "", (labelBase + ": failed to create temp dir\n")];
-    } else {
-      const res = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("TARGET", be)], xrtShScript(shRel, [td]));
-      sh.rmRf(td);
-      return res;
-    }
+    const bin = sh.pathJoin(td, "harness");
+    const envp = [cons("PATH", scriptPath), cons("TARGET", be)];
+    const cres = xrtExecInRepo(repoRoot, needCd, envp, [
+      sh.pathJoin(repoRoot, "build/alien"),
+      "--acr",
+      "--lib-dir",
+      "lib",
+      "--file",
+      srcRel,
+      "--out-elf",
+      bin
+    ]);
+    const res = (
+      (al_at(cres, 0n) === 0n)
+        ? xrtExecInRepo(repoRoot, needCd, envp, [bin, "--target", be, td])
+        : [
+          al_at(cres, 0n),
+          al_at(cres, 1n),
+          (labelBase + " (" + be + "): failed to build " + srcRel + "\n" + al_at(cres, 2n))
+        ]
+    );
+    sh.rmRf(td);
+    return res;
   }
 }
 
@@ -2312,7 +2342,7 @@ function xrtExecJob(job) {
       );
       return sh.execTimeout(tsecs, envp, shArgv, "");
     })()))));
-  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("fmt-check")) ? xrtFmtCheckBatched(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), "", "", 0n) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + al_str(kind))]))))))))))));
+  })() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("fmt-check")) ? xrtFmtCheckBatched(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), "", "", 0n) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : [1n, "", ("alien-runner: unknown job kind: " + al_str(kind))]))))))))))));
   const t1 = sysTimeNs();
   const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
   return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n), ms];
@@ -2622,8 +2652,17 @@ function xrtHeavyJobP(label) {
                                 (
                                   al_equal(label, "alien-verify --self-test") ||
                                   (
-                                    al_equal(label, "example: remote_jit_tcp.aln") ||
-                                    (al_equal(label, "example: macros_demo.aln") || al_equal(label, "example: tcp_actors.aln"))
+                                    al_equal(label, "run_sanitizers_test") ||
+                                    (
+                                      al_equal(label, "fuzz_opt_parity (bounded)") ||
+                                      (
+                                        al_equal(label, "p12-typefacts") ||
+                                        (
+                                          al_equal(label, "example: remote_jit_tcp.aln") ||
+                                          (al_equal(label, "example: macros_demo.aln") || al_equal(label, "example: tcp_actors.aln"))
+                                        )
+                                      )
+                                    )
                                   )
                                 )
                               )
@@ -2734,19 +2773,47 @@ function xrtToolShardFiles(repoRoot) {
   }
 }
 
-/** Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). */
+/**
+ * Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). The
+ * stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
+ */
 /** @caps !fs-ro */
 function xrtFmtCheckFiles(repoRoot) {
   const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
   const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
   const toolShardFs = xrtToolShardFiles(repoRoot);
+  const toolMainFs = [
+    "tools/cli/xa_compiler_main.aln",
+    "tools/mvc/alien_mvc.aln",
+    "tools/ml/alien_serve.aln",
+    "tools/os_lean_extract.aln"
+  ];
   const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
   const mlFs = xrtListMatchingFiles(repoRoot, "lib/ml", "", ".aln", null);
+  const pillarFs = append(
+    xrtListMatchingFiles(repoRoot, "lib/db", "", ".aln", null),
+    xrtListMatchingFiles(repoRoot, "lib/mvc", "", ".aln", null),
+    xrtListMatchingFiles(repoRoot, "lib/web", "", ".aln", null),
+    xrtListMatchingFiles(repoRoot, "lib/browser", "", ".aln", null),
+    xrtListMatchingFiles(repoRoot, "lib/touch", "", ".aln", null)
+  );
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = expManifest.xrtFmtCheckBenchFiles();
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = expManifest.xrtFmtCheckTestFiles();
-  return append(srcFs, toolFs, toolShardFs, libFs, mlFs, exFs, benchFs, scriptFs, testFs);
+  return append(
+    srcFs,
+    toolFs,
+    toolShardFs,
+    toolMainFs,
+    libFs,
+    mlFs,
+    pillarFs,
+    exFs,
+    benchFs,
+    scriptFs,
+    testFs
+  );
 }
 
 /** Turn pure library rows into ordinary runner command jobs, keeping submission order. */
@@ -2778,7 +2845,11 @@ function xrtMtMlJobs(cfg) {
   return [
     xrtCmdJob("p10-mt-apple-android-ml", "", xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", null), env, wd, 300n),
     xrtCmdJob("p11-mt-gpu-fp16-wasm", "", xrtAlnScript(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", null), env, wd, 300n),
-    xrtCmdJob("p12-wasm32-opt-w2", "", xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", null), env, wd, 120n)
+    xrtCmdJob("p12-wasm32-opt-w2", "", xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", null), env, wd, 120n),
+    xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),
+    xrtCmdJob("r2-r3-crc32-adler32", "", xrtAlnScript(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", null), env, wd, 180n),
+    xrtCmdJob("w13a-csp-targets", "", xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null), env, wd, 300n),
+    xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n)
   ];
 }
 
@@ -2812,6 +2883,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
     xrtMkJob(sym("temp-cmd"), "dwarf-debuginfo (-g)", "", [repo, needCd, "dwarf", xrtAlnScript(repo, "tests/dwarf_debuginfo_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-selftest", "", [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-s2-mmio-test", "", [repo, needCd, "alien-s-mmio", xrtAlnScript(repo, "tests/run_alien_s_s2_mmio_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "alien-s-s2-atomics-test", "", [
+      repo,
+      needCd,
+      "alien-s-atomics",
+      xrtAlnScript(repo, "tests/run_alien_s_s2_atomics_test.aln", null),
+      envS
+    ]),
     xrtCmdJob("alien-s-num-selftest", "", xrtAlnScript(repo, "tests/run_alien_s_num_selftest.aln", ["--use-compiler", "build/alien-compiler"]), envS, wd, null),
     xrtMkJob(sym("temp-cmd"), "air-selftest", "", [repo, needCd, "air-st", xrtAlnScript(repo, "tests/run_air_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "air-m1-selftest", "", [repo, needCd, "air-m1", xrtAlnScript(repo, "tests/run_air_m1_selftest.aln", null), envS]),
@@ -2855,6 +2933,71 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/p13_simd_lane_emul_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "x64-sib-vec", "", [repo, needCd, "x64sibvec", xrtAlnScript(repo, "tests/compiler/x64_sib_vec_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "avx2-v4f64", "", [repo, needCd, "avx2v4f64", xrtAlnScript(repo, "tests/compiler/avx2_v4f64_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13-x64-edge-table", "", [
+      repo,
+      needCd,
+      "w13edge",
+      xrtAlnScript(repo, "tests/compiler/w13_x64_edge_table_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "avx2-wide-map", "", [repo, needCd, "avx2wide", xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13a-a64-cold-call", "", [
+      repo,
+      needCd,
+      "w13acsp",
+      xrtAlnScript(repo, "tests/compiler/w13a_a64_cold_call_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "w13c-wproof-airl", "", [repo, needCd, "w13cwp", xrtAlnScript(repo, "tests/compiler/w13c_wproof_airl_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13c-abi-entry", "", [repo, needCd, "w13cae", xrtAlnScript(repo, "tests/compiler/w13c_abi_entry_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-sdot", "", [repo, needCd, "w13dsdot", xrtAlnScript(repo, "tests/compiler/w13d_sdot_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-builtins", "", [repo, needCd, "w13dbi", xrtAlnScript(repo, "tests/compiler/w13d_builtins_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-contract", "", [repo, needCd, "w13dfpc", xrtAlnScript(repo, "tests/compiler/w13d_contract_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-fpre-verify", "", [
+      repo,
+      needCd,
+      "w13dfpre",
+      xrtAlnScript(repo, "tests/compiler/w13d_fpre_verify_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "p2-rt-shake", "", [repo, needCd, "p2rtshake", xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13b-layout-sites", "", [
+      repo,
+      needCd,
+      "w13bsite",
+      xrtAlnScript(repo, "tests/compiler/w13b_layout_sites_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "w13b-mv-f64-abi", "", [
+      repo,
+      needCd,
+      "w13bmv",
+      xrtAlnScript(repo, "tests/multi_target/w13b_mv_f64_abi_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "p12-typefacts", "", [
+      repo,
+      needCd,
+      "p12tf",
+      xrtAlnScript(repo, "tests/compiler/p12_typefacts_debug_compat_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "p12-scalar-fp-los", "", [
+      repo,
+      needCd,
+      "p12sfl",
+      xrtAlnScript(repo, "tests/compiler/p12_scalar_fp_los_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "p12-compile-speed-inliner", "", [
+      repo,
+      needCd,
+      "p12csi",
+      xrtAlnScript(repo, "tests/compiler/p12_compile_speed_inliner_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "mt6-licm-remat", "", [repo, needCd, "mt6lr", xrtAlnScript(repo, "tests/compiler/mt6_licm_remat_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p8-struct-inline", "", [repo, needCd, "p8si", xrtAlnScript(repo, "tests/compiler/p8_struct_inline_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p9-sroa-inline", "", [repo, needCd, "p9si", xrtAlnScript(repo, "tests/compiler/p9_sroa_inline_test.aln", null), envS]),
@@ -2888,11 +3031,22 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       "r16bw",
       xrtAlnScript(repo, "tests/compiler/r16_bce_window_airl_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "u8-vec-blit-2d", "", [repo, needCd, "u8blit2d", xrtAlnScript(repo, "tests/compiler/u8_vec_blit_2d_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "bytes-find-html-special", "", [
+      repo,
+      needCd,
+      "htmlspc",
+      xrtAlnScript(repo, "tests/compiler/bytes_find_html_special_test.aln", null),
+      envS
     ])
   ];
 }
 
-/** Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order. */
+/**
+ * Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
+ * deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
+ */
 // local
 function xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles) {
   return [
@@ -2919,10 +3073,14 @@ function xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvL
     xrtCmdJob("alien-opt --self-test", "", ["build/alien-opt", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-render --self-test", "", ["build/alien-render", "--self-test"], envS, wd, null),
     xrtCmdJob("alien --reader-self-test", "", ["build/alien", "--reader-self-test"], envS, wd, null),
-    xrtCmdJob("alien-ir-verify --self-test", irvLog, ["build/alien-ir-verify", "--self-test"], envS, wd, null),
+    xrtCmdJob("alien-ir-verify --self-test", irvLog, ["build/alien-ir-verify", "--self-test", "--jobs", "4"], envS, wd, null),
     xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], envS, wd, null),
     xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [fmtFiles, envS, wd]),
+    xrtCmdJob("run_sanitizers_test", "", xrtAlnScript(repo, "tests/run_sanitizers_test.aln", null), envS, wd, 600n),
+    xrtCmdJob("fuzz_opt_parity (bounded)", "", xrtAlnScript(repo, "tests/fuzz_opt_parity.aln", ["--per-area", "2", "--batch", "2"]), envS, wd, 300n),
+    xrtCmdJob("check-test-hygiene", "", xrtAlnScript(repo, "tools/scripts/check-test-hygiene.aln", null), envS, wd, null),
+    xrtCmdJob("render_iteration_gif --check", "", xrtAlnScript(repo, "bench/touch/render_iteration_gif.aln", ["--check"]), envS, wd, null),
     xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envS, wd, null),
     xrtCmdJob("update-bench-docs --check", "", xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envS, wd, null)
   ];
@@ -2994,15 +3152,22 @@ function xrtDarwinArm64P() {
   return (al_bool((head(r) === 0n)) && al_equal(head(tail(r)), "Darwin arm64\n"));
 }
 
-/** Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers. */
+/**
+ * Run the native phases, the host-independent tool self-tests, and source hygiene instead of executing Linux ELF
+ * test drivers; the lean and ir-verify logs feed the same verified log reuse as the Linux suite.
+ */
 // local
-/** @param {XrtState} st @caps (!io !fs !exec !try) @returns {XrtState} */
-function xrtDarwinTestBody(st, cfg) {
+/** @param {XrtState} st @param {string} leanLog @param {string} irvLog @caps (!io !fs !exec !try) @returns {XrtState} */
+function xrtDarwinTestBody(st, cfg, leanLog, irvLog) {
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
   const envp = [cons("PATH", (cfg.get("script-path") ?? null))];
   return xrtRunSerialList(st, [
     xrtCmdJob("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, null),
+    xrtCmdJob("alien-ir-verify --self-test", irvLog, ["build/alien-ir-verify", "--self-test", "--jobs", "4"], envp, wd, null),
+    xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envp, wd, null),
+    xrtCmdJob("alien-lean --self-test", leanLog, ["build/alien-lean", "--self-test", "--jobs", "4"], envp, wd, null),
+    xrtCmdJob("check-test-hygiene", "", xrtAlnScript(repo, "tools/scripts/check-test-hygiene.aln", null), envp, wd, null),
     xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [xrtFmtCheckFiles(repo), envp, wd]),
     xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, null),
     xrtCmdJob("update-bench-docs --check", "", xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envp, wd, null)
@@ -3038,7 +3203,7 @@ function xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog) {
 /** @caps (!io !fs !exec !actors !try) */
 function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
   if (al_truthy(xrtDarwinArm64P())) {
-    return xrtDarwinTestBody(st, cfg);
+    return xrtDarwinTestBody(st, cfg, leanLog, irvLog);
   } else {
     return xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog);
   }
@@ -3257,13 +3422,22 @@ function xrtCmdVerify(cfg) {
   if ((!(drc === 0n))) {
     return drc;
   } else {
-    const job = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [(cfg.get("repo") ?? null), (cfg.get("need-cd") ?? null), (cfg.get("script-path") ?? null), null]);
+    const job = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [
+      (cfg.get("repo") ?? null),
+      (cfg.get("need-cd") ?? null),
+      (cfg.get("script-path") ?? null),
+      null,
+      null
+    ]);
     const st = xrtRunSerialStep(xrtNewState(null), job);
     return head(xrtSummary(st));
   }
 }
 
-/** Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. */
+/**
+ * Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
+ * gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
+ */
 /** @caps (!io !fs !exec !actors !try) */
 function xrtCmdAll(cfg, jobs) {
   const drc = xrtEnsureDeps(cfg);
@@ -3281,7 +3455,13 @@ function xrtCmdAll(cfg, jobs) {
       const st2 = xrtDoExamplesBody(st1, cfg, jobs);
       const vargs1 = (al_truthy(xrtLeanLogReusableP(leanLog)) ? ["--lean-selftest-log", leanLog] : null);
       const vargs2 = (al_truthy(xrtIrvLogReusableP(irvLog)) ? append(vargs1, ["--ir-verify-log", irvLog]) : vargs1);
-      const vjob = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [(cfg.get("repo") ?? null), (cfg.get("need-cd") ?? null), (cfg.get("script-path") ?? null), vargs2]);
+      const vjob = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [
+        (cfg.get("repo") ?? null),
+        (cfg.get("need-cd") ?? null),
+        (cfg.get("script-path") ?? null),
+        vargs2,
+        [cons("UPDATE_BENCH_DOCS", "0")]
+      ]);
       const st3 = xrtRunSerialStep(st2, vjob);
       sh.rmRf(vdir);
       return head(xrtSummary(st3));

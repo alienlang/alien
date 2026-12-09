@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 19 fns, 0 structs | 11 effectful]
+// [Alien pure view (js) | 25 fns, 2 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -55,7 +55,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_client
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
 
 // import acr_net as net
 
@@ -642,6 +642,209 @@ function acr_http_client__httpsFetchDialImpl(dialIp, port, sni, method, path, he
     } else {
       return acr_http_client__tlsExchangeOnce(conn, sni, port, method, reqPath, headers, body, timeoutMs);
     }
+  }
+}
+
+/**
+ * Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+ * count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+ */
+class AcrHttpClient__HttpRespEx {
+  constructor(status, version, headerList, headBytes, body, keepAlive) {
+    this.status = status;
+    this.version = version;
+    this.headerList = headerList;
+    this.headBytes = headBytes;
+    this.body = body;
+    this.keepAlive = keepAlive;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+ * EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+ */
+class AcrHttpClient__HttpReadEx {
+  constructor(tag, why, resp, rest, src) {
+    this.tag = tag;
+    this.why = why;
+    this.resp = resp;
+    this.rest = rest;
+    this.src = src;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+ * head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+ */
+// local
+/** @param {Dlres} r @param {boolean} first @param {string} big @returns {AcrHttpClient__HttpReadEx} */
+function acr_http_client__exFail(r, first, big) {
+  const tg = dlresTag(r);
+  return acr_http_client__makeHttpreadex(
+    (al_eq(tg, sym("timeout")) ? sym("timeout") : (al_eq(tg, sym("too-large")) ? big : ((al_truthy(first) && al_eq(tg, sym("eof"))) ? sym("closed") : ((al_truthy(first) && al_eq(tg, sym("err"))) ? sym("reset0") : ((al_eq(tg, sym("err")) ||
+      al_eq(tg, sym("err-partial")) ||
+      al_eq(tg, sym("eof")) ||
+      al_eq(tg, sym("eof-partial"))) ? sym("reset") : sym("protocol")))))),
+    dlresData(r),
+    null,
+    "",
+    dlresSrc(r)
+  );
+}
+
+/** Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order. */
+// local
+/** @param {string} blk @param {bigint} i @param {bigint} n @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
+function acr_http_client__rawHeaderList(blk, i, n, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const e0 = stringFind(blk, "\r\n", i);
+    const e = (((e0 < 0n) || (e0 > n)) ? n : e0);
+    const c = bytesFindByte(blk, i, 58n);
+    return acr_http_client__rawHeaderList(blk, al_wrap((e + 2n)), n, (
+      ((c < 0n) || (c > e))
+        ? acc
+        : cons(cons(al_sub(blk, i, c), httpTrimOws(al_sub(blk, al_wrap((c + 1n)), e))), acc)
+    ));
+  }
+}
+
+/**
+ * One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+ * interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+ * cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+ */
+/** @param {Dlsrc} s @param {string} buf @param {string} method @param {bigint} dl @param {bigint} maxHead @param {bigint} maxBody @caps !io @returns {AcrHttpClient__HttpReadEx} */
+function acr_http_client__readHttpResponseEx(s, buf, method, dl, maxHead, maxBody) {
+  return acr_http_client__respExLoop(s, buf, method, dl, maxHead, maxBody, 0n, 0n);
+}
+
+/** read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection). */
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {string} method @param {bigint} dl @param {bigint} maxHead @param {bigint} maxBody @caps !io @returns {AcrHttpClient__HttpReadEx} */
+function acr_http_client__tlsReadHttpResponseEx(conn, buf, method, dl, maxHead, maxBody) {
+  return acr_http_client__readHttpResponseEx(dltls(conn), buf, method, dl, maxHead, maxBody);
+}
+
+/** Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed. */
+// local
+/** @param {Dlsrc} s @param {string} buf @param {string} method @param {bigint} dl @param {bigint} maxHead @param {bigint} maxBody @param {bigint} used @param {bigint} n @caps !io @returns {AcrHttpClient__HttpReadEx} */
+function acr_http_client__respExLoop(s, buf, method, dl, maxHead, maxBody, used, n) {
+  const hr = (
+    (al_wrap((maxHead - used)) < 4n)
+      ? makeDlres(sym("too-large"), "head too large", "", s)
+      : readHeaderRangeDl(s, buf, "\r\n\r\n", al_wrap((al_wrap((maxHead - used)) - 4n)), dl)
+  );
+  if ((!(al_eq(dlresTag(hr), sym("ok"))))) {
+    return acr_http_client__exFail(hr, al_bool((used === 0n)), sym("head-too-large"));
+  } else {
+    const blk = dlresData(hr);
+    const s1 = dlresSrc(hr);
+    const fc0 = stringFind(blk, "\r\n", 0n);
+    const fc = ((fc0 < 0n) ? al_len(blk) : fc0);
+    const hs = ((fc0 < 0n) ? al_len(blk) : al_wrap((fc0 + 2n)));
+    const sl = (
+      al_truthy(httpHeadFramingOkP(blk))
+        ? parseStatusLine(al_sub(blk, 0n, fc))
+        : [sym("err"), "invalid header framing", 0n, ""]
+    );
+    const hm = httpParseHeaders(blk, hs, al_len(blk));
+    const st = al_at(sl, 2n);
+    if (((!(al_eq(al_at(sl, 0n), sym("ok")))) || (hm === null))) {
+      return acr_http_client__makeHttpreadex(sym("protocol"), "malformed response head", null, "", s1);
+    } else if ((st === 101n)) {
+      return acr_http_client__makeHttpreadex(sym("protocol"), "switching-protocols", null, "", s1);
+    } else if (((st >= 100n) && (st < 200n))) {
+      if ((n >= 8n)) {
+        return acr_http_client__makeHttpreadex(sym("head-too-large"), "too many interim heads", null, "", s1);
+      } else {
+        return acr_http_client__respExLoop(s1, dlresRest(hr), method, dl, maxHead, maxBody, al_wrap((used + al_wrap((al_len(blk) + 4n)))), al_wrap((n + 1n)));
+      }
+    } else {
+      return acr_http_client__respExBody(s1, dlresRest(hr), method, dl, maxBody, al_at(sl, 1n), st, hm, acr_http_client__rawHeaderList(blk, hs, al_len(blk), null), al_wrap((al_len(blk) + 4n)));
+    }
+  }
+}
+
+/**
+ * Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+ * a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+ */
+// local
+/** @param {Dlsrc} s @param {string} rest @param {string} method @param {bigint} dl @param {bigint} maxBody @param {string} ver @param {bigint} status @param {Httpheaders} hm @param {readonly [string, string][]} hl @param {bigint} hb @caps !io @returns {AcrHttpClient__HttpReadEx} */
+function acr_http_client__respExBody(s, rest, method, dl, maxBody, ver, status, hm, hl, hb) {
+  const hasTe = al_bool(hm.has("transfer-encoding"));
+  const hasCl = al_bool(hm.has("content-length"));
+  const te0 = (al_truthy(hasTe) ? (hm.get("transfer-encoding") ?? null) : "");
+  const te = (stringp(te0) ? te0 : "");
+  const cl0 = (al_truthy(hasCl) ? (hm.get("content-length") ?? null) : "");
+  const cl = (stringp(cl0) ? httpParseNonnegInt(cl0) : -1n);
+  const noBody = (
+    al_equal(method, "HEAD") ||
+    (
+      al_bool((status === 204n)) ||
+      (
+        al_bool((status === 304n)) ||
+        (al_equal(method, "CONNECT") && (al_bool((status >= 200n)) && al_bool((status < 300n))))
+      )
+    )
+  );
+  const br = (al_truthy(noBody) ? makeDlres(sym("ok"), "", rest, s) : ((al_truthy(hasTe) && al_truthy(hasCl)) ? makeDlres(sym("bad"), "transfer-encoding with content-length", "", s) : (al_truthy(hasTe) ? (
+    al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
+      ? readChunkedLoopDl(s, rest, maxBody, dl, 0n, null)
+      : makeDlres(sym("bad"), "unsupported transfer encoding", "", s)
+  ) : ((al_truthy(hasCl) && (cl < 0n)) ? makeDlres(sym("bad"), "invalid content length", "", s) : ((al_truthy(hasCl) && (cl > maxBody)) ? makeDlres(sym("too-large"), "body too large", "", s) : (al_truthy(hasCl) ? readExactLoopDl(s, rest, cl, dl) : readUntilEofDl(s, (al_equal(rest, "") ? null : [rest]), al_len(rest), maxBody, dl)))))));
+  if ((!(al_eq(dlresTag(br), sym("ok"))))) {
+    return acr_http_client__exFail(br, null, sym("body-too-large"));
+  } else {
+    return acr_http_client__makeHttpreadex(
+      sym("ok"),
+      "",
+      acr_http_client__makeHttprespex(
+        status,
+        ver,
+        hl,
+        hb,
+        dlresData(br),
+        (
+          (!al_truthy(noBody))
+            ? (
+              (!(al_equal(method, "CONNECT")))
+                ? (
+                  al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
+                    ? (
+                      (al_len(dlresRest(br)) === 0n)
+                        ? (
+                          (!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0")))
+                            ? (
+                              al_truthy((() => {
+                                const __xar_m = dlresSrc(br);
+                                if (false) {
+                                  return al_bool((al_len(tls.acrTlsReadAhead(c)) === 0n));
+                                }
+                                return true;
+                              })())
+                                ? httpShouldKeepAliveP(ver, hm)
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+      ),
+      dlresRest(br),
+      dlresSrc(br)
+    );
   }
 }
 

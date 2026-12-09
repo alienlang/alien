@@ -1147,7 +1147,15 @@ func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defM
 	wrapfOrd := xalTopoSort(wrapf, cg)
 	cgNoself := xalBuildNoselfCgLoop(mutf, cg, map[any]any{})
 	mutfOrd := xalTopoSort(mutf, cgNoself)
-	sPre := func() any { if alTruthy(usePre) { return xalEmitPreludeImport(modName) }; return xalEmitPrelude(modName) }()
+	sPre := func() any {
+		if alEq(usePre, alSym("open")) {
+			return xalEmitPreludeOpen(modName)
+		} else if alTruthy(usePre) {
+			return xalEmitPreludeImport(modName)
+		} else {
+			return xalEmitPrelude(modName)
+		}
+	}()
 	sTypes := xalEmitTypeDeclsLoop(tdeclsOrd, xalTenvSmap(tenv), xalTenvDmap(tenv), nil)
 	nonfRes := xalEmitNonfuelDefunsLoop(nonfOrd, nf, map[any]any{}, tenv, cg, nil)
 	if (alAt(nonfRes, 0) == nil) {

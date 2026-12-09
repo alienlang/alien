@@ -5271,6 +5271,15 @@ fn xa_air_rt_core_vec_io_part_5() -> Val {
                                         0
                                     ],
                                     vec![sym("set!"), sym("flags"), vec![sym("or"), sym("flags"), 2]]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("!="),
+                                        vec![sym("call"), "rt_cli_env_prefix_eq1", sym("ent"), vec![sym("data"), "rt_d_env_noavx2"], 14],
+                                        0
+                                    ],
+                                    vec![sym("set!"), sym("flags"), vec![sym("or"), sym("flags"), 4]]
                                 ]
                             ]
                         ],

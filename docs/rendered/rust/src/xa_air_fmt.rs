@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -51,7 +51,8 @@ pub fn xa_air_parse_type(form: Val) -> Val {
     }
 }
 
-/// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
+/// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
+/// `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
 pub fn xa_air_parse_fact(form: Val) -> Val {
     if symbolp(form) {
         let s = symbol_to_string(form);
@@ -105,6 +106,8 @@ pub fn xa_air_parse_fact(form: Val) -> Val {
             } else {
                 xa_air_err(concat("air-parse: invalid ", concat(hd, " in fact")))
             }
+        } else if ((hd == "len-lin") || (hd == "shape") || (hd == "cert")) {
+            xa_air_wproof_parse_fact(hd, form)
         } else {
             xa_air_err("air-parse: invalid fact form")
         }
@@ -468,24 +471,95 @@ pub fn xa_air_parse_operand(form: Val) -> Val {
 pub fn xa_air_clause_head_p(x: Val) -> Val {
     if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x)))) {
         let hd = xa_air_ident_str(head(x));
-        (
-            (hd == "facts") ||
-            (
-                (hd == "src") ||
-                ((hd == "ord") || ((hd == "reuse") || ((hd == "cap") || ((hd == "eff") || (hd == "attr")))))
-            )
-        )
+        if (hd == "facts") {
+            true
+        } else {
+            if (hd == "src") {
+                true
+            } else {
+                if (hd == "ord") {
+                    true
+                } else {
+                    if (hd == "reuse") {
+                        true
+                    } else {
+                        if (hd == "cap") {
+                            true
+                        } else {
+                            if (hd == "eff") {
+                                true
+                            } else {
+                                (if (hd == "attr") { true } else { xa_air_reserved_clause_p(hd) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
         None
     }
 }
 
+/// Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+pub fn xa_air_reserved_clause_p(hd: Val) -> bool {
+    (
+        (hd == "wproof") ||
+        (
+            (hd == "wproof-body") ||
+            (
+                (hd == "wproof-calls") ||
+                (
+                    (hd == "abi") ||
+                    ((hd == "fma3") || ((hd == "f16c") || ((hd == "fpre") || ((hd == "nz") || (hd == "u32")))))
+                )
+            )
+        )
+    )
+}
+
+/// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`,
+/// `raw-f64-v2`, `closed-world`), rejected in parsed input as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
+pub fn xa_air_reserved_fn_attr_p(x: Val) -> bool {
+    let k = (if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x)))) { xa_air_ident_str(head(x)) } else { (if (symbolp(x) || stringp(x)) { xa_air_ident_str(x) } else { None }) });
+    (
+        (k == "h-final") ||
+        (
+            (k == "wproof-body") ||
+            (
+                (k == "wproof-calls") ||
+                (
+                    (k == "fpre") ||
+                    ((k == "mod-local") || ((k == "raw-mv") || ((k == "raw-f64-v2") || (k == "closed-world"))))
+                )
+            )
+        )
+    )
+}
+
 /// Rejects (attr k v) keys that have dedicated first-class clause syntax.
 pub fn xa_air_reserved_attr_key_p(k: Val) -> Val {
-    (
-        (k == "ord") ||
-        ((k == "reuse") || ((k == "cap") || ((k == "eff") || ((k == "facts") || (k == "src")))))
-    )
+    if (k == "ord") {
+        true
+    } else {
+        if (k == "reuse") {
+            true
+        } else {
+            if (k == "cap") {
+                true
+            } else {
+                if (k == "eff") {
+                    true
+                } else {
+                    if (k == "facts") {
+                        true
+                    } else {
+                        (if (k == "src") { true } else { xa_air_reserved_clause_p(k) })
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Checks whether an attribute alist already contains a key to detect duplicate clauses.
@@ -519,7 +593,9 @@ pub fn xa_air_parse_clauses_loop(xs: Val, facts: Val, src: Val, attrs: Val) -> V
         } else {
             let hd = xa_air_ident_str(head(cl));
             let n = xa_list_len(cl);
-            if (hd == "facts") {
+            if al_truthy(&(xa_air_reserved_clause_p(hd))) {
+                xa_air_err(xa_cat3("air-parse: reserved (", hd, " ...) clause"))
+            } else if (hd == "facts") {
                 let fr = xa_air_parse_facts_loop(tail(cl), None);
                 if al_truthy(&(xa_air_err_p(fr))) {
                     fr
@@ -1713,7 +1789,15 @@ pub fn xa_air_parse_fn_attrs_loop(xs: Val, effs: Val, caps: Val, attrs: Val) -> 
         xa_air_ok(vec![effs, caps, reverse(attrs)])
     } else {
         let x = head(xs);
-        if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x))) && (xa_air_ident_str(head(x)) == "effects")) {
+        if al_truthy(&(xa_air_reserved_fn_attr_p(x))) {
+            xa_air_err(
+                xa_cat3(
+                    "air-parse: reserved (",
+                    xa_air_ident_str((if pairp(x) { head(x) } else { x })),
+                    " ...) clause"
+                )
+            )
+        } else if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x))) && (xa_air_ident_str(head(x)) == "effects")) {
             let er = xa_air_parse_effs_loop(tail(x), effs);
             if al_truthy(&(xa_air_err_p(er))) {
                 er
@@ -2031,6 +2115,8 @@ pub fn xa_air_fmt_fact(f: Val) -> String {
             concat("(len-is ", concat(number_to_string(nth(1, f)), ")"))
         } else if (hd == "len-class") {
             concat("(len-class ", concat(xa_air_sym_repr(nth(1, f)), ")"))
+        } else if ((hd == "len-lin") || (hd == "shape") || (hd == "cert")) {
+            xa_air_wproof_fmt_fact(f)
         } else {
             xa_std_format_sexp(f)
         }
@@ -2208,6 +2294,8 @@ pub fn xa_air_fmt_attr(kv: Val) -> Val {
             } else {
                 "(reuse t)"
             }
+        } else if (k == "wproof") {
+            xa_air_wproof_fmt_clause(v)
         } else if (k == "cap") {
             xa_cat3("(cap ", (if stringp(v) { xa_air_sym_repr(v) } else { xa_std_format_sexp(v) }), ")")
         } else if (k == "eff") {
@@ -2452,7 +2540,14 @@ pub fn xa_air_fmt_fn_extra_attrs(xs: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let x = head(xs);
-        xa_air_fmt_fn_extra_attrs(tail(xs), cons((if stringp(x) { xa_air_sym_repr(x) } else { xa_std_format_sexp(x) }), acc))
+        if (x == "mod-local") {
+            xa_air_fmt_fn_extra_attrs(tail(xs), acc)
+        } else {
+            xa_air_fmt_fn_extra_attrs(tail(xs), cons(
+                (if stringp(x) { xa_air_sym_repr(x) } else { (if (pairp(x) && (head(x) == "wproof-body")) { xa_air_wproof_fmt_body(x) } else { xa_std_format_sexp(x) }) }),
+                acc
+            ))
+        }
     }
 }
 
@@ -2540,5 +2635,722 @@ pub fn xa_air_print_mod(mod_: Val) -> Val {
     let __th_3 = xa_air_fmt_mod_funcs(funcs, __th_2);
     let __th_4 = cons(")", __th_3);
     xa_join_rev(__th_4)
+}
+
+/// Claim-fact errors of function `fn` (consed onto `acc`): C-F1 `len-lin` / `shape` only on entry and `body_0` loop
+/// parameters with peers among the same parameters and never on an instruction; C-F2 no `cert` wrapper anywhere and
+/// no claim in AIR-L (a function with no AIR-H operation beyond `h.const` / `h.refine`); C-F3 a `shape` names a
+/// `__struct_` symbol; C-N1 no `nt:` string in an attribute, a fact or an `h.const` type.
+pub fn xa_air_wproof_fact_errs(fn_: Val, fname: Val, acc: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let l_p = (!(al_truthy(&(xa_air_wproof_h_ops_p(blocks, 0)))));
+    let e0 = xa_air_wproof_ps_errs(xa_air_fn_params(fn_), xa_air_fn_params(fn_), true, l_p, fname, acc);
+    let e1 = if al_truthy(&(xa_air_wproof_nt_p(xa_air_fn_attrs(fn_), 4096))) {
+        cons(concat("[AIR verify] ", concat(fname, ": nt: string survives (C-N1)")), e0)
+    } else {
+        e0
+    };
+    xa_air_wproof_blk_errs(blocks, 0, l_p, fname, e1)
+}
+
+/// True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+pub fn xa_air_wproof_h_ops_p(blocks: Val, b: Val) -> Val {
+    if (b >= blocks.len()) {
+        None
+    } else if al_truthy(&(xa_air_wproof_h_insts_p(xa_air_blk_insts(al_vec_ref(blocks, b)), 0))) {
+        true
+    } else {
+        xa_air_wproof_h_ops_p(blocks, al_wrap((b + 1)))
+    }
+}
+
+/// Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+pub fn xa_air_wproof_h_insts_p(insts: Val, i: Val) -> Val {
+    if (i >= insts.len()) {
+        None
+    } else if al_truthy(&({
+        let o = (xa_air_inst_op(al_vec_ref(insts, i))).to_string();
+        if al_truthy(&(string_eq_at(o, 0, "h."))) {
+            ((!(o == "h.const")) && (!(o == "h.refine")))
+        } else {
+            None
+        }
+    })) {
+        true
+    } else {
+        xa_air_wproof_h_insts_p(insts, al_wrap((i + 1)))
+    }
+}
+
+/// Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+pub fn xa_air_wproof_blk_errs(blocks: Val, b: Val, l_p: Val, fname: Val, acc: Val) -> Val {
+    if (b >= blocks.len()) {
+        acc
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let ps = xa_air_blk_params(blk);
+        let e1 = xa_air_wproof_ps_errs(ps, ps, ((b == 0) || (xa_air_blk_name(blk) == "body_0")), l_p, fname, acc);
+        xa_air_wproof_blk_errs(blocks, al_wrap((b + 1)), l_p, fname, xa_air_wproof_inst_errs(xa_air_blk_insts(blk), 0, fname, e1))
+    }
+}
+
+/// Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+pub fn xa_air_wproof_ps_errs(ps: Val, all: Val, ok_place: Val, l_p: Val, fname: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        xa_air_wproof_ps_errs(tail(ps), all, ok_place, l_p, fname, xa_air_wproof_fs_errs(xa_air_v_param_facts(head(ps)), all, ok_place, l_p, fname, acc))
+    }
+}
+
+/// Errors of the fact list `fs` of one parameter.
+pub fn xa_air_wproof_fs_errs(fs: Val, all: Val, ok_place: Val, l_p: Val, fname: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        let f = head(fs);
+        let h = (if pairp(f) { head(f).to_string() } else { "" });
+        let e = (if al_truthy(&(xa_air_wproof_nt_p(f, 256))) { "nt: string survives (C-N1)" } else { (if (h == "cert") { "internal (cert ...) fact (C-F2)" } else { (if (!((h == "len-lin") || (h == "shape"))) { None } else { (if al_truthy(&(l_p)) { "len-lin / shape claim survives into AIR-L (C-F2)" } else { (if (!al_truthy(&(ok_place))) { "len-lin / shape claim off an entry or body_0 parameter (C-F1)" } else { (if ((h == "shape") && (!(al_truthy(&(string_eq_at((nth(1, f)).to_string(), 0, "__struct_")))))) { "shape names no struct symbol (C-F3)" } else { (if ((h == "len-lin") && (!(al_truthy(&(xa_air_wproof_peers_in_p(tail(tail(f)), all)))))) { "len-lin peer is no parameter of the same list (C-F1)" } else { None }) }) }) }) }) }) });
+        xa_air_wproof_fs_errs(tail(fs), all, ok_place, l_p, fname, if e.is_none() {
+            acc
+        } else {
+            cons(concat("[AIR verify] ", concat(fname, concat(": ", e))), acc)
+        })
+    }
+}
+
+/// True when every `(C P)` term of `ts` names a parameter of `ps`.
+pub fn xa_air_wproof_peers_in_p(ts: Val, ps: Val) -> Val {
+    if ts.is_none() {
+        true
+    } else if (pairp(head(ts)) &&
+        al_truthy(&(xa_air_wproof_param_named_p(ps, (nth(1, head(ts))).to_string())))) {
+        xa_air_wproof_peers_in_p(tail(ts), ps)
+    } else {
+        None
+    }
+}
+
+/// True when a parameter of `ps` is named `n`.
+pub fn xa_air_wproof_param_named_p(ps: Val, n: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if (xa_air_v_param_name(head(ps)) == n) {
+        true
+    } else {
+        xa_air_wproof_param_named_p(tail(ps), n)
+    }
+}
+
+/// Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+pub fn xa_air_wproof_inst_errs(insts: Val, i: Val, fname: Val, acc: Val) -> Val {
+    if (i >= insts.len()) {
+        acc
+    } else {
+        let x = al_vec_ref(insts, i);
+        let e = (if al_truthy(&(xa_air_wproof_facts_claim_p(xa_air_inst_facts(x)))) { "claim or (cert ...) fact on an instruction (C-F1/C-F2)" } else { (if (al_truthy(&(xa_air_wproof_nt_p(xa_air_inst_facts(x), 256))) ||
+            al_truthy(&(xa_air_wproof_nt_p(xa_air_inst_attrs(x), 256))) ||
+            ((xa_air_inst_op(x).to_string() == "h.const") &&
+                al_eq(xa_air_v_op_tag(head(xa_air_inst_args(x))), sym("imm-type")) &&
+                al_truthy(&(xa_air_wproof_nt_p(xa_air_inst_args(x), 64))))) { "nt: string survives (C-N1)" } else { None }) });
+        xa_air_wproof_inst_errs(insts, al_wrap((i + 1)), fname, if e.is_none() {
+            acc
+        } else {
+            cons(concat("[AIR verify] ", concat(fname, concat(": ", e))), acc)
+        })
+    }
+}
+
+/// True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+pub fn xa_air_wproof_nt_p(x: Val, k: Val) -> Val {
+    xa_air_wproof_nt_loop(vec![x], k)
+}
+
+/// Worklist loop of xa-air-wproof-nt-p.
+pub fn xa_air_wproof_nt_loop(stk: Val, k: Val) -> Val {
+    if (stk.is_none() || (k <= 0)) {
+        None
+    } else if pairp(head(stk)) {
+        xa_air_wproof_nt_loop(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), al_wrap((k - 1)))
+    } else if ((stringp(head(stk)) || (symbolp(head(stk)) && (!head(stk).is_none()))) &&
+        al_truthy(&(string_eq_at(head(stk).to_string(), 0, "nt:")))) {
+        true
+    } else {
+        xa_air_wproof_nt_loop(tail(stk), al_wrap((k - 1)))
+    }
+}
+
+/// Defensive peer drop (Section 7.1) at the start of the AIR-L pipeline: every `len-of` fact on a parameter that names
+/// no value of `fn`, and every `len-lin` / `shape` / `cert` claim, is removed; `fn` itself when none is present.
+pub fn xa_air_wproof_peer_drop(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    if (!(vecp(blocks) &&
+        (al_truthy(&(xa_air_wproof_pd_ps_p(xa_air_fn_params(fn_), xa_air_fn_valtbl(fn_)))) ||
+            al_truthy(&(xa_air_wproof_pd_blks_p(blocks, 0, xa_air_fn_valtbl(fn_))))))) {
+        fn_
+    } else {
+        xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_wproof_pd_ps(xa_air_fn_params(fn_), xa_air_fn_valtbl(fn_), None),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_list_to_vec(xa_air_wproof_pd_blks(blocks, 0, xa_air_fn_valtbl(fn_), None)),
+            xa_air_fn_valtbl(fn_),
+            xa_air_fn_valord(fn_),
+            xa_air_fn_blkidx(fn_),
+            xa_air_fn_attrs(fn_)
+        )
+    }
+}
+
+/// True for a parameter fact the peer drop removes.
+pub fn xa_air_wproof_pd_fact_p(f: Val, vt: Val) -> Val {
+    al_or(
+        xa_air_wproof_claim_p(f),
+        || (
+            pairp(f) &&
+            (
+                (head(f).to_string() == "len-of") &&
+                (pairp(tail(f)) && (xa_air_v_val_entry((nth(1, f)).to_string(), vt)).is_none())
+            )
+        )
+    )
+}
+
+/// True when a parameter of `ps` carries a fact the peer drop removes.
+pub fn xa_air_wproof_pd_ps_p(ps: Val, vt: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if al_truthy(&(xa_air_wproof_pd_fs_p(xa_air_v_param_facts(head(ps)), vt))) {
+        true
+    } else {
+        xa_air_wproof_pd_ps_p(tail(ps), vt)
+    }
+}
+
+/// True when the fact list `fs` holds a fact the peer drop removes.
+pub fn xa_air_wproof_pd_fs_p(fs: Val, vt: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if al_truthy(&(xa_air_wproof_pd_fact_p(head(fs), vt))) {
+        true
+    } else {
+        xa_air_wproof_pd_fs_p(tail(fs), vt)
+    }
+}
+
+/// True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+pub fn xa_air_wproof_pd_blks_p(blocks: Val, b: Val, vt: Val) -> Val {
+    if (b >= blocks.len()) {
+        None
+    } else if al_truthy(&(xa_air_wproof_pd_ps_p(xa_air_blk_params(al_vec_ref(blocks, b)), vt))) {
+        true
+    } else {
+        xa_air_wproof_pd_blks_p(blocks, al_wrap((b + 1)), vt)
+    }
+}
+
+/// Parameters `ps` with the dropped facts removed.
+pub fn xa_air_wproof_pd_ps(ps: Val, vt: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        let fs = xa_air_wproof_pd_fs(xa_air_v_param_facts(p), vt, None);
+        xa_air_wproof_pd_ps(tail(ps), vt, cons((if fs.is_none() { vec![nth(0, p), nth(1, p)] } else { vec![nth(0, p), nth(1, p), fs] }), acc))
+    }
+}
+
+/// Fact list `fs` without the dropped facts.
+pub fn xa_air_wproof_pd_fs(fs: Val, vt: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_air_wproof_pd_fact_p(head(fs), vt))) {
+        xa_air_wproof_pd_fs(tail(fs), vt, acc)
+    } else {
+        xa_air_wproof_pd_fs(tail(fs), vt, cons(head(fs), acc))
+    }
+}
+
+/// Blocks `b..` with the dropped parameter facts removed.
+pub fn xa_air_wproof_pd_blks(blocks: Val, b: Val, vt: Val, acc: Val) -> Val {
+    if (b >= blocks.len()) {
+        reverse(acc)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        xa_air_wproof_pd_blks(blocks, al_wrap((b + 1)), vt, cons(
+            if al_truthy(&(xa_air_wproof_pd_ps_p(xa_air_blk_params(blk), vt))) {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_wproof_pd_ps(xa_air_blk_params(blk), vt, None),
+                    xa_air_blk_insts(blk),
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            } else {
+                blk
+            },
+            acc
+        ))
+    }
+}
+
+/// Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
+/// internal `(cert ...)` wrapper is never accepted from input.
+pub fn xa_air_wproof_parse_fact(hd: Val, form: Val) -> Val {
+    if (hd == "cert") {
+        xa_air_err("air-parse: reserved (cert ...) fact")
+    } else if (hd == "shape") {
+        let f = vec!["shape", xa_air_ident_str(nth(1, form))];
+        if ((xa_list_len(form) == 2) && al_truthy(&(xa_air_fact_valid_p(f)))) {
+            xa_air_ok(f)
+        } else {
+            xa_air_err("air-parse: invalid shape in fact")
+        }
+    } else {
+        let ts = xa_air_wproof_parse_terms(tail(tail(form)), None);
+        let f = (if al_eq(ts, sym("bad")) { None } else { cons("len-lin", cons(nth(1, form), ts)) });
+        if (pairp(f) && al_truthy(&(xa_air_fact_valid_p(f)))) {
+            xa_air_ok(f)
+        } else {
+            xa_air_err("air-parse: invalid len-lin in fact")
+        }
+    }
+}
+
+/// `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+pub fn xa_air_wproof_parse_terms(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(xs)) &&
+        al_truthy(&(xa_air_proper_list_p(head(xs)))) &&
+        (xa_list_len(head(xs)) == 2) &&
+        numberp(nth(0, head(xs)))) {
+        let p = xa_air_val_ident_str(nth(1, head(xs)));
+        if stringp(p) {
+            xa_air_wproof_parse_terms(tail(xs), cons(vec![nth(0, head(xs)), p], acc))
+        } else {
+            sym("bad")
+        }
+    } else {
+        sym("bad")
+    }
+}
+
+/// Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+pub fn xa_air_wproof_fmt_fact(f: Val) -> Val {
+    if (head(f) == "cert") {
+        concat("(cert ", concat(xa_air_wproof_fmt_claim(nth(1, f)), ")"))
+    } else {
+        xa_air_wproof_fmt_claim(f)
+    }
+}
+
+/// Canonical text of a `len-lin` or `shape` claim.
+pub fn xa_air_wproof_fmt_claim(f: Val) -> Val {
+    if (!pairp(f)) {
+        xa_std_format_sexp(f)
+    } else if (head(f) == "shape") {
+        concat("(shape ", concat(xa_air_sym_repr((nth(1, f)).to_string()), ")"))
+    } else {
+        concat("(len-lin ", concat((nth(1, f)).to_string(), concat(xa_air_wproof_fmt_named(tail(tail(f)), None), ")")))
+    }
+}
+
+/// ` (C P)` texts of named `len-lin` terms.
+pub fn xa_air_wproof_fmt_named(ts: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        xa_join_rev(acc)
+    } else {
+        xa_air_wproof_fmt_named(tail(ts), cons(
+            concat(" (", concat((nth(0, head(ts))).to_string(), concat(" ", concat(xa_air_sym_repr((nth(1, head(ts))).to_string()), ")")))),
+            acc
+        ))
+    }
+}
+
+/// Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
+/// `(shape S)` of a `shape` fact.
+pub fn xa_air_wproof_fmt_canon(cn: Val) -> Val {
+    if al_truthy(&(xa_air_wproof_shape_p(cn))) {
+        concat("(shape ", concat(xa_air_sym_repr((nth(1, cn)).to_string()), ")"))
+    } else {
+        concat("(len-lin ", concat(head(cn).to_string(), concat(xa_air_wproof_fmt_idx(tail(cn), None), ")")))
+    }
+}
+
+/// ` (C J)` texts of canonical terms.
+pub fn xa_air_wproof_fmt_idx(ts: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        xa_join_rev(acc)
+    } else {
+        xa_air_wproof_fmt_idx(tail(ts), cons(
+            concat(" (", concat(tail(head(ts)).to_string(), concat(" ", concat(head(head(ts)).to_string(), ")")))),
+            acc
+        ))
+    }
+}
+
+/// Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
+/// FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
+/// generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+pub fn xa_air_wproof_fmt_clause(v: Val) -> Val {
+    if (!(pairp(v) && pairp(tail(v)) && pairp(tail(tail(v))))) {
+        "(attr wproof ?)"
+    } else {
+        concat("(attr wproof (", concat(xa_air_sym_repr(head(v).to_string()), concat(" (ops", concat(xa_air_wproof_fmt_ops(tail(nth(1, v)), None), concat(") (wit", concat(xa_air_wproof_fmt_wits(tail(nth(2, v)), None), ")))"))))))
+    }
+}
+
+/// ` V` texts of clause operands (`_` for a non-variable operand).
+pub fn xa_air_wproof_fmt_ops(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xa_join_rev(acc)
+    } else {
+        xa_air_wproof_fmt_ops(tail(xs), cons(concat(" ", (if stringp(head(xs)) { xa_air_sym_repr(head(xs)) } else { "_" })), acc))
+    }
+}
+
+/// ` (I KIND FACT)` texts of clause witnesses.
+pub fn xa_air_wproof_fmt_wits(ws: Val, acc: Val) -> Val {
+    if ws.is_none() {
+        xa_join_rev(acc)
+    } else {
+        let w = head(ws);
+        xa_air_wproof_fmt_wits(tail(ws), cons(
+            if (pairp(w) && pairp(tail(w)) && pairp(tail(tail(w))) && pairp(nth(2, w))) {
+                concat(" (", concat((nth(0, w)).to_string(), concat(" ", concat((nth(1, w)).to_string(), concat(" ", concat(xa_air_wproof_fmt_canon(nth(2, w)), ")"))))))
+            } else {
+                " ?"
+            },
+            acc
+        ))
+    }
+}
+
+/// Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+pub fn xa_air_wproof_fmt_body(x: Val) -> Val {
+    let b = (if pairp(tail(x)) { nth(1, x) } else { None });
+    let k = (if pairp(b) { head(b).to_string() } else { "checked" });
+    let es = (if (pairp(b) && pairp(tail(b))) { tail(nth(1, b)) } else { None });
+    if (k == "twin") {
+        concat("(wproof-body twin (entry", concat(xa_air_wproof_fmt_entry(es, None), "))"))
+    } else {
+        concat("(wproof-body ", concat(k, ")"))
+    }
+}
+
+/// ` (I FACT)` texts of a twin's entry facts.
+pub fn xa_air_wproof_fmt_entry(es: Val, acc: Val) -> Val {
+    if es.is_none() {
+        xa_join_rev(acc)
+    } else {
+        xa_air_wproof_fmt_entry(tail(es), cons(
+            concat(" (", concat(head(head(es)).to_string(), concat(" ", concat(xa_air_wproof_fmt_canon(tail(head(es))), ")")))),
+            acc
+        ))
+    }
+}
+
+/// AIR-L caller text of the self-test: `len(a) = len(b) + 1` guarded by the value-word `l.eq` H2L emits (compare word
+/// `cmp`, success branch order `ord`), then `pre` instructions and the site `site` in block `ok`.
+pub fn xa_air_wproof_st_src(cmp: Val, ord: Val, pre: Val, site: Val) -> Val {
+    concat("(air-module st (attrs target-independent)\n  (func c ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n", concat("      (= (r0 val) (call.rt (sym rt_b_len) a))\n      (= (r1 val) (call.rt (sym rt_b_len) b))\n", concat("      (= (v2 val) (h.const (i 1)))\n      (= (s val) (call.rt (sym rt_add2) r1 v2))\n", concat("      (= (x0 i64) (l.val.bits r0))\n      (= (x1 i64) (l.val.bits ", concat(cmp, concat("))\n      (= (c0 b1) (l.eq x0 x1))\n      (br c0 ", concat(ord, concat("))\n    (block ok ()\n", concat(pre, concat(site, "\n    (block bad ()\n      (trap (sym type)))))\n"))))))))))
+}
+
+/// First function of parsed AIR text `src`, or nil.
+pub fn xa_air_wproof_st_fn(src: Val) -> Val {
+    let pr = xa_air_parse_str(src);
+    if head(pr).is_none() {
+        None
+    } else {
+        head(xa_air_mod_funcs(tail(pr)))
+    }
+}
+
+/// `fn` with the `wproof` clause `wits` attached to every worker call (instructions and terminators).
+pub fn xa_air_wproof_st_attach(fn_: Val, wits: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let sm = xa_air_wproof_st_sites(blocks, 0, wits, HashMap::new());
+    xa_air_wproof_retarget_fn(fn_, sm)
+}
+
+/// Retarget map naming each worker call of blocks `b..` with itself as the target and the claimed `wits`.
+pub fn xa_air_wproof_st_sites(blocks: Val, b: Val, wits: Val, acc: Val) -> Val {
+    if (b >= blocks.len()) {
+        acc
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let a1 = if ((!term.is_none()) &&
+                al_truthy(&(xa_air_wproof_st_call_p(xa_air_term_op(term).to_string(), xa_air_term_args(term))))) {
+            map_put(acc, xa_air_wproof_site_key(b, -1), vec![xa_air_v_callee_name(xa_air_term_args(term)), wits])
+        } else {
+            acc
+        };
+        xa_air_wproof_st_sites(blocks, al_wrap((b + 1)), wits, xa_air_wproof_st_isites(xa_air_blk_insts(blk), 0, b, wits, a1))
+    }
+}
+
+/// Instruction part of xa-air-wproof-st-sites.
+pub fn xa_air_wproof_st_isites(insts: Val, i: Val, b: Val, wits: Val, acc: Val) -> Val {
+    if (i >= insts.len()) {
+        acc
+    } else {
+        let x = al_vec_ref(insts, i);
+        xa_air_wproof_st_isites(insts, al_wrap((i + 1)), b, wits, if al_truthy(&(xa_air_wproof_st_call_p(xa_air_inst_op(x).to_string(), xa_air_inst_args(x)))) {
+            map_put(acc, xa_air_wproof_site_key(b, i), vec![xa_air_v_callee_name(xa_air_inst_args(x)), wits])
+        } else {
+            acc
+        })
+    }
+}
+
+/// True for a self-test call whose callee has a worker prefix (fixtures only; production uses worker sets).
+pub fn xa_air_wproof_st_call_p(op: Val, args: Val) -> Val {
+    if ((op == "call") || (op == "tailcall")) {
+        (if pairp(args) { xa_air_wproof_worker_sym_p(xa_air_v_callee_name(args)) } else { None })
+    } else {
+        None
+    }
+}
+
+/// `fn` with every `wproof` clause dropped (its `wproof-calls` attribute kept): a pass that lost the clauses.
+pub fn xa_air_wproof_st_strip(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    xa_air_mk_fn(
+        xa_air_fn_name(fn_),
+        xa_air_fn_params(fn_),
+        xa_air_fn_rets(fn_),
+        xa_air_fn_effects(fn_),
+        xa_air_fn_caps(fn_),
+        xa_air_list_to_vec(xa_air_wproof_st_strip_blks(blocks, 0, None)),
+        xa_air_fn_valtbl(fn_),
+        xa_air_fn_valord(fn_),
+        xa_air_fn_blkidx(fn_),
+        xa_air_fn_attrs(fn_)
+    )
+}
+
+/// Blocks `b..` with clause-free terminators.
+pub fn xa_air_wproof_st_strip_blks(blocks: Val, b: Val, acc: Val) -> Val {
+    if (b >= blocks.len()) {
+        reverse(acc)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        xa_air_wproof_st_strip_blks(blocks, al_wrap((b + 1)), cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                xa_air_blk_insts(blk),
+                if term.is_none() {
+                    term
+                } else {
+                    xa_air_mk_term(
+                        xa_air_term_op(term),
+                        xa_air_term_args(term),
+                        xa_air_term_src(term),
+                        xa_air_wproof_drop_clause(xa_air_term_attrs(term), None)
+                    )
+                },
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// `fn` carrying the twin attribute with entry facts `efs` (in memory; no parser accepts it).
+pub fn xa_air_wproof_st_twin(fn_: Val, efs: Val) -> Val {
+    xa_air_mk_fn(
+        xa_air_fn_name(fn_),
+        xa_air_fn_params(fn_),
+        xa_air_fn_rets(fn_),
+        xa_air_fn_effects(fn_),
+        xa_air_fn_caps(fn_),
+        xa_air_fn_blocks(fn_),
+        xa_air_fn_valtbl(fn_),
+        xa_air_fn_valord(fn_),
+        xa_air_fn_blkidx(fn_),
+        cons(vec!["wproof-body", vec!["twin", cons("entry", efs)]], xa_air_fn_attrs(fn_))
+    )
+}
+
+/// Callee of the terminator call of `fn`'s block named `bname`, else of its first call instruction, else nil.
+pub fn xa_air_wproof_st_callee(fn_: Val, bname: Val) -> Val {
+    let b = xa_air_fn_blkidx(fn_).get(bname);
+    let blk = (if b.is_none() { None } else { al_vec_ref(xa_air_fn_blocks(fn_), b) });
+    if blk.is_none() {
+        None
+    } else {
+        xa_air_wproof_st_first_call(cons(
+            vec![xa_air_term_op(xa_air_blk_term(blk)), xa_air_term_args(xa_air_blk_term(blk)), None],
+            reverse(xa_air_wproof_triples_insts(xa_air_blk_insts(blk), 0, None))
+        ))
+    }
+}
+
+/// Callee of the first call triple of `ts`.
+pub fn xa_air_wproof_st_first_call(ts: Val) -> Val {
+    if ts.is_none() {
+        None
+    } else if al_truthy(&({
+        let o = head(head(ts)).to_string();
+        ((o == "call") || (o == "tailcall"))
+    })) {
+        xa_air_v_callee_name(nth(1, head(ts)))
+    } else {
+        xa_air_wproof_st_first_call(tail(ts))
+    }
+}
+
+/// True when AIR-L function `fn` (with `wits` attached unless `bare`) keeps its site in block `ok` on the worker when
+/// `keep`, or demotes it to `partner` otherwise, and the strict backstop agrees (no error exactly when kept).
+pub fn xa_air_wproof_st_case_p(fn_: Val, wits: Val, bare: Val, keep: Val, partner: Val) -> Val {
+    if fn_.is_none() {
+        None
+    } else {
+        let f1 = (if al_truthy(&(bare)) { fn_ } else { xa_air_wproof_st_attach(fn_, wits) });
+        let l = xa_air_wproof_l_check(f1);
+        let errs = xa_air_wproof_verify_mod(vec![f1, xa_air_wproof_st_callee_twin()], None);
+        let cn = xa_air_wproof_st_callee(l, "ok");
+        if al_truthy(&(keep)) {
+            (if al_truthy(&(xa_air_wproof_worker_sym_p(cn))) { errs.is_none() } else { None })
+        } else {
+            (
+                (cn == partner) &&
+                (pairp(errs) && xa_air_wproof_clause_of(xa_air_wproof_st_site_attrs(l)).is_none())
+            )
+        }
+    }
+}
+
+/// The self-test callee twin `__air_u_f` (entry fact `len(a) = 1 + len(b)`), so the backstop knows it is a worker.
+pub fn xa_air_wproof_st_callee_twin() -> Val {
+    xa_air_wproof_st_twin(xa_air_wproof_st_fn("(air-module st (attrs target-independent)\n  (func __air_u_f ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n      (ret a))))\n"), vec![cons(0, cons(1, vec![cons(1, 1)]))])
+}
+
+/// Attributes of the site in block `ok` of `fn` (terminator first, else the first call instruction).
+pub fn xa_air_wproof_st_site_attrs(fn_: Val) -> Val {
+    let b = xa_air_fn_blkidx(fn_).get("ok");
+    let term = (if b.is_none() { None } else { xa_air_blk_term(al_vec_ref(xa_air_fn_blocks(fn_), b)) });
+    if term.is_none() {
+        None
+    } else {
+        xa_air_term_attrs(term)
+    }
+}
+
+/// Pillar C arithmetic bound pins: `x + (2^28 - 2)` and `(-200000000) + 3 * 100000000 + x` normalize, while a literal
+/// `2^28` and an accumulator `c0 + sc*k = 2^28 - 1` do not.
+pub fn xa_air_wproof_st_bounds_p() -> Val {
+    let fn_ = xa_air_wproof_st_fn(concat("(air-module st (attrs target-independent)\n  (func h ((x val)) -> (val)\n    (block entry ((x val))\n", concat("      (= (n val) (call.rt (sym rt_b_len) x))\n      (= (k1 val) (h.const (i 268435454)))\n", concat("      (= (e1 val) (h.add n k1))\n      (= (m val) (h.const (i -200000000)))\n      (= (k3 val) (h.const (i 3)))\n", concat("      (= (h8 val) (h.const (i 100000000)))\n      (= (p val) (h.mul k3 h8))\n      (= (q val) (h.add m p))\n", concat("      (= (e2 val) (h.add q n))\n      (= (big val) (h.const (i 268435456)))\n      (= (e3 val) (h.add n big))\n", concat("      (= (one val) (h.const (i 1)))\n      (= (w val) (h.add e1 one))\n", "      (ret n))))\n")))))));
+    if fn_.is_none() {
+        None
+    } else {
+        let fi = xa_air_wproof_h_info(fn_);
+        (
+            pairp(xa_air_wproof_h_eval(fi, vec![sym("var"), "e1"])) &&
+            (
+                pairp(xa_air_wproof_h_eval(fi, vec![sym("var"), "e2"])) &&
+                (
+                    (xa_air_wproof_h_eval(fi, vec![sym("var"), "e3"])).is_none() &&
+                    (
+                        (xa_air_wproof_h_eval(fi, vec![sym("var"), "w"])).is_none() &&
+                        (xa_air_wproof_lin_canon(
+                            cons(1, vec![cons("q", 2), cons("p", 1)]),
+                            xa_sb_put("q", 1, xa_sb_put("p", 0, HashMap::new()))
+                        ) == cons(1, vec![cons(0, 1), cons(1, 2)]))
+                    )
+                )
+            )
+        )
+    }
+}
+
+/// Self-test entry: certify the parsed AIR-H module `src`, then lower its first relied-upon base body after an extra
+/// function attribute changed its text; the gate must stop with `wproof: <fn> changed after certification`.
+pub fn xa_air_wproof_st_changed(src: Val) -> Val {
+    let pr = xa_air_parse_str(src);
+    let fns = (if head(pr).is_none() { None } else { xa_air_mod_funcs(tail(pr)) });
+    let dk = if fns.is_none() {
+        HashMap::new()
+    } else {
+        xa_air_h2l_build_data_kinds(xa_air_mod_data(tail(pr)), HashMap::new())
+    };
+    let wcr = xa_air_wproof_certify_fns(fns, dk);
+    let tbl = xa_air_wproof_tbl(tail(wcr));
+    let fn_ = xa_air_wproof_st_relied(head(wcr), tbl);
+    if fn_.is_none() {
+        "no certified body"
+    } else {
+        let m = xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_fn_params(fn_),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_fn_blocks(fn_),
+            xa_air_fn_valtbl(fn_),
+            xa_air_fn_valord(fn_),
+            xa_air_fn_blkidx(fn_),
+            cons("no-loop-vec", xa_air_fn_attrs(fn_))
+        );
+        xa_air_print_fn(xa_air_h2l_fn_with_data(m, tail(wcr)))
+    }
+}
+
+/// First function of `fns` whose table entry pins its text (a base or twin something relies on), else nil.
+pub fn xa_air_wproof_st_relied(fns: Val, tbl: Val) -> Val {
+    if (fns.is_none() || tbl.is_none()) {
+        None
+    } else if al_truthy(&({
+        let e = xa_sb_get_val(xa_air_fn_name(head(fns)), tbl);
+        ((!e.is_none()) && stringp(e[1]))
+    })) {
+        head(fns)
+    } else {
+        xa_air_wproof_st_relied(tail(fns), tbl)
+    }
+}
+
+/// Self-test entry over AIR-L text `src` (driven by tests/compiler/w13c_wproof_airl_test.aln): the first function,
+/// marked a twin with entry facts `efs` when given, gets the `wproof` clause `wits` on every worker call; then
+/// xa-air-wproof-l-check runs, and the backstop verifies the clause beside the second function marked a twin with
+/// entry facts `cefs`. Returns `(callee-of-block-ok backstop-error-count)`, or `("parse-error" -1)`.
+pub fn xa_air_wproof_st_l(src: Val, wits: Val, efs: Val, cefs: Val) -> Val {
+    let pr = xa_air_parse_str(src);
+    let fs = (if head(pr).is_none() { None } else { xa_air_mod_funcs(tail(pr)) });
+    if fs.is_none() {
+        vec!["parse-error", -1]
+    } else {
+        let f0 = (if efs.is_none() { head(fs) } else { xa_air_wproof_st_twin(head(fs), efs) });
+        let f1 = xa_air_wproof_st_attach(f0, wits);
+        let l = xa_air_wproof_l_check(f1);
+        let tw = (if pairp(tail(fs)) { vec![xa_air_wproof_st_twin(nth(1, fs), cefs)] } else { None });
+        vec![xa_air_wproof_st_callee(l, "ok"), xa_list_len(xa_air_wproof_verify_mod(cons(f1, tw), None))]
+    }
+}
+
+/// Peer-drop pin (Section 7.1): a block parameter `len-of` fact naming a value the function lacks is removed by
+/// xa-air-wproof-peer-drop while one naming a live value stays, and a function without such facts comes back `eq`.
+pub fn xa_air_wproof_st_peer_drop_p() -> Val {
+    let fn_ = xa_air_wproof_st_fn(concat("(air-module st (attrs target-independent)\n  (func h ((a val)) -> (val)\n    (block entry ((a val))\n", "      (jump k a a))\n    (block k ((x val ((len-of zz))) (y val ((len-of a))))\n      (ret x))))\n"));
+    let d = (if fn_.is_none() { None } else { xa_air_wproof_peer_drop(fn_) });
+    let ps = (if d.is_none() { None } else { xa_air_blk_params(xa_air_fn_blocks(d)[1]) });
+    (
+        pairp(ps) &&
+        (
+            (xa_air_v_param_facts(nth(0, ps))).is_none() &&
+            (
+                (xa_air_v_param_facts(nth(1, ps)) == vec![vec!["len-of", "a"]]) &&
+                al_eq(xa_air_wproof_peer_drop(d), d)
+            )
+        )
+    )
 }
 

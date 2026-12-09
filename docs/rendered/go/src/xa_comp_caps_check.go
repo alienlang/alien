@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1138,6 +1138,9 @@ func xaUqRo2argP(hn any) any {
 		"f32-vec-ref",
 		"i32-vec-ref",
 		"u8-vec-ref",
+		"u8-vec-u16-at",
+		"u8-vec-u32-at",
+		"u8-vec-u56-at",
 		"at",
 		"get",
 		"has",
@@ -1217,11 +1220,15 @@ func xaUqFreshRoP(hn any, argc any) any {
 }
 
 // Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-// and the diversity selection its leading i32-vec), else -1.
+// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+// the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 func xaUqRoUpdIdx(hn any, argc any) any {
 	if (alEqual(argc, 8) && alEqual(hn, "f32-vec-dot-batch")) {
 		return 7
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-blit-2d")) {
+		return 0
+	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy")) {
+		return 0
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
 	} else if (alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) {
@@ -1233,7 +1240,7 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 		(alEqual(argc, 10) && alEqual(hn, "f32-vec-rng-select")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-beam-step")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-beam-search")) ||
-		(alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
+		(alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
 		return 0
 	} else {
 		return -1
@@ -1251,12 +1258,35 @@ func xaUqDropNth(args any, tidx any, i any, acc any) any {
 	}
 }
 
-// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+// Borrow pairs `bs` without those naming variable `nm`, in order.
+func xaUqDropBorrowNm(bs any, nm any, acc any) any {
+	if (bs == nil) {
+		return reverse(acc)
+	} else if alEqual(alTail(alHead(bs)), nm) {
+		return xaUqDropBorrowNm(alTail(bs), nm, acc)
+	} else {
+		return xaUqDropBorrowNm(alTail(bs), nm, alCons(alHead(bs), acc))
+	}
+}
+
+// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+// `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
+	bs := xaUqCollectRoBorrows(ro, env, nil)
+	if (alTruthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy")) && symbolp(targ) && (!(targ == nil))) {
+		return xaUqDropBorrowNm(bs, alStr(targ), nil)
+	} else {
+		return bs
+	}
+}
+
+// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 // (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 func xaUqEvalRoUpd(hn any, args any, tidx any, env any, dead any, uid any, kstk any, state any) any {
 	ro := xaUqDropNth(args, tidx, 0, nil)
 	targ := nth(tidx, args)
-	bs := xaUqCollectRoBorrows(ro, env, nil)
+	bs := xaUqRoUpdBorrows(hn, ro, targ, env)
 	k3 := func() any { if (bs == nil) { return kstk }; return alCons([]any{alSym("chk-borrows"), bs}, kstk) }()
 	k2 := alCons([]any{alSym("ro-upd-done"), env, xaAirLRoUpdBase(hn), hn}, k3)
 	return xaUqEvalRoArgsLoop(
@@ -1282,7 +1312,16 @@ func xaUqUpdResultBase(hn any, vbase any) any {
 		return "f32-vec"
 	} else if alEqual(hn, "i32-vec-set") {
 		return "i32-vec"
-	} else if alTruthy(xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str")) {
+	} else if alTruthy(xaStrIn(
+		hn,
+		"u8-vec-set",
+		"u8-vec-set-u16",
+		"u8-vec-set-u32",
+		"u8-vec-set-u56",
+		"u8-vec-copy-str",
+		"u8-vec-copy-str-2d",
+		"u8-vec-fill",
+	)) {
 		return "u8-vec"
 	} else if alEqual(hn, "vec-set") {
 		return "vec"
@@ -1308,9 +1347,14 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 				alEqual(hn, "f32-vec-set") ||
 				alEqual(hn, "i32-vec-set") ||
 				alEqual(hn, "u8-vec-set") ||
+				alEqual(hn, "u8-vec-set-u16") ||
+				alEqual(hn, "u8-vec-set-u32") ||
+				alEqual(hn, "u8-vec-set-u56") ||
 				alEqual(hn, "u8-vec-copy-str") ||
 				alEqual(hn, "map-put") ||
 				alEqual(hn, "ffi-read-f64-vec-into!"))) ||
+		(alEqual(argc, 4) && alEqual(hn, "u8-vec-fill")) ||
+		(alEqual(argc, 5) && alEqual(hn, "u8-vec-copy-str-2d")) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {
 		return 0
 	} else {
@@ -2061,7 +2105,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					uhit := xaUqUtblGet(hn, utbl)
 					pu := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alHead(alTail(uhit)) }()
 					ru := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alTail(alTail(uhit)) }()
-					bs := xaBorCollectLent(args, pu, env, nil)
+					bs := xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4, state), nil), pu, env, nil)
 					k1 := alCons([]any{alSym("ret-fn"), ru}, kstk)
 					return xaUqEvalFnArgs(
 						args,
@@ -2108,7 +2152,8 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 						(alEqual(argc, 2) && alTruthy(xaUqRo2argP(bhn))) ||
 						(alEqual(argc, 3) &&
 							alTruthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
-						(alEqual(argc, 4) && alEqual(bhn, "crc32c-u8-vec")) ||
+						(alEqual(argc, 4) &&
+							alTruthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
 						(alEqual(argc, 5) &&
 							alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) {
 						return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)

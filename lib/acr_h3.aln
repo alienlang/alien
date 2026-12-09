@@ -17,14 +17,18 @@
     qpack-static-count qpack-static-entry qpack-encode-int qpack-decode-int
     qpack-encode-field-section qpack-decode-field-section
     h3-encode-frame h3-encode-frames h3-decode-frames h3-header-get h3-parse-request h3-parse-response
+    h3-parse-response-with
     h3-control-check h3-control-check-client h3-request-frame-check h3-uni-check h3-scan-data-bytes
+    h3-qpack-enc-check h3-qpack-parse-probe
     acr-h3-start acr-h3-start-opts acr-h3-start-qpack acr-h3-port acr-h3-stop acr-h3-stop-deadline
     acr-h3-connect acr-h3-connect-qpack acr-h3-qpack-stats acr-h3-client-with-authority
-    acr-h3-request acr-h3-request-cap acr-h3-goaway acr-h3-client-polling acr-h3-close)
+    acr-h3-request acr-h3-request-cap acr-h3-request-cap-result acr-h3-goaway acr-h3-client-polling acr-h3-close)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
   (import acr_quic :as q)
+  (import acr_quic_wire :as qw)
   (import acr_h3_qpack :as qp)
+  (import result :as res)
 
   ;; ==========================================================================
   ;; 1. QPACK Wrappers (delegated to zero-alloc lib/acr_h3_qpack.aln)
@@ -384,32 +388,15 @@
   (def- response-fields-ok ((fs (list (pair str str)))) -> bool
     (and (fields-valid fs nil) (fields-allowed fs (list ":status") nil) (fx= (count-field fs ":status" 0) 1)))
 
-  ;; True when a trailer section decodes and is well formed: valid names, no pseudo-headers and no
+  ;; True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
   ;; connection-specific fields (RFC 9114 Section 4.1).
-  (def- trailers-ok ((blk str)) -> bool
-    (let ((fs (qpack-decode-field-section blk)))
-      (and (not (null fs)) (fields-valid fs nil) (fields-allowed fs nil nil))))
+  (def- trailers-fields-ok ((fs (? (list (pair str str))))) -> bool
+    (and (not (null fs)) (fields-valid fs nil) (fields-allowed fs nil nil)))
 
   ;; Regular (non-pseudo) fields in order.
   (def- regular-fields ((fs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null fs) (reverse acc)
       (regular-fields (cdr fs) (if (pseudo-p (car (car fs))) acc (cons (car fs) acc)))))
-
-  ;; Concatenate DATA payloads, skipping unknown frames; nil when HEADERS appear after DATA except one
-  ;; valid trailer section, or when anything follows the trailers.
-  (def- data-body ((fs (list H3Frame)) (acc (list str)) (trailers bool)) -> (? str)
-    (cond
-      ((null fs) (cond ((null acc) "") ((null (cdr acc)) (car acc)) (t (bytes-concat (reverse acc)))))
-      (t
-       (match (car fs)
-         ((H3Data d) (if trailers nil (data-body (cdr fs) (cons d acc) nil)))
-         ((H3Headers b) (if (or trailers (not (trailers-ok b))) nil (data-body (cdr fs) acc t)))
-         ((H3Unknown _ _) (data-body (cdr fs) acc trailers))
-         (_ nil)))))
-
-  ;; Drop leading unknown frames.
-  (def- skip-unknown ((fs (list H3Frame))) -> (list H3Frame)
-    (if (null fs) fs (match (car fs) ((H3Unknown _ _) (skip-unknown (cdr fs))) (_ fs))))
 
   ;; Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB).
   (def- data-frames ((body str) (off i64) (acc (list H3Frame))) -> (list H3Frame)
@@ -420,24 +407,6 @@
       (t
        (let ((e (if (fx< (fx+ off 16384) (len body)) (fx+ off 16384) (len body))))
          (data-frames body e (cons (H3Data (sub body off e)) acc))))))
-
-  ;; Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed.
-  (def- build-request ((fields (? (list (pair str str)))) (rest (list H3Frame))) -> (? H3Request)
-    (if (null fields) nil
-      (let ((body (data-body rest nil nil)))
-        (if (or (null body) (not (request-fields-ok fields)) (not (length-ok fields (len body) t))) nil
-          (make-h3request (h3-header-get fields ":method") (h3-header-get fields ":path")
-            (h3-header-get fields ":authority") (regular-fields fields nil) body)))))
-
-  ;; Parse a complete request stream into an H3Request, or nil when malformed (H3_MESSAGE_ERROR).
-  (def h3-parse-request ((wire str)) -> (? H3Request)
-    (let ((fs0 (h3-decode-frames wire)))
-      (if (null fs0) nil
-        (let ((fs (skip-unknown fs0)))
-          (if (null fs) nil
-            (match (car fs)
-              ((H3Headers blk) (build-request (qpack-decode-field-section blk) (cdr fs)))
-              (_ nil)))))))
 
   ;; Parse a decimal string of 1..18 digits, or -1.
   (def- parse-dec ((s str) (i i64) (acc i64)) -> i64
@@ -466,43 +435,111 @@
             (c (fx- (byte s 2) 48)))
         (if (or (fx< a 1) (fx> a 9) (fx< b 0) (fx> b 9) (fx< c 0) (fx> c 9)) -1 (fx+ (fx* a 100) (fx+ (fx* b 10) c))))))
 
-  ;; Skip interim (1xx) response header blocks after validating them; 101 is not valid in HTTP/3 and
-  ;; content-length or transfer-encoding on a 1xx response is malformed (RFC 9110 Sections 8.6, 15.2).
-  (def- final-response ((fs (list H3Frame))) -> (? (pair (list (pair str str)) (list H3Frame)))
-    (let ((fs1 (skip-unknown fs)))
-      (if (null fs1) nil
-        (match (car fs1)
-          ((H3Headers blk)
-           (let ((fields (qpack-decode-field-section blk)))
-             (if (or (null fields) (not (response-fields-ok fields))) nil
-               (let ((st (parse-status (h3-header-get fields ":status"))))
-                 (cond
-                   ((or (fx< st 0) (fx= st 101)) nil)
-                   ((fx< st 200)
-                    (if (or (fx> (count-field fields "content-length" 0) 0) (fx> (count-field fields "transfer-encoding" 0) 0)) nil
-                      (final-response (cdr fs1))))
-                   (t (cons fields (cdr fs1))))))))
-          (_ nil)))))
+  ;; Preserve connection-level framing errors without allocating a frame list.
+  (struct H3Parsed (code i64) (fields (list (pair str str))) (status i64) (body str))
 
-  ;; True for a final response that never has content: any response to HEAD, 204 and 304 (RFC 9110
-  ;; Section 6.4.1); its DATA must be empty and its content-length is not compared with the body.
-  (def- no-content ((status i64) (head bool)) -> bool (or head (fx= status 204) (fx= status 304)))
+  ;; Bound work on frames that make no progress on headers or body bytes.
+  (def- ignorable-frame-limit () -> i64 8192)
 
-  ;; Parse a complete response stream (interim 1xx blocks skipped; HEAD, 204 and 304 responses must
-  ;; carry no DATA bytes and skip the content-length body comparison) into an H3Response, or nil when
-  ;; malformed.
+  ;; Maximum interim 1xx HEADERS frames accepted on one response stream (matches HTTP/1.1).
+  (def- interim-limit () -> i64 8)
+
+  ;; Charge empty DATA and extensions only, after checking for forbidden frame types.
+  (def- ignorable-frame ((ft i64) (n i64)) -> bool
+    (if (fx= ft 0) (fx= n 0) (not (fx= ft 1))))
+
+  ;; Connection-level error for a prohibited type or truncated frame header/payload.
+  (def- message-frame-error ((ft i64) (valid bool) (response bool)) -> i64
+    (cond ((fx= ft 5) (if response 264 261)) ((req-forbidden ft) 261) ((not valid) 262) (t 0)))
+
+  ;; Verify initial headers. A valid interim response has status 1 until final headers arrive.
+  (def- message-status ((fs (list (pair str str))) (response bool)) -> i64
+    (cond
+      ((null fs) -1)
+      ((not response) (if (request-fields-ok fs) 0 -1))
+      ((not (response-fields-ok fs)) -1)
+      (t
+       (let ((st (parse-status (h3-header-get fs ":status"))))
+         (cond ((or (fx< st 0) (fx= st 101)) -1)
+               ((fx>= st 200) st)
+               ((or (fx> (count-field fs "content-length" 0) 0) (fx> (count-field fs "transfer-encoding" 0) 0)) -1)
+               (t 1))))))
+
+  ;; Static QPACK field-section decoder adapter returning (fields . timed-out).
+  (def- decode-static ((blk str)) -> (pair (? (list (pair str str))) bool)
+    (cons (qpack-decode-field-section blk) nil))
+
+  ;; Assemble DATA in an affine, growing buffer, with no per-frame slices or retained list cells.
+  ;; Negative status (-1 malformed, -2 QPACK timeout) still checks frame envelopes but stops collecting payloads.
+  (def- (message-loop !e) ((wire str) (off i64) (left i64) (interim i64) (response bool)
+                           (decode (fn (str) (pair (? (list (pair str str))) bool) !e))
+                           (fs (list (pair str str))) (st i64) (body !strbuf) (trailers bool)) -> H3Parsed !e
+    (cond
+      ((fx= off (len wire)) (make-h3parsed (if (fx= st -2) -1 0) fs st (if (fx< st 0) "" (strbuf-to-str body))))
+      (t
+       (let* ((size (len wire))
+              (type-ok (qw/vlq-ok wire off size))
+              (ft (if type-ok (qw/vlq-at wire off) -1))
+              (lo (if type-ok (fx+ off (qw/vlq-size-at wire off)) off))
+              (len-ok (and type-ok (qw/vlq-ok wire lo size)))
+              (p (if len-ok (fx+ lo (qw/vlq-size-at wire lo)) off))
+              (n (if len-ok (qw/vlq-at wire lo) 0))
+              (rem (if (ignorable-frame ft n) (fx- left 1) left))
+              (err (message-frame-error ft (and len-ok (fx<= n (fx- size p))) response))
+              (end (if (fx= err 0) (fx+ p n) p)))
+         (cond
+           ((fx> err 0) (make-h3parsed err nil -1 ""))
+           ((fx< rem 0) (make-h3parsed 0 nil -1 ""))
+           ((fx< st 0) (message-loop wire end rem interim response decode nil st body nil))
+           ((fx= ft 0)
+            (cond ((or (null fs) trailers) (message-loop wire end rem interim response decode nil -1 body nil))
+                  ((fx= n 0) (message-loop wire end rem interim response decode fs st body nil))
+                  (t (message-loop wire end rem interim response decode fs st (strbuf-push-slice! body wire p end) nil))))
+           ((fx= ft 1)
+            (cond
+              ((null fs)
+               (let* ((dec (funcall decode (sub wire p end)))
+                      (fields (car dec))
+                      (status (if (cdr dec) -2 (message-status fields response))))
+                 (if (and (fx= status 1) (fx>= interim (interim-limit)))
+                   (make-h3parsed 0 nil -1 "")
+                   (message-loop wire end rem (if (fx= status 1) (fx+ interim 1) interim) response decode
+                     (if (or (fx< status 0) (fx= status 1)) nil fields) status body nil))))
+              ((not trailers)
+               (let ((dec (funcall decode (sub wire p end))))
+                 (cond ((cdr dec) (message-loop wire end rem interim response decode nil -2 body nil))
+                       ((trailers-fields-ok (car dec)) (message-loop wire end rem interim response decode fs st body t))
+                       (t (message-loop wire end rem interim response decode nil -1 body nil)))))
+              (t (message-loop wire end rem interim response decode nil -1 body nil))))
+           (t (message-loop wire end rem interim response decode fs st body trailers)))))))
+
+  ;; Build a validated request, checking content-length against the assembled DATA.
+  (def- parsed-request ((p H3Parsed)) -> (? H3Request)
+    (let ((fs (h3parsed-fields p)) (body (h3parsed-body p)))
+      (if (or (null fs) (not (length-ok fs (len body) t))) nil
+        (make-h3request (h3-header-get fs ":method") (h3-header-get fs ":path")
+          (h3-header-get fs ":authority") (regular-fields fs nil) body))))
+
+  ;; Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+  (def- parsed-response ((p H3Parsed) (head bool)) -> (? H3Response)
+    (let* ((fs (h3parsed-fields p)) (body (h3parsed-body p)) (st (h3parsed-status p))
+           (no-content (or head (fx= st 204) (fx= st 304))))
+      (if (or (null fs) (and no-content (fx> (len body) 0)) (not (length-ok fs (len body) (not no-content)))) nil
+        (make-h3response st (regular-fields fs nil) body))))
+
+  ;; Parse a complete request with static QPACK, or nil on malformed or excessive framing.
+  (def h3-parse-request ((wire str)) -> (? H3Request)
+    (parsed-request (message-loop wire 0 (ignorable-frame-limit) 0 nil decode-static nil 0 (strbuf-new 0) nil)))
+
+  ;; Parse a complete response with static QPACK, skipping valid interim responses.
   (def h3-parse-response ((wire str) (head bool)) -> (? H3Response)
-    (let ((fs (h3-decode-frames wire)))
-      (if (null fs) nil
-        (let ((fr (final-response fs)))
-          (if (null fr) nil
-            (let* ((fields (car fr))
-                   (body (data-body (cdr fr) nil nil))
-                   (status (parse-status (h3-header-get fields ":status"))))
-              (if (or (null body) (fx< status 0) (and (no-content status head) (fx> (len body) 0))
-                      (not (length-ok fields (len body) (not (no-content status head)))))
-                nil
-                (make-h3response status (regular-fields fields nil) body))))))))
+    (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t decode-static nil 0 (strbuf-new 0) nil) head))
+
+  ;; Parse a complete response with a caller-provided QPACK decoder for both headers and trailers.
+  (def (h3-parse-response-with !e) ((wire str) (head bool) (decode (fn (str) (? (list (pair str str))) !e)))
+    -> (? H3Response) !e
+    (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t (lambda ((blk str)) (cons (funcall decode blk) nil))
+                       nil 0 (strbuf-new 0) nil) head))
 
   ;; Drop pseudo-headers, content-length and connection-specific fields from application headers so
   ;; the library-generated message stays well formed.
@@ -544,83 +581,109 @@
   ;; 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
   ;; SETTINGS, GOAWAY, MAX_PUSH_ID) are H3_FRAME_UNEXPECTED (261), as is a client's PUSH_PROMISE; a
   ;; server's PUSH_PROMISE is H3_ID_ERROR (264) since push is never enabled, and a frame truncated by the
-  ;; end of the stream is H3_FRAME_ERROR (262). Returns 0 when every frame is permitted.
-  (def- request-frame-code ((s str) (off i64) (from-server bool)) -> i64
-    (if (fx>= off (len s)) 0
+  ;; end of the stream is H3_FRAME_ERROR (262). Budget exhaustion is stream-local, so returns 0.
+  (def- request-frame-code ((s str) (off i64) (from-server bool) (left i64)) -> i64
+    (if (fx= off (len s)) 0
       (with-vlq-pair (t1 l1) s off
-        (let ((ft (if (null t1) -1 (car t1))))
+        (let* ((ft (if (null t1) -1 (car t1)))
+               (err (message-frame-error ft (and (not (null l1)) (fx<= (car l1) (fx- (len s) (cdr l1)))) from-server)))
           (cond
-            ((fx= ft 5) (if from-server 264 261))
-            ((req-forbidden ft) 261)
-            ((or (null l1) (fx> (car l1) (fx- (len s) (cdr l1)))) 262)
-            (t (request-frame-code s (fx+ (cdr l1) (car l1)) from-server)))))))
+            ((or (fx> err 0) (null l1)) err)
+            ((not (ignorable-frame ft (car l1))) (request-frame-code s (fx+ (cdr l1) (car l1)) from-server left))
+            ((fx= left 0) 0)
+            (t (request-frame-code s (fx+ (cdr l1) (car l1)) from-server (fx- left 1))))))))
 
   ;; Frame types never allowed on a request stream (RFC 9114 Section 7.2): reserved HTTP/2 types, SETTINGS,
   ;; PUSH_PROMISE, GOAWAY and MAX_PUSH_ID.
   (def- req-forbidden ((ft i64)) -> bool (or (and (fx>= ft 2) (fx<= ft 9)) (fx= ft 13)))
 
   ;; Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
-  (def h3-request-frame-check ((wire str) (from-server bool)) -> i64 (request-frame-code wire 0 from-server))
+  (def h3-request-frame-check ((wire str) (from-server bool)) -> i64
+    (request-frame-code wire 0 from-server (ignorable-frame-limit)))
 
   ;; ==========================================================================
   ;; 6. Stream helpers
   ;; ==========================================================================
 
-  ;; Incremental frame scan of a response stream: ft is the frame being consumed with rem payload bytes left
-  ;; (-1 before the first frame, -2 once a frame header is malformed), data counts DATA payload bytes seen so
-  ;; far and hb holds a frame header split across chunks.
-  (struct H3Scan (ft i64) (rem i64) (data i64) (hb str))
+  ;; Incremental response scan for the wire/body caps. Negative ft marks start (-1), a framing error (-2),
+  ;; or an exhausted frame budget (-3). hb holds a split header; left counts ignorable frame slots; hdrs
+  ;; counts HEADERS frames and phase tracks DATA/trailers (0 before DATA, 1 after DATA, 2 after trailers).
+  (struct H3Scan (ft i64) (rem i64) (data i64) (hb str) (left i64) (hdrs i64) (phase i64))
 
-  ;; Advance sc over chunk s from offset i, so a response's DATA bytes are counted while it streams in.
+  ;; Advance the response byte counter without per-frame allocations. Only a split header needs copying.
+  (def- scan-chunk-loop ((s str) (i i64) (ft i64) (rem i64) (n i64) (hb str) (left i64) (hdrs i64) (phase i64)) -> H3Scan
+    (cond
+      ((or (fx>= i (len s)) (fx<= ft -2)) (make-h3scan ft rem n hb left hdrs phase))
+      ((fx> rem 0)
+       (let ((k (if (fx< rem (fx- (len s) i)) rem (fx- (len s) i))))
+         (scan-chunk-loop s (fx+ i k) ft (fx- rem k) (if (fx= ft 0) (fx+ n k) n) "" left hdrs phase)))
+      (t
+       (let* ((carry (len hb)) (start (if (fx= carry 0) i 0))
+              (end (if (fx< (fx+ i 16) (len s)) (fx+ i 16) (len s)))
+              (b (if (fx= carry 0) s (cat hb (sub s i end))))
+              (type-ok (qw/vlq-ok b start (len b)))
+              (ty (if type-ok (qw/vlq-at b start) -1))
+              (lo (if type-ok (fx+ start (qw/vlq-size-at b start)) start))
+              (len-ok (and type-ok (qw/vlq-ok b lo (len b)))))
+         (cond
+           ((or (req-forbidden ty) (and (not len-ok) (fx>= (fx- (len b) lo) 8)))
+            (make-h3scan -2 0 n "" left hdrs phase))
+           (len-ok
+            (let* ((next (fx+ lo (qw/vlq-size-at b lo)))
+                   (size (qw/vlq-at b lo))
+                   (slots (if (ignorable-frame ty size) (fx- left 1) left))
+                   (hdr-over (cond
+                               ((fx= ty 1)
+                                (cond ((fx= phase 0) (fx>= hdrs (fx+ (interim-limit) 2)))
+                                      ((fx= phase 1) nil)
+                                      (t t)))
+                               ((and (fx= ty 0) (fx= phase 0)) (fx> hdrs (fx+ (interim-limit) 1)))
+                               (t nil)))
+                   (nhdrs (if (fx= ty 1) (fx+ hdrs 1) hdrs))
+                   (nphase (cond
+                             ((and (fx= ty 1) (fx= phase 1)) 2)
+                             ((and (fx= ty 0) (fx= phase 0) (fx> hdrs 0)) 1)
+                             (t phase))))
+              (if (or (fx< slots 0) hdr-over) (make-h3scan -3 0 n "" 0 nhdrs nphase)
+                (scan-chunk-loop s (if (fx= carry 0) next (fx+ i (fx- next carry))) ty size n "" slots nhdrs nphase))))
+           (t (make-h3scan ft 0 n (cat hb (sub s i (len s))) left hdrs phase)))))))
+
+  ;; Count DATA while receiving, so over-cap responses can be refused before FIN.
   (def- scan-chunk ((sc H3Scan) (s str) (i i64)) -> H3Scan
-    (let ((ft (h3scan-ft sc)) (rem (h3scan-rem sc)) (n (h3scan-data sc)))
-      (cond
-        ((or (fx>= i (len s)) (fx= ft -2)) sc)
-        ((fx> rem 0)
-         (let ((k (if (fx< rem (fx- (len s) i)) rem (fx- (len s) i))))
-           (scan-chunk (make-h3scan ft (fx- rem k) (if (fx= ft 0) (fx+ n k) n) "") s (fx+ i k))))
-        (t
-         (let* ((hb (h3scan-hb sc)) (b (cat hb (sub s i (if (fx< (fx+ i 16) (len s)) (fx+ i 16) (len s))))))
-           (with-vlq-pair (t1 l1) b 0
-             (let ((ty (if (null t1) -1 (car t1))) (tl (if (null t1) 0 (cdr t1))))
-               (cond
-                 ((or (req-forbidden ty) (and (null l1) (fx>= (fx- (len b) tl) 8)))
-                  (make-h3scan -2 0 n ""))
-                 ((not (null l1)) (scan-chunk (make-h3scan ty (car l1) n "") s (fx+ i (fx- (cdr l1) (len hb)))))
-                 (t (make-h3scan ft 0 n (cat hb (sub s i (len s)))))))))))))
+    (scan-chunk-loop s i (h3scan-ft sc) (h3scan-rem sc) (h3scan-data sc) (h3scan-hb sc) (h3scan-left sc)
+      (h3scan-hdrs sc) (h3scan-phase sc)))
 
-  ;; Test hook: DATA payload bytes the incremental scanner counts over chunks, or -1 for a malformed frame header.
+  ;; Test hook: DATA bytes counted across chunks, -1 for a bad header, or -2 for frame-budget exhaustion.
   (def h3-scan-data-bytes ((chunks (list str))) -> i64
-    (let ((sc (scan-all (make-h3scan -1 0 0 "") chunks))) (if (fx= (h3scan-ft sc) -2) -1 (h3scan-data sc))))
+    (let* ((sc (scan-all (make-h3scan -1 0 0 "" (ignorable-frame-limit) 0 0) chunks)) (ft (h3scan-ft sc)))
+      (cond ((fx= ft -3) -2) ((fx= ft -2) -1) (t (h3scan-data sc)))))
 
   ;; Scan every chunk in order.
   (def- scan-all ((sc H3Scan) (cs (list str))) -> H3Scan
     (if (null cs) sc (scan-all (scan-chunk sc (car cs) 0) (cdr cs))))
 
-  ;; Read a response stream to FIN within deadline-ns, scanning chunks as they arrive. Returns (0 . frames) once
-  ;; complete or at a malformed or forbidden frame header (the caller's frame check then closes the connection),
-  ;; (1 . "") on timeout, DATA payload above cap or raw stream bytes above 64 MiB (cap + 128 KiB of header and
-  ;; framing room when cap >= 0), and (2 . "") once the stream was reset or the connection failed.
+  ;; Scan a response stream as chunks arrive. Pass FIN or bad framing to the final parser but report the
+  ;; ignorable-frame budget, byte caps (64 MiB raw or cap + 128 KiB) and deadline separately.
   (def- read-response ((c q/QuicConn) (sid i64) (acc (list str)) (total i64) (sc H3Scan) (fin bool) (cap i64)
-                       (deadline i64)) -> (pair i64 str) (!io !actors)
+                       (deadline i64)) -> (pair sym str) (!io !actors)
     (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000))
           (raw (if (and (fx>= cap 0) (fx< cap (fx- 67108864 131072))) (fx+ cap 131072) 67108864)))
       (cond
-        ((and (not (fx= (h3scan-ft sc) -2)) (or (fx> total raw) (and (fx>= cap 0) (fx> (h3scan-data sc) cap)))) (cons 1 ""))
-        ((or fin (fx= (h3scan-ft sc) -2)) (cons 0 (if (null (cdr acc)) (car acc) (bytes-concat (reverse acc)))))
-        ((fx<= left 0) (cons 1 ""))
+        ((fx= (h3scan-ft sc) -3) (cons 'frame-budget ""))
+        ((and (not (fx= (h3scan-ft sc) -2)) (or (fx> total raw) (and (fx>= cap 0) (fx> (h3scan-data sc) cap))))
+         (cons 'too-large ""))
+        ((or fin (fx= (h3scan-ft sc) -2)) (cons 'ok (if (null (cdr acc)) (car acc) (bytes-concat (reverse acc)))))
+        ((fx<= left 0) (cons 'timeout ""))
         (t
          (let ((r (q/quic-stream-recv c sid (if (fx< left 5000) left 5000))))
-           (if (null r) (cons 2 "")
+           (if (null r) (cons 'transport "")
              (read-response c sid (cons (car r) acc) (fx+ total (len (car r))) (scan-chunk sc (car r) 0) (cdr r) cap
                deadline)))))))
 
-  ;; Give up on response stream sid without touching the shared connection: STOP_SENDING (plus RESET_STREAM while the
-  ;; request is unsent) with H3_REQUEST_CANCELLED (RFC 9114 Section 4.1.1), then a helper drains for up to 10 s,
-  ;; returning connection credit only, so the stream's state is collected.
-  (def- cancel-stream ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  ;; Abort only this stream, then drain for up to 10 s to return connection credit and collect the stream state.
+  (def- cancel-stream ((c q/QuicConn) (sid i64) (code i64)) -> bool (!io !actors)
     (progn
-      (q/quic-stream-abort c sid 268)
+      (q/quic-stream-abort c sid code)
       (spawn (lambda () (drain-until c sid (fx+ (sys-time-ns) 10000000000))) nil)
       t))
 
@@ -628,7 +691,7 @@
   (def- setting-val ((ps (list (pair i64 i64))) (k i64) (defval i64)) -> i64
     (cond ((null ps) defval) ((fx= (car (car ps)) k) (cdr (car ps))) (t (setting-val (cdr ps) k defval))))
 
-  ;; Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
+  ;; Outcome of examining a frame at off in a control stream buffer: code 0 means more data is needed, 1
   ;; means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
   ;; and any code >= 256 is the H3 error to close the connection with.
   (struct H3CtlStep (code i64) (next i64) (goaway i64) (settings bool) (qcap i64) (qblk i64))
@@ -636,11 +699,11 @@
   ;; Largest control stream buffer kept while waiting for a frame to complete (64 KiB).
   (def- ctl-buf-max () -> i64 65536)
 
-  ;; H3 error for a complete control frame that failed to decode: malformed SETTINGS is
+  ;; H3 error for a complete control frame at off that failed to decode: malformed SETTINGS is
   ;; H3_SETTINGS_ERROR, other malformed known frames H3_FRAME_ERROR and reserved HTTP/2 or
   ;; PUSH_PROMISE types H3_FRAME_UNEXPECTED, all preceded by the SETTINGS-first rule.
-  (def- bad-ctl-code ((buf str) (got bool)) -> i64
-    (let* ((t1 (q/quic-vlq-decode buf 0))
+  (def- bad-ctl-code ((buf str) (off i64) (got bool)) -> i64
+    (let* ((t1 (q/quic-vlq-decode buf off))
            (ft (if (null t1) -1 (car t1))))
       (cond
         ((fx= ft 4) (if got 261 265))
@@ -648,22 +711,24 @@
         ((or (fx= ft 3) (fx= ft 7) (fx= ft 13)) 262)
         (t 261))))
 
-  ;; Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
-  (def- declared-len ((buf str)) -> i64
-    (with-vlq-pair (t1 l1) buf 0
+  ;; Declared payload length of the frame at off in buf, or -1 while its header is incomplete.
+  (def- declared-len ((buf str) (off i64)) -> i64
+    (with-vlq-pair (t1 l1) buf off
       (if (null l1) -1 (car l1))))
 
-  ;; Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf.
-  (def- control-next ((buf str) (got bool) (client bool) (last i64)) -> H3CtlStep
-    (let ((st (frame-status buf 0)))
+  ;; Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2, 9) to the frame at off in buf.
+  (def- control-next ((buf str) (off i64) (got bool) (client bool) (last i64)) -> H3CtlStep
+    (let ((st (frame-status buf off)))
       (cond
         ((fx< st 0) (make-h3ctlstep 262 0 -1 nil 0 0))
-        ((fx> (declared-len buf) (ctl-buf-max)) (make-h3ctlstep 263 0 -1 nil 0 0))
+        ((fx> (declared-len buf off) (ctl-buf-max)) (make-h3ctlstep 263 0 -1 nil 0 0))
         ((fx= st 0)
-         (if (fx> (len buf) (fx+ (ctl-buf-max) 16)) (make-h3ctlstep 263 0 -1 nil 0 0) (make-h3ctlstep 0 0 -1 nil 0 0)))
+         (if (fx> (fx- (len buf) off) (fx+ (ctl-buf-max) 16))
+           (make-h3ctlstep 263 0 -1 nil 0 0)
+           (make-h3ctlstep 0 0 -1 nil 0 0)))
         (t
-         (let ((r (frame-at buf 0)))
-           (if (null r) (make-h3ctlstep (bad-ctl-code buf got) 0 -1 nil 0 0)
+         (let ((r (frame-at buf off)))
+           (if (null r) (make-h3ctlstep (bad-ctl-code buf off got) 0 -1 nil 0 0)
              (let ((nx (cdr r)))
                (match (car r)
                  ((H3Settings ps)
@@ -672,28 +737,31 @@
                  ((H3Goaway id)
                   (cond
                     ((not got) (make-h3ctlstep 266 0 -1 nil 0 0))
-                    ((or (and client (not (fx= (fxand id 3) 0))) (and (fx>= last 0) (fx> id last))) (make-h3ctlstep 264 0 -1 nil 0 0))
+                    ((or (and client (not (fx= (fxand id 3) 0))) (and (fx>= last 0) (fx> id last)))
+                     (make-h3ctlstep 264 0 -1 nil 0 0))
                     (t (make-h3ctlstep 1 nx id nil 0 0))))
                  ((H3Unknown _ _) (if got (make-h3ctlstep 1 nx -1 nil 0 0) (make-h3ctlstep 266 0 -1 nil 0 0)))
                  ((H3MaxPushId _)
-                  (cond ((not got) (make-h3ctlstep 266 0 -1 nil 0 0)) (client (make-h3ctlstep 261 0 -1 nil 0 0)) (t (make-h3ctlstep 1 nx -1 nil 0 0))))
+                  (cond ((not got) (make-h3ctlstep 266 0 -1 nil 0 0))
+                        (client (make-h3ctlstep 261 0 -1 nil 0 0))
+                        (t (make-h3ctlstep 1 nx -1 nil 0 0))))
                  ((H3CancelPush _) (if got (make-h3ctlstep 1 nx -1 nil 0 0) (make-h3ctlstep 266 0 -1 nil 0 0)))
                  (_ (make-h3ctlstep (if got 261 266) 0 -1 nil 0 0))))))))))
 
-  ;; Fold control-next over a whole buffer, returning the first H3 error code or 0.
-  (def- ctl-check ((buf str) (got bool) (client bool) (last i64)) -> i64
-    (let ((s (control-next buf got client last)))
+  ;; Fold control-next over buf by offset (zero per-frame copies), returning the first H3 error code or 0.
+  (def- ctl-check ((buf str) (off i64) (got bool) (client bool) (last i64)) -> i64
+    (let ((s (control-next buf off got client last)))
       (if (fx= (h3ctlstep-code s) 1)
-        (ctl-check (sub buf (h3ctlstep-next s) (len buf)) (or got (h3ctlstep-settings s)) client
+        (ctl-check buf (h3ctlstep-next s) (or got (h3ctlstep-settings s)) client
           (if (fx>= (h3ctlstep-goaway s) 0) (h3ctlstep-goaway s) last))
         (h3ctlstep-code s))))
 
   ;; Test hook: run the control stream rules a server applies to a client's control stream bytes
   ;; (after the stream type); returns the H3 error code the connection would close with, or 0.
-  (def h3-control-check ((buf str)) -> i64 (ctl-check buf nil nil -1))
+  (def h3-control-check ((buf str)) -> i64 (ctl-check buf 0 nil nil -1))
 
   ;; Test hook: the control stream rules a client applies to a server's control stream bytes.
-  (def h3-control-check-client ((buf str)) -> i64 (ctl-check buf nil t -1))
+  (def h3-control-check-client ((buf str)) -> i64 (ctl-check buf 0 nil t -1))
 
   ;; H3 error for a new peer unidirectional stream of type ty given the critical types already seen:
   ;; push streams and duplicate control/QPACK streams are H3_STREAM_CREATION_ERROR (259), else 0.
@@ -712,11 +780,11 @@
   (def- critical-closed ((c q/QuicConn)) -> sym (!io !actors)
     (if (conn-open c) (progn (q/quic-close c 260 "critical stream closed") 'error) 'closed))
 
-  ;; Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; violations close
-  ;; the connection with the H3 error from control-next, and the stream ending closes it with 260.
-  (def- control-loop ((c q/QuicConn) (sid i64) (buf str) (got-settings bool) (owner (pid H3Ctl)) (client bool) (last i64))
-    -> sym (!io !actors)
-    (let* ((s (control-next buf got-settings client last))
+  ;; Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; walks buf by offset
+  ;; and slices at most once per receive. Violations close with the H3 error; stream EOF closes with 260.
+  (def- control-loop ((c q/QuicConn) (sid i64) (buf str) (off i64) (got-settings bool) (owner (pid H3Ctl))
+                      (client bool) (last i64)) -> sym (!io !actors)
+    (let* ((s (control-next buf off got-settings client last))
            (code (h3ctlstep-code s)))
       (cond
         ((fx>= code 256) (progn (q/quic-close c code "control stream error") 'error))
@@ -724,14 +792,16 @@
          (progn
            (if (h3ctlstep-settings s) (send owner (H3PeerSettings (h3ctlstep-qcap s) (h3ctlstep-qblk s))) nil)
            (if (fx>= (h3ctlstep-goaway s) 0) (send owner (H3GoawaySeen (h3ctlstep-goaway s))) nil)
-           (control-loop c sid (sub buf (h3ctlstep-next s) (len buf)) (or got-settings (h3ctlstep-settings s)) owner client
+           (control-loop c sid buf (h3ctlstep-next s) (or got-settings (h3ctlstep-settings s)) owner client
              (if (fx>= (h3ctlstep-goaway s) 0) (h3ctlstep-goaway s) last))))
         (t
-         (let ((r (q/quic-stream-recv c sid 30000)))
+         (let ((rem (cond ((fx= off 0) buf) ((fx>= off (len buf)) "") (t (sub buf off (len buf)))))
+               (r (q/quic-stream-recv c sid 30000)))
            (cond
              ((null r) (critical-closed c))
              ((cdr r) (critical-closed c))
-             (t (control-loop c sid (cat buf (car r)) got-settings owner client last))))))))
+             (t (control-loop c sid (if (fx= (len rem) 0) (car r) (cat rem (car r))) 0 got-settings owner client
+                  last))))))))
 
   ;; Discard the rest of an unknown unidirectional stream.
   (def- drain-loop ((c q/QuicConn) (sid i64)) -> sym (!io !actors)
@@ -771,7 +841,7 @@
            (cond
              ((fx< code 0) 'closed)
              ((fx> code 0) (progn (q/quic-close c code "unidirectional stream not allowed") 'error))
-             ((fx= (car ty) 0) (control-loop c sid rest nil owner client -1))
+             ((fx= (car ty) 0) (control-loop c sid rest 0 nil owner client -1))
              ((fx= (car ty) 2) (qpack-uni-loop c sid owner t rest))
              (t (qpack-uni-loop c sid owner nil rest))))))))
 
@@ -782,16 +852,21 @@
   ;; One stream blocked awaiting Required Insert Count <= decoder insert-count.
   (struct H3QpackBlk (reply (pid H3Ack)) (tag i64) (sid i64) (blk str) (ric i64))
 
+  ;; Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+  ;; per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+  (struct H3QpackEncState (tbl qp/QpackTable) (chunks (list str)) (bytes i64) (need i64) (err i64))
+
   ;; Per-connection QPACK state owned by server-conn or client-ctl.
   (struct H3QpackCtx
     (local-cap i64) (local-blk i64) (enc-sid i64) (dec-sid i64) (dec-acked i64)
-    (enc-tbl qp/QpackTable) (dec-tbl qp/QpackTable) (enc-buf str) (dec-buf str)
+    (enc-tbl qp/QpackTable) (dec-tbl qp/QpackTable)
+    (enc-chunks (list str)) (enc-bytes i64) (enc-need i64) (dec-buf str)
     (blocked (list H3QpackBlk)))
 
   ;; Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
   (def- h3-qpack-new ((local-cap i64) (local-blk i64) (enc-sid i64) (dec-sid i64)) -> H3QpackCtx
     (make-h3qpackctx local-cap local-blk enc-sid dec-sid 0
-      (qp/qpack-table-new 0 0) (qp/qpack-table-new local-cap local-blk) "" "" nil))
+      (qp/qpack-table-new 0 0) (qp/qpack-table-new local-cap local-blk) nil 0 0 "" nil))
 
   ;; Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec).
   (def- open-qpack-streams ((c q/QuicConn) (local-cap i64)) -> (pair i64 i64) (!io !actors)
@@ -842,27 +917,88 @@
                (send (h3qpackblk-reply w) (H3DecReply (h3qpackblk-tag w) nil 512))
                (h3-qpack-unblock c dec-sid dt (cdr ws) keep dack))))))))
 
-  ;; Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-  ;; Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+  ;; Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+  (def- h3-qpack-enc-cap ((dt qp/QpackTable)) -> i64
+    (fx+ (qp/qpacktable-cap dt) 32))
+
+  ;; Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+  (def- h3-qpack-enc-store ((dt qp/QpackTable) (rest str)) -> H3QpackEncState
+    (let ((rlen (len rest)))
+      (if (fx= rlen 0)
+        (make-h3qpackencstate dt nil 0 0 0)
+        (let ((need (qp/qpack-enc-stream-need dt rest)))
+          (if (or (fx< need 0) (fx> rlen (h3-qpack-enc-cap dt)))
+            (make-h3qpackencstate dt nil 0 0 513)
+            (make-h3qpackencstate dt (list rest) rlen need 0))))))
+
+  ;; Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+  (def- h3-qpack-enc-step ((st H3QpackEncState) (chunk str)) -> H3QpackEncState
+    (let ((clen (len chunk)))
+      (cond
+        ((fx> (h3qpackencstate-err st) 0) st)
+        ((fx= clen 0) st)
+        (t
+         (let* ((dt0 (h3qpackencstate-tbl st))
+                (prev (h3qpackencstate-chunks st))
+                (chunks1 (cons chunk prev))
+                (nbytes (fx+ (h3qpackencstate-bytes st) clen))
+                (need (h3qpackencstate-need st)))
+           (if (and (fx> need 0) (fx< nbytes need))
+             (if (fx> nbytes (h3-qpack-enc-cap dt0))
+               (make-h3qpackencstate dt0 nil 0 0 513)
+               (make-h3qpackencstate dt0 chunks1 nbytes need 0))
+             (let* ((buf (if (null prev) chunk (bytes-concat (reverse chunks1))))
+                    (r (qp/qpack-apply-encoder-stream dt0 buf)))
+               (if (fx> (qp/qpackstreamres-err r) 0)
+                 (make-h3qpackencstate dt0 nil 0 0 (qp/qpackstreamres-err r))
+                 (h3-qpack-enc-store (qp/qpackstreamres-tbl r) (qp/qpackstreamres-rest r))))))))))
+
+  ;; Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+  (def- h3-qpack-enc-check-loop ((st H3QpackEncState) (chunks (list str)) (n i64)) -> (pair i64 (pair i64 i64))
+    (cond
+      ((fx> (h3qpackencstate-err st) 0)
+       (cons (h3qpackencstate-err st) (cons (qp/qpacktable-insert-count (h3qpackencstate-tbl st)) n)))
+      ((null chunks)
+       (cons 0 (cons (qp/qpacktable-insert-count (h3qpackencstate-tbl st)) n)))
+      (t (h3-qpack-enc-check-loop (h3-qpack-enc-step st (car chunks)) (cdr chunks) (fx+ n 1)))))
+
+  ;; Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+  ;; returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+  (def h3-qpack-enc-check ((max-cap i64) (chunks (list str))) -> (pair i64 (pair i64 i64))
+    (h3-qpack-enc-check-loop (make-h3qpackencstate (qp/qpack-table-new max-cap 16) nil 0 0 0) chunks 0))
+
+  ;; Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+  ;; waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
   (def- h3-qpack-on-enc ((c q/QuicConn) (qctx H3QpackCtx) (chunk str)) -> H3QpackCtx (!io !actors)
-    (let* ((buf (if (fx= (len (h3qpackctx-enc-buf qctx)) 0) chunk (cat (h3qpackctx-enc-buf qctx) chunk)))
-           (r (qp/qpack-apply-encoder-stream (h3qpackctx-dec-tbl qctx) buf)))
-      (if (fx> (qp/qpackstreamres-err r) 0)
-        (progn (q/quic-close c (qp/qpackstreamres-err r) "QPACK encoder stream error") qctx)
-        (let* ((dt2 (qp/qpackstreamres-tbl r))
+    (let* ((dt0 (h3qpackctx-dec-tbl qctx))
+           (st0 (make-h3qpackencstate dt0 (h3qpackctx-enc-chunks qctx)
+                  (h3qpackctx-enc-bytes qctx) (h3qpackctx-enc-need qctx) 0))
+           (st1 (h3-qpack-enc-step st0 chunk)))
+      (if (fx> (h3qpackencstate-err st1) 0)
+        (progn
+          (q/quic-close c (h3qpackencstate-err st1) "QPACK encoder stream error")
+          (h3qpackctx-with-enc-need (h3qpackctx-with-enc-bytes (h3qpackctx-with-enc-chunks qctx nil) 0) 0))
+        (let* ((dt2 (h3qpackencstate-tbl st1))
                (ds (h3qpackctx-dec-sid qctx))
                (dack0 (h3qpackctx-dec-acked qctx))
-               (ub (if (null (h3qpackctx-blocked qctx)) (cons nil dack0)
+               (nic (qp/qpacktable-insert-count dt2))
+               (ub (if (or (null (h3qpackctx-blocked qctx)) (fx= nic (qp/qpacktable-insert-count dt0)))
+                     (cons (h3qpackctx-blocked qctx) dack0)
                      (h3-qpack-unblock c ds dt2 (h3qpackctx-blocked qctx) nil dack0)))
                (rem (car ub))
                (dack1 (cdr ub))
-               (nic (qp/qpacktable-insert-count dt2))
                (dack2 (if (and (fx> nic dack1) (fx>= ds 0))
                         (progn (q/quic-stream-send c ds (qp/qpack-enc-ic-inc (fx- nic dack1)) nil) nic)
                         dack1)))
           (h3qpackctx-with-dec-acked
-            (h3qpackctx-with-blocked (h3qpackctx-with-enc-buf (h3qpackctx-with-dec-tbl qctx dt2)
-                                       (qp/qpackstreamres-rest r)) rem)
+            (h3qpackctx-with-blocked
+              (h3qpackctx-with-enc-need
+                (h3qpackctx-with-enc-bytes
+                  (h3qpackctx-with-enc-chunks (h3qpackctx-with-dec-tbl qctx dt2)
+                    (h3qpackencstate-chunks st1))
+                  (h3qpackencstate-bytes st1))
+                (h3qpackencstate-need st1))
+              rem)
             dack2)))))
 
   ;; Apply incoming peer QPACK decoder stream bytes (0x03).
@@ -949,13 +1085,21 @@
     (let ((blk (qpack-rpc-enc-opt owner sid fields)))
       (if (null blk) (qpack-encode-field-section fields) blk)))
 
-  ;; RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
-  (def- qpack-rpc-dec ((owner (pid H3Ctl)) (sid i64) (blk str)) -> (? (list (pair str str))) (!io !actors)
-    (let ((tag (sys-time-ns)))
-      (send owner (H3QpackDecReq (self) tag sid blk))
-      (recv-match
-        ((H3DecReply tg fs _) :when (fx= tg tag) fs)
-        ((:after 5000) (progn (send owner (H3QpackCancel sid)) nil)))))
+  ;; RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. Returns
+  ;; (fields . timed-out); waits at most 5 s and uses ceiling ms up to dl (absolute sys-time-ns, 0 for none) so a
+  ;; sub-millisecond remaining window never truncates to 0 and deadline aborts are always classified as 'timeout.
+  (def- qpack-rpc-dec ((owner (pid H3Ctl)) (sid i64) (blk str) (dl i64)) -> (pair (? (list (pair str str))) bool) (!io !actors)
+    (let* ((tag (sys-time-ns))
+           (rem-ns (if (fx<= dl 0) 5000000000 (fx- dl tag)))
+           (wait (cond ((fx<= rem-ns 0) 0)
+                       ((fx>= rem-ns 5000000000) 5000)
+                       (t (fx/ (fx+ rem-ns 999999) 1000000)))))
+      (if (fx<= wait 0) (cons nil t)
+        (progn
+          (send owner (H3QpackDecReq (self) tag sid blk))
+          (recv-match
+            ((H3DecReply tg fs _) :when (fx= tg tag) (cons fs nil))
+            ((:after wait) (progn (send owner (H3QpackCancel sid)) (cons nil t))))))))
 
   ;; ==========================================================================
   ;; 7. Server
@@ -1014,36 +1158,43 @@
         (let ((r (q/quic-stream-recv c sid (if (fx< left 5000) left 5000))))
           (if (or (null r) (cdr r)) 'drained (drain-until c sid deadline))))))
 
-  ;; Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only.
-  (def- parse-request-opt ((wire str) (sid i64) (owner (pid H3Ctl)) (qpack-on bool)) -> (? H3Request) (!io !actors)
-    (if (not qpack-on) (h3-parse-request wire)
-      (let ((fs0 (h3-decode-frames wire)))
-        (if (null fs0) nil
-          (let ((fs (skip-unknown fs0)))
-            (if (null fs) nil
-              (match (car fs)
-                ((H3Headers blk) (build-request (qpack-rpc-dec owner sid blk) (cdr fs)))
-                (_ nil))))))))
+  ;; Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes. Dynamic decodes
+  ;; (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
+  (def- parse-message-opt ((wire str) (sid i64) (owner (pid H3Ctl)) (response bool) (qpack-on bool) (dl i64))
+      -> H3Parsed (!io !actors)
+    (if qpack-on
+      (message-loop wire 0 (ignorable-frame-limit) 0 response
+        (lambda ((blk str)) (qpack-rpc-dec owner sid blk dl)) nil 0 (strbuf-new 0) nil)
+      (message-loop wire 0 (ignorable-frame-limit) 0 response decode-static nil 0 (strbuf-new 0) nil)))
 
-  ;; Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only.
-  (def- parse-response-opt ((wire str) (sid i64) (owner (pid H3Ctl)) (head bool) (qpack-on bool)) -> (? H3Response) (!io !actors)
-    (if (not qpack-on) (h3-parse-response wire head)
-      (let ((fs0 (h3-decode-frames wire)))
-        (if (null fs0) nil
-          (let ((fs (skip-unknown fs0)))
-            (if (null fs) nil
-              (match (car fs)
-                ((H3Headers blk)
-                 (let ((fields (qpack-rpc-dec owner sid blk)))
-                   (if (or (null fields) (not (response-fields-ok fields))) nil
-                     (let* ((status (parse-status (h3-header-get fields ":status")))
-                            (body (data-body (cdr fs) nil nil)))
-                       (if (or (null body) (fx< status 0) (fx= status 101)
-                               (and (no-content status head) (fx> (len body) 0))
-                               (not (length-ok fields (len body) (not (no-content status head)))))
-                         nil
-                         (make-h3response status (regular-fields fields nil) body))))))
-                (_ nil))))))))
+  ;; Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
+  ;; delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
+  (def- probe-owner-loop ((delay-ms i64) (n i64)) -> bool (!actors)
+    (recv-match
+      ((H3QpackDecReq r tag _ blk)
+       (recv-match ((:after delay-ms) nil))
+       (send r (H3DecReply tag (qpack-decode-field-section blk) 0))
+       (probe-owner-loop delay-ms (fx+ n 1)))
+      ((H3QpackStats r tag) (send r (H3Pair tag n 0)) t)
+      ((H3QpackCancel _) (probe-owner-loop delay-ms n))
+      ((:after 30000) t)))
+
+  ;; Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
+  ;; every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
+  ;; (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
+  (def h3-qpack-parse-probe ((wire str) (delay-ms i64) (dl-us i64)) -> (pair (res/Result H3Response sym) i64) (!io !actors)
+    (let* (((owner (pid H3Ctl)) (spawn (lambda () (probe-owner-loop delay-ms 0)) nil))
+           (dl (if (fx<= dl-us 0) 0 (fx+ (sys-time-ns) (fx* dl-us 1000))))
+           (parsed (parse-message-opt wire 0 owner t t dl))
+           (code (h3parsed-code parsed))
+           (pr (parsed-response parsed nil))
+           (res (cond ((fx> code 0) (res/Err 'invalid-response))
+                      ((not (null pr)) (res/Ok pr))
+                      ((fx< code 0) (res/Err 'timeout))
+                      (t (res/Err 'invalid-response))))
+           (tag (sys-time-ns)))
+      (send owner (H3QpackStats (self) tag))
+      (cons res (recv-match ((H3Pair tg n _) :when (fx= tg tag) n) ((:after 30000) -1)))))
 
   ;; Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
   ;; release any reservation, run the handler and write the response with FIN asynchronously.
@@ -1065,10 +1216,11 @@
                       (init-fin (make-h3body init grant nil))
                       (t (read-request c sid owner (list init) ilen grant deadline)))))
                  (t (read-request c sid owner nil 0 0 deadline))))
-           (_rel (if (fx> (h3body-held rd) 0) (send owner (H3Charge (self) 0 (fx- 0 (h3body-held rd)))) nil))
            (wire (h3body-wire rd))
-           (code (if (null wire) 0 (request-frame-code wire 0 nil)))
-           (req (if (or (null wire) (fx> code 0)) nil (parse-request-opt wire sid owner qpack-on))))
+           (parsed (if (null wire) (make-h3parsed 0 nil -1 "") (parse-message-opt wire sid owner nil qpack-on deadline)))
+           (code (h3parsed-code parsed))
+           (req (parsed-request parsed))
+           (_rel (if (fx> (h3body-held rd) 0) (send owner (H3Charge (self) 0 (fx- 0 (h3body-held rd)))) nil)))
       (cond
         ((fx> code 0) (progn (q/quic-close c code "frame not allowed on request stream") nil))
         ((null req)
@@ -1587,6 +1739,14 @@
   ;; connection keeps serving concurrent and later requests. A timed-out request is cancelled the same way.
   (def acr-h3-request-cap ((cl H3Client) (method str) (path str) (headers (list (pair str str))) (body str) (tmo i64)
                            (max-bytes i64)) -> (? H3Response) (!io !actors)
+    (match (acr-h3-request-cap-result cl method path headers body tmo max-bytes)
+      ((res/Ok r) r)
+      ((res/Err _) nil)))
+
+  ;; Capped request with a diagnostic result. 'frame-budget means too many empty DATA or extension frames;
+  ;; 'too-large, 'timeout, 'transport and 'invalid-response distinguish other known failures.
+  (def acr-h3-request-cap-result ((cl H3Client) (method str) (path str) (headers (list (pair str str))) (body str) (tmo i64)
+                                  (max-bytes i64)) -> (res/Result H3Response sym) (!io !actors)
     (let* ((c (h3client-conn cl))
            (qon (h3client-qpack cl))
            (base (list (cons ":method" method) (cons ":scheme" "https")
@@ -1596,40 +1756,43 @@
                      (if (null tail) base (append base tail))
                      (append base (user-headers (lower-headers headers nil) nil) tail)))
            (deadline (fx+ (sys-time-ns) (fx* tmo 1000000)))
-           (sc0 (make-h3scan -1 0 0 "")))
+           (sc0 (make-h3scan -1 0 0 "" (ignorable-frame-limit) 0 0)))
       (cond
         ((not qon)
          (let* ((wire (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (data-frames body 0 nil))))
                 (r0 (q/quic-stream-rpc c wire tmo)))
-           (if (null r0) nil
+           (if (null r0) (res/Err 'transport)
              (let ((sid (car r0)) (first (car (cdr r0))))
                (finish-response cl sid (read-response c sid (list first) (len first) (scan-chunk sc0 first 0) (cdr (cdr r0))
                                          max-bytes deadline)
-                 (equal method "HEAD"))))))
-        ((fx>= (acr-h3-goaway cl) 0) nil)
+                 (equal method "HEAD") deadline)))))
+        ((fx>= (acr-h3-goaway cl) 0) (res/Err 'transport))
         (t
          (let ((sid (q/quic-open-stream c t)))
-           (if (fx< sid 0) nil
+           (if (fx< sid 0) (res/Err 'transport)
              (let* ((hblk (qpack-rpc-enc (h3client-ctl cl) sid fields))
                     (wire (h3-encode-frames (cons (H3Headers hblk) (data-frames body 0 nil))))
                     (_s (q/quic-stream-send-async c sid wire t)))
-               (finish-response cl sid (read-response c sid (list "") 0 sc0 nil max-bytes deadline) (equal method "HEAD")))))))))
+               (finish-response cl sid (read-response c sid (list "") 0 sc0 nil max-bytes deadline) (equal method "HEAD")
+                 deadline))))))))
 
-  ;; Validate and parse a client's response stream from read-response result rr (dynamic QPACK through the helper
-  ;; when enabled). A forbidden or malformed frame closes the connection; any other failure QPACK-cancels the stream
-  ;; and, when the stream was abandoned (status 1, not reset or failed), cancels it on the wire.
-  (def- finish-response ((cl H3Client) (sid i64) (rr (pair i64 str)) (head bool)) -> (? H3Response) (!io !actors)
-    (let* ((c (h3client-conn cl))
-           (qon (h3client-qpack cl))
-           (ok (fx= (car rr) 0))
-           (code (if ok (request-frame-code (cdr rr) 0 t) 0))
-           (pr (if (and ok (fx= code 0)) (parse-response-opt (cdr rr) sid (h3client-ctl cl) head qon) nil)))
+  ;; Parse the response or return a stream-local error. Only framing violations close the connection. Dynamic-QPACK
+  ;; decodes share the request deadline, and a parse cut short by it reports 'timeout.
+  (def- finish-response ((cl H3Client) (sid i64) (rr (pair sym str)) (head bool) (deadline i64))
+      -> (res/Result H3Response sym) (!io !actors)
+    (let* ((c (h3client-conn cl)) (qon (h3client-qpack cl)) (tag (car rr))
+           (parsed (if (eq tag 'ok) (parse-message-opt (cdr rr) sid (h3client-ctl cl) t qon deadline) (make-h3parsed 0 nil -1 "")))
+           (code (h3parsed-code parsed))
+           (pr (parsed-response parsed head)))
       (cond
-        ((fx> code 0) (progn (q/quic-close c code "frame not allowed on request stream") nil))
-        ((not (null pr)) pr)
+        ((fx> code 0) (progn (q/quic-close c code "frame not allowed on request stream") (res/Err 'invalid-response)))
+        ((not (null pr)) (res/Ok pr))
         (t (if qon (send (h3client-ctl cl) (H3QpackCancel sid)) nil)
-           (if (fx= (car rr) 1) (cancel-stream c sid) nil)
-           nil))))
+           (cond
+             ((eq tag 'frame-budget) (cancel-stream c sid 263))
+             ((or (eq tag 'too-large) (eq tag 'timeout)) (cancel-stream c sid 268))
+             (t nil))
+           (res/Err (cond ((not (eq tag 'ok)) tag) ((fx< code 0) 'timeout) (t 'invalid-response)))))))
 
   ;; Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
   (def acr-h3-close ((cl H3Client)) -> bool (!io !actors)

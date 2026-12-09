@@ -1,0 +1,93 @@
+{
+  "schema": "alientouch.in_the_zone_iteration.v1",
+  "tiers": {
+    "alienpic": {
+      "loc": 580,
+      "cold_compile_ms": 5.338,
+      "inc_1fn_compile_ms": 0.029,
+      "noop_compile_ms": 0.002,
+      "speedup_vs_cold": 184.1,
+      "full_ambc_bytes": 22662,
+      "amdp_delta_bytes": 136,
+      "amdp_exact": true,
+      "c11_amdp_apply_us": 330.7,
+      "c11_diff_reload_us": 325.5,
+      "resets": 0
+    },
+    "1k_loc": {
+      "loc": 1023,
+      "functions": 25,
+      "cold_compile_ms": 1.709,
+      "inc_1fn_compile_ms": 0.108,
+      "noop_compile_ms": 0.002,
+      "speedup_vs_cold": 15.8,
+      "full_ambc_bytes": 16623,
+      "amdp_delta_bytes": 820,
+      "amdp_exact": true,
+      "c11_amdp_apply_us": 241.6,
+      "c11_diff_reload_us": 153.9,
+      "c11_auto_migrate_us": 138.4,
+      "fields_preserved": 3,
+      "fields_defaulted": 1,
+      "resets": 0
+    },
+    "5k_loc": {
+      "loc": 4979,
+      "functions": 111,
+      "cold_compile_ms": 14.236,
+      "inc_1fn_compile_ms": 0.143,
+      "noop_compile_ms": 0.007,
+      "speedup_vs_cold": 99.6,
+      "full_ambc_bytes": 79919,
+      "amdp_delta_bytes": 820,
+      "amdp_exact": true,
+      "c11_amdp_apply_us": 1173.8,
+      "c11_diff_reload_us": 703.5,
+      "c11_auto_migrate_us": 668.4,
+      "fields_preserved": 3,
+      "fields_defaulted": 1,
+      "resets": 0
+    },
+    "10k_loc": {
+      "loc": 9947,
+      "functions": 219,
+      "cold_compile_ms": 36.265,
+      "inc_1fn_compile_ms": 0.222,
+      "noop_compile_ms": 0.014,
+      "speedup_vs_cold": 163.2,
+      "full_ambc_bytes": 159407,
+      "amdp_delta_bytes": 820,
+      "amdp_exact": true,
+      "c11_amdp_apply_us": 2331.7,
+      "c11_diff_reload_us": 1317.6,
+      "c11_auto_migrate_us": 1255.5,
+      "fields_preserved": 3,
+      "fields_defaulted": 1,
+      "resets": 0
+    },
+    "25k_loc": {
+      "loc": 24851,
+      "functions": 543,
+      "cold_compile_ms": 86.199,
+      "inc_1fn_compile_ms": 0.462,
+      "noop_compile_ms": 0.037,
+      "speedup_vs_cold": 186.5,
+      "full_ambc_bytes": 397871,
+      "amdp_delta_bytes": 820,
+      "amdp_exact": true,
+      "c11_amdp_apply_us": 5833.8,
+      "c11_diff_reload_us": 3277.4,
+      "c11_auto_migrate_us": 3226.9,
+      "fields_preserved": 3,
+      "fields_defaulted": 1,
+      "resets": 0
+    }
+  },
+  "live_daemon_alienpic_save_to_socket": {
+    "inotify_atomic_rename_wake_us": 80,
+    "inc_1fn_compile_us": 189,
+    "push_hub_broadcast_us": 42,
+    "wire_amdp_bytes": 163,
+    "total_rename_to_client_socket_us": 981.9
+  }
+}

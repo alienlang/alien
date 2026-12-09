@@ -318,7 +318,7 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 					)
 				}
 			case alSym("catch-return"), alSym("return-val"):
-				return xaGtypEvalDiscardArgs(args, env, kstk, state, dyn)
+				return xaGtypEvalEscape(alStr(hd), args, env, kstk, state, dyn)
 			default:
 				return xaGtypEvalElseArm(hd, args, expr, env, kstk, state, dyn)
 			}
@@ -415,7 +415,7 @@ func xaGtypEvalElseArm(hd any, args any, expr any, env any, kstk any, state any,
 		if pairp(lps) {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": xa-try expects a 0-argument thunk, got ", alCat(alStr(xaListLen(lps)), "-arg lambda")))))
 		} else {
-			return xaGtypEval(alHead(args), env, alCons([]any{12, "vec", env}, kstk), state, dyn)
+			return xaGtypEval(alHead(args), env, alCons([]any{12, "vec", env, "xa-try"}, kstk), state, dyn)
 		}
 	} else if (args == nil) {
 		return xaGtypApplyCall(hn, nil, nil, env, kstk, state, dyn)
@@ -493,7 +493,9 @@ func xaGtypCont(val any, env any, kstk any, state any, dyn any) any {
 	)
 }
 
-// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+// kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+// `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 	if (kstk == nil) {
 		return alCons(val, dyn)
@@ -633,7 +635,13 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 		case 11:
 			return xaGtypContAt11(val, fr, rem, state, dyn)
 		case 12:
-			return xaGtypCont(alVecRef(fr, 1), alVecRef(fr, 2), rem, state, dyn)
+			return xaGtypCont(
+				alVecRef(fr, 1),
+				alVecRef(fr, 2),
+				rem,
+				state,
+				xaGtypChkAnyArgs(alVecRef(fr, 3), []any{val}, state, dyn),
+			)
 		case 13:
 			ndone := alCons(xaGtypPrimaryType(val, alHead(dyn)), alVecRef(fr, 1))
 			todo := alVecRef(fr, 2)
@@ -864,6 +872,7 @@ func xaGtypContAt11(val any, fr any, rem any, state any, dyn any) any {
 		return xaGtypCont(declt, oenv, rem, state, dyn)
 	} else {
 		_bc := xaGtrecChkBinderCast(cval, declt, alHead(dyn), "let binder")
+		_nt := xaNtGchkRefined(cval, declt, state, dyn)
 		ur0 := xaGtypCompatOne(cval, declt, dyn)
 		ur := func() any { if alTruthy(alHead(ur0)) { return ur0 }; return xaGtypLitFit(alVecRef(fr, 3), cval, declt, oenv, state, dyn) }()
 		if alTruthy(alHead(ur)) {
@@ -899,7 +908,7 @@ func xaGtypChkRet(expr any, env any, exp any, state any, dyn any) any {
 	er := xaGtypEval(expr, env, nil, state, dyn)
 	tr := alHead(er)
 	dyn1 := alTail(er)
-	_nt := func() any { if (exp == nil) { return true }; return xaNtGchkRefined(tr, exp, state, dyn1) }()
+	_nt := xaNtGchkRefined(tr, exp, state, dyn1)
 	if ((exp == nil) && (xaGtypEffClaimNegP(tr, alHead(dyn1)) == nil)) {
 		return dyn1
 	} else {
@@ -980,13 +989,15 @@ func xaGtypChkLetBnds(bnds any, isstar any, oenv any, cenv any, state any, dyn a
 }
 
 // Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-// test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+// test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+// returns as a refined newtype); a `nil`-typed test never takes the clause.
 func xaGtypChkTestOnly(tt any, exp any, state any, dyn any) any {
 	dt := xaGtypDeref(xaGtypPrimaryType(tt, alHead(dyn)), alHead(dyn))
 	if ((exp == nil) || alEqual(dt, "nil") || alEqual(dt, "__err__")) {
 		return dyn
 	} else {
 		vt := func() any { if (pairp(dt) && alEqual(alHead(dt), "?") && pairp(alTail(dt))) { return xaGtypDeref(nth(1, dt), alHead(dyn)) }; return dt }()
+		_nt := func() any { if alEqual(vt, "nil") { return true }; return xaNtGchkRefined(vt, exp, state, dyn) }()
 		ur := func() any { if alEqual(vt, "nil") { return alCons(true, dyn) }; return xaGtypCompatOne(vt, exp, dyn) }()
 		if alTruthy(alHead(ur)) {
 			return alTail(ur)
@@ -2194,7 +2205,7 @@ func xaGtypBuildMono(ks any, gidx any, tpidx any, efidx any, alltp any, st0 any,
 				alPut(acc, fn, []any{xaListLen(rawps), rawps, nil, nil, nil, true}),
 			)
 		} else if ((!(alltp == nil)) &&
-			(!(alHead(xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, nil, 0)) == nil))) {
+			(!(alHead(xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, nil, 0, st0)) == nil))) {
 			return xaGtypBuildMono(alTail(ks), gidx, tpidx, efidx, alltp, st0, acc)
 		} else {
 			iptypes := xaGtypRawList(rawps, nil, st0, nil)

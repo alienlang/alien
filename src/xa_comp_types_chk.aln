@@ -91,7 +91,7 @@
               (let ((items (xa-gtyp-short-circuit-items args nil env state dyn nil)))
                 (xa-gtyp-eval (car args) env (cons (vec 1 "__err__" (cdr items) 'or) kstk) state dyn))))
            ((catch-return return-val)
-            (xa-gtyp-eval-discard-args args env kstk state dyn))
+            (xa-gtyp-eval-escape (str hd) args env kstk state dyn))
            (else (xa-gtyp-eval-else-arm hd args expr env kstk state dyn))))))))
 
 ;; `xa-gtyp-eval` symbol case helper: resolves a variable reference against the lexical env (instantiating a bound
@@ -169,7 +169,7 @@
                (cat (vec-ref state 0)
                  (cat ": xa-try expects a 0-argument thunk, got "
                    (cat (str (xa-list-len lps)) "-arg lambda")))))
-           (xa-gtyp-eval (car args) env (cons (vec 12 "vec" env) kstk) state dyn))))
+           (xa-gtyp-eval (car args) env (cons (vec 12 "vec" env "xa-try") kstk) state dyn))))
       ((null args) (xa-gtyp-apply-call hn nil nil env kstk state dyn))
       ((null (vec-ref state 8)) (xa-gtyp-eval-fold-atoms hn args env kstk state dyn))
       (t (xa-gtyp-eval (car args) env (cons (vec 0 hn args nil (cdr args) env) kstk) state dyn)))))
@@ -207,7 +207,9 @@
   (let ((wlim (vec-ref state 8)))
     (xa-gtyp-cont-at val env kstk state (if (null wlim) dyn (xa-gtyp-charge val wlim dyn)))))
 
-;; Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+;; Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+;; kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+;; `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 (def xa-gtyp-cont-at (val env kstk state dyn)
   (if (null kstk)
     (cons val dyn)
@@ -301,7 +303,7 @@
                                (cat ", got " (xa-gtyp-fmt-eval val (car dyn) nil))))))))))))))
         (11 (xa-gtyp-cont-at-11 val fr rem state dyn))
         (12
-         (xa-gtyp-cont (vec-ref fr 1) (vec-ref fr 2) rem state dyn))
+         (xa-gtyp-cont (vec-ref fr 1) (vec-ref fr 2) rem state (xa-gtyp-chk-any-args (vec-ref fr 3) (list val) state dyn)))
         (13
          (let ((ndone (cons (xa-gtyp-primary-type val (car dyn)) (vec-ref fr 1)))
                (todo (vec-ref fr 2))
@@ -445,6 +447,7 @@
       ((equal cval "__err__") (xa-gtyp-cont declt oenv rem state dyn))
       (t
        (let* ((_bc (xa-gtrec-chk-binder-cast cval declt (car dyn) "let binder"))
+              (_nt (xa-nt-gchk-refined cval declt state dyn))
               (ur0 (xa-gtyp-compat-one cval declt dyn))
               (ur (if (car ur0) ur0 (xa-gtyp-lit-fit (vec-ref fr 3) cval declt oenv state dyn))))
          (if (car ur)
@@ -480,7 +483,7 @@
   (let* ((er (xa-gtyp-eval expr env nil state dyn))
          (tr (car er))
          (dyn1 (cdr er))
-         (_nt (if (null exp) t (xa-nt-gchk-refined tr exp state dyn1))))
+         (_nt (xa-nt-gchk-refined tr exp state dyn1)))
     (if (and (null exp) (null (xa-gtyp-eff-claim-neg-p tr (car dyn1))))
       dyn1
       (let* ((dtr (xa-gtyp-deref tr (car dyn1)))
@@ -543,12 +546,14 @@
       (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv nenv state dyn1))))
 
 ;; Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-;; test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+;; test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+;; returns as a refined newtype); a `nil`-typed test never takes the clause.
 (def xa-gtyp-chk-test-only (tt exp state dyn)
   (let ((dt (xa-gtyp-deref (xa-gtyp-primary-type tt (car dyn)) (car dyn))))
     (if (or (null exp) (equal dt "nil") (equal dt "__err__"))
       dyn
       (let* ((vt (if (and (pairp dt) (equal (car dt) "?") (pairp (cdr dt))) (xa-gtyp-deref (nth 1 dt) (car dyn)) dt))
+             (_nt (if (equal vt "nil") t (xa-nt-gchk-refined vt exp state dyn)))
              (ur (if (equal vt "nil") (cons t dyn) (xa-gtyp-compat-one vt exp dyn))))
         (if (car ur)
           (cdr ur)
@@ -1203,7 +1208,7 @@
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0
            (put acc fn (vec (xa-list-len rawps) rawps nil nil nil t))))
         ((and (not (null alltp))
-              (not (null (car (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp nil 0)))))
+              (not (null (car (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp nil 0 st0)))))
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0 acc))
         (t
          (let* ((iptypes (xa-gtyp-raw-list rawps nil st0 nil))

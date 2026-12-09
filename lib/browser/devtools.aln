@@ -1,0 +1,303 @@
+;;; lib/browser/devtools.aln -- Pure read-only DevTools inspector for AlienBrowser pages
+;;; 100% pure (--caps none --strict-types), zero !dyn. Summarizes a rendered `WebPage` (HTML+CSS+JS) or an
+;;; `.aml` document into an immutable `DevtoolsReport`: URL, title, box and hit-target counts, script
+;;; execution counters, ignored tags, bounded JS console log, security posture (risk tier, no-auto-fetch,
+;;; CORS/CORP/SRI/CSP3 self-checks) and host-measured frame timings. Never mutates tab caps, storage or page state.
+
+(module browser.devtools
+  (export SecPosture make-secposture secposture-p
+          secposture-tier secposture-no-auto-fetch secposture-cap-mask secposture-findings
+          secposture-cors-wildcard-creds-blocked secposture-corp-same-origin-blocked
+          secposture-sri-verified secposture-sri-downgrade-blocked secposture-csp-json
+          FrameStats make-framestats framestats-p
+          framestats-count framestats-last-us framestats-avg-us framestats-max-us framestats-min-us
+          DevtoolsReport make-devtoolsreport devtoolsreport-p
+          devtoolsreport-kind devtoolsreport-url devtoolsreport-title devtoolsreport-content-h
+          devtoolsreport-vw devtoolsreport-vh devtoolsreport-boxes devtoolsreport-hit-targets
+          devtoolsreport-links devtoolsreport-text-boxes devtoolsreport-scripts-ran
+          devtoolsreport-scripts-skipped devtoolsreport-ignored-tags devtoolsreport-console-logs
+          devtoolsreport-console-total devtoolsreport-js-state-keys devtoolsreport-source-bytes
+          devtoolsreport-posture devtoolsreport-frames
+          DEVTOOLS-MAX-LOGS DEVTOOLS-MAX-LOG-BYTES
+          devtools-frame-stats devtools-security-posture devtools-inspect-page devtools-inspect-aml
+          devtools-error-report devtools-summary-json)
+
+  (import result :as res)
+  (import json :as json)
+  (import browser.limits :as lim)
+  (import browser.verify_sec :as vs)
+  (import browser.sec_url :as u)
+  (import browser.sec_validate :as sv)
+  (import browser.aml_ast :as ast)
+  (import browser.aml_parse :as ap)
+  (import browser.cors :as cors)
+  (import browser.csp :as csp)
+  (import browser.web_engine :as we)
+
+  ;; Maximum number of console log lines carried into a report (newest entries win).
+  (def DEVTOOLS-MAX-LOGS () -> i64 64)
+
+  ;; Maximum bytes kept per console log line; longer lines are truncated with an ellipsis marker.
+  (def DEVTOOLS-MAX-LOG-BYTES () -> i64 512)
+
+  ;; Security posture summary: verified risk tier plus live CORS/CORP/SRI/CSP3 policy self-checks.
+  (struct SecPosture
+    (tier i64)
+    (no-auto-fetch bool)
+    (cap-mask i64)
+    (findings i64)
+    (cors-wildcard-creds-blocked bool)
+    (corp-same-origin-blocked bool)
+    (sri-verified bool)
+    (sri-downgrade-blocked bool)
+    (csp-json str))
+
+  ;; Host-measured frame timing aggregate in microseconds (Wasm has no clock import, so the host supplies samples).
+  (struct FrameStats
+    (count i64)
+    (last-us i64)
+    (avg-us i64)
+    (max-us i64)
+    (min-us i64))
+
+  ;; Immutable DevTools snapshot of one page; `kind` is "html", "aml" or "error".
+  (struct DevtoolsReport
+    (kind str)
+    (url str)
+    (title str)
+    (content-h i64)
+    (vw i64)
+    (vh i64)
+    (boxes i64)
+    (hit-targets i64)
+    (links i64)
+    (text-boxes i64)
+    (scripts-ran i64)
+    (scripts-skipped i64)
+    (ignored-tags i64)
+    (console-logs (list str))
+    (console-total i64)
+    (js-state-keys i64)
+    (source-bytes i64)
+    (posture SecPosture)
+    (frames FrameStats))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frame timings
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fold non-negative samples into (count, sum, max, min, last); negative samples are ignored.
+  (def- frame-fold ((xs (list i64)) (cnt i64) (sum i64) (mx i64) (mn i64) (last i64)) -> FrameStats
+    (if (null xs)
+      (make-framestats cnt last (if (fx> cnt 0) (fx/ sum cnt) 0) mx (if (fx> cnt 0) mn 0))
+      (let ((x (car xs)))
+        (if (fx< x 0)
+          (frame-fold (cdr xs) cnt sum mx mn last)
+          (frame-fold (cdr xs) (fx+ cnt 1) (fx+ sum (if (fx> x 1000000000) 1000000000 x))
+            (if (fx> x mx) x mx) (if (or (fx= cnt 0) (fx< x mn)) x mn) x)))))
+
+  ;; Aggregate host frame timings (oldest first) into count/last/avg/max/min microseconds.
+  (def devtools-frame-stats ((samples-us (list i64))) -> FrameStats
+    (frame-fold samples-us 0 0 0 0 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Security posture
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fixed HTTPS origin helper for the pure CORS/CORP self-checks.
+  (def- probe-origin ((host str)) -> u/Origin
+    (u/make-origin (vs/SCHEME-HTTPS) "https" host 443 nil))
+
+  ;; True when a credentialed cross-origin response with `ACAO: *` is rejected by browser.cors.
+  (def- cors-wildcard-blocked? () -> bool
+    (let* ((oa (probe-origin "app.alien.dev"))
+           (ob (probe-origin "api.alien.dev"))
+           (req (cors/make-corsreq oa ob "GET" nil (cors/CORS-CORS) (cors/CRED-INCLUDE)))
+           (hdrs (put (put (map) "access-control-allow-origin" "*") "access-control-allow-credentials" "true")))
+      (match (cors/cors-check-response req hdrs)
+        ((res/Err _) t)
+        ((res/Ok _) nil))))
+
+  ;; True when `Cross-Origin-Resource-Policy: same-origin` blocks a cross-origin read.
+  (def- corp-blocked? () -> bool
+    (let ((hdrs (put (map) "cross-origin-resource-policy" "same-origin")))
+      (match (cors/corp-check-response (probe-origin "app.alien.dev") (probe-origin "cdn.alien.dev") hdrs)
+        ((res/Err _) t)
+        ((res/Ok _) nil))))
+
+  ;; Verify an SRI sha256 token over `payload`; returns (verified, stronger-token-downgrade-blocked).
+  (def- sri-checks ((payload str)) -> (pair bool bool)
+    (let* ((tok (cors/sri-sha256-b64 payload))
+           (ok (match (cors/sri-verify-bytes tok payload) ((res/Ok v) v) ((res/Err _) nil)))
+           (mixed (cat "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA " tok))
+           (down (match (cors/sri-verify-bytes mixed payload) ((res/Err _) t) ((res/Ok _) nil))))
+      (cons ok down)))
+
+  ;; Build a SecPosture from a verified tier/cap/finding triple plus live CORS/CORP/SRI/CSP3 self-checks.
+  (def devtools-security-posture ((tier i64) (no-auto-fetch bool) (cap-mask i64) (findings i64)
+                                  (sri-payload str)) -> SecPosture
+    (let ((sri (sri-checks sri-payload))
+          (pol (csp/csp-intersect (csp/csp-default-strict)
+                 (csp/csp-parse-header "default-src 'self'; script-src 'none'; frame-ancestors 'none'"))))
+      (make-secposture tier no-auto-fetch cap-mask findings (cors-wildcard-blocked?) (corp-blocked?)
+        (car sri) (cdr sri) (csp/csp-summary-json pol))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Console log bounding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Truncate one console line to DEVTOOLS-MAX-LOG-BYTES, backing off to a UTF-8 lead byte.
+  (def- clip-line ((s str)) -> str
+    (if (fx<= (len s) (DEVTOOLS-MAX-LOG-BYTES))
+      s
+      (cat (sub s 0 (utf8-floor s (DEVTOOLS-MAX-LOG-BYTES))) "...")))
+
+  ;; Largest index <= i that does not split a UTF-8 continuation sequence.
+  (def- utf8-floor ((s str) (i i64)) -> i64
+    (if (or (fx<= i 0) (not (fx= (fxand (byte s i) 192) 128))) i (utf8-floor s (fx- i 1))))
+
+  ;; Drop the first `k` list elements.
+  (def- drop-n ((xs (list str)) (k i64)) -> (list str)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Clip every line and keep only the newest DEVTOOLS-MAX-LOGS entries (input order preserved).
+  (def- bound-logs ((logs (list str))) -> (list str)
+    (let* ((n (len logs))
+           (kept (drop-n logs (fx- n (DEVTOOLS-MAX-LOGS)))))
+      (map-list-clip kept nil)))
+
+  ;; Map clip-line over a list, preserving order.
+  (def- map-list-clip ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-list-clip (cdr xs) (cons (clip-line (car xs)) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; WebPage inspection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count (links, hit-targets, text-boxes) over the painted box vector in one pass.
+  (def- box-counts ((bs (vec we/WebBox)) (i i64) (n i64) (links i64) (hits i64) (texts i64)) -> (tuple i64 i64 i64)
+    (if (fx>= i n)
+      (vec links hits texts)
+      (let* ((b (at bs i))
+             (link? (fx> (len (we/webbox-href b)) 0))
+             (hit? (or link? (fx> (len (we/webbox-dom-id b)) 0)))
+             (text? (fx> (len (we/webbox-text b)) 0)))
+        (box-counts bs (fx+ i 1) n (if link? (fx+ links 1) links) (if hit? (fx+ hits 1) hits)
+          (if text? (fx+ texts 1) texts)))))
+
+  ;; Inspect a rendered WebPage read-only: structure counters, scripts, bounded console log, posture and timings.
+  ;; The engine never auto-fetches subresources, so tier is classified with zero caps/subresources/privilege.
+  (def devtools-inspect-page ((pg we/WebPage) (frame-us (list i64))) -> DevtoolsReport
+    (let* ((bs (we/webpage-boxes pg))
+           (cnt (box-counts bs 0 (len bs) 0 0 0))
+           (ran (we/webpage-scripts-ran pg))
+           (tier (vs/sec-tier-classify 0 (if (fx> ran 0) 1 0) 0 0))
+           (logs (we/webpage-console-logs pg))
+           (raw (we/webpage-raw-html pg)))
+      (make-devtoolsreport "html" (we/webpage-url pg) (we/webpage-title pg) (we/webpage-content-h pg)
+        (we/webpage-vw pg) (we/webpage-vh pg) (len bs) (at cnt 1) (at cnt 0) (at cnt 2)
+        ran (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
+        (bound-logs logs) (len logs) (len (map-keys (we/webpage-js-state pg))) (len raw)
+        (devtools-security-posture tier t 0 0 (we/webpage-url pg))
+        (devtools-frame-stats frame-us))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AML inspection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count (nodes, interactive nodes, text nodes) of an AML tree with an explicit work list (no non-tail recursion).
+  (def- aml-counts ((work (list ast/AmlNode)) (nodes i64) (acts i64) (texts i64)) -> (tuple i64 i64 i64)
+    (if (null work)
+      (vec nodes acts texts)
+      (let* ((nd (car work))
+             (aid (ast/amlnode-action-id nd))
+             (act? (and (fx>= aid 0) (not (fx= aid (ast/SENTINEL-ACTION-NONE))))))
+        (aml-counts (append (ast/amlnode-children nd) (cdr work)) (fx+ nodes 1)
+          (if act? (fx+ acts 1) acts) (if (fx> (len (ast/amlnode-text nd)) 0) (fx+ texts 1) texts)))))
+
+  ;; Report for a document that failed to parse or load; posture is fail-closed (tier 3, zero caps).
+  (def devtools-error-report ((url str) (err str) (src-bytes i64)) -> DevtoolsReport
+    (make-devtoolsreport "error" url err 0 0 0 0 0 0 0 0 0 0 (list (clip-line err)) 1 0 src-bytes
+      (make-secposture 3 t 0 1 t t nil t "{}") (devtools-frame-stats nil)))
+
+  ;; Parse and 4-gate audit an `.aml` source read-only, returning tier, findings and node counters.
+  (def devtools-inspect-aml ((src str) (url str) (vw i64) (vh i64) (frame-us (list i64))) -> DevtoolsReport
+    (let* ((apol (sv/audit-default-policy))
+           (lims (sv/auditpolicy-limits apol)))
+      (match (u/sec-url-parse url (u/url-default-policy))
+        ((res/Err e) (devtools-error-report url e (len src)))
+        ((res/Ok su)
+         (match (ap/aml-parse-opts src lims)
+           ((res/Err e) (devtools-error-report url e (len src)))
+           ((res/Ok doc)
+            (let* ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol))
+                   (fs (sv/secreport-findings rep))
+                   (root (ast/amldoc-root doc))
+                   (cnt (aml-counts (list root) 0 0 0))
+                   (actn (ast/amldoc-actn doc))
+                   (n-handlers (if (null actn) 0 (len (ast/amlactn-handlers actn)))))
+              (make-devtoolsreport "aml" (u/safeurl-canonical su) (ast/amlmeta-title (ast/amldoc-meta doc))
+                vh vw vh (at cnt 0) (at cnt 1) 0 (at cnt 2) n-handlers 0 0 (finding-lines fs nil) (len fs) 0 (len src)
+                (devtools-security-posture (sv/secreport-risk-tier rep) (sv/secreport-no-auto-fetch rep)
+                  (sv/secreport-effective-cap-mask rep) (len fs) src)
+                (devtools-frame-stats frame-us)))))))))
+
+  ;; Render audit findings as bounded "code: detail" console lines.
+  (def- finding-lines ((fs (list lim/SecFinding)) (acc (list str))) -> (list str)
+    (if (or (null fs) (fx>= (len acc) (DEVTOOLS-MAX-LOGS)))
+      (reverse acc)
+      (let ((f (car fs)))
+        (finding-lines (cdr fs)
+          (cons (clip-line (cat (lim/secfinding-code f) ": " (lim/secfinding-detail f))) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JSON
+  ;; ---------------------------------------------------------------------------
+
+  ;; JSON boolean literal.
+  (def- jb ((b bool)) -> str (if b "true" "false"))
+
+  ;; Join strings as a JSON array of quoted strings.
+  (def- json-str-array ((xs (list str)) (first bool) (acc str)) -> str
+    (if (null xs)
+      (cat acc "]")
+      (json-str-array (cdr xs) nil (cat acc (if first "" ",") (json/quote-str (car xs))))))
+
+  ;; Serialize a SecPosture as a JSON object.
+  (def- posture-json ((p SecPosture)) -> str
+    (cat "{\"tier\":" (str (secposture-tier p))
+         ",\"no_auto_fetch\":" (jb (secposture-no-auto-fetch p))
+         ",\"cap_mask\":" (str (secposture-cap-mask p))
+         ",\"findings\":" (str (secposture-findings p))
+         ",\"cors_wildcard_creds_blocked\":" (jb (secposture-cors-wildcard-creds-blocked p))
+         ",\"corp_same_origin_blocked\":" (jb (secposture-corp-same-origin-blocked p))
+         ",\"sri_sha256_verified\":" (jb (secposture-sri-verified p))
+         ",\"sri_downgrade_blocked\":" (jb (secposture-sri-downgrade-blocked p))
+         ",\"csp3\":" (secposture-csp-json p) "}"))
+
+  ;; Serialize FrameStats as a JSON object.
+  (def- frames-json ((f FrameStats)) -> str
+    (cat "{\"count\":" (str (framestats-count f)) ",\"last_us\":" (str (framestats-last-us f))
+         ",\"avg_us\":" (str (framestats-avg-us f)) ",\"max_us\":" (str (framestats-max-us f))
+         ",\"min_us\":" (str (framestats-min-us f)) "}"))
+
+  ;; Serialize a DevtoolsReport as one compact JSON object (stable key order, RFC 8259 string escaping).
+  (def devtools-summary-json ((r DevtoolsReport)) -> str
+    (cat "{\"kind\":" (json/quote-str (devtoolsreport-kind r))
+         ",\"url\":" (json/quote-str (devtoolsreport-url r))
+         ",\"title\":" (json/quote-str (devtoolsreport-title r))
+         ",\"content_h\":" (str (devtoolsreport-content-h r))
+         ",\"vw\":" (str (devtoolsreport-vw r)) ",\"vh\":" (str (devtoolsreport-vh r))
+         ",\"boxes\":" (str (devtoolsreport-boxes r))
+         ",\"hit_targets\":" (str (devtoolsreport-hit-targets r))
+         ",\"links\":" (str (devtoolsreport-links r))
+         ",\"text_boxes\":" (str (devtoolsreport-text-boxes r))
+         ",\"scripts_ran\":" (str (devtoolsreport-scripts-ran r))
+         ",\"scripts_skipped\":" (str (devtoolsreport-scripts-skipped r))
+         ",\"ignored_tags\":" (str (devtoolsreport-ignored-tags r))
+         ",\"console_total\":" (str (devtoolsreport-console-total r))
+         ",\"console_logs\":" (json-str-array (devtoolsreport-console-logs r) t "[")
+         ",\"js_state_keys\":" (str (devtoolsreport-js-state-keys r))
+         ",\"source_bytes\":" (str (devtoolsreport-source-bytes r))
+         ",\"security\":" (posture-json (devtoolsreport-posture r))
+         ",\"frames\":" (frames-json (devtoolsreport-frames r)) "}")))

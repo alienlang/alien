@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -546,59 +546,131 @@ func xcbAddrCheck(c XaiCfgMap, st any, b int64, ix int64, idx int64) XaiCfgMap {
 }
 
 // Abstract value loaded with width w bytes from taint s and range flag fx (signed-p: sign-extending load); raw-p
-// means the bytes come from raw data or header words, never from a stored pointer.
+// means the bytes come from raw data or header words, never from a stored pointer. Any other load may carry a
+// pointer's bytes back (a 16- or 32-byte load in a vector lane, or a sub-word load whose halves reassemble a pointer
+// to public data that xor with another pointer would re-attribute), so it is unattributed.
 func xcbLoadedAv(s any, fx_2 any, w int64, signedP bool, rawP bool) any {
+	rs := func() any { if alTruthy(rawP) { return nil }; return xctUnkRs() }()
 	if (w == 8) {
-		return xctMk(
-			s,
-			0,
-			0,
-			nil,
-			fx_2,
-			func() any { if alTruthy(rawP) { return nil }; return xctUnkRs() }(),
-			nil,
-		)
+		return xctMk(s, 0, 0, nil, fx_2, rs, nil)
+	} else if (w > 8) {
+		return xctMk(s, 0, 0, nil, nil, rs, nil)
 	} else if alTruthy(signedP) {
-		return xctMk(s, 0, 0, nil, true, nil, nil)
+		return xctMk(s, 0, 0, nil, true, rs, nil)
 	} else {
-		return xctZext(xctMk(s, 0, 0, nil, nil, nil, nil), alWrap((w * 8)))
+		return xctZext(xctMk(s, 0, 0, nil, nil, rs, nil), alWrap((w * 8)))
 	}
 }
 
-// Narrow a stack slot value to a w-byte zero-extending load.
+// Narrow a stack or thread-context slot value to a w-byte load (signed-p: sign-extending). The low bytes of a
+// pointer keep its region set (xct-mem-rs), so a pointer reassembled from partial loads still reaches its regions.
 func xcbNarrow(v any, w int64, signedP bool) any {
-	if (w == 8) {
+	if (w >= 8) {
 		return v
 	} else if alTruthy(signedP) {
-		return xctMk(xctS(v), 0, 0, nil, true, nil, nil)
+		return xctMk(xctS(v), 0, 0, nil, true, xctMemRs(v), nil)
 	} else {
-		return xctZext(v, alWrap((w * 8)))
+		return xctZext(xctWithRs(v, xctMemRs(v), nil), alWrap((w * 8)))
 	}
 }
 
-// Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
+// Width- and alignment-aware TCB load: (values c av). A load outside the 128 KiB block fails closed, and so does any
+// load that overlaps the self-pointer word [0, 8) but the exact word, which reads the TCB address (xcb-tc-self-av).
+// Otherwise an aligned access within one word narrows the path-tracked slot (or its "gs" fallback, xcb-tc-path-load)
+// and any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a sub-word result; both
+// join the "tcb" region taint.
+func xcbTcLoadW(c XaiCfgMap, st any, off int64, w int64, signedP bool, where string) any {
+	if (!(alTruthy(xctTcInBlockP(off, w)))) {
+		return alValues(xctViol(c, alCat(where, ": thread-context load outside the 128 KiB block (fail closed)")), xcbNarrow(xctTop(), w, signedP))
+	} else if ((off == 0) && (w == 8)) {
+		return xcbTcSelfAv(c, st, where)
+	} else if alTruthy(xctTcSelfOverlapP(off, w)) {
+		return alValues(xctViol(
+			c,
+			alCat(where, ": partial or unaligned load of the TCB self-pointer word [0, 8) (fail closed)"),
+		), xcbNarrow(xctTop(), w, signedP))
+	} else if (((off & 7) == 0) && (w <= 8)) {
+		c1, v0 := xcbTcPathLoad(c, st, off, where)
+		return alValues(c1, xcbNarrow(xcaTcRegionJoin(c1, v0), w, signedP))
+	} else {
+		c1, v0 := xctTcLoadSpan(c, off, w, where)
+		v1 := xcaTcRegionJoin(c1, v0)
+		return alValues(c1, func() any { if (w < 8) { return xcbNarrow(v1, w, signedP) }; return v1 }())
+	}
+}
+
+// The TCB address read from the self-pointer word [0, 8) (`mov r, gs:[0]`, or any exact load of the word through a
+// TCB pointer on either ISA): (values c av), the TCB pointer while this path still holds "tcself" (the entry state
+// seeds it; a store that may overwrite the word drops it, also in a callee whose exit state comes back), else a
+// violation and top. A sticky secret unattributed store ("unkst") joins the "tcb" region taint, as for every TCB read.
+func xcbTcSelfAv(c XaiCfgMap, st any, where string) (any, any) {
+	sv := alGet(alAt(st, 0), "tcself")
+	if ((sv == nil) || alTruthy(xctTopLikeP(sv))) {
+		return xctViol(
+			c,
+			alCat(where, ": TCB self-pointer word [0, 8) read after a store that may have overwritten it (fail closed)"),
+		), xctTop()
+	} else {
+		return c, func() any { if alTruthy(alGet(c, "unkst")) { return xcaTcRegionJoin(c, xcaTcAv()) }; return xcaTcAv() }()
+	}
+}
+
+// Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). A frame address in either register is a
+// stack access (an indexed one is top), and the regions an index register may point into join the base's
+// (xcb-access-base), so a pointer difference in ix cannot read another region's data as the base's. A load through a
+// TCB pointer at an unknown offset (indexed, or a computed base) may read any word, inside the block or not (a
+// secret stack slot, the self-pointer word, a partial word), so it is fail-closed top and never reads "tcb".
 func xcbLoad(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, signedP bool, idx int64) any {
 	c1 := xcbAddrCheck(c, st, b, ix, idx)
 	base := xcbReg(st, b)
+	ixv := func() any { if (ix >= 0) { return xcbReg(st, ix) }; return nil }()
 	so := xctSo(base)
+	tcP := alOr(xcaTcP(base), func() any { return alAnd((ix >= 0), func() any { return xcaTcP(ixv) }) })
+	tco := func() any { if (alTruthy(tcP) && (ix < 0)) { return xcaTcOff(base, disp) }; return nil }()
 	if ((!(so == nil)) && (ix < 0)) {
 		return alValues(c1, xcbStackLoad(st, alWrap((so + disp)), w, signedP))
-	} else if (!(so == nil)) {
+	} else if ((!(so == nil)) || ((ix >= 0) && (!(xctSo(ixv) == nil)))) {
 		return alValues(c1, xctTop())
+	} else if (!(tco == nil)) {
+		return xcbTcLoadW(c1, st, tco, w, signedP, xcbWhere(c, idx))
+	} else if alTruthy(tcP) {
+		return alValues(c1, func() any { if (w < 8) { return xcbNarrow(xctTop(), w, signedP) }; return xctTop() }())
 	} else {
-		orel := xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w)
-		s, fx_2 := xctRgReadWord(c1, xctBaseIds(base), orel, func() any { if (ix < 0) { return w }; return 0 }())
-		v := xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, base))
-		fv := func() any { if (ix < 0) { return xctFldLoad(c1, xctBaseIds(base), orel, w) }; return nil }()
+		ab := xcbAccessBase(base, ixv)
+		orel := xctOrelW(xctObjrel(ab, disp, (ix >= 0), xcbIdxNnP(st, ix)), w)
+		s, fx_2 := xctRgReadWord(c1, xctBaseIds(ab), orel, func() any { if (ix < 0) { return w }; return 0 }())
+		v := xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, ab))
+		fv := func() any { if (ix < 0) { return xctFldLoad(c1, xctBaseIds(ab), orel, w) }; return nil }()
 		return alValues(c1, func() any {
 			if (!(fv == nil)) {
 				return fv
-			} else if ((ix < 0) && alTruthy(xctMetaLoadP(c1, base, orel))) {
+			} else if ((ix < 0) && alTruthy(xctMetaLoadP(c1, ab, orel))) {
 				return xctMetaAv(v, orel)
 			} else {
 				return v
 			}
 		}())
+	}
+}
+
+// Region-lookup base of an access [b + ix*scale + disp]: the base value itself, or, when the index register may hold a
+// pointer (a pointer difference in ix moves the address into its regions; a rewritten frame address adds "unk"), a
+// copy whose region set also holds the index's and whose object position is unknown.
+func xcbAccessBase(base any, ixv any) any {
+	if ((ixv == nil) || (xctMemRs(ixv) == nil)) {
+		return base
+	} else {
+		return xctWithPo(
+			xctWithRs(
+				base,
+				xctRsUnion(
+					func() any { if (xctRs(base) == nil) { return xctUnkRs() }; return xctRs(base) }(),
+					xctMemRs(ixv),
+				),
+				nil,
+			),
+			nil,
+		)
 	}
 }
 
@@ -617,7 +689,9 @@ func xcbSpanLoop(a int64, end int64, acc []any) []any {
 }
 
 // Value of a w-byte stack load at frame offset off: an aligned load within one slot narrows that slot; any other
-// access joins the taint of every overlapped slot (caller-frame slots read as top).
+// access joins the taint of every overlapped slot (caller-frame slots read as top). An unaligned 8-byte load is
+// unattributed; any other keeps the overlapped slots' region sets (xct-span-rs), so a 16- or 32-byte reload of a
+// spilled pointer to secret data still reaches it once a lane moves back to a general register.
 func xcbStackLoad(st any, off int64, w int64, signedP bool) any {
 	sp := xcbSpan(off, w)
 	if (((off & 7) == 0) && (w <= 8)) {
@@ -629,10 +703,17 @@ func xcbStackLoad(st any, off int64, w int64, signedP bool) any {
 			},
 			sp,
 		)
+		rs := xavListFold(
+			func(acc any, a int64) any {
+				return xctRsUnion(acc, xctMemRs(xcbSlot(st, a)))
+			},
+			nil,
+			sp,
+		)
 		if (w == 8) {
 			return xctMk(s, 0, 0, nil, nil, xctUnkRs(), nil)
 		} else {
-			return xcbNarrow(xctMk(s, 0, 0, nil, nil, nil, nil), w, signedP)
+			return xcbNarrow(xctMk(s, 0, 0, nil, nil, xctSpanRs(rs, off), nil), w, signedP)
 		}
 	}
 }
@@ -659,10 +740,13 @@ func xcbIdxNnP(st any, ix int64) bool {
 }
 
 // Store value v with width w bytes to [b + ix*scale + disp]: (values c st). Stack slots are tracked exactly;
-// heap stores join into every possibly aliased region.
+// heap stores join into every possibly aliased region, the index register's included (xcb-access-base). A store
+// through a TCB pointer at an unknown offset (indexed, or a computed base) may land anywhere, outside the block too (a
+// stack slot, any heap object's field slot), so besides the TCB sink check it is an unattributed store (xcb-unk-store).
 func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any, idx int64) any {
 	c1 := xcbAddrCheck(c, st, b, ix, idx)
 	base := xcbReg(st, b)
+	ixv := func() any { if (ix >= 0) { return xcbReg(st, ix) }; return nil }()
 	so := xctSo(base)
 	if ((!(so == nil)) && (ix < 0)) {
 		off := alWrap((so + disp))
@@ -671,50 +755,69 @@ func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any
 		} else {
 			return alValues(c1, xcbStackStore(st, off, w, v))
 		}
-	} else if (!(so == nil)) {
+	} else if ((!(so == nil)) || ((ix >= 0) && (!(xctSo(ixv) == nil)))) {
 		return alValues(xctViol(c1, alCat(xcbWhere(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
 	} else {
-		ids := xctBaseIds(base)
-		unk := xavListAnyP(
+		tcP := alOr(xcaTcP(base), func() any { return alAnd((ix >= 0), func() any { return xcaTcP(ixv) }) })
+		tco := func() any { if (alTruthy(tcP) && (ix < 0)) { return xcaTcOff(base, disp) }; return nil }()
+		c1b := func() any { if alTruthy(tcP) { return xcbTcStoreCheck(c1, tco, w, v, xcbWhere(c, idx)) }; return c1 }()
+		ab := xcbAccessBase(base, ixv)
+		ids0 := xctBaseIds(ab)
+		unk0 := xavListAnyP(
 			func(id string) bool {
 				return alEqual(id, "unk")
 			},
-			ids,
+			ids0,
 		)
+		tcu := alAnd(tcP, func() any { return ((tco == nil) && (!alTruthy(unk0))) })
+		ids := func() any { if alTruthy(tcu) { return alCons("unk", ids0) }; return ids0 }()
 		c2 := xctHeapStore(
-			c1,
+			c1b,
 			ids,
-			xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w),
+			xctOrelW(xctObjrel(ab, disp, (ix >= 0), xcbIdxNnP(st, ix)), w),
 			func() any { if (ix < 0) { return w }; return 0 }(),
 			v,
-			xctStoreTaint(c1, v),
+			xctStoreTaint(c1b, v),
 			alAnd((w == 8), func() any { return xctFx(v) }),
 		)
-		if alTruthy(unk) {
-			return xcbUnkStore(c2, st, v)
+		c3 := func() any { if (!(tco == nil)) { return xcbTcGsStore(c2, tco, w, v) }; return c2 }()
+		st1 := func() any { if alTruthy(tcP) { return xcbTcStorePath(st, tco, w, v) }; return st }()
+		if (alTruthy(unk0) || alTruthy(tcu)) {
+			return xcbUnkStore(c3, st1, v)
 		} else {
-			return alValues(c2, st)
+			return alValues(c3, st1)
 		}
 	}
 }
 
 // A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
-// any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
-// "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+// any stack slot or thread-context word: join its taint into every tracked slot of this frame, forget the
+// path-tracked thread-context words (xcb-drop-tc, "tcself" included), and record sticky flags that every caller mirrors
+// after each module call (xcb-after-call), since the pointer may reach a caller frame: "unkwr" for any such store,
+// "unkptr" when it stores a pointer or a stack address, and "unkst" when it is secret.
 func xcbUnkStore(c XaiCfgMap, st any, v any) (any, any) {
 	s := xctStoreTaint(c, v)
+	ptr := ((!(xctRs(v) == nil)) || (!(xctSo(v) == nil)))
 	d := xctMk(
 		s,
 		0,
 		0,
 		nil,
 		nil,
-		func() any { if ((!(xctRs(v) == nil)) || (!(xctSo(v) == nil))) { return xctUnkRs() }; return nil }(),
+		func() any { if alTruthy(ptr) { return xctUnkRs() }; return nil }(),
 		nil,
 	)
-	st2 := xcbTaintSlots(st, d)
-	c2 := func() any { if (alTruthy(s) && (!(alTruthy(alGet(c, "unkst"))))) { return alPut(alPut(c, "unkst", true), "sver", alWrap((alMapGetOr(c, "sver", 0) + 1))) }; return c }()
-	return c2, st2
+	st2 := xcbDropTc(xcbTaintSlots(st, d))
+	return xcbSticky(xcbSticky(xcbSticky(c, "unkwr", true), "unkptr", ptr), "unkst", s), st2
+}
+
+// Set sticky context flag k when p holds, bumping "sver" the first time so the rounds rerun with it set.
+func xcbSticky(c XaiCfgMap, k string, p any) XaiCfgMap {
+	if (alTruthy(p) && (!(alTruthy(alGet(c, k))))) {
+		return alNarrow[XaiCfgMap](alPut(alPut(c, k, true), "sver", alWrap((alMapGetOr(c, "sver", 0) + 1))))
+	} else {
+		return c
+	}
 }
 
 // Join d into every tracked stack slot of st.
@@ -729,9 +832,10 @@ func xcbTaintSlots(st any, d any) any {
 }
 
 // Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
-// wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
+// wider store fully covering a slot replaces it with v's taint and region set (xct-span-rs), and a partial overwrite
+// joins them into it.
 func xcbStackStore(st any, off int64, w int64, v any) any {
-	d := xctMk(xctS(v), 0, 0, nil, nil, xctRs(v), nil)
+	d := xctMk(xctS(v), 0, 0, nil, nil, xctSpanRs(xctMemRs(v), off), nil)
 	if ((w == 8) && ((off & 7) == 0)) {
 		return xcbSetSlot(st, off, v)
 	} else {
@@ -960,7 +1064,8 @@ func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
-// Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
+// Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags). adc/sbb
+// and setcc keep their operands' region sets (xct-mem-rs): a carry or low-byte rewrite of a pointer still points there.
 func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	fl := xcbFlags(st)
@@ -979,7 +1084,8 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 				)
 			},
 		)
-		return alValues(c, xcbSetFlags(xcbSet(st, d, xctMk(s, 0, 0, nil, nil, nil, nil)), s, nil), 0, nil)
+		rs := func() any { if (alTruthy(same) && (op == 30)) { return nil }; return xctRsUnion(xctMemRs(xcbReg(st, d)), xctMemRs(xcbReg(st, nth(2, ins)))) }()
+		return alValues(c, xcbSetFlags(xcbSet(st, d, xctMk(s, 0, 0, nil, nil, rs, nil)), s, nil), 0, nil)
 	} else if (op == 76) {
 		d := nth(2, ins)
 		dec := xcbDecide(nth(1, ins), alAt(fl, 1))
@@ -1010,7 +1116,7 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 				(xctKo(old) & 65280),
 				nil,
 				nil,
-				nil,
+				xctMemRs(old),
 				nil,
 			),
 			vn,
@@ -1024,12 +1130,13 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
-// mov/lea/movzx/movsx register forms.
+// mov/lea/movzx/movsx register forms. A sign extension keeps its source's region set (xct-mem-rs), as AArch64 sbfm
+// does, so a pointer reassembled from sign-extended halves still reaches its regions.
 func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	if ((op == 1) && (nth(2, ins) == 12) && alTruthy(xctHpRegP(xcbReg(st, 12)))) {
-		c2, av := xctHpCopy(c, idx)
-		return alValues(c2, xcbSetVn(st, nth(1, ins), av, xcbFresh(idx)), 0, nil)
+		c2, st2 := xcbHpCopy(c, st, nth(1, ins), 12, idx)
+		return alValues(c2, st2, 0, nil)
 	} else if (op == 1) {
 		return alValues(c, xcbSetVn(st, nth(1, ins), xcbReg(st, nth(2, ins)), xcbVn(st, nth(2, ins))), 0, nil)
 	} else if (op == 4) {
@@ -1071,13 +1178,80 @@ func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	} else if (op == 141) {
 		return alValues(c, xcbSet(st, nth(1, ins), xcbMovzx8(st, nth(1, ins))), 0, nil)
 	} else if (op == 145) {
-		return alValues(c, xcbSet(
-			st,
-			nth(2, ins),
-			xctMk(xctS(xcbReg(st, nth(3, ins))), 0, 0, nil, (nth(1, ins) <= 32), nil, nil),
-		), 0, nil)
+		a := xcbReg(st, nth(3, ins))
+		return alValues(c, xcbSet(st, nth(2, ins), xctMk(xctS(a), 0, 0, nil, (nth(1, ins) <= 32), xctMemRs(a), nil)), 0, nil)
 	} else {
 		return alValues(c, xcbSet(st, nth(1, ins), xctData([]any{xcbReg(st, nth(2, ins))})), 0, nil)
+	}
+}
+
+// Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+// starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+// the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+// "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+// value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+func xcbHpCopy(c XaiCfgMap, st any, d int64, hp int64, idx int64) (any, any) {
+	v := xcbReg(st, hp)
+	vn := xcbVn(st, hp)
+	if (!alTruthy(xctHpFreshP(v))) {
+		return c, xcbSetVn(st, d, xctWithPo(v, nil), vn)
+	} else {
+		c2, av := xctHpCopy(c, idx)
+		st1 := xcbSetVn(xcbSetVn(st, d, av, xcbFresh(idx)), hp, xctWithPo(v, nil), vn)
+		return c2, []any{alAt(st1, 0), alAt(st1, 1), alAt(st1, 2), alPut(alAt(st1, 3), "hpc", vn)}
+	}
+}
+
+// Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+// h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+// and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+// field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+// left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+func xcbHpFreshNorm(c XaiCfgMap, st0 any, st any, ins any, idx int64) any {
+	a64P := alEqual(alGet(c, "arch"), "a64")
+	hp := func() any { if alTruthy(a64P) { return 27 }; return 12 }()
+	v0 := alGet(alAt(st0, 0), hp)
+	v := func() any { if (st == nil) { return nil }; return alGet(alAt(st, 0), hp) }()
+	if ((v == nil) || (!alTruthy(xctHpRegP(v)))) {
+		return st
+	} else if (alEq(v, v0) ||
+		alTruthy(func() any { if alTruthy(a64P) { return alEq(alHead(ins), alSym("bl")) }; return alEqual(alHead(ins), 9) }())) {
+		if (xcbVn(st, hp) == nil) {
+			return xcbSetVn(st, hp, v, alCat("c", alStr(idx)))
+		} else {
+			return st
+		}
+	} else {
+		vn := xcbVn(st, hp)
+		o := func() any { if (vn == nil) { return nil }; return alGet(alAt(st, 3), alCat("o", alStr(vn))) }()
+		src := func() any { if (pairp(o) && (alTail(o) > 0)) { return alHead(o) }; return nil }()
+		fresh := alAnd(
+			(!(src == nil)),
+			func() any {
+				return alOr(
+					alEqual(src, alGet(alAt(st, 3), "hpc")),
+					func() any {
+						return alAnd(
+							(!(v0 == nil)),
+							func() any {
+								return alAnd(xctHpFreshP(v0), func() any { return alEqual(src, xcbVn(st0, hp)) })
+							},
+						)
+					},
+				)
+			},
+		)
+		st2 := xcbSetVn(
+			st,
+			hp,
+			xctWithPo(v, func() any { if alTruthy(fresh) { return 0 }; return nil }()),
+			func() any { if (vn == nil) { return alCat("c", alStr(idx)) }; return vn }(),
+		)
+		if alTruthy(fresh) {
+			return []any{alAt(st2, 0), alAt(st2, 1), alAt(st2, 2), alDel(alAt(st2, 3), "hpc")}
+		} else {
+			return st2
+		}
 	}
 }
 
@@ -1092,7 +1266,8 @@ func xcbMovzx8(st any, d int64) any {
 	}
 }
 
-// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+// neg and not keep their operand's region set (a double negation is the pointer again).
 func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	if (op == 62) {
@@ -1100,7 +1275,7 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	} else if (op == 61) {
 		a := xcbReg(st, nth(1, ins))
 		return alValues(c, xcbSetFlags(
-			xcbSet(st, nth(1, ins), xctMk(xctS(a), xctLomask(xctTz(a, 0)), 0, nil, nil, nil, nil)),
+			xcbSet(st, nth(1, ins), xctMk(xctS(a), xctLomask(xctTz(a, 0)), 0, nil, nil, xctMemRs(a), nil)),
 			xctS(a),
 			nil,
 		), 0, nil)
@@ -1114,19 +1289,20 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(hi) }),
 			nil,
 		), 0, nil)
-	} else if ((op == 65) || (op == 66)) {
+	} else if ((op == 65) || (op == 66) || (op == 238)) {
 		avs := []any{xcbReg(st, 0), xcbReg(st, 2), xcbReg(st, nth(1, ins))}
-		r := xctData(avs)
-		c1 := func() any {
-			if alTruthy(xctS(r)) {
-				return xctViol(
-					c,
-					alCat(xcbWhere(c, idx), ": secret operand to variable-latency ", func() any { if (op == 65) { return "div" }; return "idiv" }()),
-				)
+		r0 := xctData(avs)
+		r := func() any { if (op == 238) { return xctZext(r0, 32) }; return r0 }()
+		nm := func() any {
+			if (op == 65) {
+				return "div"
+			} else if (op == 66) {
+				return "idiv"
 			} else {
-				return c
+				return "div-r32"
 			}
 		}()
+		c1 := func() any { if alTruthy(xctS(r)) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret operand to variable-latency ", nm)) }; return c }()
 		return alValues(c1, xcbSetFlags(
 			xcbSet(xcbSet(st, 0, r), 2, r),
 			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(r) }),
@@ -1173,11 +1349,13 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
-// ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+// ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+// only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t). The result
+// keeps the operand's region set (xct-mem-rs): two bswap64 are the pointer again.
 func xcbStepRot(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	a := xcbReg(st, nth(1, ins))
-	st1 := xcbSet(st, nth(1, ins), xctMk(xctS(a), 0, 0, nil, true, nil, nil))
+	st1 := xcbSet(st, nth(1, ins), xctMk(xctS(a), 0, 0, nil, (!(op == 207)), xctMemRs(a), nil))
 	if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
 		return alValues(c, st1, 0, nil)
 	} else {
@@ -1215,6 +1393,29 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 			nth(4, ins),
 			func() any { if (op == 196) { return 8 }; return 4 }(),
 			nil,
+		)
+	} else if (op == 210) {
+		return xcbLd(
+			c,
+			st,
+			idx,
+			alWrap((16 + nth(1, ins))),
+			nth(2, ins),
+			nth(3, ins),
+			nth(4, ins),
+			xavVsibWidth(ins),
+			nil,
+		)
+	} else if (op == 211) {
+		return xcbSt(
+			c,
+			st,
+			idx,
+			nth(1, ins),
+			nth(2, ins),
+			nth(4, ins),
+			xavVsibWidth(ins),
+			xcbReg(st, alWrap((16 + nth(3, ins)))),
 		)
 	} else if alTruthy(xcbXmmLoadW(op)) {
 		return xcbLdX(c, st, ins, idx)
@@ -1376,49 +1577,103 @@ func xcbTcPathStore(st any, off int64, v any) any {
 	}
 }
 
-// Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
-// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
-// (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
-// read from it is widened to carry no known constant bits that could prune a reachable branch.
-func xcbTcPathLoad(c XaiCfgMap, st any, off int64, where string) any {
-	k := xcbTcKey(off)
-	v := func() any { if (k == nil) { return nil }; return alGet(alAt(st, 0), k) }()
-	if ((!(v == nil)) && (!alTruthy(xctTopLikeP(v)))) {
-		return alValues(c, v)
-	} else if (k == nil) {
-		return xctTcLoad(c, off, where)
+// Join a w-byte store of v at exact thread-context byte offset off into the flow-insensitive "gs" map. An aligned
+// 8-byte store joins v into its slot; any other store rewrites a slot only in part or with another lane's bytes, so
+// it joins just v's taint and region set (xct-span-rs) into every overlapped slot, never bits a reload would misread.
+func xcbTcGsStore(c XaiCfgMap, off int64, w int64, v any) XaiCfgMap {
+	d := func() any { if (((off & 7) == 0) && (w == 8)) { return v }; return xctMk(xctS(v), 0, 0, nil, nil, xctSpanRs(xctMemRs(v), off), nil) }()
+	return xavListFold(
+		func(acc XaiCfgMap, s int64) XaiCfgMap {
+			return alNarrow[XaiCfgMap](alPut(acc, "gs", alPut(alGet(acc, "gs"), s, xctJoin(alGet(alGet(acc, "gs"), s), d))))
+		},
+		c,
+		xcbSpan(off, w),
+	)
+}
+
+// True when a w-byte thread-context store at byte offset off overlaps the self-pointer word [0, 8), from which x86-64
+// code (`mov r, gs:[0]`) and the runtime read the TCB address back; no compiled code writes it.
+func xctTcSelfOverlapP(off int64, w int64) bool {
+	return ((off < 8) && (alWrap((off + w)) > 0))
+}
+
+// TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown, which xcb-store also
+// treats as an unattributed store): no store may leave the 128 KiB block or overlap the self-pointer word; a stack
+// address may only be the 8-byte multi-value marker at word 224 (the one frame address compiled code stores in the
+// TCB: anywhere else a reload, or the runtime, would dereference it unseen); and a value that is secret or reaches
+// secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a tagged fixnum or of a
+// public value, whose taint the slot keeps for every reader.
+func xcbTcStoreCheck(c XaiCfgMap, tco any, w int64, v any, where string) XaiCfgMap {
+	c0 := func() any { if ((!(tco == nil)) && (!(alTruthy(xctTcInBlockP(tco, w))))) { return xctViol(c, alCat(where, ": store outside the 128 KiB thread-context block (fail closed)")) }; return c }()
+	c1 := func() any { if ((!(tco == nil)) && alTruthy(xctTcSelfOverlapP(tco, w))) { return xctViol(c0, alCat(where, ": store overlapping the TCB self-pointer word [0, 8) (fail closed)")) }; return c0 }()
+	c2 := func() any {
+		if ((!(xctSo(v) == nil)) && (!(alEqual(tco, 224) && (w == 8)))) {
+			return xctViol(
+				c1,
+				alCat(where, ": stack address stored into the thread control block outside the multi-value marker word 224"),
+			)
+		} else {
+			return c1
+		}
+	}()
+	fixOk := alAnd(
+		(!(tco == nil)),
+		func() any {
+			return alAnd(
+				(w == 8),
+				func() any {
+					return alOr(
+						xctTcFixSlotP(tco, v),
+						func() any {
+							return alAnd(xctTcValSlotP(tco), func() any { return (!alTruthy(xctS(v))) })
+						},
+					)
+				},
+			)
+		},
+	)
+	if (alTruthy(xctReachTaint(c2, v)) && (!alTruthy(fixOk))) {
+		return xctViol(c2, alCat(where, ": secret store into the thread control block"))
 	} else {
-		c1, gv := xctTcLoad(c, off, where)
-		return alValues(c1, xctTcWiden(gv, xctTcValSlotP(off)))
+		return c2
 	}
 }
 
-// Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
-// value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
-// Every other known bit, non-negativity and object position is dropped.
-func xctTcWiden(v any, slotP bool) any {
-	rs := func() any {
-		if (!(xctSo(v) == nil)) {
-			return xctUnkRs()
-		} else if alTruthy(slotP) {
-			return xctRs(v)
-		} else {
-			return nil
-		}
-	}()
-	if (alTruthy(slotP) && alTruthy(xctFixnumP(v))) {
-		return xctMk(xctS(v), 7, 0, nil, xctFx(v), rs, nil)
+// Path-tracked thread-context words after a w-byte store of v through a TCB pointer at exact offset tco (nil when
+// unknown): an aligned 8-byte store records v, any other store forgets every tracked word (a partial store joins only
+// into the flow-insensitive map), and a store that may overlap the self-pointer word (an unknown offset may) also
+// forgets "tcself", so a later `mov r, gs:[0]` fails closed.
+func xcbTcStorePath(st any, tco any, w int64, v any) any {
+	if ((tco == nil) || alTruthy(xctTcSelfOverlapP(tco, w))) {
+		return xcbDropTc(st)
+	} else if (((tco & 7) == 0) && (w == 8)) {
+		return xcbTcPathStore(st, tco, v)
 	} else {
-		return xctMk(
-			xctS(v),
-			0,
-			0,
-			nil,
-			func() any { if alTruthy(slotP) { return xctFx(v) }; return nil }(),
-			rs,
-			nil,
-		)
+		return xcbDropTcWords(st)
 	}
+}
+
+// Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
+// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+// (including stores later in execution order, on sibling paths, before a runtime helper call or in another frame),
+// so every word read from it, tracked or not, is widened (xct-tc-widen).
+func xcbTcPathLoad(c XaiCfgMap, st any, off int64, where string) (any, any) {
+	k := xcbTcKey(off)
+	v := func() any { if (k == nil) { return nil }; return alGet(alAt(st, 0), k) }()
+	if ((!(v == nil)) && (!alTruthy(xctTopLikeP(v)))) {
+		return c, v
+	} else {
+		c1, gv := xctTcLoad(c, off, where)
+		return c1, xctTcWiden(gv)
+	}
+}
+
+// Flow-insensitive fallback value of a thread-context word: only v's taint and its region set as its bytes carry it
+// (xct-mem-rs: a frame address stored in another frame is never rebased, so it becomes unattributed). The word may
+// still hold whatever it held before any store the map joins, so every known bit (a value slot's fixnum tag too), the
+// range flag, non-negativity and object position is dropped, and no reload of it can prune a reachable branch.
+func xctTcWiden(v any) any {
+	return xctMk(xctS(v), 0, 0, nil, nil, xctMemRs(v), nil)
 }
 
 // Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
@@ -1447,7 +1702,8 @@ func xctTopLikeP(v any) bool {
 		alHas(xctRs(v), "unk"))
 }
 
-// Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+// Forget every path-tracked thread-context word, and the self-pointer flag "tcself" with them: the store that calls it
+// (through an unattributed pointer or a TCB pointer of unknown offset) may rewrite any of them, gs:[0] included.
 func xcbDropTc(st any) any {
 	return []any{
 		xavListFold(
@@ -1467,18 +1723,29 @@ func xcbDropTc(st any) any {
 	}
 }
 
-// GS (thread control block) and RIP-relative global accesses.
+// Forget every path-tracked thread-context word but "tcself": a runtime helper (or a TCB store at a known offset
+// outside [0, 8)) may rewrite any word except the self-pointer word gs:[0].
+func xcbDropTcWords(st any) any {
+	sv := alGet(alAt(st, 0), "tcself")
+	st2 := xcbDropTc(st)
+	if (sv == nil) {
+		return st2
+	} else {
+		return []any{alPut(alAt(st2, 0), "tcself", sv), alAt(st2, 1), alAt(st2, 2), alAt(st2, 3)}
+	}
+}
+
+// GS (thread control block) and RIP-relative global accesses. Every `mov r, gs:[off]` (the self-pointer word
+// gs:[0] included) is a TCB load at exact offset off (xcb-tc-load-w).
 func xcbStepGlobal(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	if (op == 70) {
-		c1, v := xcbTcPathLoad(c, st, nth(2, ins), xcbWhere(c, idx))
+		c1, v := xcbTcLoadW(c, st, nth(2, ins), 8, nil, xcbWhere(c, idx))
 		return alValues(c1, xcbSetVn(st, nth(1, ins), v, xcbFresh(idx)), 0, nil)
-	} else if (op == 71) {
-		v := xcbReg(st, nth(2, ins))
-		c1 := func() any { if (alTruthy(xctS(v)) && (!(alTruthy(xctTcFixSlotP(nth(1, ins), v))))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
-		return alValues(alPut(c1, "gs", alPut(alGet(c1, "gs"), nth(1, ins), xctJoin(alGet(alGet(c1, "gs"), nth(1, ins)), v))), xcbTcPathStore(st, nth(1, ins), v), 0, nil)
-	} else if (op == 150) {
-		return alValues(alPut(c, "gs", alPut(alGet(c, "gs"), nth(1, ins), xctJoin(alGet(alGet(c, "gs"), nth(1, ins)), xctConst(nth(2, ins))))), xcbTcPathStore(st, nth(1, ins), xctConst(nth(2, ins))), 0, nil)
+	} else if ((op == 71) || (op == 150)) {
+		off := nth(1, ins)
+		v := func() any { if (op == 71) { return xcbReg(st, nth(2, ins)) }; return xctConst(nth(2, ins)) }()
+		return alValues(xcbTcGsStore(xcbTcStoreCheck(c, off, 8, v, xcbWhere(c, idx)), off, 8, v), xcbTcStorePath(st, off, 8, v), 0, nil)
 	} else if (op == 15) {
 		return alValues(c, xcbSet(st, nth(1, ins), xctPtrAv(alCat("g:", alStr(nth(2, ins))), "obj")), 0, nil)
 	} else if (op == 16) {
@@ -1524,8 +1791,13 @@ func xcbStepSimd(c XaiCfgMap, st any, ins any, idx int64) any {
 			(op == 167) ||
 			(op == 173) ||
 			(op == 112) ||
-			(op == 133)) {
+			(op == 133) ||
+			(op == 214) ||
+			(op == 225) ||
+			(op == 226)) {
 			return []any{xcbReg(st, alWrap((16 + nth(2, ins))))}
+		} else if (op == 220) {
+			return []any{xcbReg(st, d)}
 		} else if alTruthy(xcbFmaP(op)) {
 			return []any{
 				xcbReg(st, d),
@@ -1599,6 +1871,7 @@ func xcbSimdFloatP(op int64) bool {
 			170,
 			175,
 			176,
+			194,
 			198,
 			200,
 			201,
@@ -1606,6 +1879,14 @@ func xcbSimdFloatP(op int64) bool {
 			203,
 			208,
 			209,
+			212,
+			213,
+			214,
+			215,
+			216,
+			223,
+			225,
+			226,
 			184,
 			185,
 		},
@@ -1618,7 +1899,7 @@ func xcbFmaP(op int64) bool {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{110, 125, 161, 162, 175, 176},
+		[]any{110, 125, 161, 162, 175, 176, 215, 216},
 	)
 }
 
@@ -1628,7 +1909,7 @@ func xcbSimdThreeP(op int64) bool {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176},
+		[]any{108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213},
 	)
 }
 
@@ -1671,12 +1952,22 @@ func xcbSimdOpP(op int64) bool {
 				181,
 				192,
 				193,
-				194,
 				195,
 				199,
 				204,
 				205,
 				206,
+				217,
+				218,
+				219,
+				220,
+				221,
+				222,
+				224,
+				239,
+				240,
+				241,
+				242,
 			},
 		)))
 }
@@ -1700,18 +1991,247 @@ func xcbClobber(st any, mask int64, base int64, r int64) any {
 // Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 // Level B (no blind whitelist), whatever the apparent register taint.
 func xcbRtCall(c XaiCfgMap, st any, name string, idx int64) any {
-	c2, r, handled := xctRtApply(c, name, xcbArgAvs(st), alCat(alGet(c, "fn"), "@", alStr(idx)), xcbWhere(c, idx))
+	where := xcbWhere(c, idx)
+	args := xcbArgAvs(st)
+	site := alCat(alGet(c, "fn"), "@", alStr(idx))
+	c2, r, handled := xctRtApply(xcbRtSelfCheck(c, st, name, idx), name, args, site, where)
 	if (!alTruthy(handled)) {
-		return alValues(xctViol(
-			c2,
-			alCat(xcbWhere(c, idx), ": call to unaudited runtime helper ", name, " (fail closed)"),
-		), nil)
+		return alValues(xctViol(c2, alCat(where, ": call to unaudited runtime helper ", name, " (fail closed)")), nil)
 	} else if (r == nil) {
 		return alValues(c2, nil)
 	} else {
 		gset, _, xset, _ := xavCallClobberMasks(name, alGet(c, "rt"), map[any]any{})
-		st2 := xcbClobber(xcbClobber(xcbDropTc(st), gset, 0, 0), xset, 16, 0)
-		return alValues(c2, xcbSetFlags(xcbSet(st2, 0, r), true, nil))
+		st2 := xcbClobber(xcbClobber(xcbDropTcWords(st), gset, 0, 0), xset, 16, 0)
+		c3, st3 := xcbRtUnkWrite(c2, st2, name, args, where)
+		c4, st4, r4 := xcbRtConsume(c3, st3, name, args, r, site, where)
+		return alValues(c4, xcbSetFlags(xcbSet(st4, 0, r4), true, nil))
+	}
+}
+
+// x86-64 runtime helpers read the TCB address back from the self-pointer word gs:[0] for every indexed thread-context
+// access (GC root scans included), so a helper called after a store that may have overwritten that word ("tcself"
+// gone, xcb-tc-self-av) fails closed: it would read and write thread state at an address the model never sees.
+func xcbRtSelfCheck(c XaiCfgMap, st any, name string, idx int64) XaiCfgMap {
+	sv := alGet(alAt(st, 0), "tcself")
+	if ((!(sv == nil)) && (!alTruthy(xctTopLikeP(sv)))) {
+		return c
+	} else {
+		return xctViol(
+			c,
+			alCat(xcbWhere(c, idx), ": runtime helper ", name, " called after a store that may have overwritten the TCB self-pointer gs:[0] (fail closed)"),
+		)
+	}
+}
+
+// Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
+// transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
+func xcbRtWriteAv(name string, args []any) any {
+	kind := xctRtKind(name)
+	if alEqual(kind, "vset") {
+		return xctArg(args, 2)
+	} else if alEqual(kind, "sbpush") {
+		return xctArg(args, 1)
+	} else if (alTruthy(xavStrStartsWithP(name, "rt_fbip_")) &&
+		(alEqual(kind, "vntt") ||
+			alEqual(kind, "vpqmul") ||
+			alEqual(kind, "vecc") ||
+			alEqual(kind, "sbstr"))) {
+		return xctSec()
+	} else {
+		return nil
+	}
+}
+
+// A runtime helper that writes through its first argument (xcb-rt-write-av) writes through a TCB pointer or an
+// unattributed pointer when that argument may be one: (values c st). A TCB pointer makes it a TCB store at an unknown
+// offset (the sink check), and since the helper picks that offset (an index past the block reaches a stack slot or
+// any object) also an unattributed store: every region's field slots are dropped and its bits joined (the "unk"
+// region write) and every stack slot and TCB word ("tcself" included) widened (xcb-unk-store). An unattributed
+// pointer may alias any stack slot or TCB word as a store through it would (xcb-unk-store).
+func xcbRtUnkWrite(c XaiCfgMap, st any, name string, args []any, where string) any {
+	v := xcbRtWriteAv(name, args)
+	a0 := xctArg(args, 0)
+	if (v == nil) {
+		return alValues(c, st)
+	} else if alTruthy(xcaTcP(a0)) {
+		c1 := xcbTcStoreCheck(c, nil, 8, v, where)
+		return xcbUnkStore(xctRgWriteLoop(c1, []any{"unk"}, nil, xctStoreTaint(c1, v), nil), st, v)
+	} else if alTruthy(xavListAnyP(
+		func(id string) bool {
+			return alEqual(id, "unk")
+		},
+		xctBaseIds(a0),
+	)) {
+		return xcbUnkStore(c, st, v)
+	} else {
+		return alValues(c, st)
+	}
+}
+
+// After `rt_fbip_strbuf_to_str` consumed its builder's block in place (xct-rt-sbstr): (values c st r). The block is
+// now the result string plus a tail the allocator may hand out again (and a collection may move or reuse it), so every
+// pointer into the builder's regions this frame still holds is retired (xcb-dangle), and so is every one a field slot
+// holds (xcb-dangle-fld: an object any frame reaches), the regions join "sbfree" so each caller retires its own frame's
+// pointers too (xcb-user-call), and the result is the fresh string region alone. A builder that may be unattributed
+// fails closed. Every other helper returns st and r unchanged.
+func xcbRtConsume(c XaiCfgMap, st any, name string, args []any, r any, site string, where string) (any, any, any) {
+	if (!(alEqual(name, "rt_fbip_strbuf_to_str"))) {
+		return c, st, r
+	} else {
+		all := xctBaseIds(xctArg(args, 0))
+		ids := xavListFold(
+			func(acc []any, id string) []any {
+				if (alEqual(id, "unk") || alEqual(id, "tcb")) {
+					return acc
+				} else {
+					return alCons(id, acc)
+				}
+			},
+			nil,
+			all,
+		)
+		rs := xavListFold(
+			func(acc any, id string) any {
+				if alTruthy(xavListAnyP(
+					func(d string) bool {
+						return alEqual(d, id)
+					},
+					ids,
+				)) {
+					return acc
+				} else {
+					return alPut(acc, id, true)
+				}
+			},
+			alPut(map[any]any{}, site, true),
+			mapKeys(xctRs(r)),
+		)
+		return xcbDangleFld(
+			func() any {
+				if alTruthy(xavListAnyP(
+					func(id string) bool {
+						return alEqual(id, "unk")
+					},
+					all,
+				)) {
+					return xctViol(c, alCat(where, ": ", name, " consumes a builder of unattributed region (fail closed)"))
+				} else {
+					return c
+				}
+			}(),
+			ids,
+		), xcbSbfreeAdd(xcbDangle(st, ids), ids), xctWithRs(r, rs, nil)
+	}
+}
+
+// Retire every pointer into regions ids that st holds (registers, path-tracked TCB words and frame slots): it gains
+// the unattributed region, so a load through it reads secret and a store through it may reach anything.
+func xcbDangle(st any, ids XaiStrList) any {
+	if (ids == nil) {
+		return st
+	} else {
+		return []any{xcbDangleMap(alAt(st, 0), ids), alAt(st, 1), xcbDangleMap(alAt(st, 2), ids), alAt(st, 3)}
+	}
+}
+
+// Retire every pointer into regions ids that a live field slot holds (xcb-dangle-map over each tracked object of
+// c["fld"]: rt_alloc, inline bump and entry struct objects), bumping "sver" when a slot changes so the rounds rerun
+// every load that read it. The slots are flow-insensitive, so loads before the consumption see the retired value too.
+func xcbDangleFld(c XaiCfgMap, ids XaiStrList) XaiCfgMap {
+	if (ids == nil) {
+		return c
+	} else {
+		return xavListFold(
+			func(acc XaiCfgMap, id string) XaiCfgMap {
+				if (!(alTruthy(xctFldLiveP(acc, id)))) {
+					return acc
+				} else {
+					m := alGet(alGet(acc, "fld"), id)
+					m2 := xcbDangleMap(m, ids)
+					if alEqual(xcbSerMap(m), xcbSerMap(m2)) {
+						return acc
+					} else {
+						return alNarrow[XaiCfgMap](alPut(alPut(acc, "fld", alPut(alGet(acc, "fld"), id, m2)), "sver", alWrap((alMapGetOr(acc, "sver", 0) + 1))))
+					}
+				}
+			},
+			c,
+			mapKeys(alGet(c, "fld")),
+		)
+	}
+}
+
+// xcb-dangle over one register or slot map ("sbfree" itself is kept); "unk" among ids matches every pointer.
+func xcbDangleMap(m XctAmap, ids XaiStrList) XctAmap {
+	return xavListFold(
+		func(acc XctAmap, k any) XctAmap {
+			v := alGet(m, k)
+			if ((!(alEqual(k, "sbfree"))) &&
+				(!(xctRs(v) == nil)) &&
+				alTruthy(xavListAnyP(
+					func(id string) bool {
+						return (alEqual(id, "unk") || alHas(xctRs(v), id))
+					},
+					ids,
+				))) {
+				return alNarrow[XctAmap](alPut(acc, k, xctWithRs(v, xctRsAddUnk(xctRs(v)), xctSo(v))))
+			} else {
+				return acc
+			}
+		},
+		m,
+		mapKeys(m),
+	)
+}
+
+// Empty "sbfree" set (regions whose blocks this activation consumed): the dummy region "-" keeps it a pointer-like
+// region set, so a join is the union.
+func xcbSbfree0() any {
+	return xctMk(nil, 0, 0, nil, nil, alPut(map[any]any{}, "-", true), nil)
+}
+
+// The regions of st's "sbfree" set, "-" excluded.
+func xcbSbfreeIds(st any) XaiStrList {
+	v := alGet(alAt(st, 0), "sbfree")
+	if (v == nil) {
+		return nil
+	} else {
+		return xavListFold(
+			func(acc []any, id string) []any {
+				if alEqual(id, "-") {
+					return acc
+				} else {
+					return alCons(id, acc)
+				}
+			},
+			nil,
+			mapKeys(xctRs(v)),
+		)
+	}
+}
+
+// Add regions ids to st's "sbfree" set.
+func xcbSbfreeAdd(st any, ids XaiStrList) any {
+	if (ids == nil) {
+		return st
+	} else {
+		v := alMapGetOr(alAt(st, 0), "sbfree", xcbSbfree0())
+		return []any{
+			alPut(alAt(st, 0), "sbfree", xctWithRs(
+				v,
+				xavListFold(
+					func(acc any, id string) any {
+						return alPut(acc, id, true)
+					},
+					xctRs(v),
+					ids,
+				),
+				nil,
+			)),
+			alAt(st, 1),
+			alAt(st, 2),
+			alAt(st, 3),
+		}
 	}
 }
 
@@ -1737,12 +2257,14 @@ func xcbRebase(m XctAmap, delta int64, floor any) XctAmap {
 
 // Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
 // offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
-// (rsp = 4 on x86-64, sp = 31 on AArch64).
+// (rsp = 4 on x86-64, sp = 31 on AArch64). The callee starts with an empty "sbfree" set; the builders it consumed
+// (xcb-rt-consume) retire the pointers to them in this frame's slots (its registers come back retired) and join this
+// activation's set.
 func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, idx int64) (any, any) {
 	spk := alMapGetOr(c, "spreg", 4)
 	cregs := xcbRebase(alAt(st, 0), alWrap((0 - entryOff)), nil)
 	cst := []any{
-		alPut(cregs, spk, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(alPut(cregs, spk, xctMk(nil, 0, 0, nil, nil, nil, 0)), "sbfree", xcbSbfree0()),
 		[]any{true, nil, nil},
 		map[any]any{},
 		map[any]any{},
@@ -1756,16 +2278,35 @@ func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, id
 			entryOff,
 			func() any { if alTruthy(tailP) { return nil }; return xctSo(xcbReg(st, spk)) }(),
 		)
-		regs := func() any { if alTruthy(tailP) { return back }; return alPut(back, spk, xcbReg(st, spk)) }()
-		return c2, xcbAfterCall(c2, []any{regs, []any{true, nil, nil}, alAt(st, 2), map[any]any{}})
+		regs := alPut(func() any { if alTruthy(tailP) { return back }; return alPut(back, spk, xcbReg(st, spk)) }(), "sbfree", alMapGetOr(alAt(st, 0), "sbfree", xcbSbfree0()))
+		fr := xcbSbfreeIds(ex)
+		return c2, xcbAfterCall(
+			c2,
+			xcbSbfreeAdd(
+				[]any{regs, []any{true, nil, nil}, xcbDangleMap(alAt(st, 2), fr), map[any]any{}},
+				fr,
+			),
+		)
 	}
 }
 
-// Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
-// slot may have been overwritten with secret data.
+// Caller slots after a module call: once any store went through an unattributed pointer ("unkwr"), a callee may have
+// overwritten any caller slot, so each is joined with what xcb-unk-store joins into the storing frame: no known bits,
+// secret taint once such a store was secret ("unkst"), the unattributed region once one stored a pointer ("unkptr").
 func xcbAfterCall(c XaiCfgMap, st any) any {
-	if alTruthy(alGet(c, "unkst")) {
-		return xcbTaintSlots(st, xctSec())
+	if (alTruthy(alGet(c, "unkwr")) || alTruthy(alGet(c, "unkst"))) {
+		return xcbTaintSlots(
+			st,
+			xctMk(
+				alGet(c, "unkst"),
+				0,
+				0,
+				nil,
+				nil,
+				func() any { if alTruthy(alGet(c, "unkptr")) { return xctUnkRs() }; return nil }(),
+				nil,
+			),
+		)
 	} else {
 		return st
 	}
@@ -2092,7 +2633,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139},
+		[]any{52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139},
 	)) {
 		return xcbStepUnary(c, st, ins, idx)
 	} else if alTruthy(xavListAnyP(
@@ -2118,6 +2659,8 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 			190,
 			196,
 			197,
+			210,
+			211,
 			81,
 			95,
 			96,
@@ -2203,7 +2746,8 @@ func xcbWalk(c XaiCfgMap, st any, i int64, start int64) XaiCfgMap {
 			start,
 		)
 	} else {
-		c2, st2, ctl, tgt := func() any { if alEqual(alGet(c, "arch"), "a64") { return xcaStep(c, st, alAt(iv, i), i) }; return xcbStep(c, st, alAt(iv, i), i) }()
+		c2, st1, ctl, tgt := func() any { if alEqual(alGet(c, "arch"), "a64") { return xcaStep(c, st, alAt(iv, i), i) }; return xcbStep(c, st, alAt(iv, i), i) }()
+		st2 := xcbHpFreshNorm(c, st, st1, alAt(iv, i), i)
 		if (ctl == 0) {
 			return xcbWalk(c2, st2, alWrap((i + 1)), start)
 		} else if (ctl == 1) {
@@ -2336,10 +2880,57 @@ func xcbRounds(c XaiCfgMap, lbl string, st any, n int64) XaiCfgMap {
 	}
 }
 
-// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
-// extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
-// of inline-allocated objects, every other register public, rsp at offset 0.
-func xcbEntryState(avs []any) any {
+// True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers).
+func xcbFpParamP(p any) bool {
+	ty := func() any { if (pairp(p) && pairp(alTail(p))) { return xavAirTypeStr(nth(1, p)) }; return "unknown" }()
+	return (alEqual(ty, "f64") || alEqual(ty, "f32"))
+}
+
+// Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+// (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+func xcbBindTypedArgs(regs XctAmap, grs []any, frs []any, ps any, avs []any) XctAmap {
+	if (avs == nil) {
+		return regs
+	} else if (pairp(ps) && alTruthy(xcbFpParamP(alHead(ps)))) {
+		if (frs == nil) {
+			return regs
+		} else {
+			return xcbBindTypedArgs(
+				alPut(regs, alHead(frs), alHead(avs)),
+				grs,
+				alTail(frs),
+				alTail(ps),
+				alTail(avs),
+			)
+		}
+	} else if (grs == nil) {
+		return regs
+	} else {
+		return xcbBindTypedArgs(
+			alPut(regs, alHead(grs), alHead(avs)),
+			alTail(grs),
+			frs,
+			func() any { if pairp(ps) { return alTail(ps) }; return nil }(),
+			alTail(avs),
+		)
+	}
+}
+
+// True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count.
+func xcbMixedOverflowP(ps any, nreg int64, ng int64, nf int64) bool {
+	if (ps == nil) {
+		return ((nf > 8) || ((nf > 0) && (ng > nreg)))
+	} else if alTruthy(xcbFpParamP(alHead(ps))) {
+		return xcbMixedOverflowP(alTail(ps), nreg, ng, alWrap((nf + 1)))
+	} else {
+		return xcbMixedOverflowP(alTail(ps), nreg, alWrap((ng + 1)), nf)
+	}
+}
+
+// Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+// parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0,
+// "tcself" (gs:[0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
+func xcbEntryState(avs []any, ps any) any {
 	regs := xavListFold(
 		func(acc XctAmap, r int64) XctAmap {
 			return alNarrow[XctAmap](alPut(acc, r, xctPub()))
@@ -2380,9 +2971,10 @@ func xcbEntryState(avs []any) any {
 		},
 	)
 	argr := []any{7, 6, 2, 1, 8, 9}
-	regs2 := xcbBindArgRegs(regs, argr, avs)
+	fpr := []any{16, 17, 18, 19, 20, 21, 22, 23}
+	regs2 := xcbBindTypedArgs(regs, argr, fpr, ps, avs)
 	return []any{
-		alPut(alPut(regs2, 12, xctHpAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(alPut(alPut(alPut(regs2, 12, xctHpEntryAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)), "tcself", xcaTcAv()), "sbfree", xcbSbfree0()),
 		[]any{nil, nil, nil},
 		map[any]any{},
 		map[any]any{},
@@ -2481,6 +3073,8 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 		return alValues(nil, func() any { if (rerr == nil) { return alCat("MIR function not found: ", want) }; return rerr }(), nil)
 	} else if ((!(byAir == nil)) && (!(xavListLen(labels) == xavListLen(lnames)))) {
 		return alValues(nil, alCat("AIR-L/MIR function count mismatch (", alStr(xavListLen(lnames)), " vs ", alStr(xavListLen(labels)), "): cannot map ", want, " to its MIR label"), nil)
+	} else if ((!(f == nil)) && alTruthy(xcbMixedOverflowP(nth(2, f), xcbNreg(arch), 0, 0))) {
+		return alValues(nil, alCat(want, ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), nil)
 	} else if (alTruthy(xavListAnyP(
 			func(i any) bool {
 				return (i >= xcbNreg(arch))
@@ -2503,21 +3097,11 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 				arch,
 			),
 		)
+		ps := func() any { if (f == nil) { return nil }; return nth(2, f) }()
 		c1a, avs := xctEntryArgsLoop(c0, kinds, 0, idxs, ovr, nil)
 		c1 := xcbSeedExtraArgs(c1a, avs, 0, xcbNreg(arch))
-		viols := reverse(
-			alGet(xcbRounds(
-				c1,
-				lbl,
-				xcbSeedTcArgs(
-					func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
-					avs,
-					0,
-					xcbNreg(arch),
-				),
-				0,
-			), "viol"),
-		)
+		est := func() any { if alEqual(arch, "a64") { return xcaEntryState(avs, ps) }; return xcbEntryState(avs, ps) }()
+		viols := reverse(alGet(xcbRounds(c1, lbl, xcbSeedTcArgs(est, avs, 0, xcbNreg(arch)), 0), "viol"))
 		return alValues((viols == nil), func() any { if (viols == nil) { return "OK" }; return alHead(viols) }(), viols)
 	}
 }
@@ -2634,16 +3218,23 @@ func xcbReadDump(path string) (any, any, any) {
 }
 
 // Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
-// (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
+// (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model. A
+// `-v2` root (xav-mir-dump-root-info) must carry the evidence element on every entry, which is then stripped.
 func xcbSplitDump(form any) any {
+	ri := func() any { if pairp(form) { return xavMirDumpRootInfo(alHead(form)) }; return nil }()
 	if (!pairp(form)) {
 		return alValues(nil, nil, nil, "dump root must be a list", "x64")
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
 		return alValues(true, form, nil, nil, "x64")
-	} else if (alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") && (xavListLen(form) == 5)) {
-		return alValues(true, nth(3, form), nth(4, form), nil, "x64")
-	} else if (alEqual(xavAirId(alHead(form)), "xa-air-a64-mir-dump") && (xavListLen(form) == 5)) {
-		return alValues(true, nth(3, form), nth(4, form), nil, "a64")
+	} else if (pairp(ri) && alEqual(alHead(ri), "x64") && (xavListLen(form) == 6)) {
+		return alValues(nil, nil, nil, "rt-air-v1 requires linked-image verification with --image", "x64")
+	} else if (pairp(ri) && alTruthy(xavMirDumpLenOkP(ri, form))) {
+		ee := xavMirDumpEvErr(nth(1, ri), nth(4, form))
+		if (ee == nil) {
+			return alValues(true, nth(3, form), xavMirDumpStripEvFns(nth(4, form)), nil, nth(0, ri))
+		} else {
+			return alValues(nil, nil, nil, ee, nth(0, ri))
+		}
 	} else {
 		return alValues(nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 	}

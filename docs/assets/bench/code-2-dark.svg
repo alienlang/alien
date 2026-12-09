@@ -11,13 +11,13 @@
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="96.0" width="4.1" height="11.0" rx="4" fill="#94a3b8"/>
   <text x="16.0" y="127.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien -O1 (static, 0 libc)</text>
-  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">354.7 KB</text>
+  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">355.6 KB</text>
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="134.0" width="22.2" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="134.0" width="22.3" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien -O2 (static, 0 libc)</text>
-  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">384.2 KB</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">380.8 KB</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="172.0" width="24.1" height="11.0" rx="4" fill="#5eead4"/>
+  <rect x="16.0" y="172.0" width="23.9" height="11.0" rx="4" fill="#5eead4"/>
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go (go1.27.3, dynamic, 1 lib)</text>
   <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">5.65 MB</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>

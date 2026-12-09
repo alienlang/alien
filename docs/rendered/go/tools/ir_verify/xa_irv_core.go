@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -1495,15 +1495,16 @@ func xavBuildMaskMapLoop[K any, V any](xs []K, mask V, m map[K]V) map[K]V {
 	)
 }
 
-// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 // in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-// `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 func xavRtI64UnboxP(tgt any) any {
 	return (alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_w1d_in_nursery") ||
 		alEqual(tgt, "rt_w1d_strbuf_writable") ||
-		alEqual(tgt, "rt_w1d_vec_writable"))
+		alEqual(tgt, "rt_w1d_vec_writable") ||
+		(xavAmirVecScratchSize(tgt) > 0))
 }
 
 // Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
@@ -1590,13 +1591,21 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_b_bytes_byte",
 			"rt_b_bytes_find_non_ascii",
 			"rt_b_bytes_find_byte_in",
+			"rt_b_crc32_ieee_str",
+			"rt_b_crc32_ieee_u8_vec",
+			"rt_b_adler32_update",
+			"rt_b_adler32_combine",
 			"rt_b_bytes_find_json_special",
 			"rt_b_bytes_skip_json_ws",
+			"rt_b_bytes_find_html_special",
 			"rt_w1d_strbuf_writable",
 			"rt_w1d_in_nursery",
 			"rt_w1d_vec_writable",
 			"rt_b_i32_vec_ref",
 			"rt_b_u8_vec_ref",
+			"rt_b_u8_vec_u16_at",
+			"rt_b_u8_vec_u32_at",
+			"rt_b_u8_vec_u56_at",
 			"rt_b_u8_vec_find",
 			"rt_b_u8_vec_sum",
 			"rt_b_nth",
@@ -1627,6 +1636,7 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_ryu_ent_mv",
 			"rt_slice_chk",
 			"rt_sha256_blocks_shani",
+			"rt_sha1_blocks_shani",
 			"rt_ffi_find_json_special",
 			"rt_ffi_skip_json_ws",
 			"rt_ffi_span_eq",
@@ -1839,6 +1849,9 @@ func xavRtXmmPreserveSet() XaiStrSet {
 			"rt_b_u8_vec_make",
 			"rt_b_u8_vec_from_list",
 			"rt_b_u8_vec_ref",
+			"rt_b_u8_vec_u16_at",
+			"rt_b_u8_vec_u32_at",
+			"rt_b_u8_vec_u56_at",
 			"rt_b_u8_vec_set",
 			"rt_fbip_u8_vec_set",
 			"rt_b_u8_vec_sum",
@@ -2081,6 +2094,8 @@ func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) (int64, in
 		return 4038, 1, 0, 0
 	} else if alHas(xmmPart, lbl) {
 		return 4038, 1, alGet(xmmPart, lbl), 0
+	} else if (xavAmirVecScratchSize(lbl) > 0) {
+		return 4038, 65537, 65535, 0
 	} else {
 		return 4038, 1, 65535, 0
 	}
@@ -2102,6 +2117,62 @@ func xavI64OkP(x any) bool {
 		(!f64p(x)) &&
 		(x >= -9223372036854775808) &&
 		(x <= alBigInt("18446744073709551615")))
+}
+
+// Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+func xavCheckFpxInst(ins any, fnName string, idx int64, op int64, alen int64) *string {
+	s := xavI2(ins)
+	u := xavI3(ins)
+	ok := alAnd(
+		xavRegOkP(xavI1(ins)),
+		func() any {
+			return func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 215, 216:
+					return alAnd(
+						(alen == 4),
+						func() any {
+							return alAnd(xavRegOkP(s), func() any { return xavRegOkP(u) })
+						},
+					)
+				case 220:
+					return alAnd(
+						(alen == 3),
+						func() any {
+							return alAnd(fixnump(s), func() any { return ((s >= 0) && (s <= 255)) })
+						},
+					)
+				case 221, 223:
+					return alAnd(
+						(alen == 4),
+						func() any {
+							return alAnd(
+								xavRegOkP(s),
+								func() any {
+									return alAnd(fixnump(u), func() any { return ((u >= 0) && (u <= 255)) })
+								},
+							)
+						},
+					)
+				case 226:
+					return alAnd(
+						(alen == 4),
+						func() any {
+							return alAnd(xavRegOkP(s), func() any { return alAnd(fixnump(u), func() any { return (u == 0) }) })
+						},
+					)
+				default:
+					return alAnd((alen == 3), func() any { return xavRegOkP(s) })
+				}
+			}()
+		},
+	)
+	if alTruthy(ok) {
+		return nil
+	} else {
+		return alCat(fnName, "@", alStr(idx), ": invalid numeric SIMD operand in op ", alStr(op))
+	}
 }
 
 // Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
@@ -2240,7 +2311,7 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid mov-ripr operand")
 		}
-	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207:
+	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207, 235, 236, 238:
 		if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
 			return nil
 		} else {
@@ -2252,7 +2323,7 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid push-i imm32")
 		}
-	case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105:
+	case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 227, 228, 229, 230, 231, 232, 233, 234, 237:
 		if (alen == 1) {
 			return nil
 		} else {
@@ -2368,7 +2439,7 @@ func xavCheckInstOperandsB(ins any, fnName string, idx int64, op any, alen int64
 			return alCat(fnName, "@", alStr(idx), ": invalid imul-rri operand")
 		}
 	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131:
-		if ((alen == 4) &&
+		if (((alen == 4) || ((alen == 5) && ((op == 110) || (op == 125)) && alEqual(nth(4, ins), 0))) &&
 			alTruthy(xavRegOkP(nth(1, ins))) &&
 			alTruthy(xavRegOkP(nth(2, ins))) &&
 			alTruthy(xavRegOkP(nth(3, ins)))) {
@@ -2430,22 +2501,29 @@ func xavInstNeedsUbndP(ins []any, op int64) bool {
 		return alEqual(xavI1(ins), 216)
 	} else if (((op == 5) || (op == 6)) && pairp(alTail(ins)) && pairp(alTail(alTail(ins)))) {
 		tgt := xavI2(ins)
-		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))
+		return (stringp(tgt) &&
+			(alEqual(tgt, "rt_call_clo") ||
+				alEqual(tgt, "rt_f16_widen_v") ||
+				alTruthy(xavRtVariadicNameP(tgt))))
 	} else if (((op == 7) || (op == 8) || (op == 9)) && pairp(alTail(ins))) {
 		tgt := xavI1(ins)
-		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))
+		return (stringp(tgt) &&
+			(alEqual(tgt, "rt_call_clo") ||
+				alEqual(tgt, "rt_f16_widen_v") ||
+				alTruthy(xavRtVariadicNameP(tgt))))
 	} else {
 		return nil
 	}
 }
 
 // True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
-// (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+// (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
+// GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 // local
 func xavInstNeedsPtr60P(ins []any, op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
+	case 10, 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
 		return true
 	case 31:
 		return (pairp(alTail(ins)) &&
@@ -2679,6 +2757,411 @@ func xavBlockSuccs(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []a
 		} else {
 			return alValues(fall, nil, nil)
 		}
+	}
+}
+
+// Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+// function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+func xavX64LowerEdges() []any {
+	return []any{
+		[]any{
+			"l.sdiv",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_div_zero"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"l.udiv",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_div_zero"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"l.srem",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_div_zero"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"l.urem",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_div_zero"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"l.alloc",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_alloc"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"l.alloc.fill",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_alloc"}, []any{alSym("call"), "rt_rem_slot"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"l.store.wb",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_rem_slot"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.clo.new",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_alloc_clo"}, []any{alSym("call"), "rt_rem_slot"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"call.clo",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_call_clo"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.mv.call",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_call_clo"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.arena.enter",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_arena_enter"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.arena.exit",
+			alSym("one-value"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_arena_exit"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.arena.exit",
+			alSym("multi-value"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_arena_exit_mv"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.catch.enter",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_catch_depth"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"call.rt",
+			alSym("rt-in-nursery-1x1"),
+			[]any{alSym("add")},
+			[]any{alSym("remove"), []any{alSym("call"), "rt_w1d_in_nursery"}},
+		},
+		[]any{
+			"call.rt",
+			alSym("rt-vec-writable-1x1"),
+			[]any{alSym("add")},
+			[]any{alSym("remove"), []any{alSym("call"), "rt_w1d_vec_writable"}},
+		},
+		[]any{
+			"br",
+			alSym("fused-writable-probe"),
+			[]any{alSym("add")},
+			[]any{
+				alSym("remove"),
+				[]any{alSym("call"), "rt_w1d_in_nursery"},
+				[]any{alSym("call"), "rt_w1d_vec_writable"},
+			},
+		},
+		[]any{
+			"tailcall.clo",
+			alSym("unguarded"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_call_clo"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"tailcall.clo",
+			alSym("guarded"),
+			[]any{
+				alSym("add"),
+				[]any{alSym("call"), "rt_call_clo"},
+				[]any{alSym("tail"), "rt_tail_guard"},
+				[]any{alSym("call"), "rt_tail_guard_chk"},
+			},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"tailcall",
+			alSym("self-unguarded"),
+			[]any{alSym("add")},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"tailcall",
+			alSym("guarded"),
+			[]any{alSym("add"), []any{alSym("addr"), "F"}, []any{alSym("tail"), "rt_tail_guard"}},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"tailcall.u",
+			alSym("self-unguarded"),
+			[]any{alSym("add")},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"tailcall.u",
+			alSym("guarded"),
+			[]any{alSym("add"), []any{alSym("addr"), "F"}, []any{alSym("tail"), "rt_tail_guard"}},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"tailcall.rt",
+			alSym("self-unguarded"),
+			[]any{alSym("add")},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"tailcall.rt",
+			alSym("guarded"),
+			[]any{alSym("add"), []any{alSym("addr"), "F"}, []any{alSym("tail"), "rt_tail_guard"}},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"tailcall.rt",
+			alSym("variadic"),
+			[]any{alSym("add"), []any{alSym("call"), "F"}, []any{alSym("call"), "rt_tail_guard_chk"}},
+			[]any{alSym("remove"), []any{alSym("tail"), "F"}},
+		},
+		[]any{
+			"trap",
+			alSym("type"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_type"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("pair"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_pair"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("int"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_not_num"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("i64"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_i64_val"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("bounds"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_prim_oob"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("arity"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_arity"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("overflow"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_i64raw_ovf"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("cap"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_sb_cap_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("stack"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_sb_stack_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("fuel"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_sandbox_fuel_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("oom"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_gc_oom"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("user"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_b_error"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"unreachable",
+			alSym("always"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_type"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.catch-ret",
+			alSym("values-0-1"),
+			[]any{alSym("add"), []any{alSym("tail"), "rt_unwind_return"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"h.catch-ret",
+			alSym("values-n"),
+			[]any{
+				alSym("add"),
+				[]any{alSym("cjmp"), "rt_unwind_return"},
+				[]any{alSym("call"), "rt_arena_unwind_to"},
+			},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			[]any{alSym("fn"), alSym("prologue")},
+			alSym("stack-guard"),
+			[]any{alSym("add"), []any{alSym("cjmp"), "rt_sb_stack_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			[]any{alSym("fn"), alSym("prologue")},
+			alSym("frame-above-i32"),
+			[]any{alSym("add"), []any{alSym("tail"), "rt_sb_stack_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			[]any{alSym("fn"), alSym("prologue")},
+			alSym("sandbox-fuel"),
+			[]any{alSym("add"), []any{alSym("cjmp"), "rt_sandbox_fuel_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			[]any{alSym("fn"), alSym("loop-header")},
+			alSym("sandbox-fuel-frameless"),
+			[]any{alSym("add"), []any{alSym("cjmp"), "rt_sandbox_fuel_err"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			[]any{alSym("fn"), alSym("loop-header")},
+			alSym("sandbox-fuel-framed"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_sandbox_fuel_err"}},
+			[]any{alSym("remove")},
+		},
+	}
+}
+
+// Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+// `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+func xavX64LowerEdgeNonEdges() []any {
+	return []any{
+		"rt_sigaction",
+		"rt_err_",
+		"rt_arena_",
+		"rt_fatal_str",
+		"rt_prim_oob_val",
+		"rt_map_get_str_range",
+		"rt_ffi_memset",
+		"rt_equal_bool",
+		"rt_b_recv_stash_put",
+		"rt_b_map_has_sym_raw",
+		"rt_b_map_has_raw",
+		"rt_b_map_has",
+		"rt_b_map_get_sym_raw",
+		"rt_b_map_get_raw",
+		"rt_b_map_get",
+		"rt_b_fx_sub",
+		"rt_b_fx_mul",
+		"rt_b_fx_mod",
+		"rt_b_fx_div",
+		"rt_b_fx_add",
+		"rt_b_equal",
+		"rt_w1d_strbuf_writable",
+		"rt_w2s_jit_init_freeze",
+		"rt_sha1_blocks_shani",
+	}
+}
+
+// RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
+func xavX64LowerEdgeDataSyms() []any {
+	return []any{"rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"}
+}
+
+// True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
+// local
+func xavX64EdgeOkP(e any) bool {
+	return (pairp(e) &&
+		(xavListLen(e) == 2) &&
+		stringp(nth(1, e)) &&
+		(alEq(alHead(e), alSym("call")) ||
+			alEq(alHead(e), alSym("tail")) ||
+			alEq(alHead(e), alSym("cjmp")) ||
+			alEq(alHead(e), alSym("addr"))))
+}
+
+// True when every element of `es` is a well-formed edge.
+// local
+func xavX64EdgesOkP(es any) bool {
+	if (es == nil) {
+		return true
+	} else if alTruthy(xavX64EdgeOkP(alHead(es))) {
+		return xavX64EdgesOkP(alTail(es))
+	} else {
+		return nil
+	}
+}
+
+// First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed.
+func xavX64LowerEdgesErr(rows []any) string {
+	if (rows == nil) {
+		return ""
+	} else {
+		r := alHead(rows)
+		if (pairp(r) &&
+			(xavListLen(r) == 4) &&
+			(stringp(nth(0, r)) || pairp(nth(0, r))) &&
+			symbolp(nth(1, r)) &&
+			pairp(nth(2, r)) &&
+			alEq(alHead(nth(2, r)), alSym("add")) &&
+			alTruthy(xavX64EdgesOkP(alTail(nth(2, r)))) &&
+			pairp(nth(3, r)) &&
+			alEq(alHead(nth(3, r)), alSym("remove")) &&
+			alTruthy(xavX64EdgesOkP(alTail(nth(3, r)))) &&
+			(pairp(alTail(nth(2, r))) || pairp(alTail(nth(3, r))))) {
+			return xavX64LowerEdgesErr(alTail(rows))
+		} else {
+			return alCat("malformed x86-64 lowering edge row: ", alStr(r))
+		}
+	}
+}
+
+// Callee names of every edge in `es` onto `acc`.
+// local
+func xavX64EdgeNames(es any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else {
+		return xavX64EdgeNames(alTail(es), alCons(nth(1, alHead(es)), acc))
+	}
+}
+
+// Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan.
+func xavX64LowerEdgeNames(rows []any, acc any) []any {
+	if (rows == nil) {
+		return append(acc, xavX64LowerEdgeNonEdges(), xavX64LowerEdgeDataSyms())
+	} else {
+		return xavX64LowerEdgeNames(
+			alTail(rows),
+			xavX64EdgeNames(
+				alTail(nth(2, alHead(rows))),
+				xavX64EdgeNames(alTail(nth(3, alHead(rows))), acc),
+			),
+		)
 	}
 }
 

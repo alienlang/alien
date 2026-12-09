@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 6 structs | 21 effectful]
+// [Alien pure view (go) | 83 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 package acr_raft_store
 
@@ -428,12 +428,12 @@ func decU32(s string, off int64) int64 {
 	return (alWrap(alShl(alAt(s, off), 24)) | (alWrap(alShl(alAt(s, alWrap((off + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 8)) | alAt(s, alWrap((off + 3))))))
 }
 
-// Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off.
+// Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
 // local
-func decI64(s string, off int64) int64 {
+func decU60(s string, off int64) int64 {
 	hi := decU32(s, off)
 	lo := decU32(s, alWrap((off + 4)))
-	if ((hi == 4294967295) && (lo == 4294967295)) {
+	if (hi >= 268435456) {
 		return -1
 	} else {
 		return (alWrap(alShl(hi, 32)) | lo)
@@ -479,7 +479,7 @@ func encVoters(vs []int64) string {
 	return alCat(encU32(alLen(vs)), encI64List(vs, nil))
 }
 
-// Decode count i64 voter IDs starting at off.
+// Decode count non-negative 60-bit voter IDs starting at off.
 // local
 func decVotersLoop(s string, off int64, end int64, rem int64, acc []int64) *struct{ Head []int64; Tail int64 } {
 	if (rem == 0) {
@@ -487,7 +487,12 @@ func decVotersLoop(s string, off int64, end int64, rem int64, acc []int64) *stru
 	} else if (alWrap((off + 8)) > end) {
 		return nil
 	} else {
-		return decVotersLoop(s, alWrap((off + 8)), end, alWrap((rem - 1)), alCons(decI64(s, off), acc))
+		vid := decU60(s, off)
+		if (vid < 0) {
+			return nil
+		} else {
+			return decVotersLoop(s, alWrap((off + 8)), end, alWrap((rem - 1)), alCons(vid, acc))
+		}
 	}
 }
 
@@ -533,17 +538,17 @@ func tagFromStr(s string) AlSym {
 	}
 }
 
-// Decode one WalEntry at off within [off, end).
+// Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
 // local
 func decWalEntry(s string, off int64, end int64) *struct{ Head WalEntry; Tail int64 } {
 	if (alWrap((off + 18)) > end) {
 		return nil
 	} else {
-		tm := decI64(s, off)
-		idx := decI64(s, alWrap((off + 8)))
+		tm := decU60(s, off)
+		idx := decU60(s, alWrap((off + 8)))
 		tlen := decU16(s, alWrap((off + 16)))
 		tEnd := alWrap((alWrap((off + 18)) + tlen))
-		if (tEnd > end) {
+		if ((tm < 0) || (idx < 1) || (tEnd > end)) {
 			return nil
 		} else {
 			kr := decStr(s, tEnd, end)
@@ -644,11 +649,11 @@ func decMetaBody(s string, off int64, end int64) *[]any {
 	if (alWrap((off + 17)) > end) {
 		return nil
 	} else {
-		tm := decI64(s, off)
+		tm := decU60(s, off)
 		hv := alAt(s, alWrap((off + 8)))
-		vf := decI64(s, alWrap((off + 9)))
+		vf := decU60(s, alWrap((off + 9)))
 		vr := decVoters(s, alWrap((off + 17)), end)
-		if ((vr == nil) || (hv > 1)) {
+		if ((vr == nil) || (tm < 0) || (hv > 1) || ((hv == 1) && (vf < 0))) {
 			return nil
 		} else {
 			return []any{tm, func() any { if (hv == 1) { return vf }; return nil }(), alHead(vr), alTail(vr)}
@@ -874,17 +879,40 @@ func makeReplayacc(term int64, votedFor *int64, voters []int64, log map[int64]Wa
 	return ReplayAcc{Term: term, VotedFor: votedFor, Voters: voters, Log: log, LastIdx: lastIdx}
 }
 
-// Drop entries with index > keep-idx from log map.
+// Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
 // local
-func dropAfterLoop(m map[int64]WalEntry, idx int64, hi int64) map[int64]WalEntry {
+func dropAfterKeys(ks []int64, m map[int64]WalEntry, keep int64) map[int64]WalEntry {
+	if (ks == nil) {
+		return m
+	} else {
+		k := alHead(ks)
+		return dropAfterKeys(alTail(ks), func() any { if (k > keep) { return alDel(m, k) }; return m }(), keep)
+	}
+}
+
+// Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+// local
+func dropAfterDense(m map[int64]WalEntry, idx int64, hi int64) map[int64]WalEntry {
 	if (idx > hi) {
 		return m
 	} else {
-		return dropAfterLoop(
+		return dropAfterDense(
 			func() any { if alHas(m, idx) { return alDel(m, idx) }; return m }(),
 			alWrap((idx + 1)),
 			hi,
 		)
+	}
+}
+
+// Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+// local
+func dropAfter(m map[int64]WalEntry, keep int64, hi int64) map[int64]WalEntry {
+	if (hi <= keep) {
+		return m
+	} else if (alWrap((hi - keep)) <= alLen(m)) {
+		return dropAfterDense(m, alWrap((keep + 1)), hi)
+	} else {
+		return dropAfterKeys(mapKeys(m), m, keep)
 	}
 }
 
@@ -936,12 +964,16 @@ func applyWalBody(acc ReplayAcc, body string) *ReplayAcc {
 			if (!(n == 9)) {
 				return nil
 			} else {
-				keep := decI64(body, 1)
-				m1 := dropAfterLoop(replayaccLog(acc), alWrap((keep + 1)), replayaccLastIdx(acc))
-				return replayaccWithLastIdx(
-					replayaccWithLog(acc, m1),
-					func() any { if (keep < replayaccLastIdx(acc)) { return keep }; return replayaccLastIdx(acc) }(),
-				)
+				keep := decU60(body, 1)
+				if (keep < 0) {
+					return nil
+				} else {
+					m1 := dropAfter(replayaccLog(acc), keep, replayaccLastIdx(acc))
+					return replayaccWithLastIdx(
+						replayaccWithLog(acc, m1),
+						func() any { if (keep < replayaccLastIdx(acc)) { return keep }; return replayaccLastIdx(acc) }(),
+					)
+				}
 			}
 		} else {
 			return nil
@@ -1014,7 +1046,7 @@ func validWalBodyP(body string) bool {
 				return ((!(er == nil)) && (alTail(er) == n))
 			}
 		} else if (typ == 3) {
-			return (n == 9)
+			return ((n == 9) && (decU60(body, 1) >= 0))
 		} else {
 			return nil
 		}
@@ -1160,18 +1192,100 @@ func replayWalLoop(data string, off int64, n int64, prevCrc int64, acc ReplayAcc
 	}
 }
 
-// Collect chronological WalEntry list for indices in (snap-idx, last-idx].
+// Collect map keys strictly greater than snap-idx.
 // local
-func collectPostSnap(m map[int64]WalEntry, idx int64, hi int64, acc []WalEntry) []WalEntry {
+func postSnapKeys(ks []int64, snapIdx int64, acc []int64) []int64 {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return postSnapKeys(
+			alTail(ks),
+			snapIdx,
+			func() any { if (k > snapIdx) { return alCons(k, acc) }; return acc }(),
+		)
+	}
+}
+
+// Reverse-append xs onto tail.
+// local
+func revAppendI64s(xs []int64, tail []int64) []int64 {
+	if (xs == nil) {
+		return tail
+	} else {
+		return revAppendI64s(alTail(xs), alCons(alHead(xs), tail))
+	}
+}
+
+// Split list xs into two halves (a . b) for O(n log n) merge sort.
+// local
+func splitI64s(xs []int64, a []int64, b []int64) struct{ Head []int64; Tail []int64 } {
+	if (xs == nil) {
+		return struct{ Head []int64; Tail []int64 }{Head: a, Tail: b}
+	} else {
+		return splitI64s(alTail(xs), b, alCons(alHead(xs), a))
+	}
+}
+
+// Merge two ascending i64 lists tail-recursively.
+// local
+func mergeI64s(a []int64, b []int64, acc []int64) []int64 {
+	if (a == nil) {
+		return revAppendI64s(acc, b)
+	} else if (b == nil) {
+		return revAppendI64s(acc, a)
+	} else if (alHead(a) <= alHead(b)) {
+		return mergeI64s(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return mergeI64s(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Sort an i64 list in ascending order in O(n log n).
+// local
+func sortI64s(xs []int64) []int64 {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return xs
+	} else {
+		sp := splitI64s(xs, nil, nil)
+		return mergeI64s(sortI64s(alHead(sp)), sortI64s(alTail(sp)), nil)
+	}
+}
+
+// Gather WalEntry records for sorted ascending indices ks.
+// local
+func collectByKeys(m map[int64]WalEntry, ks []int64, acc []WalEntry) []WalEntry {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		return collectByKeys(m, alTail(ks), alCons(m[alHead(ks)], acc))
+	}
+}
+
+// Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+// local
+func collectPostSnapDense(m map[int64]WalEntry, idx int64, hi int64, acc []WalEntry) []WalEntry {
 	if (idx > hi) {
 		return reverse(acc)
 	} else {
-		return collectPostSnap(
+		return collectPostSnapDense(
 			m,
 			alWrap((idx + 1)),
 			hi,
 			func() any { if alHas(m, idx) { return alCons(m[idx], acc) }; return acc }(),
 		)
+	}
+}
+
+// Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+// local
+func collectPostSnap(m map[int64]WalEntry, snapIdx int64, hi int64) []WalEntry {
+	if ((hi <= snapIdx) || (alLen(m) == 0)) {
+		return nil
+	} else if (alWrap((hi - snapIdx)) <= alWrap((2 * alLen(m)))) {
+		return collectPostSnapDense(m, alWrap((snapIdx + 1)), hi, nil)
+	} else {
+		return collectByKeys(m, sortI64s(postSnapKeys(mapKeys(m), snapIdx, nil)), nil)
 	}
 }
 
@@ -1183,10 +1297,10 @@ func decodeSnapFile(blob string) Result[[]any, string] {
 		return err("corrupted snap.bin header or crc")
 	} else {
 		end := alWrap((n - 4))
-		sidx := decI64(blob, 4)
-		stm := decI64(blob, 12)
+		sidx := decU60(blob, 4)
+		stm := decU60(blob, 12)
 		vr := decVoters(blob, 20, end)
-		if ((vr == nil) || (alWrap((alTail(vr) + 4)) > end)) {
+		if ((sidx < 0) || (stm < 0) || (vr == nil) || (alWrap((alTail(vr) + 4)) > end)) {
 			return err("corrupted snap.bin voters")
 		} else {
 			kcnt := decU32(blob, alTail(vr))
@@ -1354,7 +1468,7 @@ func recoverWalStage(dir string, sp []any, mp []any) Result[struct{ Head RaftRec
 					return err(e)
 				}
 				if false {
-					es := collectPostSnap(replayaccLog(acc1), alWrap((alAt(sp, 0) + 1)), replayaccLastIdx(acc1), nil)
+					es := collectPostSnap(replayaccLog(acc1), alAt(sp, 0), replayaccLastIdx(acc1))
 					return ok(
 						alCons(makeRaftrecovered(
 							replayaccTerm(acc1),

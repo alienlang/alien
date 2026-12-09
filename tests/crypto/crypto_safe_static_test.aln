@@ -141,7 +141,7 @@
 
 ;; Library sources bundled (in dependency order) for the audit fixture.
 (def- bundle-paths () -> (list str)
-  (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
+  (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
         "lib/crypto.aln" "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
         "lib/crypto_aes_ct.aln" "lib/crypto_hpke.aln" "lib/crypto_mldsa_ntt.aln" "lib/crypto_mldsa.aln"))
 
@@ -165,7 +165,7 @@
 (def- injected () -> str !fs-ro
   (let* ((src (read-file "lib/crypto_safe.aln"))
          (k (string-find src "(export " 0))
-         (s1 (cat (sub src 0 (fx+ k 8)) "siv-tag-probe siv-ctr-probe mulx-leaky " (sub src (fx+ k 8) (len src))))
+         (s1 (cat (sub src 0 (fx+ k 8)) "siv-keys siv-tag-probe siv-ctr-probe mulx-leaky " (sub src (fx+ k 8) (len src))))
          (e (last-close s1 (fx- (len s1) 1))))
     (cat (sub s1 0 e) "\n" (probes) (sub s1 e (len s1)))))
 
@@ -182,6 +182,7 @@
        "    (match (cs/gcm-siv256-key k)\n"
        "      ((res/Ok sk) (progn (print (cs/aes256-gcm-siv-seal sk n \"aad\" \"msg\"))\n"
        "                          (print (cs/aes256-gcm-siv-open sk n \"aad\" \"0123456789abcdef0123\"))\n"
+       "                          (print (car (cs/siv-keys k n)))\n"
        "                          (print (cs/siv-tag-probe k k n \"a\" \"p\")) (print (cs/siv-ctr-probe k k \"p\"))\n"
        "                          (print (cs/mulx-leaky k)) 0))\n"
        "      ((res/Err e) (progn (print e) 1)))))\n"))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -281,46 +281,6 @@ export function xaAcrDioRelocTargets(): unknown {
   ];
 }
 
-/**
- * Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
- * Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
- */
-export function xaAcrDioAsmIr(): unknown {
-  return reverse(
-    xaAsm(
-      null,
-      label("rt_acr_sys_epoll_create1"),
-      movRi(0n, 291n),
-      syscall(),
-      ret(),
-      label("rt_acr_sys_epoll_ctl"),
-      movRr(10n, 1n),
-      movRi(0n, 233n),
-      syscall(),
-      ret(),
-      label("rt_acr_sys_epoll_wait"),
-      movRr(10n, 1n),
-      movRi(0n, 232n),
-      syscall(),
-      ret(),
-      label("rt_acr_sys_eventfd2"),
-      movRi(0n, 290n),
-      syscall(),
-      ret()
-    )
-  );
-}
-
-/** Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls. */
-export function xaAcrDioAsmRoots(): unknown {
-  return [
-    ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
-    ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]]
-  ];
-}
-
 /** Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors. */
 // local
 function xaAcrDioDataForms(): unknown {
@@ -355,42 +315,10 @@ function xaAcrDioDataForms(): unknown {
   ];
 }
 
-/** Emit the actor-side epoll wait and read-file wrappers. */
+/** Emit the actor-side read-file wrapper that parks the caller during blocking reads. */
 // local
 function xaAcrDioAbiRead(): unknown {
   return [
-    [
-      sym("routine"),
-      "rt_acr_epoll_wait_fd",
-      [[sym("fd_i64"), sym("i64")], [sym("events_i64"), sym("i64")], [sym("timeout_ms_i64"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("let*"),
-        [
-          [sym("act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]],
-          [sym("job"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128n]]],
-          [
-            sym("tmo"),
-            sym("i64"),
-            [
-              sym("if"),
-              [sym("or"), [sym("<"), sym("timeout_ms_i64"), 0n], [sym(">"), sym("timeout_ms_i64"), 60000n]],
-              60000n,
-              sym("timeout_ms_i64")
-            ]
-          ]
-        ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 16n, 9n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 24n, sym("fd_i64")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n, sym("events_i64")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n, sym("tmo")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, 0n],
-        [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
-        [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n]]
-      ]
-    ],
     [
       sym("routine"),
       "rt_acr_io_read_file",
@@ -2401,7 +2329,6 @@ export function xaAcrDioExpectedSigs(): unknown {
     ["rt_acr_dio_fast_ensure", null, null],
     ["rt_acr_dio_enqueue", ["i64", "i64"], null],
     ["rt_acr_dio_submit_and_wait", ["i64", "i64"], null],
-    ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_io_read_file", ["val"], ["val"]],
     ["rt_acr_dio_finish_write_handoff", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
     ["rt_acr_io_write_file", ["val", "val"], ["val"]],
@@ -2488,8 +2415,8 @@ export function xaAcrDioCombinedManifest(): unknown {
     xaAppendFast(xaAcrRtForms(), xaAcrDioForms()),
     xaAppendFast(xaAcrRtExpectedSigs(), xaAcrDioExpectedSigs()),
     null,
-    xaAppendFast(xaAcrRtAsmIr(), xaAcrDioAsmIr()),
-    xaAppendFast(xaAcrRtAsmRoots(), xaAcrDioAsmRoots()),
+    xaAcrRtAsmIr(),
+    xaAcrRtAsmRoots(),
     xaAppendFast(xaAcrRtDataIr(), xaAcrDioDataIr()),
     xaAppendFast(xaAcrRtDataLabels(), xaAcrDioDataLabels()),
     xaAppendFast(xaAcrRtRelocTargets(), xaAcrDioRelocTargets())

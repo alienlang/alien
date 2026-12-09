@@ -4165,9 +4165,9 @@ def xa_acr_dio_dispatch_write():
         ]
     ]
 
-# Emit dispatch for the first metadata operations and epoll wait.
+# Emit dispatch for stat, mkdir, rename, and unlink jobs.
 # local
-def xa_acr_dio_dispatch_stat_and_poll():
+def xa_acr_dio_dispatch_stat():
     return [
         [
             sym("if"),
@@ -4242,185 +4242,6 @@ def xa_acr_dio_dispatch_stat_and_poll():
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("rc")],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 0],
                 [sym("ret")]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("op"), 9],
-            [
-                sym("impl"),
-                [sym("acr-no-reactor"), [sym("progn")]],
-                [
-                    sym("apple"),
-                    [
-                        sym("let"),
-                        [[sym("pfd_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]]],
-                        [
-                            sym("store"),
-                            sym("i32"),
-                            [sym("i64->ptr"), sym("pfd_i")],
-                            0,
-                            [sym("trunc"), sym("i32"), sym("arg0")]
-                        ],
-                        [
-                            sym("store"),
-                            sym("i16"),
-                            [sym("i64->ptr"), sym("pfd_i")],
-                            4,
-                            [sym("trunc"), sym("i16"), sym("arg1")]
-                        ],
-                        [sym("store"), sym("i16"), [sym("i64->ptr"), sym("pfd_i")], 6, [sym("trunc"), sym("i16"), 0]],
-                        [
-                            sym("let"),
-                            [[sym("rc"), sym("i64"), 0]],
-                            [
-                                sym("while"),
-                                [sym("=="), 1, 1],
-                                [sym("set!"), sym("rc"), [sym("call"), "rt_pal_poll", sym("pfd_i"), 1, sym("arg2")]],
-                                [sym("if"), [sym("!="), sym("rc"), -4], [sym("break")]]
-                            ],
-                            [
-                                sym("if"),
-                                [sym(">"), sym("rc"), 0],
-                                [
-                                    sym("progn"),
-                                    [
-                                        sym("store"),
-                                        sym("i64"),
-                                        [sym("i64->ptr"), sym("job")],
-                                        56,
-                                        [
-                                            sym("and"),
-                                            [sym("zext"), sym("i64"), [sym("load"), sym("i16"), [sym("i64->ptr"), sym("pfd_i")], 6]],
-                                            65535
-                                        ]
-                                    ],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 0]
-                                ],
-                                [
-                                    sym("progn"),
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("rc")],
-                                    [
-                                        sym("store"),
-                                        sym("i64"),
-                                        [sym("i64->ptr"), sym("job")],
-                                        88,
-                                        [sym("if"), [sym("<"), sym("rc"), 0], sym("rc"), 0]
-                                    ]
-                                ]
-                            ],
-                            [sym("ret")]
-                        ]
-                    ]
-                ],
-                [
-                    sym("portable"),
-                    [
-                        sym("let"),
-                        [[sym("epfd"), sym("i64"), [sym("call"), "rt_acr_sys_epoll_create1", 524288]]],
-                        [
-                            sym("if"),
-                            [sym("<"), sym("epfd"), 0],
-                            [
-                                sym("progn"),
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("epfd")],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, sym("epfd")],
-                                [sym("ret")]
-                            ]
-                        ],
-                        [
-                            sym("let"),
-                            [
-                                [sym("evfd"), sym("i64"), [sym("call"), "rt_acr_sys_eventfd2", 0, 526336]],
-                                [sym("ev_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
-                                [sym("out_ev_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]]
-                            ],
-                            [
-                                sym("if"),
-                                [sym(">="), sym("evfd"), 0],
-                                [
-                                    sym("progn"),
-                                    [sym("store"), sym("i32"), [sym("i64->ptr"), sym("ev_i")], 0, [sym("trunc"), sym("i32"), 1]],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ev_i")], 4, sym("evfd")],
-                                    [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 1, sym("evfd"), sym("ev_i")]
-                                ]
-                            ],
-                            [
-                                sym("store"),
-                                sym("i32"),
-                                [sym("i64->ptr"), sym("ev_i")],
-                                0,
-                                [sym("trunc"), sym("i32"), sym("arg1")]
-                            ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ev_i")], 4, sym("arg0")],
-                            [
-                                sym("let"),
-                                [
-                                    [
-                                        sym("ctl_rc"),
-                                        sym("i64"),
-                                        [sym("call"), "rt_acr_sys_epoll_ctl", sym("epfd"), 1, sym("arg0"), sym("ev_i")]
-                                    ]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("<"), sym("ctl_rc"), 0],
-                                    [
-                                        sym("progn"),
-                                        [sym("if"), [sym(">="), sym("evfd"), 0], [sym("sys-void"), sym("close"), sym("evfd")]],
-                                        [sym("sys-void"), sym("close"), sym("epfd")],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("ctl_rc")],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, sym("ctl_rc")],
-                                        [sym("ret")]
-                                    ]
-                                ]
-                            ],
-                            [
-                                sym("let"),
-                                [[sym("rc"), sym("i64"), 0]],
-                                [
-                                    sym("while"),
-                                    [sym("=="), 1, 1],
-                                    [
-                                        sym("set!"),
-                                        sym("rc"),
-                                        [sym("call"), "rt_acr_sys_epoll_wait", sym("epfd"), sym("out_ev_i"), 1, sym("arg2")]
-                                    ],
-                                    [sym("if"), [sym("!="), sym("rc"), -4], [sym("break")]]
-                                ],
-                                [sym("if"), [sym(">="), sym("evfd"), 0], [sym("sys-void"), sym("close"), sym("evfd")]],
-                                [sym("sys-void"), sym("close"), sym("epfd")],
-                                [
-                                    sym("if"),
-                                    [sym(">"), sym("rc"), 0],
-                                    [
-                                        sym("progn"),
-                                        [
-                                            sym("store"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), sym("job")],
-                                            56,
-                                            [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("out_ev_i")], 0]]
-                                        ],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 0]
-                                    ],
-                                    [
-                                        sym("progn"),
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("rc")],
-                                        [
-                                            sym("store"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), sym("job")],
-                                            88,
-                                            [sym("if"), [sym("<"), sym("rc"), 0], sym("rc"), 0]
-                                        ]
-                                    ]
-                                ],
-                                [sym("ret")]
-                            ]
-                        ]
-                    ]
-                ]
             ]
         ]
     ]
@@ -4814,7 +4635,7 @@ def xa_acr_dio_pool_fd():
 # Emit worker dispatch, splicing op fragments under the same job locals.
 # local
 def xa_acr_dio_pool_dispatch():
-    return [[sym("routine"), "rt_acr_dio_exec_job", [[sym("job"), sym("i64")]], sym("->"), None, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("op"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 16]], [sym("arg0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 24]], [sym("arg1"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 32]], [sym("arg2"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 40]], [sym("arg3"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 48]], [sym("nofollow"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 0], 131072, 32768]]], *xa_acr_dio_dispatch_read(), *xa_acr_dio_dispatch_write(), *xa_acr_dio_dispatch_stat_and_poll(), *xa_acr_dio_dispatch_paths_and_proc(), *xa_acr_dio_dispatch_ring_and_streams(), [sym("if"), [sym("and"), [sym(">="), sym("op"), 23], [sym("<="), sym("op"), 25]], [sym("call-void"), "rt_acr_dio_exec_fd", sym("job"), sym("op"), sym("arg0"), sym("arg1")]]]]]
+    return [[sym("routine"), "rt_acr_dio_exec_job", [[sym("job"), sym("i64")]], sym("->"), None, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("op"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 16]], [sym("arg0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 24]], [sym("arg1"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 32]], [sym("arg2"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 40]], [sym("arg3"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 48]], [sym("nofollow"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 0], 131072, 32768]]], *xa_acr_dio_dispatch_read(), *xa_acr_dio_dispatch_write(), *xa_acr_dio_dispatch_stat(), *xa_acr_dio_dispatch_paths_and_proc(), *xa_acr_dio_dispatch_ring_and_streams(), [sym("if"), [sym("and"), [sym(">="), sym("op"), 23], [sym("<="), sym("op"), 25]], [sym("call-void"), "rt_acr_dio_exec_fd", sym("job"), sym("op"), sym("arg0"), sym("arg1")]]]]]
 
 # Emit lane selection and OS thread creation.
 # local

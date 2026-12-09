@@ -253,8 +253,8 @@ export function xarT21BorView(ty: unknown, lang: string, kw: unknown, env: unkno
 }
 
 /**
- * Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
- * or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record * />` stay put.
+ * Index of the first ` / * ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+ * or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap / * record * />` stay put.
  */
 // local
 function xarT21CppTopCmt(b: string, i: bigint, depth: bigint): bigint {

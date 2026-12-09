@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -283,6 +283,31 @@ function xctRsAddUnk(rs) {
   return mapPut(((rs === null) ? new Map() : rs), "unk", true);
 }
 
+/**
+ * Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+ * unattributed region for a stack address (the frame offset is lost).
+ */
+function xctMemRs(v) {
+  if ((xctSo(v) === null)) {
+    return xctRs(v);
+  } else {
+    return xctRsAddUnk(xctRs(v));
+  }
+}
+
+/**
+ * Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+ * unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+ */
+/** @param {bigint} off */
+function xctSpanRs(rs, off) {
+  if (((rs === null) || ((off & 7n) === 0n))) {
+    return rs;
+  } else {
+    return xctRsAddUnk(rs);
+  }
+}
+
 /** Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed. */
 function xctRsJoin(a, b) {
   if (((a === null) && (b === null))) {
@@ -411,7 +436,7 @@ function xctSameP(a, b) {
 function xctAnd(a, b) {
   const hz = al_or(xctHz(a), () => xctHz(b));
   const nfx = al_or((al_truthy(xctNn(a)) ? xctFx(a) : null), () => (al_truthy(xctNn(b)) ? xctFx(b) : null));
-  const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) | xctKz(b)), (xctKo(a) & xctKo(b)), hz, (al_truthy(hz) ? hz : (al_truthy(nfx) ? nfx : (al_truthy(xctFx(a)) ? xctFx(b) : null))), xctRsUnion(xctRs(a), xctRs(b)), null);
+  const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) | xctKz(b)), (xctKo(a) & xctKo(b)), hz, (al_truthy(hz) ? hz : (al_truthy(nfx) ? nfx : (al_truthy(xctFx(a)) ? xctFx(b) : null))), xctRsUnion(xctMemRs(a), xctMemRs(b)), null);
   if ((al_truthy(xctNn(a)) || al_truthy(xctNn(b)))) {
     return xctWithNn(r);
   } else {
@@ -421,14 +446,14 @@ function xctAnd(a, b) {
 
 /** Bitwise or. */
 function xctOr(a, b) {
-  return xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) & xctKz(b)), (xctKo(a) | xctKo(b)), (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), xctRsUnion(xctRs(a), xctRs(b)), null);
+  return xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) & xctKz(b)), (xctKo(a) | xctKo(b)), (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), xctRsUnion(xctMemRs(a), xctMemRs(b)), null);
 }
 
 /** Bitwise xor. */
 function xctXor(a, b) {
   const kz = ((xctKz(a) & xctKz(b)) | (xctKo(a) & xctKo(b)));
   const ko = ((xctKz(a) & xctKo(b)) | (xctKo(a) & xctKz(b)));
-  return xctMk(al_or(xctS(a), () => xctS(b)), kz, ko, (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), xctRsUnion(xctRs(a), xctRs(b)), null);
+  return xctMk(al_or(xctS(a), () => xctS(b)), kz, ko, (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), xctRsUnion(xctMemRs(a), xctMemRs(b)), null);
 }
 
 /**
@@ -502,7 +527,7 @@ function xctMul(a, b) {
   const za = xctTz(a, 0n);
   const zb = xctTz(b, 0n);
   const z = ((al_wrap((za + zb)) > 16n) ? 16n : al_wrap((za + zb)));
-  const rs = xctRsUnion(xctRs(a), xctRs(b));
+  const rs = xctRsUnion(xctMemRs(a), xctMemRs(b));
   if ((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b)))) {
     return xctWithRs(xctConst((xctKo(a) * xctKo(b))), rs, null);
   } else {
@@ -533,7 +558,7 @@ function xctShlK(a, k) {
   } else if ((al_truthy(xctKnownP(a)) && (k < 32n) && (xctRs(a) === null) && (xctSo(a) === null))) {
     return xctConst(al_wrap((xctKo(a) << (k & 63n))));
   } else if ((k >= 16n)) {
-    return xctMk(xctS(a), 65535n, 0n, null, null, xctRs(a), null);
+    return xctMk(xctS(a), 65535n, 0n, null, null, xctMemRs(a), null);
   } else {
     const hzNn = (al_truthy(xctHz(a)) ? (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))) : null);
     const fxNn = (
@@ -545,7 +570,7 @@ function xctShlK(a, k) {
         )
         : null
     );
-    const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, (al_truthy(hzNn) ? hzNn : (al_truthy(fxNn) ? xctSm(a) : null)), xctRs(a), null);
+    const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, (al_truthy(hzNn) ? hzNn : (al_truthy(fxNn) ? xctSm(a) : null)), xctMemRs(a), null);
     if ((al_truthy(hzNn) || al_truthy(fxNn))) {
       return xctWithNn(r);
     } else {
@@ -564,7 +589,7 @@ function xctShrK(a, k, arithP) {
     (al_truthy(arithP) ? al_bool((k >= 3n)) : null),
     () => ((k >= 4n) ? true : al_or(xctHz(a), () => (al_truthy(arithP) ? xctFx(a) : null)))
   );
-  const rs = xctRs(a);
+  const rs = xctMemRs(a);
   if ((k <= 0n)) {
     return a;
   } else if (((k >= 16n) && al_truthy(xctHz(a)))) {
@@ -582,7 +607,7 @@ function xctShrK(a, k, arithP) {
 
 /** Bitwise not. */
 function xctNot(a) {
-  return xctMk(xctS(a), xctKo(a), xctKz(a), null, xctFx(a), xctRs(a), null);
+  return xctMk(xctS(a), xctKo(a), xctKz(a), null, xctFx(a), xctMemRs(a), null);
 }
 
 /** A data-dependent scalar result of the given operands with no known bits. */
@@ -590,7 +615,7 @@ function xctNot(a) {
 function xctData(avs) {
   const rs = xavListFold(
     ((acc, v) => {
-      return xctRsUnion(acc, xctRs(v));
+      return xctRsUnion(acc, xctMemRs(v));
     }),
     null,
     avs
@@ -606,7 +631,7 @@ function xctData(avs) {
 /** Zero-extension from a width in bits (8, 16 or 32; 1 for booleans). */
 /** @param {bigint} w */
 function xctZext(a, w) {
-  const rs = xctRs(a);
+  const rs = xctMemRs(a);
   if ((w <= 1n)) {
     return xctMk(xctS(a), (xctKz(a) | 65534n), (xctKo(a) & 1n), true, true, rs, null);
   } else if ((w <= 8n)) {
@@ -711,13 +736,25 @@ function xctViol(c, msg) {
   }
 }
 
-/** Region record for id: unattributed and unknown regions are fully secret; data/global regions default public. */
+/**
+ * Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+ * and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+ * The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+ * while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+ * helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
+ */
 /** @param {XaiCfgMap} c @param {string} id */
 function xctRgGet(c, id) {
   const r = ((c.get("store") ?? null).get(id) ?? null);
-  if ((!(r === null))) {
+  if (al_equal(id, "tcb")) {
+    return [true, true, null, "obj"];
+  } else if ((!(r === null))) {
     return r;
-  } else if ((al_equal(id, "const") || al_truthy(xavStrStartsWithP(id, "g:")))) {
+  } else if (al_equal(id, "const")) {
+    return [null, null, true, "obj"];
+  } else if ((al_truthy(xavStrStartsWithP(id, "g:")) &&
+    (al_truthy(xctConstCellP(al_sub(id, 2n, al_len(id)))) ||
+      (!(al_truthy((c.get("unkst") ?? null))))))) {
     return [null, null, true, "obj"];
   } else {
     return [true, true, null, "obj"];
@@ -781,6 +818,8 @@ function xctCls(kind, objrel) {
     } else {
       return 2n;
     }
+  } else if ((objrel < 0n)) {
+    return 2n;
   } else if ((objrel < xctMetaEnd(kind))) {
     return 0n;
   } else {
@@ -814,6 +853,8 @@ function xctObjrel(base, disp, idxP, idxNn) {
 function xctOrelW(objrel, w) {
   if ((!numberp(objrel))) {
     return objrel;
+  } else if ((objrel < 0n)) {
+    return null;
   } else if ((((objrel < 16n) && (al_wrap((objrel + w)) > 16n)) ||
     ((objrel < 24n) && (al_wrap((objrel + w)) > 24n)))) {
     return [objrel];
@@ -828,13 +869,17 @@ function xctMetaLoadP(c, base, objrel) {
   return (
     numberp(objrel)
       ? (
-        (!(xctRs(base) === null))
-          ? xavListAllP(
-            ((id) => {
-              const k = al_at(xctRgGet(c, id), 3n);
-              return (al_truthy(xctMetaKindP(k)) ? al_bool((objrel < xctMetaEnd(k))) : null);
-            }),
-            mapKeys(xctRs(base))
+        (objrel >= 0n)
+          ? (
+            (!(xctRs(base) === null))
+              ? xavListAllP(
+                ((id) => {
+                  const k = al_at(xctRgGet(c, id), 3n);
+                  return (al_truthy(xctMetaKindP(k)) ? al_bool((objrel < xctMetaEnd(k))) : null);
+                }),
+                mapKeys(xctRs(base))
+              )
+              : null
           )
           : null
       )
@@ -938,7 +983,14 @@ function xctRgJoinLoop(c, ids, objrel, s, fx) {
     const r = xctRgGet(c, id);
     const k = xctCls(al_at(r, 3n), objrel);
     const c1 = (al_truthy(xavStrStartsWithP(id, "hp@")) ? xctRgPut(c, "hp", s, s, fx, "obj") : (al_equal(id, "hp") ? xctHpJoinAll(c, s, fx) : c));
-    const c2 = (al_equal(id, "unk") ? xctRgWriteAll(c1, mapKeys((c1.get("store") ?? null)), s, fx) : ((k === 0n) ? xctRgPut(c1, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c1, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c1, id, s, s, fx, al_at(r, 3n)))));
+    const c2 = (al_equal(id, "unk") ? (() => {
+      const cu = xctRgWriteAll(c1, mapKeys((c1.get("store") ?? null)), s, fx);
+      if ((al_truthy(s) && (!(al_truthy((cu.get("unkst") ?? null)))))) {
+        return mapPut(mapPut(cu, "unkst", true), "sver", al_wrap((al_map_get_or(cu, "sver", 0n) + 1n)));
+      } else {
+        return cu;
+      }
+    })() : ((k === 0n) ? xctRgPut(c1, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c1, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c1, id, s, s, fx, al_at(r, 3n)))));
     return xctRgJoinLoop(c2, tail(ids), objrel, s, fx);
   }
 }
@@ -1109,21 +1161,71 @@ function xctTcValSlotP(off) {
 }
 
 /**
- * Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
- * written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
- * join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
- * holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+ * True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+ * belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+ */
+/** @param {bigint} off @param {bigint} w @returns {boolean} */
+function xctTcInBlockP(off, w) {
+  return (al_bool((off >= 0n)) && al_bool((al_wrap((off + w)) <= 131072n)));
+}
+
+/**
+ * Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+ * secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+ * address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+ * and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+ * A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+ * the plain-data words it may also reach the TCB (xca-tc-p).
+ */
+/** @param {bigint} off */
+function xctTcInitAv(off) {
+  return xctMk(null, 0n, 0n, null, null, (al_truthy(xavTcCleanP(off, 8n)) ? xctUnkRs() : mapPut(xctUnkRs(), "tcb", true)), null);
+}
+
+/**
+ * Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+ * wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+ * the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+ * receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+ * the rounds converge, and records a violation: in the final round the map holds every store of the converged
+ * analysis, so such a read is a genuinely unwritten slot (fail closed).
  */
 /** @param {XaiCfgMap} c @param {bigint} off @param {string} where */
 function xctTcLoad(c, off, where) {
   const v = ((c.get("gs") ?? null).get(off) ?? null);
   if ((!(v === null))) {
-    return [c, v];
+    return [c, xctJoin(v, xctTcInitAv(off))];
   } else if (al_truthy(xctTcValSlotP(off))) {
     return [xctViol(c, (where + ": read of thread-context value slot " + al_str(off) + " that no analyzed code writes (fail closed)")), xctMk(null, 7n, 0n, null, true, null, null)];
   } else {
-    return [c, xctPub()];
+    return [c, xctTcInitAv(off)];
   }
+}
+
+/**
+ * Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+ * unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+ */
+/** @param {XaiCfgMap} c @param {readonly unknown[]} slots @param {string} where */
+function xctTcLoadSpanLoop(c, slots, where, s, rs) {
+  if ((slots === null)) {
+    return [c, s, rs];
+  } else {
+    const [c1, v] = xctTcLoad(c, head(slots), where);
+    return xctTcLoadSpanLoop(c1, tail(slots), where, (al_truthy(s) ? s : al_bool((!(xctS(v) === null)))), xctRsUnion(rs, xctMemRs(v)));
+  }
+}
+
+/**
+ * Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+ * joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+ * slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+ * (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
+ */
+/** @param {XaiCfgMap} c @param {bigint} off @param {bigint} w @param {string} where */
+function xctTcLoadSpan(c, off, w, where) {
+  const [c1, s, rs] = xctTcLoadSpanLoop(c, xcbSpan(off, w), where, null, null);
+  return [c1, xctMk(s, 0n, 0n, null, al_bool((w <= 4n)), xctSpanRs(rs, off), null)];
 }
 
 /**
@@ -1211,9 +1313,15 @@ function xctPtrAv(id, kind) {
 /**
  * The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
  * allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+ * Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
  */
 function xctHpAv() {
   return xctPtrAv("hp", "obj");
+}
+
+/** The pinned heap pointer at a function entry: fresh (no copy of its value is live yet). */
+function xctHpEntryAv() {
+  return xctWithPo(xctHpAv(), 0n);
 }
 
 /** Register the "hp" region as initially public (an unknown region would read as fully secret). */
@@ -1234,10 +1342,17 @@ function xctHpRegP(v) {
   );
 }
 
+/** True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches. */
+/** @returns {boolean} */
+function xctHpFreshP(v) {
+  return (al_truthy(xctHpRegP(v)) ? al_equal(xctPo(v), 0n) : null);
+}
+
 /**
  * Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
  * pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
- * "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+ * "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+ * take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
  */
 /** @param {XaiCfgMap} c @param {bigint} idx */
 function xctHpCopy(c, idx) {
@@ -1280,17 +1395,43 @@ function xctRtKind(name) {
     return "vntt";
   } else if ((al_equal(name, "rt_b_i64_vec_pqmul") || al_equal(name, "rt_fbip_i64_vec_pqmul"))) {
     return "vpqmul";
+  } else if ((al_equal(name, "rt_b_i64_vec_ecc") || al_equal(name, "rt_fbip_i64_vec_ecc"))) {
+    return "vecc";
   } else if ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
     al_equal(name, "rt_b_bytes_keccak_absorb") ||
     al_equal(name, "rt_b_bytes_keccak_sponge") ||
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x"))) {
     return "keccak";
-  } else if (al_equal(name, "rt_b_hmac_sha256")) {
+  } else if ((al_equal(name, "rt_b_hmac_sha256") ||
+    al_equal(name, "rt_b_bytes_hmac_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_mac"))) {
     return "hmac";
+  } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {
+    return "blake2b";
+  } else if (al_equal(name, "rt_b_bytes_aes128_ecb_block")) {
+    return "aead-ecb";
+  } else if ((al_equal(name, "rt_b_bytes_aes128_gcm_seal") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_seal") ||
+    al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") ||
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal"))) {
+    return "aead-seal";
+  } else if ((al_equal(name, "rt_b_bytes_aes128_gcm_open") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_open") ||
+    al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") ||
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_open") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_siv_open"))) {
+    return "aead-open";
+  } else if (al_equal(name, "rt_b_bytes_modexp_ct")) {
+    return "modexp";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -1386,10 +1527,18 @@ function xctRtWrite(c, kind, name, args, site, where) {
     return xctRtNtt(c, name, args, site, where);
   } else if (al_equal(kind, "vpqmul")) {
     return xctRtPqmul(c, name, args, site, where);
+  } else if (al_equal(kind, "vecc")) {
+    return xctRtEcc(c, name, args, site, where);
   } else if (al_equal(kind, "keccak")) {
     return xctRtKeccak(c, name, args, site, where);
   } else if (al_equal(kind, "hmac")) {
     return xctRtHmac(c, name, args, site, where);
+  } else if (al_equal(kind, "blake2b")) {
+    return xctRtBlake2b(c, name, args, site, where);
+  } else if ((al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open"))) {
+    return xctRtAead(c, kind, name, args, site, where);
+  } else if (al_equal(kind, "modexp")) {
+    return xctRtModexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xctRtStrcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -1411,15 +1560,33 @@ function xctRtWrite(c, kind, name, args, site, where) {
     const c1 = xctNeedFixnum(xctNeedPub(c, a0, ("buffer pointer passed to " + name), where), a1, name, where);
     return [xctRgWriteLoop(c1, xctBaseIds(a0), 24n, xctS(a1), null), a0];
   } else {
-    const c1 = xctNeedPub(c, a0, ("buffer pointer passed to " + name), where);
-    const [ms, mfx] = xctRgReadMeta(c1, xctBaseIds(a0));
-    const [cs, cfx] = xctRgReadLoop(c1, xctBaseIds(a0), 24n, null, true);
-    return [xctRgPut((
-      al_truthy(ms)
-        ? xctViol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
-        : c1
-    ), site, ms, cs, null, "str"), xctPtrAv(site, "str")];
+    return xctRtSbstr(c, name, a0, site, where);
   }
+}
+
+/**
+ * CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+ * the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+ * consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+ * last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+ * (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+ * consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {string} site @param {string} where */
+function xctRtSbstr(c, name, a0, site, where) {
+  const c1 = xctNeedPub(c, a0, ("buffer pointer passed to " + name), where);
+  const ids = xctBaseIds(a0);
+  const fb = al_equal(name, "rt_fbip_strbuf_to_str");
+  const [ms, mfx] = xctRgReadMeta(c1, ids);
+  const [cs, cfx] = xctRgReadLoop(c1, ids, 24n, null, true);
+  const c2 = (
+    al_truthy(ms)
+      ? xctViol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+      : c1
+  );
+  const c3 = (al_truthy(fb) ? xctRgWriteLoop(xctRgWriteLoop(c2, ids, 8n, ms, true), ids, 24n, cs, null) : c2);
+  const sv = xctPtrAv(site, "str");
+  return [xctRgPut(c3, site, ms, cs, null, "str"), (al_truthy(fb) ? xctWithRs(sv, xctRsUnion(xctRs(sv), xctMemRs(a0)), null) : sv)];
 }
 
 /**
@@ -1461,7 +1628,7 @@ function xctRtStrcopy(c, name, args, site, where) {
   const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
   const rs = xavListFold(
     ((acc, v) => {
-      return xctRsUnion(acc, xctRs(v));
+      return xctRsUnion(acc, xctMemRs(v));
     }),
     mapPut(mapPut(new Map(), site, true), "const", true),
     srcs
@@ -1568,6 +1735,37 @@ function xctRtPqmul(c, name, args, site, where) {
 }
 
 /**
+ * CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+ * string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+ * VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+ * fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+ * makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtEcc(c, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a3 = xctArg(args, 3n);
+  const san = (al_truthy(xctKnownP(a3)) ? al_bool((!((xctKo(a3) & 32768n) === 0n))) : null);
+  const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), a1, ("program pointer passed to " + name), where);
+  const c2 = xctNeedPub(xctNeedPub(c1, xctArg(args, 2n), ("range passed to " + name), where), a3, ("range passed to " + name), where);
+  const [ms, mfx] = xctRgReadLoop(c2, append(xctBaseIds(a0), xctBaseIds(a1)), 8n, null, true);
+  const [ps, pfx] = xctRgReadLoop(c2, xctBaseIds(a1), 16n, null, true);
+  const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
+  const c3 = (
+    al_truthy(ms)
+      ? xctViol(c2, (where + ": secret vector or program length passed to " + name))
+      : c2
+  );
+  const c4 = (al_truthy(ps) ? xctViol(c3, (where + ": secret program passed to " + name)) : c3);
+  if (((san === null) && al_equal(name, "rt_fbip_i64_vec_ecc"))) {
+    return [xctRgWriteLoop(c4, xctBaseIds(a0), 16n, s, null), a0];
+  } else {
+    return [xctRgPut(c4, site, null, s, san, "i64vec"), xctPtrAv(site, "i64vec")];
+  }
+}
+
+/**
  * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
  * and `bytes-keccak-xof4x`) and the SHA-2 builtins
  * (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
@@ -1581,6 +1779,8 @@ function xctRtKeccak(c, name, args, site, where) {
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
   const c2 = (
@@ -1595,9 +1795,9 @@ function xctRtKeccak(c, name, args, site, where) {
 }
 
 /**
- * CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
- * key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
- * `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+ * CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+ * be public (they select the key/state path and fix the block count and padding); the hash compression is
+ * data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
  */
 /** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
 function xctRtHmac(c, name, args, site, where) {
@@ -1610,13 +1810,115 @@ function xctRtHmac(c, name, args, site, where) {
   const [mc, mcfx] = xctRgReadLoop(c1, m, 16n, null, true);
   const c2 = (al_truthy(ks) ? xctViol(c1, (where + ": secret key length passed to " + name)) : c1);
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret message length passed to " + name)) : c2);
-  return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), 32n, true))];
+  const dlen = (al_equal(name, "rt_b_bytes_hmac_sha1") ? 20n : 32n);
+  return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), dlen, true))];
 }
 
-/** Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil). */
+/**
+ * CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+ * (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+ * of data, key (and salt/personal for `-param`) join into the fresh digest string.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtBlake2b(c, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const p5 = al_equal(name, "rt_b_bytes_blake2b_param");
+  const a3 = (al_truthy(p5) ? xctArg(args, 3n) : null);
+  const a4 = (al_truthy(p5) ? xctArg(args, 4n) : null);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("data pointer passed to " + name), where), a1, ("output length passed to " + name), where), a2, ("key pointer passed to " + name), where);
+  const c2 = (
+    (!al_truthy(p5))
+      ? c1
+      : xctNeedPub(xctNeedPub(c1, a3, ("salt pointer passed to " + name), where), a4, ("personal pointer passed to " + name), where)
+  );
+  const ids0 = xctBaseIds(a0);
+  const ids2 = xctBaseIds(a2);
+  const ids = (
+    al_truthy(p5)
+      ? append(ids0, append(ids2, append(xctBaseIds(a3), xctBaseIds(a4))))
+      : append(ids0, ids2)
+  );
+  const ln = (
+    (al_truthy(xctKnownP(a1)) &&
+      ((xctKo(a1) & 7n) === 0n) &&
+      ((xctKo(a1) >> 3n) >= 1n) &&
+      ((xctKo(a1) >> 3n) <= 64n))
+      ? mapPut(new Map(), (xctKo(a1) >> 3n), true)
+      : null
+  );
+  const [ms, mfx] = xctRgReadMeta(c2, ids);
+  const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
+  return [xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), ln)];
+}
+
+/**
+ * CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+ * `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+ * length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+ * content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+ * bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+ */
+/** @param {XaiCfgMap} c @param {string} kind @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtAead(c, kind, name, args, site, where) {
+  const ecb = al_equal(kind, "aead-ecb");
+  const opn = al_equal(kind, "aead-open");
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = (al_truthy(ecb) ? null : xctArg(args, 2n));
+  const a3 = (al_truthy(ecb) ? null : xctArg(args, 3n));
+  const c1 = xctNeedPub(xctNeedPub(c, a0, ("key pointer passed to " + name), where), a1, ((al_truthy(ecb) ? "block" : "nonce/iv") + " pointer passed to " + name), where);
+  const c2 = (
+    al_truthy(ecb)
+      ? c1
+      : xctNeedPub(xctNeedPub(c1, a2, ("aad pointer passed to " + name), where), a3, ((al_truthy(opn) ? "ciphertext" : "plaintext") + " pointer passed to " + name), where)
+  );
+  const ids0 = append(xctBaseIds(a0), xctBaseIds(a1));
+  const ids = (al_truthy(ecb) ? ids0 : append(ids0, append(xctBaseIds(a2), xctBaseIds(a3))));
+  const ln = (al_truthy(ecb) ? mapPut(new Map(), 16n, true) : (((!al_truthy(opn)) && (!(xctLn(a3) === null))) ? xavListFold(
+    ((m, n) => {
+      return mapPut(m, al_wrap((n + 16n)), true);
+    }),
+    new Map(),
+    mapKeys(xctLn(a3))
+  ) : null));
+  const [ms, mfx] = xctRgReadMeta(c2, ids);
+  const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
+  const c3 = xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str");
+  const ret = (
+    al_truthy(opn)
+      ? xctWithPo(xctMk(null, 0n, 0n, null, null, mapPut(new Map(), site, true), null), 2n)
+      : xctWithLn(xctPtrAv(site, "str"), ln)
+  );
+  return [c3, ret];
+}
+
+/**
+ * CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+ * (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+ * linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtModexp(c, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where);
+  const ids = append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)));
+  const [ms, mfx] = xctRgReadMeta(c1, ids);
+  const [cs, cfx] = xctRgReadLoop(c1, ids, 16n, null, true);
+  return [xctRgPut((al_truthy(ms) ? xctViol(c1, (where + ": secret string length passed to " + name)) : c1), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), xctLn(a2))];
+}
+
+/** Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil). */
 /** @param {string} name */
 function xctHashLn(name, a3) {
-  if (al_equal(name, "rt_b_sha256")) {
+  if (al_equal(name, "rt_b_bytes_sha1")) {
+    return mapPut(new Map(), 20n, true);
+  } else if (al_equal(name, "rt_b_bytes_hmac_sha256_init")) {
+    return mapPut(new Map(), 64n, true);
+  } else if (al_equal(name, "rt_b_sha256")) {
     return mapPut(new Map(), 32n, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {
     return mapPut(new Map(), 64n, true);
@@ -2505,12 +2807,29 @@ function xctEvalStore(c, op, args) {
 }
 
 /**
- * Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
- * secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
+ * True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+ * control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+ */
+/** @param {XaiCfgMap} c @returns {boolean} */
+function xctReachTaint(c, v) {
+  return ((!(xctS(v) === null)) ? true : ((!(xctRs(v) === null)) ? xctReachSecretP(c, v) : null));
+}
+
+/**
+ * Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+ * reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+ * drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+ * stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
  */
 /** @param {XaiCfgMap} c @returns {boolean} */
 function xctStoreTaint(c, v) {
-  return ((!(xctS(v) === null)) ? true : ((!(xctRs(v) === null)) ? xctReachSecretP(c, v) : null));
+  return al_or(
+    xctReachTaint(c, v),
+    () => (
+      al_bool((!(xctSo(v) === null))) ||
+      (al_bool((!(xctRs(v) === null))) && al_bool(xctRs(v).has("tcb")))
+    )
+  );
 }
 
 /**
@@ -3054,7 +3373,9 @@ function xctEvalInst(c, ins) {
     return xctEvalAlloc(c_2, op, dst, args);
   } else if (al_truthy(xctFloatOpP(op))) {
     return xctEvalFloat(c_2, op, dsts, args);
-  } else if ((al_equal(op, "l.tc.load") || al_equal(op, "l.cycles") || al_equal(op, "l.cpu.has"))) {
+  } else if (al_equal(op, "l.tc.load")) {
+    return xctDefDsts(c_2, dsts, (al_truthy((c_2.get("unkst") ?? null)) ? xctTop() : xctPub()));
+  } else if ((al_equal(op, "l.cycles") || al_equal(op, "l.cpu.has"))) {
     return xctDefDsts(c_2, dsts, xctPub());
   } else if ((al_equal(op, "l.fence") || al_equal(op, "l.spin-hint"))) {
     return c_2;
@@ -3105,11 +3426,11 @@ function xctEvalMulti(c, op, dsts, args) {
   }
 }
 
-/** A secret store into the thread control block would make later runtime decisions secret: fail closed. */
+/** A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed. */
 /** @param {XaiCfgMap} c @param {readonly unknown[]} args */
 function xctEvalTcstore(c, args) {
   const v = xctOpnd(c, xctLast(args));
-  if (((!(v === null)) && al_truthy(xctS(v)))) {
+  if (((!(v === null)) && al_truthy(xctStoreTaint(c, v)))) {
     return xctViol(c, (xctWhere(c) + ": secret store into the thread control block"));
   } else {
     return c;
@@ -3158,7 +3479,11 @@ function xctEvalCall(c, op, dsts, args) {
   return xctDefDsts(c2, dsts, r);
 }
 
-/** Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns. */
+/**
+ * Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+ * A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+ * stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
+ */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} args @param {string} dst */
 function xctDoCall(c, op, args, dst) {
   const name = xctSymName(head(args));
@@ -3172,23 +3497,31 @@ function xctDoCall(c, op, args, dst) {
     return xctCallFn(c, name, avs);
   } else {
     const [c2, r, handled] = xctRtApply(c, name, avs, ((c.get("fn") ?? null) + "@" + dst), where);
-    if (((!al_truthy(handled)) &&
-      al_truthy(xavListAnyP(
-        ((v) => {
-          return xctReachSecretP(c2, v);
-        }),
-        avs
-      )))) {
+    if (al_truthy(handled)) {
+      return [c2, r];
+    } else if (al_truthy(xavListAnyP(
+      ((v) => {
+        return xctReachSecretP(c2, v);
+      }),
+      avs
+    ))) {
       return [xctViol(c2, (where + ": call to non-CT-summarized function " + name + " with secret input")), r];
     } else {
-      return [c2, r];
+      return [xavListFold(
+        ((acc, id) => {
+          return xctFldKill(acc, id);
+        }),
+        c2,
+        mapKeys((c2.get("fld") ?? null))
+      ), r];
     }
   }
 }
 
 /**
  * Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
- * not yet computed).
+ * not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+ * value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
  */
 /** @param {XaiCfgMap} c @param {string} bname @param {readonly unknown[]} argforms @param {readonly unknown[]} extra @returns {XaiCfgMap} */
 function xctEdge(c, bname, argforms, extra) {
@@ -3216,7 +3549,18 @@ function xctEdge(c, bname, argforms, extra) {
       extra
     ));
     const nn = xctParamNn(cx, al_at(b, 1n), argforms, avs, null);
-    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(extra, nn), ps), al_at(b, 1n), avs);
+    const ex = xavListFold(
+      ((acc, k) => {
+        if (al_truthy(xctFactRedefP(ps, k))) {
+          return acc;
+        } else {
+          return cons(k, acc);
+        }
+      }),
+      null,
+      extra
+    );
+    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(ex, nn), ps), al_at(b, 1n), avs);
     const reach = (c1.get("reach") ?? null);
     if (reach.has(bname)) {
       return c1;

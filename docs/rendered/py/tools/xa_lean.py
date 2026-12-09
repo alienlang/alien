@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 14 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 15 fns, 0 structs | 7 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -82,38 +82,23 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     t0 = sys_time_ns()
     lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None))
     cpus = (1 if (lean_bin is None) else xal_st_cpus())
-    cap = (12 if (cpus >= 48) else 8)
+    cap = (16 if (cpus >= 48) else 8)
     njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)))
     threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
-    all_ok = (
-        (
-            (
-                (
-                    xal_run_self_test_serial(lean_bin, tmp_dir)
-                    if ((lean_bin is None) or (njobs <= 1))
-                    else xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
-                )
-                if al_truthy(xal_st_mv_boxing())
-                else None
-            )
-            if al_truthy(xal_st_t18c_lean_erasure())
-            else None
-        )
+    pre_ok = (
+        (xal_st_mv_boxing() if al_truthy(xal_st_t18c_lean_erasure()) else None)
         if al_truthy(xal_st_prelude_opaque())
         else None
     )
-    ms = xal_format_ms((sys_time_ns() - t0))
-    print(
-        ("SELF-TEST " + (
-            ("PASSED WITH 22 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
-            if al_truthy(all_ok)
-            else "FAILED"
-        ) + " in " + ms + " ms" + (
-            " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
-            if (lean_bin is None)
-            else ""
-        ))
+    res = (
+        xal_run_self_test_suites(lean_bin, tmp_dir, njobs, threads)
+        if al_truthy(pre_ok)
+        else cons(None, 0)
     )
+    all_ok = head(res)
+    skips = tail(res)
+    ms = xal_format_ms((sys_time_ns() - t0))
+    print(("SELF-TEST " + ("FAILED" if (not al_truthy(all_ok)) else (("PASSED WITH " + str(skips) + " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)") if (skips > 0) else "ALL PASSED")) + " in " + ms + " ms"))
     if al_truthy(all_ok):
         return 0
     else:
@@ -155,8 +140,10 @@ def xal_print_help():
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
+    print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
+    print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
     print("  --lean <path>        Explicit lean4 binary path for --self-test")
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
     print("  --stats              Print LEAN stats line")
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     print("  --help, -h           Show this help message")
@@ -213,6 +200,10 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
             return xal_take_str(a, rest, opts, "module")
         elif al_equal(a, "--roots"):
             return xal_take_str(a, rest, opts, "roots")
+        elif al_equal(a, "--emit-prelude"):
+            return xal_parse_args_loop(rest, map_put(opts, "emit-prelude", True))
+        elif al_equal(a, "--import-prelude"):
+            return xal_parse_args_loop(rest, map_put(opts, "import-prelude", True))
         elif al_equal(a, "--lean"):
             return xal_take_str(a, rest, opts, "lean")
         elif al_equal(a, "--jobs"):
@@ -274,7 +265,12 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
             mod_name = al_map_get_or(opts, "module", "AlienExtracted")
             out_path = al_map_get_or(opts, "out", None)
             want_stats = al_map_get_or(opts, "stats", None)
-            ok, res, dcnt, lcnt = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pres), None), mod_name, None, roots)
+            ok, res, dcnt, lcnt = xal_translate_program_roots(
+    xal_t18c_lean_erase_forms(tail(pres), None),
+    mod_name,
+    (sym("open") if al_truthy(opts.get("import-prelude")) else None),
+    roots
+)
             if (ok is None):
                 return xal_err(res)
             else:
@@ -290,7 +286,19 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
                         xal_write_stderr((st_line + "\n"))
                 return 0
 
-# Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+# Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+# local
+# !caps: (!io !fs)
+def xal_run_emit_prelude(opts: dict[str, Any]) -> int:
+    out_path = al_map_get_or(opts, "out", None)
+    res = xal_emit_prelude_standalone()
+    if (not (out_path is None)):
+        write_file(out_path, res)
+    else:
+        xal_write_stdout(res)
+    return 0
+
+# Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
     argv = sys_argv()
@@ -310,6 +318,8 @@ def xa_cli_main():
                 return xal_print_help()
             elif al_truthy(opts.get("self-test")):
                 return xal_run_self_test(opts)
+            elif al_truthy(opts.get("emit-prelude")):
+                return xal_run_emit_prelude(opts)
             else:
                 return xal_run_extract_file(opts)
 

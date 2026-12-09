@@ -1,0 +1,960 @@
+;;; lib/mvc/live_registry.aln -- AlienLive session registry: fixed-capacity, byte-budgeted, zero monitors (--acr)
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; live-registry-start spawns exactly three long-lived actors: the registry core (all registry state) and its two
+;;; credit-windowed ingress lanes, live-data (events, renders, grants, anonymous reserves) and live-ctl (fences,
+;;; authenticated reserves, binds, revocations, drain, stop), so a data flood can fill only live-data. The core
+;;; admits sessions under global, anonymous, tenant, principal and byte caps (anonymous load at most half of the
+;;; slots and bytes), forwards calls to session actors under per-session queue credits held until dequeue (LrDone,
+;;; heartbeats), applies a per-session GCRA, and retires sessions quiescently: the broker record is tombstoned at
+;;; once, LsStop proves no :commit runs again, and 'fenced is answered only when the writers quiesced too. Liveness
+;;; is probed with __acr_rt_pid_alive on a starvation-free 1 s tick, 256 sessions per tick, round-robin.
+
+(module mvc.live_registry
+  (export
+    LiveCfg make-livecfg livecfg-key livecfg-max-sessions livecfg-max-anon-sessions livecfg-max-per-tenant
+    livecfg-max-per-principal livecfg-max-total-bytes livecfg-max-anon-bytes livecfg-max-anon-pending
+    livecfg-unattached-ttl-ms livecfg-idle-ttl-ms livecfg-rate livecfg-max-inflight livecfg-call-timeout-ms livecfg-lane-window
+    livecfg-with-max-sessions livecfg-with-max-anon-sessions livecfg-with-max-total-bytes livecfg-with-max-anon-bytes
+    livecfg-with-max-anon-pending livecfg-with-max-per-principal livecfg-with-max-per-tenant livecfg-with-unattached-ttl-ms
+    livecfg-with-idle-ttl-ms livecfg-with-rate livecfg-with-lane-window livecfg-with-call-timeout-ms livecfg-with-max-inflight
+    live-cfg-default live-cfg-validate live-cfg-check-view live-view-charge live-core-mbox-estimate
+    LiveRegistry liveregistry-core liveregistry-data liveregistry-ctl liveregistry-lane liveregistry-call-ms
+    liveregistry-idle-ms liveregistry-unatt-ms liveregistry-quiesce-ms
+    LiveStats livestats-sessions livestats-anon livestats-bytes livestats-anon-bytes livestats-anon-pending
+    livestats-retiring livestats-draining livestats-inflight
+    LiveRegCmd LrReserve LrBind LrEvent LrRender LrGrant LrFence LrRevokeSid LrRevokeUid LrDrain LrStop LrStats
+    LrDone LrHeartbeat LrGone LrStopAck LrInit
+    LaneMsg LnFwd LnCredit LnFenceDone LnStop
+    LsMsg LsBound LsEvent LsRender LsGrant LsStop LrHeartbeatAck
+    LiveReply LvAnswer LrExisting LrReserved LrBound LrFenced LrRevokeAck LrStatsIs
+    live-key live-cmd-ctl-p live-reg-send live-reg-call live-drain-replies
+    live-registry-start live-registry-start-lane live-registry-drain live-registry-stop live-registry-drain! live-registry-stop!
+    live-registry-revoke-sid!
+    live-registry-revoke-uid! live-revoke live-revoke-hook live-registry-stats)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import crypto :as crypto)
+  (import web.ratelimit_core :as rlc)
+  (import mvc.types :as mt)
+  (import mvc.stream :as ms)
+  (import mvc.stream_live :as msl)
+  (import mvc.live_core :as lc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Registry configuration: the 32-byte channel MAC key, capacity buckets, byte budgets, TTLs, the per-session
+  ;; event rate, the per-session forward credit, the caller wait and the ingress lane window.
+  (struct LiveCfg (key str) (max-sessions i64) (max-anon-sessions i64) (max-per-tenant i64) (max-per-principal i64)
+    (max-total-bytes i64) (max-anon-bytes i64) (max-anon-pending i64) (unattached-ttl-ms i64) (idle-ttl-ms i64)
+    (rate rlc/RatePolicy) (max-inflight i64) (call-timeout-ms i64) (lane-window i64))
+
+  ;; Defaults: 512 sessions (128 anonymous), 256 per tenant, 8 per principal, 64 MiB (32 MiB anonymous), 64 pending
+  ;; anonymous reservations, 15 s unattached and 300 s idle TTLs, 20 events/s burst 40, 4 in flight, 2 s, window 1,024.
+  (def live-cfg-default ((key str)) -> LiveCfg
+    (make-livecfg key 512 128 256 8 67108864 33554432 64 15000 300000 (rlc/make-ratepolicy "live-event" 20 1000 40 1 1024) 4 2000 1024))
+
+  ;; Byte charge of one reservation: committed and candidate state, snapshot, transient tree and patch, 4 KiB envelope.
+  (def live-view-charge ((state-cap i64) (render-cap i64)) -> i64
+    (fx+ (fx+ (fx* 2 state-cap) (fx* 3 render-cap)) 4096))
+
+  ;; Registry core mailbox bound: two lane windows plus max-inflight + 4 peer messages per session.
+  (def live-core-mbox-estimate ((cfg LiveCfg)) -> i64
+    (fx+ (fx* 2 (livecfg-lane-window cfg)) (fx* (livecfg-max-sessions cfg) (fx+ (livecfg-max-inflight cfg) 4))))
+
+  ;; True iff every byte of s is zero.
+  (def- all-zero-p ((s str) (i i64)) -> bool (or (fx>= i (len s)) (and (fx= (byte s i) 0) (all-zero-p s (fx+ i 1)))))
+
+  ;; GCRA parameters of the event rate policy, or Err.
+  (def- rate-params ((cfg LiveCfg)) -> (res/Result rlc/GcraParams str)
+    (match (rlc/rate-policies-validate (list (livecfg-rate cfg))
+             (rlc/make-ratetablecfg 50 16 8 8 (crypto/sha256 (cat "aw8/live-rate" (livecfg-key cfg)))))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ps) (match (rlc/rate-policy-id ps (rlc/ratepolicy-id (livecfg-rate cfg)))
+                     ((res/Err _) (res/Err "live-cfg: rate policy id"))
+                     ((res/Ok id) (let ((g (rlc/rate-policy-params ps id))) (if (null g) (res/Err "live-cfg: rate params") (res/Ok g))))))))
+
+  ;; Ok with the GCRA parameters when cfg is within every bound and its core mailbox bound is at most half of max-mbox.
+  (def live-cfg-validate ((cfg LiveCfg) (max-mbox i64)) -> (res/Result rlc/GcraParams str)
+    (let ((ms0 (livecfg-max-sessions cfg)) (tb (livecfg-max-total-bytes cfg)) (k (livecfg-key cfg)))
+      (cond
+        ((or (not (fx= (len k) 32)) (all-zero-p k 0)) (res/Err "live-cfg: key must be 32 bytes, not all zero"))
+        ((or (fx< ms0 1) (fx> ms0 65536)) (res/Err "live-cfg: max-sessions outside 1..65536"))
+        ((or (fx< (livecfg-max-anon-sessions cfg) 1) (fx> (livecfg-max-anon-sessions cfg) (fx/ ms0 2))) (res/Err "live-cfg: max-anon-sessions outside 1..max-sessions / 2"))
+        ((or (fx< (livecfg-max-per-tenant cfg) 1) (fx> (livecfg-max-per-tenant cfg) ms0)) (res/Err "live-cfg: max-per-tenant outside 1..max-sessions"))
+        ((or (fx< (livecfg-max-per-principal cfg) 1) (fx> (livecfg-max-per-principal cfg) 64)) (res/Err "live-cfg: max-per-principal outside 1..64"))
+        ((or (fx< tb 1048576) (fx> tb 1073741824)) (res/Err "live-cfg: max-total-bytes outside 1 MiB..1 GiB"))
+        ((or (fx< (livecfg-max-anon-bytes cfg) 0) (fx> (livecfg-max-anon-bytes cfg) (fx/ tb 2))) (res/Err "live-cfg: max-anon-bytes above max-total-bytes / 2"))
+        ((or (fx< (livecfg-max-anon-pending cfg) 1) (fx> (livecfg-max-anon-pending cfg) (livecfg-max-anon-sessions cfg))) (res/Err "live-cfg: max-anon-pending outside 1..max-anon-sessions"))
+        ((or (fx< (livecfg-unattached-ttl-ms cfg) 1000) (fx> (livecfg-unattached-ttl-ms cfg) 15000)) (res/Err "live-cfg: unattached-ttl outside 1..15 s"))
+        ((or (fx< (livecfg-idle-ttl-ms cfg) 10000) (fx> (livecfg-idle-ttl-ms cfg) 3600000)) (res/Err "live-cfg: idle-ttl outside 10 s..1 h"))
+        ((or (fx< (livecfg-max-inflight cfg) 1) (fx> (livecfg-max-inflight cfg) 8)) (res/Err "live-cfg: max-inflight outside 1..8"))
+        ((or (fx< (livecfg-call-timeout-ms cfg) 100) (fx> (livecfg-call-timeout-ms cfg) 10000)) (res/Err "live-cfg: call-timeout-ms outside 100..10000"))
+        ((or (fx< (livecfg-lane-window cfg) 16) (fx> (livecfg-lane-window cfg) 65536)) (res/Err "live-cfg: lane-window outside 16..65536"))
+        ((fx> (fx* 2 (live-core-mbox-estimate cfg)) max-mbox) (res/Err "live-cfg: core mailbox bound exceeds half of ALIEN_ACR_MAX_MBOX"))
+        (t (rate-params cfg)))))
+
+  ;; The charge of a view (state-cap, render-cap), refused when it exceeds the authenticated reserve.
+  (def live-cfg-check-view ((cfg LiveCfg) (state-cap i64) (render-cap i64)) -> (res/Result i64 str)
+    (let ((c (live-view-charge state-cap render-cap)))
+      (cond
+        ((or (fx< state-cap 1) (fx> state-cap (lc/LIVE-MAX-STATE-BYTES)) (fx< render-cap 1) (fx> render-cap (lc/LIVE-MAX-RENDER-BYTES)))
+         (res/Err "live-cfg: view caps out of bounds"))
+        ((fx> c (fx- (livecfg-max-total-bytes cfg) (livecfg-max-anon-bytes cfg))) (res/Err "live-charge-exceeds-reserve"))
+        (t (res/Ok c)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Handle and protocol (data only; every call carries a ref, a reply PID and an absolute deadline)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opaque registry handle: the core, the two ingress lanes, the broker's live lane and caller-side timings (no key).
+  (struct LiveRegistry (core (pid LiveRegCmd)) (data (pid LaneMsg)) (ctl (pid LaneMsg)) (lane ms/StreamLiveLane)
+    (call-ms i64) (idle-ms i64) (unatt-ms i64) (quiesce-ms i64))
+
+  ;; Snapshot of registry load.
+  (struct LiveStats (sessions i64) (anon i64) (bytes i64) (anon-bytes i64) (anon-pending i64) (retiring i64) (draining bool)
+    (inflight i64))
+
+  ;; Registry commands (callers through the lanes) and peer notices (sessions, directly to the core).
+  (data LiveRegCmd
+    (LrReserve (ref i64) (key str) (bind lc/LiveBinding) (sid str) (mount str) (pkey str) (tkey str) (anon bool) (bytes i64)
+      (deadline i64) (reply (pid LiveReply)))
+    (LrBind (ref i64) (key str) (gen i64) (spid (pid LsMsg)) (inst str) (deadline i64) (reply (pid LiveReply)))
+    (LrEvent (ref i64) (key str) (bind lc/LiveBinding) (ev lc/LiveEvent) (rctx lc/LiveReqCtx) (ctx mt/MvcCtx) (deadline i64)
+      (reply (pid LiveReply)))
+    (LrRender (ref i64) (key str) (bind lc/LiveBinding) (inst str) (after i64) (deadline i64) (reply (pid LiveReply)))
+    (LrGrant (ref i64) (key str) (bind lc/LiveBinding) (inst str) (after i64) (now-u i64) (deadline i64) (reply (pid LiveReply)))
+    (LrFence (ref i64) (key str) (req bool) (deadline i64) (reply (pid LiveReply)))
+    (LrRevokeSid (ref i64) (sid str) (deadline i64) (reply (pid LiveReply)))
+    (LrRevokeUid (ref i64) (uid i64) (min-epoch i64) (deadline i64) (reply (pid LiveReply)))
+    (LrDrain (ref i64) (deadline i64) (reply (pid LiveReply)))
+    (LrStop)
+    (LrStats (ref i64) (reply (pid LiveReply)))
+    (LrDone (key str) (gen i64) (ref i64))
+    (LrHeartbeat (key str) (gen i64) (done i64))
+    (LrGone (key str) (gen i64))
+    (LrStopAck (key str) (gen i64) (status sym))
+    (LrInit (data (pid LaneMsg)) (ctl (pid LaneMsg))))
+
+  ;; Ingress lane mailbox: forwarded commands, cumulative dequeue credits, finished request fences, stop.
+  (data LaneMsg (LnFwd (cmd LiveRegCmd)) (LnCredit (total i64)) (LnFenceDone (key str)) (LnStop))
+
+  ;; Session mailbox: bind, forwarded calls (each answered to the caller's reply PID), stop and heartbeat acks.
+  (data LsMsg
+    (LsBound (gen i64) (ch str))
+    (LsEvent (gen i64) (ref i64) (ev lc/LiveEvent) (rctx lc/LiveReqCtx) (ctx mt/MvcCtx) (deadline i64) (reply (pid LiveReply)))
+    (LsRender (gen i64) (ref i64) (inst str) (after i64) (deadline i64) (reply (pid LiveReply)))
+    (LsGrant (gen i64) (ref i64) (inst str) (after i64) (now-u i64) (deadline i64) (reply (pid LiveReply)))
+    (LsStop (gen i64) (ref i64))
+    (LrHeartbeatAck (gen i64)))
+
+  ;; Replies to callers: an HTTP-shaped answer (status, JSON body, Retry-After seconds) or a registry result.
+  (data LiveReply
+    (LvAnswer (ref i64) (status i64) (body str) (retry i64))
+    (LrExisting (ref i64) (gen i64))
+    (LrReserved (ref i64) (gen i64))
+    (LrBound (ref i64) (ch str))
+    (LrFenced (ref i64) (status sym))
+    (LrRevokeAck (ref i64) (fenced i64) (pending i64))
+    (LrStatsIs (ref i64) (stats LiveStats)))
+
+  ;; Registry key of one mount of one session: uid|sid|mount.
+  (def live-key ((uid i64) (sid str) (mount str)) -> str (cat (str uid) "|" sid "|" mount))
+
+  ;; True iff c travels in the control lane (fences, authenticated reserves, binds, revocations, drain, stop, stats).
+  (def live-cmd-ctl-p ((c LiveRegCmd)) -> bool
+    (match c ((LrReserve _ _ _ _ _ _ _ anon _ _ _) (not anon)) ((LrEvent _ _ _ _ _ _ _ _) nil) ((LrRender _ _ _ _ _ _ _) nil)
+      ((LrGrant _ _ _ _ _ _ _ _) nil) (_ t)))
+
+  ;; Send m to p inside xa-try: t iff enqueued.
+  (def- (safe-tell a) ((p (pid a)) (m a)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send p m) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Registration-free liveness probe (rewritten by the ACR pass to the runtime hook; no monitor).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; True iff e has no session PID or its session is no longer alive.
+  (def- spid-dead-p ((e Entry)) -> bool !actors
+    (let ((p (entry-spid e))) (or (null p) (not (__acr_rt_pid_alive p)))))
+
+  ;; Drop every stale reply queued for the caller (callers drain before each call).
+  (def live-drain-replies () -> bool !actors
+    (recv-match
+      ((LvAnswer _ _ _ _) (live-drain-replies)) ((LrExisting _ _) (live-drain-replies)) ((LrReserved _ _) (live-drain-replies))
+      ((LrBound _ _) (live-drain-replies)) ((LrFenced _ _) (live-drain-replies)) ((LrRevokeAck _ _ _) (live-drain-replies))
+      ((LrStatsIs _ _) (live-drain-replies)) ((:after 0) t)))
+
+  ;; Send c through its ingress lane inside xa-try (t iff enqueued).
+  (def live-reg-send ((reg LiveRegistry) (c LiveRegCmd)) -> bool (!actors !try)
+    (safe-tell (if (live-cmd-ctl-p c) (liveregistry-ctl reg) (liveregistry-data reg)) (LnFwd c)))
+
+  ;; One synchronous registry call: stale replies drained, c sent through its lane, the reply carrying ref awaited for
+  ;; at most ms; a refused send or a timeout is LvAnswer ref 503.
+  (def live-reg-call ((reg LiveRegistry) (c LiveRegCmd) (ref i64) (ms i64)) -> LiveReply (!actors !try)
+    (progn
+      (live-drain-replies)
+      (if (not (live-reg-send reg c)) (LvAnswer ref 503 "" 1)
+        (recv-match
+          ((LvAnswer r s b y) :when (fx= r ref) (LvAnswer r s b y)) ((LrExisting r g) :when (fx= r ref) (LrExisting r g))
+          ((LrReserved r g) :when (fx= r ref) (LrReserved r g)) ((LrBound r ch) :when (fx= r ref) (LrBound r ch))
+          ((LrFenced r s) :when (fx= r ref) (LrFenced r s)) ((LrRevokeAck r f p) :when (fx= r ref) (LrRevokeAck r f p))
+          ((LrStatsIs r s) :when (fx= r ref) (LrStatsIs r s)) ((:after ms) (LvAnswer ref 503 "" 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Ingress lanes (never block: forward within the window, else answer 503 at once)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Caller ref and reply PID of a command (nil reply for peer notices).
+  (def- cmd-reply ((c LiveRegCmd)) -> (? (pair i64 (pid LiveReply)))
+    (match c
+      ((LrReserve r _ _ _ _ _ _ _ _ _ p) (cons r p)) ((LrBind r _ _ _ _ _ p) (cons r p)) ((LrEvent r _ _ _ _ _ _ p) (cons r p))
+      ((LrRender r _ _ _ _ _ p) (cons r p)) ((LrGrant r _ _ _ _ _ _ p) (cons r p)) ((LrFence r _ _ _ p) (cons r p))
+      ((LrRevokeSid r _ _ p) (cons r p)) ((LrRevokeUid r _ _ _ p) (cons r p)) ((LrDrain r _ p) (cons r p)) ((LrStats r p) (cons r p))
+      (_ nil)))
+
+  ;; Answer c's caller 503 (Retry-After: 1) without forwarding.
+  (def- refuse-cmd ((c LiveRegCmd)) -> bool (!actors !try)
+    (let ((rp (cmd-reply c))) (if (null rp) nil (safe-tell (cdr rp) (LvAnswer (car rp) 503 "" 1)))))
+
+  ;; Key of a request-triggered fence, or nil.
+  (def- req-fence-key ((c LiveRegCmd)) -> (? str) (match c ((LrFence _ k req _ _) (if req k nil)) (_ nil)))
+
+  ;; One ingress lane: fwd forwarded so far, credited dequeued by the core, outstanding request-fence keys fs.
+  (def- lane-loop ((core (pid LiveRegCmd)) (window i64) (fwd i64) (credited i64) (fs (list str))) -> bool (!io !actors !try)
+    (recv-match
+      ((LnFwd c)
+       (let ((fk (req-fence-key c)))
+         (cond
+           ((fx>= (fx- fwd credited) window) (refuse-cmd c) (lane-loop core window fwd credited fs))
+           ((and (not (null fk)) (or (fx>= (len fs) (fx/ window 4)) (not (null (member fk fs)))))
+            (refuse-cmd c) (lane-loop core window fwd credited fs))
+           ((safe-tell core c) (lane-loop core window (fx+ fwd 1) credited (if (null fk) fs (cons fk fs))))
+           (t (refuse-cmd c) (lane-loop core window fwd credited fs)))))
+      ((LnCredit total) (lane-loop core window fwd (if (fx> total credited) total credited) fs))
+      ((LnFenceDone k) (lane-loop core window fwd credited (str-remove fs k nil)))
+      ((LnStop) t)
+      ((:after 1000) (if (__acr_rt_pid_alive core) (lane-loop core window fwd credited fs) t))))
+
+  ;; xs without one occurrence of s.
+  (def- str-remove ((xs (list str)) (s str) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) s) (append (reverse acc) (cdr xs))) (t (str-remove (cdr xs) s (cons (car xs) acc)))))
+
+  ;; Free live-ctl's outstanding slot of request fence key once that fence is answered on any path ('fenced,
+  ;; 'timeout, expired or refused); nil for a non-request fence.
+  (def- fence-done ((ctl (pid LaneMsg)) (key str) (req bool)) -> bool (!actors !try) (if req (safe-tell ctl (LnFenceDone key)) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Core state
+  ;; ---------------------------------------------------------------------------
+
+  ;; A party waiting for a retirement: a fence, a joined call (404 after it), or a joined reserve (re-run after it).
+  (struct Waiter (ref i64) (kind sym) (deadline i64) (reply (pid LiveReply)) (cmd (? LiveRegCmd)) (req bool))
+
+  ;; One registry entry: state 'reserved, 'bound or 'retiring; session PID, reservation holder PID, binding, sid,
+  ;; mount, incarnation and channel; buckets and byte charge; queue credits (inflight, forwarded, outstanding refs);
+  ;; GCRA TAT; retirement waiters and halves (session done, writers quiesced, tombstone outstanding, last LsStop).
+  (struct Entry (key str) (gen i64) (state sym) (spid (? (pid LsMsg))) (res-pid (? (pid LiveReply))) (bind lc/LiveBinding)
+    (sid str) (mount str) (inst str) (ch str) (anon bool) (pkey str) (tkey str) (bytes i64) (born-ns i64) (inflight i64)
+    (fwd i64) (outs (list i64)) (tat i64) (waiters (list Waiter)) (sess-done bool) (quiesced bool) (tomb-out bool) (stop-ns i64))
+
+  ;; A revocation or drain waiting for every one of its keys to retire.
+  (struct RevOp (ref i64) (deadline i64) (reply (pid LiveReply)) (keys (list str)) (fenced i64))
+
+  ;; Core state: configuration and rate, the broker lane and ingress lanes, entries, channel index, counters and
+  ;; buckets, pending revocations, bounded revocation ledger (rev-sids, rev-uid-ep), drain flag, tick and
+  ;; priority-scan clocks, round-robin cursor, lane dequeue counts.
+  (struct CoreSt (cfg LiveCfg) (gp rlc/GcraParams) (slane ms/StreamLiveLane) (data (pid LaneMsg)) (ctl (pid LaneMsg))
+    (entries (map str Entry)) (chans (map str str)) (next-gen i64) (n-sess i64) (n-anon i64) (n-pending i64) (bytes i64)
+    (anon-bytes i64) (tenants (map str i64)) (princs (map str i64)) (revs (list RevOp)) (retiring (list str)) (draining bool)
+    (tick-ns i64) (scan-ns i64) (rr i64) (dq-data i64) (dq-ctl i64)
+    (rev-sids (map str i64)) (rev-uid-ep (map i64 (pair i64 i64))))
+
+  ;; Maximum entries retained in each registry revocation ledger map (bounded memory).
+  (def- REV-LEDGER-MAX () -> i64 4096)
+
+  ;; Minimum retention window of a revoked sid in the registry ledger (1 hour in ns).
+  (def- REV-SID-MIN-NS () -> i64 3600000000000)
+
+  ;; Retention window for a revoked sid: max(1 hour, 2 * idle-ttl-ms) in ns.
+  (def- rev-sid-ttl-ns ((cfg LiveCfg)) -> i64
+    (let ((t2 (fx* (livecfg-idle-ttl-ms cfg) 2000000)))
+      (if (fx> t2 (REV-SID-MIN-NS)) t2 (REV-SID-MIN-NS))))
+
+  ;; Prune expired entries (exp <= now) from the revoked-sid map.
+  (def- prune-rev-sids ((ks (list str)) (now i64) (m (map str i64))) -> (map str i64)
+    (cond
+      ((null ks) m)
+      ((fx<= (get-or m (car ks) 0) now) (prune-rev-sids (cdr ks) now (del m (car ks))))
+      (t (prune-rev-sids (cdr ks) now m))))
+
+  ;; Key with the smallest monotonic expiry in a non-empty string->i64 map (for bounded-capacity eviction).
+  (def- oldest-str-key ((ks (list str)) (m (map str i64)) (best str) (bt i64)) -> str
+    (if (null ks) best
+      (let ((v (get-or m (car ks) bt)))
+        (if (or (equal best "") (fx< v bt))
+          (oldest-str-key (cdr ks) m (car ks) v)
+          (oldest-str-key (cdr ks) m best bt)))))
+
+  ;; Key with the smallest last-updated timestamp in a non-empty uid->(min-ep . ts) map.
+  (def- oldest-uid-key ((ks (list i64)) (m (map i64 (pair i64 i64))) (best i64) (bt i64) (has-b bool)) -> i64
+    (if (null ks) best
+      (let ((p (get m (car ks))))
+        (if (and (not (null p)) (or (not has-b) (fx< (cdr p) bt)))
+          (oldest-uid-key (cdr ks) m (car ks) (cdr p) t)
+          (oldest-uid-key (cdr ks) m best bt has-b)))))
+
+  ;; Record sid in the registry's revoked-sid ledger (pruning expired entries and capping at REV-LEDGER-MAX).
+  (def- record-revoke-sid ((st CoreSt) (sid str) (now i64)) -> CoreSt
+    (if (fx= (len sid) 0) st
+      (let* ((exp (fx+ now (rev-sid-ttl-ns (corest-cfg st))))
+             (m0 (corest-rev-sids st))
+             (m1 (if (and (not (has m0 sid)) (fx>= (len m0) (REV-LEDGER-MAX)))
+                   (let ((mp (prune-rev-sids (map-keys m0) now m0)))
+                     (if (fx>= (len mp) (REV-LEDGER-MAX)) (del mp (oldest-str-key (map-keys mp) mp "" 0)) mp))
+                   m0))
+             (cur (get-or m1 sid 0)))
+        (corest-with-rev-sids st (put m1 sid (if (fx> exp cur) exp cur))))))
+
+  ;; Record uid -> min-epoch in the registry's revoked-uid ledger (monotonic; mep < 0 revokes all valid epochs).
+  (def- record-revoke-uid ((st CoreSt) (uid i64) (mep i64) (now i64)) -> CoreSt
+    (if (fx< uid 0) st
+      (let* ((eff (if (fx< mep 0) (fx+ (lc/LIVE-INT-MAX) 1) mep))
+             (m0 (corest-rev-uid-ep st))
+             (cur (get m0 uid))
+             (ep (if (and (not (null cur)) (fx> (car cur) eff)) (car cur) eff))
+             (m1 (if (and (null cur) (fx>= (len m0) (REV-LEDGER-MAX)))
+                   (del m0 (oldest-uid-key (map-keys m0) m0 0 0 nil))
+                   m0)))
+        (corest-with-rev-uid-ep st (put m1 uid (cons ep now))))))
+
+  ;; True iff (uid, epoch, sid) is fenced by the registry's revocation ledger at now.
+  (def- ledger-revoked-p ((st CoreSt) (uid i64) (ep i64) (sid str) (now i64)) -> bool
+    (let ((sexp (get (corest-rev-sids st) sid))
+          (uep (get (corest-rev-uid-ep st) uid)))
+      (or (and (not (null sexp)) (fx< now sexp))
+          (and (not (null uep)) (fx< ep (car uep))))))
+
+  ;; Answer a caller inside xa-try.
+  (def- tell ((p (pid LiveReply)) (m LiveReply)) -> bool (!actors !try) (safe-tell p m))
+
+  ;; Bucket map with key k adjusted by d (entries at 0 removed).
+  (def- bump ((m (map str i64)) (k str) (d i64)) -> (map str i64)
+    (let ((v (fx+ (get-or m k 0) d))) (if (fx<= v 0) (del m k) (put m k v))))
+
+  ;; State with entry e stored.
+  (def- put-e ((st CoreSt) (e Entry)) -> CoreSt (corest-with-entries st (put (corest-entries st) (entry-key e) e)))
+
+  ;; State with the counters, buckets and charges of e added (d = 1) or released (d = -1).
+  (def- account ((st CoreSt) (e Entry) (d i64)) -> CoreSt
+    (let ((b (fx* d (entry-bytes e))) (an (entry-anon e)))
+      (make-corest (corest-cfg st) (corest-gp st) (corest-slane st) (corest-data st) (corest-ctl st) (corest-entries st) (corest-chans st)
+        (corest-next-gen st) (fx+ (corest-n-sess st) d) (if an (fx+ (corest-n-anon st) d) (corest-n-anon st)) (corest-n-pending st)
+        (fx+ (corest-bytes st) b) (if an (fx+ (corest-anon-bytes st) b) (corest-anon-bytes st))
+        (if an (corest-tenants st) (bump (corest-tenants st) (entry-tkey e) d)) (bump (corest-princs st) (entry-pkey e) d)
+        (corest-revs st) (corest-retiring st) (corest-draining st) (corest-tick-ns st) (corest-scan-ns st) (corest-rr st)
+        (corest-dq-data st) (corest-dq-ctl st) (corest-rev-sids st) (corest-rev-uid-ep st))))
+
+  ;; State without entry e (charges released, channel index and pending-anonymous count updated).
+  (def- drop-e ((st CoreSt) (e Entry)) -> CoreSt
+    (let ((st1 (account st e -1)))
+      (corest-with-n-pending
+        (corest-with-chans (corest-with-entries st1 (del (corest-entries st1) (entry-key e))) (del (corest-chans st1) (entry-ch e)))
+        (if (and (entry-anon e) (eq (entry-state e) 'reserved)) (fx- (corest-n-pending st1) 1) (corest-n-pending st1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Quiescent retirement
+  ;; ---------------------------------------------------------------------------
+
+  ;; Send the registry's LsTombstone for e (reply to the core; one outstanding per record).
+  (def- send-tomb ((st CoreSt) (e Entry)) -> Entry (!actors !try)
+    (let (((me (pid ms/StreamReply)) (self)))
+      (if (safe-tell (corest-slane st) (ms/LsTombstone 0 (entry-ch e) (entry-inst e) me)) (entry-with-tomb-out e t) e)))
+
+  ;; Start (or continue) retiring e for optional caller PID caller: an already-done quiesced entry or a reservation
+  ;; whose holder is gone, expired, done or equal to caller is freed at once; an active in-flight reservation held by
+  ;; another live actor becomes 'retiring (quiesced, waiting on LrBind/LrGone or holder exit) so revocations fence
+  ;; in-flight :init; a bound session becomes 'retiring, tombstoned and sent LsStop.
+  (def- retire-for ((st CoreSt) (e Entry) (caller (? (pid LiveReply)))) -> CoreSt (!io !actors !try)
+    (let ((now (net/acr-monotonic-ns)))
+      (cond
+        ((and (entry-sess-done e) (entry-quiesced e)) (finish-retire st e))
+        ((eq (entry-state e) 'reserved)
+         (let ((rp (entry-res-pid e)))
+           (if (or (entry-sess-done e) (null rp) (not (__acr_rt_pid_alive rp))
+                   (and (not (null caller)) (equal rp caller))
+                   (fx>= now (fx+ (entry-born-ns e) 5000000000)))
+             (finish-retire st e)
+             (let* ((e0 (entry-with-quiesced (entry-with-state e 'retiring) t))
+                    (st1 (corest-with-retiring (put-e st e0) (cons (entry-key e) (corest-retiring st)))))
+               (if (entry-anon e) (corest-with-n-pending st1 (fx- (corest-n-pending st1) 1)) st1)))))
+        ((eq (entry-state e) 'retiring) st)
+        (t (let* ((p (entry-spid e))
+                  (sent (or (entry-sess-done e) (and (not (null p)) (safe-tell p (LsStop (entry-gen e) 0)))))
+                  (dead (or (null p) (not (__acr_rt_pid_alive p))))
+                  (e0 (entry-with-stop-ns (entry-with-sess-done (entry-with-state e 'retiring) (or (entry-sess-done e) dead (and (not sent) (null p)))) now))
+                  (e1 (if (entry-quiesced e0) e0 (send-tomb st e0))))
+             (corest-with-retiring (put-e st e1) (cons (entry-key e) (corest-retiring st))))))))
+
+  ;; Start (or continue) retiring e without a caller-exclusion PID.
+  (def- retire ((st CoreSt) (e Entry)) -> CoreSt (!io !actors !try) (retire-for st e nil))
+
+  ;; Answer every waiter of a completed retirement and re-run joined reserves.
+  (def- answer-waiters ((st CoreSt) (ws (list Waiter)) (key str)) -> CoreSt (!io !actors !try)
+    (if (null ws) st
+      (let ((w (car ws)))
+        (answer-waiters
+          (cond
+            ((eq (waiter-kind w) 'fence)
+             (tell (waiter-reply w) (LrFenced (waiter-ref w) 'fenced))
+             (fence-done (corest-ctl st) key (waiter-req w))
+             st)
+            ((eq (waiter-kind w) 'reserve) (let ((c (waiter-cmd w))) (if (null c) st (on-reserve st c))))
+            (t (tell (waiter-reply w) (LvAnswer (waiter-ref w) 404 "{\"error\":\"no live session\"}" 0)) st))
+          (cdr ws) key))))
+
+  ;; Revocations with key k retired (answered when their last key retired).
+  (def- revs-done ((rs (list RevOp)) (k str) (acc (list RevOp))) -> (list RevOp) (!actors !try)
+    (if (null rs) (reverse acc)
+      (let* ((r (car rs)) (had (not (null (member k (revop-keys r))))) (ks (str-remove (revop-keys r) k nil))
+             (r1 (if had (revop-with-fenced (revop-with-keys r ks) (fx+ (revop-fenced r) 1)) r)))
+        (if (and had (null ks))
+          (progn (tell (revop-reply r1) (LrRevokeAck (revop-ref r1) (revop-fenced r1) 0)) (revs-done (cdr rs) k acc))
+          (revs-done (cdr rs) k (cons r1 acc))))))
+
+  ;; Complete the retirement of e: the entry and its charges are freed, then its waiters and revocations answered.
+  (def- finish-retire ((st CoreSt) (e Entry)) -> CoreSt (!io !actors !try)
+    (let* ((k (entry-key e)) (st1 (corest-with-retiring (drop-e st e) (str-remove (corest-retiring st) k nil)))
+           (st2 (corest-with-revs st1 (revs-done (corest-revs st1) k nil))))
+      (answer-waiters st2 (reverse (entry-waiters e)) k)))
+
+  ;; Complete every retiring entry of ks whose session is done and whose writers quiesced.
+  (def- settle ((st CoreSt) (ks (list str))) -> CoreSt (!io !actors !try)
+    (if (null ks) st
+      (let ((e (get (corest-entries st) (car ks))))
+        (settle (if (and (not (null e)) (eq (entry-state e) 'retiring) (entry-sess-done e) (entry-quiesced e)) (finish-retire st e) st)
+                (cdr ks)))))
+
+  ;; Join a waiter to e's retirement, or refuse it 503 at once: a 65th joiner and any joiner while the registry drains
+  ;; (a refused request fence frees its live-ctl slot).
+  (def- join ((st CoreSt) (e Entry) (w Waiter)) -> CoreSt (!actors !try)
+    (if (or (fx>= (len (entry-waiters e)) 64) (corest-draining st))
+      (progn (tell (waiter-reply w) (LvAnswer (waiter-ref w) 503 "" 1)) (fence-done (corest-ctl st) (entry-key e) (waiter-req w)) st)
+      (put-e st (entry-with-waiters e (cons w (entry-waiters e))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Command handlers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refusal status of a new reservation (0 when admitted): draining, slots, bytes, anonymous caps, buckets.
+  (def- admit-status ((st CoreSt) (anon bool) (bytes i64) (pkey str) (tkey str)) -> i64
+    (let ((c (corest-cfg st)))
+      (cond
+        ((corest-draining st) 503)
+        ((or (fx< bytes 1) (fx> bytes (livecfg-max-total-bytes c)) (fx>= (corest-n-sess st) (livecfg-max-sessions c))
+             (fx> (fx+ (corest-bytes st) bytes) (livecfg-max-total-bytes c))) 503)
+        ((and anon (or (fx> bytes (livecfg-max-anon-bytes c)) (fx> (fx+ (corest-anon-bytes st) bytes) (livecfg-max-anon-bytes c)))) 503)
+        ((and anon (or (fx>= (corest-n-anon st) (livecfg-max-anon-sessions c)) (fx>= (corest-n-pending st) (livecfg-max-anon-pending c)))) 429)
+        ((and (not anon) (fx> bytes (fx- (livecfg-max-total-bytes c) (livecfg-max-anon-bytes c)))) 503)
+        ((fx>= (get-or (corest-princs st) pkey 0) (livecfg-max-per-principal c)) 429)
+        ((and (not anon) (fx>= (get-or (corest-tenants st) tkey 0) (livecfg-max-per-tenant c))) 429)
+        (t 0))))
+
+  ;; LrReserve: refused while draining or fenced by the revocation ledger; an existing matching live session is reused,
+  ;; an expired reservation is freed immediately, a mismatching, dead or retiring one is retired first (the reserve
+  ;; joins it), else the caps decide.
+  (def- on-reserve ((st CoreSt) (c LiveRegCmd)) -> CoreSt (!io !actors !try)
+    (match c
+      ((LrReserve ref key b sid mount pkey tkey anon bytes dl reply)
+       (let ((e (get (corest-entries st) key)) (now (net/acr-monotonic-ns)))
+         (cond
+           ((or (fx>= now dl) (corest-draining st)) (tell reply (LvAnswer ref 503 "" 1)) st)
+           ((ledger-revoked-p st (lc/livebinding-uid b) (lc/livebinding-auth-epoch b) sid now)
+            (tell reply (LvAnswer ref 404 "{\"error\":\"revoked\"}" 0)) st)
+           ((and (not (null e)) (eq (entry-state e) 'bound) (lc/livebinding-same-p (entry-bind e) b) (not (spid-dead-p e)))
+            (tell reply (LrExisting ref (entry-gen e))) st)
+           ((and (not (null e)) (eq (entry-state e) 'reserved))
+            (if (fx>= now (fx+ (entry-born-ns e) 5000000000)) (on-reserve (finish-retire st e) c)
+              (progn (tell reply (LvAnswer ref 503 "" 1)) st)))
+           ((not (null e))
+            (let ((st1 (retire st e)) (w (make-waiter ref 'reserve dl reply c nil)))
+              (let ((e1 (get (corest-entries st1) key))) (if (null e1) (on-reserve st1 c) (join st1 e1 w)))))
+           (t (let ((s (admit-status st anon bytes pkey tkey)))
+                (if (fx> s 0) (progn (tell reply (LvAnswer ref s "" 1)) st)
+                  (let* ((g (corest-next-gen st))
+                         (e0 (make-entry key g 'reserved nil reply b sid mount "" "" anon pkey tkey bytes now 0 0 nil 0 nil nil nil nil 0))
+                         (st1 (account (put-e (corest-with-next-gen st (fx+ g 1)) e0) e0 1)))
+                    (tell reply (LrReserved ref g))
+                    (if anon (corest-with-n-pending st1 (fx+ (corest-n-pending st1) 1)) st1))))))))
+      (_ st)))
+
+  ;; LrBind: a live reservation becomes 'bound; the core computes the channel and sends LsBound gen ch. A fenced
+  ;; retiring reservation or ledger-revoked reservation is rejected 404 and settled at once; refusing any other
+  ;; matching reservation (dead PID, draining, bad inst, expired) frees it at once instead of stranding it for 5 s.
+  (def- on-bind ((st CoreSt) (ref i64) (key str) (gen i64) (p (pid LsMsg)) (inst str) (reply (pid LiveReply))) -> CoreSt (!io !actors !try)
+    (let ((e (get (corest-entries st) key)) (now (net/acr-monotonic-ns)))
+      (cond
+        ((null e) (tell reply (LvAnswer ref 503 "" 1)) st)
+        ((and (eq (entry-state e) 'retiring) (fx= (entry-gen e) gen) (null (entry-spid e)))
+         (tell reply (LvAnswer ref 404 "{\"error\":\"revoked\"}" 0))
+         (finish-retire st (entry-with-sess-done e t)))
+        ((or (not (eq (entry-state e) 'reserved)) (not (fx= (entry-gen e) gen)))
+         (tell reply (LvAnswer ref 503 "" 1)) st)
+        ((ledger-revoked-p st (lc/livebinding-uid (entry-bind e)) (lc/livebinding-auth-epoch (entry-bind e)) (entry-sid e) now)
+         (tell reply (LvAnswer ref 404 "{\"error\":\"revoked\"}" 0))
+         (finish-retire st e))
+        ((or (corest-draining st) (not (lc/live-hex16-p inst)) (not (__acr_rt_pid_alive p))
+             (fx>= now (fx+ (entry-born-ns e) 5000000000)))
+         (tell reply (LvAnswer ref 503 "" 1)) (finish-retire st e))
+        (t
+         (let* ((b (entry-bind e)) (ch (lc/live-channel (livecfg-key (corest-cfg st)) (entry-mount e) inst (lc/livebinding-uid b) (entry-sid e)))
+                (e1 (entry-with-ch (entry-with-inst (entry-with-spid (entry-with-state e 'bound) p) inst) ch))
+                (st1 (corest-with-chans (put-e st e1) (put (corest-chans st) ch key))))
+           (safe-tell p (LsBound gen ch))
+           (tell reply (LrBound ref ch))
+           (if (entry-anon e) (corest-with-n-pending st1 (fx- (corest-n-pending st1) 1)) st1))))))
+
+  ;; Forward a data call to the bound session of key: draining (503 at once), expired, absent, retiring (joined), dead,
+  ;; mismatched binding, credit and rate checks first; a failed forward rolls back.
+  (def- on-call ((st CoreSt) (c LiveRegCmd) (key str) (b lc/LiveBinding) (ref i64) (dl i64) (reply (pid LiveReply)) (event bool)) -> CoreSt
+    (!io !actors !try)
+    (let ((e (get (corest-entries st) key)) (now (net/acr-monotonic-ns)) (cfg (corest-cfg st)))
+      (cond
+        ((or (corest-draining st) (fx>= now dl)) (tell reply (LvAnswer ref 503 "" 1)) st)
+        ((or (null e) (eq (entry-state e) 'reserved)) (tell reply (LvAnswer ref 404 "{\"error\":\"no live session\"}" 0)) st)
+        ((eq (entry-state e) 'retiring) (join st e (make-waiter ref 'call dl reply nil nil)))
+        ((or (spid-dead-p e) (not (lc/livebinding-same-p (entry-bind e) b)))
+         (let* ((st1 (retire st (entry-with-sess-done e (spid-dead-p e))))
+                (e1 (get (corest-entries st1) key)))
+           (if (null e1) (progn (tell reply (LvAnswer ref 404 "{\"error\":\"no live session\"}" 0)) st1) (join st1 e1 (make-waiter ref 'call dl reply nil nil)))))
+        ((fx>= (entry-inflight e) (livecfg-max-inflight cfg)) (tell reply (LvAnswer ref 503 "" 1)) st)
+        (t (let ((r (if event (lc/live-gcra (corest-gp st) (entry-tat e) now) (res/Ok (entry-tat e)))))
+             (match r
+               ((res/Err err) (tell reply (LvAnswer ref 429 "{\"error\":\"rate\"}" (match err ((lc/LiveErrRate s) s) (_ 1)))) st)
+               ((res/Ok tat) (forward st (entry-with-tat e tat) c ref reply))))))))
+
+  ;; Forward c to e's session as its LsMsg (inside xa-try), counting the credit; a failed send answers 503.
+  (def- forward ((st CoreSt) (e Entry) (c LiveRegCmd) (ref i64) (reply (pid LiveReply))) -> CoreSt (!actors !try)
+    (let* ((g (entry-gen e)) (p (entry-spid e))
+           (m (match c
+                ((LrEvent r _ _ ev rc ctx dl rp) (LsEvent g r ev rc ctx dl rp))
+                ((LrRender r _ _ inst after dl rp) (LsRender g r inst after dl rp))
+                ((LrGrant r _ _ inst after nu dl rp) (LsGrant g r inst after nu dl rp))
+                (_ (LsStop g -1)))))
+      (if (and (not (null p)) (safe-tell p m))
+        (put-e st (entry-with-outs (entry-with-fwd (entry-with-inflight e (fx+ (entry-inflight e) 1)) (fx+ (entry-fwd e) 1)) (cons ref (entry-outs e))))
+        (progn (tell reply (LvAnswer ref 503 "" 1)) (put-e st e)))))
+
+  ;; LrFence: no session is 'fenced at once; otherwise the fence joins the (started) retirement.
+  (def- on-fence ((st CoreSt) (ref i64) (key str) (req bool) (dl i64) (reply (pid LiveReply))) -> CoreSt (!io !actors !try)
+    (let ((e (get (corest-entries st) key)))
+      (if (null e)
+        (progn (tell reply (LrFenced ref 'fenced)) (fence-done (corest-ctl st) key req) st)
+        (let* ((st1 (retire-for st e reply)) (e1 (get (corest-entries st1) key)))
+          (if (null e1)
+            (progn (tell reply (LrFenced ref 'fenced)) (fence-done (corest-ctl st) key req) st1)
+            (join st1 e1 (make-waiter ref 'fence dl reply nil req)))))))
+
+  ;; Keys of entries matching a revocation: a sid (uid < 0) or a uid below min-epoch.
+  (def- match-keys ((es (list Entry)) (sid str) (uid i64) (min-ep i64) (acc (list str))) -> (list str)
+    (if (null es) acc
+      (let* ((e (car es)) (b (entry-bind e))
+             (hit (if (fx< uid 0) (equal (entry-sid e) sid)
+                    (and (or (fx< min-ep 0) (fx< (lc/livebinding-auth-epoch b) min-ep)) (fx= (lc/livebinding-uid b) uid)))))
+        (match-keys (cdr es) sid uid min-ep (if hit (cons (entry-key e) acc) acc)))))
+
+  ;; Entries of the state.
+  (def- entries-of ((st CoreSt)) -> (list Entry) (entries-loop (corest-entries st) (map-keys (corest-entries st)) nil))
+
+  ;; Loop of entries-of.
+  (def- entries-loop ((m (map str Entry)) (ks (list str)) (acc (list Entry))) -> (list Entry)
+    (if (null ks) acc (let ((e (get m (car ks)))) (entries-loop m (cdr ks) (if (null e) acc (cons e acc))))))
+
+  ;; Retire every key of ks for caller.
+  (def- retire-keys ((st CoreSt) (ks (list str)) (caller (pid LiveReply))) -> CoreSt (!io !actors !try)
+    (if (null ks) st (let ((e (get (corest-entries st) (car ks)))) (retire-keys (if (null e) st (retire-for st e caller)) (cdr ks) caller))))
+
+  ;; Keys of ks still present.
+  (def- present ((st CoreSt) (ks (list str)) (acc (list str))) -> (list str)
+    (cond ((null ks) acc) ((has (corest-entries st) (car ks)) (present st (cdr ks) (cons (car ks) acc))) (t (present st (cdr ks) acc))))
+
+  ;; True iff a joined reserve command matches a sid (uid < 0) or uid/min-ep revocation.
+  (def- reserve-revoked-p ((cmd (? LiveRegCmd)) (sid str) (uid i64) (min-ep i64)) -> bool
+    (if (null cmd) nil
+      (match cmd
+        ((LrReserve _ _ b rsid _ _ _ _ _ _ _)
+         (if (fx< uid 0) (equal rsid sid)
+           (and (fx= (lc/livebinding-uid b) uid) (or (fx< min-ep 0) (fx< (lc/livebinding-auth-epoch b) min-ep)))))
+        (_ nil))))
+
+  ;; Waiters of ws with any revoked joined reserves removed and answered 404 (prevents post-revoke resurrection).
+  (def- filter-revoked-waiters ((ws (list Waiter)) (sid str) (uid i64) (min-ep i64) (acc (list Waiter))) -> (list Waiter) (!actors !try)
+    (if (null ws) (reverse acc)
+      (let ((w (car ws)))
+        (if (and (eq (waiter-kind w) 'reserve) (reserve-revoked-p (waiter-cmd w) sid uid min-ep))
+          (progn (tell (waiter-reply w) (LvAnswer (waiter-ref w) 404 "{\"error\":\"revoked\"}" 0))
+                 (filter-revoked-waiters (cdr ws) sid uid min-ep acc))
+          (filter-revoked-waiters (cdr ws) sid uid min-ep (cons w acc))))))
+
+  ;; Cancel any joined reserve waiters matching a revocation across keys ks before retiring them (callers pass the
+  ;; matched keys plus every retiring key, since a waiter joins an entry whose own binding may not match).
+  (def- cancel-revoked-reserves ((st CoreSt) (ks (list str)) (sid str) (uid i64) (min-ep i64)) -> CoreSt (!actors !try)
+    (if (null ks) st
+      (let ((e (get (corest-entries st) (car ks))))
+        (cancel-revoked-reserves
+          (if (or (null e) (null (entry-waiters e))) st
+            (put-e st (entry-with-waiters e (filter-revoked-waiters (entry-waiters e) sid uid min-ep nil))))
+          (cdr ks) sid uid min-ep))))
+
+  ;; A revocation or drain over ks: every key retired; answered at once when none remain.
+  (def- on-revoke ((st CoreSt) (ks (list str)) (ref i64) (dl i64) (reply (pid LiveReply))) -> CoreSt (!io !actors !try)
+    (let* ((st1 (retire-keys st ks reply)) (left (present st1 ks nil)))
+      (if (null left) (progn (tell reply (LrRevokeAck ref (len ks) 0)) st1)
+        (corest-with-revs st1 (cons (make-revop ref dl reply left (fx- (len ks) (len left))) (corest-revs st1))))))
+
+  ;; Sum of inflight credits.
+  (def- inflight-sum ((es (list Entry)) (acc i64)) -> i64 (if (null es) acc (inflight-sum (cdr es) (fx+ acc (entry-inflight (car es))))))
+
+  ;; Current load snapshot.
+  (def- stats-of ((st CoreSt)) -> LiveStats
+    (make-livestats (corest-n-sess st) (corest-n-anon st) (corest-bytes st) (corest-anon-bytes st) (corest-n-pending st)
+      (len (corest-retiring st)) (corest-draining st) (inflight-sum (entries-of st) 0)))
+
+  ;; Credit returned by a session for call ref of generation gen (only for an outstanding ref of the current gen).
+  (def- on-done ((st CoreSt) (key str) (gen i64) (ref i64)) -> CoreSt
+    (let ((e (get (corest-entries st) key)))
+      (if (or (null e) (not (fx= (entry-gen e) gen)) (null (member ref (entry-outs e)))) st
+        (put-e st (entry-with-outs (entry-with-inflight e (fx- (entry-inflight e) 1)) (i64-remove (entry-outs e) ref nil))))))
+
+  ;; xs without one occurrence of x.
+  (def- i64-remove ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc)) ((fx= (car xs) x) (append (reverse acc) (cdr xs))) (t (i64-remove (cdr xs) x (cons (car xs) acc)))))
+
+  ;; First n of xs.
+  (def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Heartbeat: inflight = min(current inflight, max(0, forwarded - done)), the newest outstanding refs kept, then acked.
+  (def- on-heartbeat ((st CoreSt) (key str) (gen i64) (done i64)) -> CoreSt (!actors !try)
+    (let ((e (get (corest-entries st) key)))
+      (if (or (null e) (not (fx= (entry-gen e) gen))) st
+        (let* ((d0 (if (fx< done 0) 0 done))
+               (n0 (if (fx> (fx- (entry-fwd e) d0) 0) (fx- (entry-fwd e) d0) 0))
+               (n (if (fx< n0 (entry-inflight e)) n0 (entry-inflight e)))
+               (p (entry-spid e)))
+          (if (null p) nil (safe-tell p (LrHeartbeatAck gen)))
+          (put-e st (entry-with-outs (entry-with-inflight e n) (take-i64 (entry-outs e) n nil)))))))
+
+  ;; LrGone or LsStopAck: the session half is done ('quiesced also settles the writer half); a session that left on
+  ;; its own is retired so its record is tombstoned and quiesced before its slot is freed.
+  (def- on-gone ((st CoreSt) (key str) (gen i64) (status sym)) -> CoreSt (!io !actors !try)
+    (let ((e (get (corest-entries st) key)))
+      (if (or (null e) (not (fx= (entry-gen e) gen))) st
+        (let ((e1 (entry-with-quiesced (entry-with-sess-done e t) (or (entry-quiesced e) (eq status 'quiesced)))))
+          (if (eq (entry-state e) 'retiring) (put-e st e1) (retire st e1))))))
+
+  ;; The broker lane's answer to a registry tombstone of channel ch.
+  (def- on-tomb-ack ((st CoreSt) (ch str) (status sym)) -> CoreSt
+    (let* ((k (get (corest-chans st) ch)) (e (if (null k) nil (get (corest-entries st) k))))
+      (if (null e) st (put-e st (entry-with-quiesced (entry-with-tomb-out e nil) (or (entry-quiesced e) (eq status 'quiesced)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Maintenance tick (1 s, after every message when due)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Waiters of key's ws still before their deadline; the others are answered 'timeout / 503 (a request fence also
+  ;; frees its live-ctl slot).
+  (def- expire-waiters ((ws (list Waiter)) (now i64) (ctl (pid LaneMsg)) (key str) (acc (list Waiter))) -> (list Waiter) (!actors !try)
+    (if (null ws) (reverse acc)
+      (let ((w (car ws)))
+        (if (fx< now (waiter-deadline w)) (expire-waiters (cdr ws) now ctl key (cons w acc))
+          (progn (if (eq (waiter-kind w) 'fence) (tell (waiter-reply w) (LrFenced (waiter-ref w) 'timeout))
+                   (tell (waiter-reply w) (LvAnswer (waiter-ref w) 503 "" 1)))
+                 (fence-done ctl key (waiter-req w))
+                 (expire-waiters (cdr ws) now ctl key acc))))))
+
+  ;; Tick work on one retiring entry: waiter deadlines, the tombstone retried once answered, the session re-probed
+  ;; and LsStop re-sent once a second.
+  (def- tick-retiring ((st CoreSt) (ks (list str)) (now i64)) -> CoreSt (!io !actors !try)
+    (if (null ks) st
+      (let ((e (get (corest-entries st) (car ks))))
+        (tick-retiring
+          (if (null e) st
+            (let* ((e1 (entry-with-waiters e (expire-waiters (reverse (entry-waiters e)) now (corest-ctl st) (car ks) nil)))
+                   (e2 (if (or (entry-quiesced e1) (entry-tomb-out e1)) e1 (send-tomb st e1)))
+                   (e3 (if (entry-sess-done e2) e2 (restop e2 now))))
+              (put-e st (entry-with-waiters e3 (reverse (entry-waiters e3))))))
+          (cdr ks) now))))
+
+  ;; A retiring session (or in-flight reservation) re-probed: a dead session or dead/expired reservation holder
+  ;; counts as done; a live bound session is re-sent LsStop once a second.
+  (def- restop ((e Entry) (now i64)) -> Entry (!actors !try)
+    (let ((p (entry-spid e)))
+      (cond
+        ((null p)
+         (let ((rp (entry-res-pid e)))
+           (if (or (null rp) (not (__acr_rt_pid_alive rp)) (fx>= now (fx+ (entry-born-ns e) 5000000000)))
+             (entry-with-sess-done e t)
+             e)))
+        ((not (__acr_rt_pid_alive p)) (entry-with-sess-done e t))
+        ((fx>= now (fx+ (entry-stop-ns e) 1000000000)) (safe-tell p (LsStop (entry-gen e) 0)) (entry-with-stop-ns e now))
+        (t e))))
+
+  ;; Probe up to n bound entries of ks round-robin: dead sessions are retired; expired reservations are freed.
+  (def- tick-probe ((st CoreSt) (ks (list str)) (n i64) (now i64)) -> CoreSt (!io !actors !try)
+    (if (or (null ks) (fx<= n 0)) st
+      (let ((e (get (corest-entries st) (car ks))))
+        (tick-probe
+          (cond
+            ((null e) st)
+            ((and (eq (entry-state e) 'reserved) (fx>= now (fx+ (entry-born-ns e) 5000000000))) (finish-retire st e))
+            ((and (eq (entry-state e) 'bound) (spid-dead-p e)) (retire st (entry-with-sess-done e t)))
+            (t st))
+          (cdr ks) (fx- n 1) now))))
+
+  ;; Revocations still before their deadline; the others are answered with their pending count.
+  (def- expire-revs ((rs (list RevOp)) (now i64) (acc (list RevOp))) -> (list RevOp) (!actors !try)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (if (fx< now (revop-deadline r)) (expire-revs (cdr rs) now (cons r acc))
+          (progn (tell (revop-reply r) (LrRevokeAck (revop-ref r) (revop-fenced r) (len (revop-keys r)))) (expire-revs (cdr rs) now acc))))))
+
+  ;; xs from index i on, then the first i (the round-robin rotation).
+  (def- rotate ((xs (list str)) (i i64)) -> (list str)
+    (let ((n (len xs))) (if (fx= n 0) xs (let ((k (fxmod i n))) (append (drop-n xs k) (take-str xs k nil))))))
+
+  ;; xs without its first n elements.
+  (def- drop-n ((xs (list str)) (n i64)) -> (list str) (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; First n elements of xs.
+  (def- take-str ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-str (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; One maintenance tick: 256 probes round-robin, retirement retries, revocation deadlines, ledger pruning, lane credits.
+  (def- tick ((st CoreSt)) -> CoreSt (!io !actors !try)
+    (let* ((now (net/acr-monotonic-ns)) (ks (map-keys (corest-entries st)))
+           (st1 (tick-probe st (rotate ks (corest-rr st)) 256 now))
+           (st2 (tick-retiring (corest-with-rr st1 (fx+ (corest-rr st1) 256)) (corest-retiring st1) now))
+           (st3 (settle st2 (corest-retiring st2)))
+           (st4 (corest-with-rev-sids st3 (prune-rev-sids (map-keys (corest-rev-sids st3)) now (corest-rev-sids st3)))))
+      (safe-tell (corest-data st4) (LnCredit (corest-dq-data st4)))
+      (safe-tell (corest-ctl st4) (LnCredit (corest-dq-ctl st4)))
+      (corest-with-tick-ns (corest-with-revs st4 (expire-revs (corest-revs st4) now nil)) (fx+ now 1000000000))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. The core loop
+  ;; ---------------------------------------------------------------------------
+
+  ;; Credit return stride: every quarter-window, capped at 64 (so windows 16..63 never stall waiting for the 1 s tick).
+  (def- credit-step ((st CoreSt)) -> i64
+    (let ((q (fx/ (livecfg-lane-window (corest-cfg st)) 4)))
+      (cond ((fx>= q 64) 64) ((fx< q 1) 1) (t q))))
+
+  ;; State after counting one dequeued caller command (credits are returned every credit-step dequeues and on every tick).
+  (def- count-dq ((st CoreSt) (c LiveRegCmd)) -> CoreSt (!actors !try)
+    (let ((step (credit-step st)))
+      (cond
+        ((null (cmd-reply c)) st)
+        ((live-cmd-ctl-p c)
+         (let ((n (fx+ (corest-dq-ctl st) 1))) (if (fx= (fxmod n step) 0) (safe-tell (corest-ctl st) (LnCredit n)) nil) (corest-with-dq-ctl st n)))
+        (t
+         (let ((n (fx+ (corest-dq-data st) 1))) (if (fx= (fxmod n step) 0) (safe-tell (corest-data st) (LnCredit n)) nil) (corest-with-dq-data st n))))))
+
+  ;; Absolute deadline of a caller command (-1 for peer notices, stats, init and stop, which never expire).
+  (def- cmd-deadline ((c LiveRegCmd)) -> i64
+    (match c
+      ((LrReserve _ _ _ _ _ _ _ _ _ d _) d) ((LrBind _ _ _ _ _ d _) d) ((LrEvent _ _ _ _ _ _ d _) d) ((LrRender _ _ _ _ _ d _) d)
+      ((LrGrant _ _ _ _ _ _ d _) d) ((LrFence _ _ _ d _) d) ((LrRevokeSid _ _ d _) d) ((LrRevokeUid _ _ _ d _) d) ((LrDrain _ d _) d)
+      (_ -1)))
+
+  ;; An expired caller command: answered 503 (a fence 'timeout, a request fence freeing its live-ctl slot), no effect.
+  (def- refuse-expired ((st CoreSt) (c LiveRegCmd)) -> CoreSt (!actors !try)
+    (match c
+      ((LrFence ref key req _ reply) (tell reply (LrFenced ref 'timeout)) (fence-done (corest-ctl st) key req) st)
+      (_ (refuse-cmd c) st)))
+
+  ;; Dispatch one command (an expired caller call, revocation or drain is answered and has no other effect).
+  (def- on-cmd ((st0 CoreSt) (c LiveRegCmd)) -> CoreSt (!io !actors !try)
+    (let ((st (count-dq st0 c)))
+      (if (let ((d (cmd-deadline c))) (and (fx>= d 0) (fx>= (net/acr-monotonic-ns) d))) (refuse-expired st c)
+        (match c
+          ((LrReserve _ _ _ _ _ _ _ _ _ _ _) (on-reserve st c))
+          ((LrBind ref key gen p inst _ reply) (on-bind st ref key gen p inst reply))
+          ((LrEvent ref key b _ _ _ dl reply) (on-call st c key b ref dl reply t))
+          ((LrRender ref key b _ _ dl reply) (on-call st c key b ref dl reply nil))
+          ((LrGrant ref key b _ _ _ dl reply) (on-call st c key b ref dl reply nil))
+          ((LrFence ref key req dl reply) (on-fence st ref key req dl reply))
+          ((LrRevokeSid ref sid dl reply)
+           (let* ((st1 (record-revoke-sid st sid (net/acr-monotonic-ns)))
+                  (ks (match-keys (entries-of st1) sid -1 0 nil)))
+             (on-revoke (cancel-revoked-reserves st1 (append ks (corest-retiring st1)) sid -1 0) ks ref dl reply)))
+          ((LrRevokeUid ref uid mep dl reply)
+           (let* ((st1 (record-revoke-uid st uid mep (net/acr-monotonic-ns)))
+                  (ks (match-keys (entries-of st1) "" uid mep nil)))
+             (on-revoke (cancel-revoked-reserves st1 (append ks (corest-retiring st1)) "" uid mep) ks ref dl reply)))
+          ((LrDrain ref dl reply) (on-revoke (corest-with-draining st t) (map-keys (corest-entries st)) ref dl reply))
+          ((LrStats ref reply) (tell reply (LrStatsIs ref (stats-of st))) st)
+          ((LrDone key gen ref) (on-done st key gen ref))
+          ((LrHeartbeat key gen done) (on-heartbeat st key gen done))
+          ((LrGone key gen) (on-gone st key gen 'timeout))
+          ((LrStopAck key gen status) (on-gone st key gen status))
+          ((LrStop) st)
+          ((LrInit _ _) st)))))
+
+  ;; After every message: completed retirements settled, then the tick when due.
+  (def- after ((st CoreSt)) -> CoreSt (!io !actors !try)
+    (let ((st1 (if (null (corest-retiring st)) st (settle st (corest-retiring st)))))
+      (if (fx>= (net/acr-monotonic-ns) (corest-tick-ns st1)) (tick st1) st1)))
+
+  ;; Zero-timeout priority scan (at most once a millisecond): control commands, then authenticated reserves.
+  (def- priority ((st CoreSt)) -> (? LiveRegCmd) (!io !actors)
+    (if (fx< (net/acr-monotonic-ns) (corest-scan-ns st)) nil
+      (recv-match
+        ((LrDrain r d p) (LrDrain r d p)) ((LrStop) (LrStop)) ((LrRevokeSid r s d p) (LrRevokeSid r s d p))
+        ((LrRevokeUid r u m d p) (LrRevokeUid r u m d p)) ((LrFence r k q d p) (LrFence r k q d p))
+        ((LrReserve r k b s m pk tk an by d p) :when (not an) (LrReserve r k b s m pk tk an by d p))
+        ((:after 0) nil))))
+
+  ;; True iff the stop command c ends the loop.
+  (def- stop-p ((c LiveRegCmd)) -> bool (match c ((LrStop) t) (_ nil)))
+
+  ;; The registry core loop.
+  (def- core-loop ((st CoreSt)) -> bool (!io !actors !try)
+    (let ((pc (priority st)) (now (net/acr-monotonic-ns)))
+      (cond
+        ((and (not (null pc)) (stop-p pc)) (core-stop st))
+        ((not (null pc)) (core-loop (after (corest-with-scan-ns (on-cmd st pc) 0))))
+        (t
+         (let* ((st0 (corest-with-scan-ns st (fx+ now 1000000))) (wait (let ((d (fx/ (fx- (corest-tick-ns st0) now) 1000000))) (if (fx< d 1) 1 d))))
+           (recv-match
+             ((ms/LsTombstoneAck _ ch _ status) (core-loop (after (on-tomb-ack st0 ch status))))
+             ((LrStop) (core-stop st0))
+             ((LrReserve r k b s m pk tk an by d p) (core-loop (after (on-cmd st0 (LrReserve r k b s m pk tk an by d p)))))
+             ((LrBind r k g sp i d p) (core-loop (after (on-cmd st0 (LrBind r k g sp i d p)))))
+             ((LrEvent r k b e rc cx d p) (core-loop (after (on-cmd st0 (LrEvent r k b e rc cx d p)))))
+             ((LrRender r k b i a d p) (core-loop (after (on-cmd st0 (LrRender r k b i a d p)))))
+             ((LrGrant r k b i a nu d p) (core-loop (after (on-cmd st0 (LrGrant r k b i a nu d p)))))
+             ((LrFence r k q d p) (core-loop (after (on-cmd st0 (LrFence r k q d p)))))
+             ((LrRevokeSid r s d p) (core-loop (after (on-cmd st0 (LrRevokeSid r s d p)))))
+             ((LrRevokeUid r u m d p) (core-loop (after (on-cmd st0 (LrRevokeUid r u m d p)))))
+             ((LrDrain r d p) (core-loop (after (on-cmd st0 (LrDrain r d p)))))
+             ((LrStats r p) (core-loop (after (on-cmd st0 (LrStats r p)))))
+             ((LrDone k g r) (core-loop (after (on-cmd st0 (LrDone k g r)))))
+             ((LrHeartbeat k g n) (core-loop (after (on-cmd st0 (LrHeartbeat k g n)))))
+             ((LrGone k g) (core-loop (after (on-cmd st0 (LrGone k g)))))
+             ((LrStopAck k g s) (core-loop (after (on-cmd st0 (LrStopAck k g s)))))
+             (_ (core-loop (after st0)))
+             ((:after wait) (core-loop (after st0)))))))))
+
+  ;; Stop: every session is sent LsStop, the lanes are stopped and every pending revocation answered (as expired
+  ;; against a clock 10^15 ns ahead, within the 61-bit i64 range).
+  (def- core-stop ((st CoreSt)) -> bool (!io !actors !try)
+    (stop-sessions (entries-of st))
+    (safe-tell (corest-data st) (LnStop))
+    (safe-tell (corest-ctl st) (LnStop))
+    (expire-revs (corest-revs st) (fx+ (net/acr-monotonic-ns) 1000000000000000) nil)
+    t)
+
+  ;; LsStop to every session of es.
+  (def- stop-sessions ((es (list Entry))) -> bool (!actors !try)
+    (if (null es) t (let ((p (entry-spid (car es)))) (if (null p) nil (safe-tell p (LsStop (entry-gen (car es)) 0))) (stop-sessions (cdr es)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Public API
+  ;; ---------------------------------------------------------------------------
+
+  ;; ALIEN_ACR_MAX_MBOX from /proc/self/environ (-1 when unreadable or malformed).
+  (def- max-mbox () -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (read-file "/proc/self/environ")))))
+      (if (and (vecp r) (eq (at r 0) 'ok)) (msl/stream-live-env-max-mbox (str (at r 1))) -1)))
+
+  ;; Core actor body: wait for the lane PIDs (LrInit), then run the core loop.
+  (def- core-boot ((cfg LiveCfg) (gp rlc/GcraParams) (lane ms/StreamLiveLane)) -> bool (!io !actors !try)
+    (recv-match
+      ((LrInit d c)
+       (core-loop (make-corest cfg gp lane d c (map) (map) 1 0 0 0 0 0 (map) (map) nil nil nil
+                    (fx+ (net/acr-monotonic-ns) 1000000000) 0 0 0 0 (map) (map))))
+      ((:after 5000) nil)))
+
+  ;; Start the registry on an explicit live lane whose options are o: o must be a live-ns set (live-quiesce-ms within
+  ;; 1..60000), cfg is validated against half of ALIEN_ACR_MAX_MBOX and 2 * max-sessions <= live-max-records, then the
+  ;; core and its two ingress lanes are spawned.
+  (def live-registry-start-lane ((cfg LiveCfg) (lane ms/StreamLiveLane) (o ms/StreamBrokerOpts)) -> (res/Result LiveRegistry str)
+    (!io !actors !try !fs-ro)
+    (let ((mx (max-mbox)))
+      (cond
+        ((fx< mx 1) (res/Err "live-cfg: ALIEN_ACR_MAX_MBOX unreadable or malformed"))
+        ((or (not (ms/streambrokeropts-live-ns o)) (fx< (ms/streambrokeropts-live-quiesce-ms o) 1) (fx> (ms/streambrokeropts-live-quiesce-ms o) 60000))
+         (res/Err "live-cfg: broker options are not a live-ns set with live-quiesce-ms in 1..60000"))
+        ((fx> (fx* 2 (livecfg-max-sessions cfg)) (ms/streambrokeropts-live-max-records o)) (res/Err "live-cfg: 2 * max-sessions exceeds live-max-records"))
+        (t (match (live-cfg-validate cfg mx)
+             ((res/Err e) (res/Err e))
+             ((res/Ok gp)
+              (let* (((core (pid LiveRegCmd)) (spawn (lambda () -> bool (core-boot cfg gp lane)) nil))
+                     (w (livecfg-lane-window cfg))
+                     ((data (pid LaneMsg)) (spawn (lambda () -> bool (lane-loop core w 0 0 nil)) nil))
+                     ((ctl (pid LaneMsg)) (spawn (lambda () -> bool (lane-loop core w 0 0 nil)) nil)))
+                (safe-tell core (LrInit data ctl))
+                (res/Ok (make-liveregistry core data ctl lane (livecfg-call-timeout-ms cfg) (livecfg-idle-ttl-ms cfg)
+                          (livecfg-unattached-ttl-ms cfg) (ms/streambrokeropts-live-quiesce-ms o))))))))))
+
+  ;; Start the registry on a live-ns broker (refused when the broker has no live lane), validated against the options
+  ;; the broker was actually enabled with (queried from its live lane, never assumed to be the defaults).
+  (def live-registry-start ((cfg LiveCfg) (brk ms/StreamBroker)) -> (res/Result LiveRegistry str) (!io !actors !try !fs-ro)
+    (let ((lane (ms/stream-broker-live-lane brk)))
+      (if (null lane) (res/Err "live-registry: broker is not live-ns (stream-broker-enable-live-ns! first)")
+        (let ((o (msl/stream-live-opts lane 2000)))
+          (if (null o) (res/Err "live-registry: the live lane did not report its options") (live-registry-start-lane cfg lane o))))))
+
+  ;; Fresh call ref and absolute deadline ms from now.
+  (def- ref-dl ((ms i64)) -> (pair i64 i64) !io
+    (let ((now (net/acr-monotonic-ns))) (cons now (fx+ now (fx* ms 1000000)))))
+
+  ;; Drain: refuse new work, retire every session; the number of sessions left at the deadline.
+  (def live-registry-drain ((reg LiveRegistry) (deadline-ms i64)) -> i64 (!io !actors !try)
+    (let* ((rd (ref-dl deadline-ms)) ((me (pid LiveReply)) (self)))
+      (match (live-reg-call reg (LrDrain (car rd) (cdr rd) me) (car rd) (fx+ deadline-ms 200))
+        ((LrRevokeAck _ _ pending) pending)
+        (_ -1))))
+
+  ;; Stop the registry (after a drain); every session is sent LsStop and the lanes exit.
+  (def live-registry-stop ((reg LiveRegistry)) -> bool (!actors !try)
+    (safe-tell (liveregistry-core reg) (LrStop)))
+
+  ;; live-registry-drain under its mutating name.
+  (def live-registry-drain! ((reg LiveRegistry) (deadline-ms i64)) -> i64 (!io !actors !try) (live-registry-drain reg deadline-ms))
+
+  ;; live-registry-stop under its mutating name.
+  (def live-registry-stop! ((reg LiveRegistry)) -> bool (!actors !try) (live-registry-stop reg))
+
+  ;; Retire every session of sid; t iff every one was retired quiescently before the deadline.
+  (def live-registry-revoke-sid! ((reg LiveRegistry) (sid str)) -> bool (!io !actors !try)
+    (let* ((ms (liveregistry-call-ms reg)) (rd (ref-dl ms)) ((me (pid LiveReply)) (self)))
+      (match (live-reg-call reg (LrRevokeSid (car rd) sid (cdr rd) me) (car rd) (fx+ ms 200))
+        ((LrRevokeAck _ _ pending) (fx= pending 0))
+        (_ nil))))
+
+  ;; Retire every session of uid whose auth-epoch is below min-epoch (every session when min-epoch < 0).
+  (def live-registry-revoke-uid! ((reg LiveRegistry) (uid i64) (min-epoch i64)) -> bool (!io !actors !try)
+    (let* ((ms (liveregistry-call-ms reg)) (rd (ref-dl ms)) ((me (pid LiveReply)) (self)))
+      (match (live-reg-call reg (LrRevokeUid (car rd) uid min-epoch (cdr rd) me) (car rd) (fx+ ms 200))
+        ((LrRevokeAck _ _ pending) (fx= pending 0))
+        (_ nil))))
+
+  ;; The on-revoke action: (uid, sid-or-nil, min-epoch) retires the sid's sessions, or the uid's below min-epoch.
+  (def live-revoke ((reg LiveRegistry) (uid i64) (sid (? str)) (min-epoch i64)) -> bool (!io !actors !try)
+    (if (null sid) (live-registry-revoke-uid! reg uid min-epoch) (live-registry-revoke-sid! reg sid)))
+
+  ;; The AuthCfg.on-revoke hook body: an app wires (lambda (uid sid min-epoch) (live-revoke-hook reg uid sid min-epoch))
+  ;; into its revoke hooks (the closure is built at the call site, so no effectful closure escapes this module).
+  (def live-revoke-hook ((reg LiveRegistry) (uid i64) (sid (? str)) (min-epoch i64)) -> bool (!io !actors !try)
+    (live-revoke reg uid sid min-epoch))
+
+  ;; Current load (nil when the core does not answer).
+  (def live-registry-stats ((reg LiveRegistry)) -> (? LiveStats) (!io !actors !try)
+    (let* ((rd (ref-dl 2000)) ((me (pid LiveReply)) (self)))
+      (match (live-reg-call reg (LrStats (car rd) me) (car rd) 2000) ((LrStatsIs _ s) s) (_ nil)))))

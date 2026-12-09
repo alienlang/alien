@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 22 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -36,31 +36,38 @@ fn xav_elf_small64(s: String, off: i64) -> i64 {
     }
 }
 
-/// Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+/// Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
+/// whose memory image `memsz` (BSS included) is at least as large.
 // local
-fn xav_elf_load_p(s: String, ph: i64, flags: i64, off: i64, size: i64) -> bool {
+fn xav_elf_load2_p(s: String, ph: i64, flags: i64, off: i64, filesz: i64, memsz: i64) -> bool {
     let addr = al_wrap((4194304 + off));
     (
-        (size >= 0) &&
+        (off >= 0) &&
         (
-            (off <= s.len()) &&
+            (filesz >= 0) &&
             (
-                (size <= al_wrap((s.len() - off))) &&
+                (memsz >= filesz) &&
                 (
-                    (xav_elf_le(s, ph, 4, 0, 0) == 1) &&
+                    (off <= s.len()) &&
                     (
-                        (xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0) == flags) &&
+                        (filesz <= al_wrap((s.len() - off))) &&
                         (
-                            (xav_elf_small64(s, al_wrap((ph + 8))) == off) &&
+                            (xav_elf_le(s, ph, 4, 0, 0) == 1) &&
                             (
-                                (xav_elf_small64(s, al_wrap((ph + 16))) == addr) &&
+                                (xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0) == flags) &&
                                 (
-                                    (xav_elf_small64(s, al_wrap((ph + 24))) == addr) &&
+                                    (xav_elf_small64(s, al_wrap((ph + 8))) == off) &&
                                     (
-                                        (xav_elf_small64(s, al_wrap((ph + 32))) == size) &&
+                                        (xav_elf_small64(s, al_wrap((ph + 16))) == addr) &&
                                         (
-                                            (xav_elf_small64(s, al_wrap((ph + 40))) == size) &&
-                                            (xav_elf_small64(s, al_wrap((ph + 48))) == 4096)
+                                            (xav_elf_small64(s, al_wrap((ph + 24))) == addr) &&
+                                            (
+                                                (xav_elf_small64(s, al_wrap((ph + 32))) == filesz) &&
+                                                (
+                                                    (xav_elf_small64(s, al_wrap((ph + 40))) == memsz) &&
+                                                    (xav_elf_small64(s, al_wrap((ph + 48))) == 4096)
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -71,6 +78,89 @@ fn xav_elf_load_p(s: String, ph: i64, flags: i64, off: i64, size: i64) -> bool {
             )
         )
     )
+}
+
+/// Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+// local
+fn xav_elf_load_p(s: String, ph: i64, flags: i64, off: i64, size: i64) -> bool {
+    xav_elf_load2_p(s, ph, flags, off, size, size)
+}
+
+/// True for the ELF identity of the packed and linked x86-64 writers (magic, class, data, version, ET_EXEC, x86-64,
+/// `e_phoff = 64`, header sizes, two program headers, no section headers); `e_entry` is checked by the callers.
+// local
+fn xav_elf_ident_p(s: String) -> bool {
+    (
+        (xav_elf_le(s, 0, 4, 0, 0) == 1179403647) &&
+        (
+            (xav_elf_le(s, 4, 4, 0, 0) == 65794) &&
+            (
+                (xav_elf_le(s, 16, 4, 0, 0) == 4063234) &&
+                (
+                    (xav_elf_le(s, 20, 4, 0, 0) == 1) &&
+                    (
+                        (xav_elf_small64(s, 32) == 64) &&
+                        (
+                            (xav_elf_small64(s, 40) == 0) &&
+                            (
+                                (xav_elf_le(s, 48, 4, 0, 0) == 0) &&
+                                (
+                                    (xav_elf_le(s, 52, 2, 0, 0) == 64) &&
+                                    (
+                                        (xav_elf_le(s, 54, 2, 0, 0) == 56) &&
+                                        (
+                                            (xav_elf_le(s, 56, 2, 0, 0) == 2) &&
+                                            ((xav_elf_le(s, 58, 4, 0, 0) == 0) && (xav_elf_le(s, 62, 2, 0, 0) == 0))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Layout `#(text-end data-off data-filesz data-memsz entry)` of a production-linked x86-64 executable (Section 8.2 of
+/// the W13 design: RX load from offset 0, RW load at the next page with BSS, `e_entry` inside the code interval and
+/// zero padding between the loads), or a zero tuple for any other layout. Used by the W13-D `--image` binding.
+pub fn xav_elf_image_layout(s: String) -> Vec<Val> {
+    if (!((s.len() >= 192) && (s.len() <= 16777216) && al_truthy(&(xav_elf_ident_p(s))))) {
+        vec![0, 0, 0, 0, 0]
+    } else {
+        let text_end = xav_elf_small64(s, 96);
+        let data_off = (al_wrap((text_end + 4095)) & -4096);
+        let data_filesz = al_wrap((s.len() - data_off));
+        let data_memsz = xav_elf_small64(s, 160);
+        let entry = xav_elf_small64(s, 24);
+        if ((text_end > 192) &&
+            (data_filesz >= 0) &&
+            (entry >= al_wrap((4194304 + 192))) &&
+            (entry < al_wrap((4194304 + text_end))) &&
+            al_truthy(&(xav_elf_load2_p(s, 64, 5, 0, text_end, text_end))) &&
+            al_truthy(&(xav_elf_load2_p(s, 120, 6, data_off, data_filesz, data_memsz))) &&
+            al_truthy(&(xav_elf_zero_p(s, 8, 16))) &&
+            al_truthy(&(xav_elf_zero_p(s, 176, 192))) &&
+            al_truthy(&(xav_elf_zero_p(s, text_end, data_off)))) {
+            vec![text_end, data_off, data_filesz, data_memsz, entry]
+        } else {
+            vec![0, 0, 0, 0, 0]
+        }
+    }
+}
+
+/// True when bytes `[i, end)` of `s` are all zero (the writer's padding between the two loads).
+// local
+fn xav_elf_zero_p(s: String, i: i64, end: i64) -> bool {
+    if (i >= end) {
+        true
+    } else if (al_at(s, i) == 0) {
+        xav_elf_zero_p(s, al_wrap((i + 1)), end)
+    } else {
+        None
+    }
 }
 
 /// Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
@@ -281,8 +371,7 @@ fn xav_elf_dead_err(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, seen: Xa
 }
 
 /// Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
-// local
-fn xav_elf_jmap(jtbls: Val, l2b: XaiStrIntMap, fname: String) -> XaiJtblMap {
+pub fn xav_elf_jmap(jtbls: Val, l2b: XaiStrIntMap, fname: String) -> XaiJtblMap {
     let (ok, _err, jm, _cl) = xav_amir_build_jtbl_map(jtbls, l2b, fname, HashMap::new(), HashMap::new());
     if al_truthy(&(ok)) {
         jm
@@ -363,14 +452,31 @@ pub fn xav_elf_encode(comp: String, td: String, code: Vec<Val>, data: Vec<Val>, 
 
 /// Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
 // !caps: (!fs !exec)
-pub fn xav_elf_bind_form(elf: String, form: Val, comp: String, td: String) -> String {
-    if (head(xav_elf_packed_layout(elf)) == 0) {
+pub fn xav_elf_bind_form(elf: String, form0: Val, comp: String, td: String) -> String {
+    let ri = (if pairp(form0) { xav_mir_dump_root_info(head(form0)) } else { None });
+    let form = if pairp(form0) {
+        vec![
+            sym("xa-air-mir-dump"),
+            nth(1, form0),
+            nth(2, form0),
+            nth(3, form0),
+            xav_mir_dump_strip_ev_fns(nth(4, form0))
+        ]
+    } else {
+        form0
+    };
+    if (pairp(ri) && (xav_list_len(form0) == 6)) {
+        "rt-air-v1 requires linked-image verification, not packed ELF binding"
+    } else if (head(xav_elf_packed_layout(elf)) == 0) {
         "unsupported ELF layout (expected closed packed x86-64 ELF)"
-    } else if (!(pairp(form) &&
-        (xav_list_len(form) == 5) &&
-        (xav_air_id(head(form)) == "xa-air-mir-dump") &&
-        pairp(nth(4, form)))) {
+    } else if (!(pairp(form0) &&
+        pairp(ri) &&
+        al_truthy(&(xav_mir_dump_len_ok_p(ri, form0))) &&
+        (nth(0, ri) == "x64") &&
+        pairp(nth(4, form0)))) {
         "ELF binding requires a nonempty x86-64 MIR dump"
+    } else if (!(xav_mir_dump_ev_err(nth(1, ri), nth(4, form0))).is_none()) {
+        (xav_mir_dump_ev_err(nth(1, ri), nth(4, form0))).to_string()
     } else {
         let (ok, msg, _af, _mf, _mi) = xav_verify_air_form_rt(form, xav_make_rt_tables_opts(true));
         let dead = (if al_truthy(&(ok)) { xav_elf_dead_code_err(nth(4, form)) } else { "" });

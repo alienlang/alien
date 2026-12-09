@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -663,42 +663,6 @@ func xaAcrCPatchMaxFrame(xs any, mf any, acc any) any {
 	}
 }
 
-// Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-func xaAcrCDropDioEpollForms(forms any, acc any) any {
-	if (forms == nil) {
-		return reverse(acc)
-	} else {
-		f := alHead(forms)
-		isEp := (pairp(f) &&
-			alEqual(xaAirRtKwStr(alHead(f)), "routine") &&
-			pairp(alTail(f)) &&
-			alEqual(nth(1, f), "rt_acr_epoll_wait_fd"))
-		return xaAcrCDropDioEpollForms(
-			alTail(forms),
-			func() any { if alTruthy(isEp) { return acc }; return alCons(f, acc) }(),
-		)
-	}
-}
-
-// Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-func xaAcrCDropDioEpollSigs(sigs any, acc any) any {
-	if (sigs == nil) {
-		return reverse(acc)
-	} else {
-		s := alHead(sigs)
-		return xaAcrCDropDioEpollSigs(
-			alTail(sigs),
-			func() any { if alEqual(alHead(s), "rt_acr_epoll_wait_fd") { return acc }; return alCons(s, acc) }(),
-		)
-	}
-}
-
-// Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-// local
-func xaAcrCLegacyEpollWaitAsm() any {
-	return reverse(xaAsm(nil, label("rt_acr_sys_epoll_wait"), movRr(10, 1), movRi(0, 232), syscall(), ret()))
-}
-
 // Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 func xaAcrCFullManifest() any {
@@ -710,19 +674,17 @@ func xaAcrCFullManifest() any {
 // epoll_pwait2 return -ENOSYS without a syscall).
 // local
 func xaAcrCFullManifestR15(r15P any) any {
-	dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
-	dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
 	allForms := xaAppendFast(
 		xaAcrRtForms(),
 		xaAppendFast(
-			dioForms,
+			xaAcrDioForms(),
 			xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrParForms(), xaAcrLibForms())),
 		),
 	)
 	allSigs := xaAppendFast(
 		xaAcrRtExpectedSigs(),
 		xaAppendFast(
-			dioSigs,
+			xaAcrDioExpectedSigs(),
 			xaAppendFast(
 				xaAcrReactorExpectedSigs(),
 				xaAppendFast(xaAcrParExpectedSigs(), xaAcrLibExpectedSigs()),
@@ -731,18 +693,9 @@ func xaAcrCFullManifestR15(r15P any) any {
 	)
 	allAsm := xaAppendFast(
 		func() any { if alTruthy(r15P) { return xaAcrRtAsmIrR15() }; return xaAcrRtAsmIr() }(),
-		xaAppendFast(
-			func() any { if alTruthy(r15P) { return xaAcrReactorX64AsmIrAndroid() }; return xaAcrReactorX64AsmIr() }(),
-			xaAcrCLegacyEpollWaitAsm(),
-		),
+		func() any { if alTruthy(r15P) { return xaAcrReactorX64AsmIrAndroid() }; return xaAcrReactorX64AsmIr() }(),
 	)
-	allRoots := xaAppendFast(
-		xaAcrRtAsmRoots(),
-		xaAppendFast(
-			xaAcrReactorAsmRoots(true),
-			[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
-		),
-	)
+	allRoots := xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(true))
 	allData := xaAppendFast(
 		xaAcrRtDataIr(),
 		xaAppendFast(
@@ -789,12 +742,14 @@ func xaAcrFrontOpts(forms any, o2P any, preemptP any, jitMsg any, capsStr any, c
 		return xaAcrFront(forms, o2P, preemptP, jitMsg)
 	} else {
 		cmod00 := xaAirPrepCmodOpts(forms, capsStr, true, nil, true, o2P, contracts, nil, true)
-		_bchk := xaBorpAcrReject(cmod00)
 		cmod01 := func() any { if (dbg == nil) { return cmod00 }; return xaCmodUpd(cmod00, _dbg, dbg) }()
 		cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod01) }; return cmod01 }()
 		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 		nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
-		parP := ((xaCmodSandboxP(cmod0) == nil) && (xaCmodCaps(cmod0) == nil) && (nF0 >= 160))
+		parP := ((xaCmodSandboxP(cmod0) == nil) &&
+			(xaCmodCaps(cmod0) == nil) &&
+			(nF0 >= 160) &&
+			(xaAirWproofModuleProposalsP(cmod0) == nil))
 		lw := xaAcrCFrontLower(cmod0, topFn, xaAirBuildFnLblMap(cmod0, topFn), parP)
 		cmod0b := nth(1, lw)
 		lmod := nth(3, lw)
@@ -1827,9 +1782,9 @@ func xaAcrLibStopRoutines() any {
 	}
 }
 
-// Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+// Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 // local
-func xaAcrLibFreeRoutines() any {
+func xaAcrLibFreeReactorRoutines() any {
 	return []any{
 		[]any{
 			alSym("routine"),
@@ -1970,6 +1925,16 @@ func xaAcrLibFreeRoutines() any {
 							0,
 						},
 					},
+					[]any{
+						alSym("pins"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_pins_raw"}},
+							0,
+						},
+					},
 					[]any{alSym("i"), alSym("i64"), 0},
 				},
 				[]any{
@@ -2008,6 +1973,11 @@ func xaAcrLibFreeRoutines() any {
 					alSym("if"),
 					[]any{alSym("!="), alSym("rbufs"), 0},
 					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("rbufs"), 12451840},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("pins"), 0},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("pins"), 4096},
 				},
 				[]any{
 					alSym("let"),
@@ -2147,6 +2117,20 @@ func xaAcrLibFreeRoutines() any {
 				[]any{
 					alSym("store-rel"),
 					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_pins"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_pins_raw"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_reactor_inited"}},
 					0,
 					0,
@@ -2189,6 +2173,13 @@ func xaAcrLibFreeRoutines() any {
 				[]any{alSym("ret")},
 			},
 		},
+	}
+}
+
+// Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+// local
+func xaAcrLibFreeSchedRoutines() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_lib_zero_words",
@@ -2261,14 +2252,14 @@ func xaAcrLibFreeRoutines() any {
 				[]any{[]any{alSym("b"), alSym("i64"), 0}},
 				[]any{
 					alSym("while"),
-					[]any{alSym("<"), alSym("b"), 4},
+					[]any{alSym("<"), alSym("b"), 6},
 					[]any{
 						alSym("let*"),
 						[]any{
 							[]any{
 								alSym("mslot"),
 								alSym("i64"),
-								[]any{alSym("+"), alSym("tc"), []any{alSym("+"), 127536, []any{alSym("shl"), alSym("b"), 4}}},
+								[]any{alSym("+"), alSym("tc"), []any{alSym("+"), 127792, []any{alSym("shl"), alSym("b"), 4}}},
 							},
 							[]any{
 								alSym("hd"),
@@ -2737,13 +2728,6 @@ func xaAcrLibGateRoutines() any {
 			[]any{
 				alSym("store-rel"),
 				alSym("i64"),
-				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_end"}},
-				0,
-				0,
-			},
-			[]any{
-				alSym("store-rel"),
-				alSym("i64"),
 				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_batches"}},
 				0,
 				0,
@@ -2752,6 +2736,13 @@ func xaAcrLibGateRoutines() any {
 				alSym("store-rel"),
 				alSym("i64"),
 				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_attached"}},
+				0,
+				0,
+			},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nur_grown"}},
 				0,
 				0,
 			},
@@ -3278,8 +3269,11 @@ func xaAcrLibForms() any {
 		xaAppendFast(
 			xaAcrLibStopRoutines(),
 			xaAppendFast(
-				xaAcrLibFreeRoutines(),
-				xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines()),
+				xaAcrLibFreeReactorRoutines(),
+				xaAppendFast(
+					xaAcrLibFreeSchedRoutines(),
+					xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines()),
+				),
 			),
 		),
 	)
@@ -3424,6 +3418,21 @@ func xaAcrLibShutdownGateX64(ir any, acc any) any {
 	}
 }
 
+// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+// local
+func xaAcrX64ShaniTrampIr(t2 any, rtMod any, optFns any, userLfuncs any) any {
+	refs := xaAirRtShakeScanModFns(
+		xaAirModFuncs(rtMod),
+		xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, nil)),
+	)
+	t2b := func() any { if (!(xaAirRtInListP("rt_crc32c_hw", refs) == nil)) { return xaRtCrc32cHwOnto(t2) }; return t2 }()
+	if (!(xaAirRtInListP("rt_sha256_blocks_shani", refs) == nil)) {
+		return xaAirM4bTrampShaniOnlyIr(t2b)
+	} else {
+		return t2b
+	}
+}
+
 // Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 // TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 // reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -3431,19 +3440,26 @@ func xaAcrLibShutdownGateX64(ir any, acc any) any {
 // xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 // !caps: (!jit !io !try)
 func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
+	return xaAcrCompileX64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, nil)
+}
+
+// `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any, fpContract any) any {
 	td0 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
 	_tchk := func() any { if (td0 == nil) { return func() any { panic(alCat("acr-compile-x64-obj: unknown target: ", alStr(td))) }() }; return true }()
 	td1 := xaAcrLibTd(td0, libP)
 	_achk := func() any { if (alTruthy(xaTgtX64P(td1)) && alTruthy(xaTgtAndroidP(td1))) { return true }; return func() any { panic(alCat("acr-compile-x64-obj: not an x86-64 Android target: ", alStr(td))) }() }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	s1 := xaAirM4bStage1UserMtOpts(
+	s1 := xaAirM4bStage1UserMtFpc(
 		forms,
 		"all",
 		true,
 		true,
 		o2P,
-		xaMtOptsMk(td1, true, libP, pfx, nil, nil),
+		xaMtOptsMkCli(td1, true, libP, pfx, nil, nil, nil),
 		preemptP,
+		fpContract,
 	)
 	topFn := nth(0, s1)
 	fnLblMap0 := nth(1, s1)
@@ -3522,7 +3538,7 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
 			cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
 			pswap := xaObjX64AndroidPthreadSwap(true, xaAirModFuncs(rtMod))
-			rr := xaObjX64CompileFnsTd(alHead(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1, nil)
+			rr := xaObjX64CompileRtTd(alHead(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1)
 			cmod1 := alHead(rr)
 			rtIrs := alTail(rr)
 			optDm := xaAirBuildDataMapLoop(optData, map[any]any{})
@@ -3537,8 +3553,9 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			t0 := xaAirM4bTrampCloIrOpts(nil, true)
 			t1 := xaAirM4bTrampTryUnwindIrTd(t0, true, alOr(libP, func() any { return hasFfi }))
 			t2 := xaAirM4bTrampParSbIrTd(t1, true, true)
+			t3 := xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs)
 			trampIr := xaRtFfiBmi2MaybeAppend(
-				xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap)),
+				xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), nil, nil), alTail(pswap)),
 				rtMod,
 			)
 			expIr := xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
@@ -3639,9 +3656,20 @@ func xaAcrCompileX64ObjCli() any {
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-x64-obj-cli: missing --file <path.aln>") }() }()
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	__th_1 := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt))
-	__th_2 := xaAcrCompileX64ObjTd(forms, tgt, o2, true, libP, libPfx, __th_1)
-	return xaAcrObjWriteOutputs(opts, outObj, __th_2)
+	return xaAcrObjWriteOutputs(
+		opts,
+		outObj,
+		xaAcrCompileX64ObjTdFpc(
+			forms,
+			tgt,
+			o2,
+			true,
+			libP,
+			libPfx,
+			xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt)),
+			alGet(opts, "fp-contract"),
+		),
+	)
 }
 
 // Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.

@@ -425,16 +425,19 @@
        (let ((b (fxand (fxshr (car ws) (fx* (fxmod i 7) 8)) 255)))
          (dir-unpack (if (fx= (fxmod i 7) 6) (cdr ws) ws) (strbuf-push-byte! sb b) (fx+ i 1) n)))))
 
-  ;; Write the schema file atomically: a temporary file written and fdatasynced, renamed over schema.aps, then the
-  ;; directory fsynced. False on any failure.
+  ;; Write the schema file atomically: unlink any stale staging name, create schema.aps.tmp exclusively with
+  ;; O_CREAT|O_EXCL|O_NOFOLLOW (flags 78) so a symlink cannot truncate an arbitrary file, write and fdatasync it,
+  ;; rename over schema.aps, then fsync the directory.
   (def- schema-write ((dir str) (text str)) -> bool (!fs !try)
     (let* ((tmp (cat dir "/schema.aps.tmp"))
-           (fd (fd-open tmp 6 420))
-           (ok (and (fx>= fd 0) (fx= (fd-ftruncate fd 0) 0) (fx= (fd-pwrite fd text 0) (len text))
+           (_u0 (xa-try (lambda () (sys-unlink tmp))))
+           (fd (fd-open tmp 78 420))
+           (ok (and (fx>= fd 0) (fx= (fd-pwrite fd text 0) (len text))
                     (fx= (fd-fdatasync fd) 0)))
            (_c (if (fx>= fd 0) (fd-close fd) 0))
-           (rn (and ok (let ((rr (xa-try (lambda () (sys-rename tmp (cat dir "/schema.aps")))))) (and (eq (at rr 0) 'ok) (not (null (at rr 1))))))))
-      (and rn (fx>= (fd-fsync-dir dir) 0))))
+           (rn (and ok (let ((rr (xa-try (lambda () (sys-rename tmp (cat dir "/schema.aps")))))) (and (eq (at rr 0) 'ok) (not (null (at rr 1)))))))
+           (_u (if (and (fx>= fd 0) (not rn)) (xa-try (lambda () (sys-unlink tmp))) nil)))
+      (and rn (let ((drc (fd-fsync-dir dir))) (or (fx>= drc 0) (fx= drc -38))))))
 
   ;; Read schema.aps read-only (never creating it): (0 . text) when present and non-empty, (1 . "") when it does
   ;; not exist, (PS-ERR-SCHEMA . "") when it is empty, (PS-ERR-IO . "") on any other open, size or read failure.

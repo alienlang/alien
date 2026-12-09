@@ -13,8 +13,9 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Source reaching the scanners (through parse-lisp and directly), the stack-argument broadcast of f64-vec-mul-add1,
-;; the 8-lane mask refinement of f64-vec-mask-filter and the four-row f32 gather-dot, plus the other vector kernels.
+;; Source reaching the scanners (through parse-lisp and directly, the AVX2 bytes-find-html-special kernel included), the
+;; stack-argument broadcast of f64-vec-mul-add1, the 8-lane mask refinement of f64-vec-mask-filter and the four-row f32
+;; gather-dot, plus the other vector kernels.
 (def prog-src () -> str
   (cat "(def fv () (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0)))\n"
        "(def gd ()\n"
@@ -29,6 +30,7 @@
        "          (u8-vec-len (f64-vec-mask-filter a m 0 0 2.0 9.0)) (u8-vec-len (f64-vec-mask-filter a m 0 1 0.0 9.0))\n"
        "          (bytes-skip-ws \"      \\t\\t\\n\\n            \\t                      x\" 0)\n"
        "          (bytes-scan-atom \"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop(\" 0)\n"
+       "          (bytes-find-html-special \"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234<\" 0)\n"
        "          (parse-lisp \"(a (b c) \\\"str\\\" 1.5)\") (gd))))\n"
        "(def probe () -> i64 (len (main)))\n"
        "(export-c \"spill_probe\" probe () -> i64)\n"))

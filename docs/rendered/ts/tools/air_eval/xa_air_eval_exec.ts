@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 54 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 60 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,6 +73,62 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 // macro
 export function xaireWithRtCtx(...body: readonly unknown[]): unknown {
   return [sym("let"), [[sym("astk"), [sym("xaire-st-astk"), sym("st")]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]]], ...body];
+}
+
+/** Box the result of a pure float builtin using AIR's independent integer reference implementations. */
+// local
+/** @caps !try */
+function xaireCallRtFpx(rname: string, vals: XaaeAnyList, st: XaaeState): unknown {
+  return xaireWithRtCtx((() => {
+    switch (rname) {
+      case "rt_b_f16_bits_to_f32":
+      {
+        return xaireReqArity(
+          1n,
+          rname,
+          vals,
+          xaireOkStar(
+            (h(xaireDerefMem(head(vals), dgen, mem)))(),
+            ((!al_truthy(integerp(h))) ? xaireTrap("type", "f16-bits->f32 expects an integer") : (((h < -9223372036854775808n) || (h > 9223372036854775807n)) ? xaireTrap("overflow", "f16-bits->f32 expects an integer in i64 range") : [true, [xaireWrapArena(xaireBits32ToF64(xaireF16WidenBits(xaireUwrap(h, 16n))), astk)]]))
+          )
+        );
+      }
+      case "rt_b_f32_to_f16_bits":
+      {
+        return xaireReqArity(
+          1n,
+          rname,
+          vals,
+          xaireOkStar(
+            (a(xaireRtUnboxF64(head(vals), dgen, mem)))(),
+            [true, [xaireF16NarrowBits(xaireF64ToBits32(a))]]
+          )
+        );
+      }
+      default:
+      {
+        return xaireReqArity(
+          3n,
+          rname,
+          vals,
+          xaireOkStar(
+            (a(xaireRtUnboxF64(head(vals), dgen, mem)))(
+              b(xaireRtUnboxF64(nth(1n, vals), dgen, mem)),
+              c(xaireRtUnboxF64(nth(2n, vals), dgen, mem))
+            ),
+            (() => {
+              const f = (
+                al_equal(rname, "rt_b_f32_fma")
+                  ? xaireF32Fma(xaireRoundF32(a), xaireRoundF32(b), xaireRoundF32(c))
+                  : xaireF64Fma(a, b, c)
+              );
+              return [true, [xaireWrapArena(f, astk)]];
+            })()
+          )
+        );
+      }
+    }
+  })());
 }
 
 /**
@@ -302,6 +358,13 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
             })()
           )
         );
+      }
+      case "rt_b_f64_fma":
+      case "rt_b_f32_fma":
+      case "rt_b_f16_bits_to_f32":
+      case "rt_b_f32_to_f16_bits":
+      {
+        return xaireCallRtFpx(rname, vals, st);
       }
       case "rt_b_f64_sqrt":
       {
@@ -1747,6 +1810,30 @@ export function xaireEvalLFloat(op: string, args: XaaeAnyList, d0ty: unknown): u
         )
       );
     }
+    case "l.f16.widen":
+    {
+      return xaireReqMinArity(
+        1n,
+        op,
+        args,
+        xaireOkStar(
+          (h(xaireReqInt(head(args), op)))(),
+          [true, xaireMkF64(xaireBits32ToF64(xaireF16WidenBits(xaireUwrap(h, 16n))))]
+        )
+      );
+    }
+    case "l.f16.narrow":
+    {
+      return xaireReqMinArity(
+        1n,
+        op,
+        args,
+        xaireOkStar(
+          (f(xaireReqF64(head(args), op)))(),
+          [true, xaireMkI64(xaireF16NarrowBits(xaireF64ToBits32(f)))]
+        )
+      );
+    }
     case "l.cvt.i64.f64":
     {
       return xaireReqMinArity(
@@ -2138,7 +2225,10 @@ export function xaireSimdReduceLoop(rop: string, ety: string, elems: XaaeAnyList
   }
 }
 
-/** Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2). */
+/**
+ * Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+ * sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+ */
 export function xaireCpuHasP(feat: string): boolean {
   const f = stringDowncase(feat);
   return (
@@ -2146,14 +2236,17 @@ export function xaireCpuHasP(feat: string): boolean {
     (
       al_equal(f, "fma") ||
       (
-        al_equal(f, "sse2") ||
+        al_equal(f, "avx2-fma") ||
         (
-          al_equal(f, "sse4.2") ||
+          al_equal(f, "sse2") ||
           (
-            al_equal(f, "lzcnt") ||
+            al_equal(f, "sse4.2") ||
             (
-              al_equal(f, "tzcnt") ||
-              (al_equal(f, "popcnt") || (al_equal(f, "bmi1") || al_equal(f, "bmi2")))
+              al_equal(f, "lzcnt") ||
+              (
+                al_equal(f, "tzcnt") ||
+                (al_equal(f, "popcnt") || (al_equal(f, "bmi1") || al_equal(f, "bmi2")))
+              )
             )
           )
         )
@@ -2673,9 +2766,100 @@ export function xaireWithSimdCtx(...body: readonly unknown[]): unknown {
   return [sym("let*"), [[sym("op"), [sym("nth"), 2n, sym("inst")]], [sym("args"), [sym("nth"), 3n, sym("inst")]], [sym("dsts"), [sym("nth"), 1n, sym("inst")]], [sym("facts"), [sym("nth"), 4n, sym("inst")]], [sym("d0ty"), [sym("if"), [sym("pairp"), sym("dsts")], [sym("nth"), 1n, [sym("car"), sym("dsts")]], null]], [sym("fn"), [sym("xaire-st-fn"), sym("st")]], [sym("blk"), [sym("xaire-st-blk"), sym("st")]], [sym("pc"), [sym("xaire-st-pc"), sym("st")]], [sym("env"), [sym("xaire-st-env"), sym("st")]], [sym("vt"), [sym("nth"), 6n, sym("fn")]], [sym("dgen"), [sym("xaire-st-dgen"), sym("st")]], [sym("agen"), [sym("xaire-st-agen"), sym("st")]], [sym("mem"), [sym("xaire-st-mem"), sym("st")]], [sym("mdata"), [sym("xaire-st-data"), sym("st")]]], ...body];
 }
 
+/** Sum a group of signed products exactly so the caller can wrap once at the specified output width. */
+// local
+function xaireSdotSum(xs: unknown, ys: unknown, count: unknown, acc: unknown): unknown {
+  if ((count === 0n)) {
+    return acc;
+  } else {
+    return xaireSdotSum(tail(xs), tail(ys), al_wrap((count - 1n)), (acc + (head(xs) * head(ys))));
+  }
+}
+
+/** Walk the disjoint groups and accumulate modulo 2^32 in each output lane. */
+// local
+function xaireSdotLanes(cs: unknown, xs: unknown, ys: unknown, count: unknown, out: unknown): unknown {
+  if ((cs === null)) {
+    return reverse(out);
+  } else {
+    return xaireSdotLanes(tail(cs), xaireSimdDrop(xs, count), xaireSimdDrop(ys, count), count, cons(xaireIntWrap(xaireSdotSum(xs, ys, count, head(cs)), 32n), out));
+  }
+}
+
+/** Check operand lane kinds and widths before interpreting the signed-dot groups. */
+// local
+function xaireSdot(cs: unknown, xs: unknown, ys: unknown): unknown {
+  const ety = nth(1n, xs);
+  const count = (al_equal(ety, "i8") ? 4n : (al_equal(ety, "i16") ? 2n : 0n));
+  if (((count > 0n) &&
+    al_truthy(xaireTagHeadP(cs, sym("xaire-vec"))) &&
+    al_truthy(xaireTagHeadP(xs, sym("xaire-vec"))) &&
+    al_truthy(xaireTagHeadP(ys, sym("xaire-vec"))) &&
+    al_equal(nth(1n, cs), "i32") &&
+    al_equal(nth(1n, ys), ety) &&
+    (xaireListLen(nth(2n, cs)) === 4n) &&
+    (xaireListLen(nth(2n, xs)) === al_wrap((count * 4n))) &&
+    (xaireListLen(nth(2n, ys)) === al_wrap((count * 4n))))) {
+    return [true, xaireMkVec("i32", xaireSdotLanes(nth(2n, cs), nth(2n, xs), nth(2n, ys), count, null))];
+  } else {
+    return xaireTrap("type", "v.sdot expects i32x4 and matching i8x16 or i16x8 operands");
+  }
+}
+
+/** Convert raw lane bits directly so host float conversion cannot alter a NaN payload. */
+// local
+function xaireF16Lanes(widen: boolean, xs: readonly unknown[], n: bigint, out: readonly unknown[]): readonly unknown[] {
+  if ((n === 0n)) {
+    return reverse(out);
+  } else {
+    const bits = (
+      al_truthy(widen)
+        ? xaireF16WidenBits(head(xs))
+        : xaireIntWrap(xaireF16NarrowBits(head(xs)), 16n)
+    );
+    return xaireF16Lanes(widen, tail(xs), al_wrap((n - 1n)), cons(bits, out));
+  }
+}
+
+/** Interpret both vector conversion shapes and reject invalid half selectors or lane types. */
+// local
+function xaireEvalVF16(op: string, args: XaaeAnyList, env: unknown, mdata: unknown, vt: unknown): unknown {
+  return xaireReqMinArity(
+    2n,
+    op,
+    args,
+    xaireOkStar(
+      (xs(xaireEvalOps(args, env, mdata, vt)))(),
+      (() => {
+        const lo = nth(0n, xs);
+        const hi = nth(1n, xs);
+        if (al_equal(op, "v.f16.widen")) {
+          return xaireOkStar(
+            (half(xaireReqInt(hi, op)))(),
+            (
+              (al_truthy(xaireTagHeadP(lo, sym("xaire-vec"))) &&
+                al_truthy(xaireSimdVecMatchesMtyP(lo, [sym("vec"), "i16", 8n])) &&
+                ((half === 0n) || (half === 1n)))
+                ? [true, xaireMkVec("f32", xaireF16Lanes(true, xaireSimdDrop(nth(2n, lo), (half * 4n)), 4n, null))]
+                : xaireTrap("type", "v.f16.widen expects i16x8 and a half selector (0 or 1)")
+            )
+          );
+        } else if ((al_truthy(xaireTagHeadP(lo, sym("xaire-vec"))) &&
+          al_truthy(xaireTagHeadP(hi, sym("xaire-vec"))) &&
+          al_truthy(xaireSimdVecMatchesMtyP(lo, [sym("vec"), "f32", 4n])) &&
+          al_truthy(xaireSimdVecMatchesMtyP(hi, [sym("vec"), "f32", 4n])))) {
+          return [true, xaireMkVec("i16", xaireF16Lanes(null, append(nth(2n, lo), nth(2n, hi)), 8n, null))];
+        } else {
+          return xaireTrap("type", "v.f16.narrow expects two f32x4 vectors");
+        }
+      })()
+    )
+  );
+}
+
 /**
- * Executes AIR-L SIMD `v.load`, `v.store`, `v.broadcast`, `v.add`/`v.mul`/`v.cmpeq`/`v.or`, `v.fma` and
- * `v.movemask`, delegating `v.reduce`, `v.widen`, `v.extract` and `v.zeroupper` to `xaire-eval-simd-lanes`.
+ * Executes AIR-L SIMD memory, elementwise, fused and dot operations, delegating lane operations to
+ * `xaire-eval-simd-lanes`.
  */
 export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
   return xaireWithSimdCtx((() => {
@@ -2797,6 +2981,13 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
           );
         }
       }
+      case "v.sdot":
+      {
+        return xaireOkStar(
+          (vs(xaireEvalOps(args, env, mdata, vt)))(v(xaireSdot(nth(0n, vs), nth(1n, vs), nth(2n, vs)))),
+          xaireFinish1(st, dsts, v, facts)
+        );
+      }
       case "v.fma":
       {
         if ((xaireListLen(args) < 3n)) {
@@ -2861,6 +3052,11 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
 function xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): unknown {
   return xaireWithSimdCtx((() => {
     switch (op) {
+      case "v.f16.widen":
+      case "v.f16.narrow":
+      {
+        return xaireOkStar((v(xaireEvalVF16(op, args, env, mdata, vt)))(), xaireFinish1(st, dsts, v, facts));
+      }
       case "v.div":
       case "v.sqrt":
       {

@@ -322,33 +322,109 @@ fn xae_test_parity_builtins() -> Val {
                                     if al_truthy(&(xae_check_error_msg("w3-xxh32-not-str", "(bytes-xxh32 7 0 0 0)", "Expected string"))) {
                                         if al_truthy(&(xae_check_error_msg("w3-xxh64-not-int", "(bytes-xxh64 \"abc\" 0 1.5 0)", "Expected integer"))) {
                                             if al_truthy(&(xae_check_error_msg("w3-xxh64-low-oob", "(bytes-xxh64-low \"abc\" 2 1 0)", "Index out of bounds"))) {
-                                                if al_truthy(&(xae_check_error("par-df10-string-join-nonlist", "(string-join 5 \",\")"))) {
-                                                    if al_truthy(&(xae_check_error("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"))) {
-                                                        if al_truthy(&(xae_check_error("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"))) {
-                                                            if al_truthy(&(xae_check_error("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"))) {
-                                                                if al_truthy(&(xae_check_error("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"))) {
-                                                                    if al_truthy(&(xae_check_error("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"))) {
-                                                                        if al_truthy(&(xae_check_error("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"))) {
-                                                                            if al_truthy(&(xae_check_error("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)"))) {
-                                                                                if al_truthy(&(xae_check_error("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"))) {
-                                                                                    if al_truthy(&(xae_check_error("par-bigidx-at", "(at (list 1) 100000000000000000000)"))) {
-                                                                                        if al_truthy(&(xae_check_error("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"))) {
-                                                                                            if al_truthy(&(xae_check_error("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))"))) {
-                                                                                                if al_truthy(&(xae_check_eval("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8))) {
-                                                                                                    if al_truthy(&(xae_check_eval("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1))) {
-                                                                                                        if al_truthy(&(xae_check_error("par-bigidx-fx<", "(fx< 0 100000000000000000000)"))) {
-                                                                                                            if al_truthy(&(xae_check_error("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)"))) {
-                                                                                                                if al_truthy(&(xae_check_error("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)"))) {
-                                                                                                                    if al_truthy(&(xae_check_error("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"))) {
-                                                                                                                        if al_truthy(&(xae_check_error(
-                                                                                                                                "par-f64-vec-axpy-int",
-                                                                                                                                "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))"
-                                                                                                                            ))) {
-                                                                                                                            xae_check_eval(
-                                                                                                                                "par-i32-dot-exact",
-                                                                                                                                "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
-                                                                                                                                vec![13835058042397261827i128, 9223372036854775808i128]
-                                                                                                                            )
+                                                if al_truthy(&(xae_check_eval("r2-crc32-ieee-str", "(crc32-ieee-str 0 \"123456789\" 0 9)", 3421780262))) {
+                                                    if al_truthy(&(xae_check_eval(
+                                                            "r2-crc32-ieee-u8",
+                                                            "(crc32-ieee-u8-vec 0 (u8-vec-from-list '(49 50 51 52 53 54 55 56 57)) 0 9)",
+                                                            3421780262
+                                                        ))) {
+                                                        if al_truthy(&(xae_check_eval(
+                                                                "r3-adler32-update",
+                                                                "(list (adler32-update 1 \"Wikipedia\" 0 9) (adler32-update 1 (u8-vec-from-list '(87 105 107 105 112 101 100 105 97)) 0 9))",
+                                                                vec![300286872, 300286872]
+                                                            ))) {
+                                                            if al_truthy(&(xae_check_eval(
+                                                                    "r3-adler32-combine",
+                                                                    "(adler32-combine (adler32-update 1 \"Wiki\" 0 4) (adler32-update 1 \"pedia\" 0 5) 5)",
+                                                                    300286872
+                                                                ))) {
+                                                                if al_truthy(&(xae_check_error_msg("r2-crc32-ieee-oob", "(crc32-ieee-str 0 \"abc\" 2 2)", "Index out of bounds"))) {
+                                                                    if al_truthy(&(xae_check_error_msg("r3-adler32-bad-seed", "(adler32-update 65521 \"\" 0 0)", "non-canonical"))) {
+                                                                        if al_truthy(&(xae_check_error_msg("r3-adler32-neg-len2", "(adler32-combine 1 1 -1)", "non-negative"))) {
+                                                                            if al_truthy(&(xae_check_eval(
+                                                                                    "r1-u8-word-roundtrip",
+                                                                                    "(let* ((v0 (u8-vec-make 16 0)) (v1 (u8-vec-set-u16 v0 0 -1)) (v2 (u8-vec-set-u32 v1 2 305419896)) (v3 (u8-vec-set-u56 v2 9 -1)) (v4 (u8-vec-fill v3 6 3 -86)) (v5 (u8-vec-copy v4 1 v4 0 5))) (list (u8-vec-u16-at v3 0) (u8-vec-u32-at v3 2) (u8-vec-u56-at v3 9) (u8-vec-ref v4 6) (u8-vec-ref v5 2) (u8-vec-ref v0 0)))",
+                                                                                    vec![65535, 305419896, 72057594037927935, 170, 255, 0]
+                                                                                ))) {
+                                                                                if al_truthy(&(xae_check_error_msg("r1-u8-u56-oob", "(u8-vec-u56-at (u8-vec-make 7 0) 1)", "Index out of bounds"))) {
+                                                                                    if al_truthy(&(xae_check_error_msg(
+                                                                                            "r1-u8-set-bad-val",
+                                                                                            "(u8-vec-set-u32 (u8-vec-make 8 0) 0 \"bad\")",
+                                                                                            "Expected integer"
+                                                                                        ))) {
+                                                                                        if al_truthy(&(xae_check_error_msg(
+                                                                                                "r1-u8-copy-neg",
+                                                                                                "(u8-vec-copy (u8-vec-make 4 0) 0 (u8-vec-make 4 0) 0 -1)",
+                                                                                                "Index out of bounds"
+                                                                                            ))) {
+                                                                                            if al_truthy(&(xae_check_error_msg(
+                                                                                                    "r1-u8-fill-bad-byte",
+                                                                                                    "(u8-vec-fill (u8-vec-make 4 0) 0 0 \"x\")",
+                                                                                                    "Expected integer"
+                                                                                                ))) {
+                                                                                                if al_truthy(&(xae_check_error("par-df10-string-join-nonlist", "(string-join 5 \",\")"))) {
+                                                                                                    if al_truthy(&(xae_check_error("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"))) {
+                                                                                                        if al_truthy(&(xae_check_error("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"))) {
+                                                                                                            if al_truthy(&(xae_check_error("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"))) {
+                                                                                                                if al_truthy(&(xae_check_error("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"))) {
+                                                                                                                    if al_truthy(&(xae_check_error("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"))) {
+                                                                                                                        if al_truthy(&(xae_check_error("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"))) {
+                                                                                                                            if al_truthy(&(xae_check_error("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)"))) {
+                                                                                                                                if al_truthy(&(xae_check_error("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"))) {
+                                                                                                                                    if al_truthy(&(xae_check_error("par-bigidx-at", "(at (list 1) 100000000000000000000)"))) {
+                                                                                                                                        if al_truthy(&(xae_check_error("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"))) {
+                                                                                                                                            if al_truthy(&(xae_check_error("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))"))) {
+                                                                                                                                                if al_truthy(&(xae_check_eval("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8))) {
+                                                                                                                                                    if al_truthy(&(xae_check_eval("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1))) {
+                                                                                                                                                        if al_truthy(&(xae_check_error("par-bigidx-fx<", "(fx< 0 100000000000000000000)"))) {
+                                                                                                                                                            if al_truthy(&(xae_check_error("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)"))) {
+                                                                                                                                                                if al_truthy(&(xae_check_error("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)"))) {
+                                                                                                                                                                    if al_truthy(&(xae_check_error("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"))) {
+                                                                                                                                                                        if al_truthy(&(xae_check_error(
+                                                                                                                                                                                "par-f64-vec-axpy-int",
+                                                                                                                                                                                "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))"
+                                                                                                                                                                            ))) {
+                                                                                                                                                                            xae_check_eval(
+                                                                                                                                                                                "par-i32-dot-exact",
+                                                                                                                                                                                "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
+                                                                                                                                                                                vec![13835058042397261827i128, 9223372036854775808i128]
+                                                                                                                                                                            )
+                                                                                                                                                                        } else {
+                                                                                                                                                                            None
+                                                                                                                                                                        }
+                                                                                                                                                                    } else {
+                                                                                                                                                                        None
+                                                                                                                                                                    }
+                                                                                                                                                                } else {
+                                                                                                                                                                    None
+                                                                                                                                                                }
+                                                                                                                                                            } else {
+                                                                                                                                                                None
+                                                                                                                                                            }
+                                                                                                                                                        } else {
+                                                                                                                                                            None
+                                                                                                                                                        }
+                                                                                                                                                    } else {
+                                                                                                                                                        None
+                                                                                                                                                    }
+                                                                                                                                                } else {
+                                                                                                                                                    None
+                                                                                                                                                }
+                                                                                                                                            } else {
+                                                                                                                                                None
+                                                                                                                                            }
+                                                                                                                                        } else {
+                                                                                                                                            None
+                                                                                                                                        }
+                                                                                                                                    } else {
+                                                                                                                                        None
+                                                                                                                                    }
+                                                                                                                                } else {
+                                                                                                                                    None
+                                                                                                                                }
+                                                                                                                            } else {
+                                                                                                                                None
+                                                                                                                            }
                                                                                                                         } else {
                                                                                                                             None
                                                                                                                         }
@@ -1475,45 +1551,97 @@ fn xae_parity_wave2_typing_type_scope_and_expansion() -> Val {
                         if al_truthy(&(xae_check_error_msg(
                                 "w2-m2-progn-struct-type-collision",
                                 "(progn (struct Foo (x i64)) (type Foo str)) 1",
-                                "Type error:"
+                                "Unbound variable: struct"
                             ))) {
-                            if al_truthy(&(xae_check_eval("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42))) {
+                            if al_truthy(&(xae_check_error_msg(
+                                    "w2-m2-progn-top-type-rej",
+                                    "(progn (type Score i64) (let (((x Score) 42)) x))",
+                                    "Unbound variable: type"
+                                ))) {
                                 if al_truthy(&(xae_check_error_msg(
-                                        "w2-m3-cond-def-clause-type",
-                                        "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))",
-                                        "Type error:"
+                                        "w2-m2-progn-def-rej",
+                                        "(progn 1 (progn (def f () 41))) (f)",
+                                        "Unbound variable: def"
                                     ))) {
-                                    if al_truthy(&(xae_check_error_msg(
-                                            "w2-m3-qq-vec-unquote-type",
-                                            "`#(,(let (((y UnknownType) 1)) y))",
-                                            "Type error:"
+                                    if al_truthy(&(xae_check_eval(
+                                            "w2-m2-progn-macro-spliced-ok",
+                                            "(defmacro one () '(def f () 40)) (progn (one) (def g () 2) (progn (def h () 0))) (+ (f) (g) (h))",
+                                            42
                                         ))) {
-                                        if al_truthy(&(xae_check_eval(
-                                                "w2-m3-qq-vec-generic-tparam-ok",
-                                                "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)",
-                                                vec![7]
+                                        if al_truthy(&(xae_check_error_msg(
+                                                "w2-m2-progn-no-macro-in-macro-program-rej",
+                                                "(defmacro one () '(def f () 40)) (one) (progn (def g () 2)) (+ (f) (g))",
+                                                "Unbound variable: def"
                                             ))) {
-                                            if al_truthy(&(xae_assert_run(
-                                                    "w2-l1-ret-pred-f64-le-ge",
-                                                    "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))",
-                                                    vec![1, 2],
-                                                    xae_make_env_ct()
+                                            if al_truthy(&(xae_check_eval(
+                                                    "w2-m2-progn-macro-nested-output-ok",
+                                                    "(defmacro two () '(progn (def f () 40) (progn (def g () 2)))) (two) (+ (f) (g))",
+                                                    42
                                                 ))) {
-                                                if al_truthy(&(xae_assert_err(
-                                                        "w2-l1-ret-pred-f64-le-enforced",
-                                                        "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)",
-                                                        xae_make_env_ct()
+                                                if al_truthy(&(xae_check_error_msg(
+                                                        "w2-m2-progn-macro-spliced-priv",
+                                                        "(module mb (export s b-get) (def s () 0) (def make-s (x) 1) (def b-get () (make-s 0))) (import mb)\n       (defmacro one () 1) (progn (one) (struct mb/s (x i64))) (b-get)",
+                                                        "Module error: identifier cannot contain '/': mb/s"
                                                     ))) {
                                                     if al_truthy(&(xae_check_error_msg(
-                                                            "w2-alias-exp-blowup-budget",
-                                                            "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1",
-                                                            "Type error: type alias expansion limit exceeded"
+                                                            "w2-m2-progn-import-msg",
+                                                            "(progn (import macros)) 1",
+                                                            "Module error: (import ...) is only allowed at top level or inside (module ...)"
                                                         ))) {
-                                                        xae_check_eval(
-                                                            "thread-compound-head-macro-parity",
-                                                            "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))",
-                                                            vec![23, 15]
-                                                        )
+                                                        if al_truthy(&(xae_check_error_msg(
+                                                                "w2-m3-cond-def-clause-type",
+                                                                "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))",
+                                                                "Type error:"
+                                                            ))) {
+                                                            if al_truthy(&(xae_check_error_msg(
+                                                                    "w2-m3-qq-vec-unquote-type",
+                                                                    "`#(,(let (((y UnknownType) 1)) y))",
+                                                                    "Type error:"
+                                                                ))) {
+                                                                if al_truthy(&(xae_check_eval(
+                                                                        "w2-m3-qq-vec-generic-tparam-ok",
+                                                                        "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)",
+                                                                        vec![7]
+                                                                    ))) {
+                                                                    if al_truthy(&(xae_assert_run(
+                                                                            "w2-l1-ret-pred-f64-le-ge",
+                                                                            "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))",
+                                                                            vec![1, 2],
+                                                                            xae_make_env_ct()
+                                                                        ))) {
+                                                                        if al_truthy(&(xae_assert_err(
+                                                                                "w2-l1-ret-pred-f64-le-enforced",
+                                                                                "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)",
+                                                                                xae_make_env_ct()
+                                                                            ))) {
+                                                                            if al_truthy(&(xae_check_error_msg(
+                                                                                    "w2-alias-exp-blowup-budget",
+                                                                                    "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1",
+                                                                                    "Type error: type alias expansion limit exceeded"
+                                                                                ))) {
+                                                                                xae_check_eval(
+                                                                                    "thread-compound-head-macro-parity",
+                                                                                    "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))",
+                                                                                    vec![23, 15]
+                                                                                )
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
                                                     } else {
                                                         None
                                                     }

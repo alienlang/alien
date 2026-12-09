@@ -22,7 +22,7 @@
           json-null json-true json-false
           json-null-p json-true-p json-false-p json-bool-p
           quote-str json-quote-str
-          parse-array-item parse-unique parse-unique-array-item parse-range stringify-lines)
+          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range stringify-lines)
   (import json_scan :as scan)
 
   ;; Parsed arrays and objects retain the existing raw heterogeneous container ABI.
@@ -999,4 +999,13 @@
   ;; Predicate testing whether value equals the canonical JSON false representation.
   (def (json-false-p a) ((v a)) -> bool (eq v 'json-false))
   ;; Predicate testing whether value equals either canonical JSON boolean representation.
-  (def (json-bool-p a) ((v a)) -> bool (or (eq v 'json-true) (eq v 'json-false))))
+  (def (json-bool-p a) ((v a)) -> bool (or (eq v 'json-true) (eq v 'json-false)))
+
+  ;; Parses a document whose containers nest at most cap (clamped to 0..128) levels, bounding parser recursion
+  ;; exactly for small-stack callers (compact Wasm32) with no pre-scan.
+  (def (parse-capped v) ((s str) (cap i64)) -> (ParseResult v)
+    (parse-at-depth s (fx- 128 (cond ((fx< cap 0) 0) ((fx> cap 128) 128) (t cap))) nil))
+
+  ;; parse-unique whose containers nest at most cap (clamped to 0..128) levels.
+  (def (parse-unique-capped v) ((s str) (cap i64)) -> (ParseResult v)
+    (parse-at-depth s (fx- 128 (cond ((fx< cap 0) 0) ((fx> cap 128) 128) (t cap))) t)))

@@ -1,0 +1,705 @@
+;;; tests/ml_mobile/mlm_fixture_lib.aln -- shared AMPK fixture builders, byte-patch helpers and validator-matrix
+;;; runners for tests/ml_mobile/test_format.aln and tests/ml_mobile/test_plan.aln. Keeps every tests/ml_mobile/
+;;; path out of this module: each suite passes its own harness files from its suite-inputs table.
+
+(module mlm_fixture_lib
+  (import sh :as sh)
+  (import san_probe :as sp)
+  (import str :as s)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_plan_check :as pc)
+  (import mlm_test_common :as tc)
+  (export format-rule-ids plan-rule-ids all-rule-ids rule
+          Planned make-planned planned-fields planned-region planned-plan planned-memplan
+          Fixture make-fixture fixture-mode fixture-wasm fixture-observed fixture-prefix fixture-tensors fixture-plan fixture-memplan
+          Case make-case case-fx case-want case-label case-where
+          common-fields text-fields whisper-fields whisper16-fields vad-fields vision-fields
+          tensor all-tensors packed package minimal-plan kind-sets bits-of field-value
+          place-buffers buffers-end program-list op-list role-list extras-from
+          text-package text-tok-package whisper-package whisper16-package vad-package vision-package
+          extras-package full-table-package valid-packages base-package
+          p32 p64 p16 set-byte slot u16-at u64-bytes pre slot-bytes kind-slot kind-bytes ten parts4 relayout
+          fx-pkg fx-full fx-parts fx-prefix fx-self fx-plan record alien-verdict vline pc fc fcw
+          xs mutate pattern golden-spec golden-tensors
+          pkg-fixtures full-fixtures case-fixtures check-cases check-valid write-fixtures
+          validator-srcs build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
+          run-c-mutations run-hdr-mutations)
+
+  ;; Container validation rule names and ids (ext/ml_mobile/ampk_format.h).
+  (def format-rule-ids () -> (list (pair str i64))
+    (list (cons "OK" 0) (cons "MAGIC" 1) (cons "VERSION" 2) (cons "HEADER_SIZE" 3) (cons "SECTION_COUNT" 4)
+          (cons "FILE_SIZE" 5) (cons "FILE_LIMIT" 6) (cons "HEADER_FLAGS" 7) (cons "PACKER_ID" 8)
+          (cons "HEADER_RESERVED" 9) (cons "SLOT_UNUSED" 20) (cons "SLOT_RESERVED" 21) (cons "SLOT_FLAGS" 22)
+          (cons "SLOT_ALIGN" 23) (cons "KIND_UNKNOWN" 24) (cons "KIND_DUPLICATE" 25) (cons "KIND_MISSING" 26)
+          (cons "META_FIRST" 27) (cons "PLACEMENT" 28) (cons "WEIGHTS_LAST" 29) (cons "SPAN" 30) (cons "FILE_END" 31)
+          (cons "UNKNOWN_OPTIONAL_CAP" 32) (cons "SECTION_CAP" 33) (cons "PLAN_LENGTH" 34) (cons "MEMPLAN_LENGTH" 35)
+          (cons "WEIGHTS_SIZE" 36) (cons "META_KIND" 40) (cons "META_ARCH" 41) (cons "META_COUNTS" 42)
+          (cons "META_FIELD" 43) (cons "META_UNUSED" 44) (cons "META_RESERVED" 45) (cons "TENSORS_LENGTH" 60)
+          (cons "TENSOR_ID" 61) (cons "TENSOR_TYPE" 62) (cons "TENSOR_DIMS" 63) (cons "TENSOR_SIZE" 64)
+          (cons "TENSOR_ALIGN" 65) (cons "TENSOR_SPAN" 66) (cons "SPAN_TABLE" 67) (cons "TENSOR_RESERVED" 68)
+          (cons "TENSOR_OVERLAP" 69)))
+
+  ;; PLAN and MEMPLAN validation rule names and ids (ext/ml_mobile/ampk_plan.h).
+  (def plan-rule-ids () -> (list (pair str i64))
+    (list (cons "PLAN_HEADER" 80) (cons "PROGRAM" 81) (cons "PROGRAM_COVER" 82) (cons "PROGRAM_SET" 83)
+          (cons "VIEW" 84) (cons "VIEW_TARGET" 85) (cons "VIEW_ROWS" 86) (cons "VIEW_BYTES" 87) (cons "OP_RECORD" 88)
+          (cons "MEMPLAN_HEADER" 100) (cons "BUFFER_ID" 101) (cons "BUFFER_FLAGS" 102) (cons "BUFFER_ALIGN" 103) (cons "BUFFER_PLACE" 104)
+          (cons "ROLE_ENTRY" 105) (cons "ROLE_DUPLICATE" 106) (cons "ROLE_SHARED" 107) (cons "ROLE_PERSISTENT" 108) (cons "ROLE_SIZE" 109)
+          (cons "ROLE_SET" 110) (cons "OP_ALLOWLIST" 120) (cons "OP_SIG" 121) (cons "OP_FOOTPRINT" 122) (cons "OP_REP_ALIGN" 123)
+          (cons "OP_ALIAS" 124) (cons "OP_ROLE" 125) (cons "OP_SCRATCH" 126) (cons "BUF_REFS" 127) (cons "INIT" 128)
+          (cons "LIVE_OVERLAP" 129) (cons "REGIONS" 130) (cons "DATAFLOW" 131) (cons "CANONICAL" 132)))
+
+  ;; Every container and plan validation rule.
+  (def all-rule-ids () -> (list (pair str i64))
+    (append (format-rule-ids) (plan-rule-ids)))
+
+  ;; The numeric id of a rule name; an unknown name is an error.
+  (def rule ((name str)) -> i64
+    (lookup-id name (all-rule-ids)))
+
+  ;; Look a name up in a (name . id) table.
+  (def- lookup-id ((name str) (t0 (list (pair str i64)))) -> i64
+    (cond ((null t0) (error (cat "unknown rule " name))) ((equal (car (car t0)) name) (cdr (car t0))) (t (lookup-id name (cdr t0)))))
+
+  ;; A minimal plan: the META fields with the counts it needs, the static region size, and the PLAN and MEMPLAN bytes.
+  (struct Planned (fields (list (pair i64 i64))) (region i64) (plan str) (memplan str))
+
+  ;; One fixture: mode 0 (prefix, then TENSORS), 1 (prefix only), or 2 (prefix, TENSORS, PLAN and MEMPLAN), the
+  ;; wasm32 file limit, the observed file size, and the stored part bytes.
+  (struct Fixture (mode i64) (wasm bool) (observed int) (prefix str) (tensors str) (plan str) (memplan str))
+
+  ;; A fixture with the rule it must break (0 when accepted) and optional pinned location (-1 if unconstrained).
+  (struct Case (fx Fixture) (want i64) (label str) (where i64))
+
+  ;; The META fields every kind shares: counts (1 program, 1 op, 1 view, 1 buffer and r roles) and max_threads.
+  (def common-fields ((kind i64) (arch i64) (roles i64)) -> (list (pair i64 i64))
+    (list (cons 0 kind) (cons 4 arch) (cons 16 1) (cons 20 roles) (cons 24 1) (cons 28 1) (cons 32 1) (cons 172 4)))
+
+  ;; A text META (Llama shape); merges and special bytes when a TOKENIZER is present.
+  (def text-fields ((tok bool)) -> (list (pair i64 i64))
+    (append (common-fields 1 1 4)
+            (append (list (cons 36 1) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 1) (cons 60 32) (cons 64 256)
+                          (cons 68 16) (cons 72 4) (cons 76 1) (cons 80 1) (cons 84 1176256512) (cons 176 925353388))
+                    (if tok (list (cons 164 3) (cons 168 12)) nil))))
+
+  ;; A Whisper META: the text fields but RoPE, plus encoder layers, T_src, audio window, mel bins and FFT bins.
+  (def whisper-fields () -> (list (pair i64 i64))
+    (append (common-fields 2 5 6)
+            (list (cons 36 1) (cons 40 1) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 2) (cons 60 32) (cons 64 300)
+                  (cons 68 16) (cons 72 4) (cons 76 8) (cons 88 1500) (cons 92 480000) (cons 148 80) (cons 152 201)
+                  (cons 176 925353388))))
+
+  ;; A Whisper META with F16 KV, two decoder and three encoder layers, and two KV heads for four heads.
+  (def whisper16-fields () -> (list (pair i64 i64))
+    (append (whisper-fields) (list (cons 36 2) (cons 40 3) (cons 44 128) (cons 52 4) (cons 56 2) (cons 76 1))))
+
+  ;; A Silero VAD META: the 512-sample window, the VAD dimensions and the state size.
+  (def vad-fields () -> (list (pair i64 i64))
+    (append (common-fields 3 6 4)
+            (list (cons 92 512) (cons 104 258) (cons 108 128) (cons 112 64) (cons 116 64) (cons 120 128) (cons 124 3)
+                  (cons 128 3) (cons 132 3) (cons 136 3) (cons 140 128) (cons 144 320))))
+
+  ;; A SigLIP META: tower sizes, heads equal to KV heads, patches, image size, channels and the output size.
+  (def vision-fields () -> (list (pair i64 i64))
+    (append (common-fields 4 7 2)
+            (list (cons 36 2) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 2) (cons 60 32) (cons 88 196) (cons 96 224)
+                  (cons 100 64) (cons 156 16) (cons 160 3) (cons 176 925353388))))
+
+  ;; A zero-filled tensor of the given type, layout and dimensions in a span.
+  (def tensor ((dt i64) (layout i64) (dims (list i64)) (span i64)) -> af/AmpkTensor
+    (let ((sz (af/tensor-sizes dt layout dims)))
+      (af/make-ampktensor dt layout dims span (af/zeros (car sz)) (af/zeros (cdr sz)))))
+
+  ;; Tensors covering every data type and layout the format defines, over two spans.
+  (def all-tensors () -> (list af/AmpkTensor)
+    (list (tensor 0 0 (list 64) 0) (tensor 1 0 (list 64 3) 0) (tensor 2 0 (list 64 5) 0) (tensor 8 0 (list 64 2) 0)
+          (tensor 2 1 (list 64 6) 1) (tensor 8 1 (list 32 3) 1) (tensor 2 2 (list 64 9) 1) (tensor 8 2 (list 32 1 2) 1)
+          (tensor 12 0 (list 256 2) 1) (tensor 14 0 (list 256 1) 1) (tensor 12 3 (list 512 3) 1) (tensor 14 3 (list 256 2 2) 1)
+          (tensor 0 0 (list 16 2 2 2) 1)))
+
+  ;; The bytes of a specification the full packer must accept (a refusal is reported and gives "").
+  (def packed ((spec af/AmpkSpec)) -> str !io
+    (let ((r (af/pack-ampk-full spec)))
+      (if (car r) (cdr r) (progn (print-err (cat "[FAIL] format packer refused a valid specification: " (cdr r))) ""))))
+
+  ;; Extra tensors appended after caller tensors so minimal-plan's ops have valid weights/tables without shifting
+  ;; existing tensor indices; placed in span 0 (or the last span of ts).
+  (def- plan-tensors ((fields (list (pair i64 i64))) (span i64)) -> (list af/AmpkTensor)
+    (let ((kind (field-value fields 0)) (emb (field-value fields 44)) (vocab (field-value fields 64))
+          (kvh (field-value fields 56)) (hd (field-value fields 60)) (mel (field-value fields 148))
+          (fft (field-value fields 152)) (hid (field-value fields 140)) (ps (field-value fields 156)))
+      (cond
+        ((fx= kind 1) (list (tensor 2 0 (list emb vocab) span)))
+        ((fx= kind 2)
+         (list (tensor 8 0 (list emb vocab) span) (tensor 0 0 (list 400 1) span)
+               (tensor 0 0 (list fft mel) span) (tensor 0 0 (list mel (fx* kvh hd)) span)))
+        ((fx= kind 3) (list (tensor 0 0 (list (fx+ 64 hid) (fx* 4 hid)) span)))
+        (t (list (tensor 0 0 (list (fx* 3 (fx* ps ps)) emb) span))))))
+
+  ;; The highest span index present in ts (0 when empty).
+  (def- last-span ((ts (list af/AmpkTensor)) (acc i64)) -> i64
+    (if (null ts) acc (last-span (cdr ts) (let ((s (af/ampktensor-span (car ts)))) (if (fx> s acc) s acc)))))
+
+  ;; A package from META fields, tensors, a TOKENIZER ("" for none) and unknown optional sections, with the minimal
+  ;; full-predicate-passing plan of its model kind (plan tensors appended after ts so caller tensor indices hold).
+  (def package ((fields (list (pair i64 i64))) (ts (list af/AmpkTensor)) (tok str) (extras (list af/AmpkExtra))) -> str !io
+    (let* ((base-tid (len ts))
+           (all-ts (append ts (plan-tensors fields (last-span ts 0))))
+           (pl (minimal-plan-at fields (fx> (len tok) 0) base-tid)))
+      (packed (af/make-ampkspec "alien ampk packer" (af/meta-section (planned-fields pl) (planned-region pl) "") all-ts (planned-plan pl)
+                                (planned-memplan pl) tok extras))))
+
+  ;; The minimal full-predicate-passing plan of a model kind over META fields (plan tensors starting at tid 0).
+  (def minimal-plan ((fields (list (pair i64 i64))) (tok bool)) -> Planned
+    (minimal-plan-at fields tok 0))
+
+  ;; Minimal plan builder with plan-owned tensors starting at base-tid.
+  (def- minimal-plan-at ((fields (list (pair i64 i64))) (tok bool) (base-tid i64)) -> Planned
+    (let ((kind (field-value fields 0)))
+      (cond
+        ((fx= kind 1) (minimal-text-plan fields tok base-tid))
+        ((fx= kind 2) (minimal-whisper-plan fields tok base-tid))
+        ((fx= kind 3) (minimal-vad-plan fields base-tid))
+        (t (minimal-vision-plan fields base-tid)))))
+
+  ;; Build Planned record from META fields, role buffers + extra non-persistent buffers, roles, programs, views, ops.
+  (def- finish-plan ((fields (list (pair i64 i64))) (bufs (list af/AmpkBuffer)) (roles (list i64))
+                     (progs (list af/AmpkProgram)) (views (list af/AmpkView)) (ops (list af/AmpkOp))) -> Planned
+    (let ((region (buffers-end bufs 64)))
+      (make-planned (append fields (list (cons 16 (len bufs)) (cons 20 (len roles)) (cons 24 (len progs)) (cons 28 (len ops)) (cons 32 (len views))))
+                    region (af/plan-section progs views ops) (af/memplan-section region bufs (role-list roles 0)))))
+
+  ;; Append non-persistent 64-byte-aligned buffers of sizes szs after role buffers bufs.
+  (def- add-np-bufs ((bufs (list af/AmpkBuffer)) (szs (list i64))) -> (list af/AmpkBuffer)
+    (if (null szs)
+      bufs
+      (let* ((off (buffers-end bufs 64)) (sz (af/align-up (car szs) 64)))
+        (add-np-bufs (append bufs (list (af/make-ampkbuffer nil off sz 6))) (cdr szs)))))
+
+  ;; Minimal valid TEXT STEP plan (EMBED -> KV_WRITE(0..L-1) -> ATTN(0..L-1) -> LOGITS).
+  (def- minimal-text-plan ((fields (list (pair i64 i64))) (tok bool) (tid i64)) -> Planned
+    (let* ((roles (cdr (kind-sets 1 tok))) (probe (cat (af/zeros 640) (af/meta-section fields 0 "")))
+           (emb (field-value fields 44)) (p (field-value fields 72)) (vocab (field-value fields 64))
+           (kvh (field-value fields 56)) (hd (field-value fields 60)) (layers (field-value fields 36))
+           (h-id (len roles)) (h-rb (fx* 4 emb)) (kv-rb (fx* 4 (fx* kvh hd)))
+           (bufs (add-np-bufs (place-buffers probe roles 0 nil) (list (fx* p h-rb))))
+           (rs (fx* (fx/ emb 32) 18))
+           (views (list (af/make-ampkview (fx+ 2147483648 tid) 0 0 rs rs vocab) (af/make-ampkview 0 1 0 4 4 0)
+                        (af/make-ampkview h-id 1 0 h-rb h-rb 0) (af/make-ampkview h-id 1 0 h-rb kv-rb 0)
+                        (af/make-ampkview h-id 1 (if (fx<= (fx* 2 kv-rb) h-rb) kv-rb 0) h-rb kv-rb 0)))
+           (ops (append (list (af/make-ampkop 1 0 (list 0 1 2) nil 0 0))
+                        (append (step-layer-ops 0 layers nil) (list (af/make-ampkop 21 0 (list 2 0) nil 0 0))))))
+      (finish-plan fields bufs roles (list (af/make-ampkprogram 1 0 (len ops))) views ops)))
+
+  ;; Layer ops for minimal STEP plans: KV_WRITE(l), ATTN(l) [and CROSS_ATTN(l) when whisper].
+  (def- step-layer-ops ((l i64) (layers i64) (whisper bool)) -> (list af/AmpkOp)
+    (if (fx>= l layers)
+      nil
+      (append (list (af/make-ampkop 19 0 (list 3 4) (list l) 0 0)
+                    (af/make-ampkop 20 0 (list 2 2) (list l 0) 1043649811 0))
+              (append (if whisper (list (af/make-ampkop 28 0 (list 2 2) (list l) 1043649811 0)) nil)
+                      (step-layer-ops (fx+ l 1) layers whisper)))))
+
+  ;; CROSS_KV ops for layers l .. layers - 1 in AUDIO_ENCODE.
+  (def- ckv-ops ((l i64) (layers i64) (kv-vid i64)) -> (list af/AmpkOp)
+    (if (fx>= l layers) nil (cons (af/make-ampkop 27 0 (list kv-vid kv-vid) (list l) 0 0) (ckv-ops (fx+ l 1) layers kv-vid))))
+
+  ;; Minimal valid WHISPER plan (STEP + AUDIO_ENCODE).
+  (def- minimal-whisper-plan ((fields (list (pair i64 i64))) (tok bool) (tid i64)) -> Planned
+    (let* ((roles (cdr (kind-sets 2 tok))) (probe (cat (af/zeros 640) (af/meta-section fields 0 "")))
+           (emb (field-value fields 44)) (p (field-value fields 72)) (vocab (field-value fields 64))
+           (kvh (field-value fields 56)) (hd (field-value fields 60)) (layers (field-value fields 36))
+           (tsrc (field-value fields 88)) (aw (field-value fields 92)) (mel (field-value fields 148)) (fft (field-value fields 152))
+           (h-rb (fx* 4 emb)) (kv-rb (fx* 4 (fx* kvh hd)))
+           (b-h 7) (b-stft 8) (b-mel 9) (b-kv 10)
+           (bufs (add-np-bufs (place-buffers probe roles 0 nil)
+                              (list (fx* p h-rb) (fx* tsrc (fx* 4 fft)) (fx* tsrc (fx* 4 mel)) (fx* tsrc kv-rb))))
+           (rs (fx* (fx/ emb 32) 34)) (two31 2147483648)
+           (views (list (af/make-ampkview (fx+ two31 tid) 0 0 rs rs vocab)
+                        (af/make-ampkview 0 1 0 4 4 0)
+                        (af/make-ampkview b-h 1 0 h-rb h-rb 0)
+                        (af/make-ampkview b-h 1 0 h-rb kv-rb 0)
+                        (af/make-ampkview b-h 1 (if (fx<= (fx* 2 kv-rb) h-rb) kv-rb 0) h-rb kv-rb 0)
+                        (af/make-ampkview 1 0 0 (fx* 4 aw) (fx* 4 aw) 1)
+                        (af/make-ampkview (fx+ two31 (fx+ tid 1)) 0 0 1600 1600 1)
+                        (af/make-ampkview b-stft 0 0 (fx* 4 fft) (fx* 4 fft) tsrc)
+                        (af/make-ampkview (fx+ two31 (fx+ tid 2)) 0 0 (fx* 4 fft) (fx* 4 fft) mel)
+                        (af/make-ampkview b-mel 0 0 (fx* 4 mel) (fx* 4 mel) tsrc)
+                        (af/make-ampkview (fx+ two31 (fx+ tid 3)) 0 0 (fx* 4 mel) (fx* 4 mel) (fx* kvh hd))
+                        (af/make-ampkview b-kv 0 0 kv-rb kv-rb tsrc)))
+           (s-ops (append (list (af/make-ampkop 1 0 (list 0 1 2) nil 0 0))
+                          (append (step-layer-ops 0 layers t)
+                                  (list (af/make-ampkop 21 0 (list 2 0) nil 0 0) (af/make-ampkop 22 0 nil nil 0 0)))))
+           (a-ops (append (list (af/make-ampkop 23 0 (list 5 6 7) (list tsrc) 0 0)
+                                (af/make-ampkop 24 0 (list 7 8 9) (list tsrc) 0 0)
+                                (af/make-ampkop 6 0 (list 10 9 11) nil 0 0))
+                          (ckv-ops 0 layers 11)))
+           (ops (append s-ops a-ops))
+           (progs (list (af/make-ampkprogram 1 0 (len s-ops)) (af/make-ampkprogram 2 (len s-ops) (len a-ops)))))
+      (finish-plan fields bufs roles progs views ops)))
+
+  ;; Minimal valid VAD_STEP plan (CONCAT -> LSTM -> COPY context -> SIGMOID).
+  (def- minimal-vad-plan ((fields (list (pair i64 i64))) (tid i64)) -> Planned
+    (let* ((roles (cdr (kind-sets 3 nil))) (probe (cat (af/zeros 640) (af/meta-section fields 0 "")))
+           (hid (field-value fields 140)) (st-sz (fx* 4 (field-value fields 144))) (hc-b (fx* 8 hid)) (ctx-b (fx- st-sz hc-b))
+           (bufs (add-np-bufs (place-buffers probe roles 0 nil) (list 256 (fx* 4 hid))))
+           (views (list (af/make-ampkview 0 0 0 128 128 1)
+                        (af/make-ampkview 2 0 hc-b st-sz 128 1)
+                        (af/make-ampkview 4 0 0 256 256 1)
+                        (af/make-ampkview 2 0 0 st-sz hc-b 1)
+                        (af/make-ampkview (fx+ 2147483648 tid) 0 0 (fx* 4 (fx+ 64 hid)) (fx* 4 (fx+ 64 hid)) (fx* 4 hid))
+                        (af/make-ampkview 5 0 0 (fx* 4 hid) (fx* 4 hid) 1)
+                        (af/make-ampkview 3 0 0 st-sz hc-b 1)
+                        (af/make-ampkview 3 0 hc-b st-sz ctx-b 1)
+                        (af/make-ampkview 5 0 0 (fx* 4 hid) 4 1)
+                        (af/make-ampkview 1 0 0 4 4 1)))
+           (ops (list (af/make-ampkop 15 0 (list 0 1 2) (list 128 128) 0 0)
+                      (af/make-ampkop 29 0 (list 2 3 4 5 6) (list 64 hid) 0 0)
+                      (af/make-ampkop 14 0 (list 2 7) (list ctx-b) 0 0)
+                      (af/make-ampkop 13 0 (list 8 9) (list 1) 0 0))))
+      (finish-plan fields bufs roles (list (af/make-ampkprogram 3 0 (len ops))) views ops)))
+
+  ;; Minimal valid IMAGE_ENCODE plan (IMAGE_NORM -> PATCH_EMBED -> POOL -> L2_NORM).
+  (def- minimal-vision-plan ((fields (list (pair i64 i64))) (tid i64)) -> Planned
+    (let* ((roles (cdr (kind-sets 4 nil))) (probe (cat (af/zeros 640) (af/meta-section fields 0 "")))
+           (im (field-value fields 96)) (ps (field-value fields 156)) (emb (field-value fields 44))
+           (tsrc (field-value fields 88)) (out-d (field-value fields 100)) (pix (fx* 3 (fx* im im)))
+           (bufs (add-np-bufs (place-buffers probe roles 0 nil) (list (fx* 4 pix) (fx* tsrc (fx* 4 emb)) (fx* 4 emb))))
+           (views (list (af/make-ampkview 0 0 0 pix pix 1)
+                        (af/make-ampkview 2 0 0 (fx* 4 pix) (fx* 4 pix) 1)
+                        (af/make-ampkview (fx+ 2147483648 tid) 0 0 (fx* 4 (fx* 3 (fx* ps ps))) (fx* 4 (fx* 3 (fx* ps ps))) emb)
+                        (af/make-ampkview 3 0 0 (fx* 4 emb) (fx* 4 emb) tsrc)
+                        (af/make-ampkview 4 0 0 (fx* 4 emb) (fx* 4 emb) 1)
+                        (af/make-ampkview 1 0 0 (fx* 4 out-d) (fx* 4 out-d) 1)))
+           (ops (list (af/make-ampkop 30 0 (list 0 1) nil 0 0)
+                      (af/make-ampkop 31 0 (list 1 2 3) (list tsrc) 0 0)
+                      (af/make-ampkop 33 0 (list 3 4) (list 0) 0 0)
+                      (af/make-ampkop 34 0 (list 4 5) (list out-d) 0 0))))
+      (finish-plan fields bufs roles (list (af/make-ampkprogram 4 0 (len ops))) views ops)))
+
+  ;; The program kinds and roles of each model kind as Appendix A.6 lists them, written out independently of the
+  ;; plan checker.
+  (def kind-sets ((kind i64) (tok bool)) -> (pair (list i64) (list i64))
+    (cond
+      ((fx= kind 1) (cons (list 1) (if tok (list 1 4 7 11 12) (list 1 4 7 11))))
+      ((fx= kind 2) (cons (list 1 2) (list 1 2 4 7 8 11 13)))
+      ((fx= kind 3) (cons (list 3) (list 2 6 9 10)))
+      (t (cons (list 4) (list 3 5)))))
+
+  ;; The bit mask of the values, each shifted by bias.
+  (def bits-of ((vs (list i64)) (bias i64)) -> i64
+    (if (null vs) 0 (fxor (fxshl 1 (fx+ (car vs) bias)) (bits-of (cdr vs) bias))))
+
+  ;; The value of a META field in a field list (the last entry for an offset wins), or 0.
+  (def field-value ((fields (list (pair i64 i64))) (off i64)) -> i64
+    (field-last fields off 0))
+
+  ;; The last value at off, from acc.
+  (def- field-last ((fields (list (pair i64 i64))) (off i64) (acc i64)) -> i64
+    (cond ((null fields) acc) ((fx= (car (car fields)) off) (field-last (cdr fields) off (cdr (car fields)))) (t (field-last (cdr fields) off acc))))
+
+  ;; The buffers of the roles, each at the next 64-byte boundary after the previous one.
+  (def place-buffers ((probe str) (roles (list i64)) (at0 i64) (acc (list af/AmpkBuffer))) -> (list af/AmpkBuffer)
+    (if (null roles)
+      (reverse acc)
+      (let* ((off (af/align-up at0 64)) (size (pc/role-size probe (car roles))))
+        (place-buffers probe (cdr roles) (fx+ off size) (cons (af/make-ampkbuffer t off size 6) acc)))))
+
+  ;; The end of the last buffer rounded up to align (at least align).
+  (def buffers-end ((bs (list af/AmpkBuffer)) (align i64)) -> i64
+    (if (null bs) align (let ((l (car (reverse bs)))) (af/align-up (fx+ (af/ampkbuffer-offset l) (af/ampkbuffer-size l)) align))))
+
+  ;; One program per kind, each with one op.
+  (def program-list ((ks (list i64)) (i i64)) -> (list af/AmpkProgram)
+    (if (null ks) nil (cons (af/make-ampkprogram (car ks) i 1) (program-list (cdr ks) (fx+ i 1)))))
+
+  ;; n operand-free EMBED records.
+  (def op-list ((n i64)) -> (list af/AmpkOp)
+    (if (fx<= n 0) nil (cons (af/make-ampkop 1 0 nil nil 0 0) (op-list (fx- n 1)))))
+
+  ;; Role i bound to buffer i.
+  (def role-list ((roles (list i64)) (i i64)) -> (list af/AmpkRole)
+    (if (null roles) nil (cons (af/make-ampkrole (car roles) i) (role-list (cdr roles) (fx+ i 1)))))
+
+  ;; Unknown optional sections of kinds k .. k + n - 1, alternating before and after WEIGHTS.
+  (def extras-from ((k i64) (n i64)) -> (list af/AmpkExtra)
+    (if (fx<= n 0) nil (cons (af/make-ampkextra k (fx+ 6 (fxmod k 3)) (af/zeros (fx+ 8 k)) (fx= (fxand k 1) 1)) (extras-from (fx+ k 1) (fx- n 1)))))
+
+  ;; The text package with every type and layout.
+  (def text-package () -> str !io (package (text-fields nil) (all-tensors) "" nil))
+  ;; A text package with a TOKENIZER.
+  (def text-tok-package () -> str !io (package (text-fields t) (list (tensor 8 0 (list 64 2) 0)) (af/zeros 64) nil))
+  ;; A Whisper package with a TOKENIZER.
+  (def whisper-package () -> str !io (package (whisper-fields) (list (tensor 8 1 (list 64 4) 0)) (af/zeros 48) nil))
+  ;; A Whisper package with F16 KV.
+  (def whisper16-package () -> str !io (package (whisper16-fields) (list (tensor 8 1 (list 64 4) 0)) (af/zeros 48) nil))
+  ;; A VAD package.
+  (def vad-package () -> str !io (package (vad-fields) (list (tensor 0 0 (list 128 4) 0)) "" nil))
+  ;; A vision package over two spans.
+  (def vision-package () -> str !io (package (vision-fields) (list (tensor 1 0 (list 64 8) 0) (tensor 8 0 (list 64 2) 1)) "" nil))
+  ;; A text package with unknown optional sections 77 (before WEIGHTS) and 78 (after it).
+  (def extras-package () -> str !io
+    (package (text-fields nil) (list (tensor 2 0 (list 64 2) 0))
+             "" (list (af/make-ampkextra 77 6 (af/zeros 100) nil) (af/make-ampkextra 78 12 (af/zeros 4096) t))))
+  ;; A package with all 16 sections.
+  (def full-table-package () -> str !io
+    (package (text-fields t) (list (tensor 0 0 (list 64) 0)) (af/zeros 32) (extras-from 100 10)))
+
+  ;; The structurally valid packages across all model kinds, types, layouts and table configurations.
+  (def valid-packages () -> (list str) !io
+    (list (text-package) (text-tok-package) (whisper-package) (vad-package) (vision-package) (extras-package)
+          (full-table-package) (whisper16-package)))
+
+  ;; The base package of the targeted fixtures.
+  (def base-package () -> str !io
+    (package (text-fields nil) (list (tensor 0 0 (list 64) 0) (tensor 8 0 (list 64 2) 0) (tensor 2 1 (list 64 6) 1))
+             "" (list (af/make-ampkextra 77 6 (af/zeros 64) t))))
+
+  ;; A u32 patch.
+  (def p32 ((b str) (off i64) (v i64)) -> str (bytes-patch-u32 b off v))
+
+  ;; A u64 patch (values below 2^61).
+  (def p64 ((b str) (off i64) (v i64)) -> str (p32 (p32 b off (fxand v 4294967295)) (fx+ off 4) (fxshr v 32)))
+
+  ;; A u16 patch.
+  (def p16 ((b str) (off i64) (v i64)) -> str
+    (cat (sub b 0 off) (cat (af/le16 v) (sub b (fx+ off 2) (len b)))))
+
+  ;; b with byte pos replaced by v.
+  (def set-byte ((b str) (pos i64) (v i64)) -> str
+    (cat (sub b 0 pos) (cat (bytes-byte (fxand v 255)) (sub b (fx+ pos 1) (len b)))))
+
+  ;; The byte offset of slot i's field at f.
+  (def slot ((i i64) (f i64)) -> i64 (ad/slot-off i f))
+
+  ;; A little-endian u16 at i.
+  (def u16-at ((b str) (i i64)) -> i64 (ad/u16 b i))
+
+  ;; The 8 little-endian bytes of a nonnegative 64-bit integer.
+  (def u64-bytes ((h int)) -> str
+    (let ((lo (mod h 4294967296))) (cat (bytes-u32 lo) (bytes-u32 (/ (- h lo) 4294967296)))))
+
+  ;; The prefix of a package (its first 1,152 bytes, or all of a shorter one).
+  (def pre ((pkg str)) -> str (sub pkg 0 (if (fx< (len pkg) 1152) (len pkg) 1152)))
+
+  ;; The bytes a package's slot i locates, or "" when out of range.
+  (def slot-bytes ((pkg str) (i i64)) -> str
+    (if (fx< (len pkg) 1152)
+      ""
+      (let ((off (ad/u64-at pkg (slot i 8))) (size (ad/u64-at pkg (slot i 16))))
+        (if (or (fx> size (len pkg)) (fx> off (fx- (len pkg) size))) "" (sub pkg off (fx+ off size))))))
+
+  ;; The slot of the first section of a kind in a package prefix, or -1.
+  (def kind-slot ((p str) (kind i64) (i i64)) -> i64
+    (cond ((fx>= i 16) -1) ((fx= (ad/u32 p (slot i 0)) kind) i) (t (kind-slot p kind (fx+ i 1)))))
+
+  ;; The bytes of a package's first section of a kind, or "".
+  (def kind-bytes ((pkg str) (kind i64)) -> str
+    (let ((i (if (fx< (len pkg) 1152) -1 (kind-slot pkg kind 0)))) (if (fx< i 0) "" (slot-bytes pkg i))))
+
+  ;; The TENSORS bytes of a package, or "".
+  (def ten ((pkg str)) -> str (kind-bytes pkg 2))
+
+  ;; The prefix, TENSORS, PLAN and MEMPLAN of a package.
+  (def parts4 ((pkg str)) -> (list str) (list (pre pkg) (ten pkg) (kind-bytes pkg 4) (kind-bytes pkg 5)))
+
+  ;; Slot i resized to size, every later section placed again at align_up(previous end), and the file size updated.
+  (def relayout ((p str) (i i64) (size i64)) -> str
+    (let ((p1 (p64 p (slot i 16) size)))
+      (replace-from p1 (fx+ i 1) (ad/u32 p 12) (fx+ (ad/u64-at p1 (slot i 8)) size))))
+
+  ;; Place slots j .. count - 1 from prev-end.
+  (def- replace-from ((p str) (j i64) (count i64) (prev-end i64)) -> str
+    (if (fx>= j count)
+      (p64 p 16 prev-end)
+      (let* ((off (af/align-up prev-end (fxshl 1 (ad/u32 p (slot j 24))))) (size (ad/u64-at p (slot j 16))))
+        (replace-from (p64 p (slot j 8) off) (fx+ j 1) count (fx+ off size)))))
+
+  ;; A whole package as a container fixture (mode 0).
+  (def fx-pkg ((pkg str) (wasm bool)) -> Fixture (make-fixture 0 wasm (len pkg) (pre pkg) (ten pkg) "" ""))
+
+  ;; A whole package as a full structural fixture (mode 2).
+  (def fx-full ((pkg str) (wasm bool)) -> Fixture
+    (make-fixture 2 wasm (len pkg) (pre pkg) (ten pkg) (kind-bytes pkg 4) (kind-bytes pkg 5)))
+
+  ;; A prefix with its own file size as the observed size, and TENSORS bytes (mode 0).
+  (def fx-parts ((p str) (tensors str)) -> Fixture (make-fixture 0 nil (ad/u64-at p 16) p tensors "" ""))
+
+  ;; A prefix only, at an observed size (mode 1).
+  (def fx-prefix ((p str) (observed int) (wasm bool)) -> Fixture (make-fixture 1 wasm observed p "" "" ""))
+
+  ;; A prefix-only fixture whose observed size is the prefix's own file size.
+  (def fx-self ((p str)) -> Fixture (fx-prefix p (ad/u64-at p 16) nil))
+
+  ;; A mode-2 fixture of a prefix (observed at its own file size), TENSORS, PLAN and MEMPLAN bytes.
+  (def fx-plan ((p str) (ts str) (pl str) (mp str)) -> Fixture (make-fixture 2 nil (ad/u64-at p 16) p ts pl mp))
+
+  ;; The binary record bytes of one fixture for format_harness.c.
+  (def record ((f Fixture)) -> str
+    (bytes-concat (list (af/le32 (fixture-mode f)) (af/le32 (if (fixture-wasm f) 1 0)) (u64-bytes (fixture-observed f)) (af/le32 (len (fixture-prefix f)))
+                        (af/le32 (len (fixture-tensors f))) (af/le32 (len (fixture-plan f))) (af/le32 (len (fixture-memplan f))) (fixture-prefix f)
+                        (fixture-tensors f) (fixture-plan f) (fixture-memplan f))))
+
+  ;; The Alien checker verdict of a fixture.
+  (def alien-verdict ((f Fixture)) -> ac/Verdict
+    (let ((p (if (fx< (len (fixture-prefix f)) 1152) (cat (fixture-prefix f) (af/zeros (fx- 1152 (len (fixture-prefix f))))) (fixture-prefix f))))
+      (cond
+        ((fx= (fixture-mode f) 1) (ac/check-prefix p (fixture-observed f) (fixture-wasm f)))
+        ((fx= (fixture-mode f) 0) (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f)))
+        (t (let ((v (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f))))
+             (if (ac/v-ok-p v) (pc/check-plan-full p (fixture-tensors f) (fixture-plan f) (fixture-memplan f)) v))))))
+
+  ;; A verdict formatted as "status check where".
+  (def vline ((v ac/Verdict)) -> str
+    (cat (str (ac/verdict-status v)) (cat " " (cat (str (ac/verdict-check v)) (cat " " (str (ac/verdict-where v)))))))
+
+  ;; A case from a container package.
+  (def pc ((pkg str) (want str) (label str)) -> Case (make-case (fx-pkg pkg nil) (rule want) label -1))
+
+  ;; A case from a fixture.
+  (def fc ((f Fixture) (want str) (label str)) -> Case (make-case f (rule want) label -1))
+
+  ;; A case from a fixture with a pinned diagnostic location.
+  (def fcw ((f Fixture) (want str) (where i64) (label str)) -> Case (make-case f (rule want) label where))
+
+  ;; One xorshift32 step.
+  (def xs ((s0 i64)) -> i64
+    (let* ((a (fxand (fxxor s0 (fxshl s0 13)) 4294967295)) (c (fxxor a (fxshr a 17)))) (fxand (fxxor c (fxshl c 5)) 4294967295)))
+
+  ;; One random mutant of b: one to three byte changes inside the first lim bytes, or (one in eight each) a
+  ;; truncation or an extension.
+  (def mutate ((b str) (s0 i64) (lim i64)) -> str
+    (let* ((s1 (xs s0)) (s2 (xs s1)) (s3 (xs s2)) (kind (fxand s1 7)))
+      (cond
+        ((fx= kind 0) (sub b 0 (fx- (len b) (fx+ 1 (fxmod s2 (if (fx< (len b) 4096) (if (fx< (len b) 1) 1 (len b)) 4096))))))
+        ((fx= kind 1) (cat b (af/zeros (fx+ 1 (fxmod s2 64)))))
+        (t (let ((b1 (set-byte b (fxmod s2 lim) (fxxor (byte b (fxmod s2 lim)) (fx+ 1 (fxmod (fxshr s3 8) 255))))))
+             (if (fx< kind 5) b1 (set-byte b1 (fxmod s3 lim) (fxshr s3 16))))))))
+
+  ;; n bytes of a nonzero deterministic pattern seeded by k.
+  (def pattern ((n i64) (k i64)) -> str
+    (pattern-loop n k 0 nil))
+
+  ;; Pattern bytes from i.
+  (def- pattern-loop ((n i64) (k i64) (i i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc)) (pattern-loop n k (fx+ i 1) (cons (bytes-byte (fx+ 1 (fxmod (fx+ (fx* i 31) (fx* k 17)) 251))) acc))))
+
+  ;; The golden specification: every section kind, unknown optional sections on both sides of WEIGHTS, patterned tensors.
+  (def golden-spec ((packer str) (ts (list af/AmpkTensor))) -> af/AmpkSpec
+    (let ((pl (minimal-plan-at (text-fields t) t 3)))
+      (af/make-ampkspec packer (af/meta-section (planned-fields pl) (planned-region pl) (pattern 32 1)) ts (planned-plan pl) (planned-memplan pl)
+                        (pattern 40 4) (list (af/make-ampkextra 90 8 (pattern 200 5) nil) (af/make-ampkextra 91 12 (pattern 300 6) t)))))
+
+  ;; The golden tensors: F32 [64] and Q4_0 layout 1 [64, 6] in span 0, Q6_K layout 3 [256, 2] and Q4_0 [64, 256]
+  ;; embed/classifier table in span 1.
+  (def golden-tensors () -> (list af/AmpkTensor)
+    (list (af/make-ampktensor 0 0 (list 64) 0 (pattern 256 7) "") (af/make-ampktensor 2 1 (list 64 6) 0 (pattern 256 8) (pattern 32 9))
+          (af/make-ampktensor 14 3 (list 256 2) 1 (pattern 384 10) (pattern 36 11))
+          (af/make-ampktensor 2 0 (list 64 256) 1 (pattern 9216 12) "")))
+
+  ;; Container fixtures of packages.
+  (def pkg-fixtures ((ps (list str))) -> (list Fixture) (if (null ps) nil (cons (fx-pkg (car ps) nil) (pkg-fixtures (cdr ps)))))
+
+  ;; Full-plan fixtures of packages.
+  (def full-fixtures ((ps (list str))) -> (list Fixture) (if (null ps) nil (cons (fx-full (car ps) nil) (full-fixtures (cdr ps)))))
+
+  ;; Fixtures of cases.
+  (def case-fixtures ((cs (list Case))) -> (list Fixture) (if (null cs) nil (cons (case-fx (car cs)) (case-fixtures (cdr cs)))))
+
+  ;; Check each case's Alien verdict against its written rule (and optional location); returns failures.
+  (def check-cases ((suite str) (cs (list Case))) -> i64 !io
+    (if (null cs)
+      0
+      (let* ((c (car cs)) (v (alien-verdict (case-fx c))) (got (ac/verdict-check v))
+             (ok (if (fx= (case-want c) 0) (ac/v-ok-p v)
+                   (and (fx= (ac/verdict-status v) 2) (fx= got (case-want c)) (or (fx< (case-where c) 0) (fx= (ac/verdict-where v) (case-where c)))))))
+        (fx+ (if ok 0 (progn (print-err (cat "[FAIL] " (cat suite (cat " fixture '" (cat (case-label c) (cat "': " (cat (vline v) (cat ", want rule " (cat (str (case-want c))
+                                                                                                                         (if (fx< (case-where c) 0) "" (cat " at " (str (case-where c))))))))))))) 1))
+             (check-cases suite (cdr cs))))))
+
+  ;; Every valid package must be accepted by both container and plan checkers; returns failures.
+  (def check-valid ((suite str) (ps (list str)) (i i64)) -> i64 !io
+    (if (null ps)
+      0
+      (let ((v (alien-verdict (fx-full (car ps) nil))))
+        (fx+ (if (ac/v-ok-p v) 0 (progn (print-err (cat "[FAIL] " (cat suite (cat ": valid package " (cat (str i) (cat " rejected: " (vline v))))))) 1))
+             (check-valid suite (cdr ps) (fx+ i 1))))))
+
+  ;; Write the fixture binary file and expected verdict text file; returns the expected verdict lines.
+  (def write-fixtures ((fxs (list Fixture)) (fix str) (expected str)) -> (list str) !fs
+    (let ((lines (verdict-lines fxs nil)))
+      (write-file fix (bytes-concat (records fxs nil)))
+      (write-file expected (bytes-concat (line-texts lines nil)))
+      lines))
+
+  ;; Each line with its newline.
+  (def- line-texts ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc) (line-texts (cdr ls) (cons (cat (car ls) "\n") acc))))
+
+  ;; Record bytes of fixtures.
+  (def- records ((fxs (list Fixture)) (acc (list str))) -> (list str) (if (null fxs) (reverse acc) (records (cdr fxs) (cons (record (car fxs)) acc))))
+
+  ;; Alien verdict lines of fixtures.
+  (def- verdict-lines ((fxs (list Fixture)) (acc (list str))) -> (list str)
+    (if (null fxs) (reverse acc) (verdict-lines (cdr fxs) (cons (vline (alien-verdict (car fxs))) acc))))
+
+  ;; The C validator units linked by format_harness.c.
+  (def validator-srcs () -> (list str)
+    (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
+
+  ;; Build the hosted format harness with cc, extra flags, validator sources and hosted harness sources.
+  (def build-hosted ((cc str) (flags (list str)) (srcs (list str)) (hosted (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
+    (sh/exec-cmd (cons cc (append (tc/base-flags) (append flags (append srcs (append hosted (list "-o" bin)))))) ""))
+
+  ;; Native harness with one compiler at each level, compared with Alien's verdicts.
+  (def run-native ((suite str) (name str) (opts (list str)) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((cc (sh/sys-which name)))
+      (if (null cc)
+        (tc/skip (cat suite (cat " checkers " (cat name (cat ": " (cat name " not found"))))))
+        (native-opts suite cc name opts hosted fix want dir))))
+
+  ;; One build and comparison per optimization level.
+  (def- native-opts ((suite str) (cc str) (name str) (opts (list str)) (hosted (list str)) (fix str) (want (list str)) (dir str))
+    -> i64 (!io !fs-ro !exec)
+    (if (null opts)
+      0
+      (let* ((bin (cat dir (cat "/" (cat suite (cat "-" (cat name (car opts)))))))
+             (c (build-hosted cc (list (car opts)) (validator-srcs) hosted bin)))
+        (fx+ (tc/compare-verdicts suite (cat name (car opts)) c (list bin fix) want)
+             (native-opts suite cc name (cdr opts) hosted fix want dir)))))
+
+  ;; Trapping UBSan run when clang is present.
+  (def run-ubsan ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((cl (sh/sys-which "clang")))
+      (if (null cl)
+        (tc/skip (cat suite " checkers trapping UBSan: clang not found"))
+        (let ((bin (cat dir (cat "/" (cat suite "-ubsan")))))
+          (tc/compare-verdicts suite "trapping UBSan"
+                               (build-hosted cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (validator-srcs) hosted bin)
+                               (list bin fix) want)))))
+
+  ;; ASan+UBSan run with the compiler san_probe proves can run them.
+  (def run-asan ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+      (if (not (eq (car san) 'ok))
+        (tc/skip (cat suite (cat " checkers ASan+UBSan: " (str (cdr san)))))
+        (let ((bin (cat dir (cat "/" (cat suite "-asan")))))
+          (tc/compare-verdicts suite "ASan+UBSan"
+                               (build-hosted (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all")
+                                             (validator-srcs) hosted bin)
+                               (list bin fix) want)))))
+
+  ;; Freestanding AArch64 build run under qemu-aarch64.
+  (def run-aarch64 ((suite str) (nolibc (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+      (cond
+        ((or (null cl) (null lld) (null qemu)) (tc/skip (cat suite " checkers AArch64: clang, ld.lld or qemu-aarch64 not found")))
+        (t (let* ((bin (cat dir (cat "/" (cat suite "-a64"))))
+                  (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
+                                                                                 "-fno-stack-protector" "-O2" "-nostdlib" "-static"
+                                                                                 (cat "--ld-path=" lld))
+                                                                           (append (validator-srcs) (append nolibc (list "-o" bin)))))) "")))
+             (tc/compare-verdicts suite "aarch64" c (list qemu "-cpu" "max" bin fix) want))))))
+
+  ;; Freestanding wasm32 build run under node and bun.
+  (def run-wasm ((suite str) (wasm-srcs (list str)) (wasm-driver str) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+      (cond
+        ((or (null cl) (null ld))
+         (let ((why (if (null cl) "no clang that targets wasm32 (set WASM_CC)" "wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")))
+           (fx+ (tc/skip (cat suite (cat " wasm32 build: " why)))
+                (fx+ (tc/skip (cat suite (cat " checkers wasm32 under node: " why)))
+                     (tc/skip (cat suite (cat " checkers wasm32 under bun: " why)))))))
+        (t (let* ((objs (tc/wasm-compile-objs cl (append (validator-srcs) wasm-srcs) dir (cat "w" (cat suite "-"))))
+                  (wasm (cat dir (cat "/" (cat suite ".wasm"))))
+                  (err (cdr objs))
+                  (c (if (null err)
+                       (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity" "--export=hx_wasm_run" "-o" wasm)
+                                                     (car objs))) "")
+                       err)))
+             (if (not (fx= (at c 0) 0))
+               (progn (print-err (cat "[FAIL] " (cat suite (cat " wasm32 build: " (cat (at c 1) (at c 2)))))) 1)
+               (progn (print (cat "[PASS] " (cat suite " wasm32 build: the validator and the harness compile and link for wasm32")))
+                      (fx+ (if (null nd) (tc/skip (cat suite " checkers wasm32 under node: node not found"))
+                             (tc/compare-verdicts suite "wasm32 under node" c (list nd wasm-driver wasm fix) want))
+                           (if (null bn) (tc/skip (cat suite " checkers wasm32 under bun: bun not found"))
+                             (tc/compare-verdicts suite "wasm32 under bun" c (list bn wasm-driver wasm fix) want))))))))))
+
+  ;; Replay fixtures through the shipped archive libampk.a built by make ml-mobile-runtime.
+  (def run-archive ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((mk (sh/which "make"))
+           (cc-env (s/trim (or (sh/getenv "CC") "")))
+           (cc (sh/which (car (s/split-ws (if (fx> (len cc-env) 0) cc-env "cc")))))
+           (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+      (if (or (null mk) (null cc) (null cl))
+        (tc/skip (cat suite " checkers through libampk.a: make or a C compiler not found"))
+        (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
+               (bin (cat dir (cat "/" (cat suite "-archive"))))
+               (c (if (fx= (at b 0) 0)
+                    (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append hosted (list (cat lib-dir "/libampk.a") "-o" bin))))) "")
+                    b)))
+          (tc/compare-verdicts suite "through libampk.a" c (list bin fix) want)))))
+
+  ;; Precompile companion C files into .o objects in dir; returns (objs . first failing result or nil).
+  (def- compile-companions ((cc str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !exec)
+    (if (null srcs)
+      (cons (reverse acc) nil)
+      (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
+             (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
+        (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c)))))
+
+  ;; Run C-unit mutations of file (linking precompiled companion others and hosted harness sources); returns failures.
+  (def run-c-mutations ((suite str) (cc str) (file str) (others (list str)) (hosted (list str)) (ms (list (pair str str)))
+                        (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((comp (compile-companions cc (append others hosted) dir nil)) (err (cdr comp)))
+      (if (not (null err))
+        (progn (print-err (cat "[FAIL] " (cat suite (cat " mutation companion build: " (at err 2))))) 1)
+        (c-mut-loop suite cc file (car comp) (read-file file) ms 0 fix expected dir 0))))
+
+  ;; Loop over C-unit mutations.
+  (def- c-mut-loop ((suite str) (cc str) (file str) (objs (list str)) (src str) (ms (list (pair str str)))
+                    (i i64) (fix str) (expected str) (dir str) (acc i64)) -> i64 (!io !fs !exec)
+    (if (null ms)
+      acc
+      (let* ((m (tc/mutate-source src (car (car ms)) (cdr (car ms))))
+             (what (cat suite (cat " mutation " (cat (sh/basename file) (cat " " (cat (str i) (cat " (" (cat (car (car ms)) (cat " -> " (cat (cdr (car ms)) ")"))))))))))
+             (bad (if (null m)
+                    (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
+                    (let* ((msrc (cat dir "/mutant.c")) (bin (cat dir "/mutant")) (_ (write-file msrc m))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" msrc) (append objs (list "-o" bin)))) "")))
+                      (if (not (fx= (at c 0) 0))
+                        (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
+                        (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
+        (c-mut-loop suite cc file objs src (cdr ms) (fx+ i 1) fix expected dir (fx+ acc bad)))))
+
+  ;; Run header mutations of hdr against target-c alone: companions others are compiled once from ext/ml_mobile/
+  ;; with the unmutated header, while target-c is staged alongside the mutated header in a scratch directory so
+  ;; only target-c sees the mutation.
+  (def run-hdr-mutations ((suite str) (cc str) (hdr str) (target-c str) (others (list str)) (hosted (list str))
+                          (ms (list (pair str str))) (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mdir (cat dir "/hdr-mut")) (_ (sh/mkdir-p mdir))
+           (tcopy (cat mdir (cat "/" (sh/basename target-c))))
+           (comp (compile-companions cc (append others hosted) mdir nil)) (err (cdr comp)))
+      (if (not (null err))
+        (progn (print-err (cat "[FAIL] " (cat suite (cat " header-mutation companion build: " (at err 2))))) 1)
+        (progn
+          (write-file tcopy (read-file target-c))
+          (hdr-mut-loop suite cc hdr mdir tcopy (car comp) (read-file hdr) ms 0 fix expected 0)))))
+
+  ;; Loop over header mutations.
+  (def- hdr-mut-loop ((suite str) (cc str) (hdr str) (mdir str) (tcopy str) (objs (list str)) (src str)
+                      (ms (list (pair str str))) (i i64) (fix str) (expected str) (acc i64)) -> i64 (!io !fs !exec)
+    (if (null ms)
+      acc
+      (let* ((m (tc/mutate-source src (car (car ms)) (cdr (car ms))))
+             (what (cat suite (cat " mutation " (cat (sh/basename hdr) (cat " " (cat (str i) (cat " (" (cat (car (car ms)) (cat " -> " (cat (cdr (car ms)) ")"))))))))))
+             (bad (if (null m)
+                    (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
+                    (let* ((mhdr (cat mdir (cat "/" (sh/basename hdr)))) (bin (cat mdir "/mutant")) (_ (write-file mhdr m))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" tcopy) (append objs (list "-o" bin)))) "")))
+                      (if (not (fx= (at c 0) 0))
+                        (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
+                        (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
+        (hdr-mut-loop suite cc hdr mdir tcopy objs src (cdr ms) (fx+ i 1) fix expected (fx+ acc bad))))))

@@ -1,0 +1,866 @@
+;;; xa_comp_aead_simd_x64.aln -- x86-64 AVX-512 ChaCha20-Poly1305, 4-word AVX-512VL SHA-512,
+;;; and AES-NI/VAES + PCLMULQDQ/VPCLMULQDQ RFC 8452 AES-256-GCM-SIV hardware leaves.
+;;; Emitted only when AEAD/SHA-512/GCM-SIV builtins are reachable (0 B in hello_pure).
+;;; Stage-0 compliant: def, def-, let/let*, cond, ->>; zero non-tail direct self-recursion; xa- namespace.
+
+;;; ----------------------------------------------------------------------------
+;;; 1. Compact self-contained x86-64 SSE / VEX / EVEX / BMI2 encoders
+;;; ----------------------------------------------------------------------------
+
+(def- xa-simd-bytes-loop (bs acc)
+  (if (null bs)
+    (bytes-concat (reverse acc))
+    (xa-simd-bytes-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+(def- xa-simd-emit (acc bs)
+  (xa-asm acc (ascii (xa-simd-bytes-loop bs nil))))
+
+(def- xa-simd-le-loop (v n acc)
+  (if (= n 0)
+    (reverse acc)
+    (xa-simd-le-loop (fxshr v 8) (- n 1) (cons (fxand v 255) acc))))
+
+(def- xa-simd-le (v n)
+  (xa-simd-le-loop v n nil))
+
+(def- xa-simd-modrm (reg rm)
+  (+ 192 (* (mod reg 8) 8) (mod rm 8)))
+
+(def- xa-simd-memopn (reg base disp sc)
+  (let* ((r (mod reg 8)) (b (mod base 8)) (sib (if (= b 4) '(36) nil)) (sd (/ disp sc)))
+    (cond
+      ((and (= disp 0) (not (= b 5))) (cons (+ (* r 8) b) sib))
+      ((and (= (* sd sc) disp) (>= sd -128) (<= sd 127))
+       (cons (+ 64 (* r 8) b) (append sib (list (fxand sd 255)))))
+      (t (cons (+ 128 (* r 8) b) (append sib (xa-simd-le disp 4)))))))
+
+(def- xa-simd-memop (reg base disp) (xa-simd-memopn reg base disp 1))
+
+(def- xa-simd-rex (reg rm)
+  (+ 64 (if (>= reg 8) 4 0) (if (>= rm 8) 1 0)))
+
+(def- xa-simd-gm (acc opcs reg base disp tail)
+  (let ((rx (+ 72 (if (>= reg 8) 4 0) (if (>= base 8) 1 0))))
+    (xa-simd-emit acc (cons rx (append opcs (append (xa-simd-memop reg base disp) tail))))))
+
+(def- xa-simd-ldq (acc r base disp) (xa-simd-gm acc '(139) r base disp nil))
+(def- xa-simd-stq (acc base disp r) (xa-simd-gm acc '(137) r base disp nil))
+(def- xa-simd-addq-m (acc r base disp) (xa-simd-gm acc '(3) r base disp nil))
+(def- xa-simd-adcq-m (acc r base disp) (xa-simd-gm acc '(19) r base disp nil))
+(def- xa-simd-xorq-m (acc r base disp) (xa-simd-gm acc '(51) r base disp nil))
+(def- xa-simd-imulq-m (acc r base disp) (xa-simd-gm acc '(15 175) r base disp nil))
+
+(def- xa-simd-adc-ri8 (acc r imm)
+  (xa-simd-emit acc (list (+ 72 (if (>= r 8) 1 0)) 131 (+ 208 (mod r 8)) (fxand imm 255))))
+
+(def- xa-simd-store-u32s (acc tmp off ws)
+  (if (null ws)
+    acc
+    (xa-simd-store-u32s
+      (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp))
+      tmp (+ off 4) (cdr ws))))
+
+;; EVEX prefix bytes (62 P0 P1 P2, unmasked, no broadcast) for vector length `ll` (0 xmm, 1 ymm, 2 zmm).
+(def- xa-simd-evp (ll pp mm w v reg rm mem)
+  (list 98
+    (+ (if (= (fxand reg 8) 0) 128 0) (if (or mem (< rm 16)) 64 0)
+       (if (= (fxand rm 8) 0) 32 0) (if (< reg 16) 16 0) mm)
+    (+ (* w 128) (* (- 15 (fxand v 15)) 8) 4 pp)
+    (+ (* ll 32) (if (< v 16) 8 0))))
+
+(def- xa-simd-ev (acc ll pp mm w v opc reg rm imm)
+  (xa-simd-emit acc
+    (append (xa-simd-evp ll pp mm w v reg rm nil)
+      (cons opc (cons (xa-simd-modrm reg rm) (if (< imm 0) nil (list imm)))))))
+
+(def- xa-simd-evm (acc ll pp mm w v opc reg base disp n imm)
+  (xa-simd-emit acc
+    (append (xa-simd-evp ll pp mm w v reg base t)
+      (cons opc (append (xa-simd-memopn reg base disp n) (if (< imm 0) nil (list imm)))))))
+
+;; ZMM (512-bit) EVEX helpers.
+(def- xa-simd-z3 (acc mm w opc dst a b imm) (xa-simd-ev acc 2 1 mm w a opc dst b imm))
+(def- xa-simd-zld (acc z base disp) (xa-simd-evm acc 2 2 1 1 0 111 z base disp 64 -1))
+(def- xa-simd-zst (acc base disp z) (xa-simd-evm acc 2 2 1 1 0 127 z base disp 64 -1))
+(def- xa-simd-zxor (acc dst a b) (xa-simd-z3 acc 1 0 239 dst a b -1))
+(def- xa-simd-zxorm (acc dst a base disp) (xa-simd-evm acc 2 1 1 0 a 239 dst base disp 64 -1))
+(def- xa-simd-zaddd (acc dst a b) (xa-simd-z3 acc 1 0 254 dst a b -1))
+(def- xa-simd-zprold (acc dst src imm) (xa-simd-ev acc 2 1 1 0 dst 114 1 src imm))
+(def- xa-simd-zpshufd (acc dst src imm) (xa-simd-ev acc 2 1 1 0 0 112 dst src imm))
+(def- xa-simd-zshuf64 (acc dst a b imm) (xa-simd-z3 acc 3 1 67 dst a b imm))
+(def- xa-simd-zbcast (acc z base disp) (xa-simd-evm acc 2 1 2 0 0 90 z base disp 16 -1))
+(def- xa-simd-zclmul (acc dst a b imm) (xa-simd-z3 acc 3 0 68 dst a b imm))
+(def- xa-simd-ztern (acc dst a b imm) (xa-simd-z3 acc 3 1 37 dst a b imm))
+(def- xa-simd-zslldq (acc dst src imm) (xa-simd-ev acc 2 1 1 0 dst 115 7 src imm))
+(def- xa-simd-zsrldq (acc dst src imm) (xa-simd-ev acc 2 1 1 0 dst 115 3 src imm))
+(def- xa-simd-xxor (acc dst a b) (xa-simd-ev acc 0 1 1 0 a 239 dst b -1))
+(def- xa-simd-zaesenc (acc dst a b last) (xa-simd-z3 acc 2 0 (if last 221 220) dst a b -1))
+(def- xa-simd-p5-unpckl (acc dst a b) (xa-simd-ev acc 2 1 1 1 a 108 dst b -1))
+(def- xa-simd-p5-unpckh (acc dst a b) (xa-simd-ev acc 2 1 1 1 a 109 dst b -1))
+(def- xa-simd-p5-mulq (acc ll dst a b) (xa-simd-ev acc ll 1 1 1 a 244 dst b -1))
+(def- xa-simd-p5-addq (acc ll dst a b) (xa-simd-ev acc ll 1 1 1 a 212 dst b -1))
+(def- xa-simd-p5-andq (acc ll dst a b) (xa-simd-ev acc ll 1 1 1 a 219 dst b -1))
+(def- xa-simd-p5-orq (acc ll dst a b) (xa-simd-ev acc ll 1 1 1 a 235 dst b -1))
+(def- xa-simd-p5-srlq (acc ll dst src imm) (xa-simd-ev acc ll 1 1 1 dst 115 2 src imm))
+(def- xa-simd-p5-sllq (acc ll dst src imm) (xa-simd-ev acc ll 1 1 1 dst 115 6 src imm))
+(def- xa-simd-xld64 (acc x base disp) (xa-simd-evm acc 0 2 1 1 0 111 x base disp 16 -1))
+(def- xa-simd-xst64 (acc base disp x) (xa-simd-evm acc 0 2 1 1 0 127 x base disp 16 -1))
+
+;; YMM/XMM EVEX helpers (for 4-word AVX-512VL SHA-512).
+(def- xa-simd-yld64 (acc y base disp) (xa-simd-evm acc 1 2 1 1 0 111 y base disp 32 -1))
+(def- xa-simd-yst64 (acc base disp y) (xa-simd-evm acc 1 2 1 1 0 127 y base disp 32 -1))
+(def- xa-simd-ypshufb (acc dst a b) (xa-simd-ev acc 1 1 2 0 a 0 dst b -1))
+(def- xa-simd-ypaddq (acc dst a b) (xa-simd-ev acc 1 1 1 1 a 212 dst b -1))
+(def- xa-simd-ypaddqm (acc dst a base disp) (xa-simd-evm acc 1 1 1 1 a 212 dst base disp 32 -1))
+(def- xa-simd-xpaddq (acc dst a b) (xa-simd-ev acc 0 1 1 1 a 212 dst b -1))
+(def- xa-simd-yprorq (acc ll dst src imm) (xa-simd-ev acc ll 1 1 1 dst 114 0 src imm))
+(def- xa-simd-ysrlq (acc ll dst src imm) (xa-simd-ev acc ll 1 1 1 dst 115 2 src imm))
+(def- xa-simd-ytern (acc ll dst a b imm) (xa-simd-ev acc ll 1 3 1 a 37 dst b imm))
+(def- xa-simd-yalignq (acc dst a b imm) (xa-simd-ev acc 1 1 3 1 a 3 dst b imm))
+(def- xa-simd-yext128 (acc dst src imm) (xa-simd-ev acc 1 1 3 1 0 57 src dst imm))
+(def- xa-simd-yins128 (acc dst a b imm) (xa-simd-ev acc 1 1 3 1 a 56 dst b imm))
+
+;; Legacy SSE AES-NI / PCLMULQDQ / BMI1 / BMI2 helpers.
+(def- xa-simd-sse2 (acc opc2 dst src)
+  (let ((rx (xa-simd-rex dst src)))
+    (xa-simd-emit acc (append (if (= rx 64) '(102 15) (list 102 rx 15)) (list opc2 (xa-simd-modrm dst src))))))
+
+(def- xa-simd-sse38 (acc opc3 dst src)
+  (let ((rx (xa-simd-rex dst src)))
+    (xa-simd-emit acc (append (if (= rx 64) '(102 15 56) (list 102 rx 15 56)) (list opc3 (xa-simd-modrm dst src))))))
+
+(def- xa-simd-sse3a (acc opc3 dst src imm)
+  (let ((rx (xa-simd-rex dst src)))
+    (xa-simd-emit acc (append (if (= rx 64) '(102 15 58) (list 102 rx 15 58)) (list opc3 (xa-simd-modrm dst src) imm)))))
+
+(def- xa-simd-aesenc (acc dst src) (xa-simd-sse38 acc 220 dst src))
+(def- xa-simd-aesenclast (acc dst src) (xa-simd-sse38 acc 221 dst src))
+(def- xa-simd-aeskeygen (acc dst src imm) (xa-simd-sse3a acc 223 dst src imm))
+(def- xa-simd-pclmul (acc dst src imm) (xa-simd-sse3a acc 68 dst src imm))
+(def- xa-simd-pslldq (acc dst imm)
+  (let ((rx (xa-simd-rex 0 dst)))
+    (xa-simd-emit acc (append (if (= rx 64) '(102 15) (list 102 rx 15)) (list 115 (xa-simd-modrm 7 dst) imm)))))
+(def- xa-simd-pand (acc dst src) (xa-simd-sse2 acc 219 dst src))
+(def- xa-simd-por (acc dst src) (xa-simd-sse2 acc 235 dst src))
+(def- xa-simd-punpcklqdq (acc dst src) (xa-simd-sse2 acc 108 dst src))
+(def- xa-simd-paddd (acc dst src) (xa-simd-sse2 acc 254 dst src))
+
+(def- xa-simd-rorx (acc dst src imm)
+  (xa-simd-emit acc
+    (list 196 (+ (if (>= dst 8) 0 128) 64 (if (>= src 8) 0 32) 3) 251 240 (xa-simd-modrm dst src) imm)))
+
+(def- xa-simd-andn (acc dst a b)
+  (xa-simd-emit acc
+    (list 196 (+ (if (>= dst 8) 0 128) 64 (if (>= b 8) 0 32) 2) (+ 128 (* (- 15 a) 8)) 242 (xa-simd-modrm dst b))))
+
+(def- xa-simd-mulx (acc hi lo src)
+  (xa-simd-emit acc
+    (list 196 (+ (if (>= hi 8) 0 128) 64 (if (>= src 8) 0 32) 2) (+ 128 (* (- 15 lo) 8) 3) 246 (xa-simd-modrm hi src))))
+
+(def- xa-simd-mulx-m (acc hi lo base disp)
+  (xa-simd-emit acc
+    (cons 196 (cons (+ (if (>= hi 8) 0 128) 64 (if (>= base 8) 0 32) 2)
+                (cons (+ 128 (* (- 15 lo) 8) 3) (cons 246 (xa-simd-memop hi base disp)))))))
+
+(def- xa-simd-vzeroall (acc) (xa-simd-emit acc '(197 252 119)))
+(def- xa-simd-vzeroupper (acc) (xa-simd-emit acc '(197 248 119)))
+
+(def- xa-simd-zero-hi-zmms (acc i end)
+  (if (> i end) acc (xa-simd-zero-hi-zmms (xa-simd-zxor acc i i i) (+ i 1) end)))
+
+(def- xa-simd-wipe64 (acc off n)
+  (if (= n 0) acc (xa-simd-wipe64 (xa-simd-zst acc 4 off 0) (+ off 64) (- n 1))))
+
+(def- xa-simd-wipe16 (acc off n)
+  (if (= n 0) acc (xa-simd-wipe16 (xa-asm acc (movdqu-mx 4 off 1)) (+ off 16) (- n 1))))
+
+(def- xa-simd-zero-xmms (acc i)
+  (if (> i 15) acc (xa-simd-zero-xmms (xa-asm acc (pxor-xx i i)) (+ i 1))))
+
+;;; ----------------------------------------------------------------------------
+;;; 2. Fused 16-block AVX-512 ZMM ChaCha20 + 8-way ZMM vpmuludq Poly1305 (rt_aead_chacha20_avx512)
+;;; ----------------------------------------------------------------------------
+;;; Frame (2752 B = 43 x 64 B, wiped before return):
+;;;   [0..1023]   : 1024-byte tail keystream scratch
+;;;   [1024..1039]: padded Poly1305 block scratch / nonce+counter init
+;;;   [1040..1055]: Poly1305 pad s
+;;;   [1056]      : saved ctx (rdi), [1064] : r1, [1072] : s1, [1080] : rem, [1088] : rnd, [1096] : ct base
+;;;   [1104..1167]: ZMM init constants scratch (64 B), [1168..1215] : r^1 5 limbs
+;;;   [1216..1535]: 8-way ZMM Poly1305 accumulator H[0..4] (5 x 64 B)
+;;;   [1536..1855]: R_comb[0..4] (lane j holds r^(8 - PERM[j]), PERM = 0,4,1,5,2,6,3,7)
+;;;   [1856..2111]: S_comb[1..4] (5 * R_comb[1..4])
+;;;   [2112..2431]: R8[0..4] (r^8 broadcast to all 8 lanes)
+;;;   [2432..2687]: S8[1..4] (5 * R8[1..4] broadcast to all 8 lanes)
+;;;   [2688..2751]: M26 (0x3FFFFFF x 2), PAD24 (0x1000000 x 2), scalar-to-xmm scratch
+;;; zmm16..18 = constant rows 0..2, zmm19..22 = row 3 of groups 0..3, zmm23 = step 16.
+
+;; Accumulate 5-term Poly1305 dot product into `dst` (clobbers 29).
+(def- xa-simd-p5-dot (acc ll dst b0 b1 b2 b3 b4)
+  (let* ((a0 (xa-simd-p5-mulq acc ll dst 0 b0))
+         (a1 (xa-simd-p5-addq (xa-simd-p5-mulq a0 ll 29 1 b1) ll dst dst 29))
+         (a2 (xa-simd-p5-addq (xa-simd-p5-mulq a1 ll 29 2 b2) ll dst dst 29))
+         (a3 (xa-simd-p5-addq (xa-simd-p5-mulq a2 ll 29 3 b3) ll dst dst 29)))
+    (xa-simd-p5-addq (xa-simd-p5-mulq a3 ll 29 4 b4) ll dst dst 29)))
+
+;; Multiply 5-limb radix-2^26 H (regs 0..4) by R (regs 5..9) and S=5*R[1..4] (regs 10..13), mask 0x3FFFFFF in 14.
+;; Works identically at ll=0 (scalar XMM r^k setup) and ll=2 (8-way ZMM bulk). Clobbers 24..29.
+(def- xa-simd-p5-mul (acc ll)
+  (let* ((a0 (xa-simd-p5-dot acc ll 24 5 13 12 11 10))
+         (a1 (xa-simd-p5-dot a0 ll 25 6 5 13 12 11))
+         (a2 (xa-simd-p5-dot a1 ll 26 7 6 5 13 12))
+         (a3 (xa-simd-p5-dot a2 ll 27 8 7 6 5 13))
+         (a4 (xa-simd-p5-dot a3 ll 28 9 8 7 6 5))
+         (a5 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a4 ll 29 24 26) ll 0 24 14) ll 25 25 29))
+         (a6 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a5 ll 29 25 26) ll 1 25 14) ll 26 26 29))
+         (a7 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a6 ll 29 26 26) ll 2 26 14) ll 27 27 29))
+         (a8 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a7 ll 29 27 26) ll 3 27 14) ll 28 28 29))
+         (a9 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a8 ll 29 28 26) ll 4 28 14) ll 0 0 29))
+         (a10 (xa-simd-p5-addq (xa-simd-p5-sllq a9 ll 29 29 2) ll 0 0 29)))
+    (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a10 ll 29 0 26) ll 0 0 14) ll 1 1 29)))
+
+;; Unpack 8 x 16-byte ciphertext blocks at [rcx + 0..127] (advancing rcx += 128) in lane order (0,4,1,5,2,6,3,7)
+;; and add them (+2^128 pad bit in zmm15) into ZMM limbs 0..4 (clobbers 24, 25, 29, 30).
+(def- xa-simd-p5-addchunk (acc)
+  (let* ((a0 (xa-simd-p5-unpckh (xa-simd-p5-unpckl (xa-simd-zld (xa-simd-zld acc 24 1 0) 25 1 64) 29 24 25) 30 24 25))
+         (a1 (xa-simd-p5-addq (xa-simd-p5-andq a0 2 24 29 14) 2 0 0 24))
+         (a2 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a1 2 24 29 26) 2 24 24 14) 2 1 1 24))
+         (a3 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-orq (xa-simd-p5-sllq (xa-simd-p5-srlq a2 2 24 29 52) 2 25 30 12) 2 24 24 25) 2 24 24 14) 2 2 2 24))
+         (a4 (xa-simd-p5-addq (xa-simd-p5-andq (xa-simd-p5-srlq a3 2 24 30 14) 2 24 24 14) 2 3 3 24))
+         (a5 (xa-simd-p5-addq (xa-simd-p5-orq (xa-simd-p5-srlq a4 2 24 30 40) 2 24 24 15) 2 4 4 24)))
+    (xa-asm a5 (add-ri 1 128))))
+
+;; Store low 64 bits of xmm(li) (li=0..4) into lane `ln` of R_comb ([rsp+1536+64*li+8*ln]) and 5x into S_comb (li>=1).
+(def- xa-simd-p5-stlane (acc li ln)
+  (if (> li 4)
+    acc
+    (let* ((a0 (xa-asm (xa-simd-xst64 acc 4 2720 li) (mov-rm 0 4 2720) (mov-mr 4 (+ 1536 (* 64 li) (* 8 ln)) 0)))
+           (a1 (if (> li 0)
+                 (xa-asm a0 (mov-rr 8 0) (shl-ri 8 2) (add-rr 8 0) (mov-mr 4 (+ 1856 (* 64 (- li 1)) (* 8 ln)) 8))
+                 a0)))
+      (xa-simd-p5-stlane a1 (+ li 1) ln))))
+
+;; Precompute r^1..r^8 into R_comb/S_comb (lanes 7,5,3,1,6,4,2,0 for k=1..8) and broadcast r^8 into R8/S8.
+(def- xa-simd-p5-pows (acc lanes)
+  (let* ((ln (car lanes))
+         (a0 (xa-simd-p5-stlane acc 0 ln)))
+    (if (null (cdr lanes))
+      (let* ((b0 (xa-simd-p5-bcast-r8 a0 0))
+             (b1 (xa-simd-p5-bcast-s8 b0 1)))
+        b1)
+      (xa-simd-p5-pows (xa-simd-p5-mul a0 0) (cdr lanes)))))
+
+(def- xa-simd-p5-bcast-r8 (acc li)
+  (if (> li 4) acc
+    (let* ((a0 (xa-asm (xa-simd-xst64 acc 4 2720 li) (mov-rm 0 4 2720) (mov-mr 4 2728 0)))
+           (a1 (xa-simd-zst (xa-simd-zbcast a0 24 4 2720) 4 (+ 2112 (* 64 li)) 24)))
+      (xa-simd-p5-bcast-r8 a1 (+ li 1)))))
+
+(def- xa-simd-p5-bcast-s8 (acc li)
+  (if (> li 4) acc
+    (let* ((a0 (xa-asm (xa-simd-xst64 acc 4 2720 li) (mov-rm 0 4 2720) (mov-rr 8 0) (shl-ri 8 2) (add-rr 8 0)
+                 (mov-mr 4 2720 8) (mov-mr 4 2728 8)))
+           (a1 (xa-simd-zst (xa-simd-zbcast a0 24 4 2720) 4 (+ 2432 (* 64 (- li 1))) 24)))
+      (xa-simd-p5-bcast-s8 a1 (+ li 1)))))
+
+;; Initialize 8-way Poly1305 tables (R_comb, S_comb, R8, S8) + constants M26/PAD24, unpack scalar h_aad into H lane 0.
+(def- xa-simd-p5-init (acc)
+  (let* ((a0 (xa-simd-xld64
+               (xa-asm acc
+                 (mov-ri 10 67108863)
+                 (mov-rr 0 11) (and-rr 0 10) (mov-mr 4 1168 0)
+                 (mov-rr 0 11) (shr-ri 0 26) (and-rr 0 10) (mov-mr 4 1176 0)
+                 (mov-rm 8 4 1064) (mov-rr 0 11) (shr-ri 0 52) (mov-rr 9 8) (shl-ri 9 12) (or-rr 0 9) (and-rr 0 10) (mov-mr 4 1184 0)
+                 (mov-rr 0 8) (shr-ri 0 14) (and-rr 0 10) (mov-mr 4 1192 0)
+                 (mov-rr 0 8) (shr-ri 0 40) (mov-mr 4 1200 0)
+                 (mov-mr 4 2688 10) (mov-mr 4 2696 10)
+                 (mov-ri 0 16777216) (mov-mr 4 2704 0) (mov-mr 4 2712 0))
+               14 4 2688))
+         (a1 (xa-simd-p5-ld-r1 a0 0))
+         (a2 (xa-simd-p5-pows a1 '(7 5 3 1 6 4 2 0)))
+         (a3 (xa-simd-wipe64 (xa-simd-zxor a2 0 0 0) 1216 5))
+         (a4 (xa-asm a3
+               (mov-ri 10 67108863)
+               (mov-rr 0 14) (and-rr 0 10) (mov-mr 4 1216 0)
+               (mov-rr 0 14) (shr-ri 0 26) (and-rr 0 10) (mov-mr 4 1280 0)
+               (mov-rr 0 14) (shr-ri 0 52) (mov-rr 9 3) (shl-ri 9 12) (or-rr 0 9) (and-rr 0 10) (mov-mr 4 1344 0)
+               (mov-rr 0 3) (shr-ri 0 14) (and-rr 0 10) (mov-mr 4 1408 0)
+               (mov-rr 0 3) (shr-ri 0 40) (mov-rr 9 5) (shl-ri 9 24) (or-rr 0 9) (mov-mr 4 1472 0))))
+    a4))
+
+(def- xa-simd-p5-ld-r1 (acc li)
+  (if (> li 4) acc
+    (let* ((a0 (xa-simd-xld64 (xa-simd-xld64
+                 (xa-asm acc (mov-rm 0 4 (+ 1168 (* 8 li))) (mov-mr 4 2720 0) (xor-rr 8 8) (mov-mr 4 2728 8))
+                 li 4 2720) (+ li 5) 4 2720))
+           (a1 (if (> li 0)
+                 (xa-simd-p5-addq (xa-simd-p5-sllq a0 0 (+ li 9) li 2) 0 (+ li 9) (+ li 9) li)
+                 a0)))
+      (xa-simd-p5-ld-r1 a1 (+ li 1)))))
+
+;; Load ZMM Poly1305 state (H in 0..4, R in 5..9, S in 10..13, M26 in 14, PAD24 in 15) from stack offsets `roff`/`soff`.
+(def- xa-simd-p5-load-state (acc roff soff)
+  (let* ((a0 (xa-simd-zld (xa-simd-zld (xa-simd-zld (xa-simd-zld (xa-simd-zld acc 0 4 1216) 1 4 1280) 2 4 1344) 3 4 1408) 4 4 1472))
+         (a1 (xa-simd-zld (xa-simd-zld (xa-simd-zld (xa-simd-zld (xa-simd-zld a0 5 4 roff) 6 4 (+ roff 64)) 7 4 (+ roff 128)) 8 4 (+ roff 192)) 9 4 (+ roff 256)))
+         (a2 (xa-simd-zld (xa-simd-zld (xa-simd-zld (xa-simd-zld a1 10 4 soff) 11 4 (+ soff 64)) 12 4 (+ soff 128)) 13 4 (+ soff 192))))
+    (xa-simd-zbcast (xa-simd-zbcast a2 14 4 2688) 15 4 2704)))
+
+(def- xa-simd-p5-store-h (acc)
+  (xa-simd-zst (xa-simd-zst (xa-simd-zst (xa-simd-zst (xa-simd-zst acc 4 1216 0) 4 1280 1) 4 1344 2) 4 1408 3) 4 1472 4))
+
+;; Run `cnt` iterations of `H = mul5(H, R8) + chunk` (each chunk = 128 B).
+(def- xa-simd-p5-steps (acc cnt)
+  (if (= cnt 0) acc (xa-simd-p5-steps (xa-simd-p5-addchunk (xa-simd-p5-mul acc 2)) (- cnt 1))))
+
+;; Horizontally sum all 8 qwords of zmm(li) (li=0..4) and store low 64 bits to [rsp + 1168 + 8*li] (uses 24).
+(def- xa-simd-p5-hsum (acc li)
+  (if (> li 4) acc
+    (let* ((a0 (xa-simd-p5-addq (xa-simd-zshuf64 acc 24 li li 238) 2 li li 24))
+           (a1 (xa-simd-p5-addq (xa-simd-zshuf64 a0 24 li li 85) 2 li li 24))
+           (a2 (xa-simd-p5-addq (xa-simd-zpshufd a1 24 li 78) 2 li li 24))
+           (a3 (xa-asm (xa-simd-xst64 a2 4 2720 li) (mov-rm 0 4 2720) (mov-mr 4 (+ 1168 (* 8 li)) 0))))
+      (xa-simd-p5-hsum a3 (+ li 1)))))
+
+;; Finalize 8-way ZMM Poly1305: multiply H by R_comb, horizontal sum, carry-propagate 5 limbs -> scalar (r14, rbx=3, rbp=5).
+(def- xa-simd-p5-finish (acc)
+  (let* ((a0 (xa-simd-p5-hsum (xa-simd-p5-mul (xa-simd-p5-load-state acc 1536 1856) 2) 0)))
+    (xa-asm a0
+      (mov-rm 8 4 1168) (mov-rm 9 4 1176) (mov-rm 10 4 1184) (mov-rm 2 4 1192) (mov-rm 0 4 1200)
+      (mov-ri 14 67108863)
+      (mov-rr 3 8) (shr-ri 3 26) (and-rr 8 14) (add-rr 9 3)
+      (mov-rr 3 9) (shr-ri 3 26) (and-rr 9 14) (add-rr 10 3)
+      (mov-rr 3 10) (shr-ri 3 26) (and-rr 10 14) (add-rr 2 3)
+      (mov-rr 3 2) (shr-ri 3 26) (and-rr 2 14) (add-rr 0 3)
+      (mov-rr 3 0) (shr-ri 3 26) (and-rr 0 14) (add-rr 8 3) (shl-ri 3 2) (add-rr 8 3)
+      (mov-rr 3 8) (shr-ri 3 26) (and-rr 8 14) (add-rr 9 3)
+      (mov-rr 3 9) (shr-ri 3 26) (and-rr 9 14) (add-rr 10 3)
+      (mov-rr 3 10) (shr-ri 3 26) (and-rr 10 14) (add-rr 2 3)
+      (mov-rr 3 2) (shr-ri 3 26) (and-rr 2 14) (add-rr 0 3)
+      ;; Pack canonical 26-bit limbs (r8, r9, r10, rdx=2, rax=0) into (r14=h0, rbx=h1, rbp=h2).
+      (mov-rr 14 9) (shl-ri 14 26) (or-rr 14 8)
+      (mov-rr 3 10) (shl-ri 3 52) (or-rr 14 3)
+      (mov-rr 3 10) (shr-ri 3 12) (shl-ri 2 14) (or-rr 3 2)
+      (mov-rr 5 0) (shl-ri 5 40) (or-rr 3 5)
+      (mov-rr 5 0) (shr-ri 5 24))))
+
+(def- xa-simd-poly-blk (acc base disp)
+  (let* ((a0 (xa-simd-adc-ri8 (xa-simd-adcq-m (xa-simd-addq-m acc 14 base disp) 3 base (+ disp 8)) 5 1))
+         (a1 (xa-simd-mulx-m (xa-simd-mulx (xa-asm a0 (mov-rr 2 14)) 8 14 11) 10 9 4 1064))
+         (a2 (xa-simd-mulx-m (xa-asm a1 (mov-rr 2 3)) 3 0 4 1072))
+         (a3 (xa-asm (xa-simd-mulx (xa-asm a2 (add-rr 14 0) (adc-rr 8 3)) 3 0 11) (add-rr 9 0) (adc-rr 10 3)))
+         (a4 (xa-simd-adc-ri8 (xa-asm (xa-simd-imulq-m (xa-asm a3 (mov-rr 3 5)) 3 4 1072) (add-rr 9 3) (mov-rr 3 8)) 10 0)))
+    (xa-simd-adc-ri8
+      (xa-simd-adc-ri8
+        (xa-asm a4
+          (imul-rr 5 11) (add-rr 3 9) (mov-ri 0 -4) (adc-rr 10 5)
+          (and-rr 0 10) (mov-rr 5 10) (shr-ri 10 2) (and-ri 5 3) (add-rr 0 10) (add-rr 14 0))
+        3 0)
+      5 0)))
+
+(def- xa-simd-poly-buf (acc p)
+  (let* ((a0 (xa-asm acc (label (cat p "_16")) (cmp-ri 6 16) (jcc "b" (cat p "_rem"))))
+         (a1 (xa-asm (xa-simd-poly-blk a0 1 0) (add-ri 1 16) (sub-ri 6 16) (jmp (cat p "_16"))
+               (label (cat p "_rem")) (cmp-ri 6 0) (jcc "e" (cat p "_done")) (xor-rr 0 0)))
+         (a2 (xa-asm (xa-simd-stq (xa-simd-stq a1 4 1024 0) 4 1032 0) (xor-rr 7 7)
+               (label (cat p "_cp")) (movzx-rm8 0 1 0) (mov-rr 8 4) (add-ri 8 1024) (add-rr 8 7)
+               (mov-mr8 8 0 0) (add-ri 1 1) (add-ri 7 1) (cmp-rr 7 6) (jcc "b" (cat p "_cp")))))
+    (xa-asm (xa-simd-poly-blk a2 4 1024) (label (cat p "_done")))))
+
+(def- xa-simd-cc16-ad (acc rot)
+  (let* ((a0 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd acc 0 0 1) 4 4 5) 8 8 9) 12 12 13))
+         (a1 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a0 3 3 0) 7 7 4) 11 11 8) 15 15 12)))
+    (xa-simd-zprold (xa-simd-zprold (xa-simd-zprold (xa-simd-zprold a1 3 3 rot) 7 7 rot) 11 11 rot) 15 15 rot)))
+
+(def- xa-simd-cc16-cb (acc rot)
+  (let* ((a0 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd acc 2 2 3) 6 6 7) 10 10 11) 14 14 15))
+         (a1 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a0 1 1 2) 5 5 6) 9 9 10) 13 13 14)))
+    (xa-simd-zprold (xa-simd-zprold (xa-simd-zprold (xa-simd-zprold a1 1 1 rot) 5 5 rot) 9 9 rot) 13 13 rot)))
+
+(def- xa-simd-cc16-shuf (acc ib ic id)
+  (let* ((a0 (xa-simd-zpshufd (xa-simd-zpshufd (xa-simd-zpshufd (xa-simd-zpshufd acc 1 1 ib) 5 5 ib) 9 9 ib) 13 13 ib))
+         (a1 (xa-simd-zpshufd (xa-simd-zpshufd (xa-simd-zpshufd (xa-simd-zpshufd a0 2 2 ic) 6 6 ic) 10 10 ic) 14 14 ic)))
+    (xa-simd-zpshufd (xa-simd-zpshufd (xa-simd-zpshufd (xa-simd-zpshufd a1 3 3 id) 7 7 id) 11 11 id) 15 15 id)))
+
+;; Pure 16-block ZMM ChaCha20 double round (full 4-IPC vector speed, zero scalar stalls).
+(def- xa-simd-cc16-dround (acc)
+  (let* ((a0 (xa-simd-cc16-cb (xa-simd-cc16-ad acc 16) 12))
+         (a1 (xa-simd-cc16-cb (xa-simd-cc16-ad a0 8) 7))
+         (a2 (xa-simd-cc16-cb (xa-simd-cc16-ad (xa-simd-cc16-shuf a1 57 78 147) 16) 12))
+         (a3 (xa-simd-cc16-cb (xa-simd-cc16-ad a2 8) 7)))
+    (xa-simd-cc16-shuf a3 147 78 57)))
+
+;; Feed-forward + 4x4 128-bit transpose of group `g` (4 blocks = 256 B) using zmm24..27; XOR into [rdi] or store tail.
+(def- xa-simd-cc16-out (acc g ks)
+  (let* ((a (* 4 g)) (b (+ a 1)) (c (+ a 2)) (d (+ a 3)) (off (* 256 g))
+         (a0 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd acc a a 16) b b 17) c c 18) d d (+ 19 g)))
+         (a1 (xa-simd-zshuf64 (xa-simd-zshuf64 (xa-simd-zshuf64 (xa-simd-zshuf64 a0 24 a b 68) 25 a b 238) 26 c d 68) 27 c d 238))
+         (a2 (xa-simd-zshuf64 (xa-simd-zshuf64 (xa-simd-zshuf64 (xa-simd-zshuf64 a1 a 24 26 136) b 24 26 221) c 25 27 136) d 25 27 221)))
+    (if ks
+      (xa-simd-zst (xa-simd-zst (xa-simd-zst (xa-simd-zst a2 4 off a) 4 (+ off 64) b) 4 (+ off 128) c) 4 (+ off 192) d)
+      (let* ((x0 (xa-simd-zst (xa-simd-zxorm a2 a a 6 off) 7 off a))
+             (x1 (xa-simd-zst (xa-simd-zxorm x0 b b 6 (+ off 64)) 7 (+ off 64) b))
+             (x2 (xa-simd-zst (xa-simd-zxorm x1 c c 6 (+ off 128)) 7 (+ off 128) c)))
+        (xa-simd-zst (xa-simd-zxorm x2 d d 6 (+ off 192)) 7 (+ off 192) d)))))
+
+;; Load 16 blocks from zmm16..22, run 10 double rounds, output, step zmm19..22 += zmm23.
+(def- xa-simd-cc16-batch (acc p ks)
+  (let* ((a0 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor acc 27 27 27) 0 16 27) 1 17 27) 2 18 27) 3 19 27))
+         (a1 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a0 4 16 27) 5 17 27) 6 18 27) 7 20 27))
+         (a2 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a1 8 16 27) 9 17 27) 10 18 27) 11 21 27))
+         (a3 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a2 12 16 27) 13 17 27) 14 18 27) 15 22 27))
+         (a4 (xa-simd-cc16-dround (xa-asm (xa-simd-stq (xa-asm a3 (mov-ri 0 10)) 4 1088 0) (label (cat p "_r")))))
+         (a5 (xa-simd-stq (xa-asm (xa-simd-ldq a4 0 4 1088) (sub-ri 0 1)) 4 1088 0))
+         (a6 (xa-asm a5 (jcc "ne" (cat p "_r"))))
+         (a8 (xa-simd-cc16-out (xa-simd-cc16-out (xa-simd-cc16-out (xa-simd-cc16-out a6 0 ks) 1 ks) 2 ks) 3 ks)))
+    (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd a8 19 19 23) 20 20 23) 21 21 23) 22 22 23)))
+
+(def- xa-simd-cc16-setup (acc)
+  (let* ((a0 (xa-simd-stq (xa-asm acc (label "rt_aead_chacha20_avx512") (push 3) (push 5) (push 14) (sub-ri 4 2752)) 4 1056 7))
+         (a1 (xa-simd-zbcast (xa-simd-store-u32s a0 0 1104 '(1634760805 857760878 2036477234 1797285236)) 16 4 1104))
+         (a2 (xa-simd-zbcast (xa-simd-zbcast (xa-simd-ldq a1 0 7 0) 17 0 0) 18 0 16))
+         (a3 (xa-asm (xa-simd-ldq a2 6 7 8)
+               (mov-ri 0 1) (mov-mr32 4 1024 0) (mov-rm32 0 6 0) (mov-mr32 4 1028 0)
+               (mov-rm32 0 6 4) (mov-mr32 4 1032 0) (mov-rm32 0 6 8) (mov-mr32 4 1036 0)))
+         (a4 (xa-simd-zld (xa-simd-store-u32s (xa-simd-zbcast a3 19 4 1024) 0 1104 '(0 0 0 0 1 0 0 0 2 0 0 0 3 0 0 0)) 24 4 1104))
+         (a5 (xa-simd-zbcast (xa-simd-store-u32s (xa-simd-zaddd a4 19 19 24) 0 1104 '(4 0 0 0)) 24 4 1104))
+         (a6 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd a5 20 19 24) 21 20 24) 22 21 24))
+         (a7 (xa-simd-zxor (xa-simd-zbcast (xa-simd-store-u32s a6 0 1104 '(16 0 0 0)) 23 4 1104) 27 27 27))
+         ;; Poly1305 key from otk ([ctx + 72]).
+         (a8 (xa-simd-ldq (xa-simd-ldq a7 0 7 72) 11 0 0))
+         (a9 (xa-simd-ldq (xa-asm a8 (mov-ri 8 1152921487695413247) (and-rr 11 8)) 9 0 8))
+         (a10 (xa-simd-stq (xa-asm a9 (mov-ri 8 1152921487695413244) (and-rr 9 8)) 4 1064 9))
+         (a11 (xa-simd-stq (xa-asm a10 (mov-rr 10 9) (shr-ri 10 2) (add-rr 10 9)) 4 1072 10))
+         (a12 (xa-simd-stq (xa-simd-ldq (xa-simd-stq (xa-simd-ldq a11 8 0 16) 4 1040 8) 8 0 24) 4 1048 8)))
+    (xa-asm a12 (xor-rr 14 14) (xor-rr 3 3) (xor-rr 5 5))))
+
+(def- xa-simd-cc16-adv (acc)
+  (xa-simd-stq (xa-asm (xa-simd-ldq (xa-asm acc (add-ri 6 1024) (add-ri 7 1024)) 0 4 1080) (sub-ri 0 1024)) 4 1080 0))
+
+(def- xa-simd-cc16-body (acc)
+  (let* ((a0 (xa-simd-ldq (xa-simd-ldq acc 1 7 16) 6 7 24))
+         (a1 (xa-simd-ldq (xa-simd-poly-buf a0 ".Lcz16_aad") 0 4 1056))
+         (a2 (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a1 6 0 32) 7 0 48) 8 0 40))
+         (a3 (xa-simd-stq (xa-asm (xa-simd-ldq (xa-asm (xa-simd-stq a2 4 1080 8) (mov-rr 1 7)) 8 0 64)
+                            (test-rr 8 8) (cmovcc "ne" 1 6)) 4 1096 1))
+         (a4 (xa-asm (xa-simd-ldq a3 0 4 1080) (cmp-ri 0 1024) (jcc "b" ".Lcz16_tail")))
+         ;; First 1024-byte batch: ChaCha20, then init 8-way ZMM Poly1305 and hash all 8 chunks (1024 B) in ZMM!
+         (a5 (xa-simd-p5-store-h
+               (xa-simd-p5-steps
+                 (xa-simd-p5-addchunk
+                   (xa-simd-p5-load-state
+                     (xa-simd-p5-init (xa-simd-cc16-adv (xa-simd-cc16-batch a4 ".Lcz16_b0" nil)))
+                     2112 2432))
+                 7)))
+         ;; Subsequent 1024-byte batches: pure ZMM ChaCha20 followed immediately by 8-way ZMM Poly1305 over L1-hot 1024 B.
+         (a6 (xa-asm (xa-simd-ldq (xa-asm a5 (label ".Lcz16_lp")) 0 4 1080) (cmp-ri 0 1024) (jcc "b" ".Lcz16_pfin")))
+         (a7 (xa-asm (xa-simd-p5-store-h
+                       (xa-simd-p5-steps
+                         (xa-simd-p5-load-state (xa-simd-cc16-adv (xa-simd-cc16-batch a6 ".Lcz16_b1" nil)) 2112 2432)
+                         8))
+               (jmp ".Lcz16_lp")))
+         ;; Combine 8-way ZMM Poly1305 lanes back into scalar (r14, rbx=3, rbp=5).
+         (a7b (xa-simd-p5-finish (xa-asm a7 (label ".Lcz16_pfin"))))
+         ;; Tail 1..1023 bytes from [rsp + 0..1023].
+         (a8 (xa-asm (xa-simd-ldq (xa-asm a7b (label ".Lcz16_tail")) 0 4 1080) (cmp-ri 0 0) (jcc "e" ".Lcz16_hr")))
+         (a9 (xa-asm (xa-simd-ldq (xa-simd-cc16-batch a8 ".Lcz16_bt" t) 0 4 1080) (mov-rr 9 4)
+               (label ".Lcz16_t8") (cmp-ri 0 8) (jcc "b" ".Lcz16_t1") (mov-rm 10 6 0)))
+         (a10 (xa-asm (xa-simd-xorq-m a9 10 9 0) (mov-mr 7 0 10) (add-ri 6 8) (add-ri 7 8) (add-ri 9 8) (sub-ri 0 8) (jmp ".Lcz16_t8")
+                (label ".Lcz16_t1") (cmp-ri 0 0) (jcc "e" ".Lcz16_hr") (label ".Lcz16_t1l")
+                (movzx-rm8 10 6 0) (movzx-rm8 2 9 0) (xor-rr 10 2) (mov-mr8 7 0 10)
+                (add-ri 6 1) (add-ri 7 1) (add-ri 9 1) (sub-ri 0 1) (jcc "ne" ".Lcz16_t1l") (label ".Lcz16_hr")))
+         (a11 (xa-simd-ldq (xa-simd-addq-m (xa-simd-ldq (xa-simd-ldq a10 0 4 1056) 6 0 40) 6 4 1096) 0 4 1056))
+         (a12 (xa-simd-poly-buf (xa-asm a11 (sub-rr 6 1)) ".Lcz16_ct"))
+         (a13 (xa-simd-ldq (xa-simd-stq (xa-simd-ldq (xa-simd-ldq a12 0 4 1056) 8 0 24) 4 1024 8) 8 0 40)))
+    (xa-simd-poly-blk (xa-simd-stq a13 4 1032 8) 4 1024)))
+
+(def- xa-rt-aead-chacha20-avx512-onto (acc)
+  (let* ((a0 (xa-simd-cc16-body (xa-simd-cc16-setup acc)))
+         (a1 (xa-simd-adc-ri8 (xa-asm a0 (mov-rr 8 14) (add-ri 8 5) (mov-rr 9 3)) 9 0))
+         (a2 (xa-asm (xa-simd-adc-ri8 a1 5 0) (shr-ri 5 2) (cmovcc "ne" 14 8) (cmovcc "ne" 3 9)))
+         (a3 (xa-simd-adcq-m (xa-simd-addq-m a2 14 4 1040) 3 4 1048))
+         (a4 (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a3 0 4 1056) 2 0 56) 8 0 64))
+         (a5 (xa-asm (xa-simd-stq (xa-simd-stq (xa-asm a4 (test-rr 8 8) (jcc "ne" ".Lcz16_chk")) 2 0 14) 2 8 3)
+               (mov-ri 8 1) (jmp ".Lcz16_ex") (label ".Lcz16_chk")))
+         (a6 (xa-asm (xa-simd-xorq-m (xa-simd-xorq-m a5 14 2 0) 3 2 8) (mov-ri 8 1) (or-rr 14 3) (jcc "e" ".Lcz16_ex")))
+         (a7 (xa-asm (xa-simd-ldq (xa-simd-ldq a6 1 0 40) 7 0 48) (xor-rr 0 0)))
+         (a8 (xa-simd-wipe64 (xa-simd-zxor (xa-asm (xa-simd-emit a7 '(243 170)) (xor-rr 8 8) (label ".Lcz16_ex")) 0 0 0) 0 43))
+         (a9 (xa-simd-zero-hi-zmms (xa-simd-vzeroall a8) 16 30)))
+    (xa-asm a9 (mov-rr 0 8) (xor-rr 11 11) (xor-rr 10 10) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 2 2)
+      (xor-rr 1 1) (xor-rr 6 6) (xor-rr 7 7) (add-ri 4 2752) (pop 14) (pop 5) (pop 3) (ret))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3. 4-word AVX-512VL YMM SHA-512 compressor (rt_sha512_blocks_avx512)
+;;; ----------------------------------------------------------------------------
+;;; Frame (712 B + 4 callee-saved pushes = 744 + 8 ret = 752 B, 16-byte aligned; wiped before return):
+;;;   [0..639] : W[0..79] + K[0..79], [640..671] : 32-B bswap mask, [672] : st, [680] : blk, [688] : nblocks.
+;;; r15 holds K directly (zero 640-byte K stack copy). ymm0..3 hold rolling 16 words; ymm15 = bswap mask.
+
+(def- xa-simd-sha512-load (acc i)
+  (if (> i 3)
+    acc
+    (let* ((off (* 32 i))
+           (a0 (xa-simd-ypshufb (xa-simd-yld64 acc i 6 off) i i 15))
+           (a1 (xa-simd-yst64 (xa-simd-ypaddqm a0 4 i 15 off) 4 off 4)))
+      (xa-simd-sha512-load a1 (+ i 1)))))
+
+;; Emit 4-word schedule step `s` (0..15) for words 4s+16..4s+19 into ring ymm(s mod 4), storing W+K at [rsp+128+32s].
+(def- xa-simd-sha512-sched4 (acc s)
+  (let* ((y0 (mod s 4)) (y1 (mod (+ s 1) 4)) (y2 (mod (+ s 2) 4)) (y3 (mod (+ s 3) 4)) (off (+ 128 (* 32 s)))
+         (a0 (xa-simd-yalignq (xa-simd-yalignq acc 4 y1 y0 1) 5 y3 y2 1))
+         (a1 (xa-simd-ytern (xa-simd-ysrlq (xa-simd-yprorq (xa-simd-yprorq a0 1 6 4 1) 1 7 4 8) 1 8 4 7) 1 6 7 8 150))
+         (a2 (xa-simd-ypaddq (xa-simd-ypaddq a1 y0 y0 5) y0 y0 6))
+         (a3 (xa-simd-yext128 a2 4 y3 1))
+         (a4 (xa-simd-xpaddq (xa-simd-ytern (xa-simd-ysrlq (xa-simd-yprorq (xa-simd-yprorq a3 0 6 4 19) 0 7 4 61) 0 8 4 6) 0 6 7 8 150) 6 6 y0))
+         (a5 (xa-simd-yext128 (xa-simd-ytern (xa-simd-ysrlq (xa-simd-yprorq (xa-simd-yprorq a4 0 7 6 19) 0 8 6 61) 0 9 6 6) 0 7 8 9 150) 5 y0 1))
+         (a6 (xa-simd-yins128 (xa-simd-xpaddq a5 7 7 5) y0 6 7 1)))
+    (xa-simd-yst64 (xa-simd-ypaddqm a6 4 y0 15 off) 4 off 4)))
+
+;; Critical-path-minimal SHA-512 round: Ch(e,f,g) = ((f^g)&e)^g and T2 = Sigma0(a) + Maj(a,b,c) run in parallel
+;; with Sigma1(e) so both e->new_e and a->new_a take only 5 cycles instead of 8.
+(def- xa-simd-sha512-rnd (acc t sv bc ab)
+  (let* ((a (nth 0 sv)) (b (nth 1 sv)) (c (nth 2 sv)) (d (nth 3 sv))
+         (e (nth 4 sv)) (f (nth 5 sv)) (g (nth 6 sv)) (h (nth 7 sv))
+         (a0 (xa-asm (xa-simd-addq-m acc h 4 (* 8 t)) (mov-rr ab f) (xor-rr ab g)))
+         (a1 (xa-simd-rorx (xa-simd-rorx a0 10 e 14) 11 e 18))
+         (a2 (xa-asm a1 (and-rr ab e) (xor-rr 10 11)))
+         (a3 (xa-asm (xa-simd-rorx a2 11 e 41) (xor-rr ab g) (xor-rr 10 11) (add-rr h ab) (add-rr h 10) (add-rr d h)))
+         (a4 (xa-simd-rorx (xa-simd-rorx a3 10 a 28) 11 a 34))
+         (a5 (xa-asm a4 (mov-rr ab a) (xor-rr ab b) (xor-rr 10 11)))
+         (a6 (xa-asm (xa-simd-rorx a5 11 a 39) (and-rr bc ab) (xor-rr 10 11) (xor-rr bc b) (add-rr 10 bc) (add-rr h 10))))
+    a6))
+
+(def- xa-simd-sha512-rot (sv)
+  (list (nth 7 sv) (nth 0 sv) (nth 1 sv) (nth 2 sv) (nth 3 sv) (nth 4 sv) (nth 5 sv) (nth 6 sv)))
+
+(def- xa-simd-push-n (acc xs n)
+  (if (or (= n 0) (null xs)) (cons acc xs) (xa-simd-push-n (cons (car xs) acc) (cdr xs) (- n 1))))
+
+(def- xa-simd-interleave (acc r v)
+  (if (and (null r) (null v))
+    acc
+    (let* ((pr (xa-simd-push-n acc r 3)) (pv (xa-simd-push-n (car pr) v 1)))
+      (xa-simd-interleave (car pv) (cdr pr) (cdr pv)))))
+
+(def- xa-simd-sha512-rounds (acc t sv bc ab)
+  (if (> t 79)
+    acc
+    (let* ((sv1 (xa-simd-sha512-rot sv)) (sv2 (xa-simd-sha512-rot sv1))
+           (sv3 (xa-simd-sha512-rot sv2)) (sv4 (xa-simd-sha512-rot sv3))
+           (r (reverse (xa-simd-sha512-rnd (xa-simd-sha512-rnd (xa-simd-sha512-rnd (xa-simd-sha512-rnd nil t sv bc ab)
+                         (+ t 1) sv1 ab bc) (+ t 2) sv2 bc ab) (+ t 3) sv3 ab bc)))
+           (v (if (< t 64) (reverse (xa-simd-sha512-sched4 nil (/ t 4))) nil)))
+      (xa-simd-sha512-rounds (xa-simd-interleave acc r v) (+ t 4) sv4 bc ab))))
+
+(def- xa-simd-sha512-loadst (acc regs i)
+  (if (null regs) acc (xa-simd-sha512-loadst (xa-simd-ldq acc (car regs) 14 (* 8 i)) (cdr regs) (+ i 1))))
+
+(def- xa-simd-sha512-addback (acc regs i)
+  (if (null regs) acc (xa-simd-sha512-addback (xa-simd-gm acc '(1) (car regs) 14 (* 8 i) nil) (cdr regs) (+ i 1))))
+
+(def- xa-simd-wipe32 (acc off n)
+  (if (= n 0) acc (xa-simd-wipe32 (xa-simd-yst64 acc 4 off 0) (+ off 32) (- n 1))))
+
+(def- xa-rt-sha512-avx512-onto (acc)
+  (let* ((sv '(0 3 1 2 6 7 8 9))
+         (a0 (xa-asm acc (label "rt_sha512_blocks_avx512") (push 3) (push 5) (push 14) (push 15) (sub-ri 4 712) (mov-rr 15 1)))
+         (a1 (xa-simd-stq (xa-simd-stq (xa-simd-stq a0 4 672 7) 4 680 6) 4 688 2))
+         (a2 (xa-simd-yld64 (xa-simd-store-u32s a1 0 640
+               '(67438087 66051 202182159 134810123 67438087 66051 202182159 134810123)) 15 4 640))
+         (a3 (xa-asm a2 (label ".Lsha512z_blk") (mov-rm 6 4 680)))
+         (a4 (xa-simd-sha512-loadst (xa-asm (xa-simd-sha512-load a3 0) (mov-rm 14 4 672)) sv 0))
+         (a5 (xa-simd-sha512-rounds (xa-asm a4 (mov-rr 5 3) (xor-rr 5 1)) 0 sv 5 14))
+         (a6 (xa-simd-sha512-addback (xa-asm a5 (mov-rm 14 4 672)) sv 0))
+         (a7 (xa-asm a6
+               (mov-rm 0 4 680) (add-ri 0 128) (mov-mr 4 680 0)
+               (mov-rm 0 4 688) (sub-ri 0 1) (mov-mr 4 688 0) (jcc "ne" ".Lsha512z_blk")
+               (vpxor-yyy 0 0 0))))
+    (xa-asm (xa-simd-vzeroall (xa-simd-wipe32 a7 0 22))
+      (xor-rr 10 10) (xor-rr 11 11) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 7 7) (xor-rr 6 6) (xor-rr 2 2) (xor-rr 1 1)
+      (mov-ri 0 1) (add-ri 4 712) (pop 15) (pop 14) (pop 5) (pop 3) (ret))))
+
+;;; ----------------------------------------------------------------------------
+;;; 4. Hardware RFC 8452 AES-256-GCM-SIV (rt_aead_aes256_gcm_siv_hw)
+;;; ----------------------------------------------------------------------------
+;;; ctx = {key(32), nonce(12), aad, aad_len, in, in_len, out, tag(16), is_decrypt, flags} (80 B).
+;;; Frame (1120 B, wiped before return):
+;;;   [0..239]   : AES-256 round keys rk[0..14] (first key_gen_key, then overwritten with msg_enc_key)
+;;;   [240..255] : auth_key (H^1)
+;;;   [256..287] : msg_enc_key (32 B)
+;;;   [288..303] : partial block / tag / mask scratch (16 B)
+;;;   [304..319] : POLYVAL Montgomery constant (low64 = 0xC200000000000000, hi64 = 0)
+;;;   [320..383] : H^1..H^4 (64 B)
+;;;   [384..447] : Karatsuba middles H^k_mid (64 B)
+;;;   [448..463] : counter step (1, 0, 0, 0)
+;;;   [464..471] : saved ctx (rdi)
+;;;   [480..543] : ZMM CTR offsets (0,1,2,3) / (4,4,4,4) (64 B)
+;;;   [544..799] : ZMM H quads Q0..Q3 = (H^16..H^13)..(H^4..H^1) (256 B)
+;;;   [800..863] : ZMM POLY constant in all 4 lanes (64 B)
+;;;   [864..1119]: scratch (256 B)
+
+(def- xa-simd-rk-step (acc dst src rcon shuf off)
+  (let* ((a1 (xa-simd-aeskeygen acc 1 src rcon))
+         (a2 (xa-asm a1 (pshufd-xxi 1 1 shuf) (movdqa-xx 2 dst)))
+         (a3 (xa-asm (xa-simd-pslldq a2 2 4) (pxor-xx dst 2)))
+         (a4 (xa-asm (xa-simd-pslldq a3 2 4) (pxor-xx dst 2))))
+    (xa-asm (xa-simd-pslldq a4 2 4) (pxor-xx dst 2) (pxor-xx dst 1) (movdqu-mx 4 off dst))))
+
+(def- xa-simd-aes256-exp-lp (acc rcons off)
+  (let ((a1 (xa-simd-rk-step acc 0 3 (car rcons) 255 off)))
+    (if (null (cdr rcons)) a1
+      (xa-simd-aes256-exp-lp (xa-simd-rk-step a1 3 0 0 170 (+ off 16)) (cdr rcons) (+ off 32)))))
+
+;; Expand AES-256 key at `[base + disp]` into `[rsp + 0..239]`.
+(def- xa-simd-aes256-expand (acc base disp)
+  (xa-simd-aes256-exp-lp
+    (xa-asm acc (movdqu-xm 0 base disp) (movdqu-xm 3 base (+ disp 16)) (movdqu-mx 4 0 0) (movdqu-mx 4 16 3))
+    '(1 2 4 8 16 32 64) 32))
+
+(def- xa-simd-enc1-lp (acc blk off)
+  (if (= off 224)
+    (xa-simd-aesenclast (xa-asm acc (movdqu-xm 15 4 224)) blk 15)
+    (xa-simd-enc1-lp (xa-simd-aesenc (xa-asm acc (movdqu-xm 15 4 off)) blk 15) blk (+ off 16))))
+
+(def- xa-simd-enc1 (acc blk)
+  (xa-simd-enc1-lp (xa-asm acc (movdqu-xm 15 4 0) (pxor-xx blk 15)) blk 16))
+
+(def- xa-simd-enc4-lp (acc off)
+  (if (= off 224)
+    (let* ((a0 (xa-asm acc (movdqu-xm 15 4 224)))
+           (a1 (xa-simd-aesenclast (xa-simd-aesenclast a0 0 15) 1 15)))
+      (xa-simd-aesenclast (xa-simd-aesenclast a1 2 15) 3 15))
+    (let* ((a0 (xa-asm acc (movdqu-xm 15 4 off)))
+           (a1 (xa-simd-aesenc (xa-simd-aesenc a0 0 15) 1 15)))
+      (xa-simd-enc4-lp (xa-simd-aesenc (xa-simd-aesenc a1 2 15) 3 15) (+ off 16)))))
+
+(def- xa-simd-enc4 (acc)
+  (xa-simd-enc4-lp (xa-asm acc (movdqu-xm 15 4 0) (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15)) 16))
+
+;; Two-step Montgomery POLYVAL reduction: dst = mont_red(lo, hi) with POLY at xmm7 (`low64 = 0xC200000000000000`).
+;; Clobbers lo, hi, t.
+(def- xa-simd-pv-red (acc dst lo hi t)
+  (let* ((a0 (xa-simd-pclmul (xa-asm acc (movdqa-xx t lo)) t 7 0))
+         (a1 (xa-asm a0 (pshufd-xxi lo lo 78) (pxor-xx lo t)))
+         (a2 (xa-simd-pclmul (xa-asm a1 (movdqa-xx t lo)) t 7 0)))
+    (xa-asm a2 (pshufd-xxi lo lo 78) (pxor-xx hi lo) (pxor-xx hi t) (movdqa-xx dst hi))))
+
+;; Single-block POLYVAL multiply: dst = polyval_mul(a, b) (xmm7 = POLY, clobbers xmm0..xmm4).
+(def- xa-simd-pv-mul (acc dst a b)
+  (let* ((a0 (xa-simd-pclmul (xa-asm acc (movdqa-xx 0 a)) 0 b 0))
+         (a1 (xa-simd-pclmul (xa-asm a0 (movdqa-xx 1 a)) 1 b 17))
+         (a2 (xa-simd-pclmul (xa-asm a1 (pshufd-xxi 2 a 78) (pxor-xx 2 a) (pshufd-xxi 3 b 78) (pxor-xx 3 b)) 2 3 0))
+         (a3 (xa-asm a2 (pxor-xx 2 0) (pxor-xx 2 1) (movdqa-xx 3 2)))
+         (a4 (xa-asm (xa-simd-pslldq a3 3 8) (pxor-xx 0 3)))
+         (a5 (xa-asm (xa-simd-emit a4 '(102 15 115 218 8)) (pxor-xx 1 2))))
+    (xa-simd-pv-red a5 dst 0 1 4)))
+
+;; Accumulate one Karatsuba term `(blk * [rsp+hoff])` into lo=xmm12, hi=xmm13, mid=xmm14 (`first` initializes).
+(def- xa-simd-pv-acc (acc blk hoff moff first)
+  (let* ((a0 (xa-simd-pclmul (xa-asm acc (movdqu-xm 4 4 hoff) (movdqa-xx 5 blk)) 5 4 0))
+         (a1 (xa-simd-pclmul (xa-asm a0 (movdqa-xx 6 blk)) 6 4 17))
+         (a2 (xa-simd-pclmul (xa-asm a1 (movdqu-xm 4 4 moff) (pshufd-xxi 15 blk 78) (pxor-xx 15 blk)) 15 4 0)))
+    (if first
+      (xa-asm a2 (movdqa-xx 12 5) (movdqa-xx 13 6) (movdqa-xx 14 15))
+      (xa-asm a2 (pxor-xx 12 5) (pxor-xx 13 6) (pxor-xx 14 15)))))
+
+;; Finish Karatsuba fold of xmm12/13/14 and 2-step Montgomery reduction into xmm10.
+(def- xa-simd-pv-fold4 (acc)
+  (let* ((a0 (xa-asm acc (pxor-xx 14 12) (pxor-xx 14 13) (movdqa-xx 4 14)))
+         (a1 (xa-asm (xa-simd-pslldq a0 4 8) (pxor-xx 12 4)))
+         ;; psrldq xmm14, 8 = 66 41 0F 73 DE 08
+         (a2 (xa-asm (xa-simd-emit a1 '(102 65 15 115 222 8)) (pxor-xx 13 14))))
+    (xa-simd-pv-red a2 10 12 13 4)))
+
+;; 4-lane ZMM POLYVAL multiply-accumulate of `src` by H-quad `qreg` into lo=zmm8, hi=zmm9, mid=zmm14 (`first` initializes).
+(def- xa-simd-zpv-acc (acc src qreg first)
+  (if first
+    (let* ((a0 (xa-simd-zclmul (xa-simd-zclmul acc 8 src qreg 0) 9 src qreg 17))
+           (a1 (xa-simd-zclmul (xa-simd-zclmul a0 14 src qreg 1) 12 src qreg 16)))
+      (xa-simd-zxor a1 14 14 12))
+    (let* ((a0 (xa-simd-zclmul (xa-simd-zclmul acc 11 src qreg 0) 12 src qreg 17))
+           (a1 (xa-simd-zxor (xa-simd-zxor a0 8 8 11) 9 9 12))
+           (a2 (xa-simd-zclmul (xa-simd-zclmul a1 11 src qreg 1) 12 src qreg 16)))
+      (xa-simd-ztern a2 14 11 12 150))))
+
+;; Fold zmm14 into zmm8/zmm9, 2-step ZMM Montgomery reduce by zmm26 (POLY), horizontal XOR 4 lanes into xmm10.
+(def- xa-simd-zpv-fold (acc)
+  (let* ((a0 (xa-simd-zsrldq (xa-simd-zslldq acc 12 14 8) 14 14 8))
+         (a1 (xa-simd-zxor (xa-simd-zxor a0 8 8 12) 9 9 14))
+         (a2 (xa-simd-zxor (xa-simd-zpshufd (xa-simd-zclmul a1 12 8 26 0) 8 8 78) 8 8 12))
+         (a3 (xa-simd-ztern (xa-simd-zpshufd (xa-simd-zclmul a2 12 8 26 0) 8 8 78) 9 8 12 150))
+         (a4 (xa-simd-zxor (xa-simd-zshuf64 a3 12 9 9 238) 9 9 12))
+         (a5 (xa-simd-zxor (xa-simd-zshuf64 a4 12 9 9 85) 9 9 12))
+         (a6 (xa-simd-zxor a5 14 14 14)))
+    (xa-simd-xxor a6 10 9 14)))
+
+;; ZMM lane-wise `dst = a * h` (dst != a, h; h in all lanes, POLY in zmm26; clobbers zmm11, zmm12, zmm14).
+(def- xa-simd-zpv-mul (acc dst a h)
+  (let* ((a0 (xa-simd-zclmul (xa-simd-zclmul acc 11 a h 0) dst a h 17))
+         (a1 (xa-simd-zxor (xa-simd-zclmul (xa-simd-zclmul a0 14 a h 1) 12 a h 16) 14 14 12))
+         (a2 (xa-simd-zxor (xa-simd-zxor (xa-simd-zsrldq (xa-simd-zslldq a1 12 14 8) 14 14 8) 11 11 12) dst dst 14))
+         (a3 (xa-simd-zxor (xa-simd-zpshufd (xa-simd-zclmul a2 12 11 26 0) 11 11 78) 11 11 12)))
+    (xa-simd-ztern (xa-simd-zpshufd (xa-simd-zclmul a3 12 11 26 0) 11 11 78) dst 11 12 150)))
+
+;; Emit POLYVAL pass over `rcx` bytes at `rsi` into `xmm10`: 16-block ZMM VPCLMULQDQ when flags&64 and len>=256,
+;; then 4-block XMM PCLMULQDQ, 1-block XMM, and 1..15 zero-padded tail.
+(def- xa-simd-pv-buf (acc p)
+  (let* (;; ZMM 16-block fast path (256 B/iter, Q0..Q3 = (H^16..H^13)..(H^4..H^1) in zmm27..zmm30, POLY in zmm26).
+         (z0 (xa-asm (xa-simd-ldq (xa-simd-ldq acc 0 4 464) 0 0 72) (test-ri 0 64) (jcc "e" (cat p "_64"))
+               (cmp-ri 1 256) (jcc "b" (cat p "_64"))
+               ;; Build Q3 = (H^4, H^3, H^2, H^1) at [rsp+736..799] from [rsp+320..383], then Q2=Q3*H^4, Q1=Q2*H^4, Q0=Q1*H^4.
+               (movdqu-xm 0 4 368) (movdqu-mx 4 736 0) (movdqu-xm 0 4 352) (movdqu-mx 4 752 0)
+               (movdqu-xm 0 4 336) (movdqu-mx 4 768 0) (movdqu-xm 0 4 320) (movdqu-mx 4 784 0)))
+         (z1 (xa-simd-zld (xa-simd-zbcast (xa-simd-zbcast z0 26 4 304) 25 4 368) 30 4 736))
+         (z2 (xa-simd-zpv-mul (xa-simd-zpv-mul (xa-simd-zpv-mul z1 29 30 25) 28 29 25) 27 28 25))
+         ;; Clear upper 384 bits of zmm10 so zmm0 ^ zmm10 only XORs lane 0.
+         (z3 (xa-simd-xxor (xa-simd-zxor z2 14 14 14) 10 10 14))
+         (z4 (xa-asm z3 (label (cat p "_z256")) (cmp-ri 1 256) (jcc "b" (cat p "_zdn"))))
+         (z5 (xa-simd-zld (xa-simd-zld (xa-simd-zld (xa-simd-zxor (xa-simd-zld z4 0 6 0) 0 0 10) 1 6 64) 2 6 128) 3 6 192))
+         (z6 (xa-simd-zpv-fold (xa-simd-zpv-acc (xa-simd-zpv-acc (xa-simd-zpv-acc (xa-simd-zpv-acc z5 0 27 t) 1 28 nil) 2 29 nil) 3 30 nil)))
+         (z7 (xa-asm (xa-simd-vzeroupper (xa-simd-zero-hi-zmms (xa-asm z6 (add-ri 6 256) (sub-ri 1 256) (jmp (cat p "_z256"))
+               (label (cat p "_zdn"))) 25 30)) (movdqu-xm 7 4 304) (movdqu-xm 8 4 240)))
+         ;; 4-block XMM loop, 1-block loop, 1..15 tail.
+         (a0 (xa-asm z7 (label (cat p "_64")) (cmp-ri 1 64) (jcc "b" (cat p "_16"))
+               (movdqu-xm 0 6 0) (pxor-xx 0 10) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)))
+         (a1 (xa-simd-pv-acc (xa-simd-pv-acc (xa-simd-pv-acc (xa-simd-pv-acc a0 0 368 432 t) 1 352 416 nil) 2 336 400 nil) 3 320 384 nil))
+         (a2 (xa-asm (xa-simd-pv-fold4 a1) (add-ri 6 64) (sub-ri 1 64) (jmp (cat p "_64"))
+               (label (cat p "_16")) (cmp-ri 1 16) (jcc "b" (cat p "_rem")) (movdqu-xm 0 6 0) (pxor-xx 10 0)))
+         (a3 (xa-asm (xa-simd-pv-mul a2 10 10 8) (add-ri 6 16) (sub-ri 1 16) (jmp (cat p "_16"))
+               (label (cat p "_rem")) (cmp-ri 1 0) (jcc "e" (cat p "_done")) (xor-rr 0 0)))
+         (a4 (xa-asm (xa-simd-stq (xa-simd-stq a3 4 288 0) 4 296 0) (xor-rr 9 9)
+               (label (cat p "_cp")) (movzx-rm8 0 6 0) (mov-rr 10 4) (add-ri 10 288) (add-rr 10 9)
+               (mov-mr8 10 0 0) (add-ri 6 1) (add-ri 9 1) (cmp-rr 9 1) (jcc "b" (cat p "_cp"))
+               (movdqu-xm 0 4 288) (pxor-xx 10 0))))
+    (xa-asm (xa-simd-pv-mul a4 10 10 8) (label (cat p "_done")))))
+
+;; Broadcast AES-256 round keys [rsp + 0..239] into zmm16..zmm30 (15 round keys).
+(def- xa-simd-z-load-rks (acc r)
+  (if (> r 14) acc (xa-simd-z-load-rks (xa-simd-zbcast acc (+ 16 r) 4 (* 16 r)) (+ r 1))))
+
+;; Emit 14 AES-256 rounds on zmm0..zmm3 using zmm16..zmm30.
+(def- xa-simd-z-enc16-lp (acc r)
+  (if (= r 14)
+    (xa-simd-zaesenc (xa-simd-zaesenc (xa-simd-zaesenc (xa-simd-zaesenc acc 0 0 30 t) 1 1 30 t) 2 2 30 t) 3 3 30 t)
+    (xa-simd-z-enc16-lp
+      (xa-simd-zaesenc (xa-simd-zaesenc (xa-simd-zaesenc (xa-simd-zaesenc acc 0 0 (+ 16 r) nil)
+                         1 1 (+ 16 r) nil) 2 2 (+ 16 r) nil) 3 3 (+ 16 r) nil)
+      (+ r 1))))
+
+(def- xa-simd-z-enc16 (acc)
+  (xa-simd-z-enc16-lp (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor acc 0 0 16) 1 1 16) 2 2 16) 3 3 16) 1))
+
+;; Emit CTR-LE pass over `rcx` bytes from `rsi` -> `rdi` using counter in `xmm11` (ZMM 16-block when flags&64, else 4-block AES-NI).
+(def- xa-simd-siv-ctr (acc p)
+  (let* ((a0 (xa-asm (xa-simd-ldq (xa-simd-ldq acc 0 4 464) 0 0 72) (test-ri 0 64) (jcc "e" (cat p "_a4"))
+               (cmp-ri 1 256) (jcc "b" (cat p "_a4")) (movdqu-mx 4 288 11)))
+         (a1 (xa-simd-z-load-rks a0 0))
+         (a2 (xa-simd-zld (xa-simd-store-u32s (xa-simd-zbcast a1 13 4 288) 0 480 '(0 0 0 0 1 0 0 0 2 0 0 0 3 0 0 0)) 14 4 480))
+         (a3 (xa-simd-zbcast (xa-simd-store-u32s (xa-simd-zaddd a2 13 13 14) 0 480 '(4 0 0 0)) 15 4 480))
+         (a4 (xa-asm a3 (label (cat p "_z16")) (cmp-ri 1 256) (jcc "b" (cat p "_zdn"))))
+         (a5 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zxor (xa-simd-zxor a4 14 14 14) 0 13 14)
+               1 0 15) 2 1 15) 3 2 15) 13 3 15))
+         (a6 (xa-simd-z-enc16 a5))
+         (a7 (xa-simd-zst (xa-simd-zxorm (xa-simd-zst (xa-simd-zxorm (xa-simd-zst (xa-simd-zxorm
+               (xa-simd-zst (xa-simd-zxorm a6 0 0 6 0) 7 0 0) 1 1 6 64) 7 64 1) 2 2 6 128) 7 128 2) 3 3 6 192) 7 192 3))
+         (a8 (xa-asm (xa-simd-vzeroupper (xa-simd-zero-hi-zmms (xa-asm a7 (add-ri 6 256) (add-ri 7 256) (sub-ri 1 256) (jmp (cat p "_z16"))
+               (label (cat p "_zdn"))) 16 30)) (movdqa-xx 11 13)))
+         ;; 4-block AES-NI CTR-LE loop.
+         (a9 (xa-asm a8 (label (cat p "_a4")) (movdqu-xm 5 4 448) (label (cat p "_64")) (cmp-ri 1 64) (jcc "b" (cat p "_16"))
+               (movdqa-xx 0 11)))
+         (a10 (xa-simd-paddd (xa-asm (xa-simd-paddd (xa-asm (xa-simd-paddd (xa-asm (xa-simd-paddd a9 11 5) (movdqa-xx 1 11)) 11 5)
+                (movdqa-xx 2 11)) 11 5) (movdqa-xx 3 11)) 11 5))
+         (a11 (xa-asm (xa-simd-enc4 a10)
+                (movdqu-xm 4 6 0) (pxor-xx 0 4) (movdqu-mx 7 0 0)
+                (movdqu-xm 4 6 16) (pxor-xx 1 4) (movdqu-mx 7 16 1)
+                (movdqu-xm 4 6 32) (pxor-xx 2 4) (movdqu-mx 7 32 2)
+                (movdqu-xm 4 6 48) (pxor-xx 3 4) (movdqu-mx 7 48 3)
+                (add-ri 6 64) (add-ri 7 64) (sub-ri 1 64) (jmp (cat p "_64"))
+                (label (cat p "_16")) (cmp-ri 1 16) (jcc "b" (cat p "_rem")) (movdqa-xx 0 11)))
+         (a12 (xa-asm (xa-simd-enc1 (xa-simd-paddd a11 11 5) 0)
+                (movdqu-xm 4 6 0) (pxor-xx 0 4) (movdqu-mx 7 0 0)
+                (add-ri 6 16) (add-ri 7 16) (sub-ri 1 16) (jmp (cat p "_16"))
+                (label (cat p "_rem")) (cmp-ri 1 0) (jcc "e" (cat p "_done")) (movdqa-xx 0 11)))
+         (a13 (xa-asm (xa-simd-enc1 a12 0) (movdqu-mx 4 288 0) (xor-rr 9 9)
+                (label (cat p "_cp")) (movzx-rm8 0 6 0) (mov-rr 10 4) (add-ri 10 288) (add-rr 10 9)
+                (movzx-rm8 2 10 0) (xor-rr 0 2) (mov-mr8 7 0 0)
+                (add-ri 6 1) (add-ri 7 1) (add-ri 9 1) (cmp-rr 9 1) (jcc "b" (cat p "_cp"))
+                (label (cat p "_done")))))
+    a13))
+
+;; Derive auth_key ([rsp+240], xmm8) and enc_key ([rsp+256..287]) from key_gen_key + nonce, then expand enc_key and H^1..H^4.
+(def- xa-simd-siv-setup (acc)
+  (let* ((a0 (xa-simd-stq (xa-asm acc (label "rt_aead_aes256_gcm_siv_hw") (push 3) (push 5) (push 14) (sub-ri 4 1120)) 4 464 7))
+         (a1 (xa-simd-aes256-expand (xa-simd-ldq a0 7 7 0) 7 0))
+         ;; Build 6 counter blocks u32_le(0..5) || nonce[0..11] at [rsp+288] using xmm5 = (1,0,0,0).
+         (a2 (xa-asm (xa-simd-ldq (xa-simd-ldq a1 0 4 464) 6 0 8)
+               (xor-rr 0 0) (mov-mr32 4 288 0) (mov-rm32 0 6 0) (mov-mr32 4 292 0)
+               (mov-rm32 0 6 4) (mov-mr32 4 296 0) (mov-rm32 0 6 8) (mov-mr32 4 300 0)))
+         (a3 (xa-asm (xa-simd-store-u32s a2 0 448 '(1 0 0 0))
+               (movdqu-xm 5 4 448) (movdqu-xm 0 4 288) (movdqa-xx 1 0)))
+         (a4 (xa-simd-paddd (xa-asm (xa-simd-paddd (xa-asm (xa-simd-paddd a3 1 5) (movdqa-xx 2 1)) 2 5) (movdqa-xx 3 2)) 3 5))
+         (a5 (xa-simd-paddd (xa-asm (xa-simd-paddd (xa-asm a4 (movdqa-xx 8 3)) 8 5) (movdqa-xx 9 8)) 9 5))
+         (a6 (xa-simd-enc1 (xa-simd-enc1 (xa-simd-enc4 a5) 8) 9))
+         ;; auth_key = blk0[0..7] || blk1[0..7]; enc_key = blk2[0..7]||blk3[0..7]||blk4[0..7]||blk5[0..7].
+         (a7 (xa-asm (xa-simd-punpcklqdq (xa-simd-punpcklqdq (xa-simd-punpcklqdq a6 0 1) 2 3) 8 9)
+               (movdqu-mx 4 240 0) (movdqu-mx 4 256 2) (movdqu-mx 4 272 8)))
+         ;; Expand msg_enc_key into [rsp + 0..239].
+         (a8 (xa-simd-aes256-expand a7 4 256))
+         ;; POLY = (0xC200000000000000, 0) in xmm7; H^1..H^4 at [rsp+320..383] & Karatsuba middles at [rsp+384..447].
+         (a9 (xa-asm (xa-simd-store-u32s a8 0 304 '(0 -1040187392 0 0))
+               (movdqu-xm 7 4 304) (movdqu-xm 8 4 240) (movdqu-mx 4 320 8)
+               (pshufd-xxi 0 8 78) (pxor-xx 0 8) (movdqu-mx 4 384 0)))
+         (a10 (xa-asm (xa-simd-pv-mul a9 9 8 8) (movdqu-mx 4 336 9) (pshufd-xxi 0 9 78) (pxor-xx 0 9) (movdqu-mx 4 400 0)))
+         (a11 (xa-asm (xa-simd-pv-mul a10 9 9 8) (movdqu-mx 4 352 9) (pshufd-xxi 0 9 78) (pxor-xx 0 9) (movdqu-mx 4 416 0)))
+         (a12 (xa-asm (xa-simd-pv-mul a11 9 9 8) (movdqu-mx 4 368 9) (pshufd-xxi 0 9 78) (pxor-xx 0 9) (movdqu-mx 4 432 0))))
+    (xa-asm a12 (pxor-xx 10 10))))
+
+;; Finalize POLYVAL length block, XOR nonce, mask bit 127, and encrypt under rk_enc into xmm10.
+(def- xa-simd-siv-tag (acc)
+  (let* ((a0 (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq acc 0 4 464) 8 0 24) 9 0 40))
+         (a1 (xa-asm a0 (shl-ri 8 3) (shl-ri 9 3)))
+         (a2 (xa-asm (xa-simd-stq (xa-simd-stq a1 4 288 8) 4 296 9) (movdqu-xm 0 4 288) (pxor-xx 10 0)))
+         (a3 (xa-simd-pv-mul a2 10 10 8))
+         ;; XOR nonce[0..11] and clear bit 127.
+         (a4 (xa-asm (xa-simd-ldq (xa-simd-ldq a3 0 4 464) 6 0 8)
+               (mov-rm 8 6 0) (mov-mr 4 288 8) (mov-rm32 8 6 8) (mov-mr 4 296 8)
+               (movdqu-xm 0 4 288) (pxor-xx 10 0)))
+         (a5 (xa-simd-pand (xa-asm (xa-simd-store-u32s a4 0 288 '(-1 -1 -1 2147483647)) (movdqu-xm 0 4 288)) 10 0)))
+    (xa-simd-enc1 a5 10)))
+
+;; Emit `rt_aead_aes256_gcm_siv_hw(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`.
+(def- xa-rt-aead-siv-onto (acc)
+  (let* ((a0 (xa-simd-siv-setup acc))
+         ;; Branch on is_decrypt ([ctx + 64]): seal hashes AAD+PT then CTR-encrypts; open CTR-decrypts then hashes AAD+OUT.
+         (a1 (xa-asm (xa-simd-ldq (xa-simd-ldq a0 0 4 464) 8 0 64) (test-rr 8 8) (jcc "ne" ".Lsiv_open")))
+         ;; --- SEAL ---
+         (a2 (xa-simd-pv-buf (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a1 0 4 464) 6 0 16) 1 0 24) ".Lsiv_sa"))
+         (a3 (xa-simd-pv-buf (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a2 0 4 464) 6 0 32) 1 0 40) ".Lsiv_sp"))
+         (a4 (xa-asm (xa-simd-siv-tag a3) (mov-rm 0 4 464) (mov-rm 2 0 56) (movdqu-mx 2 0 10)))
+         (a5 (xa-simd-por (xa-asm (xa-simd-store-u32s a4 0 288 '(0 0 0 -2147483648)) (movdqa-xx 11 10) (movdqu-xm 0 4 288)) 11 0))
+         (a6 (xa-simd-siv-ctr (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a5 0 4 464) 6 0 32) 1 0 40) 7 0 48) ".Lsiv_sc"))
+         (a7 (xa-asm a6 (mov-ri 8 1) (jmp ".Lsiv_exit")))
+         ;; --- OPEN ---
+         (a8 (xa-asm (xa-simd-ldq (xa-simd-ldq (xa-asm a7 (label ".Lsiv_open")) 0 4 464) 2 0 56) (movdqu-xm 11 2 0)))
+         (a9 (xa-simd-por (xa-asm (xa-simd-store-u32s a8 0 288 '(0 0 0 -2147483648)) (movdqu-xm 0 4 288)) 11 0))
+         (a10 (xa-simd-siv-ctr (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a9 0 4 464) 6 0 32) 1 0 40) 7 0 48) ".Lsiv_oc"))
+         (a11 (xa-simd-pv-buf (xa-asm (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a10 0 4 464) 6 0 16) 1 0 24) (pxor-xx 10 10)) ".Lsiv_oa"))
+         (a12 (xa-simd-pv-buf (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a11 0 4 464) 6 0 48) 1 0 40) ".Lsiv_op"))
+         (a13 (xa-asm (xa-simd-siv-tag a12) (movdqu-mx 4 288 10)
+                (mov-rm 0 4 464) (mov-rm 2 0 56) (mov-rm 14 4 288) (mov-rm 3 4 296)))
+         (a14 (xa-asm (xa-simd-xorq-m (xa-simd-xorq-m a13 14 2 0) 3 2 8) (mov-ri 8 1) (or-rr 14 3) (jcc "e" ".Lsiv_exit")))
+         ;; Mismatch: wipe output buffer [out .. out + in_len] and return 0.
+         (a15 (xa-asm (xa-simd-ldq (xa-simd-ldq a14 1 0 40) 7 0 48) (xor-rr 0 0)))
+         (a16 (xa-asm (xa-simd-emit a15 '(243 170)) (xor-rr 8 8) (label ".Lsiv_exit")))
+         ;; ZMM registers (if used in CTR) were already zeroed + vzeroupper'd before leaving ZMM; wipe frame + XMMs.
+         (a17 (xa-simd-zero-xmms (xa-simd-wipe16 (xa-asm a16 (pxor-xx 1 1)) 0 70) 0)))
+    (xa-asm a17 (mov-rr 0 8) (xor-rr 11 11) (xor-rr 10 10) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 2 2)
+      (xor-rr 1 1) (xor-rr 6 6) (xor-rr 7 7) (add-ri 4 1120) (pop 14) (pop 5) (pop 3) (ret))))
+
+;;; ----------------------------------------------------------------------------
+;;; 5. Top-level emitter for SIMD crypto leaves
+;;; ----------------------------------------------------------------------------
+
+(def xa-rt-aead-simd-x64-ir ()
+  (reverse
+    (->> nil
+      xa-rt-aead-chacha20-avx512-onto
+      xa-rt-sha512-avx512-onto
+      xa-rt-aead-siv-onto)))

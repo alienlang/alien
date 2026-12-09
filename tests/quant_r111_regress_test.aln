@@ -35,13 +35,43 @@
           "bs-value agrees with bs-price")
     "overflow-leg"))
 
-;; Both legs overflow: a finite price is computed and an overflowing price is an Err, never 0.
+;; Both legs overflow: a finite price is computed, sign-determined OTM cases return 0.0, and an overflowing or
+;; indeterminate price is an Err, never 0.
 (def check-overflow-both () -> str
   (progn
     (want (rel? (okv (qt/bs-price 'put 1.7976931348623157e308 1.797693134862314e308 0.25 50.0 -0.05 1.0e150) "put")
                 6.6993788234586922e302 1.0e-12)
           "put with both legs overflowing")
     (want (err? (qt/bs-price 'call 50.0 50.0 30.0 -50.0 -700.0 0.5)) "a price beyond binary64 is an Err")
+    (want (f64= (okv (qt/bs-price 'call 100.0 100.0 2.0 -1.7e308 -800.0 0.2) "otm call") 0.0)
+          "OTM call with finite la, lnfk=-inf and sd<1e153 is 0.0")
+    (want (f64= (okv (qt/bs-price 'put 100.0 100.0 2.0 -800.0 -1.7e308 0.2) "otm put") 0.0)
+          "OTM put with finite lb, lnfk=+inf and sd<1e153 is 0.0")
+    (want (f64= (okv (qt/bs-price 'call 1.0 100.0 1.0e10 -1.0e300 -1.0e300 0.0) "flat otm call") 0.0)
+          "flat OTM call with both legs overflowing and lnfk<0 is 0.0")
+    (want (f64= (okv (qt/bs-price 'put 100.0 1.0 1.0e10 -1.0e300 -1.0e300 0.0) "flat otm put") 0.0)
+          "flat OTM put with both legs overflowing and lnfk>0 is 0.0")
+    (want (err? (qt/bs-price 'call 100.0 1.0 1.0e10 -1.0e300 -1.0e300 0.0))
+          "flat ITM call with both legs overflowing fails closed")
+    (want (err? (qt/bs-price 'put 1.0 100.0 1.0e10 -1.0e300 -1.0e300 0.0))
+          "flat ITM put with both legs overflowing fails closed")
+    (want (err? (qt/bs-price 'call 100.0 100.0 2.0 -1.7e308 -800.0 1.0e154))
+          "OTM call with sd>=1e153 fails closed")
+    (want (err? (qt/bs-price 'call 1.0 1.0 1.0e10 -1.7797162036936926e308 -1.7797162035136925e308 9.0e147))
+          "call with overflowing la and lnfk=-inf fails closed instead of returning 0")
+    (want (err? (qt/bs-price 'put 1.0 1.0 1.0e10 -1.7797162035136925e308 -1.7797162036936926e308 9.0e147))
+          "put with overflowing lb and lnfk=+inf fails closed instead of returning 0")
+    (want (rel? (okv (qt/bs-price 'call 1.7976931348623157e308 1.0 4.176470588235294e-306
+                       -1.7e308 1.0e307 9.786452262557865e153) "rq-overflow call")
+                1.3077786916817678e290 1.0e-12)
+          "call with overflowing r-q but finite (r-q)*tau prices via r*tau - q*tau")
+    (want (rel? (okv (qt/bs-price 'put 1.0 1.7976931348623157e308 4.176470588235294e-306
+                       1.0e307 -1.7e308 9.786452262557865e153) "rq-overflow put")
+                1.3077786916817678e290 1.0e-12)
+          "put with overflowing r-q but finite (r-q)*tau prices via r*tau - q*tau")
+    (want (not (f64= (bs/bs-value t 100.0 100.0 2.0 -1.7e308 -800.0 (f64/ 0.0 0.0))
+                     (bs/bs-value t 100.0 100.0 2.0 -1.7e308 -800.0 (f64/ 0.0 0.0))))
+          "bs-value propagates NaN volatility even when log legs overflow")
     "overflow-both"))
 
 ;; sigma sqrt(T) overflowing to +inf gives the infinite-volatility limits S e^(-qT) and K e^(-rT).
@@ -158,6 +188,57 @@
           "Asian put with an overflowing discount")
     (want (err? (qt/bs-asian-geometric-price 'call 1.7976931348623157e308 1.7976931348623157e308 1.0e6 -0.3 -0.3 1.0e-300 2))
           "an Asian price beyond binary64 is an Err even when its variance underflows")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.0e4 1) "asian s1e4") 100.0 1.0e-12)
+          "one-fixing Asian call at sigma = 1e4 matches European limit without drift/variance cancellation")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.0e8 1) "asian s1e8") 100.0 1.0e-12)
+          "one-fixing Asian call at sigma = 1e8 obeys no-arbitrage bound and matches European limit")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.0e10 1) "asian s1e10") 100.0 1.0e-12)
+          "one-fixing Asian call at sigma = 1e10 matches European limit")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.0e150 1) "asian s1e150") 100.0 1.0e-12)
+          "one-fixing Asian call at sigma = 1e150 matches European limit")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.34e154 1) "asian s134") 100.0 1.0e-12)
+          "one-fixing Asian call at sigma = 1.34e154 matches European limit")
+    (want (rel? (f64- (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.0e8 1) "par c8")
+                      (okv (qt/bs-asian-geometric-price 'put 100.0 100.0 1.0 0.05 0.0 1.0e8 1) "par p8"))
+                4.877057549928598 1.0e-12)
+          "one-fixing Asian put-call parity holds at sigma = 1e8")
+    (want (rel? (f64- (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.34e154 1) "par c134")
+                      (okv (qt/bs-asian-geometric-price 'put 100.0 100.0 1.0 0.05 0.0 1.34e154 1) "par p134"))
+                4.877057549928598 1.0e-12)
+          "one-fixing Asian put-call parity holds at sigma = 1.34e154")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0 0.05 0.0 1.0e155 1) "asian 5") 100.0 1.0e-12)
+          "one-fixing Asian call with sigma > 1e154 matches European limit, not inf*0 -> 0")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 100.0 100.0 1.0 0.05 0.0 1.0e155 1) "asian 6") 95.1229424500714 1.0e-12)
+          "one-fixing Asian put with sigma > 1e154 matches European K e^(-rT)")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 1.0e-300 0.0 0.0 1.0e155 1) "asian 7") 100.0 1.0e-12)
+          "one-fixing Asian call with sigma > 1e154 and tiny tau avoids sigma^2 overflow")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 100.0 100.0 10.0 0.0 -1.0e308 1.0e308 1) "asian 8") 100.0 1.0e-12)
+          "one-fixing Asian put with overflowed leg and infinite sd matches European limit")
+    (want (err? (qt/bs-asian-geometric-price 'call 1.0e300 4.2006130956007635e291 3.162313880134557e255
+                  -1.582875342864606e54 -3.02476892939905e104 0.9622385538030337 1))
+          "one-fixing Asian call with both legs overflowing fails closed instead of returning 0")
+    (want (err? (qt/bs-asian-geometric-price 'call 6.518678481983076e40 5.2014163610070664e-257 5.473306618901856e210
+                  -2.853175408650897e297 0.0 1.0e155 1))
+          "one-fixing Asian call with overflowing strike discount and huge finite sd fails closed instead of returning 0")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 1.0e-300 1.0e-300 1.0e-300 0.0 0.0 1.0e155 2) "asian 9a") 1.0e-300 1.0e-12)
+          "two-fixing tiny-spot Asian put with sigma > 1e154 and tiny tau stays finite")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 100.0 100.0 1.0e-300 0.0 0.0 1.0e155 2) "asian 9") 100.0 1.0e-12)
+          "two-fixing Asian put with sigma > 1e154 and tiny tau prices finite st = sigma sqrt T")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 100.0 100.0 1.0 0.05 0.0 1.0e155 2) "asian 10") 95.1229424500714 1.0e-12)
+          "two-fixing Asian put with collapsed geometric mean equals K e^(-rT)")
+    (want (err? (qt/bs-asian-geometric-price 'call 3.6381848318798797e-162 2.3609483664511926e-105 1.0
+                  -1.7976931348623157e308 1.0101406051758815e227 1.35e154 250))
+          "collapsed-mean branch avoids premature st^2 overflow against huge negative r")
+    (want (f64= (okv (qt/bs-asian-geometric-price 'put 1.0 1.0e300 2.7606527518256205e297 0.0 7.436315715433183e207
+                       1.275936676460168e-233 10) "asian 11") 1.0e300)
+          "collapsed-mean put preserves exact K * disc without exp(log K) rounding loss")
+    (want (err? (qt/bs-asian-geometric-price 'put 4.633664917449659e-277 1.7976931348623157e308 1.2168034174244165e-256
+                  -1.375395205334106e241 3.6947048575150975e94 1.4e154 1000000))
+          "collapsed-mean put with K = DBL_MAX and disc > 1 overflows to Err instead of clamping")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 100.0 1.7976931348623157e308 1.19103423068686e-308
+                       1.7314395376580675e308 -1.4967287649434037e308 0.0 12) "asian rq-overflow")
+                2.286187507979083e307 1.0e-12)
+          "Asian put with overflowing r-q but finite (r-q)*tau prices via r*tau - q*tau")
     "asian-discount"))
 
 ;; A leg whose log is not finite meeting an infinite sd takes the infinite-volatility limit, not inf * 0 = 0.

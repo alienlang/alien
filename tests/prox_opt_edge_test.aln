@@ -80,10 +80,19 @@
     (let ((s (fxmod (fx+ (fx* seed 48271) 1) 2147483647)))
       (if (trial i s l x empty nan inf) (campaign (fx+ i 1) s l x empty nan inf) i))))
 
+;; Verify isotropic small-radius ROF does not underflow dual projection k=radius/r to zero.
+(def- rof-underflow-ok? ((l p/ProxLimits)) -> bool
+  (let ((y (f64-vec-from-list (list 0.0 1.0e100))))
+    (match (d/prox-rof-tv2d y 1 2 1.0e-250 t 1.0e-160 200 l)
+      ((r/Err _) nil)
+      ((r/Ok fit)
+       (and (f64< (d/roffit-gap fit) 1.0e-160)
+            (f64> (f64-vec-ref (d/roffit-dual fit) 0) 9.99e-251))))))
+
 ;; Keep fixtures small to make any allocation from a bogus shape observable as a regression.
 (def main () -> str
   (let* ((l (p/prox-default-limits)) (x (f64-vec-from-list (list 3.0 -2.0 0.75 0.0)))
          (n (campaign 0 712337 l x (f64-vec-make 0 0.0) (f64-vec-make 4 (f64/ 0.0 0.0)) (f64-vec-make 4 (f64/ 1.0 0.0)))))
-    (if (and (fx= n 60000) (overflow-controls x l))
+    (if (and (fx= n 60000) (overflow-controls x l) (rof-underflow-ok? l))
       "PROX_EDGE_OK trials=60000 rejected=50000 finite_ok=10000 raises=0 ALL_TESTS_PASSED"
       (cat "PROX_EDGE_FAILED after " (str n) " trials or at fixed controls"))))

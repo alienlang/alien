@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 91 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,12 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
@@ -57,7 +63,7 @@ def xav_fp_base_ea(base: int, rsp: int, framed: bool, fpm: XaiFpMap):
 # 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
 # every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 def xav_fp_mask(fpm: XaiFpMap) -> int:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return 48
     else:
         return xav_fp_mask_loop(fpm, 0, 48)
@@ -71,7 +77,7 @@ def xav_fp_mask_loop(fpm: XaiFpMap, r: int, acc: int) -> int:
 
 # Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 def xav_fpm_del_reg(fpm: XaiFpMap, r: int) -> XaiFpMap:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return fpm
     else:
         f1 = (map_del(fpm, r) if (r in fpm) else fpm)
@@ -92,12 +98,19 @@ def xav_fpm_del_mask_loop(fpm: XaiFpMap, mask: int, r: int) -> XaiFpMap:
         f2 = (map_del(f1, al_wrap((r + 16))) if (al_wrap((r + 16)) in f1) else f1)
         return xav_fpm_del_mask_loop(f2, (mask >> 1), al_wrap((r + 1)))
 
-# Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+# Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+# set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 def xav_fpm_del_mask(fpm: XaiFpMap, mask: int) -> XaiFpMap:
-    if (al_num_eq(mask, 0) or al_num_eq(al_len(fpm), 0)):
+    if (al_num_eq(mask, 0) or al_truthy(xav_fpm_bare_p(fpm))):
         return fpm
     else:
-        return xav_fpm_del_mask_loop(fpm, mask, 0)
+        ret_rdi_fp = al_bool((not al_num_eq((mask & 65536), 0)))
+        be = (al_map_get_or(fpm, 7, None) if al_truthy(ret_rdi_fp) else None)
+        f1 = xav_fpm_del_mask_loop(fpm, (mask & 65535), 0)
+        if (al_truthy(ret_rdi_fp) and (not (be is None))):
+            return map_put(f1, 0, be)
+        else:
+            return f1
 
 # Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a frame address of unknown offset ('raw), dropping
 # any catch-record provenance it carried.
@@ -114,7 +127,7 @@ def xav_fpm_taint_mask(fpm: XaiFpMap, mask: int, r: int) -> XaiFpMap:
 # offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 # record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 def xav_fpm_tc_prov(fpm: XaiFpMap, r: int):
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return None
     else:
         return al_map_get_or(fpm, al_wrap((r + 16)), None)
@@ -123,7 +136,7 @@ def xav_fpm_tc_prov(fpm: XaiFpMap, r: int):
 # offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 # exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 def xav_fpm_tc_kind(fpm: XaiFpMap, r: int):
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return None
     else:
         p = al_map_get_or(fpm, al_wrap((r + 16)), None)
@@ -196,7 +209,7 @@ def xav_tc_join(a, b):
 
 # True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 def xav_tc_any_p(fpm: XaiFpMap, mask: int, r: int) -> bool:
-    if ((r >= 16) or al_num_eq((mask >> (r & 63)), 0) or al_num_eq(al_len(fpm), 0)):
+    if ((r >= 16) or al_num_eq((mask >> (r & 63)), 0) or al_truthy(xav_fpm_bare_p(fpm))):
         return None
     elif ((not al_num_eq((mask & xav_bit(r)), 0)) and (al_wrap((r + 16)) in fpm)):
         return True
@@ -538,7 +551,7 @@ def xav_step_fpm(ins: list[Any], rsp: int, framed: bool, fpm: XaiFpMap, rmask: i
 # still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 # unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 def xav_fpm_catch_changed(fpm: XaiFpMap) -> XaiFpMap:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return fpm
     else:
         return xav_fpm_catch_changed_loop(xav_fpm_drop_catch_facts(fpm), 0)
@@ -555,6 +568,420 @@ def xav_fpm_catch_changed_loop(fpm: XaiFpMap, r: int) -> XaiFpMap:
             else fpm
         ), al_wrap((r + 1)))
 
+# Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+# non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+def xav_fpm_us(fpm: XaiFpMap):
+    if al_num_eq(al_len(fpm), 0):
+        return None
+    else:
+        return al_map_get_or(fpm, 40, None)
+
+# `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+def xav_fpm_us_put(fpm: XaiFpMap, u) -> XaiFpMap:
+    if (not (u is None)):
+        return map_put(fpm, 40, u)
+    elif (40 in fpm):
+        return map_del(fpm, 40)
+    else:
+        return fpm
+
+# True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+# provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
+def xav_fpm_bare_p(fpm: XaiFpMap) -> bool:
+    n = al_len(fpm)
+    return (
+        al_bool(al_num_eq(n, 0)) or
+        al_bool(al_num_eq(n, al_wrap(((1 if (40 in fpm) else 0) + (1 if (41 in fpm) else 0)))))
+    )
+
+# Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+def xav_fpm_hp(fpm: XaiFpMap):
+    if al_num_eq(al_len(fpm), 0):
+        return None
+    else:
+        return al_map_get_or(fpm, 41, None)
+
+# `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+def xav_fpm_hp_put(fpm: XaiFpMap, hp) -> XaiFpMap:
+    if ((hp is None) or
+        (al_num_eq(nth(0, hp), 0) and
+            al_num_eq(nth(1, hp), 0) and
+            al_num_eq(nth(2, hp), 0) and
+            al_num_eq(nth(3, hp), 0) and
+            (nth(4, hp) is None))):
+        if (41 in fpm):
+            return map_del(fpm, 41)
+        else:
+            return fpm
+    else:
+        return map_put(fpm, 41, hp)
+
+# Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+# local
+def xav_hp_pre_get(pre, r: int) -> int:
+    if (pre is None):
+        return -1
+    elif al_num_eq(head(head(pre)), r):
+        return tail(head(pre))
+    elif (head(head(pre)) > r):
+        return -1
+    else:
+        return xav_hp_pre_get(tail(pre), r)
+
+# Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+# local
+def xav_hp_pre_put(pre, r: int, d: int, acc):
+    if (pre is None):
+        return xav_us_revapp(acc, [cons(r, d)])
+    elif al_num_eq(head(head(pre)), r):
+        return xav_us_revapp(acc, cons(cons(r, d), tail(pre)))
+    elif (head(head(pre)) > r):
+        return xav_us_revapp(acc, cons(cons(r, d), pre))
+    else:
+        return xav_hp_pre_put(tail(pre), r, d, cons(head(pre), acc))
+
+# Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+# local
+def xav_hp_pre_del_mask(pre, wmask: int, acc):
+    if (pre is None):
+        return xav_us_revapp(acc, None)
+    elif (not al_num_eq((wmask & xav_bit(head(head(pre)))), 0)):
+        return xav_hp_pre_del_mask(tail(pre), wmask, acc)
+    else:
+        return xav_hp_pre_del_mask(tail(pre), wmask, cons(head(pre), acc))
+
+# Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+# local
+def xav_hp_pre_inter(a, b, acc):
+    if ((a is None) or (b is None)):
+        return xav_us_revapp(acc, None)
+    elif (head(head(a)) < head(head(b))):
+        return xav_hp_pre_inter(tail(a), b, acc)
+    elif (head(head(a)) > head(head(b))):
+        return xav_hp_pre_inter(a, tail(b), acc)
+    elif al_num_eq(tail(head(a)), tail(head(b))):
+        return xav_hp_pre_inter(tail(a), tail(b), cons(head(a), acc))
+    else:
+        return xav_hp_pre_inter(tail(a), tail(b), acc)
+
+# Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+def xav_hp_join(a, b):
+    if ((a is None) or (b is None)):
+        return None
+    elif al_equal(a, b):
+        return a
+    else:
+        r1 = nth(0, a)
+        r2 = nth(0, b)
+        g1 = nth(1, a)
+        g2 = nth(1, b)
+        k1 = nth(2, a)
+        k2 = nth(2, b)
+        rem = (r1 if (r1 < r2) else r2)
+        g = (g1 if (g1 < g2) else g2)
+        rk = (k1 if al_num_eq(k1, k2) else 0)
+        hc = (nth(3, a) & nth(3, b))
+        pre = xav_hp_pre_inter(nth(4, a), nth(4, b), None)
+        if (al_num_eq(rem, 0) and
+            al_num_eq(g, 0) and
+            al_num_eq(rk, 0) and
+            al_num_eq(hc, 0) and
+            (pre is None)):
+            return None
+        else:
+            return [rem, g, rk, hc, pre]
+
+# True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+# (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+def xav_amir_hp_r12_ok_p(ins: list[Any], fpm: XaiFpMap, r12b: int) -> bool:
+    op = head(ins)
+    hp = xav_fpm_hp(fpm)
+    rem = (0 if (hp is None) else nth(0, hp))
+    grant = (0 if (hp is None) else nth(1, hp))
+    hc = (0 if (hp is None) else nth(3, hp))
+    if (al_num_eq(op, 11) and al_num_eq(xav_i1(ins), 12)):
+        step = xav_i2(ins)
+        return (
+            (al_bool((step > 0)) and (al_bool(al_num_eq((step & 7), 0)) and al_bool((step <= rem))))
+            if al_truthy(fixnump(step))
+            else None
+        )
+    elif (al_num_eq(op, 14) and al_num_eq(xav_i1(ins), 12)):
+        base = xav_i2(ins)
+        step = xav_i3(ins)
+        return (
+            (
+                al_bool((step > 0)) and
+                (
+                    al_bool(al_num_eq((step & 7), 0)) and
+                    (
+                        (al_bool(al_num_eq(base, 0)) and (al_bool((grant > 0)) and al_bool((step <= grant)))) or
+                        (al_bool(al_num_eq(base, 12)) and al_bool((step <= rem)))
+                    )
+                )
+            )
+            if al_truthy(fixnump(step))
+            else None
+        )
+    elif (al_num_eq(op, 1) and al_num_eq(xav_i1(ins), 12)):
+        src = xav_i2(ins)
+        return (
+            (
+                al_bool((src >= 0)) and
+                (
+                    al_bool((src < 16)) and
+                    (
+                        al_bool((not al_num_eq((r12b & xav_bit(src)), 0))) and
+                        al_bool((not al_num_eq((hc & xav_bit(src)), 0)))
+                    )
+                )
+            )
+            if al_truthy(fixnump(src))
+            else None
+        )
+    else:
+        return None
+
+# Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+def xav_amir_hp_step(ins: list[Any], op: int, wmask: int, r12_borrowed_p: bool, fpm: XaiFpMap, fpm_out: XaiFpMap) -> XaiFpMap:
+    if al_truthy(r12_borrowed_p):
+        return xav_fpm_hp_put(fpm_out, None)
+    else:
+        hp = xav_fpm_hp(fpm)
+        rem = (0 if (hp is None) else nth(0, hp))
+        grant = (0 if (hp is None) else nth(1, hp))
+        rk = (0 if (hp is None) else nth(2, hp))
+        hc = (0 if (hp is None) else nth(3, hp))
+        pre = (None if (hp is None) else nth(4, hp))
+        rk1 = ((
+            lambda k:
+                (k if (al_truthy(fixnump(k)) and (k > 0) and al_num_eq((k & 7), 0)) else 0)
+        )(xav_i2(ins)) if (al_num_eq(op, 4) and al_num_eq(xav_i1(ins), 7)) else (0 if (not al_num_eq((wmask & 128), 0)) else rk))
+        if (not al_num_eq((wmask & 8192), 0)):
+            return xav_fpm_hp_put(fpm_out, [0, 0, rk1, 0, None])
+        elif (not al_num_eq((wmask & 4096), 0)):
+            rem1 = (al_wrap((rem - xav_i2(ins))) if (al_num_eq(op, 11) and
+                al_num_eq(xav_i1(ins), 12) and
+                al_truthy(fixnump(xav_i2(ins))) and
+                (rem >= xav_i2(ins))) else (al_wrap((grant - xav_i3(ins))) if (al_num_eq(op, 14) and
+                al_num_eq(xav_i1(ins), 12) and
+                al_num_eq(xav_i2(ins), 0) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (grant >= xav_i3(ins))) else (al_wrap((rem - xav_i3(ins))) if (al_num_eq(op, 14) and
+                al_num_eq(xav_i1(ins), 12) and
+                al_num_eq(xav_i2(ins), 12) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (rem >= xav_i3(ins))) else 0)))
+            return xav_fpm_hp_put(fpm_out, [rem1, 0, rk1, 0, None])
+        else:
+            grant1 = (grant if al_num_eq((wmask & 1), 0) else 0)
+            hc1 = (hc & ((wmask ^ 65535) & 65535))
+            pre0 = (None if (pre is None) else xav_hp_pre_del_mask(pre, wmask, None))
+            pre1 = ((
+                lambda b:
+                    (xav_hp_pre_put(pre0, xav_i1(ins), xav_i3(ins), None) if al_num_eq(b, 12) else (xav_hp_pre_put(pre0, xav_i1(ins), al_wrap((xav_hp_pre_get(pre, b) + xav_i3(ins))), None) if (xav_hp_pre_get(pre, b) >= 0) else pre0))
+            )(xav_i2(ins)) if (al_num_eq(op, 14) and
+                (not al_num_eq(xav_i1(ins), 12)) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (xav_i3(ins) > 0) and
+                al_num_eq((xav_i3(ins) & 7), 0)) else (xav_hp_pre_put(pre0, xav_i1(ins), al_wrap((xav_hp_pre_get(pre, xav_i1(ins)) + xav_i2(ins))), None) if (al_num_eq(op, 11) and
+                (not al_num_eq(xav_i1(ins), 12)) and
+                al_truthy(fixnump(xav_i2(ins))) and
+                (xav_i2(ins) > 0) and
+                al_num_eq((xav_i2(ins) & 7), 0) and
+                (xav_hp_pre_get(pre, xav_i1(ins)) >= 0)) else ((
+                lambda s:
+                    (xav_hp_pre_put(pre0, xav_i1(ins), 0, None) if al_num_eq(s, 12) else (xav_hp_pre_put(pre0, xav_i1(ins), xav_hp_pre_get(pre, s), None) if (xav_hp_pre_get(pre, s) >= 0) else pre0))
+            )(xav_i2(ins)) if (al_num_eq(op, 1) and (not al_num_eq(xav_i1(ins), 12))) else pre0)))
+            return xav_fpm_hp_put(fpm_out, [rem, grant1, rk1, hc1, pre1])
+
+# Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+# (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+def xav_amir_hp_step_call(tgt, fpm_in: XaiFpMap, fpm_out: XaiFpMap) -> XaiFpMap:
+    if al_equal(tgt, "rt_alloc"):
+        hp = xav_fpm_hp(fpm_in)
+        rk = (0 if (hp is None) else nth(2, hp))
+        return xav_fpm_hp_put(fpm_out, ([0, rk, 0, 0, None] if ((rk > 0) and (rk <= 32768)) else None))
+    else:
+        return xav_fpm_hp_put(fpm_out, None)
+
+# Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+# ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+def xav_amir_hp_prove_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, fpm: XaiFpMap) -> tuple[int, int, int]:
+    hp = xav_fpm_hp(fpm)
+    if ((hp is None) or (nth(4, hp) is None) or (al_wrap((e - s)) < 2)):
+        return (-1, -1, 0)
+    else:
+        ins1 = al_at(imap, al_wrap((e - 2)))
+        ins0 = al_at(imap, al_wrap((e - 1)))
+        op1 = head(ins1)
+        op0 = head(ins0)
+        if (not (al_num_eq(op1, 22) and (al_num_eq(op0, 5) or al_num_eq(op0, 6)))):
+            return (-1, -1, 0)
+        else:
+            r1 = xav_i1(ins1)
+            r2 = xav_i2(ins1)
+            cc = xav_i1(ins0)
+            tgt = xav_i2(ins0)
+            tk = xav_lbl_key(tgt)
+            tb = (l2b.get(tk) if (tk in l2b) else -1)
+            pre = nth(4, hp)
+            if al_num_eq(r2, 13):
+                d = xav_hp_pre_get(pre, r1)
+                if (d <= 0):
+                    return (-1, -1, 0)
+                elif (al_equal(cc, "a") and
+                    (al_truthy(xav_trap_label_p(tgt)) or ((tb >= 0) and (not al_num_eq(tb, fall_blk))))):
+                    return (fall_blk, r1, d)
+                elif (al_equal(cc, "be") and (tb >= 0) and (not al_num_eq(tb, fall_blk))):
+                    return (tb, r1, d)
+                else:
+                    return (-1, -1, 0)
+            elif al_num_eq(r1, 13):
+                d = xav_hp_pre_get(pre, r2)
+                if (d <= 0):
+                    return (-1, -1, 0)
+                elif (al_equal(cc, "b") and
+                    (al_truthy(xav_trap_label_p(tgt)) or ((tb >= 0) and (not al_num_eq(tb, fall_blk))))):
+                    return (fall_blk, r2, d)
+                elif (al_equal(cc, "ae") and (tb >= 0) and (not al_num_eq(tb, fall_blk))):
+                    return (tb, r2, d)
+                else:
+                    return (-1, -1, 0)
+            else:
+                return (-1, -1, 0)
+
+# Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+def xav_amir_mark_hp_edges(edges: XaiEdgeList, hp_blk: int, hp_reg: int, hp_d: int, acc: XaiEdgeList) -> XaiEdgeList:
+    if (edges is None):
+        return reverse(acc)
+    else:
+        ed = head(edges)
+        st = tail(ed)
+        if (not al_num_eq(head(ed), hp_blk)):
+            return xav_amir_mark_hp_edges(tail(edges), hp_blk, hp_reg, hp_d, cons(ed, acc))
+        else:
+            fpm = al_at(st, 10)
+            hp = xav_fpm_hp(fpm)
+            rem = (0 if (hp is None) else nth(0, hp))
+            grant = (0 if (hp is None) else nth(1, hp))
+            rk = (0 if (hp is None) else nth(2, hp))
+            hc = (0 if (hp is None) else nth(3, hp))
+            pre = (None if (hp is None) else nth(4, hp))
+            rem1 = (hp_d if (hp_d > rem) else rem)
+            hc1 = (hc | xav_bit(hp_reg))
+            nfpm = xav_fpm_hp_put(fpm, [rem1, grant, rk, hc1, pre])
+            nst = xav_amir_st_cfi_of(
+                xav_amir_mk_st(
+                    al_at(st, 0),
+                    al_at(st, 1),
+                    al_at(st, 2),
+                    al_at(st, 3),
+                    al_at(st, 4),
+                    al_at(st, 5),
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    al_at(st, 9),
+                    nfpm,
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    al_at(st, 13)
+                ),
+                st
+            )
+            return xav_amir_mark_hp_edges(tail(edges), hp_blk, hp_reg, hp_d, cons(cons(head(ed), nst), acc))
+
+# The reversed range list `acc` prepended onto `tail`.
+# local
+def xav_us_revapp(acc, tail_2):
+    if (acc is None):
+        return tail_2
+    else:
+        return xav_us_revapp(tail(acc), cons(head(acc), tail_2))
+
+# Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+# below `a`, reversed.
+def xav_us_add(u, a: int, b: int, acc):
+    if (a >= b):
+        return xav_us_revapp(acc, u)
+    elif (u is None):
+        return xav_us_revapp(acc, [cons(a, b)])
+    elif (tail(head(u)) < a):
+        return xav_us_add(tail(u), a, b, cons(head(u), acc))
+    elif (b < head(head(u))):
+        return xav_us_revapp(acc, cons(cons(a, b), u))
+    else:
+        return xav_us_add(tail(u), (head(head(u)) if (head(head(u)) < a) else a), (tail(head(u)) if (tail(head(u)) > b) else b), acc)
+
+# Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+def xav_us_sub(u, a: int, b: int, acc):
+    if ((u is None) or (a >= b)):
+        return xav_us_revapp(acc, u)
+    elif (tail(head(u)) <= a):
+        return xav_us_sub(tail(u), a, b, cons(head(u), acc))
+    elif (b <= head(head(u))):
+        return xav_us_revapp(acc, u)
+    else:
+        lo = head(head(u))
+        hi = tail(head(u))
+        acc1 = (cons(cons(lo, a), acc) if (lo < a) else acc)
+        if (b < hi):
+            return xav_us_revapp(acc1, cons(cons(b, hi), tail(u)))
+        else:
+            return xav_us_sub(tail(u), a, b, acc1)
+
+# Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+def xav_us_cut(u, a: int, b: int):
+    if al_truthy(xav_us_hit_p(u, a, b)):
+        return xav_us_sub(u, a, b, None)
+    else:
+        return u
+
+# True when byte range set `u` meets the non-empty byte range `[a, b)`.
+def xav_us_hit_p(u, a: int, b: int) -> bool:
+    return al_bool((xav_us_first_hit(u, a, b) >= 0))
+
+# Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+def xav_us_first_hit(u, a: int, b: int) -> int:
+    if ((u is None) or (a >= b) or (b <= head(head(u)))):
+        return -1
+    elif (a < tail(head(u))):
+        if (head(head(u)) > a):
+            return al_wrap((head(head(u)) - a))
+        else:
+            return 0
+    else:
+        return xav_us_first_hit(tail(u), a, b)
+
+# Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+def xav_us_drop_below(u, r: int):
+    if (u is None):
+        return None
+    elif (tail(head(u)) <= r):
+        return xav_us_drop_below(tail(u), r)
+    elif (head(head(u)) < r):
+        return cons(cons(r, tail(head(u))), tail(u))
+    else:
+        return u
+
+# Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+def xav_us_union(u, v):
+    if (v is None):
+        return u
+    elif ((u is None) or al_equal(u, v)):
+        return v
+    else:
+        return xav_us_union_loop(u, v)
+
+# Loop of xav-us-union adding the ranges of `v` one by one.
+# local
+def xav_us_union_loop(u, v):
+    if (v is None):
+        return u
+    else:
+        return xav_us_union_loop(xav_us_add(u, head(head(v)), tail(head(v)), None), tail(v))
+
 # Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 # local
 def xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
@@ -566,7 +993,13 @@ def xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
         a1 = ((
             lambda m:
                 (a if al_num_eq(m, va) else (map_del(a, k) if al_num_eq(m, 0) else map_put(a, k, m)))
-        )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw"))))))
+        )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else ((
+            lambda m:
+                (a if al_equal(m, va) else map_put(a, k, m))
+        )(xav_us_union(va, al_map_get_or(b, k, None))) if al_num_eq(k, 40) else ((
+            lambda m:
+                (map_del(a, k) if (m is None) else (a if al_equal(m, va) else map_put(a, k, m)))
+        )(xav_hp_join(va, al_map_get_or(b, k, None))) if al_num_eq(k, 41) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw"))))))))
         return xav_fpm_merge_left(tail(ks), a1, b)
 
 # Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
@@ -579,7 +1012,7 @@ def xav_fpm_merge_right(ks: XaiIntList, orig_a: XaiFpMap, b: XaiFpMap, acc: XaiF
         if (k in orig_a):
             return xav_fpm_merge_right(tail(ks), orig_a, b, acc)
         else:
-            acc1 = ((lambda vb: (acc if al_num_eq(vb, 0) else map_put(acc, k, vb)))(b.get(k)) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (acc if (k >= 32) else map_put(acc, k, sym("raw"))))
+            acc1 = ((lambda vb: (acc if al_num_eq(vb, 0) else map_put(acc, k, vb)))(b.get(k)) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (map_put(acc, k, b.get(k)) if al_num_eq(k, 40) else (acc if (k >= 32) else map_put(acc, k, sym("raw")))))
             return xav_fpm_merge_right(tail(ks), orig_a, b, acc1)
 
 # Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
@@ -735,7 +1168,7 @@ def xav_inst_rw_masks(ins):
         return (xav_bitm(xav_i1(ins)), 0, 0, 0)
     elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64):
         return ((1 | xav_bitm(xav_i1(ins))), 5, 0, 0)
-    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66):
+    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 238):
         return ((5 | xav_bitm(xav_i1(ins))), 5, 0, 0)
     elif al_equal(__xar_case_k, 68):
         return (0, 5, 0, 0)
@@ -755,11 +1188,13 @@ def xav_inst_rw_masks(ins):
         return (0, xav_bitm(xav_i1(ins)), xav_bitm(xav_i2(ins)), 0)
     elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134):
         return (xav_bitm(xav_i2(ins)), 0, 0, xav_bitm(xav_i1(ins)))
-    elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
+    elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210):
         return ((xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), 0, 0, xav_bitm(xav_i1(ins)))
+    elif al_equal(__xar_case_k, 211):
+        return ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), 0, xav_bitm(xav_i3(ins)), 0)
     elif al_equal(__xar_case_k, 180):
         return (0, 0, 0, xav_bitm(xav_i1(ins)))
-    elif al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 198) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208):
+    elif al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 198) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208) or al_equal(__xar_case_k, 239) or al_equal(__xar_case_k, 240) or al_equal(__xar_case_k, 241) or al_equal(__xar_case_k, 242):
         d = xav_i1(ins)
         s = xav_i2(ins)
         return (0, 0, (xav_bitm(d) | xav_bitm(s)), xav_bitm(d))
@@ -777,9 +1212,21 @@ def xav_inst_rw_masks(ins):
         return (3, 15, 0, 0)
     elif al_equal(__xar_case_k, 104):
         return (2, 5, 0, 0)
-    elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131):
+    elif al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229):
+        return (4, 1, 0, 0)
+    elif al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 232):
+        return (5, 0, 0, 0)
+    elif al_equal(__xar_case_k, 233):
+        return (2, 5, 0, 0)
+    elif al_equal(__xar_case_k, 234):
+        return (7, 0, 0, 0)
+    elif al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236):
+        return (0, xav_bitm(xav_i1(ins)), 0, 0)
+    elif al_equal(__xar_case_k, 237):
+        return (0, 0, 0, 0)
+    elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213):
         return (0, 0, (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), xav_bitm(xav_i1(ins)))
-    elif al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
+    elif al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216):
         return (0, 0, (xav_bitm(xav_i1(ins)) | (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))), xav_bitm(xav_i1(ins)))
     elif al_equal(__xar_case_k, 112):
         return (0, 0, xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)))
@@ -791,7 +1238,7 @@ def xav_inst_rw_masks(ins):
             return (0, 0, 0, xav_bitm(d))
         else:
             return (0, 0, (xav_bitm(s1) | xav_bitm(s2)), xav_bitm(d))
-    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 173):
+    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
         return (0, 0, xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)))
     elif al_equal(__xar_case_k, 168):
         d = xav_i1(ins)
@@ -800,7 +1247,9 @@ def xav_inst_rw_masks(ins):
             return (0, 0, 0, xav_bitm(d))
         else:
             return (0, 0, (xav_bitm(d) | xav_bitm(s)), xav_bitm(d))
-    elif al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170):
+    elif al_equal(__xar_case_k, 220):
+        return (0, 0, xav_bitm(xav_i1(ins)), xav_bitm(xav_i1(ins)))
+    elif al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224):
         d = xav_i1(ins)
         s = xav_i2(ins)
         return (0, 0, (xav_bitm(d) | xav_bitm(s)), xav_bitm(d))
@@ -939,6 +1388,14 @@ def xav_hi(flags):
 def xav_hi_set(flags, h):
     return ((flags & 65535) | al_wrap((h << 16)))
 
+# Access width of a SIB vector move (210 / 211): 32 bytes for the ymm kinds 2 / 3, else 16.
+def xav_vsib_width(ins: list[Any]) -> int:
+    k = nth(6, ins)
+    if (al_truthy(fixnump(k)) and (k >= 2)):
+        return 32
+    else:
+        return 16
+
 # Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
 #   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
 #          5=flt/simd-store, 6=sib-load, 7=sib-store
@@ -1009,6 +1466,8 @@ def xav_mem_access_info(ins):
         return (6, xav_i2(ins), 0, 8)
     elif al_equal(__xar_case_k, 197):
         return (6, xav_i2(ins), 0, 4)
+    elif al_equal(__xar_case_k, 210):
+        return (6, xav_i2(ins), 0, xav_vsib_width(ins))
     elif al_equal(__xar_case_k, 120):
         return (6, xav_i2(ins), 0, 4)
     elif al_equal(__xar_case_k, 41):
@@ -1021,6 +1480,8 @@ def xav_mem_access_info(ins):
         return (7, xav_i1(ins), 0, 8)
     elif al_equal(__xar_case_k, 190):
         return (7, xav_i1(ins), 0, 8)
+    elif al_equal(__xar_case_k, 211):
+        return (7, xav_i1(ins), 0, xav_vsib_width(ins))
     else:
         return (0, 0, 0, 0)
 
@@ -1102,10 +1563,10 @@ def xav_rt_nonfx_ret_p(tgt):
 def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp: int, framed: bool, nslots: int, vk: int, rslots: XaiRslotsMap, r10_alloc: bool, nfx: int, code_lbls: XaiStrSet, fpm: XaiFpMap):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 183):
+    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236):
         d = xav_i1(ins)
         return (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
-    elif al_equal(__xar_case_k, 53):
+    elif al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229):
         return (xav_vk_set(vk, 0, 2), rslots, xav_nfx_clr(nfx, 0))
     elif al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
         dst = xav_i1(ins)
@@ -1147,7 +1608,7 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
         return (xav_vk_set(vk, dst, k), rslots, nnfx)
     elif al_equal(__xar_case_k, 52):
         return (xav_vk_set(vk, 2, 2), rslots, xav_nfx_clr(nfx, 2))
-    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 68):
+    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 238):
         return (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
     elif al_equal(__xar_case_k, 77):
         dst = xav_i1(ins)
@@ -1518,7 +1979,7 @@ def xav_gpr_write_superset(ins: list[Any]) -> int:
         return 16
     elif al_equal(__xar_case_k, 19):
         return (xav_bitm(xav_i1(ins)) | 16)
-    elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 151) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 198) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208) or al_equal(__xar_case_k, 209):
+    elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 151) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 198) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208) or al_equal(__xar_case_k, 209) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226) or al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 232) or al_equal(__xar_case_k, 234) or al_equal(__xar_case_k, 237) or al_equal(__xar_case_k, 239) or al_equal(__xar_case_k, 240) or al_equal(__xar_case_k, 241) or al_equal(__xar_case_k, 242):
         return 0
     else:
         _r, wm, _xr, _xw = xav_amir_rw_masks(ins)
@@ -1677,27 +2138,145 @@ def xav_impl_idiom_w(imap: XaiInstVec, lo: int, idx: int, f: int) -> int:
         else:
             return -1
 
-# Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
-# (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
-# touches before a completed fixnum test adds one), returning `(values vids impl)`.
-def xav_eqi_sim_loop(imap: XaiInstVec, lo: int, idx: int, limit: int, vids: XaiIntIntMap, nid: int, impl: list[Any]):
+# True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
+# local
+def xav_slot_eq_pure_op_p(op: int) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206):
+        return True
+    else:
+        return None
+
+# Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
+# local
+def xav_slot_eq_kill_mask(slots: XaiIntIntMap, wm: int) -> XaiIntIntMap:
+    if al_num_eq(al_len(slots), 0):
+        return slots
+    elif (not al_num_eq((wm & 32), 0)):
+        return {}
+    else:
+        keep = ((wm ^ 65535) & 65535)
+        return al_map_fold((lambda acc, k, rm: (
+            lambda nrm:
+                (acc if al_num_eq(nrm, rm) else (map_del(acc, k) if al_num_eq(nrm, 0) else map_put(acc, k, nrm)))
+        )((rm & keep))), slots, slots)
+
+# Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp).
+# local
+def xav_slot_eq_copy(slots: XaiIntIntMap, d: int, s: int) -> XaiIntIntMap:
+    if al_num_eq(d, 5):
+        return {}
+    elif (al_num_eq(d, s) or al_num_eq(al_len(slots), 0)):
+        return slots
+    else:
+        db = xav_bitm(d)
+        sb = xav_bitm(s)
+        ndb = ((xav_bitm(d) ^ 65535) & 65535)
+        return al_map_fold((lambda acc, k, rm: (
+            lambda nrm:
+                (acc if al_num_eq(nrm, rm) else (map_del(acc, k) if al_num_eq(nrm, 0) else map_put(acc, k, nrm)))
+        )(((rm | db) if (not al_num_eq((rm & sb), 0)) else (rm & ndb)))), slots, slots)
+
+# Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+# other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
+# local
+def xav_slot_eq_step(ins: list[Any], vids: XaiIntIntMap, slots: XaiIntIntMap) -> XaiIntIntMap:
+    op = head(ins)
+    if al_num_eq(op, 1):
+        return xav_slot_eq_copy(slots, xav_i1(ins), xav_i2(ins))
+    elif al_num_eq(op, 3):
+        b = xav_i1(ins)
+        disp = xav_i2(ins)
+        r = xav_i3(ins)
+        if (al_equal(b, 5) and
+            numberp(disp) and
+            (disp <= -16) and
+            al_num_eq((disp & 7), 0) and
+            al_truthy(fixnump(r)) and
+            (r >= 0) and
+            (r < 16) and
+            (not al_num_eq(r, 4)) and
+            (not al_num_eq(r, 5))):
+            vr = al_map_get_or(vids, r, r)
+            rm = (xav_vid_match_mask_loop(vids, vr, vr, 0, 0) & 65487)
+            if al_num_eq(rm, 0):
+                return map_del(slots, disp)
+            else:
+                return map_put(slots, disp, rm)
+        else:
+            return {}
+    elif al_num_eq(op, 2):
+        d = xav_i1(ins)
+        b = xav_i2(ins)
+        disp = xav_i3(ins)
+        if al_equal(d, 5):
+            return {}
+        else:
+            s1 = xav_slot_eq_kill_mask(slots, xav_bitm(d))
+            if (al_equal(b, 5) and
+                numberp(disp) and
+                (disp <= -16) and
+                al_num_eq((disp & 7), 0) and
+                al_truthy(fixnump(d)) and
+                (d >= 0) and
+                (d < 16) and
+                (not al_num_eq(d, 4))):
+                return map_put(s1, disp, (al_map_get_or(s1, disp, 0) | xav_bitm(d)))
+            else:
+                return s1
+    elif al_truthy(xav_slot_eq_pure_op_p(op)):
+        wm = xav_gpr_write_superset(ins)
+        if al_num_eq(wm, 0):
+            return slots
+        elif al_num_eq(wm, 65535):
+            return {}
+        else:
+            return xav_slot_eq_kill_mask(slots, wm)
+    else:
+        return {}
+
+# Meet (intersection) of two rbp-slot equality maps at a CFG join.
+# local
+def xav_slot_eq_meet(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap:
+    if (al_num_eq(al_len(a), 0) or al_num_eq(al_len(b), 0)):
+        return {}
+    elif al_eq(a, b):
+        return a
+    else:
+        return al_map_fold((lambda acc, k, rm: (
+            lambda nrm:
+                (acc if al_num_eq(nrm, 0) else map_put(acc, k, nrm))
+        )((rm & al_map_get_or(b, k, 0)))), {}, a)
+
+# Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`.
+def xav_slot_eq_match_list(slots: XaiIntIntMap, mask: int) -> XaiIntList:
+    if (al_num_eq(mask, 0) or al_num_eq(al_len(slots), 0)):
+        return None
+    else:
+        return al_map_fold((lambda acc, k, rm: (acc if al_num_eq((rm & mask), 0) else cons(k, acc))), None, slots)
+
+# Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+# starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+# implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+def xav_eqi_sim_loop(imap: XaiInstVec, lo: int, idx: int, limit: int, vids: XaiIntIntMap, nid: int, impl: list[Any], slots: XaiIntIntMap):
     if (idx >= limit):
-        return (vids, impl)
+        return (vids, impl, slots)
     else:
         ins = al_at(imap, idx)
         op = head(ins)
+        slots2 = xav_slot_eq_step(ins, vids, slots)
         if al_num_eq(op, 1):
             d = xav_i1(ins)
             s = xav_i2(ins)
-            return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, (vids if al_num_eq(d, s) else map_put(vids, d, al_map_get_or(vids, s, s))), nid, (impl if (impl is None) else xav_impl_kill(impl, xav_bitm(d), None)))
+            return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, (vids if al_num_eq(d, s) else map_put(vids, d, al_map_get_or(vids, s, s))), nid, (impl if (impl is None) else xav_impl_kill(impl, xav_bitm(d), None)), slots2)
         elif (al_num_eq(al_len(vids), 0) and (impl is None) and (not al_num_eq(op, 141))):
-            return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, None)
+            return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, None, slots2)
         else:
             wm = xav_gpr_write_superset(ins)
             if al_num_eq(wm, 0):
-                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, impl)
+                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, impl, slots2)
             elif al_num_eq(wm, 65535):
-                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, {}, 16, None)
+                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, {}, 16, None, slots2)
             else:
                 v2, nid2 = ((vids, nid) if al_num_eq(al_len(vids), 0) else xav_vid_kill_mask(vids, wm, 0, nid))
                 k = (impl if (impl is None) else xav_impl_kill(impl, wm, None))
@@ -1706,23 +2285,36 @@ def xav_eqi_sim_loop(imap: XaiInstVec, lo: int, idx: int, limit: int, vids: XaiI
                     if (al_num_eq(op, 141) and numberp(xav_i1(ins)))
                     else -1
                 )
-                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (k if (w < 0) else xav_impl_add(k, xav_i1(ins), w, None)))
+                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (k if (w < 0) else xav_impl_add(k, xav_i1(ins), w, None)), slots2)
 
-# Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+# Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching.
+def xav_slot_eq_sim(imap: XaiInstVec, s: int, limit: int, eq0, slots0: XaiIntIntMap):
+    vids, _impl, slots = xav_eqi_sim_loop(imap, s, s, limit, xav_eq_to_vids(eq0, 0, {}), 16, None, slots0)
+    return (vids, slots)
+
+# Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities.
 def xav_eqi_identity() -> list[Any]:
-    return cons(xav_eq_identity(), None)
+    return [xav_eq_identity(), None, {}]
 
-# Meet of pre-pass facts `(partition . implications)` at a CFG join.
+# Meet of pre-pass facts `(partition impl slots)` at a CFG join.
 def xav_eqi_meet(a: list[Any], b: list[Any]) -> list[Any]:
     if al_equal(a, b):
         return a
     else:
-        return cons(xav_eq_meet(head(a), head(b)), xav_impl_meet(tail(a), tail(b), None))
+        return [
+            xav_eq_meet(nth(0, a), nth(0, b)),
+            xav_impl_meet(nth(1, a), nth(1, b), None),
+            xav_slot_eq_meet(nth(2, a), nth(2, b))
+        ]
 
 # Exit facts of block `[s, e)` entered with pre-pass facts `st`.
 def xav_eqi_transfer(imap: XaiInstVec, s: int, e: int, st: list[Any]) -> list[Any]:
-    vids, impl = xav_eqi_sim_loop(imap, s, s, e, xav_eq_to_vids(head(st), 0, {}), 16, tail(st))
-    return cons((xav_eq_identity() if al_num_eq(al_len(vids), 0) else xav_eq_canon(vids, 0, {}, None)), impl)
+    vids, impl, slots = xav_eqi_sim_loop(imap, s, s, e, xav_eq_to_vids(nth(0, st), 0, {}), 16, nth(1, st), nth(2, st))
+    return [
+        (xav_eq_identity() if al_num_eq(al_len(vids), 0) else xav_eq_canon(vids, 0, {}, None)),
+        impl,
+        slots
+    ]
 
 # Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
 # local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
@@ -1752,7 +2344,7 @@ def xav_impl_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fal
             if (blk < 0):
                 return (-1, 0)
             else:
-                _vids, impl = xav_eqi_sim_loop(imap, s, s, al_wrap((i0 - 1)), {}, 16, impl0)
+                _vids, impl, _slots = xav_eqi_sim_loop(imap, s, s, al_wrap((i0 - 1)), {}, 16, impl0, {})
                 w = xav_impl_get(impl, f)
                 if (w < 0):
                     return (-1, 0)
@@ -1935,8 +2527,10 @@ def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_
 # Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
 # guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
 # fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
-# r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
-# r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+# r == imm on ZF=1; `(31 r imm)` (`and r, imm`, always REX.W) leaves the written r == 0 on ZF=1, but that says nothing
+# about the value r held before, so its copies do not share the proof (`copies-p` nil); `(140 cc r) (141 r)` (setcc
+# and its zero extension, no flag write between them and the jcc) leave r = 0 exactly where cc is false: the
+# fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
 # local
 def xav_zero_guard_shape(imap: XaiInstVec, s: int, i0: int) -> tuple[int, str, bool]:
     cc0 = nth(1, al_at(imap, i0))
@@ -1951,6 +2545,12 @@ def xav_zero_guard_shape(imap: XaiInstVec, s: int, i0: int) -> tuple[int, str, b
         al_truthy(xav_i32_ok_p(nth(2, ins1))) and
         al_num_eq((nth(2, ins1) & 7), 0)):
         return (nth(1, ins1), cc0, True)
+    elif (al_num_eq(op1, 31) and
+        numberp(nth(1, ins1)) and
+        numberp(nth(2, ins1)) and
+        (not f64p(nth(2, ins1))) and
+        al_truthy(xav_i32_ok_p(nth(2, ins1)))):
+        return (nth(1, ins1), cc0, None)
     elif (al_num_eq(op1, 141) and numberp(nth(1, ins1)) and (al_wrap((i0 - 2)) >= s)):
         ins2 = al_at(imap, al_wrap((i0 - 2)))
         r = nth(1, ins1)
@@ -1967,9 +2567,10 @@ def xav_zero_guard_shape(imap: XaiInstVec, s: int, i0: int) -> tuple[int, str, b
         return (-1, "", None)
 
 # Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
-# `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
-# `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
-# every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+# `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, `(31 r imm)` leaving the written
+# `r == 0`, or a zero-extended setcc proving `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge
+# (`z-blk`), `r` (and, for the `test` / `cmp` shapes only, every register proven equal to `r` via `eq0` and intra-block
+# copies; an `and` rewrites `r`, so a copy of its old value proves nothing) holds a valid tagged fixnum, returning
 # `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, eq0):
     i0 = al_wrap((e - 1))
@@ -1996,4 +2597,38 @@ def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fal
                 vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, {}), 16)
                 v1 = al_map_get_or(vids, r, r)
                 return (z_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
+
+# Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+# comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+def xav_nonnil_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int) -> tuple[int, int]:
+    i0 = al_wrap((e - 1))
+    if ((i0 < al_wrap((s + 1))) or
+        (not (al_num_eq(head(al_at(imap, i0)), 5) or al_num_eq(head(al_at(imap, i0)), 6)))):
+        return (-1, -1)
+    else:
+        ins0 = al_at(imap, i0)
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
+        cc = nth(1, ins0)
+        tgt = nth(2, ins0)
+        r = (
+            nth(1, ins1)
+            if (al_num_eq(head(ins1), 10) and
+                numberp(nth(1, ins1)) and
+                numberp(nth(2, ins1)) and
+                (not f64p(nth(2, ins1))) and
+                al_truthy(xav_i32_ok_p(nth(2, ins1))))
+            else -1
+        )
+        if ((r < 0) or (r >= 16)):
+            return (-1, -1)
+        else:
+            imm = nth(2, ins1)
+            tk = xav_lbl_key(tgt)
+            t_blk = (l2b.get(tk) if ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))) else -1)
+            f_blk = (fall_blk if (al_truthy(xav_trap_label_p(tgt)) or (t_blk >= 0)) else -1)
+            nn_blk = ((f_blk if al_num_eq(imm, 7) else t_blk) if al_equal(cc, "e") else ((t_blk if al_num_eq(imm, 7) else f_blk) if al_equal(cc, "ne") else ((f_blk if (imm > 7) else t_blk) if al_equal(cc, "l") else ((f_blk if (imm >= 7) else t_blk) if al_equal(cc, "le") else ((t_blk if (imm >= 7) else f_blk) if al_equal(cc, "g") else ((t_blk if (imm > 7) else f_blk) if al_equal(cc, "ge") else -1))))))
+            if (nn_blk < 0):
+                return (-1, -1)
+            else:
+                return (nn_blk, r)
 

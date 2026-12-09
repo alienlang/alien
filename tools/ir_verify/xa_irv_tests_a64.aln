@@ -108,14 +108,14 @@
     (list "a64-neg-priv-svc" nil
       (xav-a64-dump "xfn_a64n1" '((lbl "xfn_a64n1") (movz 8 93 0) (svc 0) (ret)))
       "forbidden privileged/system instruction: svc")
-    ;; N2: privileged hvc hypervisor call
-    (list "a64-neg-priv-hvc" nil
+    ;; N2: privileged hvc hypervisor call (rejected under --strict-unpriv)
+    (list "a64-neg-priv-hvc" t
       (xav-a64-dump "xfn_a64n2" '((lbl "xfn_a64n2") (hvc 0) (ret)))
-      "forbidden privileged/system instruction: hvc")
-    ;; N3: privileged smc secure monitor call
-    (list "a64-neg-priv-smc" nil
+      "forbidden privileged/system instruction under --strict-unpriv: hvc")
+    ;; N3: privileged smc secure monitor call (rejected under --strict-unpriv)
+    (list "a64-neg-priv-smc" t
       (xav-a64-dump "xfn_a64n3" '((lbl "xfn_a64n3") (smc 0) (ret)))
-      "forbidden privileged/system instruction: smc")
+      "forbidden privileged/system instruction under --strict-unpriv: smc")
     ;; N4: privileged msr-tpidr system register write
     (list "a64-neg-priv-msr-tpidr" nil
       (xav-a64-dump "xfn_a64n4" '((lbl "xfn_a64n4") (msr-tpidr 0) (ret)))
@@ -145,7 +145,19 @@
       (xav-a64-dump "xfn_a64n10"
         '((lbl "xfn_a64n10") (stp-pre 29 30 31 -2) (mov-rr 29 31)
           (blr 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-      "unvalidated indirect call blr x0")))
+      "unvalidated indirect call blr x0")
+    ;; N11: D4a disallowed sysreg SCTLR_EL1 (16512) rejected even in non-strict mode
+    (list "a64-neg-d4a-mrs-disallowed-sysreg" nil
+      (xav-a64-dump "xfn_a64n11" '((lbl "xfn_a64n11") (mrs-sysreg 0 16512) (ret)))
+      "disallowed mrs-sysreg encoding: 16512")
+    ;; N12: D4a msr to read-only RNDR (22816) rejected even in non-strict mode
+    (list "a64-neg-d4a-msr-readonly-sysreg" nil
+      (xav-a64-dump "xfn_a64n12" '((lbl "xfn_a64n12") (msr-sysreg 0 22816) (ret)))
+      "disallowed msr-sysreg encoding: 22816")
+    ;; N13: D4a msr from TC register x28 rejected even in non-strict mode
+    (list "a64-neg-d4a-msr-from-x28" nil
+      (xav-a64-dump "xfn_a64n13" '((lbl "xfn_a64n13") (msr-sysreg 28 24345) (ret)))
+      "forbidden msr-sysreg from x28")))
 
 ;; Negative AArch64 MIR fixtures group 2: stack alignment, frame pairing, below-SP writes, x29/x30 & callee-saved.
 (def- xav-a64-neg-frame-cases () -> list
@@ -402,8 +414,8 @@
       "forbidden privileged/system instruction: braa")
     (list "a64-neg-m3-dc-zva" nil (xav-a64-dump "xfn_a64m3f" '((lbl "xfn_a64m3f") (dc-zva 0) (ret)))
       "forbidden privileged/system instruction: dc-zva")
-    (list "a64-neg-m3-dc-civac" nil (xav-a64-dump "xfn_a64m3g" '((lbl "xfn_a64m3g") (dc-civac 0) (ret)))
-      "forbidden privileged/system instruction: dc-civac")
+    (list "a64-neg-m3-dc-civac" t (xav-a64-dump "xfn_a64m3g" '((lbl "xfn_a64m3g") (dc-civac 0) (ret)))
+      "forbidden privileged/system instruction under --strict-unpriv: dc-civac")
     (list "a64-neg-m3-mrs-cntvct" nil (xav-a64-dump "xfn_a64m3h" '((lbl "xfn_a64m3h") (mrs-cntvct 0) (ret)))
       "forbidden privileged/system instruction: mrs-cntvct")
     (list "a64-neg-m3-sys" nil (xav-a64-dump "xfn_a64m3i" '((lbl "xfn_a64m3i") (sys 0 0 0 0) (ret)))
@@ -749,7 +761,8 @@
       "index x0 not proven in [0, 1)")))
 
 ;; B4 positive fixtures: the real h.catch.enter record head written as one {previous top, x29} pair (rejected as a
-;; pointer escape before B4-3) and the verified catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
+;; pointer escape before B4-3; it returns nil, as a TC address left in x0 is a refused result) and the verified
+;; catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
 (def- xav-a64-b4-pos-cases () -> list
   (list
     (list "a64-pos-b4-catch-enter-pair" t
@@ -760,7 +773,7 @@
           (lbl ".Lb4p1i") (add-i12 2 28 2) (add-i 2 2 512)
           (lbl ".Lb4p1g") (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lb4p1h") (str-x 0 2 24)
           (str-x 2 28 208) (ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208)
-          (lbl ".Lb4p1h") (lbl ".Lb4p1f") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+          (lbl ".Lb4p1h") (lbl ".Lb4p1f") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
     (list "a64-pos-b4-catch-top-spill" t
       (xav-a64-dump "xfn_b4p2"
         '((lbl "xfn_b4p2") (stp-pre 29 30 31 -2) (mov-rr 29 31)
@@ -1459,8 +1472,8 @@
     ;; a decremented fuel copy kept across a call (the callee ticks the fuel)
     (list "a64-neg-w7-fuel-stale-across-bl" nil
       (xav-a64-dump "xfn_w7a8"
-        '((lbl "xfn_w7a8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (ldr-x 16 28 328) (subs-i 16 16 1)
-         (bl "rt_b_cons") (str-x 16 28 328) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        '((lbl "xfn_w7a8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (ldr-x 12 28 328) (subs-i 12 12 1)
+         (bl "rt_b_cons") (str-x 12 28 328) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "sandbox fuel [x28 + 328]")
     ;; a register pair stored over the fuel word
     (list "a64-neg-w7-fuel-pair-store" nil
@@ -2255,6 +2268,351 @@
                                    (sub-ext 31 31 1) (movz 2 7 0) (stur-x 2 31 0) (add-ext 31 31 1) (mov-rr 31 29)
                                    (ldp-post 29 30 31 2) (ret))))))
 
+;; Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+;; x9 closure-environment read.
+(def- xav-a64-isr-x9-pos-cases () -> list
+  (list
+    (list "a64-pos-isr-x9-save-reload" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64p1a" 0 32 t
+                '((lbl "xfn_isr_a64p1a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64p1b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64p1b" 0 32 t
+                '((lbl "xfn_isr_a64p1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (movz 9 0 0) (movz 0 7 0)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))))
+
+;; Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+;; and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+(def- xav-a64-isr-x9-neg-cases () -> list
+  (list
+    (list "a64-neg-isr-x9-mid-reload" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n1a" 0 32 t
+                '((lbl "xfn_isr_a64n1a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n1b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n1b" 0 32 t
+                '((lbl "xfn_isr_a64n1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldur-x 0 29 -16)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-sp-ldpoff" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n2a" 0 32 t
+                '((lbl "xfn_isr_a64n2a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n2b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n2b" 0 32 t
+                '((lbl "xfn_isr_a64n2b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldp-off 0 1 31 0) (ldur-x 2 0 36)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-sp-ldrw" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n3a" 0 32 t
+                '((lbl "xfn_isr_a64n3a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n3b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n3b" 0 32 t
+                '((lbl "xfn_isr_a64n3b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldr-w 0 31 0)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-add-ext-sp" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n4a" 0 32 t
+                '((lbl "xfn_isr_a64n4a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n4b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n4b" 0 32 t
+                '((lbl "xfn_isr_a64n4b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (movz 1 0 0) (add-ext 0 31 1) (ldur-x 2 0 0)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-ldp-post-sp" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n5a" 0 32 t
+                '((lbl "xfn_isr_a64n5a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n5b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n5b" 0 32 t
+                '((lbl "xfn_isr_a64n5b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldp-post 0 1 31 2)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")))
+
+;; Frame-link negatives (R141): a load that may read a saved frame link (the own saved x29 through x29, its sp alias, a
+;; pair, a partial or misaligned word, a caller-frame word, a stale word below sp, the caller's frame record through x29
+;; of an unframed function or a catch record, a register-offset frame load) is an unknown-offset frame pointer, so the
+;; store through it into the caller's frame record (its saved x30 included), its escape and its return are refused, an
+;; FP/SIMD load of it is refused outright, and `ret` may not return a frame, stack or TC pointer in x0.
+(def- xav-a64-neg-frame-link-cases () -> list
+  (let ((un "store through unknown-offset frame/TC pointer x")
+        (rx "ret returns a frame/stack/TC pointer in x0")
+        (fp "saved frame link escapes into an FP/SIMD register"))
+    (list
+      (list "a64-neg-link-saved-x29-store-x30" t
+        (xav-a64-w6-framed "xfn_lnka01" '((ldr-x 9 29 0) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_lnka01@6: " un "9"))
+      (list "a64-neg-link-saved-x29-sp-alias" t
+        (xav-a64-w6-framed "xfn_lnka02" '((ldr-x 9 31 32) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_lnka02@6: " un "9"))
+      (list "a64-neg-link-below-sp-return" t (xav-a64-w6-framed "xfn_lnka03" '((ldur-x 0 31 -16))) (cat "xfn_lnka03@7: " rx))
+      (list "a64-neg-link-caller-frame-word" t
+        (xav-a64-w6-framed "xfn_lnka04" '((ldr-x 9 29 16) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_lnka04@6: " un "9"))
+      (list "a64-neg-link-unframed-caller-record" t
+        (xav-a64-dump "xfn_lnka05" '((lbl "xfn_lnka05") (ldr-x 9 29 0) (movz 0 4096 0) (str-x 0 9 8) (ret)))
+        (cat "xfn_lnka05@3: " un "9"))
+      (list "a64-neg-link-ldp-pair" t
+        (xav-a64-w6-framed "xfn_lnka06" '((ldp-off 9 10 29 0) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_lnka06@6: " un "9"))
+      (list "a64-neg-link-fp-load-d" t
+        (xav-a64-w6-framed "xfn_lnka07" '((ldr-d 0 29 0) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
+        (cat "xfn_lnka07@4: " fp))
+      (list "a64-neg-link-fp-load-q" t
+        (xav-a64-w6-framed "xfn_lnka08" '((ldr-q 0 29 0) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
+        (cat "xfn_lnka08@4: " fp))
+      (list "a64-neg-link-partial-w" t
+        (xav-a64-w6-framed "xfn_lnka09" '((ldr-w 9 29 0) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_lnka09@6: " un "9"))
+      (list "a64-neg-link-two-hop" t
+        (xav-a64-w6-framed "xfn_lnka10" '((ldr-x 9 29 0) (ldr-x 10 9 0) (movz 0 4096 0) (str-x 0 10 8)))
+        (cat "xfn_lnka10@7: " un "10"))
+      (list "a64-neg-link-copy" t
+        (xav-a64-w6-framed "xfn_lnka11" '((ldr-x 9 29 0) (mov-rr 10 9) (movz 0 4096 0) (str-x 0 10 8)))
+        (cat "xfn_lnka11@7: " un "10"))
+      (list "a64-neg-link-add" t
+        (xav-a64-w6-framed "xfn_lnka12" '((ldr-x 9 29 0) (add-i 10 9 8) (movz 0 4096 0) (str-x 0 10 0)))
+        (cat "xfn_lnka12@7: " un "10"))
+      (list "a64-neg-link-escape-store" t
+        (xav-a64-w6-framed "xfn_lnka13" '((ldr-x 9 29 0) (str-x 9 31 0)))
+        "xfn_lnka13@5: forbidden store escaping TC/frame/stack pointer to memory")
+      (list "a64-neg-link-misaligned" t
+        (xav-a64-w6-framed "xfn_lnka14" '((ldur-x 9 29 4) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_lnka14@6: " un "9"))
+      (list "a64-neg-link-unframed-sp-caller-word" t
+        (xav-a64-dump "xfn_lnka15" '((lbl "xfn_lnka15") (ldr-x 9 31 0) (movz 0 4096 0) (str-x 0 9 8) (ret)))
+        (cat "xfn_lnka15@3: " un "9"))
+      (list "a64-neg-link-catch-record-x29" t
+        (xav-a64-w6-framed "xfn_lnka16" '((ldr-x 9 28 208) (ldr-x 10 9 8) (movz 0 4096 0) (str-x 0 10 8)))
+        (cat "xfn_lnka16@7: " un "10"))
+      (list "a64-neg-link-reg-offset-return" t
+        (xav-a64-w6-framed "xfn_lnka17" '((movz 10 0 0) (ldr-rx 0 29 10 0))) (cat "xfn_lnka17@8: " rx))
+      (list "a64-neg-ret-saved-x29" t
+        (xav-a64-dump "xfn_lnka18"
+          '((lbl "xfn_lnka18") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 0 29 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        (cat "xfn_lnka18@6: " rx))
+      (list "a64-neg-ret-x29" t (xav-a64-dump "xfn_lnka19" '((lbl "xfn_lnka19") (mov-rr 0 29) (ret))) (cat "xfn_lnka19@2: " rx))
+      (list "a64-neg-ret-sp" t (xav-a64-dump "xfn_lnka20" '((lbl "xfn_lnka20") (mov-rr 0 31) (ret))) (cat "xfn_lnka20@2: " rx))
+      (list "a64-neg-ret-tc" t (xav-a64-dump "xfn_lnka21" '((lbl "xfn_lnka21") (mov-rr 0 28) (ret))) (cat "xfn_lnka21@2: " rx)))))
+
+;; Frame-link positives (R141): the saved x30 and own stack words still load, a heap word still spills, a saved x29 only
+;; compared with x29 stays harmless, and the compiled multi-value publication of the caller's frame pointer (a load of
+;; the saved x29 stored as the multi-value marker [x28 + 224]) still verifies.
+(def- xav-a64-frame-link-pos-cases () -> list
+  (list
+    (list "a64-pos-link-saved-x30-compare" t (xav-a64-w6-framed "xfn_lnkb01" '((ldr-x 9 29 8) (cmp-i 9 0))))
+    (list "a64-pos-link-own-slot-reload" t
+      (xav-a64-w6-framed "xfn_lnkb02" '((movz 9 7 0) (str-x 9 31 0) (ldr-x 10 31 0) (mov-rr 0 10))))
+    (list "a64-pos-link-heap-load-spill" t (xav-a64-w6-framed "xfn_lnkb03" '((ldr-x 9 0 0) (str-x 9 31 0))))
+    (list "a64-pos-link-saved-x29-compare" t (xav-a64-w6-framed "xfn_lnkb04" '((ldr-x 9 29 0) (cmp-r 9 29))))
+    (list "a64-pos-link-mv-marker-caller-fp" t
+      (xav-a64-w6-framed "xfn_lnkb05" '((movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224))))))
+
+;; TC-link negatives (R141b): the multi-value marker [x28 + 224] holds the caller's frame pointer (any function may
+;; publish its saved x29 there), so every reload of it, and of any other private TC word, is an unknown-offset pointer
+;; or refused: an FP/SIMD load whose span leaves the plain-data TC ranges (single, pair, partial, through x28, a TC
+;; pointer or a register offset, own x29, the TC base, the unwind record), an acquire or exclusive load through a TC
+;; pointer, a register-offset load with x28, a TC pointer or an unknown-offset pointer as base or index, and GPR loads of
+;; the xa-try / sandbox unwind record [344, 400) or of spans crossing a plain range's end.
+(def- xav-a64-neg-tc-link-cases () -> list
+  (let ((un "store through unknown-offset frame/TC pointer x")
+        (rx "ret returns a frame/stack/TC pointer in x0")
+        (es "forbidden store escaping TC/frame/stack pointer to memory")
+        (fp "private thread-context word escapes into an FP/SIMD register")
+        (pub '((ldr-x 16 29 0) (str-x 16 28 224))))
+    (list
+      (list "a64-neg-tcl-fp-ldr-d-marker" t
+        (xav-a64-w6-framed "xfn_tcla01" (append pub '((ldr-d 0 28 224) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tcla01@6: " fp))
+      (list "a64-neg-tcl-fp-ldr-d-marker-ret" t
+        (xav-a64-w6-framed "xfn_tcla02" (append pub '((ldr-d 0 28 224) (fmov-xd 0 0)))) (cat "xfn_tcla02@6: " fp))
+      (list "a64-neg-tcl-fp-ldp-d-span" t
+        (xav-a64-w6-framed "xfn_tcla03" (append pub '((ldp-d-off 0 1 28 27) (fmov-xd 9 1) (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tcla03@6: " fp))
+      (list "a64-neg-tcl-fp-ldur-q-span" t
+        (xav-a64-w6-framed "xfn_tcla04" (append pub '((ldur-q 0 28 216) (v-umov-d 9 0 1) (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tcla04@6: " fp))
+      (list "a64-neg-tcl-fp-ldur-s-halves" t
+        (xav-a64-w6-framed "xfn_tcla05"
+          (append pub '((ldur-s 0 28 224) (ldur-s 1 28 228) (fmov-xs 9 0) (fmov-xs 10 1) (orr-r-lsl 0 9 10 32))))
+        (cat "xfn_tcla05@6: " fp))
+      (list "a64-neg-tcl-fp-tc-alias" t
+        (xav-a64-w6-framed "xfn_tcla06"
+          '((ldr-x 16 29 0) (add-i 11 28 224) (str-x 16 11 0) (ldr-d 0 11 0) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
+        (cat "xfn_tcla06@7: " fp))
+      (list "a64-neg-tcl-fp-own-x29" t
+        (xav-a64-w6-framed "xfn_tcla07" '((str-x 29 28 224) (ldr-d 0 28 224) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
+        (cat "xfn_tcla07@5: " fp))
+      (list "a64-neg-tcl-fp-tc-base" t
+        (xav-a64-w6-framed "xfn_tcla08" '((ldr-d 0 28 0) (fmov-xd 9 0) (movz 0 0 0) (str-x 0 9 208))) (cat "xfn_tcla08@4: " fp))
+      (list "a64-neg-tcl-fp-ldp-q-span" t
+        (xav-a64-w6-framed "xfn_tcla09" (append pub '((ldp-q-off 0 1 28 13) (fmov-xd 9 1) (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tcla09@6: " fp))
+      (list "a64-neg-tcl-fp-unwind-record" t
+        (xav-a64-w6-framed "xfn_tcla10" '((ldr-d 0 28 344) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_tcla10@4: " fp))
+      (list "a64-neg-tcl-ldar-marker" t
+        (xav-a64-w6-framed "xfn_tclb01" (append pub '((add-i 10 28 224) (ldar-x 9 10) (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tclb01@9: " un "9"))
+      (list "a64-neg-tcl-ldaxr-marker" t
+        (xav-a64-w6-framed "xfn_tclb02" (append pub '((add-i 10 28 224) (ldaxr-x 9 10) (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tclb02@9: " un "9"))
+      (list "a64-neg-tcl-ldar-w-halves" t
+        (xav-a64-w6-framed "xfn_tclb03"
+          (append pub '((add-i 10 28 224) (ldar-w 9 10) (add-i 11 28 228) (ldar-w 12 11) (orr-r-lsl 9 9 12 32)
+                        (movz 0 4096 0) (str-x 0 9 8))))
+        (cat "xfn_tclb03@12: " un "9"))
+      (list "a64-neg-tcl-ldar-ret" t
+        (xav-a64-w6-framed "xfn_tclb04" (append pub '((add-i 10 28 224) (ldar-x 0 10)))) (cat "xfn_tclb04@10: " rx))
+      (list "a64-neg-tcl-ldar-tc-base" t
+        (xav-a64-w6-framed "xfn_tclb05" '((ldar-x 9 28) (movz 0 0 0) (str-x 0 9 208))) (cat "xfn_tclb05@6: " un "9"))
+      (list "a64-neg-tcl-ldr-rx-base-ret" t
+        (xav-a64-w6-framed "xfn_tclc01" (append pub '((movz 10 224 0) (ldr-rx 0 28 10 0)))) (cat "xfn_tclc01@10: " rx))
+      (list "a64-neg-tcl-ldr-rx-index-ret" t
+        (xav-a64-w6-framed "xfn_tclc02" (append pub '((movz 10 224 0) (ldr-rx 0 10 28 0)))) (cat "xfn_tclc02@10: " rx))
+      (list "a64-neg-tcl-ldr-rx-heap-launder" t
+        (xav-a64-w6-framed "xfn_tclc03"
+          (append pub '((movz 10 224 0) (ldr-rx 9 28 10 0) (str-x 9 0 0) (ldr-x 11 0 0) (movz 0 4096 0) (str-x 0 11 8))))
+        (cat "xfn_tclc03@8: " es))
+      (list "a64-neg-tcl-ldr-rd-heap-launder" t
+        (xav-a64-w6-framed "xfn_tclc04"
+          (append pub '((movz 10 224 0) (ldr-rd 0 28 10 0) (fmov-xd 9 0) (str-x 9 0 0) (ldr-x 11 0 0) (movz 0 4096 0)
+                        (str-x 0 11 8))))
+        (cat "xfn_tclc04@7: " fp))
+      (list "a64-neg-tcl-ldr-rx-tc-alias-ret" t
+        (xav-a64-w6-framed "xfn_tclc05" (append pub '((add-i 11 28 200) (movz 10 24 0) (ldr-rx 0 11 10 0))))
+        (cat "xfn_tclc05@11: " rx))
+      (list "a64-neg-tcl-ldr-rx-unk-index-ret" t
+        (xav-a64-w6-framed "xfn_tclc06" (append pub '((ldr-x 12 28 224) (movz 10 0 0) (ldr-rx 0 10 12 0))))
+        (cat "xfn_tclc06@11: " rx))
+      (list "a64-neg-tcl-unwind-host-x29" t
+        (xav-a64-w6-framed "xfn_tcld01" '((ldr-x 9 28 344) (movz 0 4096 0) (str-x 0 9 8))) (cat "xfn_tcld01@6: " un "9"))
+      (list "a64-neg-tcl-unwind-host-sp-ret" t (xav-a64-w6-framed "xfn_tcld02" '((ldr-x 0 28 352))) (cat "xfn_tcld02@7: " rx))
+      (list "a64-neg-tcl-span-crosses-344" t
+        (xav-a64-w6-framed "xfn_tcld03" '((add-i 11 28 320) (ldur-x 9 11 20) (str-x 9 0 0))) (cat "xfn_tcld03@6: " es))
+      (list "a64-neg-tcl-span-crosses-8704" t
+        (xav-a64-w6-framed "xfn_tcld04"
+          '((add-i 11 28 4095) (add-i 11 11 4095) (add-i 11 11 510) (ldur-x 9 11 0) (str-x 9 0 0)))
+        (cat "xfn_tcld04@8: " es)))))
+
+;; TC-link positives (R141b): plain-data TC words still load into GPR and FP/SIMD registers (single, pair, partial and
+;; acquire loads, spans ending exactly at a range's end) and spill to the heap, and a GPR reload of the multi-value
+;; marker may still be compared.
+(def- xav-a64-tc-link-pos-cases () -> list
+  (list
+    (list "a64-pos-tcl-fp-plain" t
+      (xav-a64-w6-framed "xfn_tclp01" '((ldr-d 0 28 232) (ldr-q 1 28 512) (ldp-d-off 2 3 28 29) (ldur-s 4 28 216)
+                                         (ldr-d 5 28 328) (ldp-q-off 6 7 28 33))))
+    (list "a64-pos-tcl-acquire-plain" t
+      (xav-a64-w6-framed "xfn_tclp02"
+        '((add-i 10 28 232) (ldar-x 9 10) (str-x 9 0 0) (add-i 11 28 512) (ldaxr-w 12 11) (str-x 12 0 8))))
+    (list "a64-pos-tcl-gpr-plain" t
+      (xav-a64-w6-framed "xfn_tclp03"
+        '((ldr-x 9 28 216) (str-x 9 0 0) (ldr-x 10 28 336) (str-x 10 0 8) (ldr-x 11 28 320) (str-x 11 0 16)
+          (add-i12 13 28 15) (ldr-x 12 13 4056) (str-x 12 0 24))))
+    (list "a64-pos-tcl-span-edges" t
+      (xav-a64-w6-framed "xfn_tclp04"
+        '((ldr-x 9 28 256) (str-x 9 0 0) (ldr-x 10 28 8696) (str-x 10 0 8) (ldr-x 11 28 496) (str-x 11 0 16)
+          (ldr-x 12 28 168) (str-x 12 0 24))))
+    (list "a64-pos-tcl-marker-compare" t (xav-a64-w6-framed "xfn_tclp05" '((ldr-x 16 28 224) (cmp-r 16 29))))))
+
+;; Negatives (R141c): an `adr-lbl` result holds a symbolic code-address marker, never a byte offset, so adding one
+;; label address to x28, x29, sp or an exact stack pointer and subtracting another (both markers cancel in the verifier,
+;; not at run time) yields an unknown-offset pointer; and a catch handler starts with x9 (the popped record), x19..x25
+;; and every x8..x27 that held a frame, TC or catch pointer before the throw as unknown-offset pointers, and x16 (the
+;; handler address) static-address tainted.
+(def- xav-a64-neg-r141c-cases () -> list
+  (let ((un "store through unknown-offset frame/TC pointer x")
+        (rx "ret returns a frame/stack/TC pointer in x0")
+        (es "forbidden store escaping TC/frame/stack pointer to memory")
+        (pub '((ldr-x 16 29 0) (str-x 16 28 224)))
+        (lb '((lbl ".L1") (nop) (nop) (lbl ".L2") (adr-lbl 11 ".L1") (adr-lbl 12 ".L2")))
+        (ld '((str-x 9 0 0) (ldr-x 11 0 0) (movz 0 4096 0) (str-x 0 11 8))))
+    (list
+      (list "a64-neg-r141c-lbl-tc-marker-ret" t
+        (xav-a64-w6-framed "xfn_r141c01" (append pub (append lb '((add-r 10 28 11) (sub-r 10 10 12) (ldr-x 0 10 232)))))
+        (cat "xfn_r141c01@17: " rx))
+      (list "a64-neg-r141c-lbl-tc-marker-launder" t
+        (xav-a64-w6-framed "xfn_r141c02"
+          (append pub (append lb (append '((add-r 10 28 11) (sub-r 10 10 12) (ldr-x 9 10 232)) ld))))
+        (cat "xfn_r141c02@15: " es))
+      (list "a64-neg-r141c-lbl-tc-marker-fp" t
+        (xav-a64-w6-framed "xfn_r141c03"
+          (append pub (append lb '((add-r 10 28 11) (sub-r 10 10 12) (ldr-d 0 10 232) (fmov-xd 0 0)))))
+        "xfn_r141c03@14: saved frame link escapes into an FP/SIMD register")
+      (list "a64-neg-r141c-lbl-x29-link" t
+        (xav-a64-w6-framed "xfn_r141c04" (append lb (append '((add-r 10 29 12) (sub-r 10 10 11) (ldur-x 9 10 -8)) ld)))
+        (cat "xfn_r141c04@13: " es))
+      (list "a64-neg-r141c-lbl-unwind-record" t
+        (xav-a64-w6-framed "xfn_r141c05" (append lb (append '((add-r 10 28 12) (sub-r 10 10 11) (ldr-x 9 10 336)) ld)))
+        (cat "xfn_r141c05@13: " es))
+      (list "a64-neg-r141c-lbl-fn-entry" t
+        (xav-a64-dump2 "xfn_r141c06"
+          '((lbl "xfn_r141c06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 16 29 0) (str-x 16 28 224)
+            (adr-lbl 11 "xfn_w6sib") (adr-lbl 12 "xfn_r141c06") (add-r 10 28 11) (sub-r 10 10 12) (ldr-x 0 10 232)
+            (ldp-post 29 30 31 2) (ret)))
+        (cat "xfn_r141c06@11: " rx))
+      (list "a64-neg-r141c-lbl-sp-ext" t
+        (xav-a64-dump "xfn_r141c07"
+          (cons '(lbl "xfn_r141c07")
+            (cons '(sub-i 31 31 16)
+              (append lb '((add-ext 10 31 12) (sub-ext 10 10 11) (ldr-x 0 10 8) (add-i 31 31 16) (ret))))))
+        (cat "xfn_r141c07@12: " rx))
+      (list "a64-neg-r141c-catch-x19-link" t
+        (xav-a64-w6-catch-fn "xfn_r141c08" '((ldr-x 19 29 0) (b "rt_prim_oob")) '((movz 0 4096 0) (str-x 0 19 8)))
+        (cat "xfn_r141c08@38: " un "19"))
+      (list "a64-neg-r141c-catch-x20-tc" t
+        (xav-a64-w6-catch-fn "xfn_r141c09" '((mov-rr 20 28) (b "rt_prim_oob")) '((movz 0 0 0) (str-x 0 20 496)))
+        (cat "xfn_r141c09@38: " un "20"))
+      (list "a64-neg-r141c-catch-x19-ret" t
+        (xav-a64-w6-catch-fn "xfn_r141c10" '((ldr-x 19 29 0) (bl "rt_b_car") (ldur-x 19 29 -16)) '((mov-rr 0 19)))
+        (cat "xfn_r141c10@50: " rx))
+      (list "a64-neg-r141c-catch-x9-record" t (xav-a64-r141c-x9-catch "xfn_r141c11" '((movz 0 0 0) (str-x 0 9 24)))
+        (cat "xfn_r141c11@38: " un "9"))
+      ;; a callee-saved register is what the thrower left, whatever this function held there before the throw
+      (list "a64-neg-r141c-catch-x22-thrower" t
+        (xav-a64-w6-catch-fn "xfn_r141c16" '((bl "rt_b_car")) '((movz 0 0 0) (str-x 0 22 0)))
+        (cat "xfn_r141c16@37: " un "22"))
+      (list "a64-neg-r141c-catch-x10-scratch" t
+        (xav-a64-w6-catch-fn "xfn_r141c12" '((ldr-x 10 29 0) (bl "rt_b_car")) '((movz 0 4096 0) (str-x 0 10 8)))
+        (cat "xfn_r141c12@38: " un "10"))
+      (list "a64-neg-r141c-catch-x11-trap" t
+        (xav-a64-w6-catch-fn "xfn_r141c13" '((add-i 11 29 0) (cbz 4 "rt_prim_oob")) '((movz 0 0 0) (str-x 0 11 8)))
+        (cat "xfn_r141c13@38: " un "11"))
+      (list "a64-neg-r141c-catch-x21-stack" t
+        (xav-a64-w6-catch-fn "xfn_r141c14" '((add-i 21 31 0) (bl "rt_b_car") (ldur-x 21 29 -32))
+          '((movz 0 0 0) (str-x 0 21 0)))
+        (cat "xfn_r141c14@39: " un "21"))
+      (list "a64-neg-r141c-catch-x16-label" t
+        (xav-a64-w6-catch-fn "xfn_r141c15" '((bl "rt_b_car")) '((movz 0 0 0) (str-x 0 16 0)))
+        "xfn_r141c15@37: forbidden store through static code/data label address x16"))))
+
+;; Build `xav-a64-w6-catch-fn` around the protected call `bl rt_b_car` with an x9 write ahead of the prologue, so a
+;; handler that reads x9 does not make the function an entry reader of a closure environment.
+(def- xav-a64-r141c-x9-catch ((fname str) (hnd list)) -> list
+  (let ((is (nth 4 (car (nth 4 (xav-a64-w6-catch-fn fname '((bl "rt_b_car")) hnd))))))
+    (xav-a64-dump fname (cons (car is) (cons '(movz 9 0 0) (cdr is))))))
+
+;; Positives (R141c): non-negative constants still give exact TC and frame offsets, and a handler may use the delivered
+;; x0 and rewrite x9 and the callee-saved registers while pre-throw pointers it never reads stay unused.
+(def- xav-a64-r141c-pos-cases () -> list
+  (list
+    (list "a64-pos-r141c-const-offsets" t
+      (xav-a64-w6-framed "xfn_r141cp1"
+        '((movz 11 232 0) (add-r 10 28 11) (ldr-x 0 10 0) (movz 11 16 0) (add-r 10 31 11) (str-x 0 10 0)
+          (movz 11 8 0) (sub-r 10 29 11) (str-x 0 10 0))))
+    (list "a64-pos-r141c-catch-handler" t
+      (xav-a64-r141c-x9-catch "xfn_r141cp2" '((mov-rr 3 0) (movz 9 1 0) (movz 19 0 0) (orr-r 0 19 9) (str-x 3 31 0))))
+    (list "a64-pos-r141c-catch-unused-ptrs" t
+      (xav-a64-w6-catch-fn "xfn_r141cp3" '((ldr-x 1 29 0) (add-i 11 29 0) (mov-rr 12 28) (bl "rt_b_car"))
+        '((mov-rr 3 0))))
+    ;; the compiled multi-value receive keeps x1/x2 (catch-chain pointers at the throw) when the marker and count match
+    (list "a64-pos-r141c-catch-mv-receive" t
+      (xav-a64-w6-catch-fn "xfn_r141cp4" '((bl "rt_b_car"))
+        '((ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (ccmp-i 17 2 4 "gt")
+          (csel 2 2 16 "gt") (str-x 31 28 224) (stp-off 1 2 0 0))))))
+
 ;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 (def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
   (if (null cases)
@@ -2353,6 +2711,25 @@
                                            nil)))
                                (values t tot-f tot-i logs nil)))))))))))))))))
 
+;; AArch64 negative cases refusing the x86-64-only raw-pointer vector scratch helpers (direct `bl` and `adr-lbl`).
+(def- xav-a64-neg-vscr-cases () -> list
+  (list
+    (list "a64-neg-vscr-fma-v2f64" t
+      (xav-a64-w6-framed "xfn_a64vscr1" '((add-i 0 29 0) (bl "rt_fma_soft_v2f64") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64")
+    (list "a64-neg-vscr-fma-v4f32" t
+      (xav-a64-w6-framed "xfn_a64vscr2" '((add-i 0 29 0) (bl "rt_fma_soft_v4f32") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_fma_soft_v4f32")
+    (list "a64-neg-vscr-f16-narrow" t
+      (xav-a64-w6-framed "xfn_a64vscr3" '((mov-rr 0 28) (bl "rt_f16_narrow_v") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_f16_narrow_v")
+    (list "a64-neg-vscr-f16-widen" t
+      (xav-a64-w6-framed "xfn_a64vscr4" '((add-i 0 29 0) (movz 1 999 0) (bl "rt_f16_widen_v") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_f16_widen_v")
+    (list "a64-neg-vscr-adr-lbl" t
+      (xav-a64-w6-framed "xfn_a64vscr5" '((adr-lbl 10 "rt_fma_soft_v2f64") (movz 0 7 0)))
+      "forbidden adr-lbl of runtime data or internal label: rt_fma_soft_v2f64")))
+
 ;; Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
 ;; through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
 (def- xav-a64-ct-simd-cases () -> list
@@ -2390,6 +2767,68 @@
              (values nil cnt (cat "A64 CT SIMD wrong reason: " nm " (want \"" want "\", got \"" joined "\" / " msg ")")))
             (t (xav-a64-run-ct-simd-loop (cdr cases) rt-a (fx+ cnt 1)))))))))
 
+;; Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+(def- xav-a64-r181b-pos-cases () -> list
+  (list
+    (list "a64-pos-r181b-udiv32" t
+      (xav-a64-dump "xfn_r181bp1" '((lbl "xfn_r181bp1") (movz 1 7 0) (udiv32 0 0 1) (ret))))))
+
+;; Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+;; multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+(def- xav-a64-neg-r181b-cases () -> list
+  (let ((sp "forbidden privileged/system instruction under --strict-unpriv: "))
+    (list
+      (list "a64-neg-r181b-dead-hvc" t
+        (xav-a64-dump "xfn_r181b01" '((lbl "xfn_r181b01") (movz 0 7 0) (ret) (hvc 0)))
+        (cat "xfn_r181b01@3: " sp "hvc"))
+      (list "a64-neg-r181b-dead-smc" t
+        (xav-a64-dump "xfn_r181b02" '((lbl "xfn_r181b02") (movz 0 7 0) (ret) (smc 0)))
+        (cat "xfn_r181b02@3: " sp "smc"))
+      (list "a64-neg-r181b-dead-wfi" t
+        (xav-a64-dump "xfn_r181b03" '((lbl "xfn_r181b03") (movz 0 7 0) (ret) (wfi)))
+        (cat "xfn_r181b03@3: " sp "wfi"))
+      (list "a64-neg-r181b-dead-mrs" t
+        (xav-a64-dump "xfn_r181b04" '((lbl "xfn_r181b04") (movz 0 7 0) (ret) (mrs-sysreg 0 24322)))
+        (cat "xfn_r181b04@3: " sp "mrs-sysreg"))
+      (list "a64-neg-r181b-dead-msr" t
+        (xav-a64-dump "xfn_r181b05" '((lbl "xfn_r181b05") (movz 0 7 0) (ret) (msr-sysreg 0 24345)))
+        (cat "xfn_r181b05@3: " sp "msr-sysreg"))
+      (list "a64-neg-r181b-dead-dc-cvac" t
+        (xav-a64-dump "xfn_r181b06" '((lbl "xfn_r181b06") (movz 0 7 0) (ret) (dc-cvac 0)))
+        (cat "xfn_r181b06@3: " sp "dc-cvac"))
+      (list "a64-neg-r181b-dead-dc-civac" t
+        (xav-a64-dump "xfn_r181b07" '((lbl "xfn_r181b07") (movz 0 7 0) (ret) (dc-civac 0)))
+        (cat "xfn_r181b07@3: " sp "dc-civac"))
+      (list "a64-neg-r181b-dead-dc-ivac" t
+        (xav-a64-dump "xfn_r181b08" '((lbl "xfn_r181b08") (movz 0 7 0) (ret) (dc-ivac 0)))
+        (cat "xfn_r181b08@3: " sp "dc-ivac"))
+      (list "a64-neg-r181b-dead-ic-ivau" t
+        (xav-a64-dump "xfn_r181b09" '((lbl "xfn_r181b09") (movz 0 7 0) (ret) (ic-ivau 0)))
+        (cat "xfn_r181b09@3: " sp "ic-ivau"))
+      (list "a64-neg-r181b-dead-multifn-hvc" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r181b10a" 0 32 t '((lbl "xfn_r181b10a") (movz 0 7 0) (ret)))
+                (list "xfn_r181b10b" 0 32 t '((lbl "xfn_r181b10b") (movz 0 7 0) (ret) (hvc 0) (smc 0) (wfi)))))
+        (cat "xfn_r181b10b@3: " sp "hvc"))
+      (list "a64-neg-r181b-udiv32-ptr-taint" t
+        (xav-a64-dump "xfn_r181b11" '((lbl "xfn_r181b11") (movz 1 2 0) (udiv32 0 28 1) (ret)))
+        "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0")
+      (list "a64-neg-r181b-udiv32-rm-ptr-taint" t
+        (xav-a64-dump "xfn_r181b16" '((lbl "xfn_r181b16") (movz 1 2 0) (udiv32 0 1 28) (ret)))
+        "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0")
+      (list "a64-neg-r181b-udiv32-sa-taint" t
+        (xav-a64-dump "xfn_r181b12" '((lbl "xfn_r181b12") (adr-lbl 2 "xglb_u32") (movz 1 2 0) (udiv32 2 2 1) (str-x 0 2 0) (ret)))
+        "xfn_r181b12@4: forbidden store through static code/data label address x2")
+      (list "a64-neg-r181b-udiv32-forged-clo" t
+        (xav-a64-w6-clo-call "xfn_r181b13" '((movz 1 2 0) (udiv32 0 0 1)))
+        "unvalidated indirect call blr x16")
+      (list "a64-neg-r181b-udiv32-bad-reg" t
+        (xav-a64-dump "xfn_r181b14" '((lbl "xfn_r181b14") (udiv32 0 32 1) (ret)))
+        "xfn_r181b14@1: invalid 3-reg operand")
+      (list "a64-neg-r181b-udiv32-x18" t
+        (xav-a64-dump "xfn_r181b15" '((lbl "xfn_r181b15") (udiv32 18 0 1) (ret)))
+        "xfn_r181b15@1: forbidden write to platform register x18"))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -2414,23 +2853,36 @@
                                                 (append (xav-a64-neg-w8r2-cases)
                                                   (append (xav-a64-neg-w87-cases)
                                                     (append (xav-a64-neg-r85b-cases)
-                                                      (append (xav-a64-neg-w93-entry-cases) (xav-a64-neg-w93-alloc-cases))))))))))))))))))))))))
+                                                      (append (xav-a64-neg-w93-entry-cases)
+                                                        (append (xav-a64-neg-w93-alloc-cases)
+                                                          (append (xav-a64-isr-x9-neg-cases)
+                                                            (append (xav-a64-neg-frame-link-cases)
+                                                              (append (xav-a64-neg-tc-link-cases)
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
                     (append (xav-a64-w6-pos-cases)
                       (append (xav-a64-w7-fuel-pos-cases)
-                        (append (xav-a64-w8-pos-cases) (append (xav-a64-w87-pos-cases) (xav-a64-w93-pos-cases))))))))))
-    (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
+                        (append (xav-a64-w8-pos-cases)
+                          (append (xav-a64-w87-pos-cases)
+                            (append (xav-a64-w93-pos-cases)
+                              (append (xav-a64-isr-x9-pos-cases)
+                                (append (xav-a64-frame-link-pos-cases)
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (xav-a64-csp-pos-cases)))))))))))))))))))
+    (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
-        (bind (okn nn errn) (xav-a64-run-neg-loop negs rt-a rt-b 0)
+        (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
+            (let ((rc (xav-a64-csp-run-real comp td rt-a)))
+             (if (stringp rc)
+              (vec nil nn np nil rc)
             (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
               (if (null okct)
                 (vec nil nn np nil errct)
                 (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
                   (if (null okr)
                     (vec nil nn np logs errr)
-                    (vec t (fx+ nn nct) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))
+                    (vec t (fx+ (fx+ nn nct) rc) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))

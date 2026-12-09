@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -191,6 +191,63 @@ func xaireWithRtCtx(body ...any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("astk"), alList(alSym("xaire-st-astk"), alSym("st"))), alList(alSym("dgen"), alList(alSym("xaire-st-dgen"), alSym("st"))), alList(alSym("agen"), alList(alSym("xaire-st-agen"), alSym("st"))), alList(alSym("mem"), alList(alSym("xaire-st-mem"), alSym("st")))), alUnquoteSplice(body)))
 }
 
+// Box the result of a pure float builtin using AIR's independent integer reference implementations.
+// local
+// !caps: !try
+func xaireCallRtFpx(rname string, vals XaaeAnyList, st XaaeState) any {
+	return xaireWithRtCtx(
+		func() any {
+			__xar_case_k := rname
+			switch __xar_case_k {
+			case "rt_b_f16_bits_to_f32":
+				return xaireReqArity(
+					1,
+					rname,
+					vals,
+					xaireOkStar(
+						(h(xaireDerefMem(alHead(vals), dgen, mem)))(),
+						func() any {
+							if (!alTruthy(integerp(h))) {
+								return xaireTrap("type", "f16-bits->f32 expects an integer")
+							} else if ((h < -9223372036854775808) || (h > 9223372036854775807)) {
+								return xaireTrap("overflow", "f16-bits->f32 expects an integer in i64 range")
+							} else {
+								return alValues(true, []any{xaireWrapArena(xaireBits32ToF64(xaireF16WidenBits(xaireUwrap(h, 16))), astk)})
+							}
+						}(),
+					),
+				)
+			case "rt_b_f32_to_f16_bits":
+				return xaireReqArity(
+					1,
+					rname,
+					vals,
+					xaireOkStar(
+						(a(xaireRtUnboxF64(alHead(vals), dgen, mem)))(),
+						alValues(true, []any{xaireF16NarrowBits(xaireF64ToBits32(a))}),
+					),
+				)
+			default:
+				return xaireReqArity(
+					3,
+					rname,
+					vals,
+					xaireOkStar(
+						(a(xaireRtUnboxF64(alHead(vals), dgen, mem)))(
+							b(xaireRtUnboxF64(nth(1, vals), dgen, mem)),
+							c(xaireRtUnboxF64(nth(2, vals), dgen, mem)),
+						),
+						func() any {
+							f := func() any { if alEqual(rname, "rt_b_f32_fma") { return xaireF32Fma(xaireRoundF32(a), xaireRoundF32(b), xaireRoundF32(c)) }; return xaireF64Fma(a, b, c) }()
+							return alValues(true, []any{xaireWrapArena(f, astk)})
+						}(),
+					),
+				)
+			}
+		}(),
+	)
+}
+
 // Runtime routine fallback for call.rt / tailcall.rt: list accessors, text, futures, f64 boxing and
 // f64 arithmetic here, then the `xaire-call-rt-num-str` -> `-conv` -> `-map` groups for other names.
 // !caps: !try
@@ -356,6 +413,8 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 						}(),
 					),
 				)
+			case "rt_b_f64_fma", "rt_b_f32_fma", "rt_b_f16_bits_to_f32", "rt_b_f32_to_f16_bits":
+				return xaireCallRtFpx(rname, vals, st)
 			case "rt_b_f64_sqrt":
 				return xaireReqArity(
 					1,
@@ -1677,6 +1736,26 @@ func xaireEvalLFloat(op string, args XaaeAnyList, d0ty any) any {
 				}(),
 			),
 		)
+	case "l.f16.widen":
+		return xaireReqMinArity(
+			1,
+			op,
+			args,
+			xaireOkStar(
+				(h(xaireReqInt(alHead(args), op)))(),
+				alValues(true, xaireMkF64(xaireBits32ToF64(xaireF16WidenBits(xaireUwrap(h, 16))))),
+			),
+		)
+	case "l.f16.narrow":
+		return xaireReqMinArity(
+			1,
+			op,
+			args,
+			xaireOkStar(
+				(f(xaireReqF64(alHead(args), op)))(),
+				alValues(true, xaireMkI64(xaireF16NarrowBits(xaireF64ToBits32(f)))),
+			),
+		)
 	case "l.cvt.i64.f64":
 		return xaireReqMinArity(
 			1,
@@ -2163,11 +2242,13 @@ func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any
 	}
 }
 
-// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+// sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 func xaireCpuHasP(feat string) bool {
 	f := stringDowncase(feat)
 	return (alEqual(f, "avx2") ||
 		alEqual(f, "fma") ||
+		alEqual(f, "avx2-fma") ||
 		alEqual(f, "sse2") ||
 		alEqual(f, "sse4.2") ||
 		alEqual(f, "lzcnt") ||
@@ -2671,8 +2752,111 @@ func xaireWithSimdCtx(body ...any) any {
 	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("op"), alList(alSym("nth"), 2, alSym("inst"))), alList(alSym("args"), alList(alSym("nth"), 3, alSym("inst"))), alList(alSym("dsts"), alList(alSym("nth"), 1, alSym("inst"))), alList(alSym("facts"), alList(alSym("nth"), 4, alSym("inst"))), alList(alSym("d0ty"), alList(alSym("if"), alList(alSym("pairp"), alSym("dsts")), alList(alSym("nth"), 1, alList(alSym("car"), alSym("dsts"))), nil)), alList(alSym("fn"), alList(alSym("xaire-st-fn"), alSym("st"))), alList(alSym("blk"), alList(alSym("xaire-st-blk"), alSym("st"))), alList(alSym("pc"), alList(alSym("xaire-st-pc"), alSym("st"))), alList(alSym("env"), alList(alSym("xaire-st-env"), alSym("st"))), alList(alSym("vt"), alList(alSym("nth"), 6, alSym("fn"))), alList(alSym("dgen"), alList(alSym("xaire-st-dgen"), alSym("st"))), alList(alSym("agen"), alList(alSym("xaire-st-agen"), alSym("st"))), alList(alSym("mem"), alList(alSym("xaire-st-mem"), alSym("st"))), alList(alSym("mdata"), alList(alSym("xaire-st-data"), alSym("st")))), alUnquoteSplice(body)))
 }
 
-// Executes AIR-L SIMD `v.load`, `v.store`, `v.broadcast`, `v.add`/`v.mul`/`v.cmpeq`/`v.or`, `v.fma` and
-// `v.movemask`, delegating `v.reduce`, `v.widen`, `v.extract` and `v.zeroupper` to `xaire-eval-simd-lanes`.
+// Sum a group of signed products exactly so the caller can wrap once at the specified output width.
+// local
+func xaireSdotSum(xs any, ys any, count any, acc any) any {
+	if (count == 0) {
+		return acc
+	} else {
+		return xaireSdotSum(alTail(xs), alTail(ys), alWrap((count - 1)), (acc + (alHead(xs) * alHead(ys))))
+	}
+}
+
+// Walk the disjoint groups and accumulate modulo 2^32 in each output lane.
+// local
+func xaireSdotLanes(cs any, xs any, ys any, count any, out any) any {
+	if (cs == nil) {
+		return reverse(out)
+	} else {
+		return xaireSdotLanes(
+			alTail(cs),
+			xaireSimdDrop(xs, count),
+			xaireSimdDrop(ys, count),
+			count,
+			alCons(xaireIntWrap(xaireSdotSum(xs, ys, count, alHead(cs)), 32), out),
+		)
+	}
+}
+
+// Check operand lane kinds and widths before interpreting the signed-dot groups.
+// local
+func xaireSdot(cs any, xs any, ys any) (any, any) {
+	ety := nth(1, xs)
+	count := func() any {
+		if alEqual(ety, "i8") {
+			return 4
+		} else if alEqual(ety, "i16") {
+			return 2
+		} else {
+			return 0
+		}
+	}()
+	if ((count > 0) &&
+		alTruthy(xaireTagHeadP(cs, alSym("xaire-vec"))) &&
+		alTruthy(xaireTagHeadP(xs, alSym("xaire-vec"))) &&
+		alTruthy(xaireTagHeadP(ys, alSym("xaire-vec"))) &&
+		alEqual(nth(1, cs), "i32") &&
+		alEqual(nth(1, ys), ety) &&
+		(xaireListLen(nth(2, cs)) == 4) &&
+		(xaireListLen(nth(2, xs)) == alWrap((count * 4))) &&
+		(xaireListLen(nth(2, ys)) == alWrap((count * 4)))) {
+		return true, xaireMkVec("i32", xaireSdotLanes(nth(2, cs), nth(2, xs), nth(2, ys), count, nil))
+	} else {
+		return xaireTrap("type", "v.sdot expects i32x4 and matching i8x16 or i16x8 operands")
+	}
+}
+
+// Convert raw lane bits directly so host float conversion cannot alter a NaN payload.
+// local
+func xaireF16Lanes(widen bool, xs []any, n int64, out []any) []any {
+	if (n == 0) {
+		return reverse(out)
+	} else {
+		bits := func() any { if alTruthy(widen) { return xaireF16WidenBits(alHead(xs)) }; return xaireIntWrap(xaireF16NarrowBits(alHead(xs)), 16) }()
+		return xaireF16Lanes(widen, alTail(xs), alWrap((n - 1)), alCons(bits, out))
+	}
+}
+
+// Interpret both vector conversion shapes and reject invalid half selectors or lane types.
+// local
+func xaireEvalVF16(op string, args XaaeAnyList, env any, mdata any, vt any) any {
+	return xaireReqMinArity(
+		2,
+		op,
+		args,
+		xaireOkStar(
+			(xs(xaireEvalOps(args, env, mdata, vt)))(),
+			func() any {
+				lo := nth(0, xs)
+				hi := nth(1, xs)
+				if alEqual(op, "v.f16.widen") {
+					return xaireOkStar(
+						(half(xaireReqInt(hi, op)))(),
+						func() any {
+							if (alTruthy(xaireTagHeadP(lo, alSym("xaire-vec"))) &&
+								alTruthy(xaireSimdVecMatchesMtyP(lo, []any{alSym("vec"), "i16", 8})) &&
+								((half == 0) || (half == 1))) {
+								return alValues(true, xaireMkVec("f32", xaireF16Lanes(true, xaireSimdDrop(nth(2, lo), (half * 4)), 4, nil)))
+							} else {
+								return xaireTrap("type", "v.f16.widen expects i16x8 and a half selector (0 or 1)")
+							}
+						}(),
+					)
+				} else if (alTruthy(xaireTagHeadP(lo, alSym("xaire-vec"))) &&
+					alTruthy(xaireTagHeadP(hi, alSym("xaire-vec"))) &&
+					alTruthy(xaireSimdVecMatchesMtyP(lo, []any{alSym("vec"), "f32", 4})) &&
+					alTruthy(xaireSimdVecMatchesMtyP(hi, []any{alSym("vec"), "f32", 4}))) {
+					return alValues(true, xaireMkVec("i16", xaireF16Lanes(nil, append(nth(2, lo), nth(2, hi)), 8, nil)))
+				} else {
+					return xaireTrap("type", "v.f16.narrow expects two f32x4 vectors")
+				}
+			}(),
+		),
+	)
+}
+
+// Executes AIR-L SIMD memory, elementwise, fused and dot operations, delegating lane operations to
+// `xaire-eval-simd-lanes`.
 func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 	return xaireWithSimdCtx(
 		func() any {
@@ -2787,6 +2971,11 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 						}(),
 					)
 				}
+			case "v.sdot":
+				return xaireOkStar(
+					(vs(xaireEvalOps(args, env, mdata, vt)))(v(xaireSdot(nth(0, vs), nth(1, vs), nth(2, vs)))),
+					xaireFinish1(st, dsts, v, facts),
+				)
 			case "v.fma":
 				if (xaireListLen(args) < 3) {
 					return xaireTrap("arity", "v.fma expects 3 vectors")
@@ -2851,6 +3040,8 @@ func xaireEvalSimdLanes(inst XaaeAnyList, st XaaeState) any {
 		func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
+			case "v.f16.widen", "v.f16.narrow":
+				return xaireOkStar((v(xaireEvalVF16(op, args, env, mdata, vt)))(), xaireFinish1(st, dsts, v, facts))
 			case "v.div", "v.sqrt":
 				n := func() any { if alEqual(op, "v.div") { return 2 }; return 1 }()
 				if (!(xaireListLen(args) == n)) {

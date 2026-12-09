@@ -1099,7 +1099,7 @@
              (dm-res (xa-air-v-build-data-map-opts (xa-air-mod-data mod) (map) mod-priv-p ep))
              (data-map (car dm-res))
              (fm-res (xa-air-v-build-fn-map funcs (map) (cdr dm-res)))
-             (fn-map (car fm-res))
+             (fn-map (xa-air-v-attach-eff-caps funcs (car fm-res) mod-priv-p))
              (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) (cdr fm-res)))
              (tasks (xa-acr-mk-verify-tasks (xa-acr-pg-fn-groups funcs (xa-acr-pg-ntasks))
                       mod-attrs fn-map data-map allow-priv-p nil))
@@ -1111,8 +1111,7 @@
 ;; insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 ;; Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 (def xa-acr-audit-and-rewrite-mod (lmod cmod0b bclo-refs0 preempt-p)
-  (let* ((_bchk (if (null cmod0b) t (xa-borp-acr-reject cmod0b)))
-         (_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
+  (let* ((_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
          (_d1 (if (null cmod0b)
                 t
                 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmdata cmod0b)) "cmod-data")))
@@ -1263,7 +1262,7 @@
 
 ;; Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 ;; xa-acr-front answers by replaying the canonical front half.
-(def- xa-acr-fr-fast (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)
+(def xa-acr-fr-fast (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)
   (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
     (if (xa-air-err-p sr)
       (error (cdr sr))
@@ -1304,7 +1303,7 @@
 ;; Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 ;; 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 ;; xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-(def- xa-acr-fr-seq (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg)
+(def xa-acr-fr-seq (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg)
   (let* ((res-pr
            (if par-p
              (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
@@ -1349,13 +1348,12 @@
 ;; fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 (def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
   (let* ((cmod00 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
-         (_bchk (xa-borp-acr-reject cmod00))
          (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod00) cmod00))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
-         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160))))
+         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0)))))
     (if (not par-p)
       (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 nil preempt-p jit-msg)
       (let ((r (xa-try (lambda () (xa-acr-fr-fast cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)))))
@@ -1384,13 +1382,13 @@
 
 ;; Update jump-table register tracking state across one non-terminating instruction using a strict
 ;; whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
-(def- xa-acr-cfg-step-jtbl (op ins jst)
+(def- xa-acr-cfg-step-jtbl (op ins jst tpfx)
   (cond
-    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* table base load and preserve its table label.
+    ;; (15 reg lbl): lea-rip into reg; recognize <objpfx>xjtbl_* table base load and preserve its table label.
     ((fx= op 15)
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
-       (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl "xjtbl_")) (list 'lea r lbl) nil)))
+       (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl tpfx)) (list 'lea r lbl) nil)))
     ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
     ((fx= op 44)
      (let ((dst (nth 1 ins))
@@ -1521,7 +1519,7 @@
 
 ;; Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
 ;; (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
-(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b)
+(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b tpfx)
   (if (null xs)
     (if (or (fx> icnt 0) (not (null lbls-rev)))
       (cons (reverse (cons (xa-acr-cfg-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map)
@@ -1536,18 +1534,18 @@
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 2) t 'poll nil nil lbls-rev))
                (nbid (fx+ bid 1)))
            (xa-acr-cfg-split (cdr (cdr rest)) nbid 0 nil (list in-res)
-             (xa-sb-put in-res nbid lbl-map) (cons blk raw-acc) cold-map dec-b)))
+             (xa-sb-put in-res nbid lbl-map) (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 0: (label name)
         ((fx= op 0)
          (let ((lbl (nth 1 ins)))
            (if (fx> icnt 0)
              (let ((blk (xa-acr-cfg-mk-raw bid icnt nil 'fall nil t lbls-rev))
                    (nbid (fx+ bid 1)))
-               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) cold-map dec-b))
-             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc cold-map dec-b))))
+               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) cold-map dec-b tpfx))
+             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc cold-map dec-b tpfx))))
         ;; Alignment directives emit 0 instructions.
         ((or (fx= op 50) (fx= op 51) (fx= op 191))
-         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b))
+         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b tpfx))
         ;; Opcode 9: (call target) -- split immediately after rt_acr_poll, and terminate on known noreturn traps.
         ((fx= op 9)
          (let ((tgt (nth 1 ins))
@@ -1555,37 +1553,37 @@
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-cfg-mk-raw bid nic t 'poll nil nil lbls-rev)))
-                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
              ((xa-acr-cfg-known-trap-p tgt)
               (let* ((has-ud2 (and (pairp rest) (pairp (car rest)) (fx= (car (car rest)) 75)))
                      (rest1 (if has-ud2 (cdr rest) rest))
                      (nic1 (if has-ud2 (fx+ nic 1) nic))
                      (blk (xa-acr-cfg-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
-                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
              (t
-              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc cold-map dec-b)))))
+              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc cold-map dec-b tpfx)))))
         ;; Opcode 5 (jcc) / 6 (jcc-s): conditional branch + fallthrough.
         ((or (fx= op 5) (fx= op 6))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 7 (jmp) / 8 (jmp-s): unconditional jump.
         ((or (fx= op 7) (fx= op 8))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 21 (ret): function return.
         ((fx= op 21)
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 60 (jmp-r): either verified switch jump table or indirect external tail-jump.
         ((fx= op 60)
          (let* ((r (nth 1 ins))
                 (is-jtbl (and (pairp jst) (eq (car jst) 'loaded) (fx= (nth 1 jst) r)))
                 (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r)
                        (if is-jtbl (nth 2 jst) r) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Any other instruction.
         (t
-         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc cold-map dec-b))))))
+         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst tpfx) lbls-rev lbl-map raw-acc cold-map dec-b tpfx))))))
 
 ;; True iff any label in lbls starts with pfx.
 (def- xa-acr-cfg-lbls-has-pfx-p (lbls pfx)
@@ -1595,48 +1593,52 @@
     (t (xa-acr-cfg-lbls-has-pfx-p (cdr lbls) pfx))))
 
 ;; Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
-;; contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
-(def- xa-acr-cfg-scan-local-jtbl (raw-vec i nb acc)
+;; contiguous <objpfx>xjta_* trampoline blocks up through the switch's <objpfx>xjtd_* default block.
+(def- xa-acr-cfg-scan-local-jtbl (raw-vec i nb apfx dpfx acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
       (cond
-        ((xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
-         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb (cons i acc)))
-        ((xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_")
+        ((xa-acr-cfg-lbls-has-pfx-p lbls apfx)
+         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb apfx dpfx (cons i acc)))
+        ((xa-acr-cfg-lbls-has-pfx-p lbls dpfx)
          (reverse (cons i acc)))
         ((xa-acr-cfg-lbls-has-pfx-p lbls ".Lswdr_")
-         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb acc))
+         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb apfx dpfx acc))
         (t (reverse acc))))))
 
-;; Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
-(def- xa-acr-cfg-all-jtbl-targets (raw-vec i nb acc)
+;; Fallback: collect all block IDs in the function carrying any <objpfx>xjta_* or <objpfx>xjtd_* label.
+(def- xa-acr-cfg-all-jtbl-targets (raw-vec i nb apfx dpfx acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
-              (xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_"))
-        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb (cons i acc))
-        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb acc)))))
+      (if (or (xa-acr-cfg-lbls-has-pfx-p lbls apfx)
+              (xa-acr-cfg-lbls-has-pfx-p lbls dpfx))
+        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb apfx dpfx (cons i acc))
+        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb apfx dpfx acc)))))
 
 ;; Append block ID dst to succs if not already present.
 (def- xa-acr-cfg-add-succ (dst succs)
   (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
 
-;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each <tpfx>* label
 ;; to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
-(def xa-acr-extract-jtbls (cur stop-tail tgts acc)
+(def xa-acr-extract-jtbls-pfx (cur stop-tail tgts acc tpfx)
   (if (or (null cur) (eq cur stop-tail))
     acc
     (let* ((it (car cur))
            (op (if (and (pairp it) (numberp (car it))) (car it) -1)))
       (cond
         ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
-         (xa-acr-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
-        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it)) (xa-acr-p-starts-with-p (nth 1 it) "xjtbl_"))
-         (xa-acr-extract-jtbls (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc)))
+         (xa-acr-extract-jtbls-pfx (cdr cur) stop-tail (cons (nth 1 it) tgts) acc tpfx))
+        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it)) (xa-acr-p-starts-with-p (nth 1 it) tpfx))
+         (xa-acr-extract-jtbls-pfx (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc) tpfx))
         (t
-         (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
+         (xa-acr-extract-jtbls-pfx (cdr cur) stop-tail nil acc tpfx))))))
+
+;; Whole-program wrapper for `xa-acr-extract-jtbls-pfx` matching unprefixed `xjtbl_*` labels.
+(def xa-acr-extract-jtbls (cur stop-tail tgts acc)
+  (xa-acr-extract-jtbls-pfx cur stop-tail tgts acc "xjtbl_"))
 
 ;; Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
 (def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl seen acc)
@@ -1653,7 +1655,7 @@
            (xa-sb-put bid t seen) (cons bid acc)))))))
 
 ;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
-(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name ic-acc sc-acc ex-acc)
+(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name apfx dpfx ic-acc sc-acc ex-acc)
   (if (fx>= i nb)
     (list (xa-air-list-to-vec (reverse ic-acc))
           (xa-air-list-to-vec (reverse sc-acc))
@@ -1688,15 +1690,15 @@
                        ((not (null jtbl-map))
                         (error (xa-cat4 "acr-cfg: jump table " (str targ) " missing from .data metadata in " fn-name)))
                        (t
-                        (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb nil))
-                               (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb nil))))
+                        (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb apfx dpfx nil))
+                               (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb apfx dpfx nil))))
                           (if (null tgts)
                             (error (cat "acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " fn-name))
                             (cons tgts nil)))))))
                   ((eq tkind 'jmp-r)
                    (cons nil (cat "jmp-r:" (str targ))))
                   (t (cons s0 nil)))))
-      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name
+      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name apfx dpfx
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
 ;; Mark every target in succs as having at least one incoming CFG edge.
@@ -1722,16 +1724,16 @@
 (def- xa-acr-cfg-local-lbl-p (lbl)
   (or (numberp lbl) (xa-acr-p-starts-with-p lbl ".L")))
 
-;; True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
-;; is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
-(def- xa-acr-cfg-lbls-global-p (lbls)
+;; True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
+;; which is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+(def- xa-acr-cfg-lbls-global-p (lbls apfx dpfx)
   (cond
     ((null lbls) nil)
     ((and (not (xa-acr-cfg-local-lbl-p (car lbls)))
-          (not (xa-acr-p-starts-with-p (car lbls) "xjta_"))
-          (not (xa-acr-p-starts-with-p (car lbls) "xjtd_")))
+          (not (xa-acr-p-starts-with-p (car lbls) apfx))
+          (not (xa-acr-p-starts-with-p (car lbls) dpfx)))
      t)
-    (t (xa-acr-cfg-lbls-global-p (cdr lbls)))))
+    (t (xa-acr-cfg-lbls-global-p (cdr lbls) apfx dpfx))))
 
 ;; Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
 ;; op is a register or an immediate that the encoder never resolves as a label.
@@ -1770,24 +1772,24 @@
 ;; address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
 ;; landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
 ;; jump threading) never executes, so its block is not a root.
-(def- xa-acr-cfg-collect-roots (raw-vec i nb refs acc)
+(def- xa-acr-cfg-collect-roots (raw-vec i nb refs apfx dpfx acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (fx= i 0) (xa-acr-cfg-lbls-global-p lbls) (xa-acr-cfg-lbls-in-refs-p lbls refs))
-        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs (cons i acc))
-        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs acc)))))
+      (if (or (fx= i 0) (xa-acr-cfg-lbls-global-p lbls apfx dpfx) (xa-acr-cfg-lbls-in-refs-p lbls refs))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs apfx dpfx (cons i acc))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs apfx dpfx acc)))))
 
-;; Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
-(def- xa-acr-cfg-check-jtbl-covered (raw-vec i nb has-in fn-name)
+;; Fail closed if any <objpfx>xjta_/<objpfx>xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+(def- xa-acr-cfg-check-jtbl-covered (raw-vec i nb has-in fn-name apfx dpfx)
   (if (fx>= i nb)
     t
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (and (or (xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
-                   (xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_"))
+      (if (and (or (xa-acr-cfg-lbls-has-pfx-p lbls apfx)
+                   (xa-acr-cfg-lbls-has-pfx-p lbls dpfx))
                (not (xa-sb-has-p i has-in)))
         (error (xa-cat4 "acr-cfg: unclaimed jump-table target in " fn-name " at block " (str i)))
-        (xa-acr-cfg-check-jtbl-covered raw-vec (fx+ i 1) nb has-in fn-name)))))
+        (xa-acr-cfg-check-jtbl-covered raw-vec (fx+ i 1) nb has-in fn-name apfx dpfx)))))
 
 ;; Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
 (def- xa-acr-cfg-check-entry-tail (stk seen succs-v ext-v fn-name)
@@ -1845,36 +1847,44 @@
                 (xa-sb-put b -1 state) mx icnt-v succs-v fn-name prefix)))
        (xa-acr-cfg-all-paths (fx+ b 1) nb (car r) (cdr r) icnt-v succs-v fn-name prefix)))))
 
-;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
-;; r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
-;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map r15-p)
+;; Verify post-RA numeric IR from the peepholer with an explicit unit label prefix (`""` for whole-program builds,
+;; `objid` for XAO units) so `<objpfx>xjtbl_*` / `<objpfx>xjta_*` / `<objpfx>xjtd_*` switch tables verify fail-closed.
+(def xa-acr-verify-post-ra-cfg-norm-pfx (fn-name insts jtbl-map r15-p pfx)
   (let ((insts insts))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
-      (let* ((addr-refs (xa-acr-cfg-addr-refs insts (map)))
+      (let* ((tpfx (cat pfx "xjtbl_"))
+             (apfx (cat pfx "xjta_"))
+             (dpfx (cat pfx "xjtd_"))
+             (addr-refs (xa-acr-cfg-addr-refs insts (map)))
              (cold-map (xa-acr-cfg-scan-cold-stubs insts addr-refs (map)))
              (dec-b (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)))
-             (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b))
+             (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b tpfx))
              (raw-blks (car sr))
              (lbl-map (cdr sr))
              (raw-vec (xa-air-list-to-vec raw-blks))
              (nb (len raw-vec)))
         (if (fx<= nb 0)
           (error (cat "acr-cfg: no machine blocks for " fn-name))
-          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name nil nil nil))
+          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name apfx dpfx nil nil nil))
                  (icnt-v (nth 0 rr))
                  (succs-v (nth 1 rr))
                  (ext-v (nth 2 rr))
                  (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
-                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
-                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs nil))
+                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name apfx dpfx))
+                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs apfx dpfx nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                        "acr-cfg: poll-free cycle detected in ")))
             (if (fx> mx 100000)
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
+
+;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+;; r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
+;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map r15-p)
+  (xa-acr-verify-post-ra-cfg-norm-pfx fn-name insts jtbl-map r15-p ""))
 
 ;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 (def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)

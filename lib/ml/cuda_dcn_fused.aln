@@ -1,0 +1,773 @@
+;;; lib/ml/cuda_dcn_fused.aln -- Fused DCN Cross-Net forward and backward GPU-IR kernels.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Fuses the post-GEMM DCN cross-network epilogue:
+;;;   Forward:  out[r, c] = act(x0[r, c] * (y[r, c] + bias[c]) + x[r, c])
+;;;   Backward: dy[r, c] = d_out[r, c] * x0[r, c]  (d_out is the pre-activation gradient)
+;;;             dx0[r, c] = (+= if accum-dx0) d_out[r, c] * (y[r, c] + bias[c])
+;;;             dx[r, c] = d_out[r, c] (optional)
+;;;             db_partial[s, c] = sum_{r in tile s} dy[r, c]  (deterministic 2D split-row)
+;;; Supports f32, bf16, and f16. Uses dual-u64 (128-bit/thread) coalesced accesses on aligned 16-bit
+;;; widths and 4x f32/thread coalesced accesses on f32. Alien GPU IR accesses 16-bit buffers via
+;;; 4-byte-aligned u32 words (device allocations are 4-byte padded); odd-numel tail writes use
+;;; race-free masked RMW on the final u32 word to preserve the upper 16 bits past n.
+
+(module ml.cuda_dcn_fused
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (export dcn-dt-ok-p dcn-act-ok-p dcn-vec8-p dcn-odd-half-p dcn-f32-2d-p
+          dcn-cross-fwd-ast dcn-cross-fwd-grid dcn-cross-fwd-block
+          dcn-bwd-splits dcn-bwd-tile-rows
+          dcn-cross-bwd-ast dcn-cross-bwd-grid dcn-cross-bwd-block
+          dcn-cross-bwd-dbias-odd-ast dcn-cross-bwd-dbias-odd-grid dcn-cross-bwd-dbias-odd-block
+          dcn-cross-bwd-dbias-final-ast dcn-cross-bwd-dbias-final-grid dcn-cross-bwd-dbias-final-block
+          dcn-kernel-verified)
+
+  ;; True when dt is a supported DCN element dtype (f32, bf16, or f16).
+  (def dcn-dt-ok-p ((dt any)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when act is a supported fused activation (none, relu, or silu).
+  (def dcn-act-ok-p ((act any)) -> bool
+    (or (eq act 'none) (eq act 'relu) (eq act 'silu)))
+
+  ;; Fails closed when dt is not a supported DCN dtype.
+  (def- assert-dt! ((who str) (dt sym)) -> bool
+    (if (dcn-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Fails closed when act is not a supported DCN activation.
+  (def- assert-act! ((who str) (act sym)) -> bool
+    (if (dcn-act-ok-p act) t (error (cat who ": unsupported activation " (str act)))))
+
+  ;; True when dt is a 16-bit float dtype.
+  (def- half-dt-p ((dt sym)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Fails closed when dt is not a 16-bit float dtype (bf16 or f16).
+  (def- assert-half-dt! ((who str) (dt sym)) -> bool
+    (if (half-dt-p dt) t (error (cat who ": requires 16-bit dtype (bf16 or f16), got " (str dt)))))
+
+  ;; True when (dt, cols) takes the dual-u64 (128-bit/thread, 8 halves/thread) coalesced fast path.
+  (def dcn-vec8-p ((dt sym) (cols i64)) -> bool
+    (and (half-dt-p dt) (fx> cols 0) (fx= (fxmod cols 4) 0)))
+
+  ;; True when (dt, cols) is 16-bit with an odd column count (backward splits dbias into a read-only pass).
+  (def dcn-odd-half-p ((dt sym) (cols i64)) -> bool
+    (and (half-dt-p dt) (fx> cols 0) (fx= (fxmod cols 2) 1)))
+
+  ;; True when f32 forward uses the 2D 8-warp bias-hoisted kernel (cols >= 128); narrower widths use the 1D flat kernel.
+  (def dcn-f32-2d-p ((cols i64)) -> bool
+    (fx>= cols 128))
+
+  ;; Interns a symbol from prefix and integer suffix.
+  (def- nm ((pre str) (k i64)) -> sym
+    (sym (cat pre (str k))))
+
+  ;; Integer ceiling division for positive a and b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Extracts low (j=0) or high (j=1) u32 sub-word from a packed u64 word.
+  (def- sub32 ((w any) (j i64)) -> any
+    (if (fx= j 0) `(cast u32 ,w) `(cast u32 (shr ,w (cast u64 32)))))
+
+  ;; Widens low (hi=nil) or high (hi=t) 16-bit half of a u32 word to f32.
+  (def- widen-u32 ((dt sym) (w any) (hi bool)) -> any
+    (let ((bits (if hi `(shr ,w (cast u32 16)) w)))
+      (if (eq dt 'bf16) `(bf16-u32-to-f32 ,bits) `(f16-u32-to-f32 ,bits))))
+
+  ;; Widens half h (0..3) of a packed u64 word to f32.
+  (def- widen-u64 ((dt sym) (w any) (h i64)) -> any
+    (widen-u32 dt (sub32 w (fx/ h 2)) (fx= (fxmod h 2) 1)))
+
+  ;; Rounds an f32 expression to the low 16 bits of a u32 in dt.
+  (def- narrow-u32 ((dt sym) (e any)) -> any
+    (if (eq dt 'bf16) `(f32-to-bf16-u32 ,e) `(f32-to-f16-u32 ,e)))
+
+  ;; Packs two f32 expressions into one u32 word of dt.
+  (def- pack-u32 ((dt sym) (a any) (b any)) -> any
+    `(bit-or ,(narrow-u32 dt a) (shl ,(narrow-u32 dt b) (cast u32 16))))
+
+  ;; Packs four f32 expressions into one u64 word of dt.
+  (def- pack-u64 ((dt sym) (a any) (b any) (c any) (d any)) -> any
+    `(bit-or (cast u64 ,(pack-u32 dt a b))
+             (shl (cast u64 ,(pack-u32 dt c d)) (cast u64 32))))
+
+  ;; Emits a race-free masked store of low 16 bits into dst[wi], preserving the upper 16 bits past n.
+  ;; Alien GPU IR accesses 16-bit buffers via 4-byte-aligned u32 words (device allocs are 4-byte padded).
+  (def- put-u32-lo-preserve ((dt sym) (dst sym) (wi any) (v0 any)) -> any
+    `(put! ,dst ,wi
+           (bit-or (shl (shr (at ,dst ,wi) (cast u32 16)) (cast u32 16))
+                   (bit-and ,(narrow-u32 dt v0) (cast u32 65535)))))
+
+  ;; Loads element idx of a 16-bit slice viewed as u32 words and widens it to f32.
+  (def- load-half-u32 ((dt sym) (s sym) (idx any)) -> any
+    (let ((bits `(shr (at ,s (shr ,idx 1)) (cast u32 (shl (bit-and ,idx 1) 4)))))
+      (if (eq dt 'bf16) `(bf16-u32-to-f32 ,bits) `(f16-u32-to-f32 ,bits))))
+
+  ;; Applies optional activation (none, relu, or branch-safe silu) to an f32 expression.
+  (def- act-expr ((act sym) (v any)) -> any
+    (cond
+      ((eq act 'relu) `(max ,v 0.0))
+      ((eq act 'silu)
+       `(let ((av f32 ,v))
+          (* av (if (>= av 0.0)
+                  (/ 1.0 (+ 1.0 (exp2-approx (* (- av) 1.4426950408889634))))
+                  (let ((ae f32 (exp2-approx (* av 1.4426950408889634))))
+                    (/ ae (+ 1.0 ae)))))))
+      (t v)))
+
+  ;; Computes one scalar DCN cross forward element: act(fma(x0, y + b, x)) or act(fma(x0, y, x)).
+  (def- cross-fwd-elem ((biased bool) (act sym) (x0v any) (yv any) (bv any) (xv any)) -> any
+    (act-expr act (if biased `(fma ,x0v (+ ,yv ,bv) ,xv) `(fma ,x0v ,yv ,xv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward: dual-u64 (128-bit/thread = 8 halves/thread) coalesced bf16 / f16 kernel (cols % 4 == 0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one u64 word (4 halves) of DCN cross forward at word index w and bias word cw.
+  (def- fwd-u64-word ((dt sym) (biased bool) (act sym) (w any) (cw any)) -> any
+    (let* ((bbind (if biased (list `(bw u64 (at bias ,cw))) nil))
+           (h0 (cross-fwd-elem biased act (widen-u64 dt 'x0w 0) (widen-u64 dt 'yw 0)
+                               (if biased (widen-u64 dt 'bw 0) nil) (widen-u64 dt 'xw 0)))
+           (h1 (cross-fwd-elem biased act (widen-u64 dt 'x0w 1) (widen-u64 dt 'yw 1)
+                               (if biased (widen-u64 dt 'bw 1) nil) (widen-u64 dt 'xw 1)))
+           (h2 (cross-fwd-elem biased act (widen-u64 dt 'x0w 2) (widen-u64 dt 'yw 2)
+                               (if biased (widen-u64 dt 'bw 2) nil) (widen-u64 dt 'xw 2)))
+           (h3 (cross-fwd-elem biased act (widen-u64 dt 'x0w 3) (widen-u64 dt 'yw 3)
+                               (if biased (widen-u64 dt 'bw 3) nil) (widen-u64 dt 'xw 3))))
+      `(let* ((x0w u64 (at x0 ,w)) (yw u64 (at y ,w)) (xw u64 (at x ,w)) ,@bbind)
+         (put! out ,w ,(pack-u64 dt h0 h1 h2 h3)))))
+
+  ;; Builds the dual-u64 (128-bit/thread) coalesced bf16/f16 forward kernel for cols % 4 == 0.
+  (def- fwd-vec8-ast ((dt sym) (biased bool) (act sym)) -> any
+    (let* ((kname (sym (cat "dcn_cross_fwd_vec8_" (str dt) (if biased "_b_" "_nb_") (str act))))
+           (params (append '((x0 (slice u64 global)) (y (slice u64 global)))
+                           (if biased '((bias (slice u64 global))) nil)
+                           '((x (slice u64 global)) (out (slice u64 global mut)) (rows i32) (cols i32))))
+           (step0 (fwd-u64-word dt biased act 'w0 'cw0))
+           (step1 (fwd-u64-word dt biased act 'w1 'cw1)))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (qw i64 (shr d 2))
+                (total i64 (* (cast i64 rows) qw))
+                (tid i64 (cast i64 (tid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) 512))
+                (base i64 (* (cast i64 (bid-x)) 512)))
+           (while (< base total)
+             (let* ((w0 i64 (+ base tid))
+                    (w1 i64 (+ w0 256)))
+               (if (< w1 total)
+                 (let* ((cw0 i64 ,(if biased '(% w0 qw) 0))
+                        (cw1 i64 ,(if biased '(% w1 qw) 0)))
+                   ,step0
+                   ,step1)
+                 (if (< w0 total)
+                   (let ((cw0 i64 ,(if biased '(% w0 qw) 0)))
+                     ,step0))))
+             (set! base (+ base stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward: tail-safe u32 bf16 / f16 kernel (arbitrary cols, masked odd tail)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the tail-safe u32 bf16/f16 forward kernel for arbitrary (including odd) cols.
+  (def- fwd-u32-ast ((dt sym) (biased bool) (act sym)) -> any
+    (let* ((kname (sym (cat "dcn_cross_fwd_u32_" (str dt) (if biased "_b_" "_nb_") (str act))))
+           (params (append '((x0 (slice u32 global)) (y (slice u32 global)))
+                           (if biased '((bias (slice u32 global))) nil)
+                           '((x (slice u32 global)) (out (slice u32 global mut)) (rows i32) (cols i32))))
+           (b0 (if biased (load-half-u32 dt 'bias 'c0) nil))
+           (b1 (if biased (load-half-u32 dt 'bias 'c1) nil))
+           (o0 (cross-fwd-elem biased act (widen-u32 dt 'x0w nil) (widen-u32 dt 'yw nil) b0 (widen-u32 dt 'xw nil)))
+           (o1 (cross-fwd-elem biased act (widen-u32 dt 'x0w t) (widen-u32 dt 'yw t) b1 (widen-u32 dt 'xw t))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (n i64 (* (cast i64 rows) d))
+                (nw i64 (shr (+ n 1) 1))
+                (stride i64 (* (cast i64 (gdim-x)) 256))
+                (wi i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+           (while (< wi nw)
+             (let* ((e0 i64 (shl wi 1))
+                    (e1 i64 (+ e0 1))
+                    (c0 i64 (% e0 d))
+                    (x0w u32 (at x0 wi)) (yw u32 (at y wi)) (xw u32 (at x wi))
+                    (v0 f32 ,o0))
+               (if (< e1 n)
+                 (let* ((c1 i64 (if (= (+ c0 1) d) 0 (+ c0 1)))
+                        (v1 f32 ,o1))
+                   (put! out wi ,(pack-u32 dt 'v0 'v1)))
+                 ,(put-u32-lo-preserve dt 'out 'wi 'v0)))
+             (set! wi (+ wi stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward: 1D flat 4x f32/thread coalesced kernel (narrow cols < 128)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one f32 element of 1D flat DCN cross forward at flat index idx.
+  (def- fwd-f32-flat-elem ((biased bool) (act sym) (idx any)) -> any
+    (let ((bv (if biased `(at bias (% ,idx d)) nil)))
+      `(put! out ,idx ,(cross-fwd-elem biased act `(at x0 ,idx) `(at y ,idx) bv `(at x ,idx)))))
+
+  ;; Builds the 1D flat 4x-unrolled f32 forward kernel (cols < 128, full warp utilization on narrow widths).
+  (def- fwd-f32-flat-ast ((biased bool) (act sym)) -> any
+    (let* ((kname (sym (cat "dcn_cross_fwd_f32_flat" (if biased "_b_" "_nb_") (str act))))
+           (params (append '((x0 (slice f32 global)) (y (slice f32 global)))
+                           (if biased '((bias (slice f32 global))) nil)
+                           '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32)))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (n i64 (* (cast i64 rows) d))
+                (tid i64 (cast i64 (tid-x)))
+                (stride i64 (* (cast i64 (gdim-x)) 1024))
+                (base i64 (* (cast i64 (bid-x)) 1024)))
+           (while (< base n)
+             (let* ((i0 i64 (+ base tid)) (i1 i64 (+ i0 256))
+                    (i2 i64 (+ i0 512)) (i3 i64 (+ i0 768)))
+               (if (< i3 n)
+                 (progn ,(fwd-f32-flat-elem biased act 'i0) ,(fwd-f32-flat-elem biased act 'i1)
+                        ,(fwd-f32-flat-elem biased act 'i2) ,(fwd-f32-flat-elem biased act 'i3))
+                 (progn (if (< i0 n) ,(fwd-f32-flat-elem biased act 'i0))
+                        (if (< i1 n) ,(fwd-f32-flat-elem biased act 'i1))
+                        (if (< i2 n) ,(fwd-f32-flat-elem biased act 'i2)))))
+             (set! base (+ base stride)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward: 8-warp (4x f32/thread coalesced, bias-hoisted, zero-modulo) f32 kernel (cols >= 128)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one f32 column strip k (0..3) of DCN cross forward at (+ rbase ck) using hoisted bias bk.
+  (def- fwd-f32-strip ((biased bool) (act sym) (k i64)) -> any
+    (let ((idx `(+ rbase ,(nm "c" k)))
+          (bv (if biased (nm "b" k) nil)))
+      `(put! out ,idx ,(cross-fwd-elem biased act `(at x0 ,idx) `(at y ,idx) bv `(at x ,idx)))))
+
+  ;; Emits 4 batched f32 column strips (c0..c3) of DCN cross forward at row base rbase, issuing all 12 loads before stores.
+  (def- fwd-f32-row4 ((biased bool) (act sym)) -> any
+    `(let* ((i0 i64 (+ rbase c0)) (i1 i64 (+ rbase c1)) (i2 i64 (+ rbase c2)) (i3 i64 (+ rbase c3))
+            (a0 f32 (at x0 i0)) (y0 f32 (at y i0)) (x0v f32 (at x i0))
+            (a1 f32 (at x0 i1)) (y1 f32 (at y i1)) (x1v f32 (at x i1))
+            (a2 f32 (at x0 i2)) (y2 f32 (at y i2)) (x2v f32 (at x i2))
+            (a3 f32 (at x0 i3)) (y3 f32 (at y i3)) (x3v f32 (at x i3)))
+       (put! out i0 ,(cross-fwd-elem biased act 'a0 'y0 (if biased 'b0 nil) 'x0v))
+       (put! out i1 ,(cross-fwd-elem biased act 'a1 'y1 (if biased 'b1 nil) 'x1v))
+       (put! out i2 ,(cross-fwd-elem biased act 'a2 'y2 (if biased 'b2 nil) 'x2v))
+       (put! out i3 ,(cross-fwd-elem biased act 'a3 'y3 (if biased 'b3 nil) 'x3v))))
+
+  ;; Builds the 8-warp (256 threads = 128 cols/block, 4x f32/thread coalesced, hoisted bias, zero modulo) f32 forward kernel.
+  (def- fwd-f32-2d-ast ((biased bool) (act sym)) -> any
+    (let* ((kname (sym (cat "dcn_cross_fwd_f32_2d" (if biased "_b_" "_nb_") (str act))))
+           (params (append '((x0 (slice f32 global)) (y (slice f32 global)))
+                           (if biased '((bias (slice f32 global))) nil)
+                           '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32))))
+           (bhoist (if biased '((b0 f32 (if (< c0 d) (at bias c0) 0.0))
+                                (b1 f32 (if (< c1 d) (at bias c1) 0.0))
+                                (b2 f32 (if (< c2 d) (at bias c2) 0.0))
+                                (b3 f32 (if (< c3 d) (at bias c3) 0.0))) nil)))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (d8 i64 (shl d 3))
+                (tid32 i32 (tid-x))
+                (lane32 i32 (bit-and tid32 31))
+                (warp32 i32 (shr tid32 5))
+                (c0 i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 lane32)))
+                (c1 i64 (+ c0 32)) (c2 i64 (+ c0 64)) (c3 i64 (+ c0 96))
+                (tr i64 (div-ceil (cast i64 rows) (cast i64 (gdim-y))))
+                (rstart i64 (* (cast i64 (bid-y)) tr))
+                (rend i64 (min (+ rstart tr) (cast i64 rows)))
+                ,@bhoist
+                (row i64 (+ rstart (cast i64 warp32)))
+                (rbase i64 (* row d)))
+           (if (< c3 d)
+             (while (< row rend)
+               ,(fwd-f32-row4 biased act)
+               (set! row (+ row 8))
+               (set! rbase (+ rbase d8)))
+             (while (< row rend)
+               (if (< c0 d) ,(fwd-f32-strip biased act 0))
+               (if (< c1 d) ,(fwd-f32-strip biased act 1))
+               (if (< c2 d) ,(fwd-f32-strip biased act 2))
+               (set! row (+ row 8))
+               (set! rbase (+ rbase d8))))))))
+
+  ;; Selects and builds the optimal DCN cross forward kernel AST for (dt, biased, act, cols).
+  (def dcn-cross-fwd-ast ((dt sym) (biased bool) (act sym) (cols i64)) -> any
+    (let ((_dt (assert-dt! "dcn-cross-fwd-ast" dt))
+          (_act (assert-act! "dcn-cross-fwd-ast" act)))
+      (cond
+        ((and (eq dt 'f32) (dcn-f32-2d-p cols)) (fwd-f32-2d-ast biased act))
+        ((eq dt 'f32) (fwd-f32-flat-ast biased act))
+        ((dcn-vec8-p dt cols) (fwd-vec8-ast dt biased act))
+        (t (fwd-u32-ast dt biased act)))))
+
+  ;; Returns the grid dimensions (gx gy 1) for dcn-cross-fwd-ast (2D row-tiled for f32 cols >= 128, 1D otherwise).
+  (def dcn-cross-fwd-grid ((dt sym) (rows i64) (cols i64)) -> (list i64)
+    (let* ((_dt (assert-dt! "dcn-cross-fwd-grid" dt)))
+      (if (and (eq dt 'f32) (dcn-f32-2d-p cols))
+        (let* ((gx0 (ceil-div cols 128))
+               (gx (if (fx< gx0 1) 1 gx0))
+               (gy0 (dcn-bwd-splits rows cols))
+               (gy-rows (ceil-div rows 64))
+               (gy1 (if (fx> gy-rows gy0) gy-rows gy0))
+               (gy (cond ((fx> gy1 65535) 65535) ((fx< gy1 1) 1) (t gy1))))
+          (list gx gy 1))
+        (let* ((n (fx* rows cols))
+               (raw (cond
+                      ((eq dt 'f32) (ceil-div n 1024))
+                      ((dcn-vec8-p dt cols) (ceil-div (fx* rows (fx/ cols 4)) 512))
+                      (t (ceil-div (fx/ (fx+ n 1) 2) 256))))
+               (gx (cond ((fx> raw 65535) 65535) ((fx< raw 1) 1) (t raw))))
+          (list gx 1 1)))))
+
+  ;; Returns the block dimensions (256 1 1) for dcn-cross-fwd-ast.
+  (def dcn-cross-fwd-block () -> (list i64)
+    '(256 1 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Backward: deterministic 2D split-row geometry
+  ;; ---------------------------------------------------------------------------
+
+  ;; Chooses deterministic split-row tile count S in [1, 128] for high A100 SM occupancy & fast Stage 2.
+  (def dcn-bwd-splits ((rows i64) (cols i64)) -> i64
+    (if (fx<= rows 1) 1
+      (let* ((gx (let ((c (ceil-div cols 128))) (if (fx< c 1) 1 c)))
+             (want (ceil-div 512 gx))
+             (cap-rows (ceil-div rows 16))
+             (s0 (if (fx< want cap-rows) want cap-rows))
+             (s1 (if (fx> s0 128) 128 s0)))
+        (if (fx< s1 1) 1 s1))))
+
+  ;; Returns rows per split tile for (rows, splits).
+  (def dcn-bwd-tile-rows ((rows i64) (splits i64)) -> i64
+    (let ((tr (ceil-div rows (if (fx< splits 1) 1 splits))))
+      (if (fx< tr 1) 1 tr)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Backward: dual-u64 (128-bit/thread = 8 cols/thread) coalesced bf16 / f16 kernel (cols % 4 == 0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the backward parameter list for storage type sty (u64, u32, or f32).
+  (def- bwd-params ((sty sym) (biased bool) (write-dx bool) (with-db bool)) -> (list any)
+    (append `((d_out (slice ,sty global)) (x0 (slice ,sty global)) (y (slice ,sty global)))
+            (if biased `((bias (slice ,sty global))) nil)
+            `((dy (slice ,sty global mut)) (dx0 (slice ,sty global mut)))
+            (if write-dx `((dx (slice ,sty global mut))) nil)
+            (if with-db '((db_part (slice f32 global mut))) nil)
+            (if with-db '((rows i32) (cols i32) (tile_rows i32)) '((rows i32) (cols i32)))))
+
+  ;; Emits 4 widened f32 bindings for bias word cw (1 u64 = 4 halves per lane).
+  (def- bwd-hoist-bias-u64 ((dt sym)) -> (list any)
+    (list `(bw u64 (if (< cw qw) (at bias cw) (cast u64 0)))
+          `(b0 f32 ,(widen-u64 dt 'bw 0))
+          `(b1 f32 ,(widen-u64 dt 'bw 1))
+          `(b2 f32 ,(widen-u64 dt 'bw 2))
+          `(b3 f32 ,(widen-u64 dt 'bw 3))))
+
+  ;; Emits one u64 word (4 halves) of fused DCN backward at global word idx.
+  (def- bwd-u64-row ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool) (idx any)) -> any
+    (let* ((ox (if accum-dx0 (list `(oxw u64 (at dx0 ,idx))) nil))
+           (dy0 `(* ,(widen-u64 dt 'dow 0) ,(widen-u64 dt 'x0w 0)))
+           (dy1 `(* ,(widen-u64 dt 'dow 1) ,(widen-u64 dt 'x0w 1)))
+           (dy2 `(* ,(widen-u64 dt 'dow 2) ,(widen-u64 dt 'x0w 2)))
+           (dy3 `(* ,(widen-u64 dt 'dow 3) ,(widen-u64 dt 'x0w 3)))
+           (yb0 (if biased `(+ ,(widen-u64 dt 'yw 0) b0) (widen-u64 dt 'yw 0)))
+           (yb1 (if biased `(+ ,(widen-u64 dt 'yw 1) b1) (widen-u64 dt 'yw 1)))
+           (yb2 (if biased `(+ ,(widen-u64 dt 'yw 2) b2) (widen-u64 dt 'yw 2)))
+           (yb3 (if biased `(+ ,(widen-u64 dt 'yw 3) b3) (widen-u64 dt 'yw 3)))
+           (dx0-0 (if accum-dx0 `(fma ,(widen-u64 dt 'dow 0) ,yb0 ,(widen-u64 dt 'oxw 0)) `(* ,(widen-u64 dt 'dow 0) ,yb0)))
+           (dx0-1 (if accum-dx0 `(fma ,(widen-u64 dt 'dow 1) ,yb1 ,(widen-u64 dt 'oxw 1)) `(* ,(widen-u64 dt 'dow 1) ,yb1)))
+           (dx0-2 (if accum-dx0 `(fma ,(widen-u64 dt 'dow 2) ,yb2 ,(widen-u64 dt 'oxw 2)) `(* ,(widen-u64 dt 'dow 2) ,yb2)))
+           (dx0-3 (if accum-dx0 `(fma ,(widen-u64 dt 'dow 3) ,yb3 ,(widen-u64 dt 'oxw 3)) `(* ,(widen-u64 dt 'dow 3) ,yb3)))
+           (db-upd (if biased
+                     '((set! db0 (+ db0 dyv0)) (set! db1 (+ db1 dyv1))
+                       (set! db2 (+ db2 dyv2)) (set! db3 (+ db3 dyv3)))
+                     nil))
+           (dx-st (if write-dx (list `(put! dx ,idx dow)) nil)))
+      `(let* ((dow u64 (at d_out ,idx)) (x0w u64 (at x0 ,idx)) (yw u64 (at y ,idx)) ,@ox
+              (dyv0 f32 ,dy0) (dyv1 f32 ,dy1) (dyv2 f32 ,dy2) (dyv3 f32 ,dy3))
+         ,@db-upd
+         (put! dy ,idx ,(pack-u64 dt 'dyv0 'dyv1 'dyv2 'dyv3))
+         (put! dx0 ,idx ,(pack-u64 dt dx0-0 dx0-1 dx0-2 dx0-3))
+         ,@dx-st)))
+
+  ;; Fixed-order 8-warp shared-memory reduction of one lane accumulator component h (0..3).
+  (def- bwd-smem-fold ((h i64)) -> any
+    (let ((off `(+ (shl lane32 2) ,h)))
+      `(+ (+ (+ (shared-at sm ,off) (shared-at sm (+ ,off 128)))
+             (+ (shared-at sm (+ ,off 256)) (shared-at sm (+ ,off 384))))
+          (+ (+ (shared-at sm (+ ,off 512)) (shared-at sm (+ ,off 640)))
+             (+ (shared-at sm (+ ,off 768)) (shared-at sm (+ ,off 896)))))))
+
+  ;; Builds the fused 8-warp (256 threads = 128 cols/block, 2x row-unrolled dual-u64 coalesced) backward kernel.
+  (def- bwd-vec8-ast ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool)) -> any
+    (let* ((kname (sym (cat "dcn_cross_bwd_vec8_" (str dt) (if biased "_b" "_nb")
+                            (if accum-dx0 "_acc" "") (if write-dx "_dx" ""))))
+           (bhoist (if biased (bwd-hoist-bias-u64 dt) nil))
+           (dbinit (if biased '((db0 f32 0.0) (db1 f32 0.0) (db2 f32 0.0) (db3 f32 0.0)) nil))
+           (hdr (if biased '(:block (256 1 1) :smem ((sm f32 1024))) '(:block (256 1 1))))
+           (tr-expr (if biased '(cast i64 tile_rows) '(div-ceil (cast i64 rows) (cast i64 (gdim-y))))))
+      `(def-kernel ,kname ,(bwd-params 'u64 biased write-dx biased)
+         ,hdr
+         (let* ((d i64 (cast i64 cols))
+                (qw i64 (shr d 2))
+                (q8 i64 (shl qw 3)) (q16 i64 (shl qw 4))
+                (tid32 i32 (tid-x))
+                (lane32 i32 (bit-and tid32 31))
+                (warp32 i32 (shr tid32 5))
+                (cw i64 (+ (* (cast i64 (bid-x)) 32) (cast i64 lane32)))
+                (s i64 (cast i64 (bid-y)))
+                (tr i64 ,tr-expr)
+                (rstart i64 (* s tr))
+                (rend i64 (min (+ rstart tr) (cast i64 rows)))
+                ,@bhoist ,@dbinit
+                (row i64 (+ rstart (cast i64 warp32)))
+                (idx i64 (+ (* row qw) cw)))
+           (if (< cw qw)
+             (progn
+               (while (< (+ row 8) rend)
+                 ,(bwd-u64-row dt biased accum-dx0 write-dx 'idx)
+                 ,(bwd-u64-row dt biased accum-dx0 write-dx '(+ idx q8))
+                 (set! row (+ row 16))
+                 (set! idx (+ idx q16)))
+               (if (< row rend)
+                 ,(bwd-u64-row dt biased accum-dx0 write-dx 'idx))))
+           ,@(if biased
+               `((let ((sb i32 (+ (shl warp32 7) (shl lane32 2))))
+                   (shared-put! sm sb db0) (shared-put! sm (+ sb 1) db1)
+                   (shared-put! sm (+ sb 2) db2) (shared-put! sm (+ sb 3) db3))
+                 (sync-threads)
+                 (if (and (= warp32 0) (< cw qw))
+                   (let ((po i64 (+ (* s d) (shl cw 2))))
+                     (put! db_part po ,(bwd-smem-fold 0))
+                     (put! db_part (+ po 1) ,(bwd-smem-fold 1))
+                     (put! db_part (+ po 2) ,(bwd-smem-fold 2))
+                     (put! db_part (+ po 3) ,(bwd-smem-fold 3)))))
+               nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Backward: 8-warp paired-u32 coalesced kernel (cols % 4 == 2, even 16-bit widths)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one u32 word (2 halves) of fused DCN backward at global word idx using bias/db pair k (0 or 2).
+  (def- bwd-u32-word ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool) (idx any) (k i64)) -> any
+    (let* ((ox (if accum-dx0 (list `(oxw u32 (at dx0 ,idx))) nil))
+           (ba (nm "b" k)) (bb (nm "b" (fx+ k 1)))
+           (da (nm "db" k)) (db (nm "db" (fx+ k 1)))
+           (yb0 (if biased `(+ ,(widen-u32 dt 'yw nil) ,ba) (widen-u32 dt 'yw nil)))
+           (yb1 (if biased `(+ ,(widen-u32 dt 'yw t) ,bb) (widen-u32 dt 'yw t)))
+           (dx0-0 (if accum-dx0 `(fma ,(widen-u32 dt 'dow nil) ,yb0 ,(widen-u32 dt 'oxw nil)) `(* ,(widen-u32 dt 'dow nil) ,yb0)))
+           (dx0-1 (if accum-dx0 `(fma ,(widen-u32 dt 'dow t) ,yb1 ,(widen-u32 dt 'oxw t)) `(* ,(widen-u32 dt 'dow t) ,yb1))))
+      `(let* ((dow u32 (at d_out ,idx)) (x0w u32 (at x0 ,idx)) (yw u32 (at y ,idx)) ,@ox
+              (dy0 f32 (* ,(widen-u32 dt 'dow nil) ,(widen-u32 dt 'x0w nil)))
+              (dy1 f32 (* ,(widen-u32 dt 'dow t) ,(widen-u32 dt 'x0w t))))
+         ,@(if biased `((set! ,da (+ ,da dy0)) (set! ,db (+ ,db dy1))) nil)
+         (put! dy ,idx ,(pack-u32 dt 'dy0 'dy1))
+         (put! dx0 ,idx ,(pack-u32 dt dx0-0 dx0-1))
+         ,@(if write-dx (list `(put! dx ,idx dow)) nil))))
+
+  ;; Hoists 4 f32 bias values from two u32 words (cw0, cw1) for the 8-warp even-width backward kernel.
+  (def- bwd-hoist-bias-u32-pair ((dt sym)) -> (list any)
+    (list `(bw0 u32 (if (< cw0 hw) (at bias cw0) (cast u32 0)))
+          `(bw1 u32 (if (< cw1 hw) (at bias cw1) (cast u32 0)))
+          `(b0 f32 ,(widen-u32 dt 'bw0 nil)) `(b1 f32 ,(widen-u32 dt 'bw0 t))
+          `(b2 f32 ,(widen-u32 dt 'bw1 nil)) `(b3 f32 ,(widen-u32 dt 'bw1 t))))
+
+  ;; Builds the fused 8-warp (256 threads = 128 cols/block, 2x paired-u32 coalesced) even-width backward kernel.
+  (def- bwd-u32-even-ast ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool)) -> any
+    (let* ((kname (sym (cat "dcn_cross_bwd_u32_" (str dt) (if biased "_b" "_nb")
+                            (if accum-dx0 "_acc" "") (if write-dx "_dx" ""))))
+           (bhoist (if biased (bwd-hoist-bias-u32-pair dt) nil))
+           (dbinit (if biased '((db0 f32 0.0) (db1 f32 0.0) (db2 f32 0.0) (db3 f32 0.0)) nil))
+           (hdr (if biased '(:block (256 1 1) :smem ((sm f32 1024))) '(:block (256 1 1))))
+           (tr-expr (if biased '(cast i64 tile_rows) '(div-ceil (cast i64 rows) (cast i64 (gdim-y))))))
+      `(def-kernel ,kname ,(bwd-params 'u32 biased write-dx biased)
+         ,hdr
+         (let* ((d i64 (cast i64 cols))
+                (hw i64 (shr d 1))
+                (h8 i64 (shl hw 3)) (h16 i64 (shl hw 4))
+                (tid32 i32 (tid-x))
+                (lane32 i32 (bit-and tid32 31))
+                (warp32 i32 (shr tid32 5))
+                (cw0 i64 (+ (* (cast i64 (bid-x)) 64) (cast i64 lane32)))
+                (cw1 i64 (+ cw0 32))
+                (s i64 (cast i64 (bid-y)))
+                (tr i64 ,tr-expr)
+                (rstart i64 (* s tr))
+                (rend i64 (min (+ rstart tr) (cast i64 rows)))
+                ,@bhoist ,@dbinit
+                (row i64 (+ rstart (cast i64 warp32)))
+                (idx0 i64 (+ (* row hw) cw0))
+                (idx1 i64 (+ idx0 32)))
+           (if (< cw1 hw)
+             (progn
+               (while (< (+ row 8) rend)
+                 ,(bwd-u32-word dt biased accum-dx0 write-dx 'idx0 0)
+                 ,(bwd-u32-word dt biased accum-dx0 write-dx 'idx1 2)
+                 ,(bwd-u32-word dt biased accum-dx0 write-dx '(+ idx0 h8) 0)
+                 ,(bwd-u32-word dt biased accum-dx0 write-dx '(+ idx1 h8) 2)
+                 (set! row (+ row 16))
+                 (set! idx0 (+ idx0 h16))
+                 (set! idx1 (+ idx1 h16)))
+               (if (< row rend)
+                 (progn
+                   ,(bwd-u32-word dt biased accum-dx0 write-dx 'idx0 0)
+                   ,(bwd-u32-word dt biased accum-dx0 write-dx 'idx1 2))))
+             (if (< cw0 hw)
+               (while (< row rend)
+                 ,(bwd-u32-word dt biased accum-dx0 write-dx 'idx0 0)
+                 (set! row (+ row 8))
+                 (set! idx0 (+ idx0 h8)))))
+           ,@(if biased
+               `((let ((sb i32 (+ (shl warp32 7) (shl lane32 2))))
+                   (shared-put! sm sb db0) (shared-put! sm (+ sb 1) db1)
+                   (shared-put! sm (+ sb 2) db2) (shared-put! sm (+ sb 3) db3))
+                 (sync-threads)
+                 (if (= warp32 0)
+                   (let ((pbase i64 (* s d)))
+                     (if (< cw0 hw)
+                       (let ((p0 i64 (+ pbase (shl cw0 1))))
+                         (put! db_part p0 ,(bwd-smem-fold 0))
+                         (put! db_part (+ p0 1) ,(bwd-smem-fold 1))))
+                     (if (< cw1 hw)
+                       (let ((p1 i64 (+ pbase (shl cw1 1))))
+                         (put! db_part p1 ,(bwd-smem-fold 2))
+                         (put! db_part (+ p1 1) ,(bwd-smem-fold 3)))))))
+               nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Backward: race-free odd-cols 16-bit elementwise (masked odd tail) + split-row dbias
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the race-free 1D u32 backward kernel (dy, dx0, optional dx) for odd 16-bit cols.
+  (def- bwd-u32-odd-ast ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool)) -> any
+    (let* ((kname (sym (cat "dcn_cross_bwd_odd_" (str dt) (if biased "_b" "_nb")
+                            (if accum-dx0 "_acc" "") (if write-dx "_dx" ""))))
+           (ox (if accum-dx0 (list `(oxw u32 (at dx0 wi))) nil))
+           (b0 (if biased (load-half-u32 dt 'bias 'c0) nil))
+           (b1 (if biased (load-half-u32 dt 'bias 'c1) nil))
+           (yb0 (if biased `(+ ,(widen-u32 dt 'yw nil) ,b0) (widen-u32 dt 'yw nil)))
+           (yb1 (if biased `(+ ,(widen-u32 dt 'yw t) ,b1) (widen-u32 dt 'yw t)))
+           (dx0-0 (if accum-dx0 `(fma ,(widen-u32 dt 'dow nil) ,yb0 ,(widen-u32 dt 'oxw nil)) `(* ,(widen-u32 dt 'dow nil) ,yb0)))
+           (dx0-1 (if accum-dx0 `(fma ,(widen-u32 dt 'dow t) ,yb1 ,(widen-u32 dt 'oxw t)) `(* ,(widen-u32 dt 'dow t) ,yb1))))
+      `(def-kernel ,kname ,(bwd-params 'u32 biased write-dx nil)
+         (:block (256 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (n i64 (* (cast i64 rows) d))
+                (nw i64 (shr (+ n 1) 1))
+                (stride i64 (* (cast i64 (gdim-x)) 256))
+                (wi i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+           (while (< wi nw)
+             (let* ((e0 i64 (shl wi 1))
+                    (e1 i64 (+ e0 1))
+                    (c0 i64 (% e0 d))
+                    (dow u32 (at d_out wi)) (x0w u32 (at x0 wi)) (yw u32 (at y wi)) ,@ox
+                    (dy0 f32 (* ,(widen-u32 dt 'dow nil) ,(widen-u32 dt 'x0w nil)))
+                    (dx0v0 f32 ,dx0-0))
+               (if (< e1 n)
+                 (let* ((c1 i64 (if (= (+ c0 1) d) 0 (+ c0 1)))
+                        (dy1 f32 (* ,(widen-u32 dt 'dow t) ,(widen-u32 dt 'x0w t)))
+                        (dx0v1 f32 ,dx0-1))
+                   (put! dy wi ,(pack-u32 dt 'dy0 'dy1))
+                   (put! dx0 wi ,(pack-u32 dt 'dx0v0 'dx0v1))
+                   ,@(if write-dx '((put! dx wi dow)) nil))
+                 (progn
+                   ,(put-u32-lo-preserve dt 'dy 'wi 'dy0)
+                   ,(put-u32-lo-preserve dt 'dx0 'wi 'dx0v0)
+                   ,@(if write-dx
+                       '((put! dx wi (bit-or (shl (shr (at dx wi) (cast u32 16)) (cast u32 16))
+                                             (bit-and dow (cast u32 65535)))))
+                       nil))))
+             (set! wi (+ wi stride)))))))
+
+  ;; Builds the deterministic 2D split-row dbias partial kernel for odd 16-bit cols (sums rounded dy in f32).
+  (def dcn-cross-bwd-dbias-odd-ast ((dt sym)) -> any
+    (let ((_dt (assert-half-dt! "dcn-cross-bwd-dbias-odd-ast" dt)))
+      `(def-kernel ,(sym (cat "dcn_cross_bwd_dbias_odd_" (str dt)))
+         ((dy (slice u32 global)) (db_part (slice f32 global mut)) (rows i32) (cols i32) (tile_rows i32))
+         (:block (64 1 1))
+         (let* ((d i64 (cast i64 cols))
+                (c i64 (+ (* (cast i64 (bid-x)) 64) (cast i64 (tid-x))))
+                (s i64 (cast i64 (bid-y)))
+                (rstart i64 (* s (cast i64 tile_rows)))
+                (rend i64 (min (+ rstart (cast i64 tile_rows)) (cast i64 rows))))
+           (if (< c d)
+             (let ((acc f32 0.0) (row i64 rstart))
+               (while (< row rend)
+                 (set! acc (+ acc ,(load-half-u32 dt 'dy '(+ (* row d) c))))
+                 (set! row (+ row 1)))
+               (put! db_part (+ (* s d) c) acc)))))))
+
+  ;; Grid dimensions for dcn-cross-bwd-dbias-odd-ast.
+  (def dcn-cross-bwd-dbias-odd-grid ((rows i64) (cols i64)) -> (list i64)
+    (let ((gx (ceil-div cols 64)) (s (dcn-bwd-splits rows cols)))
+      (list (if (fx< gx 1) 1 gx) s 1)))
+
+  ;; Block dimensions for dcn-cross-bwd-dbias-odd-ast.
+  (def dcn-cross-bwd-dbias-odd-block () -> (list i64)
+    '(64 1 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Backward: 8-warp (4x f32/thread coalesced) fused f32 kernel (arbitrary cols)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one column strip k (0..3) of fused f32 backward inside the row loop.
+  (def- bwd-f32-strip ((biased bool) (accum-dx0 bool) (write-dx bool) (k i64)) -> any
+    (let* ((ck (nm "c" k))
+           (idx `(+ rbase ,ck))
+           (yb (if biased `(+ (at y ,idx) ,(nm "b" k)) `(at y ,idx)))
+           (dx0v (if accum-dx0 `(fma dov ,yb (at dx0 ,idx)) `(* dov ,yb))))
+      `(let* ((dov f32 (at d_out ,idx))
+              (dyv f32 (* dov (at x0 ,idx))))
+         ,@(if biased (list `(set! ,(nm "db" k) (+ ,(nm "db" k) dyv))) nil)
+         (put! dy ,idx dyv)
+         (put! dx0 ,idx ,dx0v)
+         ,@(if write-dx (list `(put! dx ,idx dov)) nil))))
+
+  ;; Builds the fused 8-warp (256 threads = 128 cols/block, 4x f32/thread coalesced) f32 backward kernel.
+  (def- bwd-f32-ast ((biased bool) (accum-dx0 bool) (write-dx bool)) -> any
+    (let* ((kname (sym (cat "dcn_cross_bwd_f32" (if biased "_b" "_nb")
+                            (if accum-dx0 "_acc" "") (if write-dx "_dx" ""))))
+           (bhoist (if biased '((b0 f32 (if (< c0 d) (at bias c0) 0.0))
+                                (b1 f32 (if (< c1 d) (at bias c1) 0.0))
+                                (b2 f32 (if (< c2 d) (at bias c2) 0.0))
+                                (b3 f32 (if (< c3 d) (at bias c3) 0.0))) nil))
+           (dbinit (if biased '((db0 f32 0.0) (db1 f32 0.0) (db2 f32 0.0) (db3 f32 0.0)) nil))
+           (hdr (if biased '(:block (256 1 1) :smem ((sm f32 1024))) '(:block (256 1 1))))
+           (tr-expr (if biased '(cast i64 tile_rows) '(div-ceil (cast i64 rows) (cast i64 (gdim-y))))))
+      `(def-kernel ,kname ,(bwd-params 'f32 biased write-dx biased)
+         ,hdr
+         (let* ((d i64 (cast i64 cols))
+                (d8 i64 (shl d 3))
+                (tid32 i32 (tid-x))
+                (lane32 i32 (bit-and tid32 31))
+                (warp32 i32 (shr tid32 5))
+                (c0 i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 lane32)))
+                (c1 i64 (+ c0 32)) (c2 i64 (+ c0 64)) (c3 i64 (+ c0 96))
+                (s i64 (cast i64 (bid-y)))
+                (tr i64 ,tr-expr)
+                (rstart i64 (* s tr))
+                (rend i64 (min (+ rstart tr) (cast i64 rows)))
+                ,@bhoist ,@dbinit
+                (row i64 (+ rstart (cast i64 warp32)))
+                (rbase i64 (* row d)))
+           (if (< c3 d)
+             (while (< row rend)
+               ,(bwd-f32-strip biased accum-dx0 write-dx 0)
+               ,(bwd-f32-strip biased accum-dx0 write-dx 1)
+               ,(bwd-f32-strip biased accum-dx0 write-dx 2)
+               ,(bwd-f32-strip biased accum-dx0 write-dx 3)
+               (set! row (+ row 8))
+               (set! rbase (+ rbase d8)))
+             (while (< row rend)
+               (if (< c0 d) ,(bwd-f32-strip biased accum-dx0 write-dx 0))
+               (if (< c1 d) ,(bwd-f32-strip biased accum-dx0 write-dx 1))
+               (if (< c2 d) ,(bwd-f32-strip biased accum-dx0 write-dx 2))
+               (set! row (+ row 8))
+               (set! rbase (+ rbase d8))))
+           ,@(if biased
+               `((let ((sb i32 (+ (shl warp32 7) (shl lane32 2))))
+                   (shared-put! sm sb db0) (shared-put! sm (+ sb 1) db1)
+                   (shared-put! sm (+ sb 2) db2) (shared-put! sm (+ sb 3) db3))
+                 (sync-threads)
+                 (if (= warp32 0)
+                   (let ((pbase i64 (* s d)))
+                     (if (< c0 d) (put! db_part (+ pbase c0) ,(bwd-smem-fold 0)))
+                     (if (< c1 d) (put! db_part (+ pbase c1) ,(bwd-smem-fold 1)))
+                     (if (< c2 d) (put! db_part (+ pbase c2) ,(bwd-smem-fold 2)))
+                     (if (< c3 d) (put! db_part (+ pbase c3) ,(bwd-smem-fold 3))))))
+               nil)))))
+
+  ;; Selects and builds the DCN cross backward kernel AST for (dt, biased, accum-dx0, write-dx, cols).
+  (def dcn-cross-bwd-ast ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool) (cols i64)) -> any
+    (let ((_dt (assert-dt! "dcn-cross-bwd-ast" dt)))
+      (cond
+        ((eq dt 'f32) (bwd-f32-ast biased accum-dx0 write-dx))
+        ((dcn-vec8-p dt cols) (bwd-vec8-ast dt biased accum-dx0 write-dx))
+        ((dcn-odd-half-p dt cols) (bwd-u32-odd-ast dt biased accum-dx0 write-dx))
+        (t (bwd-u32-even-ast dt biased accum-dx0 write-dx)))))
+
+  ;; Returns grid dimensions for dcn-cross-bwd-ast (full 2D row tiling for both biased and unbiased).
+  (def dcn-cross-bwd-grid ((dt sym) (biased bool) (rows i64) (cols i64)) -> (list i64)
+    (let ((_dt (assert-dt! "dcn-cross-bwd-grid" dt))
+          (s (dcn-bwd-splits rows cols)))
+      (cond
+        ((dcn-odd-half-p dt cols)
+         (let* ((raw (ceil-div (fx/ (fx+ (fx* rows cols) 1) 2) 256))
+                (gx
+                  (cond
+                    ((fx> raw 65535) 65535)
+                    ((fx< raw 1) 1)
+                    (t raw))))
+           (list gx 1 1)))
+        (t (let ((gx (ceil-div cols 128))) (list (if (fx< gx 1) 1 gx) s 1))))))
+
+  ;; Returns block dimensions (256 1 1) for dcn-cross-bwd-ast.
+  (def dcn-cross-bwd-block ((dt sym) (cols i64)) -> (list i64)
+    (let ((_dt (assert-dt! "dcn-cross-bwd-block" dt)))
+      '(256 1 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Backward Stage 2: deterministic split-row dbias reduction [S, cols] -> [cols]
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the deterministic Stage 2 kernel reducing db_part[splits, cols] (f32) -> dbias[cols] (out-dt).
+  (def dcn-cross-bwd-dbias-final-ast ((out-dt sym)) -> any
+    (let ((_dt (assert-dt! "dcn-cross-bwd-dbias-final-ast" out-dt)))
+      (if (eq out-dt 'f32)
+        `(def-kernel dcn_cross_bwd_dbias_final_f32
+           ((db_part (slice f32 global)) (dbias (slice f32 global mut)) (cols i32) (splits i32))
+           (:block (128 1 1))
+           (let* ((d i64 (cast i64 cols))
+                  (d2 i64 (shl d 1)) (d3 i64 (+ d2 d)) (d4 i64 (shl d 2))
+                  (sp i64 (cast i64 splits))
+                  (c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x)))))
+             (if (< c d)
+               (let ((acc f32 0.0) (s i64 0) (idx i64 c))
+                 (while (< (+ s 3) sp)
+                   (let* ((p0 f32 (at db_part idx)) (p1 f32 (at db_part (+ idx d)))
+                          (p2 f32 (at db_part (+ idx d2))) (p3 f32 (at db_part (+ idx d3))))
+                     (set! acc (+ (+ (+ (+ acc p0) p1) p2) p3)))
+                   (set! s (+ s 4))
+                   (set! idx (+ idx d4)))
+                 (while (< s sp)
+                   (set! acc (+ acc (at db_part idx)))
+                   (set! s (+ s 1))
+                   (set! idx (+ idx d)))
+                 (put! dbias c acc)))))
+        `(def-kernel ,(sym (cat "dcn_cross_bwd_dbias_final_" (str out-dt)))
+           ((db_part (slice f32 global)) (dbias (slice u32 global mut)) (cols i32) (splits i32))
+           (:block (128 1 1))
+           (let* ((d i64 (cast i64 cols))
+                  (sp i64 (cast i64 splits))
+                  (nw i64 (shr (+ d 1) 1))
+                  (wi i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x)))))
+             (if (< wi nw)
+               (let ((c0 i64 (shl wi 1)) (c1 i64 (+ (shl wi 1) 1))
+                     (a0 f32 0.0) (a1 f32 0.0) (s i64 0))
+                 (while (< s sp)
+                   (let ((rbase i64 (* s d)))
+                     (set! a0 (+ a0 (at db_part (+ rbase c0))))
+                     (if (< c1 d) (set! a1 (+ a1 (at db_part (+ rbase c1))))))
+                   (set! s (+ s 1)))
+                 (if (< c1 d)
+                   (put! dbias wi ,(pack-u32 out-dt 'a0 'a1))
+                   ,(put-u32-lo-preserve out-dt 'dbias 'wi 'a0)))))))))
+
+  ;; Grid dimensions for dcn-cross-bwd-dbias-final-ast.
+  (def dcn-cross-bwd-dbias-final-grid ((out-dt sym) (cols i64)) -> (list i64)
+    (let* ((_dt (assert-dt! "dcn-cross-bwd-dbias-final-grid" out-dt))
+           (work (if (eq out-dt 'f32) cols (fx/ (fx+ cols 1) 2)))
+           (gx (ceil-div work 128)))
+      (list (if (fx< gx 1) 1 gx) 1 1)))
+
+  ;; Block dimensions for dcn-cross-bwd-dbias-final-ast.
+  (def dcn-cross-bwd-dbias-final-block () -> (list i64)
+    '(128 1 1))
+
+  ;; Parses and verifies a DCN kernel AST, returning (ok . GirKernel) or (err . message).
+  (def dcn-kernel-verified ((ast any)) -> (pair sym any)
+    (let ((p (fe/parse-kernel ast)))
+      (if (eq (car p) 'err) p (gv/verify-kernel (cdr p))))))

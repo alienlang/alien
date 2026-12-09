@@ -26,9 +26,12 @@ extern "C" {
 /* Execution flags for alien_ml_dlpack_plan_run_ptrs(). */
 #define RT_DLPACK_RUN_ASYNC     1u /* Stream-ordered async replay on cu_stream (skip trailing cuStreamSynchronize). */
 #define RT_DLPACK_RUN_NO_CGRAPH 2u /* Force eager execution without CUDA Graph capture/replay. */
+#define RT_DLPACK_RUN_CG_PATCH  4u /* Opt the plan into zero-copy CUDA Graph pointer patching (sticky). */
 
 /* Caller-owned contiguous buffer descriptor passed to alien_ml_dlpack_plan_run_ptrs().
- * On CUDA sessions dev_ptr is a CUdeviceptr; on CPU sessions it is (uint64_t)(uintptr_t)host_ptr. */
+ * On CUDA sessions dev_ptr is a CUdeviceptr; on CPU sessions it is (uint64_t)(uintptr_t)host_ptr.
+ * A non-empty buffer must be aligned to its element size (as for every pointer this API accepts:
+ * wrap_cuda, rebind_cuda and from_dlpack too); a misaligned one fails with RT_FFI_E_INVAL. */
 typedef struct {
     uint64_t dev_ptr;
     int64_t numel;
@@ -95,6 +98,44 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *st, int64_t plan_id
 
 /* Populates *out with CUDA Graph and copy telemetry for compiled plan plan_id. */
 RT_FFI_API int32_t alien_ml_dlpack_plan_stats(RtFfiState *st, int64_t plan_id, RtDlPlanStats *out);
+
+/* Idle device-pool telemetry of one context (alien_ml_ctx_pool_stats). */
+typedef struct {
+    uint64_t pool_bytes;    /* idle bytes cached in the context's device pool */
+    uint64_t cap_bytes;     /* idle-byte cap (0 = unbounded) */
+    uint64_t entries;       /* idle cached blocks */
+    uint64_t trims;         /* trim passes run (cap, explicit trims) */
+    uint64_t trimmed_bytes; /* bytes returned to the driver by trims and out-of-memory flushes */
+    uint64_t evictions;     /* blocks returned to the driver */
+    uint64_t oom_flushes;   /* whole-pool flushes before an out-of-memory allocation retry */
+} RtDlPoolStats;
+
+/* Zero-copy CUDA Graph pointer patching telemetry of one compiled plan. */
+typedef struct {
+    int32_t patch_enable;     /* patching opted in for the plan */
+    int32_t patch_live;       /* the live graph carries a patch table */
+    int32_t patch_inputs;     /* inputs read in place when the caller pointer is eligible */
+    int32_t patch_outputs;    /* outputs written in place when the caller pointer is eligible */
+    uint64_t hits;            /* buffers served without a staging copy */
+    uint64_t fallbacks;       /* buffers still staged on a patch-enabled plan */
+    uint64_t d2d_bytes_saved; /* staging copy bytes avoided */
+    uint64_t node_sets;       /* graph node parameter updates issued */
+    uint64_t released_bytes;  /* staging buffer bytes released after the first patched launch */
+} RtDlPlanPatchStats;
+
+/* Caps the context's idle device pool at mb MiB (0 = unbounded) and trims it to the cap at once.
+ * Freed blocks above the cap go back to the driver after every stream drained (never mid-capture). */
+RT_FFI_API int32_t alien_ml_ctx_set_pool_cap_mb(RtFfiState *st, uint64_t mb);
+
+/* Returns idle pooled device blocks to the driver until at most target_bytes stay cached
+ * (0 releases every idle block). *out_freed_bytes (optional) receives the bytes released. */
+RT_FFI_API int32_t alien_ml_ctx_trim_pool(RtFfiState *st, uint64_t target_bytes, uint64_t *out_freed_bytes);
+
+/* Populates *out with the context's idle device-pool counters. */
+RT_FFI_API int32_t alien_ml_ctx_pool_stats(RtFfiState *st, RtDlPoolStats *out);
+
+/* Populates *out with zero-copy pointer patching counters for compiled plan plan_id. */
+RT_FFI_API int32_t alien_ml_dlpack_plan_patch_stats(RtFfiState *st, int64_t plan_id, RtDlPlanPatchStats *out);
 
 /* Loads a PTX kernel directly from memory (no temp blob file) for use in compiled plans
  * (KERNEL_LAUNCH inside PLAN_CREATE_INLINE). Writes the kernel id into *out_kid. */

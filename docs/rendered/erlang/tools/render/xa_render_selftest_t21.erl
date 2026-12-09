@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 12 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 14 fns, 0 structs | 7 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
 -export([xar_st_t18c_borrows/1]).
@@ -257,6 +257,165 @@ xar_t21b_chk_cpp_nested(Td) ->
     end,
     case al_truthy(ShapeOk) of true -> xar_t21b_run_cpp(Td, Cpp, "10"); false -> nil end.
 
+%% Verify singleton symbol types and JSDoc docblocks containing `*/`, `/*`, `opt/*/bin`, `/*/*/`, and `/**/*/`
+%% are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
+% local
+% !caps: (!io !fs !exec)
+% -spec xar_t21b_chk_sym_cmt(any()) -> boolean().
+xar_t21b_chk_sym_cmt(Td) ->
+    Src = (";; path opt/*/bin and a/*/ globalThis.pwned = 1; //\n" ++ "(def sym-cmt ((a '|a*/b|) (b '|c/*d|) (c '|opt/*/bin|) (d '|/*/*/|) (e '|/**/*/|) (f '|/*/|) (g '|*/*|)) -> '|opt/*/bin| c)\n" ++ "(def run-bor () -> i64 (if (equal (sym-cmt '|a*/b| '|c/*d| '|opt/*/bin| '|/*/*/| '|/**/*/| '|/*/| '|*/*|) '|opt/*/bin|) 10 0))\n"),
+    Forms = al_cdr(xar_parse_lisp(Src)),
+    Rs = xar_st_m_rs(Src, Forms, "rust", nil),
+    GoS = xar_st_m_rs(Src, Forms, "go", nil),
+    Cpp = xar_st_m_rs(Src, Forms, "cpp", nil),
+    Js = xar_st_m_rs(Src, Forms, "js", nil),
+    Ts = xar_st_m_rs(Src, Forms, "ts", nil),
+    TxtOk = case al_truthy(xar_has_all(
+        Rs,
+        "Symbol /* 'a* /b */",
+        "Symbol /* 'c/ *d */",
+        "Symbol /* 'opt/ * /bin */",
+        "Symbol /* '/ * / * / */",
+        "Symbol /* '/ ** / * / */",
+        "Symbol /* '/ * / */",
+        "Symbol /* '* / * */"
+    )) of
+        true ->
+            case al_truthy(xar_has_all(GoS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */")) of
+                true ->
+                    case al_truthy(xar_has_all(Cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */")) of
+                        true ->
+                            case al_truthy(xar_has_all(Js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //")) of
+                                true ->
+                                    case al_truthy(xar_has_all(Ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //")) of
+                                        true ->
+                                            ((not al_truthy(xar_str_contains_p(Rs, "'a*/b"))) andalso
+                                                (not al_truthy(xar_str_contains_p(Rs, "'c/*d"))) andalso
+                                                (not al_truthy(xar_str_contains_p(Rs, "opt/ */bin"))) andalso
+                                                (not al_truthy(xar_str_contains_p(Js, "opt/ */bin"))) andalso
+                                                (not al_truthy(xar_str_contains_p(Js, "a/ */"))) andalso
+                                                (not al_truthy(xar_str_contains_p(Ts, "opt/ */bin"))));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    FJs = xar_path_join(Td, "t21b_symcmt.js"),
+    _Wj = write_file(FJs, Js),
+    JsOk = begin
+        {values, Ok, _E} = xar_validate_js(FJs),
+        Ok
+    end,
+    _Uj = xar_safe_unlink(FJs),
+    FGo = xar_path_join(Td, "t21b_symcmt.go"),
+    _Wg = write_file(FGo, GoS),
+    GfOk = begin
+        {values, Ok_1, _E_1} = xar_validate_go(FGo),
+        Ok_1
+    end,
+    _Ug = xar_safe_unlink(FGo),
+    CppOk = xar_t21b_run_cpp(Td, Cpp, "10"),
+    RsPre = "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n",
+    RsOk = xar_t18_st_run_rust(
+        Td,
+        "t21b_symcmt",
+        RsPre,
+        Rs,
+        "fn main() { println!(\"{}\", run_bor()); }\n",
+        "10"
+    ),
+    case al_truthy(TxtOk) of
+        true ->
+            case al_truthy(JsOk) of
+                true ->
+                    case al_truthy(GfOk) of
+                        true ->
+                            case al_truthy(CppOk) of true -> RsOk; false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Verify record-field key comments containing overlapping `/*`/`*/` (such as `:p/*/q`, `:/*/*/`, `:/**/*/`, `:*/*`)
+%% use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
+% local
+% !caps: (!io !fs !exec)
+% -spec xar_t21b_chk_rec_cmt(any()) -> boolean().
+xar_t21b_chk_rec_cmt(Td) ->
+    Src = ("(def rec-cmt ((r (record (|:p/*/q| i64) (|:/*/*/| i64) (|:/**/*/| i64) (|:*/*| i64)))) -> i64 10)\n" ++ "(def run-bor () -> i64 10)\n"),
+    Forms = al_cdr(xar_parse_lisp(Src)),
+    Rs = xar_st_m_rs(Src, Forms, "rust", nil),
+    GoS = xar_st_m_rs(Src, Forms, "go", nil),
+    Cpp = xar_st_m_rs(Src, Forms, "cpp", nil),
+    Sw = xar_st_m_rs(Src, Forms, "swift", nil),
+    Kt = xar_st_m_rs(Src, Forms, "kotlin", nil),
+    UnitOk = ((xar_cpp_sanitize_comment(":p/*/q", true) =:= ":p/ * /q") andalso
+        (xar_cpp_sanitize_comment(":/*/*/", true) =:= ":/ * / * /") andalso
+        (xar_cpp_sanitize_comment(":/**/*/", true) =:= ":/ ** / * /") andalso
+        (xar_cpp_sanitize_comment(":*/*", true) =:= ":* / *")),
+    TxtOk = case al_truthy(UnitOk) of
+        true ->
+            case al_truthy(xar_has_all(Rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64")) of
+                true ->
+                    case al_truthy(xar_has_all(GoS, ":p/ * /q int64", ":* / * int64", ":* / int64")) of
+                        true ->
+                            case al_truthy(xar_has_all(Cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t")) of
+                                true ->
+                                    case al_truthy(xar_has_all(Sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64")) of
+                                        true ->
+                                            case al_truthy(xar_has_all(Kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long")) of
+                                                true ->
+                                                    ((not al_truthy(xar_str_contains_p(Rs, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(GoS, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(Cpp, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(Sw, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(Kt, ":p/ */q"))));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    FGo = xar_path_join(Td, "t21b_reccmt.go"),
+    _Wg = write_file(FGo, GoS),
+    GfOk = begin
+        {values, Ok, _E} = xar_validate_go(FGo),
+        Ok
+    end,
+    _Ug = xar_safe_unlink(FGo),
+    CppOk = xar_t21b_run_cpp(Td, Cpp, "10"),
+    RsPre = "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n",
+    RsOk = xar_t18_st_run_rust(
+        Td,
+        "t21b_reccmt",
+        RsPre,
+        Rs,
+        "fn main() { println!(\"{}\", run_bor()); }\n",
+        "10"
+    ),
+    case al_truthy(TxtOk) of
+        true ->
+            case al_truthy(GfOk) of
+                true ->
+                    case al_truthy(CppOk) of true -> RsOk; false -> nil end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 % local
 % !caps: (!io !fs !exec)
@@ -420,11 +579,21 @@ xar_st_t18c_borrows(Td) ->
         xar_st_m_rs(Sl, Fl, "kotlin", nil)
     ),
     NestOk = xar_t21b_chk_cpp_nested(Td),
+    ScmtOk = xar_t21b_chk_sym_cmt(Td),
+    RcmtOk = xar_t21b_chk_rec_cmt(Td),
     Ok = case al_truthy(POk) of
         true ->
             case al_truthy(SOk) of
                 true ->
-                    case al_truthy(TcOk) of true -> NestOk; false -> nil end;
+                    case al_truthy(TcOk) of
+                        true ->
+                            case al_truthy(NestOk) of
+                                true ->
+                                    case al_truthy(ScmtOk) of true -> RcmtOk; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil
@@ -433,8 +602,8 @@ xar_st_t18c_borrows(Td) ->
         "t21b-borrow-views (9 views + compact + live toolchains)",
         Ok,
         case al_truthy(Ok) of
-            true -> "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK";
-            false -> ("primary=" ++ al_str(POk) ++ " secondary=" ++ al_str(SOk) ++ " toolchains=" ++ al_str(TcOk) ++ " cpp-nested=" ++ al_str(NestOk))
+            true -> "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt/rec-cmt sanitize, and live toolchains OK";
+            false -> ("primary=" ++ al_str(POk) ++ " secondary=" ++ al_str(SOk) ++ " toolchains=" ++ al_str(TcOk) ++ " cpp-nested=" ++ al_str(NestOk) ++ " sym-cmt=" ++ al_str(ScmtOk) ++ " rec-cmt=" ++ al_str(RcmtOk))
         end
     ).
 

@@ -701,6 +701,10 @@
            (bn (web-wl-f64 mvc wk "bun" "median_req_per_sec")))
       (if (and (pos-f64-p am) (pos-f64-p rw) (pos-f64-p go) (pos-f64-p bn))
         (cond
+          ((and (f64-ge am rw) (f64-ge am go) (f64-ge am bn))
+           (if (f64-ge bn go)
+             (cat "AlienMVC #1: " (fmt-rx am bn) " Bun" mdot-sep (fmt-rx am go) " Go")
+             (cat "AlienMVC #1: " (fmt-rx am go) " Go" mdot-sep (fmt-rx am bn) " Bun")))
           ((and (f64-ge rw bn) (f64-ge rw go))
            (cat "Raw AlienWeb #1 (" (fmt-web-rps rw) ")" mdot-sep "AlienMVC " (fmt-rx am go) " Go"))
           ((f64-ge am go)
@@ -965,7 +969,7 @@
 
   ;; Formats one PQC baseline segment cleanly across sweep, partial win, tie/parity, and trailing outcomes.
   (def- fmt-crypto-pqc-seg (tot wins losses rs peer omit-faster)
-    (let ((rtxt (if (null rs) nil (ml-fmt-ratio-range-2 rs))))
+    (let ((rtxt (if (null rs) nil (s/replace-all (ml-fmt-ratio-range-2 rs) (u-ndash) "-"))))
       (cond
         ((fx= tot 0) nil)
         ((fx= wins tot)

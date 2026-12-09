@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 127 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -67,12 +67,20 @@ function xaBeA64TrampolineIr() {
   return xaBeA64TrampolineIrOpts(null);
 }
 
-/** Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher. */
-function xaBeA64TrampolineIrOpts(cliMainP) {
+/** Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves. */
+function xaBeA64TrampolineIrShaken(cliMainP, shaniP, crc32cP) {
   return xaAppendFast(
     xaBeA64TrampStartIrOpts(cliMainP),
-    xaAppendFast(xaBeA64TrampCoreIr(), xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIr()))
+    xaAppendFast(
+      xaBeA64TrampCoreIr(),
+      xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIrOpts(shaniP, crc32cP))
+    )
   );
+}
+
+/** Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher. */
+function xaBeA64TrampolineIrOpts(cliMainP) {
+  return xaBeA64TrampolineIrShaken(cliMainP, true, true);
 }
 
 /**
@@ -836,7 +844,6 @@ function xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, cliMainP) {
     "rt_fatal_str",
     "rt_b_vec",
     "rt_rem_slot",
-    "rt_w2p_alloc_vec_nil",
     "rt_arena_unwind_to",
     "rt_arena_unwind_to_depth",
     "rt_sigaction_ign_pipe",
@@ -881,11 +888,7 @@ function xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, cliMainP) {
   );
   const r0 = xaRevPrepend(bcloFlbls, jitRoots);
   const r1 = ((xaCmodXcmbigord(cmod0c) === null) ? r0 : cons("rt_cstr_to_num", r0));
-  const r2 = (
-    (xaCmodXcmquos(cmod0c) === null)
-      ? r1
-      : cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_cstr_to_num", r1)))
-  );
+  const r2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod0c), null, r1);
   return r2;
 }
 
@@ -916,7 +919,130 @@ function xaBeA64UnusedJitCliStubs(rtMod) {
       ? cons([sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons([sym("ret")], s1))
       : s1
   );
-  return xaBeA64StandaloneJitStubs(xaAirRtStandaloneJitAlts(), fns, s2);
+  const alts = xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtZeroStubAlts());
+  return xaBeA64StandaloneJitStubs(alts, fns, s2);
+}
+
+/** Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`. */
+// local
+function xaBeA64CollectRelsLbls(rels, m) {
+  if ((rels === null)) {
+    return m;
+  } else {
+    const lbl = nth(2n, head(rels));
+    return xaBeA64CollectRelsLbls(tail(rels), (stringp(lbl) ? xaSbPut(lbl, true, m) : m));
+  }
+}
+
+/** Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`. */
+// local
+function xaBeA64CollectChunksRelLbls(chunks, m) {
+  if ((chunks === null)) {
+    return m;
+  } else {
+    return xaBeA64CollectChunksRelLbls(tail(chunks), xaBeA64CollectRelsLbls(nth(2n, head(chunks)), m));
+  }
+}
+
+/** Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`. */
+// local
+function xaBeA64CollectUdataLbls(udata, m) {
+  if ((udata === null)) {
+    return m;
+  } else {
+    const it = head(udata);
+    if ((pairp(it) && al_eq(head(it), sym("addr")) && stringp(nth(1n, it)))) {
+      return xaBeA64CollectUdataLbls(tail(udata), xaSbPut(nth(1n, it), true, m));
+    } else {
+      return xaBeA64CollectUdataLbls(tail(udata), m);
+    }
+  }
+}
+
+/** True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`. */
+// local
+function xaBeA64RtDataKeepLblP(nm, liveLbls) {
+  return al_or(
+    xaSbHasP(nm, liveLbls),
+    () => al_or(
+      xaRtBssBufferP(nm),
+      () => (
+        al_equal(nm, "rt_jit_symtab") ||
+        (al_bool((al_len(nm) >= 7n)) && al_equal(al_sub(nm, 0n, 7n), "rt_clo_"))
+      )
+    )
+  );
+}
+
+/** Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`. */
+// local
+function xaBeA64MergeAlign(pendAlign, it) {
+  if (((!(pendAlign === null)) && al_eq(head(pendAlign), sym("align16")))) {
+    return pendAlign;
+  } else {
+    return it;
+  }
+}
+
+/**
+ * Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+ * the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
+ * anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+ */
+// local
+function xaBeA64ShakeRtDataLoop(xs, liveLbls, pin, keep, pendAlign, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(xs);
+    const op = (pairp(it) ? head(it) : null);
+    if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")))) {
+      if ((!(pin === null))) {
+        return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, pin, keep, null, cons(it, acc));
+      } else {
+        return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, null, keep, xaBeA64MergeAlign(pendAlign, it), acc);
+      }
+    } else if (al_eq(op, sym("lbl"))) {
+      const nm = nth(1n, it);
+      const accA = ((pendAlign === null) ? acc : cons(pendAlign, acc));
+      if (al_eq(pin, sym("roots"))) {
+        if (al_equal(nm, "rt_static_roots_end")) {
+          return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, null, null, null, cons(it, accA));
+        } else {
+          return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, sym("roots"), true, null, cons(it, accA));
+        }
+      } else if (al_eq(pin, sym("semi"))) {
+        if (al_equal(nm, "rt_peer_lock")) {
+          return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, null, true, null, cons(it, accA));
+        } else {
+          return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, sym("semi"), true, null, cons(it, accA));
+        }
+      } else if ((al_equal(nm, "a64_static_roots_start") || al_equal(nm, "rt_static_roots_start"))) {
+        return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, sym("roots"), true, null, cons(it, accA));
+      } else if (al_equal(nm, "rt_cli_argc")) {
+        return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, sym("semi"), true, null, cons(it, accA));
+      } else if (al_truthy(xaBeA64RtDataKeepLblP(nm, liveLbls))) {
+        return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, null, true, null, cons(it, accA));
+      } else {
+        return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, null, null, null, acc);
+      }
+    } else if (al_truthy(keep)) {
+      return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, pin, true, pendAlign, cons(it, acc));
+    } else {
+      return xaBeA64ShakeRtDataLoop(tail(xs), liveLbls, pin, null, pendAlign, acc);
+    }
+  }
+}
+
+/** Assemble AArch64 static runtime `.data` shaken directly by referenced label map `live-lbls` (full layout for JIT hosts). */
+// local
+function xaBeA64RtDataShaken(bcloRefs, jitSyms, liveLbls) {
+  const base = xaBeA64RtDataForOpts(bcloRefs, jitSyms);
+  if (((!(jitSyms === null)) || (liveLbls === null))) {
+    return base;
+  } else {
+    return xaBeA64ShakeRtDataLoop(base, liveLbls, null, null, null, null);
+  }
 }
 
 /** Route the original ABI entries to any standalone alternatives retained by the runtime walk. */
@@ -983,7 +1109,15 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
       : xaBeA64MergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
   );
   const jitStubs = (al_truthy(usesJitP) ? null : xaBeA64UnusedJitCliStubs(rtMod));
-  const pfxIr = xaAppendFast(xaBeA64TrampolineIrOpts(xaAirM4bMainExportP(cmod0c)), jitStubs);
+  const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0c) : null);
+  const rtRefs = (
+    al_truthy(usesJitP)
+      ? null
+      : xaBeA64CollectChunksRelLbls(rtChunks, xaBeA64CollectChunksRelLbls(uChunks, new Map()))
+  );
+  const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", rtRefs));
+  const crc32cP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_crc32c_hw", rtRefs));
+  const pfxIr = xaAppendFast(xaBeA64TrampolineIrShaken(cliMainP, shaniP, crc32cP), jitStubs);
   const pfxChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0n, xaBeA64StreamNew(0n, null)));
   const initChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0n, xaBeA64StreamNew(0n, null)));
   const jitSyms = (
@@ -1002,7 +1136,12 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
   );
   const codeChunks = cons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, cons(initChunk, topChunks))));
   const udata = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
-  const rtData = xaBeA64RtDataForOpts(bcloRefsF, jitSyms);
+  const liveLbls = (
+    al_truthy(usesJitP)
+      ? null
+      : xaBeA64CollectUdataLbls(udata, xaBeA64CollectChunksRelLbls(cons(pfxChunk, cons(initChunk, topChunks)), rtRefs))
+  );
+  const rtData = xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls);
   const jitNoteP = (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) : null);
   return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP);
 }
@@ -1052,12 +1191,13 @@ function xaBeA64MergeTopFused(topRes, mpl, newId) {
  * of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
  */
 // local
-function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs) {
+function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs, daemonP) {
   if (al_truthy(usesJitP)) {
     return xaAirRtFullRawAndLblMapFor("aarch64");
   } else {
     const extraRoots = xaAirM4bUnbackedJitRoots(refs, bcloRefs, roots, true);
-    const raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, sym("compact"), null);
+    const linkMode = cons(sym("compact"), xaAirRtCompactElfAlts(refs, extraRoots, daemonP));
+    const raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, linkMode, null);
     const names = xaAirRtRformNamesMap(nth(1n, raw), new Map());
     const live = (
       (al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) &&
@@ -1066,7 +1206,7 @@ function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs) {
           "aarch64",
           refs,
           cons("rt_sandbox_worker_main", extraRoots),
-          sym("compact"),
+          linkMode,
           null
         )
         : raw
@@ -1119,12 +1259,16 @@ function xaBeA64CmodWithTgt(cmod) {
 /** Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target. */
 /** @caps (!jit !io !try) */
 function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
+  const verifyIr = xaCliVerifyIrP();
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
   const bcloTbl = xaAirRtBcloTable();
-  if (((sb === null) && (nF0 >= 64n))) {
+  if (((verifyIr === null) &&
+    (sb === null) &&
+    (nF0 >= 64n) &&
+    (xaAirWproofModuleProposalsP(cmod0) === null))) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
     if (al_truthy(xaAirErrP(sr))) {
       throw new Error(tail(sr));
@@ -1206,7 +1350,7 @@ function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
       const usesJitP = nth(4n, mpl);
       const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
       const extraRoots = xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c));
-      const rtPr = xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0);
+      const rtPr = xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0, xaAirM4bDaemonExportP(cmod0c));
       return xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMapp);
     }
   } else {
@@ -1216,6 +1360,7 @@ function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
     const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
     const noInl = (al_bool((!(prof === null))) || al_bool((!(xaCmodTraceFn(cmod0) === null))));
     const lmod = xaAirOptCompileHmodOpts(null, hmod, noInl);
+    const _verify = (al_truthy(verifyIr) ? xaAirM4bVerifyUser(lmod) : true);
     const lfuncs0 = xaAirModFuncs(lmod);
     const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0n);
     const lamDacc = xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
@@ -1228,14 +1373,14 @@ function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
     );
     const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
     const uNhr = xaBeA64UserNhrFns(head(fSp), cmod0p);
-    const uRes = xaBeA64CompileModPackedParNhr(head(fSp), fnLblMap, dataMap, cmod0p, null, null, uNhr);
+    const uRes = xaBeA64CompileModPackedParNhr(head(fSp), fnLblMap, dataMap, cmod0p, null, verifyIr, uNhr);
     const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
     const uChunks = nth(0n, uPl);
     const cmod0c1 = nth(1n, uPl);
     const tRes = (
       (tail(fSp) === null)
         ? xaAirOk([null, cmod0c1])
-        : xaBeA64CompileModPackedParNhr(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null, uNhr)
+        : xaBeA64CompileModPackedParNhr(tail(fSp), fnLblMap, dataMap, cmod0c1, null, verifyIr, uNhr)
     );
     const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
     const topChunks = nth(0n, tPl);
@@ -1248,7 +1393,7 @@ function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
     );
     const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
     const extraRoots = xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c));
-    const rtPr = xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0);
+    const rtPr = xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0, xaAirM4bDaemonExportP(cmod0c));
     return xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMap);
   }
 }
@@ -1501,7 +1646,9 @@ function xaBeA64CompileJit(forms, symalist, jitvbase) {
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0));
+  const mod1r = xaScanTopLoopPre(mforms, mod0);
+  const _ffi = xaFfiValidateMod(mod1r);
+  const mod1 = xaRstlLowerCmod(mod1r);
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaInferTypesMod(mod1f);
@@ -2054,15 +2201,22 @@ function xaBeA64TrampMarshalRet(retTy, retOff, acc) {
   }
 }
 
-/** Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`). */
-function xaBeA64TrampZeroRet(retTy, acc) {
+/** Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical. */
+function xaBeA64TrampErrRet(retTy, onErr, acc) {
   if (al_equal(retTy, "void")) {
     return acc;
   } else if ((al_equal(retTy, "f64") || al_equal(retTy, "f32"))) {
     return cons([sym("fmov-dx"), 0n, 31n], acc);
-  } else {
+  } else if (((onErr === null) || al_equal(onErr, 0n))) {
     return cons([sym("movz"), 0n, 0n, 0n], acc);
+  } else {
+    return xaBeA64EmitImm64Onto(0n, onErr, acc);
   }
+}
+
+/** Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`). */
+function xaBeA64TrampZeroRet(retTy, acc) {
+  return xaBeA64TrampErrRet(retTy, 0n, acc);
 }
 
 /**
@@ -2122,9 +2276,9 @@ function xaBeA64TrampClearErrOnto(libP, lseP, done, retry, acc) {
 
 /**
  * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
- * with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
+ * with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
  */
-function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP) {
+function xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr) {
   const m = xaListLen(params);
   const clsList = xaBeA64ClassifyArgs(params, tgtDesc, 0n);
   const gcBytes = xaBeA64AlignUp(al_wrap((al_wrap((m + 3n)) * 8n)), 16n);
@@ -2265,13 +2419,13 @@ function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, l
     const __th_21 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_20);
     const __th_22 = cons([sym("sub-i"), 16n, 16n, 1n], __th_21);
     const __th_23 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_22);
-    const __th_24 = xaBeA64TrampZeroRet(retTy, __th_23);
+    const __th_24 = xaBeA64TrampErrRet(retTy, onErr, __th_23);
     return cons([sym("b"), epiLbl], __th_24);
   })();
   const a15 = (() => {
     const __th_1 = a14;
     const __th_2 = cons([sym("lbl"), failLbl], __th_1);
-    const __th_3 = xaBeA64TrampZeroRet(retTy, __th_2);
+    const __th_3 = xaBeA64TrampErrRet(retTy, onErr, __th_2);
     const __th_4 = cons([sym("lbl"), epiLbl], __th_3);
     const __th_5 = xaBeA64TrampLoadRegs(sym("d"), cFprs, __th_4);
     const __th_6 = xaBeA64TrampLoadRegs(sym("x"), cGprs, __th_5);
@@ -2279,6 +2433,11 @@ function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, l
     return cons([sym("ret")], __th_7);
   })();
   return reverse(a15);
+}
+
+/** Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel. */
+function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP) {
+  return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, 0n);
 }
 
 /**
@@ -3241,7 +3400,8 @@ function xaBeA64EmitExportCTrampLblOptsLse(exportDecl, libPfx, tgtDesc, alienFnL
   const alienFn = (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = xaFfiExpRet(exportDecl);
-  return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP);
+  const onErr = xaFfiExpOnError(exportDecl);
+  return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr);
 }
 
 /** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */
@@ -3567,5 +3727,247 @@ function xaBeA64EmitLinuxCMain(entryFnLbl, nurseryBytes) {
     return cons([sym("ret")], __th_11);
   })();
   return reverse(a3);
+}
+
+/** Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`. */
+// local
+function xaA64mdLoadQ(acc, vd, lo, hi) {
+  const __th_1 = xaBeA64EmitImm64Onto(9n, lo, acc);
+  const __th_2 = xaBeA64EmitImm64Onto(10n, hi, __th_1);
+  const __th_3 = cons([sym("fmov-dx"), vd, 9n], __th_2);
+  const __th_4 = cons([sym("fmov-dx"), 23n, 10n], __th_3);
+  return cons([sym("v-zip1-d"), vd, vd, 23n], __th_4);
+}
+
+/** Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`. */
+// local
+function xaA64mdStackU32s(acc, ws, off) {
+  if ((ws === null)) {
+    return acc;
+  } else {
+    return xaA64mdStackU32s(cons([sym("str-w"), 12n, 31n, off], xaBeA64EmitImm64Onto(12n, head(ws), acc)), tail(ws), (off + 4n));
+  }
+}
+
+/**
+ * Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+ * and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+ */
+// local
+function xaA64mdProbeIr(lbl) {
+  const a0 = xaA64mdStackU32s(cons([sym("sub-i"), 31n, 31n, 32n], [[sym("lbl"), lbl]]), [1162431553n, 1330536270n, 1599555679n, 1229210957n, 3226945n], 0n);
+  return reverse(
+    (() => {
+      const __th_1 = a0;
+      const __th_2 = cons([sym("mov-rr"), 9n, 0n], __th_1);
+      const __th_3 = cons([sym("movz"), 0n, 1n, 0n], __th_2);
+      const __th_4 = cons([sym("cbz"), 9n, ".La_md_ret"], __th_3);
+      const __th_5 = cons([sym("lbl"), ".La_md_env"], __th_4);
+      const __th_6 = cons([sym("ldr-x"), 10n, 9n, 0n], __th_5);
+      const __th_7 = cons([sym("add-i"), 9n, 9n, 8n], __th_6);
+      const __th_8 = cons([sym("cbz"), 10n, ".La_md_aux"], __th_7);
+      const __th_9 = cons([sym("movz"), 11n, 0n, 0n], __th_8);
+      const __th_10 = cons([sym("lbl"), ".La_md_cmp"], __th_9);
+      const __th_11 = cons([sym("ldr-b"), 12n, 10n, 0n], __th_10);
+      const __th_12 = cons([sym("ldr-rb"), 13n, 31n, 11n, 0n], __th_11);
+      const __th_13 = cons([sym("cmp-r"), 12n, 13n], __th_12);
+      const __th_14 = cons([sym("bcond"), "ne", ".La_md_env"], __th_13);
+      const __th_15 = cons([sym("cbz"), 13n, ".La_md_ret"], __th_14);
+      const __th_16 = cons([sym("add-i"), 10n, 10n, 1n], __th_15);
+      const __th_17 = cons([sym("add-i"), 11n, 11n, 1n], __th_16);
+      const __th_18 = cons([sym("cmp-i"), 11n, 20n], __th_17);
+      const __th_19 = cons([sym("bcond"), "lo", ".La_md_cmp"], __th_18);
+      const __th_20 = cons([sym("b"), ".La_md_ret"], __th_19);
+      const __th_21 = cons([sym("lbl"), ".La_md_aux"], __th_20);
+      const __th_22 = cons([sym("ldr-x"), 10n, 9n, 0n], __th_21);
+      const __th_23 = cons([sym("ldr-x"), 11n, 9n, 8n], __th_22);
+      const __th_24 = cons([sym("add-i"), 9n, 9n, 16n], __th_23);
+      const __th_25 = cons([sym("cbz"), 10n, ".La_md_ret"], __th_24);
+      const __th_26 = cons([sym("cmp-i"), 10n, 16n], __th_25);
+      const __th_27 = cons([sym("bcond"), "ne", ".La_md_aux"], __th_26);
+      const __th_28 = cons([sym("tbz"), 11n, 1n, ".La_md_ret"], __th_27);
+      const __th_29 = cons([sym("movz"), 0n, 5n, 0n], __th_28);
+      const __th_30 = cons([sym("tbz"), 11n, 4n, ".La_md_ret"], __th_29);
+      const __th_31 = cons([sym("movz"), 0n, 7n, 0n], __th_30);
+      const __th_32 = cons([sym("lbl"), ".La_md_ret"], __th_31);
+      const __th_33 = cons([sym("add-i"), 31n, 31n, 32n], __th_32);
+      const __th_34 = cons([sym("str-x"), 31n, 28n, 224n], __th_33);
+      return cons([sym("ret")], __th_34);
+    })()
+  );
+}
+
+/** Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`. */
+// local
+function xaA64mdCrcFoldMem(acc, v, kv, off) {
+  const __th_1 = acc;
+  const __th_2 = cons([sym("v-pmull"), 4n, v, kv], __th_1);
+  const __th_3 = cons([sym("v-pmull2"), 6n, v, kv], __th_2);
+  const __th_4 = cons([sym("ldr-q"), 7n, 1n, off], __th_3);
+  const __th_5 = cons([sym("v-eor"), v, 4n, 6n], __th_4);
+  return cons([sym("v-eor"), v, v, 7n], __th_5);
+}
+
+/** Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`). */
+// local
+function xaA64mdCrcFoldReg(acc, src, dst, kv) {
+  const __th_1 = acc;
+  const __th_2 = cons([sym("v-pmull"), 4n, src, kv], __th_1);
+  const __th_3 = cons([sym("v-pmull2"), 7n, src, kv], __th_2);
+  const __th_4 = cons([sym("v-eor"), dst, dst, 4n], __th_3);
+  return cons([sym("v-eor"), dst, dst, 7n], __th_4);
+}
+
+/**
+ * Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+ * 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+ */
+// local
+function xaA64mdCrc32IeeeIr(lbl) {
+  const a0 = (() => {
+    const __th_1 = [[sym("lbl"), lbl]];
+    const __th_2 = cons([sym("ldr-q"), 0n, 1n, 0n], __th_1);
+    const __th_3 = cons([sym("ldr-q"), 1n, 1n, 16n], __th_2);
+    const __th_4 = cons([sym("ldr-q"), 2n, 1n, 32n], __th_3);
+    const __th_5 = cons([sym("ldr-q"), 3n, 1n, 48n], __th_4);
+    const __th_6 = cons([sym("mvn-r"), 0n, 0n], __th_5);
+    const __th_7 = cons([sym("ubfm"), 0n, 0n, 0n, 31n], __th_6);
+    const __th_8 = cons([sym("fmov-dx"), 4n, 0n], __th_7);
+    const __th_9 = cons([sym("v-eor"), 0n, 0n, 4n], __th_8);
+    const __th_10 = cons([sym("add-i"), 1n, 1n, 64n], __th_9);
+    const __th_11 = cons([sym("sub-i"), 2n, 2n, 64n], __th_10);
+    const __th_12 = cons([sym("cmp-i"), 2n, 64n], __th_11);
+    return cons([sym("bcond"), "lo", ".La_crc_f4"], __th_12);
+  })();
+  const a1 = cons([sym("lbl"), ".La_crc_lp64"], xaA64mdLoadQ(a0, 5n, 5708721108n, 7631803798n));
+  const a2 = xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(a1, 0n, 5n, 0n), 1n, 5n, 16n), 2n, 5n, 32n), 3n, 5n, 48n);
+  const a3 = xaA64mdLoadQ((() => {
+    const __th_1 = a2;
+    const __th_2 = cons([sym("add-i"), 1n, 1n, 64n], __th_1);
+    const __th_3 = cons([sym("sub-i"), 2n, 2n, 64n], __th_2);
+    const __th_4 = cons([sym("cmp-i"), 2n, 64n], __th_3);
+    const __th_5 = cons([sym("bcond"), "hs", ".La_crc_lp64"], __th_4);
+    return cons([sym("lbl"), ".La_crc_f4"], __th_5);
+  })(), 6n, 6259578832n, 3433693342n);
+  const a4 = xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0n, 1n, 6n), 1n, 2n, 6n), 2n, 3n, 6n);
+  const a5 = (() => {
+    const __th_1 = cons([sym("lbl"), ".La_crc_lp16"], a4);
+    const __th_2 = cons([sym("cmp-i"), 2n, 16n], __th_1);
+    const __th_3 = cons([sym("bcond"), "lo", ".La_crc_red"], __th_2);
+    const __th_4 = cons([sym("v-pmull"), 4n, 3n, 6n], __th_3);
+    const __th_5 = cons([sym("v-pmull2"), 7n, 3n, 6n], __th_4);
+    const __th_6 = cons([sym("ldr-q"), 16n, 1n, 0n], __th_5);
+    const __th_7 = cons([sym("v-eor"), 3n, 4n, 7n], __th_6);
+    const __th_8 = cons([sym("v-eor"), 3n, 3n, 16n], __th_7);
+    const __th_9 = cons([sym("add-i"), 1n, 1n, 16n], __th_8);
+    const __th_10 = cons([sym("sub-i"), 2n, 2n, 16n], __th_9);
+    const __th_11 = cons([sym("b"), ".La_crc_lp16"], __th_10);
+    const __th_12 = cons([sym("lbl"), ".La_crc_red"], __th_11);
+    const __th_13 = cons([sym("v-movi0"), 17n], __th_12);
+    const __th_14 = cons([sym("v-ext"), 4n, 3n, 17n, 8n], __th_13);
+    const __th_15 = cons([sym("v-ext"), 18n, 6n, 17n, 8n], __th_14);
+    const __th_16 = cons([sym("v-pmull"), 3n, 3n, 18n], __th_15);
+    return cons([sym("v-eor"), 3n, 3n, 4n], __th_16);
+  })();
+  const a6 = xaA64mdLoadQ(xaA64mdLoadQ(a5, 5n, 5969371428n, 0n), 19n, 4294967295n, 0n);
+  const a7 = (() => {
+    const __th_1 = a6;
+    const __th_2 = cons([sym("v-ext"), 4n, 3n, 17n, 4n], __th_1);
+    const __th_3 = cons([sym("v-and"), sym("b16"), 3n, 3n, 19n], __th_2);
+    const __th_4 = cons([sym("v-pmull"), 3n, 3n, 5n], __th_3);
+    return cons([sym("v-eor"), 3n, 3n, 4n], __th_4);
+  })();
+  const a8 = xaA64mdLoadQ(xaA64mdLoadQ(a7, 5n, 8439010881n, 0n), 6n, 7976584769n, 0n);
+  return reverse(
+    (() => {
+      const __th_1 = a8;
+      const __th_2 = cons([sym("v-mov"), 4n, 3n], __th_1);
+      const __th_3 = cons([sym("v-and"), sym("b16"), 3n, 3n, 19n], __th_2);
+      const __th_4 = cons([sym("v-pmull"), 3n, 3n, 5n], __th_3);
+      const __th_5 = cons([sym("v-and"), sym("b16"), 3n, 3n, 19n], __th_4);
+      const __th_6 = cons([sym("v-pmull"), 3n, 3n, 6n], __th_5);
+      const __th_7 = cons([sym("v-eor"), 3n, 3n, 4n], __th_6);
+      const __th_8 = cons([sym("v-umov-d"), 0n, 3n, 0n], __th_7);
+      const __th_9 = cons([sym("ubfm"), 0n, 0n, 32n, 63n], __th_8);
+      const __th_10 = cons([sym("mvn-r"), 0n, 0n], __th_9);
+      const __th_11 = cons([sym("ubfm"), 0n, 0n, 0n, 31n], __th_10);
+      const __th_12 = cons([sym("str-x"), 31n, 28n, 224n], __th_11);
+      return cons([sym("ret")], __th_12);
+    })()
+  );
+}
+
+/**
+ * Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+ * Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+ */
+// local
+function xaA64mdAdler32Ir(lbl) {
+  const a0 = xaA64mdLoadQ([[sym("lbl"), lbl]], 4n, 71777214294589695n, 71777214294589695n);
+  const a1 = xaA64mdLoadQ(a0, 5n, 2814801307631632n, 562967133683720n);
+  const a2 = xaA64mdLoadQ(a1, 6n, 2533322035888143n, 281487861940231n);
+  return reverse(
+    (() => {
+      const __th_1 = a2;
+      const __th_2 = cons([sym("ubfm"), 4n, 0n, 0n, 15n], __th_1);
+      const __th_3 = cons([sym("ubfm"), 5n, 0n, 16n, 31n], __th_2);
+      const __th_4 = cons([sym("movz"), 8n, 65521n, 0n], __th_3);
+      const __th_5 = cons([sym("lbl"), ".La_adl_out"], __th_4);
+      const __th_6 = cons([sym("ubfm"), 6n, 2n, 4n, 63n], __th_5);
+      const __th_7 = cons([sym("cmp-i"), 6n, 128n], __th_6);
+      const __th_8 = cons([sym("bcond"), "ls", ".La_adl_k"], __th_7);
+      const __th_9 = cons([sym("movz"), 6n, 128n, 0n], __th_8);
+      const __th_10 = cons([sym("lbl"), ".La_adl_k"], __th_9);
+      const __th_11 = cons([sym("movz"), 7n, 16n, 0n], __th_10);
+      const __th_12 = cons([sym("mul"), 7n, 6n, 7n], __th_11);
+      const __th_13 = cons([sym("sub-r"), 2n, 2n, 7n], __th_12);
+      const __th_14 = cons([sym("fmov-dx"), 0n, 4n], __th_13);
+      const __th_15 = cons([sym("fmov-dx"), 1n, 5n], __th_14);
+      const __th_16 = cons([sym("v-movi0"), 2n], __th_15);
+      const __th_17 = cons([sym("lbl"), ".La_adl_in"], __th_16);
+      const __th_18 = cons([sym("ldr-q"), 3n, 1n, 0n], __th_17);
+      const __th_19 = cons([sym("v-add"), sym("s4"), 2n, 2n, 0n], __th_18);
+      const __th_20 = cons([sym("v-and"), sym("b16"), 7n, 3n, 4n], __th_19);
+      const __th_21 = cons([sym("v-ushr"), sym("h8"), 16n, 3n, 8n], __th_20);
+      const __th_22 = cons([sym("v-add"), sym("h8"), 17n, 7n, 16n], __th_21);
+      const __th_23 = cons([sym("v-saddlp-s4"), 17n, 17n], __th_22);
+      const __th_24 = cons([sym("v-add"), sym("s4"), 0n, 0n, 17n], __th_23);
+      const __th_25 = cons([sym("v-mul"), sym("h8"), 18n, 7n, 5n], __th_24);
+      const __th_26 = cons([sym("v-mla"), sym("h8"), 18n, 16n, 6n], __th_25);
+      const __th_27 = cons([sym("v-saddlp-s4"), 18n, 18n], __th_26);
+      const __th_28 = cons([sym("v-add"), sym("s4"), 1n, 1n, 18n], __th_27);
+      const __th_29 = cons([sym("add-i"), 1n, 1n, 16n], __th_28);
+      const __th_30 = cons([sym("sub-i"), 6n, 6n, 1n], __th_29);
+      const __th_31 = cons([sym("cbnz"), 6n, ".La_adl_in"], __th_30);
+      const __th_32 = cons([sym("v-shl-s4"), 2n, 2n, 4n], __th_31);
+      const __th_33 = cons([sym("v-add"), sym("s4"), 1n, 1n, 2n], __th_32);
+      const __th_34 = cons([sym("v-addv"), sym("s4"), 0n, 0n], __th_33);
+      const __th_35 = cons([sym("v-umov-s"), 4n, 0n, 0n], __th_34);
+      const __th_36 = cons([sym("v-addv"), sym("s4"), 1n, 1n], __th_35);
+      const __th_37 = cons([sym("v-umov-s"), 5n, 1n, 0n], __th_36);
+      const __th_38 = cons([sym("udiv"), 9n, 4n, 8n], __th_37);
+      const __th_39 = cons([sym("msub"), 4n, 9n, 8n, 4n], __th_38);
+      const __th_40 = cons([sym("udiv"), 9n, 5n, 8n], __th_39);
+      const __th_41 = cons([sym("msub"), 5n, 9n, 8n, 5n], __th_40);
+      const __th_42 = cons([sym("cbnz"), 2n, ".La_adl_out"], __th_41);
+      const __th_43 = cons([sym("movz"), 9n, 1n, 1n], __th_42);
+      const __th_44 = cons([sym("madd"), 0n, 5n, 9n, 4n], __th_43);
+      const __th_45 = cons([sym("str-x"), 31n, 28n, 224n], __th_44);
+      return cons([sym("ret")], __th_45);
+    })()
+  );
+}
+
+/** Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name. */
+function xaA64MediaLeafIr(fname, lbl) {
+  if (al_equal(fname, "rt_media_hw_probe")) {
+    return xaA64mdProbeIr(lbl);
+  } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
+    return xaA64mdCrc32IeeeIr(lbl);
+  } else if (al_equal(fname, "rt_adler32_hw")) {
+    return xaA64mdAdler32Ir(lbl);
+  } else {
+    throw new Error(("xa-a64-media-leaf-ir: unknown a64-media-hw leaf " + fname));
+  }
 }
 

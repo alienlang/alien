@@ -1904,7 +1904,7 @@
        "fx<" "fx>" "fx<=" "fx>=" "fx="
        "fxand" "fxor" "fxxor" "fxshl" "fxshr"
        "eq" "equal" "<" ">" "<=" ">=" "="
-       "bytes-skip-ws" "bytes-scan-atom" "bytes-u32-at" "bytes-crc32c")))))
+       "bytes-skip-ws" "bytes-scan-atom" "bytes-u32-at" "bytes-crc32c" "bytes-find-html-special")))))
 
 ;; Limits `-O2` CSE to scalar, pure non-allocating calls so a temporary cannot drop secondary values.
 (def xa-o2-cse-op-ok-p (opname args argc oshad rtenv mset ctxinfo)
@@ -2594,15 +2594,15 @@
 ;; denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 ;; exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 ;; their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-(def xa-gtyp-narrow-pred-num (bn cur0 truth)
+(def xa-gtyp-narrow-pred-num (bn cur0 truth st0)
   (let* ((cur (xa-gtyp-narrow-canon cur0 nil))
          (isopt (and (pairp cur) (equal (car cur) "?")))
          (inner (if isopt (nth 1 cur) cur)))
     (cond
-      ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth))
-      ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil))
+      ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth st0))
+      ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil st0))
       ((equal bn "numberp") (cons t "int"))
-      (t (xa-gtyp-narrow-pred-type bn cur truth)))))
+      (t (xa-gtyp-narrow-pred-type bn cur truth st0)))))
 
 ;; Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
 ;; nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
@@ -2614,14 +2614,16 @@
     (t cur)))
 
 ;; Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
-;; `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
-;; the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+;; `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+;; reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+;; an f64, so a nullable `(? T)` is dead exactly when `T` is.
 (def xa-gtyp-f64p-kind (tp0 subst)
   (let* ((tp (xa-gtyp-deref tp0 subst))
          (isopt (and (pairp tp) (equal (car tp) "?")))
          (in (if isopt (xa-gtyp-deref (nth 1 tp) subst) tp)))
     (cond
       ((and isopt (pairp in) (equal (car in) "?")) (xa-gtyp-f64p-kind in subst))
+      ((xa-mty-nt-member-p in (xa-sb-get-val " ?st0" subst)) 'keep)
       ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "num")) 'f64)
       ((and (pairp in) (equal (car in) "uv")) (if isopt 'f64 'keep))
       ((pairp in) (if (xa-str-in (car in) "g" "fn" "h" "values") 'dead 'keep))

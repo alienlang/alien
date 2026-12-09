@@ -1,0 +1,144 @@
+;;; examples/alienpic/mvc/test_alienpic_db.aln -- Pure AlienDB Mobile (lib/db_mobile/{log,registers,search_norm})
+;;; end-to-end test suite for standalone AlienPic's touch.bridge.db.v1 backend.
+;;; Verifies catalog seeding, HLC LWW multi-device conflict-free sync, fold-v1 BM25 search,
+;;; fail-closed bridge validation, and torn-tail ADML v1 crash recovery.
+
+(import result :as res)
+(import db_mobile.log :as adml)
+(import str :as s)
+(import alienpic_db :as apdb)
+
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] test_alienpic_db: " label)) 1)))
+
+(def- str-contains-loop ((hay str) (needle str) (i i64) (hn i64) (nn i64)) -> bool
+  (cond
+    ((fx> (fx+ i nn) hn) nil)
+    ((string-eq-at hay i needle) t)
+    (t (str-contains-loop hay needle (fx+ i 1) hn nn))))
+
+(def- str-contains? ((hay str) (needle str)) -> bool
+  (let ((hn (len hay)) (nn (len needle)))
+    (if (fx= nn 0) t (str-contains-loop hay needle 0 hn nn))))
+
+(def- apply-seq ((s apdb/ApDbSession) (qs (list str))) -> (res/Result apdb/ApDbSession str)
+  (if (null qs)
+    (res/Ok s)
+    (let ((req (cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"" (car qs) "\"}")))
+      (match (apdb/apdb-apply-bridge-json s req)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s1) (apply-seq s1 (cdr qs)))))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((f0 0)
+         (r0 (apdb/apdb-open ""))
+         (f1 (fx+ f0 (check "open-fresh-ok" (res/ok-p r0)))))
+    (match r0
+      ((res/Err e) (progn (print (cat "[FAIL] open-fresh: " e)) 1))
+      ((res/Ok s0)
+       (let* ((f2 (fx+ f1 (check "seed-24-photos" (fx= (apdb/apdbsession-photo-count s0) 24))))
+              (f3 (fx+ f2 (check "fresh-wal-36b" (fx= (len (apdb/apdbsession-wal s0)) 36))))
+              ;; 6 local writes + 2 remote HLC LWW merges (one newer remote like on photo 5,
+              ;; one stale remote unlike on photo 3 that MUST lose to local newer HLC!).
+              (r1 (apply-seq s0 (list "like:3:1" "like:0:0" "save:3:1" "follow:5:1"
+                                      "comment:3:Europa ice ridge!" "like:142:1"
+                                      "sync_remote:like:5:1:1700000099000:2"
+                                      "sync_remote:like:3:0:1700000000500:2")))
+              (f4 (fx+ f3 (check "apply-8-tx-ok" (res/ok-p r1)))))
+         (match r1
+           ((res/Err e) (progn (print (cat "[FAIL] apply-8-tx: " e)) 1))
+           ((res/Ok s1)
+            (let* ((wal-good (apdb/apdbsession-wal s1))
+                   (f5 (fx+ f4 (check "tx-seq-8" (fx= (apdb/apdbsession-tx-seq s1) 8))))
+                   (f6 (fx+ f5 (check "photos-upsert-25" (fx= (apdb/apdbsession-photo-count s1) 25))))
+                   (f6b (fx+ f6 (check "sync-merges-2" (fx= (apdb/apdbsession-sync-count s1) 2))))
+                   ;; Fail-closed guards (bad store, bad mode, OOB id, far-future quarantined HLC,
+                   ;; invalid local 0|1 mutation value, spoofed local replica=1, and invalid UTF-8 comment).
+                   (bad1 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"bad store!\",\"mode\":\"aql\",\"query\":\"sync\"}"))
+                   (bad2 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"sql\",\"query\":\"sync\"}"))
+                   (bad3 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"follow:99:1\"}"))
+                   (bad4 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:2:1:1700999999000:2\"}"))
+                   (bad5 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:3:bogus\"}"))
+                   (bad6 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"save:3:2\"}"))
+                   (bad7 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"follow:1:yes\"}"))
+                   (bad8 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:3:0:1700000001000:1\"}"))
+                   (bad-utf8-req (cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"comment:3:" (bytes-byte 255) "\"}"))
+                   (bad9 (apdb/apdb-apply-bridge-json s1 bad-utf8-req))
+                   (f7 (fx+ f6b (check "fail-closed-guards"
+                                  (and (res/err-p bad1) (res/err-p bad2) (res/err-p bad3) (res/err-p bad4)
+                                       (res/err-p bad5) (res/err-p bad6) (res/err-p bad7) (res/err-p bad8)
+                                       (res/err-p bad9)))))
+                   ;; Non-data checkpoint marker frame replay must still advance tx-seq for deterministic HLC pt.
+                   (ckpt-ok
+                     (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-CHECKPOINT-MARKER) 9 "")
+                       ((res/Err _) nil)
+                       ((res/Ok ck-fr)
+                        (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-WRITE) 10 "like:7:1")
+                          ((res/Err _) nil)
+                          ((res/Ok wr-fr)
+                           (match (apdb/apdb-open (cat wal-good ck-fr wr-fr))
+                             ((res/Err _) nil)
+                             ((res/Ok s-ck) (fx= (apdb/apdbsession-tx-seq s-ck) 10))))))))
+                   (f7b (fx+ f7 (check "checkpoint-marker-replay-tx-seq" ckpt-ok)))
+                   ;; Frames earlier builds accepted (lenient 0|1, remote replica 1) must replay, never brick the WAL.
+                   (legacy-ok
+                     (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-WRITE) 9 "like:3:bogus")
+                       ((res/Err _) nil)
+                       ((res/Ok lf)
+                        (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-SYNC-MERGE) 10
+                                                       "sync_remote:save:4:1:1700000001000:1")
+                          ((res/Err _) nil)
+                          ((res/Ok sf) (res/ok-p (apdb/apdb-open (cat wal-good lf sf))))))))
+                   (f7c (fx+ f7b (check "legacy-frames-replay" legacy-ok)))
+                   ;; A write past APDB-MAX-WAL-BYTES is refused (the stateless wrappers reopen the WAL from hex on
+                   ;; every call), a smaller write that still fits is accepted, and the resulting WAL reopens.
+                   (budget-ok
+                     (let ((pad (fx- (fx- (fx- (apdb/APDB-MAX-WAL-BYTES) 40) (len wal-good)) (adml/ADML-FRAME-OVERHEAD))))
+                       (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-CHECKPOINT-MARKER) 9 (s/repeat "x" pad))
+                         ((res/Err _) nil)
+                         ((res/Ok big)
+                          (match (apdb/apdb-open (cat wal-good big))
+                            ((res/Err _) nil)
+                            ((res/Ok sb)
+                             (and (match (apdb/apdb-apply-bridge-json sb "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"comment:3:nice shot 14135\"}")
+                                    ((res/Err e) (equal e "wal byte budget exceeded"))
+                                    ((res/Ok _) nil))
+                                  (match (apdb/apdb-apply-bridge-json sb "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:3:1\"}")
+                                    ((res/Err _) nil)
+                                    ((res/Ok sf)
+                                     (and (fx= (len (apdb/apdbsession-wal sf)) (fx- (apdb/APDB-MAX-WAL-BYTES) 8))
+                                          (res/ok-p (apdb/apdb-open (apdb/apdbsession-wal sf)))))))))))))
+                   (f7d (fx+ f7c (check "wal-byte-budget" budget-ok)))
+                   ;; Torn-tail crash simulation + hex roundtrip recovery via lib/db_mobile/log.aln adml-scan!
+                   (hex-ok (apdb/apdb-wal-hex s1))
+                   (torn-raw (cat wal-good "TORN_TAIL_BYTES"))
+                   (r-rec (apdb/apdb-open torn-raw))
+                   (f8 (fx+ f7d (check "torn-tail-recover-ok" (res/ok-p r-rec)))))
+              (match r-rec
+                ((res/Err e) (progn (print (cat "[FAIL] torn-tail-recover: " e)) 1))
+                ((res/Ok s2)
+                 (let* ((js (apdb/apdb-state-json s2))
+                        (phs (apdb/apdb-photos-json s2 0 5))
+                        (srch1 (apdb/apdb-search-json s2 "ice ridg" 5))
+                        (srch2 (apdb/apdb-search-json s2 "EUROPA" 8))
+                        (f9 (fx+ f8 (check "recover-tx-8" (fx= (apdb/apdbsession-tx-seq s2) 8))))
+                        (f10 (fx+ f9 (check "recover-wal-trimmed" (equal (apdb/apdb-wal-hex s2) hex-ok))))
+                        ;; Photo 3 stays liked (stale remote 1700000000500 lost to local 1700000001000),
+                        ;; Photo 5 is liked via remote HLC 1700000099000!
+                        (f11 (fx+ f10 (check "recover-hlc-lww-and-comment"
+                                        (and (str-contains? js "\"likes\":[3,5,142]")
+                                             (str-contains? js "\"unlikes\":[0]")
+                                             (str-contains? js "\"saved\":[3]")
+                                             (str-contains? js "\"follows\":[5]")
+                                             (str-contains? js "\"sync_merges\":2")
+                                             (str-contains? js "Europa ice ridge!")))))
+                        (f12 (fx+ f11 (check "photos-query-nonempty" (str-contains? phs "Europa Vista #0"))))
+                        (f13 (fx+ f12 (check "bm25-comment-prefix-hit"
+                                        (and (str-contains? srch1 "\"ok\":true")
+                                             (str-contains? srch1 "\"id\":3")))))
+                        (f14 (fx+ f13 (check "bm25-world-casefold-hit"
+                                        (and (str-contains? srch2 "\"ok\":true")
+                                             (str-contains? srch2 "Europa Vista #0"))))))
+                   (if (fx= f14 0)
+                     (progn (print "[PASS] test_alienpic_db: AlienDB Mobile (ADML v1 + HLC LWW + BM25 + torn-tail recovery) PASS") 0)
+                     1))))))))))))

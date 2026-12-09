@@ -576,7 +576,7 @@
          (xar-compact-str-loop s (fx+ i 1) n seg acc nil))))))
 
 ;; Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
-;; inside block comments so rendered comments stay syntactically safe across all targets.
+;; and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 (def xar-sanitize-comment-loop (s i n seg is-block acc)
   (if (fx>= i n)
     (if (and (null acc) (fx= seg 0))
@@ -593,9 +593,10 @@
         ((xar-core-m-ls-ps-p s i n cc)
          (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-sanitize-comment-loop s (fx+ i 3) n (fx+ i 3) is-block (cons " " acc2))))
-        ((and is-block (fx= cc 42) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 47))
-         (let ((acc2 (xar-core-m-flush s seg i acc)))
-           (xar-sanitize-comment-loop s (fx+ i 2) n (fx+ i 2) is-block (cons "* /" acc2))))
+        ((and is-block (fx< (fx+ i 1) n)
+              (let ((d (at s (fx+ i 1)))) (or (and (fx= cc 42) (fx= d 47)) (and (fx= cc 47) (fx= d 42)))))
+         (let ((acc2 (xar-core-m-flush s seg (fx+ i 1) acc)))
+           (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons " " acc2))))
         ((fx>= cc 128)
          (let ((k (xar-utf8-seq-len s i n)))
            (if (fx> k 0)

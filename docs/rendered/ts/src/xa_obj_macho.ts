@@ -1295,7 +1295,8 @@ export function xaMachoBuildHeader(plat: unknown, minos: unknown, sdk: unknown, 
  * Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
  * as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
  */
-export function xaObjMachoEmit(bundle: unknown): unknown {
+export function xaObjMachoEmit(bundle0: unknown): unknown {
+  const bundle = xaObjPruneBssBundle(bundle0);
   const arch = xaObjBArch(bundle);
   const os = xaObjBOs(bundle);
   const _chkArch = (

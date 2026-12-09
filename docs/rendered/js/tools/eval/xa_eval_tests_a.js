@@ -979,12 +979,20 @@ function xaeTestSprint234ModulesAndTasks() {
                       ? (
                         al_truthy(xaeCheckEval("sp234-future-memo", "(let ((f (future (vec 1 2)))) (eq (force f) (force f)))", true))
                           ? (
-                            al_truthy(xaeCheckError("sp234-future-send-reject", "(send (self) (future 42))"))
+                            al_truthy(xaeCheckEval("typed-tail-pmapvec-pfold-own-ret", "(def f1 ((xs (vec i64))) -> (vec i64) (pmap-vec (lambda ((x i64)) -> i64 (* x 2)) xs))\n       (def f2 ((xs (vec i64))) -> (vec i64) (let ((g (lambda ((x i64)) -> i64 (+ x 1)))) (pmap-vec g xs)))\n       (def f3 ((xs (vec i64))) -> list (pfold (lambda ((x i64)) -> i64 (* x 2)) (lambda (a b) (cons b a)) nil xs))\n       (def f4 ((xs (list i64))) -> str\n         (pfold (lambda ((x i64)) -> i64 x) (lambda ((a any) (b i64)) -> str (cat (str a) (str b))) \"\" xs))\n       (list (f1 #(1 2 3)) (f2 #(1 2)) (f3 #(1 2 3)) (f4 '(1 2)))", [[2n, 4n, 6n], [2n, 3n], [6n, 4n, 2n], "12"]))
                               ? (
-                                al_truthy(xaeCheckEval("sp234-future-spawn-capture", "(let ((me (self)) (f (future 42))) (spawn (lambda () (send me (force f))) nil) (recv))", 42n))
+                                al_truthy(xaeCheckErrorMsg("typed-tail-pmapvec-elem-ret-guard", "(def f ((xs vec)) -> (vec i64) (pmap-vec (lambda ((x any)) -> i64 x) xs)) (f (vec 1 \"a\"))", "Type error: expected i64, got string"))
                                   ? (
-                                    al_truthy(xaeCheckError("sp234-parlet-dup", "(par-let ((x 1) (x 2)) x)"))
-                                      ? xaeCheckError("sp234-let-dup", "(let ((x 1) (x 2)) x)")
+                                    al_truthy(xaeCheckError("sp234-future-send-reject", "(send (self) (future 42))"))
+                                      ? (
+                                        al_truthy(xaeCheckEval("sp234-future-spawn-capture", "(let ((me (self)) (f (future 42))) (spawn (lambda () (send me (force f))) nil) (recv))", 42n))
+                                          ? (
+                                            al_truthy(xaeCheckError("sp234-parlet-dup", "(par-let ((x 1) (x 2)) x)"))
+                                              ? xaeCheckError("sp234-let-dup", "(let ((x 1) (x 2)) x)")
+                                              : null
+                                          )
+                                          : null
+                                      )
                                       : null
                                   )
                                   : null

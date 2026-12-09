@@ -409,8 +409,8 @@
                       (nid (nth 1 bo)))
                  (xa-xao-run-base-waves nforms base-mset nid (+ pass-num 1) allow-pre (nth 3 bo)))))))))))
 
-;; Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
-(def xa-xao-expand-priv-mod-macs (um mod-exps) !jit
+;; Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
+(def xa-xao-expand-priv-mod-macs-with (um mod-exps sib-forms) !jit
   (let* ((sp (xa-xao-split-unit-macs um mod-exps nil nil nil))
          (pmacs (nth 0 sp))
          (emacs (nth 1 sp))
@@ -421,13 +421,18 @@
         (if (null (or (xa-umac-mentions-any emacs pmset)
                       (xa-umac-mentions-any others pmset)))
           um
-          (let* ((start-id (+ (xa-umac-max-mg-loop (list um) 0) 1))
-                 (comb (xa-append-fast pmacs (cons (list '__xa_xao_unit_sep__) (xa-append-fast others emacs))))
-                 (res (xa-xao-run-base-waves comb pmset start-id 0 nil (xa-umac-total-fuel))))
+          (let* ((start-id (+ (xa-umac-max-mg-loop (list sib-forms um) 0) 1))
+                 (pre (if (null sib-forms) pmacs (xa-append-fast sib-forms pmacs)))
+                 (comb (xa-append-fast pre (cons (list '__xa_xao_unit_sep__) (xa-append-fast others emacs))))
+                 (res (xa-xao-run-base-waves comb pmset start-id 0 (not (null sib-forms)) (xa-umac-total-fuel))))
             (if (null (car res))
               (error (cat "Macro expansion error: " (cdr res)))
               (let ((new-after (xa-xao-after-sep (cdr res))))
                 (xa-append-fast pmacs new-after)))))))))
+
+;; Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+(def xa-xao-expand-priv-mod-macs (um mod-exps) !jit
+  (xa-xao-expand-priv-mod-macs-with um mod-exps nil))
 
 ;; Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
 (def xa-xao-index-unit-helpers (forms uid rmap hmap tmap priv-raw pub-raw)
@@ -550,15 +555,19 @@
           (xa-xao-prescan-mods (cdr units) (car mr) (cdr mr)))
         (xa-xao-prescan-mods (cdr units) seen acc)))))
 
-;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-(def xa-xao-other-mods-for-unit (forms all-mods acc)
+;; Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+(def xa-xao-other-mod-metas (forms all-mods acc)
   (if (null all-mods)
-    (xa-mod-ifm-mods (reverse acc) nil)
+    (reverse acc)
     (let* ((m (car all-mods))
            (mnm (string-downcase (nth 1 m))))
       (if (xa-xao-unit-defines-mod-p forms mnm)
-        (xa-xao-other-mods-for-unit forms (cdr all-mods) acc)
-        (xa-xao-other-mods-for-unit forms (cdr all-mods) (cons m acc))))))
+        (xa-xao-other-mod-metas forms (cdr all-mods) acc)
+        (xa-xao-other-mod-metas forms (cdr all-mods) (cons m acc))))))
+
+;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+(def xa-xao-other-mods-for-unit (forms all-mods acc)
+  (xa-mod-ifm-mods (xa-xao-other-mod-metas forms all-mods acc) nil))
 
 ;; Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
 (def xa-xao-unit-defines-mod-p (forms mnm)
@@ -570,8 +579,63 @@
         t
         (xa-xao-unit-defines-mod-p (cdr forms) mnm)))))
 
-;; Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types outer-mods) !jit
+;; Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
+(def xa-xao-collect-unit-priv-macs (forms uid mod-exps rmap acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (and (xa-umac-form-is-defmacro-p f) (xa-proper-list-p f) (>= (xa-list-len f) 4) (symbolp (nth 1 f))
+               (null (xa-xao-mac-exported-p f mod-exps)))
+        (xa-xao-collect-unit-priv-macs (cdr forms) uid mod-exps rmap (cons (cons uid (xa-xao-arw-mac-form f rmap)) acc))
+        (xa-xao-collect-unit-priv-macs (cdr forms) uid mod-exps rmap acc)))))
+
+;; Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
+(def xa-xao-filter-other-uid (tforms self-uid acc)
+  (if (null tforms)
+    (reverse acc)
+    (let ((it (car tforms)))
+      (xa-xao-filter-other-uid (cdr tforms) self-uid (if (equal (car it) self-uid) acc (cons it acc))))))
+
+;; Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
+(def xa-xao-strip-alias-defs (aliases acc)
+  (if (null aliases)
+    (reverse acc)
+    (xa-xao-strip-alias-defs (cdr aliases) (cons (nth 3 (car aliases)) acc))))
+
+;; Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
+(def xa-xao-dedup-tagged-helpers (tforms seen acc)
+  (if (null tforms)
+    (cons seen (reverse acc))
+    (let* ((it (car tforms))
+           (uid (car it))
+           (hf (cdr it))
+           (hhd (if (and (pairp hf) (symbolp (car hf))) (string-downcase (str (car hf))) ""))
+           (kind (if (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")) "T:" "V:"))
+           (hnm0 (if (and (pairp hf) (pairp (cdr hf)))
+                   (let ((h1 (nth 1 hf)))
+                     (string-downcase (str (if (pairp h1) (car h1) h1))))
+                   ""))
+           (k (cat kind (cat (str uid) (cat ":" hnm0)))))
+      (if (not (null (xa-avl-get k seen)))
+        (xa-xao-dedup-tagged-helpers (cdr tforms) seen acc)
+        (xa-xao-dedup-tagged-helpers (cdr tforms) (xa-avl-put k t seen) (cons it acc))))))
+
+;; Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`.
+(def xa-xao-sib-forms-for-unit (uid pmacs hmap tmap pub-raw)
+  (if (null pmacs)
+    nil
+    (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+           (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+           (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+           (sib-h (xa-xao-filter-other-uid h0 uid nil)))
+      (if (null sib-h)
+        nil
+        (let ((pal (cdr (xa-xao-collect-pub-aliases sib-h pub-raw nil nil))))
+          (xa-append-fast (xa-xao-strip-tags sib-h nil) (xa-xao-strip-alias-defs pal nil)))))))
+
+;; Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+;; expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+(def xa-xao-pass1a-units (units uid pub-rmap uinfo-acc outer-types outer-mods)
   (if (null units)
     (cons pub-rmap (reverse uinfo-acc))
     (let* ((u0 (xa-norm-vec-lits (car units)))
@@ -582,11 +646,213 @@
            (mod-exps (if hasm (xa-xao-unit-mod-exports u0 nil) nil))
            (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit u0 outer-mods nil) nil))
            (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-mods-opt u0 outer-types seed-mods nil)) u0))
-           (um (if hasm (xa-xao-expand-priv-mod-macs um0 mod-exps) um0))
-           (priv-rmap (xa-xao-collect-priv-rmap um uid nil))
-           (pub-rmap1 (xa-xao-collect-pub-rmap um uid pub-rmap)))
-      (xa-xao-pass1-units (cdr units) (+ uid 1) pub-rmap1
-        (cons (list uid mod-exps um priv-rmap) uinfo-acc) outer-types outer-mods))))
+           (priv-rmap (xa-xao-collect-priv-rmap um0 uid nil))
+           (pub-rmap1 (xa-xao-collect-pub-rmap um0 uid pub-rmap)))
+      (xa-xao-pass1a-units (cdr units) (+ uid 1) pub-rmap1
+        (cons (list uid mod-exps um0 priv-rmap hasm) uinfo-acc) outer-types outer-mods))))
+
+;; Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
+(def xa-xao-index-pass1a (uinfos pub-rmap hmap tmap pub-raw)
+  (if (null uinfos)
+    (list hmap tmap pub-raw)
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (um0 (nth 2 ui))
+           (rmap (xa-xao-merge-avl (nth 3 ui) pub-rmap))
+           (hr (xa-xao-index-unit-helpers um0 uid rmap hmap tmap nil pub-raw)))
+      (xa-xao-index-pass1a (cdr uinfos) pub-rmap (nth 0 hr) (nth 1 hr) (cdr (nth 2 hr))))))
+
+;; Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
+(def xa-xao-mark-uids (tforms self-uid acc)
+  (if (null tforms)
+    acc
+    (let ((u (car (car tforms))))
+      (xa-xao-mark-uids (cdr tforms) self-uid (if (equal u self-uid) acc (xa-avl-put (str u) t acc))))))
+
+;; Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
+(def xa-xao-pass1b-needed-uids (uinfos pub-rmap0 hmap tmap acc)
+  (if (null uinfos)
+    acc
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um0 (nth 2 ui))
+           (rmap (xa-xao-merge-avl (nth 3 ui) pub-rmap0))
+           (sp (xa-xao-split-unit-macs um0 mod-exps nil nil nil))
+           (emacs-raw (nth 1 sp))
+           (acc1 (if (null emacs-raw) acc (xa-avl-put (str uid) t acc)))
+           (pmacs (xa-xao-collect-unit-priv-macs um0 uid mod-exps rmap nil))
+           (emacs (xa-xao-arw-mac-list emacs-raw uid rmap nil))
+           (allm (xa-append-fast pmacs emacs)))
+      (if (null allm)
+        (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap acc1)
+        (let* ((mmap (xa-xao-index-mac-map allm nil))
+               (todo (xa-xao-seed-mac-syms allm hmap tmap nil))
+               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil)))
+          (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap (xa-xao-mark-uids h0 uid acc1)))))))
+
+;; Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
+(def xa-xao-arw-mac-list (ms uid rmap acc)
+  (if (null ms)
+    (reverse acc)
+    (xa-xao-arw-mac-list (cdr ms) uid rmap (cons (cons uid (xa-xao-arw-mac-form (car ms) rmap)) acc))))
+
+;; True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
+(def xa-xao-has-pending-sib-p (tforms self-uid pending)
+  (cond
+    ((null tforms) nil)
+    ((and (not (equal (car (car tforms)) self-uid)) (not (null (xa-avl-get (str (car (car tforms))) pending)))) t)
+    (t (xa-xao-has-pending-sib-p (cdr tforms) self-uid pending))))
+
+;; Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
+(def xa-xao-pass1b-pending-init (uinfos need-uids acc)
+  (if (null uinfos)
+    acc
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um0 (nth 2 ui))
+           (hasm (nth 4 ui))
+           (has-pm (and hasm (not (null (xa-avl-get (str uid) need-uids)))
+                        (not (null (nth 0 (xa-xao-split-unit-macs um0 mod-exps nil nil nil)))))))
+      (xa-xao-pass1b-pending-init (cdr uinfos) need-uids (if has-pm (xa-avl-put (str uid) t acc) acc)))))
+
+;; One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+;; Returns `(list uinfos2 new-pending changed-p)`.
+(def xa-xao-pass1b-wave (uinfos pub-rmap0 hmap tmap pub-raw pending force pend-acc chg acc) !jit
+  (if (null uinfos)
+    (list (reverse acc) pend-acc chg)
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um0 (nth 2 ui))
+           (priv-rmap0 (nth 3 ui))
+           (hasm (nth 4 ui)))
+      (if (null (xa-avl-get (str uid) pending))
+        (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force pend-acc chg (cons ui acc))
+        (let* ((rmap (xa-xao-merge-avl priv-rmap0 pub-rmap0))
+               (pmacs (xa-xao-collect-unit-priv-macs um0 uid mod-exps rmap nil))
+               (mmap (xa-xao-index-mac-map pmacs nil))
+               (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+               (blocked (and (null force) (xa-xao-has-pending-sib-p h0 uid pending))))
+          (if blocked
+            (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force (xa-avl-put (str uid) t pend-acc) chg (cons ui acc))
+            (let* ((sib-h (xa-xao-filter-other-uid h0 uid nil))
+                   (sib-forms (if (null sib-h)
+                                nil
+                                (let ((pal (cdr (xa-xao-collect-pub-aliases sib-h pub-raw nil nil))))
+                                  (xa-append-fast (xa-xao-strip-tags sib-h nil) (xa-xao-strip-alias-defs pal nil)))))
+                   (um (xa-xao-expand-priv-mod-macs-with um0 mod-exps sib-forms))
+                   (priv-rmap1 (if (eq um um0) priv-rmap0 (xa-xao-collect-priv-rmap um uid nil))))
+              (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force pend-acc t
+                (cons (list uid mod-exps um priv-rmap1 hasm) acc)))))))))
+
+;; Rebuild the shared public mangling map across all units after Pass 1b waves finish.
+(def xa-xao-pass1b-finish (uinfos pub-rmap acc)
+  (if (null uinfos)
+    (cons pub-rmap (reverse acc))
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (um (nth 2 ui)))
+      (xa-xao-pass1b-finish (cdr uinfos) (xa-xao-collect-pub-rmap um uid pub-rmap)
+        (cons (list uid (nth 1 ui) um (nth 3 ui)) acc)))))
+
+;; Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+;; can call a sibling helper whose own body relies on that sibling's private macro.
+(def xa-xao-pass1b-fixpt (uinfos pub-rmap0 hmap tmap pub-raw pending round) !jit
+  (if (or (null pending) (>= round 16))
+    uinfos
+    (let* ((w (xa-xao-pass1b-wave uinfos pub-rmap0 hmap tmap pub-raw pending nil nil nil nil))
+           (uinfos1 (nth 0 w))
+           (pend1 (nth 1 w))
+           (chg (nth 2 w)))
+      (cond
+        ((null pend1) uinfos1)
+        ((null chg)
+         (nth 0 (xa-xao-pass1b-wave uinfos pub-rmap0 hmap tmap pub-raw pending t nil nil nil)))
+        (t
+         (let* ((pub1 (car (xa-xao-pass1b-finish uinfos1 nil nil)))
+                (idx1 (xa-xao-index-pass1a uinfos1 pub1 nil nil nil)))
+           (xa-xao-pass1b-fixpt uinfos1 pub1 (nth 0 idx1) (nth 1 idx1) (nth 2 idx1) pend1 (+ round 1))))))))
+
+;; Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+;; (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types outer-mods) !jit
+  (let* ((p1a (xa-xao-pass1a-units units uid pub-rmap nil outer-types outer-mods))
+         (pub0 (car p1a))
+         (uinfos0 (cdr p1a))
+         (idx (xa-xao-index-pass1a uinfos0 pub0 nil nil nil))
+         (need-uids (xa-xao-pass1b-needed-uids uinfos0 pub0 (nth 0 idx) (nth 1 idx) nil))
+         (pending0 (xa-xao-pass1b-pending-init uinfos0 need-uids nil))
+         (uinfos1 (xa-xao-pass1b-fixpt uinfos0 pub0 (nth 0 idx) (nth 1 idx) (nth 2 idx) pending0 0))
+         (fin (xa-xao-pass1b-finish uinfos1 pub-rmap nil)))
+    (cons (car fin) (xa-append-fast (reverse uinfo-acc) (cdr fin)))))
+
+;; Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
+(def xa-xao-collect-priv-ext-helpers (uinfos rmaps hmap tmap seen acc)
+  (if (null uinfos)
+    acc
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um (nth 2 ui))
+           (rhit (xa-avl-get (str uid) rmaps))
+           (rmap (if (null rhit) nil (cdr rhit)))
+           (pmacs (xa-xao-collect-unit-priv-macs um uid mod-exps rmap nil)))
+      (if (null pmacs)
+        (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap seen acc)
+        (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+               (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+               (sib-h (xa-xao-filter-other-uid h0 uid nil))
+               (dd (xa-xao-dedup-tagged-helpers sib-h seen nil)))
+          (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap (car dd)
+            (xa-append-fast acc (cdr dd))))))))
+
+;; Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+;; plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+(def xa-xao-priv-mac-ext-refs (u0 types-avl)
+  (let* ((um0 (xa-expand-modules-with-mods-opt u0 types-avl nil t))
+         (mod-exps (xa-xao-unit-mod-exports u0 nil))
+         (hr (xa-xao-index-unit-helpers um0 0 nil nil nil nil nil))
+         (hmap (nth 0 hr))
+         (tmap (nth 1 hr))
+         (pmacs (xa-xao-collect-unit-priv-macs um0 0 mod-exps nil nil)))
+    (if (null pmacs)
+      (cons nil nil)
+      (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+             (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+             (helpers (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+             (ext0 (xa-xao-collect-mac-type-ext-refs pmacs hmap tmap
+                     (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil)))
+             (ext-refs (xa-xao-collect-helpers-ext-refs helpers hmap tmap mmap ext0))
+             (need-full (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0)))))
+        (cons ext-refs need-full)))))
+
+;; Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
+(def xa-xao-unit-has-unqual-import-stk (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-xao-unit-has-unqual-import-stk (cdr stk)))
+    (t
+     (let ((f (car (car stk)))
+           (rest (cdr (car stk))))
+       (cond
+         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "import"))
+          (if (xa-xao-imp-has-as-p (cdr (cdr f)))
+            (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))
+            t))
+         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module") (pairp (cdr f)))
+          (xa-xao-unit-has-unqual-import-stk (cons (cdr (cdr f)) (cons rest (cdr stk)))))
+         (t (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))))))))
+
+;; True when an `(import M ...)` option list carries `:as`.
+(def xa-xao-imp-has-as-p (opts)
+  (cond
+    ((null (pairp opts)) nil)
+    ((and (symbolp (car opts)) (equal (string-downcase (str (car opts))) ":as")) t)
+    (t (xa-xao-imp-has-as-p (cdr opts)))))
 
 ;; Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 (def xa-xao-pass2-units (uinfos pub-rmap mset macs-acc hmap tmap raw-pair rmaps-acc)
@@ -700,9 +966,14 @@
             (let ((mhit (xa-avl-get nm mmap)))
               (if (and (not (null mhit)) (null (xa-avl-get nm mseen)))
                 (let* ((mf (cdr mhit))
-                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil)))
-                  (xa-xao-reach-all (xa-rev-prepend msyms rem) hmap tmap mmap
-                    (cons (xa-avl-put nm t vvis) vemit) tseen (xa-avl-put nm t mseen) facc))
+                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil))
+                       (dhit (xa-avl-get nm hmap))
+                       (is-data (and (not (null dhit)) (pairp (cdr dhit)) (pairp (cdr (cdr dhit)))
+                                     (symbolp (car (cdr (cdr dhit))))
+                                     (equal (string-downcase (str (car (cdr (cdr dhit))))) "data")))
+                       (todo1 (xa-rev-prepend msyms rem)))
+                  (xa-xao-reach-all (if is-data (cons it todo1) todo1) hmap tmap mmap
+                    (if is-data vseen (cons (xa-avl-put nm t vvis) vemit)) tseen (xa-avl-put nm t mseen) facc))
                 (let ((hit (xa-avl-get nm hmap)))
                   (if (null hit)
                     (xa-xao-reach-all rem hmap tmap mmap (cons (xa-avl-put nm t vvis) vemit) tseen mseen facc)
@@ -985,7 +1256,8 @@
       (cons (list 'xao-pre-types (xa-xao-pre-type-entries (xa-avl-keys-stk (list outer-types) nil) outer-types nil)) items1)
       items1)))
 
-;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+;; including cross-unit pure helpers called by module-private `defmacro`s.
 (def xa-xao-macro-prelude-with-types (units outer-types outer-mods) !jit
   (let* ((p1 (xa-xao-pass1-units units 0 nil nil outer-types outer-mods))
          (pub-rmap (car p1))
@@ -997,12 +1269,16 @@
          (raw-pair (nth 3 p2))
          (priv-raw (car raw-pair))
          (pub-raw (cdr raw-pair))
-         (rmaps (nth 4 p2)))
-    (if (null tmacs0)
+         (rmaps (nth 4 p2))
+         (priv-ext-h (xa-xao-collect-priv-ext-helpers uinfos rmaps hmap tmap nil nil)))
+    (if (and (null tmacs0) (null priv-ext-h))
       nil
       (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
              (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
-             (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
+             (helpers0a (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
+             (helpers0 (if (null priv-ext-h)
+                         helpers0a
+                         (cdr (xa-xao-dedup-tagged-helpers (xa-append-fast helpers0a priv-ext-h) nil nil))))
              (mgset (xa-xao-macgen-set tmacs0 nil)))
         (if (null mgset)
           (let* ((pal (xa-xao-collect-pub-aliases helpers0 pub-raw nil nil))
@@ -1017,7 +1293,10 @@
                  (tmacs1 (if (null extra-tmacs) tmacs0 (xa-append-fast tmacs0 (reverse extra-tmacs))))
                  (mmap1 (xa-xao-index-mac-map tmacs1 nil))
                  (todo1 (xa-rev-prepend al-todo (xa-xao-seed-mac-syms tmacs1 hmap tmap nil)))
-                 (helpers1 (xa-xao-reach-all todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil))
+                 (helpers1a (xa-xao-reach-all todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil))
+                 (helpers1 (if (null priv-ext-h)
+                             helpers1a
+                             (cdr (xa-xao-dedup-tagged-helpers (xa-append-fast helpers1a priv-ext-h) nil nil))))
                  (mg-seen (xa-xao-alias-names-set mg-aliases nil))
                  (pal (xa-xao-collect-pub-aliases helpers1 pub-raw mg-seen nil))
                  (items (xa-xao-wrap-pre-items (xa-append-fast helpers1 tmacs1) nil)))
@@ -1196,7 +1475,8 @@
          (_chk3p (xa-umac-chk-no-xam-in pitems t))
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
-         (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit uforms outer-mods nil) nil))
+         (other-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mod-metas uforms outer-mods nil) nil))
+         (seed-mods (if (null other-mods) nil (xa-mod-ifm-mods other-mods nil)))
          (mres (if hasm (xa-expand-modules-with-mods-ext uforms outer-types seed-mods nil nil) (cons uforms nil)))
          (umforms (car mres))
          (top-unqual (cdr mres))
@@ -1209,7 +1489,7 @@
     (if (and (null (xa-umac-has-defmacro-p uforms))
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
-      (list uforms nil nil (if hasm (cdr (xa-mod-unit-iface uforms nil)) nil))
+      (list uforms nil nil nil nil)
       (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
@@ -1223,7 +1503,44 @@
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
             (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names
-              (xa-umac-out-privmap hasm uout0))))))))
+              (xa-umac-out-privmap hasm uout0)
+              (if hasm (car (xa-mod-unit-iface uforms other-mods)) nil))))))))
+
+;; Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+;; special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+;; A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+(def xa-xao-put-type-ext-syms (syms hmap tmap acc)
+  (if (null syms)
+    acc
+    (let* ((nm (car syms))
+           (thit (xa-avl-get nm tmap))
+           (tag (cond
+                  ((not (null (xa-avl-get nm hmap))) nil)
+                  ((null thit) (cat "@t:" nm))
+                  ((xa-xao-alias-hit-p thit) (cat "@c:" nm))
+                  (t nil))))
+      (xa-xao-put-type-ext-syms (cdr syms) hmap tmap (if (null tag) acc (xa-avl-put tag t acc))))))
+
+;; True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+(def xa-xao-alias-hit-p (hit)
+  (and (pairp hit) (pairp (cdr hit)) (pairp (cdr (cdr hit))) (symbolp (car (cdr (cdr hit))))
+       (equal (string-downcase (str (car (cdr (cdr hit))))) "type")))
+
+;; Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+(def xa-xao-collect-mac-type-ext-refs (tmacs hmap tmap acc)
+  (if (null tmacs)
+    acc
+    (let ((all-s (xa-umac-all-syms-loop (list (cdr (cdr (cdr (cdr (car tmacs)))))) nil)))
+      (xa-xao-collect-mac-type-ext-refs (cdr tmacs) hmap tmap
+        (xa-xao-put-type-ext-syms all-s hmap tmap acc)))))
+
+;; Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+(def xa-xao-add-data-type-tags (vars acc)
+  (if (null vars)
+    acc
+    (let* ((v (car vars))
+           (vn (string-downcase (str (if (pairp v) (car v) v)))))
+      (xa-xao-add-data-type-tags (cdr vars) (xa-avl-put (cat "@c:" vn) t (xa-avl-put (cat "@t:" vn) t acc))))))
 
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
@@ -1550,7 +1867,8 @@
 
 ;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 (def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
-  (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil))
+  (xa-xao-cmod-fp-contract
+    (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil)))
 
 ;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 ;; instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
@@ -1641,26 +1959,30 @@
 (def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn nil))
 
-;; Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-;; function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-(def xa-air-opt-hl-fns-loop (fns data-kinds acc)
+;; Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+(def xa-air-opt-hl-fns-loop (fns data-kinds kd-ctx acc)
   (if (null fns)
     (reverse acc)
-    (xa-air-opt-hl-fns-loop (cdr fns) data-kinds
-      (cons (xa-air-opt-l-fn (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (car fns) data-kinds) data-kinds)) acc))))
+    (xa-air-opt-hl-fns-loop (cdr fns) data-kinds kd-ctx
+      (cons (xa-air-opt-l-fn
+              (xa-air-opt-kd-apply-one
+                (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (car fns) data-kinds) data-kinds)
+                kd-ctx))
+            acc))))
 
-;; Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+;; Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 (def xa-air-opt-hl-par-chunk (task)
-  (xa-air-opt-hl-fns-loop (car task) (cdr task) nil))
+  (let ((sh (cdr task)))
+    (xa-air-opt-hl-fns-loop (car task) (car sh) (cdr sh) nil)))
 
-;; Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-(def xa-air-opt-hl-split-loop (fns k nworkers q r data-kinds acc)
+;; Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+(def xa-air-opt-hl-split-loop (fns k nworkers q r shared acc)
   (if (fx>= k nworkers)
     (xa-air-list-to-vec (reverse acc))
     (let* ((ck (fx+ q (if (fx< k r) 1 0)))
            (pr (xa-take-drop fns ck nil)))
-      (xa-air-opt-hl-split-loop (cdr pr) (fx+ k 1) nworkers q r data-kinds
-        (cons (cons (car pr) data-kinds) acc)))))
+      (xa-air-opt-hl-split-loop (cdr pr) (fx+ k 1) nworkers q r shared
+        (cons (cons (car pr) shared) acc)))))
 
 ;; Flatten ordered chunk result lists back into module function order.
 (def xa-air-opt-hl-merge-loop (res-vec idx n acc-rev)
@@ -1668,15 +1990,20 @@
     (reverse acc-rev)
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-(def xa-air-opt-hl-fns (fns data-kinds)
-  (let ((n (xa-list-len fns)))
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+;; module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data)
+  (let* ((wcr (xa-air-wproof-certify-fns fns0 data-kinds0))
+         (fns (car wcr))
+         (data-kinds (cdr wcr))
+         (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data))
+         (n (xa-list-len fns)))
     (if (fx>= n 24)
       (let* ((nw 8)
-             (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) data-kinds nil))
+             (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) (cons data-kinds kd-ctx) nil))
              (res-vec (pmap-vec xa-air-opt-hl-par-chunk tasks)))
         (xa-air-opt-hl-merge-loop res-vec 0 (vec-len res-vec) nil))
-      (xa-air-opt-hl-fns-loop fns data-kinds nil))))
+      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil))))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 ;; The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
@@ -1695,7 +2022,7 @@
      (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
             (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
             (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
-            (lfns (xa-air-l-fix-effects-opts (xa-air-opt-hl-fns (xa-air-mod-funcs hmod1) data-kinds) priv-p)))
+            (lfns (xa-air-l-fix-effects-opts (xa-air-opt-hl-fns (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1)) priv-p)))
        (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1))))))
 
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled.
@@ -1796,9 +2123,11 @@
         (let* ((a (xa-air-v-get-attr (xa-air-fn-attrs afn) "ipa-owner"))
                (io (if (and (pairp a) (stringp (cdr a))) (cdr a) nil))
                (ofid0 (if (stringp io) (xa-air-lbl-user-fid io fn-lbl-map) nil))
-               (owner (if (not (null ofid0))
-                        io
-                        (if (stringp io) (xa-air-lam-owner io) (xa-air-lam-owner fname))))
+               (owner
+                 (cond
+                   ((not (null ofid0)) io)
+                   ((stringp io) (xa-air-lam-owner io))
+                   (t (xa-air-lam-owner fname))))
                (ofid (if (not (null ofid0)) ofid0 (xa-air-lbl-user-fid owner fn-lbl-map)))
                (flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
                (clbl (if (null ofid)
@@ -1982,12 +2311,15 @@
 ;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 ;; Format:
 ;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod acc)
+(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod facts ipra acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
            (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)))
+           (res (if (null facts)
+                  (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)
+                  (xa-be-x64-compile-fn-with-facts-ipra afn fn-lbl-map data-map cmod nil t
+                    (nth 0 facts) (nth 1 facts) (nth 2 facts) (nth 3 facts) (if (null ipra) nil (at ipra 1))))))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -1997,7 +2329,7 @@
                (n-gc-slots (nth 1 meta))
                (tot-bytes (nth 2 meta))
                (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
-               (opt (xa-peephole-for-mod ir-list new-cmod))
+               (opt (xa-peephole-for-mod (xa-be-x64-ipra-align ipra afn ir-list) new-cmod))
                (ninsts (xa-norm-insts opt))
                (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
                (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
@@ -2006,8 +2338,10 @@
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
-                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
-          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod (cons entry acc)))))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
+                          (xa-be-x64-tier2-dump-ev-data afn ninsts (xa-cmod-xcmdata new-cmod)) ")\n"))))
+          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
+            (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 ;; stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
@@ -2027,18 +2361,26 @@
          (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
          (sh (xa-air-print-mod hmod))
          (sl (xa-air-print-mod lmod))
-         (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b (cons "(\n" nil)))
+         ;; Preserve the existing dump modes (including CT fixtures), and audit production module facts separately.
+         (production-p (and m4b-p o2))
+         (target (xa-air-ra-target-x64))
+         (nhr (if production-p (xa-be-x64-mk-nhr-ctx lfuncs target) nil))
+         (facts (if production-p
+                  (list target (xa-be-x64-compute-sv-lbls lfuncs fn-lbl-map) (xa-be-x64-compute-nogc-fns lfuncs) nhr)
+                  nil))
+         (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b facts
+                 (if production-p (xa-be-x64-ipra-init lfuncs nhr) nil) (cons "(\n" nil)))
          (mode-str
            (cond
              (m4b-p (if o2 "\"air-m4b-o2\"" "\"air-m4b\""))
              (o2 "\"air-o2\"")
              (t "\"air\""))))
     (xa-cat5
-      (xa-cat4 "(xa-air-mir-dump " mode-str "\n" sh)
+      (xa-cat5 "(" (xa-be-x64-mir-dump-root) " " mode-str (cat "\n" sh))
       "\n"
       sl
       "\n"
-      (cat smir ")\n"))))
+      (xa-cat3 smir (xa-be-x64-mir-dump-rt-air lmod) ")\n"))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 (def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit !io !try)
@@ -2056,6 +2398,11 @@
 (def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-mir-sexp-core forms t nil))
          (_ (write-file out-path src)))
+    "OK"))
+
+;; Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
+(def xa-dump-air-m4b-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
+  (let ((_ (write-file out-path (xa-dump-air-mir-sexp-core forms t t))))
     "OK"))
 
 ;; Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
@@ -2100,11 +2447,38 @@
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-dump-air-a64-insts ir-list)
-                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
+                          (xa-be-a64-mir-dump-ev-data afn ir-list (xa-cmod-xcmdata new-cmod)) ")\n"))))
           (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
 
+;; Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+;; xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+;; `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+(def xa-dump-air-a64-fns-ev-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc fns)
+  (if (null funcs)
+    (cons acc (reverse fns))
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-ev afn fn-lbl-map data-map cmod target sv-m nhr)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
+               (entry (xa-cat5
+                        (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 (nth 2 payload))) " ")
+                        (str (nth 2 (nth 2 payload)))
+                        (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+                        (xa-dump-air-a64-insts ir-list)
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (nth 3 payload) ")\n"))))
+          (xa-dump-air-a64-fns-ev-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)
+            (cons (nth 4 payload) fns)))))))
+
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-;; `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+;; `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+;; chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 (def xa-dump-air-a64-mir-sexp-core (forms o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
@@ -2119,28 +2493,32 @@
          (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
          (sv-m (xa-be-a64-compute-sv-lbls lfuncs fn-lbl-map))
          (sh (xa-air-print-mod hmod))
-         (sl (xa-air-print-mod lmod))
-         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
-                 (xa-be-a64-user-nhr-fns lfuncs cmod0b) (cons "(\n" nil)))
+         (er (xa-dump-air-a64-fns-ev-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
+               (xa-be-a64-user-nhr-fns lfuncs cmod0b) nil nil))
+         (sl (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (cdr er) (xa-air-mod-attrs lmod))))
          (mode-str (if o2 "\"a64-o2\"" "\"a64\"")))
-    (xa-cat5
-      (xa-cat4 "(xa-air-a64-mir-dump " mode-str "\n" sh)
-      "\n"
-      sl
-      "\n"
-      (cat smir ")\n"))))
+    (cons (xa-cat5 "(" (xa-be-a64-mir-dump-root) " " mode-str "\n")
+      (cons sh (cons "\n" (cons sl (cons "\n(\n" (reverse (cons "))\n" (car er))))))))))
+
+;; Write the dump text chunks `chunks` to `out-path` in order.
+(def xa-dump-air-a64-write (out-path chunks) (!fs-rw !io !try)
+  (let ((_w (write-file out-path "")))
+    (xa-dump-air-a64-append out-path chunks)))
+
+;; Append each chunk of `chunks` to `out-path`, returning "OK".
+(def xa-dump-air-a64-append (out-path chunks) (!fs-rw !io !try)
+  (if (null chunks)
+    "OK"
+    (let ((_a (append-file out-path (car chunks))))
+      (xa-dump-air-a64-append out-path (cdr chunks)))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 (def xa-dump-air-a64-mir-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-a64-mir-sexp-core forms nil))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core forms nil)))
 
 ;; Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 (def xa-dump-air-a64-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-a64-mir-sexp-core forms t))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core forms t)))
 
 ;; Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
 (def xa-dump-air-a64-s-lbls (routines m)
@@ -2162,6 +2540,212 @@
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-dump-air-a64-s-lbls routines (map)))
          (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil)))
-         (src (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
+         (src (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) smir ")\n"))
          (_ (write-file out-path src)))
     "OK"))
+
+;;; ============================================================================
+;;; Wave 13 scaffolding selftest (`--call xa-w13-scaffold-selftest`, run by tests/compiler/w13_x64_edge_table_test.aln)
+;;; ============================================================================
+
+;; AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+;; selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+(def xa-w13-st-src (variant)
+  (cat "(air-module w13st (attrs privileged)\n"
+       "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n"
+       "    (attrs (effects read write) noguard" (xa-w13-st-fn-attrs variant) ")\n"
+       "    (block b0 ((p ptr) (h i64) (x f32))\n"
+       "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n"
+       "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n"
+       "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n"
+       (if (fx= variant 3) "      (= (d (vec i32 4)) (v.sdot acc a b))\n" "      (= (d (vec i32 4)) (v.sdot acc a a))\n")
+       "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n"
+       "      (= (n (vec i16 8)) (v.f16.narrow w w))\n"
+       "      (v.store (type (vec i32 4)) p (i 48) d)\n"
+       "      (v.store (type (vec i16 8)) p (i 64) n)\n"
+       "      (= (s f32) (l.f16.widen h))\n"
+       "      (= (r i64) (l.f16.narrow s)" (xa-w13-st-ret-line variant) ")\n"
+       "      (ret r))))\n"))
+
+;; Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+;; 8: `wproof-body`), else none.
+(def xa-w13-st-fn-attrs (variant)
+  (cond
+    ((fx= variant 2) " h-final")
+    ((fx= variant 6) " (h-final)")
+    ((fx= variant 7) " fpre")
+    ((fx= variant 8) " wproof-body")
+    (t "")))
+
+;; Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+(def xa-w13-st-ret-line (variant)
+  (cond
+    ((fx= variant 1) " (abi (raw-mv))")
+    ((fx= variant 4) " (attr wproof (1))")
+    ((fx= variant 5) " (attr fma3 t)")
+    (t "")))
+
+;; Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+(def xa-w13-st-reject-checks (cases bad)
+  (cond
+    ((null cases) bad)
+    (t (let* ((c (car cases))
+              (p (xa-air-parse-str (xa-w13-st-src (nth 0 c)))))
+         (xa-w13-st-reject-checks (cdr cases)
+                                  (if (and (xa-air-err-p p) (xa-w13-st-has-p (str (cdr p)) (nth 1 c)))
+                                    bad
+                                    (cons (nth 2 c) bad)))))))
+
+;; Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+(def xa-w13-st-air-checks (bad)
+  (let* ((ops (list (cons "v.sdot" 3) (cons "v.f16.widen" 2) (cons "v.f16.narrow" 2) (cons "l.f16.widen" 1)
+                    (cons "l.f16.narrow" 1)))
+         (b0 (if (xa-w13-st-ops-ok-p ops) bad (cons 'op-table bad)))
+         (good (list (list "len-lin" 3) (list "len-lin" -4 (list 2 "n") (list 1 "m")) (list "shape" "pt")))
+         (badf (list (list "len-lin" -1) (list "len-lin" 1099511627776) (list "len-lin" 0 (list 0 "n"))
+                     (list "len-lin" 0 (list 1 "a") (list 1 "b") (list 1 "c") (list 1 "d") (list 1 "e")) (list "shape" "")))
+         (b1 (if (and (xa-w13-st-all-p good t) (xa-w13-st-all-p badf nil)) b0 (cons 'fact-schema b0)))
+         (b2 (if (and (xa-air-fact-dyn-p (list "shape" "pt")) (not (xa-air-fact-dyn-p (list "len-lin" 3)))
+                      (xa-air-fact-peer-p (list "len-lin" 0 (list 1 "n"))) (not (xa-air-fact-peer-p (list "len-lin" 3))))
+               b1 (cons 'fact-dyn-peer b1)))
+         (p0 (xa-air-parse-str (xa-w13-st-src 0)))
+         (b3 (if (and (car p0) (car (xa-air-verify-mod-opts (cdr p0) t))) b2 (cons 'clean-fixture b2)))
+         (b5 (xa-w13-st-reject-checks
+              (list (list 1 "reserved (abi ...) clause" 'abi-clause) (list 2 "reserved (h-final ...) clause" 'h-final)
+                    (list 4 "reserved attr key wproof" 'attr-wproof) (list 5 "reserved attr key fma3" 'attr-fma3)
+                    (list 6 "reserved (h-final ...) clause" 'h-final-list) (list 7 "reserved (fpre ...) clause" 'fpre-atom)
+                    (list 8 "reserved (wproof-body ...) clause" 'wproof-body-atom))
+              b3))
+         (p3 (xa-air-parse-str (xa-w13-st-src 3))))
+    (if (and (car p3) (not (car (xa-air-verify-mod-opts (cdr p3) t)))) b5 (cons 'sdot-typing b5))))
+
+;; True when every reserved op of `ops` has its op-table arity.
+(def xa-w13-st-ops-ok-p (ops)
+  (cond
+    ((null ops) t)
+    ((let ((oi (xa-air-op-info (car (car ops))))) (and (pairp oi) (equal (nth 2 oi) (cdr (car ops)))))
+     (xa-w13-st-ops-ok-p (cdr ops)))
+    (t nil)))
+
+;; True when every fact of `fs` has validity `want`.
+(def xa-w13-st-all-p (fs want)
+  (cond
+    ((null fs) t)
+    ((eq (not (null (xa-air-fact-valid-p (car fs)))) want) (xa-w13-st-all-p (cdr fs) want))
+    (t nil)))
+
+;; True when `s` contains `needle`.
+(def xa-w13-st-has-p ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+(def xa-w13-st-raises-p (f (needle str)) (!try)
+  (let ((r (xa-try f)))
+    (and (not (eq (at r 0) 'ok)) (xa-w13-st-has-p (str (at r 1)) needle))))
+
+;; Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+(def xa-w13-st-mir-forms-p (forms)
+  (if (null forms)
+    t
+    (let ((ins (car forms)))
+      (and (null (xa-be-x64-chk-one-inst ins 0 nil))
+           (fx> (xa-inst-size ins 0) 0)
+           (pairp (xa-enc-inst-raw ins 0 (map) nil))
+           (fx> (len (xa-gas-inst ins)) 0)
+           (xa-w13-st-mir-forms-p (cdr forms))))))
+
+;; Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
+(def xa-w13-st-be-checks (bad) (!io !try)
+  (let* ((b2 (if (and (equal (xa-op-id "vfnmadd231sd-xxx") 215) (equal (xa-op-id "pmaddwd-xx") 217)
+                      (equal (xa-op-id "shufps-xxi") 221) (equal (xa-op-id "cmpps-xxi") 223)
+                      (equal (xa-op-id "vcvtps2ph-xxi") 226))
+               bad (cons 'mir-names bad)))
+         (forms '((215 15 8 2) (216 2 9 12) (217 10 1) (218 11 3) (219 2 12) (220 13 8)
+                  (221 0 15 221) (222 15 14) (223 8 9 3) (224 9 15) (225 10 2) (226 15 8 0)))
+         (b3 (if (and (xa-w13-st-mir-forms-p forms)
+                      (pairp (xa-be-x64-chk-one-inst '(215 0 1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(217 0 16) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(220 0 256) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(221 0 1 -1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(223 0 1 3 4) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(225 0 . 1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(226 0 1 1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(999 0 1) 0 nil)))
+               b2 (cons 'mir-shapes b2)))
+         (b4 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 999 0 1) 0)) "Unknown x86-64 MIR opcode: 999")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 999 0 1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 146 0 1) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list -1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 999 0 1 2))) "Unknown x86-64 MIR opcode")
+                      (fx= (xa-inst-size (list 66 1) 0) 3) (fx= (xa-enc-chunks-len (xa-enc-inst-raw (list 66 1) 0 (map) nil) 0) 3)
+                      (equal (xa-gas-inst (list 37 1 2)) "  imul rcx, rdx\n"))
+               b3 (cons 'mir-unknown b3))))
+    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b4))))
+
+;; Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+(def xa-w13-st-layout-checks (bad)
+  (let* ((a64 (xa-air-ra-target-a64))
+         (x64 (xa-air-ra-target-x64))
+         (reps (list "val" "f64" "i64" "simd" "f64" "f64" "f64" "f64" "f64" "f64" "simd" "f64" "val" "val" "val" "val"
+                     "val" "val" "val"))
+         (la (xa-air-int-arg-layout a64 'legacy reps (list "val" "f64" "i64")))
+         (lx (xa-air-int-arg-layout x64 'raw-f64-v2 reps (list "val" "val" "val" "val" "val" "f64")))
+         (ok (and (equal (xa-air-int-arg-slot la 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot la 1) (list 'fp "d0"))
+                  (equal (xa-air-int-arg-slot la 3) (list 'fp "d1")) (equal (xa-air-int-arg-slot la 9) (list 'fp "d7"))
+                  (equal (xa-air-int-arg-slot la 10) (list 'extra 0 'simd)) (equal (xa-air-int-arg-slot la 11) (list 'extra 2 'fp))
+                  (equal (xa-air-int-arg-slot la 17) (list 'gpr 7)) (equal (xa-air-int-arg-slot la 18) (list 'extra 3 'gpr))
+                  (equal (xa-air-int-arg-slot lx 16) (list 'extra 3 'gpr)) (equal (xa-air-int-arg-slot lx 18) (list 'extra 5 'gpr))
+                  (equal (xa-air-int-ret-slot la 1) (list 'fp "d0")) (equal (xa-air-int-ret-slot la 2) (list 'gpr "x1"))
+                  (equal (xa-air-int-ret-slot lx 4) (list 'mv-root 0)) (equal (xa-air-int-ret-slot lx 5) (list 'fp "xmm0"))
+                  (xa-air-int-fp-arg-reg-p nil 7) (not (xa-air-int-fp-arg-reg-p nil 8)) (xa-air-int-fp-arg-reg-p la 7)
+                  (not (xa-air-int-fp-ret-reg-p la 8)) (null (xa-air-int-call-layout nil a64)))))
+    (if ok bad (cons 'legacy-layout bad))))
+
+;; Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+;; slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+(def xa-w13-st-hook-checks (bad) (!io !try)
+  (let* ((a64 (xa-air-ra-target-a64))
+         (fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str (xa-w13-st-src 0))))))
+         (fl (xa-air-int-fn-layout fn a64))
+         (w7 (xa-air-int-arg-layout (xa-air-ra-target-win64) 'legacy (list "f64" "f64" "f64" "f64" "f64" "f64" "f64") nil))
+         (fr26 (xa-air-list-to-vec (cons 'x64-frame (xa-w13-st-nils 25 nil))))
+         (frs (xa-be-x64-fr-with-scratch fr26 (xa-air-ra-target-x64)))
+         (ok (and (equal (xa-air-int-arg-slot fl 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot fl 2) (list 'fp "d0"))
+                  (equal (xa-air-int-ret-slot fl 0) (list 'gpr "x0")) (null (xa-air-int-fn-layout fn nil))
+                  (eq (xa-air-int-term-layout nil "ret" fl a64) fl) (null (xa-air-int-term-layout nil "tailcall.rt" fl a64))
+                  (equal (xa-air-int-arg-slot w7 5) (list 'fp "xmm5")) (equal (xa-air-int-arg-slot w7 6) (list 'extra 0 'fp))
+                  (fx= (xa-be-x64-fr-tier2-out-bytes fr26) 0) (fx= (vec-len frs) 29) (fx= (vec-ref frs 27) 0)
+                  (fx= (xa-be-a64-fr-tier2-out-bytes fr26) 0)
+                  (equal (xa-cmod-fp-contract-key (xa-xao-cmod-fp-contract (xa-cmod-new))) "")
+                  (equal (xa-nth-safe 11 (xa-xao-cflags-put11 (list 1 2) 0 "fp-contract=fast" nil)) "fp-contract=fast")
+                  (equal (xa-xao-abi-desc-emit nil nil t "obj") "obj")
+                  (equal (xa-xao-abi-entry-stale-rebuild (list 1 2)) (list 1 2)))))
+    (xa-w13-st-cflags-checks (if ok bad (cons 'hook-plumbing bad)))))
+
+;; Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+;; strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+(def xa-w13-st-cflags-checks (bad)
+  (let* ((fk "fp-contract=fast")
+         (cf (xa-xao-cflags-put11 nil 0 fk nil))
+         (mf (xa-cmod-set-cflags (xa-cmod-new) cf))
+         (ok (and (equal (xa-cmod-fp-contract-key (xa-scan-record-declared-retcnt "f" t 'f64 mf)) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-scan-record-pending-contract "f" (list nil nil) mf)) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf t nil))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf nil t))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-mt cf (list nil)))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-drop-strict cf))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-with-acr-preempt mf)) fk)
+                  (fx= (xa-list-len (xa-cflags-with-tc nil t nil)) 7)
+                  (fx= (xa-list-len (xa-cflags-drop-strict (list 1 2))) 8))))
+    (if ok bad (cons 'cflags-slot11 bad))))
+
+;; `acc` with `n` nil elements prepended.
+(def xa-w13-st-nils (n acc)
+  (if (fx<= n 0) acc (xa-w13-st-nils (fx- n 1) (cons nil acc))))
+
+;; W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+;; opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+;; Returns t or raises with the failing labels.
+(def xa-w13-scaffold-selftest () (!io !try)
+  (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
+    (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))

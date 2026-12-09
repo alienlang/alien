@@ -19,7 +19,7 @@
     openapi-add-service openapi-validate openapi-schema-name openapi-ident openapi-canonical-path openapi-spec-json
     openapi-ts-client openapi-aln-client openapi-docs-html openapi-docs-html-opts
     OaRespShape ShapeJsonObject ShapeJsonArray ShapeText ShapeHtml ShapeNone
-    OaOpMeta make-oaopmeta oaopmeta-op-id oaopmeta-status oaopmeta-media oaopmeta-shape
+    OaOpMeta make-oaopmeta make-oaopmeta-ex oaopmeta-op-id oaopmeta-status oaopmeta-media oaopmeta-shape oaopmeta-extra-statuses
     OaEmitOpts make-oaemitopts oaemitopts-base-errors oaemitopts-auth-errors oaemitopts-body-errors
     oaemitopts-error-schemas oaemitopts-int64-format oaemitopts-op-meta oa-emit-default oa-op-meta
     oa-media-normalize oa-media-json-p oa-shape-schema oa-success-valid-p oa-local-url-p
@@ -56,7 +56,30 @@
   (data OaRespShape (ShapeJsonObject (schema str)) (ShapeJsonArray (schema str)) (ShapeText) (ShapeHtml) (ShapeNone))
 
   ;; Per-operation wire contract kept out of the original route constructor for compatibility.
-  (struct OaOpMeta (op-id str) (status i64) (media str) (shape OaRespShape))
+  (data OaOpMeta (OaOpMetaRec (op-id str) (status i64) (media str) (shape OaRespShape) (extra-statuses (list i64))))
+
+  ;; Construct an OaOpMeta with no per-operation extra status codes.
+  (def make-oaopmeta ((op-id str) (status i64) (media str) (shape OaRespShape)) -> OaOpMeta
+    (OaOpMetaRec op-id status media shape nil))
+
+  ;; Construct an OaOpMeta with explicit per-operation extra status codes (e.g. 304, 412, 428).
+  (def make-oaopmeta-ex ((op-id str) (status i64) (media str) (shape OaRespShape) (extra-statuses (list i64))) -> OaOpMeta
+    (OaOpMetaRec op-id status media shape extra-statuses))
+
+  ;; Extract raw operation ID from OaOpMeta.
+  (def oaopmeta-op-id ((m OaOpMeta)) -> str (match m ((OaOpMetaRec id _ _ _ _) id)))
+
+  ;; Extract success HTTP status code from OaOpMeta.
+  (def oaopmeta-status ((m OaOpMeta)) -> i64 (match m ((OaOpMetaRec _ st _ _ _) st)))
+
+  ;; Extract success media type from OaOpMeta.
+  (def oaopmeta-media ((m OaOpMeta)) -> str (match m ((OaOpMetaRec _ _ md _ _) md)))
+
+  ;; Extract success response body shape from OaOpMeta.
+  (def oaopmeta-shape ((m OaOpMeta)) -> OaRespShape (match m ((OaOpMetaRec _ _ _ sh _) sh)))
+
+  ;; Extract optional per-operation extra HTTP status codes from OaOpMeta.
+  (def oaopmeta-extra-statuses ((m OaOpMeta)) -> (list i64) (match m ((OaOpMetaRec _ _ _ _ es) es)))
 
   ;; Optional response metadata and shared error responses without changing OpenApiSpec's constructor.
   (struct OaEmitOpts (base-errors (list i64)) (auth-errors (list i64)) (body-errors (list i64))
@@ -209,7 +232,7 @@
   ;; '|'-delimited lowercase reserved name table for reserved-name-p.
   (def- reserved-names () -> str
     (cat "|promise|array|record|partial|object|string|number|boolean|bigint|error|response|request|requestinit|"
-         "map|set|date|json|symbol|function|apiclient|apierror|apirequest|apiclientoptions|"
+         "map|set|date|json|symbol|function|apiclient|apierror|apiresponse|apirequest|apiclientoptions|"
          "urlsearchparams|headers|option|result|some|none|ok|err|any|unknown|never|void|null|undefined|"
          "str|i64|f64|bool|list|vec|pair|sym|int|num|fn|class|interface|type|enum|extends|implements|"
          "constructor|delete|new|this|super|typeof|instanceof|in|of|export|import|default|return|var|let|"
@@ -439,6 +462,22 @@
   (def- op-methods ((rs (list NRoute)) (acc (map str str))) -> (map str str)
     (if (null rs) acc (op-methods (cdr rs) (put acc (nroute-op (car rs)) (nroute-method (car rs))))))
 
+  ;; True iff every per-operation extra status code is a non-2xx final RFC 9110 status in 300..599.
+  (def- extra-statuses-ok-p ((codes (list i64))) -> bool
+    (or (null codes) (let ((c (car codes))) (and (fx>= c 300) (fx<= c 599) (extra-statuses-ok-p (cdr codes))))))
+
+  ;; Insert HTTP status code c into a strictly ascending list, dropping duplicates.
+  (def- insert-code-sorted ((c i64) (xs (list i64))) -> (list i64)
+    (cond
+      ((null xs) (list c))
+      ((fx< c (car xs)) (cons c xs))
+      ((fx= c (car xs)) xs)
+      (t (cons (car xs) (insert-code-sorted c (cdr xs))))))
+
+  ;; Sort and deduplicate a list of HTTP status codes in ascending numeric order.
+  (def- sort-dedup-codes ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (sort-dedup-codes (cdr xs) (insert-code-sorted (car xs) acc))))
+
   ;; Reject invalid, orphaned or duplicate metadata before any emitter can use it.
   (def- opts-error ((ms (list OaOpMeta)) (methods (map str str)) (known (map str bool)) (seen (map str bool))) -> (? str)
     (if (null ms) nil
@@ -449,6 +488,8 @@
           ((has seen id) (cat "openapi: duplicate metadata for " id))
           ((not (oa-success-valid-p method (oaopmeta-status m) (oaopmeta-media m) (oaopmeta-shape m)))
            (cat "openapi: invalid success status, media or shape in " id))
+          ((not (extra-statuses-ok-p (oaopmeta-extra-statuses m)))
+           (cat "openapi: invalid extra response status in " id))
           ((and (not (null schema)) (not (has known (openapi-schema-name schema))))
            (cat "openapi: unknown response schema in " id))
           (t (opts-error (cdr ms) methods known (put seen id t)))))))
@@ -643,8 +684,10 @@
   (def- responses-json ((ns NSpec) (nr NRoute) (rq (? str)) (secured bool)) -> str
     (let* ((m (route-meta ns nr)) (opts (nspec-opts ns)) (code (if (null m) 200 (oaopmeta-status m)))
            (rs (resolve-schema ns (openapiroute-resp-schema (nroute-route nr))))
-           (codes (append (oaemitopts-base-errors opts) (if secured (oaemitopts-auth-errors opts) nil)
-                    (if (null rq) nil (oaemitopts-body-errors opts))))
+           (extra (if (null m) nil (oaopmeta-extra-statuses m)))
+           (raw-codes (append (oaemitopts-base-errors opts) (if secured (oaemitopts-auth-errors opts) nil)
+                        (if (null rq) nil (oaemitopts-body-errors opts)) extra))
+           (codes (if (null raw-codes) nil (sort-dedup-codes raw-codes nil)))
            (safe-p (or (equal (nroute-method nr) "get") (equal (nroute-method nr) "head")))
            ((seen0 (map i64 bool)) (map))
            (seen (put (if safe-p seen0 (put seen0 304 t)) code t)))
@@ -785,7 +828,7 @@
       (ts-path-expr (cdr parts) ks
         (cons (match (car parts)
                 ((PLit t0) (json/quote-str t0))
-                ((PVar v) (cat "encodeURIComponent(String(params[" (json/quote-str (ts-path-key ks v)) "]))")))
+                ((PVar v) (cat "this.encodePathParam(params[" (json/quote-str (ts-path-key ks v)) "])")))
               acc))))
 
   ;; TS statements copying query and header params (read by their unique key, sent under their wire name).
@@ -840,46 +883,68 @@
           ((ShapeNone) "void") ((ShapeText) "string") ((ShapeHtml) "string")
           ((ShapeJsonArray _) (cat ty "[]")) (_ ty)))))
 
-  ;; Emit one async client method per normalized route.
-  (def- ts-methods! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (used (map str bool)) (shaped bool)) -> !strbuf
+  ;; Collect all assigned primary TS method names so companion _with_headers helpers never collide with a route.
+  (def- ts-reserve-primary ((rs (list NRoute)) (used (map str bool))) -> (map str bool)
+    (if (null rs) used
+      (let ((nm (unique-name (nroute-op (car rs)) used 1)))
+        (ts-reserve-primary (cdr rs) (put used nm t)))))
+
+  ;; Emit one async client method (or its _with_headers companion exposing status, ETag, and headers).
+  (def- ts-one-method! ((sb !strbuf) (ns NSpec) (nr NRoute) (nm str) (shaped bool) (with-hdrs bool)) -> !strbuf
+    (let* ((r (nroute-route nr))
+           (known (nspec-known ns))
+           (ps (nroute-params nr))
+           ((u0 (map str bool)) (map))
+           (ks (ts-param-keys ps u0 nil))
+           (rq (route-body ns nr))
+           (m (route-meta ns nr))
+           (rs-t (ts-result ns r m))
+           (ret-t (if with-hdrs (cat "ApiResponse<" rs-t ">") rs-t))
+           (req-fn (if with-hdrs "this.requestWithHeaders<" "this.request<"))
+           (args (cat (if (null ps) "" (cat "params: " (ts-params-type ks known nil)))
+                      (if (null rq) "" (cat (if (null ps) "" ", ") "body: " rq))))
+           ((sb1 !strbuf) (push-all! sb (list "\n  /** " (bytes-ascii-upcase (nroute-method nr)) " " (comment-text (nroute-key nr))
+                                          ": " (comment-text (openapiroute-summary r))
+                                          (if with-hdrs " (with response status, ETag, and headers)" "") " */\n  async "
+                                          nm "(" args "): Promise<" ret-t "> {\n    const query = new URLSearchParams();\n"
+                                          "    const headers: Record<string, string> = { accept: "
+                                          (json/quote-str (if shaped (route-accept m) "application/json")) " };\n")))
+           ((sb2 !strbuf) (ts-param-stmts! sb1 ks)))
+      (push-all! sb2 (list (ts-auth-stmt (resolve-auth ns r)) "    return " req-fn rs-t ">("
+                       (json/quote-str (bytes-ascii-upcase (nroute-method nr))) ", "
+                       (ts-path-expr (nroute-parts nr) ks nil) ", query, headers, "
+                       (if (null rq) "undefined" "body")
+                       (if shaped (cat ", " (json/quote-str (route-parser m))) "") ");\n  }\n"))))
+
+  ;; Emit one async client method per normalized route (plus non-colliding _with_headers companions when shaped).
+  (def- ts-methods! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (used (map str bool))
+                     (reserved (map str bool)) (shaped bool)) -> !strbuf
     (if (null rs) sb
       (let* ((nr (car rs))
-             (r (nroute-route nr))
-             (known (nspec-known ns))
              (nm (unique-name (nroute-op nr) used 1))
-             (ps (nroute-params nr))
-             ((u0 (map str bool)) (map))
-             (ks (ts-param-keys ps u0 nil))
-             (rq (route-body ns nr))
-             (m (route-meta ns nr))
-             (rs-t (ts-result ns r m))
-             (args (cat (if (null ps) "" (cat "params: " (ts-params-type ks known nil)))
-                        (if (null rq) "" (cat (if (null ps) "" ", ") "body: " rq))))
-             ((sb1 !strbuf) (push-all! sb (list "\n  /** " (bytes-ascii-upcase (nroute-method nr)) " " (comment-text (nroute-key nr))
-                                            ": " (comment-text (openapiroute-summary r)) " */\n  async " nm "(" args
-                                            "): Promise<" rs-t "> {\n    const query = new URLSearchParams();\n"
-                                            "    const headers: Record<string, string> = { accept: "
-                                            (json/quote-str (if shaped (route-accept m) "application/json")) " };\n")))
-             ((sb2 !strbuf) (ts-param-stmts! sb1 ks)))
-        (ts-methods! (push-all! sb2 (list (ts-auth-stmt (resolve-auth ns r)) "    return this.request<" rs-t ">("
-                                      (json/quote-str (bytes-ascii-upcase (nroute-method nr))) ", "
-                                      (ts-path-expr (nroute-parts nr) ks nil) ", query, headers, "
-                                      (if (null rq) "undefined" "body")
-                                      (if shaped (cat ", " (json/quote-str (route-parser m))) "") ");\n  }\n"))
-          ns (cdr rs) (put used nm t) shaped))))
+             (hnm (cat nm "_with_headers"))
+             (emit-h (and shaped (not (has reserved hnm))))
+             ((sb1 !strbuf) (ts-one-method! sb ns nr nm shaped nil))
+             ((sb2 !strbuf) (if emit-h (ts-one-method! sb1 ns nr hnm shaped t) sb1)))
+        (ts-methods! sb2 ns (cdr rs) (put used nm t) (if emit-h (put reserved hnm t) reserved) shaped))))
 
   ;; Class member names the generated ApiClient already owns.
-  (def- ts-member-seed () -> (map str bool)
-    (let (((e (map str bool)) (map)))
-      (put (put (put (put (put (put e "constructor" t) "request" t) "opts" t) "baseUrl" t) "fetchImpl" t) "__proto__" t)))
+  (def- ts-member-seed ((shaped bool)) -> (map str bool)
+    (let* (((e (map str bool)) (map))
+           (base (put (put (put (put (put (put (put e "constructor" t) "request" t) "encodePathParam" t) "opts" t) "baseUrl" t) "fetchImpl" t) "__proto__" t)))
+      (if shaped (put base "requestWithHeaders" t) base)))
 
-  ;; Fixed TS prelude: error type, options and the shared request helper.
-  (def- ts-prelude () -> str
+  ;; Fixed TS prelude: error type, options, and (when shaped) ApiResponse<T> exposing status, ETag, and headers.
+  (def- ts-prelude ((shaped bool)) -> str
     (cat "export class ApiError extends Error {\n"
          "  readonly status: number;\n  readonly body: string;\n\n  constructor(status: number, body: string) {\n"
          "    super(\"HTTP \" + String(status));\n    this.status = status;\n    this.body = body;\n  }\n}\n\n"
          "export interface ApiClientOptions {\n  baseUrl: string;\n  token?: string;\n  apiKey?: string;\n"
-         "  fetch?: typeof fetch;\n}\n\n"))
+         "  fetch?: typeof fetch;\n}\n\n"
+         (if shaped
+           (cat "export interface ApiResponse<T> {\n  readonly data: T;\n  readonly status: number;\n"
+                "  readonly etag?: string;\n  readonly headers: Headers;\n}\n\n")
+           "")))
 
   ;; Cookies are a browser transport concern: never synthesize a Cookie header.
   (def- cookie-scheme-p ((xs (list OaSecScheme))) -> bool
@@ -888,14 +953,23 @@
 
   ;; Shared TS request helper for the opted-in response shapes, using the ASCII media grammar above.
   (def- ts-shaped-response () -> str
-    (cat "    if (!resp.ok) {\n      throw new ApiError(resp.status, await resp.text());\n    }\n"
-         "    if (expected === \"\") return undefined as T;\n"
+    (cat "    const etag = resp.headers.get(\"etag\") ?? undefined;\n"
+         "    if (resp.status === 304) {\n"
+         "      return { data: undefined as T, status: 304, etag, headers: resp.headers };\n"
+         "    }\n"
+         "    if (!resp.ok) {\n      throw new ApiError(resp.status, await resp.text());\n    }\n"
+         "    if (expected === \"\") return { data: undefined as T, status: resp.status, etag, headers: resp.headers };\n"
          "    const media = (resp.headers.get(\"content-type\") ?? \"\").split(\";\", 1)[0]\n"
          "      .replace(/^[ \\t]+|[ \\t]+$/g, \"\").replace(/[A-Z]/g, c => c.toLowerCase());\n"
          "    const json = media === \"application/json\" || /^[a-z0-9!#$%&'*+.^_`|~-]+\\/[a-z0-9!#$%&'*+.^_`|~-]+\\+json(?![\\s\\S])/.test(media);\n"
          "    const text = await resp.text();\n"
          "    if (expected === \"json\" ? !json : media !== expected) throw new ApiError(resp.status, text);\n"
-         "    return (expected === \"json\" ? JSON.parse(text) : text) as T;\n  }\n"))
+         "    return { data: (expected === \"json\" ? JSON.parse(text) : text) as T, status: resp.status, etag, headers: resp.headers };\n  }\n\n"
+         "  private async request<T>(method: string, path: string, query: URLSearchParams,\n"
+         "                           headers: Record<string, string>, body: unknown, expected: string): Promise<T> {\n"
+         "    const res = await this.requestWithHeaders<T>(method, path, query, headers, body, expected);\n"
+         "    if (res.status === 304) throw new ApiError(304, \"\");\n"
+         "    return res.data;\n  }\n"))
 
   ;; TS client class head, retaining the legacy request bytes for all-object APIs.
   (def- ts-class-head ((cookies bool) (shaped bool)) -> str
@@ -903,9 +977,14 @@
          "  private readonly fetchImpl: typeof fetch;\n\n  constructor(opts: ApiClientOptions) {\n    this.opts = opts;\n"
          "    this.baseUrl = opts.baseUrl.replace(/\\/+$/, \"\");\n"
          "    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);\n  }\n\n"
-         "  private async request<T>(method: string, path: string, query: URLSearchParams,\n"
-         "                           headers: Record<string, string>, body: unknown"
-         (if shaped ", expected: string" "") "): Promise<T> {\n"
+         "  private encodePathParam(value: unknown): string {\n    const s = String(value);\n"
+         "    if (s === \".\" || s === \"..\") {\n      throw new Error(\"Invalid path parameter segment\");\n    }\n"
+         "    return encodeURIComponent(s);\n  }\n\n"
+         (if shaped
+           "  private async requestWithHeaders<T>(method: string, path: string, query: URLSearchParams,\n                                      headers: Record<string, string>, body: unknown, expected: string): Promise<ApiResponse<T>> {\n"
+           "  private async request<T>(method: string, path: string, query: URLSearchParams,\n                           headers: Record<string, string>, body: unknown): Promise<T> {\n")
+         "    if (/(?:^|\\/)(?:\\.|%2e){1,2}(?:\\/|$)/i.test(path)) {\n"
+         "      throw new Error(\"Invalid dot segment in request path\");\n    }\n"
          "    const qs = query.toString();\n    const init: RequestInit = { method, headers"
          (if cookies ", credentials: \"same-origin\"" "") " };\n"
          "    if (body !== undefined) {\n      headers[\"content-type\"] = \"application/json\";\n"
@@ -920,16 +999,17 @@
     (let* ((ns (checked-normalize spec opts))
            (cookies (cookie-scheme-p (openapispec-security spec)))
            (shaped (shaped-p ns (nspec-routes ns)))
-           ((e (map str bool)) (map))
+           (seed (ts-member-seed shaped))
+           (reserved (ts-reserve-primary (nspec-routes ns) seed))
            ((sb1 !strbuf) (push-all! (strbuf-new 4096)
                             (list "// Generated by web.openapi from OpenAPI 3.1: " (comment-text (openapispec-title spec))
                                   " " (comment-text (openapispec-version spec)) ". Do not edit.\n"
                                   (if (oaemitopts-int64-format opts)
                                     "// JSON int64 values outside the JavaScript safe integer range lose precision.\n" "")
-                                  "\n" (ts-prelude))))
+                                  "\n" (ts-prelude shaped))))
            ((sb2 !strbuf) (ts-interfaces! sb1 (nspec-schemas ns) (nspec-known ns)))
            ((sb3 !strbuf) (ts-methods! (strbuf-push-str! sb2 (ts-class-head cookies shaped)) ns (nspec-routes ns)
-                            (ts-member-seed) shaped)))
+                            seed reserved shaped)))
       (strbuf-to-str (strbuf-push-str! sb3 "}\n"))))
 
   ;; Generate the legacy client when the caller does not supply response metadata.
@@ -977,15 +1057,20 @@
     (let ((k (aln-sym name "field")))
       (if (or (equal k "nil") (equal k "t") (equal k "p") (equal k "with") (string-eq-at k 0 "with-")) (cat k "-f") k)))
 
-  ;; Unique kebab field symbols, in field order.
+  ;; First field symbol base, base_2, base_3, ... whose getter and with- setter are both free in used.
+  (def- unique-field-sym ((base str) (used (map str bool)) (k i64)) -> str
+    (let ((c (if (fx= k 1) base (cat base "_" (str k)))))
+      (if (or (has used c) (has used (cat "with-" c))) (unique-field-sym base used (fx+ k 1)) c)))
+
+  ;; Unique kebab field symbols, in field order, preventing getter vs with-setter collisions.
   (def- aln-field-syms-loop ((fs (list OaField)) (used (map str bool)) (acc (list str))) -> (list str)
     (if (null fs) (reverse acc)
-      (let ((fnm (unique-name (aln-field-sym (oafield-name (car fs))) used 1)))
-        (aln-field-syms-loop (cdr fs) (put used fnm t) (cons fnm acc)))))
+      (let ((fnm (unique-field-sym (aln-field-sym (oafield-name (car fs))) used 1)))
+        (aln-field-syms-loop (cdr fs) (put (put used fnm t) (cat "with-" fnm) t) (cons fnm acc)))))
 
   ;; Field symbols of a struct (shared by struct emission and the export list).
   (def- aln-field-syms ((fs (list OaField))) -> (list str)
-    (let (((e (map str bool)) (map)))
+    (let (((e (map str bool)) (put (put (put (map) "p" t) "nil" t) "t" t)))
       (aln-field-syms-loop fs e nil)))
 
   ;; Accessor export names " <struct>-<field>...".
@@ -1000,12 +1085,33 @@
              (ty (cond ((oafield-array f) (cat "(list " bt ")")) ((oafield-required f) bt) (t (cat "(? " bt ")")))))
         (aln-fields! (push-all! sb (list "\n    (" (car syms) " " ty ")")) (cdr fs) (cdr syms) names))))
 
-  ;; Map canonical schema names to unique struct names (generated names reserved).
+  ;; True iff every field getter <lo>-<f> and updater <lo>-with-<f> is free in used.
+  (def- struct-fields-free-p ((lo str) (fs (list str)) (used (map str bool))) -> bool
+    (cond
+      ((null fs) t)
+      ((or (has used (cat lo "-" (car fs))) (has used (cat lo "-with-" (car fs)))) nil)
+      (t (struct-fields-free-p lo (cdr fs) used))))
+
+  ;; True iff struct prefix lo and all generated symbols (constructor, predicate, getters, setters) are free.
+  (def- struct-name-free-p ((lo str) (fs (list str)) (used (map str bool))) -> bool
+    (let ((mk (cat "make-" lo)) (pr (cat lo "-p")))
+      (and (not (has used lo)) (not (has used mk)) (not (has used pr))
+           (struct-fields-free-p lo fs (put (put (put used lo t) mk t) pr t)))))
+
+  ;; First lowercase struct prefix base, base_2, base_3, ... whose generated symbols are all free in used.
+  (def- unique-struct-name ((base str) (fs (list str)) (used (map str bool)) (k i64)) -> str
+    (let ((lo (if (fx= k 1) base (cat base "_" (str k)))))
+      (if (struct-name-free-p lo fs used) lo (unique-struct-name base fs used (fx+ k 1)))))
+
+  ;; Map canonical schema names to unique struct names, tracking all generated constructors, predicates and accessors.
   (def- aln-names ((xs (list OaSchema)) (used (map str bool)) (acc (map str str))) -> (map str str)
     (if (null xs) acc
-      (let* ((c (aln-struct-name (oaschema-name (car xs))))
-             (lo (unique-name (string-downcase c) used 1)))
-        (aln-names (cdr xs) (put used lo t) (put acc (oaschema-name (car xs)) (cat c (sub lo (len c) (len lo))))))))
+      (let* ((sc (car xs))
+             (c (aln-struct-name (oaschema-name sc)))
+             (fs (aln-field-syms (oaschema-fields sc)))
+             (lo (unique-struct-name (string-downcase c) fs used 1)))
+        (aln-names (cdr xs) (seed-struct lo fs used)
+          (put acc (oaschema-name sc) (cat c (sub lo (len c) (len lo))))))))
 
   ;; Emit one struct per schema.
   (def- aln-structs! ((sb !strbuf) (xs (list OaSchema)) (names (map str str))) -> !strbuf
@@ -1035,7 +1141,7 @@
       (aln-path-expr (cdr parts) as
         (cons (match (car parts)
                 ((PLit t0) (aln-lit t0))
-                ((PVar v) (cat "(api--enc " (aln-path-arg as v) ")")))
+                ((PVar v) (cat "(api--path-seg " (aln-path-arg as v) ")")))
               acc))))
 
   ;; Argument symbol of path variable v.
@@ -1132,9 +1238,18 @@
     (if (null fs) used
       (seed-fields lo (cdr fs) (put (put used (cat lo "-" (car fs)) t) (cat lo "-with-" (car fs)) t))))
 
-  ;; Record a struct's constructor, predicate and field symbols (lowercase struct prefix) in used.
+  ;; Record a struct's type name, constructor, predicate and field symbols (lowercase struct prefix) in used.
   (def- seed-struct ((lo str) (fs (list str)) (used (map str bool))) -> (map str bool)
-    (seed-fields lo fs (put (put used (cat "make-" lo) t) (cat lo "-p") t)))
+    (seed-fields lo fs (put (put (put used lo t) (cat "make-" lo) t) (cat lo "-p") t)))
+
+  ;; Reserved symbols defined by the generated client prelude (types, constructors, predicates, accessors, helpers).
+  (def- aln-prelude-seed () -> (map str bool)
+    (let (((e (map str bool)) (map)))
+      (seed-struct "apirequest" (list "method" "url" "headers" "body")
+        (seed-struct "apiclient" (list "base-url" "token" "api-key")
+          (put (put (put (put (put (put (put (put (put (put e "result" t) "option" t)
+            "api--enc" t) "api--path-seg" t) "api--opt-pair" t) "api--query-join" t) "api--with-query" t)
+            "api--json-headers" t) "api--bearer" t) "api--json-body" t)))))
 
   ;; Every symbol the generated module defines besides ops: ApiClient, ApiRequest and each schema struct.
   (def- aln-sym-seed ((xs (list OaSchema)) (names (map str str)) (used (map str bool))) -> (map str bool)
@@ -1145,10 +1260,7 @@
 
   ;; Generated-symbol set seeding aln-op-names (prelude structs plus every schema struct).
   (def- aln-op-seed ((ns NSpec) (names (map str str))) -> (map str bool)
-    (let (((e (map str bool)) (map)))
-      (aln-sym-seed (nspec-schemas ns) names
-        (seed-struct "apirequest" (list "method" "url" "headers" "body")
-          (seed-struct "apiclient" (list "base-url" "token" "api-key") e)))))
+    (aln-sym-seed (nspec-schemas ns) names (aln-prelude-seed)))
 
   ;; True iff op name c and its <c>-request / <c>-parse definitions collide with no generated symbol.
   (def- op-name-free-p ((c str) (used (map str bool))) -> bool
@@ -1180,6 +1292,10 @@
          "  (struct ApiRequest (method str) (url str) (headers (list (pair str str))) (body (? str)))\n\n"
          "  ;; Percent-encode one path or query component (empty on invalid input, failing closed).\n"
          "  (def- api--enc ((s str)) -> str\n    (match (webauth/pct-encode s) ((res/Ok e) e) ((res/Err _) \"\")))\n\n"
+         "  ;; Percent-encode one path parameter segment, failing closed on dot segments (\".\" and \"..\") or invalid bytes.\n"
+         "  (def- api--path-seg ((s str)) -> str\n    (if (or (equal s \".\") (equal s \"..\"))\n"
+         "      (error \"invalid path parameter segment\")\n"
+         "      (match (webauth/pct-encode s) ((res/Ok e) e) ((res/Err _) (error \"invalid path parameter segment\")))))\n\n"
          "  ;; Prepend (k . v) when v is present.\n"
          "  (def- api--opt-pair ((k str) (v (? str)) (acc (list (pair str str)))) -> (list (pair str str))\n"
          "    (if (null v) acc (cons (cons k v) acc)))\n\n"
@@ -1207,9 +1323,8 @@
   (def openapi-aln-client-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> str
     (let* ((ns (checked-normalize spec opts))
            (shaped (shaped-p ns (nspec-routes ns)))
-           ((r0 (map str bool)) (put (put (put (put (map) "apiclient" t) "apirequest" t) "result" t) "option" t))
            ((m0 (map str str)) (map))
-           (names (aln-names (nspec-schemas ns) r0 m0))
+           (names (aln-names (nspec-schemas ns) (aln-prelude-seed) m0))
            (mn (aln-mod-name spec))
            (ops (aln-op-names (nspec-routes ns) (aln-op-seed ns names) nil))
            ((sb1 !strbuf) (push-all! (strbuf-new 4096)

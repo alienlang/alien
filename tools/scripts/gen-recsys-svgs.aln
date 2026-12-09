@@ -1,0 +1,272 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys SVG charts from bench/ml/results_a100_recsys.json.
+;;;
+;;; Emits 8 responsive 386x416 Light/Dark panel SVGs under docs/assets/bench/ml-recsys-{1..4}-{light,dark}.svg
+;;; matching the exact typography, palette, and iPhone 13 readability floor of update-bench-docs.aln.
+;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSON.
+
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
+(import bench_docs_resp_svg :as bresp)
+
+;; Formats a positive float to 1 decimal place (or integer if >= 1000).
+(def- fmt-us ((x f64)) -> str
+  (if (not (f64< x 1000.0))
+    (str (f64->int (f64+ x 0.5)))
+    (let* ((sc (f64->int (f64+ (f64* x 10.0) 0.5)))
+           (w (fx/ sc 10))
+           (f (fxmod sc 10)))
+      (cat (str w) "." (str f)))))
+
+;; Formats a positive ratio to 2 decimal places with trailing "x".
+(def- fmt-x ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 100.0) 0.5)))
+         (w (fx/ sc 100))
+         (f (fxmod sc 100)))
+    (cat (str w) "." (if (fx< f 10) "0" "") (str f) "x")))
+
+;; Formats a bar width in pixels (1 decimal) scaled to max-val over 354px track.
+(def- bar-w ((v f64) (mx f64)) -> str
+  (let* ((r (if (f64> mx 0.0) (f64/ v mx) 0.0))
+         (px (f64* 354.0 (if (f64> r 1.0) 1.0 r)))
+         (c (if (f64< px 4.0) 4.0 px))
+         (sc (f64->int (f64+ (f64* c 10.0) 0.5)))
+         (w (fx/ sc 10))
+         (f (fxmod sc 10)))
+    (cat (str w) "." (str f))))
+
+;; Finds the maximum of a and b across all #(label a b) rows.
+(def- max-row ((rows (list any)) (best f64)) -> f64
+  (if (null rows)
+    best
+    (let* ((r (car rows))
+           (a (at r 1))
+           (b (at r 2))
+           (m1 (if (f64> a best) a best))
+           (m2 (if (f64> b m1) b m1)))
+      (max-row (cdr rows) m2))))
+
+;; Computes #(min-ratio max-ratio wins ties losses) across #(label alien pt) rows using 3% tie rule.
+(def- rows-stats ((rows (list any)) (mn f64) (mx f64) (w i64) (ti i64) (lo i64)) -> any
+  (if (null rows)
+    (vec mn mx w ti lo)
+    (let* ((r (car rows))
+           (a (f64 (at r 1)))
+           (p (f64 (at r 2)))
+           (sp (if (f64> a 0.0) (f64/ p a) 0.0))
+           (mn2 (if (or (not (f64> mn 0.0)) (f64< sp mn)) sp mn))
+           (mx2 (if (f64> sp mx) sp mx))
+           (low (if (f64< a p) a p))
+           (diff (if (f64< a p) (f64- p a) (f64- a p)))
+           (tie-p (not (f64> (f64/ diff low) 0.03))))
+      (rows-stats (cdr rows) mn2 mx2
+                  (if (and (not tie-p) (f64< a p)) (fx+ w 1) w)
+                  (if tie-p (fx+ ti 1) ti)
+                  (if (and (not tie-p) (f64> a p)) (fx+ lo 1) lo)))))
+
+;; Emits SVG elements for one dual-bar row at vertical offset y.
+(def- emit-row ((label str) (a f64) (b f64) (mx f64) (y f64)) -> str
+  (let* ((ys (fmt-us y))
+         (yb1 (fmt-us (f64+ y 6.5)))
+         (yb2 (fmt-us (f64+ y 16.0)))
+         (wa (bar-w a mx))
+         (wb (bar-w b mx)))
+    (cat
+      "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" label "</text>\n"
+      "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
+      "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-us a) "</tspan> vs "
+      "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-us b) " us</tspan></text>\n"
+      "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
+      "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
+      "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" wa "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
+      "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" wb "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")))
+
+;; Emits all rows starting at y0 with stride 43.5px.
+(def- emit-rows ((rows (list any)) (mx f64) (y f64) (acc (list str))) -> str
+  (if (null rows)
+    (bytes-concat (reverse acc))
+    (let ((r (car rows)))
+      (emit-rows (cdr rows) mx (f64+ y 43.5)
+                 (cons (emit-row (at r 0) (at r 1) (at r 2) mx y) acc)))))
+
+;; Renders a complete 386x416 Light-mode panel SVG matching docs/assets/bench/ml-a100-*.svg.
+(def- render-panel ((title str) (desc str) (rows (list any)) (b1 str) (b2 str)) -> str
+  (let ((mx (max-row rows 1.0)))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 416\" width=\"390\" height=\"416\" role=\"img\" aria-label=\"" title "\">\n"
+      "  <title>" title "</title>\n"
+      "  <desc>" desc "</desc>\n"
+      "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+      "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"412.0\" rx=\"10\" fill=\"#f6f8fa\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
+      "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"#1f2328\">" title "</text>\n"
+      "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"#57606a\">Teal: Alien-ML · Amber: Best PyTorch</text>\n"
+      "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\"#57606a\">Lower is better (median us)</text>\n"
+      (emit-rows rows mx 89.0 nil)
+      "  <rect x=\"16.0\" y=\"352.0\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"#ccfbf1\" stroke=\"#5eead4\" stroke-width=\"0.9\"/>\n"
+      "  <text x=\"193.0\" y=\"371.5\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b1 "</text>\n"
+      "  <text x=\"193.0\" y=\"389.5\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b2 "</text>\n"
+      "</svg>\n")))
+
+;; Converts a JSON array of result objects into a name -> object map.
+(def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
+  (if (fx>= i n)
+    acc
+    (let* ((obj (at arr i))
+           (nm (get obj "name")))
+      (index-rows arr (fx+ i 1) n (put acc nm obj)))))
+
+;; Extracts #(label alien_us pytorch_us) from an indexed map using pt-key.
+(def- pick ((m (map str any)) (name str) (label str) (pt-key str)) -> any
+  (let ((o (get m name)))
+    (vec label (f64 (get o "alien_us")) (f64 (get o pt-key)))))
+
+;; Collects #(name alien_us pytorch_us) for all rows matching family (or all if fam is "").
+(def- collect-fam ((arr any) (i i64) (n i64) (fam str) (pt-key str) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((o (at arr i)))
+      (if (or (equal fam "") (equal (get o "family") fam))
+        (collect-fam arr (fx+ i 1) n fam pt-key
+                     (cons (vec (str (get o "name")) (f64 (get o "alien_us")) (f64 (get o pt-key))) acc))
+        (collect-fam arr (fx+ i 1) n fam pt-key acc)))))
+
+;; Formats W/T/L summary compactly (omits T when 0).
+(def- fmt-wtl ((s any)) -> str
+  (let ((w (at s 2)) (ti (at s 3)) (lo (at s 4)))
+    (if (fx> ti 0)
+      (cat (str w) "W / " (str ti) "T / " (str lo) "L")
+      (cat (str w) "W / " (str lo) "L"))))
+
+;; Counts how many interleaved rows have null pytorch_best_non_eager_us (eager-only).
+(def- count-eager-only ((arr any) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((o (at arr i))
+           (v (get o "pytorch_best_non_eager_us"))
+           (eag-p (or (null v) (j/sjnull-p v))))
+      (count-eager-only arr (fx+ i 1) n (if eag-p (fx+ acc 1) acc)))))
+
+;; Counts how many rows in arr have parity == "PASS".
+(def- count-parity-pass ((arr any) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((ok (equal (str (get (at arr i) "parity")) "PASS")))
+      (count-parity-pass arr (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Writes or checks one (path . svg) pair, returning t on match/write or nil on drift.
+(def- sync-one! ((path str) (content str) (check-p bool)) -> bool (!io !fs !fs-ro)
+  (if check-p
+    (and (sh/file-p path) (equal (read-file path) content))
+    (progn (write-file path content) t)))
+
+;; Syncs all (path . svg) pairs, failing closed in --check mode if any file differs.
+(def- sync-all! ((pairs (list (pair str str))) (check-p bool)) -> bool (!io !fs !fs-ro)
+  (if (null pairs)
+    t
+    (let* ((p (car pairs))
+           (ok (sync-one! (car p) (cdr p) check-p)))
+      (if (not ok)
+        (error (cat "stale SVG: " (car p) " (run ./tools/scripts/gen-recsys-svgs.aln)"))
+        (sync-all! (cdr pairs) check-p)))))
+
+;; Returns t when target string appears in xs.
+(def- has-flag-p ((target str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal target (car xs)) t)
+    (t (has-flag-p target (cdr xs)))))
+
+;; Returns value after key in argv or default.
+(def- flag-or ((argv (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (flag-or (cdr argv) key dflt))))
+
+;; Reads bench/ml/results_a100_recsys.json and writes (or --check verifies) the 8 RecSys panel SVGs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((argv (sys-argv))
+         (check-p (has-flag-p "--check" argv))
+         (root (flag-or argv "--root" "."))
+         (jpath (sh/path-join root "bench/ml/results_a100_recsys.json"))
+         (dec (j/decode (read-file jpath)))
+         (doc (if (and (pairp dec) (eq (car dec) 'ok)) (cdr dec) (error "bad JSON in results_a100_recsys.json")))
+         (iarr (get doc "interleaved_plan_results"))
+         (farr (get doc "fused_recsys_results"))
+         (summ (get doc "summary"))
+         (par-ok (get summ "all_parity_pass"))
+         (im (index-rows iarr 0 (len iarr) (map)))
+         (fm (index-rows farr 0 (len farr) (map)))
+         (rows1 (list (pick fm "dlrm_b4096_infer_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
+                      (pick fm "dcnv2_b4096_d512_l4_infer_bf16" "DCN-V2 L4 BF16" "pytorch_best_us")
+                      (pick fm "mmoe_b4096_e8_t4_infer_bf16" "MMoE E8 T4 BF16" "pytorch_best_us")
+                      (pick fm "hstu_jagged_b64_s128_l4_infer_bf16" "Jagged HSTU L4 BF16" "pytorch_best_us")
+                      (pick fm "sparse_moe_t4096_e8_k2_infer_bf16" "Sparse MoE E8 K2" "pytorch_best_us")
+                      (pick im "dlrm_b256_infer_int8" "DLRM B=256 INT8" "best_pytorch_us")))
+         (rows2 (list (pick fm "dlrm_b4096_train_bf16" "DLRM B=4096 BF16" "pytorch_best_us")
+                      (pick fm "dlrm_b4096_train_f32" "DLRM B=4096 FP32" "pytorch_best_us")
+                      (pick fm "dcnv2_b4096_d512_l4_train_bf16" "DCN-V2 L4 BF16" "pytorch_best_us")
+                      (pick fm "mmoe_b4096_e8_t4_train_bf16" "MMoE E8 T4 BF16" "pytorch_best_us")
+                      (pick im "dlrm_b256_train_step" "DLRM B=256 Adagrad*" "best_pytorch_us")
+                      (pick im "hstu_b64_s128_train_step" "HSTU B=64 S=128" "best_pytorch_us")))
+         (rows3 (list (pick fm "seq_colsum_bf16" "colsum BF16" "pytorch_best_us")
+                      (pick fm "seq_ln_dwdb_bf16" "ln_dwdb BF16" "pytorch_best_us")
+                      (pick fm "seq_ln_fwd_bf16" "ln_fwd BF16" "pytorch_best_us")
+                      (pick fm "seq_bar_silu_bf16" "bar_silu BF16" "pytorch_best_us")
+                      (pick fm "seq_ams_silu_bf16" "ams_silu BF16" "pytorch_best_us")
+                      (pick fm "seq_colsum_f16" "colsum F16" "pytorch_best_us")))
+         (rows4 (list (pick im "dlrm_b32_infer_f32" "DLRM B=32 FP32" "best_pytorch_us")
+                      (pick im "dlrm_b32_infer_int8" "DLRM B=32 INT8" "best_pytorch_us")
+                      (pick im "dlrm_b32_train_step" "DLRM B=32 Train*" "best_pytorch_us")
+                      (pick im "dlrm_b256_infer_f32" "DLRM B=256 FP32" "best_pytorch_us")
+                      (pick im "hstu_b16_s32_infer" "HSTU B=16 S=32" "best_pytorch_us")
+                      (pick im "hstu_b64_s128_infer" "HSTU B=64 S=128" "best_pytorch_us")))
+         (s1 (rows-stats rows1 0.0 0.0 0 0 0))
+         (s2 (rows-stats rows2 0.0 0.0 0 0 0))
+         (seq-all (collect-fam farr 0 (len farr) "seq_ops" "pytorch_best_us" nil))
+         (s3 (rows-stats seq-all 0.0 0.0 0 0 0))
+         (int-all (collect-fam iarr 0 (len iarr) "" "best_pytorch_us" nil))
+         (s4 (rows-stats int-all 0.0 0.0 0 0 0))
+         (n-int (len iarr))
+         (n-eag (count-eager-only iarr 0 n-int 0))
+         (n-tot (fx+ n-int (len farr)))
+         (n-par (fx+ (count-parity-pass iarr 0 n-int 0)
+                     (count-parity-pass farr 0 (len farr) 0)))
+         (par-txt (if (and par-ok (fx= n-par n-tot))
+                    (cat "Live PyTorch parity PASS (" (str n-par) "/" (str n-tot) ")")
+                    (cat "Parity check FAILED (" (str n-par) "/" (str n-tot) ")")))
+         (p1 (render-panel
+               "A100-40GB: RecSys Infer (us)"
+               "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys inference latency in microseconds."
+               rows1
+               (cat (fmt-x (at s1 0)) "-" (fmt-x (at s1 1)) " vs best PyTorch (" (fmt-wtl s1) ")")
+               par-txt))
+         (p2 (render-panel
+               "A100-40GB: RecSys Train (us)"
+               "Alien-ML vs best-of-6 PyTorch A100-40GB RecSys training step latency in microseconds."
+               rows2
+               (cat (fmt-x (at s2 0)) "-" (fmt-x (at s2 1)) " (" (fmt-wtl s2) ")")
+               "*DLRM B=256 Adagrad vs PyTorch eager"))
+         (p3 (render-panel
+               "A100-40GB: 16-Bit Seq Ops (us)"
+               "Alien-ML static CUDA Graph vs best-of-6 PyTorch 16-bit sequence ops at [65536, 384]."
+               rows3
+               (cat (fmt-x (at s3 0)) "-" (fmt-x (at s3 1)) " vs best PyTorch")
+               (cat (str (at s3 2)) "W / " (str (at s3 3)) "T / " (str (at s3 4)) "L across 10 ops")))
+         (p4 (render-panel
+               "A100-40GB: Interleaved PLAN_RUN"
+               "Alien-ML PLAN_RUN vs best-of-6 PyTorch interleaved RecSys latency."
+               rows4
+               (cat (fmt-x (at s4 0)) "-" (fmt-x (at s4 1)) " (" (fmt-wtl s4) ")")
+               (cat (str (fx- n-int n-eag)) " vs best-of-6, " (str n-eag) " vs eager (*)")))
+         (bdir (sh/path-join root "docs/assets/bench"))
+         (pairs (append (bresp/emit-pair bdir "ml-recsys-1" p1)
+                        (append (bresp/emit-pair bdir "ml-recsys-2" p2)
+                                (append (bresp/emit-pair bdir "ml-recsys-3" p3)
+                                        (bresp/emit-pair bdir "ml-recsys-4" p4))))))
+    (sync-all! pairs check-p)
+    (print (if check-p
+             "[OK] All 8 A100 RecSys SVG charts are up to date."
+             "[OK] Generated 8 A100 RecSys Light/Dark SVG charts under docs/assets/bench/."))
+    0))

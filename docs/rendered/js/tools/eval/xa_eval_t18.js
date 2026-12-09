@@ -2370,13 +2370,13 @@ function xaeT18bChkPatOpaque(pat, sty, armIdx, smap, tpset, ctx) {
       if (((!(dynTn === null)) && al_truthy(xaeT18bTyVecLikeP(rty, smap, tpset, 0n)))) {
         return xaeT18bOpaqueErr(dynTn, ctx);
       } else if (((!(pureTn === null)) && al_truthy(xaeT18bTyRecOrMapP(rty, smap, tpset)))) {
-        return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": match arm " + al_str(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + pureTn));
+        return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": match arm " + al_str(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + xaeT18bDynNom(pureTn)));
       } else {
         return xaeT18bChkPatOpaque(sub, sty, armIdx, smap, tpset, ctx);
       }
     } else if (al_equal(hn, "record")) {
       if ((!(pureTn === null))) {
-        return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": match arm " + al_str(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + pureTn));
+        return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": match arm " + al_str(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + xaeT18bDynNom(pureTn)));
       } else {
         return xaeT18bChkRecSubpats(tail(pat), sty, armIdx, smap, tpset, ctx);
       }

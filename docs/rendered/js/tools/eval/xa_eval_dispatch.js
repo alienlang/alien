@@ -77,6 +77,22 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     {
       return xaeBF64sqrt(argVals, genv);
     }
+    case sym("f64-fma"):
+    {
+      return xaeBF64Fma(argVals, genv);
+    }
+    case sym("f32-fma"):
+    {
+      return xaeBF32Fma(argVals, genv);
+    }
+    case sym("f16-bits->f32"):
+    {
+      return xaeBF16Widen(argVals, genv);
+    }
+    case sym("f32->f16-bits"):
+    {
+      return xaeBF16Narrow(argVals, genv);
+    }
     case sym("f64<"):
     {
       return xaeBF64Lt(argVals, genv);
@@ -377,6 +393,10 @@ function xaeDispatchPure2(bname, argVals, genv) {
     {
       return xaeBBytesFindNonAscii(argVals, genv);
     }
+    case sym("bytes-find-html-special"):
+    {
+      return xaeBBytesFindHtmlSpecial(argVals, genv);
+    }
     case sym("bytes-find-byte-in"):
     {
       return xaeBBoundedScan(argVals, "bytes-find-byte-in", sym("find"));
@@ -648,6 +668,14 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("u8-vec-copy-str"):
     {
       return xaeBU8VecCopyStr(argVals, genv);
+    }
+    case sym("u8-vec-copy-str-2d"):
+    {
+      return xaeBU8VecCopyStr2d(argVals, genv);
+    }
+    case sym("u8-vec-blit-2d"):
+    {
+      return xaeBU8VecBlit2d(argVals, genv);
     }
     case sym("u8-vec-find"):
     {
@@ -1309,6 +1337,10 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     case sym("string-to-number"):
     case sym("f64->str"):
     case sym("f64sqrt"):
+    case sym("f64-fma"):
+    case sym("f32-fma"):
+    case sym("f16-bits->f32"):
+    case sym("f32->f16-bits"):
     case sym("f64-vec-from-list"):
     case sym("f64-vec-dot"):
     case sym("f64-vec-add"):
@@ -1347,6 +1379,18 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     case sym("i64-popcnt"):
     case sym("i64-ctz"):
     case sym("i64-clz"):
+    case sym("crc32-ieee-str"):
+    case sym("crc32-ieee-u8-vec"):
+    case sym("adler32-update"):
+    case sym("adler32-combine"):
+    case sym("u8-vec-u16-at"):
+    case sym("u8-vec-u32-at"):
+    case sym("u8-vec-u56-at"):
+    case sym("u8-vec-set-u16"):
+    case sym("u8-vec-set-u32"):
+    case sym("u8-vec-set-u56"):
+    case sym("u8-vec-copy"):
+    case sym("u8-vec-fill"):
     case sym("sha256"):
     case sym("hmac-sha256"):
     {
@@ -1529,6 +1573,7 @@ function xaeMakeEnvEx(isChild) {
     sym("bytes-scan-atom"),
     sym("bytes-find-byte"),
     sym("bytes-find-non-ascii"),
+    sym("bytes-find-html-special"),
     sym("bytes-i64-at"),
     sym("bytes-find-byte-in"),
     sym("bytes-find-json-special"),
@@ -1598,6 +1643,8 @@ function xaeMakeEnvEx(isChild) {
     sym("u8-vec-ref"),
     sym("u8-vec-set"),
     sym("u8-vec-copy-str"),
+    sym("u8-vec-copy-str-2d"),
+    sym("u8-vec-blit-2d"),
     sym("u8-vec-find"),
     sym("u8-vec-sum"),
     sym("f64"),
@@ -1612,6 +1659,10 @@ function xaeMakeEnvEx(isChild) {
     sym("f64<"),
     sym("f64>"),
     sym("f64="),
+    sym("f64-fma"),
+    sym("f32-fma"),
+    sym("f16-bits->f32"),
+    sym("f32->f16-bits"),
     sym("pvec-empty"),
     sym("pvecp"),
     sym("pvec-len"),

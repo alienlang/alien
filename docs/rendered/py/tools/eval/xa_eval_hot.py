@@ -189,11 +189,7 @@ def xae_xat_prescan_def(f, smap):
             return smap
         else:
             low = string_downcase(str(fname))
-            tpset = (
-                xae_xat_hdr_tpset_loop(tail(hdr), {})
-                if pairp(hdr)
-                else al_map_get_or(smap, sym("__all_tparams"), {})
-            )
+            tpset = (xae_xat_hdr_tpset_loop(tail(hdr), {}) if pairp(hdr) else xae_implicit_tpset(smap))
             after = tail(tail(tail(f)))
             has_ret = (
                 pairp(after) and
@@ -297,7 +293,7 @@ def xae_xat_audit_top_def(f, smap):
     else:
         args = tail(f)
         hinfo = xae_parse_fn_hdr(head(args))
-        tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
+        tpset = (al_at(hinfo, 2) if pairp(head(args)) else xae_implicit_tpset(smap))
         effset = al_at(hinfo, 4)
         params = head(tail(args))
         after = tail(tail(args))
@@ -713,7 +709,7 @@ def xae_eval_def_form(args, lenv, genv):
         _sh = xae_t18b_chk_hdr_shorthand(head(args), str(fname), smap)
         _cns = xae_validate_constraints(cns, str(fname), smap)
         _wcns = xae_t18b_validate_where_cons(wcons, str(fname), al_at(hinfo, 2), al_at(hinfo, 4), smap)
-        tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
+        tpset = (al_at(hinfo, 2) if pairp(head(args)) else xae_implicit_tpset(smap))
         effset = al_at(hinfo, 4)
         pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset)
         params = al_at(pinfo, 0)
@@ -1081,7 +1077,7 @@ def xae_eval_catch_return_d(args, lenv, genv, d: int):
 
 # Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 # name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-# under `__xae_ffi:<name>`.
+# under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 # local
 def xae_eval_extern_c(args, genv):
     if (not (pairp(args) and symbolp(head(args)) and pairp(tail(args)) and stringp(head(tail(args))))):
@@ -1104,6 +1100,7 @@ def xae_eval_extern_c(args, genv):
             if ((prev is None) or al_equal(prev, sig))
             else xae_raise(("FFI error: duplicate extern-c binding " + str(aname) + " with a different C symbol or signature"))
         )
+        _nth = xae_t21a_chk_extern_name(aname, xae_genv_structs(genv))
         msg = ("FFI error: cannot execute extern-c function '" + str(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)")
         clo = xae_make_clo_tr(
             [sym("_ffi_args")],
@@ -1354,7 +1351,7 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
     elif al_equal(__xar_case_k, sym("module")):
         return xae_raise("Module error: module must be at top level")
     elif al_equal(__xar_case_k, sym("import")):
-        return xae_raise("Module error: import must be at top level")
+        return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
     elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
         return (vec(*args), genv)
     elif al_equal(__xar_case_k, sym("__xae_b_vec")) or al_equal(__xar_case_k, sym("__xae_b_vecp")) or al_equal(__xar_case_k, sym("__xae_b_vec-len")) or al_equal(__xar_case_k, sym("__xae_b_vec-ref")) or al_equal(__xar_case_k, sym("__xae_b_vec-set")) or al_equal(__xar_case_k, sym("__xae_b_plain-vec-p")) or al_equal(__xar_case_k, sym("__xae_b_raw-f64-struct-p")) or al_equal(__xar_case_k, sym("__xae_b_raw-i64-struct-p")) or al_equal(__xar_case_k, sym("__xae_b_eq")) or al_equal(__xar_case_k, sym("__xae_b_fx=")) or al_equal(__xar_case_k, sym("__xae_b_fx>=")) or al_equal(__xar_case_k, sym("__xae_b_fx<")) or al_equal(__xar_case_k, sym("__xae_b_fx-")) or al_equal(__xar_case_k, sym("__xae_b_fx+")) or al_equal(__xar_case_k, sym("__xae_b_>=")) or al_equal(__xar_case_k, sym("__xae_b_<")) or al_equal(__xar_case_k, sym("__xae_b_numberp")):

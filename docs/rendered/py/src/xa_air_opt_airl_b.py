@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -273,14 +273,11 @@ def xa_air_opt_h_both_fix_attrs_loop(attrs, bits):
 def xa_air_opt_h_both_fix_attrs_p(attrs):
     return (xa_air_opt_h_both_fix_attrs_loop(attrs, 0) if pairp(attrs) else None)
 
-# Returns the logical complement predicate key for proven-fixnum AIR-H comparisons (`lt <-> ge`, `le <-> gt`), else nil.
+# Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
 def xa_air_opt_gvn_neg_key(key):
-    if ((not stringp(key)) or
-        (al_len(key) < 11) or
-        (not al_num_eq(al_at(key, 0), 104)) or
-        (not al_num_eq(al_at(key, 2), 102))):
+    if ((not stringp(key)) or (al_len(key) < 5)):
         return None
-    else:
+    elif (al_num_eq(al_at(key, 0), 104) and (al_len(key) >= 11) and al_num_eq(al_at(key, 2), 102)):
         p = al_sub(key, 0, 11)
         if al_equal(p, "h.fxcmp.lt:"):
             return ("h.fxcmp.ge:" + al_sub(key, 11, al_len(key)))
@@ -292,6 +289,10 @@ def xa_air_opt_gvn_neg_key(key):
             return ("h.fxcmp.le:" + al_sub(key, 11, al_len(key)))
         else:
             return None
+    elif (al_num_eq(al_at(key, 0), 108) and al_num_eq(al_at(key, 1), 46)):
+        return xa_air_opt_gvn_neg_l_key(key)
+    else:
+        return None
 
 # Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
 # dispatching by prefix character to avoid scanning all op names on every instruction.
@@ -316,7 +317,13 @@ def xa_air_opt_gvn_op_p(op, hi):
         else:
             return (
                 al_or(
-                    (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else (al_equal(op, "l.i64.to.ptr") if al_num_eq(c2, 105) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None))))))))),
+                    (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else (al_equal(op, "l.i64.to.ptr") if al_num_eq(c2, 105) else ((
+                        al_equal(op, "l.load.imm") or
+                        (al_equal(op, "l.load") or (al_equal(op, "l.lt") or al_equal(op, "l.le")))
+                    ) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else ((
+                        al_equal(op, "l.ult") or
+                        (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                    ) if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None))))))))),
                     lambda: xa_air_opt_gvn_arith_op_p(op)
                 )
                 if al_num_eq(c0, 108)
@@ -425,14 +432,12 @@ def xa_air_opt_gvn_fxcmp_key(op, a, b):
     else:
         return None
 
-# Keys equality-to-immediate and unsigned bounds tests, preserving the direction of l.ult.
+# Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
 def xa_air_opt_gvn_test_key(op, a, b):
     if (al_eq(xa_air_v_op_tag(a), sym("var")) and al_eq(xa_air_v_op_tag(b), sym("imm-i"))):
         return (op + ":i" + str(xa_air_v_op_arg1(b)) + ":" + xa_air_v_op_arg1(a))
-    elif ((not al_equal(op, "l.ult")) and
-        al_eq(xa_air_v_op_tag(b), sym("var")) and
-        al_eq(xa_air_v_op_tag(a), sym("imm-i"))):
-        return (op + ":i" + str(xa_air_v_op_arg1(a)) + ":" + xa_air_v_op_arg1(b))
+    elif (al_eq(xa_air_v_op_tag(b), sym("var")) and al_eq(xa_air_v_op_tag(a), sym("imm-i"))):
+        return (op + (":i" if (al_equal(op, "l.eq") or al_equal(op, "l.ne")) else ":ri") + str(xa_air_v_op_arg1(a)) + ":" + xa_air_v_op_arg1(b))
     elif (al_eq(xa_air_v_op_tag(a), sym("var")) and al_eq(xa_air_v_op_tag(b), sym("var"))):
         an = xa_air_v_op_arg1(a)
         return (op + ":v" + str(al_len(an)) + ":" + an + xa_air_v_op_arg1(b))
@@ -490,15 +495,8 @@ def xa_air_opt_gvn_key(op, args, attrs, hi, valtbl):
             return ("l.and:248:" + xa_air_v_op_arg1(a))
         else:
             return xa_air_opt_gvn_arith_key(args, "#l.and|")
-    elif ((not al_truthy(hi)) and
-        (al_equal(op, "l.eq") or al_equal(op, "l.ne") or al_equal(op, "l.ult"))):
+    elif ((not al_truthy(hi)) and (attrs is None) and al_truthy(xa_air_opt_l_cmp_op_p(op))):
         return xa_air_opt_gvn_test_key(op, a, b)
-    elif ((not al_truthy(hi)) and
-        (al_equal(op, "l.gt") or al_equal(op, "l.ge")) and
-        al_eq(atag, sym("var")) and
-        al_eq(btag, sym("imm-i")) and
-        al_equal(xa_air_v_op_arg1(b), 0)):
-        return (op + ":i0:" + xa_air_v_op_arg1(a))
     elif ((not al_truthy(hi)) and
         (al_equal(op, "l.load.imm") or al_equal(op, "l.load")) and
         al_eq(atag, sym("imm-type")) and
@@ -879,16 +877,11 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
                     else (True if al_equal(op, "h.null?") else xa_air_opt_h_fix2_cmp_p(op))
                 )
                 if al_truthy(hi)
-                else (
-                    al_equal(op, "l.eq") or
-                    (
-                        al_equal(op, "l.ne") or
-                        (al_equal(op, "l.ult") or (al_equal(op, "l.gt") or al_equal(op, "l.ge")))
-                    )
-                )
+                else xa_air_opt_l_cmp_op_p(op)
             )
             known = (nth(3, av_m.get(("?" + key))) if (al_truthy(pred) and al_truthy(av_nonempty)) else None)
-            if (not (known is None)):
+            if ((not (known is None)) and
+                (al_truthy(hi) or al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(dst), "b1")))):
                 src = (head(ie) if pairp(ie) else None)
                 truth = al_eq(known, sym("true"))
                 prefix = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
@@ -3828,9 +3821,10 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 # invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
 # straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-# in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+# in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+# and last revalidates (or demotes) `wproof` sites on the result.
 def xa_air_opt_l_fn(fn0):
-    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))))
+    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))
     f1 = xa_air_opt_licm_fn(f0)
     caps1 = xa_air_fn_caps(f1)
     f2 = (
@@ -3841,13 +3835,13 @@ def xa_air_opt_l_fn(fn0):
             (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0)))))
         else f1
     )
-    return xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(f2))))
+    return xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))))
 
 # The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 # strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 # reduction folds the branches they decide.
 def xa_air_opt_l_fn_core(fn0):
-    fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))))
+    fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))))
     blocks0 = xa_air_fn_blocks(fn)
     valtbl0 = xa_air_fn_valtbl(fn)
     blkidx0 = xa_air_fn_blkidx(fn)
@@ -3975,7 +3969,8 @@ def xa_air_opt_l_mod(lmod):
     if (not (pairp(lmod) and al_eq(head(lmod), sym("air-mod")))):
         return xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     else:
-        fns1 = xa_air_opt_l_fns_loop(xa_air_mod_funcs(lmod), None)
+        fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod))
+        fns1 = xa_air_opt_l_fns_loop(fns0, None)
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged")
         fns = xa_air_l_fix_effects_opts(fns1, priv_p)
         return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))
@@ -3989,11 +3984,7 @@ def xa_air_opt_l_idx_const_disp(idx_op, sc_op, disp_op, ci64_m):
     else:
         k = tail(kc)
         sc = xa_air_v_op_arg1(sc_op)
-        d = (
-            0
-            if (disp_op is None)
-            else (xa_air_v_op_arg1(disp_op) if al_eq(xa_air_v_op_tag(disp_op), sym("imm-i")) else None)
-        )
+        d = (0 if (disp_op is None) else (xa_air_v_op_arg1(disp_op) if al_eq(xa_air_v_op_tag(disp_op), sym("imm-i")) else None))
         if ((d is None) or
             (not numberp(k)) or
             (not numberp(sc)) or
@@ -4084,4 +4075,33 @@ def xa_air_opt_l_sr_void_inst(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m
         xa_air_opt_l_sr_acc(insts, i, ins1, acc, chg, schg1),
         (chg if al_truthy(chg) else schg1)
     )
+
+# Returns the logical complement key for an AIR-L integer comparison predicate key (`l.eq:`..`l.ugt:`), else nil.
+# local
+def xa_air_opt_gvn_neg_l_key(key):
+    n = al_len(key)
+    p5 = al_sub(key, 0, 5)
+    p6 = (al_sub(key, 0, 6) if (n >= 6) else "")
+    if al_equal(p5, "l.eq:"):
+        return ("l.ne:" + al_sub(key, 5, n))
+    elif al_equal(p5, "l.ne:"):
+        return ("l.eq:" + al_sub(key, 5, n))
+    elif al_equal(p5, "l.lt:"):
+        return ("l.ge:" + al_sub(key, 5, n))
+    elif al_equal(p5, "l.ge:"):
+        return ("l.lt:" + al_sub(key, 5, n))
+    elif al_equal(p5, "l.le:"):
+        return ("l.gt:" + al_sub(key, 5, n))
+    elif al_equal(p5, "l.gt:"):
+        return ("l.le:" + al_sub(key, 5, n))
+    elif al_equal(p6, "l.ult:"):
+        return ("l.uge:" + al_sub(key, 6, n))
+    elif al_equal(p6, "l.uge:"):
+        return ("l.ult:" + al_sub(key, 6, n))
+    elif al_equal(p6, "l.ule:"):
+        return ("l.ugt:" + al_sub(key, 6, n))
+    elif al_equal(p6, "l.ugt:"):
+        return ("l.ule:" + al_sub(key, 6, n))
+    else:
+        return None
 

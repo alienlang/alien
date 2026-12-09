@@ -73,6 +73,73 @@
       ((eq mode 'h64) (bytes-xxh64 s a b k))
       (t (bytes-xxh64-low s a b k)))))
 
+;; Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+(def xae-b-crc32-ieee-str (args genv)
+  (xae-arity4 args "crc32-ieee-str")
+  (crc32-ieee-str (car args) (cadr args) (nth 2 args) (nth 3 args)))
+
+;; Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+(def xae-b-crc32-ieee-u8-vec (args genv)
+  (xae-arity4 args "crc32-ieee-u8-vec")
+  (crc32-ieee-u8-vec (car args) (cadr args) (nth 2 args) (nth 3 args)))
+
+;; RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+(def xae-b-adler32-update (args genv)
+  (xae-arity4 args "adler32-update")
+  (adler32-update (car args) (cadr args) (nth 2 args) (nth 3 args)))
+
+;; RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+(def xae-b-adler32-combine (args genv)
+  (xae-arity3 args "adler32-combine")
+  (adler32-combine (car args) (cadr args) (nth 2 args)))
+
+;; Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order.
+(def- xae-u8-word-at (args name (width i64) op)
+  (xae-arity2 args name)
+  (let* ((v (xae-expect-u8vec (car args) name))
+         (off (xae-expect-cidx (cadr args) name))
+         (n (u8-vec-len v)))
+    (if (or (< off 0) (> off n) (> width (- n off)))
+      (xae-raise "Index out of bounds")
+      (funcall op v off))))
+
+;; Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native.
+(def- xae-u8-set-word (args name (width i64) op)
+  (xae-arity3 args name)
+  (let* ((v (xae-expect-u8vec (car args) name))
+         (off (xae-expect-cidx (cadr args) name))
+         (n (u8-vec-len v)))
+    (if (or (< off 0) (> off n) (> width (- n off)))
+      (xae-raise "Index out of bounds")
+      (let ((val (xae-expect-idx (nth 2 args) name)))
+        (funcall op v off val)))))
+
+;; Overlap-safe memmove copy between u8-vecs with compiled check order and persistent evaluator semantics.
+(def xae-b-u8-vec-copy (args genv)
+  (xae-arity-exact args 5 "u8-vec-copy")
+  (let* ((d (xae-expect-u8vec (car args) "u8-vec-copy"))
+         (s (xae-expect-u8vec (nth 2 args) "u8-vec-copy"))
+         (doff (xae-expect-cidx (nth 1 args) "u8-vec-copy"))
+         (soff (xae-expect-cidx (nth 3 args) "u8-vec-copy"))
+         (cnt (xae-expect-cidx (nth 4 args) "u8-vec-copy"))
+         (dl (u8-vec-len d))
+         (sl (u8-vec-len s)))
+    (if (or (< doff 0) (< soff 0) (< cnt 0) (> doff dl) (> soff sl) (> cnt (- dl doff)) (> cnt (- sl soff)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-copy d doff s soff cnt))))
+
+;; Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native.
+(def xae-b-u8-vec-fill (args genv)
+  (xae-arity4 args "u8-vec-fill")
+  (let* ((d (xae-expect-u8vec (car args) "u8-vec-fill"))
+         (off (xae-expect-cidx (nth 1 args) "u8-vec-fill"))
+         (cnt (xae-expect-cidx (nth 2 args) "u8-vec-fill"))
+         (dl (u8-vec-len d)))
+    (if (or (< off 0) (< cnt 0) (> off dl) (> cnt (- dl off)))
+      (xae-raise "Index out of bounds")
+      (let ((b (xae-expect-idx (nth 3 args) "u8-vec-fill")))
+        (u8-vec-fill d off cnt b)))))
+
 ;; Registers the word builtins in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
   (xae-reg-builtins m
@@ -80,7 +147,9 @@
       strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
       bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make vec-make bytes-ascii-upcase bytes-ascii-downcase
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64
-      i64-popcnt i64-ctz i64-clz)))
+      i64-popcnt i64-ctz i64-clz crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
+      u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
+      u8-vec-copy u8-vec-fill)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -111,4 +180,16 @@
     (i64-popcnt (xae-b-i64-popcnt arg-vals genv))
     (i64-ctz (xae-b-i64-ctz arg-vals genv))
     (i64-clz (xae-b-i64-clz arg-vals genv))
+    (crc32-ieee-str (xae-b-crc32-ieee-str arg-vals genv))
+    (crc32-ieee-u8-vec (xae-b-crc32-ieee-u8-vec arg-vals genv))
+    (adler32-update (xae-b-adler32-update arg-vals genv))
+    (adler32-combine (xae-b-adler32-combine arg-vals genv))
+    (u8-vec-u16-at (xae-u8-word-at arg-vals "u8-vec-u16-at" 2 u8-vec-u16-at))
+    (u8-vec-u32-at (xae-u8-word-at arg-vals "u8-vec-u32-at" 4 u8-vec-u32-at))
+    (u8-vec-u56-at (xae-u8-word-at arg-vals "u8-vec-u56-at" 7 u8-vec-u56-at))
+    (u8-vec-set-u16 (xae-u8-set-word arg-vals "u8-vec-set-u16" 2 u8-vec-set-u16))
+    (u8-vec-set-u32 (xae-u8-set-word arg-vals "u8-vec-set-u32" 4 u8-vec-set-u32))
+    (u8-vec-set-u56 (xae-u8-set-word arg-vals "u8-vec-set-u56" 7 u8-vec-set-u56))
+    (u8-vec-copy (xae-b-u8-vec-copy arg-vals genv))
+    (u8-vec-fill (xae-b-u8-vec-fill arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

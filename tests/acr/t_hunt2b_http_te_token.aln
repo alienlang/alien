@@ -463,8 +463,169 @@
         (check "tls client rejects space-before-colon response header" (null r4))
         t))))
 
+;; Repeat piece n times into sb to synthesize chunk-extension amplification payloads.
+(def- rep-chunk-str ((piece str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-chunk-str piece (fx- n 1) (strbuf-push-str! sb piece))))
+
+;; Write payload s to TCP fd in slices of step bytes to exercise split-read framing paths.
+(def- write-tcp-slices ((fd i64) (s str) (off i64) (step i64)) -> bool !io
+  (let ((n (len s)))
+    (if (fx>= off n)
+      t
+      (let* ((end (if (fx< (fx+ off step) n) (fx+ off step) n))
+             (ok (net/acr-tcp-write-opt fd (sub s off end) 4000)))
+        (if ok (write-tcp-slices fd s end step) nil)))))
+
+;; Serve one chunked payload over TCP in fixed-size slices, ignoring early peer close on rejection.
+(def- tcp-send-sliced-once ((lfd i64) (payload str) (step i64) (parent (pid sym))) -> bool (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 6000)))
+    (if (not (null cfd))
+      (progn (write-tcp-slices cfd payload 0 step) (net/acr-tcp-close cfd) nil)
+      nil))
+  (send parent 'slice-done)
+  t)
+
+;; Run one live TCP split-read check through either http-read-chunked or read-chunked-loop-dl.
+(def- run-tcp-chunk-split ((payload str) (step i64) (use-dl bool)) -> sym (!io !actors !dyn)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      'listen-fail
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_srv (spawn tcp-send-sliced-once (list lfd payload step (self))))
+             (cfd (net/acr-tcp-connect-opt "127.0.0.1" port 4000))
+             (tag
+               (cond
+                 ((null cfd) 'connect-fail)
+                 (use-dl
+                  (let* ((dl (fx+ (net/acr-monotonic-ns) 10000000000))
+                         (r (hp/read-chunked-loop-dl (hp/DlFd cfd) "" 1048576 dl 0 nil)))
+                    (net/acr-tcp-close cfd)
+                    (hp/dlres-tag r)))
+                 (t
+                  (let ((r (hp/http-read-chunked cfd "" 1048576 5000)))
+                    (net/acr-tcp-close cfd)
+                    (at r 0)))))
+             (_done (recv-match ('slice-done t) ((:after 6000) nil))))
+        (net/acr-tcp-close lfd)
+        tag))))
+
+;; Verify acr_http_parse chunked readers cap cumulative chunk-extension bytes (<= 64 KiB) and chunk count (<= 65536),
+;; classify 2^60-2 / 2^60-1 consistently across plain TCP and deadline readers, and handle live split socket writes.
+(def- test-chunked-amplification-caps () -> bool (!io !actors !dyn)
+  (let* ((ext512 (cat "1;" (rep-chunk-str "x" 511 (strbuf-new 511)) "\r\na\r\n"))
+         ;; 128 chunks * 512 B extensions = 65536 B (exact ceiling -> accepted).
+         (ok-ext-body (cat (rep-chunk-str ext512 128 (strbuf-new 66560)) "0\r\n\r\n"))
+         ;; 129 chunks * 512 B extensions = 66048 B (> 65536 B -> rejected).
+         (bad-ext-body (cat (rep-chunk-str ext512 129 (strbuf-new 67072)) "0\r\n\r\n"))
+         ;; 65537 1-byte chunks (> 65536 chunks -> rejected even with large max-body).
+         (bad-cnt-body (cat (rep-chunk-str "1\r\na\r\n" 65537 (strbuf-new 400000)) "0\r\n\r\n"))
+         (ovf-m2 "0ffffffffffffffe\r\n")
+         (ovf-m1 "0fffffffffffffff\r\n")
+         (big-413 "100001\r\n")
+         (dl (fx+ (net/acr-monotonic-ns) 5000000000))
+         (r-ok-tcp (hp/http-read-chunked -1 ok-ext-body 1048576 1000))
+         (r-bad-ext-tcp (hp/http-read-chunked -1 bad-ext-body 1048576 1000))
+         (r-bad-cnt-tcp (hp/http-read-chunked -1 bad-cnt-body 1048576 1000))
+         (r-ok-dl (hp/read-chunked-loop-dl (hp/DlFd -1) ok-ext-body 1048576 dl 0 nil))
+         (r-bad-ext-dl (hp/read-chunked-loop-dl (hp/DlFd -1) bad-ext-body 1048576 dl 0 nil))
+         (r-bad-cnt-dl (hp/read-chunked-loop-dl (hp/DlFd -1) bad-cnt-body 1048576 dl 0 nil))
+         ;; LOW-2: 2^60-2 and 2^60-1 return 400 chunk size overflow consistently (vs 413 for normal > max-body).
+         (r-m2-tcp (hp/http-read-chunked -1 ovf-m2 1024 1000))
+         (r-m1-tcp (hp/http-read-chunked -1 ovf-m1 1024 1000))
+         (r-413-tcp (hp/http-read-chunked -1 big-413 1024 1000))
+         (r-m2-dl (hp/read-chunked-loop-dl (hp/DlFd -1) ovf-m2 1024 dl 0 nil))
+         (r-m1-dl (hp/read-chunked-loop-dl (hp/DlFd -1) ovf-m1 1024 dl 0 nil))
+         (r-413-dl (hp/read-chunked-loop-dl (hp/DlFd -1) big-413 1024 dl 0 nil)))
+    (check "chunked-tcp exact 64KiB ext ok" (and (eq (at r-ok-tcp 0) 'ok) (fx= (len (at r-ok-tcp 1)) 128)))
+    (check "chunked-tcp >64KiB ext rejected" (eq (at r-bad-ext-tcp 0) 'err))
+    (check "chunked-tcp >65536 chunks rejected" (eq (at r-bad-cnt-tcp 0) 'err))
+    (check "chunked-dl exact 64KiB ext ok" (and (eq (hp/dlres-tag r-ok-dl) 'ok) (fx= (len (hp/dlres-data r-ok-dl)) 128)))
+    (check "chunked-dl >64KiB ext rejected" (eq (hp/dlres-tag r-bad-ext-dl) 'bad))
+    (check "chunked-dl >65536 chunks rejected" (eq (hp/dlres-tag r-bad-cnt-dl) 'bad))
+    (check "chunked-tcp 2^60-2 overflow 400" (and (eq (at r-m2-tcp 0) 'err) (equal (at r-m2-tcp 1) "chunk size overflow")))
+    (check "chunked-tcp 2^60-1 overflow 400" (and (eq (at r-m1-tcp 0) 'err) (equal (at r-m1-tcp 1) "chunk size overflow")))
+    (check "chunked-tcp >max-body 413" (eq (at r-413-tcp 0) 'body-too-large))
+    (check "chunked-dl 2^60-2 overflow 400"
+      (and (eq (hp/dlres-tag r-m2-dl) 'bad) (equal (hp/dlres-data r-m2-dl) "chunk size overflow")))
+    (check "chunked-dl 2^60-1 overflow 400"
+      (and (eq (hp/dlres-tag r-m1-dl) 'bad) (equal (hp/dlres-data r-m1-dl) "chunk size overflow")))
+    (check "chunked-dl >max-body 413" (eq (hp/dlres-tag r-413-dl) 'too-large))
+    ;; LOW-3: Live TCP split-read coverage (3-byte slices splitting CR/LF + 4 KiB slices on caps).
+    (check "chunked-tcp split-3B crlf ok" (eq (run-tcp-chunk-split "5\r\nhello\r\n3\r\nbye\r\n0\r\n\r\n" 3 nil) 'ok))
+    (check "chunked-dl split-3B crlf ok" (eq (run-tcp-chunk-split "5\r\nhello\r\n3\r\nbye\r\n0\r\n\r\n" 3 t) 'ok))
+    (check "chunked-tcp split-4K exact ext ok" (eq (run-tcp-chunk-split ok-ext-body 4096 nil) 'ok))
+    (check "chunked-tcp split-4K >64KiB ext err" (eq (run-tcp-chunk-split bad-ext-body 4096 nil) 'err))
+    (check "chunked-tcp split-4K >65536 chunks err" (eq (run-tcp-chunk-split bad-cnt-body 4096 nil) 'err))
+    (check "chunked-dl split-4K exact ext ok" (eq (run-tcp-chunk-split ok-ext-body 4096 t) 'ok))
+    (check "chunked-dl split-4K >64KiB ext bad" (eq (run-tcp-chunk-split bad-ext-body 4096 t) 'bad))
+    (check "chunked-dl split-4K >65536 chunks bad" (eq (run-tcp-chunk-split bad-cnt-body 4096 t) 'bad))
+    t))
+
+;; Serve a sequence of raw chunked payloads over TLS 1.3 loopback for test-chunked-caps-tls.
+(def- tls-chunk-caps-server ((lfd i64) (tcfg tls/TLSServerCfg) (payloads (list str)) (parent (pid sym))) -> bool (!io !fs-ro !actors)
+  (if (null payloads)
+    (progn (send parent 'tls-caps-done) t)
+    (let ((fd (net/acr-tcp-accept-opt lfd 8000)))
+      (if (not (null fd))
+        (let ((c1 (tls/acr-tls-accept-fd-opts fd tcfg 8000)))
+          (if (not (null c1))
+            (let ((c2 (tls/acr-tls-write c1 (car payloads))))
+              (if (not (null c2)) (tls/acr-tls-close c2) nil))
+            (net/acr-tcp-close fd)))
+        nil)
+      (tls-chunk-caps-server lfd tcfg (cdr payloads) parent))))
+
+;; Connect one TLS 1.3 client and run tls-read-chunked-loop with max-body, returning (cons tag detail-or-len).
+(def- tls-chunk-client-one ((port i64) (pub str) (max-body i64)) -> (pair sym str) (!io !fs-ro)
+  (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub 8000)))
+    (if (null c)
+      (cons 'connect-err "")
+      (match (hp/tls-read-chunked-loop c "" max-body 10000 0 nil)
+        ((hp/TlsBufOk cx body _) (progn (tls/acr-tls-close cx) (cons 'ok (str (len body)))))
+        ((hp/TlsBufTooLarge cx msg) (progn (tls/acr-tls-close cx) (cons 'too-large msg)))
+        ((hp/TlsBufErr cx msg) (progn (tls/acr-tls-close cx) (cons 'err msg)))))))
+
+;; Verify TLS 1.3 chunked reader caps (64 KiB extensions, 65536 chunks) and 2^60-2 / 2^60-1 overflow classification.
+(def- test-chunked-caps-tls () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((ext512 (cat "1;" (rep-chunk-str "x" 511 (strbuf-new 511)) "\r\na\r\n"))
+         (ok-ext-body (cat (rep-chunk-str ext512 128 (strbuf-new 66560)) "0\r\n\r\n"))
+         (bad-ext-body (cat (rep-chunk-str ext512 129 (strbuf-new 67072)) "0\r\n\r\n"))
+         (ok-cnt-body (cat (rep-chunk-str "1\r\na\r\n" 65536 (strbuf-new 400000)) "0\r\n\r\n"))
+         (bad-cnt-body (cat (rep-chunk-str "1\r\na\r\n" 65537 (strbuf-new 400000)) "0\r\n\r\n"))
+         (cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (tcfg (tls/acr-tls-server-cfg-opts cert-der seed (map)))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pub) (null tcfg) (null lp))
+      (error "t_hunt2b_http_te_token FAIL: tls-chunk-caps setup")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (payloads (list ok-ext-body bad-ext-body ok-cnt-body bad-cnt-body
+                             "0ffffffffffffffe\r\n" "0fffffffffffffff\r\n" "100001\r\n"))
+             (_srv (spawn tls-chunk-caps-server (list lfd tcfg payloads (self))))
+             (r1 (tls-chunk-client-one port pub 1048576))
+             (r2 (tls-chunk-client-one port pub 1048576))
+             (r3 (tls-chunk-client-one port pub 1048576))
+             (r4 (tls-chunk-client-one port pub 1048576))
+             (r5 (tls-chunk-client-one port pub 1024))
+             (r6 (tls-chunk-client-one port pub 1024))
+             (r7 (tls-chunk-client-one port pub 1024))
+             (_done (recv-match ('tls-caps-done t) ((:after 10000) nil))))
+        (net/acr-tcp-close lfd)
+        (check "chunked-tls exact 64KiB ext ok" (and (eq (car r1) 'ok) (equal (cdr r1) "128")))
+        (check "chunked-tls >64KiB ext rejected" (and (eq (car r2) 'err) (equal (cdr r2) "chunk extensions too large")))
+        (check "chunked-tls exact 65536 chunks ok" (and (eq (car r3) 'ok) (equal (cdr r3) "65536")))
+        (check "chunked-tls >65536 chunks rejected" (and (eq (car r4) 'err) (equal (cdr r4) "too many chunks")))
+        (check "chunked-tls 2^60-2 overflow 400" (and (eq (car r5) 'err) (equal (cdr r5) "chunk size overflow")))
+        (check "chunked-tls 2^60-1 overflow 400" (and (eq (car r6) 'err) (equal (cdr r6) "chunk size overflow")))
+        (check "chunked-tls >max-body 413" (eq (car r7) 'too-large))
+        t))))
+
 ;; Run malformed Transfer-Encoding response rejection, RFC 9112 Section 6.1 HTTP/1.0 regressions,
-;; and R63 strict client/parser regressions over TCP and TLS.
+;; R63 strict client/parser regressions over TCP and TLS, and chunked amplification bounds.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
   (test-reject-xchunked-response)
   (test-http10-te-close-tcp)
@@ -474,5 +635,7 @@
   (test-pool-http10-te-close)
   (test-r63-client-and-parse-tcp)
   (test-r63-client-tls)
+  (test-chunked-amplification-caps)
+  (test-chunked-caps-tls)
   (print "PASS t_hunt2b_http_te_token")
   0)

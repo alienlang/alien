@@ -2347,13 +2347,7 @@ func xaCompileAirM4bElfDbg(forms any, capsStr any, shk any, prof any, pure any, 
 		nil,
 	)
 	mod1c := xaCmodUpd(alAt(hd, 0), _dbg, xaDwsCtx(nth(1, dbg)))
-	mres0 := alAt(hd, 1)
-	r := xaTry(
-		func() any {
-			return xaAirM4bOverlapElf(mod1c, mres0, o2, prof)
-		},
-	)
-	cap_2 := func() any { if alEqual(alAt(r, 0), alSym("ok")) { return alAt(r, 1) }; return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof) }()
+	cap_2 := xaAirM4bElfFromPrep(mod1c, alAt(hd, 1), o2, prof)
 	if (vecp(cap_2) && alEq(alAt(cap_2, 0), alSym("xa-dwarf-capture"))) {
 		return xaDwarfElfFromCapture(cap_2, dbg, nil)
 	} else {
