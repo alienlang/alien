@@ -244,7 +244,7 @@
           (res/Ok (vec hk psz rc))))))
 
   ;; True iff cmd is an approved non-session benign TPM 2.0 command (GetCapability(TPM_PROPERTIES)
-  ;; with valid capability selector and count in [1, 127] MAX_TPM_PROPERTIES, or TestParms).
+  ;; with PT_FIXED 0x100..0x130 or PT_VAR 0x200..0x214 tag and count in [1, 127], or TestParms).
   (def tpm-tis-benign-cmd-p ((cmd str)) -> bool
     (match (tpm-rsp-parse-hdr cmd)
       ((res/Err _) nil)
@@ -253,20 +253,23 @@
             (fx= (at h 1) (len cmd))
             (or (and (fx= (at h 2) (TPM-CC-GET-CAPABILITY)) (fx= (len cmd) 22)
                      (fx= (rd-u32-be cmd 10) (TPM-CAP-TPM-PROPERTIES))
-                     (fx>= (rd-u32-be cmd 18) 1) (fx<= (rd-u32-be cmd 18) 127))
+                     (let ((prop (rd-u32-be cmd 14)) (cnt (rd-u32-be cmd 18)))
+                       (and (or (and (fx>= prop 256) (fx<= prop 304))
+                                (and (fx>= prop 512) (fx<= prop 532)))
+                            (fx>= cnt 1) (fx<= cnt 127))))
                 (and (fx= (at h 2) 394) (fx>= (len cmd) 12)))))))
 
   ;; Maximum conforming response byte length producible by benign command cmd under TCG TPM 2.0
-  ;; bounds (0 if not benign): GetCapability(TPM_PROPERTIES) is bounded by MAX_TPM_PROPERTIES (127)
-  ;; and remaining slots in PT_FIXED (0x100..0x12F, 48) or PT_VAR (0x200..0x208, 9).
+  ;; rev 1.59+ bounds (0 if not benign): GetCapability(TPM_PROPERTIES) is bounded by MAX_TPM_PROPERTIES
+  ;; (127) and remaining slots in PT_FIXED (0x100..0x130, 49) or PT_VAR (0x200..0x214, 21).
   (def tpm-tis-benign-max-rsp ((cmd str)) -> i64
     (if (not (tpm-tis-benign-cmd-p cmd)) 0
       (let ((cc (rd-u32-be cmd 6)))
         (cond
           ((fx= cc (TPM-CC-GET-CAPABILITY))
            (let* ((prop (rd-u32-be cmd 14)) (cnt (rd-u32-be cmd 18))
-                  (avail (cond ((and (fx>= prop 256) (fx<= prop 303)) (fx- 304 prop))
-                               ((and (fx>= prop 512) (fx<= prop 520)) (fx- 521 prop))
+                  (avail (cond ((and (fx>= prop 256) (fx<= prop 304)) (fx- 305 prop))
+                               ((and (fx>= prop 512) (fx<= prop 532)) (fx- 533 prop))
                                (t 0)))
                   (eff (if (fx< cnt avail) cnt avail)))
              (if (fx<= eff 0) 0 (fx+ 19 (fx* eff 8)))))
