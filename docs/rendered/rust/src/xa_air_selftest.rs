@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4019,7 +4019,33 @@ pub fn xa_air_w13b_selftest() -> Val {
     } else {
         cons("b3-box-placement", e5)
     };
-    let wmod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")));
+    let wmod0 = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+    let wfn0 = (if al_truthy(&(xa_air_err_p(wmod0))) { None } else { head(xa_air_mod_funcs(tail(wmod0))) });
+    let wmod = if wfn0.is_none() {
+        wmod0
+    } else {
+        xa_air_ok(
+            xa_air_mk_mod(
+                "m",
+                None,
+                vec![
+                    xa_air_mk_fn(
+                        xa_air_fn_name(wfn0),
+                        xa_air_fn_params(wfn0),
+                        xa_air_fn_rets(wfn0),
+                        xa_air_fn_effects(wfn0),
+                        xa_air_fn_caps(wfn0),
+                        xa_air_fn_blocks(wfn0),
+                        xa_air_fn_valtbl(wfn0),
+                        xa_air_fn_valord(wfn0),
+                        xa_air_fn_blkidx(wfn0),
+                        vec!["closed-world"]
+                    )
+                ],
+                None
+            )
+        )
+    };
     let umod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
     let xao7_min = bytes_concat(vec!["XAO7", bytes_u32(0), xa_air_st_zeros(88, None)]);
     let d1 = if al_truthy(&(xa_air_err_p(wmod))) {
@@ -4079,11 +4105,118 @@ pub fn xa_air_w13b_selftest() -> Val {
     } else {
         cons("win64-mir-dump-ev", e7)
     };
-    if e8.is_none() {
+    let e9 = xa_air_w13b_verify_st(e8);
+    if e9.is_none() {
         vec![true, "xa-air-w13b-selftest"]
     } else {
-        vec![None, "xa-air-w13b-selftest", reverse(e8)]
+        vec![None, "xa-air-w13b-selftest", reverse(e9)]
     }
+}
+
+/// Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+pub fn xa_air_w13b_mk_abi_c(fc: Val, cb0: Val, ci0: Val, abiv: Val) -> Val {
+    let nb = xa_air_mk_blk(
+        0,
+        "e",
+        xa_air_blk_params(cb0),
+        vec![
+            xa_air_mk_inst(
+                xa_air_inst_dsts(ci0),
+                xa_air_inst_op(ci0),
+                xa_air_inst_args(ci0),
+                xa_air_inst_facts(ci0),
+                xa_air_inst_src(ci0),
+                vec![cons("abi", abiv)]
+            )
+        ],
+        xa_air_blk_term(cb0),
+        None
+    );
+    xa_air_mk_fn(
+        xa_air_fn_name(fc),
+        xa_air_fn_params(fc),
+        xa_air_fn_rets(fc),
+        xa_air_fn_effects(fc),
+        xa_air_fn_caps(fc),
+        vec![nb],
+        xa_air_fn_valtbl(fc),
+        xa_air_fn_valord(fc),
+        xa_air_fn_blkidx(fc),
+        None
+    )
+}
+
+/// M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+pub fn xa_air_w13b_verify_st(acc: Val) -> Val {
+    let p_rmv = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))");
+    let p_v2 = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))");
+    let p_cw = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))");
+    let pr = xa_air_parse_str("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))");
+    let fns = (if al_truthy(&(head(pr))) { xa_air_mod_funcs(tail(pr)) } else { None });
+    let fg = nth(0, fns);
+    let fc = nth(1, fns);
+    let fg_rmv = xa_air_mk_fn(
+        xa_air_fn_name(fg),
+        xa_air_fn_params(fg),
+        xa_air_fn_rets(fg),
+        xa_air_fn_effects(fg),
+        xa_air_fn_caps(fg),
+        xa_air_fn_blocks(fg),
+        xa_air_fn_valtbl(fg),
+        xa_air_fn_valord(fg),
+        xa_air_fn_blkidx(fg),
+        vec!["closed-world", "raw-mv"]
+    );
+    let cb0 = xa_air_fn_blocks(fc)[0];
+    let ci0 = xa_air_blk_insts(cb0)[0];
+    let v_miss = xa_air_verify_mod(xa_air_mk_mod("m", None, vec![fg_rmv, fc], None));
+    let v_bad = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            None,
+            vec![
+                fg_rmv,
+                xa_air_w13b_mk_abi_c(fc, cb0, ci0, vec![vec![sym("raw-f64-v2")], vec![sym("params"), "val"], vec![sym("rets"), "val", "val"]])
+            ],
+            None
+        )
+    );
+    let v_swap = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            None,
+            vec![
+                fg_rmv,
+                xa_air_w13b_mk_abi_c(fc, cb0, ci0, vec![vec![sym("raw-mv")], vec![sym("rets"), "val"], vec![sym("params"), "val", "val"]])
+            ],
+            None
+        )
+    );
+    let v_stale = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            None,
+            vec![
+                fg,
+                xa_air_w13b_mk_abi_c(fc, cb0, ci0, vec![vec![sym("raw-mv")], vec![sym("params"), "val"], vec![sym("rets"), "val", "val"]])
+            ],
+            None
+        )
+    );
+    let e1 = if (head(p_rmv).is_none() && head(p_v2).is_none() && head(p_cw).is_none()) {
+        acc
+    } else {
+        cons("w13b-reserved-attr-parse", acc)
+    };
+    let e2 = if (head(v_miss).is_none() &&
+            head(v_bad).is_none() &&
+            head(v_swap).is_none() &&
+            head(v_stale).is_none()) {
+        e1
+    } else {
+        cons("w13b-verify-abi-mod", e1)
+    };
+    e2
 }
 
 /// Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.

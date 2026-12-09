@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3586,7 +3586,33 @@ def xa_air_w13b_selftest():
             al_equal(str(xa_air_inst_op(b3_is[3])), "call.rt"))
         else cons("b3-box-placement", e5)
     )
-    wmod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")))
+    wmod0 = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
+    wfn0 = (None if al_truthy(xa_air_err_p(wmod0)) else head(xa_air_mod_funcs(tail(wmod0))))
+    wmod = (
+        wmod0
+        if (wfn0 is None)
+        else xa_air_ok(
+            xa_air_mk_mod(
+                "m",
+                None,
+                [
+                    xa_air_mk_fn(
+                        xa_air_fn_name(wfn0),
+                        xa_air_fn_params(wfn0),
+                        xa_air_fn_rets(wfn0),
+                        xa_air_fn_effects(wfn0),
+                        xa_air_fn_caps(wfn0),
+                        xa_air_fn_blocks(wfn0),
+                        xa_air_fn_valtbl(wfn0),
+                        xa_air_fn_valord(wfn0),
+                        xa_air_fn_blkidx(wfn0),
+                        ["closed-world"]
+                    )
+                ],
+                None
+            )
+        )
+    )
     umod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
     xao7_min = bytes_concat(["XAO7", bytes_u32(0), xa_air_st_zeros(88, None)])
     d1 = ("" if al_truthy(xa_air_err_p(wmod)) else xa_air_dual_abi_desc(None, tail(wmod), None, "OBJ"))
@@ -3638,10 +3664,115 @@ def xa_air_w13b_selftest():
             (string_find(w64_ev, "xmm6", 0) < 0))
         else cons("win64-mir-dump-ev", e7)
     )
-    if (e8 is None):
+    e9 = xa_air_w13b_verify_st(e8)
+    if (e9 is None):
         return [True, "xa-air-w13b-selftest"]
     else:
-        return [None, "xa-air-w13b-selftest", reverse(e8)]
+        return [None, "xa-air-w13b-selftest", reverse(e9)]
+
+# Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+def xa_air_w13b_mk_abi_c(fc, cb0, ci0, abiv):
+    nb = xa_air_mk_blk(
+        0,
+        "e",
+        xa_air_blk_params(cb0),
+        [
+            xa_air_mk_inst(
+                xa_air_inst_dsts(ci0),
+                xa_air_inst_op(ci0),
+                xa_air_inst_args(ci0),
+                xa_air_inst_facts(ci0),
+                xa_air_inst_src(ci0),
+                [cons("abi", abiv)]
+            )
+        ],
+        xa_air_blk_term(cb0),
+        None
+    )
+    return xa_air_mk_fn(
+        xa_air_fn_name(fc),
+        xa_air_fn_params(fc),
+        xa_air_fn_rets(fc),
+        xa_air_fn_effects(fc),
+        xa_air_fn_caps(fc),
+        [nb],
+        xa_air_fn_valtbl(fc),
+        xa_air_fn_valord(fc),
+        xa_air_fn_blkidx(fc),
+        None
+    )
+
+# M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+def xa_air_w13b_verify_st(acc):
+    p_rmv = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))")
+    p_v2 = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))")
+    p_cw = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))")
+    pr = xa_air_parse_str("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))")
+    fns = (xa_air_mod_funcs(tail(pr)) if al_truthy(head(pr)) else None)
+    fg = nth(0, fns)
+    fc = nth(1, fns)
+    fg_rmv = xa_air_mk_fn(
+        xa_air_fn_name(fg),
+        xa_air_fn_params(fg),
+        xa_air_fn_rets(fg),
+        xa_air_fn_effects(fg),
+        xa_air_fn_caps(fg),
+        xa_air_fn_blocks(fg),
+        xa_air_fn_valtbl(fg),
+        xa_air_fn_valord(fg),
+        xa_air_fn_blkidx(fg),
+        ["closed-world", "raw-mv"]
+    )
+    cb0 = xa_air_fn_blocks(fc)[0]
+    ci0 = xa_air_blk_insts(cb0)[0]
+    v_miss = xa_air_verify_mod(xa_air_mk_mod("m", None, [fg_rmv, fc], None))
+    v_bad = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            None,
+            [
+                fg_rmv,
+                xa_air_w13b_mk_abi_c(fc, cb0, ci0, [[sym("raw-f64-v2")], [sym("params"), "val"], [sym("rets"), "val", "val"]])
+            ],
+            None
+        )
+    )
+    v_swap = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            None,
+            [
+                fg_rmv,
+                xa_air_w13b_mk_abi_c(fc, cb0, ci0, [[sym("raw-mv")], [sym("rets"), "val"], [sym("params"), "val", "val"]])
+            ],
+            None
+        )
+    )
+    v_stale = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            None,
+            [
+                fg,
+                xa_air_w13b_mk_abi_c(fc, cb0, ci0, [[sym("raw-mv")], [sym("params"), "val"], [sym("rets"), "val", "val"]])
+            ],
+            None
+        )
+    )
+    e1 = (
+        acc
+        if ((head(p_rmv) is None) and (head(p_v2) is None) and (head(p_cw) is None))
+        else cons("w13b-reserved-attr-parse", acc)
+    )
+    e2 = (
+        e1
+        if ((head(v_miss) is None) and
+            (head(v_bad) is None) and
+            (head(v_swap) is None) and
+            (head(v_stale) is None))
+        else cons("w13b-verify-abi-mod", e1)
+    )
+    return e2
 
 # Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
 def xa_air_st_zeros(n, acc):

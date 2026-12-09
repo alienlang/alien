@@ -2388,8 +2388,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{1};
   } else if (al_equal(argc, int64_t{1}) && al_truthy(xa_str_in(hn, "u8-vec-len", "u8-vec-sum"))) {
     return "u8-vec";
-  } else if ((al_equal(argc, int64_t{2}) && al_equal(hn, "u8-vec-ref")) ||
-    (al_equal(argc, int64_t{3}) && al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-find")))) {
+  } else if ((al_equal(argc, int64_t{2}) &&
+      al_truthy(xa_str_in(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) ||
+    (al_equal(argc, int64_t{3}) &&
+      al_truthy(xa_str_in(
+        hn,
+        "u8-vec-set",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-find"
+      ))) ||
+    (al_equal(argc, int64_t{4}) && al_equal(hn, "u8-vec-fill"))) {
     if (al_equal(idx, int64_t{0})) {
       return "u8-vec";
     } else {
@@ -2410,6 +2420,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return "u8-vec";
     } else if (al_equal(idx, int64_t{4})) {
       return "str";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy")) {
+    if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{2})) {
+      return "u8-vec";
     } else {
       return int64_t{1};
     }

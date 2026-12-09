@@ -932,6 +932,9 @@ func xaUqRo2argP(_ hn: Any?) -> Any? {
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at",
         "get",
         "has",
@@ -1010,6 +1013,8 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
         return 7
     } else if (argc == 8 && hn == "u8-vec-blit-2d") {
         return 0
+    } else if (argc == 5 && hn == "u8-vec-copy") {
+        return 0
     } else if (argc == 7 && hn == "f32-vec-dot-rows") {
         return 6
     } else if (argc == 6 && xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows") != nil) {
@@ -1050,12 +1055,12 @@ func xaUqDropBorrowNm(_ bs: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
-/// its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
-/// call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+/// `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+/// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any? {
     let bs = xaUqCollectRoBorrows(ro, env, nil)
-    if (hn == "u8-vec-blit-2d" && symbolp(targ) && targ != nil) {
+    if (xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy") != nil && symbolp(targ) && targ != nil) {
         return xaUqDropBorrowNm(bs, String(targ), nil)
     } else {
         return bs
@@ -1084,7 +1089,16 @@ func xaUqUpdResultBase(_ hn: Any?, _ vbase: Any?) -> Any? {
         return "f32-vec"
     } else if hn == "i32-vec-set" {
         return "i32-vec"
-    } else if xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d") != nil {
+    } else if xaStrIn(
+        hn,
+        "u8-vec-set",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-copy-str",
+        "u8-vec-copy-str-2d",
+        "u8-vec-fill"
+    ) != nil {
         return "u8-vec"
     } else if hn == "vec-set" {
         return "vec"
@@ -1110,9 +1124,13 @@ func xaUqUpdTargetIdx(_ hn: Any?, _ argc: Any?) -> Any? {
                 hn == "f32-vec-set" ||
                 hn == "i32-vec-set" ||
                 hn == "u8-vec-set" ||
+                hn == "u8-vec-set-u16" ||
+                hn == "u8-vec-set-u32" ||
+                hn == "u8-vec-set-u56" ||
                 hn == "u8-vec-copy-str" ||
                 hn == "map-put" ||
                 hn == "ffi-read-f64-vec-into!")) ||
+        (argc == 4 && hn == "u8-vec-fill") ||
         (argc == 5 && hn == "u8-vec-copy-str-2d") ||
         (argc == 2 && (hn == "map-del" || hn == "del"))) {
         return 0

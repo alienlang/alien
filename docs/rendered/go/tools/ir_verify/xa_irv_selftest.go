@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 26 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -1349,6 +1349,108 @@ func xavAirMirPosGroup02() []any {
 	}
 }
 
+// Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+// local
+func xavAirPosBuiltinCloFixture() AlPair {
+	return alCons("air-pos-r28-builtin-clo-strbuf-fd", []any{
+		alSym("air-module"),
+		alSym("m"),
+		[]any{
+			alSym("func"),
+			alSym("f"),
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("a"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("strbuf-new")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("b"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-non-ascii")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("c"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("sys-fd-read-ptr")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("d"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("e"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("ffi-memcpy")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("f"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str-2d")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("g"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-blit-2d")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("h"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-html-special")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("i"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-u16-at")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("j"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-u32-at")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-u56-at")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("l"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-set-u16")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-set-u32")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("n"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-set-u56")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("o"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("p"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-fill")}},
+				},
+				[]any{alSym("ret"), alSym("a")},
+			},
+		},
+	})
+}
+
 // Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 // local
 func xavAirMirPosGroup03() []any {
@@ -1775,63 +1877,7 @@ func xavAirMirPosGroup03() []any {
 			[]any{19, 5},
 			[]any{21},
 		),
-		alCons("air-pos-r28-builtin-clo-strbuf-fd", []any{
-			alSym("air-module"),
-			alSym("m"),
-			[]any{
-				alSym("func"),
-				alSym("f"),
-				nil,
-				alSym("->"),
-				[]any{alSym("val")},
-				[]any{
-					alSym("block"),
-					alSym("entry"),
-					nil,
-					[]any{
-						alSym("="),
-						[]any{alSym("a"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("strbuf-new")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("b"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-non-ascii")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("c"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("sys-fd-read-ptr")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("d"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("e"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("ffi-memcpy")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("f"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str-2d")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("g"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-blit-2d")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("h"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-html-special")}},
-					},
-					[]any{alSym("ret"), alSym("a")},
-				},
-			},
-		}),
+		xavAirPosBuiltinCloFixture(),
 		xavAmirPos(
 			"air-mir-pos-r61-leasib-scale3-fx",
 			"xfn_n3r61_pos_1",
@@ -4572,7 +4618,7 @@ func xavAirNegExpectedGroup07() XaiStrPairList {
 		alCons("air-mir-neg-w7-allocclo-const", "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry"),
 		alCons("air-mir-neg-w7-entry-heap-launder", "xfn_w7c_7@5: unverified jmp-r target r11"),
 		alCons("air-mir-neg-w7-funcall-argv0-alu", "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"),
-		alCons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+		alCons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
 		alCons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
 		alCons("air-mir-neg-w7-env-not-guarded", "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure"),
 		alCons("air-mir-neg-w7-arity-word-target", "xfn_w7c_12@6: unverified jmp-r target r11"),
