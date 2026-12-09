@@ -78,7 +78,7 @@
                        (ir/SLet yn f32
                                 (safe-f f32 (mac fused f32 (ir/XVar "r") (ir/XLoad f32 st (ir/IConst s1))
                                                  (ir/XVar (cat "df" (str c))))))
-                       (ir/SStore f32 st (ir/IConst s0) (ir/XGuard f32 (ir/XVar (cat "x" (str c))) (kf32 0.0)))
+                       (ir/SStore f32 st (ir/IConst s0) (safe-f f32 (ir/XVar (cat "x" (str c)))))
                        (ir/SStore f32 st (ir/IConst s1) (ir/XVar yn))
                        (ir/SOut c (ir/XVar yn)))))
         (dc-chans fused st (fx+ c 1) chans (append acc ss)))))

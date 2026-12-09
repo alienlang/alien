@@ -429,8 +429,9 @@
              (rhi (if (paramspec-f32-p pr) (fe/f32-round hi) hi))
              (rdf (if (paramspec-f32-p pr) (fe/f32-round df) df))
              (sl (paramspec-stab-limit pr))
-             (stab-ok (or (f64<= sl 0.0)
-                          (and (f64< (fe/f-abs rlo) sl) (f64< (fe/f-abs rhi) sl) (f64< (fe/f-abs rdf) sl))))
+             (stab-ok (and (finite-p sl) (f64<= 0.0 sl)
+                           (or (f64= sl 0.0)
+                               (and (f64< (fe/f-abs rlo) sl) (f64< (fe/f-abs rhi) sl) (f64< (fe/f-abs rdf) sl)))))
              (v (cond
                   ((not (fx= (paramspec-id pr) idx)) (cat "param id " (str (paramspec-id pr)) " is not sequential"))
                   ((null r) (cat "param '" (paramspec-name pr) "': unknown region"))
