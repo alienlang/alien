@@ -1060,10 +1060,10 @@
          (g-b17 (hc/hal-reg-with-now (pw/powerres-reg adm-b) 17000))
          (late-obs (pw/power-observe-counter (car fp-b) g-b17 100000 1))
          (res-b17 (pw/power-final-pet-complete (car fp-b) g-b17 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 20100000 1) 100000 1))
-         ;; H1 Pre-begin stale first observation (P1): unarmed refused ERR_STATE; armed (WCV=1:30100000 @ 2000) rejects stale 1:100000 @ 17000 ERR_STALE!
+         ;; H1 Pre-begin stale first observation (P1): unarmed refused ERR_STATE; armed (SBSA 1st-stage WCV=1:15100000 @ 2000) rejects stale 1:100000 @ 17000 ERR_STALE!
          (g1m-17s (hc/hal-reg-with-now g1m 17000))
          (p1-unarm-obs (pw/power-observe-counter pbm g1m-17s 100000 1))
-         (p1-arm (arm-sbsa-pb pbm g1m sbsa 30000 30100000 1))
+         (p1-arm (arm-sbsa-pb pbm g1m sbsa 30000 15100000 1))
          (p1-arm-stale (pw/power-observe-counter p1-arm g1m-17s 100000 1))
          (p1-arm-fresh (pw/power-observe-counter p1-arm g1m-17s 15100000 1))
          (p1-adm (pw/power-admit p1-arm g1m-17s (pw/make-poweradmitreq 85 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
@@ -1108,8 +1108,11 @@
           (and (err-code-p late-obs "ERR_STATE")
                (equal (ht/dev-outcome-token (cdr res-b17)) "ERR_DEV_TIMEOUT")
                (pw/powerbroker-needs-immediate-reset (car res-b17))))
-      (ck "H1 hardware-anchored root (P1): unarmed obs ERR_STATE; armed rejects pre-begin stale obs ERR_STALE & fails closed"
+      (ck "H1 hardware-anchored root (P1): unarmed obs ERR_STATE; SBSA 1st-stage arm anchor rejects pre-begin stale obs ERR_STALE & fails closed"
           (and (err-code-p p1-unarm-obs "ERR_STATE")
+               (fx= (pw/powerbroker-anchor-cnt-lo p1-arm) 100000)
+               (fx= (pw/powerbroker-anchor-cnt-hi p1-arm) 1)
+               (fx= (pw/powerbroker-wdt-armed-ticks-lo p1-arm) 30000000)
                (err-code-p p1-arm-stale "ERR_STALE")
                (res/ok-p p1-arm-fresh)
                (equal (ht/dev-outcome-token (cdr p1-res)) "ERR_DEV_TIMEOUT")
@@ -1181,7 +1184,7 @@
          (r-user0 (pw/power-admit pb1 g0 req-user0))
          (r-kos (pw/power-admit pb1 g0 req-kern-os))
          (r-boot (pw/power-admit pb1 (hc/hal-reg-empty 8 1500 1 1 1) req-off))
-         (r-adm (pw/power-admit (arm-sbsa-pb pb1 g0 sbsa 30000 30500000 0) g0 req-off))
+         (r-adm (pw/power-admit (arm-sbsa-pb pb1 g0 sbsa 30000 15500000 0) g0 req-off))
          (g2 (hc/hal-reg-with-now (pw/powerres-reg r-adm) 2000))
          (pb2 (res/ok-val (pw/power-observe-counter (pw/powerres-broker r-adm) g2 1000000 0)))
          (r-race (pw/power-admit pb2 g2 (pw/make-poweradmitreq 51 1 1 1 1 1 7 (pw/PWR-REBOOT) 3 0 0 0)))
@@ -1248,7 +1251,7 @@
          (g0 (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000) 30 sbsa))
          (g0-nq (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 2000) 30 sbsa))
          ;; Stale watchdog completion: periodic pet begins, times out, admit + final-pet begins, old pet completion arrives -> ERR_STALE!
-         (pb0 (arm-sbsa-pb (make-confirmed-pb t) g0 sbsa 30000 30999000 0))
+         (pb0 (arm-sbsa-pb (make-confirmed-pb t) g0 sbsa 30000 15999000 0))
          (old-pet (pw/power-periodic-pet-begin pb0 g0 2000 1 t nil))
          (old-pet-done (finish-sbsa-pet sbsa (cdr (cdr old-pet)) 9000000 0))
          (old-pet-to (let ((s (cdr (cdr old-pet))))

@@ -454,9 +454,10 @@
                      (if (not (wcv-valid-p (car pr) (cdr pr)))
                        (pb-err (powerbroker-with-needs-immediate-reset pb-clr t) 3 "ERR_DEV_FAULT")
                        (let* ((fq (wdtpending-freq-hz pend)) (sbsa-p (and (fx= (wdtpending-wdt-kind pend) 1) (fx> fq 0)))
-                              (eff-ms (if sbsa-p (fx/ (fx* (at ws 4) 2000) fq) (wdtpending-timeout-ms pend)))
-                              (tks (if sbsa-p (fxshl (at ws 4) 1) 0)) (tlo (fxand tks 4294967295)) (thi (fxshr tks 32))
-                              (anc (wcv-sub (car pr) (cdr pr) tlo thi))
+                              (wor (if sbsa-p (at ws 4) 0))
+                              (eff-ms (if sbsa-p (fx/ (fx* wor 2000) fq) (wdtpending-timeout-ms pend)))
+                              (tks (fxshl wor 1)) (tlo (fxand tks 4294967295)) (thi (fxshr tks 32))
+                              (anc (wcv-sub (car pr) (cdr pr) wor 0))
                               (pb0 (powerbroker-with-wdt-armed-ticks-hi (powerbroker-with-wdt-armed-ticks-lo
                                      (powerbroker-with-wdt-armed-ms (powerbroker-with-wdt-armed pb-clr t) eff-ms) tlo) thi))
                               (pb1 (record-anchor (powerbroker-with-last-wcv-hi (powerbroker-with-last-wcv-lo
