@@ -417,6 +417,28 @@
     "    c.next_h = 1001;\n"
     "  });\n"))
 
+;; Verify `--wasm-compact` stays linear-time and bounded-memory on a large valid 1,500-frame snapshot (no 64 KiB cliff).
+(def- node-compact-scale-cases () -> str
+  (cat
+    "  // 11. Large valid snapshot under --wasm-compact must stay fast (no O(N^2) old-gen strbuf copy cliff).\n"
+    "  const scaleInst = (await WebAssembly.instantiate(mod)).exports;\n"
+    "  assert.ok(scaleInst.memory.buffer.byteLength <= 16 * 65536, 'fresh scale instance starts <= 16 pages');\n"
+    "  assert.strictEqual(scaleInst.alien_lib_init(), 0);\n"
+    "  const scaleFrames = {...boot.state.frames};\n"
+    "  const scaleBase = Object.keys(boot.state.frames).length;\n"
+    "  for (let i = scaleBase; i < scaleBase + 1500; i++) {\n"
+    "    scaleFrames['f' + i] = {id: 'f' + i, owner: 'shell', label: 'L'.repeat(64), data: '', state: 'owned', prev_owner: '', moves: 0, tombstones: []};\n"
+    "  }\n"
+    "  const scaleReq = TE.encode(JSON.stringify({state: {...boot.state, fs: {}, frames: scaleFrames, next_frame: scaleBase + 1500}, cmd: 'status'}));\n"
+    "  const scaleT0 = process.hrtime.bigint();\n"
+    "  const scaleOut = JSON.parse(callWasm(scaleInst, scaleInst.os_step_json, scaleReq, 512 * 1024).text);\n"
+    "  const scaleMs = Number(process.hrtime.bigint() - scaleT0) / 1e6;\n"
+    "  const scalePages = scaleInst.memory.buffer.byteLength / 65536;\n"
+    "  assert.strictEqual(scaleOut.ok, true, '1500-frame snapshot must succeed under --wasm-compact');\n"
+    "  assert.strictEqual(Object.keys(scaleOut.state.frames).length, scaleBase + 1500, '1500-frame snapshot preserved');\n"
+    "  assert.ok(scaleMs < 2000, '1500-frame --wasm-compact snapshot took ' + Math.round(scaleMs) + ' ms (expected < 2000 ms)');\n"
+    "  assert.ok(scalePages <= 320, '1500-frame --wasm-compact snapshot grew to ' + scalePages + ' pages (expected <= 320)');\n"))
+
 ;; Inline Node.js E2E verification script exercising the live compiled `alien_os.wasm` binary.
 (def- node-e2e-script () -> str
   (cat
@@ -521,6 +543,7 @@
     (node-session-cases)
     (node-dom-cases)
     (node-capstone-cases)
+    (node-compact-scale-cases)
     "  console.log('[PASS] AlienOS live wasm32-web E2E passed (wasm=' + raw.length + ' B, no imports, resize-idempotent, SDK apps, '\n"
     "    + 'standalone HTML, CSP hash pins, ' + hostile.length + ' hostile snapshots rolled back, trap/reset recovery, '\n"
     "    + 'pointer bounds, text-only DOM verified)');\n"
