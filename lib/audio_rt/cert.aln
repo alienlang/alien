@@ -1,12 +1,15 @@
-;;; audio_rt.cert -- renders the audio_rt Lean certificate file (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4).
-;;; bench/verify/audio_rt/AdspCertificates.lean is generated: a fixed banner, the hand-written shared model from
-;;; bench/verify/audio_rt/AdspModel.lean.in verbatim, the theorem sections of every checked-in kernel, and one
-;;; `#print axioms` line per theorem. `make verify-audio-rt` re-renders it and fails on any byte difference.
-;;; Pure: callers read and write the files.
+;;; audio_rt.cert -- renders and validates the audio_rt Lean certificate files (docs/ALIEN-AUDIO-DSP-DESIGN.md
+;;; section 6.4): bench/verify/audio_rt/AdspCertificates.lean (from AdspModel.lean.in plus Wave 1 kernel
+;;; sections) and bench/verify/audio_rt/AdspHelpers.lean (extracted audio_rt.voice_alloc plus frozen
+;;; AdspHelpersContract.txt). Pure: callers read and write the files.
 (module audio_rt.cert
   (export cert-namespace cert-banner cert-model-path cert-file-path cert-contract-path cert-kernel-sections
-          cert-required-theorems cert-theorem-names cert-missing-required cert-spec cert-source-violations
-          cert-axioms-block cert-render)
+          cert-required-theorems cert-required-kernel-theorems cert-theorem-names cert-missing-required
+          cert-missing-kernel-required cert-spec cert-source-violations cert-axioms-block cert-render
+          cert-helpers-file-path cert-helpers-contract-path cert-helpers-begin-marker cert-helpers-end-marker
+          cert-helpers-required-theorems cert-helpers-spec cert-helpers-violations cert-helpers-missing-required)
+
+  (import audio_rt.cert_emit :as ce)
 
   ;; True when text begins with prefix.
   (def- starts-with ((text str) (prefix str)) -> bool
@@ -87,9 +90,13 @@
           "drain_facts" "drain_within_prefix" "malformed_skipped" "drain_budget_stop" "drain_skipped"
           "group_atomic" "applied_frames_monotone" "drain_exact" "schedule_on_time"))
 
-  ;; The theorem sections of the checked-in certified kernels, in file order. None is checked in yet; each
-  ;; certified kernel adds its `<k>_layout_ok`, `<k>_access_in_bounds` and `<k>_work_bound` section here.
-  (def cert-kernel-sections () -> (list str) nil)
+  ;; The required theorems (layout, access, work) of the four checked-in Wave 1 certified kernels.
+  (def cert-required-kernel-theorems () -> (list str) (ce/wave1-required-kernel-theorems))
+
+  ;; The theorem sections of the four checked-in Wave 1 certified kernels (`adsp_w1_gain_mix`,
+  ;; `adsp_w1_biquad8`, `adsp_w2_svf16`, and `adsp_w1_delay`), each declaring `<k>_layout_ok`,
+  ;; `<k>_access_in_bounds`, and `<k>_work_bound`.
+  (def cert-kernel-sections () -> (list str) (ce/wave1-kernel-sections))
 
   ;; The generated-file banner that heads the rendered certificate.
   (def cert-banner () -> str
@@ -250,9 +257,13 @@
           ((null (member (car req) names)) (missing-from (cdr req) names (cons (car req) acc)))
           (t (missing-from (cdr req) names acc))))
 
-  ;; The required theorems that a certificate source does not declare.
+  ;; The required shared-model theorems that a certificate source does not declare.
   (def cert-missing-required ((text str)) -> (list str)
     (missing-from (cert-required-theorems) (cert-theorem-names text) nil))
+
+  ;; The required Wave 1 kernel theorems that a rendered certificate does not declare.
+  (def cert-missing-kernel-required ((text str)) -> (list str)
+    (missing-from (cert-required-kernel-theorems) (cert-theorem-names text) nil))
 
   ;; True when a line starts a declaration that belongs to the contract.
   (def- spec-start-p ((line str)) -> bool
@@ -334,4 +345,143 @@
   (def cert-render ((model str) (sections (list str))) -> str
     (let* ((body (cat (cert-banner) "\n" model (join-sections sections "")))
            (names (cert-theorem-names body)))
-      (cat body "\n" (cert-axioms-block names)))))
+      (cat body "\n" (cert-axioms-block names))))
+
+  ;; Path of the extracted-helpers Lean proof file, relative to repository root.
+  (def cert-helpers-file-path () -> str "bench/verify/audio_rt/AdspHelpers.lean")
+
+  ;; Path of the frozen statement contract for AdspHelpers.lean, relative to repository root.
+  (def cert-helpers-contract-path () -> str "bench/verify/audio_rt/AdspHelpersContract.txt")
+
+  ;; Opening delimiter marker surrounding the mechanically extracted voice_alloc region in AdspHelpers.lean.
+  (def cert-helpers-begin-marker () -> str "-- BEGIN EXTRACTED VOICE_ALLOC\n")
+
+  ;; Closing delimiter marker surrounding the mechanically extracted voice_alloc region in AdspHelpers.lean.
+  (def cert-helpers-end-marker () -> str "-- END EXTRACTED VOICE_ALLOC\n")
+
+  ;; Required headline theorems in AdspHelpers.lean (design section 6.4).
+  (def cert-helpers-required-theorems () -> (list str)
+    (list "voice_alloc_unique" "voice_alloc_bounded" "voice_alloc_steals_oldest"))
+
+  ;; Forbidden tokens inside the hand-written proof body of AdspHelpers.lean (excludes the allowlisted
+  ;; `open AlienPrelude`, `section ExtractedProofs`, `variable [AValModel]`, `end ExtractedProofs` lines which
+  ;; are checked verbatim by helper-layout-violations).
+  (def- helpers-forbidden-tokens () -> (list str)
+    (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
+          "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
+          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "export" "universe"
+          "include" "omit" "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix"
+          "infixl" "infixr" "prefix" "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd"
+          "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"))
+
+  ;; Allowlisted non-declaration structural lines permitted inside AdspHelpers proof body.
+  (def- helper-allowed-line-p ((line str)) -> bool
+    (or (equal line "open AlienPrelude")
+        (equal line "section ExtractedProofs")
+        (equal line "variable [AValModel]")
+        (equal line "end ExtractedProofs")))
+
+  ;; True when a non-allowlisted line contains a scope/binder word anywhere (`variable`, `open`, `section`,
+  ;; `namespace`, `end`).
+  (def- helper-scope-word-p ((line str)) -> bool
+    (or (contains-word-from line "variable" 0) (contains-word-from line "open" 0)
+        (contains-word-from line "section" 0) (contains-word-from line "namespace" 0)
+        (contains-word-from line "end" 0)))
+
+  ;; Validate every line strictly between `namespace AdspHelpers` and `end AdspHelpers` in the proof tail.
+  (def- helper-layout-violations ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((helper-allowed-line-p (car lines))
+       (helper-layout-violations (cdr lines) acc))
+      ((and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))) (not (decl-line-p (car lines))))
+       (helper-layout-violations (cdr lines) (cons (cat "unexpected top-level line: " (car lines)) acc)))
+      ((hidden-decl-p (car lines))
+       (helper-layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
+      ((helper-scope-word-p (car lines))
+       (helper-layout-violations (cdr lines) (cons (cat "forbidden scope/binder word in: " (trim-left (car lines))) acc)))
+      (t (helper-layout-violations (cdr lines) acc))))
+
+  ;; Split `post` (after END marker) into (proof-body . axiom-tail) at the first `\nend AdspHelpers\n`
+  ;; (validated to be the unique namespace end; anything after must be only `#print axioms` lines).
+  (def- split-helpers-post ((post str)) -> (pair str str)
+    (let ((k (string-find post "\nend AdspHelpers\n" 0)))
+      (if (fx< k 0)
+        (cons post "")
+        (cons (sub post 0 (fx+ k 17)) (sub post (fx+ k 17) (len post))))))
+
+  ;; Extract the proof-body portion of AdspHelpers.lean (after END marker, through `end AdspHelpers`), or "".
+  (def- helpers-proof-body ((text str)) -> str
+    (let* ((bm (cert-helpers-begin-marker))
+           (em (cert-helpers-end-marker))
+           (bi (string-find text bm 0))
+           (ei (if (fx< bi 0) -1 (string-find text em (fx+ bi (len bm))))))
+      (if (or (fx< bi 0) (fx< ei 0))
+        ""
+        (car (split-helpers-post (sub text (fx+ ei (len em)) (len text)))))))
+
+  ;; Compute the frozen statement contract of AdspHelpers.lean's proof tail (all helper definitions and
+  ;; theorem statements, comments stripped and whitespace normalized).
+  (def cert-helpers-spec ((text str)) -> str
+    (let ((body (helpers-proof-body text)))
+      (if (equal body "") "" (cert-spec body))))
+
+  ;; Required helper theorems missing from AdspHelpers.lean's comment-stripped proof body.
+  (def cert-helpers-missing-required ((text str)) -> (list str)
+    (missing-from (cert-helpers-required-theorems) (cert-theorem-names (helpers-proof-body text)) nil))
+
+  ;; Expected `#print axioms AdspHelpers.<name>` lines for every theorem in `names`.
+  (def- helpers-axioms-lines ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (helpers-axioms-lines (cdr names) (cons (cat "#print axioms AdspHelpers." (car names)) acc))))
+
+  ;; Validate all rules on AdspHelpers.lean against the freshly extracted voice_alloc Lean text:
+  ;; 1) unique BEGIN/END markers with comment-only header before BEGIN,
+  ;; 2) byte-exact equality of the delimited region with `extracted`,
+  ;; 3) closed comments, exact `namespace AdspHelpers ... end AdspHelpers` proof body, only allowlisted
+  ;;    `open AlienPrelude` / `section ExtractedProofs` / `variable [AValModel]` / `end ExtractedProofs`,
+  ;;    no `import`, `sorry`, `axiom`, string literals, or hidden declarations/variables,
+  ;; 4) exact `#print axioms AdspHelpers.<thm>` tail matching every theorem in order, and
+  ;; 5) every required headline theorem present.
+  (def cert-helpers-violations ((text str) (extracted str)) -> (list str)
+    (let* ((bm (cert-helpers-begin-marker))
+           (em (cert-helpers-end-marker))
+           (bi (string-find text bm 0))
+           (bi2 (if (fx< bi 0) -1 (string-find text bm (fx+ bi (len bm)))))
+           (ei (if (fx< bi 0) -1 (string-find text em (fx+ bi (len bm)))))
+           (ei2 (if (fx< ei 0) -1 (string-find text em (fx+ ei (len em))))))
+      (cond
+        ((or (fx< bi 0) (fx< ei 0) (fx>= bi2 0) (fx>= ei2 0))
+         (list "missing or duplicate BEGIN/END EXTRACTED VOICE_ALLOC markers"))
+        (t
+         (let* ((pre (sub text 0 bi))
+                (mid (sub text (fx+ bi (len bm)) ei))
+                (post (sub text (fx+ ei (len em)) (len text)))
+                (sp (split-helpers-post post))
+                (body (car sp))
+                (tail (cdr sp))
+                (v-pre (if (and (fx= (final-depth (split-lines pre) 0) 0) (null (nonblank (code-lines pre) nil)))
+                         nil (list "non-comment code before BEGIN EXTRACTED VOICE_ALLOC")))
+                (v-mid (if (equal mid extracted) nil
+                         (list "extracted VOICE_ALLOC region differs from fresh alien-lean output")))
+                (blines (code-lines body))
+                (bcode (join-code blines ""))
+                (bne (nonblank blines nil))
+                (v-bdepth (if (fx= (final-depth (split-lines body) 0) 0) nil
+                            (list "unterminated block comment in proof body")))
+                (v-bns (if (and (not (null bne)) (equal (car bne) "namespace AdspHelpers")
+                                (equal (car (reverse bne)) "end AdspHelpers")
+                                (not (contains-word-from (join-code (inner bne) "") "namespace" 0)))
+                         nil (list "proof body must be one 'namespace AdspHelpers' ... 'end AdspHelpers' block")))
+                (v-blayout (helper-layout-violations (inner bne) nil))
+                (v-btoks (token-violations bcode (helpers-forbidden-tokens) nil))
+                (v-bchars (char-violations bcode (forbidden-chars) nil))
+                (tlines (nonblank (code-lines tail) nil))
+                (want-ax (helpers-axioms-lines (cert-theorem-names body) nil))
+                (v-tail (if (and (fx= (final-depth (split-lines tail) 0) 0) (equal tlines want-ax))
+                          nil (list "axiom audit tail does not match declared theorems exactly")))
+                (v-req (let ((ms (cert-helpers-missing-required text)))
+                         (if (null ms) nil (list (cat "missing required helper theorem '" (car ms) "'"))))))
+           (append v-pre (append v-mid (append v-bdepth (append v-bns
+             (append v-blayout (append v-btoks (append v-bchars (append v-tail v-req))))))))))))))

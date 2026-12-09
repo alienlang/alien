@@ -1160,7 +1160,7 @@ fun xavInstRwMasks(ins: Any?): Any? {
         63L, 64L -> {
             return listOf(1L or xavBitm(xavI1(ins)), 5L, 0L, 0L)
         }
-        65L, 66L -> {
+        65L, 66L, 238L -> {
             return listOf(5L or xavBitm(xavI1(ins)), 5L, 0L, 0L)
         }
         68L -> {
@@ -1738,7 +1738,7 @@ fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, 
         52L -> {
             return Triple(xavVkSet(vk, 2L, 2L), rslots, xavNfxClr(nfx, 2L))
         }
-        65L, 66L, 68L, 233L -> {
+        65L, 66L, 68L, 233L, 238L -> {
             return Triple(xavVkSet(xavVkSet(vk, 0L, 2L), 2L, 2L), rslots, xavNfxClr(xavNfxClr(nfx, 0L), 2L))
         }
         77L -> {

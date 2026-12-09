@@ -7,6 +7,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* String length and equality (freestanding, no <string.h>). */
+static inline size_t hx_len(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static inline int hx_streq(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
 /* Write a NUL-terminated string to fd 1 (stdout) or 2 (stderr). */
 void hx_puts(int fd, const char *s);
 

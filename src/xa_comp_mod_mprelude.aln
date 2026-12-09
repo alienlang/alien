@@ -409,8 +409,8 @@
                       (nid (nth 1 bo)))
                  (xa-xao-run-base-waves nforms base-mset nid (+ pass-num 1) allow-pre (nth 3 bo)))))))))))
 
-;; Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
-(def xa-xao-expand-priv-mod-macs (um mod-exps) !jit
+;; Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
+(def xa-xao-expand-priv-mod-macs-with (um mod-exps sib-forms) !jit
   (let* ((sp (xa-xao-split-unit-macs um mod-exps nil nil nil))
          (pmacs (nth 0 sp))
          (emacs (nth 1 sp))
@@ -421,13 +421,18 @@
         (if (null (or (xa-umac-mentions-any emacs pmset)
                       (xa-umac-mentions-any others pmset)))
           um
-          (let* ((start-id (+ (xa-umac-max-mg-loop (list um) 0) 1))
-                 (comb (xa-append-fast pmacs (cons (list '__xa_xao_unit_sep__) (xa-append-fast others emacs))))
-                 (res (xa-xao-run-base-waves comb pmset start-id 0 nil (xa-umac-total-fuel))))
+          (let* ((start-id (+ (xa-umac-max-mg-loop (list sib-forms um) 0) 1))
+                 (pre (if (null sib-forms) pmacs (xa-append-fast sib-forms pmacs)))
+                 (comb (xa-append-fast pre (cons (list '__xa_xao_unit_sep__) (xa-append-fast others emacs))))
+                 (res (xa-xao-run-base-waves comb pmset start-id 0 (not (null sib-forms)) (xa-umac-total-fuel))))
             (if (null (car res))
               (error (cat "Macro expansion error: " (cdr res)))
               (let ((new-after (xa-xao-after-sep (cdr res))))
                 (xa-append-fast pmacs new-after)))))))))
+
+;; Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+(def xa-xao-expand-priv-mod-macs (um mod-exps) !jit
+  (xa-xao-expand-priv-mod-macs-with um mod-exps nil))
 
 ;; Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
 (def xa-xao-index-unit-helpers (forms uid rmap hmap tmap priv-raw pub-raw)
@@ -570,8 +575,63 @@
         t
         (xa-xao-unit-defines-mod-p (cdr forms) mnm)))))
 
-;; Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types outer-mods) !jit
+;; Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
+(def xa-xao-collect-unit-priv-macs (forms uid mod-exps rmap acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (and (xa-umac-form-is-defmacro-p f) (xa-proper-list-p f) (>= (xa-list-len f) 4) (symbolp (nth 1 f))
+               (null (xa-xao-mac-exported-p f mod-exps)))
+        (xa-xao-collect-unit-priv-macs (cdr forms) uid mod-exps rmap (cons (cons uid (xa-xao-arw-mac-form f rmap)) acc))
+        (xa-xao-collect-unit-priv-macs (cdr forms) uid mod-exps rmap acc)))))
+
+;; Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
+(def xa-xao-filter-other-uid (tforms self-uid acc)
+  (if (null tforms)
+    (reverse acc)
+    (let ((it (car tforms)))
+      (xa-xao-filter-other-uid (cdr tforms) self-uid (if (equal (car it) self-uid) acc (cons it acc))))))
+
+;; Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
+(def xa-xao-strip-alias-defs (aliases acc)
+  (if (null aliases)
+    (reverse acc)
+    (xa-xao-strip-alias-defs (cdr aliases) (cons (nth 3 (car aliases)) acc))))
+
+;; Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
+(def xa-xao-dedup-tagged-helpers (tforms seen acc)
+  (if (null tforms)
+    (cons seen (reverse acc))
+    (let* ((it (car tforms))
+           (uid (car it))
+           (hf (cdr it))
+           (hhd (if (and (pairp hf) (symbolp (car hf))) (string-downcase (str (car hf))) ""))
+           (kind (if (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")) "T:" "V:"))
+           (hnm0 (if (and (pairp hf) (pairp (cdr hf)))
+                   (let ((h1 (nth 1 hf)))
+                     (string-downcase (str (if (pairp h1) (car h1) h1))))
+                   ""))
+           (k (cat kind (cat (str uid) (cat ":" hnm0)))))
+      (if (not (null (xa-avl-get k seen)))
+        (xa-xao-dedup-tagged-helpers (cdr tforms) seen acc)
+        (xa-xao-dedup-tagged-helpers (cdr tforms) (xa-avl-put k t seen) (cons it acc))))))
+
+;; Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`.
+(def xa-xao-sib-forms-for-unit (uid pmacs hmap tmap pub-raw)
+  (if (null pmacs)
+    nil
+    (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+           (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+           (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+           (sib-h (xa-xao-filter-other-uid h0 uid nil)))
+      (if (null sib-h)
+        nil
+        (let ((pal (cdr (xa-xao-collect-pub-aliases sib-h pub-raw nil nil))))
+          (xa-append-fast (xa-xao-strip-tags sib-h nil) (xa-xao-strip-alias-defs pal nil)))))))
+
+;; Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+;; expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+(def xa-xao-pass1a-units (units uid pub-rmap uinfo-acc outer-types outer-mods)
   (if (null units)
     (cons pub-rmap (reverse uinfo-acc))
     (let* ((u0 (xa-norm-vec-lits (car units)))
@@ -582,11 +642,212 @@
            (mod-exps (if hasm (xa-xao-unit-mod-exports u0 nil) nil))
            (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit u0 outer-mods nil) nil))
            (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-mods-opt u0 outer-types seed-mods nil)) u0))
-           (um (if hasm (xa-xao-expand-priv-mod-macs um0 mod-exps) um0))
-           (priv-rmap (xa-xao-collect-priv-rmap um uid nil))
-           (pub-rmap1 (xa-xao-collect-pub-rmap um uid pub-rmap)))
-      (xa-xao-pass1-units (cdr units) (+ uid 1) pub-rmap1
-        (cons (list uid mod-exps um priv-rmap) uinfo-acc) outer-types outer-mods))))
+           (priv-rmap (xa-xao-collect-priv-rmap um0 uid nil))
+           (pub-rmap1 (xa-xao-collect-pub-rmap um0 uid pub-rmap)))
+      (xa-xao-pass1a-units (cdr units) (+ uid 1) pub-rmap1
+        (cons (list uid mod-exps um0 priv-rmap hasm) uinfo-acc) outer-types outer-mods))))
+
+;; Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
+(def xa-xao-index-pass1a (uinfos pub-rmap hmap tmap pub-raw)
+  (if (null uinfos)
+    (list hmap tmap pub-raw)
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (um0 (nth 2 ui))
+           (rmap (xa-xao-merge-avl (nth 3 ui) pub-rmap))
+           (hr (xa-xao-index-unit-helpers um0 uid rmap hmap tmap nil pub-raw)))
+      (xa-xao-index-pass1a (cdr uinfos) pub-rmap (nth 0 hr) (nth 1 hr) (cdr (nth 2 hr))))))
+
+;; Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
+(def xa-xao-mark-uids (tforms self-uid acc)
+  (if (null tforms)
+    acc
+    (let ((u (car (car tforms))))
+      (xa-xao-mark-uids (cdr tforms) self-uid (if (equal u self-uid) acc (xa-avl-put (str u) t acc))))))
+
+;; Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
+(def xa-xao-pass1b-needed-uids (uinfos pub-rmap0 hmap tmap acc)
+  (if (null uinfos)
+    acc
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um0 (nth 2 ui))
+           (rmap (xa-xao-merge-avl (nth 3 ui) pub-rmap0))
+           (sp (xa-xao-split-unit-macs um0 mod-exps nil nil nil))
+           (emacs-raw (nth 1 sp))
+           (acc1 (if (null emacs-raw) acc (xa-avl-put (str uid) t acc)))
+           (pmacs (xa-xao-collect-unit-priv-macs um0 uid mod-exps rmap nil))
+           (emacs (xa-xao-arw-mac-list emacs-raw uid rmap nil))
+           (allm (xa-append-fast pmacs emacs)))
+      (if (null allm)
+        (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap acc1)
+        (let* ((mmap (xa-xao-index-mac-map allm nil))
+               (todo (xa-xao-seed-mac-syms allm hmap tmap nil))
+               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil)))
+          (xa-xao-pass1b-needed-uids (cdr uinfos) pub-rmap0 hmap tmap (xa-xao-mark-uids h0 uid acc1)))))))
+
+;; Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
+(def xa-xao-arw-mac-list (ms uid rmap acc)
+  (if (null ms)
+    (reverse acc)
+    (xa-xao-arw-mac-list (cdr ms) uid rmap (cons (cons uid (xa-xao-arw-mac-form (car ms) rmap)) acc))))
+
+;; True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
+(def xa-xao-has-pending-sib-p (tforms self-uid pending)
+  (cond
+    ((null tforms) nil)
+    ((and (not (equal (car (car tforms)) self-uid)) (not (null (xa-avl-get (str (car (car tforms))) pending)))) t)
+    (t (xa-xao-has-pending-sib-p (cdr tforms) self-uid pending))))
+
+;; Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
+(def xa-xao-pass1b-pending-init (uinfos need-uids acc)
+  (if (null uinfos)
+    acc
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um0 (nth 2 ui))
+           (hasm (nth 4 ui))
+           (has-pm (and hasm (not (null (xa-avl-get (str uid) need-uids)))
+                        (not (null (nth 0 (xa-xao-split-unit-macs um0 mod-exps nil nil nil)))))))
+      (xa-xao-pass1b-pending-init (cdr uinfos) need-uids (if has-pm (xa-avl-put (str uid) t acc) acc)))))
+
+;; One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+;; Returns `(list uinfos2 new-pending changed-p)`.
+(def xa-xao-pass1b-wave (uinfos pub-rmap0 hmap tmap pub-raw pending force pend-acc chg acc) !jit
+  (if (null uinfos)
+    (list (reverse acc) pend-acc chg)
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um0 (nth 2 ui))
+           (priv-rmap0 (nth 3 ui))
+           (hasm (nth 4 ui)))
+      (if (null (xa-avl-get (str uid) pending))
+        (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force pend-acc chg (cons ui acc))
+        (let* ((rmap (xa-xao-merge-avl priv-rmap0 pub-rmap0))
+               (pmacs (xa-xao-collect-unit-priv-macs um0 uid mod-exps rmap nil))
+               (mmap (xa-xao-index-mac-map pmacs nil))
+               (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+               (blocked (and (null force) (xa-xao-has-pending-sib-p h0 uid pending))))
+          (if blocked
+            (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force (xa-avl-put (str uid) t pend-acc) chg (cons ui acc))
+            (let* ((sib-h (xa-xao-filter-other-uid h0 uid nil))
+                   (sib-forms (if (null sib-h)
+                                nil
+                                (let ((pal (cdr (xa-xao-collect-pub-aliases sib-h pub-raw nil nil))))
+                                  (xa-append-fast (xa-xao-strip-tags sib-h nil) (xa-xao-strip-alias-defs pal nil)))))
+                   (um (xa-xao-expand-priv-mod-macs-with um0 mod-exps sib-forms))
+                   (priv-rmap1 (if (eq um um0) priv-rmap0 (xa-xao-collect-priv-rmap um uid nil))))
+              (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force pend-acc t
+                (cons (list uid mod-exps um priv-rmap1 hasm) acc)))))))))
+
+;; Rebuild the shared public mangling map across all units after Pass 1b waves finish.
+(def xa-xao-pass1b-finish (uinfos pub-rmap acc)
+  (if (null uinfos)
+    (cons pub-rmap (reverse acc))
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (um (nth 2 ui)))
+      (xa-xao-pass1b-finish (cdr uinfos) (xa-xao-collect-pub-rmap um uid pub-rmap)
+        (cons (list uid (nth 1 ui) um (nth 3 ui)) acc)))))
+
+;; Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+;; can call a sibling helper whose own body relies on that sibling's private macro.
+(def xa-xao-pass1b-fixpt (uinfos pub-rmap0 hmap tmap pub-raw pending round) !jit
+  (if (or (null pending) (>= round 16))
+    uinfos
+    (let* ((w (xa-xao-pass1b-wave uinfos pub-rmap0 hmap tmap pub-raw pending nil nil nil nil))
+           (uinfos1 (nth 0 w))
+           (pend1 (nth 1 w))
+           (chg (nth 2 w)))
+      (cond
+        ((null pend1) uinfos1)
+        ((null chg)
+         (nth 0 (xa-xao-pass1b-wave uinfos pub-rmap0 hmap tmap pub-raw pending t nil nil nil)))
+        (t
+         (let* ((pub1 (car (xa-xao-pass1b-finish uinfos1 nil nil)))
+                (idx1 (xa-xao-index-pass1a uinfos1 pub1 nil nil nil)))
+           (xa-xao-pass1b-fixpt uinfos1 pub1 (nth 0 idx1) (nth 1 idx1) (nth 2 idx1) pend1 (+ round 1))))))))
+
+;; Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+;; (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+(def xa-xao-pass1-units (units uid pub-rmap uinfo-acc outer-types outer-mods) !jit
+  (let* ((p1a (xa-xao-pass1a-units units uid pub-rmap nil outer-types outer-mods))
+         (pub0 (car p1a))
+         (uinfos0 (cdr p1a))
+         (idx (xa-xao-index-pass1a uinfos0 pub0 nil nil nil))
+         (need-uids (xa-xao-pass1b-needed-uids uinfos0 pub0 (nth 0 idx) (nth 1 idx) nil))
+         (pending0 (xa-xao-pass1b-pending-init uinfos0 need-uids nil))
+         (uinfos1 (xa-xao-pass1b-fixpt uinfos0 pub0 (nth 0 idx) (nth 1 idx) (nth 2 idx) pending0 0))
+         (fin (xa-xao-pass1b-finish uinfos1 pub-rmap nil)))
+    (cons (car fin) (xa-append-fast (reverse uinfo-acc) (cdr fin)))))
+
+;; Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
+(def xa-xao-collect-priv-ext-helpers (uinfos rmaps hmap tmap seen acc)
+  (if (null uinfos)
+    acc
+    (let* ((ui (car uinfos))
+           (uid (nth 0 ui))
+           (mod-exps (nth 1 ui))
+           (um (nth 2 ui))
+           (rhit (xa-avl-get (str uid) rmaps))
+           (rmap (if (null rhit) nil (cdr rhit)))
+           (pmacs (xa-xao-collect-unit-priv-macs um uid mod-exps rmap nil)))
+      (if (null pmacs)
+        (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap seen acc)
+        (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+               (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+               (sib-h (xa-xao-filter-other-uid h0 uid nil))
+               (dd (xa-xao-dedup-tagged-helpers sib-h seen nil)))
+          (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap (car dd)
+            (xa-append-fast acc (cdr dd))))))))
+
+;; Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+;; plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+(def xa-xao-priv-mac-ext-refs (u0 types-avl)
+  (let* ((um0 (xa-expand-modules-with-mods-opt u0 types-avl nil t))
+         (mod-exps (xa-xao-unit-mod-exports u0 nil))
+         (hr (xa-xao-index-unit-helpers um0 0 nil nil nil nil nil))
+         (hmap (nth 0 hr))
+         (tmap (nth 1 hr))
+         (pmacs (xa-xao-collect-unit-priv-macs um0 0 mod-exps nil nil)))
+    (if (null pmacs)
+      (cons nil nil)
+      (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+             (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
+             (helpers (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+             (ext0 (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil))
+             (ext-refs (xa-xao-collect-helpers-ext-refs helpers hmap tmap mmap ext0))
+             (need-full (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0)))))
+        (cons ext-refs need-full)))))
+
+;; Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
+(def xa-xao-unit-has-unqual-import-stk (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-xao-unit-has-unqual-import-stk (cdr stk)))
+    (t
+     (let ((f (car (car stk)))
+           (rest (cdr (car stk))))
+       (cond
+         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "import"))
+          (if (xa-xao-imp-has-as-p (cdr (cdr f)))
+            (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))
+            t))
+         ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module") (pairp (cdr f)))
+          (xa-xao-unit-has-unqual-import-stk (cons (cdr (cdr f)) (cons rest (cdr stk)))))
+         (t (xa-xao-unit-has-unqual-import-stk (cons rest (cdr stk)))))))))
+
+;; True when an `(import M ...)` option list carries `:as`.
+(def xa-xao-imp-has-as-p (opts)
+  (cond
+    ((null (pairp opts)) nil)
+    ((and (symbolp (car opts)) (equal (string-downcase (str (car opts))) ":as")) t)
+    (t (xa-xao-imp-has-as-p (cdr opts)))))
 
 ;; Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 (def xa-xao-pass2-units (uinfos pub-rmap mset macs-acc hmap tmap raw-pair rmaps-acc)
@@ -985,7 +1246,8 @@
       (cons (list 'xao-pre-types (xa-xao-pre-type-entries (xa-avl-keys-stk (list outer-types) nil) outer-types nil)) items1)
       items1)))
 
-;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+;; Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+;; including cross-unit pure helpers called by module-private `defmacro`s.
 (def xa-xao-macro-prelude-with-types (units outer-types outer-mods) !jit
   (let* ((p1 (xa-xao-pass1-units units 0 nil nil outer-types outer-mods))
          (pub-rmap (car p1))
@@ -997,12 +1259,16 @@
          (raw-pair (nth 3 p2))
          (priv-raw (car raw-pair))
          (pub-raw (cdr raw-pair))
-         (rmaps (nth 4 p2)))
-    (if (null tmacs0)
+         (rmaps (nth 4 p2))
+         (priv-ext-h (xa-xao-collect-priv-ext-helpers uinfos rmaps hmap tmap nil nil)))
+    (if (and (null tmacs0) (null priv-ext-h))
       nil
       (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
              (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
-             (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
+             (helpers0a (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
+             (helpers0 (if (null priv-ext-h)
+                         helpers0a
+                         (cdr (xa-xao-dedup-tagged-helpers (xa-append-fast helpers0a priv-ext-h) nil nil))))
              (mgset (xa-xao-macgen-set tmacs0 nil)))
         (if (null mgset)
           (let* ((pal (xa-xao-collect-pub-aliases helpers0 pub-raw nil nil))
@@ -1017,7 +1283,10 @@
                  (tmacs1 (if (null extra-tmacs) tmacs0 (xa-append-fast tmacs0 (reverse extra-tmacs))))
                  (mmap1 (xa-xao-index-mac-map tmacs1 nil))
                  (todo1 (xa-rev-prepend al-todo (xa-xao-seed-mac-syms tmacs1 hmap tmap nil)))
-                 (helpers1 (xa-xao-reach-all todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil))
+                 (helpers1a (xa-xao-reach-all todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil))
+                 (helpers1 (if (null priv-ext-h)
+                             helpers1a
+                             (cdr (xa-xao-dedup-tagged-helpers (xa-append-fast helpers1a priv-ext-h) nil nil))))
                  (mg-seen (xa-xao-alias-names-set mg-aliases nil))
                  (pal (xa-xao-collect-pub-aliases helpers1 pub-raw mg-seen nil))
                  (items (xa-xao-wrap-pre-items (xa-append-fast helpers1 tmacs1) nil)))
@@ -2323,13 +2592,13 @@
                       (pairp (xa-be-x64-chk-one-inst '(223 0 1 3 4) 0 nil))
                       (pairp (xa-be-x64-chk-one-inst '(225 0 . 1) 0 nil))
                       (pairp (xa-be-x64-chk-one-inst '(226 0 1 1) 0 nil))
-                      (pairp (xa-be-x64-chk-one-inst '(227 0 1) 0 nil)))
+                      (pairp (xa-be-x64-chk-one-inst '(999 0 1) 0 nil)))
                b2 (cons 'mir-shapes b2)))
-         (b4 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 227 0 1) 0)) "Unknown x86-64 MIR opcode: 227")
-                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 227 0 1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+         (b4 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 999 0 1) 0)) "Unknown x86-64 MIR opcode: 999")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 999 0 1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
                       (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 146 0 1) 0 (map) nil)) "Unknown x86-64 MIR opcode")
                       (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list -1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
-                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 227 0 1 2))) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 999 0 1 2))) "Unknown x86-64 MIR opcode")
                       (fx= (xa-inst-size (list 66 1) 0) 3) (fx= (xa-enc-chunks-len (xa-enc-inst-raw (list 66 1) 0 (map) nil) 0) 3)
                       (equal (xa-gas-inst (list 37 1 2)) "  imul rcx, rdx\n"))
                b3 (cons 'mir-unknown b3))))

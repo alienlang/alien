@@ -692,7 +692,13 @@ def acr_http_client__resp_ex_body(s: Dlsrc, rest: str, method: str, dl: int, max
     cl = (http_parse_nonneg_int(cl0) if stringp(cl0) else -1)
     no_body = (
         al_equal(method, "HEAD") or
-        (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
+        (
+            al_bool(al_num_eq(status, 204)) or
+            (
+                al_bool(al_num_eq(status, 304)) or
+                (al_equal(method, "CONNECT") and (al_bool((status >= 200)) and al_bool((status < 300))))
+            )
+        )
     )
     br = (make_dlres(sym("ok"), "", rest, s) if al_truthy(no_body) else (make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) if (al_truthy(has_te) and al_truthy(has_cl)) else ((
         read_chunked_loop_dl(s, rest, max_body, dl, 0, None)
@@ -716,17 +722,21 @@ def acr_http_client__resp_ex_body(s: Dlsrc, rest: str, method: str, dl: int, max
                         (
                             (
                                 (
-                                    http_should_keep_alive_p(ver, hm)
-                                    if al_truthy((lambda __xar_m: (al_bool(al_num_eq(al_len(tls.acr_tls_read_ahead(c)), 0)) if False else True))(dlres_src(br)))
+                                    (
+                                        http_should_keep_alive_p(ver, hm)
+                                        if al_truthy((lambda __xar_m: (al_bool(al_num_eq(al_len(tls.acr_tls_read_ahead(c)), 0)) if False else True))(dlres_src(br)))
+                                        else None
+                                    )
+                                    if (not (al_truthy(has_te) and al_equal(ver, "HTTP/1.0")))
                                     else None
                                 )
-                                if (not (al_truthy(has_te) and al_equal(ver, "HTTP/1.0")))
+                                if al_num_eq(al_len(dlres_rest(br)), 0)
                                 else None
                             )
-                            if al_num_eq(al_len(dlres_rest(br)), 0)
+                            if al_truthy((has_te if al_truthy(has_te) else has_cl))
                             else None
                         )
-                        if al_truthy((has_te if al_truthy(has_te) else has_cl))
+                        if (not al_equal(method, "CONNECT"))
                         else None
                     )
                     if (not al_truthy(no_body))

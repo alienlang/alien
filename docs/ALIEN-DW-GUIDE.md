@@ -333,18 +333,66 @@ Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` determinist
 <details>
 <summary>Full Head-to-Head OLAP benchmark table (N = 1,000,000 rows, Q1-Q10)</summary>
 
-| Workload (`N = 1,000,000` rows, p50 ms) | **AlienDW (`-O2`)** | DuckDB `2.0.1` | Polars `2.2.0` | DataFusion `55.0.0` | SQLite3 |
-|---|---:|---:|---:|---:|---:|
-| **Q1** (`T=1`): Sorted-range filtered agg | **0.46 ms** | 1.31 ms | 1.54 ms | 3.64 ms | 37.85 ms |
-| **Q1** (`T=8`): Sorted-range filtered agg | **0.15 ms** | 1.12 ms | 0.81 ms | 2.42 ms | n/a |
-| **Q2** (`T=1` / `T=8`): Low-card `GROUP BY` (`64` groups) | **2.31 / 0.60 ms** | 5.32 / 1.72 ms | 6.67 / 2.17 ms | 4.86 / 2.35 ms | n/a |
-| **Q3** (`T=1` / `T=8`): High-card `GROUP BY` + Top-20 (`50k` groups) | **2.35 / 1.21 ms** | 10.76 / 5.10 ms | 23.09 / 8.05 ms | 10.33 / 6.22 ms | n/a |
-| **Q4** (`T=1` / `T=8`): Star-schema hash join + filter + `GROUP BY` | **1.76 / 0.61 ms** | 4.56 / 3.03 ms | 10.90 / 4.81 ms | 4.82 / 3.96 ms | n/a |
-| **Q5** (`T=1`): Dict string prefix filter + `GROUP BY` | **2.87 ms** | 16.30 ms | 31.06 ms | 9.77 ms | 115.80 ms |
-| **Q6** (`T=1`): Point-in-time `ASOF JOIN` -> `[100k, 4]` `f32` features | **14.65 ms** | 187.69 ms | 49.46 ms | n/a | n/a |
-| **Q7**: Cold file-to-result `Q1` (`ALNDW1` mmap vs Parquet / `.duckdb`) | **3.55 ms** | 5.38 ms (pq) · 18.75 ms (db) | n/a | 7.47 ms (pq) | n/a |
-| **Q9** (`T=1`): Unsorted + nullable multi-key `GROUP BY` | **5.10 ms** | 7.99 ms | 10.32 ms | 9.89 ms | 262.17 ms |
-| **Q10** (`T=1`): High-card non-dict string prefix filter + agg | **2.21 ms** | 9.97 ms | 6.14 ms | 2.48 ms | 54.55 ms |
+- **Q1** (`T=1`): Sorted-range filtered agg:
+  - **AlienDW (`-O2`):** **0.46 ms**
+  - **DuckDB `2.0.1`:** 1.31 ms
+  - **Polars `2.2.0`:** 1.54 ms
+  - **DataFusion `55.0.0`:** 3.64 ms
+  - **SQLite3:** 37.85 ms
+- **Q1** (`T=8`): Sorted-range filtered agg:
+  - **AlienDW (`-O2`):** **0.15 ms**
+  - **DuckDB `2.0.1`:** 1.12 ms
+  - **Polars `2.2.0`:** 0.81 ms
+  - **DataFusion `55.0.0`:** 2.42 ms
+  - **SQLite3:** n/a
+- **Q2** (`T=1` / `T=8`): Low-card `GROUP BY` (`64` groups):
+  - **AlienDW (`-O2`):** **2.31 / 0.60 ms**
+  - **DuckDB `2.0.1`:** 5.32 / 1.72 ms
+  - **Polars `2.2.0`:** 6.67 / 2.17 ms
+  - **DataFusion `55.0.0`:** 4.86 / 2.35 ms
+  - **SQLite3:** n/a
+- **Q3** (`T=1` / `T=8`): High-card `GROUP BY` + Top-20 (`50k` groups):
+  - **AlienDW (`-O2`):** **2.35 / 1.21 ms**
+  - **DuckDB `2.0.1`:** 10.76 / 5.10 ms
+  - **Polars `2.2.0`:** 23.09 / 8.05 ms
+  - **DataFusion `55.0.0`:** 10.33 / 6.22 ms
+  - **SQLite3:** n/a
+- **Q4** (`T=1` / `T=8`): Star-schema hash join + filter + `GROUP BY`:
+  - **AlienDW (`-O2`):** **1.76 / 0.61 ms**
+  - **DuckDB `2.0.1`:** 4.56 / 3.03 ms
+  - **Polars `2.2.0`:** 10.90 / 4.81 ms
+  - **DataFusion `55.0.0`:** 4.82 / 3.96 ms
+  - **SQLite3:** n/a
+- **Q5** (`T=1`): Dict string prefix filter + `GROUP BY`:
+  - **AlienDW (`-O2`):** **2.87 ms**
+  - **DuckDB `2.0.1`:** 16.30 ms
+  - **Polars `2.2.0`:** 31.06 ms
+  - **DataFusion `55.0.0`:** 9.77 ms
+  - **SQLite3:** 115.80 ms
+- **Q6** (`T=1`): Point-in-time `ASOF JOIN` -> `[100k, 4]` `f32` features:
+  - **AlienDW (`-O2`):** **14.65 ms**
+  - **DuckDB `2.0.1`:** 187.69 ms
+  - **Polars `2.2.0`:** 49.46 ms
+  - **DataFusion `55.0.0`:** n/a
+  - **SQLite3:** n/a
+- **Q7**: Cold file-to-result `Q1` (`ALNDW1` mmap vs Parquet / `.duckdb`):
+  - **AlienDW (`-O2`):** **3.55 ms**
+  - **DuckDB `2.0.1`:** 5.38 ms (pq) · 18.75 ms (db)
+  - **Polars `2.2.0`:** n/a
+  - **DataFusion `55.0.0`:** 7.47 ms (pq)
+  - **SQLite3:** n/a
+- **Q9** (`T=1`): Unsorted + nullable multi-key `GROUP BY`:
+  - **AlienDW (`-O2`):** **5.10 ms**
+  - **DuckDB `2.0.1`:** 7.99 ms
+  - **Polars `2.2.0`:** 10.32 ms
+  - **DataFusion `55.0.0`:** 9.89 ms
+  - **SQLite3:** 262.17 ms
+- **Q10** (`T=1`): High-card non-dict string prefix filter + agg:
+  - **AlienDW (`-O2`):** **2.21 ms**
+  - **DuckDB `2.0.1`:** 9.97 ms
+  - **Polars `2.2.0`:** 6.14 ms
+  - **DataFusion `55.0.0`:** 2.48 ms
+  - **SQLite3:** 54.55 ms
 
 </details>
 
@@ -390,26 +438,96 @@ All Wave 2-9 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parq
 <details>
 <summary>Full Multi-Wave scale-out, AlienQL, Parquet io_uring, disk spill & GPU benchmark table (Waves 2-9)</summary>
 
-| Suite / Scale | Workload | **AlienDW (AlienQL)** | Best Rival (DuckDB / ClickHouse / Polars / DataFusion) | Speedup / Notes |
-|---|---|---:|---:|---:|
-| **Wave 9A: Full 22-Query TPC-H SF1 Dynamic AQL (6M, T=8)** | All 22 queries Q1-Q22 dynamically (`bench/dw/bench_w8a_tpch22_aql.aln`: direct-index/bitset/flipped/projected joins, CASE/CD/HAVING/TopN) | **`1,180 ms` total** (`Q1=13.3`, `Q2=5.9`, `Q6=5.0`, `Q13=13.9`, `Q18=24.9`, `Q22=9.0 ms`) | `1,258 ms` total DuckDB 1.4.5 (`Q13=36.8`, `Q18=58.2`, `Q22=27.3 ms`) | **5.0x vs W8A; beats DuckDB 1.4.5 total 22-query time!** |
-| **Wave 9B: Direct-on-Disk `io_uring` Parquet Pushdown (6M, 60 RGs, T=8)** | `PQ1` footer meta · `PQ2` pruned 5% · `PQ3` Q6 disk · `PQ4` Q1 Snappy · `PQ5` ZSTD pruned (zero-DOM footer/V1-page + interior-RG elision) | **0.227 / 2.03 / 3.93 / 24.4 / 0.87 ms** (100% pure zero-C Alien!) | 0.82 / 3.20 / 4.89 / 24.84 / 3.24 ms (best of DuckDB / Polars / DataFusion / chdb) | **5/5 #1 clean sweep (1.02x-460x faster!)** |
-| **Wave 9C: 22/22 Verified PTX, 8x A100 SF100 (600M) & 8-GPU DDP MLP** | `K17` bit-unpack (`0.52 ms`) · `K21` SEMI 75M (`1.21 ms`) · `K18` gather (`0.31 ms`) · 600M Q6 (`7.28 ms`) / Q1 (`19.8 ms`) / Star3 (`97.2 ms`) / CASE (`88.5 ms`) · **64M-row DDP MLP** | **82.5B rows/s** SF100 Q6 · **64M VRAM rows -> 12-ep DDP MLP** (`1.22 s`, MSE `0.245->0.145`) | Zero feature rows leave HBM2e across 8x A100 | **22/22 PTX verified (`sm_80`+`sm_90`); 8-GPU DDP** |
-| **Wave 9D/10: `AlienDW-Lite` Edge Wasm & AArch64 `--lib`** | Pay-for-what-you-use `lib/dw/embed_lite_wasm.aln` (Node.js & Bun) + `libaliendw_lite_a64.o` | **`85.9 KiB` raw / `39.5 KiB` gzip** (`1.12 ms` Node inst · `1.02 ms` StarJoin) · `224 KiB` A64 `.o` | DuckDB-Wasm (~35 MiB raw / ~11 MiB gzip) | **>400x smaller than ~35 MiB DuckDB-Wasm; 2,500/2,500 4-oracle fuzz** |
-| **Wave 8A: Dynamic AQL Ceiling Push (T=8)** | `TPCH_Q1_6M` / `CB_Q20_LIKE` / `CB_Q11_SP` / `CB_Q21_URL` / `CB_Q16_UID` | **8.65-14.4 / 0.215 / 0.559 / 0.538 / 2.12 ms** (Dyn AQL) | 31.21 ms DuckDB Q1 · 1.84 / 2.70 / 2.08 / 6.32 ms W7 baseline | **2.2x-8.6x vs W7; 2.2x-13.6x vs DuckDB Q1** |
-| **Wave 8A: Full 22-Query TPC-H SF1 Dynamic AQL (6M, T=8)** | All 22 queries Q1-Q22 dynamically via CTEs, Semi/Anti/2-Key Joins, Having (`bench/dw/bench_w8a_tpch22_aql.aln`) | **6.19 ms** Q2 · **8.65 ms** Q1 · **8.59 ms** Q6 · **11.5 ms** Q15 · **35.6 ms** Q17 (22/22 bit-exact!) | 43.6 / 117.8 / 112.5 / 97.8 / 160.2 ms (DuckDB 1.4.5) | **22/22 dynamic AQL parity; 4.5x-13.6x on core queries** |
-| **Wave 8B: Direct-on-Disk `io_uring` Parquet Pushdown (6M, 60 RGs, T=8)** | Footer meta (`0/60` RGs) · Pruned 5% (`4/60` RGs, `2/10` cols) · Q1 disk (`58/60` RGs, pure-Alien Snappy) · ZSTD (`3/60` RGs) | **2.95 / 9.56 / 73.1 / 9.50 ms** (`0.08%`-`19.3%` file bytes read) | 4.36 / 3.07 / 116.6 / 106.5 ms (DuckDB / ClickHouse `chdb`) | **Beats DuckDB/Polars on footer meta & ClickHouse 5/5** |
-| **Wave 8C: 16/16 Verified PTX Kernels & 8x A100 10B-Row OOV + ReLU MLP** | GPU HLL 5M (`0.48 ms`) · Dict LUT 60M (`1.71 ms`) · Window 60M (`13.5 ms`) · VRAM ReLU MLP 8.4M×15ep (`53.0 ms`, MSE `1.46->0.031`) · **10B-row 480 GB OOV** (10×1B waves) | **1.98 s** Q6 · **2.20 s** Q1 across **10,000,000,000 rows** (8x A100-40GB, 0 OOM) | Exceeds 320 GB cluster VRAM (`1.5x` OOV) | **5.06B rows/s end-to-end OOV; 16/16 PTX verified** |
-| **Wave 8D: `AlienDW-Wasm` Edge OLAP & AArch64 `--lib`** | Zero-dep wasm32 (`lib/dw/embed_wasm.aln`, Node.js & Bun) + AArch64 `--lib` C-ABI | **`2.76 MiB`** wasm (`5.89 ms` inst · `8.92 ms` Q1 20K · `12.98 ms` Q6 20K) | DuckDB-Wasm (~35 MiB) | **12.7x smaller than DuckDB-Wasm; 1,000/1,000 4-oracle fuzz** |
-| **Wave 7B: Core OLAP 1M (T=8, Dynamic & Staged AQL)** | Q0-Q7 (Metadata, Range, Grp64, Grp50K, StarJoin, Prefix, Rev, Dist) | **0.004-4.03 ms** (Dyn) · **0.0002-3.03 ms** (Staged) | 0.25-15.1 ms (DuckDB 1.4.5 / chdb 4.5.1 / Polars / DataFusion) | **8/8 won (2.0x-56x)** |
-| **Wave 7B: Streaming Disk-to-Disk Spill (8M rows, 3M groups)** | External HashAgg under RAM cap (`128 MB` input) | **850.0 ms @ 107.7 MB peak RSS** | DuckDB 1.4.5 **OOM** at 48/64/96/128 MB (929.4 ms @ 256 MB) | **1.09x faster, 2.4x less RAM** |
-| **Wave 7C: Zero-Copy GPU VRAM OLAP→Alien-ML SGD (NVIDIA A100)** | 15.3M rows × 4 features pack + 10-epoch CUDA SGD in HBM2e | **6.88 ms** (`2.99` pack + `3.89` train; MSE `3.66 -> 0.0085`) | **80.44 ms** PCIe D2H+H2D CPU bounce alone (`612.9 MB`) | **11.7x faster** |
-| **Wave 6B: 1,000,000,000 rows (8× NVIDIA A100 PTX)** | `W6B_MGPU8_Q6_1B` / `HASH_JOIN_1B` / `Q1_1B` / `GROUP_100K_1B` | **1.86 / 2.63 / 3.61 / 8.76 ms** (up to 537B rows/s) | ~356–1,564 ms (CPU est.) | **~179x–432x** |
-| **Wave 5A/7C: 60,000,000 rows (1× A100 PTX vs T=8 CPU)** | `GPU_Q6` / `Q1` / `GROUP_100K` / `HASH_JOIN` | **0.66–1.50 / 2.20–2.47 / 5.16–5.62 / 1.18–2.08 ms** | 21.37 / 82.32 / 93.81 / 68.16 ms | **18.2x–57.8x** |
-| **Wave 5B: Full 22-Query TPC-H SF1 (6M, T=8 CPU)** | All 22 queries Q1-Q22 (22/22 won) | **0.63-6.93 ms** | 4.52-128.78 ms | **2.21x-94.6x** |
-| **Wave 5B: Windows (2M) & HLL (6M) (T=8 CPU)** | `ROWNUM_SUM` / `MOVAVG` / `HLL_DISTINCT` | **27.84 / 31.56 / 3.02 ms** | 71.70 / 65.73 / 3.39 ms | **1.12x-2.58x** |
-| **Wave 5C: Multimodal Lakehouse (T=8 CPU)** | `BM25+HNSW 10K` / `Gorilla 1M` / `ASOF 1M` | **0.301 / 1.983 / 2.026 ms** | 1.328 / 3.831 / 3.566 ms | **1.76x-4.41x** |
-| **Wave 4/5D/5E: Distributed Cluster (16M rows)** | `DIST_Q1 P8` / `SHUFFLE_TOPN P8` / `TCP_Q1_16M` | **1.87 / 17.68 / 4.86 ms** | 6.96 / 51.56 / 6.96 ms | **1.43x-3.72x** |
+- **Wave 9A: Full 22-Query TPC-H SF1 Dynamic AQL (6M, T=8):**
+  - **Workload:** All 22 queries Q1-Q22 dynamically (`bench/dw/bench_w8a_tpch22_aql.aln`: direct-index/bitset/flipped/projected joins, CASE/CD/HAVING/TopN)
+  - **AlienDW (AlienQL):** **`1,180 ms` total** (`Q1=13.3`, `Q2=5.9`, `Q6=5.0`, `Q13=13.9`, `Q18=24.9`, `Q22=9.0 ms`)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** `1,258 ms` total DuckDB 1.4.5 (`Q13=36.8`, `Q18=58.2`, `Q22=27.3 ms`)
+  - **Speedup / Notes:** **5.0x vs W8A; beats DuckDB 1.4.5 total 22-query time!**
+- **Wave 9B: Direct-on-Disk `io_uring` Parquet Pushdown (6M, 60 RGs, T=8):**
+  - **Workload:** `PQ1` footer meta · `PQ2` pruned 5% · `PQ3` Q6 disk · `PQ4` Q1 Snappy · `PQ5` ZSTD pruned (zero-DOM footer/V1-page + interior-RG elision)
+  - **AlienDW (AlienQL):** **0.227 / 2.03 / 3.93 / 24.4 / 0.87 ms** (100% pure zero-C Alien!)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 0.82 / 3.20 / 4.89 / 24.84 / 3.24 ms (best of DuckDB / Polars / DataFusion / chdb)
+  - **Speedup / Notes:** **5/5 #1 clean sweep (1.02x-460x faster!)**
+- **Wave 9C: 22/22 Verified PTX, 8x A100 SF100 (600M) & 8-GPU DDP MLP:**
+  - **Workload:** `K17` bit-unpack (`0.52 ms`) · `K21` SEMI 75M (`1.21 ms`) · `K18` gather (`0.31 ms`) · 600M Q6 (`7.28 ms`) / Q1 (`19.8 ms`) / Star3 (`97.2 ms`) / CASE (`88.5 ms`) · **64M-row DDP MLP**
+  - **AlienDW (AlienQL):** **82.5B rows/s** SF100 Q6 · **64M VRAM rows -> 12-ep DDP MLP** (`1.22 s`, MSE `0.245->0.145`)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** Zero feature rows leave HBM2e across 8x A100
+  - **Speedup / Notes:** **22/22 PTX verified (`sm_80`+`sm_90`); 8-GPU DDP**
+- **Wave 9D/10: `AlienDW-Lite` Edge Wasm & AArch64 `--lib`:**
+  - **Workload:** Pay-for-what-you-use `lib/dw/embed_lite_wasm.aln` (Node.js & Bun) + `libaliendw_lite_a64.o`
+  - **AlienDW (AlienQL):** **`85.9 KiB` raw / `39.5 KiB` gzip** (`1.12 ms` Node inst · `1.02 ms` StarJoin) · `224 KiB` A64 `.o`
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** DuckDB-Wasm (~35 MiB raw / ~11 MiB gzip)
+  - **Speedup / Notes:** **>400x smaller than ~35 MiB DuckDB-Wasm; 2,500/2,500 4-oracle fuzz**
+- **Wave 8A: Dynamic AQL Ceiling Push (T=8):**
+  - **Workload:** `TPCH_Q1_6M` / `CB_Q20_LIKE` / `CB_Q11_SP` / `CB_Q21_URL` / `CB_Q16_UID`
+  - **AlienDW (AlienQL):** **8.65-14.4 / 0.215 / 0.559 / 0.538 / 2.12 ms** (Dyn AQL)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 31.21 ms DuckDB Q1 · 1.84 / 2.70 / 2.08 / 6.32 ms W7 baseline
+  - **Speedup / Notes:** **2.2x-8.6x vs W7; 2.2x-13.6x vs DuckDB Q1**
+- **Wave 8A: Full 22-Query TPC-H SF1 Dynamic AQL (6M, T=8):**
+  - **Workload:** All 22 queries Q1-Q22 dynamically via CTEs, Semi/Anti/2-Key Joins, Having (`bench/dw/bench_w8a_tpch22_aql.aln`)
+  - **AlienDW (AlienQL):** **6.19 ms** Q2 · **8.65 ms** Q1 · **8.59 ms** Q6 · **11.5 ms** Q15 · **35.6 ms** Q17 (22/22 bit-exact!)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 43.6 / 117.8 / 112.5 / 97.8 / 160.2 ms (DuckDB 1.4.5)
+  - **Speedup / Notes:** **22/22 dynamic AQL parity; 4.5x-13.6x on core queries**
+- **Wave 8B: Direct-on-Disk `io_uring` Parquet Pushdown (6M, 60 RGs, T=8):**
+  - **Workload:** Footer meta (`0/60` RGs) · Pruned 5% (`4/60` RGs, `2/10` cols) · Q1 disk (`58/60` RGs, pure-Alien Snappy) · ZSTD (`3/60` RGs)
+  - **AlienDW (AlienQL):** **2.95 / 9.56 / 73.1 / 9.50 ms** (`0.08%`-`19.3%` file bytes read)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 4.36 / 3.07 / 116.6 / 106.5 ms (DuckDB / ClickHouse `chdb`)
+  - **Speedup / Notes:** **Beats DuckDB/Polars on footer meta & ClickHouse 5/5**
+- **Wave 8C: 16/16 Verified PTX Kernels & 8x A100 10B-Row OOV + ReLU MLP:**
+  - **Workload:** GPU HLL 5M (`0.48 ms`) · Dict LUT 60M (`1.71 ms`) · Window 60M (`13.5 ms`) · VRAM ReLU MLP 8.4M×15ep (`53.0 ms`, MSE `1.46->0.031`) · **10B-row 480 GB OOV** (10×1B waves)
+  - **AlienDW (AlienQL):** **1.98 s** Q6 · **2.20 s** Q1 across **10,000,000,000 rows** (8x A100-40GB, 0 OOM)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** Exceeds 320 GB cluster VRAM (`1.5x` OOV)
+  - **Speedup / Notes:** **5.06B rows/s end-to-end OOV; 16/16 PTX verified**
+- **Wave 8D: `AlienDW-Wasm` Edge OLAP & AArch64 `--lib`:**
+  - **Workload:** Zero-dep wasm32 (`lib/dw/embed_wasm.aln`, Node.js & Bun) + AArch64 `--lib` C-ABI
+  - **AlienDW (AlienQL):** **`2.76 MiB`** wasm (`5.89 ms` inst · `8.92 ms` Q1 20K · `12.98 ms` Q6 20K)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** DuckDB-Wasm (~35 MiB)
+  - **Speedup / Notes:** **12.7x smaller than DuckDB-Wasm; 1,000/1,000 4-oracle fuzz**
+- **Wave 7B: Core OLAP 1M (T=8, Dynamic & Staged AQL):**
+  - **Workload:** Q0-Q7 (Metadata, Range, Grp64, Grp50K, StarJoin, Prefix, Rev, Dist)
+  - **AlienDW (AlienQL):** **0.004-4.03 ms** (Dyn) · **0.0002-3.03 ms** (Staged)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 0.25-15.1 ms (DuckDB 1.4.5 / chdb 4.5.1 / Polars / DataFusion)
+  - **Speedup / Notes:** **8/8 won (2.0x-56x)**
+- **Wave 7B: Streaming Disk-to-Disk Spill (8M rows, 3M groups):**
+  - **Workload:** External HashAgg under RAM cap (`128 MB` input)
+  - **AlienDW (AlienQL):** **850.0 ms @ 107.7 MB peak RSS**
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** DuckDB 1.4.5 **OOM** at 48/64/96/128 MB (929.4 ms @ 256 MB)
+  - **Speedup / Notes:** **1.09x faster, 2.4x less RAM**
+- **Wave 7C: Zero-Copy GPU VRAM OLAP→Alien-ML SGD (NVIDIA A100):**
+  - **Workload:** 15.3M rows × 4 features pack + 10-epoch CUDA SGD in HBM2e
+  - **AlienDW (AlienQL):** **6.88 ms** (`2.99` pack + `3.89` train; MSE `3.66 -> 0.0085`)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** **80.44 ms** PCIe D2H+H2D CPU bounce alone (`612.9 MB`)
+  - **Speedup / Notes:** **11.7x faster**
+- **Wave 6B: 1,000,000,000 rows (8× NVIDIA A100 PTX):**
+  - **Workload:** `W6B_MGPU8_Q6_1B` / `HASH_JOIN_1B` / `Q1_1B` / `GROUP_100K_1B`
+  - **AlienDW (AlienQL):** **1.86 / 2.63 / 3.61 / 8.76 ms** (up to 537B rows/s)
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** ~356–1,564 ms (CPU est.)
+  - **Speedup / Notes:** **~179x–432x**
+- **Wave 5A/7C: 60,000,000 rows (1× A100 PTX vs T=8 CPU):**
+  - **Workload:** `GPU_Q6` / `Q1` / `GROUP_100K` / `HASH_JOIN`
+  - **AlienDW (AlienQL):** **0.66–1.50 / 2.20–2.47 / 5.16–5.62 / 1.18–2.08 ms**
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 21.37 / 82.32 / 93.81 / 68.16 ms
+  - **Speedup / Notes:** **18.2x–57.8x**
+- **Wave 5B: Full 22-Query TPC-H SF1 (6M, T=8 CPU):**
+  - **Workload:** All 22 queries Q1-Q22 (22/22 won)
+  - **AlienDW (AlienQL):** **0.63-6.93 ms**
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 4.52-128.78 ms
+  - **Speedup / Notes:** **2.21x-94.6x**
+- **Wave 5B: Windows (2M) & HLL (6M) (T=8 CPU):**
+  - **Workload:** `ROWNUM_SUM` / `MOVAVG` / `HLL_DISTINCT`
+  - **AlienDW (AlienQL):** **27.84 / 31.56 / 3.02 ms**
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 71.70 / 65.73 / 3.39 ms
+  - **Speedup / Notes:** **1.12x-2.58x**
+- **Wave 5C: Multimodal Lakehouse (T=8 CPU):**
+  - **Workload:** `BM25+HNSW 10K` / `Gorilla 1M` / `ASOF 1M`
+  - **AlienDW (AlienQL):** **0.301 / 1.983 / 2.026 ms**
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 1.328 / 3.831 / 3.566 ms
+  - **Speedup / Notes:** **1.76x-4.41x**
+- **Wave 4/5D/5E: Distributed Cluster (16M rows):**
+  - **Workload:** `DIST_Q1 P8` / `SHUFFLE_TOPN P8` / `TCP_Q1_16M`
+  - **AlienDW (AlienQL):** **1.87 / 17.68 / 4.86 ms**
+  - **Best Rival (DuckDB / ClickHouse / Polars / DataFusion):** 6.96 / 51.56 / 6.96 ms
+  - **Speedup / Notes:** **1.43x-3.72x**
 
 </details>
 

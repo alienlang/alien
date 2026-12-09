@@ -5566,6 +5566,7 @@ func xaBeX64SpMentionsRegP(ins any, r any) any {
 		(op == 64) ||
 		(op == 65) ||
 		(op == 66) ||
+		(op == 238) ||
 		(op == 67) ||
 		(op == 70) ||
 		(op == 137) ||

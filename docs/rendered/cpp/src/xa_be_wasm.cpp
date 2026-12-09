@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 266 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -711,6 +711,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// Absolute address of the c-str scratch arena top offset (TC[70080]).
 [[nodiscard]] AlVal xa_be_wasm_tc_cstr_top() {
   return al_fx_add(xa_be_wasm_tc_base(), int64_t{70080});
+}
+
+/// Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks).
+[[nodiscard]] AlVal xa_be_wasm_tc_arena_save() {
+  return al_fx_add(xa_be_wasm_tc_base(), int64_t{70088});
 }
 
 /// Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
@@ -4497,10 +4502,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return xa_obj_wasm_unreachable(_x_th_8);
 }
 
-/// Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
-/// when it differs from TC[65496].
+/// Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
 [[nodiscard]] AlVal xa_be_wasm_unwind_arena_to(auto tgt, auto mc, auto acc) {
-  [[maybe_unused]] const auto _x_th_1 = acc;
+  const auto uw = xa_be_wasm_fn_info("rt_w2p_wasm_arena_unwind", mc);
+  const auto a0 = [&]() -> AlVal {
+    if (al_is_null(uw)) {
+      return acc;
+    } else {
+      return xa_be_wasm_asm(
+        acc,
+        i32(xa_be_wasm_tc_arena_save()),
+        mem(int64_t{41}, int64_t{3}, int64_t{0}),
+        i64(int64_t{0}),
+        op(int64_t{82}),
+        if_(int64_t{64}),
+        gget(xa_be_wasm_g_ssp()),
+        call(al_nth(int64_t{0}, uw)),
+        end()
+      );
+    }
+  }();
+  [[maybe_unused]] const auto _x_th_1 = a0;
   [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i32_const(xa_be_wasm_tc_arena_depth(), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_mem(int64_t{41}, int64_t{3}, int64_t{0}, _x_th_2);
   [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_acc_append(tgt, _x_th_3);
@@ -7150,7 +7172,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto imp_r = xa_be_wasm_import_types(imports, mc5, nullptr);
   const auto mc6 = al_tail(imp_r);
   const auto image_pages = al_div(mmap_base, int64_t{65536});
-  const auto mplan = xa_be_wasm_mem_plan(image_pages, wasi, mc6);
+  const auto mplan = xa_be_wasm_mem_plan(image_pages, wasi, imports, mc6);
   const auto init_pages = al_nth(int64_t{0}, mplan);
   const auto max_pages = al_nth(int64_t{1}, mplan);
   const auto imp_mem = al_nth(int64_t{2}, mplan);

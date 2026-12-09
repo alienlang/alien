@@ -1,19 +1,21 @@
-# AlienPic Studio: Opt-In Companion Mobile Pillar Integration
+# AlienPic Studio v3 (Opt-In 4-Pillar Companion Mobile Showcase)
 
-**AlienPic Studio** (`examples/alienpic/studio/`) demonstrates end-to-end integration between **AlienTouch** (`lib/touch/bridges.aln`, `AM_PROFILE_UI_V1`) and the companion mobile pillars while preserving strict **`0 B` core bloat** when bridges are not imported:
+`examples/alienpic/studio/` demonstrates how an **AlienTouch** app opts into all four companion mobile pillars through the zero-bloat `touch.bridges` native-effect boundary (`AM_EFF_NATIVE` -> `AM_EV_EFFECT_RESULT`), while keeping `lib/touch/` and `ext/touch/core/` completely free (`0 B`) of ML, audio DSP, media codec, or mobile database code.
 
-- **`studio_bridges.aln`** (`--strict-types`, `0 !dyn`): validates all four companion pillar bridge descriptors under the 120 Hz (`8.33 ms`) frame budget, packs & verifies a real vision (`IMAGE_ENCODE`) AMPK v1 container (`lib/ml_mobile/ampk_format.aln` + `ampk_plan_check.aln`), and verifies AI-tag persistence, torn-tail crash recovery, and corruption rejection through `lib/db_mobile/log.aln` (`ADML v1`):
-  - `touch.bridge.ml.v1` (`alienpic_tagger_q8`, `auto` backend, `4,000 us` budget)
-  - `touch.bridge.audio.v1` (`shutter_fx`, `48 kHz`, `128` frames, `2,666 us` budget)
-  - `touch.bridge.media.v1` (`studio_preview`, `webp` codec, `bloom_hdr` chain, `4,000 us` budget)
-  - `touch.bridge.db.v1` (`alienpic_local`, `hnsw` query mode, `favorites_v1` tag, `2,000 us` budget)
-- **`studio_app.aln` + `studio_ml_host.c`**: live end-to-end pipeline validating `studio_tagger.ampk` via unmodified `ext/ml_mobile/ampk_validate.c` + `ampk_plan.c` (`ampk_validate_prefix`, `ampk_validate_tensors`, `ampk_validate_plan`, plus tampered-`PLAN` fail-closed rejection) before wiring `AM_EFF_NATIVE` (`touch.bridge.ml.v1`) directly to `ext/ml_mobile/` Wave 1 bit-exact AMPK quantization and dot-product kernels (`ampk_select_tier` -> `quant_a8_32` + `dot_q8_0` + `dot_f32`), returning the classified alien world tag back into Alien `State` via `AM_EV_EFFECT_RESULT`.
+## Live Wired Pillars
+
+- **On-Device ML (`touch.bridge.ml.v1` -> `lib/ml_mobile/` + `ext/ml_mobile/`):** Packs and validates a vision (`IMAGE_ENCODE`) AMPK v1 container (`PLAN` + `MEMPLAN` + `Q8_0` weights) via unmodified `ampk_format.aln` and `ampk_plan_check.aln`, then verifies `ampk_validate_prefix`/`ampk_validate_tensors`/`ampk_validate_plan` (including tampered-`PLAN` fail-closed rejection) and runs `quant_a8_32` + `dot_q8_0` vs `dot_f32` in C11.
+- **Mobile Storage & WAL (`touch.bridge.db.v1` -> `lib/db_mobile/`):** Commits AI classification tags through unmodified `db_mobile.log` (`ADML v1` salted CRC32C WAL) with torn-tail crash recovery and tamper rejection, and verifies `db_mobile.store` `ADMK` creation records plus `SimFs` crash-safe edition reboot and reopen.
+- **Real-Time Audio DSP (`touch.bridge.audio.v1` -> `lib/audio_rt/` + `ext/audio_rt/`):** Compiles a checked stereo two-bus 48 kHz shutter-chime kernel (`audio_rt.gain_kernel` + `audio_rt.emit_c11`) to freestanding C11 (`ext/audio_rt/adsp_abi.h`), allocates a zero-malloc aligned slab, automates gains (`0.75` / `0.25`), and verifies exact 128-frame stereo mixing inside `studio_ml_host.c`.
+- **Mobile Media Pipeline (`touch.bridge.media.v1` -> `lib/jpeg.aln` + `lib/image.aln` + `lib/webp_lossless.aln`):** Decodes a real AlienPic photo (`examples/alienpic/assets/photo_0.jpg`) in pure `--caps none --strict-types` Alien, resizes to a `64x64` RGBA preview thumbnail, and verifies a pixel-exact lossless WebP encode/decode round-trip.
 
 ## Run Locally
 
-```sh
+```bash
 ./build/alien-run --no-cache --strict-types --lib-dir lib \
-  examples/alienpic/studio/studio_bridges.aln --emit-ampk /tmp/studio_tagger.ampk
-./build/alien-run --no-cache --lib-dir lib examples/touch/emit_bytecode.aln \
-  examples/alienpic/studio/studio_app.aln /tmp/studio_app.ambc
+  examples/alienpic/studio/studio_bridges.aln \
+  --emit-ampk /tmp/studio_tagger.ampk \
+  --emit-audio-c /tmp/studio_shutter_dsp.c
 ```
+
+The full 4-pillar pure-Alien + C11 E2E suite is wired into `tests/touch/run_touch_tests.aln` (`studio-bridge-suite`).

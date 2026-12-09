@@ -4339,6 +4339,7 @@ function xaBeX64SpMentionsRegP(ins: unknown, r: unknown): unknown {
     (op === 64n) ||
     (op === 65n) ||
     (op === 66n) ||
+    (op === 238n) ||
     (op === 67n) ||
     (op === 70n) ||
     (op === 137n) ||

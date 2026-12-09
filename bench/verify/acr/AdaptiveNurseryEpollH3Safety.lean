@@ -327,82 +327,201 @@ def unmapExtVma (st : NurserySt) (vid : Nat) : NurserySt :=
     unmappedSet := vid :: st.unmappedSet
     doubleUnmapCount := if isDouble then st.doubleUnmapCount + 1 else st.doubleUnmapCount }
 
-/-- Next nursery size computed by `rt_acr_nursery_grow` (`src/xa_acr_runtime.aln:624`). -/
+/-- Unsandboxed trap modes allowed to grow an ACR slab nursery: normal (`0`) and `xa-try` / `--lib`
+    contained trap mode (`3`). Tier-1 sandboxes (`1`, `2`) are never allowed to grow. -/
+def sandboxAllowsGrow (mode : Nat) : Bool :=
+  mode == 0 || mode == 3
+
+/-- Power-of-2 doubling loop matching `rt_acr_nursery_grow` (`src/xa_acr_runtime.aln`): starts at
+    `target = size * 2` and doubles while `target < need2 ∧ target < cap`, then clamps to `cap`.
+    Fuel 5 covers `16384 * 2^5 = 524288 > 262144 = hardNurseryCap`. -/
+def growTargetLoop (target need2 cap : Nat) : Nat → Nat
+  | 0 => if target > cap then cap else target
+  | fuel + 1 =>
+    if target < need2 && target < cap then
+      growTargetLoop (target * 2) need2 cap fuel
+    else if target > cap then cap else target
+
+/-- `growTargetLoop` never exceeds `cap`. -/
+theorem growTargetLoop_le_cap (target need2 cap fuel : Nat) :
+    growTargetLoop target need2 cap fuel ≤ cap := by
+  induction fuel generalizing target with
+  | zero =>
+    unfold growTargetLoop
+    split <;> omega
+  | succ f ih =>
+    unfold growTargetLoop
+    split
+    · exact ih (target * 2)
+    · split <;> omega
+
+/-- `growTargetLoop` stays strictly above `size` when `target > size` and `size < cap`. -/
+theorem growTargetLoop_gt {size target need2 cap fuel : Nat}
+    (hgt : size < target) (hlt : size < cap) :
+    size < growTargetLoop target need2 cap fuel := by
+  induction fuel generalizing target with
+  | zero =>
+    unfold growTargetLoop
+    split <;> omega
+  | succ f ih =>
+    unfold growTargetLoop
+    split
+    · exact ih (by omega)
+    · split <;> omega
+
+/-- Next nursery size computed by `rt_acr_nursery_grow` for medium request `want` (0 on ordinary GCs). -/
+def growNextSizeFor (cfg : NurseryCfg) (size want : Nat) : Nat :=
+  growTargetLoop (size * 2) (want * 2) (effectiveCap cfg) 5
+
+/-- Next nursery size computed by `rt_acr_nursery_grow` on an ordinary GC (`want = 0`). -/
 def growNextSize (cfg : NurseryCfg) (size : Nat) : Nat :=
-  let doubled := size * 2
-  let cap := effectiveCap cfg
-  if doubled < cap then doubled else cap
+  growNextSizeFor cfg size 0
+
+/-- `growNextSizeFor` is strictly larger than `size` whenever `size < effectiveCap cfg` and `size > 0`. -/
+theorem growNextSizeFor_gt {cfg : NurseryCfg} {size want : Nat} (hpos : size > 0)
+    (hlt : size < effectiveCap cfg) : size < growNextSizeFor cfg size want := by
+  unfold growNextSizeFor
+  exact growTargetLoop_gt (by omega) hlt
 
 /-- `growNextSize` is strictly larger than `size` whenever `size < effectiveCap cfg` and `size > 0`. -/
 theorem growNextSize_gt {cfg : NurseryCfg} {size : Nat} (hpos : size > 0)
-    (hlt : size < effectiveCap cfg) : size < growNextSize cfg size := by
-  unfold growNextSize
-  dsimp only
-  split <;> omega
+    (hlt : size < effectiveCap cfg) : size < growNextSize cfg size :=
+  growNextSizeFor_gt hpos hlt
+
+/-- `growNextSizeFor` never exceeds `effectiveCap cfg`. -/
+theorem growNextSizeFor_le_cap (cfg : NurseryCfg) (size want : Nat) :
+    growNextSizeFor cfg size want ≤ effectiveCap cfg :=
+  growTargetLoop_le_cap (size * 2) (want * 2) (effectiveCap cfg) 5
 
 /-- `growNextSize` never exceeds `effectiveCap cfg`. -/
 theorem growNextSize_le_cap (cfg : NurseryCfg) (size : Nat) :
-    growNextSize cfg size ≤ effectiveCap cfg := by
-  unfold growNextSize
-  dsimp only
-  split <;> omega
+    growNextSize cfg size ≤ effectiveCap cfg :=
+  growNextSizeFor_le_cap cfg size 0
 
 /-- Power-of-2 membership for the default 16 KiB .. 256 KiB adaptive ladder. -/
 def IsPow2Ladder (sz : Nat) : Prop :=
   sz = 16384 ∨ sz = 32768 ∨ sz = 65536 ∨ sz = 131072 ∨ sz = 262144
 
+/-- Helper: `growTargetLoop` on any ladder value with `cap = 262144` stays on the ladder for any `need2`. -/
+theorem growTargetLoop_pow2_ladder {target need2 fuel : Nat}
+    (ht : target = 32768 ∨ target = 65536 ∨ target = 131072 ∨ target = 262144 ∨ target = 524288) :
+    IsPow2Ladder (growTargetLoop target need2 262144 fuel) := by
+  induction fuel generalizing target with
+  | zero =>
+    unfold growTargetLoop IsPow2Ladder
+    rcases ht with rfl | rfl | rfl | rfl | rfl <;> decide
+  | succ f ih =>
+    unfold growTargetLoop
+    by_cases hcond : (decide (target < need2) && decide (target < 262144)) = true
+    · simp only [hcond, ↓reduceIte]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      rcases ht with rfl | rfl | rfl | rfl | rfl
+      · exact ih (Or.inr (Or.inl rfl))
+      · exact ih (Or.inr (Or.inr (Or.inl rfl)))
+      · exact ih (Or.inr (Or.inr (Or.inr (Or.inl rfl))))
+      · omega
+      · omega
+    · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+      unfold IsPow2Ladder
+      rcases ht with rfl | rfl | rfl | rfl | rfl <;> decide
+
+/-- Direct power-of-2 jump for any `want` inside the 16 KiB .. 256 KiB ladder stays on the ladder. -/
+theorem growNextSizeFor_pow2_ladder {cfg : NurseryCfg} (hcap : effectiveCap cfg = 262144)
+    {sz want : Nat} (hlad : IsPow2Ladder sz) : IsPow2Ladder (growNextSizeFor cfg sz want) := by
+  unfold growNextSizeFor
+  rw [hcap]
+  rcases hlad with rfl | rfl | rfl | rfl | rfl
+  · exact growTargetLoop_pow2_ladder (Or.inl rfl)
+  · exact growTargetLoop_pow2_ladder (Or.inr (Or.inl rfl))
+  · exact growTargetLoop_pow2_ladder (Or.inr (Or.inr (Or.inl rfl)))
+  · exact growTargetLoop_pow2_ladder (Or.inr (Or.inr (Or.inr (Or.inl rfl))))
+  · exact growTargetLoop_pow2_ladder (Or.inr (Or.inr (Or.inr (Or.inr rfl))))
+
 /-- Doubling inside the 16 KiB .. 256 KiB ladder stays on the ladder. -/
 theorem growNextSize_pow2_ladder {cfg : NurseryCfg} (hcap : effectiveCap cfg = 262144)
-    {sz : Nat} (hlad : IsPow2Ladder sz) : IsPow2Ladder (growNextSize cfg sz) := by
-  unfold IsPow2Ladder at hlad ⊢
-  unfold growNextSize
-  rw [hcap]
-  rcases hlad with rfl | rfl | rfl | rfl | rfl <;> decide
+    {sz : Nat} (hlad : IsPow2Ladder sz) : IsPow2Ladder (growNextSize cfg sz) :=
+  growNextSizeFor_pow2_ladder hcap hlad
 
-/-- Exact guard condition of `rt_acr_nursery_grow` (`src/xa_acr_runtime.aln:617-622`). -/
-def growGuardOk (cfg : NurseryCfg) (st : NurserySt) : Bool :=
+/-- Helper: `growTargetLoop` reaches at least `need2` whenever `need2 ≤ cap` and `target * 2^fuel ≥ need2`. -/
+theorem growTargetLoop_ge_need2 {target need2 cap fuel : Nat}
+    (hfit : need2 ≤ cap) (hreach : need2 ≤ target * (2 ^ fuel)) :
+    need2 ≤ growTargetLoop target need2 cap fuel := by
+  induction fuel generalizing target with
+  | zero =>
+    unfold growTargetLoop
+    simp only [Nat.pow_zero, Nat.mul_one] at hreach
+    split <;> omega
+  | succ f ih =>
+    unfold growTargetLoop
+    by_cases hcond : (decide (target < need2) && decide (target < cap)) = true
+    · simp only [hcond, ↓reduceIte]
+      have hreach' : need2 ≤ (target * 2) * (2 ^ f) := by
+        rw [Nat.mul_assoc, ← Nat.pow_succ']
+        exact hreach
+      exact ih hreach'
+    · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+      have hnot : ¬ (target < need2 ∧ target < cap) := by
+        intro ⟨h1, h2⟩
+        have ht : (decide (target < need2) && decide (target < cap)) = true := by simp [h1, h2]
+        exact hcond ht
+      split <;> omega
+
+/-- Any medium allocation with `want * 2 ≤ effectiveCap cfg` on a `size ≥ 16384` nursery jumps in ONE step
+    to `growNextSizeFor cfg size want ≥ want * 2` (so `want ≤ next / 2`, ending old-gen bypass). -/
+theorem growNextSizeFor_covers_medium {cfg : NurseryCfg} {size want : Nat}
+    (hsz : size ≥ 16384) (hfit : want * 2 ≤ effectiveCap cfg) :
+    want * 2 ≤ growNextSizeFor cfg size want := by
+  have hcap : effectiveCap cfg ≤ 262144 := effectiveCap_le_hardCap cfg
+  unfold growNextSizeFor
+  exact growTargetLoop_ge_need2 hfit (by have : 2 ^ 5 = 32 := rfl; rw [this]; omega)
+
+/-- Exact guard condition of `rt_acr_nursery_grow` (`src/xa_acr_runtime.aln`): allows unsandboxed normal
+    mode (`0`) and `xa-try` / `--lib` contained trap mode (`3`), and skips the `4 * nsSize` churn gate
+    when a medium request (`want ≠ 0`) explicitly exceeds `nsSize / 2`. -/
+def growGuardOk (cfg : NurseryCfg) (st : NurserySt) (want : Nat := 0) : Bool :=
   !st.exited &&
   st.preemptSuppress == 0 &&
   st.nsSize ≥ cfg.baseSize &&
   st.nsSize < effectiveCap cfg &&
-  st.gcBytesAlloc ≥ 4 * st.nsSize &&
-  cfg.sandboxMode == 0 &&
+  (want != 0 || st.gcBytesAlloc ≥ 4 * st.nsSize) &&
+  sandboxAllowsGrow cfg.sandboxMode &&
   cfg.workerAttached &&
   cfg.hasActorStack
 
 /-- `growGuardOk` is false whenever `preemptSuppress ≠ 0` (`TC+122904 != 0`). -/
-theorem growGuardOk_false_of_suppress (cfg : NurseryCfg) (st : NurserySt)
-    (h : st.preemptSuppress ≠ 0) : growGuardOk cfg st = false := by
+theorem growGuardOk_false_of_suppress (cfg : NurseryCfg) (st : NurserySt) (want : Nat := 0)
+    (h : st.preemptSuppress ≠ 0) : growGuardOk cfg st want = false := by
   unfold growGuardOk
   have hbeq : (st.preemptSuppress == 0) = false := by simp [h]
   simp [hbeq]
 
 /-- `growGuardOk` is false whenever `slabEnabled = false` (`SLAB=0`). -/
-theorem growGuardOk_false_of_slab_disabled (cfg : NurseryCfg) (st : NurserySt)
-    (h : cfg.slabEnabled = false) : growGuardOk cfg st = false := by
+theorem growGuardOk_false_of_slab_disabled (cfg : NurseryCfg) (st : NurserySt) (want : Nat := 0)
+    (h : cfg.slabEnabled = false) : growGuardOk cfg st want = false := by
   unfold growGuardOk
   rw [effectiveCap_zero_of_slab_disabled cfg h]
   simp
 
-/-- `growGuardOk` is false whenever `sandboxMode ≠ 0`. -/
-theorem growGuardOk_false_of_sandbox (cfg : NurseryCfg) (st : NurserySt)
-    (h : cfg.sandboxMode ≠ 0) : growGuardOk cfg st = false := by
-  unfold growGuardOk
-  have hbeq : (cfg.sandboxMode == 0) = false := by simp [h]
-  simp [hbeq]
+/-- `growGuardOk` is false whenever `sandboxMode` is a Tier-1 sandbox (`sandboxMode ≠ 0 ∧ sandboxMode ≠ 3`). -/
+theorem growGuardOk_false_of_sandbox (cfg : NurseryCfg) (st : NurserySt) (want : Nat := 0)
+    (h : cfg.sandboxMode ≠ 0 ∧ cfg.sandboxMode ≠ 3) : growGuardOk cfg st want = false := by
+  unfold growGuardOk sandboxAllowsGrow
+  have h0 : (cfg.sandboxMode == 0) = false := by simp [h.1]
+  have h3 : (cfg.sandboxMode == 3) = false := by simp [h.2]
+  simp [h0, h3]
 
 /-- `growGuardOk` is false once `nsSize ≥ effectiveCap cfg`. -/
-theorem growGuardOk_false_of_at_cap (cfg : NurseryCfg) (st : NurserySt)
-    (h : st.nsSize ≥ effectiveCap cfg) : growGuardOk cfg st = false := by
+theorem growGuardOk_false_of_at_cap (cfg : NurseryCfg) (st : NurserySt) (want : Nat := 0)
+    (h : st.nsSize ≥ effectiveCap cfg) : growGuardOk cfg st want = false := by
   unfold growGuardOk
   have hlt : ¬ (st.nsSize < effectiveCap cfg) := by omega
   simp [hlt]
 
-/-- `rt_acr_nursery_grow` transition (`src/xa_acr_runtime.aln:611-634`). -/
-def nurseryGrowStep (cfg : NurseryCfg) (st : NurserySt) (mmapOk : Bool) : NurserySt :=
-  if !growGuardOk cfg st || !mmapOk then st
+/-- `rt_acr_nursery_grow` transition (`src/xa_acr_runtime.aln`) for request size `want` (0 on ordinary GCs). -/
+def nurseryGrowStep (cfg : NurseryCfg) (st : NurserySt) (mmapOk : Bool) (want : Nat := 0) : NurserySt :=
+  if !growGuardOk cfg st want || !mmapOk then st
   else
-    let nextSz := growNextSize cfg st.nsSize
+    let nextSz := growNextSizeFor cfg st.nsSize want
     let newId := st.nextVmaId
     let st1 := if st.nsIsExt then unmapExtVma st st.nsVmaId
                else { st with madviseCount := st.madviseCount + 1 }
@@ -413,7 +532,7 @@ def nurseryGrowStep (cfg : NurseryCfg) (st : NurserySt) (mmapOk : Bool) : Nurser
       nsSize := nextSz
       liveExtVmas := newId :: st1.liveExtVmas }
 
-/-- `xa-air-rt-w1s-acr-grow-young` trigger (`src/xa_air_rt_w1_sys_gc_b.aln:356-357`). -/
+/-- `xa-air-rt-w1s-acr-grow-young` trigger (`src/xa_air_rt_w1_sys_gc_b.aln`). -/
 def growYoungTrigger (st : NurserySt) (altS : Nat) (majReq : Nat) : Bool :=
   altS == 0 &&
   st.nsSize ≥ 16384 &&
@@ -436,10 +555,12 @@ theorem growYoungTrigger_false_of_small_used (st : NurserySt) (altS : Nat)
   have h2 : ¬ (0 ≥ st.nsSize / 2) := by omega
   simp [h1, h2]
 
-/-- `xa-air-rt-w1s-acr-grow-young` step (`src/xa_air_rt_w1_sys_gc_b.aln:354-360`). -/
+/-- `xa-air-rt-w1s-acr-grow-young` step (`src/xa_air_rt_w1_sys_gc_b.aln`): forwards `want = majReq`
+    when `majReq ∈ [nsSize / 2, majReqGrowCap]` (0 otherwise) to `nurseryGrowStep`. -/
 def growYoungStep (cfg : NurseryCfg) (st : NurserySt) (altS : Nat) (majReq : Nat)
     (mmapOk : Bool) : NurserySt :=
-  if growYoungTrigger st altS majReq then nurseryGrowStep cfg st mmapOk else st
+  let want := if majReq ≥ st.nsSize / 2 && majReq ≤ majReqGrowCap then majReq else 0
+  if growYoungTrigger st altS majReq then nurseryGrowStep cfg st mmapOk want else st
 
 /-- One minor or major GC cycle (`rt_gc_entry` followed by `xa-air-rt-w1s-acr-grow-young`). -/
 def gcEntryStep (cfg : NurseryCfg) (st : NurserySt) (altS : Nat) (majReq : Nat)
@@ -615,7 +736,7 @@ structure VmaCoreInv (cfg : NurseryCfg) (st : NurserySt) : Prop where
   extClean : st.exited = false → st.nsIsExt = true →
     st.nsVmaId ≥ 1 ∧ st.nsVmaId < st.nextVmaId ∧ st.liveExtVmas = [st.nsVmaId] ∧
     cfg.baseSize ≤ st.nsSize ∧ st.nsSize ≤ effectiveCap cfg ∧
-    cfg.slabEnabled = true ∧ cfg.sandboxMode = 0 ∧ st.nsVmaId ∉ st.unmappedSet
+    cfg.slabEnabled = true ∧ (cfg.sandboxMode = 0 ∨ cfg.sandboxMode = 3) ∧ st.nsVmaId ∉ st.unmappedSet
   unmappedBounds : ∀ x ∈ st.unmappedSet, 1 ≤ x ∧ x < st.nextVmaId
   unmappedNodup : st.unmappedSet.Nodup
   zeroDoubleUnmap : st.doubleUnmapCount = 0
@@ -682,34 +803,35 @@ theorem gcEntryStep_suppressed_no_grow (cfg : NurseryCfg) (st : NurserySt)
   split
   · rfl
   · unfold growYoungStep nurseryGrowStep
-    rw [growGuardOk_false_of_suppress cfg st hsup]
+    dsimp only
+    rw [growGuardOk_false_of_suppress cfg st _ hsup]
     split <;> simp
 
 /-- `nurseryGrowStep` preserves `VmaCoreInv` whenever the actor is not parked. -/
-theorem nurseryGrowStep_preserves_core (cfg : NurseryCfg) (st : NurserySt) (ok : Bool)
+theorem nurseryGrowStep_preserves_core (cfg : NurseryCfg) (st : NurserySt) (ok : Bool) (want : Nat := 0)
     (hcfg : CfgOk cfg) (hinv : VmaCoreInv cfg st) (hnp : st.parked = false) :
-    VmaCoreInv cfg (nurseryGrowStep cfg st ok) := by
+    VmaCoreInv cfg (nurseryGrowStep cfg st ok want) := by
   unfold nurseryGrowStep
-  by_cases hg : !growGuardOk cfg st || !ok
+  by_cases hg : !growGuardOk cfg st want || !ok
   · simp [hg]; exact hinv
   · simp only [hg, Bool.false_eq_true, ↓reduceIte]
-    have hguard : growGuardOk cfg st = true := by
-      cases h1 : growGuardOk cfg st <;> cases ok <;> simp_all
+    have hguard : growGuardOk cfg st want = true := by
+      cases h1 : growGuardOk cfg st want <;> cases ok <;> simp_all
     have hnotEx : st.exited = false := by
       unfold growGuardOk at hguard; cases he : st.exited <;> simp_all
     have hbaseLe : cfg.baseSize ≤ st.nsSize := by
       unfold growGuardOk at hguard; simp_all
     have hltCap : st.nsSize < effectiveCap cfg := by
       unfold growGuardOk at hguard; simp_all
-    have hsb : cfg.sandboxMode = 0 := by
-      unfold growGuardOk at hguard; simp_all
+    have hsb : cfg.sandboxMode = 0 ∨ cfg.sandboxMode = 3 := by
+      unfold growGuardOk sandboxAllowsGrow at hguard; simp_all
     have hslab : cfg.slabEnabled = true := by
       cases hs : cfg.slabEnabled
       · have h0 := effectiveCap_zero_of_slab_disabled cfg hs; omega
       · rfl
     have hpos : st.nsSize > 0 := by unfold CfgOk baseDefault at hcfg; omega
-    have hnextGt : st.nsSize < growNextSize cfg st.nsSize := growNextSize_gt hpos hltCap
-    have hnextLe : growNextSize cfg st.nsSize ≤ effectiveCap cfg := growNextSize_le_cap cfg st.nsSize
+    have hnextGt : st.nsSize < growNextSizeFor cfg st.nsSize want := growNextSizeFor_gt hpos hltCap
+    have hnextLe : growNextSizeFor cfg st.nsSize want ≤ effectiveCap cfg := growNextSizeFor_le_cap cfg st.nsSize want
     have hnotComp : st.compactDetached = false := by
       cases hc : st.compactDetached
       · rfl
@@ -756,10 +878,10 @@ theorem nurseryGrowStep_preserves_core (cfg : NurseryCfg) (st : NurserySt) (ok :
       · intro hc; simp [unmapExtVma, hnotComp] at hc
 
 /-- `nurseryGrowStep` preserves `preemptSuppress` and `parked`. -/
-theorem nurseryGrowStep_preserves_meta (cfg : NurseryCfg) (st : NurserySt) (ok : Bool) :
-    (nurseryGrowStep cfg st ok).preemptSuppress = st.preemptSuppress ∧
-    (nurseryGrowStep cfg st ok).parked = st.parked ∧
-    (nurseryGrowStep cfg st ok).exited = st.exited := by
+theorem nurseryGrowStep_preserves_meta (cfg : NurseryCfg) (st : NurserySt) (ok : Bool) (want : Nat := 0) :
+    (nurseryGrowStep cfg st ok want).preemptSuppress = st.preemptSuppress ∧
+    (nurseryGrowStep cfg st ok want).parked = st.parked ∧
+    (nurseryGrowStep cfg st ok want).exited = st.exited := by
   unfold nurseryGrowStep
   split
   · exact ⟨rfl, rfl, rfl⟩
@@ -774,10 +896,13 @@ theorem gcEntryStep_preserves_core (cfg : NurseryCfg) (st : NurserySt)
   cases hex : st.exited
   · simp only [Bool.false_eq_true, ↓reduceIte]
     unfold growYoungStep
+    dsimp only
     have hcore : VmaCoreInv cfg (if growYoungTrigger st altS majReq
-                                 then nurseryGrowStep cfg st ok else st) := by
+                                 then nurseryGrowStep cfg st ok
+                                   (if majReq ≥ st.nsSize / 2 && majReq ≤ majReqGrowCap then majReq else 0)
+                                 else st) := by
       split
-      · exact nurseryGrowStep_preserves_core cfg st ok hcfg hinv hnp
+      · exact nurseryGrowStep_preserves_core cfg st ok _ hcfg hinv hnp
       · exact hinv
     exact ⟨hcore.nextIdPos, hcore.exitedClean, hcore.inSlotClean, hcore.extClean,
            hcore.unmappedBounds, hcore.unmappedNodup, hcore.zeroDoubleUnmap,
@@ -794,8 +919,10 @@ theorem gcEntryStep_preserves_inv (cfg : NurseryCfg) (st : NurserySt)
   cases hex : st.exited
   · simp only [Bool.false_eq_true, ↓reduceIte]
     unfold growYoungStep
+    dsimp only
     split
     · have hm := nurseryGrowStep_preserves_meta cfg st ok
+        (if majReq ≥ st.nsSize / 2 && majReq ≤ majReqGrowCap then majReq else 0)
       intro _; rw [hm.1]; exact hinv.suppressClean hex
     · intro _; exact hinv.suppressClean hex
   · intro h; simp [hex] at h
@@ -1062,8 +1189,8 @@ theorem parkEvacWithoutSuppress_leaks_vma_and_defeats_detach (cfg : NurseryCfg) 
     unfold growYoungTrigger
     have h1 : st.used ≥ st.nsSize / 2 := by rw [hin.2.1]; exact husedLo
     simp [hszGe16K, h1]
-  have hguard : growGuardOk cfg st = true := by
-    unfold growGuardOk
+  have hguard : growGuardOk cfg st 0 = true := by
+    unfold growGuardOk sandboxAllowsGrow
     rw [hin.2.1]
     simp [hnotEx, hsup0, hcapGt, halloc, hsb, hw, hstk]
   unfold parkEvacWithoutSuppress
@@ -1071,8 +1198,9 @@ theorem parkEvacWithoutSuppress_leaks_vma_and_defeats_detach (cfg : NurseryCfg) 
              bne_self_eq_false, Bool.or_self, Bool.false_eq_true, Bool.false_and, ↓reduceIte,
              husedPos, decide_true, Bool.true_or]
   unfold gcEntryStep growYoungStep
-  simp only [hnotEx, Bool.false_eq_true, ↓reduceIte, htrig]
-  unfold nurseryGrowStep
+  have hwant0 : (if (0 ≥ cfg.baseSize / 2 && 0 ≤ majReqGrowCap) then 0 else 0) = 0 := by split <;> rfl
+  simp only [hnotEx, Bool.false_eq_true, ↓reduceIte, htrig, hin.2.1, hwant0]
+  unfold nurseryGrowStep growNextSize
   simp only [hguard, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hnotExt, hin.2.1,
              hin.2.2]
   simp
@@ -1348,9 +1476,10 @@ theorem nursery_disabled_when_slab_zero (cfg : NurseryCfg) (acts : List NurseryA
   · have hcl := hinv.core.exitedClean hex
     exact ⟨hcl.1, hcl.2.2.2.1⟩
 
-/-- Headline P1-3: When `sandboxMode ≠ 0`, no trace can ever allocate an external nursery. -/
+/-- Headline P1-3: Under any Tier-1 sandbox (`sandboxMode ≠ 0 ∧ sandboxMode ≠ 3`, i.e. modes 1/2),
+    no trace can ever allocate an external nursery (mode 0 and mode 3 `xa-try` / `--lib` are unsandboxed). -/
 theorem nursery_disabled_when_sandbox_nonzero (cfg : NurseryCfg) (acts : List NurseryAct)
-    (hcfg : CfgOk cfg) (hsb : cfg.sandboxMode ≠ 0) :
+    (hcfg : CfgOk cfg) (hsb : cfg.sandboxMode ≠ 0 ∧ cfg.sandboxMode ≠ 3) :
     let st := runNursery cfg (NurserySt.init cfg) acts
     st.nsIsExt = false ∧ st.liveExtVmas = [] := by
   have hinv := runNursery_preserves_inv cfg acts hcfg
@@ -1359,7 +1488,9 @@ theorem nursery_disabled_when_sandbox_nonzero (cfg : NurseryCfg) (acts : List Nu
   · cases hext : (runNursery cfg (NurserySt.init cfg) acts).nsIsExt
     · exact ⟨rfl, (hinv.core.inSlotClean hex hext).2.2⟩
     · have hc := hinv.core.extClean hex hext
-      exact absurd hc.2.2.2.2.2.2.1 hsb
+      rcases hc.2.2.2.2.2.2.1 with h0 | h3
+      · exact absurd h0 hsb.1
+      · exact absurd h3 hsb.2
   · have hcl := hinv.core.exitedClean hex
     exact ⟨hcl.1, hcl.2.2.2.1⟩
 
@@ -1437,10 +1568,12 @@ theorem nursery_default_pow2_ladder (acts : List NurseryAct) :
         · have hne : s.exited = false := by cases h : s.exited <;> simp_all
           simp only [hne, Bool.false_eq_true, ↓reduceIte] at hnotEx ⊢
           unfold growYoungStep nurseryGrowStep
+          dsimp only
+          generalize (if (decide (0 ≥ s.nsSize / 2) && decide (0 ≤ majReqGrowCap)) = true then 0 else 0) = w
           split
           · split
             · exact hlad hne
-            · cases s.nsIsExt <;> exact growNextSize_pow2_ladder effectiveCap_default (hlad hne)
+            · cases s.nsIsExt <;> exact growNextSizeFor_pow2_ladder effectiveCap_default (hlad hne)
           · exact hlad hne
     | majorGc altS req ok =>
       dsimp only [nurseryStep] at hnotEx ⊢
@@ -1454,10 +1587,12 @@ theorem nursery_default_pow2_ladder (acts : List NurseryAct) :
         · have hne : s.exited = false := by cases h : s.exited <;> simp_all
           simp only [hne, Bool.false_eq_true, ↓reduceIte] at hnotEx ⊢
           unfold growYoungStep nurseryGrowStep
+          dsimp only
+          generalize (if (decide (req ≥ s.nsSize / 2) && decide (req ≤ majReqGrowCap)) = true then req else 0) = w
           split
           · split
             · exact hlad hne
-            · cases s.nsIsExt <;> exact growNextSize_pow2_ladder effectiveCap_default (hlad hne)
+            · cases s.nsIsExt <;> exact growNextSizeFor_pow2_ladder effectiveCap_default (hlad hne)
           · exact hlad hne
     | parkEvac ok =>
       dsimp only [nurseryStep] at hnotEx ⊢
@@ -5202,16 +5337,29 @@ theorem wit_nursery_power_of_two_ladder_and_cap :
     st.unmappedSet = [3, 2, 1] ∧ st.doubleUnmapCount = 0 ∧ st.madviseCount = 1 := by
   decide
 
-/-- Witness 3: `SLAB=0` and `sandboxMode = 2` prevent any external VMA allocation on the same workload. -/
+/-- Witness 3: `SLAB=0` and Tier-1 sandboxes (`sandboxMode = 1`, `2`) prevent any external VMA
+    allocation, while `sandboxMode = 3` (`xa-try` / `--lib`) grows normally, and medium requests
+    (`24,608 B`, `32,800 B`) jump directly in ONE step to `65,536 B` and `131,072 B` even at `gcBytesAlloc = 0`. -/
 theorem wit_nursery_slab_zero_and_sandbox_disable :
     let acts : List NurseryAct :=
       [ .alloc 16384 true false, .alloc 65536 false false, .minorGc 0 true ]
     let stNoSlab := runNursery { defaultCfg with slabEnabled := false }
       (NurserySt.init { defaultCfg with slabEnabled := false }) acts
+    let stSb1 := runNursery { defaultCfg with sandboxMode := 1 }
+      (NurserySt.init { defaultCfg with sandboxMode := 1 }) acts
     let stSandbox := runNursery { defaultCfg with sandboxMode := 2 }
       (NurserySt.init { defaultCfg with sandboxMode := 2 }) acts
+    let cfgTry : NurseryCfg := { defaultCfg with sandboxMode := 3 }
+    let stTry24k := runNursery cfgTry (NurserySt.init cfgTry) [ .majorGc 0 24608 true ]
+    let stTry32k := runNursery cfgTry (NurserySt.init cfgTry) [ .majorGc 0 32800 true ]
+    let cfgGc64k : NurseryCfg := { defaultCfg with sandboxMode := 3, mainNurserySize := 65536 }
+    let stGc64k := runNursery cfgGc64k (NurserySt.init cfgGc64k) [ .majorGc 0 32800 true ]
     stNoSlab.nsIsExt = false ∧ stNoSlab.liveExtVmas = [] ∧ stNoSlab.nsSize = 16384 ∧
-    stSandbox.nsIsExt = false ∧ stSandbox.liveExtVmas = [] ∧ stSandbox.nsSize = 16384 := by
+    stSb1.nsIsExt = false ∧ stSb1.liveExtVmas = [] ∧ stSb1.nsSize = 16384 ∧
+    stSandbox.nsIsExt = false ∧ stSandbox.liveExtVmas = [] ∧ stSandbox.nsSize = 16384 ∧
+    stTry24k.nsIsExt = true ∧ stTry24k.nsSize = 65536 ∧
+    stTry32k.nsIsExt = true ∧ stTry32k.nsSize = 131072 ∧
+    stGc64k.nsIsExt = true ∧ stGc64k.nsSize = 65536 := by
   decide
 
 /-- Witness 4 (Non-vacuous instantiation of P1 live vs pre-R2 negative control):

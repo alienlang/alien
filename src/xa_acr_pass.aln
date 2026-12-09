@@ -1380,15 +1380,65 @@
            (equal lbl "rt_b_error")
            (equal lbl "rt_unwind_return"))))
 
+;; Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
+(def- xa-acr-p-skip-hex (s i n)
+  (if (>= i n)
+    i
+    (let ((c (char-code-at s i)))
+      (if (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102)))
+        (xa-acr-p-skip-hex s (+ i 1) n)
+        i))))
+
+;; Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
+(def- xa-acr-p-skip-digits (s i n)
+  (if (>= i n)
+    i
+    (let ((c (char-code-at s i)))
+      (if (and (>= c 48) (<= c 57))
+        (xa-acr-p-skip-digits s (+ i 1) n)
+        i))))
+
+;; True iff `s` matches `tag` starting at byte offset `off`.
+(def- xa-acr-p-match-at-p (s off tag)
+  (let ((n (len s))
+        (m (len tag)))
+    (and (>= off 0) (>= n (+ off m)) (equal (sub s off (+ off m)) tag))))
+
+;; True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
+;; `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
+(def- xa-acr-p-obj-lbl-p (s tag)
+  (if (not (stringp s))
+    nil
+    (let ((n (len s)))
+      (cond
+        ((xa-acr-p-starts-with-p s tag) t)
+        ((and (xa-acr-p-starts-with-p s "std_") (xa-acr-p-match-at-p s 4 tag)) t)
+        ((and (> n 3) (xa-acr-p-starts-with-p s "_p"))
+         (let ((e (xa-acr-p-skip-digits s 2 n)))
+           (and (> e 2) (< e n) (fx= (char-code-at s e) 95) (xa-acr-p-match-at-p s (+ e 1) tag))))
+        ((and (> n 2) (fx= (char-code-at s 0) 111))
+         (let ((e1 (xa-acr-p-skip-hex s 1 n)))
+           (if (and (> e1 1) (< e1 n) (fx= (char-code-at s e1) 95))
+             (or (xa-acr-p-match-at-p s (+ e1 1) tag)
+                 (let ((e2 (xa-acr-p-skip-digits s (+ e1 1) n)))
+                   (and (> e2 (+ e1 1)) (< e2 n) (fx= (char-code-at s e2) 95)
+                        (xa-acr-p-match-at-p s (+ e2 1) tag))))
+             nil)))
+        (t nil)))))
+
+;; True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
+(def- xa-acr-p-jtbl-lbl-p (s)
+  (xa-acr-p-obj-lbl-p s "xjtbl_"))
+
 ;; Update jump-table register tracking state across one non-terminating instruction using a strict
 ;; whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 (def- xa-acr-cfg-step-jtbl (op ins jst)
   (cond
-    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* table base load and preserve its table label.
+    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* / <objpfx>xjtbl_* table base load and preserve its table label.
     ((fx= op 15)
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
-       (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl "xjtbl_")) (list 'lea r lbl) nil)))
+       (if (xa-acr-p-jtbl-lbl-p lbl) (list 'lea r lbl) nil)))
     ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
     ((fx= op 44)
      (let ((dst (nth 1 ins))
@@ -1592,6 +1642,13 @@
     ((xa-acr-p-starts-with-p (car lbls) pfx) t)
     (t (xa-acr-cfg-lbls-has-pfx-p (cdr lbls) pfx))))
 
+;; True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
+(def- xa-acr-cfg-lbls-has-obj-tag-p (lbls tag)
+  (cond
+    ((null lbls) nil)
+    ((xa-acr-p-obj-lbl-p (car lbls) tag) t)
+    (t (xa-acr-cfg-lbls-has-obj-tag-p (cdr lbls) tag))))
+
 ;; Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
 ;; contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
 (def- xa-acr-cfg-scan-local-jtbl (raw-vec i nb acc)
@@ -1599,9 +1656,9 @@
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
       (cond
-        ((xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
+        ((xa-acr-cfg-lbls-has-obj-tag-p lbls "xjta_")
          (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb (cons i acc)))
-        ((xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_")
+        ((xa-acr-cfg-lbls-has-obj-tag-p lbls "xjtd_")
          (reverse (cons i acc)))
         ((xa-acr-cfg-lbls-has-pfx-p lbls ".Lswdr_")
          (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb acc))
@@ -1612,8 +1669,8 @@
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
-              (xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_"))
+      (if (or (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjta_")
+              (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjtd_"))
         (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb (cons i acc))
         (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb acc)))))
 
@@ -1631,7 +1688,7 @@
       (cond
         ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
          (xa-acr-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
-        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it)) (xa-acr-p-starts-with-p (nth 1 it) "xjtbl_"))
+        ((and (fx= op 0) (pairp (cdr it)) (xa-acr-p-jtbl-lbl-p (nth 1 it)))
          (xa-acr-extract-jtbls (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc)))
         (t
          (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
@@ -1726,8 +1783,8 @@
   (cond
     ((null lbls) nil)
     ((and (not (xa-acr-cfg-local-lbl-p (car lbls)))
-          (not (xa-acr-p-starts-with-p (car lbls) "xjta_"))
-          (not (xa-acr-p-starts-with-p (car lbls) "xjtd_")))
+          (not (xa-acr-p-obj-lbl-p (car lbls) "xjta_"))
+          (not (xa-acr-p-obj-lbl-p (car lbls) "xjtd_")))
      t)
     (t (xa-acr-cfg-lbls-global-p (cdr lbls)))))
 
@@ -1781,8 +1838,8 @@
   (if (fx>= i nb)
     t
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (and (or (xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
-                   (xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_"))
+      (if (and (or (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjta_")
+                   (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjtd_"))
                (not (xa-sb-has-p i has-in)))
         (error (xa-cat4 "acr-cfg: unclaimed jump-table target in " fn-name " at block " (str i)))
         (xa-acr-cfg-check-jtbl-covered raw-vec (fx+ i 1) nb has-in fn-name)))))

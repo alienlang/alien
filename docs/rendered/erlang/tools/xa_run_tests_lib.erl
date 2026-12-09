@@ -996,6 +996,7 @@ xrt_wave1_lib_jobs_b() ->
         pkg_job("lib-binfmt-test", ["binfmt"]),
         pkg_job("lib-bpe-test", ["bpe"]),
         pkg_job("lib-audio-test", ["audio"]),
+        pkg_job("lib-audio-rt-test", ["audio_rt"]),
         pkg_job("lib-ot-test", ["ot"]),
         pkg_job("lib-tsdb-test", ["tsdb"]),
         pkg_job("lib-cp-test", ["cp"]),
