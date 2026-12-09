@@ -30,7 +30,8 @@
     ((equal rtn "rt_fbip_f64_vec_set") 'f64)
     ((equal rtn "rt_fbip_i32_vec_set") 'i32)
     ((equal rtn "rt_fbip_f32_vec_set") 'f32)
-    ((equal rtn "rt_fbip_u8_vec_set") 'u8)
+    ((or (equal rtn "rt_fbip_u8_vec_set") (equal rtn "rt_fbip_u8_vec_set_u16")
+         (equal rtn "rt_fbip_u8_vec_set_u32") (equal rtn "rt_fbip_u8_vec_set_u56")) 'u8)
     ((string-eq-at rtn 0 "rt_fbip_strbuf_push_") 'strbuf)
     (t nil)))
 
