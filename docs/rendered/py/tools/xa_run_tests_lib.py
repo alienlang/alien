@@ -174,6 +174,7 @@ def xa_run_tests_lib__xrt_fmt_check_bench_files() -> list[str]:
         "bench/media/gen_divergences.aln",
         "bench/media/classify.aln",
         "bench/media/gen_charts.aln",
+        "bench/media/w4_deflate_bench.aln",
         "bench/verify/media/check-media-extraction.aln",
         "bench/raft/run.aln",
         "bench/raft/driver.aln",
