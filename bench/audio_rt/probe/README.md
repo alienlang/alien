@@ -17,9 +17,15 @@ build/alien-run --lib-dir lib bench/audio_rt/probe/run_probe.aln --iters 10000
 
 ## Observed Re-Measurements (x86-64 Linux, 3 runs, `1,000,000` calls of 128 frames)
 
-| Variant | First call (us / minflt) | Steady per call (ns) | Steady minflt | Trampoline (`box_f64` / `syscall`) |
-| --- | --- | --- | --- | --- |
-| `arg_f64` (`gain_arg.aln`) | 34.1-76.3 / 11 | 136.5-173.7 | 1,024 (4 MiB nursery) | yes / yes |
-| `const_gain` (`gain_const.aln`) | 38.0-65.8 / 10 | 134.4-139.4 | 0 | no / yes |
+- **`arg_f64` (`gain_arg.aln`):**
+  - **First call (us / minflt):** 34.1-76.3 / 11
+  - **Steady per call (ns):** 136.5-173.7
+  - **Steady minflt:** 1,024 (4 MiB nursery)
+  - **Trampoline (`box_f64` / `syscall`):** yes / yes
+- **`const_gain` (`gain_const.aln`):**
+  - **First call (us / minflt):** 38.0-65.8 / 10
+  - **Steady per call (ns):** 134.4-139.4
+  - **Steady minflt:** 0
+  - **Trampoline (`box_f64` / `syscall`):** no / yes
 
 These figures are development-host measurements explaining the motivation for the standalone `audio_rt` ADSP IR pipeline; they are not real-time audio headline benchmarks.
