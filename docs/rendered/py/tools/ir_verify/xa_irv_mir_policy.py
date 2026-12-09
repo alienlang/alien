@@ -1085,6 +1085,10 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             return 2
         elif al_equal(nm, "rt_b_at"):
             return 2
+        elif al_equal(nm, "rt_b_adler32_combine"):
+            return 3
+        elif al_equal(nm, "rt_b_adler32_update"):
+            return 4
         else:
             return -1
     elif al_equal(__xar_case_k, 98):
@@ -1099,6 +1103,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_sha512") or
             al_equal(nm, "rt_b_bytes_sha384") or
             al_equal(nm, "rt_b_bytes_sha1") or
+            al_equal(nm, "rt_b_bytes_hmac_sha256_init") or
             al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
@@ -1116,7 +1121,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_scan_atom") or
             al_equal(nm, "rt_b_bytes_find_html_special") or
             al_equal(nm, "rt_b_bytes_aes128_ecb_block") or
-            al_equal(nm, "rt_b_bytes_hmac_sha1")):
+            al_equal(nm, "rt_b_bytes_hmac_sha1") or
+            al_equal(nm, "rt_b_bytes_hmac_sha256_mac")):
             return 2
         elif (al_equal(nm, "rt_b_bytes_patch_u32") or
             al_equal(nm, "rt_b_bytes_write_file") or
@@ -1168,7 +1174,10 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_cdar") or
             al_equal(nm, "rt_b_char_code")):
             return 1
-        elif (al_equal(nm, "rt_b_crc32c_str") or al_equal(nm, "rt_b_crc32c_u8_vec")):
+        elif (al_equal(nm, "rt_b_crc32c_str") or
+            al_equal(nm, "rt_b_crc32c_u8_vec") or
+            al_equal(nm, "rt_b_crc32_ieee_str") or
+            al_equal(nm, "rt_b_crc32_ieee_u8_vec")):
             return 4
         else:
             return -1
