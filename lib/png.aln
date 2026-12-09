@@ -18,6 +18,7 @@
 
   (import result :as res)
   (import image :as img)
+  (import png_geom :as pg)
   (import png_zlib :as pz)
   (import png_filter :as pf)
   (import png_enc :as enc)
@@ -55,15 +56,8 @@
          (fx= (byte s 0) 137) (fx= (byte s 1) 80) (fx= (byte s 2) 78) (fx= (byte s 3) 71)
          (fx= (byte s 4) 13) (fx= (byte s 5) 10) (fx= (byte s 6) 26) (fx= (byte s 7) 10)))
 
-  ;; True iff (color-type, bit-depth) is a valid PNG combination per ISO/IEC 15948.
-  (def- valid-ct-bd? ((ct i64) (bd i64)) -> bool
-    (cond
-      ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
-      ((fx= ct 2) (or (fx= bd 8) (fx= bd 16)))
-      ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
-      ((fx= ct 4) (or (fx= bd 8) (fx= bd 16)))
-      ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
-      (t nil)))
+  ;; True iff (color-type, bit-depth) is a valid PNG combination per ISO/IEC 15948 (delegates to png_geom).
+  (def- valid-ct-bd? ((ct i64) (bd i64)) -> bool (pg/valid-ct-bd? ct bd))
 
   ;; Output channel count for color-type and whether tRNS is present.
   (def- out-channels ((ct i64) (has-trns bool)) -> i64

@@ -1,0 +1,148 @@
+;;; lib/png_geom.aln -- Pure integer PNG scanline geometry, Adam7 scatter arithmetic, and branchless Paeth predictor.
+;;;
+;;; Zero imports, zero allocations, division-free, and pool-free (builds on x86-64, AArch64, and wasm32).
+;;; Extracted directly into Lean 4 (`bench/verify/media/MediaExtracted.lean`) and proved in
+;;; `bench/verify/media/MediaProofs.lean` (obligations P1-P3 of `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` Section 8.2).
+
+(module png_geom
+  (export valid-ct-bd? raw-channels raw-row-bytes filter-bpp png-expected-bytes
+          a7-x0 a7-y0 a7-dx a7-dy a7-kx a7-ky a7-pass-w a7-pass-h
+          a7-dst-x a7-dst-y a7-scatter-offset a7-pass-row-start a7-pixel-step
+          paeth)
+
+  ;; True for the 15 (color-type, bit-depth) pairs allowed by ISO/IEC 15948.
+  (def valid-ct-bd? ((ct i64) (bd i64)) -> bool
+    (cond
+      ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
+      ((or (fx= ct 2) (fx= ct 4) (fx= ct 6)) (or (fx= bd 8) (fx= bd 16)))
+      (t nil)))
+
+  ;; Number of raw samples per pixel for a PNG color type.
+  (def raw-channels ((ct i64)) -> i64
+    (cond ((or (fx= ct 0) (fx= ct 3)) 1) ((fx= ct 2) 3) ((fx= ct 4) 2) (t 4)))
+
+  ;; Raw unfiltered byte width ceil(w * channels * bd / 8) for a scanline of w pixels.
+  (def raw-row-bytes ((w i64) (ct i64) (bd i64)) -> i64
+    (fxshr (fx+ (fx* (fx* w (raw-channels ct)) bd) 7) 3))
+
+  ;; PNG filter byte stride max(1, ceil(channels * bd / 8)).
+  (def filter-bpp ((ct i64) (bd i64)) -> i64
+    (let ((b (fxshr (fx+ (fx* (raw-channels ct) bd) 7) 3)))
+      (if (fx< b 1) 1 b)))
+
+  ;; Filtered scanline byte width 1 + ceil(w * channels * bd / 8) including the leading filter byte.
+  (def- row-span ((w i64) (ct i64) (bd i64)) -> i64
+    (fx+ 1 (raw-row-bytes w ct bd)))
+
+  ;; Returns h * rb when at most 2 GiB (2^31), else -1, keeping every intermediate product below 2^60.
+  (def- capped-product ((h i64) (rb i64)) -> i64
+    (cond
+      ((fx> rb 2147483648) -1)
+      ((fx<= h 268435456) (if (fx> (fx* h rb) 2147483648) -1 (fx* h rb)))
+      ((fx>= rb 8) -1)
+      ((fx> (fx* h rb) 2147483648) -1)
+      (t (fx* h rb))))
+
+  ;; Adam7 pass starting x coordinate for pass p in 0..6.
+  (def a7-x0 ((p i64)) -> i64
+    (cond ((fx= p 1) 4) ((fx= p 3) 2) ((fx= p 5) 1) (t 0)))
+
+  ;; Adam7 pass starting y coordinate for pass p in 0..6.
+  (def a7-y0 ((p i64)) -> i64
+    (cond ((fx= p 2) 4) ((fx= p 4) 2) ((fx= p 6) 1) (t 0)))
+
+  ;; Adam7 pass horizontal stride for pass p in 0..6.
+  (def a7-dx ((p i64)) -> i64
+    (cond ((or (fx= p 0) (fx= p 1)) 8) ((or (fx= p 2) (fx= p 3)) 4) ((or (fx= p 4) (fx= p 5)) 2) (t 1)))
+
+  ;; Adam7 pass vertical stride for pass p in 0..6.
+  (def a7-dy ((p i64)) -> i64
+    (cond ((or (fx= p 0) (fx= p 1) (fx= p 2)) 8) ((or (fx= p 3) (fx= p 4)) 4) (t 2)))
+
+  ;; Base-2 logarithm of Adam7 horizontal stride for pass p in 0..6.
+  (def a7-kx ((p i64)) -> i64
+    (cond ((or (fx= p 0) (fx= p 1)) 3) ((or (fx= p 2) (fx= p 3)) 2) ((or (fx= p 4) (fx= p 5)) 1) (t 0)))
+
+  ;; Base-2 logarithm of Adam7 vertical stride for pass p in 0..6.
+  (def a7-ky ((p i64)) -> i64
+    (cond ((or (fx= p 0) (fx= p 1) (fx= p 2)) 3) ((or (fx= p 3) (fx= p 4)) 2) (t 1)))
+
+  ;; Computes ceil((n - start) / 2^k) when n > start (with add = 2^k - 1), else 0.
+  (def- dim ((n i64) (start i64) (k i64) (add i64)) -> i64
+    (if (fx<= n start) 0 (fxshr (fx+ (fx- n start) add) k)))
+
+  ;; Number of pixels per row in Adam7 pass p for an image of width w.
+  (def a7-pass-w ((w i64) (p i64)) -> i64
+    (dim w (a7-x0 p) (a7-kx p) (fx- (a7-dx p) 1)))
+
+  ;; Number of rows in Adam7 pass p for an image of height h.
+  (def a7-pass-h ((h i64) (p i64)) -> i64
+    (dim h (a7-y0 p) (a7-ky p) (fx- (a7-dy p) 1)))
+
+  ;; Destination x coordinate of pass-p pixel column px.
+  (def a7-dst-x ((p i64) (px i64)) -> i64
+    (fx+ (a7-x0 p) (fx* px (a7-dx p))))
+
+  ;; Destination y coordinate of pass-p pixel row py.
+  (def a7-dst-y ((p i64) (py i64)) -> i64
+    (fx+ (a7-y0 p) (fx* py (a7-dy p))))
+
+  ;; Byte offset of pass-p pixel (px, py) in a contiguous raster of width w and out-bpp bytes per pixel.
+  (def a7-scatter-offset ((w i64) (out-bpp i64) (p i64) (px i64) (py i64)) -> i64
+    (fx* (fx+ (fx* (a7-dst-y p py) w) (a7-dst-x p px)) out-bpp))
+
+  ;; Byte offset of column 0 of pass-p row py in a contiguous raster of width w and out-bpp bytes per pixel.
+  (def a7-pass-row-start ((w i64) (out-bpp i64) (p i64) (py i64)) -> i64
+    (a7-scatter-offset w out-bpp p 0 py))
+
+  ;; Horizontal destination byte step between consecutive pixels of Adam7 pass p.
+  (def a7-pixel-step ((out-bpp i64) (p i64)) -> i64
+    (fx* (a7-dx p) out-bpp))
+
+  ;; Filtered byte count of one Adam7 pass (0 when empty), or -1 if above 2 GiB.
+  (def- a7-term ((w i64) (h i64) (ct i64) (bd i64) (x0 i64) (kx i64) (ax i64) (y0 i64) (ky i64) (ay i64)) -> i64
+    (if (or (fx= (dim w x0 kx ax) 0) (fx= (dim h y0 ky ay) 0))
+      0
+      (capped-product (dim h y0 ky ay) (row-span (dim w x0 kx ax) ct bd))))
+
+  ;; Adds a pass byte count to the running total, returning -1 once either is -1 or the sum exceeds 2 GiB.
+  (def- acc-step ((acc i64) (term i64)) -> i64
+    (cond
+      ((or (fx< acc 0) (fx< term 0)) -1)
+      ((fx> (fx+ acc term) 2147483648) -1)
+      (t (fx+ acc term))))
+
+  ;; Unrolled sum of filtered byte counts across all seven Adam7 passes, capped at 2 GiB.
+  (def- adam7-bytes ((w i64) (h i64) (ct i64) (bd i64)) -> i64
+    (acc-step (acc-step (acc-step (acc-step (acc-step (acc-step (a7-term w h ct bd 0 3 7 0 3 7) (a7-term w h ct bd 4 3 7 0 3 7))
+                                            (a7-term w h ct bd 0 2 3 4 3 7))
+                                  (a7-term w h ct bd 2 2 3 0 2 3))
+                        (a7-term w h ct bd 0 1 1 2 2 3))
+              (a7-term w h ct bd 1 1 1 0 1 1))
+              (a7-term w h ct bd 0 0 0 1 1 1)))
+
+  ;; Expected decompressed filtered scanline byte count for valid PNG IHDR parameters, or -1 if invalid or > 2 GiB.
+  (def png-expected-bytes ((w i64) (h i64) (ct i64) (bd i64) (interlace i64)) -> i64
+    (if (and (valid-ct-bd? ct bd)
+          (fx>= w 1)
+          (fx<= w 2147483647)
+          (fx>= h 1)
+          (fx<= h 2147483647))
+      (cond
+        ((fx= interlace 0) (capped-product h (row-span w ct bd)))
+        ((fx= interlace 1) (adam7-bytes w h ct bd))
+        (t -1))
+      -1))
+
+  ;; Branchless compare-and-select Paeth predictor equivalent to ISO/IEC 15948 for all a, b, c in 0..255.
+  (def paeth ((a i64) (b i64) (c i64)) -> i64
+    (let* ((d (fx- a b))
+           (dm (fxand d (fxshr d 60)))
+           (lo (fx+ b dm))
+           (hi (fx- a dm))
+           (t3 (fx- (fx* c 3) (fx+ a b)))
+           (mlo (fxshr (fx- (fx- t3 lo) 1) 60))
+           (mhi (fxshr (fx- (fx- hi t3) 1) 60))
+           (r1 (fx+ c (fxand (fx- lo c) mhi))))
+      (fx+ r1 (fxand (fx- hi r1) mlo)))))
