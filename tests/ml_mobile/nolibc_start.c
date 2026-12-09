@@ -58,12 +58,6 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
-static size_t hx_len(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
 void hx_puts(int fd, const char *s) {
     size_t n = hx_len(s), off = 0;
     while (off < n) {

@@ -190,22 +190,22 @@
          (_b1 (ok "b1" (cg/cg-begin! gpu)))
          (_l1 (ok "jd_p" (rt/rt-kernel-launch gpu k-jd jd-g '(256 1 1) nil
                 (list (list 'r dt h-j) (list 'r dt h-d) (list 'r dt h-b) (list 'r 'i32 h-op) (list 'w dt h-o)
-                      (list 's 'i64 b-cnt) (list 's 'i64 d) (list 's 'i64 d) (list 's 'i32 1)))))
+                      (list 's 'i64 b-cnt) (list 's 'i64 tot-p) (list 's 'i64 d) (list 's 'i64 d) (list 's 'i32 1)))))
          (g-jd-p (ok "e1" (cg/cg-end! gpu)))
          (_b2 (ok "b2" (cg/cg-begin! gpu)))
          (_l2 (ok "jd_j" (rt/rt-kernel-launch gpu k-jd jd-g '(256 1 1) nil
                 (list (list 'r dt h-j) (list 'r dt h-d) (list 'r dt h-b) (list 'r 'i32 h-oj) (list 'w dt h-o)
-                      (list 's 'i64 b-cnt) (list 's 'i64 d) (list 's 'i64 d) (list 's 'i32 1)))))
+                      (list 's 'i64 b-cnt) (list 's 'i64 tot-j) (list 's 'i64 d) (list 's 'i64 d) (list 's 'i32 1)))))
          (g-jd-j (ok "e2" (cg/cg-end! gpu)))
          (_b3 (ok "b3" (cg/cg-begin! gpu)))
          (_l3 (ok "jj_p" (rt/rt-kernel-launch gpu k-jj jj-g '(256 1 1) nil
                 (list (list 'r dt h-j) (list 'r dt h-o) (list 'r 'i32 h-op) (list 'w dt h-oo)
-                      (list 's 'i64 b-cnt) (list 's 'i64 d) (list 's 'i64 d)))))
+                      (list 's 'i64 b-cnt) (list 's 'i64 tot-p) (list 's 'i64 d) (list 's 'i64 d)))))
          (g-jj-p (ok "e3" (cg/cg-end! gpu)))
          (_b4 (ok "b4" (cg/cg-begin! gpu)))
          (_l4 (ok "jj_j" (rt/rt-kernel-launch gpu k-jj jj-g '(256 1 1) nil
                 (list (list 'r dt h-j) (list 'r dt h-o) (list 'r 'i32 h-oj) (list 'w dt h-oo)
-                      (list 's 'i64 b-cnt) (list 's 'i64 d) (list 's 'i64 d)))))
+                      (list 's 'i64 b-cnt) (list 's 'i64 tot-j) (list 's 'i64 d) (list 's 'i64 d)))))
          (g-jj-j (ok "e4" (cg/cg-end! gpu)))
          (t-jd-p (time-cgraph-us! gpu g-jd-p iters)) (t-jd-j (time-cgraph-us! gpu g-jd-j iters))
          (t-jj-p (time-cgraph-us! gpu g-jj-p iters)) (t-jj-j (time-cgraph-us! gpu g-jj-j iters)))

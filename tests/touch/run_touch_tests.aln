@@ -1076,7 +1076,7 @@
                  (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
             (+ c-ok (+ a-ok (+ par san)))))))))
 
-(def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+(def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
       (progn (print "[SKIP] Wave 13B Layout v2 E2E + AMBS host gate: clang/cc not found") 0)
@@ -1221,10 +1221,14 @@
              (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
-                           "examples/touch/counter.aln"))))
-        (+ cmp (+ r a11y))))))
+                           "examples/touch/counter.aln")))
+             (a11y-ap (run "Wave 15B touch_cli a11y-lint --strict on AlienPic 2.1"
+                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                              "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
+                              "examples/alienpic/alienpic.aln"))))
+        (+ cmp (+ r (+ a11y a11y-ap)))))))
 
-(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
          (wave2a (cat root "/wave2a"))
@@ -1362,7 +1366,7 @@
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate (the --inner child runs the gates and
 ;; exits nonzero on any failure; the parent counts its skips).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (= (len args) 2) (equal (car args) "--inner"))
