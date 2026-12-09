@@ -32,9 +32,10 @@
     ;; 2. Intel VT-d hardware simulator & BusOp runner
     SimVtd make-simvtd simvtd-p simvtd-drd simvtd-dwd simvtd-gsts simvtd-pmen simvtd-rtaddr
     simvtd-irta simvtd-iqa simvtd-iqh simvtd-iqt simvtd-fsts simvtd-frcd-w0 simvtd-frcd-w1
-    simvtd-frcd-w2 simvtd-frcd-w3 simvtd-timeout-inject simvtd-ctx-dom simvtd-rmrr-maps
-    simvtd-dom-maps simvtd-iotlb-cache simvtd-inflight-writes simvtd-freed-frames
-    simvtd-wait-completed simvtd-fault-count simvtd-qi-mem simvtd-iec-synced simvtd-iotlb-synced
+    simvtd-frcd-w2 simvtd-frcd-w3 simvtd-timeout-inject simvtd-ctx-dom simvtd-ctx-cache
+    simvtd-rmrr-maps simvtd-dom-maps simvtd-iotlb-cache simvtd-inflight-writes simvtd-freed-frames
+    simvtd-wait-completed simvtd-status-paddr simvtd-status-data simvtd-poll-armed
+    simvtd-fault-count simvtd-qi-mem simvtd-iec-synced simvtd-iotlb-synced
     simvtd-with-timeout-inject
     SimVtdRun make-simvtdrun simvtdrun-p simvtdrun-vtd simvtdrun-ok simvtdrun-err simvtdrun-reads
     sim-vtd-cold sim-vtd-inherited sim-vtd-set-rmrr sim-vtd-remove-rmrr sim-vtd-set-context
@@ -289,7 +290,7 @@
   (def sim-pci-run-ops ((fab SimPciFabric) (key i64) (ops (list ht/BusOp))) -> (pair SimPciFabric (list ht/DevEvent))
     (pci-run-ops-loop fab key ops nil))
 
-  ;; Loop executing BusOps against SimPciFabric.
+  ;; Loop executing BusOps against SimPciFabric; rejects unsupported BusOps by returning EvFault.
   (def- pci-run-ops-loop ((fab SimPciFabric) (key i64) (ops (list ht/BusOp)) (evs (list ht/DevEvent)))
       -> (pair SimPciFabric (list ht/DevEvent))
     (if (null ops)
@@ -304,7 +305,9 @@
            (pci-run-ops-loop fab2 key (cdr ops) (cons (ht/EvRead tg v 0) evs))))
         ((ht/DelayUs _)
          (pci-run-ops-loop fab key (cdr ops) (cons (ht/EvComplete 0 0) evs)))
-        (_ (pci-run-ops-loop fab key (cdr ops) evs)))))
+        ((ht/Fence _) (pci-run-ops-loop fab key (cdr ops) evs))
+        ((ht/WaitEvent _ _) (pci-run-ops-loop fab key (cdr ops) evs))
+        (_ (cons fab (reverse (cons (ht/EvFault 99) evs)))))))
 
   ;; Drive a pure PCIe transducer (e.g. pci-flr-step or pci-sbr-step) end-to-end against SimPciFabric.
   (def sim-pci-run-transducer ((fab SimPciFabric) (key i64) (st ht/DrvState)
@@ -332,14 +335,15 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Deterministic Intel VT-d unit model with real 128-bit FRCD (w0..w3), QI ring memory,
-  ;; stale IOTLB, in-flight DMA queue and protocol ordering trackers.
+  ;; separate context cache & stale IOTLB, status-write address validation, in-flight DMA queue and order trackers.
   (struct SimVtd
     (drd bool) (dwd bool) (gsts i64) (pmen i64) (rtaddr i64) (irta i64) (iqa i64) (iqh i64) (iqt i64)
     (fsts i64) (frcd-w0 i64) (frcd-w1 i64) (frcd-w2 i64) (frcd-w3 i64) (timeout-inject bool)
-    (ctx-dom (map i64 i64)) (rmrr-maps (map i64 (list (vec i64))))
+    (ctx-dom (map i64 i64)) (ctx-cache (map i64 i64)) (rmrr-maps (map i64 (list (vec i64))))
     (dom-maps (map i64 (list (vec i64)))) (iotlb-cache (map i64 (list (vec i64))))
     (inflight-writes (list (vec i64))) (freed-frames (list (vec i64)))
-    (wait-completed i64) (fault-count i64) (qi-mem (map i64 (pair i64 i64)))
+    (wait-completed i64) (status-paddr i64) (status-data i64) (poll-armed bool)
+    (fault-count i64) (qi-mem (map i64 (pair i64 i64)))
     (iec-synced bool) (iotlb-synced bool))
 
   ;; Result of executing a VT-d BusOp list against SimVtd.
@@ -347,13 +351,14 @@
 
   ;; Construct a cold (disabled) VT-d unit with optional CAP.DRD/DWD drain support.
   (def sim-vtd-cold ((drd bool) (dwd bool)) -> SimVtd
-    (make-simvtd drd dwd 0 2147483649 0 0 0 0 0 0 0 0 0 0 nil (map) (map) (map) (map) nil nil 0 0 (map) nil nil))
+    (make-simvtd drd dwd 0 2147483649 0 0 0 0 0 0 0 0 0 0 nil (map) (map) (map) (map) (map)
+                 nil nil 0 0 0 nil 0 (map) nil nil))
 
   ;; Construct an inherited VT-d unit with TES=1 and optional IRES/QIES and pending IQ descriptors.
   (def sim-vtd-inherited ((drd bool) (dwd bool) (ir-on bool) (qi-on bool) (iq-pending i64)) -> SimVtd
     (let ((gsts (fxor 2147483648 (fxor (if ir-on 33554432 0) (if qi-on 67108864 0)))))
       (make-simvtd drd dwd gsts 2147483649 4096 8192 12288 0 (if qi-on (fx* iq-pending 16) 0)
-                   0 0 0 0 0 nil (map) (map) (map) (map) nil nil 0 0 (map) nil nil)))
+                   0 0 0 0 0 nil (map) (map) (map) (map) (map) nil nil 0 0 0 nil 0 (map) nil nil)))
 
   ;; Add an RMRR identity mapping [base, limit] for requester rid.
   (def sim-vtd-set-rmrr ((v SimVtd) (rid i64) (base i64) (limit i64)) -> SimVtd
@@ -365,9 +370,12 @@
   (def sim-vtd-remove-rmrr ((v SimVtd) (rid i64)) -> SimVtd
     (simvtd-with-rmrr-maps v (put (simvtd-rmrr-maps v) rid nil)))
 
-  ;; Program context entry for rid -> dom-id (0 means blocking/abort).
+  ;; Program context entry for rid -> dom-id (0 means blocking/abort); also caches rid->dom in ctx-cache.
   (def sim-vtd-set-context ((v SimVtd) (rid i64) (dom-id i64)) -> SimVtd
-    (simvtd-with-ctx-dom v (put (simvtd-ctx-dom v) rid dom-id)))
+    (let ((v1 (simvtd-with-ctx-dom v (put (simvtd-ctx-dom v) rid dom-id))))
+      (if (fx> dom-id 0)
+        (simvtd-with-ctx-cache v1 (put (simvtd-ctx-cache v1) rid dom-id))
+        v1)))
 
   ;; Map [iova, iova+len) -> [phys, phys+len) with perm in VT-d domain dom-id (also populates IOTLB cache).
   (def sim-vtd-map-page ((v SimVtd) (dom-id i64) (iova i64) (phys i64) (len i64) (perm i64)) -> SimVtd
@@ -408,10 +416,11 @@
   (def sim-vtd-drain-iq ((v SimVtd)) -> SimVtd
     (simvtd-with-iqh v (simvtd-iqt v)))
 
-  ;; Execute a VT-d QI invalidation descriptor: flushes stale IOTLB entries, records IEC/IOTLB sync flags,
-  ;; and drains in-flight writes when CAP.DRD && CAP.DWD are advertised and both drain bits are set.
+  ;; Execute a VT-d QI invalidation descriptor: flushes context-cache on CC-INV (type 1), stale IOTLB
+  ;; entries on IOTLB-INV (type 2), records IEC/IOTLB sync flags, and drains in-flight writes when DRD+DWD.
   (def sim-vtd-qi-inv ((v SimVtd) (inv-kind i64) (gran i64) (dom-id i64) (drd bool) (dwd bool)) -> SimVtd
     (let* ((v1 (cond
+                 ((fx= inv-kind 1) (simvtd-with-ctx-cache v (map)))
                  ((fx= inv-kind 2)
                   (let ((v0 (if (fx= gran 1)
                               (simvtd-with-iotlb-cache v (map))
@@ -501,15 +510,23 @@
     (let ((safe (inflight-safe-p (simvtd-inflight-writes v) (simvtd-freed-frames v))))
       (cons (simvtd-with-inflight-writes v nil) safe)))
 
-  ;; Process all queued VT-d QI descriptors from IQH up to IQT.
-  (def- vtd-exec-qi-loop ((v SimVtd) (fuel i64)) -> (pair SimVtd bool)
+  ;; True iff status DMA address saddr overlaps a 4 KiB VT-d table at base (when base > 0).
+  (def- vtd-hits-table-p ((saddr i64) (base i64)) -> bool
+    (let ((b (fx- base (fxand base 4095))))
+      (and (fx> b 0) (fx>= saddr b) (fx< saddr (fx+ b 4096)))))
+
+  ;; Process all queued VT-d QI descriptors from IQH up to IQT; validates INV_WAIT status DMA address
+  ;; (rejecting 0, misaligned, or table-overlapping addresses!) and records written status-data.
+  (def- vtd-exec-qi-loop ((v SimVtd) (fuel i64)) -> (res/Result SimVtd str)
     (let ((h (simvtd-iqh v)) (tl (simvtd-iqt v)))
       (cond
-        ((fx= h tl) (cons v t))
-        ((fx<= fuel 0) (cons v nil))
+        ((fx= h tl) (res/Ok v))
+        ((fx<= fuel 0) (res/Err "ERR_DEV_TIMEOUT"))
         (t
          (let* ((w0 (get-or (simvtd-qi-mem v) h (cons 0 0)))
+                (w1 (get-or (simvtd-qi-mem v) (fx+ h 8) (cons 0 0)))
                 (lo (car w0))
+                (hi (cdr w0))
                 (ty (fxand lo 15))
                 (nxt-h (fxand (fx+ h 16) 4095)))
            (cond
@@ -523,25 +540,40 @@
                      (v1 (simvtd-with-iqh (sim-vtd-qi-inv v ty gran dom drd dwd) nxt-h)))
                 (vtd-exec-qi-loop v1 (fx- fuel 1))))
              ((fx= ty 5)
-              (let ((pr (sim-vtd-qi-wait v)))
-                (if (not (cdr pr))
-                  (cons (car pr) nil)
-                  (vtd-exec-qi-loop (simvtd-with-iqh (car pr) nxt-h) (fx- fuel 1)))))
-             (t (cons v nil))))))))
+              (let* ((sw (fx= (fxand lo 32) 32))
+                     (saddr (fxor (fxshl (fxand (cdr w1) 1048575) 32) (fxand (car w1) 4294967295))))
+                (cond
+                  ((and sw (or (fx< saddr 4096) (not (fx= (fxand saddr 3) 0))
+                               (vtd-hits-table-p saddr (simvtd-rtaddr v))
+                               (vtd-hits-table-p saddr (simvtd-iqa v))
+                               (vtd-hits-table-p saddr (simvtd-irta v))))
+                   (res/Err "ERR_RIGHTS"))
+                  (t
+                   (let ((pr (sim-vtd-qi-wait v)))
+                     (if (not (cdr pr))
+                       (res/Err "ERR_DEV_TIMEOUT")
+                       (let* ((v1 (simvtd-with-iqh (car pr) nxt-h))
+                              (v2 (if sw
+                                    (simvtd-with-status-data (simvtd-with-status-paddr v1 saddr) hi)
+                                    v1)))
+                         (vtd-exec-qi-loop v2 (fx- fuel 1)))))))))
+             (t (res/Err "ERR_CORRUPT"))))))))
 
-  ;; Apply one VT-d MMIO write on win=0 with hardware protocol invariant checks.
+  ;; Apply one VT-d MMIO write on win=0 with hardware protocol invariant checks and FRCD/FSTS RW1C clears.
   (def- vtd-apply-mmio-wr ((v SimVtd) (off i64) (lo i64) (hi i64)) -> (res/Result SimVtd str)
     (let ((val64 (fxor (fxshl (fxand hi 1048575) 32) (fxand lo 4294967295))))
       (cond
         ((fx= off 32) (res/Ok (simvtd-with-iotlb-synced (simvtd-with-rtaddr v val64) nil)))
         ((fx= off 144) (res/Ok (simvtd-with-iqa v val64)))
         ((fx= off 184) (res/Ok (simvtd-with-iec-synced (simvtd-with-irta v val64) nil)))
+        ((fx= off 52) (res/Ok (simvtd-with-fsts v (fxand (simvtd-fsts v) (fxxor (fxand lo 4294967295) 4294967295)))))
+        ((and (fx>= off 256) (fx= (fxand off 15) 12) (fx= (fxand lo 2147483648) 2147483648))
+         (res/Ok (simvtd-with-frcd-w3 v (fxand (simvtd-frcd-w3 v) 2147483647))))
         ((fx= off 100) (res/Ok (if (fx= (fxand lo 2147483648) 0) (sim-vtd-disable-pmen v) v)))
         ((fx= off 136)
          (let ((v1 (simvtd-with-iqt v (fxand lo 4095))))
            (if (fx= (fxand (simvtd-gsts v1) 67108864) 67108864)
-             (let ((pr (vtd-exec-qi-loop v1 256)))
-               (if (cdr pr) (res/Ok (car pr)) (res/Err "ERR_DEV_TIMEOUT")))
+             (vtd-exec-qi-loop v1 256)
              (res/Ok (simvtd-with-iqh v1 (fxand lo 4095))))))
         ((fx= off 24)
          (let* ((old (simvtd-gsts v))
@@ -552,46 +584,54 @@
                 (old-te (fx= (fxand old 2147483648) 2147483648))
                 (new-te (fx= (fxand lo 2147483648) 2147483648)))
            (cond
-             ;; Cannot disable QI while IQH != IQT (must drain first)
              ((and old-qie (not new-qie) (not (fx= (simvtd-iqh v) (simvtd-iqt v)))) (res/Err "ERR_STATE"))
-             ;; Cannot enable QI with non-zero IQT on fresh IQA
              ((and (not old-qie) new-qie (not (fx= (simvtd-iqt v) 0))) (res/Err "ERR_STATE"))
-             ;; Cannot enable IRE before global IEC invalidation completes
              ((and (not old-ire) new-ire (not (simvtd-iec-synced v))) (res/Err "ERR_STATE"))
-             ;; Cannot enable TE before global CC+IOTLB invalidation completes
              ((and (not old-te) new-te (not (simvtd-iotlb-synced v))) (res/Err "ERR_STATE"))
              (t (res/Ok (sim-vtd-gcmd v lo))))))
-        (t (res/Ok v)))))
+        (t (res/Err "ERR_NOSYS")))))
 
-  ;; Read one VT-d MMIO register on win=0.
-  (def- vtd-read-mmio ((v SimVtd) (off i64)) -> i64
+  ;; Read one VT-d MMIO register on win=0 (or status-page word on win=2).
+  (def- vtd-read-mmio ((v SimVtd) (win i64) (off i64)) -> i64
     (cond
+      ((fx= win 2) (simvtd-status-data v))
       ((fx= off 28) (simvtd-gsts v))
+      ((fx= off 52) (simvtd-fsts v))
       ((fx= off 100) (simvtd-pmen v))
       ((fx= off 128) (simvtd-iqh v))
       ((fx= off 136) (simvtd-iqt v))
       (t 0)))
 
-  ;; Execute an emitted VT-d BusOp list directly against SimVtd, enforcing protocol order and QI execution.
+  ;; Execute an emitted VT-d BusOp list directly against SimVtd, enforcing strict op handling,
+  ;; WaitEvent-gated IQ drain, status-address validation, and protocol order.
   (def sim-vtd-run-bus-ops ((v SimVtd) (ops (list ht/BusOp))) -> SimVtdRun
     (vtd-run-loop v ops (map)))
 
-  ;; Loop executing VT-d BusOps against SimVtd.
+  ;; Loop executing VT-d BusOps against SimVtd; rejects unhandled BusOps with ERR_NOSYS!
   (def- vtd-run-loop ((v SimVtd) (ops (list ht/BusOp)) (rds (map i64 i64))) -> SimVtdRun
     (if (null ops)
       (make-simvtdrun v t "" rds)
       (match (car ops)
         ((ht/MmioWr win off _ lo hi)
-         (if (fx= win 1)
-           (vtd-run-loop (simvtd-with-qi-mem v (put (simvtd-qi-mem v) off (cons lo hi))) (cdr ops) rds)
-           (match (vtd-apply-mmio-wr v off lo hi)
-             ((res/Err e) (make-simvtdrun v nil e rds))
-             ((res/Ok v2) (vtd-run-loop v2 (cdr ops) rds)))))
-        ((ht/MmioRd _ off _ tg)
-         (let* ((v1 (if (fx= off 128) (sim-vtd-drain-iq v) v))
-                (val (vtd-read-mmio v1 off)))
+         (cond
+           ((fx= win 1)
+            (vtd-run-loop (simvtd-with-qi-mem v (put (simvtd-qi-mem v) off (cons lo hi))) (cdr ops) rds))
+           ((fx= win 0)
+            (match (vtd-apply-mmio-wr v off lo hi)
+              ((res/Err e) (make-simvtdrun v nil e rds))
+              ((res/Ok v2) (vtd-run-loop v2 (cdr ops) rds))))
+           (t (make-simvtdrun v nil "ERR_NOSYS" rds))))
+        ((ht/MmioRd win off _ tg)
+         (let ((v1 (if (and (fx= win 0) (fx= off 128)) (simvtd-with-poll-armed v t) v))
+               (val (vtd-read-mmio v win off)))
            (vtd-run-loop v1 (cdr ops) (put rds tg val))))
-        (_ (vtd-run-loop v (cdr ops) rds)))))
+        ((ht/WaitEvent kind _)
+         (if (and (fx= kind (ht/WAIT-POLL)) (simvtd-poll-armed v))
+           (vtd-run-loop (simvtd-with-poll-armed (sim-vtd-drain-iq v) nil) (cdr ops) rds)
+           (vtd-run-loop v (cdr ops) rds)))
+        ((ht/Fence _) (vtd-run-loop v (cdr ops) rds))
+        ((ht/DelayUs _) (vtd-run-loop v (cdr ops) rds))
+        (_ (make-simvtdrun v nil "ERR_NOSYS" rds)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Arm SMMUv3 Hardware Simulator & BusOp Runner
@@ -754,12 +794,13 @@
   (def sim-smmu-inject-gerror ((s SimSmmu) (bits i64)) -> SimSmmu
     (simsmmu-with-gerror s (fxxor (simsmmu-gerror s) bits)))
 
-  ;; Process queued SMMUv3 CMDQ entries from CMDQ_CONS up to CMDQ_PROD.
-  (def- smmu-exec-cmdq-loop ((s SimSmmu) (target-prod i64) (fuel i64)) -> (pair SimSmmu bool)
+  ;; Process queued SMMUv3 CMDQ entries from CMDQ_CONS up to CMDQ_PROD; enforces CFGI_ALL RANGE==31,
+  ;; rejects unvalidated CMD_SYNC SIG_IRQ (CS=1) DMA writes, and rejects unknown opcodes!
+  (def- smmu-exec-cmdq-loop ((s SimSmmu) (target-prod i64) (fuel i64)) -> (res/Result SimSmmu str)
     (let ((c (simsmmu-cmdq-cons s)))
       (cond
-        ((fx= c target-prod) (cons s t))
-        ((fx<= fuel 0) (cons s nil))
+        ((fx= c target-prod) (res/Ok s))
+        ((fx<= fuel 0) (res/Err "ERR_DEV_TIMEOUT"))
         (t
          (let* ((off (fx* (fxand c 255) 16))
                 (w0 (get-or (simsmmu-cmdq-mem s) off (cons 0 0)))
@@ -768,14 +809,28 @@
                 (hi0 (cdr w0))
                 (ipa (fxor (fxshl (fxand (cdr w1) 1048575) 32) (fxand (car w1) 4294967295)))
                 (nxt-c (fxand (fx+ c 1) 511)))
-           (if (fx= op 70)
-             (let ((pr (sim-smmu-sync (simsmmu-with-cmdq-prod s nxt-c))))
-               (if (not (cdr pr))
-                 (cons (car pr) nil)
-                 (smmu-exec-cmdq-loop (simsmmu-with-cmdq-cons (car pr) nxt-c) target-prod (fx- fuel 1))))
-             (let* ((s1 (sim-smmu-cmd s op hi0 (fxand hi0 65535) ipa))
-                    (s2 (simsmmu-with-cmdq-cons (simsmmu-with-cmdq-prod s1 target-prod) nxt-c)))
-               (smmu-exec-cmdq-loop s2 target-prod (fx- fuel 1)))))))))
+           (cond
+             ((fx= op 70)
+              (let ((cs (fxand (fxshr (car w0) 12) 3)))
+                (cond
+                  ((fx= cs 1) (res/Err "ERR_RIGHTS"))
+                  ((and (fx= cs 0) (not (and (fx= (car w1) 0) (fx= (cdr w1) 0)))) (res/Err "ERR_CORRUPT"))
+                  (t
+                   (let ((pr (sim-smmu-sync (simsmmu-with-cmdq-prod s nxt-c))))
+                     (if (not (cdr pr))
+                       (res/Err "ERR_DEV_TIMEOUT")
+                       (smmu-exec-cmdq-loop (simsmmu-with-cmdq-cons (car pr) nxt-c) target-prod (fx- fuel 1))))))))
+             ((fx= op 4)
+              (if (not (fx= (fxand (car w1) 31) 31))
+                (res/Err "ERR_CORRUPT")
+                (let* ((s1 (sim-smmu-cmd s op hi0 (fxand hi0 65535) ipa))
+                       (s2 (simsmmu-with-cmdq-cons (simsmmu-with-cmdq-prod s1 target-prod) nxt-c)))
+                  (smmu-exec-cmdq-loop s2 target-prod (fx- fuel 1)))))
+             ((or (fx= op 3) (fx= op 32) (fx= op 40) (fx= op 42) (fx= op 48))
+              (let* ((s1 (sim-smmu-cmd s op hi0 (fxand hi0 65535) ipa))
+                     (s2 (simsmmu-with-cmdq-cons (simsmmu-with-cmdq-prod s1 target-prod) nxt-c)))
+                (smmu-exec-cmdq-loop s2 target-prod (fx- fuel 1))))
+             (t (res/Err "ERR_CORRUPT"))))))))
 
   ;; Apply one SMMUv3 MMIO write on win=0 with architectural register & protocol validation.
   (def- smmu-apply-mmio-wr ((s SimSmmu) (off i64) (lo i64) (hi i64)) -> (res/Result SimSmmu str)
@@ -789,7 +844,6 @@
         ((fx= off 100) (res/Ok (simsmmu-with-gerrorn s lo)))
         ((fx= off 128) (res/Ok (simsmmu-with-strtab-base s val64)))
         ((fx= off 136)
-         ;; Validate STRTAB_BASE_CFG: FMT in [17:16], SPLIT in [10:6], LOG2SIZE in [5:0].
          (let ((fmt (fxand (fxshr lo 16) 3))
                (split (fxand (fxshr lo 6) 31))
                (l2s (fxand lo 63)))
@@ -812,8 +866,7 @@
         ((fx= off 152)
          (let ((s1 (simsmmu-with-cmdq-prod s lo)))
            (if (fx= (fxand (simsmmu-cr0 s1) 8) 8)
-             (let ((pr (smmu-exec-cmdq-loop s1 lo 256)))
-               (if (cdr pr) (res/Ok (car pr)) (res/Err "ERR_DEV_TIMEOUT")))
+             (smmu-exec-cmdq-loop s1 lo 256)
              (res/Ok s1))))
         ((fx= off 32)
          (let ((enabling-smmu (and (fx= (fxand (simsmmu-cr0 s) 1) 0) (fx= (fxand lo 1) 1))))
@@ -822,11 +875,12 @@
                         (fx<= (simsmmu-sync-count s) 0) (not (simsmmu-eventq-zeroed s))))
              (res/Err "ERR_STATE")
              (res/Ok (sim-smmu-write-cr0 s lo)))))
-        (t (res/Ok s)))))
+        (t (res/Err "ERR_NOSYS")))))
 
   ;; Read one SMMUv3 MMIO register on win=0.
   (def- smmu-read-mmio ((s SimSmmu) (off i64)) -> i64
     (cond
+      ((fx= off 32) (simsmmu-cr0 s))
       ((fx= off 36) (simsmmu-cr0ack s))
       ((fx= off 68) (simsmmu-gbpa s))
       ((fx= off 96) (simsmmu-gerror s))
@@ -835,21 +889,27 @@
       (t 0)))
 
   ;; Execute an emitted SMMUv3 BusOp list directly against SimSmmu, enforcing Page-1 EVENTQ offsets,
-  ;; STRTAB_BASE_CFG fields, CMDQ execution, and CFGI+TLBI+SYNC before SMMUEN=1.
+  ;; STRTAB_BASE_CFG fields, CFGI_ALL RANGE==31, CMD_SYNC CS!=SIG_IRQ, and strict BusOp handling.
   (def sim-smmu-run-bus-ops ((s SimSmmu) (ops (list ht/BusOp))) -> SimSmmuRun
     (smmu-run-loop s ops (map)))
 
-  ;; Loop executing SMMUv3 BusOps against SimSmmu.
+  ;; Loop executing SMMUv3 BusOps against SimSmmu; rejects unhandled BusOps with ERR_NOSYS!
   (def- smmu-run-loop ((s SimSmmu) (ops (list ht/BusOp)) (rds (map i64 i64))) -> SimSmmuRun
     (if (null ops)
       (make-simsmmurun s t "" rds)
       (match (car ops)
         ((ht/MmioWr win off _ lo hi)
-         (if (fx= win 1)
-           (smmu-run-loop (simsmmu-with-cmdq-mem s (put (simsmmu-cmdq-mem s) off (cons lo hi))) (cdr ops) rds)
-           (match (smmu-apply-mmio-wr s off lo hi)
-             ((res/Err e) (make-simsmmurun s nil e rds))
-             ((res/Ok s2) (smmu-run-loop s2 (cdr ops) rds)))))
+         (cond
+           ((fx= win 1)
+            (smmu-run-loop (simsmmu-with-cmdq-mem s (put (simsmmu-cmdq-mem s) off (cons lo hi))) (cdr ops) rds))
+           ((fx= win 0)
+            (match (smmu-apply-mmio-wr s off lo hi)
+              ((res/Err e) (make-simsmmurun s nil e rds))
+              ((res/Ok s2) (smmu-run-loop s2 (cdr ops) rds))))
+           (t (make-simsmmurun s nil "ERR_NOSYS" rds))))
         ((ht/MmioRd _ off _ tg)
          (smmu-run-loop s (cdr ops) (put rds tg (smmu-read-mmio s off))))
-        (_ (smmu-run-loop s (cdr ops) rds))))))
+        ((ht/Fence _) (smmu-run-loop s (cdr ops) rds))
+        ((ht/WaitEvent _ _) (smmu-run-loop s (cdr ops) rds))
+        ((ht/DelayUs _) (smmu-run-loop s (cdr ops) rds))
+        (_ (make-simsmmurun s nil "ERR_NOSYS" rds))))))
