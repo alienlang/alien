@@ -766,8 +766,18 @@
          (rt (fts/fts-decode (fts/fts-encode del2)))
          (bad-key (cat "k" (bytes-byte 255)))
          (surrogate (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
-         (cafe (cat "caf" (bytes-byte 195) (bytes-byte 169))))
+         (cafe (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+         (empty-fts (fts/fts-build (fts/fts-config-default) (vec-make 0 "")))
+         (del-all (fts/fts-delete-doc (fts/fts-build (fts/fts-config-default) (vec "solo")) 0))
+         (del-all-rt (fts/fts-decode (fts/fts-encode del-all))))
     (+ (check "r72-afts-tot-2p60" (r72-corrupt? (fts/fts-decode (r72-afts 0 0 (r72-u64 0 268435456) ""))))
+       (check "l3-fts-empty-corpus-avgdl-zero"
+              (and (fx= (fts/fts-doc-count empty-fts) 0) (f64= (fts/fts-avgdl empty-fts) 0.0)
+                   (null (fts/fts-search-bm25 empty-fts "alpha" 5))))
+       (check "l3-fts-all-deleted-avgdl-zero"
+              (match del-all-rt
+                ((res/Ok d) (and (fx= (fts/fts-live-count d) 0) (f64= (fts/fts-avgdl d) 0.0)))
+                ((res/Err _e) nil)))
        (check "r72-afts-tot-2p62" (r72-corrupt? (fts/fts-decode (r72-afts 0 0 (r72-u64 0 1073741824) ""))))
        (check "r72-afts-tot-int64-min" (r72-corrupt? (fts/fts-decode (r72-afts 0 0 (r72-u64 0 2147483648) ""))))
        (check "r72-afts-tot-minus-1"
