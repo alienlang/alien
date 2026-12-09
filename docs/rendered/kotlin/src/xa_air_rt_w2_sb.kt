@@ -4341,7 +4341,16 @@ private fun xaAirRtW2sJitHelpersPart03(): Any? {
                     listOf(
                         "if",
                         listOf("and", listOf(">", "m", 0L), listOf("u<=", "m", -4096L)),
-                        listOf("ret", "m")
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("u<=", "m", 1515870975L),
+                                listOf("u>", listOf("+", "m", 33554432L), 1515870720L)
+                            ),
+                            listOf("sys-void", "munmap", "m", 33554432L),
+                            listOf("ret", "m")
+                        )
                     )
                 )
             ),
