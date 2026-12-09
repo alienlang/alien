@@ -26,7 +26,8 @@
           STUB-TRAP STUB-VAL-EQ STUB-STR-EQ STUB-STR-FROM-INT
           STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET STUB-VEC-PUSH
           STUB-STR-BYTE-LEN STUB-STRUCT-TAG-OF STUB-STRUCT-PRED STUB-FREEZE
-          STUB-MK-VEC1 STUB-MK-VEC2
+          STUB-MK-VEC1 STUB-MK-VEC2 STUB-MK-VEC3
+          STUB-MK-STRUCT1 STUB-MK-STRUCT2 STUB-MK-STRUCT3
           emit-used-stubs)
 
   ;; Negative FnCallFixup IDs for module-local runtime stubs.
@@ -67,6 +68,14 @@
   (def STUB-MK-VEC1 () -> i64 -23)
   ;; -24: __a64_mk_vec2(x1=e0, x0=e1) -> x0=AM_TAG_VEC (or AM_NIL on err)
   (def STUB-MK-VEC2 () -> i64 -24)
+  ;; -25: __a64_mk_vec3(x2=e0, x1=e1, x0=e2) -> x0=AM_TAG_VEC (or AM_NIL on err)
+  (def STUB-MK-VEC3 () -> i64 -25)
+  ;; -26: __a64_mk_struct1(x1=tag, x0=f0) -> x0=AM_TAG_STRUCT (or AM_NIL on err)
+  (def STUB-MK-STRUCT1 () -> i64 -26)
+  ;; -27: __a64_mk_struct2(x2=tag, x1=f0, x0=f1) -> x0=AM_TAG_STRUCT (or AM_NIL on err)
+  (def STUB-MK-STRUCT2 () -> i64 -27)
+  ;; -28: __a64_mk_struct3(x3=tag, x2=f0, x1=f1, x0=f2) -> x0=AM_TAG_STRUCT (or AM_NIL on err)
+  (def STUB-MK-STRUCT3 () -> i64 -28)
 
   (struct StubReloc
     (widx i64)
@@ -1236,14 +1245,16 @@
            (s17 (sb-w s16 (enc/ins-ret 30))))
       (sb-finish (STUB-FREEZE) s17)))
 
-  ;; -23 / -24: zero-spill register-arg small vector allocators:
-  ;;   STUB-MK-VEC1(x0=e0) -> x0=AM_TAG_VEC (work=2, alloc=16B, single STP hdr+e0)
-  ;;   STUB-MK-VEC2(x1=e0, x0=e1) -> x0=AM_TAG_VEC (work=3, alloc=24B, STR hdr + STP e0,e1)
-  (def- build-mk-vec-reg ((two? bool)) -> StubChunk
-    (let* ((n (if two? 2 1))
-           (work-cost (+ 1 n))
+  ;; -23 / -24 / -25: zero-spill register-arg small vector allocators:
+  ;;   STUB-MK-VEC1(x0=e0)               -> x0=AM_TAG_VEC (work=2, alloc=16B, STP hdr+e0)
+  ;;   STUB-MK-VEC2(x1=e0, x0=e1)        -> x0=AM_TAG_VEC (work=3, alloc=24B, STR hdr + STP e0,e1)
+  ;;   STUB-MK-VEC3(x2=e0, x1=e1, x0=e2) -> x0=AM_TAG_VEC (work=4, alloc=32B, STP hdr+e0 + STP e1,e2)
+  (def- build-mk-vec-reg ((n i64)) -> StubChunk
+    (let* ((work-cost (+ 1 n))
            (plen (* n 8))
            (total (+ 8 plen))
+           (frame (if (= n 3) 48 32))
+           (fp-slot (if (= n 3) 4 2))
            (s0 (sb-new))
            (s1 (sb-w s0 (enc/ins-ldr-x 9 19 12))) ; ctx->work (offset 96)
            (s2 (sb-w s1 (enc/ins-subs-imm 9 9 work-cost)))
@@ -1265,33 +1276,101 @@
            (s18 (sb-w s17 (enc/ins-movz 13 3 0))) ; AM_TAG_VEC = 3
            (s19 (sb-w s18 (enc/ins-movk 13 plen 2))) ; payload_len << 32
            (s20 (sb-w s19 (enc/ins-orr-lsl 13 13 12 8)))
-           (s21 (if two?
-                  (sb-w (sb-w s20 (enc/ins-str-x 13 11 0)) (enc/ins-stp 1 0 11 1))
-                  (sb-w s20 (enc/ins-stp 13 0 11 0))))
+           (s21 (cond
+                  ((= n 1) (sb-w s20 (enc/ins-stp 13 0 11 0)))
+                  ((= n 2) (sb-w (sb-w s20 (enc/ins-str-x 13 11 0)) (enc/ins-stp 1 0 11 1)))
+                  (t (sb-w (sb-w s20 (enc/ins-stp 13 2 11 0)) (enc/ins-stp 1 0 11 2)))))
            (s22 (sb-w s21 (enc/ins-add-imm 0 11 3))) ; tag AM_TAG_VEC
            (s23 (sb-w s22 (enc/ins-ret 30)))
-           ;; Slow path: spill element register(s) onto a 32B aligned stack frame and call am_rt_mk_vec.
+           ;; Slow path: spill element register(s) onto an aligned stack frame and call am_rt_mk_vec.
            (s24 (sb-lbl s23 1))
-           (s25 (sb-w s24 (enc/ins-sub-imm 31 31 32)))
-           (s26 (sb-w s25 (enc/ins-stp 29 30 31 2)))
-           (s27 (if two? (sb-w s26 (enc/ins-stp 1 0 31 0)) (sb-w s26 (enc/ins-str-x 0 31 0))))
+           (s25 (sb-w s24 (enc/ins-sub-imm 31 31 frame)))
+           (s26 (sb-w s25 (enc/ins-stp 29 30 31 fp-slot)))
+           (s26a (sb-w s26 (enc/ins-add-imm 29 31 (* fp-slot 8)))) ; link Apple/AAPCS64 frame record
+           (s27 (cond
+                  ((= n 1) (sb-w s26a (enc/ins-str-x 0 31 0)))
+                  ((= n 2) (sb-w s26a (enc/ins-stp 1 0 31 0)))
+                  (t (sb-w (sb-w s26a (enc/ins-stp 2 1 31 0)) (enc/ins-str-x 0 31 2)))))
            (s28 (sb-w s27 (enc/ins-mov 0 19)))
            (s29 (sb-w s28 (enc/ins-add-imm 1 31 0)))
            (s30 (sb-w s29 (enc/ins-movz 2 n 0)))
            (s31 (sb-w s30 (enc/ins-mov 3 20)))
            (s32 (sb-ext s31 "am_rt_mk_vec" nil))
-           (s33 (sb-w s32 (enc/ins-ldp 29 30 31 2)))
-           (s34 (sb-w s33 (enc/ins-add-imm 31 31 32)))
+           (s33 (sb-w s32 (enc/ins-ldp 29 30 31 fp-slot)))
+           (s34 (sb-w s33 (enc/ins-add-imm 31 31 frame)))
            (s35 (sb-w s34 (enc/ins-ret 30))))
-      (sb-finish (if two? (STUB-MK-VEC2) (STUB-MK-VEC1)) s35)))
+      (sb-finish (cond ((= n 1) (STUB-MK-VEC1)) ((= n 2) (STUB-MK-VEC2)) (t (STUB-MK-VEC3))) s35)))
+
+  ;; -26 / -27 / -28: zero-spill register-arg small struct allocators:
+  ;;   STUB-MK-STRUCT1(x1=tag, x0=f0)              -> x0=AM_TAG_STRUCT (work=2, alloc=24B)
+  ;;   STUB-MK-STRUCT2(x2=tag, x1=f0, x0=f1)       -> x0=AM_TAG_STRUCT (work=3, alloc=32B, 2 STPs)
+  ;;   STUB-MK-STRUCT3(x3=tag, x2=f0, x1=f1, x0=f2)-> x0=AM_TAG_STRUCT (work=4, alloc=40B, 2 STPs + STR)
+  (def- build-mk-struct-reg ((n i64)) -> StubChunk
+    (let* ((work-cost (+ 1 n))
+           (plen (+ 8 (* n 8)))
+           (total (+ 8 plen))
+           (tag-reg n)
+           (s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-ldr-x 9 19 12))) ; ctx->work (offset 96)
+           (s2 (sb-w s1 (enc/ins-subs-imm 9 9 work-cost)))
+           (s3 (sb-bcond s2 (enc/cc-lt) 1))
+           (s4 (sb-w s3 (enc/ins-ldr-x 10 19 1))) ; ctx->arena (offset 8)
+           (s5 (sb-cbz s4 10 t 1))
+           (s6 (sb-w s5 (enc/ins-ldp 11 12 10 0))) ; base, cap
+           (s7 (sb-cbz s6 11 t 1))
+           (s8 (sb-w s7 (enc/ins-ldr-x 13 10 2))) ; used
+           (s9 (sb-w s8 (enc/ins-subs-reg 14 12 13))) ; avail = cap - used
+           (s10 (sb-bcond s9 (enc/cc-lo) 1))
+           (s11 (sb-w s10 (enc/ins-cmp-imm 14 total)))
+           (s12 (sb-bcond s11 (enc/cc-lo) 1))
+           (s13 (sb-w s12 (enc/ins-str-x 9 19 12))) ; commit work
+           (s14 (sb-w s13 (enc/ins-add-imm 14 13 total)))
+           (s15 (sb-w s14 (enc/ins-str-x 14 10 2))) ; commit used
+           (s16 (sb-w s15 (enc/ins-add-reg 11 11 13))) ; p = base + old_used
+           (s17 (sb-w s16 (enc/ins-ldrb 12 10 24))) ; arena_id
+           (s18 (sb-w s17 (enc/ins-movz 13 4 0))) ; AM_TAG_STRUCT = 4
+           (s19 (sb-w s18 (enc/ins-movk 13 plen 2))) ; payload_len << 32
+           (s20 (sb-w s19 (enc/ins-orr-lsl 13 13 12 8)))
+           ;; Pack type_tag (u32) | (field_count << 32) into x14.
+           (s20a (sb-w s20 (enc/ins-mov 14 tag-reg)))
+           (s20b (sb-w s20a (enc/ins-movk 14 n 2)))
+           (s21 (cond
+                  ((= n 1) (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-str-x 0 11 2)))
+                  ((= n 2) (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 1 0 11 2)))
+                  (t (sb-w (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 2 1 11 2))
+                           (enc/ins-str-x 0 11 4)))))
+           (s22 (sb-w s21 (enc/ins-add-imm 0 11 4))) ; tag AM_TAG_STRUCT
+           (s23 (sb-w s22 (enc/ins-ret 30)))
+           ;; Slow path: spill fields onto 48B aligned frame and call am_rt_mk_struct(ctx, tag, fields, n, err).
+           (s24 (sb-lbl s23 1))
+           (s25 (sb-w s24 (enc/ins-sub-imm 31 31 48)))
+           (s26 (sb-w s25 (enc/ins-stp 29 30 31 4)))
+           (s26a (sb-w s26 (enc/ins-add-imm 29 31 32))) ; link Apple/AAPCS64 frame record
+           (s27 (cond
+                  ((= n 1) (sb-w s26a (enc/ins-str-x 0 31 0)))
+                  ((= n 2) (sb-w (sb-w s26a (enc/ins-stp 1 0 31 0)) (enc/ins-mov 1 2)))
+                  (t (sb-w (sb-w (sb-w s26a (enc/ins-stp 2 1 31 0)) (enc/ins-str-x 0 31 2)) (enc/ins-mov 1 3)))))
+           (s28 (sb-w s27 (enc/ins-mov 0 19)))
+           (s29 (sb-w s28 (enc/ins-add-imm 2 31 0)))
+           (s30 (sb-w s29 (enc/ins-movz 3 n 0)))
+           (s31 (sb-w s30 (enc/ins-mov 4 20)))
+           (s32 (sb-ext s31 "am_rt_mk_struct" nil))
+           (s33 (sb-w s32 (enc/ins-ldp 29 30 31 4)))
+           (s34 (sb-w s33 (enc/ins-add-imm 31 31 48)))
+           (s35 (sb-w s34 (enc/ins-ret 30))))
+      (sb-finish (cond ((= n 1) (STUB-MK-STRUCT1)) ((= n 2) (STUB-MK-STRUCT2)) (t (STUB-MK-STRUCT3))) s35)))
 
   ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
     (cond
       ((= id (STUB-MK-PAIR)) (build-mk-pair))
       ((= id (STUB-MK-VEC)) (build-mk-vec))
-      ((= id (STUB-MK-VEC1)) (build-mk-vec-reg nil))
-      ((= id (STUB-MK-VEC2)) (build-mk-vec-reg t))
+      ((= id (STUB-MK-VEC1)) (build-mk-vec-reg 1))
+      ((= id (STUB-MK-VEC2)) (build-mk-vec-reg 2))
+      ((= id (STUB-MK-VEC3)) (build-mk-vec-reg 3))
+      ((= id (STUB-MK-STRUCT1)) (build-mk-struct-reg 1))
+      ((= id (STUB-MK-STRUCT2)) (build-mk-struct-reg 2))
+      ((= id (STUB-MK-STRUCT3)) (build-mk-struct-reg 3))
       ((= id (STUB-STRUCT-GET)) (build-struct-get))
       ((= id (STUB-VEC-GET)) (build-vec-get))
       ((= id (STUB-CAR)) (build-pair-acc nil))
@@ -1332,5 +1411,6 @@
             (STUB-MK-STRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH)
             (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF)
             (STUB-STRUCT-PRED) (STUB-FREEZE)
-            (STUB-MK-VEC1) (STUB-MK-VEC2))
+            (STUB-MK-VEC1) (STUB-MK-VEC2) (STUB-MK-VEC3)
+            (STUB-MK-STRUCT1) (STUB-MK-STRUCT2) (STUB-MK-STRUCT3))
       used nil)))

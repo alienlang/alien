@@ -809,7 +809,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **10K scroll (p50):** **285.3 us** iOS / **452.5 us** Android.
   - **Touch-to-frame (p50):** **152.6 us** iOS / **277.0 us** Android.
   - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
-  - **Direct ARM64 AOT & Web/PWA footprint:** **9.92 us** p50 (`12.96 us` p99) pinch on Apple Silicon M4 Pro (**1.10x** p50 / **1.11x** p99 Clang `-O2`), **67.8 KiB** (`69,432 B` gz9) cold Web/PWA shell, and **350** public (**361** total) Init-only Lean 4 proofs.
+  - **Direct ARM64 AOT & Web/PWA footprint:** **9.67 us** p50 (`12.96 us` p99) pinch on Apple Silicon M4 Pro (**1.12x** p50 / **1.11x** p99 Clang `-O2`), **67.9 KiB** (`69,516 B` gz9) cold Web/PWA shell, and **375** public (**386** total) Init-only Lean 4 proofs.
   - **Data & visuals:** [`app_shootout_report.json`](../bench/touch/app_shootout_report.json), [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite:**
   - Highest medians across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (under ~120 host load; `/updates` ranges overlap with Bun and Go):

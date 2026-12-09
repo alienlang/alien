@@ -53,18 +53,18 @@
   },
   "wasm32_web_pwa": {
     "vm_wasm_gzip_bytes": 43049,
-    "core_consolidated_mjs_gzip9_bytes": 17926,
+    "core_consolidated_mjs_gzip9_bytes": 17968,
     "alienpic_ambc_gzip_bytes": 9910,
-    "app_glue_css_gzip_bytes": 5900,
-    "cold_shell_total_gzip_bytes": 70106,
+    "app_glue_css_gzip_bytes": 5890,
+    "cold_shell_total_gzip_bytes": 69516,
     "wasm_static_stack_audit_bytes": 13536,
     "direct_wasm32_aot": {
       "compiler": "lib/touch/aot_wasm32{,_enc,_opt,_eq,_link,_stubs}.aln (zero clang, --caps none --strict-types)",
       "aot_core_wasm_raw_bytes": 69998,
       "aot_core_wasm_gzip9_bytes": 32440,
-      "alienpic_aot_wasm_raw_bytes": 46417,
-      "alienpic_aot_wasm_gzip9_bytes": 13840,
-      "combined_core_plus_alienpic_gzip9_bytes": 46280,
+      "alienpic_aot_wasm_raw_bytes": 37596,
+      "alienpic_aot_wasm_gzip9_bytes": 13218,
+      "combined_core_plus_alienpic_gzip9_bytes": 45658,
       "counter_aot_wasm_gzip9_bytes": 1222,
       "node_v24_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
       "bun_1_3_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 350,
+    "theorems_verified": 375,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "350/350 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "375/375 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -1349,6 +1349,51 @@
       "speedup_vs_clang_o2_pinch_p99": 1.11,
       "lean4_public_theorems_verified": 350,
       "lean4_total_theorems_verified": 361
+    }
+  },
+  "wave22_global_wasm32_abi_3provider_audit_studio_v9_arm64_struct_and_lean375": {
+    "wave22a_global_wasm32_stubs_fn_local_err_and_sub68kib_shell": {
+      "alienpic_aot_wasm_raw_bytes": 37596,
+      "alienpic_aot_wasm_gz9_bytes": 13218,
+      "alien_touch_web_mjs_gz9_bytes": 17968,
+      "alien_touch_core_wasm_raw_bytes": 69998,
+      "alien_touch_core_wasm_gz9_bytes": 32440,
+      "app_glue_css_gz9_bytes": 5890,
+      "cold_ui_shell_gz9_bytes": 69516,
+      "wasm32_aot_adversarial_parity_cases": 50
+    },
+    "wave22b_3provider_web_android_compiler_audit_and_playground_split": {
+      "independent_reviewers": 3,
+      "confirmed_fixes_landed": 12,
+      "playground_app_loc_before": 1998,
+      "playground_app_loc_after": 1366,
+      "playground_live_host_loc": 674,
+      "web_host_tests_passed": 116
+    },
+    "wave22c_studio_v9_wasm32_llm_and_direct_a64_neon_dsp": {
+      "ml_mobile_wasm32_simd128_vs_c11_families_bit_exact": ["llama3.2", "qwen3", "smollm2-sparse-bpe"],
+      "audio_rt_direct_a64_neon_elf_bytes": 17536,
+      "audio_rt_direct_a64_neon_macho_bytes": 16584,
+      "audio_rt_3way_c11_wasm32_a64_bit_exact_frames": 64,
+      "core_bloat_bytes": 0
+    },
+    "wave22e_arm64_struct1_3_vec3_stubs_and_lean375": {
+      "arm64_alienpic_ios_obj_bytes": 84581,
+      "arm64_alienpic_android_obj_bytes": 97960,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.67,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_min_us": 9.5,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 12.96,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.83,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 14.33,
+      "speedup_vs_clang_o2_pinch_p50": 1.12,
+      "speedup_vs_clang_o2_pinch_p99": 1.11,
+      "apple_silicon_m4_pro_w3_lazy10k_p50_us": 2.0,
+      "apple_silicon_m4_pro_w3_lazy10k_min_us": 1.92,
+      "apple_silicon_m4_pro_w3_lazy10k_p99_us": 2.67,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.12,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p99_us": 2.83,
+      "lean4_public_theorems_verified": 375,
+      "lean4_total_theorems_verified": 386
     }
   }
 }
