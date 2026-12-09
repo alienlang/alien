@@ -146,20 +146,35 @@
   ;; all slice lengths satisfy required element counts, all products < 2^32, and extra bounds hold.
   (def- ple-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
     (append
-      (list (mr/ins "mov.u32 %r92, %ntid.x")
-            (mr/ins "setp.ne.u32 %p28, %r92, 256")
-            (mr/ins "mov.u32 %r92, %ntid.y")
-            (mr/ins "setp.ne.u32 %p29, %r92, 1")
-            (mr/ins "or.pred %p28, %p28, %p29")
-            (mr/ins "mov.u32 %r92, %ntid.z")
-            (mr/ins "setp.ne.u32 %p29, %r92, 1")
-            (mr/ins "or.pred %p28, %p28, %p29")
-            (mr/ins "mov.u32 %r92, %nctaid.z")
-            (mr/ins "setp.ne.u32 %p29, %r92, 1")
-            (mr/ins "or.pred %p28, %p28, %p29"))
+      '("  mov.u32 %r92, %ntid.x;"
+        "  setp.ne.u32 %p28, %r92, 256;"
+        "  mov.u32 %r92, %ntid.y;"
+        "  setp.ne.u32 %p29, %r92, 1;"
+        "  or.pred %p28, %p28, %p29;"
+        "  mov.u32 %r92, %ntid.z;"
+        "  setp.ne.u32 %p29, %r92, 1;"
+        "  or.pred %p28, %p28, %p29;"
+        "  mov.u32 %r92, %nctaid.z;"
+        "  setp.ne.u32 %p29, %r92, 1;"
+        "  or.pred %p28, %p28, %p29;")
       (mr/need-lines needs nil)
       (mr/extra-lines extra)
-      (list (mr/ins "@%p28 trap"))))
+      '("  @%p28 trap;")))
+
+  ;; Element byte mask (3 for f32, 1 for bf16/f16) for pointer alignment guards.
+  (def- dt-align-mask ((dt sym)) -> i64
+    (if (eq dt 'f32) 3 1))
+
+  ;; Emits grid.x coverage + upper wraparound guard: traps if nctaid.x * step < dim or nctaid.x > max-gx.
+  (def- grid-x-checks ((dim-reg str) (step i64) (max-gx i64)) -> (list (list str))
+    (list (list "mov.u32 %r92, %nctaid.x" (cat "setp.gt.u32 %p29, %r92, " (str max-gx)))
+          (list "mov.u32 %r92, %nctaid.x" (cat "mul.wide.u32 %rd30, %r92, " (str step))
+                (cat "cvt.u64.u32 %rd31, " dim-reg) "setp.lt.u64 %p29, %rd30, %rd31")))
+
+  ;; Emits grid.y range guard (1 <= nctaid.y <= 65535) so B + nctaid.y never wraps 32-bit u32.
+  (def- grid-y-checks () -> (list (list str))
+    (list (list "mov.u32 %r92, %nctaid.y" "setp.eq.u32 %p29, %r92, 0")
+          (list "mov.u32 %r92, %nctaid.y" "setp.gt.u32 %p29, %r92, 65535")))
 
   ;; Emits centered PLE scalar math: %f3 = clamp_NaN((%f0 - %f1) * %f2, 0.0, 1.0) - 0.5.
   ;; %f0 = x, %f1 = lo, %f2 = inv_w -> %f3 = output (preserves NaN via max.NaN / min.NaN).
@@ -193,9 +208,17 @@
                         (cons "%rd22" (list "%r82"))
                         (cons "%rd23" (list "%r82"))
                         (cons "%rd24" (list "%r80" "%r82"))))
-           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
-                        (list "setp.eq.u32 %p29, %r81, 0")
-                        (list "setp.eq.u32 %p29, %r82, 0"))))
+           (extra (append
+                    (list (list "setp.eq.u32 %p29, %r80, 0")
+                          (list "setp.gt.u32 %p29, %r80, 2147483647")
+                          (list "setp.eq.u32 %p29, %r81, 0")
+                          (list "setp.gt.u32 %p29, %r81, 2147483647")
+                          (list "setp.eq.u32 %p29, %r82, 0")
+                          (list "setp.gt.u32 %p29, %r82, 2147483647")
+                          (mr/elem-align-check (list "%rd1" "%rd5") (dt-align-mask dt))
+                          (mr/elem-align-check (list "%rd2" "%rd3" "%rd4") 3))
+                    (grid-x-checks "%r82" 256 8388608)
+                    (grid-y-checks))))
       (mr/cat-lines
         (list (mr/head (ple-fwd-name dt) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
@@ -258,15 +281,24 @@
                         (cons "%rd22" (list "%r82"))
                         (cons "%rd23" (list "%r82"))
                         (cons "%rd24" (list "%r80" "%r84"))))
-           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
-                        (list "setp.eq.u32 %p29, %r81, 0")
-                        (list "setp.eq.u32 %p29, %r82, 0")
-                        ;; Verify D_ple + 2*D_in fits in u32 without wraparound.
-                        (list "cvt.u64.u32 %rd28, %r81"
-                              "mul.lo.u64 %rd28, %rd28, 2"
-                              "cvt.u64.u32 %rd29, %r82"
-                              "add.u64 %rd28, %rd28, %rd29"
-                              "setp.gt.u64 %p29, %rd28, 4294967295"))))
+           (extra (append
+                    (list (list "setp.eq.u32 %p29, %r80, 0")
+                          (list "setp.gt.u32 %p29, %r80, 2147483647")
+                          (list "setp.eq.u32 %p29, %r81, 0")
+                          (list "setp.gt.u32 %p29, %r81, 2147483647")
+                          (list "setp.eq.u32 %p29, %r82, 0")
+                          (list "setp.gt.u32 %p29, %r82, 2147483647")
+                          (list "setp.ge.u32 %p29, %r83, 2139095040")
+                          ;; Verify D_ple + 2*D_in <= 2^31 - 1 without wraparound.
+                          (list "cvt.u64.u32 %rd28, %r81"
+                                "mul.lo.u64 %rd28, %rd28, 2"
+                                "cvt.u64.u32 %rd29, %r82"
+                                "add.u64 %rd28, %rd28, %rd29"
+                                "setp.gt.u64 %p29, %rd28, 2147483647")
+                          (mr/elem-align-check (list "%rd1" "%rd5") (dt-align-mask dt))
+                          (mr/elem-align-check (list "%rd2" "%rd3" "%rd4") 3))
+                    (grid-x-checks "%r84" 256 8388608)
+                    (grid-y-checks))))
       (mr/cat-lines
         (list (mr/head (ple-atoms-fwd-name dt) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
@@ -359,11 +391,19 @@
                         (cons "%rd23" (list "%r82"))
                         (cons "%rd24" (list "%r82"))
                         (cons "%rd25" (list "%r80" "%r81"))))
-           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
-                        (list "setp.eq.u32 %p29, %r81, 0")
-                        (list "setp.eq.u32 %p29, %r82, 0")
-                        (list "setp.lt.u32 %p29, %r83, %r82")
-                        (list "setp.eq.u32 %p29, %r81, 4294967295"))))
+           (extra (append
+                    (list (list "setp.eq.u32 %p29, %r80, 0")
+                          (list "setp.gt.u32 %p29, %r80, 2147483647")
+                          (list "setp.eq.u32 %p29, %r81, 0")
+                          (list "setp.gt.u32 %p29, %r81, 2147483647")
+                          (list "setp.eq.u32 %p29, %r82, 0")
+                          (list "setp.gt.u32 %p29, %r82, 2147483647")
+                          (list "setp.lt.u32 %p29, %r83, %r82")
+                          (list "setp.gt.u32 %p29, %r83, 2147483647")
+                          (mr/elem-align-check (list "%rd1" "%rd2" "%rd6") (dt-align-mask dt))
+                          (mr/elem-align-check (list "%rd3" "%rd4" "%rd5") 3))
+                    (grid-x-checks "%r81" 256 8388608)
+                    (grid-y-checks))))
       (mr/cat-lines
         (list (mr/head (ple-bwd-x-name dt) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
@@ -476,12 +516,20 @@
                         (cons "%rd24" (list "%r82"))
                         (cons "%rd25" (list "%r82"))
                         (cons "%rd26" (list "%r82"))))
-           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
-                        (list "setp.eq.u32 %p29, %r81, 0")
-                        (list "setp.eq.u32 %p29, %r82, 0")
-                        (list "setp.lt.u32 %p29, %r83, %r82")
-                        (list "mov.u32 %r92, %nctaid.y"
-                              "setp.ne.u32 %p29, %r92, 1"))))
+           (extra (append
+                    (list (list "setp.eq.u32 %p29, %r80, 0")
+                          (list "setp.gt.u32 %p29, %r80, 2147483647")
+                          (list "setp.eq.u32 %p29, %r81, 0")
+                          (list "setp.gt.u32 %p29, %r81, 2147483647")
+                          (list "setp.eq.u32 %p29, %r82, 0")
+                          (list "setp.gt.u32 %p29, %r82, 2147483647")
+                          (list "setp.lt.u32 %p29, %r83, %r82")
+                          (list "setp.gt.u32 %p29, %r83, 2147483647")
+                          (list "mov.u32 %r92, %nctaid.y"
+                                "setp.ne.u32 %p29, %r92, 1")
+                          (mr/elem-align-check (list "%rd1" "%rd2") (dt-align-mask dt))
+                          (mr/elem-align-check (list "%rd3" "%rd4" "%rd5" "%rd6" "%rd7") 3))
+                    (grid-x-checks "%r82" 8 268435456))))
       (mr/cat-lines
         (list (mr/head (ple-bwd-params-name dt) (mr/decl-params ps) 256 2048)
               (mr/load-params ps 1 80)
@@ -559,7 +607,7 @@
   (def- rref ((r i64)) -> str (cat "r:" (str r)))
 
   (def- emit ((p PlEnv) (line str)) -> PlEnv
-    (make-plenv (cons line (plenv-rev p)) (plenv-next-reg p)))
+    (make-plenv (cons line (plenv-rev p)) (fx+ (plenv-next-reg p) 1)))
 
   (def- alloc ((p PlEnv) (dt sym) (n i64)) -> PlEnv
     (make-plenv (cons (cat "ALLOC " (str dt) " " (str n) " UNINIT") (plenv-rev p))

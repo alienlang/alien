@@ -6,7 +6,6 @@
 ;;; and pure PLAN_CREATE line builders for 16-bit (Swish-)LayerNorm forward & 1-pass backward plans.
 
 (module ml.recsys_auto_graph
-  (import ml.num :as num)
   (import ml.exec_wire :as ew)
   (import ml.cuda_dcn_tc_dyn :as dcn)
   (import ml.plan_dcn_fuse :as pdf)
@@ -169,26 +168,26 @@
       (pdf/make-dcncfg dt dt bdt (recsysdcnspec-b c) (recsysdcnspec-d c) (recsysdcnspec-layers c)
                        (recsysdcnspec-train c) dt (not (recsysdcnspec-tb c)))))
 
-  ;; Generates numbered keys ("w.0" "b.0" ...) for plan_dcn_fuse inputs.
+  ;; Generates numbered input keys matching ml.plan_dcn_fuse ("x0", all "w.*", all "b.*", "head_w", "head_b", ["y"]).
   (def- dcn-fuse-input-keys ((layers i64) (train bool)) -> (list str)
-    (let ((wb (dcn-fuse-wb-keys 0 layers nil)))
-      (append (cons "x0" wb) (if train (list "head_w" "head_b" "y") (list "head_w" "head_b")))))
+    (let ((tail (if train (list "head_w" "head_b" "y") (list "head_w" "head_b"))))
+      (cons "x0" (dcn-fuse-seq-keys "w." (fx- layers 1) (dcn-fuse-seq-keys "b." (fx- layers 1) tail)))))
 
-  ;; Tail loop building ("w.0" "b.0" ... "w.<L-1>" "b.<L-1>").
-  (def- dcn-fuse-wb-keys ((i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
-      (dcn-fuse-wb-keys (fx+ i 1) n (cons (cat "b." (str i)) (cons (cat "w." (str i)) acc)))))
+  ;; Tail loop prepending ("<pfx>0" ... "<pfx><i>") onto tail with zero append/reverse.
+  (def- dcn-fuse-seq-keys ((pfx str) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (dcn-fuse-seq-keys pfx (fx- i 1) (cons (cat pfx (str i)) acc))))
 
-  ;; Generates output keys for plan_dcn_fuse.
+  ;; Generates output keys matching ml.plan_dcn_fuse ("loss", "dw.0", "db.0", ..., "d_head_w", "d_head_b").
   (def- dcn-fuse-output-keys ((layers i64) (train bool)) -> (list str)
     (if (not train)
       (list "logits")
-      (append (list "loss" "d_head_w" "d_head_b") (dcn-fuse-dwb-keys 0 layers nil))))
+      (cons "loss" (dcn-fuse-dwb-tail (fx- layers 1) (list "d_head_w" "d_head_b")))))
 
-  ;; Tail loop building ("dw.0" "db.0" ...).
-  (def- dcn-fuse-dwb-keys ((i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
-      (dcn-fuse-dwb-keys (fx+ i 1) n (cons (cat "db." (str i)) (cons (cat "dw." (str i)) acc)))))
+  ;; Tail loop prepending ("dw.0" "db.0" ... "dw.<i>" "db.<i>") onto tail with zero append/reverse.
+  (def- dcn-fuse-dwb-tail ((i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (dcn-fuse-dwb-tail (fx- i 1) (cons (cat "dw." (str i)) (cons (cat "db." (str i)) acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shape-driven automatic backend dispatch policy (fail-closed)
@@ -205,6 +204,8 @@
              (layers (recsysdcnspec-layers cfg))
              (half-p (or (eq dt 'bf16) (eq dt 'f16))))
         (cond
+          ((not (eq (recsysdcnspec-train cfg) train))
+           (cons 'err (cat "recsys-auto-route: dcn-v2 train flag mismatch for " name)))
           ((not (or half-p (eq dt 'f32)))
            (cons 'err (cat "recsys-auto-route: dcn-v2 unsupported dtype " (str dt))))
           ((or (fx<= b 0) (fx<= d 0) (fx<= layers 0))
@@ -305,7 +306,7 @@
                  cfg train ik ok))))))
 
   ;; Routes a (Swish-)LayerNorm block spec to 1-pass warp backward, 16-bit warp forward, or autograd fallback.
-  (def- route-swish-ln ((name str) (cfg any)) -> (pair sym any)
+  (def- route-swish-ln ((name str) (cfg any) (train bool)) -> (pair sym any)
     (if (not (recsysswishlncfg-p cfg))
       (cons 'err (cat "recsys-auto-route: block " name " requires RecSysSwishLnCfg"))
       (let* ((dt (recsysswishlncfg-dt cfg))
@@ -314,12 +315,14 @@
              (eps (recsysswishlncfg-eps cfg))
              (bwd (recsysswishlncfg-bwd cfg)))
         (cond
+          ((not (eq bwd train))
+           (cons 'err (cat "recsys-auto-route: swish-ln train/bwd flag mismatch for " name)))
           ((not (or (eq dt 'bf16) (eq dt 'f16) (eq dt 'f32)))
            (cons 'err (cat "recsys-auto-route: swish-ln unsupported dtype " (str dt))))
           ((or (fx<= rows 0) (fx<= cols 0) (fx> rows (fx/ 2147483647 cols)))
            (cons 'err (cat "recsys-auto-route: swish-ln invalid rows/cols for " name)))
-          ((or (not (num/f64-finite-p eps)) (f64< eps 0.0))
-           (cons 'err (cat "recsys-auto-route: swish-ln requires finite eps >= 0 for " name)))
+          ((or (not (f64= eps eps)) (f64< eps 0.0) (f64> eps 3.4028234663852886e38))
+           (cons 'err (cat "recsys-auto-route: swish-ln requires f32-finite eps >= 0 for " name)))
           ((and bwd (lbw/ln-bwd-pk-ok-p dt cols))
            (cons 'ok
                  (make-recsysroute
@@ -360,7 +363,7 @@
         ((eq kind 'mmoe-ple) (route-mmoe-ple name cfg train))
         ((eq kind 'sparse-moe) (route-sparse-moe name cfg train))
         ((eq kind 'wukong-fm) (route-wukong-fm name cfg train))
-        ((eq kind 'swish-ln) (route-swish-ln name cfg))
+        ((eq kind 'swish-ln) (route-swish-ln name cfg train))
         (t (cons 'err (cat "recsys-auto-route: unknown block kind " (str kind)))))))
 
   ;; Validates and routes every block in a RecSysModelSpec, rejecting empty models or duplicate block names.
