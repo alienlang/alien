@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -428,7 +428,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return alWrap((3 + tl))
 		}
-	case 152, 153, 154, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 199, 201, 203, 204, 205, 206, 208, 209:
+	case 152, 153, 154, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 199, 201, 203, 204, 205, 206, 208, 209, 240, 241, 242:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 5
 		} else {
@@ -456,7 +456,7 @@ func xaInstSize(ins any, pos any) any {
 		}
 	case 171:
 		return alWrap((4 + xaMemTailLen(nth(2, ins), nth(3, ins))))
-	case 155, 156:
+	case 155, 156, 239:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 6
 		} else {
@@ -1029,6 +1029,14 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEnc0f38XxRaw(204, nth(1, ins), nth(2, ins), acc)
 	case 160:
 		return xaEnc0f38XxRaw(205, nth(1, ins), nth(2, ins), acc)
+	case 239:
+		return xaEnc0f3aXxiRaw(204, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 240:
+		return xaEnc0f38XxRaw(200, nth(1, ins), nth(2, ins), acc)
+	case 241:
+		return xaEnc0f38XxRaw(201, nth(1, ins), nth(2, ins), acc)
+	case 242:
+		return xaEnc0f38XxRaw(202, nth(1, ins), nth(2, ins), acc)
 	case 161:
 		return xaEncVexRrrPpRaw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 162:
@@ -1534,7 +1542,7 @@ func xaEncPfx0f3aXxiRaw(pfx any, opc3 any, xdst any, xsrc any, imm8 any, acc any
 	}
 }
 
-// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 func xaEnc0f38XxRaw(opc3 any, xdst any, xsrc any, acc any) any {
 	d := xaChkReg16(xdst, "0f38-xx")
 	s := xaChkReg16(xsrc, "0f38-xx")
@@ -1545,6 +1553,21 @@ func xaEnc0f38XxRaw(opc3 any, xdst any, xsrc any, acc any) any {
 		return alCons(xaPk5(xaRex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
 	} else {
 		return alCons(xaPk4(15, 56, opc3, mrm), acc)
+	}
+}
+
+// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+func xaEnc0f3aXxiRaw(opc3 any, xdst any, xsrc any, imm8 any, acc any) any {
+	d := xaChkReg16(xdst, "0f3a-xxi")
+	s := xaChkReg16(xsrc, "0f3a-xxi")
+	ib := xaChkU8(imm8, "0f3a-xxi")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+	if ((dhi == 1) || (shi == 1)) {
+		return alCons(xaPk6(xaRex(0, dhi, 0, shi), 15, 58, opc3, mrm, ib), acc)
+	} else {
+		return alCons(xaPk5(15, 58, opc3, mrm, ib), acc)
 	}
 }
 

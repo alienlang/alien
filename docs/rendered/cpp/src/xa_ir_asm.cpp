@@ -944,6 +944,14 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
     return int64_t{159};
   } else if (al_equal(op, "sha256msg2-xx")) {
     return int64_t{160};
+  } else if (al_equal(op, "sha1rnds4-xxi")) {
+    return int64_t{239};
+  } else if (al_equal(op, "sha1nexte-xx")) {
+    return int64_t{240};
+  } else if (al_equal(op, "sha1msg1-xx")) {
+    return int64_t{241};
+  } else if (al_equal(op, "sha1msg2-xx")) {
+    return int64_t{242};
   } else if (al_equal(op, "shufps-xxi")) {
     return int64_t{221};
   } else {
@@ -4920,6 +4928,10 @@ template <typename A = AlVal>
       case int64_t{224}:
       case int64_t{225}:
       case int64_t{226}:
+      case int64_t{239}:
+      case int64_t{240}:
+      case int64_t{241}:
+      case int64_t{242}:
       {
         return nullptr;
       }
@@ -7418,6 +7430,28 @@ template <typename A = AlVal>
       case int64_t{160}:
       {
         return xa_gas_xx("  sha256msg2 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
+      }
+      case int64_t{239}:
+      {
+        return xa_cat5(
+          "  sha1rnds4 ",
+          xa_xmm_name(al_nth(int64_t{1}, ins)),
+          ", ",
+          xa_xmm_name(al_nth(int64_t{2}, ins)),
+          xa_cat3(", ", al_str(al_nth(int64_t{3}, ins)), "\n")
+        );
+      }
+      case int64_t{240}:
+      {
+        return xa_gas_xx("  sha1nexte ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
+      }
+      case int64_t{241}:
+      {
+        return xa_gas_xx("  sha1msg1 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
+      }
+      case int64_t{242}:
+      {
+        return xa_gas_xx("  sha1msg2 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
       }
       case int64_t{161}:
       {
