@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import touch.aot_wasm32 :as aw)
+(import touch.web_bundle :as wb)
 
 ;; Abort build with diagnostic message if an invariant or budget fails.
 (def- need ((ok bool) (msg str)) -> bool
@@ -109,95 +110,21 @@
 (def- numbered-names ((pfx str) (i i64) (acc (list str))) -> (list str)
   (if (< i 0) acc (numbered-names pfx (- i 1) (cons (cat pfx (str i) ".jpg") acc))))
 
-;; Strip line-level // comments and blank lines safely (zero mutation inside strings/templates/regex).
-(def- strip-lines-loop ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    (reverse acc)
-    (let ((tln (s/trim (car lines))))
-      (if (or (equal tln "") (s/starts-with tln "//"))
-        (strip-lines-loop (cdr lines) acc)
-        (strip-lines-loop (cdr lines) (cons tln acc))))))
-
-(def- strip-js-comments ((src str)) -> str
-  (cat (s/join-nonempty (strip-lines-loop (s/split-lines src) nil) "\n") "\n"))
-
-;; Extract identifier right after "export const " or "export function " (for am_web_protocol.mjs).
-(def- first-ident ((s str) (i i64)) -> str
-  (if (>= i (len s)) s
-    (let ((c (byte s i)))
-      (if (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))
-              (and (>= c 48) (<= c 57)) (= c 95) (= c 36))
-        (first-ident s (+ i 1))
-        (sub s 0 i)))))
-
-(def- collect-proto-exports ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines) (reverse acc)
-    (let ((ln (s/trim (car lines))))
-      (cond
-        ((s/starts-with ln "export const ")
-         (collect-proto-exports (cdr lines) (cons (first-ident (sub ln 13 (len ln)) 0) acc)))
-        ((s/starts-with ln "export function ")
-         (collect-proto-exports (cdr lines) (cons (first-ident (sub ln 16 (len ln)) 0) acc)))
-        (t (collect-proto-exports (cdr lines) acc))))))
-
-;; Rewrite local "./am_web_<mod>.mjs" imports into IIFE destructuring and strip leading "export ".
-(def- rewrite-import-line ((ln str)) -> str
-  (let ((from-pos (s/index-of ln " from \"./am_web_")))
-    (cond
-      ((and (s/starts-with ln "import ") (>= from-pos 0))
-       (let* ((rest (sub ln (+ from-pos 16) (len ln)))
-              (dot (s/index-of rest ".mjs\""))
-              (mname (if (>= dot 0) (sub rest 0 dot) rest))
-              (lhs (s/trim (sub ln 7 from-pos))))
-         (if (s/starts-with lhs "* as ")
-           (cat "const " (s/trim (sub lhs 5 (len lhs))) "=__m_" mname ";")
-           (cat "const " lhs "=__m_" mname ";"))))
-      ((equal ln "export { AM };") "")
-      ((s/starts-with ln "export ") (sub ln 7 (len ln)))
-      (t ln))))
-
-(def- rewrite-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines) (reverse acc)
-    (let ((tln (s/trim (car lines))))
-      (if (or (equal tln "") (s/starts-with tln "//"))
-        (rewrite-lines (cdr lines) acc)
-        (let ((rw (rewrite-import-line tln)))
-          (if (equal rw "")
-            (rewrite-lines (cdr lines) acc)
-            (rewrite-lines (cdr lines) (cons rw acc))))))))
-
-(def- wrap-iife ((mname str) (src str) (exports-csv str)) -> str
-  (cat "const __m_" mname "=(()=>{\n"
-       (s/join-nonempty (rewrite-lines (s/split-lines src) nil) "\n")
-       "\nreturn{" exports-csv "};\n})();\n"))
-
-;; Consolidate all 7 ext/touch/web core ES modules into one collision-free, zero-waterfall
-;; alien_touch_web.mjs bundle (saves ~3 KiB gz9 & eliminates 6 cold-start HTTP fetches).
+;; Consolidate all 7 ext/touch/web core ES modules via touch.web_bundle into one
+;; collision-free, zero-waterfall alien_touch_web.mjs bundle.
 (def- bundle-core-js ((web-core str)) -> str (!fs-ro !try)
-  (let* ((proto-src (read-file (cat web-core "/am_web_protocol.mjs")))
-         (proto-ex (s/join-nonempty (collect-proto-exports (s/split-lines proto-src) nil) ","))
-         (codec-ex "AM,viewCount,evAdmitted,effAdmitted,capMask,propIsI32,propIsStr,evBindable,propValid,isKindId,utf8,utf8Len,utf8Decode,trsInvert,cssTransform,packVel,AmInvalid,reader,encodeEv,encodeEvBatch,decodeAmbp,decodeAmef,parseNativePayload,decodeAmmq,encodeAmmr")
-         (meas-ex "AM_WEB_FONT_STACK,fontCss,lineHQ4,TextMeasurer,renderPlan,watchMeasureEnv")
-         (nat-ex "scanFlatJson,isHttpsUrl,validateServiceBody,AlienWebNativeRegistry,dispatchNative,installStandardServices")
-         (gest-ex "touchActionFor,ActivationPermit,issuePermit,EMPTY_LEDGER,ledgerRetain,ledgerRemove,ledgerAdd,buildCancelBatch,Coalescer,GestureController")
-         (rec-ex "AM_WEB_MAX_SENTINEL_PX,AbortBreaker,emptyShadow,prepare,sentinelPx,fwdScroll,invScroll,sheetGeometry,ModalHistory,springEasing,Reconciler")
-         (host-ex "WASM_EXPORTS,AlienWebHost,boot"))
-    (cat (wrap-iife "protocol" proto-src proto-ex)
-         (wrap-iife "codec" (read-file (cat web-core "/am_web_codec.mjs")) codec-ex)
-         (wrap-iife "measure" (read-file (cat web-core "/am_web_measure.mjs")) meas-ex)
-         (wrap-iife "native" (read-file (cat web-core "/am_web_native.mjs")) nat-ex)
-         (wrap-iife "gestures" (read-file (cat web-core "/am_web_gestures.mjs")) gest-ex)
-         (wrap-iife "reconciler" (read-file (cat web-core "/am_web_reconciler.mjs")) rec-ex)
-         (wrap-iife "host" (read-file (cat web-core "/am_web_host.mjs")) host-ex)
-         "export const {AlienWebHost,boot}=__m_host;\n"
-         "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=__m_native;\n"
-         "export const {TextMeasurer}=__m_measure;\n")))
+  (wb/bundle-core-js-sources
+    (read-file (cat web-core "/am_web_protocol.mjs"))
+    (read-file (cat web-core "/am_web_codec.mjs"))
+    (read-file (cat web-core "/am_web_measure.mjs"))
+    (read-file (cat web-core "/am_web_native.mjs"))
+    (read-file (cat web-core "/am_web_gestures.mjs"))
+    (read-file (cat web-core "/am_web_reconciler.mjs"))
+    (read-file (cat web-core "/am_web_host.mjs"))))
 
 ;; Rewrite alienpic_web.mjs source imports to the consolidated alien_touch_web.mjs bundle.
 (def- rewrite-app-glue ((src str)) -> str
-  (let* ((s1 (s/replace-all src "\"./am_web_host.mjs\"" "\"./alien_touch_web.mjs\""))
-         (s2 (s/replace-all s1 "\"./am_web_native.mjs\"" "\"./alien_touch_web.mjs\"")))
-    (strip-js-comments s2)))
+  (wb/rewrite-core-imports src))
 
 ;; Build all static assets, enforce §1.4 budgets, and write dist/alienpic atomically.
 (def- build-static ((root str) (out-dir str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
@@ -284,10 +211,10 @@
                                (gz-bytes (cat stage "/alienpic_web.mjs"))))))
              (total-gz (+ wasm-gz (+ js-gz glue-gz))))
         (need (not (sh/file-p (cat stage "/am_web_dev_client.mjs"))) "dev client leaked")
-        (need (<= wasm-gz 51200) (cat "core+app AOT wasm gzip > 50 KiB: " (str wasm-gz)))
+        (need (<= wasm-gz 49152) (cat "core+app AOT wasm gzip > 48 KiB: " (str wasm-gz)))
         (need (<= js-gz 22528) (cat "core JS gzip > 22 KiB: " (str js-gz)))
         (need (<= glue-gz 6144) (cat "shell glue gzip > 6 KiB: " (str glue-gz)))
-        (need (<= total-gz 81920) (cat "cold shell gzip > 80 KiB: " (str total-gz)))
+        (need (<= total-gz 77824) (cat "cold shell gzip > 76 KiB: " (str total-gz)))
         ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
         (need
           (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets) (sh/mkdir-p out-media))
@@ -305,7 +232,7 @@
         (print (cat "AlienPic Direct-Wasm32-AOT Web bundle built: gen=" gen " out=" out-dir))
         (print (cat "  core-wasm=" (str core-gz) "B  app-wasm=" (str app-gz)
                     "B  core-js=" (str js-gz) "B (<= 22528 B)  glue=" (str glue-gz)
-                    "B  total-cold-shell=" (str total-gz) "B (<= 81920 B PASS)  lazy-db-wasm="
+                    "B  total-cold-shell=" (str total-gz) "B (<= 77824 B PASS)  lazy-db-wasm="
                     (str (gz-bytes (cat stage "/alienpic_db.wasm"))) "B"))
         0))))
 

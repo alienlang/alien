@@ -1,0 +1,249 @@
+;;; lib/touch/web_bundle.aln -- Pure zero-dependency ES module IIFE bundler for
+;;; consolidating the 7 ext/touch/web/am_web_*.mjs core host modules into one
+;;; collision-free alien_touch_web.mjs bundle (used by both AlienPic Web and
+;;; AlienPic Playground static builds; 100% pure --caps none, --strict-types).
+
+(module touch.web_bundle
+  (import str :as s)
+  (import result :as res)
+  (export strip-js-comments bundle-core-js-checked bundle-core-js-sources rewrite-core-imports)
+
+  ;; Toggle template-literal parity across unescaped backtick characters on one line,
+  ;; stopping at // comments when outside a template literal or quoted string.
+  (def- scan-backticks ((ln str) (i i64) (in-tmpl bool) (q i64)) -> bool
+    (if (>= i (len ln))
+      in-tmpl
+      (let ((c (byte ln i)))
+        (cond
+          (in-tmpl
+           (cond
+             ((= c 92) (scan-backticks ln (+ i 2) t 0))
+             ((= c 96) (scan-backticks ln (+ i 1) nil 0))
+             (t (scan-backticks ln (+ i 1) t 0))))
+          ((> q 0)
+           (cond
+             ((= c 92) (scan-backticks ln (+ i 2) nil q))
+             ((= c q) (scan-backticks ln (+ i 1) nil 0))
+             (t (scan-backticks ln (+ i 1) nil q))))
+          ((and (= c 47) (< (+ i 1) (len ln)) (= (byte ln (+ i 1)) 47))
+           nil)
+          ((or (= c 34) (= c 39))
+           (scan-backticks ln (+ i 1) nil c))
+          ((= c 96)
+           (scan-backticks ln (+ i 1) t 0))
+          (t (scan-backticks ln (+ i 1) nil 0))))))
+
+  ;; Strip line-level // comments and blank lines outside multi-line template literals.
+  (def- strip-lines-loop ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((raw (car lines)))
+        (if in-tmpl
+          (strip-lines-loop (cdr lines) (scan-backticks raw 0 t 0) (cons raw acc))
+          (let ((tln (s/trim raw)))
+            (if (or (equal tln "") (s/starts-with tln "//"))
+              (strip-lines-loop (cdr lines) nil acc)
+              (strip-lines-loop (cdr lines) (scan-backticks raw 0 nil 0) (cons tln acc))))))))
+
+  ;; Join a list of lines with "\n" while preserving empty lines verbatim (linear !strbuf).
+  (def- join-lines-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-lines-loop (cdr xs) nil s2))))
+
+  ;; Strip blank lines and leading // comment lines while preserving multi-line template literals.
+  (def strip-js-comments ((src str)) -> str
+    (cat (join-lines-loop (strip-lines-loop (s/split-lines src) nil nil) t (strbuf-new 256)) "\n"))
+
+  ;; True if byte c is valid inside a JS identifier.
+  (def- ident-byte? ((c i64)) -> bool
+    (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))
+        (and (>= c 48) (<= c 57)) (= c 95) (= c 36)))
+
+  ;; Extract identifier prefix starting at byte 0 of src.
+  (def- first-ident ((src str) (i i64)) -> str
+    (if (>= i (len src)) src
+      (if (ident-byte? (byte src i)) (first-ident src (+ i 1)) (sub src 0 i))))
+
+  ;; Split comma-separated declarators at bracket/quote depth 0 for "export const a=..., b=...;".
+  (def- collect-decl-idents ((s0 str) (i i64) (depth i64) (q i64) (expect-id bool)
+                             (acc (list str))) -> (list str)
+    (if (>= i (len s0))
+      (reverse acc)
+      (let ((c (byte s0 i)))
+        (cond
+          ((> q 0)
+           (cond
+             ((= c 92) (collect-decl-idents s0 (+ i 2) depth q nil acc))
+             ((= c q) (collect-decl-idents s0 (+ i 1) depth 0 nil acc))
+             (t (collect-decl-idents s0 (+ i 1) depth q nil acc))))
+          (expect-id
+           (if (or (= c 32) (= c 9))
+             (collect-decl-idents s0 (+ i 1) depth 0 t acc)
+             (let ((id (first-ident (sub s0 i (len s0)) 0)))
+               (if (> (len id) 0)
+                 (collect-decl-idents s0 (+ i (len id)) depth 0 nil (cons id acc))
+                 (collect-decl-idents s0 (+ i 1) depth 0 nil acc)))))
+          ((and (= c 47) (< (+ i 1) (len s0)) (= (byte s0 (+ i 1)) 47))
+           (reverse acc))
+          ((or (= c 34) (= c 39) (= c 96))
+           (collect-decl-idents s0 (+ i 1) depth c nil acc))
+          ((or (= c 40) (= c 91) (= c 123))
+           (collect-decl-idents s0 (+ i 1) (+ depth 1) 0 nil acc))
+          ((or (= c 41) (= c 93) (= c 125))
+           (collect-decl-idents s0 (+ i 1) (if (> depth 0) (- depth 1) 0) 0 nil acc))
+          ((and (= depth 0) (= c 44))
+           (collect-decl-idents s0 (+ i 1) 0 0 t acc))
+          ((and (= depth 0) (= c 59))
+           (reverse acc))
+          (t (collect-decl-idents s0 (+ i 1) depth 0 nil acc))))))
+
+  ;; Collect top-level exported identifiers (const/let including multi-decl, function, async function, class, export { AM };).
+  (def- collect-exports ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (res/Result (list str) str)
+    (if (null lines)
+      (res/Ok (reverse acc))
+      (let ((raw (car lines)))
+        (if in-tmpl
+          (collect-exports (cdr lines) (scan-backticks raw 0 t 0) acc)
+          (let ((ln (s/trim raw)))
+            (if (or (equal ln "") (s/starts-with ln "//"))
+              (collect-exports (cdr lines) nil acc)
+              (let ((nxt (scan-backticks raw 0 nil 0)))
+                (cond
+                  ((equal ln "export { AM };")
+                   (collect-exports (cdr lines) nxt (cons "AM" acc)))
+                  ((s/starts-with ln "export const ")
+                   (collect-exports (cdr lines) nxt
+                     (append (reverse (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)) acc)))
+                  ((s/starts-with ln "export let ")
+                   (collect-exports (cdr lines) nxt
+                     (append (reverse (collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)) acc)))
+                  ((s/starts-with ln "export function ")
+                   (collect-exports (cdr lines) nxt (cons (first-ident (sub ln 16 (len ln)) 0) acc)))
+                  ((s/starts-with ln "export async function ")
+                   (collect-exports (cdr lines) nxt (cons (first-ident (sub ln 22 (len ln)) 0) acc)))
+                  ((s/starts-with ln "export class ")
+                   (collect-exports (cdr lines) nxt (cons (first-ident (sub ln 13 (len ln)) 0) acc)))
+                  ((s/starts-with ln "export ")
+                   (res/Err (cat "web_bundle: unsupported export form: " ln)))
+                  (t (collect-exports (cdr lines) nxt acc))))))))))
+
+  ;; Check whether every named identifier in "{ a, b }" exists in the provider's export map.
+  (def- check-named-bindings ((names (list str)) (avail (map str bool)) (mname str)) -> (res/Result bool str)
+    (if (null names)
+      (res/Ok t)
+      (let ((nm (s/trim (car names))))
+        (cond
+          ((equal nm "") (check-named-bindings (cdr names) avail mname))
+          ((>= (s/index-of nm " as ") 0)
+           (res/Err (cat "web_bundle: aliased named import unsupported: " nm)))
+          ((not (has avail nm))
+           (res/Err (cat "web_bundle: missing export " nm " from am_web_" mname)))
+          (t (check-named-bindings (cdr names) avail mname))))))
+
+  ;; Rewrite local "./am_web_<mod>.mjs" imports into IIFE destructuring and verify named exports exist.
+  (def- rewrite-import-line ((ln str) (exports-by-mod (map str (map str bool)))) -> (res/Result str str)
+    (let ((from-pos (s/index-of ln " from \"./am_web_")))
+      (cond
+        ((and (s/starts-with ln "import ") (>= from-pos 0))
+         (let* ((rest (sub ln (+ from-pos 16) (len ln)))
+                (dot (s/index-of rest ".mjs\""))
+                (mname (if (>= dot 0) (sub rest 0 dot) rest))
+                (lhs (s/trim (sub ln 7 from-pos))))
+           (if (not (has exports-by-mod mname))
+             (res/Err (cat "web_bundle: unknown provider module: " mname))
+             (if (s/starts-with lhs "* as ")
+               (res/Ok (cat "const " (s/trim (sub lhs 5 (len lhs))) "=__m_" mname ";"))
+               (if (and (s/starts-with lhs "{") (s/ends-with lhs "}"))
+                 (let ((inner (sub lhs 1 (- (len lhs) 1))))
+                   (match (check-named-bindings (s/split-str inner ",") (get exports-by-mod mname) mname)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok _) (res/Ok (cat "const " lhs "=__m_" mname ";")))))
+                 (res/Err (cat "web_bundle: unsupported import binding: " ln)))))))
+        ((s/starts-with ln "import ")
+         (res/Err (cat "web_bundle: unsupported import form: " ln)))
+        ((equal ln "export { AM };") (res/Ok ""))
+        ((or (s/starts-with ln "export const ")
+             (s/starts-with ln "export let ")
+             (s/starts-with ln "export function ")
+             (s/starts-with ln "export async function ")
+             (s/starts-with ln "export class "))
+         (res/Ok (sub ln 7 (len ln))))
+        ((s/starts-with ln "export ")
+         (res/Err (cat "web_bundle: unsupported export form: " ln)))
+        (t (res/Ok ln)))))
+
+  ;; Rewrite every source line outside multi-line template literals, dropping blank and // lines.
+  (def- rewrite-lines ((lines (list str)) (in-tmpl bool) (exports-by-mod (map str (map str bool)))
+                       (acc (list str))) -> (res/Result (list str) str)
+    (if (null lines)
+      (res/Ok (reverse acc))
+      (let ((raw (car lines)))
+        (if in-tmpl
+          (rewrite-lines (cdr lines) (scan-backticks raw 0 t 0) exports-by-mod (cons raw acc))
+          (let ((tln (s/trim raw)))
+            (if (or (equal tln "") (s/starts-with tln "//"))
+              (rewrite-lines (cdr lines) nil exports-by-mod acc)
+              (let ((nxt (scan-backticks raw 0 nil 0)))
+                (match (rewrite-import-line tln exports-by-mod)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok rw)
+                   (if (equal rw "")
+                     (rewrite-lines (cdr lines) nxt exports-by-mod acc)
+                     (rewrite-lines (cdr lines) nxt exports-by-mod (cons rw acc))))))))))))
+
+  ;; Convert a list of exported identifier names into a lookup set.
+  (def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))
+
+  ;; Wrap one module in an isolated IIFE and register its derived exports for downstream modules.
+  (def- bundle-mods-loop ((mods (list (pair str str))) (exports-by-mod (map str (map str bool)))
+                          (acc (list str))) -> (res/Result str str)
+    (if (null mods)
+      (res/Ok (cat (s/join-nonempty (reverse acc) "")
+                   "export const {AlienWebHost,boot}=__m_host;\n"
+                   "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=__m_native;\n"
+                   "export const {TextMeasurer}=__m_measure;\n"))
+      (let* ((mname (car (car mods)))
+             (lines (s/split-lines (cdr (car mods)))))
+        (match (collect-exports lines nil nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ex-list)
+           (match (rewrite-lines lines nil exports-by-mod nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rw-lines)
+              (let ((chunk (cat "const __m_" mname "=(()=>{\n"
+                                (join-lines-loop rw-lines t (strbuf-new 1024))
+                                "\nreturn{" (s/join-nonempty ex-list ",") "};\n})();\n")))
+                (bundle-mods-loop (cdr mods)
+                                  (put exports-by-mod mname (list-to-set ex-list (map)))
+                                  (cons chunk acc))))))))))
+
+  ;; Checked bundler returning Result(bundle, err) for pure unit testing and fail-closed builds.
+  (def bundle-core-js-checked ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
+                               (gest-src str) (rec-src str) (host-src str)) -> (res/Result str str)
+    (bundle-mods-loop
+      (list (cons "protocol" proto-src)
+            (cons "codec" codec-src)
+            (cons "measure" meas-src)
+            (cons "native" nat-src)
+            (cons "gestures" gest-src)
+            (cons "reconciler" rec-src)
+            (cons "host" host-src))
+      (map) nil))
+
+  ;; Consolidate the 7 core ES module sources into one single-file alien_touch_web.mjs module.
+  (def bundle-core-js-sources ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
+                               (gest-src str) (rec-src str) (host-src str)) -> str
+    (match (bundle-core-js-checked proto-src codec-src meas-src nat-src gest-src rec-src host-src)
+      ((res/Ok bs) bs)
+      ((res/Err msg) (error msg))))
+
+  ;; Rewrite app/playground imports of ./am_web_{host,native,measure}.mjs to ./alien_touch_web.mjs.
+  (def rewrite-core-imports ((src str)) -> str
+    (let* ((s1 (s/replace-all src "\"./am_web_host.mjs\"" "\"./alien_touch_web.mjs\""))
+           (s2 (s/replace-all s1 "\"./am_web_native.mjs\"" "\"./alien_touch_web.mjs\""))
+           (s3 (s/replace-all s2 "\"./am_web_measure.mjs\"" "\"./alien_touch_web.mjs\"")))
+      (strip-js-comments s3))))

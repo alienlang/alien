@@ -570,9 +570,16 @@ async function runAdversarial() {
 }
 const adversarialCount = await runAdversarial();
 
-// Validate w2_diff1k compiles & validates cleanly too.
-const w2Bytes = fs.readFileSync(path.join(artDir, "w2_diff1k.aot.wasm"));
-assert.ok(WebAssembly.validate(w2Bytes), "w2_diff1k.aot.wasm must validate");
+// Validate w2_diff1k compiles & validates cleanly too, and assert imports(app) subset of exports(core).
+const coreExportSet = new Set(WebAssembly.Module.exports(new WebAssembly.Module(coreBytes)).map((e) => e.name));
+for (const nm of ["counter", "pulse_feed", "w1_flex500", "w2_diff1k", "w4_bump10k", "w5_chat60", "alienpic"]) {
+  const mod = new WebAssembly.Module(fs.readFileSync(path.join(artDir, `${nm}.aot.wasm`)));
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    if (imp.module === "env" && imp.kind === "function") {
+      assert.ok(coreExportSet.has(imp.name), `${nm}.aot.wasm imports missing core export: ${imp.name}`);
+    }
+  }
+}
 
 // Verify sub-50 KiB combined gzip-9 Wasm budget for 3-screen AlienPic AOT!
 const coreGz = zlib.gzipSync(coreBytes, { level: 9 }).length;
