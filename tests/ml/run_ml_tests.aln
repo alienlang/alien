@@ -1775,6 +1775,9 @@
       (run-marker-check repo-dir "swish_ln + fp8 quant FFI (CPU and mock CUDA/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m16_swish_ln_ffi_test.aln") nil
         "M16_SWISH_LN_FFI_OK")
+      (run-marker-check repo-dir "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") nil
+        "M17_SM90A_WGMMA_FFI_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")

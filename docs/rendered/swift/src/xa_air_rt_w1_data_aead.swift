@@ -5797,10 +5797,10 @@ private func xaAirRtW1dEccInv() -> Any? {
                 [
                     ["st", "ptr", ["alloca", 400]],
                     ["fp", "ptr", "st"],
-                    ["gp", "ptr", ["+", "st", 80]],
-                    ["dv", "ptr", ["+", "st", 160]],
-                    ["ev", "ptr", ["+", "st", 240]],
-                    ["mp", "ptr", ["+", "st", 320]],
+                    ["gp", "ptr", ["ptr+", "st", 80]],
+                    ["dv", "ptr", ["ptr+", "st", 160]],
+                    ["ev", "ptr", ["ptr+", "st", 240]],
+                    ["mp", "ptr", ["ptr+", "st", 320]],
                     ["src", "ptr", ["i64->ptr", "ap"]],
                     ["dst", "ptr", ["i64->ptr", "dp"]],
                     ["mask", "i64", 67108863],
@@ -6164,7 +6164,7 @@ private func xaAirRtW1dEccInvPub() -> Any? {
                 [
                     ["xy", "ptr", ["alloca", 64]],
                     ["xp", "ptr", "xy"],
-                    ["yp", "ptr", ["+", "xy", 32]],
+                    ["yp", "ptr", ["ptr+", "xy", 32]],
                     ["s", "ptr", ["i64->ptr", "ap"]],
                     ["dst", "ptr", ["i64->ptr", "dp"]],
                     ["a0", "i64", ["load", "i64", "s", 0]],

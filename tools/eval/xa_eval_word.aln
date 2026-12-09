@@ -73,6 +73,26 @@
       ((eq mode 'h64) (bytes-xxh64 s a b k))
       (t (bytes-xxh64-low s a b k)))))
 
+;; Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+(def xae-b-crc32-ieee-str (args genv)
+  (xae-arity4 args "crc32-ieee-str")
+  (crc32-ieee-str (car args) (cadr args) (nth 2 args) (nth 3 args)))
+
+;; Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+(def xae-b-crc32-ieee-u8-vec (args genv)
+  (xae-arity4 args "crc32-ieee-u8-vec")
+  (crc32-ieee-u8-vec (car args) (cadr args) (nth 2 args) (nth 3 args)))
+
+;; RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+(def xae-b-adler32-update (args genv)
+  (xae-arity4 args "adler32-update")
+  (adler32-update (car args) (cadr args) (nth 2 args) (nth 3 args)))
+
+;; RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+(def xae-b-adler32-combine (args genv)
+  (xae-arity3 args "adler32-combine")
+  (adler32-combine (car args) (cadr args) (nth 2 args)))
+
 ;; Registers the word builtins in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
   (xae-reg-builtins m
@@ -80,7 +100,7 @@
       strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
       bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make vec-make bytes-ascii-upcase bytes-ascii-downcase
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64
-      i64-popcnt i64-ctz i64-clz)))
+      i64-popcnt i64-ctz i64-clz crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -111,4 +131,8 @@
     (i64-popcnt (xae-b-i64-popcnt arg-vals genv))
     (i64-ctz (xae-b-i64-ctz arg-vals genv))
     (i64-clz (xae-b-i64-clz arg-vals genv))
+    (crc32-ieee-str (xae-b-crc32-ieee-str arg-vals genv))
+    (crc32-ieee-u8-vec (xae-b-crc32-ieee-u8-vec arg-vals genv))
+    (adler32-update (xae-b-adler32-update arg-vals genv))
+    (adler32-combine (xae-b-adler32-combine arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))
