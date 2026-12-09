@@ -2029,6 +2029,9 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Whisper Large v3 (`1.55B`): **11.56x-22.69x** faster (`195.8` vs `4,443.4 ms` at `B=1`).
   - Qwen3-VL-8B ViT: **1.14x-1.76x** faster (`224x224` through `1024x1024`).
   - Flux.1-Schnell (`12B`): **1.17x** (`512` end-to-end) and **1.04x** (`1024` end-to-end), with **0** PyTorch wins across all 9 cells.
+- **Single-GPU A100-40GB Tabular `PLE` & `Flash-NODE` Oblivious Trees (CUDA Graph vs PyTorch `2.8.0+cu128` Eager; [`results_a100_tabular.json`](../bench/ml/results_a100_tabular.json)):**
+  - Fused `PLE` (`B=4096, D_in=128, K=8`): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`).
+  - `Flash-NODE` & `NODE` oblivious trees (`d=6`, full step in 1 CUDA Graph): **3.77x** (`FP32`+AdamW `1,150.9 us`), **5.72x** (`TF32`+AdamW `764.8 us`), **6.36x** (`BF16` `622.9 us`), and **5.11x** (`B=4096` `NODE BF16` `899.0 us`, **0** PyTorch wins across all 7 cells).
 
 ---
 
