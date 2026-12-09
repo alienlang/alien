@@ -12,6 +12,10 @@
 ;;; smallest. The search dictionary and symbol buffer are affine packed vectors, and the decoder streams output
 ;;; directly into one affine `!strbuf` via `strbuf-push-slice!` and `strbuf-push-backref!`.
 
+;; Unshadowed bridge to the 4-argument R3 builtin adler32-update (shadowed inside module deflate by the 2-arg export).
+(def- deflate-rt-adler32-update ((adler i64) (s str) (off i64) (n i64)) -> i64
+  (adler32-update adler s off n))
+
 (module deflate
   (export crc32 crc32-update adler32 adler32-update default-max-out-bytes
           DeflateCtx deflate-fixed-ctx
@@ -26,98 +30,28 @@
           deflate-compress-chunk)
 
   (import result :as res)
-  (import archive_crc :as crc)
 
   ;; ---------------------------------------------------------------------------
-  ;; Checksums
+  ;; Checksums (R2 crc32-ieee-str and R3 adler32-update)
   ;; ---------------------------------------------------------------------------
-
-  ;; CRC-32 of one byte value (reflected IEEE 802.3 polynomial 0xEDB88320), computed bit by bit.
-  (def- crc-bits ((c i64) (k i64)) -> i64
-    (if (fx= k 0)
-      c
-      (crc-bits (if (fx= (fxand c 1) 1) (fxxor 3988292384 (fxshr c 1)) (fxshr c 1)) (fx- k 1))))
-
-  ;; Fills the 256-entry byte table by linearity, T[i] = T[i - lowbit(i)] xor T[lowbit(i)], from its 8 one-bit rows.
-  (def- crc-fill ((tb !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 256)
-      tb
-      (let ((lo (fxand i (fx- i))))
-        (crc-fill (i64-vec-set tb i (if (fx= lo i) (crc-bits i 8) (fxxor (i64-vec-ref tb (fx- i lo)) (i64-vec-ref tb lo))))
-                  (fx+ i 1)))))
-
-  ;; Fills rows 1..3 of the slicing-by-4 table: row k holds the CRC of a byte followed by k zero bytes.
-  (def- crc-slice ((tb !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 1024)
-      tb
-      (let ((p (i64-vec-ref tb (fx- i 256))))
-        (crc-slice (i64-vec-set tb i (fxxor (fxshr p 8) (i64-vec-ref tb (fxand p 255)))) (fx+ i 1)))))
-
-  ;; The CRC-32 lookup table: 256 entries, or 1024 (four slicing rows) when wide is set.
-  (def- crc-table ((wide bool)) -> i64-vec
-    (if wide
-      (crc-slice (crc-fill (i64-vec-make 1024 0) 0) 256)
-      (crc-fill (i64-vec-make 256 0) 0)))
-
-  ;; Byte-at-a-time CRC-32 update over s[i .. n).
-  (def- crc-loop1 ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx>= i n)
-      c
-      (crc-loop1 tb s (fx+ i 1) n (fxxor (i64-vec-ref tb (fxand (fxxor c (byte s i)) 255)) (fxshr c 8)))))
-
-  ;; Slicing-by-4 CRC-32 update: one little-endian word per step, then the byte tail.
-  (def- crc-loop4 ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx> (fx+ i 4) n)
-      (crc-loop1 tb s i n c)
-      (let ((x (fxxor c (bytes-u32-at s i))))
-        (crc-loop4 tb s (fx+ i 4) n
-                   (fxxor (fxxor (i64-vec-ref tb (fx+ 768 (fxand x 255))) (i64-vec-ref tb (fx+ 512 (fxand (fxshr x 8) 255))))
-                          (fxxor (i64-vec-ref tb (fx+ 256 (fxand (fxshr x 16) 255))) (i64-vec-ref tb (fxshr x 24))))))))
-
-  ;; CRC-32 of s with a prebuilt slicing-by-4 table, so per-member gzip checks do not rebuild it.
-  (def- crc32-with ((tb i64-vec) (s str)) -> i64
-    (let ((n (len s)))
-      (fxxor (if (fx>= n 2048) (crc-loop4 tb s 0 n 4294967295) (crc-loop1 tb s 0 n 4294967295)) 4294967295)))
 
   ;; Continues a running CRC-32 (zlib convention: start from 0, any integer is reduced mod 2^32) over s.
   (def crc32-update ((crc i64) (s str)) -> i64
-    (let* ((n (len s))
-           (c0 (fxxor (mod crc 4294967296) 4294967295))
-           (wide (fx>= n 2048)))
-      (fxxor (if wide (crc-loop4 (crc-table t) s 0 n c0) (crc-loop1 (crc-table nil) s 0 n c0)) 4294967295)))
+    (crc32-ieee-str (mod crc 4294967296) s 0 (len s)))
 
   ;; CRC-32 (IEEE 802.3, as used by gzip, PNG and zip) of s, in [0, 2^32).
   (def crc32 ((s str)) -> i64
-    (crc32-update 0 s))
-
-  ;; Byte-at-a-time Adler-32 tail over s[i .. n), reducing every 5552 bytes.
-  (def- adler-loop1 ((s str) (i i64) (n i64) (a i64) (b i64) (k i64)) -> i64
-    (cond
-      ((fx>= i n) (fxor (fxshl (fxmod b 65521) 16) (fxmod a 65521)))
-      ((fx= k 0) (adler-loop1 s i n (fxmod a 65521) (fxmod b 65521) 5552))
-      (t (let ((a2 (fx+ a (byte s i))))
-           (adler-loop1 s (fx+ i 1) n a2 (fx+ b a2) (fx- k 1))))))
-
-  ;; Four-byte-at-a-time Adler-32 loop via bytes-u32-at, reducing every 1388 words (5552 bytes).
-  (def- adler-loop4 ((s str) (i i64) (n i64) (a i64) (b i64) (k i64)) -> i64
-    (cond
-      ((fx> i (fx- n 4)) (adler-loop1 s i n (fxmod a 65521) (fxmod b 65521) 5552))
-      ((fx= k 0) (adler-loop4 s i n (fxmod a 65521) (fxmod b 65521) 1388))
-      (t (let* ((w (bytes-u32-at s i))
-                (a1 (fx+ a (fxand w 255))) (b1 (fx+ b a1))
-                (a2 (fx+ a1 (fxand (fxshr w 8) 255))) (b2 (fx+ b1 a2))
-                (a3 (fx+ a2 (fxand (fxshr w 16) 255))) (b3 (fx+ b2 a3))
-                (a4 (fx+ a3 (fxshr w 24))) (b4 (fx+ b3 a4)))
-           (adler-loop4 s (fx+ i 4) n a4 b4 (fx- k 1))))))
+    (crc32-ieee-str 0 s 0 (len s)))
 
   ;; Continues a running Adler-32 (RFC 1950: start from 1, any integer is reduced mod 2^32) over s.
   (def adler32-update ((adler i64) (s str)) -> i64
-    (let ((a0 (mod adler 4294967296)))
-      (adler-loop4 s 0 (len s) (fxmod (fxand a0 65535) 65521) (fxmod (fxshr a0 16) 65521) 1388)))
+    (let* ((a0 (mod adler 4294967296))
+           (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
+      (if (fx= (len s) 0) s0 (deflate-rt-adler32-update s0 s 0 (len s)))))
 
   ;; Adler-32 (RFC 1950) of s, in [0, 2^32).
   (def adler32 ((s str)) -> i64
-    (adler32-update 1 s))
+    (if (fx= (len s) 0) 1 (deflate-rt-adler32-update 1 s 0 (len s))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared tables and small helpers
@@ -174,11 +108,13 @@
       ((> x (max-str-bytes)) (max-str-bytes))
       (t x)))
 
-  ;; Reverses the low k bits of x.
-  (def- rev-bits ((x i64) (k i64) (acc i64)) -> i64
-    (if (fx= k 0)
-      acc
-      (rev-bits (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+  ;; Branchless O(1) reversal of the low k bits (0 <= k <= 15) of x via 4-step 16-bit SWAR bit-swap.
+  (def- rev15 ((x i64) (k i64)) -> i64
+    (let* ((a (fxor (fxshl (fxand x 21845) 1) (fxand (fxshr x 1) 21845)))
+           (b (fxor (fxshl (fxand a 13107) 2) (fxand (fxshr a 2) 13107)))
+           (c (fxor (fxshl (fxand b 3855) 4) (fxand (fxshr b 4) 3855)))
+           (d (fxor (fxshl (fxand c 255) 8) (fxshr c 8))))
+      (fxshr d (fx- 16 k))))
 
   ;; Bit width of a positive distance/length offset (at most 32767), in four bounded steps.
   (def- bit-len ((v i64)) -> i64
@@ -265,7 +201,7 @@
         (if (fx<= l fb)
           (hb-widths lens off (fx+ i 1) n fb next roots)
           (let* ((cd (i32-vec-ref next l))
-                 (p (fxand (rev-bits cd l 0) (fx- (fxshl 1 fb) 1)))
+                 (p (fxand (rev15 cd l) (fx- (fxshl 1 fb) 1)))
                  (w (imax (i32-vec-ref roots p) (fx- l fb))))
             (hb-widths lens off (fx+ i 1) n fb (i32-vec-set next l (fx+ cd 1)) (i32-vec-set roots p w)))))))
 
@@ -303,7 +239,7 @@
       (let ((l (i32-vec-ref lens (fx+ off i))))
         (if (fx= l 0)
           (hb-fast lens off (fx+ i 1) n fb kind next tab)
-          (let* ((cd (i32-vec-ref next l)) (rev (rev-bits cd l 0)) (f (fxshl 1 fb))
+          (let* ((cd (i32-vec-ref next l)) (rev (rev15 cd l)) (f (fxshl 1 fb))
                  (e (fxor (hb-extras kind i) (fxor (fxshl i 4) l)))
                  ((nt !i32-vec) (i32-vec-set next l (fx+ cd 1)))
                  ((tt !i32-vec)
@@ -329,6 +265,9 @@
       (cond
         ((fx< left 0) (HErr (hb-msg kind)))
         ((and (fx> left 0) (or (fx= kind 2) (fx> mx 1))) (HErr (hb-msg kind)))
+        ((fx<= mx fb)
+         (let ((f (fxshl 1 fb)))
+           (HOk (hb-fast lens off 0 n fb kind (hc-next c (i32-vec-make 16 0) 1 0) (i32-vec-make f 0)))))
         (t (let* ((f (fxshl 1 fb))
                   (roots (hb-widths lens off 0 n fb (hc-next c (i32-vec-make 16 0) 1 0) (i32-vec-make f 0)))
                   (size (hb-size roots 0 f f))
@@ -500,13 +439,20 @@
            (let* ((ll (fxand e0 15)) (lx (fxshr e0 22)) (lu (fx+ ll lx))
                   (ln (fx+ (fxand (fxshr e0 13) 511) (fxand (fxshr b ll) (fx- (fxshl 1 lx) 1))))
                   (b1 (fxshr b lu))
-                  (de (i32-vec-ref dt (fxand b1 511))))
+                  (rd (i32-vec-ref dt (fxand b1 511)))
+                  (de (if (fx< rd 0) (hd-sub dt rd (fxshr b1 9)) rd)))
              (if (and (fx> de 0) (fx<= (fxand (fxshr de 4) 31) 29))
                (let* ((dl (fxand de 15)) (dx (fxshr de 24)) (du (fx+ dl dx))
                       (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
                  (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
                    (inf-codes src lim-bits (fx+ bp (fx+ lu du)) (strbuf-push-backref! out dist ln)
                               (fx+ olen ln) lim lt dt cx n fin)))
+               (exit-inf-slow src n bp out cx olen lim lt dt fin))))
+          ((fx< e0 0)
+           (let ((es (hd-sub lt e0 (fxshr b 10))))
+             (if (and (fx> es 0) (fx< es 4096))
+               (inf-codes src lim-bits (fx+ bp (fxand es 15)) (strbuf-push-byte! out (fxshr es 4))
+                          (fx+ olen 1) lim lt dt cx n fin)
                (exit-inf-slow src n bp out cx olen lim lt dt fin))))
           (t (exit-inf-slow src n bp out cx olen lim lt dt fin))))))
 
@@ -642,11 +588,6 @@
   (def- inflate-at-ctx ((src str) (start i64) (lim i64) (cx DeflateCtx) (init-cap i64)) -> InfRes
     (inf-block src (len src) start 0 0 (strbuf-new (imin lim init-cap)) cx 0 lim))
 
-  ;; Inflates the raw stream starting at src[start] with output capped at lim bytes, carrying fixed decode tables
-  ;; from cx across consecutive gzip members (keeps 4 KiB initial buffer to avoid over-allocating on tiny members).
-  (def- inflate-with ((src str) (start i64) (lim i64) (cx DeflateCtx)) -> InfRes
-    (inflate-at-ctx src start lim cx 4096))
-
   ;; Inflates an embedded raw stream starting at src[start] with a 4 KiB initial buffer hint.
   (def- inflate-at ((src str) (start i64) (lim i64)) -> InfRes
     (inflate-at-ctx src start lim (ctx0) 4096))
@@ -706,16 +647,32 @@
   (def zlib-decompress-at-limit ((src str) (offset i64) (max-out i64)) -> (res/Result (pair str i64) str)
     (zlib-decompress-at-impl src offset max-out (ctx0) 4096))
 
+  ;; Smallest power of two in [4096, 16777216] that is at least v (keeps strbuf growth on the exact 4 KiB doubling ladder).
+  (def- pow2-up-4k ((v i64) (p i64)) -> i64
+    (if (or (fx>= p v) (fx>= p 16777216)) p (pow2-up-4k v (fxshl p 1))))
+
+  ;; Cap-bounded, power-of-two aligned initial strbuf capacity hint for whole-stream zlib/first-member gzip decode.
+  ;; Falls back to <= 4096 B on short inputs or reserved first-block BTYPE == 3 to avoid speculative reservation.
+  (def- stream-init-hint ((src str) (start i64) (min-tail i64) (lim i64)) -> i64
+    (let ((n (len src)))
+      (if (or (fx< start 0) (fx> (fx+ start min-tail) n)
+              (fx= (fxand (fxshr (byte src start) 1) 3) 3))
+        (imin lim 4096)
+        (let* ((rem (fx- n start))
+               (est (imin 16777216 (fx* (imin rem 16777216) 3))))
+          (imin lim (pow2-up-4k est 4096))))))
+
   ;; Decompresses a zlib stream (RFC 1950): validates CM = 8, CINFO <= 7, FCHECK and FDICT = 0 (preset
   ;; dictionaries are unsupported) and the Adler-32 trailer, and rejects trailing bytes. Output is capped as in
   ;; deflate-decompress-limit.
   (def zlib-decompress-limit ((src str) (max-out i64)) -> (res/Result str str)
-    (match (zlib-decompress-at-limit src 0 max-out)
-      ((res/Err m) (res/Err m))
-      ((res/Ok span)
-       (if (fx< (cdr span) (len src))
-         (res/Err "zlib: trailing data after stream")
-         (res/Ok (car span))))))
+    (let ((hint (stream-init-hint src 2 4 (clamp-limit max-out))))
+      (match (zlib-decompress-at-impl src 0 max-out (ctx0) hint)
+        ((res/Err m) (res/Err m))
+        ((res/Ok span)
+         (if (fx< (cdr span) (len src))
+           (res/Err "zlib: trailing data after stream")
+           (res/Ok (car span)))))))
 
   ;; Decompresses a zlib stream with the default 16 MiB output cap.
   (def zlib-decompress ((src str)) -> (res/Result str str)
@@ -730,7 +687,7 @@
       (if (fx< z 0) -1 (fx+ z 1))))
 
   ;; Parses the optional FEXTRA, FNAME, FCOMMENT and FHCRC fields of the member header that starts at h.
-  (def- gz-fields ((s str) (h i64) (flg i64) (tb i64-vec)) -> GzHdr
+  (def- gz-fields ((s str) (h i64) (flg i64)) -> GzHdr
     (let* ((n (len s))
            (p0 (fx+ h 10))
            (p1 (cond
@@ -743,18 +700,18 @@
         ((fx< p3 0) (GzBad "gzip: truncated header"))
         ((fx= (fxand flg 2) 0) (GzAt p3))
         ((fx> (fx+ p3 2) n) (GzBad "gzip: truncated header"))
-        ((not (fx= (fxand (fxxor (crc-loop1 tb s h p3 4294967295) 4294967295) 65535) (le16 s p3)))
+        ((not (fx= (fxand (crc32-ieee-str 0 s h (fx- p3 h)) 65535) (le16 s p3)))
          (GzBad "gzip: header crc mismatch"))
         (t (GzAt (fx+ p3 2))))))
 
   ;; Parses the fixed part of the member header at h: magic 1f 8b, CM = 8 and no reserved FLG bits.
-  (def- gz-header ((s str) (h i64) (tb i64-vec)) -> GzHdr
+  (def- gz-header ((s str) (h i64)) -> GzHdr
     (cond
       ((fx> (fx+ h 10) (len s)) (GzBad "gzip: truncated header"))
       ((not (and (fx= (byte s h) 31) (fx= (byte s (fx+ h 1)) 139))) (GzBad "gzip: bad magic"))
       ((not (fx= (byte s (fx+ h 2)) 8)) (GzBad "gzip: unsupported compression method"))
       ((not (fx= (fxand (byte s (fx+ h 3)) 224) 0)) (GzBad "gzip: reserved flag bits set"))
-      (t (gz-fields s h (byte s (fx+ h 3)) tb))))
+      (t (gz-fields s h (byte s (fx+ h 3))))))
 
   ;; Joins member outputs: a lone nonempty member is returned uncopied, later ones go to one builder.
   (def- gz-join ((first str) (k i64) (acc !strbuf) (o str)) -> str
@@ -763,31 +720,32 @@
           ((fx= k 1) (strbuf-to-str (strbuf-push-str! (strbuf-push-str! acc first) o)))
           (t (strbuf-to-str (strbuf-push-str! acc o)))))
 
-  ;; Decodes the member at h and every member after it, checking each CRC-32 and ISIZE trailer. The CRC table and
-  ;; the fixed Huffman tables are built once per stream, and earlier member outputs live in one builder, so a
-  ;; stream of tiny members costs neither a table rebuild nor a list cell per member.
-  (def- gz-members ((s str) (h i64) (lim i64) (cx DeflateCtx) (tb i64-vec) (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
-    (match (gz-header s h tb)
+  ;; Decodes the member at h and every member after it, checking each CRC-32 and ISIZE trailer. Fixed Huffman tables
+  ;; are built once per stream, and earlier member outputs live in one builder. Speculative pre-sizing applies strictly
+  ;; on the first physical member (h == 0) so streams with leading empty members never churn allocations.
+  (def- gz-members ((s str) (h i64) (lim i64) (cx DeflateCtx) (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
+    (match (gz-header s h)
       ((GzBad m) (res/Err m))
       ((GzAt q)
-       (match (inflate-with s q lim cx)
-         ((InfError err) (res/Err (inflate-error-msg err)))
-         ((InfDone o e cx2)
-          (cond
-            ((fx> (fx+ e 8) (len s)) (res/Err "gzip: truncated trailer"))
-            ((not (fx= (le32 s e) (crc32-with tb o))) (res/Err "gzip: crc-32 mismatch"))
-            ((not (fx= (le32 s (fx+ e 4)) (fxand (len o) 4294967295))) (res/Err "gzip: isize mismatch"))
-            ((fx= (fx+ e 8) (len s)) (res/Ok (gz-join first k acc o)))
-            ((fx= (len o) 0) (gz-members s (fx+ e 8) lim cx2 tb first k acc))
-            ((fx= k 0) (gz-members s (fx+ e 8) (fx- lim (len o)) cx2 tb o 1 acc))
-            ((fx= k 1) (gz-members s (fx+ e 8) (fx- lim (len o)) cx2 tb "" 2 (strbuf-push-str! (strbuf-push-str! acc first) o)))
-            (t (gz-members s (fx+ e 8) (fx- lim (len o)) cx2 tb "" k (strbuf-push-str! acc o)))))))))
+       (let ((hint (if (fx= h 0) (stream-init-hint s q 8 lim) 4096)))
+         (match (inflate-at-ctx s q lim cx hint)
+           ((InfError err) (res/Err (inflate-error-msg err)))
+           ((InfDone o e cx2)
+            (cond
+              ((fx> (fx+ e 8) (len s)) (res/Err "gzip: truncated trailer"))
+              ((not (fx= (le32 s e) (crc32 o))) (res/Err "gzip: crc-32 mismatch"))
+              ((not (fx= (le32 s (fx+ e 4)) (fxand (len o) 4294967295))) (res/Err "gzip: isize mismatch"))
+              ((fx= (fx+ e 8) (len s)) (res/Ok (gz-join first k acc o)))
+              ((fx= (len o) 0) (gz-members s (fx+ e 8) lim cx2 first k acc))
+              ((fx= k 0) (gz-members s (fx+ e 8) (fx- lim (len o)) cx2 o 1 acc))
+              ((fx= k 1) (gz-members s (fx+ e 8) (fx- lim (len o)) cx2 "" 2 (strbuf-push-str! (strbuf-push-str! acc first) o)))
+              (t (gz-members s (fx+ e 8) (fx- lim (len o)) cx2 "" k (strbuf-push-str! acc o))))))))))
 
   ;; Decompresses a gzip stream (RFC 1952): one or more members, decoded and joined in order (section 2.2). Each
   ;; member needs magic 1f 8b, CM = 8, clear reserved FLG bits, a matching FHCRC when present, CRC-32 and ISIZE;
   ;; empty input, trailing garbage and zero padding are rejected. All members share one output cap.
   (def gzip-decompress-limit ((src str) (max-out i64)) -> (res/Result str str)
-    (gz-members src 0 (clamp-limit max-out) (ctx0) (crc-table t) "" 0 (strbuf-new 0)))
+    (gz-members src 0 (clamp-limit max-out) (ctx0) "" 0 (strbuf-new 0)))
 
   ;; Decompresses a gzip stream with the default 16 MiB output cap.
   (def gzip-decompress ((src str)) -> (res/Result str str)
@@ -800,18 +758,17 @@
 
   ;; Accept exactly one gzip member, without opening an arena around its output buffer.
   (def gzip-decompress-single ((s str) (cap i64) (empty-blocks i64)) -> (res/Result str DeflateErr)
-    (let ((tb (crc-table t)))
-      (match (gz-header s 0 tb)
-        ((GzBad msg) (res/Err (DeflateCorrupt msg)))
-        ((GzAt start)
-         (match (inflate-budget s start (clamp-limit cap) empty-blocks)
-           ((InfError err) (res/Err err))
-           ((InfDone o end _)
-            (cond ((fx> (fx+ end 8) (len s)) (res/Err (DeflateCorrupt "gzip: truncated trailer")))
-                  ((or (not (fx= (le32 s end) (crc32-with tb o)))
-                       (not (fx= (le32 s (fx+ end 4)) (len o)))) (res/Err (DeflateCorrupt "gzip: invalid trailer")))
-                  ((fx< (fx+ end 8) (len s)) (res/Err (DeflateTrailing)))
-                  (t (res/Ok o)))))))))
+    (match (gz-header s 0)
+      ((GzBad msg) (res/Err (DeflateCorrupt msg)))
+      ((GzAt start)
+       (match (inflate-budget s start (clamp-limit cap) empty-blocks)
+         ((InfError err) (res/Err err))
+         ((InfDone o end _)
+          (cond ((fx> (fx+ end 8) (len s)) (res/Err (DeflateCorrupt "gzip: truncated trailer")))
+                ((or (not (fx= (le32 s end) (crc32 o)))
+                     (not (fx= (le32 s (fx+ end 4)) (len o)))) (res/Err (DeflateCorrupt "gzip: invalid trailer")))
+                ((fx< (fx+ end 8) (len s)) (res/Err (DeflateTrailing)))
+                (t (res/Ok o))))))))
 
   ;; Accept exactly one zlib stream, using the same work caps as gzip and no decode arena.
   (def zlib-decompress-budget ((s str) (cap i64) (empty-blocks i64)) -> (res/Result str DeflateErr)
@@ -1012,7 +969,7 @@
           (hc-assign lens m tb (fx+ s 1))
           (let* ((cd (i32-vec-ref tb l))
                  ((t1 !i32-vec) (i32-vec-set tb l (fx+ cd 1))))
-            (hc-assign lens m (i32-vec-set t1 (fx+ 16 s) (fxor (fxshl (rev-bits cd l 0) 4) l)) (fx+ s 1)))))))
+            (hc-assign lens m (i32-vec-set t1 (fx+ 16 s) (fxor (fxshl (rev15 cd l) 4) l)) (fx+ s 1)))))))
 
   ;; Encoder table of the lengths lens[0 .. m): slots 0..15 are scratch, symbol s is at 16 + s.
   (def- huff-codes ((lens i32-vec) (m i64)) -> i32-vec
@@ -1668,7 +1625,7 @@
 
   ;; Wraps data in a single-member gzip container at normalized level lv with validated header opts.
   (def- gz-wrap ((data str) (lv i64) (opts GzipOpts)) -> str
-    (bytes-concat (list (gz-head lv opts) (deflate-compress-level data lv) (le32-str (crc/crc32 data)) (le32-str (len data)))))
+    (bytes-concat (list (gz-head lv opts) (deflate-compress-level data lv) (le32-str (crc32 data)) (le32-str (len data)))))
 
   ;; Compresses data to a single-member gzip stream with header fields from opts: (Err msg) when the name or
   ;; comment contains a NUL byte, the extra field exceeds 65535 bytes, or mtime is outside [0, 2^32).

@@ -172,6 +172,7 @@ pub mod xa_run_tests_lib {
             "bench/media/gen_divergences.aln",
             "bench/media/classify.aln",
             "bench/media/gen_charts.aln",
+            "bench/media/w4_deflate_bench.aln",
             "bench/verify/media/check-media-extraction.aln",
             "bench/raft/run.aln",
             "bench/raft/driver.aln",
