@@ -346,13 +346,23 @@
         (check-obj-id-loop (cdr ps) kh kch lean)
         (cat "OBJ parity mismatch for " cname "/" lname ": C=" (str cv) " Lean=" (str lv))))))
 
-;; Check one domain row between `CAP_SVC_TABLE`/`CAP_DOMAIN_UNTRUSTED` and `OsCapstoneBridge.lean`.
+;; Find the first line in `lines` after a line containing `section` that contains `sub`.
+(def- find-line-after ((lines (list str)) (section str) (sub str) (seen bool)) -> str
+  (cond
+    ((null lines) "")
+    ((not seen) (find-line-after (cdr lines) section sub (fx>= (s/index-of (car lines) section) 0)))
+    ((fx>= (s/index-of (car lines) sub) 0) (car lines))
+    (t (find-line-after (cdr lines) section sub t))))
+
+;; Check one domain row between `CAP_SVC_TABLE`/`CAP_DOMAIN_UNTRUSTED`/`CAP_POLICY_C5_SUMMARY` and `OsCapstoneBridge.lean`.
 (def- check-one-dom-policy ((dom i64) (pol-lines (list str)) (pol-raw str) (lean-lines (list str))) -> str
-  (let* ((svc-ln (find-line-sub pol-lines (cat "{ " (str dom) "u,")))
+  (let* ((svc-ln (find-line-after pol-lines "CAP_SVC_TABLE[]" (cat "{ " (str dom) "u,") nil))
+         (c5-ln (find-line-after pol-lines "CAP_POLICY_C5_SUMMARY[]" (cat "{ " (str dom) "u,") nil))
          (lean-ln (find-line-sub lean-lines (cat "domId := " (str dom) ",")))
          (du-pat (cat "{ " (str dom) "u, ")))
     (cond
       ((equal svc-ln "") (cat "missing CAP_SVC_TABLE row for dom " (str dom)))
+      ((equal c5-ln "") (cat "missing CAP_POLICY_C5_SUMMARY row for dom " (str dom)))
       ((equal lean-ln "") (cat "missing Lean policy row for dom " (str dom)))
       (t
        (let* ((parts (s/split-char svc-ln ","))
@@ -361,17 +371,33 @@
               (c-dma (fx>= (s/index-of c-mask "(1u << 6)") 0))
               (c-mmio (or (fx>= (s/index-of c-mask "(1u << 2)") 0) (fx>= (s/index-of c-mask "(1u << 3)") 0)))
               (c-irq (or (fx>= (s/index-of c-mask "(1u << 4)") 0) (fx>= (s/index-of c-mask "(1u << 5)") 0)))
+              (c5p (s/split-char c5-ln ","))
+              (c-gpu (fx= (parse-uint (s/trim (nth 1 c5p)) 0 0 nil) 1))
+              (c-inp (fx= (parse-uint (s/trim (nth 2 c5p)) 0 0 nil) 1))
+              (c-nb-pri (fx= (parse-uint (s/trim (nth 3 c5p)) 0 0 nil) 1))
+              (c-nb-neg (fx= (parse-uint (s/trim (nth 4 c5p)) 0 0 nil) 1))
+              (c-nb (if (fx= dom 13) c-nb-neg c-nb-pri))
+              (c-ng (parse-uint (s/trim (nth 5 c5p)) 0 0 nil))
               (du-ok (fx>= (s/index-of pol-raw (cat du-pat (str c-untr) "u }")) 0))
               (l-untr-ok (fx>= (s/index-of lean-ln (cat "untrusted := " (str c-untr))) 0))
               (l-dma-ok (fx>= (s/index-of lean-ln (cat "hasDma := " (if c-dma "true" "false"))) 0))
               (l-mmio-ok (fx>= (s/index-of lean-ln (cat "hasMmio := " (if c-mmio "true" "false"))) 0))
-              (l-irq-ok (fx>= (s/index-of lean-ln (cat "hasIrq := " (if c-irq "true" "false"))) 0)))
+              (l-irq-ok (fx>= (s/index-of lean-ln (cat "hasIrq := " (if c-irq "true" "false"))) 0))
+              (l-gpu-ok (fx>= (s/index-of lean-ln (cat "hasGpu := " (if c-gpu "true" "false"))) 0))
+              (l-inp-ok (fx>= (s/index-of lean-ln (cat "hasInp := " (if c-inp "true" "false"))) 0))
+              (l-nb-ok (fx>= (s/index-of lean-ln (cat "hasNetBrokerEp := " (if c-nb "true" "false"))) 0))
+              (l-ng-ok (fx>= (s/index-of lean-ln (cat "netGrantCount := " (str c-ng))) 0)))
          (cond
            ((not du-ok) (cat "CAP_DOMAIN_UNTRUSTED mismatch for dom " (str dom)))
            ((not l-untr-ok) (cat "Lean untrusted mismatch for dom " (str dom)))
            ((not l-dma-ok) (cat "Lean hasDma mismatch for dom " (str dom)))
            ((not l-mmio-ok) (cat "Lean hasMmio mismatch for dom " (str dom)))
            ((not l-irq-ok) (cat "Lean hasIrq mismatch for dom " (str dom)))
+           ((not l-gpu-ok) (cat "Lean hasGpu mismatch for dom " (str dom)))
+           ((not l-inp-ok) (cat "Lean hasInp mismatch for dom " (str dom)))
+           ((not l-nb-ok) (cat "Lean hasNetBrokerEp mismatch for dom " (str dom)))
+           ((not l-ng-ok) (cat "Lean netGrantCount mismatch for dom " (str dom)))
+           ((and (fx= dom 13) c-nb-pri) "alien-ai (13) unexpectedly has primary NetBroker ep")
            (t "")))))))
 
 ;; Check all 6 Capstone domains (primary 5 + neg-probe alien-ai=13).
@@ -401,7 +427,7 @@
             (cond
               ((not (equal obj-err "")) (progn (print-err (cat "[FAIL] C5 OBJ parity: " obj-err)) nil))
               ((not (equal dom-err "")) (progn (print-err (cat "[FAIL] C5 policy parity: " dom-err)) nil))
-              (t (progn (print "[PASS] C5 manifest & kernel.h/kcapstone.h OBJ_* 1-to-1 parity (6 domains + 14 OBJ IDs)") t)))))))))
+              (t (progn (print "[PASS] C5 manifest & kernel.h/kcapstone.h OBJ_* 1-to-1 parity (6 domains incl. GPU/INP/NetBroker/grants + 13 OBJ_* constants + OBJ_DOM)") t)))))))))
 
 ;; Run `bench/verify/run_verify.aln --scan-lean-file` on `OsCapstoneBridge.lean`.
 (def- run-canonical-scan ((runner str) (src-dir str)) -> bool (!io !fs !exec !try)
