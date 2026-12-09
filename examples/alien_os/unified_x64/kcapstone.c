@@ -78,8 +78,8 @@ static volatile u32 g_reaper_head, g_reaper_tail;
 static volatile u32 g_reaper_lock;
 
 /* Non-DMA .bss scratch & verification buffers (outside G_DMA). */
-static u8 cap_verify_buf[CAP_MAX_ELF_BYTES];
-static u8 cap_aosu1_buf[65536];
+static u8 cap_verify_buf[CAP_MAX_ELF_BYTES + 4100];
+static u8 cap_aosu1_buf[65540];
 static u8 cap_sig_buf[55296];
 static u8 cap_scratch[8192];
 static u8 cap_aosc_buf[8192];
@@ -401,25 +401,63 @@ static void as_destroy_capstone(unsigned d, int dma_reset_acked) {
     tables[3] = m->pt;
     m->pml4 = m->pdpt = m->pd = m->pt = 0;
     m->cr3 = 0;
+    __atomic_store_n(&m->loaded_cpu_mask, 0, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&frame_lock, rf);
 
-    /* Loop in batches until ZERO frames remain owned by d + 1 (no truncation). */
-    for (;;) {
-        unsigned np = 0, nd = 0;
-        rf = spin_lock_irqsave(&frame_lock);
-        for (u64 f = 0; f < G_POOL_FRAMES && np < 64; ++f) {
-            if (frame_owner[f] == d + 1) {
-                frame_owner[f] = KERNEL_RECLAIM;
-                pool_detach[np++] = G_POOL + f * PG;
-            }
-        }
-        if (dma_reset_acked && !capstone_dma_quarantined()) {
-            for (u64 f = 0; f < G_DMA_USER_FRAMES && nd < 64; ++f) {
-                if (dma_owner[f] == d + 1) {
-                    dma_owner[f] = KERNEL_RECLAIM;
-                    dma_detach[nd++] = G_DMA_USER + f * PG;
+    /* Fast path: walk doms[d].pt (512 PTEs) directly in O(mapped pages). */
+    if (tables[3]) {
+        const u64 *pt = (const u64 *)pa_ptr(tables[3]);
+        unsigned pi = 0;
+        while (pi < 512) {
+            unsigned np = 0;
+            rf = spin_lock_irqsave(&frame_lock);
+            for (; pi < 512 && np < 64; ++pi) {
+                u64 pte = pt[pi];
+                if (!(pte & 1ull)) continue;
+                u64 pa = pte & 0x000ffffffffff000ull;
+                if (pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG) {
+                    u64 f = (pa - G_POOL) / PG;
+                    if (frame_owner[f] == d + 1) {
+                        frame_owner[f] = KERNEL_RECLAIM;
+                        pool_detach[np++] = pa;
+                        if (m->pages > 0) __atomic_sub_fetch(&m->pages, 1, __ATOMIC_RELAXED);
+                    }
                 }
             }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            if (np == 0) continue;
+            for (unsigned i = 0; i < np; ++i) memset(pa_ptr(pool_detach[i]), 0, PG);
+            rf = spin_lock_irqsave(&frame_lock);
+            for (unsigned i = 0; i < np; ++i) frame_free_locked(pool_detach[i]);
+            spin_unlock_irqrestore(&frame_lock, rf);
+        }
+    }
+
+    /* Single-pass fallback cursor scan guarantees zero G_POOL frame leaks even if m->pages ever drifted. */
+    u64 pool_cur = 0;
+    u64 dma_cur = 0;
+    int need_pool = 1;
+    int need_dma = dma_reset_acked && !capstone_dma_quarantined();
+    while (need_pool || need_dma) {
+        unsigned np = 0, nd = 0;
+        rf = spin_lock_irqsave(&frame_lock);
+        if (need_pool) {
+            for (; pool_cur < G_POOL_FRAMES && np < 64; ++pool_cur) {
+                if (frame_owner[pool_cur] == d + 1) {
+                    frame_owner[pool_cur] = KERNEL_RECLAIM;
+                    pool_detach[np++] = G_POOL + pool_cur * PG;
+                }
+            }
+            if (pool_cur >= G_POOL_FRAMES) need_pool = 0;
+        }
+        if (need_dma) {
+            for (; dma_cur < G_DMA_USER_FRAMES && nd < 64; ++dma_cur) {
+                if (dma_owner[dma_cur] == d + 1) {
+                    dma_owner[dma_cur] = KERNEL_RECLAIM;
+                    dma_detach[nd++] = G_DMA_USER + dma_cur * PG;
+                }
+            }
+            if (dma_cur >= G_DMA_USER_FRAMES) need_dma = 0;
         }
         spin_unlock_irqrestore(&frame_lock, rf);
         if (np == 0 && nd == 0) break;
@@ -437,6 +475,55 @@ static void as_destroy_capstone(unsigned d, int dma_reset_acked) {
     for (unsigned i = 0; i < 4; ++i)
         if (tables[i]) frame_free_locked(tables[i]);
     spin_unlock_irqrestore(&frame_lock, rf);
+}
+
+/* Zero-double-copy ELF mapper directly from verified snapshot frames. */
+static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
+    if (sn->nframes == 0 || sn->len < 64) return AOS_EINVAL;
+    const u8 *hdr = (const u8 *)pa_ptr(sn->frames[0]);
+    u64 phoff = g64(hdr, 32);
+    u16 phnum = rd_u16(hdr, 56);
+    if (phoff + (u64)phnum * 56ull > PG) {
+        load_snapshot_to_buf(sn, cap_verify_buf);
+        return dom_elf_map(d, cap_verify_buf, sn->len);
+    }
+    i64 ph = elf_hdr_check(hdr, (i64)PG);
+    if (ph <= 0) {
+        load_snapshot_to_buf(sn, cap_verify_buf);
+        return dom_elf_map(d, cap_verify_buf, sn->len);
+    }
+    for (i64 i = 0; i < ph; ++i) {
+        u64 off = phoff + (u64)i * 56ull;
+        if (g32(hdr, off) != 1u) continue; /* PT_LOAD only (already validated by elf_verify_budget) */
+        u64 fl = g32(hdr, off + 4), fo = g64(hdr, off + 8), va = g64(hdr, off + 16);
+        u64 fsz = g64(hdr, off + 32), msz = g64(hdr, off + 40);
+        for (u64 pg = va & ~(PG - 1); pg < va + msz; pg += PG) {
+            u64 pa = frame_alloc((u8)(d + 1));
+            if (!pa) return -13;
+            u64 lo = pg > va ? pg : va, hi = pg + PG < va + fsz ? pg + PG : va + fsz;
+            if (hi > lo) {
+                u64 rem = hi - lo;
+                u64 dst_off = lo - pg;
+                u64 src_off = fo + (lo - va);
+                while (rem > 0) {
+                    u64 fi = src_off / PG;
+                    u64 foff = src_off % PG;
+                    u64 take = PG - foff < rem ? PG - foff : rem;
+                    memcpy((u8 *)pa_ptr(pa) + dst_off, (const u8 *)pa_ptr(sn->frames[fi]) + foff, take);
+                    dst_off += take;
+                    src_off += take;
+                    rem -= take;
+                }
+            }
+            i64 flags = ((fl & 2) ? 1 : 0) | ((fl & 1) ? 2 : 0);
+            if (upt_map(dom_pt(d), PG, (i64)pg, (i64)pa, flags) != 0) {
+                frame_free(pa);
+                return -2;
+            }
+            __atomic_add_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return 0;
 }
 
 static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
@@ -462,9 +549,8 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     spin_unlock_irqrestore(&sched_lock, rf);
     if (slot < 0) return AOS_ENOMEM;
 
-    load_snapshot_to_buf(sn, cap_verify_buf);
     i64 rc = dom_as_create((unsigned)slot) ? 0 : AOS_ENOMEM;
-    if (rc == 0) rc = dom_elf_map((unsigned)slot, cap_verify_buf, sn->len) == 0 ? 0 : AOS_ENOMEM;
+    if (rc == 0) rc = dom_elf_map_snapshot((unsigned)slot, sn) == 0 ? 0 : AOS_ENOMEM;
     for (u64 va = U_STACK_LO; rc == 0 && va < U_STACK_TOP; va += PG)
         if (dom_map_fresh((unsigned)slot, va, 1) != 0) rc = AOS_ENOMEM;
     if (rc != 0) {
@@ -477,7 +563,7 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
 
     struct dom *m = &doms[slot];
     m->parent = parent_slot;
-    m->entry = g64(cap_verify_buf, 24);
+    m->entry = g64((const u8 *)pa_ptr(sn->frames[0]), 24);
     m->arg[0] = dom_id;
     m->arg[1] = g_wave3_mode ? (g_neg_probe_mode ? 4ull : 3ull) : (u64)(g_wave2_mode ? 2 : g_multi_caller);
     m->arg[2] = g_aosu1_svn;
@@ -525,11 +611,6 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
             cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_EP_NETBROKER | ((u64)OBJ_NETBROKER << 32)), AOS_R_SEND);
         }
     }
-    if (dom_id == DOM_NIC_DRV) {
-        u64 frf = spin_lock_irqsave(&frame_lock);
-        netbroker_nic_set_owner_locked(new_gen);
-        spin_unlock_irqrestore(&frame_lock, frf);
-    }
     if (obj_init(objs, OBJS_LEN, OBJ_DOM(slot), slot, 8) != 0) panic("capstone dom obj");
     cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_SELF | ((u64)OBJ_DOM(slot) << 32)), AOS_R_USE | AOS_R_RECV);
     if (sd) {
@@ -549,6 +630,13 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
                      (i64)(ep_slot | ((u64)OBJ_DOM(slot) << 32)), AOS_R_SEND);
     }
     spin_unlock_irqrestore(&permit_lock, prf);
+
+    /* Never acquire FrameLock while holding PermitLock (strict order: FrameLock -> PermitLock). */
+    if (dom_id == DOM_NIC_DRV) {
+        u64 frf = spin_lock_irqsave(&frame_lock);
+        netbroker_nic_set_owner_locked(new_gen);
+        spin_unlock_irqrestore(&frame_lock, frf);
+    }
 
     /* Shared atomic publication cut under SchedLock checking full transitive AOSI1 closure. */
     u32 all = (1u << ncpu) - 1;
@@ -686,6 +774,7 @@ static void enqueue_reaper(unsigned slot, u64 dom_gen) {
     g_reaper_q[g_reaper_tail].dom_gen = dom_gen;
     __atomic_store_n(&g_reaper_tail, next, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_reaper_lock, rf);
+    kick_cpu(0);
 }
 
 static void cut1_end_locked(unsigned d, int why, int code) {
@@ -729,12 +818,7 @@ static void cut1_end_locked(unsigned d, int why, int code) {
 
 void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
 #ifdef CAPSTONE_W1_TESTS
-    {
-        i64 cur_d = (i64)g64(st, ST_CPU(c) + P_CUR);
-        if (cur_d >= 0 && (int)cur_d == __atomic_load_n(&g_b3_pf_watch_slot, __ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&g_b3_pf_start_ns, __ATOMIC_RELAXED))
-            __atomic_store_n(&g_b3_pf_start_ns, clock_ns(), __ATOMIC_RELEASE);
-    }
+    u64 pf_ns = clock_ns();
 #endif
     u64 rf = spin_lock_irqsave(&sched_lock);
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
@@ -745,6 +829,11 @@ void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
         doms[d].fcr2 = cr2;
         doms[d].frip = f[F_RIP];
         doms[d].moved = vec == 14 && upt_lookup(dom_pt((unsigned)d), PG, (i64)(cr2 & ~(PG - 1)), 0) == -2;
+#ifdef CAPSTONE_W1_TESTS
+        if ((int)d == __atomic_load_n(&g_b3_pf_watch_slot, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&g_b3_pf_start_ns, __ATOMIC_RELAXED))
+            __atomic_store_n(&g_b3_pf_start_ns, pf_ns, __ATOMIC_RELEASE);
+#endif
         cut1_end_locked((unsigned)d, END_FAULT, -1);
     }
     fault_resched_locked(f, c, vec);
@@ -919,14 +1008,59 @@ int capstone_reaper_step(void) {
         }
     }
 
-    /* Cut 2 Step 4: Two-phase IPC ring retirement preserving committed replies + lock-safe frame scrub. */
+    /* Cut 2 Step 4: Two-phase IPC ring retirement preserving committed replies + lock-safe frame scrub.
+     * Reclaim moved pages attached to unread requests from dying sender in surviving receivers' rings
+     * in bounded batches (zero truncation even if > 32 pages). */
     u64 ipc_detach[32];
-    unsigned n_ipc = 0;
+    for (;;) {
+        unsigned n_ipc = 0;
+        for (unsigned t = 0; t < ST_ND && n_ipc < 32; ++t) {
+            if (!doms[t].used || t == slot) continue;
+            u8 *ring = doms[t].ring32;
+            u32 head = g32(ring, 0);
+            u32 tail = g32(ring, 4);
+            u32 mask = g32(ring, 8);
+            u32 used = (tail - head) & 0xffffffffu;
+            if (mask != 15u || used > 16u) continue;
+            for (u32 i = 0; i < used && n_ipc < 32; ++i) {
+                u64 off = 16ull + (((u64)((head + i) & 15u)) << 5);
+                u16 stv = rd_u16(ring, off + 12ull);
+                u64 msg = g64(ring, off);
+                u32 sid = g32(ring, off + 8ull);
+                u64 sgen = g64(ring, off + 16ull);
+                if (stv == 1u && ((msg >> 62) & 1ull) == 0ull && sid == dying_id && sgen == dying_gen) {
+                    /* Retire this ring entry & clear its move-slot index BEFORE dropping frame_lock
+                     * so no subsequent batch can steal a live sender's reused move slot! */
+                    u8 mk = ring[off + 14ull];
+                    ring[off + 12ull] = 3u;
+                    ring[off + 13ull] = 0u;
+                    ring[off + 14ull] = 0u;
+                    if (mk >= 1u && mk <= 16u && doms[t].move_slot_state[mk - 1u] == MOVE_SLOT_PUBLISHED &&
+                        doms[t].move_pa[mk - 1u]) {
+                        u64 pa = doms[t].move_pa[mk - 1u];
+                        doms[t].move_pa[mk - 1u] = 0;
+                        doms[t].move_slot_state[mk - 1u] = MOVE_SLOT_FREE;
+                        if (pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG) {
+                            frame_owner[(pa - G_POOL) / PG] = KERNEL_RECLAIM;
+                            if (doms[t].pages > 0) __atomic_sub_fetch(&doms[t].pages, 1, __ATOMIC_RELAXED);
+                            ipc_detach[n_ipc++] = pa;
+                        }
+                    }
+                }
+            }
+        }
+        if (n_ipc == 0) break;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        for (unsigned i = 0; i < n_ipc; ++i) memset(pa_ptr(ipc_detach[i]), 0, PG);
+        rf = spin_lock_irqsave(&frame_lock);
+        for (unsigned i = 0; i < n_ipc; ++i) frame_free_locked(ipc_detach[i]);
+    }
     for (unsigned t = 0; t < ST_ND; ++t) {
         if (!doms[t].used || t == slot) continue;
         (void)ipc_retire32(doms[t].ring32, 528, (i64)dying_id, (i64)dying_gen);
     }
-    /* Detach any unread moved pages sitting in the dying domain's own receive ring. */
+    /* Detach any unread moved pages sitting in the dying domain's own receive ring (<= 16). */
+    unsigned n_ipc = 0;
     for (unsigned k = 0; k < 16; ++k) {
         if (doms[slot].move_slot_state[k] == MOVE_SLOT_PUBLISHED && doms[slot].move_pa[k]) {
             u64 pa = doms[slot].move_pa[k];
@@ -1331,20 +1465,28 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         if (upt_tomb(dom_pt(d), PG, (i64)va) != pa) panic("capstone upt_tomb");
         invlpg(va);
         if (ncpu > 1) {
-            u32 mask = ((1u << ncpu) - 1u) & ~(1u << cpu_id());
-            spin_lock(&shoot_lock);
-            i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
-            i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
-            spin_unlock(&shoot_lock);
-            if (tw < 0) {
-                rf = spin_lock_irqsave(&frame_lock);
-                dst->ring_reserved--;
-                dst->ipc_in_flight--;
-                if (dst->move_slot_owner_gen[move_k] == dst_gen) dst->move_slot_state[move_k] = MOVE_SLOT_FREE;
-                spin_unlock_irqrestore(&frame_lock, rf);
-                doms[d].quarantined = 1;
-                f[F_RAX] = (u64)AOS_EIO;
-                return;
+            u32 mask = __atomic_load_n(&doms[d].loaded_cpu_mask, __ATOMIC_ACQUIRE) & ((1u << ncpu) - 1u) & ~(1u << cpu_id());
+            if (mask != 0) {
+                spin_lock(&shoot_lock);
+                i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
+                i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
+                spin_unlock(&shoot_lock);
+                if (tw < 0) {
+                    rf = spin_lock_irqsave(&frame_lock);
+                    dst->ring_reserved--;
+                    dst->ipc_in_flight--;
+                    if (dst->move_slot_owner_gen[move_k] == dst_gen) dst->move_slot_state[move_k] = MOVE_SLOT_FREE;
+                    spin_unlock_irqrestore(&frame_lock, rf);
+                    doms[d].quarantined = 1;
+                    f[F_RAX] = (u64)AOS_EIO;
+                    u64 srf = spin_lock_irqsave(&sched_lock);
+                    unsigned cur_c = cpu_id();
+                    cut1_end_locked(d, END_FAULT, -1);
+                    resched_locked(f, cur_c);
+                    spin_unlock_irqrestore(&sched_lock, srf);
+                    stop_if_idle_now(cur_c);
+                    return;
+                }
             }
         }
         rf = spin_lock_irqsave(&frame_lock);
@@ -1476,6 +1618,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         u64 exp_ms = (exp_ns + 999999ull) / 1000000ull;
         if (exp_ms < 1) exp_ms = 1;
         struct reply_ticket *nt = &g_tickets[alloc_ti];
+        memset(nt, 0, sizeof *nt);
         nt->state = TICKET_LIVE;
         nt->err_code = 0;
         nt->opcode = opcode;
@@ -1652,14 +1795,16 @@ static i64 sys_mem_cap(unsigned d, u64 nr, u64 va, u64 n) {
     u64 freed[32];
     unsigned nf = 0;
     u64 rf = spin_lock_irqsave(&frame_lock);
-    for (u64 i = 0; i < n; ++i, va += PG) {
-        if (move) {
-            unsigned k = (unsigned)((va - U_MOVE) / PG);
+    if (move) {
+        for (u64 i = 0; i < n; ++i) {
+            unsigned k = (unsigned)(((va + i * PG) - U_MOVE) / PG);
             if (doms[d].move_slot_state[k] == MOVE_SLOT_RESERVED || doms[d].move_slot_state[k] == MOVE_SLOT_PUBLISHED) {
                 spin_unlock_irqrestore(&frame_lock, rf);
                 return AOS_EBUSY;
             }
         }
+    }
+    for (u64 i = 0; i < n; ++i, va += PG) {
         i64 pa = upt_lookup(pt, PG, (i64)va, 0);
         if (pa == -2) p64(pt, ((va >> 12) & 511) * 8, 0);
         if (pa >= 0) {
@@ -1772,7 +1917,8 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         struct consent_ticket_req req;
         if (!dom_copy_from_user(d, &req, arg, sizeof req)) return AOS_EFAULT;
         if (req.reserved != 0 || req.space_id < 1 || req.space_id > 3 || req.owner_dom_id != DOM_FILES ||
-            req.obj_id == 0 || req.obj_meta_epoch == 0 || req.req_dom_id == 0 || req.req_dom_id == DOM_FILES)
+            req.obj_id == 0 || req.obj_meta_epoch == 0 || req.req_dom_id == 0 || req.req_dom_id == DOM_FILES ||
+            req.dest_port == 0 || req.proto == 0)
             return AOS_EINVAL;
         u64 confirm_ms = clock_ns() / 1000000ull;
         if (req.expiry_ms <= confirm_ms || req.expiry_ms > confirm_ms + 5000ull) return AOS_EINVAL;
@@ -1802,7 +1948,8 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         }
         if (free_i < 0) {
             for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
-                if (g_consent_tickets[i].state != CTICKET_ARMED) {
+                if (g_consent_tickets[i].state != CTICKET_ARMED || confirm_ms > g_consent_tickets[i].expiry_ms) {
+                    g_consent_tickets[i].state = CTICKET_FREE;
                     free_i = (int)i;
                     break;
                 }
@@ -1922,7 +2069,15 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             return err;
         }
 
-        /* Select free non-saturated Cap32 slot BEFORE mutating ticket state (all-or-nothing publication). */
+        /* Authoritative binding pre-check BEFORE allocating/minting any Cap32 slot (zero slot leak). */
+        if (tk->dest_port == 0 || tk->proto == 0 || tk->ev_m_gen != g_ev_m_gen ||
+            tk->picker_space_epoch != g_space_epoch[tk->space_id]) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ESTALE;
+        }
+
+        /* Select free non-saturated Cap32 slot BEFORE mutating ticket state (all-or-nothing publication).
+         * Reclaim any expired unused Cap32 handles under PermitLock before returning AOS_ENOMEM. */
         int free_slot = -1;
         for (unsigned s = 0; s < 32; ++s) {
             u16 fl = rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull);
@@ -1930,6 +2085,19 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             if ((fl & CAP32_FLAG_LIVE) == 0 && se < 2147483646u) {
                 free_slot = (int)s;
                 break;
+            }
+        }
+        if (free_slot < 0) {
+            for (unsigned s = 0; s < 32; ++s) {
+                u16 fl = rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull);
+                u32 se = g32(g_cap32_tbl, (u64)s * 32ull + 20ull);
+                if ((fl & CAP32_FLAG_LIVE) != 0 && g_consent_bind[s].active && now_ms > g_consent_bind[s].expiry_ms &&
+                    se < 2147483645u) {
+                    (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)s);
+                    memset(&g_consent_bind[s], 0, sizeof g_consent_bind[s]);
+                    free_slot = (int)s;
+                    break;
+                }
             }
         }
         if (free_slot < 0) {
@@ -2003,7 +2171,7 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         snap.zone_mask = 2u; /* LAN */
         snap.max_req_bytes = 1400u;
         snap.flags = 1u;
-        snap.res = 0u;
+        snap.ev_m_gen = g_ev_m_gen;
         spin_unlock_irqrestore(&permit_lock, prf);
         return dom_copy_to_user(d, arg, &snap, sizeof snap) ? 0 : AOS_EFAULT;
     }
@@ -2149,13 +2317,13 @@ static int sys_inp_recv(unsigned d, unsigned c, u64 *f) {
         f[F_RAX] = (u64)AOS_EIO;
         return 0;
     }
-    if (capstone_inp_arm_wait(d, &ev)) {
+    u64 srf = 0;
+    if (capstone_inp_arm_wait(d, &ev, &srf)) {
         doms[d].inp_restarted = 0;
         __atomic_store_n(&doms[d].inp_deadline_ns, 0ull, __ATOMIC_RELEASE);
         f[F_RAX] = dom_copy_to_user(d, out_va, &ev, sizeof ev) ? 0 : (u64)AOS_EFAULT;
         return 0;
     }
-    u64 srf = spin_lock_irqsave(&sched_lock);
     if (dom_is_live_slot(d)) {
         doms[d].inp_restarted = 1;
         f[F_RIP] -= 2;
@@ -2323,23 +2491,24 @@ _Noreturn void capstone_boot_stage1(void) {
     p32(frame20, 8, n1);
     p32(frame20, 12, 0);
     p32(frame20, 16, 0);
-    if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n1 == 0 || n1 > sizeof cap_aosu1_buf)
+    if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n1 == 0 || n1 > 65536)
         boot_err("ERR_CORRUPT", "slot_frame");
 
-    /* Read AOSU1_wire + u32(n2) strictly within [0, slot_cap). */
-    u8 n2_buf[4];
-    if (!blk_read_slot_bytes(12, n1, cap_aosu1_buf) || !blk_read_slot_bytes(12 + (u64)n1, 4, n2_buf))
+    /* Reuse sec0[12..512) and coalesce remainder of AOSU1_wire + u32(n2) into ONE read. */
+    u64 want1 = (u64)n1 + 4ull;
+    u64 from_sec0 = want1 < 500ull ? want1 : 500ull;
+    memcpy(cap_aosu1_buf, sec0 + 12, from_sec0);
+    if (want1 > from_sec0 && !blk_read_slot_bytes(12 + from_sec0, want1 - from_sec0, cap_aosu1_buf + from_sec0))
         boot_err("ERR_CORRUPT", "aosu1_read");
-    u32 n2 = g32(n2_buf, 0);
+    u32 n2 = g32(cap_aosu1_buf, n1);
     p32(frame20, 12, n2);
-    if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n2 == 0 || n2 > sizeof cap_sig_buf)
+    if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n2 == 0 || n2 > 54481)
         boot_err("ERR_CORRUPT", "slot_frame");
 
-    /* Read SigBlock + u32(n3) strictly within [0, slot_cap). */
-    u8 n3_buf[4];
-    if (!blk_read_slot_bytes(16 + (u64)n1, n2, cap_sig_buf) || !blk_read_slot_bytes(16 + (u64)n1 + (u64)n2, 4, n3_buf))
+    /* Coalesce SigBlock + u32(n3) into ONE read strictly within [0, slot_cap). */
+    if (!blk_read_slot_bytes(16 + (u64)n1, (u64)n2 + 4ull, cap_sig_buf))
         boot_err("ERR_CORRUPT", "sig_read");
-    u32 n3 = g32(n3_buf, 0);
+    u32 n3 = g32(cap_sig_buf, n2);
     p32(frame20, 16, n3);
     i64 payload_base = cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP);
     if (payload_base < 0 || n3 != 0) boot_err("ERR_CORRUPT", "slot_frame");
@@ -2475,14 +2644,12 @@ _Noreturn void capstone_boot_stage1(void) {
             boot_err("ERR_CORRUPT", "bundle_bounds");
         expect_off += blen;
 
-        u8 ml_buf[4];
-        if (!blk_read_slot_bytes((u64)payload_base + boff, 4, ml_buf)) boot_err("ERR_CORRUPT", "aosa1_len");
-        u32 aosa1_len = g32(ml_buf, 0);
-        if (aosa1_len == 0 || aosa1_len > 65536 || 4ull + aosa1_len > blen) boot_err("ERR_CORRUPT", "aosa1_bounds");
-        static u8 aosa1_wire[4096];
-        if (aosa1_len > sizeof aosa1_wire) boot_err("ERR_CORRUPT", "aosa1_too_big");
-        if (!blk_read_slot_bytes((u64)payload_base + boff + 4, aosa1_len, aosa1_wire))
-            boot_err("ERR_CORRUPT", "aosa1_read");
+        if (blen > sizeof cap_verify_buf) boot_err("ERR_CORRUPT", "bundle_too_big");
+        if (!blk_read_slot_bytes((u64)payload_base + boff, blen, cap_verify_buf))
+            boot_err("ERR_CORRUPT", "bundle_read");
+        u32 aosa1_len = g32(cap_verify_buf, 0);
+        if (aosa1_len == 0 || aosa1_len > 4096 || 4ull + aosa1_len > blen) boot_err("ERR_CORRUPT", "aosa1_bounds");
+        const u8 *aosa1_wire = cap_verify_buf + 4;
         u8 aosa1_hash[32];
         if (cap_sha256(aosa1_wire, (i64)aosa1_len, aosa1_hash, 32, cap_scratch, 512) != 0 ||
             !mem_eq(aosa1_hash, aosa1_dig, 32))
@@ -2499,12 +2666,11 @@ _Noreturn void capstone_boot_stage1(void) {
             boot_err("ERR_CORRUPT", sd ? "dup_dom_id" : "unknown_app_id");
         seen_dom_mask |= 1ull << sd->dom_id;
 
-        if (!blk_read_slot_bytes((u64)payload_base + boff + 4 + aosa1_len, ent_sz, cap_verify_buf))
-            boot_err("ERR_CORRUPT", "bundle_elf_read");
-        if (!aosb1_merkle_cid(cap_verify_buf, ent_sz, got_cid) || !mem_eq(got_cid, ent_cid, 32))
+        const u8 *ent_elf = cap_verify_buf + 4 + aosa1_len;
+        if (!aosb1_merkle_cid(ent_elf, ent_sz, got_cid) || !mem_eq(got_cid, ent_cid, 32))
             boot_err("ERR_CORRUPT", "bundle_merkle");
-        if (!elf_verify_budget(cap_verify_buf, ent_sz)) boot_err("ERR_CORRUPT", "bundle_elf");
-        if (!store_snapshot(sd->dom_id, cap_verify_buf, ent_sz)) boot_err("ERR_LIMIT", "bundle_snap");
+        if (!elf_verify_budget(ent_elf, ent_sz)) boot_err("ERR_CORRUPT", "bundle_elf");
+        if (!store_snapshot(sd->dom_id, ent_elf, ent_sz)) boot_err("ERR_LIMIT", "bundle_snap");
     }
     /* Verify version_label consumes exact remaining bytes of AOSU1_wire (zero trailing bytes). */
     if (ap + 2 > n1) boot_err("ERR_CORRUPT", "aosu1_tail");

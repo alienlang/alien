@@ -644,7 +644,10 @@
          (r9 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--input-delay-ms" "450") ""))
          (r10 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--input-delay-ms" "450" "--input-delay-ms" "100") ""))
          (r11 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--inject-gpu-stall-ms" "100") ""))
-         (r12 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--inject-inp-overflow") "")))
+         (r12 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--inject-inp-overflow") ""))
+         (r13 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--tab-delay-ms" "0") ""))
+         (r14 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--tab-delay-ms" "0" "--tab-delay-ms" "10") ""))
+         (r15 (sh/exec-timeout 10 nil (list bin "--tab-delay-ms") "")))
     (list
       (report (and (fx= (at r1 0) 2) (fx= (at r2 0) 2) (fx= (at r3 0) 2))
               "cli: missing arg on --floor-file / --capstone-test / --inject-blk-stall-ms -> exit 2" "")
@@ -653,8 +656,9 @@
       (report (and (fx= (at r6 0) 2) (fx= (at r7 0) 2) (fx= (at r8 0) 2))
               "cli: unknown --capstone-test / space in --capstone-test / --inject-blk-stall-ms without --capstone -> exit 2"
               "")
-      (report (and (fx= (at r9 0) 2) (fx= (at r10 0) 2) (fx= (at r11 0) 2) (fx= (at r12 0) 2))
-              "cli: Wave-2 --input-delay-ms / duplicate / --inject-gpu-stall-ms / --inject-inp-overflow guards -> exit 2"
+      (report (and (fx= (at r9 0) 2) (fx= (at r10 0) 2) (fx= (at r11 0) 2) (fx= (at r12 0) 2)
+                   (fx= (at r13 0) 2) (fx= (at r14 0) 2) (fx= (at r15 0) 2))
+              "cli: Wave-2 --input-delay-ms / --tab-delay-ms / duplicate / --inject-gpu-stall-ms / --inject-inp-overflow guards -> exit 2"
               ""))))
 
 ;; ---- Phase 6: Wave-2 Positive Control, Scanout Oracle, NEG-2(alien-pic), NEG-3(c) W2, NEG-4 & NEG-5 ----

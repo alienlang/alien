@@ -197,6 +197,7 @@
                     "--input-event" "1:18:1" "--input-event" "1:18:0"
                     "--input-event" "1:15:1" "--input-event" "1:15:0"
                     "--input-event" "1:28:1" "--input-event" "1:28:0"
+                    "--tab-delay-ms" "0"
                     "--input-delay-ms" "450") ""))
          (out (at r 1))
          (err (at r 2))
@@ -360,6 +361,7 @@
                     "--input-event" "1:18:1" "--input-event" "1:18:0"
                     "--input-event" "1:15:1" "--input-event" "1:15:0"
                     "--input-event" "1:28:1" "--input-event" "1:28:0"
+                    "--tab-delay-ms" "0"
                     "--input-delay-ms" "450") ""))
          (out (at r 1))
          (err (at r 2))
