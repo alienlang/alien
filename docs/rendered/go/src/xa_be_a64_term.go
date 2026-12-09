@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3151,7 +3151,8 @@ func xaBeA64EmitFusedMulAddsub(m any, ctx any, st any) any {
 // Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 // (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
-func xaBeA64LowerBlkInstsOp(insts any, i any, n any, bstart any, airFn any, ctx any, st any, ins any, op0 any, c0 any) any {
+func xaBeA64LowerBlkInstsOp(insts any, i any, n any, bstart any, airFn any, ctx any, st0 any, ins any, op0 any, c0 any) any {
+	st := xaBeA64EvMark(ctx, i, st0)
 	rot := func() any { if ((c0 == 108) && (alLen(op0) > 2) && (alAt(op0, 2) == 115)) { return xaBeA64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
 	if (rot == nil) {
 		return xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0)
@@ -3466,7 +3467,7 @@ func xaBeA64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 		ivinfo := xaAirRaResIvinfo(alAt(ctx, 5))
 		bsh := alGet(xaAirRaIvinfoBlkSpans(ivinfo), bid)
 		bstart := func() any { if (bsh == nil) { return 0 }; return alHead(bsh) }()
-		st0 := xaBeA64Emit([]any{alSym("lbl"), blbl}, st)
+		st0 := xaBeA64Emit([]any{alSym("lbl"), blbl}, xaBeA64EvMark(ctx, alWrap((-1 - bid)), st))
 		jmap := func() any { if (alLen(ctx) > 11) { return alAt(ctx, 11) }; return nil }()
 		jlbl := func() any { if (jmap == nil) { return nil }; return alGet(jmap, bid) }()
 		st0a := func() any { if (jlbl == nil) { return st0 }; return xaBeA64Emit([]any{alSym("lbl"), jlbl}, st0) }()
@@ -3506,7 +3507,7 @@ func xaBeA64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 				return ni
 			}
 		}()
-		st2 := xaBeA64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1)
+		st2 := xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1))
 		st3 := func() any {
 			if pairp(bfus) {
 				fk := alHead(bfus)
@@ -3525,6 +3526,18 @@ func xaBeA64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 			}
 		}()
 		return xaBeA64LowerBlksLoop(alTail(ord), airFn, ctx, st3)
+	}
+}
+
+// `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+// dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+// `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+func xaBeA64EvMark(ctx any, k any, st any) any {
+	if ((alLen(ctx) > 15) && (!(alAt(ctx, 15) == nil))) {
+		m := []any{alSym("air-mark"), k}
+		return alCons(alCons(m, alHead(st)), alCons(alCons(m, alHead(alTail(st))), alTail(alTail(st))))
+	} else {
+		return st
 	}
 }
 
