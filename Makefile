@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -962,9 +962,9 @@ test-dw: build/alien-compiler build/alien build/alien-run
 test-touch: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/touch/run_touch_tests.aln "$$TD"
 
-# Run the mobile media suite: golden vectors, PNG and VP8L presubmit fuzz tiers, and the wasm32 build check
+# Run the mobile media suite: golden vectors, PNG and VP8L presubmit fuzz tiers, extraction freshness, and the wasm32 build check
 # (fast tier by default; MEDIA_TIER=full runs the 100,000-mutant tier and adds -O1, -O1 GC64K, and AArch64 under qemu-aarch64).
-test-media: build/alien-compiler build/alien build/alien-run
+test-media: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/media/run_media_tests.aln "$$TD"
 
 # Run the mobile media benchmark: pinned C arms, parity, and timed rounds (MEDIA_BENCH_DIR, MEDIA_BENCH_ROUNDS,
@@ -1139,6 +1139,19 @@ verify-db: build/alien-compiler build/alien build/alien-lean build/alien-run
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
 
+# Mobile media Lean 4 files (generated extraction + proofs; referenced by verify-domains and check-test-hygiene).
+MEDIA_LEAN_FILES := bench/verify/media/MediaExtracted.lean bench/verify/media/MediaProofs.lean
+
+# Verify mobile media extracted Lean 4 proofs (bench/verify/media/MediaExtracted.lean + MediaProofs.lean, obligations P1-P3).
+verify-media: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(MEDIA_LEAN_FILES); do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/media/check-media-extraction.aln --check; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/media/MediaProofs.lean
+
 # Verify AlienDW optimizer & storage proofs (bench/verify/dw/DwOptProofs.lean).
 verify-dw: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1178,11 +1191,12 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
 
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
-# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-dw, verify-browser, verify-touch, verify-contracts).
+# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-media, verify-dw, verify-browser, verify-touch, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
 	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
 	bench/verify/web/AlienWebWave8Safety.lean \
-	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean bench/verify/dw/DwOptProofs.lean \
+	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean bench/verify/media/MediaProofs.lean \
+	bench/verify/dw/DwOptProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
@@ -1190,7 +1204,7 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 verify-domains: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(VERIFY_DOMAIN_FILES) bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
+	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
