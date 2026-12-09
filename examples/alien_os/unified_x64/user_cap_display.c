@@ -201,7 +201,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
 
-    /* 3. Overlay flush #1 (Deny focused) — arms VMM Group 1 KEY_TAB after input_delay_ms. */
+    /* 3. Overlay flush #1 (Deny focused): arms VMM Group 1 KEY_TAB after input_delay_ms. */
     paint_overlay(0);
     if (sys5(SYS_GPU_COMMIT, CAP_GPU, 1ull, 0ull, 320ull | (32ull << 16), OVL_FB_VA) != 0) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
@@ -216,7 +216,8 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         i64 ir = sys3(SYS_INP_RECV, CAP_INP, SCRATCH_VA + OFF_INP_EV, 1ull);
         if (ir != 0) continue;
         process_inp_event(ev);
-        if (g_overflow_cnt != 0ull || (ev->type == 1u && ev->code == KEY_ESC)) {
+        if (g_overflow_cnt != 0ull || (ev->type == 1u && ev->code == KEY_ESC) ||
+            (ev->type == 1u && ev->code == KEY_ENTER && ev->value == 1u)) {
             send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
             return;
         }
@@ -230,7 +231,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
 
-    /* 5. Overlay flush #2 (Allow focused) — arms VMM Group 2 KEY_ENTER after input_delay_ms. */
+    /* 5. Overlay flush #2 (Allow focused): arms VMM Group 2 KEY_ENTER after input_delay_ms. */
     paint_overlay(1);
     if (sys5(SYS_GPU_COMMIT, CAP_GPU, 1ull, 0ull, 320ull | (32ull << 16), OVL_FB_VA) != 0) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
