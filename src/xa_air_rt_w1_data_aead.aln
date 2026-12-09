@@ -2374,7 +2374,7 @@
     (routine "rt_w1d_ecc_inv_n" ((dp i64) (ap i64)) -> ()
       (attrs noguard)
       (let* ((st ptr (alloca 400))
-             (fp ptr st) (gp ptr (+ st 80)) (dv ptr (+ st 160)) (ev ptr (+ st 240)) (mp ptr (+ st 320))
+             (fp ptr st) (gp ptr (ptr+ st 80)) (dv ptr (ptr+ st 160)) (ev ptr (ptr+ st 240)) (mp ptr (ptr+ st 320))
              (src ptr (i64->ptr ap)) (dst ptr (i64->ptr dp))
              (mask i64 67108863) (delta i64 1) (k i64 0))
         (memset st 0 400)
@@ -2491,7 +2491,7 @@
     ;; Public-data binary extended GCD `dp[0..4] = ap[0..4]^-1 mod N` (P-256 order, 52-bit limbs; verify only).
     (routine "rt_w1d_ecc_inv_n_pub" ((dp i64) (ap i64)) -> ()
       (attrs noguard)
-      (let* ((xy ptr (alloca 64)) (xp ptr xy) (yp ptr (+ xy 32))
+      (let* ((xy ptr (alloca 64)) (xp ptr xy) (yp ptr (ptr+ xy 32))
              (s ptr (i64->ptr ap)) (dst ptr (i64->ptr dp))
              (a0 i64 (load i64 s 0)) (a1 i64 (load i64 s 8)) (a2 i64 (load i64 s 16))
              (a3 i64 (load i64 s 24)) (a4 i64 (load i64 s 32))
