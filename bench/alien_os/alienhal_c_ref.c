@@ -442,6 +442,20 @@ static int64_t nvme_4k_qd1_step(const NvmeQualC *qual, NvmeQueueC *q, uint64_t i
   return (int64_t)h;
 }
 
+static int64_t nvme_batch_c(const NvmeQualC *qual, int steps) {
+  NvmeQueueC q;
+  uint8_t sqe[64], cqe[16];
+  nvme_q_init_c(&q, 1, 32);
+  int64_t acc = 0;
+  for (int k = 0; k < steps; k++) {
+    uint64_t slba = (uint64_t)((k & 255) * 8);
+    int64_t r = nvme_4k_qd1_step(qual, &q, 1048576ULL, slba, sqe, cqe);
+    if (r < 0) return -1;
+    acc += r;
+  }
+  return acc;
+}
+
 /* -------------------------------------------------------------------------
  * 4. FDT version-17 64 KiB DTB single-pass counting scanner baseline
  * ------------------------------------------------------------------------- */
@@ -883,12 +897,16 @@ int main(int argc, char **argv) {
   const char *acpi_dir = NULL;
   const char *tp_path = NULL;
   int parity_mode = 0;
+  int64_t nvme_expect_70 = -1;
+  int64_t nvme_expect_1000 = -1;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--dtb") == 0 && i + 1 < argc) dtb_path = argv[++i];
     else if (strcmp(argv[i], "--acpi-dir") == 0 && i + 1 < argc) acpi_dir = argv[++i];
     else if (strcmp(argv[i], "--timepage") == 0 && i + 1 < argc) tp_path = argv[++i];
     else if (strcmp(argv[i], "--parity") == 0) parity_mode = 1;
+    else if (strcmp(argv[i], "--nvme-expect-70") == 0 && i + 1 < argc) nvme_expect_70 = strtoll(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--nvme-expect-1000") == 0 && i + 1 < argc) nvme_expect_1000 = strtoll(argv[++i], NULL, 10);
   }
   if (!dtb_path || !acpi_dir || !tp_path) {
     fprintf(stderr, "usage: %s --dtb <path> --acpi-dir <dir> --timepage <path> [--parity]\n", argv[0]);
@@ -949,17 +967,18 @@ int main(int argc, char **argv) {
     nvme_q_init_c(&q, 1, 32);
     uint8_t sqe[64], cqe[16];
     int64_t nv_val = nvme_4k_qd1_step(&qual, &q, 1048576ULL, 16ULL, sqe, cqe);
+    int64_t nv_wrap70 = nvme_batch_c(&qual, 70);
     FdtParseRes fr = fdt_parse_c(dtb.data, dtb.len);
     AcpiWalkRes aw = acpi_walk_server_set(&acpi);
     printf("{\"r5_ok\":%d,\"r5_bad\":%d,\"r5_hwm1\":%d,\"r5_k2_ok\":%d,\"r5_k2_bad\":%d,"
            "\"r14_ok\":%d,\"r14_bad\":%d,\"r24_ok\":%d,\"r24_bad\":%d,"
            "\"tp_val\":%lld,\"tp_stale\":%lld,\"tp_odd\":%lld,"
-           "\"nvme_val\":%lld,\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,"
+           "\"nvme_val\":%lld,\"nvme_wrap70_dig\":%lld,\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,"
            "\"acpi_cnt\":%d,\"acpi_dig\":%u}\n",
            r5_ok, r5_bad, r5_hwm1, r5_k2_ok, r5_k2_bad,
            r14_ok, r14_bad, r24_ok, r24_bad,
            (long long)tp_val, (long long)tp_stale, (long long)tp_odd_val,
-           (long long)nv_val, fr.ok, fr.nodes, fr.props,
+           (long long)nv_val, (long long)nv_wrap70, fr.ok, fr.nodes, fr.props,
            aw.count, aw.digest);
     return 0;
   }
@@ -1052,6 +1071,16 @@ int main(int argc, char **argv) {
     int64_t r = nvme_4k_qd1_step(&qual, &q, 1048576ULL, slba, sqe, cqe);
     if (r < 0) { fprintf(stderr, "nvme ref step failed\n"); return 4; }
     nv_exp += r;
+    if (k == 69 && nvme_expect_70 >= 0 && nv_exp != nvme_expect_70) {
+      fprintf(stderr, "nvme 70-step wrap digest mismatch: got %lld expected %lld\n",
+              (long long)nv_exp, (long long)nvme_expect_70);
+      return 4;
+    }
+    if (k == 999 && nvme_expect_1000 >= 0 && nv_exp != nvme_expect_1000) {
+      fprintf(stderr, "nvme 1000-step batch digest mismatch: got %lld expected %lld\n",
+              (long long)nv_exp, (long long)nvme_expect_1000);
+      return 4;
+    }
   }
   if (nv_exp <= 0) { fprintf(stderr, "nvme ref digest invalid\n"); return 4; }
   for (int i = 0; i < SAMPLES; i++) {
