@@ -120,6 +120,7 @@ struct CUevent_st {
 
 static struct CUctx_st g_primary_ctx = {0, 0};
 static CUstream g_stream;
+static CUstream g_capture_stream;
 
 static struct CUgraph_st *g_capture;
 static int g_capture_mode;
@@ -1133,8 +1134,12 @@ static void mock_snapshot_params(MockGraphNode *node, const char *name,
     }
 }
 
+static int mock_stream_valid(CUstream s) {
+    return s != NULL && s->magic == MOCK_STREAM_MAGIC;
+}
+
 static int mock_capturing(CUstream s) {
-    return g_capture != NULL && s != NULL && s == g_stream;
+    return g_capture != NULL && s != NULL && s == g_capture_stream;
 }
 
 /* Fails a call that conflicts with the active capture and invalidates it. */
@@ -1145,7 +1150,8 @@ static CUresult mock_capture_violation(CUresult code) {
 
 /* Legacy-stream work is invalid while a blocking (non-NON_BLOCKING) stream captures. */
 static int mock_legacy_conflict(void) {
-    return g_capture != NULL && g_stream != NULL && (g_stream->flags & MOCK_STREAM_NON_BLOCKING) == 0;
+    return g_capture != NULL && g_capture_stream != NULL &&
+           (g_capture_stream->flags & MOCK_STREAM_NON_BLOCKING) == 0;
 }
 
 /* A potentially unsafe call is allowed mid-capture only when the capture or the calling
@@ -1191,7 +1197,7 @@ static void mock_memset_exec(CUdeviceptr dst, unsigned int value, unsigned int e
 
 static CUresult mock_memset_async(CUdeviceptr dst, unsigned int value, unsigned int elem_size,
                                   size_t count, CUstream stream) {
-    if (!stream || stream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (!mock_stream_valid(stream)) return CUDA_ERROR_INVALID_VALUE;
     if (count == 0) return CUDA_SUCCESS;
     if (dst == 0) return CUDA_ERROR_INVALID_VALUE;
     if (mock_capturing(stream)) {
@@ -1493,7 +1499,7 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
 #ifndef ALIEN_ML_MOCK_OMIT_DTOD_ASYNC
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
     mock_log_call("cuMemcpyDtoDAsync_v2");
-    if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC")) {
+    if (!hStream || hStream->magic != MOCK_STREAM_MAGIC || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC")) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (ByteCount == 0) return CUDA_SUCCESS;
@@ -1698,7 +1704,7 @@ CUresult cuLaunchKernel(CUfunction f,
                         void **kernelParams, void **extra) {
     (void)extra;
     mock_log_call("cuLaunchKernel");
-    if (!f || !hStream || hStream != g_stream) {
+    if (!f || !mock_stream_valid(hStream)) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (sharedMemBytes > (unsigned int)f->max_dynamic_smem) {
@@ -1731,7 +1737,7 @@ CUresult cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode) {
 
 CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
     mock_log_call("cuStreamBeginCapture_v2");
-    if (!hStream || hStream != g_stream || mode < CU_STREAM_CAPTURE_MODE_GLOBAL ||
+    if (!mock_stream_valid(hStream) || mode < CU_STREAM_CAPTURE_MODE_GLOBAL ||
         mode > CU_STREAM_CAPTURE_MODE_RELAXED) {
         return CUDA_ERROR_INVALID_VALUE;
     }
@@ -1739,6 +1745,7 @@ CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
     struct CUgraph_st *g = (struct CUgraph_st *)calloc(1, sizeof(*g));
     if (!g) return CUDA_ERROR_OUT_OF_MEMORY;
     g_capture = g;
+    g_capture_stream = hStream;
     g_capture_mode = mode;
     g_capture_invalid = 0;
     return CUDA_SUCCESS;
@@ -1746,12 +1753,13 @@ CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
 
 CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     mock_log_call("cuStreamEndCapture");
-    if (!phGraph || !hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (!phGraph || !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
     *phGraph = NULL;
-    if (!g_capture) return CUDA_ERROR_ILLEGAL_STATE;
+    if (!g_capture || hStream != g_capture_stream) return CUDA_ERROR_ILLEGAL_STATE;
     struct CUgraph_st *g = g_capture;
     int invalid = g_capture_invalid;
     g_capture = NULL;
+    g_capture_stream = NULL;
     g_capture_invalid = 0;
     if (invalid) {
         free(g->nodes);
@@ -1765,8 +1773,11 @@ CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
 /* Reports CU_STREAM_CAPTURE_STATUS_NONE (0), _ACTIVE (1) or _INVALIDATED (2). */
 CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
     mock_log_call("cuStreamIsCapturing");
-    if (!hStream || !captureStatus) return CUDA_ERROR_INVALID_VALUE;
-    *captureStatus = mock_capturing(hStream) ? (g_capture_invalid ? 2 : 1) : 0;
+    if (!captureStatus || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY") || g_mock_ctx_fault) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (hStream && !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
+    *captureStatus = (hStream && mock_capturing(hStream)) ? (g_capture_invalid ? 2 : 1) : 0;
     return CUDA_SUCCESS;
 }
 
@@ -1796,7 +1807,7 @@ CUresult cuGraphInstantiate(CUgraphExec *phExec, CUgraph hGraph, void *phErrorNo
 
 CUresult cuGraphLaunch(CUgraphExec hExec, CUstream hStream) {
     mock_log_call("cuGraphLaunch");
-    if (!hExec || !hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (!hExec || !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
     if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
     /* ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=K makes the K-th launch (1-based) replay every node before
      * the graph's last kernel launch and then fail, like a graph aborted mid-run. */
@@ -1829,7 +1840,7 @@ CUresult cuGraphExecDestroy(CUgraphExec hExec) {
 
 /* Runs host work in stream order: recorded as a MOCK_NODE_HOST while the stream captures. */
 static CUresult mock_enqueue_host(CUstream s, MockHostFn fn, const void *ctx, size_t len) {
-    if (!s || s != g_stream || !fn || len > MOCK_HOST_CTX_MAX) return CUDA_ERROR_INVALID_VALUE;
+    if (!mock_stream_valid(s) || !fn || len > MOCK_HOST_CTX_MAX) return CUDA_ERROR_INVALID_VALUE;
     if (mock_capturing(s)) {
         MockGraphNode n;
         memset(&n, 0, sizeof(n));
@@ -1856,13 +1867,13 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
     s->magic = MOCK_STREAM_MAGIC;
     s->enqueue_host = mock_enqueue_host;
     *phStream = s;
-    g_stream = s;
+    if (!g_stream) g_stream = s;
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
     mock_log_call("cuStreamSynchronize");
-    if ((hStream && hStream != g_stream) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
+    if ((hStream && hStream->magic != MOCK_STREAM_MAGIC) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     /* NULL is the legacy default stream. Mock work completes synchronously, so draining it only
@@ -1888,14 +1899,16 @@ CUresult cuStreamDestroy_v2(CUstream hStream) {
     if (!hStream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (hStream == g_stream && g_capture) {
+    if (hStream == g_capture_stream && g_capture) {
         /* Destroying a capturing stream abandons (and frees) the partial graph. */
         free(g_capture->nodes);
         free(g_capture);
         g_capture = NULL;
+        g_capture_stream = NULL;
         g_capture_invalid = 0;
     }
-    g_stream = NULL;
+    if (hStream == g_stream) g_stream = NULL;
+    hStream->magic = 0;
     free(hStream);
     return CUDA_SUCCESS;
 }
@@ -1915,9 +1928,8 @@ CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
 }
 
 CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
-    (void)hStream;
     mock_log_call("cuEventRecord");
-    if (!hEvent) {
+    if (!hEvent || (hStream && !mock_stream_valid(hStream))) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     clock_gettime(CLOCK_MONOTONIC, &hEvent->ts);
@@ -1954,6 +1966,35 @@ CUresult cuEventDestroy_v2(CUevent hEvent) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     free(hEvent);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+    (void)Flags;
+    mock_log_call("cuStreamWaitEvent");
+    if (!hEvent || (hStream && !mock_stream_valid(hStream))) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamQuery(CUstream hStream) {
+    mock_log_call("cuStreamQuery");
+    if ((hStream && !mock_stream_valid(hStream)) ||
+        mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventQuery(CUevent hEvent) {
+    mock_log_call("cuEventQuery");
+    if (!hEvent || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (mock_fault("ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY")) {
+        return (CUresult)600; /* CUDA_ERROR_NOT_READY */
+    }
     return CUDA_SUCCESS;
 }
 

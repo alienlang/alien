@@ -1,18 +1,18 @@
 # ACR Protocol Proofs
 
-[`AcrProtocols.lean`](AcrProtocols.lean) is a dependency-free Lean 4 formalization of six concurrency protocols in the Alien Concurrent Runtime (ACR). It imports only `Std.Tactic` and needs neither Lake nor Mathlib.
+[`AcrProtocols.lean`](AcrProtocols.lean) is a dependency-free Lean 4 formalization of seven concurrency protocols in the Alien Concurrent Runtime (ACR). It imports only `Std.Tactic` and needs neither Lake nor Mathlib.
 
 Each protocol is an abstract transition system (`Step`) with an inductive invariant (`Inv`) that is proven to hold for every reachable state (`reachable_inv`). The models are hand-written abstractions of the runtime source listed below, not mechanically extracted from it. The section [Model assumptions](#model-assumptions) lists every simplification.
 
-## Results (33 public theorems)
+## Results (39 public theorems)
 
-The 33 public theorems fall into three groups:
+The 39 public theorems fall into three groups:
 
-- 6 inductive invariants, one `reachable_inv` per protocol. Each is a real induction over every transition.
-- 7 non-vacuity witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake).
-- 20 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
+- 7 inductive invariants, one `reachable_inv` per protocol. Each is a real induction over every transition.
+- 10 non-vacuity and negative-control witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake, and `HandlePin.handlePin_no_membarrier_use_after_close` is the negative control for skipping `sys_membarrier` on a promoted handle).
+- 22 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
 
-The proof suite covers 1,662 public theorems (1,820 total `theorem` declarations including private helpers) across 17 files (`AcrProtocols.lean`: 33, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 68, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 164, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 212). All 1,662 public theorems across all 17 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
+The proof suite covers 1,667 public theorems (1,826 total `theorem` declarations including private helpers) across 17 files (`AcrProtocols.lean`: 39, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 68, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 164, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 211). All 1,667 public theorems across all 17 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
 
 ### 1. Generational socket handle table (`Handle`)
 
@@ -28,6 +28,17 @@ Models slot word `+0` (48-bit generation), the packed `+8` word (fd number, `CLO
 - `Handle.handle_borrow_is_current`: every validated borrow names the slot's current generation and a live fd, so a stale handle never obtains a usable borrow. This holds even after a transient bump on a foreign generation.
 - `Handle.handle_close_only_unreferenced`: the step that closes the fd leaves zero references. After it, no borrower, in-flight getter, pending rollback, or closer remains.
 - `Handle.handle_foreign_generation_bump_reachable` (witness): the ABA window is reachable. The sequence is close, republish with the same fd number, then a getter that checked the old generation wins its CAS on the new one.
+
+### 1a. Asymmetric-barrier per-worker hazard pins (`HandlePin`)
+
+Models lazy `PINNED_EVER` promotion (slot `+8` bit 18, set in `rt_acr_tcp_fd_get` after 4 stream CAS borrows while open) and the zero-RMW fast borrow path (`acr_tcp_fd_pins`, one 64-byte cache line per worker) paired with Linux `sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` in `rt_acr_tcp_fd_take`. Workers write their private pin slot (`store-rel`) and validate `+8` (live, open, `PINNED_EVER` set) then `+0` (generation) with `load-acq`, modeling store-buffered visibility (`vis = false` until flushed or `membarrier` runs). Unpromoted handles (`promoted = false`, covering short-lived connections, listeners and UDP) skip `membarrier` and drain immediately on `take`.
+
+- `HandlePin.handlePin_reachable_inv`: with `useMembarrier = true`, every active pin names the current generation, a promoted handle, and a live descriptor; after `membarrier` every active pin is globally visible; after `drain` (or unpromoted `take`) no active pins remain; close history has no duplicates.
+- `HandlePin.handlePin_active_is_current`: every active hazard pin names the slot's current generation, a promoted handle, and a live, unclosed descriptor.
+- `HandlePin.handlePin_close_only_unpinned`: final close fires only when zero workers hold an active hazard pin on the slot.
+- `HandlePin.handlePin_unpromoted_fast_close_safe` (witness): an unpromoted handle (`promoted = false`) closes cleanly with zero `membarrier` calls and zero active pins.
+- `HandlePin.handlePin_protocol_cycle_reachable` (witness): a promoted handle's store-buffered active pin racing with `take` is flushed by `membarrier`, forcing `drain` to wait for `unpin` before `finalClose`.
+- `HandlePin.handlePin_no_membarrier_use_after_close` (negative control): with `useMembarrier = false` on a promoted handle, a store-buffered active pin stays invisible to `drain`, reaching a use-after-close state after `finalClose`.
 
 ### 2. `ST_WAITING_IO` wake tokens and the caller loop (`IO`)
 
@@ -522,7 +533,8 @@ The `UringPbufSafety.lean` models make the following explicit abstractions and a
 - **Abstract fd tokens.** `Handle.Fd` pairs a reusable Linux fd number with a fresh ownership token, and `publish` requires a token that has never been closed. Linux reuses fd numbers; the model allows that through `number`, but tokens are ghost state with no runtime counterpart.
 - **Unbounded naturals.** Generations, counts, and sequences are `Nat`. The 48-bit generation wrap is modeled by `nextGen`; 64-bit `w+32` wraparound is not.
 - **Over-approximated getter check.** `casBump` accepts any expected generation, which covers every stale `+0` read. `rt_acr_tcp_fd_put`'s own generation re-check is not modeled, since the invariant shows a held reference pins the generation.
-- **Scheduler lock check abstracted.** `parkCommit` requires no token, atomically. This stands for the `yk == 5` re-check of `io_done` under `act.mlk` and `w.lock`. A claim plus its `FUTEX_WAKE` is likewise a single step.
+- **Hazard-pin store-buffer and promotion abstractions (`HandlePin`).** `HandlePin` abstracts the 3-bit stream CAS borrow counter (`ep+8` bits `52..54`, threshold 4) into a single nondeterministic `promote` transition while open, and abstracts the CAS refcount table (`Handle`) separately from the per-worker hazard-pin array. `sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` is modeled as atomically flushing every worker's store buffer (`flushWorker`) across all CPUs; the fail-closed post-init `membarrier < 0` fallback (`acr_tcp_fd_pins := 0` plus a 1 ms `nanosleep` grace period before draining `acr_tcp_fd_pins_raw`) and the 64-worker slot cap (`nw <= 64`) are outside the Lean transition system.
+- **Scheduler lock check abstracted.** `parkCommit` requires no token, atomically. This stands for the `yk == 5` re-check of `io_done` under `w.lock` (totally ordered against `rt_acr_wake_from_io`, `rt_acr_wake_local_io`, and `rt_acr_wake_batch_on_worker`). A claim plus its `FUTEX_WAKE` is likewise a single step.
 - **Coalesced peer wakes.** Each worker has one Boolean for owed `rt_acr_wake_sleeping_peer` calls. With two workers, the second of two coalesced calls has no other target. The model has exactly two workers; `acr_nworkers <= 1` is not covered.
 - **ACR Wave 3E steal and peer-wake heuristics are not modeled.** Since `372cdda`, `rt_acr_wake_sleeping_peer` wakes a peer unconditionally only when the caller's run queue holds exactly 2 entries or a multiple of 256, and otherwise only while `acr_idle_sleepers` is nonzero. Producers also call it for a single entry queued behind an owner that is not asleep. `rt_acr_try_steal` robs a victim only when its queue is at least 256 deep or its backlog has persisted for 200 us, taking up to half of it (at most 32 entries), and an idle worker that tracks a peer backlog or lingers after an idle wake naps for at most 250 us. `Dekker` keeps the earlier rule: a peer wake is owed exactly when a queue holds two or more entries, `wakeSleepingPeer` always claims a sleeping peer, and `dequeue` may steal any queued entry. Its peer-wake results describe that rule. The local protocol it checks (publishing `w+176`, the local recheck, `rt_acr_claim_worker_wake`, and `futex_wait` on the saved `w+32`) is unchanged.
 - **Abstract resume and receiver wake.** `finish` nondeterministically chooses whether a sender makes `prev` runnable. `Handoff` omits mailbox contents and the forced-exit reduction-budget transfer.
@@ -550,4 +562,4 @@ for f in bench/verify/acr/*.lean; do lean -DautoImplicit=false -DwarningAsError=
 for f in bench/verify/acr/*.lean; do ./bench/verify/run_verify.aln --verify-acr-file "$f"; done
 ```
 
-The first loop prints nothing. The second prints one `[OK]` line per file (1,662 public theorems and axiom reports in total).
+The first loop prints nothing. The second prints one `[OK]` line per file (1,667 public theorems and axiom reports in total).
