@@ -879,10 +879,11 @@
                (minify-js-loop src j 47 "" ctrl-depth nil s1)))
             ((or (= c 10) (= c 13))
              (let* ((i1 (if (and (= c 13) (< (+ i 1) n) (= (byte src (+ i 1)) 10)) (+ i 2) (+ i 1)))
-                    (j (skip-hws src i1)))
-               ;; Never drop newline after '}' (breaks ASI on `const f = () => {}\nf();`).
-               (if (or (= prev-c 0) (= prev-c 10) (>= j n)
-                       (= prev-c 59) (= prev-c 123))
+                    (j (skip-hws src i1))
+                    (nxt (if (< j n) (byte src j) 0)))
+               ;; Never drop newline after '}' unless closing an outer block (ASI on `const f = () => {}\nf();`).
+               (if (or (= prev-c 0) (= prev-c 10) (>= j n) (= nxt 125)
+                       (= prev-c 59) (= prev-c 123) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 63))
                  (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl sb)
                  (minify-js-loop src j 10 "" ctrl-depth after-ctrl (strbuf-push-byte! sb 10)))))
             ((or (= c 32) (= c 9))
