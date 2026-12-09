@@ -34,6 +34,7 @@ static volatile int blk_busy, rx_busy, tx_busy; /* 0 idle, BUSY_KERNEL, or ownin
 static volatile int blk_kdone, gpu_kdone, inp_kdone;
 static volatile unsigned blk_kcpu;
 static int blk_up, net_up, gpu_up, inp_up;
+static u64 rx_user_pa, rx_user_len;
 
 static void pin_mask(unsigned which, int masked) {
     spin_lock(&io_lock);
@@ -153,16 +154,32 @@ static i64 net_io(unsigned d, u64 op, u64 len, u64 phys) {
         if (rx_busy != (int)d + 1) return AOS_EINVAL;
         i64 r = net_done(RXQ, VQ_LEN);
         if (r == 0) return AOS_EAGAIN;
+        if (r > 0 && rx_user_pa) {
+            u64 got = (u64)(r & 0xffffffff);
+            if (got > rx_user_len) got = rx_user_len;
+            memcpy((void *)(uintptr_t)rx_user_pa, (const void *)(uintptr_t)(G_DMA_NET_POOL + PG), got);
+        }
         rx_busy = 0;
+        rx_user_pa = rx_user_len = 0;
         return r < 0 ? AOS_EIO : (r & 0xffffffff);
     }
     /* A posted receive buffer always fits a full frame and a transmit never exceeds one, so a domain can never
-     * make the device reject a descriptor (which would stop the device for every domain). */
+     * make the device reject a descriptor (which would stop the device for every domain). Stage through
+     * G_DMA_NET_POOL so VirtIO-Net only ever accesses its disjoint [G_DMA_NET_LO, G_DMA_NET_HI) aperture. */
     if (op == NET_OP_TX ? (len < 26 || len > VIRTIO_NET_HDR_SIZE + 1514) : (len < VIRTIO_NET_HDR_SIZE + 1514 || len > 4096))
         return AOS_EINVAL;
     volatile int *busy = op == NET_OP_TX ? &tx_busy : &rx_busy;
     if (*busy) return AOS_EBUSY;
-    if (net_post(op == NET_OP_TX ? TXQ : RXQ, VQ_LEN, (i64)phys, (i64)len, op == NET_OP_RX_POST) != 0) return AOS_EINVAL;
+    u64 pool_pa = op == NET_OP_TX ? G_DMA_NET_POOL : G_DMA_NET_POOL + PG;
+    if (op == NET_OP_TX) memcpy((void *)(uintptr_t)pool_pa, (const void *)(uintptr_t)phys, len);
+    else {
+        rx_user_pa = phys;
+        rx_user_len = len;
+    }
+    if (net_post(op == NET_OP_TX ? TXQ : RXQ, VQ_LEN, (i64)pool_pa, (i64)len, op == NET_OP_RX_POST) != 0) {
+        if (op == NET_OP_RX_POST) rx_user_pa = rx_user_len = 0;
+        return AOS_EINVAL;
+    }
     *busy = (int)d + 1;
     vdev_notify(VNET, VDEV_LEN, op == NET_OP_TX);
     return 0;
@@ -219,6 +236,7 @@ void dev_release(unsigned d) {
     if (rx_busy == (int)d + 1 || tx_busy == (int)d + 1) {
         spin_lock(&dev_lock);
         rx_busy = tx_busy = 0;
+        rx_user_pa = rx_user_len = 0;
         net_up = net_bringup();
         spin_unlock(&dev_lock);
     }

@@ -1160,15 +1160,15 @@ theorem upt_lookup_rejects_write_on_ro (pt : Slice) (va need_w e : W)
     · have hnb : (need_w != (0 : W)) = true := bne_iff_ne.mpr hneed
       simp only [hnb, hro, beq_self_eq_true, Bool.and_true, ↓reduceIte]
 
-/-- `cap_grant` fails closed on short capability tables (`caps.len < 8192`) or out-of-range route fields. -/
+/-- `cap_grant` fails closed on short capability tables (`caps.len < 16384`) or out-of-range route fields. -/
 theorem cap_grant_short_or_bad_route_fails (caps objs : Slice) (route mask : W)
-    (hbad : BitVec.slt caps.len (8192 : W) = true ∨
-            BitVec.ult (15 : W) (route &&& (255 : W)) = true ∨
+    (hbad : BitVec.slt caps.len (16384 : W) = true ∨
+            BitVec.ult (31 : W) (route &&& (255 : W)) = true ∨
             BitVec.ult (15 : W) ((route >>> 8) &&& (255 : W)) = true ∨
             BitVec.ult (15 : W) ((route >>> 16) &&& (255 : W)) = true) :
     cap_grant caps objs route mask = some ((-1 : W), caps) := by
   unfold cap_grant; dsimp only
-  by_cases hlen : BitVec.slt caps.len (8192 : W) = true
+  by_cases hlen : BitVec.slt caps.len (16384 : W) = true
   · simp only [hlen, ↓reduceIte]
   · rcases hbad with h1 | h2 | h3 | h4
     · exact absurd h1 hlen
