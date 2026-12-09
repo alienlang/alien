@@ -1039,14 +1039,14 @@
            (exchange-numel (fx* world-size (fx* peer-batch-stride (fx* t-local emb-dim))))
            (emb-grad-scale (if (and (fx> world-size 1) alltoall) (f64/ 1.0 (f64 world-size)) 1.0))
            (tbe-local-out-h (if (fx> world-size 1) (must (cg/cg-alloc! sess dt tbe-local-numel) "tbe_local_out") 0))
-           (emb-fwd-recv-h (if (fx> world-size 1) (must (cg/cg-alloc! sess dt exchange-numel) "emb_fwd_recv") 0))
+           (emb-fwd-recv-h (if (fx> world-size 1) (must (rt/rt-fill sess dt-sym exchange-numel 0.0) "emb_fwd_recv") 0))
            (emb-grad-send-h (cond
                              ((fx= world-size 1) 0)
                              (alltoall (must (cg/cg-alloc! sess dt exchange-numel) "emb_grad_send"))
                              (t (must (rt/rt-fill sess dt-sym exchange-numel 0.0) "emb_grad_send"))))
-           (tbe-dout-in-h (if (fx> world-size 1) (must (cg/cg-alloc! sess dt tbe-local-numel) "tbe_dout_in") 0))
+           (tbe-dout-in-h (if (fx> world-size 1) (must (rt/rt-fill sess dt-sym tbe-local-numel 0.0) "tbe_dout_in") 0))
            (grad-bucket-h (if (fx> world-size 1) (must (cg/cg-alloc! sess dt total-dense-params) "grad_bucket") 0))
-           (grad-bucket-synced-h (if (fx> world-size 1) (must (cg/cg-alloc! sess dt total-dense-params) "grad_bucket_synced") 0))
+           (grad-bucket-synced-h (if (fx> world-size 1) (must (rt/rt-fill sess dt-sym total-dense-params 0.0) "grad_bucket_synced") 0))
            (_prep-bmm (if (fx> f-cnt 48)
                         (must (bmm/interact-bmm-prepare! sess
                                 (fx* b-local (fx* f-cnt (fx* f-cnt elem-bytes)))) "prepare bmm scratch")

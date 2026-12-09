@@ -1,0 +1,780 @@
+;;; tests/ml/m13_cr18_nccl_overlap_test.aln -- Multi-GPU sharded RecSys comm-compute overlap tests.
+;;;
+;;; Verifies:
+;;;   * Gate 1 (pure, CPU CI): --caps none + 0 !dyn on lib/ml/recsys_overlap_sched.aln;
+;;;     spec validation, table sharding, deterministic gradient bucketing, 2-stream unfused &
+;;;     fused-opt DAG construction, critical-path speedup model, and fail-closed adversarial
+;;;     DAG corruption checks (cycles, unlinked waits, bad buckets, missing collectives, tampered metrics).
+;;;   * Gate 2 (live CUDA GPU, [SKIP] under CUDA_VISIBLE_DEVICES="", fail-closed under ALIEN_ML_REQUIRE_CUDA=1):
+;;;     - Single-GPU (W=1) fail-closed checks, mid-init rollback leak check, non-trivial asymmetric-bias
+;;;       FP64 CPU forward+backward 1-step parity (loss != ln 2, <= 1e-6), and 0 handle leaks.
+;;;     - Multi-GPU (W=2 default, or W=4 via ALIEN_CR18_WORLD=4) live NCCL parity (<= 1e-6) between
+;;;       2-stream overlapped schedule, 1-stream serialized schedule, W=1 unsharded reference,
+;;;       and independent FP64 CPU reference, plus live overlapped vs serialized step latency
+;;;       measurement and 0 GPU handle leaks on every rank.
+;;;   * Gate 3 (sanitizer, ALIEN_CR18_SANITIZE=1): compute-sanitizer memcheck/racecheck/initcheck 0/0/0
+;;;     over BOTH W=1 AND live W=2 overlapped 2-stream NCCL comm-stream daemons.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.recsys_overlap_sched :as os)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.recsys_sharded_overlap :as rso)
+
+;; Fails the test with a diagnostic message.
+(def- check ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr18_nccl_overlap_test FAIL: " msg))))
+
+;; Unwraps (ok . v) or raises with context.
+(def- ok! ((msg str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok))
+    (cdr r)
+    (error (cat "m13_cr18_nccl_overlap_test " msg ": " (format-sexp r)))))
+
+;; Absolute value of an f64.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True iff a and b are finite and |a - b| <= tol.
+(def- near-p ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64-abs (f64- a b))))
+    (and (f64= a a) (f64= b b) (not (f64> d tol)))))
+
+;; Max absolute difference between an f32-vec and an f64-vec of equal length.
+(def- f32-vs-f64-max-diff-loop ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((d (f64-abs (f64- (f32-vec-ref a i) (at b i)))))
+      (f32-vs-f64-max-diff-loop a b (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; Max absolute difference between an f32-vec and an f64-vec (returns 1e9 on length mismatch).
+(def- f32-vs-f64-max-diff ((a f32-vec) (b f64-vec)) -> f64
+  (let ((na (f32-vec-len a))
+        (nb (len b)))
+    (if (not (fx= na nb)) 1e9 (f32-vs-f64-max-diff-loop a b 0 na 0.0))))
+
+;; Formats f64 with one decimal place.
+(def- fmt-1 ((v f64)) -> str
+  (let ((t10 (f64->int (f64+ (f64* v 10.0) 0.5))))
+    (cat (str (fx/ t10 10)) "." (str (fxmod t10 10)))))
+
+;; Formats f64 with two decimal places.
+(def- fmt-2 ((v f64)) -> str
+  (let* ((t100 (f64->int (f64+ (f64* v 100.0) 0.5)))
+         (frac (fxmod t100 100)))
+    (cat (str (fx/ t100 100)) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac)))))
+
+;; Reads active_handles from daemon INFO (-1 on error).
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((r (rt/rt-info sess)))
+    (if (eq (car r) 'err)
+      -1
+      (let* ((tok (map-get-or (cdr r) "active_handles" ""))
+             (v (if (equal tok "") nil (s/parse-int-strict tok))))
+        (if (null v) -1 v)))))
+
+;; Parses --flag value from argv list, returning default if absent.
+(def- cli-get ((args (list str)) (flag str) (defv str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) defv)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-get (cdr args) flag defv))))
+
+;; Picks an ephemeral port in [20000, 59999] from nanosecond clock entropy.
+(def- pick-port! () -> i64 !io
+  (fx+ 20000 (fxmod (fxand (fxshr (sys-time-ns) 4) 1073741823) 40000)))
+
+;; Parses a float string written to a temp file.
+(def- read-f64-file! ((path str)) -> f64 (!io !fs-ro)
+  (let ((v (car (parse-lisp (s/trim (read-file path))))))
+    (if (f64p v) v (f64 v))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, 0 !dyn, DAG & Validation Checks
+;; ---------------------------------------------------------------------------
+
+;; True iff any non-comment line in lines contains the !dyn capability token.
+(def- has-code-dyn-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    (t
+     (let ((ln (s/trim (car lines))))
+       (if (and (not (s/starts-with ln ";")) (s/contains ln "!dyn"))
+         t
+         (has-code-dyn-p (cdr lines)))))))
+
+;; Verifies lib/ml/recsys_overlap_sched.aln compiles under --caps none and contains zero !dyn.
+(def- gate1-caps-and-dyn! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "lib/ml/recsys_overlap_sched.aln"))
+         (_d (check "recsys_overlap_sched has 0 !dyn" (not (has-code-dyn-p (s/split-lines src)))))
+         (drv (sh/path-join dir "caps_check.aln"))
+         (_w (check "write caps driver"
+                    (sh/write-atomic drv
+                      "(import ml.recsys_overlap_sched :as os)\n(def main () -> i64 (if (os/costmodel-p (os/default-cost-model)) 0 1))\n"
+                      420)))
+         (r (sh/exec-cmd (list "./build/alien" "--caps" "none" "--lib-dir" "lib" "--file" drv "--check-only") "")))
+    (check (cat "--caps none compile failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    t))
+
+;; Tests spec validation, table sharding, and deterministic gradient bucketing.
+(def- gate1-spec-and-buckets! () -> bool
+  (let* ((s-ok (os/make-overlapspec 'dlrm-v2 4 64 '(100 200 150 250) 32 '(1024 512 256 64) 800 'f32 t nil))
+         (s-hstu (os/make-overlapspec 'sharded-hstu 2 32 '(64 64) 16 '(512 256) 1024 'bf16 t t))
+         (s-w1 (os/make-overlapspec 'dlrm-v2 1 16 '(32 32) 8 '(128 64) 128 'f32 nil nil))
+         (s-w64 (os/make-overlapspec 'dlrm-v2 64 128 (rs4/make-rep-i64 64 10 nil) 16 '(64) 64 'bf16 t nil)))
+    (check "valid dlrm-v2 W=4 spec" (equal (os/overlap-spec-validate s-ok) ""))
+    (check "valid sharded-hstu W=2 spec" (equal (os/overlap-spec-validate s-hstu) ""))
+    (check "valid W=1 spec" (equal (os/overlap-spec-validate s-w1) ""))
+    (check "valid W=64 spec" (equal (os/overlap-spec-validate s-w64) ""))
+    (check "reject bad arch"
+           (not (equal (os/overlap-spec-validate
+                         (os/make-overlapspec 'bogus 2 16 '(10 10) 8 '(64) 64 'f32 t nil)) "")))
+    (check "reject W=0"
+           (not (equal (os/overlap-spec-validate
+                         (os/make-overlapspec 'dlrm-v2 0 16 '(10 10) 8 '(64) 64 'f32 t nil)) "")))
+    (check "reject W=65"
+           (not (equal (os/overlap-spec-validate
+                         (os/make-overlapspec 'dlrm-v2 65 130 (rs4/make-rep-i64 65 10 nil) 8 '(64) 64 'f32 t nil)) "")))
+    (check "reject b-global not divisible by W"
+           (not (equal (os/overlap-spec-validate
+                         (os/make-overlapspec 'dlrm-v2 4 10 '(10 10 10 10) 8 '(64) 64 'f32 t nil)) "")))
+    (check "reject table count not divisible by W"
+           (not (equal (os/overlap-spec-validate
+                         (os/make-overlapspec 'dlrm-v2 4 16 '(10 10 10) 8 '(64) 64 'f32 t nil)) "")))
+    (check "reject bad wire-prec"
+           (not (equal (os/overlap-spec-validate
+                         (os/make-overlapspec 'dlrm-v2 2 16 '(10 10) 8 '(64) 64 'fp8 t nil)) "")))
+    (let ((sp (ok! "shard splits W=2" (os/overlap-table-shard-splits '(10 20 30 40) 2))))
+      (check "2 shards" (fx= (length sp) 2))
+      (check "shard 0" (equal (car sp) '(10 20)))
+      (check "shard 1" (equal (car (cdr sp)) '(30 40))))
+    (check "shard splits rejects non-divisible"
+           (eq (car (os/overlap-table-shard-splits '(10 20 30) 2)) 'err))
+    (let ((bs1 (ok! "buckets 1" (os/overlap-bucket-grads '(1024 512 256 64) 800 'f32)))
+          (bs2 (ok! "buckets 2" (os/overlap-bucket-grads '(1024 512 256 64) 800 'f32))))
+      (check "bucket count == 3" (fx= (length bs1) 3))
+      (check "bucket 0 layers == (3 2)" (equal (os/gradbucket-layer-indices (car bs1)) '(3 2)))
+      (check "bucket 0 numel == 320" (fx= (os/gradbucket-numel (car bs1)) 320))
+      (check "bucket 0 bytes == 1280" (fx= (os/gradbucket-bytes (car bs1)) 1280))
+      (check "deterministic across calls" (equal bs1 bs2)))
+    (check "bucket-grads rejects empty" (eq (car (os/overlap-bucket-grads nil 64 'f32)) 'err))
+    (check "bucket-grads rejects bad cap" (eq (car (os/overlap-bucket-grads '(64) 0 'f32)) 'err))
+    t))
+
+;; Removes all ops with matching id from ops list (for adversarial corruption tests).
+(def- drop-op-by-id ((ops (list os/SchedOp)) (bad sym) (acc (list os/SchedOp))) -> (list os/SchedOp)
+  (if (null ops)
+    (reverse acc)
+    (let ((op (car ops)))
+      (if (eq (os/schedop-id op) bad)
+        (drop-op-by-id (cdr ops) bad acc)
+        (drop-op-by-id (cdr ops) bad (cons op acc))))))
+
+;; Replaces deps of op target-id with new-deps across ops (for adversarial bypass tests).
+(def- rewire-op-deps ((ops (list os/SchedOp)) (target-id sym) (new-deps (list sym))
+                      (acc (list os/SchedOp))) -> (list os/SchedOp)
+  (if (null ops)
+    (reverse acc)
+    (let* ((op (car ops))
+           (op1 (if (eq (os/schedop-id op) target-id)
+                  (os/make-schedop (os/schedop-id op) (os/schedop-kind op) (os/schedop-stream op)
+                                   (os/schedop-phase op) new-deps (os/schedop-event-id op)
+                                   (os/schedop-cost-us op) (os/schedop-bytes op))
+                  op)))
+      (rewire-op-deps (cdr ops) target-id new-deps (cons op1 acc)))))
+
+;; Zeroes cost-us and bytes of op target-id across ops (for 0-byte fake collective bypass test).
+(def- zero-op-bytes ((ops (list os/SchedOp)) (target-id sym) (acc (list os/SchedOp))) -> (list os/SchedOp)
+  (if (null ops)
+    (reverse acc)
+    (let* ((op (car ops))
+           (op1 (if (eq (os/schedop-id op) target-id)
+                  (os/make-schedop (os/schedop-id op) (os/schedop-kind op) (os/schedop-stream op)
+                                   (os/schedop-phase op) (os/schedop-deps op) (os/schedop-event-id op)
+                                   0.0 0)
+                  op)))
+      (zero-op-bytes (cdr ops) target-id (cons op1 acc)))))
+
+;; Sums cost-us across ops to construct tampered schedules with internally consistent stored metrics.
+(def- sum-ops-cost ((ops (list os/SchedOp)) (acc f64)) -> f64
+  (if (null ops) acc (sum-ops-cost (cdr ops) (f64+ acc (os/schedop-cost-us (car ops))))))
+
+;; Builds a tampered schedule with recomputed serial/critical-path/speedup metrics to isolate validator checks.
+(def- make-tampered-sched ((base os/OverlapSchedule) (ops (list os/SchedOp))) -> os/OverlapSchedule
+  (let* ((ser (sum-ops-cost ops 0.0))
+         (tmp (os/make-overlapschedule (os/overlapschedule-spec base) ops
+                (os/overlapschedule-buckets base) (os/overlapschedule-events base) ser ser 1.0))
+         (cp (os/overlap-critical-path-us tmp))
+         (spd (if (f64> cp 0.0) (f64/ ser cp) 1.0)))
+    (os/make-overlapschedule (os/overlapschedule-spec base) ops
+      (os/overlapschedule-buckets base) (os/overlapschedule-events base) ser cp spd)))
+
+;; Verifies fail-closed rejection of Bypasses A/A', B/B-extra, C/C', and D across unfused, fused-opt, and serialized schedules.
+(def- gate1-corrupt-bypasses! ((sc4 os/OverlapSchedule) (sc4-f os/OverlapSchedule)
+                               (sc4-s os/OverlapSchedule)) -> bool
+  (let* ((ops (os/overlapschedule-ops sc4))
+         (ops-f (os/overlapschedule-ops sc4-f))
+         (ops-s (os/overlapschedule-ops sc4-s))
+         ;; Bypass A: drop wait-a2a-done and rewire interact-top-fwd-loss -> bottom-mlp-fwd (leaves ev-a2a-done unwaited)
+         (byp-a-ops (rewire-op-deps (drop-op-by-id ops 'wait-a2a-done nil)
+                                    'interact-top-fwd-loss '(bottom-mlp-fwd) nil))
+         (byp-a-sc (make-tampered-sched sc4 byp-a-ops))
+         ;; Bypass A': keep wait-a2a-done but drop it from interact-top-fwd-loss deps (unconsumed wait)
+         (byp-ap-sc (make-tampered-sched sc4 (rewire-op-deps ops 'interact-top-fwd-loss '(bottom-mlp-fwd) nil)))
+         ;; Bypass B1 & B2: 0-byte free fake collectives (a2a-fwd and ar-dense-b0)
+         (byp-b1-sc (make-tampered-sched sc4 (zero-op-bytes ops 'a2a-fwd nil)))
+         (byp-b2-sc (make-tampered-sched sc4 (zero-op-bytes ops 'ar-dense-b0 nil)))
+         ;; Bypass B-extra: zeroed a2a-bwd bytes + wrong bytes on fused-opt & serialized schedules
+         (byp-b3-sc (make-tampered-sched sc4 (zero-op-bytes ops 'a2a-bwd nil)))
+         (byp-bf-a2b (make-tampered-sched sc4-f (zero-op-bytes ops-f 'a2a-bwd nil)))
+         (byp-bf-ar (make-tampered-sched sc4-f (zero-op-bytes ops-f 'ar-dense-b0 nil)))
+         (byp-bs-a2f (make-tampered-sched sc4-s (zero-op-bytes ops-s 'a2a-fwd nil)))
+         (byp-bs-a2b (make-tampered-sched sc4-s (zero-op-bytes ops-s 'a2a-bwd nil)))
+         (byp-bs-ar (make-tampered-sched sc4-s (zero-op-bytes ops-s 'ar-dense-b0 nil)))
+         ;; Bypass C: drop wait-ar-done and rewire dense-opt-step -> tbe-bwd-update (leaves ev-ar-done unwaited)
+         (byp-c-ops (rewire-op-deps (drop-op-by-id ops 'wait-ar-done nil)
+                                    'dense-opt-step '(tbe-bwd-update) nil))
+         (byp-c-sc (make-tampered-sched sc4 byp-c-ops))
+         ;; Bypass C' (fused-opt): keep wait-ar-done but drop it from dense-opt-step deps
+         (byp-cp-sc (make-tampered-sched sc4-f (rewire-op-deps ops-f 'dense-opt-step '(sparse-poison) nil)))
+         ;; Bypass D (fused-opt): set dense-opt-step deps to nil
+         (byp-d-sc (make-tampered-sched sc4-f (rewire-op-deps ops-f 'dense-opt-step nil nil))))
+    (check "bypass A (dropped wait-a2a-done / unwaited ev-a2a-done) rejected"
+           (not (equal (os/overlap-schedule-validate byp-a-sc) "")))
+    (check "bypass A' (unconsumed wait-a2a-done, interact-top-fwd-loss -> bottom-mlp-fwd) rejected"
+           (not (equal (os/overlap-schedule-validate byp-ap-sc) "")))
+    (check "bypass B1 (0-byte fake a2a-fwd) rejected"
+           (not (equal (os/overlap-schedule-validate byp-b1-sc) "")))
+    (check "bypass B2 (0-byte fake ar-dense-b0) rejected"
+           (not (equal (os/overlap-schedule-validate byp-b2-sc) "")))
+    (check "bypass B-extra (0-byte a2a-bwd on unfused) rejected"
+           (not (equal (os/overlap-schedule-validate byp-b3-sc) "")))
+    (check "bypass B-extra (0-byte a2a-bwd on fused-opt) rejected"
+           (not (equal (os/overlap-schedule-validate byp-bf-a2b) "")))
+    (check "bypass B-extra (0-byte ar-dense-b0 on fused-opt) rejected"
+           (not (equal (os/overlap-schedule-validate byp-bf-ar) "")))
+    (check "bypass B-extra (0-byte a2a-fwd on serialized) rejected"
+           (not (equal (os/overlap-schedule-validate byp-bs-a2f) "")))
+    (check "bypass B-extra (0-byte a2a-bwd on serialized) rejected"
+           (not (equal (os/overlap-schedule-validate byp-bs-a2b) "")))
+    (check "bypass B-extra (0-byte ar-dense-b0 on serialized) rejected"
+           (not (equal (os/overlap-schedule-validate byp-bs-ar) "")))
+    (check "bypass C (dropped wait-ar-done / unwaited ev-ar-done) rejected"
+           (not (equal (os/overlap-schedule-validate byp-c-sc) "")))
+    (check "bypass C' (fused-opt unconsumed wait-ar-done, dense-opt-step -> sparse-poison) rejected"
+           (not (equal (os/overlap-schedule-validate byp-cp-sc) "")))
+    (check "bypass D (fused-opt dense-opt-step deps=nil) rejected"
+           (not (equal (os/overlap-schedule-validate byp-d-sc) "")))
+    t))
+
+;; Tests 2-stream unfused & fused-opt schedules, speedup model, and fail-closed adversarial bypasses.
+(def- gate1-dag-and-corrupt! () -> bool
+  (let* ((cm (os/default-cost-model))
+         (cm-alt (os/make-costmodel 240.0 360.0 420.0 520.0 380.0 280.0 180.0 60.0 30.0))
+         (s4 (os/make-overlapspec 'dlrm-v2 4 256 '(100 100 100 100) 64 '(4096 2048 1024 256) 2048 'f32 t nil))
+         (s4-f (os/make-overlapspec 'dlrm-v2 4 256 '(100 100 100 100) 64 '(4096 2048 1024 256) 2048 'f32 t t))
+         (s4-s (os/make-overlapspec 'dlrm-v2 4 256 '(100 100 100 100) 64 '(4096 2048 1024 256) 2048 'f32 nil nil))
+         (sh (os/make-overlapspec 'sharded-hstu 2 128 '(100 100) 32 '(2048 1024) 1500 'bf16 t nil))
+         (s1 (os/make-overlapspec 'dlrm-v2 1 64 '(100 100) 32 '(512 256) 512 'f32 t nil))
+         (sc4 (ok! "build W=4 dlrm unfused" (os/overlap-schedule-build s4 cm)))
+         (sc4-alt (ok! "build W=4 dlrm custom cost model" (os/overlap-schedule-build s4 cm-alt)))
+         (sc4-f (ok! "build W=4 dlrm fused" (os/overlap-schedule-build s4-f cm)))
+         (sc4-s (ok! "build W=4 dlrm serialized" (os/overlap-schedule-build s4-s cm)))
+         (sch (ok! "build W=2 hstu" (os/overlap-schedule-build sh cm)))
+         (sc1 (ok! "build W=1 dlrm" (os/overlap-schedule-build s1 cm)))
+         (rep4 (ok! "speedup W=4" (os/overlap-expected-speedup s4 cm)))
+         (rep1 (ok! "speedup W=1" (os/overlap-expected-speedup s1 cm))))
+    (check "W=4 dlrm unfused schedule valid" (equal (os/overlap-schedule-validate sc4) ""))
+    (check "W=4 dlrm custom cost-us schedule valid" (equal (os/overlap-schedule-validate sc4-alt) ""))
+    (check "W=4 dlrm fused schedule valid" (equal (os/overlap-schedule-validate sc4-f) ""))
+    (check "W=4 dlrm serialized schedule valid" (equal (os/overlap-schedule-validate sc4-s) ""))
+    (check "W=2 hstu schedule valid" (equal (os/overlap-schedule-validate sch) ""))
+    (check "W=1 dlrm schedule valid" (equal (os/overlap-schedule-validate sc1) ""))
+    ;; Unfused overlaps ar-dense with tbe-bwd-update, so its critical path is strictly shorter than fused-opt!
+    (check "unfused overlap critical-path < fused-opt critical-path"
+           (f64< (os/overlapschedule-critical-path-us sc4)
+                 (os/overlapschedule-critical-path-us sc4-f)))
+    (check "W=4 overlap hides comm (speedup > 1.0)"
+           (and (f64> (os/speedupreport-speedup rep4) 1.0)
+                (f64> (os/speedupreport-comm-hidden-us rep4) 0.0)))
+    (check "W=1 has speedup == 1.0"
+           (and (near-p (os/speedupreport-speedup rep1) 1.0 1e-9)
+                (near-p (os/speedupreport-comm-hidden-us rep1) 0.0 1e-9)))
+    ;; Adversarial DAG corruption tests (every MEDIUM-1 bypass MUST fail closed)
+    (let* ((b1 (os/overlapschedule-buckets sc1))
+           (b4 (os/overlapschedule-buckets sc4))
+           (cyc-ops (list (os/make-schedop 'a 'compute 'compute 'fwd '(b) 'none 10.0 0)
+                          (os/make-schedop 'b 'compute 'compute 'fwd '(a) 'none 10.0 0)))
+           (cyc-sc (os/make-overlapschedule s1 cyc-ops b1 nil 20.0 20.0 1.0))
+           (dup-ops (list (os/make-schedop 'a 'compute 'compute 'fwd nil 'none 10.0 0)
+                          (os/make-schedop 'a 'compute 'compute 'fwd nil 'none 10.0 0)))
+           (dup-sc (os/make-overlapschedule s1 dup-ops b1 nil 20.0 20.0 1.0))
+           (unsync-ops (list (os/make-schedop 'a 'compute 'compute 'fwd nil 'none 10.0 0)
+                             (os/make-schedop 'b 'comm 'comm 'fwd '(a) 'none 10.0 64)))
+           (unsync-sc (os/make-overlapschedule s1 unsync-ops b1 nil 20.0 20.0 1.0))
+           ;; Unlinked wait: wait-x does NOT depend on rec-x; validator rejects AND critical-path propagates rec-x!
+           (unlinked-ops (list (os/make-schedop 'a 'compute 'compute 'fwd nil 'none 50.0 0)
+                               (os/make-schedop 'rec-x 'event-record 'compute 'fwd '(a) 'ev-x 0.0 0)
+                               (os/make-schedop 'wait-x 'event-wait 'compute 'fwd nil 'ev-x 0.0 0)
+                               (os/make-schedop 'c 'compute 'compute 'fwd '(wait-x) 'none 20.0 0)))
+           (unlinked-sc (os/make-overlapschedule s1 unlinked-ops b1 '(ev-x) 70.0 70.0 1.0))
+           ;; Duplicate/out-of-range/incomplete/wrong-numel buckets
+           (oor-bk (list (os/make-gradbucket 0 '(0 99) 0 768 3072)))
+           (oor-sc (os/make-overlapschedule s1 (os/overlapschedule-ops sc1) oor-bk nil
+                     (os/overlapschedule-serial-us sc1) (os/overlapschedule-critical-path-us sc1) 1.0))
+           (dupl-bk (list (os/make-gradbucket 0 '(0) 0 512 2048)
+                          (os/make-gradbucket 1 '(0) 512 256 1024)))
+           (dupl-sc (os/make-overlapschedule s1 (os/overlapschedule-ops sc1) dupl-bk nil
+                      (os/overlapschedule-serial-us sc1) (os/overlapschedule-critical-path-us sc1) 1.0))
+           (wrongn-bk (list (os/make-gradbucket 0 '(0 1) 0 500 2000)))
+           (wrongn-sc (os/make-overlapschedule s1 (os/overlapschedule-ops sc1) wrongn-bk nil
+                        (os/overlapschedule-serial-us sc1) (os/overlapschedule-critical-path-us sc1) 1.0))
+           ;; Missing required collectives when W >= 2
+           (no-a2a-sc (os/make-overlapschedule s4 (drop-op-by-id (os/overlapschedule-ops sc4) 'a2a-fwd nil)
+                        b4 (os/overlapschedule-events sc4)
+                        (os/overlapschedule-serial-us sc4) (os/overlapschedule-critical-path-us sc4)
+                        (os/overlapschedule-expected-speedup sc4)))
+           (no-ar-sc (os/make-overlapschedule s4 (drop-op-by-id (os/overlapschedule-ops sc4) 'ar-dense-b0 nil)
+                       b4 (os/overlapschedule-events sc4)
+                       (os/overlapschedule-serial-us sc4) (os/overlapschedule-critical-path-us sc4)
+                       (os/overlapschedule-expected-speedup sc4)))
+           ;; Tampered stored metrics & events
+           (bad-cp-sc (os/make-overlapschedule s4 (os/overlapschedule-ops sc4) b4 (os/overlapschedule-events sc4)
+                        (os/overlapschedule-serial-us sc4) 1.0 (os/overlapschedule-expected-speedup sc4)))
+           (bad-ev-sc (os/make-overlapschedule s4 (os/overlapschedule-ops sc4) b4 nil
+                        (os/overlapschedule-serial-us sc4) (os/overlapschedule-critical-path-us sc4)
+                        (os/overlapschedule-expected-speedup sc4))))
+      (check "cycle rejected" (not (equal (os/overlap-schedule-validate cyc-sc) "")))
+      (check "cycle critical-path == -1.0" (f64< (os/overlap-critical-path-us cyc-sc) 0.0))
+      (check "duplicate op rejected" (not (equal (os/overlap-schedule-validate dup-sc) "")))
+      (check "unsync cross-stream edge rejected" (not (equal (os/overlap-schedule-validate unsync-sc) "")))
+      (check "unlinked event-wait rejected" (not (equal (os/overlap-schedule-validate unlinked-sc) "")))
+      (check "critical-path propagates wait >= record (70.0)"
+             (near-p (os/overlap-critical-path-us unlinked-sc) 70.0 1e-9))
+      (check "out-of-range bucket layer rejected" (not (equal (os/overlap-schedule-validate oor-sc) "")))
+      (check "duplicate bucket layer rejected" (not (equal (os/overlap-schedule-validate dupl-sc) "")))
+      (check "wrong bucket numel rejected" (not (equal (os/overlap-schedule-validate wrongn-sc) "")))
+      (check "missing a2a-fwd rejected for W>=2" (not (equal (os/overlap-schedule-validate no-a2a-sc) "")))
+      (check "missing ar-dense-b0 rejected for W>=2" (not (equal (os/overlap-schedule-validate no-ar-sc) "")))
+      (check "tampered critical-path-us rejected" (not (equal (os/overlap-schedule-validate bad-cp-sc) "")))
+      (check "tampered events list rejected" (not (equal (os/overlap-schedule-validate bad-ev-sc) ""))))
+    (gate1-corrupt-bypasses! sc4 sc4-f sc4-s)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Shared DLRM Configs (Parity + Live Overlap Benchmark)
+;; ---------------------------------------------------------------------------
+
+;; Small deterministic DLRM config for exact W=1 vs W=2/4 vs FP64 CPU reference parity.
+(def- parity-dlrm-cfg () -> rs4/ShardedDlrmCfg
+  (rs4/make-shardeddlrmcfg
+    16 8 8 '(32 32 32 32) 3 '(16 8) '(16 1) 0.05 1e-6 0.01 0.0 nil))
+
+;; Larger DLRM config where bottom MLP and AllToAll are substantial for overlap timing.
+(def- bench-dlrm-cfg () -> rs4/ShardedDlrmCfg
+  (rs4/make-shardeddlrmcfg
+    512 32 64 '(512 512 512 512 512 512 512 512) 8 '(256 256 64) '(256 128 1) 0.05 1e-6 0.005 0.0 t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2A: Single-GPU (W=1) Reference, Fail-Closed, Rollback & Leak Check
+;; ---------------------------------------------------------------------------
+
+;; Runs W=1 unsharded reference on GPU 0, checks FP64 CPU fwd+bwd parity (<= 1e-6) and rollback/leaks.
+(def- gate2-w1-ref! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rs (rt/rt-start-device bin "cuda" 0))
+         (_c (check "W=1 daemon start" (eq (car rs) 'ok)))
+         (sess (cdr rs))
+         (h0 (active-handles! sess))
+         (res (xa-try
+                (lambda ()
+                  (let* ((dcfg (parity-dlrm-cfg))
+                         (ecfg (rso/overlap-exec-cfg-from-dlrm dcfg 'f32 1024 nil t nil))
+                         ;; Fail-closed init checks + live mid-init rollback check (L1)
+                         (bad-r (rso/overlap-exec-init! sess -1 1 1 ecfg))
+                         (bad-pg (rso/overlap-exec-init! sess -1 0 2 ecfg))
+                         (bad-bk (rso/overlap-exec-init! sess 0 0 2
+                                   (rso/overlap-exec-cfg-from-dlrm dcfg 'f32 100 t t nil)))
+                         (roll-r (rso/overlap-exec-init! sess 999 0 2
+                                   (rso/overlap-exec-cfg-from-dlrm dcfg 'f32 1024 t t nil)))
+                         (_f1 (check "reject rank >= W" (eq (car bad-r) 'err)))
+                         (_f2 (check "reject pg-id < 0 for W > 1" (eq (car bad-pg) 'err)))
+                         (_f3 (check "reject multi-bucket W>1 on rs4" (eq (car bad-bk) 'err)))
+                         (_f4 (check "mid-init rollback fails cleanly" (eq (car roll-r) 'err)))
+                         (_f5 (check (cat "mid-init rollback 0 handle leaks: " (str (active-handles! sess)))
+                                     (fx= (active-handles! sess) 0)))
+                         (ex (ok! "W=1 init" (rso/overlap-exec-init! sess -1 0 1 ecfg)))
+                         ;; Schedule-enforcement check in overlap-exec-step!
+                         (bad-sched-ex (rso/make-overlapexec
+                                         (ok! "bad sched" (os/overlap-schedule-build
+                                                            (os/make-overlapspec 'dlrm-v2 2 16 '(32 32 32 32) 8 '(144 136 304 17) 1024 'f32 t nil)
+                                                            (os/default-cost-model)))
+                                         (rso/overlapexec-dlrm ex) 0 1 nil))
+                         (_f6 (check "overlap-exec-step! rejects mismatched schedule"
+                                     (eq (car (rso/overlap-exec-step! bad-sched-ex 0)) 'err)))
+                         ;; Non-trivial asymmetric biases -> loss != ln 2, FP64 fwd+bwd step1 parity <= 1e-6
+                         (_sb (ok! "W=1 seed biases" (rso/overlap-exec-seed-biases! ex)))
+                         (r1 (ok! "W=1 step 1" (rso/overlap-exec-train-n! ex 0 1)))
+                         (loss1 (rso/overlapstepstats-loss (cdr r1)))
+                         (dw1 (ok! "W=1 dump dense step1" (rso/overlap-exec-dump-dense! ex)))
+                         (dg1 (ok! "W=1 dump dense grads step1" (rso/overlap-exec-dump-dense-grads! ex)))
+                         (cpu-ref (rso/dlrm-cpu-fp64-step1-ref dcfg t))
+                         (cpu-loss1 (car cpu-ref))
+                         (cpu-dw1 (cdr cpu-ref))
+                         (cpu-dg1 (rso/dlrm-cpu-fp64-step1-grads dcfg t))
+                         (dw1-cpu-diff (f32-vs-f64-max-diff dw1 cpu-dw1))
+                         (dg1-cpu-diff (f32-vs-f64-max-diff dg1 cpu-dg1))
+                         (_nt (check (cat "non-trivial loss != ln 2: loss1=" (str loss1))
+                                     (f64> (f64-abs (f64- loss1 0.693147)) 0.05)))
+                         (_p1 (check (cat "W=1 loss1 vs FP64 CPU: gpu=" (str loss1) " cpu=" (str cpu-loss1))
+                                     (near-p loss1 cpu-loss1 1e-6)))
+                         (_p2 (check (cat "W=1 step1 dense weights vs FP64 CPU max_diff=" (str dw1-cpu-diff))
+                                     (not (f64> dw1-cpu-diff 1e-6))))
+                         (_p3 (check (cat "W=1 step1 raw dense grads vs FP64 CPU max_diff=" (str dg1-cpu-diff))
+                                     (not (f64> dg1-cpu-diff 1e-6))))
+                         (r3 (ok! "W=1 steps 2..3" (rso/overlap-exec-train-n! ex (car r1) 2)))
+                         (loss3 (rso/overlapstepstats-loss (cdr r3)))
+                         (dw3 (ok! "W=1 dump dense step3" (rso/overlap-exec-dump-dense! ex)))
+                         (tb3 (ok! "W=1 dump tables step3" (rso/overlap-exec-dump-tables! ex))))
+                    (rs4/write-f32-vec-file! (sh/path-join dir "w1_dense.bin") dw3)
+                    (rs4/write-f32-vec-file! (sh/path-join dir "w1_tables.bin") tb3)
+                    (sh/write-atomic (sh/path-join dir "w1_loss1.txt") (str loss1) 420)
+                    (sh/write-atomic (sh/path-join dir "w1_loss3.txt") (str loss3) 420)
+                    (ok! "W=1 free" (rso/overlap-exec-free! ex))
+                    (let ((h1 (active-handles! sess)))
+                      (check (cat "W=1 0 handle leaks: " (str h0) " -> " (str h1))
+                             (and (fx= h0 0) (fx= h1 0))))
+                    (print (cat "  [OK] Gate 2A W=1: loss1=" (str loss1) " cpu_fp64=" (str cpu-loss1)
+                                " dw1_cpu_diff=" (str dw1-cpu-diff) " dg1_cpu_diff=" (str dg1-cpu-diff)
+                                " rollback=0 leaks=0"))
+                    t)))))
+    (rt/rt-stop sess)
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2B: Multi-GPU (W=2 / W=4) Worker & Coordinator
+;; ---------------------------------------------------------------------------
+
+;; Runs one multi-GPU rank: serialized vs overlapped parity (<= 1e-6) + live overlap timing + 0-leak check.
+(def- worker-main! ((bin str) (rank i64) (world i64) (port i64) (dir str))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rs (rt/rt-start-device bin "cuda" rank))
+         (_c (check (cat "rank " (str rank) " daemon start") (eq (car rs) 'ok)))
+         (sess (cdr rs))
+         (h0 (active-handles! sess))
+         (res (xa-try
+                (lambda ()
+                  (let* ((_pg (ok! "nccl init" (rt/rt-dist-init sess 0 rank world "nccl"
+                                                                "127.0.0.1" port "cr18_nccl_ov" 30000)))
+                         (dcfg (parity-dlrm-cfg))
+                         (cfg-ser (rso/overlap-exec-cfg-from-dlrm dcfg 'f32 1024 nil t nil))
+                         (cfg-ov (rso/overlap-exec-cfg-from-dlrm dcfg 'f32 1024 t t nil))
+                         ;; 1) Serialized 1-stream 3 steps (with asymmetric biases)
+                         (ex-ser (ok! "init ser" (rso/overlap-exec-init! sess 0 rank world cfg-ser)))
+                         (_bs (ok! "ser seed biases" (rso/overlap-exec-seed-biases! ex-ser)))
+                         (s1 (ok! "ser step 1" (rso/overlap-exec-train-n! ex-ser 10 1)))
+                         (l1-ser (rso/overlapstepstats-loss (cdr s1)))
+                         (s3 (ok! "ser steps 2..3" (rso/overlap-exec-train-n! ex-ser (car s1) 2)))
+                         (l3-ser (rso/overlapstepstats-loss (cdr s3)))
+                         (dw-ser (ok! "ser dump dense" (rso/overlap-exec-dump-dense! ex-ser)))
+                         (tb-ser (ok! "ser dump tables" (rso/overlap-exec-dump-tables! ex-ser)))
+                         (_fs (ok! "free ser" (rso/overlap-exec-free! ex-ser)))
+                         ;; 2) Overlapped 2-stream 3 steps (with asymmetric biases)
+                         (ex-ov (ok! "init ov" (rso/overlap-exec-init! sess 0 rank world cfg-ov)))
+                         (_bo (ok! "ov seed biases" (rso/overlap-exec-seed-biases! ex-ov)))
+                         (o1 (ok! "ov step 1" (rso/overlap-exec-train-n! ex-ov (fx+ (car s3) 10) 1)))
+                         (l1-ov (rso/overlapstepstats-loss (cdr o1)))
+                         (dw1-ov (ok! "ov dump dense step1" (rso/overlap-exec-dump-dense! ex-ov)))
+                         (dg1-ov (ok! "ov dump dense grads step1" (rso/overlap-exec-dump-dense-grads! ex-ov)))
+                         (o3 (ok! "ov steps 2..3" (rso/overlap-exec-train-n! ex-ov (car o1) 2)))
+                         (l3-ov (rso/overlapstepstats-loss (cdr o3)))
+                         (dw-ov (ok! "ov dump dense" (rso/overlap-exec-dump-dense! ex-ov)))
+                         (tb-ov (ok! "ov dump tables" (rso/overlap-exec-dump-tables! ex-ov)))
+                         (_fo (ok! "free ov" (rso/overlap-exec-free! ex-ov)))
+                         ;; 3) Tight <= 1e-6 parity: overlapped vs serialized vs W=1 vs FP64 CPU fwd+bwd+raw-grads
+                         (cpu-ref (rso/dlrm-cpu-fp64-step1-ref dcfg t))
+                         (cpu-l1 (car cpu-ref))
+                         (cpu-dw1 (cdr cpu-ref))
+                         (cpu-dg1 (rso/dlrm-cpu-fp64-step1-grads dcfg t))
+                         (dw1-cpu-diff (f32-vs-f64-max-diff dw1-ov cpu-dw1))
+                         (dg1-cpu-diff (f32-vs-f64-max-diff dg1-ov cpu-dg1))
+                         (w1-l1 (read-f64-file! (sh/path-join dir "w1_loss1.txt")))
+                         (w1-l3 (read-f64-file! (sh/path-join dir "w1_loss3.txt")))
+                         (dw-diff (rs4/f32-vec-max-abs-diff dw-ov dw-ser))
+                         (tb-diff (rs4/f32-vec-max-abs-diff tb-ov tb-ser))
+                         (w1-dw (rs4/read-f32-vec-file! (sh/path-join dir "w1_dense.bin")))
+                         (w1-tb (rs4/read-f32-vec-file! (sh/path-join dir "w1_tables.bin")))
+                         (shard-elems (f32-vec-len tb-ov))
+                         (w1-dw-diff (rs4/f32-vec-max-abs-diff dw-ov w1-dw))
+                         (w1-tb-diff (rs4/f32-vec-slice-max-abs-diff w1-tb (fx* rank shard-elems) tb-ov)))
+                    (check (cat "non-trivial W=" (str world) " loss1 != ln 2: " (str l1-ov))
+                           (f64> (f64-abs (f64- l1-ov 0.693147)) 0.05))
+                    (check (cat "step1 ov vs ser: " (str l1-ov) " vs " (str l1-ser))
+                           (near-p l1-ov l1-ser 1e-6))
+                    (check (cat "step1 ov vs W=1: " (str l1-ov) " vs " (str w1-l1))
+                           (near-p l1-ov w1-l1 1e-6))
+                    (check (cat "step1 ov vs FP64 CPU: " (str l1-ov) " vs " (str cpu-l1))
+                           (near-p l1-ov cpu-l1 1e-6))
+                    (check (cat "step1 ov dense vs FP64 CPU max_diff=" (str dw1-cpu-diff))
+                           (not (f64> dw1-cpu-diff 1e-6)))
+                    (check (cat "step1 ov raw dense grads vs FP64 CPU max_diff=" (str dg1-cpu-diff))
+                           (not (f64> dg1-cpu-diff 1e-6)))
+                    (check (cat "step3 ov vs ser: " (str l3-ov) " vs " (str l3-ser))
+                           (near-p l3-ov l3-ser 1e-6))
+                    (check (cat "step3 ov vs W=1: " (str l3-ov) " vs " (str w1-l3))
+                           (near-p l3-ov w1-l3 1e-6))
+                    (check (cat "dense weights ov vs ser max_diff=" (str dw-diff))
+                           (not (f64> dw-diff 1e-6)))
+                    (check (cat "tables ov vs ser max_diff=" (str tb-diff))
+                           (not (f64> tb-diff 1e-6)))
+                    (check (cat "dense weights ov vs W=1 max_diff=" (str w1-dw-diff))
+                           (not (f64> w1-dw-diff 1e-6)))
+                    (check (cat "tables ov vs W=1 max_diff=" (str w1-tb-diff))
+                           (not (f64> w1-tb-diff 1e-6)))
+                    ;; 4) Live overlap vs serialized timing benchmark on larger DLRM config
+                    (let* ((bcfg (bench-dlrm-cfg))
+                           (bc-ser (rso/overlap-exec-cfg-from-dlrm bcfg 'f32 262144 nil t nil))
+                           (bc-ov (rso/overlap-exec-cfg-from-dlrm bcfg 'f32 262144 t t nil))
+                           (bx-ser (ok! "bench init ser" (rso/overlap-exec-init! sess 0 rank world bc-ser)))
+                           (bw-ser (ok! "bench warm ser" (rso/overlap-exec-train-n! bx-ser (fx+ (car o3) 10) 2)))
+                           (bt-ser (ok! "bench timed ser" (rso/overlap-exec-train-n! bx-ser (car bw-ser) 12)))
+                           (us-ser (rso/overlapstepstats-step-us (cdr bt-ser)))
+                           (_fbs (ok! "bench free ser" (rso/overlap-exec-free! bx-ser)))
+                           (bx-ov (ok! "bench init ov" (rso/overlap-exec-init! sess 0 rank world bc-ov)))
+                           (bw-ov (ok! "bench warm ov" (rso/overlap-exec-train-n! bx-ov (fx+ (car bt-ser) 10) 2)))
+                           (bt-ov (ok! "bench timed ov" (rso/overlap-exec-train-n! bx-ov (car bw-ov) 12)))
+                           (us-ov (rso/overlapstepstats-step-us (cdr bt-ov)))
+                           (_fbo (ok! "bench free ov" (rso/overlap-exec-free! bx-ov)))
+                           (spd (if (f64> us-ov 0.0) (f64/ us-ser us-ov) 1.0)))
+                      (if (fx= rank 0)
+                        (sh/write-atomic
+                          (sh/path-join dir "rank0_summary.txt")
+                          (cat "  [OK] Gate 2B W=" (str world) " parity (<=1e-6): dw1_cpu=" (str dw1-cpu-diff)
+                               " dg1_cpu=" (str dg1-cpu-diff)
+                               " dw_ov_ser=" (str dw-diff) " tb_ov_ser=" (str tb-diff)
+                               " dw_vs_w1=" (str w1-dw-diff) " tb_vs_w1=" (str w1-tb-diff) "\n"
+                               "  [BENCH] W=" (str world) " serialized=" (fmt-1 us-ser)
+                               " us/step  overlapped=" (fmt-1 us-ov)
+                               " us/step  ratio=" (fmt-2 spd) "x")
+                          420)
+                        nil))
+                    (ok! "nccl destroy" (rt/rt-dist-destroy sess 0))
+                    (let ((h1 (active-handles! sess)))
+                      (check (cat "rank " (str rank) " 0 handle leaks: " (str h0) " -> " (str h1))
+                             (and (fx= h0 0) (fx= h1 0))))
+                    t)))))
+    (rt/rt-stop sess)
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) 0)))
+
+;; Runs one W=2 overlapped rank under a compute-sanitizer wrapper daemon (Gate 3).
+(def- sanitize-worker-main! ((wrap str) (rank i64) (world i64) (port i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rs (rt/rt-start-device wrap "cuda" rank))
+         (_c (check (cat "sanitize rank " (str rank) " daemon start") (eq (car rs) 'ok)))
+         (sess (cdr rs))
+         (res (xa-try
+                (lambda ()
+                  (let* ((_pg (ok! "san nccl init" (rt/rt-dist-init sess 0 rank world "nccl"
+                                                                    "127.0.0.1" port "cr18_san_ov" 60000)))
+                         (cfg-ov (rso/overlap-exec-cfg-from-dlrm (parity-dlrm-cfg) 'f32 1024 t t nil))
+                         (ex-ov (ok! "san init ov" (rso/overlap-exec-init! sess 0 rank world cfg-ov)))
+                         (_tr (ok! "san train ov" (rso/overlap-exec-train-n! ex-ov 10 2)))
+                         (_fr (ok! "san free ov" (rso/overlap-exec-free! ex-ov)))
+                         (_ds (ok! "san nccl destroy" (rt/rt-dist-destroy sess 0))))
+                    t)))))
+    (rt/rt-stop sess)
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) 0)))
+
+;; Probes whether GPU dev-id is usable via CUDA daemon.
+(def- probe-gpu! ((bin str) (dev-id i64)) -> bool (!io !net !exec !try)
+  (let ((r (rt/rt-start-device bin "cuda" dev-id)))
+    (if (eq (car r) 'ok)
+      (let* ((sess (cdr r))
+             (info (rt/rt-info sess))
+             (ok (and (eq (car info) 'ok) (equal (get (cdr info) "backend") "cuda"))))
+        (rt/rt-stop sess)
+        ok)
+      nil)))
+
+;; Prepends bounded timeout wrapper to argv when timeout utility is present (prevents coordinator hangs).
+(def- wrap-timeout ((secs str) (argv (list str))) -> (list str) (!fs-ro !exec)
+  (let ((to (sh/which "timeout")))
+    (if (null to) argv (append (list to "-k" "10" secs) argv))))
+
+;; Spawns world worker processes for multi-GPU NCCL overlap test with bounded timeout.
+(def- spawn-workers! ((self str) (bin str) (world i64) (port i64) (dir str)
+                      (r i64) (acc (list any))) -> (list any) (!fs-ro !exec)
+  (if (fx>= r world)
+    (reverse acc)
+    (let ((argv (wrap-timeout "180"
+                  (list self "--call" "main" "--" "--role" "worker" "--rt" bin
+                        "--rank" (str r) "--world" (str world)
+                        "--port" (str port) "--dir" dir))))
+      (spawn-workers! self bin world port dir (fx+ r 1) (cons (proc-spawn argv) acc)))))
+
+;; Waits for all spawned worker processes and returns their exit codes.
+(def- wait-workers! ((ps (list any)) (acc (list i64))) -> (list i64) !exec
+  (if (null ps) (reverse acc) (wait-workers! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; True iff every exit code in rcs is 0.
+(def- all-zero-p ((rcs (list i64))) -> bool
+  (cond
+    ((null rcs) t)
+    ((not (fx= (car rcs) 0)) nil)
+    (t (all-zero-p (cdr rcs)))))
+
+;; Gate 2 coordinator: runs W=1 reference and W=2 (or ALIEN_CR18_WORLD) multi-GPU overlap suite.
+(def- gate2-cuda! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((req (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1")))
+    (if (or (equal bin "") (not (sh/exec-p bin)) (not (probe-gpu! bin 0)))
+      (if req
+        (error "m13_cr18_nccl_overlap_test: CUDA GPU required (ALIEN_ML_REQUIRE_CUDA=1)")
+        (progn (print "[SKIP] Gate 2: CUDA GPU or daemon unavailable") t))
+      (progn
+        (gate2-w1-ref! bin dir)
+        (let* ((w-raw (sh/getenv-or "ALIEN_CR18_WORLD" "2"))
+               (w-env (s/parse-int-strict w-raw)))
+          (if (or (null w-env) (fx< w-env 2) (fx> w-env 64))
+            (error (cat "m13_cr18_nccl_overlap_test: invalid ALIEN_CR18_WORLD=" w-raw " (must be integer in 2..64)"))
+            (let ((world w-env))
+              (if (not (probe-gpu! bin (fx- world 1)))
+                (if req
+                  (error (cat "m13_cr18_nccl_overlap_test: " (str world) " CUDA GPUs required"))
+                  (progn (print (cat "[SKIP] Gate 2B: fewer than " (str world) " CUDA GPUs")) t))
+                (let* ((port (pick-port!))
+                       (ps (spawn-workers! (car (sys-argv)) bin world port dir 0 nil))
+                       (rcs (wait-workers! ps nil)))
+                  (check (cat "Gate 2B worker exit codes: " (str rcs)) (all-zero-p rcs))
+                  (let ((sf (sh/path-join dir "rank0_summary.txt")))
+                    (if (sh/file-p sf) (print (read-file sf)) nil))
+                  (print (cat "[PASS] Gate 2: W=1 + W=" (str world) " live NCCL overlap parity (<=1e-6) & timing + 0 leaks"))
+                  t)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer memcheck + racecheck + initcheck (W=1 AND W=2!)
+;; ---------------------------------------------------------------------------
+
+;; Verifies a compute-sanitizer log file reports 0 errors / 0 hazards.
+(def- check-sanitizer-log! ((label str) (log str)) -> bool (!io !fs-ro)
+  (let ((txt (read-file log)))
+    (check (cat label " clean: " txt)
+           (or (s/contains txt "ERROR SUMMARY: 0 errors")
+               (s/contains txt "RACECHECK SUMMARY: 0 hazards displayed")))))
+
+;; Writes an executable compute-sanitizer wrapper script for one daemon instance.
+(def- write-sanitizer-wrapper! ((wrap str) (cs str) (tool str) (extra str) (log str) (bin str))
+  -> bool (!io !fs !try)
+  (check (cat "write " tool " wrapper")
+         (sh/write-atomic wrap
+           (cat "#!/bin/sh\nexec '" cs "' --tool " tool extra " --log-file '" log "' '"
+                (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n")
+           448)))
+
+;; Runs one compute-sanitizer tool over the daemon executing W=1 sharded overlap lifecycle.
+(def- sanitize-w1-one! ((dir str) (bin str) (cs str) (tool str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool "_w1.log")))
+         (wrap (sh/path-join dir (cat "cuda-w1-" tool)))
+         (_w (write-sanitizer-wrapper! wrap cs tool "" log bin))
+         (rs (rt/rt-start-device wrap "cuda" 0))
+         (_c (check (cat tool " W=1 daemon start") (eq (car rs) 'ok)))
+         (sess (cdr rs))
+         (res (xa-try
+                (lambda ()
+                  (let* ((ecfg (rso/overlap-exec-cfg-from-dlrm (parity-dlrm-cfg) 'f32 1024 nil t nil))
+                         (ex (ok! (cat tool " W=1 init") (rso/overlap-exec-init! sess -1 0 1 ecfg)))
+                         (_tr (ok! (cat tool " W=1 train") (rso/overlap-exec-train-n! ex 0 2)))
+                         (_fr (ok! (cat tool " W=1 free") (rso/overlap-exec-free! ex))))
+                    t)))))
+    (rt/rt-stop sess)
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) nil)
+    (check-sanitizer-log! (cat tool " W=1") log)))
+
+;; Runs one compute-sanitizer tool over BOTH W=2 live overlapped NCCL comm-stream daemons.
+;; Uses --report-api-errors no so libnccl's benign sm_90/sm_100 cudaFuncGetAttributes probes on sm_80
+;; do not mask real device memory, race, or uninit-read checks.
+(def- sanitize-w2-one! ((self str) (dir str) (bin str) (cs str) (tool str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((log0 (sh/path-join dir (cat tool "_w2_r0.log")))
+         (log1 (sh/path-join dir (cat tool "_w2_r1.log")))
+         (wrap0 (sh/path-join dir (cat "cuda-w2-r0-" tool)))
+         (wrap1 (sh/path-join dir (cat "cuda-w2-r1-" tool)))
+         (_w0 (write-sanitizer-wrapper! wrap0 cs tool " --report-api-errors no" log0 bin))
+         (_w1 (write-sanitizer-wrapper! wrap1 cs tool " --report-api-errors no" log1 bin))
+         (port (pick-port!))
+         (p0 (proc-spawn (wrap-timeout "240"
+                           (list self "--call" "main" "--" "--role" "sanitize-worker"
+                                 "--rt" wrap0 "--rank" "0" "--world" "2" "--port" (str port)))))
+         (p1 (proc-spawn (wrap-timeout "240"
+                           (list self "--call" "main" "--" "--role" "sanitize-worker"
+                                 "--rt" wrap1 "--rank" "1" "--world" "2" "--port" (str port)))))
+         (rcs (wait-workers! (list p0 p1) nil)))
+    (check (cat tool " W=2 worker exit codes: " (str rcs)) (all-zero-p rcs))
+    (check-sanitizer-log! (cat tool " W=2 rank0") log0)
+    (check-sanitizer-log! (cat tool " W=2 rank1") log1)))
+
+;; Gate 3: compute-sanitizer memcheck + racecheck + initcheck over W=1 and live W=2 overlapped NCCL.
+(def- gate3-sanitize! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (not (equal (sh/getenv-or "ALIEN_CR18_SANITIZE" "0") "1"))
+    (progn (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR18_SANITIZE=1)") t)
+    (let ((cs (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                    ((not (null (sh/which "compute-sanitizer"))) (sh/which "compute-sanitizer"))
+                    (t nil))))
+      (if (or (null cs) (equal bin ""))
+        (progn (print "[SKIP] Gate 3: compute-sanitizer or CUDA daemon not found") t)
+        (progn
+          (sanitize-w1-one! dir bin cs "memcheck")
+          (sanitize-w1-one! dir bin cs "racecheck")
+          (sanitize-w1-one! dir bin cs "initcheck")
+          (if (probe-gpu! bin 1)
+            (let ((self (car (sys-argv))))
+              (sanitize-w2-one! self dir bin cs "memcheck")
+              (sanitize-w2-one! self dir bin cs "racecheck")
+              (sanitize-w2-one! self dir bin cs "initcheck")
+              (print "[PASS] Gate 3: compute-sanitizer W=1 + live W=2 overlapped NCCL memcheck (0) + racecheck (0) + initcheck (0)"))
+            (print "[PASS] Gate 3: compute-sanitizer W=1 memcheck (0) + racecheck (0) + initcheck (0) (W=2 skipped: <2 GPUs)"))
+          t)))))
+
+;; Resolves CUDA daemon binary via ALIEN_ML_RT_BIN or rt-build-daemon.
+(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
+    (if (not (equal env "__UNSET__"))
+      env
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
+
+;; Entry point: dispatches worker roles or runs Gates 1, 2, and 3 with xa-try cleanup.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (role (cli-get args "--role" "coord")))
+    (cond
+      ((equal role "worker")
+       (let ((bin (cli-get args "--rt" ""))
+             (rank (s/parse-int-strict (cli-get args "--rank" "0")))
+             (world (s/parse-int-strict (cli-get args "--world" "2")))
+             (port (s/parse-int-strict (cli-get args "--port" "29810")))
+             (dir (cli-get args "--dir" "")))
+         (worker-main! bin (if (null rank) 0 rank) (if (null world) 2 world)
+                       (if (null port) 29810 port) dir)))
+      ((equal role "sanitize-worker")
+       (let ((wrap (cli-get args "--rt" ""))
+             (rank (s/parse-int-strict (cli-get args "--rank" "0")))
+             (world (s/parse-int-strict (cli-get args "--world" "2")))
+             (port (s/parse-int-strict (cli-get args "--port" "29810"))))
+         (sanitize-worker-main! wrap (if (null rank) 0 rank) (if (null world) 2 world)
+                                (if (null port) 29810 port))))
+      (t
+       (let* ((dir (sh/mktemp-dir "alien_cr18_nccl_ov"))
+              (res (xa-try
+                     (lambda ()
+                       (gate1-caps-and-dyn! dir)
+                       (gate1-spec-and-buckets!)
+                       (gate1-dag-and-corrupt!)
+                       (print "[PASS] Gate 1: pure --caps none + 0 !dyn + DAG/event/bucket/speedup/bypass checks")
+                       (let ((bin (find-daemon!)))
+                         (gate2-cuda! bin dir)
+                         (gate3-sanitize! dir bin))
+                       t))))
+         (sh/rm-rf dir)
+         (if (not (eq (at res 0) 'ok))
+           (error (str (at res 1)))
+           (progn (print "M13_CR18_NCCL_OVERLAP_PASS") 0)))))))
