@@ -51,8 +51,8 @@
 (def- fmt-res ((samples (list i64)) (out-len i64) (out-sha str) (in-sha str) (note str)) -> str
   (cat "ns=" (join-ns (reverse samples) "") " bytes=" (str out-len) " sha=" out-sha " in_sha=" in-sha " note=" note))
 
-;; True 64-bit xorshift64 (implemented as two 32-bit halves so 61-bit fixnums never truncate!) emitting 8-byte LE words.
-;; Produces cryptographically-like incompressible bytes verified to compress as BTYPE==0 stored blocks!
+;; 64-bit xorshift64 (two 32-bit halves so 61-bit fixnums never truncate) emitting 8-byte LE words.
+;; Produces incompressible bytes verified to compress as BTYPE==0 stored blocks.
 (def- xs64-fill ((lo i64) (hi i64) (i i64) (n i64) (v !u8-vec)) -> str
   (if (fx>= i n)
     (bytes-from-tvec v 0 n)
@@ -73,7 +73,7 @@
   (xs64-fill 20261209 0 0 n (u8-vec-make n 0)))
 
 ;; Generates a 256-byte non-repetitive 16-symbol block over bytes 200..215 (16^3 = 4096 >> 256 avoids LZ77 collapse;
-;; fixed Huffman uses 9b/sym = 2304b, whereas dynamic uses 4b/sym + ~120b header = ~1144b -> 256/256 BTYPE==2 dynamic!).
+;; fixed Huffman uses 9b/sym = 2304b, whereas dynamic uses 4b/sym + ~120b header = ~1144b -> 256/256 BTYPE==2 dynamic).
 (def- gen-dyn-blk ((k i64) (i i64) (v !u8-vec)) -> str
   (if (fx>= i 256)
     (bytes-from-tvec v 0 256)
@@ -87,7 +87,7 @@
          (hdr (fxshr w pending-cnt)))
     (fxand (fxshr hdr 1) 3)))
 
-;; Builds ONE valid raw DEFLATE stream containing 256 consecutive 256-byte dynamic blocks (verified 256/256 BTYPE==2!).
+;; Builds ONE valid raw DEFLATE stream containing 256 consecutive 256-byte dynamic blocks (verified 256/256 BTYPE==2).
 ;; Raises if any block is not BTYPE==2. Returns (compressed-raw . expected-plain).
 (def- gen-tiny256-raw ((k i64) (bits i64) (cnt i64) (csb !strbuf) (psb !strbuf)) -> (pair str str)
   (if (fx>= k 256)
@@ -360,13 +360,21 @@
            (a-cmd (list after-bin "--arm" mode arg reps))
            (c-cmd (if (fx> (len c-png) 0) (list c-arm "dec-png" c-png reps "0") nil))
            (b-first (fx= (fxand r 1) 0))
+           (c-first (and (not (null c-cmd)) (fx= (fxmod r 3) 2)))
+           (out-c0 (if c-first (exec-pinned cpu c-cmd nil) ""))
            (out-b (if b-first (exec-pinned cpu b-cmd no-hw) ""))
            (out-a (exec-pinned cpu a-cmd no-hw))
            (out-b2 (if b-first out-b (exec-pinned cpu b-cmd no-hw)))
-           (out-c (if (null c-cmd) "" (exec-pinned cpu c-cmd nil)))
-           (mb (parse-kv out-b2)) (ma (parse-kv out-a))
+           (out-c
+             (cond
+               (c-first out-c0)
+               ((null c-cmd) "")
+               (t (exec-pinned cpu c-cmd nil))))
+           (mb (parse-kv out-b2))
+           (ma (parse-kv out-a))
            (_ (if (or (not (equal (get mb "bytes") (get ma "bytes")))
-                      (not (equal (get mb "sha") (get ma "sha"))))
+                      (not (equal (get mb "sha") (get ma "sha")))
+                      (not (equal (get mb "in_sha") (get ma "in_sha"))))
                 (error (cat "PARITY MISMATCH on " name ": base=" out-b2 " after=" out-a))
                 0))
            (nb (parse-ns-list (get mb "ns")))
@@ -388,10 +396,10 @@
                 (list "idat/sticker1024_rgba8" "png-idat" (sh/path-join fx-dir "sticker1024_rgba8.png") "5" "" "0")
                 (list "idat/gray1080_g8" "png-idat" (sh/path-join fx-dir "gray1080_g8.png") "5" "" "0")
                 (list "idat/ui840_pal8" "png-idat" (sh/path-join fx-dir "ui840_pal8.png") "11" "" "0")
-                (list "idat/photo12mp_rgb8" "png-idat" (sh/path-join fx-dir "photo12mp_rgb8.png") "3" "" "0")
+                (list "idat/photo12mp_rgb8" "png-idat" (sh/path-join fx-dir "photo12mp_rgb8.png") "5" "" "0")
                 (list "png/photo1080_rgb8" "dec-png" (sh/path-join fx-dir "photo1080_rgb8.png") "5" (sh/path-join fx-dir "photo1080_rgb8.png") "0")
                 (list "png/photo1080_rgb8_adam7" "dec-png" (sh/path-join fx-dir "photo1080_rgb8_adam7.png") "5" (sh/path-join fx-dir "photo1080_rgb8_adam7.png") "0")
-                (list "png/photo12mp_rgb8" "dec-png" (sh/path-join fx-dir "photo12mp_rgb8.png") "3" (sh/path-join fx-dir "photo12mp_rgb8.png") "0")
+                (list "png/photo12mp_rgb8" "dec-png" (sh/path-join fx-dir "photo12mp_rgb8.png") "5" (sh/path-join fx-dir "photo12mp_rgb8.png") "0")
                 (list "png/sticker1024_rgba8" "dec-png" (sh/path-join fx-dir "sticker1024_rgba8.png") "5" (sh/path-join fx-dir "sticker1024_rgba8.png") "0")
                 (list "png/gray1080_g8" "dec-png" (sh/path-join fx-dir "gray1080_g8.png") "5" (sh/path-join fx-dir "gray1080_g8.png") "0")
                 (list "png/ui840_pal8" "dec-png" (sh/path-join fx-dir "ui840_pal8.png") "11" (sh/path-join fx-dir "ui840_pal8.png") "0")
