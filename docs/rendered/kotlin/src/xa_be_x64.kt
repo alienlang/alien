@@ -522,7 +522,10 @@ fun xaBeX64RtNogcP(rtName: String): Boolean {
                     return (rtName == "rt_rem_slot" || rtName == "rt_ryu_ent_mv")
                 }
                 115L -> {
-                    return (rtName == "rt_slice_chk" || rtName == "rt_str_range_eq" || rtName == "rt_sha256_blocks_shani")
+                    return (rtName == "rt_slice_chk" ||
+                        rtName == "rt_str_range_eq" ||
+                        rtName == "rt_sha256_blocks_shani" ||
+                        rtName == "rt_sha1_blocks_shani")
                 }
                 118L -> {
                     return (rtName == "rt_val_to_i64" || rtName == "rt_val_to_raw_i64")
@@ -1176,7 +1179,8 @@ fun xaBeX64RtFixedArity2(rtName: Any?): Any? {
                 (rtName == "rt_slice_chk" ||
                     rtName == "rt_str_range_to_str" ||
                     rtName == "rt_str_range_to_sym" ||
-                    rtName == "rt_sha256_blocks_shani") -> {
+                    rtName == "rt_sha256_blocks_shani" ||
+                    rtName == "rt_sha1_blocks_shani") -> {
                     return 3L
                 }
                 rtName == "rt_str_range_eq" -> {

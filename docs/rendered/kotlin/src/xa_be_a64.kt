@@ -1919,6 +1919,24 @@ private fun xaBeA64InstWordG3(op: Any?, a1: Any?, a2: Any?, a3: Any?, a4: Any?):
         "v-rev32" -> {
             return xaBeA64Dproc2Word(1847592960L, a1, a2, 0L)
         }
+        "v-sha1c" -> {
+            return xaBeA64Dproc2Word(1577058304L, a1, a2, a3)
+        }
+        "v-sha1p" -> {
+            return xaBeA64Dproc2Word(1577062400L, a1, a2, a3)
+        }
+        "v-sha1m" -> {
+            return xaBeA64Dproc2Word(1577066496L, a1, a2, a3)
+        }
+        "v-sha1su0" -> {
+            return xaBeA64Dproc2Word(1577070592L, a1, a2, a3)
+        }
+        "v-sha1h" -> {
+            return xaBeA64Dproc2Word(1579681792L, a1, a2, 0L)
+        }
+        "v-sha1su1" -> {
+            return xaBeA64Dproc2Word(1579685888L, a1, a2, 0L)
+        }
         "v-sha256h" -> {
             return xaBeA64Dproc2Word(1577074688L, a1, a2, a3)
         }

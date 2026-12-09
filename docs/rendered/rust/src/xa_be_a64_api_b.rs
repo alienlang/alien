@@ -3677,11 +3677,31 @@ pub fn xa_be_a64_remat_selftest() -> Val {
 
 /// `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 pub fn xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val, ipra: Val) -> Val {
-    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw"))) {
+    let fattrs = xa_air_fn_attrs(air_l_fn0);
+    if al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))) {
         let fname = xa_air_fn_name(air_l_fn0);
         xa_air_ok(
             vec![
                 xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)),
+                cmod,
+                vec![0, 0, 0, sym("fast")]
+            ]
+        )
+    } else if al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-media-hw"))) {
+        let fname = xa_air_fn_name(air_l_fn0);
+        xa_air_ok(
+            vec![
+                xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)),
+                cmod,
+                vec![0, 0, 0, sym("fast")]
+            ]
+        )
+    } else if (al_truthy(&(xa_air_v_has_attr_p(fattrs, "hw-sha1"))) &&
+        al_truthy(&(xa_air_v_has_attr_p(fattrs, "noguard"))) &&
+        (xa_air_fn_name(air_l_fn0) == "rt_sha1_blocks_shani")) {
+        xa_air_ok(
+            vec![
+                xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map)),
                 cmod,
                 vec![0, 0, 0, sym("fast")]
             ]

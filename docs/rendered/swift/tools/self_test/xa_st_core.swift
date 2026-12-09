@@ -1003,6 +1003,7 @@ func xatCompilerModules() -> Any? {
         "xa_air_rt_w1_data_blake2b",
         "xa_air_rt_w1_data_sha1",
         "xa_air_rt_w1_data_hmac",
+        "xa_air_rt_w1_data_modexp",
         "xa_air_rt_w1_sys",
         "xa_air_rt_w1_sys_gc",
         "xa_air_rt_w1_sys_gc_b",

@@ -743,9 +743,13 @@ xa_air_m4b_nonjit_stubs_ir(RtNames) ->
         true -> xa_append_fast(WithAead, xa_rt_ecc_x64_ir());
         false -> WithAead
     end,
-    case al_truthy(xa_rt_ffi_bmi2_needed_p(RtNames)) of
-        true -> xa_append_fast(WithEcc, xa_rt_ffi_bmi2_x64_ir());
+    WithModexp = case al_truthy(xa_rt_modexp_needed_p(RtNames)) of
+        true -> xa_append_fast(WithEcc, xa_rt_modexp_x64_ir());
         false -> WithEcc
+    end,
+    case al_truthy(xa_rt_ffi_bmi2_needed_p(RtNames)) of
+        true -> xa_append_fast(WithModexp, xa_rt_ffi_bmi2_x64_ir());
+        false -> WithModexp
     end.
 
 %% Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
@@ -789,7 +793,10 @@ xa_air_m4b_jit_compat_ir() ->
         )),
         xa_append_fast(
             lists:reverse(xa_air_m4b_tramp_shani_only_ir(nil)),
-            xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+            xa_append_fast(
+                xa_rt_aead_x64_ir(),
+                xa_append_fast(xa_rt_ecc_x64_ir(), xa_append_fast(xa_rt_modexp_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+            )
         )
     ).
 

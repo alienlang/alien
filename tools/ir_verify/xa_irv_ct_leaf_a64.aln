@@ -219,8 +219,9 @@
     (cond
       ((and (fx= (fxand w 4294904832) 1311246336) (fx>= (xcl-ab w 12 5) 4) (fx<= (xcl-ab w 12 5) 7))
        (xcl-a4 (list rd) (if (fx< (xcl-ab w 12 5) 6) (list rd rn) (list rn)) "aes"))
-      ((fx= (fxand w 4280323072) 1577058304) (xcl-a4 (list rd) (list rd rn rm) "sha256 3-reg"))
-      ((fx= (fxand w 4294839296) 1579681792) (xcl-a4 (list rd) (list rd rn) "sha256su0"))
+      ((and (fx= (fxand w 4292905984) 1577058304) (fx<= (xcl-ab w 12 3) 6)) (xcl-a4 (list rd) (list rd rn rm) "sha 3-reg"))
+      ((fx= (fxand w 4294966272) 1579681792) (xcl-a4 (list rd) (list rn) "sha1h"))
+      ((or (fx= (fxand w 4294966272) 1579685888) (fx= (fxand w 4294966272) 1579689984)) (xcl-a4 (list rd) (list rd rn) "sha1su1/sha256su0"))
       ((fx= (fxand w 4292934656) 3462433792) (xcl-a4 (list rd) (list rn rm) "rax1"))
       ((and (fx= (fxand w 4292931584) 3462430720) (fx<= (xcl-ab w 10 2) 2))
        (xcl-a4 (list rd) (list rd rn rm) "sha512 3-reg"))
