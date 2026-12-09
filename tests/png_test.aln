@@ -447,9 +447,11 @@
                         (err-eq? (pz/zlib-inflate-png "" 0 0 1) "png: empty IDAT stream")
                         (err-eq? (pz/zlib-inflate-png "" -1152921504606846976 0 1) "png: invalid IDAT range")))
          ;; Reduced-ceiling self-checks (packed-span limit + routing cutoffs + overlapping chunked matches + strip routing)
-         (selftests (and (match (pz/png-zlib-check-selftest) ((res/Ok n) (fx= n 9)) ((res/Err _) nil))
+         (selftests (and (match (pz/png-zlib-check-selftest) ((res/Ok n) (fx= n 10)) ((res/Err _) nil))
                          (match (pf/png-filter-check-selftest) ((res/Ok n) (fx= n 3)) ((res/Err _) nil))
                          (err-eq? (penc/png-encode-raw 4 1 1 8 'gray (u8-vec-make 3 0) (vec) 0 1 'none)
+                                  "png: pixel buffer shorter than image dimensions")
+                         (err-eq? (penc/png-encode-raw 4 2 1 8 'gray (u8-vec-make 0 0) (vec) 1152921504606846975 1 'none)
                                   "png: pixel buffer shorter than image dimensions")
                          (test-enc-filter-oracle)))
          ;; Whole-file preserved behaviors: short palette tRNS padded with 255; out-of-range gray8 tRNS key 300 matches nothing
