@@ -2,12 +2,13 @@
  * ext/db_mobile/android/adm_jni.c -- Strict C11 JNI bridge for AlienDB Mobile Android.
  *
  * Security & JNI discipline:
- *   - Generation-checked opaque jlong handle tables (never exposes raw C pointers to JVM/ART).
+ *   - Generation-checked opaque jlong handle tables (31-bit masked positive generations; never raw pointers).
  *   - Owner-thread enforcement on every AdmDbHandle operation (single-thread CoroutineDispatcher).
  *   - Strictly bounded GetStringUTFRegion / GetByteArrayRegion / NewByteArray + SetByteArrayRegion
  *     (ZERO GetByteArrayElements pins, ZERO GetPrimitiveArrayCritical, ZERO GetStringUTFChars pins).
- *   - In-flight refcounting on shell slots so shell destruction cannot race active calls.
- *   - Built under -std=c11 -Wall -Wextra -Werror with -Wl,-z,max-page-size=16384.
+ *   - Strict standard UTF-8 validation rejecting Modified UTF-8 embedded NULs (0xC0 0x80) and surrogates.
+ *   - In-flight refcounting on shell slots held across unpublishable handle cleanup so shell destruction cannot UAF.
+ *   - Built under -std=c11 -Wall -Wextra -Werror -Wpedantic with -Wl,-z,max-page-size=16384.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -23,12 +24,13 @@
 
 #include "adm_core.h"
 
-#define ADM_JNI_MAX_SHELLS      16u
-#define ADM_JNI_MAX_DBS         64u
-#define ADM_JNI_MAX_PATH_BYTES  4096u
-#define ADM_JNI_MAX_NAME_BYTES  128u
-#define ADM_JNI_MAX_REQ_BYTES   (16u * 1024u * 1024u)
-#define ADM_JNI_MAX_RESP_BYTES  (4u * 1024u * 1024u)
+#define ADM_JNI_MAX_SHELLS       16u
+#define ADM_JNI_MAX_DBS          64u
+#define ADM_JNI_MAX_PATH_BYTES   4096u
+#define ADM_JNI_MAX_NAME_BYTES   128u
+#define ADM_JNI_MAX_BRIDGE_BYTES 64u
+#define ADM_JNI_MAX_REQ_BYTES    (16u * 1024u * 1024u)
+#define ADM_JNI_MAX_RESP_BYTES   (4u * 1024u * 1024u)
 
 typedef struct {
     AdmShell *shell;
@@ -40,13 +42,21 @@ typedef struct {
 } AdmJniShellSlot;
 
 typedef struct {
-    AdmDbHandle *handle;
-    uint32_t     gen;
-    uint32_t     shell_idx;
-    uint32_t     shell_gen;
-    pthread_t    owner_thread;
-    bool         in_use;
-    bool         busy;
+    bool     recorded;
+    uint64_t from_lsn;
+    uint64_t to_lsn;
+} AdmJniDurLossState;
+
+typedef struct {
+    AdmDbHandle        *handle;
+    AdmJniDurLossState *dur_state;
+    uint8_t            *resp_buf;
+    uint32_t            gen;
+    uint32_t            shell_idx;
+    uint32_t            shell_gen;
+    pthread_t           owner_thread;
+    bool                in_use;
+    bool                busy;
 } AdmJniDbSlot;
 
 static pthread_mutex_t g_adm_jni_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -55,15 +65,23 @@ static AdmJniDbSlot    g_dbs[ADM_JNI_MAX_DBS];
 static uint32_t        g_next_gen = 1u;
 
 static uint32_t next_gen_locked(void) {
-    uint32_t g = g_next_gen++;
+    uint32_t g = g_next_gen & 0x7FFFFFFFu;
     if (g == 0u) {
-        g = g_next_gen++;
+        g = 1u;
+    }
+    g_next_gen = (g + 1u) & 0x7FFFFFFFu;
+    if (g_next_gen == 0u) {
+        g_next_gen = 1u;
     }
     return g;
 }
 
 static jlong pack_handle(uint32_t idx, uint32_t gen) {
-    uint64_t raw = ((uint64_t)gen << 32) | (uint64_t)(idx + 1u);
+    uint32_t masked_gen = gen & 0x7FFFFFFFu;
+    if (masked_gen == 0u) {
+        masked_gen = 1u;
+    }
+    uint64_t raw = ((uint64_t)masked_gen << 32) | (uint64_t)(idx + 1u);
     return (jlong)raw;
 }
 
@@ -74,12 +92,160 @@ static bool unpack_handle(jlong h, uint32_t limit, uint32_t *out_idx, uint32_t *
     uint64_t raw = (uint64_t)h;
     uint32_t idx1 = (uint32_t)(raw & 0xFFFFFFFFu);
     uint32_t gen = (uint32_t)(raw >> 32);
-    if (idx1 == 0u || gen == 0u || idx1 > limit) {
+    if (idx1 == 0u || gen == 0u || (gen & 0x80000000u) != 0u || idx1 > limit) {
         return false;
     }
     *out_idx = idx1 - 1u;
     *out_gen = gen;
     return true;
+}
+
+/* Reject NUL bytes, Modified UTF-8 overlong 0xC0 0x80, UTF-16 surrogates, and invalid UTF-8 sequences. */
+static bool is_valid_utf8_no_nul(const uint8_t *s, size_t len) {
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t b0 = s[i];
+        if (b0 == 0x00u) {
+            return false;
+        }
+        if (b0 <= 0x7Fu) {
+            i += 1u;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= len) {
+                return false;
+            }
+            uint8_t b1 = s[i + 1u];
+            if ((b1 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2u;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= len) {
+                return false;
+            }
+            uint8_t b1 = s[i + 1u];
+            uint8_t b2 = s[i + 2u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if (b0 == 0xE0u && b1 < 0xA0u) {
+                return false;
+            }
+            if (b0 == 0xEDu && b1 >= 0xA0u) {
+                return false;
+            }
+            i += 3u;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= len) {
+                return false;
+            }
+            uint8_t b1 = s[i + 1u];
+            uint8_t b2 = s[i + 2u];
+            uint8_t b3 = s[i + 3u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if (b0 == 0xF0u && b1 < 0x90u) {
+                return false;
+            }
+            if (b0 == 0xF4u && b1 > 0x8Fu) {
+                return false;
+            }
+            i += 4u;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool is_valid_bridge_store_id(const char *s) {
+    if (s == NULL) {
+        return false;
+    }
+    size_t n = strlen(s);
+    if (n == 0u || n > ADM_JNI_MAX_BRIDGE_BYTES) {
+        return false;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= '0' && c <= '9')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || c == '-' || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_valid_bridge_query_tag(const char *s) {
+    if (s == NULL) {
+        return false;
+    }
+    size_t n = strlen(s);
+    if (n == 0u || n > ADM_JNI_MAX_BRIDGE_BYTES) {
+        return false;
+    }
+    unsigned char prev = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '.' && prev == '.') {
+            return false;
+        }
+        bool ok = (c >= '0' && c <= '9')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || c == '-' || c == '.' || c == ':' || c == '_';
+        if (!ok) {
+            return false;
+        }
+        prev = c;
+    }
+    return true;
+}
+
+static void adm_jni_dur_lost_cb(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn) {
+    AdmJniDurLossState *st = (AdmJniDurLossState *)user_ctx;
+    if (st == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_adm_jni_mu);
+    if (!st->recorded) {
+        st->recorded = true;
+        st->from_lsn = from_lsn;
+        st->to_lsn = to_lsn;
+    } else {
+        if (from_lsn < st->from_lsn) {
+            st->from_lsn = from_lsn;
+        }
+        if (to_lsn > st->to_lsn) {
+            st->to_lsn = to_lsn;
+        }
+    }
+    pthread_mutex_unlock(&g_adm_jni_mu);
+}
+
+static void adm_jni_live_hint_cb(
+    void *user_ctx,
+    const char *store_id,
+    const char *query_tag,
+    uint64_t generation
+) {
+    (void)store_id;
+    (void)query_tag;
+    (void)generation;
+    bool *delivered = (bool *)user_ctx;
+    if (delivered != NULL) {
+        *delivered = true;
+    }
 }
 
 static void write_status(JNIEnv *env, jintArray out_status, int32_t status) {
@@ -137,7 +303,7 @@ static int32_t copy_jstring_utf8(JNIEnv *env, jstring jstr, char *dst, size_t ca
         }
     }
     dst[(size_t)utf_len] = '\0';
-    if (memchr(dst, '\0', (size_t)utf_len) != NULL) {
+    if (!is_valid_utf8_no_nul((const uint8_t *)dst, (size_t)utf_len)) {
         return ADM_ERR_BAD_ARG;
     }
     return ADM_OK;
@@ -191,6 +357,83 @@ static jbyteArray make_jbyte_array(JNIEnv *env, const uint8_t *buf, size_t len) 
         }
     }
     return out;
+}
+
+static jint close_db_impl(JNIEnv *env, jlong db_handle, jlongArray out_loss_range) {
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (!unpack_handle(db_handle, ADM_JNI_MAX_DBS, &idx, &gen)) {
+        return ADM_ERR_BAD_ARG;
+    }
+
+    AdmDbHandle *dbh = NULL;
+    AdmJniDurLossState *dur_state = NULL;
+    uint8_t *resp_buf = NULL;
+    uint32_t s_idx = 0u;
+    uint32_t s_gen = 0u;
+
+    pthread_mutex_lock(&g_adm_jni_mu);
+    AdmJniDbSlot *slot = &g_dbs[idx];
+    if (!slot->in_use || slot->gen != gen || slot->handle == NULL) {
+        pthread_mutex_unlock(&g_adm_jni_mu);
+        return ADM_ERR_BAD_ARG;
+    }
+    if (slot->busy) {
+        pthread_mutex_unlock(&g_adm_jni_mu);
+        return ADM_ERR_LOCKED;
+    }
+    if (!pthread_equal(slot->owner_thread, pthread_self())) {
+        pthread_mutex_unlock(&g_adm_jni_mu);
+        return ADM_ERR_BAD_ARG;
+    }
+    dbh = slot->handle;
+    dur_state = slot->dur_state;
+    resp_buf = slot->resp_buf;
+    s_idx = slot->shell_idx;
+    s_gen = slot->shell_gen;
+    slot->handle = NULL;
+    slot->dur_state = NULL;
+    slot->resp_buf = NULL;
+    slot->in_use = false;
+    slot->gen = 0u;
+    slot->busy = false;
+    pthread_mutex_unlock(&g_adm_jni_mu);
+
+    /* Keep durability-lost callback registered across adm_db_close so final-flush failures are captured. */
+    int32_t rc = adm_db_close(dbh);
+
+    bool had_loss = false;
+    uint64_t from_lsn = 0u;
+    uint64_t to_lsn = 0u;
+    if (dur_state != NULL) {
+        pthread_mutex_lock(&g_adm_jni_mu);
+        had_loss = dur_state->recorded;
+        from_lsn = dur_state->from_lsn;
+        to_lsn = dur_state->to_lsn;
+        pthread_mutex_unlock(&g_adm_jni_mu);
+        free(dur_state);
+    }
+    free(resp_buf);
+
+    pthread_mutex_lock(&g_adm_jni_mu);
+    if (s_idx < ADM_JNI_MAX_SHELLS && g_shells[s_idx].in_use &&
+        g_shells[s_idx].gen == s_gen && g_shells[s_idx].open_dbs > 0u) {
+        g_shells[s_idx].open_dbs--;
+    }
+    pthread_mutex_unlock(&g_adm_jni_mu);
+
+    if (env != NULL && out_loss_range != NULL && !(*env)->ExceptionCheck(env)) {
+        jsize len = (*env)->GetArrayLength(env, out_loss_range);
+        if (len >= 3 && !(*env)->ExceptionCheck(env)) {
+            jlong vals[3];
+            vals[0] = had_loss ? (jlong)1 : (jlong)0;
+            vals[1] = (jlong)from_lsn;
+            vals[2] = (jlong)to_lsn;
+            (*env)->SetLongArrayRegion(env, out_loss_range, 0, 3, vals);
+        }
+    }
+
+    return (jint)rc;
 }
 
 JNIEXPORT jlong JNICALL
@@ -411,6 +654,13 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(
         return 0;
     }
 
+    AdmJniDurLossState *dur_state = (AdmJniDurLossState *)calloc(1u, sizeof(AdmJniDurLossState));
+    if (dur_state == NULL) {
+        release_shell(s_idx, s_gen);
+        write_open_flags(env, out_flags, ADM_ERR_CAPACITY_EXCEEDED, 0, 0);
+        return 0;
+    }
+
     AdmDbHandle *dbh = NULL;
     int32_t writable = 0;
     int32_t degraded = 0;
@@ -424,10 +674,13 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(
     );
 
     if (rc != ADM_OK || dbh == NULL) {
+        free(dur_state);
         release_shell(s_idx, s_gen);
         write_open_flags(env, out_flags, rc != ADM_OK ? rc : ADM_ERR_IO, writable, degraded);
         return 0;
     }
+
+    (void)adm_db_set_durability_lost_cb(dbh, adm_jni_dur_lost_cb, dur_state);
 
     pthread_mutex_lock(&g_adm_jni_mu);
     jlong handle = 0;
@@ -435,6 +688,8 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(
         if (!g_dbs[i].in_use) {
             uint32_t gen = next_gen_locked();
             g_dbs[i].handle = dbh;
+            g_dbs[i].dur_state = dur_state;
+            g_dbs[i].resp_buf = NULL;
             g_dbs[i].gen = gen;
             g_dbs[i].shell_idx = s_idx;
             g_dbs[i].shell_gen = s_gen;
@@ -446,13 +701,17 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(
             break;
         }
     }
-    if (g_shells[s_idx].in_flight > 0u) {
+    if (handle != 0 && g_shells[s_idx].in_flight > 0u) {
         g_shells[s_idx].in_flight--;
     }
     pthread_mutex_unlock(&g_adm_jni_mu);
 
     if (handle == 0) {
+        /* Close dbh while shell in_flight is still held so concurrent nativeShellDestroy cannot UAF the shell. */
+        (void)adm_db_set_durability_lost_cb(dbh, NULL, NULL);
         (void)adm_db_close(dbh);
+        free(dur_state);
+        release_shell(s_idx, s_gen);
         write_open_flags(env, out_flags, ADM_ERR_CAPACITY_EXCEEDED, 0, 0);
         return 0;
     }
@@ -489,6 +748,7 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
     }
 
     AdmDbHandle *dbh = NULL;
+    uint8_t *resp_buf = NULL;
     int32_t lock_err = ADM_OK;
     pthread_mutex_lock(&g_adm_jni_mu);
     AdmJniDbSlot *slot = &g_dbs[idx];
@@ -501,6 +761,7 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
     } else {
         slot->busy = true;
         dbh = slot->handle;
+        resp_buf = slot->resp_buf;
     }
     pthread_mutex_unlock(&g_adm_jni_mu);
 
@@ -509,11 +770,17 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
         return NULL;
     }
 
+    if (resp_buf == NULL) {
+        resp_buf = (uint8_t *)malloc(ADM_JNI_MAX_RESP_BYTES);
+        if (resp_buf != NULL) {
+            pthread_mutex_lock(&g_adm_jni_mu);
+            g_dbs[idx].resp_buf = resp_buf;
+            pthread_mutex_unlock(&g_adm_jni_mu);
+        }
+    }
     uint8_t *req_buf = (uint8_t *)malloc((size_t)req_len);
-    uint8_t *resp_buf = (uint8_t *)malloc(ADM_JNI_MAX_RESP_BYTES);
     if (req_buf == NULL || resp_buf == NULL) {
         free(req_buf);
-        free(resp_buf);
         pthread_mutex_lock(&g_adm_jni_mu);
         g_dbs[idx].busy = false;
         pthread_mutex_unlock(&g_adm_jni_mu);
@@ -524,7 +791,6 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
     (*env)->GetByteArrayRegion(env, req_bytes, 0, req_len, (jbyte *)req_buf);
     if ((*env)->ExceptionCheck(env)) {
         free(req_buf);
-        free(resp_buf);
         pthread_mutex_lock(&g_adm_jni_mu);
         g_dbs[idx].busy = false;
         pthread_mutex_unlock(&g_adm_jni_mu);
@@ -543,10 +809,6 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
     );
     free(req_buf);
 
-    pthread_mutex_lock(&g_adm_jni_mu);
-    g_dbs[idx].busy = false;
-    pthread_mutex_unlock(&g_adm_jni_mu);
-
     jbyteArray out = NULL;
     if (rc == ADM_OK) {
         if (resp_len > ADM_JNI_MAX_RESP_BYTES) {
@@ -558,16 +820,21 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
             }
         }
     }
-    free(resp_buf);
+
+    pthread_mutex_lock(&g_adm_jni_mu);
+    g_dbs[idx].busy = false;
+    pthread_mutex_unlock(&g_adm_jni_mu);
+
     write_status(env, out_status, rc);
     return out;
 }
 
 JNIEXPORT jint JNICALL
-Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(
+Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback(
     JNIEnv *env,
     jclass clazz,
-    jlong db_handle
+    jlong db_handle,
+    jboolean enabled
 ) {
     (void)env;
     (void)clazz;
@@ -578,42 +845,115 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(
     }
 
     AdmDbHandle *dbh = NULL;
-    uint32_t s_idx = 0u;
-    uint32_t s_gen = 0u;
-
+    AdmJniDurLossState *dur_state = NULL;
+    int32_t lock_err = ADM_OK;
     pthread_mutex_lock(&g_adm_jni_mu);
     AdmJniDbSlot *slot = &g_dbs[idx];
     if (!slot->in_use || slot->gen != gen || slot->handle == NULL) {
-        pthread_mutex_unlock(&g_adm_jni_mu);
-        return ADM_ERR_BAD_ARG;
+        lock_err = ADM_ERR_BAD_ARG;
+    } else if (slot->busy) {
+        lock_err = ADM_ERR_LOCKED;
+    } else if (!pthread_equal(slot->owner_thread, pthread_self())) {
+        lock_err = ADM_ERR_BAD_ARG;
+    } else {
+        slot->busy = true;
+        dbh = slot->handle;
+        dur_state = slot->dur_state;
     }
-    if (slot->busy) {
-        pthread_mutex_unlock(&g_adm_jni_mu);
-        return ADM_ERR_LOCKED;
-    }
-    if (!pthread_equal(slot->owner_thread, pthread_self())) {
-        pthread_mutex_unlock(&g_adm_jni_mu);
-        return ADM_ERR_BAD_ARG;
-    }
-    dbh = slot->handle;
-    s_idx = slot->shell_idx;
-    s_gen = slot->shell_gen;
-    slot->handle = NULL;
-    slot->in_use = false;
-    slot->gen = 0u;
-    slot->busy = false;
     pthread_mutex_unlock(&g_adm_jni_mu);
 
-    int32_t rc = adm_db_close(dbh);
+    if (lock_err != ADM_OK) {
+        return (jint)lock_err;
+    }
+
+    int32_t rc = enabled != JNI_FALSE
+        ? adm_db_set_durability_lost_cb(dbh, adm_jni_dur_lost_cb, dur_state)
+        : adm_db_set_durability_lost_cb(dbh, NULL, NULL);
 
     pthread_mutex_lock(&g_adm_jni_mu);
-    if (s_idx < ADM_JNI_MAX_SHELLS && g_shells[s_idx].in_use &&
-        g_shells[s_idx].gen == s_gen && g_shells[s_idx].open_dbs > 0u) {
-        g_shells[s_idx].open_dbs--;
+    g_dbs[idx].busy = false;
+    pthread_mutex_unlock(&g_adm_jni_mu);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle,
+    jlongArray out_range
+) {
+    (void)clazz;
+    if (env == NULL || out_range == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    jsize len = (*env)->GetArrayLength(env, out_range);
+    if (len < 2 || (*env)->ExceptionCheck(env)) {
+        return ADM_ERR_BAD_ARG;
+    }
+
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (!unpack_handle(db_handle, ADM_JNI_MAX_DBS, &idx, &gen)) {
+        return ADM_ERR_BAD_ARG;
+    }
+
+    bool had_loss = false;
+    uint64_t from_lsn = 0u;
+    uint64_t to_lsn = 0u;
+    int32_t err = ADM_OK;
+
+    pthread_mutex_lock(&g_adm_jni_mu);
+    AdmJniDbSlot *slot = &g_dbs[idx];
+    if (!slot->in_use || slot->gen != gen || slot->handle == NULL || slot->dur_state == NULL) {
+        err = ADM_ERR_BAD_ARG;
+    } else if (!pthread_equal(slot->owner_thread, pthread_self())) {
+        err = ADM_ERR_BAD_ARG;
+    } else if (slot->dur_state->recorded) {
+        had_loss = true;
+        from_lsn = slot->dur_state->from_lsn;
+        to_lsn = slot->dur_state->to_lsn;
+        slot->dur_state->recorded = false;
+        slot->dur_state->from_lsn = 0u;
+        slot->dur_state->to_lsn = 0u;
     }
     pthread_mutex_unlock(&g_adm_jni_mu);
 
-    return (jint)rc;
+    if (err != ADM_OK) {
+        return (jint)err;
+    }
+    if (!had_loss) {
+        return 0;
+    }
+    jlong vals[2];
+    vals[0] = (jlong)from_lsn;
+    vals[1] = (jlong)to_lsn;
+    (*env)->SetLongArrayRegion(env, out_range, 0, 2, vals);
+    if ((*env)->ExceptionCheck(env)) {
+        return ADM_ERR_IO;
+    }
+    return 1;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle
+) {
+    (void)clazz;
+    return close_db_impl(env, db_handle, NULL);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle,
+    jlongArray out_loss_range
+) {
+    (void)clazz;
+    return close_db_impl(env, db_handle, out_loss_range);
 }
 
 JNIEXPORT jint JNICALL
@@ -672,7 +1012,42 @@ Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(
     if (copy_jstring_utf8(env, store_id, id_buf, sizeof(id_buf)) != ADM_OK) {
         return ADM_ERR_BAD_ARG;
     }
+    if (!is_valid_bridge_store_id(id_buf)) {
+        return ADM_ERR_BAD_ARG;
+    }
     return (jint)adm_bridge_validate_store_id(id_buf);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint(
+    JNIEnv *env,
+    jclass clazz,
+    jstring store_id,
+    jstring query_tag,
+    jlong generation
+) {
+    (void)clazz;
+    if (generation < 0) {
+        return ADM_ERR_BAD_ARG;
+    }
+    char store_buf[ADM_JNI_MAX_NAME_BYTES];
+    char tag_buf[ADM_JNI_MAX_NAME_BYTES];
+    if (copy_jstring_utf8(env, store_id, store_buf, sizeof(store_buf)) != ADM_OK ||
+        copy_jstring_utf8(env, query_tag, tag_buf, sizeof(tag_buf)) != ADM_OK) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (!is_valid_bridge_store_id(store_buf) || !is_valid_bridge_query_tag(tag_buf)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    bool delivered = false;
+    int32_t rc = adm_bridge_emit_hint(
+        store_buf,
+        tag_buf,
+        (uint64_t)generation,
+        adm_jni_live_hint_cb,
+        &delivered
+    );
+    return (jint)rc;
 }
 
 JNIEXPORT jint JNICALL
