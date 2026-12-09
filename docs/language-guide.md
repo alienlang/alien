@@ -113,13 +113,26 @@ Alien compiles pure S-expression ASTs directly across 10 targets spanning x86-64
 
 Alien spans the full latency-vs-assurance spectrum in **one language and runtime**, from `--eval-fast` / `--no-typecheck` through default gradual typing and `--strict-types` to `--check-contracts`, `--verify-native`, and Lean 4 proofs, without rewriting code (see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for full `--no-typecheck` and `--strict-types` flag rules):
 
-| Tier | Mode / Flags | Typical Latency | Checking & Safety |
-|---|---|---|---|
-| **1. Fast scripting / dev loop** | [`alien-run`](../tools/xa_run.aln) · [`--eval-fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) · [`--jit-aln`](cli-and-tooling.md#execution-flags---run----call----jit-aln) *(optional [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility))* | Warm RPC, in-process JIT, or cached script binary | Optional `--no-typecheck` defers offline static typing; syntax, arity, runtime type/memory guards, `!T` uniqueness & `--caps` stay active |
-| **2. Warm daemon AOT** | [`--fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) *(`-O1`/`-O2`, optional [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) or [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility))* | Warm daemon, no compiler start-up | Full static typing by default (or per-request `--no-typecheck` / `--strict-types`), emitting zero-fork static ELF64 |
-| **3. Default `-O1` AOT** | `alien --file app.aln` | Sub-second cold compile | Full gradual unification typing (`(? T)`, `(tuple ...)`, `(future T)`, `(values ...)`, typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, parameterized containers, generic fns/ADTs) + the full AIR optimizer |
-| **4. Release `-O2` & `--strict-types`** | `alien --file app.aln -O2 --strict-types` | Sub-second cold compile | [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility) requires explicit annotations on all user defs (forbidding implicit/explicit `any` and bare containers); `-O2` adds AST rewrites (CSE, SRA, BCE, inlining), FBIP in-place reuse & known-closure specialization |
-| **5. Proof-carrying & verified** | [`--opt`](verification-and-security.md#4-proof-carrying-parallel-e-graph-optimizer---opt--alien-opt) + `--check-contracts` / [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) / [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) *(composable with `--strict-types`)* | `~4–6 ms` extract + prover | Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs |
+- **1. Fast scripting / dev loop:**
+  - **Mode / Flags:** [`alien-run`](../tools/xa_run.aln) · [`--eval-fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) · [`--jit-aln`](cli-and-tooling.md#execution-flags---run----call----jit-aln) *(optional [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility))*
+  - **Typical Latency:** Warm RPC, in-process JIT, or cached script binary
+  - **Checking & Safety:** Optional `--no-typecheck` defers offline static typing; syntax, arity, runtime type/memory guards, `!T` uniqueness & `--caps` stay active
+- **2. Warm daemon AOT:**
+  - **Mode / Flags:** [`--fast`](cli-and-tooling.md#5-warm-af_unix-compile-daemon---daemon----fast---eval-fast) *(`-O1`/`-O2`, optional [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) or [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility))*
+  - **Typical Latency:** Warm daemon, no compiler start-up
+  - **Checking & Safety:** Full static typing by default (or per-request `--no-typecheck` / `--strict-types`), emitting zero-fork static ELF64
+- **3. Default `-O1` AOT:**
+  - **Mode / Flags:** `alien --file app.aln`
+  - **Typical Latency:** Sub-second cold compile
+  - **Checking & Safety:** Full gradual unification typing (`(? T)`, `(tuple ...)`, `(future T)`, `(values ...)`, typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, parameterized containers, generic fns/ADTs) + the full AIR optimizer
+- **4. Release `-O2` & `--strict-types`:**
+  - **Mode / Flags:** `alien --file app.aln -O2 --strict-types`
+  - **Typical Latency:** Sub-second cold compile
+  - **Checking & Safety:** [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility) requires explicit annotations on all user defs (forbidding implicit/explicit `any` and bare containers); `-O2` adds AST rewrites (CSE, SRA, BCE, inlining), FBIP in-place reuse & known-closure specialization
+- **5. Proof-carrying & verified:**
+  - **Mode / Flags:** [`--opt`](verification-and-security.md#4-proof-carrying-parallel-e-graph-optimizer---opt--alien-opt) + `--check-contracts` / [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) / [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) *(composable with `--strict-types`)*
+  - **Typical Latency:** `~4–6 ms` extract + prover
+  - **Checking & Safety:** Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs
 
 Measured compile and run times live in the auto-updated [benchmark tables](benchmarks.md).
 
@@ -169,13 +182,21 @@ An atom token is parsed as an IEEE-754 binary64 (`f64`) literal **if and only if
 
 **and** contains at least a fractional part (`.` followed by digits) or an exponent (`e`/`E` followed by optional sign and digits). Digits are required on **both** sides of `.`. Values are correctly rounded (nearest, ties to even); literals with hundreds of digits are supported.
 
-| Input token | Parsed as | Notes |
-|---|---|---|
-| `1.5`, `-0.5`, `+1.25`, `1e5`, `2E-3`, `1.0e+22`, `-0.0` | `f64` literal | Constant built once at startup, statically typed `f64` |
-| `12`, `-7`, `0` | Exact integer | Arbitrary precision |
-| `+7` | Symbol `+7` | Leading `+` without `.` or `e`/`E` stays a symbol |
-| `1.`, `.5`, `-.5`, `1e`, `e5`, `1e+`, `1.5e`, `1.e5`, `1.2.3`, `1/2`, `0x1f`, `a.b`, `.`, `..`, `-`, `+` | Symbol | Does not match the `f64` literal grammar |
-| `\|1.5\|` | Symbol `1.5` | Use bar-escaping for a symbol whose name looks like a float |
+- **`1.5`, `-0.5`, `+1.25`, `1e5`, `2E-3`, `1.0e+22`, `-0.0`:**
+  - **Parsed as:** `f64` literal
+  - **Notes:** Constant built once at startup, statically typed `f64`
+- **`12`, `-7`, `0`:**
+  - **Parsed as:** Exact integer
+  - **Notes:** Arbitrary precision
+- **`+7`:**
+  - **Parsed as:** Symbol `+7`
+  - **Notes:** Leading `+` without `.` or `e`/`E` stays a symbol
+- **`1.`, `.5`, `-.5`, `1e`, `e5`, `1e+`, `1.5e`, `1.e5`, `1.2.3`, `1/2`, `0x1f`, `a.b`, `.`, `..`, `-`, `+`:**
+  - **Parsed as:** Symbol
+  - **Notes:** Does not match the `f64` literal grammar
+- **`|1.5|`:**
+  - **Parsed as:** Symbol `1.5`
+  - **Notes:** Use bar-escaping for a symbol whose name looks like a float
 
 Key rules for `f64` literals:
 
@@ -239,18 +260,16 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 
 ### Functions, Local Bindings & Pipelines
 
-| Form | Description |
-|---|---|
-| `(def name (params...) [-> ret] [!caps...] [contracts...] body...)` | Top-level public function (pure by default). Direct calls of one with `f64` parameters or an `f64` return pass raw `f64` values through a dual entry, while external and first-class calls keep its guarded boxed entry ([AIR §7.2](AIR.md#72-entries-and-representations)). |
-| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | Module-private / internal helper function; enables closed-world guard elision and the unboxed `f64` internal calling convention, plus inter-procedural BCE in `-O2`. |
-| `(let ((x e1) (y e2)) body...)` | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
-| `(let* ((x e1) (y e2)) body...)` | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
-| `(bind (a b ...) producer body...)` | Destructure multiple return values produced by `(values v1 v2 ...)`; binders may be bare `a` or typed `(a T)`. |
-| `(values v1 v2 ...)` | Return multiple values (statically checked via `-> (values T1 T2 ...)`, passed in result registers, overflowing into the thread context). |
-| `(lambda (params...) [-> RetType] body...)` | First-class lexical closure; parameters may be bare `x` or typed `(x T)`, with optional `-> RetType`. |
-| `(progn e1 e2 ...)` | Evaluate expressions in sequence and return the last value. |
-| `(->> x form1 form2 ...)` | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
-| `(map k1 v1 ...)` | Construct an immutable 32-way HAMT map (`(map)` for empty). |
+- **`(def name (params...) [-> ret] [!caps...] [contracts...] body...)`:** Top-level public function (pure by default). Direct calls of one with `f64` parameters or an `f64` return pass raw `f64` values through a dual entry, while external and first-class calls keep its guarded boxed entry ([AIR §7.2](AIR.md#72-entries-and-representations)).
+- **`(def- name (params...) [-> ret] [!caps...] [contracts...] body...)`:** Module-private / internal helper function; enables closed-world guard elision and the unboxed `f64` internal calling convention, plus inter-procedural BCE in `-O2`.
+- **`(let ((x e1) (y e2)) body...)`:** Parallel lexical bindings; duplicate names in one `let` are a compile error.
+- **`(let* ((x e1) (y e2)) body...)`:** Sequential lexical bindings; rebinding an earlier name in `let*` is legal.
+- **`(bind (a b ...) producer body...)`:** Destructure multiple return values produced by `(values v1 v2 ...)`; binders may be bare `a` or typed `(a T)`.
+- **`(values v1 v2 ...)`:** Return multiple values (statically checked via `-> (values T1 T2 ...)`, passed in result registers, overflowing into the thread context).
+- **`(lambda (params...) [-> RetType] body...)`:** First-class lexical closure; parameters may be bare `x` or typed `(x T)`, with optional `-> RetType`.
+- **`(progn e1 e2 ...)`:** Evaluate expressions in sequence and return the last value.
+- **`(->> x form1 form2 ...)`:** Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step).
+- **`(map k1 v1 ...)`:** Construct an immutable 32-way HAMT map (`(map)` for empty).
 
 ```lisp
 (def- stats ((m map) (key str))
@@ -298,22 +317,20 @@ The compiler enforces the following checks statically across every compilation m
 
 Type annotations are optional on `def`/`def-` parameters and return types (`-> T`), `let`/`let*` bindings, `bind`/`mv-let` binders, `lambda` parameters and return types, `struct` fields, and `data` constructor fields. Unannotated positions default to `any` in standard gradual mode, or become compile errors when opt-in `--strict-types` is enabled.
 
-| Category | Type Names |
-|---|---|
-| Scalars & atoms | `i64` (alias `fixnum`), `int` (exact, arbitrary precision), `num` (alias `number`, any number), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
-| Nullable & closed union types | `(? T)` (`T \| nil`; nested `(? (? T))` collapses to `(? T)`), `(or T1 T2 ...)` (closed union of alternative types) |
-| Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
-| Typed structural records | `(record (:k T) (:k :opt T) [&open [r]])`, unique `(!record ...)` (backed by persistent HAMT maps with static field typing and boundary guards) |
-| Fixed-arity heterogeneous tuples | `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard) |
-| Multiple return values | `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`) |
-| Parameterized futures & typed actors | `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)` |
-| Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-11) |
-| Length-indexed vectors | `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`) |
-| Effect-parameterized declarations | `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)` |
-| Traits & constrained generics | `(trait (Name a ...) [:super ...] [(:type Assoc ...)] ...)`, `(impl (Name T1 ...) ...)`, `(impl ((a Trait) ...) (Name P1 ...) ...)`, constrained headers `(def (f (a Trait) ... [:where (Convert a b) (= (Elem c) i64)]) ...)` |
-| Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `(!record ...)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
-| Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
-| User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
+- **Scalars & atoms:** `i64` (alias `fixnum`), `int` (exact, arbitrary precision), `num` (alias `number`, any number), `f64`, `bool`, `str`, `sym`, `pid`, `any`
+- **Nullable & closed union types:** `(? T)` (`T | nil`; nested `(? (? T))` collapses to `(? T)`), `(or T1 T2 ...)` (closed union of alternative types)
+- **Persistent / boxed collections (bare & parameterized):** `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice`
+- **Typed structural records:** `(record (:k T) (:k :opt T) [&open [r]])`, unique `(!record ...)` (backed by persistent HAMT maps with static field typing and boundary guards)
+- **Fixed-arity heterogeneous tuples:** `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard)
+- **Multiple return values:** `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`)
+- **Parameterized futures & typed actors:** `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)`
+- **Packed SIMD vectors:** [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-11)
+- **Length-indexed vectors:** `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`)
+- **Effect-parameterized declarations:** `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)`
+- **Traits & constrained generics:** `(trait (Name a ...) [:super ...] [(:type Assoc ...)] ...)`, `(impl (Name T1 ...) ...)`, `(impl ((a Trait) ...) (Name P1 ...) ...)`, constrained headers `(def (f (a Trait) ... [:where (Convert a b) (= (Elem c) i64)]) ...)`
+- **Affine unique handles:** `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `(!record ...)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`
+- **Function types (gradual, pure, concrete, effect-poly):** `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic)
+- **User-defined, generic & alias types:** Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases
 
 Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Unlike unit tests that check individual example inputs, verified contracts mathematically guarantee an invariant holds for **all valid inputs** (verified in Lean 4 via `alien --verify` or natively via `alien --verify-native`) with zero runtime overhead unless `--check-contracts` is enabled. See [Verification & Security](verification-and-security.md#why-formal-verification-and-why-lean-4) for why this matters and how it works.
 
@@ -323,11 +340,15 @@ Parameters and return types may also carry **inline refinements** `(x i64 (> x 0
 
 Alien has three integer-or-number annotations. They share one runtime representation and differ only in which values they admit:
 
-| Type | Admits | Rejects |
-|---|---|---|
-| `i64` (alias `fixnum`) | exact integers in `-1152921504606846976 .. 1152921504606846975` | exact integers outside that range, `f64`, non-numbers |
-| `int` | every exact integer: a fixnum **and** an arbitrary-precision BigInt | `f64`, non-numbers |
-| `num` | every number: fixnum, BigInt, or `f64` | non-numbers |
+- **`i64` (alias `fixnum`):**
+  - **Admits:** exact integers in `-1152921504606846976 .. 1152921504606846975`
+  - **Rejects:** exact integers outside that range, `f64`, non-numbers
+- **`int`:**
+  - **Admits:** every exact integer: a fixnum **and** an arbitrary-precision BigInt
+  - **Rejects:** `f64`, non-numbers
+- **`num`:**
+  - **Admits:** every number: fixnum, BigInt, or `f64`
+  - **Rejects:** non-numbers
 
 ```lisp
 (def fact ((n int)) -> int
@@ -353,34 +374,110 @@ If you are coming from TypeScript, Rust, or another mainstream typed language, A
 
 Use this table as a mental translation (run `build/alien --file app.aln --render ts` or `--render rust` on any Alien file to view it in familiar syntax live):
 
-| Alien Form | TypeScript Equivalent (`--render ts`) | Rust Equivalent (`--render rust`) | Lean 4 Model (`--lean` / `--verify`) |
-|---|---|---|---|
-| `int`, `num` | `bigint`, `(bigint \| number)` | `AlienInt` (`i128` alias), `AlienNum` (integer-or-`f64` enum) | Exact `Int`-valued `AVal`; `num` admits the float case |
-| `(vec T)`, `(list T)`, `(pvec T)` | `readonly T[]` | `Vec<T>` | `List AVal` / `AVal` (`pvec` guarded) |
-| `(map K V)`, `(pair A B)` | `ReadonlyMap<K, V>`, `[A, B]` | `HashMap<K, V>`, `(A, B)` | Pure finite map / pair in `AVal` |
-| `(? T)` | `T \| null` (flow-narrowed in `if`/`cond`/`and`/`or`) | `Option<T>` (extract with `if let Some(value) = s`) | Nullable `AVal` (`nil` or guarded `T`) |
-| `(or T1 T2 ...)` | `T1 \| T2 \| ...` | `AlienVal<(T1, T2, ...)>` | Guarded `AVal` disjunction across alternatives |
-| `(tuple T1 T2 ...)` | `[T1, T2, ...]` | `(T1, T2, ...)` (erased to `vec` of len `N`) | `AVal.vec` with exact length `N` guard |
-| `(values T1 T2 ...)` + `(bind ((a T1) (b T2)) ...)` | `[T1, T2, ...]`, `const [a, b]: [T1, T2] = ...` | `(T1, T2, ...)`, `let (a, b): (T1, T2) = ...` | Direct `bind` destructuring with `AVal` guards |
-| `(lambda ((x T1)) -> T2 ...)` | `(x: T1): T2 => { ... }` | `\|x: T1\| -> T2 { ... }` | Pure closure with `AVal` param/return guards |
-| `(future T)` / `(force f)` | `Promise<T>` / `force(f)` | `Future<T>` / `force(f)` | Fail-closed (impure concurrency rejected in pure Lean) |
-| `(pid M)` | `Pid<M>` | `Pid<M>` | Fail-closed / unmodelled (pure Lean model has no actors) |
-| `&rest (xs (list T))` | `...xs: readonly T[]` | `xs: Vec<T>` | `List AVal` tail argument |
-| `(vec T N)`, `(f64-vec N)` | `readonly T[] /* len=N */`, `Float64Array /* len=N */` | `[T; N]`, `[f64; N]` | `List AVal` (the length index is a static fact, not a value) |
-| `(struct (Router !e) ...)` applied as `(Router !io)` | `interface Router { ... }`, used as `Router` | `struct Router { ... }`, used as `Router` | Effect argument erased (it has no value representation) |
-| `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
-| `(trait (Ord a) ...)`, `(impl (Ord i64) ...)`, `(def (max-of (a Ord)) ...)` | `export interface Ord<A = unknown>`, `const Ord_i64: Ord<bigint>`, `function maxOf<A extends Ord>(...)` | `pub trait Ord { ... }`, `impl Ord for i64 { ... }`, `pub fn max_of<A: Ord + Clone>(...)` | Monomorphized concrete instances extracted directly (no dictionaries) |
-| `(trait (Ord a) :super (Eq a) ...)` | `interface Ord<A> extends Eq<A>` | `pub trait Ord: Eq` | Structural: the supertrait's own instances are extracted |
-| `(def m ...)` default inside a `trait` | `export const OrdDefaults = { ... }` | Default method body inside the `trait` | Verified once per instantiation that inherits it |
-| `(impl ((a Ord)) (Ord (list a)) ...)` | generic factory `<A extends Ord>(): Ord<readonly A[]>` | `impl<A: Ord + Clone> Ord for Vec<A>` | One theorem per element instantiation |
-| `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
-| `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
-| `(type (Table v) (map str v))` | `type Table<V> = ReadonlyMap<string, V>` | `type Table<V> = HashMap<String, V>;` | Expanded capture-avoidingly before extraction |
-| `(struct (Box a) (val a))` | `interface Box<A> { readonly val: A }` | `struct Box<A> { pub val: A }` | `structure Box (a : Type) where val : a` |
-| `(data (Option a) (None) (Some (val a)))` | `type Option<A> = { tag: "None" } \| { tag: "Some"; val: A }` | `enum Option<A> { None, Some(A) }` | `inductive OptionVal (a : Type)` |
-| `(newtype UserId i64)` | Branded wrapper (TS is structural) | `struct UserId(i64);` (nominal, unboxed 64-bit) | Single-field nominal `structure` |
-| `(!vec T)`, `(!map K V)` | `/** @unique ... */ readonly T[]` | Move-only `mut v: Vec<T>` (vs `&Vec<T>` borrows) | Pure value semantics (uniqueness is representation-only) |
-| `(x i64 (> x 0)) -> (i64 (>= result 0))` | Runtime guards (`if (!(x > 0)) throw ...`) | `debug_assert!(x > 0)` / `debug_assert!(result >= 0)` | Proved propositions (`(_h_req : x > 0) ... result >= 0`) |
+- **`int`, `num`:**
+  - **TypeScript Equivalent (`--render ts`):** `bigint`, `(bigint | number)`
+  - **Rust Equivalent (`--render rust`):** `AlienInt` (`i128` alias), `AlienNum` (integer-or-`f64` enum)
+  - **Lean 4 Model (`--lean` / `--verify`):** Exact `Int`-valued `AVal`; `num` admits the float case
+- **`(vec T)`, `(list T)`, `(pvec T)`:**
+  - **TypeScript Equivalent (`--render ts`):** `readonly T[]`
+  - **Rust Equivalent (`--render rust`):** `Vec<T>`
+  - **Lean 4 Model (`--lean` / `--verify`):** `List AVal` / `AVal` (`pvec` guarded)
+- **`(map K V)`, `(pair A B)`:**
+  - **TypeScript Equivalent (`--render ts`):** `ReadonlyMap<K, V>`, `[A, B]`
+  - **Rust Equivalent (`--render rust`):** `HashMap<K, V>`, `(A, B)`
+  - **Lean 4 Model (`--lean` / `--verify`):** Pure finite map / pair in `AVal`
+- **`(? T)`:**
+  - **TypeScript Equivalent (`--render ts`):** `T | null` (flow-narrowed in `if`/`cond`/`and`/`or`)
+  - **Rust Equivalent (`--render rust`):** `Option<T>` (extract with `if let Some(value) = s`)
+  - **Lean 4 Model (`--lean` / `--verify`):** Nullable `AVal` (`nil` or guarded `T`)
+- **`(or T1 T2 ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `T1 | T2 | ...`
+  - **Rust Equivalent (`--render rust`):** `AlienVal<(T1, T2, ...)>`
+  - **Lean 4 Model (`--lean` / `--verify`):** Guarded `AVal` disjunction across alternatives
+- **`(tuple T1 T2 ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `[T1, T2, ...]`
+  - **Rust Equivalent (`--render rust`):** `(T1, T2, ...)` (erased to `vec` of len `N`)
+  - **Lean 4 Model (`--lean` / `--verify`):** `AVal.vec` with exact length `N` guard
+- **`(values T1 T2 ...)` + `(bind ((a T1) (b T2)) ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `[T1, T2, ...]`, `const [a, b]: [T1, T2] = ...`
+  - **Rust Equivalent (`--render rust`):** `(T1, T2, ...)`, `let (a, b): (T1, T2) = ...`
+  - **Lean 4 Model (`--lean` / `--verify`):** Direct `bind` destructuring with `AVal` guards
+- **`(lambda ((x T1)) -> T2 ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `(x: T1): T2 => { ... }`
+  - **Rust Equivalent (`--render rust`):** `|x: T1| -> T2 { ... }`
+  - **Lean 4 Model (`--lean` / `--verify`):** Pure closure with `AVal` param/return guards
+- **`(future T)` / `(force f)`:**
+  - **TypeScript Equivalent (`--render ts`):** `Promise<T>` / `force(f)`
+  - **Rust Equivalent (`--render rust`):** `Future<T>` / `force(f)`
+  - **Lean 4 Model (`--lean` / `--verify`):** Fail-closed (impure concurrency rejected in pure Lean)
+- **`(pid M)`:**
+  - **TypeScript Equivalent (`--render ts`):** `Pid<M>`
+  - **Rust Equivalent (`--render rust`):** `Pid<M>`
+  - **Lean 4 Model (`--lean` / `--verify`):** Fail-closed / unmodelled (pure Lean model has no actors)
+- **`&rest (xs (list T))`:**
+  - **TypeScript Equivalent (`--render ts`):** `...xs: readonly T[]`
+  - **Rust Equivalent (`--render rust`):** `xs: Vec<T>`
+  - **Lean 4 Model (`--lean` / `--verify`):** `List AVal` tail argument
+- **`(vec T N)`, `(f64-vec N)`:**
+  - **TypeScript Equivalent (`--render ts`):** `readonly T[] /* len=N */`, `Float64Array /* len=N */`
+  - **Rust Equivalent (`--render rust`):** `[T; N]`, `[f64; N]`
+  - **Lean 4 Model (`--lean` / `--verify`):** `List AVal` (the length index is a static fact, not a value)
+- **`(struct (Router !e) ...)` applied as `(Router !io)`:**
+  - **TypeScript Equivalent (`--render ts`):** `interface Router { ... }`, used as `Router`
+  - **Rust Equivalent (`--render rust`):** `struct Router { ... }`, used as `Router`
+  - **Lean 4 Model (`--lean` / `--verify`):** Effect argument erased (it has no value representation)
+- **`(def (swap a b) ((p (pair a b))) -> (pair b a) ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `function swap<A, B>(p: [A, B]): [B, A]`
+  - **Rust Equivalent (`--render rust`):** `fn swap<A, B>(p: (A, B)) -> (B, A)`
+  - **Lean 4 Model (`--lean` / `--verify`):** Polymorphic extracted `def` over `AVal`
+- **`(trait (Ord a) ...)`, `(impl (Ord i64) ...)`, `(def (max-of (a Ord)) ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `export interface Ord<A = unknown>`, `const Ord_i64: Ord<bigint>`, `function maxOf<A extends Ord>(...)`
+  - **Rust Equivalent (`--render rust`):** `pub trait Ord { ... }`, `impl Ord for i64 { ... }`, `pub fn max_of<A: Ord + Clone>(...)`
+  - **Lean 4 Model (`--lean` / `--verify`):** Monomorphized concrete instances extracted directly (no dictionaries)
+- **`(trait (Ord a) :super (Eq a) ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `interface Ord<A> extends Eq<A>`
+  - **Rust Equivalent (`--render rust`):** `pub trait Ord: Eq`
+  - **Lean 4 Model (`--lean` / `--verify`):** Structural: the supertrait's own instances are extracted
+- **`(def m ...)` default inside a `trait`:**
+  - **TypeScript Equivalent (`--render ts`):** `export const OrdDefaults = { ... }`
+  - **Rust Equivalent (`--render rust`):** Default method body inside the `trait`
+  - **Lean 4 Model (`--lean` / `--verify`):** Verified once per instantiation that inherits it
+- **`(impl ((a Ord)) (Ord (list a)) ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** generic factory `<A extends Ord>(): Ord<readonly A[]>`
+  - **Rust Equivalent (`--render rust`):** `impl<A: Ord + Clone> Ord for Vec<A>`
+  - **Lean 4 Model (`--lean` / `--verify`):** One theorem per element instantiation
+- **`(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)`:**
+  - **TypeScript Equivalent (`--render ts`):** `(a0: A, a1: B) => R` (`/** @caps ... */`)
+  - **Rust Equivalent (`--render rust`):** `impl Fn(A, B) -> R` (`// !caps: ...`)
+  - **Lean 4 Model (`--lean` / `--verify`):** Pure `fn` admitted; concrete impure `fn` fail-closed
+- **`(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)`:**
+  - **TypeScript Equivalent (`--render ts`):** `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>`
+  - **Rust Equivalent (`--render rust`):** `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>`
+  - **Lean 4 Model (`--lean` / `--verify`):** Pure instantiation (`!e = ()`) validated cleanly
+- **`(type (Table v) (map str v))`:**
+  - **TypeScript Equivalent (`--render ts`):** `type Table<V> = ReadonlyMap<string, V>`
+  - **Rust Equivalent (`--render rust`):** `type Table<V> = HashMap<String, V>;`
+  - **Lean 4 Model (`--lean` / `--verify`):** Expanded capture-avoidingly before extraction
+- **`(struct (Box a) (val a))`:**
+  - **TypeScript Equivalent (`--render ts`):** `interface Box<A> { readonly val: A }`
+  - **Rust Equivalent (`--render rust`):** `struct Box<A> { pub val: A }`
+  - **Lean 4 Model (`--lean` / `--verify`):** `structure Box (a : Type) where val : a`
+- **`(data (Option a) (None) (Some (val a)))`:**
+  - **TypeScript Equivalent (`--render ts`):** `type Option<A> = { tag: "None" } | { tag: "Some"; val: A }`
+  - **Rust Equivalent (`--render rust`):** `enum Option<A> { None, Some(A) }`
+  - **Lean 4 Model (`--lean` / `--verify`):** `inductive OptionVal (a : Type)`
+- **`(newtype UserId i64)`:**
+  - **TypeScript Equivalent (`--render ts`):** Branded wrapper (TS is structural)
+  - **Rust Equivalent (`--render rust`):** `struct UserId(i64);` (nominal, unboxed 64-bit)
+  - **Lean 4 Model (`--lean` / `--verify`):** Single-field nominal `structure`
+- **`(!vec T)`, `(!map K V)`:**
+  - **TypeScript Equivalent (`--render ts`):** `/** @unique ... */ readonly T[]`
+  - **Rust Equivalent (`--render rust`):** Move-only `mut v: Vec<T>` (vs `&Vec<T>` borrows)
+  - **Lean 4 Model (`--lean` / `--verify`):** Pure value semantics (uniqueness is representation-only)
+- **`(x i64 (> x 0)) -> (i64 (>= result 0))`:**
+  - **TypeScript Equivalent (`--render ts`):** Runtime guards (`if (!(x > 0)) throw ...`)
+  - **Rust Equivalent (`--render rust`):** `debug_assert!(x > 0)` / `debug_assert!(result >= 0)`
+  - **Lean 4 Model (`--lean` / `--verify`):** Proved propositions (`(_h_req : x > 0) ... result >= 0`)
 
 Note that `alien-render --lang ts` uses `bigint` for Alien integers and `number` for `f64`. This representation does not widen a compiled Alien `i64` guard: guarded `i64` values must fit a signed 61-bit fixnum. Annotate a genuinely arbitrary-precision payload `int` (or leave it gradual) rather than adding an `i64` annotation that would reject it.
 
@@ -731,13 +828,11 @@ function constFn<A, B>(x: A, y: B): A {
 
 Function values can be annotated with parameter types, return type, and an optional third **effect specification**:
 
-| Function Type Form | Meaning |
-|---|---|
-| `fn` | Bare gradual function type (compatible with any `(fn ...)` in non-strict mode; rejected by `--strict-types`). |
-| `(fn (A B ...) R)` | 2-argument form: statically checked parameter/return types with gradual (unchecked) effects. |
-| `(fn (A B ...) R ())` or `(fn (A B ...) R !pure)` | **Guaranteed pure** function value (zero capabilities; rejects any effectful callback statically). |
-| `(fn (A B ...) R !io)` or `(fn (A B ...) R (!io !fs))` | **Concrete capability bound**: accepts pure functions or functions whose effects are a subset of the declared capability set. |
-| `(fn (A B ...) R !e)` or `(fn (A B ...) R (!io !e))` | **Effect-polymorphic**: binds `!e` in the enclosing polymorphic header `(def (name a b !e) ... !e)` and propagates the callback's concrete effects directly to each caller **without requiring `!dyn`**. |
+- **`fn`:** Bare gradual function type (compatible with any `(fn ...)` in non-strict mode; rejected by `--strict-types`).
+- **`(fn (A B ...) R)`:** 2-argument form: statically checked parameter/return types with gradual (unchecked) effects.
+- **`(fn (A B ...) R ())` or `(fn (A B ...) R !pure)`:** **Guaranteed pure** function value (zero capabilities; rejects any effectful callback statically).
+- **`(fn (A B ...) R !io)` or `(fn (A B ...) R (!io !fs))`:** **Concrete capability bound**: accepts pure functions or functions whose effects are a subset of the declared capability set.
+- **`(fn (A B ...) R !e)` or `(fn (A B ...) R (!io !e))`:** **Effect-polymorphic**: binds `!e` in the enclosing polymorphic header `(def (name a b !e) ... !e)` and propagates the callback's concrete effects directly to each caller **without requiring `!dyn`**.
 
 - **No `!dyn` required for effect-polymorphic HOFs**: Higher-order helpers like `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` stay pure when called with a pure callback (passing `--caps none`) and statically require `!io` (or whatever capability `f` uses) when called with an effectful callback, across single-file builds and separate `.xao` modules (`XIF1`).
 - **Checked call & value sites**: Checked across top-level function references, fixed-arity builtins, lambdas (with bidirectional parameter checking and contravariant effect subtyping), `funcall`, Lisp-1 local function calls `(f x)`, `pmap-vec`, `pmap`, and `pfold`.
@@ -1125,26 +1220,204 @@ A trait header may declare **effect parameters** after its type parameters, `(tr
 
 `alien-render` maps closed unions, singleton symbol types and their exhaustive `case`, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and `num`, the `trait` extensions (`:super` supertraits, default methods, parameterized impls), multi-parameter `trait` / `:where` / associated types, and structural `record` / `!record` types across all 10 targets (Python, JS, TypeScript, Rust, Go, Erlang, C++20, Swift, Kotlin, and `compact`) as follows:
 
-| Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | C++20 | Swift | Kotlin | compact |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `(or T1 T2)` | `T1 \| T2` | `(T1 \| T2)` | `T1 \| T2` | `AlienVal<(T1, T2)>` | `any /* T1 \| T2 */` | `T1 \| T2` | `AlVal /* T1 \| T2 */` | `Any /* T1 \| T2 */` | `Any? /* T1 \| T2 */` | `(or T1 T2)` preserved |
-| `(pid M)` | `Pid[M]` | `Pid<M>` | `Pid<M>` | `Pid<M>` | `AlPid[M]` | `pid()` (message type erased) | `AlPid<M>` | `Any /* pid<M> */` | `Any? /* pid<M> */` | `(pid M)` preserved |
-| `&rest (xs (list T))` | `*xs: T` | `...xs` | `...xs: readonly T[]` | `xs: Vec<T>` | `xs ...T` | `Xs` (callers pack the tail into one list) | `const std::vector<T>& xs` | `_ xs: T...` | `vararg xs: T` | preserved verbatim |
-| `(Router !io)` (from `(struct (Router !e) ...)`) | `Router` | `Router` | `Router` | `Router` | `Router` | `router()` | `Router` | `Router` | `Router` | `(Router !io)` preserved |
-| `(Route str i64 !io)` | `Route[str, int]` | `Route<string, bigint>` | `Route<string, bigint>` | `Route<String, i64>` | `Route[string, int64]` | `route(string(), integer())` | `Route<std::string, int64_t>` | `Route<String, Int64>` | `Route<String, Long>` | `(Route str i64 !io)` preserved |
-| `(vec T N)` | `Annotated[list[T], N]` | `Array<T>` | `readonly T[] /* len=N */` | `[T; N]` | `[]T /* len=N */` | `list(T)` (lists carry no length) | `std::vector<T> /* len=N */` | `[T] /* len=N */` | `List<T> /* len=N */` | `(vec T N)` preserved |
-| `(f64-vec N)` | `Annotated[list[float], N]` | `Float64Array` | `Float64Array /* len=N */` | `[f64; N]` | `[]float64 /* len=N */` | `list(float())` | `std::vector<double> /* len=N */` | `[Double] /* len=N */` | `DoubleArray /* len=N */` | `(f64-vec N)` preserved |
-| `'ok` | `Literal["ok"]` | `"ok"` | `"ok"` | `Symbol /* 'ok */` | `AlSym /* 'ok */` | `ok` | `AlSym /* 'ok */` | `String /* 'ok */` | `String /* 'ok */` | `'ok` preserved |
-| `(or 'get 'post 'put 'delete)` | `Literal["get", "post", "put", "delete"]` | `("get" \| "post" \| "put" \| "delete")` | `"get" \| "post" \| "put" \| "delete"` | `Symbol /* 'get \| 'post \| 'put \| 'delete */` | `AlSym /* 'get \| ... */` | `get \| post \| put \| delete` | `AlSym /* 'get \| ... */` | `String /* 'get \| 'post \| 'put \| 'delete */` | `String /* 'get \| 'post \| 'put \| 'delete */` | preserved verbatim |
-| `(f64-vec N)` with a header length variable | `Annotated[list[float], "N"]` | `Float64Array` | `Float64Array /* len=N */` | `Vec<f64> /* len=N */` | `[]float64 /* len=N */` | `list(float())` | `std::vector<double> /* len=N */` | `[Double] /* len=N */` | `DoubleArray /* len=N */` | `(f64-vec N)` preserved |
-| `(type Port (i64 p (and (>= p 1) (<= p 65535))))` | `type Port = Annotated[int, "refine p: ..."]` | `/** @typedef {bigint} Port */` | `export type Port = bigint /* refine p: ... */;` | `pub type Port = i64 /* refine p: ... */;` | `type Port = int64 /* refine p: ... */` | `% refine p: ...` line above `%% -type port() :: integer().` | `using Port = int64_t /* refine p: ... */;` | `typealias Port = Int64 /* refine p: ... */` | `typealias Port = Long /* refine p: ... */` | preserved verbatim |
-| `int` | `int` | `bigint` | `bigint` | `AlienInt` (`i128` alias) | `AlInt` (`int64` alias) | `integer()` | `AlInt` (`int64_t` alias) | `Int` | `Long` | `int` preserved |
-| `num` | `int \| float` | `(bigint \| number)` | `(bigint \| number)` | `AlienNum` (enum) | `any` | `number()` | `AlVal` | `Any` | `Any?` | `num` preserved |
-| `(trait (Ord a) :super (Eq a) ...)` | `class Ord[A](Eq[A], Protocol)` | `@see Eq` supertrait lines | `interface Ord<A> extends Eq<A>` | `pub trait Ord: Eq` | supertrait impls embedded with type arguments | `% Supertraits:` note | `concept Ord = Eq<A> && requires ...` | `protocol Ord` | `interface Ord<A>` | `:super` preserved |
-| `(def m ...)` default in a `trait` | concrete `Protocol` method | frozen `OrdDefaults` object | `export const OrdDefaults` | default method in the trait | `OrdDefaults[A]` struct embedded by each impl | `% -optional_callbacks` plus default function | constrained template default | private `ordDefaultM` helper + forwarding method | private `ordDefaultM` helper + forwarding method | preserved verbatim |
-| `(impl ((a Ord)) (Ord (list a)) ...)` | `class Ord_list_a[A: Ord]` | `@template` on the frozen impl object | generic factory returning `Ord<readonly A[]>` | `impl<A: Ord + Clone> Ord for Vec<A>` | explicitly instantiated generic impl struct | guard-based dispatch plus `% requires:` notes | constrained template overloads | top-level `func` methods over `[A]` | top-level `fun` methods over `List<A>` | preserved verbatim |
-| `(trait (Convert a b) (:type Elem) ...)` | `class Convert(Protocol[A, B, Elem])` | `@template A, B, Elem` frozen witness | `interface Convert<A, B, Elem>` | `pub trait Convert<B> { type Elem; ... }` | `type Convert[A any, B any, Elem any] interface` | `% trait Convert(A, B)` + `% type Elem` | `template <typename A, typename B> struct Convert;` | `protocol Convert { associatedtype A; associatedtype B; associatedtype Elem }`; witness `enum Convert_i64_str: Convert` | `interface Convert<A, B, Elem>`; `object ConvertI64Str : Convert<Long, String>` | preserved verbatim |
-| `(record (:host str) (:timeout :opt i64) &open r)` | `Annotated[dict[Any, Any], "record ... open"]` | `Map<symbol, *>` | `ReadonlyMap<unknown, unknown>` (closed: `AlRecord<{...}>`) with typed accessors | `HashMap<Val, Val> /* record ... */` | `map[any]any /* record ... */` | `#{':host' := string(), ':timeout' => integer(), _ => term()}` | `AlMap /* record ... */` | `[AnyHashable: Any] /* record ... */` | `Map<Any, Any?> /* record ... */` | preserved verbatim |
+- **`(or T1 T2)`:**
+  - **Python:** `T1 | T2`
+  - **JS (JSDoc):** `(T1 | T2)`
+  - **TypeScript:** `T1 | T2`
+  - **Rust:** `AlienVal<(T1, T2)>`
+  - **Go:** `any /* T1 | T2 */`
+  - **Erlang:** `T1 | T2`
+  - **C++20:** `AlVal /* T1 | T2 */`
+  - **Swift:** `Any /* T1 | T2 */`
+  - **Kotlin:** `Any? /* T1 | T2 */`
+  - **compact:** `(or T1 T2)` preserved
+- **`(pid M)`:**
+  - **Python:** `Pid[M]`
+  - **JS (JSDoc):** `Pid<M>`
+  - **TypeScript:** `Pid<M>`
+  - **Rust:** `Pid<M>`
+  - **Go:** `AlPid[M]`
+  - **Erlang:** `pid()` (message type erased)
+  - **C++20:** `AlPid<M>`
+  - **Swift:** `Any /* pid<M> */`
+  - **Kotlin:** `Any? /* pid<M> */`
+  - **compact:** `(pid M)` preserved
+- **`&rest (xs (list T))`:**
+  - **Python:** `*xs: T`
+  - **JS (JSDoc):** `...xs`
+  - **TypeScript:** `...xs: readonly T[]`
+  - **Rust:** `xs: Vec<T>`
+  - **Go:** `xs ...T`
+  - **Erlang:** `Xs` (callers pack the tail into one list)
+  - **C++20:** `const std::vector<T>& xs`
+  - **Swift:** `_ xs: T...`
+  - **Kotlin:** `vararg xs: T`
+  - **compact:** preserved verbatim
+- **`(Router !io)` (from `(struct (Router !e) ...)`):**
+  - **Python:** `Router`
+  - **JS (JSDoc):** `Router`
+  - **TypeScript:** `Router`
+  - **Rust:** `Router`
+  - **Go:** `Router`
+  - **Erlang:** `router()`
+  - **C++20:** `Router`
+  - **Swift:** `Router`
+  - **Kotlin:** `Router`
+  - **compact:** `(Router !io)` preserved
+- **`(Route str i64 !io)`:**
+  - **Python:** `Route[str, int]`
+  - **JS (JSDoc):** `Route<string, bigint>`
+  - **TypeScript:** `Route<string, bigint>`
+  - **Rust:** `Route<String, i64>`
+  - **Go:** `Route[string, int64]`
+  - **Erlang:** `route(string(), integer())`
+  - **C++20:** `Route<std::string, int64_t>`
+  - **Swift:** `Route<String, Int64>`
+  - **Kotlin:** `Route<String, Long>`
+  - **compact:** `(Route str i64 !io)` preserved
+- **`(vec T N)`:**
+  - **Python:** `Annotated[list[T], N]`
+  - **JS (JSDoc):** `Array<T>`
+  - **TypeScript:** `readonly T[] /* len=N */`
+  - **Rust:** `[T; N]`
+  - **Go:** `[]T /* len=N */`
+  - **Erlang:** `list(T)` (lists carry no length)
+  - **C++20:** `std::vector<T> /* len=N */`
+  - **Swift:** `[T] /* len=N */`
+  - **Kotlin:** `List<T> /* len=N */`
+  - **compact:** `(vec T N)` preserved
+- **`(f64-vec N)`:**
+  - **Python:** `Annotated[list[float], N]`
+  - **JS (JSDoc):** `Float64Array`
+  - **TypeScript:** `Float64Array /* len=N */`
+  - **Rust:** `[f64; N]`
+  - **Go:** `[]float64 /* len=N */`
+  - **Erlang:** `list(float())`
+  - **C++20:** `std::vector<double> /* len=N */`
+  - **Swift:** `[Double] /* len=N */`
+  - **Kotlin:** `DoubleArray /* len=N */`
+  - **compact:** `(f64-vec N)` preserved
+- **`'ok`:**
+  - **Python:** `Literal["ok"]`
+  - **JS (JSDoc):** `"ok"`
+  - **TypeScript:** `"ok"`
+  - **Rust:** `Symbol /* 'ok */`
+  - **Go:** `AlSym /* 'ok */`
+  - **Erlang:** `ok`
+  - **C++20:** `AlSym /* 'ok */`
+  - **Swift:** `String /* 'ok */`
+  - **Kotlin:** `String /* 'ok */`
+  - **compact:** `'ok` preserved
+- **`(or 'get 'post 'put 'delete)`:**
+  - **Python:** `Literal["get", "post", "put", "delete"]`
+  - **JS (JSDoc):** `("get" | "post" | "put" | "delete")`
+  - **TypeScript:** `"get" | "post" | "put" | "delete"`
+  - **Rust:** `Symbol /* 'get | 'post | 'put | 'delete */`
+  - **Go:** `AlSym /* 'get | ... */`
+  - **Erlang:** `get | post | put | delete`
+  - **C++20:** `AlSym /* 'get | ... */`
+  - **Swift:** `String /* 'get | 'post | 'put | 'delete */`
+  - **Kotlin:** `String /* 'get | 'post | 'put | 'delete */`
+  - **compact:** preserved verbatim
+- **`(f64-vec N)` with a header length variable:**
+  - **Python:** `Annotated[list[float], "N"]`
+  - **JS (JSDoc):** `Float64Array`
+  - **TypeScript:** `Float64Array /* len=N */`
+  - **Rust:** `Vec<f64> /* len=N */`
+  - **Go:** `[]float64 /* len=N */`
+  - **Erlang:** `list(float())`
+  - **C++20:** `std::vector<double> /* len=N */`
+  - **Swift:** `[Double] /* len=N */`
+  - **Kotlin:** `DoubleArray /* len=N */`
+  - **compact:** `(f64-vec N)` preserved
+- **`(type Port (i64 p (and (>= p 1) (<= p 65535))))`:**
+  - **Python:** `type Port = Annotated[int, "refine p: ..."]`
+  - **JS (JSDoc):** `/** @typedef {bigint} Port */`
+  - **TypeScript:** `export type Port = bigint /* refine p: ... */;`
+  - **Rust:** `pub type Port = i64 /* refine p: ... */;`
+  - **Go:** `type Port = int64 /* refine p: ... */`
+  - **Erlang:** `% refine p: ...` line above `%% -type port() :: integer().`
+  - **C++20:** `using Port = int64_t /* refine p: ... */;`
+  - **Swift:** `typealias Port = Int64 /* refine p: ... */`
+  - **Kotlin:** `typealias Port = Long /* refine p: ... */`
+  - **compact:** preserved verbatim
+- **`int`:**
+  - **Python:** `int`
+  - **JS (JSDoc):** `bigint`
+  - **TypeScript:** `bigint`
+  - **Rust:** `AlienInt` (`i128` alias)
+  - **Go:** `AlInt` (`int64` alias)
+  - **Erlang:** `integer()`
+  - **C++20:** `AlInt` (`int64_t` alias)
+  - **Swift:** `Int`
+  - **Kotlin:** `Long`
+  - **compact:** `int` preserved
+- **`num`:**
+  - **Python:** `int | float`
+  - **JS (JSDoc):** `(bigint | number)`
+  - **TypeScript:** `(bigint | number)`
+  - **Rust:** `AlienNum` (enum)
+  - **Go:** `any`
+  - **Erlang:** `number()`
+  - **C++20:** `AlVal`
+  - **Swift:** `Any`
+  - **Kotlin:** `Any?`
+  - **compact:** `num` preserved
+- **`(trait (Ord a) :super (Eq a) ...)`:**
+  - **Python:** `class Ord[A](Eq[A], Protocol)`
+  - **JS (JSDoc):** `@see Eq` supertrait lines
+  - **TypeScript:** `interface Ord<A> extends Eq<A>`
+  - **Rust:** `pub trait Ord: Eq`
+  - **Go:** supertrait impls embedded with type arguments
+  - **Erlang:** `% Supertraits:` note
+  - **C++20:** `concept Ord = Eq<A> && requires ...`
+  - **Swift:** `protocol Ord`
+  - **Kotlin:** `interface Ord<A>`
+  - **compact:** `:super` preserved
+- **`(def m ...)` default in a `trait`:**
+  - **Python:** concrete `Protocol` method
+  - **JS (JSDoc):** frozen `OrdDefaults` object
+  - **TypeScript:** `export const OrdDefaults`
+  - **Rust:** default method in the trait
+  - **Go:** `OrdDefaults[A]` struct embedded by each impl
+  - **Erlang:** `% -optional_callbacks` plus default function
+  - **C++20:** constrained template default
+  - **Swift:** private `ordDefaultM` helper + forwarding method
+  - **Kotlin:** private `ordDefaultM` helper + forwarding method
+  - **compact:** preserved verbatim
+- **`(impl ((a Ord)) (Ord (list a)) ...)`:**
+  - **Python:** `class Ord_list_a[A: Ord]`
+  - **JS (JSDoc):** `@template` on the frozen impl object
+  - **TypeScript:** generic factory returning `Ord<readonly A[]>`
+  - **Rust:** `impl<A: Ord + Clone> Ord for Vec<A>`
+  - **Go:** explicitly instantiated generic impl struct
+  - **Erlang:** guard-based dispatch plus `% requires:` notes
+  - **C++20:** constrained template overloads
+  - **Swift:** top-level `func` methods over `[A]`
+  - **Kotlin:** top-level `fun` methods over `List<A>`
+  - **compact:** preserved verbatim
+- **`(trait (Convert a b) (:type Elem) ...)`:**
+  - **Python:** `class Convert(Protocol[A, B, Elem])`
+  - **JS (JSDoc):** `@template A, B, Elem` frozen witness
+  - **TypeScript:** `interface Convert<A, B, Elem>`
+  - **Rust:** `pub trait Convert<B> { type Elem; ... }`
+  - **Go:** `type Convert[A any, B any, Elem any] interface`
+  - **Erlang:** `% trait Convert(A, B)` + `% type Elem`
+  - **C++20:** `template <typename A, typename B> struct Convert;`
+  - **Swift:** `protocol Convert { associatedtype A; associatedtype B; associatedtype Elem }`; witness `enum Convert_i64_str: Convert`
+  - **Kotlin:** `interface Convert<A, B, Elem>`; `object ConvertI64Str : Convert<Long, String>`
+  - **compact:** preserved verbatim
+- **`(record (:host str) (:timeout :opt i64) &open r)`:**
+  - **Python:** `Annotated[dict[Any, Any], "record ... open"]`
+  - **JS (JSDoc):** `Map<symbol, *>`
+  - **TypeScript:** `ReadonlyMap<unknown, unknown>` (closed: `AlRecord<{...}>`) with typed accessors
+  - **Rust:** `HashMap<Val, Val> /* record ... */`
+  - **Go:** `map[any]any /* record ... */`
+  - **Erlang:** `#{':host' := string(), ':timeout' => integer(), _ => term()}`
+  - **C++20:** `AlMap /* record ... */`
+  - **Swift:** `[AnyHashable: Any] /* record ... */`
+  - **Kotlin:** `Map<Any, Any?> /* record ... */`
+  - **compact:** preserved verbatim
 
 Swift and Kotlin (the remaining two of the 10 targets) map multi-parameter traits and records to `protocol Convert { associatedtype A; associatedtype B; associatedtype Elem; ... }` / witness `enum Convert_i64_str: Convert` / `[AnyHashable: Any] /* record ... */` (Swift) and `interface Convert<A, B, Elem>` / `object ConvertI64Str : Convert<Long, String>` / `Map<Any, Any?> /* record ... */` (Kotlin).
 
@@ -1715,19 +1988,39 @@ Module compilation and linking guarantees:
 
 Every function without capability tags is **pure**. Functions performing side effects must annotate the required capabilities in their header, and callers must transitively include any capabilities of functions they call:
 
-| Function Tag | `--caps` Token | Covers |
-|---|---|---|
-| *(none)* | - | Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`par-run`/`future`, `-O2` CSE/DCE, and Lean 4 extraction) |
-| `!io` | `io` | `print`, `print-err`, `write-stdout`, `read-line`, `cli-args`, `sys-argv`, `sys-time-ns`, `sys-wall-seconds` |
-| `!fs-ro` | `fs-ro` | Read-only filesystem & OS CSPRNG: `read-file`, `mmap-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`, `sys-random-bytes`, read-only `fd-*` / `fd-mmap-*` / `uring-*` |
-| `!fs` *(or `!fs-rw`)* | `fs`, `fs-rw` | Filesystem writes (`write-file`, `append-file`, `bytes-write-file`, `xa-write-elf-raw`, `sys-mkdir`, `sys-rename`, `sys-unlink`). Note: `!fs` grants both `fs-ro` and `fs-rw`, and `fs-rw` implies `fs-ro`. |
-| `!net` | `net` | TCP actor nodes (`node-listen`, `node-connect`, `make-pid`) and `AF_UNIX` sockets (`unix-*`) |
-| `!exec` | `exec` | Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`) |
-| `!actors` | `actors` | OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_supervisor.aln`) |
-| `!jit` | `jit` | Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`) |
-| `!try` | `try` | Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`) |
-| `!ffi` | `ffi` | Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`); requires `--out-obj` and is unconditionally rejected inside sandboxes |
-| `!dyn` | *(fn-level)* | First-class effectful closures and indirect calls (`funcall`/`apply`) whose target effects are not tracked statically by an effect-annotated or effect-polymorphic `(fn (A ...) R !e)` signature |
+- ***(none)*:**
+  - **`--caps` Token:** -
+  - **Covers:** Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`par-run`/`future`, `-O2` CSE/DCE, and Lean 4 extraction)
+- **`!io`:**
+  - **`--caps` Token:** `io`
+  - **Covers:** `print`, `print-err`, `write-stdout`, `read-line`, `cli-args`, `sys-argv`, `sys-time-ns`, `sys-wall-seconds`
+- **`!fs-ro`:**
+  - **`--caps` Token:** `fs-ro`
+  - **Covers:** Read-only filesystem & OS CSPRNG: `read-file`, `mmap-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`, `sys-random-bytes`, read-only `fd-*` / `fd-mmap-*` / `uring-*`
+- **`!fs` *(or `!fs-rw`)*:**
+  - **`--caps` Token:** `fs`, `fs-rw`
+  - **Covers:** Filesystem writes (`write-file`, `append-file`, `bytes-write-file`, `xa-write-elf-raw`, `sys-mkdir`, `sys-rename`, `sys-unlink`). Note: `!fs` grants both `fs-ro` and `fs-rw`, and `fs-rw` implies `fs-ro`.
+- **`!net`:**
+  - **`--caps` Token:** `net`
+  - **Covers:** TCP actor nodes (`node-listen`, `node-connect`, `make-pid`) and `AF_UNIX` sockets (`unix-*`)
+- **`!exec`:**
+  - **`--caps` Token:** `exec`
+  - **Covers:** Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`)
+- **`!actors`:**
+  - **`--caps` Token:** `actors`
+  - **Covers:** OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_supervisor.aln`)
+- **`!jit`:**
+  - **`--caps` Token:** `jit`
+  - **Covers:** Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`)
+- **`!try`:**
+  - **`--caps` Token:** `try`
+  - **Covers:** Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`)
+- **`!ffi`:**
+  - **`--caps` Token:** `ffi`
+  - **Covers:** Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`); requires `--out-obj` and is unconditionally rejected inside sandboxes
+- **`!dyn`:**
+  - **`--caps` Token:** *(fn-level)*
+  - **Covers:** First-class effectful closures and indirect calls (`funcall`/`apply`) whose target effects are not tracked statically by an effect-annotated or effect-polymorphic `(fn (A ...) R !e)` signature
 
 Higher-order functions that thread a callback's effects cleanly can declare an effect variable `!e` on the header, e.g. `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)`, avoiding `!dyn` completely while tracking the callback's exact capabilities statically across callers and `.xao` modules (`XIF1`). See [Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types](#statically-checked-effect-annotated--effect-polymorphic-function-types).
 
@@ -1780,13 +2073,21 @@ Pure Alien functions intentionally do not have implicit `throw`/`try` exception 
 
 Six embedded public stdlib helpers are available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with **zero imports** and `--caps none`:
 
-| Function | Signature | Semantics |
-|---|---|---|
-| [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / `get-or` | `(map-get-or m k default)` | Returns the bound value when `(map-has m k)` is true (preserving present `nil` values), else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed). |
-| [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(vec-get-or v i default)` | Safe flat-vector lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. Borrows `!vec` arg 0 (arg 2 `default` is consumed). |
-| [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(pvec-get-or pv i default)` | Safe `pvec` lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. |
-| [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(list-head-or xs default)` | Returns `(car xs)` on pairs (preserving `nil` cars), `default` on `nil`, and errors on non-lists. |
-| [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) | `(try-parse-lisp src)` | Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (raises `Expected string` on non-string input). |
+- **[`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / `get-or`:**
+  - **Signature:** `(map-get-or m k default)`
+  - **Semantics:** Returns the bound value when `(map-has m k)` is true (preserving present `nil` values), else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed).
+- **[`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6):**
+  - **Signature:** `(vec-get-or v i default)`
+  - **Semantics:** Safe flat-vector lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. Borrows `!vec` arg 0 (arg 2 `default` is consumed).
+- **[`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6):**
+  - **Signature:** `(pvec-get-or pv i default)`
+  - **Semantics:** Safe `pvec` lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds.
+- **[`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6):**
+  - **Signature:** `(list-head-or xs default)`
+  - **Semantics:** Returns `(car xs)` on pairs (preserving `nil` cars), `default` on `nil`, and errors on non-lists.
+- **[`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6):**
+  - **Signature:** `(try-parse-lisp src)`
+  - **Semantics:** Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (raises `Expected string` on non-string input).
 
 ### Layer 2: First-Class `Option` / `Result` & Hygienic Propagation
 
@@ -1900,14 +2201,24 @@ Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name 
 - **No nesting limit**: an expanded top-level form may nest deeper than the 256 levels the sandbox result copy accepts; such a batch is rerun with a flat postfix encoding of its result.
 - **Expansion limits**:
 
-  | Limit | Value | Notes |
-  |---|---|---|
-  | Maximum expansion depth | `256` | Enforced in native expander and `alien-eval` |
-  | Maximum total expansions | `200,000` | Enforced in native expander and `alien-eval` |
-  | Native step budget per sandbox batch | `5 × 10^7` base + `10^6` / macro call site | Call site = macro name in head position outside quoted data; bonus capped at `3 × 10^4` steps per code pair of the batch so it stays bounded by source size |
-  | Native per-compilation step pool | Starts at `2 × 10^8`, gains same per-batch bonus, hard cap `10^9` | Runaway-expansion guard across batches |
-  | Native memory per sandbox batch | `64 MiB` | `alien-eval` enforces depth and count only (no step meter) |
-  | Sandbox AST node budgets (`xa-jit-sandbox`) | `<= 10,000` pre-macro, `<= 20,000` post-macro | Plus `<= 64` `or`-branches in `match` |
+  - **Maximum expansion depth:**
+    - **Value:** `256`
+    - **Notes:** Enforced in native expander and `alien-eval`
+  - **Maximum total expansions:**
+    - **Value:** `200,000`
+    - **Notes:** Enforced in native expander and `alien-eval`
+  - **Native step budget per sandbox batch:**
+    - **Value:** `5 × 10^7` base + `10^6` / macro call site
+    - **Notes:** Call site = macro name in head position outside quoted data; bonus capped at `3 × 10^4` steps per code pair of the batch so it stays bounded by source size
+  - **Native per-compilation step pool:**
+    - **Value:** Starts at `2 × 10^8`, gains same per-batch bonus, hard cap `10^9`
+    - **Notes:** Runaway-expansion guard across batches
+  - **Native memory per sandbox batch:**
+    - **Value:** `64 MiB`
+    - **Notes:** `alien-eval` enforces depth and count only (no step meter)
+  - **Sandbox AST node budgets (`xa-jit-sandbox`):**
+    - **Value:** `<= 10,000` pre-macro, `<= 20,000` post-macro
+    - **Notes:** Plus `<= 64` `or`-branches in `match`
 
 ### Post-Expansion Pruning & Cross-Unit `.xao` Macros
 
@@ -2166,21 +2477,45 @@ Additional `apply` and profiling rules:
 
 Keys are compared first by **kind rank**, then ordered within the kind:
 
-| Rank | Kind | Within-Kind Ordering |
-|---:|---|---|
-| `0` | Integers (fixnum & BigInt) | Numerically ascending |
-| `1` | `f64` | Numerically ascending, with every `NaN` last (`-0.0` and `0.0` are the same top-level map key; inside compound keys `-0.0` orders before `0.0`) |
-| `2` | Strings | Bytewise (UTF-8 byte order; shorter prefix first) |
-| `3` | Symbols | Bytewise by symbol name |
-| `4` | `nil` | Singleton |
-| `5` | Pairs / lists | Lexicographically (`car`, then `cdr`; e.g., `nil < (1 2) < (1 2 3) < (1 3)`, shorter list first) |
-| `6` | Flat vectors (`vec`) | By length, then element-wise |
-| `7` | Maps (`map`) | By size, then by their own sorted `map-keys`, then by values in that key order |
-| `8` | Slices (`slice`) | Bytewise |
-| `9` | `i64-vec` | By length, then element-wise numerically |
-| `10` | Other handles (PIDs, closures, futures, etc.) | Bytewise by printed form (`#<pid:0.1>`, `#<fn>`, `#<future>`) |
-| `11` | `f64-vec` | By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality) |
-| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L948) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
+- **`0`:**
+  - **Kind:** Integers (fixnum & BigInt)
+  - **Within-Kind Ordering:** Numerically ascending
+- **`1`:**
+  - **Kind:** `f64`
+  - **Within-Kind Ordering:** Numerically ascending, with every `NaN` last (`-0.0` and `0.0` are the same top-level map key; inside compound keys `-0.0` orders before `0.0`)
+- **`2`:**
+  - **Kind:** Strings
+  - **Within-Kind Ordering:** Bytewise (UTF-8 byte order; shorter prefix first)
+- **`3`:**
+  - **Kind:** Symbols
+  - **Within-Kind Ordering:** Bytewise by symbol name
+- **`4`:**
+  - **Kind:** `nil`
+  - **Within-Kind Ordering:** Singleton
+- **`5`:**
+  - **Kind:** Pairs / lists
+  - **Within-Kind Ordering:** Lexicographically (`car`, then `cdr`; e.g., `nil < (1 2) < (1 2 3) < (1 3)`, shorter list first)
+- **`6`:**
+  - **Kind:** Flat vectors (`vec`)
+  - **Within-Kind Ordering:** By length, then element-wise
+- **`7`:**
+  - **Kind:** Maps (`map`)
+  - **Within-Kind Ordering:** By size, then by their own sorted `map-keys`, then by values in that key order
+- **`8`:**
+  - **Kind:** Slices (`slice`)
+  - **Within-Kind Ordering:** Bytewise
+- **`9`:**
+  - **Kind:** `i64-vec`
+  - **Within-Kind Ordering:** By length, then element-wise numerically
+- **`10`:**
+  - **Kind:** Other handles (PIDs, closures, futures, etc.)
+  - **Within-Kind Ordering:** Bytewise by printed form (`#<pid:0.1>`, `#<fn>`, `#<future>`)
+- **`11`:**
+  - **Kind:** `f64-vec`
+  - **Within-Kind Ordering:** By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality)
+- **`12–14`:**
+  - **Kind:** Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`)
+  - **Within-Kind Ordering:** Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L948) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically)
 
 > **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind (including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`) has a strict total order.
 
