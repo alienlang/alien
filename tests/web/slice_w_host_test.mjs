@@ -1784,6 +1784,44 @@ test("static: OSS hygiene (no em/en dashes, banned terms, only public example UR
     ok(!/https?:\/\/(?!example\.com|ex\.test|alienlang\.github\.io|127\.0\.0\.1)[a-z0-9.-]+/i.test(s), f + ": unexpected absolute URL");
   }
 });
+test("wave16b red-team: same-patch create+delete, delete+recreate, native throw destroy, host teardown", async () => {
+  const r = await booted();
+  const rec = r.host.rec;
+  // 1. Same-patch create + delete of detached node must NOT crash publish() with create(undefined)
+  const p1 = R.prepare({ reset: true, viewEpoch: 1, frameSeq: 1, ops: [
+    { op: 1, id: 1, kind: 1 }, { op: 2, id: 1 },
+    { op: 1, id: 99, kind: 1 }, { op: 5, id: 99 },
+  ] }, rec.committed, []);
+  rec.publish(p1);
+  ok(rec.els.has(1) && !rec.els.has(99), "detached create+delete leaves no dangling cr entry");
+  // 2. Same-patch delete + recreate of live committed node must reject fail-closed
+  const p2 = R.prepare({ reset: false, viewEpoch: 2, frameSeq: 2, ops: [
+    { op: 1, id: 2, kind: 1 }, { op: 7, parent: 1, child: 2, index: 0 },
+  ] }, rec.committed, []);
+  rec.publish(p2);
+  let threw = false;
+  try {
+    R.prepare({ reset: false, viewEpoch: 3, frameSeq: 3, ops: [
+      { op: 4, parent: 1, child: 2 }, { op: 5, id: 2 }, { op: 1, id: 2, kind: 1 },
+    ] }, rec.committed, []);
+  } catch { threw = true; }
+  ok(threw, "same-patch delete+recreate of live committed node rejected");
+  // 3. Native view throwing in updateConfig still invokes destroy()
+  let destroyed = 0;
+  const reg = { view: () => ({ create: () => ({ el: r.host.doc.createElement("div"), updateConfig() { throw new Error("boom"); }, setFrame() {}, destroy() { destroyed++; } }) }) };
+  const recN = new R.Reconciler({ doc: r.host.doc, mount: r.host.doc.createElement("div"), win: r.host.win, registry: reg, cb: r.host });
+  recN.publish(R.prepare({ reset: true, viewEpoch: 1, frameSeq: 1, ops: [
+    { op: 1, id: 1, kind: 12 }, { op: 9, id: 1, prop: 108, str: "test.v" }, { op: 2, id: 1 },
+  ] }, recN.committed, []));
+  ok(destroyed === 1, "native mount throw still invokes destroy()");
+  // 4. AlienWebHost.viewport() is no-op after destroy() and ac is aborted
+  r.host.ac = new AbortController();
+  r.host.destroy();
+  ok(r.host.ac.signal.aborted === true, "destroy() aborts ac");
+  const qBefore = r.host.queue.length;
+  r.host.viewport();
+  ok(r.host.queue.length === qBefore, "viewport() after destroy() does not enqueue");
+});
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {
   let t9 = 0, t6 = 0;
   for (const f of CORE) {
