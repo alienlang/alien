@@ -985,10 +985,10 @@
     dst
     (st-emit-8-groups (st-emit-tail-grp dst pos 4) (fx+ pos 52) (fx- k 1))))
 
-;; Builds a valid 2,053-group VP8L WebP at exact cap (over=0 -> 272 + 8,388,336 = 8,388,608 entries)
-;; or +2 over cap (over=1 -> 8,388,610 entries) to test classify-webp end-to-end on both sides of the cap.
+;; Builds a complete, valid 184x184 2,053-group VP8L WebP (including all 33,856 main-image pixels!) at exact cap
+;; (over=0 -> 272 + 8,388,336 = 8,388,608 entries) or +2 over cap (over=1 -> 8,388,610 entries).
 (def- st-mk-cap-webp ((over i64)) -> str
-  (let* (((v0 !u8-vec) (u8-vec-make 142000 0))
+  (let* (((v0 !u8-vec) (u8-vec-make 160000 0))
          ((v1 !u8-vec) (st-put-bits (st-put-bits v0 0 47 8) 8 2998455 32))
          ((v2 !u8-vec) (st-put-bits v1 40 4 7))
          ;; Entropy G tree (256 syms len 8 -> 256 entries) + R tree (16 syms len 4 -> 16 entries) + B/A/D singletons
@@ -1003,7 +1003,10 @@
          ((v9 !u8-vec) (st-emit-8-groups v8 (fx+ pg1 416) 66))
          (pg2 (fx+ (fx+ pg1 416) (fx* 66 52)))
          ((v10 !u8-vec) (st-emit-tail-grp v9 pg2 over))
-         (tot-b (fxshr (fx+ (fx+ pg2 (if (fx= over 1) 28 20)) 7) 3))
+         ;; Exact main-image pixel payload bits (every G/R/B/A sym 0 encodes as 0 bit: 16 px/tile ->
+         ;; 1,985+66+63=2,114 tiles x 4b/px + 1 tile (grp 1985) x 3b/px + 1 tile (grp 2052) x over b/px = 135,344 + 16*over zero bits!)
+         (pix-bits (fx+ 135344 (fx* 16 over)))
+         (tot-b (fxshr (fx+ (fx+ (fx+ pg2 (if (fx= over 1) 28 20)) pix-bits) 7) 3))
          (even-b (if (fx= (fxand tot-b 1) 1) (fx+ tot-b 1) tot-b)))
     (cat "RIFF" (bytes-u32 (fx+ 12 even-b)) "WEBPVP8L" (bytes-u32 tot-b) (bytes-from-tvec v10 0 even-b))))
 
