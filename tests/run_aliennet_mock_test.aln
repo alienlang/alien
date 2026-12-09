@@ -779,13 +779,37 @@
                         (has (wp/wasmportstate-handles (wp/wasmportresult-port p-sb)) hid-p)
                         (not (equal (abi/netoutcome-code (wp/wasmportresult-outcome p-poll)) "ERR_PERM"))))))))
 
-;; Run CR2 mock regressions: 20 sequential K7 cycles, 1 MiB backpressure streaming, no direct
-;; body bypass, and FsOwnerLookup boot-id enforcement.
+;; Clone demo T2H policy granting browser slot 3 up to 3 redirects for K13 redirect tests.
+(def- make-redir-pol () -> prof/NetPolicy
+  (let* ((base (prof/os-net-demo-policy-t2h))
+         (g-redir (prof/make-netgrantspec 5 1 0 1 16 4 1 1 0 0 1 3 0 443 443 16 3
+                                          4194304 33554432 0 63 0 "" "*")))
+    (prof/make-netpolicy (prof/netpolicy-profile base) (prof/netpolicy-backend base)
+                         (prof/netpolicy-global-flags base) (prof/netpolicy-aosp1-digest base)
+                         (prof/netpolicy-ca-bundle-digest base) (prof/netpolicy-domains base)
+                         (prof/netpolicy-interfaces base) (prof/netpolicy-resolvers base)
+                         (prof/netpolicy-pinsets base) (prof/netpolicy-hostmap base)
+                         (cons g-redir (cdr (prof/netpolicy-grants base))))))
+
+;; Open n identical mock GET requests and return (cons final-state (cons first-out last-out)).
+(def- open-n-mock-reqs ((ms nm/MockNetState) (caller cs/NetCaller) (url str) (n i64)
+                        (first-out (? abi/NetOutcome)) (last-out (? abi/NetOutcome)))
+    -> (pair nm/MockNetState (pair (? abi/NetOutcome) (? abi/NetOutcome)))
+  (if (fx<= n 0)
+    (cons ms (cons first-out last-out))
+    (let* ((r (nm/os-net-mock-request ms caller 3 url "GET" nil "" 0))
+           (o (nm/mockstepresult-outcome r)))
+      (open-n-mock-reqs (nm/mockstepresult-state r) caller url (fx- n 1)
+                        (if (null first-out) o first-out) o))))
+
+;; Run CR2 mock regressions: 25 sequential K7 cycles, 1 MiB backpressure streaming, no direct
+;; body bypass, FsOwnerLookup boot-id enforcement, cross-origin K13 redirects, and unauthorized recv isolation.
 (def- run-cr2-mock-regress-suite () -> (vec i64) !io
   (let* ((pol (prof/os-net-demo-policy-t2h))
          (ca-dig (prof/netpolicy-ca-bundle-digest pol))
          (cid7 "0123456789abcdef0123456789abcdef")
          (browser (cs/make-netcaller 1 5 1))
+         (alienpic (cs/make-netcaller 1 6 1))
          (ms0 (nm/os-net-mock-seed-demo-t2h
                 (res/ok-val (nm/os-net-mock-boot 1 1000 pol (make-test-fs) nil nil (cs/net-boot-prereqs-ok)))
                 ca-dig "PHOTO7" cid7))
@@ -807,7 +831,52 @@
          (lk-bad (cdr (nm/os-net-mock-exec-fs-cmd ms0 (abi/FsOwnerLookup 999 6 1 101))))
          (lk-ok (cdr (nm/os-net-mock-exec-fs-cmd ms0 (abi/FsOwnerLookup 1 6 1 101))))
          (bad-denied (match lk-bad ((abi/FsOwned own _) (not own)) (_ nil)))
-         (ok-owned (match lk-ok ((abi/FsOwned own sid) (and own (fx= sid 1))) (_ nil))))
+         (ok-owned (match lk-ok ((abi/FsOwned own sid) (and own (fx= sid 1))) (_ nil)))
+         ;; 4. Cross-origin K13 redirect strips broker-owned headers and completes with status 200.
+         (pol-r (make-redir-pol))
+         (ms-r0 (nm/os-net-mock-seed-demo-t2h
+                  (res/ok-val (nm/os-net-mock-boot 1 1000 pol-r (make-test-fs) nil nil (cs/net-boot-prereqs-ok)))
+                  ca-dig "PHOTO7" cid7))
+         (tls-ot (nm/make-mocktlsidentity 13 ca-dig (list "other.example.com") "" t "http/1.1" nil t))
+         (r-xa (put (map) "GET /xredir"
+                    (nm/make-mockhttproute 302 (list (cons "location" "https://other.example.com/dest")) "" (nm/MOCK-FAULT-NONE))))
+         (r-xb (put (map) "GET /dest"
+                    (nm/make-mockhttproute 200 (list (cons "content-type" "text/plain")) "cross-origin-ok" (nm/MOCK-FAULT-NONE))))
+         (ms-x0 (nm/os-net-mock-add-vhost (nm/os-net-mock-add-vhost ms-r0 (nm/make-mockvhost "example.com" 443 tls-ex r-xa))
+                                          (nm/make-mockvhost "other.example.com" 443 tls-ot r-xb)))
+         (ms-x1 (nm/os-net-mock-add-dns ms-x0 "other.example.com"
+                                        (nm/make-mockdnsfixture (list "93.184.216.35") 60 nil nil)))
+         (rx-co (nm/os-net-mock-request ms-x1 browser 3 "https://example.com/xredir" "GET"
+                                        (list (cons "X-Custom" "drop-on-xorigin")) "" 2))
+         (ox-co (nm/mockstepresult-outcome rx-co))
+         (rcvd-co (if (is-ok-p ox-co)
+                    (mock-recv-all (nm/mockstepresult-state rx-co) browser
+                                   (abi/netoutcome-handle ox-co) (abi/netoutcome-handle-gen ox-co) "" 8)
+                    (cons (nm/mockstepresult-state rx-co) "")))
+         (room-co (core/net-ledger-conn-room (wp/wasmportstate-broker (nm/mocknetstate-port (car rcvd-co))) 3))
+         ;; 5. Unauthorized foreign os-net-mock-recv on a backpressured victim handle returns ERR_PERM
+         ;;    without pumping or mutating victim's rx-pending offset or buffer state.
+         (body512 (pow2-str "0123456789abcdef" 15))
+         (r-512 (put (map) "GET /512k" (nm/make-mockhttproute 200 nil body512 (nm/MOCK-FAULT-NONE))))
+         (ms-p0 (nm/os-net-mock-add-vhost ms0 (nm/make-mockvhost "example.com" 443 tls-ex r-512)))
+         (open9 (open-n-mock-reqs ms-p0 browser "https://example.com/512k" 9 nil nil))
+         (o-h1 (car (cdr open9)))
+         (o-h9 (cdr (cdr open9)))
+         (h1 (if (null o-h1) 0 (abi/netoutcome-handle o-h1)))
+         (g1 (if (null o-h1) 0 (abi/netoutcome-handle-gen o-h1)))
+         (h9 (if (null o-h9) 0 (abi/netoutcome-handle o-h9)))
+         (g9 (if (null o-h9) 0 (abi/netoutcome-handle-gen o-h9)))
+         (ms-freed (nm/mockstepresult-state (nm/os-net-mock-close (car open9) browser h1 g1)))
+         (off-pre (nm/mockrxpending-offset (get (nm/mocknetstate-rx-pending ms-freed) h9)))
+         (evil-r (nm/os-net-mock-recv ms-freed alienpic h9 g9 65536))
+         (off-post (nm/mockrxpending-offset (get (nm/mocknetstate-rx-pending (nm/mockstepresult-state evil-r)) h9)))
+         ;;    A wrong-boot caller (ERR_PRINCIPAL) and the owner's invalid max-bytes 0 (ERR_ARG) must not pump either.
+         (evil-b (nm/os-net-mock-recv (nm/mockstepresult-state evil-r) (cs/make-netcaller 2 5 1) h9 g9 65536))
+         (own-z (nm/os-net-mock-recv (nm/mockstepresult-state evil-b) browser h9 g9 0))
+         (off-post2 (nm/mockrxpending-offset (get (nm/mocknetstate-rx-pending (nm/mockstepresult-state own-z)) h9)))
+         (own-kick (nm/os-net-mock-recv (nm/mockstepresult-state own-z) browser h9 g9 65536))
+         (owner-rcvd (mock-recv-all (nm/mockstepresult-state own-kick) browser h9 g9
+                                    (nm/mockstepresult-bytes own-kick) 16)))
     (section "CR2 mock K7 retirement, 1 MiB backpressure & boot-id check"
              (list
                (ck "25 sequential mock GET -> close cycles (advancing clock) succeed and restore K7 room to 16"
@@ -820,7 +889,20 @@
                         (equal (cdr rcvd-1m) body1m)
                         (fx= room-1m 16)))
                (ck "mock FsOwnerLookup rejects wrong boot-id 999 and accepts current boot-id 1"
-                   (and bad-denied ok-owned))))))
+                   (and bad-denied ok-owned))
+               (ck "cross-origin K13 redirect strips broker headers, delivers 200 body and restores K7 room"
+                   (and (is-ok-p ox-co)
+                        (fx= (abi/netoutcome-status ox-co) 200)
+                        (equal (cdr rcvd-co) "cross-origin-ok")
+                        (fx= room-co 16)))
+               (ck "unauthorized foreign os-net-mock-recv fails ERR_PERM without pumping victim rx-pending"
+                   (and (equal (abi/netoutcome-code (nm/mockstepresult-outcome evil-r)) "ERR_PERM")
+                        (equal (abi/netoutcome-code (nm/mockstepresult-outcome evil-b)) "ERR_PRINCIPAL")
+                        (equal (abi/netoutcome-code (nm/mockstepresult-outcome own-z)) "ERR_ARG")
+                        (fx= off-pre 0)
+                        (fx= off-post 0)
+                        (fx= off-post2 0)
+                        (equal (cdr owner-rcvd) body512)))))))
 
 ;; Run CR3 browser-live regressions: lease expiry revalidation in b9-byob-plan (regular + 1-byte
 ;; probe) and quarantined flag propagation on early error returns in b9-head-commit.
@@ -972,6 +1054,30 @@
     "const bL1 = createNetBridge({ onByobPlan: () => (pL1++ === 0 ? 4 : 1), onChunk: (_id, d) => (pL1 > 1 ? { ok: false, code: 'broker-refused' } : { ok: true }) });\n"
     "const rL1 = await bL1.executeFetchCmd({ bridgeId: 17, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => new Response(mkBody([new Uint8Array([1,2,3,4]), new Uint8Array([5])]), { status: 200 }));\n"
     "assert(!rL1.ok && rL1.code === 'broker-refused' && bL1.bridges.size === 0, 'L1 probe propagates onChunk refusal');\n"
+    "// Zero-byte non-final BYOB read notifies onChunk to release planned view (no livelock).\n"
+    "let plannedZ = 0; let stallZ = 0; let seenZeroFalse = false; let scZ = 0;\n"
+    "const zBody = { getReader() { let k = 0; return { async read(v) { k++; if (k === 1) return { value: new Uint8Array(v.buffer, 0, 0), done: false }; v[0] = 42; return { value: new Uint8Array(v.buffer, 0, 1), done: true }; }, async cancel() {}, releaseLock() {} }; }, async cancel() {} };\n"
+    "const bZ = createNetBridge({ onByobPlan: (id) => { if (plannedZ > 0) { stallZ++; bZ.abortBridge(id); return 0; } plannedZ = 4; return 4; }, onChunk: (_id, d, done) => { if (d.byteLength === 0 && !done) seenZeroFalse = true; plannedZ = 0; return { ok: true }; }, onSettle: () => scZ++ });\n"
+    "const rZ = await bZ.executeFetchCmd({ bridgeId: 19, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: zBody }));\n"
+    "assert(rZ.ok && seenZeroFalse && stallZ === 0 && scZ === 1 && bZ.bridges.size === 0, '0-byte non-final BYOB read releases planned view');\n"
+    "// Zero-byte non-final probe read invokes onChunk and propagates broker refusal.\n"
+    "let pZ = 0; let probeChunkHit = false;\n"
+    "const zpBody = { getReader() { let k = 0; return { async read(v) { k++; if (k === 1) { v.set([1,2,3,4]); return { value: new Uint8Array(v.buffer, 0, 4), done: false }; } return { value: new Uint8Array(v.buffer, 0, 0), done: false }; }, async cancel() {}, releaseLock() {} }; }, async cancel() {} };\n"
+    "const bZp = createNetBridge({ onByobPlan: () => (pZ++ === 0 ? 4 : 1), onChunk: (_id, d, done) => { if (pZ > 1) { probeChunkHit = (d.byteLength === 0 && !done); return { ok: false, code: 'probe-zero-refused' }; } return { ok: true }; } });\n"
+    "const rZp = await bZp.executeFetchCmd({ bridgeId: 20, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: zpBody }));\n"
+    "assert(!rZp.ok && probeChunkHit && rZp.code === 'probe-zero-refused' && bZp.bridges.size === 0, '0-byte non-final probe calls onChunk');\n"
+    "// Zero-byte non-final read refused by onChunk cancels the reader and propagates the code.\n"
+    "let cancZr = 0;\n"
+    "const zrBody = { getReader() { let k = 0; return { async read(v) { k++; if (k === 1) return { value: new Uint8Array(v.buffer, 0, 0), done: false }; v[0] = 7; return { value: new Uint8Array(v.buffer, 0, 1), done: true }; }, async cancel() { cancZr++; }, releaseLock() {} }; }, async cancel() {} };\n"
+    "const bZr = createNetBridge({ onByobPlan: () => 4, onChunk: (_id, d, done) => (d.byteLength === 0 && !done ? { ok: false, code: 'zero-refused' } : { ok: true }) });\n"
+    "const rZr = await bZr.executeFetchCmd({ bridgeId: 21, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: zrBody }));\n"
+    "assert(!rZr.ok && rZr.code === 'zero-refused' && cancZr === 1 && bZr.bridges.size === 0, '0-byte non-final refusal cancels reader');\n"
+    "// A run of 2000 empty non-final reads still yields to timers, so a 5 ms abort stops the bridge first.\n"
+    "const eBody = { getReader() { let k = 0; return { async read(v) { k++; if (k <= 2000) return { value: new Uint8Array(v.buffer, 0, 0), done: false }; v[0] = 7; return { value: new Uint8Array(v.buffer, 0, 1), done: true }; }, async cancel() {}, releaseLock() {} }; }, async cancel() {} };\n"
+    "const bE = createNetBridge({ onByobPlan: () => 4, onChunk: () => ({ ok: true }) });\n"
+    "setTimeout(() => bE.abortBridge(22), 5);\n"
+    "const rE = await bE.executeFetchCmd({ bridgeId: 22, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: eBody }));\n"
+    "assert(!rE.ok && rE.code === 'cancelled' && bE.bridges.size === 0, 'endless 0-byte reads stay abortable');\n"
     "console.log('JS_BRIDGE_OK');\n"))
 
 ;; Build a small Alien driver that invokes chrome-strip-broker-headers on mixed-case Sec. 6.4 headers.
