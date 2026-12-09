@@ -1014,7 +1014,9 @@ static RtLtTuneResult rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEn
     uint64_t budget = cost > RT_LT_PLAIN_MAX_BUDGET_NS / RT_LT_PLAIN_BUDGET_SCALE
                           ? RT_LT_PLAIN_MAX_BUDGET_NS : cost * RT_LT_PLAIN_BUDGET_SCALE;
     uint64_t deadline = start + (budget > RT_LT_PLAIN_BUDGET_NS ? budget : RT_LT_PLAIN_BUDGET_NS);
-    float classic = rt_lt_measure_plain(st, bufs, e, a, b, out, NULL, deadline);
+    float classic = (key.tf32 && !st->cublas.cublasGemmEx)
+                        ? INFINITY
+                        : rt_lt_measure_plain(st, bufs, e, a, b, out, NULL, deadline);
     if (st->poisoned) return RT_LT_TUNE_SETTLED;
     rt_lt_search_plain(st, bufs, e, a, b, out, &top, &best, cost, deadline);
     if (!st->poisoned) e->prefer_classic = classic < best * 0.98f;
@@ -1524,14 +1526,17 @@ static int rt_lt_sym_plain(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot
 static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
                            int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc,
                            char *errbuf, size_t errsz) {
-    int sym = rt_lt_sym_plain(st, a, b, c, m, n, k, ta, tb, lda, ldb, ldc, errbuf, errsz);
-    if (sym != 0) return sym;
+    int tf32 = (st->tf32 && a && a->dtype == DT_F32) ? 1 : 0;
+    if (!tf32) {
+        int sym = rt_lt_sym_plain(st, a, b, c, m, n, k, ta, tb, lda, ldb, ldc, errbuf, errsz);
+        if (sym != 0) return sym;
+    }
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt || !lt->handle || !lt->plain_enabled || st->cu.is_mock ||
         !rt_lt_slot_fits(a, a->dtype, 0) || !rt_lt_slot_fits(b, a->dtype, 0) ||
         !rt_lt_slot_fits(c, a->dtype, 0)) return 0;
     RtLtKey key = {.m = m, .n = n, .k = k, .ta = ta, .tb = tb, .lda = lda, .ldb = ldb,
-                   .ldc = ldc, .dtype = a->dtype, .ep = RT_LT_NONE};
+                   .ldc = ldc, .dtype = a->dtype, .ep = RT_LT_NONE, .tf32 = tf32};
     RtLtEntry *oldest = NULL;
     RtLtEntry *hit = rt_lt_find_entry(lt->plain_entries, lt->n_plain_entries,
                                      RT_LT_PLAIN_CACHE_SIZE, key, &oldest);
@@ -2928,6 +2933,11 @@ static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, 
         return false;
     }
     key.dtype = a->dtype;
+    if (key.dtype == DT_F32) {
+        if (st->tf32) key.tf32 = 1;
+    } else {
+        key.tf32 = 0;
+    }
     key.lda = key.ta ? key.m : key.k;
     key.ldb = key.tb ? key.k : key.n;
     key.ldc = key.n;

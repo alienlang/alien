@@ -5415,7 +5415,7 @@ static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, char *errcode, char
         return -1;
     }
     RtLtKey key = {.m = (int)q->M, .n = (int)q->N, .k = (int)q->K, .ta = q->ta ? 1 : 0, .tb = q->tb ? 1 : 0,
-                   .ep = q->ep, .tf32 = dt == DT_F32 ? q->tf32 : 0};
+                   .ep = q->ep, .tf32 = dt == DT_F32 ? ((q->tf32 || st->tf32) ? 1 : 0) : 0};
     bool launched = false;
     char ec[64] = {0}, eb[256] = {0};
     int rc = lc

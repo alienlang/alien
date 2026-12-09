@@ -328,9 +328,9 @@
         (cons 'err (cons (cdr rz) st))
         (cons 'ok (erl/emit-op st (cat "FILL " (str dt) " " (str numel) " " (cdr rz)))))))
 
-  ;; Allocates an uninitialized GPU output buffer register via native ALLOC (zero memset overhead).
+  ;; Allocates an uninitialized GPU output buffer register via native ALLOC UNINIT (zero memset overhead).
   (def cuda-alloc-uninit ((dt sym) (numel i64) (st erl/LowerState)) -> (pair sym any)
-    (cons 'ok (erl/emit-op st (cat "ALLOC " (str dt) " " (str numel)))))
+    (cons 'ok (erl/emit-op st (cat "ALLOC " (str dt) " " (str numel) " UNINIT"))))
 
   ;; Launches copy-strided into an existing output register out-ref (handling rank-0 scalars as (1)).
   (def- cuda-copy-strided-into! ((sess rt/RtSession)
@@ -385,7 +385,8 @@
                                  (st erl/LowerState)) -> (pair sym any) (!io !fs !net !try)
     (if (half-dt-p dt)
       (cons 'ok (erl/emit-op st (ew/fmt-copy-strided in-ref in-off shape in-strides out-numel out-off out-strides)))
-      (let* ((full-cover (and (fx= out-off 0) (fx= (sh/shape-numel shape) out-numel)))
+      (let* ((full-cover (and (fx= out-off 0) (fx= (sh/shape-numel shape) out-numel)
+                              (equal out-strides (sh/shape-contiguous-strides shape))))
              (ra (if full-cover
                    (cuda-alloc-uninit dt out-numel st)
                    (cuda-alloc-zero dt out-numel st))))

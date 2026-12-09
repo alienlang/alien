@@ -18,6 +18,15 @@
   (let ((j (string-find hay needle i)))
     (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
+;; The guard pair and predicated Newton-Raphson step that must follow every SwishLN rsqrt.approx site, as header text.
+(def- nr-guard-block () -> str
+  (cat "  setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;\\n\"\n"
+       "    \"  setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;\\n\"\n"
+       "    \"  mul.f32 %ft0, %f_ssq, 0fBF000000;\\n\"\n"
+       "    \"  mul.f32 %ft1, %f_rstd, %f_rstd;\\n\"\n"
+       "    \"  fma.rn.f32 %ft0, %ft0, %ft1, 0f3FC00000;\\n\"\n"
+       "    \"  @%p_t0 mul.f32 %f_rstd, %f_rstd, %ft0;"))
+
 ;; Pins finite and non-subnormal ssq guards on every SwishLN forward NR rsqrt refinement.
 (def- ptx-nr-guard-pin! () -> bool (!io !fs-ro)
   (let* ((hdr (read-file "ext/ml/rt_cuda_swish_ln.h"))
@@ -26,6 +35,9 @@
             (and (fx> nr 0) (fx= (count-occ hdr "setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;" 0 0) nr)))
     (check! "SwishLN rsqrt NR guards subnormal ssq"
             (fx= (count-occ hdr "setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;" 0 0) nr))
+    (check! "SwishLN rsqrt NR guards sit right before the predicated NR step at every site"
+            (fx= (count-occ hdr (nr-guard-block) 0 0) nr))
+    (check! "SwishLN has no other rsqrt.approx site" (fx= (count-occ hdr "rsqrt.approx" 0 0) nr))
     (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins")
     t))
 
