@@ -510,7 +510,7 @@
          (ack-ok (sens/sensor-handle-power-ack (sens/sensorstepres-state on-ok) 1 1 100 1 1 1 t))
          (ack-dup (sens/sensor-handle-power-ack (sens/sensorstepres-state ack-ok) 1 1 100 1 1 1 t))
          (st-on (sens/sensorstepres-state ack-ok))
-         ;; Sol H8: admit capture -> revoke -> RENEW permit -> old capture ticket STILL permanently rejected!
+         ;; R H8: admit capture -> revoke -> RENEW permit -> old capture ticket STILL permanently rejected!
          (cap1 (sens/sensor-admit-capture st-on 600))
          (tkt1 (match cap1 ((res/Ok tk) tk) ((res/Err _) (sens/make-captureticket 0 0 nil))))
          (st-rev (sens/sensorstepres-state (sens/sensor-revoke-permit st-on)))
@@ -522,7 +522,7 @@
                     ((res/Ok tk2) (sens/sensor-deliver-frame st-ren (sens/captureticket-power-epoch tk2)
                                                              (sens/captureticket-permit-gen tk2) 620))
                     ((res/Err e) (res/Err e))))
-         ;; Sol H9: dead-man enters PWR-STOPPING with led-lit=t and 0 PowerLost until physical off confirmed!
+         ;; R H9: dead-man enters PWR-STOPPING with led-lit=t and 0 PowerLost until physical off confirmed!
          (dm-stop (sens/sensor-channel-died st-on 800000))
          (st-stop (sens/sensorstepres-state dm-stop))
          (dm-conf (sens/sensor-handle-power-off-observed st-stop 1 1 100 1 (sens/POWER-OFF-DEADMAN) 805000))
@@ -535,14 +535,14 @@
          (env1 (sens/make-sensorlaneenv 10 1 1 1 5 (sens/LANE-BODY-ACK) 1 0 100000))
          (rt1 (sens/sensor-lane-retransmit (list env1) 4 120000))
          (rt2 (sens/sensor-lane-retransmit (cdr rt1) 4 125000))
-         ;; Opus M5 + Sol M3: power-state rejects stale producer-inc, marks UNKNOWN on state=2, never records OFF on state=0
+         ;; R M5 + R M3: power-state rejects stale producer-inc, marks UNKNOWN on state=2, never records OFF on state=0
          (ps-bad-inc (sens/make-powerstatemsg 10 1 1 99 1 5 1 1 0))
          (ps-unk (sens/make-powerstatemsg 10 1 1 1 1 5 1 1 2))
          (ps-off (sens/make-powerstatemsg 10 1 1 1 1 5 1 1 0))
          (r-bad-inc (sens/sensor-check-power-state st-on ps-bad-inc 1 1))
          (r-unk (sens/sensor-check-power-state st-on ps-unk 1 1))
          (r-off (sens/sensor-check-power-state st-on ps-off 1 1))
-         ;; Opus M6 + Sol M3: speaker-flush requires gen == sp.gen, output-confined, AND flush-confirmed!
+         ;; R M6 + R M3: speaker-flush requires gen == sp.gen, output-confined, AND flush-confirmed!
          (sp-q (sens/speaker-init 1 3 5 t t 0 1 t))
          (sp-noc (sens/speaker-init 1 3 5 t t 0 1 nil))
          (sp-u (sens/speaker-init 1 3 5 t nil 0 1 t))
