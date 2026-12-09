@@ -4,7 +4,12 @@
 (import image_codec :as c)
 (import gif :as gif)
 (import gif_lzw :as lzw)
+(import webp_huffman :as wh)
+(import webp_pixels :as wp)
+(import webp_transform :as wt)
 (import webp_lossless :as webp)
+(import media_decode :as md)
+(import media_frame :as mf)
 (import bmp :as bmp)
 (import crypto :as crypto)
 
@@ -420,6 +425,311 @@
          (raster? (bmp/bmp-decode b32) 4 4 4 8 (cat r0 r1))
          (match (bmp/pnm-decode pnm) ((res/Ok im) (and (fx= (img/image-width im) 4) (fx= (img/image-height im) 4))) ((res/Err _) nil)))))
 
+;; Exhaustively verifies (fxshr (fx* a b) 5) == (fx/ (fx* a b) 32) across all 256 x 256 signed 8-bit pairs.
+(def- check-color-delta-all ((a i64) (b i64)) -> bool
+  (cond
+    ((fx> a 127) t)
+    ((fx> b 127) (check-color-delta-all (fx+ a 1) -128))
+    ((not (fx= (fxshr (fx* a b) 5) (fx/ (fx* a b) 32))) nil)
+    (t (check-color-delta-all a (fx+ b 1)))))
+
+;; Exhaustively verifies division-free clamp-mix half-diff across all d in [-255, 255].
+(def- check-half-diff-all ((d i64)) -> bool
+  (if (fx> d 255)
+    t
+    (let ((fast (fxshr (fx+ d (if (fx< d 0) 1 0)) 1))
+          (ref (if (fx< d 0) (fx- 0 (fx/ (fx- 0 d) 2)) (fx/ d 2))))
+      (if (fx= fast ref) (check-half-diff-all (fx+ d 1)) nil))))
+
+;; Builds a minimal singleton-pixel VP8L stream for arbitrary w x h (all pixels = (a, r, g, b)).
+(def- mk-vp8l-solid ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+  (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 64 0) 0 47 8) 8 (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))) 32))
+         ;; bit 40=0 (no transforms), bit 41=0 (no cache), bit 42=0 (no meta)
+         ((v1 !u8-vec) (put-bits v0 40 0 3))
+         ;; 5 simple 1-symbol trees: G(g), R(r), B(b), A(a), D(0) -> 11 + 11 + 11 + 11 + 4 = 48 bits
+         ((v2 !u8-vec) (put-bits v1 43 (fxor 5 (fxshl g 3)) 11))
+         ((v3 !u8-vec) (put-bits v2 54 (fxor 5 (fxshl r 3)) 11))
+         ((v4 !u8-vec) (put-bits v3 65 (fxor 5 (fxshl b 3)) 11))
+         ((v5 !u8-vec) (put-bits v4 76 (fxor 5 (fxshl a 3)) 11))
+         (v6 (put-bits v5 87 1 4)))
+    (vp8l-wrap v6 91)))
+
+;; Builds a 1x1 VP8L stream with a 2-entry color-indexing palette (tests palette cap 256 independent of output max-pixels=1).
+(def- mk-vp8l-1x1-pal2 () -> str
+  (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 64 0) 0 47 8) 8 (fxshl 1 28) 32))
+         ;; bit 40=1 (has transform), bits 41..42=3 (color-indexing), bits 43..50=1 (pal_n = 2 -> bundle_bits=3)
+         ((v1 !u8-vec) (put-bits v0 40 (fxor 1 (fxor (fxshl 3 1) (fxshl 1 3))) 11))
+         ;; Palette sub-image (2x1): bit 51=0 (no cache), simple 1-sym trees G=10, R=20, B=30, A=255, D=0 -> 48 bits at 52..99
+         ((v2 !u8-vec) (put-bits v1 51 0 1))
+         ((v3 !u8-vec) (put-bits v2 52 (fxor 5 (fxshl 10 3)) 11))
+         ((v4 !u8-vec) (put-bits v3 63 (fxor 5 (fxshl 20 3)) 11))
+         ((v5 !u8-vec) (put-bits v4 74 (fxor 5 (fxshl 30 3)) 11))
+         ((v6 !u8-vec) (put-bits v5 85 (fxor 5 (fxshl 255 3)) 11))
+         ((v7 !u8-vec) (put-bits v6 96 1 4))
+         ;; bit 100=0 (no more transforms), bit 101=0 (no cache), bit 102=0 (no meta)
+         ((v8 !u8-vec) (put-bits v7 100 0 3))
+         ;; Main 1x1 bundled pixel: G=0 (index 0 -> palette entry 0 = (20,10,30,255)), R=0, B=0, A=255, D=0
+         ((v9 !u8-vec) (put-bits v8 103 1 4))
+         ((v10 !u8-vec) (put-bits v9 107 1 4))
+         ((v11 !u8-vec) (put-bits v10 111 1 4))
+         ((v12 !u8-vec) (put-bits v11 115 (fxor 5 (fxshl 255 3)) 11))
+         (v13 (put-bits v12 126 1 4)))
+    (vp8l-wrap v13 130)))
+
+;; Builds a 2x1 VP8L stream with 17-entry unbundled palette (bundle_bits=0) and pixel green indices 17 and 255 (both OOB -> 0x00000000).
+(def- mk-vp8l-pal17-oob () -> str
+  (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 64 0) 0 47 8) 8 (fxor 1 (fxshl 1 28)) 32))
+         ;; bit 40=1 (transform), bits 41..42=3 (palette), bits 43..50=16 (pal_n=17 -> bundle_bits=0)
+         ((v1 !u8-vec) (put-bits v0 40 (fxor 1 (fxor (fxshl 3 1) (fxshl 16 3))) 11))
+         ;; Palette 17x1: no cache (0), solid delta (1,2,3,255)
+         ((v2 !u8-vec) (put-bits v1 51 0 1))
+         ((v3 !u8-vec) (put-bits v2 52 (fxor 5 (fxshl 2 3)) 11))
+         ((v4 !u8-vec) (put-bits v3 63 (fxor 5 (fxshl 1 3)) 11))
+         ((v5 !u8-vec) (put-bits v4 74 (fxor 5 (fxshl 3 3)) 11))
+         ((v6 !u8-vec) (put-bits v5 85 (fxor 5 (fxshl 255 3)) 11))
+         ((v7 !u8-vec) (put-bits v6 96 1 4))
+         ;; End transforms (0), no cache (0), no meta (0)
+         ((v8 !u8-vec) (put-bits v7 100 0 3))
+         ;; Main 2x1: G simple 2-sym (17, 255): flags=3 (2 syms, first is 8-bit) -> 1(simple) + 3(flags=11b) + 17(8b) + 255(8b) = 19 bits at 103..121
+         ((v9 !u8-vec) (put-bits v8 103 (fxor 7 (fxor (fxshl 17 3) (fxshl 255 11))) 19))
+         ;; R=0, B=0, A=255, D=0 -> 4+4+11+4 = 23 bits at 122..144
+         ((v10 !u8-vec) (put-bits v9 122 1 4))
+         ((v11 !u8-vec) (put-bits v10 126 1 4))
+         ((v12 !u8-vec) (put-bits v11 130 (fxor 5 (fxshl 255 3)) 11))
+         ((v13 !u8-vec) (put-bits v12 141 1 4))
+         ;; 2 pixels: bit 0 -> sym 17 (OOB), bit 1 -> sym 255 (OOB) -> bits 10b = 2 at 145..146
+         (v14 (put-bits v13 145 2 2)))
+    (vp8l-wrap v14 147)))
+
+;; Builds a 3x2 VP8L stream with predictor transform (mode in 0..13) where row 0 is (20,40,60,255), (80,100,120,255), (140,160,180,255)
+;; and row 1 col 0 is (50,70,90,255) (residual (30,30,30,0)), row 1 col 1..2 residuals = (0,0,0,0), pinning x = w - 1 TR = out[y*w] = (50,70,90,255)!
+(def- check-rightmost-tr ((mode i64) (want-r i64) (want-g i64) (want-b i64)) -> bool
+  (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 128 0) 0 47 8) 8 (fxor 2 (fxor (fxshl 1 14) (fxshl 1 28))) 32))
+         ;; Transform: predictor (kind=0), size_bits=0 (shift=2 -> 1x1 tile), tile pixel = (0, 0, mode, 0)
+         ((v1 !u8-vec) (put-bits v0 40 (fxor 1 (fxor (fxshl 0 1) (fxshl 0 3))) 6))
+         ;; Tile 1x1: no cache(0) at 46, simple G=mode, R=0, B=0, A=0, D=0 -> 11+4+4+4+4=27 bits at 47..73
+         ((v2 !u8-vec) (put-bits v1 46 0 1))
+         ((v3 !u8-vec) (put-bits v2 47 (fxor 5 (fxshl mode 3)) 11))
+         ((v4 !u8-vec) (put-bits v3 58 1 4))
+         ((v5 !u8-vec) (put-bits v4 62 1 4))
+         ((v6 !u8-vec) (put-bits v5 66 1 4))
+         ((v7 !u8-vec) (put-bits v6 70 1 4))
+         ;; End transforms(0), no cache(0), no meta(0) at 74..76
+         ((v8 !u8-vec) (put-bits v7 74 0 3))
+         ;; Main 3x2 residuals: use simple 2-sym trees for G=(0, 30), R=(0, 20), B=(0, 60), A=0, D=0!
+         ;; Wait: pixel (0,0) = pred(0,0,0,255) + res(20,30,60,0) = (20,30,60,255)
+         ;; pixel (1,0) = pred(20,30,60,255) + res(20,30,60,0) = (40,60,120,255)
+         ;; pixel (2,0) = pred(40,60,120,255) + res(20,30,60,0) = (60,90,180,255)
+         ;; pixel (0,1) = pred(20,30,60,255) + res(20,30,60,0) = (40,60,120,255)  <-- TR for (2,1)!
+         ;; pixel (1,1) = pred + res(0,0,0,0)
+         ;; pixel (2,1) = pred(L=(1,1), T=(2,0)=(60,90,180,255), TL=(1,0)=(40,60,120,255), TR=(0,1)=(40,60,120,255)) + res(0,0,0,0)!
+         ;; Wait: make (0,1) distinct from (1,0): give (0,1) res=(0,30,0,0) -> (0,1)=(20,60,60,255) while (1,0)=(40,60,120,255) & (2,0)=(60,90,180,255)!
+         ;; G 2-sym (0,30): 7 | (0<<3) | (30<<11) at 77..95 (19b)
+         ;; R 2-sym (0,20): 7 | (0<<3) | (20<<11) at 96..114 (19b)
+         ;; B 2-sym (0,60): 7 | (0<<3) | (60<<11) at 115..133 (19b)
+         ;; A 1-sym (0): 1 at 134..137 (4b); D 1-sym (0): 1 at 138..141 (4b)
+         ((v9 !u8-vec) (put-bits v8 77 (fxor 7 (fxor (fxshl 0 3) (fxshl 30 11))) 19))
+         ((v10 !u8-vec) (put-bits v9 96 (fxor 7 (fxor (fxshl 0 3) (fxshl 20 11))) 19))
+         ((v11 !u8-vec) (put-bits v10 115 (fxor 7 (fxor (fxshl 0 3) (fxshl 60 11))) 19))
+         ((v12 !u8-vec) (put-bits v11 134 1 4))
+         ((v13 !u8-vec) (put-bits v12 138 1 4))
+         ;; 6 pixels x 3 bits (g-bit, r-bit, b-bit):
+         ;; px0=(1,1,1)=7, px1=(1,1,1)=7, px2=(1,1,1)=7, px3=(1,0,0)=1, px4=(0,0,0)=0, px5=(0,0,0)=0
+         (bits18 (fxor 7 (fxor (fxshl 7 3) (fxor (fxshl 7 6) (fxshl 1 9)))))
+         (v14 (put-bits v13 142 bits18 18))
+         (raw (vp8l-wrap v14 160)))
+    (match (webp/webp-lossless-decode raw)
+      ((res/Err _) nil)
+      ((res/Ok im)
+       (and (fx= (img/image-sample-at im 2 1 0) want-r)
+            (fx= (img/image-sample-at im 2 1 1) want-g)
+            (fx= (img/image-sample-at im 2 1 2) want-b)
+            (fx= (img/image-sample-at im 2 1 3) 255))))))
+
+;; Tests RFC 9649 Section 3.6.2.3 color-cache zero-reinsertion: populate slot 0 with nonzero pixel, read untouched
+;; slot 1 (0x00000000), which reinserts 0 at hash(0)=0, then read slot 0 and verify it is now 0x00000000!
+(def- check-cache-zero-reinsert () -> bool
+  (let* (;; Find a pixel (r=1, g=g0, b=0, a=0) whose 1-bit cache hash is 0!
+         ;; argb = (1 << 16) | (g0 << 8): for g0=11, argb = 65536 + 2816 = 68352.
+         ;; (68352 * 506832829) & 0xFFFFFFFF = 34643037527808 & 0xFFFFFFFF = 1699268608 -> >> 31 = 0!
+         (argb0 (fxor (fxshl 1 16) (fxshl 12 8)))
+         (lo0 (fx* (fxand argb0 65535) 506832829))
+         (hi0 (fxshl (fxand (fx* (fxand (fxshr argb0 16) 65535) 506832829) 65535) 16))
+         (slot0 (fxshr (fxand (fx+ lo0 hi0) 4294967295) 31))
+         ;; 3x1 image, no transforms, cache_bits=1 (2 slots: sym 280 = slot 0, sym 281 = slot 1).
+         ;; Normal G tree (282 syms): len 1 for sym 12 (code 0), len 2 for sym 280 (code 10->rev 01=1) and sym 281 (code 11->rev 11=3)!
+         ;; cl alphabet order [17, 18, 0, 1, 2]: k=1 (5 entries): cl[17]=0, cl[18]=1, cl[0]=3, cl[1]=3, cl[2]=2!
+         ((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 128 0) 0 47 8) 8 (fxor 2 (fxshl 1 28)) 32))
+         ;; bit 40=0 (no transforms), bit 41=1 (cache), bits 42..45=1 (cb=1), bit 46=0 (no meta) -> 6 in 7 bits
+         ((v1 !u8-vec) (put-bits v0 40 6 7))
+         ;; G normal(0), k=1(4b -> 0001b -> 2 in 5 bits), cl[17]=0, cl[18]=1, cl[0]=3, cl[1]=3, cl[2]=2 (15 bits at 52..66)
+         ((v2 !u8-vec) (put-bits (put-bits v1 47 2 5) 52 (fxor (fxshl 1 3) (fxor (fxshl 3 6) (fxor (fxshl 3 9) (fxshl 2 12)))) 15))
+         ;; use_max_symbol=0 at bit 67. Lengths stream at bit 68:
+         ;; 12 zeros: cl18(0, 1b) + extra 1(7b) = 2 in 8b at 68..75
+         ;; sym 12 -> len 1: cl1(111b=7, 3b) at 76..78
+         ;; 267 zeros (syms 13..279): 138 (cl18+127) at 79..86 + 129 (cl18+118) at 87..94
+         ;; sym 280 -> len 2: cl2(01b=1, 2b) at 95..96; sym 281 -> len 2: cl2(01b=1, 2b) at 97..98
+         ((v3 !u8-vec) (put-bits v2 68 2 8))
+         ((v4 !u8-vec) (put-bits v3 76 7 3))
+         ((v5 !u8-vec) (put-bits v4 79 (fxshl 127 1) 8))
+         ((v6 !u8-vec) (put-bits v5 87 (fxshl 118 1) 8))
+         ((v7 !u8-vec) (put-bits v6 95 1 2))
+         ((v8 !u8-vec) (put-bits v7 97 1 2))
+         ;; R=1 (simple 1-bit: 1|00|1 = 9 in 4b), B=0 (1 in 4b), A=0 (1 in 4b), D=0 (1 in 4b) at 99..114
+         ((v9 !u8-vec) (put-bits v8 99 (fxor 9 (fxor (fxshl 1 4) (fxor (fxshl 1 8) (fxshl 1 12)))) 16))
+         ;; 3 pixels at bit 115:
+         ;;   px0 = sym 12 (code 0, 1b) -> literal (1, 12, 0, 0), stored in cache[0]!
+         ;;   px1 = sym 281 (code 11b=3, 2b) -> cache[1]=0, reinserted at hash(0)=0 -> overwrites cache[0] with 0!
+         ;;   px2 = sym 280 (code 01b=1, 2b) -> reads cache[0], MUST be 0 (not (1,12,0,0))!
+         (v10 (put-bits v9 115 14 5))
+         ;; Test BOTH tail path (120b) AND fast-path (padded with 256 extra trailing bits -> p <= end - 128)!
+         (raw-tail (vp8l-wrap v10 120))
+         (raw-fast (vp8l-wrap v10 384))
+         (want (ok (crypto/hex-decode "010c00000000000000000000"))))
+    (and (fx= slot0 0)
+         (raster? (webp/webp-lossless-decode raw-tail) 3 1 4 8 want)
+         (raster? (webp/webp-lossless-decode raw-fast) 3 1 4 8 want))))
+
+;; Explicit hand-packed fast-path (padded with > 128 trailing bits -> p <= end - 128!) multi-group LZ77 edge tests:
+;; (a) 8x4 (exact 4x4 tile height multiple, shift=2, 2 groups) with dist=3 periodic overlap, exact tile boundary
+;;     landing (x=4), exact row landing (x=8), multi-row jump (len=18), and final-token match at i==32 (y==height)!
+;; (b) Fast-path invalid match rejections (dist > i and len > n - i) returning exact status -10 ("webp: invalid backward reference").
+(def- check-fast-match-edges () -> bool
+  (let* (;; Build 8x4 VP8L pixel stream directly via decode-pixels-owned with 512 trailing padding bits (forces fast-lit-* & fast-match!).
+         ;; Header: no-cache(0), has-meta(1), prefix-bits-2=0(3b -> shift=2 -> 2x1 entropy tiles), meta-no-cache(0) -> bit 1=1 -> 2 in 6b at 0..5.
+         ;; Entropy 2x1: G 2-sym (0,1): simple(1), fl=1(2b), a=0(1b), b=1(8b) -> 19 in 12b at 6..17; R,B,A,D singletons(0): 4369 in 16b at 18..33;
+         ;;   2 entropy pixels: tile0=group0 (0), tile1=group1 (1) -> bits 10b=2 in 2b at 34..35.
+         ;; Group 0 (at bit 36): normal G tree with syms 1(len=2,code 00), 2(len=2,code 10->rev 01), 3(len=2,code 01->rev 10),
+         ;;   264(len_prefix=8 -> len=11..12, 3b -> wait: simpler! 4 syms all len 2: sym 1, sym 2, sym 3, sym 256+11=267 [len_p=11: eb=4 -> base=49? No:
+         ;;   len_prefix=1 -> len=2; len_prefix=3 -> len=4; len_prefix=6 -> len=9..12 (eb=2)!):
+         ;;   Use normal G tree with 4 syms of length 2: sym 1 (code 00=0), sym 2 (code 01->rev 10=2), sym 3 (code 10->rev 01=1), sym 262 (len_p=6, eb=2, len 9..12; code 11=3)!
+         ;;   Wait: cl alphabet for 4 syms of len 2: cl[17]=0, cl[18]=1 (code 0), cl[0]=2 (code 10->rev 01=1), cl[2]=2 (code 11=3) -> k=1 (5 cl entries: 0,1,2,0,2)!
+         ;;   Even simpler: 4-bit fixed cl[0..15]=4! Just write sym 0=0, 1=2, 2=2, 3=2, 4..261=0, 262=2 using cl18!
+         ;; Let's use 2-sym normal G for Group 0 & Group 1:
+         ;;   cl[17]=0, cl[18]=1 (code 0), cl[0]=2 (code 01=1), cl[1]=2 (code 11=3): k=0 (4 cl entries: 0,1,2,2)!
+         ;;   Group 0: sym 11 (len 1, code 0), sym 258 (len_p=2 -> len=3, len 1, code 1)!
+         ;;   Group 1: sym 22 (len 1, code 0), sym 265 (len_p=9 -> eb=3, base=17 -> len=17..24, len 1, code 1)!
+         ;;   D tree (both groups): simple 2-sym (1 [dist=1], 2 [dist=3? Wait: dcode=2->dist=1, dcode=3->dist=w-1=7, dcode=123->dist=3!]):
+         ;;     simple 2-sym (1, 122): dsym=1 -> dcode=2 -> dist=1; dsym=122? D alphabet is 0..39!
+         ;;     For dist=3 on w=8: dcode = 120 + 3 = 123! dcode 123 -> dsym=13 (eb=5: base = 3<<5 + 1 = 97, extra = 26 -> 123)!
+         ;;     So D simple 2-sym (1, 13): bit 0 -> dsym=1 (dcode=2 -> dist=1), bit 1 -> dsym=13 (+ 5b extra=26 -> dcode=123 -> dist=3)!
+         ;;   Check Group 0 (280 syms): 11 zeros (cl18+0: 8b), sym 11=1 (3:2b), 246 zeros (138+108: cl18+127 + cl18+97: 16b), sym 258=1 (3:2b), 21 zeros (cl18+10: 8b) = 36b!
+         ;;   Check Group 1 (280 syms): 22 zeros (cl18+11: 8b), sym 22=1 (3:2b), 242 zeros (138+104: cl18+127 + cl18+93: 16b), sym 265=1 (3:2b), 14 zeros (cl18+3: 8b) = 36b!
+         ((v0 !u8-vec) (u8-vec-make 160 0))
+         ((v1 !u8-vec) (put-bits (put-bits (put-bits v0 0 2 6) 6 19 12) 18 (fxor 4369 (fxshl 2 16)) 18))
+         ;; Group 0 G normal at 36: normal(0)+k=0(0:4b) + cl[0,1,2,2](12b) + use_max=0(1b) = 18b at 36..53
+         ((v2 !u8-vec) (put-bits (put-bits v1 36 0 5) 41 (fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 9))) 13))
+         ;; Group 0 G lens at 54..89 (36b): 0(8b), 3(2b), 254(8b), 194(8b), 3(2b), 20(8b)
+         ((v3 !u8-vec) (put-bits (put-bits (put-bits v2 54 0 8) 62 3 2) 64 (fxor 254 (fxshl 194 8)) 16))
+         ((v4 !u8-vec) (put-bits (put-bits v3 80 3 2) 82 20 8))
+         ;; Group 0 R=0, B=0, A=255, D=2-sym(1,13) at 90..120 (4+4+11+12 = 31b)
+         ((v5 !u8-vec) (put-bits (put-bits v4 90 (fxor 1 (fxor (fxshl 1 4) (fxshl (fxor 5 (fxshl 255 3)) 8))) 19) 109 (fxor 11 (fxshl 13 4)) 12))
+         ;; Group 1 G normal at 121: 18b header + 36b lens -> 121..174
+         ((v6 !u8-vec) (put-bits (put-bits v5 121 0 5) 126 (fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 9))) 13))
+         ((v7 !u8-vec) (put-bits (put-bits (put-bits v6 139 22 8) 147 3 2) 149 (fxor 254 (fxshl 184 8)) 16))
+         ((v8 !u8-vec) (put-bits (put-bits v7 165 3 2) 167 8 8))
+         ;; Group 1 R=0, B=0, A=255, D=2-sym(1,13) at 175..205 (31b)
+         ((v9 !u8-vec) (put-bits (put-bits v8 175 (fxor 1 (fxor (fxshl 1 4) (fxshl (fxor 5 (fxshl 255 3)) 8))) 19) 194 (fxor 11 (fxshl 13 4)) 12))
+         (v9-base (bytes-from-tvec v9 0 160))
+         ((v9a !u8-vec) (u8-vec-copy-str (u8-vec-make 160 0) 0 v9-base))
+         ((v9b !u8-vec) (u8-vec-copy-str (u8-vec-make 160 0) 0 v9-base))
+         ((v9c !u8-vec) (u8-vec-copy-str (u8-vec-make 160 0) 0 v9-base))
+         ;; Tokens for 8x4 = 32 pixels starting at bit 206 (with end=1280 -> > 1000 trailing bits, 100% inside fast-lit-gonly + fast-match!):
+         ((v10 !u8-vec) (put-bits (put-bits (put-bits v9a 206 2 8) 214 107 7) 221 855 10))
+         (s-ok (bytes-from-tvec v10 0 160))
+         (o-ok (wp/decode-pixels-owned (wh/make-bitinput s-ok 1280) 0 8 4 t 512 4096 8388608))
+         ;; Verify exact pixel values & completion cursor 231:
+         ;; px 0..3 = 11, px 4..7 = 22, px 8 = 11, px 9..11 (dist=3 from px 6,7,8) = 22, 22, 11,
+         ;; px 12..31 (dist=3 periodic from px 9,10,11 = 22, 22, 11): px 31 = px (9 + (31-9)%3) = px 10 = 22!
+         (p11 (wp/signed32-pixel (wp/pack-argb 255 0 11 0)))
+         (p22 (wp/signed32-pixel (wp/pack-argb 255 0 22 0)))
+         (ok-mg (and (fx= (i32-vec-len o-ok) 35)
+                     (fx= (i32-vec-ref o-ok 32) 0)
+                     (fx= (i32-vec-ref o-ok 33) 231)
+                     (fx= (i32-vec-ref o-ok 0) p11)
+                     (fx= (i32-vec-ref o-ok 3) p11)
+                     (fx= (i32-vec-ref o-ok 4) p22)
+                     (fx= (i32-vec-ref o-ok 8) p11)
+                     (fx= (i32-vec-ref o-ok 9) p22)
+                     (fx= (i32-vec-ref o-ok 11) p11)
+                     (fx= (i32-vec-ref o-ok 31) p22)))
+         ;; Invalid match inside fast-match: change final match len from 20 to 21 (extra=4 -> len > n - i) -> status == -10!
+         ((v-over !u8-vec) (put-bits (put-bits (put-bits v9b 206 2 8) 214 107 7) 221 (fxor 1 (fxor (fxshl 4 1) (fxor (fxshl 1 4) (fxshl 26 5)))) 10))
+         (o-over (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec v-over 0 160) 1280) 0 8 4 t 512 4096 8388608))
+         ;; Invalid dist > i inside fast-match: first token at i=0 is a match (bit 206 = 1, bit 207 = 0 -> dist=1 > i=0) -> status == -10!
+         ((v-dist !u8-vec) (put-bits v9c 206 1 2))
+         (o-dist (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec v-dist 0 160) 1280) 0 8 4 t 512 4096 8388608)))
+    (and ok-mg
+         (fx= (i32-vec-ref o-over 32) -10)
+         (fx= (i32-vec-ref o-dist 32) -10))))
+
+;; Tests Wave 7 regressions: read-bits 0..24, huff-lut compat, exhaustive arithmetic, rightmost-column predictors,
+;; unbundled OOB palette -> 0, 1x1 pal2 with max-pixels=1, 16 Mi-pixel opt-in vs 8 Mi-pixel default, and cache zero-reinsert.
+(def- vp8l-w7-regressions () -> bool
+  (let* (;; 1. read-bits 0..24 bounds, make-bitinput clamping, singleton exact-EOF vs past-EOF, huff-lut compat
+         (bi-ok (wh/make-bitinput "ABCD" 32))
+         (bi-cl (wh/make-bitinput "AB" 999))
+         (bi-neg (wh/make-bitinput "AB" -5))
+         (rb-ok (and (fx= (wh/bitinput-end bi-cl) 16)
+                     (fx= (wh/bitinput-end bi-neg) 0)
+                     (fx= (wh/read-bits bi-ok 0 -1) -1)
+                     (fx= (wh/read-bits bi-ok 0 0) 0)
+                     (fx= (wh/read-bits bi-ok 0 24) (fxor 65 (fxor (fxshl 66 8) (fxshl 67 16))))
+                     (fx= (wh/read-bits bi-ok 0 25) -1)))
+         ;; Singleton tree at exact EOF (p == end) succeeds; past EOF (p > end) fails; huff-lut returns empty vec!
+         (st-s (cat (bytes-byte 1) (bytes-byte 0)))
+         (st-bi (wh/make-bitinput st-s 4))
+         (st-h (car (ok (wh/read-tree st-bi 0 256))))
+         (sing-ok (and (fx= (i32-vec-len (wh/huff-lut st-h)) 0)
+                       (fx= (wh/read-symbol st-bi 4 st-h) (fxshl 4 12))
+                       (fx= (wh/read-symbol st-bi 5 st-h) -1)))
+         ;; Non-singleton 2-sym simple tree: huff-lut returns exact 512-entry 9-bit flat view!
+         (t2-s (cat (bytes-byte 3) (bytes-byte 7)))
+         (t2-h (car (ok (wh/read-tree (wh/make-bitinput t2-s 16) 0 256))))
+         (t2-lut (wh/huff-lut t2-h))
+         (lut-ok (and (fx= (i32-vec-len t2-lut) 512)
+                      (fx= (i32-vec-ref t2-lut 0) 1)
+                      (fx= (i32-vec-ref t2-lut 1) (fxor (fxshl 112 4) 1))))
+         ;; 2. Exhaustive color-delta (65536 pairs) and clamp-mix half-diff (511 values)
+         (math-ok (and (check-color-delta-all -128 -128) (check-half-diff-all -255)))
+         ;; 3. Unbundled 17-entry palette OOB indices 17 and 255 -> 0x00000000 transparent black
+         (z8 (ok (crypto/hex-decode "0000000000000000")))
+         (pal-oob-ok (raster? (webp/webp-lossless-decode (mk-vp8l-pal17-oob)) 2 1 4 8 z8))
+         ;; 4. Valid 1x1 2-color palette image succeeds with max-pixels = 1!
+         (lim1 (c/codec-limits 1 1 1 4 65536 1 512))
+         (p1x1 (ok (crypto/hex-decode "140a1eff")))
+         (pal1x1-ok (raster? (webp/webp-lossless-decode-opts (mk-vp8l-1x1-pal2) lim1) 1 1 4 8 p1x1))
+         ;; 5. 16 Mi-pixel opt-in vs 8 Mi-pixel default & non-widening of codec-limits / media_decode
+         (raw12m (mk-vp8l-solid 4032 3024 12 34 56 255))
+         (lim-clamp (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+         (non-widen-ok (and (fx= (c/codeclimits-max-pixels lim-clamp) 8388608)
+                            (fx= (c/codeclimits-max-bytes lim-clamp) 33554432)
+                            (match (webp/webp-lossless-decode raw12m) ((res/Err _) t) ((res/Ok _) nil))
+                            (match (md/decode-image-raster-limits-only raw12m (md/media-default-limits))
+                              ((res/Err _) t) ((res/Ok _) nil))
+                            (match (webp/webp-lossless-decode-opts raw12m (webp/webp-16mp-limits))
+                              ((res/Ok im)
+                               (and (fx= (img/image-width im) 4032) (fx= (img/image-height im) 3024)
+                                    (fx= (img/image-byte-at im 0) 12) (fx= (img/image-byte-at im 1) 34)
+                                    (fx= (img/image-byte-at im 2) 56) (fx= (img/image-byte-at im 3) 255)))
+                              ((res/Err _) nil))))
+         ;; 6. Edge shapes 1x1, 1x5, 5x1 roundtrip, rightmost-column TR predictor (modes 3, 5, 9, 10), & cache zero-reinsert
+         ;; For check-rightmost-tr: (0,0)=(20,30,60), (1,0)=(40,60,120), (2,0)=(60,90,180), (0,1)=(20,60,60) [TR for (2,1)!].
+         ;; Mode 3 (TR): (2,1) = (20,60,60). Mode 9 (avg(T, TR)): (2,1) = avg((60,90,180),(20,60,60)) = (40,75,120).
+         ;; Mode 5 (avg(avg(L,TR),T)): (1,1)=avg(avg((20,60,60),(60,90,180)),(40,60,120))=(40,67,120); (2,1)=avg(avg((40,67,120),(20,60,60)),(60,90,180))=(45,76,135).
+         ;; Mode 10 (avg(avg(L,TL),avg(T,TR))): (1,1)=avg(avg((20,60,60),(20,30,60)),avg((40,60,120),(60,90,180)))=(35,60,105);
+         ;;   (2,1)=avg(avg((35,60,105),(40,60,120)),avg((60,90,180),(20,60,60)))=(38,67,116).
+         (tr-ok (and (check-rightmost-tr 3 20 60 60)
+                     (check-rightmost-tr 9 40 75 120)
+                     (check-rightmost-tr 5 45 76 135)
+                     (check-rightmost-tr 10 38 67 116)
+                     (check-cache-zero-reinsert)
+                     (check-fast-match-edges)))
+         (sh-ok (and (match (webp/webp-lossless-decode (mk-vp8l-solid 1 1 9 8 7 255)) ((res/Ok im) (fx= (img/image-width im) 1)) ((res/Err _) nil))
+                     (match (webp/webp-lossless-decode (mk-vp8l-solid 1 5 9 8 7 255)) ((res/Ok im) (fx= (img/image-height im) 5)) ((res/Err _) nil))
+                     (match (webp/webp-lossless-decode (mk-vp8l-solid 5 1 9 8 7 255)) ((res/Ok im) (fx= (img/image-width im) 5)) ((res/Err _) nil)))))
+    (and rb-ok sing-ok lut-ok math-ok pal-oob-ok pal1x1-ok non-widen-ok tr-ok sh-ok)))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -434,4 +744,5 @@
         ((not (vp8l-color-transform)) "FAIL: VP8L color transform")
         ((not (vp8l-cache-and-2d)) "FAIL: VP8L color cache")
         ((not (chunked-encoders)) "FAIL: chunked image encoders")
+        ((not (vp8l-w7-regressions)) "FAIL: Wave 7 VP8L regressions")
         (t (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture)))))))
