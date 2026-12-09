@@ -1358,8 +1358,11 @@
          (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                       "examples/alienpic/mvc/test_alienpic_db.aln")))
-         (f39 (varlist-prim-e2e-suite root)))
-    (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))))))
+         (f39 (varlist-prim-e2e-suite root))
+         (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                      "tests/touch/test_touch_size_budgets.aln"))))
+    (+ f40 (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
