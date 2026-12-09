@@ -495,7 +495,8 @@ static bool dist_ring_sendrecv(int send_fd, const void *sbuf, size_t slen,
     return true;
 }
 
-static bool dist_normalize_host(const char *host, char *buf, size_t bufsz) {
+static bool dist_normalize_host(const char *host, char *buf, size_t bufsz, bool *out_bracketed) {
+    if (out_bracketed) *out_bracketed = false;
     if (!buf || bufsz < 2) return false;
     if (!host || !host[0]) {
         buf[0] = '\0';
@@ -514,11 +515,46 @@ static bool dist_normalize_host(const char *host, char *buf, size_t bufsz) {
         if (!has_colon) return false; /* RFC 3986 brackets apply only to IPv6 literals */
         memcpy(buf, host + 1, inner);
         buf[inner] = '\0';
+        if (out_bracketed) *out_bracketed = true;
         return true;
     }
     if (len >= bufsz || strchr(host, '[') != NULL || strchr(host, ']') != NULL) return false;
     memcpy(buf, host, len + 1);
     return true;
+}
+
+/* True for 0.0.0.0, :: and ::ffff:0.0.0.0, the addresses connect() silently turns into loopback. */
+static bool dist_sockaddr_is_unspec(const struct sockaddr *sa) {
+    if (!sa) return false;
+    if (sa->sa_family == AF_INET) return ((const struct sockaddr_in *)sa)->sin_addr.s_addr == htonl(INADDR_ANY);
+    if (sa->sa_family != AF_INET6) return false;
+    const struct in6_addr *a = &((const struct sockaddr_in6 *)sa)->sin6_addr;
+    if (IN6_IS_ADDR_UNSPECIFIED(a)) return true;
+    return IN6_IS_ADDR_V4MAPPED(a) && a->s6_addr[12] == 0 && a->s6_addr[13] == 0 && a->s6_addr[14] == 0 &&
+           a->s6_addr[15] == 0;
+}
+
+/* Classifies every numeric spelling getaddrinfo accepts (inet_aton forms such as "0" or "0x0", IPv4-mapped
+ * "::ffff:0.0.0.0", scope ids such as "::%1"): v6 for "::", v4 for 0.0.0.0 however written. */
+static void dist_host_is_unspec(const char *hbuf, bool *out_v4, bool *out_v6) {
+    if (out_v4) *out_v4 = false;
+    if (out_v6) *out_v6 = false;
+    if (!hbuf || !hbuf[0]) return;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(hbuf, NULL, &hints, &res) != 0 || !res) return;
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (!dist_sockaddr_is_unspec(ai->ai_addr)) continue;
+        if (ai->ai_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)ai->ai_addr)->sin6_addr)) {
+            if (out_v6) *out_v6 = true;
+        } else if (out_v4) {
+            *out_v4 = true;
+        }
+    }
+    freeaddrinfo(res);
 }
 
 static int dist_bind_addrlist(const struct addrinfo *res, bool dualstack_v6, int *out_err) {
@@ -552,15 +588,18 @@ static int dist_listen_tcp(const char *host, int port, int *out_port, char *errb
         return -1;
     }
     char hbuf[256];
-    if (!dist_normalize_host(host, hbuf, sizeof(hbuf))) {
+    bool bracketed = false;
+    if (!dist_normalize_host(host, hbuf, sizeof(hbuf), &bracketed)) {
         snprintf(errbuf, errsz, "invalid listen host: %s", host ? host : "");
         return -1;
     }
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", port);
 
-    bool wild_dual = (!hbuf[0] || strcmp(hbuf, "::") == 0 || strcmp(hbuf, "*") == 0);
-    bool wild_v4 = (strcmp(hbuf, "0.0.0.0") == 0);
+    bool unspec_v4 = false, unspec_v6 = false;
+    dist_host_is_unspec(hbuf, &unspec_v4, &unspec_v6);
+    bool wild_dual = (!hbuf[0] || unspec_v6 || strcmp(hbuf, "*") == 0);
+    bool wild_v4 = unspec_v4;
     int fd = -1;
     int last_err = 0;
     int last_gai = 0;
@@ -608,8 +647,9 @@ static int dist_listen_tcp(const char *host, int port, int *out_port, char *errb
     } else {
         struct addrinfo hints, *res = NULL;
         memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
+        hints.ai_family = bracketed ? AF_INET6 : AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
+        if (bracketed) hints.ai_flags = AI_NUMERICHOST;
         last_gai = getaddrinfo(hbuf, port_s, &hints, &res);
         if (last_gai == 0 && res) {
             fd = dist_bind_addrlist(res, false, &last_err);
@@ -684,8 +724,11 @@ static int dist_connect_retry(const char *host, int port, int64_t deadline, bool
     if (port < 1 || port > 65535) return -1;
 
     char hbuf[256];
-    if (!dist_normalize_host(host, hbuf, sizeof(hbuf))) return -1;
-    if (strcmp(hbuf, "*") == 0 || strcmp(hbuf, "::") == 0 || strcmp(hbuf, "0.0.0.0") == 0) {
+    bool bracketed = false;
+    if (!dist_normalize_host(host, hbuf, sizeof(hbuf), &bracketed)) return -1;
+    bool unspec_v4 = false, unspec_v6 = false;
+    dist_host_is_unspec(hbuf, &unspec_v4, &unspec_v6);
+    if (strcmp(hbuf, "*") == 0 || unspec_v4 || unspec_v6) {
         return -1; /* wildcard addresses are listen-only, not valid connect targets */
     }
     const char *target = hbuf[0] ? hbuf : "127.0.0.1";
@@ -694,8 +737,9 @@ static int dist_connect_retry(const char *host, int port, int64_t deadline, bool
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = bracketed ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    if (bracketed) hints.ai_flags = AI_NUMERICHOST;
     struct addrinfo *res = NULL;
     for (;;) {
         int gai = getaddrinfo(target, port_s, &hints, &res);
@@ -712,6 +756,12 @@ static int dist_connect_retry(const char *host, int port, int64_t deadline, bool
         sl.tv_sec = 0;
         sl.tv_nsec = (long)sleep_ms * 1000000L;
         nanosleep(&sl, NULL);
+    }
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (dist_sockaddr_is_unspec(ai->ai_addr)) {
+            freeaddrinfo(res);
+            return -1; /* a host that resolves to a wildcard address (any spelling or name) is listen-only */
+        }
     }
 
     for (;;) {
