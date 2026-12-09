@@ -27,7 +27,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [`f32` Gather-Dot, Best-First Beam & Compact-Code Primitives (`12`)](#f32-gather-dot-best-first-beam--compact-code-primitives-12)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
-  - [Packed 32-Wide AVX2 `u8-vec` (`11`)](#packed-32-wide-avx2-u8-vec-11)
+  - [Packed 32-Wide AVX2 `u8-vec` (`19`)](#packed-32-wide-avx2-u8-vec-19)
   - [Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)](#vectorized-analytics-filter-scatter--radix-kernels-15)
 - [5. Byte Scanners & Immutable Binary Operations](#5-byte-scanners--immutable-binary-operations)
   - [Checksums, JSON/Span Scanners & Packed-Vector Byte Casts (`16`)](#checksums-jsonspan-scanners--packed-vector-byte-casts-16)
@@ -477,7 +477,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L156):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1331)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1334)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L164):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1068,7 +1068,7 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Cap:** `pure`
   - **Description:** Sum of all lanes returning an **exact arbitrary-precision integer**.
 
-### Packed 32-Wide AVX2 `u8-vec` (`11`)
+### Packed 32-Wide AVX2 `u8-vec` (`19`)
 
 - **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1843):**
   - **Signature:** `(u8-vec-make n fill)`
@@ -1094,6 +1094,38 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!u8-vec`).
+- **`u8-vec-u16-at`:**
+  - **Signature:** `(u8-vec-u16-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 16-bit little-endian integer (`0..65535`) at byte offset `off` (`0 <= off <= len - 2`); borrows `!u8-vec` read-only and lowers inline on `-O1`/`-O2`.
+- **`u8-vec-u32-at`:**
+  - **Signature:** `(u8-vec-u32-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 32-bit little-endian integer (`0..4294967295`) at byte offset `off` (`0 <= off <= len - 4`); borrows `!u8-vec` read-only and lowers inline on `-O1`/`-O2`.
+- **`u8-vec-u56-at`:**
+  - **Signature:** `(u8-vec-u56-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
+- **`u8-vec-set-u16`:**
+  - **Signature:** `(u8-vec-set-u16 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 16 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 2`), updating affine `!u8-vec` in place (inlined with writable-flag threading) and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-set-u32`:**
+  - **Signature:** `(u8-vec-set-u32 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 32 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 4`), updating affine `!u8-vec` in place (inlined with writable-flag threading) and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-set-u56`:**
+  - **Signature:** `(u8-vec-set-u56 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 56 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte stores (never touching byte `off + 7`), updating affine `!u8-vec` in place and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-copy`:**
+  - **Signature:** `(u8-vec-copy dst dst-off src src-off count)`
+  - **Cap:** `pure`
+  - **Description:** Overlap-safe `memmove` copy of `count` bytes from `src[src-off..src-off+count)` into `dst[dst-off..dst-off+count)`, checking both spans up front. Supports affine in-place updates (including self-copy when `dst` and `src` name the same `!u8-vec`) and shared copy-first; empty spans with valid offsets return `dst` unchanged.
+- **`u8-vec-fill`:**
+  - **Signature:** `(u8-vec-fill dst off count byte)`
+  - **Cap:** `pure`
+  - **Description:** Fill `dst[off..off+count)` with the low 8 bits of fixnum `byte` via `memset`, checking receiver, bounds, and `byte` before returning on `count = 0`, copying, or writing. Updates affine `!u8-vec` in place and copies shared vectors first.
 - **`u8-vec-copy-str`:**
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
@@ -1185,7 +1217,7 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 ## 5. Byte Scanners & Immutable Binary Operations
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
-- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
+- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
 - **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
 Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
