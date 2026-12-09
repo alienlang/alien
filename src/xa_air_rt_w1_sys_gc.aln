@@ -1215,15 +1215,12 @@
 ;; without copying, minor GC skips them, actor spawn/send shares them zero-copy, and actor/lib teardown frees them.
 (def- xa-air-rt-w1s-los-routines ()
   '(
-    ;; Match rt_w2p_xf_map_bytes exactly so rt_w2p_xf_leaf_valid accepts promoted LOS slabs across actor sends.
+    ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64) so promoted slabs avoid 4x virtual
+    ;; address waste under RLIMIT_AS; rt_w2p_xf_leaf_valid accepts both this exact page size and rt_w2p_xf_map_bytes.
     (routine "rt_w1s_los_map_bytes" ((need i64)) -> (i64)
       (attrs noguard no-tc)
-      (let ((bytes i64 65536))
-        (while (and (u< bytes need) (u< bytes 16777216))
-          (set! bytes (shl bytes 2)))
-        (if (u>= bytes need) (ret bytes))
-        (let ((mask i64 (if (== (arch-id) 1) 16383 4095)))
-          (ret (and (+ need mask) (xor mask -1))))))
+      (let ((mask i64 (if (== (arch-id) 1) 16383 4095)))
+        (ret (and (+ need mask) (xor mask -1)))))
     ;; Register a fresh LOS slab m in tc's hold table (TC+69648): marked live during major GC, unmarked during minor GC
     ;; (charging actual object bytes to TC+69704/69712). Returns 1 on success, 0 on OOM.
     (routine "rt_w1s_los_reg" ((tc i64) (m i64) (totb i64) (is_maj i64)) -> (i64)

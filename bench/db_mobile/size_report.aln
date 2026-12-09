@@ -1,0 +1,324 @@
+#!/usr/bin/env alien-run
+;;; bench/db_mobile/size_report.aln -- Live size and per-module attribution report for AlienDB Mobile profiles
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md section 11.4). Zero external scripting dependencies.
+;;; Bounds-checked LEB128/section parser, imported-function index offset accounting, preflight [SKIP] reporting for
+;;; missing optional tools (gzip/objcopy), validated --opt, and leak-free temporary directory cleanup.
+;;; Usage: build/alien-run --lib-dir lib bench/db_mobile/size_report.aln [--out-json PATH] [--opt -O1|-O2]
+
+(import result :as res)
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Declare CLI options for the AlienDB Mobile size report tool.
+(def- sr-options ()
+  (list (list "out-json" 'str "-o" "" "Write structured size report JSON to this path")
+        (list "opt" 'str "" "-O1" "Compiler optimization level (-O1 or -O2)")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_core.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Bounds-checked unsigned LEB128 u32 reader (max 5 bytes / shift <= 28, never reads past end).
+(def- read-leb-loop ((b str) (p i64) (end i64) (shift i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+  (cond
+    ((fx>= p end) (res/Err "truncated LEB128"))
+    ((fx> shift 28) (res/Err "oversized u32 LEB128"))
+    (t (let* ((x (char-code-at b p))
+              (lo (fxand x 127)))
+         (if (and (fx= shift 28) (fx> lo 15))
+           (res/Err "u32 LEB128 overflow")
+           (let ((v (fxor acc (fxshl lo shift))))
+             (if (fx< x 128)
+               (res/Ok (cons v (fx+ p 1)))
+               (read-leb-loop b (fx+ p 1) end (fx+ shift 7) v))))))))
+
+;; Read bounded unsigned LEB128 u32 from b[p..end).
+(def- read-leb ((b str) (p i64) (end i64)) -> (res/Result (pair i64 i64) str)
+  (read-leb-loop b p end 0 0))
+
+;; Skip one import descriptor inside Wasm section 2; returns next offset or error.
+(def- skip-imp-desc ((b str) (p i64) (end i64) (kind i64)) -> (res/Result i64 str)
+  (cond
+    ((fx= kind 0) (match (read-leb b p end) ((res/Err e) (res/Err e)) ((res/Ok pr) (res/Ok (cdr pr)))))
+    ((fx= kind 1)
+     (if (fx>= (fx+ p 1) end)
+       (res/Err "truncated table import")
+       (let ((flags (char-code-at b (fx+ p 1))))
+         (match (read-leb b (fx+ p 2) end)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr1)
+            (if (fx= (fxand flags 1) 1)
+              (match (read-leb b (cdr pr1) end) ((res/Err e) (res/Err e)) ((res/Ok pr2) (res/Ok (cdr pr2))))
+              (res/Ok (cdr pr1))))))))
+    ((fx= kind 2)
+     (if (fx>= p end)
+       (res/Err "truncated mem import")
+       (let ((flags (char-code-at b p)))
+         (match (read-leb b (fx+ p 1) end)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr1)
+            (if (fx= (fxand flags 1) 1)
+              (match (read-leb b (cdr pr1) end) ((res/Err e) (res/Err e)) ((res/Ok pr2) (res/Ok (cdr pr2))))
+              (res/Ok (cdr pr1))))))))
+    ((fx= kind 3) (if (fx> (fx+ p 2) end) (res/Err "truncated global import") (res/Ok (fx+ p 2))))
+    (t (res/Err "unknown import kind"))))
+
+;; Count imported functions in section 2 so code-body indices align with name-section function indices.
+(def- count-imp-funcs-loop ((b str) (p i64) (end i64) (rem i64) (acc i64)) -> (res/Result i64 str)
+  (if (fx<= rem 0)
+    (res/Ok acc)
+    (match (read-leb b p end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mlen)
+       (let ((p1 (fx+ (cdr mlen) (car mlen))))
+         (if (fx> p1 end)
+           (res/Err "truncated import mod")
+           (match (read-leb b p1 end)
+             ((res/Err e) (res/Err e))
+             ((res/Ok nlen)
+              (let ((p2 (fx+ (cdr nlen) (car nlen))))
+                (if (fx>= p2 end)
+                  (res/Err "truncated import name")
+                  (let ((k (char-code-at b p2)))
+                    (match (skip-imp-desc b (fx+ p2 1) end k)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok p3)
+                       (count-imp-funcs-loop b p3 end (fx- rem 1) (if (fx= k 0) (fx+ acc 1) acc)))))))))))))))
+
+;; Count imported functions in Wasm section 2 payload (propagates parse errors via Result).
+(def- count-imp-funcs ((sec2 str)) -> (res/Result i64 str)
+  (let ((n (len sec2)))
+    (if (fx= n 0)
+      (res/Ok 0)
+      (match (read-leb sec2 0 n)
+        ((res/Err e) (res/Err e))
+        ((res/Ok cr) (count-imp-funcs-loop sec2 (cdr cr) n (car cr) 0))))))
+
+;; Collect section 2 (imports), section 10 (code), and custom "name" section bounds-checked.
+(def- scan-wasm-sections ((b str) (p i64) (n i64) (imp-s str) (code-s str) (name-s str)) -> (res/Result (pair str (pair str str)) str)
+  (if (fx>= p n)
+    (res/Ok (cons imp-s (cons code-s name-s)))
+    (let ((sid (char-code-at b p)))
+      (match (read-leb b (fx+ p 1) n)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sl)
+          (let* ((slen (car sl))
+                 (boff (cdr sl))
+                 (nxt (fx+ boff slen)))
+            (cond
+              ((or (fx< slen 0) (fx> nxt n))
+               (res/Err "truncated wasm section"))
+              ((fx= sid 2) (scan-wasm-sections b nxt n (sub b boff nxt) code-s name-s))
+              ((fx= sid 10) (scan-wasm-sections b nxt n imp-s (sub b boff nxt) name-s))
+              ((fx= sid 0)
+               (match (read-leb b boff nxt)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok nl)
+                   (let ((nend (fx+ (cdr nl) (car nl))))
+                     (cond
+                       ((fx> nend nxt)
+                        (res/Err "truncated custom section name"))
+                       ((equal (sub b (cdr nl) nend) "name")
+                        (scan-wasm-sections b nxt n imp-s code-s (sub b nend nxt)))
+                       (t (scan-wasm-sections b nxt n imp-s code-s name-s)))))))
+              (t (scan-wasm-sections b nxt n imp-s code-s name-s)))))))))
+
+;; Parse code-section body byte lengths into an index -> bytes map (offset by imp-cnt).
+(def- parse-code-bodies ((cs str) (p i64) (end i64) (i i64) (rem i64) (acc (map i64 i64)))
+    -> (res/Result (map i64 i64) str)
+  (if (fx<= rem 0)
+    (res/Ok acc)
+    (match (read-leb cs p end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bl)
+       (let ((nxt (fx+ (cdr bl) (car bl))))
+         (if (fx> nxt end)
+           (res/Err "truncated code body")
+           (parse-code-bodies cs nxt end (fx+ i 1) (fx- rem 1) (put acc i (car bl)))))))))
+
+;; Parse subsection 1 (function names) of a Wasm custom name section bounds-checked.
+(def- parse-fn-names-loop ((sub0 str) (p i64) (end i64) (rem i64) (acc (map i64 str)))
+    -> (res/Result (map i64 str) str)
+  (if (fx<= rem 0)
+    (res/Ok acc)
+    (match (read-leb sub0 p end)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ir)
+       (match (read-leb sub0 (cdr ir) end)
+         ((res/Err e) (res/Err e))
+         ((res/Ok nr)
+          (let ((nend (fx+ (cdr nr) (car nr))))
+            (if (fx> nend end)
+              (res/Err "truncated function name")
+              (parse-fn-names-loop sub0 nend end (fx- rem 1)
+                                   (put acc (car ir) (sub sub0 (cdr nr) nend)))))))))))
+
+;; Locate subsection 1 inside a Wasm custom name section bounds-checked.
+(def- parse-name-section ((ns str) (p i64) (n i64)) -> (map i64 str)
+  (if (fx>= p n)
+    (map)
+    (let ((subid (char-code-at ns p)))
+      (match (read-leb ns (fx+ p 1) n)
+        ((res/Err _) (map))
+        ((res/Ok sl)
+          (let ((nxt (fx+ (cdr sl) (car sl))))
+            (cond
+              ((fx> nxt n) (map))
+              ((fx= subid 1)
+               (let ((sub0 (sub ns (cdr sl) nxt)))
+                 (match (read-leb sub0 0 (len sub0))
+                   ((res/Err _) (map))
+                   ((res/Ok cr)
+                    (match (parse-fn-names-loop sub0 (cdr cr) (len sub0) (car cr) (map))
+                      ((res/Ok m) m)
+                      ((res/Err _) (map)))))))
+              (t (parse-name-section ns nxt n)))))))))
+
+;; Classify a Wasm function name into its module bucket (<runtime>, module prefix, or <other>).
+(def- module-bucket ((nm str)) -> str
+  (cond
+    ((or (s/starts-with nm "rt_") (s/starts-with nm "xa_") (s/starts-with nm "alien_") (s/starts-with nm "__"))
+     "<runtime>")
+    (t (let ((sl (s/index-of nm "/")))
+         (if (fx>= sl 0) (sub nm 0 sl) "<other>")))))
+
+;; Accumulate uncompressed code bytes by module bucket across all function indices.
+(def- attr-loop ((ks (list i64)) (szs (map i64 i64)) (nms (map i64 str)) (acc (map str i64))) -> (map str i64)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (sz (get szs k))
+           (nm (if (has nms k) (get nms k) ""))
+           (bkt (module-bucket nm))
+           (prev (if (has acc bkt) (get acc bkt) 0)))
+      (attr-loop (cdr ks) szs nms (put acc bkt (fx+ prev sz))))))
+
+;; Compute per-module code-body byte attribution from an unstripped Wasm binary (bounds-safe).
+(def- wasm-attribution ((raw str)) -> (map str i64)
+  (let ((n (len raw)))
+    (if (or (fx< n 8) (not (fx= (char-code-at raw 0) 0)) (not (string-eq-at raw 1 "asm")))
+      (map)
+      (match (scan-wasm-sections raw 8 n "" "" "")
+        ((res/Err _) (map))
+        ((res/Ok secs)
+         (match (count-imp-funcs (car secs))
+           ((res/Err _) (map))
+           ((res/Ok imp-cnt)
+            (let ((cs (car (cdr secs)))
+                  (ns (cdr (cdr secs))))
+              (if (equal cs "")
+                (map)
+                (match (read-leb cs 0 (len cs))
+                  ((res/Err _) (map))
+                  ((res/Ok cr)
+                   (match (parse-code-bodies cs (cdr cr) (len cs) imp-cnt (car cr) (map))
+                     ((res/Err _) (map))
+                     ((res/Ok szs)
+                      (let ((nms (if (equal ns "") (map) (parse-name-section ns 0 (len ns)))))
+                        (attr-loop (map-keys szs) szs nms (map))))))))))))))))
+
+;; Measure GNU gzip -9 -n compressed byte size of file path (returns -1 on failure).
+(def- gzip9-size ((path str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "gzip -9 -n -c -- \"$1\" | wc -c" "_" path) "")))
+    (if (not (fx= (at r 0) 0)) -1 (s/parse-int-strict (s/trim (at r 1))))))
+
+;; Measure one profile across wasm32 (stripped + named attribution) and aarch64-linux-android (.text + .data gzip).
+(def- measure-profile ((root str) (wd str) (prof str) (opt str) (has-gzip bool) (has-objcopy bool))
+    -> (res/Result (map str any) str) (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (wsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof ".aln"))))
+         (nsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof "_native.aln"))))
+         (wout (sh/path-join wd (cat "profile_" (cat prof ".wasm"))))
+         (wnamed (sh/path-join wd (cat "profile_" (cat prof "_named.wasm"))))
+         (aout (sh/path-join wd (cat "profile_" (cat prof "_a64.o"))))
+         (ablob (sh/path-join wd (cat "profile_" (cat prof "_a64.bin"))))
+         (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" opt "--lib"
+                                "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                "--lib-dir" lib-dir "--file" wsrc "--out-obj" wout) ""))
+         (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" opt "--lib"
+                                "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                "--lib-dir" lib-dir "--file" wsrc "--out-obj" wnamed) ""))
+         (r3 (sh/exec-cmd (list alien-bin "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi"
+                                opt "--lib" "--lib-dir" lib-dir "--file" nsrc "--out-obj" aout) "")))
+    (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+      (res/Err (cat "size_report build failed for profile " prof))
+      (let* ((wraw (sh/file-size wout))
+             (wgz (if has-gzip (gzip9-size wout) -1))
+             (wnamed-b (sh/read-file-or wnamed ""))
+             (attr (wasm-attribution wnamed-b))
+             (rt-b (if (has attr "<runtime>") (get attr "<runtime>") 0))
+             (agz (if (and has-gzip has-objcopy)
+                    (let ((rx (sh/exec-cmd
+                                (list "sh" "-c"
+                                      "objcopy -O binary --only-section=.text \"$1\" \"$2.t\" && objcopy -O binary --only-section=.data \"$1\" \"$2.d\" && cat \"$2.t\" \"$2.d\" > \"$2\""
+                                      "_" aout ablob) "")))
+                      (if (fx= (at rx 0) 0) (gzip9-size ablob) -1))
+                    -1)))
+        (print (cat "  " prof " (" opt "): wasm32 raw=" (str wraw) " B, gz9="
+                    (if (fx>= wgz 0) (cat (str wgz) (cat " B (" (cat (s/fmt-f64-1 (f64/ (f64 wgz) 1024.0)) " KiB)")))
+                      "[SKIP]")
+                    ", rt_code=" (str rt-b) " B; aarch64 (.text+.data) gz9="
+                    (if (fx>= agz 0) (cat (str agz) (cat " B (" (cat (s/fmt-f64-1 (f64/ (f64 agz) 1024.0)) " KiB)")))
+                      "[SKIP]")))
+        (res/Ok (put (put (put (put (put (map) "wasm32_raw_bytes" wraw) "wasm32_gzip9_bytes" wgz)
+                               "wasm32_runtime_code_bytes" rt-b)
+                          "aarch64_text_data_gzip9_bytes" agz)
+                     "wasm32_code_by_module" attr))))))
+
+;; Run all three profile measurements inside wd, guaranteeing cleanup on both success and error.
+(def- run-all-profiles ((root str) (wd str) (opt str) (out-json str) (has-gzip bool) (has-objcopy bool))
+    -> i64 (!io !fs !fs-ro !exec !try)
+  (match (measure-profile root wd "core" opt has-gzip has-objcopy)
+    ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))
+    ((res/Ok mc)
+     (match (measure-profile root wd "search" opt has-gzip has-objcopy)
+       ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))
+       ((res/Ok ms)
+        (match (measure-profile root wd "full" opt has-gzip has-objcopy)
+          ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))
+          ((res/Ok mf)
+           (let* ((profs (put (put (put (map) "core" mc) "search" ms) "full" mf))
+                  (doc (put (put (map) "opt_level" opt) "profiles" profs)))
+             (if (not (equal out-json ""))
+               (progn (sh/write-atomic out-json (cat (j/encode-pretty doc) "\n") nil)
+                      (print (cat "[OK] Wrote " out-json)))
+               0)
+             0))))))))
+
+;; CLI entrypoint: preflight optional tools, validate --opt, measure profiles, and clean temp dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (sr-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+             (opt (get opts "opt")))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "size_report.aln" "AlienDB Mobile profile size report" specs)) 0)
+          ((null root) (print-err "[FAIL] size_report: run from Alien checkout") 1)
+          ((and (not (equal opt "-O1")) (not (equal opt "-O2")))
+           (print-err (cat "[FAIL] size_report: invalid --opt '" (cat opt "' (expected -O1 or -O2)"))) 2)
+          ((not (sh/file-p (sh/path-join root "build/alien")))
+           (print-err "[FAIL] size_report: build/alien not found (run make all first)") 1)
+          (t
+           (let* ((has-gzip (not (null (sh/sys-which "gzip"))))
+                  (has-objcopy (not (null (sh/sys-which "objcopy"))))
+                  (wd (sh/mktemp-dir "dbm-sizes")))
+             (if (not has-gzip) (print "[SKIP] size_report gzip9: gzip not found") 0)
+             (if (not has-objcopy) (print "[SKIP] size_report aarch64 section gzip: objcopy not found") 0)
+             (print (cat "[size_report] Measuring AlienDB Mobile profiles (" opt ")..."))
+             (let ((rc (run-all-profiles root wd opt (get opts "out-json") has-gzip has-objcopy)))
+               (sh/rm-rf wd)
+               rc))))))))
