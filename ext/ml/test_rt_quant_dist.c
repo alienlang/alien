@@ -850,6 +850,17 @@ static void test_cpu_dist_dualstack_tcp(void) {
         "V1 12 DIST_INIT 0 0 2 tcp [127.0.0.1] 29993 badtok 500",
         "V1 13 DIST_INIT 0 1 2 tcp :: 29994 badtok 500",
         "V1 14 DIST_INIT 0 1 2 tcp * 29995 badtok 500",
+        "V1 15 DIST_INIT 0 1 2 tcp ::0 29996 badtok 500",
+        "V1 16 DIST_INIT 0 1 2 tcp [::0] 29997 badtok 500",
+        "V1 17 DIST_INIT 0 1 2 tcp 0:0:0:0:0:0:0:0 29998 badtok 500",
+        "V1 18 DIST_INIT 0 1 2 tcp [not:an:ip] 29999 badtok 500",
+        "V1 19 DIST_INIT 0 0 2 tcp [not:an:ip] 29999 badtok 500",
+        "V1 23 DIST_INIT 0 1 2 tcp ::ffff:0.0.0.0 29989 badtok 500",
+        "V1 24 DIST_INIT 0 1 2 tcp [::ffff:0.0.0.0] 29989 badtok 500",
+        "V1 25 DIST_INIT 0 1 2 tcp 0 29989 badtok 500",
+        "V1 26 DIST_INIT 0 1 2 tcp 0x0 29989 badtok 500",
+        "V1 27 DIST_INIT 0 1 2 tcp 00.0.0.0 29989 badtok 500",
+        "V1 28 DIST_INIT 0 1 2 tcp ::%1 29989 badtok 500",
     };
     for (size_t i = 0; i < sizeof(bad_cmds) / sizeof(bad_cmds[0]); ++i) {
         CHECK(alien_ml_ffi_rpc(st, bad_cmds[i], strlen(bad_cmds[i]), resp, sizeof(resp), &rlen) == RT_FFI_OK);
@@ -858,7 +869,8 @@ static void test_cpu_dist_dualstack_tcp(void) {
         CHECK(strstr(resp, "ERR_IO") != NULL);
     }
 
-    /* Hold a bound 127.0.0.1 listening socket: DIST_INIT on 127.0.0.1:<busy_port> MUST return ERR_IO */
+    /* Hold a bound 127.0.0.1 listening socket: DIST_INIT on 127.0.0.1:<busy_port> MUST return ERR_IO,
+     * and NO wildcard spelling (IPv4-mapped, inet_aton octal/hex/short, scoped ::%1) may dial loopback. */
     int busy = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(busy >= 0);
     struct sockaddr_in ba;
@@ -866,16 +878,59 @@ static void test_cpu_dist_dualstack_tcp(void) {
     ba.sin_family = AF_INET;
     ba.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     ba.sin_port = 0;
-    CHECK(bind(busy, (struct sockaddr *)&ba, sizeof(ba)) == 0 && listen(busy, 1) == 0);
+    CHECK(bind(busy, (struct sockaddr *)&ba, sizeof(ba)) == 0 && listen(busy, 16) == 0);
     socklen_t bal = sizeof(ba);
     CHECK(getsockname(busy, (struct sockaddr *)&ba, &bal) == 0);
     int busy_port = (int)ntohs(ba.sin_port);
+    CHECK(fcntl(busy, F_SETFL, fcntl(busy, F_GETFL, 0) | O_NONBLOCK) == 0);
+    int busy6 = -1;
+    if (has_v6) {
+        busy6 = socket(AF_INET6, SOCK_STREAM, 0);
+        if (busy6 >= 0) {
+            int one = 1;
+            (void)setsockopt(busy6, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+            struct sockaddr_in6 lb6;
+            memset(&lb6, 0, sizeof(lb6));
+            lb6.sin6_family = AF_INET6;
+            lb6.sin6_addr = in6addr_loopback;
+            lb6.sin6_port = htons((uint16_t)busy_port);
+            if (bind(busy6, (struct sockaddr *)&lb6, sizeof(lb6)) == 0 && listen(busy6, 16) == 0) {
+                CHECK(fcntl(busy6, F_SETFL, fcntl(busy6, F_GETFL, 0) | O_NONBLOCK) == 0);
+            } else {
+                close(busy6);
+                busy6 = -1;
+            }
+        }
+    }
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "V1 15 DIST_INIT 0 0 2 tcp 127.0.0.1 %d busytok 500", busy_port);
     CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp), &rlen) == RT_FFI_OK);
     CHECK(rlen < sizeof(resp));
     resp[rlen] = '\0';
     CHECK(strstr(resp, "ERR_IO") != NULL);
+    const char *wild_connect_hosts[] = {
+        "0.0.0.0", "*", "::", "[::]", "::0", "[::0]", "0:0:0:0:0:0:0:0", "::0.0.0.0",
+        "::ffff:0.0.0.0", "[::ffff:0.0.0.0]", "::ffff:0:0", "[::ffff:0:0]",
+        "0", "0.0", "0.0.0", "0x0", "00.0.0.0", "000.000.000.000", "0x00000000",
+        "::%1", "::%lo", "[::%lo]",
+    };
+    for (size_t i = 0; i < sizeof(wild_connect_hosts) / sizeof(wild_connect_hosts[0]); ++i) {
+        snprintf(cmd, sizeof(cmd), "V1 %zu DIST_INIT 0 1 2 tcp %s %d wildtok 500",
+                 40 + i, wild_connect_hosts[i], busy_port);
+        CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp), &rlen) == RT_FFI_OK);
+        CHECK(rlen < sizeof(resp));
+        resp[rlen] = '\0';
+        CHECK(strstr(resp, "ERR_IO") != NULL);
+        int c4 = accept(busy, NULL, NULL);
+        if (c4 >= 0) close(c4);
+        CHECK(c4 < 0);
+        if (busy6 >= 0) {
+            int c6 = accept(busy6, NULL, NULL);
+            if (c6 >= 0) close(c6);
+            CHECK(c6 < 0);
+        }
+    }
+    if (busy6 >= 0) close(busy6);
     close(busy);
 
     /* Hold an IPv6-only [::]:P socket: BOTH "*" and "::" wildcards MUST fail closed with ERR_IO (no silent IPv4 downgrade) */
@@ -893,9 +948,9 @@ static void test_cpu_dist_dualstack_tcp(void) {
         socklen_t bal6 = sizeof(ba6);
         CHECK(getsockname(bv6, (struct sockaddr *)&ba6, &bal6) == 0);
         int bv6_port = (int)ntohs(ba6.sin6_port);
-        const char *wild_hosts[2] = { "*", "::" };
-        for (int i = 0; i < 2; ++i) {
-            snprintf(cmd, sizeof(cmd), "V1 %d DIST_INIT 0 0 2 tcp %s %d busyv6 500", 16 + i, wild_hosts[i], bv6_port);
+        const char *wild_hosts[3] = { "*", "::", "[::0]" };
+        for (int i = 0; i < 3; ++i) {
+            snprintf(cmd, sizeof(cmd), "V1 %d DIST_INIT 0 0 2 tcp %s %d busyv6 500", 20 + i, wild_hosts[i], bv6_port);
             CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp), &rlen) == RT_FFI_OK);
             CHECK(rlen < sizeof(resp));
             resp[rlen] = '\0';

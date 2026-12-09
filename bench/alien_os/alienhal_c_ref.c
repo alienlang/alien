@@ -724,11 +724,10 @@ static bool acpi_walk_mcfg(const Blob *mcfg, int *count, uint32_t *dig) {
     uint64_t base = rd_u64_le(ep);
     uint16_t seg = rd_u16_le(ep + 8);
     uint8_t sb = ep[10], eb = ep[11];
-    if (sb > eb || (base & 4095ULL) != 0ULL) return false;
+    if (sb > eb || base == 0ULL || base > MAX_PHYS_52 || (base & 0xFFFFFULL) != 0ULL) return false;
     uint64_t eff_lo = base + ((uint64_t)sb << 20);
     uint64_t eff_sz = ((uint64_t)(eb - sb) + 1ULL) << 20;
-    if (eff_lo == 0ULL || eff_lo > MAX_PHYS_52 || eff_sz > (MAX_PHYS_52 + 1ULL) - eff_lo)
-      return false;
+    if (eff_lo > MAX_PHYS_52 || eff_sz > (MAX_PHYS_52 + 1ULL) - eff_lo) return false;
     uint64_t eff_hi = eff_lo + eff_sz;
     for (int j = 0; j < i; j++) {
       if (eff_lo < mc_hi[j] && mc_lo[j] < eff_hi) return false;
@@ -865,9 +864,12 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
 
   /* 1. RSDP v2 */
   if (s->rsdp.len < 36 || memcmp(s->rsdp.data, "RSD PTR ", 8) != 0) return res;
-  if (!acpi_cksum_ok(s->rsdp.data, 20) || !acpi_cksum_ok(s->rsdp.data, 36)) return res;
-  if (s->rsdp.data[15] < 2) return res;
-  dig = mix64(mix32(dig, s->rsdp.data[15]), rd_u64_le(s->rsdp.data + 24));
+  if (!acpi_cksum_ok(s->rsdp.data, 20) || s->rsdp.data[15] < 2) return res;
+  uint32_t rlen = rd_u32_le(s->rsdp.data + 20);
+  if (rlen < 36U || rlen > s->rsdp.len || !acpi_cksum_ok(s->rsdp.data, rlen)) return res;
+  uint64_t xsdt_addr = rd_u64_le(s->rsdp.data + 24);
+  if (xsdt_addr == 0ULL || xsdt_addr > MAX_PHYS_52) return res;
+  dig = mix64(mix32(dig, s->rsdp.data[15]), xsdt_addr);
   count++;
 
   /* 2. XSDT */
@@ -877,7 +879,12 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
   int xsdt_entries = (int)((xlen - 36U) / 8U);
   dig = mix32(dig, (uint64_t)xsdt_entries);
   for (int i = 0; i < xsdt_entries; i++) {
-    dig = mix64(dig, rd_u64_le(s->xsdt.data + 36 + (size_t)i * 8));
+    uint64_t ea = rd_u64_le(s->xsdt.data + 36 + (size_t)i * 8);
+    if (ea == 0ULL || ea > MAX_PHYS_52) return res;
+    for (int j = 0; j < i; j++) {
+      if (rd_u64_le(s->xsdt.data + 36 + (size_t)j * 8) == ea) return res;
+    }
+    dig = mix64(dig, ea);
   }
   count += xsdt_entries;
 
