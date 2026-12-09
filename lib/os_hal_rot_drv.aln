@@ -1,0 +1,210 @@
+;;; lib/os_hal_rot_drv.aln -- Runtime TPM (tpm_drv, dom=37) and kernel OTP adapters
+;;;
+;;; Runtime Root-of-Trust adapters for T1-RoT, T2-RoT, and T3-HW-RoT profiles
+;;; (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 5.5, 4.4 Root 26, 4.6 V3):
+;;;   1. Runtime tpm_drv (dom = 37, MMIO only, zero DMA) adapter: validates DevCapRecord + HalReg
+;;;      via os_hal_core/hal-install (os_dev_access Roots 1-3), refuses any DMA grant or non-37
+;;;      caller, enforces CRB extent pinning and TIS benign-replacement qualification, and drives
+;;;      os_hal_tpm transducers through hal-drive.
+;;;   2. Runtime kernel-only OTP adapter: enforces os_dev_access Root 26 (os-otp-advance-ok) before
+;;;      every otp-counter-advance, enforces program-lock and global-lock owner-counter exclusion,
+;;;      and exposes read-only anchor-slot reads.
+;;; Pure (--caps none), imports result, os_dev_access, os_hal_core, os_hal_tpm, os_hal_otp, and
+;;; os_hal_types only; zero anonymous lambdas.
+
+(module os_hal_rot_drv
+  (export
+    ;; Domain and device-class constants
+    DOM-KERNEL DOM-TPM-DRV DEV-CLASS-TPM DEV-CLASS-OTP
+    ;; Runtime tpm_drv configuration and adapter
+    TpmDrvCfg make-tpmdrvcfg tpmdrvcfg-p tpmdrvcfg-dev-id tpmdrvcfg-slot-id tpmdrvcfg-slot-epoch
+    tpmdrvcfg-caller-dom tpmdrvcfg-caller-gen tpmdrvcfg-if-kind tpmdrvcfg-win tpmdrvcfg-crb-extents
+    tpmdrvcfg-tis-repl-qualified tpmdrvcfg-tis-repl-min-rsp tpmdrvcfg-tis-max-secret-rsp
+    rot-tpm-qual-ok-p rot-tpm-install rot-tpm-refuse-dma rot-tpm-begin rot-tpm-drive
+    ;; Runtime kernel-only OTP adapter (Root 26 + read-only anchor slots)
+    rot-otp-advance rot-otp-advance-sim rot-otp-read-counter rot-otp-read-slot rot-otp-active-anchor)
+
+  (import result :as res)
+  (import os_dev_access :as acc)
+  (import os_hal_core :as hc)
+  (import os_hal_tpm :as tpm)
+  (import os_hal_otp :as otp)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants and Runtime tpm_drv Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel domain ID (sole authority for OTP operations per V3).
+  (def DOM-KERNEL () -> i64 1)
+  ;; Normative Ring-3 TPM driver domain ID (dom = 37, MMIO only, no DMA).
+  (def DOM-TPM-DRV () -> i64 37)
+  ;; Device class ID for TPM (Section 4.1).
+  (def DEV-CLASS-TPM () -> i64 18)
+  ;; Device class ID for OTP (Section 4.1).
+  (def DEV-CLASS-OTP () -> i64 19)
+
+  ;; Runtime configuration for tpm_drv (dom = 37) over either CRB or TIS.
+  (struct TpmDrvCfg
+    (dev-id i64)
+    (slot-id i64)
+    (slot-epoch i64)
+    (caller-dom i64)
+    (caller-gen i64)
+    (if-kind i64)
+    (win i64)
+    (crb-extents (res/Option tpm/CrbExtents))
+    (tis-repl-qualified bool)
+    (tis-repl-min-rsp i64)
+    (tis-max-secret-rsp i64))
+
+  ;; Construct a refused HalRes leaving reg unchanged.
+  (def- rot-no ((reg hc/HalReg) (code str)) -> hc/HalRes
+    (hc/make-halres reg nil (hc/hal-token code) nil))
+
+  ;; Verify CRB or TIS transport qualification against the mapped MMIO window [map-base, map-base + map-len).
+  ;; CRB requires pinned extents strictly inside the mapped window; TIS requires a feasible replacement transcript.
+  (def rot-tpm-qual-ok-p ((cfg TpmDrvCfg) (map-base i64) (map-len i64)) -> (res/Result bool str)
+    (let ((k (tpmdrvcfg-if-kind cfg)))
+      (cond
+        ((fx= k (tpm/TPM-IF-CRB))
+         (match (tpmdrvcfg-crb-extents cfg)
+           ((res/None) (res/Err "ERR_ARG"))
+           ((res/Some ex)
+            (if (tpm/tpm-crb-extents-in-window-p ex map-base map-len)
+              (res/Ok t)
+              (res/Err "ERR_ARG")))))
+        ((fx= k (tpm/TPM-IF-TIS))
+         (if (and (tpmdrvcfg-tis-repl-qualified cfg)
+                  (fx>= (tpmdrvcfg-tis-max-secret-rsp cfg) (tpm/TPM-HDR-BYTES))
+                  (fx>= (tpmdrvcfg-tis-repl-min-rsp cfg) (tpmdrvcfg-tis-max-secret-rsp cfg)))
+           (res/Ok t)
+           (res/Err "ERR_NOSYS")))
+        (t (res/Err "ERR_ARG")))))
+
+  ;; Install tpm_drv MMIO authority into reg: enforces dom = 37, MMIO-only (no DMA), TPM device class,
+  ;; CRB/TIS transport qualification, and os_hal_core/hal-install (os_dev_access Roots 1-3).
+  (def rot-tpm-install ((reg hc/HalReg) (cfg TpmDrvCfg) (map-base i64) (map-len i64) (perm i64)) -> hc/HalRes
+    (let* ((cdom (tpmdrvcfg-caller-dom cfg))
+           (sid (tpmdrvcfg-slot-id cfg))
+           (c (hc/hal-slot reg sid)))
+      (cond
+        ((not (fx= cdom (DOM-TPM-DRV))) (rot-no reg "ERR_PRINCIPAL"))
+        ((not (fx= (hc/devcaprecord-slot-id c) sid)) (rot-no reg "ERR_ARG"))
+        ((not (fx= (hc/devcaprecord-cap-kind c) 0)) (rot-no reg "ERR_KIND"))
+        ((not (fx= (hc/devcaprecord-dev-class c) (DEV-CLASS-TPM))) (rot-no reg "ERR_KIND"))
+        ((not (fx= (hc/devcaprecord-dev-id c) (tpmdrvcfg-dev-id cfg))) (rot-no reg "ERR_ARG"))
+        (t (match (rot-tpm-qual-ok-p cfg map-base map-len)
+             ((res/Err code) (rot-no reg code))
+             ((res/Ok _)
+              (let ((req (hc/make-installreq 0 sid (tpmdrvcfg-slot-epoch cfg) cdom (tpmdrvcfg-caller-gen cfg)
+                                             cdom (tpmdrvcfg-caller-gen cfg) map-base map-len perm
+                                             0 0 0 0 0 0 0 0 0 0)))
+                (hc/hal-install reg req))))))))
+
+  ;; Explicitly refuse any DMA capability installation attempt for tpm_drv (dom = 37) or a TPM device.
+  (def rot-tpm-refuse-dma ((reg hc/HalReg) (slot-id i64) (caller-dom i64)) -> hc/HalRes
+    (let ((c (hc/hal-slot reg slot-id)))
+      (cond
+        ((not (fx= caller-dom (DOM-TPM-DRV))) (rot-no reg "ERR_PRINCIPAL"))
+        ((or (fx= (hc/devcaprecord-cap-kind c) 3) (fx= (hc/devcaprecord-dev-class c) (DEV-CLASS-TPM)))
+         (rot-no reg "ERR_KIND"))
+        (t (rot-no reg "ERR_KIND")))))
+
+  ;; Begin a runtime TPM command/response transducer after checking dom = 37, active MMIO slot, and qualification.
+  (def rot-tpm-begin ((reg hc/HalReg) (cfg TpmDrvCfg) (cmd str) (max-rsp i64) (dur-ms i64))
+      -> (res/Result ht/DrvState str)
+    (let* ((cdom (tpmdrvcfg-caller-dom cfg))
+           (sid (tpmdrvcfg-slot-id cfg))
+           (c (hc/hal-slot reg sid)))
+      (cond
+        ((not (fx= cdom (DOM-TPM-DRV))) (res/Err "ERR_PRINCIPAL"))
+        ((not (fx= (hc/devcaprecord-slot-id c) sid)) (res/Err "ERR_ARG"))
+        ((not (hc/devcaprecord-active c)) (res/Err "ERR_REVOKED"))
+        ((not (fx= (hc/devcaprecord-cap-kind c) 0)) (res/Err "ERR_KIND"))
+        ((not (fx= (hc/devcaprecord-dev-class c) (DEV-CLASS-TPM))) (res/Err "ERR_KIND"))
+        ((not (fx= (hc/devcaprecord-owner-dom c) (DOM-TPM-DRV))) (res/Err "ERR_PRINCIPAL"))
+        (t (let ((k (tpmdrvcfg-if-kind cfg)) (w (tpmdrvcfg-win cfg)))
+             (cond
+               ((fx= k (tpm/TPM-IF-CRB))
+                (match (tpmdrvcfg-crb-extents cfg)
+                  ((res/None) (res/Err "ERR_ARG"))
+                  ((res/Some ex)
+                   (if (not (tpm/tpm-crb-extents-in-window-p ex (tpm/crbextents-win-base ex)
+                                                             (tpm/crbextents-win-len ex)))
+                     (res/Err "ERR_ARG")
+                     (res/Ok (tpm/tpm-crb-begin w ex cmd max-rsp dur-ms))))))
+               ((fx= k (tpm/TPM-IF-TIS))
+                (if (not (and (tpmdrvcfg-tis-repl-qualified cfg)
+                              (fx>= (tpmdrvcfg-tis-max-secret-rsp cfg) (tpm/TPM-HDR-BYTES))
+                              (fx>= (tpmdrvcfg-tis-repl-min-rsp cfg) (tpmdrvcfg-tis-max-secret-rsp cfg))))
+                  (res/Err "ERR_NOSYS")
+                  (res/Ok (tpm/tpm-tis-begin w cmd max-rsp dur-ms))))
+               (t (res/Err "ERR_ARG"))))))))
+
+  ;; Drive one step of the runtime TPM transducer through os_hal_core/hal-drive (reservation & quarantine checked).
+  (def rot-tpm-drive ((reg hc/HalReg) (dev-id i64) (tk i64) (cfg TpmDrvCfg) (st ht/DrvState) (ev ht/DevEvent))
+      -> ht/DrvStep
+    (cond
+      ((not (fx= (tpmdrvcfg-caller-dom cfg) (DOM-TPM-DRV)))
+       (ht/drv-finish st (ht/DevErrClean "ERR_PRINCIPAL" 0)))
+      ((fx= (tpmdrvcfg-if-kind cfg) (tpm/TPM-IF-CRB))
+       (hc/hal-drive reg dev-id tk tpm/tpm-crb-step st ev))
+      ((fx= (tpmdrvcfg-if-kind cfg) (tpm/TPM-IF-TIS))
+       (hc/hal-drive reg dev-id tk tpm/tpm-tis-step st ev))
+      (t (ht/drv-finish st (ht/DevErrClean "ERR_ARG" 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Runtime Kernel-Only OTP Adapter (Root 26 + Read-Only Anchor Slots)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Advance an OTP counter with Root 26 (os-otp-advance-ok) admission and optional fault injection.
+  ;; Enforces kernel-only caller (dom = 1), program-lock / global-lock owner-counter exclusion, and Root 26.
+  (def rot-otp-advance-sim ((bank otp/OtpBank) (caller-dom i64) (id i64) (target i64)
+                            (cut-bit i64) (weak-bit i64) (weak-fails i64)) -> (pair otp/OtpBank ht/DevOutcome)
+    (if (not (fx= caller-dom (DOM-KERNEL)))
+      (cons bank (ht/DevErrClean "ERR_PRINCIPAL" 0))
+      (match (otp/otp-counter-capacity bank id)
+        ((res/Err code) (cons bank (ht/DevErrClean code 0)))
+        ((res/Ok cap)
+         (match (otp/otp-counter-read bank id)
+           ((res/Err code) (cons bank (ht/DevErrClean code 0)))
+           ((res/Ok cur)
+            (cond
+              ((and (fx= id (otp/OTP-CTR-OWNER-SVN)) (not (otp/otp-owner-counter-available-p bank)))
+               (cons bank (ht/DevErrClean "ERR_RO" id)))
+              ((otp/otp-bank-locked-p bank id)
+               (cons bank (ht/DevErrClean "ERR_RO" id)))
+              ((not (acc/os-otp-advance-ok cur target cap))
+               (cons bank (ht/DevErrClean (if (fx> target cap) "ERR_LIMIT" "ERR_ARG")
+                                          (if (fx> target cap) cap cur))))
+              (t (otp/otp-counter-advance-sim bank id target cut-bit weak-bit weak-fails)))))))))
+
+  ;; Advance an OTP counter with Root 26 (os-otp-advance-ok) admission and no fault injection.
+  (def rot-otp-advance ((bank otp/OtpBank) (caller-dom i64) (id i64) (target i64))
+      -> (pair otp/OtpBank ht/DevOutcome)
+    (rot-otp-advance-sim bank caller-dom id target -1 -1 0))
+
+  ;; Read an OTP counter as kernel domain 1; marks owner counter unavailable after global lock (ERR_RO).
+  (def rot-otp-read-counter ((bank otp/OtpBank) (caller-dom i64) (id i64)) -> ht/DevOutcome
+    (cond
+      ((not (fx= caller-dom (DOM-KERNEL))) (ht/DevErrClean "ERR_PRINCIPAL" 0))
+      ((and (fx= id (otp/OTP-CTR-OWNER-SVN)) (not (otp/otp-owner-counter-available-p bank)))
+       (ht/DevErrClean "ERR_RO" id))
+      (t (match (otp/otp-counter-read bank id)
+           ((res/Err code) (ht/DevErrClean code 0))
+           ((res/Ok v) (ht/DevOk (ht/DvInt v) 0))))))
+
+  ;; Read-only anchor-slot read for kernel domain 1 (runtime adapter never exposes slot burning).
+  (def rot-otp-read-slot ((bank otp/OtpBank) (caller-dom i64) (idx i64)) -> ht/DevOutcome
+    (if (not (fx= caller-dom (DOM-KERNEL)))
+      (ht/DevErrClean "ERR_PRINCIPAL" 0)
+      (otp/otp-slot-read bank idx)))
+
+  ;; Read-only active anchor selection for kernel domain 1 (returns payload bytes and slot index in diag).
+  (def rot-otp-active-anchor ((bank otp/OtpBank) (caller-dom i64)) -> ht/DevOutcome
+    (if (not (fx= caller-dom (DOM-KERNEL)))
+      (ht/DevErrClean "ERR_PRINCIPAL" 0)
+      (match (otp/otp-slot-select-active bank)
+        ((res/Err code) (ht/DevErrClean code 0))
+        ((res/Ok p) (ht/DevOk (ht/DvBytes (cdr p)) (car p)))))))
