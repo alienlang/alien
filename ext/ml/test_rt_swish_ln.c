@@ -885,6 +885,44 @@ static void test_mock_cuda_and_capture(const char *mock_cuda_path) {
     }
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
     unlink(cu_log);
+
+    /* 6. Regression: destroying a session with a live SwishLN graph must destroy the graph
+     *    (cuGraphExecDestroy) BEFORE unloading modules or freeing captured dwdb scratch! */
+    RtFfiState *st2 = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    CHECK(st2 != NULL);
+    CHECK(alien_ml_ffi_swish_ln_prepare(st2, 4 * 256) == RT_FFI_OK);
+    uint64_t ldy = up_zeros(st2, RT_FFI_BF16, 4 * 256, 2);
+    uint64_t lx  = up_zeros(st2, RT_FFI_BF16, 4 * 256, 2);
+    uint64_t lm  = up_zeros(st2, RT_FFI_F32, 4, 4);
+    uint64_t lr  = up_zeros(st2, RT_FFI_F32, 4, 4);
+    uint64_t ldg = up_zeros(st2, RT_FFI_F32, 256, 4);
+    RtFfiSwishLnBwdDesc lbd;
+    memset(&lbd, 0, sizeof(lbd));
+    lbd.dy_h = ldy; lbd.x_in_h = lx; lbd.mean_h = lm; lbd.rstd_h = lr; lbd.dgamma_h = ldg;
+    lbd.M = 4; lbd.D = 256; lbd.mode = RT_FFI_SWISHLN_SILU_LN; lbd.tiles = 4;
+    CHECK(alien_ml_ffi_cgraph_begin(st2) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_swish_ln_bwd(st2, &lbd) == RT_FFI_OK);
+    int32_t lgid = -1;
+    CHECK(alien_ml_ffi_cgraph_end(st2, &lgid) == RT_FFI_OK && lgid >= 0);
+
+    setenv("ALIEN_ML_MOCK_CUDA_LOG", cu_log, 1);
+    CHECK(alien_ml_ffi_destroy(st2) == RT_FFI_OK);
+    unsetenv("ALIEN_ML_MOCK_CUDA_LOG");
+    FILE *lf = fopen(cu_log, "r");
+    CHECK(lf != NULL);
+    int first_unload = -1, first_free = -1, last_gdest = -1, lidx = 0;
+    char lbuf[256];
+    while (fgets(lbuf, sizeof(lbuf), lf)) {
+        lidx++;
+        if (strstr(lbuf, "cuModuleUnload") && first_unload < 0) first_unload = lidx;
+        if (strstr(lbuf, "cuMemFree_v2") && first_free < 0) first_free = lidx;
+        if (strstr(lbuf, "cuGraphExecDestroy")) last_gdest = lidx;
+    }
+    fclose(lf);
+    unlink(cu_log);
+    CHECK(last_gdest > 0 && first_unload > 0 && last_gdest < first_unload);
+    CHECK(first_free > 0 && last_gdest < first_free);
+
     unsetenv("ALIEN_ML_CUDA_LIB");
     unsetenv("ALIEN_ML_ALLOW_MOCK");
     printf("[PASS] Mock CUDA PTX load (20 symbols) + CUDA Graph capture safety (0 syncs/allocs)\n");

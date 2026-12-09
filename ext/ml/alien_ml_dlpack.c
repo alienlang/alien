@@ -29,6 +29,13 @@ static bool dlp_ptr_aligned(uint64_t addr, size_t nbytes, size_t elem) {
     return nbytes == 0 || elem <= 1 || (addr % (uint64_t)elem) == 0;
 }
 
+/* True when a non-empty caller buffer byte range [addr, addr + nbytes) does not wrap the address space. */
+static bool dlp_ptr_range_ok(uint64_t addr, size_t nbytes, bool is_cuda) {
+    if (nbytes == 0) return true;
+    uint64_t limit = is_cuda ? UINT64_MAX : (uint64_t)UINTPTR_MAX;
+    return addr <= limit && (uint64_t)nbytes <= limit - addr;
+}
+
 /* Deleter trampoline invoked from rt_free_slot_idx when an owned DLPack slot is freed. */
 static void dlp_release_managed_tensor(void *ctx) {
     RtDLManagedTensor *mt = (RtDLManagedTensor *)ctx;
@@ -47,8 +54,12 @@ static int32_t dlp_alloc_external_slot(RtState *st, RtDtype dt, int64_t numel, b
     if (numel > 0 && (is_cuda ? (dev_ptr == 0) : (host_ptr == NULL))) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL external pointer with nonzero numel");
     }
-    if (!dlp_ptr_aligned(is_cuda ? (uint64_t)dev_ptr : (uint64_t)(uintptr_t)host_ptr, nbytes, es)) {
+    uint64_t ext_addr = is_cuda ? (uint64_t)dev_ptr : (uint64_t)(uintptr_t)host_ptr;
+    if (!dlp_ptr_aligned(ext_addr, nbytes, es)) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG misaligned external tensor pointer");
+    }
+    if (!dlp_ptr_range_ok(ext_addr, nbytes, is_cuda)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG external tensor address range overflow");
     }
     int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
     if (slot >= RT_MAX_SLOTS) {
@@ -142,6 +153,9 @@ static int32_t dlp_validate_ptr_args(const RtState *st, const RtCompiledPlan *pl
         if (!dlp_ptr_aligned(inputs[i].dev_ptr, nb, es)) {
             return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG misaligned pointer on input[%d]", (int)i);
         }
+        if (!dlp_ptr_range_ok(inputs[i].dev_ptr, nb, st->is_cuda)) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG address range overflow on input[%d]", (int)i);
+        }
         RtSlot *s = &in_slots[i];
         memset(s, 0, sizeof(*s));
         s->in_use = true;
@@ -169,6 +183,9 @@ static int32_t dlp_validate_ptr_args(const RtState *st, const RtCompiledPlan *pl
         }
         if (!dlp_ptr_aligned(outputs[j].dev_ptr, nb, es)) {
             return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG misaligned pointer on output[%d]", (int)j);
+        }
+        if (!dlp_ptr_range_ok(outputs[j].dev_ptr, nb, st->is_cuda)) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG address range overflow on output[%d]", (int)j);
         }
         out_nbytes[j] = nb;
     }
@@ -994,6 +1011,9 @@ RT_FFI_API int32_t alien_ml_dlpack_rebind_cuda(RtFfiState *handle, uint64_t h, u
     }
     if (!dlp_ptr_aligned(dev_ptr, nb, es)) {
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG misaligned dev_ptr"));
+    }
+    if (!dlp_ptr_range_ok(dev_ptr, nb, true)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG dev_ptr address range overflow"));
     }
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
