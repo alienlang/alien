@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -54,6 +54,10 @@
            (list "tokenizer trapping ubsan" "tokenizer clang") (list "tokenizer gcc")
            (list "tokenizer zero-alloc") (list "tokenizer aarch64") (list "tokenizer wasm32")
            (list "tokenizer:")))
+    ((equal id "mobile")
+     (list (list "mobile artifacts") (list "mobile jni shim" "mobile native builds")
+           (list "mobile timing adapter" "mobile native builds")
+           (list "mobile apple swift/host" "mobile native builds") (list "mobile:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -95,6 +99,7 @@
     ((equal id "runtime") "tests/ml_mobile/test_runtime.aln")
     ((equal id "packer") "tests/ml_mobile/test_packer_rt.aln")
     ((equal id "tokenizer") "tests/ml_mobile/test_tokenizer.aln")
+    ((equal id "mobile") "tests/ml_mobile/test_mobile.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.
