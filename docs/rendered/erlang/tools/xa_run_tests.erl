@@ -3344,6 +3344,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p2-rt-shake",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p2rtshake",
+                xrt_aln_script(Repo, "tests/compiler/p2_rt_shake_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "w13b-layout-sites",
             "",
             al_vec([

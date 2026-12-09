@@ -583,7 +583,12 @@ static inline AmObjHdr *vn_get_vnode_fast(const AmExecCtx *ctx, uintptr_t s0_bas
     return am_val_obj(ctx, v, AM_TAG_VNODE);
 }
 
-static inline int vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
+#if defined(__wasm__) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((noinline)) static int
+#else
+static inline int
+#endif
+vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
                                uint32_t profile, uint8_t k,
                                const AmVal *pv, uint32_t pn,
                                const AmVal *bv, uint32_t bn,
