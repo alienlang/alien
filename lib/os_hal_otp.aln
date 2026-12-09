@@ -18,9 +18,9 @@
     OTP-SLOT-MAX-PAYLOAD OTP-CTR-MAX-CAP
     otp-counter-id-valid-p
     ;; OTP bank state and accessors
-    OtpBank make-otpbank otpbank-p otpbank-has-prog-lock otpbank-per-bank-lock otpbank-global-locked
+    OtpBank otpbank-p otpbank-has-prog-lock otpbank-per-bank-lock otpbank-global-locked
     otpbank-locked-banks otpbank-has-uds otpbank-has-uds-lock otpbank-uds-locked otpbank-uds-kdf-disabled
-    otpbank-uds-consumed otpbank-with-uds-consumed
+    otpbank-uds-consumed otp-bank-consume-uds otp-bank-with-raw-slots
     otpbank-ctr-caps otpbank-ctr-vals otpbank-slot-payload-bytes otpbank-slots otpbank-max-verify-retries
     otp-bank-make
     ;; Counter operations
@@ -102,6 +102,24 @@
            (retries (cond ((fx< max-verify-retries 1) 1) ((fx> max-verify-retries 16) 16) (t max-verify-retries))))
       (make-otpbank has-prog-lock per-bank-lock nil nil has-uds has-uds-lock nil nil nil
                     ctr-caps (init-ctr-vals (map-keys ctr-caps) (map)) pbytes (fresh-slots scnt row (vec)) retries)))
+
+  ;; Monotonically mark the per-boot UDS as consumed (cannot be reset to nil once t); ERR_RO if locked or consumed.
+  (def otp-bank-consume-uds ((b OtpBank)) -> (res/Result OtpBank str)
+    (cond
+      ((or (not (otpbank-has-uds b)) (not (otpbank-has-uds-lock b)))
+       (res/Err "ERR_NOSYS"))
+      ((or (otpbank-uds-locked b) (otpbank-uds-consumed b))
+       (res/Err "ERR_RO"))
+      (t (res/Ok (otpbank-with-uds-consumed b t)))))
+
+  ;; Construct an OTP bank loaded with raw anchor-slot rows (never grants UDS access; uds-consumed is always t).
+  (def otp-bank-with-raw-slots ((has-prog-lock bool) (ctr-caps (map i64 i64)) (slot-payload-bytes i64)
+                                (slots (vec str))) -> OtpBank
+    (let ((pbytes (if (and has-prog-lock (fx>= slot-payload-bytes 4) (fx<= slot-payload-bytes (OTP-SLOT-MAX-PAYLOAD)))
+                    slot-payload-bytes
+                    0)))
+      (make-otpbank has-prog-lock nil nil nil nil nil t t t
+                    ctr-caps (init-ctr-vals (map-keys ctr-caps) (map)) pbytes slots 3)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Program Lock and Sticky UDS Read Lock
