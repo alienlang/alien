@@ -477,7 +477,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L156):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1321)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1328)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L164):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1581,6 +1581,11 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-hmac-sha256-mac state64 msg)`
   - **Cap:** `pure`
   - **Description:** Compute the 32-byte RFC 2104 HMAC-SHA256 tag over `msg` using a 64-byte midstate `state64` produced by `bytes-hmac-sha256-init` (passing an uninitialized 64-byte raw key instead produces a different tag), skipping ipad/opad re-compression (2 SHA-256 blocks total for messages up to 55 bytes). Validates that `state64` is a 64-byte string (raising a runtime error otherwise), dispatches to hardware SHA-256 or scalar compression, and zeroizes explicit stack scratch buffers before return.
+- **[`bytes-modexp-ct`](../src/xa_air_rt_w1_data_modexp.aln#L421):**
+  - **Signature:** `(bytes-modexp-ct base exp mod)`
+  - **Cap:** `pure`
+  - **Description:** Constant-time 64-bit Montgomery modular exponentiation `(base ^ exp) mod mod` over big-endian unsigned byte strings (`0 <= len(base), len(exp) <= 512`, `1 <= len(mod) <= 512`, odd `mod >= 3`), returning an exact `len(mod)`-byte big-endian string (left zero-padded). Uses a 4-bit fixed window with constant-time linear masked table gather (zero secret branches or secret-indexed memory accesses w.r.t. `base`, `exp`, and `mod` values for valid moduli; byte lengths and modulus validity are public) and wipes both the scratch buffer and dead callee stack frames via `store-rel` + `fence` before return. Invalid types, lengths, even moduli, or `mod < 3` are fatal.
+  - **Hardware Dispatch:** Standalone x86-64 Linux ELF and JIT builds dispatch to BMI2+ADX+AVX2 SOS multiply/squaring, `R mod N`, and 256-bit table-gather leaves (`--ct-leaf` audited, full GPR/vector/flag scrub) unless `ALIEN_NO_HW_MOD=1`; object/library builds and non-x86-64 targets (AArch64, Windows, Wasm32) run the portable 64-bit CIOS runtime.
 - **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1540):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
@@ -1597,7 +1602,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`), running words `lo..(hi & 4095)-1` of `code` over 4-lane 256-bit slots of `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln)).
   - **Hardware Dispatch:** x86-64 BMI2+ADX (`mulx`/`adcx`/`adox` with GPR/flag scrub, `--ct-leaf` audited) unless `ALIEN_NO_HW_ECC=1`; portable 4x64-bit runtime elsewhere.
 
-- The eleven AEAD builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
+- The eleven AEAD builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-modexp-ct`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
 - The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---

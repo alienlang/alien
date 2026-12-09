@@ -1199,7 +1199,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_to_f32_vec" ||
                     nm == "rt_b_bytes_crc32c" ||
                     nm == "rt_b_bytes_keccak_absorb" ||
-                    nm == "rt_b_bytes_blake2b") -> {
+                    nm == "rt_b_bytes_blake2b" ||
+                    nm == "rt_b_bytes_modexp_ct") -> {
                     return 3L
                 }
                 (nm == "rt_b_bytes_find_byte_in" ||

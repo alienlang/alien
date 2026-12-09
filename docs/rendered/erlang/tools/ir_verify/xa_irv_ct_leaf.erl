@@ -1410,7 +1410,11 @@ xcl_x64_ecc_leaves() ->
         "rt_p256_madd_hw",
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
-        "rt_ecc_lookup_hw"
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ].
 
 %% Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
@@ -1453,7 +1457,8 @@ xcl_policy(Arch, Name) ->
                 ["rt_sha1_blocks_shani", 2, 0]
             ]
     end,
-    case ((Arch =:= "x86-64") andalso (Name =:= "rt_ecc_hw_probe")) of
+    case ((Arch =:= "x86-64") andalso
+        ((Name =:= "rt_ecc_hw_probe") orelse (Name =:= "rt_modexp_hw_probe"))) of
         true -> al_vec([0, 0]);
         false -> case ((Arch =:= "x86-64") andalso al_truthy(member(Name, xcl_x64_ecc_leaves()))) of
             true -> al_vec([3, 0]);
@@ -1513,7 +1518,8 @@ xcl_known_leaves(Arch) ->
                     "rt_pqmul_avx2",
                     "rt_sha256_blocks_shani",
                     "rt_sha1_blocks_shani",
-                    "rt_ecc_hw_probe"
+                    "rt_ecc_hw_probe",
+                    "rt_modexp_hw_probe"
                 ],
                 xcl_x64_ecc_leaves()
             )
@@ -1610,7 +1616,9 @@ xcl_audit(Code, P, Size, Addr, Arch, Sym, Pol) ->
     InitRegs = case (Pk =:= 1) of
         true -> [al_cons(Ctxk, 3)];
         false -> case ((Arch =:= "x86-64") andalso
-            ((Sym =:= "rt_p256_madd_hw") orelse (Sym =:= "rt_fe25519_ed_add_hw"))) of
+            ((Sym =:= "rt_p256_madd_hw") orelse
+                (Sym =:= "rt_fe25519_ed_add_hw") orelse
+                (Sym =:= "rt_mont_gather_hw"))) of
             true -> [al_cons(2, 2)];
             false -> case ((Arch =:= "x86-64") andalso (Sym =:= "rt_ecc_lookup_hw")) of
                 true -> [al_cons(8, 2)];

@@ -621,8 +621,23 @@ pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
                                                                                                                     (
                                                                                                                         (fnm == "rt_ecc_lookup_hw") ||
                                                                                                                         (
-                                                                                                                            (fnm == "rt_ffi_bmi2_probe") ||
-                                                                                                                            ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                                                                                                                            (fnm == "rt_modexp_hw_probe") ||
+                                                                                                                            (
+                                                                                                                                (fnm == "rt_mont_mul_hw") ||
+                                                                                                                                (
+                                                                                                                                    (fnm == "rt_mont_sqr_hw") ||
+                                                                                                                                    (
+                                                                                                                                        (fnm == "rt_mont_gather_hw") ||
+                                                                                                                                        (
+                                                                                                                                            (fnm == "rt_mont_rmodn_hw") ||
+                                                                                                                                            (
+                                                                                                                                                (fnm == "rt_ffi_bmi2_probe") ||
+                                                                                                                                                ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
                                                                                                                         )
                                                                                                                     )
                                                                                                                 )
@@ -695,15 +710,20 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_36 = xa_sb_put("rt_fe25519_ed_dbl_hw", vec!["i64"], m_35);
     let m_37 = xa_sb_put("rt_fe25519_ed_add_hw", vec!["i64"], m_36);
     let m_38 = xa_sb_put("rt_ecc_lookup_hw", vec!["i64"], m_37);
-    let m_39 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_38);
-    let m_40 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_39);
-    let m_41 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_40);
-    let m_42 = xa_sb_put("rt_b_xa_try", vec!["val"], m_41);
-    let m_43 = xa_sb_put("rt_unwind_return", None, m_42);
-    let m_44 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_43);
-    let m_45 = xa_sb_put("rt_restore_heap_regs", None, m_44);
-    let m_46 = xa_sb_put("xa_init_program", None, m_45);
-    m_46
+    let m_39 = xa_sb_put("rt_modexp_hw_probe", vec!["i64"], m_38);
+    let m_40 = xa_sb_put("rt_mont_mul_hw", vec!["i64"], m_39);
+    let m_41 = xa_sb_put("rt_mont_sqr_hw", vec!["i64"], m_40);
+    let m_42 = xa_sb_put("rt_mont_gather_hw", vec!["i64"], m_41);
+    let m_43 = xa_sb_put("rt_mont_rmodn_hw", vec!["i64"], m_42);
+    let m_44 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_43);
+    let m_45 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_44);
+    let m_46 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_45);
+    let m_47 = xa_sb_put("rt_b_xa_try", vec!["val"], m_46);
+    let m_48 = xa_sb_put("rt_unwind_return", None, m_47);
+    let m_49 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_48);
+    let m_50 = xa_sb_put("rt_restore_heap_regs", None, m_49);
+    let m_51 = xa_sb_put("xa_init_program", None, m_50);
+    m_51
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

@@ -1951,7 +1951,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
     "rt_p256_madd_hw",
     "rt_fe25519_ed_dbl_hw",
     "rt_fe25519_ed_add_hw",
-    "rt_ecc_lookup_hw"
+    "rt_ecc_lookup_hw",
+    "rt_mont_mul_hw",
+    "rt_mont_sqr_hw",
+    "rt_mont_gather_hw",
+    "rt_mont_rmodn_hw"
   );
 }
 
@@ -2000,7 +2004,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       );
     }
   }();
-  if (al_equal(arch, "x86-64") && al_equal(name, "rt_ecc_hw_probe")) {
+  if (al_equal(arch, "x86-64") &&
+    (al_equal(name, "rt_ecc_hw_probe") || al_equal(name, "rt_modexp_hw_probe"))) {
     return std::vector<AlVal>{int64_t{0}, int64_t{0}};
   } else if (al_equal(arch, "x86-64") && al_truthy(al_member(name, xcl_x64_ecc_leaves()))) {
     return std::vector<AlVal>{int64_t{3}, int64_t{0}};
@@ -2060,7 +2065,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         "rt_pqmul_avx2",
         "rt_sha256_blocks_shani",
         "rt_sha1_blocks_shani",
-        "rt_ecc_hw_probe"
+        "rt_ecc_hw_probe",
+        "rt_modexp_hw_probe"
       ),
       xcl_x64_ecc_leaves()
     );
@@ -2189,7 +2195,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (pk == int64_t{1}) {
       return al_list(al_cons(ctxk, int64_t{3}));
     } else if (al_equal(arch, "x86-64") &&
-      (al_equal(sym, "rt_p256_madd_hw") || al_equal(sym, "rt_fe25519_ed_add_hw"))) {
+      (al_equal(sym, "rt_p256_madd_hw") ||
+        al_equal(sym, "rt_fe25519_ed_add_hw") ||
+        al_equal(sym, "rt_mont_gather_hw"))) {
       return al_list(al_cons(int64_t{2}, int64_t{2}));
     } else if (al_equal(arch, "x86-64") && al_equal(sym, "rt_ecc_lookup_hw")) {
       return al_list(al_cons(int64_t{8}, int64_t{2}));
