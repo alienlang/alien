@@ -999,6 +999,13 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
      * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
     rt_cuda_streams_sync_comm(st);
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
+    if (st->is_cuda && st->cu.loaded) {
+        rt_cgraph_shutdown_all_prepare(st);
+        if (st->cu.stream) (void)rt_cuda_sync(st);
+        /* Destroy live CUDA Graphs before releasing plans, slots, scratch, or unloading PTX
+         * modules (rt_moe_shutdown, rt_cuda_mxfp4_shutdown, etc.) in both daemon and FFI paths. */
+        rt_cgraph_shutdown_all(st);
+    }
     rt_llama3_close_all(st);
     if (!st->cu.loaded && rt_serving_daemon_paths()) rt_safetensors_teardown(st);
     ht_shutdown(st);

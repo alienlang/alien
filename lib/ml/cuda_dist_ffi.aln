@@ -197,9 +197,9 @@
         ((not (dist-ffi-live-p ctx)) (cons 'err "dist-ffi-upload-bytes: session is closed"))
         ((fx< dc 0) (cons 'err (cat "dist-ffi-upload-bytes: unknown dtype " (symbol-to-string dtype))))
         ((fx< numel 0) (cons 'err "dist-ffi-upload-bytes: negative numel"))
-        ((not (fx= nbytes (fx* numel eb)))
-         (cons 'err (cat "dist-ffi-upload-bytes: byte length " (str nbytes)
-                         " != expected " (str (fx* numel eb)))))
+        ((or (not (fx= (fxmod nbytes eb) 0)) (not (fx= (fx/ nbytes eb) numel)))
+         (cons 'err (cat "dist-ffi-upload-bytes: byte length mismatch (nbytes=" (str nbytes)
+                         ", numel=" (str numel) ", elem-bytes=" (str eb) ")")))
         (t
          (let* ((src (write-c-bytes bs nbytes))
                 (cell (c-dist-malloc 8)))
