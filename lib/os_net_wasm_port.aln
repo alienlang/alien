@@ -1,20 +1,28 @@
 ;;; lib/os_net_wasm_port.aln -- Shared KernelPort glue for both T3-Wasm images (production and demo).
 ;;;
 ;;; Effectful (imports os_sys, os_access, os_net_abi, os_net_core_state, os_net_core,
-;;; os_net_access, os_net_url, os_fs_store, os_fs_core, result). Contains ZERO transport code:
-;;; no fetch, no mock, no DNS, no HTTP/1.1, no FLOW, no L2/L3.
-;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 4.9, 8.1:
+;;; os_net_access, os_net_url, result). Contains ZERO transport code and ZERO RAM-disk/WAL
+;;; storage (os_fs_store/log/wire/core); carries the exact AlienFS DomainState + quarantine
+;;; latch projection consulted by browser-live and mock (Section 8.2).
+;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 4.9, 8.1, 8.2:
+;;;   - Lightweight WasmFsState (DomainState map + permanent quarantine latch).
 ;;;   - KernelPort syscall shim (WasmSyscall ADT: request, open, poll, recv, close, derive,
 ;;;     revoke, drop, admin, listen, accept) dispatching onto NetBrokerState.
 ;;;   - Handle marshalling table enforcing (owner-dom, owner-gen, handle-gen) binding (ERR_PERM).
-;;;   - Cross-subsystem quarantine latch synchronizing NetBrokerState and FsStore.
-;;;   - Higher-order FsStore provenance synchronization hook and shared B0 canonical URL validator.
+;;;   - Cross-subsystem quarantine latch synchronizing NetBrokerState and WasmFsState.
+;;;   - Higher-order provenance synchronization hook and shared B0 canonical URL validator.
 
 (module os_net_wasm_port
   (export
     ;; Handle kind & admin op constants (Section 4.9)
     WASM-HANDLE-REQUEST WASM-HANDLE-STREAM WASM-HANDLE-FLOW WASM-HANDLE-ADMIN
     WASM-ADMIN-KILL WASM-ADMIN-QUIESCE WASM-ADMIN-RESUME WASM-ADMIN-RESET
+    ;; Minimal AlienFS DomainState + quarantine projection for T3-Wasm (Section 8.2)
+    WasmFsState make-wasmfsstate wasmfsstate-p
+    wasmfsstate-quarantined wasmfsstate-domains
+    os-net-wasm-fs-new os-net-wasm-fs-register-domain
+    os-net-wasm-fs-get-domain os-net-wasm-fs-set-domain
+    os-net-wasm-fs-quarantine-latch os-net-wasm-fs-quarantined-p
     ;; KernelPort structs & syscall ADT (Sections 2.3, 4.9, 8.1)
     WasmHandleRef make-wasmhandleref wasmhandleref-p
     wasmhandleref-handle wasmhandleref-handle-gen wasmhandleref-owner-dom
@@ -46,8 +54,6 @@
   (import os_net_core :as core)
   (import os_net_access :as acc)
   (import os_net_url :as url)
-  (import os_fs_store :as fss)
-  (import os_fs_core :as fsc)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -72,6 +78,39 @@
   ;; Admin operation tag: quarantine reset (always ERR_NOSYS in v1).
   (def WASM-ADMIN-RESET () -> i64 4)
 
+  ;; Minimal AlienFS DomainState + permanent quarantine latch projection for T3-Wasm (Section 8.2).
+  (struct WasmFsState
+    (quarantined bool)
+    (domains (map i64 acc-fs/DomainState)))
+
+  ;; Construct an empty, unquarantined WasmFsState.
+  (def os-net-wasm-fs-new () -> WasmFsState
+    (make-wasmfsstate nil (map)))
+
+  ;; Register one domain in WasmFsState with default clean provenance (gen=1, hwm=0, fhwm=0, sinks=63).
+  (def os-net-wasm-fs-register-domain ((fs-st WasmFsState) (dom-id i64)
+                                       (name str) (untrusted bool)) -> WasmFsState
+    (os-net-wasm-fs-set-domain
+      fs-st (acc-fs/make-domainstate dom-id name 1 untrusted 0 0 63 0)))
+
+  ;; Look up one DomainState by dom-id in WasmFsState, returning nil if absent.
+  (def os-net-wasm-fs-get-domain ((fs-st WasmFsState) (dom-id i64)) -> (? acc-fs/DomainState)
+    (let ((dm (wasmfsstate-domains fs-st)))
+      (if (has dm dom-id) (get dm dom-id) nil)))
+
+  ;; Store or update one DomainState in WasmFsState.
+  (def os-net-wasm-fs-set-domain ((fs-st WasmFsState) (ds acc-fs/DomainState)) -> WasmFsState
+    (make-wasmfsstate (wasmfsstate-quarantined fs-st)
+                      (put (wasmfsstate-domains fs-st) (acc-fs/domainstate-dom-id ds) ds)))
+
+  ;; Permanently latch quarantine on WasmFsState (monotonic false -> true).
+  (def os-net-wasm-fs-quarantine-latch ((fs-st WasmFsState)) -> WasmFsState
+    (make-wasmfsstate t (wasmfsstate-domains fs-st)))
+
+  ;; Return true iff WasmFsState quarantine is latched.
+  (def os-net-wasm-fs-quarantined-p ((fs-st WasmFsState)) -> bool
+    (wasmfsstate-quarantined fs-st))
+
   ;; Generation-bound handle entry tracked by KernelPort for guest handle marshalling.
   (struct WasmHandleRef
     (handle i64)
@@ -80,10 +119,10 @@
     (owner-gen i64)
     (kind i64))
 
-  ;; Shared KernelPort state holding the broker state, AlienFS store, and handle marshalling table.
+  ;; Shared KernelPort state holding the broker state, AlienFS DomainState projection, and handles.
   (struct WasmPortState
     (broker cs/NetBrokerState)
-    (fs fss/FsStore)
+    (fs WasmFsState)
     (byob-supported bool)
     (handles (map i64 WasmHandleRef))
     (syscall-count i64))
@@ -115,25 +154,39 @@
   ;; 2. Lifecycle, State Updaters & Handle Marshalling (Sections 4.9, 8.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Construct a WasmPortState from a booted NetBrokerState and FsStore; fails closed if os_sys
-  ;; lacks the registered AlienNet error codes (Section 11).
-  (def os-net-wasm-port-new ((broker cs/NetBrokerState) (fs-st fss/FsStore)
+  ;; Construct a WasmPortState from a booted NetBrokerState and WasmFsState; fails closed if os_sys
+  ;; lacks the registered AlienNet error codes (Section 11). Reconciles quarantine monotonically.
+  (def os-net-wasm-port-new ((broker cs/NetBrokerState) (fs-st WasmFsState)
                              (byob-supported bool)) -> (res/Result WasmPortState str)
     (if (not (and (sys/os-err-known-p (abi/net-err-reset))
                   (sys/os-err-known-p (abi/net-err-timeout))
                   (sys/os-err-known-p (abi/net-err-proto))))
       (res/Err "ERR_STATE: os_sys missing registered AlienNet error codes")
-      (res/Ok (make-wasmportstate broker fs-st byob-supported (map) 0))))
+      (res/Ok (os-net-wasm-port-check-fs-quarantine
+                (make-wasmportstate broker fs-st byob-supported (map) 0)))))
 
-  ;; Replace NetBrokerState inside WasmPortState.
+  ;; Replace NetBrokerState inside WasmPortState, preserving quarantine monotonically in both directions.
   (def os-net-wasm-port-with-broker ((p WasmPortState) (st cs/NetBrokerState)) -> WasmPortState
-    (make-wasmportstate st (wasmportstate-fs p) (wasmportstate-byob-supported p)
-                        (wasmportstate-handles p) (wasmportstate-syscall-count p)))
+    (let* ((was-q (or (core/net-quarantined-p (wasmportstate-broker p))
+                      (os-net-wasm-fs-quarantined-p (wasmportstate-fs p))))
+           (fs1 (if (and (or was-q (core/net-quarantined-p st))
+                         (not (os-net-wasm-fs-quarantined-p (wasmportstate-fs p))))
+                  (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p))
+                  (wasmportstate-fs p)))
+           (p1 (make-wasmportstate st fs1 (wasmportstate-byob-supported p)
+                                   (wasmportstate-handles p) (wasmportstate-syscall-count p))))
+      (os-net-wasm-port-check-fs-quarantine p1)))
 
-  ;; Replace FsStore inside WasmPortState.
-  (def os-net-wasm-port-with-fs ((p WasmPortState) (fs-st fss/FsStore)) -> WasmPortState
-    (make-wasmportstate (wasmportstate-broker p) fs-st (wasmportstate-byob-supported p)
-                        (wasmportstate-handles p) (wasmportstate-syscall-count p)))
+  ;; Replace WasmFsState inside WasmPortState, preserving quarantine monotonically in both directions.
+  (def os-net-wasm-port-with-fs ((p WasmPortState) (fs-st WasmFsState)) -> WasmPortState
+    (let* ((was-q (or (os-net-wasm-fs-quarantined-p (wasmportstate-fs p))
+                      (core/net-quarantined-p (wasmportstate-broker p))))
+           (fs1 (if (and was-q (not (os-net-wasm-fs-quarantined-p fs-st)))
+                  (os-net-wasm-fs-quarantine-latch fs-st)
+                  fs-st))
+           (p1 (make-wasmportstate (wasmportstate-broker p) fs1 (wasmportstate-byob-supported p)
+                                   (wasmportstate-handles p) (wasmportstate-syscall-count p))))
+      (os-net-wasm-port-check-fs-quarantine p1)))
 
   ;; Advance monotonic boot-relative now_ms on the broker state.
   (def os-net-wasm-port-with-now ((p WasmPortState) (now-ms i64)) -> WasmPortState
@@ -192,16 +245,24 @@
     (let* ((st0 (wasmportstate-broker p))
            (lr (core/net-quarantine-latch-cross st0 reason))
            (st1 (core/net-quarantine-finalize (cs/netquarlatchresult-state lr) lr))
-           (fs1 (fss/os-fs-quarantine-latch (wasmportstate-fs p))))
+           (fs1 (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p))))
       (make-wasmportstate st1 fs1 (wasmportstate-byob-supported p)
                           (wasmportstate-handles p) (wasmportstate-syscall-count p))))
 
-  ;; Propagate AlienFS quarantine into the network broker if FsStore is already quarantined.
+  ;; Reconcile quarantine monotonically in both directions between WasmFsState and NetBrokerState.
   (def os-net-wasm-port-check-fs-quarantine ((p WasmPortState)) -> WasmPortState
-    (if (and (fss/os-fs-store-quarantined-p (wasmportstate-fs p))
-             (not (core/net-quarantined-p (wasmportstate-broker p))))
-      (os-net-wasm-port-quarantine-latch p "fs_quarantine_propagated")
-      p))
+    (let ((fs-q (os-net-wasm-fs-quarantined-p (wasmportstate-fs p)))
+          (br-q (core/net-quarantined-p (wasmportstate-broker p))))
+      (cond
+        ((and fs-q (not br-q))
+         (os-net-wasm-port-quarantine-latch p "fs_quarantine_propagated"))
+        ((and br-q (not fs-q))
+         (make-wasmportstate (wasmportstate-broker p)
+                             (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p))
+                             (wasmportstate-byob-supported p)
+                             (wasmportstate-handles p)
+                             (wasmportstate-syscall-count p)))
+        (t p))))
 
   ;; Return the maximum of two integers.
   (def- imax ((a i64) (b i64)) -> i64
@@ -209,56 +270,62 @@
 
   ;; Pull AlienFS DomainState and monotonically join it with NetPrincipal (max hwm, max fhwm,
   ;; fxand sinks, monotone ramfs-frozen), writing the joined tuple to both stores without ever
-  ;; lowering AlienFS provenance (Section 4.5, 8.2). Fails closed if dom-id is absent in either store.
+  ;; lowering AlienFS provenance (Section 4.5, 8.2). Fails closed if dom-id is absent in either
+  ;; store or if DomainState.gen != NetPrincipal.domain-gen (same-generation guarantee).
   (def os-net-wasm-port-join-fs-prov ((p WasmPortState) (dom-id i64)) -> (res/Result WasmPortState str)
     (let* ((st (wasmportstate-broker p))
            (pmap (cs/netbrokerstate-principals st))
            (fs-st (wasmportstate-fs p))
-           (fs-dom (fss/os-fs-get-domain fs-st dom-id)))
+           (fs-dom (os-net-wasm-fs-get-domain fs-st dom-id)))
       (if (or (null fs-dom) (not (has pmap dom-id)))
         (res/Err "ERR_RIGHTS")
-        (let* ((np (get pmap dom-id))
-               (hwm (imax (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
-               (fhwm (imax (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
-               (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
-               (frozen (or (cs/netprincipal-ramfs-frozen np) (fx>= hwm 2) (not (fx= sinks 63))))
-               (np2 (cs/net-principal-with-prov np hwm fhwm sinks frozen))
-               (st2 (cs/net-broker-with-principals st (put pmap dom-id np2)
-                                                   (cs/netbrokerstate-next-gen st)))
-               (fs2 (fss/os-fs-set-domain
-                      fs-st
-                      (acc-fs/make-domainstate
-                        (acc-fs/domainstate-dom-id fs-dom)
-                        (acc-fs/domainstate-name fs-dom)
-                        (acc-fs/domainstate-gen fs-dom)
-                        (acc-fs/domainstate-untrusted fs-dom)
-                        hwm fhwm sinks
-                        (acc-fs/domainstate-slot-count fs-dom)))))
-          (res/Ok (os-net-wasm-port-with-fs (os-net-wasm-port-with-broker p st2) fs2))))))
+        (let ((np (get pmap dom-id)))
+          (if (not (fx= (acc-fs/domainstate-gen fs-dom) (cs/netprincipal-domain-gen np)))
+            (res/Err "ERR_RIGHTS")
+            (let* ((hwm (imax (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
+                   (fhwm (imax (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
+                   (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
+                   (frozen (or (cs/netprincipal-ramfs-frozen np) (fx>= hwm 2) (not (fx= sinks 63))))
+                   (np2 (cs/net-principal-with-prov np hwm fhwm sinks frozen))
+                   (st2 (cs/net-broker-with-principals st (put pmap dom-id np2)
+                                                       (cs/netbrokerstate-next-gen st)))
+                   (fs2 (os-net-wasm-fs-set-domain
+                          fs-st
+                          (acc-fs/make-domainstate
+                            (acc-fs/domainstate-dom-id fs-dom)
+                            (acc-fs/domainstate-name fs-dom)
+                            (acc-fs/domainstate-gen fs-dom)
+                            (acc-fs/domainstate-untrusted fs-dom)
+                            hwm fhwm sinks
+                            (acc-fs/domainstate-slot-count fs-dom)))))
+              (res/Ok (os-net-wasm-port-with-fs (os-net-wasm-port-with-broker p st2) fs2))))))))
 
-  ;; Monotonically synchronize one domain's provenance between NetPrincipal and FsStore (Section 4.5).
-  ;; Never lowers AlienFS provenance; returns p unchanged if the domain is absent.
+  ;; Monotonically synchronize one domain's provenance between NetPrincipal and WasmFsState (Section 4.5).
+  ;; Never lowers AlienFS provenance; returns p unchanged if absent or generations differ.
   (def os-net-wasm-port-sync-fs-prov ((p WasmPortState) (dom-id i64)) -> WasmPortState
     (match (os-net-wasm-port-join-fs-prov p dom-id)
       ((res/Ok p1) p1)
       ((res/Err _) p)))
 
-  ;; Synchronize one domain's merged provenance into FsStore via a caller-provided updater after
-  ;; computing the monotonic join against FsStore DomainState (never lowers AlienFS provenance).
+  ;; Synchronize one domain's merged provenance into WasmFsState via a caller-provided updater after
+  ;; computing the monotonic join against WasmFsState DomainState (never lowers AlienFS provenance;
+  ;; skips join and returns p unchanged if absent or generations differ).
   (def os-net-wasm-port-sync-fs-prov-with ((p WasmPortState) (dom-id i64)
-                                           (apply-prov (fn (fss/FsStore i64 i64 i64 i64) fss/FsStore))) -> WasmPortState
+                                           (apply-prov (fn (WasmFsState i64 i64 i64 i64) WasmFsState))) -> WasmPortState
     (let* ((st (wasmportstate-broker p))
            (pmap (cs/netbrokerstate-principals st))
            (fs-st (wasmportstate-fs p))
-           (fs-dom (fss/os-fs-get-domain fs-st dom-id)))
+           (fs-dom (os-net-wasm-fs-get-domain fs-st dom-id)))
       (if (or (null fs-dom) (not (has pmap dom-id)))
         p
-        (let* ((np (get pmap dom-id))
-               (hwm (imax (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
-               (fhwm (imax (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
-               (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
-               (fs2 (apply-prov fs-st dom-id hwm fhwm sinks)))
-          (os-net-wasm-port-with-fs p fs2)))))
+        (let ((np (get pmap dom-id)))
+          (if (not (fx= (acc-fs/domainstate-gen fs-dom) (cs/netprincipal-domain-gen np)))
+            p
+            (let* ((hwm (imax (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
+                   (fhwm (imax (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
+                   (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
+                   (fs2 (apply-prov fs-st dom-id hwm fhwm sinks)))
+              (os-net-wasm-port-with-fs p fs2)))))))
 
   ;; B0 canonical URL validation and Section 5.1 special-use name refusal (Section 8.2 B0).
   (def os-net-wasm-port-validate-url-b0 ((raw-url str)) -> (res/Result url/ParsedUrl str)
@@ -313,7 +380,7 @@
          (let* ((cr (core/net-admin-kill st caller slot-id))
                 (p1 (bump-syscalls (os-net-wasm-port-with-broker p (cs/netcallresult-state cr))))
                 (p2 (if (core/net-quarantined-p (wasmportstate-broker p1))
-                      (os-net-wasm-port-with-fs p1 (fss/os-fs-quarantine-latch (wasmportstate-fs p1)))
+                      (os-net-wasm-port-with-fs p1 (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p1)))
                       p1)))
            (make-wasmportresult p2 (cs/netcallresult-outcome cr) nil "" 0)))
         ((fx= op (WASM-ADMIN-RESET))

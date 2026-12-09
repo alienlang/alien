@@ -90,6 +90,10 @@
               (and (st/boot-id-valid-p "boot-1.2_3:A") (st/boot-id-valid-p ok128)
                    (not (st/boot-id-valid-p "")) (not (st/boot-id-valid-p bad129))
                    (not (st/boot-id-valid-p "a/b")) (not (st/boot-id-valid-p "a b"))
+                   (not (st/boot-id-valid-p "unknown")) (not (st/boot-id-valid-p ".")) (not (st/boot-id-valid-p ".."))
+                   (not (st/boot-id-valid-p "UNKNOWN")) (not (st/boot-id-valid-p "Unknown"))
+                   (fx= (err-code (st/intent-failed-filename t "unknown")) 1)
+                   (fx= (err-code (st/intent-failed-filename t "..")) 1)
                    (st/engine-file-name-p "manifest.0") (st/engine-file-name-p "manifest.1")
                    (st/engine-file-name-p "genesis.adms") (st/engine-file-name-p "log-1.adml")
                    (st/engine-file-name-p "seg-1-0.adms")
@@ -705,7 +709,22 @@
                        ((res/Ok _) nil)
                        ((res/Err pr)
                         (and (fx= (st/store-err-code (cdr pr)) 8)
-                             (equal (st/sim-get-pending (car pr) nm ed2 ".destroying") ""))))))))))
+                             (equal (st/sim-get-pending (car pr) nm ed2 ".destroying") "")))))))
+         (chk "destroy unlinks .created first while .destroying stands (section 5 ordering)"
+              (match (st/sim-create-edition fs0 nm ed1 2 2 1048576 gen l1 s0-full)
+                ((res/Err _) nil)
+                ((res/Ok f-live)
+                 ;; Seed a stray file `.a` sorting lexicographically before `.created` to pin explicit `.created`-first
+                 ;; ordering independent of directory listing order.
+                 ;; Steps: 1=write .destroying, 2=flush .destroying, 3=unlink .created, 4=crash before next unlink!
+                 (let ((f-stray (st/sim-put-raw f-live nm ed1 ".a" "x" t)))
+                   (match (st/sim-destroy-name (st/sim-set-crash-after f-stray 4) nm)
+                     ((res/Ok _) nil)
+                     ((res/Err pr)
+                      (and (fx= (st/store-err-code (cdr pr)) 7)
+                           (equal (st/sim-get-pending (car pr) nm ed1 ".created") "")
+                           (equal (st/sim-get-pending (car pr) nm ed1 ".a") "x")
+                           (fx> (len (st/sim-get-pending (car pr) nm ed1 ".destroying")) 30)))))))))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
