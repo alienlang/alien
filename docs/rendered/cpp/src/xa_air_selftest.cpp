@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 145 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -474,6 +475,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 
 [[nodiscard]] AlVal xa_air_v_check_late_handler_insts(auto insts, auto i, auto n, auto ce_blk, auto ce_idx, auto valtbl, auto fn_name, auto blk_name, auto errs);
+[[nodiscard]] AlVal xa_air_w13b_verify_st(auto acc);
 [[nodiscard]] AlVal xa_air_st_zeros(auto n, auto acc);
 
 /// Counts the number of active arena frames currently nested on a LIFO region stack.
@@ -6267,7 +6269,35 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
       return al_cons("b3-box-placement", e5);
     }
   }();
-  const auto wmod = xa_air_parse_mod(al_head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")));
+  const auto wmod0 = xa_air_parse_mod(al_head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+  const auto wfn0 = al_if(al_truthy(xa_air_err_p(wmod0)), [&]() { return nullptr; }, [&]() { return al_head(xa_air_mod_funcs(al_tail(wmod0))); });
+  const auto wmod = [&]() -> AlVal {
+    if (al_is_null(wfn0)) {
+      return wmod0;
+    } else {
+      return xa_air_ok(
+        xa_air_mk_mod(
+          "m",
+          nullptr,
+          al_list(
+            xa_air_mk_fn(
+              xa_air_fn_name(wfn0),
+              xa_air_fn_params(wfn0),
+              xa_air_fn_rets(wfn0),
+              xa_air_fn_effects(wfn0),
+              xa_air_fn_caps(wfn0),
+              xa_air_fn_blocks(wfn0),
+              xa_air_fn_valtbl(wfn0),
+              xa_air_fn_valord(wfn0),
+              xa_air_fn_blkidx(wfn0),
+              al_list("closed-world")
+            )
+          ),
+          nullptr
+        )
+      );
+    }
+  }();
   const auto umod = xa_air_parse_mod(al_head(xa_std_parse_lisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
   const auto xao7_min = al_bytes_concat(al_list("XAO7", al_bytes_u32(int64_t{0}), xa_air_st_zeros(int64_t{88}, nullptr)));
   const auto d1 = al_if(al_truthy(xa_air_err_p(wmod)), [&]() { return ""; }, [&]() { return xa_air_dual_abi_desc(nullptr, al_tail(wmod), nullptr, "OBJ"); });
@@ -6329,11 +6359,143 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
       return al_cons("win64-mir-dump-ev", e7);
     }
   }();
-  if (al_is_null(e8)) {
+  const auto e9 = xa_air_w13b_verify_st(e8);
+  if (al_is_null(e9)) {
     return al_list(true, "xa-air-w13b-selftest");
   } else {
-    return al_list(nullptr, "xa-air-w13b-selftest", al_reverse(e8));
+    return al_list(nullptr, "xa-air-w13b-selftest", al_reverse(e9));
   }
+}
+
+/// Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+[[nodiscard]] AlVal xa_air_w13b_mk_abi_c(auto fc, auto cb0, auto ci0, auto abiv) {
+  const auto nb = xa_air_mk_blk(
+    int64_t{0},
+    "e",
+    xa_air_blk_params(cb0),
+    std::vector<AlVal>{
+      xa_air_mk_inst(
+        xa_air_inst_dsts(ci0),
+        xa_air_inst_op(ci0),
+        xa_air_inst_args(ci0),
+        xa_air_inst_facts(ci0),
+        xa_air_inst_src(ci0),
+        al_list(al_cons("abi", abiv))
+      ),
+    },
+    xa_air_blk_term(cb0),
+    nullptr
+  );
+  return xa_air_mk_fn(
+    xa_air_fn_name(fc),
+    xa_air_fn_params(fc),
+    xa_air_fn_rets(fc),
+    xa_air_fn_effects(fc),
+    xa_air_fn_caps(fc),
+    std::vector<AlVal>{nb},
+    xa_air_fn_valtbl(fc),
+    xa_air_fn_valord(fc),
+    xa_air_fn_blkidx(fc),
+    nullptr
+  );
+}
+
+/// M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+[[nodiscard]] AlVal xa_air_w13b_verify_st(auto acc) {
+  const auto p_rmv = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))");
+  const auto p_v2 = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))");
+  const auto p_cw = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))");
+  const auto pr = xa_air_parse_str("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))");
+  const auto fns = al_if(al_truthy(al_head(pr)), [&]() { return xa_air_mod_funcs(al_tail(pr)); }, [&]() { return nullptr; });
+  const auto fg = al_nth(int64_t{0}, fns);
+  const auto fc = al_nth(int64_t{1}, fns);
+  const auto fg_rmv = xa_air_mk_fn(
+    xa_air_fn_name(fg),
+    xa_air_fn_params(fg),
+    xa_air_fn_rets(fg),
+    xa_air_fn_effects(fg),
+    xa_air_fn_caps(fg),
+    xa_air_fn_blocks(fg),
+    xa_air_fn_valtbl(fg),
+    xa_air_fn_valord(fg),
+    xa_air_fn_blkidx(fg),
+    al_list("closed-world", "raw-mv")
+  );
+  const auto cb0 = al_at_c<0>(xa_air_fn_blocks(fc));
+  const auto ci0 = al_at_c<0>(xa_air_blk_insts(cb0));
+  const auto v_miss = xa_air_verify_mod(xa_air_mk_mod("m", nullptr, al_list(fg_rmv, fc), nullptr));
+  const auto v_bad = xa_air_verify_mod(
+    xa_air_mk_mod(
+      "m",
+      nullptr,
+      al_list(
+        fg_rmv,
+        xa_air_w13b_mk_abi_c(
+          fc,
+          cb0,
+          ci0,
+          sexp(
+            sexp(al_sym("raw-f64-v2")),
+            sexp(al_sym("params"), "val"),
+            sexp(al_sym("rets"), "val", "val")
+          )
+        )
+      ),
+      nullptr
+    )
+  );
+  const auto v_swap = xa_air_verify_mod(
+    xa_air_mk_mod(
+      "m",
+      nullptr,
+      al_list(
+        fg_rmv,
+        xa_air_w13b_mk_abi_c(
+          fc,
+          cb0,
+          ci0,
+          sexp(
+            sexp(al_sym("raw-mv")),
+            sexp(al_sym("rets"), "val"),
+            sexp(al_sym("params"), "val", "val")
+          )
+        )
+      ),
+      nullptr
+    )
+  );
+  const auto v_stale = xa_air_verify_mod(
+    xa_air_mk_mod(
+      "m",
+      nullptr,
+      al_list(
+        fg,
+        xa_air_w13b_mk_abi_c(
+          fc,
+          cb0,
+          ci0,
+          sexp(
+            sexp(al_sym("raw-mv")),
+            sexp(al_sym("params"), "val"),
+            sexp(al_sym("rets"), "val", "val")
+          )
+        )
+      ),
+      nullptr
+    )
+  );
+  const auto e1 = al_if((al_is_null(al_head(p_rmv)) && al_is_null(al_head(p_v2)) && al_is_null(al_head(p_cw))), [&]() { return acc; }, [&]() { return al_cons("w13b-reserved-attr-parse", acc); });
+  const auto e2 = [&]() -> AlVal {
+    if (al_is_null(al_head(v_miss)) &&
+      al_is_null(al_head(v_bad)) &&
+      al_is_null(al_head(v_swap)) &&
+      al_is_null(al_head(v_stale))) {
+      return e1;
+    } else {
+      return al_cons("w13b-verify-abi-mod", e1);
+    }
+  }();
+  return e2;
 }
 
 /// Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.

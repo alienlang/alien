@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -788,12 +788,355 @@ export function xavFpmUsPut(fpm: XaiFpMap, u: unknown): XaiFpMap {
 }
 
 /**
- * True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
- * no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+ * True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+ * provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
  */
 export function xavFpmBareP(fpm: XaiFpMap): boolean {
   const n = al_len(fpm);
-  return (al_bool((n === 0n)) || (al_bool((n === 1n)) && al_bool(fpm.has(40n))));
+  return (
+    al_bool((n === 0n)) ||
+    al_bool((n === al_wrap(((fpm.has(40n) ? 1n : 0n) + (fpm.has(41n) ? 1n : 0n)))))
+  );
+}
+
+/** Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty. */
+export function xavFpmHp(fpm: XaiFpMap): unknown {
+  if ((al_len(fpm) === 0n)) {
+    return null;
+  } else {
+    return al_map_get_or(fpm, 41n, null);
+  }
+}
+
+/** `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty. */
+export function xavFpmHpPut(fpm: XaiFpMap, hp: unknown): XaiFpMap {
+  if (((hp === null) ||
+    ((nth(0n, hp) === 0n) &&
+      (nth(1n, hp) === 0n) &&
+      (nth(2n, hp) === 0n) &&
+      (nth(3n, hp) === 0n) &&
+      (nth(4n, hp) === null)))) {
+    if (fpm.has(41n)) {
+      return mapDel(fpm, 41n);
+    } else {
+      return fpm;
+    }
+  } else {
+    return mapPut(fpm, 41n, hp);
+  }
+}
+
+/** Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1. */
+// local
+function xavHpPreGet(pre: unknown, r: bigint): bigint {
+  if ((pre === null)) {
+    return -1n;
+  } else if ((head(head(pre)) === r)) {
+    return tail(head(pre));
+  } else if ((head(head(pre)) > r)) {
+    return -1n;
+  } else {
+    return xavHpPreGet(tail(pre), r);
+  }
+}
+
+/** Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`. */
+// local
+function xavHpPrePut(pre: unknown, r: bigint, d: bigint, acc: unknown): unknown {
+  if ((pre === null)) {
+    return xavUsRevapp(acc, [cons(r, d)]);
+  } else if ((head(head(pre)) === r)) {
+    return xavUsRevapp(acc, cons(cons(r, d), tail(pre)));
+  } else if ((head(head(pre)) > r)) {
+    return xavUsRevapp(acc, cons(cons(r, d), pre));
+  } else {
+    return xavHpPrePut(tail(pre), r, d, cons(head(pre), acc));
+  }
+}
+
+/** Remove every register in `wmask` from ascending `hp-pre` alist `pre`. */
+// local
+function xavHpPreDelMask(pre: unknown, wmask: bigint, acc: unknown): unknown {
+  if ((pre === null)) {
+    return xavUsRevapp(acc, null);
+  } else if ((!((wmask & xavBit(head(head(pre)))) === 0n))) {
+    return xavHpPreDelMask(tail(pre), wmask, acc);
+  } else {
+    return xavHpPreDelMask(tail(pre), wmask, cons(head(pre), acc));
+  }
+}
+
+/** Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`. */
+// local
+function xavHpPreInter(a: unknown, b: unknown, acc: unknown): unknown {
+  if (((a === null) || (b === null))) {
+    return xavUsRevapp(acc, null);
+  } else if ((head(head(a)) < head(head(b)))) {
+    return xavHpPreInter(tail(a), b, acc);
+  } else if ((head(head(a)) > head(head(b)))) {
+    return xavHpPreInter(a, tail(b), acc);
+  } else if ((tail(head(a)) === tail(head(b)))) {
+    return xavHpPreInter(tail(a), tail(b), cons(head(a), acc));
+  } else {
+    return xavHpPreInter(tail(a), tail(b), acc);
+  }
+}
+
+/** Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`. */
+export function xavHpJoin(a: unknown, b: unknown): unknown {
+  if (((a === null) || (b === null))) {
+    return null;
+  } else if (al_equal(a, b)) {
+    return a;
+  } else {
+    const r1 = nth(0n, a);
+    const r2 = nth(0n, b);
+    const g1 = nth(1n, a);
+    const g2 = nth(1n, b);
+    const k1 = nth(2n, a);
+    const k2 = nth(2n, b);
+    const rem = ((r1 < r2) ? r1 : r2);
+    const g = ((g1 < g2) ? g1 : g2);
+    const rk = ((k1 === k2) ? k1 : 0n);
+    const hc = (nth(3n, a) & nth(3n, b));
+    const pre = xavHpPreInter(nth(4n, a), nth(4n, b), null);
+    if (((rem === 0n) && (g === 0n) && (rk === 0n) && (hc === 0n) && (pre === null))) {
+      return null;
+    } else {
+      return [rem, g, rk, hc, pre];
+    }
+  }
+}
+
+/**
+ * True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+ * (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+ */
+export function xavAmirHpR12OkP(ins: readonly unknown[], fpm: XaiFpMap, r12b: bigint): boolean {
+  const op = head(ins);
+  const hp = xavFpmHp(fpm);
+  const rem = ((hp === null) ? 0n : nth(0n, hp));
+  const grant = ((hp === null) ? 0n : nth(1n, hp));
+  const hc = ((hp === null) ? 0n : nth(3n, hp));
+  if (((op === 11n) && (xavI1(ins) === 12n))) {
+    const step = xavI2(ins);
+    return (
+      al_truthy(fixnump(step))
+        ? (al_bool((step > 0n)) && (al_bool(((step & 7n) === 0n)) && al_bool((step <= rem))))
+        : null
+    );
+  } else if (((op === 14n) && (xavI1(ins) === 12n))) {
+    const base = xavI2(ins);
+    const step = xavI3(ins);
+    return (
+      al_truthy(fixnump(step))
+        ? (
+          al_bool((step > 0n)) &&
+          (
+            al_bool(((step & 7n) === 0n)) &&
+            (
+              (al_bool((base === 0n)) && (al_bool((grant > 0n)) && al_bool((step <= grant)))) ||
+              (al_bool((base === 12n)) && al_bool((step <= rem)))
+            )
+          )
+        )
+        : null
+    );
+  } else if (((op === 1n) && (xavI1(ins) === 12n))) {
+    const src = xavI2(ins);
+    return (
+      al_truthy(fixnump(src))
+        ? (
+          al_bool((src >= 0n)) &&
+          (
+            al_bool((src < 16n)) &&
+            (al_bool((!((r12b & xavBit(src)) === 0n))) && al_bool((!((hc & xavBit(src)) === 0n))))
+          )
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`. */
+export function xavAmirHpStep(ins: readonly unknown[], op: bigint, wmask: bigint, r12BorrowedP: boolean, fpm: XaiFpMap, fpmOut: XaiFpMap): XaiFpMap {
+  if (al_truthy(r12BorrowedP)) {
+    return xavFpmHpPut(fpmOut, null);
+  } else {
+    const hp = xavFpmHp(fpm);
+    const rem = ((hp === null) ? 0n : nth(0n, hp));
+    const grant = ((hp === null) ? 0n : nth(1n, hp));
+    const rk = ((hp === null) ? 0n : nth(2n, hp));
+    const hc = ((hp === null) ? 0n : nth(3n, hp));
+    const pre = ((hp === null) ? null : nth(4n, hp));
+    const rk1 = (((op === 4n) && (xavI1(ins) === 7n)) ? (() => {
+      const k = xavI2(ins);
+      if ((al_truthy(fixnump(k)) && (k > 0n) && ((k & 7n) === 0n))) {
+        return k;
+      } else {
+        return 0n;
+      }
+    })() : ((!((wmask & 128n) === 0n)) ? 0n : rk));
+    if ((!((wmask & 8192n) === 0n))) {
+      return xavFpmHpPut(fpmOut, [0n, 0n, rk1, 0n, null]);
+    } else if ((!((wmask & 4096n) === 0n))) {
+      const rem1 = (((op === 11n) && (xavI1(ins) === 12n) && al_truthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) ? al_wrap((rem - xavI2(ins))) : (((op === 14n) &&
+        (xavI1(ins) === 12n) &&
+        (xavI2(ins) === 0n) &&
+        al_truthy(fixnump(xavI3(ins))) &&
+        (grant >= xavI3(ins))) ? al_wrap((grant - xavI3(ins))) : (((op === 14n) &&
+        (xavI1(ins) === 12n) &&
+        (xavI2(ins) === 12n) &&
+        al_truthy(fixnump(xavI3(ins))) &&
+        (rem >= xavI3(ins))) ? al_wrap((rem - xavI3(ins))) : 0n)));
+      return xavFpmHpPut(fpmOut, [rem1, 0n, rk1, 0n, null]);
+    } else {
+      const grant1 = (((wmask & 1n) === 0n) ? grant : 0n);
+      const hc1 = (hc & ((wmask ^ 65535n) & 65535n));
+      const pre0 = ((pre === null) ? null : xavHpPreDelMask(pre, wmask, null));
+      const pre1 = (((op === 14n) &&
+        (!(xavI1(ins) === 12n)) &&
+        al_truthy(fixnump(xavI3(ins))) &&
+        (xavI3(ins) > 0n) &&
+        ((xavI3(ins) & 7n) === 0n)) ? (() => {
+        const b = xavI2(ins);
+        if ((b === 12n)) {
+          return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), null);
+        } else if ((xavHpPreGet(pre, b) >= 0n)) {
+          return xavHpPrePut(pre0, xavI1(ins), al_wrap((xavHpPreGet(pre, b) + xavI3(ins))), null);
+        } else {
+          return pre0;
+        }
+      })() : (((op === 11n) &&
+        (!(xavI1(ins) === 12n)) &&
+        al_truthy(fixnump(xavI2(ins))) &&
+        (xavI2(ins) > 0n) &&
+        ((xavI2(ins) & 7n) === 0n) &&
+        (xavHpPreGet(pre, xavI1(ins)) >= 0n)) ? xavHpPrePut(pre0, xavI1(ins), al_wrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), null) : (((op === 1n) && (!(xavI1(ins) === 12n))) ? (() => {
+        const s = xavI2(ins);
+        if ((s === 12n)) {
+          return xavHpPrePut(pre0, xavI1(ins), 0n, null);
+        } else if ((xavHpPreGet(pre, s) >= 0n)) {
+          return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), null);
+        } else {
+          return pre0;
+        }
+      })() : pre0)));
+      return xavFpmHpPut(fpmOut, [rem, grant1, rk1, hc1, pre1]);
+    }
+  }
+}
+
+/**
+ * Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+ * (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+ */
+export function xavAmirHpStepCall(tgt: unknown, fpmIn: XaiFpMap, fpmOut: XaiFpMap): XaiFpMap {
+  if (al_equal(tgt, "rt_alloc")) {
+    const hp = xavFpmHp(fpmIn);
+    const rk = ((hp === null) ? 0n : nth(2n, hp));
+    return xavFpmHpPut(fpmOut, (((rk > 0n) && (rk <= 32768n)) ? [0n, rk, 0n, 0n, null] : null));
+  } else {
+    return xavFpmHpPut(fpmOut, null);
+  }
+}
+
+/**
+ * Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+ * ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+ */
+export function xavAmirHpProveEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint, fpm: XaiFpMap): [bigint, bigint, bigint] {
+  const hp = xavFpmHp(fpm);
+  if (((hp === null) || (nth(4n, hp) === null) || (al_wrap((e - s)) < 2n))) {
+    return [-1n, -1n, 0n];
+  } else {
+    const ins1 = al_at(imap, al_wrap((e - 2n)));
+    const ins0 = al_at(imap, al_wrap((e - 1n)));
+    const op1 = head(ins1);
+    const op0 = head(ins0);
+    if ((!((op1 === 22n) && ((op0 === 5n) || (op0 === 6n))))) {
+      return [-1n, -1n, 0n];
+    } else {
+      const r1 = xavI1(ins1);
+      const r2 = xavI2(ins1);
+      const cc = xavI1(ins0);
+      const tgt = xavI2(ins0);
+      const tk = xavLblKey(tgt);
+      const tb = (l2b.has(tk) ? (l2b.get(tk) ?? null) : -1n);
+      const pre = nth(4n, hp);
+      if ((r2 === 13n)) {
+        const d = xavHpPreGet(pre, r1);
+        if ((d <= 0n)) {
+          return [-1n, -1n, 0n];
+        } else if ((al_equal(cc, "a") && (al_truthy(xavTrapLabelP(tgt)) || ((tb >= 0n) && (!(tb === fallBlk)))))) {
+          return [fallBlk, r1, d];
+        } else if ((al_equal(cc, "be") && (tb >= 0n) && (!(tb === fallBlk)))) {
+          return [tb, r1, d];
+        } else {
+          return [-1n, -1n, 0n];
+        }
+      } else if ((r1 === 13n)) {
+        const d = xavHpPreGet(pre, r2);
+        if ((d <= 0n)) {
+          return [-1n, -1n, 0n];
+        } else if ((al_equal(cc, "b") && (al_truthy(xavTrapLabelP(tgt)) || ((tb >= 0n) && (!(tb === fallBlk)))))) {
+          return [fallBlk, r2, d];
+        } else if ((al_equal(cc, "ae") && (tb >= 0n) && (!(tb === fallBlk)))) {
+          return [tb, r2, d];
+        } else {
+          return [-1n, -1n, 0n];
+        }
+      } else {
+        return [-1n, -1n, 0n];
+      }
+    }
+  }
+}
+
+/** Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`. */
+export function xavAmirMarkHpEdges(edges: XaiEdgeList, hpBlk: bigint, hpReg: bigint, hpD: bigint, acc: XaiEdgeList): XaiEdgeList {
+  if ((edges === null)) {
+    return reverse(acc);
+  } else {
+    const ed = head(edges);
+    const st = tail(ed);
+    if ((!(head(ed) === hpBlk))) {
+      return xavAmirMarkHpEdges(tail(edges), hpBlk, hpReg, hpD, cons(ed, acc));
+    } else {
+      const fpm = al_at(st, 10n);
+      const hp = xavFpmHp(fpm);
+      const rem = ((hp === null) ? 0n : nth(0n, hp));
+      const grant = ((hp === null) ? 0n : nth(1n, hp));
+      const rk = ((hp === null) ? 0n : nth(2n, hp));
+      const hc = ((hp === null) ? 0n : nth(3n, hp));
+      const pre = ((hp === null) ? null : nth(4n, hp));
+      const rem1 = ((hpD > rem) ? hpD : rem);
+      const hc1 = (hc | xavBit(hpReg));
+      const nfpm = xavFpmHpPut(fpm, [rem1, grant, rk, hc1, pre]);
+      const nst = xavAmirStCfiOf(
+        xavAmirMkSt(
+          al_at(st, 0n),
+          al_at(st, 1n),
+          al_at(st, 2n),
+          al_at(st, 3n),
+          al_at(st, 4n),
+          al_at(st, 5n),
+          al_at(st, 6n),
+          al_at(st, 7n),
+          al_at(st, 8n),
+          al_at(st, 9n),
+          nfpm,
+          al_at(st, 11n),
+          al_at(st, 12n),
+          al_at(st, 13n)
+        ),
+        st
+      );
+      return xavAmirMarkHpEdges(tail(edges), hpBlk, hpReg, hpD, cons(cons(head(ed), nst), acc));
+    }
+  }
 }
 
 /** The reversed range list `acc` prepended onto `tail`. */
@@ -931,7 +1274,16 @@ function xavFpmMergeLeft(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap): XaiFpMap {
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw")))))));
+    })() : ((k === 41n) ? (() => {
+      const m = xavHpJoin(va, al_map_get_or(b, k, null));
+      if ((m === null)) {
+        return mapDel(a, k);
+      } else if (al_equal(m, va)) {
+        return a;
+      } else {
+        return mapPut(a, k, m);
+      }
+    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))))));
     return xavFpmMergeLeft(tail(ks), a1, b);
   }
 }

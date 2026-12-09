@@ -2186,8 +2186,16 @@ function xavAirBuiltinCloNames() {
     "i64-vec-radix-part8",
     "u8-vec-adc-rows",
     "u8-vec-blit-2d",
+    "u8-vec-copy",
     "u8-vec-copy-str-2d",
+    "u8-vec-fill",
     "u8-vec-hamming-rows",
+    "u8-vec-set-u16",
+    "u8-vec-set-u32",
+    "u8-vec-set-u56",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at",
     "uring-close",
     "uring-open",
     "uring-ring-pread-u8",
@@ -4695,11 +4703,21 @@ function xavAirVerifyModOpts(modForm, allowEmpty) {
         if ((okG === null)) {
           return [null, errG, 0n];
         } else {
-          return xavAirVerifyFnsLoop(fns, fnEffMap, 0n, [
-            xavAirBuildOpMap(xavAirOpRows(), new Map()),
-            sigm,
-            xavAirBuildStrSet(xavAirBuiltinCloNames(), new Map())
-          ]);
+          const [okF, msgF, nf] = xavAirVerifyFnsLoop(fns, fnEffMap, 0n, [
+  xavAirBuildOpMap(xavAirOpRows(), new Map()),
+  sigm,
+  xavAirBuildStrSet(xavAirBuiltinCloNames(), new Map())
+]);
+          if ((okF === null)) {
+            return [null, msgF, nf];
+          } else {
+            const [okA, msgA] = xavT2CheckAirAbiMod(modForm);
+            if ((okA === null)) {
+              return [null, msgA, nf];
+            } else {
+              return [true, "OK", nf];
+            }
+          }
         }
       }
     }

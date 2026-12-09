@@ -1944,15 +1944,39 @@ xa_builtin_info_u8(Name) ->
                                     true -> [5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"];
                                     false -> case (Name =:= "u8-vec-blit-2d") of
                                         true -> [8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"];
-                                        false -> case (Name =:= "u8-vec-find") of
-                                            true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
-                                            false -> case (Name =:= "u8-vec-sum") of
-                                                true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
-                                                false -> case (Name =:= "u8-vec-hamming-rows") of
-                                                    true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
-                                                    false -> case (Name =:= "u8-vec-adc-rows") of
-                                                        true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
-                                                        false -> nil
+                                        false -> case (Name =:= "u8-vec-u16-at") of
+                                            true -> [2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"];
+                                            false -> case (Name =:= "u8-vec-u32-at") of
+                                                true -> [2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"];
+                                                false -> case (Name =:= "u8-vec-u56-at") of
+                                                    true -> [2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"];
+                                                    false -> case (Name =:= "u8-vec-set-u16") of
+                                                        true -> [3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"];
+                                                        false -> case (Name =:= "u8-vec-set-u32") of
+                                                            true -> [3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"];
+                                                            false -> case (Name =:= "u8-vec-set-u56") of
+                                                                true -> [3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"];
+                                                                false -> case (Name =:= "u8-vec-copy") of
+                                                                    true -> [5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"];
+                                                                    false -> case (Name =:= "u8-vec-fill") of
+                                                                        true -> [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"];
+                                                                        false -> case (Name =:= "u8-vec-find") of
+                                                                            true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
+                                                                            false -> case (Name =:= "u8-vec-sum") of
+                                                                                true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
+                                                                                false -> case (Name =:= "u8-vec-hamming-rows") of
+                                                                                    true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
+                                                                                    false -> case (Name =:= "u8-vec-adc-rows") of
+                                                                                        true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
+                                                                                        false -> nil
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -4476,8 +4500,14 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                     false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
                                                         ((Argc =:= 2) andalso
                                                             al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
-                                                        ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["u8-vec-set", "fd-mmap-read-u8"]))) orelse
-                                                        ((Argc =:= 5) andalso al_truthy(xa_str_in(Hname, ["i32-vec-mask-range", "u8-vec-copy-str-2d"]))) orelse
+                                                        ((Argc =:= 3) andalso
+                                                            al_truthy(xa_str_in(
+                                                                Hname,
+                                                                ["u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "fd-mmap-read-u8"]
+                                                            ))) orelse
+                                                        ((Argc =:= 4) andalso (Hname =:= "u8-vec-fill")) orelse
+                                                        ((Argc =:= 5) andalso
+                                                            al_truthy(xa_str_in(Hname, ["i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"]))) orelse
                                                         ((Argc =:= 8) andalso (Hname =:= "u8-vec-blit-2d")) orelse
                                                         ((Argc =:= 6) andalso (Hname =:= "f64-vec-mask-filter"))) of
                                                         true -> "u8-vec";

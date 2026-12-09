@@ -1207,7 +1207,12 @@ def xal_t21c_audit_vec_kind(e: Any, vt: Any) -> Any:
             return sym("i32vec")
         elif (al_eq(h, sym("u8-vec-make")) or
             al_eq(h, sym("u8-vec-from-list")) or
-            al_eq(h, sym("u8-vec-set"))):
+            al_eq(h, sym("u8-vec-set")) or
+            al_eq(h, sym("u8-vec-set-u16")) or
+            al_eq(h, sym("u8-vec-set-u32")) or
+            al_eq(h, sym("u8-vec-set-u56")) or
+            al_eq(h, sym("u8-vec-copy")) or
+            al_eq(h, sym("u8-vec-fill"))):
             return sym("u8vec")
         elif (al_eq(h, sym("f32-vec-make")) or
             al_eq(h, sym("f32-vec-from-list")) or

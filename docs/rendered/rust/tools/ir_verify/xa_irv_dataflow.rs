@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -658,11 +658,345 @@ pub fn xav_fpm_us_put(fpm: XaiFpMap, u: Val) -> XaiFpMap {
     }
 }
 
-/// True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
-/// no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+/// True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+/// provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 pub fn xav_fpm_bare_p(fpm: XaiFpMap) -> bool {
     let n = fpm.len();
-    ((n == 0) || ((n == 1) && fpm.contains_key(40)))
+    (
+        (n == 0) ||
+        (n == al_wrap(((if fpm.contains_key(40) { 1 } else { 0 }) + (if fpm.contains_key(41) { 1 } else { 0 }))))
+    )
+}
+
+/// Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+pub fn xav_fpm_hp(fpm: XaiFpMap) -> Val {
+    if (fpm.len() == 0) {
+        None
+    } else {
+        al_map_get_or(fpm, 41, None)
+    }
+}
+
+/// `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+pub fn xav_fpm_hp_put(fpm: XaiFpMap, hp: Val) -> XaiFpMap {
+    if (hp.is_none() ||
+        ((nth(0, hp) == 0) &&
+            (nth(1, hp) == 0) &&
+            (nth(2, hp) == 0) &&
+            (nth(3, hp) == 0) &&
+            (nth(4, hp)).is_none())) {
+        if fpm.contains_key(41) {
+            map_del(fpm, 41)
+        } else {
+            fpm
+        }
+    } else {
+        map_put(fpm, 41, hp)
+    }
+}
+
+/// Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+// local
+fn xav_hp_pre_get(pre: Val, r: i64) -> i64 {
+    if pre.is_none() {
+        -1
+    } else if (head(head(pre)) == r) {
+        tail(head(pre))
+    } else if (head(head(pre)) > r) {
+        -1
+    } else {
+        xav_hp_pre_get(tail(pre), r)
+    }
+}
+
+/// Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+// local
+fn xav_hp_pre_put(pre: Val, r: i64, d: i64, acc: Val) -> Val {
+    if pre.is_none() {
+        xav_us_revapp(acc, vec![cons(r, d)])
+    } else if (head(head(pre)) == r) {
+        xav_us_revapp(acc, cons(cons(r, d), tail(pre)))
+    } else if (head(head(pre)) > r) {
+        xav_us_revapp(acc, cons(cons(r, d), pre))
+    } else {
+        xav_hp_pre_put(tail(pre), r, d, cons(head(pre), acc))
+    }
+}
+
+/// Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+// local
+fn xav_hp_pre_del_mask(pre: Val, wmask: i64, acc: Val) -> Val {
+    if pre.is_none() {
+        xav_us_revapp(acc, None)
+    } else if (!((wmask & xav_bit(head(head(pre)))) == 0)) {
+        xav_hp_pre_del_mask(tail(pre), wmask, acc)
+    } else {
+        xav_hp_pre_del_mask(tail(pre), wmask, cons(head(pre), acc))
+    }
+}
+
+/// Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+// local
+fn xav_hp_pre_inter(a: Val, b: Val, acc: Val) -> Val {
+    if (a.is_none() || b.is_none()) {
+        xav_us_revapp(acc, None)
+    } else if (head(head(a)) < head(head(b))) {
+        xav_hp_pre_inter(tail(a), b, acc)
+    } else if (head(head(a)) > head(head(b))) {
+        xav_hp_pre_inter(a, tail(b), acc)
+    } else if (tail(head(a)) == tail(head(b))) {
+        xav_hp_pre_inter(tail(a), tail(b), cons(head(a), acc))
+    } else {
+        xav_hp_pre_inter(tail(a), tail(b), acc)
+    }
+}
+
+/// Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+pub fn xav_hp_join(a: Val, b: Val) -> Val {
+    if (a.is_none() || b.is_none()) {
+        None
+    } else if (a == b) {
+        a
+    } else {
+        let r1 = nth(0, a);
+        let r2 = nth(0, b);
+        let g1 = nth(1, a);
+        let g2 = nth(1, b);
+        let k1 = nth(2, a);
+        let k2 = nth(2, b);
+        let rem = (if (r1 < r2) { r1 } else { r2 });
+        let g = (if (g1 < g2) { g1 } else { g2 });
+        let rk = (if (k1 == k2) { k1 } else { 0 });
+        let hc = (nth(3, a) & nth(3, b));
+        let pre = xav_hp_pre_inter(nth(4, a), nth(4, b), None);
+        if ((rem == 0) && (g == 0) && (rk == 0) && (hc == 0) && pre.is_none()) {
+            None
+        } else {
+            vec![rem, g, rk, hc, pre]
+        }
+    }
+}
+
+/// True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+/// (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+pub fn xav_amir_hp_r12_ok_p(ins: Vec<Val>, fpm: XaiFpMap, r12b: i64) -> bool {
+    let op = head(ins);
+    let hp = xav_fpm_hp(fpm);
+    let rem = (if hp.is_none() { 0 } else { nth(0, hp) });
+    let grant = (if hp.is_none() { 0 } else { nth(1, hp) });
+    let hc = (if hp.is_none() { 0 } else { nth(3, hp) });
+    if ((op == 11) && (xav_i1(ins) == 12)) {
+        let step = xav_i2(ins);
+        if al_truthy(&(fixnump(step))) {
+            ((step > 0) && (((step & 7) == 0) && (step <= rem)))
+        } else {
+            None
+        }
+    } else if ((op == 14) && (xav_i1(ins) == 12)) {
+        let base = xav_i2(ins);
+        let step = xav_i3(ins);
+        if al_truthy(&(fixnump(step))) {
+            (
+                (step > 0) &&
+                (
+                    ((step & 7) == 0) &&
+                    (((base == 0) && ((grant > 0) && (step <= grant))) || ((base == 12) && (step <= rem)))
+                )
+            )
+        } else {
+            None
+        }
+    } else if ((op == 1) && (xav_i1(ins) == 12)) {
+        let src = xav_i2(ins);
+        if al_truthy(&(fixnump(src))) {
+            (
+                (src >= 0) &&
+                ((src < 16) && ((!((r12b & xav_bit(src)) == 0)) && (!((hc & xav_bit(src)) == 0))))
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+pub fn xav_amir_hp_step(ins: Vec<Val>, op: i64, wmask: i64, r12_borrowed_p: bool, fpm: XaiFpMap, fpm_out: XaiFpMap) -> XaiFpMap {
+    if al_truthy(&(r12_borrowed_p)) {
+        xav_fpm_hp_put(fpm_out, None)
+    } else {
+        let hp = xav_fpm_hp(fpm);
+        let rem = (if hp.is_none() { 0 } else { nth(0, hp) });
+        let grant = (if hp.is_none() { 0 } else { nth(1, hp) });
+        let rk = (if hp.is_none() { 0 } else { nth(2, hp) });
+        let hc = (if hp.is_none() { 0 } else { nth(3, hp) });
+        let pre = (if hp.is_none() { None } else { nth(4, hp) });
+        let rk1 = (if ((op == 4) && (xav_i1(ins) == 7)) { {
+            let k = xav_i2(ins);
+            if (al_truthy(&(fixnump(k))) && (k > 0) && ((k & 7) == 0)) {
+                k
+            } else {
+                0
+            }
+        } } else { (if (!((wmask & 128) == 0)) { 0 } else { rk }) });
+        if (!((wmask & 8192) == 0)) {
+            xav_fpm_hp_put(fpm_out, vec![0, 0, rk1, 0, None])
+        } else if (!((wmask & 4096) == 0)) {
+            let rem1 = (if ((op == 11) &&
+                (xav_i1(ins) == 12) &&
+                al_truthy(&(fixnump(xav_i2(ins)))) &&
+                (rem >= xav_i2(ins))) { al_wrap((rem - xav_i2(ins))) } else { (if ((op == 14) &&
+                (xav_i1(ins) == 12) &&
+                (xav_i2(ins) == 0) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                (grant >= xav_i3(ins))) { al_wrap((grant - xav_i3(ins))) } else { (if ((op == 14) &&
+                (xav_i1(ins) == 12) &&
+                (xav_i2(ins) == 12) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                (rem >= xav_i3(ins))) { al_wrap((rem - xav_i3(ins))) } else { 0 }) }) });
+            xav_fpm_hp_put(fpm_out, vec![rem1, 0, rk1, 0, None])
+        } else {
+            let grant1 = (if ((wmask & 1) == 0) { grant } else { 0 });
+            let hc1 = (hc & ((wmask ^ 65535) & 65535));
+            let pre0 = (if pre.is_none() { None } else { xav_hp_pre_del_mask(pre, wmask, None) });
+            let pre1 = (if ((op == 14) &&
+                (!(xav_i1(ins) == 12)) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                (xav_i3(ins) > 0) &&
+                ((xav_i3(ins) & 7) == 0)) { {
+                let b = xav_i2(ins);
+                if (b == 12) {
+                    xav_hp_pre_put(pre0, xav_i1(ins), xav_i3(ins), None)
+                } else if (xav_hp_pre_get(pre, b) >= 0) {
+                    xav_hp_pre_put(pre0, xav_i1(ins), al_wrap((xav_hp_pre_get(pre, b) + xav_i3(ins))), None)
+                } else {
+                    pre0
+                }
+            } } else { (if ((op == 11) &&
+                (!(xav_i1(ins) == 12)) &&
+                al_truthy(&(fixnump(xav_i2(ins)))) &&
+                (xav_i2(ins) > 0) &&
+                ((xav_i2(ins) & 7) == 0) &&
+                (xav_hp_pre_get(pre, xav_i1(ins)) >= 0)) { xav_hp_pre_put(pre0, xav_i1(ins), al_wrap((xav_hp_pre_get(pre, xav_i1(ins)) + xav_i2(ins))), None) } else { (if ((op == 1) && (!(xav_i1(ins) == 12))) { {
+                let s = xav_i2(ins);
+                if (s == 12) {
+                    xav_hp_pre_put(pre0, xav_i1(ins), 0, None)
+                } else if (xav_hp_pre_get(pre, s) >= 0) {
+                    xav_hp_pre_put(pre0, xav_i1(ins), xav_hp_pre_get(pre, s), None)
+                } else {
+                    pre0
+                }
+            } } else { pre0 }) }) });
+            xav_fpm_hp_put(fpm_out, vec![rem, grant1, rk1, hc1, pre1])
+        }
+    }
+}
+
+/// Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+/// (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+pub fn xav_amir_hp_step_call(tgt: Val, fpm_in: XaiFpMap, fpm_out: XaiFpMap) -> XaiFpMap {
+    if (tgt == "rt_alloc") {
+        let hp = xav_fpm_hp(fpm_in);
+        let rk = (if hp.is_none() { 0 } else { nth(2, hp) });
+        xav_fpm_hp_put(fpm_out, (if ((rk > 0) && (rk <= 32768)) { vec![0, rk, 0, 0, None] } else { None }))
+    } else {
+        xav_fpm_hp_put(fpm_out, None)
+    }
+}
+
+/// Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+/// ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+pub fn xav_amir_hp_prove_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, fpm: XaiFpMap) -> (i64, i64, i64) {
+    let hp = xav_fpm_hp(fpm);
+    if (hp.is_none() || (nth(4, hp)).is_none() || (al_wrap((e - s)) < 2)) {
+        (-1, -1, 0)
+    } else {
+        let ins1 = al_at(imap, al_wrap((e - 2)));
+        let ins0 = al_at(imap, al_wrap((e - 1)));
+        let op1 = head(ins1);
+        let op0 = head(ins0);
+        if (!((op1 == 22) && ((op0 == 5) || (op0 == 6)))) {
+            (-1, -1, 0)
+        } else {
+            let r1 = xav_i1(ins1);
+            let r2 = xav_i2(ins1);
+            let cc = xav_i1(ins0);
+            let tgt = xav_i2(ins0);
+            let tk = xav_lbl_key(tgt);
+            let tb = (if l2b.contains_key(tk) { l2b.get(tk) } else { -1 });
+            let pre = nth(4, hp);
+            if (r2 == 13) {
+                let d = xav_hp_pre_get(pre, r1);
+                if (d <= 0) {
+                    (-1, -1, 0)
+                } else if ((cc == "a") && (al_truthy(&(xav_trap_label_p(tgt))) || ((tb >= 0) && (!(tb == fall_blk))))) {
+                    (fall_blk, r1, d)
+                } else if ((cc == "be") && (tb >= 0) && (!(tb == fall_blk))) {
+                    (tb, r1, d)
+                } else {
+                    (-1, -1, 0)
+                }
+            } else if (r1 == 13) {
+                let d = xav_hp_pre_get(pre, r2);
+                if (d <= 0) {
+                    (-1, -1, 0)
+                } else if ((cc == "b") && (al_truthy(&(xav_trap_label_p(tgt))) || ((tb >= 0) && (!(tb == fall_blk))))) {
+                    (fall_blk, r2, d)
+                } else if ((cc == "ae") && (tb >= 0) && (!(tb == fall_blk))) {
+                    (tb, r2, d)
+                } else {
+                    (-1, -1, 0)
+                }
+            } else {
+                (-1, -1, 0)
+            }
+        }
+    }
+}
+
+/// Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+pub fn xav_amir_mark_hp_edges(edges: XaiEdgeList, hp_blk: i64, hp_reg: i64, hp_d: i64, acc: XaiEdgeList) -> XaiEdgeList {
+    if edges.is_none() {
+        reverse(acc)
+    } else {
+        let ed = head(edges);
+        let st = tail(ed);
+        if (!(head(ed) == hp_blk)) {
+            xav_amir_mark_hp_edges(tail(edges), hp_blk, hp_reg, hp_d, cons(ed, acc))
+        } else {
+            let fpm = al_at(st, 10);
+            let hp = xav_fpm_hp(fpm);
+            let rem = (if hp.is_none() { 0 } else { nth(0, hp) });
+            let grant = (if hp.is_none() { 0 } else { nth(1, hp) });
+            let rk = (if hp.is_none() { 0 } else { nth(2, hp) });
+            let hc = (if hp.is_none() { 0 } else { nth(3, hp) });
+            let pre = (if hp.is_none() { None } else { nth(4, hp) });
+            let rem1 = (if (hp_d > rem) { hp_d } else { rem });
+            let hc1 = (hc | xav_bit(hp_reg));
+            let nfpm = xav_fpm_hp_put(fpm, vec![rem1, grant, rk, hc1, pre]);
+            let nst = xav_amir_st_cfi_of(
+                xav_amir_mk_st(
+                    al_at(st, 0),
+                    al_at(st, 1),
+                    al_at(st, 2),
+                    al_at(st, 3),
+                    al_at(st, 4),
+                    al_at(st, 5),
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    al_at(st, 9),
+                    nfpm,
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    al_at(st, 13)
+                ),
+                st
+            );
+            xav_amir_mark_hp_edges(tail(edges), hp_blk, hp_reg, hp_d, cons(cons(head(ed), nst), acc))
+        }
+    }
 }
 
 /// The reversed range list `acc` prepended onto `tail`.
@@ -798,7 +1132,16 @@ fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
             } else {
                 map_put(a, k, m)
             }
-        } } else { (if (b.contains_key(k) && (va == b.get(k))) { a } else { (if (k >= 32) { map_del(a, k) } else { (if al_eq(va, sym("raw")) { a } else { map_put(a, k, sym("raw")) }) }) }) }) });
+        } } else { (if (k == 41) { {
+            let m = xav_hp_join(va, al_map_get_or(b, k, None));
+            if m.is_none() {
+                map_del(a, k)
+            } else if (m == va) {
+                a
+            } else {
+                map_put(a, k, m)
+            }
+        } } else { (if (b.contains_key(k) && (va == b.get(k))) { a } else { (if (k >= 32) { map_del(a, k) } else { (if al_eq(va, sym("raw")) { a } else { map_put(a, k, sym("raw")) }) }) }) }) }) });
         xav_fpm_merge_left(tail(ks), a1, b)
     }
 }

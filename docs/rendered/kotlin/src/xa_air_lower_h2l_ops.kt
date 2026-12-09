@@ -4271,6 +4271,25 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             val kx = if (xaAirH2lTvecFloatP(ek) != null) xaAirH2lArgKindP(3L, null, origArgs, args, kmap, "f64") else xaAirH2lArgFixP(3L, null, origArgs, args, kmap, valtbl, blocks)
             return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
         }
+        (dst != null &&
+            xaWordU8setWidth(cname) > 0L &&
+            xaListLen(args) == 4L &&
+            xaAirVOpTag(nth(1L, args)) == "var" &&
+            xaAirVOpType(nth(1L, args), valtbl) == "val" &&
+            xaAirVOpType(nth(2L, args), valtbl) == "val" &&
+            xaAirVOpType(nth(3L, args), valtbl) == "val") -> {
+            val w = xaWordU8setWidth(cname)
+            val kv = xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "u8-vec")
+            val ck = xaAirH2lConstNonnegIdx(
+                nth(2L, args),
+                null,
+                xaAirH2lConstFixnum(nth(2L, args), valtbl, blocks),
+                268435450L
+            )
+            val ki = (ck != null || xaAirH2lArgFixP(2L, ak2, origArgs, args, kmap, valtbl, blocks) != null)
+            val kx = xaAirH2lArgFixP(3L, null, origArgs, args, kmap, valtbl, blocks)
+            return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
+        }
         (cname == "rt_fbip_strbuf_push_byte" &&
             dst != null &&
             xaListLen(args) == 3L &&

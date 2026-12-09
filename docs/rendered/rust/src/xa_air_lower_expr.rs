@@ -615,6 +615,7 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 ((argc == 3) ||
                     al_truthy(&(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) ||
                     (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0) ||
+                    ((argc == 4) && (xa_bi_name(hn) == "u8-vec-fill")) ||
                     ((argc == 5) && (xa_bi_name(hn) == "u8-vec-copy-str-2d"))) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
                 xa_air_l_eval_args(
@@ -831,6 +832,8 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         7
     } else if ((argc == 8) && (bn == "u8-vec-blit-2d")) {
         0
+    } else if ((argc == 5) && (bn == "u8-vec-copy")) {
+        0
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && ((bn == "u8-vec-hamming-rows") || (bn == "u8-vec-adc-rows"))) {
@@ -850,11 +853,11 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
 }
 
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-/// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
+/// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
     if (bn == "f32-vec-rng-select") {
         "i32-vec"
-    } else if (bn == "u8-vec-blit-2d") {
+    } else if ((bn == "u8-vec-blit-2d") || (bn == "u8-vec-copy")) {
         "u8-vec"
     } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")) {
         "i64-vec"
@@ -879,9 +882,14 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
             (bn == "f32-vec-set") ||
             (bn == "i32-vec-set") ||
             (bn == "u8-vec-set") ||
+            (bn == "u8-vec-set-u16") ||
+            (bn == "u8-vec-set-u32") ||
+            (bn == "u8-vec-set-u56") ||
             (bn == "u8-vec-copy-str") ||
             (bn == "map-put") ||
             (bn == "ffi-read-f64-vec-into!"))) {
+        0
+    } else if ((argc == 4) && (bn == "u8-vec-fill")) {
         0
     } else if ((argc == 5) && (bn == "u8-vec-copy-str-2d")) {
         0
@@ -1022,6 +1030,18 @@ pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     } else if (bn == "u8-vec-copy-str-2d") {
         if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
             "rt_fbip_u8_vec_copy_str_2d"
+        } else {
+            None
+        }
+    } else if (bn == "u8-vec-fill") {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
+            "rt_fbip_u8_vec_fill"
+        } else {
+            None
+        }
+    } else if ((bn == "u8-vec-set-u16") || (bn == "u8-vec-set-u32") || (bn == "u8-vec-set-u56")) {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
+            concat("rt_fbip_", (&(nth(1, xa_builtin_info(bn)))[5..(nth(1, xa_builtin_info(bn))).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {
             None
         }
