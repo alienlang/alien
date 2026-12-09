@@ -1312,7 +1312,7 @@
            (step-ok (and (ht/drvstep-done reset-step) (fx= (ht/dev-outcome-tag (ht/drvstep-out reset-step)) 0)))
            (step-m (reset-step-matches-p reset-step target-func group-id lgen))
            (bars-ok (and (match (pci-validate-bars new-bars host-windows ram-ranges kernel-apertures) ((res/Ok b) b) ((res/Err _) nil))
-                         (bars-unchanged-p old-bars new-bars 0))))
+                         (bars-unchanged-p (pcifunc-bars target-func) old-bars 0) (bars-unchanged-p old-bars new-bars 0))))
       (if (and id-ok fenced-ok step-ok step-m bars-ok)
         (make-pcirevalreceipt (hc/make-halres reg t "" nil) group-id tbdf lgen (fxand (pcifunc-cmd target-func) 65535) t)
         (let ((hr (cond ((not id-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
@@ -1378,12 +1378,13 @@
                                           (car hull) (cdr hull) 0 0 0 0 0 0 0)))))))))
 
   ;; Validate and bind a vector by binding PciFunc f to the slot's live HalDev identity, verifying IOMMU
-  ;; coverage and MSI/MSI-X capability & table bounds against pcifunc-caps, and calling hal-install (Root 4).
+  ;; coverage, refusing INTx bypass on UNTRUSTED/REQUIRE-IR slots, and calling hal-install (Root 4).
   (def pci-irq-check ((reg hc/HalReg) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
                       (vec-idx i64) (is-msi bool) (f PciFunc)) -> hc/HalRes
     (let* ((slot (hc/hal-slot reg slot-id)) (bdf (func-bdf f)) (dev (hc/hal-dev reg bdf))
            (caps (pcifunc-caps f)) (msix (pcicaps-msix caps))
            (has-msi (or (fx> (pcicaps-msi-off caps) 0) (pcimsixinfo-present msix)))
+           (ir-req (not (fx= (fxand (hc/devcaprecord-flags slot) 20) 0)))
            (vec-ok (if is-msi
                      (and has-msi (fx>= vec-idx 0)
                           (if (pcimsixinfo-present msix) (fx< vec-idx (pcimsixinfo-table-size msix)) (fx= vec-idx 0)))
@@ -1393,6 +1394,7 @@
         ((or (fx<= (pcifunc-iommu-unit f) 0) (not (fx= (hc/devcaprecord-dev-id slot) bdf))
              (not (fx= (hc/haldev-dev-id dev) bdf)) (fx<= (hc/haldev-group dev) 0))
          (hc/make-halres reg nil "ERR_RIGHTS" nil))
+        ((and (not is-msi) ir-req) (hc/make-halres reg nil "ERR_PERM" nil))
         ((not vec-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
         (t (hc/hal-install reg (hc/make-installreq 1 slot-id slot-epoch caller-dom caller-gen caller-dom caller-gen
                                  vec-idx 1 0 (if is-msi 1 0) 0 0 0 0 0 0 0 0 0)))))))
