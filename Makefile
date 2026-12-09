@@ -1031,7 +1031,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
 # checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
 # run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
-# SHA-256 obligation closures for all 23 obligations, and 14 self-tests. Fails closed (exit 1) if lean is missing.
+# SHA-256 obligation closures for all 23 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
