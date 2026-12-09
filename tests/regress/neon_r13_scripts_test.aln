@@ -397,7 +397,7 @@
          (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
          (repo (cat work "/hyg_edges"))
          (_mk (r13-make-clean-hygiene-repo repo em))
-         ;; H1 PASS + H2 PASS + M5 PASS (indented AGENTS.md migration bullets, indented fence, inline code em dash, multi-pipe trailing cell).
+         ;; H1 PASS + H2 PASS + M5 PASS (indented AGENTS.md migration bullets, indented fence, inline code em dash).
          (_wa (write-file (cat repo "/AGENTS.md")
                 (cat "# Agent Rules\n\n"
                      "  - `scripts/` -> `tools/scripts/`\n"
@@ -414,7 +414,6 @@
                 (cat "# Intro\n\n"
                      "Routes: `(route \"/home/feed\" h)`, `GET /home/feed`, `/api/users/42/posts`, `/Users/Shared/cache`, `/Users/user/repo`, https://example.com/home/docs, `/home/user/repo`.\n"
                      "Inline code em dash: `" em "`, `&mdash;`, `&#8212;`.\n"
-                     "a | b | " em "\n"
                      "- List item with indented fence:\n"
                      "    ```text\n"
                      "    indented " em " ok\n"
@@ -441,13 +440,15 @@
                               (r13-contains h1-err "docs/indexed.md:7: forbidden internal token '/Users/'"))
                "sync-doc-hygiene H1 flags leaked local /home/ and /Users/ paths"
                (cat (nth 1 r-h1) h1-err)))
-         ;; M3 (HTML entity em dashes) + M5 (prose with single pipe | em) + L2 (make/makefile fence).
+         ;; M3 (HTML entity em dashes) + M5 (pipe-bounded em dashes disallowed under No-Table Policy) + L2 (make/makefile fence).
          (_wm3 (write-file (cat repo "/docs/indexed.md")
                  (cat "# Intro\n\n"
                       "E1 &mdash; text\n"
                       "E2 &#08212; text\n"
                       "E3 &#X02014; text\n"
                       "Prose with a pipe | " em "\n"
+                      "a | b | " em "\n"
+                      "- Item | " em " | Value\n"
                       "```makefile\n"
                       "./scripts/old.sh\n"
                       "```\n")))
@@ -458,8 +459,10 @@
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:4:")
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:5:")
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:6:")
-                              (r13-contains m3-err "[STALE-PATH] docs/indexed.md:8: pre-migration path './scripts/'"))
-               "sync-doc-hygiene catches M3 entities, M5 single-pipe prose em dash, and L2 makefile fence"
+                              (r13-contains m3-err "[EM-DASH] docs/indexed.md:7:")
+                              (r13-contains m3-err "[EM-DASH] docs/indexed.md:8:")
+                              (r13-contains m3-err "[STALE-PATH] docs/indexed.md:10: pre-migration path './scripts/'"))
+               "sync-doc-hygiene catches M3 entities, pipe-bounded em dashes, and L2 makefile fence"
                (cat (nth 1 r-m3) m3-err)))
          (_wclean (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean.\n"))
          ;; M4 (non-results bench JSON scanned) + M2 (symlinked bench JSON fails closed).
@@ -1473,7 +1476,7 @@
          (_mk (r13-make-clean-hygiene-repo repo em))
          (_wdr (write-file (cat repo "/docs/README.md")
                  "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n- [Rendered](rendered/): `py/`\n"))
-         ;; Negative: pipe table, blockquote table, and HTML <table> in docs/orphan.md and AGENTS.md.
+         ;; Negative: pipe table, blockquote table, HTML <table>, M3 attribute-backtick/Type-6 bypasses, and M1 non-canonical AGENTS.md migration bullet.
          (_wo-bad (write-file (cat repo "/docs/orphan.md")
                     (cat "# Orphan\n\n"
                          "| A | B |\n"
@@ -1481,12 +1484,20 @@
                          "| 1 | 2 |\n\n"
                          "> | C | D |\n"
                          "> |---|---|\n\n"
-                         "<table><tr><td>x</td></tr></table>\n")))
+                         "<table><tr><td>x</td></tr></table>\n\n"
+                         "<div title=\"`\"><table><tr><td>b1</td></tr></table><!-- ` -->\n\n"
+                         "<div title=\"`\"><table><tr><td>b2</td></tr></table>`\n\n"
+                         "Note <span title=\"`\"><table><tr><td>b3</td></tr></table><!-- ` -->\n"
+                         "Note <span title=\"`\"><table><tr><td>b4</td></tr></table>`\n\n"
+                         "<div>\n"
+                         "`<table><tr><td>BYPASS</td></tr></table>`\n"
+                         "</div>\n")))
          (_wa-bad (write-file (cat repo "/AGENTS.md")
                     (cat "# Agent Rules\n\n"
                          "| Old Path | New Path |\n"
                          "|---|---|\n"
-                         "- `scripts/` -> `tools/scripts/`\n\n"
+                         "- `scripts/` -> `tools/scripts/`\n"
+                         "- `scripts/` -> `lib/exp/foo.aln` and `./scripts/bad.sh`\n\n"
                          "<TABLE border=\"1\"><tr><td>y</td></tr></TABLE>\n")))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (err-bad (nth 2 r-bad))
@@ -1494,15 +1505,24 @@
                               (r13-contains err-bad "[NO-TABLE] docs/orphan.md:4: table disallowed under No-Table Policy")
                               (r13-contains err-bad "[NO-TABLE] docs/orphan.md:8: table disallowed under No-Table Policy")
                               (r13-contains err-bad "[NO-TABLE] docs/orphan.md:10: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:12: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:14: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:16: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:17: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:20: table disallowed under No-Table Policy")
                               (r13-contains err-bad "[NO-TABLE] AGENTS.md:4: table disallowed under No-Table Policy")
-                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:7: table disallowed under No-Table Policy"))
-               "sync-doc-hygiene [NO-TABLE] catches Markdown pipe tables, blockquote tables, and HTML <table> tags in docs/orphan.md and AGENTS.md"
+                              (r13-contains err-bad "[STALE-PATH] AGENTS.md:6: pre-migration path './scripts/'")
+                              (r13-contains err-bad "[STALE-PATH] AGENTS.md:6: pre-flattening path 'lib/exp/'")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:8: table disallowed under No-Table Policy"))
+               "sync-doc-hygiene [NO-TABLE] and [STALE-PATH] catch pipe/blockquote/HTML tables, attribute-backtick and Type-6 HTML-block bypasses, and non-canonical AGENTS.md migration bullets"
                (cat (nth 1 r-bad) err-bad)))
-         ;; Positive: fenced tables, inline code <table>, HTML comments, nested bullets, and <blockquote>/<details> boxes pass.
+         ;; Positive: fenced tables, inline code <table> (incl. after Type-6 block blank line), quoted title="<table>", HTML comments, nested bullets, and <blockquote>/<details> boxes pass.
          (_wo-ok (write-file (cat repo "/docs/orphan.md")
                    (cat "# Orphan\n\n"
                         "- **Key:** Value mentioning `<table><tr>` and `SELECT * FROM <table>`.\n"
                         "<!-- <table><tr><td>commented</td></tr></table> -->\n\n"
+                        "<div title=\"<table>\">ok</div>\n\n"
+                        "Inline code after blank-terminated div: `<table>`.\n\n"
                         "<blockquote>\n\n- **Layer 0:** Core runtime\n\n</blockquote>\n\n"
                         "<details>\n<summary>Details</summary>\n\n- **Item:** ok\n\n</details>\n\n"
                         "```markdown\n"
