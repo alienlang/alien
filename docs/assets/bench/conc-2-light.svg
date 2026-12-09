@@ -6,30 +6,30 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">HTTP/1.1 Keep-Alive (req/s)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">64 clients x 200 reqs · Higher is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien ACR</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">612.4k req/s</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">663.1k req/s</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="79.0" width="352.9" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">Go</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">202.0k req/s</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">200.5k req/s</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="116.4" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="16.0" y="117.0" width="107.0" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">Erlang</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">221.8k req/s</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">234.1k req/s</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="155.0" width="127.8" height="11.0" rx="4" fill="#be185d"/>
+  <rect x="16.0" y="155.0" width="125.0" height="11.0" rx="4" fill="#be185d"/>
   <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">130.6k req/s</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">124.5k req/s</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="193.0" width="75.3" height="11.0" rx="4" fill="#16a34a"/>
+  <rect x="16.0" y="193.0" width="66.5" height="11.0" rx="4" fill="#16a34a"/>
   <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">C</text>
-  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">614.4k req/s</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">555.6k req/s</text>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#475569"/>
+  <rect x="16.0" y="231.0" width="296.6" height="11.0" rx="4" fill="#475569"/>
   <text x="16.0" y="262.0" font-size="14.5" font-weight="600" fill="#57606a">Rust</text>
-  <text x="370.0" y="262.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">586.3k req/s</text>
+  <text x="370.0" y="262.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">556.0k req/s</text>
   <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="269.0" width="337.8" height="11.0" rx="4" fill="#b45309"/>
+  <rect x="16.0" y="269.0" width="296.8" height="11.0" rx="4" fill="#b45309"/>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">4.69x Node.js · 3.03x Go</text>
-  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.76x Erlang (actor isolation)</text>
+  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">5.32x Node.js · 3.31x Go</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.83x Erlang (actor isolation)</text>
 </svg>
