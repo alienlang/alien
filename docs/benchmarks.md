@@ -781,7 +781,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **10K scroll (p50):** **285.3 us** iOS / **452.5 us** Android.
   - **Touch-to-frame (p50):** **152.6 us** iOS / **277.0 us** Android.
   - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
-  - **Direct ARM64 AOT & Web/PWA footprint:** **9.75 us** p50 pinch on Apple Silicon M4 Pro (**1.11x** Clang `-O2`, **2.31x** RN/V8), **69.3 KiB** (`70,968 B` gz9) cold Web/PWA shell, and **325** public (**335** total) Init-only Lean 4 proofs.
+  - **Direct ARM64 AOT & Web/PWA footprint:** **9.92 us** p50 (`12.96 us` p99) pinch on Apple Silicon M4 Pro (**1.10x** p50 / **1.11x** p99 Clang `-O2`), **68.5 KiB** (`70,106 B` gz9) cold Web/PWA shell, and **350** public (**361** total) Init-only Lean 4 proofs.
   - **Data & visuals:** [`app_shootout_report.json`](../bench/touch/app_shootout_report.json), [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite:**
   - Highest medians across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (under ~120 host load; `/updates` ranges overlap with Bun and Go):
@@ -825,7 +825,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **AlienFS (`-O2` native & Wasm32 persistence; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
     - Access & reads: `op1` scalar decision **30.8 ns** native / **61.5 ns** Wasm32; `op3` hot 4 KiB blob read **165.3 ns** native / **1.73 us** Wasm32 (`op6` cold 4 KiB **3.37 us** native).
     - Durability & wear: **1.56x** write amplification on 1 KiB dirty log flush (`184.9 us` p50; `0 B` clean no-op); zero-import `t3_wasm` footprint **478 KiB** (`489,186 B` gz).
-  - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **44** public (`54` total) Capstone bridge proofs.
+  - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **51** public (`63` total) Capstone bridge proofs.
   - **Reports:**
     - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
     - Multi-domain & density: [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)), [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)).
