@@ -38,8 +38,8 @@ const REPO_ROOT = path.resolve(HERE, '../..');
 const DIST_DIR = process.env.ALIEN_DESKTOP_DIST || path.join(REPO_ROOT, 'dist', 'alien-os-desktop');
 
 const EXPECTED_AOSD1 = 'a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4';
-const EXPECTED_LOCK_390X300_SHA = '1ab9f65119741b83c8941d41070ce7fe67682bac6fb4e438c1f34230844dd08d';
-const EXPECTED_UNLOCK_390X300_SHA = '21ec03340a1b9f865e8662b7468e21aebadefdd9cab3e8ad5ffc1ba13401159b';
+const EXPECTED_LOCK_512X300_SHA = '5cd15489e54de411809b9b2b2e566460e585af08255f995570271d5f5afc8b80';
+const EXPECTED_UNLOCK_512X300_SHA = '1e3a547090444f63f312b65ee65f2437ea5790cfc280eb9968331de99b43c03b';
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -109,16 +109,17 @@ async function testBootUnlockAndSecurityGates() {
   assert.equal(b1.aosd1_digest, EXPECTED_AOSD1);
   assert.equal(b1.lock_state, 0, 'must boot NEVER-UNLOCKED');
   assert.equal(b1.strip_verified, true);
-  // Pinned deterministic EV-M SHA-256 golden for locked mobile 390x300 framebuffer!
-  assert.equal(b1.fb_sha256, EXPECTED_LOCK_390X300_SHA, 'pinned locked 390x300 EV-M golden mismatch');
-  assert.equal(sha256Hex(k1.readFramebufferRgba(390, 300)), EXPECTED_LOCK_390X300_SHA);
+  // Pinned deterministic EV-M SHA-256 golden for locked mobile-scaled 512x300 framebuffer (min-strip-w = 512)!
+  assert.equal(b1.fb_w, 512);
+  assert.equal(b1.fb_sha256, EXPECTED_LOCK_512X300_SHA, 'pinned locked 512x300 EV-M golden mismatch');
+  assert.equal(sha256Hex(k1.readFramebufferRgba(512, 300)), EXPECTED_LOCK_512X300_SHA);
 
   // Opus C-1 REGRESSION: forged host_ctrl without boot host_token MUST be refused ERR_PERM!
   const forged = k1.execJson({ ep: 'host', host_token: 'forged', host_ctrl: { op: 'host_register_oneshot', dom: 6, gen: 1, slot: 77, space_id: 1, obj_id: 7, sink: 16 } });
   assert.equal(forged.code, 'ERR_PERM');
 
   // Neon #7 REGRESSION: resize while LOCKED uses 'lock' frame class and succeeds cleanly!
-  const rLockResize = shim1.recomposeViewport(420, 320);
+  const rLockResize = shim1.recomposeViewport(560, 320);
   assert.equal(rLockResize.ok, true);
   assert.equal(shim1.gate.writtenFrames, 2);
 
@@ -127,13 +128,13 @@ async function testBootUnlockAndSecurityGates() {
   assert.equal(badU.ok, null);
   assert.equal(badU.code, 'ERR_RIGHTS');
 
-  // Restore 390x300 and unlock -> assert pinned unlocked 390x300 golden!
-  shim1.recomposeViewport(390, 300);
+  // Restore 512x300 and unlock -> assert pinned unlocked 512x300 golden!
+  shim1.recomposeViewport(512, 300);
   const okU = shim1.unlockWithFixture('alien-demo-unlock', 1600);
   assert.equal(okU.ok, true);
   assert.equal(okU.lock_state, 3);
   assert.equal(okU.strip_verified, true);
-  assert.equal(okU.fb_sha256, EXPECTED_UNLOCK_390X300_SHA, 'pinned unlocked 390x300 EV-M golden mismatch');
+  assert.equal(okU.fb_sha256, EXPECTED_UNLOCK_512X300_SHA, 'pinned unlocked 512x300 EV-M golden mismatch');
 
   // Opus M3 REGRESSION: unlock at 1600 advances kernel clock so exec at 1500 fails ERR_ARG!
   const postURew = k1.execJson({
@@ -403,14 +404,14 @@ async function testW6DecoderRetiringSlots() {
 async function testFramedWorkletInputTrap() {
   const kl = await loadKernel();
   const sl = new DesktopHostShim(kl, { framedRo: false });
-  sl.bootDesktop(390, 300, 1000);
+  sl.bootDesktop(512, 300, 1000);
   sl.unlockWithFixture('alien-demo-unlock', 1050);
-  sl.recomposeViewport(500, 360);
+  sl.recomposeViewport(600, 360);
   const lt = sl.latchLateFramedRo(true, false);
   assert.equal(lt.ok, true);
   assert.equal(lt.framed_ro, true);
   assert.equal(lt.cam_ind, true);
-  assert.equal(lt.fb_w, 500, 'late framed_ro must use live resized dims, not stale boot dims');
+  assert.equal(lt.fb_w, 600, 'late framed_ro must use live resized dims, not stale boot dims');
   assert.equal(sl.unlockWithFixture('alien-demo-unlock', 1200).ok, false);
 
   // Opus M-8 REGRESSION: Worklet posted blocks keep their credits until main-thread ingestion settles!
@@ -621,7 +622,7 @@ async function testRealBrowserGate() {
       ch: document.getElementById('desktop-canvas').height,
     }));
     assert.ok(afterResize.epoch > bootInfo.epoch0);
-    assert.equal(afterResize.cw, 390);
+    assert.equal(afterResize.cw, 512, 'mobile 390x844 viewport clamps logical strip width to certified 512 px floor');
     assert.equal(afterResize.ch, 844);
     assert.deepEqual(errors, [], `unexpected browser console/CSP errors: ${errors.join('; ')}`);
 
