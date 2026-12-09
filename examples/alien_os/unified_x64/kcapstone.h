@@ -145,6 +145,7 @@ u16 cap_rd_u16(const u8 *p, u64 off);
  * strictly under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols). */
 u32 nb_test_in_flight(void);
 u32 nb_test_free_pool_slots(void);
+u64 nb_test_net_idx_calls(void);
 u32 nb_test_grant_live_conns(u32 gid);
 void nb_test_nic_state(int *live, int *term, u64 *closed_gen);
 u64 nb_test_set_wire_op_id(u64 val);
