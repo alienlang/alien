@@ -15,6 +15,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mlm_test_common :as tc)
 
 ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
 (def- units () -> (list (pair str str))
@@ -30,37 +31,10 @@
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
 ;; Makefile: MLM_ISA for baseline units and MLM_ISA_DOTPROD for DotProd (Section 7.1).
 (def- unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
-  (mk-flags cnd (if (equal feat "dotprod") "MLM_ISA_DOTPROD" "MLM_ISA")))
-
-;; The ml_mobile assignments of the Makefile as (condition name value): condition is the HOST_ARCH an
-;; enclosing ifeq tests, or "" at top level.
-(def- mk-assigns ((lines (list str)) (cnd str)) -> (list (list str))
-  (if (null lines)
-    nil
-    (let ((ln (s/trim (car lines))))
-      (cond
-        ((s/starts-with ln "ifeq ($(HOST_ARCH),")
-         (mk-assigns (cdr lines) (sub ln (len "ifeq ($(HOST_ARCH),") (fx- (len ln) 1))))
-        ((equal ln "endif") (mk-assigns (cdr lines) ""))
-        ((and (s/starts-with ln "MLM_") (s/contains ln " := "))
-         (let ((at (string-find ln " := " 0)))
-           (cons (list cnd (sub ln 0 at) (sub ln (fx+ at 4) (len ln))) (mk-assigns (cdr lines) cnd))))
-        (t (mk-assigns (cdr lines) cnd))))))
-
-;; The value assigned to name under condition cnd, split into words; nil when the Makefile has none.
-(def- mk-flags ((cnd str) (name str)) -> (list str) !fs-ro
-  (mk-find (mk-assigns (s/split-lines (read-file "Makefile")) "") cnd name))
-
-;; The words of the first matching assignment.
-(def- mk-find ((as (list (list str))) (cnd str) (name str)) -> (list str)
-  (cond
-    ((null as) nil)
-    ((and (equal (car (car as)) cnd) (equal (car (cdr (car as))) name)) (s/split-ws (car (cdr (cdr (car as))))))
-    (t (mk-find (cdr as) cnd name))))
+  (tc/mk-flags cnd (if (equal feat "dotprod") "MLM_ISA_DOTPROD" "MLM_ISA")))
 
 ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include path.
-(def- base-flags () -> (list str) !fs-ro
-  (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile")))
+(def- base-flags () -> (list str) !fs-ro (tc/prod-flags))
 
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
@@ -74,34 +48,22 @@
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))))
 
 ;; The files of one input group; an unknown group is an error.
-(def- inputs-of ((g str)) -> (list str)
-  (group-files g (suite-inputs)))
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; The one file of a single-file group; a group with any other count is an error.
-(def- input-of ((g str)) -> str
-  (let ((fs (inputs-of g)))
-    (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g " must list exactly one file"))))))
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;; Look a group up in the table.
-(def- group-files ((g str) (t0 (list (pair str (list str))))) -> (list str)
-  (cond
-    ((null t0) (error (cat "unknown input group " g)))
-    ((equal (car (car t0)) g) (cdr (car t0)))
-    (t (group-files g (cdr t0)))))
+;; Look up a Makefile variable under HOST_ARCH condition cnd.
+(def- mk-flags ((cnd str) (name str)) -> (list str) !fs-ro (tc/mk-flags cnd name))
 
-;; Checks return their failure count plus one skip mark per [SKIP] line they print, so the summary counts what
-;; really skipped (failure counts stay far below 2^20).
-(def- skip-mark () -> i64 1048576)
+;; Extract the failure count from a combined failure+skip integer.
+(def- fails-of ((r i64)) -> i64 (tc/fails-of r))
 
-;; The failures in a returned count.
-(def- fails-of ((r i64)) -> i64 (fxand r 1048575))
-
-;; The skipped checks in a returned count.
-(def- skips-of ((r i64)) -> i64 (fxshr r 20))
+;; Extract the skip count from a combined failure+skip integer.
+(def- skips-of ((r i64)) -> i64 (tc/skips-of r))
 
 ;; Print one [SKIP] line and return one skip mark.
-(def- skip ((msg str)) -> i64 !io
-  (progn (print (cat "[SKIP] " msg)) (skip-mark)))
+(def- skip ((msg str)) -> i64 !io (tc/skip msg))
 
 ;; The flags Sections 5.1 and 7.1 require of the Makefile, as (condition name required words).
 (def- required-flags () -> (list (list any))
@@ -1050,36 +1012,10 @@
 (def- x64-opts ((cc str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts) 0 (fx+ (x64-units cc (units) (car opts) dir) (x64-opts cc (cdr opts) dir))))
 
-;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
-;; empty unit for wasm32-unknown-unknown (Apple's clang has no WebAssembly target); nil when none does.
-(def- find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
-  (let* ((env (sh/getenv "WASM_CC"))
-         (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
-                        (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
-         (probe (cat dir "/wasm-probe.c")))
-    (write-file probe "int ampk_wasm_probe;\n")
-    (first-wasm-clang cands probe (cat probe ".o"))))
-
-;; A one-element list of a present path, else nil.
-(def- opt-list ((p (? str))) -> (list str)
-  (if (null p) nil (list p)))
-
-;; The first candidate that compiles the probe for wasm32.
-(def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
-  (cond
-    ((null cands) nil)
-    ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj) "") 0) 0) (car cands))
-    (t (first-wasm-clang (cdr cands) probe obj))))
-
-;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
-(def- find-wasm-ld () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "WASM_LD")))
-    (if (and (stringp env) (sh/exec-p env)) env (sh/which "wasm-ld"))))
-
 ;; The wasm32 build check: compile the units freestanding (no -frounding-math, which wasm32 rejects), then
 ;; link them with every kernel exported when wasm-ld is present. Returns the failure count.
 (def- run-wasm ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (find-wasm-clang dir)))
+  (let ((cl (tc/find-wasm-clang dir)))
     (if (null cl)
       (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
       (let* ((objs (wasm-objs (units) dir))
@@ -1116,7 +1052,7 @@
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
 (def- wasm-link-run ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((ld (find-wasm-ld)))
+  (let ((ld (tc/find-wasm-ld)))
     (if (null ld)
       (skip "wasm32 link: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")
       (let ((l (sh/exec-cmd (cons ld (cons "--no-entry" (append (wasm-exports) (append (list "-o" (cat dir "/ampk.wasm")) objs)))) "")))
@@ -1125,43 +1061,16 @@
           (progn (print-err (cat "[FAIL] wasm32 link: " (at l 2))) 1))))))
 
 ;; The host's (uname -s . uname -m).
-(def- host-os-arch () -> (pair str str) (!io !exec)
-  (cons (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+(def- host-os-arch () -> (pair str str) (!io !exec) (tc/host-os-arch))
 
-;; The native architecture flags of a unit on this host, as the Makefile's MLM_ISA and MLM_ISA_DOTPROD give
-;; them (test_kernel_builds.aln pins those values): none off AArch64, -march=armv8-a or
-;; -march=armv8.2-a+dotprod on AArch64, plus -mcpu=generic on Apple.
-(def- host-isa ((dotprod bool)) -> (list str) (!io !exec)
-  (let* ((h (host-os-arch))
-         (march (if dotprod "-march=armv8.2-a+dotprod" "-march=armv8-a")))
-    (cond
-      ((equal (cdr h) "aarch64") (list march))
-      ((equal (cdr h) "arm64") (list "-mcpu=generic" march))
-      (t nil))))
+;; The native architecture flags of a unit on this host.
+(def- host-isa ((dotprod bool)) -> (list str) (!io !exec) (tc/host-isa dotprod))
 
-;; DotProd on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when the probe is
-;; unavailable (Apple: /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd, by absolute path because bare names
-;; resolve only in /usr/bin, /bin and /usr/local/bin; Linux: the asimddp flag of /proc/cpuinfo).
-(def- host-dotprod () -> i64 (!io !fs-ro !exec)
-  (let ((h (host-os-arch)))
-    (cond
-      ((equal (cdr h) "aarch64")
-       (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " asimddp") 1 0) -1))
-      ((equal (cdr h) "arm64")
-       (if (not (sh/exec-p "/usr/sbin/sysctl"))
-         -1
-         (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "")))
-           (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
-      (t 0))))
+;; DotProd probe on this host independent of ampk_cpu.c.
+(def- host-dotprod () -> i64 (!io !fs-ro !exec) (tc/host-dotprod))
 
-;; The tiers a native test runs on this host: scalar everywhere; on AArch64 also neon, and dotprod when
-;; host-dotprod reports DotProd.
-(def- native-tiers () -> (list str) (!io !fs-ro !exec)
-  (let ((h (host-os-arch)))
-    (cond
-      ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) (list "scalar"))
-      ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
-      (t (list "scalar" "neon")))))
+;; The native tiers this host's CPU supports.
+(def- native-tiers () -> (list str) (!io !fs-ro !exec) (tc/native-tiers))
 
 ;; The guard canary: guard_test --canary sets up a guard page, prints "guard canary armed", then reads past the
 ;; buffer and must die from SIGSEGV or SIGBUS (exit 139, 135 or 138; core dumps off, so no core file lands in the
@@ -1261,9 +1170,7 @@
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)))))
 
 ;; The linker clang uses for freestanding AArch64 builds: $LLD, else ld.lld on PATH, else nil.
-(def- find-lld () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "LLD")))
-    (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
+(def- find-lld () -> (? str) (!fs-ro !exec) (tc/find-lld))
 
 ;; Link one freestanding AArch64 test program (static, no libc) from main-src and the executor units: the
 ;; compile result. The FP wrapper adds -frounding-math and the DotProd unit its own -march.
@@ -1547,7 +1454,7 @@
 ;; The footprint gate: Linux AArch64 and wasm32 measured here, Apple and Android reported as skipped (their
 ;; SDKs are absent). Returns the failure count.
 (def- run-footprint ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (wld (find-wasm-ld)) (wcl (find-wasm-clang dir)))
+  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
     (fx+ (fx+ (skip "footprint apple and android: their Section 7.11 metrics are not implemented yet (they land with the mobile builds in Wave 2)")
               (cond
                 ((null cl) (skip "footprint linux-aarch64: clang not found"))

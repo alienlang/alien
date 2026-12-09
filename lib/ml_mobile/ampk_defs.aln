@@ -1,0 +1,154 @@
+;;; lib/ml_mobile/ampk_defs.aln -- shared pure definitions of the AMPK v1 container and plan modules.
+;;;
+;;; Pure (--caps none --strict-types). Single source of truth for validation verdicts, little-endian wire readers
+;;; and writers, 2^48-bounded arithmetic, section/data-type constants, dtype block geometry and prefix descriptor
+;;; lookup shared by lib/ml_mobile/ampk_format.aln, lib/ml_mobile/ampk_check.aln and
+;;; lib/ml_mobile/ampk_plan_check.aln.
+
+(module ml_mobile.ampk_defs
+  (export u16 u32 u64-at u64-eq le16 le32 le64 zeros zeros-p align-up
+          value-limit mul48 member-p
+          sec-meta sec-tensors sec-weights sec-plan sec-memplan sec-tokenizer
+          meta-offset prefix-bytes header-bytes
+          dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
+          block-geometry block-elems block-bytes layout-ok
+          meta32 slot-off kind-index kind-size has-kind)
+
+  ;; A little-endian u16 at i.
+  (def u16 ((b str) (i i64)) -> i64 (bytes-u16-at b i))
+
+  ;; A little-endian u32 at i.
+  (def u32 ((b str) (i i64)) -> i64 (bytes-u32-at b i))
+
+  ;; A little-endian u64 at i. A value of 2^59 or more (beyond Alien's 61-bit fixnums once doubled) is mapped to
+  ;; 2^59 plus its low word, which stays beyond every limit (as the full C value does) and keeps the low bits
+  ;; that alignment checks read.
+  (def u64-at ((b str) (i i64)) -> i64
+    (let ((lo (bytes-u32-at b i)) (hi (bytes-u32-at b (fx+ i 4))))
+      (if (fx>= hi 134217728) (fx+ 576460752303423488 lo) (fx+ (fxshl hi 32) lo))))
+
+  ;; Whether the u64 at i equals the nonnegative integer v exactly: both 32-bit words compared, never the mapped
+  ;; value, so the comparison holds for every 64-bit observed size.
+  (def u64-eq ((b str) (i i64) (v int)) -> bool
+    (let ((lo (mod v 4294967296)))
+      (and (= (bytes-u32-at b i) lo) (= (bytes-u32-at b (fx+ i 4)) (/ (- v lo) 4294967296)))))
+
+  ;; A little-endian u16.
+  (def le16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; A little-endian u32.
+  (def le32 ((v i64)) -> str (bytes-u32 v))
+
+  ;; A little-endian u64 (below 2^61).
+  (def le64 ((v i64)) -> str (bytes-u64 v))
+
+  ;; n zero bytes, built by doubling.
+  (def zeros ((n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx= n 1) (bytes-byte 0))
+      (t (let ((half (zeros (fx/ n 2)))) (cat half (cat half (if (fx= (fxand n 1) 1) (bytes-byte 0) "")))))))
+
+  ;; Whether n bytes from i are zero.
+  (def zeros-p ((b str) (i i64) (n i64)) -> bool
+    (cond ((fx<= n 0) t) ((fx= (byte b i) 0) (zeros-p b (fx+ i 1) (fx- n 1))) (t nil)))
+
+  ;; v rounded up to a multiple of the power of two a.
+  (def align-up ((v i64) (a i64)) -> i64
+    (fxand (fx+ v (fx- a 1)) (fx- 0 a)))
+
+  ;; 2^48 (Section 4.1).
+  (def value-limit () -> i64 281474976710656)
+
+  ;; a * b when below 2^48, else -1 (operands below 2^48).
+  (def mul48 ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0) (fx>= a (value-limit)) (fx>= b (value-limit))) -1)
+      ((and (fx> a 0) (fx> b (fx/ (fx- (value-limit) 1) a))) -1)
+      (t (fx* a b))))
+
+  ;; Whether x is in xs.
+  (def member-p ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-p x (cdr xs)))))
+
+  ;; Section kinds (Appendix A.2).
+  (def sec-meta () -> i64 1)
+  ;; TENSORS.
+  (def sec-tensors () -> i64 2)
+  ;; WEIGHTS.
+  (def sec-weights () -> i64 3)
+  ;; PLAN.
+  (def sec-plan () -> i64 4)
+  ;; MEMPLAN.
+  (def sec-memplan () -> i64 5)
+  ;; TOKENIZER.
+  (def sec-tokenizer () -> i64 6)
+
+  ;; The offset of META, right after the header and the section table.
+  (def meta-offset () -> i64 640)
+  ;; The prefix the executor reads before it allocates: header, table and META's 512-byte fixed prefix.
+  (def prefix-bytes () -> i64 1152)
+  ;; The header size.
+  (def header-bytes () -> i64 128)
+
+  ;; GGUF type ids of the supported data types.
+  (def dt-f32 () -> i64 0)
+  ;; F16.
+  (def dt-f16 () -> i64 1)
+  ;; Q4_0.
+  (def dt-q4-0 () -> i64 2)
+  ;; Q8_0.
+  (def dt-q8-0 () -> i64 8)
+  ;; Q4_K.
+  (def dt-q4-k () -> i64 12)
+  ;; Q6_K.
+  (def dt-q6-k () -> i64 14)
+
+  ;; (elements . bytes) per layout-0 block of a supported data type, or nil for an unknown type.
+  (def block-geometry ((dt i64)) -> (? (pair i64 i64))
+    (cond
+      ((fx= dt 0) (cons 1 4))
+      ((fx= dt 1) (cons 1 2))
+      ((fx= dt 2) (cons 32 18))
+      ((fx= dt 8) (cons 32 34))
+      ((fx= dt 12) (cons 256 144))
+      ((fx= dt 14) (cons 256 210))
+      (t nil)))
+
+  ;; Elements per block of a supported data type (1 for the plain types; 256 fallback matches legacy behavior).
+  (def block-elems ((dt i64)) -> i64
+    (let ((g (block-geometry dt))) (if (null g) 256 (car g))))
+
+  ;; Bytes per layout-0 block of a supported data type (210 fallback matches legacy behavior).
+  (def block-bytes ((dt i64)) -> i64
+    (let ((g (block-geometry dt))) (if (null g) 210 (cdr g))))
+
+  ;; Whether a layout is allowed for a supported data type (Appendix A.4).
+  (def layout-ok ((dt i64) (layout i64)) -> bool
+    (cond
+      ((or (fx= dt 0) (fx= dt 1)) (fx= layout 0))
+      ((or (fx= dt 2) (fx= dt 8)) (and (fx>= layout 0) (fx<= layout 2)))
+      ((or (fx= dt 12) (fx= dt 14)) (or (fx= layout 0) (fx= layout 3)))
+      (t nil)))
+
+  ;; A u32 field of the META fixed prefix (at byte 640 of the prefix).
+  (def meta32 ((p str) (off i64)) -> i64 (u32 p (fx+ 640 off)))
+
+  ;; The byte offset of field f inside section descriptor slot i.
+  (def slot-off ((i i64) (f i64)) -> i64 (fx+ 128 (fx+ (fx* 32 i) f)))
+
+  ;; The slot index of the first section of kind in slots i .. count - 1, or -1.
+  (def kind-index ((p str) (kind i64) (i i64) (count i64)) -> i64
+    (cond
+      ((fx>= i count) -1)
+      ((fx= (u32 p (slot-off i 0)) kind) i)
+      (t (kind-index p kind (fx+ i 1) count))))
+
+  ;; The declared byte size of the first section of kind in the prefix's table, or -1 when absent.
+  (def kind-size ((p str) (kind i64) (count i64)) -> i64
+    (let ((i (kind-index p kind 0 count))) (if (fx< i 0) -1 (u64-at p (slot-off i 16)))))
+
+  ;; Whether the prefix's section table holds a section of kind.
+  (def has-kind ((p str) (kind i64) (count i64)) -> bool
+    (fx>= (kind-index p kind 0 count) 0)))
