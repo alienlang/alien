@@ -1341,7 +1341,7 @@ func xaAcrCompileA64ObjTd(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP: An
         true,
         true,
         o2P,
-        xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, nil, nil), xaBeA64CliLseP()),
+        xaMtOptsMkCli(td1, true, libP1, pfx, nil, nil, xaBeA64CliLseP()),
         preemptP
     )
     let topFn = nth(0, s1)

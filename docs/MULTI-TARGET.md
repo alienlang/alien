@@ -74,6 +74,7 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
   - Does not resize library-thread heaps; on `wasm32`, overrides the default nursery (including under `--wasm-compact`).
 - `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 5 lifecycle functions.
 - `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the 5 lifecycle exports (`<pfx>alien_*`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
+- `--strict-c-abi`: Reject narrow 61-bit `i64`/`fixnum` Alien target parameters when a C `i64` (`int64_t`) parameter is declared on `(export-c ...)` or `(ffi-callback ...)`, requiring full 64-bit `int` (or narrowing the C ABI parameter to `i32`/`u32`). Still permits `i64`/`fixnum` return values and C `i32`/`u32` parameters.
 - `--emit-header <path>`: Emit a deterministic C99/C++-guarded header with lifecycle declarations, callback typedefs, and user exports.
 - `--emit-modulemap <path>`: Emit a Clang/Swift modulemap for the generated header. Requires `--emit-header`.
 - `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (auto-enabled on macOS, iOS Simulator, and iOS `>= 16`; overrides `ALIEN_A64_LSE`).
@@ -142,6 +143,7 @@ Static validation rules:
   - AArch64: 8 GPR and 8 FP registers (fixed stack args on Apple arm64 pack at natural alignment).
   - Win64: 4 positional register slots plus shadow space.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
+- Optional fail-closed error sentinel: `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int>)` overrides the default `0` return sentinel on caught Alien errors and library attach/init failures for integer and pointer return types (`i64`, `int`, `u64`, `i32`, `u32`, `c-ptr`), range-checked against the C return width (`u32` range for `wasm32` `c-ptr`) and documented in `--emit-header` output when non-zero.
 
 A native `extern-c` parameter can declare a callback pointer with `(c-fn ((arg i32)) -> i64)` and pass `(ffi-callback handler ((arg i32)) -> i64)` for a matching top-level Alien function. This emits a C-callable trampoline (not a capturing closure) and is unsupported on `wasm32`.
 
@@ -167,7 +169,7 @@ Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), w
 
 - **`i64`:**
   - **C99 Type (`--emit-header`):** `int64_t`
-  - **Permitted Alien Type(s):** `int` *(full 64-bit)* or `i64` *(61-bit checked)*
+  - **Permitted Alien Type(s):** `int` *(full 64-bit)* or `i64` *(61-bit checked; rejected for `export-c`/`ffi-callback` parameters under `--strict-c-abi`)*
   - **Positions:** param, return
   - **Marshaling Contract:** `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps cleanly.
 - **`u64`:**
@@ -399,7 +401,7 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
   - Calling `<pfx>alien_lib_init()` explicitly is recommended, though the first `export-c` call initializes lazily.
   - Each calling OS thread lazily attaches a private TC in `pthread_key_t` (lock-free on hot paths, cleaned up on thread exit), supporting reentrant `C -> Alien -> C -> Alien` calls and GC across C frames.
 - **Fault containment:**
-  - Alien traps never unwind across C/C++/Swift frames or call `_exit`. Instead, the trampoline cleans up arenas and temp buffers, saves the UTF-8 error for `<pfx>alien_last_error()`, and returns a zero sentinel (`0`, `0.0`, `NULL`).
+  - Alien traps never unwind across C/C++/Swift frames or call `_exit`. Instead, the trampoline cleans up arenas and temp buffers, saves the UTF-8 error for `<pfx>alien_last_error()`, and returns the export's `:on-error` integer sentinel (default `0`, `0.0`, or `NULL`).
   - Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
 - **Host quiescence & `dlclose` contract:**
   - Before `<pfx>alien_lib_shutdown()` or `dlclose()`, the host **must quiesce** all concurrent calls into the library and join worker threads or call `<pfx>alien_lib_thread_detach()` on every calling thread.
