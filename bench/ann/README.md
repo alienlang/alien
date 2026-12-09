@@ -8,13 +8,46 @@ Pinned, interleaved six-language benchmark comparing Alien (`ann`, `-O2`) agains
 
 ## Latest Results (5 Interleaved Rounds, Median ms)
 
-| Workload | Alien (`-O2`) | C (`-O3`, AVX2+FMA) | Rust (AVX2+FMA) | Go | Node V8 | Python/NumPy | Check |
-|---|---:|---:|---:|---:|---:|---:|---|
-| HNSW build (10k x 128d, M=16, efC=128) | **434.15** | 584.48 | 494.38 | 1059.57 | 1676.47 | 21195.12 | recall >= 0.96 |
-| HNSW query (1,000 top-10, efS=64) | **25.55** | 38.79 | 35.25 | 72.15 | 125.54 | 800.76 | recall = 0.9938 (all 6) |
-| PQ-16 ADC scan (50k x 128d, 200 queries) | 88.52 | **42.74** | 55.00 | 60.28 | 182.43 | 992.11 | chk = 3718295226 |
-| Exact L2 top-10 (10k x 128d, 200q, 1c) | 21.94 | 20.91 | 21.02 | 100.37 | 236.04 | **13.58** | chk = 1702593292 |
-| Exact L2 top-10 (10k x 128d, 200q, 8c) | 6.70 | **4.90** | 5.87 | 20.53 | 122.90 | 11.06 | chk = 1702593292 |
+- **HNSW build (10k x 128d, M=16, efC=128):**
+  - **Alien (`-O2`):** **434.15**
+  - **C (`-O3`, AVX2+FMA):** 584.48
+  - **Rust (AVX2+FMA):** 494.38
+  - **Go:** 1059.57
+  - **Node V8:** 1676.47
+  - **Python/NumPy:** 21195.12
+  - **Check:** recall >= 0.96
+- **HNSW query (1,000 top-10, efS=64):**
+  - **Alien (`-O2`):** **25.55**
+  - **C (`-O3`, AVX2+FMA):** 38.79
+  - **Rust (AVX2+FMA):** 35.25
+  - **Go:** 72.15
+  - **Node V8:** 125.54
+  - **Python/NumPy:** 800.76
+  - **Check:** recall = 0.9938 (all 6)
+- **PQ-16 ADC scan (50k x 128d, 200 queries):**
+  - **Alien (`-O2`):** 88.52
+  - **C (`-O3`, AVX2+FMA):** **42.74**
+  - **Rust (AVX2+FMA):** 55.00
+  - **Go:** 60.28
+  - **Node V8:** 182.43
+  - **Python/NumPy:** 992.11
+  - **Check:** chk = 3718295226
+- **Exact L2 top-10 (10k x 128d, 200q, 1c):**
+  - **Alien (`-O2`):** 21.94
+  - **C (`-O3`, AVX2+FMA):** 20.91
+  - **Rust (AVX2+FMA):** 21.02
+  - **Go:** 100.37
+  - **Node V8:** 236.04
+  - **Python/NumPy:** **13.58**
+  - **Check:** chk = 1702593292
+- **Exact L2 top-10 (10k x 128d, 200q, 8c):**
+  - **Alien (`-O2`):** 6.70
+  - **C (`-O3`, AVX2+FMA):** **4.90**
+  - **Rust (AVX2+FMA):** 5.87
+  - **Go:** 20.53
+  - **Node V8:** 122.90
+  - **Python/NumPy:** 11.06
+  - **Check:** chk = 1702593292
 
 Notes:
 - Alien leads all 6 arms on both HNSW build (1.35x vs C, 1.14x vs Rust) and HNSW query (1.52x vs C, 1.38x vs Rust) thanks to contiguous 8-lane-padded slabs, batched `f32-vec-dot-batch`, and zero-allocation generation-stamped beam search (`f32-beam-search`).

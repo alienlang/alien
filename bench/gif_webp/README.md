@@ -31,11 +31,39 @@ Medians of 5 interleaved rounds with rotating arm order, pinned to CPU 4 (`tasks
 - `vp8l-dec-1024`: `78d911db3c6301601e985fe396767dc981d475a1b3d76484adc6cbd22f4c8a8d`
 - `bmp-dec-1024`: `1147ddaa8af667a710d6cf35b37c0740d676d42368cc2acdbe498f3d50098b62`
 
-| Workload | Alien -O2 (ms) | C -O3 (ms) | Go stdlib (ms) | Node V8 (ms) | Python 3 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GIF decode (repo iOS GIF, 595f) | 1191.7 | 628.7 | 1119.5 | 738.8 | - |
-| GIF decode (60f 512x512) | 170.6 | 71.1 | 147.1 | 140.4 | 5793.2 |
-| GIF encode (512x512) | 20.2 | 5.8 | 177.7 | 16.9 | 1066.6 |
-| VP8L encode (512x512) | 6.1 | 1.6 | - | 21.4 | 505.4 |
-| VP8L decode (1024x1024) | 27.0 | 20.3 | - | 60.9 | 1917.6 |
-| BMP24+32 decode (1024x1024) | 11.8 | 3.9 | 7.2 | 15.5 | 14.9 |
+- **GIF decode (repo iOS GIF, 595f):**
+  - **Alien -O2 (ms):** 1191.7
+  - **C -O3 (ms):** 628.7
+  - **Go stdlib (ms):** 1119.5
+  - **Node V8 (ms):** 738.8
+  - **Python 3 (ms):** -
+- **GIF decode (60f 512x512):**
+  - **Alien -O2 (ms):** 170.6
+  - **C -O3 (ms):** 71.1
+  - **Go stdlib (ms):** 147.1
+  - **Node V8 (ms):** 140.4
+  - **Python 3 (ms):** 5793.2
+- **GIF encode (512x512):**
+  - **Alien -O2 (ms):** 20.2
+  - **C -O3 (ms):** 5.8
+  - **Go stdlib (ms):** 177.7
+  - **Node V8 (ms):** 16.9
+  - **Python 3 (ms):** 1066.6
+- **VP8L encode (512x512):**
+  - **Alien -O2 (ms):** 6.1
+  - **C -O3 (ms):** 1.6
+  - **Go stdlib (ms):** -
+  - **Node V8 (ms):** 21.4
+  - **Python 3 (ms):** 505.4
+- **VP8L decode (1024x1024):**
+  - **Alien -O2 (ms):** 27.0
+  - **C -O3 (ms):** 20.3
+  - **Go stdlib (ms):** -
+  - **Node V8 (ms):** 60.9
+  - **Python 3 (ms):** 1917.6
+- **BMP24+32 decode (1024x1024):**
+  - **Alien -O2 (ms):** 11.8
+  - **C -O3 (ms):** 3.9
+  - **Go stdlib (ms):** 7.2
+  - **Node V8 (ms):** 15.5
+  - **Python 3 (ms):** 14.9

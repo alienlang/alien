@@ -11,13 +11,31 @@ Every tier is strictly opt-in at the module level: apps that stop at Level 0 or 
 
 ## The 5-Level Progressive Ladder
 
-| Level | When You Need It | What You Add | Excluded Weight | Guarantees Unlocked |
-| :--- | :--- | :--- | :--- | :--- |
-| **L0: Hello App** | Prototype one screen or HTTP endpoint in 60 seconds | `mvc.{core,router,view}` (or `touch.ui`) | No DB, Privacy, Sync, DW, or ML | Typed routes, XSS-safe HTML or `AM_PROFILE_UI_V1` UI |
-| **L1: Universal Durable App** | Persist data in AlienDB and ship to Web, AlienTouch, Desktop & AlienOS + live sync | `db.store`, `mvc.{schema,universal,sync,display,desktop,os}` | No Privacy, DW, or ML | Serializable MVCC, `Changeset` allowlists, `mvc-delta-v1` sync, Lean M1-M8 safety |
-| **L2: Verified Privacy** | Protect owner-only/role/purpose fields & support user deletion (RTBF) | `privacy.{policy,erasure}`, `mvc.privacy` | No DW engine, no ML serving/training; pure policy runs on `wasm32-web` | Automatic field redaction, sink leak checks, restart-resumable erasure journal, **free Lean 4 owner-only & purpose proofs** |
-| **L3: Live Warehouse (WH)** | Real-time creator/admin analytics dashboards with zero ETL scripts | `mvc.warehouse`, `dw.{aql,sql_render,db_cdc_actor}` | No ML serving/training runtime | Privacy-filtered zero-ETL CDC (`private_notes`/`email` stripped before `ALNDWC1`), pre-filtered owner-scoped AQL, SQL export rendering |
-| **L4: ML Ranking & AI Assist** | Feed ranking, semantic vector search & policy-checked AI streaming | `mvc.ml`, `dw.ml_bridge`, `ml.{recsys_serve,infer_openai}` | GPU optional (`dw.gpu_ml_bridge` opt-in) | Zero-skew WH/MVC features, consent/erasure-filtered RecSys/ANN ranking, field-filtered LLM SSE streaming |
+- **L0: Hello App:**
+  - **When You Need It:** Prototype one screen or HTTP endpoint in 60 seconds
+  - **What You Add:** `mvc.{core,router,view}` (or `touch.ui`)
+  - **Excluded Weight:** No DB, Privacy, Sync, DW, or ML
+  - **Guarantees Unlocked:** Typed routes, XSS-safe HTML or `AM_PROFILE_UI_V1` UI
+- **L1: Universal Durable App:**
+  - **When You Need It:** Persist data in AlienDB and ship to Web, AlienTouch, Desktop & AlienOS + live sync
+  - **What You Add:** `db.store`, `mvc.{schema,universal,sync,display,desktop,os}`
+  - **Excluded Weight:** No Privacy, DW, or ML
+  - **Guarantees Unlocked:** Serializable MVCC, `Changeset` allowlists, `mvc-delta-v1` sync, Lean M1-M8 safety
+- **L2: Verified Privacy:**
+  - **When You Need It:** Protect owner-only/role/purpose fields & support user deletion (RTBF)
+  - **What You Add:** `privacy.{policy,erasure}`, `mvc.privacy`
+  - **Excluded Weight:** No DW engine, no ML serving/training; pure policy runs on `wasm32-web`
+  - **Guarantees Unlocked:** Automatic field redaction, sink leak checks, restart-resumable erasure journal, **free Lean 4 owner-only & purpose proofs**
+- **L3: Live Warehouse (WH):**
+  - **When You Need It:** Real-time creator/admin analytics dashboards with zero ETL scripts
+  - **What You Add:** `mvc.warehouse`, `dw.{aql,sql_render,db_cdc_actor}`
+  - **Excluded Weight:** No ML serving/training runtime
+  - **Guarantees Unlocked:** Privacy-filtered zero-ETL CDC (`private_notes`/`email` stripped before `ALNDWC1`), pre-filtered owner-scoped AQL, SQL export rendering
+- **L4: ML Ranking & AI Assist:**
+  - **When You Need It:** Feed ranking, semantic vector search & policy-checked AI streaming
+  - **What You Add:** `mvc.ml`, `dw.ml_bridge`, `ml.{recsys_serve,infer_openai}`
+  - **Excluded Weight:** GPU optional (`dw.gpu_ml_bridge` opt-in)
+  - **Guarantees Unlocked:** Zero-skew WH/MVC features, consent/erasure-filtered RecSys/ANN ranking, field-filtered LLM SSE streaming
 
 Every level is demonstrated live in progressive, layered files under [`examples/alienpic/mvc/`](../examples/alienpic/mvc/README.md).
 
@@ -52,12 +70,22 @@ Every level is demonstrated live in progressive, layered files under [`examples/
 
 **What you add:** One pure `--caps none --strict-types` schema module (`alienpic_schema.aln`) and one shared AlienDB repository (`alienpic_store.aln`, tables `10..14`). Every platform target compiles directly against the same schema and store:
 
-| Target | Entry Point in `examples/alienpic/mvc/` | View Layer | Storage & Isolation |
-| :--- | :--- | :--- | :--- |
-| **Web (SSR + API + Live SSE)** | `web_app.aln` | `defview` (`SafeHtmlBuilder`) | AlienDB (`db`) + `SyncBroker` (`--acr`) |
-| **AlienTouch (iOS / Android / PWA)** | `touch_app.aln` | `defui-view` (`AM_PROFILE_UI_V1`) | `AM-CAP-STORAGE` + `SyncCursor` / `SyncOutbox` |
-| **Native Desktop** | `desktop_app.aln` | `defui-view` -> `browser.paint` / C11 `ext/touch/desktop/` | Single `DiskDb` (`mvc.desktop`, sync table `65500`) |
-| **AlienOS** | `alienos_app.aln` | `defui-view` -> `CompactDisplayFrame` (`<= 3,900 B`) | 2-user-domain `os-run` (`app` R\|W only, zero `G`/`K` + separate `compositor`) |
+- **Web (SSR + API + Live SSE):**
+  - **Entry Point in `examples/alienpic/mvc/`:** `web_app.aln`
+  - **View Layer:** `defview` (`SafeHtmlBuilder`)
+  - **Storage & Isolation:** AlienDB (`db`) + `SyncBroker` (`--acr`)
+- **AlienTouch (iOS / Android / PWA):**
+  - **Entry Point in `examples/alienpic/mvc/`:** `touch_app.aln`
+  - **View Layer:** `defui-view` (`AM_PROFILE_UI_V1`)
+  - **Storage & Isolation:** `AM-CAP-STORAGE` + `SyncCursor` / `SyncOutbox`
+- **Native Desktop:**
+  - **Entry Point in `examples/alienpic/mvc/`:** `desktop_app.aln`
+  - **View Layer:** `defui-view` -> `browser.paint` / C11 `ext/touch/desktop/`
+  - **Storage & Isolation:** Single `DiskDb` (`mvc.desktop`, sync table `65500`)
+- **AlienOS:**
+  - **Entry Point in `examples/alienpic/mvc/`:** `alienos_app.aln`
+  - **View Layer:** `defui-view` -> `CompactDisplayFrame` (`<= 3,900 B`)
+  - **Storage & Isolation:** 2-user-domain `os-run` (`app` R|W only, zero `G`/`K` + separate `compositor`)
 
 Run all four platforms and their cross-platform `mvc-delta-v1` sync test:
 
@@ -145,14 +173,30 @@ make verify-mvc
 
 ## Deep-Dive Engine Guides
 
-| Subsystem | User Guide | Architecture & Design Spec |
-| :--- | :--- | :--- |
-| **Universal AlienMVC** | [AlienMVC User Guide](ALIEN-MVC-GUIDE.md) | [Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md) · [Web MVC Design](ALIEN-MVC-DESIGN.md) |
-| **Verified Privacy + WH + ML** | [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md) | [Privacy, WH & ML Design](ALIEN-PRIVACY-WH-ML-DESIGN.md) |
-| **AlienWeb** | [AlienWeb User Guide](ALIEN-WEB-GUIDE.md) | [AlienWeb Design](ALIEN-WEB-DESIGN.md) |
-| **AlienTouch & Alien-UI** | [AlienTouch Guide](TOUCH.md) | [Alien-UI Design](ALIEN-UI-DESIGN.md) |
-| **AlienDB (AQL-only OLTP)** | [AlienDB User Guide](ALIEN-DB-GUIDE.md) | [AlienDB Design](ALIEN-DB-DESIGN.md) |
-| **AlienDW (AQL-only WH)** | [AlienDW User Guide](ALIEN-DW-GUIDE.md) | [AlienDW Design](ALIEN-DW-DESIGN.md) |
-| **Alien-ML & Inference** | [Alien-ML User Guide](ML-GUIDE.md) | [Alien-ML Inference Spec](ML-INFER.md) |
-| **AlienOS & AlienBrowser** | [AlienOS API](ALIEN-OS-API.md) | [AlienOS Design](ALIEN-OS-DESIGN.md) · [AlienBrowser Design](ALIEN-BROWSER-DESIGN.md) |
-| **Reference Sample** | [4-Platform AlienPic (L1-L4)](../examples/alienpic/mvc/README.md) | [AlienPic Overview](../examples/alienpic/README.md) |
+- **Universal AlienMVC:**
+  - **User Guide:** [AlienMVC User Guide](ALIEN-MVC-GUIDE.md)
+  - **Architecture & Design Spec:** [Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md) · [Web MVC Design](ALIEN-MVC-DESIGN.md)
+- **Verified Privacy + WH + ML:**
+  - **User Guide:** [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)
+  - **Architecture & Design Spec:** [Privacy, WH & ML Design](ALIEN-PRIVACY-WH-ML-DESIGN.md)
+- **AlienWeb:**
+  - **User Guide:** [AlienWeb User Guide](ALIEN-WEB-GUIDE.md)
+  - **Architecture & Design Spec:** [AlienWeb Design](ALIEN-WEB-DESIGN.md)
+- **AlienTouch & Alien-UI:**
+  - **User Guide:** [AlienTouch Guide](TOUCH.md)
+  - **Architecture & Design Spec:** [Alien-UI Design](ALIEN-UI-DESIGN.md)
+- **AlienDB (AQL-only OLTP):**
+  - **User Guide:** [AlienDB User Guide](ALIEN-DB-GUIDE.md)
+  - **Architecture & Design Spec:** [AlienDB Design](ALIEN-DB-DESIGN.md)
+- **AlienDW (AQL-only WH):**
+  - **User Guide:** [AlienDW User Guide](ALIEN-DW-GUIDE.md)
+  - **Architecture & Design Spec:** [AlienDW Design](ALIEN-DW-DESIGN.md)
+- **Alien-ML & Inference:**
+  - **User Guide:** [Alien-ML User Guide](ML-GUIDE.md)
+  - **Architecture & Design Spec:** [Alien-ML Inference Spec](ML-INFER.md)
+- **AlienOS & AlienBrowser:**
+  - **User Guide:** [AlienOS API](ALIEN-OS-API.md)
+  - **Architecture & Design Spec:** [AlienOS Design](ALIEN-OS-DESIGN.md) · [AlienBrowser Design](ALIEN-BROWSER-DESIGN.md)
+- **Reference Sample:**
+  - **User Guide:** [4-Platform AlienPic (L1-L4)](../examples/alienpic/mvc/README.md)
+  - **Architecture & Design Spec:** [AlienPic Overview](../examples/alienpic/README.md)

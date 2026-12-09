@@ -63,6 +63,14 @@ extern i64 cap32_revoke_slot(void *tbl, i64 tn, i64 slot);
 extern i64 ioapic_route(void *io, i64 ion, i64 pin, i64 lo, i64 dest);
 extern i64 ioapic_mask(void *io, i64 ion, i64 pin, i64 masked);
 
+/* ---- Privileged D4a x86-64 ISA leaves (kernel_emit.aln xa-uk-isa-src) ---- */
+extern i64 uk_in8(i64 port);
+extern i64 uk_out8(i64 port, i64 val);
+extern i64 uk_out16(i64 port, i64 val);
+extern i64 uk_rdtsc(void);
+extern i64 uk_rdmsr(i64 msr);
+extern i64 uk_wrmsr(i64 msr, i64 val);
+
 #define LAPIC ((void *)(uintptr_t)G_LAPIC)
 #define LAPIC_LEN 4096
 #define PG 4096ull
@@ -87,7 +95,7 @@ struct percpu {
     u64 apic, cr3;
     volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd, prot_gen;
     volatile u64 cr0, cr4, efer, xcr0, lstar, star, fmask;
-    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow;
+    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow, dirty_faults;
 } __attribute__((aligned(64)));
 
 enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };
@@ -104,6 +112,7 @@ extern struct percpu percpu[MAX_CPUS];
 extern u8 st[ST_LEN];
 extern u8 mbox[MBOX_LEN];
 extern volatile u32 sched_lock, print_lock;
+extern volatile u64 flag_leaks;
 extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
 extern u64 kernel_pml4[512], kernel_pdpt[512];
 void *memset(void *dst, int byte, size_t len);
@@ -111,6 +120,8 @@ void *memcpy(void *dst, const void *src, size_t len);
 void spin_lock(volatile u32 *l);
 void spin_unlock(volatile u32 *l);
 u64 rdtsc(void);
+void check_entry_flags(void);
+u64 umip_cpuid_bit(void);
 unsigned cpu_id(void);
 void invlpg(u64 va);
 u64 g64(const u8 *p, u64 off);
