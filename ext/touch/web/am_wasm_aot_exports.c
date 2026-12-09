@@ -25,6 +25,13 @@ _Static_assert(offsetof(AmExecCtx, nspaces) == 40U, "AmExecCtx.nspaces offset ch
 _Static_assert(offsetof(AmExecCtx, depth) == 44U, "AmExecCtx.depth offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, fuel) == 48U, "AmExecCtx.fuel offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, work) == 56U, "AmExecCtx.work offset changed (sync aot_wasm32.aln)");
+_Static_assert(offsetof(AmExecCtx, cap_mask) == 64U, "AmExecCtx.cap_mask offset changed (sync aot_wasm32_stubs.aln)");
+_Static_assert(AM_CAP_TIMER == (1U << (AM_EFF_TIMER - 1U)) &&
+               AM_CAP_LOG == (1U << (AM_EFF_LOG - 1U)) &&
+               AM_CAP_HAPTIC == (1U << (AM_EFF_HAPTIC - 1U)) &&
+               AM_CAP_NET == (1U << (AM_EFF_HTTP - 1U)) &&
+               AM_CAP_STORAGE == (1U << (AM_EFF_STORAGE - 1U)),
+               "AM_CAP_* bit positions must equal 1u << (AM_EFF_* - 1) (sync aot_wasm32_stubs.aln)");
 _Static_assert(offsetof(AmExecCtx, trap) == 68U, "AmExecCtx.trap offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmArena, base) == 0U, "AmArena.base offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmArena, cap) == 4U, "AmArena.cap offset changed (sync aot_wasm32.aln)");
