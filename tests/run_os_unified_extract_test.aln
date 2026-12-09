@@ -7,7 +7,7 @@
 ;;;      (`BitVec.slt` -> `BitVec.ult`) of ExtractedUnified.lean are rejected.
 ;;;   4. Canonical `bench/verify/run_verify.aln --scan-lean-file` on both modules.
 ;;;   5. Static anti-cheating audit: 0 forbidden tokens (incl. `opaque`/`instance`), strict import
-;;;      allowlist, 0 em/en dashes, exact theorem counts (45 public / 76 total), all 36 required
+;;;      allowlist, 0 em/en dashes, exact theorem counts (47 public / 78 total), all 38 required
 ;;;      headline theorems across all 4 domains present.
 ;;;   6. With `lean`: compiles both modules with `lean -DwarningAsError=true` and audits `#print axioms`
 ;;;      1-to-1 on EVERY public theorem (0 sorryAx, standard axioms only).
@@ -57,6 +57,8 @@
         "AlienOSUnifiedExtract.upt_tomb_preserves_other_slots"
         "AlienOSUnifiedExtract.upt_lookup_rejects_write_on_ro"
         "AlienOSUnifiedExtract.cap_grant_attenuates_and_strips_grant"
+        "AlienOSUnifiedExtract.cap_grant_slot_epoch_monotonic"
+        "AlienOSUnifiedExtract.cap_grant_saturated_slot_epoch_fails_closed"
         "AlienOSUnifiedExtract.ipc_take_short_bufs_fail_closed"
         "AlienOSUnifiedExtract.ipc_take_writes_only_out_24_and_advances_head"
         "AlienOSUnifiedExtract.vq_desc_fail_closed"
@@ -489,10 +491,10 @@
        (let ((st (audit-all-static src-dir (unified-lean-modules) nil 0)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
-           ((not (fx= (len (at st 1)) 45))
-            (progn (print-err (cat "[FAIL] expected exact 45 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 76))
-            (progn (print-err (cat "[FAIL] expected exact 76 total theorems, got "
+           ((not (fx= (len (at st 1)) 47))
+            (progn (print-err (cat "[FAIL] expected exact 47 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 78))
+            (progn (print-err (cat "[FAIL] expected exact 78 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required headline theorem: "
