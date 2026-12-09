@@ -18,7 +18,7 @@
           Page page-index page-num page-dict page-media page-crop page-rotate page-resources pages page-count
           page-contents page-contents-cost info-field metadata Image image-name image-width image-height image-cs image-bpc image-filter
           image-smask image-data image-decoded page-images Annot annot-subtype annot-rect annot-uri annot-dest-page
-          page-annots Outline outline-title outline-level outline-page outlines page-index-of dict-res arr-res num-vec content-cap)
+          page-annots page-annots-limit AnnotScan annotscan-annots annotscan-used annotscan-empty page-annots-scan LinkUriScan linkuriscan-uris linkuriscan-used linkuriscan-empty page-link-uris-scan Outline outline-title outline-level outline-page outlines page-index-of dict-res arr-res num-vec content-cap)
 
   (import result :as r)
   (import pdf_obj :as po)
@@ -899,17 +899,150 @@
         ((po/PDict _) (dest-page-k d ps (po/dict-get-or-null (resolve d dest) "D") (fx+ k 1)))
         (_ -1))))
 
+  ;; The annotations of a page, in /Annots order (at most max-n, clamped to 0..100000).
+  (def page-annots-limit ((d Doc) (ps (vec Page)) (p Page) (max-n i64)) -> (list Annot)
+    (let ((cap (cond ((fx<= max-n 0) 0) ((fx> max-n 100000) 100000) (t max-n))))
+      (if (fx= cap 0)
+        nil
+        (match (dict-res d (page-dict p) "Annots")
+          ((po/PArr xs) (annots-loop d ps xs 0 cap nil))
+          (_ nil)))))
+
   ;; The annotations of a page, in /Annots order (at most 100000).
   (def page-annots ((d Doc) (ps (vec Page)) (p Page)) -> (list Annot)
-    (match (dict-res d (page-dict p) "Annots")
-      ((po/PArr xs) (annots-loop d ps xs 0 nil))
-      (_ nil)))
+    (page-annots-limit d ps p 100000))
 
-  ;; Builds the annotation records.
-  (def- annots-loop ((d Doc) (ps (vec Page)) (xs (vec po/Obj)) (i i64) (acc (list Annot))) -> (list Annot)
-    (if (or (fx>= i (len xs)) (fx>= i 100000)) (reverse acc)
+  ;; A page annotation scan: the records, the /Annots entries visited (every kind) and the document's resolution memo.
+  (struct AnnotScan (annots (list Annot)) (used i64) (memo (map i64 po/Obj)))
+
+  ;; The starting scan state of a document (no records, empty memo).
+  (def annotscan-empty () -> AnnotScan (make-annotscan nil 0 (map)))
+
+  ;; Resolves o through memo m: every indirect object loads at most once per document scan (32-link chains).
+  (def- mres ((d Doc) (m (map i64 po/Obj)) (o po/Obj) (k i64)) -> (values po/Obj (map i64 po/Obj))
+    (match o
+      ((po/PRef num _)
+       (cond ((has m num) (values (get-or m num (po/PNull)) m))
+             ((fx> k 32) (values (perr "pdf: reference chain too long") m))
+             (t (bind ((v po/Obj) (m2 (map i64 po/Obj))) (mres d m (load d num) (fx+ k 1))
+                  (values v (put m2 num v))))))
+      (_ (values o m))))
+
+  ;; Memoized /Rect: the array and its four elements resolve through m.
+  (def- rect-m ((d Doc) (m (map i64 po/Obj)) (o po/Obj)) -> (values (vec f64) (map i64 po/Obj))
+    (bind ((r po/Obj) (m1 (map i64 po/Obj))) (mres d m o 0)
+      (match r
+        ((po/PArr xs)
+         (if (fx= (len xs) 4)
+           (bind ((a po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (at xs 0) 0)
+             (bind ((b po/Obj) (m3 (map i64 po/Obj))) (mres d m2 (at xs 1) 0)
+               (bind ((c po/Obj) (m4 (map i64 po/Obj))) (mres d m3 (at xs 2) 0)
+                 (bind ((e po/Obj) (m5 (map i64 po/Obj))) (mres d m4 (at xs 3) 0)
+                   (values (vec (po/obj-num a 0.0) (po/obj-num b 0.0) (po/obj-num c 0.0) (po/obj-num e 0.0)) m5)))))
+           (values (vec 0.0 0.0 0.0 0.0) m1)))
+        (_ (values (vec 0.0 0.0 0.0 0.0) m1)))))
+
+  ;; Memoized destination page (at most 8 nested /D dictionaries).
+  (def- dest-m ((d Doc) (ps (vec Page)) (m (map i64 po/Obj)) (dest po/Obj) (k i64)) -> (values i64 (map i64 po/Obj))
+    (if (fx> k 8) (values -1 m)
+      (bind ((r po/Obj) (m1 (map i64 po/Obj))) (mres d m dest 0)
+        (match r
+          ((po/PArr xs) (values (if (fx= (len xs) 0) -1
+                                  (match (at xs 0) ((po/PRef n _) (page-index-of ps n))
+                                    ((po/PInt i) (if (and (fx>= i 0) (fx< i (len ps))) i -1)) (_ -1)))
+                                m1))
+          ((po/PDict _) (dest-m d ps m1 (po/dict-get-or-null r "D") (fx+ k 1)))
+          (_ (values -1 m1))))))
+
+  ;; Destination page of annotation a with action act.
+  (def- annot-dest ((d Doc) (ps (vec Page)) (m (map i64 po/Obj)) (a po/Obj) (act po/Obj)) -> (values i64 (map i64 po/Obj))
+    (cond ((po/dict-has? a "Dest") (dest-m d ps m (po/dict-get-or-null a "Dest") 0))
+          ((equal (po/dict-name act "S" "") "GoTo") (dest-m d ps m (po/dict-get-or-null act "D") 0))
+          (t (values -1 m))))
+
+  ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is
+  ;; skipped, and every indirect object resolves at most once per document through the memo carried by prev.
+  (def page-annots-scan ((d Doc) (ps (vec Page)) (p Page) (n i64) (prev AnnotScan)) -> AnnotScan
+    (let ((m (annotscan-memo prev)))
+      (if (fx<= n 0) (make-annotscan nil 0 m)
+        (bind ((arr po/Obj) (m1 (map i64 po/Obj))) (mres d m (po/dict-get-or-null (page-dict p) "Annots") 0)
+          (match arr
+            ((po/PArr xs) (scan-loop d ps xs 0 (if (fx< n (len xs)) n (len xs)) m1 nil))
+            (_ (make-annotscan nil 0 m1)))))))
+
+  ;; Entry loop of page-annots-scan over xs[i, stop).
+  (def- scan-loop ((d Doc) (ps (vec Page)) (xs (vec po/Obj)) (i i64) (stop i64) (m (map i64 po/Obj)) (acc (list Annot)))
+      -> AnnotScan
+    (if (fx>= i stop) (make-annotscan (reverse acc) stop m)
+      (let ((e (at xs i)))
+        (if (match e ((po/PRef num _) (has m num)) (_ nil))
+          (scan-loop d ps xs (fx+ i 1) stop m acc)
+          (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m e 0)
+            (match a
+              ((po/PDict _)
+               (bind ((act po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (po/dict-get-or-null a "A") 0)
+                 (bind ((uri po/Obj) (m3 (map i64 po/Obj))) (mres d m2 (po/dict-get-or-null act "URI") 0)
+                   (bind ((rc (vec f64)) (m4 (map i64 po/Obj))) (rect-m d m3 (po/dict-get-or-null a "Rect"))
+                     (bind ((dp i64) (m5 (map i64 po/Obj))) (annot-dest d ps m4 a act)
+                       (scan-loop d ps xs (fx+ i 1) stop m5
+                                  (cons (make-annot (po/dict-name a "Subtype" "") rc (po/obj-str uri "") dp) acc)))))))
+              (_ (scan-loop d ps xs (fx+ i 1) stop m1 acc))))))))
+
+  ;; A page link-URI scan: non-empty /URI strings, /Annots entries visited (every kind), the document's resolution memo
+  ;; and the /URI string of every indirect action already read (a shared action dictionary is scanned once).
+  (struct LinkUriScan (uris (list str)) (used i64) (memo (map i64 po/Obj)) (amemo (map i64 str)))
+
+  ;; The starting link-URI scan state of a document (no URIs, empty memos).
+  (def linkuriscan-empty () -> LinkUriScan (make-linkuriscan nil 0 (map) (map)))
+
+  ;; Scans a page's /Annots for non-empty /URI action strings under separate visited-entry (max-visited) and
+  ;; link-record (max-links) budgets; non-URI entries charge visited without spending link budget or resolving /Rect.
+  (def page-link-uris-scan ((d Doc) (p Page) (max-visited i64) (max-links i64) (prev LinkUriScan)) -> LinkUriScan
+    (let ((m (linkuriscan-memo prev)) (am (linkuriscan-amemo prev)))
+      (if (or (fx<= max-visited 0) (fx<= max-links 0)) (make-linkuriscan nil 0 m am)
+        (bind ((arr po/Obj) (m1 (map i64 po/Obj))) (mres d m (po/dict-get-or-null (page-dict p) "Annots") 0)
+          (match arr
+            ((po/PArr xs) (scan-link-uris-loop d xs 0 (if (fx< max-visited (len xs)) max-visited (len xs)) max-links 0 m1 am nil))
+            (_ (make-linkuriscan nil 0 m1 am)))))))
+
+  ;; The /URI string ("" when absent) of action act-raw, resolved through m.
+  (def- action-uri ((d Doc) (m (map i64 po/Obj)) (act-raw po/Obj)) -> (values str (map i64 po/Obj))
+    (bind ((act po/Obj) (m1 (map i64 po/Obj))) (mres d m act-raw 0)
+      (let ((uri-raw (po/dict-get-or-null act "URI")))
+        (match uri-raw
+          ((po/PNull) (values "" m1))
+          (_ (bind ((uri po/Obj) (m2 (map i64 po/Obj))) (mres d m1 uri-raw 0) (values (po/obj-str uri "") m2)))))))
+
+  ;; The /URI string of resolved annotation a ("" when absent); an indirect action is read at most once per document.
+  (def- entry-uri ((d Doc) (m (map i64 po/Obj)) (am (map i64 str)) (a po/Obj))
+      -> (values str (map i64 po/Obj) (map i64 str))
+    (let ((act-raw (match a ((po/PDict _) (po/dict-get-or-null a "A")) (_ (po/PNull)))))
+      (match act-raw
+        ((po/PNull) (values "" m am))
+        ((po/PRef anum _)
+         (if (has am anum)
+           (values (get-or am anum "") m am)
+           (bind ((us str) (m1 (map i64 po/Obj))) (action-uri d m act-raw) (values us m1 (put am anum us)))))
+        (_ (bind ((us str) (m1 (map i64 po/Obj))) (action-uri d m act-raw) (values us m1 am))))))
+
+  ;; Entry loop of page-link-uris-scan over xs[i, stop), collecting at most max-links non-empty /URI strings.
+  (def- scan-link-uris-loop ((d Doc) (xs (vec po/Obj)) (i i64) (stop i64) (max-links i64) (kept i64)
+                             (m (map i64 po/Obj)) (am (map i64 str)) (acc (list str))) -> LinkUriScan
+    (if (or (fx>= i stop) (fx>= kept max-links)) (make-linkuriscan (reverse acc) i m am)
+      (let ((e (at xs i)))
+        (if (match e ((po/PRef num _) (has m num)) (_ nil))
+          (scan-link-uris-loop d xs (fx+ i 1) stop max-links kept m am acc)
+          (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m e 0)
+            (bind ((us str) (m2 (map i64 po/Obj)) (am2 (map i64 str))) (entry-uri d m1 am a)
+              (if (fx= (len us) 0)
+                (scan-link-uris-loop d xs (fx+ i 1) stop max-links kept m2 am2 acc)
+                (scan-link-uris-loop d xs (fx+ i 1) stop max-links (fx+ kept 1) m2 am2 (cons us acc)))))))))
+
+  ;; Builds the annotation records up to cap entries.
+  (def- annots-loop ((d Doc) (ps (vec Page)) (xs (vec po/Obj)) (i i64) (cap i64) (acc (list Annot))) -> (list Annot)
+    (if (or (fx>= i (len xs)) (fx>= i cap)) (reverse acc)
       (let ((a (resolve d (at xs i))))
-        (annots-loop d ps xs (fx+ i 1)
+        (annots-loop d ps xs (fx+ i 1) cap
                      (match a
                        ((po/PDict _)
                         (let* ((act (dict-res d a "A")) (uri (dict-res d act "URI")))

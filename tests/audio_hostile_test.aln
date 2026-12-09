@@ -149,6 +149,24 @@
       (make-case "fixed-restores-past-16-bits" nil (mono-stream 16 (list (frame (hdr nil 6 9 0 4 0 (bytes-of (list 15)))
                                                                                (bits (append (list (cons 18 8) (cons 32767 16) (cons 0 2) (cons 0 4) (cons 15 4) (cons 2 5) (cons 1 2))
                                                                                              (raw-vals 14 0 2)))))))
+      (make-case "wasted31-shift-wrap-32bit" nil
+                 (stream 16 16 44100 1 32 16
+                         (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                      (bits (append (list (cons 17 8) (cons 0 30) (cons 1 1) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                          (cons 1 2) (cons 1073741823 30))
+                                                    (raw-vals 15 1073741824 31)))))))
+      (make-case "wasted30-shift-wrap-32bit" nil
+                 (stream 16 16 44100 1 32 16
+                         (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                      (bits (append (list (cons 17 8) (cons 0 29) (cons 1 1) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                          (cons 1 4) (cons 1073741823 30))
+                                                    (raw-vals 15 1073741824 31)))))))
+      (make-case "wasted30-side-shift-wrap-30bit" nil
+                 (stream 16 16 44100 2 30 16
+                         (list (frame (hdr nil 6 9 8 0 0 (bytes-of (list 15)))
+                                      (bits (append (list (cons 0 8) (cons 0 30) (cons 17 8) (cons 0 29) (cons 1 1)
+                                                          (cons 1 2) (cons 0 4) (cons 30 5) (cons 1 4) (cons 1073741823 30))
+                                                    (raw-vals 15 1073741824 31)))))))
       (make-case "metadata-block-past-end" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (bytes-of (list 129 255 255 255)) "abc"))
       (make-case "metadata-type-127" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 127 t "")))
       (make-case "vorbis-count-huge" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 4 t (cat (le32 0) (le32 4294967295)))))
@@ -219,6 +237,13 @@
       (make-case "odd-chunk-without-pad" nil (riff-size 0 (cat "odd!" (le32 3) "xyz" fmt data)))
       (make-case "rf64-ds64-huge" nil (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 0) (le32 0) (le32 0) (le32 7) (fill-bytes 12 0)
                                       fmt "data" (le32 4294967295) (bytes-of (list 1 0))))
+      (make-case "rf64-ds64-ffff-truncated" nil (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 1000) (le32 0)
+                                      (le32 4294967295) (le32 0) (fill-bytes 12 0) fmt "data" (le32 4294967295) (bytes-of (list 1 0 2 0))))
+      (make-case "rf64-data-before-fmt" t (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 1000) (le32 0)
+                                      (le32 4) (le32 0) (fill-bytes 12 0) "data" (le32 4294967295) (bytes-of (list 1 0 2 0)) fmt))
+      ;; Unfinalized piped RF64 (ds64 data_size=0, data chunk size=0xFFFFFFFF) followed by silent PCM must return OK 0 frames.
+      (make-case "rf64-ffmpeg-pipe-silence" t (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (fill-bytes 28 0)
+                                      fmt "data" (le32 4294967295) (fill-bytes 160000 0)))
       (make-case "not-wave" nil (cat "RIFF" (le32 4) "AVI ")))))
 
 ;; ---------------------------------------------------------------------------
