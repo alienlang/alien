@@ -1,16 +1,21 @@
 // examples/alien_os/web_hal_bridge.mjs -- HW-HAL T3-Wasm Host Bridge (Section 8)
 //
 // Binds the AlienOS T3-Wasm broker cores to browser/host primitives:
-//   - monoUs(): performance.now() -> checked 52-bit integer microseconds
+//   - monoUs() / coarseMonoUs(): performance.now() -> checked 52-bit integer microseconds
 //   - wallMs(coarse): Date.now() HOST-TRUSTED wall time (rounded to 1 ms when coarse)
-//   - getRandomBytes(n): crypto.getRandomValues bounded to 1..65536 bytes
-//   - Worker heartbeat watchdog: registerWorker / heartbeat / pollWatchdog -> worker.terminate()
+//   - sampleHostEntropy(n): draws HOST-CSPRNG bytes via crypto.getRandomValues and feeds
+//     opts.onEntropySample({ srcKind: 7, sampleSeq, bytes }) into the os_rng broker
+//   - getRandomBytes(n): routes strictly through opts.releaseGate(n) (os_rng + Root 17);
+//     fails closed when no broker release gate is bound
+//   - Worker heartbeat watchdog: registerWorker / heartbeat / pollWatchdog -> worker.terminate(),
+//     rejecting late heartbeats received after the existing deadline
 //   - Page-lifecycle power hooks: beforeunload / pagehide
 // Every integer crossing the bridge passes assertSafeHalInt ([0, 2^52 - 1]).
 
 export const HAL_MAX_SAFE_INT = 4503599627370495; // 2^52 - 1
 export const HAL_RNG_MAX_BYTES = 65536;
 export const HAL_COARSE_QUANTUM_US = 1000;
+export const HAL_RNG_SRC_HOST_CSPRNG = 7;
 
 /**
  * Enforce the AlienOS HW-HAL 52-bit non-negative safe-integer contract.
@@ -27,7 +32,7 @@ export function assertSafeHalInt(v, label = "value") {
 }
 
 /**
- * Create a T3-Wasm host bridge instance with optional injectable host primitives for testing.
+ * Create a T3-Wasm host bridge instance with injectable host primitives and broker hooks.
  */
 export function createWebHalBridge(opts = {}) {
   const perfNow = typeof opts.perfNow === "function"
@@ -39,11 +44,18 @@ export function createWebHalBridge(opts = {}) {
   const getRandomValues = typeof opts.getRandomValues === "function"
     ? opts.getRandomValues
     : (buf) => globalThis.crypto.getRandomValues(buf);
+  const onEntropySample = typeof opts.onEntropySample === "function"
+    ? opts.onEntropySample
+    : null;
+  const releaseGate = typeof opts.releaseGate === "function"
+    ? opts.releaseGate
+    : null;
   const eventTarget = opts.eventTarget !== undefined
     ? opts.eventTarget
     : (typeof globalThis.addEventListener === "function" ? globalThis : null);
 
   let lastMonoUs = 0;
+  let hostSampleSeq = 0;
   const workers = new Map();
   const lifecycleListeners = [];
 
@@ -83,20 +95,45 @@ export function createWebHalBridge(opts = {}) {
   }
 
   /**
-   * Draw n bytes (1..65536) from host CSPRNG (crypto.getRandomValues).
+   * Draw one HOST-CSPRNG entropy sample (1..65536 B) from crypto.getRandomValues and deliver it
+   * to the bound os_rng broker via onEntropySample (with monotonic one-use sampleSeq).
+   */
+  function sampleHostEntropy(n = 32) {
+    assertSafeHalInt(n, "sampleHostEntropy.n");
+    if (n < 1 || n > HAL_RNG_MAX_BYTES) {
+      throw new RangeError(`HAL sampleHostEntropy: n must be in [1, ${HAL_RNG_MAX_BYTES}]`);
+    }
+    const bytes = new Uint8Array(n);
+    getRandomValues(bytes);
+    hostSampleSeq = assertSafeHalInt(hostSampleSeq + 1, "hostSampleSeq");
+    const sample = { srcKind: HAL_RNG_SRC_HOST_CSPRNG, sampleSeq: hostSampleSeq, bytes };
+    if (onEntropySample) {
+      onEntropySample(sample);
+    }
+    return sample;
+  }
+
+  /**
+   * Request n bytes (1..65536) through the bound os_rng broker releaseGate (Root 17).
+   * Fails closed if no broker releaseGate is bound or if the gate refuses release.
    */
   function getRandomBytes(n) {
     assertSafeHalInt(n, "getRandomBytes.n");
     if (n < 1 || n > HAL_RNG_MAX_BYTES) {
       throw new RangeError(`HAL getRandomBytes: n must be in [1, ${HAL_RNG_MAX_BYTES}]`);
     }
-    const out = new Uint8Array(n);
-    getRandomValues(out);
+    if (!releaseGate) {
+      throw new Error("HAL getRandomBytes: os_rng broker releaseGate not bound (fail-closed)");
+    }
+    const out = releaseGate(n);
+    if (!(out instanceof Uint8Array) || out.length !== n) {
+      throw new Error("HAL getRandomBytes: os_rng broker releaseGate refused release");
+    }
     return out;
   }
 
   /**
-   * Register a Web Worker under the heartbeat watchdog.
+   * Register a Web Worker under the heartbeat watchdog with explicit deadline.
    */
   function registerWorker(id, worker, periodMs, graceMs = 0, nowMs = undefined) {
     assertSafeHalInt(id, "worker.id");
@@ -111,12 +148,14 @@ export function createWebHalBridge(opts = {}) {
     const startMs = nowMs === undefined
       ? assertSafeHalInt(Math.floor(monoUs() / 1000), "worker.startMs")
       : assertSafeHalInt(nowMs, "worker.startMs");
+    const deadlineMs = assertSafeHalInt(startMs + periodMs + graceMs, "worker.deadlineMs");
     workers.set(id, {
       id,
       worker,
       periodMs,
       graceMs,
       lastHbMs: startMs,
+      deadlineMs,
       terminated: false,
     });
     return true;
@@ -124,6 +163,7 @@ export function createWebHalBridge(opts = {}) {
 
   /**
    * Record a valid heartbeat for worker id at monotonic millisecond nowMs.
+   * Rejects late heartbeats received after the existing deadline (never revives an expired worker).
    */
   function heartbeat(id, nowMs = undefined) {
     assertSafeHalInt(id, "heartbeat.id");
@@ -137,7 +177,11 @@ export function createWebHalBridge(opts = {}) {
     if (tMs < rec.lastHbMs) {
       throw new RangeError("HAL heartbeat: timestamp went backwards");
     }
+    if (tMs > rec.deadlineMs) {
+      return false;
+    }
     rec.lastHbMs = tMs;
+    rec.deadlineMs = assertSafeHalInt(tMs + rec.periodMs + rec.graceMs, "heartbeat.deadlineMs");
     return true;
   }
 
@@ -156,7 +200,7 @@ export function createWebHalBridge(opts = {}) {
       if (tMs < rec.lastHbMs) {
         throw new RangeError("HAL pollWatchdog: nowMs precedes lastHbMs");
       }
-      if (tMs - rec.lastHbMs > rec.periodMs + rec.graceMs) {
+      if (tMs > rec.deadlineMs) {
         rec.terminated = true;
         rec.worker.terminate();
         terminatedIds.push(rec.id);
@@ -213,6 +257,7 @@ export function createWebHalBridge(opts = {}) {
     monoUs,
     coarseMonoUs,
     wallMs,
+    sampleHostEntropy,
     getRandomBytes,
     registerWorker,
     heartbeat,
