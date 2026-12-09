@@ -654,6 +654,36 @@
                   "HARDENING: ui_consent_complete enforces live requester gen, window & egress_epoch" ok)))
     ok))
 
+;; Helper: integrated DRAIN_SLOT across alien_browser_app & real browser.os_browser retires old sub-surface & incarnation.
+(def- test-browser-drain-integration ((drv y/OsDriver) (k7 any) (p5 y/Principal) (ba8 brw/BrowserApp) (ok bool))
+  -> bool !io
+  (let* ((rd3 (brw/browser-app-derive-tab-surface drv k7 p5 ba8 0))
+         (k8 (car (res/ok-val rd3))) (ba9 (cdr (res/ok-val rd3)))
+         (sl-pre (get (brw/browserapp-tabs ba9) 0))
+         (h-pre (brw/browsertabslot-sub-handle sl-pre))
+         (g-pre (acc/domainstate-gen (get (svc/uikernelstate-domains k8) 100)))
+         (r-drn2 (brw/browser-app-drain-slot drv k8 p5 ba9 0))
+         (k9 (car (res/ok-val r-drn2))) (ba10 (cdr (res/ok-val r-drn2)))
+         (g-post (acc/domainstate-gen (get (svc/uikernelstate-domains k9) 100)))
+         (p100-old (y/make-principal 7 "tab-100" g-pre))
+         (r-old-cm (uis/svc-ui-commit drv k9 p100-old h-pre 1 (uis/UI-FMT-COMPACT)
+                     (aui/ui-compact-frame 1 378 618 (aui/ui-rgba 20 24 30 255) nil)))
+         (bs0 (res/ok-val (bos/browser-os-boot 7 "osh6-browser-seed")))
+         (ok (chk (and (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0 1 0 7 100 1 1 0 4096 1000 0)
+                       (not (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 5 1 0 7 100 1 1 0 4096 1000 0))
+                       (not (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-WINDOW) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0 1 0 7 100 1 1 0 4096 1000 0))
+                       (not (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-SECURE) (ui/HOLDER-UNTRUSTED) 0 1 0 7 100 1 1 0 4096 1000 0))
+                       (not (bos/os-browser-aosd1-media-cap-ok (ui/CAP-CAMERA) (ui/HOLDER-UNTRUSTED) 1 0 1 0 7 100 100 1 1 1000 0)))
+                  "BROWSER: real browser.os_browser AOSD1 tab-surface & media confinement" ok))
+         (bs1 (bos/os-browser-drain-slot bs0 "tab-0"))
+         (rc-rec (bos/os-browser-recycle-slot-ext bs1 "tab-0"))
+         (rd4 (brw/browser-app-derive-tab-surface drv k9 p5 ba10 0)))
+    (chk (and (res/ok-p r-drn2) (fx> g-post g-pre)
+              (or (not (vec-ref r-old-cm 1)) (not (get (vec-ref r-old-cm 2) "ok")))
+              (fx= (brw/browsertabslot-sub-handle (get (brw/browserapp-tabs ba10) 0)) 0)
+              (res/ok-p rc-rec) (res/ok-p rd4))
+         "BROWSER: integrated DRAIN_SLOT retires old sub-surface & incarnation cleanly before re-derivation" ok)))
+
 ;; Group 8: AlienBrowser (`dom=5`) flagship app + kernel-registered supervised tab `dom=100`
 ;; + atomic rollback on failed derive + live ui_surface_revoke on cross-origin DRAIN_SLOT + real os_browser.
 (def- test-browser-app () -> bool !io
@@ -707,6 +737,12 @@
          (t100-h1 (brw/browsertabslot-sub-handle sl0))
          (ok (chk (and (fx> t100-h1 0) (fx> (brw/browsertabslot-revoke-handle sl0) 0))
                   "BROWSER: derived tab_surface_handle & distinct parent revoke_handle > 0" ok))
+         ;; Neon H6 REGRESSION: re-deriving an occupied tab slot fails ERR_STATE without leaking a handle!
+         (r-reder (brw/browser-app-derive-tab-surface drv k3 p5 ba4 0))
+         (reder-err (match r-reder ((res/Err e) (s/contains e "ERR_STATE")) ((res/Ok _) nil)))
+         (ok (chk (and reder-err
+                       (fx= (brw/browsertabslot-sub-handle (get (brw/browserapp-tabs ba4) 0)) t100-h1))
+                  "BROWSER: re-deriving occupied tab slot fails ERR_STATE without handle leak" ok))
          ;; Registering existing dom=100 again MUST fail ERR_EXIST (no declassification/hijack!)
          (ok (chk (res/err-p (svc/os-ui-svc-register-supervised-tab k3 5 1 100 0))
                   "BROWSER: re-registering existing tab dom=100 refused" ok))
@@ -772,24 +808,13 @@
                        (not (fx= (brw/browsertabslot-nav-token sl-a) tok-v))
                        (not (brw/browser-app-verify-tab-commit ba7 0 gen-v tok-v)))
                   "BROWSER: >64-char distinct host triggers cross-origin DRAIN_SLOT & SHA-256 token rotation" ok))
-         ;; Explicit DRAIN_SLOT revokes live handle cleanly
+         ;; Explicit DRAIN_SLOT revokes live handle cleanly + integrated DRAIN_SLOT across os_browser
          (r-drn (brw/browser-app-drain-slot drv k6 p5 ba7 0))
-         (ba8 (cdr (res/ok-val r-drn)))
+         (k7 (car (res/ok-val r-drn))) (ba8 (cdr (res/ok-val r-drn)))
          (tp (brw/browser-app-tap ba8 360 20))
          (ok (chk (and (equal (cdr tp) "next-tab") (fx= (brw/browserapp-active-slot (car tp)) 1))
-                  "BROWSER: responsive +Tab touch target" ok))
-         ;; Live cross-integration with real lib/browser/os_browser.aln (AOSD1/AOSN1 + DRAIN_SLOT + recycle)!
-         (bs0 (res/ok-val (bos/browser-os-boot 7 "osh6-browser-seed")))
-         (ok (chk (and (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0 1 0 7 100 1 1 0 4096 1000 0)
-                       (not (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 5 1 0 7 100 1 1 0 4096 1000 0))
-                       (not (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-WINDOW) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0 1 0 7 100 1 1 0 4096 1000 0))
-                       (not (bos/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-SECURE) (ui/HOLDER-UNTRUSTED) 0 1 0 7 100 1 1 0 4096 1000 0))
-                       (not (bos/os-browser-aosd1-media-cap-ok (ui/CAP-CAMERA) (ui/HOLDER-UNTRUSTED) 1 0 1 0 7 100 100 1 1 1000 0)))
-                  "BROWSER: real browser.os_browser AOSD1 tab-surface & media confinement" ok))
-         (bs1 (bos/os-browser-drain-slot bs0 "tab-0"))
-         (rc-rec (bos/os-browser-recycle-slot-ext bs1 "tab-0"))
-         (ok (chk (res/ok-p rc-rec) "BROWSER: real browser.os_browser DRAIN_SLOT + recycle-slot-ext OK" ok)))
-    ok))
+                  "BROWSER: responsive +Tab touch target" ok)))
+    (test-browser-drain-integration drv k7 p5 ba8 ok)))
 
 ;; Suite entrypoint (xa-cli-main propagates non-zero exit code to alien-run / Makefile!).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
