@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
-;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), comment-stripped
-;;; shipped caller connections (Section 8.1), and automated negative self-tests (--self-test).
+;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
+;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
+;;; automated 6-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
@@ -24,6 +25,47 @@
         ((fx= b 34) (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 34)))
         (t (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))))))
 
+;; Returns true iff byte b is ASCII whitespace.
+(def- ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Skips whitespace in stripped source starting at i.
+(def- skip-ws ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws? (byte src i))) (skip-ws src (fx+ i 1) n) i))
+
+;; Scans end of an atom token in stripped source.
+(def- scan-atom ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (ws? (byte src i)))
+           (not (fx= (byte src i) 40)) (not (fx= (byte src i) 41)))
+    (scan-atom src (fx+ i 1) n)
+    i))
+
+;; Parses one S-expression starting at pos, returning (expr . next-pos).
+(def- parse-sexp ((src str) (pos i64) (n i64)) -> (pair any i64)
+  (let ((i (skip-ws src pos n)))
+    (cond
+      ((fx>= i n) (cons nil i))
+      ((fx= (byte src i) 40) (parse-list src (fx+ i 1) n nil))
+      ((fx= (byte src i) 34)
+       (let ((j (scan-str src (fx+ i 1) n))) (cons (sub src i j) j)))
+      (t (let ((j (scan-atom src i n))) (cons (sub src i j) j))))))
+
+;; Scans closing quote of a stripped string literal.
+(def- scan-str ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 34) (fx+ i 1))
+    (t (scan-str src (fx+ i 1) n))))
+
+;; Parses elements of a parenthesized S-expression list until ')'.
+(def- parse-list ((src str) (pos i64) (n i64) (acc (list any))) -> (pair any i64)
+  (let ((i (skip-ws src pos n)))
+    (cond
+      ((fx>= i n) (cons (reverse acc) i))
+      ((fx= (byte src i) 41) (cons (reverse acc) (fx+ i 1)))
+      (t (let ((r (parse-sexp src i n)))
+           (parse-list src (cdr r) n (cons (car r) acc)))))))
+
 ;; Finds matching closing paren index for open paren at pos, or n if unclosed.
 (def- match-form-end ((src str) (i i64) (n i64) (depth i64)) -> i64
   (cond
@@ -32,41 +74,252 @@
     ((fx= (byte src i) 41) (if (fx= depth 1) (fx+ i 1) (match-form-end src (fx+ i 1) n (fx- depth 1))))
     (t (match-form-end src (fx+ i 1) n depth))))
 
-;; Extracts the comment-stripped s-expression body starting at exact prefix pfx, or "".
-(def- def-body ((clean str) (pfx str)) -> str
+;; Parses the stripped S-expression for the top-level def starting with pfx, or nil.
+(def- parse-def-form ((clean str) (pfx str)) -> any
   (let ((hit (s/index-of clean pfx)))
     (if (fx< hit 0)
-      ""
-      (sub clean hit (match-form-end clean hit (len clean) 0)))))
+      nil
+      (let ((end (match-form-end clean hit (len clean) 0)))
+        (car (parse-sexp clean hit end))))))
 
-;; Verifies that every shipped caller's executable code (stripped of comments/strings) invokes its proved png_geom root.
-(def- check-caller-links ((pf-raw str) (pu-raw str) (pn-raw str)) -> (list str)
+;; Returns true iff S-expression tree e contains a call (callee ...) anywhere.
+(def- expr-calls? ((e any) (callee str)) -> bool
+  (cond
+    ((not (pairp e)) nil)
+    ((and (stringp (car e)) (equal (car e) callee)) t)
+    (t (list-any-calls? e callee))))
+
+;; Returns true iff any element of list xs contains a call to callee.
+(def- list-any-calls? ((xs (list any)) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((expr-calls? (car xs) callee) t)
+    (t (list-any-calls? (cdr xs) callee))))
+
+;; Returns true iff S-expression e references symbol name as an atom anywhere.
+(def- expr-uses-var? ((e any) (name str)) -> bool
+  (cond
+    ((stringp e) (equal e name))
+    ((pairp e) (or (expr-uses-var? (car e) name) (expr-uses-var? (cdr e) name)))
+    (t nil)))
+
+;; Checks Rule 2 (live non-discarded value): callee is called in a live expression position
+;; (not bound to _ in let/let*, and not in a non-final progn statement).
+(def- live-call-in-expr? ((e any) (callee str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e))
+          (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd callee)) t)
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (let ((binds (car tl))
+               (body (cdr tl)))
+           (or (live-call-in-binds? binds body callee)
+               (live-call-in-seq? body callee))))
+        ((and (stringp hd) (equal hd "progn"))
+         (live-call-in-seq? tl callee))
+        (t (live-call-in-list? tl callee))))))
+
+;; Checks whether the final expression of a sequence contains a live call to callee.
+(def- live-call-in-seq? ((xs (list any)) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (live-call-in-expr? (car xs) callee))
+    (t (live-call-in-seq? (cdr xs) callee))))
+
+;; Checks whether any element in an argument list contains a live call to callee.
+(def- live-call-in-list? ((xs (list any)) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((live-call-in-expr? (car xs) callee) t)
+    (t (live-call-in-list? (cdr xs) callee))))
+
+;; Extracts bound variable name from a let binding lhs (either "var" or ("var" type)).
+(def- bind-name ((lhs any)) -> str
+  (cond
+    ((stringp lhs) lhs)
+    ((and (pairp lhs) (stringp (car lhs))) (car lhs))
+    (t "_")))
+
+;; Checks whether any non-discarded binding in binds calls callee and its var is used downstream.
+(def- live-call-in-binds? ((binds (list any)) (body (list any)) (callee str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_"))
+               (live-call-in-expr? rhs callee)
+               (or (expr-uses-var? rest vname) (expr-uses-var? body vname)))
+        t
+        (live-call-in-binds? rest body callee)))))
+
+;; Checks whether cond clauses contain a test referencing var/callee with syntactically distinct branches.
+(def- cond-distinct-for? ((clauses (list any)) (pred-callee str) (bound-var str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((c0 (car clauses))
+           (rest (cdr clauses))
+           (test (if (pairp c0) (car c0) nil))
+           (then-br (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+           (uses? (or (and (fx> (len pred-callee) 0) (expr-calls? test pred-callee))
+                      (and (fx> (len bound-var) 0) (expr-uses-var? test bound-var)))))
+      (if (and uses? (not (null rest)))
+        (let* ((c1 (car rest))
+               (else-br (if (and (pairp c1) (pairp (cdr c1))) (cdr c1) nil)))
+          (if (not (equal then-br else-br)) t (cond-distinct-for? rest pred-callee bound-var)))
+        (cond-distinct-for? rest pred-callee bound-var)))))
+
+;; Checks Rule 1 (predicate controls conditional with distinct accept/reject branches):
+;; either (if <uses pred/var> A B) with A != B, or (cond (<uses pred/var> A) (_ B)) with A != B.
+(def- pred-controls-distinct-branch? ((e any) (pred-callee str) (bound-var str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e))
+          (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+         (let ((test (nth 0 tl))
+               (br1 (nth 1 tl))
+               (br2 (nth 2 tl)))
+           (or (and (or (and (fx> (len pred-callee) 0) (expr-calls? test pred-callee))
+                        (and (fx> (len bound-var) 0) (expr-uses-var? test bound-var)))
+                    (not (equal br1 br2)))
+               (pred-controls-distinct-branch? br1 pred-callee bound-var)
+               (pred-controls-distinct-branch? br2 pred-callee bound-var))))
+        ((and (stringp hd) (equal hd "cond"))
+         (or (cond-distinct-for? tl pred-callee bound-var)
+             (list-any-pred-branch? tl pred-callee bound-var)))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (let ((binds (car tl))
+               (body (cdr tl)))
+           (or (binds-pred-branch? binds body pred-callee bound-var)
+               (list-any-pred-branch? body pred-callee bound-var))))
+        (t (list-any-pred-branch? tl pred-callee bound-var))))))
+
+;; Walks a list of forms checking pred-controls-distinct-branch?.
+(def- list-any-pred-branch? ((xs (list any)) (pred-callee str) (bound-var str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((pred-controls-distinct-branch? (car xs) pred-callee bound-var) t)
+    (t (list-any-pred-branch? (cdr xs) pred-callee bound-var))))
+
+;; Tracks a non-discarded binding of pred-callee to a variable vname and checks whether vname controls a distinct branch.
+(def- binds-pred-branch? ((binds (list any)) (body (list any)) (pred-callee str) (bound-var str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (cond
+        ((and (not (equal vname "_"))
+              (fx> (len pred-callee) 0)
+              (live-call-in-expr? rhs pred-callee)
+              (or (list-any-pred-branch? rest "" vname)
+                  (list-any-pred-branch? body "" vname)))
+         t)
+        ((pred-controls-distinct-branch? rhs pred-callee bound-var) t)
+        (t (binds-pred-branch? rest body pred-callee bound-var))))))
+
+;; Checks structural drift for W2 PNG callers + W5 media callers (Rules 1 and 2).
+(def- check-all-caller-links ((pf-raw str) (pu-raw str) (pn-raw str)
+                              (im-raw str) (mf-raw str) (mr-raw str)
+                              (my-raw str) (ml-raw str) (mz-raw str)) -> (list str)
   (let* ((pf (strip-aln pf-raw 0 (len pf-raw) nil nil (strbuf-new (len pf-raw))))
          (pu (strip-aln pu-raw 0 (len pu-raw) nil nil (strbuf-new (len pu-raw))))
          (pn (strip-aln pn-raw 0 (len pn-raw) nil nil (strbuf-new (len pn-raw))))
-         (b-eb (def-body pf "(def png-expected-bytes "))
-         (b-scat (def-body pf "(def- scatter-a7-str-row "))
-         (b-a7s (def-body pf "(def- decode-a7-str-passes "))
-         (b-a7pr (def-body pf "(def- decode-a7-pass-rows "))
-         (b-a7p (def-body pf "(def- decode-a7-passes "))
-         (b-paeth-f (def-body pf "(def- unfilt-paeth "))
-         (b-paeth-u1 (def-body pu "(def- s-paeth1-sb "))
-         (b-paeth-ug (def-body pu "(def- s-gen-row "))
-         (b-vct (def-body pn "(def- valid-ct-bd? "))
-         (checks (list (list "lib/png_filter.aln:import png_geom" (s/contains pf "(import png_geom :as pg)"))
-                       (list "lib/png_filter.aln:png-expected-bytes->pg/png-expected-bytes" (s/contains b-eb "(pg/png-expected-bytes "))
-                       (list "lib/png_filter.aln:scatter-a7-str-row->pg/a7-pass-row-start" (s/contains b-scat "(pg/a7-pass-row-start "))
-                       (list "lib/png_filter.aln:scatter-a7-str-row->pg/a7-pixel-step" (s/contains b-scat "(pg/a7-pixel-step "))
-                       (list "lib/png_filter.aln:decode-a7-str-passes->pg/a7-pass-w" (s/contains b-a7s "(pg/a7-pass-w "))
-                       (list "lib/png_filter.aln:decode-a7-str-passes->pg/a7-pass-h" (s/contains b-a7s "(pg/a7-pass-h "))
-                       (list "lib/png_filter.aln:decode-a7-pass-rows->pg/a7-pass-row-start" (s/contains b-a7pr "(pg/a7-pass-row-start "))
-                       (list "lib/png_filter.aln:decode-a7-passes->pg/a7-pixel-step" (s/contains b-a7p "(pg/a7-pixel-step "))
-                       (list "lib/png_filter.aln:unfilt-paeth->pg/paeth" (s/contains b-paeth-f "(pg/paeth "))
-                       (list "lib/png_unfilter.aln:import png_geom" (s/contains pu "(import png_geom :as pg)"))
-                       (list "lib/png_unfilter.aln:s-paeth1-sb->pg/paeth" (s/contains b-paeth-u1 "(pg/paeth "))
-                       (list "lib/png_unfilter.aln:s-gen-row->pg/paeth" (s/contains b-paeth-ug "(pg/paeth "))
-                       (list "lib/png.aln:import png_geom" (s/contains pn "(import png_geom :as pg)"))
-                       (list "lib/png.aln:valid-ct-bd?->pg/valid-ct-bd?" (s/contains b-vct "(pg/valid-ct-bd? ")))))
+         (im (strip-aln im-raw 0 (len im-raw) nil nil (strbuf-new (len im-raw))))
+         (mf (strip-aln mf-raw 0 (len mf-raw) nil nil (strbuf-new (len mf-raw))))
+         (mr (strip-aln mr-raw 0 (len mr-raw) nil nil (strbuf-new (len mr-raw))))
+         (my (strip-aln my-raw 0 (len my-raw) nil nil (strbuf-new (len my-raw))))
+         (ml (strip-aln ml-raw 0 (len ml-raw) nil nil (strbuf-new (len ml-raw))))
+         (mz (strip-aln mz-raw 0 (len mz-raw) nil nil (strbuf-new (len mz-raw))))
+         ;; W2 forms
+         (f-eb (parse-def-form pf "(def png-expected-bytes "))
+         (f-scat (parse-def-form pf "(def- scatter-a7-str-row "))
+         (f-a7s (parse-def-form pf "(def- decode-a7-str-passes "))
+         (f-a7pr (parse-def-form pf "(def- decode-a7-pass-rows "))
+         (f-a7p (parse-def-form pf "(def- decode-a7-passes "))
+         (f-pf (parse-def-form pf "(def- unfilt-paeth "))
+         (f-pu1 (parse-def-form pu "(def- s-paeth1-sb "))
+         (f-pug (parse-def-form pu "(def- s-gen-row "))
+         (f-vct (parse-def-form pn "(def- valid-ct-bd? "))
+         ;; W5 forms
+         (f-icd (parse-def-form im "(def image-check-dims "))
+         (f-cp (parse-def-form mf "(def- check-plane "))
+         (f-mpv (parse-def-form mf "(def- make-packed-validated "))
+         (f-mnv (parse-def-form mf "(def- make-nv-validated "))
+         (f-mtv (parse-def-form mf "(def- make-tri-yuv-validated "))
+         (f-pmr (parse-def-form mf "(def- premul-row! "))
+         (f-pm (parse-def-form mf "(def premultiply "))
+         (f-csr (parse-def-form mr "(def copy-strided-rows! "))
+         (f-yref (parse-def-form my "(def- write-ref-px! "))
+         (f-y2r (parse-def-form my "(def yuv-to-rgba "))
+         (f-ypl (parse-def-form my "(def yuv-to-rgba-plan "))
+         (f-lpx (parse-def-form ml "(def- lut-pixel! "))
+         (f-bs0 (parse-def-form mz "(def resize-band-sy0 "))
+         (f-bs1 (parse-def-form mz "(def resize-band-sy1 "))
+         (f-ba (parse-def-form mz "(def- build-bilin-axis "))
+         (f-ar (parse-def-form mz "(def- build-area-row "))
+         (f-hb (parse-def-form mz "(def- h-bilin-ch! "))
+         (f-ha (parse-def-form mz "(def- h-area-ch! "))
+         (f-vb (parse-def-form mz "(def- v-bilin-row! "))
+         (f-va (parse-def-form mz "(def- v-area-row! "))
+         (checks
+           (list
+             ;; W2 checks
+             (list "png_filter:png-expected-bytes" (live-call-in-expr? f-eb "pg/png-expected-bytes"))
+             (list "png_filter:scatter-a7-str-row:start" (live-call-in-expr? f-scat "pg/a7-pass-row-start"))
+             (list "png_filter:scatter-a7-str-row:step" (live-call-in-expr? f-scat "pg/a7-pixel-step"))
+             (list "png_filter:decode-a7-str-passes:w" (live-call-in-expr? f-a7s "pg/a7-pass-w"))
+             (list "png_filter:decode-a7-str-passes:h" (live-call-in-expr? f-a7s "pg/a7-pass-h"))
+             (list "png_filter:decode-a7-pass-rows:start" (live-call-in-expr? f-a7pr "pg/a7-pass-row-start"))
+             (list "png_filter:decode-a7-passes:step" (live-call-in-expr? f-a7p "pg/a7-pixel-step"))
+             (list "png_filter:unfilt-paeth" (live-call-in-expr? f-pf "pg/paeth"))
+             (list "png_unfilter:s-paeth1-sb" (live-call-in-expr? f-pu1 "pg/paeth"))
+             (list "png_unfilter:s-gen-row" (live-call-in-expr? f-pug "pg/paeth"))
+             (list "png:valid-ct-bd?" (live-call-in-expr? f-vct "pg/valid-ct-bd?"))
+             ;; W5 Rule 1: predicates control distinct accept/reject branches
+             (list "image:image-check-dims:pred" (pred-controls-distinct-branch? f-icd "mg/check-dims-code" ""))
+             (list "media_frame:check-plane:pred" (pred-controls-distinct-branch? f-cp "mg/plane-in-bounds?" ""))
+             (list "media_frame:make-packed:pred" (pred-controls-distinct-branch? f-mpv "mg/check-dims-code" ""))
+             (list "media_frame:make-nv:dims-pred" (pred-controls-distinct-branch? f-mnv "mg/check-frame-dims" ""))
+             (list "media_frame:make-nv:disj-pred" (pred-controls-distinct-branch? f-mnv "mg/spans-disjoint?" ""))
+             (list "media_frame:make-tri-yuv:dims-pred" (pred-controls-distinct-branch? f-mtv "mg/check-frame-dims" ""))
+             (list "media_frame:make-tri-yuv:disj-pred" (pred-controls-distinct-branch? f-mtv "mg/spans-disjoint?" ""))
+             (list "media_yuv:yuv-to-rgba-plan:pred" (pred-controls-distinct-branch? f-ypl "mg/plane-in-bounds?" ""))
+             ;; W5 Rule 2: computed values feed live non-discarded expressions
+             (list "media_frame:check-plane:rspan" (live-call-in-expr? f-cp "mg/plane-row-span"))
+             (list "media_frame:check-plane:tspan" (live-call-in-expr? f-cp "mg/plane-total-span"))
+             (list "media_frame:premul-row!:premul" (live-call-in-expr? f-pmr "mg/premul-u8"))
+             (list "media_frame:premultiply:dims" (live-call-in-expr? f-pm "mg/check-dims-bytes"))
+             (list "media_row:copy-strided-rows!:off" (live-call-in-expr? f-csr "mg/plane-row-offset"))
+             (list "media_yuv:write-ref-px!:r" (live-call-in-expr? f-yref "mg/yuv-ref-r"))
+             (list "media_yuv:write-ref-px!:g" (live-call-in-expr? f-yref "mg/yuv-ref-g"))
+             (list "media_yuv:write-ref-px!:b" (live-call-in-expr? f-yref "mg/yuv-ref-b"))
+             (list "media_yuv:yuv-to-rgba:dims" (live-call-in-expr? f-y2r "mg/check-dims-bytes"))
+             (list "media_lut:lut-pixel!:pos" (live-call-in-expr? f-lpx "mg/lut-pos"))
+             (list "media_lut:lut-pixel!:idx" (live-call-in-expr? f-lpx "mg/lut-idx"))
+             (list "media_lut:lut-pixel!:frac" (live-call-in-expr? f-lpx "mg/lut-frac"))
+             (list "media_lut:lut-pixel!:w0" (live-call-in-expr? f-lpx "mg/lut-tet-w0"))
+             (list "media_lut:lut-pixel!:w1" (live-call-in-expr? f-lpx "mg/lut-tet-w1"))
+             (list "media_lut:lut-pixel!:w2" (live-call-in-expr? f-lpx "mg/lut-tet-w2"))
+             (list "media_lut:lut-pixel!:w3" (live-call-in-expr? f-lpx "mg/lut-tet-w3"))
+             (list "media_lut:lut-pixel!:interp" (live-call-in-expr? f-lpx "mg/lut-tet-interp"))
+             (list "media_resize:band-sy0:bilin" (live-call-in-expr? f-bs0 "mg/bilinear-x0"))
+             (list "media_resize:band-sy0:area" (live-call-in-expr? f-bs0 "mg/area-tap-start"))
+             (list "media_resize:band-sy1:bilin" (live-call-in-expr? f-bs1 "mg/bilinear-x1"))
+             (list "media_resize:band-sy1:area" (live-call-in-expr? f-bs1 "mg/area-tap-end"))
+             (list "media_resize:build-bilin-axis:w0" (live-call-in-expr? f-ba "mg/bilinear-w0"))
+             (list "media_resize:build-bilin-axis:w1" (live-call-in-expr? f-ba "mg/bilinear-w1"))
+             (list "media_resize:build-area-row:ov" (live-call-in-expr? f-ar "mg/area-overlap"))
+             (list "media_resize:h-bilin-ch!" (live-call-in-expr? f-hb "mg/bilinear-h-q8"))
+             (list "media_resize:h-area-ch!" (live-call-in-expr? f-ha "mg/area-h-q8"))
+             (list "media_resize:v-bilin-row!" (live-call-in-expr? f-vb "mg/bilinear-v-u8"))
+             (list "media_resize:v-area-row!" (live-call-in-expr? f-va "mg/area-v-u8")))))
     (missing-checks checks nil)))
 
 ;; Collects labels of failed caller checks.
@@ -80,8 +333,7 @@
   (let ((hit (s/index-of s old)))
     (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
 
-;; Automated negative gate self-test: verifies trivial-True/Std spoof, block-commented theorem, missing import,
-;; and commented-out caller link are all rejected without mutating repository files.
+;; Automated 6-case negative gate self-test without mutating repository files.
 (def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((tmp (sh/mktemp-dir "media_proof_neg")))
     (if (null tmp)
@@ -90,7 +342,13 @@
              (pf (read-file "lib/png_filter.aln"))
              (pu (read-file "lib/png_unfilter.aln"))
              (pn (read-file "lib/png.aln"))
-             ;; 1) Spoof: import Std + trivial True theorems
+             (im (read-file "lib/image.aln"))
+             (mf (read-file "lib/media_frame.aln"))
+             (mr (read-file "lib/media_row.aln"))
+             (my (read-file "lib/media_yuv.aln"))
+             (ml (read-file "lib/media_lut.aln"))
+             (mz (read-file "lib/media_resize.aln"))
+             ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
              (p1 (sh/path-join tmp "MediaProofs.lean"))
@@ -101,24 +359,36 @@
              (cmt2 (replace-once cmt "#print axioms p1_regression_edges" "-/\n/- #print axioms p1_regression_edges -/"))
              (_ (write-file p1 cmt2))
              (r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
-             ;; 3) Weakened statement (keeping import MediaExtracted & all 16 names, changing p3_paeth_col0_up to True)
+             ;; 3) Weakened statement
              (weak (replace-once raw
                      "theorem p3_paeth_col0_up (b : Int) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :\n    png_geom_paeth_typed 0 b 0 = b := by"
                      "theorem p3_paeth_col0_up : True := by"))
              (_ (write-file p1 weak))
              (r3 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
-             ;; 4) Commented-out caller link in scatter-a7-str-row
+             ;; 4) Commented-out caller link
              (pf-bad (replace-once pf "(step (pg/a7-pixel-step obpp p))" "(step obpp) ;; (pg/a7-pixel-step obpp p)"))
-             (miss4 (check-caller-links pf-bad pu pn))
+             (miss4 (check-all-caller-links pf-bad pu pn im mf mr my ml mz))
+             ;; 5) Rule 2 violation: discarded (_ (mg/premul-u8 ...)) call
+             (mf-disc (replace-once mf "(pr (mg/premul-u8 r a))" "(_ (mg/premul-u8 r a)) (pr r)"))
+             (mf-disc2 (replace-once mf-disc "(pg (mg/premul-u8 g a))" "(pg g)"))
+             (mf-disc3 (replace-once mf-disc2 "(pb (mg/premul-u8 b a))" "(pb b)"))
+             (miss5 (check-all-caller-links pf pu pn im mf-disc3 mr my ml mz))
+             ;; 6) Rule 1 violation: identical-branch conditional over mg/plane-in-bounds?
+             (mf-same (replace-once mf
+                        "(res/Err \"media: plane span out of buffer bounds\")"
+                        "(res/Ok (mg/plane-total-span exp-rows (plane-row-stride pl) rspan))"))
+             (miss6 (check-all-caller-links pf pu pn im mf-same mr my ml mz))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
           ((fx= (at r2 0) 0) (progn (print-err "[FAIL] media proof self-test: block-commented theorem was accepted") 1))
           ((fx= (at r3 0) 0) (progn (print-err "[FAIL] media proof self-test: weakened theorem statement was accepted") 1))
           ((null miss4) (progn (print-err "[FAIL] media proof self-test: commented-out caller link was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=4") 0)))))))
+          ((null miss5) (progn (print-err "[FAIL] media proof self-test: discarded mg/premul-u8 call was accepted") 1))
+          ((null miss6) (progn (print-err "[FAIL] media proof self-test: identical-branch conditional was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=6") 0)))))))
 
-;; Verifies extraction parity, run_verify.aln static/contract/import gate, and comment-stripped caller connections.
+;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (runner (sh/abs-path "build/alien-run"))
@@ -152,10 +422,13 @@
                  (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)
                  (if (fx> (len (at r2 2)) 0) (print-err (at r2 2)) nil)
                  (at r2 0))
-               (let ((caller-miss (check-caller-links (read-file "lib/png_filter.aln")
-                                                      (read-file "lib/png_unfilter.aln")
-                                                      (read-file "lib/png.aln"))))
+               (let ((caller-miss (check-all-caller-links
+                                    (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
+                                    (read-file "lib/png.aln") (read-file "lib/image.aln")
+                                    (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
+                                    (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
+                                    (read-file "lib/media_resize.aln"))))
                  (if (not (null caller-miss))
-                   (progn (print-err (cat "[FAIL] shipped caller link(s) missing: "
+                   (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=16") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=36") 0)))))))))))
