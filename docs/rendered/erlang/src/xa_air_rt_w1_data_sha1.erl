@@ -142,10 +142,19 @@ xa_air_rt_w1d_sha1_compress_routine() ->
         ]
     ].
 
-%% SHA-1 block-zero helper, raw driver and `bytes-sha1` builtin entrypoint.
+%% SHA-1 block-zero helper, HW leaf stub, raw driver and `bytes-sha1` builtin entrypoint.
 % local
 xa_air_rt_w1d_sha1_hash_routines() ->
     [
+        [
+            routine,
+            "rt_sha1_blocks_shani",
+            [[st, ptr], [blk, i64], [nblks, i64]],
+            '->',
+            nil,
+            [attrs, noguard, noinline, 'hw-sha1'],
+            [ret]
+        ],
         [
             routine,
             "rt_w1d_sha1_zero64",
@@ -173,6 +182,7 @@ xa_air_rt_w1d_sha1_hash_routines() ->
                 'let*',
                 [
                     [iv, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha1_iv"]]]],
+                    [shani, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0]],
                     [scr, ptr, [alloca, 224]],
                     [st, ptr, scr],
                     [wp, ptr, ['ptr+', scr, 24]],
@@ -180,17 +190,33 @@ xa_air_rt_w1d_sha1_hash_routines() ->
                     [nfull, i64, [shr, mlen, 6]],
                     ['rem', i64, ['and', mlen, 63]]
                 ],
-                [memcpy, st, iv, 20],
-                ['if', ['>', nfull, 0], ['call-void', "rt_w1d_sha1_compress", st, mp, nfull, wp]],
+                [store, i64, st, 0, [load, i64, iv, 0]],
+                [store, i64, st, 8, [load, i64, iv, 8]],
+                [store, i32, st, 16, [load, i32, iv, 16]],
+                [
+                    'if',
+                    ['>', nfull, 0],
+                    [
+                        'if',
+                        ['==', shani, 1],
+                        ['call-void', "rt_sha1_blocks_shani", st, mp, nfull],
+                        ['call-void', "rt_w1d_sha1_compress", st, mp, nfull, wp]
+                    ]
+                ],
                 ['call-void', "rt_w1d_sha1_zero64", blk],
-                ['call-void', "rt_w1d_sha1_zero64", ['ptr+', blk, 64]],
+                ['if', ['>=', 'rem', 56], ['call-void', "rt_w1d_sha1_zero64", ['ptr+', blk, 64]]],
                 ['if', ['>', 'rem', 0], [memcpy, blk, ['i64->ptr', ['+', mp, [shl, nfull, 6]]], 'rem']],
                 [store, i8, blk, 'rem', [trunc, i8, 128]],
                 [
                     'let',
                     [[nb, i64, ['if', ['>=', 'rem', 56], 2, 1]]],
                     [store, i64, blk, ['-', [shl, nb, 6], 8], [bswap64, [shl, mlen, 3]]],
-                    ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', blk], nb, wp]
+                    [
+                        'if',
+                        ['==', shani, 1],
+                        ['call-void', "rt_sha1_blocks_shani", st, ['ptr->i64', blk], nb],
+                        ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', blk], nb, wp]
+                    ]
                 ],
                 [
                     'let',
@@ -201,7 +227,19 @@ xa_air_rt_w1d_sha1_hash_routines() ->
                     [store, i32, o, 12, [bswap32, [load, i32, st, 12]]],
                     [store, i32, o, 16, [bswap32, [load, i32, st, 16]]]
                 ],
-                ['call-void', "rt_w1d_aead_zero_buf", scr, 224]
+                [
+                    'if',
+                    ['==', shani, 1],
+                    [
+                        progn,
+                        [store, i64, st, 0, 0],
+                        [store, i64, st, 8, 0],
+                        [store, i64, st, 16, 0],
+                        ['call-void', "rt_w1d_sha1_zero64", blk],
+                        ['if', ['>=', 'rem', 56], ['call-void', "rt_w1d_sha1_zero64", ['ptr+', blk, 64]]]
+                    ],
+                    ['call-void', "rt_w1d_aead_zero_buf", scr, 224]
+                ]
             ]
         ],
         [
@@ -249,14 +287,16 @@ xa_air_rt_w1d_hmac_sha1_routines() ->
                 [
                     [iv, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha1_iv"]]]],
                     [hcp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_hmac_consts"]]]],
+                    [shani, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0]],
                     [ip_c, i64, [load, i64, hcp, 0]],
                     [op_c, i64, [load, i64, hcp, 16]],
-                    [scr, ptr, [alloca, 352]],
+                    [scr, ptr, [alloca, 408]],
                     [st, ptr, scr],
                     [wp, ptr, ['ptr+', scr, 24]],
                     [ipad, ptr, ['ptr+', scr, 88]],
-                    [opad, ptr, ['ptr+', scr, 152]],
-                    [blk, ptr, ['ptr+', scr, 216]],
+                    [blk, ptr, ['ptr+', scr, 152]],
+                    [opad, ptr, ['ptr+', scr, 280]],
+                    [oblk, ptr, ['ptr+', scr, 344]],
                     [nfull, i64, [shr, mlen, 6]],
                     ['rem', i64, ['and', mlen, 63]],
                     [j, i64, 0]
@@ -279,30 +319,56 @@ xa_air_rt_w1d_hmac_sha1_routines() ->
                     ],
                     ['set!', j, ['+', j, 8]]
                 ],
-                [memcpy, st, iv, 20],
-                ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', ipad], 1, wp],
-                ['if', ['>', nfull, 0], ['call-void', "rt_w1d_sha1_compress", st, mp, nfull, wp]],
+                [store, i64, st, 0, [load, i64, iv, 0]],
+                [store, i64, st, 8, [load, i64, iv, 8]],
+                [store, i32, st, 16, [load, i32, iv, 16]],
                 ['call-void', "rt_w1d_sha1_zero64", blk],
-                ['call-void', "rt_w1d_sha1_zero64", ['ptr+', blk, 64]],
+                ['if', ['>=', 'rem', 56], ['call-void', "rt_w1d_sha1_zero64", ['ptr+', blk, 64]]],
                 ['if', ['>', 'rem', 0], [memcpy, blk, ['i64->ptr', ['+', mp, [shl, nfull, 6]]], 'rem']],
                 [store, i8, blk, 'rem', [trunc, i8, 128]],
                 [
                     'let',
                     [[nb, i64, ['if', ['>=', 'rem', 56], 2, 1]]],
                     [store, i64, blk, ['-', [shl, nb, 6], 8], [bswap64, [shl, ['+', mlen, 64], 3]]],
-                    ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', blk], nb, wp]
+                    [
+                        'if',
+                        ['==', shani, 1],
+                        [
+                            'if',
+                            ['==', nfull, 0],
+                            ['call-void', "rt_sha1_blocks_shani", st, ['ptr->i64', ipad], ['+', nb, 1]],
+                            [
+                                progn,
+                                ['call-void', "rt_sha1_blocks_shani", st, ['ptr->i64', ipad], 1],
+                                ['call-void', "rt_sha1_blocks_shani", st, mp, nfull],
+                                ['call-void', "rt_sha1_blocks_shani", st, ['ptr->i64', blk], nb]
+                            ]
+                        ],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', ipad], 1, wp],
+                            ['if', ['>', nfull, 0], ['call-void', "rt_w1d_sha1_compress", st, mp, nfull, wp]],
+                            ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', blk], nb, wp]
+                        ]
+                    ]
                 ],
-                ['call-void', "rt_w1d_sha1_zero64", blk],
-                [store, i32, blk, 0, [bswap32, [load, i32, st, 0]]],
-                [store, i32, blk, 4, [bswap32, [load, i32, st, 4]]],
-                [store, i32, blk, 8, [bswap32, [load, i32, st, 8]]],
-                [store, i32, blk, 12, [bswap32, [load, i32, st, 12]]],
-                [store, i32, blk, 16, [bswap32, [load, i32, st, 16]]],
-                [store, i8, blk, 20, [trunc, i8, 128]],
-                [store, i64, blk, 56, [bswap64, 672]],
-                [memcpy, st, iv, 20],
-                ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', opad], 1, wp],
-                ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', blk], 1, wp],
+                ['call-void', "rt_w1d_sha1_zero64", oblk],
+                [store, i32, oblk, 0, [bswap32, [load, i32, st, 0]]],
+                [store, i32, oblk, 4, [bswap32, [load, i32, st, 4]]],
+                [store, i32, oblk, 8, [bswap32, [load, i32, st, 8]]],
+                [store, i32, oblk, 12, [bswap32, [load, i32, st, 12]]],
+                [store, i32, oblk, 16, [bswap32, [load, i32, st, 16]]],
+                [store, i8, oblk, 20, [trunc, i8, 128]],
+                [store, i64, oblk, 56, [bswap64, 672]],
+                [store, i64, st, 0, [load, i64, iv, 0]],
+                [store, i64, st, 8, [load, i64, iv, 8]],
+                [store, i32, st, 16, [load, i32, iv, 16]],
+                [
+                    'if',
+                    ['==', shani, 1],
+                    ['call-void', "rt_sha1_blocks_shani", st, ['ptr->i64', opad], 2],
+                    ['call-void', "rt_w1d_sha1_compress", st, ['ptr->i64', opad], 2, wp]
+                ],
                 [
                     'let',
                     [[o, ptr, ['i64->ptr', op]]],
@@ -312,7 +378,22 @@ xa_air_rt_w1d_hmac_sha1_routines() ->
                     [store, i32, o, 12, [bswap32, [load, i32, st, 12]]],
                     [store, i32, o, 16, [bswap32, [load, i32, st, 16]]]
                 ],
-                ['call-void', "rt_w1d_aead_zero_buf", scr, 352]
+                [
+                    'if',
+                    ['==', shani, 1],
+                    [
+                        progn,
+                        [store, i64, st, 0, 0],
+                        [store, i64, st, 8, 0],
+                        [store, i64, st, 16, 0],
+                        ['call-void', "rt_w1d_sha1_zero64", ipad],
+                        ['call-void', "rt_w1d_sha1_zero64", blk],
+                        ['if', ['>=', 'rem', 56], ['call-void', "rt_w1d_sha1_zero64", ['ptr+', blk, 64]]],
+                        ['call-void', "rt_w1d_sha1_zero64", opad],
+                        ['call-void', "rt_w1d_sha1_zero64", oblk]
+                    ],
+                    ['call-void', "rt_w1d_aead_zero_buf", scr, 408]
+                ]
             ]
         ],
         [

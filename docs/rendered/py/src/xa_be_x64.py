@@ -611,7 +611,10 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
         elif al_equal(__xar_case_k, 115):
             return (
                 al_equal(rt_name, "rt_slice_chk") or
-                (al_equal(rt_name, "rt_str_range_eq") or al_equal(rt_name, "rt_sha256_blocks_shani"))
+                (
+                    al_equal(rt_name, "rt_str_range_eq") or
+                    (al_equal(rt_name, "rt_sha256_blocks_shani") or al_equal(rt_name, "rt_sha1_blocks_shani"))
+                )
             )
         elif al_equal(__xar_case_k, 118):
             return (al_equal(rt_name, "rt_val_to_i64") or al_equal(rt_name, "rt_val_to_raw_i64"))
@@ -1094,7 +1097,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
         elif (al_equal(rt_name, "rt_slice_chk") or
             al_equal(rt_name, "rt_str_range_to_str") or
             al_equal(rt_name, "rt_str_range_to_sym") or
-            al_equal(rt_name, "rt_sha256_blocks_shani")):
+            al_equal(rt_name, "rt_sha256_blocks_shani") or
+            al_equal(rt_name, "rt_sha1_blocks_shani")):
             return 3
         elif al_equal(rt_name, "rt_str_range_eq"):
             return 4

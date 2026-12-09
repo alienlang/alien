@@ -3825,23 +3825,31 @@ xa_be_a64_remat_selftest() ->
 
 %% `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, Nhr, Ipra) ->
-    case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn0), "a64-aead-hw")) of
-        true ->
-            Fname = xa_air_fn_name(AirLFn0),
-            xa_air_ok([xa_a64_aead_leaf_ir(Fname, xa_be_a64_fn_lbl(Fname, FnLblMap)), Cmod, [0, 0, 0, fast]]);
-        false ->
-            xa_be_a64_compile_air_fn_sv_ipra(
-                AirLFn0,
-                FnLblMap,
-                DataMap,
-                Cmod,
-                FastRaP,
-                CheckP,
-                Target,
-                SvM,
-                Nhr,
-                Ipra
-            )
+    Fattrs = xa_air_fn_attrs(AirLFn0),
+    case al_truthy(xa_air_v_has_attr_p(Fattrs, "a64-aead-hw")) of
+        true -> Fname = xa_air_fn_name(AirLFn0),
+        xa_air_ok([xa_a64_aead_leaf_ir(Fname, xa_be_a64_fn_lbl(Fname, FnLblMap)), Cmod, [0, 0, 0, fast]]);
+        false -> case al_truthy(xa_air_v_has_attr_p(Fattrs, "a64-media-hw")) of
+            true -> Fname_1 = xa_air_fn_name(AirLFn0),
+            xa_air_ok([xa_a64_media_leaf_ir(Fname_1, xa_be_a64_fn_lbl(Fname_1, FnLblMap)), Cmod, [0, 0, 0, fast]]);
+            false -> case (al_truthy(xa_air_v_has_attr_p(Fattrs, "hw-sha1")) andalso
+                al_truthy(xa_air_v_has_attr_p(Fattrs, "noguard")) andalso
+                (xa_air_fn_name(AirLFn0) =:= "rt_sha1_blocks_shani")) of
+                true -> xa_air_ok([xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", FnLblMap)), Cmod, [0, 0, 0, fast]]);
+                false -> xa_be_a64_compile_air_fn_sv_ipra(
+                    AirLFn0,
+                    FnLblMap,
+                    DataMap,
+                    Cmod,
+                    FastRaP,
+                    CheckP,
+                    Target,
+                    SvM,
+                    Nhr,
+                    Ipra
+                )
+            end
+        end
     end.
 
 %% `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map).

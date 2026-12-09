@@ -5032,12 +5032,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (!al_is_int(op)) {
       return al_cons(al_cat("non-integer opcode at #", al_str(idx)), errs);
     } else if ((op < int64_t{0}) ||
-      (op > int64_t{238}) ||
+      (op > int64_t{242}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cons(al_cat("opcode out of range 0..238 at #", al_str(idx)), errs);
+      return al_cons(al_cat("opcode out of range 0..242 at #", al_str(idx)), errs);
     } else if (op == int64_t{191}) {
       if (al_is_null(al_tail(ins)) ||
         (al_is_null(al_tail(al_tail(ins))) &&
@@ -5244,6 +5244,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (op == int64_t{158}) ||
     (op == int64_t{159}) ||
     (op == int64_t{160}) ||
+    (op == int64_t{240}) ||
+    (op == int64_t{241}) ||
+    (op == int64_t{242}) ||
     (op == int64_t{164}) ||
     (op == int64_t{165}) ||
     (op == int64_t{166}) ||
@@ -5342,7 +5345,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       return al_cons(al_cat("invalid FMA/dot/FP16 operand at #", al_str(idx)), errs);
     }
-  } else if ((op == int64_t{155}) || (op == int64_t{157})) {
+  } else if ((op == int64_t{155}) || (op == int64_t{157}) || (op == int64_t{239})) {
     if (al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins))) &&
       al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{2}, ins))) &&
       al_is_int(al_nth(int64_t{3}, ins)) &&
