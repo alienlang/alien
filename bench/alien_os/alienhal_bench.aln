@@ -1576,7 +1576,84 @@
        (check-fdt-one-dtb tdir cbin "two_roots.dtb" (build-two-roots-dtb) nil 0)
        (check-fdt-one-dtb tdir cbin "overlap_rsv.dtb" (build-overlap-rsvmap-dtb) nil 0)))
 
-;; Run targeted negative regression checks for TimePage, NVMe, FDT boundaries, JSON/SVG/XML, and ACPI GAS.
+;; Write a full 8-table ACPI fixture set into dir with one table overridden by name.
+(def- write-acpi-override ((dir str) (tbls (map str str)) (k str) (v str)) -> bool (!fs !exec)
+  (let* ((_mk (sh/mkdir-p dir))
+         (m (put tbls k v)))
+    (write-file (sh/path-join dir "rsdp.bin") (get m "rsdp"))
+    (write-file (sh/path-join dir "xsdt.bin") (get m "xsdt"))
+    (write-file (sh/path-join dir "madt.bin") (get m "madt"))
+    (write-file (sh/path-join dir "mcfg.bin") (get m "mcfg"))
+    (write-file (sh/path-join dir "dmar.bin") (get m "dmar"))
+    (write-file (sh/path-join dir "fadt.bin") (get m "fadt"))
+    (write-file (sh/path-join dir "hpet.bin") (get m "hpet"))
+    (write-file (sh/path-join dir "spcr.bin") (get m "spcr"))
+    t))
+
+;; Return true when C11 parity binary rejects the ACPI directory (acpi_cnt == -1), or true if cbin is absent.
+(def- c-acpi-rejects-p ((cbin str) (dtb-path str) (adir str) (tp-path str)) -> bool !exec
+  (if (equal cbin "") t
+    (let ((cr (sh/exec-cmd (list cbin "--dtb" dtb-path "--acpi-dir" adir "--timepage" tp-path "--parity") "")))
+      (and (fx= (at cr 0) 0)
+           (fx= (get (cdr (json/parse (s/trim (at cr 1)))) "acpi_cnt") -1)))))
+
+;; Build an ACPI v2 RSDP (36 bytes) with custom length and xsdt_addr fields and valid v1/v2 checksums.
+(def- build-rsdp-with ((rlen i64) (xsdt-addr i64)) -> str
+  (let* ((raw (strbuf-to-str
+                (pzeros (pb (pu64le (pu32le (pu32le (pb (strbuf-push-str! (pb (strbuf-push-str! (strbuf-new 36)
+                  "RSD PTR ") 0) "ALIEN ") 2) 0) rlen) xsdt-addr) 0) 3)))
+         (r1 (fix-checksum raw 8 20)))
+    (fix-checksum r1 32 36)))
+
+;; Build an ACPI MCFG table with one entry using explicit low/high 32-bit base words and start/end bus.
+(def- build-mcfg-with ((base-lo i64) (base-hi i64) (sb i64) (eb i64)) -> str
+  (build-sdt "MCFG" 1
+    (strbuf-to-str
+      (pu32le (pb (pb (pu16le (pu32le (pu32le (pzeros (strbuf-new 24) 8) base-lo) base-hi) 0) sb) eb) 0))))
+
+;; Build an ACPI XSDT table with two 64-bit entry pointers and valid checksum.
+(def- build-xsdt-2 ((a i64) (b i64)) -> str
+  (build-sdt "XSDT" 1 (strbuf-to-str (pu64le (pu64le (strbuf-new 16) a) b))))
+
+;; Check that one overridden ACPI table fails both Alien parsing and C11 acpi_walk_server_set.
+(def- check-acpi-neg-pair ((tdir str) (cbin str) (dtb-path str) (tp-path str) (tbls (map str str))
+                           (tag str) (k str) (raw str) (alien-err bool)) -> bool (!fs !exec)
+  (let* ((adir (sh/path-join tdir (cat "acpi_" tag)))
+         (_w (write-acpi-override adir tbls k raw)))
+    (and alien-err (c-acpi-rejects-p cbin dtb-path adir tp-path))))
+
+;; Verify Alien/C11 parity rejects malformed RSDP, MCFG, and XSDT entries (kills H1..H6 and XSDT parity mutants).
+(def- check-acpi-parity-negs ((tdir str) (cbin str) (dtb-path str) (tp-path str) (tbls (map str str)))
+      -> bool (!fs !exec)
+  (let* ((mcfg-wrap (build-mcfg-with 4261412864 4294967295 33 33))
+         (mcfg-zero (build-mcfg-with 0 0 0 0))
+         (mcfg-4k (build-mcfg-with 3758100480 0 0 0))
+         (rsdp-len (build-rsdp-with 999 2147352576))
+         (rsdp-x0 (build-rsdp-with 36 0))
+         (rsdp-xhi (build-rsdp-with 36 4503599627370496))
+         (xsdt-0 (build-xsdt-2 2147356672 0))
+         (xsdt-hi (build-xsdt-2 2147356672 4503599627370496))
+         (xsdt-dup (build-xsdt-2 2147356672 2147356672)))
+    (and (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "bad_mcfg" "mcfg" mcfg-wrap
+           (res/err-p (acpi/acpi-parse-mcfg mcfg-wrap)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "mcfg_zero" "mcfg" mcfg-zero
+           (res/err-p (acpi/acpi-parse-mcfg mcfg-zero)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "mcfg_4k" "mcfg" mcfg-4k
+           (res/err-p (acpi/acpi-parse-mcfg mcfg-4k)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "bad_rsdp" "rsdp" rsdp-len
+           (res/err-p (acpi/acpi-parse-rsdp rsdp-len)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "rsdp_x0" "rsdp" rsdp-x0
+           (res/err-p (acpi/acpi-parse-rsdp rsdp-x0)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "rsdp_xhi" "rsdp" rsdp-xhi
+           (res/err-p (acpi/acpi-parse-rsdp rsdp-xhi)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "xsdt_0" "xsdt" xsdt-0
+           (res/err-p (acpi/acpi-parse-xsdt xsdt-0)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "xsdt_hi" "xsdt" xsdt-hi
+           (res/err-p (acpi/acpi-parse-xsdt xsdt-hi)))
+         (check-acpi-neg-pair tdir cbin dtb-path tp-path tbls "xsdt_dup" "xsdt" xsdt-dup
+           (res/err-p (acpi/acpi-parse-xsdt xsdt-dup))))))
+
+;; Run targeted negative regression checks for TimePage, NVMe, FDT boundaries, JSON/SVG/XML, and ACPI GAS/MCFG/RSDP/XSDT.
 (def- check-regressions ((m (map str any)) (tdir str) (cbin str) (dtb-path str) (tp-path str) (tbls (map str str)))
       -> bool (!fs-ro !fs !exec !io)
   (let* (;; 1. TimePage exact utc_lo_ms check (10 * 1750000000000)
@@ -1615,22 +1692,12 @@
                      (strbuf-to-str (pb (pu16le (pb (strbuf-push-str! (pu32le (strbuf-new 20) 2155905152) bad-gas) 0) 128) 0))))
          (alien-gas-neg (res/err-p (acpi/acpi-parse-hpet bad-hpet)))
          (bad-adir (sh/path-join tdir "acpi_bad_gas"))
-         (_mk (sh/mkdir-p bad-adir))
-         (_w1 (write-file (sh/path-join bad-adir "rsdp.bin") (get tbls "rsdp")))
-         (_w2 (write-file (sh/path-join bad-adir "xsdt.bin") (get tbls "xsdt")))
-         (_w3 (write-file (sh/path-join bad-adir "madt.bin") (get tbls "madt")))
-         (_w4 (write-file (sh/path-join bad-adir "mcfg.bin") (get tbls "mcfg")))
-         (_w5 (write-file (sh/path-join bad-adir "dmar.bin") (get tbls "dmar")))
-         (_w6 (write-file (sh/path-join bad-adir "fadt.bin") (get tbls "fadt")))
-         (_w7 (write-file (sh/path-join bad-adir "hpet.bin") bad-hpet))
-         (_w8 (write-file (sh/path-join bad-adir "spcr.bin") (get tbls "spcr")))
-         (c-gas-neg (if (equal cbin "") t
-                      (let ((cr (sh/exec-cmd (list cbin "--dtb" dtb-path "--acpi-dir" bad-adir
-                                                   "--timepage" tp-path "--parity") "")))
-                        (and (fx= (at cr 0) 0)
-                             (fx= (get (cdr (json/parse (s/trim (at cr 1)))) "acpi_cnt") -1))))))
+         (_w1 (write-acpi-override bad-adir tbls "hpet" bad-hpet))
+         (c-gas-neg (c-acpi-rejects-p cbin dtb-path bad-adir tp-path))
+         ;; 5. MCFG wrap/zero/4k-align, RSDP v2 length/xsdt_addr, and XSDT zero/>52-bit/dup parity checks
+         (acpi-negs-ok (check-acpi-parity-negs tdir cbin dtb-path tp-path tbls)))
     (if (and tp-ok nv-prp-ok nv-ns-neg nv-wrap-prp-ok ast-ok fdt-bnd-ok
-             art-neg-ok syn-65ns-ok alien-gas-neg c-gas-neg)
+             art-neg-ok syn-65ns-ok alien-gas-neg c-gas-neg acpi-negs-ok)
       t
       (progn
         (print-err (cat "[FAIL] regression self-check failed: tp=" (str tp-ok)
@@ -1638,7 +1705,7 @@
                         " nv_wrap=" (str nv-wrap-prp-ok) " ast=" (str ast-ok)
                         " fdt_bnd=" (str fdt-bnd-ok) " art_neg=" (str art-neg-ok)
                         " syn_65ns=" (str syn-65ns-ok) " gas_alien=" (str alien-gas-neg)
-                        " gas_c=" (str c-gas-neg)))
+                        " gas_c=" (str c-gas-neg) " acpi_negs=" (str acpi-negs-ok)))
         nil))))
 
 ;; Run live parity verification across Alien HW-HAL, Typed Alien-S S2 leaf, and C11 baseline.
