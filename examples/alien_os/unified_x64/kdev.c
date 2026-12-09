@@ -1022,23 +1022,22 @@ i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 r
 }
 
 i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
-    if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
-    /* Wait > 2 * 500 ms max legitimate hold before latching permanent display quarantine on lock contention. */
-    u64 lock_ms = timeout_ms > 1100ull ? timeout_ms : 1100ull;
-    if (!gpu_lock_acquire(lock_ms)) {
-        __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
-        return AOS_EIO;
-    }
-    /* Blank client rows 0..167 to opaque black (0xff000000). */
+    /* Fail-closed: always blank client scanout memory and paint emergency overlay even if quarantined or contended. */
     u8 *fb = (u8 *)(uintptr_t)G_DMA_GPU_FB;
     for (u32 i = 0; i < VGPU_W * VGPU_CLIENT_H; ++i) p32(fb, (u64)i * 4ull, 0xff000000u);
-    /* Paint distinct recognizable emergency banner into rows 168..199 (red-amber 0xffd32f2f + white border). */
     u8 *ovl = (u8 *)(uintptr_t)G_DMA_GPU_OVL;
     for (u32 y = 0; y < VGPU_OVL_H; ++y) {
         for (u32 x = 0; x < VGPU_W; ++x) {
             u32 px = (y < 2 || y >= VGPU_OVL_H - 2 || x < 2 || x >= VGPU_W - 2) ? 0xffffffffu : 0xffd32f2fu;
             p32(ovl, ((u64)y * VGPU_W + x) * 4ull, px);
         }
+    }
+    if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
+    /* Wait > 2 * 500 ms max legitimate hold before latching permanent display quarantine on lock contention. */
+    u64 lock_ms = timeout_ms > 1100ull ? timeout_ms : 1100ull;
+    if (!gpu_lock_acquire(lock_ms)) {
+        __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
+        return AOS_EIO;
     }
     u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
     memset(cmd, 0, 64);
@@ -1108,7 +1107,7 @@ int capstone_inp_try_pop(void *out32) {
     return 1;
 }
 
-int capstone_inp_arm_wait(unsigned d, void *out32) {
+int capstone_inp_arm_wait(unsigned d, void *out32, u64 *srf_out) {
     u64 rf = spin_lock_irqsave(&inp_lock);
     u32 used = (inp_tail - inp_head) & 0xffffffffu;
     if (used > 0) {
@@ -1121,14 +1120,17 @@ int capstone_inp_arm_wait(unsigned d, void *out32) {
         return 1;
     }
     inp_waiter_slot = (int)d;
-    u64 srf = spin_lock_irqsave(&sched_lock);
+    (void)spin_lock_irqsave(&sched_lock);
     u32 stv = g32(st, ST_DOM(d) + D_STATE);
     if (stv == DS_RUNNING || stv == DS_RUNNABLE) {
         __atomic_store_n(&doms[d].inp_wait, 1, __ATOMIC_RELEASE);
+        doms[d].inp_restarted = 1;
         sched_set(st, ST_LEN, d, DS_BLOCKED);
     }
-    spin_unlock_irqrestore(&sched_lock, srf);
-    spin_unlock_irqrestore(&inp_lock, rf);
+    /* Release inp_lock while KEEPING sched_lock held (and IRQs masked) so sys_inp_recv
+     * can atomically rewind RIP and call resched_locked with zero sleep/wake race! */
+    spin_unlock(&inp_lock);
+    *srf_out = rf;
     return 0;
 }
 

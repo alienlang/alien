@@ -773,6 +773,8 @@ static void net_reset(Vdev *v) {
     Net *n = (Net *)v;
     n->have = 0;
     n->tx_hold_pending = 0;
+    uint8_t drain[2048];
+    while (n->fd >= 0 && recv(n->fd, drain, sizeof drain, MSG_DONTWAIT) > 0) {}
 }
 static void *net_rx_thread(void *arg) {
     (void)arg;
@@ -789,13 +791,14 @@ static void *net_rx_thread(void *arg) {
         }
         if (poll(&p, 1, 20) <= 0) continue;
         uint8_t f[2048];
-        ssize_t r = recv(net.fd, f, sizeof f, MSG_DONTWAIT);
-        if (r <= 0 || (size_t)r > VD_FRAME_MAX) continue;
         pthread_mutex_lock(&net.dev.lock);
-        memcpy(net.pend, f, (size_t)r);
-        net.pend_len = (size_t)r;
-        net.have = 1;
-        net_deliver(&net);
+        ssize_t r = recv(net.fd, f, sizeof f, MSG_DONTWAIT);
+        if (r > 0 && (size_t)r <= VD_FRAME_MAX) {
+            memcpy(net.pend, f, (size_t)r);
+            net.pend_len = (size_t)r;
+            net.have = 1;
+            net_deliver(&net);
+        }
         pthread_mutex_unlock(&net.dev.lock);
     }
     return NULL;
@@ -1438,13 +1441,17 @@ static void dump_vcpu(int i, const char *why) {
     struct kvm_sregs s;
     memset(&r, 0, sizeof r);
     memset(&s, 0, sizeof s);
-    ioctl(vm.vcpu[i], KVM_GET_REGS, &r);
-    ioctl(vm.vcpu[i], KVM_GET_SREGS, &s);
+    int gr = ioctl(vm.vcpu[i], KVM_GET_REGS, &r);
+    int gs = ioctl(vm.vcpu[i], KVM_GET_SREGS, &s);
+    if (gr < 0 || gs < 0) {
+        fprintf(stderr, "kvm_unified: vcpu %d %s (KVM_GET_REGS/SREGS failed)\n", i, why);
+        return;
+    }
     fprintf(stderr, "kvm_unified: vcpu %d %s rip=%#llx rsp=%#llx cr2=%#llx cr3=%#llx cr4=%#llx\n", i, why,
             (unsigned long long)r.rip, (unsigned long long)r.rsp, (unsigned long long)s.cr2,
             (unsigned long long)s.cr3, (unsigned long long)s.cr4);
-    if (r.rsp >= 0x1000 && r.rsp + 64 <= G_RAM_SIZE) {
-        uint64_t w[8];
+    uint64_t w[8];
+    if (r.rsp >= 0x1000 && r.rsp <= G_RAM_SIZE - sizeof w) {
         memcpy(w, vm.ram + r.rsp, sizeof w);
         fprintf(stderr, "kvm_unified:   stack %#llx %#llx %#llx %#llx %#llx %#llx\n", (unsigned long long)w[0],
                 (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3],
