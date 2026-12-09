@@ -536,7 +536,7 @@ func xalXmeLoadFstats(_ entries: [Any], _ secret: String, _ idx: Int64, _ pathsR
 
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 func xalUprePath(_ cacheDir: String, _ compKey: String, _ idx: Int64, _ srcSha: String, _ mayMac: Bool) -> String {
-    let parts = (mayMac ? [compKey, "xpu2", String(idx), srcSha] : [compKey, "xpu2", srcSha])
+    let parts = (mayMac ? [compKey, "xpu3", String(idx), srcSha] : [compKey, "xpu3", srcSha])
     return xalPathJoin(cacheDir, "xpu_" + xalSha256MultiHex(parts) + ".xpu")
 }
 
@@ -828,7 +828,7 @@ func xalFormatSexpLines(_ xs: Any?, _ acc: Any?) -> String {
 func xalUpreLoadMerge(_ entries: Any?, _ secret: Any?, _ tmap: Any?, _ mseen: Any?, _ modsRev: Any?, _ macseen: Any?, _ itemsRev: Any?, _ pubSet: Any?, _ extSet: Any?, _ hasExp: Any?, _ needFull: Any?) -> Any? {
     if entries == nil {
         let typesList = (Int64(tmap.count) == 0 ? nil : xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, nil))
-        let hitPub = (hasExp != nil && xalUpreRefsHitPubP(mapKeys(extSet), pubSet))
+        let hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet)
         if (needFull != nil || hitPub != nil) {
             return ("full", "", nil)
         } else if !(hasExp != nil) {

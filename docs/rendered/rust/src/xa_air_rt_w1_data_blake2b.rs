@@ -552,7 +552,17 @@ fn xa_air_rt_w1d_blake2b_drivers() -> Val {
                     ]
                 ],
                 vec![sym("memcpy"), vec![sym("i64->ptr"), vec![sym("+"), sym("oo"), 16]], sym("st"), sym("olen")],
-                vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 192]
+                vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 192],
+                vec![
+                    sym("call-void"),
+                    "rt_w1d_blake2b_compress",
+                    sym("st"),
+                    vec![sym("ptr->i64"), sym("blk")],
+                    0,
+                    0,
+                    0
+                ],
+                vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 64]
             ]
         ],
         vec![

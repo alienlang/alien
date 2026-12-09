@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 32 effectful]
+// [Alien pure view (go) | 193 fns, 0 structs | 35 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -821,9 +821,9 @@ func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowP
 	}
 }
 
-// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+// Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
 // !caps: !jit
-func xaXaoExpandPrivModMacs(um any, modExps any) any {
+func xaXaoExpandPrivModMacsWith(um any, modExps any, sibForms any) any {
 	sp := xaXaoSplitUnitMacs(um, modExps, nil, nil, nil)
 	pmacs := nth(0, sp)
 	emacs := nth(1, sp)
@@ -835,9 +835,10 @@ func xaXaoExpandPrivModMacs(um any, modExps any) any {
 		if (alOr(xaUmacMentionsAny(emacs, pmset), func() any { return xaUmacMentionsAny(others, pmset) }) == nil) {
 			return um
 		} else {
-			startId := (xaUmacMaxMgLoop([]any{um}, 0) + 1)
-			comb := xaAppendFast(pmacs, alCons([]any{alSym("__xa_xao_unit_sep__")}, xaAppendFast(others, emacs)))
-			res := xaXaoRunBaseWaves(comb, pmset, startId, 0, nil, xaUmacTotalFuel())
+			startId := (xaUmacMaxMgLoop([]any{sibForms, um}, 0) + 1)
+			pre := func() any { if (sibForms == nil) { return pmacs }; return xaAppendFast(sibForms, pmacs) }()
+			comb := xaAppendFast(pre, alCons([]any{alSym("__xa_xao_unit_sep__")}, xaAppendFast(others, emacs)))
+			res := xaXaoRunBaseWaves(comb, pmset, startId, 0, (!(sibForms == nil)), xaUmacTotalFuel())
 			if (alHead(res) == nil) {
 				panic(alCat("Macro expansion error: ", alTail(res)))
 			} else {
@@ -846,6 +847,12 @@ func xaXaoExpandPrivModMacs(um any, modExps any) any {
 			}
 		}
 	}
+}
+
+// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+// !caps: !jit
+func xaXaoExpandPrivModMacs(um any, modExps any) any {
+	return xaXaoExpandPrivModMacsWith(um, modExps, nil)
 }
 
 // Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
@@ -1048,9 +1055,110 @@ func xaXaoUnitDefinesModP(forms any, mnm any) any {
 	}
 }
 
-// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-// !caps: !jit
-func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any, outerMods any) any {
+// Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
+func xaXaoCollectUnitPrivMacs(forms any, uid any, modExps any, rmap any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		if (alTruthy(xaUmacFormIsDefmacroP(f)) &&
+			alTruthy(xaProperListP(f)) &&
+			(xaListLen(f) >= 4) &&
+			symbolp(nth(1, f)) &&
+			(xaXaoMacExportedP(f, modExps) == nil)) {
+			return xaXaoCollectUnitPrivMacs(
+				alTail(forms),
+				uid,
+				modExps,
+				rmap,
+				alCons(alCons(uid, xaXaoArwMacForm(f, rmap)), acc),
+			)
+		} else {
+			return xaXaoCollectUnitPrivMacs(alTail(forms), uid, modExps, rmap, acc)
+		}
+	}
+}
+
+// Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
+func xaXaoFilterOtherUid(tforms any, selfUid any, acc any) any {
+	if (tforms == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(tforms)
+		return xaXaoFilterOtherUid(
+			alTail(tforms),
+			selfUid,
+			func() any { if alEqual(alHead(it), selfUid) { return acc }; return alCons(it, acc) }(),
+		)
+	}
+}
+
+// Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
+func xaXaoStripAliasDefs(aliases any, acc any) any {
+	if (aliases == nil) {
+		return reverse(acc)
+	} else {
+		return xaXaoStripAliasDefs(alTail(aliases), alCons(nth(3, alHead(aliases)), acc))
+	}
+}
+
+// Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
+func xaXaoDedupTaggedHelpers(tforms any, seen any, acc any) any {
+	if (tforms == nil) {
+		return alCons(seen, reverse(acc))
+	} else {
+		it := alHead(tforms)
+		uid := alHead(it)
+		hf := alTail(it)
+		hhd := func() any { if (pairp(hf) && symbolp(alHead(hf))) { return stringDowncase(alStr(alHead(hf))) }; return "" }()
+		kind := func() any {
+			if (alEqual(hhd, "struct") ||
+				alEqual(hhd, "defstruct") ||
+				alEqual(hhd, "data") ||
+				alEqual(hhd, "type")) {
+				return "T:"
+			} else {
+				return "V:"
+			}
+		}()
+		hnm0 := func() any {
+			if (pairp(hf) && pairp(alTail(hf))) {
+				h1 := nth(1, hf)
+				return stringDowncase(alStr(func() any { if pairp(h1) { return alHead(h1) }; return h1 }()))
+			} else {
+				return ""
+			}
+		}()
+		k := alCat(kind, alCat(alStr(uid), alCat(":", hnm0)))
+		if (!(xaAvlGet(k, seen) == nil)) {
+			return xaXaoDedupTaggedHelpers(alTail(tforms), seen, acc)
+		} else {
+			return xaXaoDedupTaggedHelpers(alTail(tforms), xaAvlPut(k, true, seen), alCons(it, acc))
+		}
+	}
+}
+
+// Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`.
+func xaXaoSibFormsForUnit(uid any, pmacs any, hmap any, tmap any, pubRaw any) any {
+	if (pmacs == nil) {
+		return nil
+	} else {
+		mmap := xaXaoIndexMacMap(pmacs, nil)
+		todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
+		h0 := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+		sibH := xaXaoFilterOtherUid(h0, uid, nil)
+		if (sibH == nil) {
+			return nil
+		} else {
+			pal := alTail(xaXaoCollectPubAliases(sibH, pubRaw, nil, nil))
+			return xaAppendFast(xaXaoStripTags(sibH, nil), xaXaoStripAliasDefs(pal, nil))
+		}
+	}
+}
+
+// Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+// expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+func xaXaoPass1aUnits(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any, outerMods any) any {
 	if (units == nil) {
 		return alCons(pubRmap, reverse(uinfoAcc))
 	} else {
@@ -1062,17 +1170,342 @@ func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes a
 		modExps := func() any { if alTruthy(hasm) { return xaXaoUnitModExports(u0, nil) }; return nil }()
 		seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(u0, outerMods, nil) }; return nil }()
 		um0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaExpandModulesWithModsOpt(u0, outerTypes, seedMods, nil)) }; return u0 }()
-		um := func() any { if alTruthy(hasm) { return xaXaoExpandPrivModMacs(um0, modExps) }; return um0 }()
-		privRmap := xaXaoCollectPrivRmap(um, uid, nil)
-		pubRmap1 := xaXaoCollectPubRmap(um, uid, pubRmap)
-		return xaXaoPass1Units(
+		privRmap := xaXaoCollectPrivRmap(um0, uid, nil)
+		pubRmap1 := xaXaoCollectPubRmap(um0, uid, pubRmap)
+		return xaXaoPass1aUnits(
 			alTail(units),
 			(uid + 1),
 			pubRmap1,
-			alCons([]any{uid, modExps, um, privRmap}, uinfoAcc),
+			alCons([]any{uid, modExps, um0, privRmap, hasm}, uinfoAcc),
 			outerTypes,
 			outerMods,
 		)
+	}
+}
+
+// Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
+func xaXaoIndexPass1a(uinfos any, pubRmap any, hmap any, tmap any, pubRaw any) any {
+	if (uinfos == nil) {
+		return []any{hmap, tmap, pubRaw}
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		um0 := nth(2, ui)
+		rmap := xaXaoMergeAvl(nth(3, ui), pubRmap)
+		hr := xaXaoIndexUnitHelpers(um0, uid, rmap, hmap, tmap, nil, pubRaw)
+		return xaXaoIndexPass1a(alTail(uinfos), pubRmap, nth(0, hr), nth(1, hr), alTail(nth(2, hr)))
+	}
+}
+
+// Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
+func xaXaoMarkUids(tforms any, selfUid any, acc any) any {
+	if (tforms == nil) {
+		return acc
+	} else {
+		u := alHead(alHead(tforms))
+		return xaXaoMarkUids(
+			alTail(tforms),
+			selfUid,
+			func() any { if alEqual(u, selfUid) { return acc }; return xaAvlPut(alStr(u), true, acc) }(),
+		)
+	}
+}
+
+// Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
+func xaXaoPass1bNeededUids(uinfos any, pubRmap0 any, hmap any, tmap any, acc any) any {
+	if (uinfos == nil) {
+		return acc
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		modExps := nth(1, ui)
+		um0 := nth(2, ui)
+		rmap := xaXaoMergeAvl(nth(3, ui), pubRmap0)
+		sp := xaXaoSplitUnitMacs(um0, modExps, nil, nil, nil)
+		emacsRaw := nth(1, sp)
+		acc1 := func() any { if (emacsRaw == nil) { return acc }; return xaAvlPut(alStr(uid), true, acc) }()
+		pmacs := xaXaoCollectUnitPrivMacs(um0, uid, modExps, rmap, nil)
+		emacs := xaXaoArwMacList(emacsRaw, uid, rmap, nil)
+		allm := xaAppendFast(pmacs, emacs)
+		if (allm == nil) {
+			return xaXaoPass1bNeededUids(alTail(uinfos), pubRmap0, hmap, tmap, acc1)
+		} else {
+			mmap := xaXaoIndexMacMap(allm, nil)
+			todo := xaXaoSeedMacSyms(allm, hmap, tmap, nil)
+			h0 := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			return xaXaoPass1bNeededUids(alTail(uinfos), pubRmap0, hmap, tmap, xaXaoMarkUids(h0, uid, acc1))
+		}
+	}
+}
+
+// Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
+func xaXaoArwMacList(ms any, uid any, rmap any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		return xaXaoArwMacList(
+			alTail(ms),
+			uid,
+			rmap,
+			alCons(alCons(uid, xaXaoArwMacForm(alHead(ms), rmap)), acc),
+		)
+	}
+}
+
+// True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
+func xaXaoHasPendingSibP(tforms any, selfUid any, pending any) any {
+	if (tforms == nil) {
+		return nil
+	} else if ((!(alEqual(alHead(alHead(tforms)), selfUid))) &&
+		(!(xaAvlGet(alStr(alHead(alHead(tforms))), pending) == nil))) {
+		return true
+	} else {
+		return xaXaoHasPendingSibP(alTail(tforms), selfUid, pending)
+	}
+}
+
+// Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
+func xaXaoPass1bPendingInit(uinfos any, needUids any, acc any) any {
+	if (uinfos == nil) {
+		return acc
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		modExps := nth(1, ui)
+		um0 := nth(2, ui)
+		hasm := nth(4, ui)
+		hasPm := alAnd(
+			hasm,
+			func() any {
+				return ((!(xaAvlGet(alStr(uid), needUids) == nil)) &&
+					(!(nth(0, xaXaoSplitUnitMacs(um0, modExps, nil, nil, nil)) == nil)))
+			},
+		)
+		return xaXaoPass1bPendingInit(
+			alTail(uinfos),
+			needUids,
+			func() any { if alTruthy(hasPm) { return xaAvlPut(alStr(uid), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+// Returns `(list uinfos2 new-pending changed-p)`.
+// !caps: !jit
+func xaXaoPass1bWave(uinfos any, pubRmap0 any, hmap any, tmap any, pubRaw any, pending any, force any, pendAcc any, chg any, acc any) any {
+	if (uinfos == nil) {
+		return []any{reverse(acc), pendAcc, chg}
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		modExps := nth(1, ui)
+		um0 := nth(2, ui)
+		privRmap0 := nth(3, ui)
+		hasm := nth(4, ui)
+		if (xaAvlGet(alStr(uid), pending) == nil) {
+			return xaXaoPass1bWave(
+				alTail(uinfos),
+				pubRmap0,
+				hmap,
+				tmap,
+				pubRaw,
+				pending,
+				force,
+				pendAcc,
+				chg,
+				alCons(ui, acc),
+			)
+		} else {
+			rmap := xaXaoMergeAvl(privRmap0, pubRmap0)
+			pmacs := xaXaoCollectUnitPrivMacs(um0, uid, modExps, rmap, nil)
+			mmap := xaXaoIndexMacMap(pmacs, nil)
+			todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
+			h0 := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			blocked := alAnd((force == nil), func() any { return xaXaoHasPendingSibP(h0, uid, pending) })
+			if alTruthy(blocked) {
+				return xaXaoPass1bWave(
+					alTail(uinfos),
+					pubRmap0,
+					hmap,
+					tmap,
+					pubRaw,
+					pending,
+					force,
+					xaAvlPut(alStr(uid), true, pendAcc),
+					chg,
+					alCons(ui, acc),
+				)
+			} else {
+				sibH := xaXaoFilterOtherUid(h0, uid, nil)
+				sibForms := func() any {
+					if (sibH == nil) {
+						return nil
+					} else {
+						pal := alTail(xaXaoCollectPubAliases(sibH, pubRaw, nil, nil))
+						return xaAppendFast(xaXaoStripTags(sibH, nil), xaXaoStripAliasDefs(pal, nil))
+					}
+				}()
+				um := xaXaoExpandPrivModMacsWith(um0, modExps, sibForms)
+				privRmap1 := func() any { if alEq(um, um0) { return privRmap0 }; return xaXaoCollectPrivRmap(um, uid, nil) }()
+				return xaXaoPass1bWave(
+					alTail(uinfos),
+					pubRmap0,
+					hmap,
+					tmap,
+					pubRaw,
+					pending,
+					force,
+					pendAcc,
+					true,
+					alCons([]any{uid, modExps, um, privRmap1, hasm}, acc),
+				)
+			}
+		}
+	}
+}
+
+// Rebuild the shared public mangling map across all units after Pass 1b waves finish.
+func xaXaoPass1bFinish(uinfos any, pubRmap any, acc any) any {
+	if (uinfos == nil) {
+		return alCons(pubRmap, reverse(acc))
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		um := nth(2, ui)
+		return xaXaoPass1bFinish(
+			alTail(uinfos),
+			xaXaoCollectPubRmap(um, uid, pubRmap),
+			alCons([]any{uid, nth(1, ui), um, nth(3, ui)}, acc),
+		)
+	}
+}
+
+// Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+// can call a sibling helper whose own body relies on that sibling's private macro.
+// !caps: !jit
+func xaXaoPass1bFixpt(uinfos any, pubRmap0 any, hmap any, tmap any, pubRaw any, pending any, round any) any {
+	if ((pending == nil) || (round >= 16)) {
+		return uinfos
+	} else {
+		w := xaXaoPass1bWave(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, nil, nil, nil, nil)
+		uinfos1 := nth(0, w)
+		pend1 := nth(1, w)
+		chg := nth(2, w)
+		if (pend1 == nil) {
+			return uinfos1
+		} else if (chg == nil) {
+			return nth(0, xaXaoPass1bWave(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, true, nil, nil, nil))
+		} else {
+			pub1 := alHead(xaXaoPass1bFinish(uinfos1, nil, nil))
+			idx1 := xaXaoIndexPass1a(uinfos1, pub1, nil, nil, nil)
+			return xaXaoPass1bFixpt(uinfos1, pub1, nth(0, idx1), nth(1, idx1), nth(2, idx1), pend1, (round + 1))
+		}
+	}
+}
+
+// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+// (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+// !caps: !jit
+func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any, outerMods any) any {
+	p1a := xaXaoPass1aUnits(units, uid, pubRmap, nil, outerTypes, outerMods)
+	pub0 := alHead(p1a)
+	uinfos0 := alTail(p1a)
+	idx := xaXaoIndexPass1a(uinfos0, pub0, nil, nil, nil)
+	needUids := xaXaoPass1bNeededUids(uinfos0, pub0, nth(0, idx), nth(1, idx), nil)
+	pending0 := xaXaoPass1bPendingInit(uinfos0, needUids, nil)
+	uinfos1 := xaXaoPass1bFixpt(uinfos0, pub0, nth(0, idx), nth(1, idx), nth(2, idx), pending0, 0)
+	fin := xaXaoPass1bFinish(uinfos1, pubRmap, nil)
+	return alCons(alHead(fin), xaAppendFast(reverse(uinfoAcc), alTail(fin)))
+}
+
+// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
+func xaXaoCollectPrivExtHelpers(uinfos any, rmaps any, hmap any, tmap any, seen any, acc any) any {
+	if (uinfos == nil) {
+		return acc
+	} else {
+		ui := alHead(uinfos)
+		uid := nth(0, ui)
+		modExps := nth(1, ui)
+		um := nth(2, ui)
+		rhit := xaAvlGet(alStr(uid), rmaps)
+		rmap := func() any { if (rhit == nil) { return nil }; return alTail(rhit) }()
+		pmacs := xaXaoCollectUnitPrivMacs(um, uid, modExps, rmap, nil)
+		if (pmacs == nil) {
+			return xaXaoCollectPrivExtHelpers(alTail(uinfos), rmaps, hmap, tmap, seen, acc)
+		} else {
+			mmap := xaXaoIndexMacMap(pmacs, nil)
+			todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
+			h0 := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			sibH := xaXaoFilterOtherUid(h0, uid, nil)
+			dd := xaXaoDedupTaggedHelpers(sibH, seen, nil)
+			return xaXaoCollectPrivExtHelpers(
+				alTail(uinfos),
+				rmaps,
+				hmap,
+				tmap,
+				alHead(dd),
+				xaAppendFast(acc, alTail(dd)),
+			)
+		}
+	}
+}
+
+// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+// plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+func xaXaoPrivMacExtRefs(u0 any, typesAvl any) any {
+	um0 := xaExpandModulesWithModsOpt(u0, typesAvl, nil, true)
+	modExps := xaXaoUnitModExports(u0, nil)
+	hr := xaXaoIndexUnitHelpers(um0, 0, nil, nil, nil, nil, nil)
+	hmap := nth(0, hr)
+	tmap := nth(1, hr)
+	pmacs := xaXaoCollectUnitPrivMacs(um0, 0, modExps, nil, nil)
+	if (pmacs == nil) {
+		return alCons(nil, nil)
+	} else {
+		mmap := xaXaoIndexMacMap(pmacs, nil)
+		todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
+		helpers := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+		ext0 := xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, nil)
+		extRefs := xaXaoCollectHelpersExtRefs(helpers, hmap, tmap, mmap, ext0)
+		needFull := alAnd((!(extRefs == nil)), func() any { return xaXaoUnitHasUnqualImportStk([]any{u0}) })
+		return alCons(extRefs, needFull)
+	}
+}
+
+// Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
+func xaXaoUnitHasUnqualImportStk(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else if (pairp(alHead(stk)) == nil) {
+		return xaXaoUnitHasUnqualImportStk(alTail(stk))
+	} else {
+		f := alHead(alHead(stk))
+		rest := alTail(alHead(stk))
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "import")) {
+			if alTruthy(xaXaoImpHasAsP(alTail(alTail(f)))) {
+				return xaXaoUnitHasUnqualImportStk(alCons(rest, alTail(stk)))
+			} else {
+				return true
+			}
+		} else if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			pairp(alTail(f))) {
+			return xaXaoUnitHasUnqualImportStk(alCons(alTail(alTail(f)), alCons(rest, alTail(stk))))
+		} else {
+			return xaXaoUnitHasUnqualImportStk(alCons(rest, alTail(stk)))
+		}
+	}
+}
+
+// True when an `(import M ...)` option list carries `:as`.
+func xaXaoImpHasAsP(opts any) any {
+	if (pairp(opts) == nil) {
+		return nil
+	} else if (symbolp(alHead(opts)) && alEqual(stringDowncase(alStr(alHead(opts))), ":as")) {
+		return true
+	} else {
+		return xaXaoImpHasAsP(alTail(opts))
 	}
 }
 
@@ -1703,7 +2136,8 @@ func xaXaoMacroPrelude(units any) any {
 	}
 }
 
-// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+// including cross-unit pure helpers called by module-private `defmacro`s.
 // !caps: !jit
 func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
 	p1 := xaXaoPass1Units(units, 0, nil, nil, outerTypes, outerMods)
@@ -1717,12 +2151,14 @@ func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
 	privRaw := alHead(rawPair)
 	pubRaw := alTail(rawPair)
 	rmaps := nth(4, p2)
-	if (tmacs0 == nil) {
+	privExtH := xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, nil, nil)
+	if ((tmacs0 == nil) && (privExtH == nil)) {
 		return nil
 	} else {
 		mmap0 := xaXaoIndexMacMap(tmacs0, nil)
 		todo0 := xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
-		helpers0 := xaXaoReachAll(todo0, hmap, tmap, mmap0, alCons(nil, nil), alCons(nil, nil), nil, nil)
+		helpers0a := xaXaoReachAll(todo0, hmap, tmap, mmap0, alCons(nil, nil), alCons(nil, nil), nil, nil)
+		helpers0 := func() any { if (privExtH == nil) { return helpers0a }; return alTail(xaXaoDedupTaggedHelpers(xaAppendFast(helpers0a, privExtH), nil, nil)) }()
 		mgset := xaXaoMacgenSet(tmacs0, nil)
 		if (mgset == nil) {
 			pal := xaXaoCollectPubAliases(helpers0, pubRaw, nil, nil)
@@ -1738,7 +2174,8 @@ func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
 			tmacs1 := func() any { if (extraTmacs == nil) { return tmacs0 }; return xaAppendFast(tmacs0, reverse(extraTmacs)) }()
 			mmap1 := xaXaoIndexMacMap(tmacs1, nil)
 			todo1 := xaRevPrepend(alTodo, xaXaoSeedMacSyms(tmacs1, hmap, tmap, nil))
-			helpers1 := xaXaoReachAll(todo1, hmap, tmap, mmap1, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			helpers1a := xaXaoReachAll(todo1, hmap, tmap, mmap1, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			helpers1 := func() any { if (privExtH == nil) { return helpers1a }; return alTail(xaXaoDedupTaggedHelpers(xaAppendFast(helpers1a, privExtH), nil, nil)) }()
 			mgSeen := xaXaoAliasNamesSet(mgAliases, nil)
 			pal := xaXaoCollectPubAliases(helpers1, pubRaw, mgSeen, nil)
 			items := xaXaoWrapPreItems(xaAppendFast(helpers1, tmacs1), nil)

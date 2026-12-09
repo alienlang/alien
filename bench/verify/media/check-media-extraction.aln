@@ -1,0 +1,161 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
+;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), comment-stripped
+;;; shipped caller connections (Section 8.1), and automated negative self-tests (--self-test).
+(import sh :as sh)
+(import str :as s)
+
+;; Strips Alien ; line comments and replaces string literal contents with spaces so comments/strings never satisfy caller checks.
+(def- strip-aln ((src str) (i i64) (n i64) (in-str bool) (in-cmt bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        (in-cmt
+         (if (fx= b 10)
+           (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb 10))
+           (strip-aln src (fx+ i 1) n nil t sb)))
+        (in-str
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (strip-aln src (fx+ i 2) n t nil (strbuf-push-byte! sb 32)))
+           ((fx= b 34) (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb 34)))
+           (t (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 32)))))
+        ((fx= b 59) (strip-aln src (fx+ i 1) n nil t sb))
+        ((fx= b 34) (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 34)))
+        (t (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))))))
+
+;; Finds matching closing paren index for open paren at pos, or n if unclosed.
+(def- match-form-end ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 40) (match-form-end src (fx+ i 1) n (fx+ depth 1)))
+    ((fx= (byte src i) 41) (if (fx= depth 1) (fx+ i 1) (match-form-end src (fx+ i 1) n (fx- depth 1))))
+    (t (match-form-end src (fx+ i 1) n depth))))
+
+;; Extracts the comment-stripped s-expression body starting at exact prefix pfx, or "".
+(def- def-body ((clean str) (pfx str)) -> str
+  (let ((hit (s/index-of clean pfx)))
+    (if (fx< hit 0)
+      ""
+      (sub clean hit (match-form-end clean hit (len clean) 0)))))
+
+;; Verifies that every shipped caller's executable code (stripped of comments/strings) invokes its proved png_geom root.
+(def- check-caller-links ((pf-raw str) (pu-raw str) (pn-raw str)) -> (list str)
+  (let* ((pf (strip-aln pf-raw 0 (len pf-raw) nil nil (strbuf-new (len pf-raw))))
+         (pu (strip-aln pu-raw 0 (len pu-raw) nil nil (strbuf-new (len pu-raw))))
+         (pn (strip-aln pn-raw 0 (len pn-raw) nil nil (strbuf-new (len pn-raw))))
+         (b-eb (def-body pf "(def png-expected-bytes "))
+         (b-scat (def-body pf "(def- scatter-a7-str-row "))
+         (b-a7s (def-body pf "(def- decode-a7-str-passes "))
+         (b-a7pr (def-body pf "(def- decode-a7-pass-rows "))
+         (b-a7p (def-body pf "(def- decode-a7-passes "))
+         (b-paeth-f (def-body pf "(def- unfilt-paeth "))
+         (b-paeth-u1 (def-body pu "(def- s-paeth1-sb "))
+         (b-paeth-ug (def-body pu "(def- s-gen-row "))
+         (b-vct (def-body pn "(def- valid-ct-bd? "))
+         (checks (list (list "lib/png_filter.aln:import png_geom" (s/contains pf "(import png_geom :as pg)"))
+                       (list "lib/png_filter.aln:png-expected-bytes->pg/png-expected-bytes" (s/contains b-eb "(pg/png-expected-bytes "))
+                       (list "lib/png_filter.aln:scatter-a7-str-row->pg/a7-pass-row-start" (s/contains b-scat "(pg/a7-pass-row-start "))
+                       (list "lib/png_filter.aln:scatter-a7-str-row->pg/a7-pixel-step" (s/contains b-scat "(pg/a7-pixel-step "))
+                       (list "lib/png_filter.aln:decode-a7-str-passes->pg/a7-pass-w" (s/contains b-a7s "(pg/a7-pass-w "))
+                       (list "lib/png_filter.aln:decode-a7-str-passes->pg/a7-pass-h" (s/contains b-a7s "(pg/a7-pass-h "))
+                       (list "lib/png_filter.aln:decode-a7-pass-rows->pg/a7-pass-row-start" (s/contains b-a7pr "(pg/a7-pass-row-start "))
+                       (list "lib/png_filter.aln:decode-a7-passes->pg/a7-pixel-step" (s/contains b-a7p "(pg/a7-pixel-step "))
+                       (list "lib/png_filter.aln:unfilt-paeth->pg/paeth" (s/contains b-paeth-f "(pg/paeth "))
+                       (list "lib/png_unfilter.aln:import png_geom" (s/contains pu "(import png_geom :as pg)"))
+                       (list "lib/png_unfilter.aln:s-paeth1-sb->pg/paeth" (s/contains b-paeth-u1 "(pg/paeth "))
+                       (list "lib/png_unfilter.aln:s-gen-row->pg/paeth" (s/contains b-paeth-ug "(pg/paeth "))
+                       (list "lib/png.aln:import png_geom" (s/contains pn "(import png_geom :as pg)"))
+                       (list "lib/png.aln:valid-ct-bd?->pg/valid-ct-bd?" (s/contains b-vct "(pg/valid-ct-bd? ")))))
+    (missing-checks checks nil)))
+
+;; Collects labels of failed caller checks.
+(def- missing-checks ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (missing-checks (cdr xs) (if (nth 1 (car xs)) acc (cons (nth 0 (car xs)) acc)))))
+
+;; Replaces first occurrence of old with new in s.
+(def- replace-once ((s str) (old str) (new str)) -> str
+  (let ((hit (s/index-of s old)))
+    (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+;; Automated negative gate self-test: verifies trivial-True/Std spoof, block-commented theorem, missing import,
+;; and commented-out caller link are all rejected without mutating repository files.
+(def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tmp (sh/mktemp-dir "media_proof_neg")))
+    (if (null tmp)
+      (progn (print-err "[FAIL] media proof self-test: could not create temp dir") 1)
+      (let* ((raw (read-file proofs-path))
+             (pf (read-file "lib/png_filter.aln"))
+             (pu (read-file "lib/png_unfilter.aln"))
+             (pn (read-file "lib/png.aln"))
+             ;; 1) Spoof: import Std + trivial True theorems
+             (spoof (cat "import Std\nnamespace MediaProofs\n"
+                         "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
+             (p1 (sh/path-join tmp "MediaProofs.lean"))
+             (_ (write-file p1 spoof))
+             (r1 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
+             ;; 2) Block-commented required theorem
+             (cmt (replace-once raw "theorem p1_regression_edges :" "/- theorem p1_regression_edges :"))
+             (cmt2 (replace-once cmt "#print axioms p1_regression_edges" "-/\n/- #print axioms p1_regression_edges -/"))
+             (_ (write-file p1 cmt2))
+             (r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
+             ;; 3) Weakened statement (keeping import MediaExtracted & all 16 names, changing p3_paeth_col0_up to True)
+             (weak (replace-once raw
+                     "theorem p3_paeth_col0_up (b : Int) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :\n    png_geom_paeth_typed 0 b 0 = b := by"
+                     "theorem p3_paeth_col0_up : True := by"))
+             (_ (write-file p1 weak))
+             (r3 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
+             ;; 4) Commented-out caller link in scatter-a7-str-row
+             (pf-bad (replace-once pf "(step (pg/a7-pixel-step obpp p))" "(step obpp) ;; (pg/a7-pixel-step obpp p)"))
+             (miss4 (check-caller-links pf-bad pu pn))
+             (_ (sh/rm-rf tmp)))
+        (cond
+          ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
+          ((fx= (at r2 0) 0) (progn (print-err "[FAIL] media proof self-test: block-commented theorem was accepted") 1))
+          ((fx= (at r3 0) 0) (progn (print-err "[FAIL] media proof self-test: weakened theorem statement was accepted") 1))
+          ((null miss4) (progn (print-err "[FAIL] media proof self-test: commented-out caller link was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=4") 0)))))))
+
+;; Verifies extraction parity, run_verify.aln static/contract/import gate, and comment-stripped caller connections.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (runner (sh/abs-path "build/alien-run"))
+         (lean-ext (sh/abs-path "build/alien-lean"))
+         (proofs-path "bench/verify/media/MediaProofs.lean")
+         (rv-path "bench/verify/run_verify.aln"))
+    (cond
+      ((equal args (list "--self-test"))
+       (if (not (sh/exec-p runner))
+         (progn (print-err "[FAIL] media extraction: build/alien-run not found") 1)
+         (run-self-test runner rv-path proofs-path)))
+      ((not (or (null args) (equal args (list "--check"))))
+       (progn (print-err "usage: check-media-extraction.aln [--check|--self-test] (regenerate with ./bench/verify/run_verify.aln --media-extract)") 2))
+      ((not (sh/exec-p runner))
+       (progn (print-err "[FAIL] media extraction: build/alien-run not found") 1))
+      ((not (sh/exec-p lean-ext))
+       (progn (print-err "[FAIL] media extraction: build/alien-lean not found") 1))
+      ((not (sh/file-p proofs-path))
+       (progn (print-err (cat "[FAIL] media extraction: missing " proofs-path)) 1))
+      (t
+       (let ((r1 (sh/exec-cmd
+                   (list runner "--lib-dir" "lib" rv-path "--check-crypto-extraction" "MediaExtracted") "")))
+         (if (not (fx= (at r1 0) 0))
+           (progn
+             (if (fx> (len (at r1 1)) 0) (print (at r1 1)) nil)
+             (if (fx> (len (at r1 2)) 0) (print-err (at r1 2)) nil)
+             (at r1 0))
+           (let ((r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" proofs-path) "")))
+             (if (not (fx= (at r2 0) 0))
+               (progn
+                 (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)
+                 (if (fx> (len (at r2 2)) 0) (print-err (at r2 2)) nil)
+                 (at r2 0))
+               (let ((caller-miss (check-caller-links (read-file "lib/png_filter.aln")
+                                                      (read-file "lib/png_unfilter.aln")
+                                                      (read-file "lib/png.aln"))))
+                 (if (not (null caller-miss))
+                   (progn (print-err (cat "[FAIL] shipped caller link(s) missing: "
+                                          (string-join caller-miss ", "))) 1)
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=16") 0)))))))))))

@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 158 fns, 16 structs | 57 effectful]
-// effects: spawn=8
+// [Alien pure view (cpp) | 161 fns, 16 structs | 59 effectful]
+// effects: spawn=9
 
 #include <any>
 #include <cstddef>
@@ -587,7 +587,7 @@ struct H3DecReply;
 struct H3Pair;
 using H3Ack = std::variant<H3Ok, H3EncReply, H3DecReply, H3Pair>;
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, h3-qpack-parse-probe, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // namespace net = acr_net  (import acr_net)
 // namespace sup = acr_supervisor  (import acr_supervisor)
@@ -932,7 +932,7 @@ struct H3Budget;
 [[nodiscard]] AlSym client_ctl_closed(int64_t goaway);
 [[nodiscard]] std::optional<H3Response> acr_h3_request_cap(H3Client cl, std::string method, std::string path, std::vector<std::pair<std::string, std::string>> headers, std::string body, int64_t tmo, int64_t max_bytes);
 [[nodiscard]] res::Result<H3Response, AlSym> acr_h3_request_cap_result(H3Client cl, std::string method, std::string path, std::vector<std::pair<std::string, std::string>> headers, std::string body, int64_t tmo, int64_t max_bytes);
-[[nodiscard]] res::Result<H3Response, AlSym> finish_response(H3Client cl, int64_t sid, std::pair<AlSym, std::string> rr, bool head);
+[[nodiscard]] res::Result<H3Response, AlSym> finish_response(H3Client cl, int64_t sid, std::pair<AlSym, std::string> rr, bool head, int64_t deadline);
 
 /// Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte.
 [[nodiscard]] std::string qpack_encode_int(int64_t flags, int64_t n, int64_t v) {
@@ -1727,15 +1727,21 @@ struct H3Budget;
   }
 }
 
+/// Static QPACK field-section decoder adapter returning (fields . timed-out).
+// local
+[[nodiscard]] std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool> decode_static(std::string blk) {
+  return std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool>{qpack_decode_field_section(blk), nullptr};
+}
+
 /// Assemble DATA in an affine, growing buffer, with no per-frame slices or retained list cells.
-/// Status -1 still checks frame envelopes, but stops collecting payloads after a message error.
+/// Negative status (-1 malformed, -2 QPACK timeout) still checks frame envelopes but stops collecting payloads.
 // local
 // effects: !e
 // !unique: body: !strbuf
-[[nodiscard]] H3Parsed message_loop(std::string wire, int64_t off, int64_t left, int64_t interim, bool response, std::function<std::optional<std::vector<std::pair<std::string, std::string>>>(std::string)> decode, std::vector<std::pair<std::string, std::string>> fs, int64_t st, Strbuf body, bool trailers) {
+[[nodiscard]] H3Parsed message_loop(std::string wire, int64_t off, int64_t left, int64_t interim, bool response, std::function<std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool>(std::string)> decode, std::vector<std::pair<std::string, std::string>> fs, int64_t st, Strbuf body, bool trailers) {
   if (off == al_len(wire)) {
     return make_h3parsed(
-      int64_t{0},
+      ((st == int64_t{-2}) ? int64_t{-1} : int64_t{0}),
       fs,
       st,
       al_if((st < int64_t{0}), [&]() { return ""; }, [&]() { return strbuf_to_str(body); })
@@ -1756,7 +1762,7 @@ struct H3Budget;
     } else if (rem < int64_t{0}) {
       return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "");
     } else if (st < int64_t{0}) {
-      return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
+      return message_loop(wire, end, rem, interim, response, decode, {}, st, body, false);
     } else if (ft == int64_t{0}) {
       if (al_list_empty(fs) || trailers) {
         return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
@@ -1778,8 +1784,9 @@ struct H3Budget;
       }
     } else if (ft == int64_t{1}) {
       if (al_list_empty(fs)) {
-        const auto fields = decode(al_sub(wire, p, end));
-        const auto status = message_status(fields, response);
+        const auto dec = decode(al_sub(wire, p, end));
+        const auto fields = al_head(dec);
+        const auto status = al_if(al_truthy(al_tail(dec)), [&]() { return int64_t{-2}; }, [&]() { return message_status(fields, response); });
         if ((status == int64_t{1}) && (interim >= interim_limit())) {
           return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "");
         } else {
@@ -1796,8 +1803,15 @@ struct H3Budget;
             false
           );
         }
-      } else if ((!trailers) && trailers_fields_ok(decode(al_sub(wire, p, end)))) {
-        return message_loop(wire, end, rem, interim, response, decode, fs, st, body, true);
+      } else if (!trailers) {
+        const auto dec = decode(al_sub(wire, p, end));
+        if (al_truthy(al_tail(dec))) {
+          return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-2}, body, false);
+        } else if (trailers_fields_ok(al_head(dec))) {
+          return message_loop(wire, end, rem, interim, response, decode, fs, st, body, true);
+        } else {
+          return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
+        }
       } else {
         return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
       }
@@ -1850,7 +1864,7 @@ struct H3Budget;
       ignorable_frame_limit(),
       int64_t{0},
       false,
-      qpack_decode_field_section,
+      decode_static,
       {},
       int64_t{0},
       strbuf_new(int64_t{0}),
@@ -1868,7 +1882,7 @@ struct H3Budget;
       ignorable_frame_limit(),
       int64_t{0},
       true,
-      qpack_decode_field_section,
+      decode_static,
       {},
       int64_t{0},
       strbuf_new(int64_t{0}),
@@ -1888,7 +1902,9 @@ struct H3Budget;
       ignorable_frame_limit(),
       int64_t{0},
       true,
-      decode,
+      [=](std::string blk) -> AlVal {
+        return al_cons(decode(blk), nullptr);
+      },
       {},
       int64_t{0},
       strbuf_new(int64_t{0}),
@@ -2921,26 +2937,42 @@ struct H3Budget;
   }
 }
 
-/// RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+/// RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. Returns
+/// (fields . timed-out); waits at most 5 s and uses ceiling ms up to dl (absolute sys-time-ns, 0 for none) so a
+/// sub-millisecond remaining window never truncates to 0 and deadline aborts are always classified as 'timeout.
 // local
 // effects: (!io !actors)
-[[nodiscard]] std::optional<std::vector<std::pair<std::string, std::string>>> qpack_rpc_dec(AlPid<H3Ctl> owner, int64_t sid, std::string blk) {
+[[nodiscard]] std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool> qpack_rpc_dec(AlPid<H3Ctl> owner, int64_t sid, std::string blk, int64_t dl) {
   const auto tag = al_sys_time_ns();
-  (void)(al_send(owner, H3QpackDecReq{al_self(), tag, sid, blk}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
-    (void)(al_send(owner, H3QpackCancel{sid}));
-    return std::nullopt;
-  } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<H3DecReply>(xar_m)) {
-      const auto tg = xar_v->tag;
-      const auto fs = xar_v->fields;
-      if (tg == tag) {
-        return fs;
-      }
+  const auto rem_ns = al_if((dl <= int64_t{0}), [&]() { return int64_t{5000000000LL}; }, [&]() { return al_fx_sub(dl, tag); });
+  const auto wait = [&]() -> AlVal {
+    if (rem_ns <= int64_t{0}) {
+      return int64_t{0};
+    } else if (rem_ns >= int64_t{5000000000LL}) {
+      return int64_t{5000};
+    } else {
+      return al_fx_div(al_fx_add(rem_ns, int64_t{999999}), int64_t{1000000});
     }
-    return std::nullopt;
+  }();
+  if (wait <= int64_t{0}) {
+    return std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool>{nullptr, true};
+  } else {
+    (void)(al_send(owner, H3QpackDecReq{al_self(), tag, sid, blk}));
+    const auto xar_msg = al_recv_timeout(wait); // recv-match
+    if (al_is_null(xar_msg)) {
+      (void)(al_send(owner, H3QpackCancel{sid}));
+      return std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool>{nullptr, true};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<H3DecReply>(xar_m)) {
+        const auto tg = xar_v->tag;
+        const auto fs = xar_v->fields;
+        if (tg == tag) {
+          return std::pair<std::optional<std::vector<std::pair<std::string, std::string>>>, bool>{fs, nullptr};
+        }
+      }
+      return {};
+    }
   }
 }
 
@@ -3055,28 +3087,121 @@ struct H3Budget;
   }
 }
 
-/// Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes.
+/// Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes. Dynamic decodes
+/// (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
 // local
 // effects: (!io !actors)
-[[nodiscard]] H3Parsed parse_message_opt(std::string wire, int64_t sid, AlPid<H3Ctl> owner, bool response, bool qpack_on) {
-  return message_loop(
-    wire,
-    int64_t{0},
-    ignorable_frame_limit(),
-    int64_t{0},
-    response,
-    [=](std::string blk) -> AlVal {
-      if (qpack_on) {
-        return qpack_rpc_dec(owner, sid, blk);
-      } else {
-        return qpack_decode_field_section(blk);
+[[nodiscard]] H3Parsed parse_message_opt(std::string wire, int64_t sid, AlPid<H3Ctl> owner, bool response, bool qpack_on, int64_t dl) {
+  if (qpack_on) {
+    return message_loop(
+      wire,
+      int64_t{0},
+      ignorable_frame_limit(),
+      int64_t{0},
+      response,
+      [=](std::string blk) -> AlVal {
+        return qpack_rpc_dec(owner, sid, blk, dl);
+      },
+      {},
+      int64_t{0},
+      strbuf_new(int64_t{0}),
+      false
+    );
+  } else {
+    return message_loop(
+      wire,
+      int64_t{0},
+      ignorable_frame_limit(),
+      int64_t{0},
+      response,
+      decode_static,
+      {},
+      int64_t{0},
+      strbuf_new(int64_t{0}),
+      false
+    );
+  }
+}
+
+/// Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
+/// delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
+// local
+// effects: (!actors)
+[[nodiscard]] bool probe_owner_loop(int64_t delay_ms, int64_t n) {
+  const auto xar_msg = al_recv_timeout(int64_t{30000}); // recv-match
+  if (al_is_null(xar_msg)) {
+    return true;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<H3QpackDecReq>(xar_m)) {
+      const auto r = xar_v->reply;
+      const auto tag = xar_v->tag;
+      const auto blk = xar_v->blk;
+      {
+        const auto xar_msg_2 = al_recv_timeout(delay_ms); // recv-match
+        if (al_is_null(xar_msg_2)) {
+          (void)(nullptr);
+        } else {
+        }
       }
-    },
-    {},
-    int64_t{0},
-    strbuf_new(int64_t{0}),
-    false
-  );
+      (void)(al_send(r, H3DecReply{tag, qpack_decode_field_section(blk), int64_t{0}}));
+      return probe_owner_loop(delay_ms, al_fx_add(n, int64_t{1}));
+    }
+    if (const auto* xar_v = al_get_if<H3QpackStats>(xar_m)) {
+      const auto r = xar_v->reply;
+      const auto tag = xar_v->tag;
+      (void)(al_send(r, H3Pair{tag, n, int64_t{0}}));
+      return true;
+    }
+    if (const auto* xar_v = al_get_if<H3QpackCancel>(xar_m)) {
+      (void)xar_v;
+      return probe_owner_loop(delay_ms, n);
+    }
+    return false;
+  }
+}
+
+/// Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
+/// every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
+/// (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
+// effects: (!io !actors)
+[[nodiscard]] std::pair<res::Result<H3Response, AlSym>, int64_t> h3_qpack_parse_probe(std::string wire, int64_t delay_ms, int64_t dl_us) {
+  const AlPid<H3Ctl> owner = al_spawn([=]() -> AlVal {
+    return probe_owner_loop(delay_ms, int64_t{0});
+  }, nullptr);
+  const auto dl = al_if((dl_us <= int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(al_sys_time_ns(), al_fx_mul(dl_us, int64_t{1000})); });
+  const auto parsed = parse_message_opt(wire, int64_t{0}, owner, true, true, dl);
+  const auto code = parsed.code;
+  const auto pr = parsed_response(parsed, false);
+  const auto res_2 = [&]() -> AlVal {
+    if (code > int64_t{0}) {
+      return res::err(al_sym("invalid-response"));
+    } else if (!al_is_null(pr)) {
+      return res::ok(pr);
+    } else if (code < int64_t{0}) {
+      return res::err(al_sym("timeout"));
+    } else {
+      return res::err(al_sym("invalid-response"));
+    }
+  }();
+  const auto tag = al_sys_time_ns();
+  (void)(al_send(owner, H3QpackStats{al_self(), tag}));
+  return std::pair<res::Result<H3Response, AlSym>, int64_t>{res_2, [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(int64_t{30000}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{-1};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<H3Pair>(xar_m)) {
+        const auto tg = xar_v->tag;
+        const auto n = xar_v->a;
+        if (tg == tag) {
+          return n;
+        }
+      }
+      return nullptr;
+    }
+  }()};
 }
 
 /// Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
@@ -3108,7 +3233,7 @@ struct H3Budget;
     }
   }();
   const auto wire = rd.wire;
-  const auto parsed = al_if(al_is_null(wire), [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, ""); }, [&]() { return parse_message_opt(wire, sid, owner, false, qpack_on); });
+  const auto parsed = al_if(al_is_null(wire), [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, ""); }, [&]() { return parse_message_opt(wire, sid, owner, false, qpack_on, deadline); });
   const auto code = parsed.code;
   const auto req = parsed_request(parsed);
   [[maybe_unused]] const auto _rel = al_if((rd.held > int64_t{0}), [&]() { return al_send(owner, H3Charge{al_self(), int64_t{0}, al_fx_sub(int64_t{0}, rd.held)}); }, [&]() { return nullptr; });
@@ -4380,7 +4505,8 @@ struct H3Budget;
           max_bytes,
           deadline
         ),
-        al_equal(method, "HEAD")
+        al_equal(method, "HEAD"),
+        deadline
       );
     }
   } else if (acr_h3_goaway(cl) >= int64_t{0}) {
@@ -4406,20 +4532,22 @@ struct H3Budget;
           max_bytes,
           deadline
         ),
-        al_equal(method, "HEAD")
+        al_equal(method, "HEAD"),
+        deadline
       );
     }
   }
 }
 
-/// Parse the response or return a stream-local error. Only framing violations close the connection.
+/// Parse the response or return a stream-local error. Only framing violations close the connection. Dynamic-QPACK
+/// decodes share the request deadline, and a parse cut short by it reports 'timeout.
 // local
 // effects: (!io !actors)
-[[nodiscard]] res::Result<H3Response, AlSym> finish_response(H3Client cl, int64_t sid, std::pair<AlSym, std::string> rr, bool head) {
+[[nodiscard]] res::Result<H3Response, AlSym> finish_response(H3Client cl, int64_t sid, std::pair<AlSym, std::string> rr, bool head, int64_t deadline) {
   const auto c = cl.conn;
   const auto qon = cl.qpack;
   const auto tag = al_head(rr);
-  const auto parsed = al_if(al_eq(tag, al_sym("ok")), [&]() { return parse_message_opt(al_tail(rr), sid, cl.ctl, true, al_truthy(qon)); }, [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, ""); });
+  const auto parsed = al_if(al_eq(tag, al_sym("ok")), [&]() { return parse_message_opt(al_tail(rr), sid, cl.ctl, true, al_truthy(qon), deadline); }, [&]() { return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, ""); });
   const auto code = parsed.code;
   const auto pr = parsed_response(parsed, head);
   if (code > int64_t{0}) {
@@ -4438,7 +4566,17 @@ struct H3Budget;
     } else {
       (void)(nullptr);
     }
-    return res::err(al_if(al_eq(tag, al_sym("ok")), [&]() { return al_sym("invalid-response"); }, [&]() { return tag; }));
+    return res::err(
+      [&]() -> AlVal {
+        if (!(al_eq(tag, al_sym("ok")))) {
+          return tag;
+        } else if (code < int64_t{0}) {
+          return al_sym("timeout");
+        } else {
+          return al_sym("invalid-response");
+        }
+      }()
+    );
   }
 }
 
