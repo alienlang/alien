@@ -1,0 +1,53 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_web_bundle.aln -- Unit and fail-closed regression tests
+;;; for lib/touch/web_bundle.aln (pure ES module IIFE bundler).
+
+(import str :as s)
+(import result :as res)
+(import touch.web_bundle :as wb)
+
+;; Assert condition holds or raise a test error.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_web_bundle: " msg))))
+
+;; True when a Result is an Err.
+(def- is-err? ((r (res/Result str str))) -> bool
+  (match r ((res/Err _) t) (_ nil)))
+
+;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
+;; multi-line template literal preservation, and fail-closed validation.
+(def xa-cli-main () -> i64 (!io)
+  (let* ((proto "// comment with `backtick`\nexport const X = 1, Y = (a, b) => a + b;\nexport function f() { return X; }\n")
+         (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport let count = 0, extra = 1;\n")
+         (meas "export class TextMeasurer {}\n")
+         (nat "export async function dispatchNative() { return 1; }\nexport class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n")
+         (gest "import { count, extra } from \"./am_web_codec.mjs\";\nexport const G = count + extra;\n")
+         (rec "export const R = 1;\n")
+         (host "import { G } from \"./am_web_gestures.mjs\";\nexport class AlienWebHost {}\nexport async function boot() { return G; }\n")
+         (out (wb/bundle-core-js-sources proto codec meas nat gest rec host))
+         (tmpl-src (cat "// lead comment `odd\nconst s = `line1\n  // keep-inside-template\n\nline4`;\n// tail comment\n"))
+         (tmpl-out (wb/strip-js-comments tmpl-src))
+         (rw-app (wb/rewrite-core-imports "import { AlienWebHost } from \"./am_web_host.mjs\";\nimport { TextMeasurer } from \"./am_web_measure.mjs\";\n"))
+         (bad-imp (wb/bundle-core-js-checked "import foo from \"./other.mjs\";\n" "" "" "" "" "" ""))
+         (bad-alias (wb/bundle-core-js-checked "export const a = 1;\n" "import { a as b } from \"./am_web_protocol.mjs\";\n" "" "" "" "" ""))
+         (bad-missing (wb/bundle-core-js-checked "export const a = 1;\n" "import { nonexistent } from \"./am_web_protocol.mjs\";\n" "" "" "" "" ""))
+         (bad-exp (wb/bundle-core-js-checked "export default 42;\n" "" "" "" "" "" "")))
+    (need (s/contains out "return{X,Y,f};") "auto-derived multi-decl protocol exports")
+    (need (s/contains out "const AM=__m_protocol;") "namespace import rewrite")
+    (need (s/contains out "return{AM,count,extra};") "AM re-export and multi-decl let export")
+    (need (s/contains out "return{TextMeasurer};") "class export")
+    (need (s/contains out "return{dispatchNative,AlienWebNativeRegistry,installStandardServices,scanFlatJson};") "async function export")
+    (need (s/contains out "const { count, extra }=__m_codec;") "verified named import rewrite")
+    (need (not (s/contains out "// comment")) "leading comment with backtick stripped without poisoning template state")
+    (need (s/contains tmpl-out "  // keep-inside-template\n\nline4`;") "multi-line template literal preserved verbatim")
+    (need (not (s/contains tmpl-out "// lead comment")) "outer comment stripped")
+    (need (and (s/contains rw-app "\"./alien_touch_web.mjs\"")
+               (not (s/contains rw-app "am_web_host.mjs"))
+               (not (s/contains rw-app "am_web_measure.mjs")))
+          "core imports rewritten to alien_touch_web.mjs")
+    (need (is-err? bad-imp) "unsupported external import must fail closed")
+    (need (is-err? bad-alias) "aliased named import must fail closed")
+    (need (is-err? bad-missing) "import of missing provider export must fail closed")
+    (need (is-err? bad-exp) "unsupported export default must fail closed")
+    (print "[PASS] test_web_bundle: multi-decl auto-exports, verified IIFE imports, template safety & fail-closed gates PASS")
+    0))

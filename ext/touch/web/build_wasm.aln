@@ -352,31 +352,31 @@
   (if dev
     (map "conf_val" "3742629db058b73994d79e6baa35c7477cdc9dc46fbf5dad14390c0f5e688718"
          "dec_direct" "24d4ef65f421e9f78b5443ece07ae5f59095dc857136ac5733a025c8595fcb84"
-         "dec_generic" "4e44be03dd2681ddb09c2f8d38b356a880b5e75f85e265f4e6468a1316cf6c24"
+         "dec_generic" "64ec9ceb3a3369ded164b1f6e6e7d0cc09fbf02af17553f5bda1284b7b3208d6"
          "enc_val" "df49268f5e28856ad4e34ac5f460b234d9e34b70452ae0b42b8e91d2539b655c"
          "finish_turn" "8908b58495fdf8dc297b530db4c98e84f3fd4c51408cea7897ff80c589f5f94d"
-         "lay_assign_h" "55908c5a97c3975f4093264d93095aa3a5c906f0eea2715a8794a6bf43b224b1"
+         "lay_assign_h" "06366607707b9ba9b6f9ef144676a5b26261ae65b134d7044934d8b57cdb2539"
          "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-         "lay_fill" "36781e45cc458906a12d6ff28f76de0deba931053c89f2abf392ee49dc3e4322"
-         "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
-         "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
-         "mig_synth_default" "b44d04978ac17f6dccfb77ee1960f9941592c33ca4fe23c1488235ab3ea42645"
-         "mig_val" "ac46885168e13d18d7db4c48bf3183e7efb1ffb1315839cefd8c0d4979b535cc"
-         "rec_match_children" "efdc8e023c8620ce446c99c961968bda8309a0aab1d74013150d56f47c4e415c"
+         "lay_fill" "fe2dd3c978cb31b020c7f9a27694c98e6eee6994631a52bfd4b02f2211e9ebc4"
+         "lay_round1_iw" "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b"
+         "lay_round2_ih" "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c"
+         "mig_synth_default" "753be64549087ae638e2e44d7ff0c525368d8078f3385c0f77ae045fcdc193ee"
+         "mig_val" "e406a8f6159322584ed04f2f0d6f4924d630f67ba1221a20e174e11bf636080a"
+         "rec_match_children" "c45e23bcb581ddec468b46c84eb5cf25dcfe779eb083107c8a81e2c7507d65f5"
          "rec_postorder_from" "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
          "rec_preorder_from" "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
-         "val_eq_rec" "90a5fa6c07b948adc8a4e803c1287bc5e83884567b8a7e033e01635cc1f876a5")
-    (map "conf_val" "340cb97c432462c2f3e3928277a9b427672b19d1af276795ecdee4ceb5065ecf"
+         "val_eq_rec" "a614a3d3d42f7ed51ba9f420d8ae513a9e9eb38530d274171db6e5e3407365b9")
+    (map "conf_val" "766ed25b40a9610f3b5a9d10ef3b1d920537fa0b25f0742b85b03f7f005fc1ed"
          "finish_turn" "15d7f1c0ca1a8dd18a879787254a6b9af3eea7d83f0333946b6473ab67dbf42c"
-         "lay_assign_h" "6bf50af2368f51b3bec6f61e2c0235fe25338df3df7c9789cbd115048357d562"
+         "lay_assign_h" "06366607707b9ba9b6f9ef144676a5b26261ae65b134d7044934d8b57cdb2539"
          "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-         "lay_fill" "c5659c0c8f4fd5a647ce2233b1f3aaaa687c55767256563a6f1fbb12d3c1ecec"
-         "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
-         "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
-         "rec_match_children" "2c0ce24f0f013a5fac46c4d35faf356e903bde561f073c3a902ad3e57ab7c2c2"
+         "lay_fill" "686693e2c3166ef956357bb538f60cf0b4052991f93da33597ba1e3b4ed170fd"
+         "lay_round1_iw" "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b"
+         "lay_round2_ih" "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c"
+         "rec_match_children" "c45e23bcb581ddec468b46c84eb5cf25dcfe779eb083107c8a81e2c7507d65f5"
          "rec_postorder_from" "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
          "rec_preorder_from" "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
-         "val_eq_rec" "509a6bc91c4cc591effe740e6c112644d44af0267552b737020490b4ed419f22")))
+         "val_eq_rec" "a614a3d3d42f7ed51ba9f420d8ae513a9e9eb38530d274171db6e5e3407365b9")))
 
 ;; Bind each bounded edge to verified linked instructions, not just a symbol.
 (def- check-witness ((proofs (map str str)) (left (map str str)) (name str) (b str) (entry i64)
@@ -425,8 +425,8 @@
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "22520d68e2c28a2a31cf9f2d8e86f6498a97f08b911382a9930f691df2739f89")
         (tuple "am_reconcile.c" "fced51a29933f43ff50c3d523a87d394c3a5af54296b73a471c3611f62ee3845")
-        (tuple "am_vm.c" "cd4183b791601360d032863f18bd059e95db57d0776211f726dd97bbdfb3b05b")
-        (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")
+        (tuple "am_vm.c" "0467f66fd26f0cfc4ab3f1bba487f15d67ea5b32fd29e18f02f16713dd79c0b2")
+        (tuple "am_codec.c" "d6dda920fb9c1e97efc4f0189ec1505e9e8bf697dafc59c9ab5a11a31b8b77e5")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
@@ -567,8 +567,8 @@
 
 (def- strip-custom-sections ((b str) (drop-name-sec bool)) -> str
   (let ((drop-names (if drop-name-sec
-                      '("producers" "name" "sourceMappingURL")
-                      '("producers" "sourceMappingURL"))))
+                      '("producers" "name" "sourceMappingURL" "target_features")
+                      '("producers" "sourceMappingURL" "target_features"))))
     (strip-custom-loop b 8 drop-names (list (sub b 0 8)))))
 
 ;; Stage the build privately and publish only after all gates pass.
@@ -581,7 +581,8 @@
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
                                    "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                                   "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" (cat "-I" core))
+                                   "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                                   (cat "-I" core))
                              (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
          (core-flags (append base-flags (list "-Oz" "-flto")))
          (aux-flags (append base-flags (list "-Oz" "-flto")))
@@ -600,8 +601,8 @@
          (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
          (raw (len bytes))
          (gz (len (command (list gzip "-6nc" stripped)))))
-    (need (<= raw (* 1024 (if dev 145 115))) "raw size budget exceeded")
-    (need (<= gz (* 1024 (if dev 60 48))) "gzip size budget exceeded")
+    (need (<= raw (* 1024 (if dev 145 96))) "raw size budget exceeded")
+    (need (<= gz (* 1024 (if dev 60 44))) "gzip size budget exceeded")
     (need (sh/mkdir-p out-dir) "cannot create output directory")
     (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
     (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
@@ -614,8 +615,8 @@
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DALIEN_TOUCH_RELEASE"
-                      "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
+                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                      "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
@@ -629,8 +630,8 @@
            (raw (len bytes))
            (gz (len (command (list gzip "-6nc" stripped)))))
       (need (and (>= raw 8) (equal (sub bytes 1 4) "asm") (= (byte bytes 0) 0)) "bad Wasm header")
-      (need (<= raw (* 1024 85)) "AOT core raw size budget exceeded")
-      (need (<= gz (* 1024 38)) "AOT core gzip size budget exceeded")
+      (need (<= raw (* 1024 76)) "AOT core raw size budget exceeded")
+      (need (<= gz (* 1024 34)) "AOT core gzip size budget exceeded")
       (need (sh/mkdir-p out-dir) "cannot create output directory")
       (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish AOT core Wasm")
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))
