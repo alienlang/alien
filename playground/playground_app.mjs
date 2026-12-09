@@ -53,7 +53,7 @@ mkSvg(doc,"line",{x1:28,y1:132,x2:298,y2:132,stroke:"#334155","stroke-width":1})
 );const yBase=132-Math.min(1,Math.max(0,baselineAuc))*105;svg.append(
 mkSvg(doc,"line",{x1:28,y1:yBase.toFixed(1),x2:298,y2:yBase.toFixed(1),stroke:"#64748B","stroke-dasharray":"4 3","stroke-width":1}),
 mkSvg(doc,"text",{x:230,y:Math.max(24,yBase-3).toFixed(1),fill:"#94A3B8","font-size":9,"font-family":"var(--mono)"},`base ${baselineAuc.toFixed(2)}`),
-);if(history.length>=1){const maxStep=Math.max(1,history.length-1);const toX=(i)=>30+(i / maxStep)*264;const toY=(v)=>132-Math.min(1,Math.max(0,v))*105;const lossPts=history.map((pt,i)=>`${toX(i).toFixed(1)},${toY(Math.min(1, pt.loss)).toFixed(1)}`).join(" ");const aucPts=history.map((pt,i)=>`${toX(i).toFixed(1)},${toY(pt.auc).toFixed(1)}`).join(" ");svg.append(
+);if(history.length>=1){const maxStep=Math.max(1,history.length-1);const toX=(i)=>30+(i/ maxStep)*264;const toY=(v)=>132-Math.min(1,Math.max(0,v))*105;const lossPts=history.map((pt,i)=>`${toX(i).toFixed(1)},${toY(Math.min(1, pt.loss)).toFixed(1)}`).join(" ");const aucPts=history.map((pt,i)=>`${toX(i).toFixed(1)},${toY(pt.auc).toFixed(1)}`).join(" ");svg.append(
 mkSvg(doc,"polyline",{fill:"none",stroke:"#F59E0B","stroke-width":2,points:lossPts}),
 mkSvg(doc,"polyline",{fill:"none",stroke:"#2DD4BF","stroke-width":2.2,points:aucPts}),
 );const last=history[history.length-1];svg.append(
@@ -245,7 +245,7 @@ function updateMlPill(){mlRankSelect.value=mlRankMode;mlRankPill.textContent=mlR
 async function rankFeedCandidates(posts,feedData){if(mlRankMode==="off"||!mlReady||!mlRpc||posts.length===0)return null;const mlGate=osHost.checkMlRead("score_online");if(!mlGate.ok)return null;const cands=await engine.getFeedCandidates({});if(!cands.ok||!cands.posts?.length)return null;const byId=new Map(posts.map((p)=>[p.id,p]));const scoringPosts=cands.posts.filter((c)=>byId.has(c.id));if(scoringPosts.length===0)return null;const res=await mlRpc.call({type:"SCORE_ONLINE",
 mode:mlRankMode,
 explorerWorld:"Europa",
-nowUnix:cands.now_unix||Math.floor(Date.now()/ 1000),
+nowUnix:cands.now_unix||Math.floor(Date.now()/1000),
 posts:scoringPosts,
 });if(!res.ok||!res.data?.scores)return null;const scoreMap=new Map();for(const s of res.data.scores)scoreMap.set(s.id,s.score_pm|0);const ordered=[...posts].sort((a,b)=>(scoreMap.get(b.id)??0)-(scoreMap.get(a.id)??0));return{posts:ordered,scoreMap};}
 const files={ui:presets.default.ui,
