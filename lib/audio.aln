@@ -472,14 +472,16 @@
              (z (cond ((fx> x hi-in) hi) ((fx< x lo-in) lo) (t (fxshl x k)))))
         (shift-left v (i64-vec-set out i z) (fx+ i 1) n k lo hi lo-in hi-in))))
 
-  ;; Narrows integer lanes by right shift rk > 0 rounded half away from zero branchlessly and clipped to [lo, hi]:
-  ;; (x + h + (x >> 60)) >> rk matches half-away-from-zero for all signed 61-bit fixnums (#505 writable-BCE).
-  (def- shift-right ((v i64-vec) (out !i64-vec) (i i64) (n i64) (rk i64) (h i64) (lo i64) (hi i64)) -> !i64-vec
+  ;; Narrows integer lanes by right shift rk > 0 rounded half away from zero and clipped to [lo, hi] for all
+  ;; signed 61-bit fixnums: pre-clamping x > hi-in prevents x + h overflow and guarantees y <= hi (#505 writable-BCE).
+  (def- shift-right ((v i64-vec) (out !i64-vec) (i i64) (n i64) (rk i64) (h i64) (lo i64) (hi-in i64)) -> !i64-vec
     (if (fx>= i n) out
       (let* ((x (i64-vec-ref v i))
-             (y (fxshr (fx+ (fx+ x h) (fxshr x 60)) rk))
-             (z (cond ((fx> y hi) hi) ((fx< y lo) lo) (t y))))
-        (shift-right v (i64-vec-set out i z) (fx+ i 1) n rk h lo hi))))
+             (z (if (fx<= x hi-in)
+                  (let ((y (fxshr (fx+ (fx+ x h) (fxshr x 60)) rk)))
+                    (if (fx< y lo) lo y))
+                  (fx- -1 lo))))
+        (shift-right v (i64-vec-set out i z) (fx+ i 1) n rk h lo hi-in))))
 
   ;; Integer PCM re-quantized to bits (1..32): left shift to widen, right shift rounded half away from zero to narrow.
   (def convert-bits ((p pcm/Pcm) (bits i64)) -> (res/Result pcm/Pcm str)
@@ -492,7 +494,8 @@
                (res/Ok (pcm/make-pcm (pcm/pcm-rate p) (pcm/pcm-channels p) bits (pcm/container-of bits) (pcm/pcm-frames p) nil
                                      (cond ((fx= k 0) (shift-clip src out 0 n lo hi))
                                            ((fx> k 0) (shift-left src out 0 n k lo hi (fxshr lo k) (fxshr hi k)))
-                                           (t (let ((rk (fx- 0 k))) (shift-right src out 0 n rk (fxshl 1 (fx- rk 1)) lo hi))))
+                                           (t (let* ((rk (fx- 0 k)) (h (fxshl 1 (fx- rk 1))))
+                                                (shift-right src out 0 n rk h lo (fx- (fx- (fxshl (fx+ hi 1) rk) h) 1)))))
                                      (pcm/empty-f64) (pcm/pcm-mask p)))))))
 
   ;; ---------------------------------------------------------------------------
