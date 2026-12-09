@@ -11,6 +11,7 @@
 (import path :as path)
 (import cli :as cli)
 (import sync_doc_hygiene :as hyg)
+(import sync_doc_extra :as sde)
 
 ;; ===========================================================================
 ;; Type Aliases
@@ -2303,7 +2304,76 @@
                (derrs (hyg/sdh-check-md-hygiene-with doc-rel lines extra-toks)))
           (collect-md-hygiene-loop (cdr sdocs) extra-toks (append (reverse derrs) errs-rev)))))))
 
-;; Aggregates orphan-doc, Markdown hygiene, and benchmark-JSON diagnostics across root.
+;; Skips explicit negative-test fixture files that contain synthetic home-path leak test strings.
+(def- code-home-skip-file-p ((rel str)) -> bool
+  (or (equal rel "tests/media/run_media_tests.aln")
+      (equal rel "tests/regress/neon_r13_scripts_test.aln")))
+
+;; Scans lines of one candidate .aln file for hardcoded developer home paths.
+(def- scan-code-lines-home ((rel str) (lines StrList) (ln i64) (errs-rev StrList)) -> StrList
+  (if (null lines)
+    errs-rev
+    (scan-code-lines-home rel (cdr lines) (fx+ ln 1)
+      (sde/sde-check-code-home-line rel ln (car lines) errs-rev))))
+
+;; Reads a regular non-symlink .aln file and checks lines only when /home/ or /Users/ appears.
+(def- scan-code-file-home ((root str) (rel str) (errs-rev StrList)) -> StrList (!fs-ro !try)
+  (if (code-home-skip-file-p rel)
+    errs-rev
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root rel)))
+           (st (sys-lstat raw-p)))
+      (cond
+        ((null st) errs-rev)
+        ((fs/symlink-p raw-p) (cons (cat "[SYMLINK] " rel ": refusing symlinked source file") errs-rev))
+        ((not (sh/file-p raw-p)) errs-rev)
+        (t
+         (let ((raw (read-regular-fast raw-p)))
+           (if (or (null raw)
+                   (and (not (hyg/sdh-ci-contains raw "/home/"))
+                        (not (s/contains raw "/Users/"))))
+             errs-rev
+             (scan-code-lines-home rel (s/split-lines raw) 1 errs-rev))))))))
+
+;; Walks one directory of .aln files (optionally descending one level for subsystem test dirs).
+(def- scan-code-dir-entries ((root str) (rel-dir str) (abs-dir str) (ents StrList)
+                             (descend bool) (errs-rev StrList)) -> StrList (!fs-ro !try)
+  (if (null ents)
+    errs-rev
+    (let* ((name (car ents))
+           (rel (cat rel-dir "/" name))
+           (abs (sh/path-join abs-dir name))
+           (next-errs
+             (cond
+               ((or (equal name ".") (equal name "..") (s/starts-with name ".")) errs-rev)
+               ((s/ends-with name ".aln") (scan-code-file-home root rel errs-rev))
+               ((and descend (not (equal name "regress")) (not (equal name "data"))
+                     (not (equal name "fixtures")) (fs/symlink-p abs))
+                (cons (cat "[SYMLINK] " rel ": refusing symlinked test directory") errs-rev))
+               ((and descend (not (equal name "regress")) (not (equal name "data"))
+                     (not (equal name "fixtures")) (sh/dir-p abs))
+                (let ((sub-ents (sys-readdir abs)))
+                  (if (null sub-ents) errs-rev
+                    (scan-code-dir-entries root rel abs (s/sort-strings sub-ents) nil errs-rev))))
+               (t errs-rev))))
+      (scan-code-dir-entries root rel-dir abs-dir (cdr ents) descend next-errs))))
+
+;; Checks tools/scripts/*.aln and non-regress tests/**/*.aln for hardcoded local developer home paths.
+(def- check-code-home-leaks ((root str)) -> StrList (!fs-ro !try)
+  (let* ((ts-abs (path/normalize-lexical (sh/path-join root "tools/scripts")))
+         (e1 (if (and (not (fs/symlink-p ts-abs)) (sh/dir-p ts-abs))
+               (let ((ents (sys-readdir ts-abs)))
+                 (if (null ents) nil
+                   (scan-code-dir-entries root "tools/scripts" ts-abs (s/sort-strings ents) nil nil)))
+               nil))
+         (t-abs (path/normalize-lexical (sh/path-join root "tests")))
+         (e2 (if (and (not (fs/symlink-p t-abs)) (sh/dir-p t-abs))
+               (let ((ents (sys-readdir t-abs)))
+                 (if (null ents) e1
+                   (scan-code-dir-entries root "tests" t-abs (s/sort-strings ents) t e1)))
+               e1)))
+    (reverse e2)))
+
+;; Aggregates orphan-doc, Markdown hygiene, benchmark-JSON, and code home-path diagnostics across root.
 (def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any)) (extra-toks StrList)) -> StrList (!fs-ro !try)
   (let* ((idx-r (find-docs-readme-targets sdocs))
          (orphan-errs (hyg/sdh-check-orphan-docs docs (cdr idx-r) (car idx-r)))
@@ -2315,8 +2385,9 @@
          (rl-errs (hyg/sdh-check-rendered-langs root))
          (cmc-errs (hyg/sdh-check-compiler-mod-counts root))
          (smc-errs (hyg/sdh-check-subsys-mod-counts root))
-         (lean-errs (hyg/sdh-check-lean-inventory root)))
-    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs lean-errs)))))))))))
+         (lean-errs (hyg/sdh-check-lean-inventory root))
+         (chl-errs (check-code-home-leaks root)))
+    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs chl-errs))))))))))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
 (def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap) (extra-toks StrList)) -> (vec any) (!fs-ro !try)
