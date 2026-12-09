@@ -527,6 +527,8 @@ func xacCheckOnlyConflictErr(opts XacOpts) any {
 		return "--check-only cannot be combined with --acr"
 	} else if alTruthy(alGet(opts, "lib")) {
 		return "--check-only cannot be combined with --lib"
+	} else if alTruthy(alGet(opts, "strict-c-abi")) {
+		return "--check-only cannot be combined with --strict-c-abi"
 	} else if (!(alGet(opts, "assemble") == nil)) {
 		return "--check-only cannot be combined with --assemble"
 	} else {
@@ -1022,7 +1024,7 @@ func xacAcrConflictErr(opts XacOpts) any {
 		((!(alGet(opts, "manifest") == nil)) ||
 			(!(alGet(opts, "minos") == nil)) ||
 			(!(alGet(opts, "sdk-version") == nil)))) {
-		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2"))
+		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types, --strict-c-abi and -O2"))
 	} else if (alTruthy(xacAcrObjTargetP(opts)) && alTruthy(alGet(opts, "no-typecheck"))) {
 		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --no-typecheck"))
 	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
@@ -1186,6 +1188,8 @@ func xacFirstMtFlag(opts XacOpts) any {
 		return "--link-staticlib"
 	} else if alTruthy(alGet(opts, "lib")) {
 		return "--lib"
+	} else if alTruthy(alGet(opts, "strict-c-abi")) {
+		return "--strict-c-abi"
 	} else if (!(alGet(opts, "lib-prefix") == nil)) {
 		return "--lib-prefix"
 	} else if (!(alGet(opts, "emit-header") == nil)) {
@@ -1346,6 +1350,8 @@ func xacMtConflictErr(opts XacOpts) any {
 		return alCons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
 	} else if ((!(alGet(opts, "emit-header") == nil)) && (!alTruthy(xacObjModeP(opts)))) {
 		return alCons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+	} else if (alTruthy(alGet(opts, "strict-c-abi")) && (!alTruthy(xacObjModeP(opts)))) {
+		return alCons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
 	} else if (((!(alGet(opts, "link-libs-rev") == nil)) || (!(alGet(opts, "link-dirs-rev") == nil))) &&
 		(alGet(opts, "link-exe") == nil) &&
 		(alGet(opts, "link-shared") == nil)) {

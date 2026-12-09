@@ -365,6 +365,9 @@ private fun xacCheckOnlyConflictErr(opts: XacOpts): Any? {
         opts["lib"] != null -> {
             return "--check-only cannot be combined with --lib"
         }
+        opts["strict-c-abi"] != null -> {
+            return "--check-only cannot be combined with --strict-c-abi"
+        }
         opts["assemble"] != null -> {
             return "--check-only cannot be combined with --assemble"
         }
@@ -823,7 +826,7 @@ fun xacAcrConflictErr(opts: XacOpts): Any? {
         }
         (xacAcrObjTargetP(opts) != null &&
             (opts["manifest"] != null || opts["minos"] != null || opts["sdk-version"] != null)) -> {
-            return Pair("compile", "--acr on " + opts["target"] + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types and -O2")
+            return Pair("compile", "--acr on " + opts["target"] + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types, --strict-c-abi and -O2")
         }
         (xacAcrObjTargetP(opts) != null && opts["no-typecheck"] != null) -> {
             return Pair("compile", "--acr on " + opts["target"] + " does not support --no-typecheck")
@@ -1042,6 +1045,9 @@ fun xacFirstMtFlag(opts: XacOpts): Any? {
         opts["lib"] != null -> {
             return "--lib"
         }
+        opts["strict-c-abi"] != null -> {
+            return "--strict-c-abi"
+        }
         opts["lib-prefix"] != null -> {
             return "--lib-prefix"
         }
@@ -1229,6 +1235,9 @@ fun xacMtConflictErr(opts: XacOpts): Any? {
         }
         (opts["emit-header"] != null && !(xacObjModeP(opts) != null)) -> {
             return Pair("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+        }
+        (opts["strict-c-abi"] != null && !(xacObjModeP(opts) != null)) -> {
+            return Pair("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
         }
         ((opts["link-libs-rev"] != null || opts["link-dirs-rev"] != null) &&
             opts["link-exe"] == null &&

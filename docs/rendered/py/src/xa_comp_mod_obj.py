@@ -1252,7 +1252,7 @@ def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_p
 # `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 # !caps: (!io !try !jit)
 def xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash):
-    mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p())
+    mt_opts = xa_mt_opts_mk_cli(td, True, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p())
     cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash))
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
@@ -1501,6 +1501,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "tc", True))
         elif al_equal(a, "--strict-types"):
             return xa_obj_cli_parse(rest, map_put(opts, "tc", sym("strict")))
+        elif al_equal(a, "--strict-c-abi"):
+            return xa_obj_cli_parse(rest, map_put(opts, "strict-c-abi", True))
         elif al_equal(a, "--shake"):
             return xa_obj_cli_parse(rest, map_put(opts, "shake", True))
         elif al_equal(a, "--no-shake"):
