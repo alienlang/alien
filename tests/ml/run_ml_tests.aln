@@ -1930,6 +1930,8 @@
         nil "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln"
         nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_moe_gateup_test" "tests/ml/m13_cr17_moe_gateup_test.aln"
+        nil "main" "M13_CR17_MOE_GATEUP_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln"
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
