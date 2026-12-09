@@ -1113,6 +1113,64 @@ static _Noreturn void w3_test_neg9_smp(void) {
     if (test_count_free_pool() != pool_before_ap2)
         test_fail("neg9_mv_leak", (i64)(pool_before_ap2 - test_count_free_pool()));
 
+    /* 4b. Unread moved-page Cut-2 retirement, dead-requester ReplyTicket reclaim invariant (Cut-2 Step 1),
+     *     and atomic multi-page U_MOVE SYS_MEM_UNMAP AOS_EBUSY rollback. */
+    {
+        /* Existing Cut-2 Step 1 invariant pin: step 4's tk_mv (req_dom=ap2_gen, never replied) MUST be reclaimed. */
+        for (unsigned ti = 0; ti < REPLY_TICKET_CAP; ++ti) {
+            if (g_tickets[ti].state != TICKET_FREE && g_tickets[ti].req_dom_id == DOM_ALIEN_PIC &&
+                g_tickets[ti].req_dom_gen == ap2_gen)
+                test_fail("neg9_dead_req_ticket_leak", (i64)ti);
+        }
+
+        /* Spawn ap2b, send 2 moved pages to disp_s: dequeue page 0 (slot 0 -> MAPPED), leave page 1 UNREAD
+         * (slot 1 -> PUBLISHED), verify multi-page U_MOVE unmap(0, 2) -> AOS_EBUSY with ZERO frame leak, then
+         * kill+reap ap2b BEFORE disp_s dequeues page 1 -> Cut-2 MUST detach slot 1 (MOVE_SLOT_FREE, zero leaked
+         * G_POOL frames) and reclaim its ReplyTicket. */
+        u64 pool_b4 = test_count_free_pool();
+        unsigned ap2b_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+        u64 ap2b_gen = doms[ap2b_s].dom_gen;
+        u64 va0 = U_HEAP + 92ull * PG, va1 = U_HEAP + 93ull * PG;
+        if (sys_mem_cap(ap2b_s, SYS_MEM_ALLOC_PAGES, va0, 2) != 2) test_fail("neg9_4b_alloc", -1);
+        u64 tk0 = 0, tk1 = 0;
+        if (w1_call_send(ap2b_s, CAP_EP_DISPLAY, (u64)OP_UI_SUBMIT_DL, va0, 0, &tk0) != 0)
+            test_fail("neg9_4b_send0", -1);
+        if (w1_call_send(ap2b_s, CAP_EP_DISPLAY, (u64)OP_UI_SUBMIT_DL, va1, 0, &tk1) != 0)
+            test_fail("neg9_4b_send1", -1);
+        (void)sys_mem_cap(ap2b_s, SYS_MEM_UNMAP, va0, 2);
+        /* Dequeue message 0 -> slot 0 becomes MOVE_SLOT_MAPPED, while slot 1 stays MOVE_SLOT_PUBLISHED. */
+        u64 rdx0 = 0, pva0 = 0, rtok0 = 0;
+        if (w1_call_recv(disp_s, &rdx0, &pva0, &rtok0) < 0 || pva0 != U_MOVE) test_fail("neg9_4b_deq0", (i64)pva0);
+        if (doms[disp_s].move_slot_state[0] != MOVE_SLOT_MAPPED ||
+            doms[disp_s].move_slot_state[1] != MOVE_SLOT_PUBLISHED)
+            test_fail("neg9_4b_states", -1);
+        /* Multi-page unmap [U_MOVE, +2 pages) MUST fail AOS_EBUSY without unmapping or leaking slot 0. */
+        if (sys_mem_cap(disp_s, SYS_MEM_UNMAP, U_MOVE, 2) != AOS_EBUSY) test_fail("neg9_4b_ebusy", -1);
+        if (doms[disp_s].move_slot_state[0] != MOVE_SLOT_MAPPED || upt_lookup(dom_pt(disp_s), PG, (i64)U_MOVE, 0) < 0)
+            test_fail("neg9_4b_unmap_corrupt", -1);
+        /* Cleanly unmap slot 0 now. */
+        if (sys_mem_cap(disp_s, SYS_MEM_UNMAP, U_MOVE, 1) != 1) test_fail("neg9_4b_unmap0", -1);
+        /* Kill and Cut-2 reap ap2b while message 1 (slot 1) is STILL unread in disp_s->ring32. */
+        srf = spin_lock_irqsave(&sched_lock);
+        cut1_end_locked(ap2b_s, END_KILLED, -1);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        while (capstone_reaper_step()) {
+        }
+        if (doms[disp_s].move_slot_state[1] != MOVE_SLOT_FREE || doms[disp_s].move_pa[1] != 0)
+            test_fail("neg9_4b_slot_leak", (i64)doms[disp_s].move_slot_state[1]);
+        for (unsigned ti = 0; ti < REPLY_TICKET_CAP; ++ti) {
+            if (g_tickets[ti].state != TICKET_FREE && g_tickets[ti].req_dom_id == DOM_ALIEN_PIC &&
+                g_tickets[ti].req_dom_gen == ap2b_gen)
+                test_fail("neg9_4b_ticket_leak", (i64)ti);
+        }
+        /* Dequeuing disp_s must see EAGAIN (retired entry skipped cleanly) and exact G_POOL conservation. */
+        u64 rdx1 = 0, pva1 = 0, rtok1 = 0;
+        if (w1_call_recv(disp_s, &rdx1, &pva1, &rtok1) != AOS_EAGAIN) test_fail("neg9_4b_retired_skip", -1);
+        if (test_count_free_pool() != pool_b4)
+            test_fail("neg9_4b_frame_leak", (i64)(pool_b4 - test_count_free_pool()));
+        ap2_gen = ap2b_gen;
+    }
+
     /* 5. blk_drv (40) crash -> Cut-2 reclaim -> respawn (blk_g2 > blk_g1) -> genuinely respawn files (files2)
      *    and display (disp2) so files2 re-mounts Region 3 from REAL DISK through blk2 and publishes SYS_SVC_READY
      *    observing blk2's exact dom_gen, and disp2 publishes SYS_SVC_READY observing files2! */
