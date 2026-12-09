@@ -1736,6 +1736,7 @@
                                (fx= a-nv-hi (get cm "nvme_bnd_ok"))
                                (fx= (get cm "nvme_bnd_bad") -1)
                                (fx= (get cm "nvme_ovf_part") -1)
+                               (fx= (get cm "nvme_wrap_lba") -1)
                                (fx= a-nv-wrap70 (get cm "nvme_wrap70_dig"))
                                (fx= (get cm "fdt_ok") 1) (fx= a-nodes (get cm "fdt_nodes"))
                                (fx= a-props (get cm "fdt_props")) (fx= a-fdt-chk (get cm "fdt_checksum"))
