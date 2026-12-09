@@ -2523,8 +2523,26 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
     val gcdColdM = if (pairp(coldFirst) && coldFirst.first == 0L) ((if (coldSet0 == null) emptyMap() else coldSet0) + (nth(1L, coldFirst) to true)) else coldSet0
     val callArM = if (((if (fscanFl == null) 17L else fscanFl) and 17L) == 0L) null else xaBeX64CollectFnArities(blks, 0L, xaAirVNblks(blks), fnLblMap, emptyMap())
     val isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
-    val irPeep = if (isrP != null) irRaw else xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2L, st3), coldFirst, callArM, svM)
-    val irRcs = if (isrP != null) irPeep else xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM)
+    val mvRetP = xaBeX64RetGprCount(xaAirFnRets(airLFn), 0L) >= 2L
+    val irPeep = run {
+        if (isrP != null) {
+            irRaw
+        } else {
+            xaBeX64PeepholeSvEx(
+                irRaw,
+                fr,
+                hasSw,
+                hasFpGet,
+                cmod1,
+                nth(2L, st3),
+                coldFirst,
+                callArM,
+                svM,
+                mvRetP
+            )
+        }
+    }
+    val irRcs = if (isrP != null) irPeep else xaBeX64RemapCalleeSavedEx(irPeep, fr, cloSelfVids, hasFpGet, callArM, mvRetP)
     val irGcd = if (isrP != null) xaBeX64TrimFrame(irRcs, fr) else xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2L, st3), gcdColdM)
     val ccwRes = run {
         if (isrP != null) {
@@ -3145,7 +3163,7 @@ fun xaBeX64SvInitLoop(funcs: Any?, fnLblMap: Any?, svM: Any?, deps: Any?): Any? 
         val fn = funcs.first
         val blks = xaAirFnBlocks(fn)
         val flbl = xaBeX64FnLbl(xaAirFnName(fn), fnLblMap)
-        val sr = xaBeX64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
+        val sr = if (xaAirIntFnRawMvP(fn) != null) Pair(null, null) else xaBeX64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
         if (sr.first != null) {
             return xaBeX64SvInitLoop(
                 funcs.second,

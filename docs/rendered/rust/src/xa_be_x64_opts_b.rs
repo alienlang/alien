@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -431,10 +431,10 @@ pub fn xa_be_x64_dead_mv_clear(ir: Val, fr: Val, sv_m: Val) -> Val {
     }
 }
 
-/// Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
-/// liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
-/// slot-store removal.
-pub fn xa_be_x64_peephole_sv(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_p: Val, cmod_in: Val, cmod_out: Val, cold_first: Val, call_arity_m: Val, sv_m: Val) -> Val {
+/// Run the full x86-64 peephole pipeline with explicit `mv-ret-p` multi-return liveness seeding: exact jump-table label
+/// seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
+/// dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
+pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_p: Val, cmod_in: Val, cmod_out: Val, cold_first: Val, call_arity_m: Val, sv_m: Val, mv_ret_p: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
@@ -478,12 +478,13 @@ pub fn xa_be_x64_peephole_sv(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_
         let lc = (if al_truthy(&(nth(1, pre))) { xa_be_x64_lea_cse(p1, head(ref_m), None, None) } else { p1 });
         let rot = xa_be_x64_loop_layout(lc, head(ref_m), cold_first, nth(0, pre), nth(2, pre));
         let ref2 = xa_be_x64_collect_ref_lbls(head(rot), ref0);
-        let p2 = xa_be_x64_liveness_opt_r2(
+        let p2 = xa_be_x64_liveness_opt_r3(
             head(rot),
             ref2,
             cold_first,
             call_arity_m,
-            (if al_truthy(&(has_fp_get_p)) { None } else { safe_slot_min })
+            (if al_truthy(&(has_fp_get_p)) { None } else { safe_slot_min }),
+            mv_ret_p
         );
         let p3 = xa_be_x64_post_lv_br_clean(p2, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
         let p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
@@ -491,6 +492,11 @@ pub fn xa_be_x64_peephole_sv(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_
         let p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min);
         xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p)
     }
+}
+
+/// Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
+pub fn xa_be_x64_peephole_sv(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_p: Val, cmod_in: Val, cmod_out: Val, cold_first: Val, call_arity_m: Val, sv_m: Val) -> Val {
+    xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, None)
 }
 
 /// Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`.
@@ -1215,10 +1221,11 @@ fn xa_be_x64_rcs_patch_hdr(xs: Val, old_hdr: Val, new_hdr: Val, acc: Val) -> Val
     }
 }
 
-/// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-/// remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
-/// header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp_get_p: Val, call_arity_m: Val) -> Val {
+/// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference (with
+/// explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
+/// callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
+/// and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
+pub fn xa_be_x64_remap_callee_saved_ex(ir: Val, fr: Val, clo_self_vids: Val, has_fp_get_p: Val, call_arity_m: Val, mv_ret_p: Val) -> Val {
     if (ir.is_none() ||
         al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
         al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
@@ -1245,7 +1252,7 @@ pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp
         } else {
             let has_call = tail(chk);
             let ir_m = xa_be_x64_rcs_mask_sr(ir, cs_off_m, None);
-            let sp = xa_be_x64_lv_split(ir_m, None, None, 0, None, None, None, None, None, HashMap::new());
+            let sp = xa_be_x64_lv_split(ir_m, None, None, 0, None, None, None, mv_ret_p, None, HashMap::new());
             let blks_raw = nth(0, sp);
             let lbl_to_bid = nth(1, sp);
             let ret_mask = ((if al_truthy(&(nth(2, sp))) { 61759 } else { 61497 }) & (131071 ^ cs_mask));
@@ -1292,6 +1299,11 @@ pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp
             }
         }
     }
+}
+
+/// Backwards-compatible 5-argument callee-saved remapper entry point (`mv-ret-p` inferred from TC ops only).
+pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp_get_p: Val, call_arity_m: Val) -> Val {
+    xa_be_x64_remap_callee_saved_ex(ir, fr, clo_self_vids, has_fp_get_p, call_arity_m, None)
 }
 
 /// Return `(cons rmask wmask)` of GPRs read/written by a pure/load/cmp instruction allowed in shrink-wrap hoisted
@@ -3208,6 +3220,7 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
         pairp(clo_self_vids) ||
         (al_truthy(&(xa_be_x64_fr_counted_p(fr))) &&
             (!(xa_be_x64_fr_n_tot(fr) == xa_list_len(xa_be_x64_fr_saved_roots(fr))))) ||
+        ((!air_l_fn.is_none()) && (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2)) ||
         al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
         cons(ir, cmod)
     } else {
