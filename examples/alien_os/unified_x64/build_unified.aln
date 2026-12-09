@@ -98,7 +98,7 @@
         "ipc_ring_push32" "ipc_take32" "ipc_retire32" "sha512_init_k0" "sha512_init_k1" "sha512_init_k2"
         "sha512_init_k3" "sha512_init" "sha512_compress" "sha512_update" "sha512_final" "fe_set_u"
         "fe_copy" "fe_carry" "fe_add" "fe_sub" "fe_mul" "fe_pack" "fe_eq" "fe_pow2523" "ed_load_fe_consts"
-        "ed_load_base_l" "ed_scalar_lt_l" "ed_mod_l" "pt_add" "pt_scalarmult" "ed_decode_valid"
+        "ed_load_base_l" "ed_scalar_lt_l" "ed_mod_l" "pt_add" "pt_shamir_verify_mul" "ed_decode_valid"
         "cap_ed25519_verify" "cap_ui_commit_allowed" "cap_ui_consent_admit" "cap_ui_activation_ok"
         "capstone_consent_mint_admit"
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok"
