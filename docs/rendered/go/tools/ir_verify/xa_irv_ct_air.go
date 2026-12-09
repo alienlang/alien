@@ -1580,13 +1580,15 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_aes256_gcm_seal") ||
 		alEqual(name, "rt_b_bytes_aes128_gcm_seal_iv") ||
 		alEqual(name, "rt_b_bytes_aes256_gcm_seal_iv") ||
-		alEqual(name, "rt_b_bytes_chacha20_poly1305_seal")) {
+		alEqual(name, "rt_b_bytes_chacha20_poly1305_seal") ||
+		alEqual(name, "rt_b_bytes_aes256_gcm_siv_seal")) {
 		return "aead-seal"
 	} else if (alEqual(name, "rt_b_bytes_aes128_gcm_open") ||
 		alEqual(name, "rt_b_bytes_aes256_gcm_open") ||
 		alEqual(name, "rt_b_bytes_aes128_gcm_open_iv") ||
 		alEqual(name, "rt_b_bytes_aes256_gcm_open_iv") ||
-		alEqual(name, "rt_b_bytes_chacha20_poly1305_open")) {
+		alEqual(name, "rt_b_bytes_chacha20_poly1305_open") ||
+		alEqual(name, "rt_b_bytes_aes256_gcm_siv_open")) {
 		return "aead-open"
 	} else if alEqual(name, "rt_b_bytes_modexp_ct") {
 		return "modexp"

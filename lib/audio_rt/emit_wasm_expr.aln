@@ -176,7 +176,7 @@
       (error "audio_rt.emit_wasm_expr: unresolved region address")
       (match idx
         ((ir/IConst c)
-         (if (and (fixnump c) (fx>= c 0) (fx<= (fx* c eb) 1073741824))
+         (if (and (fixnump c) (fx>= c 0) (fx> eb 0) (fx<= c (fx/ 1073741824 eb)))
            (cons (strbuf-to-str (we/sb-i32-c! (strbuf-new 8) 0)) (fx+ addr (fx* c eb)))
            (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr)))
         (_ (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr)))))

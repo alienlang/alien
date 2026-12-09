@@ -4193,6 +4193,14 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32c_u8_vec", nullptr);
   } else if (al_equal(hn, "crc32c-str")) {
     return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32c_str", nullptr);
+  } else if (al_equal(hn, "crc32-ieee-u8-vec")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32_ieee_u8_vec", nullptr);
+  } else if (al_equal(hn, "crc32-ieee-str")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32_ieee_str", nullptr);
+  } else if (al_equal(hn, "adler32-update")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_b_adler32_update", nullptr);
+  } else if (al_equal(hn, "adler32-combine")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_b_adler32_combine", nullptr);
   } else if (al_equal(hn, "fd-fdatasync")) {
     return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_fdatasync", "fs-rw");
   } else if (al_equal(hn, "fd-ftruncate")) {
@@ -4369,6 +4377,8 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{0}, int64_t{0}, "rt_b_sys_wall_seconds", "io");
   } else if (al_equal(hn, "sys-random-bytes")) {
     return al_list(int64_t{1}, int64_t{1}, "rt_b_sys_random_bytes", "fs-ro");
+  } else if (al_equal(hn, "secret-slot-random")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_b_secret_slot_random", "fs-ro");
   } else if (al_equal(hn, "sys-fd-read-ptr")) {
     return al_list(int64_t{3}, int64_t{3}, "rt_b_sys_fd_read_ptr", "io+ffi");
   } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {
