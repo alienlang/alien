@@ -33,7 +33,8 @@
           l3config-head-dim l3config-ffn l3config-vocab l3config-theta l3config-eps
           L3RopeScaling make-l3ropescaling l3ropescaling-factor l3ropescaling-low-freq
           l3ropescaling-high-freq l3ropescaling-orig-max-pos l3-rope-scaling-31
-          l3-config-8b l3-config-scaled l3-parse-config-json l3-param-names l3-param-count
+          l3-config-8b l3-config-scaled l3-parse-config-json l3-config-tie-embeddings l3-select-lm-head-name
+          l3-param-names l3-param-count
           L3Sampling make-l3sampling l3-greedy
           l3-x! l3-call! l3-alloc! l3-free-all! l3-set-ctx!
           l3-make-random-checkpoint!
@@ -112,6 +113,20 @@
                       (fx< ffn 1) (fx< v 1))
                 (cons 'err "l3-parse-config-json: missing or invalid Llama architecture fields")
                 (cons 'ok (cons (make-l3config nl d nh nkv (fx/ d nh) ffn v theta eps) rs)))))))))
+
+  ;; Returns true when a HuggingFace config.json enables tied input/output word embeddings.
+  (def l3-config-tie-embeddings ((src str)) -> bool
+    (let ((dec (sj/decode src)))
+      (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+        (sj/jget-bool (cdr dec) "tie_word_embeddings" nil)
+        nil)))
+
+  ;; Chooses lm_head.weight or falls back to model.embed_tokens.weight only when tied and ERR_NOT_FOUND.
+  (def l3-select-lm-head-name ((tie-emb bool) (lm-info (pair sym any))) -> (pair sym any)
+    (cond ((eq (car lm-info) 'ok) (cons 'ok "lm_head.weight"))
+          ((and tie-emb (s/contains (str (cdr lm-info)) "ERR_NOT_FOUND"))
+           (cons 'ok "model.embed_tokens.weight"))
+          (t lm-info)))
 
   ;; Sampling parameters; temperature <= 0 selects greedy argmax.
   (struct L3Sampling
@@ -399,12 +414,17 @@
   ;; Loads a HF-layout Llama-3/3.1/3.3 checkpoint with optional Llama-3.1 RoPE scaling (L3RopeScaling or nil): (ok . L3Model).
   (def l3-load-with-rope! ((sess rt/RtSession) (c L3Config) (path str) (lm-mode sym) (rope-scaling any))
     -> (pair sym any) (!io !net !try)
+    (load-with-opts! sess c path lm-mode rope-scaling nil))
+
+  ;; Internal loader supporting optional RoPE scaling and HuggingFace tie_word_embeddings fallback.
+  (def- load-with-opts! ((sess rt/RtSession) (c L3Config) (path str) (lm-mode sym) (rope-scaling any) (tie-emb bool))
+    -> (pair sym any) (!io !net !try)
     (let ((o (open-ckpt! sess path)))
       (if (eq (car o) 'err)
         o
         (let* ((fid (car (cdr o)))
                (_e (rt/rt-epoch-push sess))
-               (r (load-body sess c rope-scaling fid lm-mode))
+               (r (load-body sess c rope-scaling fid lm-mode tie-emb))
                (_c (st/st-close! sess fid)))
           ;; Keep the model slots on success; release everything allocated so far on failure.
           (if (eq (car r) 'ok)
@@ -429,19 +449,22 @@
              (let ((parsed (l3-parse-config-json (at raw 1))))
                (if (eq (car parsed) 'err)
                  parsed
-                 (l3-load-with-rope! sess (car (cdr parsed)) ckpt-path lm-mode (cdr (cdr parsed)))))))))))
+                 (load-with-opts! sess (car (cdr parsed)) ckpt-path lm-mode (cdr (cdr parsed))
+                                  (l3-config-tie-embeddings (at raw 1)))))))))))
 
   ;; Model loading body (inside an epoch, file already open): (ok . L3Model) or (err . msg).
-  (def- load-body ((sess rt/RtSession) (c L3Config) (rope-scaling any) (fid i64) (lm-mode sym)) -> (pair sym any) (!io !net !try)
+  (def- load-body ((sess rt/RtSession) (c L3Config) (rope-scaling any) (fid i64) (lm-mode sym) (tie-emb bool))
+    -> (pair sym any) (!io !net !try)
     (let ((r (xa-try (lambda ()
                        (let* ((t0 (sys-time-ns))
                               (_p (l3-call! sess "L3_PREPARE"))
                               (emb (ok! "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
                               (layers (load-layers sess fid c 0 nil))
                               (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
-                              (lmh (if (eq lm-mode 'w4) 0 (ok! "lm head" (st/st-load! sess fid "lm_head.weight" "bf16"))))
+                              (lm-name (str (ok! "lm head info" (l3-select-lm-head-name tie-emb (st/st-info! sess fid "lm_head.weight")))))
+                              (lmh (if (eq lm-mode 'w4) 0 (ok! "lm head" (st/st-load! sess fid lm-name "bf16"))))
                               (lmq (if (eq lm-mode 'w4)
-                                     (load-w4! sess fid (l3config-vocab c) (l3config-dim c) (list "lm_head.weight"))
+                                     (load-w4! sess fid (l3config-vocab c) (l3config-dim c) (list lm-name))
                                      (cons 0 0)))
                               (_s (l3-call! sess "SYNC"))
                               (hs (append (list emb fnorm) (append (if (eq lm-mode 'w4) (list (car lmq) (cdr lmq)) (list lmh))
