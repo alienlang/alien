@@ -399,6 +399,19 @@
                                   (med/uispeakerstate-flush-gen (med/uimediabroker-speaker mb-fq))
                                   (med/uimediasessionstep-cmd-id fl-q) (med/SPEAKER-FLUSH-FLUSHED))))
          (r-enq-q (med/os-media-speaker-enqueue spk-q-ack 3 (make-pcm-block 1 960 111) t nil nil nil 2000))
+         ;; A FLUSHED ack on a healthy speaker reclaims the period credit, keeps it unquarantined and playback resumes.
+         (mx-h (res/ok-val (med/os-media-speaker-mix-period
+                             (res/ok-val (med/os-media-speaker-enqueue mb0 3 (make-pcm-block 1 960 5) t nil nil nil 1000))
+                             1 30 t nil nil nil)))
+         (fl-h (med/os-media-speaker-flush-begin (med/uispeakermixout-broker mx-h)))
+         (mb-fh (med/uimediasessionstep-broker fl-h))
+         (spk-h-ack (res/ok-val (med/os-media-speaker-flush-ack mb-fh 30
+                                  (med/uispeakerstate-flush-gen (med/uimediabroker-speaker mb-fh))
+                                  (med/uimediasessionstep-cmd-id fl-h) (med/SPEAKER-FLUSH-FLUSHED))))
+         (r-mix-h (match (med/os-media-speaker-enqueue spk-h-ack 3 (make-pcm-block 1 960 6) t nil nil nil 2000)
+                    ((res/Ok m) (med/os-media-speaker-mix-period m (med/uispeakerstate-gen (med/uimediabroker-speaker m))
+                                                                 30 t nil nil nil))
+                    ((res/Err e) (res/Err e))))
          (ok t)
          (ok (chk (and (fx= (len wire) 72) (s/starts-with wire "AOCP") (fx= (byte wire 4) 1)
                        rd-ok (not rd-chg) (not rd-odd)
@@ -417,7 +430,10 @@
                        (equal (rcode r-mix-fl) "ERR_STATE")
                        (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-to))
                        (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-q-ack))
-                       (equal (rcode r-enq-q) "ERR_STATE"))
+                       (equal (rcode r-enq-q) "ERR_STATE")
+                       (not (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-h-ack)))
+                       (fx= (med/uispeakerstate-active-period-id (med/uimediabroker-speaker spk-h-ack)) 0)
+                       (res/ok-p r-mix-h))
                   "MEDIA: 72B AOSCP1, seqlock, H4 lock/fence, H5 lane-gap/lapse/scrub, Neon #2 dup-still, 2000f speaker" ok)))
     ok))
 
