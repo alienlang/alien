@@ -620,8 +620,14 @@ xa_air_rt_w2p_xfer_part_03() ->
                 [ret, ['==', 0, 1]]
             ],
             [
-                ret,
-                ['==', [load, i64, ['i64->ptr', obj], -16], [call, "rt_w2p_xf_map_bytes", ['+', [shr, hdr, 8], 24]]]
+                'let*',
+                [
+                    [got, i64, [load, i64, ['i64->ptr', obj], -16]],
+                    [need, i64, ['+', [shr, hdr, 8], 24]],
+                    [mask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]],
+                    [pg_bytes, i64, ['and', ['+', need, mask], ['xor', mask, -1]]]
+                ],
+                [ret, ['or', ['==', got, pg_bytes], ['==', got, [call, "rt_w2p_xf_map_bytes", need]]]]
             ]
         ],
         [

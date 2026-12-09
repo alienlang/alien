@@ -586,47 +586,94 @@ theorem H20_power_commit (kind : Int) (fs_quiesced : Int) (devs_quiesced : Int) 
   simp only [os_dev_access_os_power_commit_ok_typed, os_dev_access_id_p_typed, os_dev_access_bit_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, bit_or_iff, ge_iff_le, aFxWrap_of_inFix61 h_kind, aFxWrap_of_inFix61 h_fs_quiesced, aFxWrap_of_inFix61 h_devs_quiesced, aFxWrap_of_inFix61 h_net_quiesced, aFxWrap_of_inFix61 h_force, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_deadline_passed, wl_0, wl_1, wl_2, wl_4503599627370495] at h -- S0
   omega
 
-/-- Root 22 true implies a well-formed geometry, a range inside the partition and outside the write-protected range, program commands inside one program page, program and invalidate preconditions, and no mutation during power failure, quarantine or read-only operation. -/
+/-- Root 22 true implies a well-formed geometry, a range inside the partition and outside the write-protected range, program-unit alignment and single-page containment for program/invalidate commands, erase-block alignment and exact length for erase commands, program and invalidate preconditions, and no mutation during power failure, quarantine or read-only operation. -/
 theorem H21_flash_discipline (op : Int) (off : Int) (len : Int) (erase_blk : Int) (prog_unit : Int) (ppage : Int) (part_size : Int) (part_off : Int) (wp_lo : Int) (wp_hi : Int) (blank_cert : Int) (reprog_ok : Int) (erase_no_rev : Int) (in_erase : Int) (power_fail : Int) (quarantined : Int) (read_only : Int)
     (h_op : inFix61 op) (h_off : inFix61 off) (h_len : inFix61 len) (h_erase_blk : inFix61 erase_blk) (h_prog_unit : inFix61 prog_unit) (h_ppage : inFix61 ppage) (h_part_size : inFix61 part_size) (h_part_off : inFix61 part_off) (h_wp_lo : inFix61 wp_lo) (h_wp_hi : inFix61 wp_hi) (h_blank_cert : inFix61 blank_cert) (h_reprog_ok : inFix61 reprog_ok) (h_erase_no_rev : inFix61 erase_no_rev) (h_in_erase : inFix61 in_erase) (h_power_fail : inFix61 power_fail) (h_quarantined : inFix61 quarantined) (h_read_only : inFix61 read_only) :
     os_dev_access_os_flash_op_ok_typed op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail quarantined read_only = true ->
       prog_unit <= ppage /\ ppage <= erase_blk /\ 0 <= off /\ 1 <= len /\ off + len <= part_size /\
       (wp_lo = wp_hi \/ part_off + off + len <= wp_lo \/ wp_hi <= part_off + off) /\
-      ((op = 2 \/ op = 4) -> off % ppage + len <= ppage) /\
+      ((op = 2 \/ op = 4) -> off % prog_unit = 0 /\ len % prog_unit = 0 /\ off % ppage + len <= ppage) /\
       (op = 2 -> blank_cert = 1 /\ in_erase = 0) /\
+      (op = 3 -> off % erase_blk = 0 /\ len = erase_blk) /\
       (op = 4 -> in_erase = 1 /\ reprog_ok = 1 /\ erase_no_rev = 1) /\
       (Not (op = 1) -> power_fail = 0 /\ quarantined = 0 /\ read_only = 0) := by
-  have e1 : (0 <= part_size /\ part_size <= 4503599627370495) -> aFxWrap (4503599627370495 - part_size) = 4503599627370495 - part_size :=
-    fun hb => by
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  have e2 : (0 <= len /\ len <= 4503599627370495 /\ 0 <= part_size /\ part_size <= 4503599627370495) -> aFxWrap (part_size - len) = part_size - len :=
-    fun hb => by
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  have e3 : (0 <= off /\ off <= 4503599627370495 /\ 0 <= len /\ len <= 4503599627370495 /\ 0 <= part_off /\ part_off <= 4503599627370495 /\ 0 <= part_size /\ part_size <= 4503599627370495) -> aFxWrap (part_off + off) = part_off + off :=
-    fun hb => by
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  have e4 : (0 <= off /\ off <= 4503599627370495 /\ 0 <= len /\ len <= 4503599627370495 /\ 0 <= part_off /\ part_off <= 4503599627370495 /\ 0 <= part_size /\ part_size <= 4503599627370495) -> aFxWrap (aFxWrap (part_off + off) + len) = part_off + off + len :=
-    fun hb => by
-      rw [e3 hb]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  have e5 : (1 <= ppage /\ ppage <= 4503599627370495) -> aFxWrap (ppage - 1) = ppage - 1 :=
-    fun hb => by
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  have e6 : (0 <= off /\ off <= 4503599627370495 /\ 0 <= len /\ len <= 4503599627370495 /\ 0 <= part_off /\ part_off <= 4503599627370495 /\ 0 <= part_size /\ part_size <= 4503599627370495 /\ 1 <= ppage /\ ppage <= 4503599627370495) ->
-      aFxWrap (aFxAndInt off (aFxWrap (ppage - 1)) + len) = aFxAndInt off (ppage - 1) + len /\
-      aFxAndInt off (aFxWrap (ppage - 1)) = aFxAndInt off (ppage - 1) /\
-      0 <= aFxAndInt off (ppage - 1) /\ aFxAndInt off (ppage - 1) <= ppage - 1 :=
-    fun hb => by
-      have hm := aFxAndInt_bounds (a := off) (b := ppage - 1) (by omega) (by omega) (by omega) (by omega)
-      rw [e5 (by omega)]
-      exact And.intro (aFxWrap_of_inFix61 (by unfold inFix61; omega)) (And.intro rfl hm)
-  have e7 : (0 <= off /\ off <= 4503599627370495 /\ 1 <= ppage /\ ppage <= 4503599627370495 /\
-      aFxAndInt ppage (aFxWrap (ppage - 1)) = 0) -> aFxAndInt off (ppage - 1) = off % ppage :=
-    fun hb => mask_eq_mod hb.1 hb.2.1 hb.2.2.1 hb.2.2.2.1
-      (by rw [<- e5 (And.intro hb.2.2.1 hb.2.2.2.1)]; exact hb.2.2.2.2)
-  simp only [os_dev_access_os_flash_op_ok_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_pow2_p_typed, os_dev_access_flash_geom_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.ite_eq_true_distrib, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_op, aFxWrap_of_inFix61 h_off, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_erase_blk, aFxWrap_of_inFix61 h_prog_unit, aFxWrap_of_inFix61 h_ppage, aFxWrap_of_inFix61 h_part_size, aFxWrap_of_inFix61 h_part_off, aFxWrap_of_inFix61 h_wp_lo, aFxWrap_of_inFix61 h_wp_hi, aFxWrap_of_inFix61 h_blank_cert, aFxWrap_of_inFix61 h_reprog_ok, aFxWrap_of_inFix61 h_erase_no_rev, aFxWrap_of_inFix61 h_in_erase, aFxWrap_of_inFix61 h_power_fail, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_read_only, wl_0, wl_1, wl_2, wl_3, wl_4, wl_4096, wl_4503599627370495] -- S0
-  repeat' split
-  all_goals (intro _; omega)
+  intro h
+  simp only [os_dev_access_os_flash_op_ok_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_pow2_p_typed, os_dev_access_flash_geom_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.ite_eq_true_distrib, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_op, aFxWrap_of_inFix61 h_off, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_erase_blk, aFxWrap_of_inFix61 h_prog_unit, aFxWrap_of_inFix61 h_ppage, aFxWrap_of_inFix61 h_part_size, aFxWrap_of_inFix61 h_part_off, aFxWrap_of_inFix61 h_wp_lo, aFxWrap_of_inFix61 h_wp_hi, aFxWrap_of_inFix61 h_blank_cert, aFxWrap_of_inFix61 h_reprog_ok, aFxWrap_of_inFix61 h_erase_no_rev, aFxWrap_of_inFix61 h_in_erase, aFxWrap_of_inFix61 h_power_fail, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_read_only, wl_0, wl_1, wl_2, wl_3, wl_4, wl_4096, wl_4503599627370495] at h -- S0
+  have h_op1 := h.1.1
+  have h_op4 := h.1.2
+  have hg := h.2.1
+  have h_eb_lo := hg.1.1
+  have h_eb_pow := hg.1.2
+  have h_pu_lo := hg.2.2.1.1
+  have h_pu_pow := hg.2.2.1.2
+  have h_pp_lo := hg.2.2.2.1.1
+  have h_pp_pow := hg.2.2.2.1.2
+  have h_pu_pp := hg.2.2.2.2.1
+  have h_pp_eb := hg.2.2.2.2.2.1
+  have h_ps_lo := hg.2.2.2.2.2.2.1.1
+  have h_ps_hi := hg.2.2.2.2.2.2.1.2
+  have h_po_lo := hg.2.2.2.2.2.2.2.2.1.1
+  have h_po_hi := hg.2.2.2.2.2.2.2.2.1.2
+  have h_len1 := hg.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have h_off0 := hg.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have h_len_ps := hg.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have h_off_end := hg.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have h_wp := hg.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have h_body := h.2.2.2.2.2.2.2.2.2
+  have h_ps_sub : aFxWrap (part_size - len) = part_size - len := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  rw [h_ps_sub] at h_off_end
+  have h_po_off : aFxWrap (part_off + off) = part_off + off := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  have h_po_off_len : aFxWrap (part_off + off + len) = part_off + off + len := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  have h_pp_m1 : aFxWrap (ppage - 1) = ppage - 1 := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  have h_pu_m1 : aFxWrap (prog_unit - 1) = prog_unit - 1 := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  have h_eb_m1 : aFxWrap (erase_blk - 1) = erase_blk - 1 := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  rw [h_po_off, h_po_off_len] at h_wp
+  rw [h_pp_m1] at h_pp_pow h_body
+  rw [h_pu_m1] at h_pu_pow h_body
+  rw [h_eb_m1] at h_eb_pow h_body
+  have h_mod_pp : aFxAndInt off (ppage - 1) = off % ppage :=
+    mask_eq_mod h_off0 (by omega) h_pp_lo (by omega) h_pp_pow
+  have h_mod_pu_off : aFxAndInt off (prog_unit - 1) = off % prog_unit :=
+    mask_eq_mod h_off0 (by omega) h_pu_lo (by omega) h_pu_pow
+  have h_mod_pu_len : aFxAndInt len (prog_unit - 1) = len % prog_unit :=
+    mask_eq_mod (by omega) (by omega) h_pu_lo (by omega) h_pu_pow
+  have h_mod_eb_off : aFxAndInt off (erase_blk - 1) = off % erase_blk :=
+    mask_eq_mod h_off0 (by omega) h_eb_lo (by omega) h_eb_pow
+  have h_and_pp_b := aFxAndInt_bounds (a := off) (b := ppage - 1) h_off0 (by omega) (by omega) (by omega)
+  have h_pp_add : aFxWrap (aFxAndInt off (ppage - 1) + len) = aFxAndInt off (ppage - 1) + len :=
+    aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  rw [h_pp_add, h_mod_pp, h_mod_pu_off, h_mod_pu_len, h_mod_eb_off] at h_body
+  refine And.intro h_pu_pp (And.intro h_pp_eb (And.intro h_off0 (And.intro h_len1 (And.intro (by omega) (And.intro (by omega) (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))))))))
+  . intro hop
+    rcases h_body with h1 | hmut
+    . omega
+    . have hcmd := hmut.2
+      split at hcmd
+      . omega
+      . split at hcmd <;> omega
+  . intro hop
+    rcases h_body with h1 | hmut
+    . omega
+    . have hcmd := hmut.2
+      split at hcmd <;> omega
+  . intro hop
+    rcases h_body with h1 | hmut
+    . omega
+    . have hcmd := hmut.2
+      split at hcmd
+      . omega
+      . exact hcmd
+  . intro hop
+    rcases h_body with h1 | hmut
+    . omega
+    . have hcmd := hmut.2
+      split at hcmd
+      . omega
+      . split at hcmd <;> omega
+  . intro hop
+    rcases h_body with h1 | hmut
+    . omega
+    . omega
 
 /-- Root 23 returns -1 exactly for invalid inputs; for valid inputs it is exactly 0 if all_ok = 1, else 1 if nothing started, nothing may be durable and nothing was delivered untrusted, else 3 if ecc_uncorr = 1, else 2. -/
 theorem H22_outcome_classification (op : Int) (any_started : Int) (all_ok : Int) (jrec_maybe_durable : Int) (delivered_untrusted : Int) (ecc_uncorr : Int) (timed_out : Int)

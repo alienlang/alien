@@ -1745,6 +1745,7 @@ fun xaBeX64Selftest(): Any? {
     val _nhrHardenCheck = xaBeX64NhrHardenSelftest()
     val _dssNhrCheck = xaBeX64DssNhrSelftest()
     val _vsibCheck = xaBeX64VsibSelftest()
+    val _rawMvPeepCheck = xaBeX64RawMvPeepSelftest()
     val _wordAbiCheck = xaWordAbiSelftest()
     val abiVec = xaBeX64RtAbi("rt_b_vec")
     val abiCons = xaBeX64RtAbi("rt_b_cons")

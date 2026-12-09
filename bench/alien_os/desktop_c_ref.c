@@ -1,5 +1,5 @@
 /* bench/alien_os/desktop_c_ref.c -- Exact C11 -O3 comparison twin for AlienOS Desktop Shell
- * composite/blend, strip self-check, Root 6 commit and hit-test kernels (Section 11.1).
+ * composite/blend, strip self-check, and 29-arg Root 6 commit kernel (Section 11.1).
  * Compile: gcc -O3 -std=c11 bench/alien_os/desktop_c_ref.c -o /tmp/desktop_c_ref
  */
 #define _POSIX_C_SOURCE 200809L
@@ -20,12 +20,54 @@ static int cmp_u64(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
-static void fill_rect_opaque(uint8_t *fb, int fw, int fh, int x0, int y0, int w, int h, uint32_t rgba) {
-  if (x0 < 0) { w += x0; x0 = 0; }
-  if (y0 < 0) { h += y0; y0 = 0; }
-  if (x0 + w > fw) w = fw - x0;
-  if (y0 + h > fh) h = fh - y0;
+/* Exact 95-entry 5x8->8x16 glyph bitmap table from lib/os_ui_font.aln (ASCII 0x20..0x7e). */
+static const uint64_t k_font_bits[95] = {
+  0ULL, 141872464000ULL, 354334801920ULL, 377229770048ULL, 154231044224ULL,
+  887049440352ULL, 432068479392ULL, 141733920768ULL, 73291534400ULL, 279242150144ULL,
+  5014982656ULL, 4461826048ULL, 4232ULL, 32505856ULL, 128ULL,
+  36578796032ULL, 499950339520ULL, 150462403008ULL, 499325740000ULL, 1031914162112ULL,
+  75517364288ULL, 1083339490752ULL, 215317267904ULL, 1066297204992ULL, 499875628480ULL,
+  499876137344ULL, 134221824ULL, 134221960ULL, 73299923008ULL, 1041203200ULL,
+  279241101568ULL, 499325730944ULL, 500084490720ULL, 499893454368ULL, 1049648220096ULL,
+  499844138432ULL, 981988854656ULL, 1082900628448ULL, 1082900627968ULL, 499851511264ULL,
+  602972669472ULL, 485469852096ULL, 242734942592ULL, 604139833888ULL, 567489872864ULL,
+  613833819680ULL, 611684238880ULL, 499878774208ULL, 1049648185856ULL, 499878906272ULL,
+  1049648319008ULL, 533127530432ULL, 1069585404032ULL, 602957989312ULL, 602957981824ULL,
+  602962318656ULL, 602709247520ULL, 602709037184ULL, 1066297213920ULL, 489903366592ULL,
+  558618445856ULL, 483253094848ULL, 148746797056ULL, 992ULL, 279172874240ULL,
+  471320032ULL, 567960717248ULL, 520634848ULL, 35955197408ULL, 488620512ULL,
+  216120172800ULL, 521714734ULL, 567960716832ULL, 137845936576ULL, 68922968652ULL,
+  567561441856ULL, 416750375360ULL, 895145632ULL, 1025033760ULL, 488162752ULL,
+  1025047056ULL, 521714721ULL, 764953088ULL, 520554432ULL, 284416025792ULL,
+  588828064ULL, 588818560ULL, 588961088ULL, 581052960ULL, 588823598ULL,
+  1042424800ULL, 107533701216ULL, 141872468096ULL, 829066187520ULL, 324599808ULL
+};
+
+static inline uint8_t os_ui_font_row(uint8_t ch, int y) {
+  if (y < 0 || y >= 16) return 0;
+  int idx = (ch >= 32 && ch <= 126) ? (int)(ch - 32) : 31;
+  int r = y >> 1;
+  return (uint8_t)(((k_font_bits[idx] >> (5 * (7 - r))) & 31ULL) << 2);
+}
+
+static inline uint32_t pack_rgba(int r, int g, int b) {
+  return ((uint32_t)(r & 255) << 24) | ((uint32_t)(g & 255) << 16) |
+         ((uint32_t)(b & 255) << 8) | 255U;
+}
+
+static void fill_rect_clipped(uint8_t *fb, int fw, int fh, int x, int y, int w, int h,
+                              uint32_t rgba, int cx0, int cy0, int cx1, int cy1) {
   if (w <= 0 || h <= 0) return;
+  if (cx0 < 0) cx0 = 0;
+  if (cy0 < 0) cy0 = 0;
+  if (cx1 > fw) cx1 = fw;
+  if (cy1 > fh) cy1 = fh;
+  int x0 = x > cx0 ? x : cx0;
+  int y0 = y > cy0 ? y : cy0;
+  int x1 = x + w < cx1 ? x + w : cx1;
+  int y1 = y + h < cy1 ? y + h : cy1;
+  if (x1 <= x0 || y1 <= y0) return;
+  int rw = x1 - x0;
   uint8_t px[4] = {
     (uint8_t)((rgba >> 24) & 255U),
     (uint8_t)((rgba >> 16) & 255U),
@@ -33,13 +75,18 @@ static void fill_rect_opaque(uint8_t *fb, int fw, int fh, int x0, int y0, int w,
     255U
   };
   uint8_t *r0 = fb + ((size_t)y0 * fw + x0) * 4;
-  for (int i = 0; i < w; i++) memcpy(r0 + (size_t)i * 4, px, 4);
-  for (int y = y0 + 1; y < y0 + h; y++) {
-    memcpy(fb + ((size_t)y * fw + x0) * 4, r0, (size_t)w * 4);
+  for (int i = 0; i < rw; i++) memcpy(r0 + (size_t)i * 4, px, 4);
+  for (int ry = y0 + 1; ry < y1; ry++) {
+    memcpy(fb + ((size_t)ry * fw + x0) * 4, r0, (size_t)rw * 4);
   }
 }
 
-static void draw_glyph_str(uint8_t *fb, int fw, int fh, int x, int y, const char *s, uint32_t rgba) {
+static void draw_text_clipped(uint8_t *fb, int fw, int fh, int x, int y, const char *s,
+                              uint32_t rgba, int cx0, int cy0, int cx1, int cy1) {
+  if (cx0 < 0) cx0 = 0;
+  if (cy0 < 0) cy0 = 0;
+  if (cx1 > fw) cx1 = fw;
+  if (cy1 > fh) cy1 = fh;
   uint8_t px[4] = {
     (uint8_t)((rgba >> 24) & 255U),
     (uint8_t)((rgba >> 16) & 255U),
@@ -47,15 +94,17 @@ static void draw_glyph_str(uint8_t *fb, int fw, int fh, int x, int y, const char
     255U
   };
   for (int ci = 0; s[ci]; ci++) {
-    uint8_t ch = (uint8_t)s[ci];
     int gx = x + ci * 8;
-    if (gx >= fw) break;
+    if (gx >= cx1) break;
+    if (gx + 8 <= cx0) continue;
+    uint8_t ch = (uint8_t)s[ci];
     for (int row = 0; row < 16; row++) {
       int py = y + row;
-      if (py < 0 || py >= fh) continue;
-      uint8_t bits = (uint8_t)(((ch * 31U + (uint32_t)row * 17U) ^ 0x5AU) & 0x7EU);
+      if (py < cy0 || py >= cy1) continue;
+      uint8_t bits = os_ui_font_row(ch, row);
+      if (bits == 0) continue;
       for (int col = 0; col < 8; col++) {
-        if ((bits & (1U << (7 - col))) && gx + col >= 0 && gx + col < fw) {
+        if ((bits & (1U << (7 - col))) && gx + col >= cx0 && gx + col < cx1) {
           memcpy(fb + ((size_t)py * fw + (gx + col)) * 4, px, 4);
         }
       }
@@ -63,19 +112,40 @@ static void draw_glyph_str(uint8_t *fb, int fw, int fh, int x, int y, const char
   }
 }
 
+/* Exact match of lib/os_display_paint.aln os-paint-strip-scratch(1280, 40, st-strip, "12:00"). */
 static void render_strip_matched(uint8_t *buf, int w, int sh) {
-  /* Matched 1280x40 TCB strip: bg + Alien button + 3 indicator slots + badges + clock glyphs */
-  fill_rect_opaque(buf, w, sh, 0, 0, w, sh, 0x161b22ffU);
-  fill_rect_opaque(buf, w, sh, 0, sh - 1, w, 1, 0x30363dffU);
-  fill_rect_opaque(buf, w, sh, 4, 4, 88, sh - 8, 0x1f6febffU);
-  draw_glyph_str(buf, w, sh, 12, 12, "Alien", 0xf0f6fcffU);
-  draw_glyph_str(buf, w, sh, 108, 12, "AlienPic [app]", 0xe6edf3ffU);
-  int sx = w - 104 - 3 * 124;
-  fill_rect_opaque(buf, w, sh, sx, 4, 118, sh - 8, 0xda3633ffU);
-  draw_glyph_str(buf, w, sh, sx + 8, 12, "CAM:AlienPic", 0xffffffffU);
-  fill_rect_opaque(buf, w, sh, sx + 124, 4, 118, sh - 8, 0x21262dffU);
-  fill_rect_opaque(buf, w, sh, sx + 248, 4, 118, sh - 8, 0x21262dffU);
-  draw_glyph_str(buf, w, sh, w - 92, 12, "12:00", 0xc9d1d9ffU);
+  const int btn_w = 40;
+  const int slot_w = 136;
+  const int clock_w = 64;
+  const int lx = btn_w;
+  const int lw = w - (btn_w + 3 * slot_w + clock_w);
+  const int cx = w - clock_w;
+  fill_rect_clipped(buf, w, sh, 0, 0, w, sh, pack_rgba(18, 24, 34), 0, 0, w, sh);
+  fill_rect_clipped(buf, w, sh, 0, 0, btn_w, sh, pack_rgba(40, 90, 156), 0, 0, w, sh);
+  draw_text_clipped(buf, w, sh, 16, 12, "A", pack_rgba(255, 255, 255), 0, 0, w, sh);
+  draw_text_clipped(buf, w, sh, lx + 8, 3, "Keys: AlienPic", pack_rgba(248, 250, 255), lx, 0, lx + lw, sh);
+  draw_text_clipped(buf, w, sh, lx + 8, 21, "app", pack_rgba(164, 196, 238), lx, 0, lx + lw, sh);
+  /* Slot 0: active camera owned by AlienPic */
+  int sx0 = btn_w + lw;
+  fill_rect_clipped(buf, w, sh, sx0, 2, slot_w - 2, sh - 4, pack_rgba(186, 44, 44), sx0, 0, sx0 + slot_w, sh);
+  draw_text_clipped(buf, w, sh, sx0 + 4, 3, "C camera", pack_rgba(255, 255, 255), sx0, 0, sx0 + slot_w, sh);
+  draw_text_clipped(buf, w, sh, sx0 + 4, 21, "AlienPic", pack_rgba(255, 245, 224), sx0, 0, sx0 + slot_w, sh);
+  /* Slot 1 & 2: idle */
+  int sx1 = sx0 + slot_w;
+  fill_rect_clipped(buf, w, sh, sx1, 2, slot_w - 2, sh - 4, pack_rgba(26, 32, 42), sx1, 0, sx1 + slot_w, sh);
+  int sx2 = sx1 + slot_w;
+  fill_rect_clipped(buf, w, sh, sx2, 2, slot_w - 2, sh - 4, pack_rgba(26, 32, 42), sx2, 0, sx2 + slot_w, sh);
+  /* Clock */
+  draw_text_clipped(buf, w, sh, cx + 4, 12, "12:00", pack_rgba(210, 220, 236), cx, 0, w, sh);
+}
+
+/* Exact 52-bit FNV-1a digest matching paint/os-paint-fb-digest-fnv. */
+static uint64_t fnv_digest_52(const uint8_t *buf, size_t n) {
+  uint64_t h = 2166136261ULL;
+  for (size_t i = 0; i < n; i++) {
+    h = ((h ^ (uint64_t)buf[i]) * 16777619ULL) & 0x000FFFFFFFFFFFFFULL;
+  }
+  return h;
 }
 
 static void blit_opaque_2d(uint8_t *dst, int dw, int dx, int dy, const uint8_t *src, int sw, int w, int h) {
@@ -88,35 +158,84 @@ static void blit_opaque_2d(uint8_t *dst, int dw, int dx, int dy, const uint8_t *
 
 static volatile uint64_t g_sink = 0;
 
+static inline int in_range(int64_t x, int64_t lo, int64_t hi) {
+  return x >= lo && x <= hi;
+}
+
+/* Exact 29-argument Root 6 predicate from lib/os_ui_access.aln (os-ui-commit-allowed-core).
+ * Non-static + noinline prevents IPA-CP constant folding across call sites. */
 __attribute__((noinline))
-static int root6_commit_ok(int64_t live, int64_t boot, int64_t live_boot, int64_t owner, int64_t dom,
-                           int64_t gen, int64_t live_gen, int64_t rights, int64_t sinks,
-                           int64_t seq, int64_t last_seq, int64_t acked, int64_t cfg) {
-  return live == 1 && boot == live_boot && owner == dom && gen == live_gen &&
-         (rights & 1) == 1 && (sinks & 2) == 2 && seq > last_seq && acked == cfg;
+int root6_commit_ok(int64_t cap_active, int64_t tgt_dead, int64_t anc_alive,
+                    int64_t cap_boot, int64_t live_boot, int64_t cap_owner, int64_t caller_dom,
+                    int64_t cap_gen, int64_t caller_gen, int64_t cap_tgt_ep, int64_t live_tgt_ep,
+                    int64_t cap_slot_ep, int64_t live_slot_ep,
+                    int64_t cap_kind, int64_t rights, int64_t kind, int64_t layer, int64_t holder,
+                    int64_t frame_seq, int64_t last_seq, int64_t frame_bytes, int64_t max_frame_bytes,
+                    int64_t cap_sinks, int64_t dom_hwm, int64_t dom_fhwm, int64_t dom_sinks_ceil,
+                    int64_t quarantined, int64_t now_ms, int64_t lease_exp) {
+  const int64_t MAX_ID = 4503599627370495LL;
+  if (!in_range(cap_kind, 0, 5) || !in_range(rights, 0, 15)) return 0;
+  if (!in_range(kind, 0, 5) || !in_range(layer, 0, 4) || !in_range(holder, 0, 4)) return 0;
+  if (quarantined != 0 && quarantined != 1) return 0;
+  if (!in_range(frame_seq, 1, MAX_ID) || !in_range(last_seq, 0, MAX_ID)) return 0;
+  if (!in_range(max_frame_bytes, 1, 33177600) || !in_range(frame_bytes, 0, MAX_ID)) return 0;
+  if (!in_range(cap_sinks, 0, 63) || !in_range(dom_sinks_ceil, 0, 63)) return 0;
+  if (!in_range(dom_hwm, 0, 4) || !in_range(dom_fhwm, 0, 4)) return 0;
+  /* os-ui-lifecycle-ok */
+  if (cap_active != 1 || tgt_dead != 0 || anc_alive != 1) return 0;
+  if (!in_range(cap_boot, 1, MAX_ID) || cap_boot != live_boot) return 0;
+  if (!in_range(cap_owner, 1, MAX_ID) || cap_owner != caller_dom) return 0;
+  if (!in_range(cap_gen, 1, MAX_ID) || cap_gen != caller_gen) return 0;
+  if (!in_range(cap_tgt_ep, 1, MAX_ID) || cap_tgt_ep != live_tgt_ep) return 0;
+  if (!in_range(cap_slot_ep, 1, MAX_ID) || cap_slot_ep != live_slot_ep) return 0;
+  /* os-ui-lease-ok */
+  if (!in_range(now_ms, 0, MAX_ID) || !in_range(lease_exp, 0, MAX_ID)) return 0;
+  if (!(lease_exp == 0 || (now_ms >= 1 && now_ms <= lease_exp))) return 0;
+  if (cap_kind != 1 || (rights & 1) != 1) return 0;
+  /* os-ui-layer-allowed-core */
+  int layer_ok =
+    (kind == 0 && layer == 1 && holder == 3) ||
+    (kind == 1 && layer == 1 && (holder == 3 || holder == 4)) ||
+    (kind == 3 && layer == 1 && holder == 2) ||
+    (kind == 4 && layer == 3 && holder == 0) ||
+    (kind == 5 && (layer == 0 || layer == 2) && holder == 0);
+  if (!layer_ok || !(quarantined == 0 || holder == 0)) return 0;
+  if (quarantined != 0) return 0;
+  if (frame_seq <= last_seq) return 0;
+  if (frame_bytes < 1 || frame_bytes > max_frame_bytes) return 0;
+  return (cap_sinks & 2) == 2 && (dom_sinks_ceil & 2) == 2;
 }
 
 int main(void) {
-  const int W = 1280, H = 800, SH = 40;
+  const int W = 1280, H = 800, SH = 40, SURF100_H = H - SH - 4;
   const int ITERS = 60;
   uint8_t *fb = (uint8_t *)calloc((size_t)W * H * 4, 1);
   uint8_t *surf10 = (uint8_t *)malloc(400 * 256 * 4);
-  uint8_t *surf100 = (uint8_t *)malloc((size_t)W * (H - SH) * 4);
-  uint8_t *strip_ref = (uint8_t *)malloc((size_t)W * SH * 4);
+  uint8_t *surf100 = (uint8_t *)malloc((size_t)W * SURF100_H * 4);
+  uint8_t *strip_ref = (uint8_t *)calloc((size_t)W * SH * 4, 1);
   memset(surf10, 0x55, 400 * 256 * 4);
-  memset(surf100, 0x66, (size_t)W * (H - SH) * 4);
+  memset(surf100, 0x66, (size_t)W * SURF100_H * 4);
   render_strip_matched(strip_ref, W, SH);
+  uint64_t strip_fnv = fnv_digest_52(strip_ref, (size_t)W * SH * 4);
   memcpy(fb, strip_ref, (size_t)W * SH * 4);
 
-  /* 1. Root 6 commit decision (batch 100k per sample for clean timer resolution) */
+  /* 1. Root 6 commit decision (exact 29-arg predicate, mixed accept/reject, batch 100k per sample) */
   uint64_t r6[60];
   for (int i = 0; i < ITERS; i++) {
     uint64_t t0 = now_ns();
     uint64_t acc = 0;
+    int64_t b = 7 + (i & 1);
     for (int k = 0; k < 100000; k++) {
-      acc += (uint64_t)root6_commit_ok(1, 7, 7, 6, 6, 1, 1, 5, 2, k + 1, k, 1, 1);
+      int m = k & 3;
+      int64_t quar = (m == 1) ? 1 : 0;
+      int64_t sinks = (m == 2) ? 25 : 2;
+      acc += (uint64_t)root6_commit_ok(
+        1, 0, 1, b, b, 6, 6, 1, 1, 1, 1, 1, 1,
+        1, 5, 0, 1, 3, (int64_t)k + 1, (int64_t)k, 4096, 4096000,
+        sinks, 0, 0, 63, quar, 1000, 0);
     }
     uint64_t t1 = now_ns();
+    if (acc != 50000ULL) return 4;
     g_sink ^= acc;
     r6[i] = (t1 - t0) / 100000;
   }
@@ -129,25 +248,30 @@ int main(void) {
     uint64_t t0 = now_ns();
     blit_opaque_2d(fb, W, 80, 120, surf10, 400, 400, 256);
     uint64_t t1 = now_ns();
-    g_sink ^= fb[(i * 97) & 65535];
+    /* Anti-DCE: sample inside the damaged rect (x=80..479, y=120..375). */
+    g_sink ^= fb[((size_t)(120 + (i & 255)) * W + (80 + (i & 255))) * 4];
     c10[i] = t1 - t0;
   }
   qsort(c10, ITERS, sizeof(uint64_t), cmp_u64);
 
-  /* 3. Composite 1280x800 @ 100% full damage (contiguous memset + full-width memcpy + strip memcpy) */
+  /* 3. Composite 1280x800 @ 100% full damage (bg fill + 1280x756 surf + 1280x40 strip, 4 bg rows visible) */
   uint64_t c100[60];
   for (int i = 0; i < 5; i++) {
     memset(fb, 0x11, (size_t)W * H * 4);
-    memcpy(fb + (size_t)SH * W * 4, surf100, (size_t)W * (H - SH) * 4);
+    memcpy(fb + (size_t)SH * W * 4, surf100, (size_t)W * SURF100_H * 4);
     memcpy(fb, strip_ref, (size_t)W * SH * 4);
   }
   for (int i = 0; i < ITERS; i++) {
     uint64_t t0 = now_ns();
     memset(fb, 0x11, (size_t)W * H * 4);
-    memcpy(fb + (size_t)SH * W * 4, surf100, (size_t)W * (H - SH) * 4);
+    memcpy(fb + (size_t)SH * W * 4, surf100, (size_t)W * SURF100_H * 4);
     memcpy(fb, strip_ref, (size_t)W * SH * 4);
     uint64_t t1 = now_ns();
-    g_sink ^= fb[(i * 131) & 65535];
+    uint8_t b_strip = fb[0];
+    uint8_t b_surf = fb[(size_t)SH * W * 4];
+    uint8_t b_bg = fb[(size_t)W * H * 4 - 1];
+    if (b_strip != strip_ref[0] || b_surf != 0x66 || b_bg != 0x11) return 5;
+    g_sink ^= (uint64_t)b_strip ^ ((uint64_t)b_surf << 8) ^ ((uint64_t)b_bg << 16);
     c100[i] = t1 - t0;
   }
   qsort(c100, ITERS, sizeof(uint64_t), cmp_u64);
@@ -158,7 +282,7 @@ int main(void) {
   for (int i = 0; i < 5; i++) {
     uint8_t *sc = (uint8_t *)calloc((size_t)W * SH * 4, 1);
     render_strip_matched(sc, W, SH);
-    g_sink ^= (uint64_t)(memcmp(fb, sc, (size_t)W * SH * 4) == 0);
+    if (memcmp(fb, sc, (size_t)W * SH * 4) != 0) return 2;
     free(sc);
   }
   for (int i = 0; i < ITERS; i++) {
@@ -168,6 +292,7 @@ int main(void) {
     int eq = memcmp(fb, sc, (size_t)W * SH * 4) == 0;
     free(sc);
     uint64_t t1 = now_ns();
+    if (!eq) return 3;
     g_sink ^= (uint64_t)eq;
     st[i] = t1 - t0;
   }
@@ -176,11 +301,13 @@ int main(void) {
   printf("{\"root6_ns\":{\"p50\":%llu,\"p99\":%llu},"
          "\"comp10_us\":{\"p50\":%.2f,\"p99\":%.2f},"
          "\"comp100_us\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"strip_us\":{\"p50\":%.2f,\"p99\":%.2f}}\n",
+         "\"strip_us\":{\"p50\":%.2f,\"p99\":%.2f},"
+         "\"strip_fnv\":%llu}\n",
          (unsigned long long)r6[ITERS / 2], (unsigned long long)r6[ITERS - 1],
          c10[ITERS / 2] / 1000.0, c10[ITERS - 1] / 1000.0,
          c100[ITERS / 2] / 1000.0, c100[ITERS - 1] / 1000.0,
-         st[ITERS / 2] / 1000.0, st[ITERS - 1] / 1000.0);
+         st[ITERS / 2] / 1000.0, st[ITERS - 1] / 1000.0,
+         (unsigned long long)strip_fnv);
   free(fb); free(surf10); free(surf100); free(strip_ref);
   return 0;
 }

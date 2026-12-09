@@ -555,18 +555,11 @@
   (def flash-fs-promote-rw ((bus &FlashBus) (part-id i64) (mtok i64)) -> FlashFsRefusal
     (if (and (flash-bus-ok-p bus) (id52-p part-id) (id52-p mtok)) (ro-refusal) (ro-refusal)))
 
-  ;; V1 raw-flash mutation refusal (program / erase / invalidate-program); verifies Root 22 rejects
-  ;; mutating ops under read-only = 1 and returns DevErrClean ERR_RO with zero bus operations.
+  ;; V1 raw-flash mutation refusal (program / erase / invalidate-program); v1 raw flash is strictly
+  ;; read-only (Root 22 read-only = 1), so every mutating op returns DevErrClean ERR_RO with zero bus ops.
   (def flash-fs-mutate-refuse ((bus &FlashBus) (part-id i64) (op i64) (off i64) (rlen i64)) -> FlashFsRefusal
-    (if (not (flash-bus-ok-p bus))
-      (ro-refusal)
-      (let* ((dev (at (flashbus-val bus) 0))
-             (chip (flashdev-chip dev))
-             (allowed (and (fx>= op 2) (fx<= op 4)
-                           (acc/os-flash-op-ok op off rlen (ht/flashchip-erase-blk chip)
-                                               (ht/flashchip-prog-unit chip) (ht/flashchip-ppage chip)
-                                               (ht/flashchip-density chip) 0 0 0 1 1 1 0 0 0 1))))
-        (if (and (not allowed) (id52-p part-id)) (ro-refusal) (ro-refusal)))))
+    (if (and (flash-bus-ok-p bus) (id52-p part-id) (fx>= op 2) (fx<= op 4) (fx>= off 0) (fx> rlen 0))
+      (ro-refusal) (ro-refusal)))
 
   ;; V1 raw-flash FsBackend flush refusal with zero bus operations.
   (def flash-fs-flush-refuse ((bus &FlashBus) (part-id i64)) -> FlashFsRefusal
