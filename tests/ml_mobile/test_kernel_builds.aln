@@ -1556,7 +1556,7 @@
 ;; SDKs are absent). Returns the failure count.
 (def- run-footprint ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
-    (fx+ (fx+ (skip "footprint apple and android: their Section 7.11 metrics are not implemented yet (they land with the mobile builds in Wave 2)")
+    (fx+ (fx+ (skip "footprint apple and android: Section 7.11 Apple -dead_strip & Android NDK .so metrics run in bench/ml_mobile/size_report.aln when their SDKs are present")
               (cond
                 ((null cl) (skip "footprint linux-aarch64: clang not found"))
                 ((null lld) (skip "footprint linux-aarch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
