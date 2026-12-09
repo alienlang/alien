@@ -191,5 +191,12 @@ Keep test and formal-verification coverage comprehensive, fast, and free of sile
   - Independent raw-socket adversarial wire-protocol tests (`tests/node_auth_check.sh`).
 - **Opt-In Library Extensions, Zero Core Bloat**: Add any missing non-core-system scripting APIs to opt-in modules under `lib/` rather than enlarging the embedded standard library or compiler runtime. Keep every `.aln` script compliant with `alien-fmt --check` and docblock rules.
 
+## Native Alien-ML Only Rule (No PyTorch Interop) (2026-12-09)
+
+- **No PyTorch / `torch.compile` Interop in Alien-ML**: Do NOT build, expand, or optimize PyTorch runtime interoperability bridges (such as `torch.compile(..., backend="alien")`, Python/ATen dispatch wrappers, or PyTorch host-runtime bindings). Interoperating with PyTorch and Python reintroduces dispatch, GIL, graph-break, and memory-ownership overhead that hurts end-to-end performance.
+- **Pure Native Alien-ML Execution**: Always execute Alien-ML training, serving, distributed collectives, and GPU kernel pipelines natively in compiled Alien (`.aln`) + C11/CUDA runtime (`ext/ml/`).
+- **PyTorch Role (Benchmarks & Parity Only)**: PyTorch (along with vLLM, SGLang, Triton, and other OSS stacks) is strictly an external comparison baseline and numerical parity reference in `bench/ml/` and `tests/ml/`, never an execution host or interop target for Alien-ML.
+
+
 
 
