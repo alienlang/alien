@@ -6,7 +6,8 @@
 ;;; across a row stripe striding by 8 rows/iter, accumulates db in registers, reduces across the
 ;;; 8 warps in 8 KiB static SMEM, and issues one red.global.add.f32 per output column from warp 0.
 ;;; Uses .cs streaming hints on g/yb/dy to reduce L2 cache eviction of x0/dx0, and caps grid.y at
-;;; 16 stripes for N >= 2048 or N < 1024 (14 for 1024 <= N < 2048) to bound atomic contention.
+;;; 16 stripes for N >= 2048 or N < 1024 (28 for 1024 <= N < 2048 at M >= 4096, 14 for smaller M)
+;;; to saturate 108 SMs while bounding atomic contention.
 ;;; Launch safety: traps fail-closed before any global/shared access or barrier on bad %ntid.x,
 ;;; invalid grid dims, M/N outside [1, 2^30-1], undersized p_*_len (64-bit mul.wide), or sub-element
 ;;; pointer misalignment. Unaligned N (N%8!=0) or 2B-aligned bases fall back to a scalar loop.
@@ -62,9 +63,13 @@
   (def dcn-tc-bwd-prep8w-grid-x ((n i64)) -> i64
     (let ((g (ceil-div n 256))) (if (fx< g 1) 1 g)))
 
-  ;; Grid Y for 8-warp backward prep (16 stripes for N >= 2048 give exact 128-row stripes at M = 2048; 14 for 1024 <= N < 2048, 16 for N < 1024).
+  ;; Grid Y for 8-warp backward prep (16 stripes for N >= 2048 give exact 128-row stripes at M = 2048;
+  ;; for 1024 <= N < 2048, uses 28 stripes at M >= 4096 for full 108-SM saturation and 14 for smaller M; 16 for N < 1024).
   (def dcn-tc-bwd-prep8w-grid-y ((m i64) (n i64)) -> i64
-    (let* ((cap (cond ((fx>= n 2048) 16) ((fx>= n 1024) 14) (t 16)))
+    (let* ((cap (cond ((fx>= n 2048) 16)
+                      ((and (fx>= n 1024) (fx>= m 4096)) 28)
+                      ((fx>= n 1024) 14)
+                      (t 16)))
            (step (cond ((fx>= n 2048) 64) ((fx>= n 1024) 128) (t 32)))
            (g (ceil-div m step)))
       (cond ((fx> g cap) cap) ((fx< g 1) 1) (t g))))
