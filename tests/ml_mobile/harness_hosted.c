@@ -105,6 +105,10 @@ void *hx_guarded_lead(size_t bytes) {
     return base + pg;
 }
 
+void *hx_alloc_untyped(size_t bytes) {
+    return hx_guarded(bytes);
+}
+
 unsigned long hx_getauxval(unsigned long type) {
 #if defined(__linux__)
     return getauxval(type);

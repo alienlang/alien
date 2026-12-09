@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_vboot_test.aln -- AlienOS boot control (AOSC): codec, scan, selection, BCB-RESET, steps and crash cuts
 ;;;
-;;; Verifies lib/os_boot_ctl.aln (track bpk-3, docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 6.2 step 7, 7.2, 7.4
-;;; and Appendix B.7):
+;;; Verifies lib/os_boot_ctl.aln, lib/os_keystore_be.aln and lib/os_keystore_sim.aln (track bpk-3,
+;;; docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 6.2 step 7, 6.6, 7.2, 7.3, 7.4, 7.5, 8.1, 8.6 and Appendix B.7):
 ;;;   1. Appendix C items 10 and 18: the demo record and the reset record decode, re-encode byte for byte and carry
 ;;;      their CRCs; R_c computed from the demo envelopes equals item 18, its Stage 1 step 7 successor equals the item
 ;;;      18 successor, and the flag-only mutation is not a legal successor.
@@ -11,17 +11,27 @@
 ;;;      either or both blocks, row 1 overriding the bit-2 trigger), and the predecessor check.
 ;;;   4. The record transitions of Stage 1 step 7, W1, W3, C2 and C5: no-ops, refusals and bit 3.
 ;;;   5. The publication and reset plans (the bit-2 R_c publication included) run on a simulated two-block medium
-;;;      with a volatile write cache: cut before every operation (cache dropped or drained, the cut operation torn,
-;;;      an erase that keeps arbitrary old slots) and with every flush or readback failing: every outcome leaves a
-;;;      medium whose next scan selects the predecessor or the new record (a reset may also leave an old record or a
-;;;      reset selectable), commit evidence implies the new record is selected, and a complete run is DURABLE-DUAL.
-;;;   6. The exact op shapes of every plan (normal publication, rollover Steps 1 to 4 with the peer sync, the
-;;;      post-commit re-classification, BCB-RESET) and the commit-evidence boundaries.
+;;;      with a volatile write cache: cut before every operation (cache dropped or drained in every subset, the cut
+;;;      operation torn, an erase that keeps arbitrary old slots) and with every flush or readback failing.
+;;;   6. The exact op shapes of every plan and the commit-evidence boundaries.
+;;;   7. Shared AlienFS NOR fault-injection fixture (os_fs_log SimMedia): BootBackend execution wrappers over erase
+;;;      blocks 4 and 5 co-located with AlienFS AOSB on blocks 0 and 1 (rollover, write-not-issued, write-partial,
+;;;      erase-interrupted, flush-fault, read-ecc/UNKNOWN peer latch, programmed-0xFF, read-only T0/T1 restriction).
+;;;   8. FloorPort single-step sequencing (Section 7.3, Root 9, N_STEP pacing, usable-bound ERR_LIMIT, read-only
+;;;      ERR_NOSYS, indeterminate freeze & reboot reconciliation, corrupt readback refusal).
+;;;   9. Anchor-copy planner (Section 7.4: reserving rotation priority and all 8 rows of the R0/W0 decision table).
+;;;  10. os_keystore_be & os_keystore_sim (Sections 6.6, 7.3, 8.1, 8.6): exhaustive writer-table matrix across all
+;;;      counters, records and boot modes, root-secret/close-root, 64-bit unsigned counter math, freshness prepare/
+;;;      commit and indeterminate-applied vs indeterminate-not-applied reboot reconciliation.
 
 (import str :as s)
 (import result :as res)
 (import os_boot_access :as ba)
 (import os_boot_ctl :as ctl)
+(import os_keystore_be :as be)
+(import os_keystore_sim :as sim)
+(import os_fs_wire :as fw)
+(import os_fs_log :as fl)
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -882,14 +892,872 @@
                 "commit evidence requires completed tag-1 readbacks (empty plan and predecessor readback give 0; PUB-DUAL needs both mirrors and every op)" t)))))
 
 ;; ---------------------------------------------------------------------------
+;; 7. Shared AlienFS NOR fault-injection fixture and BootBackend execution (Sections 7.1, 7.2)
+;; ---------------------------------------------------------------------------
+
+;; Promote a fresh AlienFS NOR SimMedia (16 erase blocks of 4096 B, prog-unit 1024 B, 4 slots/block).
+(def- mk-nor-media ((fsb fw/FsBackend) (sz i64)) -> any
+  (let* ((sm0 (fl/os-fs-make-sim-media sz)) (ro ((fw/fsbackend-open-ro fsb) sm0)) (pr (res/ok-val (cdr ro)))
+         (wit (res/ok-val (fl/os-fs-compute-mount-witness fsb (car ro) nil)))
+         (pm ((fw/fsbackend-promote-rw fsb) (car ro) (car pr) (cdr pr) wit)))
+    (car pm)))
+
+;; Wrap an AlienFS FsBackend into a BootBackend placing AOSC on erase blocks 4 and 5 (off0=16384, off1=20480),
+;; co-located with AlienFS AOSB on blocks 0 and 1 (Section 7.1: log_start >= 6 * erase_blk). Rejects misaligned offsets
+;; before converting to a block index.
+(def- boot-over-fs ((fsb fw/FsBackend) (writable bool) (ev-ok bool)) -> ctl/BootBackend
+  (let* ((eb (fw/fsbackend-erase-block-size fsb)) (pu (fw/fsbackend-prog-unit fsb))
+         (g (ctl/make-bootgeom eb pu (fx/ eb pu) (fx* 4 eb) (fx* 5 eb))))
+    (ctl/make-bootbackend g pu 255 writable ev-ok (fw/fsbackend-read-slice fsb) (fw/fsbackend-write-slice fsb)
+                          (lambda ((st any) (off i64)) -> (pair any (res/Result bool str))
+                            (if (not (fx= (fxmod off eb) 0))
+                                (cons st (res/Err "ERR_ARG: erase offset misaligned to erase block"))
+                              ((fw/fsbackend-erase-block fsb) st (fx/ off eb))))
+                          (fw/fsbackend-is-range-blank fsb) (fw/fsbackend-flush fsb))))
+
+;; Execute n consecutive step 7/C2 publications on NOR backend bbe starting from (st, cur); returns (ok . (st . cur)).
+(def- nor-cycle ((bbe ctl/BootBackend) (st any) (cur ctl/BootControl) (n i64)) -> (pair bool (pair any ctl/BootControl))
+  (if (fx<= n 0)
+      (cons t (cons st cur))
+    (let* ((p (if (fx> (ctl/bootcontrol-tries-a cur) 1) (ctl/bpk-publish-step7 cur 0 nil nil t) (ctl/bpk-pub-c2-confirm cur 0 3 nil)))
+           (r (ctl/bpk-exec-publish bbe st cur p (fx> (ctl/bootcontrol-tries-a cur) 1) nil)))
+      (if (and (fx= (ctl/execresult-outcome r) (ctl/BPK-EXEC-DUAL)) (not (ctl/execresult-frozen r)))
+          (nor-cycle bbe (ctl/execresult-state r) (ctl/execresult-record r) (fx- n 1))
+        (cons nil (cons (ctl/execresult-state r) cur))))))
+
+;; Co-located AlienFS AOSB (blocks 0..1) + AOSC (blocks 4..5) on one SimMedia NOR backend, with rollover.
+(def- test-nor-colocated ((fsb fw/FsBackend) (bbe ctl/BootBackend)) -> bool !io
+  (let* ((sm0 (mk-nor-media fsb 131072)) (u16 (fill 170 16))
+         (sb1 (fw/make-superblock 1 1 1 0 0 24576 106496 24576 24576 4096 1 u16 16384 1024))
+         (sb2 (fw/make-superblock 1 1 2 0 0 24576 106496 24576 24576 4096 1 u16 16384 1024))
+         (a1 (fl/os-fs-publish-aosb fsb sm0 sb1)) (sm1 (car a1))
+         (aosb-pre (sub (fw/simmedia-bytes sm1) 0 8192))
+         (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope nil (fill 0 32) 0 0 nil))
+         (r0 (ctl/bpk-exec-reset bbe sm1 ea eb nil)) (sm2 (ctl/execresult-state r0)) (rc (ctl/execresult-record r0))
+         (r1 (ctl/bpk-exec-publish bbe sm2 rc (ctl/bpk-publish-step7 rc 0 nil nil nil) nil nil))
+         (r2 (ctl/bpk-exec-publish bbe (ctl/execresult-state r1) (ctl/execresult-record r1)
+                                   (ctl/bpk-pub-c2-confirm (ctl/execresult-record r1) 0 3 nil) nil nil))
+         (cyc (nor-cycle bbe (ctl/execresult-state r2) (ctl/execresult-record r2) 6))
+         (sm3 (car (cdr cyc))) (last (cdr (cdr cyc)))
+         (aosc-pre (sub (fw/simmedia-bytes sm3) 16384 24576))
+         (a2 (fl/os-fs-publish-aosb fsb sm3 sb2)) (sm4 (car a2))
+         (snap (ctl/bpk-exec-scan bbe sm4)) (fs-scan (fl/os-fs-scan-superblocks fsb sm4)))
+    (all-p
+     (list (chk (and (ctl/bpk-backend-ok-p bbe) (fx= (car (cdr a1)) (fw/FS-AOSB-OK)) (fx= (ctl/execresult-outcome r0) (ctl/BPK-EXEC-DUAL)))
+                "shared NOR backend: AlienFS AOSB on blocks 0..1 and AOSC BCB-RESET on blocks 4..5 both succeed" t)
+           (chk (and (fx= (ctl/execresult-outcome r1) (ctl/BPK-EXEC-DUAL)) (fx= (ctl/execresult-outcome r2) (ctl/BPK-EXEC-DUAL)) (car cyc)
+                     (fx>= (fw/simmedia-erase-count sm3) 4))
+                "shared NOR backend: 8 consecutive AOSC publications drive real NOR rollover on blocks 4 and 5" t)
+           (chk (and (equal (sub (fw/simmedia-bytes sm3) 0 8192) aosb-pre) (equal (sub (fw/simmedia-bytes sm4) 16384 24576) aosc-pre)
+                     (fx= (car (cdr a2)) (fw/FS-AOSB-OK)) (fx= (fw/mountscanresult-row fs-scan) (fw/FS-ROW-CLEAN))
+                     (sel-is-p (ctl/scansnap-sel snap) 3 (ctl/BPK-SEL-DURABLE-DUAL) 2 nil last))
+                "shared NOR backend: AOSC rollover never touches AlienFS blocks 0..1, and AlienFS AOSB never disturbs AOSC blocks 4..5" t)))))
+
+;; Shared AlienFS SimMedia fault injection against BootBackend execution wrappers (write/flush/erase/ECC/RO).
+(def- test-nor-faults ((fsb fw/FsBackend) (bbe ctl/BootBackend)) -> bool !io
+  (let* ((sm0 (mk-nor-media fsb 131072)) (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope nil (fill 0 32) 0 0 nil))
+         (r0 (ctl/bpk-exec-reset bbe sm0 ea eb nil)) (sm1 (ctl/execresult-state r0)) (rc (ctl/execresult-record r0))
+         ;; sm-app has 2 slots used (2 blanks left -> normal append: op 0 write, op 1 flush, op 2 write, op 3 flush)
+         (r1 (ctl/bpk-exec-publish bbe sm1 rc (ctl/bpk-publish-step7 rc 0 nil nil nil) nil nil))
+         (sm-app (ctl/execresult-state r1)) (cur1 (ctl/execresult-record r1))
+         (p-c2 (ctl/bpk-pub-c2-confirm cur1 0 3 nil)) (nxt1 (ctl/pub-record p-c2))
+         ;; sm-roll has 3 slots used (1 blank left -> rollover: op 0 flush, op 1 erase)
+         (r2 (ctl/bpk-exec-publish bbe sm-app cur1 p-c2 nil nil))
+         (sm-roll (ctl/execresult-state r2)) (cur2 (ctl/execresult-record r2))
+         (p-roll (ctl/bpk-publish-step7 cur2 0 nil nil t)) (nxt2 (ctl/pub-record p-roll))
+         ;; 1. write-not-issued on first mirror -> PUB-NONE, frozen=t
+         (f1 (ctl/bpk-exec-publish bbe (fl/os-fs-sim-set-fault sm-app "write-not-issued" 0) cur1 p-c2 nil nil))
+         ;; 2. write-partial on first mirror: on 1024 B stride (half=512 >= 128), PUB-NONE & frozen=t, reboot selects cur1 or nxt1;
+         ;;    on 128 B stride (half=64 < 128), truly torn AOSC record (INVALID) so reboot MUST select cur1!
+         (f2 (ctl/bpk-exec-publish bbe (fl/os-fs-sim-set-fault sm-app "write-partial" 0) cur1 p-c2 nil nil))
+         (s2 (ctl/bpk-exec-scan bbe (fl/os-fs-sim-clear-fault (ctl/execresult-state f2))))
+         (fsb128 (fl/os-fs-make-nor-backend 4096 128 131072 t))
+         (be128 (ctl/make-bootbackend (ctl/make-bootgeom 4096 128 4 16384 20480) 128 255 t t
+                                      (fw/fsbackend-read-slice fsb128) (fw/fsbackend-write-slice fsb128)
+                                      (lambda ((st any) (off i64)) -> (pair any (res/Result bool str))
+                                        ((fw/fsbackend-erase-block fsb128) st (fx/ off 4096)))
+                                      (fw/fsbackend-is-range-blank fsb128) (fw/fsbackend-flush fsb128)))
+         (r128 (ctl/bpk-exec-reset be128 (mk-nor-media fsb128 131072) ea eb nil))
+         (sm128 (ctl/execresult-state r128)) (rc128 (ctl/execresult-record r128))
+         (f2t (ctl/bpk-exec-publish be128 (fl/os-fs-sim-set-fault sm128 "write-partial" 0) rc128
+                                    (ctl/bpk-publish-step7 rc128 0 nil nil nil) nil nil))
+         (s2t (ctl/bpk-exec-scan be128 (fl/os-fs-sim-clear-fault (ctl/execresult-state f2t))))
+         ;; 3. write-partial on second mirror (op 2) & flush-fail on first mirror (op 1)
+         (f3 (ctl/bpk-exec-publish bbe (fl/os-fs-sim-set-fault sm-app "write-partial" 2) cur1 p-c2 nil nil))
+         (s3 (ctl/bpk-exec-scan bbe (fl/os-fs-sim-clear-fault (ctl/execresult-state f3))))
+         (f-fl (ctl/bpk-exec-publish bbe (fl/os-fs-sim-set-fault sm-app "flush-fail" 1) cur1 p-c2 nil nil))
+         (sm-fl (fl/os-fs-sim-clear-fault (ctl/execresult-state f-fl)))
+         (s-fl (ctl/bpk-exec-scan bbe sm-fl))
+         ;; Valid next publication over the visible successor nxt1: blocked with 0 mutations when frozen=t, succeeds without latch!
+         (p-over-nxt (ctl/bpk-publish-step7 nxt1 0 nil nil t))
+         (f-fl-retry (ctl/bpk-exec-publish bbe sm-fl nxt1 p-over-nxt t (ctl/execresult-frozen f-fl)))
+         (f-fl-ctrl (ctl/bpk-exec-publish bbe sm-fl nxt1 p-over-nxt t nil))
+         ;; 4. ECC read fault on block 5 (4096 B at offset 20480) -> Row 1 restricted routing by block 4 and writes refused
+         (f4-sm (fl/os-fs-sim-add-ecc-range sm-app 20480 4096))
+         (f4-scan (ctl/bpk-exec-scan bbe f4-sm))
+         (f4-pub (ctl/bpk-exec-publish bbe f4-sm cur1 p-c2 nil nil))
+         ;; 5. erase-interrupted during rollover (op 1) -> PUB-NONE, frozen=t, peer still pins cur2
+         (f5 (ctl/bpk-exec-publish bbe (fl/os-fs-sim-set-fault sm-roll "erase-interrupted" 1) cur2 p-roll t nil))
+         (s5 (ctl/bpk-exec-scan bbe (fl/os-fs-sim-clear-fault (ctl/execresult-state f5))))
+         ;; 6. programmed all-0xFF unit on next blank slot of sm-app -> NOT blank, triggers rollover cleanly
+         (sm-ff (fl/os-fs-sim-mark-programmed-ff sm-app 18432 1024 1024))
+         (f6 (ctl/bpk-exec-publish bbe sm-ff cur1 p-c2 nil nil))
+         ;; 7. read-only backend (T0/T1 without physical blank certificate!), misaligned geometry, no-op checks & bad-field publish
+         (be-ro (ctl/make-bootbackend (ctl/bootbackend-geom bbe) 1024 255 nil nil (fw/fsbackend-read-slice fsb)
+                                      (fw/fsbackend-write-slice fsb) (ctl/bootbackend-erase-block bbe)
+                                      (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
+                                        (res/Err "ERR_NOSYS: T0/T1 has no physical blank certificate"))
+                                      (fw/fsbackend-flush fsb)))
+         (be-noev (boot-over-fs fsb t nil))
+         (be-mis (ctl/make-bootbackend (ctl/make-bootgeom 4096 1024 4 17408 24576) 1024 255 t t
+                                       (fw/fsbackend-read-slice fsb) (fw/fsbackend-write-slice fsb)
+                                       (ctl/bootbackend-erase-block bbe) (fw/fsbackend-is-range-blank fsb) (fw/fsbackend-flush fsb)))
+         (s-ro (ctl/bpk-exec-scan be-ro sm-roll))
+         ;; Read-only padding-only non-erased byte (slot 3 of block 4 at 19456+200) -> INVALID (not BLANK); padding-only ECC (44 B inside block 4) -> block 4 UNKNOWN, block 5 VALID
+         (s-ro-pad (ctl/bpk-exec-scan-block be-ro (fl/os-fs-sim-corrupt-slice sm-roll 19656 (fill 0 16)) 0))
+         (s-ro-pecc (ctl/bpk-exec-scan be-ro (fl/os-fs-sim-add-ecc-range sm-roll 19656 44)))
+         (f-ro (ctl/bpk-exec-publish be-ro sm-roll cur2 p-roll t nil))
+         (f-noev (ctl/bpk-exec-publish be-noev sm-roll cur2 p-roll t nil))
+         (f-ref (ctl/bpk-exec-publish bbe sm-roll cur2 (ctl/make-pub (ctl/BPK-PUB-REFUSED) (ctl/bpk-no-record)) t nil))
+         (f-inv (ctl/bpk-exec-publish bbe sm-roll cur2 (ctl/bpk-publish-step7 cur2 9 nil nil t) t nil))
+         (f-noop (ctl/bpk-exec-publish bbe sm-roll cur2 (ctl/bpk-pub-c2-confirm cur2 0 3 t) t nil))
+         (f-noop-stale (ctl/bpk-exec-publish bbe sm-roll cur1 (ctl/make-pub (ctl/BPK-PUB-NOOP) (ctl/bpk-no-record)) t nil))
+         (f-noop-ro-stale (ctl/bpk-exec-publish be-ro sm-roll cur1 (ctl/make-pub (ctl/BPK-PUB-NOOP) (ctl/bpk-no-record)) t nil))
+         (f-noop-unk (ctl/bpk-exec-publish bbe f4-sm cur1 (ctl/make-pub (ctl/BPK-PUB-NOOP) (ctl/bpk-no-record)) t nil))
+         (bad-rec (ctl/make-bootcontrol 65536 (fx+ (ctl/bootcontrol-bcb-seq cur2) 1) (fx+ (ctl/bootcontrol-boot-seq cur2) 1) 0 2 2 0 0
+                                        (ctl/bootcontrol-release-a cur2) (fill 0 32) 1 0 1 0))
+         (f-badf (ctl/bpk-exec-publish bbe sm-roll cur2 (ctl/make-pub (ctl/BPK-PUB-WRITE) bad-rec) t nil)))
+    (all-p
+     (list (chk (and (fx= (ctl/execresult-outcome f1) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f1)
+                     (fx= (ctl/execresult-outcome f-fl) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f-fl)
+                     (same-p (ctl/selection-record (ctl/scansnap-sel s-fl)) nxt1)
+                     (fx= (ctl/execresult-outcome f-fl-retry) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f-fl-retry)
+                     (fx= (fw/simmedia-op-count (ctl/execresult-state f-fl-retry)) (fw/simmedia-op-count sm-fl))
+                     (fx= (ctl/execresult-outcome f-fl-ctrl) (ctl/BPK-EXEC-DUAL)))
+                "NOR flush-fail latches frozen even when successor is visible; valid retry over successor runs 0 ops under latch (succeeds without latch)" t)
+           (chk (and (fx= (ctl/execresult-outcome f2) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f2)
+                     (or (same-p (ctl/selection-record (ctl/scansnap-sel s2)) cur1)
+                         (same-p (ctl/selection-record (ctl/scansnap-sel s2)) nxt1))
+                     (fx= (ctl/execresult-outcome f2t) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f2t)
+                     (same-p (ctl/selection-record (ctl/scansnap-sel s2t)) rc128))
+                "NOR write-partial on first mirror latches frozen (1024 B selects cur or nxt; 128 B tears CRC and selects predecessor)" t)
+           (chk (and (fx= (ctl/execresult-outcome f3) (ctl/BPK-EXEC-SINGLE)) (not (ctl/execresult-frozen f3))
+                     (same-p (ctl/selection-record (ctl/scansnap-sel s3)) nxt1))
+                "NOR write-partial on second mirror yields PUB-SINGLE (readable peer) with committed record durable" t)
+           (chk (and (ctl/scansnap-frozen f4-scan) (fx= (ctl/selection-row (ctl/scansnap-sel f4-scan)) 1)
+                     (same-p (ctl/selection-record (ctl/scansnap-sel f4-scan)) cur1)
+                     (fx= (ctl/execresult-outcome f4-pub) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f4-pub))
+                "NOR ECC fault on block 5 yields Row 1 restricted routing by block 4 and refuses writes" t)
+           (chk (and (fx= (ctl/execresult-outcome f5) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f5)
+                     (same-p (ctl/selection-record (ctl/scansnap-sel s5)) cur2))
+                "NOR erase-interrupted during rollover leaves peer pinning predecessor cleanly" t)
+           (chk (and (fx= (ctl/execresult-outcome f6) (ctl/BPK-EXEC-DUAL)) (same-p (ctl/execresult-record f6) nxt1))
+                "NOR programmed-0xFF slot is rejected as non-blank by physical certificate and rolled over cleanly" t)
+           (chk (and (not (ctl/bpk-backend-ok-p be-mis)) (ctl/scansnap-frozen s-ro)
+                     (same-p (ctl/selection-record (ctl/scansnap-sel s-ro)) cur2)
+                     (fx= (car (ctl/bpk-slot-class (at-slot s-ro-pad 3))) (ctl/BPK-SL-INVALID))
+                     (fx= (ctl/selection-row (ctl/scansnap-sel s-ro-pecc)) 1)
+                     (fx= (ctl/blockscan-class (ctl/scansnap-b0 s-ro-pecc)) (ctl/BPK-BK-UNKNOWN))
+                     (fx= (ctl/blockscan-class (ctl/scansnap-b1 s-ro-pecc)) (ctl/BPK-BK-VALID))
+                     (fx= (ctl/execresult-outcome f-ro) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f-ro)
+                     (fx= (ctl/execresult-outcome f-noev) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f-noev)
+                     (fx= (ctl/execresult-outcome f-ref) (ctl/BPK-EXEC-NONE)) (not (ctl/execresult-frozen f-ref))
+                     (s/contains (ctl/execresult-err f-ref) "ERR_LIMIT")
+                     (fx= (ctl/execresult-outcome f-inv) (ctl/BPK-EXEC-NONE)) (s/contains (ctl/execresult-err f-inv) "ERR_ARG")
+                     (fx= (ctl/execresult-outcome f-noop) (ctl/BPK-EXEC-NOOP)) (fx= (ctl/execresult-done f-noop) 0)
+                     (fx= (ctl/execresult-outcome f-noop-stale) (ctl/BPK-EXEC-NONE)) (not (ctl/execresult-frozen f-noop-stale))
+                     (fx= (ctl/execresult-outcome f-noop-ro-stale) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f-noop-ro-stale)
+                     (fx= (ctl/execresult-outcome f-noop-unk) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen f-noop-unk)
+                     (fx= (ctl/execresult-outcome f-badf) (ctl/BPK-EXEC-NONE)) (not (ctl/execresult-frozen f-badf))
+                     (s/contains (ctl/execresult-err f-badf) "ERR_ARG"))
+                "read-only checks full stride (padding & padding-ECC), BPK-PUB-INVALID returns ERR_ARG, no-op checks live scan/predecessor" t)))))
+
+;; Direct PUB-SINGLE-FROZEN checks: peer turning UNKNOWN after ordinary mirror 0 commit, AND interrupted BCB-RESET
+;; after mirror 0 commits (both readable scan mismatch and second-mirror write/readback failure latch frozen = t).
+(def- test-nor-single-frozen ((fsb fw/FsBackend) (bbe ctl/BootBackend)) -> bool !io
+  (let* ((sm0 (mk-nor-media fsb 131072)) (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope nil (fill 0 32) 0 0 nil))
+         (r0 (ctl/bpk-exec-reset bbe sm0 ea eb nil)) (sm1 (ctl/execresult-state r0)) (rc (ctl/execresult-record r0))
+         (p1 (ctl/bpk-publish-step7 rc 0 nil nil nil)) (nxt (ctl/pub-record p1))
+         ;; 1. Ordinary pub: peer turns UNKNOWN via ECC on flush after mirror 0 commits
+         (be-ecc (ctl/make-bootbackend (ctl/bootbackend-geom bbe) 1024 255 t t (ctl/bootbackend-read-slice bbe)
+                                       (ctl/bootbackend-write-slice bbe) (ctl/bootbackend-erase-block bbe)
+                                       (ctl/bootbackend-is-range-blank bbe)
+                                       (lambda ((st any)) -> (pair any (res/Result bool str))
+                                         (let ((fr ((ctl/bootbackend-flush bbe) st)))
+                                           (cons (fl/os-fs-sim-add-ecc-range (car fr) 20480 4096) (cdr fr))))))
+         (res-ord (ctl/bpk-exec-publish be-ecc sm1 rc p1 nil nil))
+         ;; 2. Record-less BCB-RESET interrupted on block 1 write (op 6: erase0=0, flush0=1, write0=2, flush0=3, erase1=4, flush1=5, write1=6)
+         (res-rst-wr (ctl/bpk-exec-reset bbe (fl/os-fs-sim-set-fault sm0 "write-not-issued" 6) ea eb nil))
+         ;; 3. Record-less BCB-RESET where block 1 changes readably right after mirror 0 flushes -> scan stops & freezes!
+         (be-chg (ctl/make-bootbackend (ctl/bootbackend-geom bbe) 1024 255 t t (ctl/bootbackend-read-slice bbe)
+                                       (ctl/bootbackend-write-slice bbe) (ctl/bootbackend-erase-block bbe)
+                                       (ctl/bootbackend-is-range-blank bbe)
+                                       (lambda ((st any)) -> (pair any (res/Result bool str))
+                                         (let ((fr ((ctl/bootbackend-flush bbe) st)))
+                                           (if (fx= (fw/simmedia-op-count (car fr)) 4)
+                                               (cons (fl/os-fs-sim-corrupt-slice (car fr) 20480 (fill 1 128)) (cdr fr))
+                                             fr)))))
+         (res-rst-sc (ctl/bpk-exec-reset be-chg sm0 ea eb nil)))
+    (all-p
+     (list (chk (and (fx= (ctl/execresult-outcome res-ord) (ctl/BPK-EXEC-SINGLE-FROZEN)) (ctl/execresult-frozen res-ord)
+                     (same-p (ctl/execresult-record res-ord) nxt))
+                "peer turning UNKNOWN on post-commit scan yields PUB-SINGLE-FROZEN (first mirror committed, bcb_write_frozen latched)" t)
+           (chk (and (fx= (ctl/execresult-outcome res-rst-wr) (ctl/BPK-EXEC-SINGLE-FROZEN)) (ctl/execresult-frozen res-rst-wr)
+                     (same-p (ctl/execresult-record res-rst-wr) rc)
+                     (fx= (ctl/execresult-outcome res-rst-sc) (ctl/BPK-EXEC-SINGLE-FROZEN)) (ctl/execresult-frozen res-rst-sc)
+                     (same-p (ctl/execresult-record res-rst-sc) rc))
+                "interrupted BCB-RESET after mirror 0 commits (write failure or readable scan mismatch) keeps R_c evidence and latches frozen" t)
+           (test-nor-readback-faults fsb bbe)))))
+
+;; Real BootBackend executor readback faults: inject a read error AND a byte mismatch specifically at mirror 0's
+;; post-flush readback while keeping scans readable; assert no commit evidence, frozen=t, and no second-mirror write.
+(def- test-nor-readback-faults ((fsb fw/FsBackend) (bbe ctl/BootBackend)) -> bool !io
+  (let* ((sm0 (mk-nor-media fsb 131072)) (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope nil (fill 0 32) 0 0 nil))
+         (r0 (ctl/bpk-exec-reset bbe sm0 ea eb nil)) (sm1 (ctl/execresult-state r0)) (rc (ctl/execresult-record r0))
+         (p1 (ctl/bpk-publish-step7 rc 0 nil nil nil))
+         ;; On sm1 (slot 0 used, slot 1 blank at 17408 on blk 4, 21504 on blk 5), op-count starts at 8; mirror 0 write
+         ;; + flush advances op-count to 10, then post-flush readback reads offset 17408!
+         (base-oc (fw/simmedia-op-count sm1))
+         (be-rerr (ctl/make-bootbackend (ctl/bootbackend-geom bbe) 1024 255 t t
+                    (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
+                      (if (and (fx= off 17408) (fx= (fw/simmedia-op-count st) (fx+ base-oc 2)))
+                          (res/Err "ERR_IO: injected post-flush readback error")
+                        ((ctl/bootbackend-read-slice bbe) st off n)))
+                    (ctl/bootbackend-write-slice bbe) (ctl/bootbackend-erase-block bbe)
+                    (ctl/bootbackend-is-range-blank bbe) (ctl/bootbackend-flush bbe)))
+         (be-rmis (ctl/make-bootbackend (ctl/bootbackend-geom bbe) 1024 255 t t
+                    (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
+                      (let ((rd ((ctl/bootbackend-read-slice bbe) st off n)))
+                        (if (and (res/ok-p rd) (fx= off 17408) (fx= (fw/simmedia-op-count st) (fx+ base-oc 2)))
+                            (res/Ok (flip (res/ok-val rd) 40 1))
+                          rd)))
+                    (ctl/bootbackend-write-slice bbe) (ctl/bootbackend-erase-block bbe)
+                    (ctl/bootbackend-is-range-blank bbe) (ctl/bootbackend-flush bbe)))
+         (re (ctl/bpk-exec-publish be-rerr sm1 rc p1 nil nil))
+         (rm (ctl/bpk-exec-publish be-rmis sm1 rc p1 nil nil))
+         (b5-pre (sub (fw/simmedia-bytes sm1) 20480 24576))
+         (er-pre (fw/simmedia-erase-count sm1)))
+    (chk (and (fx= (ctl/execresult-outcome re) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen re) (fx= (ctl/execresult-done re) 4)
+              (equal (sub (fw/simmedia-bytes (ctl/execresult-state re)) 20480 24576) b5-pre)
+              (fx= (fw/simmedia-erase-count (ctl/execresult-state re)) er-pre)
+              (fx= (ctl/execresult-outcome rm) (ctl/BPK-EXEC-NONE)) (ctl/execresult-frozen rm) (fx= (ctl/execresult-done rm) 4)
+              (equal (sub (fw/simmedia-bytes (ctl/execresult-state rm)) 20480 24576) b5-pre)
+              (fx= (fw/simmedia-erase-count (ctl/execresult-state rm)) er-pre))
+         "BootBackend executor fails PUB-NONE + frozen=t with block 5 byte-identical and 0 erases on post-flush readback error or mismatch" t)))
+
+;; ---------------------------------------------------------------------------
+;; 8. FloorPort and single-step anti-rollback floor sequencing (Section 7.3)
+;; ---------------------------------------------------------------------------
+
+;; Adapt a KeystoreBackend counter to FloorPort with an injected per-step claim callback.
+(def- port-from-ks ((bk be/KeystoreBackend) (cid i64) (writer i64) (ub i64) (n-step i64)
+                    (claim (fn (any i64) ctl/PortRes))) -> ctl/FloorPort
+  (ctl/make-floorport t ub n-step claim
+                      (lambda ((st any)) -> ctl/PortRes
+                        (let ((r ((be/keystorebackend-counter-read bk) st cid)))
+                          (ctl/make-portres (be/beres-state r) (be/beres-status r) (be/beres-num r) (be/beres-err r))))
+                      (lambda ((st any)) -> ctl/PortRes
+                        (let ((r ((be/keystorebackend-counter-step bk) st writer cid)))
+                          (ctl/make-portres (be/beres-state r) (be/beres-status r) 0 (be/beres-err r))))))
+
+;; Always-live target claim (for baseline pacing/fault tests).
+(def- live-claim ((st any) (tgt i64)) -> ctl/PortRes
+  (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+
+;; Always-denied claim (unhealthy boot or non-GOOD slot).
+(def- denied-claim ((st any) (tgt i64)) -> ctl/PortRes
+  (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 "ERR_RIGHTS: health token or GOOD slot missing"))
+
+;; Confirm root closure, disable phEnable and latch from Stage 1 into runtime mode.
+(def- close-and-latch ((bk be/KeystoreBackend) (sm sim/SimKs) (mode i64)) -> sim/SimKs
+  (let* ((cl ((be/keystorebackend-close-root bk) sm))
+         (sm1 (sim/os-ks-sim-disable-ph (be/beres-state cl))))
+    (res/ok-val (sim/os-ks-sim-latch-mode sm1 mode))))
+
+;; Reboot simulator back through Stage 1 (confirming root closure and disabling phEnable) and latch into runtime mode.
+(def- reboot-to ((bk be/KeystoreBackend) (sm sim/SimKs) (mode i64)) -> sim/SimKs
+  (close-and-latch bk (sim/os-ks-sim-boot-reset sm) mode))
+
+;; Claim-counting FloorPort over (sim . claims-minted): verifies exact 1:1 claims per increment and 0 on no-step calls.
+(def- test-floor-claim-accounting ((bk be/KeystoreBackend) (sm sim/SimKs)) -> bool !io
+  (let* ((p-cnt (ctl/make-floorport t 10 2
+                  (lambda ((st any) (tgt i64)) -> ctl/PortRes
+                    (ctl/make-portres (cons (car st) (fx+ (cdr st) 1)) (ctl/BPK-PORT-OK) 0 ""))
+                  (lambda ((st any)) -> ctl/PortRes
+                    (let ((r ((be/keystorebackend-counter-read bk) (car st) (be/BE-CTR-REC-SVN))))
+                      (ctl/make-portres (cons (be/beres-state r) (cdr st)) (be/beres-status r) (be/beres-num r) (be/beres-err r))))
+                  (lambda ((st any)) -> ctl/PortRes
+                    (let ((r ((be/keystorebackend-counter-step bk) (car st) (be/BE-WRITER-VENDOR) (be/BE-CTR-REC-SVN))))
+                      (ctl/make-portres (cons (be/beres-state r) (cdr st)) (be/beres-status r) 0 (be/beres-err r))))))
+         (fs0 (ctl/make-floorstate 0 nil))
+         (r1 (ctl/bpk-floor-advance p-cnt (cons sm 0) fs0 3))
+         (st1 (ctl/floorresult-state r1))
+         ;; Exhausted N_STEP (used=2), exact equality (2==2), cur > target (2>1) must ALL mint 0 additional claims!
+         (r-exh (ctl/bpk-floor-advance p-cnt st1 (ctl/make-floorstate 2 nil) 3))
+         (r-eq (ctl/bpk-floor-advance p-cnt (ctl/floorresult-state r-exh) fs0 2))
+         (r-gt (ctl/bpk-floor-advance p-cnt (ctl/floorresult-state r-eq) fs0 1))
+         ;; Pre-dispatch clean refusal (val=0) charges 0 steps; post-dispatch clean non-application (val=1) charges 1 step!
+         (p-pre-cl (ctl/make-floorport t 10 2 live-claim
+                     (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+                     (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 "ERR_BUSY: pre-dispatch"))))
+         (p-post-cl (ctl/make-floorport t 10 2 live-claim
+                      (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+                      (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 1 "ERR_IO: issued, non-applied"))))
+         ;; Confirmed no-progress readback (val == old after OK step) charges 1 step and returns CLEAN without freezing!
+         (p-noprog (ctl/make-floorport t 10 2 live-claim
+                     (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+                     (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))))
+         (r-pre (ctl/bpk-floor-advance p-pre-cl sm fs0 2))
+         (r-post (ctl/bpk-floor-advance p-post-cl sm fs0 2))
+         (r-noprog (ctl/bpk-floor-advance p-noprog sm fs0 2)))
+    (chk (and (fx= (ctl/floorresult-steps r1) 2) (fx= (cdr st1) 2)
+              (fx= (cdr (ctl/floorresult-state r-exh)) 2) (fx= (cdr (ctl/floorresult-state r-eq)) 2)
+              (fx= (cdr (ctl/floorresult-state r-gt)) 2)
+              (fx= (ctl/floorresult-steps-used r-pre) 0) (fx= (ctl/floorresult-steps-used r-post) 1)
+              (fx= (ctl/floorresult-status r-noprog) (ctl/BPK-PORT-CLEAN)) (not (ctl/floorresult-frozen r-noprog))
+              (fx= (ctl/floorresult-steps-used r-noprog) 1))
+         "FloorPort mints 1 claim/increment (0 on no-step), charges 0 pre-dispatch / 1 issued CLEAN, and confirmed no-progress does not freeze" t)))
+
+;; FloorPort: per-step live claim invalidation, per-boot N_STEP budget, ub=0 ERR_LIMIT, cur > target ERR_CORRUPT,
+;; read-only ERR_NOSYS, post-step readback freeze, and BOTH INDET-APPLIED and INDET-NOOP reboot reconciliation.
+(def- test-floor-port () -> bool !io
+  (let* ((bk (sim/os-ks-sim-backend)) (hi-base (unhex "fcffffffffffffff")) (sat-base (unhex "ffffffffffffffff"))
+         (sm0 (close-and-latch bk
+                (res/ok-val (sim/os-ks-sim-provisioned (fill 1 32) "seed"
+                              (list hi-base (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero))
+                              (fill 2 64) (fill 3 32) (fill 4 68) (fill 5 36)))
+                (be/BE-MODE-VENDOR)))
+         (sm-sat (close-and-latch bk
+                   (res/ok-val (sim/os-ks-sim-provisioned (fill 1 32) "seed"
+                                 (list sat-base (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero))
+                                 (fill 2 64) (fill 3 32) (fill 4 68) (fill 5 36)))
+                   (be/BE-MODE-VENDOR)))
+         (ub1 (be/beres-num ((be/keystorebackend-counter-bound bk) sm0 (be/BE-CTR-SVN))))
+         (ub-sat (be/beres-num ((be/keystorebackend-counter-bound bk) sm-sat (be/BE-CTR-SVN))))
+         (p-svn (port-from-ks bk (be/BE-CTR-SVN) (be/BE-WRITER-VENDOR) ub1 2 live-claim))
+         (p-unh (port-from-ks bk (be/BE-CTR-SVN) (be/BE-WRITER-VENDOR) ub1 2 denied-claim))
+         (p-sat (port-from-ks bk (be/BE-CTR-SVN) (be/BE-WRITER-VENDOR) ub-sat 2 live-claim))
+         (p-rec (port-from-ks bk (be/BE-CTR-REC-SVN) (be/BE-WRITER-VENDOR) 100 3 live-claim))
+         (p-ro (ctl/bpk-make-ro-floor-port 2 100))
+         (fs0 (ctl/make-floorstate 0 nil))
+         ;; 1. Unhealthy denied; ub=0 & target > ub refused ERR_LIMIT before step 1
+         (r-unh (ctl/bpk-floor-advance p-unh sm0 fs0 2))
+         (r-lim (ctl/bpk-floor-advance p-svn sm0 fs0 4))
+         (r-sat (ctl/bpk-floor-advance p-sat sm-sat fs0 1))
+         ;; 2. Per-boot N_STEP=2: call 1 does 0->2 (BPK-PORT-PARTIAL, steps-used=2); same-boot call 2 does 0 steps; reboot finishes 2->3
+         (r-b1a (ctl/bpk-floor-advance p-svn sm0 fs0 3))
+         (fs1 (ctl/make-floorstate (ctl/floorresult-steps-used r-b1a) (ctl/floorresult-frozen r-b1a)))
+         (r-b1b (ctl/bpk-floor-advance p-svn (ctl/floorresult-state r-b1a) fs1 3))
+         (sm-boot2 (reboot-to bk (ctl/floorresult-state r-b1b) (be/BE-MODE-VENDOR)))
+         (r-b2 (ctl/bpk-floor-advance p-svn sm-boot2 fs0 3))
+         ;; Exact equality (3 == 3) is committed OK; cur > target (3 > 2) is ERR_CORRUPT
+         (r-eq (ctl/bpk-floor-advance p-svn (ctl/floorresult-state r-b2) fs0 3))
+         (r-gt (ctl/bpk-floor-advance p-svn (ctl/floorresult-state r-b2) fs0 2))
+         ;; 3. Claim invalidated between step 1 and step 2 (passes when cur==0, fails once cur>=1)
+         (p-inv (port-from-ks bk (be/BE-CTR-REC-SVN) (be/BE-WRITER-VENDOR) 100 3
+                              (lambda ((st any) (tgt i64)) -> ctl/PortRes
+                                (let ((cur (be/beres-num ((be/keystorebackend-counter-read bk) st (be/BE-CTR-REC-SVN)))))
+                                  (if (fx< cur 1) (ctl/make-portres st (ctl/BPK-PORT-OK) 0 "")
+                                    (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 "ERR_RIGHTS: claim revoked mid-loop"))))))
+         (r-inv (ctl/bpk-floor-advance p-inv sm-boot2 fs0 3))
+         ;; 4. Read-only port & n-step < 1
+         (r-ro1 (ctl/bpk-floor-advance p-ro sm0 fs0 2))
+         (r-ro2 (ctl/bpk-floor-advance p-ro sm0 fs0 3))
+         (r-zstep (ctl/bpk-floor-advance (port-from-ks bk (be/BE-CTR-REC-SVN) (be/BE-WRITER-VENDOR) 100 0 live-claim) sm-boot2 fs0 3))
+         ;; 5. Post-step readback failures freeze counter: clean readback fail after step 1, AND corrupt readback after step 1
+         (sm-pr-cl (sim/os-ks-sim-set-fault sm-boot2 "counter-read" (be/BE-CTR-REC-SVN) (sim/SIM-FAULT-CLEAN) 2))
+         (r-pr-cl (ctl/bpk-floor-advance p-rec sm-pr-cl fs0 3))
+         (sm-pr-cor (sim/os-ks-sim-set-fault sm-boot2 "counter-read" (be/BE-CTR-REC-SVN) (sim/SIM-FAULT-CORRUPT-READ) 2))
+         (r-pr-cor (ctl/bpk-floor-advance p-rec sm-pr-cor fs0 3))
+         ;; 6. INDET-APPLIED vs INDET-NOOP on counter-step + reboot reconciliation
+         (sm-ia (sim/os-ks-sim-set-fault sm-boot2 "counter-step" (be/BE-CTR-REC-SVN) (sim/SIM-FAULT-INDET-APPLIED) 1))
+         (r-ia (ctl/bpk-floor-advance p-rec sm-ia fs0 2))
+         (r-ia-frz (ctl/bpk-floor-advance p-rec (ctl/floorresult-state r-ia)
+                                          (ctl/make-floorstate (ctl/floorresult-steps-used r-ia) (ctl/floorresult-frozen r-ia)) 2))
+         (sm-ia-reb (reboot-to bk (ctl/floorresult-state r-ia) (be/BE-MODE-VENDOR)))
+         (r-ia-reb (ctl/bpk-floor-advance p-rec sm-ia-reb fs0 2))
+         (sm-in (sim/os-ks-sim-set-fault sm-boot2 "counter-step" (be/BE-CTR-REC-SVN) (sim/SIM-FAULT-INDET-NOOP) 1))
+         (r-in (ctl/bpk-floor-advance p-rec sm-in fs0 2))
+         (sm-in-reb (reboot-to bk (ctl/floorresult-state r-in) (be/BE-MODE-VENDOR)))
+         (v-in-reb (be/beres-num ((be/keystorebackend-counter-read bk) sm-in-reb (be/BE-CTR-REC-SVN)))))
+    (all-p
+     (list (test-floor-claim-accounting bk sm-boot2)
+           (chk (and (fx= ub1 3) (fx= ub-sat 0) (fx= (ctl/floorresult-status r-unh) (ctl/BPK-PORT-CLEAN))
+                     (s/contains (ctl/floorresult-err r-unh) "ERR_RIGHTS") (fx= (ctl/floorresult-steps r-unh) 0)
+                     (s/contains (ctl/floorresult-err r-lim) "ERR_LIMIT") (s/contains (ctl/floorresult-err r-sat) "ERR_LIMIT"))
+                "FloorPort refuses denied claim (ERR_RIGHTS), targets above ub and ub=0 saturated base (ERR_LIMIT) before step 1" t)
+           (chk (and (fx= (ctl/floorresult-status r-b1a) (ctl/BPK-PORT-PARTIAL)) (fx= (ctl/floorresult-floor r-b1a) 2)
+                     (fx= (ctl/floorresult-steps-used r-b1a) 2) (not (ctl/floorresult-committed r-b1a))
+                     (fx= (ctl/floorresult-status r-b1b) (ctl/BPK-PORT-PARTIAL)) (fx= (ctl/floorresult-steps r-b1b) 0)
+                     (fx= (ctl/floorresult-status r-b2) (ctl/BPK-PORT-OK)) (fx= (ctl/floorresult-floor r-b2) 3)
+                     (ctl/floorresult-committed r-b2) (fx= (ctl/floorresult-status r-eq) (ctl/BPK-PORT-OK)) (ctl/floorresult-committed r-eq)
+                     (fx= (ctl/floorresult-status r-gt) (ctl/BPK-PORT-CLEAN)) (s/contains (ctl/floorresult-err r-gt) "ERR_CORRUPT"))
+                "N_STEP returns BPK-PORT-PARTIAL until reboot; exact equality commits OK while cur > target fails ERR_CORRUPT" t)
+           (chk (and (fx= (ctl/floorresult-status r-inv) (ctl/BPK-PORT-CLEAN)) (fx= (ctl/floorresult-floor r-inv) 1)
+                     (fx= (ctl/floorresult-steps r-inv) 1) (not (ctl/floorresult-committed r-inv)) (not (ctl/floorresult-frozen r-inv)))
+                "claim invalidation between increments stops immediately before step 2 without freezing" t)
+           (chk (and (fx= (ctl/floorresult-status r-ro1) (ctl/BPK-PORT-OK)) (ctl/floorresult-committed r-ro1)
+                     (fx= (ctl/floorresult-status r-ro2) (ctl/BPK-PORT-CLEAN)) (s/contains (ctl/floorresult-err r-ro2) "ERR_NOSYS")
+                     (fx= (ctl/floorresult-status r-zstep) (ctl/BPK-PORT-CLEAN)) (s/contains (ctl/floorresult-err r-zstep) "ERR_ARG"))
+                "read-only FloorPort returns ERR_NOSYS when advance needed; writable n-step < 1 returns ERR_ARG" t)
+           (chk (and (fx= (ctl/floorresult-status r-pr-cl) (ctl/BPK-PORT-INDET)) (ctl/floorresult-frozen r-pr-cl)
+                     (fx= (ctl/floorresult-status r-pr-cor) (ctl/BPK-PORT-INDET)) (ctl/floorresult-frozen r-pr-cor)
+                     (s/contains (ctl/floorresult-err r-pr-cor) "ERR_CORRUPT"))
+                "any post-step readback error or out-of-range readback freezes the counter until next boot" t)
+           (chk (and (fx= (ctl/floorresult-status r-ia) (ctl/BPK-PORT-INDET)) (ctl/floorresult-frozen r-ia)
+                     (fx= (ctl/floorresult-status r-ia-frz) (ctl/BPK-PORT-INDET)) (ctl/floorresult-frozen r-ia-frz)
+                     (fx= (ctl/floorresult-status r-ia-reb) (ctl/BPK-PORT-OK)) (fx= (ctl/floorresult-floor r-ia-reb) 2)
+                     (fx= (ctl/floorresult-steps r-ia-reb) 1) (ctl/floorresult-committed r-ia-reb)
+                     (fx= (ctl/floorresult-status r-in) (ctl/BPK-PORT-INDET)) (ctl/floorresult-frozen r-in) (fx= v-in-reb 0))
+                "INDET-APPLIED and INDET-NOOP both freeze until reboot, where readback distinguishes committed (1) from uncommitted (0)" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Anchor-copy planner (Section 7.4)
+;; ---------------------------------------------------------------------------
+
+;; Every priority rule of bpk-reserving-rotation and every row of the 8-row Section 7.4 decision table.
+(def- test-anchor-planner () -> bool !io
+  (let* ((hw (fill 17 32)) (r1 (fill 34 32)) (r2 (fill 51 32)) (fr (fill 68 32))
+         (st-pp (ctl/make-bootcontrol 0 5 2 0 1 2 1 2 (fill 1 32) (fill 2 32) 2 3 1 1))
+         (st-tie (ctl/make-bootcontrol 0 5 2 0 1 2 1 2 (fill 1 32) (fill 2 32) 2 2 5 5))
+         (st-bg (ctl/make-bootcontrol 0 5 2 1 3 0 2 3 (fill 1 32) (fill 2 32) 2 2 1 1))
+         (f (ctl/BPK-ANC-FREE)) (rv (ctl/BPK-ANC-RESERVED))
+         (p-mm (ctl/bpk-anchor-plan 2 hw hw hw "" r1))
+         (p-mf (ctl/bpk-anchor-plan 2 hw hw fr "" r1))
+         (p-fm (ctl/bpk-anchor-plan 2 hw fr hw "" r1))
+         (p-ff2 (ctl/bpk-anchor-plan 2 hw fr fr "" r1))
+         (p-mr-same (ctl/bpk-anchor-plan 2 hw hw r1 r1 r1))
+         (p-mr-diff (ctl/bpk-anchor-plan 2 hw hw r1 r1 r2))
+         (p-rf (ctl/bpk-anchor-plan 2 hw r1 fr r1 r1))
+         (p-fr (ctl/bpk-anchor-plan 2 hw fr r1 r1 r2))
+         (p-rr (ctl/bpk-anchor-plan 2 hw r1 r1 r1 r1))
+         (p-ff1 (ctl/bpk-anchor-plan 1 hw hw fr "" r1))
+         (p-fr1-same (ctl/bpk-anchor-plan 1 hw fr r1 r1 r1))
+         (p-fr1-diff (ctl/bpk-anchor-plan 1 hw r1 fr r1 r2))
+         (p-ep0 (ctl/bpk-anchor-plan 0 hw hw hw "" r1))
+         (p-badhw (ctl/bpk-anchor-plan 2 (fill 17 31) hw hw "" r1)))
+    (all-p
+     (list (chk (and (equal (ctl/bpk-reserving-rotation st-pp 0 r1 r2 nil nil) r1)
+                     (equal (ctl/bpk-reserving-rotation st-pp -1 r1 r2 nil nil) r2)
+                     (equal (ctl/bpk-reserving-rotation st-pp -1 r1 r2 nil t) r1)
+                     (equal (ctl/bpk-reserving-rotation st-tie -1 r1 r2 nil nil) r1)
+                     (equal (ctl/bpk-reserving-rotation st-tie -1 r1 r2 t nil) r2)
+                     (equal (ctl/bpk-reserving-rotation st-bg -1 r1 r2 nil nil) r2)
+                     (equal (ctl/bpk-reserving-rotation st-bg 0 r1 "" nil nil) ""))
+                "reserving rotation follows priority: chosen > higher (svn, rel_seq) PENDING (ties to A) > active GOOD; skipped and BAD never reserve" t)
+           (chk (and (equal (ctl/anchorplan-r0 p-ff2) (list 0 1)) (fx= (ctl/anchorplan-w0 p-ff2) (ctl/BPK-ANC-WAIT-R0))
+                     (equal (ctl/anchorplan-r0 p-mf) (list 1)) (fx= (ctl/anchorplan-w0 p-mf) (ctl/BPK-ANC-WAIT-R0))
+                     (equal (ctl/anchorplan-r0 p-fm) (list 0)) (fx= (ctl/anchorplan-w0 p-fm) (ctl/BPK-ANC-WAIT-R0))
+                     (equal (ctl/anchorplan-r0 p-mm) nil) (fx= (ctl/anchorplan-w0 p-mm) 1)
+                     (equal (ctl/anchorplan-r0 p-ep0) nil) (fx= (ctl/anchorplan-w0 p-ep0) (ctl/BPK-ANC-REFUSED))
+                     (equal (ctl/anchorplan-r0 p-badhw) nil) (fx= (ctl/anchorplan-w0 p-badhw) (ctl/BPK-ANC-REFUSED)))
+                "epoch >= 2: W0 waits (WAIT-R0) across (F,F) -> (M,F) -> (M,M) until R0 completes, then writes B; invalid inputs fail closed" t)
+           (chk (and (equal (ctl/anchorplan-r0 p-mr-same) nil) (fx= (ctl/anchorplan-w0 p-mr-same) (ctl/BPK-ANC-NONE))
+                     (fx= (ctl/anchorplan-w0 p-mr-diff) (ctl/BPK-ANC-REFUSED))
+                     (equal (ctl/anchorplan-r0 p-rf) (list 1)) (fx= (ctl/anchorplan-w0 p-rf) (ctl/BPK-ANC-NONE))
+                     (equal (ctl/anchorplan-r0 p-fr) (list 0)) (fx= (ctl/anchorplan-w0 p-fr) (ctl/BPK-ANC-REFUSED))
+                     (fx= (ctl/anchorplan-st-a p-rr) f) (fx= (ctl/anchorplan-st-b p-rr) rv) (equal (ctl/anchorplan-r0 p-rr) (list 0)))
+                "epoch >= 2 reserved rows: at most one reserved (A free, B reserved if both match), matching prep no-op, conflicting refused" t)
+           (chk (and (fx= (ctl/anchorplan-st-a p-ff1) f) (fx= (ctl/anchorplan-st-b p-ff1) f)
+                     (equal (ctl/anchorplan-r0 p-ff1) nil) (fx= (ctl/anchorplan-w0 p-ff1) 0)
+                     (equal (ctl/anchorplan-r0 p-fr1-same) nil) (fx= (ctl/anchorplan-w0 p-fr1-same) (ctl/BPK-ANC-NONE))
+                     (equal (ctl/anchorplan-r0 p-fr1-diff) nil) (fx= (ctl/anchorplan-w0 p-fr1-diff) (ctl/BPK-ANC-REFUSED)))
+                "epoch 1 rows: no copy matches, R0 never runs, W0 writes A on (F,F) and respects reservations" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 10. os_keystore_be and os_keystore_sim (Sections 3.1, 6.6, 7.3, 8.1, 8.6)
+;; ---------------------------------------------------------------------------
+
+;; Independent Section 6.6 oracle for counter step: phase is 0=prov, 1=stage1-post, 2=vendor, 3=recovery, 4=dev.
+(def- expect-ctr-ok-p ((phase i64) (w i64) (cid i64)) -> bool
+  (cond
+    ((fx= phase 0) (if (or (fx= cid 1) (fx= cid 2)) (fx= w 1) (fx= w 0)))
+    ((fx= phase 1) (and (fx= w 0) (or (fx= cid 3) (fx= cid 4) (fx= cid 5))))
+    ((fx= phase 2) (and (fx= w 1) (or (fx= cid 1) (fx= cid 2))))
+    (t nil)))
+
+;; Independent Section 6.6 oracle for record write (rid 1..11; freshness 12 uses prepare/commit).
+(def- expect-rec-ok-p ((phase i64) (w i64) (rid i64)) -> bool
+  (cond
+    ((fx= phase 0) (if (fx= rid 10) (fx= w 1) (fx= w 0)))
+    ((fx= phase 1) (and (fx= w 0) (or (fx= rid 7) (fx= rid 8) (fx= rid 9) (fx= rid 11))))
+    ((fx= phase 2) (and (fx= w 1) (fx= rid 10)))
+    (t nil)))
+
+;; Step all 5 counters once on a fresh EMPTY simulator (Section 7.3/8.2 initial provisioning increments).
+(def- init-all-ctrs ((bk be/KeystoreBackend) (sm sim/SimKs)) -> sim/SimKs
+  (let* ((s1 (be/beres-state ((be/keystorebackend-counter-step bk) sm (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN))))
+         (s2 (be/beres-state ((be/keystorebackend-counter-step bk) s1 (be/BE-WRITER-VENDOR) (be/BE-CTR-REC-SVN))))
+         (s3 (be/beres-state ((be/keystorebackend-counter-step bk) s2 (be/BE-WRITER-CEREMONY) (be/BE-CTR-TRUST-EPOCH))))
+         (s4 (be/beres-state ((be/keystorebackend-counter-step bk) s3 (be/BE-WRITER-CEREMONY) (be/BE-CTR-WIPE-EPOCH)))))
+    (be/beres-state ((be/keystorebackend-counter-step bk) s4 (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))))
+
+;; Payload of the required fixed length for record rid (1..11); rid 5 matches 5 counters each stepped once from 0.
+(def- sample-rec-payload ((rid i64)) -> str
+  (if (fx= rid (be/BE-REC-CTR-BASE))
+      (s/repeat (be/be-u64-from-i64 1) 5)
+    (let ((n (be/be-record-fixed-len rid)))
+      (fill 1 (if (fx> n 0) n 12)))))
+
+;; Exhaustively verify all writers (-1, 0, 1) x all counters (1..5) and records (1..11) for one simulator phase.
+(def- check-phase-matrix ((bk be/KeystoreBackend) (sm sim/SimKs) (phase i64) (ws (list i64))) -> bool
+  (if (null ws)
+      t
+    (and (check-ctrs-for bk sm phase (car ws) 1) (check-recs-for bk sm phase (car ws) 1)
+         (check-phase-matrix bk sm phase (cdr ws)))))
+
+;; Check counters [cid..5] for writer w in phase (asserting ERR_RIGHTS on every denied call).
+(def- check-ctrs-for ((bk be/KeystoreBackend) (sm sim/SimKs) (phase i64) (w i64) (cid i64)) -> bool
+  (if (fx> cid 5)
+      t
+    (let* ((r ((be/keystorebackend-counter-step bk) sm w cid)) (ok (be/be-ok-p r))
+           (exp (expect-ctr-ok-p phase w cid)))
+      (and (eq ok exp) (or exp (s/contains (be/beres-err r) "ERR_RIGHTS"))
+           (check-ctrs-for bk sm phase w (fx+ cid 1))))))
+
+;; Check records [rid..11] for writer w in phase (asserting ERR_RIGHTS on every denied call).
+(def- check-recs-for ((bk be/KeystoreBackend) (sm sim/SimKs) (phase i64) (w i64) (rid i64)) -> bool
+  (if (fx> rid 11)
+      t
+    (let* ((r ((be/keystorebackend-record-write bk) sm w rid (sample-rec-payload rid))) (ok (be/be-ok-p r))
+           (exp (expect-rec-ok-p phase w rid)))
+      (and (eq ok exp) (or exp (s/contains (be/beres-err r) "ERR_RIGHTS"))
+           (check-recs-for bk sm phase w (fx+ rid 1))))))
+
+;; Check salt-read, fresh-prepare, fresh-commit (with matching nonzero pend installed), counter-bound and AUTHREAD across writers & phases.
+(def- check-special-for ((bk be/KeystoreBackend) (sm sim/SimKs) (sm-pend sim/SimKs) (phase i64) (w i64)) -> bool
+  (let* ((exp-sr (and (fx= w 0) (or (fx= phase 0) (fx= phase 1))))
+         (exp-fr (and (fx= w 1) (or (fx= phase 0) (fx= phase 2))))
+         (exp-rd (or (fx= phase 0) (fx= phase 1) (fx= phase 2)))
+         (sr ((be/keystorebackend-salt-read bk) sm w))
+         (fp ((be/keystorebackend-fresh-prepare bk) sm w 1 (fill 7 32)))
+         (fc ((be/keystorebackend-fresh-commit bk) sm-pend w 1 1 (fill 7 32)))
+         (rr ((be/keystorebackend-record-read bk) sm (be/BE-REC-ANCHOR)))
+         (cr ((be/keystorebackend-counter-read bk) sm (be/BE-CTR-SVN)))
+         (cb ((be/keystorebackend-counter-bound bk) sm (be/BE-CTR-SVN)))
+         (fr ((be/keystorebackend-fresh-read bk) sm 1)))
+    (and (eq (be/be-ok-p sr) exp-sr) (or exp-sr (s/contains (be/beres-err sr) "ERR_RIGHTS"))
+         (eq (be/be-ok-p fp) exp-fr) (or exp-fr (s/contains (be/beres-err fp) "ERR_RIGHTS"))
+         (eq (be/be-ok-p fc) exp-fr) (or exp-fr (s/contains (be/beres-err fc) "ERR_RIGHTS"))
+         (eq (be/be-ok-p rr) exp-rd) (or exp-rd (s/contains (be/beres-err rr) "ERR_RIGHTS"))
+         (eq (be/be-ok-p cr) exp-rd) (or exp-rd (s/contains (be/beres-err cr) "ERR_RIGHTS"))
+         (eq (be/be-ok-p cb) exp-rd) (or exp-rd (s/contains (be/beres-err cb) "ERR_RIGHTS"))
+         (eq (fx= (be/befreshres-status fr) (be/BE-ST-OK)) exp-rd)
+         (or exp-rd (s/contains (be/befreshres-err fr) "ERR_RIGHTS")))))
+
+;; Check special operations for all writers ws in phase.
+(def- check-special-matrix ((bk be/KeystoreBackend) (sm sim/SimKs) (sm-pend sim/SimKs) (phase i64) (ws (list i64))) -> bool
+  (if (null ws)
+      t
+    (and (check-special-for bk sm sm-pend phase (car ws)) (check-special-matrix bk sm sm-pend phase (cdr ws)))))
+
+;; Run the exhaustive Section 6.6 writer-table and AUTHREAD matrix across all 5 lifecycle phases.
+(def- test-writer-matrix () -> bool !io
+  (let* ((bk (sim/os-ks-sim-backend)) (ws (list -1 0 1)) (z5 (list (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero)))
+         (sm-prov-init (init-all-ctrs bk (sim/os-ks-sim-new (fill 11 32) "m" z5)))
+         (sm-prov0 (res/ok-val (sim/os-ks-sim-record-bases sm-prov-init)))
+         (sm-prov (be/beres-state ((be/keystorebackend-record-write bk)
+                                   (be/beres-state ((be/keystorebackend-record-write bk)
+                                                    (be/beres-state ((be/keystorebackend-record-write bk) sm-prov0 (be/BE-WRITER-CEREMONY) (be/BE-REC-ANCHOR) (fill 3 68)))
+                                                    (be/BE-WRITER-CEREMONY) (be/BE-REC-WIPE-SALT) (fill 4 36)))
+                                   (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72))))
+         (sm-prov-p (be/beres-state ((be/keystorebackend-fresh-prepare bk) sm-prov (be/BE-WRITER-VENDOR) 1 (fill 7 32))))
+         (sm-s1 (res/ok-val (sim/os-ks-sim-provisioned (fill 11 32) "m" z5 (fill 1 64) (fill 2 32) (fill 3 68) (fill 4 36))))
+         (sm-v (close-and-latch bk sm-s1 (be/BE-MODE-VENDOR)))
+         (sm-vp (be/beres-state ((be/keystorebackend-fresh-prepare bk) sm-v (be/BE-WRITER-VENDOR) 1 (fill 7 32))))
+         (sm-s1p (sim/os-ks-sim-disable-ph (sim/os-ks-sim-boot-reset sm-vp)))
+         (sm-r (close-and-latch bk sm-s1 (be/BE-MODE-RECOVERY)))
+         (sm-rp (close-and-latch bk sm-s1p (be/BE-MODE-RECOVERY)))
+         (sm-d (close-and-latch bk sm-s1 (be/BE-MODE-DEV)))
+         (sm-dp (close-and-latch bk sm-s1p (be/BE-MODE-DEV))))
+    (all-p
+     (list (chk (and (fx= (be/BE-WRITER-CEREMONY) 0) (fx= (be/BE-WRITER-VENDOR) 1) (fx= (be/BE-WRITER-NONE) -1)
+                     (fx= (be/BE-MODE-VENDOR) 1) (fx= (be/BE-MODE-RECOVERY) 3) (fx= (be/BE-MODE-DEV) 4))
+                "writer (0=W-CEREMONY, 1=W-VENDOR, -1=NONE) and mode (1=VENDOR, 3=RECOVERY, 4=DEV) constants match Section 3.1" t)
+           (chk (and (check-ctrs-for bk sm-prov 0 -1 1) (check-ctrs-for bk sm-prov 0 0 1) (check-ctrs-for bk sm-prov 0 1 1)
+                     (check-recs-for bk sm-prov-init 0 -1 1) (check-recs-for bk sm-prov-init 0 0 1) (check-recs-for bk sm-prov-init 0 1 1)
+                     (check-phase-matrix bk sm-s1 1 ws) (check-phase-matrix bk sm-v 2 ws)
+                     (check-phase-matrix bk sm-r 3 ws) (check-phase-matrix bk sm-d 4 ws)
+                     (check-special-matrix bk sm-prov sm-prov-p 0 ws) (check-special-matrix bk sm-s1 sm-s1p 1 ws)
+                     (check-special-matrix bk sm-v sm-vp 2 ws) (check-special-matrix bk sm-r sm-rp 3 ws)
+                     (check-special-matrix bk sm-d sm-dp 4 ws))
+                "exhaustive Section 6.6 matrix: 3 writers x (5 counters + 11 records + salt-read + fresh + counter-bound + AUTHREAD) x 5 phases" t)))))
+
+;; Additional lifecycle & freeze invariants: isolated early-halt latch refusals (EMPTY, unclosed root, INDET close,
+;; phEnable, saved sessions), CTR-BOOT one-step/boot, 39 B AOSPV1 marker, CounterBase freeze, single store-id & BA-MAX-ID.
+(def- test-sim-invariants () -> bool !io
+  (let* ((bk (sim/os-ks-sim-backend)) (z5 (list (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero)))
+         (sm-emp (sim/os-ks-sim-new (fill 11 32) "inv" z5))
+         (sm-s1 (res/ok-val (sim/os-ks-sim-provisioned (fill 11 32) "inv" z5 (fill 1 64) (fill 2 32) (fill 3 68) (fill 4 36))))
+         (sm-s1c (be/beres-state ((be/keystorebackend-close-root bk) sm-s1)))
+         ;; 1. Isolated early-halt latch refusals + incomplete provisioning cannot complete or hand off
+         (sm-emp-ready (be/beres-state ((be/keystorebackend-close-root bk) (sim/os-ks-sim-disable-ph sm-emp))))
+         (l-emp (sim/os-ks-sim-latch-mode sm-emp-ready (be/BE-MODE-VENDOR)))
+         (p-emp-fail (sim/os-ks-sim-provision-lock sm-emp-ready))
+         (sm-half (be/beres-state ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-CEREMONY) (be/BE-REC-LINEAGE) (fill 1 64))))
+         (sm-half-lk (res/ok-val (sim/os-ks-sim-lock-record sm-half (be/BE-WRITER-CEREMONY) (be/BE-REC-LINEAGE))))
+         (rewr-lk ((be/keystorebackend-record-write bk) sm-half-lk (be/BE-WRITER-CEREMONY) (be/BE-REC-LINEAGE) (fill 2 64)))
+         (p-half-fail (sim/os-ks-sim-provision-lock sm-half-lk))
+         (l-unclosed (sim/os-ks-sim-latch-mode sm-s1 (be/BE-MODE-VENDOR)))
+         (cl-ia ((be/keystorebackend-close-root bk) (sim/os-ks-sim-set-fault sm-s1 "close-root" -1 (sim/SIM-FAULT-INDET-APPLIED) 0)))
+         (cl-ia-retry ((be/keystorebackend-close-root bk) (sim/os-ks-sim-clear-fault (be/beres-state cl-ia))))
+         (l-cl-ia (sim/os-ks-sim-latch-mode (be/beres-state cl-ia-retry) (be/BE-MODE-VENDOR)))
+         (rs-after-ia ((be/keystorebackend-root-secret bk) (be/beres-state cl-ia)))
+         (bad-prov-len (sim/os-ks-sim-provisioned (fill 11 32) "inv" z5 (fill 1 64) (fill 2 32) "" (fill 4 36)))
+         (cl-in ((be/keystorebackend-close-root bk) (sim/os-ks-sim-set-fault sm-s1 "close-root" -1 (sim/SIM-FAULT-INDET-NOOP) 0)))
+         (l-cl-in (sim/os-ks-sim-latch-mode (be/beres-state cl-in) (be/BE-MODE-VENDOR)))
+         (rs-after-in ((be/keystorebackend-root-secret bk) (be/beres-state cl-in)))
+         (sm-ph (be/beres-state ((be/keystorebackend-close-root bk) (sim/os-ks-sim-boot-reset sm-s1))))
+         (l-ph (sim/os-ks-sim-latch-mode sm-ph (be/BE-MODE-VENDOR)))
+         (l-ss (sim/os-ks-sim-latch-mode (sim/os-ks-sim-set-saved-sessions sm-s1c 1) (be/BE-MODE-VENDOR)))
+         ;; 2. CTR-BOOT: clean failure leaves logical 0 and allows same-boot retry -> 1, refuses 2nd (still 1), reboot -> 2
+         (cb-cl ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-set-fault sm-s1 "counter-step" (be/BE-CTR-BOOT) (sim/SIM-FAULT-CLEAN) 0)
+                 (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))
+         (sm-cb-cl (sim/os-ks-sim-clear-fault (be/beres-state cb-cl)))
+         (v-cb0 (be/beres-num ((be/keystorebackend-counter-read bk) sm-cb-cl (be/BE-CTR-BOOT))))
+         (cb1 ((be/keystorebackend-counter-step bk) sm-cb-cl (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))
+         (v-cb1 (be/beres-num ((be/keystorebackend-counter-read bk) (be/beres-state cb1) (be/BE-CTR-BOOT))))
+         (cb2 ((be/keystorebackend-counter-step bk) (be/beres-state cb1) (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))
+         (v-cb2 (be/beres-num ((be/keystorebackend-counter-read bk) (be/beres-state cb2) (be/BE-CTR-BOOT))))
+         (cb3 ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-boot-reset (be/beres-state cb2)) (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))
+         (v-cb3 (be/beres-num ((be/keystorebackend-counter-read bk) (be/beres-state cb3) (be/BE-CTR-BOOT))))
+         ;; 3. AOSPV1 marker fixed 39 B
+         (mk-short ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-CEREMONY) (be/BE-REC-MARKER) (fill 1 38)))
+         (mk-long ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-CEREMONY) (be/BE-REC-MARKER) (fill 1 40)))
+         (mk-ok ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-CEREMONY) (be/BE-REC-MARKER) (fill 1 39)))
+         ;; 4. CounterBase & source-counter freezes on an initialized 5-counter state; one-shot pre-base step & CounterBase capture!
+         (sm-init5 (init-all-ctrs bk sm-emp))
+         (dup-pre ((be/keystorebackend-counter-step bk) sm-init5 (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         (rb-ok5 (sim/os-ks-sim-record-bases sm-init5))
+         (rb-dup (sim/os-ks-sim-record-bases (res/ok-val rb-ok5)))
+         (rw-cb-dup ((be/keystorebackend-record-write bk) (res/ok-val rb-ok5) (be/BE-WRITER-CEREMONY) (be/BE-REC-CTR-BASE)
+                     (s/repeat (be/be-u64-from-i64 1) 5)))
+         (cb-forged ((be/keystorebackend-record-write bk) sm-init5 (be/BE-WRITER-CEREMONY) (be/BE-REC-CTR-BASE) (fill 0 40)))
+         ;; Freshness starts uninitialized on EMPTY; only W-VENDOR writing 72 zero bytes initializes it
+         (fr-uninit ((be/keystorebackend-fresh-read bk) sm-emp 1))
+         (fr-badw ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-CEREMONY) (be/BE-REC-FRESH) (fill 0 72)))
+         (fr-badv ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 1 72)))
+         (fr-init-ok ((be/keystorebackend-record-write bk) sm-emp (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72)))
+         (cb-ia ((be/keystorebackend-record-write bk) (sim/os-ks-sim-set-fault sm-init5 "record-write" (be/BE-REC-CTR-BASE) (sim/SIM-FAULT-INDET-APPLIED) 0)
+                 (be/BE-WRITER-CEREMONY) (be/BE-REC-CTR-BASE) (s/repeat (be/be-u64-from-i64 1) 5)))
+         (cb-in ((be/keystorebackend-record-write bk) (sim/os-ks-sim-set-fault sm-init5 "record-write" (be/BE-REC-CTR-BASE) (sim/SIM-FAULT-INDET-NOOP) 0)
+                 (be/BE-WRITER-CEREMONY) (be/BE-REC-CTR-BASE) (s/repeat (be/be-u64-from-i64 1) 5)))
+         (ct-ia ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-set-fault sm-emp "counter-step" (be/BE-CTR-SVN) (sim/SIM-FAULT-INDET-APPLIED) 0)
+                 (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         (ct-in ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-set-fault sm-emp "counter-step" (be/BE-CTR-SVN) (sim/SIM-FAULT-INDET-NOOP) 0)
+                 (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         ;; After reboot, INDET-APPLIED pre-base increment stays marked initialized (2nd pre-base step refused), while INDET-NOOP allows 1st step!
+         (ct-ia-reb ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-boot-reset (be/beres-state ct-ia))
+                     (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         (ct-in-reb ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-boot-reset (be/beres-state ct-in))
+                     (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         (rb-frz (sim/os-ks-sim-record-bases (be/beres-state cb-ia)))
+         (rb-cia (sim/os-ks-sim-record-bases (be/beres-state ct-ia)))
+         (rb-cin (sim/os-ks-sim-record-bases (be/beres-state ct-in)))
+         (cr-frz ((be/keystorebackend-counter-read bk) (be/beres-state cb-ia) (be/BE-CTR-SVN)))
+         (cd-frz ((be/keystorebackend-counter-bound bk) (be/beres-state cb-in) (be/BE-CTR-SVN)))
+         (cs-frz ((be/keystorebackend-counter-step bk) (be/beres-state cb-in) (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         ;; 5. Single AOSK store-id (1 only) & terminal-generation BA-MAX-ID prepare refusal before mutation
+         (sm-v (close-and-latch bk sm-s1 (be/BE-MODE-VENDOR)))
+         (bad-id-r ((be/keystorebackend-fresh-read bk) sm-v 2))
+         (bad-id-p ((be/keystorebackend-fresh-prepare bk) sm-v (be/BE-WRITER-VENDOR) 2 (fill 9 32)))
+         (bad-id-c ((be/keystorebackend-fresh-commit bk) (be/beres-state ((be/keystorebackend-fresh-prepare bk) sm-v (be/BE-WRITER-VENDOR) 1 (fill 9 32)))
+                    (be/BE-WRITER-VENDOR) 2 1 (fill 9 32)))
+         (sm-term (sim/os-ks-sim-set-fresh-gen sm-v (be/BE-MAX-ID)))
+         (fp-term ((be/keystorebackend-fresh-prepare bk) (sim/os-ks-sim-set-fault sm-term "fresh-prepare" 1 (sim/SIM-FAULT-INDET-APPLIED) 0)
+                   (be/BE-WRITER-VENDOR) 1 (fill 9 32))))
+    (all-p
+     (list (chk (and (res/err-p l-emp) (res/err-p p-emp-fail) (be/be-clean-p rewr-lk) (res/err-p p-half-fail)
+                     (res/err-p l-unclosed) (be/be-indet-p cl-ia) (be/be-indet-p cl-ia-retry) (res/err-p l-cl-ia)
+                     (be/be-clean-p rs-after-ia) (res/err-p bad-prov-len)
+                     (be/be-indet-p cl-in) (res/err-p l-cl-in) (be/be-ok-p rs-after-in) (res/err-p l-ph) (res/err-p l-ss))
+                "per-record write locks, incomplete-provisioning & fixture-length refusals, and isolated early-halt latch guards (incl. close-root retry)" t)
+           (chk (and (be/be-clean-p cb-cl) (fx= v-cb0 0) (be/be-ok-p cb1) (fx= v-cb1 1) (be/be-clean-p cb2)
+                     (s/contains (be/beres-err cb2) "ERR_STATE") (fx= v-cb2 1) (be/be-ok-p cb3) (fx= v-cb3 2))
+                "CTR-BOOT stays 0 on clean failure, retries to 1, refuses 2nd step (stays 1), and steps to 2 after reboot" t)
+           (chk (and (be/be-clean-p mk-short) (be/be-clean-p mk-long) (be/be-ok-p mk-ok))
+                "AOSPV1 marker enforces exact 39-byte fixed length" t)
+           (chk (and (res/ok-p rb-ok5) (be/be-clean-p dup-pre) (res/err-p rb-dup) (be/be-clean-p rw-cb-dup)
+                     (be/be-clean-p cb-forged) (fx= (be/befreshres-status fr-uninit) (be/BE-ST-CLEAN))
+                     (be/be-clean-p fr-badw) (be/be-clean-p fr-badv) (be/be-ok-p fr-init-ok)
+                     (be/be-indet-p cb-ia) (be/be-indet-p cb-in) (be/be-indet-p ct-ia) (be/be-indet-p ct-in)
+                     (be/be-clean-p ct-ia-reb) (be/be-ok-p ct-in-reb)
+                     (res/err-p rb-frz) (res/err-p rb-cia) (res/err-p rb-cin) (be/be-indet-p cr-frz)
+                     (be/be-indet-p cd-frz) (be/be-indet-p cs-frz))
+                "one-shot pre-base increments (persisted across reboot on INDET-APPLIED), CounterBase capture, freshness zero-init and freezes enforced" t)
+           (chk (and (fx= (be/befreshres-status bad-id-r) (be/BE-ST-CLEAN)) (be/be-clean-p bad-id-p) (be/be-clean-p bad-id-c)
+                     (be/be-clean-p fp-term) (s/contains (be/beres-err fp-term) "ERR_LIMIT")
+                     (equal (sim/simks-fresh-pend (be/beres-state fp-term)) (fill 0 32)))
+                "freshness enforces sole v1 store-id 1 and refuses fresh-prepare at terminal generation BA-MAX-ID before mutation" t)))))
+
+;; Populate provisioning records 1..5 & 7..12 (freshness initialized to 72 zero bytes under W-VENDOR when init-fresh)
+;; and lock 1..6 without yet flipping provisioned.
+(def- stage-prov ((bk be/KeystoreBackend) (sm sim/SimKs) (indet-anchor bool) (bad-marker bool) (init-fresh bool)) -> sim/SimKs
+  (let* ((s1 (be/beres-state ((be/keystorebackend-record-write bk) sm (be/BE-WRITER-CEREMONY) (be/BE-REC-LINEAGE) (fill 1 64))))
+         (s2 (be/beres-state ((be/keystorebackend-record-write bk) s1 (be/BE-WRITER-CEREMONY) (be/BE-REC-DEVICE-ID) (fill 2 32))))
+         (s3 (be/beres-state ((be/keystorebackend-record-write bk) s2 (be/BE-WRITER-CEREMONY) (be/BE-REC-PIN) (fill 0 72))))
+         (s4 (be/beres-state ((be/keystorebackend-record-write bk) s3 (be/BE-WRITER-CEREMONY) (be/BE-REC-CREATION) "SIM")))
+         (s5-in (if indet-anchor (sim/os-ks-sim-set-fault s4 "record-write" (be/BE-REC-ANCHOR) (sim/SIM-FAULT-INDET-APPLIED) 0) s4))
+         (s5 (sim/os-ks-sim-clear-fault (be/beres-state ((be/keystorebackend-record-write bk) s5-in (be/BE-WRITER-CEREMONY) (be/BE-REC-ANCHOR) (fill 3 68)))))
+         (s6 (be/beres-state ((be/keystorebackend-record-write bk) s5 (be/BE-WRITER-CEREMONY) (be/BE-REC-MODE) (fill 0 1))))
+         (s7 (be/beres-state ((be/keystorebackend-record-write bk) s6 (be/BE-WRITER-CEREMONY) (be/BE-REC-RESET-INTENT) (cat (bytes-byte 2) (fill 0 12)))))
+         (s8 (be/beres-state ((be/keystorebackend-record-write bk) s7 (be/BE-WRITER-VENDOR) (be/BE-REC-RESET-PROGRESS) (fill 0 5))))
+         (s9 (be/beres-state ((be/keystorebackend-record-write bk) s8 (be/BE-WRITER-CEREMONY) (be/BE-REC-WIPE-SALT) (fill 4 36))))
+         (s10 (if init-fresh (be/beres-state ((be/keystorebackend-record-write bk) s9 (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72))) s9))
+         (l1 (res/ok-val (sim/os-ks-sim-lock-record s10 (be/BE-WRITER-CEREMONY) 1)))
+         (l2 (res/ok-val (sim/os-ks-sim-lock-record l1 (be/BE-WRITER-CEREMONY) 2)))
+         (l3 (res/ok-val (sim/os-ks-sim-lock-record l2 (be/BE-WRITER-CEREMONY) 3)))
+         (l4 (res/ok-val (sim/os-ks-sim-lock-record l3 (be/BE-WRITER-CEREMONY) 4)))
+         (l5 (res/ok-val (sim/os-ks-sim-lock-record l4 (be/BE-WRITER-CEREMONY) 5)))
+         (cb-bytes (be/beres-bytes ((be/keystorebackend-record-read bk) l5 (be/BE-REC-CTR-BASE))))
+         (mk (if bad-marker (fill 9 39) (sim/os-ks-sim-marker (fill 1 64) (fill 2 32) cb-bytes)))
+         (smk (be/beres-state ((be/keystorebackend-record-write bk) l5 (be/BE-WRITER-CEREMONY) (be/BE-REC-MARKER) mk)))
+         (l6 (sim/os-ks-sim-lock-record smk (be/BE-WRITER-CEREMONY) 6)))
+    (if (res/ok-p l6) (res/ok-val l6) smk)))
+
+;; Checked 64-bit unsigned counter math, provisioning bases, mode latch rules, freshness prepare/commit and reboot reset.
+(def- test-keystore-be-and-sim () -> bool !io
+  (let* ((bk (sim/os-ks-sim-backend)) (u-carry (unhex "ffffffff00000000")) (u-max (unhex "ffffffffffffffff"))
+         (u-be (unhex "0000000100000002")) (u-le (res/ok-val (be/be-u64-be-to-le u-be)))
+         (sm-s1 (res/ok-val (sim/os-ks-sim-provisioned (fill 11 32) "rng-1"
+                              (list (be/be-u64-zero) (be/be-u64-zero) u-carry (be/be-u64-zero) (be/be-u64-zero))
+                              (fill 1 64) (fill 2 32) (fill 3 68) (fill 4 36))))
+         ;; Provisioned ResetIntent is (2, 0, 0) and saturated trust-epoch base fails ERR_LIMIT
+         (ri-init ((be/keystorebackend-record-read bk) sm-s1 (be/BE-REC-RESET-INTENT)))
+         (sat-prov (sim/os-ks-sim-provisioned (fill 11 32) "rng" (list (be/be-u64-zero) (be/be-u64-zero) u-max (be/be-u64-zero) (be/be-u64-zero))
+                                              (fill 1 64) (fill 2 32) (fill 3 68) (fill 4 36)))
+         ;; Root secret, close-root, wipe salt, and one-shot latch-mode
+         (rs1 ((be/keystorebackend-root-secret bk) sm-s1))
+         (cl1 ((be/keystorebackend-close-root bk) (be/beres-state rs1)))
+         (rs2 ((be/keystorebackend-root-secret bk) (be/beres-state cl1)))
+         (sr-ok ((be/keystorebackend-salt-read bk) (be/beres-state cl1) (be/BE-WRITER-CEREMONY)))
+         (sr-gen ((be/keystorebackend-record-read bk) (be/beres-state cl1) (be/BE-REC-WIPE-SALT)))
+         (sr-ven ((be/keystorebackend-salt-read bk) (be/beres-state cl1) (be/BE-WRITER-VENDOR)))
+         (sm-v (res/ok-val (sim/os-ks-sim-latch-mode (be/beres-state cl1) (be/BE-MODE-VENDOR))))
+         (latch-bad0 (sim/os-ks-sim-latch-mode sm-s1 0)) (latch-bad2 (sim/os-ks-sim-latch-mode sm-s1 2))
+         (latch-re (sim/os-ks-sim-latch-mode sm-v (be/BE-MODE-RECOVERY)))
+         ;; Counter raw < base yields ERR_CORRUPT (not ERR_LIMIT) on counter-step
+         (sm-hi-b (close-and-latch bk
+                    (res/ok-val (sim/os-ks-sim-provisioned (fill 11 32) "r" (list u-carry (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero) (be/be-u64-zero))
+                                  (fill 1 64) (fill 2 32) (fill 3 68) (fill 4 36)))
+                    (be/BE-MODE-VENDOR)))
+         (step-cor ((be/keystorebackend-counter-step bk) (sim/os-ks-sim-set-ctr-raw sm-hi-b (be/BE-CTR-SVN) (be/be-u64-zero))
+                    (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         ;; Out-of-domain raw value (2^32 on zero-base CTR-SVN) preserves ERR_LIMIT (not rewrapped as ERR_CORRUPT)
+         (sm-over-dom (sim/os-ks-sim-set-ctr-raw sm-v (be/BE-CTR-SVN) (unhex "0000000001000000")))
+         (rd-over-dom ((be/keystorebackend-counter-read bk) sm-over-dom (be/BE-CTR-SVN)))
+         (st-over-dom ((be/keystorebackend-counter-step bk) sm-over-dom (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         ;; Provisioning requires all 5 counters incremented once before record-bases, then trust epoch 1, valid AOSPV1 marker & unfrozen records!
+         (sm-emp (sim/os-ks-sim-new (fill 11 32) "rng-2" (list u-carry (be/be-u64-zero) u-carry (be/be-u64-zero) (be/be-u64-zero))))
+         (sm-c1 (be/beres-state ((be/keystorebackend-counter-step bk) sm-emp (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN))))
+         (sm-c2 (be/beres-state ((be/keystorebackend-counter-step bk) sm-c1 (be/BE-WRITER-VENDOR) (be/BE-CTR-REC-SVN))))
+         (sm-c3 (be/beres-state ((be/keystorebackend-counter-step bk) sm-c2 (be/BE-WRITER-CEREMONY) (be/BE-CTR-TRUST-EPOCH))))
+         (sm-c4 (be/beres-state ((be/keystorebackend-counter-step bk) sm-c3 (be/BE-WRITER-CEREMONY) (be/BE-CTR-WIPE-EPOCH))))
+         ;; Omitting CTR-BOOT's first increment MUST be refused by record-bases!
+         (rb-miss (sim/os-ks-sim-record-bases sm-c4))
+         (sm-p1 (be/beres-state ((be/keystorebackend-counter-step bk) sm-c4 (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT))))
+         (sm-p2 (res/ok-val (sim/os-ks-sim-record-bases sm-p1)))
+         (prov-te0 (sim/os-ks-sim-provision-lock (stage-prov bk sm-p2 nil nil t)))
+         (sm-p3 (be/beres-state ((be/keystorebackend-counter-step bk) sm-p2 (be/BE-WRITER-CEREMONY) (be/BE-CTR-TRUST-EPOCH))))
+         (prov-ind (sim/os-ks-sim-provision-lock (stage-prov bk sm-p3 t nil t)))
+         (prov-badmk (sim/os-ks-sim-provision-lock (stage-prov bk sm-p3 nil t t)))
+         (prov-nofr (sim/os-ks-sim-provision-lock (stage-prov bk sm-p3 nil nil nil)))
+         (sm-p3-svn (be/beres-state ((be/keystorebackend-counter-step bk) sm-p3 (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN))))
+         (prov-svn1 (sim/os-ks-sim-provision-lock (stage-prov bk sm-p3-svn nil nil t)))
+         (sm-p3-fr0 (be/beres-state ((be/keystorebackend-record-write bk) sm-p3 (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72))))
+         (sm-p3-fr-ind (sim/os-ks-sim-clear-fault
+                         (be/beres-state ((be/keystorebackend-record-write bk)
+                                          (sim/os-ks-sim-set-fault sm-p3 "record-write" (be/BE-REC-FRESH) (sim/SIM-FAULT-INDET-APPLIED) 0)
+                                          (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72)))))
+         ;; Marker lock MUST be refused when freshness was INDET-APPLIED (frozen/unconfirmed)!
+         (sm-mk-ind (stage-prov bk sm-p3-fr-ind nil nil nil))
+         (mk-ind-locked (sim/os-ks-sim-rec-locked-p sm-mk-ind (be/BE-REC-MARKER)))
+         (sm-p3-fr (be/beres-state ((be/keystorebackend-fresh-commit bk)
+                                    (be/beres-state ((be/keystorebackend-fresh-prepare bk) sm-p3-fr0 (be/BE-WRITER-VENDOR) 1 (fill 7 32)))
+                                    (be/BE-WRITER-VENDOR) 1 1 (fill 7 32))))
+         (prov-fr1 (sim/os-ks-sim-provision-lock (stage-prov bk sm-p3-fr nil nil nil)))
+         ;; Locking marker 6 atomically transitions to OPERATIONAL: W-VENDOR blocked ERR_RIGHTS, CTR-BOOT 1/boot active, reboot works cleanly!
+         (sm-p3-mklk (stage-prov bk sm-p3 nil nil t))
+         (post-mk-svn ((be/keystorebackend-counter-step bk) sm-p3-mklk (be/BE-WRITER-VENDOR) (be/BE-CTR-SVN)))
+         (post-mk-cb1 ((be/keystorebackend-counter-step bk) sm-p3-mklk (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))
+         (post-mk-cb2 ((be/keystorebackend-counter-step bk) (be/beres-state post-mk-cb1) (be/BE-WRITER-CEREMONY) (be/BE-CTR-BOOT)))
+         (sm-p3-reb (sim/os-ks-sim-boot-reset sm-p3-mklk))
+         (sm-p4 (res/ok-val (sim/os-ks-sim-provision-lock sm-p3-reb)))
+         (te-prov ((be/keystorebackend-counter-read bk) sm-p4 (be/BE-CTR-TRUST-EPOCH)))
+         (rb-late (sim/os-ks-sim-record-bases sm-p4))
+         ;; Freshness: commit without prepare refused; mismatched prepare refused; matching prepare commits; indet-applied + reboot
+         (fc-noprep ((be/keystorebackend-fresh-commit bk) sm-v (be/BE-WRITER-VENDOR) 1 1 (fill 21 32)))
+         (fp-ok ((be/keystorebackend-fresh-prepare bk) sm-v (be/BE-WRITER-VENDOR) 1 (fill 21 32)))
+         (fc-mis ((be/keystorebackend-fresh-commit bk) (be/beres-state fp-ok) (be/BE-WRITER-VENDOR) 1 1 (fill 22 32)))
+         (fc-bad-gen ((be/keystorebackend-fresh-commit bk) (be/beres-state fp-ok) (be/BE-WRITER-VENDOR) 1 2 (fill 21 32)))
+         (sm-fc-ind (sim/os-ks-sim-set-fault (be/beres-state fp-ok) "fresh-commit" 1 (sim/SIM-FAULT-INDET-APPLIED) 0))
+         (fc-ind ((be/keystorebackend-fresh-commit bk) sm-fc-ind (be/BE-WRITER-VENDOR) 1 1 (fill 21 32)))
+         (fr-frz ((be/keystorebackend-fresh-read bk) (be/beres-state fc-ind) 1))
+         (rr-fr-frz ((be/keystorebackend-record-read bk) (be/beres-state fc-ind) (be/BE-REC-FRESH)))
+         (sm-reb0 (sim/os-ks-sim-boot-reset (be/beres-state fc-ind)))
+         (sm-reb (close-and-latch bk sm-reb0 (be/BE-MODE-VENDOR)))
+         (fr-reb ((be/keystorebackend-fresh-read bk) sm-reb 1))
+         (rr-fr-ok ((be/keystorebackend-record-read bk) sm-reb (be/BE-REC-FRESH)))
+         (rw-fr-no ((be/keystorebackend-record-write bk) sm-reb (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72)))
+         (rn0 ((be/keystorebackend-random bk) sm-reb 0))
+         (rn1 ((be/keystorebackend-random bk) sm-reb 32))
+         (rn2 ((be/keystorebackend-random bk) (be/beres-state rn1) 32)))
+    (all-p
+     (list (chk (and (equal (res/ok-val (be/be-u64-add1 u-carry)) (unhex "0000000001000000")) (res/err-p (be/be-u64-add1 u-max))
+                     (fx= (res/ok-val (be/be-u64-sub-logical u-le (be/be-u64-zero) (be/BE-MAX-ID))) 4294967298)
+                     (res/err-p (be/be-u64-sub-logical (be/be-u64-zero) u-le (be/BE-MAX-ID)))
+                     (fx= (res/ok-val (be/be-u64-usable-bound (unhex "fcffffffffffffff") (be/BE-MAX-U32))) 3)
+                     (fx= (res/ok-val (be/be-u64-usable-bound u-max (be/BE-MAX-U32))) 0)
+                     (fx= (be/be-dev-tag-to-status 0 nil nil nil) (be/BE-ST-OK))
+                     (fx= (be/be-dev-tag-to-status 0 nil t t) (be/BE-ST-OK))
+                     (fx= (be/be-dev-tag-to-status 0 nil t nil) (be/BE-ST-CLEAN))
+                     (fx= (be/be-dev-tag-to-status 3 nil t nil) (be/BE-ST-CLEAN))
+                     (fx= (be/be-dev-tag-to-status 0 t t t) (be/BE-ST-OK))
+                     (fx= (be/be-dev-tag-to-status 0 t t nil) (be/BE-ST-INDET))
+                     (fx= (be/be-dev-tag-to-status 0 t nil nil) (be/BE-ST-INDET))
+                     (fx= (be/be-dev-tag-to-status 1 nil t nil) (be/BE-ST-CLEAN))
+                     (fx= (be/be-dev-tag-to-status 1 t t t) (be/BE-ST-INDET))
+                     (fx= (be/be-dev-tag-to-status 3 nil nil nil) (be/BE-ST-INDET)))
+                "checked 64-bit counter math and DevOutcome mapping (protected read error/unverified -> CLEAN retry; issued unverified -> INDET)" t)
+           (chk (and (be/be-ok-p rs1) (equal (be/beres-bytes rs1) (fill 11 32)) (be/be-ok-p cl1) (be/be-clean-p rs2)
+                     (be/be-ok-p sr-ok) (equal (be/beres-bytes sr-ok) (fill 4 36)) (be/be-clean-p sr-gen) (be/be-clean-p sr-ven)
+                     (equal (be/beres-bytes ri-init) (cat (bytes-byte 2) (fill 0 12))) (res/err-p sat-prov)
+                     (res/err-p latch-bad0) (res/err-p latch-bad2) (res/err-p latch-re))
+                "root-secret, wipe salt, ResetIntent=(2,0,0), saturated trust-epoch base refusal and one-shot latch-mode" t)
+           (chk (and (be/be-clean-p step-cor) (s/starts-with (be/beres-err step-cor) "ERR_CORRUPT")
+                     (be/be-clean-p rd-over-dom) (s/starts-with (be/beres-err rd-over-dom) "ERR_LIMIT")
+                     (be/be-clean-p st-over-dom) (s/starts-with (be/beres-err st-over-dom) "ERR_LIMIT")
+                     (res/err-p rb-miss) (res/err-p prov-te0) (res/err-p prov-ind) (res/err-p prov-badmk)
+                     (res/err-p prov-nofr) (not mk-ind-locked) (sim/simks-provisioned sm-p3-mklk)
+                     (be/be-clean-p post-mk-svn) (s/starts-with (be/beres-err post-mk-svn) "ERR_RIGHTS")
+                     (be/be-ok-p post-mk-cb1) (be/be-clean-p post-mk-cb2) (res/err-p prov-svn1) (res/err-p prov-fr1)
+                     (be/be-ok-p te-prov) (fx= (be/beres-num te-prov) 1) (res/err-p rb-late) (sim/simks-ph-enabled sm-reb0))
+                "raw<base ERR_CORRUPT, out-of-domain preserves ERR_LIMIT, marker lock blocks unconfirmed freshness & provision-lock enforces initial values" t)
+           (chk (and (be/be-clean-p fc-noprep) (be/be-ok-p fp-ok) (be/be-clean-p fc-mis) (be/be-clean-p fc-bad-gen)
+                     (be/be-indet-p fc-ind) (sim/os-ks-sim-rec-frozen-p (be/beres-state fc-ind) (be/BE-REC-FRESH))
+                     (not (sim/os-ks-sim-rec-frozen-p sm-reb (be/BE-REC-FRESH)))
+                     (fx= (be/befreshres-status fr-frz) (be/BE-ST-INDET)) (be/be-indet-p rr-fr-frz)
+                     (fx= (be/befreshres-status fr-reb) (be/BE-ST-OK)) (be/be-ok-p rr-fr-ok)
+                     (equal (be/beres-bytes rr-fr-ok) (cat (be/be-u64-from-i64 1) (fill 21 32) (fill 0 32)))
+                     (be/be-clean-p rw-fr-no) (fx= (be/befresh-gen (be/befreshres-fresh fr-reb)) 1))
+                "freshness commit requires matching nonzero pend, freezes on indet-applied (visible via rec-frozen-p), reconciles on reboot" t)
+           (chk (and (be/be-clean-p rn0) (be/be-ok-p rn1) (be/be-ok-p rn2) (fx= (len (be/beres-bytes rn1)) 32)
+                     (not (equal (be/beres-bytes rn1) (be/beres-bytes rn2))))
+                "be-random rejects 0 bytes and produces distinct 32-byte blocks" t)))))
+
+;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
 
 ;; Run every section; exit 0 when all pass.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((bs (appc-blocks))
+         (fsb (fl/os-fs-make-nor-backend 4096 1024 131072 t))
+         (bbe (boot-over-fs fsb t t))
          (ok (all-p (list (test-vectors bs) (test-predicate) (test-ledgers) (test-classes) (test-select) (test-reset-record) (test-steps)
-                          (test-plans) (test-plan-shapes)))))
+                          (test-plans) (test-plan-shapes) (test-nor-colocated fsb bbe) (test-nor-faults fsb bbe)
+                          (test-nor-single-frozen fsb bbe) (test-floor-port) (test-anchor-planner) (test-writer-matrix)
+                          (test-sim-invariants) (test-keystore-be-and-sim)))))
     (if ok
-        (progn (print "[PASS] run_os_vboot_test: Appendix C items 10 and 18, B.7 predicate, ledgers, selection table, steps, crash cuts, plan shapes") 0)
+        (progn (print "[PASS] run_os_vboot_test: AOSC, crash cuts, shared AlienFS NOR fixture, FloorPort, anchor planner, os_keystore_be/sim") 0)
       (progn (print-err "[FAIL] run_os_vboot_test") 1))))

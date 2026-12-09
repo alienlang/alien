@@ -286,7 +286,9 @@ private func xaAirRtW1dBlake2bDrivers() -> Any? {
                     ]
                 ],
                 ["memcpy", ["i64->ptr", ["+", "oo", 16]], "st", "olen"],
-                ["call-void", "rt_w1d_aead_zero_buf", "scr", 192]
+                ["call-void", "rt_w1d_aead_zero_buf", "scr", 192],
+                ["call-void", "rt_w1d_blake2b_compress", "st", ["ptr->i64", "blk"], 0, 0, 0],
+                ["call-void", "rt_w1d_aead_zero_buf", "st", 64]
             ]
         ],
         [

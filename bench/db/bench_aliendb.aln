@@ -218,7 +218,7 @@
          (wroot (scratch-dir "wal"))
          (wdir (cat wroot "/db"))
          (ddb0 (res/result-unwrap-or (stor/disk-db-create wdir "0123456789abcdef" (stor/DurableWalBuffered) 100000 67108864)
-                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0)))
+                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0 "")))
          (ddb1 (match (stor/disk-db-exec-txn ddb0
                         (lambda ((tx st/DbTxn))
                           (match (st/db-txn-create-table tx (acct-schema))
@@ -242,7 +242,7 @@
          (wroot2 (scratch-dir "t2"))
          (wdir2 (cat wroot2 "/db"))
          (ddb0t2 (res/result-unwrap-or (stor/disk-db-create wdir2 "0123456789abcdef" (stor/DurableTier2Sync) 100000 67108864)
-                                       (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0)))
+                                       (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0 "")))
          (ddb1t2 (match (stor/disk-db-exec-txn ddb0t2
                           (lambda ((tx st/DbTxn))
                             (match (st/db-txn-create-table tx (acct-schema))
