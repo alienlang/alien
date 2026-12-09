@@ -506,7 +506,12 @@ fn xav_t2_check_air_abi_body(fnm: String, forms: Val, fmap: Val) -> (bool, Strin
                 (None, concat(fnm, ": unexpected (abi ...) clause on call to legacy callee ", cname))
             } else if abi.is_none() {
                 xav_t2_check_air_abi_body(fnm, tail(forms), fmap)
-            } else if (!(pairp(abi) && (xav_list_len(abi) >= 3) && pairp(nth(1, abi)) && pairp(nth(2, abi)))) {
+            } else if (!(pairp(abi) &&
+                (xav_list_len(abi) == 3) &&
+                pairp(nth(1, abi)) &&
+                (xav_air_id(head(nth(1, abi))) == "params") &&
+                pairp(nth(2, abi)) &&
+                (xav_air_id(head(nth(2, abi))) == "rets"))) {
                 (None, concat(fnm, ": malformed (abi ...) clause on call to ", cname))
             } else if (!(al_truthy(&(xav_t2_conv_eq_p(nth(0, abi), fconv))))) {
                 (None, concat(fnm, ": (abi ...) CONVS disagrees with callee ", cname, " header"))
@@ -585,7 +590,14 @@ fn xav_t2_scan_air_body(arch: String, forms: Val, acc: Val, maxm: i64, bad_tc: b
             xav_t2_scan_air_body(arch, tail(forms), acc, maxm, bad_tc)
         } else {
             let convs = (if pairp(abi) { nth(0, abi) } else { None });
-            let preps = (if (pairp(abi) && pairp(tail(abi)) && pairp(nth(1, abi))) { tail(nth(1, abi)) } else { None });
+            let preps = if (pairp(abi) &&
+                    pairp(tail(abi)) &&
+                    pairp(nth(1, abi)) &&
+                    (xav_air_id(head(nth(1, abi))) == "params")) {
+                tail(nth(1, abi))
+            } else {
+                None
+            };
             let rc = xav_t2_recompute_layout(arch, convs, preps);
             let rows = head(rc);
             let m = tail(rc);

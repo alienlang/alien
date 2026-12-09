@@ -1792,6 +1792,22 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"]
     } else if (name == "u8-vec-blit-2d") {
         vec![8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"]
+    } else if (name == "u8-vec-u16-at") {
+        vec![2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"]
+    } else if (name == "u8-vec-u32-at") {
+        vec![2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"]
+    } else if (name == "u8-vec-u56-at") {
+        vec![2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"]
+    } else if (name == "u8-vec-set-u16") {
+        vec![3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"]
+    } else if (name == "u8-vec-set-u32") {
+        vec![3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"]
+    } else if (name == "u8-vec-set-u56") {
+        vec![3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"]
+    } else if (name == "u8-vec-copy") {
+        vec![5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"]
+    } else if (name == "u8-vec-fill") {
+        vec![4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -4002,8 +4018,11 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) ||
-                ((argc == 3) && al_truthy(&(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8")))) ||
-                ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d")))) ||
+                ((argc == 3) &&
+                    al_truthy(&(xa_str_in(hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "fd-mmap-read-u8")))) ||
+                ((argc == 4) && (hname == "u8-vec-fill")) ||
+                ((argc == 5) &&
+                    al_truthy(&(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy")))) ||
                 ((argc == 8) && (hname == "u8-vec-blit-2d")) ||
                 ((argc == 6) && (hname == "f64-vec-mask-filter"))) {
                 "u8-vec"

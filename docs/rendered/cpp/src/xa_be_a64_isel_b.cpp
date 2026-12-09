@@ -1402,7 +1402,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   if (al_is_null(lse_mode)) {
     return mo;
   } else {
-    return al_list(
+    const auto strict_c = al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{7}, mo); }, [&]() { return nullptr; });
+    const auto base = al_list(
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{0}, mo); }, [&]() { return nullptr; }),
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{1}, mo); }, [&]() { return nullptr; }),
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{2}, mo); }, [&]() { return nullptr; }),
@@ -1411,6 +1412,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{5}, mo); }, [&]() { return int64_t{0}; }),
       (al_eq(lse_mode, al_sym("off")) ? al_sym("off") : al_sym("on"))
     );
+    if (al_is_null(strict_c)) {
+      return base;
+    } else {
+      return xa_append_fast(base, al_list(strict_c));
+    }
   }
 }
 

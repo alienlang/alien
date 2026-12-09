@@ -413,6 +413,21 @@ static void test_cpu_nccl_alltoall_local(void) {
     CHECK(alien_ml_ffi_free(st, hmmap) == RT_FFI_OK);
     unlink(mpath);
 
+    /* An external DLPack slot whose byte range wraps the address space is rejected at import
+     * before any slot is created or any alltoall/kernel can touch it. */
+    int64_t wshape[1] = { 2048 };
+    RtDLManagedTensor wmt;
+    memset(&wmt, 0, sizeof(wmt));
+    wmt.dl_tensor.data = (void *)(uintptr_t)0xFFFFFFFFFFFFF000ULL;
+    wmt.dl_tensor.device.device_type = RT_FFI_DEVICE_CPU;
+    wmt.dl_tensor.ndim = 1;
+    wmt.dl_tensor.dtype.code = 2;
+    wmt.dl_tensor.dtype.bits = 32;
+    wmt.dl_tensor.dtype.lanes = 1;
+    wmt.dl_tensor.shape = wshape;
+    uint64_t hwrap = 0;
+    CHECK(alien_ml_dlpack_from_dlpack(st, &wmt, 0, &hwrap) == RT_FFI_E_INVAL && hwrap == 0);
+
     CHECK(alien_ml_ffi_free(st, hin) == RT_FFI_OK);
     CHECK(alien_ml_ffi_free(st, hout) == RT_FFI_OK);
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
@@ -522,6 +537,13 @@ static void test_mock_cuda_and_nccl(const char *mock_cuda, const char *mock_nccl
     CHECK(alien_ml_ffi_upload(st2, RT_FFI_F32, ws, 8, &h2s) == RT_FFI_OK);
     CHECK(alien_ml_ffi_quant_matmul(st2, RT_FFI_QUANT_W8A16, h2a, h2w, h2s, 0, 0, 4, 8, 4, RT_FFI_F32, &h2o) == RT_FFI_OK);
     CHECK(alien_ml_ffi_destroy(st2) == RT_FFI_OK);
+
+    /* Wrapping CUDA external pointer ranges must be rejected by wrap_cuda and rebind_cuda. */
+    uint64_t hwrap_cu = 0, hok_cu = 0;
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, 0xFFFFFFFFFFFFF000ULL, 2048, &hwrap_cu) == RT_FFI_E_INVAL && hwrap_cu == 0);
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, 0x100000ULL, 16, &hok_cu) == RT_FFI_OK && hok_cu != 0);
+    CHECK(alien_ml_dlpack_rebind_cuda(st, hok_cu, 0xFFFFFFFFFFFFF000ULL, 2048) == RT_FFI_E_INVAL);
+    CHECK(alien_ml_ffi_free(st, hok_cu) == RT_FFI_OK);
 
     rpc_ok(st, "V1 11 DIST_DESTROY 0", resp, sizeof(resp));
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);

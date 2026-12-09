@@ -65,7 +65,16 @@ typedef struct {
     uint32_t eff_threads;
 } ampk_layout;
 
-/* Token table offsets parsed from TOKENIZER header (Appendix A.8). */
+/* Immutable 16-byte special-token trie node stored in Region 1 (Section 6.3, Section 7.8). */
+typedef struct {
+    uint32_t first_child;
+    uint32_t child_count;
+    int32_t token_id;
+    uint8_t edge_byte;
+    uint8_t pad[3];
+} ampk_trie_node;
+
+/* Token table offsets and immutable open-time lookup structures parsed from TOKENIZER (Appendix A.8). */
 typedef struct {
     const uint8_t *sec;
     uint64_t sec_size;
@@ -77,7 +86,12 @@ typedef struct {
     uint32_t specials;
     uint32_t special_bytes;
     uint64_t tok_tab_off;
+    uint64_t merge_off;
+    uint64_t range_off;
     uint64_t blob_off;
+    const ampk_trie_node *trie;
+    uint32_t trie_nodes;
+    int32_t byte_tok[256];
 } ampk_tok_info;
 
 /* Runtime model instance stored at the start of Region 0 (64 KiB aligned). */
@@ -116,9 +130,10 @@ struct ampk_model {
     void *pool;
     ampk_par_run_fn par_run;
     void (*record_sp)(void *pool, uint32_t tid, uintptr_t leaf_addr);
-    /* Program slice for STEP (first_op, op_count). */
+    /* Program slice for STEP (first_op, op_count) and FFI tokenize result count in r0_bounce. */
     uint32_t step_first_op;
     uint32_t step_op_count;
+    int32_t ffi_tok_count;
 };
 
 /* Streaming XXH64 (Appendix A.1). */
@@ -161,7 +176,8 @@ static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
 int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes,
                         uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
 int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size,
-                            uint8_t *rank_bmp, uint64_t rank_bmp_size, ampk_tok_info *out, ampk_err *e);
+                            uint8_t *rank_bmp, uint64_t rank_bmp_size,
+                            uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e);
 int ampk_init_roles(ampk_model *m, ampk_err *e);
 typedef int (*ampk_tok_iter_fn)(const void *ctx, uint32_t idx, int32_t *out);
 int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);

@@ -5895,7 +5895,13 @@ pub fn xa_air_verify_mod_ext_opts(mod_: Val, allow_priv_p: Val, ext_sigs: Val) -
         funcs,
         xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
     );
-    let errs = reverse(e2);
+    let abi_err = xa_air_w13b_verify_abi_mod(mod_);
+    let e3 = if abi_err.is_none() {
+        e2
+    } else {
+        cons(concat("[AIR verify] ", concat(xa_air_mod_name(mod_).to_string(), concat(": ", abi_err))), e2)
+    };
+    let errs = reverse(e3);
     vec![errs.is_none(), errs]
 }
 

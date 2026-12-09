@@ -1,6 +1,7 @@
 /* AMPK CPU kernel entry points shared by every tier (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.4,
- * 5.5 and 8). Each tier provides the same functions with a tier suffix; the results are bit-identical
- * across tiers for every successful call. */
+ * 5.5 and 8). Each tier provides the same functions with a tier suffix (sharing lower-tier kernels
+ * that use only features the tier's dispatch already requires); the results are bit-identical across
+ * tiers for every successful call. */
 #ifndef AMPK_KERNELS_H
 #define AMPK_KERNELS_H
 
@@ -9,37 +10,60 @@
 
 #include "ampk_numerics.h"
 
-/* Quantize k binary32 activations to k / 32 A8_32 blocks (Section 5.4), block by block in order.
- * Returns AMPK_OK, or the status of the first failing block: AMPK_ERR_NONFINITE (a NaN or infinite
- * input) or AMPK_ERR_RANGE (scale overflow); AMPK_ERR_ARG when k is not a multiple of 32. On an
- * error the output is unspecified. */
+/* Quantize k binary32 activations to k / 32 A8_32 blocks (Section 5.4), block by block in order. */
 typedef int (*ampk_quant_a8_32_fn)(const float *x, size_t k, uint8_t *out);
 
-/* Dot product of one row of nb Q8_0 (or Q4_0) blocks with nb A8_32 blocks (Section 5.5). */
+/* Quantize k binary32 activations to k / 256 A8_256 blocks (Section 5.4), block by block in order. */
+typedef int (*ampk_quant_a8_256_fn)(const float *x, size_t k, uint8_t *out);
+
+/* Dot product of one row of nb layout-0 weight blocks with nb activation blocks (Section 5.5). */
 typedef float (*ampk_dot_qa8_fn)(const uint8_t *w, const uint8_t *a, size_t nb);
 
-/* Layout-1 (R=4, C=Bq) 4-row group dot product of Q8_0 or XOR-0x88 Q4_0 with nb A8_32 blocks
- * (Sections 4.3, 5.5 and 8.1). wq points to row group g's quant data, ws to its FP16 scale array. */
+/* Layout-1 (R=4, C=Bq) 4-row group dot product of Q8_0 or XOR-0x88 Q4_0 with nb A8_32 blocks. */
 typedef void (*ampk_dot_qa8_l1_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+
+/* Layout-2 (R=8, C=8) 8-row group x m-token dot product of Q8_0 or XOR-0x88 Q4_0 with nb A8_32
+ * blocks (Sections 4.3, 8.1 and 8.2). out[t * 8 + l] receives row l for token t (0 <= t < m). */
+typedef void (*ampk_dot_qa8_l2_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                   size_t m, size_t nb, float *out);
+
+/* Layout-3 split-array Q4_K / Q6_K dot product with nb A8_256 blocks (Section 4.3, Appendix A.4). */
+typedef float (*ampk_dot_qa8_l3_fn)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
 
 /* Dot product of two binary32 vectors of length n with the eight-partial rule (Section 5.5). */
 typedef float (*ampk_dot_f32_fn)(const float *x, const float *y, size_t n);
 
 int ampk_quant_a8_32_scalar(const float *x, size_t k, uint8_t *out);
+int ampk_quant_a8_256_scalar(const float *x, size_t k, uint8_t *out);
 float ampk_dot_q8_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
 void ampk_dot_q8_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 void ampk_dot_q4_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q8_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                   size_t m, size_t nb, float *out);
+void ampk_dot_q4_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                   size_t m, size_t nb, float *out);
+float ampk_dot_q4_k_a8_256_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_k_l3_a8_256_scalar(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_a8_256_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_l3_a8_256_scalar(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
 float ampk_dot_f32_scalar(const float *x, const float *y, size_t n);
 
 /* One CPU tier: its name and its kernel entry points (Section 8 dispatch picks one per process). */
 typedef struct {
     const char *name;
     ampk_quant_a8_32_fn quant_a8_32;
+    ampk_quant_a8_256_fn quant_a8_256;
     ampk_dot_qa8_fn dot_q8_0;
     ampk_dot_qa8_fn dot_q4_0;
     ampk_dot_qa8_l1_fn dot_q8_0_l1;
     ampk_dot_qa8_l1_fn dot_q4_0_l1;
+    ampk_dot_qa8_l2_fn dot_q8_0_l2;
+    ampk_dot_qa8_l2_fn dot_q4_0_l2;
+    ampk_dot_qa8_fn dot_q4_k;
+    ampk_dot_qa8_l3_fn dot_q4_k_l3;
+    ampk_dot_qa8_fn dot_q6_k;
+    ampk_dot_qa8_l3_fn dot_q6_k_l3;
     ampk_dot_f32_fn dot_f32;
 } ampk_tier;
 
@@ -47,19 +71,41 @@ extern const ampk_tier ampk_tier_scalar;
 #if defined(__aarch64__)
 extern const ampk_tier ampk_tier_neon;
 extern const ampk_tier ampk_tier_dotprod;
+extern const ampk_tier ampk_tier_i8mm;
 
 int ampk_quant_a8_32_neon(const float *x, size_t k, uint8_t *out);
+int ampk_quant_a8_256_neon(const float *x, size_t k, uint8_t *out);
 float ampk_dot_q8_0_a8_32_neon(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_neon(const uint8_t *w, const uint8_t *a, size_t nb);
 void ampk_dot_q8_0_l1_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 void ampk_dot_q4_0_l1_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q8_0_l2_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                 size_t m, size_t nb, float *out);
+void ampk_dot_q4_0_l2_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                 size_t m, size_t nb, float *out);
+float ampk_dot_q4_k_a8_256_neon(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_k_l3_a8_256_neon(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_a8_256_neon(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_l3_a8_256_neon(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
 float ampk_dot_f32_neon(const float *x, const float *y, size_t n);
-int ampk_quant_a8_32_dotprod(const float *x, size_t k, uint8_t *out);
+
 float ampk_dot_q8_0_a8_32_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
 void ampk_dot_q8_0_l1_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 void ampk_dot_q4_0_l1_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
-float ampk_dot_f32_dotprod(const float *x, const float *y, size_t n);
+void ampk_dot_q8_0_l2_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                    size_t m, size_t nb, float *out);
+void ampk_dot_q4_0_l2_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                    size_t m, size_t nb, float *out);
+float ampk_dot_q4_k_a8_256_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_k_l3_a8_256_dotprod(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_a8_256_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_l3_a8_256_dotprod(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+
+void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                 size_t m, size_t nb, float *out);
+void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                 size_t m, size_t nb, float *out);
 #endif
 
 /* The compiled-in tier with this name, or a null pointer (ampk_tiers.c). */
@@ -85,5 +131,8 @@ ampk_cpu_features ampk_cpu_detect(void);
 
 /* The best tier whose every required feature f reports (scalar off AArch64). */
 const ampk_tier *ampk_select_tier(ampk_cpu_features f);
+
+/* True when every CPU feature required by tier t is present in f (shared by select and force_tier). */
+int ampk_tier_supported(const ampk_tier *t, ampk_cpu_features f);
 
 #endif /* AMPK_KERNELS_H */

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 263 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2233,7 +2233,8 @@ pub fn xa_be_wasm_stub_specs() -> Val {
                 vec![126, 126, 126, 126, 126, 126],
                 None
             ],
-            vec!["rt_wasm_host_return", None, None, None, None]
+            vec!["rt_wasm_host_return", None, None, None, None],
+            vec!["rt_wasm_sync_memlim", None, None, None, None]
         ]
     )
 }
@@ -2351,7 +2352,12 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
                 xa_obj_wasm_i64_const(-5, None)
             }
         ]
-    ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), else_(xa_be_wasm_compact_stub_body(nm, mc)))
+    ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), "rt_wasm_sync_memlim"(
+        vec![
+            vec![126],
+            xa_be_wasm_asm(None, msize(), op(173), i64(16), op(134), i64(4096), op(125), ltee(0), gget(xa_be_wasm_g_memlim()), op(82), if_(64), lget(0), gset(xa_be_wasm_g_memlim()), xa_be_wasm_sync_lims(vec![1, 2, 4, 8, 16]), end())
+        ]
+    ), else_(xa_be_wasm_compact_stub_body(nm, mc)))
 }
 
 /// Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).
@@ -2522,7 +2528,7 @@ pub fn xa_be_wasm_restore_imp_rec(mc: Val, acc: Val) -> Val {
 /// (the import result stays on the caller's operand stack). $fp is back on the caller's live frame before the unwind
 /// routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
 pub fn xa_be_wasm_host_return_body(mc: Val) -> Val {
-    xa_be_wasm_asm(None, xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
+    xa_be_wasm_asm(None, call_fn("rt_wasm_sync_memlim", mc), xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
 }
 
 /// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
@@ -3144,10 +3150,11 @@ pub fn xa_be_wasm_init_catch(mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
-/// rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+/// Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
+/// in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
+/// shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 pub fn xa_be_wasm_enter(mc: Val, acc: Val) -> Val {
-    xa_be_wasm_asm(acc, gget(xa_be_wasm_g_act()), if_(64), call_fn("rt_wasm_reset_state", mc), end(), i32(1), gset(xa_be_wasm_g_act()))
+    xa_be_wasm_asm(acc, call_fn("rt_wasm_sync_memlim", mc), gget(xa_be_wasm_g_act()), if_(64), call_fn("rt_wasm_reset_state", mc), end(), i32(1), gset(xa_be_wasm_g_act()))
 }
 
 /// Leave wasm for the host: clear the in-wasm flag.
@@ -3218,21 +3225,27 @@ pub fn xa_be_wasm_ffi_out(ty: Val, mc: Val, acc: Val) -> Val {
     xa_be_wasm_str_case(s, "i64"("int")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i64", mc), acc)), "u64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u64", mc), acc)), "i32"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i32", mc), acc))), "u32"("c-ptr")(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))), "bool"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_bool", mc), acc))), "f64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f64", mc), acc)), "f32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f32", mc), acc)), "void"(xa_obj_wasm_drop(acc)), "c-str"(panic!("{}", "unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")), else_(panic!("{}", concat("unsupported on wasm32: export-c result type ", s))))
 }
 
-/// Zero/sentinel value of an FFI result valtype for error returns.
-pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
+/// Error sentinel value of an FFI result valtype for export-c error returns.
+pub fn xa_be_wasm_ffi_err_val(ty: Val, on_err: Val, acc: Val) -> Val {
     let vt = xa_be_wasm_ffi_vt(ty);
     let s = ty.to_string();
+    let v = (if on_err.is_none() { 0 } else { on_err });
     if (s == "void") {
         acc
     } else if (vt == 126) {
-        xa_obj_wasm_i64_const(0, acc)
+        xa_obj_wasm_i64_const(v, acc)
     } else if (vt == 124) {
         xa_obj_wasm_f64_const_bits(0, acc)
     } else if (vt == 125) {
         xa_obj_wasm_f32_const_bits(0, acc)
     } else {
-        xa_obj_wasm_i32_const(0, acc)
+        xa_obj_wasm_i32_const(v, acc)
     }
+}
+
+/// Zero/sentinel value of an FFI result valtype for error returns.
+pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
+    xa_be_wasm_ffi_err_val(ty, 0, acc)
 }
 
 /// Convert each export parameter into a val stored in frame slot i.
@@ -3282,7 +3295,7 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
         }
     };
     let body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch(mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(mc)), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc));
-    let a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_zero(ret, None), mc);
+    let a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_err_val(ret, xa_ffi_exp_on_error(d), None), mc);
     vec![
         csym,
         pvts,
@@ -3678,25 +3691,6 @@ pub fn xa_be_wasm_type_idx(pv: Val, rv: Val, mc: Val) -> Val {
     }
 }
 
-/// Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
-/// resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
-pub fn xa_be_wasm_finish_funcs(recs: Val, amap: Val, mc: Val, acc: Val, names: Val) -> Val {
-    if recs.is_none() {
-        vec![reverse(acc), mc, reverse(names)]
-    } else {
-        let r = head(recs);
-        let tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc);
-        let pp = xa_obj_wasm_pp_body(
-            xa_be_wasm_resolve_body(nth(4, r), amap, None),
-            xa_obj_wasm_len(nth(1, r)),
-            nth(3, r),
-            nth(2, r),
-            xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
-        );
-        xa_be_wasm_finish_funcs(tail(recs), amap, tail(tr), cons(vec![head(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)], acc), cons(nth(0, r), names))
-    }
-}
-
 /// Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
 pub fn xa_be_wasm_name_by_new(names: Val, i: Val, remap: Val, m: Val) -> Val {
     if names.is_none() {
@@ -3848,29 +3842,6 @@ pub fn xa_be_wasm_gen_exports(exps: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`.
-pub fn xa_be_wasm_collect_body_refs(rev: Val, m: Val) -> Val {
-    if rev.is_none() {
-        m
-    } else {
-        let x = head(rev);
-        xa_be_wasm_collect_body_refs(tail(rev), if (pairp(x) && (al_eq(head(x), sym("a64")) || al_eq(head(x), sym("a32")))) {
-            map_put(m, nth(1, x), true)
-        } else {
-            m
-        })
-    }
-}
-
-/// Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`.
-pub fn xa_be_wasm_collect_recs_refs(recs: Val, m: Val) -> Val {
-    if recs.is_none() {
-        m
-    } else {
-        xa_be_wasm_collect_recs_refs(tail(recs), xa_be_wasm_collect_body_refs(nth(4, head(recs)), m))
-    }
-}
-
 /// Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`.
 pub fn xa_be_wasm_used_fnclos(names: Val, mod_: Val, ref_lbls: Val, acc: Val) -> Val {
     if names.is_none() {
@@ -3999,31 +3970,6 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
     }
 }
 
-/// Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
-/// `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
-pub fn xa_be_wasm_layout_data(pre_recs: Val, bclo_refs: Val, mc3: Val) -> Val {
-    let rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs));
-    let owndata = xa_be_wasm_own_data();
-    let ref_lbls = xa_be_wasm_collect_data_refs(owndata, xa_be_wasm_collect_data_refs(rtdata, xa_be_wasm_collect_recs_refs(pre_recs, HashMap::new())));
-    let udata = xa_be_wasm_user_data_for(mc3.get("cmod"), ref_lbls);
-    let data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
-    let base = xa_be_wasm_data_base(mc3);
-    let p1 = xa_be_wasm_data_pass1(data_all, base, HashMap::new());
-    let ffi_base = xa_be_wasm_align(head(p1), 65536);
-    let ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3));
-    let mmap_base = ffi_limit;
-    let amap = {
-        let __th_1 = tail(p1);
-        let __th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(mc3), __th_1);
-        let __th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2);
-        let __th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3);
-        xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, __th_4)
-    };
-    let p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None);
-    let segs = xa_be_wasm_segments(reverse(head(p2)), base);
-    vec![segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2)]
-}
-
 /// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
@@ -4046,8 +3992,8 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             "rt_intern_buf",
             "rt_cstr_to_num",
             "rt_b_cons",
-            "rt_b_vec",
             "rt_b_map_from_pairs",
+            "rt_b_vec",
             "rt_err_arity_clo",
             "rt_err_notfn",
             "rt_err_not_vec",
@@ -4066,19 +4012,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             "rt_gc_run",
             "rt_w1s_io_err",
             "rt_w1s_chk_cap",
-            "rt_u64_to_val",
-            "rt_ffi_i64_to_val",
-            "rt_ffi_u64_to_val",
-            "rt_ffi_val_to_i64",
-            "rt_ffi_val_to_u64",
-            "rt_ffi_val_to_i32",
-            "rt_ffi_val_to_u32",
-            "rt_ffi_box_f64",
-            "rt_ffi_val_to_f64",
-            "rt_ffi_val_to_f32",
-            "rt_ffi_val_to_bool",
-            "rt_ffi_bool_to_val",
-            "rt_ffi_cstr_to_val"
+            "rt_u64_to_val"
         ]
     );
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td, lmod, extra_roots, None);
@@ -4185,16 +4119,20 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             )
         )
     );
-    let dl = xa_be_wasm_layout_data(pre_recs, bclo_refs1, mc3);
+    let gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None);
+    let exports0 = cons(vec!["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None));
+    let exp_fidxs = xa_be_wasm_export_fidxs(exports0, None);
+    let dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, exp_fidxs, bclo_refs1, mc3);
     let segs = nth(0, dl);
     let amap = nth(1, dl);
     let ffi_base = nth(2, dl);
     let ffi_limit = nth(3, dl);
     let mmap_base = nth(4, dl);
     let mc4 = nth(5, dl);
+    let live_seen = nth(6, dl);
     let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
     let all_recs = xa_append_fast(pre_recs, thunks);
-    let fin = xa_be_wasm_finish_funcs(all_recs, amap, mc4, None, None);
+    let fin = xa_be_wasm_finish_funcs_live(all_recs, nimp, thunk_base, live_seen, amap, mc4, None, None);
     let mc5 = nth(1, fin);
     let imp_r = xa_be_wasm_import_types(imports, mc5, None);
     let mc6 = tail(imp_r);
@@ -4204,14 +4142,8 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let max_pages = nth(1, mplan);
     let imp_mem = nth(2, mplan);
     let nthunk = mc6.get("nthunk");
-    let gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None);
-    let exports0 = cons(vec!["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None));
     let tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None);
-    let shk = xa_obj_wasm_pp_shake(
-        nth(0, fin),
-        nimp,
-        xa_append_fast(tslots, xa_be_wasm_export_fidxs(exports0, None))
-    );
+    let shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, exp_fidxs));
     let remap = tail(shk);
     let exports = xa_be_wasm_remap_exports(exports0, remap, None);
     let types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk));

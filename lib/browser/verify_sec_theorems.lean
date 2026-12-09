@@ -1,9 +1,11 @@
-import Std.Tactic
+import Init
 
-/-! Mechanized bitwise capability lattice, nonlinear pixel-budget, BIPC cumulative
-    stream bound, and frame-quarantine safety proofs for AlienBrowser
-    (`docs/ALIEN-BROWSER-DESIGN.md` §4.4, companion to `lib/browser/verify_sec.aln`).
-    Checked with `bench/verify/run_verify.aln --verify-acr-file` (0 sorry,
+/-! Mechanized model-level security proofs (bitwise capability lattice, nonlinear pixel-budget,
+    BIPC cumulative stream bound, frame-quarantine safety, and V12 admission invariants) for
+    AlienBrowser (`docs/ALIEN-BROWSER-DESIGN.md` §4.4). These companion theorems formalize
+    security properties of the model predicates corresponding to the Lean-extracted kernel
+    contracts verified directly from `lib/browser/verify_sec.aln` via `alien --verify`.
+    Checked with `bench/verify/run_verify.aln --verify-acr-file` (Init-only, 0 sorry,
     -DwarningAsError=true, axioms restricted to propext/Classical.choice/Quot.sound). -/
 
 namespace AlienBrowserSec
@@ -5450,5 +5452,398 @@ theorem fetch_cap_cors_denied_fail_closed (scheme zone methodIsGet corsOk : Int)
     simp only [decide_eq_false_iff_not]
     omega
   · simp only [decide_eq_true_eq]
+
+/-! ### V12 Invariants: @media/overflow:scroll, Find-in-Page, WebStorage, Merkle Sync, BM25 Top-K, and anet-5 Broker -/
+
+/-- Viewport and inner `overflow: scroll` bounds predicate matching `sec-media-scroll-ok`. -/
+def mediaScrollOk (vw vh scrollX scrollY maxX maxY : Int) : Bool :=
+  decide (1 ≤ vw ∧ vw ≤ 8192 ∧ 1 ≤ vh ∧ vh ≤ 8192 ∧
+          0 ≤ maxX ∧ maxX ≤ 65536 ∧ 0 ≤ maxY ∧ maxY ≤ 65536 ∧
+          0 ≤ scrollX ∧ scrollX ≤ maxX ∧ 0 ≤ scrollY ∧ scrollY ≤ maxY)
+
+/-- Deterministic scroll offset clamping to `[0, maxS]`. -/
+def clampScrollOffset (s maxS : Int) : Int :=
+  if s < 0 then 0 else if s > maxS then maxS else s
+
+/-- Responsive `@media` viewport width breakpoint tier: `0` mobile (`<=600`), `1` tablet (`<=1024`), `2` desktop. -/
+def mediaBreakpointClass (vw : Int) : Int :=
+  if vw ≤ 600 then 0 else if vw ≤ 1024 then 1 else 2
+
+/-- Theorem 365 (Media/Scroll Soundness): admitted viewport and inner scroll coordinates satisfy
+    all positive viewport, non-negative scroll, and `<= 65536` upper-bound invariants. -/
+theorem media_scroll_soundness (vw vh scrollX scrollY maxX maxY : Int)
+    (hok : mediaScrollOk vw vh scrollX scrollY maxX maxY = true) :
+    1 ≤ vw ∧ vw ≤ 8192 ∧ 1 ≤ vh ∧ vh ≤ 8192 ∧
+    0 ≤ scrollX ∧ scrollX ≤ maxX ∧ maxX ≤ 65536 ∧
+    0 ≤ scrollY ∧ scrollY ≤ maxY ∧ maxY ≤ 65536 := by
+  unfold mediaScrollOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 366 (Zero Negative Scroll Denial): any negative scroll offset or negative scroll
+    maximum fails closed. -/
+theorem media_scroll_negative_denied (vw vh scrollX scrollY maxX maxY : Int)
+    (hneg : scrollX < 0 ∨ scrollY < 0 ∨ maxX < 0 ∨ maxY < 0) :
+    mediaScrollOk vw vh scrollX scrollY maxX maxY = false := by
+  unfold mediaScrollOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 367 (Viewport Range Denial): zero, negative, or `> 8192` viewport dimensions fail closed. -/
+theorem media_scroll_viewport_out_of_range_denied (vw vh scrollX scrollY maxX maxY : Int)
+    (hvp : vw < 1 ∨ vw > 8192 ∨ vh < 1 ∨ vh > 8192) :
+    mediaScrollOk vw vh scrollX scrollY maxX maxY = false := by
+  unfold mediaScrollOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 368 (Scroll Overflow Denial): scroll offset exceeding `maxX`/`maxY` or scroll maximum
+    exceeding `65536` fails closed. -/
+theorem media_scroll_overflow_denied (vw vh scrollX scrollY maxX maxY : Int)
+    (hovf : scrollX > maxX ∨ scrollY > maxY ∨ maxX > 65536 ∨ maxY > 65536) :
+    mediaScrollOk vw vh scrollX scrollY maxX maxY = false := by
+  unfold mediaScrollOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 369 (Media/Scroll Monotonicity): lowering non-negative scroll offsets or raising
+    scroll ceilings within `65536` preserves `mediaScrollOk` admission. -/
+theorem media_scroll_monotone_bounds (vw vh sx1 sx2 sy1 sy2 mx1 mx2 my1 my2 : Int)
+    (hsx0 : 0 ≤ sx1) (hsxle : sx1 ≤ sx2) (hsy0 : 0 ≤ sy1) (hsyle : sy1 ≤ sy2)
+    (hmxle : mx1 ≤ mx2) (hmxcap : mx2 ≤ 65536)
+    (hmyle : my1 ≤ my2) (hmycap : my2 ≤ 65536)
+    (hok : mediaScrollOk vw vh sx2 sy2 mx1 my1 = true) :
+    mediaScrollOk vw vh sx1 sy1 mx2 my2 = true := by
+  unfold mediaScrollOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 370 (Scroll Clamping Bounds Preservation): clamping arbitrary untrusted scroll offsets
+    into valid `[0, maxX]` and `[0, maxY]` ranges always satisfies `mediaScrollOk`. -/
+theorem clamp_scroll_always_admitted (vw vh sx sy mx my : Int)
+    (hvw1 : 1 ≤ vw) (hvw2 : vw ≤ 8192) (hvh1 : 1 ≤ vh) (hvh2 : vh ≤ 8192)
+    (hmx1 : 0 ≤ mx) (hmx2 : mx ≤ 65536) (hmy1 : 0 ≤ my) (hmy2 : my ≤ 65536) :
+    mediaScrollOk vw vh (clampScrollOffset sx mx) (clampScrollOffset sy my) mx my = true := by
+  unfold mediaScrollOk clampScrollOffset
+  simp only [decide_eq_true_eq]
+  by_cases h1 : sx < 0 <;> by_cases h2 : sx > mx <;> by_cases h3 : sy < 0 <;> by_cases h4 : sy > my <;>
+    simp [h1, h2, h3, h4] <;> omega
+
+/-- Theorem 371 (Scroll Clamping Idempotence): clamping an already-clamped scroll coordinate
+    with `0 <= maxS` is idempotent. -/
+theorem clamp_scroll_idempotent (s maxS : Int) (hmax : 0 ≤ maxS) :
+    clampScrollOffset (clampScrollOffset s maxS) maxS = clampScrollOffset s maxS := by
+  unfold clampScrollOffset
+  by_cases h1 : s < 0
+  · have h0 : ¬(0 > maxS) := by omega
+    simp [h1, h0]
+  · by_cases h2 : s > maxS
+    · have hlt : ¬(maxS < 0) := by omega
+      simp [h1, h2, hlt]
+    · simp [h1, h2]
+
+/-- Theorem 372 (Media Breakpoint Monotonicity): widening the viewport never decreases the
+    `@media` breakpoint class (`0 <= class <= 2`). -/
+theorem media_breakpoint_monotone (vw1 vw2 : Int) (hle : vw1 ≤ vw2) :
+    0 ≤ mediaBreakpointClass vw1 ∧
+    mediaBreakpointClass vw1 ≤ mediaBreakpointClass vw2 ∧
+    mediaBreakpointClass vw2 ≤ 2 := by
+  unfold mediaBreakpointClass
+  by_cases h1 : vw1 ≤ 600 <;> by_cases h2 : vw1 ≤ 1024 <;>
+    by_cases h3 : vw2 ≤ 600 <;> by_cases h4 : vw2 ≤ 1024 <;>
+    simp [h1, h2, h3, h4] <;> omega
+
+/-- Find-in-Page anti-DoS budget predicate matching `sec-find-budget-ok`. -/
+def findBudgetOk (qlen matchCnt scanned : Int) : Bool :=
+  decide (1 ≤ qlen ∧ qlen ≤ 256 ∧ 0 ≤ matchCnt ∧ matchCnt ≤ 256 ∧ 0 ≤ scanned ∧ scanned ≤ 8192)
+
+/-- Theorem 373 (Find-in-Page Empty Query Denial): zero-length or negative query lengths fail closed. -/
+theorem find_budget_empty_query_denied (qlen matchCnt scanned : Int)
+    (hempty : qlen ≤ 0) :
+    findBudgetOk qlen matchCnt scanned = false := by
+  unfold findBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 374 (Find-in-Page Oversize Query Denial): queries exceeding `256` bytes fail closed. -/
+theorem find_budget_oversize_query_denied (qlen matchCnt scanned : Int)
+    (hbig : qlen > 256) :
+    findBudgetOk qlen matchCnt scanned = false := by
+  unfold findBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 375 (Find-in-Page Match & Scan Ceiling Denial): negative counts, `matchCnt > 256`,
+    or `scanned > 8192` fail closed. -/
+theorem find_budget_match_or_scan_overflow_denied (qlen matchCnt scanned : Int)
+    (hbad : matchCnt < 0 ∨ matchCnt > 256 ∨ scanned < 0 ∨ scanned > 8192) :
+    findBudgetOk qlen matchCnt scanned = false := by
+  unfold findBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 376 (Find-in-Page Truncation Monotonicity): truncating match count or stopping box
+    scan earlier preserves `findBudgetOk` admission. -/
+theorem find_budget_truncation_monotone (qlen m1 m2 s1 s2 : Int)
+    (hm0 : 0 ≤ m1) (hmle : m1 ≤ m2) (hs0 : 0 ≤ s1) (hsle : s1 ≤ s2)
+    (hok : findBudgetOk qlen m2 s2 = true) :
+    findBudgetOk qlen m1 s1 = true := by
+  unfold findBudgetOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 377 (Find-in-Page Anti-DoS Termination Measure): each admitted box scan step
+    `scanned + 1` strictly decreases the non-negative remaining budget `8192 - scanned`. -/
+theorem find_budget_termination_measure (qlen matchCnt scanned : Int)
+    (hok : findBudgetOk qlen matchCnt (scanned + 1) = true) :
+    0 ≤ 8192 - (scanned + 1) ∧ 8192 - (scanned + 1) < 8192 - scanned ∧ matchCnt ≤ 256 := by
+  unfold findBudgetOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 378 (Find-in-Page Exact Boundary Admission & +1 Rejection): exact lower/upper
+    ceilings are admitted while off-by-one violations fail closed. -/
+theorem find_budget_exact_boundary :
+    findBudgetOk 1 0 0 = true ∧
+    findBudgetOk 256 256 8192 = true ∧
+    findBudgetOk 0 0 0 = false ∧
+    findBudgetOk 257 0 0 = false ∧
+    findBudgetOk 1 257 0 = false ∧
+    findBudgetOk 1 0 8193 = false := by
+  unfold findBudgetOk
+  decide
+
+/-- WebStorage origin quota & private-mode predicate matching `sec-webstorage-quota-ok`. -/
+def webstorageQuotaOk (keys bytes keyLen valLen isPrivate : Int) : Bool :=
+  decide (isPrivate = 0 ∧ 0 ≤ keys ∧ keys ≤ 128 ∧ 0 ≤ bytes ∧ bytes ≤ 262144 ∧
+          0 ≤ keyLen ∧ keyLen ≤ 256 ∧ 0 ≤ valLen ∧ valLen ≤ 16384 ∧
+          bytes + keyLen + valLen ≤ 262144)
+
+/-- Origin-partitioned WebStorage write predicate requiring exact origin equality and quota compliance. -/
+def webstorageOriginScopedOk (originA originB keys bytes keyLen valLen isPrivate : Int) : Bool :=
+  decide (originA = originB) && webstorageQuotaOk keys bytes keyLen valLen isPrivate
+
+/-- Theorem 379 (WebStorage Private-Mode Non-Persistence): any non-zero private/opaque flag
+    (`isPrivate != 0`) unconditionally blocks storage persistence. -/
+theorem webstorage_private_mode_non_persistent (keys bytes keyLen valLen isPrivate : Int)
+    (hpriv : isPrivate ≠ 0) :
+    webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
+  unfold webstorageQuotaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 380 (WebStorage Byte-Budget Conservation): every admitted write keeps total origin
+    storage `bytes + keyLen + valLen` within `[0, 262144]` and keys within `[0, 128]`. -/
+theorem webstorage_byte_budget_conservation (keys bytes keyLen valLen isPrivate : Int)
+    (hok : webstorageQuotaOk keys bytes keyLen valLen isPrivate = true) :
+    isPrivate = 0 ∧ 0 ≤ keys ∧ keys ≤ 128 ∧
+    0 ≤ bytes + keyLen + valLen ∧ bytes + keyLen + valLen ≤ 262144 := by
+  unfold webstorageQuotaOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 381 (WebStorage Key-Count Cap Denial): negative keys or `keys > 128` fail closed. -/
+theorem webstorage_key_count_overflow_denied (keys bytes keyLen valLen isPrivate : Int)
+    (hkeys : keys < 0 ∨ keys > 128) :
+    webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
+  unfold webstorageQuotaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 382 (WebStorage Entry Size Cap Denial): negative or oversized keys (`> 256 B`)
+    or values (`> 16 KiB`) fail closed. -/
+theorem webstorage_entry_oversize_denied (keys bytes keyLen valLen isPrivate : Int)
+    (hkv : keyLen < 0 ∨ keyLen > 256 ∨ valLen < 0 ∨ valLen > 16384) :
+    webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
+  unfold webstorageQuotaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 383 (WebStorage Total Byte Overflow Denial): negative byte count or post-write
+    total exceeding `262144` bytes fails closed. -/
+theorem webstorage_total_byte_overflow_denied (keys bytes keyLen valLen isPrivate : Int)
+    (hbytes : bytes < 0 ∨ bytes + keyLen + valLen > 262144) :
+    webstorageQuotaOk keys bytes keyLen valLen isPrivate = false := by
+  unfold webstorageQuotaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 384 (WebStorage Monotonic Shrink): deleting keys or reducing key/value/total bytes
+    preserves `webstorageQuotaOk` admission. -/
+theorem webstorage_monotone_shrink (k1 k2 b1 b2 kl1 kl2 vl1 vl2 isPrivate : Int)
+    (hk0 : 0 ≤ k1) (hkle : k1 ≤ k2)
+    (hb0 : 0 ≤ b1) (hble : b1 ≤ b2)
+    (hkl0 : 0 ≤ kl1) (hklle : kl1 ≤ kl2)
+    (hvl0 : 0 ≤ vl1) (hvlle : vl1 ≤ vl2)
+    (hok : webstorageQuotaOk k2 b2 kl2 vl2 isPrivate = true) :
+    webstorageQuotaOk k1 b1 kl1 vl1 isPrivate = true := by
+  unfold webstorageQuotaOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 385 (WebStorage Cross-Origin Isolation): distinct origins (`originA != originB`)
+    are strictly isolated and can never read or write each other's partition. -/
+theorem webstorage_cross_origin_isolation (originA originB keys bytes keyLen valLen isPrivate : Int)
+    (hne : originA ≠ originB) :
+    webstorageOriginScopedOk originA originB keys bytes keyLen valLen isPrivate = false := by
+  unfold webstorageOriginScopedOk
+  have h1 : decide (originA = originB) = false := by
+    simp only [decide_eq_false_iff_not]
+    exact hne
+  rw [h1]
+  rfl
+
+/-- Theorem 386 (WebStorage Opaque-Origin Zero-Leak): private/opaque origins (`isPrivate = 1`)
+    fail closed even when `originA = originB`, guaranteeing zero persistent leak. -/
+theorem webstorage_opaque_origin_zero_leak (origin keys bytes keyLen valLen : Int) :
+    webstorageOriginScopedOk origin origin keys bytes keyLen valLen 1 = false := by
+  unfold webstorageOriginScopedOk
+  have hq : webstorageQuotaOk keys bytes keyLen valLen 1 = false :=
+    webstorage_private_mode_non_persistent keys bytes keyLen valLen 1 (by omega)
+  rw [hq]
+  simp
+
+/-- Bookmark Merkle replica sync predicate matching `sec-sync-replica-ok`. -/
+def syncReplicaOk (peers rows msgBytes isConfirmed : Int) : Bool :=
+  decide (isConfirmed = 1 ∧ 0 ≤ peers ∧ peers ≤ 4 ∧ 0 ≤ rows ∧ rows ≤ 4096 ∧
+          0 ≤ msgBytes ∧ msgBytes ≤ 262144)
+
+/-- Model-level Omnibox BM25 top-K result cap predicate (`maxK <= 12`, matching
+    `OMNIBOX-MAX-RESULTS = 12`, `docCount <= 4096`). -/
+def bm25TopKOk (k maxK docCount : Int) : Bool :=
+  decide (1 ≤ maxK ∧ maxK ≤ 12 ∧ 0 ≤ k ∧ k ≤ maxK ∧ 0 ≤ docCount ∧ docCount ≤ 4096 ∧ k ≤ docCount)
+
+/-- Model-level `anet-5` broker header sanitizer: abstracts broker-owned/smuggled header classes
+    (`1 = Host`, `2 = Transfer-Encoding`, `3 = Proxy-Authorization`) stripped to `0` by
+    `os-browser-anet5-strip-headers`. -/
+def stripBrokerHeader (hdrClass : Int) : Int :=
+  if hdrClass = 1 ∨ hdrClass = 2 ∨ hdrClass = 3 then 0 else hdrClass
+
+/-- Model-level `anet-5` broker fetch confinement predicate enforcing `redirectLimit = 0`,
+    stripped broker-owned headers (`hdrClass = 0`), HTTPS (`1`), and public IP zone (`1`). -/
+def anetBrokerFetchOk (redirectLimit hdrClass scheme zone : Int) : Bool :=
+  decide (redirectLimit = 0 ∧ hdrClass = 0 ∧ scheme = 1 ∧ zone = 1)
+
+/-- Theorem 387 (Merkle Sync Unconfirmed Step Denial): any unconfirmed sync step
+    (`isConfirmed != 1`) fails closed regardless of peer/row/byte counts. -/
+theorem sync_replica_unconfirmed_denied (peers rows msgBytes isConfirmed : Int)
+    (hunc : isConfirmed ≠ 1) :
+    syncReplicaOk peers rows msgBytes isConfirmed = false := by
+  unfold syncReplicaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 388 (Merkle Sync 4-Peer Ceiling Denial): negative peer counts or `peers > 4`
+    fail closed. -/
+theorem sync_replica_peer_cap_4_denied (peers rows msgBytes isConfirmed : Int)
+    (hpeers : peers < 0 ∨ peers > 4) :
+    syncReplicaOk peers rows msgBytes isConfirmed = false := by
+  unfold syncReplicaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 389 (Merkle Sync Row & Message Ceiling Denial): negative counts, `rows > 4096`,
+    or `msgBytes > 262144` fail closed. -/
+theorem sync_replica_row_or_msg_overflow_denied (peers rows msgBytes isConfirmed : Int)
+    (hbad : rows < 0 ∨ rows > 4096 ∨ msgBytes < 0 ∨ msgBytes > 262144) :
+    syncReplicaOk peers rows msgBytes isConfirmed = false := by
+  unfold syncReplicaOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 390 (Merkle Sync Monotonic Delta Subset): syncing a smaller subset of peers,
+    bookmark rows, or delta bytes preserves `syncReplicaOk` admission. -/
+theorem sync_replica_monotone_subset (p1 p2 r1 r2 m1 m2 isConfirmed : Int)
+    (hp0 : 0 ≤ p1) (hple : p1 ≤ p2)
+    (hr0 : 0 ≤ r1) (hrle : r1 ≤ r2)
+    (hm0 : 0 ≤ m1) (hmle : m1 ≤ m2)
+    (hok : syncReplicaOk p2 r2 m2 isConfirmed = true) :
+    syncReplicaOk p1 r1 m1 isConfirmed = true := by
+  unfold syncReplicaOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 391 (Merkle Sync Exact Boundary Admission & +1 Rejection): exact `(4, 4096, 262144, 1)`
+    is admitted, while exceeding any dimension by 1 or clearing confirmation fails closed. -/
+theorem sync_replica_exact_boundary :
+    syncReplicaOk 4 4096 262144 1 = true ∧
+    syncReplicaOk 5 4096 262144 1 = false ∧
+    syncReplicaOk 4 4097 262144 1 = false ∧
+    syncReplicaOk 4 4096 262145 1 = false ∧
+    syncReplicaOk 4 4096 262144 0 = false := by
+  unfold syncReplicaOk
+  decide
+
+/-- Theorem 392 (BM25 Omnibox Top-K Soundness, model-level): any admitted Omnibox BM25 query
+    returns at most `12` results (`OMNIBOX-MAX-RESULTS`), bounded by `docCount <= 4096`. -/
+theorem bm25_topk_cap_soundness (k maxK docCount : Int)
+    (hok : bm25TopKOk k maxK docCount = true) :
+    0 ≤ k ∧ k ≤ 12 ∧ k ≤ docCount ∧ docCount ≤ 4096 := by
+  unfold bm25TopKOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 393 (BM25 Omnibox Top-K Overflow Denial, model-level): requesting `k > 12`,
+    `k > maxK`, `k > docCount`, `maxK > 12`, `docCount > 4096`, or negative `k` fails closed. -/
+theorem bm25_topk_overflow_denied (k maxK docCount : Int)
+    (hbad : k < 0 ∨ k > 12 ∨ k > maxK ∨ k > docCount ∨ maxK > 12 ∨ docCount > 4096) :
+    bm25TopKOk k maxK docCount = false := by
+  unfold bm25TopKOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 394 (`anet-5` Broker Header Strip Idempotence): header stripping is idempotent on
+    all inputs and strictly zeroes broker-owned smuggled headers (`Host`, `Transfer-Encoding`,
+    `Proxy-Authorization`). -/
+theorem anet_broker_header_strip_idempotent (h : Int) :
+    stripBrokerHeader (stripBrokerHeader h) = stripBrokerHeader h ∧
+    ((h = 1 ∨ h = 2 ∨ h = 3) → stripBrokerHeader h = 0) := by
+  unfold stripBrokerHeader
+  by_cases hh : h = 1 ∨ h = 2 ∨ h = 3
+  · simp [hh]
+  · simp [hh]
+
+/-- Theorem 395 (`anet-5` Broker `redirect_limit = 0` Enforcement): any non-zero redirect limit
+    fails closed at the broker boundary. -/
+theorem anet_broker_redirect_limit_zero_enforced (redirectLimit hdrClass scheme zone : Int)
+    (hred : redirectLimit ≠ 0) :
+    anetBrokerFetchOk redirectLimit hdrClass scheme zone = false := by
+  unfold anetBrokerFetchOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 396 (V12 End-to-End Browser Confinement): when all five V12 security gates pass
+    simultaneously, viewport/scroll stay within `[1..8192] x [0..65536]`, Find-in-Page stays
+    non-empty and anti-DoS capped (`<= 256` matches, `<= 8192` boxes), WebStorage is non-private
+    with byte conservation `<= 262144`, Merkle bookmark sync is confirmed with `<= 4` peers and
+    `<= 4096` rows, and `anet-5` enforces `redirect_limit = 0` with stripped broker headers. -/
+theorem v12_end_to_end_confinement
+    (vw vh sx sy mx my qlen matchCnt scanned keys bytes keyLen valLen isPrivate
+     peers rows msgBytes isConfirmed redirectLimit hdrClass scheme zone : Int)
+    (hm : mediaScrollOk vw vh sx sy mx my = true)
+    (hf : findBudgetOk qlen matchCnt scanned = true)
+    (hw : webstorageQuotaOk keys bytes keyLen valLen isPrivate = true)
+    (hs : syncReplicaOk peers rows msgBytes isConfirmed = true)
+    (ha : anetBrokerFetchOk redirectLimit (stripBrokerHeader hdrClass) scheme zone = true) :
+    1 ≤ vw ∧ vw ≤ 8192 ∧ 0 ≤ sx ∧ sx ≤ 65536 ∧
+    1 ≤ qlen ∧ matchCnt ≤ 256 ∧ scanned ≤ 8192 ∧
+    isPrivate = 0 ∧ bytes + keyLen + valLen ≤ 262144 ∧
+    isConfirmed = 1 ∧ peers ≤ 4 ∧ rows ≤ 4096 ∧
+    redirectLimit = 0 ∧ scheme = 1 ∧ zone = 1 := by
+  have h1 := media_scroll_soundness vw vh sx sy mx my hm
+  have h2 : 1 ≤ qlen ∧ matchCnt ≤ 256 ∧ scanned ≤ 8192 := by
+    unfold findBudgetOk at hf
+    simp only [decide_eq_true_eq] at hf
+    omega
+  have h3 := webstorage_byte_budget_conservation keys bytes keyLen valLen isPrivate hw
+  have h4 : isConfirmed = 1 ∧ peers ≤ 4 ∧ rows ≤ 4096 := by
+    unfold syncReplicaOk at hs
+    simp only [decide_eq_true_eq] at hs
+    omega
+  have h5 : redirectLimit = 0 ∧ scheme = 1 ∧ zone = 1 := by
+    unfold anetBrokerFetchOk at ha
+    simp only [decide_eq_true_eq] at ha
+    omega
+  omega
 
 end AlienBrowserSec

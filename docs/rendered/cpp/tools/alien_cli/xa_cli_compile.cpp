@@ -521,6 +521,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
+[[nodiscard]] AlVal xac_a64_lse_flag(XacOpts opts);
 [[nodiscard]] AlVal xac_debug_bad_map(AlVal vals);
 [[nodiscard]] XacStrlist xac_debug_pair_paths(std::string cwd, AlVal pairs, std::string entry, XacStrlist acc);
 [[nodiscard]] bool xac_str_lt_p(std::string a, std::string b, int64_t i);
@@ -743,7 +744,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 }
               }();
               const auto fpc = al_get(opts, "fp-contract");
-              const auto cmd = al_reverse(al_if(al_is_null(fpc), [&]() { return r7; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r7); }));
+              const auto r8 = al_if(al_is_null(fpc), [&]() { return r7; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r7); });
+              const auto lse_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
+              const auto cmd = al_reverse(al_if(al_is_null(lse_f), [&]() { return r8; }, [&]() { return al_cons(lse_f, r8); }));
               const auto ex = al_sys_exec(cmd, "");
               const auto rc = al_nth(int64_t{0}, ex);
               const auto out = al_nth(int64_t{1}, ex);
@@ -1771,9 +1774,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r2a = xac_push_opt_kv(r2, "--gc-size", al_get(opts, "gc-size"));
   const auto r2b = xac_push_opt_kv(r2a, "--emit-header", al_get(opts, "emit-header"));
   const auto r2c = xac_push_opt_kv(r2b, "--emit-modulemap", al_get(opts, "emit-modulemap"));
+  const auto r2s = xac_push_opt_flag(r2c, "--strict-c-abi", al_get(opts, "strict-c-abi"));
   const auto lse_f = al_if(al_truthy(xac_any_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
-  const auto r2d = al_if((!al_is_null(lse_f)), [&]() { return al_cons(lse_f, r2c); }, [&]() { return r2c; });
-  const auto r3 = al_cons((al_truthy(al_get(opts, "o2")) ? "-O2" : "-O1"), r2d);
+  const auto r2d = al_if((!al_is_null(lse_f)), [&]() { return al_cons(lse_f, r2s); }, [&]() { return r2s; });
+  const auto fpc = al_get(opts, "fp-contract");
+  const auto r2e = al_if(al_is_null(fpc), [&]() { return r2d; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r2d); });
+  const auto r3 = al_cons((al_truthy(al_get(opts, "o2")) ? "-O2" : "-O1"), r2e);
   const auto r4 = xac_push_opt_kv(r3, "--file", al_get(opts, "file"));
   return al_reverse(r4);
 }
@@ -1819,7 +1825,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }();
   const auto r9 = al_cons((al_truthy(al_get(opts, "no-shake")) ? "--no-shake" : "--shake"), r8);
   const auto r10 = xac_push_opt_flag(
-    xac_push_opt_flag(r9, "--check-contracts", al_get(opts, "check-contracts")),
+    xac_push_opt_flag(
+      xac_push_opt_flag(r9, "--strict-c-abi", al_get(opts, "strict-c-abi")),
+      "--check-contracts",
+      al_get(opts, "check-contracts")
+    ),
     "--verify-ir",
     al_get(opts, "verify-ir")
   );

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1699,8 +1699,31 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 // `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !try !jit)
 func xaObjPrepLmod(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any) any {
-	mtOpts := xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
-	cmod0 := xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash))
+	return xaObjPrepLmodFpc(
+		forms,
+		td,
+		libP,
+		pfx,
+		minos,
+		sdk,
+		capsStr,
+		shk,
+		o2,
+		contracts,
+		tcMode,
+		allowStash,
+		nil,
+	)
+}
+
+// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
+// !caps: (!io !try !jit)
+func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any, fpContract any) any {
+	mtOpts := xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP())
+	cmod0 := xaXaoCmodFpContractMode(
+		xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
+		fpContract,
+	)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -1860,6 +1883,31 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 // Materialize and verify user AIR before dispatching to the checked native object backend.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjOptsIr(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any, checkP any) any {
+	return xaCompileAirObjOptsIrFpc(
+		forms,
+		tgtDesc,
+		outObjPath,
+		libP,
+		libPfx,
+		hdrPath,
+		modmapPath,
+		minos,
+		sdk,
+		capsStr,
+		shk,
+		o2,
+		contracts,
+		tcMode,
+		nurseryBytes,
+		allowStash,
+		checkP,
+		nil,
+	)
+}
+
+// `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
+// !caps: (!io !fs !try !jit)
+func xaCompileAirObjOptsIrFpc(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any, checkP any, fpContract any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
 	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
@@ -1868,7 +1916,21 @@ func xaCompileAirObjOptsIr(forms any, tgtDesc any, outObjPath any, libP any, lib
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	_vchk := func() any { if (alTruthy(checkP) && alTruthy(xaTgtWasmP(td))) { return func() any { panic("--verify-ir is not supported for Wasm") }() }; return true }()
-	prep := xaObjPrepLmod(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash)
+	prep := xaObjPrepLmodFpc(
+		forms,
+		td,
+		libP,
+		pfx,
+		minos,
+		sdk,
+		capsStr,
+		shk,
+		o2,
+		contracts,
+		tcMode,
+		allowStash,
+		fpContract,
+	)
 	ffi := func() any { if alTruthy(hasHdr) { return alCons(nth(5, prep), nth(6, prep)) }; return nil }()
 	_verify := func() any { if alTruthy(checkP) { return xaAirM4bVerifyUser(nth(1, prep)) }; return true }()
 	objBytes := xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP)
@@ -1991,69 +2053,77 @@ func xaObjReadFormsLoop(paths any, acc any) any {
 	}
 }
 
-// Parse --call xa-compile-air-obj-cli -- ... argv into an options map.
+// Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map).
 func xaObjCliParse(av any, opts any) any {
+	opts_2 := func() any { if (opts == nil) { return map[any]any{} }; return opts }()
 	if (av == nil) {
-		return opts
+		return opts_2
 	} else {
 		a := alHead(av)
 		rest := alTail(av)
 		if alEqual(a, "--target") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "target", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "target", alHead(rest)))
 		} else if alEqual(a, "--out-obj") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "out-obj", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "out-obj", alHead(rest)))
 		} else if alEqual(a, "--gc-size") {
 			if (rest == nil) {
 				panic("xa-compile-air-obj-cli: missing --gc-size value")
 			} else {
-				return xaObjCliParse(alTail(rest), alPut(opts, "gc-size", alHead(rest)))
+				return xaObjCliParse(alTail(rest), alPut(opts_2, "gc-size", alHead(rest)))
 			}
 		} else if alEqual(a, "--lib") {
-			return xaObjCliParse(rest, alPut(opts, "lib", true))
+			return xaObjCliParse(rest, alPut(opts_2, "lib", true))
 		} else if alEqual(a, "--lib-prefix") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "lib-prefix", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "lib-prefix", alHead(rest)))
 		} else if alEqual(a, "--emit-header") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "emit-header", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "emit-header", alHead(rest)))
 		} else if alEqual(a, "--emit-modulemap") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "emit-modulemap", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "emit-modulemap", alHead(rest)))
 		} else if alEqual(a, "--minos") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "minos", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "minos", alHead(rest)))
 		} else if alEqual(a, "--sdk-version") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "sdk-version", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "sdk-version", alHead(rest)))
 		} else if alEqual(a, "-O1") {
-			return xaObjCliParse(rest, alPut(opts, "o2", nil))
+			return xaObjCliParse(rest, alPut(opts_2, "o2", nil))
 		} else if alEqual(a, "-O2") {
-			return xaObjCliParse(rest, alPut(opts, "o2", true))
+			return xaObjCliParse(rest, alPut(opts_2, "o2", true))
 		} else if alEqual(a, "--caps") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "caps", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "caps", alHead(rest)))
 		} else if alEqual(a, "--no-typecheck") {
-			return xaObjCliParse(rest, alPut(opts, "tc", true))
+			return xaObjCliParse(rest, alPut(opts_2, "tc", true))
 		} else if alEqual(a, "--strict-types") {
-			return xaObjCliParse(rest, alPut(opts, "tc", alSym("strict")))
+			return xaObjCliParse(rest, alPut(opts_2, "tc", alSym("strict")))
+		} else if alEqual(a, "--strict-c-abi") {
+			return xaObjCliParse(rest, alPut(opts_2, "strict-c-abi", true))
 		} else if alEqual(a, "--shake") {
-			return xaObjCliParse(rest, alPut(opts, "shake", true))
+			return xaObjCliParse(rest, alPut(opts_2, "shake", true))
 		} else if alEqual(a, "--no-shake") {
-			return xaObjCliParse(rest, alPut(opts, "shake", nil))
+			return xaObjCliParse(rest, alPut(opts_2, "shake", nil))
 		} else if alEqual(a, "--check-contracts") {
-			return xaObjCliParse(rest, alPut(opts, "contracts", true))
+			return xaObjCliParse(rest, alPut(opts_2, "contracts", true))
 		} else if alEqual(a, "--verify-ir") {
-			return xaObjCliParse(rest, alPut(opts, "verify-ir", true))
+			return xaObjCliParse(rest, alPut(opts_2, "verify-ir", true))
 		} else if (alEqual(a, "--fp-contract=fast") || alEqual(a, "--fp-contract=off")) {
-			return xaObjCliParse(rest, opts)
+			return xaObjCliParse(rest, alPut(opts_2, "fp-contract", alSub(a, 14, alLen(a))))
 		} else if alEqual(a, "--eval-host") {
-			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
+			return xaObjCliParse(rest, alPut(opts_2, "eval-host", true))
 		} else if (alEqual(a, "--a64-lse") || alEqual(a, "--no-a64-lse")) {
-			return xaObjCliParse(rest, alPut(opts, "a64-lse", alEqual(a, "--a64-lse")))
+			return xaObjCliParse(rest, alPut(opts_2, "a64-lse", alEqual(a, "--a64-lse")))
 		} else if alEqual(a, "--file") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
-			return xaObjCliParse(alTail(rest), alPut(opts, "manifest", alHead(rest)))
+			return xaObjCliParse(alTail(rest), alPut(opts_2, "manifest", alHead(rest)))
 		} else if ((alLen(a) > 7) && alEqual(alSub(a, 0, 7), "--wasm-")) {
-			return xaObjCliWasmOpt(a, rest, opts)
+			return xaObjCliWasmOpt(a, rest, opts_2)
 		} else {
-			return xaDwarfObjCliOpt(a, rest, opts)
+			return xaDwarfObjCliOpt(a, rest, opts_2)
 		}
 	}
+}
+
+// Return the value of option `k` parsed by `xa-obj-cli-parse` over argv list `av`.
+func xaObjCliParseGet(av any, k any) any {
+	return alGet(xaObjCliParse(av, nil), k)
 }
 
 // Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
@@ -2201,7 +2271,7 @@ func xaCompileAirObjCli() any {
 	tcMode := alGet(opts, "tc")
 	gcsz := func() any { if ((alGet(opts, "gc-size") == nil) && (!(wo == nil)) && alTruthy(alGet(wo, "compact"))) { return "65536" }; return alGet(opts, "gc-size") }()
 	nurseryBytes := xaObjMainNurseryBytesTd(gcsz, td)
-	xaCompileAirObjOptsIr(
+	xaCompileAirObjOptsIrFpc(
 		xaObjReadFormsLoop(paths, nil),
 		td,
 		outObj,
@@ -2219,6 +2289,7 @@ func xaCompileAirObjCli() any {
 		nurseryBytes,
 		alGet(opts, "eval-host"),
 		alGet(opts, "verify-ir"),
+		alGet(opts, "fp-contract"),
 	)
 	return xaDwarfObjCliPost(opts, outObj)
 }

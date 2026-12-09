@@ -14,7 +14,10 @@ xa_air_pwf_rt_kind(Rtn) ->
                     true -> i32;
                     false -> case (Rtn =:= "rt_fbip_f32_vec_set") of
                         true -> f32;
-                        false -> case (Rtn =:= "rt_fbip_u8_vec_set") of
+                        false -> case ((Rtn =:= "rt_fbip_u8_vec_set") orelse
+                            (Rtn =:= "rt_fbip_u8_vec_set_u16") orelse
+                            (Rtn =:= "rt_fbip_u8_vec_set_u32") orelse
+                            (Rtn =:= "rt_fbip_u8_vec_set_u56")) of
                             true -> u8;
                             false -> case al_truthy(string_eq_at(Rtn, 0, "rt_fbip_strbuf_push_")) of
                                 true -> strbuf;
