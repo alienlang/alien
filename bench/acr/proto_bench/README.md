@@ -112,7 +112,7 @@ HTTP/3 rates use the median `elapsed_ns` for each workload. SentTree subtest med
 
 ### Before and after: Alien medians
 
-The [previous scorecard](https://github.com/yariv/alien/blob/c0dde2213/bench/acr/proto_bench/results.json) used base revision `f0d7e4954`. The current scorecard uses `21cbfab35`. Both ran on the same host with the same CPU pinning, worker counts, and baseline tool versions. The differences do not isolate the effect of any individual change. Percent changes use unrounded measurements.
+The [previous scorecard](https://github.com/alienlang/alien/blob/c0dde2213/bench/acr/proto_bench/results.json) used base revision `f0d7e4954`. The current scorecard uses `21cbfab35`. Both ran on the same host with the same CPU pinning, worker counts, and baseline tool versions. The differences do not isolate the effect of any individual change. Percent changes use unrounded measurements.
 
 <details>
 <summary>Comparison with the previous scorecard</summary>

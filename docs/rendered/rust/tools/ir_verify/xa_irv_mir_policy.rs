@@ -1296,6 +1296,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_keccak_f1600") ||
                 (nm == "rt_b_bytes_sha512") ||
                 (nm == "rt_b_bytes_sha384") ||
+                (nm == "rt_b_bytes_sha1") ||
                 (nm == "rt_b_bytes_keccak_f1600_4x")) {
                 1
             } else if ((nm == "rt_b_bytes_u32_at") ||
@@ -1312,7 +1313,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_find_non_ascii") ||
                 (nm == "rt_b_bytes_scan_atom") ||
                 (nm == "rt_b_bytes_find_html_special") ||
-                (nm == "rt_b_bytes_aes128_ecb_block")) {
+                (nm == "rt_b_bytes_aes128_ecb_block") ||
+                (nm == "rt_b_bytes_hmac_sha1")) {
                 2
             } else if ((nm == "rt_b_bytes_patch_u32") ||
                 (nm == "rt_b_bytes_write_file") ||
