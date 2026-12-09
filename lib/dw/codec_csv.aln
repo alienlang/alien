@@ -112,9 +112,9 @@
          (res/Err (s/DwErrTypeError (cat "invalid float: " st))))
         (t
          (let ((v (f64 st)))
-           (if (f64= v v)
+           (if (f64= (f64- v v) 0.0)
              (res/Ok v)
-             (res/Err (s/DwErrTypeError (cat "invalid float: " st)))))))))
+             (res/Err (s/DwErrTypeError (cat "invalid or non-finite float: " st)))))))))
 
   ;; Parse signed decimal integer cell and enforce 32-bit signed range [-2147483648, 2147483647].
   (def- parse-i32-cell ((cell str)) -> (res/Result s/DwVal s/DwErr)
