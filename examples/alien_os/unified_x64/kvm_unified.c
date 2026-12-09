@@ -109,6 +109,8 @@ typedef struct {
     uint32_t res_len[4], res_w[4], res_h[4], scanout_res;
     uint32_t scanout[VGPU_W * VGPU_H];
     uint64_t flushes;
+    int seen_client_flush, b1_logged;
+    uint64_t b1_wall_ns;
     int stall_pending;
     uint32_t stall_head, stall_used, stall_rtype;
     uint64_t stall_resp_gpa, stall_deadline_ns, stall_gen;
@@ -139,6 +141,7 @@ static atomic_ullong echoed, udp_peer_rx;
 static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected, net_tx_hold_injected, net_gpa_checked;
 static uint64_t kimg_size;
 static uint8_t kimg_sha256[32];
+static uint64_t vm_main_start_ns;
 
 /* ---- Self-contained SHA-256 & CRC32C (zero external dependencies) ---- */
 static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
@@ -246,6 +249,7 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg8_nic")) return 184;
     if (!strcmp(name, "neg9")) return 109;
     if (!strcmp(name, "neg9_smp")) return 191;
+    if (!strcmp(name, "bench_b3")) return 192;
     return 0;
 }
 
@@ -1039,8 +1043,16 @@ static void gpu_notify(Vdev *v, unsigned qi) {
                 continue;
             }
             if (opt.capstone) {
-                if (rid == VGPU_RES_CLIENT) inp_on_client_flush();
-                else if (rid == VGPU_RES_OVERLAY) inp_on_overlay_flush();
+                if (rid == VGPU_RES_CLIENT) {
+                    g->seen_client_flush = 1;
+                    inp_on_client_flush();
+                } else if (rid == VGPU_RES_OVERLAY) {
+                    if (g->seen_client_flush && !g->b1_logged) {
+                        g->b1_logged = 1;
+                        g->b1_wall_ns = now_ns() - vm_main_start_ns;
+                    }
+                    inp_on_overlay_flush();
+                }
             }
         } else {
             rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
@@ -1071,6 +1083,9 @@ static void gpu_reset(Vdev *v) {
     memset(g->res_w, 0, sizeof g->res_w);
     memset(g->res_h, 0, sizeof g->res_h);
     g->scanout_res = 0;
+    g->seen_client_flush = 0;
+    g->b1_logged = 0;
+    g->b1_wall_ns = 0;
     g->stall_pending = 0;
     memset(g->scanout, 0, sizeof g->scanout);
 }
@@ -1881,6 +1896,7 @@ static int devices_create(int sv[2]) {
 }
 
 int main(int argc, char **argv) {
+    vm_main_start_ns = now_ns();
     parse_args(argc, argv);
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa;
@@ -1956,5 +1972,7 @@ int main(int argc, char **argv) {
                 " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu)\n",
                 vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
                 (unsigned long long)atomic_load(&echoed));
+    if (opt.capstone && gpu.b1_logged)
+        fprintf(stderr, "cap_b1_wall_us=%" PRIu64 "\n", (uint64_t)(gpu.b1_wall_ns / 1000u));
     return code;
 }
