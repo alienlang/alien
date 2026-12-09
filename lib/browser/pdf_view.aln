@@ -12,6 +12,7 @@
 
   (import result :as res)
   (import pdf :as pdf)
+  (import pdf_read :as prd)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -55,6 +56,13 @@
       ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) i)
       (t (find-nl s (fx+ i 1) end))))
 
+  ;; Maximum URI length retained by the sandboxed PDF viewer; longer URIs are rejected and clipped before retention.
+  (def- PDF-MAX-URI-BYTES () -> i64 8192)
+
+  ;; Clip a rejected URI before keeping it in blocked-links so large hostile URIs cannot amplify retained memory.
+  (def- clip-blocked-uri ((raw str)) -> str
+    (if (fx> (len raw) 256) (cat (sub raw 0 256) "...") raw))
+
   ;; Filter extracted PDF link URIs strictly through `sec_url/sec-url-parse` AND restrict schemes to HTTP/HTTPS
   ;; (drops javascript:/file:/data:/aml: and private SSRF targets -- Opus M6 fix matching Lean `pdfLinkSchemeOk`!).
   (def- filter-pdf-links ((ls (list str)) (upol u/UrlPolicy) (ok (list str)) (bad (list str)))
@@ -62,20 +70,25 @@
     (if (null ls)
       (cons (reverse ok) (reverse bad))
       (let ((raw (car ls)))
-        (match (u/sec-url-parse raw upol)
-          ((res/Ok su)
-           (let ((sid (u/safeurl-scheme-id su)))
-             (if (or (fx= sid (vs/SCHEME-HTTPS)) (fx= sid (vs/SCHEME-HTTP)))
-               (filter-pdf-links (cdr ls) upol (cons (u/safeurl-canonical su) ok) bad)
-               (filter-pdf-links (cdr ls) upol ok (cons raw bad)))))
-          ((res/Err _) (filter-pdf-links (cdr ls) upol ok (cons raw bad)))))))
+        (if (fx> (len raw) (PDF-MAX-URI-BYTES))
+          (filter-pdf-links (cdr ls) upol ok (cons (clip-blocked-uri raw) bad))
+          (match (u/sec-url-parse raw upol)
+            ((res/Ok su)
+             (let ((sid (u/safeurl-scheme-id su)))
+               (if (or (fx= sid (vs/SCHEME-HTTPS)) (fx= sid (vs/SCHEME-HTTP)))
+                 (filter-pdf-links (cdr ls) upol (cons (u/safeurl-canonical su) ok) bad)
+                 (filter-pdf-links (cdr ls) upol ok (cons (clip-blocked-uri raw) bad)))))
+            ((res/Err _) (filter-pdf-links (cdr ls) upol ok (cons (clip-blocked-uri raw) bad))))))))
 
-  ;; Extract URI strings from `(uri . rect)` PDF annotation link pairs.
-  (def- link-uris ((xs (list (pair str (vec f64)))) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (link-uris (cdr xs) (cons (car (car xs)) acc))))
+  ;; Maximum total /Annots entries visited per document across all rendered pages (memoized refs are O(1) lookups).
+  (def- PDF-MAX-ANNOTS-VISITED () -> i64 32768)
 
-  ;; Extract bounded text and links from pages `[idx .. limit)`.
+  ;; Maximum total URI link records retained per document before filter-pdf-links (bounds retained URIs to <= 2 MiB).
+  (def- PDF-MAX-LINKS-TOTAL () -> i64 256)
+
+  ;; Extract bounded text and links from pages `[idx .. limit)` within separate visited-entry and link-record budgets.
   (def- extract-pages ((doc pdf/Doc) (ps (vec pdf/Page)) (idx i64) (limit i64) (upol u/UrlPolicy)
+                       (visited-rem i64) (links-rem i64) (scan prd/LinkUriScan)
                        (txts (list str)) (ok-ls (list str)) (bad-ls (list str)))
       -> (tuple (list str) (list str) (list str))
     (if (fx>= idx limit)
@@ -83,9 +96,12 @@
       (let* ((pg (at ps idx))
              (ptxt (match (pdf/page-text doc pg) ((res/Ok s) s) ((res/Err _) "")))
              (ptxt-cap (if (fx> (len ptxt) 16384) (sub ptxt 0 16384) ptxt))
-             (links-raw (link-uris (pdf/page-links doc ps pg) nil))
-             (flt (filter-pdf-links links-raw upol nil nil)))
-        (extract-pages doc ps (fx+ idx 1) limit upol (cons ptxt-cap txts)
+             (sc (prd/page-link-uris-scan doc pg visited-rem links-rem scan))
+             (links-raw (prd/linkuriscan-uris sc))
+             (next-visited (let ((r (fx- visited-rem (prd/linkuriscan-used sc)))) (if (fx< r 0) 0 r)))
+             (next-links (let ((r (fx- links-rem (length links-raw)))) (if (fx< r 0) 0 r)))
+             (flt (if (null links-raw) (cons nil nil) (filter-pdf-links links-raw upol nil nil))))
+        (extract-pages doc ps (fx+ idx 1) limit upol next-visited next-links sc (cons ptxt-cap txts)
           (append (reverse (car flt)) ok-ls) (append (reverse (cdr flt)) bad-ls)))))
 
   ;; Open untrusted `.pdf` bytes strictly under `BrowserLimits` and extract bounded sanitized pages & safe links.
@@ -112,7 +128,7 @@
                         (t0 (pdf/info doc "Title"))
                         (title0 (if (or (null t0) (fx= (len t0) 0)) "Untitled PDF" t0))
                         (title (if (fx> (len title0) 128) (sub title0 0 128) title0))
-                        (ext (extract-pages doc ps 0 cap-pages upol nil nil nil)))
+                        (ext (extract-pages doc ps 0 cap-pages upol (PDF-MAX-ANNOTS-VISITED) (PDF-MAX-LINKS-TOTAL) (prd/linkuriscan-empty) nil nil nil)))
                    (res/Ok (make-pdfviewdoc title pc cap-pages (at ext 0) (at ext 1) (at ext 2)))))))))))))
 
   ;; Emit DisplayCmds for text lines inside one PDF page card.
