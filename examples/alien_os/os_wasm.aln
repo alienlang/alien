@@ -30,10 +30,13 @@
 
 ;; Keep successful snapshots replayable within the 2 MiB request limit even with an escaped next command.
 (def- write-response ((prefix str) (st (map str any)) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((body (json/stringify st)))
-    (if (fx> (len body) (max-snapshot-bytes))
+  (let ((lim (max-snapshot-bytes)))
+    (if (payloads-encoded-over-p st lim)
       (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
-      (write-out (cat prefix body "}") out-buf out-cap))))
+      (let ((body (json/stringify st)))
+        (if (fx> (len body) lim)
+          (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
+          (write-out (cat prefix body "}") out-buf out-cap))))))
 
 ;; Lower-bound JSON-encoded byte length of valid UTF-8 string `s` (matching `json/stringify`), stopping past `lim`.
 (def- json-str-bytes ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
@@ -48,24 +51,46 @@
                       (t 6))))
           (json-str-bytes s (fx+ j 1) n (fx+ a1 add) lim))))))
 
-;; True when encoded RamFS content alone already exceeds `lim`, avoiding a >1 MiB `json/stringify` allocation.
-(def- fs-encoded-over-p ((ks (list str)) (fs (map str any)) (acc i64) (lim i64)) -> bool
+;; Accumulate lower-bound encoded byte length of RamFS entries in `fs`, stopping once `acc > lim`.
+(def- fs-encoded-bytes ((ks (list str)) (fs (map str any)) (acc i64) (lim i64)) -> i64
   (cond
-    ((fx> acc lim) t)
-    ((null ks) nil)
+    ((or (fx> acc lim) (null ks)) acc)
     (t (let* ((k (car ks))
               (v (get fs k))
               (a1 (fx+ acc (fx+ (len k) 5)))
               (a2 (json-str-bytes v 0 (len v) a1 lim)))
-         (fs-encoded-over-p (cdr ks) fs a2 lim)))))
+         (fs-encoded-bytes (cdr ks) fs a2 lim)))))
+
+;; Accumulate strict lower-bound encoded byte length of `frames` entries (97 fixed JSON bytes + 2*|id| + owner/state/prev_owner + encoded label/data), stopping once `acc > lim`.
+(def- frames-encoded-bytes ((ks (list str)) (frames (map str any)) (acc i64) (lim i64)) -> i64
+  (cond
+    ((or (fx> acc lim) (null ks)) acc)
+    (t (let* ((k (car ks))
+              (f (get frames k))
+              (d (get f "data"))
+              (lb (get f "label"))
+              (fixed (fx+ 97 (fx+ (fx* 2 (len k))
+                                  (fx+ (len (get f "owner"))
+                                       (fx+ (len (get f "state")) (len (get f "prev_owner")))))))
+              (a1 (json-str-bytes lb 0 (len lb) (fx+ acc fixed) lim))
+              (a2 (json-str-bytes d 0 (len d) a1 lim)))
+         (frames-encoded-bytes (cdr ks) frames a2 lim)))))
+
+;; True when encoded RamFS + physical frame payloads alone already exceed `lim`, avoiding a >1 MiB `json/stringify`.
+(def- payloads-encoded-over-p ((st (map str any)) (lim i64)) -> bool
+  (let* ((fs (get st "fs"))
+         (a1 (fs-encoded-bytes (map-keys fs) fs 0 lim)))
+    (if (fx> a1 lim)
+      t
+      (let ((frames (get st "frames")))
+        (fx> (frames-encoded-bytes (map-keys frames) frames a1 lim) lim)))))
 
 ;; True when a validated snapshot fits within the 1 MiB canonical JSON budget.
 (def- snapshot-fits-p ((raw str) (st (map str any))) -> bool
   (let ((lim (max-snapshot-bytes)))
     (or (fx<= (len raw) lim)
-        (let ((fs (get st "fs")))
-          (and (not (fs-encoded-over-p (map-keys fs) fs 0 lim))
-               (fx<= (len (json/stringify st)) lim))))))
+        (and (not (payloads-encoded-over-p st lim))
+             (fx<= (len (json/stringify st)) lim)))))
 
 ;; Boot a fresh AlienOS snapshot with a fixed response prefix.
 (def os-boot-json ((out-buf any) (out-cap i64)) -> i64 !ffi
