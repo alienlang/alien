@@ -26,6 +26,7 @@
         (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_validate.c" "")
         (cons "ext/ml_mobile/ampk_plan.c" "")
+        (cons "ext/ml_mobile/ampk_plan_ops.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
@@ -1047,8 +1048,9 @@
 ;; keeps every unit it is charged for.
 (def- wasm-exports () -> (list str)
   (append (wasm-kernel-exports)
-          (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan" "--export=ampk_fenv_call" "--export=ampk_fenv_enter"
-                "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
+          (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan"
+                "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch" "--export=ampk_fenv_call"
+                "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
 (def- wasm-link-run ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -1498,8 +1500,8 @@
 (def- check-cold-units () -> i64 (!io !fs-ro)
   (let ((cold (mk-flags "" "MLM_COLD_UNITS")) (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
     (cond
-      ((not (equal cold (list "ampk_validate" "ampk_plan")))
-       (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") "', want 'ampk_validate ampk_plan'"))) 1)
+      ((not (equal cold (list "ampk_validate" "ampk_plan" "ampk_plan_ops")))
+       (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") "', want 'ampk_validate ampk_plan ampk_plan_ops'"))) 1)
       ((not (s/contains (read-file "Makefile") (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
       ((has-word (mk-flags "" "MLM_UNITS") "ampk_validate") (print-err "[FAIL] unit lists: a validation unit is also a hot unit") 1)
       (t 0))))
