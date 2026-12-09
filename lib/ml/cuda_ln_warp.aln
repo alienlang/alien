@@ -29,7 +29,7 @@
           ln-serial-tile-rows ln-warp-unroll ln-warp-red-slots ln-kernel-verified
           ln-cr9-fwd-ast-dt ln-cr9-fwd-rows-per-block-dt ln-warp-fwd-u64-p ln-warp-fwd-ast-for ln-warp-inv-sqrt
           ln-pk-lanes ln-pk-rows ln-pk-vecs ln-pk-ok-p ln-pk-rows-per-cta ln-pk-name ln-pk-name-for ln-pk-grid ln-pk-module
-          ln-pk-warp-ok-p ln-pk-warp-name ln-pk-warp-grid ln-pk-warp-module)
+          ln-pk-warp-ok-p ln-pk-warp-name ln-pk-warp-swish-name ln-pk-warp-grid ln-pk-warp-module ln-pk-warp-swish-module ln-pk-bfly-n)
 
   ;; Column strips a lane loads per unrolled row-pass iteration (independent loads in flight).
   (def ln-warp-unroll () -> i64 8)
@@ -1309,7 +1309,7 @@
                           (lp (cat "@" p " ld.global.cs.v4.u32 " (lr4 "w" wb) ", [%rd51]")))))))))
 
   ;; Butterfly sum of f32 register acc over g lanes (power-of-two <= 32, full-warp shfl.sync).
-  (def- ln-pk-bfly-n ((g i64) (acc str)) -> (list str)
+  (def ln-pk-bfly-n ((g i64) (acc str)) -> (list str)
     (lfor (lp-lg g) (lambda ((i i64)) -> (list str)
               (list (lp (cat "shfl.sync.bfly.b32 %f90, " acc ", " (str (fxshr (fx/ g 2) i)) ", 31, -1"))
                     (lp (cat "add.f32 " acc ", " acc ", %f90"))))))
@@ -1381,9 +1381,10 @@
   (def- ln-pk-widen1 ((dt sym) (h str) (f str)) -> str
     (if (eq dt 'bf16) (lp (cat "mov.b32 " f ", {%h7, " h "}")) (lp (cat "cvt.f32.f16 " f ", " h))))
 
-  ;; Element-aligned (2-byte) 3-pass scalar fallback for PTX LayerNorm (g lanes/row) when any 16-bit slice base is
-  ;; not 16-byte aligned. Non-unrolled loops keep register count below the fast path across all column widths.
-  (def- ln-pk-scalar-n ((dt sym) (g i64)) -> (list str)
+  ;; Element-aligned (2-byte) 3-pass scalar fallback for PTX LayerNorm (g lanes/row, optional pre-SiLU) when any
+  ;; 16-bit slice base is not 16-byte aligned. Non-unrolled loops keep register count below the fast path; uses
+  ;; its own deterministic lane-strided summation order (may differ by 1 ULP from the aligned vector path).
+  (def- ln-pk-scalar-ex ((dt sym) (g i64) (pre-silu bool)) -> (list str)
     (append
       (list "L_ln_scalar:" (lp "mov.b16 %h7, 0")
             "L_ls_top:" (lp "setp.ge.u32 %p0, %r8, %r100") (lp "@%p0 bra L_end")
@@ -1392,15 +1393,17 @@
             (lp "mov.f32 %f30, 0f00000000") (lp "mov.u32 %r21, %r3")
             "L_ls_p1:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r21, %r101") (lp "@%p0 bra L_ls_p1e")
             (lp "mul.wide.u32 %rd50, %r21, 2") (lp "add.u64 %rd51, %rd20, %rd50") (lp "mov.b16 %h0, 0")
-            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (ln-pk-widen1 dt "%h0" "%f20")
-            (lp "@%p1 add.f32 %f30, %f30, %f20") (lp (cat "add.u32 %r21, %r21, " (str g))) (lp "bra L_ls_p1")
+            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (ln-pk-widen1 dt "%h0" (if pre-silu "%f26" "%f20")))
+      (if pre-silu (v8/pk-silu "%f20" "%f26") nil)
+      (list (lp "@%p1 add.f32 %f30, %f30, %f20") (lp (cat "add.u32 %r21, %r21, " (str g))) (lp "bra L_ls_p1")
             "L_ls_p1e:")
       (ln-pk-bfly-n g "%f30")
       (list (lp "mul.f32 %f32, %f30, %f102") (lp "mov.f32 %f34, 0f00000000") (lp "mov.u32 %r21, %r3")
             "L_ls_p2:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r21, %r101") (lp "@%p0 bra L_ls_p2e")
             (lp "mul.wide.u32 %rd50, %r21, 2") (lp "add.u64 %rd51, %rd20, %rd50") (lp "mov.b16 %h0, 0")
-            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (ln-pk-widen1 dt "%h0" "%f20")
-            (lp "sub.f32 %f20, %f20, %f32") (lp "@%p1 fma.rn.f32 %f34, %f20, %f20, %f34")
+            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (ln-pk-widen1 dt "%h0" (if pre-silu "%f26" "%f20")))
+      (if pre-silu (v8/pk-silu "%f20" "%f26") nil)
+      (list (lp "sub.f32 %f20, %f20, %f32") (lp "@%p1 fma.rn.f32 %f34, %f20, %f20, %f34")
             (lp (cat "add.u32 %r21, %r21, " (str g))) (lp "bra L_ls_p2")
             "L_ls_p2e:")
       (ln-pk-bfly-n g "%f34")
@@ -1410,11 +1413,17 @@
             (lp "mov.b16 %h0, 0") (lp "mov.b16 %h1, 0") (lp "mov.b16 %h2, 0")
             (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (lp "@%p1 ld.global.nc.b16 %h1, [%rd52]")
             (lp "add.u64 %rd52, %rd3, %rd50") (lp "@%p1 ld.global.nc.b16 %h2, [%rd52]")
-            (ln-pk-widen1 dt "%h0" "%f20") (ln-pk-widen1 dt "%h1" "%f21") (ln-pk-widen1 dt "%h2" "%f22")
-            (lp "sub.f32 %f20, %f20, %f32") (lp "mul.f32 %f20, %f20, %f36") (lp "fma.rn.f32 %f20, %f20, %f21, %f22")
+            (ln-pk-widen1 dt "%h0" (if pre-silu "%f26" "%f20"))
+            (ln-pk-widen1 dt "%h1" "%f21") (ln-pk-widen1 dt "%h2" "%f22"))
+      (if pre-silu (v8/pk-silu "%f20" "%f26") nil)
+      (list (lp "sub.f32 %f20, %f20, %f32") (lp "mul.f32 %f20, %f20, %f36") (lp "fma.rn.f32 %f20, %f20, %f21, %f22")
             (lp (cat "cvt.rn." (str dt) ".f32 %h3, %f20")) (lp "add.u64 %rd50, %rd51, %rd5")
             (lp "@%p1 st.global.b16 [%rd50], %h3") (lp (cat "add.u32 %r21, %r21, " (str g))) (lp "bra L_ls_p3")
             "L_ls_p3e:" (lp "add.u32 %r8, %r8, %r9") (lp "bra L_ls_top"))))
+
+  ;; Element-aligned (2-byte) 3-pass scalar fallback for PTX LayerNorm (g lanes/row).
+  (def- ln-pk-scalar-n ((dt sym) (g i64)) -> (list str)
+    (ln-pk-scalar-ex dt g nil))
 
   ;; Element-aligned (2-byte) 3-pass scalar fallback for the 16-lane PTX LayerNorm.
   (def- ln-pk-scalar ((dt sym)) -> (list str)
@@ -1470,6 +1479,10 @@
   ;; Entry name of the warp-per-row PTX LayerNorm for (dt, cols).
   (def ln-pk-warp-name ((dt sym) (cols i64)) -> str
     (cat "alien_pk_ln_fwd_w32_" (str dt) "_c" (str cols)))
+
+  ;; Entry name of the warp-per-row PTX Swish-LayerNorm (LayerNorm(SiLU(x))) for (dt, cols).
+  (def ln-pk-warp-swish-name ((dt sym) (cols i64)) -> str
+    (cat "alien_pk_swish_ln_fwd_w32_" (str dt) "_c" (str cols)))
 
   ;; Grid of the warp-per-row PTX LayerNorm (8 rows / CTA, grid-stride past 65535).
   (def ln-pk-warp-grid ((rows i64)) -> (list i64)
@@ -1530,11 +1543,17 @@
               (lp (cat "@%p1 st.global.cs.v2.b32 [%rd50], " (lr2 "w" (fx+ wb (fx* 4 nv4))))))
         nil)))
 
-  ;; Single-pass statistics + affine + pack over nw words (%w0..nw-1) with hoisted w (%w16..) and b (%w32..).
-  (def- ln-pk-warp-body ((dt sym) (nw i64)) -> (list str)
+  ;; Single-pass statistics + affine + pack over nw words (%w0..nw-1) with hoisted w (%w16..), b (%w32..) and
+  ;; optional pre-SiLU (kept in FP32 without intermediate 16-bit rounding, yielding higher precision than unfused).
+  (def- ln-pk-warp-body ((dt sym) (nw i64) (pre-silu bool)) -> (list str)
     (append
       (lfor nw (lambda ((q i64)) -> (list str)
-                 (ln-pk-widen2 dt (lr "w" q) (lr "x" (fx* 2 q)) (lr "x" (fx+ (fx* 2 q) 1)))))
+                 (let ((x0 (lr "x" (fx* 2 q))) (x1 (lr "x" (fx+ (fx* 2 q) 1))))
+                   (if pre-silu
+                     (append (ln-pk-widen2 dt (lr "w" q) "%f26" "%f27")
+                             (v8/pk-silu x0 "%f26")
+                             (v8/pk-silu x1 "%f27"))
+                     (ln-pk-widen2 dt (lr "w" q) x0 x1)))))
       (list (lp "mov.f32 %f30, 0f00000000"))
       (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str) (list (lp (cat "add.f32 %f30, %f30, " (lr "x" i))))))
       (ln-pk-bfly-n 32 "%f30")
@@ -1555,12 +1574,13 @@
                            (lp (cat "fma.rn.f32 " x1 ", " x1 ", %f23, %f25"))
                            (lp (cat "cvt.rn." (str dt) "x2.f32 " (lr "w" (fx+ 64 q)) ", " x1 ", " x0)))))))))
 
-  ;; Warp-per-row (G=32) PTX LayerNorm entry for 16-bit dt and cols in {128, 256, 384, 512}.
-  (def- ln-pk-warp-ptx ((dt sym) (cols i64)) -> (list str)
+  ;; Warp-per-row (G=32) PTX (Swish-)LayerNorm entry for 16-bit dt and cols in {128, 256, 384, 512}.
+  (def- ln-pk-warp-ptx ((dt sym) (cols i64) (pre-silu bool)) -> (list str)
     (let* ((m (fx/ cols 128)) (nv4 (fx/ m 2)) (nv2 (fxmod m 2)) (nw (fx* 2 m))
+           (name (if pre-silu (ln-pk-warp-swish-name dt cols) (ln-pk-warp-name dt cols)))
            (ps (list (cons 'r "x") (cons 'r "w") (cons 'r "b") (cons 'w "y") (cons 'u32 "rows") (cons 'u32 "cols") (cons 'f32 "eps"))))
       (append
-        (v8/pk-head (ln-pk-warp-name dt cols) ps 256 0)
+        (v8/pk-head name ps 256 0)
         (ln-pk-warp-guard cols)
         (list (lp "mov.u32 %r0, %tid.x") (lp "and.b32 %r1, %r0, 31") (lp "shr.u32 %r2, %r0, 5")
               (lp "mov.u32 %r3, %r1") (lp "mov.u32 %r4, 0") (lp "mov.u32 %r11, %r2")
@@ -1577,16 +1597,22 @@
               (lp "mul.wide.u32 %rd20, %r20, %r10") (lp "add.u64 %rd20, %rd20, %rd1"))
         (lfor nw (lambda ((q i64)) -> (list str) (list (lp (cat "mov.b32 " (lr "w" q) ", 0")))))
         (ln-pk-warp-vload "%rd20" 0 nv4 nv2 "ld.global.nc.L1::no_allocate" "@%p1 ")
-        (ln-pk-warp-body dt nw)
+        (ln-pk-warp-body dt nw pre-silu)
         (ln-pk-warp-vstore 64 nv4 nv2)
         (list (lp "add.u32 %r8, %r8, %r9") (lp "bra L_top"))
-        (ln-pk-scalar-n dt 32)
+        (ln-pk-scalar-ex dt 32 pre-silu)
         (list "L_end:" (lp "ret") "}"))))
 
   ;; PTX module text of the warp-per-row LayerNorm forward for (dt, cols); fails closed unless ln-pk-warp-ok-p.
   (def ln-pk-warp-module ((dt sym) (cols i64)) -> str
-    (if (ln-pk-warp-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-warp-ptx dt cols)))
+    (if (ln-pk-warp-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-warp-ptx dt cols nil)))
       (error (cat "ln-pk-warp-module: unsupported " (str dt) " cols " (str cols)))))
+
+  ;; PTX module text of the warp-per-row Swish-LayerNorm forward for (dt, cols); fails closed unless ln-pk-warp-ok-p.
+  ;; Keeps silu(x) in FP32 without intermediate 16-bit rounding (higher precision than unfused silu + layernorm).
+  (def ln-pk-warp-swish-module ((dt sym) (cols i64)) -> str
+    (if (ln-pk-warp-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-warp-ptx dt cols t)))
+      (error (cat "ln-pk-warp-swish-module: unsupported " (str dt) " cols " (str cols)))))
 
   ;; PTX module text of the LayerNorm forward for (dt, cols); fails closed unless ln-pk-ok-p.
   (def ln-pk-module ((dt sym) (cols i64)) -> str

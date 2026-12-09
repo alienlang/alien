@@ -27,7 +27,7 @@
           split-row-ln-dw-db-stage2-ast split-row-ln-dw-db-stage2-grid split-row-ln-dw-db-stage2-block
           vec8-add-mul-silu-ast vec8-add-mul-silu-grid vec8-add-mul-silu-block
           vec8-bias-act-res-ast vec8-bias-act-res-grid vec8-bias-act-res-block
-          vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-guard-align16 pk-chk-mul8 pk-widen4 pk-pack4 pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
+          vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-guard-align16 pk-chk-mul8 pk-widen pk-widen1 pk-widen4 pk-pack4 pk-silu pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
           pk-ew-grid pk-ew-block pk-sr-ok-p pk-sr-vc pk-sr-block pk-sr-splits pk-sr-rows-per-split pk-sr-s1-grid pk-sr-s2-grid
           pk-sr-s2-block pk-sr-s1-module pk-sr-s2-module
           pk-sr-unroll pk-sr-s1-name pk-sr-s2-name pk-s2-lanes)
@@ -862,7 +862,7 @@
     (cat (string-join (append (list ".version 7.4" ".target sm_80" ".address_size 64" "") (cat-lines entries)) "\n") "\n"))
 
   ;; Widens u32 word w of two dt halves into f32 lo (element 2k) and hi (element 2k + 1).
-  (def- pk-widen ((dt sym) (w str) (lo str) (hi str)) -> (list str)
+  (def pk-widen ((dt sym) (w str) (lo str) (hi str)) -> (list str)
     (if (eq dt 'bf16)
       (list (pi (cat "shl.b32 " lo ", " w ", 16")) (pi (cat "and.b32 " hi ", " w ", -65536")))
       (list (pi (cat "mov.b32 {%h0, %h1}, " w)) (pi (cat "cvt.f32.f16 " lo ", %h0")) (pi (cat "cvt.f32.f16 " hi ", %h1")))))
@@ -879,10 +879,13 @@
                               ", " (rg "x" (fx+ xb (fx* 2 k)))))))))
 
   ;; f32 SiLU out = v * 1 / (1 + 2^(-v log2 e)) (ex2.approx + rcp.approx; NaN propagates, +-inf as v * sigmoid).
-  (def- pk-silu ((out str) (v str)) -> (list str)
-    (list (pi (cat "mul.f32 %f20, " v ", 0fBFB8AA3B")) (pi "ex2.approx.ftz.f32 %f20, %f20")
-          (pi "add.f32 %f20, %f20, 0f3F800000") (pi "rcp.approx.ftz.f32 %f20, %f20")
-          (pi (cat "mul.f32 " out ", " v ", %f20"))))
+  ;; Fails closed if out == v or v == "%f20" because %f20 is internal scratch.
+  (def pk-silu ((out str) (v str)) -> (list str)
+    (if (or (equal out v) (equal v "%f20"))
+      (error (cat "pk-silu: invalid register aliasing out=" out " v=" v))
+      (list (pi (cat "mul.f32 %f20, " v ", 0fBFB8AA3B")) (pi "ex2.approx.ftz.f32 %f20, %f20")
+            (pi "add.f32 %f20, %f20, 0f3F800000") (pi "rcp.approx.ftz.f32 %f20, %f20")
+            (pi (cat "mul.f32 " out ", " v ", %f20")))))
 
   ;; f32 activation act (none, relu or silu) of v into out (relu keeps NaN: max.NaN).
   (def- pk-act ((act sym) (out str) (v str)) -> (list str)
@@ -994,7 +997,7 @@
                                 (list (pi "setp.lt.u64 %p31, %rd67, %rd66"))))))
 
   ;; Widens one 16-bit register h (bf16 / f16) into f32 register f (%h7 holds 0 for bf16).
-  (def- pk-widen1 ((dt sym) (h str) (f str)) -> str
+  (def pk-widen1 ((dt sym) (h str) (f str)) -> str
     (if (eq dt 'bf16) (pi (cat "mov.b32 " f ", {%h7, " h "}")) (pi (cat "cvt.f32.f16 " f ", " h))))
 
   ;; Element-aligned (2-byte) scalar fallback for ams and bar when any 16-bit slice base is not 16-byte aligned.
@@ -1279,11 +1282,11 @@
     (let ((_ok (assert-ew! "pk-ew-ptx-module" op act dt rows cols)))
       (pk-ptx-module (list (pk-ew-ptx op (if (eq op 'ams) 'none act) dt)))))
 
-  ;; Grid of an elementwise kernel: 512 vectors per CTA (2 trips of 1 vector per thread for both ams and bar),
-  ;; grid-stride past 65535 CTAs.
+  ;; Grid of an elementwise kernel: 1024 vectors per CTA (4 trips of 1 vector per thread for both ams and bar),
+  ;; amortizing bar's startup rem.u32 and CTA launch overhead; grid-stride past 65535 CTAs.
   (def pk-ew-grid ((op sym) (dt sym) (rows i64) (cols i64)) -> (list i64)
     (let* ((_ok (assert-ew! "pk-ew-grid" op 'none dt rows cols))
-           (g (ceil-div (fx/ (fx* rows cols) 8) 512)))
+           (g (ceil-div (fx/ (fx* rows cols) 8) 1024)))
       (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1)))
 
   ;; Block of every CR13 elementwise kernel.
