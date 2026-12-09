@@ -135,6 +135,24 @@ void dev_irq(unsigned which) {
         lapic_eoi(LAPIC, LAPIC_LEN);
         return;
     }
+    if (which == 1 && capstone_mode) {
+        u32 st_reg = *(volatile u32 *)(uintptr_t)(G_VNET_MMIO + VM_STATUS);
+        if ((isr & 2) || (st_reg & VD_S_NEEDS_RESET)) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            dma_quarantined = 1;
+            net_up = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+            pin_mask(1, 1);
+        }
+        netbroker_on_irq();
+        int owner = lines[1].owner;
+        if (owner >= 0) {
+            __atomic_add_fetch(&lines[1].pending, 1, __ATOMIC_SEQ_CST);
+            dom_irq_wake(owner, 1);
+        }
+        lapic_eoi(LAPIC, LAPIC_LEN);
+        return;
+    }
     if (which == 0 && capstone_mode) {
         u32 st_reg = *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + VM_STATUS);
         if (isr & 2) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
@@ -768,6 +786,83 @@ void capstone_blk_clear_owner(unsigned d) {
         pin_mask(0, 1);
     }
     spin_unlock_irqrestore(&frame_lock, rf);
+}
+
+/* ---- Capstone Wave-3 VirtIO-Net IRQ gate, reset & queue bringup ---- */
+static inline u32 vnet_rd32(u32 off) { return *(volatile u32 *)(uintptr_t)(G_VNET_MMIO + off); }
+
+i64 capstone_net_irq_gate(unsigned d, u64 caller_dom_gen, int is_ack) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (dma_quarantined) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    if (!netbroker_nic_is_live_locked(caller_dom_gen)) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_ESTALE;
+    }
+    i64 r = 0;
+    if (!is_ack) {
+        if (lines[1].owner >= 0 && lines[1].owner != (int)d) r = AOS_EBUSY;
+        else {
+            lines[1].owner = (int)d;
+            lines[1].pending = 0;
+            pin_mask(1, 0);
+        }
+    } else {
+        if (lines[1].owner != (int)d) r = AOS_EPERM;
+        else pin_mask(1, 0);
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return r;
+}
+
+void capstone_net_clear_owner(unsigned d) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (lines[1].owner == (int)d) {
+        lines[1].owner = -1;
+        lines[1].pending = 0;
+        pin_mask(1, 1);
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+}
+
+void capstone_net_mask_pin(int masked) {
+    pin_mask(1, masked);
+}
+
+i64 capstone_net_reset_sync(u64 timeout_ms) {
+    /* Caller must NOT hold frame_lock (vdev_reset may wait up to timeout_ms for VMM worker drain). */
+    vdev_reset(VNET, VDEV_LEN);
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    for (;;) {
+        u32 st = vnet_rd32(VM_STATUS);
+        if (st == 0) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            net_up = 0;
+            rx_busy = tx_busy = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return 0;
+        }
+        if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            capstone_blk_quarantine_latch_locked();
+            net_up = 0;
+            pin_mask(1, 1);
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EIO;
+        }
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+int capstone_net_reinit_queues(void) {
+    int ok = net_bringup();
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    net_up = ok;
+    rx_busy = tx_busy = 0;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return ok;
 }
 
 /* ---- Capstone Wave-2 VirtIO-GPU 2D & VirtIO-Input kernel subsystems ---- */
