@@ -1356,6 +1356,9 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
