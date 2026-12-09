@@ -11,12 +11,22 @@ demo in [`examples/ml/two_stage_retrieval.aln`](../examples/ml/two_stage_retriev
 
 ## Index types
 
-| type | FAISS analogue | build | search knobs |
-|---|---|---|---|
-| `flat` | `IndexFlatL2` / `IndexFlatIP` | none | exact, queries tiled 8 at a time |
-| `ivf_flat` | `IndexIVFFlat` | k-means (`nlist`, `iters`, `seed`) | `nprobe` |
-| `ivf_pq` | `IndexIVFPQ` (`nbits=8`) | coarse k-means + residual PQ (`m` sub-quantizers x 256 codes) | `nprobe`, `rerank` (exact re-rank depth), `rerank_src` |
-| `hnsw` | `IndexHNSWFlat` | graph (`hnsw_m`, `efc`, `seed`) | `ef` |
+- **`flat`:**
+  - **FAISS analogue:** `IndexFlatL2` / `IndexFlatIP`
+  - **build:** none
+  - **search knobs:** exact, queries tiled 8 at a time
+- **`ivf_flat`:**
+  - **FAISS analogue:** `IndexIVFFlat`
+  - **build:** k-means (`nlist`, `iters`, `seed`)
+  - **search knobs:** `nprobe`
+- **`ivf_pq`:**
+  - **FAISS analogue:** `IndexIVFPQ` (`nbits=8`)
+  - **build:** coarse k-means + residual PQ (`m` sub-quantizers x 256 codes)
+  - **search knobs:** `nprobe`, `rerank` (exact re-rank depth), `rerank_src`
+- **`hnsw`:**
+  - **FAISS analogue:** `IndexHNSWFlat`
+  - **build:** graph (`hnsw_m`, `efc`, `seed`)
+  - **search knobs:** `ef`
 
 Metrics are `l2` (squared L2, ascending) and `ip` (inner product, descending). Cosine is `ip`
 on L2-normalized vectors. Every search can take an allowed-id bitmap (`filter=h:<u8 tensor>`,
@@ -31,17 +41,33 @@ from a fixed 63-entry per-daemon table, are generation tagged (a freed or stale 
 names a later index), and are independent of tensor slots and epochs. Daemon shutdown releases
 every live index (heap buffers and `mmap` regions).
 
-| verb | arguments | reply |
-|---|---|---|
-| `ANN_CREATE` | `<flat\|ivf_flat\|ivf_pq\|hnsw> <l2\|ip> <d> [nlist= m= nbits=8 store=0\|1 hnsw_m= efc= seed= iters=]` | index handle |
-| `ANN_TRAIN` | `<idx> h:<f32 n*d> <n>` (no-op for flat, hnsw) | `n` |
-| `ANN_ADD` | `<idx> h:<f32 n*d> <n> <h:<i64 ids>\|none>` | new `ntotal` |
-| `ANN_SEARCH` | `<idx> h:<f32 nq*d> <nq> <k> [nprobe= ef= rerank= filter=h: rerank_src=h:]` | `<dist_h> <label_h>` |
-| `ANN_SAVE` | `<idx> </absolute/path>` | file bytes |
-| `ANN_LOAD` | `</absolute/path> [mmap=0\|1]` | index handle |
-| `ANN_INFO` | `<idx>` | `type= metric= d= ntotal= trained= readonly= nlist= pq_m= nbits= store= hnsw_m= efc= max_level= max_id= bytes=` |
-| `ANN_EXPORT` | `<idx> centroids\|codebook` | `f32` tensor handle |
-| `ANN_FREE` | `<idx>` | empty |
+- **`ANN_CREATE`:**
+  - **arguments:** `<flat|ivf_flat|ivf_pq|hnsw> <l2|ip> <d> [nlist= m= nbits=8 store=0|1 hnsw_m= efc= seed= iters=]`
+  - **reply:** index handle
+- **`ANN_TRAIN`:**
+  - **arguments:** `<idx> h:<f32 n*d> <n>` (no-op for flat, hnsw)
+  - **reply:** `n`
+- **`ANN_ADD`:**
+  - **arguments:** `<idx> h:<f32 n*d> <n> <h:<i64 ids>|none>`
+  - **reply:** new `ntotal`
+- **`ANN_SEARCH`:**
+  - **arguments:** `<idx> h:<f32 nq*d> <nq> <k> [nprobe= ef= rerank= filter=h: rerank_src=h:]`
+  - **reply:** `<dist_h> <label_h>`
+- **`ANN_SAVE`:**
+  - **arguments:** `<idx> </absolute/path>`
+  - **reply:** file bytes
+- **`ANN_LOAD`:**
+  - **arguments:** `</absolute/path> [mmap=0|1]`
+  - **reply:** index handle
+- **`ANN_INFO`:**
+  - **arguments:** `<idx>`
+  - **reply:** `type= metric= d= ntotal= trained= readonly= nlist= pq_m= nbits= store= hnsw_m= efc= max_level= max_id= bytes=`
+- **`ANN_EXPORT`:**
+  - **arguments:** `<idx> centroids|codebook`
+  - **reply:** `f32` tensor handle
+- **`ANN_FREE`:**
+  - **arguments:** `<idx>`
+  - **reply:** empty
 
 Validation fails closed with typed codes: `ERR_PARSE` (malformed tokens, unknown type/metric),
 `ERR_INVALID_ARG` (bad options, `k` outside `[1, min(ntotal, 65536)]`, `nprobe > nlist`,
@@ -146,83 +172,392 @@ scales poorly on this loaded host. Recall is 10-recall@10 against exact search.
 
 #### CPU ANN, small: n=100000 d=128 nq=5000 k=10, threads=16, 7 interleaved reps (median [p10, p90])
 
-| index | param | Alien R@10 | FAISS R@10 | Alien QPS | FAISS QPS | Alien/FAISS |
-|---|---|---|---|---|---|---|
-| flat | nprobe=0 | 1.00 | 1.00 | 14398.6 [13343.0, 14634.5] | 16357.9 [14275.3, 17343.9] | 0.88 |
-| ivf1k | nprobe=1 | 0.95 | 0.95 | 734309.1 [700808.7, 818996.8] | 102362.0 [77051.8, 156935.7] | 7.17 |
-| ivf1k | nprobe=4 | 1.00 | 1.00 | 430582.8 [387032.0, 491161.1] | 113949.9 [110840.0, 132951.4] | 3.78 |
-| ivf1k | nprobe=16 | 1.00 | 1.00 | 163471.3 [148581.6, 180937.8] | 75947.5 [75001.9, 91856.5] | 2.15 |
-| ivf1k | nprobe=64 | 1.00 | 1.00 | 44980.7 [40367.7, 51300.6] | 26584.1 [25929.6, 33343.6] | 1.69 |
-| ivf4k | nprobe=1 | 0.53 | 0.55 | 283209.0 [273493.9, 314279.7] | 136920.0 [98935.6, 160869.1] | 2.07 |
-| ivf4k | nprobe=4 | 0.97 | 0.97 | 251937.1 [230626.2, 275504.2] | 93550.9 [90470.2, 111507.5] | 2.69 |
-| ivf4k | nprobe=16 | 1.00 | 1.00 | 167455.1 [162144.7, 186110.0] | 73253.3 [68567.0, 75805.7] | 2.29 |
-| ivf4k | nprobe=64 | 1.00 | 1.00 | 74441.5 [71116.0, 84962.3] | 61174.7 [54044.6, 66735.9] | 1.22 |
-| pq16 | nprobe=4 | 0.40 | 0.40 | 442678.8 [420078.1, 468769.1] | 122785.2 [102291.9, 152534.1] | 3.61 |
-| pq16 | nprobe=16 | 0.40 | 0.40 | 152364.9 [147862.0, 163354.7] | 86385.3 [81296.6, 96213.8] | 1.76 |
-| pq16 | nprobe=64 | 0.40 | 0.40 | 44702.6 [43144.2, 46577.3] | 37741.4 [33070.7, 42879.8] | 1.18 |
-| pq32 | nprobe=4 | 0.62 | 0.63 | 357000.5 [330158.8, 375520.6] | 179227.6 [166554.2, 193553.7] | 1.99 |
-| pq32 | nprobe=16 | 0.62 | 0.63 | 113384.9 [109576.6, 118162.0] | 70114.4 [64829.4, 72134.9] | 1.62 |
-| pq32 | nprobe=64 | 0.62 | 0.63 | 31831.9 [31187.8, 34287.1] | 22298.9 [22122.2, 25368.1] | 1.43 |
-| hnsw16 | ef=16 | 0.89 | 0.89 | 434688.3 [385767.8, 482979.4] | 430004.6 [411616.6, 466867.0] | 1.01 |
-| hnsw16 | ef=32 | 0.96 | 0.96 | 280409.7 [274334.3, 309268.5] | 316894.4 [296932.8, 345659.2] | 0.88 |
-| hnsw16 | ef=64 | 0.99 | 0.98 | 193409.7 [174508.5, 210725.4] | 209950.7 [200097.2, 220990.4] | 0.92 |
-| hnsw16 | ef=128 | 0.99 | 0.99 | 107131.7 [105934.8, 122512.3] | 107781.9 [103676.6, 117510.5] | 0.99 |
-| hnsw16 | ef=256 | 1.00 | 1.00 | 50228.9 [47534.3, 56985.7] | 49718.6 [45879.7, 54403.5] | 1.01 |
-| hnsw32 | ef=16 | 0.95 | 0.96 | 376171.9 [340060.3, 444126.4] | 353425.5 [183075.7, 411392.4] | 1.06 |
-| hnsw32 | ef=64 | 1.00 | 1.00 | 184893.6 [170356.9, 215833.4] | 189182.9 [158521.3, 212994.2] | 0.98 |
-| hnsw32 | ef=256 | 1.00 | 1.00 | 46488.3 [42205.3, 51002.5] | 39821.3 [36906.7, 48567.2] | 1.17 |
+- **flat:**
+  - **param:** nprobe=0
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 14398.6 [13343.0, 14634.5]
+  - **FAISS QPS:** 16357.9 [14275.3, 17343.9]
+  - **Alien/FAISS:** 0.88
+- **ivf1k:**
+  - **param:** nprobe=1
+  - **Alien R@10:** 0.95
+  - **FAISS R@10:** 0.95
+  - **Alien QPS:** 734309.1 [700808.7, 818996.8]
+  - **FAISS QPS:** 102362.0 [77051.8, 156935.7]
+  - **Alien/FAISS:** 7.17
+- **ivf1k:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 430582.8 [387032.0, 491161.1]
+  - **FAISS QPS:** 113949.9 [110840.0, 132951.4]
+  - **Alien/FAISS:** 3.78
+- **ivf1k:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 163471.3 [148581.6, 180937.8]
+  - **FAISS QPS:** 75947.5 [75001.9, 91856.5]
+  - **Alien/FAISS:** 2.15
+- **ivf1k:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 44980.7 [40367.7, 51300.6]
+  - **FAISS QPS:** 26584.1 [25929.6, 33343.6]
+  - **Alien/FAISS:** 1.69
+- **ivf4k:**
+  - **param:** nprobe=1
+  - **Alien R@10:** 0.53
+  - **FAISS R@10:** 0.55
+  - **Alien QPS:** 283209.0 [273493.9, 314279.7]
+  - **FAISS QPS:** 136920.0 [98935.6, 160869.1]
+  - **Alien/FAISS:** 2.07
+- **ivf4k:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 0.97
+  - **FAISS R@10:** 0.97
+  - **Alien QPS:** 251937.1 [230626.2, 275504.2]
+  - **FAISS QPS:** 93550.9 [90470.2, 111507.5]
+  - **Alien/FAISS:** 2.69
+- **ivf4k:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 167455.1 [162144.7, 186110.0]
+  - **FAISS QPS:** 73253.3 [68567.0, 75805.7]
+  - **Alien/FAISS:** 2.29
+- **ivf4k:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 74441.5 [71116.0, 84962.3]
+  - **FAISS QPS:** 61174.7 [54044.6, 66735.9]
+  - **Alien/FAISS:** 1.22
+- **pq16:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 0.40
+  - **FAISS R@10:** 0.40
+  - **Alien QPS:** 442678.8 [420078.1, 468769.1]
+  - **FAISS QPS:** 122785.2 [102291.9, 152534.1]
+  - **Alien/FAISS:** 3.61
+- **pq16:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 0.40
+  - **FAISS R@10:** 0.40
+  - **Alien QPS:** 152364.9 [147862.0, 163354.7]
+  - **FAISS QPS:** 86385.3 [81296.6, 96213.8]
+  - **Alien/FAISS:** 1.76
+- **pq16:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 0.40
+  - **FAISS R@10:** 0.40
+  - **Alien QPS:** 44702.6 [43144.2, 46577.3]
+  - **FAISS QPS:** 37741.4 [33070.7, 42879.8]
+  - **Alien/FAISS:** 1.18
+- **pq32:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 0.62
+  - **FAISS R@10:** 0.63
+  - **Alien QPS:** 357000.5 [330158.8, 375520.6]
+  - **FAISS QPS:** 179227.6 [166554.2, 193553.7]
+  - **Alien/FAISS:** 1.99
+- **pq32:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 0.62
+  - **FAISS R@10:** 0.63
+  - **Alien QPS:** 113384.9 [109576.6, 118162.0]
+  - **FAISS QPS:** 70114.4 [64829.4, 72134.9]
+  - **Alien/FAISS:** 1.62
+- **pq32:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 0.62
+  - **FAISS R@10:** 0.63
+  - **Alien QPS:** 31831.9 [31187.8, 34287.1]
+  - **FAISS QPS:** 22298.9 [22122.2, 25368.1]
+  - **Alien/FAISS:** 1.43
+- **hnsw16:**
+  - **param:** ef=16
+  - **Alien R@10:** 0.89
+  - **FAISS R@10:** 0.89
+  - **Alien QPS:** 434688.3 [385767.8, 482979.4]
+  - **FAISS QPS:** 430004.6 [411616.6, 466867.0]
+  - **Alien/FAISS:** 1.01
+- **hnsw16:**
+  - **param:** ef=32
+  - **Alien R@10:** 0.96
+  - **FAISS R@10:** 0.96
+  - **Alien QPS:** 280409.7 [274334.3, 309268.5]
+  - **FAISS QPS:** 316894.4 [296932.8, 345659.2]
+  - **Alien/FAISS:** 0.88
+- **hnsw16:**
+  - **param:** ef=64
+  - **Alien R@10:** 0.99
+  - **FAISS R@10:** 0.98
+  - **Alien QPS:** 193409.7 [174508.5, 210725.4]
+  - **FAISS QPS:** 209950.7 [200097.2, 220990.4]
+  - **Alien/FAISS:** 0.92
+- **hnsw16:**
+  - **param:** ef=128
+  - **Alien R@10:** 0.99
+  - **FAISS R@10:** 0.99
+  - **Alien QPS:** 107131.7 [105934.8, 122512.3]
+  - **FAISS QPS:** 107781.9 [103676.6, 117510.5]
+  - **Alien/FAISS:** 0.99
+- **hnsw16:**
+  - **param:** ef=256
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 50228.9 [47534.3, 56985.7]
+  - **FAISS QPS:** 49718.6 [45879.7, 54403.5]
+  - **Alien/FAISS:** 1.01
+- **hnsw32:**
+  - **param:** ef=16
+  - **Alien R@10:** 0.95
+  - **FAISS R@10:** 0.96
+  - **Alien QPS:** 376171.9 [340060.3, 444126.4]
+  - **FAISS QPS:** 353425.5 [183075.7, 411392.4]
+  - **Alien/FAISS:** 1.06
+- **hnsw32:**
+  - **param:** ef=64
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 184893.6 [170356.9, 215833.4]
+  - **FAISS QPS:** 189182.9 [158521.3, 212994.2]
+  - **Alien/FAISS:** 0.98
+- **hnsw32:**
+  - **param:** ef=256
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 46488.3 [42205.3, 51002.5]
+  - **FAISS QPS:** 39821.3 [36906.7, 48567.2]
+  - **Alien/FAISS:** 1.17
 
-| index | Alien build s | FAISS build s | Alien MiB | FAISS MiB (serialized) |
-|---|---|---|---|---|
-| flat | 0.05 | 0.03 | 65 | 48 |
-| ivf1k | 0.72 | 0.89 | 68 | 50 |
-| ivf4k | 3.45 | 3.48 | 79 | 51 |
-| pq16 | 1.72 | 1.20 | 4 | 2 |
-| pq32 | 2.93 | 1.18 | 6 | 4 |
-| hnsw16 | 0.82 | 0.65 | 83 | 62 |
-| hnsw32 | 0.93 | 0.95 | 99 | 74 |
+- **flat:**
+  - **Alien build s:** 0.05
+  - **FAISS build s:** 0.03
+  - **Alien MiB:** 65
+  - **FAISS MiB (serialized):** 48
+- **ivf1k:**
+  - **Alien build s:** 0.72
+  - **FAISS build s:** 0.89
+  - **Alien MiB:** 68
+  - **FAISS MiB (serialized):** 50
+- **ivf4k:**
+  - **Alien build s:** 3.45
+  - **FAISS build s:** 3.48
+  - **Alien MiB:** 79
+  - **FAISS MiB (serialized):** 51
+- **pq16:**
+  - **Alien build s:** 1.72
+  - **FAISS build s:** 1.20
+  - **Alien MiB:** 4
+  - **FAISS MiB (serialized):** 2
+- **pq32:**
+  - **Alien build s:** 2.93
+  - **FAISS build s:** 1.18
+  - **Alien MiB:** 6
+  - **FAISS MiB (serialized):** 4
+- **hnsw16:**
+  - **Alien build s:** 0.82
+  - **FAISS build s:** 0.65
+  - **Alien MiB:** 83
+  - **FAISS MiB (serialized):** 62
+- **hnsw32:**
+  - **Alien build s:** 0.93
+  - **FAISS build s:** 0.95
+  - **Alien MiB:** 99
+  - **FAISS MiB (serialized):** 74
 
 #### CPU ANN, large: n=1000000 d=128 nq=1000 k=10, threads=16, 7 interleaved reps (median [p10, p90])
 
-| index | param | Alien R@10 | FAISS R@10 | Alien QPS | FAISS QPS | Alien/FAISS |
-|---|---|---|---|---|---|---|
-| ivf1k | nprobe=1 | 0.99 | 0.99 | 70232.9 [38109.7, 96412.6] | 53982.9 [26593.1, 65601.9] | 1.30 |
-| ivf1k | nprobe=4 | 1.00 | 1.00 | 14739.5 [13320.9, 22073.8] | 14401.6 [13002.2, 16389.6] | 1.02 |
-| ivf1k | nprobe=16 | 1.00 | 1.00 | 3690.3 [3621.6, 5412.0] | 3920.9 [3050.7, 4146.4] | 0.94 |
-| ivf1k | nprobe=64 | 1.00 | 1.00 | 973.8 [894.5, 1329.5] | 1021.2 [958.3, 1230.8] | 0.95 |
-| ivf4k | nprobe=1 | 0.96 | 0.94 | 195195.1 [86141.7, 228285.8] | 66922.1 [34842.1, 245401.6] | 2.92 |
-| ivf4k | nprobe=4 | 1.00 | 1.00 | 61735.8 [49317.6, 75431.1] | 48406.3 [40136.0, 79134.4] | 1.28 |
-| ivf4k | nprobe=16 | 1.00 | 1.00 | 15908.8 [15064.5, 22209.9] | 15434.9 [11133.7, 21948.4] | 1.03 |
-| ivf4k | nprobe=64 | 1.00 | 1.00 | 4079.7 [3927.1, 5206.1] | 3989.1 [3544.9, 5304.2] | 1.02 |
-| pq16 | nprobe=4 | 0.18 | 0.17 | 77759.1 [71532.6, 86890.0] | 58586.5 [57211.8, 68476.8] | 1.33 |
-| pq16 | nprobe=16 | 0.18 | 0.17 | 20440.3 [18440.9, 22412.5] | 15662.1 [14718.2, 17930.7] | 1.31 |
-| pq16 | nprobe=64 | 0.18 | 0.17 | 5631.1 [5118.1, 5893.6] | 4243.8 [4027.9, 4511.2] | 1.33 |
-| pq32 | nprobe=4 | 0.37 | 0.38 | 47218.8 [42440.7, 54478.2] | 44266.6 [42478.1, 50632.6] | 1.07 |
-| pq32 | nprobe=16 | 0.37 | 0.38 | 11626.0 [10683.5, 13259.7] | 11407.4 [10143.3, 11757.3] | 1.02 |
-| pq32 | nprobe=64 | 0.37 | 0.38 | 3209.3 [3022.6, 3594.2] | 2985.8 [2759.3, 3401.0] | 1.07 |
-| hnsw16 | ef=16 | 0.63 | 0.63 | 248033.2 [209315.5, 264542.0] | 109975.7 [42596.1, 133789.1] | 2.26 |
-| hnsw16 | ef=64 | 0.80 | 0.81 | 108953.4 [94114.5, 119095.8] | 103905.2 [60041.2, 110917.8] | 1.05 |
-| hnsw16 | ef=256 | 0.91 | 0.92 | 42843.0 [39627.9, 51031.6] | 37607.2 [36211.5, 41243.2] | 1.14 |
-| hnsw32 | ef=16 | 0.76 | 0.82 | 205642.8 [157058.2, 262649.1] | 165069.1 [70727.6, 185750.8] | 1.25 |
-| hnsw32 | ef=64 | 0.91 | 0.92 | 100469.1 [84969.1, 120952.5] | 70933.6 [41383.7, 105546.0] | 1.42 |
-| hnsw32 | ef=256 | 0.96 | 0.97 | 44522.4 [39754.0, 51533.7] | 35166.6 [31593.9, 43557.9] | 1.27 |
+- **ivf1k:**
+  - **param:** nprobe=1
+  - **Alien R@10:** 0.99
+  - **FAISS R@10:** 0.99
+  - **Alien QPS:** 70232.9 [38109.7, 96412.6]
+  - **FAISS QPS:** 53982.9 [26593.1, 65601.9]
+  - **Alien/FAISS:** 1.30
+- **ivf1k:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 14739.5 [13320.9, 22073.8]
+  - **FAISS QPS:** 14401.6 [13002.2, 16389.6]
+  - **Alien/FAISS:** 1.02
+- **ivf1k:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 3690.3 [3621.6, 5412.0]
+  - **FAISS QPS:** 3920.9 [3050.7, 4146.4]
+  - **Alien/FAISS:** 0.94
+- **ivf1k:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 973.8 [894.5, 1329.5]
+  - **FAISS QPS:** 1021.2 [958.3, 1230.8]
+  - **Alien/FAISS:** 0.95
+- **ivf4k:**
+  - **param:** nprobe=1
+  - **Alien R@10:** 0.96
+  - **FAISS R@10:** 0.94
+  - **Alien QPS:** 195195.1 [86141.7, 228285.8]
+  - **FAISS QPS:** 66922.1 [34842.1, 245401.6]
+  - **Alien/FAISS:** 2.92
+- **ivf4k:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 61735.8 [49317.6, 75431.1]
+  - **FAISS QPS:** 48406.3 [40136.0, 79134.4]
+  - **Alien/FAISS:** 1.28
+- **ivf4k:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 15908.8 [15064.5, 22209.9]
+  - **FAISS QPS:** 15434.9 [11133.7, 21948.4]
+  - **Alien/FAISS:** 1.03
+- **ivf4k:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 1.00
+  - **FAISS R@10:** 1.00
+  - **Alien QPS:** 4079.7 [3927.1, 5206.1]
+  - **FAISS QPS:** 3989.1 [3544.9, 5304.2]
+  - **Alien/FAISS:** 1.02
+- **pq16:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 0.18
+  - **FAISS R@10:** 0.17
+  - **Alien QPS:** 77759.1 [71532.6, 86890.0]
+  - **FAISS QPS:** 58586.5 [57211.8, 68476.8]
+  - **Alien/FAISS:** 1.33
+- **pq16:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 0.18
+  - **FAISS R@10:** 0.17
+  - **Alien QPS:** 20440.3 [18440.9, 22412.5]
+  - **FAISS QPS:** 15662.1 [14718.2, 17930.7]
+  - **Alien/FAISS:** 1.31
+- **pq16:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 0.18
+  - **FAISS R@10:** 0.17
+  - **Alien QPS:** 5631.1 [5118.1, 5893.6]
+  - **FAISS QPS:** 4243.8 [4027.9, 4511.2]
+  - **Alien/FAISS:** 1.33
+- **pq32:**
+  - **param:** nprobe=4
+  - **Alien R@10:** 0.37
+  - **FAISS R@10:** 0.38
+  - **Alien QPS:** 47218.8 [42440.7, 54478.2]
+  - **FAISS QPS:** 44266.6 [42478.1, 50632.6]
+  - **Alien/FAISS:** 1.07
+- **pq32:**
+  - **param:** nprobe=16
+  - **Alien R@10:** 0.37
+  - **FAISS R@10:** 0.38
+  - **Alien QPS:** 11626.0 [10683.5, 13259.7]
+  - **FAISS QPS:** 11407.4 [10143.3, 11757.3]
+  - **Alien/FAISS:** 1.02
+- **pq32:**
+  - **param:** nprobe=64
+  - **Alien R@10:** 0.37
+  - **FAISS R@10:** 0.38
+  - **Alien QPS:** 3209.3 [3022.6, 3594.2]
+  - **FAISS QPS:** 2985.8 [2759.3, 3401.0]
+  - **Alien/FAISS:** 1.07
+- **hnsw16:**
+  - **param:** ef=16
+  - **Alien R@10:** 0.63
+  - **FAISS R@10:** 0.63
+  - **Alien QPS:** 248033.2 [209315.5, 264542.0]
+  - **FAISS QPS:** 109975.7 [42596.1, 133789.1]
+  - **Alien/FAISS:** 2.26
+- **hnsw16:**
+  - **param:** ef=64
+  - **Alien R@10:** 0.80
+  - **FAISS R@10:** 0.81
+  - **Alien QPS:** 108953.4 [94114.5, 119095.8]
+  - **FAISS QPS:** 103905.2 [60041.2, 110917.8]
+  - **Alien/FAISS:** 1.05
+- **hnsw16:**
+  - **param:** ef=256
+  - **Alien R@10:** 0.91
+  - **FAISS R@10:** 0.92
+  - **Alien QPS:** 42843.0 [39627.9, 51031.6]
+  - **FAISS QPS:** 37607.2 [36211.5, 41243.2]
+  - **Alien/FAISS:** 1.14
+- **hnsw32:**
+  - **param:** ef=16
+  - **Alien R@10:** 0.76
+  - **FAISS R@10:** 0.82
+  - **Alien QPS:** 205642.8 [157058.2, 262649.1]
+  - **FAISS QPS:** 165069.1 [70727.6, 185750.8]
+  - **Alien/FAISS:** 1.25
+- **hnsw32:**
+  - **param:** ef=64
+  - **Alien R@10:** 0.91
+  - **FAISS R@10:** 0.92
+  - **Alien QPS:** 100469.1 [84969.1, 120952.5]
+  - **FAISS QPS:** 70933.6 [41383.7, 105546.0]
+  - **Alien/FAISS:** 1.42
+- **hnsw32:**
+  - **param:** ef=256
+  - **Alien R@10:** 0.96
+  - **FAISS R@10:** 0.97
+  - **Alien QPS:** 44522.4 [39754.0, 51533.7]
+  - **FAISS QPS:** 35166.6 [31593.9, 43557.9]
+  - **Alien/FAISS:** 1.27
 
-| index | Alien build s | FAISS build s | Alien MiB | FAISS MiB (serialized) |
-|---|---|---|---|---|
-| ivf1k | 2.77 | 3.24 | 700 | 496 |
-| ivf4k | 11.38 | 9.48 | 682 | 497 |
-| pq16 | 5.64 | 3.32 | 33 | 23 |
-| pq32 | 8.66 | 2.90 | 55 | 38 |
-| hnsw16 | 10.14 | 8.63 | 668 | 625 |
-| hnsw32 | 10.10 | 13.96 | 796 | 747 |
+- **ivf1k:**
+  - **Alien build s:** 2.77
+  - **FAISS build s:** 3.24
+  - **Alien MiB:** 700
+  - **FAISS MiB (serialized):** 496
+- **ivf4k:**
+  - **Alien build s:** 11.38
+  - **FAISS build s:** 9.48
+  - **Alien MiB:** 682
+  - **FAISS MiB (serialized):** 497
+- **pq16:**
+  - **Alien build s:** 5.64
+  - **FAISS build s:** 3.32
+  - **Alien MiB:** 33
+  - **FAISS MiB (serialized):** 23
+- **pq32:**
+  - **Alien build s:** 8.66
+  - **FAISS build s:** 2.90
+  - **Alien MiB:** 55
+  - **FAISS MiB (serialized):** 38
+- **hnsw16:**
+  - **Alien build s:** 10.14
+  - **FAISS build s:** 8.63
+  - **Alien MiB:** 668
+  - **FAISS MiB (serialized):** 625
+- **hnsw32:**
+  - **Alien build s:** 10.10
+  - **FAISS build s:** 13.96
+  - **Alien MiB:** 796
+  - **FAISS MiB (serialized):** 747
 
 #### BASE retrieval path vs new ANN engine: n=20000 d=64 nq=64 k=10 IP, threads=16, 7 interleaved reps
 
-| path | R@10 vs pure exact | QPS median [p10, p90] | speedup vs BASE |
-|---|---|---|---|
-| BASE pure topk-dot-retrieve (matmul+argsort) | 1.00 | 0.4 [0.4, 0.4] | 1.00 |
-| Alien ANN flat (exact) | 1.00 | 36988.2 [33092.8, 41916.6] | 98001.5 |
-| Alien ANN HNSW M=16 ef=64 | 0.75 | 60267.5 [23122.8, 67378.1] | 159680.8 |
+- **BASE pure topk-dot-retrieve (matmul+argsort):**
+  - **R@10 vs pure exact:** 1.00
+  - **QPS median [p10, p90]:** 0.4 [0.4, 0.4]
+  - **speedup vs BASE:** 1.00
+- **Alien ANN flat (exact):**
+  - **R@10 vs pure exact:** 1.00
+  - **QPS median [p10, p90]:** 36988.2 [33092.8, 41916.6]
+  - **speedup vs BASE:** 98001.5
+- **Alien ANN HNSW M=16 ef=64:**
+  - **R@10 vs pure exact:** 0.75
+  - **QPS median [p10, p90]:** 60267.5 [23122.8, 67378.1]
+  - **speedup vs BASE:** 159680.8
 
 Summary: at 100k vectors Alien leads FAISS on IVF-Flat (1.2x to 7.2x) and IVF-PQ (1.2x to
 3.6x) at equal recall, is on par for HNSW (0.88x to 1.17x) and slower for exact flat search

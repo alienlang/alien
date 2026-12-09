@@ -483,15 +483,13 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
 
 The shipped [`ml.dist`](../lib/ml/dist.aln) API runs collectives explicitly against a runtime session. The [two-rank guide example](../examples/ml/guide/guide_05_distributed.aln) builds its own CPU daemon and runs the TCP path; see the [GPU runbook](ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80) for the NCCL path.
 
-| Alien call (after `(import ml.dist :as dist)`) | Success payload (`cdr` of the result) |
-| :--- | :--- |
-| `(dist/dist-init! sess pg-id rank world-size "tcp" host port auth-token timeout-ms)` | `DistGroup` (`"nccl"` selects NCCL) |
-| `(dist/dist-barrier! pg seq)` | `next-seq` |
-| `(dist/dist-all-reduce! pg seq tensor 'sum)` | `(out-tensor . next-seq)` |
-| `(dist/dist-all-gather! pg seq tensor 0)` | `(out-tensor . next-seq)`; only axis `0` is supported |
-| `(dist/dist-reduce-scatter! pg seq tensor 'sum)` | `(out-tensor . next-seq)`; a flat local shard |
-| `(dist/dist-broadcast! pg seq tensor src-rank)` | `(out-tensor . next-seq)` |
-| `(dist/dist-destroy! pg)` | Daemon acknowledgement |
+- **`(dist/dist-init! sess pg-id rank world-size "tcp" host port auth-token timeout-ms)`:** `DistGroup` (`"nccl"` selects NCCL)
+- **`(dist/dist-barrier! pg seq)`:** `next-seq`
+- **`(dist/dist-all-reduce! pg seq tensor 'sum)`:** `(out-tensor . next-seq)`
+- **`(dist/dist-all-gather! pg seq tensor 0)`:** `(out-tensor . next-seq)`; only axis `0` is supported
+- **`(dist/dist-reduce-scatter! pg seq tensor 'sum)`:** `(out-tensor . next-seq)`; a flat local shard
+- **`(dist/dist-broadcast! pg seq tensor src-rank)`:** `(out-tensor . next-seq)`
+- **`(dist/dist-destroy! pg)`:** Daemon acknowledgement
 
 These functions return `(ok . payload)` or `(err . message)`. Thread the returned sequence number, rather than assuming each call advances it by one: `dist-all-gather!` issues a size all-reduce before the gather. The token and phase notation below describes the design, not keyword arguments accepted by these functions.
 

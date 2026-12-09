@@ -21,12 +21,18 @@
 
 Round 29 (against v30.0) returned Opus APPROVE, Neon APPROVE, and Codex 0/0/3 (CRITICAL/HIGH/MEDIUM). Rounds 25 to 29 had no CRITICAL or HIGH finding, so the stopping rule of the design review guide applies; the review is past round 15 and is escalated to the maintainer after Round 29. v31.0 resolves each Round 29 finding without adding features (classes per the guide):
 
-| Round 29 finding | Class | v31.0 resolution |
-| :--- | :--- | :--- |
-| FLOW preflight cannot select its AlienFS guard before the joint section (Codex M1) | core (lock order of a joint section) | `F0`'s `FsOwnerLookup` also returns an opaque GUARD LOCATOR bound to the picker slot, its epoch, and the principal; `F1b` takes that rank-3 guard before ranks 5 to 8 and re-validates the binding before inspecting the object; a stale locator is the same opaque refusal; fixture: the picker retired between `F0` and `F1b` (Section 4.4, Appendix A.1). |
-| Test ownership of native packet checks and the `T1` high-water gate (Codex M2, Opus L7) | non-core (wave plan) | ARP, IPv4, and UDP drop rules are pure `os_net_l2l3` codec fixtures of `anet-2`; driver-backed RX and TX cases and the `T1` allocation-trap and high-water gate are mandatory from `anet-4` (Section 13.1). |
-| Conflicting codes for a failed UDP rollover (Codex M3, Opus L5) | core (public result codes) | One cause-by-cause result: elapsed budget `ERR_NET_TIMEOUT`; exhausted credit, no token, or 16 colliding draws `ERR_LIMIT`; an authority denial the broker-generated outcome; attempt 1 retired once, no attempt-2 permit; fixtures assert the exact code (Sections 4.1, 5.3). |
-| Remaining LOW items (all reviewers) | non-core | Folded in: `FsChunkCheck` named in every FLOW table and as an amendment entry point, the `next_open_not_before` word in `T1` and Appendix A.6 (an early open is `ERR_LIMIT`), `os_net_abi` permitted transitively in application closures, an admitted but undispatched read losing to an already-linearized invalidation, the staging bound with retained headers and next-hop serialization after transport retirement, and `F1a` reserving framing capacity only. |
+- **FLOW preflight cannot select its AlienFS guard before the joint section (Codex M1):**
+  - **Class:** core (lock order of a joint section)
+  - **v31.0 resolution:** `F0`'s `FsOwnerLookup` also returns an opaque GUARD LOCATOR bound to the picker slot, its epoch, and the principal; `F1b` takes that rank-3 guard before ranks 5 to 8 and re-validates the binding before inspecting the object; a stale locator is the same opaque refusal; fixture: the picker retired between `F0` and `F1b` (Section 4.4, Appendix A.1).
+- **Test ownership of native packet checks and the `T1` high-water gate (Codex M2, Opus L7):**
+  - **Class:** non-core (wave plan)
+  - **v31.0 resolution:** ARP, IPv4, and UDP drop rules are pure `os_net_l2l3` codec fixtures of `anet-2`; driver-backed RX and TX cases and the `T1` allocation-trap and high-water gate are mandatory from `anet-4` (Section 13.1).
+- **Conflicting codes for a failed UDP rollover (Codex M3, Opus L5):**
+  - **Class:** core (public result codes)
+  - **v31.0 resolution:** One cause-by-cause result: elapsed budget `ERR_NET_TIMEOUT`; exhausted credit, no token, or 16 colliding draws `ERR_LIMIT`; an authority denial the broker-generated outcome; attempt 1 retired once, no attempt-2 permit; fixtures assert the exact code (Sections 4.1, 5.3).
+- **Remaining LOW items (all reviewers):**
+  - **Class:** non-core
+  - **v31.0 resolution:** Folded in: `FsChunkCheck` named in every FLOW table and as an amendment entry point, the `next_open_not_before` word in `T1` and Appendix A.6 (an early open is `ERR_LIMIT`), `os_net_abi` permitted transitively in application closures, an admitted but undispatched read losing to an already-linearized invalidation, the staging bound with retained headers and next-hop serialization after transport retirement, and `F1a` reserving framing capacity only.
 
 Earlier rounds: v30.0 resolved Round 28 and earlier versions Rounds 1 to 27; those resolutions remain in force except where this table replaces them.
 
@@ -48,14 +54,24 @@ POSIX networking has five structural problems that AlienOS removes by constructi
 
 **Trusted Computing Base (all backends)**: the Layer-0 kernel; `os_access` and `os_net_access`; the `NetBroker` (`os_net_core` plus the linked backend adapter); the read-only crypto modules it calls; the Lean 4.36.0 kernel, `build/alien-lean`, and the `make verify-aliennet` gate; and the certified boot configuration (pinned `AOSP1` and `AOSN1` digests). Each backend adds:
 
-| Backend | Additional TCB | Role |
-| :--- | :--- | :--- |
-| `native` | MMU; IOMMU with interrupt remapping; `nic_drv` for the confidentiality and destination of `PLAIN` bytes (Section 7.1) | AlienOS owns L2 to L4 on bare metal |
-| `native` kernel-linked `T1` (no IOMMU) | MMU; the kernel-linked frame driver and the board qualification of Section 7.4 (pool-only programming, interrupt ownership and drain, qualified stop) | the device is in the TCB for every guarantee |
-| `native-vmm` | The reference VMM of `docs/ALIEN-OS-SMP-NET.md` and its software DMA aperture (it replaces the IOMMU), plus `nic_drv` as above | KVM guests on the reference VMM |
-| `host` | The host OS kernel, its socket layer, routing table, firewall, and wall clock, and the ACR runtime | AlienOS hosted as a process on a POSIX host (the `os_host` deployment style); TLS via `acr_tls`; destination confinement is literal-only unless a host egress policy is certified (Section 5.4) |
-| `browser-live` | The host browser's network stack, DNS, TLS, certificate store, and Private Network Access policy; a page that no service worker controls; the broker and the AlienFS state in the same Wasm instance and JavaScript thread (Section 8.2) | `T3-Wasm` live mode |
-| `mock` | None (deterministic simulation only) | Tests and the offline in-browser demo |
+- **`native`:**
+  - **Additional TCB:** MMU; IOMMU with interrupt remapping; `nic_drv` for the confidentiality and destination of `PLAIN` bytes (Section 7.1)
+  - **Role:** AlienOS owns L2 to L4 on bare metal
+- **`native` kernel-linked `T1` (no IOMMU):**
+  - **Additional TCB:** MMU; the kernel-linked frame driver and the board qualification of Section 7.4 (pool-only programming, interrupt ownership and drain, qualified stop)
+  - **Role:** the device is in the TCB for every guarantee
+- **`native-vmm`:**
+  - **Additional TCB:** The reference VMM of `docs/ALIEN-OS-SMP-NET.md` and its software DMA aperture (it replaces the IOMMU), plus `nic_drv` as above
+  - **Role:** KVM guests on the reference VMM
+- **`host`:**
+  - **Additional TCB:** The host OS kernel, its socket layer, routing table, firewall, and wall clock, and the ACR runtime
+  - **Role:** AlienOS hosted as a process on a POSIX host (the `os_host` deployment style); TLS via `acr_tls`; destination confinement is literal-only unless a host egress policy is certified (Section 5.4)
+- **`browser-live`:**
+  - **Additional TCB:** The host browser's network stack, DNS, TLS, certificate store, and Private Network Access policy; a page that no service worker controls; the broker and the AlienFS state in the same Wasm instance and JavaScript thread (Section 8.2)
+  - **Role:** `T3-Wasm` live mode
+- **`mock`:**
+  - **Additional TCB:** None (deterministic simulation only)
+  - **Role:** Tests and the offline in-browser demo
 
 **Adversaries**: (A1) any application domain, including compromised trusted applications and every untrusted domain; (A2) remote peers and on-path attackers, including LAN attackers that spoof ARP, DNS, or DHCP; (A3) a compromised `nic_drv` (outside the TCB for memory isolation and TLS-protected bytes); (A4) malicious response content.
 
@@ -95,21 +111,45 @@ POSIX networking has five structural problems that AlienOS removes by constructi
   - `K18` DMA exclusion: every DELIVERY-ELIGIBLE principal (defined once: a domain whose certified `net_recv_ok = 1` that may hold an endpoint grant, that is, every such domain except the admin-only `kernel`; this includes `init`, `timed`, and installed applications) never holds `dma` authority and never maps, receives, or holds device-backed memory: AlienOS core refuses `dma_alloc_pinned`, `cap_derive` of `dma` objects, and every mapping, IPC move, or reclamation that would hand device-backed memory to it; boot validation rejects any manifest that grants it `dma` authority; NetCap mint and derive refuse any domain that holds `dma` authority; and, in the REVERSE direction, no page that such a principal can still access, stage, or pin is ever exposed to a device, and a device gets only zeroed kernel-pool pages or pages after acknowledged retirement and a DEVICE-VISIBLE full-page scrub. The kernel's own device allocations are a separate kernel authority outside this rule. PERMANENTLY, for the whole lifetime of a networking boot (before and after the AlienOS core additions), every ENABLED BUS MASTER is QUALIFIED: confined by an enforced IOMMU context or aperture to its own kernel-pool, device-backed pages, or programmed only by certified kernel or TCB code under a pool-only contract; every platform transition that makes a device DMA-capable (enabling bus mastering, activating a hot-plugged device, reassigning it, or changing its IOMMU context or aperture) is a KERNEL INTERLOCK, serialized with the others, that is REFUSED for an unqualified device while bus mastering is still off and its DMA still blocked; no domain gets configuration-space or bus-master-enable authority over an unqualified device; hot-plug ports must sit behind a default-deny IOMMU context, and a platform that cannot block DMA before qualification (for example an external DMA port without one, or a bus without ACS) is not admitted for networking boots; a DMA from an unqualified device detected despite the interlock (for example an IOMMU fault from a device with no qualified context) latches BOTH the network quarantine and AlienFS's quarantine (trigger (vi) of Section 4.7). So no network delivery waits for a DMA drain (Sections 2.5, 4.5).
 - **Wrapper-computed root inputs** (the trust boundary; each has a negative test family in `tests/run_aliennet_test.aln`):
 
-| Root input | Computed by | Rule |
-| :--- | :--- | :--- |
-| `anc-alive` | depth-8 walk of `NetCapTable` producing hop words, then `os-net-chain-alive` | Section 3.1 |
-| `host-match`, `host-narrow-ok`, `c-host-exact`, `host-ip` (in `resolve` and `dial`) | `os_net_url` canonicalizer and host-pattern matcher | Sections 5.1, 5.2 |
-| `path-match` | exact byte equality with the grant's `flow_path` | Section 4.4 |
-| `same-origin` | `1` iff the next URL's origin equals the ORIGINAL request origin and every earlier hop was same-origin (chain-sticky) | Section 6.4 |
-| `safe-method`, `has-body` | request method in `{GET, HEAD}`; non-empty body | Section 6.4 |
-| `conn-room`, `listen-room` | minimum headroom over the ledger chain | Section 4.6 |
-| `target-slots`, `target-net-ok` | the OCCUPIED NetCap slot record count of the target generation (live, and dead ones still pinned, until reclamation; read under exclusive `NetSlotLock`, the same count the `init` reserve check uses, Section 4.6); the target's certified `net_recv_ok` (the AOSN1 row for registry IDs `1..13` and `timed`; for installed applications, the verified package registry); `kernel`, `init`, and `timed` are never derive targets (the wrapper refuses them) | Sections 4.6, 9.1 |
-| `needs-query` | `0` for IP literals, host-map names, and cache hits (special-use names never reach the root: `S0` refuses them); otherwise `1` | Section 5.3 |
-| `lo-dev` | certified `AOSN1` global flag `allow_loopback`, which the v1 validator requires to be `0` | Section 9.1 |
-| `tls-ver`, `chain-ok`, `san-ok`, `pin-ok`, `kex-hybrid`, `alpn-ok`, `resumed` | backend TLS adapter (Section 6.2); `kex-policy` comes from the cap. On `host`, `chain-ok` is `1` exactly when `acr_tls` completed a CA-mode handshake AND the adapter parsed the leaf AND `key-ok` holds (`K15`, Section 6.2), and `kex-hybrid` equals `kex_policy` (offer-only enforcement; under `kex_policy = 0`, `kex-hybrid = 0` means "not attested", not "known classical"), so the corresponding `N5` clauses are discharged by the adapter tests of Section 13.1, not by the root | Section 6.1 |
-| `ifc-up`, `s-ifc-ep`, `live-ifc-ep`, `conn-open`, `lsn-open`, `quarantined`, `reset-op` | live interface (on `host` and `browser-live`, the constant pseudo-interface `ifc_id = 0`, `ifc_epoch = 1`, `ifc_up = 1`, which no event changes); `conn-open = 1` iff the record is `CONNECTING` for `H-DIAL`, `S6`, and the publication of connect or handshake results (all on `host`), and `READY` for every TX, RX, `ESTABLISHED` emission, and application claim (Sections 4.1, 4.2); `lsn-open` unused in v1 (listeners deferred); quarantine state; `reset-op` is always `0` in v1 | Sections 4.2, 4.7, 7.2 |
-| AlienFS `cap-active` for streams; `s-oneshot` | the `K14` continuation projection | Section 4.1 |
-| `caller-live`, `anc-revoker` | live principal check; ancestor walk for a live slot owned by the caller with `META-REVOKE` | Section 4.6 |
+- **`anc-alive`:**
+  - **Computed by:** depth-8 walk of `NetCapTable` producing hop words, then `os-net-chain-alive`
+  - **Rule:** Section 3.1
+- **`host-match`, `host-narrow-ok`, `c-host-exact`, `host-ip` (in `resolve` and `dial`):**
+  - **Computed by:** `os_net_url` canonicalizer and host-pattern matcher
+  - **Rule:** Sections 5.1, 5.2
+- **`path-match`:**
+  - **Computed by:** exact byte equality with the grant's `flow_path`
+  - **Rule:** Section 4.4
+- **`same-origin`:**
+  - **Computed by:** `1` iff the next URL's origin equals the ORIGINAL request origin and every earlier hop was same-origin (chain-sticky)
+  - **Rule:** Section 6.4
+- **`safe-method`, `has-body`:**
+  - **Computed by:** request method in `{GET, HEAD}`; non-empty body
+  - **Rule:** Section 6.4
+- **`conn-room`, `listen-room`:**
+  - **Computed by:** minimum headroom over the ledger chain
+  - **Rule:** Section 4.6
+- **`target-slots`, `target-net-ok`:**
+  - **Computed by:** the OCCUPIED NetCap slot record count of the target generation (live, and dead ones still pinned, until reclamation; read under exclusive `NetSlotLock`, the same count the `init` reserve check uses, Section 4.6); the target's certified `net_recv_ok` (the AOSN1 row for registry IDs `1..13` and `timed`; for installed applications, the verified package registry); `kernel`, `init`, and `timed` are never derive targets (the wrapper refuses them)
+  - **Rule:** Sections 4.6, 9.1
+- **`needs-query`:**
+  - **Computed by:** `0` for IP literals, host-map names, and cache hits (special-use names never reach the root: `S0` refuses them); otherwise `1`
+  - **Rule:** Section 5.3
+- **`lo-dev`:**
+  - **Computed by:** certified `AOSN1` global flag `allow_loopback`, which the v1 validator requires to be `0`
+  - **Rule:** Section 9.1
+- **`tls-ver`, `chain-ok`, `san-ok`, `pin-ok`, `kex-hybrid`, `alpn-ok`, `resumed`:**
+  - **Computed by:** backend TLS adapter (Section 6.2); `kex-policy` comes from the cap. On `host`, `chain-ok` is `1` exactly when `acr_tls` completed a CA-mode handshake AND the adapter parsed the leaf AND `key-ok` holds (`K15`, Section 6.2), and `kex-hybrid` equals `kex_policy` (offer-only enforcement; under `kex_policy = 0`, `kex-hybrid = 0` means "not attested", not "known classical"), so the corresponding `N5` clauses are discharged by the adapter tests of Section 13.1, not by the root
+  - **Rule:** Section 6.1
+- **`ifc-up`, `s-ifc-ep`, `live-ifc-ep`, `conn-open`, `lsn-open`, `quarantined`, `reset-op`:**
+  - **Computed by:** live interface (on `host` and `browser-live`, the constant pseudo-interface `ifc_id = 0`, `ifc_epoch = 1`, `ifc_up = 1`, which no event changes); `conn-open = 1` iff the record is `CONNECTING` for `H-DIAL`, `S6`, and the publication of connect or handshake results (all on `host`), and `READY` for every TX, RX, `ESTABLISHED` emission, and application claim (Sections 4.1, 4.2); `lsn-open` unused in v1 (listeners deferred); quarantine state; `reset-op` is always `0` in v1
+  - **Rule:** Sections 4.2, 4.7, 7.2
+- **AlienFS `cap-active` for streams; `s-oneshot`:**
+  - **Computed by:** the `K14` continuation projection
+  - **Rule:** Section 4.1
+- **`caller-live`, `anc-revoker`:**
+  - **Computed by:** live principal check; ancestor walk for a live slot owned by the caller with `META-REVOKE`
+  - **Rule:** Section 4.6
 
   By contrast, the RAW classification of `req-zone`, `peer-zone`, and `bind-zone` is produced by the extracted classifier from binary address bytes, so the SSRF table itself is inside the proof boundary; the native effective-zone rules of Section 5.4 (own-address and broadcast deny, LAN on-link requirement, public-to-LAN reclassification) are wrapper rules with their own negative tests, and the route that a zone is evaluated on is a wrapper-sampled fact bound by `K6`. On `browser-live` no zone is computed and no root that consumes a zone is called (Section 8.2).
 
@@ -131,61 +171,219 @@ POSIX networking has five structural problems that AlienOS removes by constructi
 
 A deployment is one AlienFS profile plus one network profile.
 
-| Network profile | Composes with AlienFS | Backends | v1 surface | Static net RAM |
-| :--- | :--- | :--- | :--- | :--- |
-| **`T0`** | `T0` | none | none: zero `os_net*` modules linked; `AOSN1` is the empty policy bound at build time | `0 B` |
-| **`T1`** | `T1`, `T1-Enc` | `native` | Ethernet, ARP, IPv4, ICMPv4, UDP; `udp` scheme on `ZONE-LAN` only; names from the certified host map; zero crypto in the network component | `<= 16,384 B` (Appendix A.6) |
-| **`T1-TLS`** | `T1`, `T1-Enc` | `native` | Deferred (Section 2.5) | n/a |
-| **`T2`** | `T2`; for hosted desktops on `host`, also `T3-Wasm` or `T3-HW` storage policies | `native`, `native-vmm`, `host` | `native`/`native-vmm`: connected `udp` endpoints towards on-link LAN peers and DNS over UDP (native TCP, and so `http` and `tcp`, is deferred); no listeners, no loopback; until AlienOS core enforces `K18`, a boot whose manifest grants `dma` to ANY domain (for example a Ring-3 block driver using `dma_alloc_pinned`) mints zero NetCaps (Section 2.5); `host`: TCP and half-duplex TLS 1.3 clients, DoH, HTTP/1.1, no listeners | configurable bounded pools |
-| **`T3-Wasm`** | `T3-Wasm` | `browser-live`, `mock` | `browser-live`: HTTPS `REQUEST` through host `fetch` with reduced guarantees; `mock`: the full simulated stack, including flows | per-domain working set `<= 12.3125 MiB` including a transient 4 MiB body copy (Section 8.2; responses streamed) |
-| **`T3-HW`** | `T3-HW` | `native` | the `T2` native surface; because native TLS is deferred, the AlienBrowser flagship does NOT run on hardware in v1 | configurable bounded pools |
+- **`T0`:**
+  - **Composes with AlienFS:** `T0`
+  - **Backends:** none
+  - **v1 surface:** none: zero `os_net*` modules linked; `AOSN1` is the empty policy bound at build time
+  - **Static net RAM:** `0 B`
+- **`T1`:**
+  - **Composes with AlienFS:** `T1`, `T1-Enc`
+  - **Backends:** `native`
+  - **v1 surface:** Ethernet, ARP, IPv4, ICMPv4, UDP; `udp` scheme on `ZONE-LAN` only; names from the certified host map; zero crypto in the network component
+  - **Static net RAM:** `<= 16,384 B` (Appendix A.6)
+- **`T1-TLS`:**
+  - **Composes with AlienFS:** `T1`, `T1-Enc`
+  - **Backends:** `native`
+  - **v1 surface:** Deferred (Section 2.5)
+  - **Static net RAM:** n/a
+- **`T2`:**
+  - **Composes with AlienFS:** `T2`; for hosted desktops on `host`, also `T3-Wasm` or `T3-HW` storage policies
+  - **Backends:** `native`, `native-vmm`, `host`
+  - **v1 surface:** `native`/`native-vmm`: connected `udp` endpoints towards on-link LAN peers and DNS over UDP (native TCP, and so `http` and `tcp`, is deferred); no listeners, no loopback; until AlienOS core enforces `K18`, a boot whose manifest grants `dma` to ANY domain (for example a Ring-3 block driver using `dma_alloc_pinned`) mints zero NetCaps (Section 2.5); `host`: TCP and half-duplex TLS 1.3 clients, DoH, HTTP/1.1, no listeners
+  - **Static net RAM:** configurable bounded pools
+- **`T3-Wasm`:**
+  - **Composes with AlienFS:** `T3-Wasm`
+  - **Backends:** `browser-live`, `mock`
+  - **v1 surface:** `browser-live`: HTTPS `REQUEST` through host `fetch` with reduced guarantees; `mock`: the full simulated stack, including flows
+  - **Static net RAM:** per-domain working set `<= 12.3125 MiB` including a transient 4 MiB body copy (Section 8.2; responses streamed)
+- **`T3-HW`:**
+  - **Composes with AlienFS:** `T3-HW`
+  - **Backends:** `native`
+  - **v1 surface:** the `T2` native surface; because native TLS is deferred, the AlienBrowser flagship does NOT run on hardware in v1
+  - **Static net RAM:** configurable bounded pools
 
 ### 2.2 Transport Backends & v1 Feature Matrix
 
-| Feature | `native` / `native-vmm` | `host` | `browser-live` | `mock` |
-| :--- | :---: | :---: | :---: | :---: |
-| IPv4 dial of a classified literal | yes | yes (`acr-tcp-connect-opt` and `acr-tls-connect-opts` take IPv4 literals) | browser-chosen | yes |
-| IPv6 dial | no (deferred) | no in v1 (`acr-tls-connect-opts` dials IPv4 literals; `acr-tcp6-connect-opt` exists but IPv6 is deliberately deferred) | browser-chosen | classifier tests only |
-| UDP | yes (connected endpoints) | no (validator `V11`) | no | yes |
-| TCP | no (deferred, Section 2.5) | yes (`acr_net`, `acr_tls`) | browser-managed | simulated |
-| TLS 1.3 client | no (`TlsSansIoPort`, Section 6.3) | yes (Section 6.2) | host browser TLS | simulated |
-| TLS modes accepted by the validator | `0` | `0`, `1`, `2`, `3` | `1` | any |
-| Hybrid-required KEX (`kex_policy = 1`) | n/a | yes (offer `x25519mlkem768` only) | no | simulated |
-| Resolution | host map (`T1`, `T2`); DNS over UDP to a certified on-link LAN resolver (every native backend except `T1`) | host map; DoH to a certified resolver | host browser | fixture DNS |
-| Listeners | none in v1 (deferred, Section 2.5) | none in v1 | none | none |
-| Duplex TLS (WSS, ALNR-TLS) | no | no in v1 (deferred, Section 2.5) | no | no |
-| Flows (`net-flow-export`) | no (requires TLS) | yes | no (Section 8.2) | yes |
-| Zone enforcement on the dialed literal | classifier plus on-link rule | classifier; host routing residual (Section 5.4) | none | full |
-| `ZONE-LOOPBACK` | none in v1 (deferred; validator `V9`) | not permitted | no | none |
-| Entropy | `os_net_entropy_hal` (HW-HAL entropy source or a virtio-rng device); without it native DNS over UDP and random source ports are disabled | `os_net_entropy_host` over `csprng-bytes`, which also supplies a fresh single-use `'ephemeral-seed` for EVERY hosted TLS connection, DoH and FLOW included (Section 6.2) | browser `crypto.getRandomValues` in the bridge | fixed seeds |
+- **IPv4 dial of a classified literal:**
+  - **`native` / `native-vmm`:** yes
+  - **`host`:** yes (`acr-tcp-connect-opt` and `acr-tls-connect-opts` take IPv4 literals)
+  - **`browser-live`:** browser-chosen
+  - **`mock`:** yes
+- **IPv6 dial:**
+  - **`native` / `native-vmm`:** no (deferred)
+  - **`host`:** no in v1 (`acr-tls-connect-opts` dials IPv4 literals; `acr-tcp6-connect-opt` exists but IPv6 is deliberately deferred)
+  - **`browser-live`:** browser-chosen
+  - **`mock`:** classifier tests only
+- **UDP:**
+  - **`native` / `native-vmm`:** yes (connected endpoints)
+  - **`host`:** no (validator `V11`)
+  - **`browser-live`:** no
+  - **`mock`:** yes
+- **TCP:**
+  - **`native` / `native-vmm`:** no (deferred, Section 2.5)
+  - **`host`:** yes (`acr_net`, `acr_tls`)
+  - **`browser-live`:** browser-managed
+  - **`mock`:** simulated
+- **TLS 1.3 client:**
+  - **`native` / `native-vmm`:** no (`TlsSansIoPort`, Section 6.3)
+  - **`host`:** yes (Section 6.2)
+  - **`browser-live`:** host browser TLS
+  - **`mock`:** simulated
+- **TLS modes accepted by the validator:**
+  - **`native` / `native-vmm`:** `0`
+  - **`host`:** `0`, `1`, `2`, `3`
+  - **`browser-live`:** `1`
+  - **`mock`:** any
+- **Hybrid-required KEX (`kex_policy = 1`):**
+  - **`native` / `native-vmm`:** n/a
+  - **`host`:** yes (offer `x25519mlkem768` only)
+  - **`browser-live`:** no
+  - **`mock`:** simulated
+- **Resolution:**
+  - **`native` / `native-vmm`:** host map (`T1`, `T2`); DNS over UDP to a certified on-link LAN resolver (every native backend except `T1`)
+  - **`host`:** host map; DoH to a certified resolver
+  - **`browser-live`:** host browser
+  - **`mock`:** fixture DNS
+- **Listeners:**
+  - **`native` / `native-vmm`:** none in v1 (deferred, Section 2.5)
+  - **`host`:** none in v1
+  - **`browser-live`:** none
+  - **`mock`:** none
+- **Duplex TLS (WSS, ALNR-TLS):**
+  - **`native` / `native-vmm`:** no
+  - **`host`:** no in v1 (deferred, Section 2.5)
+  - **`browser-live`:** no
+  - **`mock`:** no
+- **Flows (`net-flow-export`):**
+  - **`native` / `native-vmm`:** no (requires TLS)
+  - **`host`:** yes
+  - **`browser-live`:** no (Section 8.2)
+  - **`mock`:** yes
+- **Zone enforcement on the dialed literal:**
+  - **`native` / `native-vmm`:** classifier plus on-link rule
+  - **`host`:** classifier; host routing residual (Section 5.4)
+  - **`browser-live`:** none
+  - **`mock`:** full
+- **`ZONE-LOOPBACK`:**
+  - **`native` / `native-vmm`:** none in v1 (deferred; validator `V9`)
+  - **`host`:** not permitted
+  - **`browser-live`:** no
+  - **`mock`:** none
+- **Entropy:**
+  - **`native` / `native-vmm`:** `os_net_entropy_hal` (HW-HAL entropy source or a virtio-rng device); without it native DNS over UDP and random source ports are disabled
+  - **`host`:** `os_net_entropy_host` over `csprng-bytes`, which also supplies a fresh single-use `'ephemeral-seed` for EVERY hosted TLS connection, DoH and FLOW included (Section 6.2)
+  - **`browser-live`:** browser `crypto.getRandomValues` in the bridge
+  - **`mock`:** fixed seeds
 
 ### 2.3 Module Inventory
 
 `pure` modules are `--caps none` state machines or codecs (and also `--strict-types` wherever their closure allows, below); `effectful` modules perform I/O. Imports are exact; adding one requires amending this table. Alien imports are NOT transitive and cannot be re-exported, so every module imports, directly, each module whose names it uses (in particular every user of an ABI type imports `os_net_abi`). STRICTNESS is checked on the REAL recursive closures: `os_sys`'s `OsDriver` struct carries gradual `any` fields that `--strict-types` rejects, and AlienFS's `os_access` imports `os_sys` (AlienFS Section 2.1), so the pure modules whose closure includes `os_access` (`os_net_core`, `os_net_flow`, and `os_net_http1`) are `--caps none` but NOT strict, while every other pure module (`os_net_access`, `os_net_url`, `os_net_abi`, `os_net_profiles`, `os_net_dns`, `os_net_l2l3`, and `os_net_client`) is also `--strict-types`; if AlienFS later splits a strict, `os_sys`-free core out of `os_access` (coordinated with `afs-1`), those three become strict as well. Only the effectful adapters bind the `net-*` calls into the `os_sys` driver interface; applications never trap directly: `os_net_client` builds typed request values, and the Tier-1 scheduler's allowlist entries (Section 2.5) marshal them into `os-trap`. Effects are never stored in records: every effectful dependency of a pure transition is either a static call in the effectful loop or a typed command whose result the loop feeds back.
 
-| Module | Kind | Role | Imports (exact) | Track |
-| :--- | :--- | :--- | :--- | :--- |
-| `lib/os_net_access.aln` | pure | decision kernel (Section 3.3) | none | `anet-1` |
-| `lib/os_net_profiles.aln` | pure | `AOSN1` structs, encoder, decoder, validator | `os_net_access`, `os_net_url`, `result` | `anet-1` |
-| `lib/os_net_cert.aln` | effectful (tool and `T2`/`T3` boot) | `AOSN1` digest, `AlienOsNetCert.lean` emitter | `os_net_profiles`, `os_net_access`, `crypto_hash`, `result` | `anet-1` |
-| `lib/os_net_url.aln` | pure | canonical URL, host, IP literal, and path grammar; host-pattern matcher; the special-use name rule; RFC 9110 token and field-value validators shared by the validator, the HTTP adapter, the flow-head serializer, and the `browser-live` bridge (crypto-free) | `result` | `anet-1` |
-| `lib/os_net_abi.aln` | pure | the strict shared ABI: `NetResult`, `NetOutcome`, `NetResponseHead`, the registered error-code strings used by AlienNet (each checked with `os_sys`'s exported `os-err-known-p` by `tests/run_aliennet_l2l3_test.aln`, owned by `anet-2` like this module), the `FsExportCmd` and `FsExportResult` data, the data-only `FlowSnapshot` and `FlowPreflight`, and the typed frame commands of the link layer | none | `anet-2` |
-| `lib/os_net_core.aln` | pure | `NetBroker` state machine: `NetCapTable`, ledgers, `ConnRecord`s, `ResolveRecord`s, reservations, claims, checked emissions, publication transactions, quarantine, service operations; it emits `FsOwnerLookup`, `FsPreflight`, and `FsChunkCheck` commands as data | `os_net_abi`, `os_access`, `os_net_access`, `os_net_url`, `os_net_profiles`, `result` | `anet-2` |
-| `lib/os_net_dns.aln` | pure | resolver query construction, K11 response validation, and Section 5.4 classification over `dns` codecs (omits `os_net_core` so it stays `--strict-types` clean; `ResolveRecord` state, cache, and rate limits live in `os_net_core` and the loops) | `os_net_abi`, `dns`, `os_net_access`, `result` | `anet-2` |
-| `lib/os_net_l2l3.aln` | pure | Ethernet, ARP, IPv4, ICMPv4, UDP over LINK FACTS and typed frame commands only (it calls no driver) | `os_net_abi`, `os_net_access`, `result` | `anet-2` |
-| `lib/os_net_client.aln` | pure | application-side service-call stubs and handle types (the only network module an application may import DIRECTLY; its data-only `os_net_abi` is permitted TRANSITIVELY, and the ABI's command and result types expose no broker entry point to the application) | `os_net_abi`, `result` | `anet-2` |
-| `lib/os_net_flow.aln` | pure | transport-neutral AlienFS `flow-export` PLANNER: a step machine that emits typed `FsExportCmd` commands (`FsOpen`, `FsRead`, `FsClose`, `FsLatch`; `os_net_core` emits `FsOwnerLookup`, `FsPreflight`, and `FsChunkCheck`; all defined as data in `os_net_abi`) and consumes their typed `FsExportResult` results; the idempotency key over an injected nonce; the fixed-field flow-head serializer (Sections 4.4, 6.4) | `os_net_abi`, `os_access`, `os_net_core`, `os_net_url`, `crypto_hash`, `result` | `anet-2` |
-| `lib/os_net_http1.aln` | pure | HTTP/1.1 client framing and the redirect driver | `os_net_abi`, `http1`, `os_net_core`, `os_net_url`, `os_net_access`, `result` | `anet-3` |
-| `lib/os_net_entropy_host.aln` | effectful | the only `host` entropy source (`csprng-bytes`), passed into pure state machines; it converts a raised CSPRNG failure into an entropy error that it returns to the operation's outcome selector, which chooses the caller-visible result (the PRE-BURN `NetErrClean(ERR_STATE)` before a first commit; on a later redirect hop, the later-hops rule of Section 4.2); every draw (nonces and TLS seeds) runs outside every lock (`K5`) | `crypto_secret`, `result` | `anet-3` |
-| `lib/os_net_tls_host.aln` | effectful | `host` transport adapter: TLS and TCP calls (Section 6.2) | `os_net_abi`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `crypto_hash`, `pem`, `os_net_entropy_host`, `os_net_core`, `result` | `anet-3` |
-| `lib/os_net_host_loop.aln` | effectful | `host` broker loop: sequences `os_net_core`, `os_net_dns`, `os_net_http1`, and `os_net_flow` over the transport adapter, and runs every `FsExportCmd` that the pure `os_net_core` and `os_net_flow` transitions emit (including `FsOwnerLookup` and `FsPreflight`) through an executor FUNCTION passed to its flow-capable entry point as a direct higher-order parameter (never stored in a record), synchronously inside the joint section where the command requires it, feeding each typed result back into the pure transition; the pre-amendment root uses the entry point WITHOUT an executor, where `net-flow-export` returns `ERR_NOSYS` at `F0` | `os_sys`, `os_net_abi`, `os_access` (the unamended `os-acc-check-*` wrappers), `os_net_core`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_net_tls_host`, `os_fs_core` (the AlienFS CORE runtime: `DomainProvLock`, the `DomainState` read and merge, the freeze flags, the permanent quarantine-latch hook, and the joint guards `DeliveryGate` and `SpaceCommitBarrier`, which the loop takes itself before running `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` through the executor inside the joint section), `result` | `anet-3` |
-| `lib/os_net_flow_exec.aln` | effectful | the ONLY module that calls AlienFS's amended EXPORT entry points (the owner lookup, the `os-acc-check-flow` snapshot wrapper, whose AlienFS-owned snapshot it translates into `FlowPreflight`, `fs-export-open`, `fs-export-read`, `fs-export-close`, and the per-chunk export-stream check; the quarantine latch is the permanent CORE hook of `os_fs_core`, called by every broker loop, and `FsLatch` dispatches to that same election): it provides the `FsExportCmd` executor function that the flow-capable entry point of `os_net_host_loop` receives (`FsOwnerLookup` non-waiting before admission, holding no AlienNet lock, evaluated by AlienFS under its own slot-table guard, amendment item 8; `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` non-waiting inside the joint section; `FsRead` and `FsClose` outside every network lock); the pure modules never call it | `os_net_abi`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_core`, `result` | `anet-6` |
-| `lib/os_net_virtio.aln` | effectful | the virtio FRAME DRIVER (Section 7.1: a static driver module whose constants are `rx-prefix = 12` and `rx-span = 1,526` and whose TX and RX operations the loops call statically; the zero virtio TX header), the broker side of the Ring-3 virtio-net completion protocol, and the `T1` service loop (crypto-free on every profile); until HW-HAL lands every native board, `T1` included, links this driver | `os_sys`, `os_net_abi`, `os_access`, `os_net_l2l3`, `os_net_core`, `os_fs_core`, `result` | `anet-4` |
-| `lib/os_net_native_loop.aln` | effectful | `T2` and `T3-HW` native broker loop: sequences connected `udp` endpoints and DNS over UDP, calling the one frame driver linked into its image statically | `os_sys`, `os_net_abi`, `os_access`, `os_net_l2l3`, `os_net_virtio` (the static frame driver; the HW-HAL `LinkBackend` swap replaces this import and the closure fixture, as Section 2.5 says for `T1`), `os_net_dns`, `os_net_entropy_hal`, `os_net_core`, `os_fs_core`, `result` | `anet-4` |
-| `lib/os_net_entropy_hal.aln` | effectful | the only native entropy source (HW-HAL entropy or virtio-rng); linked on `T2` and `T3-HW` native only | `os_sys`, `result` (plus the HW-HAL entropy module once it lands) | `anet-4` |
-| `lib/os_net_wasm_port.aln` | effectful | shared `KernelPort` glue of both Wasm images (the syscall shim and handle marshalling; no transport) | `os_sys`, `os_net_abi`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_core`, `result` | `anet-5` |
-| `lib/os_net_wasm.aln` | effectful | the live `fetch` adapter of `browser-live` (production only) | `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_url`, `os_fs_core`, `result` | `anet-5` |
-| `lib/os_net_mock.aln` | effectful | deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store | `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_access`, `os_net_url`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_fs_core`, `result` | `anet-5` |
+- **`lib/os_net_access.aln`:**
+  - **Kind:** pure
+  - **Role:** decision kernel (Section 3.3)
+  - **Imports (exact):** none
+  - **Track:** `anet-1`
+- **`lib/os_net_profiles.aln`:**
+  - **Kind:** pure
+  - **Role:** `AOSN1` structs, encoder, decoder, validator
+  - **Imports (exact):** `os_net_access`, `os_net_url`, `result`
+  - **Track:** `anet-1`
+- **`lib/os_net_cert.aln`:**
+  - **Kind:** effectful (tool and `T2`/`T3` boot)
+  - **Role:** `AOSN1` digest, `AlienOsNetCert.lean` emitter
+  - **Imports (exact):** `os_net_profiles`, `os_net_access`, `crypto_hash`, `result`
+  - **Track:** `anet-1`
+- **`lib/os_net_url.aln`:**
+  - **Kind:** pure
+  - **Role:** canonical URL, host, IP literal, and path grammar; host-pattern matcher; the special-use name rule; RFC 9110 token and field-value validators shared by the validator, the HTTP adapter, the flow-head serializer, and the `browser-live` bridge (crypto-free)
+  - **Imports (exact):** `result`
+  - **Track:** `anet-1`
+- **`lib/os_net_abi.aln`:**
+  - **Kind:** pure
+  - **Role:** the strict shared ABI: `NetResult`, `NetOutcome`, `NetResponseHead`, the registered error-code strings used by AlienNet (each checked with `os_sys`'s exported `os-err-known-p` by `tests/run_aliennet_l2l3_test.aln`, owned by `anet-2` like this module), the `FsExportCmd` and `FsExportResult` data, the data-only `FlowSnapshot` and `FlowPreflight`, and the typed frame commands of the link layer
+  - **Imports (exact):** none
+  - **Track:** `anet-2`
+- **`lib/os_net_core.aln`:**
+  - **Kind:** pure
+  - **Role:** `NetBroker` state machine: `NetCapTable`, ledgers, `ConnRecord`s, `ResolveRecord`s, reservations, claims, checked emissions, publication transactions, quarantine, service operations; it emits `FsOwnerLookup`, `FsPreflight`, and `FsChunkCheck` commands as data
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_url`, `os_net_profiles`, `result`
+  - **Track:** `anet-2`
+- **`lib/os_net_dns.aln`:**
+  - **Kind:** pure
+  - **Role:** resolver query construction, K11 response validation, and Section 5.4 classification over `dns` codecs (omits `os_net_core` so it stays `--strict-types` clean; `ResolveRecord` state, cache, and rate limits live in `os_net_core` and the loops)
+  - **Imports (exact):** `os_net_abi`, `dns`, `os_net_access`, `result`
+  - **Track:** `anet-2`
+- **`lib/os_net_l2l3.aln`:**
+  - **Kind:** pure
+  - **Role:** Ethernet, ARP, IPv4, ICMPv4, UDP over LINK FACTS and typed frame commands only (it calls no driver)
+  - **Imports (exact):** `os_net_abi`, `os_net_access`, `result`
+  - **Track:** `anet-2`
+- **`lib/os_net_client.aln`:**
+  - **Kind:** pure
+  - **Role:** application-side service-call stubs and handle types (the only network module an application may import DIRECTLY; its data-only `os_net_abi` is permitted TRANSITIVELY, and the ABI's command and result types expose no broker entry point to the application)
+  - **Imports (exact):** `os_net_abi`, `result`
+  - **Track:** `anet-2`
+- **`lib/os_net_flow.aln`:**
+  - **Kind:** pure
+  - **Role:** transport-neutral AlienFS `flow-export` PLANNER: a step machine that emits typed `FsExportCmd` commands (`FsOpen`, `FsRead`, `FsClose`, `FsLatch`; `os_net_core` emits `FsOwnerLookup`, `FsPreflight`, and `FsChunkCheck`; all defined as data in `os_net_abi`) and consumes their typed `FsExportResult` results; the idempotency key over an injected nonce; the fixed-field flow-head serializer (Sections 4.4, 6.4)
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_core`, `os_net_url`, `crypto_hash`, `result`
+  - **Track:** `anet-2`
+- **`lib/os_net_http1.aln`:**
+  - **Kind:** pure
+  - **Role:** HTTP/1.1 client framing and the redirect driver
+  - **Imports (exact):** `os_net_abi`, `http1`, `os_net_core`, `os_net_url`, `os_net_access`, `result`
+  - **Track:** `anet-3`
+- **`lib/os_net_entropy_host.aln`:**
+  - **Kind:** effectful
+  - **Role:** the only `host` entropy source (`csprng-bytes`), passed into pure state machines; it converts a raised CSPRNG failure into an entropy error that it returns to the operation's outcome selector, which chooses the caller-visible result (the PRE-BURN `NetErrClean(ERR_STATE)` before a first commit; on a later redirect hop, the later-hops rule of Section 4.2); every draw (nonces and TLS seeds) runs outside every lock (`K5`)
+  - **Imports (exact):** `crypto_secret`, `result`
+  - **Track:** `anet-3`
+- **`lib/os_net_tls_host.aln`:**
+  - **Kind:** effectful
+  - **Role:** `host` transport adapter: TLS and TCP calls (Section 6.2)
+  - **Imports (exact):** `os_net_abi`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `crypto_hash`, `pem`, `os_net_entropy_host`, `os_net_core`, `result`
+  - **Track:** `anet-3`
+- **`lib/os_net_host_loop.aln`:**
+  - **Kind:** effectful
+  - **Role:** `host` broker loop: sequences `os_net_core`, `os_net_dns`, `os_net_http1`, and `os_net_flow` over the transport adapter, and runs every `FsExportCmd` that the pure `os_net_core` and `os_net_flow` transitions emit (including `FsOwnerLookup` and `FsPreflight`) through an executor FUNCTION passed to its flow-capable entry point as a direct higher-order parameter (never stored in a record), synchronously inside the joint section where the command requires it, feeding each typed result back into the pure transition; the pre-amendment root uses the entry point WITHOUT an executor, where `net-flow-export` returns `ERR_NOSYS` at `F0`
+  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_access` (the unamended `os-acc-check-*` wrappers), `os_net_core`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_net_tls_host`, `os_fs_core` (the AlienFS CORE runtime: `DomainProvLock`, the `DomainState` read and merge, the freeze flags, the permanent quarantine-latch hook, and the joint guards `DeliveryGate` and `SpaceCommitBarrier`, which the loop takes itself before running `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` through the executor inside the joint section), `result`
+  - **Track:** `anet-3`
+- **`lib/os_net_flow_exec.aln`:**
+  - **Kind:** effectful
+  - **Role:** the ONLY module that calls AlienFS's amended EXPORT entry points (the owner lookup, the `os-acc-check-flow` snapshot wrapper, whose AlienFS-owned snapshot it translates into `FlowPreflight`, `fs-export-open`, `fs-export-read`, `fs-export-close`, and the per-chunk export-stream check; the quarantine latch is the permanent CORE hook of `os_fs_core`, called by every broker loop, and `FsLatch` dispatches to that same election): it provides the `FsExportCmd` executor function that the flow-capable entry point of `os_net_host_loop` receives (`FsOwnerLookup` non-waiting before admission, holding no AlienNet lock, evaluated by AlienFS under its own slot-table guard, amendment item 8; `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` non-waiting inside the joint section; `FsRead` and `FsClose` outside every network lock); the pure modules never call it
+  - **Imports (exact):** `os_net_abi`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_core`, `result`
+  - **Track:** `anet-6`
+- **`lib/os_net_virtio.aln`:**
+  - **Kind:** effectful
+  - **Role:** the virtio FRAME DRIVER (Section 7.1: a static driver module whose constants are `rx-prefix = 12` and `rx-span = 1,526` and whose TX and RX operations the loops call statically; the zero virtio TX header), the broker side of the Ring-3 virtio-net completion protocol, and the `T1` service loop (crypto-free on every profile); until HW-HAL lands every native board, `T1` included, links this driver
+  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_access`, `os_net_l2l3`, `os_net_core`, `os_fs_core`, `result`
+  - **Track:** `anet-4`
+- **`lib/os_net_native_loop.aln`:**
+  - **Kind:** effectful
+  - **Role:** `T2` and `T3-HW` native broker loop: sequences connected `udp` endpoints and DNS over UDP, calling the one frame driver linked into its image statically
+  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_access`, `os_net_l2l3`, `os_net_virtio` (the static frame driver; the HW-HAL `LinkBackend` swap replaces this import and the closure fixture, as Section 2.5 says for `T1`), `os_net_dns`, `os_net_entropy_hal`, `os_net_core`, `os_fs_core`, `result`
+  - **Track:** `anet-4`
+- **`lib/os_net_entropy_hal.aln`:**
+  - **Kind:** effectful
+  - **Role:** the only native entropy source (HW-HAL entropy or virtio-rng); linked on `T2` and `T3-HW` native only
+  - **Imports (exact):** `os_sys`, `result` (plus the HW-HAL entropy module once it lands)
+  - **Track:** `anet-4`
+- **`lib/os_net_wasm_port.aln`:**
+  - **Kind:** effectful
+  - **Role:** shared `KernelPort` glue of both Wasm images (the syscall shim and handle marshalling; no transport)
+  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_core`, `result`
+  - **Track:** `anet-5`
+- **`lib/os_net_wasm.aln`:**
+  - **Kind:** effectful
+  - **Role:** the live `fetch` adapter of `browser-live` (production only)
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_url`, `os_fs_core`, `result`
+  - **Track:** `anet-5`
+- **`lib/os_net_mock.aln`:**
+  - **Kind:** effectful
+  - **Role:** deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_access`, `os_net_url`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_fs_core`, `result`
+  - **Track:** `anet-5`
 
 `os_access` is the AlienFS module landed by `afs-1`; until it is on `main`, `os_net_core` and `os_net_flow` cannot land (Section 13).
 
@@ -193,47 +391,119 @@ A deployment is one AlienFS profile plus one network profile.
 
 The gate `tests/run_os_net_modularity_test.aln` distinguishes three checks: (1) the NETWORK COMPONENT closure (every `os_net*` module of the profile plus its recursive imports), (2) the COMPLETE IMAGE closure (kernel plus AlienFS plus HAL or board modules), and (3) the crypto-owned change scope (`CRYPTO_HITS = 0`). For each profile root it GENERATES the full recursive manifests and compares them with checked-in fixtures (`tests/fixtures/os_net_closures/<profile>.txt`), checks the linked artifact's symbol table, runs negative fixtures that each add one forbidden import (including one that adds `crypto_secret` to the `T1` image), and rejects any effect tag in a module declared pure. The table lists direct network imports; the transitive manifests are the generated fixtures (for example `acr_tls_crypto -> x509_crypto`, `acr_tls_msg -> crypto_mlkem`, `pem -> crypto`, `crypto_secret -> result_io`). The `crypto*` ban of `T1` applies to the network component; an AlienFS `T1-Enc` image links crypto for storage by design. Production images never link `os_net_mock`; the offline demo is a separate DEMO image built from its own root. Track staging: `anet-2` checks its pure components' imports (including that no pure module imports `os_sys`); `anet-3` lands the gate with the `T2` (`host`) fixture; `anet-4`, `anet-5`, and `anet-6` append the fixtures of the roots they own, `anet-4`'s including the complete `T1` root typecheck and its negative closure fixtures (Section 13.2).
 
-| Profile image | Root file | Network closure (plus the transitive imports above) | Forbidden (`0 B` transitive) |
-| :--- | :--- | :--- | :--- |
-| `T0` | `examples/alien_os/embedded/embedded_min.aln` (AlienFS-owned) | none | every `os_net*`, `dns`, `http*`, `acr_*`, `web.*`, `browser.*`, `crypto*` |
-| `T1` | `examples/alien_os/embedded/embedded_net_udp.aln` | `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_url`, `os_net_core`, `os_net_l2l3`, `os_net_virtio`, AlienFS's crypto-free `os_fs_core` (the only `T1` frame driver until HW-HAL lands and moves the `T1` service loop into a driver-neutral module with its own closure entry, Section 2.5) | `os_net_tcp`, `os_net_dns`, `dns`, `os_net_http1`, `http*`, `os_net_flow`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `browser.*`, every `crypto*` (AlienFS Section 2: plain `T1` keeps zero crypto) |
-| `T2` (`native`, `native-vmm`) | `examples/alien_os/net/net_t2_native.aln` | `T1` closure + `os_net_native_loop`, `os_net_dns`, `dns`, `os_net_cert`, `crypto_hash`, `os_net_entropy_hal` | `os_net_http1`, `http*`, `os_net_flow`, `os_net_tls_host`, `os_net_host_loop`, `os_net_entropy_host`, `crypto_secret`, `acr_*`, `web.*`, `os_net_wasm`, `os_net_mock`, `browser.*`, UI, `touch*`, `raster*` |
-| `T2` (`host`) | `examples/alien_os/net/net_t2_host.aln` | `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`, `os_net_tls_host`, `os_net_host_loop`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `pem`, `os_net_entropy_host`, `crypto_secret` plus AlienFS's `os_fs_core` (its core runtime, already in the image: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, in BOTH roots); this is the PRE-AMENDMENT root, with no `os_net_flow_exec` and no call of an amended AlienFS entry point; the FLOW-capable root `examples/alien_os/net/net_t2_host_flow.aln` of track `anet-6` adds `os_net_flow_exec` with its own closure fixture; built with the ACR runtime enabled, because `acr_net` fails closed without it, and the modularity and integration gates build and run exactly that configuration | `os_net_l2l3`, `os_net_tcp`, `os_net_virtio`, `os_net_native_loop`, `os_net_entropy_hal`, `os_net_wasm`, `os_net_mock`, `web.*`, `browser.*`, UI, `touch*`, `raster*` |
-| `T3-Wasm` (production) | `examples/alien_os/net_wasm.aln` | `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm` | `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*` |
-| `T3-Wasm` (demo and tests) | `examples/alien_os/net_wasm_mock.aln` | `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_wasm_port`, `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`: the two roots share the common core and certificate modules and the glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`) | `os_net_wasm`, `os_net_l2l3`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*` |
-| `T3-HW` | kernel: `T2` (`native`) root | kernel as `T2` (`native`); applications link `os_net_client` only | kernel: `browser.*`, `os_net_wasm`, `os_net_mock`, `os_net_tls_host`, `acr_*`; applications: `os_net_core` and every kernel-side `os_net*` |
-| AlienBrowser chrome application (`host`, `mock`, `browser-live`) | `examples/alien_os/net/alien_browser_chrome.aln` (owned by `anet-5`; it strips broker-owned headers such as `Accept-Encoding` from `browser.net`'s fetch plans before calling `net-request`) | AlienBrowser's own PURE modules (`browser.*`) plus `os_net_client` (and, transitively, the data-only `os_net_abi`), recorded as a generated fixture; the whole linked closure compiles under `--caps none` (Section 2.5) | `os_net_core` and every kernel-side `os_net*`, every `acr_*` module, `crypto_secret`, `browser.net_live`, and every effectful `browser.*` module |
+- **`T0`:**
+  - **Root file:** `examples/alien_os/embedded/embedded_min.aln` (AlienFS-owned)
+  - **Network closure (plus the transitive imports above):** none
+  - **Forbidden (`0 B` transitive):** every `os_net*`, `dns`, `http*`, `acr_*`, `web.*`, `browser.*`, `crypto*`
+- **`T1`:**
+  - **Root file:** `examples/alien_os/embedded/embedded_net_udp.aln`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_url`, `os_net_core`, `os_net_l2l3`, `os_net_virtio`, AlienFS's crypto-free `os_fs_core` (the only `T1` frame driver until HW-HAL lands and moves the `T1` service loop into a driver-neutral module with its own closure entry, Section 2.5)
+  - **Forbidden (`0 B` transitive):** `os_net_tcp`, `os_net_dns`, `dns`, `os_net_http1`, `http*`, `os_net_flow`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `browser.*`, every `crypto*` (AlienFS Section 2: plain `T1` keeps zero crypto)
+- **`T2` (`native`, `native-vmm`):**
+  - **Root file:** `examples/alien_os/net/net_t2_native.aln`
+  - **Network closure (plus the transitive imports above):** `T1` closure + `os_net_native_loop`, `os_net_dns`, `dns`, `os_net_cert`, `crypto_hash`, `os_net_entropy_hal`
+  - **Forbidden (`0 B` transitive):** `os_net_http1`, `http*`, `os_net_flow`, `os_net_tls_host`, `os_net_host_loop`, `os_net_entropy_host`, `crypto_secret`, `acr_*`, `web.*`, `os_net_wasm`, `os_net_mock`, `browser.*`, UI, `touch*`, `raster*`
+- **`T2` (`host`):**
+  - **Root file:** `examples/alien_os/net/net_t2_host.aln`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`, `os_net_tls_host`, `os_net_host_loop`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `pem`, `os_net_entropy_host`, `crypto_secret` plus AlienFS's `os_fs_core` (its core runtime, already in the image: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, in BOTH roots); this is the PRE-AMENDMENT root, with no `os_net_flow_exec` and no call of an amended AlienFS entry point; the FLOW-capable root `examples/alien_os/net/net_t2_host_flow.aln` of track `anet-6` adds `os_net_flow_exec` with its own closure fixture; built with the ACR runtime enabled, because `acr_net` fails closed without it, and the modularity and integration gates build and run exactly that configuration
+  - **Forbidden (`0 B` transitive):** `os_net_l2l3`, `os_net_tcp`, `os_net_virtio`, `os_net_native_loop`, `os_net_entropy_hal`, `os_net_wasm`, `os_net_mock`, `web.*`, `browser.*`, UI, `touch*`, `raster*`
+- **`T3-Wasm` (production):**
+  - **Root file:** `examples/alien_os/net_wasm.aln`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`
+  - **Forbidden (`0 B` transitive):** `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
+- **`T3-Wasm` (demo and tests):**
+  - **Root file:** `examples/alien_os/net_wasm_mock.aln`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core`, `os_net_wasm_port`, `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`: the two roots share the common core and certificate modules and the glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
+  - **Forbidden (`0 B` transitive):** `os_net_wasm`, `os_net_l2l3`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
+- **`T3-HW`:**
+  - **Root file:** kernel: `T2` (`native`) root
+  - **Network closure (plus the transitive imports above):** kernel as `T2` (`native`); applications link `os_net_client` only
+  - **Forbidden (`0 B` transitive):** kernel: `browser.*`, `os_net_wasm`, `os_net_mock`, `os_net_tls_host`, `acr_*`; applications: `os_net_core` and every kernel-side `os_net*`
+- **AlienBrowser chrome application (`host`, `mock`, `browser-live`):**
+  - **Root file:** `examples/alien_os/net/alien_browser_chrome.aln` (owned by `anet-5`; it strips broker-owned headers such as `Accept-Encoding` from `browser.net`'s fetch plans before calling `net-request`)
+  - **Network closure (plus the transitive imports above):** AlienBrowser's own PURE modules (`browser.*`) plus `os_net_client` (and, transitively, the data-only `os_net_abi`), recorded as a generated fixture; the whole linked closure compiles under `--caps none` (Section 2.5)
+  - **Forbidden (`0 B` transitive):** `os_net_core` and every kernel-side `os_net*`, every `acr_*` module, `crypto_secret`, `browser.net_live`, and every effectful `browser.*` module
 
 ### 2.5 Deferred Items & Companion Prerequisites
 
-| Item | Prerequisite | v1 behavior until then |
-| :--- | :--- | :--- |
-| Native TLS (`T2`/`T3-HW` native, `T1-TLS`) | Crypto-owned `TlsSansIoPort` (Section 6.3) and the HW-HAL timed broker | validator accepts only `tls_mode = 0` on native |
-| `T1-TLS` | `TlsSansIoPort` with a static pre-allocated envelope (no allocation after init, hard `max_handshake_msg`, one 16,640 B RX record buffer), host map only, identity-only HTTP, qualified by an allocation-trap build | profile `2` rejected |
-| HW-HAL `LinkBackend` (as a static frame-driver module with `rx-prefix = 0` and `rx-span = 1,514`, Section 7.1), watchdog, `enter-dev-quarantine`, driver ID range | HW-HAL design landing (which also moves the `T1` service loop out of `os_net_virtio` into a driver-neutral module, so a HAL `T1` board links no virtio code) | every native board, `T1` included, links the virtio frame driver; `os_net_virtio` performs the Section 7.2 steps itself; `nic_drv` gets an ID from the driver range or native networking stays disabled (a kernel-linked `T1` frame driver, Section 7.1 row (b), needs no driver ID) |
-| AlienFS export stream, guard naming, quarantine latch and single latch election with durable obligations, single sink-16 egress path, picker lease sizing, reservation-unit egress, and the preflight label (Sections 4.4, 4.7) | AlienFS amendment in `afs-2` | `net-flow-export` returns `ERR_NOSYS`; in addition, networking is enabled on a boot only if AlienFS reports EVERY network handoff of its own disabled: its direct and deferred `flow-export` toward `SINK-NET-EXTERNAL` AND its remote sync (`os_fs_sync` under a `SyncCap`: no sync listener, no outbound manifest, Merkle-node, or blob export, and no remote `SyncCap` honored) (afs-2 item 5, or an AlienFS boot flag that refuses them before `afs-2`, and, PERMANENTLY on every networking image before and after the amendment, AlienFS's core runtime must provide a non-waiting quarantine-latch hook for trigger (vi) of Section 4.7, independent of FLOW and crypto, sharing ONE election with AlienFS's own quarantine entry paths, with AlienFS finalizing its side; the amendment's `fs-quarantine-latch` is that same hook; without it, zero NetCaps are minted); otherwise zero NetCaps are minted; before the amendment, no AlienNet image links `os_net_flow_exec`, so nothing calls an amended AlienFS entry point at build or run time |
-| AlienBrowser tab adapter (the chrome fetching on behalf of a tab under `TabPolicy`) | a separate AlienBrowser amendment that binds tickets to dispatch and delivery and runs the full `TabPolicy` gate per hop | tabs have no network access; only `alien-browser`'s chrome requests run |
-| Listeners and `ZONE-LOOPBACK` | a separate amendment with a listener claim model, half-open lifetimes, a loopback interface identity, and inbound effective classification | validator rejects LISTEN grants, `zone_mask` bit `1`, and `allow_loopback = 1`; the listen and accept roots stay proved but unused |
-| Native interface re-initialization and `net-resume` | HW-HAL lent-buffer acknowledgments (`fenced`/`lost`) with drain-qualified invalidation | an interface fault or quiesce is terminal for the boot; on the reference VMM always |
-| `timed` AOSN1 rows (`dom 33`) | HW-HAL design landing | no `timed` rows; public time sources (Roughtime or NTS to public servers) additionally need a separate amendment, because `PLAIN` never reaches `ZONE-PUBLIC` (`N6`) and native TLS is deferred |
-| Tier-2 `net-*` service calls in `os_sys` and the driver interface (including the `net-step` driver operation of the pure reference model), Tier-1 exposure (scheduler allowlist entries and a NetCap handle kind), and the binding of each principal's registry name to its numeric `dom_id` | AlienOS core addition (`docs/ALIEN-OS-API.md` Sections 3.4, 3.5, 4.1, 5.2); the HOSTED application boundary is that document's Tier-1 scheduler (its Section 1.3): EVERY application, trusted or not (including the AlienBrowser chrome), runs only as a scheduler program whose whole continuation graph is BOUND to ONE `(boot_id, dom_id, domain_gen)` (a launch binding it to more than one principal is rejected, and a cross-principal `switch-role` is refused before it changes any state, in every application run of a network-enabled hosted image) that returns requests and continuations and never holds kernel or broker state, reaches `net-*` only through the allowlist and its registered NetCap handles, and whose module closure, compiled from the APPLICATION'S OWN ROOT separately from the image, passes `--caps none` (no effect tag anywhere, so no `!net`, `!exec`, or `!fs` builtin such as `node-connect` or `sys-exec` is reachable even from a zero-import module or a continuation), checked by the modularity gate together with the import closure and with a check that the image links nothing else into the application's namespace (no linkage to `acr_*`, `crypto_*`, the broker, or any `os_net_*` module except `os_net_client`'s request constructors and, transitively, the data-only `os_net_abi`); ONE authoritative, non-rollback boundary holds the broker, AlienFS's `DomainState` provenance and freeze flags, and principal-generation retirement: an application fault or an effect-log rollback of the scheduler never rolls any of them back, and instead RETIRES that run's domain generation (domain death, the Section 4.1 invalidator table), so none of its results stays accessible and no later reservation or IPC check runs under it | `os_net_client` is test-only; applications cannot reach the broker; the `os_service` JSON envelope (Section 10 of that document) is NOT used for networking, so a deployment whose only kernel boundary is `os_service` has no networking; code that runs any other way (for example as a Tier-2 caller, which that document trusts) is not an application and gets networking only as a certified trusted service; until that artifact gate and the non-rollback boundary are qualified, no APPLICATION gets hosted networking (only certified services such as `init`'s update row) |
-| DMA exclusion (`K18`): a device-backed designation on backing pages that covers every frame ever exposed to a device (the kernel device allocator's frames, legacy `dma_alloc_pinned` frames, and every later device mapping or loan), with refusals in BOTH directions (a delivery-eligible principal never acquires a device-backed page, and no page still mapped, staged, or pinned by such a principal is ever exposed to a device, while a page is exposed only from the zeroed kernel device pool or after an acknowledged retirement AND a full-page scrub); refusals in `dma_alloc_pinned`, in `cap_derive` of `dma` objects, and in every mapping, IPC move (direct or staged reserve, commit, and receive), and reclamation that would hand device-backed memory to a delivery-eligible principal (`K18`); a cross-policy boot check of the AlienOS manifest | AlienOS core addition (the same kernel items HW-HAL lists as its D4i freeze refusals) | the broker mints NetCaps only on boots whose manifest grants `dma` authority to NO domain at all, not even `nic_drv` (whose every frame comes from the kernel device pool, as HW-HAL v1.6 Section 7.8 also specifies, so no legacy `ipc-dma-alloc` frame exists; the kernel's OWN non-delegable device-mapping authority, for example HW-HAL's kernel-held `dom_id = 1` NIC mapping-authority row that is never in any domain's inventory, is not `dma` authority of a domain), connects `nic_drv`'s IPC only to the broker, and allocates every NIC buffer from that kernel pool, which is neither mappable nor transferable by any application; in addition, the PERMANENT bus-master rule and interlock of `K18` (Section 1.3) apply already in this interim: an unqualified device stays disabled (bus mastering off, with no domain holding configuration-space or bus-master-enable authority over it) or the boot mints zero endpoint grants; mint and derive refuse any domain holding `dma` authority |
-| AlienFS's IPC egress gate (`os-acc-check-egress` with `SINK-IPC-LOCAL` at send) and ingress merge (`os-acc-hwm-recv` at receive), and the legacy `os_vfs` ramfs freeze, enforced in EVERY direct and staged IPC path and every other cross-domain channel that can carry received bytes (including the `SINK-AI-AGENT` prompt path, and the desktop shell's channels once they exist), with the sender's label captured immutably at the irrevocable reservation (or revalidated at commit) and merged before the receiver gains access (`lib/os_ref_ipc.aln` today checks neither) | AlienOS core and AlienFS cross-subsystem wiring | BOOT PREREQUISITE: without it, no endpoint grant is minted at all, because a domain could otherwise relay a sink-restricted network response to a second domain whose own NetCap admits egress |
-| STATIC exclusion of cross-domain aliases: a delivery-eligible principal (Section 1.3, `K18`) shares NO backing page with another domain, in either direction, except kernel-certified IMMUTABLE backing (code and read-only data that the loader placed and that no domain has ever been able to write); AlienOS core refuses every map, transfer, and permission change that would create any other cross-domain alias involving such a principal (for example through the shared-frame capabilities of `docs/ALIEN-OS-SMP-NET.md` Section 4), so data crosses domains only through the mediated IPC paths of the row above (a moved or downgraded alias counts as retired only after an ACKNOWLEDGED TLB shootdown, so a stale writable TLB entry is still an alias); mint and derive refuse a target that holds such an alias | AlienOS core | BOOT PREREQUISITE: without it, no endpoint grant is minted (a merge cannot mediate an alias: a non-waiting flag cannot revoke a cached writable mapping, a page's earlier contents carry their writer's label, and a reader's provenance would never be merged) |
-| Trap-layer exclusivity checks for `net-*` buffers: a `T1` `net-send` payload, and EVERY result destination (bytes, heads, outcomes) on every backend, must be recipient-private memory that is neither device-backed nor readable through a foreign alias, pinned for the call (on a multi-core `T1` board, the payload's write-freeze is acknowledged before step 0 of the send table) | AlienOS core trap layer | a call whose buffer cannot be established as exclusive fails with `ERR_ARG` before it consumes anything; a multi-core `T1` board without the acknowledged freeze has no networking |
-| Installed-application registry (boot/package design: IDs `64..2^20 - 1`, trust bit per row, `net_recv_ok = 1` iff the recomputed AlienNet grants are non-empty) | the boot/package design landing (the ID range is ratified by the spine lead) | installed applications hold no NetCap |
-| Other dynamic domains | AlienOS core | none; when added, `net_recv_ok = 0` by default and only an explicitly certified spawn policy may set `1` |
-| Quarantine exit without reboot (`net-admin-reset`) | a separate amendment with a fenced reset protocol and 3-way review | network quarantine is terminal until reboot; `net-admin-reset` returns `ERR_NOSYS` |
-| Duplex TLS (WSS, ALNR-TLS) | a duplex adapter contract (lane retirement, KeyUpdate dispatch, terminal close propagation) and 3-way review | validator rejects scheme bits `2` and `4`; `os_net_ws` and `os_net_alnr` are not built |
-| IPv6 data path | ACR IPv6 connect (ACR-owned) and a native NDP/ICMPv6 rule set | IPv6 literals and AAAA records are classified but never dialed (`ERR_NOSYS`); no AAAA queries |
-| DHCP, raw-IP links (UART-SLIP) | separate amendment | static certified interface table only; Ethernet II only |
-| Native entropy source behind `os_net_entropy_hal` (HW-HAL entropy, CPU RDSEED, or virtio-rng) | platform support | without it the broker refuses native DNS over UDP (`ERR_NOSYS`); `udp` endpoints use deterministic ports (Section 6.6) |
-| Native TCP (and so the native `http` and `tcp` schemes) | a separate amendment with a native TCP claim, emission, close, and `TIME-WAIT` model and 3-way review | validator `V11` admits only `scheme_mask = 32` on native backends; `host` keeps TCP through `acr_net`; the boot/package design defers native update fetch accordingly (its v1.10: one update row, on `host` only; `T3-Wasm` has no update pipeline in v1) |
-| Mediated shared mappings involving delivery-eligible principals | a separate amendment that enforces the sender's full egress predicate and merges the reader's provenance before access | statically excluded (the boot prerequisite above) |
-| NetCaps for installed applications (`init`'s `META-GRANT` ceiling rows, derivation to installed-application generations, the installed-application registry as certified spawn policy) | the boot/package design's post-v1 install amendment | installed applications hold no NetCaps; in v1 `init` holds ZERO AlienNet rows unless the hosted update service is enabled, and then exactly ONE, the certified `update` row of Section 4.6 |
-| More than one native interface (distinct certified driver identities per interface) | a separate amendment that binds each interface to its own driver principal and fences every interface of a retiring driver generation | validator `V11` admits exactly ONE interface on every native backend, driven by the single `nic_drv` generation (or, on a kernel-linked `T1` board, by the kernel driver instance) |
-| Cross-principal derivation (installing a child NetCap in another principal's slot table) | an amendment that gates it on the grantor's `SINK-IPC-LOCAL` egress check and merges the grantor's label into the recipient before the child is usable | `net-derive` accepts only `target_dom` equal to the caller; any other target fails with `ERR_NOSYS` before any state change |
-| HTTP/2, HTTP/3 and QUIC, content decoding, pooling, coalescing, Alt-Svc, proxies, TLS resumption and 0-RTT, IP fragment reassembly, IPv6 extension headers, OCSP and CRL, hosted listeners | separate design amendment and 3-way review | not available |
+- **Native TLS (`T2`/`T3-HW` native, `T1-TLS`):**
+  - **Prerequisite:** Crypto-owned `TlsSansIoPort` (Section 6.3) and the HW-HAL timed broker
+  - **v1 behavior until then:** validator accepts only `tls_mode = 0` on native
+- **`T1-TLS`:**
+  - **Prerequisite:** `TlsSansIoPort` with a static pre-allocated envelope (no allocation after init, hard `max_handshake_msg`, one 16,640 B RX record buffer), host map only, identity-only HTTP, qualified by an allocation-trap build
+  - **v1 behavior until then:** profile `2` rejected
+- **HW-HAL `LinkBackend` (as a static frame-driver module with `rx-prefix = 0` and `rx-span = 1,514`, Section 7.1), watchdog, `enter-dev-quarantine`, driver ID range:**
+  - **Prerequisite:** HW-HAL design landing (which also moves the `T1` service loop out of `os_net_virtio` into a driver-neutral module, so a HAL `T1` board links no virtio code)
+  - **v1 behavior until then:** every native board, `T1` included, links the virtio frame driver; `os_net_virtio` performs the Section 7.2 steps itself; `nic_drv` gets an ID from the driver range or native networking stays disabled (a kernel-linked `T1` frame driver, Section 7.1 row (b), needs no driver ID)
+- **AlienFS export stream, guard naming, quarantine latch and single latch election with durable obligations, single sink-16 egress path, picker lease sizing, reservation-unit egress, and the preflight label (Sections 4.4, 4.7):**
+  - **Prerequisite:** AlienFS amendment in `afs-2`
+  - **v1 behavior until then:** `net-flow-export` returns `ERR_NOSYS`; in addition, networking is enabled on a boot only if AlienFS reports EVERY network handoff of its own disabled: its direct and deferred `flow-export` toward `SINK-NET-EXTERNAL` AND its remote sync (`os_fs_sync` under a `SyncCap`: no sync listener, no outbound manifest, Merkle-node, or blob export, and no remote `SyncCap` honored) (afs-2 item 5, or an AlienFS boot flag that refuses them before `afs-2`, and, PERMANENTLY on every networking image before and after the amendment, AlienFS's core runtime must provide a non-waiting quarantine-latch hook for trigger (vi) of Section 4.7, independent of FLOW and crypto, sharing ONE election with AlienFS's own quarantine entry paths, with AlienFS finalizing its side; the amendment's `fs-quarantine-latch` is that same hook; without it, zero NetCaps are minted); otherwise zero NetCaps are minted; before the amendment, no AlienNet image links `os_net_flow_exec`, so nothing calls an amended AlienFS entry point at build or run time
+- **AlienBrowser tab adapter (the chrome fetching on behalf of a tab under `TabPolicy`):**
+  - **Prerequisite:** a separate AlienBrowser amendment that binds tickets to dispatch and delivery and runs the full `TabPolicy` gate per hop
+  - **v1 behavior until then:** tabs have no network access; only `alien-browser`'s chrome requests run
+- **Listeners and `ZONE-LOOPBACK`:**
+  - **Prerequisite:** a separate amendment with a listener claim model, half-open lifetimes, a loopback interface identity, and inbound effective classification
+  - **v1 behavior until then:** validator rejects LISTEN grants, `zone_mask` bit `1`, and `allow_loopback = 1`; the listen and accept roots stay proved but unused
+- **Native interface re-initialization and `net-resume`:**
+  - **Prerequisite:** HW-HAL lent-buffer acknowledgments (`fenced`/`lost`) with drain-qualified invalidation
+  - **v1 behavior until then:** an interface fault or quiesce is terminal for the boot; on the reference VMM always
+- **`timed` AOSN1 rows (`dom 33`):**
+  - **Prerequisite:** HW-HAL design landing
+  - **v1 behavior until then:** no `timed` rows; public time sources (Roughtime or NTS to public servers) additionally need a separate amendment, because `PLAIN` never reaches `ZONE-PUBLIC` (`N6`) and native TLS is deferred
+- **Tier-2 `net-*` service calls in `os_sys` and the driver interface (including the `net-step` driver operation of the pure reference model), Tier-1 exposure (scheduler allowlist entries and a NetCap handle kind), and the binding of each principal's registry name to its numeric `dom_id`:**
+  - **Prerequisite:** AlienOS core addition (`docs/ALIEN-OS-API.md` Sections 3.4, 3.5, 4.1, 5.2); the HOSTED application boundary is that document's Tier-1 scheduler (its Section 1.3): EVERY application, trusted or not (including the AlienBrowser chrome), runs only as a scheduler program whose whole continuation graph is BOUND to ONE `(boot_id, dom_id, domain_gen)` (a launch binding it to more than one principal is rejected, and a cross-principal `switch-role` is refused before it changes any state, in every application run of a network-enabled hosted image) that returns requests and continuations and never holds kernel or broker state, reaches `net-*` only through the allowlist and its registered NetCap handles, and whose module closure, compiled from the APPLICATION'S OWN ROOT separately from the image, passes `--caps none` (no effect tag anywhere, so no `!net`, `!exec`, or `!fs` builtin such as `node-connect` or `sys-exec` is reachable even from a zero-import module or a continuation), checked by the modularity gate together with the import closure and with a check that the image links nothing else into the application's namespace (no linkage to `acr_*`, `crypto_*`, the broker, or any `os_net_*` module except `os_net_client`'s request constructors and, transitively, the data-only `os_net_abi`); ONE authoritative, non-rollback boundary holds the broker, AlienFS's `DomainState` provenance and freeze flags, and principal-generation retirement: an application fault or an effect-log rollback of the scheduler never rolls any of them back, and instead RETIRES that run's domain generation (domain death, the Section 4.1 invalidator table), so none of its results stays accessible and no later reservation or IPC check runs under it
+  - **v1 behavior until then:** `os_net_client` is test-only; applications cannot reach the broker; the `os_service` JSON envelope (Section 10 of that document) is NOT used for networking, so a deployment whose only kernel boundary is `os_service` has no networking; code that runs any other way (for example as a Tier-2 caller, which that document trusts) is not an application and gets networking only as a certified trusted service; until that artifact gate and the non-rollback boundary are qualified, no APPLICATION gets hosted networking (only certified services such as `init`'s update row)
+- **DMA exclusion (`K18`): a device-backed designation on backing pages that covers every frame ever exposed to a device (the kernel device allocator's frames, legacy `dma_alloc_pinned` frames, and every later device mapping or loan), with refusals in BOTH directions (a delivery-eligible principal never acquires a device-backed page, and no page still mapped, staged, or pinned by such a principal is ever exposed to a device, while a page is exposed only from the zeroed kernel device pool or after an acknowledged retirement AND a full-page scrub); refusals in `dma_alloc_pinned`, in `cap_derive` of `dma` objects, and in every mapping, IPC move (direct or staged reserve, commit, and receive), and reclamation that would hand device-backed memory to a delivery-eligible principal (`K18`); a cross-policy boot check of the AlienOS manifest:**
+  - **Prerequisite:** AlienOS core addition (the same kernel items HW-HAL lists as its D4i freeze refusals)
+  - **v1 behavior until then:** the broker mints NetCaps only on boots whose manifest grants `dma` authority to NO domain at all, not even `nic_drv` (whose every frame comes from the kernel device pool, as HW-HAL v1.6 Section 7.8 also specifies, so no legacy `ipc-dma-alloc` frame exists; the kernel's OWN non-delegable device-mapping authority, for example HW-HAL's kernel-held `dom_id = 1` NIC mapping-authority row that is never in any domain's inventory, is not `dma` authority of a domain), connects `nic_drv`'s IPC only to the broker, and allocates every NIC buffer from that kernel pool, which is neither mappable nor transferable by any application; in addition, the PERMANENT bus-master rule and interlock of `K18` (Section 1.3) apply already in this interim: an unqualified device stays disabled (bus mastering off, with no domain holding configuration-space or bus-master-enable authority over it) or the boot mints zero endpoint grants; mint and derive refuse any domain holding `dma` authority
+- **AlienFS's IPC egress gate (`os-acc-check-egress` with `SINK-IPC-LOCAL` at send) and ingress merge (`os-acc-hwm-recv` at receive), and the legacy `os_vfs` ramfs freeze, enforced in EVERY direct and staged IPC path and every other cross-domain channel that can carry received bytes (including the `SINK-AI-AGENT` prompt path, and the desktop shell's channels once they exist), with the sender's label captured immutably at the irrevocable reservation (or revalidated at commit) and merged before the receiver gains access (`lib/os_ref_ipc.aln` today checks neither):**
+  - **Prerequisite:** AlienOS core and AlienFS cross-subsystem wiring
+  - **v1 behavior until then:** BOOT PREREQUISITE: without it, no endpoint grant is minted at all, because a domain could otherwise relay a sink-restricted network response to a second domain whose own NetCap admits egress
+- **STATIC exclusion of cross-domain aliases: a delivery-eligible principal (Section 1.3, `K18`) shares NO backing page with another domain, in either direction, except kernel-certified IMMUTABLE backing (code and read-only data that the loader placed and that no domain has ever been able to write); AlienOS core refuses every map, transfer, and permission change that would create any other cross-domain alias involving such a principal (for example through the shared-frame capabilities of `docs/ALIEN-OS-SMP-NET.md` Section 4), so data crosses domains only through the mediated IPC paths of the row above (a moved or downgraded alias counts as retired only after an ACKNOWLEDGED TLB shootdown, so a stale writable TLB entry is still an alias); mint and derive refuse a target that holds such an alias:**
+  - **Prerequisite:** AlienOS core
+  - **v1 behavior until then:** BOOT PREREQUISITE: without it, no endpoint grant is minted (a merge cannot mediate an alias: a non-waiting flag cannot revoke a cached writable mapping, a page's earlier contents carry their writer's label, and a reader's provenance would never be merged)
+- **Trap-layer exclusivity checks for `net-*` buffers: a `T1` `net-send` payload, and EVERY result destination (bytes, heads, outcomes) on every backend, must be recipient-private memory that is neither device-backed nor readable through a foreign alias, pinned for the call (on a multi-core `T1` board, the payload's write-freeze is acknowledged before step 0 of the send table):**
+  - **Prerequisite:** AlienOS core trap layer
+  - **v1 behavior until then:** a call whose buffer cannot be established as exclusive fails with `ERR_ARG` before it consumes anything; a multi-core `T1` board without the acknowledged freeze has no networking
+- **Installed-application registry (boot/package design: IDs `64..2^20 - 1`, trust bit per row, `net_recv_ok = 1` iff the recomputed AlienNet grants are non-empty):**
+  - **Prerequisite:** the boot/package design landing (the ID range is ratified by the spine lead)
+  - **v1 behavior until then:** installed applications hold no NetCap
+- **Other dynamic domains:**
+  - **Prerequisite:** AlienOS core
+  - **v1 behavior until then:** none; when added, `net_recv_ok = 0` by default and only an explicitly certified spawn policy may set `1`
+- **Quarantine exit without reboot (`net-admin-reset`):**
+  - **Prerequisite:** a separate amendment with a fenced reset protocol and 3-way review
+  - **v1 behavior until then:** network quarantine is terminal until reboot; `net-admin-reset` returns `ERR_NOSYS`
+- **Duplex TLS (WSS, ALNR-TLS):**
+  - **Prerequisite:** a duplex adapter contract (lane retirement, KeyUpdate dispatch, terminal close propagation) and 3-way review
+  - **v1 behavior until then:** validator rejects scheme bits `2` and `4`; `os_net_ws` and `os_net_alnr` are not built
+- **IPv6 data path:**
+  - **Prerequisite:** ACR IPv6 connect (ACR-owned) and a native NDP/ICMPv6 rule set
+  - **v1 behavior until then:** IPv6 literals and AAAA records are classified but never dialed (`ERR_NOSYS`); no AAAA queries
+- **DHCP, raw-IP links (UART-SLIP):**
+  - **Prerequisite:** separate amendment
+  - **v1 behavior until then:** static certified interface table only; Ethernet II only
+- **Native entropy source behind `os_net_entropy_hal` (HW-HAL entropy, CPU RDSEED, or virtio-rng):**
+  - **Prerequisite:** platform support
+  - **v1 behavior until then:** without it the broker refuses native DNS over UDP (`ERR_NOSYS`); `udp` endpoints use deterministic ports (Section 6.6)
+- **Native TCP (and so the native `http` and `tcp` schemes):**
+  - **Prerequisite:** a separate amendment with a native TCP claim, emission, close, and `TIME-WAIT` model and 3-way review
+  - **v1 behavior until then:** validator `V11` admits only `scheme_mask = 32` on native backends; `host` keeps TCP through `acr_net`; the boot/package design defers native update fetch accordingly (its v1.10: one update row, on `host` only; `T3-Wasm` has no update pipeline in v1)
+- **Mediated shared mappings involving delivery-eligible principals:**
+  - **Prerequisite:** a separate amendment that enforces the sender's full egress predicate and merges the reader's provenance before access
+  - **v1 behavior until then:** statically excluded (the boot prerequisite above)
+- **NetCaps for installed applications (`init`'s `META-GRANT` ceiling rows, derivation to installed-application generations, the installed-application registry as certified spawn policy):**
+  - **Prerequisite:** the boot/package design's post-v1 install amendment
+  - **v1 behavior until then:** installed applications hold no NetCaps; in v1 `init` holds ZERO AlienNet rows unless the hosted update service is enabled, and then exactly ONE, the certified `update` row of Section 4.6
+- **More than one native interface (distinct certified driver identities per interface):**
+  - **Prerequisite:** a separate amendment that binds each interface to its own driver principal and fences every interface of a retiring driver generation
+  - **v1 behavior until then:** validator `V11` admits exactly ONE interface on every native backend, driven by the single `nic_drv` generation (or, on a kernel-linked `T1` board, by the kernel driver instance)
+- **Cross-principal derivation (installing a child NetCap in another principal's slot table):**
+  - **Prerequisite:** an amendment that gates it on the grantor's `SINK-IPC-LOCAL` egress check and merges the grantor's label into the recipient before the child is usable
+  - **v1 behavior until then:** `net-derive` accepts only `target_dom` equal to the caller; any other target fails with `ERR_NOSYS` before any state change
+- **HTTP/2, HTTP/3 and QUIC, content decoding, pooling, coalescing, Alt-Svc, proxies, TLS resumption and 0-RTT, IP fragment reassembly, IPv6 extension headers, OCSP and CRL, hosted listeners:**
+  - **Prerequisite:** separate design amendment and 3-way review
+  - **v1 behavior until then:** not available
 
 ---
 
@@ -731,18 +1001,46 @@ The following is the complete normative definition of `lib/os_net_access.aln`. T
 
 Arity of every decision root (all parameters `i64`; the zone functions and `os-net-redirect-step` return `i64`, every other function returns `bool`):
 
-| Root | Args | Root | Args |
-| :--- | ---: | :--- | ---: |
-| `os-net-chain-alive` | 9 | `os-net-tx-chunk-ok` | 27 |
-| `os-net-zone-v4` / `os-net-zone-v6` | 4 / 8 | `os-net-rx-chunk-ok` | 25 |
-| `os-net-prov-ok` | 4 | `os-net-listen-allowed-core` | 31 |
-| `os-net-zone-ok` | 4 | `os-net-accept-allowed-core` | 25 |
-| `os-net-cap-live-p` / `-nq-p` | 15 / 14 | `os-net-flow-allowed-core` | 44 |
-| `os-net-resolve-allowed-core` | 34 | `os-net-redirect-step` | 8 |
-| `os-net-dial-allowed-core` | 36 | `os-net-derive-allowed-core` | 48 |
-| `os-net-session-ok` | 10 | `os-net-revoke-allowed-core` | 4 |
-| `os-net-stream-live-p` | 20 | `os-net-admin-allowed-core` | 21 |
-| `os-net-quota-admit` / `os-net-chunk-admit` | 3 / 3 | `os-net-flow-pair-ok` | 11 |
+- **`os-net-chain-alive`:**
+  - **Args:** 9
+  - **Root:** `os-net-tx-chunk-ok`
+  - **Args:** 27
+- **`os-net-zone-v4` / `os-net-zone-v6`:**
+  - **Args:** 4 / 8
+  - **Root:** `os-net-rx-chunk-ok`
+  - **Args:** 25
+- **`os-net-prov-ok`:**
+  - **Args:** 4
+  - **Root:** `os-net-listen-allowed-core`
+  - **Args:** 31
+- **`os-net-zone-ok`:**
+  - **Args:** 4
+  - **Root:** `os-net-accept-allowed-core`
+  - **Args:** 25
+- **`os-net-cap-live-p` / `-nq-p`:**
+  - **Args:** 15 / 14
+  - **Root:** `os-net-flow-allowed-core`
+  - **Args:** 44
+- **`os-net-resolve-allowed-core`:**
+  - **Args:** 34
+  - **Root:** `os-net-redirect-step`
+  - **Args:** 8
+- **`os-net-dial-allowed-core`:**
+  - **Args:** 36
+  - **Root:** `os-net-derive-allowed-core`
+  - **Args:** 48
+- **`os-net-session-ok`:**
+  - **Args:** 10
+  - **Root:** `os-net-revoke-allowed-core`
+  - **Args:** 4
+- **`os-net-stream-live-p`:**
+  - **Args:** 20
+  - **Root:** `os-net-admin-allowed-core`
+  - **Args:** 21
+- **`os-net-quota-admit` / `os-net-chunk-admit`:**
+  - **Args:** 3 / 3
+  - **Root:** `os-net-flow-pair-ok`
+  - **Args:** 11
 
 The largest root (48) stays below the 49-argument AlienFS `os-acc-derive-allowed-core`. Proof-engineering note from the probe: a monolithic 20-branch `cond` classifier exceeded `simp` step and heartbeat budgets, so the classifier is written as small per-family predicates that each `N2` lemma unfolds locally.
 
@@ -750,28 +1048,26 @@ The largest root (48) stays below the 49-argument AlienFS `os-acc-derive-allowed
 
 All theorems are stated over the `_typed` companions in `OsNetAccessExtracted.lean` (for example `os_net_access_os_net_dial_allowed_core_typed`) with an explicit `inFix61` hypothesis on EVERY `Int` parameter, `0 sorry`, `-DwarningAsError=true`, and a name-matched `#print axioms` on every public theorem. `MAX` is `4503599627370495`; `zs z` is `os_net_zone_sink z`; `TLSS = 7`; `PLAINS = 56`.
 
-| Theorem | Statement |
-| :--- | :--- |
-| **`N1_lifecycle_and_quarantine`** | For `resolve`, `dial`, `flow`, `listen`, `accept`, `derive`: `true` implies `cap_active = 1`, `anc_alive = 1`, `1 <= cap_boot = live_boot <= MAX`, `1 <= cap_owner = caller_dom <= MAX`, `1 <= cap_gen = caller_gen <= MAX`, `1 <= cap_net_ep = live_net_ep <= MAX`, `1 <= cap_slot_ep = live_slot_ep <= MAX`, `0 <= now_ms, lease_exp <= MAX`, `(lease_exp = 0 or 1 <= now_ms <= lease_exp)`, and `quarantined = 0`. For `admin`: the same lifecycle and `(quarantined = 0 or reset_op = 1)`. |
-| **`N2_zone_classification`** | Stated against `ZoneSpec`, an INDEPENDENT literal Lean specification that transcribes the normative prefix table of Appendix A.4a by hand (prefix and address lists, not extracted code), so any SEMANTIC change of the extracted classifier (one that changes some input's zone) breaks the theorem, and the gate adds a boundary vector at each prefix edge: for all in-range inputs `zone_v4 a b c d = ZoneSpec.v4 a b c d` and `zone_v6 h0 .. h7 = ZoneSpec.v6 h0 .. h7`, and in particular (a) `zone_v4`, `zone_v6` return values in `{0, 1, 2, 3}`; (b) any octet outside `0..255` (hextet outside `0..65535`) yields `0`; (c) for in-range octets: `zone_v4 = 0 <-> v4_deny_p`; `zone_v4 = 1 <-> (not v4_deny_p and a = 127)`; `zone_v4 = 2 <-> (not v4_deny_p and a != 127 and v4_lan_p)`; `zone_v4 = 3 <-> (not v4_deny_p and a != 127 and not v4_lan_p)`; plus one instantiated lemma per deny and LAN family (for example `forall c d, zone_v4 169 254 c d = 0`); (d) for in-range hextets (with `ZoneSpec` spelling `v6_imds_p` as exactly the two literal addresses `fd00:ec2::254` and `fd20:ce::254`), `zone_v6` equals exactly one of: `1` if `h = ::1`; `0` if `h0..h5 = 0` and `h != ::1`; `zone_v4(embedded)` if `h0..h4 = 0` and `h5 = 0xffff` (mapped); `3` if `h0 = 0x64, h1 = 0xff9b, h2..h5 = 0` and `zone_v4(embedded) = 3`, else `0` for that prefix; `0` if `v6_imds_p`; `2` if `0xfc00 <= h0 <= 0xfdff` and not `v6_imds_p`; `3` if `0x2000 <= h0 <= 0x3fff` and not `v6_gua_deny_p h0 h1`; `0` in every other case. |
-| **`N3_zone_sink_confinement`** | `dial`, `flow`, `accept` `= true` (zone `z` = `req_zone` or `peer_zone`) and `listen = true` (`z = bind_zone`) imply `1 <= z <= 3`, `(cap_zones &&& zone_bit z) = zone_bit z`, `z = 1 -> lo_dev = 1 and dom_untrusted = 0`, `z = 2 -> dom_untrusted = 0`, `1 <= cap_sinks`, `(cap_sinks &&& 39) = 0`, and `(cap_sinks &&& zs z) = zs z`. |
-| **`N4_provenance_egress`** | `dial`, `flow`, `tx_chunk`, or (`resolve` with `needs_query = 1`) `= true` imply, for the request sink `s` (`zs req_zone`, `s_sink`, or `16`): `s in {8, 16}`, `dom_hwm <= 2`, `dom_fhwm <= 1`, `dom_hwm = 2 -> s = 8`, `(dom_sinks &&& s) = s`. |
-| **`N5_tls_session_gate`** | `session_ok = true` implies `(cap_tls = 0 <-> req_scheme >= 8)`, `cap_tls = 0 -> tls_ver = 0 and kex_policy = 0`, and `cap_tls >= 1 -> tls_ver = 13 and resumed = 0 and alpn_ok = 1 and (kex_policy = 1 -> kex_hybrid = 1)`, `cap_tls in {1, 2} -> chain_ok = 1 and san_ok = 1`, `cap_tls in {2, 3} -> pin_ok = 1`. |
-| **`N6_scheme_port_host`** | `resolve`, `dial`, `flow` `= true` imply `req_scheme in {1, 2, 4, 8, 16, 32}`, `(cap_schemes &&& req_scheme) = req_scheme`, `1 <= cap_schemes <= 63`, `(cap_tls = 0 -> (cap_schemes &&& TLSS) = 0)`, `(cap_tls >= 1 -> (cap_schemes &&& PLAINS) = 0)`, `host_match = 1`, `1 <= cap_pmin <= req_port <= cap_pmax <= 65535`, `host_ip = 1 -> cap_tls in {0, 3}`; `dial`/`flow` additionally imply `req_scheme >= 8 -> req_zone in {1, 2} and dom_untrusted = 0`. |
-| **`N7_untrusted_confinement`** | With `dom_untrusted = 1`: `resolve` or `dial` `= true` implies `(cap_flags &&& 4) = 4`, `req_op = 1`, `cap_tls >= 1`; `dial = true` implies `req_zone = 3`; `flow`, `listen`, `accept`, `admin` are `false`. |
-| **`N8_derive_attenuation`** | `derive = true` implies parent lifecycle (as `N1`), `now_ms >= 1`, `target_net_ok = 1`, `0 <= target_slots < 128`, `0 <= p_depth < 8`, `p_kind = 0`, `p_ops in {1, 2, 3}`, `c_ops in {1, 2, 3}` with `(c_ops &&& p_ops) = c_ops`, `(p_meta &&& 1) = 1`, `(c_meta &&& p_meta) = c_meta`, `(p_flags &&& 3) = 0`, `(c_flags &&& 2) = 0`, sticky untrusted `(p_flags &&& 4) = 4 -> (c_flags &&& 4) = 4`, `(c_flags &&& 1) = 1 -> c_meta = 0 and c_host_exact = 1 and c_ops = 1 and c_schemes = 1 and c_conns = 1 and c_redir = 0`, `c_sinks`/`c_zones`/`c_schemes` non-empty subsets of the parent masks with the scheme/TLS invariant, `p_pmin <= c_pmin <= c_pmax <= p_pmax <= 65535`, `1 <= c_conns <= p_conns <= 65535`, `0 <= c_redir <= p_redir <= 5`, `0 <= c_req <= p_req <= MAX`, `0 <= c_resp <= p_resp <= MAX`, `p_lease > 0 -> 1 <= c_lease <= p_lease`, `c_lease > 0 -> now_ms <= c_lease`, `host_narrow_ok = 1`, and `target_untrusted = 1 -> (c_flags &&& 4) = 4 and c_meta = 0 and c_ops = 1 and c_zones = 4 and c_sinks = 16 and p_tls >= 1 and c_host_exact = 1`. Copied-verbatim fields (`kind`, `tls_mode`, `kex_policy`, `pin_set_id`, `resolver_id`, `ingress_cls`, `ingress_sinks`, `flow_method`, `flow_path`) are not inputs. |
-| **`N9_redirect_policy`** | With `valid :<-> 0 <= max_redirects <= 5 and 0 <= hop_count < max_redirects and cur_scheme = 1 and next_scheme = 1 and same_origin, safe_method, has_body in {0, 1} and status in {301, 302, 303, 307, 308}`: `r = redirect_step(...)` satisfies `r in {0, 1, 2}`; `not valid -> r = 0`; `r = 1 <-> (valid and same_origin = 1)`; `r = 2 <-> (valid and same_origin = 0 and safe_method = 1 and has_body = 0)`. |
-| **`N10_stream_liveness_and_quota`** | `tx_chunk` or `rx_chunk` `= true` implies `anc_alive = 1`, `(s_oneshot = 1 or slot_active = 1)`, equality and range of slot epoch, boot, owner, generation, `net_epoch`, `ifc_epoch`, `ifc_up = 1`, `conn_open = 1`, lease ok, `quarantined = 0`, `1 <= chunk_len <= 65536`, `0 <= bytes <= bytes + chunk_len <= max_bytes <= MAX`; `tx_chunk` additionally implies `N4` for `s_sink`; `rx_chunk` implies `0 <= in_cls <= 3`, `0 <= in_sinks <= 63`. |
-| **`N11_flow_pairing`** | `flow = true` implies `dial` with `req_op = 2`, `fs_cap_kind = 2`, `(fs_cap_flags &&& 3) = 3`, `fs_cid_pinned = 1`, `fs_req_sink = 16`, `zs req_zone = 16`, `req_scheme = 1`, `0 <= obj_size <= max_req_bytes <= MAX`, `flow_method in {1, 2}`, `path_match = 1`, `max_redirects = 0`. |
-| **`N12_quota_no_overflow`** | `quota_admit cur delta limit = true` implies `0 <= cur`, `0 <= delta`, `cur + delta <= limit <= MAX` in exact `Int` arithmetic (the root computes `delta <= limit - cur`, so no fixnum sum is formed); likewise for `chunk_admit`. |
-| **`N13_chain_alive_canonical`** | `chain_alive depth h0 .. h7 = true <-> 0 <= depth <= 8 and for each i in {0, ..., 7}: (i < depth -> h_i = 31) and (i >= depth -> h_i = 0)`. |
-| **`N14_listen_accept`** (roots reserved for the deferred listener amendment) | `listen = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops in {4, 12}`, `req_op = 4`, `cap_flags = 0`, `cap_tls = 0`, `req_scheme in {8, 16, 32}`, `bind_zone in {1, 2}`, `N3` for `bind_zone`, `listen_room >= 1`; `accept = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops = 12`, `cap_flags = 0`, `lsn_open = 1`, `peer_zone in {1, 2}`, `N3` for `peer_zone`, `conn_room >= 1`. |
-| **`N15_admin_supervisor_only`** | `admin = true` implies `caller_dom in {1, 2}`, `dom_untrusted = 0`, `cap_kind = 2`, `cap_ops = 16`, `req_op = 16`, `cap_flags = 0`, and `quarantined = 1 -> reset_op = 1`. The v1 wrapper always passes `reset_op = 0` (quarantine is terminal, Section 4.7), so no admin operation is admitted while quarantined; the clause is retained for a future reset amendment. |
-| **`N16_deny_by_default_bounds`** | For every DECISION root and EVERY parameter, each value outside that parameter's (outer-bound) domain in the middle column of Appendix A.7 forces `false` (or `0` for `redirect_step`, `zone_v4`, and `zone_v6`), independently of the other arguments. This is an implication about results; it does not require an implementation to evaluate every guard on every call. Relational clauses (Appendix A.7, right column) are not part of `N16`; `N19` proves each of them for the boolean roots, and `N9` for the `Int` root `redirect_step`. Helper predicates (for example `v4_lan_p`) are total functions, not validators, and are outside `N16`. |
-| **`N17_prov_rule_matches_os_access`** | In `OsNetAccessBridge.lean` (after `OsAccessExtracted.lean` lands), over `_typed` companions only (the two modules' `AVal` types are distinct and never mixed): for all `hwm, fhwm in 0..4`, `sinks in 0..63`, `s in {8, 16}`, `OsAccessExtracted.os_acc_egress_allowed_core_typed 1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed hwm fhwm sinks s` (3,200 cases). It is a provenance equivalence under fixed live inputs; it does not prove the `K14` projection. |
-| **`N18_revoke_authority`** | `revoke = true` implies `1 <= caller_dom <= MAX`, `caller_live = 1`, `1 <= slot_owner <= MAX`, and `(caller_dom = slot_owner or anc_revoker = 1 or caller_dom in {1, 2})`. |
-| **`N19_relational_clauses`** | For EVERY BOOLEAN decision root (`redirect_step`, an `Int` root, is covered by `N9`; `zone_v4` and `zone_v6` have no relational clauses) and EVERY clause of its Appendix A.7 right column, one separate named lemma `N19_<root>_<k>` proves that the root returning `true` implies that clause (for example `N19_resolve_ops`: `resolve = true` implies `(cap_ops &&& req_op) = req_op`; `N19_resolve_query_sink`: `resolve = true` and `needs_query = 1` imply `(cap_sinks &&& 16) = 16`; `N19_dial_ops`: `dial = true` implies `(cap_ops &&& req_op) = req_op`). Each `;`-separated entry of the right column is one clause, and a prose clause (for example "the untrusted-target shape") abbreviates exactly the conjunction that the corresponding row of this table spells out; track `anet-1` checks in the MACHINE-READABLE clause list `bench/verify/os/n19_clauses.txt` (one formula per clause, with its stable ID) and the gate generates the lemma statements from it. |
-| **Witnesses** | `NW1..NW10` and `NW12..NW19` are exactly the calls of Appendix A.8 with their stated results (each a `by decide` example): flow positive and negatives (`NW1`, `NW2`); chrome dial (`NW3`); untrusted domain public, LAN, missing flag (`NW4`); redirect truth table (`NW5`); derive to an untrusted domain, widening, `target_net_ok = 0`, `ONESHOT` exact child, wildcard child, two connections, redirects, and an untrusted re-derive (`NW6`); listen LAN `PLAIN` (an `http` listener, which only the reserved root admits; the v1 validator rejects every LISTEN grant), untrusted, TLS listener (`NW7`); TX chunk liveness and the 64 KiB cap (`NW8`); quota (`NW9`); chain (`NW10`); session modes including independent CA-PIN failures and hybrid-required (`NW12`); RX (`NW13`); admin including reset while quarantined (`NW14`); revoke (`NW15`); accept (`NW16`); resolve with a real query, without a query, an IP literal in CA mode, and an out-of-bounds `dom_hwm` (`NW17`); provenance pairs (`NW18`); IP-literal host in CA and PIN modes (`NW19`). `NW11` is every row of Appendix A.4. |
+- **`N1_lifecycle_and_quarantine`:** For `resolve`, `dial`, `flow`, `listen`, `accept`, `derive`: `true` implies `cap_active = 1`, `anc_alive = 1`, `1 <= cap_boot = live_boot <= MAX`, `1 <= cap_owner = caller_dom <= MAX`, `1 <= cap_gen = caller_gen <= MAX`, `1 <= cap_net_ep = live_net_ep <= MAX`, `1 <= cap_slot_ep = live_slot_ep <= MAX`, `0 <= now_ms, lease_exp <= MAX`, `(lease_exp = 0 or 1 <= now_ms <= lease_exp)`, and `quarantined = 0`. For `admin`: the same lifecycle and `(quarantined = 0 or reset_op = 1)`.
+- **`N2_zone_classification`:** Stated against `ZoneSpec`, an INDEPENDENT literal Lean specification that transcribes the normative prefix table of Appendix A.4a by hand (prefix and address lists, not extracted code), so any SEMANTIC change of the extracted classifier (one that changes some input's zone) breaks the theorem, and the gate adds a boundary vector at each prefix edge: for all in-range inputs `zone_v4 a b c d = ZoneSpec.v4 a b c d` and `zone_v6 h0 .. h7 = ZoneSpec.v6 h0 .. h7`, and in particular (a) `zone_v4`, `zone_v6` return values in `{0, 1, 2, 3}`; (b) any octet outside `0..255` (hextet outside `0..65535`) yields `0`; (c) for in-range octets: `zone_v4 = 0 <-> v4_deny_p`; `zone_v4 = 1 <-> (not v4_deny_p and a = 127)`; `zone_v4 = 2 <-> (not v4_deny_p and a != 127 and v4_lan_p)`; `zone_v4 = 3 <-> (not v4_deny_p and a != 127 and not v4_lan_p)`; plus one instantiated lemma per deny and LAN family (for example `forall c d, zone_v4 169 254 c d = 0`); (d) for in-range hextets (with `ZoneSpec` spelling `v6_imds_p` as exactly the two literal addresses `fd00:ec2::254` and `fd20:ce::254`), `zone_v6` equals exactly one of: `1` if `h = ::1`; `0` if `h0..h5 = 0` and `h != ::1`; `zone_v4(embedded)` if `h0..h4 = 0` and `h5 = 0xffff` (mapped); `3` if `h0 = 0x64, h1 = 0xff9b, h2..h5 = 0` and `zone_v4(embedded) = 3`, else `0` for that prefix; `0` if `v6_imds_p`; `2` if `0xfc00 <= h0 <= 0xfdff` and not `v6_imds_p`; `3` if `0x2000 <= h0 <= 0x3fff` and not `v6_gua_deny_p h0 h1`; `0` in every other case.
+- **`N3_zone_sink_confinement`:** `dial`, `flow`, `accept` `= true` (zone `z` = `req_zone` or `peer_zone`) and `listen = true` (`z = bind_zone`) imply `1 <= z <= 3`, `(cap_zones &&& zone_bit z) = zone_bit z`, `z = 1 -> lo_dev = 1 and dom_untrusted = 0`, `z = 2 -> dom_untrusted = 0`, `1 <= cap_sinks`, `(cap_sinks &&& 39) = 0`, and `(cap_sinks &&& zs z) = zs z`.
+- **`N4_provenance_egress`:** `dial`, `flow`, `tx_chunk`, or (`resolve` with `needs_query = 1`) `= true` imply, for the request sink `s` (`zs req_zone`, `s_sink`, or `16`): `s in {8, 16}`, `dom_hwm <= 2`, `dom_fhwm <= 1`, `dom_hwm = 2 -> s = 8`, `(dom_sinks &&& s) = s`.
+- **`N5_tls_session_gate`:** `session_ok = true` implies `(cap_tls = 0 <-> req_scheme >= 8)`, `cap_tls = 0 -> tls_ver = 0 and kex_policy = 0`, and `cap_tls >= 1 -> tls_ver = 13 and resumed = 0 and alpn_ok = 1 and (kex_policy = 1 -> kex_hybrid = 1)`, `cap_tls in {1, 2} -> chain_ok = 1 and san_ok = 1`, `cap_tls in {2, 3} -> pin_ok = 1`.
+- **`N6_scheme_port_host`:** `resolve`, `dial`, `flow` `= true` imply `req_scheme in {1, 2, 4, 8, 16, 32}`, `(cap_schemes &&& req_scheme) = req_scheme`, `1 <= cap_schemes <= 63`, `(cap_tls = 0 -> (cap_schemes &&& TLSS) = 0)`, `(cap_tls >= 1 -> (cap_schemes &&& PLAINS) = 0)`, `host_match = 1`, `1 <= cap_pmin <= req_port <= cap_pmax <= 65535`, `host_ip = 1 -> cap_tls in {0, 3}`; `dial`/`flow` additionally imply `req_scheme >= 8 -> req_zone in {1, 2} and dom_untrusted = 0`.
+- **`N7_untrusted_confinement`:** With `dom_untrusted = 1`: `resolve` or `dial` `= true` implies `(cap_flags &&& 4) = 4`, `req_op = 1`, `cap_tls >= 1`; `dial = true` implies `req_zone = 3`; `flow`, `listen`, `accept`, `admin` are `false`.
+- **`N8_derive_attenuation`:** `derive = true` implies parent lifecycle (as `N1`), `now_ms >= 1`, `target_net_ok = 1`, `0 <= target_slots < 128`, `0 <= p_depth < 8`, `p_kind = 0`, `p_ops in {1, 2, 3}`, `c_ops in {1, 2, 3}` with `(c_ops &&& p_ops) = c_ops`, `(p_meta &&& 1) = 1`, `(c_meta &&& p_meta) = c_meta`, `(p_flags &&& 3) = 0`, `(c_flags &&& 2) = 0`, sticky untrusted `(p_flags &&& 4) = 4 -> (c_flags &&& 4) = 4`, `(c_flags &&& 1) = 1 -> c_meta = 0 and c_host_exact = 1 and c_ops = 1 and c_schemes = 1 and c_conns = 1 and c_redir = 0`, `c_sinks`/`c_zones`/`c_schemes` non-empty subsets of the parent masks with the scheme/TLS invariant, `p_pmin <= c_pmin <= c_pmax <= p_pmax <= 65535`, `1 <= c_conns <= p_conns <= 65535`, `0 <= c_redir <= p_redir <= 5`, `0 <= c_req <= p_req <= MAX`, `0 <= c_resp <= p_resp <= MAX`, `p_lease > 0 -> 1 <= c_lease <= p_lease`, `c_lease > 0 -> now_ms <= c_lease`, `host_narrow_ok = 1`, and `target_untrusted = 1 -> (c_flags &&& 4) = 4 and c_meta = 0 and c_ops = 1 and c_zones = 4 and c_sinks = 16 and p_tls >= 1 and c_host_exact = 1`. Copied-verbatim fields (`kind`, `tls_mode`, `kex_policy`, `pin_set_id`, `resolver_id`, `ingress_cls`, `ingress_sinks`, `flow_method`, `flow_path`) are not inputs.
+- **`N9_redirect_policy`:** With `valid :<-> 0 <= max_redirects <= 5 and 0 <= hop_count < max_redirects and cur_scheme = 1 and next_scheme = 1 and same_origin, safe_method, has_body in {0, 1} and status in {301, 302, 303, 307, 308}`: `r = redirect_step(...)` satisfies `r in {0, 1, 2}`; `not valid -> r = 0`; `r = 1 <-> (valid and same_origin = 1)`; `r = 2 <-> (valid and same_origin = 0 and safe_method = 1 and has_body = 0)`.
+- **`N10_stream_liveness_and_quota`:** `tx_chunk` or `rx_chunk` `= true` implies `anc_alive = 1`, `(s_oneshot = 1 or slot_active = 1)`, equality and range of slot epoch, boot, owner, generation, `net_epoch`, `ifc_epoch`, `ifc_up = 1`, `conn_open = 1`, lease ok, `quarantined = 0`, `1 <= chunk_len <= 65536`, `0 <= bytes <= bytes + chunk_len <= max_bytes <= MAX`; `tx_chunk` additionally implies `N4` for `s_sink`; `rx_chunk` implies `0 <= in_cls <= 3`, `0 <= in_sinks <= 63`.
+- **`N11_flow_pairing`:** `flow = true` implies `dial` with `req_op = 2`, `fs_cap_kind = 2`, `(fs_cap_flags &&& 3) = 3`, `fs_cid_pinned = 1`, `fs_req_sink = 16`, `zs req_zone = 16`, `req_scheme = 1`, `0 <= obj_size <= max_req_bytes <= MAX`, `flow_method in {1, 2}`, `path_match = 1`, `max_redirects = 0`.
+- **`N12_quota_no_overflow`:** `quota_admit cur delta limit = true` implies `0 <= cur`, `0 <= delta`, `cur + delta <= limit <= MAX` in exact `Int` arithmetic (the root computes `delta <= limit - cur`, so no fixnum sum is formed); likewise for `chunk_admit`.
+- **`N13_chain_alive_canonical`:** `chain_alive depth h0 .. h7 = true <-> 0 <= depth <= 8 and for each i in {0, ..., 7}: (i < depth -> h_i = 31) and (i >= depth -> h_i = 0)`.
+- **`N14_listen_accept`** (roots reserved for the deferred listener amendment): `listen = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops in {4, 12}`, `req_op = 4`, `cap_flags = 0`, `cap_tls = 0`, `req_scheme in {8, 16, 32}`, `bind_zone in {1, 2}`, `N3` for `bind_zone`, `listen_room >= 1`; `accept = true` implies `dom_untrusted = 0`, `cap_kind = 1`, `cap_ops = 12`, `cap_flags = 0`, `lsn_open = 1`, `peer_zone in {1, 2}`, `N3` for `peer_zone`, `conn_room >= 1`.
+- **`N15_admin_supervisor_only`:** `admin = true` implies `caller_dom in {1, 2}`, `dom_untrusted = 0`, `cap_kind = 2`, `cap_ops = 16`, `req_op = 16`, `cap_flags = 0`, and `quarantined = 1 -> reset_op = 1`. The v1 wrapper always passes `reset_op = 0` (quarantine is terminal, Section 4.7), so no admin operation is admitted while quarantined; the clause is retained for a future reset amendment.
+- **`N16_deny_by_default_bounds`:** For every DECISION root and EVERY parameter, each value outside that parameter's (outer-bound) domain in the middle column of Appendix A.7 forces `false` (or `0` for `redirect_step`, `zone_v4`, and `zone_v6`), independently of the other arguments. This is an implication about results; it does not require an implementation to evaluate every guard on every call. Relational clauses (Appendix A.7, right column) are not part of `N16`; `N19` proves each of them for the boolean roots, and `N9` for the `Int` root `redirect_step`. Helper predicates (for example `v4_lan_p`) are total functions, not validators, and are outside `N16`.
+- **`N17_prov_rule_matches_os_access`:** In `OsNetAccessBridge.lean` (after `OsAccessExtracted.lean` lands), over `_typed` companions only (the two modules' `AVal` types are distinct and never mixed): for all `hwm, fhwm in 0..4`, `sinks in 0..63`, `s in {8, 16}`, `OsAccessExtracted.os_acc_egress_allowed_core_typed 1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed hwm fhwm sinks s` (3,200 cases). It is a provenance equivalence under fixed live inputs; it does not prove the `K14` projection.
+- **`N18_revoke_authority`:** `revoke = true` implies `1 <= caller_dom <= MAX`, `caller_live = 1`, `1 <= slot_owner <= MAX`, and `(caller_dom = slot_owner or anc_revoker = 1 or caller_dom in {1, 2})`.
+- **`N19_relational_clauses`:** For EVERY BOOLEAN decision root (`redirect_step`, an `Int` root, is covered by `N9`; `zone_v4` and `zone_v6` have no relational clauses) and EVERY clause of its Appendix A.7 right column, one separate named lemma `N19_<root>_<k>` proves that the root returning `true` implies that clause (for example `N19_resolve_ops`: `resolve = true` implies `(cap_ops &&& req_op) = req_op`; `N19_resolve_query_sink`: `resolve = true` and `needs_query = 1` imply `(cap_sinks &&& 16) = 16`; `N19_dial_ops`: `dial = true` implies `(cap_ops &&& req_op) = req_op`). Each `;`-separated entry of the right column is one clause, and a prose clause (for example "the untrusted-target shape") abbreviates exactly the conjunction that the corresponding row of this table spells out; track `anet-1` checks in the MACHINE-READABLE clause list `bench/verify/os/n19_clauses.txt` (one formula per clause, with its stable ID) and the gate generates the lemma statements from it.
+- **Witnesses:** `NW1..NW10` and `NW12..NW19` are exactly the calls of Appendix A.8 with their stated results (each a `by decide` example): flow positive and negatives (`NW1`, `NW2`); chrome dial (`NW3`); untrusted domain public, LAN, missing flag (`NW4`); redirect truth table (`NW5`); derive to an untrusted domain, widening, `target_net_ok = 0`, `ONESHOT` exact child, wildcard child, two connections, redirects, and an untrusted re-derive (`NW6`); listen LAN `PLAIN` (an `http` listener, which only the reserved root admits; the v1 validator rejects every LISTEN grant), untrusted, TLS listener (`NW7`); TX chunk liveness and the 64 KiB cap (`NW8`); quota (`NW9`); chain (`NW10`); session modes including independent CA-PIN failures and hybrid-required (`NW12`); RX (`NW13`); admin including reset while quarantined (`NW14`); revoke (`NW15`); accept (`NW16`); resolve with a real query, without a query, an IP literal in CA mode, and an out-of-bounds `dom_hwm` (`NW17`); provenance pairs (`NW18`); IP-literal host in CA and PIN modes (`NW19`). `NW11` is every row of Appendix A.4.
 
 ### 3.5 Extraction & Verification Pipeline
 
@@ -792,59 +1088,132 @@ Probe evidence (scratch tree, not committed): the reference source extracted and
 
 One total order covers AlienFS, AlienNet, and HW-HAL. A path acquires locks only in strictly increasing rank and may skip any; two instances of one rank are taken in ascending ID.
 
-| Rank | Lock | Owner | Mode and use |
-| ---: | :--- | :--- | :--- |
-| 1 | `StoreCoordinator` | AlienFS | unchanged |
-| 2 | `DeliveryGate` | AlienFS | unchanged (shared for deliveries, exclusive for quarantine) |
-| 3 | `SpaceCommitBarrier[space_id]` | AlienFS | unchanged |
-| 4 | `NetCoordinator` | AlienNet | mutex: mint, derive, revoke, admin |
-| 5 | `NetDeliveryGate` | AlienNet | writer-preferring RW: shared for every reservation, claim, emission, publication, authority change (mint, derive, revoke, drop, domain death), and the `PENDING` compare-and-swap; exclusive for quarantine finalization, the interface-reset fence, and interface publication |
-| 6 | `ConnBarrier[id]` | AlienNet | one per `OpRecord`, `ConnRecord`, or `ResolveRecord` (one ID space; two instances in ascending ID, and an operation's `OpRecord` is always older than its records) |
-| 7 | `NetSlotLock` | AlienNet | RW over `NetCapTable` and ledgers: shared to read live slot fields; exclusive to burn, charge, refund, mint, derive, revoke |
-| 8 | `DomainProvLock[dom_id]` | shared | the single AlienFS per-domain provenance lock; two instances in ascending `dom_id` |
-| 9 | `AOSK` then `Log/AOSB` (AlienFS only) or `IfcQueueLock[ifc, q]` (AlienNet only) | split | unchanged / non-blocking ring enqueue and dequeue; the post message to a Ring-3 `nic_drv` is a non-blocking enqueue on the broker's preallocated channel and takes no further lock |
-| 10 | HW-HAL device locks (`IommuLock`, `DevDeliveryGate`, `DevQueueBarrier`, ...) | HW-HAL | innermost; HAL code never acquires a rank 1 to 9 lock |
+- **1:**
+  - **Lock:** `StoreCoordinator`
+  - **Owner:** AlienFS
+  - **Mode and use:** unchanged
+- **2:**
+  - **Lock:** `DeliveryGate`
+  - **Owner:** AlienFS
+  - **Mode and use:** unchanged (shared for deliveries, exclusive for quarantine)
+- **3:**
+  - **Lock:** `SpaceCommitBarrier[space_id]`
+  - **Owner:** AlienFS
+  - **Mode and use:** unchanged
+- **4:**
+  - **Lock:** `NetCoordinator`
+  - **Owner:** AlienNet
+  - **Mode and use:** mutex: mint, derive, revoke, admin
+- **5:**
+  - **Lock:** `NetDeliveryGate`
+  - **Owner:** AlienNet
+  - **Mode and use:** writer-preferring RW: shared for every reservation, claim, emission, publication, authority change (mint, derive, revoke, drop, domain death), and the `PENDING` compare-and-swap; exclusive for quarantine finalization, the interface-reset fence, and interface publication
+- **6:**
+  - **Lock:** `ConnBarrier[id]`
+  - **Owner:** AlienNet
+  - **Mode and use:** one per `OpRecord`, `ConnRecord`, or `ResolveRecord` (one ID space; two instances in ascending ID, and an operation's `OpRecord` is always older than its records)
+- **7:**
+  - **Lock:** `NetSlotLock`
+  - **Owner:** AlienNet
+  - **Mode and use:** RW over `NetCapTable` and ledgers: shared to read live slot fields; exclusive to burn, charge, refund, mint, derive, revoke
+- **8:**
+  - **Lock:** `DomainProvLock[dom_id]`
+  - **Owner:** shared
+  - **Mode and use:** the single AlienFS per-domain provenance lock; two instances in ascending `dom_id`
+- **9:**
+  - **Lock:** `AOSK` then `Log/AOSB` (AlienFS only) or `IfcQueueLock[ifc, q]` (AlienNet only)
+  - **Owner:** split
+  - **Mode and use:** unchanged / non-blocking ring enqueue and dequeue; the post message to a Ring-3 `nic_drv` is a non-blocking enqueue on the broker's preallocated channel and takes no further lock
+- **10:**
+  - **Lock:** HW-HAL device locks (`IommuLock`, `DevDeliveryGate`, `DevQueueBarrier`, ...)
+  - **Owner:** HW-HAL
+  - **Mode and use:** innermost; HAL code never acquires a rank 1 to 9 lock
 
 - **Operation fence**: every handle owns an `OpRecord` from `S0` until `net-close` or domain death, with `cancelled = 0` until then. Every section that acts for an operation (`S1`, `H-DNS`, `S4`, `H-DIAL`, `S6`, `S8`, `H-TX`, every publication, `F1b`, `F2`, `F5b`, `B1`, and every admin step) also holds the operation's `OpRecord` barrier and requires `cancelled = 0` (the one exception is the sanitized terminal publication below, which may run on a cancelled operation); `net-close` sets `cancelled = 1` under that barrier BEFORE it marks the operation's records `closing` or releases the handle, and the internal records live on until every worker, reservation, and transport of the operation has retired. So no commit, claim, or phase can start for a closed handle, whether or not a record exists yet (for example between `S3` and `S4` after a cache hit, between redirect hops, or before `F2` or `B1`).
 - **Gate participation**: every AlienNet section that holds any lock of rank 6 to 9 (including `S6` and `net-close`) acquired `NetDeliveryGate` (shared or exclusive) before it, so every AlienNet section is ordered against every exclusive gate holder, and every fault detector can latch quarantine in rank (Section 4.7).
 - **No-I/O rule (`K5`)**: AlienNet's locks (ranks 4 to 8 and `IfcQueueLock`) are held only for bounded CPU work, and under `IfcQueueLock` the broker calls only HW-HAL's non-blocking ring and doorbell operations. A path that must wait (TX buffer full, RX empty, interface down) releases every AlienNet lock, waits on the record's (or interface's) wait queue, and re-runs its full check after waking. AlienFS's rank-9 storage path (bounded device waits that poll AlienFS's quarantine latch) and HW-HAL's rank-10 bounded waits (the IOMMU invalidation poll under `IommuLock`; I/O waits under shared `DevDeliveryGate` and `DevQueueBarrier`) follow their owners' rules; no AlienNet lock is ever held while code waits under them.
 - **Sections** (each is ONE critical section that evaluates live state and then makes a non-blocking state change; every row that acts for an operation also holds that operation's `OpRecord` barrier, at rank 6 before the record's own barrier):
 
-| Section | Locks (in order) | Evaluates | Then |
-| :--- | :--- | :--- | :--- |
-| Name gate `S1` | 5 shared, 7 shared, 8 | `os-net-resolve-allowed-core` | if `needs-query = 1`: create a `ResolveRecord` bound to the caller principal, `(slot_id, slot_epoch)`, the immutable query, and the resolver row (Section 5.3) |
-| Claim `H-DNS` (one per phase, Section 5.3) | 5 shared, 6 (the `ResolveRecord`), 7 shared, 8 | `closing = 0`; quarantine predicate `0`; the record's 5 s admission budget not exhausted; on native `ifc_up` and the recorded `ifc_epoch`; `os-net-resolve-allowed-core` with `needs-query = 1` on live state; the resolver row is ELIGIBLE for the requesting cap (if any of its bootstrap addresses is `ZONE-LAN`, the cap's `zone_mask` includes `2`); AlienFS `os-acc-check-egress(req_sink = 16)` | claim that phase; its bytes may now leave on the record's own transport |
-| Commit `S4` | 5 shared, 6 (new), 7 exclusive, 8 | `os-net-dial-allowed-core`; AlienFS `os-acc-check-egress(req_sink = zs zone)`; route and `ifc_epoch` recorded at `S3` unchanged; the SOURCE TICKET of any resolver answer used (Section 5.3) still valid | allocate the `ConnRecord`, its transport instance (`host`: an unconnected transport slot; native: a `udp` endpoint bound to `ifc_epoch`, `READY` at once), and its queues, and charge ledgers (all fallible); then burn a `ONESHOT` slot (infallible; refused if `active = 0` or `burned_by` is set); INSTALL the record as `CONNECTING` (`host`) or `READY` (a native `udp` endpoint) (`M1`); nothing caller-visible is produced here for `net-request` or FLOW, while for a native `net-open` the same section publishes its open result (`READY`) through the live-source transaction, merged by the accumulated set (`RESOLVER` if a name was resolved) |
-| Claim `H-DIAL` (`host` only) | 5 shared, 6, 7 shared | `closing = 0`; quarantine predicate `0`; `os-net-stream-live-p` | claim the transport instance's single dial permit |
-| Session `S6` (`host` only) | 5 shared, 6, 7 shared, 8 | the record is `CONNECTING`; `closing = 0`; `source-live` (below) with `conn-open = 1` for `CONNECTING`; then `os-net-session-ok` over the already computed handshake facts | move the record to `READY` and, for a `net-open` stream, publish the open result in the same section through the live-source transaction with its merge (for a `tcp` stream after its TCP handshake, the same section with `os-net-session-ok` for mode `0`); for a `net-request` hop and for a FLOW the transition is PRIVATE: nothing is published or merged |
-| App TX `S8` | 5 shared, 6, 7 shared, 8 | `os-net-tx-chunk-ok` with the PAYLOAD ledger for a payload unit, or with the FRAMING ledger for a framing unit (a head, chunk framing), and AlienFS `os-acc-check-egress(req_sink = s_sink)` | charge that per-record ledger (per-record counters are protected by the record's barrier; only the hierarchical connection ledgers need exclusive `NetSlotLock`, at `S4`) and enqueue one immutable unit (at most 65,536 B) with a single-use TICKET binding its class, the ledger's pre-charge cursor, its length, the ledger's limit, and the record generation |
-| Claim `H-TX` (request) | 5 shared, 6, 7 shared (and 9, `IfcQueueLock`, for a native datagram) | `closing = 0`; quarantine predicate `0`; `os-net-stream-live-p`; on `host`, the write-token owner holds no unwritten unit | move the unit into the transport instance (`host`: hand it to the write-token owner; native: emit the datagram as a checked emission); the first claim of a hop is `M2` |
-| Claim `H-TX` (flow, joint) | 2 shared, 3, 5 shared, 6, 7 shared, 8 | as `H-TX` (request); the unit's ticket (unused, its generation current); AlienFS's combined quarantine predicate `0`; the per-chunk export-stream check as the `FsChunkCheck` command, emitted by `os_net_core` and run synchronously by the executor inside this section (for the `F4` head claim as well as every body claim); AlienFS `os-acc-check-egress(req_sink = 16)`; `os-net-prov-ok` on the LIVE provenance tuple with sink `16`; the quota is NOT re-run (the ticket's immutable inputs were admitted at reservation) | consume the ticket; as `H-TX` (request) |
-| Publication (`K17`) | 5 shared, 6 (the `OpRecord`, then the record if any), 7 shared, 8 (recipient) | one of the three transactions below, with `source-live` for every source-derived class; the recipient's live `(boot_id, dom_id, domain_gen)`; the merge of the operation's accumulated dependency set (below, Section 4.5) | publish the result into its handle (or follow the redirect); a source-derived result whose check fails is discarded and replaced by a sanitized terminal result |
-| Joint flow commit `F2` | 2 shared, 3, 5 shared, 6 (new), 7 exclusive, 8 | `os-net-flow-allowed-core` (with the preflight `obj_size`); route and `ifc_epoch` unchanged; the SOURCE TICKET of every resolver answer consumed (Section 5.3); the `RESERVED` issued-key entry; AlienFS `fs-export-open` (Section 4.4) | allocations, then `fs-export-open` (which allocates before its own burn), then build the flow head and move the entry to `IN-FLIGHT` (both infallible; `M1`); nothing is published (the key first appears in a FLOW-labeled publication); no NetCap is burned |
-| Joint flow chunk `F5b` | 2 shared, 3, 5 shared, 6, 7 shared, 8 | AlienFS's per-chunk export-stream check (the `FsChunkCheck` command, run synchronously by the executor inside this section, since an export stream exists only with the amendment); AlienFS `os-acc-check-egress(req_sink = 16)`; `os-net-tx-chunk-ok` (payload ledger) | charge it and enqueue the staged unit with its ticket |
+- **Name gate `S1`:**
+  - **Locks (in order):** 5 shared, 7 shared, 8
+  - **Evaluates:** `os-net-resolve-allowed-core`
+  - **Then:** if `needs-query = 1`: create a `ResolveRecord` bound to the caller principal, `(slot_id, slot_epoch)`, the immutable query, and the resolver row (Section 5.3)
+- **Claim `H-DNS` (one per phase, Section 5.3):**
+  - **Locks (in order):** 5 shared, 6 (the `ResolveRecord`), 7 shared, 8
+  - **Evaluates:** `closing = 0`; quarantine predicate `0`; the record's 5 s admission budget not exhausted; on native `ifc_up` and the recorded `ifc_epoch`; `os-net-resolve-allowed-core` with `needs-query = 1` on live state; the resolver row is ELIGIBLE for the requesting cap (if any of its bootstrap addresses is `ZONE-LAN`, the cap's `zone_mask` includes `2`); AlienFS `os-acc-check-egress(req_sink = 16)`
+  - **Then:** claim that phase; its bytes may now leave on the record's own transport
+- **Commit `S4`:**
+  - **Locks (in order):** 5 shared, 6 (new), 7 exclusive, 8
+  - **Evaluates:** `os-net-dial-allowed-core`; AlienFS `os-acc-check-egress(req_sink = zs zone)`; route and `ifc_epoch` recorded at `S3` unchanged; the SOURCE TICKET of any resolver answer used (Section 5.3) still valid
+  - **Then:** allocate the `ConnRecord`, its transport instance (`host`: an unconnected transport slot; native: a `udp` endpoint bound to `ifc_epoch`, `READY` at once), and its queues, and charge ledgers (all fallible); then burn a `ONESHOT` slot (infallible; refused if `active = 0` or `burned_by` is set); INSTALL the record as `CONNECTING` (`host`) or `READY` (a native `udp` endpoint) (`M1`); nothing caller-visible is produced here for `net-request` or FLOW, while for a native `net-open` the same section publishes its open result (`READY`) through the live-source transaction, merged by the accumulated set (`RESOLVER` if a name was resolved)
+- **Claim `H-DIAL` (`host` only):**
+  - **Locks (in order):** 5 shared, 6, 7 shared
+  - **Evaluates:** `closing = 0`; quarantine predicate `0`; `os-net-stream-live-p`
+  - **Then:** claim the transport instance's single dial permit
+- **Session `S6` (`host` only):**
+  - **Locks (in order):** 5 shared, 6, 7 shared, 8
+  - **Evaluates:** the record is `CONNECTING`; `closing = 0`; `source-live` (below) with `conn-open = 1` for `CONNECTING`; then `os-net-session-ok` over the already computed handshake facts
+  - **Then:** move the record to `READY` and, for a `net-open` stream, publish the open result in the same section through the live-source transaction with its merge (for a `tcp` stream after its TCP handshake, the same section with `os-net-session-ok` for mode `0`); for a `net-request` hop and for a FLOW the transition is PRIVATE: nothing is published or merged
+- **App TX `S8`:**
+  - **Locks (in order):** 5 shared, 6, 7 shared, 8
+  - **Evaluates:** `os-net-tx-chunk-ok` with the PAYLOAD ledger for a payload unit, or with the FRAMING ledger for a framing unit (a head, chunk framing), and AlienFS `os-acc-check-egress(req_sink = s_sink)`
+  - **Then:** charge that per-record ledger (per-record counters are protected by the record's barrier; only the hierarchical connection ledgers need exclusive `NetSlotLock`, at `S4`) and enqueue one immutable unit (at most 65,536 B) with a single-use TICKET binding its class, the ledger's pre-charge cursor, its length, the ledger's limit, and the record generation
+- **Claim `H-TX` (request):**
+  - **Locks (in order):** 5 shared, 6, 7 shared (and 9, `IfcQueueLock`, for a native datagram)
+  - **Evaluates:** `closing = 0`; quarantine predicate `0`; `os-net-stream-live-p`; on `host`, the write-token owner holds no unwritten unit
+  - **Then:** move the unit into the transport instance (`host`: hand it to the write-token owner; native: emit the datagram as a checked emission); the first claim of a hop is `M2`
+- **Claim `H-TX` (flow, joint):**
+  - **Locks (in order):** 2 shared, 3, 5 shared, 6, 7 shared, 8
+  - **Evaluates:** as `H-TX` (request); the unit's ticket (unused, its generation current); AlienFS's combined quarantine predicate `0`; the per-chunk export-stream check as the `FsChunkCheck` command, emitted by `os_net_core` and run synchronously by the executor inside this section (for the `F4` head claim as well as every body claim); AlienFS `os-acc-check-egress(req_sink = 16)`; `os-net-prov-ok` on the LIVE provenance tuple with sink `16`; the quota is NOT re-run (the ticket's immutable inputs were admitted at reservation)
+  - **Then:** consume the ticket; as `H-TX` (request)
+- **Publication (`K17`):**
+  - **Locks (in order):** 5 shared, 6 (the `OpRecord`, then the record if any), 7 shared, 8 (recipient)
+  - **Evaluates:** one of the three transactions below, with `source-live` for every source-derived class; the recipient's live `(boot_id, dom_id, domain_gen)`; the merge of the operation's accumulated dependency set (below, Section 4.5)
+  - **Then:** publish the result into its handle (or follow the redirect); a source-derived result whose check fails is discarded and replaced by a sanitized terminal result
+- **Joint flow commit `F2`:**
+  - **Locks (in order):** 2 shared, 3, 5 shared, 6 (new), 7 exclusive, 8
+  - **Evaluates:** `os-net-flow-allowed-core` (with the preflight `obj_size`); route and `ifc_epoch` unchanged; the SOURCE TICKET of every resolver answer consumed (Section 5.3); the `RESERVED` issued-key entry; AlienFS `fs-export-open` (Section 4.4)
+  - **Then:** allocations, then `fs-export-open` (which allocates before its own burn), then build the flow head and move the entry to `IN-FLIGHT` (both infallible; `M1`); nothing is published (the key first appears in a FLOW-labeled publication); no NetCap is burned
+- **Joint flow chunk `F5b`:**
+  - **Locks (in order):** 2 shared, 3, 5 shared, 6, 7 shared, 8
+  - **Evaluates:** AlienFS's per-chunk export-stream check (the `FsChunkCheck` command, run synchronously by the executor inside this section, since an export stream exists only with the amendment); AlienFS `os-acc-check-egress(req_sink = 16)`; `os-net-tx-chunk-ok` (payload ledger)
+  - **Then:** charge it and enqueue the staged unit with its ticket
 
 - **Single claim point**: every unit (a query, a dial, a TX unit) has exactly ONE irrevocable point, its claim: ONE critical section that holds `NetDeliveryGate` shared, the operation's `OpRecord` barrier and the record's `ConnBarrier`, and `NetSlotLock` shared, checks every condition, and moves the unit into the transport instance bound to that record before releasing any of them. Each invalidator has one named linearization point, and the locks make every claim fall strictly before or after it:
 
-| Invalidator | Linearization point | Why every claim is ordered against it |
-| :--- | :--- | :--- |
-| Revocation, `net-drop` | the `slot_epoch` bump under exclusive `NetSlotLock` (a drop bumps it too, so a burned slot's `K14` continuation also ends) | a claim holds `NetSlotLock` shared across its check and its move |
-| Lease expiry | the claim's own clock sample inside its critical section | the lease rule is evaluated on that sample |
-| Network quarantine | the finalizer's acquisition of EXCLUSIVE `NetDeliveryGate` (Section 4.7) | a claim holds `NetDeliveryGate` shared across its check and its move; a claim that starts after the compare-and-swap sees `net_quarantine_pending = 1` and fails |
-| AlienFS quarantine (joint claims) | AlienFS's acquisition of exclusive `DeliveryGate` (AlienFS Section 1.2) | a joint claim holds `DeliveryGate` shared across its check and its move |
-| Interface reset | the fence: under EXCLUSIVE `NetDeliveryGate`, `ifc_up = 0`, `ifc_epoch += 1`, every record bound to the interface marked `closing`, and the interface's queues retired (Section 7.2) | `S1`, `S4`, every claim, and every delivery hold `NetDeliveryGate` shared and re-check `ifc_up` and `ifc_epoch`, so no old-epoch record can be published after the fence and every record published before it is marked |
-| Domain death | the dead `(dom_id, domain_gen)` is published in the broker's live principal table under `NetDeliveryGate` shared and exclusive `NetSlotLock`; every slot it owns fails the owner-generation check from then on, and so does every descendant held by another domain (its hop word for that ancestor loses the owner-generation bit); its `OpRecord`s are then cancelled and its records marked `closing` | a claim holds `NetSlotLock` shared and evaluates the hop words and owner generation in its check |
-| `net-close` | `cancelled = 1` under the operation's `OpRecord` barrier (then `closing` on its records) | every section acting for the operation holds that barrier |
+- **Revocation, `net-drop`:**
+  - **Linearization point:** the `slot_epoch` bump under exclusive `NetSlotLock` (a drop bumps it too, so a burned slot's `K14` continuation also ends)
+  - **Why every claim is ordered against it:** a claim holds `NetSlotLock` shared across its check and its move
+- **Lease expiry:**
+  - **Linearization point:** the claim's own clock sample inside its critical section
+  - **Why every claim is ordered against it:** the lease rule is evaluated on that sample
+- **Network quarantine:**
+  - **Linearization point:** the finalizer's acquisition of EXCLUSIVE `NetDeliveryGate` (Section 4.7)
+  - **Why every claim is ordered against it:** a claim holds `NetDeliveryGate` shared across its check and its move; a claim that starts after the compare-and-swap sees `net_quarantine_pending = 1` and fails
+- **AlienFS quarantine (joint claims):**
+  - **Linearization point:** AlienFS's acquisition of exclusive `DeliveryGate` (AlienFS Section 1.2)
+  - **Why every claim is ordered against it:** a joint claim holds `DeliveryGate` shared across its check and its move
+- **Interface reset:**
+  - **Linearization point:** the fence: under EXCLUSIVE `NetDeliveryGate`, `ifc_up = 0`, `ifc_epoch += 1`, every record bound to the interface marked `closing`, and the interface's queues retired (Section 7.2)
+  - **Why every claim is ordered against it:** `S1`, `S4`, every claim, and every delivery hold `NetDeliveryGate` shared and re-check `ifc_up` and `ifc_epoch`, so no old-epoch record can be published after the fence and every record published before it is marked
+- **Domain death:**
+  - **Linearization point:** the dead `(dom_id, domain_gen)` is published in the broker's live principal table under `NetDeliveryGate` shared and exclusive `NetSlotLock`; every slot it owns fails the owner-generation check from then on, and so does every descendant held by another domain (its hop word for that ancestor loses the owner-generation bit); its `OpRecord`s are then cancelled and its records marked `closing`
+  - **Why every claim is ordered against it:** a claim holds `NetSlotLock` shared and evaluates the hop words and owner generation in its check
+- **`net-close`:**
+  - **Linearization point:** `cancelled = 1` under the operation's `OpRecord` barrier (then `closing` on its records)
+  - **Why every claim is ordered against it:** every section acting for the operation holds that barrier
 
   Claims ordered before an invalidation form the stated tail (Section 4.3).
 - **Transport instances**: a record's transport instance is created at `S4` (or, for a `ResolveRecord`, at `S1` for a DoH connection and at each attempt's claim for a DNS-over-UDP tuple) and is pinned, with its identity `(record ID, record generation)` plus, for a DNS-over-UDP tuple, `(attempt number, attempt generation)`, until the record (or the attempt) is retired: `CLOSING`, both tokens released, the transport closed and scrubbed. On rollover the `ResolveRecord` stays `ACTIVE`: ONE section atomically closes attempt 1's GENERATION into its pinned retirement token (bumping `attempt-gen`, so every late reply, post, or completion of attempt 1, which carries the old `(record, attempt-gen)` identity, is rejected, while its TX retirement events are matched to that token) and then installs and claims attempt 2's fresh generation (if that claim fails, the cause-by-cause result of successor (4) of Section 5.3 applies: `ERR_LIMIT` for exhausted credit, a missing token, or 16 colliding draws, the broker-generated outcome for an authority denial, `ERR_NET_TIMEOUT` for an elapsed budget); attempt 1's tuple drains through `CLOSED_DRAINING` and `HELD` independently (Section 4.6) while attempt 2 progresses. A claimed dial may complete only on that instance; if the record became `closing` while a blocking connect was in progress, the connecting owner closes the new socket as soon as the call returns. No claim ever reaches a replacement instance.
 - **`source-live`** (one transport-independent predicate over the authority a result or emission derives from): the operation is not cancelled; the source record (if any) is not `CLOSING`; the network quarantine predicate is `0`; `os-net-cap-live-p` over the source slot, which covers `boot_id`, the principal's owner generation, `slot_epoch` (with `slot.active` or the `K14` continuation), the ancestor chain (`anc-alive`), `net_epoch`, and the lease; and, where the source is bound to an interface, `ifc_up` with the source's `ifc_epoch`. It reads all of these under `NetSlotLock` shared, so every invalidator of the table above is ordered against it.
 - **Checked emissions (native)**: native backends carry only UDP (native TCP is deferred), so a native `ConnRecord` is a connected `udp` endpoint that is `READY` from `S4` and never `CONNECTING`. A frame is BUILT in broker-private memory. The irreversible transition is the checked emission: ONE critical section holding `NetDeliveryGate` shared, the operation's `OpRecord` barrier, the record's `ConnBarrier`, `NetSlotLock` shared, and `IfcQueueLock[ifc, q]` that (1) reserves a free TX descriptor and its post credit (none free: the permit is re-checked, and the result is `invalidated` if it fails, so invalidation takes precedence over backpressure, else `no_credit`), (2) re-checks the record's PERMIT and that the queue is live for the record's `ifc_epoch` (a failed re-check releases the descriptor and credit, writes nothing, and returns `invalidated`, which the caller routes to its terminal election, never to backpressure), and only then (3) copies the frame into the reserved driver-visible buffer, synchronizes it for the device (`dma-sync-for-device` on non-coherent platforms, bounded CPU work), and POSTS it (the result `posted`): with a Ring-3 `nic_drv`, the post message `(ifc_epoch, buf_id, gen, iova, len)` to the driver, which then writes the descriptor and the virtqueue's available index (Section 7.1); with a frame driver linked into the kernel (`T1` without an IOMMU, Section 7.4), the broker's own available-index store and doorbell. The first driver-visible write is part of this transition, so a refused or back-pressured emission never exposes a new frame. Accepted posts stay charged to the interface until their TX completion or the interface's retirement (Section 7.1); posts the driver accepted before an invalidation form the stated tail (Section 4.3), which the broker does not claim to guard after the post and which retirement disposes of; with a compromised driver, what it can do with a posted buffer is bounded by its stated trust (Section 7.1). The permits are:
 
-| Permit | Frames | Requires |
-| :--- | :--- | :--- |
-| `ESTABLISHED` | the datagrams of a connected `udp` endpoint | `READY`; `source-live` |
-| `RESOLVE` | the query datagram of one claimed DNS-over-UDP attempt | the `ResolveRecord`'s phase is claimed, the attempt's absolute deadline has not passed, and its one-use attempt permit is unused (the post consumes it); `source-live`; provenance and egress are those checked at the phase's `H-DNS` claim |
+- **`ESTABLISHED`:**
+  - **Frames:** the datagrams of a connected `udp` endpoint
+  - **Requires:** `READY`; `source-live`
+- **`RESOLVE`:**
+  - **Frames:** the query datagram of one claimed DNS-over-UDP attempt
+  - **Requires:** the `ResolveRecord`'s phase is claimed, the attempt's absolute deadline has not passed, and its one-use attempt permit is unused (the post consumes it); `source-live`; provenance and egress are those checked at the phase's `H-DNS` claim
 
   **Cold ARP**: when a unit's next hop has no ARP entry, the unit stays an UNCLAIMED reservation in `waiting-for-ARP` (its ticket and credit held; no claim yet, so no `M2`) and one ARP request is sent under the same record and permit (for `RESOLVE`, without spending the attempt permit), within the global rate limit of Section 6.6; when the reply arrives, the checked emission above runs for the unit, and for a native datagram that emission IS the unit's `H-TX` claim (so `M2` is reached at the checked post, never earlier); if no reply arrives within 1 s (for `RESOLVE`, within the attempt's one combined deadline, which covers ARP, the query, and the reply), or the record is invalidated first, the reservation is refunded (ticket returned, ledger refunded, credit released) and the unit is `dropped` as ordinary UDP loss (`T1` checks the ARP entry before reserving instead, Section 6.6). After any invalidation a record emits nothing, and bytes of a won claim that are never emitted are discarded; the outcome follows its milestone. Kernel control frames (ARP replies, ICMP echo replies) carry no application bytes and are posted under `NetDeliveryGate` shared and `IfcQueueLock` only while the network state is `NORMAL` and the interface is live, only on the certified interface that received the request, and only from that interface's own address. The ring and doorbell calls under `IfcQueueLock` take no HW-HAL lock whose holder may be in a bounded wait (`K5`).
 - **Publication (`K17`)**: every result the caller can observe is produced by ONE of three transactions, each under `NetDeliveryGate` shared, the operation's `OpRecord` barrier, `NetSlotLock` shared, and `DomainProvLock[recipient]`:
@@ -859,16 +1228,30 @@ One total order covers AlienFS, AlienNet, and HW-HAL. A path acquires locks only
 
   **Merge by accumulated dependency**: each operation's `OpRecord` accumulates a DEPENDENCY SET, monotonically and privately, at the FIRST contact-capable step (conservatively, because the step cannot observe whether contact actually happened): `RESOLVER` at the first `H-DNS` claim or the first use of a cache entry; `PEER` at the first `H-DIAL` claim (`host`), the first ARP LOOKUP for a native unit's or endpoint's next hop (hit or miss, whether or not a request is sent, because the cache's state is itself peer-derived), the first native checked post, the first inbound datagram ACCEPTED for a native endpoint (before its publication; a connected `udp` endpoint can receive before it sends), or the `fetch()` call (`browser-live`); `OBJECT` once `F1b` has authorized an object snapshot (Section 4.4). Each addition is made under the operation's `OpRecord` barrier in the section that performs the step, so it is ordered against a racing `net-close`, revocation, or deadline. Successful resolution, a successful `F1b`, the `F2` commit, and a FLOW's `S6` only ADD to that set; they publish nothing. With each addition the `OpRecord` atomically installs the matching immutable LABEL ELEMENT, OWNED by the operation: at the first `RESOLVER` or `PEER` addition, the grant's ingress element (from the slot's certified, verbatim-copied `(ingress_cls, ingress_sinks)`); at `F1b`, the preflight object element, recomposed at `F2` with the current metadata. AlienFS `A15` defines `os-acc-hwm-next` as a JOIN of the recipient's tuple with such an element (the class, the foreign-qualified class, and the sink set), so a merge needs only the stored elements and applies an element `(h, f, k)` with two calls of the verified `os-acc-hwm-next` (no other join code): one with `obj_cls = h`, `origin_foreign = 0`, `obj_owner = recipient`, `obj_sinks = k`, and one with `obj_cls = f`, `origin_foreign = 1`, `obj_owner = recipient` (a valid ID, so `A15` never returns `-1`), `obj_sinks = 63`. The elements stay on the `OpRecord` until its terminal election; a sanitized publication therefore merges correctly even after the source slot, resolver record, or connection has been reclaimed. Every published result is merged by the set ALONE, as it stands at its publication (each result's own dependency was already added at the contact-capable step that produced it): the grant's ingress classification if the set contains `RESOLVER` or `PEER`, and the object's snapshot label `(obj_cls, origin_foreign, obj_sinks, obj_owner)` if it contains `OBJECT`; a result whose set is empty is not merged.
 
-| Result class | Examples | Transaction and predicate |
-| :--- | :--- | :--- |
-| LOCAL (empty dependency set) | `S0` validation failures (returned directly); an `S1` refusal; the `S2` rate limit (no resolver was contacted); an `S4` denial for an IP literal or host-map name with no resolver data; an `F1a` shape failure; a cancellation before any contact (at `M0`, or at `M1` after an `S4` that has not yet dialed) | live-source with no `source-live` requirement (sanitized terminal for a cancellation); milestone and zero counters carry no peer or object data |
-| RESOLVER-derived outcome | `NXDOMAIN`, a resolver protocol or TLS failure, an `S3` zone or route denial (including on a cache hit), an `S4` denial after resolution | live-source with `source-live` over the requesting slot and the result's SOURCE TICKET still valid (Section 5.3; for an `S3` denial the ticket is re-checked inside the publication transaction itself, and for a commit inside `S4`); NOT the admission budget, `conn-room`, provenance, or egress, which are admission credit re-checked at `S4` |
-| PEER-derived | the open result of a `net-open` stream (`S6`); a connect or handshake failure (`host`, from `CONNECTING`); received bytes; the response head and status; peer-dependent terminal results (HTTP truncation, TCP reset or end on `host`, completion `NetOk`, the head-only redirect event of Section 6.4); `browser-live` rejections (`fetch_rejected`) and responses; a direct `net-send` result (its accepted count reflects the peer's pacing; `PEER` is in the set from the first ARP lookup or post) | live-source with `source-live` (`conn-open = 1` for the record's current state), plus `os-net-rx-chunk-ok` for bytes |
-| Retained 3xx head | the head of a candidate redirect whose next hop failed before its `M1` | snapshot fallback |
-| OBJECT-derived (FLOW) | an `F1b` failure computed from its authorized snapshot (an `obj_size` above `max_req_bytes`) | live-source, inside `F1b`'s joint section under the AlienFS guards |
-| OPAQUE object refusal (FLOW) | an `os-acc-check-flow` denial (no snapshot is authorized, so `OBJECT` is not added); a `retry-of` whose key names an entry with a different identity tuple (after the snapshot was authorized, so it is merged WITH the `OBJECT` label); a refusal by `fs-export-open`, which compares the current object with the expected identity, version, and size BEFORE it burns anything (Section 4.4) | sanitized terminal: `NetErrClean(ERR_RIGHTS)` with `code = "flow_refused"`, the same for every such cause, and no object-dependent field (it is still merged with the accumulated set) |
-| Broker-generated after contact | `revoked`, `expired`, `quarantined`, `interface_reset`, `timeout`, `rights` (an eligibility or provenance denial at `H-DNS` or `F2`), and a cancellation after any resolver, peer, or object contact | sanitized terminal; fields limited to `res`, `code`, `milestone`, `payload-claimed`, `payload-delivered`, `handle`, `handle-gen`, `quarantined`, the `idem-key` (after `F2`), and `status` only if it was already published (else `0`) |
-| Merge failure (a merge returned `-1`) | any | sanitized terminal, NOT merged: ONE FIXED preallocated result, independent of the operation's progress: `NetErrIndeterminate` with `code = "quarantined"`, `quarantined = true`, milestone `0`, zero counters, `status = 0`, and no peer or object field (so whether a peer let the operation reach `M2` is never disclosed; callers reconcile conservatively, as after any indeterminate result, and because it carries no `idem-key`, a FLOW caller without a previously known key must NOT start a new intent automatically: it needs application-level reconciliation); network quarantine is entered |
+- **LOCAL (empty dependency set):**
+  - **Examples:** `S0` validation failures (returned directly); an `S1` refusal; the `S2` rate limit (no resolver was contacted); an `S4` denial for an IP literal or host-map name with no resolver data; an `F1a` shape failure; a cancellation before any contact (at `M0`, or at `M1` after an `S4` that has not yet dialed)
+  - **Transaction and predicate:** live-source with no `source-live` requirement (sanitized terminal for a cancellation); milestone and zero counters carry no peer or object data
+- **RESOLVER-derived outcome:**
+  - **Examples:** `NXDOMAIN`, a resolver protocol or TLS failure, an `S3` zone or route denial (including on a cache hit), an `S4` denial after resolution
+  - **Transaction and predicate:** live-source with `source-live` over the requesting slot and the result's SOURCE TICKET still valid (Section 5.3; for an `S3` denial the ticket is re-checked inside the publication transaction itself, and for a commit inside `S4`); NOT the admission budget, `conn-room`, provenance, or egress, which are admission credit re-checked at `S4`
+- **PEER-derived:**
+  - **Examples:** the open result of a `net-open` stream (`S6`); a connect or handshake failure (`host`, from `CONNECTING`); received bytes; the response head and status; peer-dependent terminal results (HTTP truncation, TCP reset or end on `host`, completion `NetOk`, the head-only redirect event of Section 6.4); `browser-live` rejections (`fetch_rejected`) and responses; a direct `net-send` result (its accepted count reflects the peer's pacing; `PEER` is in the set from the first ARP lookup or post)
+  - **Transaction and predicate:** live-source with `source-live` (`conn-open = 1` for the record's current state), plus `os-net-rx-chunk-ok` for bytes
+- **Retained 3xx head:**
+  - **Examples:** the head of a candidate redirect whose next hop failed before its `M1`
+  - **Transaction and predicate:** snapshot fallback
+- **OBJECT-derived (FLOW):**
+  - **Examples:** an `F1b` failure computed from its authorized snapshot (an `obj_size` above `max_req_bytes`)
+  - **Transaction and predicate:** live-source, inside `F1b`'s joint section under the AlienFS guards
+- **OPAQUE object refusal (FLOW):**
+  - **Examples:** an `os-acc-check-flow` denial (no snapshot is authorized, so `OBJECT` is not added); a `retry-of` whose key names an entry with a different identity tuple (after the snapshot was authorized, so it is merged WITH the `OBJECT` label); a refusal by `fs-export-open`, which compares the current object with the expected identity, version, and size BEFORE it burns anything (Section 4.4)
+  - **Transaction and predicate:** sanitized terminal: `NetErrClean(ERR_RIGHTS)` with `code = "flow_refused"`, the same for every such cause, and no object-dependent field (it is still merged with the accumulated set)
+- **Broker-generated after contact:**
+  - **Examples:** `revoked`, `expired`, `quarantined`, `interface_reset`, `timeout`, `rights` (an eligibility or provenance denial at `H-DNS` or `F2`), and a cancellation after any resolver, peer, or object contact
+  - **Transaction and predicate:** sanitized terminal; fields limited to `res`, `code`, `milestone`, `payload-claimed`, `payload-delivered`, `handle`, `handle-gen`, `quarantined`, the `idem-key` (after `F2`), and `status` only if it was already published (else `0`)
+- **Merge failure (a merge returned `-1`):**
+  - **Examples:** any
+  - **Transaction and predicate:** sanitized terminal, NOT merged: ONE FIXED preallocated result, independent of the operation's progress: `NetErrIndeterminate` with `code = "quarantined"`, `quarantined = true`, milestone `0`, zero counters, `status = 0`, and no peer or object field (so whether a peer let the operation reach `M2` is never disclosed; callers reconcile conservatively, as after any indeterminate result, and because it carries no `idem-key`, a FLOW caller without a previously known key must NOT start a new intent automatically: it needs application-level reconciliation); network quarantine is entered
 
   Before any publication, `net-poll` returns `NetPending` with milestone `0` and no progress fields, so no milestone is exposed unmerged. A post or control frame whose check passed before a concurrent `PENDING` compare-and-swap may still be posted before the exclusive finalization: that is part of the stated tail. Results published before an invalidation stay readable after it: they were published under authority. Once a handle has a published terminal result, every later `net-send`, `net-recv`, `net-poll`, and `net-close` returns that same result (after `net-recv` has returned every published unread byte), independently of `READY`; `eof` is reported only for a CLEAN end, never after a failure. Copy-out happens inside the caller's own call (`net-poll`, `net-recv`, or a direct result), into a destination buffer that the trap layer established at entry as RECIPIENT-PRIVATE (not device-backed, and with no readable alias held by any other principal) and keeps pinned, with that property, until the call returns, ordered against mapping and transfer changes; a call whose destination cannot be so established fails with `ERR_ARG` before it consumes any result (Section 2.5).
 - **AlienFS egress-cap mapping**: AlienFS `os-acc-egress-allowed-core` (through `os-acc-check-egress`) takes the NetCap as its egress cap: `cap-obj-ep := net_epoch`, `live-obj-ep := live net_epoch`, `cap-sinks := sink_mask`, `lease-exp := lease_exp`, other lifecycle arguments from the slot; for streams, `cap-active` is the `K14` projection, while `os-net-tx-chunk-ok` and `os-net-rx-chunk-ok` receive the real `slot.active` with `s-oneshot = 1` exactly when `burned_by` names this connection. `N17` proves the provenance part of the AlienFS call equals `os-net-prov-ok`.
@@ -895,14 +1278,12 @@ Per-hop milestones: `M0` preflight only; `M1` commit point passed (a `ConnRecord
 
 **Record states** (one predicate: a record is closing exactly when its state is `CLOSING`): `CONNECTING` (installed at `S4` on `host`; only `H-DIAL` and the handshake act on it; a native `udp` endpoint is `READY` at `S4` instead, and a `browser-live` bridge record is installed directly as `READY` at `B1`, Section 8.2), `READY` (after `S6`, or after the TCP handshake for `PLAIN`; every TX, RX, and application claim requires it), and `CLOSING` (after an authority invalidation, request completion (`M3`), end of stream in both directions, or `net-close`; terminal). Operation completion (for example `net-open` reaching `READY`), the stream's terminal result, end of stream (`eof`), transport retirement (Section 4.6), and handle release (`net-close` or domain death only) are separate events. A `host` `tcp` peer that ends its sending direction (FIN) puts the stream in READ-ENDED: `net-recv` returns the remaining published bytes and then `eof` (on every later call), while the write side stays usable until `net-close` or a failure; that `eof` is not the operation's terminal result, which is elected only when both directions have ended, on a failure, or at `net-close`. Once a READ-ENDED stream has reported `eof`, later `net-recv` calls keep returning `eof` even if a later write failure elects a failed terminal result, which `net-send`, `net-poll`, and `net-close` return. v1 has no half-close call. A stream handle therefore keeps TWO result slots: its open result and its terminal result. Cleanup is CLAIMED under the guards by the section that moves a record to `CLOSING` (or by the last token owner to release) and EXECUTED by the broker loop outside every lock, so no call ever waits for a close.
 
-| Result | Exactly when |
-| :--- | :--- |
-| `NetOk` | the operation reached terminal completion |
-| `NetPending` | the operation is in progress; the caller polls its handle |
-| `NetErrCall` | THIS call failed and the operation continues with no reservation, charge, or milestone of this call remaining (for example `ERR_SIZE` for a too-small `udp` receive buffer, which keeps the datagram); the only state such a call may leave is a dependency addition and an applied merge (`K17`), plus interface-level effects such as an ARP request |
-| `NetErrClean` | the first hop failed before `M1`; no slot burned, no ledger charged, zero bytes submitted toward the destination (the certified resolver may have received the authorized, provenance-checked name) |
-| `NetErrReset` | some hop passed `M1`, no hop reached `M2`, and terminal completion was not reached; burns are kept, ledgers refunded, connections closed and scrubbed |
-| `NetErrIndeterminate` | some hop reached `M2` and terminal completion was not reached; the peer may have acted on any claimed byte; callers reconcile (flows: `idem-key`, Section 4.4) before re-issuing. EXCEPTION: the FIXED merge-failure result of Section 4.1 (`code = "quarantined"`, milestone `0`) is `NetErrIndeterminate` whatever the operation's progress, so it never tells whether any peer received bytes; it is also what `net-close` and `T1` step 1 return when their merge fails |
+- **`NetOk`:** the operation reached terminal completion
+- **`NetPending`:** the operation is in progress; the caller polls its handle
+- **`NetErrCall`:** THIS call failed and the operation continues with no reservation, charge, or milestone of this call remaining (for example `ERR_SIZE` for a too-small `udp` receive buffer, which keeps the datagram); the only state such a call may leave is a dependency addition and an applied merge (`K17`), plus interface-level effects such as an ARP request
+- **`NetErrClean`:** the first hop failed before `M1`; no slot burned, no ledger charged, zero bytes submitted toward the destination (the certified resolver may have received the authorized, provenance-checked name)
+- **`NetErrReset`:** some hop passed `M1`, no hop reached `M2`, and terminal completion was not reached; burns are kept, ledgers refunded, connections closed and scrubbed
+- **`NetErrIndeterminate`:** some hop reached `M2` and terminal completion was not reached; the peer may have acted on any claimed byte; callers reconcile (flows: `idem-key`, Section 4.4) before re-issuing. EXCEPTION: the FIXED merge-failure result of Section 4.1 (`code = "quarantined"`, milestone `0`) is `NetErrIndeterminate` whatever the operation's progress, so it never tells whether any peer received bytes; it is also what `net-close` and `T1` step 1 return when their merge fails
 
 - **Later hops**: after a complete 3xx, any failure of the next hop BEFORE its `M1` (policy refusal at its `S1` or, without a query, at its `S4`; resolution failure; timeout; rate limit) makes the 3xx the final hop: `NetOk` with `code = "redirect_not_followed: <reason>"` (Section 6.4). A failure after the next hop's `M1` yields `NetErrReset` or `NetErrIndeterminate` by the table.
 - **Cancellation**: `net-close` on an unfinished operation aborts it with `code = "cancelled"` and the result the table assigns at that point.
@@ -911,28 +1292,63 @@ Per-hop milestones: `M0` preflight only; `M1` commit point passed (a `ConnRecord
 - **Sequencing**: on real backends the kernel state is shared memory under the lock hierarchy of Section 4.1 and the broker loop is a kernel thread (on `host` and `browser-live`, the bridge's own loop), so every call and every loop step is one critical section ordered by those locks. In the pure reference model (`OsDriver.trap` is a function of the threaded kernel state), the broker loop is an explicit `net-step` driver operation that advances ONE operation by one step, so every state change is a step of the same totally ordered state sequence.
 - `quarantined = true` is reported whenever the operation triggered or observed network quarantine.
 
-| Call | `NetOk` means | How later failures surface |
-| :--- | :--- | :--- |
-| `net-request` | (on `net-poll`) terminal completion; the whole body has been published | through `net-poll` and `net-recv` on the handle |
-| `net-open` | (on `net-poll`) the stream is `READY` | through later calls on the handle |
-| `net-send` | the bytes were RESERVED (not yet claimed); the reservation, the merge, and this direct result are ONE section (a merge failure refunds the reservation before any claim can see it), because its accepted count reflects the peer's pacing; on `T1`, the synchronous exception, `NetOk` means the datagram was POSTED | a later claim failure is reported by the next `net-send`, `net-recv`, `net-poll`, or `net-close` on that handle: `NetErrReset` if no unit of the connection was ever claimed, else `NetErrIndeterminate` |
-| `net-recv` | at least one published byte copied out; or zero bytes with `code = "eof"` once the body or stream has ended CLEANLY and every published byte was read (and again on every later call; after a failure the terminal failure is returned instead, never `eof`, except on a READ-ENDED stream that already reported `eof`, which keeps returning it); zero bytes with `code = "pending"` is `NetPending`; for `udp`, a buffer smaller than the next datagram is `NetErrCall(ERR_SIZE)` and the datagram stays queued (on `T1` until a successful receive or its 100 ms hold expires) | published bytes stay readable after completion and after an invalidation; the terminal result is returned by the call that observes it |
-| `net-poll` | returns the published outcome (the open result, or the terminal result once published) and, once published, the `NetResponseHead`; it never changes state (in particular it never sets the `eof`-observed state; only a `net-recv` that reports `eof` does), except on `T1`, where its result selection may FINALIZE an invalidation (Section 6.6) | none |
-| `net-close` | if a terminal result is already published, `net-close` returns THAT result (so `NetOk` exactly when it was a clean completion); otherwise `NetOk` only for a stream with no claimed unit outstanding (the open result alone does not qualify) | otherwise the operation's result at that point with `code = "cancelled"`, produced by the sanitized terminal publication before it is returned; `net-close` first cancels the `OpRecord` (Section 4.1) and is, with domain death, the ONLY event that releases a handle, its published results, and its unread bytes |
+- **`net-request`:**
+  - **`NetOk` means:** (on `net-poll`) terminal completion; the whole body has been published
+  - **How later failures surface:** through `net-poll` and `net-recv` on the handle
+- **`net-open`:**
+  - **`NetOk` means:** (on `net-poll`) the stream is `READY`
+  - **How later failures surface:** through later calls on the handle
+- **`net-send`:**
+  - **`NetOk` means:** the bytes were RESERVED (not yet claimed); the reservation, the merge, and this direct result are ONE section (a merge failure refunds the reservation before any claim can see it), because its accepted count reflects the peer's pacing; on `T1`, the synchronous exception, `NetOk` means the datagram was POSTED
+  - **How later failures surface:** a later claim failure is reported by the next `net-send`, `net-recv`, `net-poll`, or `net-close` on that handle: `NetErrReset` if no unit of the connection was ever claimed, else `NetErrIndeterminate`
+- **`net-recv`:**
+  - **`NetOk` means:** at least one published byte copied out; or zero bytes with `code = "eof"` once the body or stream has ended CLEANLY and every published byte was read (and again on every later call; after a failure the terminal failure is returned instead, never `eof`, except on a READ-ENDED stream that already reported `eof`, which keeps returning it); zero bytes with `code = "pending"` is `NetPending`; for `udp`, a buffer smaller than the next datagram is `NetErrCall(ERR_SIZE)` and the datagram stays queued (on `T1` until a successful receive or its 100 ms hold expires)
+  - **How later failures surface:** published bytes stay readable after completion and after an invalidation; the terminal result is returned by the call that observes it
+- **`net-poll`:**
+  - **`NetOk` means:** returns the published outcome (the open result, or the terminal result once published) and, once published, the `NetResponseHead`; it never changes state (in particular it never sets the `eof`-observed state; only a `net-recv` that reports `eof` does), except on `T1`, where its result selection may FINALIZE an invalidation (Section 6.6)
+  - **How later failures surface:** none
+- **`net-close`:**
+  - **`NetOk` means:** if a terminal result is already published, `net-close` returns THAT result (so `NetOk` exactly when it was a clean completion); otherwise `NetOk` only for a stream with no claimed unit outstanding (the open result alone does not qualify)
+  - **How later failures surface:** otherwise the operation's result at that point with `code = "cancelled"`, produced by the sanitized terminal publication before it is returned; `net-close` first cancels the `OpRecord` (Section 4.1) and is, with domain death, the ONLY event that releases a handle, its published results, and its unread bytes
 
 ### 4.3 Outbound Request Lifecycle (`net-request`, `net-open`)
 
-| Step | Action | Section | Failure result |
-| :--- | :--- | :--- | :--- |
-| `S0` | FIRST look up the named slot under `NetDeliveryGate` shared and then `NetSlotLock` shared (a read-only lookup that detects nothing) and confirm that it belongs to the caller's live `(boot_id, dom_id, domain_gen)`: a foreign, stale, or unknown slot ID returns ONE uniform `NetErrClean(ERR_RIGHTS)` before any slot field is used in a caller-observable check (the lookup grants no dispatch authority; `S1` re-checks liveness and policy); this ownership-first lookup precedes every slot-field use of EVERY call that uses a slot as the CALLER'S OWN authority (`net-request`, `net-open`, `net-flow-export` before its `F0`, `net-admin`, `net-drop`, and the parent slot of `net-derive`), while `net-revoke`, which may name another principal's slot, has its own guarded lookup (Section 4.9); the same lookup COPIES every immutable slot input that staging uses (the body and head limits, `max_redirects`, the scheme and method masks), and staging reads only that copy, which confers no authority (`S1` looks the live slot up again), so no reclaimed slot storage is ever read; then canonicalize the URL (`os_net_url`, Section 5.1) and apply the special-use name rule; for `net-request`, validate the method, caller headers, and body length and, on `host` and `mock`, serialize the whole request (Section 6.4; on `browser-live` the call stages only the structured fields and the body, and `B1` constructs the `Request`), all as SPECULATIVE staging charged to the staging budget (Section 4.6); a head larger than the 32 KiB TX framing budget or a body larger than `max_req_bytes` fails here, before anything is burned; then ONE guarded ADMISSION section (`NetDeliveryGate` shared and `NetSlotLock` shared) re-checks the caller's live `(boot_id, dom_id, domain_gen)` against the live principal table (where domain death is published under exclusive `NetSlotLock`) and atomically installs the handle, its `OpRecord`, and its credits, or, if the generation died, returns every speculative credit; then return `NetPending` and the handle (everything after `S0`, including `S1`, runs in the broker loop and is published); the same admission rule applies to `net-open`, `net-flow-export`, `net-admin`, and `browser-live` | admission | `NetErrClean(ERR_ARG / ERR_SIZE / ERR_QUOTA / ERR_LIMIT / ERR_RIGHTS)` returned synchronously |
-| `S1` | Name gate; create a `ResolveRecord` when `needs-query = 1` (at most 2 in flight per domain generation) | name gate | `NetErrClean(ERR_RIGHTS / ERR_REVOKED / ERR_STALE / ERR_STATE / ERR_LIMIT)`, published |
-| `S2` | Phase-wise `H-DNS` claims and the exchange on the record's own transport (Section 5.3) | `H-DNS` | `NetErrClean(ERR_ENOENT / ERR_NET_PROTO / ERR_NET_TIMEOUT / ERR_LIMIT / ERR_RIGHTS)` (delivered, `K17`) |
-| `S3` | Classify EVERY accepted address; select the route (Section 5.4) and record `(ifc_id, ifc_epoch, next_hop, src_addr)`; apply the effective-zone rules and the strict all-answers rule; select the first answer (all SPECULATIVE pure computation); then, in one short gated step, re-check `source-live` over the requesting SLOT (slot, ancestors, lease, quarantine, interface; the source of a cache use is the slot and the cache entry's ticket, not the `ResolveRecord`, which is `CLOSING` after its handoff), the answers' source tickets, and, for a cache hit, the entry's ABSOLUTE expiration against a FRESH clock sample (an entry that expired meanwhile is a miss and goes back through the name gate and query admission), and then install the `RESOLVER` dependency and the immutable ingress element before releasing the guards; if authority was lost first, the speculative answer is discarded without being used and without adding any dependency (Section 5.3) | none for the speculative part; `NetDeliveryGate` shared, the `OpRecord` barrier, and `NetSlotLock` shared for the gated step | `NetErrClean(ERR_RIGHTS: zone / no_route)` (delivered) |
-| `S4` | Commit (Section 4.1); install the record (`M1`) | commit | `NetErrClean` |
-| `S5` | `host` only: `H-DIAL` claim, then connect to the literal and run the TLS handshake with SNI = canonical DNS host (Section 6.2); a native `udp` endpoint has no `S5` or `S6` and is `READY` at `S4` | `H-DIAL` | `NetErrReset(ERR_NET_RESET / ERR_NET_TIMEOUT)`, scrubbed (delivered) |
-| `S6` | `host` only: the guarded `CONNECTING -> READY` section of Section 4.1 with the session gate `os-net-session-ok` (`K10`), including the `K15` key check | `S6` | `NetErrReset(ERR_RIGHTS: tls_identity)`, scrubbed (delivered) |
-| `S8` | TX: the pre-serialized head is one unit against the 32 KiB framing ledger; body units of at most 65,536 B count against `max_req_bytes`; each unit is reserved and then claimed; the first claim is `M2` | app TX, `H-TX` | before `M2`: `NetErrReset`; after: `NetErrIndeterminate` |
-| `S9` | RX units through the publication transaction; informational heads, the response head, chunk-size lines, extensions, delimiters, and trailers count against a 262,144 B framing ledger, the body against `max_resp_bytes`; terminal completion is `M3` of the final hop | delivery | before `M2`: `NetErrReset`; after: `NetErrIndeterminate` |
+- **`S0`:**
+  - **Action:** FIRST look up the named slot under `NetDeliveryGate` shared and then `NetSlotLock` shared (a read-only lookup that detects nothing) and confirm that it belongs to the caller's live `(boot_id, dom_id, domain_gen)`: a foreign, stale, or unknown slot ID returns ONE uniform `NetErrClean(ERR_RIGHTS)` before any slot field is used in a caller-observable check (the lookup grants no dispatch authority; `S1` re-checks liveness and policy); this ownership-first lookup precedes every slot-field use of EVERY call that uses a slot as the CALLER'S OWN authority (`net-request`, `net-open`, `net-flow-export` before its `F0`, `net-admin`, `net-drop`, and the parent slot of `net-derive`), while `net-revoke`, which may name another principal's slot, has its own guarded lookup (Section 4.9); the same lookup COPIES every immutable slot input that staging uses (the body and head limits, `max_redirects`, the scheme and method masks), and staging reads only that copy, which confers no authority (`S1` looks the live slot up again), so no reclaimed slot storage is ever read; then canonicalize the URL (`os_net_url`, Section 5.1) and apply the special-use name rule; for `net-request`, validate the method, caller headers, and body length and, on `host` and `mock`, serialize the whole request (Section 6.4; on `browser-live` the call stages only the structured fields and the body, and `B1` constructs the `Request`), all as SPECULATIVE staging charged to the staging budget (Section 4.6); a head larger than the 32 KiB TX framing budget or a body larger than `max_req_bytes` fails here, before anything is burned; then ONE guarded ADMISSION section (`NetDeliveryGate` shared and `NetSlotLock` shared) re-checks the caller's live `(boot_id, dom_id, domain_gen)` against the live principal table (where domain death is published under exclusive `NetSlotLock`) and atomically installs the handle, its `OpRecord`, and its credits, or, if the generation died, returns every speculative credit; then return `NetPending` and the handle (everything after `S0`, including `S1`, runs in the broker loop and is published); the same admission rule applies to `net-open`, `net-flow-export`, `net-admin`, and `browser-live`
+  - **Section:** admission
+  - **Failure result:** `NetErrClean(ERR_ARG / ERR_SIZE / ERR_QUOTA / ERR_LIMIT / ERR_RIGHTS)` returned synchronously
+- **`S1`:**
+  - **Action:** Name gate; create a `ResolveRecord` when `needs-query = 1` (at most 2 in flight per domain generation)
+  - **Section:** name gate
+  - **Failure result:** `NetErrClean(ERR_RIGHTS / ERR_REVOKED / ERR_STALE / ERR_STATE / ERR_LIMIT)`, published
+- **`S2`:**
+  - **Action:** Phase-wise `H-DNS` claims and the exchange on the record's own transport (Section 5.3)
+  - **Section:** `H-DNS`
+  - **Failure result:** `NetErrClean(ERR_ENOENT / ERR_NET_PROTO / ERR_NET_TIMEOUT / ERR_LIMIT / ERR_RIGHTS)` (delivered, `K17`)
+- **`S3`:**
+  - **Action:** Classify EVERY accepted address; select the route (Section 5.4) and record `(ifc_id, ifc_epoch, next_hop, src_addr)`; apply the effective-zone rules and the strict all-answers rule; select the first answer (all SPECULATIVE pure computation); then, in one short gated step, re-check `source-live` over the requesting SLOT (slot, ancestors, lease, quarantine, interface; the source of a cache use is the slot and the cache entry's ticket, not the `ResolveRecord`, which is `CLOSING` after its handoff), the answers' source tickets, and, for a cache hit, the entry's ABSOLUTE expiration against a FRESH clock sample (an entry that expired meanwhile is a miss and goes back through the name gate and query admission), and then install the `RESOLVER` dependency and the immutable ingress element before releasing the guards; if authority was lost first, the speculative answer is discarded without being used and without adding any dependency (Section 5.3)
+  - **Section:** none for the speculative part; `NetDeliveryGate` shared, the `OpRecord` barrier, and `NetSlotLock` shared for the gated step
+  - **Failure result:** `NetErrClean(ERR_RIGHTS: zone / no_route)` (delivered)
+- **`S4`:**
+  - **Action:** Commit (Section 4.1); install the record (`M1`)
+  - **Section:** commit
+  - **Failure result:** `NetErrClean`
+- **`S5`:**
+  - **Action:** `host` only: `H-DIAL` claim, then connect to the literal and run the TLS handshake with SNI = canonical DNS host (Section 6.2); a native `udp` endpoint has no `S5` or `S6` and is `READY` at `S4`
+  - **Section:** `H-DIAL`
+  - **Failure result:** `NetErrReset(ERR_NET_RESET / ERR_NET_TIMEOUT)`, scrubbed (delivered)
+- **`S6`:**
+  - **Action:** `host` only: the guarded `CONNECTING -> READY` section of Section 4.1 with the session gate `os-net-session-ok` (`K10`), including the `K15` key check
+  - **Section:** `S6`
+  - **Failure result:** `NetErrReset(ERR_RIGHTS: tls_identity)`, scrubbed (delivered)
+- **`S8`:**
+  - **Action:** TX: the pre-serialized head is one unit against the 32 KiB framing ledger; body units of at most 65,536 B count against `max_req_bytes`; each unit is reserved and then claimed; the first claim is `M2`
+  - **Section:** app TX, `H-TX`
+  - **Failure result:** before `M2`: `NetErrReset`; after: `NetErrIndeterminate`
+- **`S9`:**
+  - **Action:** RX units through the publication transaction; informational heads, the response head, chunk-size lines, extensions, delimiters, and trailers count against a 262,144 B framing ledger, the body against `max_resp_bytes`; terminal completion is `M3` of the final hop
+  - **Section:** delivery
+  - **Failure result:** before `M2`: `NetErrReset`; after: `NetErrIndeterminate`
 
 - There is no connection pooling in v1: every request uses a fresh connection and a fresh commit; a redirect's next hop does not start its `S4` until the previous hop's transport has retired and its ledger charge has been refunded, so a `max_conns = 1` cap can follow a redirect.
 - **Revocation tail (`G8`)**: revocation, lease expiry, quarantine, or interface reset marks every affected record `closing` (unsent units discarded, `acr-tls-close-scrub` on `host`, nothing further emitted on native). Per record, the only bytes that can still leave after the linearization point are those whose claim preceded it: for a `ResolveRecord`, its claimed phase of the resolver exchange (Section 5.3; DoH: the TCP handshake, one ClientHello of at most 2,048 B including the hybrid key share, the client Finished flight with an empty client Certificate if the server requests one, one request of at most 1,024 B of head plus at most 512 B of query in TLS records, and `close_notify`; DNS over UDP: one query datagram of at most 512 B per claimed attempt); for a `host` `ConnRecord`, the claimed transport handshake (SYN, ClientHello with the authorized SNI, key shares, never application bytes because `S6` re-checks), one claimed unit (at most 65,536 B of payload or one framing unit; on `host` a claim waits until the writer holds no unwritten unit, so at most one unit is ever inside the adapter), and bytes already inside the transport (`host`: the host socket send buffer, bounded only by the host's configuration, which a deployment certifies in its host egress policy; `native`: datagrams whose posts the driver accepted before the linearization point, bounded on the BROKER side by the interface's TX credits (3 on `T1`, 64 on `native-vmm`, 256 on other `T2` native interfaces) until their TX completion, plus, on the DEVICE side, any already-completed frame still in a device queue, bounded only by the frame driver's completion-after-emission or drain-bound qualification (Section 7.1); retirement disposes of them if the interface is reset). After the linearization point the broker DISPATCHES nothing new: apart from the physical invocation of a read whose permit was already DISPATCHED before the linearization point (Section 4.1; an admitted but undispatched permit loses to the invalidation and is abandoned, and no further permit is granted), on `host` it issues only the `close_notify` of `acr-tls-close-scrub` (cleanup), while the host's TCP stack may still retransmit bytes already written and send its own FIN or RST for that socket (host TCB); native sends nothing. Every one of them passed its check before the linearization point.
@@ -944,17 +1360,33 @@ Per-hop milestones: `M0` preflight only; `M1` commit point passed (a `ConnRecord
 
 Inputs: `fs_obj_cap` (an AlienFS `ObjectCap`), `net_cap` (a `NET-ENDPOINT` holding `NET-OP-FLOW`), `url`, which must equal `https://<host>[:<port>]<flow_path>` of the grant, and an optional `retry-of` key. Flows carry no caller-supplied bytes, headers, credentials, or redirects; the caller gets a POLL-ONLY flow handle (no stream I/O on it).
 
-| Step | Action | Failure result |
-| :--- | :--- | :--- |
-| `F0` | Without an `FsExportCmd` executor (the pre-amendment hosted root), return `NetErrClean(ERR_NOSYS)` at once; otherwise, after the `S0` ownership lookup of the NetCap, the AlienFS OWNER LOOKUP of the named picker cap (the `FsOwnerLookup` command) (amendment item 8: only whether it is a live cap of the caller's generation, no shape or object metadata), so an unknown, stale, or foreign picker reference is refused before any resolver dispatch; then reject any query or fragment in `url` BEFORE canonicalization (which would strip a fragment), then canonicalize it and apply the shared special-use name refusal of Section 5.1, all before `S1`, so a special-use name causes no resolver claim | the opaque `NetErrClean(ERR_RIGHTS)` with `code = "flow_refused"` for the picker lookup; `NetErrClean(ERR_ARG)` |
-| `F1a` | Object-INDEPENDENT preflight without burning: the GRANT half of the pairing through `os-net-flow-pair-ok` with `net-req-sink = 16`, `obj-size = 0`, and the picker half fixed to its required values (`fs-cap-kind = 2`, `fs-cap-flags = 3`, `fs-cid-pinned = 1`, `fs-req-sink = 16`), so `F1a` never reads the named AlienFS cap and its result depends only on the caller's own, ownership-checked NetCap (zone-independent, so no name is disclosed for a malformed flow); then `S1..S3` with `req-op = 2`; reserve a head buffer sized for the maximum field sizes (the grant's host with its `:<port>` suffix if non-default, its path, a 20-digit `Content-Length`, a 32-character key) and framing CAPACITY for it, both held on the operation's `OpRecord` and bound to the `OpRecord`'s generation (the single-use claim ticket itself is issued only by `F4`'s guarded framing admission); for a new intent, draw the 16-byte nonce, and for every flow the 32-byte TLS seed of its `F3` connect (Section 6.2, held on the `OpRecord` and spent exactly once), from the entropy module outside every lock (an entropy failure ends the flow with `NetErrClean(ERR_STATE)`, before anything is burned) | `NetErrClean` (purely local, or resolver-dependent after `S1`) |
-| `F1b` | Object-DEPENDENT preflight, as ONE joint section that holds the AlienFS preflight guards (shared `DeliveryGate`, the target `SpaceCommitBarrier`) and then `NetDeliveryGate` shared, the operation's `OpRecord` barrier, exclusive `NetSlotLock`, and `DomainProvLock[caller]` (ranks 2, 3, 5, 6, 7, 8): FIRST the live NetCap and operation, before any object is inspected or any key state changes (`os-net-cap-live-p` over the slot and the operation not cancelled; a failure is the broker-generated outcome, published here and merged by the accumulated set as it stands, which contains no `OBJECT` yet); then `os-acc-check-flow(req_sink = 16)` returns the preflight snapshot (amendment item 8) or denies (an OPAQUE `flow_refused`, Section 4.1); `os-net-flow-pair-ok` runs again with the snapshot's `obj_size` and the picker half from the snapshot's owner- and generation-checked cap projection (an unknown, stale, or foreign picker reference is the same opaque `flow_refused` as any other denial); then ONE issued-key transition, bound to this operation's generation (the nonce for a new intent was drawn from the entropy module BEFORE the section, outside every lock; if the entropy module failed, the flow already ended with `NetErrClean(ERR_STATE)`): a new intent moves a `FREE` entry to `RESERVED`; an accepted `retry-of` moves the matched `PUBLISHED` entry to `RESERVED` and reuses its nonce (a retry matches the entry's OBJECT IDENTITY `(space_id, obj_id)` from the snapshot and its pinned version `cid`, plus the method and destination; the lookup cases are DISJOINT and checked in this order: a `retry-of` whose key names NO entry at all (never issued in this generation, or evicted) fails with `ERR_STALE`, and only then does the caller omit `retry-of` to start a new intent; a key that names an entry whose identity tuple (object, `cid`, method, destination) DIFFERS from the snapshot's fails, terminally, with the opaque `flow_refused` (labeled like every `F1b` result); only a MATCHING entry that is `RESERVED` or `IN-FLIGHT` (still uploading, or its transport still retiring after a visible terminal result) fails with `NetErrClean(ERR_STATE)` and `code = "retry_busy"`, which means: retry later with the SAME key, nothing is burned and the new picker is untouched). An authorized snapshot adds `OBJECT` to the operation's dependency set; a failure is published INSIDE this section, merged by that set (so with the object label, and with the ingress classification if `F1a` used resolver data); a success is PRIVATE | `NetErrClean` (object-dependent, labeled) or the opaque `flow_refused` (merged by the set as it stood: without an object label for an `os-acc-check-flow` denial, with it for a wrong-identity retry, whose snapshot was already authorized) |
-| `F2` | Joint commit (Section 4.1): live `os-net-flow-allowed-core` with the preflight `obj_size` (a failure here, caused by a revocation, a lease expiry, or a provenance raise, is a broker-generated outcome such as `revoked`, merged with the accumulated set); recorded route and `ifc_epoch` unchanged; the SOURCE TICKET of every resolver answer consumed still valid (Section 5.3); the `RESERVED` entry still valid; compute the idempotency key (pure, over the nonce and the picker cap's pinned `cid`); allocate the `ConnRecord` and transport instance and charge ledgers; call `fs-export-open` with the preflight snapshot as its `expected` argument (it compares the current object with it BEFORE it allocates or burns anything; a refusal concerns the CURRENT object state and is published as the opaque `flow_refused`, the network allocations are undone, and the entry returns to `FREE` or `PUBLISHED`; no fallible check follows its burn); record ONE snapshot in the `ConnRecord`: the stream's pinned `cid` (equal to the cap's) and `obj_size` (equal to the preflight's), its CURRENT `obj_cls`, `obj_owner`, `origin_foreign`, and `obj_sinks` (AlienFS returns this stream snapshot; the broker composes the `FlowSnapshot` with the grant's method, exact host, single port, and path); the FLOW label is the composition of the preflight and current provenance merges (Section 4.5), so a metadata change between `F1b` and `F2` can only tighten it; then, with infallible writes only, build the flow head into the buffer reserved in `F1a` and move the entry to `IN-FLIGHT` (`M1`). The key is NOT published here: it becomes visible only inside a FLOW-labeled publication (every outcome after `F2` carries the FLOW label), so the key's object dependence is always labeled and no early key publication closes egress before `F4`. The key, the head, and every chunk check use only that snapshot, and the FLOW label is the composed object element on the `OpRecord` (`obj-hwm`, `obj-fhwm`, `obj-sinks`), copied into the `ConnRecord`'s `flow-hwm`, `flow-fhwm`, and `flow-sinks`. Flows are never `ONESHOT` (boot grants never are, and `ONESHOT` children are `REQUEST`-only), so no NetCap is burned | `NetErrClean` (nothing burned; every reservation and pin released) |
-| `F3` | `S5`, then `S6` as a PRIVATE transition (no open result is published or merged for a FLOW) | `NetErrReset` (the picker grant is consumed; the user re-picks) |
-| `F4` | The head built in `F2` by the validated flow-head serializer of `os_net_flow` (Section 6.4): `<PUT or POST> <flow_path> HTTP/1.1`, `Host`, `Content-Length: <obj_size>`, `Content-Type: application/octet-stream`, `Idempotency-Key: <idem-key>`, `Connection: close`; `F1a` only RESERVED head memory and framing capacity, and here, with the connection `READY`, a guarded FRAMING ADMISSION charges the framing ledger (not `max_req_bytes`) and issues the actual single-use claim ticket; its joint `H-TX` claim, with all the joint rechecks, is `M2` | as `S8` |
-| `F5a` | Per chunk, under AlienFS locks only: `fs-export-read` (AlienFS may perform media I/O; no network lock is held) into the connection's staging buffer of at most 65,536 B, dispatched only when that buffer is `FREE`, that is, after the previous chunk's LAST write call has returned (a claimed unit keeps its backing until then) | abort |
-| `F5b` | Joint chunk reservation against the payload ledger (`max_req_bytes` counts only object bytes), then a joint `H-TX` claim that re-runs the export-stream check (`FsChunkCheck` again), AlienFS egress, and live-provenance checks; a revoke, erase, policy-floor change, lease expiry, quarantine, or provenance raise before the claim stops the unit | abort |
-| `F6` | `S9` for the response head, with every head-parse check of Section 6.4 (including the body-framing checks: a final head whose `Content-Length` FRAMES A BODY and exceeds 64 MiB is `ERR_NET_PROTO`; a `304` carries only a representation length), but EXEMPT from the non-candidate rule that applies `max_resp_bytes` to declared sizes, since a FLOW reads no body (only the 64 MiB parser ceiling applies, and only to a `Content-Length` that frames a body: a FLOW `304` carries a REPRESENTATION length, bounded only by `http1`'s integer bound, as for every `HEAD` and `304` response, Section 6.4); the status is ELECTED (Section 4.1, completion ordering) only after a COMPLETE, valid, FINAL (non-informational) head, and the connection is then closed: body BYTES already returned with the head's own read are ignored, and no further read is admitted; the caller receives ONLY the status, published with the FLOW label of Section 4.5 (`NetOk` once that status is elected); 3xx is never followed | as `S9` |
+- **`F0`:**
+  - **Action:** Without an `FsExportCmd` executor (the pre-amendment hosted root), return `NetErrClean(ERR_NOSYS)` at once; otherwise, after the `S0` ownership lookup of the NetCap, the AlienFS OWNER LOOKUP of the named picker cap (the `FsOwnerLookup` command) (amendment item 8: only whether it is a live cap of the caller's generation, no shape or object metadata), so an unknown, stale, or foreign picker reference is refused before any resolver dispatch; then reject any query or fragment in `url` BEFORE canonicalization (which would strip a fragment), then canonicalize it and apply the shared special-use name refusal of Section 5.1, all before `S1`, so a special-use name causes no resolver claim
+  - **Failure result:** the opaque `NetErrClean(ERR_RIGHTS)` with `code = "flow_refused"` for the picker lookup; `NetErrClean(ERR_ARG)`
+- **`F1a`:**
+  - **Action:** Object-INDEPENDENT preflight without burning: the GRANT half of the pairing through `os-net-flow-pair-ok` with `net-req-sink = 16`, `obj-size = 0`, and the picker half fixed to its required values (`fs-cap-kind = 2`, `fs-cap-flags = 3`, `fs-cid-pinned = 1`, `fs-req-sink = 16`), so `F1a` never reads the named AlienFS cap and its result depends only on the caller's own, ownership-checked NetCap (zone-independent, so no name is disclosed for a malformed flow); then `S1..S3` with `req-op = 2`; reserve a head buffer sized for the maximum field sizes (the grant's host with its `:<port>` suffix if non-default, its path, a 20-digit `Content-Length`, a 32-character key) and framing CAPACITY for it, both held on the operation's `OpRecord` and bound to the `OpRecord`'s generation (the single-use claim ticket itself is issued only by `F4`'s guarded framing admission); for a new intent, draw the 16-byte nonce, and for every flow the 32-byte TLS seed of its `F3` connect (Section 6.2, held on the `OpRecord` and spent exactly once), from the entropy module outside every lock (an entropy failure ends the flow with `NetErrClean(ERR_STATE)`, before anything is burned)
+  - **Failure result:** `NetErrClean` (purely local, or resolver-dependent after `S1`)
+- **`F1b`:**
+  - **Action:** Object-DEPENDENT preflight, as ONE joint section that holds the AlienFS preflight guards (shared `DeliveryGate`, the target `SpaceCommitBarrier`) and then `NetDeliveryGate` shared, the operation's `OpRecord` barrier, exclusive `NetSlotLock`, and `DomainProvLock[caller]` (ranks 2, 3, 5, 6, 7, 8): FIRST the live NetCap and operation, before any object is inspected or any key state changes (`os-net-cap-live-p` over the slot and the operation not cancelled; a failure is the broker-generated outcome, published here and merged by the accumulated set as it stands, which contains no `OBJECT` yet); then `os-acc-check-flow(req_sink = 16)` returns the preflight snapshot (amendment item 8) or denies (an OPAQUE `flow_refused`, Section 4.1); `os-net-flow-pair-ok` runs again with the snapshot's `obj_size` and the picker half from the snapshot's owner- and generation-checked cap projection (an unknown, stale, or foreign picker reference is the same opaque `flow_refused` as any other denial); then ONE issued-key transition, bound to this operation's generation (the nonce for a new intent was drawn from the entropy module BEFORE the section, outside every lock; if the entropy module failed, the flow already ended with `NetErrClean(ERR_STATE)`): a new intent moves a `FREE` entry to `RESERVED`; an accepted `retry-of` moves the matched `PUBLISHED` entry to `RESERVED` and reuses its nonce (a retry matches the entry's OBJECT IDENTITY `(space_id, obj_id)` from the snapshot and its pinned version `cid`, plus the method and destination; the lookup cases are DISJOINT and checked in this order: a `retry-of` whose key names NO entry at all (never issued in this generation, or evicted) fails with `ERR_STALE`, and only then does the caller omit `retry-of` to start a new intent; a key that names an entry whose identity tuple (object, `cid`, method, destination) DIFFERS from the snapshot's fails, terminally, with the opaque `flow_refused` (labeled like every `F1b` result); only a MATCHING entry that is `RESERVED` or `IN-FLIGHT` (still uploading, or its transport still retiring after a visible terminal result) fails with `NetErrClean(ERR_STATE)` and `code = "retry_busy"`, which means: retry later with the SAME key, nothing is burned and the new picker is untouched). An authorized snapshot adds `OBJECT` to the operation's dependency set; a failure is published INSIDE this section, merged by that set (so with the object label, and with the ingress classification if `F1a` used resolver data); a success is PRIVATE
+  - **Failure result:** `NetErrClean` (object-dependent, labeled) or the opaque `flow_refused` (merged by the set as it stood: without an object label for an `os-acc-check-flow` denial, with it for a wrong-identity retry, whose snapshot was already authorized)
+- **`F2`:**
+  - **Action:** Joint commit (Section 4.1): live `os-net-flow-allowed-core` with the preflight `obj_size` (a failure here, caused by a revocation, a lease expiry, or a provenance raise, is a broker-generated outcome such as `revoked`, merged with the accumulated set); recorded route and `ifc_epoch` unchanged; the SOURCE TICKET of every resolver answer consumed still valid (Section 5.3); the `RESERVED` entry still valid; compute the idempotency key (pure, over the nonce and the picker cap's pinned `cid`); allocate the `ConnRecord` and transport instance and charge ledgers; call `fs-export-open` with the preflight snapshot as its `expected` argument (it compares the current object with it BEFORE it allocates or burns anything; a refusal concerns the CURRENT object state and is published as the opaque `flow_refused`, the network allocations are undone, and the entry returns to `FREE` or `PUBLISHED`; no fallible check follows its burn); record ONE snapshot in the `ConnRecord`: the stream's pinned `cid` (equal to the cap's) and `obj_size` (equal to the preflight's), its CURRENT `obj_cls`, `obj_owner`, `origin_foreign`, and `obj_sinks` (AlienFS returns this stream snapshot; the broker composes the `FlowSnapshot` with the grant's method, exact host, single port, and path); the FLOW label is the composition of the preflight and current provenance merges (Section 4.5), so a metadata change between `F1b` and `F2` can only tighten it; then, with infallible writes only, build the flow head into the buffer reserved in `F1a` and move the entry to `IN-FLIGHT` (`M1`). The key is NOT published here: it becomes visible only inside a FLOW-labeled publication (every outcome after `F2` carries the FLOW label), so the key's object dependence is always labeled and no early key publication closes egress before `F4`. The key, the head, and every chunk check use only that snapshot, and the FLOW label is the composed object element on the `OpRecord` (`obj-hwm`, `obj-fhwm`, `obj-sinks`), copied into the `ConnRecord`'s `flow-hwm`, `flow-fhwm`, and `flow-sinks`. Flows are never `ONESHOT` (boot grants never are, and `ONESHOT` children are `REQUEST`-only), so no NetCap is burned
+  - **Failure result:** `NetErrClean` (nothing burned; every reservation and pin released)
+- **`F3`:**
+  - **Action:** `S5`, then `S6` as a PRIVATE transition (no open result is published or merged for a FLOW)
+  - **Failure result:** `NetErrReset` (the picker grant is consumed; the user re-picks)
+- **`F4`:**
+  - **Action:** The head built in `F2` by the validated flow-head serializer of `os_net_flow` (Section 6.4): `<PUT or POST> <flow_path> HTTP/1.1`, `Host`, `Content-Length: <obj_size>`, `Content-Type: application/octet-stream`, `Idempotency-Key: <idem-key>`, `Connection: close`; `F1a` only RESERVED head memory and framing capacity, and here, with the connection `READY`, a guarded FRAMING ADMISSION charges the framing ledger (not `max_req_bytes`) and issues the actual single-use claim ticket; its joint `H-TX` claim, with all the joint rechecks, is `M2`
+  - **Failure result:** as `S8`
+- **`F5a`:**
+  - **Action:** Per chunk, under AlienFS locks only: `fs-export-read` (AlienFS may perform media I/O; no network lock is held) into the connection's staging buffer of at most 65,536 B, dispatched only when that buffer is `FREE`, that is, after the previous chunk's LAST write call has returned (a claimed unit keeps its backing until then)
+  - **Failure result:** abort
+- **`F5b`:**
+  - **Action:** Joint chunk reservation against the payload ledger (`max_req_bytes` counts only object bytes), then a joint `H-TX` claim that re-runs the export-stream check (`FsChunkCheck` again), AlienFS egress, and live-provenance checks; a revoke, erase, policy-floor change, lease expiry, quarantine, or provenance raise before the claim stops the unit
+  - **Failure result:** abort
+- **`F6`:**
+  - **Action:** `S9` for the response head, with every head-parse check of Section 6.4 (including the body-framing checks: a final head whose `Content-Length` FRAMES A BODY and exceeds 64 MiB is `ERR_NET_PROTO`; a `304` carries only a representation length), but EXEMPT from the non-candidate rule that applies `max_resp_bytes` to declared sizes, since a FLOW reads no body (only the 64 MiB parser ceiling applies, and only to a `Content-Length` that frames a body: a FLOW `304` carries a REPRESENTATION length, bounded only by `http1`'s integer bound, as for every `HEAD` and `304` response, Section 6.4); the status is ELECTED (Section 4.1, completion ordering) only after a COMPLETE, valid, FINAL (non-informational) head, and the connection is then closed: body BYTES already returned with the head's own read are ignored, and no further read is admitted; the caller receives ONLY the status, published with the FLOW label of Section 4.5 (`NetOk` once that status is elected); 3xx is never followed
+  - **Failure result:** as `S9`
 
 - **Abort**: discard staged bytes, close the export stream and the connection (scrub); `NetErrIndeterminate` once `M2` was reached, else `NetErrReset`.
 - **Issued-key table**: one table per domain generation, owned by the broker and changed only under `NetDeliveryGate` shared and exclusive `NetSlotLock`; each entry stores the key, the nonce, `(space_id, obj_id)`, `cid`, the method, and the destination. Transitions: `FREE -> RESERVED` (`F1b`, new intent) or `PUBLISHED -> RESERVED` (`F1b`, retry); `RESERVED -> IN-FLIGHT` (`F2`); `RESERVED -> FREE` or back to `PUBLISHED` (failure or `net-close` before `F2`); `IN-FLIGHT -> PUBLISHED` (when the flow's transport has retired, on every path). Only `PUBLISHED` entries are evicted (oldest first).
@@ -983,22 +1415,76 @@ Inputs: `fs_obj_cap` (an AlienFS `ObjectCap`), `net_cap` (a `NET-ENDPOINT` holdi
 - **Installed-application domains** (prerequisite, Section 2.5): the spine lead has ratified the ID partition (`1..13` AlienFS registry, `14..17` desktop shell, `32..47` HW-HAL with `timed = 33`, `64..2^20 - 1` installed applications, `>= 2^20` reserved); once the boot/package design's anchored package registry lands as the certified spawn policy for installed applications, the kernel spawns an installed application with `net_recv_ok = 1` exactly when its recomputed AlienNet grants are non-empty; the value is fixed for that domain generation; its trust bit is bound once per `dom_id` and is the same value AlienFS uses for `DomainState.untrusted`; the registry is verified at boot before any spawn; and the wrapper input `target-net-ok` reads `net_recv_ok` from the AOSN1 row for registry IDs `1..13` and from the verified package registry for installed IDs. Until then installed applications hold no NetCap.
 - **Resources, owners, and release events** (`T2` and `T3`; `T1` limits are in Appendix A.6). Every record carries a generation; every reference to it is generation-bound; every release, refund, and reclamation is idempotent per generation, so a late completion, a cancellation, or a duplicate refund is a no-op. IDs stay monotonic and are never reused within a boot even though storage is reclaimed.
 
-| Resource | Owner | Bound | Created | Released |
-| :--- | :--- | :--- | :--- | :--- |
-| NetCap slot | holder | 1,024 total; 128 OCCUPIED records per domain generation (live, and dead ones still pinned) | boot mint, `net-derive` | storage reclaimed once dead (burned, revoked, dropped, or owner generation dead) and no `ConnRecord`, `ResolveRecord`, or descendant references it |
-| `OpRecord` (including operations whose visible handle is already released but that are still retiring) | the operation | an OPERATION pool separate from the visible handles: 256 per domain generation and 4,096 in total, charged from creation until internal retirement (a new operation fails with `ERR_LIMIT` when the pool is empty) | `S0` (or the call that creates the handle) | after `net-close` or domain death, once every worker, reservation, staged allocation, credit, and transport of the operation has retired or returned |
-| `ConnRecord` and its transport | caller | 4,096 total; `max_conns` per slot chain | `S4`, `F2` | state `CLOSING`, both tokens released, refunds done (`refunded` bit), transport closed and scrubbed (cleanup is CLAIMED by the section that moves the record to `CLOSING` when no token owner exists, otherwise by the last token owner to release, and EXECUTED by the broker loop outside every lock) |
-| `ResolveRecord` and its transport | caller | 2 per domain generation; 256 total | `S1` | after completion, failure, deadline, or invalidation, once its dispatch owner has returned, its transport is closed and scrubbed, and its slot reference is dropped |
-| Queued TX units | `ConnRecord` | 4 units (at most 256 KiB) per connection, COUNTING the one unit inside the adapter | `S8`, `F5b` | NOT at claim: a claimed unit keeps its backing and credit until its last write call returns (a 65,536 B unit takes two `acr-tls-write` calls, Section 6.2) or its lane retires; abort releases only unclaimed units |
-| Staged request bytes (`net-request`: the caller-body copy and the serialized message; `browser-live`: the body, the URL, and the headers) | caller | at most `2 * max_req_bytes + 64 KiB` per request (the second 32 KiB being the retained caller headers when `redirect_limit > 0`; the next hop is serialized only after the previous hop's transport has RETIRED, so at most two body-sized copies ever coexist) (with `redirect_limit = 0` the caller-body copy is released as soon as serialization ends; with `redirect_limit > 0` the caller-body copy and the caller headers stay CHARGED until terminal completion or abort, because a same-origin 307 or 308 replays them, and while a next hop's serialization overlaps them both are charged; each hop's serialized message keeps its charge, for its FULL backing, until the last claimed unit that borrows it has had its last write call return or its lane retired, because units are views of that backing); 10 MiB per domain generation, which admits one maximum-size `4 MiB` request (`2 * 4 MiB + 64 KiB`) (on `browser-live`: 4 MiB of bodies plus 1 MiB of URLs and headers, Section 8.2) | `S0`, `B1` | SEPARATE predicates: with `redirect_limit = 0`, the serialization at full claim; with `redirect_limit > 0`, the replayable body and headers at terminal completion or abort, and each hop's serialization once its hop can no longer send; and on abort, in both cases; but EVERY such release waits until no claimed unit that borrows that backing is outstanding (its last write call returned, or its lane retired), and abort releases only the credits of unclaimed UNITS at once, never a fraction of an indivisible backing |
-| Published head and outcome | handle | two result slots per stream handle (open result and terminal result), one per other handle; a REQUEST handle also has one `NetResponseHead`, retained PACKED in one buffer of at most 64 KiB that holds the status, the header bytes, and a 4 B offset per field (so the accepted header bytes are 64 KiB minus the offsets; the list-of-pairs form exists only in the caller's own memory after copy-out), whose credit is RESERVED from a per-domain-generation head pool of 1 MiB at `S0`, so at most 16 request handles with retained heads may be open at once (a further `net-request` fails with `ERR_LIMIT`); stream, flow, and admin handles draw no head credit | `S0` reservation | `net-close` or domain death |
-| Published bytes not yet read, and in-flight read buffers | handle | credit drawn from ONE per-domain-generation buffer pool of 2 MiB: at most 4 units (256 KiB) per handle. Credit is RESERVED before each transport read or BYOB pull (including the 1-byte end probe), TRANSFERRED to the published unit on publication (when a copy is unavoidable, both allocations are charged for its bounded duration), and RELEASED exactly once: a PUBLISHED unit's credit when `net-recv` consumes it or the handle is released; an UNPUBLISHED reservation's credit when its permit wins `ADMITTED -> ABANDONED` (Section 4.1; a DISPATCHED read keeps its backing and credit until it returns or is acknowledged detached, even across an abort, a `net-close`, or domain death, which do not wait for it: the cell stays charged to the retiring operation until then, so a replacement operation can never spend it early); a late completion of a cancelled read releases its credit without publishing; the transport is not read further until credit is available | before each read | by STATE: a PUBLISHED unit at `net-recv` consumption, handle release (`net-close`), or domain death, never by abort alone (published unread bytes stay readable after an invalidation, Section 4.2); an ADMITTED but unpublished reservation when its permit wins `ADMITTED -> ABANDONED`; a DISPATCHED read only on its return or acknowledged detach |
-| Flow staging buffer | `ConnRecord` | 65,536 B | `F5a` | after the claimed chunk's last write call returns (or its lane retires), or at abort once no `FsRead` into it is dispatched and no claimed chunk's write is outstanding (a dispatched `FsRead` keeps the buffer until it returns) |
-| Retained 3xx head | the operation | at most 64 KiB, held in the request handle's reserved head credit (the 3xx body is never retained; its connection and ledger charge are released at transport close) | when the 3xx head is authorized (head completion) | the next hop's `M1`, its publication as the final response, or the operation's cancellation or invalidation |
-| Handles (with their published results and unread published bytes) | caller | 128 per domain generation | `net-request`, `net-open`, `net-flow-export`, `net-admin` | `net-close` or domain death only |
-| Issued idempotency keys | caller | 64 per domain generation (oldest `PUBLISHED` entry evicted) | `F1b` reservation | eviction, domain death, reboot (a `RESERVED` entry is reverted by `net-close` in the SAME cancel section that sets `cancelled = 1` and runs the sanitized terminal publication, under `NetDeliveryGate` shared, the `OpRecord` barrier, and exclusive `NetSlotLock`; Section 4.1) |
-| UDP tuple-retirement tokens (native) | caller | 256 per interface, at most 64 per domain generation; one token is RESERVED when a `udp` endpoint or a DNS-over-UDP attempt is admitted, and every tuple moves through ONE state machine, `LIVE -> CLOSED_DRAINING -> HELD -> FREE`, the same for endpoints and DNS attempts: `CLOSED_DRAINING` at close (the token moves to the tuple, so a close never needs a free entry), `HELD` (the 2 s hold) only after a NO-LATER-EMISSION event for every TX post of the closed generation, and `FREE` 2 s later; a TX buffer's return is a no-later-emission event only on a frame driver QUALIFIED for completion-after-emission (Section 7.1, qualification (2)), and otherwise the hold starts after the driver's certified queue-drain bound past that return, or at interface retirement; the count of TX buffers is a BROKER-side bound, and device-internal queues are bounded only by that qualification; no new owner of the tuple is admitted before `FREE` (a DNS attempt rollover lets attempt 2 proceed while attempt 1's token drains independently); the LOCAL TUPLE itself is reserved atomically at admission in ONE per-interface tuple table shared by connected endpoints and DNS attempts (a draw that collides with a live tuple of either kind or a held tuple is redrawn, at most 16 draws, then `ERR_LIMIT`) | admission | at `FREE`; domain death keeps the tuple's state machine running until then |
-| ARP cache entries (native) | interface | 8 on `T1`, 256 on `T2` | a validated reply | TTL expiry, checked at every lookup and reclaimed by the periodic sweep; interface fence |
+- **NetCap slot:**
+  - **Owner:** holder
+  - **Bound:** 1,024 total; 128 OCCUPIED records per domain generation (live, and dead ones still pinned)
+  - **Created:** boot mint, `net-derive`
+  - **Released:** storage reclaimed once dead (burned, revoked, dropped, or owner generation dead) and no `ConnRecord`, `ResolveRecord`, or descendant references it
+- **`OpRecord` (including operations whose visible handle is already released but that are still retiring):**
+  - **Owner:** the operation
+  - **Bound:** an OPERATION pool separate from the visible handles: 256 per domain generation and 4,096 in total, charged from creation until internal retirement (a new operation fails with `ERR_LIMIT` when the pool is empty)
+  - **Created:** `S0` (or the call that creates the handle)
+  - **Released:** after `net-close` or domain death, once every worker, reservation, staged allocation, credit, and transport of the operation has retired or returned
+- **`ConnRecord` and its transport:**
+  - **Owner:** caller
+  - **Bound:** 4,096 total; `max_conns` per slot chain
+  - **Created:** `S4`, `F2`
+  - **Released:** state `CLOSING`, both tokens released, refunds done (`refunded` bit), transport closed and scrubbed (cleanup is CLAIMED by the section that moves the record to `CLOSING` when no token owner exists, otherwise by the last token owner to release, and EXECUTED by the broker loop outside every lock)
+- **`ResolveRecord` and its transport:**
+  - **Owner:** caller
+  - **Bound:** 2 per domain generation; 256 total
+  - **Created:** `S1`
+  - **Released:** after completion, failure, deadline, or invalidation, once its dispatch owner has returned, its transport is closed and scrubbed, and its slot reference is dropped
+- **Queued TX units:**
+  - **Owner:** `ConnRecord`
+  - **Bound:** 4 units (at most 256 KiB) per connection, COUNTING the one unit inside the adapter
+  - **Created:** `S8`, `F5b`
+  - **Released:** NOT at claim: a claimed unit keeps its backing and credit until its last write call returns (a 65,536 B unit takes two `acr-tls-write` calls, Section 6.2) or its lane retires; abort releases only unclaimed units
+- **Staged request bytes (`net-request`: the caller-body copy and the serialized message; `browser-live`: the body, the URL, and the headers):**
+  - **Owner:** caller
+  - **Bound:** at most `2 * max_req_bytes + 64 KiB` per request (the second 32 KiB being the retained caller headers when `redirect_limit > 0`; the next hop is serialized only after the previous hop's transport has RETIRED, so at most two body-sized copies ever coexist) (with `redirect_limit = 0` the caller-body copy is released as soon as serialization ends; with `redirect_limit > 0` the caller-body copy and the caller headers stay CHARGED until terminal completion or abort, because a same-origin 307 or 308 replays them, and while a next hop's serialization overlaps them both are charged; each hop's serialized message keeps its charge, for its FULL backing, until the last claimed unit that borrows it has had its last write call return or its lane retired, because units are views of that backing); 10 MiB per domain generation, which admits one maximum-size `4 MiB` request (`2 * 4 MiB + 64 KiB`) (on `browser-live`: 4 MiB of bodies plus 1 MiB of URLs and headers, Section 8.2)
+  - **Created:** `S0`, `B1`
+  - **Released:** SEPARATE predicates: with `redirect_limit = 0`, the serialization at full claim; with `redirect_limit > 0`, the replayable body and headers at terminal completion or abort, and each hop's serialization once its hop can no longer send; and on abort, in both cases; but EVERY such release waits until no claimed unit that borrows that backing is outstanding (its last write call returned, or its lane retired), and abort releases only the credits of unclaimed UNITS at once, never a fraction of an indivisible backing
+- **Published head and outcome:**
+  - **Owner:** handle
+  - **Bound:** two result slots per stream handle (open result and terminal result), one per other handle; a REQUEST handle also has one `NetResponseHead`, retained PACKED in one buffer of at most 64 KiB that holds the status, the header bytes, and a 4 B offset per field (so the accepted header bytes are 64 KiB minus the offsets; the list-of-pairs form exists only in the caller's own memory after copy-out), whose credit is RESERVED from a per-domain-generation head pool of 1 MiB at `S0`, so at most 16 request handles with retained heads may be open at once (a further `net-request` fails with `ERR_LIMIT`); stream, flow, and admin handles draw no head credit
+  - **Created:** `S0` reservation
+  - **Released:** `net-close` or domain death
+- **Published bytes not yet read, and in-flight read buffers:**
+  - **Owner:** handle
+  - **Bound:** credit drawn from ONE per-domain-generation buffer pool of 2 MiB: at most 4 units (256 KiB) per handle. Credit is RESERVED before each transport read or BYOB pull (including the 1-byte end probe), TRANSFERRED to the published unit on publication (when a copy is unavoidable, both allocations are charged for its bounded duration), and RELEASED exactly once: a PUBLISHED unit's credit when `net-recv` consumes it or the handle is released; an UNPUBLISHED reservation's credit when its permit wins `ADMITTED -> ABANDONED` (Section 4.1; a DISPATCHED read keeps its backing and credit until it returns or is acknowledged detached, even across an abort, a `net-close`, or domain death, which do not wait for it: the cell stays charged to the retiring operation until then, so a replacement operation can never spend it early); a late completion of a cancelled read releases its credit without publishing; the transport is not read further until credit is available
+  - **Created:** before each read
+  - **Released:** by STATE: a PUBLISHED unit at `net-recv` consumption, handle release (`net-close`), or domain death, never by abort alone (published unread bytes stay readable after an invalidation, Section 4.2); an ADMITTED but unpublished reservation when its permit wins `ADMITTED -> ABANDONED`; a DISPATCHED read only on its return or acknowledged detach
+- **Flow staging buffer:**
+  - **Owner:** `ConnRecord`
+  - **Bound:** 65,536 B
+  - **Created:** `F5a`
+  - **Released:** after the claimed chunk's last write call returns (or its lane retires), or at abort once no `FsRead` into it is dispatched and no claimed chunk's write is outstanding (a dispatched `FsRead` keeps the buffer until it returns)
+- **Retained 3xx head:**
+  - **Owner:** the operation
+  - **Bound:** at most 64 KiB, held in the request handle's reserved head credit (the 3xx body is never retained; its connection and ledger charge are released at transport close)
+  - **Created:** when the 3xx head is authorized (head completion)
+  - **Released:** the next hop's `M1`, its publication as the final response, or the operation's cancellation or invalidation
+- **Handles (with their published results and unread published bytes):**
+  - **Owner:** caller
+  - **Bound:** 128 per domain generation
+  - **Created:** `net-request`, `net-open`, `net-flow-export`, `net-admin`
+  - **Released:** `net-close` or domain death only
+- **Issued idempotency keys:**
+  - **Owner:** caller
+  - **Bound:** 64 per domain generation (oldest `PUBLISHED` entry evicted)
+  - **Created:** `F1b` reservation
+  - **Released:** eviction, domain death, reboot (a `RESERVED` entry is reverted by `net-close` in the SAME cancel section that sets `cancelled = 1` and runs the sanitized terminal publication, under `NetDeliveryGate` shared, the `OpRecord` barrier, and exclusive `NetSlotLock`; Section 4.1)
+- **UDP tuple-retirement tokens (native):**
+  - **Owner:** caller
+  - **Bound:** 256 per interface, at most 64 per domain generation; one token is RESERVED when a `udp` endpoint or a DNS-over-UDP attempt is admitted, and every tuple moves through ONE state machine, `LIVE -> CLOSED_DRAINING -> HELD -> FREE`, the same for endpoints and DNS attempts: `CLOSED_DRAINING` at close (the token moves to the tuple, so a close never needs a free entry), `HELD` (the 2 s hold) only after a NO-LATER-EMISSION event for every TX post of the closed generation, and `FREE` 2 s later; a TX buffer's return is a no-later-emission event only on a frame driver QUALIFIED for completion-after-emission (Section 7.1, qualification (2)), and otherwise the hold starts after the driver's certified queue-drain bound past that return, or at interface retirement; the count of TX buffers is a BROKER-side bound, and device-internal queues are bounded only by that qualification; no new owner of the tuple is admitted before `FREE` (a DNS attempt rollover lets attempt 2 proceed while attempt 1's token drains independently); the LOCAL TUPLE itself is reserved atomically at admission in ONE per-interface tuple table shared by connected endpoints and DNS attempts (a draw that collides with a live tuple of either kind or a held tuple is redrawn, at most 16 draws, then `ERR_LIMIT`)
+  - **Created:** admission
+  - **Released:** at `FREE`; domain death keeps the tuple's state machine running until then
+- **ARP cache entries (native):**
+  - **Owner:** interface
+  - **Bound:** 8 on `T1`, 256 on `T2`
+  - **Created:** a validated reply
+  - **Released:** TTL expiry, checked at every lookup and reclaimed by the periodic sweep; interface fence
 
 ### 4.7 Network Quarantine
 
@@ -1034,20 +1520,54 @@ The `net-*` calls are Tier-2 service calls (`docs/ALIEN-OS-API.md` Section 5.2) 
 
 Handles are kernel-issued pairs `(handle, handle_gen)` bound to the owning principal; a call on a handle whose owner, generation, or boot differs fails with `ERR_PERM` and reveals nothing about other domains' handles.
 
-| Call | Takes | Allowed when | Returns |
-| :--- | :--- | :--- | :--- |
-| `net-request(slot, url, method, headers, body, redirect_limit)` | an ENDPOINT slot with `REQUEST`; `0 <= redirect_limit <= max_redirects` (else `ERR_ARG`) | `https` or `http` | `(NetOutcome)`: `NetPending` with a request handle, or `NetErrClean` |
-| `net-open(slot, url)` | an ENDPOINT slot with `REQUEST` | `tcp` or `udp` (duplex TLS is deferred) | `(NetOutcome)`: `NetPending` with a stream handle, or `NetErrClean`; on `T1`, `NetOk` with the handle directly (Section 4.2) |
-| `net-flow-export(fs_obj_cap, slot, url, retry_of)` | an AlienFS picker `ObjectCap` and an ENDPOINT slot with `FLOW` | Section 4.4 | `(NetOutcome)`: `NetPending` with a poll-only flow handle, or `NetErrClean` |
-| `net-poll(handle)` | any owned handle | always | `(NetOutcome, NetResponseHead or nil)`: the published outcome (with `idem-key` and `status` for flows) and, for a request handle, the head once published |
-| `net-recv(handle, max)` | a request or stream handle the caller owns | always (published unread bytes first; then the terminal result or `eof`, returned again on every later call) | `(NetOutcome, bytes)` (Section 4.2); on `browser-live` one call copies at most ONE published unit (at most 64 KiB) directly into the pinned caller destination, never coalescing units into a larger intermediate allocation |
-| `net-send(handle, bytes)` | a stream handle the caller owns | `READY`, or a published terminal result (which it returns) | `(NetOutcome, bytes reserved)` |
-| `net-close(handle)` | any owned handle | always | `(NetOutcome)` (Section 4.2) |
-| `net-derive(slot, target_dom, spec)` | a slot the caller owns, with `META-GRANT` | Section 4.6 | `(NetOutcome, child slot ID)` (in v1 the target is the caller itself; a cross-principal target is `ERR_NOSYS`, Section 4.6) |
-| `net-revoke(slot)` | any slot ID | `os-net-revoke-allowed-core` (owner, ancestor holder with `META-REVOKE`, or supervisor), evaluated in ONE guarded lookup under `NetDeliveryGate` shared and exclusive `NetSlotLock` that checks the caller's live `(boot_id, dom_id, domain_gen)` and that predicate BEFORE any target-dependent result is formed | `(NetOutcome)`: `NetOk`, or one uniform `NetErrClean(ERR_RIGHTS)` for an unrelated caller and for an unknown or stale slot ID |
-| `net-drop(slot)` | a slot the caller owns | the `S0` ownership lookup (Section 4.3), under `NetDeliveryGate` shared and exclusive `NetSlotLock` | `(NetOutcome)`: `NetOk` (bumps `slot_epoch`), or one uniform `NetErrClean(ERR_RIGHTS)` for a foreign, stale, or unknown slot ID |
-| `net-admin(op, args)` | a `NET-ADMIN` slot; `op` in `{kill, quiesce, resume}` (`resume` only where HW-HAL qualifies re-initialization; `reset` returns `ERR_NOSYS`; on `host`, `browser-live`, and `mock`, whose pseudo-interface has no physical lifecycle, `quiesce` and `resume` are refused with `ERR_NOSYS` before admission, while `kill` stays available) | `kernel` or `init` only | `(NetOutcome)`: `kill` completes at once; `quiesce` and `resume` return `NetPending` with an admin handle (outcomes and commitment points in Section 7.5); on `T1`, `quiesce` returns its completion result synchronously |
-| `net-listen`, `net-accept` | any | never in v1 | `ERR_NOSYS` |
+- **`net-request(slot, url, method, headers, body, redirect_limit)`:**
+  - **Takes:** an ENDPOINT slot with `REQUEST`; `0 <= redirect_limit <= max_redirects` (else `ERR_ARG`)
+  - **Allowed when:** `https` or `http`
+  - **Returns:** `(NetOutcome)`: `NetPending` with a request handle, or `NetErrClean`
+- **`net-open(slot, url)`:**
+  - **Takes:** an ENDPOINT slot with `REQUEST`
+  - **Allowed when:** `tcp` or `udp` (duplex TLS is deferred)
+  - **Returns:** `(NetOutcome)`: `NetPending` with a stream handle, or `NetErrClean`; on `T1`, `NetOk` with the handle directly (Section 4.2)
+- **`net-flow-export(fs_obj_cap, slot, url, retry_of)`:**
+  - **Takes:** an AlienFS picker `ObjectCap` and an ENDPOINT slot with `FLOW`
+  - **Allowed when:** Section 4.4
+  - **Returns:** `(NetOutcome)`: `NetPending` with a poll-only flow handle, or `NetErrClean`
+- **`net-poll(handle)`:**
+  - **Takes:** any owned handle
+  - **Allowed when:** always
+  - **Returns:** `(NetOutcome, NetResponseHead or nil)`: the published outcome (with `idem-key` and `status` for flows) and, for a request handle, the head once published
+- **`net-recv(handle, max)`:**
+  - **Takes:** a request or stream handle the caller owns
+  - **Allowed when:** always (published unread bytes first; then the terminal result or `eof`, returned again on every later call)
+  - **Returns:** `(NetOutcome, bytes)` (Section 4.2); on `browser-live` one call copies at most ONE published unit (at most 64 KiB) directly into the pinned caller destination, never coalescing units into a larger intermediate allocation
+- **`net-send(handle, bytes)`:**
+  - **Takes:** a stream handle the caller owns
+  - **Allowed when:** `READY`, or a published terminal result (which it returns)
+  - **Returns:** `(NetOutcome, bytes reserved)`
+- **`net-close(handle)`:**
+  - **Takes:** any owned handle
+  - **Allowed when:** always
+  - **Returns:** `(NetOutcome)` (Section 4.2)
+- **`net-derive(slot, target_dom, spec)`:**
+  - **Takes:** a slot the caller owns, with `META-GRANT`
+  - **Allowed when:** Section 4.6
+  - **Returns:** `(NetOutcome, child slot ID)` (in v1 the target is the caller itself; a cross-principal target is `ERR_NOSYS`, Section 4.6)
+- **`net-revoke(slot)`:**
+  - **Takes:** any slot ID
+  - **Allowed when:** `os-net-revoke-allowed-core` (owner, ancestor holder with `META-REVOKE`, or supervisor), evaluated in ONE guarded lookup under `NetDeliveryGate` shared and exclusive `NetSlotLock` that checks the caller's live `(boot_id, dom_id, domain_gen)` and that predicate BEFORE any target-dependent result is formed
+  - **Returns:** `(NetOutcome)`: `NetOk`, or one uniform `NetErrClean(ERR_RIGHTS)` for an unrelated caller and for an unknown or stale slot ID
+- **`net-drop(slot)`:**
+  - **Takes:** a slot the caller owns
+  - **Allowed when:** the `S0` ownership lookup (Section 4.3), under `NetDeliveryGate` shared and exclusive `NetSlotLock`
+  - **Returns:** `(NetOutcome)`: `NetOk` (bumps `slot_epoch`), or one uniform `NetErrClean(ERR_RIGHTS)` for a foreign, stale, or unknown slot ID
+- **`net-admin(op, args)`:**
+  - **Takes:** a `NET-ADMIN` slot; `op` in `{kill, quiesce, resume}` (`resume` only where HW-HAL qualifies re-initialization; `reset` returns `ERR_NOSYS`; on `host`, `browser-live`, and `mock`, whose pseudo-interface has no physical lifecycle, `quiesce` and `resume` are refused with `ERR_NOSYS` before admission, while `kill` stays available)
+  - **Allowed when:** `kernel` or `init` only
+  - **Returns:** `(NetOutcome)`: `kill` completes at once; `quiesce` and `resume` return `NetPending` with an admin handle (outcomes and commitment points in Section 7.5); on `T1`, `quiesce` returns its completion result synchronously
+- **`net-listen`, `net-accept`:**
+  - **Takes:** any
+  - **Allowed when:** never in v1
+  - **Returns:** `ERR_NOSYS`
 
 A slot ID or handle passed to another domain over IPC is useless to it: every root requires `cap_owner = caller_dom` and `cap_gen = caller_gen`; delegation exists only through `net-derive`, which in v1 derives only to the caller itself (Section 4.6).
 
@@ -1076,12 +1596,10 @@ A slot ID or handle passed to another domain over IPC is useless to it: every ro
 - **Resolver bootstrap**: only the certified bootstrap addresses are dialed, with no recursive bootstrap, no system resolver, and no fallback to another resolver. DoH (mode 1): `POST` of `application/dns-message` to `https://<host>:<port><path>` with `Connection: close`, over a TLS connection checked with the resolver row's `tls_mode`, `kex_policy`, and pin set (including `K15`); any 3xx fails (no resolver redirects); the response must be `200` with `Content-Type: application/dns-message` exactly and a body of at most 4,096 B. DNS over UDP (mode 2, every native backend: `T2` native, `native-vmm`, and `T3-HW`, the same matrix as validators `V11` and `V12`; on-link LAN resolvers only): port 53, random 16-bit ID and random source port from the entropy module, answers accepted only from `(resolver literal, 53)` on the recorded interface and at most `min(1,232, MTU - 28)` B, `TC = 1` fails (no TCP fallback in v1).
 - **Resolution records**: every query is a `ResolveRecord` of the requesting principal (Section 4.1): created at `S1` (at most 2 in flight per domain generation, 256 in total), claimed at `H-DNS`, and carried out on the record's OWN fresh transport: for DoH a new TLS connection to the first bootstrap literal that passes the Section 5.4 rules for the resolver row (no resolver connection is shared, pooled, or kept open); for DNS over UDP a fresh tuple with a random source port PER ATTEMPT (the DoH transport is pinned for the record, a UDP tuple for its attempt; Section 4.1). The resolver row is the authority for the bootstrap dial (the requesting grant's `resolver_id` names it), resolver transports are charged to the domain's resolver budget and never to `max_conns`, and no queued work can outlive the authority that created it. Phases and deadlines (each phase starts only after a fresh `H-DNS` claim that re-checks the record's liveness, the slot, the quarantine predicate, and on native `ifc_up` and the recorded `ifc_epoch`, and only if the record's admission budget of 5 s since `S1` is not exhausted). Each record has ONE phase owner at a time, and every phase has an ABSOLUTE deadline: when it passes, the owner stops dispatching (it never calls `acr-tls-read` with a zero timeout), the phase ends with `ERR_NET_TIMEOUT`, and any completion that arrives later is discarded. A `nil` from `acr_tls` that does not identify a timeout is reported as the generic `ERR_NET_RESET`. Every bound below is derived from the real `acr_tls` budgets: `acr-tcp-connect` and the handshake reads share `'timeout-ms`; the ClientHello is written by `tls-write-record` with a fixed 10 s timeout; the client's final flight is up to two writes of 10 s each (an empty `Certificate` when the server sent `CertificateRequest`, then `Finished`); every `acr-tls-write` call carries at most 49,152 B (three records), so even with an owed KeyUpdate it is one flush of at most 10 s; and an `acr-tls-read` call is dispatched only while at least 1 ms of the phase remains, with exactly the remaining time as its timeout, and its completion is accepted only after a fresh check that the phase is still current, so a phase deadline holds however many records the response spans.
 
-| Phase (claimed) | Worst case |
-| :--- | :--- |
-| DoH connect and handshake | `'timeout-ms = 5000` for connect and reads, plus 10 s (ClientHello) and 20 s (final flight): at most 35 s |
-| DoH request write (head plus query, at most 1,536 B) | one `acr-tls-write`, at most 10 s |
-| DoH response read | a 5 s phase deadline across every `acr-tls-read` call |
-| UDP attempt | ONE combined absolute deadline of 1 s covering a cold ARP (Section 4.1), the query post, and the reply; a second attempt is a new claim, charged to the query rate limit |
+- **DoH connect and handshake:** `'timeout-ms = 5000` for connect and reads, plus 10 s (ClientHello) and 20 s (final flight): at most 35 s
+- **DoH request write (head plus query, at most 1,536 B):** one `acr-tls-write`, at most 10 s
+- **DoH response read:** a 5 s phase deadline across every `acr-tls-read` call
+- **UDP attempt:** ONE combined absolute deadline of 1 s covering a cold ARP (Section 4.1), the query post, and the reply; a second attempt is a new claim, charged to the query rate limit
 
 Closing a record is CLEANUP under its own cleanup permit, not a claimed phase: `acr-tls-close-scrub` runs without any authority check whenever the record ends, and its `close_notify` flush takes at most 10 s. The worst-case retirement bound of one DoH record, from its first claim until its transport is closed, is therefore `35 + 10 + 5 + 10 = 60 s` of configured socket-wait budgets (a conservative sum, not a hard elapsed deadline: `acr_tls` rounds the remaining time to milliseconds and may finish non-blocking work on already-buffered records after its wait ends); it excludes scheduling delay and local CPU work (certificate path validation, ML-KEM), which `anet-5` measures and reports. The admission budget only stops NEW phases; the latest phase can therefore start just before 5 s and still run its full budget. A deadline ends the record through successor (4) below (a sanitized `ERR_NET_TIMEOUT` submission before `CLOSING`), with ONE exception: the first eligible UDP attempt timeout moves to attempt 2 instead. A reply is ELIGIBLE only after its attempt generation's checked query post has consumed that attempt's post permit (a matching datagram delivered earlier, for example during a cold ARP, does not settle the attempt). Replies to a retired UDP attempt or record, and replies that arrive on a later tuple reusing the same source port, are matched by attempt identity, ID, and question and otherwise dropped; source ports are not reused within 2 s of an attempt's retirement. The attempt identity is LOCAL: it rejects stale queued work and completions inside the broker, while on the wire a reply delayed beyond the 2 s hold that matches a reused tuple, ID, and question cannot be told apart, a stated residual bounded by the random 16-bit ID and the random source port.
 - **Source tickets and terminal transitions**: a resolver's successful answers are PRIVATE to the requesting operation: they are never published and never merged by themselves; using them adds `RESOLVER` to the operation's dependency set (Section 4.1), so every later published outcome carries the ingress classification. Every answer (from a record or from the cache) carries an immutable SOURCE TICKET `(resolver_id, record generation, ifc_id, ifc_epoch)` (`ifc_id = 0`, `ifc_epoch = 1` on `host`) that travels with every copy until its last use; the ticket is VALID while `ifc_up[ifc_id]` holds with that `ifc_epoch` (the record generation is kept for provenance only, so a cache hit stays valid after its record retired), and it is re-checked under `NetDeliveryGate` at every commit that consumes the answer (`S3`, `S4`), independently of the destination's route, so an answer learned through a fenced interface is never used after the fence. The successors of a record's phase are, under the phase's guards (every terminal choice goes through the operation's OUTCOME SELECTOR of Section 4.1, which also decides whether a retained redirect head takes precedence): (1) COMPLETION with answers: hand them privately to the operation, then the record becomes `CLOSING`; (2) completion with a failure (`NXDOMAIN`, a protocol or TLS failure): SUBMIT the resolver-derived outcome to the selector, then `CLOSING`; (3) the next phase's `H-DNS` is DENIED (revocation, lease, quarantine, interface, eligibility): submit the matching broker-generated outcome, then `CLOSING`; (4) for DNS over UDP, `ATTEMPT_1_TIMEOUT -> RETIRE_ATTEMPT_1 -> CLAIM_ATTEMPT_2` (the rollover section of Section 4.1, with the record staying `ACTIVE`); attempt 2 has its own fresh query ID, source port, tuple, deadline, and token, and a late reply to attempt 1 is dropped. In EVERY rollover outcome attempt 1 is retired exactly once and ONE result goes through the operation selector; when attempt 2 cannot be claimed, no attempt-2 post permit is issued and the result is chosen by CAUSE: the admission budget elapsed, `NetErrClean` with `ERR_NET_TIMEOUT`; exhausted rate-limit credit, no free retirement token, or 16 colliding draws, `ERR_LIMIT`; an authority denial at its `H-DNS` (revocation, lease, quarantine, interface, eligibility), the matching broker-generated outcome of successor (3); and whenever the admission budget passes while no phase is running or a DoH phase deadline passes, `ERR_NET_TIMEOUT` as a sanitized outcome, then `CLOSING`; (5) the completion of a phase finds `source-live` false: discard its private result and submit the broker-generated outcome; (6) `net-close`: the sanitized cancellation. Each record retires exactly once, after its successor; a FIRST attempt that finds no free retirement token fails with `ERR_LIMIT` before its claim (a second attempt follows successor (4)). The 60 s figure above is a socket-wait budget, not an elapsed-time bound on retirement.
@@ -1216,14 +1734,24 @@ WSS and ALNR-TLS need two independent TLS lanes with lane retirement, prompt Key
 - **ICMPv4**: echo replies at most 10 per second (kernel control frames, Section 4.1), and only to a source that is an on-link unicast address of the receiving interface's prefix, does not classify `ZONE-DENY`, and arrived from a unicast source hardware address (a frame with a multicast or broadcast source address is dropped); every other type, including Destination Unreachable and redirects, is dropped (there is no native TCP to inform, and UDP datagrams are at most `MTU - 28` B with DF set).
 - **UDP**: `8 <= length <= total_len - 20`; a non-zero checksum must verify over the pseudo-header; a zero checksum is dropped; a computed transmit checksum of `0` is sent as `0xffff`; each datagram is at most `MTU - 28` B and is exactly one reservation unit, while `max_req_bytes` and `max_resp_bytes` are cumulative per endpoint like every other ledger; empty datagrams are never sent (`chunk-len >= 1`) and received empty datagrams are dropped; connected endpoints deliver only datagrams that match the full tuple of Section 4.8. On `T1` (crypto-free, no entropy module), and on any native backend whose entropy module is absent (which then admits at most 4 `udp` endpoints, refusing a fifth with `ERR_LIMIT` before its commit), local ports are deterministic on every board: endpoint `i` (`0..3`) owns the DISJOINT range `49152 + 4096 * i .. 49152 + 4096 * i + 4095` and opens the next port of its own range after the previous one, skipping any port whose tuple is live; `T1` requires its frame driver to be qualified for completion-after-emission or a certified drain bound (Section 7.1), and its endpoint index keeps ONE conservative `next_open_not_before` deadline that later events can only move LATER, never earlier: every close and every TX completion of a closed generation sets it to at least that event's time plus the certified drain bound plus 2 s, so no port of the index (each port recurs only on its own index) is reused before its last possible emission plus the hold, and an open of the index before `next_open_not_before` fails with `ERR_LIMIT` (the 8 B word `next_open_not_before` of the endpoint record; the port cursor and that deadline survive the endpoint's release, and the deadline is a 64-bit boot-relative millisecond value, so it never wraps); if no port is usable the open fails with `ERR_LIMIT`. Local generations do not authenticate a datagram delayed on the wire beyond the hold, a stated residual; a LAN attacker can spoof datagrams from a peer's address and port, which is inherent to unauthenticated UDP and a stated residual. On `T1` the private RX buffer holds at most ONE received datagram, bound to its endpoint's index AND generation (a close or reopen of the endpoint drops it): it stays there until the matching endpoint's `net-recv` copies it out (or until 100 ms pass, after which it is dropped), and while it is occupied no further RX completion is accepted, so the device's three-entry RX ring is the only queue; `net-recv` with a buffer smaller than the datagram returns `NetErrCall(ERR_SIZE)` and KEEPS it (until a successful receive or the 100 ms hold expires). A `T1` `net-send` is ONE synchronous transaction. Step 0 runs at trap entry, before the endpoint or the ARP cache is touched, and takes precedence over everything else, including a stored terminal result; steps 1 to 5 hold, from step 1 through the commit or the failure, `NetDeliveryGate` shared, the endpoint's barrier, `NetSlotLock` shared, `DomainProvLock[dom]`, and `IfcQueueLock` (ranks 5, 6, 7, 8, 9, acquired in that order; trivially on a single-core board), and use ONE `now_ms` reading. Every failure result of steps 1 to 5 is merged by the accumulated set as it stands at that step (`K17`), and INVALIDATION TAKES PRECEDENCE over every nonterminal result: one guarded DIRECT-RESULT SELECTOR re-checks the full `ESTABLISHED` permit (re-reading the quarantine pending latch, which another shared-gate holder may have set after step 1) immediately before ANY `NetErrCall` of steps 2 and 3, and before every `net-recv` result (a successful copy-out, the `pending` result, and the undersize-receive `NetErrCall(ERR_SIZE)`), is selected, and if it fails the endpoint is FINALIZED as in step 1 instead. A step-0 refusal is a trap-level argument failure, depends only on the caller's own arguments, and publishes nothing:
 
-| Step | Action | On failure |
-| :--- | :--- | :--- |
-| 0 | IMMUTABLE INPUT and shape: the payload lies in caller-private memory that is neither shared with another principal nor device-backed and is frozen (on a multi-core board the trap layer completed and acknowledged the write-freeze before this step; Section 2.5), and `1 <= len <= MTU - 28` | a trap-level `ERR_ARG` (rolled back by `os-trap`, Section 4.9); nothing was touched |
-| 1 | RESULT SELECTION: a stored terminal result is selected; otherwise the `ESTABLISHED` permit (`READY`, `source-live`, quarantine predicate `0`, live interface) is evaluated, reserving nothing | a stored result is returned; a failing permit FINALIZES the endpoint: it becomes `CLOSING` and the call stores its compact terminal result (`NetErrReset` if no unit was ever claimed, else `NetErrIndeterminate`, with the allowlisted code; the FIXED non-merging `quarantined` result of Section 4.1 if the merge fails) and returns it, never `NetErrCall` |
-| 2 | the `S8` check on the live tuple: `os-net-tx-chunk-ok` and AlienFS `os-acc-check-egress` with sink `16`, charging nothing | the payload ledger relation alone failing (`os-net-chunk-admit`): `NetErrCall(ERR_QUOTA)`; any other failure: `NetErrCall(ERR_RIGHTS)` |
-| 3 | the ARP LOOKUP for the next hop, which adds `PEER` to the set whether it hits or misses and whether or not a request is sent (the cache's state is peer-derived); on a HIT, RESERVE a free TX buffer and its post credit for the datagram | Every `NetErrCall` here goes through the direct-result selector above and is merged by the set (now containing `PEER`). On a HIT with no free TX buffer or credit: `NetErrCall(ERR_LIMIT)`. On a MISS: only if BOTH the 10 per second rate credit and a free TX buffer with its post credit are available, the ARP request is built and posted through the checked-emission primitive (Section 4.1), and its result decides: `posted` (the request's buffer and credit stay charged until its TX completion) gives `NetErrCall(ERR_LIMIT)`; `invalidated` releases the unused buffer and credit and FINALIZES the endpoint as in step 1; without both credits no request is sent and the call returns `NetErrCall(ERR_LIMIT)` |
-| 4 | charge the payload ledger (ticket) and PREPARE the direct result's merge over the set | a merge preparation that fails emits nothing, releases everything, and finalizes as in step 1 |
-| 5 | checked post (the checked-emission primitive of Section 4.1, which here can only return `posted` or `invalidated`, since the credit was reserved at step 3): assemble the Ethernet, IPv4, and UDP headers in the 64 B private header scratch, then re-check the FULL `ESTABLISHED` permit after the post credit was obtained and before the first driver-visible write (re-reading the mutable quarantine pending latch, with the same `now_ms`) and that the queue is live for the endpoint's `ifc_epoch`, write the headers and the payload into the reserved DMA buffer, post it, COMMIT the prepared merge (applied under the `DomainProvLock[dom]` held since step 1, so no concurrent merge is lost), and return `NetOk` | a refused re-check or post is the NO-COMMIT edge: the prepared merge is discarded, the DMA bytes are unchanged, the buffer, credit, and ticket are released, and the call finalizes as in step 1 |
+- **0:**
+  - **Action:** IMMUTABLE INPUT and shape: the payload lies in caller-private memory that is neither shared with another principal nor device-backed and is frozen (on a multi-core board the trap layer completed and acknowledged the write-freeze before this step; Section 2.5), and `1 <= len <= MTU - 28`
+  - **On failure:** a trap-level `ERR_ARG` (rolled back by `os-trap`, Section 4.9); nothing was touched
+- **1:**
+  - **Action:** RESULT SELECTION: a stored terminal result is selected; otherwise the `ESTABLISHED` permit (`READY`, `source-live`, quarantine predicate `0`, live interface) is evaluated, reserving nothing
+  - **On failure:** a stored result is returned; a failing permit FINALIZES the endpoint: it becomes `CLOSING` and the call stores its compact terminal result (`NetErrReset` if no unit was ever claimed, else `NetErrIndeterminate`, with the allowlisted code; the FIXED non-merging `quarantined` result of Section 4.1 if the merge fails) and returns it, never `NetErrCall`
+- **2:**
+  - **Action:** the `S8` check on the live tuple: `os-net-tx-chunk-ok` and AlienFS `os-acc-check-egress` with sink `16`, charging nothing
+  - **On failure:** the payload ledger relation alone failing (`os-net-chunk-admit`): `NetErrCall(ERR_QUOTA)`; any other failure: `NetErrCall(ERR_RIGHTS)`
+- **3:**
+  - **Action:** the ARP LOOKUP for the next hop, which adds `PEER` to the set whether it hits or misses and whether or not a request is sent (the cache's state is peer-derived); on a HIT, RESERVE a free TX buffer and its post credit for the datagram
+  - **On failure:** Every `NetErrCall` here goes through the direct-result selector above and is merged by the set (now containing `PEER`). On a HIT with no free TX buffer or credit: `NetErrCall(ERR_LIMIT)`. On a MISS: only if BOTH the 10 per second rate credit and a free TX buffer with its post credit are available, the ARP request is built and posted through the checked-emission primitive (Section 4.1), and its result decides: `posted` (the request's buffer and credit stay charged until its TX completion) gives `NetErrCall(ERR_LIMIT)`; `invalidated` releases the unused buffer and credit and FINALIZES the endpoint as in step 1; without both credits no request is sent and the call returns `NetErrCall(ERR_LIMIT)`
+- **4:**
+  - **Action:** charge the payload ledger (ticket) and PREPARE the direct result's merge over the set
+  - **On failure:** a merge preparation that fails emits nothing, releases everything, and finalizes as in step 1
+- **5:**
+  - **Action:** checked post (the checked-emission primitive of Section 4.1, which here can only return `posted` or `invalidated`, since the credit was reserved at step 3): assemble the Ethernet, IPv4, and UDP headers in the 64 B private header scratch, then re-check the FULL `ESTABLISHED` permit after the post credit was obtained and before the first driver-visible write (re-reading the mutable quarantine pending latch, with the same `now_ms`) and that the queue is live for the endpoint's `ifc_epoch`, write the headers and the payload into the reserved DMA buffer, post it, COMMIT the prepared merge (applied under the `DomainProvLock[dom]` held since step 1, so no concurrent merge is lost), and return `NetOk`
+  - **On failure:** a refused re-check or post is the NO-COMMIT edge: the prepared merge is discarded, the DMA bytes are unchanged, the buffer, credit, and ticket are released, and the call finalizes as in step 1
 
 Every `T1` call runs step 1 as its RESULT SELECTION (a helper, not an early return): `net-send`, `net-recv`, and `net-poll` return the selected result (on `T1`, unlike other backends, `net-poll` may therefore FINALIZE an invalidation: it stores the terminal result and applies its merge); `net-close` selects the result the same way (or, on a live endpoint, the Section 4.2 close result: `NetOk` when no claimed unit is outstanding, else the sanitized cancellation), then in the same transaction sets `cancelled = 1`, drops the endpoint's private RX hold, refunds its unused ledgers, releases the handle, and returns the result; the endpoint INDEX is reused only after every TX post of its generation has completed or the interface has retired (the outstanding-post count of Appendix A.6), and a second `net-close` of the released handle fails at the trap level with `ERR_PERM`, like every foreign or stale handle (Section 4.9). An invalidated endpoint (revocation, lease expiry, quarantine, interface fault) is therefore finalized by the first call that observes it, with no broker loop. `NetErrCall` means the endpoint operation continues: no reservation, charge, or milestone of the endpoint remains, and the only state it leaves is a `PEER` addition, an applied merge, and, for an ARP miss whose request was posted, that request's TX buffer and credit, charged to the INTERFACE (not to the endpoint's outstanding-post count) until its completion, with the rate credit consumed; a request that was not sent consumes no rate credit. TX credit is bound to the endpoint generation, and an endpoint index is not reused until every post of its previous generation has completed or the interface has retired. This is `T1`'s named exception to the general rule that a complete frame is first built in broker-private memory (Section 7.1). The `T1` RX hold is PRIVATE until a successful `net-recv`, which copies and publishes the datagram in one guarded receive transaction (an undersize buffer returns `NetErrCall(ERR_SIZE)`, merged with `PEER` because it reveals the datagram's size, and leaves the datagram and its ledger unchanged). `T1` keeps its own deterministic tuple hold (the endpoint index's monotone `next_open_not_before` deadline) instead of the general retirement-token table of Section 4.6. The `T1` driver loop's 60 s timer only RECLAIMS expired ARP entries; their use is bounded by the lookup-time expiry check above. The wrap-safe 32-bit comparisons assume a bounded service gap, which is checked on the FULL-WIDTH clock: the loop keeps its last service time as one 64-bit boot-relative reading (the clock the port hold already uses), and a reading more than `2^30` ms after it is a CLOCK DISCONTINUITY; EVERY `T1` timer comparison (an ARP lookup, the RX-hold check, the port hold, the rate window) first runs this check and, on a discontinuity, flushes the ARP cache and the RX hold and EXPIRES both rate windows (ARP requests and ICMP echo replies) before comparing.
 
@@ -1253,22 +1781,62 @@ Native TCP is not part of v1: validator `V11` admits only `scheme_mask = 32` (`u
 
 Triggers: CPU fault in the driver (`#GP`, `#PF`), a ring-invariant violation, a missed 500 ms watchdog, a HW-HAL fault request, or a planned teardown (`net-quiesce`, Section 7.5). **Lifecycle state machine** (per interface, changed only under exclusive `NetDeliveryGate`): `UP -> FENCING` (the step-1 fence, which issues a fresh LIFECYCLE TICKET bound to the new `ifc_epoch` and records the cause: fault or planned) `-> DOWN` (steps 2 to 6 done; the device is relinquished) `-> STARTING` (a ONE-SHOT compare-and-set, taken by the automatic recovery after a fault or by exactly one authorized `net-resume` after a quiesce; a second claimant fails with `ERR_STATE`) `-> UP` (publication), and `DEAD` from any state when the device cannot be retired. Further edges: `STARTING -> DOWN` when the `STARTING` owner abandons its start (its resume was cancelled or its admin slot revoked, or hardware initialization failed) after it has confirmed the retirement of everything it created (`DEAD` if it cannot); `STARTING -> FENCING` when a new fault or a planned quiesce arrives during a start (the new fence supersedes the start's ticket, and the old owner retires what it created before relinquishing the device); and a quiesce of an interface already `DOWN` after a fault marks it planned, which cancels its automatic recovery. Exactly one worker owns the physical device at a time: the ticket holder; a replacement never touches the device until the previous owner has relinquished it (it waits for that OUTSIDE every AlienNet lock); acknowledgments, provisional driver resources, and publication carry the ticket, and a worker whose ticket was superseded retires what it created instead of publishing it. A planned quiesce supersedes an automatic recovery. The quiesce fence re-checks the admin slot (`os-net-admin-allowed-core` under `NetSlotLock` shared) and its operation (the `OpRecord` barrier) at the fence itself, and after the fence the teardown is not cancellable by `net-close` of the admin handle. **HW-HAL fault join** (HW-HAL v1.6 Section 7.7): HW-HAL masks the device and denies admission, sends the broker a fault request, and waits for the broker's epoch-retirement acknowledgment (sent after step 1) before handing the device back; the broker never takes a HW-HAL lock, and lent buffers return `fenced` or `lost`.
 
-| From | Event | To | Who acts |
-| :--- | :--- | :--- | :--- |
-| `UP` | fault, HW-HAL fault request, or planned quiesce | `FENCING` (new ticket; cause recorded) | the fence owner runs steps 1 to 6 |
-| `FENCING` | steps 2 to 6 confirmed | `DOWN` (the recorded cause) | the fence owner relinquishes the device |
-| `FENCING` | any retirement acknowledgment cannot be confirmed (handler or worker drain, stop, or unmap) | `DEAD` | pages stay pinned and excluded for the boot; network quarantine is entered and a joined quiesce returns `device_dead` |
-| `FENCING` (planned) | fault | `FENCING` (planned) | the fault is ABSORBED: the running fence already retires the device and continues unchanged to `DOWN` (planned), so no automatic recovery follows; the quiesce completes with its own outcome; an absorbed HW-HAL fault request is acknowledged with the running fence's epoch retirement, since step 1 has already happened |
-| `FENCING` (planned) or `DOWN` (planned) | planned quiesce | unchanged | a second quiesce joins the running fence as a passive waiter, or completes at once with `NetOk` on `DOWN` (planned) (Section 7.5) |
-| `DEAD` | planned quiesce or `net-resume` | `DEAD` | none: both are fresh refusals, `NetErrClean(ERR_STATE)` (the quiesce's with `code = "device_dead"`; Section 7.5) |
-| `DOWN` (fault) | automatic recovery wins the compare-and-set | `STARTING` (new ticket) | the recovery worker owns the device |
-| `DOWN` (planned) | an authorized `net-resume` wins the compare-and-set | `STARTING` (new ticket) | the resume worker owns the device |
-| `DOWN` (fault) | planned quiesce | `DOWN` (planned) | none: the device is already retired; the automatic recovery is cancelled and the quiesce completes at once |
-| `FENCING` (fault) | planned quiesce | `FENCING` (planned) | the quiesce JOINS the existing fence: under exclusive `NetDeliveryGate` it re-checks its admin slot and operation and converts the fence's cause to planned, so the fence ends in `DOWN` (planned) and no automatic recovery follows; no second device owner is created; if the joined fence ends `DEAD`, the quiesce returns `NetErrReset` with `code = "device_dead"` |
-| `STARTING` | publication passes (ticket current, network `NORMAL`, admin checks for a resume) | `UP` | the starter |
-| `STARTING` | the starter abandons (resume cancelled or its slot revoked, or initialization failed) | `DOWN` (same cause) after the starter confirms the retirement of what it created; `DEAD` if it cannot | the starter |
-| `STARTING` | fault or planned quiesce | `FENCING` (new ticket) | step 1 runs EXACTLY ONCE, in this superseding transition (one epoch bump, the new ticket); the superseded starter retires its partial start and relinquishes; the new fence owner waits for that outside every AlienNet lock and then RESUMES at step 2 (or the corresponding HW-HAL join) with that same ticket and epoch; if the starter cannot confirm its retirement, the interface becomes `DEAD` |
-| any | second claimant of `STARTING`; stale ticket at publication | unchanged | the claimant fails with `ERR_STATE`; a stale worker retires what it created |
+- **`UP`:**
+  - **Event:** fault, HW-HAL fault request, or planned quiesce
+  - **To:** `FENCING` (new ticket; cause recorded)
+  - **Who acts:** the fence owner runs steps 1 to 6
+- **`FENCING`:**
+  - **Event:** steps 2 to 6 confirmed
+  - **To:** `DOWN` (the recorded cause)
+  - **Who acts:** the fence owner relinquishes the device
+- **`FENCING`:**
+  - **Event:** any retirement acknowledgment cannot be confirmed (handler or worker drain, stop, or unmap)
+  - **To:** `DEAD`
+  - **Who acts:** pages stay pinned and excluded for the boot; network quarantine is entered and a joined quiesce returns `device_dead`
+- **`FENCING` (planned):**
+  - **Event:** fault
+  - **To:** `FENCING` (planned)
+  - **Who acts:** the fault is ABSORBED: the running fence already retires the device and continues unchanged to `DOWN` (planned), so no automatic recovery follows; the quiesce completes with its own outcome; an absorbed HW-HAL fault request is acknowledged with the running fence's epoch retirement, since step 1 has already happened
+- **`FENCING` (planned) or `DOWN` (planned):**
+  - **Event:** planned quiesce
+  - **To:** unchanged
+  - **Who acts:** a second quiesce joins the running fence as a passive waiter, or completes at once with `NetOk` on `DOWN` (planned) (Section 7.5)
+- **`DEAD`:**
+  - **Event:** planned quiesce or `net-resume`
+  - **To:** `DEAD`
+  - **Who acts:** none: both are fresh refusals, `NetErrClean(ERR_STATE)` (the quiesce's with `code = "device_dead"`; Section 7.5)
+- **`DOWN` (fault):**
+  - **Event:** automatic recovery wins the compare-and-set
+  - **To:** `STARTING` (new ticket)
+  - **Who acts:** the recovery worker owns the device
+- **`DOWN` (planned):**
+  - **Event:** an authorized `net-resume` wins the compare-and-set
+  - **To:** `STARTING` (new ticket)
+  - **Who acts:** the resume worker owns the device
+- **`DOWN` (fault):**
+  - **Event:** planned quiesce
+  - **To:** `DOWN` (planned)
+  - **Who acts:** none: the device is already retired; the automatic recovery is cancelled and the quiesce completes at once
+- **`FENCING` (fault):**
+  - **Event:** planned quiesce
+  - **To:** `FENCING` (planned)
+  - **Who acts:** the quiesce JOINS the existing fence: under exclusive `NetDeliveryGate` it re-checks its admin slot and operation and converts the fence's cause to planned, so the fence ends in `DOWN` (planned) and no automatic recovery follows; no second device owner is created; if the joined fence ends `DEAD`, the quiesce returns `NetErrReset` with `code = "device_dead"`
+- **`STARTING`:**
+  - **Event:** publication passes (ticket current, network `NORMAL`, admin checks for a resume)
+  - **To:** `UP`
+  - **Who acts:** the starter
+- **`STARTING`:**
+  - **Event:** the starter abandons (resume cancelled or its slot revoked, or initialization failed)
+  - **To:** `DOWN` (same cause) after the starter confirms the retirement of what it created; `DEAD` if it cannot
+  - **Who acts:** the starter
+- **`STARTING`:**
+  - **Event:** fault or planned quiesce
+  - **To:** `FENCING` (new ticket)
+  - **Who acts:** step 1 runs EXACTLY ONCE, in this superseding transition (one epoch bump, the new ticket); the superseded starter retires its partial start and relinquishes; the new fence owner waits for that outside every AlienNet lock and then RESUMES at step 2 (or the corresponding HW-HAL join) with that same ticket and epoch; if the starter cannot confirm its retirement, the interface becomes `DEAD`
+- **any:**
+  - **Event:** second claimant of `STARTING`; stale ticket at publication
+  - **To:** unchanged
+  - **Who acts:** the claimant fails with `ERR_STATE`; a stale worker retires what it created
 
 Steps, in this order (the order of HW-HAL Section 7.7, which replaces steps 2 to 4 on hardware once it lands):
 1. **Fence** (the reset's linearization point, Section 4.1): under EXCLUSIVE `NetDeliveryGate`, set `ifc_up[ifc] = 0`, bump `ifc_epoch[ifc]`, mark every record bound to the interface `CLOSING`, retire the interface's queues under their `IfcQueueLock`, and invalidate the interface's ARP and DNS cache entries (keyed by `ifc_epoch`). From now on every reservation, claim, frame emission, and old-epoch completion on the interface fails or is dropped, and every waiter is woken with failure.
@@ -1294,15 +1862,27 @@ Without an IOMMU (or an equivalent aperture), the KERNEL-LINKED `T1` frame drive
 - `net-resume(ifc)` (`NET-ADMIN`): only where Section 7.2 step 6 permits re-initialization (HW-HAL present, every lent buffer `fenced`, network state `NORMAL`); it runs that re-initialization. Elsewhere, including `T1` and `native-vmm`, it returns `ERR_NOSYS` and a quiesced interface stays down until reboot. No connection survives a quiesce in v1.
 - **Admin commitment points and outcomes** (an admin operation installs no connection, so its `M1` is defined here, and the generic Section 4.2 table then applies unchanged: `NetErrClean` before `M1`, `NetErrReset` after it, since an admin operation has no `M2`). An admin operation reaches `M1` in the FIRST section in which it changes the lifecycle; its terminal result is ELECTED exactly once, under its `OpRecord` barrier, in the section that makes the final lifecycle transition (cleanup never elects again; that section holds exclusive `NetDeliveryGate`: it elects the owner and RELEASES the owner's barrier, then takes each passive waiter's barrier separately, one at a time, so the ascending-ID rule of Section 4.1 is never violated and no holder can contend), and `net-close` returns an already-elected result. By the interface's state when the operation's section runs:
 
-| Interface state | quiesce | resume |
-| :--- | :--- | :--- |
-| `UP` | its own step-1 fence is `M1`; elected with the fence's end: `NetOk` at `DOWN` (planned), `NetErrReset` with `code = "device_dead"` at `DEAD` | `NetErrClean(ERR_STATE)` (a fresh refusal) |
-| `FENCING` (fault) | JOINS: the cause conversion is `M1`; elected with the fence's end, as for `UP` | `NetErrClean(ERR_STATE)` |
-| `FENCING` (planned) | joins as a PASSIVE waiter with no `M1` (it changes nothing), after its admin slot and operation are checked when it registers; elected with the fence's end: `NetOk` at `DOWN` (planned), or `NetErrClean(ERR_STATE)` with `code = "device_dead"` at `DEAD` (a pre-commitment failure, since it committed nothing) | `NetErrClean(ERR_STATE)` |
-| `DOWN` (fault) | the conversion to `DOWN` (planned) is `M1`, and `NetOk` is elected in the same section | `NetErrClean(ERR_STATE)` (the automatic recovery owns a fault) |
-| `DOWN` (planned) | an explicit no-op: `NetOk` at once, with no `M1` | winning the `STARTING` compare-and-set is `M1`; elected `NetOk` atomically with `STARTING -> UP`, or the abandonment cause or `device_dead` atomically with `DOWN` or `DEAD`; if a fault or quiesce supersedes it (`STARTING -> FENCING`), the superseding fence section elects `NetErrReset` with `code = "interface_reset"` |
-| `STARTING` | the superseding fence (`STARTING -> FENCING`) is `M1`; elected with the fence's end, as for `UP` | `NetErrClean(ERR_STATE)` (a second claimant) |
-| `DEAD` | `NetErrClean(ERR_STATE)` with `code = "device_dead"` (a fresh refusal) | `NetErrClean(ERR_STATE)` |
+- **`UP`:**
+  - **quiesce:** its own step-1 fence is `M1`; elected with the fence's end: `NetOk` at `DOWN` (planned), `NetErrReset` with `code = "device_dead"` at `DEAD`
+  - **resume:** `NetErrClean(ERR_STATE)` (a fresh refusal)
+- **`FENCING` (fault):**
+  - **quiesce:** JOINS: the cause conversion is `M1`; elected with the fence's end, as for `UP`
+  - **resume:** `NetErrClean(ERR_STATE)`
+- **`FENCING` (planned):**
+  - **quiesce:** joins as a PASSIVE waiter with no `M1` (it changes nothing), after its admin slot and operation are checked when it registers; elected with the fence's end: `NetOk` at `DOWN` (planned), or `NetErrClean(ERR_STATE)` with `code = "device_dead"` at `DEAD` (a pre-commitment failure, since it committed nothing)
+  - **resume:** `NetErrClean(ERR_STATE)`
+- **`DOWN` (fault):**
+  - **quiesce:** the conversion to `DOWN` (planned) is `M1`, and `NetOk` is elected in the same section
+  - **resume:** `NetErrClean(ERR_STATE)` (the automatic recovery owns a fault)
+- **`DOWN` (planned):**
+  - **quiesce:** an explicit no-op: `NetOk` at once, with no `M1`
+  - **resume:** winning the `STARTING` compare-and-set is `M1`; elected `NetOk` atomically with `STARTING -> UP`, or the abandonment cause or `device_dead` atomically with `DOWN` or `DEAD`; if a fault or quiesce supersedes it (`STARTING -> FENCING`), the superseding fence section elects `NetErrReset` with `code = "interface_reset"`
+- **`STARTING`:**
+  - **quiesce:** the superseding fence (`STARTING -> FENCING`) is `M1`; elected with the fence's end, as for `UP`
+  - **resume:** `NetErrClean(ERR_STATE)` (a second claimant)
+- **`DEAD`:**
+  - **quiesce:** `NetErrClean(ERR_STATE)` with `code = "device_dead"` (a fresh refusal)
+  - **resume:** `NetErrClean(ERR_STATE)`
 
 A `net-close` before `M1` returns `NetErrClean` with `code = "cancelled"` (a passive joined quiesce simply stops waiting); after `M1` and before the election, a quiesce's close elects `NetErrReset` with `code = "quiesce_committed"` while the teardown continues under cleanup permits, and a resume's close elects `NetErrReset` with `code = "cancelled"`, after which the starter abandons (`STARTING -> DOWN` after its confirmed retirement, or `DEAD`).
 
@@ -1321,12 +1901,10 @@ The synchronous `T1` quiesce returns its completion result directly (it has no h
 
 **Execution model** (a deployment requirement): the broker state AND the AlienFS state it consults (`DomainState`, `DeliveryGate`) live in the bridge's Wasm instance, and the bridge, the broker, and every `fetch` call run on ONE JavaScript thread; after the `net-request` call has staged the body and returned its handle, the bridge runs `B1` as ONE broker-loop step on that thread, invoking `fetch` synchronously inside the step. One step runs to completion before any other call or step on that page starts, which makes `B1` a single atomic transaction. `dial`, `session`, and every zone input are NEVER evaluated, so no zone or TLS fact is fabricated.
 
-| Step | Action |
-| :--- | :--- |
-| `B0` | Canonicalize the URL and apply the special-use name rule of Section 5.1 (`localhost`, `*.local`, `*.internal`, and the others are refused); an IP-literal host passes `host-ip = 1` to the name root, which rejects it because `browser-live` grants use `tls_mode = 1` |
-| `B1` | ONE broker-loop step, in this order: (a) validate the method and caller headers (rules below), reserve the bridge record, the handle's result storage, the in-flight slot (at most 16 per domain generation), and the ledger charges (fallible ledger admission happens HERE, before any burn), move the staged body, if the request HAS one, into a bridge-owned `ArrayBuffer` (an ABSENT body is passed to `Request` as no body at all, never as an empty `ArrayBuffer`, so a bodyless `GET` or `HEAD` constructs; an empty `POST` body is an empty `ArrayBuffer`) (at most `max_req_bytes`; at most 4 MiB of staged bodies plus 1 MiB of URLs and headers per domain generation, else `ERR_LIMIT`; both copies are charged while the move runs), create the record's `AbortController`, and construct the immutable `Request(s, {method, headers, body, signal, credentials: "omit", redirect: "error", mode: "cors", cache: "no-store", referrerPolicy: "no-referrer", keepalive: false})` (the constructor rejects, for example, a `GET` with a body); (b) evaluate `os-net-resolve-allowed-core` with `needs-query = 1` on live state and AlienFS `os-acc-check-egress(req_sink = 16)`; (c) require `!("serviceWorker" in navigator) || navigator.serviceWorker.controller === null` and `new URL(s).href === s` for the canonical serialization `s`; (d) commit the reserved ledger charges (infallible) and, for a `ONESHOT` slot, burn it (refused if `active = 0` or `burned_by` is set), and INSTALL the bridge `ConnRecord` directly as `READY` (nothing caller-visible; the bridge's only record states are `READY` and `CLOSING`, and its read and publication projection is `conn-open = 1` exactly when `READY`, plus `source-live` over the slot, with no TLS or zone facts, which the browser owns, Section 8; `B1` is the bridge's combined reservation and CLAIM, so `M1` is reached here and `M2` at (e)); (e) call `fetch(request)` exactly once; this call is `M2`, and ownership of the request passes to the browser. Any failure in (a) to (c) is `NetErrClean` with every reservation returned; `fetch` reports every later failure by rejecting its promise, which is `NetErrIndeterminate` (a synchronous exception after the burn, which the Fetch standard does not produce, would be treated the same way) |
-| `B9` | The status and the headers are packed INCREMENTALLY, one field at a time, into the PACKED head buffer of Section 4.6 (at most 64 KiB including the field offsets, and at most 128 fields, as on `host`; a field that would overflow either bound fails the response, never truncating it, with `NetErrIndeterminate` and `code = "head_too_large"` before the field is copied, and no header list or whole-head copy is ever materialized by the bridge) (its `Content-Length` header is WIRE metadata of the encoded representation, not a promise about the delivered length: Fetch may decode the body, so the response ledger counts DELIVERED bytes, and the head's `content-length` field is `-1` whenever the delivered length is not known); the body is read with a BYOB reader (`ReadableStreamBYOBReader`) into ONE buffer per request whose view is `min(65,536, remaining response ledger)` bytes, pulled only after the broker reserves the next unit (backpressure), each unit published through the publication transaction; a response with a null body (`HEAD`, `204`, `304`) is not read; when the remaining response ledger is `0`, the bridge reads with a 1-byte view to detect the end (`done` completes the response; a byte means the response is too large: `NetErrIndeterminate`, `code = "response_too_large"`); a returned view is owned by the bridge until its unit is published; BYOB support for `fetch` bodies is checked once at boot, and a browser without it cannot run `browser-live` (the backend is disabled); if a BYOB read nevertheless fails for one response, that request ends with a sanitized post-`M2` failure (`NetErrIndeterminate`, `code = "read_failed"`) and the bridge never falls back to an unbounded read. The browser's internal buffering is outside AlienOS accounting |
-| Abort | revocation, lease expiry, quarantine, or `net-close` calls the record's `AbortController.abort()`; bytes already handed to `fetch` cannot be recalled |
+- **`B0`:** Canonicalize the URL and apply the special-use name rule of Section 5.1 (`localhost`, `*.local`, `*.internal`, and the others are refused); an IP-literal host passes `host-ip = 1` to the name root, which rejects it because `browser-live` grants use `tls_mode = 1`
+- **`B1`:** ONE broker-loop step, in this order: (a) validate the method and caller headers (rules below), reserve the bridge record, the handle's result storage, the in-flight slot (at most 16 per domain generation), and the ledger charges (fallible ledger admission happens HERE, before any burn), move the staged body, if the request HAS one, into a bridge-owned `ArrayBuffer` (an ABSENT body is passed to `Request` as no body at all, never as an empty `ArrayBuffer`, so a bodyless `GET` or `HEAD` constructs; an empty `POST` body is an empty `ArrayBuffer`) (at most `max_req_bytes`; at most 4 MiB of staged bodies plus 1 MiB of URLs and headers per domain generation, else `ERR_LIMIT`; both copies are charged while the move runs), create the record's `AbortController`, and construct the immutable `Request(s, {method, headers, body, signal, credentials: "omit", redirect: "error", mode: "cors", cache: "no-store", referrerPolicy: "no-referrer", keepalive: false})` (the constructor rejects, for example, a `GET` with a body); (b) evaluate `os-net-resolve-allowed-core` with `needs-query = 1` on live state and AlienFS `os-acc-check-egress(req_sink = 16)`; (c) require `!("serviceWorker" in navigator) || navigator.serviceWorker.controller === null` and `new URL(s).href === s` for the canonical serialization `s`; (d) commit the reserved ledger charges (infallible) and, for a `ONESHOT` slot, burn it (refused if `active = 0` or `burned_by` is set), and INSTALL the bridge `ConnRecord` directly as `READY` (nothing caller-visible; the bridge's only record states are `READY` and `CLOSING`, and its read and publication projection is `conn-open = 1` exactly when `READY`, plus `source-live` over the slot, with no TLS or zone facts, which the browser owns, Section 8; `B1` is the bridge's combined reservation and CLAIM, so `M1` is reached here and `M2` at (e)); (e) call `fetch(request)` exactly once; this call is `M2`, and ownership of the request passes to the browser. Any failure in (a) to (c) is `NetErrClean` with every reservation returned; `fetch` reports every later failure by rejecting its promise, which is `NetErrIndeterminate` (a synchronous exception after the burn, which the Fetch standard does not produce, would be treated the same way)
+- **`B9`:** The status and the headers are packed INCREMENTALLY, one field at a time, into the PACKED head buffer of Section 4.6 (at most 64 KiB including the field offsets, and at most 128 fields, as on `host`; a field that would overflow either bound fails the response, never truncating it, with `NetErrIndeterminate` and `code = "head_too_large"` before the field is copied, and no header list or whole-head copy is ever materialized by the bridge) (its `Content-Length` header is WIRE metadata of the encoded representation, not a promise about the delivered length: Fetch may decode the body, so the response ledger counts DELIVERED bytes, and the head's `content-length` field is `-1` whenever the delivered length is not known); the body is read with a BYOB reader (`ReadableStreamBYOBReader`) into ONE buffer per request whose view is `min(65,536, remaining response ledger)` bytes, pulled only after the broker reserves the next unit (backpressure), each unit published through the publication transaction; a response with a null body (`HEAD`, `204`, `304`) is not read; when the remaining response ledger is `0`, the bridge reads with a 1-byte view to detect the end (`done` completes the response; a byte means the response is too large: `NetErrIndeterminate`, `code = "response_too_large"`); a returned view is owned by the bridge until its unit is published; BYOB support for `fetch` bodies is checked once at boot, and a browser without it cannot run `browser-live` (the backend is disabled); if a BYOB read nevertheless fails for one response, that request ends with a sanitized post-`M2` failure (`NetErrIndeterminate`, `code = "read_failed"`) and the bridge never falls back to an unbounded read. The browser's internal buffering is outside AlienOS accounting
+- **Abort:** revocation, lease expiry, quarantine, or `net-close` calls the record's `AbortController.abort()`; bytes already handed to `fetch` cannot be recalled
 
 - **Request rules**: methods `GET` and `HEAD` (no body), `POST`, `PUT`, `DELETE`; caller headers follow Section 6.4 (the same rejected set); an explicit `Authorization` header is allowed and reaches only the authorized origin because no redirect is followed; headers the browser forbids scripts to set (for example `Cookie`) are dropped by the browser; bodies are `ArrayBuffer`s only.
 - **Working set per domain generation** (every term charged by the credit lifecycle of Section 4.6: reserved before use, transferred on publication, released once): 4 MiB of staged bodies and 1 MiB of URLs and headers, plus the transient second copy of one body while it moves into its `ArrayBuffer` (at most 4 MiB, since moves are serialized per domain); the one 2 MiB buffer pool shared by in-flight read buffers and published unread bytes; the 1 MiB head pool; 256 operation records (live and retiring) of at most 1 KiB (256 KiB; each covers the bridge record, its `AbortController` reference, and its outstanding continuation, while the browser's own allocations behind them are browser-owned and excluded); and one 64 KiB copy-out overlap while a unit moves from the bridge into the caller's memory: at most 12.3125 MiB, of which the 4 MiB transient copy exists only during a move.
@@ -1339,16 +1917,14 @@ The synchronous `T1` quiesce returns its completion result directly (it has no h
 - **Validator (`V11`)**: a `browser-live` policy has zero resolvers, pin sets, host-map entries, and interfaces, an all-zero CA digest, global flags `0`, and only ENDPOINT grants with `op_mask = 1` (no flows), `scheme_mask = 1`, `tls_mode = 1`, `kex_policy = 0`, `zone_mask = 4`, and `max_redirects = 0` (live mode never follows redirects).
 - **Browser-managed request content** is part of the reduced guarantee: the browser adds its own headers (for example `User-Agent`, `Accept-Language`, `Origin`, `Sec-Fetch-*`) and may send a CORS preflight to the same origin before the request.
 
-| Guarantee | `browser-live` status |
-| :--- | :--- |
-| G1 | enforced by the bridge |
-| G2 | host pattern, port, HTTPS, and no IP literals enforced; the bridge sees neither the DNS answer set (so no strict all-answers rule) nor the effective zone: DNS rebinding to a LAN address is mitigated only by the browser's Private Network Access or local-network protections where available |
-| G3 | enforced (on a service-worker-free origin): the body is exactly the staged bytes |
-| G4 | host-browser CA validation only; no pins, no KEX policy |
-| G5 | reduced: exactly one `fetch()` per `ONESHOT` commit (the burn and the call are one synchronous transaction); the browser may still retry at its own layer |
-| G6 | enforced by `redirect: "error"` (no redirect is followed), on a service-worker-free origin |
-| G7 | enforced before any response byte or outcome reaches the application |
-| G8 | reduced: `AbortController.abort()`; bytes already handed to `fetch` cannot be recalled |
+- **G1:** enforced by the bridge
+- **G2:** host pattern, port, HTTPS, and no IP literals enforced; the bridge sees neither the DNS answer set (so no strict all-answers rule) nor the effective zone: DNS rebinding to a LAN address is mitigated only by the browser's Private Network Access or local-network protections where available
+- **G3:** enforced (on a service-worker-free origin): the body is exactly the staged bytes
+- **G4:** host-browser CA validation only; no pins, no KEX policy
+- **G5:** reduced: exactly one `fetch()` per `ONESHOT` commit (the burn and the call are one synchronous transaction); the browser may still retry at its own layer
+- **G6:** enforced by `redirect: "error"` (no redirect is followed), on a service-worker-free origin
+- **G7:** enforced before any response byte or outcome reaches the application
+- **G8:** reduced: `AbortController.abort()`; bytes already handed to `fetch` cannot be recalled
 
 ### 8.3 `mock`
 
@@ -1411,11 +1987,15 @@ aosn1_digest = SHA-256(AOSN1_wire)
 
 ### 9.3 Canonical Demo Policies & Certified Properties
 
-| Variant | Header | Rows |
-| :--- | :--- | :--- |
-| `aosn1_demo_t1` (`T1`, `native`) | `global_flags = 2` (`allow_plaintext_lan`), `aosp1 = aosp1_alienpic_demo_t1` (`ba227b08...`), CA all-zero | domains `(3, 0, 0)`, `(9 counter, 0, 1)`; interface `(1, Ethernet, 192.168.1.20/24, gateway 0.0.0.0, MTU 1500)`; host map `collector.lan -> 192.168.1.10`; grant `counter` (`grant_id = 1`): ENDPOINT, `ops = 1`, `sinks = 16`, `zones = 2`, `schemes = 32` (UDP), `tls = 0`, ports `9000..9000`, `max_conns = 1`, `max_req = max_resp = 65,536` (cumulative; each datagram at most `MTU - 28 = 1,472` B), `ingress = (1, 63)`, host `collector.lan` |
-| `aosn1_demo_t3w` (`T3-Wasm`, `browser-live`) | `global_flags = 0`, `aosp1 = aosp1_alienpic_demo_t3` (`1b14b8d9...`), CA all-zero | domains `(3, 0, 0)`, `(5, 0, 1)`; grant `alien-browser` (`grant_id = 1`): ENDPOINT, `ops = 1`, `sinks = 16`, `zones = 4`, `schemes = 1`, `tls = 1`, `kex = 0`, `meta = 3`, ports `443..443`, `max_conns = 16`, `max_redirects = 0`, `max_req = 4 MiB`, `max_resp = 32 MiB`, `ingress = (0, 63)`, host `*` |
-| `aosn1_demo_t2h` (`T2`, `host`) | `global_flags = 0`, `aosp1 = aosp1_alienpic_demo_t3`, CA = synthetic test digest `d48c772d...` | domains `(3, 0, 0)`, `(5, 0, 1)`, `(6, 0, 1)`; resolver `1`: DoH, `tls = 3`, `kex = 0`, pin set `1`, host `dns.alienos.example`, port 443, path `/dns-query`, bootstrap `1.1.1.1`, `1.0.0.1`; pin set `1`: one synthetic pin (`a72bee36...`); grant `alien-browser`: as `t3w` but `resolver_id = 1` (HTTPS only, `max_redirects = 0`: every redirect returns to AlienBrowser's `net` service, Section 10.2); grant `alien-pic` (`grant_id = 1`): ENDPOINT, `ops = 2` (FLOW only), `sinks = 16`, `zones = 4`, `schemes = 1`, `tls = 1`, `kex = 0`, `meta = 0`, ports `443..443`, `max_conns = 2`, `max_redirects = 0`, `max_req = 16 MiB`, `max_resp = 64 KiB`, `ingress = (1, 63)`, `PUT /v1/photos`, host `upload.alienos.example`, `resolver_id = 1` |
+- **`aosn1_demo_t1` (`T1`, `native`):**
+  - **Header:** `global_flags = 2` (`allow_plaintext_lan`), `aosp1 = aosp1_alienpic_demo_t1` (`ba227b08...`), CA all-zero
+  - **Rows:** domains `(3, 0, 0)`, `(9 counter, 0, 1)`; interface `(1, Ethernet, 192.168.1.20/24, gateway 0.0.0.0, MTU 1500)`; host map `collector.lan -> 192.168.1.10`; grant `counter` (`grant_id = 1`): ENDPOINT, `ops = 1`, `sinks = 16`, `zones = 2`, `schemes = 32` (UDP), `tls = 0`, ports `9000..9000`, `max_conns = 1`, `max_req = max_resp = 65,536` (cumulative; each datagram at most `MTU - 28 = 1,472` B), `ingress = (1, 63)`, host `collector.lan`
+- **`aosn1_demo_t3w` (`T3-Wasm`, `browser-live`):**
+  - **Header:** `global_flags = 0`, `aosp1 = aosp1_alienpic_demo_t3` (`1b14b8d9...`), CA all-zero
+  - **Rows:** domains `(3, 0, 0)`, `(5, 0, 1)`; grant `alien-browser` (`grant_id = 1`): ENDPOINT, `ops = 1`, `sinks = 16`, `zones = 4`, `schemes = 1`, `tls = 1`, `kex = 0`, `meta = 3`, ports `443..443`, `max_conns = 16`, `max_redirects = 0`, `max_req = 4 MiB`, `max_resp = 32 MiB`, `ingress = (0, 63)`, host `*`
+- **`aosn1_demo_t2h` (`T2`, `host`):**
+  - **Header:** `global_flags = 0`, `aosp1 = aosp1_alienpic_demo_t3`, CA = synthetic test digest `d48c772d...`
+  - **Rows:** domains `(3, 0, 0)`, `(5, 0, 1)`, `(6, 0, 1)`; resolver `1`: DoH, `tls = 3`, `kex = 0`, pin set `1`, host `dns.alienos.example`, port 443, path `/dns-query`, bootstrap `1.1.1.1`, `1.0.0.1`; pin set `1`: one synthetic pin (`a72bee36...`); grant `alien-browser`: as `t3w` but `resolver_id = 1` (HTTPS only, `max_redirects = 0`: every redirect returns to AlienBrowser's `net` service, Section 10.2); grant `alien-pic` (`grant_id = 1`): ENDPOINT, `ops = 2` (FLOW only), `sinks = 16`, `zones = 4`, `schemes = 1`, `tls = 1`, `kex = 0`, `meta = 0`, ports `443..443`, `max_conns = 2`, `max_redirects = 0`, `max_req = 16 MiB`, `max_resp = 64 KiB`, `ingress = (1, 63)`, `PUT /v1/photos`, host `upload.alienos.example`, `resolver_id = 1`
 
 The demo's IPv4 addresses and the synthetic pin and CA digest are test data only. `AlienOsNetCert.lean` (emitted by `os_net_cert` from the decoded rows) proves, over the extracted roots instantiated with the certified rows: the three digest constants (Appendix A.3); `manifest_files_never_net` (the `files` row has `net_recv_ok = 0` and no grant names it, and with `N8`'s `target_net_ok = 1` no derivation can target it, so `files` holds no NetCap in any reachable state given invariant `K16`); `manifest_alienpic_flow_only` (the only `alien-pic` row has `op_mask = 2`, so `dial` with `req_op = 1` is `false` for every other input); `manifest_alienpic_public_https_443` (`dial` and `flow` with that row imply `req_zone = 3`, `req_scheme = 1`, `req_port = 443`); `manifest_browser_public_only` (for the dial-based backends `host` and `mock`; on `browser-live` no zone is evaluated, so this certificate states only that the grant authorizes `ZONE-PUBLIC` alone, not the browser's effective destination); `manifest_counter_udp_lan_only` (`T1`); and `manifest_no_untrusted_boot_rows`.
 
@@ -1449,11 +2029,15 @@ v1 has no runtime policy or interface-configuration reload and no quarantine res
 
 Networking reuses the registry of [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) Section 3.2 (`ERR_ARG`, `ERR_RIGHTS`, `ERR_REVOKED`, `ERR_STALE`, `ERR_PRINCIPAL`, `ERR_STATE`, `ERR_PERM`, `ERR_ENOENT`, `ERR_QUOTA`, `ERR_ONESHOT`, `ERR_SIZE`, `ERR_LIMIT`, `ERR_NOSYS`, `ERR_KIND`) and appends three codes to `err-codes` in `lib/os_sys.aln`. Codes are strings and the list is append-only, so ordering against the AlienFS (`ERR_CORRUPT`) and boot/package appends is a plain list merge.
 
-| Code | Meaning | Typical outcome |
-| :--- | :--- | :--- |
-| `ERR_NET_RESET` | the transport, TLS handshake, or interface reset or refused the connection | `NetErrReset` or `NetErrIndeterminate` by milestone |
-| `ERR_NET_TIMEOUT` | a resolution, connect, handshake, read, write, or persist deadline expired | by milestone |
-| `ERR_NET_PROTO` | the peer or resolver violated a protocol or framing rule (Sections 5.3, 6.4) | by milestone |
+- **`ERR_NET_RESET`:**
+  - **Meaning:** the transport, TLS handshake, or interface reset or refused the connection
+  - **Typical outcome:** `NetErrReset` or `NetErrIndeterminate` by milestone
+- **`ERR_NET_TIMEOUT`:**
+  - **Meaning:** a resolution, connect, handshake, read, write, or persist deadline expired
+  - **Typical outcome:** by milestone
+- **`ERR_NET_PROTO`:**
+  - **Meaning:** the peer or resolver violated a protocol or framing rule (Sections 5.3, 6.4)
+  - **Typical outcome:** by milestone
 
 `ERR_ENOENT`'s registry meaning is extended to "missing file, directory, or DNS name". A cancelled operation carries `code = "cancelled"` with the result Section 4.2 assigns. Mapping: policy and classification denials `ERR_RIGHTS`; burned or revoked slots `ERR_REVOKED`; epoch, generation, or boot mismatches `ERR_STALE` (except at the `S0` ownership lookup, which returns one uniform `ERR_RIGHTS` for foreign, stale, and unknown slot IDs); foreign or stale handles `ERR_PERM`; quarantine `ERR_STATE`; ledger, slot, depth, rate, or table exhaustion `ERR_LIMIT`; byte limits `ERR_QUOTA`; oversized headers `ERR_SIZE`; delegating a `ONESHOT` cap `ERR_ONESHOT`; a feature the backend lacks `ERR_NOSYS`; a wrong cap kind or operation `ERR_KIND`.
 
@@ -1463,17 +2047,15 @@ Networking reuses the registry of [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) Sect
 
 All numbers are design targets until `bench/alien_os/aliennet_results.json` records them, with mobile-friendly light and dark SVGs. The Alien performance-gap rule applies: any compared implementation that beats Alien triggers profiling and general compiler or runtime fixes. Scalar root timings are not broker overhead; contention, copies, loss, and backpressure are measured separately.
 
-| Metric | Target |
-| :--- | :--- |
-| `os-net-dial-allowed-core` (native `-O2`) | p50 `< 60 ns`, p99 `< 150 ns` |
-| `os-net-tx-chunk-ok` | p50 `< 30 ns` |
-| `os-net-zone-v4` / `os-net-zone-v6` | p50 `< 10 ns` / `< 20 ns` |
-| Any root on `wasm32` (Node) | p50 `< 1 us` |
-| Native UDP echo RTT (`native-vmm`, virtio-net) | beat the C `-O3` twin and the Linux socket baselines of `docs/ALIEN-OS-SMP-NET.md` Section 8 on the same CPUs |
-| DoH resolution on `host` (fresh TLS connection per query, then cached for up to 300 s) | one TCP plus one TLS 1.3 handshake plus one exchange; measured and reported, with the cache hit rate of the browser workload |
-| `host` HTTPS 4 MiB flow-export over a local test link | broker overhead `<= 2%` versus a raw `acr_tls` transfer of the same bytes that SERIALIZES the same storage reads (one 64 KiB staging buffer per flow, so media reads and TLS writes do not overlap in either case); compared against Go `net/http` with `crypto/tls` and Rust `rustls` on the same host |
-| `T0` | `0 B` network code and data |
-| `T1` | `<= 16,384 B` static network data (page-mapped layout, Appendix A.6), `<= 24 KiB` `.text`, `0 B` crypto, no allocation after init |
+- **`os-net-dial-allowed-core` (native `-O2`):** p50 `< 60 ns`, p99 `< 150 ns`
+- **`os-net-tx-chunk-ok`:** p50 `< 30 ns`
+- **`os-net-zone-v4` / `os-net-zone-v6`:** p50 `< 10 ns` / `< 20 ns`
+- **Any root on `wasm32` (Node):** p50 `< 1 us`
+- **Native UDP echo RTT (`native-vmm`, virtio-net):** beat the C `-O3` twin and the Linux socket baselines of `docs/ALIEN-OS-SMP-NET.md` Section 8 on the same CPUs
+- **DoH resolution on `host` (fresh TLS connection per query, then cached for up to 300 s):** one TCP plus one TLS 1.3 handshake plus one exchange; measured and reported, with the cache hit rate of the browser workload
+- **`host` HTTPS 4 MiB flow-export over a local test link:** broker overhead `<= 2%` versus a raw `acr_tls` transfer of the same bytes that SERIALIZES the same storage reads (one 64 KiB staging buffer per flow, so media reads and TLS writes do not overlap in either case); compared against Go `net/http` with `crypto/tls` and Rust `rustls` on the same host
+- **`T0`:** `0 B` network code and data
+- **`T1`:** `<= 16,384 B` static network data (page-mapped layout, Appendix A.6), `<= 24 KiB` `.text`, `0 B` crypto, no allocation after init
 
 `mock` timings are reported separately and never presented as browser or NIC performance.
 
@@ -1494,14 +2076,30 @@ Every new test file is wired into a new `make test-aliennet` target and passes `
 
 ### 13.2 Tracks (Disjoint File Ownership)
 
-| Track | Depends on | Owned files | Shared hotspots (append-only, sequenced) |
-| :--- | :--- | :--- | :--- |
-| **`anet-1-proven-net-lean`** | AlienFS `afs-1` merged | `lib/os_net_access.aln`, `lib/os_net_url.aln`, `lib/os_net_profiles.aln`, `lib/os_net_cert.aln`, `bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,OsNetAccessObligations,AlienOsNetCert}.lean`, `bench/verify/os/n19_clauses.txt`, `tests/run_os_net_access_test.aln` | `lib/os_sys.aln` (3 codes), `docs/ALIEN-OS-API.md` Section 3.2 rows, `bench/verify/run_verify.aln` (module rows), `Makefile` (`verify-aliennet`, `test-aliennet`), `docs/cli-and-tooling.md` (one entry) |
-| **`anet-2-core-naming-l2l3`** | `anet-1`, `afs-1` (`os_access` on `main`) | `lib/os_net_abi.aln`, `lib/os_net_core.aln`, `lib/os_net_dns.aln`, `lib/os_net_l2l3.aln`, `lib/os_net_client.aln`, `lib/os_net_flow.aln`, `bench/verify/os/OsNetAccessBridge.lean`, `tests/run_aliennet_l2l3_test.aln`, `tests/run_aliennet_dns_test.aln`, `tests/run_aliennet_test.aln` | `bench/verify/run_verify.aln` (`OsNetAccessBridge` row and N17 statement pin), `tests/run_os_net_access_test.aln` (N17 manifest and gate), `tests/run_os_formal_test.aln` (`OsNetAccessBridge`), `Makefile` (`test-aliennet`, `verify-aliennet`) |
-| **`anet-3-tcp-http-host-tls`** | `anet-2`, AlienFS `afs-2` (its CORE runtime `os_fs_core`: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, which every complete image needs; not the amendment, since the pre-amendment hosted root calls no amended entry point) | `lib/os_net_http1.aln`, `lib/os_net_tls_host.aln`, `lib/os_net_host_loop.aln`, `lib/os_net_entropy_host.aln`, `examples/alien_os/net/net_t2_host.aln`, `tests/run_os_net_proto_test.aln`, `tests/run_os_net_modularity_test.aln` (harness plus the `T2` `host` fixture) | none |
-| **`anet-4-virtio-integration`** | `anet-2`, `anet-3`, AlienFS `afs-2` (its core runtime, as for `anet-3`; native has no FLOW, being UDP-only) | `lib/os_net_virtio.aln`, `lib/os_net_native_loop.aln`, `lib/os_net_entropy_hal.aln`, `examples/alien_os/embedded/embedded_net_udp.aln`, `examples/alien_os/net/net_t2_native.aln`, `tests/run_aliennet_integration_test.aln`, and the modularity fixtures of these roots | none |
-| **`anet-5-wasm-demo-bench`** | `anet-2`, `anet-4` | `lib/os_net_wasm_port.aln`, `lib/os_net_wasm.aln`, `lib/os_net_mock.aln`, `tests/run_aliennet_mock_test.aln`, `examples/alien_os/net_wasm.aln`, `examples/alien_os/net_wasm_mock.aln`, `examples/alien_os/net/alien_browser_chrome.aln`, `examples/alien_os/web_net_bridge.mjs`, the modularity fixtures of these roots, `bench/alien_os/aliennet_bench.aln`, `bench/alien_os/aliennet_results.json`, `docs/assets/bench-aliennet-{light,dark}.svg` | `README.md` and `docs/benchmarks.md` headline rows |
-| **`anet-6-flow-exec`** | `anet-3`, the AlienFS amendment of Section 4.4 (export stream, owner lookup, snapshot wrapper, quarantine latch) and the `N17` bridge of `anet-2` | `lib/os_net_flow_exec.aln`, `examples/alien_os/net/net_t2_host_flow.aln` and its closure fixture, `tests/run_aliennet_flow_exec_test.aln` | none |
+- **`anet-1-proven-net-lean`:**
+  - **Depends on:** AlienFS `afs-1` merged
+  - **Owned files:** `lib/os_net_access.aln`, `lib/os_net_url.aln`, `lib/os_net_profiles.aln`, `lib/os_net_cert.aln`, `bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,OsNetAccessObligations,AlienOsNetCert}.lean`, `bench/verify/os/n19_clauses.txt`, `tests/run_os_net_access_test.aln`
+  - **Shared hotspots (append-only, sequenced):** `lib/os_sys.aln` (3 codes), `docs/ALIEN-OS-API.md` Section 3.2 rows, `bench/verify/run_verify.aln` (module rows), `Makefile` (`verify-aliennet`, `test-aliennet`), `docs/cli-and-tooling.md` (one entry)
+- **`anet-2-core-naming-l2l3`:**
+  - **Depends on:** `anet-1`, `afs-1` (`os_access` on `main`)
+  - **Owned files:** `lib/os_net_abi.aln`, `lib/os_net_core.aln`, `lib/os_net_dns.aln`, `lib/os_net_l2l3.aln`, `lib/os_net_client.aln`, `lib/os_net_flow.aln`, `bench/verify/os/OsNetAccessBridge.lean`, `tests/run_aliennet_l2l3_test.aln`, `tests/run_aliennet_dns_test.aln`, `tests/run_aliennet_test.aln`
+  - **Shared hotspots (append-only, sequenced):** `bench/verify/run_verify.aln` (`OsNetAccessBridge` row and N17 statement pin), `tests/run_os_net_access_test.aln` (N17 manifest and gate), `tests/run_os_formal_test.aln` (`OsNetAccessBridge`), `Makefile` (`test-aliennet`, `verify-aliennet`)
+- **`anet-3-tcp-http-host-tls`:**
+  - **Depends on:** `anet-2`, AlienFS `afs-2` (its CORE runtime `os_fs_core`: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, which every complete image needs; not the amendment, since the pre-amendment hosted root calls no amended entry point)
+  - **Owned files:** `lib/os_net_http1.aln`, `lib/os_net_tls_host.aln`, `lib/os_net_host_loop.aln`, `lib/os_net_entropy_host.aln`, `examples/alien_os/net/net_t2_host.aln`, `tests/run_os_net_proto_test.aln`, `tests/run_os_net_modularity_test.aln` (harness plus the `T2` `host` fixture)
+  - **Shared hotspots (append-only, sequenced):** none
+- **`anet-4-virtio-integration`:**
+  - **Depends on:** `anet-2`, `anet-3`, AlienFS `afs-2` (its core runtime, as for `anet-3`; native has no FLOW, being UDP-only)
+  - **Owned files:** `lib/os_net_virtio.aln`, `lib/os_net_native_loop.aln`, `lib/os_net_entropy_hal.aln`, `examples/alien_os/embedded/embedded_net_udp.aln`, `examples/alien_os/net/net_t2_native.aln`, `tests/run_aliennet_integration_test.aln`, and the modularity fixtures of these roots
+  - **Shared hotspots (append-only, sequenced):** none
+- **`anet-5-wasm-demo-bench`:**
+  - **Depends on:** `anet-2`, `anet-4`
+  - **Owned files:** `lib/os_net_wasm_port.aln`, `lib/os_net_wasm.aln`, `lib/os_net_mock.aln`, `tests/run_aliennet_mock_test.aln`, `examples/alien_os/net_wasm.aln`, `examples/alien_os/net_wasm_mock.aln`, `examples/alien_os/net/alien_browser_chrome.aln`, `examples/alien_os/web_net_bridge.mjs`, the modularity fixtures of these roots, `bench/alien_os/aliennet_bench.aln`, `bench/alien_os/aliennet_results.json`, `docs/assets/bench-aliennet-{light,dark}.svg`
+  - **Shared hotspots (append-only, sequenced):** `README.md` and `docs/benchmarks.md` headline rows
+- **`anet-6-flow-exec`:**
+  - **Depends on:** `anet-3`, the AlienFS amendment of Section 4.4 (export stream, owner lookup, snapshot wrapper, quarantine latch) and the `N17` bridge of `anet-2`
+  - **Owned files:** `lib/os_net_flow_exec.aln`, `examples/alien_os/net/net_t2_host_flow.aln` and its closure fixture, `tests/run_aliennet_flow_exec_test.aln`
+  - **Shared hotspots (append-only, sequenced):** none
 
 Crypto-owned (Section 6.3), AlienFS (Section 4.4), and HW-HAL prerequisites are requested from their owners and are not part of any `anet` track.
 
@@ -1701,153 +2299,618 @@ ac7ee450457fed1a25a9f9d7db02b6c6b5eaefb65b0500000000000000010000
 
 Root arguments are the octets (`v4`) or hextets (`v6`) passed to `os-net-zone-v4` / `os-net-zone-v6`. The expected zones were produced by an independent reference implementation of the Section 3.3 table and match native execution of the reference source exactly. The on-link and own-address rules of Section 5.4 apply after this table.
 
-| # | Input | Root arguments | Zone | Reason |
-| ---: | :--- | :--- | :---: | :--- |
-| 1 | `0.0.0.0` | `v4 0 0 0 0` | `0 DENY` | RFC 1122 this-network |
-| 2 | `0.255.255.255` | `v4 0 255 255 255` | `0 DENY` | this-network /8 top |
-| 3 | `127.0.0.1` | `v4 127 0 0 1` | `1 LOOPBACK` | loopback |
-| 4 | `127.255.255.254` | `v4 127 255 255 254` | `1 LOOPBACK` | loopback /8 |
-| 5 | `10.0.0.1` | `v4 10 0 0 1` | `2 LAN` | RFC 1918 |
-| 6 | `10.255.255.255` | `v4 10 255 255 255` | `2 LAN` | RFC 1918 /8 top |
-| 7 | `172.15.255.255` | `v4 172 15 255 255` | `3 PUBLIC` | just below 172.16/12 |
-| 8 | `172.16.0.1` | `v4 172 16 0 1` | `2 LAN` | RFC 1918 |
-| 9 | `172.31.255.255` | `v4 172 31 255 255` | `2 LAN` | RFC 1918 /12 top |
-| 10 | `172.32.0.1` | `v4 172 32 0 1` | `3 PUBLIC` | just above 172.16/12 |
-| 11 | `192.168.1.1` | `v4 192 168 1 1` | `2 LAN` | RFC 1918 |
-| 12 | `100.63.255.255` | `v4 100 63 255 255` | `3 PUBLIC` | just below CGNAT |
-| 13 | `100.64.0.1` | `v4 100 64 0 1` | `2 LAN` | RFC 6598 CGNAT |
-| 14 | `100.127.255.255` | `v4 100 127 255 255` | `2 LAN` | CGNAT top |
-| 15 | `100.128.0.1` | `v4 100 128 0 1` | `3 PUBLIC` | just above CGNAT |
-| 16 | `100.100.100.200` | `v4 100 100 100 200` | `0 DENY` | metadata override (inside CGNAT) |
-| 17 | `169.254.169.254` | `v4 169 254 169 254` | `0 DENY` | link-local IMDS |
-| 18 | `169.254.0.1` | `v4 169 254 0 1` | `0 DENY` | link-local |
-| 19 | `168.63.129.16` | `v4 168 63 129 16` | `0 DENY` | metadata override (public space) |
-| 20 | `168.63.129.17` | `v4 168 63 129 17` | `3 PUBLIC` | neighbor of override |
-| 21 | `192.0.0.1` | `v4 192 0 0 1` | `0 DENY` | IETF protocol assignments |
-| 22 | `192.0.0.170` | `v4 192 0 0 170` | `0 DENY` | NAT64 discovery |
-| 23 | `192.0.2.1` | `v4 192 0 2 1` | `0 DENY` | TEST-NET-1 |
-| 24 | `192.31.196.1` | `v4 192 31 196 1` | `0 DENY` | AS112-v4 |
-| 25 | `192.52.193.1` | `v4 192 52 193 1` | `0 DENY` | AMT |
-| 26 | `192.88.99.1` | `v4 192 88 99 1` | `0 DENY` | deprecated 6to4 relay |
-| 27 | `192.175.48.1` | `v4 192 175 48 1` | `0 DENY` | AS112 direct delegation |
-| 28 | `198.17.255.255` | `v4 198 17 255 255` | `3 PUBLIC` | just below benchmarking |
-| 29 | `198.18.0.1` | `v4 198 18 0 1` | `0 DENY` | benchmarking |
-| 30 | `198.19.255.255` | `v4 198 19 255 255` | `0 DENY` | benchmarking top |
-| 31 | `198.20.0.1` | `v4 198 20 0 1` | `3 PUBLIC` | just above benchmarking |
-| 32 | `198.51.100.1` | `v4 198 51 100 1` | `0 DENY` | TEST-NET-2 |
-| 33 | `203.0.113.1` | `v4 203 0 113 1` | `0 DENY` | TEST-NET-3 |
-| 34 | `223.255.255.255` | `v4 223 255 255 255` | `3 PUBLIC` | last unicast /8 |
-| 35 | `224.0.0.1` | `v4 224 0 0 1` | `0 DENY` | multicast |
-| 36 | `240.0.0.1` | `v4 240 0 0 1` | `0 DENY` | reserved |
-| 37 | `255.255.255.255` | `v4 255 255 255 255` | `0 DENY` | limited broadcast |
-| 38 | `93.184.216.34` | `v4 93 184 216 34` | `3 PUBLIC` | public |
-| 39 | `1.1.1.1` | `v4 1 1 1 1` | `3 PUBLIC` | public |
-| 40 | `::` | `v6 0 0 0 0 0 0 0 0` | `0 DENY` | unspecified |
-| 41 | `::1` | `v6 0 0 0 0 0 0 0 1` | `1 LOOPBACK` | loopback |
-| 42 | `::169.254.169.254` | `v6 0 0 0 0 0 0 43518 43518` | `0 DENY` | deprecated IPv4-compatible |
-| 43 | `::ffff:127.0.0.1` | `v6 0 0 0 0 0 65535 32512 1` | `1 LOOPBACK` | mapped loopback |
-| 44 | `::ffff:169.254.169.254` | `v6 0 0 0 0 0 65535 43518 43518` | `0 DENY` | mapped IMDS |
-| 45 | `::ffff:10.0.0.1` | `v6 0 0 0 0 0 65535 2560 1` | `2 LAN` | mapped RFC 1918 |
-| 46 | `::ffff:93.184.216.34` | `v6 0 0 0 0 0 65535 23992 55330` | `3 PUBLIC` | mapped public |
-| 47 | `::ffff:0:7f00:1` | `v6 0 0 0 0 65535 0 32512 1` | `0 DENY` | IPv4-translated (SIIT) |
-| 48 | `64:ff9b::5db8:d822` | `v6 100 65435 0 0 0 0 23992 55330` | `3 PUBLIC` | NAT64 WKP to public |
-| 49 | `64:ff9b::a9fe:a9fe` | `v6 100 65435 0 0 0 0 43518 43518` | `0 DENY` | NAT64 WKP to IMDS |
-| 50 | `64:ff9b::a00:1` | `v6 100 65435 0 0 0 0 2560 1` | `0 DENY` | NAT64 WKP to RFC 1918 |
-| 51 | `64:ff9b:1::5db8:d822` | `v6 100 65435 1 0 0 0 23992 55330` | `0 DENY` | local-use NAT64 (RFC 8215) |
-| 52 | `100::1` | `v6 256 0 0 0 0 0 0 1` | `0 DENY` | discard-only |
-| 53 | `fc00::1` | `v6 64512 0 0 0 0 0 0 1` | `2 LAN` | ULA |
-| 54 | `fd12:3456:789a::1` | `v6 64786 13398 30874 0 0 0 0 1` | `2 LAN` | ULA |
-| 55 | `fd00:ec2::254` | `v6 64768 3778 0 0 0 0 0 596` | `0 DENY` | IMDS override (ULA) |
-| 56 | `fd20:ce::254` | `v6 64800 206 0 0 0 0 0 596` | `0 DENY` | IMDS override (ULA) |
-| 57 | `fe80::1` | `v6 65152 0 0 0 0 0 0 1` | `0 DENY` | link-local |
-| 58 | `fec0::1` | `v6 65216 0 0 0 0 0 0 1` | `0 DENY` | deprecated site-local |
-| 59 | `ff02::1` | `v6 65282 0 0 0 0 0 0 1` | `0 DENY` | multicast |
-| 60 | `2001:0:4136:e378:8000:63bf:3fff:fdd2` | `v6 8193 0 16694 58232 32768 25535 16383 64978` | `0 DENY` | Teredo |
-| 61 | `2001:2::1` | `v6 8193 2 0 0 0 0 0 1` | `0 DENY` | benchmarking |
-| 62 | `2001:1ff:ffff::1` | `v6 8193 511 65535 0 0 0 0 1` | `0 DENY` | top of 2001::/23 |
-| 63 | `2001:200::1` | `v6 8193 512 0 0 0 0 0 1` | `3 PUBLIC` | just above 2001::/23 |
-| 64 | `2001:db8::1` | `v6 8193 3512 0 0 0 0 0 1` | `0 DENY` | documentation |
-| 65 | `2002:a9fe:a9fe::1` | `v6 8194 43518 43518 0 0 0 0 1` | `0 DENY` | 6to4 |
-| 66 | `3fff::1` | `v6 16383 0 0 0 0 0 0 1` | `0 DENY` | documentation (RFC 9637) |
-| 67 | `3fff:1000::1` | `v6 16383 4096 0 0 0 0 0 1` | `3 PUBLIC` | just above 3fff::/20 |
-| 68 | `5f00::1` | `v6 24320 0 0 0 0 0 0 1` | `0 DENY` | SRv6 SIDs (outside 2000::/3) |
-| 69 | `4000::1` | `v6 16384 0 0 0 0 0 0 1` | `0 DENY` | outside 2000::/3 |
-| 70 | `2606:2800:220:1:248:1893:25c8:1946` | `v6 9734 10240 544 1 584 6291 9672 6470` | `3 PUBLIC` | public |
+- **1:**
+  - **Input:** `0.0.0.0`
+  - **Root arguments:** `v4 0 0 0 0`
+  - **Zone:** `0 DENY`
+  - **Reason:** RFC 1122 this-network
+- **2:**
+  - **Input:** `0.255.255.255`
+  - **Root arguments:** `v4 0 255 255 255`
+  - **Zone:** `0 DENY`
+  - **Reason:** this-network /8 top
+- **3:**
+  - **Input:** `127.0.0.1`
+  - **Root arguments:** `v4 127 0 0 1`
+  - **Zone:** `1 LOOPBACK`
+  - **Reason:** loopback
+- **4:**
+  - **Input:** `127.255.255.254`
+  - **Root arguments:** `v4 127 255 255 254`
+  - **Zone:** `1 LOOPBACK`
+  - **Reason:** loopback /8
+- **5:**
+  - **Input:** `10.0.0.1`
+  - **Root arguments:** `v4 10 0 0 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** RFC 1918
+- **6:**
+  - **Input:** `10.255.255.255`
+  - **Root arguments:** `v4 10 255 255 255`
+  - **Zone:** `2 LAN`
+  - **Reason:** RFC 1918 /8 top
+- **7:**
+  - **Input:** `172.15.255.255`
+  - **Root arguments:** `v4 172 15 255 255`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just below 172.16/12
+- **8:**
+  - **Input:** `172.16.0.1`
+  - **Root arguments:** `v4 172 16 0 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** RFC 1918
+- **9:**
+  - **Input:** `172.31.255.255`
+  - **Root arguments:** `v4 172 31 255 255`
+  - **Zone:** `2 LAN`
+  - **Reason:** RFC 1918 /12 top
+- **10:**
+  - **Input:** `172.32.0.1`
+  - **Root arguments:** `v4 172 32 0 1`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just above 172.16/12
+- **11:**
+  - **Input:** `192.168.1.1`
+  - **Root arguments:** `v4 192 168 1 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** RFC 1918
+- **12:**
+  - **Input:** `100.63.255.255`
+  - **Root arguments:** `v4 100 63 255 255`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just below CGNAT
+- **13:**
+  - **Input:** `100.64.0.1`
+  - **Root arguments:** `v4 100 64 0 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** RFC 6598 CGNAT
+- **14:**
+  - **Input:** `100.127.255.255`
+  - **Root arguments:** `v4 100 127 255 255`
+  - **Zone:** `2 LAN`
+  - **Reason:** CGNAT top
+- **15:**
+  - **Input:** `100.128.0.1`
+  - **Root arguments:** `v4 100 128 0 1`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just above CGNAT
+- **16:**
+  - **Input:** `100.100.100.200`
+  - **Root arguments:** `v4 100 100 100 200`
+  - **Zone:** `0 DENY`
+  - **Reason:** metadata override (inside CGNAT)
+- **17:**
+  - **Input:** `169.254.169.254`
+  - **Root arguments:** `v4 169 254 169 254`
+  - **Zone:** `0 DENY`
+  - **Reason:** link-local IMDS
+- **18:**
+  - **Input:** `169.254.0.1`
+  - **Root arguments:** `v4 169 254 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** link-local
+- **19:**
+  - **Input:** `168.63.129.16`
+  - **Root arguments:** `v4 168 63 129 16`
+  - **Zone:** `0 DENY`
+  - **Reason:** metadata override (public space)
+- **20:**
+  - **Input:** `168.63.129.17`
+  - **Root arguments:** `v4 168 63 129 17`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** neighbor of override
+- **21:**
+  - **Input:** `192.0.0.1`
+  - **Root arguments:** `v4 192 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** IETF protocol assignments
+- **22:**
+  - **Input:** `192.0.0.170`
+  - **Root arguments:** `v4 192 0 0 170`
+  - **Zone:** `0 DENY`
+  - **Reason:** NAT64 discovery
+- **23:**
+  - **Input:** `192.0.2.1`
+  - **Root arguments:** `v4 192 0 2 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** TEST-NET-1
+- **24:**
+  - **Input:** `192.31.196.1`
+  - **Root arguments:** `v4 192 31 196 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** AS112-v4
+- **25:**
+  - **Input:** `192.52.193.1`
+  - **Root arguments:** `v4 192 52 193 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** AMT
+- **26:**
+  - **Input:** `192.88.99.1`
+  - **Root arguments:** `v4 192 88 99 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** deprecated 6to4 relay
+- **27:**
+  - **Input:** `192.175.48.1`
+  - **Root arguments:** `v4 192 175 48 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** AS112 direct delegation
+- **28:**
+  - **Input:** `198.17.255.255`
+  - **Root arguments:** `v4 198 17 255 255`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just below benchmarking
+- **29:**
+  - **Input:** `198.18.0.1`
+  - **Root arguments:** `v4 198 18 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** benchmarking
+- **30:**
+  - **Input:** `198.19.255.255`
+  - **Root arguments:** `v4 198 19 255 255`
+  - **Zone:** `0 DENY`
+  - **Reason:** benchmarking top
+- **31:**
+  - **Input:** `198.20.0.1`
+  - **Root arguments:** `v4 198 20 0 1`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just above benchmarking
+- **32:**
+  - **Input:** `198.51.100.1`
+  - **Root arguments:** `v4 198 51 100 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** TEST-NET-2
+- **33:**
+  - **Input:** `203.0.113.1`
+  - **Root arguments:** `v4 203 0 113 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** TEST-NET-3
+- **34:**
+  - **Input:** `223.255.255.255`
+  - **Root arguments:** `v4 223 255 255 255`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** last unicast /8
+- **35:**
+  - **Input:** `224.0.0.1`
+  - **Root arguments:** `v4 224 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** multicast
+- **36:**
+  - **Input:** `240.0.0.1`
+  - **Root arguments:** `v4 240 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** reserved
+- **37:**
+  - **Input:** `255.255.255.255`
+  - **Root arguments:** `v4 255 255 255 255`
+  - **Zone:** `0 DENY`
+  - **Reason:** limited broadcast
+- **38:**
+  - **Input:** `93.184.216.34`
+  - **Root arguments:** `v4 93 184 216 34`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** public
+- **39:**
+  - **Input:** `1.1.1.1`
+  - **Root arguments:** `v4 1 1 1 1`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** public
+- **40:**
+  - **Input:** `::`
+  - **Root arguments:** `v6 0 0 0 0 0 0 0 0`
+  - **Zone:** `0 DENY`
+  - **Reason:** unspecified
+- **41:**
+  - **Input:** `::1`
+  - **Root arguments:** `v6 0 0 0 0 0 0 0 1`
+  - **Zone:** `1 LOOPBACK`
+  - **Reason:** loopback
+- **42:**
+  - **Input:** `::169.254.169.254`
+  - **Root arguments:** `v6 0 0 0 0 0 0 43518 43518`
+  - **Zone:** `0 DENY`
+  - **Reason:** deprecated IPv4-compatible
+- **43:**
+  - **Input:** `::ffff:127.0.0.1`
+  - **Root arguments:** `v6 0 0 0 0 0 65535 32512 1`
+  - **Zone:** `1 LOOPBACK`
+  - **Reason:** mapped loopback
+- **44:**
+  - **Input:** `::ffff:169.254.169.254`
+  - **Root arguments:** `v6 0 0 0 0 0 65535 43518 43518`
+  - **Zone:** `0 DENY`
+  - **Reason:** mapped IMDS
+- **45:**
+  - **Input:** `::ffff:10.0.0.1`
+  - **Root arguments:** `v6 0 0 0 0 0 65535 2560 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** mapped RFC 1918
+- **46:**
+  - **Input:** `::ffff:93.184.216.34`
+  - **Root arguments:** `v6 0 0 0 0 0 65535 23992 55330`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** mapped public
+- **47:**
+  - **Input:** `::ffff:0:7f00:1`
+  - **Root arguments:** `v6 0 0 0 0 65535 0 32512 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** IPv4-translated (SIIT)
+- **48:**
+  - **Input:** `64:ff9b::5db8:d822`
+  - **Root arguments:** `v6 100 65435 0 0 0 0 23992 55330`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** NAT64 WKP to public
+- **49:**
+  - **Input:** `64:ff9b::a9fe:a9fe`
+  - **Root arguments:** `v6 100 65435 0 0 0 0 43518 43518`
+  - **Zone:** `0 DENY`
+  - **Reason:** NAT64 WKP to IMDS
+- **50:**
+  - **Input:** `64:ff9b::a00:1`
+  - **Root arguments:** `v6 100 65435 0 0 0 0 2560 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** NAT64 WKP to RFC 1918
+- **51:**
+  - **Input:** `64:ff9b:1::5db8:d822`
+  - **Root arguments:** `v6 100 65435 1 0 0 0 23992 55330`
+  - **Zone:** `0 DENY`
+  - **Reason:** local-use NAT64 (RFC 8215)
+- **52:**
+  - **Input:** `100::1`
+  - **Root arguments:** `v6 256 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** discard-only
+- **53:**
+  - **Input:** `fc00::1`
+  - **Root arguments:** `v6 64512 0 0 0 0 0 0 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** ULA
+- **54:**
+  - **Input:** `fd12:3456:789a::1`
+  - **Root arguments:** `v6 64786 13398 30874 0 0 0 0 1`
+  - **Zone:** `2 LAN`
+  - **Reason:** ULA
+- **55:**
+  - **Input:** `fd00:ec2::254`
+  - **Root arguments:** `v6 64768 3778 0 0 0 0 0 596`
+  - **Zone:** `0 DENY`
+  - **Reason:** IMDS override (ULA)
+- **56:**
+  - **Input:** `fd20:ce::254`
+  - **Root arguments:** `v6 64800 206 0 0 0 0 0 596`
+  - **Zone:** `0 DENY`
+  - **Reason:** IMDS override (ULA)
+- **57:**
+  - **Input:** `fe80::1`
+  - **Root arguments:** `v6 65152 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** link-local
+- **58:**
+  - **Input:** `fec0::1`
+  - **Root arguments:** `v6 65216 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** deprecated site-local
+- **59:**
+  - **Input:** `ff02::1`
+  - **Root arguments:** `v6 65282 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** multicast
+- **60:**
+  - **Input:** `2001:0:4136:e378:8000:63bf:3fff:fdd2`
+  - **Root arguments:** `v6 8193 0 16694 58232 32768 25535 16383 64978`
+  - **Zone:** `0 DENY`
+  - **Reason:** Teredo
+- **61:**
+  - **Input:** `2001:2::1`
+  - **Root arguments:** `v6 8193 2 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** benchmarking
+- **62:**
+  - **Input:** `2001:1ff:ffff::1`
+  - **Root arguments:** `v6 8193 511 65535 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** top of 2001::/23
+- **63:**
+  - **Input:** `2001:200::1`
+  - **Root arguments:** `v6 8193 512 0 0 0 0 0 1`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just above 2001::/23
+- **64:**
+  - **Input:** `2001:db8::1`
+  - **Root arguments:** `v6 8193 3512 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** documentation
+- **65:**
+  - **Input:** `2002:a9fe:a9fe::1`
+  - **Root arguments:** `v6 8194 43518 43518 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** 6to4
+- **66:**
+  - **Input:** `3fff::1`
+  - **Root arguments:** `v6 16383 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** documentation (RFC 9637)
+- **67:**
+  - **Input:** `3fff:1000::1`
+  - **Root arguments:** `v6 16383 4096 0 0 0 0 0 1`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** just above 3fff::/20
+- **68:**
+  - **Input:** `5f00::1`
+  - **Root arguments:** `v6 24320 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** SRv6 SIDs (outside 2000::/3)
+- **69:**
+  - **Input:** `4000::1`
+  - **Root arguments:** `v6 16384 0 0 0 0 0 0 1`
+  - **Zone:** `0 DENY`
+  - **Reason:** outside 2000::/3
+- **70:**
+  - **Input:** `2606:2800:220:1:248:1893:25c8:1946`
+  - **Root arguments:** `v6 9734 10240 544 1 584 6291 9672 6470`
+  - **Zone:** `3 PUBLIC`
+  - **Reason:** public
 
 ### A.4a Normative Zone Prefix Table (the source of `ZoneSpec`)
 
 `ZoneSpec` (Section 3.4, `N2`) is a hand transcription of this table; the reference source of Section 3.3 must agree with it on every input, and the gate adds a boundary vector on each side of every prefix edge below. Rows are evaluated in order; the first match decides. The table is a conservative policy table, not a statement about routability.
 
-| Family | Prefix or address | Zone | Reason |
-| :--- | :--- | :---: | :--- |
-| IPv4 | any octet outside `0..255` | `DENY` | malformed input |
-| IPv4 | `0.0.0.0/8` | `DENY` | "this network" (RFC 791, RFC 1122) |
-| IPv4 | `100.100.100.200/32` | `DENY` | cloud metadata endpoint |
-| IPv4 | `168.63.129.16/32` | `DENY` | cloud platform endpoint |
-| IPv4 | `169.254.0.0/16` | `DENY` | link-local, including `169.254.169.254` metadata (RFC 3927) |
-| IPv4 | `192.0.0.0/24` | `DENY` | IETF protocol assignments (RFC 6890) |
-| IPv4 | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` | `DENY` | documentation (RFC 5737) |
-| IPv4 | `192.31.196.0/24`, `192.175.48.0/24` | `DENY` | AS112 (RFC 7535, RFC 7534) |
-| IPv4 | `192.52.193.0/24` | `DENY` | AMT (RFC 7450) |
-| IPv4 | `192.88.99.0/24` | `DENY` | deprecated 6to4 relay anycast (RFC 7526) |
-| IPv4 | `198.18.0.0/15` | `DENY` | benchmarking (RFC 2544) |
-| IPv4 | `224.0.0.0/4`, `240.0.0.0/4` (including `255.255.255.255`) | `DENY` | multicast, reserved, limited broadcast |
-| IPv4 | `127.0.0.0/8` | `LOOPBACK` | loopback (RFC 1122) |
-| IPv4 | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `LAN` | private (RFC 1918) |
-| IPv4 | `100.64.0.0/10` | `LAN` | shared address space (RFC 6598) |
-| IPv4 | everything else | `PUBLIC` | |
-| IPv6 | any hextet outside `0..65535` | `DENY` | malformed input |
-| IPv6 | `::1` | `LOOPBACK` | loopback (RFC 4291) |
-| IPv6 | every other address in `::/80` with hextet 5 equal to `0` (including `::` and the deprecated IPv4-compatible `::/96`) | `DENY` | unspecified and deprecated forms |
-| IPv6 | `::ffff:0:0/96` | the zone of the embedded IPv4 address | IPv4-mapped (RFC 4291) |
-| IPv6 | `64:ff9b::/96` | `PUBLIC` if the embedded IPv4 address is `PUBLIC`, else `DENY` | NAT64 well-known prefix (RFC 6052) |
-| IPv6 | `fd00:ec2::254`, `fd20:ce::254` | `DENY` | cloud metadata endpoints |
-| IPv6 | `fc00::/7` | `LAN` | unique local (RFC 4193) |
-| IPv6 | `2001::/23` | `DENY` | IETF protocol assignments, including Teredo `2001::/32` and benchmarking (RFC 6890) |
-| IPv6 | `2001:db8::/32`, `3fff::/20` | `DENY` | documentation (RFC 3849, RFC 9637) |
-| IPv6 | `2002::/16` | `DENY` | 6to4 (RFC 3056) |
-| IPv6 | the rest of `2000::/3` | `PUBLIC` | global unicast |
-| IPv6 | everything else (including `fe80::/10` and `ff00::/8`) | `DENY` | link-local, multicast, and unassigned space |
+- **IPv4:**
+  - **Prefix or address:** any octet outside `0..255`
+  - **Zone:** `DENY`
+  - **Reason:** malformed input
+- **IPv4:**
+  - **Prefix or address:** `0.0.0.0/8`
+  - **Zone:** `DENY`
+  - **Reason:** "this network" (RFC 791, RFC 1122)
+- **IPv4:**
+  - **Prefix or address:** `100.100.100.200/32`
+  - **Zone:** `DENY`
+  - **Reason:** cloud metadata endpoint
+- **IPv4:**
+  - **Prefix or address:** `168.63.129.16/32`
+  - **Zone:** `DENY`
+  - **Reason:** cloud platform endpoint
+- **IPv4:**
+  - **Prefix or address:** `169.254.0.0/16`
+  - **Zone:** `DENY`
+  - **Reason:** link-local, including `169.254.169.254` metadata (RFC 3927)
+- **IPv4:**
+  - **Prefix or address:** `192.0.0.0/24`
+  - **Zone:** `DENY`
+  - **Reason:** IETF protocol assignments (RFC 6890)
+- **IPv4:**
+  - **Prefix or address:** `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`
+  - **Zone:** `DENY`
+  - **Reason:** documentation (RFC 5737)
+- **IPv4:**
+  - **Prefix or address:** `192.31.196.0/24`, `192.175.48.0/24`
+  - **Zone:** `DENY`
+  - **Reason:** AS112 (RFC 7535, RFC 7534)
+- **IPv4:**
+  - **Prefix or address:** `192.52.193.0/24`
+  - **Zone:** `DENY`
+  - **Reason:** AMT (RFC 7450)
+- **IPv4:**
+  - **Prefix or address:** `192.88.99.0/24`
+  - **Zone:** `DENY`
+  - **Reason:** deprecated 6to4 relay anycast (RFC 7526)
+- **IPv4:**
+  - **Prefix or address:** `198.18.0.0/15`
+  - **Zone:** `DENY`
+  - **Reason:** benchmarking (RFC 2544)
+- **IPv4:**
+  - **Prefix or address:** `224.0.0.0/4`, `240.0.0.0/4` (including `255.255.255.255`)
+  - **Zone:** `DENY`
+  - **Reason:** multicast, reserved, limited broadcast
+- **IPv4:**
+  - **Prefix or address:** `127.0.0.0/8`
+  - **Zone:** `LOOPBACK`
+  - **Reason:** loopback (RFC 1122)
+- **IPv4:**
+  - **Prefix or address:** `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+  - **Zone:** `LAN`
+  - **Reason:** private (RFC 1918)
+- **IPv4:**
+  - **Prefix or address:** `100.64.0.0/10`
+  - **Zone:** `LAN`
+  - **Reason:** shared address space (RFC 6598)
+- **IPv4:**
+  - **Prefix or address:** everything else
+  - **Zone:** `PUBLIC`
+- **IPv6:**
+  - **Prefix or address:** any hextet outside `0..65535`
+  - **Zone:** `DENY`
+  - **Reason:** malformed input
+- **IPv6:**
+  - **Prefix or address:** `::1`
+  - **Zone:** `LOOPBACK`
+  - **Reason:** loopback (RFC 4291)
+- **IPv6:**
+  - **Prefix or address:** every other address in `::/80` with hextet 5 equal to `0` (including `::` and the deprecated IPv4-compatible `::/96`)
+  - **Zone:** `DENY`
+  - **Reason:** unspecified and deprecated forms
+- **IPv6:**
+  - **Prefix or address:** `::ffff:0:0/96`
+  - **Zone:** the zone of the embedded IPv4 address
+  - **Reason:** IPv4-mapped (RFC 4291)
+- **IPv6:**
+  - **Prefix or address:** `64:ff9b::/96`
+  - **Zone:** `PUBLIC` if the embedded IPv4 address is `PUBLIC`, else `DENY`
+  - **Reason:** NAT64 well-known prefix (RFC 6052)
+- **IPv6:**
+  - **Prefix or address:** `fd00:ec2::254`, `fd20:ce::254`
+  - **Zone:** `DENY`
+  - **Reason:** cloud metadata endpoints
+- **IPv6:**
+  - **Prefix or address:** `fc00::/7`
+  - **Zone:** `LAN`
+  - **Reason:** unique local (RFC 4193)
+- **IPv6:**
+  - **Prefix or address:** `2001::/23`
+  - **Zone:** `DENY`
+  - **Reason:** IETF protocol assignments, including Teredo `2001::/32` and benchmarking (RFC 6890)
+- **IPv6:**
+  - **Prefix or address:** `2001:db8::/32`, `3fff::/20`
+  - **Zone:** `DENY`
+  - **Reason:** documentation (RFC 3849, RFC 9637)
+- **IPv6:**
+  - **Prefix or address:** `2002::/16`
+  - **Zone:** `DENY`
+  - **Reason:** 6to4 (RFC 3056)
+- **IPv6:**
+  - **Prefix or address:** the rest of `2000::/3`
+  - **Zone:** `PUBLIC`
+  - **Reason:** global unicast
+- **IPv6:**
+  - **Prefix or address:** everything else (including `fe80::/10` and `ff00::/8`)
+  - **Zone:** `DENY`
+  - **Reason:** link-local, multicast, and unassigned space
 
 ### A.5 Redirect Truth Table (`os-net-redirect-step`)
 
-| `hop`, `max` | `cur`, `next` | `same-origin` | `status` | `safe-method` | `has-body` | Result |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `0`, `5` | `1`, `1` | `1` | `302` | `0` | `0` | `1` (follow; same origin along the chain) |
-| `0`, `5` | `1`, `1` | `0` | `302` | `1` | `0` | `2` (follow with fresh headers) |
-| `0`, `5` | `1`, `1` | `0` | `302` | `0` | `0` | `0` (cross-origin unsafe method) |
-| `0`, `5` | `1`, `1` | `0` | `307` | `1` | `1` | `0` (cross-origin body) |
-| `0`, `5` | `1`, `8` | `1` | `302` | `1` | `0` | `0` (downgrade) |
-| `5`, `5` | `1`, `1` | `1` | `302` | `1` | `0` | `0` (hop limit) |
-| `0`, `6` | `1`, `1` | `1` | `302` | `1` | `0` | `0` (`max_redirects > 5`) |
-| `0`, `5` | `1`, `1` | `1` | `200` | `1` | `0` | `0` (not a redirect) |
-| `0`, `5` | `1`, `1` | `1` | `307` | `0` | `1` | `1` (same-origin 307 keeps method and body) |
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `1`
+  - **`status`:** `302`
+  - **`safe-method`:** `0`
+  - **`has-body`:** `0`
+  - **Result:** `1` (follow; same origin along the chain)
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `0`
+  - **`status`:** `302`
+  - **`safe-method`:** `1`
+  - **`has-body`:** `0`
+  - **Result:** `2` (follow with fresh headers)
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `0`
+  - **`status`:** `302`
+  - **`safe-method`:** `0`
+  - **`has-body`:** `0`
+  - **Result:** `0` (cross-origin unsafe method)
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `0`
+  - **`status`:** `307`
+  - **`safe-method`:** `1`
+  - **`has-body`:** `1`
+  - **Result:** `0` (cross-origin body)
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `8`
+  - **`same-origin`:** `1`
+  - **`status`:** `302`
+  - **`safe-method`:** `1`
+  - **`has-body`:** `0`
+  - **Result:** `0` (downgrade)
+- **`5`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `1`
+  - **`status`:** `302`
+  - **`safe-method`:** `1`
+  - **`has-body`:** `0`
+  - **Result:** `0` (hop limit)
+- **`0`, `6`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `1`
+  - **`status`:** `302`
+  - **`safe-method`:** `1`
+  - **`has-body`:** `0`
+  - **Result:** `0` (`max_redirects > 5`)
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `1`
+  - **`status`:** `200`
+  - **`safe-method`:** `1`
+  - **`has-body`:** `0`
+  - **Result:** `0` (not a redirect)
+- **`0`, `5`:**
+  - **`cur`, `next`:** `1`, `1`
+  - **`same-origin`:** `1`
+  - **`status`:** `307`
+  - **`safe-method`:** `0`
+  - **`has-body`:** `1`
+  - **Result:** `1` (same-origin 307 keeps method and body)
 
 ### A.6 `T1` Static Network Data Layout (Page-Mapped, Allocated at Init)
 
 All `T1` network state lives in four 4 KiB pages allocated at init: three device-visible DMA pages and one broker-private page, so the IOMMU (where present) maps only the DMA pages. No buffer or virtqueue crosses a page boundary, so the pages need not be contiguous. The RX, TX, broker, service, and driver paths perform no allocation afterwards (checked by an allocation-trap build and a measured high-water test that includes queues, waiters, policy copies, the service path with its syscall result construction, the driver IPC path, and driver memory). A generated layout assertion in `os_net_core` checks every offset below at build time. An interface fault on `T1` is terminal for the boot (Section 7.2), so no replacement pages are ever needed.
 
-| Page | Offset | Structure | Size |
-| :--- | :--- | :--- | ---: |
-| DMA 0 | `0x000` | RX buffer 0 | 1,536 B |
-| DMA 0 | `0x600` | RX buffer 1 | 1,536 B |
-| DMA 0 | `0xC00` | RX virtqueue: 4 descriptors of 16 B, avail ring (16 B), used ring (40 B), padding | 128 B |
-| DMA 0 | `0xC80` | unused (never holds private data) | 896 B |
-| DMA 1 | `0x000` | RX buffer 2 | 1,536 B |
-| DMA 1 | `0x600` | TX buffer 0 | 1,536 B |
-| DMA 1 | `0xC00` | TX virtqueue (same layout) | 128 B |
-| DMA 1 | `0xC80` | unused | 896 B |
-| DMA 2 | `0x000` | TX buffer 1 | 1,536 B |
-| DMA 2 | `0x600` | TX buffer 2 | 1,536 B |
-| DMA 2 | `0xC00` | unused | 1,024 B |
-| private | `0x000` | broker-private RX copy buffer (Section 7.1) | 1,536 B |
-| private | `0x600` | ARP cache, 8 entries of 16 B (IPv4 4 B, MAC 6 B, state, flags, expiry 4 B); dynamic only (Section 6.6) | 128 B |
-| private | `0x680` | host-map copy, 8 entries of 72 B (name at most 63 B plus length, one IPv4 address, flags) | 576 B |
-| private | `0x8C0` | `NetCapTable`, 8 slots of 128 B (at most 6 grants plus the 2 admin caps; 12 eight-byte words, 15 single-byte fields, 4 two-byte fields, host-map index; no derivation on `T1`, so no ancestry and no `burned_by`) | 1,024 B |
-| private | `0xCC0` | `ConnRecord`s, 4 UDP endpoints of 128 B (the `K6` tuple of 9 eight-byte words, two cumulative byte counters and the lease of 8 B each, peer address and ports 8 B, 8 state bytes, tokens and milestone; no ancestry, flow, TLS, or idempotency fields, which `T1` never uses) | 512 B |
-| private | `0xEC0` | interface record (27 B), 6 buffer records `(gen u64 saturating, state 1 B, owner endpoint index 1 B, owner endpoint generation low 16 bits 2 B)` of 12 B (the TX ownership and the RX hold's binding), timers as 32-bit millisecond deltas from boot with wrap-safe comparison plus the 64-bit last-service reading (56 B including waiters), rate-limit counters (16 B), driver IPC control (64 B), padding | 256 B |
-| private | `0xFC0` | TX header scratch (Ethernet, IPv4, and UDP headers of the next send, 42 B used; the 12 B zero virtio header and the zero pad are written directly into the TX buffer by step 5) | 64 B |
-| **Total** | | 3 DMA pages plus 1 private page | **16,384 B** |
+- **DMA 0:**
+  - **Offset:** `0x000`
+  - **Structure:** RX buffer 0
+  - **Size:** 1,536 B
+- **DMA 0:**
+  - **Offset:** `0x600`
+  - **Structure:** RX buffer 1
+  - **Size:** 1,536 B
+- **DMA 0:**
+  - **Offset:** `0xC00`
+  - **Structure:** RX virtqueue: 4 descriptors of 16 B, avail ring (16 B), used ring (40 B), padding
+  - **Size:** 128 B
+- **DMA 0:**
+  - **Offset:** `0xC80`
+  - **Structure:** unused (never holds private data)
+  - **Size:** 896 B
+- **DMA 1:**
+  - **Offset:** `0x000`
+  - **Structure:** RX buffer 2
+  - **Size:** 1,536 B
+- **DMA 1:**
+  - **Offset:** `0x600`
+  - **Structure:** TX buffer 0
+  - **Size:** 1,536 B
+- **DMA 1:**
+  - **Offset:** `0xC00`
+  - **Structure:** TX virtqueue (same layout)
+  - **Size:** 128 B
+- **DMA 1:**
+  - **Offset:** `0xC80`
+  - **Structure:** unused
+  - **Size:** 896 B
+- **DMA 2:**
+  - **Offset:** `0x000`
+  - **Structure:** TX buffer 1
+  - **Size:** 1,536 B
+- **DMA 2:**
+  - **Offset:** `0x600`
+  - **Structure:** TX buffer 2
+  - **Size:** 1,536 B
+- **DMA 2:**
+  - **Offset:** `0xC00`
+  - **Structure:** unused
+  - **Size:** 1,024 B
+- **private:**
+  - **Offset:** `0x000`
+  - **Structure:** broker-private RX copy buffer (Section 7.1)
+  - **Size:** 1,536 B
+- **private:**
+  - **Offset:** `0x600`
+  - **Structure:** ARP cache, 8 entries of 16 B (IPv4 4 B, MAC 6 B, state, flags, expiry 4 B); dynamic only (Section 6.6)
+  - **Size:** 128 B
+- **private:**
+  - **Offset:** `0x680`
+  - **Structure:** host-map copy, 8 entries of 72 B (name at most 63 B plus length, one IPv4 address, flags)
+  - **Size:** 576 B
+- **private:**
+  - **Offset:** `0x8C0`
+  - **Structure:** `NetCapTable`, 8 slots of 128 B (at most 6 grants plus the 2 admin caps; 12 eight-byte words, 15 single-byte fields, 4 two-byte fields, host-map index; no derivation on `T1`, so no ancestry and no `burned_by`)
+  - **Size:** 1,024 B
+- **private:**
+  - **Offset:** `0xCC0`
+  - **Structure:** `ConnRecord`s, 4 UDP endpoints of 128 B (the `K6` tuple of 9 eight-byte words, two cumulative byte counters and the lease of 8 B each, peer address and ports 8 B, 8 state bytes, tokens and milestone; no ancestry, flow, TLS, or idempotency fields, which `T1` never uses)
+  - **Size:** 512 B
+- **private:**
+  - **Offset:** `0xEC0`
+  - **Structure:** interface record (27 B), 6 buffer records `(gen u64 saturating, state 1 B, owner endpoint index 1 B, owner endpoint generation low 16 bits 2 B)` of 12 B (the TX ownership and the RX hold's binding), timers as 32-bit millisecond deltas from boot with wrap-safe comparison plus the 64-bit last-service reading (56 B including waiters), rate-limit counters (16 B), driver IPC control (64 B), padding
+  - **Size:** 256 B
+- **private:**
+  - **Offset:** `0xFC0`
+  - **Structure:** TX header scratch (Ethernet, IPv4, and UDP headers of the next send, 42 B used; the 12 B zero virtio header and the zero pad are written directly into the TX buffer by step 5)
+  - **Size:** 64 B
+- **Total:**
+  - **Structure:** 3 DMA pages plus 1 private page
+  - **Size:** **16,384 B**
 
 `T1` has no resolver, no TCP, no listeners, no flows, no handles beyond the 4 endpoints, and no stored service responses (the `net-*` calls return their results directly, Section 4.9). RX is synchronous: one completion at a time is copied into the private RX buffer and parsed; the buffer then holds at most one datagram for its endpoint until `net-recv` copies it out or 100 ms pass (Section 6.6; the `T1` driver loop's timer services the hold), and no further completion is accepted meanwhile, so the device's RX ring is the only queue. TX is synchronous too: `net-send` assembles the headers in the 64 B private header scratch at `0xFC0`, reserves a free TX buffer, and writes the DMA buffer only inside the checked emission after the final check (Section 6.6), or returns `NetErrCall(ERR_LIMIT)` when all three TX buffers are in flight. The RX hold's endpoint index and generation and its 100 ms deadline live in the buffer-record area at `0xEC0`; each endpoint's persistent port cursor (its `local port` field, from which the next port of its range is derived) and its `next_open_not_before` deadline live in its record, and each TX buffer record names the endpoint index and generation its post belongs to. `ConnRecord` packing (128 B): `conn_id` and the `K6` words except `ifc_id` (nine 8-byte words) at offsets `0..71`, `payload_sent` `72`, `payload_recv` `80`, `lease_exp` `88`, peer IPv4 `96`, peer port `100`, local port `102`, `ifc_id`, `state` (closing iff `state = CLOSING`), `mode`, `zone`, `sink`, `scheme`, `cancelled` (the endpoint record is also the operation's `OpRecord`), `refunded` at `104..111`, tokens at `112`, milestone at `113`, the accumulated dependency set (bits `0..2`: `RESOLVER`, `PEER`, `OBJECT`) and the count of outstanding TX posts (bits `3..4`, at most 3) at `114`, the compact terminal result (result 1 B, allowlisted code index 1 B, milestone 1 B, flags 1 B, so repeated reads of a terminal result need no stored service response) at `115..118`, the operation's ingress label element (`ingress_cls` 2 bits and `ingress_sinks` 6 bits; `T1` has no `OBJECT`) at `119`, the endpoint index's `next_open_not_before` deadline (Section 6.6: every close and every TX completion of a closed generation can only EXTEND it) at `120..127`. Stacks and `.text` are measured by the modularity gate. Validator `V11` clamps `T1` policies to exactly this capacity.
 
@@ -1855,31 +2918,75 @@ All `T1` network state lives in four 4 KiB pages allocated at init: three device
 
 `N16` covers exactly the 23 decision roots of the Section 3.3 arity table. The middle column is the `N16` obligation: for each parameter, any value outside the listed set forces `false` (`0` for `redirect-step`, `zone-v4`, and `zone-v6`) whatever the other arguments are, and the gate generates one malformed-input obligation per parameter and root from this column. Each set is an OUTER bound: `N16` claims only that a value outside it forces the denial, not that every value inside is accepted. The right column lists the root's RELATIONAL clauses, which are part of the root and are proved, one named lemma per clause, by `N19` for the boolean roots and by `N9` for the `Int` root `redirect-step` (Section 3.4), not by `N16`. `MAX = 4503599627370495`; `LIFE` abbreviates the lifecycle sets `cap-active = 1`; `anc-alive = 1`; `cap-boot`, `live-boot`, `cap-owner`, `caller-dom`, `cap-gen`, `caller-gen`, `cap-net-ep`, `live-net-ep`, `cap-slot-ep`, `live-slot-ep` in `1..MAX`; `now-ms`, `lease-exp` in `0..MAX` and `LIFE-REL` the relations `cap-boot = live-boot`, `cap-owner = caller-dom`, `cap-gen = caller-gen`, `cap-net-ep = live-net-ep`, `cap-slot-ep = live-slot-ep`; lease rule `lease-exp = 0 or 1 <= now-ms <= lease-exp`.
 
-| Decision root | Per-parameter domains (`N16`) | Relational clauses |
-| :--- | :--- | :--- |
-| `chain-alive` | `depth` in `0..8`; each `h_i` in `{0, 31}` | `h_i = 31` iff `i < depth` |
-| `zone-v4` | each octet in `0..255` (else result `0`) | none: a total classifier |
-| `zone-v6` | each hextet in `0..65535` (else result `0`) | none: a total classifier |
-| `prov-ok` | `dom-hwm` in `0..2`; `dom-fhwm` in `0..1`; `dom-sinks` in `0..63`; `req-sink` in `{8, 16}` | `dom-hwm = 2 -> req-sink = 8`; `(dom-sinks & req-sink) = req-sink` |
-| `zone-ok` | `zone` in `1..3`; `cap-zones` in `0..7`; `untrusted`, `lo-dev` in `{0, 1}` | zone bit of `zone` in `cap-zones`; `zone = 1 -> lo-dev = 1 and untrusted = 0`; `zone = 2 -> untrusted = 0` |
-| `cap-live-nq-p` | `LIFE` | `LIFE-REL` |
-| `cap-live-p` | `LIFE`; `quarantined = 0` | `LIFE-REL` |
-| `quota-admit` | `cur`, `delta`, `limit` in `0..MAX` | `cur <= limit`; `delta <= limit - cur` |
-| `chunk-admit` | `cur`, `limit` in `0..MAX`; `len` in `1..65536` | `cur <= limit`; `len <= limit - cur` |
-| `flow-pair-ok` | `fs-cap-kind = 2`; `fs-cap-flags` in `{3, 7}`; `fs-cid-pinned = 1`; `fs-req-sink = 16`; `net-req-sink = 16`; `req-scheme = 1`; `obj-size`, `max-req-bytes` in `0..MAX`; `flow-method` in `{1, 2}`; `path-match = 1`; `max-redirects = 0` | `obj-size <= max-req-bytes` |
-| `resolve` | `LIFE`; `quarantined = 0`; `dom-untrusted`, `host-ip`, `needs-query` in `{0, 1}`; `dom-hwm`, `dom-fhwm` in `0..4`; `dom-sinks` in `0..63`; `cap-kind = 0`; `cap-ops` in `{1, 2, 3}`; `req-op` in `{1, 2}`; `cap-flags` in `{0, 1, 4, 5}`; `cap-sinks` in `{8, 16, 24}`; `cap-schemes` in `1..63`; `cap-tls` in `0..3`; `req-scheme` in `{1, 2, 4, 8, 16, 32}`; `cap-pmin`, `cap-pmax`, `req-port` in `1..65535`; `host-match = 1`; `conn-room` in `1..MAX` | `LIFE-REL`; `req-op` in `cap-ops`; untrusted `-> (cap-flags & 4) = 4, req-op = 1, cap-tls >= 1`; scheme class of `cap-schemes` matches `cap-tls`; `req-scheme` in `cap-schemes`; `cap-pmin <= req-port <= cap-pmax`; `host-ip = 1 -> cap-tls in {0, 3}`; `needs-query = 1 -> (cap-sinks & 16) = 16` and `prov-ok(dom-hwm, dom-fhwm, dom-sinks, 16)` |
-| `dial` | as `resolve` without `needs-query`, but `dom-hwm` in `0..2` and `dom-fhwm` in `0..1` (provenance is always evaluated); plus `cap-zones` in `0..7`, `req-zone` in `1..3`, `lo-dev` in `{0, 1}` | as `resolve` without the `needs-query` clause, plus `zone-ok(req-zone, cap-zones, dom-untrusted, lo-dev)`; `req-scheme >= 8 -> req-zone in {1, 2}`; untrusted `-> req-zone = 3`; zone sink of `req-zone` in `cap-sinks`; `prov-ok` for that sink |
-| `flow` (its own 44 parameters) | `LIFE`; `quarantined = 0`; `dom-untrusted = 0`; `dom-hwm`, `dom-fhwm` in `0..1`; `dom-sinks` in `0..63`; `cap-kind = 0`; `cap-ops` in `{2, 3}`; `cap-flags` in `{0, 1, 4, 5}`; `cap-sinks` in `{16, 24}`; `cap-zones` in `2..7`; `cap-schemes` in `{1, 3, 5, 7}`; `cap-tls` in `1..3`; `cap-pmin`, `cap-pmax`, `req-port` in `1..65535`; `req-scheme = 1`; `req-zone` in `{2, 3}`; `host-match = 1`; `host-ip`, `lo-dev` in `{0, 1}`; `conn-room` in `1..MAX`; `fs-cap-kind = 2`; `fs-cap-flags` in `{3, 7}`; `fs-cid-pinned = 1`; `fs-req-sink = 16`; `obj-size`, `max-req-bytes` in `0..MAX`; `flow-method` in `{1, 2}`; `path-match = 1`; `max-redirects = 0` | `LIFE-REL`; `cap-pmin <= req-port <= cap-pmax`; `host-ip = 1 -> cap-tls = 3`; zone bit of `req-zone` in `cap-zones`; `(dom-sinks & 16) = 16`; `obj-size <= max-req-bytes` |
-| `session` | `cap-tls` in `0..3`; `req-scheme` in `{1, 2, 4, 8, 16, 32}`; `kex-policy`, `chain-ok`, `san-ok`, `pin-ok`, `kex-hybrid`, `alpn-ok`, `resumed` in `{0, 1}`; `tls-ver` in `{0, 13}` | `cap-tls = 0 -> req-scheme >= 8, tls-ver = 0, kex-policy = 0`; `cap-tls >= 1 -> req-scheme < 8, tls-ver = 13, resumed = 0, alpn-ok = 1, (kex-policy = 0 or kex-hybrid = 1)`; mode `1`: `chain-ok = san-ok = 1`; mode `2`: also `pin-ok = 1`; mode `3`: `pin-ok = 1` |
-| `stream-live` | `anc-alive = 1`; `s-oneshot`, `slot-active` in `{0, 1}`; `s-slot-ep`, `live-slot-ep`, `s-boot`, `live-boot`, `s-owner`, `caller-dom`, `s-gen`, `caller-gen`, `s-net-ep`, `live-net-ep`, `s-ifc-ep`, `live-ifc-ep` in `1..MAX`; `ifc-up = 1`; `conn-open = 1`; `now-ms`, `s-lease` in `0..MAX`; `quarantined = 0` | `s-oneshot = 1 or slot-active = 1`; the six equalities `s-x = live-x` (or `= caller-x`); lease rule over `s-lease` |
-| `tx-chunk` | the `stream-live` domains; `dom-hwm` in `0..2`; `dom-fhwm` in `0..1`; `dom-sinks` in `0..63`; `s-sink` in `{8, 16}`; `bytes-sent`, `max-bytes` in `0..MAX`; `chunk-len` in `1..65536` | the `stream-live` relations; `dom-hwm = 2 -> s-sink = 8`; `(dom-sinks & s-sink) = s-sink`; `bytes-sent <= max-bytes`; `chunk-len <= max-bytes - bytes-sent` |
-| `rx-chunk` | the `stream-live` domains; `in-cls` in `0..3`; `in-sinks` in `0..63`; `bytes-recv`, `max-bytes` in `0..MAX`; `chunk-len` in `1..65536` | the `stream-live` relations; `bytes-recv <= max-bytes`; `chunk-len <= max-bytes - bytes-recv` |
-| `listen` (reserved) | `LIFE`; `quarantined = 0`; `dom-untrusted = 0`; `cap-kind = 1`; `cap-ops` in `{4, 12}`; `req-op = 4`; `cap-flags = 0`; `cap-sinks` in `{8, 16, 24}`; `cap-zones` in `0..7`; `cap-schemes` in `{8, 16, 24, 32, 40, 48, 56}`; `cap-tls = 0`; `req-scheme` in `{8, 16, 32}`; `cap-pmin`, `cap-pmax`, `req-port` in `1..65535`; `bind-zone` in `{1, 2}`; `lo-dev` in `{0, 1}`; `listen-room` in `1..MAX` | `LIFE-REL`; `req-scheme` in `cap-schemes`; `cap-pmin <= req-port <= cap-pmax`; zone bit of `bind-zone` in `cap-zones`; `bind-zone = 1 -> lo-dev = 1`; zone sink of `bind-zone` in `cap-sinks` |
-| `accept` (reserved) | `LIFE`; `quarantined = 0`; `dom-untrusted = 0`; `cap-kind = 1`; `cap-ops = 12`; `cap-flags = 0`; `lsn-open = 1`; `cap-sinks` in `{8, 16, 24}`; `cap-zones` in `0..7`; `peer-zone` in `{1, 2}`; `lo-dev` in `{0, 1}`; `conn-room` in `1..MAX` | `LIFE-REL`; zone bit of `peer-zone` in `cap-zones`; `peer-zone = 1 -> lo-dev = 1`; zone sink of `peer-zone` in `cap-sinks` |
-| `redirect-step` | `max-redirects` in `0..5`; `hop-count` in `0..4`; `cur-scheme = 1`; `next-scheme = 1`; `same-origin`, `safe-method`, `has-body` in `{0, 1}`; `status` in `{301, 302, 303, 307, 308}` | `hop-count < max-redirects`; and only under `valid` (every domain condition plus `hop-count < max-redirects`, as in `N9`): result `1` iff `same-origin = 1`, `2` iff `same-origin = 0, safe-method = 1, has-body = 0`, else `0`; without `valid` the result is `0` |
-| `derive` | `LIFE` over the parent fields (`p-active`, `p-boot`, ...), with `now-ms` in `1..MAX`; `quarantined = 0`; `target-untrusted` in `{0, 1}`; `target-net-ok = 1`; `target-slots` in `0..127`; `p-depth` in `0..7`; `p-kind = 0`; `p-ops`, `c-ops` in `{1, 2, 3}`; `p-sinks`, `c-sinks` in `{8, 16, 24}`; `p-zones` in `0..7`; `c-zones` in `1..7`; `p-schemes`, `c-schemes` in `1..63`; `p-tls` in `0..3`; `p-meta` in `{1, 3}`; `c-meta` in `0..3`; `p-flags` in `{0, 4}`; `c-flags` in `{0, 1, 4, 5}`; `p-pmin`, `p-pmax`, `c-pmin`, `c-pmax`, `p-conns`, `c-conns` in `1..65535`; `p-redir`, `c-redir` in `0..5`; `p-req`, `c-req`, `p-resp`, `c-resp`, `c-lease` in `0..MAX`; `host-narrow-ok = 1`; `c-host-exact` in `{0, 1}` | `LIFE-REL` over the parent; child subsets of the parent for ops, meta, sinks, zones, and schemes; both scheme sets match `p-tls`'s class; sticky untrusted flag; the `ONESHOT` child shape (`c-meta = 0`, exact host, `c-ops = 1`, `c-schemes = 1`, `c-conns = 1`, `c-redir = 0`); `p-pmin <= c-pmin <= c-pmax <= p-pmax`; `c-conns <= p-conns`; `c-redir <= p-redir`; `c-req <= p-req`; `c-resp <= p-resp`; `p-lease > 0 -> 1 <= c-lease <= p-lease`; `c-lease > 0 -> now-ms <= c-lease`; the untrusted-target shape |
-| `revoke` | `caller-dom`, `slot-owner` in `1..MAX`; `caller-live = 1`; `anc-revoker` in `{0, 1}` | `caller-dom = slot-owner` or `anc-revoker = 1` or `caller-dom in {1, 2}` |
-| `admin` | `LIFE`; `quarantined`, `reset-op` in `{0, 1}`; `dom-untrusted = 0`; `caller-dom` in `{1, 2}`; `cap-kind = 2`; `cap-ops = 16`; `req-op = 16`; `cap-flags = 0` | `LIFE-REL`; `quarantined = 1 -> reset-op = 1` |
+- **`chain-alive`:**
+  - **Per-parameter domains (`N16`):** `depth` in `0..8`; each `h_i` in `{0, 31}`
+  - **Relational clauses:** `h_i = 31` iff `i < depth`
+- **`zone-v4`:**
+  - **Per-parameter domains (`N16`):** each octet in `0..255` (else result `0`)
+  - **Relational clauses:** none: a total classifier
+- **`zone-v6`:**
+  - **Per-parameter domains (`N16`):** each hextet in `0..65535` (else result `0`)
+  - **Relational clauses:** none: a total classifier
+- **`prov-ok`:**
+  - **Per-parameter domains (`N16`):** `dom-hwm` in `0..2`; `dom-fhwm` in `0..1`; `dom-sinks` in `0..63`; `req-sink` in `{8, 16}`
+  - **Relational clauses:** `dom-hwm = 2 -> req-sink = 8`; `(dom-sinks & req-sink) = req-sink`
+- **`zone-ok`:**
+  - **Per-parameter domains (`N16`):** `zone` in `1..3`; `cap-zones` in `0..7`; `untrusted`, `lo-dev` in `{0, 1}`
+  - **Relational clauses:** zone bit of `zone` in `cap-zones`; `zone = 1 -> lo-dev = 1 and untrusted = 0`; `zone = 2 -> untrusted = 0`
+- **`cap-live-nq-p`:**
+  - **Per-parameter domains (`N16`):** `LIFE`
+  - **Relational clauses:** `LIFE-REL`
+- **`cap-live-p`:**
+  - **Per-parameter domains (`N16`):** `LIFE`; `quarantined = 0`
+  - **Relational clauses:** `LIFE-REL`
+- **`quota-admit`:**
+  - **Per-parameter domains (`N16`):** `cur`, `delta`, `limit` in `0..MAX`
+  - **Relational clauses:** `cur <= limit`; `delta <= limit - cur`
+- **`chunk-admit`:**
+  - **Per-parameter domains (`N16`):** `cur`, `limit` in `0..MAX`; `len` in `1..65536`
+  - **Relational clauses:** `cur <= limit`; `len <= limit - cur`
+- **`flow-pair-ok`:**
+  - **Per-parameter domains (`N16`):** `fs-cap-kind = 2`; `fs-cap-flags` in `{3, 7}`; `fs-cid-pinned = 1`; `fs-req-sink = 16`; `net-req-sink = 16`; `req-scheme = 1`; `obj-size`, `max-req-bytes` in `0..MAX`; `flow-method` in `{1, 2}`; `path-match = 1`; `max-redirects = 0`
+  - **Relational clauses:** `obj-size <= max-req-bytes`
+- **`resolve`:**
+  - **Per-parameter domains (`N16`):** `LIFE`; `quarantined = 0`; `dom-untrusted`, `host-ip`, `needs-query` in `{0, 1}`; `dom-hwm`, `dom-fhwm` in `0..4`; `dom-sinks` in `0..63`; `cap-kind = 0`; `cap-ops` in `{1, 2, 3}`; `req-op` in `{1, 2}`; `cap-flags` in `{0, 1, 4, 5}`; `cap-sinks` in `{8, 16, 24}`; `cap-schemes` in `1..63`; `cap-tls` in `0..3`; `req-scheme` in `{1, 2, 4, 8, 16, 32}`; `cap-pmin`, `cap-pmax`, `req-port` in `1..65535`; `host-match = 1`; `conn-room` in `1..MAX`
+  - **Relational clauses:** `LIFE-REL`; `req-op` in `cap-ops`; untrusted `-> (cap-flags & 4) = 4, req-op = 1, cap-tls >= 1`; scheme class of `cap-schemes` matches `cap-tls`; `req-scheme` in `cap-schemes`; `cap-pmin <= req-port <= cap-pmax`; `host-ip = 1 -> cap-tls in {0, 3}`; `needs-query = 1 -> (cap-sinks & 16) = 16` and `prov-ok(dom-hwm, dom-fhwm, dom-sinks, 16)`
+- **`dial`:**
+  - **Per-parameter domains (`N16`):** as `resolve` without `needs-query`, but `dom-hwm` in `0..2` and `dom-fhwm` in `0..1` (provenance is always evaluated); plus `cap-zones` in `0..7`, `req-zone` in `1..3`, `lo-dev` in `{0, 1}`
+  - **Relational clauses:** as `resolve` without the `needs-query` clause, plus `zone-ok(req-zone, cap-zones, dom-untrusted, lo-dev)`; `req-scheme >= 8 -> req-zone in {1, 2}`; untrusted `-> req-zone = 3`; zone sink of `req-zone` in `cap-sinks`; `prov-ok` for that sink
+- **`flow` (its own 44 parameters):**
+  - **Per-parameter domains (`N16`):** `LIFE`; `quarantined = 0`; `dom-untrusted = 0`; `dom-hwm`, `dom-fhwm` in `0..1`; `dom-sinks` in `0..63`; `cap-kind = 0`; `cap-ops` in `{2, 3}`; `cap-flags` in `{0, 1, 4, 5}`; `cap-sinks` in `{16, 24}`; `cap-zones` in `2..7`; `cap-schemes` in `{1, 3, 5, 7}`; `cap-tls` in `1..3`; `cap-pmin`, `cap-pmax`, `req-port` in `1..65535`; `req-scheme = 1`; `req-zone` in `{2, 3}`; `host-match = 1`; `host-ip`, `lo-dev` in `{0, 1}`; `conn-room` in `1..MAX`; `fs-cap-kind = 2`; `fs-cap-flags` in `{3, 7}`; `fs-cid-pinned = 1`; `fs-req-sink = 16`; `obj-size`, `max-req-bytes` in `0..MAX`; `flow-method` in `{1, 2}`; `path-match = 1`; `max-redirects = 0`
+  - **Relational clauses:** `LIFE-REL`; `cap-pmin <= req-port <= cap-pmax`; `host-ip = 1 -> cap-tls = 3`; zone bit of `req-zone` in `cap-zones`; `(dom-sinks & 16) = 16`; `obj-size <= max-req-bytes`
+- **`session`:**
+  - **Per-parameter domains (`N16`):** `cap-tls` in `0..3`; `req-scheme` in `{1, 2, 4, 8, 16, 32}`; `kex-policy`, `chain-ok`, `san-ok`, `pin-ok`, `kex-hybrid`, `alpn-ok`, `resumed` in `{0, 1}`; `tls-ver` in `{0, 13}`
+  - **Relational clauses:** `cap-tls = 0 -> req-scheme >= 8, tls-ver = 0, kex-policy = 0`; `cap-tls >= 1 -> req-scheme < 8, tls-ver = 13, resumed = 0, alpn-ok = 1, (kex-policy = 0 or kex-hybrid = 1)`; mode `1`: `chain-ok = san-ok = 1`; mode `2`: also `pin-ok = 1`; mode `3`: `pin-ok = 1`
+- **`stream-live`:**
+  - **Per-parameter domains (`N16`):** `anc-alive = 1`; `s-oneshot`, `slot-active` in `{0, 1}`; `s-slot-ep`, `live-slot-ep`, `s-boot`, `live-boot`, `s-owner`, `caller-dom`, `s-gen`, `caller-gen`, `s-net-ep`, `live-net-ep`, `s-ifc-ep`, `live-ifc-ep` in `1..MAX`; `ifc-up = 1`; `conn-open = 1`; `now-ms`, `s-lease` in `0..MAX`; `quarantined = 0`
+  - **Relational clauses:** `s-oneshot = 1 or slot-active = 1`; the six equalities `s-x = live-x` (or `= caller-x`); lease rule over `s-lease`
+- **`tx-chunk`:**
+  - **Per-parameter domains (`N16`):** the `stream-live` domains; `dom-hwm` in `0..2`; `dom-fhwm` in `0..1`; `dom-sinks` in `0..63`; `s-sink` in `{8, 16}`; `bytes-sent`, `max-bytes` in `0..MAX`; `chunk-len` in `1..65536`
+  - **Relational clauses:** the `stream-live` relations; `dom-hwm = 2 -> s-sink = 8`; `(dom-sinks & s-sink) = s-sink`; `bytes-sent <= max-bytes`; `chunk-len <= max-bytes - bytes-sent`
+- **`rx-chunk`:**
+  - **Per-parameter domains (`N16`):** the `stream-live` domains; `in-cls` in `0..3`; `in-sinks` in `0..63`; `bytes-recv`, `max-bytes` in `0..MAX`; `chunk-len` in `1..65536`
+  - **Relational clauses:** the `stream-live` relations; `bytes-recv <= max-bytes`; `chunk-len <= max-bytes - bytes-recv`
+- **`listen` (reserved):**
+  - **Per-parameter domains (`N16`):** `LIFE`; `quarantined = 0`; `dom-untrusted = 0`; `cap-kind = 1`; `cap-ops` in `{4, 12}`; `req-op = 4`; `cap-flags = 0`; `cap-sinks` in `{8, 16, 24}`; `cap-zones` in `0..7`; `cap-schemes` in `{8, 16, 24, 32, 40, 48, 56}`; `cap-tls = 0`; `req-scheme` in `{8, 16, 32}`; `cap-pmin`, `cap-pmax`, `req-port` in `1..65535`; `bind-zone` in `{1, 2}`; `lo-dev` in `{0, 1}`; `listen-room` in `1..MAX`
+  - **Relational clauses:** `LIFE-REL`; `req-scheme` in `cap-schemes`; `cap-pmin <= req-port <= cap-pmax`; zone bit of `bind-zone` in `cap-zones`; `bind-zone = 1 -> lo-dev = 1`; zone sink of `bind-zone` in `cap-sinks`
+- **`accept` (reserved):**
+  - **Per-parameter domains (`N16`):** `LIFE`; `quarantined = 0`; `dom-untrusted = 0`; `cap-kind = 1`; `cap-ops = 12`; `cap-flags = 0`; `lsn-open = 1`; `cap-sinks` in `{8, 16, 24}`; `cap-zones` in `0..7`; `peer-zone` in `{1, 2}`; `lo-dev` in `{0, 1}`; `conn-room` in `1..MAX`
+  - **Relational clauses:** `LIFE-REL`; zone bit of `peer-zone` in `cap-zones`; `peer-zone = 1 -> lo-dev = 1`; zone sink of `peer-zone` in `cap-sinks`
+- **`redirect-step`:**
+  - **Per-parameter domains (`N16`):** `max-redirects` in `0..5`; `hop-count` in `0..4`; `cur-scheme = 1`; `next-scheme = 1`; `same-origin`, `safe-method`, `has-body` in `{0, 1}`; `status` in `{301, 302, 303, 307, 308}`
+  - **Relational clauses:** `hop-count < max-redirects`; and only under `valid` (every domain condition plus `hop-count < max-redirects`, as in `N9`): result `1` iff `same-origin = 1`, `2` iff `same-origin = 0, safe-method = 1, has-body = 0`, else `0`; without `valid` the result is `0`
+- **`derive`:**
+  - **Per-parameter domains (`N16`):** `LIFE` over the parent fields (`p-active`, `p-boot`, ...), with `now-ms` in `1..MAX`; `quarantined = 0`; `target-untrusted` in `{0, 1}`; `target-net-ok = 1`; `target-slots` in `0..127`; `p-depth` in `0..7`; `p-kind = 0`; `p-ops`, `c-ops` in `{1, 2, 3}`; `p-sinks`, `c-sinks` in `{8, 16, 24}`; `p-zones` in `0..7`; `c-zones` in `1..7`; `p-schemes`, `c-schemes` in `1..63`; `p-tls` in `0..3`; `p-meta` in `{1, 3}`; `c-meta` in `0..3`; `p-flags` in `{0, 4}`; `c-flags` in `{0, 1, 4, 5}`; `p-pmin`, `p-pmax`, `c-pmin`, `c-pmax`, `p-conns`, `c-conns` in `1..65535`; `p-redir`, `c-redir` in `0..5`; `p-req`, `c-req`, `p-resp`, `c-resp`, `c-lease` in `0..MAX`; `host-narrow-ok = 1`; `c-host-exact` in `{0, 1}`
+  - **Relational clauses:** `LIFE-REL` over the parent; child subsets of the parent for ops, meta, sinks, zones, and schemes; both scheme sets match `p-tls`'s class; sticky untrusted flag; the `ONESHOT` child shape (`c-meta = 0`, exact host, `c-ops = 1`, `c-schemes = 1`, `c-conns = 1`, `c-redir = 0`); `p-pmin <= c-pmin <= c-pmax <= p-pmax`; `c-conns <= p-conns`; `c-redir <= p-redir`; `c-req <= p-req`; `c-resp <= p-resp`; `p-lease > 0 -> 1 <= c-lease <= p-lease`; `c-lease > 0 -> now-ms <= c-lease`; the untrusted-target shape
+- **`revoke`:**
+  - **Per-parameter domains (`N16`):** `caller-dom`, `slot-owner` in `1..MAX`; `caller-live = 1`; `anc-revoker` in `{0, 1}`
+  - **Relational clauses:** `caller-dom = slot-owner` or `anc-revoker = 1` or `caller-dom in {1, 2}`
+- **`admin`:**
+  - **Per-parameter domains (`N16`):** `LIFE`; `quarantined`, `reset-op` in `{0, 1}`; `dom-untrusted = 0`; `caller-dom` in `{1, 2}`; `cap-kind = 2`; `cap-ops = 16`; `req-op = 16`; `cap-flags = 0`
+  - **Relational clauses:** `LIFE-REL`; `quarantined = 1 -> reset-op = 1`
 
 ### A.8 Witness Argument Tuples (`NW1..NW10`, `NW12..NW19`)
 

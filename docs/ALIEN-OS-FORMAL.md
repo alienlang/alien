@@ -11,15 +11,27 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
 
 ## Module Map
 
-| Module | Role | Public (total incl. private) |
-|---|---|---:|
-| [`AlienOSModel.lean`](../bench/verify/os/AlienOSModel.lean) | Layer-0 capability, PTE, frame, ring, and 14-action kernel model; separate SDK slot-retirement projection | 0 (0) |
-| [`CapProofs.lean`](../bench/verify/os/CapProofs.lean) | **T1** monotonic attenuation, **T2** object epoch revocation and SDK slot retirement, **T7** bitfield round-trip and PTE hardware checks | 75 (82) |
-| [`FrameProofs.lean`](../bench/verify/os/FrameProofs.lean) | **T5** frame bitmap disjointness, conservation, reclamation, and multi-word bitmap refinement | 33 (45) |
-| [`IpcProofs.lean`](../bench/verify/os/IpcProofs.lean) | **T6** sequential SPSC ring safety, FIFO refinement, and 64-bit unsigned counter wraparound | 26 (31) |
-| [`MovePageProofs.lean`](../bench/verify/os/MovePageProofs.lean) | **T4** zero-copy page ownership, `MOVED` tombstones, voluntary unmap, W^X, and domain isolation | 23 (23) |
-| [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean) | **T3** capability gating, provenance, partition integrity, 15-step full-protocol witness, Wave 9/10 VFS, launcher, and scheduler rollback invariants (**T15..T18**) with the T15->T16 `VfsInv` bridge, and Wave 11 branchless epoch rejection, `obj_init` retirement, 32-bit ring distance, and staged-transfer invariants (**T19..T22**), ELF64 page safety, x86-64 return and entry flags, K3 teardown equivalence, and staged IPC authority transitions (**T23..T26**), borrowed SDK revocation, VirtIO-Net DMA and fault latching, KVM port and memslot policy, and snapshot delegation (**T27..T30**); canonical VFS and host confinement, service reply isolation, ELF64 entry coverage, and K4 I/O and entry flags (**T31..T34**); SDK frame custody, tombstone isolation, reservation headroom, and bounded audit plus Wasm recovery (**T35..T38**) with the T35<->T36 unified-table refinement bridge | 58 (208) |
-| **Total (Init-only suite)** | **6 Lean 4.36.0 files** | **215 (389)** |
+- **[`AlienOSModel.lean`](../bench/verify/os/AlienOSModel.lean):**
+  - **Role:** Layer-0 capability, PTE, frame, ring, and 14-action kernel model; separate SDK slot-retirement projection
+  - **Public (total incl. private):** 0 (0)
+- **[`CapProofs.lean`](../bench/verify/os/CapProofs.lean):**
+  - **Role:** **T1** monotonic attenuation, **T2** object epoch revocation and SDK slot retirement, **T7** bitfield round-trip and PTE hardware checks
+  - **Public (total incl. private):** 75 (82)
+- **[`FrameProofs.lean`](../bench/verify/os/FrameProofs.lean):**
+  - **Role:** **T5** frame bitmap disjointness, conservation, reclamation, and multi-word bitmap refinement
+  - **Public (total incl. private):** 33 (45)
+- **[`IpcProofs.lean`](../bench/verify/os/IpcProofs.lean):**
+  - **Role:** **T6** sequential SPSC ring safety, FIFO refinement, and 64-bit unsigned counter wraparound
+  - **Public (total incl. private):** 26 (31)
+- **[`MovePageProofs.lean`](../bench/verify/os/MovePageProofs.lean):**
+  - **Role:** **T4** zero-copy page ownership, `MOVED` tombstones, voluntary unmap, W^X, and domain isolation
+  - **Public (total incl. private):** 23 (23)
+- **[`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean):**
+  - **Role:** **T3** capability gating, provenance, partition integrity, 15-step full-protocol witness, Wave 9/10 VFS, launcher, and scheduler rollback invariants (**T15..T18**) with the T15->T16 `VfsInv` bridge, and Wave 11 branchless epoch rejection, `obj_init` retirement, 32-bit ring distance, and staged-transfer invariants (**T19..T22**), ELF64 page safety, x86-64 return and entry flags, K3 teardown equivalence, and staged IPC authority transitions (**T23..T26**), borrowed SDK revocation, VirtIO-Net DMA and fault latching, KVM port and memslot policy, and snapshot delegation (**T27..T30**); canonical VFS and host confinement, service reply isolation, ELF64 entry coverage, and K4 I/O and entry flags (**T31..T34**); SDK frame custody, tombstone isolation, reservation headroom, and bounded audit plus Wasm recovery (**T35..T38**) with the T35<->T36 unified-table refinement bridge
+  - **Public (total incl. private):** 58 (208)
+- **Total (Init-only suite):**
+  - **Role:** **6 Lean 4.36.0 files**
+  - **Public (total incl. private):** **215 (389)**
 
 ## Core Security & Safety Theorems (T1 through T7)
 

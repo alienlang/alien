@@ -344,16 +344,14 @@ Every HTTP request passes through one fixed pipeline in [`mvc.app`](../lib/mvc/a
 
 It initializes preflight checks, `DiskDb`, forward-only migrations, nonce-epoch allocation, `MvcRepo`, `StaticBundle`, `StreamBroker`, `DrainCoord`, HTTP/1.1 keep-alive connections (capped at 1,000 requests/connection for nonce-slot bounds), and `SO_REUSEPORT` acceptors:
 
-| `MvcAppCfg` Field | Meaning & Production Guidance |
-|---|---|
-| `port`, `origin` | Listening TCP port (`0` for ephemeral loopback) and canonical browser origin (e.g., `"https://board.example.com"`) |
-| `db-dir`, `durability` | Data directory and `DurableTier2Sync` / `DurableWalBuffered` / `DurableMemory` |
-| `secret`, `dev-ephemeral-secret` | `>= 32` raw bytes master secret; keep `dev-ephemeral-secret = nil` in production |
-| `key-id`, `provision-key-id` | Active HKDF key ID (`[A-Za-z0-9_-]{1,64}`); set `provision-key-id = t` once when rotating to a new `key-id` |
-| `readers`, `acceptors` | Delta-replicated Reader Actors (`0..4`, typically `2..4`) and `SO_REUSEPORT` listener actors (`1..W`) |
-| `migrations`, `tables` | Ascending `MigrationDef` list and model `TableMeta` list (enabling writer-owned uniqueness & startup FK checks) |
-| `jwt`, `streams`, `rate`, `jobs` | Optional `JwtProfile`, `MvcStreamCfg`, `RateLimitCfg`, and `MvcJobsCfg` |
-| `trusted-proxies`, `assets`, `gzip` | `web.proxy/TrustedProxyCfg`, in-memory static `MvcAsset` entries, and BREACH-safe non-cookie `mw-gzip` toggle |
+- **`port`, `origin`:** Listening TCP port (`0` for ephemeral loopback) and canonical browser origin (e.g., `"https://board.example.com"`)
+- **`db-dir`, `durability`:** Data directory and `DurableTier2Sync` / `DurableWalBuffered` / `DurableMemory`
+- **`secret`, `dev-ephemeral-secret`:** `>= 32` raw bytes master secret; keep `dev-ephemeral-secret = nil` in production
+- **`key-id`, `provision-key-id`:** Active HKDF key ID (`[A-Za-z0-9_-]{1,64}`); set `provision-key-id = t` once when rotating to a new `key-id`
+- **`readers`, `acceptors`:** Delta-replicated Reader Actors (`0..4`, typically `2..4`) and `SO_REUSEPORT` listener actors (`1..W`)
+- **`migrations`, `tables`:** Ascending `MigrationDef` list and model `TableMeta` list (enabling writer-owned uniqueness & startup FK checks)
+- **`jwt`, `streams`, `rate`, `jobs`:** Optional `JwtProfile`, `MvcStreamCfg`, `RateLimitCfg`, and `MvcJobsCfg`
+- **`trusted-proxies`, `assets`, `gzip`:** `web.proxy/TrustedProxyCfg`, in-memory static `MvcAsset` entries, and BREACH-safe non-cookie `mw-gzip` toggle
 
 ---
 
@@ -891,17 +889,78 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
 <details>
 <summary>Full Multi-User Board MVC benchmark table (6 stacks, median of 5 rounds)</summary>
 
-| Metric / Workload | AlienMVC (`mvc`) | Raw AlienWeb (`web`) | AlienMVC / Raw | Go 1.27.3 | Bun 1.3.11 | Node.js v24 | Python 3.9 + SQLite |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **M1: SSR Index** (req/s, min-max) | **49,526** (42.7k-49.6k) | 9,158 (7.1k-9.5k) | **5.41x** | 4,847 (4.1k-5.1k) | 33,440 (30.9k-35.5k) | 19,567 (15.9k-19.9k) | 11,713 (10.7k-12.1k) |
-| **M2: JSON REST API** (req/s, min-max) | **167,619** (34.8k-173.0k) | 35,335 (21.8k-37.7k) | **4.74x** | 64,240 (39.9k-69.0k) | 135,533 (59.0k-137.7k) | 59,752 (36.6k-60.8k) | 28,006 (15.7k-28.5k) |
-| **M3: Form POST Create** (req/s, min-max) | **161,149** (75.8k-169.5k) | 46,055 (28.7k-47.6k) | **3.50x** | 139,948 (52.2k-146.2k) | 28,754 (14.2k-32.2k) | 23,280 (16.2k-24.7k) | 13,210 (10.2k-13.9k) |
-| **M4: Validation `422` SSR** (req/s, min-max) | 258,968 (173.8k-265.3k) | **264,799** (151.7k-274.1k) | 0.98x | 101,735 (55.1k-105.1k) | 109,006 (47.0k-113.4k) | 31,890 (19.0k-32.7k) | 34,146 (23.4k-35.5k) |
-| **M4 Latency `p50` / `p99`** (us) | 115 / **315** | **113** / 326 | -- | 234 / 1,372 | 214 / 2,763 | 812 / 4,101 | 1,056 / 1,490 |
-| **Peak RSS M1 / M2 / M4** (`VmHWM`, MB) | 28.8 / 22.4 / 18.2 | 42.6 / 32.8 / **16.5** | -- | **16.8 / 17.0** / 17.0 | 164.1 / 145.7 / 144.7 | 214.3 / 204.8 / 175.3 | 98.4 / 97.8 / 98.1* |
-| **Peak RSS M3 writes** (`VmHWM`, MB) | 450.7 | 523.6 | -- | 178.2 | 321.2 | 330.0 | **97.8*** |
-| **Matched Bench App LOC** (`wc -l`) | **211** | 530 | **2.5x smaller** | 509 (2.4x) | 396 (1.9x) | 396 (1.9x) | 393 (1.9x) |
-| **Cold Compile** (`results.json`) | 21,896 ms | 10,609 ms | -- | 650 ms | n/a | n/a | n/a |
+- **M1: SSR Index** (req/s, min-max):
+  - **AlienMVC (`mvc`):** **49,526** (42.7k-49.6k)
+  - **Raw AlienWeb (`web`):** 9,158 (7.1k-9.5k)
+  - **AlienMVC / Raw:** **5.41x**
+  - **Go 1.27.3:** 4,847 (4.1k-5.1k)
+  - **Bun 1.3.11:** 33,440 (30.9k-35.5k)
+  - **Node.js v24:** 19,567 (15.9k-19.9k)
+  - **Python 3.9 + SQLite:** 11,713 (10.7k-12.1k)
+- **M2: JSON REST API** (req/s, min-max):
+  - **AlienMVC (`mvc`):** **167,619** (34.8k-173.0k)
+  - **Raw AlienWeb (`web`):** 35,335 (21.8k-37.7k)
+  - **AlienMVC / Raw:** **4.74x**
+  - **Go 1.27.3:** 64,240 (39.9k-69.0k)
+  - **Bun 1.3.11:** 135,533 (59.0k-137.7k)
+  - **Node.js v24:** 59,752 (36.6k-60.8k)
+  - **Python 3.9 + SQLite:** 28,006 (15.7k-28.5k)
+- **M3: Form POST Create** (req/s, min-max):
+  - **AlienMVC (`mvc`):** **161,149** (75.8k-169.5k)
+  - **Raw AlienWeb (`web`):** 46,055 (28.7k-47.6k)
+  - **AlienMVC / Raw:** **3.50x**
+  - **Go 1.27.3:** 139,948 (52.2k-146.2k)
+  - **Bun 1.3.11:** 28,754 (14.2k-32.2k)
+  - **Node.js v24:** 23,280 (16.2k-24.7k)
+  - **Python 3.9 + SQLite:** 13,210 (10.2k-13.9k)
+- **M4: Validation `422` SSR** (req/s, min-max):
+  - **AlienMVC (`mvc`):** 258,968 (173.8k-265.3k)
+  - **Raw AlienWeb (`web`):** **264,799** (151.7k-274.1k)
+  - **AlienMVC / Raw:** 0.98x
+  - **Go 1.27.3:** 101,735 (55.1k-105.1k)
+  - **Bun 1.3.11:** 109,006 (47.0k-113.4k)
+  - **Node.js v24:** 31,890 (19.0k-32.7k)
+  - **Python 3.9 + SQLite:** 34,146 (23.4k-35.5k)
+- **M4 Latency `p50` / `p99`** (us):
+  - **AlienMVC (`mvc`):** 115 / **315**
+  - **Raw AlienWeb (`web`):** **113** / 326
+  - **AlienMVC / Raw:** --
+  - **Go 1.27.3:** 234 / 1,372
+  - **Bun 1.3.11:** 214 / 2,763
+  - **Node.js v24:** 812 / 4,101
+  - **Python 3.9 + SQLite:** 1,056 / 1,490
+- **Peak RSS M1 / M2 / M4** (`VmHWM`, MB):
+  - **AlienMVC (`mvc`):** 28.8 / 22.4 / 18.2
+  - **Raw AlienWeb (`web`):** 42.6 / 32.8 / **16.5**
+  - **AlienMVC / Raw:** --
+  - **Go 1.27.3:** **16.8 / 17.0** / 17.0
+  - **Bun 1.3.11:** 164.1 / 145.7 / 144.7
+  - **Node.js v24:** 214.3 / 204.8 / 175.3
+  - **Python 3.9 + SQLite:** 98.4 / 97.8 / 98.1*
+- **Peak RSS M3 writes** (`VmHWM`, MB):
+  - **AlienMVC (`mvc`):** 450.7
+  - **Raw AlienWeb (`web`):** 523.6
+  - **AlienMVC / Raw:** --
+  - **Go 1.27.3:** 178.2
+  - **Bun 1.3.11:** 321.2
+  - **Node.js v24:** 330.0
+  - **Python 3.9 + SQLite:** **97.8***
+- **Matched Bench App LOC** (`wc -l`):
+  - **AlienMVC (`mvc`):** **211**
+  - **Raw AlienWeb (`web`):** 530
+  - **AlienMVC / Raw:** **2.5x smaller**
+  - **Go 1.27.3:** 509 (2.4x)
+  - **Bun 1.3.11:** 396 (1.9x)
+  - **Node.js v24:** 396 (1.9x)
+  - **Python 3.9 + SQLite:** 393 (1.9x)
+- **Cold Compile** (`results.json`):
+  - **AlienMVC (`mvc`):** 21,896 ms
+  - **Raw AlienWeb (`web`):** 10,609 ms
+  - **AlienMVC / Raw:** --
+  - **Go 1.27.3:** 650 ms
+  - **Bun 1.3.11:** n/a
+  - **Node.js v24:** n/a
+  - **Python 3.9 + SQLite:** n/a
 
 </details>
 
