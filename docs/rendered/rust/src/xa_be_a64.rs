@@ -1539,6 +1539,18 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(2596297728, a1, a2, a3)
     } else if __xar_case_k == sym("v-rev32") {
         xa_be_a64_dproc2_word(1847592960, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sha1c") {
+        xa_be_a64_dproc2_word(1577058304, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1p") {
+        xa_be_a64_dproc2_word(1577062400, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1m") {
+        xa_be_a64_dproc2_word(1577066496, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1su0") {
+        xa_be_a64_dproc2_word(1577070592, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1h") {
+        xa_be_a64_dproc2_word(1579681792, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sha1su1") {
+        xa_be_a64_dproc2_word(1579685888, a1, a2, 0)
     } else if __xar_case_k == sym("v-sha256h") {
         xa_be_a64_dproc2_word(1577074688, a1, a2, a3)
     } else if __xar_case_k == sym("v-sha256h2") {

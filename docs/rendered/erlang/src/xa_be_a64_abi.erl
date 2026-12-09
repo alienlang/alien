@@ -178,7 +178,8 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_map_has_sym_raw") orelse
                     (RtName =:= "rt_b_bytes_find_byte") orelse
                     (RtName =:= "rt_b_recv_stash_take") orelse
-                    (RtName =:= "rt_b_shm_ring_attach"));
+                    (RtName =:= "rt_b_shm_ring_attach") orelse
+                    (RtName =:= "rt_sha1_blocks_shani"));
                 22 -> (RtName =:= "rt_sha256_blocks_shani");
                 24 -> (RtName =:= "rt_arena_unwind_to_depth");
                 25 -> (RtName =:= "rt_b_bytes_find_non_ascii");
@@ -574,7 +575,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                     true -> 2;
                     false -> case ((RtName =:= "rt_b_bytes_find_byte") orelse
                         (RtName =:= "rt_b_bytes_patch_u32") orelse
-                        (RtName =:= "rt_ffi_f64_dot_ptr_u")) of
+                        (RtName =:= "rt_ffi_f64_dot_ptr_u") orelse
+                        (RtName =:= "rt_sha1_blocks_shani")) of
                         true -> 3;
                         false -> case (RtName =:= "rt_map_get_str_range") of
                             true -> 4;

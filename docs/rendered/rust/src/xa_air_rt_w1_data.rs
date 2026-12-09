@@ -1049,7 +1049,10 @@ pub fn xa_air_rt_w1d_data() -> Val {
                                                                             xa_air_rt_w1d_aead_data(),
                                                                             xa_append_fast(
                                                                                 xa_air_rt_w1d_blake2b_data(),
-                                                                                xa_append_fast(xa_air_rt_w1d_sha1_data(), xa_air_rt_w1d_hmac_data())
+                                                                                xa_append_fast(
+                                                                                    xa_air_rt_w1d_sha1_data(),
+                                                                                    xa_append_fast(xa_air_rt_w1d_hmac_data(), xa_air_rt_w1d_modexp_data())
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -11004,7 +11007,10 @@ pub fn xa_air_rt_w1d_routines() -> Val {
     let __th_15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_14);
     let __th_16 = xa_append_fast(xa_air_rt_w1d_blake2b_routines(), __th_15);
     xa_append_fast(
-        xa_append_fast(xa_air_rt_w1d_hmac_routines(), xa_air_rt_w1d_sha1_routines()),
+        xa_append_fast(
+            xa_air_rt_w1d_hmac_routines(),
+            xa_append_fast(xa_air_rt_w1d_sha1_routines(), xa_air_rt_w1d_modexp_routines())
+        ),
         __th_16
     )
 }

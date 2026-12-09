@@ -611,6 +611,8 @@ def xcl_step(st, ins, av):
             return xcl_finish(st, ins, xcl_norm(gv), av, (cons("bit scan of a secret operand", e0) if al_num_eq(gv, 2) else e0))
         elif al_num_eq(op, 16):
             return xcl_finish(st, ins, (xcl_pv(al_at(ins, 9)) if al_num_eq(xcl_k(gv), 1) else xcl_norm(gv)), av, e0)
+        elif al_num_eq(op, 17):
+            return xcl_finish(st, ins, xcl_norm(gv), av, (cons("secret variable shift count", e0) if al_num_eq(xcl_rv(st, al_at(ins, 9)), 2) else e0))
         else:
             return xcl_finish(st, ins, xcl_add2_v(xcl_rv(st, head(al_at(ins, 3))), xcl_rv(st, nth(1, al_at(ins, 3)))), av, e0)
     elif al_num_eq(op, 2):
@@ -952,7 +954,16 @@ def xcl_x64_ecc_leaves():
         "rt_p256_mont_mul_hw",
         "rt_p256_mont_sq_hw",
         "rt_p256_add_hw",
-        "rt_p256_sub_hw"
+        "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ]
 
 # Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
@@ -971,6 +982,7 @@ def xcl_policy(arch: str, name: str):
             ["rt_sha512_blocks_hw", 2, 0],
             ["rt_keccak1x_hw", 2, 0],
             ["rt_sha256_blocks_shani", 2, 0],
+            ["rt_sha1_blocks_shani", 2, 0],
             ["rt_ntt_a64", 2, 0],
             ["rt_pqmul_a64", 2, 0]
         ]
@@ -988,10 +1000,12 @@ def xcl_policy(arch: str, name: str):
             ["rt_keccak4x_hw", 2, 0],
             ["rt_ntt_avx2", 2, 4],
             ["rt_pqmul_avx2", 2, 2],
-            ["rt_sha256_blocks_shani", 2, 0]
+            ["rt_sha256_blocks_shani", 2, 0],
+            ["rt_sha1_blocks_shani", 2, 0]
         ]
     )
-    if (al_equal(arch, "x86-64") and al_equal(name, "rt_ecc_hw_probe")):
+    if (al_equal(arch, "x86-64") and
+        (al_equal(name, "rt_ecc_hw_probe") or al_equal(name, "rt_modexp_hw_probe"))):
         return [0, 0]
     elif (al_equal(arch, "x86-64") and al_truthy(member(name, xcl_x64_ecc_leaves()))):
         return [3, 0]
@@ -1025,6 +1039,7 @@ def xcl_known_leaves(arch: str):
             "rt_sha512_blocks_hw",
             "rt_keccak1x_hw",
             "rt_sha256_blocks_shani",
+            "rt_sha1_blocks_shani",
             "rt_ntt_a64",
             "rt_pqmul_a64"
         ]
@@ -1044,7 +1059,9 @@ def xcl_known_leaves(arch: str):
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
                 "rt_sha256_blocks_shani",
-                "rt_ecc_hw_probe"
+                "rt_sha1_blocks_shani",
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ],
             xcl_x64_ecc_leaves()
         )
@@ -1118,7 +1135,11 @@ def xcl_audit(code: str, p: int, size: int, addr: int, arch: str, sym_2: str, po
     pk = al_at(pol, 0)
     av = xcl_av(arch, pk)
     ctxk = (0 if al_equal(arch, "aarch64") else 7)
-    st0 = xcl_init_st(al_at(av, 0), ([cons(ctxk, 3)] if al_num_eq(pk, 1) else None))
+    init_regs = ([cons(ctxk, 3)] if al_num_eq(pk, 1) else ([cons(2, 2)] if (al_equal(arch, "x86-64") and
+        (al_equal(sym_2, "rt_p256_madd_hw") or
+            al_equal(sym_2, "rt_fe25519_ed_add_hw") or
+            al_equal(sym_2, "rt_mont_gather_hw"))) else ([cons(8, 2)] if (al_equal(arch, "x86-64") and al_equal(sym_2, "rt_ecc_lookup_hw")) else None)))
+    st0 = xcl_init_st(al_at(av, 0), init_regs)
     extra = (al_at(pol, 2) if (al_len(pol) > 2) else None)
     strict_cc = al_eq(extra, sym("strict-cc"))
     cc_sig = (
@@ -1440,7 +1461,11 @@ def xcl_x86_grp2(code: str, p0: int, q: int, end: int, pf: int, rex: int, b: int
         if (al_wrap((p0 + n)) > end):
             return xcl_bad(0, "truncated")
         else:
-            return xcl_eop(n, 0, mr, [ek], (1 if al_truthy(byte) else xcl_ow(pf, rex)), True, True, [80], ([1, 80] if (b >= 210) else [80]), "shift")
+            ins = xcl_eop(n, (17 if (b >= 210) else 0), mr, [ek], (1 if al_truthy(byte) else xcl_ow(pf, rex)), True, True, [80], ([1, 80] if (b >= 210) else [80]), "shift")
+            if (b >= 210):
+                return vec_set(ins, 9, 1)
+            else:
+                return ins
 
 # Group 3 (F6, F7): test imm / not / neg / mul / imul; div and idiv are forbidden (variable latency).
 def xcl_x86_grp3(code: str, p0: int, q: int, end: int, pf: int, rex: int, b: int):
@@ -1772,7 +1797,7 @@ def xcl_x86_adx(code: str, p0: int, q: int, end: int, pf: int, rex: int):
         n = al_wrap((al_wrap((al_wrap((q - p0)) + 1)) + al_at(mr, 0)))
         return xcl_eop(n, 0, mr, [al_at(mr, 3)], (4 if al_num_eq((rex & 8), 0) else 8), True, None, [g, 80], [g, 80], ("adcx" if al_num_eq(pf, 1) else "adox"))
 
-# Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+# Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 def xcl_x86_0f38(code: str, p0: int, q: int, end: int, pf: int, rex: int):
     if (q >= end):
         return xcl_bad(0, "truncated")
@@ -1786,6 +1811,8 @@ def xcl_x86_0f38(code: str, p0: int, q: int, end: int, pf: int, rex: int):
             return xcl_xop(code, p0, q, end, rex, 1, 16, 0, "aesimc", None, None, None)
         elif (al_num_eq(pf, 1) and al_num_eq(b, 23)):
             return xcl_xop(code, p0, q, end, rex, 3, 16, 0, "ptest", None, None, None)
+        elif (al_num_eq(pf, 0) and (al_num_eq(b, 200) or al_num_eq(b, 201) or al_num_eq(b, 202))):
+            return xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sha1", None, None, None)
         elif (al_num_eq(pf, 0) and al_num_eq(b, 203)):
             return xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sha256rnds2", None, None, [16])
         elif (al_num_eq(pf, 0) and (al_num_eq(b, 204) or al_num_eq(b, 205))):
@@ -1793,7 +1820,7 @@ def xcl_x86_0f38(code: str, p0: int, q: int, end: int, pf: int, rex: int):
         else:
             return xcl_bad(al_wrap((al_wrap((q - p0)) + 1)), ("unknown opcode 0x0f 0x38 0x" + xcl_hex(b)))
 
-# Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+# Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 def xcl_x86_0f3a(code: str, p0: int, q: int, end: int, pf: int, rex: int):
     if (q >= end):
         return xcl_bad(0, "truncated")
@@ -1803,6 +1830,8 @@ def xcl_x86_0f3a(code: str, p0: int, q: int, end: int, pf: int, rex: int):
             return xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sse3a", None, None, None)
         elif (al_num_eq(pf, 1) and al_num_eq(b, 223)):
             return xcl_xop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", None, None, None)
+        elif (al_num_eq(pf, 0) and al_num_eq(b, 204)):
+            return xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sha1rnds4", None, None, None)
         else:
             return xcl_bad(al_wrap((al_wrap((q - p0)) + 1)), ("unknown opcode 0x0f 0x3a 0x" + xcl_hex(b)))
 

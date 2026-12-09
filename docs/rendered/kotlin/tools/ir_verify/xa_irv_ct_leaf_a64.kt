@@ -352,8 +352,19 @@ fun xclA64Dpr2(w: Long, rd: Long, rn: Long, rm: Long): Any? {
                 (o == 2L || o == 3L) -> {
                     return xclBad(4L, if (o == 2L) "udiv (variable-latency divide)" else "sdiv (variable-latency divide)")
                 }
-                ((o >= 8L && o <= 11L) || (o >= 16L && o <= 23L)) -> {
-                    return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "shiftv/crc32")
+                (o >= 8L && o <= 11L) -> {
+                    if (rm == 31L) {
+                        return xclA4(xclAz(rd), xclAz(rn), "shiftv")
+                    } else {
+                        return vecSet(
+                            xclIns(4L, 17L, xclAz(rd), xavAppendFast(xclAz(rn), listOf(rm)), null, -1L, "shiftv"),
+                            9L,
+                            rm
+                        )
+                    }
+                }
+                (o >= 16L && o <= 23L) -> {
+                    return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "crc32")
                 }
                 else -> {
                     return xclBad(4L, "unmodeled 2-source")
@@ -562,11 +573,14 @@ fun xclA64Simd(w: Long): Any? {
         ((w and 4294904832L) == 1311246336L && xclAb(w, 12L, 5L) >= 4L && xclAb(w, 12L, 5L) <= 7L) -> {
             return xclA4(listOf(rd), if (xclAb(w, 12L, 5L) < 6L) listOf(rd, rn) else listOf(rn), "aes")
         }
-        (w and 4280323072L) == 1577058304L -> {
-            return xclA4(listOf(rd), listOf(rd, rn, rm), "sha256 3-reg")
+        ((w and 4292905984L) == 1577058304L && xclAb(w, 12L, 3L) <= 6L) -> {
+            return xclA4(listOf(rd), listOf(rd, rn, rm), "sha 3-reg")
         }
-        (w and 4294839296L) == 1579681792L -> {
-            return xclA4(listOf(rd), listOf(rd, rn), "sha256su0")
+        (w and 4294966272L) == 1579681792L -> {
+            return xclA4(listOf(rd), listOf(rn), "sha1h")
+        }
+        ((w and 4294966272L) == 1579685888L || (w and 4294966272L) == 1579689984L) -> {
+            return xclA4(listOf(rd), listOf(rd, rn), "sha1su1/sha256su0")
         }
         (w and 4292934656L) == 3462433792L -> {
             return xclA4(listOf(rd), listOf(rn, rm), "rax1")
@@ -1063,7 +1077,11 @@ fun xclUnitCases(): Any? {
         listOf("x86-64", "66eb00 c3", null, "operand-size prefixed"),
         listOf("x86-64", "66c3", null, "operand-size prefixed"),
         listOf("x86-64", "f3c3", true, ""),
-        listOf("x86-64", "31c9 480f8500000000 c3", true, "")
+        listOf("x86-64", "31c9 480f8500000000 c3", true, ""),
+        listOf("x86-64", "488b0f 48d3e0 c3", null, "secret variable shift count"),
+        listOf("x86-64", "b903000000 488b07 48d3e0 c3", true, ""),
+        listOf("aarch64", "020040f9 2020c29a c0035fd6", null, "secret variable shift count"),
+        listOf("aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, "")
     )
 }
 

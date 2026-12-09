@@ -880,7 +880,6 @@
       nil)
     (list "A-ssa-redef" (xa-be-x64-leaf-air-ok-p (xa-be-x64-leaf-st-redef-fn) i64p "i64") nil)))
 
-
 ;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
 ;; preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
 (def xa-be-x64-win64-life-wrap0 (c-sym rt-sym)
@@ -2436,3 +2435,51 @@
          (cmod2 (cdr bl))
          (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base nil)))
     (xa-air-ok (list ir cmod2 (list 0 0 0 'fast (list nil 0 t 0))))))
+
+;;; ============================================================================
+;;; 10. Hardware SHA-NI Multi-Block SHA-1 Leaf (`rt_sha1_blocks_shani`)
+;;; ============================================================================
+
+;; Emit one 4-round Intel SHA-NI SHA-1 group g (0..19) with interleaved message-schedule expansion onto reversed acc.
+(def- xa-be-x64-sha1-group (g acc)
+  (let* ((m0 (+ 3 (fxand g 3)))
+         (m1 (+ 3 (fxand (+ g 1) 3)))
+         (m2 (+ 3 (fxand (+ g 2) 3)))
+         (m3 (+ 3 (fxand (+ g 3) 3)))
+         (e-cur (if (= (fxand g 1) 0) 1 2))
+         (e-nxt (if (= (fxand g 1) 0) 2 1))
+         (imm (/ g 5))
+         (a1 (if (< g 4)
+               (cons (list 156 m0 9) (cons (list 81 m0 6 (* g 16)) acc))
+               acc))
+         (a2 (if (= g 0) (cons (list 154 1 3) a1) (cons (list 240 e-cur m0) a1)))
+         (a3 (cons (list 152 e-nxt 0) a2))
+         (a4 (if (and (>= g 3) (<= g 18)) (cons (list 242 m1 m0) a3) a3))
+         (a5 (cons (list 239 0 e-cur imm) a4))
+         (a6 (if (and (>= g 1) (<= g 16)) (cons (list 241 m3 m0) a5) a5)))
+    (if (and (>= g 2) (<= g 17)) (cons (list 168 m2 m0) a6) a6)))
+
+;; Tail-recursively emit all 20 4-round SHA-NI SHA-1 groups (rounds 0..79).
+(def- xa-be-x64-sha1-groups (g acc)
+  (if (>= g 20) acc (xa-be-x64-sha1-groups (+ g 1) (xa-be-x64-sha1-group g acc))))
+
+;; Emit the frameless x86-64 SHA-NI multi-block SHA-1 leaf `rt_sha1_blocks_shani(rdi=st_u32x5, rsi=msg, rdx=nblks)`;
+;; preserves all callee-saved registers and zeroes rax and xmm0..xmm9 before returning.
+(def xa-be-x64-sha1-hw-ir (lbl l-lp l-ret)
+  (->>
+    (list (list 152 8 1) (list 152 7 0) (list 0 l-lp)
+          (list 155 9 9 27) (list 180 9 "m4b_shani_shuf")
+          (list 155 1 1 21) (list 79 1 0) (list 135 0 7 16)
+          (list 155 0 0 27) (list 81 0 7 0)
+          (list 5 "le" l-ret) (list 10 2 0) (list 0 lbl))
+    (xa-be-x64-sha1-groups 0)
+    (xa-rev-prepend
+      (list (list 240 1 8) (list 154 0 7)
+            (list 11 6 64) (list 12 2 1) (list 5 "ne" l-lp)
+            (list 155 0 0 27) (list 151 7 0 0)
+            (list 155 1 1 27) (list 80 0 1) (list 136 7 16 0)
+            (list 163 0 0)
+            (list 168 0 0) (list 168 1 1) (list 168 2 2) (list 168 3 3) (list 168 4 4)
+            (list 168 5 5) (list 168 6 6) (list 168 7 7) (list 168 8 8) (list 168 9 9)
+            (list 0 l-ret) (list 21)))
+    reverse))

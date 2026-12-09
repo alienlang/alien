@@ -664,52 +664,85 @@ export function xaAirRtNogcExtP(fnm: unknown): unknown {
   return (
     al_equal(fnm, "rt_sha256_blocks_shani") ||
     (
-      al_equal(fnm, "rt_crc32c_hw") ||
+      al_equal(fnm, "rt_sha1_blocks_shani") ||
       (
-        al_equal(fnm, "rt_aead_hw_probe") ||
+        al_equal(fnm, "rt_crc32c_hw") ||
         (
-          al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
+          al_equal(fnm, "rt_aead_hw_probe") ||
           (
-            al_equal(fnm, "rt_aead_aes128_gcm_hw") ||
+            al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
             (
-              al_equal(fnm, "rt_aead_aes256_gcm_hw") ||
+              al_equal(fnm, "rt_aead_aes128_gcm_hw") ||
               (
-                al_equal(fnm, "rt_aead_chacha20_avx2") ||
+                al_equal(fnm, "rt_aead_aes256_gcm_hw") ||
                 (
-                  al_equal(fnm, "rt_sha512_hw_probe") ||
+                  al_equal(fnm, "rt_aead_chacha20_avx2") ||
                   (
-                    al_equal(fnm, "rt_sha512_blocks_hw") ||
+                    al_equal(fnm, "rt_sha512_hw_probe") ||
                     (
-                      al_equal(fnm, "rt_pqc_hw_probe") ||
+                      al_equal(fnm, "rt_sha512_blocks_hw") ||
                       (
-                        al_equal(fnm, "rt_keccak4x_hw") ||
+                        al_equal(fnm, "rt_pqc_hw_probe") ||
                         (
-                          al_equal(fnm, "rt_keccak1x_hw") ||
+                          al_equal(fnm, "rt_keccak4x_hw") ||
                           (
-                            al_equal(fnm, "rt_pqmul_avx2") ||
+                            al_equal(fnm, "rt_keccak1x_hw") ||
                             (
-                              al_equal(fnm, "rt_ntt_avx2") ||
+                              al_equal(fnm, "rt_pqmul_avx2") ||
                               (
-                                al_equal(fnm, "rt_ecc_hw_probe") ||
+                                al_equal(fnm, "rt_ntt_avx2") ||
                                 (
-                                  al_equal(fnm, "rt_fe25519_mul_hw") ||
+                                  al_equal(fnm, "rt_ecc_hw_probe") ||
                                   (
-                                    al_equal(fnm, "rt_fe25519_sq_hw") ||
+                                    al_equal(fnm, "rt_fe25519_mul_hw") ||
                                     (
-                                      al_equal(fnm, "rt_p256_mont_mul_hw") ||
+                                      al_equal(fnm, "rt_fe25519_sq_hw") ||
                                       (
-                                        al_equal(fnm, "rt_p256_mont_sq_hw") ||
+                                        al_equal(fnm, "rt_p256_mont_mul_hw") ||
                                         (
-                                          al_equal(fnm, "rt_fe25519_add_hw") ||
+                                          al_equal(fnm, "rt_p256_mont_sq_hw") ||
                                           (
-                                            al_equal(fnm, "rt_fe25519_sub_hw") ||
+                                            al_equal(fnm, "rt_fe25519_add_hw") ||
                                             (
-                                              al_equal(fnm, "rt_p256_add_hw") ||
+                                              al_equal(fnm, "rt_fe25519_sub_hw") ||
                                               (
-                                                al_equal(fnm, "rt_p256_sub_hw") ||
+                                                al_equal(fnm, "rt_p256_add_hw") ||
                                                 (
-                                                  al_equal(fnm, "rt_ffi_bmi2_probe") ||
-                                                  (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                  al_equal(fnm, "rt_p256_sub_hw") ||
+                                                  (
+                                                    al_equal(fnm, "rt_p256_dbl_hw") ||
+                                                    (
+                                                      al_equal(fnm, "rt_p256_madd_hw") ||
+                                                      (
+                                                        al_equal(fnm, "rt_fe25519_ed_dbl_hw") ||
+                                                        (
+                                                          al_equal(fnm, "rt_fe25519_ed_add_hw") ||
+                                                          (
+                                                            al_equal(fnm, "rt_ecc_lookup_hw") ||
+                                                            (
+                                                              al_equal(fnm, "rt_modexp_hw_probe") ||
+                                                              (
+                                                                al_equal(fnm, "rt_mont_mul_hw") ||
+                                                                (
+                                                                  al_equal(fnm, "rt_mont_sqr_hw") ||
+                                                                  (
+                                                                    al_equal(fnm, "rt_mont_gather_hw") ||
+                                                                    (
+                                                                      al_equal(fnm, "rt_mont_rmodn_hw") ||
+                                                                      (
+                                                                        al_equal(fnm, "rt_ffi_bmi2_probe") ||
+                                                                        (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
                                                 )
                                               )
                                             )
@@ -748,37 +781,48 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_8 = xaSbPut("rt_jit_invoke_tramp", ["val"], m_7);
   const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
   const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
-  const m_11 = xaSbPut("rt_crc32c_hw", ["i64"], m_10);
-  const m_12 = xaSbPut("rt_aead_hw_probe", ["i64"], m_11);
-  const m_13 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_12);
-  const m_14 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_13);
-  const m_15 = xaSbPut("rt_aead_aes256_gcm_hw", ["i64"], m_14);
-  const m_16 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_15);
-  const m_17 = xaSbPut("rt_sha512_hw_probe", ["i64"], m_16);
-  const m_18 = xaSbPut("rt_sha512_blocks_hw", ["i64"], m_17);
-  const m_19 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_18);
-  const m_20 = xaSbPut("rt_keccak4x_hw", ["i64"], m_19);
-  const m_21 = xaSbPut("rt_keccak1x_hw", ["i64"], m_20);
-  const m_22 = xaSbPut("rt_pqmul_avx2", ["i64"], m_21);
-  const m_23 = xaSbPut("rt_ntt_avx2", ["i64"], m_22);
-  const m_24 = xaSbPut("rt_ecc_hw_probe", ["i64"], m_23);
-  const m_25 = xaSbPut("rt_fe25519_mul_hw", ["i64"], m_24);
-  const m_26 = xaSbPut("rt_fe25519_sq_hw", ["i64"], m_25);
-  const m_27 = xaSbPut("rt_p256_mont_mul_hw", ["i64"], m_26);
-  const m_28 = xaSbPut("rt_p256_mont_sq_hw", ["i64"], m_27);
-  const m_29 = xaSbPut("rt_fe25519_add_hw", ["i64"], m_28);
-  const m_30 = xaSbPut("rt_fe25519_sub_hw", ["i64"], m_29);
-  const m_31 = xaSbPut("rt_p256_add_hw", ["i64"], m_30);
-  const m_32 = xaSbPut("rt_p256_sub_hw", ["i64"], m_31);
-  const m_33 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_32);
-  const m_34 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_33);
-  const m_35 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_34);
-  const m_36 = xaSbPut("rt_b_xa_try", ["val"], m_35);
-  const m_37 = xaSbPut("rt_unwind_return", null, m_36);
-  const m_38 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_37);
-  const m_39 = xaSbPut("rt_restore_heap_regs", null, m_38);
-  const m_40 = xaSbPut("xa_init_program", null, m_39);
-  return m_40;
+  const m_11 = xaSbPut("rt_sha1_blocks_shani", null, m_10);
+  const m_12 = xaSbPut("rt_crc32c_hw", ["i64"], m_11);
+  const m_13 = xaSbPut("rt_aead_hw_probe", ["i64"], m_12);
+  const m_14 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_13);
+  const m_15 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_14);
+  const m_16 = xaSbPut("rt_aead_aes256_gcm_hw", ["i64"], m_15);
+  const m_17 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_16);
+  const m_18 = xaSbPut("rt_sha512_hw_probe", ["i64"], m_17);
+  const m_19 = xaSbPut("rt_sha512_blocks_hw", ["i64"], m_18);
+  const m_20 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_19);
+  const m_21 = xaSbPut("rt_keccak4x_hw", ["i64"], m_20);
+  const m_22 = xaSbPut("rt_keccak1x_hw", ["i64"], m_21);
+  const m_23 = xaSbPut("rt_pqmul_avx2", ["i64"], m_22);
+  const m_24 = xaSbPut("rt_ntt_avx2", ["i64"], m_23);
+  const m_25 = xaSbPut("rt_ecc_hw_probe", ["i64"], m_24);
+  const m_26 = xaSbPut("rt_fe25519_mul_hw", ["i64"], m_25);
+  const m_27 = xaSbPut("rt_fe25519_sq_hw", ["i64"], m_26);
+  const m_28 = xaSbPut("rt_p256_mont_mul_hw", ["i64"], m_27);
+  const m_29 = xaSbPut("rt_p256_mont_sq_hw", ["i64"], m_28);
+  const m_30 = xaSbPut("rt_fe25519_add_hw", ["i64"], m_29);
+  const m_31 = xaSbPut("rt_fe25519_sub_hw", ["i64"], m_30);
+  const m_32 = xaSbPut("rt_p256_add_hw", ["i64"], m_31);
+  const m_33 = xaSbPut("rt_p256_sub_hw", ["i64"], m_32);
+  const m_34 = xaSbPut("rt_p256_dbl_hw", ["i64"], m_33);
+  const m_35 = xaSbPut("rt_p256_madd_hw", ["i64"], m_34);
+  const m_36 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_35);
+  const m_37 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_36);
+  const m_38 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_37);
+  const m_39 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_38);
+  const m_40 = xaSbPut("rt_mont_mul_hw", ["i64"], m_39);
+  const m_41 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_40);
+  const m_42 = xaSbPut("rt_mont_gather_hw", ["i64"], m_41);
+  const m_43 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_42);
+  const m_44 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_43);
+  const m_45 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_44);
+  const m_46 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_45);
+  const m_47 = xaSbPut("rt_b_xa_try", ["val"], m_46);
+  const m_48 = xaSbPut("rt_unwind_return", null, m_47);
+  const m_49 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_48);
+  const m_50 = xaSbPut("rt_restore_heap_regs", null, m_49);
+  const m_51 = xaSbPut("xa_init_program", null, m_50);
+  return m_51;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */

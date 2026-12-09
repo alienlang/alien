@@ -150,9 +150,14 @@ xa_air_rt_add_tramp_lbls(M) ->
     _Th37 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", nil, 3], _Th36),
     _Th38 = xa_sb_put("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", nil, 4], _Th37),
     _Th39 = xa_sb_put("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", nil, 5], _Th38),
-    _Th40 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], _Th39),
-    _Th41 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th40),
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th41).
+    _Th40 = xa_sb_put("rt_modexp_hw_probe", ["rt_modexp_hw_probe", nil, 1], _Th39),
+    _Th41 = xa_sb_put("rt_mont_mul_hw", ["rt_mont_mul_hw", nil, 6], _Th40),
+    _Th42 = xa_sb_put("rt_mont_sqr_hw", ["rt_mont_sqr_hw", nil, 6], _Th41),
+    _Th43 = xa_sb_put("rt_mont_gather_hw", ["rt_mont_gather_hw", nil, 4], _Th42),
+    _Th44 = xa_sb_put("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", nil, 4], _Th43),
+    _Th45 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], _Th44),
+    _Th46 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th45),
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th46).
 
 %% True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 xa_air_rt_target_x64_sysv_p(Target) ->
@@ -200,6 +205,7 @@ xa_air_rt_full_merged_forms_for(Target) ->
             xa_air_rt_w1n_routines(),
             xa_air_rt_w1d_routines(),
             xa_air_rt_w1d_aead_nonx64_stubs(),
+            xa_air_rt_w1d_modexp_nonx64_stubs(),
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
@@ -216,8 +222,14 @@ xa_air_rt_full_merged_forms_for(Target) ->
         F1 = case al_truthy(xa_air_rt_target_x64_sysv_p(Target)) of
             true -> F0;
             false -> case al_truthy(xa_air_rt_target_a64_hw_aead_p(Target)) of
-                true -> xa_append_fast(F0, xa_air_rt_w1d_aead_a64_stubs());
-                false -> xa_append_fast(F0, xa_air_rt_w1d_aead_nonx64_stubs())
+                true -> xa_append_fast(
+                    xa_append_fast(F0, xa_air_rt_w1d_aead_a64_stubs()),
+                    xa_air_rt_w1d_modexp_nonx64_stubs()
+                );
+                false -> xa_append_fast(
+                    xa_append_fast(F0, xa_air_rt_w1d_aead_nonx64_stubs()),
+                    xa_air_rt_w1d_modexp_nonx64_stubs()
+                )
             end
         end,
         case al_truthy(xa_air_rt_target_x64_sysv_bmi2_p(Target)) of
@@ -726,6 +738,7 @@ xa_air_rt_bclo_table_b(M1) ->
             ["bytes_hmac_sha256_mac", 2],
             ["bytes_blake2b", 3],
             ["bytes_blake2b_param", 5],
+            ["bytes_modexp_ct", 3],
             ["bytes_keccak_f1600", 1],
             ["bytes_keccak_absorb", 3],
             ["bytes_keccak_sponge", 4],
@@ -2615,6 +2628,11 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
         "rt_ecc_lookup_hw",
+        "rt_modexp_hw_probe",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",

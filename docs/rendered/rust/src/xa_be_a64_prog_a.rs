@@ -3284,6 +3284,8 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("cbnz"), 9, ".La_cpu_sha_off"],
         vec![sym("cbz"), 6, ".La_cpu_sha_st"],
         vec![sym("tbz"), 8, 6, ".La_cpu_sha_off"],
+        vec![sym("movz"), 6, 2, 0],
+        vec![sym("tbz"), 8, 5, ".La_cpu_sha_st"],
         vec![sym("movz"), 6, 1, 0],
         vec![sym("b"), ".La_cpu_sha_st"],
         vec![sym("lbl"), ".La_cpu_sha_off"],

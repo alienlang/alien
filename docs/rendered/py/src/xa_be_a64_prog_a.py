@@ -3200,6 +3200,8 @@ def xa_be_a64_tramp_cpu_detect_ir():
         [sym("cbnz"), 9, ".La_cpu_sha_off"],
         [sym("cbz"), 6, ".La_cpu_sha_st"],
         [sym("tbz"), 8, 6, ".La_cpu_sha_off"],
+        [sym("movz"), 6, 2, 0],
+        [sym("tbz"), 8, 5, ".La_cpu_sha_st"],
         [sym("movz"), 6, 1, 0],
         [sym("b"), ".La_cpu_sha_st"],
         [sym("lbl"), ".La_cpu_sha_off"],

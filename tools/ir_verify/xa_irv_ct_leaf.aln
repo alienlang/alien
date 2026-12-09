@@ -633,7 +633,8 @@
 (def xcl-x64-ecc-leaves ()
   '("rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
     "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"
-    "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"))
+    "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
+    "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"))
 
 ;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
 ;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
@@ -643,14 +644,14 @@
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
                  ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9))
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1 strict-cc)
-                 ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0)
+                 ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
                  ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0))
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1)
                  ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
-                 ("rt_pqmul_avx2" 2 2) ("rt_sha256_blocks_shani" 2 0)))))
+                 ("rt_pqmul_avx2" 2 2) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)))))
     (cond
-      ((and (equal arch "x86-64") (equal name "rt_ecc_hw_probe")) (vec 0 0))
+      ((and (equal arch "x86-64") (or (equal name "rt_ecc_hw_probe") (equal name "rt_modexp_hw_probe"))) (vec 0 0))
       ((and (equal arch "x86-64") (member name (xcl-x64-ecc-leaves))) (vec 3 0))
       (t (xcl-policy-find tbl name)))))
 
@@ -668,11 +669,12 @@
   (if (equal arch "aarch64")
     '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
       "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_sha256_blocks_shani"
-      "rt_ntt_a64" "rt_pqmul_a64")
+      "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64")
     (xav-append-fast
       '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
         "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_keccak4x_hw"
-        "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_ecc_hw_probe")
+        "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ecc_hw_probe"
+        "rt_modexp_hw_probe")
       (xcl-x64-ecc-leaves))))
 
 ;; Arch info (vec sp-key flags-key vector-keys pubm) for policy kind pk.
@@ -717,7 +719,8 @@
          (ctxk (if (equal arch "aarch64") 0 7))
          (init-regs (cond
                       ((fx= pk 1) (list (cons ctxk 3)))
-                      ((and (equal arch "x86-64") (or (equal sym "rt_p256_madd_hw") (equal sym "rt_fe25519_ed_add_hw")))
+                      ((and (equal arch "x86-64") (or (equal sym "rt_p256_madd_hw") (equal sym "rt_fe25519_ed_add_hw")
+                                                      (equal sym "rt_mont_gather_hw")))
                        (list (cons 2 2)))
                       ((and (equal arch "x86-64") (equal sym "rt_ecc_lookup_hw"))
                        (list (cons 8 2)))
@@ -1099,7 +1102,7 @@
         (xcl-eop n 0 mr (list (at mr 3)) (if (fx= (fxand rex 8) 0) 4 8) t nil
           (list g 80) (list g 80) (if (fx= pf 1) "adcx" "adox"))))))
 
-;; Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+;; Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 (def xcl-x86-0f38 ((code str) (p0 i64) (q i64) (end i64) (pf i64) (rex i64))
   (if (fx>= q end) (xcl-bad 0 "truncated")
     (let ((b (at code q)))
@@ -1108,17 +1111,19 @@
         ((and (fx= pf 1) (member b '(0 220 221 222 223 4 11 28 29 30))) (xcl-xop code p0 q end rex 0 16 0 "sse38" nil nil nil))
         ((and (fx= pf 1) (fx= b 219)) (xcl-xop code p0 q end rex 1 16 0 "aesimc" nil nil nil))
         ((and (fx= pf 1) (fx= b 23)) (xcl-xop code p0 q end rex 3 16 0 "ptest" nil nil nil))
+        ((and (fx= pf 0) (or (fx= b 200) (fx= b 201) (fx= b 202))) (xcl-xop code p0 q end rex 0 16 0 "sha1" nil nil nil))
         ((and (fx= pf 0) (fx= b 203)) (xcl-xop code p0 q end rex 0 16 0 "sha256rnds2" nil nil (list 16)))
         ((and (fx= pf 0) (or (fx= b 204) (fx= b 205))) (xcl-xop code p0 q end rex 0 16 0 "sha256msg" nil nil nil))
         (t (xcl-bad (fx+ (fx- q p0) 1) (cat "unknown opcode 0x0f 0x38 0x" (xcl-hex b))))))))
 
-;; Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+;; Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 (def xcl-x86-0f3a ((code str) (p0 i64) (q i64) (end i64) (pf i64) (rex i64))
   (if (fx>= q end) (xcl-bad 0 "truncated")
     (let ((b (at code q)))
       (cond
         ((and (fx= pf 1) (member b '(15 68 14))) (xcl-xop code p0 q end rex 0 16 1 "sse3a" nil nil nil))
         ((and (fx= pf 1) (fx= b 223)) (xcl-xop code p0 q end rex 1 16 1 "aeskeygenassist" nil nil nil))
+        ((and (fx= pf 0) (fx= b 204)) (xcl-xop code p0 q end rex 0 16 1 "sha1rnds4" nil nil nil))
         (t (xcl-bad (fx+ (fx- q p0) 1) (cat "unknown opcode 0x0f 0x3a 0x" (xcl-hex b))))))))
 
 ;; VEX prefix (C4 / C5 at q): decode the fields and dispatch the opcode.
