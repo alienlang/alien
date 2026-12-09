@@ -4,11 +4,113 @@
 ;;; AlienPic Playground static builds; 100% pure --caps none, --strict-types).
 
 (module touch.web_bundle
-  (import str :as s)
   (import result :as res)
   (export strip-js-comments minify-glue-js minify-css
           bundle-core-js-checked bundle-core-js-checked-opts
           bundle-core-js-sources bundle-core-js-slim rewrite-core-imports)
+
+  ;; Advance index past leading ASCII whitespace (native bytes-skip-ws plus VT/FF bytes, as str/trim does).
+  (def- trim-left-i ((s str) (i i64) (n i64)) -> i64
+    (let ((j (bytes-skip-ws s i)))
+      (if (and (fx< j n) (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
+        (trim-left-i s (fx+ j 1) n)
+        j)))
+
+  ;; Retreat index past trailing ASCII whitespace.
+  (def- trim-right-i ((s str) (lo i64) (hi i64)) -> i64
+    (if (fx<= hi lo)
+      hi
+      (let ((b (byte s (fx- hi 1))))
+        (if (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
+          (trim-right-i s lo (fx- hi 1))
+          hi))))
+
+  ;; Strip leading and trailing ASCII whitespace without importing gradual str aliases.
+  (def- str-trim ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-i s 0 n))
+           (hi (trim-right-i s lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; True when string s begins with prefix pfx.
+  (def- str-starts-with ((s str) (pfx str)) -> bool
+    (let ((ns (len s))
+          (np (len pfx)))
+      (and (fx<= np ns) (string-eq-at s 0 pfx))))
+
+  ;; True when string s ends with suffix sfx.
+  (def- str-ends-with ((s str) (sfx str)) -> bool
+    (let ((ns (len s))
+          (np (len sfx)))
+      (and (fx<= np ns) (string-eq-at s (fx- ns np) sfx))))
+
+  ;; Return byte offset of first occurrence of needle in s, or -1 if absent.
+  (def- str-index-of ((s str) (needle str)) -> i64
+    (string-find s needle 0))
+
+  ;; True when needle appears anywhere inside s.
+  (def- str-contains ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0))
+
+  ;; Collect lines delimited by LF or CRLF into a reversed accumulator.
+  (def- split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((nl (bytes-find-byte s pos 10)))
+        (if (fx< nl 0)
+          (reverse (cons (if (fx= pos 0) s (sub s pos n)) acc))
+          (let ((end (if (and (fx> nl pos) (fx= (byte s (fx- nl 1)) 13)) (fx- nl 1) nl)))
+            (split-lines-loop s (fx+ nl 1) n (cons (if (fx= end pos) "" (sub s pos end)) acc)))))))
+
+  ;; Split s into lines on LF or CRLF, omitting a final trailing newline.
+  (def- str-split-lines ((s str)) -> (list str)
+    (split-lines-loop s 0 (len s) nil))
+
+  ;; Split s on single-byte delimiter ch, preserving empty fields.
+  (def- split-byte-loop ((s str) (pos i64) (n i64) (ch i64) (acc (list str))) -> (list str)
+    (let ((hit (bytes-find-byte s pos ch)))
+      (if (fx< hit 0)
+        (let ((tail (cond ((fx= pos n) "") ((fx= pos 0) s) (t (sub s pos n)))))
+          (if (null acc) (list tail) (reverse (cons tail acc))))
+        (split-byte-loop s (fx+ hit 1) n ch (cons (if (fx= hit pos) "" (sub s pos hit)) acc)))))
+
+  ;; Split s on ASCII comma delimiters, preserving empty fields.
+  (def- str-split-comma ((s str)) -> (list str)
+    (split-byte-loop s 0 (len s) 44 nil))
+
+  ;; Join non-empty strings in xs with separator sep using a linear !strbuf.
+  (def- join-nonempty-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((x (car xs)))
+        (if (fx= (len x) 0)
+          (join-nonempty-loop (cdr xs) sep first sb)
+          (let* (((s1 !strbuf) (if (or first (fx= (len sep) 0)) sb (strbuf-push-str! sb sep)))
+                 ((s2 !strbuf) (strbuf-push-str! s1 x)))
+            (join-nonempty-loop (cdr xs) sep nil s2))))))
+
+  ;; Join non-empty elements of xs separated by sep.
+  (def- str-join-nonempty ((xs (list str)) (sep str)) -> str
+    (if (null xs) "" (join-nonempty-loop xs sep t (strbuf-new 256))))
+
+  ;; Replace every non-overlapping occurrence of non-empty old with new into a linear !strbuf.
+  (def- replace-all-loop ((s str) (pos i64) (hit i64) (n i64) (old str) (nold i64) (new str) (sb !strbuf)) -> str
+    (let* (((s1 !strbuf) (if (fx> hit pos) (strbuf-push-slice! sb s pos hit) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 new))
+           (next (fx+ hit nold))
+           (h2 (string-find s old next)))
+      (if (fx< h2 0)
+        (let (((s3 !strbuf) (if (fx< next n) (strbuf-push-slice! s2 s next n) s2)))
+          (strbuf-to-str s3))
+        (replace-all-loop s next h2 n old nold new s2))))
+
+  ;; Replace all non-overlapping occurrences of old in s with new.
+  (def- str-replace-all ((s str) (old str) (new str)) -> str
+    (let ((nold (len old)))
+      (if (fx= nold 0)
+        s
+        (let ((hit (string-find s old 0)))
+          (if (fx< hit 0) s (replace-all-loop s 0 hit (len s) old nold new (strbuf-new (len s))))))))
 
   ;; Toggle template-literal parity across unescaped backtick characters on one line,
   ;; stopping at // comments when outside a template literal or quoted string.
@@ -42,8 +144,8 @@
       (let ((raw (car lines)))
         (if in-tmpl
           (strip-lines-loop (cdr lines) (scan-backticks raw 0 t 0) (cons raw acc))
-          (let ((tln (s/trim raw)))
-            (if (or (equal tln "") (s/starts-with tln "//"))
+          (let ((tln (str-trim raw)))
+            (if (or (equal tln "") (str-starts-with tln "//"))
               (strip-lines-loop (cdr lines) nil acc)
               (strip-lines-loop (cdr lines) (scan-backticks raw 0 nil 0) (cons tln acc))))))))
 
@@ -57,7 +159,7 @@
 
   ;; Strip blank lines and leading // comment lines while preserving multi-line template literals.
   (def strip-js-comments ((src str)) -> str
-    (cat (join-lines-loop (strip-lines-loop (s/split-lines src) nil nil) t (strbuf-new 256)) "\n"))
+    (cat (join-lines-loop (strip-lines-loop (str-split-lines src) nil nil) t (strbuf-new 256)) "\n"))
 
   ;; True if byte c is valid inside a JS identifier.
   (def- ident-byte? ((c i64)) -> bool
@@ -111,39 +213,39 @@
       (let ((raw (car lines)))
         (if in-tmpl
           (collect-exports (cdr lines) (scan-backticks raw 0 t 0) acc)
-          (let ((ln (s/trim raw)))
-            (if (or (equal ln "") (s/starts-with ln "//"))
+          (let ((ln (str-trim raw)))
+            (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-exports (cdr lines) nil acc)
               (let ((nxt (scan-backticks raw 0 nil 0)))
                 (cond
                   ((equal ln "export { AM };")
                    (collect-exports (cdr lines) nxt (cons "AM" acc)))
-                  ((s/starts-with ln "export const ")
+                  ((str-starts-with ln "export const ")
                    (let ((ids (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
                      (if (null ids)
                        (res/Err (cat "web_bundle: empty export const declaration: " ln))
                        (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
-                  ((s/starts-with ln "export let ")
+                  ((str-starts-with ln "export let ")
                    (let ((ids (collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)))
                      (if (null ids)
                        (res/Err (cat "web_bundle: empty export let declaration: " ln))
                        (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
-                  ((s/starts-with ln "export function ")
+                  ((str-starts-with ln "export function ")
                    (let ((id (first-ident (sub ln 16 (len ln)) 0)))
                      (if (= (len id) 0)
                        (res/Err (cat "web_bundle: missing export function name: " ln))
                        (collect-exports (cdr lines) nxt (cons id acc)))))
-                  ((s/starts-with ln "export async function ")
+                  ((str-starts-with ln "export async function ")
                    (let ((id (first-ident (sub ln 22 (len ln)) 0)))
                      (if (= (len id) 0)
                        (res/Err (cat "web_bundle: missing export async function name: " ln))
                        (collect-exports (cdr lines) nxt (cons id acc)))))
-                  ((s/starts-with ln "export class ")
+                  ((str-starts-with ln "export class ")
                    (let ((id (first-ident (sub ln 13 (len ln)) 0)))
                      (if (= (len id) 0)
                        (res/Err (cat "web_bundle: missing export class name: " ln))
                        (collect-exports (cdr lines) nxt (cons id acc)))))
-                  ((s/starts-with ln "export ")
+                  ((str-starts-with ln "export ")
                    (res/Err (cat "web_bundle: unsupported export form: " ln)))
                   (t (collect-exports (cdr lines) nxt acc))))))))))
 
@@ -151,10 +253,10 @@
   (def- check-named-bindings ((names (list str)) (avail (map str bool)) (mname str)) -> (res/Result bool str)
     (if (null names)
       (res/Ok t)
-      (let ((nm (s/trim (car names))))
+      (let ((nm (str-trim (car names))))
         (cond
           ((equal nm "") (check-named-bindings (cdr names) avail mname))
-          ((>= (s/index-of nm " as ") 0)
+          ((>= (str-index-of nm " as ") 0)
            (res/Err (cat "web_bundle: aliased named import unsupported: " nm)))
           ((not (has avail nm))
            (res/Err (cat "web_bundle: missing export " nm " from am_web_" mname)))
@@ -176,46 +278,46 @@
   (def- prune-unused-am-names ((names (list str)) (keep-am bool) (acc (list str))) -> (list str)
     (if (null names)
       (reverse acc)
-      (let ((nm (s/trim (car names))))
+      (let ((nm (str-trim (car names))))
         (if (or (equal nm "") (and (not keep-am) (equal nm "AM")))
           (prune-unused-am-names (cdr names) keep-am acc)
           (prune-unused-am-names (cdr names) keep-am (cons nm acc))))))
 
   ;; Rewrite local "./am_web_<mod>.mjs" imports into IIFE destructuring and verify named exports exist.
   (def- rewrite-import-line ((ln str) (exports-by-mod (map str (map str bool))) (keep-am bool)) -> (res/Result str str)
-    (let ((from-pos (s/index-of ln " from \"./am_web_")))
+    (let ((from-pos (str-index-of ln " from \"./am_web_")))
       (cond
-        ((and (s/starts-with ln "import ") (>= from-pos 0))
+        ((and (str-starts-with ln "import ") (>= from-pos 0))
          (let* ((rest (sub ln (+ from-pos 16) (len ln)))
-                (dot (s/index-of rest ".mjs\""))
+                (dot (str-index-of rest ".mjs\""))
                 (mname (if (>= dot 0) (sub rest 0 dot) rest))
-                (lhs (s/trim (sub ln 7 from-pos)))
+                (lhs (str-trim (sub ln 7 from-pos)))
                 (mv (mod-var mname)))
            (cond
              ((not (has exports-by-mod mname))
               (res/Err (cat "web_bundle: unknown provider module: " mname)))
-             ((s/starts-with lhs "* as ")
-              (res/Ok (cat "const " (s/trim (sub lhs 5 (len lhs))) "=" mv ";")))
-             ((and (s/starts-with lhs "{") (s/ends-with lhs "}"))
+             ((str-starts-with lhs "* as ")
+              (res/Ok (cat "const " (str-trim (sub lhs 5 (len lhs))) "=" mv ";")))
+             ((and (str-starts-with lhs "{") (str-ends-with lhs "}"))
               (let ((inner (sub lhs 1 (- (len lhs) 1))))
-                (match (check-named-bindings (s/split-str inner ",") (get exports-by-mod mname) mname)
+                (match (check-named-bindings (str-split-comma inner) (get exports-by-mod mname) mname)
                   ((res/Err e) (res/Err e))
                   ((res/Ok _)
-                   (let ((kept (prune-unused-am-names (s/split-str inner ",") (or keep-am (not (equal mname "codec"))) nil)))
+                   (let ((kept (prune-unused-am-names (str-split-comma inner) (or keep-am (not (equal mname "codec"))) nil)))
                      (if (null kept)
                        (res/Ok "")
-                       (res/Ok (cat "const {" (s/join-nonempty kept ",") "}=" mv ";"))))))))
+                       (res/Ok (cat "const {" (str-join-nonempty kept ",") "}=" mv ";"))))))))
              (t (res/Err (cat "web_bundle: unsupported import binding: " ln))))))
-        ((s/starts-with ln "import ")
+        ((str-starts-with ln "import ")
          (res/Err (cat "web_bundle: unsupported import form: " ln)))
         ((equal ln "export { AM };") (res/Ok ""))
-        ((or (s/starts-with ln "export const ")
-             (s/starts-with ln "export let ")
-             (s/starts-with ln "export function ")
-             (s/starts-with ln "export async function ")
-             (s/starts-with ln "export class "))
+        ((or (str-starts-with ln "export const ")
+             (str-starts-with ln "export let ")
+             (str-starts-with ln "export function ")
+             (str-starts-with ln "export async function ")
+             (str-starts-with ln "export class "))
          (res/Ok (sub ln 7 (len ln))))
-        ((s/starts-with ln "export ")
+        ((str-starts-with ln "export ")
          (res/Err (cat "web_bundle: unsupported export form: " ln)))
         (t (res/Ok ln)))))
 
@@ -227,8 +329,8 @@
       (let ((raw (car lines)))
         (if in-tmpl
           (rewrite-lines (cdr lines) (scan-backticks raw 0 t 0) exports-by-mod keep-am (cons raw acc))
-          (let ((tln (s/trim raw)))
-            (if (or (equal tln "") (s/starts-with tln "//"))
+          (let ((tln (str-trim raw)))
+            (if (or (equal tln "") (str-starts-with tln "//"))
               (rewrite-lines (cdr lines) nil exports-by-mod keep-am acc)
               (let ((nxt (scan-backticks raw 0 nil 0)))
                 (match (rewrite-import-line tln exports-by-mod keep-am)
@@ -277,10 +379,10 @@
         (match (check-top-reexports re-specs exports-by-mod)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (res/Ok (minify-glue-js (cat (s/join-nonempty (reverse acc) "") re-tail))))))
+           (res/Ok (minify-glue-js (cat (str-join-nonempty (reverse acc) "") re-tail))))))
       (let* ((mname (car (car mods)))
              (src (cdr (car mods)))
-             (lines (s/split-lines src))
+             (lines (str-split-lines src))
              (keep-am (or (not folded-am) (body-uses-am? lines))))
         (match (collect-exports lines nil nil)
           ((res/Err e) (res/Err e))
@@ -295,7 +397,7 @@
                      (body-s (join-lines-loop rw-lines t (strbuf-new 1024)))
                      (chunk (cat "const " (mod-var mname) "=(()=>{\n"
                                  body-s
-                                 "\nreturn{" (s/join-nonempty ret-list ",") "};\n})();\n")))
+                                 "\nreturn{" (str-join-nonempty ret-list ",") "};\n})();\n")))
                 (bundle-mods-loop (cdr mods)
                                   (put exports-by-mod mname (list-to-set ex-list (map)))
                                   used-by-mod folded-am slim
@@ -321,14 +423,14 @@
 
   ;; Parse single-declarator integer constant "export const NAME = INT;" -> (cons NAME INT) or (cons "" "").
   (def- parse-int-const-line ((ln str)) -> (pair str str)
-    (if (not (and (s/starts-with ln "export const ") (s/ends-with ln ";")))
+    (if (not (and (str-starts-with ln "export const ") (str-ends-with ln ";")))
       (cons "" "")
-      (let* ((body (s/trim (sub ln 13 (- (len ln) 1))))
-             (eq (s/index-of body "=")))
+      (let* ((body (str-trim (sub ln 13 (- (len ln) 1))))
+             (eq (str-index-of body "=")))
         (if (< eq 1)
           (cons "" "")
-          (let* ((lhs (s/trim (sub body 0 eq)))
-                 (rhs (s/trim (sub body (+ eq 1) (len body)))))
+          (let* ((lhs (str-trim (sub body 0 eq)))
+                 (rhs (str-trim (sub body (+ eq 1) (len body)))))
             (if (and (> (len lhs) 0) (equal (first-ident lhs 0) lhs) (int-lit? rhs))
               (cons lhs rhs)
               (cons "" "")))))))
@@ -339,8 +441,8 @@
       (let ((raw (car lines)))
         (if in-tmpl
           (collect-proto-consts (cdr lines) (scan-backticks raw 0 t 0) acc)
-          (let ((ln (s/trim raw)))
-            (if (or (equal ln "") (s/starts-with ln "//"))
+          (let ((ln (str-trim raw)))
+            (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-proto-consts (cdr lines) nil acc)
               (let* ((nxt (scan-backticks raw 0 nil 0))
                      (kv (parse-int-const-line ln)))
@@ -517,7 +619,7 @@
 
   ;; Check whether a consumer module uses AM dynamically (AM[ / AM?. / bare AM) or shadows AM as a parameter/local.
   (def- am-unsafe-use-line? ((ln str)) -> bool
-    (if (or (s/starts-with ln "import ") (equal ln "export { AM };") (s/starts-with ln "//"))
+    (if (or (str-starts-with ln "import ") (equal ln "export { AM };") (str-starts-with ln "//"))
       nil
       (let ((n (len ln)))
         (am-unsafe-scan ln 0 n))))
@@ -536,15 +638,15 @@
   (def- am-unsafe-use-lines? ((lines (list str))) -> bool
     (cond
       ((null lines) nil)
-      ((am-unsafe-use-line? (s/trim (car lines))) t)
+      ((am-unsafe-use-line? (str-trim (car lines))) t)
       (t (am-unsafe-use-lines? (cdr lines)))))
 
   ;; Check whether any consumer module imports from ./am_web_protocol.mjs using anything
   ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or uses dynamic/shadowed/template AM.
   (def- proto-fold-safe-lines? ((lines (list str))) -> bool
     (if (null lines) t
-      (let ((ln (s/trim (car lines))))
-        (if (and (s/starts-with ln "import ") (s/contains ln "\"./am_web_protocol.mjs\""))
+      (let ((ln (str-trim (car lines))))
+        (if (and (str-starts-with ln "import ") (str-contains ln "\"./am_web_protocol.mjs\""))
           (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
             (proto-fold-safe-lines? (cdr lines))
             nil)
@@ -553,23 +655,23 @@
   (def- proto-fold-safe-mods? ((mods (list (pair str str)))) -> bool
     (if (null mods) t
       (let* ((src (cdr (car mods)))
-             (lines (s/split-lines src)))
+             (lines (str-split-lines src)))
         (if (and (proto-fold-safe-lines? lines)
                  (not (am-unsafe-use-lines? lines))
-                 (not (s/contains src "${AM.")))
+                 (not (str-contains src "${AM.")))
           (proto-fold-safe-mods? (cdr mods))
           nil))))
 
   ;; Check whether any kept protocol function declares a parameter matching a protocol constant name.
   (def- fn-params-shadow-const? ((hdr str) (consts (map str str))) -> bool
-    (let* ((lp (s/index-of hdr "("))
-           (rp (if (>= lp 0) (s/index-of (sub hdr (+ lp 1) (len hdr)) ")") -1)))
+    (let* ((lp (str-index-of hdr "("))
+           (rp (if (>= lp 0) (str-index-of (sub hdr (+ lp 1) (len hdr)) ")") -1)))
       (if (or (< lp 0) (< rp 0)) nil
-        (params-in-map? (s/split-str (sub hdr (+ lp 1) (+ (+ lp 1) rp)) ",") consts))))
+        (params-in-map? (str-split-comma (sub hdr (+ lp 1) (+ (+ lp 1) rp))) consts))))
 
   (def- params-in-map? ((ps (list str)) (consts (map str str))) -> bool
     (if (null ps) nil
-      (let ((p (first-ident (s/trim (car ps)) 0)))
+      (let ((p (first-ident (str-trim (car ps)) 0)))
         (if (and (> (len p) 0) (has consts p)) t (params-in-map? (cdr ps) consts)))))
 
   ;; Check whether a function body declares any local (const/let/var/function) matching a protocol constant.
@@ -605,7 +707,7 @@
     (if (null lines)
       (reverse acc)
       (let* ((raw (car lines))
-             (ln (s/trim raw))
+             (ln (str-trim raw))
              (kv (parse-int-const-line ln))
              (nm (car kv)))
         (if (and (> (len nm) 0)
@@ -623,9 +725,9 @@
   ;; Check whether non-import lines of a post-folded module still reference bare identifier "AM".
   (def- body-uses-am? ((lines (list str))) -> bool
     (if (null lines) nil
-      (let ((ln (s/trim (car lines))))
+      (let ((ln (str-trim (car lines))))
         (cond
-          ((or (equal ln "") (s/starts-with ln "//") (s/starts-with ln "import ") (equal ln "export { AM };"))
+          ((or (equal ln "") (str-starts-with ln "//") (str-starts-with ln "import ") (equal ln "export { AM };"))
            (body-uses-am? (cdr lines)))
           ((contains-word? ln "AM" 0) t)
           (t (body-uses-am? (cdr lines)))))))
@@ -662,13 +764,13 @@
     (if (null lines)
       (cons fns (cons (reverse names) (reverse other)))
       (let* ((raw (car lines))
-             (ln (s/trim raw)))
+             (ln (str-trim raw)))
         (cond
-          ((or (equal ln "") (s/starts-with ln "//"))
+          ((or (equal ln "") (str-starts-with ln "//"))
            (split-proto-items (cdr lines) fns names other))
           ((> (len (car (parse-int-const-line ln))) 0)
            (split-proto-items (cdr lines) fns names other))
-          ((s/starts-with ln "export function ")
+          ((str-starts-with ln "export function ")
            (let* ((fn-nm (first-ident (sub ln 16 (len ln)) 0))
                   (rb (read-fn-block (cdr lines) (line-brace-delta ln 0 0 0) (list raw))))
              (split-proto-items (cdr rb) (put fns fn-nm (car rb)) (cons fn-nm names) other)))
@@ -676,7 +778,7 @@
 
   ;; True if identifier nm appears as a whole word in text s0.
   (def- contains-word? ((s0 str) (nm str) (from i64)) -> bool
-    (let ((rel (s/index-of (sub s0 from (len s0)) nm)))
+    (let ((rel (str-index-of (sub s0 from (len s0)) nm)))
       (if (< rel 0) nil
         (let* ((pos (+ from rel))
                (end (+ pos (len nm)))
@@ -884,26 +986,26 @@
   ;; Collect all symbols imported from each module across downstream modules + public API.
   (def- add-named-to-set ((names (list str)) (s0 (map str bool))) -> (map str bool)
     (if (null names) s0
-      (let ((nm (s/trim (car names))))
+      (let ((nm (str-trim (car names))))
         (add-named-to-set (cdr names) (if (> (len nm) 0) (put s0 nm t) s0)))))
 
   (def- collect-imported-from-lines ((lines (list str)) (used-by-mod (map str (map str bool))) (keep-am bool)) -> (map str (map str bool))
     (if (null lines)
       used-by-mod
-      (let* ((ln (s/trim (car lines)))
-             (from-pos (s/index-of ln " from \"./am_web_")))
-        (if (and (s/starts-with ln "import ") (>= from-pos 0))
+      (let* ((ln (str-trim (car lines)))
+             (from-pos (str-index-of ln " from \"./am_web_")))
+        (if (and (str-starts-with ln "import ") (>= from-pos 0))
           (let* ((rest (sub ln (+ from-pos 16) (len ln)))
-                 (dot (s/index-of rest ".mjs\""))
+                 (dot (str-index-of rest ".mjs\""))
                  (mname (if (>= dot 0) (sub rest 0 dot) rest))
-                 (lhs (s/trim (sub ln 7 from-pos)))
+                 (lhs (str-trim (sub ln 7 from-pos)))
                  (cur (if (has used-by-mod mname) (get used-by-mod mname) (map))))
             (cond
-              ((s/starts-with lhs "* as ")
+              ((str-starts-with lhs "* as ")
                (collect-imported-from-lines (cdr lines) (put used-by-mod mname (put cur "*" t)) keep-am))
-              ((and (s/starts-with lhs "{") (s/ends-with lhs "}"))
+              ((and (str-starts-with lhs "{") (str-ends-with lhs "}"))
                (let* ((inner (sub lhs 1 (- (len lhs) 1)))
-                      (names (prune-unused-am-names (s/split-str inner ",") (or keep-am (not (equal mname "codec"))) nil)))
+                      (names (prune-unused-am-names (str-split-comma inner) (or keep-am (not (equal mname "codec"))) nil)))
                  (collect-imported-from-lines (cdr lines)
                    (put used-by-mod mname (add-named-to-set names cur)) keep-am)))
               (t
@@ -913,9 +1015,9 @@
   (def- collect-imported-all ((mods (list (pair str str))) (acc (map str (map str bool))) (folded-am bool)) -> (map str (map str bool))
     (if (null mods) acc
       (let* ((src (cdr (car mods)))
-             (keep-am (or (not folded-am) (body-uses-am? (s/split-lines src)))))
+             (keep-am (or (not folded-am) (body-uses-am? (str-split-lines src)))))
         (collect-imported-all (cdr mods)
-          (collect-imported-from-lines (s/split-lines src) acc keep-am) folded-am))))
+          (collect-imported-from-lines (str-split-lines src) acc keep-am) folded-am))))
 
   (def- seed-public-exports ((slim bool)) -> (map str (map str bool))
     (put (put (put (map)
@@ -990,22 +1092,22 @@
   ;; auto-boot guard + optional whitespace, and zero remaining `boot`/`meta` references in kept prefix.
   (def- strip-host-boot ((host-src str)) -> (res/Result str str)
     (let* ((needle (cat "\n" (CANON-META-LINE) "\n"))
-           (pos (s/index-of host-src needle)))
+           (pos (str-index-of host-src needle)))
       (if (< pos 0)
         (res/Err "web_bundle: slim host canonical meta line not found")
         (let* ((kept (sub host-src 0 (+ pos 1)))
                (raw-tail (sub host-src (+ pos (len needle)) (len host-src))))
           (if (not (ascii-clean-loop? raw-tail 0))
             (res/Err "web_bundle: slim host tail contains non-ASCII or control byte")
-            (let* ((after-meta (s/trim raw-tail))
+            (let* ((after-meta (str-trim raw-tail))
                    (hdr (CANON-BOOT-HDR)))
-              (if (not (s/starts-with after-meta hdr))
+              (if (not (str-starts-with after-meta hdr))
                 (res/Err "web_bundle: slim host expected exact canonical boot() header after meta")
                 (let* ((body-start (len hdr))
                        (close-i (find-js-block-close after-meta body-start 1 123 "" 0 nil nil)))
                   (if (< close-i 0)
                     (res/Err "web_bundle: slim host unclosed boot() block")
-                    (let ((tail (s/trim (sub after-meta (+ close-i 1) (len after-meta)))))
+                    (let ((tail (str-trim (sub after-meta (+ close-i 1) (len after-meta)))))
                       (cond
                         ((not (equal tail (CANON-BOOT-GUARD)))
                          (res/Err "web_bundle: slim host unexpected tail after boot() closing brace"))
@@ -1037,15 +1139,15 @@
                                (cons "gestures" gest-src)
                                (cons "reconciler" rec-src)
                                (cons "host" host-eff)))
-              (proto-lines (s/split-lines proto-src))
+              (proto-lines (str-split-lines proto-src))
               (pconsts (collect-proto-consts proto-lines nil (map)))
               (split (split-proto-items proto-lines (map) nil nil))
               (fns (car split))
               (fn-names (car (cdr split)))
               (other (cdr (cdr split)))
               (can-fold (and (> (len pconsts) 0)
-                             (not (s/contains proto-src "/*"))
-                             (not (s/contains proto-src "`"))
+                             (not (str-contains proto-src "/*"))
+                             (not (str-contains proto-src "`"))
                              (not (any-fn-shadows-const? fn-names fns pconsts))
                              (proto-fold-safe-mods? consumers)))
               (consumers-eff (if can-fold (fold-consumer-mods consumers pconsts) consumers))
@@ -1088,7 +1190,7 @@
 
   ;; Rewrite app/playground imports of ./am_web_{host,native,measure}.mjs to ./alien_touch_web.mjs.
   (def rewrite-core-imports ((src str)) -> str
-    (let* ((s1 (s/replace-all src "\"./am_web_host.mjs\"" "\"./alien_touch_web.mjs\""))
-           (s2 (s/replace-all s1 "\"./am_web_native.mjs\"" "\"./alien_touch_web.mjs\""))
-           (s3 (s/replace-all s2 "\"./am_web_measure.mjs\"" "\"./alien_touch_web.mjs\"")))
+    (let* ((s1 (str-replace-all src "\"./am_web_host.mjs\"" "\"./alien_touch_web.mjs\""))
+           (s2 (str-replace-all s1 "\"./am_web_native.mjs\"" "\"./alien_touch_web.mjs\""))
+           (s3 (str-replace-all s2 "\"./am_web_measure.mjs\"" "\"./alien_touch_web.mjs\"")))
       (minify-glue-js s3))))
