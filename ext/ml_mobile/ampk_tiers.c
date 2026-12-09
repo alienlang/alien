@@ -7,6 +7,7 @@ static const ampk_tier *const ampk_tiers[] = {
 #if defined(__aarch64__)
     &ampk_tier_neon,
     &ampk_tier_dotprod,
+    &ampk_tier_i8mm,
 #endif
 };
 

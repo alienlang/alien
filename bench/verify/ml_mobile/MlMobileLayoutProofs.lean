@@ -158,4 +158,315 @@ theorem interleave_extent (R C Bq nb rows r b i : Nat)
   simp only [interleaveIdx]
   omega
 
+/-- GGUF tensor data types supported by AMPK v1 (Appendix A.3). -/
+inductive DType where
+  | f32 | f16 | q4_0 | q8_0 | q4_k | q6_k
+  deriving DecidableEq
+
+/-- Elements per quantization block (or 1 for unquantized elements). -/
+def dtBlockElems : DType -> Nat
+  | .f32 => 1
+  | .f16 => 1
+  | .q4_0 => 32
+  | .q8_0 => 32
+  | .q4_k => 256
+  | .q6_k => 256
+
+/-- GGUF bytes per block (Appendix A.3, Section 5.3). -/
+def dtBlockBytes : DType -> Nat
+  | .f32 => 4
+  | .f16 => 2
+  | .q4_0 => 18
+  | .q8_0 => 34
+  | .q4_k => 144
+  | .q6_k => 210
+
+/-- Quant-array bytes per block in split/interleaved layouts (Appendix A.4). -/
+def dtQuantBytes : DType -> Nat
+  | .f32 => 4
+  | .f16 => 2
+  | .q4_0 => 16
+  | .q8_0 => 32
+  | .q4_k => 128
+  | .q6_k => 192
+
+/-- Scale/header-array bytes per block in split/interleaved layouts (Appendix A.4). -/
+def dtScaleBytes : DType -> Nat
+  | .f32 => 0
+  | .f16 => 0
+  | .q4_0 => 2
+  | .q8_0 => 2
+  | .q4_k => 16
+  | .q6_k => 18
+
+/-- GGUF row-major byte size for `rows` rows of `cols` elements. -/
+def ggufSize (dt : DType) (rows cols : Nat) : Nat :=
+  rows * (cols / dtBlockElems dt) * dtBlockBytes dt
+
+/-- Quant-array byte size for layout `lay` in `{0, 1, 2, 3}` (Appendix A.4). -/
+def layoutQuantSize (dt : DType) (lay rows cols : Nat) : Nat :=
+  let nb := cols / dtBlockElems dt
+  match lay with
+  | 0 => rows * nb * dtBlockBytes dt
+  | 1 => paddedRows rows 4 * nb * dtQuantBytes dt
+  | 2 => paddedRows rows 8 * nb * dtQuantBytes dt
+  | _ => rows * nb * dtQuantBytes dt
+
+/-- Scale/header-array byte size for layout `lay` in `{0, 1, 2, 3}` (Appendix A.4). -/
+def layoutScaleSize (dt : DType) (lay rows cols : Nat) : Nat :=
+  let nb := cols / dtBlockElems dt
+  match lay with
+  | 0 => 0
+  | 1 => paddedRows rows 4 * nb * dtScaleBytes dt
+  | 2 => paddedRows rows 8 * nb * dtScaleBytes dt
+  | _ => rows * nb * dtScaleBytes dt
+
+/-- Valid `(dt, layout)` combinations permitted by the AMPK v1 validator (Appendix A.4). -/
+def validLayout (dt : DType) (lay : Nat) : Prop :=
+  lay = 0 \/
+  ((lay = 1 \/ lay = 2) /\ (dt = .q4_0 \/ dt = .q8_0)) \/
+  (lay = 3 /\ (dt = .q4_k \/ dt = .q6_k))
+
+private theorem paddedRows_bounds (rows R : Nat) (hR : 0 < R) :
+    rows <= paddedRows rows R /\ paddedRows rows R < rows + R := by
+  unfold paddedRows
+  have hdm := Nat.div_add_mod (rows + R - 1) R
+  have hmod := Nat.mod_lt (rows + R - 1) hR
+  rw [Nat.mul_comm] at hdm
+  omega
+
+private theorem dt_split_sum (dt : DType) :
+    dtQuantBytes dt + dtScaleBytes dt = dtBlockBytes dt := by
+  cases dt <;> rfl
+
+/-- B18 [M] W2: Layout size formula: layouts 0 and 3 occupy exactly the GGUF byte size; layouts 1
+    and 2 add whole padding rows (`rows <= paddedRows < rows + R`); and every validated layout
+    stays strictly below `2^48` for dimensions within validated limits (`rows < 2^26`, `cols <= 2^20`). -/
+theorem layout_size_formula (dt : DType) (lay rows cols : Nat)
+    (hlay : validLayout dt lay)
+    (hrows : rows < 67108864) (hcols : cols <= 1048576) :
+    (lay = 0 -> layoutQuantSize dt lay rows cols = ggufSize dt rows cols /\
+                layoutScaleSize dt lay rows cols = 0) /\
+    (lay = 3 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
+                ggufSize dt rows cols) /\
+    (lay = 1 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
+                paddedRows rows 4 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
+                rows <= paddedRows rows 4 /\ paddedRows rows 4 < rows + 4) /\
+    (lay = 2 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
+                paddedRows rows 8 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
+                rows <= paddedRows rows 8 /\ paddedRows rows 8 < rows + 8) /\
+    layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols < 2^48 := by
+  have hsplit : forall a : Nat, a * dtQuantBytes dt + a * dtScaleBytes dt = a * dtBlockBytes dt := by
+    intro a
+    rw [<- Nat.mul_add, dt_split_sum dt]
+  have hpad4 := paddedRows_bounds rows 4 (by omega)
+  have hpad8 := paddedRows_bounds rows 8 (by omega)
+  have h0 : lay = 0 -> layoutQuantSize dt lay rows cols = ggufSize dt rows cols /\
+                       layoutScaleSize dt lay rows cols = 0 := by
+    intro hl; subst hl; simp [layoutQuantSize, layoutScaleSize, ggufSize]
+  have h3 : lay = 3 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
+                       ggufSize dt rows cols := by
+    intro hl; subst hl
+    simp only [layoutQuantSize, layoutScaleSize, ggufSize]
+    exact hsplit (rows * (cols / dtBlockElems dt))
+  have h1 : lay = 1 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
+                       paddedRows rows 4 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
+                       rows <= paddedRows rows 4 /\ paddedRows rows 4 < rows + 4 := by
+    intro hl; subst hl
+    refine ⟨?_, hpad4.1, hpad4.2⟩
+    simp only [layoutQuantSize, layoutScaleSize]
+    exact hsplit (paddedRows rows 4 * (cols / dtBlockElems dt))
+  have h2 : lay = 2 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
+                       paddedRows rows 8 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
+                       rows <= paddedRows rows 8 /\ paddedRows rows 8 < rows + 8 := by
+    intro hl; subst hl
+    refine ⟨?_, hpad8.1, hpad8.2⟩
+    simp only [layoutQuantSize, layoutScaleSize]
+    exact hsplit (paddedRows rows 8 * (cols / dtBlockElems dt))
+  refine ⟨h0, h3, h1, h2, ?_⟩
+  rcases hlay with rfl | ⟨hl12, hdt⟩ | ⟨rfl, hdt⟩
+  · -- lay = 0
+    simp only [layoutQuantSize, layoutScaleSize, Nat.add_zero]
+    cases dt <;> simp only [dtBlockElems, dtBlockBytes]
+    · have hc : cols / 1 <= 1048576 := by omega
+      have h1m := Nat.mul_le_mul (Nat.le_of_lt_succ (Nat.lt_succ_of_lt hrows)) hc
+      have h2m : rows * (cols / 1) <= 67108863 * 1048576 := Nat.mul_le_mul (by omega) hc
+      omega
+    · have hc : cols / 1 <= 1048576 := by omega
+      have h2m : rows * (cols / 1) <= 67108863 * 1048576 := Nat.mul_le_mul (by omega) hc
+      omega
+    · have hc : cols / 32 <= 32768 := by omega
+      have h2m : rows * (cols / 32) <= 67108863 * 32768 := Nat.mul_le_mul (by omega) hc
+      omega
+    · have hc : cols / 32 <= 32768 := by omega
+      have h2m : rows * (cols / 32) <= 67108863 * 32768 := Nat.mul_le_mul (by omega) hc
+      omega
+    · have hc : cols / 256 <= 4096 := by omega
+      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
+      omega
+    · have hc : cols / 256 <= 4096 := by omega
+      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
+      omega
+  · -- lay = 1 or 2, dt in {q4_0, q8_0}
+    rcases hl12 with rfl | rfl
+    · rw [(h1 rfl).1]
+      rcases hdt with rfl | rfl <;> simp only [dtBlockElems, dtBlockBytes]
+      · have hp : paddedRows rows 4 <= 67108868 := by omega
+        have hc : cols / 32 <= 32768 := by omega
+        have h2m := Nat.mul_le_mul hp hc
+        omega
+      · have hp : paddedRows rows 4 <= 67108868 := by omega
+        have hc : cols / 32 <= 32768 := by omega
+        have h2m := Nat.mul_le_mul hp hc
+        omega
+    · rw [(h2 rfl).1]
+      rcases hdt with rfl | rfl <;> simp only [dtBlockElems, dtBlockBytes]
+      · have hp : paddedRows rows 8 <= 67108872 := by omega
+        have hc : cols / 32 <= 32768 := by omega
+        have h2m := Nat.mul_le_mul hp hc
+        omega
+      · have hp : paddedRows rows 8 <= 67108872 := by omega
+        have hc : cols / 32 <= 32768 := by omega
+        have h2m := Nat.mul_le_mul hp hc
+        omega
+  · -- lay = 3, dt in {q4_k, q6_k}
+    rw [h3 rfl]; unfold ggufSize
+    rcases hdt with rfl | rfl <;> simp only [dtBlockElems, dtBlockBytes]
+    · have hc : cols / 256 <= 4096 := by omega
+      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
+      omega
+    · have hc : cols / 256 <= 4096 := by omega
+      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
+      omega
+
+/-- Number of row groups of size `R` covering `rows` rows: `ceil(rows / R)`. -/
+def numGroups (rows R : Nat) : Nat :=
+  (rows + R - 1) / R
+
+/-- Static thread-pool slice start matching `slice_for` in `ext/ml_mobile/ampk_pool.c`. -/
+def sliceBegin (tid nt total : Nat) : Nat :=
+  tid * (total / nt) + (if tid < total % nt then tid else total % nt)
+
+/-- Static thread-pool slice end matching `slice_for` in `ext/ml_mobile/ampk_pool.c`. -/
+def sliceEnd (tid nt total : Nat) : Nat :=
+  sliceBegin tid nt total + (total / nt) + (if tid < total % nt then 1 else 0)
+
+/-- Row `r` belongs to thread `tid` when its row group `r / R` lies in `[sliceBegin, sliceEnd)`. -/
+def rowInThread (rows R nt tid r : Nat) : Prop :=
+  let g := r / R
+  sliceBegin tid nt (numGroups rows R) <= g /\ g < sliceEnd tid nt (numGroups rows R)
+
+private theorem slice_adjacent (tid nt total : Nat) (_ht : tid + 1 < nt) :
+    sliceEnd tid nt total = sliceBegin (tid + 1) nt total := by
+  unfold sliceEnd sliceBegin
+  have h1 : (tid + 1) * (total / nt) = tid * (total / nt) + (total / nt) := by
+    rw [Nat.add_mul, Nat.one_mul]
+  rw [h1]
+  by_cases hlt : tid < total % nt
+  · by_cases hlt2 : tid + 1 < total % nt
+    · simp only [hlt, hlt2, ite_true]; omega
+    · simp only [hlt, hlt2, ite_true, ite_false]; omega
+  · have hlt2 : ¬ (tid + 1 < total % nt) := by omega
+    simp only [hlt, hlt2, ite_false]; omega
+
+private theorem slice_end_last (nt total : Nat) (hnt : 0 < nt) :
+    sliceEnd (nt - 1) nt total = total := by
+  unfold sliceEnd sliceBegin
+  have hmod : total % nt < nt := Nat.mod_lt total hnt
+  have hdm : nt * (total / nt) + total % nt = total := by
+    have := Nat.div_add_mod total nt
+    omega
+  have hmul : (nt - 1) * (total / nt) + (total / nt) = nt * (total / nt) := by
+    have h1 : ((nt - 1) + 1) * (total / nt) = (nt - 1) * (total / nt) + (total / nt) := by
+      rw [Nat.add_mul, Nat.one_mul]
+    have h2 : (nt - 1) + 1 = nt := by omega
+    rw [h2] at h1
+    exact h1.symm
+  by_cases hlt : nt - 1 < total % nt
+  · simp only [hlt, ite_true]
+    omega
+  · simp only [hlt, ite_false]
+    omega
+
+private theorem slice_mono (t1 t2 nt total : Nat) (hle : t1 <= t2) :
+    sliceBegin t1 nt total <= sliceBegin t2 nt total := by
+  unfold sliceBegin
+  have hm := Nat.mul_le_mul_right (total / nt) hle
+  split <;> split <;> omega
+
+private theorem slice_end_le_begin (t1 t2 nt total : Nat) (hlt : t1 < t2) (ht2 : t2 < nt) :
+    sliceEnd t1 nt total <= sliceBegin t2 nt total := by
+  have hadj := slice_adjacent t1 nt total (by omega)
+  have hm := slice_mono (t1 + 1) t2 nt total (by omega)
+  omega
+
+private theorem exists_tid_for_item (nt total g : Nat) (hnt : 0 < nt) (hg : g < total) :
+    exists tid, tid < nt /\ sliceBegin tid nt total <= g /\ g < sliceEnd tid nt total := by
+  suffices h : forall k, k <= nt -> g < (if k = 0 then 0 else sliceEnd (k - 1) nt total) ->
+      exists tid, tid < k /\ sliceBegin tid nt total <= g /\ g < sliceEnd tid nt total by
+    have hlast := slice_end_last nt total hnt
+    have hne : nt ≠ 0 := by omega
+    have hlt : g < (if nt = 0 then 0 else sliceEnd (nt - 1) nt total) := by
+      simp only [hne, ite_false, hlast]; exact hg
+    exact h nt (Nat.le_refl nt) hlt
+  intro k
+  induction k with
+  | zero =>
+    intro _ hlt; simp at hlt
+  | succ m ih =>
+    intro hm hlt
+    simp only [Nat.succ_ne_zero, ite_false, Nat.add_sub_cancel] at hlt
+    by_cases hge : sliceBegin m nt total <= g
+    · exact ⟨m, Nat.lt_succ_self m, hge, hlt⟩
+    · have hmpos : 0 < m := by
+        cases m with
+        | zero =>
+          exfalso; unfold sliceBegin at hge; simp only [Nat.zero_mul, Nat.zero_add] at hge
+          split at hge <;> omega
+        | succ p => exact Nat.succ_pos p
+      have hadj : sliceEnd (m - 1) nt total = sliceBegin m nt total := by
+        have := slice_adjacent (m - 1) nt total (by omega)
+        have hsub : m - 1 + 1 = m := by omega
+        rwa [hsub] at this
+      have hne : m ≠ 0 := by omega
+      have hprev : g < (if m = 0 then 0 else sliceEnd (m - 1) nt total) := by
+        simp only [hne, ite_false, hadj]; omega
+      rcases ih (by omega) hprev with ⟨tid, htid, hb, he⟩
+      exact ⟨tid, Nat.lt_succ_of_lt htid, hb, he⟩
+
+/-- B19 [M] W2: The static thread partition by row groups (`R in {1, 4, 8}`) covers `[0, rows)`
+    exactly once across threads `0 .. nt - 1` for every thread count `nt in 1..64`. -/
+theorem row_partition_cover (rows R nt : Nat)
+    (hR : R = 1 \/ R = 4 \/ R = 8) (hnt1 : 1 <= nt) (_hnt64 : nt <= 64) :
+    sliceBegin 0 nt (numGroups rows R) = 0 /\
+    sliceEnd (nt - 1) nt (numGroups rows R) = numGroups rows R /\
+    (forall tid, tid + 1 < nt ->
+      sliceEnd tid nt (numGroups rows R) = sliceBegin (tid + 1) nt (numGroups rows R)) /\
+    (forall r, r < rows ->
+      exists tid, tid < nt /\ rowInThread rows R nt tid r /\
+        forall tid', tid' < nt -> rowInThread rows R nt tid' r -> tid' = tid) := by
+  have hRpos : 0 < R := by omega
+  have hntpos : 0 < nt := by omega
+  refine ⟨?_, slice_end_last nt (numGroups rows R) hntpos,
+          fun tid ht => slice_adjacent tid nt (numGroups rows R) ht, ?_⟩
+  · unfold sliceBegin; simp
+  · intro r hr
+    have hglt : r / R < numGroups rows R := by
+      unfold numGroups
+      have hdm := Nat.div_add_mod (rows + R - 1) R
+      have hmod := Nat.mod_lt (rows + R - 1) hRpos
+      rw [Nat.mul_comm] at hdm
+      have hlt : r < ((rows + R - 1) / R) * R := by omega
+      exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hlt)
+    rcases exists_tid_for_item nt (numGroups rows R) (r / R) hntpos hglt with ⟨tid, htid, hb, he⟩
+    refine ⟨tid, htid, ⟨hb, he⟩, ?_⟩
+    intro tid' htid' ⟨hb', he'⟩
+    by_cases hlt : tid' < tid
+    · have hsep := slice_end_le_begin tid' tid nt (numGroups rows R) hlt htid
+      omega
+    · by_cases hgt : tid < tid'
+      · have hsep := slice_end_le_begin tid tid' nt (numGroups rows R) hgt htid'
+        omega
+      · omega
+
 end MlMobileLayoutProofs
