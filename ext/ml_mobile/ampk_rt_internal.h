@@ -184,6 +184,7 @@ typedef uint64_t (*ampk_avail_hook_fn)(void *ctx, int *valid);
 void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *ctx);
 void ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *ctx);
 uint32_t ampk_test_model_stack_bytes(const ampk_model *m);
+uint64_t ampk_test_model_kv_hash(const ampk_model *m);
 void ampk_test_ledger_totals(uint64_t *out_reserved, uint64_t *out_reserved_cg);
 
 #endif /* AMPK_RT_INTERNAL_H */
