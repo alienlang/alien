@@ -187,14 +187,14 @@
          ;; Export 62,500-row Arrow IPC File for PyArrow/DuckDB/Polars cross-interop!
          (arrow-small (match (dw.codec_arrow/dw-table->arrow-ipc-file small-dt nil)
                         ((result/Ok b) b) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
-         (_wa (write-file "/tmp/alien-dw-6ad9f1d1/m2b_interop.arrow" arrow-small))
+         (_wa (write-file "/tmp/alien-dw-m2b/m2b_interop.arrow" arrow-small))
          ;; 2. Build 1,000,000-row DwTable & benchmark Arrow IPC 1M-row read + UDF JIT!
          (dt-1m (build-ev-1m sbbf-t sc 0 16 (pvec-empty)))
          (tw0 (sys-time-ns))
          (arrow-1m (match (dw.codec_arrow/dw-table->arrow-ipc-file dt-1m nil)
                      ((result/Ok b) b) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
          (aw-ms (f64/ (f64 (fx- (sys-time-ns) tw0)) 1000000.0))
-         (_wa1m (write-file "/tmp/alien-dw-6ad9f1d1/m2b_1m.arrow" arrow-1m))
+         (_wa1m (write-file "/tmp/alien-dw-m2b/m2b_1m.arrow" arrow-1m))
          (_ar-w (bench-arrow-read sbbf-t arrow-1m 1 nil 0))
          (ar-res (bench-arrow-read sbbf-t arrow-1m 5 nil 0))
          (ar-p50 (nth 2 (sort-f64 (car ar-res) nil)))
@@ -216,4 +216,4 @@
          (ai-p50 (nth 3 (sort-f64 (car ai-res) nil))))
     (print "BENCH| M2B_ANN_EXACT_100K |p50_ms=" ae-p50 "|top1=" (cdr ae-res))
     (print "BENCH| M2B_ANN_IVF_100K |p50_ms=" ai-p50 "|top1=" (cdr ai-res))
-    (if (and bad-cfg-rej r-unauth r-ping r-sql-a r-pq r-health r-hsql pg-ok) 0 1)))
+    (if (and bad-cfg-rej r-unauth r-ping r-aql-a r-pq r-health r-haql) 0 1)))

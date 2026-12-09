@@ -455,6 +455,30 @@
            (ht-build-lp ks ms (fx+ i 1) n mask hk (f64-vec-set hm slot (f64+ (f64-vec-ref hm slot) mv))))
           (t (ht-probe-lp ks ms i n mask k mv (fxand (fx+ slot 1) mask) (fx+ steps 1) hk hm))))))
 
+  ;; Mask `x` to unsigned 32-bit integer range [0, 2^32 - 1].
+  (def- ht-u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+  ;; Exact 32-bit unsigned multiplication modulo 2^32 without 61-bit fixnum overflow (16x16 split).
+  (def- ht-mul32 ((a i64) (b i64)) -> i64
+    (let* ((ua (ht-u32 a))
+           (ub (ht-u32 b))
+           (alo (fxand ua 65535))
+           (ahi (fxshr ua 16))
+           (blo (fxand ub 65535))
+           (bhi (fxshr ub 16))
+           (lo (fx* alo blo))
+           (mid (fx+ (fx* ahi blo) (fx* alo bhi))))
+      (ht-u32 (fx+ lo (fxshl (fxand mid 65535) 16)))))
+
+  ;; Murmur3 32-bit finalization avalanche (fmix32) matching dw_gpu_hash_join_agg_f64 probe exactly.
+  (def- ht-fmix32 ((k i64)) -> i64
+    (let* ((u0 (ht-u32 k))
+           (u1 (ht-u32 (fxxor u0 (fxshr u0 16))))
+           (u2 (ht-mul32 u1 2246822507))
+           (u3 (ht-u32 (fxxor u2 (fxshr u2 13))))
+           (u4 (ht-mul32 u3 3266489909)))
+      (ht-u32 (fxxor u4 (fxshr u4 16)))))
+
   ;; Loop inserting build keys[i..n) and mults[i..n) into GPU open-addressing hash table in-place.
   (def- ht-build-lp ((ks i32-vec) (ms f64-vec) (i i64) (n i64) (mask i64) (hk !i32-vec) (hm !f64-vec))
                     -> (res/Result (pair i32-vec f64-vec) s/DwErr)
@@ -463,7 +487,7 @@
       (let ((k (i32-vec-ref ks i)))
         (if (fx= k -1)
           (res/Err (s/DwErrInvalidArg "dw-gpu-ht-build: key -1 is reserved as empty slot sentinel"))
-          (ht-probe-lp ks ms i n mask k (f64-vec-ref ms i) (fxand (fx* k 1640531527) mask) 0 hk hm)))))
+          (ht-probe-lp ks ms i n mask k (f64-vec-ref ms i) (fxand (ht-fmix32 k) mask) 0 hk hm)))))
 
   ;; Build an open-addressing GPU hash table of power-of-2 capacity `cap` (rejecting key -1 and probe chains >= 64).
   (def dw-gpu-ht-build ((keys i32-vec) (mults f64-vec) (cap i64)) -> (res/Result (pair i32-vec f64-vec) s/DwErr)

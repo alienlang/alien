@@ -6,6 +6,7 @@
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr15_dcn_tc_dyn_test.aln
 
 (import ml.cuda_dcn_tc_dyn :as d)
+(import ml.cuda_dcn_tc_bwd :as tbwd)
 (import sh :as sh)
 (import str :as s)
 
@@ -228,7 +229,7 @@
       (cond
         ((or (equal ln "") (s/starts-with ln ".visible") (s/starts-with ln ".param")
              (s/starts-with ln ".maxntid") (s/starts-with ln ".minnctapersm")
-             (equal ln "{") (equal ln "}") (s/starts-with ln ".reg"))
+             (equal ln "{") (equal ln "}") (s/starts-with ln ".reg") (s/starts-with ln ".shared"))
          (ptx-parse-go (cdr lines) (if (equal ln "") prev ln) acc labs pc np))
         ((s/starts-with ln ".pragma")
          (check (cat "pragma must immediately follow loop header label, got prev=" prev) (s/ends-with prev ":"))
@@ -446,13 +447,14 @@
                ((equal op "ret") (cons 'ok st))
                ((equal op "bra")
                 (cond
-                  ((and (eq mode 'dispatch) (or (equal rest "L_tc_scalar") (equal rest "L_bp_scalar")))
+                  ((and (eq mode 'dispatch)
+                        (or (equal rest "L_tc_scalar") (equal rest "L_bp_scalar") (equal rest "L_p8w_scalar")))
                    (cons 'scalar st))
                   ((has labs rest) (ptx-run-go prog (get labs rest) st params mode (fx- steps 1)))
                   (t (cons 'bad-label st))))
                ((and (eq mode 'dispatch)
                      (or (s/starts-with op "cp.async.cg.") (s/starts-with op "ld.global.v4.")
-                         (s/starts-with op "ld.global.b32")))
+                         (s/starts-with op "ld.global.cs.v4.") (s/starts-with op "ld.global.b32")))
                 (cons 'vec st))
                (t
                 (let ((r (ptx-exec-ins op rest st params)))
@@ -657,14 +659,65 @@
                                    (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb t) dx2-lens nil nil)))
     (cons (fx+ (fx+ (car g1) (car g2)) 4) (fx+ (fx+ (cdr g1) (cdr g2)) (fx+ (fx+ p1 p2) (fx+ p3 p4))))))
 
-;; Audits all 3 bwd-prep variants for one (dt, acc) pair; returns (cnt . pragmas).
+;; Builds a default valid launch param map for an 8-warp SMEM-reduced bwd-prep kernel.
+(def- prep8w-params ((m i64) (n i64)) -> (map str i64)
+  (let* ((gx (tbwd/dcn-tc-bwd-prep8w-grid-x n))
+         (gy (tbwd/dcn-tc-bwd-prep8w-grid-y m n))
+         (mn (fx* m n))
+         (p0 (put (put (put (put (map) "p_m" m) "p_n" n) "%ntid.x" 256) "%tid.x" 0))
+         (p1 (put (put (put (put (put p0 "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1) "%ctaid.x" 0) "%ctaid.y" 0))
+         (p2 (put (put (put (put p1 "p_dout" 4294967296) "p_dout_len" mn) "p_x0" 8589934592) "p_x0_len" mn))
+         (p3 (put (put (put (put p2 "p_yb" 12884901888) "p_yb_len" mn) "p_dy" 17179869184) "p_dy_len" mn))
+         (p4 (put (put (put (put p3 "p_dx0" 21474836480) "p_dx0_len" mn) "p_db" 25769803776) "p_db_len" n)))
+    (put p4 "%ctaid.z" 0)))
+
+;; Verifies Gate 1d structural + semantic invariants for one 8-warp SMEM-reduced prep8w kernel variant.
+(def- audit-prep8w-kernel ((name str) (entry (list str))) -> i64
+  (let* ((ptx (d/dcn-tc-dyn-ptx-module (list entry) nil))
+         (prog (ptx-parse-entry entry))
+         (lens (list "p_dout_len" "p_x0_len" "p_yb_len" "p_dy_len" "p_dx0_len" "p_db_len"))
+         (base (prep8w-params 16 512))
+         (big (with-huge-lens base lens)))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": trap before st.shared") (fx< (string-find ptx "trap;" 0) (idx-or-end ptx "st.shared")))
+    (check (cat name ": 1 header-placed pragma") (fx= (ptxprog-pragmas prog) 1))
+    (check (cat name ": uses .cs streaming load/store")
+           (and (s/contains ptx "ld.global.cs.v4.b32") (s/contains ptx "st.global.cs.v4.b32")))
+    (check (cat name ": has 8 KiB sm_db") (s/contains ptx "sm_db[2048]"))
+    ;; Semantic fail-closed trap checks across every guard
+    (check (cat name ": ntid.x=128 -> trap") (eq (car (ptx-run prog (put base "%ntid.x" 128) 'dispatch)) 'trap))
+    (check (cat name ": grid.z=2 -> trap") (eq (car (ptx-run prog (put base "%nctaid.z" 2) 'dispatch)) 'trap))
+    (check (cat name ": grid.y=0 -> trap") (eq (car (ptx-run prog (put base "%nctaid.y" 0) 'dispatch)) 'trap))
+    (check (cat name ": grid.y=65536 -> trap") (eq (car (ptx-run prog (put base "%nctaid.y" 65536) 'dispatch)) 'trap))
+    (check (cat name ": undersized grid.x -> trap") (eq (car (ptx-run prog (put base "%nctaid.x" 1) 'dispatch)) 'trap))
+    (check (cat name ": M=0 -> trap") (eq (car (ptx-run prog (put big "p_m" 0) 'dispatch)) 'trap))
+    (check (cat name ": M=2^30 -> trap") (eq (car (ptx-run prog (put big "p_m" 1073741824) 'dispatch)) 'trap))
+    (check (cat name ": N=0 -> trap") (eq (car (ptx-run prog (put big "p_n" 0) 'dispatch)) 'trap))
+    (check (cat name ": N=2^30 -> trap") (eq (car (ptx-run prog (put big "p_n" 1073741824) 'dispatch)) 'trap))
+    (check (cat name ": p_dout+1B -> trap") (eq (car (ptx-run prog (put base "p_dout" 4294967297) 'dispatch)) 'trap))
+    (check (cat name ": p_db+2B -> trap") (eq (car (ptx-run prog (put base "p_db" 25769803778) 'dispatch)) 'trap))
+    (check-short-slices name prog base lens)
+    ;; Semantic dispatch & scalar fallback checks (&15 alignment and N%8!=0)
+    (check (cat name ": aligned -> vec") (eq (car (ptx-run prog base 'dispatch)) 'vec))
+    (check (cat name ": p_dout+2B -> scalar") (eq (car (ptx-run prog (put base "p_dout" 4294967298) 'dispatch)) 'scalar))
+    (check (cat name ": unaligned N=514 -> scalar")
+           (eq (car (ptx-run prog (prep8w-params 16 514) 'dispatch)) 'scalar))
+    (let ((sc-r (ptx-run prog (put (prep8w-params 3 16) "p_dout" 4294967298) 'full)))
+      (check (cat name ": L_p8w_scalar ok") (eq (car sc-r) 'ok))
+      (check (cat name ": L_p8w_scalar exact 1 red") (fx= (length (ptxst-reds (cdr sc-r))) 1))
+      (check (cat name ": L_p8w_scalar exact 6 stores") (fx= (length (ptxst-stores (cdr sc-r))) 6)))
+    (ptxprog-pragmas prog)))
+
+;; Audits all 4 bwd-prep variants (vec1/vec2/vec8 + prep8w) for one (dt, acc) pair; returns (cnt . pragmas).
 (def- audit-prep-dt ((dt sym) (acc bool)) -> (pair i64 i64)
   (let ((p1 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 1) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 1) 1))
         (p2 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 2) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 2) 2))
-        (p3 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 8) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 8) 8)))
-    (cons 3 (fx+ (fx+ p1 p2) p3))))
+        (p3 (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 8) (d/dcn-tc-dyn-bwd-prep-ptx dt acc 8) 8))
+        (p4 (audit-prep8w-kernel (tbwd/dcn-tc-bwd-prep8w-name dt acc) (tbwd/dcn-tc-bwd-prep8w-ptx dt acc))))
+    (cons 4 (fx+ (fx+ p1 p2) (fx+ p3 p4)))))
 
-;; Gate 1d: runs structural and semantic PTX micro-evaluator checks across all 60 CR15-W5 kernels.
+;; Gate 1d: runs structural and semantic PTX micro-evaluator checks across all 64 dynamic-SMEM DCN-V2 kernels.
 (def- test-gate1d-all-kernels () -> bool !io
   (let* ((a1 (audit-tb-group 'bf16 t)) (a2 (audit-tb-group 'bf16 nil))
          (a3 (audit-tb-group 'f16 t)) (a4 (audit-tb-group 'f16 nil))
@@ -674,9 +727,9 @@
                   (fx+ (fx+ (car b1) (car b2)) (fx+ (car b3) (car b4)))))
          (np (fx+ (fx+ (fx+ (cdr a1) (cdr a2)) (fx+ (cdr a3) (cdr a4)))
                   (fx+ (fx+ (cdr b1) (cdr b2)) (fx+ (cdr b3) (cdr b4))))))
-    (check "audited all 60 kernel variants" (fx= nk 60))
-    (check "verified all 92 header-placed nounroll pragmas" (fx= np 92))
-    (print "[OK] gate1d_semantic_ptx (60/60 kernels: fail-closed traps, 2^30 bounds, scalar coverage, 4-stage SMEM safety, 92 header pragmas)")
+    (check "audited all 64 kernel variants" (fx= nk 64))
+    (check "verified all 96 header-placed nounroll pragmas" (fx= np 96))
+    (print "[OK] gate1d_semantic_ptx (64/64 kernels: fail-closed traps, 2^30 bounds, scalar coverage, 4-stage SMEM safety, 96 header pragmas)")
     t))
 
 ;; Collects all 24 fast TC entries, all 24 general entries, or all 12 bwd-prep entries.
@@ -691,11 +744,12 @@
         (d/dcn-tc-dyn-general-fwd-ptx dt tb dt nil) (d/dcn-tc-dyn-general-fwd-ptx dt tb dt t)
         (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb nil) (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb t)))
 
-;; Collects all 6 bwd-prep entries for one dtype.
+;; Collects all 8 bwd-prep entries (vec1/vec2/vec8 + prep8w) for one dtype.
 (def- all-prep-entries ((dt sym)) -> (list (list str))
   (list (d/dcn-tc-dyn-bwd-prep-ptx dt nil 1) (d/dcn-tc-dyn-bwd-prep-ptx dt nil 2)
-        (d/dcn-tc-dyn-bwd-prep-ptx dt nil 8) (d/dcn-tc-dyn-bwd-prep-ptx dt t 1)
-        (d/dcn-tc-dyn-bwd-prep-ptx dt t 2) (d/dcn-tc-dyn-bwd-prep-ptx dt t 8)))
+        (d/dcn-tc-dyn-bwd-prep-ptx dt nil 8) (tbwd/dcn-tc-bwd-prep8w-ptx dt nil)
+        (d/dcn-tc-dyn-bwd-prep-ptx dt t 1) (d/dcn-tc-dyn-bwd-prep-ptx dt t 2)
+        (d/dcn-tc-dyn-bwd-prep-ptx dt t 8) (tbwd/dcn-tc-bwd-prep8w-ptx dt t)))
 
 ;; Verifies one multi-entry PTX module with ptxas -v on one arch (exact expected kernel count, 0 stack/spills/warnings).
 (def- ptxas-check-mod ((ptxas str) (arch str) (ptx-path str) (cubin-path str) (want i64)) -> bool (!fs !exec !io !try)
@@ -709,17 +763,17 @@
     (check (cat "ptxas " arch " " ptx-path " zero-spill " (str nz) "/" (str want)) (fx= nz want))
     t))
 
-;; Verifies all 3 multi-entry PTX modules (60 kernels total) across every arch in arches.
+;; Verifies all 3 multi-entry PTX modules (64 kernels total) across every arch in arches.
 (def- ptxas-check-arches ((ptxas str) (arches (list str)) (p-fast str) (p-gen str) (p-prep str) (cubin str))
   -> bool (!fs !exec !io !try)
   (if (null arches) t
     (let ((a (car arches)))
       (ptxas-check-mod ptxas a p-fast cubin 24)
       (ptxas-check-mod ptxas a p-gen cubin 24)
-      (ptxas-check-mod ptxas a p-prep cubin 12)
+      (ptxas-check-mod ptxas a p-prep cubin 16)
       (ptxas-check-arches ptxas (cdr arches) p-fast p-gen p-prep cubin))))
 
-;; Runs ptxas -v verification across all 60 kernels x sm_80/86/89/90/100/120 (360 compiles).
+;; Runs ptxas -v verification across all 64 kernels x sm_80/86/89/90/100/120 (384 compiles).
 (def- test-ptxas-matrix ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
   (let ((ptxas (find-ptxas)))
     (if (equal ptxas "")
@@ -727,7 +781,7 @@
       (let* ((pdir (cat tmp "/ptx"))
              (p-fast (cat pdir "/all_fast_24.ptx"))
              (p-gen (cat pdir "/all_gen_24.ptx"))
-             (p-prep (cat pdir "/all_prep_12.ptx"))
+             (p-prep (cat pdir "/all_prep_16.ptx"))
              (fast-es (append (append (all-fast-entries 'bf16 t) (all-fast-entries 'bf16 nil))
                               (append (all-fast-entries 'f16 t) (all-fast-entries 'f16 nil))))
              (gen-es (append (append (all-gen-entries 'bf16 t) (all-gen-entries 'bf16 nil))
@@ -739,7 +793,7 @@
         (write-file p-prep (d/dcn-tc-dyn-ptx-module prep-es nil))
         (ptxas-check-arches ptxas (list "sm_80" "sm_86" "sm_89" "sm_90" "sm_100" "sm_120")
                             p-fast p-gen p-prep (cat tmp "/out.cubin"))
-        (print "[OK] ptxas_matrix (60 kernels x sm_80/86/89/90/100/120 = 360 compiles: 0 stack, 0 spills, 0 warnings)")
+        (print "[OK] ptxas_matrix (64 kernels x sm_80/86/89/90/100/120 = 384 compiles: 0 stack, 0 spills, 0 warnings)")
         t))))
 
 ;; -----------------------------------------------------------------------------

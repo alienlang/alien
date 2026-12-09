@@ -100,39 +100,49 @@
       (dot-f32-slice q v base (fx+ i 1) dim
                      (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref v (fx+ base i)))))))
 
-  ;; Score surviving rows in chunk ch for filtered ANN_TOPK (exact fallback guarantees recall=1.0).
-  (def- score-chunk-loop ((emb-v f32-vec) (dim i64) (id-v i64-vec) (q f32-vec)
+  ;; Score surviving non-null rows in chunk ch for filtered ANN_TOPK (exact fallback guarantees recall=1.0).
+  (def- score-chunk-loop ((emb-v f32-vec) (emb-valid (? i64-vec)) (dim i64)
+                          (id-v i64-vec) (id-valid (? i64-vec)) (q f32-vec)
                           (sel-idx i32-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
                           -> (list (pair i64 f64))
     (if (fx>= i n)
       acc
-      (let* ((r (i32-vec-ref sel-idx i))
-             (sc (dot-f32-slice q emb-v (fx* r dim) 0 dim 0.0)))
-        (score-chunk-loop emb-v dim id-v q sel-idx (fx+ i 1) n (cons (cons (i64-vec-ref id-v r) sc) acc)))))
+      (let ((r (i32-vec-ref sel-idx i)))
+        (if (and (c/dw-valid-get id-valid r) (c/dw-valid-get emb-valid r))
+          (let ((sc (dot-f32-slice q emb-v (fx* r dim) 0 dim 0.0)))
+            (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n
+                              (cons (cons (i64-vec-ref id-v r) sc) acc)))
+          (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n acc)))))
 
-  ;; Score filtered chunks [ci..nc) across one stripe.
+  ;; Score filtered chunks [ci..nc) across one stripe, skipping rows where id-col or emb-col is NULL.
   (def- score-stripe-chunks ((sc s/DwSchema) (chs (pvec c/DwChunk)) (id-col i64) (emb-col i64)
                              (q f32-vec) (pred (? p/DwPred)) (ci i64) (nc i64)
                              (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) s/DwErr)
     (if (fx>= ci nc)
       (res/Ok acc)
       (let* ((ch (pvec-ref chs ci))
-             (sel0 (c/dw-sel-all (c/dwchunk-rows ch)))
-             (sel-res (if (null pred) (res/Ok sel0) (es/dw-filter-chunk-sel sc ch pred sel0))))
-        (match sel-res
-          ((res/Err e) (res/Err e))
-          ((res/Ok sel1)
-           (if (fx= (c/dwselvec-len sel1) 0)
-             (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc acc)
-             (let* ((cols (c/dwchunk-cols ch))
-                    (id-v (match (pvec-ref cols id-col) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                    (ec (pvec-ref cols emb-col)))
-               (match ec
-                 ((c/ChunkFixedF32 dim emb-v _)
-                  (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc
-                                       (score-chunk-loop emb-v dim id-v q (c/dwselvec-idx sel1)
-                                                         0 (c/dwselvec-len sel1) acc)))
-                 (_ (res/Err (s/DwErrTypeError "ANN_TOPK embedding column must be DwFixedF32")))))))))))
+             (cols (c/dwchunk-cols ch))
+             (ncols (pvec-len cols)))
+        (if (or (fx< id-col 0) (fx>= id-col ncols) (fx< emb-col 0) (fx>= emb-col ncols))
+          (res/Err (s/DwErrInvalidArg "ANN_TOPK column index out of bounds"))
+          (match (pvec-ref cols id-col)
+            ((c/ChunkI64 id-v id-valid)
+             (match (pvec-ref cols emb-col)
+               ((c/ChunkFixedF32 dim emb-v emb-valid)
+                (if (not (fx= (f32-vec-len q) dim))
+                  (res/Err (s/DwErrInvalidArg "ANN_TOPK query dimension mismatch"))
+                  (let* ((sel0 (c/dw-sel-all (c/dwchunk-rows ch)))
+                         (sel-res (if (null pred) (res/Ok sel0) (es/dw-filter-chunk-sel sc ch pred sel0))))
+                    (match sel-res
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok sel1)
+                       (if (fx= (c/dwselvec-len sel1) 0)
+                         (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc acc)
+                         (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc
+                                              (score-chunk-loop emb-v emb-valid dim id-v id-valid q
+                                                                (c/dwselvec-idx sel1) 0 (c/dwselvec-len sel1) acc))))))))
+               (_ (res/Err (s/DwErrTypeError "ANN_TOPK embedding column must be DwFixedF32")))))
+            (_ (res/Err (s/DwErrTypeError "ANN_TOPK id column must be DwI64"))))))))
 
   ;; Score across all surviving stripes [si..ns).
   (def- score-all-stripes ((sc s/DwSchema) (sts (pvec c/DwStripe)) (id-col i64) (emb-col i64)
@@ -175,13 +185,27 @@
   (def- take-k ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (fx<= k 0) (null xs)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; Execute filtered Top-K inner-product retrieval on DwFixedF32 embedding column (exact recall=1.0).
+  ;; Execute filtered Top-K inner-product retrieval (exact recall=1.0). Requires DwI64 id-col and
+  ;; DwFixedF32 emb-col; rows where either id-col or emb-col is NULL are skipped.
   (def dw-ann-topk-filtered ((tbl c/DwTable) (id-col i64) (emb-col i64) (query f32-vec)
                              (pred (? p/DwPred)) (k i64)) -> (res/Result (list (pair i64 f64)) s/DwErr)
-    (let ((sts (c/dwtable-stripes tbl)))
-      (match (score-all-stripes (c/dwtable-schema tbl) sts id-col emb-col query pred 0 (pvec-len sts) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok scored) (res/Ok (take-k (sort-scores-desc scored) k nil))))))
+    (let* ((sc (c/dwtable-schema tbl))
+           (cols (s/dwschema-cols sc))
+           (ncols (pvec-len cols)))
+      (if (or (fx< id-col 0) (fx>= id-col ncols) (fx< emb-col 0) (fx>= emb-col ncols))
+        (res/Err (s/DwErrInvalidArg "ANN_TOPK column index out of bounds"))
+        (match (s/dwcoldef-type (pvec-ref cols id-col))
+          ((s/DwI64)
+           (match (s/dwcoldef-type (pvec-ref cols emb-col))
+             ((s/DwFixedF32 dim)
+              (if (not (fx= (f32-vec-len query) dim))
+                (res/Err (s/DwErrInvalidArg "ANN_TOPK query dimension mismatch"))
+                (let ((sts (c/dwtable-stripes tbl)))
+                  (match (score-all-stripes sc sts id-col emb-col query pred 0 (pvec-len sts) nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok scored) (res/Ok (take-k (sort-scores-desc scored) k nil)))))))
+             (_ (res/Err (s/DwErrTypeError "ANN_TOPK embedding column must be DwFixedF32")))))
+          (_ (res/Err (s/DwErrTypeError "ANN_TOPK id column must be DwI64")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Fast Unrolled Filtered Exact & IVF-Flat Hybrid ANN_TOPK (M2b)
