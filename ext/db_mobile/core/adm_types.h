@@ -1,0 +1,192 @@
+/*
+ * AlienDB Mobile Native C11 Core: Public status codes, constants, record structs,
+ * and shared CRC32C / little-endian / name-encoding helpers.
+ *
+ * Binary layouts match lib/db_mobile/store.aln and lib/db_mobile/segment.aln
+ * byte-for-byte (docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3.2, 5.3, 6.4, 6.6).
+ */
+#ifndef ADM_TYPES_H
+#define ADM_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum AdmStatus {
+    ADM_OK = 0,
+    ADM_ERR_BAD_ARG = -1,
+    ADM_ERR_BAD_RECORD = -2,
+    ADM_ERR_NOT_FOUND = -3,
+    ADM_ERR_EXISTS = -4,
+    ADM_ERR_LOCKED = -5,
+    ADM_ERR_CORRUPT = -6,
+    ADM_ERR_PERSIST_FAILED = -7,
+    ADM_ERR_DURABILITY_UNAVAILABLE = -8,
+    ADM_ERR_DURABILITY_DEGRADED = -9,
+    ADM_ERR_QUOTA_FULL = -10,
+    ADM_ERR_CAPACITY_EXCEEDED = -11,
+    ADM_ERR_UNSUPPORTED_PLATFORM = -12,
+    ADM_ERR_POISONED = -13,
+    ADM_ERR_UNKNOWN_OUTCOME = -14,
+    ADM_ERR_DURABILITY_LOST = -15,
+    ADM_ERR_IO = -16
+} AdmStatus;
+
+/* Format versions and fixed limits (mirroring lib/db_mobile/{store,segment,log,proto}.aln). */
+#define ADM_REC_VERSION             1u
+#define ADM_ADMN_VERSION            1u
+#define ADM_ADMN_SLOT_BYTES         65536u
+#define ADM_ADML_HEADER_BYTES       36u
+#define ADM_ADMP_VERSION            1u
+#define ADM_ADMP_MIN_BYTES          21u
+#define ADM_ADMQ_MAX_BYTES          16777216u
+#define ADM_ADMR_MAX_BYTES          4194304u
+
+#define ADM_MAX_NAME_BYTES          120u
+#define ADM_BRIDGE_MAX_NAME_BYTES   64u
+#define ADM_MAX_ENC_NAME_BYTES      240u
+#define ADM_EDITION_ID_BYTES        16u
+#define ADM_EDITION_DIR_BYTES       19u /* "ed-" + 16 lowercase hex */
+#define ADM_MAX_BOOT_BYTES          128u
+#define ADM_QUAR_CAP                64u
+#define ADM_HANDLE_CACHE_CAP        16u
+#define ADM_EARLY_FLUSH_CAP         448u
+#define ADM_MAX_LOGS                16u
+#define ADM_U60_MAX                 UINT64_C(1152921504606846975)
+
+/* Durability mode constants (ADMN header offset 16). */
+#define ADM_DUR_MODE_NONE           0u
+#define ADM_DUR_MODE_NORMAL         1u
+#define ADM_DUR_MODE_FULL           2u
+
+/* Durability class constants (ADMN header offset 17). */
+#define ADM_DUR_CLASS_NONE          0u
+#define ADM_DUR_CLASS_TERM          1u
+#define ADM_DUR_CLASS_POWER         2u
+
+/* Serve-loop host command opcodes (lib/db_mobile/ffi_slot.aln). */
+#define ADM_CMD_SHUTDOWN            INT64_C(0)
+#define ADM_CMD_OPEN                INT64_C(1)
+#define ADM_CMD_EXEC                INT64_C(2)
+#define ADM_CMD_READ                INT64_C(3)
+#define ADM_CMD_CLOSE               INT64_C(4)
+
+/* Edition classification states in strict Storage Design section 3.2 priority order. */
+typedef enum AdmEdStateKind {
+    ADM_ED_DESTROYING = 1,
+    ADM_ED_UNREADABLE_META = 2,
+    ADM_ED_STABLE = 3,
+    ADM_ED_UNSTABLE = 4,
+    ADM_ED_CORRUPT = 5,
+    ADM_ED_GARBAGE = 6
+} AdmEdStateKind;
+
+/* .created (ADMK) and .stable (ADMT) record payload. */
+typedef struct AdmCreationRec {
+    uint8_t mode;
+    uint8_t cls;
+    uint64_t heap_budget;
+    char ed_id[ADM_EDITION_ID_BYTES + 1];
+    char enc_name[ADM_MAX_ENC_NAME_BYTES + 1];
+} AdmCreationRec;
+
+/* .destroying (ADMD) record payload. */
+typedef struct AdmDestroyRec {
+    uint8_t mode;
+    uint8_t cls;
+    char ed_id[ADM_EDITION_ID_BYTES + 1];
+    char enc_name[ADM_MAX_ENC_NAME_BYTES + 1];
+} AdmDestroyRec;
+
+/* .write-failed (ADMF) record payload. */
+typedef struct AdmWriteFailedRec {
+    bool boot_known;
+    char boot_id[ADM_MAX_BOOT_BYTES + 1];
+    char ed_id[ADM_EDITION_ID_BYTES + 1];
+    char enc_name[ADM_MAX_ENC_NAME_BYTES + 1];
+} AdmWriteFailedRec;
+
+/* Engine-free ADMN manifest slot header fields (Storage Design sections 3.2 and 5.3). */
+typedef struct AdmSlotHeader {
+    uint64_t generation;
+    uint8_t dur_mode;
+    uint8_t dur_class;
+    int64_t heap_budget; /* -1 if top 4 bits of the 8-byte lane are non-zero */
+} AdmSlotHeader;
+
+/* Little-endian byte helpers (alignment-safe, strict C11). */
+static inline uint16_t adm_get_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline void adm_put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline uint32_t adm_get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void adm_put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline uint64_t adm_get_le64(const uint8_t *p) {
+    return (uint64_t)adm_get_le32(p) | ((uint64_t)adm_get_le32(p + 4) << 32);
+}
+
+static inline void adm_put_le64(uint8_t *p, uint64_t v) {
+    adm_put_le32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    adm_put_le32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFu));
+}
+
+/* Castagnoli CRC32C (polynomial 0x82F63B78 reflected). */
+uint32_t adm_crc32c_update(uint32_t crc, const uint8_t *data, size_t len);
+uint32_t adm_crc32c(const uint8_t *data, size_t len);
+
+/* Validators and name encoding (Storage Design sections 3.2, 6.4, 6.6, 10). */
+bool adm_durability_valid(uint8_t mode, uint8_t cls);
+bool adm_edition_id_valid(const char *ed_id);
+bool adm_edition_dir_valid(const char *dir_name);
+bool adm_raw_name_valid(const char *name);
+bool adm_enc_name_valid(const char *enc_name);
+AdmStatus adm_encode_name(const char *raw_name, char *out, size_t out_cap);
+bool adm_boot_id_valid(const char *boot_id);
+bool adm_engine_file_name_valid(const char *fname);
+bool adm_post_create_engine_file(const char *fname);
+
+/* Native .intent-failed-* marker helpers (Storage Design section 6.4). */
+AdmStatus adm_intent_failed_filename(bool boot_known, const char *boot_id, char *out, size_t out_cap);
+bool adm_intent_failed_active(const char *fname, bool cur_boot_known, const char *cur_boot_id);
+
+/* Byte-identical ADMK / ADMT / ADMD / ADMF record codecs. */
+AdmStatus adm_admk_encode(const AdmCreationRec *rec, uint8_t *out, size_t out_cap, size_t *out_len);
+AdmStatus adm_admk_decode(const uint8_t *buf, size_t len, const char *exp_ed, const char *exp_enc_name,
+                          AdmCreationRec *out);
+AdmStatus adm_admt_encode(const AdmCreationRec *rec, uint8_t *out, size_t out_cap, size_t *out_len);
+AdmStatus adm_admt_decode(const uint8_t *buf, size_t len, const char *exp_ed, const char *exp_enc_name,
+                          AdmCreationRec *out);
+AdmStatus adm_admd_encode(const AdmDestroyRec *rec, uint8_t *out, size_t out_cap, size_t *out_len);
+AdmStatus adm_admd_decode(const uint8_t *buf, size_t len, const char *exp_ed, const char *exp_enc_name,
+                          AdmDestroyRec *out);
+AdmStatus adm_admf_encode(const AdmWriteFailedRec *rec, uint8_t *out, size_t out_cap, size_t *out_len);
+AdmStatus adm_admf_decode(const uint8_t *buf, size_t len, const char *exp_ed, const char *exp_enc_name,
+                          AdmWriteFailedRec *out);
+
+/* Shared ADMN 64 KiB manifest slot structural validator & header parser. */
+AdmStatus adm_admn_slot_header(const uint8_t *slot, size_t len, AdmSlotHeader *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ADM_TYPES_H */
