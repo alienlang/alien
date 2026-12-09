@@ -1,163 +1,202 @@
-# Alien Mobile Media: Wave 4 Addendum (Shared `deflate` Inflate & Checksum Speedup)
+# Alien Mobile Media: Wave 4A Addendum (Shared `deflate` Flat-Path Inflate & Checksum Speedup)
 
-- **Status:** Draft v1.0 (for `alien browser` co-sign and 3-way adversarial design review)
-- **Parent design:** [`docs/ALIEN-MOBILE-MEDIA-DESIGN.md`](ALIEN-MOBILE-MEDIA-DESIGN.md) (Sections 4.2, 6.4, 7.2, 10.2 W4, 13)
-- **Target module:** [`lib/deflate.aln`](../lib/deflate.aln) (`--caps none --strict-types`, shared across PNG, Browser, Archive, Git, Parquet, PDF, and Web)
-- **Companion consumers:** `lib/png_zlib.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/archive.aln`, `lib/git_{obj,pack}.aln`, `lib/parquet_pages.aln`, `lib/pdf_filter.aln`, `lib/web/compress_*.aln`
+- **Status:** Draft v2.0 (for AlienBrowser maintainer co-sign and 3-way adversarial design review)
+- **Parent design:** [`docs/ALIEN-MOBILE-MEDIA-DESIGN.md`](ALIEN-MOBILE-MEDIA-DESIGN.md) (Sections 4.3, 6.4, 7.2, 10.2 W4, 11, 13)
+- **Target module:** [`lib/deflate.aln`](../lib/deflate.aln) (`--caps none --strict-types`)
+- **Direct downstream importers (`lib/`):** `lib/png_zlib.aln`, `lib/png_enc.aln`, `lib/inflate_stream.aln`, `lib/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git_{obj,pack}.aln`, `lib/http2_frame.aln`, `lib/parquet_pages.aln`, `lib/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/xz_wire.aln`
 
-## 1. Motivation and Scope
+## 1. Motivation, Scope Split, and Baseline Measurements
 
-Profiling PNG decode on the scored fixtures after Wave 3 (R1/R2/R3 adoption in owned PNG and camera modules) and Wave 7 (VP8L 2.11x decode speedup) shows that `lib/deflate.aln` inflate accounts for 57% to 66% of whole-file PNG decode time:
+### 1.1 Split of Parent Wave 4 into Wave 4A and Wave 4B
 
-- `photo1080_rgb8.png` (1920x1080 RGB8): total 54.8 ms vs libpng 43.5 ms (1.26x); `inflate` is 35.4 ms (64.6%).
-- `sticker1024_rgba8.png` (1024x1024 RGBA8): total 29.9 ms vs libpng 23.6 ms (1.27x); `inflate` is 19.2 ms (64.2%).
-- `gray1080_g8.png` (1920x1080 Gray8): total 22.6 ms vs libpng 22.5 ms (1.00x); `inflate` is 10.9 ms (48.2%).
-- `photo12mp_rgb8.png` (4032x3024 RGB8): total 344 ms vs libpng 263 ms (1.31x); `inflate` is 211 ms (61.3%).
+The parent design ([`ALIEN-MOBILE-MEDIA-DESIGN.md`](ALIEN-MOBILE-MEDIA-DESIGN.md), Sections 4.3, 6.4, and 10.2 W4) specifies shared `deflate` inflate work toward the PNG decode goal **G1** (beating libpng on every scored PNG workload), including an incremental/resumable streaming interface with a separate 32 KiB filtered history (gated on a `>= 10%` 12 MP speedup with zero regressions on smaller images).
 
-An exact phase breakdown of `zlib-decompress-limit` on `photo1080_rgb8.png` (35.4 ms total) isolates four concrete, self-contained bottlenecks inside `lib/deflate.aln`:
+This addendum explicitly splits Wave 4 into two verified stages so all 22+ `lib/deflate.aln` consumers immediately receive zero-API-change inflate and checksum wins without blocking on a streaming API redesign:
 
-- **Pure-Alien CRC-32 and Adler-32 (3.27 ms on 1080p PNG):** `crc32-update` still uses a pure-Alien slicing-by-4 loop (plus a redundant `archive_crc` 8 KiB static LUT import used once in `gz-wrap` and an 8 KiB dynamic table allocation per gzip stream), and `adler32-update` still uses a pure-Alien 4-byte loop (`adler-loop4`), even though hardware-accelerated pure (`0 caps`) R2 (`crc32-ieee-str`) and R3 (`adler32-update`) builtins are now landed on `main` (Adler-32 drops from 3.27 ms to 0.22 ms, 14.7x faster).
-- **Hardcoded 4 KiB initial output buffer in `zlib-decompress-limit` and `gzip-decompress-limit` (~3.0 ms on 1080p PNG, ~22 ms on 12 MP PNG):** `zlib-decompress-limit` delegates to `zlib-decompress-at-limit`, which hardcodes `init-cap = 4096` regardless of compressed input length, triggering 11 to 14 doubling reallocations and `memcpy` passes on megapixel PNGs.
-- **Recursive bit reversal and redundant secondary-table passes in `hb-build` (~3.65 ms across 193 dynamic blocks on 1080p PNG):** `hb-widths` and `hb-fast` invoke recursive `rev-bits` per symbol (700,000+ recursive calls per 1080p PNG), and `hb-build` runs the secondary-width, size, and link passes even when `max_len <= fb` (100% of code-length tables `ct` and most distance tables `dt`).
-- **Slow-path exits on secondary Huffman codes inside `inf-codes` (54,328 exits on 1080p PNG, 34,150 on 1024px sticker):** whenever `inf-codes` encounters an 11..15-bit literal/length code (`e0 < 0`) or a 10..15-bit distance code (`de < 0`), it exits to `exit-inf-slow` -> `inf-codes-slow` -> `with-refill` -> `enter-inf-codes`, paying cross-function bit-buffer conversion overhead despite already holding >= 49 clean unread bits in `b`.
+- **Wave 4A (this addendum):** zero-API-change flat-path `lib/deflate.aln` inflate and R2/R3 hardware-checksum optimization, authorized for Mobile Media authorship by the coordination channel and gated on AlienBrowser maintainer co-sign plus unanimous 3-way adversarial review.
+- **Wave 4B (deferred future addendum):** incremental/resumable streaming inflate cursor with a separate 32 KiB sliding history per parent Section 4.3 (retaining its `>= 10%` 12 MP adoption threshold, final Adler-32 validation before success, and zero-regression gate on smaller images).
 
-**Strict scope:** Wave 4 edits only `lib/deflate.aln` (plus tests, benchmarks, and docs). No public function signature, exported ADT/struct layout, capability requirement (`--caps none --strict-types`), or error message string in `lib/deflate.aln` changes. `lib/png_zlib.aln` already delegates all <= 64 MiB PNG streams to `deflate/zlib-decompress-limit` and inherits the speedup automatically. No compiler (`src/`), browser (`lib/browser/`), touch (`lib/touch/`), or crypto files are modified.
+Per parent Section 10.2 W4 and Section 11, the parent G1 target on every scored PNG workload and its honest fallback rule remain unchanged: any remaining PNG decode gap vs libpng after Wave 4A is reported candidly with measured numbers and forwarded to compiler/runtime owners or Wave 4B.
 
-## 2. Public API, Compatibility, and Non-Goals
+### 1.2 Baseline Breakdown on `main` (`44ec3c1ab`)
 
-- **Zero API surface breakage:** every currently exported symbol of `lib/deflate.aln` retains its exact name, parameter types, return type, capability set (`--caps none --strict-types`), and error strings (`deflate: output exceeds limit`, `deflate: unexpected end of stream`, `deflate: invalid literal/length code`, `deflate: invalid distance code`, `deflate: invalid distance too far back`, `deflate: invalid block type`, `deflate: invalid stored block lengths`, `deflate: too many length or distance codes`, `deflate: invalid code length repeat`, `deflate: missing end-of-block code`, `deflate: trailing data after end of stream`, `deflate: block budget exceeded`, `zlib: *`, `gzip: *`).
-- **Zero `DeflateErr` or work-budget regression:** `gzip-decompress-single` and `zlib-decompress-budget` retain their exact `InflateWork` block-accounting semantics (`data-left`, `empty-left`, `start`, `dynamic`), `DeflateErr` constructors, bounded `(imin cap (imax 64 (fx* 4 (len s))))` initial buffer sizing, and no-arena guarantee.
-- **Zero decompression-bomb regression:** `tests/deflate_bomb_time.aln` (100 MiB raw, zlib, and gzip bombs) must continue to reject cleanly in `< 5 ms` without allocating past `min(lim, O(compressed_len))`.
+On `main` (`44ec3c1ab`), `lib/png_zlib.aln` delegates PNG IDAT decompression directly to `deflate/zlib-decompress-limit` whenever **both** the combined IDAT payload and expected scanline output are at most 64 MiB ([`lib/png_zlib.aln`](../lib/png_zlib.aln#L573)). Measured with `bench/media/alien_arm.aln png-stages` and `dec-png` pinned to CPU 4 (`-O2`, 5 samples on shared Linux x86-64 devbox), `inflate` accounts for **48.2% to 64.6%** of whole-file PNG decode time:
+
+- `photo1080_rgb8.png` (1920x1080 RGB8, 2.75 MiB IDAT -> 6.22 MiB scanlines): whole PNG median 54.8 ms vs libpng 43.5 ms (1.26x); `png-stages` `inflate` median 35.4 ms (64.6%).
+- `sticker1024_rgba8.png` (1024x1024 RGBA8, 1.67 MiB IDAT -> 4.20 MiB scanlines): whole PNG median 29.9 ms vs libpng 23.6 ms (1.27x); `png-stages` `inflate` median 19.2 ms (64.2%).
+- `gray1080_g8.png` (1920x1080 Gray8, 0.98 MiB IDAT -> 2.07 MiB scanlines): whole PNG median 22.6 ms vs libpng 22.5 ms (1.00x); `png-stages` `inflate` median 10.9 ms (48.2%).
+- `ui840_pal8.png` (840x630 Pal8, 80 KiB IDAT -> 530 KiB scanlines): whole PNG median 4.04 ms vs libpng 2.37 ms (1.70x); `png-stages` `inflate` median 1.33 ms (32.9%).
+- `photo12mp_rgb8.png` (4032x3024 RGB8, 17.14 MiB IDAT -> 36.58 MiB scanlines): whole PNG median 344.5 ms vs libpng 263.4 ms (1.31x); `png-stages` `inflate` median 215.0 ms (62.4%).
+
+(Note: standalone `zlib-decompress-limit` timings on fresh single-shot processes in Section 5.2 differ slightly from `png-stages` resident-loop medians due to GC state and process warmup; all merge gates compare matched interleaved Before vs After binaries from the same harness invocation.)
+
+Four concrete, self-contained bottlenecks inside `lib/deflate.aln` explain ~15% to 22% of current `zlib-decompress-limit` time:
+
+- **Pure-Alien Adler-32 and CRC-32:** `adler32-update` runs a pure-Alien 4-byte loop (`adler-loop4`, measured 3.27 ms on `photo1080_rgb8.png` scanlines vs 0.22 ms with the landed pure R3 `adler32-update` builtin, 14.7x faster); `crc32-update` runs a pure-Alien slicing-by-4 loop plus an 8 KiB dynamic table allocation per gzip stream and an unused-elsewhere `(import archive_crc :as crc)` 8 KiB static table used once in `gz-wrap`.
+- **Hardcoded 4 KiB initial `strbuf` hint in `zlib-decompress-limit` and `gzip-decompress-limit`:** `zlib-decompress-limit` delegates through `zlib-decompress-at-limit` (`init-cap = 4096`), triggering 11 to 14 doubling reallocations and `memcpy` passes on megapixel PNGs.
+- **Recursive `rev-bits` and unconditional secondary-table passes in `hb-build`:** `hb-widths`, `hb-fast`, and encoder `hc-assign` invoke recursive `rev-bits` per symbol (700,000+ recursive calls across 193 dynamic blocks on `photo1080_rgb8.png`), and `hb-build` allocates and scans `roots` even when `mx <= fb` (100% of `ct` and fixed tables, and most `dt` tables).
+- **Slow-path exits on secondary Huffman codes inside `inf-codes`:** 54,328 tokens on `photo1080_rgb8.png` (34,150 on `sticker1024_rgba8.png`) have 11..15-bit literal/length codes (`e0 < 0`) or 10..15-bit distance codes (`de < 0`) and exit `inf-codes` -> `exit-inf-slow` -> `inf-codes-slow` -> `enter-inf-codes` even though `inf-codes` already holds `>= 49` clean unread bits.
+
+**Strict Wave 4A implementation scope:** edits `lib/deflate.aln` only (plus tests, committed benchmark harness, benchmark artifacts, and docs). Zero edits to `src/`, `lib/browser/`, `lib/touch/`, `lib/png*.aln`, or crypto files, and zero new `lib/` modules.
+
+## 2. Public API, Compatibility, Memory Semantics, and Non-Goals
+
+- **Zero API surface breakage:** every exported symbol of `lib/deflate.aln` retains its exact name, parameter types, return type, `--caps none --strict-types` purity, and error strings.
+- **Exact `DeflateErr` and `InflateWork` preservation:** `gzip-decompress-single` and `zlib-decompress-budget` retain their exact `InflateWork` accounting (`data-left`, `empty-left`, `start`, `dynamic`), `DeflateErr` constructors, bounded `(imin cap (imax 64 (fx* 4 (len s))))` initial hint, and no-arena guarantee.
+- **Explicit distinction between output length cap, initial reservation, and physical memory:**
+  - **Output length cap (`lim = clamp-limit max-out` in `[0, 64 MiB]`):** every write in `inf-stored`, `inf-codes`, `inf-codes-slow`, and `inf-match` is checked before appending, so decoded byte length never exceeds `lim`.
+  - **Initial `strbuf` reservation (`rt_b_strbuf_new`):** `rt_b_strbuf_new cap` allocates `((max(32, cap) + 32) & -8)` bytes (`src/xa_air_rt_w1_data_bytes.aln:918-950`). Wave 4A bounds speculative initial reservation independently of `lim` at `<= min(lim, max(4096, min(16 MiB, 3 * compressed_len)))` (and `4096 B` whenever header/first-block preflight detects an immediately invalid block type `BTYPE == 3`).
+  - **Physical doubling capacity during growth (`rt_w1d_strbuf_reserve`):** when appended output outgrows the current builder capacity, `rt_w1d_strbuf_reserve` doubles capacity without knowing `lim` (so peak physical builder capacity can reach `< 2 * lim` on a growing valid stream, briefly holding both old and new builders during the `memcpy` resize).
+  - **Returned string storage (`rt_b_strbuf_to_str`):** `rt_b_strbuf_to_str` (`src/xa_air_rt_w1_data_bytes.aln:1293-1325`) always allocates an exact-size string (`rt_str_alloc_any n`) and copies exact `n` bytes (`0` bytes of slack retained in the returned `str`, so incompressible Git/PDF streams never retain unused builder capacity).
+  - **Zero and negative `max-out`:** `clamp-limit` maps negative values to `0`; empty valid streams succeed with `""` and any nonempty output fails with `"deflate: output exceeds limit"` (subject to `strbuf-new`'s 32-byte minimum builder box).
 - **Non-goals:**
-  - Changing the encoder (`deflate-compress*`, `zlib-compress*`, `gzip-compress*`) algorithms or compression ratios (only `crc32`/`adler32` checksum calls inside `zlib-compress` and `gzip-compress` inherit R2/R3 automatically).
-  - Adding `src/` compiler intrinsics, SIMD runtime calls, or new `!u8-vec`-returning public APIs to `lib/deflate.aln`.
-  - Modifying `lib/deflate.aln` beyond the 2,000-line file cap or 150-line per-function cap (Wave 4 produces a **net reduction** of roughly 45 to 60 lines in `lib/deflate.aln`).
+  - Changing encoder compression algorithms or output bitstreams (encoder `hc-assign` adopts O(1) `rev15` and `gz-wrap` adopts R2 `crc32` with byte-identical compressed output verified by gate).
+  - Adding `src/` intrinsics, new `lib/` modules, or new public `deflate` exports.
 
 ## 3. Detailed Design Changes in `lib/deflate.aln`
 
 ### 3.1 W4-A: Hardware-Accelerated Checksums (R2 `crc32-ieee-str` and R3 `adler32-update`)
 
-- **`crc32-update` (`(crc32-update (crc i64) (s str)) -> i64`):**
-  - Reduce `crc` modulo `2^32` via `(mod crc 4294967296)` (preserving Alien's existing handling of arbitrary negative and `>= 2^32` seeds) and delegate directly to the pure (`0 caps`) R2 builtin `(crc32-ieee-str (mod crc 4294967296) s 0 (len s))`.
-  - Delete the pure-Alien CRC helpers (`crc-bits`, `crc-fill`, `crc-slice`, `crc-table`, `crc-loop1`, `crc-loop4`, `crc32-with`) and remove the `(import archive_crc :as crc)` import, replacing `(crc/crc32 data)` in `gz-wrap` with `(crc32 data)`.
-  - Update `gz-fields` (`FHCRC` check) to call `(fxand (crc32-ieee-str 0 s h (fx- p3 h)) 65535)` directly over `s[h..p3)` with zero slice allocation and remove the `tb` parameter from `gz-fields`, `gz-header`, `gz-members`, `gzip-decompress-limit`, and `gzip-decompress-single`.
-  - Edge-case parity: on `len == 0`, `(crc32-ieee-str seed "" 0 0)` returns `seed` unchanged, matching the previous `crc-loop1` identity.
-- **`adler32-update` (`(adler32-update (adler i64) (s str)) -> i64`):**
-  - Reduce `adler` modulo `2^32` via `(mod adler 4294967296)` and canonicalize both halves modulo `65521`:
+- **Unshadowed R3 Adler-32 bridge (proven compilation mechanism):**
+  - Inside `(module deflate ...)`, the module exports its own 2-argument `adler32-update`, which shadows the 4-argument runtime builtin `adler32-update` and would fail with `Arity mismatch: deflate/adler32-update expects 2 arguments, got 4`.
+  - Solution (verified live across `-O2`, `-O1`, `--acr`, `--target wasm32-web` with zero imports, `--caps none --strict-types`, `alien-fmt --check`, and multi-module diamond imports): define a private 2-line file-top bridge **before** `(module deflate ...)` in `lib/deflate.aln`:
+    - `(def- deflate-rt-adler32-update ((adler i64) (s str) (off i64) (n i64)) -> i64 (adler32-update adler s off n))`
+  - Inside `(module deflate ...)`, `adler32-update` reduces `adler` modulo `2^32` and canonicalizes both 16-bit halves modulo `65521`:
+    - `a0 = (mod adler 4294967296)`
     - `s0 = (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))`
-  - Canonicalization before invoking the R3 builtin is mandatory because the R3 runtime enforces canonical `a, b in 0..65520` and raises on non-canonical states, whereas `deflate/adler32-update` accepts any integer (including negative integers and values with `a >= 65521` or `b >= 65521`, reducing them mod `65521` even on empty input `""`).
-  - For `(fx= (len s) 0)` return `s0`; otherwise call the R3 builtin `(adler32-update s0 s 0 (len s))` directly on `str` (zero copy).
-  - Delete `adler-loop1` and `adler-loop4`.
-- **Cross-target parity:** both `crc32-ieee-str` and `adler32-update` are core pure builtins supported on x86-64 (PCLMULQDQ / AVX2 with software fallback), AArch64 (PMULL / NEON with software fallback), and `wasm32` (software fallback, zero host imports).
+    - `(if (fx= (len s) 0) s0 (deflate-rt-adler32-update s0 s 0 (len s)))`
+  - Exact contract invariants (verified against `src/xa_air_rt_w1_fd.aln:708-738`): `rt_b_adler32_update` rejects non-canonical states (`a >= 65521` or `b >= 65521`, negative, or `>= 2^32`) BEFORE checking `count == 0`, and aborts via `rt_prim_oob` on out-of-range `(off, count)`. Canonicalizing `s0` first and passing `(0, len s)` guarantees `0 <= a, b <= 65520`, `0 <= off`, `0 <= count`, and `off + count == len s` on every call, preserving exact legacy behavior for negative seeds (for example `-1 -> 0x000e000e`), `>= 2^32` seeds, non-canonical seeds, and empty strings `""`.
+  - Delete pure-Alien `adler-loop1` and `adler-loop4`.
+- **R2 IEEE CRC-32 (`crc32-ieee-str`):**
+  - `crc32-update` reduces `crc` via `(mod crc 4294967296)` (preserving legacy behavior for negative and `>= 2^32` seeds) and delegates directly to `(crc32-ieee-str (mod crc 4294967296) s 0 (len s))`.
+  - Exact contract invariants (verified against `src/xa_air_rt_w1_fd.aln:606-630`): `rt_b_crc32_ieee_str` returns `seed & 0xffffffff` when `count == 0`, validates `0 <= off`, `0 <= count`, and `off + count <= len s` (`(len s, 0)` is valid).
+  - Replace **all** pure-Alien CRC callers inside `lib/deflate.aln`:
+    - `gz-fields` (`FHCRC`): `(fxand (crc32-ieee-str 0 s h (fx- p3 h)) 65535)` directly over `s[h..p3)`. `gz-header` and `gz-fields` establish `0 <= h <= p3` and `p3 + 2 <= len s` before hashing `[h, p3)`, so bounds are guaranteed and zero slice allocation occurs.
+    - `gz-members` (multi-member gzip trailer): replace `(crc32-with tb o)` with `(crc32 o)`, preserving `"gzip: crc-32 mismatch"`.
+    - `gzip-decompress-single` (single-member budgeted gzip trailer): replace `(crc32-with tb o)` with `(crc32 o)`, preserving `(DeflateCorrupt "gzip: invalid trailer")`.
+    - `gz-wrap` (gzip encoder): replace `(crc/crc32 data)` with `(crc32 data)` (little-endian 4-byte trailer, seed 0) and remove `(import archive_crc :as crc)` (dropping its 8 KiB static slicing-by-8 table from binaries that import `deflate` without `archive_crc`).
+    - Delete `crc-bits`, `crc-fill`, `crc-slice`, `crc-table`, `crc-loop1`, `crc-loop4`, and `crc32-with`, and drop the `tb` parameter from `gz-fields`, `gz-header`, and `gz-members`.
+- **Sandbox and cross-target notes:**
+  - On x86-64 (PCLMULQDQ / AVX2) and AArch64 (PMULL / NEON), both builtins use hardware acceleration with automatic software fallback (`ALIEN_NO_HW_MEDIA=1`).
+  - On `wasm32`, both builtins dispatch to zero-import software routines (`rt_crc32_ieee_sw` with 1 KiB table, `rt_adler32_sw` with 0 static table bytes). Because `wasm32` uses a 4-unrolled 1-byte table rather than slicing-by-4, Section 5.2 records Wasm32 checksum parity and timing explicitly.
+  - In sandbox mode 2, both builtins charge fuel via `rt_w1d_sb_charge` proportional to slice length (consistent with `strbuf` and other runtime primitives).
 
-### 3.2 W4-B: Input-Proportional, Cap-Bounded Initial `strbuf` Capacity
+### 3.2 W4-B: Cap-Bounded, Input-Proportional Initial `strbuf` Hint
 
-- **`zlib-decompress-limit` (`(zlib-decompress-limit (src str) (max-out i64)) -> (res/Result str str)`):**
-  - Instead of delegating through `zlib-decompress-at-limit` with hardcoded `init-cap = 4096`, call `zlib-decompress-at-impl` with:
-    - `lim = (clamp-limit max-out)`
-    - `hint = (imin lim (imax 4096 (fx* (len src) 3)))` (saturating safe because `len src <= 64 MiB`, so `3 * len src <= 192 MiB`, well within 61-bit fixnum range, and strictly clamped to `lim <= 64 MiB`).
-  - **Decompression-bomb safety:** initial allocation is strictly `<= min(lim, max(4096, 3 * compressed_bytes))`. A 100 MiB decompression bomb compressed to ~100 KiB allocates only ~300 KiB before hitting `lim` and returning `deflate: output exceeds limit` in `< 1 ms`. A truncated 12-byte stream with `max-out = 64 MiB` allocates only 4 KiB. A 1080p or 12 MP PNG whose `max-out` equals `expected` scanline bytes allocates exact `expected` in one shot with zero doubling copies.
-- **`zlib-decompress-at-limit` and `zlib-decompress-at-ctx`:**
-  - Keep their existing fixed initial capacities (`4096` and `65536` respectively) because `src` may be a large container (such as a Git packfile or PDF) holding a small embedded zlib stream at `offset`.
-- **`gzip-decompress-limit` (`(gzip-decompress-limit (src str) (max-out i64)) -> (res/Result str str)`):**
-  - For the first member (`k == 0`, starting at compressed offset `q`), pass `init-cap = (imin lim (imax 4096 (imin 16777216 (fx* (fx- (len src) q) 3))))` to `inflate-at-ctx`.
-  - For subsequent members (`k > 0` or after an empty member), keep `init-cap = 4096` so concatenated streams of many tiny members never over-allocate.
-- **`gzip-decompress-single` and `zlib-decompress-budget`:**
-  - Keep `inflate-budget`'s exact existing `(imin cap (imax 64 (fx* 4 (len s))))` sizing unchanged.
+- **Helper `(def- zlib-init-hint ((src str) (offset i64) (lim i64)) -> i64)`:**
+  - Native strings can reach up to `536,870,888` bytes (`src/xa_air_rt_w1_sys_io.aln:335-355`). To stay strictly overflow-proof regardless of future string-size increases, clamp the remaining compressed length to `16,777,216` **before** multiplying by `3`:
+    - `rem = (imax 0 (fx- (len src) offset))`
+    - `est = (imin 16777216 (fx* (imin rem 16777216) 3))`
+    - `hint = (imin lim (imax 4096 est))`
+  - **Header/block preflight before speculative reservation:** in `zlib-decompress-limit` (where `offset == 0`), `zlib-decompress-at-impl` already validates `len src >= 2`, `CM == 8`, `CINFO <= 7`, `FCHECK`, and `FDICT == 0` before allocating any `strbuf`. In addition, if `len src < 6` (too short for 2B header + 4B trailer) or the first DEFLATE block header has reserved `BTYPE == 3` (`(fx= (fxand (fxshr (byte src 2) 1) 3) 3)`), pass `init-cap = 4096` (actually `imin lim 4096`) instead of `hint` so obviously corrupt large-suffix inputs never trigger speculative multi-megabyte reservation!
+- **`zlib-decompress-limit`:** calls `zlib-decompress-at-impl` with `hint` capped strictly at `<= min(lim, 16 MiB)` (matching existing `deflate-decompress-limit`'s 16 MiB ceiling, so Browser `net.aln`'s zlib-to-deflate fallback never reserves 64 MiB upfront and respects Wasm32's 96 MiB soak cap).
+  - On 1080p/1024px PNGs whose compression ratio is `<= 3:1` (`photo1080_rgb8.png`, `sticker1024_rgba8.png`, `gray1080_g8.png` with `lim == expected <= 16 MiB`), `hint` equals `expected` (0 doubling reallocations); when compression ratio exceeds `3:1` (or for 12 MP `36.58 MiB` output starting at `16 MiB`), at most 1 to 2 doubling steps occur (down from 11 to 14).
+  - On the existing `tests/deflate_bomb_time.aln` 100 MiB bomb (`max-out = 65,536 B`), `hint = 65,536 B`; on a 100 MiB bomb with `max-out = 16 MiB` and ~100 KiB compressed payload, `hint = ~300 KiB`.
+- **`zlib-decompress-at-limit` and `zlib-decompress-at-ctx`:** keep their existing fixed `4096` and `65536` hints unchanged (safe for large containers such as Git packfiles and PDFs).
+- **`gzip-decompress-limit`:** key the first-member speculative hint strictly on **`(fx= h 0)`** (NEVER `k == 0`, because `gz-members` keeps `k == 0` across empty members whereas every member after the first has `h >= 18`!).
+  - When `(fx= h 0)` and `q <= len src` and `(and (fx< q (len src)) (not (fx= (fxand (fxshr (byte src q) 1) 3) 3)))`, pass `(zlib-init-hint src q lim)` (capped at `<= min(lim, 16 MiB)`); for every subsequent member (`h > 0`), pass `4096`.
+  - This eliminates the `O(N^2)` allocation churn hazard on streams with thousands of leading empty gzip members.
+- **`gzip-decompress-single` and `zlib-decompress-budget`:** keep `inflate-budget`'s exact existing `(imin cap (imax 64 (fx* 4 (len s))))` sizing and no-arena behavior unchanged.
 
 ### 3.3 W4-C: O(1) SWAR Bit Reversal and Flat-Table Fast Path in `hb-build`
 
-- **SWAR `rev-bits` replacement (`rev15`):**
-  - Replace recursive `rev-bits` with a 4-step branchless SWAR 16-bit reversal shifted right by `(fx- 16 k)`:
-    - masks `21845` (`0x5555`), `13107` (`0x3333`), `3855` (`0x0F0F`), `255` (`0x00FF`).
-  - Domain: every caller in `lib/deflate.aln` passes `cd in [0, 2^k - 1]` and `k in [1, 15]` (checked in `hb-build` via Kraft inequality `hb-left` and nonzero code length `l in 1..15`). All intermediate values stay in `[0, 65535]`.
-  - Note: check all call sites of `rev-bits` in `lib/deflate.aln` (decoder `hb-widths`/`hb-fast` and any encoder code-reversal helpers); if the encoder also uses `rev-bits` with `k in [1, 15]`, it benefits too (verify exact domain `k in [1, 15]`; for `k == 0` guard or keep `rev15` called only for `l >= 1`).
-- **Flat-table fast path (`hb-fast-flat`) in `hb-build`:**
-  - `hb-build` already computes `c = hb-count`, `left = hb-left`, and `mx = hb-maxlen`.
-  - Whenever `mx <= fb` (which holds for 100% of 7-bit code-length tables `ct`, 100% of fixed Huffman tables, and most 9-bit distance tables `dt`):
-    - Skip `hb-widths`, `hb-size`, and `hb-links` completely.
-    - Allocate `(i32-vec-make f 0)` directly (exact size `2^fb`) and fill via `hb-fast-flat`, which omits the `(fx<= l fb)` secondary-table branch on every symbol.
-  - Whenever `mx > fb`: execute the exact existing two-level `hb-widths` / `hb-size` / `hb-links` / `hb-fast` path (using `rev15`).
-  - Exact Kraft validation (`hb-left`), incomplete-set rules (`kind == 2` vs `kind in {0, 1}`), and error messages are unchanged.
+- **O(1) SWAR `rev-bits` (`rev15`):**
+  - Replace recursive `(rev-bits x k acc)` with branchless 4-step 16-bit SWAR reversal `(rev15 x k)` returning `(fxshr d (fx- 16 k))` using masks `21845` (`0x5555`), `13107` (`0x3333`), `3855` (`0x0F0F`), and `255` (`0x00FF`).
+  - Verified exhaustively across all `65,535` canonical `(code, k)` pairs for `k in 0..15` (`0 <= code < 2^k`) to equal recursive `rev-bits` bit for bit.
+  - All three live call sites in `lib/deflate.aln` (`hb-widths`, `hb-fast`, and encoder `hc-assign` at line 1015) operate exclusively on `k in 1..15` (`hb-widths` skips `l <= fb`, `hb-fast` skips `l == 0`, and encoder `hc-assign` skips `l == 0` on bounded trees from `huff-lens` or fixed tables). Byte-identical encoder output is verified by gate in Section 5.1.
+- **Flat-table fast path in `hb-build`:**
+  - Keep exact Kraft check (`hb-left`), incomplete-tree rules (`mx <= 1` for kinds 0/1, strict complete for kind 2), and error messages **before** dispatch.
+  - When `(fx<= mx fb)` (100% of `ct` and fixed tables, most `dt` tables, and `mx == 0` / `mx == 1`): skip `hb-widths`, `hb-size`, and `hb-links` completely and pass `(i32-vec-make f 0)` directly into `hb-fast` (avoiding duplicating `hb-fast` while saving three full passes and two vector allocations; unused slots remain `0` = invalid, matching the existing table bit for bit).
+  - When `(fx> mx fb)`: run the existing `hb-widths` -> `hb-size` -> `hb-links` -> `hb-fast` two-level path.
 
-### 3.4 W4-D: In-Loop Secondary Huffman Lookup in `inf-codes`
+### 3.4 W4-D: Bounded In-Loop Secondary Huffman Lookup in `inf-codes`
 
-Inside `inf-codes`, entry requires BOTH `(fx<= bp lim-bits)` (where `lim-bits = (fxshl (fx- n 7) 3)`) AND `(fx<= (fx+ olen 258) lim)`. Therefore:
-- At least `7` bytes (`56` bits) exist from `src[bp >> 3]`, and shifting right by `(bp & 7)` (`<= 7`) leaves **at least `49` clean unread input bits** in `b`.
-- At least `258` bytes of output headroom exist below `lim`.
+Inside `inf-codes`, entry requires `(and (fx<= bp lim-bits) (fx<= (fx+ olen 258) lim))` where `lim-bits = (fxshl (fx- n 7) 3)`. At `bp == lim-bits`, `bp` is byte-aligned at `n - 7` so `bytes-u56-at` loads `src[n-7..n-1]` (56 clean bits). For any `bp < lim-bits`, shifting right by `(bp & 7) <= 7` leaves **at least 49 clean unread bits** in `b`. When `bp == lim-bits + 1` or `olen + 258 > lim`, the entry guard immediately hands off to `exit-inf-slow` without loading `src` or returning an error.
 
-Wave 4 adds two strictly bounded in-loop secondary lookups without exiting to `exit-inf-slow`:
+Wave 4A adds two bounded in-loop secondary lookups:
 
-1. **Secondary distance lookup inside the primary-length match branch (`e0 >= 4112`, `sym in 257..285`):**
-   - Primary literal/length code length `ll <= 10` and length extra bits `lx <= 5`, so `lu = ll + lx <= 15`.
-   - `b1 = (fxshr b lu)` therefore contains **at least `49 - 15 = 34` clean unread bits**.
-   - Lookup `rd = (i32-vec-ref dt (fxand b1 511))`. If `rd < 0`, resolve the secondary entry inline via `(hd-sub dt rd (fxshr b1 9))`.
-   - Maximum distance code length `dl <= 15` plus maximum distance extra bits `dx <= 13` gives `du = dl + dx <= 28 <= 34`.
-   - Maximum total bits consumed in one match iteration is `10 + 5 + 15 + 13 = 43 <= 49`, leaving **6 bits of guaranteed unread headroom** inside the single `bytes-u56-at` load.
-   - Validation is identical to `inf-match`: require `(and (fx> de 0) (fx<= (fxand (fxshr de 4) 31) 29))`; if `dist > olen`, fail with `"deflate: invalid distance too far back"`; otherwise push backref `(strbuf-push-backref! out dist ln)` and continue in `inf-codes`. Any invalid `de == 0` or `ds > 29` falls back to `exit-inf-slow` to preserve exact error ordering and messages.
+1. **Secondary distance lookup in the primary-length match branch (`e0 >= 4112` and `sym in 257..285`):**
+   - Primary litlen length `ll <= 10` and length extra bits `lx <= 5`, so `lu = ll + lx <= 15`.
+   - `b1 = (fxshr b lu)` holds **at least `49 - 15 = 34` clean unread bits**.
+   - Read `rd = (i32-vec-ref dt (fxand b1 511))`; if `(fx< rd 0)`, resolve `de = (hd-sub dt rd (fxshr b1 9))`, else `de = rd`.
+   - Secondary distance length `dl <= 15` and extra bits `dx <= 13`, so `du = dl + dx <= 28 <= 34`.
+   - Maximum total bits consumed in one iteration is `10 + 5 + 15 + 13 = 43 <= 49` (6 bits of guaranteed unread headroom inside the single `bytes-u56-at` load).
+   - Validation matches `inf-match`: require `(and (fx> de 0) (fx<= (fxand (fxshr de 4) 31) 29))`. If `dist > olen`, return `(inf-fail "deflate: invalid distance too far back")` (preserving `dist > olen` precedence over output-limit checks, and note `olen + 258 <= lim` already guarantees no output-limit error here). Otherwise push `(strbuf-push-backref! out dist ln)` and recurse in `inf-codes`. Any invalid `de == 0` or reserved distance `ds in 30..31` (reachable in fixed primary tables; dynamic `inf-dyn` already caps `ndist <= 30`) falls back to `exit-inf-slow` at the original `bp` with zero writes.
 2. **Secondary literal lookup (`e0 < 0`):**
-   - Resolve `es = (hd-sub lt e0 (fxshr b 10))`.
-   - Secondary literal code length is `11..15 <= 49` bits (34 bits of guaranteed headroom).
-   - If `(and (fx> es 0) (fx< es 4096))` (valid literal symbol `0..255`), push 1 byte via `(strbuf-push-byte! out (fxshr es 4))` (`olen + 1 <= olen + 258 <= lim`), advance `bp` by `(fxand es 15)`, and continue directly in `inf-codes`.
-   - Otherwise (invalid code `es == 0`, EOB `sym == 256`, or secondary length `sym >= 257`), fall through to `exit-inf-slow`.
+   - Resolve `es = (hd-sub lt e0 (fxshr b 10))`. Secondary code length is `11..15 <= 49` bits.
+   - If `(and (fx> es 0) (fx< es 4096))` (valid literal `0..255`), emit 1 byte via `(strbuf-push-byte! out (fxshr es 4))`, advance **both** `bp` by `(fxand es 15)` and `olen` by `1` while carrying `cx` unchanged, and recurse in `inf-codes`.
+   - Otherwise (`es == 0` invalid code, `sym == 256` EOB, or `sym >= 257` secondary length; note reserved `286..287` occur in fixed primary tables while `inf-dyn` caps `nlen <= 286`), fall back to `exit-inf-slow` at the original `bp` with zero writes.
 
-**Invariant preservation:**
-- `inf-codes` NEVER consumes EOB (`sym == 256`), so `inf-finish-block` and `InflateWork` accounting execute identically for every block.
-- `inf-codes` NEVER reads past `bp + 49 <= n * 8`, so truncated streams always exit cleanly to `exit-inf-slow` -> `inf-codes-slow` and report exact `"deflate: unexpected end of stream"`.
-- `inf-codes` NEVER writes past `lim`, so decompression bombs always exit to `exit-inf-slow` -> `inf-codes-slow` and report exact `"deflate: output exceeds limit"`.
+**Exact transcript & work-budget preservation:**
+- Because `inf-codes` never consumes EOB (`sym == 256`), every block terminates through `inf-codes-slow` -> `inf-finish-block`. Advancing `olen` on secondary literals ensures a dynamic block containing only a single secondary literal satisfies `olen > inflatework-start` and charges `data-left` (not `empty-left`), while an EOB-only dynamic block charges `empty-left`, identical to baseline.
+- Truncated or invalid streams near `lim-bits` or `lim` hand off cleanly to `exit-inf-slow` -> `inf-codes-slow`, preserving the exact baseline error precedence (whether `"deflate: invalid literal/length code"`, `"deflate: invalid distance code"`, `"deflate: invalid distance too far back"`, `"deflate: unexpected end of stream"`, or `"deflate: output exceeds limit"`).
 
-## 4. Browser Coordination and Wasm32 Binary-Size Budget
+## 4. Browser Coordination and 5-Profile Wasm32 Size Gate
 
-`lib/deflate.aln` is imported by `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln` and linked into AlienBrowser's Wasm32 profiles (`examples/alien_browser/browser_wasm*.aln`).
+`lib/deflate.aln` is imported by AlienBrowser (`lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`). `tests/browser/run_browser_tests.aln` builds and executes **five** zero-import Wasm32 profiles (Gate 6):
 
-Baseline stripped Wasm32 sizes on `main` (`44ec3c1ab`):
-- `browser_wasm_core.wasm` (Core, zero deflate): `538,051 B` (gate `< 614,400 B` / 600 KiB).
-- `browser_wasm_slim.wasm` (Slim): `1,081,879 B` (gate `< 1,258,291 B` / 1.2 MiB).
-- `browser_wasm.wasm` (Full, 43 exports): `5,659,412 B`.
+- **Core (`examples/alien_browser/browser_wasm_core.aln` -> `ab_core.wasm`, stripped via `strip_wasm.aln`):** baseline `538,051 B` on `44ec3c1ab`; blocking gates: `< 614,400 B` (600 KiB), `0 B` delta vs same-toolchain pre-Wave-4A baseline, zero host imports.
+- **Slim (`examples/alien_browser/browser_wasm_slim.aln` -> `ab_slim.wasm`, stripped via `strip_wasm.aln`):** baseline `1,081,879 B` on `44ec3c1ab`; blocking gates: `< 1,258,291 B` (1.2 MiB), `<= +2,048 B` delta vs same-toolchain pre-Wave-4A baseline (target: net shrinkage), zero host imports.
+- **Split Web (`examples/alien_browser/browser_wasm_web.aln` -> `ab_web.wasm`, `--wasm-strip`):** blocking gates: `<= 3,600,000 B`, `<= +2,048 B` delta vs same-toolchain pre-Wave-4A baseline, zero host imports.
+- **Split Media (`examples/alien_browser/browser_wasm_media.aln` -> `ab_media.wasm`, `--wasm-strip`):** blocking gates: `<= 2,400,000 B`, `<= +2,048 B` delta vs same-toolchain pre-Wave-4A baseline, zero host imports.
+- **Full (`examples/alien_browser/browser_wasm.aln` -> `ab.wasm`, stripped via `strip_wasm.aln`):** baseline `5,659,412 B` on `44ec3c1ab`; blocking gates: `<= +2,048 B` delta vs same-toolchain pre-Wave-4A baseline (target: net shrinkage from dropping `archive_crc`'s 8 KiB LUT and pure-Alien CRC/Adler loops), zero host imports, 43/43 exports, and 15-reload + 20-scroll Wasm32 soak (`peakMem < 96 MiB`, `memEnd <= mem3 + 4 MiB`).
 
-**Wasm32 size gate for Wave 4:**
-- Removing pure-Alien CRC-32/Adler-32 loops and dropping the `archive_crc` 8 KiB static LUT import from `lib/deflate.aln` is expected to produce a **net size decrease** (or `<= +2 KiB` hard ceiling if runtime CRC/Adler routines are newly linked) on `browser_wasm.wasm` and `browser_wasm_slim.wasm`, and `0 B` change on `browser_wasm_core.wasm`.
-- Blocking browser gates before merging Wave 4:
-  - `browser_wasm_core.wasm` stripped `< 614,400 B`, zero imports.
-  - `browser_wasm_slim.wasm` stripped `< 1,258,291 B`, zero imports.
-  - `browser_wasm.wasm` stripped `<= baseline + 2,048 B` (target: strictly smaller than `5,659,412 B`), zero imports, 43/43 exports, 15-reload + 20-scroll Wasm32 soak (`peakMem < 96 MiB`, `memEnd <= mem3 + 4 MiB`).
-  - Full `tests/browser/run_browser_tests.aln` (all 17 V12 gates, including 731/731 security assertions, corpus 66/66, and Wasm32 profiles) passing cleanly.
-- **Co-sign requirement:** `@agent:yariv.browser` co-signs this addendum before Wave 4 touches `lib/deflate.aln`.
+**Enforcement rules:**
+- Before/After builds of all 5 profiles MUST use the exact same `build/alien` binary and pinned strip commands (`strip_wasm.aln` for Core/Slim/Full; `--wasm-strip` for Web/Media), recording exact byte deltas in the review evidence.
+- Live Node execution of Gate 6 is mandatory; a `[SKIP]` on Gate 6 is **not** valid merge evidence.
+- **Co-sign requirement:** the AlienBrowser maintainer co-signs this addendum before Wave 4A edits `lib/deflate.aln`.
 
 ## 5. Verification Plan and Acceptance Gates
 
-### 5.1 Correctness and Security Gates (Zero Regressions)
+### 5.1 Correctness, Security, Allocation, and Downstream Matrix
 
-- **Deflate family suite:** `./tests/run_pkg_test.aln deflate` passing across all compiler modes (`-O1`, `-O2`, `--caps none --strict-types`), AArch64 (`qemu-aarch64` if available), real-file compression ratios (`lib/deflate.aln`, `bench/ml/results.json`, `docs/language-guide.md`), and `tests/deflate_bomb_time.aln` (`< 5 ms` for 100 MiB raw/zlib/gzip bombs).
-- **New targeted Wave 4 regression tests in `tests/deflate_test.aln`:**
-  - `crc32-update` and `adler32-update` edge cases: empty string `""`, negative seeds (`-1`, `-100000`), `>= 2^32` seeds, non-canonical Adler-32 seeds (`a = 65521..65535`, `b = 65521..65535`), multi-chunk streaming equivalence against single-shot `crc32`/`adler32`.
-  - Gzip `FHCRC` valid and 1-bit corrupted header CRC checks; multi-member gzip with tiny members (`>= 100` members) verifying no over-allocation.
-  - Dynamic blocks with secondary 11..15-bit literal codes (`e0 < 0`), secondary 10..15-bit distance codes (`de < 0`), exact 43-bit max-width primary-len + secondary-dist match (`ll=10, lx=5, dl=15, dx=13`), and exact `bp == lim-bits` / `bp == lim-bits + 1` fast-to-slow handoff boundary with truncated input (verifying exact `"deflate: unexpected end of stream"`).
-  - Exact `olen + ln == lim` (accepted) and `olen + ln == lim + 1` (rejected with `"deflate: output exceeds limit"`) across both `zlib-decompress-limit` and `deflate-decompress-limit`.
-  - `gzip-decompress-single` and `zlib-decompress-budget` work-budget (`DeflateWorkBudget`), output-limit (`DeflateOutputLimit`), trailing-data (`DeflateTrailing`), and corrupt-checksum (`DeflateCorrupt`) checks.
-- **Downstream suites:**
-  - `make test-media` (100% verbatim transcript parity on `png_mutants_test` `main` 2,000 + `main-full` 100,000 x `-O2` & `GC64K`, `golden_test` 69/69 PNG, `wasm_parity_test` 19 probes x 4 cells x 2 engines Node/Bun).
-  - `tests/png_test.aln`, `tests/image_test.aln`, `tests/archive_test.aln`, `tests/git_test.aln`, `tests/parquet_hostile_test.aln`, `tests/pdf_r70_regress_test.aln`, `tests/compression_r54_regress_test.aln`, and `tests/web/*compress*` / `tests/web/fuzz_w7_*` / `tests/web/fuzz_w8_*`.
-  - `tests/browser/run_browser_tests.aln` (browser security, regress, corpus, and Wasm32 size/soak gates).
-  - `make verify-media` (40 public Lean theorems, zero drift), `make check-test-hygiene`, `./build/alien-test --only 0`, `alien-fmt --check`, `sync-doc-links --check`, `gen_charts.aln --check`.
+Every command below is mandatory with zero skips (except optional `qemu-aarch64` if absent) before merging Wave 4A:
 
-### 5.2 Performance Gate (Matched Interleaved CPU-Pinned Before vs After)
+- **Deflate family suite (`./tests/run_pkg_test.aln deflate`):** `--caps none --strict-types` compile check, `-O1`/`-O2` modes, real-file ratios (`lib/deflate.aln`, `bench/ml/results.json`, `docs/language-guide.md`), optional `qemu-aarch64`, and `tests/deflate_bomb_time.aln` (`BOMB_OK`, `< 5 ms`).
+- **New targeted Wave 4A tests in `tests/deflate_test.aln`:**
+  - Independent RFC 1950/1952 known-answer vectors for `crc32`/`crc32-update` (`"123456789"` -> `0xcbf43926`) and `adler32`/`adler32-update` (`"Wikipedia"` -> `0x11e60398`), plus negative seeds (`-1`, `-100000`), `>= 2^32` seeds (`4294967297`), non-canonical Adler-32 seeds (`a, b in 65521..65535`, `-1 -> 0x000e000e`), empty string `""`, and multi-chunk streaming equivalence against single-shot.
+  - Gzip `FHCRC` valid and 1-bit-flipped header checks on both member 0 (`h == 0`) and a later member (`h > 0`), plus both multi-member (`"gzip: crc-32 mismatch"`) and single-member (`DeflateCorrupt "gzip: invalid trailer"`) trailer checks.
+  - Leading-empty-member gzip DoS test: `>= 10,000` leading empty gzip members followed by tiny nonempty members verifying exact decoded output, elapsed time `< 50 ms`, and bounded process RSS (no `O(N^2)` churn).
+  - Rejected-input allocation bound test: `100 MiB` bomb under `64 KiB` and `16 MiB` caps, AND a 22 MiB invalid `BTYPE == 3` zlib stream under `64 MiB` cap, verifying typed `Err` and bounded peak RSS (`< 40 MiB` delta over baseline process RSS, proving speculative reservation never allocates `64 MiB` on rejected input).
+  - Exhaustive `rev15` equivalence vs bit-by-bit reference across all `65,535` canonical `(code, k)` pairs (`k in 0..15`), plus byte-identical encoder output check (comparing SHA-256 of `deflate-compress-level`, `zlib-compress-level`, and `gzip-compress-level` outputs across levels `0..9` on `lib/deflate.aln` against pinned pre-Wave-4A digests).
+  - W4-D secondary-code & boundary suite (compared verbatim against pre-Wave-4A baseline error/result transcripts):
+    - Dynamic block with 11..15-bit secondary literal (`e0 < 0`), 10..15-bit secondary distance (`de < 0`), exact 43-bit primary-len + secondary-dist match (`ll=10, lx=5, dl=15, dx=13`), and exact `bp == lim-bits` / `bp == lim-bits + 1` truncation cuts.
+    - Secondary invalid codes (`es == 0` -> `"deflate: invalid literal/length code"`, `de == 0` -> `"deflate: invalid distance code"`), fixed-table reserved symbols (`286..287`, `30..31`), secondary `dist > olen` precedence (`"deflate: invalid distance too far back"`), and exact `olen + ln == lim` (Ok) vs `olen + ln == lim + 1` (Err `"deflate: output exceeds limit"`).
+    - `InflateWork` budget tests at exact exhaustion with enough input/output headroom to enter `inf-codes`: single-secondary-literal dynamic block charging `data-left` and EOB-only dynamic block charging `empty-left`.
+    - Zero and negative `max-out` tests: empty stream succeeds (`""`), 1-byte stream fails with `"deflate: output exceeds limit"`.
+- **Wasm32 deflate wrapper parity probe (`tests/media/wasm_parity_test.aln`):** add a `deflate_w4_parity` probe exercising `deflate/crc32`, `deflate/crc32-update`, `deflate/adler32`, `deflate/adler32-update`, `zlib-decompress-limit`, `gzip-decompress-limit` (including `FHCRC` and multi-member), and secondary-Huffman inflate across all 4 Wasm32 cells (`wasm32-wasi`/`wasm32-web` x `simd`/`nosimd`) on Node and Bun against native x86-64 `-O2`.
+- **Mobile Media full + fast gates:**
+  - `make test-media` (`MEDIA_TESTS_OK`, 0 skips, including 20+ Wasm32 probes).
+  - `MEDIA_TIER=full make test-media` (100% verbatim transcript parity vs pre-Wave-4A `main` on `png_mutants_test` 100,000 mutants x `-O2` & `GC64K`, `golden_test` 69/69 PNG).
+  - `make verify-media` (40 public Lean theorems, 0 drift).
+- **Browser and downstream consumer suites (exact commands):**
+  - `./build/alien-run tests/browser/run_browser_tests.aln` (all 17 V12 gates including 731/731 security assertions, 66/66 corpus, and live Node Gate 6 across all 5 Wasm32 profiles, with zero Gate 6 skips).
+  - `./tests/run_pkg_test.aln png image archive git parquet pdf binfmt http2 bzip2xz dw` (covering `png_enc`, `archive`, `git_obj`/`git_pack`, `parquet_pages`, `pdf_filter`, `binfmt`, `http2_frame`, `xz_wire`, `dw/format`).
+  - Web & streaming consumers: `./build/alien -O2 --lib-dir lib --file tests/compression_r54_regress_test.aln --run main`, plus `tests/web/w7_compress_req_pure_test.aln`, `tests/web/w8_compress_stream_pure_test.aln` (running `crc32-update`/`adler32-update` streaming state), `tests/web/w7_static_conformance_test.aln`, `tests/web/pure_web_test.aln` (`web/aln_rpc`, `web/mw`), `tests/web/fuzz_w7_hostile_test.aln`, `tests/web/fuzz_w8_hostile_test.aln`, and `tests/pdf_r70_regress_test.aln`.
+- **Repository hygiene gates:** `./build/alien-test --only 0`, `make check-test-hygiene`, `./build/alien-fmt --check`, `./tools/scripts/sync-doc-links.aln --check`, `./bench/media/gen_charts.aln --check`, and OSS IP scan (`IP_HITS=0`, `EXPANDED_IP_HITS=0`).
 
-Prototype measurements (`w4_shootout.aln`, CPU 4, 3 interleaved rounds) on `zlib-decompress-limit` already demonstrate:
-- `photo1080_rgb8.png`: `35.16 ms -> 29.82 ms` (`-15.2%`)
-- `sticker1024_rgba8.png`: `22.68 ms -> 18.29 ms` (`-19.4%`)
-- `gray1080_g8.png`: `12.96 ms -> 11.04 ms` (`-14.8%`)
-- `ui840_pal8.png`: `1.67 ms -> 1.42 ms` (`-15.0%`)
-- `photo12mp_rgb8.png`: `240.20 ms -> 187.87 ms` (`-21.8%`)
+### 5.2 Reproducible Performance Gate
 
-**Wave 4 blocking merge gates (matched interleaved CPU-pinned Before vs After on `main`):**
-- **Inflate phase speedup:** `>= 1.15x` geometric-mean speedup on `zlib-decompress-limit` across the 4 scored megapixel/UI PNG IDAT streams (`photo1080_rgb8`, `sticker1024_rgba8`, `gray1080_g8`, `ui840_pal8`), with every stream `>= 10%` faster and zero regressions on `photo12mp_rgb8` or gzip text/JSON streams.
-- **Whole-PNG decode speedup:** measurable improvement on every scored PNG decode row vs pre-Wave 4 baseline (`<= 1.00x` ratio on `gray1080_g8` and `ui840_pal8` where applicable, closing the remaining gap on `photo1080_rgb8` and `sticker1024_rgba8`), with `bench/media/results.json`, SVG charts, and `docs/benchmarks.md` refreshed in the same merge.
-- **Checksum speedup:** `>= 8x` faster 1 MiB `deflate/crc32` and `deflate/adler32` vs pre-Wave 4 `lib/deflate.aln`.
-- **Honest gap reporting (per parent design Section 10.2 W4 & Section 11):** any remaining PNG decode gap vs libpng/zlib after Wave 4 (attributable to Alien's out-of-line `rt_b_strbuf_push_*` register-clobbering calls inside `inf-codes`) is recorded honestly with measured disassembly evidence and forwarded to the compiler owners as a future runtime/inlining opportunity rather than blocking Wave 4.
+A tracked benchmark script (`bench/media/w4_deflate_bench.aln`, registered in `tools/xa_run_tests_lib.aln`) runs matched Before (pre-Wave-4A `main` binary) vs After (Wave 4A candidate binary) arms interleaved in rotating order, compiled with the exact same `build/alien -O2` toolchain and pinned via `taskset -c 4`, with 1 untimed warmup and `>= 5` rotating rounds (`>= 5` timed samples per round, reporting raw samples, per-round medians, median-of-round-medians, spread `(max - min) / median`, CV%, and host loadavg before/after to an auditable JSON report).
+
+Per parent Section 9.3, shared-devbox runs with host loadavg > 2 or CV >= 3% are explicitly labeled exploratory; publication-grade AArch64 Apple Silicon and quiet Linux runs follow the parent schedule.
+
+**Pinned benchmark inputs:**
+- **4 scored PNG IDAT zlib streams:** `photo1080_rgb8.png`, `sticker1024_rgba8.png`, `gray1080_g8.png`, `ui840_pal8.png` (plus `photo12mp_rgb8.png` 12 MP stream).
+- **2 gzip non-PNG streams:** level-6 gzip of `lib/deflate.aln` (Alien source) and `bench/ml/results.json` (JSON).
+- **1 MiB checksum payload:** deterministic 1,048,576-byte pseudo-random buffer (`xorshift64` seed `20261209`), timed for `deflate/crc32` and `deflate/adler32` in hardware-accelerated mode (PCLMULQDQ / AVX2 on x86-64) AND software-fallback mode (`ALIEN_NO_HW_MEDIA=1`), plus Wasm32 Node timing recorded diagnostically.
+
+**Wave 4A blocking merge gates (median-of-round-medians, matched interleaved Before vs After):**
+- **PNG IDAT `zlib-decompress-limit` geomean speedup:** `>= 1.15x` across the 4 scored PNG IDAT streams (`photo1080_rgb8`, `sticker1024_rgba8`, `gray1080_g8`, `ui840_pal8`), with every stream `>= 1.10x` faster and `photo12mp_rgb8` `>= 1.10x` faster.
+- **Non-PNG gzip no-regression gate:** neither `lib/deflate.aln` nor `bench/ml/results.json` gzip decode median-of-round-medians regresses by more than `max(2%, base_spread)` (expected faster due to R2 CRC-32 + W4-B/C/D).
+- **Whole-PNG decode gate (both vs pre-Wave-4A Alien AND vs pinned libpng 1.6.59 comparator):**
+  - No scored PNG decode workload regresses by more than `max(2%, base_spread)` vs pre-Wave-4A Alien, and whole-PNG geometric-mean speedup across the 4 scored PNG workloads is `>= 1.08x`.
+  - Report exact Alien / libpng ratios for every scored PNG workload (parent G1 goal is `< 1.00x` on every workload; any remaining gap is reported honestly without claiming G1).
+  - Refresh `bench/media/results.json`, SVG charts (`docs/assets/bench/media/*.svg`), and `docs/benchmarks.md` in the same landing.
+- **Hardware checksum gate (native x86-64 PCLMULQDQ / AVX2):** `>= 8.0x` speedup on 1 MiB `deflate/crc32` and `deflate/adler32` vs pre-Wave-4A `lib/deflate.aln` (software-fallback `ALIEN_NO_HW_MEDIA=1` and Wasm32 timings reported alongside, non-blocking for hardware ratio).
 
 ## 6. Size Caps and File Inventory
 
-- Modified implementation file: `lib/deflate.aln` (current 1,689 LOC -> projected ~1,635 LOC, well within 2,000-LOC file cap; every top-level definition `<= 150` LOC; zero waivers).
-- Modified test/bench/doc files: `tests/deflate_test.aln`, `bench/media/results.json`, `docs/assets/bench/media/*.svg`, `docs/benchmarks.md`, `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` (status/anchor sync only).
+- Modified library file: `lib/deflate.aln` (current 1,689 LOC -> projected ~1,630 LOC, net reduction of ~55 LOC, within 2,000-LOC cap; every top-level definition `<= 150` LOC; zero waivers).
+- Modified/added test, benchmark, and doc files: `tests/deflate_test.aln`, `tests/media/wasm_parity_test.aln`, `bench/media/w4_deflate_bench.aln` (registered in `tools/xa_run_tests_lib.aln`), `bench/media/results.json`, `docs/assets/bench/media/*.svg`, `docs/benchmarks.md`, `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` (status/W4A-W4B split note and anchor sync).
 - Zero new `lib/` modules, zero `src/` edits, zero `lib/browser/` edits, zero crypto edits.
