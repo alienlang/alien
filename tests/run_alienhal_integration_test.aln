@@ -290,11 +290,41 @@
          (ring (res/ok-val (disp/os-display-ring-present (disp/os-display-ring-new 8) sn))))
     (vec ring d3 a c b)))
 
-;; Find the first HidEvent of kind k in evs (or car evs if none).
-(def- find-hid-kind ((evs (list hid/HidEvent)) (k i64)) -> hid/HidEvent
-  (cond ((null (cdr evs)) (car evs))
-        ((fx= (hid/hidevent-kind (car evs)) k) (car evs))
-        (t (find-hid-kind (cdr evs) k))))
+;; Check whether integer x appears in xs.
+(def- i64-in-list-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil)
+        ((fx= (car xs) x) t)
+        (t (i64-in-list-p x (cdr xs)))))
+
+;; Extract held HID modifier key codes (HID-MOD-BASE + bit) for set bits 0..7 in mods.
+(def- leg1-mod-keys ((mods i64) (bit i64) (acc (list i64))) -> (list i64)
+  (cond ((fx>= bit 8) acc)
+        ((not (fx= (fxand mods (fxshl 1 bit)) 0))
+         (leg1-mod-keys mods (fx+ bit 1) (cons (fx+ (hid/HID-MOD-BASE) bit) acc)))
+        (t (leg1-mod-keys mods (fx+ bit 1) acc))))
+
+;; Derive all currently held keyboard key codes directly from a HidKbdState before release.
+(def- leg1-held-kbd-keys ((ks hid/HidKbdState)) -> (list i64)
+  (append (leg1-mod-keys (hid/hidkbdstate-mods ks) 0 nil) (hid/hidkbdstate-keys ks)))
+
+;; Route all KEY-UP events from a keyboard release through inputd -> inpd-rec->uiev -> os-input-sak-after,
+;; verifying every released key belongs to held-keys and is swallowed prior to release.
+(def- leg1-release-sak-chord ((evs (list hid/HidEvent)) (st inpd/InputdState) (sak inp/UiSak)
+                              (held-keys (list i64)) (all-ok bool) (cnt i64) (first-ev (? inp/UiEvent))) -> (vec any)
+  (cond
+    ((null evs) (vec st sak all-ok cnt first-ev))
+    ((not (fx= (hid/hidevent-kind (car evs)) (hid/HID-EV-KEY-UP)))
+     (leg1-release-sak-chord (cdr evs) st sak held-keys all-ok cnt first-ev))
+    (t
+     (let* ((r (inpd/inputd-submit-report st (hid-ev->inpd-rep 20 1 (car evs) 0 nil 0 1501050)
+                                          1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
+            (uev (inpd-rec->uiev (find-inpd-kind (inpd/inputdres-records r) (inpd/REC-EVENT)) 0 0))
+            (ok1 (and all-ok (fx= (inp/uievent-kind uev) (inp/EV-KEY-UP))
+                      (i64-in-list-p (inp/uievent-key uev) held-keys)
+                      (inp/os-input-sak-swallowed-p sak uev)))
+            (sak1 (inp/os-input-sak-after sak uev))
+            (fev (if (null first-ev) uev first-ev)))
+       (leg1-release-sak-chord (cdr evs) (inpd/inputdres-state r) sak1 held-keys ok1 (fx+ cnt 1) fev)))))
 
 ;; Leg 1b: Translate live Leg 1a records (pointer + SAK + chord release + key) into os_input router, grab, SAK & Root 9 focus.
 (def- test-leg1-input-router ((l1a Leg1aLive)) -> (list (pair str bool))
@@ -320,27 +350,24 @@
          (gr1 (inp/os-input-grab-after nil live ev-dn rt-app))
          (sn-ph (disp/os-display-ring-latest (at (leg1-build-desktop-ring (list c) 3 0 1 1000) 0)))
          (cancel-ph (if (null sn-ph) nil (inp/os-input-grab-on-present gr1 sn-ph)))
-         ;; Live SAK from Leg 1a's rec-sak via inpd-rec->uiev + live chord release through xHCI->HID->inputd!
+         ;; Live SAK from Leg 1a's rec-sak; derive chord keys from pre-release held HidKbdState (not from release event)!
          (ev-sak-dn (inpd-rec->uiev (leg1alive-rec-sak l1a) 0 0))
+         (held-keys (leg1-held-kbd-keys (leg1alive-ks l1a)))
+         (sak0 (inp/os-input-sak-swallow-start (inp/os-input-sak-new) (cons (inp/KEY-SAK-DEDICATED) held-keys)))
+         (sw-dn (inp/os-input-sak-swallowed-p sak0 ev-sak-dn))
+         (sak-mid (inp/os-input-sak-after sak0 (inp/make-uievent (inp/EV-KEY-UP) 1501050 20 0 0 0 (inp/KEY-SAK-DEDICATED) 0 "")))
          (xk-rel (leg1-xhci-intr-in (xhciintrres-prod xm1) (xhciintrres-ev xm1) 2 3 200704 8 (kbd-rep 0 0 0)))
          (dk-rel (hid/hid-decode-kbd (leg1alive-ks l1a) (xhciintrres-buf xk-rel) 8 (xhciintrres-residual xk-rel) 1501000 1501050))
-         (rel-ev (find-hid-kind (hid/hiddecoderes-events dk-rel) (hid/HID-EV-KEY-UP)))
-         (r-rel (inpd/inputd-submit-report (inpd/inputdres-state r-dn) (hid-ev->inpd-rep 20 1 rel-ev 0 nil 0 1501050)
-                                           1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
-         (ev-sak-up (inpd-rec->uiev (find-inpd-kind (inpd/inputdres-records r-rel) (inpd/REC-EVENT)) 0 0))
+         (rel-res (leg1-release-sak-chord (hid/hiddecoderes-events dk-rel) (inpd/inputdres-state r-dn) sak-mid held-keys t 0 nil))
+         (st-post-rel (at rel-res 0)) (sak1 (at rel-res 1)) (rel-ok (at rel-res 2)) (rel-cnt (at rel-res 3)) (ev-sak-up (at rel-res 4))
          ;; Live normal key 'a' (HID 4) through xHCI->HID->inputd->inpd-rec->uiev for SAK non-swallow & Root 9 focus!
          (xk-a (leg1-xhci-intr-in (xhciintrres-prod xk-rel) (xhciintrres-ev xk-rel) 2 3 200704 8 (kbd-rep 0 4 0)))
          (dk-a (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-rel) (xhciintrres-buf xk-a) 8 (xhciintrres-residual xk-a) 1502000 1502050))
-         (r-ka (inpd/inputd-submit-report (inpd/inputdres-state r-rel)
+         (r-ka (inpd/inputd-submit-report st-post-rel
                                           (hid-ev->inpd-rep 20 1 (car (hid/hiddecoderes-events dk-a)) 0 (list 4) 0 1502050)
                                           1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
          (ev-ka (inpd-rec->uiev (find-inpd-kind (inpd/inputdres-records r-ka) (inpd/REC-EVENT)) 0 0))
-         (sak0 (inp/os-input-sak-swallow-start (inp/os-input-sak-new) (list (inp/KEY-SAK-DEDICATED) (inp/uievent-key ev-sak-up))))
-         (sw-dn (inp/os-input-sak-swallowed-p sak0 ev-sak-dn))
          (sw-ka (inp/os-input-sak-swallowed-p sak0 ev-ka))
-         (sak-mid (inp/os-input-sak-after sak0 (inp/make-uievent (inp/EV-KEY-UP) 1501050 20 0 0 0 (inp/KEY-SAK-DEDICATED) 0 "")))
-         (sw-up-pre (inp/os-input-sak-swallowed-p sak-mid ev-sak-up))
-         (sak1 (inp/os-input-sak-after sak-mid ev-sak-up))
          ;; Root 9 focus transition: allow pointer focus on a & b; refuse secure-mode & unauthorized background steal;
          ;; move focus a -> b, emit EV-KEY-CANCEL for a's held key, and route next key to b!
          (f-ok-a (inp/os-input-focus-allowed ring (inp/FOCUS-ORIGIN-POINTER) nil t t a 3 14 nil t t nil))
@@ -379,9 +406,10 @@
                (fx= (inp/os-input-sak-action (inp/SESSION-UNLOCKED) 1) (inp/SAK-OPEN-MENU))
                (fx= (inp/os-input-sak-action (inp/SESSION-LOCKED) 1) (inp/SAK-SHOW-LOCK))
                (fx= (inp/os-input-sak-action (inp/SESSION-UNLOCKED) 0) (inp/SAK-NONE))))
-      (ck "os_input: SAK full-chord swallow absorbs live SAK and live KEY-UP before clearing chord"
-          (and sw-dn (not sw-ka) (fx= (inp/uievent-kind ev-sak-up) (inp/EV-KEY-UP))
-               sw-up-pre (not (inp/os-input-sak-swallowed-p sak1 ev-sak-up))))
+      (ck "os_input: SAK full-chord swallow absorbs live SAK and held-chord KEY-UPs before clearing chord"
+          (and sw-dn (not sw-ka) rel-ok (fx= rel-cnt (length held-keys)) (fx= rel-cnt 3)
+               (not (null ev-sak-up)) (not (inp/os-input-sak-swallowed-p sak1 ev-sak-up))
+               (not (inp/os-input-sak-swallowed-p sak1 ev-sak-dn))))
       (ck "os_input: Root 9 focus transition a->b cancels a's held key and routes live key to b"
           (and f-ok-a f-ok-b (not f-sec-no) (not f-steal-no)
                (fx= (inp/uiroute-route rt-ka) 2) (fx= (inp/uiroute-target rt-ka) a)
@@ -768,12 +796,12 @@
     (leg2-lend-bufs (sim/simlinkres-nic (sim/sim-nic-lend-buf n 1 100 (car ids))) (cdr ids))))
 
 ;; Derive a virtio TeardownAck directly from SimNic RX/TX fault-join and quarantine loan states.
-(def- leg2-sim-nics->teardown-ack ((nic-fenced sim/SimNic) (nic-lost sim/SimNic) (nic-tx sim/SimNic)
-                                   (rel-ok bool)) -> nvirt/TeardownAck
+(def- leg2-sim-nics->teardown-ack ((nic-fenced sim/SimNic) (nic-lost sim/SimNic) (nic-tx-fenced sim/SimNic)
+                                   (nic-tx-lost sim/SimNic) (rel-ok bool)) -> nvirt/TeardownAck
   (let* ((f-rx (leg2-loan-ids-with-state (sim/simnic-loans nic-fenced) (sim/CREDIT-FENCED) nil))
          (l-rx (leg2-loan-ids-with-state (sim/simnic-loans nic-lost) (sim/CREDIT-LOST) nil))
-         (f-tx (leg2-loan-ids-with-state (sim/simnic-loans nic-tx) (sim/CREDIT-FENCED) nil))
-         (l-tx (leg2-loan-ids-with-state (sim/simnic-loans nic-tx) (sim/CREDIT-LOST) nil)))
+         (f-tx (leg2-loan-ids-with-state (sim/simnic-loans nic-tx-fenced) (sim/CREDIT-FENCED) nil))
+         (l-tx (leg2-loan-ids-with-state (sim/simnic-loans nic-tx-lost) (sim/CREDIT-LOST) nil)))
     (nvirt/make-teardownack rel-ok rel-ok rel-ok rel-ok rel-ok rel-ok t f-rx l-rx f-tx l-tx nil nil)))
 
 ;; Leg 2b: Joint LinkBackend qualification, L2/L3 RX/TX K12 handoff, fault-join release, and broker quarantine.
@@ -820,14 +848,16 @@
          (nic-o0 (sim/sim-nic-revoke-slot (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 0))
          (nic-o1 (sim/sim-nic-revoke-slot (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 1))
          (nic-to (sim/sim-nic-revoke-slot-timeout (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 0))
-         ;; Derive TeardownAck directly from 1-based SimNic RX/TX loans (fenced RX 1..4 -> 0..3, lost RX 3 -> 2, fenced TX 1..4 -> 0..3)!
+         ;; Derive TeardownAck directly from 1-based SimNic RX/TX loans (fenced RX 1..4 -> 0..3, lost RX 3 -> 2, fenced TX 1,2,4 -> 0,1,3, lost TX 3 -> 2)!
          (nf0 (leg2-lend-bufs (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) (list 1 2 3 4)))
          (nf-fin (sim/simlinkres-nic (sim/sim-nic-ack-alias-shootdown (sim/simlinkres-nic (sim/sim-nic-quarantine-race nf0 t)))))
          (nl0 (leg2-lend-bufs (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) (list 3)))
          (nl-fin (sim/simlinkres-nic (sim/sim-nic-quarantine-race nl0 nil)))
-         (ntx0 (leg2-lend-bufs (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) (list 1 2 3 4)))
+         (ntx0 (leg2-lend-bufs (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) (list 1 2 4)))
          (ntx-fin (sim/simlinkres-nic (sim/sim-nic-ack-alias-shootdown (sim/simlinkres-nic (sim/sim-nic-quarantine-race ntx0 t)))))
-         (ack (leg2-sim-nics->teardown-ack nf-fin nl-fin ntx-fin
+         (ntxl0 (leg2-lend-bufs (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) (list 3)))
+         (ntxl-fin (sim/simlinkres-nic (sim/sim-nic-quarantine-race ntxl0 nil)))
+         (ack (leg2-sim-nics->teardown-ack nf-fin nl-fin ntx-fin ntxl-fin
                 (and (sim/simnic-backing-released (sim/simlinkres-nic nic-o0))
                      (sim/simnic-backing-released (sim/simlinkres-nic nic-o1)))))
          (td (nvirt/virtio-fault-teardown st (nifc/net-ifc-lifecycle-new 1 1 t) (nifc/net-tuple-table-new 1)
@@ -835,7 +865,7 @@
          (td-rxm (nvirt/virtiodriverstate-rx-bufs (nvirt/teardownresult-drv td)))
          (td-txm (nvirt/virtiodriverstate-tx-bufs (nvirt/teardownresult-drv td)))
          ;; Route SimNic fault-join timeout into virtio-fault-teardown -> DEAD + quarantine + buffers stay pinned!
-         (ack-to (leg2-sim-nics->teardown-ack nf-fin nl-fin ntx-fin
+         (ack-to (leg2-sim-nics->teardown-ack nf-fin nl-fin ntx-fin ntxl-fin
                    (sim/simnic-backing-released (sim/simlinkres-nic nic-to))))
          (td-to (nvirt/virtio-fault-teardown st (nifc/net-ifc-lifecycle-new 1 1 t) (nifc/net-tuple-table-new 1)
                                              (nvirt/virtiorxcompresult-drv rx-mal) ack-to nil nil))
@@ -877,13 +907,15 @@
                (ncore/net-quarantined-p (nvirt/teardownresult-broker td-to))
                (not (nvirt/virtio-buf-reusable-p (get td-to-rxm 1)))
                (nvirt/dmabufentry-device-backed (get td-to-rxm 1))))
-      (ck "linkbackend+virtio: SimNic-derived TeardownAck marks fenced RX/TX reusable and lost RX buf 2 lost + non-reusable"
+      (ck "linkbackend+virtio: SimNic-derived TeardownAck marks fenced RX/TX reusable and lost RX/TX buf 2 lost + non-reusable"
           (and (nvirt/teardownresult-ok td)
                (nvirt/virtio-buf-reusable-p (get td-rxm 0))
                (nvirt/virtio-buf-reusable-p (get td-rxm 1))
                (nvirt/dmabufentry-lost (get td-rxm 2))
                (not (nvirt/virtio-buf-reusable-p (get td-rxm 2)))
                (nvirt/virtio-buf-reusable-p (get td-txm 0))
+               (nvirt/dmabufentry-lost (get td-txm 2))
+               (not (nvirt/virtio-buf-reusable-p (get td-txm 2)))
                (nvirt/virtio-buf-reusable-p (get td-txm 3)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1563,6 +1595,13 @@
     ((ht/DevErrClean code _) (cat "ERR_NOT_ISSUED: " code))
     (_ "ERR_OK")))
 
+;; Check whether RamFs pending writes contain an indeterminate write (matching wseq, or any when wseq < 0).
+(def- leg4-ramfs-has-indet-write-p ((ws (list sfl/RamWrite)) (wseq i64)) -> bool
+  (cond ((null ws) nil)
+        ((and (or (fx< wseq 0) (fx= (sfl/ramwrite-wseq (car ws)) wseq))
+              (fx= (sfl/ramwrite-wstate (car ws)) (sfl/FS-WSTATE-INDET-ERR))) t)
+        (t (leg4-ramfs-has-indet-write-p (cdr ws) wseq))))
+
 ;; Wrapper state for RamFs FsBackend adapter tracking mount token and last driver DevOutcome.
 (struct RamFsWrap (fs sfl/RamFs) (mtok i64) (last-out ht/DevOutcome))
 
@@ -1579,11 +1618,15 @@
     ;; write-slice
     (lambda ((m any) (off i64) (data str)) -> (pair any (res/Result bool str))
       (if (fx= fault-mode 4)
-        (let* ((w0 (sfl/ramfs-write-begin (ramfswrap-fs m) (ramfswrap-mtok m) off data))
-               (wseq (match (sfl/ramfsres-out w0) ((ht/DevOk (ht/DvInt s) _) s) (_ 0)))
-               (fs1 (sfl/ramfs-fail-pending-write (sfl/ramfsres-fs w0) wseq t))
-               (o (hc/hal-err 3 "ERR_IO" 0)))
-          (cons (make-ramfswrap fs1 (ramfswrap-mtok m) o) (res/Err (leg4-hal-err->fs-err o))))
+        (let ((w0 (sfl/ramfs-write-begin (ramfswrap-fs m) (ramfswrap-mtok m) off data)))
+          (match (sfl/ramfsres-out w0)
+            ((ht/DevOk (ht/DvInt wseq) _)
+             (let* ((fs1 (sfl/ramfs-fail-pending-write (sfl/ramfsres-fs w0) wseq t))
+                    (indet-ok (leg4-ramfs-has-indet-write-p (sfl/ramfs-pending fs1) wseq))
+                    (o (if indet-ok (hc/hal-err 3 "ERR_IO" 0) (hc/hal-err 1 "ERR_STATE" 0))))
+               (cons (make-ramfswrap fs1 (ramfswrap-mtok m) o) (res/Err (leg4-hal-err->fs-err o)))))
+            (e (cons (make-ramfswrap (sfl/ramfsres-fs w0) (ramfswrap-mtok m) e)
+                     (res/Err (leg4-hal-err->fs-err e))))))
         (let* ((tok (if (fx= fault-mode 2) 999 (ramfswrap-mtok m)))
                (r (sfl/ramfs-write (ramfswrap-fs m) tok off data))
                (o (sfl/ramfsres-out r)))
@@ -1724,7 +1767,10 @@
          ;; Successful erase driven through fsl/os-fs-erase-blocks-range on mounted FsBackend!
          (b0-blank (sfl/ramfs-is-range-blank (ramfswrap-fs w-comm) 0 4096))
          (b25-blank (sfl/ramfs-is-range-blank (ramfswrap-fs w-comm) (fx* 25 4096) 4096))
-         (w25-f (car ((fsw/fsbackend-flush be) (car ((fsw/fsbackend-write-slice be) w-comm (fx* 25 4096) (repeat-byte 66 512))))))
+         (w25-wr ((fsw/fsbackend-write-slice be) w-comm (fx* 25 4096) (repeat-byte 66 512)))
+         (w25-fl ((fsw/fsbackend-flush be) (car w25-wr)))
+         (w25-f (car w25-fl))
+         (rd25-pre ((fsw/fsbackend-read-slice be) w25-f (fx* 25 4096) 4096))
          (er25 (fsl/os-fs-erase-blocks-range be w25-f 25 26 nil))
          (rd25 ((fsw/fsbackend-read-slice be) (at er25 0) (fx* 25 4096) 4096)))
     (list
@@ -1757,10 +1803,15 @@
                  ((ht/DevErrIndeterminate _ _) t) (_ nil))
                (fx= (fsw/fsoutcome-kind o-iwr) (fsw/FS-OUTCOME-INDETERMINATE))
                (fss/os-fs-store-quarantined-p (fsw/fsoutcome-store o-iwr))
+               (leg4-ramfs-has-indet-write-p (sfl/ramfs-pending (ramfswrap-fs (fss/fsstore-media (fsw/fsoutcome-store o-iwr)))) -1)
                (match (ramfswrap-last-out (fss/fsstore-media (fsw/fsoutcome-store o-iwr)))
                  ((ht/DevErrIndeterminate _ _) t) (_ nil))))
       (ck "alienfs+ramfs: AlienFS os-fs-erase-blocks-range restores dirty blk 25 to all-0xFF blank"
-          (and (not b0-blank) b25-blank (res/ok-p (at er25 2)) (at er25 1)
+          (and (not b0-blank) b25-blank
+               (res/ok-p (cdr w25-wr)) (res/ok-p (cdr w25-fl))
+               (not (sfl/ramfs-is-range-blank (ramfswrap-fs w25-f) (fx* 25 4096) 4096))
+               (res/ok-p rd25-pre) (fx= (byte (res/ok-val rd25-pre) 0) 66)
+               (res/ok-p (at er25 2)) (at er25 1)
                (sfl/ramfs-is-range-blank (ramfswrap-fs (at er25 0)) (fx* 25 4096) 4096)
                (res/ok-p rd25) (all-ff-p (res/ok-val rd25) 0 4096))))))
 
@@ -2154,8 +2205,10 @@
                                               (fss/fsstore-domains st-comm) nil nil nil 4096)))
          (o-iwr (fsc/os-fs-create-space st-iwr 1 "iwr-sp" 3 0 nil nil 65536 0 32 4 16384 4096))
          ;; Successful two-phase erase driven through AlienFS fsl/os-fs-erase-blocks-range on dirty block 25!
-         (w25-d (car (leg4-nvme-write-lbas w-live (fx* 25 8) (repeat-byte 66 512) nil)))
-         (w25-f (car (leg4-nvme-flush w25-d nil)))
+         (w25-wr (leg4-nvme-write-lbas w-live (fx* 25 8) (repeat-byte 66 512) nil))
+         (w25-fl (leg4-nvme-flush (car w25-wr) nil))
+         (w25-f (car w25-fl))
+         (rd25-pre (leg4-nvme-read-lbas-drv w25-f (fx* 25 8) 8 ""))
          (er25 (fsl/os-fs-erase-blocks-range be w25-f 25 26 nil))
          (rd25 (leg4-nvme-read-lbas-drv (at er25 0) (fx* 25 8) 8 "")))
     (list
@@ -2190,7 +2243,10 @@
                (match (nvmefswrap-last-out (fss/fsstore-media (fsw/fsoutcome-store o-iwr)))
                  ((ht/DevErrIndeterminate _ _) t) (_ nil))))
       (ck "alienfs+nvme: AlienFS os-fs-erase-blocks-range + verify-read restores dirty blk 25 to all-0xFF blank"
-          (and (res/ok-p (at er25 2)) (at er25 1) (res/ok-p rd25)
+          (and (res/ok-p (cdr w25-wr)) (res/ok-p (cdr w25-fl))
+               (res/ok-p rd25-pre) (fx= (byte (res/ok-val rd25-pre) 0) 66)
+               (not (nvme/nvme-fs-is-range-blank-p (nvmefswrap-fs w25-f) 25 (res/ok-val rd25-pre)))
+               (res/ok-p (at er25 2)) (at er25 1) (res/ok-p rd25)
                (all-ff-p (res/ok-val rd25) 0 4096)
                (nvme/nvme-fs-is-range-blank-p (nvmefswrap-fs (at er25 0)) 25 (res/ok-val rd25)))))))
 
