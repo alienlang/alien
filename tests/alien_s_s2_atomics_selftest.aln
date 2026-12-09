@@ -652,7 +652,7 @@
          (m-x64 (xa-s2-lower-and-verify rs "x86-64"))
          (fns-a64 (xa-air-mod-funcs m-a64))
          (smir-a64 (xa-dump-air-a64-fns-loop fns-a64 lbls (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil)))
-         (_ (write-file (cat dir "/s2_a64.mir") (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir-a64 ")\n")))
+         (_ (write-file (cat dir "/s2_a64.mir") (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) smir-a64 ")\n")))
          (fns-x64 (xa-air-mod-funcs m-x64))
          (fset (xa-s2-fn-name-set fns-x64 (map)))
          (dm (xa-be-x64-build-data-map-loop (xa-air-mod-data m-x64) (map)))

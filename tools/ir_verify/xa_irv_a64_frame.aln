@@ -45,12 +45,13 @@
 ;; `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
 ;; or 0 otherwise.
 (def xav-t2-fn-in-bytes (fent lmod) -> i64
-  (if (or (null lmod) (not (and (pairp fent) (fx= (xav-list-len fent) 7))))
-    0
-    (let ((t2 (xav-t2-find-section (nth 6 fent))))
-      (if (and (pairp t2) (fx= (xav-list-len t2) 7) (fixnump (nth 3 t2)) (fx> (nth 3 t2) 0) (fx<= (nth 3 t2) 4096))
-        (fx* 8 (nth 3 t2))
-        0))))
+  (let ((raw-lmod (xav-a64-csp-raw-lmod lmod)))
+    (if (or (null raw-lmod) (not (and (pairp fent) (fx= (xav-list-len fent) 7))))
+      0
+      (let ((t2 (xav-t2-find-section (nth 6 fent))))
+        (if (and (pairp t2) (fx= (xav-list-len t2) 7) (fixnump (nth 3 t2)) (fx> (nth 3 t2) 0) (fx<= (nth 3 t2) 4096))
+          (fx* 8 (nth 3 t2))
+          0)))))
 
 ;; Build `fn-name -> t2-in-bytes` map across MIR entries `fents` when `lmod` is present (empty map otherwise).
 (def xav-t2-in-bytes-map (fents lmod acc)
