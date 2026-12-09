@@ -333,6 +333,8 @@ xa_be_a64_rt_data_globals_base_core() ->
         [u64, 0],
         [lbl, "rt_nur_rsv_end"],
         [u64, 0],
+        [lbl, "rt_arena_epoch_gen"],
+        [u64, 0],
         [lbl, "rt_const_frozen"],
         [u64, 0],
         [lbl, "rt_perm_lock"],

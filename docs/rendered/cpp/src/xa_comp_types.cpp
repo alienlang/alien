@@ -2423,7 +2423,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return int64_t{1};
     }
-  } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy")) {
+  } else if (al_equal(argc, int64_t{5}) && al_truthy(xa_str_in(hn, "u8-vec-copy", "u8-vec-eq-range"))) {
     if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{2})) {
       return "u8-vec";
     } else {

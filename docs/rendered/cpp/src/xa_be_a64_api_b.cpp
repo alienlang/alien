@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2029,9 +2029,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 /// if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
-[[nodiscard]] AlVal xa_be_a64_ccsw_solve_cold_lives(auto rest, auto cs_mask, auto cs_off_m, auto cold_lbl_m, auto call_use_m) {
+[[nodiscard]] AlVal xa_be_a64_ccsw_solve_cold_lives(auto rest, auto cs_mask, auto cs_off_m, auto cold_lbl_m, auto call_use_m, auto raw_mv_p) {
   const auto ir_m = xa_be_a64_rcs_mask_sr(rest, cs_off_m, nullptr);
-  const auto sp = xa_be_a64_rcs_split_blks(
+  const auto sp = xa_be_a64_rcs_split_blks_ex(
     ir_m,
     int64_t{0},
     nullptr,
@@ -2041,6 +2041,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     int64_t{0},
     cs_mask,
     call_use_m,
+    raw_mv_p,
     AlMap{},
     nullptr
   );
@@ -2366,7 +2367,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 /// stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
 /// GPRs on the hot path, and materialize counted GC-safe bridge frames strictly inside each cold call block.
-[[nodiscard]] AlVal xa_be_a64_cold_call_sw(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_use_m, auto cmod) {
+[[nodiscard]] AlVal xa_be_a64_cold_call_sw_ex(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_use_m, auto raw_mv_p, auto cmod) {
   if (al_is_null(ir) ||
     al_truthy(xa_be_a64_fr_frameless_p(fr)) ||
     (!al_is_null(xa_be_a64_fr_prof_fid(fr))) ||
@@ -2451,7 +2452,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             const auto cs_off_m = al_nth(int64_t{1}, sb);
             const auto cs_mask = (all_mask & int64_t{66584576});
             const auto cold_lbl_m = xa_be_a64_ccsw_cold_lbl_set(items, AlMap{});
-            const auto cold_live_m = xa_be_a64_ccsw_solve_cold_lives(rest, cs_mask, cs_off_m, cold_lbl_m, call_use_m);
+            const auto cold_live_m = xa_be_a64_ccsw_solve_cold_lives(
+              rest,
+              cs_mask,
+              cs_off_m,
+              cold_lbl_m,
+              call_use_m,
+              raw_mv_p
+            );
             if (al_is_null(cold_live_m)) {
               return ir;
             } else {
@@ -2475,6 +2483,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }
   }
+}
+
+/// Legacy wrapper for `xa-be-a64-cold-call-sw-ex` (`raw-mv-p = nil`).
+[[nodiscard]] AlVal xa_be_a64_cold_call_sw(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_use_m, auto cmod) {
+  return xa_be_a64_cold_call_sw_ex(
+    ir,
+    fr,
+    clo_self_vids,
+    has_fp_get_p,
+    call_use_m,
+    nullptr,
+    cmod
+  );
 }
 
 /// Early-exit AArch64 prologue shrink-wrapping: hoists pure entry checks, temp-renamed checks (`x10..x15, x8`),
@@ -2965,6 +2986,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+/// `raw-mv` functions omit `[x28+224]` clears on `ret`, so they never enter `sv-m`.
 [[nodiscard]] AlVal xa_be_a64_sv_init_loop(auto funcs, auto fn_lbl_map, auto sv_m, auto deps) {
   if (al_is_null(funcs)) {
     return al_cons(sv_m, deps);
@@ -2972,7 +2994,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto fn = al_head(funcs);
     const auto blks = xa_air_fn_blocks(fn);
     const auto flbl = xa_be_a64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map);
-    const auto sr = xa_be_a64_sv_scan_blks(blks, int64_t{0}, xa_air_v_nblks(blks), fn_lbl_map, nullptr);
+    const auto sr = al_if(al_truthy(xa_air_int_fn_raw_mv_p(fn)), [&]() { return al_cons(nullptr, nullptr); }, [&]() { return xa_be_a64_sv_scan_blks(blks, int64_t{0}, xa_air_v_nblks(blks), fn_lbl_map, nullptr); });
     if (al_truthy(al_head(sr))) {
       return xa_be_a64_sv_init_loop(
         al_tail(funcs),
@@ -4845,8 +4867,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`movz 0` elision, `subs-i`, and bottom-tested loop rotation).
 // local
-[[nodiscard]] AlVal xa_be_a64_post_peep(auto ir, auto call_use_m, auto single_ret_p) {
-  const auto sp = xa_be_a64_peep_split_blks(
+[[nodiscard]] AlVal xa_be_a64_post_peep(auto ir, auto call_use_m, auto single_ret_p, auto raw_mv_p) {
+  const auto sp = xa_be_a64_peep_split_blks_ex(
     ir,
     int64_t{0},
     nullptr,
@@ -4857,6 +4879,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     int64_t{477630463},
     int64_t{477626369},
     call_use_m,
+    raw_mv_p,
     nullptr,
     AlMap{},
     nullptr
@@ -5503,14 +5526,40 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }();
     const auto isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+    const auto raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn);
     const auto ir_pre = al_if(al_truthy(isr_p), [&]() { return al_head(em); }, [&]() { return xa_be_a64_peep_pre(al_head(em)); });
-    const auto ir_peep = al_if(al_truthy(isr_p), [&]() { return ir_pre; }, [&]() { return xa_be_a64_peephole_core_sv(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m); });
-    const auto ir_tco = al_if(al_truthy(isr_p), [&]() { return ir_peep; }, [&]() { return xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m); });
-    const auto ir_rcs = al_if(al_truthy(isr_p), [&]() { return ir_tco; }, [&]() { return xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m); });
+    const auto ir_peep = al_if(al_truthy(isr_p), [&]() { return ir_pre; }, [&]() { return xa_be_a64_peephole_core_sv_ex(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p); });
+    const auto ir_tco = al_if((al_truthy(isr_p) || al_truthy(raw_mv_p)), [&]() { return ir_peep; }, [&]() { return xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m); });
+    const auto ir_rcs = al_if(al_truthy(isr_p), [&]() { return ir_tco; }, [&]() { return xa_be_a64_remap_callee_saved_ex(ir_tco, fr, clo_self_vids, has_fp, call_use_m, raw_mv_p); });
     const auto ir_dss = al_if(al_truthy(isr_p), [&]() { return ir_rcs; }, [&]() { return xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp); });
     const auto ir_trim = xa_be_a64_trim_frame(ir_dss, fr);
-    const auto ir_ccsw = al_if(al_truthy(isr_p), [&]() { return ir_trim; }, [&]() { return xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, al_tail(em)); });
-    const auto sw_res = al_if(al_truthy(isr_p), [&]() { return al_cons(ir_ccsw, al_tail(em)); }, [&]() { return xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, al_tail(em)); });
+    const auto ir_ccsw = [&]() -> AlVal {
+      if (al_truthy(isr_p)) {
+        return ir_trim;
+      } else {
+        return xa_be_a64_cold_call_sw_ex(
+          ir_trim,
+          fr,
+          clo_self_vids,
+          has_fp,
+          call_use_m,
+          raw_mv_p,
+          al_tail(em)
+        );
+      }
+    }();
+    const auto sw_res = [&]() -> AlVal {
+      if (al_truthy(isr_p) ||
+        (al_truthy(raw_mv_p) &&
+          al_truthy(xa_be_a64_ir_has_exact_op_p(
+            ir_ccsw,
+            sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224})
+          )))) {
+        return al_cons(ir_ccsw, al_tail(em));
+      } else {
+        return xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, al_tail(em));
+      }
+    }();
     const auto ir_scm = xa_be_a64_peep_sink_cold_mov(al_head(sw_res));
     const auto ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm);
     const auto has_vol = xa_be_a64_fn_has_vol_p(blks, int64_t{0}, nblks);
@@ -5522,14 +5571,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       no_tc_p,
       [&]() -> AlVal {
         return al_and(
-          (xa_list_len(xa_air_fn_rets(air_l_fn)) <= int64_t{1}),
+          (!al_truthy(raw_mv_p)),
           [&]() -> AlVal {
-            return xa_be_a64_no_mv_fwd_blks_p(blks, int64_t{0}, nblks);
+            return al_and(
+              (xa_list_len(xa_air_fn_rets(air_l_fn)) <= int64_t{1}),
+              [&]() -> AlVal {
+                return xa_be_a64_no_mv_fwd_blks_p(blks, int64_t{0}, nblks);
+              }
+            );
           }
         );
       }
     );
-    const auto ir_pp = al_if(al_truthy(isr_p), [&]() { return ir_relo; }, [&]() { return xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p); });
+    const auto ir_pp = al_if(al_truthy(isr_p), [&]() { return ir_relo; }, [&]() { return xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p); });
     const auto new_cmod = al_tail(sw_res);
     const auto n_gc_slots = xa_be_a64_fr_n_tot(fr);
     const auto tot_bytes = xa_be_a64_fr_tot_below(fr);

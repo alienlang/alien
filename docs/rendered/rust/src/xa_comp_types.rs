@@ -1636,7 +1636,7 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
-    } else if ((argc == 5) && (hn == "u8-vec-copy")) {
+    } else if ((argc == 5) && al_truthy(&(xa_str_in(hn, "u8-vec-copy", "u8-vec-eq-range")))) {
         if ((idx == 0) || (idx == 2)) {
             "u8-vec"
         } else {

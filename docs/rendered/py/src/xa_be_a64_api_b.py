@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1030,9 +1030,22 @@ def xa_be_a64_ccsw_assign(cs_list, ec_al, rest_mask, used_m, remap_m):
 
 # Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 # if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
-def xa_be_a64_ccsw_solve_cold_lives(rest, cs_mask, cs_off_m, cold_lbl_m, call_use_m):
+def xa_be_a64_ccsw_solve_cold_lives(rest, cs_mask, cs_off_m, cold_lbl_m, call_use_m, raw_mv_p):
     ir_m = xa_be_a64_rcs_mask_sr(rest, cs_off_m, None)
-    sp = xa_be_a64_rcs_split_blks(ir_m, 0, None, None, None, 0, 0, cs_mask, call_use_m, {}, None)
+    sp = xa_be_a64_rcs_split_blks_ex(
+        ir_m,
+        0,
+        None,
+        None,
+        None,
+        0,
+        0,
+        cs_mask,
+        call_use_m,
+        raw_mv_p,
+        {},
+        None
+    )
     rev_blks = head(sp)
     lbl_m = tail(sp)
     if (rev_blks is None):
@@ -1235,7 +1248,7 @@ def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, co
 # (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 # stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
 # GPRs on the hot path, and materialize counted GC-safe bridge frames strictly inside each cold call block.
-def xa_be_a64_cold_call_sw(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, cmod):
+def xa_be_a64_cold_call_sw_ex(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, raw_mv_p, cmod):
     if ((ir is None) or
         al_truthy(xa_be_a64_fr_frameless_p(fr)) or
         (not (xa_be_a64_fr_prof_fid(fr) is None)) or
@@ -1291,7 +1304,7 @@ def xa_be_a64_cold_call_sw(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, cmod
                         cs_off_m = nth(1, sb)
                         cs_mask = (all_mask & 66584576)
                         cold_lbl_m = xa_be_a64_ccsw_cold_lbl_set(items, {})
-                        cold_live_m = xa_be_a64_ccsw_solve_cold_lives(rest, cs_mask, cs_off_m, cold_lbl_m, call_use_m)
+                        cold_live_m = xa_be_a64_ccsw_solve_cold_lives(rest, cs_mask, cs_off_m, cold_lbl_m, call_use_m, raw_mv_p)
                         if (cold_live_m is None):
                             return ir
                         else:
@@ -1299,6 +1312,10 @@ def xa_be_a64_cold_call_sw(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, cmod
                                 pre_pro,
                                 xa_be_a64_ccsw_emit_items(items, fr, pro, None, cs_gc, cs_raw, remap_m, cold_live_m, None)
                             )
+
+# Legacy wrapper for `xa-be-a64-cold-call-sw-ex` (`raw-mv-p = nil`).
+def xa_be_a64_cold_call_sw(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, cmod):
+    return xa_be_a64_cold_call_sw_ex(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, None, cmod)
 
 # Early-exit AArch64 prologue shrink-wrapping: hoists pure entry checks, temp-renamed checks (`x10..x15, x8`),
 # framed-target prefix branches, direct/1-hop-split/2-way/inverted-split early exits, and pure entry loops above
@@ -1615,6 +1632,7 @@ def xa_be_a64_sv_scan_blks(blks, i, n, fn_lbl_map, deps):
                 return xa_be_a64_sv_scan_blks(blks, al_wrap((i + 1)), n, fn_lbl_map, deps)
 
 # Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+# `raw-mv` functions omit `[x28+224]` clears on `ret`, so they never enter `sv-m`.
 def xa_be_a64_sv_init_loop(funcs, fn_lbl_map, sv_m, deps):
     if (funcs is None):
         return cons(sv_m, deps)
@@ -1622,7 +1640,11 @@ def xa_be_a64_sv_init_loop(funcs, fn_lbl_map, sv_m, deps):
         fn = head(funcs)
         blks = xa_air_fn_blocks(fn)
         flbl = xa_be_a64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map)
-        sr = xa_be_a64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
+        sr = (
+            cons(None, None)
+            if al_truthy(xa_air_int_fn_raw_mv_p(fn))
+            else xa_be_a64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
+        )
         if al_truthy(head(sr)):
             return xa_be_a64_sv_init_loop(tail(funcs), fn_lbl_map, map_put(sv_m, flbl, True), (deps if (tail(sr) is None) else cons(cons(flbl, tail(sr)), deps)))
         else:
@@ -2977,8 +2999,8 @@ def xa_be_a64_pp_fix_ret_live(rblks, acc):
 
 # Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`movz 0` elision, `subs-i`, and bottom-tested loop rotation).
 # local
-def xa_be_a64_post_peep(ir, call_use_m, single_ret_p):
-    sp = xa_be_a64_peep_split_blks(
+def xa_be_a64_post_peep(ir, call_use_m, single_ret_p, raw_mv_p):
+    sp = xa_be_a64_peep_split_blks_ex(
         ir,
         0,
         None,
@@ -2989,6 +3011,7 @@ def xa_be_a64_post_peep(ir, call_use_m, single_ret_p):
         477630463,
         477626369,
         call_use_m,
+        raw_mv_p,
         None,
         {},
         None
@@ -3362,28 +3385,35 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         em = (xa_be_a64_ev_strip_em(ev_p, emr) if al_truthy(need_retry) else em0)
         safe_slot_min = (0 if al_truthy(has_fp) else (xa_be_a64_fr_tmp3(fr) if (xa_be_a64_fr_alloca_base(fr) < 0) else -1000000000))
         isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+        raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn)
         ir_pre = (head(em) if al_truthy(isr_p) else xa_be_a64_peep_pre(head(em)))
         ir_peep = (
             ir_pre
             if al_truthy(isr_p)
-            else xa_be_a64_peephole_core_sv(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m)
+            else xa_be_a64_peephole_core_sv_ex(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p)
         )
-        ir_tco = (ir_peep if al_truthy(isr_p) else xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m))
+        ir_tco = (
+            ir_peep
+            if (al_truthy(isr_p) or al_truthy(raw_mv_p))
+            else xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m)
+        )
         ir_rcs = (
             ir_tco
             if al_truthy(isr_p)
-            else xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
+            else xa_be_a64_remap_callee_saved_ex(ir_tco, fr, clo_self_vids, has_fp, call_use_m, raw_mv_p)
         )
         ir_dss = (ir_rcs if al_truthy(isr_p) else xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp))
         ir_trim = xa_be_a64_trim_frame(ir_dss, fr)
         ir_ccsw = (
             ir_trim
             if al_truthy(isr_p)
-            else xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
+            else xa_be_a64_cold_call_sw_ex(ir_trim, fr, clo_self_vids, has_fp, call_use_m, raw_mv_p, tail(em))
         )
         sw_res = (
             cons(ir_ccsw, tail(em))
-            if al_truthy(isr_p)
+            if (al_truthy(isr_p) or
+                (al_truthy(raw_mv_p) and
+                    al_truthy(xa_be_a64_ir_has_exact_op_p(ir_ccsw, [sym("str-x"), 31, 28, 224]))))
             else xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
         )
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
@@ -3395,14 +3425,22 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc")
         single_ret_p = (
             (
-                xa_be_a64_no_mv_fwd_blks_p(blks, 0, nblks)
-                if (xa_list_len(xa_air_fn_rets(air_l_fn)) <= 1)
+                (
+                    xa_be_a64_no_mv_fwd_blks_p(blks, 0, nblks)
+                    if (xa_list_len(xa_air_fn_rets(air_l_fn)) <= 1)
+                    else None
+                )
+                if (not al_truthy(raw_mv_p))
                 else None
             )
             if al_truthy(no_tc_p)
             else None
         )
-        ir_pp = (ir_relo if al_truthy(isr_p) else xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p))
+        ir_pp = (
+            ir_relo
+            if al_truthy(isr_p)
+            else xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p)
+        )
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
         tot_bytes = xa_be_a64_fr_tot_below(fr)

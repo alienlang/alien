@@ -2767,6 +2767,12 @@ pub fn xaire_tc_slot_info(name: String) -> XaaeAnyList {
         vec![65488, None]
     } else if (name == "arena-depth") {
         vec![65496, None]
+    } else if (name == "arena-epoch") {
+        vec![70112, None]
+    } else if (name == "arena-epoch-gen") {
+        vec![70120, None]
+    } else if (name == "arena-epochs") {
+        vec![72192, None]
     } else if (name == "errbuf") {
         vec![65536, None]
     } else if (name == "efw") {
@@ -2806,6 +2812,8 @@ pub fn xaire_tc_slot_qwords(name: String) -> i64 {
         6836
     } else if (name == "arena-stack") {
         256
+    } else if (name == "arena-epochs") {
+        64
     } else if (name == "errbuf") {
         128
     } else if (name == "efw") {

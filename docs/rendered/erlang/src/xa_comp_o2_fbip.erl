@@ -1026,7 +1026,25 @@ xa_o2_vlin_safe_read_push(Hn, Args, Active, Shad, Funs, Rem) ->
                         (Hn =:= "u8-vec-find") andalso
                         al_truthy(xa_o2_is_var_p(al_car(Args), Active))) of
                         true -> [true | [[al_nth(1, Args), nil, Active, Shad] | al_cons([al_nth(2, Args), nil, Active, Shad], Rem)]];
-                        false -> nil
+                        false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-eq-range")) of
+                            true -> A0_1 = al_car(Args),
+                            A2 = al_nth(2, Args),
+                            O1 = [al_nth(1, Args), nil, Active, Shad],
+                            O3 = [al_nth(3, Args), nil, Active, Shad],
+                            O4 = [al_nth(4, Args), nil, Active, Shad],
+                            Base = [O1 | [O3 | al_cons(O4, Rem)]],
+                            case al_truthy(xa_o2_is_var_p(A0_1, Active)) of
+                                true -> case al_truthy(xa_o2_is_var_p(A2, Active)) of
+                                    true -> al_cons(true, Base);
+                                    false -> [true | al_cons([A2, nil, Active, Shad], Base)]
+                                end;
+                                false -> case al_truthy(xa_o2_is_var_p(A2, Active)) of
+                                    true -> [true | al_cons([A0_1, nil, Active, Shad], Base)];
+                                    false -> nil
+                                end
+                            end;
+                            false -> nil
+                        end
                     end
                 end
             end

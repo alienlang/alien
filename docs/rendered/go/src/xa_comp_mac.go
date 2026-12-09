@@ -1952,6 +1952,8 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"}
 	} else if alEqual(name, "u8-vec-fill") {
 		return []any{4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"}
+	} else if alEqual(name, "u8-vec-eq-range") {
+		return []any{5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -4412,6 +4414,8 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 		} else {
 			return 0
 		}
+	} else if (alEqual(argc, 5) && alEqual(hname, "u8-vec-eq-range")) {
+		return "bool"
 	} else {
 		return 0
 	}

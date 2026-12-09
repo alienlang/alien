@@ -305,35 +305,43 @@ def xav_amir_may_write_slot_p(ins: list[Any], off: int) -> bool:
                         if al_num_eq(op, 55)
                         else (
                             True
-                            if al_num_eq(op, 72)
+                            if al_num_eq(op, 243)
                             else (
                                 True
-                                if al_num_eq(op, 73)
+                                if al_num_eq(op, 244)
                                 else (
                                     True
-                                    if al_num_eq(op, 74)
+                                    if al_num_eq(op, 72)
                                     else (
                                         True
-                                        if (not al_num_eq((xav_gpr_write_superset(ins) & 32), 0))
+                                        if al_num_eq(op, 73)
                                         else (
-                                            lambda mk, b, d, w:
-                                                (
-                                                    al_bool(al_num_eq(mk, 7)) or
-                                                    (
-                                                        (al_bool(al_num_eq(mk, 3)) or (al_bool(al_num_eq(mk, 4)) or al_bool(al_num_eq(mk, 5)))) and
+                                            True
+                                            if al_num_eq(op, 74)
+                                            else (
+                                                True
+                                                if (not al_num_eq((xav_gpr_write_superset(ins) & 32), 0))
+                                                else (
+                                                    lambda mk, b, d, w:
                                                         (
-                                                            al_bool((not al_equal(b, 5))) or
+                                                            al_bool(al_num_eq(mk, 7)) or
                                                             (
-                                                                al_bool((not al_truthy(fixnump(d)))) or
+                                                                (al_bool(al_num_eq(mk, 3)) or (al_bool(al_num_eq(mk, 4)) or al_bool(al_num_eq(mk, 5)))) and
                                                                 (
-                                                                    al_bool((not al_truthy(fixnump(w)))) or
-                                                                    (al_bool((d < al_wrap((off + 8)))) and al_bool((off < al_wrap((d + w)))))
+                                                                    al_bool((not al_equal(b, 5))) or
+                                                                    (
+                                                                        al_bool((not al_truthy(fixnump(d)))) or
+                                                                        (
+                                                                            al_bool((not al_truthy(fixnump(w)))) or
+                                                                            (al_bool((d < al_wrap((off + 8)))) and al_bool((off < al_wrap((d + w)))))
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )
-                                                    )
-                                                )
-                                        )(*(xav_amir_mem_info(ins)))
+                                                )(*(xav_amir_mem_info(ins)))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -431,6 +439,8 @@ def xav_amir_trap_leaf_blk_p(imap: XaiInstVec, idx: int, end: int, saw_trap: boo
             al_num_eq(op, 53) or
             al_num_eq(op, 54) or
             al_num_eq(op, 55) or
+            al_num_eq(op, 243) or
+            al_num_eq(op, 244) or
             al_num_eq(op, 148)):
             return None
         elif (al_num_eq(op, 1) and (al_equal(xav_i2(ins), 4) or al_equal(xav_i2(ins), 5))):
@@ -650,6 +660,8 @@ def xav_amir_isr_slot_ok_p(imap: XaiInstVec, i: int, n: int, save_idx: int, slot
             al_num_eq(op, 53) or
             al_num_eq(op, 54) or
             al_num_eq(op, 55) or
+            al_num_eq(op, 243) or
+            al_num_eq(op, 244) or
             al_num_eq(op, 59) or
             al_num_eq(op, 60) or
             al_num_eq(op, 103) or
@@ -741,6 +753,8 @@ def xav_amir_tsv_ins_ok_p(imap: XaiInstVec, i: int, si: int, off: int, r: int, l
     if (al_num_eq(op, 53) or
         al_num_eq(op, 54) or
         al_num_eq(op, 55) or
+        al_num_eq(op, 243) or
+        al_num_eq(op, 244) or
         al_num_eq(op, 72) or
         al_num_eq(op, 73) or
         al_num_eq(op, 74)):
@@ -2180,6 +2194,8 @@ def xav_env_x_read(ins: list[Any], op: int, s: list[Any], ext: int, rm: int, wm:
             al_num_eq(op, 71) or
             al_num_eq(op, 54) or
             al_num_eq(op, 55) or
+            al_num_eq(op, 243) or
+            al_num_eq(op, 244) or
             (not al_num_eq(xw, 0)))):
         return (s, xav_env_unbounded())
     elif (mk >= 1):
@@ -3446,6 +3462,8 @@ def xav_amir_ipra_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l
         if (al_num_eq(op, 53) or
             al_num_eq(op, 54) or
             al_num_eq(op, 55) or
+            al_num_eq(op, 243) or
+            al_num_eq(op, 244) or
             al_num_eq(op, 59) or
             al_num_eq(op, 70) or
             al_num_eq(op, 71) or

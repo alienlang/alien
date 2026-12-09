@@ -3521,12 +3521,12 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 242) or
+            (op > 244) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..242 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..244 at #" + str(idx)), errs)
         elif al_num_eq(op, 191):
             if ((tail(ins) is None) or
                 ((tail(tail(ins)) is None) and
@@ -3743,7 +3743,10 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return errs
         else:
             return cons(("invalid rdrand/rdseed operand at #" + str(idx)), errs)
-    elif (((op >= 227) and (op <= 234)) or al_num_eq(op, 237)):
+    elif (((op >= 227) and (op <= 234)) or
+        al_num_eq(op, 237) or
+        al_num_eq(op, 243) or
+        al_num_eq(op, 244)):
         if (al_truthy(xa_proper_list_p(ins)) and al_num_eq(xa_list_len(ins), 1)):
             return errs
         else:

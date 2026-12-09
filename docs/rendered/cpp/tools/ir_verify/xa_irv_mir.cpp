@@ -1278,12 +1278,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{242}) ||
+      (op > int64_t{244}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..242: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..244: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -2827,7 +2827,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{242}) ||
+      (op > int64_t{244}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
@@ -2839,6 +2839,8 @@ template <typename V = AlVal>
         if ((op == int64_t{53}) ||
           (op == int64_t{54}) ||
           (op == int64_t{55}) ||
+          (op == int64_t{243}) ||
+          (op == int64_t{244}) ||
           (op == int64_t{59}) ||
           (op == int64_t{177}) ||
           (op == int64_t{178})) {
@@ -4512,6 +4514,11 @@ template <typename V = AlVal>
       {
         return xav_i1(ins);
       }
+      case int64_t{243}:
+      case int64_t{244}:
+      {
+        return int64_t{0};
+      }
       default: break;
     }
   }
@@ -4860,6 +4867,23 @@ template <typename V = AlVal>
         } else if ((al_len(fpm) > int64_t{0}) &&
           (!((al_map_get_or(fpm, int64_t{37}, int64_t{0}) & int64_t{64}) == int64_t{0}))) {
           return "rep movs reads through a rip-relative label address in rsi";
+        } else {
+          return "";
+        }
+      }
+      case int64_t{243}:
+      case int64_t{244}:
+      {
+        if (!((xav_fp_mask(fpm) & int64_t{128}) == int64_t{0})) {
+          return "rep stos through a frame-derived rdi";
+        } else if (al_truthy(xav_tc_any_p(fpm, int64_t{128}, int64_t{0}))) {
+          return "rep stos through a thread-context rdi";
+        } else if ((al_len(fpm) > int64_t{0}) &&
+          (!((al_map_get_or(fpm, int64_t{36}, int64_t{0}) & int64_t{128}) == int64_t{0}))) {
+          return "rep stos through a local code label or jump-table rdi";
+        } else if ((al_len(fpm) > int64_t{0}) &&
+          (!((al_map_get_or(fpm, int64_t{37}, int64_t{0}) & int64_t{128}) == int64_t{0}))) {
+          return "rep stos writes through a rip-relative label address in rdi";
         } else {
           return "";
         }

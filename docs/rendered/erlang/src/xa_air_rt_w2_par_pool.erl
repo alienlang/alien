@@ -53,13 +53,20 @@ xa_air_rt_w2p_pool_part_01() ->
                         [tc, i64, ['tc-load', base]],
                         [cd, i64, ['if', ['u>', d, 64], 64, d]],
                         [nb, i64, [shl, cd, 5]],
-                        [sbuf, i64, ['ptr->i64', [alloca, 2048]]],
+                        [sbuf, i64, ['ptr->i64', [alloca, 2560]]],
                         [abase, i64, ['tc-load', 'arena-base']],
+                        [aep, i64, ['tc-load', 'arena-epoch']],
                         [ep0, i64, ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']]]
                     ],
                     [memcpy, ['i64->ptr', sbuf], ['i64->ptr', ['+', tc, 63424]], nb],
+                    [
+                        'if',
+                        ['>', cd, 1],
+                        [memcpy, ['i64->ptr', ['+', sbuf, 2048]], ['i64->ptr', ['+', tc, 72192]], [shl, cd, 3]]
+                    ],
                     ['tc-store', 'arena-depth', 0],
                     ['tc-store', 'arena-base', 0],
+                    ['tc-store', 'arena-epoch', 0],
                     [
                         'let',
                         [
@@ -75,7 +82,13 @@ xa_air_rt_w2p_pool_part_01() ->
                             ]
                         ],
                         [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', sbuf], nb],
+                        [
+                            'if',
+                            ['>', cd, 1],
+                            [memcpy, ['i64->ptr', ['+', tc, 72192]], ['i64->ptr', ['+', sbuf, 2048]], [shl, cd, 3]]
+                        ],
                         ['tc-store', 'arena-depth', cd],
+                        ['tc-store', 'arena-epoch', aep],
                         [
                             'if',
                             ['!=', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], ep0],
@@ -1274,6 +1287,7 @@ xa_air_rt_w2p_pool_part_08() ->
                     [store, i64, sb, 2360, [load, i64, ['i64->ptr', ['+', tc, 69784]], 0]],
                     [store, i64, sb, 2368, [load, i64, ['i64->ptr', ['+', tc, 69792]], 0]],
                     [store, i64, sb, 2376, is_nest],
+                    [store, i64, sb, 2384, ['tc-load', 'arena-epoch']],
                     [
                         'let',
                         [[ad, i64, ['tc-load', 'arena-depth']]],
@@ -1283,7 +1297,12 @@ xa_air_rt_w2p_pool_part_08() ->
                             [
                                 'let',
                                 [[cad, i64, ['if', ['>', ad, 64], 64, ad]]],
-                                [memcpy, ['i64->ptr', ['+', save_buf, 256]], ['i64->ptr', ['+', tc, 63424]], [shl, cad, 5]]
+                                [memcpy, ['i64->ptr', ['+', save_buf, 256]], ['i64->ptr', ['+', tc, 63424]], [shl, cad, 5]],
+                                [
+                                    'if',
+                                    ['>', cad, 1],
+                                    [memcpy, ['i64->ptr', ['+', save_buf, 2392]], ['i64->ptr', ['+', tc, 72192]], [shl, cad, 3]]
+                                ]
                             ]
                         ]
                     ],
@@ -1306,6 +1325,7 @@ xa_air_rt_w2p_pool_part_08() ->
                         ['tc-store', 'semi-size', [load, i64, scp, 64]],
                         ['tc-store', 'arena-base', 0],
                         ['tc-store', 'arena-depth', 0],
+                        ['tc-store', 'arena-epoch', 0],
                         ['tc-store', 'non-main', 2],
                         ['tc-store', sandbox, 0],
                         [store, i64, ['i64->ptr', ['+', tc, 69632]], 0, save_buf],
@@ -1413,6 +1433,7 @@ xa_air_rt_w2p_pool_part_09() ->
                 ['tc-store', 'remset-count', [load, i64, sb, 96]],
                 ['tc-store', 'remset-cap', [load, i64, sb, 104]],
                 ['tc-store', 'arena-base', [load, i64, sb, 112]],
+                ['tc-store', 'arena-epoch', [load, i64, sb, 2384]],
                 [
                     'let',
                     [[ad, i64, [load, i64, sb, 120]]],
@@ -1423,7 +1444,12 @@ xa_air_rt_w2p_pool_part_09() ->
                         [
                             'let',
                             [[cad, i64, ['if', ['>', ad, 64], 64, ad]]],
-                            [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', ['+', save_buf, 256]], [shl, cad, 5]]
+                            [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', ['+', save_buf, 256]], [shl, cad, 5]],
+                            [
+                                'if',
+                                ['>', cad, 1],
+                                [memcpy, ['i64->ptr', ['+', tc, 72192]], ['i64->ptr', ['+', save_buf, 2392]], [shl, cad, 3]]
+                            ]
                         ]
                     ]
                 ],
@@ -2907,7 +2933,7 @@ xa_air_rt_w2p_pool_part_15() ->
             nil,
             [
                 'let',
-                [[save_buf, i64, ['ptr->i64', [alloca, 2560]]], [jn, i64, [load, i64, ['i64->ptr', job], 8]]],
+                [[save_buf, i64, ['ptr->i64', [alloca, 3088]]], [jn, i64, [load, i64, ['i64->ptr', job], 8]]],
                 ['call-void', "rt_w2p_pool_enter_steal", save_buf, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_done"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_job"]], 0, job],
@@ -4254,7 +4280,7 @@ xa_air_rt_w2p_par_run_piece_2() ->
                                     [j1p, ptr, ['i64->ptr', j1]],
                                     [in_a, i64, ['+', j1, 64]],
                                     [out_a, i64, ['+', j1, 192]],
-                                    [save_buf, i64, ['ptr->i64', [alloca, 2560]]],
+                                    [save_buf, i64, ['ptr->i64', [alloca, 3088]]],
                                     [local_out, i64, ['ptr->i64', [alloca, 128]]],
                                     [k, i64, 0]
                                 ],
@@ -5198,10 +5224,17 @@ xa_air_rt_w2p_pool_part_20() ->
                             24,
                             ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']]
                         ],
-                        [memcpy, ['i64->ptr', ['+', sbuf, 32]], ['i64->ptr', ['+', tc, 63424]], [shl, cd, 5]],
+                        [store, i64, ['i64->ptr', sbuf], 32, ['tc-load', 'arena-epoch']],
+                        [memcpy, ['i64->ptr', ['+', sbuf, 40]], ['i64->ptr', ['+', tc, 63424]], [shl, cd, 5]],
+                        [
+                            'if',
+                            ['>', cd, 1],
+                            [memcpy, ['i64->ptr', ['+', sbuf, 2088]], ['i64->ptr', ['+', tc, 72192]], [shl, cd, 3]]
+                        ],
                         [store, i64, ['i64->ptr', ['+', tc, 70088]], 0, sbuf],
                         ['tc-store', 'arena-depth', 0],
                         ['tc-store', 'arena-base', 0],
+                        ['tc-store', 'arena-epoch', 0],
                         [ret]
                     ]
                 ],
@@ -5226,11 +5259,18 @@ xa_air_rt_w2p_pool_part_20() ->
                             [prev, i64, [load, i64, ['i64->ptr', sbuf], 0]],
                             [cd, i64, [load, i64, ['i64->ptr', sbuf], 8]],
                             [abase, i64, [load, i64, ['i64->ptr', sbuf], 16]],
-                            [ep0, i64, [load, i64, ['i64->ptr', sbuf], 24]]
+                            [ep0, i64, [load, i64, ['i64->ptr', sbuf], 24]],
+                            [aep, i64, [load, i64, ['i64->ptr', sbuf], 32]]
                         ],
                         [store, i64, ['i64->ptr', ['+', tc, 70088]], 0, prev],
-                        [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', ['+', sbuf, 32]], [shl, cd, 5]],
+                        [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', ['+', sbuf, 40]], [shl, cd, 5]],
+                        [
+                            'if',
+                            ['>', cd, 1],
+                            [memcpy, ['i64->ptr', ['+', tc, 72192]], ['i64->ptr', ['+', sbuf, 2088]], [shl, cd, 3]]
+                        ],
                         ['tc-store', 'arena-depth', cd],
+                        ['tc-store', 'arena-epoch', aep],
                         ['if', ['==', cd, 0], [progn, ['tc-store', 'arena-base', 0], [ret]]],
                         [
                             'if',
@@ -5297,7 +5337,7 @@ xa_air_rt_w2p_pool_part_20() ->
                     wasm32,
                     [
                         'let',
-                        [[sbuf, i64, ['ptr->i64', [alloca, 2080]]]],
+                        [[sbuf, i64, ['ptr->i64', [alloca, 2600]]]],
                         ['call-void', "rt_w2p_wasm_arena_save", sbuf],
                         [
                             'let',
@@ -5322,7 +5362,7 @@ xa_air_rt_w2p_pool_part_20() ->
                     wasm32,
                     [
                         'let',
-                        [[sbuf, i64, ['ptr->i64', [alloca, 2080]]]],
+                        [[sbuf, i64, ['ptr->i64', [alloca, 2600]]]],
                         ['call-void', "rt_w2p_wasm_arena_save", sbuf],
                         [
                             'let',
@@ -5347,7 +5387,7 @@ xa_air_rt_w2p_pool_part_20() ->
                     wasm32,
                     [
                         'let',
-                        [[sbuf, i64, ['ptr->i64', [alloca, 2080]]]],
+                        [[sbuf, i64, ['ptr->i64', [alloca, 2600]]]],
                         ['call-void', "rt_w2p_wasm_arena_save", sbuf],
                         [
                             'let',

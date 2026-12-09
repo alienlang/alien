@@ -1391,6 +1391,7 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     case sym("u8-vec-set-u56"):
     case sym("u8-vec-copy"):
     case sym("u8-vec-fill"):
+    case sym("u8-vec-eq-range"):
     case sym("sha256"):
     case sym("hmac-sha256"):
     {

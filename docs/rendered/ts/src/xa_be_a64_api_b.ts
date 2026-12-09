@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1301,9 +1301,9 @@ export function xaBeA64CcswAssign(csList: unknown, ecAl: unknown, restMask: unkn
  * Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
  * if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
  */
-export function xaBeA64CcswSolveColdLives(rest: unknown, csMask: unknown, csOffM: unknown, coldLblM: unknown, callUseM: unknown): unknown {
+export function xaBeA64CcswSolveColdLives(rest: unknown, csMask: unknown, csOffM: unknown, coldLblM: unknown, callUseM: unknown, rawMvP: unknown): unknown {
   const irM = xaBeA64RcsMaskSr(rest, csOffM, null);
-  const sp = xaBeA64RcsSplitBlks(irM, 0n, null, null, null, 0n, 0n, csMask, callUseM, new Map(), null);
+  const sp = xaBeA64RcsSplitBlksEx(irM, 0n, null, null, null, 0n, 0n, csMask, callUseM, rawMvP, new Map(), null);
   const revBlks = head(sp);
   const lblM = tail(sp);
   if ((revBlks === null)) {
@@ -1540,7 +1540,7 @@ export function xaBeA64CcswEmitItems(items: unknown, fr: unknown, pro: unknown, 
  * stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
  * GPRs on the hot path, and materialize counted GC-safe bridge frames strictly inside each cold call block.
  */
-export function xaBeA64ColdCallSw(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callUseM: unknown, cmod: unknown): unknown {
+export function xaBeA64ColdCallSwEx(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callUseM: unknown, rawMvP: unknown, cmod: unknown): unknown {
   if (((ir === null) ||
     al_truthy(xaBeA64FrFramelessP(fr)) ||
     (!(xaBeA64FrProfFid(fr) === null)) ||
@@ -1599,7 +1599,7 @@ export function xaBeA64ColdCallSw(ir: unknown, fr: unknown, cloSelfVids: unknown
             const csOffM = nth(1n, sb);
             const csMask = (allMask & 66584576n);
             const coldLblM = xaBeA64CcswColdLblSet(items, new Map());
-            const coldLiveM = xaBeA64CcswSolveColdLives(rest, csMask, csOffM, coldLblM, callUseM);
+            const coldLiveM = xaBeA64CcswSolveColdLives(rest, csMask, csOffM, coldLblM, callUseM, rawMvP);
             if ((coldLiveM === null)) {
               return ir;
             } else {
@@ -1613,6 +1613,11 @@ export function xaBeA64ColdCallSw(ir: unknown, fr: unknown, cloSelfVids: unknown
       }
     }
   }
+}
+
+/** Legacy wrapper for `xa-be-a64-cold-call-sw-ex` (`raw-mv-p = nil`). */
+export function xaBeA64ColdCallSw(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callUseM: unknown, cmod: unknown): unknown {
+  return xaBeA64ColdCallSwEx(ir, fr, cloSelfVids, hasFpGetP, callUseM, null, cmod);
 }
 
 /**
@@ -1953,7 +1958,10 @@ export function xaBeA64SvScanBlks(blks: unknown, i: unknown, n: unknown, fnLblMa
   }
 }
 
-/** Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning. */
+/**
+ * Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+ * `raw-mv` functions omit `[x28+224]` clears on `ret`, so they never enter `sv-m`.
+ */
 export function xaBeA64SvInitLoop(funcs: unknown, fnLblMap: unknown, svM: unknown, deps: unknown): unknown {
   if ((funcs === null)) {
     return cons(svM, deps);
@@ -1961,7 +1969,11 @@ export function xaBeA64SvInitLoop(funcs: unknown, fnLblMap: unknown, svM: unknow
     const fn = head(funcs);
     const blks = xaAirFnBlocks(fn);
     const flbl = xaBeA64FnLbl(xaAirFnName(fn), fnLblMap);
-    const sr = xaBeA64SvScanBlks(blks, 0n, xaAirVNblks(blks), fnLblMap, null);
+    const sr = (
+      al_truthy(xaAirIntFnRawMvP(fn))
+        ? cons(null, null)
+        : xaBeA64SvScanBlks(blks, 0n, xaAirVNblks(blks), fnLblMap, null)
+    );
     if (al_truthy(head(sr))) {
       return xaBeA64SvInitLoop(tail(funcs), fnLblMap, mapPut(svM, flbl, true), ((tail(sr) === null) ? deps : cons(cons(flbl, tail(sr)), deps)));
     } else {
@@ -4007,8 +4019,8 @@ function xaBeA64PpFixRetLive(rblks: unknown, acc: unknown): unknown {
 
 /** Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`movz 0` elision, `subs-i`, and bottom-tested loop rotation). */
 // local
-function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown): unknown {
-  const sp = xaBeA64PeepSplitBlks(
+function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown): unknown {
+  const sp = xaBeA64PeepSplitBlksEx(
     ir,
     0n,
     null,
@@ -4019,6 +4031,7 @@ function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown): u
     477630463n,
     477626369n,
     callUseM,
+    rawMvP,
     null,
     new Map(),
     null
@@ -4403,19 +4416,33 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const em = (al_truthy(needRetry) ? xaBeA64EvStripEm(evP, emr) : em0);
     const safeSlotMin = (al_truthy(hasFp) ? 0n : ((xaBeA64FrAllocaBase(fr) < 0n) ? xaBeA64FrTmp3(fr) : -1000000000n));
     const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
+    const rawMvP = xaAirIntFnRawMvP(airLFn);
     const irPre = (al_truthy(isrP) ? head(em) : xaBeA64PeepPre(head(em)));
-    const irPeep = (al_truthy(isrP) ? irPre : xaBeA64PeepholeCoreSv(irPre, safeSlotMin, hasSw, callUseM, svM));
-    const irTco = (al_truthy(isrP) ? irPeep : xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM));
-    const irRcs = (al_truthy(isrP) ? irTco : xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM));
+    const irPeep = (
+      al_truthy(isrP)
+        ? irPre
+        : xaBeA64PeepholeCoreSvEx(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP)
+    );
+    const irTco = (
+      (al_truthy(isrP) || al_truthy(rawMvP))
+        ? irPeep
+        : xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM)
+    );
+    const irRcs = (
+      al_truthy(isrP)
+        ? irTco
+        : xaBeA64RemapCalleeSavedEx(irTco, fr, cloSelfVids, hasFp, callUseM, rawMvP)
+    );
     const irDss = (al_truthy(isrP) ? irRcs : xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp));
     const irTrim = xaBeA64TrimFrame(irDss, fr);
     const irCcsw = (
       al_truthy(isrP)
         ? irTrim
-        : xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, tail(em))
+        : xaBeA64ColdCallSwEx(irTrim, fr, cloSelfVids, hasFp, callUseM, rawMvP, tail(em))
     );
     const swRes = (
-      al_truthy(isrP)
+      (al_truthy(isrP) ||
+        (al_truthy(rawMvP) && al_truthy(xaBeA64IrHasExactOpP(irCcsw, [sym("str-x"), 31n, 28n, 224n]))))
         ? cons(irCcsw, tail(em))
         : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em))
     );
@@ -4428,10 +4455,14 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc");
     const singleRetP = (
       al_truthy(noTcP)
-        ? ((xaListLen(xaAirFnRets(airLFn)) <= 1n) ? xaBeA64NoMvFwdBlksP(blks, 0n, nblks) : null)
+        ? (
+          (!al_truthy(rawMvP))
+            ? ((xaListLen(xaAirFnRets(airLFn)) <= 1n) ? xaBeA64NoMvFwdBlksP(blks, 0n, nblks) : null)
+            : null
+        )
         : null
     );
-    const irPp = (al_truthy(isrP) ? irRelo : xaBeA64PostPeep(irRelo, callUseM, singleRetP));
+    const irPp = (al_truthy(isrP) ? irRelo : xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP));
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);
     const totBytes = xaBeA64FrTotBelow(fr);

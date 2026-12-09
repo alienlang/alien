@@ -2323,7 +2323,7 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid push-i imm32")
 		}
-	case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 227, 228, 229, 230, 231, 232, 233, 234, 237:
+	case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 227, 228, 229, 230, 231, 232, 233, 234, 237, 243, 244:
 		if (alen == 1) {
 			return nil
 		} else {

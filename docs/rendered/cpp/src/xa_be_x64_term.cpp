@@ -5032,12 +5032,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (!al_is_int(op)) {
       return al_cons(al_cat("non-integer opcode at #", al_str(idx)), errs);
     } else if ((op < int64_t{0}) ||
-      (op > int64_t{242}) ||
+      (op > int64_t{244}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cons(al_cat("opcode out of range 0..242 at #", al_str(idx)), errs);
+      return al_cons(al_cat("opcode out of range 0..244 at #", al_str(idx)), errs);
     } else if (op == int64_t{191}) {
       if (al_is_null(al_tail(ins)) ||
         (al_is_null(al_tail(al_tail(ins))) &&
@@ -5281,7 +5281,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       return al_cons(al_cat("invalid rdrand/rdseed operand at #", al_str(idx)), errs);
     }
-  } else if (((op >= int64_t{227}) && (op <= int64_t{234})) || (op == int64_t{237})) {
+  } else if (((op >= int64_t{227}) && (op <= int64_t{234})) ||
+    (op == int64_t{237}) ||
+    (op == int64_t{243}) ||
+    (op == int64_t{244})) {
     if (al_truthy(xa_proper_list_p(ins)) && (xa_list_len(ins) == int64_t{1})) {
       return errs;
     } else {

@@ -5607,22 +5607,34 @@ func xaAirRtW1dStrbufFreezeRoutines() -> Any? {
                                     0
                                 ]
                             ],
+                            ["old", "i64", 0]
+                        ],
+                        [
+                            "if",
                             [
-                                "old",
-                                "i64",
+                                "and",
+                                ["==", "young", 0],
+                                ["or", ["==", "mode", 0], ["==", "mode", 3]],
+                                ["u>=", "obj", ["tc-load", "old-start"]],
+                                ["u<", "obj", ["tc-load", "old-bump"]]
+                            ],
+                            [
+                                "if",
+                                ["and", ["==", "ab", 0], ["==", ["tc-load", "arena-depth"], 0]],
+                                ["set!", "old", 1],
                                 [
-                                    "if",
+                                    "let",
+                                    [["ep", "i64", ["tc-load", "arena-epoch"]]],
                                     [
-                                        "and",
-                                        ["==", "young", 0],
-                                        ["==", "ab", 0],
-                                        ["==", ["tc-load", "arena-depth"], 0],
-                                        ["or", ["==", "mode", 0], ["==", "mode", 3]],
-                                        ["u>=", "obj", ["tc-load", "old-start"]],
-                                        ["u<", "obj", ["tc-load", "old-bump"]]
-                                    ],
-                                    1,
-                                    0
+                                        "if",
+                                        [
+                                            "and",
+                                            ["!=", "ep", 0],
+                                            ["u>=", ["-", "end", "obj"], ["+", ["load", "i64", "p", 11], 33]],
+                                            ["==", ["load", "i64", ["i64->ptr", ["-", "end", 8]], 0], "ep"]
+                                        ],
+                                        ["set!", "old", 1]
+                                    ]
                                 ]
                             ]
                         ],
@@ -5690,6 +5702,124 @@ func xaAirRtW1dStrbufFreezeRoutines() -> Any? {
                         ]
                     ]
                 ]
+            ]
+        ],
+        [
+            "routine",
+            "rt_w1d_strbuf_alloc_slow",
+            [["cap", "i64"], ["n", "i64"], ["size", "i64"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "let*",
+                [["p", "i64", ["call", "rt_alloc", "size"]], ["pp", "ptr", ["i64->ptr", "p"]]],
+                ["store", "i64", "pp", 0, ["or", ["shl", "size", 8], 208]],
+                ["store", "i64", "pp", 8, "n"],
+                ["store", "i64", "pp", 16, "cap"],
+                [
+                    "if",
+                    ["==", ["tc-load", "sandbox"], 2],
+                    ["memset", ["ptr+", "pp", 24], ["trunc", "i8", 0], ["-", "size", 24]]
+                ],
+                ["ret", ["i64->val", ["or", "p", 5]]]
+            ]
+        ],
+        [
+            "routine",
+            "rt_w1d_strbuf_alloc_arena",
+            [["cap", "i64"], ["n", "i64"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "if",
+                ["==", ["tc-load", "sandbox"], 2],
+                ["tailcall", "rt_w1d_strbuf_alloc_slow", "cap", "n", ["and", ["+", "cap", 32], -8]]
+            ],
+            [
+                "let*",
+                [["size", "i64", ["and", ["+", "cap", 40], -8]], ["ep", "i64", ["tc-load", "arena-epoch"]]],
+                [
+                    "if",
+                    ["==", "ep", 0],
+                    [
+                        "let",
+                        [["gen", "i64", ["tc-load", "arena-epoch-gen"]]],
+                        [
+                            "if",
+                            ["<=", ["sext", "i64", ["trunc", "i32", "gen"]], 0],
+                            ["tailcall", "rt_w1d_strbuf_alloc_arena_slow", "cap", "n", "size"]
+                        ],
+                        ["set!", "ep", ["+", "gen", 1]],
+                        ["tc-store", "arena-epoch-gen", "ep"],
+                        ["tc-store", "arena-epoch", "ep"]
+                    ]
+                ],
+                [
+                    "let*",
+                    [["cur", "i64", ["hp-get"]], ["nxt", "i64", ["+", "cur", "size"]]],
+                    [
+                        "if",
+                        ["and", ["u>=", "nxt", "cur"], ["u<=", "nxt", ["hl-get"]]],
+                        [
+                            "let",
+                            [["pp", "ptr", ["i64->ptr", "cur"]]],
+                            ["hp-set", "nxt"],
+                            ["store", "i64", "pp", 0, ["or", ["shl", "size", 8], 208]],
+                            ["store", "i64", "pp", 8, "n"],
+                            ["store", "i64", "pp", 16, "cap"],
+                            ["store", "i64", ["i64->ptr", ["-", "nxt", 8]], 0, "ep"],
+                            ["ret", ["i64->val", ["or", "cur", 5]]]
+                        ]
+                    ],
+                    ["tailcall", "rt_w1d_strbuf_alloc_arena_slow", "cap", "n", "size"]
+                ]
+            ]
+        ],
+        [
+            "routine",
+            "rt_w1d_strbuf_alloc_arena_slow",
+            [["cap", "i64"], ["n", "i64"], ["size", "i64"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "let",
+                [["ep", "i64", ["tc-load", "arena-epoch"]]],
+                [
+                    "if",
+                    ["==", "ep", 0],
+                    [
+                        "let",
+                        [["gen", "i64", ["tc-load", "arena-epoch-gen"]]],
+                        [
+                            "if",
+                            ["<=", ["sext", "i64", ["trunc", "i32", "gen"]], 0],
+                            [
+                                "set!",
+                                "gen",
+                                [
+                                    "+",
+                                    ["xadd", "i64", ["i64->ptr", ["sym-addr", "rt_arena_epoch_gen"]], 0, 4294967296],
+                                    4294967296
+                                ]
+                            ]
+                        ],
+                        ["set!", "ep", ["+", "gen", 1]],
+                        ["tc-store", "arena-epoch-gen", "ep"],
+                        ["tc-store", "arena-epoch", "ep"]
+                    ]
+                ]
+            ],
+            [
+                "let*",
+                [["p", "i64", ["call", "rt_alloc", "size"]], ["pp", "ptr", ["i64->ptr", "p"]]],
+                ["store", "i64", "pp", 0, ["or", ["shl", "size", 8], 208]],
+                ["store", "i64", "pp", 8, "n"],
+                ["store", "i64", "pp", 16, "cap"],
+                ["store", "i64", ["i64->ptr", ["+", "p", ["-", "size", 8]]], 0, ["tc-load", "arena-epoch"]],
+                ["ret", ["i64->val", ["or", "p", 5]]]
             ]
         ]
     ]

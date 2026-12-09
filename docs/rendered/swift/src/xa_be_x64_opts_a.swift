@@ -186,6 +186,8 @@ func xaBeX64LvStep(_ ins: Any?, _ live: Any?, _ lblToBid: Any?, _ liveInM: Any?,
         return (live & (131071 ^ 4)) | 1
     case 54, 55:
         return live | 194
+    case 243, 244:
+        return live | 131
     case 56, 77, 78, 189, 139:
         return (live & (131071 ^ (1 << cadr(ins)))) | (1 << nth(2, ins))
     case 57, 58, 67:
@@ -330,6 +332,8 @@ func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Any?, _ k: Any?, _ callArityM: Any?) 
             return xaBeX64LvBodyUd(rem, (u & (131071 ^ 4)) | 1, k | 4, callArityM)
         case 54, 55:
             return xaBeX64LvBodyUd(rem, u | 194, k, callArityM)
+        case 243, 244:
+            return xaBeX64LvBodyUd(rem, u | 131, k, callArityM)
         case 57, 58, 67:
             return xaBeX64LvBodyUd(rem, u | (2 | (1 << cadr(ins))), k, callArityM)
         case 63, 64:

@@ -827,12 +827,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 242) orelse
+                (Op > 244) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..242: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..244: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -2009,7 +2009,7 @@ xav_amir_nhr_scan_insts(Insts, Idx, BlkStart, Imap, L2b, StrictNoalloc, AllowR12
             end,
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 242) orelse
+                (Op > 244) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
@@ -2020,6 +2020,8 @@ xav_amir_nhr_scan_insts(Insts, Idx, BlkStart, Imap, L2b, StrictNoalloc, AllowR12
                     {values, D1, Tk1} = case ((Op =:= 53) orelse
                         (Op =:= 54) orelse
                         (Op =:= 55) orelse
+                        (Op =:= 243) orelse
+                        (Op =:= 244) orelse
                         (Op =:= 59) orelse
                         (Op =:= 177) orelse
                         (Op =:= 178)) of
@@ -3653,6 +3655,7 @@ xav_amir_escape_src(Ins) ->
         AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74; AlCase_1 =:= 136; AlCase_1 =:= 144 -> xav_i3(Ins);
         AlCase_2 when AlCase_2 =:= 17; AlCase_2 =:= 71; AlCase_2 =:= 79; AlCase_2 =:= 92 -> xav_i2(Ins);
         18 -> xav_i1(Ins);
+        AlCase_3 when AlCase_3 =:= 243; AlCase_3 =:= 244 -> 0;
         _ -> -1
     end.
 
@@ -4032,6 +4035,19 @@ xav_amir_implicit_mem_err(Ins, Fpm) ->
                 end
             end
         end;
+        AlCase_2 when AlCase_2 =:= 243; AlCase_2 =:= 244 -> case (not ((xav_fp_mask(Fpm) band 128) =:= 0)) of
+            true -> "rep stos through a frame-derived rdi";
+            false -> case al_truthy(xav_tc_any_p(Fpm, 128, 0)) of
+                true -> "rep stos through a thread-context rdi";
+                false -> case ((al_len(Fpm) > 0) andalso (not ((al_map_get_or(Fpm, 36, 0) band 128) =:= 0))) of
+                    true -> "rep stos through a local code label or jump-table rdi";
+                    false -> case ((al_len(Fpm) > 0) andalso (not ((al_map_get_or(Fpm, 37, 0) band 128) =:= 0))) of
+                        true -> "rep stos writes through a rip-relative label address in rdi";
+                        false -> ""
+                    end
+                end
+            end
+        end;
         53 -> case (not ((xav_fp_mask(Fpm) band 1988) =:= 0)) of
             true -> "frame-derived address passed to syscall";
             false -> case al_truthy(xav_tc_any_p(Fpm, 1988, 0)) of
@@ -4045,7 +4061,7 @@ xav_amir_implicit_mem_err(Ins, Fpm) ->
                 end
             end
         end;
-        AlCase_2 when AlCase_2 =:= 71; AlCase_2 =:= 150 -> Off = xav_i1(Ins),
+        AlCase_3 when AlCase_3 =:= 71; AlCase_3 =:= 150 -> Off = xav_i1(Ins),
         case (is_number(Off) andalso (Off > -8) andalso (Off < 8)) of
             true -> "forbidden write to thread-context base gs:[0]";
             false -> case ((Op =:= 71) andalso

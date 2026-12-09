@@ -5419,7 +5419,9 @@ inline std::string al_string_downcase(std::string s) {
     const auto ltl = al_head(ltl_r);
     const auto lb_r = xa_be_x64_new_lbl(".Lmset_", al_tail(ltl_r));
     const auto lb = al_head(lb_r);
-    const auto ldn_r = xa_be_x64_new_lbl(".Lmsdn_", al_tail(lb_r));
+    const auto lrep_r = xa_be_x64_new_lbl(".Lmsr_", al_tail(lb_r));
+    const auto lrep = al_head(lrep_r);
+    const auto ldn_r = xa_be_x64_new_lbl(".Lmsdn_", al_tail(lrep_r));
     const auto ldn = al_head(ldn_r);
     [[maybe_unused]] const auto _x_th_1 = al_tail(ldn_r);
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit_fixed_args_setup(
@@ -5439,21 +5441,32 @@ inline std::string al_string_downcase(std::string s) {
     [[maybe_unused]] const auto _x_th_7 = xa_be_x64_emit(al_list(int64_t{31}, int64_t{6}, int64_t{255}), _x_th_6);
     [[maybe_unused]] const auto _x_th_8 = xa_be_x64_emit(al_list(int64_t{4}, int64_t{0}, int64_t{72340172838076673LL}), _x_th_7);
     [[maybe_unused]] const auto _x_th_9 = xa_be_x64_emit(al_list(int64_t{37}, int64_t{0}, int64_t{6}), _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = xa_be_x64_emit(al_list(int64_t{0}, lqw), _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = xa_be_x64_emit(al_list(int64_t{3}, int64_t{7}, int64_t{0}, int64_t{0}), _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = xa_be_x64_emit(al_list(int64_t{11}, int64_t{7}, int64_t{8}), _x_th_11);
-    [[maybe_unused]] const auto _x_th_13 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{2}, int64_t{8}), _x_th_12);
-    [[maybe_unused]] const auto _x_th_14 = xa_be_x64_emit(al_list(int64_t{10}, int64_t{2}, int64_t{8}), _x_th_13);
-    [[maybe_unused]] const auto _x_th_15 = xa_be_x64_emit(al_list(int64_t{5}, "ge", lqw), _x_th_14);
-    [[maybe_unused]] const auto _x_th_16 = xa_be_x64_emit(al_list(int64_t{0}, ltl), _x_th_15);
-    [[maybe_unused]] const auto _x_th_17 = xa_be_x64_emit(al_list(int64_t{28}, int64_t{2}, int64_t{2}), _x_th_16);
-    [[maybe_unused]] const auto _x_th_18 = xa_be_x64_emit(al_list(int64_t{5}, "e", ldn), _x_th_17);
-    [[maybe_unused]] const auto _x_th_19 = xa_be_x64_emit(al_list(int64_t{0}, lb), _x_th_18);
-    [[maybe_unused]] const auto _x_th_20 = xa_be_x64_emit(al_list(int64_t{39}, int64_t{7}, int64_t{0}, int64_t{6}), _x_th_19);
-    [[maybe_unused]] const auto _x_th_21 = xa_be_x64_emit(al_list(int64_t{11}, int64_t{7}, int64_t{1}), _x_th_20);
-    [[maybe_unused]] const auto _x_th_22 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{2}, int64_t{1}), _x_th_21);
-    [[maybe_unused]] const auto _x_th_23 = xa_be_x64_emit(al_list(int64_t{5}, "ne", lb), _x_th_22);
-    return xa_be_x64_emit(al_list(int64_t{0}, ldn), _x_th_23);
+    [[maybe_unused]] const auto _x_th_10 = xa_be_x64_emit(al_list(int64_t{10}, int64_t{2}, int64_t{64}), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = xa_be_x64_emit(al_list(int64_t{5}, "ae", lrep), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = xa_be_x64_emit(al_list(int64_t{0}, lqw), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = xa_be_x64_emit(al_list(int64_t{3}, int64_t{7}, int64_t{0}, int64_t{0}), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = xa_be_x64_emit(al_list(int64_t{11}, int64_t{7}, int64_t{8}), _x_th_13);
+    [[maybe_unused]] const auto _x_th_15 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{2}, int64_t{8}), _x_th_14);
+    [[maybe_unused]] const auto _x_th_16 = xa_be_x64_emit(al_list(int64_t{10}, int64_t{2}, int64_t{8}), _x_th_15);
+    [[maybe_unused]] const auto _x_th_17 = xa_be_x64_emit(al_list(int64_t{5}, "ge", lqw), _x_th_16);
+    [[maybe_unused]] const auto _x_th_18 = xa_be_x64_emit(al_list(int64_t{0}, ltl), _x_th_17);
+    [[maybe_unused]] const auto _x_th_19 = xa_be_x64_emit(al_list(int64_t{28}, int64_t{2}, int64_t{2}), _x_th_18);
+    [[maybe_unused]] const auto _x_th_20 = xa_be_x64_emit(al_list(int64_t{5}, "e", ldn), _x_th_19);
+    [[maybe_unused]] const auto _x_th_21 = xa_be_x64_emit(al_list(int64_t{0}, lb), _x_th_20);
+    [[maybe_unused]] const auto _x_th_22 = xa_be_x64_emit(al_list(int64_t{39}, int64_t{7}, int64_t{0}, int64_t{6}), _x_th_21);
+    [[maybe_unused]] const auto _x_th_23 = xa_be_x64_emit(al_list(int64_t{11}, int64_t{7}, int64_t{1}), _x_th_22);
+    [[maybe_unused]] const auto _x_th_24 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{2}, int64_t{1}), _x_th_23);
+    [[maybe_unused]] const auto _x_th_25 = xa_be_x64_emit(al_list(int64_t{5}, "ne", lb), _x_th_24);
+    [[maybe_unused]] const auto _x_th_26 = xa_be_x64_emit(al_list(int64_t{7}, ldn), _x_th_25);
+    [[maybe_unused]] const auto _x_th_27 = xa_be_x64_emit(al_list(int64_t{0}, lrep), _x_th_26);
+    [[maybe_unused]] const auto _x_th_28 = xa_be_x64_emit(al_list(int64_t{1}, int64_t{1}, int64_t{2}), _x_th_27);
+    [[maybe_unused]] const auto _x_th_29 = xa_be_x64_emit(al_list(int64_t{35}, int64_t{1}, int64_t{3}), _x_th_28);
+    [[maybe_unused]] const auto _x_th_30 = xa_be_x64_emit(al_list(int64_t{244}), _x_th_29);
+    [[maybe_unused]] const auto _x_th_31 = xa_be_x64_emit(al_list(int64_t{31}, int64_t{2}, int64_t{7}), _x_th_30);
+    [[maybe_unused]] const auto _x_th_32 = xa_be_x64_emit(al_list(int64_t{5}, "e", ldn), _x_th_31);
+    [[maybe_unused]] const auto _x_th_33 = xa_be_x64_emit(al_list(int64_t{1}, int64_t{1}, int64_t{2}), _x_th_32);
+    [[maybe_unused]] const auto _x_th_34 = xa_be_x64_emit(al_list(int64_t{243}), _x_th_33);
+    return xa_be_x64_emit(al_list(int64_t{0}, ldn), _x_th_34);
   } else {
     throw std::runtime_error(al_str(al_cat("Unsupported AIR-L instruction in xa_be_x64: ", opstr)));
   }

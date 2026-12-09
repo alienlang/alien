@@ -191,7 +191,7 @@ pub fn xa_be_x64_sh_slot_touch(ins: Val, off: Val, groot: Val) -> Val {
                 None
             }
         }
-        54 | 55 | 59 => {
+        54 | 55 | 59 | 243 | 244 => {
             sym("use")
         }
         _ => {

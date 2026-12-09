@@ -1808,6 +1808,8 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"]
     } else if (name == "u8-vec-fill") {
         vec![4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
+    } else if (name == "u8-vec-eq-range") {
+        vec![5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -3922,6 +3924,8 @@ pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
         } else {
             0
         }
+    } else if ((argc == 5) && (hname == "u8-vec-eq-range")) {
+        "bool"
     } else {
         0
     }

@@ -3527,7 +3527,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       }();
       return al_put(t1, al_cat("g:", al_str(dst)), al_cat("inst:", al_str(idx)));
-    } else if (al_equal(op, int64_t{54}) || al_equal(op, int64_t{55})) {
+    } else if (al_equal(op, int64_t{54}) ||
+      al_equal(op, int64_t{55}) ||
+      al_equal(op, int64_t{243}) ||
+      al_equal(op, int64_t{244})) {
       return xav_t2_step_tok_x64_default(
         ins,
         idx,

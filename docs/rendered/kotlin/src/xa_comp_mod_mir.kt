@@ -1417,7 +1417,8 @@ fun xaAirM4bRtDataScalars(acc: Any?): Any? {
     val __th_77 = xaRtDataQ("rt_has_sha_ni", 0L, __th_76)
     val __th_78 = xaRtDataQ("rt_has_sse42", 0L, __th_77)
     val __th_79 = xaRtDataQ("rt_nur_rsv_base", 0L, __th_78)
-    return xaRtDataQ("rt_nur_rsv_end", 0L, __th_79)
+    val __th_80 = xaRtDataQ("rt_nur_rsv_end", 0L, __th_79)
+    return xaRtDataQ("rt_arena_epoch_gen", 0L, __th_80)
 }
 
 // Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.

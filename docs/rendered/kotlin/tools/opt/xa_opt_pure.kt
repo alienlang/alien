@@ -301,6 +301,9 @@ fun xaoPureOpP(sym: Any?): Any? {
         "u8-vec-fill" -> {
             return true
         }
+        "u8-vec-eq-range" -> {
+            return true
+        }
         "u8-vec-find" -> {
             return true
         }

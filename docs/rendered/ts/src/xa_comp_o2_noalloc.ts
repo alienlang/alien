@@ -185,6 +185,8 @@ export function xaO2NoallocBuiltinP(hn: unknown, args: unknown, hasraw: unknown)
     return xaO2NoallocBuiltin1P(hn);
   } else if (al_equal(argc, 2n)) {
     return xaO2NoallocBuiltin2P(hn, args, hasraw);
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-eq-range"))) {
+    return true;
   } else {
     return (
       al_equal(argc, 3n)

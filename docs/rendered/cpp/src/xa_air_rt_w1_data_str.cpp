@@ -11972,26 +11972,59 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                   int64_t{0}
                 )
               ),
+              sexp(al_sym("old"), al_sym("i64"), int64_t{0})
+            ),
+            sexp(
+              al_sym("if"),
               sexp(
-                al_sym("old"),
-                al_sym("i64"),
+                al_sym("and"),
+                sexp(al_sym("=="), al_sym("young"), int64_t{0}),
                 sexp(
-                  al_sym("if"),
+                  al_sym("or"),
+                  sexp(al_sym("=="), al_sym("mode"), int64_t{0}),
+                  sexp(al_sym("=="), al_sym("mode"), int64_t{3})
+                ),
+                sexp(al_sym("u>="), al_sym("obj"), sexp(al_sym("tc-load"), al_sym("old-start"))),
+                sexp(al_sym("u<"), al_sym("obj"), sexp(al_sym("tc-load"), al_sym("old-bump")))
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym("=="), al_sym("ab"), int64_t{0}),
+                  sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("arena-depth")), int64_t{0})
+                ),
+                sexp(al_sym("set!"), al_sym("old"), int64_t{1}),
+                sexp(
+                  al_sym("let"),
+                  sexp(sexp(al_sym("ep"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-epoch")))),
                   sexp(
-                    al_sym("and"),
-                    sexp(al_sym("=="), al_sym("young"), int64_t{0}),
-                    sexp(al_sym("=="), al_sym("ab"), int64_t{0}),
-                    sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("arena-depth")), int64_t{0}),
+                    al_sym("if"),
                     sexp(
-                      al_sym("or"),
-                      sexp(al_sym("=="), al_sym("mode"), int64_t{0}),
-                      sexp(al_sym("=="), al_sym("mode"), int64_t{3})
+                      al_sym("and"),
+                      sexp(al_sym("!="), al_sym("ep"), int64_t{0}),
+                      sexp(
+                        al_sym("u>="),
+                        sexp(al_sym("-"), al_sym("end"), al_sym("obj")),
+                        sexp(
+                          al_sym("+"),
+                          sexp(al_sym("load"), al_sym("i64"), al_sym("p"), int64_t{11}),
+                          int64_t{33}
+                        )
+                      ),
+                      sexp(
+                        al_sym("=="),
+                        sexp(
+                          al_sym("load"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("-"), al_sym("end"), int64_t{8})),
+                          int64_t{0}
+                        ),
+                        al_sym("ep")
+                      )
                     ),
-                    sexp(al_sym("u>="), al_sym("obj"), sexp(al_sym("tc-load"), al_sym("old-start"))),
-                    sexp(al_sym("u<"), al_sym("obj"), sexp(al_sym("tc-load"), al_sym("old-bump")))
-                  ),
-                  int64_t{1},
-                  int64_t{0}
+                    sexp(al_sym("set!"), al_sym("old"), int64_t{1})
+                  )
                 )
               )
             ),
@@ -12122,6 +12155,231 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               )
             )
           )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1d_strbuf_alloc_slow",
+      sexp(
+        sexp(al_sym("cap"), al_sym("i64")),
+        sexp(al_sym("n"), al_sym("i64")),
+        sexp(al_sym("size"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("call"), "rt_alloc", al_sym("size"))),
+          sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("pp"),
+          int64_t{0},
+          sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("size"), int64_t{8}), int64_t{208})
+        ),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, al_sym("n")),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{16}, al_sym("cap")),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+          sexp(
+            al_sym("memset"),
+            sexp(al_sym("ptr+"), al_sym("pp"), int64_t{24}),
+            sexp(al_sym("trunc"), al_sym("i8"), int64_t{0}),
+            sexp(al_sym("-"), al_sym("size"), int64_t{24})
+          )
+        ),
+        sexp(
+          al_sym("ret"),
+          sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("p"), int64_t{5}))
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1d_strbuf_alloc_arena",
+      sexp(sexp(al_sym("cap"), al_sym("i64")), sexp(al_sym("n"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+        sexp(
+          al_sym("tailcall"),
+          "rt_w1d_strbuf_alloc_slow",
+          al_sym("cap"),
+          al_sym("n"),
+          sexp(al_sym("and"), sexp(al_sym("+"), al_sym("cap"), int64_t{32}), int64_t{-8})
+        )
+      ),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(
+            al_sym("size"),
+            al_sym("i64"),
+            sexp(al_sym("and"), sexp(al_sym("+"), al_sym("cap"), int64_t{40}), int64_t{-8})
+          ),
+          sexp(al_sym("ep"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-epoch")))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("ep"), int64_t{0}),
+          sexp(
+            al_sym("let"),
+            sexp(sexp(al_sym("gen"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-epoch-gen")))),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("<="),
+                sexp(al_sym("sext"), al_sym("i64"), sexp(al_sym("trunc"), al_sym("i32"), al_sym("gen"))),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("tailcall"),
+                "rt_w1d_strbuf_alloc_arena_slow",
+                al_sym("cap"),
+                al_sym("n"),
+                al_sym("size")
+              )
+            ),
+            sexp(al_sym("set!"), al_sym("ep"), sexp(al_sym("+"), al_sym("gen"), int64_t{1})),
+            sexp(al_sym("tc-store"), al_sym("arena-epoch-gen"), al_sym("ep")),
+            sexp(al_sym("tc-store"), al_sym("arena-epoch"), al_sym("ep"))
+          )
+        ),
+        sexp(
+          al_sym("let*"),
+          sexp(
+            sexp(al_sym("cur"), al_sym("i64"), sexp(al_sym("hp-get"))),
+            sexp(al_sym("nxt"), al_sym("i64"), sexp(al_sym("+"), al_sym("cur"), al_sym("size")))
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("u>="), al_sym("nxt"), al_sym("cur")),
+              sexp(al_sym("u<="), al_sym("nxt"), sexp(al_sym("hl-get")))
+            ),
+            sexp(
+              al_sym("let"),
+              sexp(sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("cur")))),
+              sexp(al_sym("hp-set"), al_sym("nxt")),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                al_sym("pp"),
+                int64_t{0},
+                sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("size"), int64_t{8}), int64_t{208})
+              ),
+              sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, al_sym("n")),
+              sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{16}, al_sym("cap")),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("-"), al_sym("nxt"), int64_t{8})),
+                int64_t{0},
+                al_sym("ep")
+              ),
+              sexp(
+                al_sym("ret"),
+                sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("cur"), int64_t{5}))
+              )
+            )
+          ),
+          sexp(
+            al_sym("tailcall"),
+            "rt_w1d_strbuf_alloc_arena_slow",
+            al_sym("cap"),
+            al_sym("n"),
+            al_sym("size")
+          )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1d_strbuf_alloc_arena_slow",
+      sexp(
+        sexp(al_sym("cap"), al_sym("i64")),
+        sexp(al_sym("n"), al_sym("i64")),
+        sexp(al_sym("size"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("let"),
+        sexp(sexp(al_sym("ep"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-epoch")))),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("ep"), int64_t{0}),
+          sexp(
+            al_sym("let"),
+            sexp(sexp(al_sym("gen"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-epoch-gen")))),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("<="),
+                sexp(al_sym("sext"), al_sym("i64"), sexp(al_sym("trunc"), al_sym("i32"), al_sym("gen"))),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("set!"),
+                al_sym("gen"),
+                sexp(
+                  al_sym("+"),
+                  sexp(
+                    al_sym("xadd"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_arena_epoch_gen")),
+                    int64_t{0},
+                    int64_t{4294967296LL}
+                  ),
+                  int64_t{4294967296LL}
+                )
+              )
+            ),
+            sexp(al_sym("set!"), al_sym("ep"), sexp(al_sym("+"), al_sym("gen"), int64_t{1})),
+            sexp(al_sym("tc-store"), al_sym("arena-epoch-gen"), al_sym("ep")),
+            sexp(al_sym("tc-store"), al_sym("arena-epoch"), al_sym("ep"))
+          )
+        )
+      ),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("call"), "rt_alloc", al_sym("size"))),
+          sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("pp"),
+          int64_t{0},
+          sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("size"), int64_t{8}), int64_t{208})
+        ),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, al_sym("n")),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{16}, al_sym("cap")),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(
+            al_sym("i64->ptr"),
+            sexp(al_sym("+"), al_sym("p"), sexp(al_sym("-"), al_sym("size"), int64_t{8}))
+          ),
+          int64_t{0},
+          sexp(al_sym("tc-load"), al_sym("arena-epoch"))
+        ),
+        sexp(
+          al_sym("ret"),
+          sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("p"), int64_t{5}))
         )
       )
     )

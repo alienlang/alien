@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 59 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_open_flags_routine/0, xa_air_rt_w1f_fd_open_routine/0, xa_air_rt_w1f_fd_close_routine/0, xa_air_rt_w1f_fd_size_routine/0, xa_air_rt_w1f_fd_pread_routine/0, xa_air_rt_w1f_fd_pwrite_routine/0, xa_air_rt_w1f_fd_write_append_routine/0, xa_air_rt_w1f_fd_pread_u8_routine/0, xa_air_rt_w1f_fd_pwrite_u8_routine/0, xa_air_rt_w1f_fd_fdatasync_routine/0, xa_air_rt_w1f_fd_ftruncate_routine/0, xa_air_rt_w1f_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_keep_routine/0, xa_air_rt_w1f_fd_fsync_dir_routine/0, xa_air_rt_w1f_fd_flock_routine/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc32c_sw_routine/0, xa_air_rt_w1f_crc32c_raw_routine/0, xa_air_rt_w1f_crc32c_u8_vec_routine/0, xa_air_rt_w1f_crc32c_str_routine/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_media_hw_probe_routine/0, xa_air_rt_w1f_crc32_ieee_hw_routine/0, xa_air_rt_w1f_adler32_hw_routine/0, xa_air_rt_w1f_media_hw_flags_routine/0, xa_air_rt_w1f_crc32_ieee_sw_routine/0, xa_air_rt_w1f_crc32_ieee_raw_routine/0, xa_air_rt_w1f_crc32_ieee_u8_vec_routine/0, xa_air_rt_w1f_crc32_ieee_str_routine/0, xa_air_rt_w1f_adler32_sw_routine/0, xa_air_rt_w1f_adler32_raw_routine/0, xa_air_rt_w1f_adler32_update_routine/0, xa_air_rt_w1f_adler32_combine_routine/0, xa_air_rt_w1f_u8_vec_u16_at_routine/0, xa_air_rt_w1f_u8_vec_u32_at_routine/0, xa_air_rt_w1f_u8_vec_u56_at_routine/0, xa_air_rt_w1f_u8_set_word_routine/0, xa_air_rt_w1f_u8_vec_set_u16_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u16_routine/0, xa_air_rt_w1f_u8_vec_set_u32_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u32_routine/0, xa_air_rt_w1f_u8_vec_set_u56_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u56_routine/0, xa_air_rt_w1f_u8_copy_routine/0, xa_air_rt_w1f_u8_vec_copy_routine/0, xa_air_rt_w1f_fbip_u8_vec_copy_routine/0, xa_air_rt_w1f_u8_fill_routine/0, xa_air_rt_w1f_u8_vec_fill_routine/0, xa_air_rt_w1f_fbip_u8_vec_fill_routine/0, xa_air_rt_w1f_routines/0]).
+-export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_open_flags_routine/0, xa_air_rt_w1f_fd_open_routine/0, xa_air_rt_w1f_fd_close_routine/0, xa_air_rt_w1f_fd_size_routine/0, xa_air_rt_w1f_fd_pread_routine/0, xa_air_rt_w1f_fd_pwrite_routine/0, xa_air_rt_w1f_fd_write_append_routine/0, xa_air_rt_w1f_fd_pread_u8_routine/0, xa_air_rt_w1f_fd_pwrite_u8_routine/0, xa_air_rt_w1f_fd_fdatasync_routine/0, xa_air_rt_w1f_fd_ftruncate_routine/0, xa_air_rt_w1f_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_keep_routine/0, xa_air_rt_w1f_fd_fsync_dir_routine/0, xa_air_rt_w1f_fd_flock_routine/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc32c_sw_routine/0, xa_air_rt_w1f_crc32c_raw_routine/0, xa_air_rt_w1f_crc32c_u8_vec_routine/0, xa_air_rt_w1f_crc32c_str_routine/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_media_hw_probe_routine/0, xa_air_rt_w1f_crc32_ieee_hw_routine/0, xa_air_rt_w1f_adler32_hw_routine/0, xa_air_rt_w1f_media_hw_flags_routine/0, xa_air_rt_w1f_crc32_ieee_sw_routine/0, xa_air_rt_w1f_crc32_ieee_raw_routine/0, xa_air_rt_w1f_crc32_ieee_u8_vec_routine/0, xa_air_rt_w1f_crc32_ieee_str_routine/0, xa_air_rt_w1f_adler32_sw_routine/0, xa_air_rt_w1f_adler32_raw_routine/0, xa_air_rt_w1f_adler32_update_routine/0, xa_air_rt_w1f_adler32_combine_routine/0, xa_air_rt_w1f_u8_vec_u16_at_routine/0, xa_air_rt_w1f_u8_vec_u32_at_routine/0, xa_air_rt_w1f_u8_vec_u56_at_routine/0, xa_air_rt_w1f_u8_set_word_routine/0, xa_air_rt_w1f_u8_vec_set_u16_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u16_routine/0, xa_air_rt_w1f_u8_vec_set_u32_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u32_routine/0, xa_air_rt_w1f_u8_vec_set_u56_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u56_routine/0, xa_air_rt_w1f_u8_copy_routine/0, xa_air_rt_w1f_u8_vec_copy_routine/0, xa_air_rt_w1f_fbip_u8_vec_copy_routine/0, xa_air_rt_w1f_u8_fill_routine/0, xa_air_rt_w1f_u8_vec_fill_routine/0, xa_air_rt_w1f_fbip_u8_vec_fill_routine/0, xa_air_rt_w1f_u8_vec_eq_range_routine/0, xa_air_rt_w1f_routines/0]).
 
 %% Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
 %% 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
@@ -2033,6 +2033,67 @@ xa_air_rt_w1f_fbip_u8_vec_fill_routine() ->
         [tailcall, "rt_w1f_u8_fill", dst, off, cnt, b, 1]
     ].
 
+%% Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+%% Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+xa_air_rt_w1f_u8_vec_eq_range_routine() ->
+    [
+        routine,
+        "rt_b_u8_vec_eq_range",
+        [[a, val], [aoff_v, val], [b, val], [boff_v, val], [cnt_v, val]],
+        '->',
+        [val],
+        [
+            'let',
+            [[aw, i64, ['val->i64', a]], [bw, i64, ['val->i64', b]]],
+            ['if', ['!=', ['and', aw, 7], 5], [tailcall, "rt_w1d_err_not_u8v_val", aw]],
+            [
+                'if',
+                ['!=', ['and', [load, i64, ['i64->ptr', aw], -5], 248], 248],
+                [tailcall, "rt_w1d_err_not_u8v_val", aw]
+            ],
+            ['if', ['!=', ['and', bw, 7], 5], [tailcall, "rt_w1d_err_not_u8v_val", bw]],
+            [
+                'if',
+                ['!=', ['and', [load, i64, ['i64->ptr', bw], -5], 248], 248],
+                [tailcall, "rt_w1d_err_not_u8v_val", bw]
+            ],
+            [
+                'if',
+                [
+                    '!=',
+                    ['and', ['or', ['val->i64', aoff_v], ['or', ['val->i64', boff_v], ['val->i64', cnt_v]]], 7],
+                    0
+                ],
+                [tailcall, "rt_prim_oob_val"]
+            ],
+            [
+                'let',
+                [
+                    [aoff, i64, [sar, ['val->i64', aoff_v], 3]],
+                    [boff, i64, [sar, ['val->i64', boff_v], 3]],
+                    [cnt, i64, [sar, ['val->i64', cnt_v], 3]],
+                    [alen, i64, [load, i64, ['i64->ptr', aw], 3]],
+                    [blen, i64, [load, i64, ['i64->ptr', bw], 3]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['u>', aoff, alen],
+                        ['u>', boff, blen],
+                        ['u>', cnt, ['-', alen, aoff]],
+                        ['u>', cnt, ['-', blen, boff]]
+                    ],
+                    [tailcall, "rt_prim_oob_val"]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, cnt, 6]]]],
+                ['if', ['==', cnt, 0], [ret, ['$alien:sym:true']]],
+                ['if', ['and', ['==', aw, bw], ['==', aoff, boff]], [ret, ['$alien:sym:true']]],
+                [tailcall, "rt_w1d_eq_bytes_val", ['+', ['+', aw, 11], aoff], cnt, ['+', ['+', bw, 11], boff], cnt]
+            ]
+        ]
+    ].
+
 %% Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list.
 xa_air_rt_w1f_routines() ->
     [
@@ -2083,7 +2144,8 @@ xa_air_rt_w1f_routines() ->
         xa_air_rt_w1f_fbip_u8_vec_copy_routine(),
         xa_air_rt_w1f_u8_fill_routine(),
         xa_air_rt_w1f_u8_vec_fill_routine(),
-        xa_air_rt_w1f_fbip_u8_vec_fill_routine()
+        xa_air_rt_w1f_fbip_u8_vec_fill_routine(),
+        xa_air_rt_w1f_u8_vec_eq_range_routine()
     ].
 
 %% Alien semantics helpers

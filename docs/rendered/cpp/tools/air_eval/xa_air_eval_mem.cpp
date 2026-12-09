@@ -3778,6 +3778,8 @@ template <typename A = AlVal>
     return al_cons(int64_t{5}, u8_vec_copy);
   } else if (al_equal(xar_case_k, "rt_b_u8_vec_fill") || al_equal(xar_case_k, "rt_fbip_u8_vec_fill")) {
     return al_cons(int64_t{4}, u8_vec_fill);
+  } else if (al_equal(xar_case_k, "rt_b_u8_vec_eq_range")) {
+    return al_cons(int64_t{5}, u8_vec_eq_range);
   } else if (al_equal(xar_case_k, "rt_b_u8_vec_sum")) {
     return al_cons(int64_t{1}, u8_vec_sum);
   } else if (al_equal(xar_case_k, "rt_b_u8_vec_find")) {

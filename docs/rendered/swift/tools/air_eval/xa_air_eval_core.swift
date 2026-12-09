@@ -2807,6 +2807,12 @@ func xaireTcSlotInfo(_ name: String) -> XaaeAnyList {
         return [65488, nil]
     } else if name == "arena-depth" {
         return [65496, nil]
+    } else if name == "arena-epoch" {
+        return [70112, nil]
+    } else if name == "arena-epoch-gen" {
+        return [70120, nil]
+    } else if name == "arena-epochs" {
+        return [72192, nil]
     } else if name == "errbuf" {
         return [65536, nil]
     } else if name == "efw" {
@@ -2846,6 +2852,8 @@ func xaireTcSlotQwords(_ name: String) -> Int64 {
         return 6836
     } else if name == "arena-stack" {
         return 256
+    } else if name == "arena-epochs" {
+        return 64
     } else if name == "errbuf" {
         return 128
     } else if name == "efw" {

@@ -323,7 +323,7 @@ func xaBeX64ShSlotTouch(ins any, off any, groot any) any {
 		} else {
 			return nil
 		}
-	case 54, 55, 59:
+	case 54, 55, 59, 243, 244:
 		return alSym("use")
 	default:
 		return nil

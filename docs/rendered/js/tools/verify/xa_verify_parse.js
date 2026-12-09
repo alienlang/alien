@@ -2318,6 +2318,7 @@ function xanReservedOpP(sym_2) {
                     case sym("u8-vec-set-u56"):
                     case sym("u8-vec-copy"):
                     case sym("u8-vec-fill"):
+                    case sym("u8-vec-eq-range"):
                     {
                       return true;
                     }

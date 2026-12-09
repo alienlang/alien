@@ -3911,7 +3911,7 @@ func xaAirRtW1dBytesPart06() any {
 }
 
 // Part 7 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-// `rt_w1d_bounded_scan` .. `rt_w1d_strbuf_err` (7 routines), verbatim in template order.
+// `rt_w1d_bounded_scan` .. `rt_b_strbufp` (6 routines), verbatim in template order.
 // local
 func xaAirRtW1dBytesPart07() any {
 	return []any{
@@ -4478,32 +4478,42 @@ func xaAirRtW1dBytesPart07() any {
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+				[]any{alSym("tailcall"), "rt_w1d_strbuf_alloc_arena", alSym("cap"), alSym("n")},
+			},
+			[]any{
 				alSym("let*"),
 				[]any{
 					[]any{alSym("size"), alSym("i64"), []any{alSym("and"), []any{alSym("+"), alSym("cap"), 32}, -8}},
-					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("size")}},
-					[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}},
+					[]any{alSym("cur"), alSym("i64"), []any{alSym("hp-get")}},
+					[]any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("cur"), alSym("size")}},
 				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					alSym("pp"),
-					0,
-					[]any{alSym("or"), []any{alSym("shl"), alSym("size"), 8}, 208},
-				},
-				[]any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("n")},
-				[]any{alSym("store"), alSym("i64"), alSym("pp"), 16, alSym("cap")},
 				[]any{
 					alSym("if"),
-					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 					[]any{
-						alSym("memset"),
-						[]any{alSym("ptr+"), alSym("pp"), 24},
-						[]any{alSym("trunc"), alSym("i8"), 0},
-						[]any{alSym("-"), alSym("size"), 24},
+						alSym("and"),
+						[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+						[]any{alSym("u>="), alSym("nxt"), alSym("cur")},
+						[]any{alSym("u<="), alSym("nxt"), []any{alSym("hl-get")}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur")}}},
+						[]any{alSym("hp-set"), alSym("nxt")},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							alSym("pp"),
+							0,
+							[]any{alSym("or"), []any{alSym("shl"), alSym("size"), 8}, 208},
+						},
+						[]any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("n")},
+						[]any{alSym("store"), alSym("i64"), alSym("pp"), 16, alSym("cap")},
+						[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}}},
 					},
 				},
-				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}},
+				[]any{alSym("tailcall"), "rt_w1d_strbuf_alloc_slow", alSym("cap"), alSym("n"), alSym("size")},
 			},
 		},
 		[]any{
@@ -4540,6 +4550,14 @@ func xaAirRtW1dBytesPart07() any {
 				},
 			},
 		},
+	}
+}
+
+// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
+// `rt_w1d_strbuf_err` .. `rt_w1d_strbuf_copy_commit` (10 routines), verbatim in template order.
+// local
+func xaAirRtW1dBytesPart08() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_w1d_strbuf_err",
@@ -4554,14 +4572,6 @@ func xaAirRtW1dBytesPart07() any {
 				[]any{alSym("val->i64"), alSym("sb")},
 			},
 		},
-	}
-}
-
-// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-// `rt_b_strbuf_new` .. `rt_w1d_strbuf_copy_commit` (9 routines), verbatim in template order.
-// local
-func xaAirRtW1dBytesPart08() any {
-	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_b_strbuf_new",
@@ -4676,19 +4686,58 @@ func xaAirRtW1dBytesPart08() any {
 					alSym("let"),
 					[]any{[]any{alSym("mode"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
 					[]any{
-						alSym("ret"),
+						alSym("if"),
 						[]any{
-							alSym("if"),
+							alSym("or"),
+							[]any{alSym("and"), []any{alSym("!="), alSym("mode"), 0}, []any{alSym("!="), alSym("mode"), 3}},
+							[]any{alSym("u<"), alSym("obj"), []any{alSym("tc-load"), alSym("old-start")}},
+							[]any{alSym("u>="), alSym("obj"), []any{alSym("tc-load"), alSym("old-bump")}},
+						},
+						[]any{alSym("ret"), 0},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("=="), alSym("ab"), 0},
+							[]any{alSym("=="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+						},
+						[]any{alSym("ret"), 1},
+					},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{alSym("p"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("obj")}},
 							[]any{
-								alSym("and"),
-								[]any{alSym("=="), alSym("ab"), 0},
-								[]any{alSym("=="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
-								[]any{alSym("or"), []any{alSym("=="), alSym("mode"), 0}, []any{alSym("=="), alSym("mode"), 3}},
-								[]any{alSym("u>="), alSym("obj"), []any{alSym("tc-load"), alSym("old-start")}},
-								[]any{alSym("u<"), alSym("obj"), []any{alSym("tc-load"), alSym("old-bump")}},
+								alSym("totb"),
+								alSym("i64"),
+								[]any{alSym("shr"), []any{alSym("load"), alSym("i64"), alSym("p"), 0}, 8},
 							},
-							1,
-							0,
+							[]any{alSym("cap"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("p"), 16}},
+							[]any{alSym("ep"), alSym("i64"), []any{alSym("tc-load"), alSym("arena-epoch")}},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("!="), alSym("ep"), 0},
+									[]any{alSym("u>="), alSym("totb"), []any{alSym("+"), alSym("cap"), 33}},
+									[]any{
+										alSym("=="),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), []any{alSym("-"), alSym("totb"), 8}}},
+											0,
+										},
+										alSym("ep"),
+									},
+								},
+								1,
+								0,
+							},
 						},
 					},
 				},
@@ -6557,6 +6606,7 @@ func xaAirRtW1dBytesPart11() any {
 									[]any{alSym("u>="), alSym("obj"), []any{alSym("tc-load"), alSym("old-start")}},
 									[]any{alSym("u<"), alSym("obj"), []any{alSym("tc-load"), alSym("old-bump")}},
 								},
+								[]any{alSym("!="), []any{alSym("call"), "rt_w1d_strbuf_writable", alSym("sb")}, 0},
 							},
 							[]any{
 								alSym("progn"),

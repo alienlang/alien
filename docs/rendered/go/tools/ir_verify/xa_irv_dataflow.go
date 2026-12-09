@@ -1515,6 +1515,8 @@ func xavInstRwMasks(ins any) any {
 		return alValues(1, 2051, 0, 0)
 	case 54, 55:
 		return alValues(194, 194, 0, 0)
+	case 243, 244:
+		return alValues(131, 130, 0, 0)
 	case 56, 69, 189:
 		return alValues(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
 	case 78, 139:

@@ -875,12 +875,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 242) ||
+			(op > 244) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..242: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..244: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -2043,7 +2043,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 242) ||
+			(op > 244) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
@@ -2052,7 +2052,14 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		} else {
 			rmask, wmask, _, _ := xavAmirRwMasks(ins)
 			d1, tk1 := func() any {
-	if ((op == 53) || (op == 54) || (op == 55) || (op == 59) || (op == 177) || (op == 178)) {
+	if ((op == 53) ||
+		(op == 54) ||
+		(op == 55) ||
+		(op == 243) ||
+		(op == 244) ||
+		(op == 59) ||
+		(op == 177) ||
+		(op == 178)) {
 		return alValues(nil, 0)
 	} else if (op == 60) {
 		tlbl := func() any { if (pairp(jtbls) && (!(imap == nil))) { return xavAmirJtblFindMov(imap, blkStart, alWrap((idx - 1)), xavI1(ins), 3) }; return nil }()
@@ -3500,6 +3507,8 @@ func xavAmirEscapeSrc(ins []any) int64 {
 		return xavI2(ins)
 	case 18:
 		return xavI1(ins)
+	case 243, 244:
+		return 0
 	default:
 		return -1
 	}
@@ -3822,6 +3831,18 @@ func xavAmirImplicitMemErr(ins []any, fpm XaiFpMap) string {
 			return "rep movs writes through a rip-relative label address in rdi"
 		} else if ((alLen(fpm) > 0) && (!((alMapGetOr(fpm, 37, 0) & 64) == 0))) {
 			return "rep movs reads through a rip-relative label address in rsi"
+		} else {
+			return ""
+		}
+	case 243, 244:
+		if (!((xavFpMask(fpm) & 128) == 0)) {
+			return "rep stos through a frame-derived rdi"
+		} else if alTruthy(xavTcAnyP(fpm, 128, 0)) {
+			return "rep stos through a thread-context rdi"
+		} else if ((alLen(fpm) > 0) && (!((alMapGetOr(fpm, 36, 0) & 128) == 0))) {
+			return "rep stos through a local code label or jump-table rdi"
+		} else if ((alLen(fpm) > 0) && (!((alMapGetOr(fpm, 37, 0) & 128) == 0))) {
+			return "rep stos writes through a rip-relative label address in rdi"
 		} else {
 			return ""
 		}

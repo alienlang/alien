@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 59 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3115,6 +3115,107 @@ def xa_air_rt_w1f_fbip_u8_vec_fill_routine():
         [sym("tailcall"), "rt_w1f_u8_fill", sym("dst"), sym("off"), sym("cnt"), sym("b"), 1]
     ]
 
+# Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+# Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+def xa_air_rt_w1f_u8_vec_eq_range_routine():
+    return [
+        sym("routine"),
+        "rt_b_u8_vec_eq_range",
+        [
+            [sym("a"), sym("val")],
+            [sym("aoff_v"), sym("val")],
+            [sym("b"), sym("val")],
+            [sym("boff_v"), sym("val")],
+            [sym("cnt_v"), sym("val")]
+        ],
+        sym("->"),
+        [sym("val")],
+        [
+            sym("let"),
+            [
+                [sym("aw"), sym("i64"), [sym("val->i64"), sym("a")]],
+                [sym("bw"), sym("i64"), [sym("val->i64"), sym("b")]]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("aw"), 7], 5],
+                [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("aw")]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("aw")], -5], 248], 248],
+                [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("aw")]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("bw"), 7], 5],
+                [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("bw")]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bw")], -5], 248], 248],
+                [sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("bw")]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [
+                        sym("and"),
+                        [
+                            sym("or"),
+                            [sym("val->i64"), sym("aoff_v")],
+                            [sym("or"), [sym("val->i64"), sym("boff_v")], [sym("val->i64"), sym("cnt_v")]]
+                        ],
+                        7
+                    ],
+                    0
+                ],
+                [sym("tailcall"), "rt_prim_oob_val"]
+            ],
+            [
+                sym("let"),
+                [
+                    [sym("aoff"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("aoff_v")], 3]],
+                    [sym("boff"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("boff_v")], 3]],
+                    [sym("cnt"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("cnt_v")], 3]],
+                    [sym("alen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("aw")], 3]],
+                    [sym("blen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bw")], 3]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("u>"), sym("aoff"), sym("alen")],
+                        [sym("u>"), sym("boff"), sym("blen")],
+                        [sym("u>"), sym("cnt"), [sym("-"), sym("alen"), sym("aoff")]],
+                        [sym("u>"), sym("cnt"), [sym("-"), sym("blen"), sym("boff")]]
+                    ],
+                    [sym("tailcall"), "rt_prim_oob_val"]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1, [sym("shr"), sym("cnt"), 6]]]
+                ],
+                [sym("if"), [sym("=="), sym("cnt"), 0], [sym("ret"), [sym("true")]]],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("aw"), sym("bw")], [sym("=="), sym("aoff"), sym("boff")]],
+                    [sym("ret"), [sym("true")]]
+                ],
+                [
+                    sym("tailcall"),
+                    "rt_w1d_eq_bytes_val",
+                    [sym("+"), [sym("+"), sym("aw"), 11], sym("aoff")],
+                    sym("cnt"),
+                    [sym("+"), [sym("+"), sym("bw"), 11], sym("boff")],
+                    sym("cnt")
+                ]
+            ]
+        ]
+    ]
+
 # Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list.
 def xa_air_rt_w1f_routines():
     return [
@@ -3165,6 +3266,7 @@ def xa_air_rt_w1f_routines():
         xa_air_rt_w1f_fbip_u8_vec_copy_routine(),
         xa_air_rt_w1f_u8_fill_routine(),
         xa_air_rt_w1f_u8_vec_fill_routine(),
-        xa_air_rt_w1f_fbip_u8_vec_fill_routine()
+        xa_air_rt_w1f_fbip_u8_vec_fill_routine(),
+        xa_air_rt_w1f_u8_vec_eq_range_routine()
     ]
 

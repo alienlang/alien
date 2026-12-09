@@ -1707,7 +1707,7 @@ export function xaTypBuiltinVec3Arg(hn: unknown, argc: unknown, idx: unknown): u
     } else {
       return 1n;
     }
-  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy"))) {
+  } else if ((al_equal(argc, 5n) && al_truthy(xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range")))) {
     if ((al_equal(idx, 0n) || al_equal(idx, 2n))) {
       return "u8-vec";
     } else {

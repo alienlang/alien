@@ -762,6 +762,10 @@ function xaOpId(op) {
           return 54n;
         } else if (al_equal(op, "rep-movsq")) {
           return 55n;
+        } else if (al_equal(op, "rep-stosb")) {
+          return 243n;
+        } else if (al_equal(op, "rep-stosq")) {
+          return 244n;
         } else if (al_equal(op, "rdtsc")) {
           return 68n;
         } else if (al_equal(op, "ror-ri32")) {
@@ -4022,6 +4026,8 @@ function xaGcdRegpos(op) {
     case 233n:
     case 234n:
     case 237n:
+    case 243n:
+    case 244n:
     {
       return null;
     }
@@ -6035,6 +6041,14 @@ function xaGasInstHigh(op, ins) {
     case 242n:
     {
       return xaGasXx("  sha1msg2 ", nth(1n, ins), nth(2n, ins));
+    }
+    case 243n:
+    {
+      return "  rep stosb\n";
+    }
+    case 244n:
+    {
+      return "  rep stosq\n";
     }
     case 161n:
     {

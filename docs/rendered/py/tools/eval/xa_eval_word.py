@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 11 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 13 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -27,6 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
     return True if a == b else None
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 
 xae_def_b_bytes_at(xae_b_bytes_u16_at, "bytes-u16-at", 2, bytes_u16_at)
 
@@ -169,6 +171,36 @@ def xae_b_u8_vec_fill(args, genv):
         b = xae_expect_idx(nth(3, args), "u8-vec-fill")
         return u8_vec_fill(d, off, cnt, b)
 
+# Recursive byte-range comparison helper for xae-b-u8-vec-eq-range.
+def xae_u8_eq_range_loop(a, aoff, b, boff, i, cnt):
+    if (i >= cnt):
+        return True
+    elif (not al_num_eq(al_vec_ref(a, (aoff + i)), al_vec_ref(b, (boff + i)))):
+        return None
+    else:
+        return xae_u8_eq_range_loop(a, aoff, b, boff, (i + 1), cnt)
+
+# Checked byte-range equality between two u8-vecs validating receivers and bounds.
+def xae_b_u8_vec_eq_range(args, genv):
+    xae_arity_exact(args, 5, "u8-vec-eq-range")
+    a = xae_expect_u8vec(head(args), "u8-vec-eq-range")
+    b = xae_expect_u8vec(nth(2, args), "u8-vec-eq-range")
+    aoff = xae_expect_cidx(nth(1, args), "u8-vec-eq-range")
+    boff = xae_expect_cidx(nth(3, args), "u8-vec-eq-range")
+    cnt = xae_expect_cidx(nth(4, args), "u8-vec-eq-range")
+    al = al_len(a)
+    bl = al_len(b)
+    if ((aoff < 0) or
+        (boff < 0) or
+        (cnt < 0) or
+        (aoff > al) or
+        (boff > bl) or
+        (cnt > (al - aoff)) or
+        (cnt > (bl - boff))):
+        return xae_raise("Index out of bounds")
+    else:
+        return xae_u8_eq_range_loop(a, aoff, b, boff, 0, cnt)
+
 # Registers the word builtins in the global binding map built by xae-make-env-ex.
 def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
     return xae_reg_builtins(
@@ -211,7 +243,8 @@ def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
             sym("u8-vec-set-u32"),
             sym("u8-vec-set-u56"),
             sym("u8-vec-copy"),
-            sym("u8-vec-fill")
+            sym("u8-vec-fill"),
+            sym("u8-vec-eq-range")
         ]
     )
 
@@ -294,6 +327,8 @@ def xae_dispatch_word(bname, arg_vals, genv):
         return xae_b_u8_vec_copy(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-fill")):
         return xae_b_u8_vec_fill(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u8-vec-eq-range")):
+        return xae_b_u8_vec_eq_range(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 

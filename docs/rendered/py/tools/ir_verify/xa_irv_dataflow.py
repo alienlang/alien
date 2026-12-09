@@ -1158,6 +1158,8 @@ def xav_inst_rw_masks(ins):
         return (1, 2051, 0, 0)
     elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55):
         return (194, 194, 0, 0)
+    elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
+        return (131, 130, 0, 0)
     elif al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 189):
         return (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
     elif al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):

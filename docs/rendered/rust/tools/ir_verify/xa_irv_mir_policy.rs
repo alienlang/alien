@@ -477,7 +477,13 @@ pub fn xav_amir_jtbl_load_site(imap: XaiInstVec, s: i64, cur: i64, dst_reg: i64,
             } else {
                 (-1, None)
             }
-        } else if ((op == 9) || (op == 59) || (op == 53) || (op == 54) || (op == 55)) {
+        } else if ((op == 9) ||
+            (op == 59) ||
+            (op == 53) ||
+            (op == 54) ||
+            (op == 55) ||
+            (op == 243) ||
+            (op == 244)) {
             (-1, None)
         } else if (!((xav_gpr_write_superset(ins) & xav_bitm(dst_reg)) == 0)) {
             (-1, None)
@@ -1731,7 +1737,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 4
             } else if ((nm == "rt_b_uring_ring_pwrite_sync") ||
                 (nm == "rt_b_u8_vec_copy_str_2d") ||
-                (nm == "rt_b_u8_vec_copy")) {
+                (nm == "rt_b_u8_vec_copy") ||
+                (nm == "rt_b_u8_vec_eq_range")) {
                 5
             } else if ((nm == "rt_b_unix_read_line_bounded") ||
                 (nm == "rt_b_unix_write_bounded") ||
@@ -2701,6 +2708,12 @@ pub fn xav_amir_clob_slot_err(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, w
         } else {
             "rep movs over the frame while a call-clobbered spill is live"
         }
+    } else if ((op == 243) || (op == 244)) {
+        if (xav_fp_base_ea(7, rsp, framed, fpm)).is_none() {
+            ""
+        } else {
+            "rep stos over the frame while a call-clobbered spill is live"
+        }
     } else if (op == 19) {
         if al_truthy(&(xav_amir_clob_range_p(rslots, al_wrap((rsp + 8)), 8))) {
             "pop of a call-clobbered spill slot"
@@ -2767,6 +2780,8 @@ pub fn xav_amir_clob_dead_err(ins: Vec<Val>, mkind: i64, base: i64, rsp: i64, fr
             concat("call-clobbered register ", xav_reg_name(esc), " escapes register file")
         } else if (((op == 54) || (op == 55)) && (!((c0 & 194) == 0))) {
             "rep movs through call-clobbered rcx/rsi/rdi"
+        } else if (((op == 243) || (op == 244)) && (!((c0 & 131) == 0))) {
+            "rep stos through call-clobbered rax/rcx/rdi"
         } else if ((op == 53) && (!((c0 & 1989) == 0))) {
             "call-clobbered register passed to syscall"
         } else {

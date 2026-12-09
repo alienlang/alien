@@ -3494,6 +3494,8 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     case 103n:
     case 104n:
     case 105n:
+    case 243n:
+    case 244n:
     {
       return acc;
     }

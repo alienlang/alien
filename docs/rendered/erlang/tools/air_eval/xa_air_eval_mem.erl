@@ -3096,6 +3096,7 @@ xaire_packed_rt_spec(Rname) ->
         AlCase_9 when AlCase_9 =:= "rt_b_u8_vec_set_u56"; AlCase_9 =:= "rt_fbip_u8_vec_set_u56" -> al_cons(3, 'u8-vec-set-u56');
         AlCase_10 when AlCase_10 =:= "rt_b_u8_vec_copy"; AlCase_10 =:= "rt_fbip_u8_vec_copy" -> al_cons(5, 'u8-vec-copy');
         AlCase_11 when AlCase_11 =:= "rt_b_u8_vec_fill"; AlCase_11 =:= "rt_fbip_u8_vec_fill" -> al_cons(4, 'u8-vec-fill');
+        "rt_b_u8_vec_eq_range" -> al_cons(5, 'u8-vec-eq-range');
         "rt_b_u8_vec_sum" -> al_cons(1, 'u8-vec-sum');
         "rt_b_u8_vec_find" -> al_cons(3, 'u8-vec-find');
         "rt_b_slice" -> al_cons(3, slice);

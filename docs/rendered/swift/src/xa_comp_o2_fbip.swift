@@ -920,6 +920,24 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
             }
         } else if (argc == 3 && hn == "u8-vec-find" && xaO2IsVarP(args.0, active) != nil) {
             return (true, ([nth(1, args), nil, active, shad], ([nth(2, args), nil, active, shad], rem)))
+        } else if (argc == 5 && hn == "u8-vec-eq-range") {
+            let a0 = args.0
+            let a2 = nth(2, args)
+            let o1 = [nth(1, args), nil, active, shad]
+            let o3 = [nth(3, args), nil, active, shad]
+            let o4 = [nth(4, args), nil, active, shad]
+            let base = (o1, (o3, (o4, rem)))
+            if xaO2IsVarP(a0, active) != nil {
+                if xaO2IsVarP(a2, active) != nil {
+                    return (true, base)
+                } else {
+                    return (true, ([a2, nil, active, shad], base))
+                }
+            } else if xaO2IsVarP(a2, active) != nil {
+                return (true, ([a0, nil, active, shad], base))
+            } else {
+                return nil
+            }
         } else {
             return nil
         }

@@ -1075,6 +1075,29 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
             (argc == 3L && hn == "u8-vec-find" && xaO2IsVarP(args.first, active) != null) -> {
                 return Pair(true, Pair(listOf(nth(1L, args), null, active, shad), Pair(listOf(nth(2L, args), null, active, shad), rem)))
             }
+            (argc == 5L && hn == "u8-vec-eq-range") -> {
+                val a0 = args.first
+                val a2 = nth(2L, args)
+                val o1 = listOf(nth(1L, args), null, active, shad)
+                val o3 = listOf(nth(3L, args), null, active, shad)
+                val o4 = listOf(nth(4L, args), null, active, shad)
+                val base = Pair(o1, Pair(o3, Pair(o4, rem)))
+                when {
+                    xaO2IsVarP(a0, active) != null -> {
+                        if (xaO2IsVarP(a2, active) != null) {
+                            return Pair(true, base)
+                        } else {
+                            return Pair(true, Pair(listOf(a2, null, active, shad), base))
+                        }
+                    }
+                    xaO2IsVarP(a2, active) != null -> {
+                        return Pair(true, Pair(listOf(a0, null, active, shad), base))
+                    }
+                    else -> {
+                        return null
+                    }
+                }
+            }
             else -> {
                 return null
             }

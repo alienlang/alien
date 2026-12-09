@@ -816,22 +816,73 @@ private fun xaAirRtW1sGcArenaRoutinesPart01(): Any? {
                 listOf(listOf("depth", "i64", listOf("tc-load", "arena-depth"))),
                 listOf(
                     "if",
-                    listOf("u>=", "depth", 64L),
-                    listOf("progn", listOf("call-void", "rt_err_arena_depth"), listOf("ret"))
+                    listOf("!=", "depth", 0L),
+                    listOf(
+                        "progn",
+                        listOf(
+                            "if",
+                            listOf("u>=", "depth", 64L),
+                            listOf("progn", listOf("call-void", "rt_err_arena_depth"), listOf("ret"))
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("tc", "i64", listOf("tc-load", "base")),
+                                listOf(
+                                    "ent",
+                                    "ptr",
+                                    listOf("i64->ptr", listOf("+", listOf("+", "tc", 63424L), listOf("shl", "depth", 5L)))
+                                ),
+                                listOf("cur_hp", "i64", listOf("hp-get")),
+                                listOf("caller_fp", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("fp-get")), 0L))
+                            ),
+                            listOf("store", "i64", "ent", 0L, "cur_hp"),
+                            listOf(
+                                "store",
+                                "i64",
+                                "ent",
+                                8L,
+                                listOf(
+                                    "or",
+                                    listOf(
+                                        "and",
+                                        listOf("+", listOf("tc-load", "gc-minor-cnt"), listOf("tc-load", "gc-major-cnt")),
+                                        4294967295L
+                                    ),
+                                    listOf("shl", listOf("tc-load", "remset-count"), 32L)
+                                )
+                            ),
+                            listOf("store", "i64", "ent", 16L, listOf("shl", listOf("tc-load", "catch-top"), 1L)),
+                            listOf("store", "i64", "ent", 24L, "caller_fp"),
+                            listOf("tc-store", "arena-base", "cur_hp"),
+                            listOf("tc-store", "arena-depth", listOf("+", "depth", 1L)),
+                            listOf(
+                                "storex",
+                                "i64",
+                                listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                "depth",
+                                8L,
+                                0L,
+                                listOf("tc-load", "arena-epoch")
+                            ),
+                            listOf("tc-store", "arena-epoch", 0L),
+                            listOf("ret")
+                        )
+                    )
                 ),
                 listOf(
                     "let*",
                     listOf(
                         listOf("tc", "i64", listOf("tc-load", "base")),
-                        listOf("ent", "i64", listOf("+", listOf("+", "tc", 63424L), listOf("shl", "depth", 5L))),
+                        listOf("ent", "ptr", listOf("i64->ptr", listOf("+", "tc", 63424L))),
                         listOf("cur_hp", "i64", listOf("hp-get")),
                         listOf("caller_fp", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("fp-get")), 0L))
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", "ent"), 0L, "cur_hp"),
+                    listOf("store", "i64", "ent", 0L, "cur_hp"),
                     listOf(
                         "store",
                         "i64",
-                        listOf("i64->ptr", "ent"),
+                        "ent",
                         8L,
                         listOf(
                             "or",
@@ -843,16 +894,15 @@ private fun xaAirRtW1sGcArenaRoutinesPart01(): Any? {
                             listOf("shl", listOf("tc-load", "remset-count"), 32L)
                         )
                     ),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "ent"),
-                        16L,
-                        listOf("shl", listOf("tc-load", "catch-top"), 1L)
-                    ),
-                    listOf("store", "i64", listOf("i64->ptr", "ent"), 24L, "caller_fp"),
+                    listOf("store", "i64", "ent", 16L, listOf("shl", listOf("tc-load", "catch-top"), 1L)),
+                    listOf("store", "i64", "ent", 24L, "caller_fp"),
                     listOf("tc-store", "arena-base", "cur_hp"),
                     listOf("tc-store", "arena-depth", listOf("+", "depth", 1L)),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("tc-load", "arena-epoch"), 0L),
+                        listOf("tc-store", "arena-epoch", "depth")
+                    ),
                     listOf("ret")
                 )
             )
@@ -867,7 +917,8 @@ private fun xaAirRtW1sGcArenaRoutinesPart01(): Any? {
             listOf(
                 "let*",
                 listOf(
-                    listOf("depth", "i64", listOf("tc-load", "arena-depth")),
+                    listOf("orig_depth", "i64", listOf("tc-load", "arena-depth")),
+                    listOf("depth", "i64", "orig_depth"),
                     listOf("arr", "i64", listOf("+", listOf("tc-load", "base"), 63424L)),
                     listOf("new_abase", "i64", 0L)
                 ),
@@ -910,7 +961,16 @@ private fun xaAirRtW1sGcArenaRoutinesPart01(): Any? {
                     )
                 ),
                 listOf("tc-store", "arena-depth", "depth"),
-                listOf("tc-store", "arena-base", "new_abase")
+                listOf("tc-store", "arena-base", "new_abase"),
+                listOf(
+                    "if",
+                    listOf("and", listOf("<", "depth", "orig_depth"), listOf(">", "depth", 0L)),
+                    listOf(
+                        "tc-store",
+                        "arena-epoch",
+                        listOf("loadx", "i64", listOf("i64->ptr", listOf("+", "arr", 8768L)), "depth", 8L, 0L)
+                    )
+                )
             )
         )
     )
@@ -964,6 +1024,11 @@ private fun xaAirRtW1sGcArenaRoutinesPart02(): Any? {
                         "let",
                         listOf(listOf("ent", "i64", listOf("+", "arr", listOf("shl", listOf("-", "target_depth", 1L), 5L)))),
                         listOf("tc-store", "arena-base", listOf("load", "i64", listOf("i64->ptr", "ent"), 0L)),
+                        listOf(
+                            "tc-store",
+                            "arena-epoch",
+                            listOf("loadx", "i64", listOf("i64->ptr", listOf("+", "tc", 72192L)), "target_depth", 8L, 0L)
+                        ),
                         listOf(
                             "if",
                             listOf("!=", "dirty", 0L),
@@ -2413,6 +2478,11 @@ private fun xaAirRtW1sGcArenaRoutinesPart06(): Any? {
                             "let",
                             listOf(listOf("outer", "i64", listOf("+", "arr", listOf("shl", listOf("-", "new_depth", 1L), 5L)))),
                             listOf(
+                                "tc-store",
+                                "arena-epoch",
+                                listOf("loadx", "i64", listOf("i64->ptr", listOf("+", "tc", 72192L)), "new_depth", 8L, 0L)
+                            ),
+                            listOf(
                                 "store",
                                 "i64",
                                 listOf("i64->ptr", "outer"),
@@ -2659,7 +2729,16 @@ private fun xaAirRtW1sGcArenaRoutinesPart07(): Any? {
                         )
                     ),
                     listOf("tc-store", "arena-depth", "new_depth"),
-                    listOf("tc-store", "arena-base", "new_abase")
+                    listOf("tc-store", "arena-base", "new_abase"),
+                    listOf(
+                        "if",
+                        listOf(">", "new_depth", 0L),
+                        listOf(
+                            "tc-store",
+                            "arena-epoch",
+                            listOf("loadx", "i64", listOf("i64->ptr", listOf("+", "tc", 72192L)), "new_depth", 8L, 0L)
+                        )
+                    )
                 ),
                 listOf(
                     "let*",
@@ -2709,6 +2788,11 @@ private fun xaAirRtW1sGcArenaRoutinesPart07(): Any? {
                         listOf(listOf("outer", "i64", listOf("-", "ent", 32L))),
                         listOf("tc-store", "arena-base", listOf("load", "i64", listOf("i64->ptr", "outer"), 0L)),
                         listOf(
+                            "tc-store",
+                            "arena-epoch",
+                            listOf("loadx", "i64", listOf("i64->ptr", listOf("+", "tc", 72192L)), "new_depth", 8L, 0L)
+                        ),
+                        listOf(
                             "store",
                             "i64",
                             listOf("i64->ptr", "outer"),
@@ -2753,6 +2837,112 @@ private fun xaAirRtW1sGcArenaRoutinesPart08(): Any? {
         listOf(
             "routine",
             "rt_arena_exit",
+            listOf(listOf("v", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let",
+                listOf(listOf("depth", "i64", listOf("tc-load", "arena-depth"))),
+                listOf("if", listOf("!=", "depth", 1L), listOf("tailcall", "rt_w1s_arena_exit_nest", "v")),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("tc", "i64", listOf("tc-load", "base")),
+                        listOf("ent", "i64", listOf("+", "tc", 63424L)),
+                        listOf("flags", "i64", listOf("load", "i64", listOf("i64->ptr", "ent"), 16L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "flags", 1L), 0L),
+                        listOf("tailcall", "rt_w1s_arena_exit_dirty", "v")
+                    ),
+                    listOf(
+                        "if",
+                        listOf(
+                            "!=",
+                            listOf("and", listOf("load", "i64", listOf("i64->ptr", "ent"), 8L), 4294967295L),
+                            listOf(
+                                "and",
+                                listOf("+", listOf("tc-load", "gc-minor-cnt"), listOf("tc-load", "gc-major-cnt")),
+                                4294967295L
+                            )
+                        ),
+                        listOf("tailcall", "rt_w1s_arena_exit_dirty", "v")
+                    ),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf("saved_hp", "i64", listOf("load", "i64", listOf("i64->ptr", "ent"), 0L)),
+                            listOf("cur_hp", "i64", listOf("hp-get"))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("u<=", "cur_hp", "saved_hp"),
+                            listOf("tailcall", "rt_w1s_arena_exit_dirty", "v")
+                        ),
+                        listOf("tc-store", "mv-roots", 0L, listOf(null)),
+                        listOf("tc-store", "mv-roots", 1L, listOf(null)),
+                        listOf("tc-store", "mv-roots", 2L, listOf(null)),
+                        listOf("tc-store", "mv-roots", 3L, listOf(null)),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "flags", 2L), 0L),
+                            listOf("tailcall", "rt_w1s_arena_exit_remchk", "v")
+                        ),
+                        listOf(
+                            "let",
+                            listOf(listOf("z", "i64", listOf("-", "depth", 1L))),
+                            listOf("tc-store", "arena-depth", "z"),
+                            listOf("tc-store", "arena-base", "z")
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("vw", "i64", listOf("val->i64", "v")),
+                                listOf("tg", "i64", listOf("and", "vw", 7L))
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("u<", listOf("-", "tg", 1L), 6L),
+                                    listOf(
+                                        "u<",
+                                        listOf("-", listOf("-", "vw", "tg"), "saved_hp"),
+                                        listOf("-", "cur_hp", "saved_hp")
+                                    )
+                                ),
+                                listOf("tailcall", "rt_w1s_arena_exit_evac", "v", "saved_hp", "cur_hp", 0L)
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "or",
+                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L), 0L),
+                                listOf("==", listOf("tc-load", "sandbox"), 2L)
+                            ),
+                            listOf("tailcall", "rt_w1s_arena_reset_ret", "v", "tc", "saved_hp")
+                        ),
+                        listOf("hp-set", "saved_hp"),
+                        listOf(
+                            "if",
+                            listOf(
+                                "u<",
+                                listOf("+", listOf("tc-load", "nursery-start"), listOf("tc-load", "nursery-size")),
+                                listOf("tc-load", "nursery-end")
+                            ),
+                            listOf("tailcall", "rt_w1s_arena_shrink_ret", "v")
+                        ),
+                        listOf("ret", "v")
+                    )
+                )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1s_arena_exit_nest",
             listOf(listOf("v", "val")),
             "->",
             listOf("val"),
@@ -2811,12 +3001,12 @@ private fun xaAirRtW1sGcArenaRoutinesPart08(): Any? {
                         listOf(
                             "tc-store",
                             "arena-base",
-                            listOf(
-                                "if",
-                                listOf("==", "new_depth", 0L),
-                                0L,
-                                listOf("load", "i64", listOf("i64->ptr", listOf("-", "ent", 32L)), 0L)
-                            )
+                            listOf("load", "i64", listOf("i64->ptr", listOf("-", "ent", 32L)), 0L)
+                        ),
+                        listOf(
+                            "tc-store",
+                            "arena-epoch",
+                            listOf("loadx", "i64", listOf("i64->ptr", listOf("+", "tc", 72192L)), "new_depth", 8L, 0L)
                         ),
                         listOf(
                             "let*",
@@ -2848,19 +3038,6 @@ private fun xaAirRtW1sGcArenaRoutinesPart08(): Any? {
                             listOf("tailcall", "rt_w1s_arena_reset_ret", "v", "tc", "saved_hp")
                         ),
                         listOf("hp-set", "saved_hp"),
-                        listOf(
-                            "if",
-                            listOf("==", "new_depth", 0L),
-                            listOf(
-                                "if",
-                                listOf(
-                                    "u<",
-                                    listOf("+", listOf("tc-load", "nursery-start"), listOf("tc-load", "nursery-size")),
-                                    listOf("tc-load", "nursery-end")
-                                ),
-                                listOf("tailcall", "rt_w1s_arena_shrink_ret", "v")
-                            )
-                        ),
                         listOf("ret", "v")
                     )
                 )

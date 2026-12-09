@@ -112,6 +112,8 @@ func xaO2NoallocBuiltinP(_ hn: Any?, _ args: Any?, _ hasraw: Any?) -> Any? {
         return xaO2NoallocBuiltin1P(hn)
     } else if argc == 2 {
         return xaO2NoallocBuiltin2P(hn, args, hasraw)
+    } else if (argc == 5 && hn == "u8-vec-eq-range") {
+        return true
     } else {
         return (argc == 3 &&
             xaStrIn(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != nil)

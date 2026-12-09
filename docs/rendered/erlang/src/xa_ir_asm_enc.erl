@@ -98,7 +98,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
         207 -> 3;
         4 -> xa_movri_size(al_nth(1, Ins), al_nth(2, Ins));
         5 -> 6;
-        AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75; AlCase_3 =:= 228; AlCase_3 =:= 231; AlCase_3 =:= 233; AlCase_3 =:= 234 -> 2;
+        AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75; AlCase_3 =:= 228; AlCase_3 =:= 231; AlCase_3 =:= 233; AlCase_3 =:= 234; AlCase_3 =:= 243 -> 2;
         AlCase_4 when AlCase_4 =:= 7; AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> 5;
         AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33 -> xa_aluri_size(al_nth(1, Ins), al_nth(2, Ins));
         13 -> xa_testri_size(al_nth(1, Ins), al_nth(2, Ins));
@@ -224,7 +224,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 3;
             false -> 2
         end;
-        AlCase_31 when AlCase_31 =:= 1; AlCase_31 =:= 22; AlCase_31 =:= 23; AlCase_31 =:= 24; AlCase_31 =:= 25; AlCase_31 =:= 26; AlCase_31 =:= 27; AlCase_31 =:= 28; AlCase_31 =:= 29; AlCase_31 =:= 30; AlCase_31 =:= 55; AlCase_31 =:= 56; AlCase_31 =:= 57; AlCase_31 =:= 58; AlCase_31 =:= 61; AlCase_31 =:= 62; AlCase_31 =:= 63; AlCase_31 =:= 64; AlCase_31 =:= 65; AlCase_31 =:= 66; AlCase_31 =:= 67; AlCase_31 =:= 182 -> 3;
+        AlCase_31 when AlCase_31 =:= 1; AlCase_31 =:= 22; AlCase_31 =:= 23; AlCase_31 =:= 24; AlCase_31 =:= 25; AlCase_31 =:= 26; AlCase_31 =:= 27; AlCase_31 =:= 28; AlCase_31 =:= 29; AlCase_31 =:= 30; AlCase_31 =:= 55; AlCase_31 =:= 56; AlCase_31 =:= 57; AlCase_31 =:= 58; AlCase_31 =:= 61; AlCase_31 =:= 62; AlCase_31 =:= 63; AlCase_31 =:= 64; AlCase_31 =:= 65; AlCase_31 =:= 66; AlCase_31 =:= 67; AlCase_31 =:= 182; AlCase_31 =:= 244 -> 3;
         _ -> xa_x64_mir_unknown_err(al_car(Ins))
     end.
 
@@ -646,6 +646,8 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
         240 -> xa_enc_0f38_xx_raw(200, al_nth(1, Ins), al_nth(2, Ins), Acc);
         241 -> xa_enc_0f38_xx_raw(201, al_nth(1, Ins), al_nth(2, Ins), Acc);
         242 -> xa_enc_0f38_xx_raw(202, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        243 -> al_cons(xa_pk2(243, 170), Acc);
+        244 -> al_cons(xa_pk3(243, 72, 171), Acc);
         161 -> xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         162 -> xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 185, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         163 -> xa_enc_xorrr32_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);

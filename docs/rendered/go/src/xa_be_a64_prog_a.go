@@ -474,6 +474,8 @@ func xaBeA64RtDataGlobalsBaseCore() any {
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_nur_rsv_end"},
 		[]any{alSym("u64"), 0},
+		[]any{alSym("lbl"), "rt_arena_epoch_gen"},
+		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_const_frozen"},
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_perm_lock"},

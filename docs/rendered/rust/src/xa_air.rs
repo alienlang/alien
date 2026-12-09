@@ -1224,6 +1224,12 @@ pub fn xa_air_tc_slot_info_lo(name: Val) -> Val {
         vec![65488, None]
     } else if (name == "arena-depth") {
         vec![65496, None]
+    } else if (name == "arena-epoch") {
+        vec![70112, None]
+    } else if (name == "arena-epoch-gen") {
+        vec![70120, None]
+    } else if (name == "arena-epochs") {
+        vec![72192, None]
     } else if (name == "arena-stack") {
         vec![63424, None]
     } else if (name == "base") {
@@ -1382,6 +1388,8 @@ pub fn xa_air_tc_slot_qwords(slot: Val) -> Val {
         6836
     } else if (slot == "arena-stack") {
         256
+    } else if (slot == "arena-epochs") {
+        64
     } else if (slot == "errbuf") {
         128
     } else if (slot == "efw") {

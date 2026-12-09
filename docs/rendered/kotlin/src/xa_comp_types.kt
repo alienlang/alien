@@ -1881,7 +1881,7 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
                 }
             }
         }
-        (argc == 5L && hn == "u8-vec-copy") -> {
+        (argc == 5L && xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range") != null) -> {
             if (idx == 0L || idx == 2L) {
                 return "u8-vec"
             } else {

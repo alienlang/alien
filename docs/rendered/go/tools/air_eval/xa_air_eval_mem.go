@@ -3231,6 +3231,8 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(5, u8VecCopy)
 	case "rt_b_u8_vec_fill", "rt_fbip_u8_vec_fill":
 		return alCons(4, u8VecFill)
+	case "rt_b_u8_vec_eq_range":
+		return alCons(5, u8VecEqRange)
 	case "rt_b_u8_vec_sum":
 		return alCons(1, u8VecSum)
 	case "rt_b_u8_vec_find":

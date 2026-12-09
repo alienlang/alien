@@ -685,8 +685,8 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
     } else {
         val op = ins.first
         val alen = xavListLen(ins)
-        if (!numberp(op) || op < 0L || op > 242L || op == 146L || op == 147L || op == 149L || op == 182L) {
-            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..242: " + op.toString()
+        if (!numberp(op) || op < 0L || op > 244L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..244: " + op.toString()
         } else {
             when (op) {
                 0L, 5L, 6L, 7L, 8L, 9L, 15L, 16L, 17L, 47L, 180L -> {
@@ -2009,13 +2009,20 @@ private fun xavAmirNhrScanInsts(insts: List<Any?>, idx: Long, blkStart: Long, im
                     blkStart
                 }
             }
-            if (!numberp(op) || op < 0L || op > 242L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            if (!numberp(op) || op < 0L || op > 244L || op == 146L || op == 147L || op == 149L || op == 182L) {
                 return Pair(null, 0L)
             } else {
                 val (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)
                 val (d1, tk1) = run {
                     when {
-                        (op == 53L || op == 54L || op == 55L || op == 59L || op == 177L || op == 178L) -> {
+                        (op == 53L ||
+                            op == 54L ||
+                            op == 55L ||
+                            op == 243L ||
+                            op == 244L ||
+                            op == 59L ||
+                            op == 177L ||
+                            op == 178L) -> {
                             Pair(null, 0L)
                         }
                         op == 60L -> {
@@ -3405,6 +3412,9 @@ fun xavAmirEscapeSrc(ins: List<Any?>): Long {
         18L -> {
             return xavI1(ins)
         }
+        243L, 244L -> {
+            return 0L
+        }
         else -> {
             return -1L
         }
@@ -3804,6 +3814,25 @@ fun xavAmirImplicitMemErr(ins: List<Any?>, fpm: XaiFpMap): String {
                 }
                 (fpm.size > 0L && !((fpm.getOrDefault(37L, 0L) and 64L) == 0L)) -> {
                     return "rep movs reads through a rip-relative label address in rsi"
+                }
+                else -> {
+                    return ""
+                }
+            }
+        }
+        243L, 244L -> {
+            when {
+                !((xavFpMask(fpm) and 128L) == 0L) -> {
+                    return "rep stos through a frame-derived rdi"
+                }
+                xavTcAnyP(fpm, 128L, 0L) != null -> {
+                    return "rep stos through a thread-context rdi"
+                }
+                (fpm.size > 0L && !((fpm.getOrDefault(36L, 0L) and 128L) == 0L)) -> {
+                    return "rep stos through a local code label or jump-table rdi"
+                }
+                (fpm.size > 0L && !((fpm.getOrDefault(37L, 0L) and 128L) == 0L)) -> {
+                    return "rep stos writes through a rip-relative label address in rdi"
                 }
                 else -> {
                     return ""

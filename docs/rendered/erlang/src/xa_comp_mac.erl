@@ -1960,15 +1960,18 @@ xa_builtin_info_u8(Name) ->
                                                                     true -> [5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"];
                                                                     false -> case (Name =:= "u8-vec-fill") of
                                                                         true -> [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"];
-                                                                        false -> case (Name =:= "u8-vec-find") of
-                                                                            true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
-                                                                            false -> case (Name =:= "u8-vec-sum") of
-                                                                                true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
-                                                                                false -> case (Name =:= "u8-vec-hamming-rows") of
-                                                                                    true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
-                                                                                    false -> case (Name =:= "u8-vec-adc-rows") of
-                                                                                        true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
-                                                                                        false -> nil
+                                                                        false -> case (Name =:= "u8-vec-eq-range") of
+                                                                            true -> [5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"];
+                                                                            false -> case (Name =:= "u8-vec-find") of
+                                                                                true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
+                                                                                false -> case (Name =:= "u8-vec-sum") of
+                                                                                    true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
+                                                                                    false -> case (Name =:= "u8-vec-hamming-rows") of
+                                                                                        true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
+                                                                                        false -> case (Name =:= "u8-vec-adc-rows") of
+                                                                                            true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
+                                                                                            false -> nil
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -4392,7 +4395,10 @@ xa_typ_builtin_ret_bool(Hname, Argc) ->
                         true -> "bool";
                         false -> 0
                     end;
-                    false -> 0
+                    false -> case ((Argc =:= 5) andalso (Hname =:= "u8-vec-eq-range")) of
+                        true -> "bool";
+                        false -> 0
+                    end
                 end
             end
         end

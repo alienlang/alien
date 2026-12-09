@@ -1419,7 +1419,7 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return "str"
         else:
             return 1
-    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy")):
+    elif (al_equal(argc, 5) and al_truthy(xa_str_in(hn, "u8-vec-copy", "u8-vec-eq-range"))):
         if (al_equal(idx, 0) or al_equal(idx, 2)):
             return "u8-vec"
         else:

@@ -2409,6 +2409,12 @@ def xaire_tc_slot_info(name: str) -> XaaeAnyList:
         return [65488, None]
     elif al_equal(name, "arena-depth"):
         return [65496, None]
+    elif al_equal(name, "arena-epoch"):
+        return [70112, None]
+    elif al_equal(name, "arena-epoch-gen"):
+        return [70120, None]
+    elif al_equal(name, "arena-epochs"):
+        return [72192, None]
     elif al_equal(name, "errbuf"):
         return [65536, None]
     elif al_equal(name, "efw"):
@@ -2446,6 +2452,8 @@ def xaire_tc_slot_qwords(name: str) -> int:
         return 6836
     elif al_equal(name, "arena-stack"):
         return 256
+    elif al_equal(name, "arena-epochs"):
+        return 64
     elif al_equal(name, "errbuf"):
         return 128
     elif al_equal(name, "efw"):

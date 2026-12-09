@@ -72,8 +72,9 @@ def xa_air_rt_w2p_pool_part_01():
                         [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
                         [sym("cd"), sym("i64"), [sym("if"), [sym("u>"), sym("d"), 64], 64, sym("d")]],
                         [sym("nb"), sym("i64"), [sym("shl"), sym("cd"), 5]],
-                        [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048]]],
+                        [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2560]]],
                         [sym("abase"), sym("i64"), [sym("tc-load"), sym("arena-base")]],
+                        [sym("aep"), sym("i64"), [sym("tc-load"), sym("arena-epoch")]],
                         [
                             sym("ep0"),
                             sym("i64"),
@@ -86,8 +87,19 @@ def xa_air_rt_w2p_pool_part_01():
                         [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
                         sym("nb")
                     ],
+                    [
+                        sym("if"),
+                        [sym(">"), sym("cd"), 1],
+                        [
+                            sym("memcpy"),
+                            [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2048]],
+                            [sym("i64->ptr"), [sym("+"), sym("tc"), 72192]],
+                            [sym("shl"), sym("cd"), 3]
+                        ]
+                    ],
                     [sym("tc-store"), sym("arena-depth"), 0],
                     [sym("tc-store"), sym("arena-base"), 0],
+                    [sym("tc-store"), sym("arena-epoch"), 0],
                     [
                         sym("let"),
                         [
@@ -108,7 +120,18 @@ def xa_air_rt_w2p_pool_part_01():
                             [sym("i64->ptr"), sym("sbuf")],
                             sym("nb")
                         ],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("cd"), 1],
+                            [
+                                sym("memcpy"),
+                                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192]],
+                                [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2048]],
+                                [sym("shl"), sym("cd"), 3]
+                            ]
+                        ],
                         [sym("tc-store"), sym("arena-depth"), sym("cd")],
+                        [sym("tc-store"), sym("arena-epoch"), sym("aep")],
                         [
                             sym("if"),
                             [
@@ -1922,6 +1945,7 @@ def xa_air_rt_w2p_pool_part_08():
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69792]], 0]
                     ],
                     [sym("store"), sym("i64"), sym("sb"), 2376, sym("is_nest")],
+                    [sym("store"), sym("i64"), sym("sb"), 2384, [sym("tc-load"), sym("arena-epoch")]],
                     [
                         sym("let"),
                         [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
@@ -1936,6 +1960,16 @@ def xa_air_rt_w2p_pool_part_08():
                                     [sym("i64->ptr"), [sym("+"), sym("save_buf"), 256]],
                                     [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
                                     [sym("shl"), sym("cad"), 5]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">"), sym("cad"), 1],
+                                    [
+                                        sym("memcpy"),
+                                        [sym("i64->ptr"), [sym("+"), sym("save_buf"), 2392]],
+                                        [sym("i64->ptr"), [sym("+"), sym("tc"), 72192]],
+                                        [sym("shl"), sym("cad"), 3]
+                                    ]
                                 ]
                             ]
                         ]
@@ -1959,6 +1993,7 @@ def xa_air_rt_w2p_pool_part_08():
                         [sym("tc-store"), sym("semi-size"), [sym("load"), sym("i64"), sym("scp"), 64]],
                         [sym("tc-store"), sym("arena-base"), 0],
                         [sym("tc-store"), sym("arena-depth"), 0],
+                        [sym("tc-store"), sym("arena-epoch"), 0],
                         [sym("tc-store"), sym("non-main"), 2],
                         [sym("tc-store"), sym("sandbox"), 0],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69632]], 0, sym("save_buf")],
@@ -2069,6 +2104,7 @@ def xa_air_rt_w2p_pool_part_09():
                 [sym("tc-store"), sym("remset-count"), [sym("load"), sym("i64"), sym("sb"), 96]],
                 [sym("tc-store"), sym("remset-cap"), [sym("load"), sym("i64"), sym("sb"), 104]],
                 [sym("tc-store"), sym("arena-base"), [sym("load"), sym("i64"), sym("sb"), 112]],
+                [sym("tc-store"), sym("arena-epoch"), [sym("load"), sym("i64"), sym("sb"), 2384]],
                 [
                     sym("let"),
                     [[sym("ad"), sym("i64"), [sym("load"), sym("i64"), sym("sb"), 120]]],
@@ -2084,6 +2120,16 @@ def xa_air_rt_w2p_pool_part_09():
                                 [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
                                 [sym("i64->ptr"), [sym("+"), sym("save_buf"), 256]],
                                 [sym("shl"), sym("cad"), 5]
+                            ],
+                            [
+                                sym("if"),
+                                [sym(">"), sym("cad"), 1],
+                                [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), [sym("+"), sym("tc"), 72192]],
+                                    [sym("i64->ptr"), [sym("+"), sym("save_buf"), 2392]],
+                                    [sym("shl"), sym("cad"), 3]
+                                ]
                             ]
                         ]
                     ]
@@ -4318,7 +4364,7 @@ def xa_air_rt_w2p_pool_part_15():
             [
                 sym("let"),
                 [
-                    [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2560]]],
+                    [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 3088]]],
                     [sym("jn"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8]]
                 ],
                 [sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0],
@@ -6208,7 +6254,7 @@ def xa_air_rt_w2p_par_run_piece_2():
                                     [sym("j1p"), sym("ptr"), [sym("i64->ptr"), sym("j1")]],
                                     [sym("in_a"), sym("i64"), [sym("+"), sym("j1"), 64]],
                                     [sym("out_a"), sym("i64"), [sym("+"), sym("j1"), 192]],
-                                    [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2560]]],
+                                    [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 3088]]],
                                     [sym("local_out"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128]]],
                                     [sym("k"), sym("i64"), 0]
                                 ],
@@ -7517,15 +7563,27 @@ def xa_air_rt_w2p_pool_part_20():
                             24,
                             [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]]
                         ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 32, [sym("tc-load"), sym("arena-epoch")]],
                         [
                             sym("memcpy"),
-                            [sym("i64->ptr"), [sym("+"), sym("sbuf"), 32]],
+                            [sym("i64->ptr"), [sym("+"), sym("sbuf"), 40]],
                             [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
                             [sym("shl"), sym("cd"), 5]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("cd"), 1],
+                            [
+                                sym("memcpy"),
+                                [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2088]],
+                                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192]],
+                                [sym("shl"), sym("cd"), 3]
+                            ]
                         ],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70088]], 0, sym("sbuf")],
                         [sym("tc-store"), sym("arena-depth"), 0],
                         [sym("tc-store"), sym("arena-base"), 0],
+                        [sym("tc-store"), sym("arena-epoch"), 0],
                         [sym("ret")]
                     ]
                 ],
@@ -7550,16 +7608,28 @@ def xa_air_rt_w2p_pool_part_20():
                             [sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 0]],
                             [sym("cd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 8]],
                             [sym("abase"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 16]],
-                            [sym("ep0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 24]]
+                            [sym("ep0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 24]],
+                            [sym("aep"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 32]]
                         ],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70088]], 0, sym("prev")],
                         [
                             sym("memcpy"),
                             [sym("i64->ptr"), [sym("+"), sym("tc"), 63424]],
-                            [sym("i64->ptr"), [sym("+"), sym("sbuf"), 32]],
+                            [sym("i64->ptr"), [sym("+"), sym("sbuf"), 40]],
                             [sym("shl"), sym("cd"), 5]
                         ],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("cd"), 1],
+                            [
+                                sym("memcpy"),
+                                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192]],
+                                [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2088]],
+                                [sym("shl"), sym("cd"), 3]
+                            ]
+                        ],
                         [sym("tc-store"), sym("arena-depth"), sym("cd")],
+                        [sym("tc-store"), sym("arena-epoch"), sym("aep")],
                         [
                             sym("if"),
                             [sym("=="), sym("cd"), 0],
@@ -7663,7 +7733,7 @@ def xa_air_rt_w2p_pool_part_20():
                     sym("wasm32"),
                     [
                         sym("let"),
-                        [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2080]]]],
+                        [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2600]]]],
                         [sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
                         [
                             sym("let"),
@@ -7688,7 +7758,7 @@ def xa_air_rt_w2p_pool_part_20():
                     sym("wasm32"),
                     [
                         sym("let"),
-                        [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2080]]]],
+                        [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2600]]]],
                         [sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
                         [
                             sym("let"),
@@ -7713,7 +7783,7 @@ def xa_air_rt_w2p_pool_part_20():
                     sym("wasm32"),
                     [
                         sym("let"),
-                        [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2080]]]],
+                        [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2600]]]],
                         [sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
                         [
                             sym("let"),

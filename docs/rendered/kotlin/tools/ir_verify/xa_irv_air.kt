@@ -1662,6 +1662,9 @@ fun xavAirTcSlotRows(): List<Any?> {
     return listOf(
         listOf("arena-base", null, 1L, null),
         listOf("arena-depth", null, 1L, null),
+        listOf("arena-epoch", null, 1L, null),
+        listOf("arena-epoch-gen", null, 1L, null),
+        listOf("arena-epochs", null, 64L, null),
         listOf("arena-stack", null, 256L, null),
         listOf("base", null, 1L, null),
         listOf("caps-mask", null, 1L, null),
@@ -2166,6 +2169,7 @@ fun xavAirBuiltinCloNames(): XaiStrList {
         "u8-vec-copy",
         "u8-vec-copy-str-2d",
         "u8-vec-fill",
+        "u8-vec-eq-range",
         "u8-vec-hamming-rows",
         "u8-vec-set-u16",
         "u8-vec-set-u32",

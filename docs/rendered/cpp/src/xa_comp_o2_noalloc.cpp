@@ -641,6 +641,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return xa_o2_noalloc_builtin1_p(hn);
   } else if (al_equal(argc, int64_t{2})) {
     return xa_o2_noalloc_builtin2_p(hn, args, hasraw);
+  } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-eq-range")) {
+    return true;
   } else {
     return al_and(
       al_equal(argc, int64_t{3}),

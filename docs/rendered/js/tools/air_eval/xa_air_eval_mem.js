@@ -3327,6 +3327,10 @@ function xairePackedRtSpec(rname) {
     {
       return cons(4n, u8VecFill);
     }
+    case "rt_b_u8_vec_eq_range":
+    {
+      return cons(5n, u8VecEqRange);
+    }
     case "rt_b_u8_vec_sum":
     {
       return cons(1n, u8VecSum);

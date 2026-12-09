@@ -949,6 +949,8 @@ private fun xavAmirStepRegs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAu
                 op == 53L ||
                 op == 54L ||
                 op == 55L ||
+                op == 243L ||
+                op == 244L ||
                 op == 71L ||
                 op == 79L ||
                 op == 92L ||
@@ -3326,7 +3328,7 @@ fun xavAmirJtblFindMov(imap: XaiInstVec, startIdx: Long, curIdx: Long, dstReg: L
                         return null
                     }
                 }
-                (op == 9L || op == 59L || op == 53L || op == 54L || op == 55L) -> {
+                (op == 9L || op == 59L || op == 53L || op == 54L || op == 55L || op == 243L || op == 244L) -> {
                     return null
                 }
                 !((xavGprWriteSuperset(ins) and xavBit(dstReg)) == 0L) -> {
@@ -4426,9 +4428,9 @@ private fun xavAmirPreInsts(insts: Any?, idx: Long, fname: String, codeLbls: Xai
             val ins = insts.first
             val alen = if (pairp(ins)) xavListLen(ins) else -1L
             when {
-                !(alen > 0L && numberp(ins.first) && ins.first >= 0L && ins.first <= 242L) -> {
+                !(alen > 0L && numberp(ins.first) && ins.first >= 0L && ins.first <= 244L) -> {
                     return listOf(
-                        fname + "@" + idx.toString() + ": malformed IR instruction (expected a proper list headed by an opcode 0..242): " + ins.toString(),
+                        fname + "@" + idx.toString() + ": malformed IR instruction (expected a proper list headed by an opcode 0..244): " + ins.toString(),
                         codeLbls,
                         owners,
                         dupErr,

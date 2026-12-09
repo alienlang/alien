@@ -1850,6 +1850,8 @@ function xaBuiltinInfoU8(name) {
     return [5n, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"];
   } else if (al_equal(name, "u8-vec-fill")) {
     return [4n, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"];
+  } else if (al_equal(name, "u8-vec-eq-range")) {
+    return [5n, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"];
   } else if (al_equal(name, "u8-vec-find")) {
     return [3n, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -4018,6 +4020,8 @@ function xaTypBuiltinRetBool(hname, argc) {
     } else {
       return 0n;
     }
+  } else if ((al_equal(argc, 5n) && al_equal(hname, "u8-vec-eq-range"))) {
+    return "bool";
   } else {
     return 0n;
   }

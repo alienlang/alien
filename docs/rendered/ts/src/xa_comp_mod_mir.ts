@@ -1352,7 +1352,8 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_77 = xaRtDataQ("rt_has_sha_ni", 0n, __th_76);
   const __th_78 = xaRtDataQ("rt_has_sse42", 0n, __th_77);
   const __th_79 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_78);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_79);
+  const __th_80 = xaRtDataQ("rt_nur_rsv_end", 0n, __th_79);
+  return xaRtDataQ("rt_arena_epoch_gen", 0n, __th_80);
 }
 
 /** Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align. */

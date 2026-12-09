@@ -3384,7 +3384,7 @@ fn xa_air_rt_w1d_bytes_part_06() -> Val {
 }
 
 /// Part 7 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-/// `rt_w1d_bounded_scan` .. `rt_w1d_strbuf_err` (7 routines), verbatim in template order.
+/// `rt_w1d_bounded_scan` .. `rt_b_strbufp` (6 routines), verbatim in template order.
 // local
 fn xa_air_rt_w1d_bytes_part_07() -> Val {
     vec![
@@ -3836,26 +3836,36 @@ fn xa_air_rt_w1d_bytes_part_07() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                vec![sym("tailcall"), "rt_w1d_strbuf_alloc_arena", sym("cap"), sym("n")]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("size"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("cap"), 32], -8]],
-                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", sym("size")]],
-                    vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
+                    vec![sym("cur"), sym("i64"), vec![sym("hp-get")]],
+                    vec![sym("nxt"), sym("i64"), vec![sym("+"), sym("cur"), sym("size")]]
                 ],
-                vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("size"), 8], 208]],
-                vec![sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
-                vec![sym("store"), sym("i64"), sym("pp"), 16, sym("cap")],
                 vec![
                     sym("if"),
-                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
                     vec![
-                        sym("memset"),
-                        vec![sym("ptr+"), sym("pp"), 24],
-                        vec![sym("trunc"), sym("i8"), 0],
-                        vec![sym("-"), sym("size"), 24]
+                        sym("and"),
+                        vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
+                        vec![sym("u>="), sym("nxt"), sym("cur")],
+                        vec![sym("u<="), sym("nxt"), vec![sym("hl-get")]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("cur")]]],
+                        vec![sym("hp-set"), sym("nxt")],
+                        vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("size"), 8], 208]],
+                        vec![sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                        vec![sym("store"), sym("i64"), sym("pp"), 16, sym("cap")],
+                        vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 5]]]
                     ]
                 ],
-                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
+                vec![sym("tailcall"), "rt_w1d_strbuf_alloc_slow", sym("cap"), sym("n"), sym("size")]
             ]
         ],
         vec![
@@ -3883,7 +3893,15 @@ fn xa_air_rt_w1d_bytes_part_07() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
+/// `rt_w1d_strbuf_err` .. `rt_w1d_strbuf_copy_commit` (10 routines), verbatim in template order.
+// local
+fn xa_air_rt_w1d_bytes_part_08() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_w1d_strbuf_err",
@@ -3897,15 +3915,7 @@ fn xa_air_rt_w1d_bytes_part_07() -> Val {
                 vec![sym("data"), "rt_d_ef_strbuf"],
                 vec![sym("val->i64"), sym("sb")]
             ]
-        ]
-    ]
-}
-
-/// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-/// `rt_b_strbuf_new` .. `rt_w1d_strbuf_copy_commit` (9 routines), verbatim in template order.
-// local
-fn xa_air_rt_w1d_bytes_part_08() -> Val {
-    vec![
+        ],
         vec![
             sym("routine"),
             "rt_b_strbuf_new",
@@ -4002,19 +4012,54 @@ fn xa_air_rt_w1d_bytes_part_08() -> Val {
                     sym("let"),
                     vec![vec![sym("mode"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
                     vec![
-                        sym("ret"),
+                        sym("if"),
                         vec![
-                            sym("if"),
+                            sym("or"),
+                            vec![sym("and"), vec![sym("!="), sym("mode"), 0], vec![sym("!="), sym("mode"), 3]],
+                            vec![sym("u<"), sym("obj"), vec![sym("tc-load"), sym("old-start")]],
+                            vec![sym("u>="), sym("obj"), vec![sym("tc-load"), sym("old-bump")]]
+                        ],
+                        vec![sym("ret"), 0]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("=="), sym("ab"), 0],
+                            vec![sym("=="), vec![sym("tc-load"), sym("arena-depth")], 0]
+                        ],
+                        vec![sym("ret"), 1]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), sym("obj")]],
+                            vec![sym("totb"), sym("i64"), vec![sym("shr"), vec![sym("load"), sym("i64"), sym("p"), 0], 8]],
+                            vec![sym("cap"), sym("i64"), vec![sym("load"), sym("i64"), sym("p"), 16]],
+                            vec![sym("ep"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch")]]
+                        ],
+                        vec![
+                            sym("ret"),
                             vec![
-                                sym("and"),
-                                vec![sym("=="), sym("ab"), 0],
-                                vec![sym("=="), vec![sym("tc-load"), sym("arena-depth")], 0],
-                                vec![sym("or"), vec![sym("=="), sym("mode"), 0], vec![sym("=="), sym("mode"), 3]],
-                                vec![sym("u>="), sym("obj"), vec![sym("tc-load"), sym("old-start")]],
-                                vec![sym("u<"), sym("obj"), vec![sym("tc-load"), sym("old-bump")]]
-                            ],
-                            1,
-                            0
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("!="), sym("ep"), 0],
+                                    vec![sym("u>="), sym("totb"), vec![sym("+"), sym("cap"), 33]],
+                                    vec![
+                                        sym("=="),
+                                        vec![
+                                            sym("load"),
+                                            sym("i64"),
+                                            vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), vec![sym("-"), sym("totb"), 8]]],
+                                            0
+                                        ],
+                                        sym("ep")
+                                    ]
+                                ],
+                                1,
+                                0
+                            ]
                         ]
                     ]
                 ]
@@ -5442,7 +5487,8 @@ fn xa_air_rt_w1d_bytes_part_11() -> Val {
                                     vec![sym("or"), vec![sym("=="), sym("mode"), 0], vec![sym("=="), sym("mode"), 3]],
                                     vec![sym("u>="), sym("obj"), vec![sym("tc-load"), sym("old-start")]],
                                     vec![sym("u<"), sym("obj"), vec![sym("tc-load"), sym("old-bump")]]
-                                ]
+                                ],
+                                vec![sym("!="), vec![sym("call"), "rt_w1d_strbuf_writable", sym("sb")], 0]
                             ],
                             vec![sym("progn"), vec![sym("store"), sym("i64"), sym("p"), 3, 0], vec![sym("ret"), sym("sb")]]
                         ],

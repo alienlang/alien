@@ -301,6 +301,8 @@ function xaBeX64ShSlotTouch(ins, off, groot) {
     case 54n:
     case 55n:
     case 59n:
+    case 243n:
+    case 244n:
     {
       return sym("use");
     }

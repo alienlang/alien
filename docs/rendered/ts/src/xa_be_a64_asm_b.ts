@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2328,6 +2328,10 @@ export function xaBeA64PeepAligned8LblP(lbl: unknown): unknown {
                   {
                     return al_equal(lbl, "rt_actor_buckets");
                   }
+                  case 18n:
+                  {
+                    return al_equal(lbl, "rt_arena_epoch_gen");
+                  }
                   default:
                   {
                     return null;
@@ -3379,8 +3383,9 @@ export function xaBeA64PeepRetargetableP(ins: unknown): unknown {
 /**
  * Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
  * computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
+ * When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
  */
-export function xaBeA64PeepSplitBlks(xs: unknown, bid: unknown, curRev: unknown, curNonlbl: unknown, seenClr: unknown, buse: unknown, bdef: unknown, blUse: unknown, trapLive: unknown, callUseM: unknown, hasLadr: unknown, lblM: unknown, acc: unknown): unknown {
+export function xaBeA64PeepSplitBlksEx(xs: unknown, bid: unknown, curRev: unknown, curNonlbl: unknown, seenClr: unknown, buse: unknown, bdef: unknown, blUse: unknown, trapLive: unknown, callUseM: unknown, rawMvP: unknown, hasLadr: unknown, lblM: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     const acc1 = ((curRev === null) ? acc : cons([bid, curRev, buse, bdef, null, 536870911n, null], acc));
     return [acc1, lblM, hasLadr];
@@ -3394,15 +3399,15 @@ export function xaBeA64PeepSplitBlks(xs: unknown, bid: unknown, curRev: unknown,
         const l = nth(1n, ins);
         if (al_truthy(curNonlbl)) {
           const nbid = al_wrap((bid + 1n));
-          return xaBeA64PeepSplitBlks(r1, nbid, [ins], null, null, 0n, 0n, blUse, trapLive, callUseM, hasLadr, mapPut(lblM, l, nbid), cons([bid, curRev, buse, bdef, null, 0n, true], acc));
+          return xaBeA64PeepSplitBlksEx(r1, nbid, [ins], null, null, 0n, 0n, blUse, trapLive, callUseM, rawMvP, hasLadr, mapPut(lblM, l, nbid), cons([bid, curRev, buse, bdef, null, 0n, true], acc));
         } else {
-          return xaBeA64PeepSplitBlks(r1, bid, cons(ins, curRev), null, seenClr, buse, bdef, blUse, trapLive, callUseM, hasLadr, mapPut(lblM, l, bid), acc);
+          return xaBeA64PeepSplitBlksEx(r1, bid, cons(ins, curRev), null, seenClr, buse, bdef, blUse, trapLive, callUseM, rawMvP, hasLadr, mapPut(lblM, l, bid), acc);
         }
       }
       case sym("b"):
       case sym("b-far"):
       {
-        return xaBeA64PeepSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, hasLadr, lblM, cons([bid, cons(ins, curRev), buse, bdef, [nth(1n, ins)], 0n, null], acc));
+        return xaBeA64PeepSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, rawMvP, hasLadr, lblM, cons([bid, cons(ins, curRev), buse, bdef, [nth(1n, ins)], 0n, null], acc));
       }
       case sym("bcond"):
       case sym("bcond-far"):
@@ -3425,22 +3430,22 @@ export function xaBeA64PeepSplitBlks(xs: unknown, bid: unknown, curRev: unknown,
             ? nth(3n, ins)
             : nth(2n, ins)
         );
-        return xaBeA64PeepSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, hasLadr, lblM, cons([bid, cons(ins, curRev), buse1, bdef, [tgt], 0n, true], acc));
+        return xaBeA64PeepSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, rawMvP, hasLadr, lblM, cons([bid, cons(ins, curRev), buse1, bdef, [tgt], 0n, true], acc));
       }
       case sym("ret"):
       {
-        const ex = (al_truthy(seenClr) ? 536346625n : 536346879n);
-        return xaBeA64PeepSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, hasLadr, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, ex, null], acc));
+        const ex = ((al_truthy(seenClr) && (!al_truthy(rawMvP))) ? 536346625n : 536346879n);
+        return xaBeA64PeepSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, rawMvP, hasLadr, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, ex, null], acc));
       }
       case sym("brk"):
       {
-        return xaBeA64PeepSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, hasLadr, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, 0n, null], acc));
+        return xaBeA64PeepSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, rawMvP, hasLadr, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, 0n, null], acc));
       }
       case sym("br"):
       {
         const u = xaBeA64PeepGbit(nth(1n, ins));
         const buse1 = (buse | (u & (536870911n ^ bdef)));
-        return xaBeA64PeepSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, hasLadr, lblM, cons([bid, cons(ins, curRev), buse1, bdef, null, 536870911n, null], acc));
+        return xaBeA64PeepSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, blUse, trapLive, callUseM, rawMvP, hasLadr, lblM, cons([bid, cons(ins, curRev), buse1, bdef, null, 536870911n, null], acc));
       }
       default:
       {
@@ -3462,9 +3467,14 @@ export function xaBeA64PeepSplitBlks(xs: unknown, bid: unknown, curRev: unknown,
             )
         );
         const sc1 = ((al_eq(op, sym("str-x")) && al_equal(nth(2n, ins), 28n) && al_equal(nth(3n, ins), 224n)) ? al_equal(nth(1n, ins), 31n) : ((al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) ? null : seenClr));
-        return xaBeA64PeepSplitBlks(r1, bid, cons(ins, curRev), true, sc1, buse1, bdef1, blUse, trapLive, callUseM, ladr1, lblM, acc);
+        return xaBeA64PeepSplitBlksEx(r1, bid, cons(ins, curRev), true, sc1, buse1, bdef1, blUse, trapLive, callUseM, rawMvP, ladr1, lblM, acc);
       }
     }
   }
+}
+
+/** Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`). */
+export function xaBeA64PeepSplitBlks(xs: unknown, bid: unknown, curRev: unknown, curNonlbl: unknown, seenClr: unknown, buse: unknown, bdef: unknown, blUse: unknown, trapLive: unknown, callUseM: unknown, hasLadr: unknown, lblM: unknown, acc: unknown): unknown {
+  return xaBeA64PeepSplitBlksEx(xs, bid, curRev, curNonlbl, seenClr, buse, bdef, blUse, trapLive, callUseM, null, hasLadr, lblM, acc);
 }
 

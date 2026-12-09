@@ -1499,6 +1499,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(hn, "u8-vec-find") &&
       al_truthy(xa_o2_is_var_p(al_head(args), active))) {
       return al_cons(true, al_cons(al_list(al_nth(int64_t{1}, args), nullptr, active, shad), al_cons(al_list(al_nth(int64_t{2}, args), nullptr, active, shad), rem)));
+    } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-eq-range")) {
+      const auto a0 = al_head(args);
+      const auto a2 = al_nth(int64_t{2}, args);
+      const auto o1 = al_list(al_nth(int64_t{1}, args), nullptr, active, shad);
+      const auto o3 = al_list(al_nth(int64_t{3}, args), nullptr, active, shad);
+      const auto o4 = al_list(al_nth(int64_t{4}, args), nullptr, active, shad);
+      const auto base = al_cons(o1, al_cons(o3, al_cons(o4, rem)));
+      if (al_truthy(xa_o2_is_var_p(a0, active))) {
+        if (al_truthy(xa_o2_is_var_p(a2, active))) {
+          return al_cons(true, base);
+        } else {
+          return al_cons(true, al_cons(al_list(a2, nullptr, active, shad), base));
+        }
+      } else if (al_truthy(xa_o2_is_var_p(a2, active))) {
+        return al_cons(true, al_cons(al_list(a0, nullptr, active, shad), base));
+      } else {
+        return nullptr;
+      }
     } else {
       return nullptr;
     }

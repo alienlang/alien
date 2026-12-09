@@ -3636,7 +3636,7 @@ fun xaLeanPushMovimm(dst: Any?, imm: Any?, acc: Any?): Any? {
 fun xaLeanInstChecks(ins: Any?, va: Any?, tbl: Any?, acc: Any?): Any? {
     val op = ins.first
     when (op) {
-        0L, 21L, 46L, 48L, 49L, 50L, 51L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L -> {
+        0L, 21L, 46L, 48L, 49L, 50L, 51L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L, 243L, 244L -> {
             return acc
         }
         191L -> {
