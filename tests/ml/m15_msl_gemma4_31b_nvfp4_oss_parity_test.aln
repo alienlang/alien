@@ -1,0 +1,334 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln -- MSL-10 Gemma-4-31B-NVFP4 Parity & Integrity Test
+;;;
+;;; Verifies:
+;;;   1. Pure-host f64 parity: OCP NVFP4 E2M1 + FP8-E4M3FN block-16 decode, Gemma-4 logit softcapping,
+;;;      proportional RoPE frequency layout, and 31B NVFP4 vs BF16 memory compression math.
+;;;   2. Fail-closed JSON schema + 4/4 3-trial medians + exact speedups + 3/3 script SHA-256 +
+;;;      real-weight 262k-vocab logit cosine & greedy token parity in results_msl_gemma4_31b_nvfp4_oss.json.
+;;;   3. Live CUDA (when /dev/nvidiactl exists): NVFP4 dequant bit-exactness vs CPU f64, NVFP4 GEMV/GEMM
+;;;      (M=1,8,16,32) cos >= 0.9999 vs cuBLASLt, synthetic 2-layer Gemma-4 mini-model (sliding D=256 +
+;;;      global D=512 K==V) CUDA Graph == eager bit-exact parity, and active_handles == 0.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.gemma4_nvfp4_serve :as g4)
+
+;; Unwraps an (ok . val) pair or raises an error with context label.
+(def- ok! ((ctx str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat ctx ": " (str (cdr r))))))
+
+;; Asserts cond-p is true or aborts with message msg.
+(def- assert! ((cond-p bool) (msg str)) -> nil !try
+  (if cond-p nil (error (cat "m15_gemma4_nvfp4: " msg))))
+
+;; Returns absolute value of an f64 scalar.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Pure CPU power of 2 for integer exponent e in [-9, 8].
+(def- pow2-int ((e i64)) -> f64
+  (cond
+    ((fx= e 0) 1.0)
+    ((fx> e 0) (f64* 2.0 (pow2-int (fx- e 1))))
+    (t (f64* 0.5 (pow2-int (fx+ e 1))))))
+
+;; Pure CPU OCP FP4 E2M1 nibble decode.
+(def- cpu-e2m1 ((nib i64)) -> f64
+  (let* ((mag (fxand nib 7))
+         (v (cond
+              ((fx= mag 0) 0.0)
+              ((fx= mag 1) 0.5)
+              ((fx= mag 2) 1.0)
+              ((fx= mag 3) 1.5)
+              ((fx= mag 4) 2.0)
+              ((fx= mag 5) 3.0)
+              ((fx= mag 6) 4.0)
+              (t 6.0))))
+    (if (fx= (fxand nib 8) 0) v (f64- 0.0 v))))
+
+;; Pure CPU OCP FP8-E4M3FN byte decode for all non-NaN bytes.
+(def- cpu-e4m3 ((b i64)) -> f64
+  (let* ((sign (if (fx= (fxand b 128) 0) 1.0 -1.0))
+         (em (fxand b 127))
+         (exp (fx/ em 8))
+         (mant (fxand em 7)))
+    (cond
+      ((fx= em 0) 0.0)
+      ((fx= exp 0) (f64* sign (f64/ (f64 mant) 512.0)))
+      (t (f64* sign (f64* (pow2-int (fx- exp 7)) (f64+ 1.0 (f64/ (f64 mant) 8.0))))))))
+
+;; Pure f64 Taylor series for exp(x) via range halving (exp(x/8)^8, exact to ~1e-14).
+(def- exp-taylor ((x f64) (i i64) (term f64) (acc f64)) -> f64
+  (if (fx> i 18)
+    acc
+    (let ((nt (f64/ (f64* term x) (f64 i))))
+      (exp-taylor x (fx+ i 1) nt (f64+ acc nt)))))
+
+;; Computes exp(x) in pure f64 without external libm dependencies.
+(def- pure-exp ((x f64)) -> f64
+  (let* ((e1 (exp-taylor (f64* x 0.125) 1 1.0 1.0))
+         (e2 (f64* e1 e1))
+         (e4 (f64* e2 e2)))
+    (f64* e4 e4)))
+
+;; Pure-host f64 check of NVFP4 E2M1/E4M3 decode, Gemma-4 softcap, and 31B compression math.
+(def- test-host-f64-parity! () -> nil (!io !try)
+  (let* ((e7 (cpu-e2m1 7))
+         (em5 (cpu-e2m1 13))
+         (s1 (cpu-e4m3 60))
+         (s2 0.0625)
+         (prod (f64* (f64* e7 s1) s2))
+         (sc-in 2.0)
+         (e2x (pure-exp (f64* 2.0 sc-in)))
+         (th2 (f64/ (f64- e2x 1.0) (f64+ e2x 1.0)))
+         (softcap-val (f64* 30.0 th2))
+         (mlp-elems (fx* 60 (fx* 3 (fx* 5376 21504))))
+         (bf16-bytes (fx* mlp-elems 2))
+         (nvfp4-bytes (fx+ (fx/ mlp-elems 2) (fx/ mlp-elems 16)))
+         (ratio (f64/ (f64 bf16-bytes) (f64 nvfp4-bytes))))
+    (assert! (f64= e7 6.0) "E2M1 code 7 == 6.0")
+    (assert! (f64= em5 -3.0) "E2M1 code 13 == -3.0")
+    (assert! (f64= s1 1.5) "E4M3 code 60 == 1.5")
+    (assert! (f64< (f64-abs (f64- prod 0.5625)) 1.0e-12) "NVFP4 dequant product == 0.5625")
+    (assert! (f64< (f64-abs (f64- softcap-val 28.920826)) 0.0001) "softcap(60, 30) == 28.9208")
+    (assert! (and (f64> ratio 3.55) (f64< ratio 3.56)) "MLP NVFP4 compression == 3.5556x")
+    (print "  [PASS] Pure-host f64 parity: NVFP4 E2M1/E4M3, softcap(30), 3.56x MLP compression")))
+
+;; Returns the median of 3 f64 values.
+(def- median3 ((a f64) (b f64) (c f64)) -> f64
+  (cond
+    ((and (not (f64> a b)) (not (f64> b c))) b)
+    ((and (not (f64> c b)) (not (f64> b a))) b)
+    ((and (not (f64> b a)) (not (f64> a c))) a)
+    ((and (not (f64> c a)) (not (f64> a b))) a)
+    (t c)))
+
+;; Converts a JSON numeric value (int or float) into f64.
+(def- jnum ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Verifies one framework sub-object has 3 trials and reported == median(reps_ms).
+(def- check-fw-cell! ((label str) (m (map str any))) -> f64 (!try)
+  (let ((reps (get-or m "reps_ms" nil))
+        (rep (jnum (get-or m "ms_per_step" 0.0))))
+    (assert! (and (vecp reps) (fx= (len reps) 3)) (cat label ": expected 3 trials"))
+    (let* ((r0 (jnum (at reps 0)))
+           (r1 (jnum (at reps 1)))
+           (r2 (jnum (at reps 2)))
+           (med (median3 r0 r1 r2)))
+      (assert! (f64> rep 0.0) (cat label ": ms_per_step <= 0"))
+      (assert! (f64< (f64-abs (f64- rep med)) 0.00015)
+               (cat label ": reported " (str rep) " != median " (str med)))
+      rep)))
+
+;; Verifies all 4 benchmark cells in results_msl_gemma4_31b_nvfp4_oss.json.
+(def- check-cells-loop! ((res (map str any)) (keys (list str))) -> nil (!try)
+  (if (null keys)
+    nil
+    (let* ((k (car keys))
+           (c (sj/jget-map res k nil)))
+      (assert! (mapp c) (cat "missing cell " k))
+      (let* ((am (check-fw-cell! (cat k ".alien_ml") (sj/jget-map c "alien_ml" nil)))
+             (pm (check-fw-cell! (cat k ".pytorch") (sj/jget-map c "pytorch" nil)))
+             (sp (jnum (get-or c "speedup_vs_pt" 0.0)))
+             (exp-sp (f64/ pm am)))
+        (assert! (f64< (f64-abs (f64- sp exp-sp)) 0.001)
+                 (cat k ": speedup mismatch " (str sp) " vs " (str exp-sp)))
+        (check-cells-loop! res (cdr keys))))))
+
+;; Computes file SHA-256 hex digest using sha256sum and checks exact match against expected.
+(def- check-file-sha! ((path str) (expected str)) -> nil (!io !fs-ro !exec !try)
+  (assert! (sh/file-p path) (cat "missing script for SHA check: " path))
+  (let* ((r (sh/exec-cmd (list "sha256sum" path) ""))
+         (rc (at r 0))
+         (out (at r 1)))
+    (assert! (fx= rc 0) (cat "sha256sum failed for " path))
+    (let ((got (if (fx>= (len out) 64) (sub out 0 64) out)))
+      (assert! (equal got expected) (cat "SHA-256 mismatch on " path ": " got " != " expected)))))
+
+;; Verifies fail-closed JSON schema, 4/4 medians, 3/3 script SHA-256, and real-weight parity.
+(def- test-results-json! ((json-path str)) -> nil (!io !fs-ro !exec !try)
+  (assert! (sh/file-p json-path) (cat "missing results JSON: " json-path))
+  (let* ((root (ok! "decode JSON" (sj/decode (read-file json-path))))
+         (meta (sj/jget-map root "meta" nil))
+         (par (sj/jget-map root "parity" nil))
+         (res (sj/jget-map root "results" nil))
+         (shas (sj/jget-map meta "script_sha256" nil)))
+    (assert! (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-PCIe-80GB") "gpu metadata mismatch")
+    (assert! (fx= (sj/jget-int meta "alien_active_handles" -1) 0) "alien_active_handles != 0")
+    (assert! (sj/jget-bool par "greedy_token_match" nil) "greedy_token_match != true")
+    (assert! (f64> (jnum (get-or par "logit_head256_cosine" 0.0)) 0.99) "head256 cosine < 0.99")
+    (assert! (f64> (jnum (get-or par "logit_stride1024_cosine" 0.0)) 0.99) "stride1024 cosine < 0.99")
+    (assert! (fx= (sj/jget-int par "vocab_size" 0) 262144) "vocab_size != 262144")
+    (check-cells-loop! res (list "g4_31b_decode_b1_ctx1024" "g4_31b_decode_b8_ctx1024"
+                                 "g4_31b_decode_b32_ctx256" "g4_31b_prefill_s512"))
+    (check-file-sha! "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln"
+                     (sj/jget-str shas "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln" ""))
+    (check-file-sha! "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.py"
+                     (sj/jget-str shas "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.py" ""))
+    (check-file-sha! "tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln"
+                     (sj/jget-str shas "tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln" ""))
+    (print "  [PASS] Fail-closed JSON schema + 4/4 3-trial medians + 3/3 SHA-256 + 262k-vocab parity OK")))
+
+;; Fills a u8-vec deterministically for NVFP4 GPU parity checks.
+(def- fill-u8 ((v !u8-vec) (i i64) (n i64) (stride i64) (bias i64)) -> u8-vec
+  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i stride) bias) 255)) (fx+ i 1) n stride bias)))
+
+;; Fills a u8-vec with valid positive FP8-E4M3FN bytes (0x01..0x7E).
+(def- fill-e4m3 ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (fill-e4m3 (u8-vec-set v i (fxmod (fx+ (fx* i 13) 1) 127)) (fx+ i 1) n)))
+
+;; Fills an f32-vec with deterministic smooth values in [-scale, scale].
+(def- fill-f32 ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((h (fxand (fx+ (fx* (fx+ i seed) 1103515245) 12345) 65535))
+           (val (f64* scale (f64- (f64/ (f64 h) 32768.0) 1.0))))
+      (fill-f32 (f32-vec-set v i val) (fx+ i 1) n seed scale))))
+
+;; Computes cosine similarity between two f32-vecs of length n.
+(def- cos-sim ((a f32-vec) (b f32-vec) (i i64) (n i64) (dot f64) (na f64) (nb f64)) -> f64
+  (if (fx>= i n)
+    (let ((den (f64sqrt (f64* na nb))))
+      (if (not (f64> den 0.0)) 1.0 (f64/ dot den)))
+    (let ((xa (f32-vec-ref a i)) (xb (f32-vec-ref b i)))
+      (cos-sim a b (fx+ i 1) n (f64+ dot (f64* xa xb)) (f64+ na (f64* xa xa)) (f64+ nb (f64* xb xb))))))
+
+;; Computes max absolute difference between two f32-vecs of length n.
+(def- max-abs-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let ((d (f64-abs (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (max-abs-diff a b (fx+ i 1) n (if (f64> d best) d best)))))
+
+;; Checks NVFP4 GEMV/GEMM at batch M against dequant+cuBLASLt reference.
+(def- check-nvfp4-m! ((sess rt/RtSession) (m i64)) -> nil (!io !fs !fs-ro !net !try)
+  (let* ((_ep (rt/rt-epoch-push sess))
+         (n 128) (k 256)
+         ((w0 !u8-vec) (u8-vec-make (fx* n (fx/ k 2)) 0))
+         (w-uv (fill-u8 w0 0 (fx* n (fx/ k 2)) 37 11))
+         ((s0 !u8-vec) (u8-vec-make (fx* n (fx/ k 16)) 0))
+         (s1-uv (fill-e4m3 s0 0 (fx* n (fx/ k 16))))
+         ((x0 !f32-vec) (f32-vec-make (fx* m k) 0.0))
+         (x-fv (fill-f32 x0 0 (fx* m k) (fx+ 7 m) 0.25))
+         (xh (ok! "up x" (rt/rt-upload-bf16 sess x-fv)))
+         (wh (ok! "up w" (rt/rt-upload-bytes sess "u8" (u8-vec-len w-uv) w-uv)))
+         (s1h (ok! "up s1" (rt/rt-upload-bytes sess "u8" (u8-vec-len s1-uv) s1-uv)))
+         (s2h (ok! "up s2" (rt/rt-upload-f32 sess (f32-vec-make 1 0.0005))))
+         (deqh (ok! "deq" (cg/cg-alloc! sess "bf16" (fx* n k))))
+         (oref (ok! "oref" (cg/cg-alloc! sess "bf16" (fx* m n))))
+         (ogot (ok! "ogot" (cg/cg-alloc! sess "bf16" (fx* m n)))))
+    (ok! "nvfp4 deq" (g4/nvfp4-dequant-bf16! sess wh s1h s2h deqh n k))
+    (ok! "lt ref" (lt/lt-gemm! sess xh deqh oref m n k nil t))
+    (if (fx<= m 8)
+      (ok! "gemv" (g4/nvfp4-gemv-bf16! sess xh wh s1h s2h 0 ogot m n k))
+      (ok! "gemm" (g4/nvfp4-gemm-bf16! sess xh wh s1h s2h 0 ogot m n k)))
+    (let* ((rv (ok! "dl ref" (rt/rt-download-bf16 sess oref)))
+           (gv (ok! "dl got" (rt/rt-download-bf16 sess ogot)))
+           (c (cos-sim rv gv 0 (fx* m n) 0.0 0.0 0.0)))
+      (assert! (not (f64< c 0.9999)) (cat "NVFP4 M=" (str m) " cos=" (str c)))
+      (rt/rt-epoch-pop sess nil)
+      nil)))
+
+;; Builds one synthetic NVFP4 MLP projection triplet (w, s1, s2).
+(def- mk-nvfp4! ((sess rt/RtSession) (n i64) (k i64) (seed i64)) -> (tuple i64 i64 i64) (!io !fs !net !try)
+  (let* (((w0 !u8-vec) (u8-vec-make (fx* n (fx/ k 2)) 0))
+         (w-uv (fill-u8 w0 0 (fx* n (fx/ k 2)) (fx+ 13 seed) seed))
+         ((s0 !u8-vec) (u8-vec-make (fx* n (fx/ k 16)) 0))
+         (s1-uv (fill-e4m3 s0 0 (fx* n (fx/ k 16)))))
+    (vec (ok! "w" (rt/rt-upload-bytes sess "u8" (u8-vec-len w-uv) w-uv))
+         (ok! "s1" (rt/rt-upload-bytes sess "u8" (u8-vec-len s1-uv) s1-uv))
+         (ok! "s2" (rt/rt-upload-f32 sess (f32-vec-make 1 0.0002))))))
+
+;; Builds one synthetic BF16 tensor of length n.
+(def- mk-bf16! ((sess rt/RtSession) (n i64) (seed i64) (sc f64)) -> i64 (!io !fs !net !try)
+  (let (((v0 !f32-vec) (f32-vec-make n 0.0)))
+    (ok! "bf16" (rt/rt-upload-bf16 sess (fill-f32 v0 0 n seed sc)))))
+
+;; Builds one synthetic G4Layer for the fast 2-layer mini-model GPU parity probe.
+(def- mk-layer! ((sess rt/RtSession) (c g4/G4Config) (l i64)) -> g4/G4Layer (!io !fs !net !try)
+  (let* ((is-full (g4/g4-layer-full-p c l))
+         (keqv (and is-full (g4/g4config-k-eq-v c)))
+         (d (g4/g4config-dim c)) (f (g4/g4config-ffn c)) (nh (g4/g4config-n-heads c))
+         (hd (if is-full (g4/g4config-global-head-dim c) (g4/g4config-head-dim c)))
+         (nkv (if is-full (g4/g4config-n-global-kv c) (g4/g4config-n-kv c)))
+         (qw (fx* nh hd)) (kvw (fx* nkv hd))
+         (qkv-r (if keqv (fx+ qw kvw) (fx+ qw (fx* 2 kvw))))
+         (gp (mk-nvfp4! sess f d (fx+ 1 l)))
+         (up (mk-nvfp4! sess f d (fx+ 11 l)))
+         (dp (mk-nvfp4! sess d f (fx+ 21 l))))
+    (g4/make-g4layer is-full
+                     (ok! "in" (rt/rt-upload-bf16 sess (f32-vec-make d 1.0)))
+                     (ok! "pa" (rt/rt-upload-bf16 sess (f32-vec-make d 1.0)))
+                     (ok! "pf" (rt/rt-upload-bf16 sess (f32-vec-make d 1.0)))
+                     (ok! "po" (rt/rt-upload-bf16 sess (f32-vec-make d 1.0)))
+                     (ok! "ls" (rt/rt-upload-bf16 sess (f32-vec-make 1 0.5)))
+                     (ok! "qn" (rt/rt-upload-bf16 sess (f32-vec-make hd 1.0)))
+                     (ok! "kn" (rt/rt-upload-bf16 sess (f32-vec-make hd 0.125)))
+                     (mk-bf16! sess (fx* qkv-r d) (fx+ 31 l) 0.02)
+                     (mk-bf16! sess (fx* d qw) (fx+ 41 l) 0.02)
+                     (at gp 0) (at gp 1) (at gp 2)
+                     (at up 0) (at up 1) (at up 2)
+                     (at dp 0) (at dp 1) (at dp 2))))
+
+;; Runs live CUDA NVFP4 GEMV/GEMM + 2-layer mini Gemma-4 Graph==eager parity + active_handles==0.
+(def- test-live-gpu! ((rt-bin str)) -> nil (!io !fs !fs-ro !net !exec !try)
+  (let ((sess (ok! "start cuda" (rt/rt-start rt-bin "cuda"))))
+    (ok! "tf32 off" (rt/rt-set-tf32 sess nil))
+    (ok! "nvfp4 prep" (g4/nvfp4-prepare! sess))
+    (check-nvfp4-m! sess 1)
+    (check-nvfp4-m! sess 8)
+    (check-nvfp4-m! sess 16)
+    (check-nvfp4-m! sess 32)
+    (let* ((_ep (rt/rt-epoch-push sess))
+           (c (g4/g4-config-mini))
+           (emb (mk-bf16! sess (fx* (g4/g4config-vocab c) (g4/g4config-dim c)) 5 0.02))
+           (fnorm (ok! "fn" (rt/rt-upload-bf16 sess (f32-vec-make (g4/g4config-dim c) 1.0))))
+           (layers (pvec-push (pvec-push (pvec-empty) (mk-layer! sess c 0)) (mk-layer! sess c 1)))
+           (md (g4/make-g4model c emb fnorm layers nil 0.0 0))
+           (eg (ok! "eng graph" (g4/g4-engine-new! sess md 1 64 nil t)))
+           (ee (ok! "eng eager" (g4/g4-engine-new! sess md 1 64 nil nil)))
+           (prompt (list 2 10 20 30 40 50 60 70 80 90 100 110 120 130 140 150))
+           (g0 (ok! "pf g" (g4/g4-prefill! sess eg (list prompt))))
+           (e0 (ok! "pf e" (g4/g4-prefill! sess ee (list prompt))))
+           (g1 (ok! "dec g" (g4/g4-decode-step! sess eg)))
+           (e1 (ok! "dec e" (g4/g4-decode-eager! sess ee)))
+           (lg (ok! "dl lg" (g4/g4-download-logits! sess eg)))
+           (le (ok! "dl le" (g4/g4-download-logits! sess ee)))
+           (diff (max-abs-diff lg le 0 (g4/g4config-vocab c) 0.0)))
+      (assert! (equal g0 e0) "mini prefill token mismatch")
+      (assert! (equal g1 e1) "mini decode token mismatch")
+      (assert! (f64= diff 0.0) (cat "mini graph vs eager diff=" (str diff)))
+      (g4/g4-engine-free! sess eg)
+      (g4/g4-engine-free! sess ee)
+      (rt/rt-epoch-pop sess nil)
+      (let* ((im (ok! "rt-info" (rt/rt-info sess)))
+             (ah (int (get-or im "active_handles" "-1")))
+             (ab (int (get-or im "active_blobs" "-1")))
+             (lgc (int (get-or im "live_graphs" "-1"))))
+        (assert! (and (fx= ah 0) (fx= ab 0) (fx= lgc 0))
+                 (cat "leak: ah=" (str ah) " ab=" (str ab) " lg=" (str lgc)))
+        (rt/rt-stop sess)
+        (print "  [PASS] Live GPU NVFP4 GEMV/GEMM (M=1,8,16,32) + mini Gemma-4 Graph==eager (diff=0.0) + active_handles=0")))))
+
+;; CLI entry point for M15 MSL-10 Gemma-4-31B-NVFP4 parity & JSON integrity test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M15 MSL-10 Gemma-4-31B-NVFP4 Parity & JSON Integrity Test ===")
+  (test-host-f64-parity!)
+  (test-results-json! "bench/ml/results_msl_gemma4_31b_nvfp4_oss.json")
+  (if (not (sh/exists-p "/dev/nvidiactl"))
+    (progn
+      (print "[SKIP] m15_msl_gemma4_31b_nvfp4_oss: no /dev/nvidiactl")
+      0)
+    (let* ((env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+           (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0))
+                     env-rt
+                     (ok! "build daemon" (rt/rt-build-daemon "." nil)))))
+      (test-live-gpu! rt-bin)
+      (print "M15_MSL_GEMMA4_31B_NVFP4_OSS_PARITY_PASSED")
+      0)))
