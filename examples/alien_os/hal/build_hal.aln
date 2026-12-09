@@ -118,9 +118,15 @@
                             ((and (s/starts-with x "+") (equal hit "") (mem m have)) (cons (cat "missing " p) acc))
                             (t acc))))))
 
-;; The first name of ns matching glob p (raw only), or "".
+;; True iff nm is a compiler-lifted lambda symbol (Wasm32 __air_lam_* or native DWARF *.lambda*).
+(def- lifted-lam-p ((nm str)) -> bool
+  (or (s/starts-with nm "__air_lam_") (s/contains nm ".lambda")))
+
+;; The first non-lifted name of ns matching glob p (callable symbol only), or "".
 (def- some-glob ((p str) (ns (list any))) -> str
-  (cond ((null ns) "") ((glob p (car ns)) (car ns)) (t (some-glob p (cdr ns)))))
+  (cond ((null ns) "")
+        ((and (not (lifted-lam-p (car ns))) (glob p (car ns))) (car ns))
+        (t (some-glob p (cdr ns)))))
 
 ;; The first name of ns matching glob p either raw or after stripping __air_lam_, or "".
 (def- some-glob-neg ((p str) (ns (list any))) -> str
@@ -251,7 +257,7 @@
              (out (cat f (if (equal target "native") ".o" ".wasm")))
              (_ (write-file f src))
              (argv (append (list (sh/path-join root "build/alien"))
-                           (if (equal target "native") (list "-g") (list "--target" "wasm32-web"))
+                           (if (equal target "native") (list "-g") (list "--target" "wasm32-web" "--no-shake"))
                            (list "--no-macro-cache" "--lib-dir" (sh/path-join root "lib") "--file" f "--out-obj" out)))
              (r (sh/exec-cmd argv ""))
              (v (if (and (fx= (at r 0) 0) (sh/file-p out)) (vec t (read-file out) "") (vec nil "" (cat (at r 1) (at r 2))))))
@@ -345,8 +351,10 @@
          (r2 (build root dir (probe-src have) "wasm32-web" (at r1 1))) (b2 (at r2 0)) (m3 (at r2 1)))
     (cond ((not (at b0 0))
            (progn (print (cat "[SKIP] " name " wasm32-web: toolchain cannot build the empty probe: " (first-line (at b0 2)))) (vec 0 m3)))
-          ((not (and (at b1 0) (at b2 0)))
-           (progn (print (cat "[FAIL] " name " wasm32-web probe build: " (first-line (cat (at b1 2) (at b2 2))))) (vec 1 m3)))
+          ((not (at b1 0))
+           (progn (print (cat "[FAIL] " name " wasm32-web system-baseline probe build: " (first-line (at b1 2)))) (vec 1 m3)))
+          ((not (at b2 0))
+           (progn (print (cat "[FAIL] " name " wasm32-web probe build: " (first-line (at b2 2)))) (vec 1 m3)))
           (t (let ((z0 (wasm-sizes (at b0 1))) (z1 (wasm-sizes (at b1 1))) (z2 (wasm-sizes (at b2 1))))
                (if (not (and (sizes-ok z0) (sizes-ok z1) (sizes-ok z2)))
                  (progn (print (cat "[FAIL] " name " wasm32-web probe: malformed Wasm artifact")) (vec 1 m3))

@@ -231,15 +231,19 @@
   (struct NvmeInitCfg
     (win i64) (asq-iova i64) (acq-iova i64) (admin-depth i64) (req-io-queues i64) (req-io-depth i64)
     (io-cq-iova i64) (io-sq-iova i64) (id-ctrl-iova i64) (id-ns-iova i64))
-  ;; True iff cfg fields are well-formed and page-aligned.
+  ;; True iff [a, a + sa) and [b, b + sb) do not overlap; a and b are positive, so the subtraction cannot wrap.
+  (def- disj-p ((a i64) (sa i64) (b i64) (sb i64)) -> bool (if (fx>= a b) (fx>= (fx- a b) sb) (fx>= (fx- b a) sa)))
+  ;; True iff cfg fields are well-formed, page-aligned, and the queues and Identify buffers are pairwise disjoint.
   (def- init-cfg-ok-p ((c NvmeInitCfg)) -> bool
-    (and (in-range (nvmeinitcfg-win c) 0 5) (in-range (nvmeinitcfg-admin-depth c) 2 4096)
-         (in-range (nvmeinitcfg-req-io-queues c) 1 64) (in-range (nvmeinitcfg-req-io-depth c) 2 65536)
-         (fx= (fxand (nvmeinitcfg-asq-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-acq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-io-cq-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-io-sq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-id-ctrl-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-id-ns-iova c) 4095) 0)
-         (fx> (nvmeinitcfg-asq-iova c) 0) (fx> (nvmeinitcfg-acq-iova c) 0)
-         (fx> (nvmeinitcfg-id-ctrl-iova c) 0) (fx> (nvmeinitcfg-id-ns-iova c) 0)))
+    (let* ((ad (nvmeinitcfg-admin-depth c)) (iod (nvmeinitcfg-req-io-depth c)) (asq (nvmeinitcfg-asq-iova c))
+           (acq (nvmeinitcfg-acq-iova c)) (icq (nvmeinitcfg-io-cq-iova c)) (isq (nvmeinitcfg-io-sq-iova c)) (idc (nvmeinitcfg-id-ctrl-iova c))
+           (idn (nvmeinitcfg-id-ns-iova c)) (qa (fx* ad 64)) (ca (fx* ad 16)) (qi (fx* iod 64)) (ci (fx* iod 16)))
+      (and (in-range (nvmeinitcfg-win c) 0 5) (in-range ad 2 4096) (in-range (nvmeinitcfg-req-io-queues c) 1 64)
+           (in-range iod 2 65536) (fx= (fxand (fxor asq (fxor acq (fxor icq (fxor isq (fxor idc idn))))) 4095) 0)
+           (fx> asq 0) (fx> acq 0) (fx> icq 0) (fx> isq 0) (fx> idc 0) (fx> idn 0)
+           (disj-p asq qa acq ca) (disj-p asq qa isq qi) (disj-p asq qa icq ci) (disj-p asq qa idc 4096) (disj-p asq qa idn 4096)
+           (disj-p acq ca isq qi) (disj-p acq ca icq ci) (disj-p acq ca idc 4096) (disj-p acq ca idn 4096) (disj-p isq qi icq ci)
+           (disj-p isq qi idc 4096) (disj-p isq qi idn 4096) (disj-p icq ci idc 4096) (disj-p icq ci idn 4096) (disj-p idc 4096 idn 4096))))
   ;; Start state of the NVMe initialization transducer.
   ;; words layout: 0 win, 1 asq-lo, 2 asq-hi, 3 acq-lo, 4 acq-hi, 5 admin-depth, 6 req-io-q, 7 req-io-d,
   ;; 8 cap-lo, 9 cap-hi, 10 vs, 11 csts, 12 read-mask, 13 timeout-us, 14 dstrd, 15 aqa-exp, 16 neg-q.
@@ -575,7 +579,8 @@
            ((fx<= byte-len first-rem)
             (res/Ok (make-nvmeprpplan iova 0 nil byte-len dma-lo dma-hi)))
            ((fx<= byte-len (fx+ first-rem 4096))
-            (res/Ok (make-nvmeprpplan iova next-page nil byte-len dma-lo dma-hi)))
+            (if (fx> 4096 (fx- dma-hi next-page)) (res/Err "ERR_ARG")
+              (res/Ok (make-nvmeprpplan iova next-page nil byte-len dma-lo dma-hi))))
            (t
             (let* ((rem-bytes (fx- byte-len first-rem))
                    (rem-pages (fx/ (fx+ rem-bytes 4095) 4096))
@@ -583,10 +588,8 @@
                                       (fx>= prp-list-iova (fx+ iova byte-len))))))
               (cond
                 ((fx> rem-pages (NVME-MAX-PRP-LIST)) (res/Err "ERR_LIMIT"))
-                ((or (not (fx= (fxand prp-list-iova 4095) 0))
-                     (fx< prp-list-iova dma-lo)
-                     (fx> 4096 (fx- dma-hi prp-list-iova))
-                     overlaps)
+                ((or (not (fx= (fxand prp-list-iova 4095) 0)) (fx< prp-list-iova dma-lo)
+                     (fx> 4096 (fx- dma-hi prp-list-iova)) (fx> (fx* rem-pages 4096) (fx- dma-hi next-page)) overlaps)
                  (res/Err "ERR_ARG"))
                 (t (res/Ok (make-nvmeprpplan iova prp-list-iova
                              (build-prp-pages next-page rem-pages nil) byte-len dma-lo dma-hi)))))))))))
@@ -650,7 +653,7 @@
            (p1 (nvmeprpplan-prp1 plan)) (p2 (nvmeprpplan-prp2 plan)))
       (cond
         ((or (not (or (fx= opcode (NVME-IO-READ)) (fx= opcode (NVME-IO-WRITE))))
-             (not (in-range cid 0 65535)) (not (fx= nsid 1)) (fx<= count 0)
+             (not (in-range cid 0 65535)) (not (fx= nsid 1)) (fx<= count 0) (fx> count 65536)
              (not (fx= (fx* count (nvmequal-lba-size q)) (nvmeprpplan-byte-len plan)))
              (not (prp-plan-ok-p plan))) (res/Err "ERR_ARG"))
         ((and (fx= opcode (NVME-IO-WRITE)) (not (nvmequal-writable q))) (res/Err "ERR_KIND"))
@@ -1472,6 +1475,7 @@
                 (slba (fx+ (nvmequal-part-off-lbas qual) (fx+ (fx* blk-idx eb) voff))))
            (cond
              ((or (not (fx= (nvmeerasetx-phase tx) (ERASE-PH-FF-DURABLE)))
+                  (fx> (nvmeerasetx-ver-seq tx) 0)
                   (not (nvme-fs-block-drained-p st blk-idx)) (fx<= step 0)) (fs-io-err st q 1 "ERR_STATE" blk-idx))
              ((fx< cid 0) (fs-io-err st q 1 (if (nvmequeuestate-quarantined q) "ERR_STATE" "ERR_LIMIT") 0))
              ((fs-cid-inflight-p st (nvmequeuestate-q-inst-id q) cid) (fs-io-err st q 1 "ERR_STALE" cid))
