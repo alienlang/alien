@@ -3060,9 +3060,15 @@ function xaBeA64PeepA16Step(ins, m) {
     }
   } else if (al_truthy(xaBeA64PeepSingleGprDefP(op))) {
     return xaBeA64PeepA16Kill(mapKeys(m), nth(1n, ins), m);
-  } else if ((al_eq(op, sym("ldp-off")) || al_eq(op, sym("ldp-post")))) {
+  } else if (al_eq(op, sym("ldp-off"))) {
     const m1 = xaBeA64PeepA16Kill(mapKeys(m), nth(1n, ins), m);
     return xaBeA64PeepA16Kill(mapKeys(m1), nth(2n, ins), m1);
+  } else if (al_eq(op, sym("ldp-post"))) {
+    const m1 = xaBeA64PeepA16Kill(mapKeys(m), nth(1n, ins), m);
+    const m2 = xaBeA64PeepA16Kill(mapKeys(m1), nth(2n, ins), m1);
+    return xaBeA64PeepA16Kill(mapKeys(m2), nth(3n, ins), m2);
+  } else if (al_eq(op, sym("stp-pre"))) {
+    return xaBeA64PeepA16Kill(mapKeys(m), nth(3n, ins), m);
   } else if (al_truthy((() => {
     switch (op) {
       case sym("ldr-d"):
@@ -3098,7 +3104,6 @@ function xaBeA64PeepA16Step(ins, m) {
       case sym("str-rs"):
       case sym("str-rq"):
       case sym("stp-off"):
-      case sym("stp-pre"):
       case sym("stp-d-off"):
       case sym("stp-q-off"):
       case sym("v-add"):
