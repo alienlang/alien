@@ -240,7 +240,7 @@ Under `--acr`, the standard library module **`lib/acr_supervisor.aln`** (`(impor
 
 - **`(monitor pid)`:**
   - **Direction:** One-way (observer -> target)
-  - **Default Behavior on Crash:** Delivers `(down pid normal|error)` to the observer, or `noproc` if the target is already gone; the observer stays alive
+  - **Default Behavior on Crash:** Delivers `(down pid normal\|error)` to the observer, or `noproc` if the target is already gone; the observer stays alive
   - **Typical Use:** Request/response waiters, health probes, inspecting worker completion
 - **`(link pid)`:**
   - **Direction:** Bidirectional (A <-> B)
@@ -618,7 +618,7 @@ See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) f
 - **`--acr-coop`:** Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable the [stock fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files.
-- **`--target <x86-64-linux|aarch64-linux>`:** Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`).
+- **`--target <x86-64-linux\|aarch64-linux>`:** Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`).
 - **`--lib-dir lib`:** Search root for `acr_supervisor`, `acr_net`, `acr_http`, `acr_tls`, `acr_ws`, and `acr_cluster` imports.
 
 Use the [TCP echo example](#example-concurrent-ipv4-tcp-echo-server) above for these commands.
@@ -713,57 +713,57 @@ These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-l
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 - **`pingpong` (`100k` rounds / `200k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **70.70** (14.14 ms)
-  - **Go (`go1.27.3`):** 161.79 (32.36 ms)
-  - **Erlang (`OTP-26`):** 373.16 (74.63 ms)
-  - **Node.js (`v24.19.0`):** 155.55 (31.11 ms)
-  - **C (`pthreads`/`epoll`):** 5,879.11 (1,175.82 ms)
-  - **Rust (`std`):** 6,476.72 (1,295.34 ms)
+  - **Alien ACR:** **71.20** (14.24 ms)
+  - **Go (`go1.27.3`):** 166.31 (33.26 ms)
+  - **Erlang (`OTP-26`):** 375.98 (75.20 ms)
+  - **Node.js (`v24.19.0`):** 155.10 (31.02 ms)
+  - **C (`pthreads`/`epoll`):** 6,716.31 (1,343.26 ms)
+  - **Rust (`std`):** 7,020.50 (1,404.10 ms)
 - **`ring` (`N=1,000`, `M=100` / `100k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **117.67** (11.76 ms)
-  - **Go (`go1.27.3`):** 189.88 (18.99 ms)
-  - **Erlang (`OTP-26`):** 583.43 (58.34 ms)
-  - **Node.js (`v24.19.0`):** 264.87 (26.49 ms)
-  - **C (`pthreads`/`epoll`):** 13,873.02 (1,387.30 ms)
-  - **Rust (`std`):** 14,110.02 (1,411.00 ms)
+  - **Alien ACR:** **128.38** (12.83 ms)
+  - **Go (`go1.27.3`):** 201.87 (20.19 ms)
+  - **Erlang (`OTP-26`):** 549.43 (54.94 ms)
+  - **Node.js (`v24.19.0`):** 253.27 (25.33 ms)
+  - **C (`pthreads`/`epoll`):** 14,038.30 (1,403.83 ms)
+  - **Rust (`std`):** 14,778.07 (1,477.81 ms)
 - **`fanout` (live barrier + sum `1..N`):**
   - **Metric:** wall ms / VmHWM (`KB/actor`)
-  - **Alien ACR:** **91.70 ms / 46,080 KB** (0.92 KB/act, N=50k)
-  - **Go (`go1.27.3`):** 114.08 ms / 138,336 KB (2.77 KB/act, N=50k)
-  - **Erlang (`OTP-26`):** 246.67 ms / 197,296 KB (3.95 KB/act, N=50k)
-  - **Node.js (`v24.19.0`):** 101.37 ms / 180,468 KB (3.61 KB/act, N=50k)
-  - **C (`pthreads`/`epoll`):** 39.04 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
-  - **Rust (`std`):** 52.65 ms / 6,172 KB (6.17 KB/act, N=1k OS-limit)
+  - **Alien ACR:** **82.24 ms / 46,080 KB** (0.92 KB/act, N=50k)
+  - **Go (`go1.27.3`):** 116.24 ms / 139,880 KB (2.80 KB/act, N=50k)
+  - **Erlang (`OTP-26`):** 255.24 ms / 193,668 KB (3.87 KB/act, N=50k)
+  - **Node.js (`v24.19.0`):** 101.32 ms / 178,892 KB (3.58 KB/act, N=50k)
+  - **C (`pthreads`/`epoll`):** 42.20 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
+  - **Rust (`std`):** 56.26 ms / 4,628 KB (4.63 KB/act, N=1k OS-limit)
 - **`churn` (`N=10,000`, `batch=64`):**
   - **Metric:** us/actor (wall ms)
-  - **Alien ACR:** **0.46** (4.64 ms)
-  - **Go (`go1.27.3`):** 0.92 (9.22 ms)
-  - **Erlang (`OTP-26`):** 3.43 (34.30 ms)
-  - **Node.js (`v24.19.0`):** 0.54 (5.38 ms)
-  - **C (`pthreads`/`epoll`):** 23.27 (232.68 ms)
-  - **Rust (`std`):** 22.80 (227.99 ms)
+  - **Alien ACR:** **0.46** (4.63 ms)
+  - **Go (`go1.27.3`):** 1.00 (9.97 ms)
+  - **Erlang (`OTP-26`):** 3.44 (34.45 ms)
+  - **Node.js (`v24.19.0`):** 0.54 (5.43 ms)
+  - **C (`pthreads`/`epoll`):** 22.84 (228.40 ms)
+  - **Rust (`std`):** 24.25 (242.54 ms)
 - **`http_ka` (`64x200` = `12,800` reqs):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** **667,584.4** (86.2 / 207.9 us, 3,988 KB)
-  - **Go (`go1.27.3`):** 206,971.3 (232.3 / 1,154.9 us, 14,692 KB)
-  - **Erlang (`OTP-26`):** 233,790.2 (255.5 / 480.2 us, 72,500 KB)
-  - **Node.js (`v24.19.0`):** 139,238.2 (283.0 / 1,613.5 us, 351,324 KB)
-  - **C (`pthreads`/`epoll`):** 665,126.0 (73.6 / 192.3 us, 2,204 KB)
-  - **Rust (`std`):** 542,062.4 (61.9 / 219.1 us, 3,408 KB)
+  - **Alien ACR:** 612,449.9 (89.9 / 207.2 us, 3,980 KB)
+  - **Go (`go1.27.3`):** 202,011.6 (232.1 / 1,253.8 us, 14,364 KB)
+  - **Erlang (`OTP-26`):** 221,798.6 (144.8 / 560.6 us, 68,504 KB)
+  - **Node.js (`v24.19.0`):** 130,608.7 (304.5 / 1,632.4 us, 353,708 KB)
+  - **C (`pthreads`/`epoll`):** **614,418.2** (71.9 / 224.7 us, 2,220 KB)
+  - **Rust (`std`):** 586,334.9 (68.4 / 241.3 us, 3,484 KB)
 - **`http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** 597,943.4 (92.1 / 229.3 us, 3,476 KB)
-  - **Go (`go1.27.3`):** 202,712.0 (235.7 / 1,087.9 us, 14,244 KB)
-  - **Erlang (`OTP-26`):** 221,333.4 (264.4 / 484.0 us, 72,180 KB)
-  - **Node.js (`v24.19.0`):** 128,834.0 (316.1 / 2,020.2 us, 349,100 KB)
-  - **C (`pthreads`/`epoll`):** **629,409.0** (74.9 / 208.1 us, 2,220 KB)
-  - **Rust (`std`):** 594,119.0 (63.4 / 280.3 us, 3,412 KB)
+  - **Alien ACR:** 576,795.8 (90.8 / 216.9 us, 3,476 KB)
+  - **Go (`go1.27.3`):** 202,861.1 (233.6 / 1,267.1 us, 14,344 KB)
+  - **Erlang (`OTP-26`):** 218,536.2 (232.0 / 535.9 us, 69,392 KB)
+  - **Node.js (`v24.19.0`):** 115,693.1 (333.6 / 1,856.0 us, 354,056 KB)
+  - **C (`pthreads`/`epoll`):** **642,460.5** (73.4 / 210.1 us, 2,216 KB)
+  - **Rust (`std`):** 581,327.2 (67.8 / 268.4 us, 3,476 KB)
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `6c67009c2`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `866d478d6`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
-> The [six-language harness](../bench/acr/conc_bench/README.md) measures both repeated and unique request IDs. In the run above, Alien leads all four actor workloads at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads), edges C `epoll` in a near-tie on `http_ka` (**667,584.4** vs **665,126.0 req/s**, `1.004x`), and delivers **597,943.4 req/s** on `http_ka_varied` (ahead of Rust, Erlang, Go, and Node.js; **0.95x** C `epoll`).
+> The [six-language harness](../bench/acr/conc_bench/README.md) measures both repeated and unique request IDs. In the run above, Alien leads all four actor workloads at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads), runs within **0.32% between medians** of C `epoll` on `http_ka` (**612,449.9** vs **614,418.2 req/s**, `0.997x`; ahead of Rust, Erlang, Go, and Node.js), and delivers **576,795.8 req/s** on `http_ka_varied` (near-tie with Rust `0.992x`, ahead of Erlang, Go, and Node.js; **0.90x** C `epoll`).
 
 ### ACR vs. Stock OS Threads & Scale
 

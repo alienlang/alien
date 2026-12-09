@@ -12,7 +12,7 @@ The 33 public theorems fall into three groups:
 - 7 non-vacuity witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake).
 - 20 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
 
-The proof suite covers 1,653 public theorems (1,811 total `theorem` declarations including private helpers) across 17 files (`AcrProtocols.lean`: 33, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 68, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 164, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 203). All 1,653 public theorems across all 17 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
+The proof suite covers 1,662 public theorems (1,820 total `theorem` declarations including private helpers) across 17 files (`AcrProtocols.lean`: 33, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 68, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 164, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 212). All 1,662 public theorems across all 17 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
 
 ### 1. Generational socket handle table (`Handle`)
 
@@ -550,4 +550,4 @@ for f in bench/verify/acr/*.lean; do lean -DautoImplicit=false -DwarningAsError=
 for f in bench/verify/acr/*.lean; do ./bench/verify/run_verify.aln --verify-acr-file "$f"; done
 ```
 
-The first loop prints nothing. The second prints one `[OK]` line per file (1,653 public theorems and axiom reports in total).
+The first loop prints nothing. The second prints one `[OK]` line per file (1,662 public theorems and axiom reports in total).
