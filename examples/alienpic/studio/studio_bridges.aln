@@ -1,4 +1,4 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v8
+;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v9
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
 ;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a vision AMPK v1 container
@@ -6,7 +6,8 @@
 ;;;                   Llama 3.2 (llama-bpe merges + Region-1 specials), Qwen3 (qwen2 BPE +
 ;;;                   Q/K HEAD_RMSNORM + NeoX RoPE + USER_DEFINED specials), AND Family 3
 ;;;                   SmolLM2 sparse single-byte BPE (dropping absent rare bytes 0x04/0xF1
-;;;                   before BPE while keeping printable ASCII + newline).
+;;;                   before BPE while keeping printable ASCII + newline), verified bit-exact
+;;;                   across native C11 FFI and Wave 3 Wasm32 SIMD128 browser loader!
 ;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery (log.aln), SimFs reboot open
 ;;;                   (store.aln), Wave 1 AQL query/group (query.aln), reactive live-query SHA-256
 ;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), 2-device
@@ -16,10 +17,11 @@
 ;;;   4. audio_rt     (touch.bridge.audio.v1): emits freestanding C11 48 kHz stereo shutter DSP
 ;;;                   (gain_kernel.aln), certified stereo lookahead comp+limiter adsp_w6_comp_lim
 ;;;                   (kernels_w2), certified 8-section stereo biquad with 64-frame dual-instance
-;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), Wave 2 Slice 4b graph-level
-;;;                   delayed feedback cycle adsp_studio_delay_fb (C11 + Wave 2 Slice 5 LICM
-;;;                   opt_licm.aln + zero-import audited Wasm32 SIMD128 emit_wasm.aln), plus
-;;;                   Web AudioWorklet glue check (ext/audio_rt/web/).
+;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), Wave 2 Slice 4b/5 + Wave 3
+;;;                   graph-level delayed feedback cycle adsp_studio_delay_fb compiled 3 ways
+;;;                   from one shared Program (C11 + LICM + zero-import Wasm32 SIMD128 +
+;;;                   Direct AArch64 NEON ELF64/Mach-O verified 64/64 frames 0-ULP bit-exact),
+;;;                   plus Web AudioWorklet glue check (ext/audio_rt/web/).
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
 ;;;                   pure-Alien lib/jpeg.aln, resizes to 64x64 RGBA via lib/image.aln, and verifies
 ;;;                   pixel-exact lossless WebP round-trip via lib/webp_lossless.aln.
@@ -61,6 +63,8 @@
 (import audio_rt.kernels_w2 :as ak2)
 (import audio_rt.emit_c11 :as ac11)
 (import audio_rt.emit_wasm :as awasm)
+(import audio_rt.emit_a64 :as aa64)
+(import audio_rt.obj_macho :as amacho)
 (import jpeg :as jpeg)
 (import image :as img)
 (import webp_lossless :as webp)
@@ -817,6 +821,145 @@
                  (str (len wb)) " B"))
      wb)))
 
+;; Read 32-bit little-endian integer at byte offset `off` inside byte string `b`.
+(def- rd-u32le ((b str) (off i64)) -> i64
+  (fxor (byte b off)
+        (fxor (fxshl (byte b (+ off 1)) 8)
+              (fxor (fxshl (byte b (+ off 2)) 16)
+                    (fxshl (byte b (+ off 3)) 24)))))
+
+;; Extract NUL-terminated C string from `b` strictly within `[off, end)` (returns "" if unterminated).
+(def- rd-cstr-bounded ((b str) (off i64) (cur i64) (end i64)) -> str
+  (cond
+    ((>= cur end) "")
+    ((= (byte b cur) 0) (sub b off cur))
+    (t (rd-cstr-bounded b off (+ cur 1) end))))
+
+;; Scan Mach-O nlist_64 symbol table (`n` entries of 16 B at `symoff`) with string table strictly in
+;; `[stroff, stroff + strsize)` for an external defined (`(n_type & 0x0F) == 0x0F`) symbol `want`.
+(def- macho-has-ext-sym? ((b str) (symoff i64) (stroff i64) (strsize i64) (i i64) (n i64) (want str)) -> bool
+  (cond
+    ((or (< symoff 0) (< stroff 0) (<= strsize 0) (> (+ symoff (* n 16)) (len b)) (> (+ stroff strsize) (len b))) nil)
+    ((>= i n) nil)
+    (t (let* ((ent (+ symoff (* i 16)))
+              (strx (rd-u32le b ent))
+              (ntype (byte b (+ ent 4)))
+              (st-end (+ stroff strsize)))
+         (if (and (= (fxand ntype 15) 15) (< strx strsize)
+                  (equal (rd-cstr-bounded b (+ stroff strx) (+ stroff strx) st-end) want))
+           t
+           (macho-has-ext-sym? b symoff stroff strsize (+ i 1) n want))))))
+
+;; Walk Mach-O 64-bit load commands strictly inside `[32, lc-end)`, requiring exact consumption of
+;; `rem` commands and `sizeofcmds`, verifying LC_BUILD_VERSION platform == `want-plat` and LC_SYMTAB symbol.
+(def- macho-walk-lcs ((b str) (off i64) (lc-end i64) (rem i64) (want-plat i64) (want-sym str)
+                      (got-plat bool) (got-sym bool)) -> bool
+  (cond
+    ((= rem 0) (and (= off lc-end) got-plat got-sym))
+    ((> (+ off 8) lc-end) nil)
+    (t (let* ((cmd (rd-u32le b off))
+              (cmdsize (rd-u32le b (+ off 4))))
+         (cond
+           ((or (< cmdsize 8) (> (+ off cmdsize) lc-end)) nil)
+           ((and (= cmd 50) (or got-plat (< cmdsize 24)
+                                (not (= cmdsize (+ 24 (* 8 (rd-u32le b (+ off 20))))))
+                                (not (= (rd-u32le b (+ off 8)) want-plat)))) nil)
+           (t
+            (let ((gp2 (or got-plat (= cmd 50)))
+                  (gs2 (or got-sym (and (= cmd 2) (>= cmdsize 24)
+                                        (macho-has-ext-sym? b (rd-u32le b (+ off 8)) (rd-u32le b (+ off 16))
+                                                            (rd-u32le b (+ off 20)) 0 (rd-u32le b (+ off 12)) want-sym)))))
+              (macho-walk-lcs b (+ off cmdsize) lc-end (- rem 1) want-plat want-sym gp2 gs2))))))))
+
+;; Verify a 64-bit ARM64 Mach-O MH_OBJECT header (magic=0xFEEDFACF, cputype=0x0100000C, filetype=1),
+;; exact `ncmds`/`sizeofcmds` load-command region, LC_BUILD_VERSION platform, and bounded LC_SYMTAB symbol.
+(def- valid-a64-macho? ((b str) (want-plat i64) (want-sym str)) -> bool
+  (let* ((sz (len b))
+         (ncmds (if (> sz 32) (rd-u32le b 16) 0))
+         (szcmds (if (> sz 32) (rd-u32le b 20) 0))
+         (lc-end (+ 32 szcmds)))
+    (and (> sz 512) (> ncmds 0) (> szcmds 0) (<= lc-end sz)
+         (fx= (byte b 0) 207) (fx= (byte b 1) 250) (fx= (byte b 2) 237) (fx= (byte b 3) 254)
+         (fx= (byte b 4) 12) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 1)
+         (fx= (byte b 12) 1) (fx= (byte b 13) 0) (fx= (byte b 14) 0) (fx= (byte b 15) 0)
+         (macho-walk-lcs b 32 lc-end ncmds want-plat want-sym nil nil))))
+
+;; Write 4-byte little-endian u32 `v` at offset `off` inside byte string `b` for negative validator mutation checks.
+(def- put-u32-at ((b str) (off i64) (v i64)) -> str
+  (cat (sub b 0 off)
+       (cat (bytes-byte (fxand v 255))
+            (cat (bytes-byte (fxand (fxshr v 8) 255))
+                 (cat (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 24) 255)))))
+       (sub b (+ off 4) (len b))))
+
+;; Locate byte offset of a load command's field (`want-cmd`, `+fld-off`) for negative mutation checks.
+(def- find-lc-field-off ((b str) (off i64) (lc-end i64) (rem i64) (want-cmd i64) (fld-off i64)) -> i64
+  (if (or (<= rem 0) (> (+ off 8) lc-end)) -1
+    (let ((cmd (rd-u32le b off)) (csz (rd-u32le b (+ off 4))))
+      (cond
+        ((or (< csz 8) (> (+ off csz) lc-end)) -1)
+        ((and (= cmd want-cmd) (>= csz (+ fld-off 4))) (+ off fld-off))
+        (t (find-lc-field-off b (+ off csz) lc-end (- rem 1) want-cmd fld-off))))))
+
+;; Insert a 24-byte load command at `lc-end` while rebasing LC_SYMTAB symoff/stroff (+24) and header ncmds/sizeofcmds.
+(def- insert-lc-24 ((b str) (lc-end i64) (ncmds i64) (symtab-off i64) (lc24 str)) -> str
+  (let* ((b1 (cat (sub b 0 lc-end) lc24 (sub b lc-end (len b))))
+         (b2 (put-u32-at (put-u32-at b1 16 (+ ncmds 1)) 20 (+ (rd-u32le b 20) 24)))
+         (b3 (put-u32-at b2 (+ symtab-off 8) (+ (rd-u32le b (+ symtab-off 8)) 24))))
+    (put-u32-at b3 (+ symtab-off 16) (+ (rd-u32le b (+ symtab-off 16)) 24))))
+
+;; Emit Wave 3 Direct AArch64 NEON ELF64 (ET_REL) object from the fused Program,
+;; and validate Mach-O (macOS & iOS MH_OBJECT) headers, LC_BUILD_VERSION platforms, and exported symbols.
+(def- build-studio-delay-fb-a64 ((prog asch/Program)) -> str !io
+  (match (aa64/emit-a64-macho prog (amacho/PLAT-MACOS))
+    ((res/Err e) (need nil (cat "audio_rt delay-fb emit-a64-macho(macos) failed: " e)) "")
+    ((res/Ok mo-mac)
+     (match (aa64/emit-a64-macho prog (amacho/PLAT-IOS))
+       ((res/Err e) (need nil (cat "audio_rt delay-fb emit-a64-macho(ios) failed: " e)) "")
+       ((res/Ok mo-ios)
+        (match (aa64/emit-a64-elf prog)
+          ((res/Err e) (need nil (cat "audio_rt delay-fb emit-a64-elf failed: " e)) "")
+          ((res/Ok elf)
+           (let* ((lc-end (+ 32 (rd-u32le mo-mac 20)))
+                  (ncmds (rd-u32le mo-mac 16))
+                  (st-off (find-lc-field-off mo-mac 32 lc-end ncmds 2 20))
+                  (symtab-off (- st-off 20))
+                  (nt-off (find-lc-field-off mo-mac 32 lc-end ncmds 50 20))
+                  (bv-lc (sub mo-mac (- nt-off 20) (+ nt-off 4)))
+                  ;; Positive control: insert a harmless 24B non-LC_BUILD_VERSION load command (cmd=49) with rebased symtab.
+                  (mo-ctrl (insert-lc-24 mo-mac lc-end ncmds symtab-off (put-u32-at bv-lc 0 49)))
+                  ;; Negative 1: append a malformed duplicate LC_BUILD_VERSION (cmd=50, size=24, ntools=1) with rebased symtab.
+                  (mo-dup-bad (insert-lc-24 mo-mac lc-end ncmds symtab-off (put-u32-at bv-lc 20 1)))
+                  ;; Negative 2: wrong-platform (ios=2) first LC_BUILD_VERSION followed by matching (macos=1) second LC_BUILD_VERSION.
+                  (mo-wrong-first (insert-lc-24 (put-u32-at mo-mac (- nt-off 12) 2) lc-end ncmds symtab-off bv-lc))
+                  ;; Negative 3 (isolates duplicate check): append an unchanged, matching-platform LC_BUILD_VERSION.
+                  (mo-dup-exact (insert-lc-24 mo-mac lc-end ncmds symtab-off bv-lc))
+                  ;; Negative 4 (isolates platform check): mutate the sole LC_BUILD_VERSION platform to ios=2.
+                  (mo-wrong-only (put-u32-at mo-mac (- nt-off 12) 2)))
+             (need (and (> (len elf) 512) (fx= (byte elf 0) 127) (fx= (byte elf 1) 69)
+                        (fx= (byte elf 2) 76) (fx= (byte elf 3) 70)
+                        (fx= (byte elf 4) 2) (fx= (byte elf 5) 1)
+                        (fx= (byte elf 16) 1) (fx= (byte elf 17) 0)
+                        (fx= (byte elf 18) 183) (fx= (byte elf 19) 0))
+                   "emitted direct AArch64 NEON ELF64 object has ELFCLASS64, ELFDATA2LSB, ET_REL=1, EM_AARCH64=183")
+             (need (and (valid-a64-macho? mo-mac 1 "_adsp_studio_delay_fb_process")
+                        (valid-a64-macho? mo-ios 2 "_adsp_studio_delay_fb_process")
+                        (valid-a64-macho? mo-ctrl 1 "_adsp_studio_delay_fb_process")
+                        (not (valid-a64-macho? (put-u32-at mo-mac 20 0) 1 "_adsp_studio_delay_fb_process"))
+                        (> st-off 0)
+                        (not (valid-a64-macho? (put-u32-at mo-mac st-off 0) 1 "_adsp_studio_delay_fb_process"))
+                        (> nt-off 0)
+                        (not (valid-a64-macho? (put-u32-at mo-mac nt-off 1) 1 "_adsp_studio_delay_fb_process"))
+                        (not (valid-a64-macho? mo-dup-bad 1 "_adsp_studio_delay_fb_process"))
+                        (not (valid-a64-macho? mo-wrong-first 1 "_adsp_studio_delay_fb_process"))
+                        (not (valid-a64-macho? mo-dup-exact 1 "_adsp_studio_delay_fb_process"))
+                        (not (valid-a64-macho? mo-wrong-only 1 "_adsp_studio_delay_fb_process")))
+                   "Mach-O macOS/iOS objects pass strict checks + positive rebased control and reject all isolated malformed/duplicate/platform mutations")
+             (print (cat "[OK] studio audio_rt Wave 3 direct AArch64 NEON objects verified: elf="
+                         (str (len elf)) "B macos=" (str (len mo-mac)) "B ios=" (str (len mo-ios)) "B"))
+             elf))))))))
+
 ;; Return t iff needle appears anywhere inside hay (pure builtin, --strict-types clean without lib/str.aln).
 (def- has-substr ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
@@ -880,6 +1023,7 @@
          (biquad-out (parse-opt args "--emit-biquad-c"))
          (delay-fb-out (parse-opt args "--emit-delay-fb-c"))
          (delay-fb-wasm-out (parse-opt args "--emit-delay-fb-wasm"))
+         (delay-fb-a64-out (parse-opt args "--emit-delay-fb-a64"))
          (photo-arg (parse-opt args "--photo"))
          (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
@@ -897,11 +1041,13 @@
            (audio-c11 (build-studio-audio-c11))
            (limiter-c11 (build-studio-limiter-c11))
            (biquad-c11 (build-studio-biquad-c11))
-           ;; Use the exact same unfused IEEE binary32 profile (fused=nil) for both C11 and Wasm32
-           ;; so C11 and Wasm32 share identical bit-exact f32 arithmetic across all 64 frames!
+           ;; Use unfused IEEE binary32 (fused=nil) for C11 & Wasm32, and fused FMA profile (fused=t)
+           ;; for Direct AArch64 NEON (required by emit_a64); dyadic echo/fade math stays 0-ULP bit-exact across all 3!
            (delay-fb-prog (build-studio-delay-fb-prog nil))
+           (delay-fb-a64-prog (build-studio-delay-fb-prog t))
            (delay-fb-c11 (build-studio-delay-fb-c11 delay-fb-prog))
-           (delay-fb-wasm (build-studio-delay-fb-wasm delay-fb-prog)))
+           (delay-fb-wasm (build-studio-delay-fb-wasm delay-fb-prog))
+           (delay-fb-a64 (build-studio-delay-fb-a64 delay-fb-a64-prog)))
       (if (not (equal ampk-out ""))
         (need (sh/write-atomic ampk-out ampk-bytes 420) "write studio_tagger.ampk")
         0)
@@ -929,11 +1075,14 @@
       (if (not (equal delay-fb-wasm-out ""))
         (need (sh/write-atomic delay-fb-wasm-out delay-fb-wasm 420) "write studio_delay_fb.wasm")
         0)
+      (if (not (equal delay-fb-a64-out ""))
+        (need (sh/write-atomic delay-fb-a64-out delay-fb-a64 420) "write studio_delay_fb_a64.o")
+        0)
       (verify-studio-db-mobile)
       (verify-studio-db-mobile-wave1)
       (verify-studio-db-mobile-sync)
       (verify-studio-db-mobile-hybrid-search)
       (verify-studio-audio-web)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v8: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+delay-fb + mobile_media) verified")
+      (print "[PASS] AlienPic Studio v9: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON + mobile_media) verified")
       0)))

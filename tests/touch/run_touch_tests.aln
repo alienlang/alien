@@ -1162,6 +1162,106 @@
                   1)))
         (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ cmp r)))))))))))
 
+;; Resolve a Clang-bundled linker tool name via --print-prog-name plus PATH lookup.
+(def- find-clang-tool ((clang str) (tool str)) -> (? str) (!fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list clang (cat "--print-prog-name=" tool)) ""))
+         (p (if (= (at r 0) 0) (s/trim (at r 1)) "")))
+    (cond
+      ((and (not (equal p "")) (sh/file-p p)) p)
+      ((not (equal p "")) (sh/sys-which p))
+      (t (sh/sys-which tool)))))
+
+;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
+(def- compile-ml-wasm-objs ((clang str) (opt str) (srcs (list str)) (dir str) (acc (list str)))
+    -> (pair i64 (list str)) (!io !exec)
+  (if (null srcs)
+    (cons 0 (reverse acc))
+    (let* ((src (car srcs))
+           (obj (cat dir "/" (sh/basename src) ".o"))
+           (rc (run (cat "Compile ml_mobile wasm32 " (sh/basename src))
+                 (list clang "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-msimd128"
+                       "-std=c11" "-Iext/ml_mobile" "-c" src "-o" obj))))
+      (if (not (= rc 0))
+        (cons rc nil)
+        (compile-ml-wasm-objs clang opt (cdr srcs) dir (cons obj acc))))))
+
+;; Build ampk_text_simd128.wasm and verify 3-family C11 vs Wasm32 SIMD128 bit-exact parity in Node.
+(def- studio-ml-wasm-gate ((dir str) (clang (? str)) (node (? str))
+                           (ml-golden str) (cap-ampk str) (qwen3-ampk str) (smol-ampk str)) -> i64 (!io !exec !fs-ro !fs)
+  (cond
+    ((null clang)
+     (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: clang not found") 0))
+    ((null node)
+     (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: node not found") 0))
+    (t
+     (let ((wld (find-clang-tool clang "wasm-ld")))
+       (if (null wld)
+         (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: wasm-ld not found") 0)
+         (let* ((odir (cat dir "/mlw_objs"))
+                (_ (sh/mkdir-p odir))
+                (hot (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_wasm.c"
+                           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+                           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_fenv.c"))
+                (cold (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
+                            "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
+                            "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                            "ext/ml_mobile/ampk_wasm.c"))
+                (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
+                (r2 (if (= (car r1) 0) (compile-ml-wasm-objs clang "-Os" cold odir nil) (cons 1 nil)))
+                (out-w (cat dir "/ampk_text_simd128.wasm"))
+                (lrc (if (= (+ (car r1) (car r2)) 0)
+                       (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
+                         (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760"
+                                       "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
+                                       "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
+                                       "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
+                                       "--export=ampk_wasm_initial_extent" "--export=ampk_wasm_retained_bytes"
+                                       "--export=ampk_wasm_ctl_buf" "--export=ampk_wasm_budget_prefix"
+                                       "--export=ampk_budget" "--export=ampk_open_reader" "--export=ampk_close"
+                                       "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample"
+                                       "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits"
+                                       "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
+                                       "-o" out-w)
+                                 (append (cdr r1) (cdr r2))))
+                       1))
+                (nrc (if (= lrc 0)
+                       (run "AlienPic Studio v9 ml_mobile Wave 3 Wasm32 SIMD128 vs C11 parity (Node)"
+                         (list node "examples/alienpic/studio/studio_ml_wasm_parity.mjs"
+                               "ext/ml_mobile/ampk_wasm_loader.js" out-w ml-golden
+                               cap-ampk qwen3-ampk smol-ampk))
+                       1)))
+           (+ (car r1) (+ (car r2) (+ lrc nrc)))))))))
+
+;; Compile studio_a64_dsp_oracle.c, link against Direct AArch64 NEON ELF64 object, and run live on qemu-aarch64.
+(def- studio-a64-dsp-gate ((dir str) (clang (? str)) (qemu (? str))
+                           (dfb-a64 str) (dfb-c11-hex str)) -> (pair i64 bool) (!io !exec !fs-ro)
+  (cond
+    ((null clang)
+     (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: clang not found") (cons 0 nil)))
+    ((null qemu)
+     (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: qemu-aarch64 not found") (cons 0 nil)))
+    (t
+     (let ((lld (find-clang-tool clang "ld.lld")))
+       (if (null lld)
+         (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: ld.lld not found") (cons 0 nil))
+         (let* ((or-o (cat dir "/studio_a64_oracle.o"))
+                (or-bin (cat dir "/studio_a64_oracle"))
+                (c1 (run "Compile studio_a64_dsp_oracle.c (AArch64 freestanding)"
+                      (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                            "-fno-builtin" "-Wall" "-Wextra" "-Werror" "-Iext/audio_rt"
+                            "-c" "examples/alienpic/studio/studio_a64_dsp_oracle.c" "-o" or-o)))
+                (l1 (if (= c1 0)
+                      (run "Link Direct AArch64 NEON Studio DSP oracle"
+                        (list lld "-static" "-e" "_start" or-o dfb-a64 "-o" or-bin))
+                      1))
+                (q1 (if (= (+ c1 l1) 0)
+                      (let ((qr (sh/exec-cmd (list qemu or-bin) "")))
+                        (if (and (= (at qr 0) 0) (equal (at qr 1) (read-file dfb-c11-hex)))
+                          (progn (print "[PASS] studio audio_rt Direct AArch64 NEON vs C11: 64/64 frames 0-ULP bit-exact + L=8 xfade (qemu-aarch64)") 0)
+                          (progn (print-err (cat "[FAIL] studio Direct AArch64 NEON oracle rc=" (str (at qr 0)))) 1)))
+                      1)))
+           (cons (+ c1 (+ l1 q1)) (= (+ c1 (+ l1 q1)) 0))))))))
+
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((ampk (cat dir "/studio_tagger.ampk"))
          (cap-ampk (cat dir "/studio_captioner.ampk"))
@@ -1172,17 +1272,23 @@
          (bq-c (cat dir "/studio_biquad_dsp.c"))
          (dfb-c (cat dir "/studio_delay_fb_dsp.c"))
          (dfb-wasm (cat dir "/studio_delay_fb.wasm"))
+         (dfb-a64 (cat dir "/studio_delay_fb_a64.o"))
          (dfb-c11-hex (cat dir "/studio_delay_fb_c11.hex"))
-         (a-ok (run "AlienPic Studio v8: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+delay-fb + mobile_media)"
+         (ml-golden (cat dir "/studio_ml_c11.json"))
+         (a-ok (run "AlienPic Studio v9: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON + mobile_media)"
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
                        "examples/alienpic/studio/studio_bridges.aln"
                        "--emit-ampk" ampk "--emit-captioner-ampk" cap-ampk
                        "--emit-qwen3-ampk" qwen3-ampk "--emit-smollm2-ampk" smol-ampk
                        "--emit-audio-c" aud-c "--emit-limiter-c" lim-c
                        "--emit-biquad-c" bq-c "--emit-delay-fb-c" dfb-c
-                       "--emit-delay-fb-wasm" dfb-wasm)))
+                       "--emit-delay-fb-wasm" dfb-wasm "--emit-delay-fb-a64" dfb-a64)))
          (node (sh/sys-which "node"))
-         (cc (or (find-clang) (sh/sys-which "cc"))))
+         (qemu (or (sh/sys-which "qemu-aarch64")
+                   (let ((hq (cat (sh/getenv-or "HOME" "") "/bin/qemu-aarch64")))
+                     (if (sh/file-p hq) hq nil))))
+         (clang (find-clang))
+         (cc (or clang (sh/sys-which "cc"))))
     (if (null cc)
       (progn (print "[SKIP] AlienPic Studio ml_mobile+audio_rt E2E host: clang/cc not found") a-ok)
       (let* ((bc (cat dir "/studio_app.ambc"))
@@ -1204,17 +1310,20 @@
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
-             (cmp (run "Compile AlienPic Studio v8 + ext/ml_mobile 3-family BPE + audio_rt W2/xfade/delay-fb C11 host"
+             (cmp (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
                     (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
-                  (run "AlienPic Studio v8 + ext/ml_mobile 3-family BPE + audio_rt W2/xfade/delay-fb C11 E2E"
-                       (list "env" (cat "STUDIO_DFB_HEX_OUT=" dfb-c11-hex) bin bc ampk cap-ampk qwen3-ampk smol-ampk))
+                  (run "AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 E2E"
+                       (list "env" (cat "STUDIO_DFB_HEX_OUT=" dfb-c11-hex)
+                             (cat "STUDIO_ML_GOLDEN_OUT=" ml-golden)
+                             bin bc ampk cap-ampk qwen3-ampk smol-ampk))
                   1))
+             (w-ran (and (not (null node)) (= (+ a-ok r) 0)))
              (w-ok (cond
                      ((null node)
-                      (progn (print "[SKIP] AlienPic Studio v8 audio_rt Wasm32 parity: node not found") 0))
+                      (progn (print "[SKIP] AlienPic Studio v9 audio_rt Wasm32 parity: node not found") 0))
                      ((not (= (+ a-ok r) 0)) 1)
-                     (t (run "AlienPic Studio v8 audio_rt Wasm32 vs C11 64-frame bit-exact parity (Node)"
+                     (t (run "AlienPic Studio v9 audio_rt Wasm32 vs C11 64-frame bit-exact parity (Node)"
                           (list node "-e"
                             (cat "const fs=require('fs'),b=fs.readFileSync(process.argv[1]);"
                                  "const c11=fs.readFileSync(process.argv[2],'utf8').trim().split(/\\s+/);"
@@ -1228,8 +1337,18 @@
                                  "if(ex.process(64)!==0)process.exit(4);"
                                  "for(let i=0;i<64;i++){const h=u32[i].toString(16).padStart(8,'0');if(h!==c11[i]){console.error('bit mismatch frame',i,h,c11[i]);process.exit(5);}}"
                                  "console.log('[PASS] studio audio_rt Wasm32 vs C11 64/64 frames bit-exact IEEE-754 parity');});")
-                            dfb-wasm dfb-c11-hex))))))
-        (+ a-ok (+ emit (+ cmp (+ r w-ok))))))))
+                            dfb-wasm dfb-c11-hex)))))
+             (a64-res (if (= (+ a-ok r) 0)
+                        (studio-a64-dsp-gate dir clang qemu dfb-a64 dfb-c11-hex)
+                        (cons 1 nil)))
+             (a64-ok (car a64-res))
+             (_ (if (and w-ran (= w-ok 0) (cdr a64-res))
+                  (print "[PASS] studio audio_rt 3-way parity certified (C11 == Wasm32 SIMD128 == Direct AArch64 NEON, 64/64 frames 0 ULP)")
+                  0))
+             (mlw-ok (if (= (+ a-ok r) 0)
+                       (studio-ml-wasm-gate dir clang node ml-golden cap-ampk qwen3-ampk smol-ampk)
+                       1)))
+        (+ a-ok (+ emit (+ cmp (+ r (+ w-ok (+ a64-ok mlw-ok))))))))))
 
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
