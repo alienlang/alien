@@ -1,0 +1,340 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_msl_frontier_arch_oss.aln -- MSL-7: 2x A100-PCIe-80GB TP2 Frontier Serving
+;;; Architectures Benchmark (DeepSeek-V3/R1 MLA + Sigmoid-Grouped MoE and Meta Llama-4 Maverick
+;;; iRoPE + Top-1 Sigmoid MoE).
+;;;
+;;; Self-spawning TP2 benchmark driving lib/ml/deepseek_r1_tp8.aln and lib/ml/llama4_maverick_tp8.aln
+;;; on the exact compressed-tensors W4A16 safetensors checkpoints created by
+;;; bench/ml/bench_msl_frontier_arch_oss.py --make-fixtures.
+;;;
+;;; Usage:
+;;;   bench_msl_frontier_arch_oss --fixture-dir DIR --out-json OUT [--world 2] [--port 29710]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.llama3_serve :as l3)
+(import ml.deepseek_r1_tp8 :as ds)
+(import ml.llama4_maverick_tp8 :as l4)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) reply or raises with context.
+(def- must ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat lbl " failed: " (str (cdr r))))))
+
+;; Looks up --flag value in CLI argv.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) fallback (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; Parses integer option safely.
+(def- opt-int ((args (list str)) (key str) (fallback i64)) -> i64
+  (let ((v (s/parse-int-strict (opt args key (str fallback)))))
+    (if (null v) fallback v)))
+
+;; Parses integer value from rt-info string map.
+(def- info-int ((info (map str str)) (k str)) -> i64
+  (let ((v (s/parse-int-strict (get-or info k "0")))) (if (null v) 0 v)))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Rounds f64 to 4 decimal places.
+(def- r4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (an (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ an 10000))
+         (f (fxmod an 10000))
+         (fs (str f))
+         (pad (cond ((fx< f 10) "000") ((fx< f 100) "00") ((fx< f 1000) "0") (t ""))))
+    (cat (if neg "-" "") (str w) "." pad fs)))
+
+;; Rounds f64 to 6 decimal places.
+(def- r6 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (an (f64->int (f64+ (f64* ax 1000000.0) 0.5)))
+         (w (fx/ an 1000000))
+         (f (fxmod an 1000000))
+         (fs (str f))
+         (pad (cond ((fx< f 10) "00000") ((fx< f 100) "0000") ((fx< f 1000) "000")
+                    ((fx< f 10000) "00") ((fx< f 100000) "0") (t ""))))
+    (cat (if neg "-" "") (str w) "." pad fs)))
+
+;; Builds deterministic prompt [100 + 17*i mod vocab] of length n.
+(def- mk-prompt ((i i64) (n i64) (vocab i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-prompt (fx+ i 1) n vocab (cons (fxmod (fx+ 100 (fx* 17 i)) vocab) acc))))
+
+;; Encodes first n elements of f32-vec as JSON array string.
+(def- f32-json ((v f32-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (cat "[" (string-join (reverse acc) ",") "]")
+    (f32-json v (fx+ i 1) n (cons (r6 (f64 (f32-vec-ref v i))) acc))))
+
+;; Resolves the CUDA runtime binary path.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+        (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
+    (cond ((fx> (len ev1) 0) ev1)
+          ((fx> (len ev2) 0) ev2)
+          (t (must "build daemon" (rt/rt-build-daemon "." nil))))))
+
+;; Resolves positive integer env var with default.
+(def- env-pos-int ((k str) (defv i64)) -> i64 (!io !exec)
+  (let* ((s0 (s/trim (sh/getenv-or k "")))
+         (v (if (fx> (len s0) 0) (s/parse-int-strict s0) nil)))
+    (if (and (not (null v)) (fx> v 0)) v defv)))
+
+;; Formats one benchmark cell JSON entry.
+(def- cell-json ((key str) (reps (list f64)) (toks-per-step i64) (pk-gib f64)) -> str
+  (let* ((a (nth 0 reps)) (b (nth 1 reps)) (c (nth 2 reps))
+         (med (med3 a b c))
+         (tps (f64/ (f64* (f64 toks-per-step) 1000.0) (if (f64> med 0.0001) med 0.0001))))
+    (cat "\"" key "\":{\"ms_per_step\":" (r4 med)
+         ",\"tok_per_s\":" (r4 tps)
+         ",\"reps_ms\":[" (r4 a) "," (r4 b) "," (r4 c) "]"
+         ",\"vram_peak_gib\":" (r4 pk-gib) "}")))
+
+;; ---------------------------------------------------------------------------
+;; DeepSeek-V3 / R1 MLA + Sigmoid-Grouped MoE Benchmark Cells
+;; ---------------------------------------------------------------------------
+
+;; Runs 3 real trials of DeepSeek-V3 decode at (batch, ctx, kv8, tc) and returns (reps pk-gib).
+(def- bench-ds-decode! ((sess rt/RtSession) (pg i64) (m ds/DsModel) (b i64) (ctx i64)
+                       (kv8 bool) (tc bool) (seq-base i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((e (must "ds eng" (ds/ds-engine-new-tc! sess m b (fx+ ctx 64) t nil kv8 0 tc)))
+         (_wu (must "ds wu" (ds/ds-bench-preseed-ex! sess e ctx 3 5 t)))
+         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+         (_b0 (must "bar0" (rt/rt-dist-barrier sess pg seq-base)))
+         (r0 (must "ds t0" (ds/ds-bench-preseed-ex! sess e ctx 5 20 t)))
+         (_b1 (must "bar1" (rt/rt-dist-barrier sess pg (fx+ seq-base 1))))
+         (r1 (must "ds t1" (ds/ds-bench-preseed-ex! sess e ctx 5 20 t)))
+         (_b2 (must "bar2" (rt/rt-dist-barrier sess pg (fx+ seq-base 2))))
+         (r2 (must "ds t2" (ds/ds-bench-preseed-ex! sess e ctx 5 20 t)))
+         (info (must "info" (rt/rt-info sess)))
+         (pk (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0))
+         (m0 (f64/ (f64 (car r0)) 20000000.0))
+         (m1 (f64/ (f64 (car r1)) 20000000.0))
+         (m2 (f64/ (f64 (car r2)) 20000000.0)))
+    (ds/ds-engine-free! sess e)
+    (list (list m0 m1 m2) pk)))
+
+;; Runs one trial of `steps` DeepSeek-V3 turbo prefill passes returning ms/step.
+(def- ds-prefill-trial! ((sess rt/RtSession) (e ds/DsEngine) (prompt (list i64)) (steps i64)) -> f64
+  (!io !fs !fs-ro !net !try)
+  (let ((t0 (sys-time-ns)))
+    (ds-prefill-loop! sess e prompt steps)
+    (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 steps) 1000000.0))))
+
+;; Loop helper executing n turbo prefill passes on DeepSeek-V3.
+(def- ds-prefill-loop! ((sess rt/RtSession) (e ds/DsEngine) (prompt (list i64)) (rem i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    t
+    (progn (ds/ds-start! sess e prompt 1 128) (ds-prefill-loop! sess e prompt (fx- rem 1)))))
+
+;; Runs 3 real trials of DeepSeek-V3 S=512 turbo graph-captured prefill.
+(def- bench-ds-prefill! ((sess rt/RtSession) (pg i64) (m ds/DsModel) (s-len i64) (seq-base i64)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((e (must "ds pre eng" (ds/ds-engine-new-tc! sess m 1 (fx+ s-len 32) nil nil nil 128 t)))
+         (pr (mk-prompt 0 s-len (ds/dsconfig-vocab (ds/dsmodel-cfg m)) nil))
+         (_wu (ds-prefill-loop! sess e pr 2))
+         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+         (_b0 (must "bar0" (rt/rt-dist-barrier sess pg seq-base)))
+         (m0 (ds-prefill-trial! sess e pr 5))
+         (_b1 (must "bar1" (rt/rt-dist-barrier sess pg (fx+ seq-base 1))))
+         (m1 (ds-prefill-trial! sess e pr 5))
+         (_b2 (must "bar2" (rt/rt-dist-barrier sess pg (fx+ seq-base 2))))
+         (m2 (ds-prefill-trial! sess e pr 5))
+         (info (must "info" (rt/rt-info sess)))
+         (pk (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0)))
+    (ds/ds-engine-free! sess e)
+    (list (list m0 m1 m2) pk)))
+
+;; Captures DeepSeek-V3 shared-weight parity (greedy token + rank-0 logits[:256]) JSON.
+(def- ds-parity-json! ((sess rt/RtSession) (m ds/DsModel) (rank i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((e (must "ds par eng" (ds/ds-engine-new-tc! sess m 1 64 nil nil nil 0 t)))
+         (pr (mk-prompt 0 16 (ds/dsconfig-vocab (ds/dsmodel-cfg m)) nil))
+         (tok (ds/ds-start! sess e pr 1 16))
+         (lg-h (ds/ds-prefill-logits! sess e pr 16 0))
+         (v (if (fx= rank 0) (must "dl ds lg" (rt/rt-download-f32 sess lg-h)) (f32-vec-make 1 0.0)))
+         (_f (rt/rt-free sess lg-h))
+         (mgib (f64/ (f64 (ds/dsmodel-weight-bytes m)) 1073741824.0)))
+    (ds/ds-engine-free! sess e)
+    (if (fx= rank 0)
+      (cat "\"deepseek_v3\":{\"greedy_token\":" (str tok)
+           ",\"logits_f32_head256\":" (f32-json v 0 256 nil)
+           ",\"model_vram_gib\":" (r4 mgib) "}")
+      "")))
+
+;; ---------------------------------------------------------------------------
+;; Meta Llama-4 Maverick (iRoPE + Top-1 Sigmoid MoE) Benchmark Cells
+;; ---------------------------------------------------------------------------
+
+;; Runs 3 real trials of Llama-4 Maverick decode at (batch, ctx) and returns (reps pk-gib).
+(def- bench-l4-decode! ((sess rt/RtSession) (pg i64) (m l4/L4Model) (b i64) (ctx i64) (seq-base i64)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((e (must "l4 eng" (l4/l4-engine-new-opts! sess m b (fx+ ctx 64) t nil 0)))
+         (_wu (must "l4 wu" (l4/l4-bench-preseed! sess e ctx 3 5)))
+         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+         (_b0 (must "bar0" (rt/rt-dist-barrier sess pg seq-base)))
+         (r0 (must "l4 t0" (l4/l4-bench-preseed! sess e ctx 5 20)))
+         (_b1 (must "bar1" (rt/rt-dist-barrier sess pg (fx+ seq-base 1))))
+         (r1 (must "l4 t1" (l4/l4-bench-preseed! sess e ctx 5 20)))
+         (_b2 (must "bar2" (rt/rt-dist-barrier sess pg (fx+ seq-base 2))))
+         (r2 (must "l4 t2" (l4/l4-bench-preseed! sess e ctx 5 20)))
+         (info (must "info" (rt/rt-info sess)))
+         (pk (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0))
+         (m0 (f64/ (f64 (car r0)) 20000000.0))
+         (m1 (f64/ (f64 (car r1)) 20000000.0))
+         (m2 (f64/ (f64 (car r2)) 20000000.0)))
+    (l4/l4-engine-free! sess e)
+    (list (list m0 m1 m2) pk)))
+
+;; Loop helper executing n turbo prefill passes on Llama-4 Maverick.
+(def- l4-prefill-loop! ((sess rt/RtSession) (e l4/L4Engine) (prompt (list i64)) (rem i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    t
+    (progn (l4/l4-start! sess e prompt 1 128) (l4-prefill-loop! sess e prompt (fx- rem 1)))))
+
+;; Runs one trial of `steps` Llama-4 Maverick turbo prefill passes returning ms/step.
+(def- l4-prefill-trial! ((sess rt/RtSession) (e l4/L4Engine) (prompt (list i64)) (steps i64)) -> f64
+  (!io !fs !fs-ro !net !try)
+  (let ((t0 (sys-time-ns)))
+    (l4-prefill-loop! sess e prompt steps)
+    (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 steps) 1000000.0))))
+
+;; Runs 3 real trials of Llama-4 Maverick S=512 turbo graph-captured prefill.
+(def- bench-l4-prefill! ((sess rt/RtSession) (pg i64) (m l4/L4Model) (s-len i64) (seq-base i64)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((e (must "l4 pre eng" (l4/l4-engine-new-opts! sess m 1 (fx+ s-len 32) nil nil 128)))
+         (pr (mk-prompt 0 s-len (l4/l4config-vocab (l4/l4model-cfg m)) nil))
+         (_wu (l4-prefill-loop! sess e pr 2))
+         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+         (_b0 (must "bar0" (rt/rt-dist-barrier sess pg seq-base)))
+         (m0 (l4-prefill-trial! sess e pr 5))
+         (_b1 (must "bar1" (rt/rt-dist-barrier sess pg (fx+ seq-base 1))))
+         (m1 (l4-prefill-trial! sess e pr 5))
+         (_b2 (must "bar2" (rt/rt-dist-barrier sess pg (fx+ seq-base 2))))
+         (m2 (l4-prefill-trial! sess e pr 5))
+         (info (must "info" (rt/rt-info sess)))
+         (pk (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0)))
+    (l4/l4-engine-free! sess e)
+    (list (list m0 m1 m2) pk)))
+
+;; Captures Llama-4 Maverick shared-weight parity (greedy token + rank-0 logits[:256]) JSON.
+(def- l4-parity-json! ((sess rt/RtSession) (m l4/L4Model) (rank i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((e (must "l4 par eng" (l4/l4-engine-new-opts! sess m 1 64 nil nil 0)))
+         (pr (mk-prompt 0 16 (l4/l4config-vocab (l4/l4model-cfg m)) nil))
+         (tok (l4/l4-start! sess e pr 1 16))
+         (lg-h (l4/l4-prefill-logits! sess e pr 16 0))
+         (v (if (fx= rank 0) (must "dl l4 lg" (rt/rt-download-f32 sess lg-h)) (f32-vec-make 1 0.0)))
+         (_f (rt/rt-free sess lg-h))
+         (mgib (f64/ (f64 (l4/l4model-weight-bytes m)) 1073741824.0)))
+    (l4/l4-engine-free! sess e)
+    (if (fx= rank 0)
+      (cat "\"llama4_maverick\":{\"greedy_token\":" (str tok)
+           ",\"logits_f32_head256\":" (f32-json v 0 256 nil)
+           ",\"model_vram_gib\":" (r4 mgib) "}")
+      "")))
+
+;; ---------------------------------------------------------------------------
+;; Multi-Rank Worker & Launcher
+;; ---------------------------------------------------------------------------
+
+;; Executes all 8 frontier cells on one TP rank and emits rank-0 JSON.
+(def- rank-main! ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((fdir (opt args "--fixture-dir" ""))
+         (outp (opt args "--out-json" ""))
+         (osb (env-pos-int "ALIEN_ML_DIST_ONESHOT_BYTES" 1048576))
+         (sess (must "start cuda" (rt/rt-start-device (resolve-rt) "cuda" rank)))
+         (_shm (must "shm" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "msl7_" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg osb "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_b0 (must "init bar" (rt/rt-dist-barrier sess pg 1)))
+         ;; Model 1: DeepSeek-V3 MLA + Sigmoid-Grouped MoE
+         (ds-m (must "ds load" (ds/ds-load-dir! sess (sh/path-join fdir "deepseek_v3_8l") rank world pg 0)))
+         (ds-par (ds-parity-json! sess ds-m rank))
+         (ds-b1 (bench-ds-decode! sess pg ds-m 1 1024 nil t 10))
+         (ds-b8 (bench-ds-decode! sess pg ds-m 8 1024 nil t 20))
+         (ds-b32 (bench-ds-decode! sess pg ds-m 32 1024 t t 30))
+         (ds-pre (bench-ds-prefill! sess pg ds-m 512 40))
+         (_df (ds/ds-model-free! sess ds-m))
+         ;; Model 2: Meta Llama-4 Maverick iRoPE + Top-1 Sigmoid MoE
+         (l4-m (must "l4 load" (l4/l4-load-dir! sess (sh/path-join fdir "llama4_maverick_8l") rank world pg 0)))
+         (l4-par (l4-parity-json! sess l4-m rank))
+         (l4-b1 (bench-l4-decode! sess pg l4-m 1 1024 50))
+         (l4-b8 (bench-l4-decode! sess pg l4-m 8 1024 60))
+         (l4-b32 (bench-l4-decode! sess pg l4-m 32 1024 70))
+         (l4-pre (bench-l4-prefill! sess pg l4-m 512 80))
+         (_lf (l4/l4-model-free! sess l4-m))
+         (info (must "final info" (rt/rt-info sess))))
+    (if (not (equal (get-or info "active_handles" "?") "0"))
+      (error (cat "rank " (str rank) " leaked handles: " (get-or info "active_handles" "?")))
+      nil)
+    (if (and (fx= rank 0) (fx> (len outp) 0))
+      (let ((body (cat "{\"meta\":{\"gpu\":\"NVIDIA A100-PCIe-80GB\",\"gpu_count\":" (str world)
+                       ",\"alien_ml_dist_oneshot_bytes\":" (str osb)
+                       ",\"nccl_shm_disable\":0},"
+                       "\"parity\":{" ds-par "," l4-par "},"
+                       "\"results\":{"
+                       (cell-json "ds_mla_bf16kv_decode_b1_ctx1024" (nth 0 ds-b1) 1 (nth 1 ds-b1)) ","
+                       (cell-json "ds_mla_bf16kv_decode_b8_ctx1024" (nth 0 ds-b8) 8 (nth 1 ds-b8)) ","
+                       (cell-json "ds_mla_fp8kv_decode_b32_ctx1024" (nth 0 ds-b32) 32 (nth 1 ds-b32)) ","
+                       (cell-json "ds_mla_prefill_s512" (nth 0 ds-pre) 512 (nth 1 ds-pre)) ","
+                       (cell-json "l4_maverick_decode_b1_ctx1024" (nth 0 l4-b1) 1 (nth 1 l4-b1)) ","
+                       (cell-json "l4_maverick_decode_b8_ctx1024" (nth 0 l4-b8) 8 (nth 1 l4-b8)) ","
+                       (cell-json "l4_maverick_decode_b32_ctx1024" (nth 0 l4-b32) 32 (nth 1 l4-b32)) ","
+                       (cell-json "l4_maverick_prefill_s512" (nth 0 l4-pre) 512 (nth 1 l4-pre)) "}}\n")))
+        (sh/write-atomic outp body 420)
+        (print (cat "WROTE ALIEN JSON -> " outp)))
+      nil)
+    (must "dist destroy" (rt/rt-dist-destroy sess pg))
+    (must "stop" (rt/rt-stop sess))
+    (print (cat "RANK " (str rank) " MSL7_RANK_OK active_handles=0"))
+    0))
+
+;; Spawns `world` worker processes of the current binary.
+(def- spawn-ranks! ((args (list str)) (r i64) (world i64) (port i64) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (fx>= r world)
+    (reverse acc)
+    (spawn-ranks! args (fx+ r 1) world port
+                  (cons (proc-spawn (append (list (car (sys-argv)) "--rank" (str r) "--world" (str world)
+                                                  "--port" (str port)) args)) acc))))
+
+;; Relays stdout lines from child process and waits for exit code.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((ln (proc-read-line p)))
+    (if (null ln) (proc-wait p) (progn (print ln) (relay! p)))))
+
+;; Collects exit status of all spawned rank processes.
+(def- wait-all! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (wait-all! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; CLI entry point for MSL-7 frontier serving architectures benchmark.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt-int args "--rank" -1))
+         (world (opt-int args "--world" 2))
+         (port (opt-int args "--port" 29710)))
+    (if (fx>= rank 0)
+      (rank-main! args rank world port)
+      (let ((ps (spawn-ranks! args 0 world port nil)))
+        (if (wait-all! ps nil) 0 1)))))
