@@ -1654,9 +1654,9 @@
          (t
           (mg-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 1 src (fx+ si 1) scap))))))
 
-  ;; Partition id in [0..nparts) for group key gk (1-cycle bitmask for power-of-two nparts, fxmod otherwise).
+  ;; Partition id in [0..nparts) using high hash bits orthogonal to low table-slot mask bits.
   (def- cd-gk-part ((gk i64) (nparts i64)) -> i64
-    (let ((h (au/dw-hash-i64-slot gk 1073741823)))
+    (let ((h (fxshr (au/dw-hash-i64-slot gk 1073741823) 20)))
       (if (fx= (fxand nparts (fx- nparts 1)) 0)
         (fxand h (fx- nparts 1))
         (fxmod h nparts))))
