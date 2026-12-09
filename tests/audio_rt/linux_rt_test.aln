@@ -204,12 +204,71 @@
             (print "[OK] linux_rt_test: RealtimeSanitizer (-fsanitize=realtime + [[clang::nonblocking]]) passed positive and caught negative callback")
             0))))))
 
+;; Run all 32 negative interposer modes plus ok and ok_forward on one compiled interpose_neg binary.
+(def- run-interpose-modes ((neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs-ro !exec)
+  (let ((r-ok (sh/exec-env (list (cons "LD_PRELOAD" so-path)) (list neg-bin "ok") ""))
+        (r-fwd (sh/exec-env (list (cons "LD_PRELOAD" so-path)) (list neg-bin "ok_forward") "")))
+    (progn
+      (assert-true (fx= (at r-ok 0) 0) (cat "interpose_neg ok failed:\n" (at r-ok 1) (at r-ok 2)))
+      (assert-true (fx= (at r-fwd 0) 0) (cat "interpose_neg ok_forward failed:\n" (at r-fwd 1) (at r-fwd 2)))
+      (check-interpose-neg neg-bin so-path "malloc" "malloc")
+      (check-interpose-neg neg-bin so-path "calloc" "calloc")
+      (check-interpose-neg neg-bin so-path "realloc" "realloc")
+      (check-interpose-neg neg-bin so-path "mutex" "pthread_mutex_lock")
+      (check-interpose-neg neg-bin so-path "mutex_timed" "pthread_mutex_timedlock")
+      (check-interpose-neg neg-bin so-path "sleep" "nanosleep")
+      (check-interpose-neg neg-bin so-path "yield" "sched_yield")
+      (check-interpose-neg neg-bin so-path "openat" "openat")
+      (check-interpose-neg neg-bin so-path "openat_dyn" (if strict-gcc "__openat_2" "openat"))
+      (check-interpose-neg neg-bin so-path "openat64" "openat64")
+      (check-interpose-neg neg-bin so-path "dprintf" "__dprintf_chk")
+      (check-interpose-neg neg-bin so-path "read" (if strict-gcc "__read_chk" "read"))
+      (check-interpose-neg neg-bin so-path "pread" (if strict-gcc "__pread_chk" "pread"))
+      (check-interpose-neg neg-bin so-path "pread64" "pread64")
+      (check-interpose-neg neg-bin so-path "pwrite64" "pwrite64")
+      (check-interpose-neg neg-bin so-path "fread_warm" "__fread_chk")
+      (check-interpose-neg neg-bin so-path "fread_unlocked_warm" (if strict-gcc "__fread_unlocked_chk" "fread_unlocked"))
+      (check-interpose-neg neg-bin so-path "poll_sized" (if strict-gcc "__poll_chk" "poll"))
+      (check-interpose-neg neg-bin so-path "ppoll_sized" (if strict-gcc "__ppoll_chk" "ppoll"))
+      (check-interpose-neg neg-bin so-path "chk_openat_2" "__openat_2")
+      (check-interpose-neg neg-bin so-path "chk_openat64_2" "__openat64_2")
+      (check-interpose-neg neg-bin so-path "chk_pread" "__pread_chk")
+      (check-interpose-neg neg-bin so-path "chk_pread64" "__pread64_chk")
+      (check-interpose-neg neg-bin so-path "chk_fread" "__fread_chk")
+      (check-interpose-neg neg-bin so-path "chk_fread_unlocked" "__fread_unlocked_chk")
+      (check-interpose-neg neg-bin so-path "chk_poll" "__poll_chk")
+      (check-interpose-neg neg-bin so-path "chk_ppoll" "__ppoll_chk")
+      (check-interpose-neg neg-bin so-path "write" "write")
+      (check-interpose-neg neg-bin so-path "puts" "puts")
+      (check-interpose-neg neg-bin so-path "printf" "printf")
+      (check-interpose-neg neg-bin so-path "fprintf" "fprintf")
+      (check-interpose-neg neg-bin so-path "putchar" "putc")
+      0)))
+
+;; Build and run tests/audio_rt/periodic_probe.c to verify NaN poisoning and span-overflow rejection.
+(def- run-periodic-probe ((root str) (clang str) (tdir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((probe-bin (sh/path-join tdir "periodic_probe"))
+         (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                                (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                (sh/path-join root "tests/audio_rt/periodic_probe.c")
+                                "-lm" "-ldl" "-pthread" "-o" probe-bin)
+                          "")))
+    (progn
+      (assert-true (fx= (at rc 0) 0) (cat "compile periodic_probe failed:\n" (at rc 1) (at rc 2)))
+      (let ((rr (sh/exec-cmd (list probe-bin) "")))
+        (assert-true (and (fx= (at rr 0) 0) (s/contains (at rr 1) "all 14 NaN and span-overflow checks passed"))
+                     (cat "periodic_probe failed:\n" (at rr 1) (at rr 2)))
+        (print (s/rstrip-nl (at rr 1)))
+        0))))
+
 ;; Run all Linux periodic harness + interposer + emit_kernel + probe tests inside temp dir `tdir`.
 (def- run-in-tmp ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((emit-dir (sh/path-join tdir "emitted"))
          (so-path (sh/path-join tdir "libadsp_rt_interpose.so"))
          (neg-bin (sh/path-join tdir "interpose_neg"))
-         (drv-bin (sh/path-join tdir "linux_rt_driver")))
+         (neg-gcc-bin (sh/path-join tdir "interpose_neg_gcc"))
+         (drv-bin (sh/path-join tdir "linux_rt_driver"))
+         (gcc (sh/which "gcc")))
     (progn
       ;; 1. Test emit_kernel.aln on all 4 fused Wave 1 kernels + unfused variant + negative CLI & symlink cases.
       (test-emit-one root emit-dir "gain_mix" "adsp_w1_gain_mix")
@@ -225,37 +284,34 @@
       (verify-emitted-cert root (sh/path-join emit-dir "adsp_w1_gain_mix_unfused.cert.lean"))
       (verify-emitted-cert root (sh/path-join emit-dir "adsp_w1_biquad8_unfused.cert.lean"))
 
-      ;; 3. Build the LD_PRELOAD interposer with strict warnings.
-      (let ((r-so (sh/exec-cmd (list clang "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
+      ;; 3. Build the LD_PRELOAD interposer with strict warnings and FORTIFY enabled (guards against macro conflicts).
+      (let ((r-so (sh/exec-cmd (list clang "-O2" "-D_FORTIFY_SOURCE=2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
                                      (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                      "-ldl" "-pthread" "-o" so-path)
                                "")))
         (assert-true (fx= (at r-so 0) 0) (cat "compile interposer failed:\n" (at r-so 1) (at r-so 2))))
 
-      ;; 4. Build fortified interpose_neg (-D_FORTIFY_SOURCE=2 -O2) and test positive + 13 negative controls.
+      ;; 4. Build fortified interpose_neg (-D_FORTIFY_SOURCE=2 -O2) with clang (and gcc when present) and run all 32 checks.
       (let ((r-neg (sh/exec-cmd (list clang "-O2" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror"
                                       (sh/path-join root "tests/audio_rt/interpose_neg.c")
                                       "-ldl" "-pthread" "-o" neg-bin)
                                 "")))
-        (assert-true (fx= (at r-neg 0) 0) (cat "compile interpose_neg failed:\n" (at r-neg 1) (at r-neg 2))))
-      (let ((r-ok (sh/exec-env (list (cons "LD_PRELOAD" so-path)) (list neg-bin "ok") ""))
-            (r-fwd (sh/exec-env (list (cons "LD_PRELOAD" so-path)) (list neg-bin "ok_forward") "")))
-        (assert-true (fx= (at r-ok 0) 0) (cat "interpose_neg ok failed:\n" (at r-ok 1) (at r-ok 2)))
-        (assert-true (fx= (at r-fwd 0) 0) (cat "interpose_neg ok_forward failed:\n" (at r-fwd 1) (at r-fwd 2))))
-      (check-interpose-neg neg-bin so-path "malloc" "malloc")
-      (check-interpose-neg neg-bin so-path "calloc" "calloc")
-      (check-interpose-neg neg-bin so-path "realloc" "realloc")
-      (check-interpose-neg neg-bin so-path "mutex" "pthread_mutex_lock")
-      (check-interpose-neg neg-bin so-path "mutex_timed" "pthread_mutex_timedlock")
-      (check-interpose-neg neg-bin so-path "sleep" "nanosleep")
-      (check-interpose-neg neg-bin so-path "yield" "sched_yield")
-      (check-interpose-neg neg-bin so-path "openat" "openat")
-      (check-interpose-neg neg-bin so-path "write" "write")
-      (check-interpose-neg neg-bin so-path "puts" "puts")
-      (check-interpose-neg neg-bin so-path "printf" "printf")
-      (check-interpose-neg neg-bin so-path "fprintf" "fprintf")
-      (check-interpose-neg neg-bin so-path "putchar" "putc")
-      (print "[OK] linux_rt_test: LD_PRELOAD interposer passed positive + forwarding checks and caught all 13 fortified RT violations")
+        (assert-true (fx= (at r-neg 0) 0) (cat "compile interpose_neg (clang) failed:\n" (at r-neg 1) (at r-neg 2))))
+      (run-interpose-modes neg-bin so-path nil)
+      (if (null gcc)
+        (print "[SKIP] linux_rt_test: gcc not found; fortified GCC interposer pass skipped")
+        (let ((r-gneg (sh/exec-cmd (list gcc "-O2" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror"
+                                         (sh/path-join root "tests/audio_rt/interpose_neg.c")
+                                         "-ldl" "-pthread" "-o" neg-gcc-bin)
+                                   "")))
+          (progn
+            (assert-true (fx= (at r-gneg 0) 0) (cat "compile interpose_neg (gcc) failed:\n" (at r-gneg 1) (at r-gneg 2)))
+            (run-interpose-modes neg-gcc-bin so-path t)
+            (print "[OK] linux_rt_test: fortified GCC (-O2 -D_FORTIFY_SOURCE=2) interposer pass caught all 32 RT violations"))))
+      (print "[OK] linux_rt_test: LD_PRELOAD interposer passed positive + forwarding checks and caught all 32 fortified RT violations")
+
+      ;; 4b. Run NaN poisoning and cumulative span-overflow regression checks on adsp_linux_periodic.c.
+      (run-periodic-probe root clang tdir)
 
       ;; 5. Build and run the Linux periodic harness on all 4 emitted Wave 1 kernels + bracketing negative test.
       (let ((r-drv (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
