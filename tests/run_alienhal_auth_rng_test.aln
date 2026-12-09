@@ -126,10 +126,10 @@
 ;; 2. Roughtime draft-12 independent golden transcript & dynamic builder tests
 ;; ---------------------------------------------------------------------------
 
-;; Build a signed framed IETF Roughtime draft-12 reply for dynamic testing.
+;; Build a signed framed IETF Roughtime draft-12 reply for dynamic testing (no TYPE tag; SREP carries VER + VERS).
 (def- build-rt-reply ((lt-seed str) (del-seed str) (req-pkt str) (reply-nonce str) (indx i64) (path str)
                       (midp-s i64) (radi-s i64) (mint-s i64) (maxt-s i64)
-                      (reply-type i64) (srep-ver i64)) -> str
+                      (srep-ver i64) (srep-vers (res/Option str))) -> str
   (let* ((del-pk (ok-str (cr/ed25519-public-key del-seed)))
          (root-b (match (ta/rt-merkle-root req-pkt indx path) ((res/Ok r) r) ((res/Err _) (mk32 99))))
          (dele-b (ok-str (ta/rt-message-encode
@@ -140,64 +140,79 @@
          (cert-b (ok-str (ta/rt-message-encode
                            (list (cons (ta/RT-TAG-SIG) dele-sg)
                                  (cons (ta/RT-TAG-DELE) dele-b)))))
-         (srep-b (ok-str (ta/rt-message-encode
-                           (list (cons (ta/RT-TAG-VER) (ta/rt-u32-le-enc srep-ver))
-                                 (cons (ta/RT-TAG-RADI) (ta/rt-u32-le-enc radi-s))
-                                 (cons (ta/RT-TAG-MIDP) (ta/rt-u64-le-enc midp-s))
-                                 (cons (ta/RT-TAG-ROOT) root-b)))))
+         (srep-tags (match srep-vers
+                      ((res/None)
+                       (list (cons (ta/RT-TAG-VER) (ta/rt-u32-le-enc srep-ver))
+                             (cons (ta/RT-TAG-RADI) (ta/rt-u32-le-enc radi-s))
+                             (cons (ta/RT-TAG-MIDP) (ta/rt-u64-le-enc midp-s))
+                             (cons (ta/RT-TAG-ROOT) root-b)))
+                      ((res/Some vb)
+                       (list (cons (ta/RT-TAG-VER) (ta/rt-u32-le-enc srep-ver))
+                             (cons (ta/RT-TAG-RADI) (ta/rt-u32-le-enc radi-s))
+                             (cons (ta/RT-TAG-MIDP) (ta/rt-u64-le-enc midp-s))
+                             (cons (ta/RT-TAG-VERS) vb)
+                             (cons (ta/RT-TAG-ROOT) root-b)))))
+         (srep-b (ok-str (ta/rt-message-encode srep-tags)))
          (srep-sg (ok-str (cr/ed25519-sign del-seed (cat (ta/rt-srep-ctx) srep-b)))))
     (ok-str (ta/rt-packet-encode
               (list (cons (ta/RT-TAG-SIG) srep-sg)
                     (cons (ta/RT-TAG-NONC) reply-nonce)
-                    (cons (ta/RT-TAG-TYPE) (ta/rt-u32-le-enc reply-type))
                     (cons (ta/RT-TAG-PATH) path)
                     (cons (ta/RT-TAG-SREP) srep-b)
                     (cons (ta/RT-TAG-CERT) cert-b)
                     (cons (ta/RT-TAG-INDX) (ta/rt-u32-le-enc indx)))))))
 
-;; Section 1a: Independent fixed golden signed draft-12 transcript (generated with node:crypto).
+;; Section 1a: Independent fixed golden signed draft-12 transcript (generated with node:crypto, exact draft-12 fields).
 (def- test-roughtime-golden () -> (list (pair str bool))
-  (let* ((g-pub (hex->bytes "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"))
+  (let* ((g-pub (hex->bytes "bcc938d2289d198258dd7963a66e415cddb90533cec38c44b519af3b1ebab236"))
          (g-nonce (hex->bytes "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"))
          (g-req-hdr (hex->bytes
-                      (cat "524f55474854494df4030000040000002000000024000000280000004e4f4e43"
-                           "54595045564552535a5a5a5aa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"
-                           "b4b5b6b7b8b9babbbcbdbebf000000000c000080")))
-         (g-req (cat g-req-hdr (zero-bytes 940 (strbuf-new 940))))
+                      (cat "524f55474854494d00040000030000000400000024000000564552004e4f4e43"
+                           "5a5a5a5a0c000080a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7"
+                           "b8b9babbbcbdbebf")))
+         (g-req (cat g-req-hdr (zero-bytes 964 (strbuf-new 964))))
          (g-rep (hex->bytes
-                  (cat "524f55474854494d880100000700000040000000600000006400000064000000"
-                       "b40000004c010000534947004e4f4e4354595045504154485352455043455254"
-                       "494e445857cfddf8bfbc6e8308414b83ebba65f3f5931d8ad2018fb2b9e7932b"
-                       "f72511a86cfc833abd4b3e159d06675570c14a10152e88d95e3e1a3ced08f8d8"
-                       "9069bc09a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babb"
-                       "bcbdbebf01000000040000000400000008000000100000005645520052414449"
-                       "4d494450524f4f540c000080030000007e34176b00000000047488a7a6beee22"
-                       "5f301953d56be9290c0deedd7f29507af0d7021dbe7a0d0d0200000040000000"
-                       "5349470044454c4535a3585fce6deede3ebb3ddf0c3c118b242dc355c0be08fe"
-                       "838a50546c36cc1854ed3a73fe6408933f419e3b1c9b319bbc4c06e886bd68a5"
-                       "6bba060682230b090300000020000000280000005055424b4d494e544d415854"
-                       "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0"
+                  (cat "524f55474854494d8801000006000000400000006000000060000000bc000000"
+                       "54010000534947004e4f4e43504154485352455043455254494e445818fe2d8d"
+                       "1982f6298529364e25d756ae017639b37ab6aa4bfeef43f0c26ef5384d99707f"
+                       "b48ec8ba391d1ff7c0ccf01a448bb2864fec8afbb5bd8c09dac2eb09a0a1a2a3"
+                       "a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf05000000"
+                       "0400000008000000100000001400000056455200524144494d49445056455253"
+                       "524f4f540c000080030000007e34176b000000000c0000808d51753b86715b3c"
+                       "b2e0e46eaf630445c521d2e895d6be200f7c2edf10b477f10200000040000000"
+                       "5349470044454c455568c2cd775955c84b742c8ad222016e11ec4023318d7a88"
+                       "de75194e4d34ebc1f8d7191084b1e2bf3824f2e05b4b2674958ab89de252ab67"
+                       "0ab5e91c9d8dde000300000020000000280000005055424b4d494e544d415854"
+                       "22f4b78b3ec6ae2bbb95c251b04720179d41823ad4528cbcb6d6f3b4c7055495"
                        "4029176b000000005050176b0000000000000000")))
          (built-req (ok-str (ta/rt-build-request g-nonce)))
          (g-src (ta/make-rtsource 1 101 (ta/RT-VER-DRAFT12) g-pub))
          (v-gold (ta/rt-verify-reply g-src g-req g-rep 1000000 1020000 500 100))
          ;; Flip one ZZZZ padding byte in framed request: Merkle leaf over full framed request MUST fail!
-         (g-req-pad-flip (cat (sub g-req 0 1020) (bytes-byte 1) (sub g-req 1021 1024)))
+         (g-req-pad-flip (cat (sub g-req 0 1030) (bytes-byte 1) (sub g-req 1031 1036)))
          (v-pad-flip (ta/rt-verify-reply g-src g-req-pad-flip g-rep 1000000 1020000 500 100))
          ;; Strip 12-byte ROUGHTIM frame header: unframed reply MUST fail!
-         (v-unframed (ta/rt-verify-reply g-src g-req (sub g-rep 12 (len g-rep)) 1000000 1020000 500 100)))
+         (v-unframed (ta/rt-verify-reply g-src g-req (sub g-rep 12 (len g-rep)) 1000000 1020000 500 100))
+         ;; Under-padded request (1012 B inner / 1024 B framed instead of >= 1024 B inner) MUST fail!
+         (under-req (ok-str (ta/rt-packet-encode
+                              (list (cons (ta/RT-TAG-VER) (ta/rt-u32-le-enc (ta/RT-VER-DRAFT12)))
+                                    (cons (ta/RT-TAG-NONC) g-nonce)
+                                    (cons (ta/RT-TAG-ZZZZ) (zero-bytes 952 (strbuf-new 952)))))))
+         (v-under (ta/rt-verify-reply g-src under-req g-rep 1000000 1020000 500 100)))
     (list
       (ck "rt-dele-ctx-exact-draft12-no-dashes"
           (and (fx= (len (ta/rt-dele-ctx)) 34)
                (equal (sub (ta/rt-dele-ctx) 0 33) "RoughTime v1 delegation signature")
                (fx= (byte (ta/rt-dele-ctx) 33) 0)))
-      (ck "rt-golden-request-byte-exact" (and (fx= (len built-req) 1024) (cr/ct-eq built-req g-req)))
+      (ck "rt-golden-request-byte-exact-1024-inner-1036-framed"
+          (and (fx= (len built-req) 1036) (cr/ct-eq built-req g-req)))
       (ck "rt-golden-transcript-verified"
           (match v-gold
             ((res/Ok s) (and (fx= (ta/rtsample-midp-s s) 1796682878) (fx= (ta/rtsample-radi-s s) 3)))
             ((res/Err _) nil)))
       (ck "rt-golden-merkle-hashes-full-framed-req" (err-code-p v-pad-flip "ERR_RIGHTS"))
-      (ck "rt-golden-unframed-reply-rejected" (err-code-p v-unframed "ERR_CORRUPT")))))
+      (ck "rt-golden-unframed-reply-rejected" (err-code-p v-unframed "ERR_CORRUPT"))
+      (ck "rt-golden-under-padded-inner-req-rejected" (err-code-p v-under "ERR_ARG")))))
 
 ;; Section 1b: Roughtime draft-12 codec, Merkle depth-3, field negatives and RTT widening.
 (def- test-roughtime-draft12 () -> (list (pair str bool))
@@ -211,14 +226,17 @@
          (req-r (ta/rt-build-request nonce)) (req-b (ok-str req-r))
          (bad-req-b (ok-str (ta/rt-build-request bad-nonce)))
          (midp 1796682878) (radi 2) (mint 1796680000) (maxt 1796690000)
-         (rep0 (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)))
+         (v12 (res/Some (ta/rt-u32-le-enc (ta/RT-VER-DRAFT12))))
+         (v-other (res/Some (ta/rt-u32-le-enc 1)))
+         (rep0 (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt (ta/RT-VER-DRAFT12) v12))
          (path3 (cat (mk32 21) (mk32 22) (mk32 23)))
-         (rep3 (build-rt-reply lt-seed del-seed req-b nonce 5 path3 midp radi mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)))
-         (rep-exp (build-rt-reply lt-seed del-seed req-b nonce 0 "" 1796695000 radi mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)))
-         (rep-bad-type (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt (ta/RT-TYPE-REQUEST) (ta/RT-VER-DRAFT12)))
-         (rep-bad-nonc (build-rt-reply lt-seed del-seed req-b bad-nonce 0 "" midp radi mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)))
-         (rep-radi0 (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp 0 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)))
-         (rep-ver-in (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt (ta/RT-TYPE-RESPONSE) 1))
+         (rep3 (build-rt-reply lt-seed del-seed req-b nonce 5 path3 midp radi mint maxt (ta/RT-VER-DRAFT12) v12))
+         (rep-exp (build-rt-reply lt-seed del-seed req-b nonce 0 "" 1796695000 radi mint maxt (ta/RT-VER-DRAFT12) v12))
+         (rep-no-vers (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt (ta/RT-VER-DRAFT12) (res/None)))
+         (rep-bad-vers (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt (ta/RT-VER-DRAFT12) v-other))
+         (rep-bad-nonc (build-rt-reply lt-seed del-seed req-b bad-nonce 0 "" midp radi mint maxt (ta/RT-VER-DRAFT12) v12))
+         (rep-radi0 (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp 0 mint maxt (ta/RT-VER-DRAFT12) v12))
+         (rep-ver-in (build-rt-reply lt-seed del-seed req-b nonce 0 "" midp radi mint maxt 1 v12))
          (tamp-idx (fx- (len rep0) 8))
          (rep-tamp (cat (sub rep0 0 tamp-idx) (bytes-byte (fxxor (byte rep0 tamp-idx) 1)) (sub rep0 (fx+ tamp-idx 1) (len rep0))))
          (v0 (ta/rt-verify-reply src req-b rep0 1000000 1020000 500 100))
@@ -228,7 +246,7 @@
          (c6-st (ot/make-timestate 1 (ot/TQ-AUTH) 0 1796682878000 1796682878500 1796682000000 100 1))
          (c6-iv (ot/time-widen-interval c6-st c6-cfg 3600000000)))
     (list
-      (ck "rt-build-request-framed-1024" (and (res/ok-p req-r) (fx= (len req-b) 1024) (equal (sub req-b 0 8) "ROUGHTIM")))
+      (ck "rt-build-request-framed-1036" (and (res/ok-p req-r) (fx= (len req-b) 1036) (equal (sub req-b 0 8) "ROUGHTIM")))
       (ck "rt-build-request-bad-nonce" (err-code-p (ta/rt-build-request "short") "ERR_ARG"))
       (ck "rt-codec-unsorted-tags-refused" (err-code-p (ta/rt-message-encode (list (cons 20 "abcd") (cons 10 "efgh"))) "ERR_ARG"))
       (ck "rt-codec-unaligned-val-refused" (err-code-p (ta/rt-message-encode (list (cons 10 "abc"))) "ERR_ARG"))
@@ -242,7 +260,8 @@
       (ck "rt-wrong-lt-pubkey-rejected" (err-code-p (ta/rt-verify-reply wrong-src req-b rep0 1000000 1020000 500 100) "ERR_RIGHTS"))
       (ck "rt-wrong-source-dialect-rejected" (err-code-p (ta/rt-verify-reply bad-dial-src req-b rep0 1000000 1020000 500 100) "ERR_ARG"))
       (ck "rt-wrong-req-packet-rejected" (err-code-p (ta/rt-verify-reply src bad-req-b rep0 1000000 1020000 500 100) "ERR_RIGHTS"))
-      (ck "rt-wrong-reply-type-rejected" (err-code-p (ta/rt-verify-reply src req-b rep-bad-type 1000000 1020000 500 100) "ERR_CORRUPT"))
+      (ck "rt-missing-srep-vers-rejected" (err-code-p (ta/rt-verify-reply src req-b rep-no-vers 1000000 1020000 500 100) "ERR_CORRUPT"))
+      (ck "rt-wrong-srep-vers-rejected" (err-code-p (ta/rt-verify-reply src req-b rep-bad-vers 1000000 1020000 500 100) "ERR_ARG"))
       (ck "rt-wrong-reply-nonce-rejected" (err-code-p (ta/rt-verify-reply src req-b rep-bad-nonc 1000000 1020000 500 100) "ERR_RIGHTS"))
       (ck "rt-zero-radi-rejected" (err-code-p (ta/rt-verify-reply src req-b rep-radi0 1000000 1020000 500 100) "ERR_CORRUPT"))
       (ck "rt-expired-delegation-rejected" (err-code-p (ta/rt-verify-reply src req-b rep-exp 1000000 1020000 500 100) "ERR_STALE"))
@@ -285,12 +304,13 @@
          (rq1 (ok-str (ta/rt-build-request n1))) (rq2 (ok-str (ta/rt-build-request n2))) (rq3 (ok-str (ta/rt-build-request n3)))
          (reqs (put (put (put (map) 1 rq1) 2 rq2) 3 rq3))
          (t0 1796682878) (mint 1796680000) (maxt 1796700000) (bfl 1796680000000)
+         (v12 (res/Some (ta/rt-u32-le-enc (ta/RT-VER-DRAFT12))))
          (tb0 (mk-time-broker bfl bfl bfl))
          (dl 2000000)
-         (rp1 (ta/make-rtreply 1 rq1 (build-rt-reply s1 d1 rq1 n1 0 "" t0 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 1000000 1010000))
-         (rp2 (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" t0 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 1000000 1012000))
-         (rp3 (ta/make-rtreply 3 rq3 (build-rt-reply s3 d3 rq3 n3 0 "" t0 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 1000000 1015000))
-         (rp3-ovl (ta/make-rtreply 3 rq3 (build-rt-reply s3 d3 rq3 n3 0 "" (fx+ t0 1) 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 1000000 1015000))
+         (rp1 (ta/make-rtreply 1 rq1 (build-rt-reply s1 d1 rq1 n1 0 "" t0 2 mint maxt (ta/RT-VER-DRAFT12) v12) 1000000 1010000))
+         (rp2 (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" t0 2 mint maxt (ta/RT-VER-DRAFT12) v12) 1000000 1012000))
+         (rp3 (ta/make-rtreply 3 rq3 (build-rt-reply s3 d3 rq3 n3 0 "" t0 2 mint maxt (ta/RT-VER-DRAFT12) v12) 1000000 1015000))
+         (rp3-ovl (ta/make-rtreply 3 rq3 (build-rt-reply s3 d3 rq3 n3 0 "" (fx+ t0 1) 2 mint maxt (ta/RT-VER-DRAFT12) v12) 1000000 1015000))
          ;; Overlapping partial-support pair: [t0-2s, t0+2s] and [t0-1s, t0+3s] => hull lo = t0-2s has only 1 operator!
          (q-ok (ta/time-auth-quorum-round tb0 srcs3 reqs (list rp1 rp2 rp3) dl))
          (q-ovl (ta/time-auth-quorum-round tb0 srcs3 reqs (list rp1 rp2 rp3-ovl) dl))
@@ -298,10 +318,18 @@
          (q-dup (ta/time-auth-quorum-round tb0 srcs3 reqs (list rp1 rp1) dl))
          (q-shk (ta/time-auth-quorum-round tb0 (list src1 src2 src3-shared) reqs (list rp1 rp2 rp3) dl))
          (q-anc1 (ta/time-auth-quorum-round tb0 srcs3 reqs (list rp1 rp3-ovl) dl))
+         ;; Merged-anchor regression: existing AUTH lo = t0+3s (unpersisted anchor = bfl), two new replies
+         ;; [t0-2s, t0+2s] and [t0-2s, t0+4s] both cover hlo=t0-2s, but merged cand-lo=t0+3s is covered by only 1!
+         (tb-pre-anc (match (ot/time-apply-sample tb0 1015000 (ot/TQ-AUTH) (fx* (fx+ t0 3) 1000)
+                                                  (fx* (fx+ t0 10) 1000) 1 nil)
+                       ((res/Ok tbx) tbx) ((res/Err _) tb0)))
+         (rp1-m (ta/make-rtreply 1 rq1 (build-rt-reply s1 d1 rq1 n1 0 "" t0 2 mint maxt (ta/RT-VER-DRAFT12) v12) 1015000 1020000))
+         (rp2-m (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" (fx+ t0 1) 3 mint maxt (ta/RT-VER-DRAFT12) v12) 1015000 1020000))
+         (q-merged-anc (ta/time-auth-quorum-round tb-pre-anc srcs3 reqs (list rp1-m rp2-m) dl))
          ;; Round deadline enforcement + actual receipt instant holdover preservation
          (tb-late (match (ot/time-broker-tick tb0 3000000) ((res/Ok tbx) tbx) ((res/Err _) tb0)))
          (q-past-dl (ta/time-auth-quorum-round tb-late srcs3 reqs (list rp1 rp2 rp3) dl))
-         (rp-late (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" t0 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 1000000 2500000))
+         (rp-late (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" t0 2 mint maxt (ta/RT-VER-DRAFT12) v12) 1000000 2500000))
          (q-reply-late (ta/time-auth-quorum-round tb0 srcs3 reqs (list rp1 rp-late) dl))
          (tb-hold-exp (match (ot/time-broker-tick tb0 (fx+ 1015000 (fx* (fx+ (ot/DEFAULT-HOLDOVER-MS) 1000) 1000)))
                         ((res/Ok tbx) tbx) ((res/Err _) tb0)))
@@ -309,8 +337,8 @@
                                                 (fx+ (ot/timebroker-mono-us tb-hold-exp) 1000000)))
          ;; Consecutive samples + dynamic floor non-clipping + Root 14 at explicit now-us
          (tb1 (ta/rtquorumres-broker q-ok))
-         (rp1b (ta/make-rtreply 1 rq1 (build-rt-reply s1 d1 rq1 n1 0 "" (fx+ t0 10) 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 11000000 11010000))
-         (rp2b (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" (fx+ t0 10) 2 mint maxt (ta/RT-TYPE-RESPONSE) (ta/RT-VER-DRAFT12)) 11000000 11012000))
+         (rp1b (ta/make-rtreply 1 rq1 (build-rt-reply s1 d1 rq1 n1 0 "" (fx+ t0 10) 2 mint maxt (ta/RT-VER-DRAFT12) v12) 11000000 11010000))
+         (rp2b (ta/make-rtreply 2 rq2 (build-rt-reply s2 d2 rq2 n2 0 "" (fx+ t0 10) 2 mint maxt (ta/RT-VER-DRAFT12) v12) 11000000 11012000))
          (q-consec (ta/time-auth-quorum-round tb1 srcs3 reqs (list rp1b rp2b) 12000000))
          (dyn-fl (fx* (fx+ t0 500) 1000))
          (tb-dyn (mk-time-broker bfl dyn-fl bfl))
@@ -334,6 +362,9 @@
       (ck "quorum-anchor-lo-single-op-does-not-move-anchor"
           (and (ta/rtquorumres-quorum-ok q-anc1) (not (ta/rtquorumres-anchor-ops-ok q-anc1))
                (fx= (ot/timebroker-anchor-floor-ms (ta/rtquorumres-broker q-anc1)) bfl)))
+      (ck "quorum-merged-cand-lo-single-op-does-not-move-anchor"
+          (and (ta/rtquorumres-quorum-ok q-merged-anc) (not (ta/rtquorumres-anchor-ops-ok q-merged-anc))
+               (fx= (ot/timebroker-anchor-floor-ms (ta/rtquorumres-broker q-merged-anc)) bfl)))
       (ck "quorum-past-round-deadline-refused" (not (ta/rtquorumres-quorum-ok q-past-dl)))
       (ck "quorum-reply-after-deadline-dropped"
           (and (not (ta/rtquorumres-quorum-ok q-reply-late)) (fx= (ta/rtquorumres-accepted-replies q-reply-late) 1)))
@@ -441,13 +472,44 @@
       (ck "rng-apt-impl-177-passes" (rng/rng-latch-source-healthy-p (cdr apt-impl-ok) 1))
       (ck "rng-apt-impl-178-trips" (not (rng/rng-latch-source-healthy-p (cdr apt-impl-trip) 1))))))
 
-;; Section 3b: Independence classes, D5 DRBG unwired fail-closed, serialized release & restore-gen policy.
-(def- test-rng-accounting-and-release () -> (list (pair str bool))
+;; Identity live-latch probe for normal rng-release calls.
+(def- probe-id ((l rng/RngKernelLatch)) -> rng/RngKernelLatch l)
+
+;; Live-latch probe simulating a concurrent source-3 health failure during DRBG generate.
+(def- probe-fail-src3 ((l rng/RngKernelLatch)) -> rng/RngKernelLatch
+  (rng/rng-latch-mark-unhealthy l 3))
+
+;; Live-latch probe simulating a concurrent restore-gen bump during DRBG generate.
+(def- probe-bump-gen ((l rng/RngKernelLatch)) -> rng/RngKernelLatch
+  (match (rng/rng-latch-set-restore-gen l (rng/make-rnggen128 10 20 30 41))
+    ((res/Ok l2) l2) ((res/Err _) l)))
+
+;; Compile-time negative probe verifying Alien statically rejects double-use of affine RngState.
+(def- probe-rng-affine-double-use-rejected () -> bool (!io !fs !exec)
+  (let* ((dir (sh/mktemp-dir "fixer-rng-affine"))
+         (src-p (cat dir "/probe.aln"))
+         (out-p (cat dir "/probe.bin"))
+         (code (cat "(import result :as res)\n(import os_rng :as rng)\n"
+                    "(def- id-probe ((x rng/RngKernelLatch)) -> rng/RngKernelLatch x)\n"
+                    "(def main () -> i64\n"
+                    "  (let* ((g (rng/make-rnggen128 1 2 3 4))\n"
+                    "         (l (match (rng/rng-latch-init 1 g t) ((res/Ok v) v) ((res/Err _) (error \"l\"))))\n"
+                    "         (b (match (rng/rng-broker-init l nil 100 nil (rng/rng-drbg-unwired)) ((res/Ok v) v) ((res/Err _) (error \"b\"))))\n"
+                    "         ((st rng/RngState) (rng/rng-state-init b l))\n"
+                    "         ((st1 rng/RngState) (rng/rng-release st 1 16 1000 4096 id-probe))\n"
+                    "         ((st2 rng/RngState) (rng/rng-release st 1 16 1000 4096 id-probe)))\n"
+                    "    (if (and (rng/rngbroker-p (rng/rng-state-broker st1)) (rng/rngbroker-p (rng/rng-state-broker st2))) 0 1)))\n")))
+    (write-file src-p code)
+    (let ((r (sh/exec-cmd (list "build/alien" "--caps" "none" "--lib-dir" "lib" "--file" src-p "--bin" out-p) nil)))
+      (sh/rm-rf dir)
+      (not (fx= (at r 0) 0)))))
+
+;; Section 3b: Independence classes, D5 DRBG unwired fail-closed, affine RngState release & live-latch races.
+(def- test-rng-accounting-and-release () -> (list (pair str bool)) (!io !fs !exec)
   (let* ((g0 (rng/make-rnggen128 10 20 30 40)) (g1 (rng/make-rnggen128 10 20 30 41))
          (drbg (mk-test-drbg)) (unwired (rng/rng-drbg-unwired))
          (l0 (match (rng/rng-latch-init 1 g0 t) ((res/Ok lv) lv) ((res/Err _) (error "l0"))))
          (l-nod4g (match (rng/rng-latch-init 1 g0 nil) ((res/Ok lv) lv) ((res/Err _) (error "lnd"))))
-         ;; Class 1: sp1 (64b) + sp2 (64b) -> max = 64b; Class 2: sp3 (256b on 32B sample)
          (sp1 (rng/make-rngsourcespec 1 (rng/RNG-SRC-CPU-SEED) 1 64 2 0 0 t nil))
          (sp2 (rng/make-rngsourcespec 2 (rng/RNG-SRC-CPU-RAND) 1 64 2 0 0 t nil))
          (sp3 (rng/make-rngsourcespec 3 (rng/RNG-SRC-VIRTIO-RNG) 2 256 2 0 0 t nil))
@@ -460,28 +522,31 @@
          ;; Unwired D5 DRBG fails closed with ERR_NOSYS
          (u1 (rng/rng-ingest-sample b-unw l0 3 1 (mk32 5)))
          (u-rs (rng/rng-reseed (rng/rngstepres-broker u1) (rng/rngstepres-latch u1) ""))
-         (u-rel (rng/rng-release (rng/rngstepres-broker u1) (rng/rngstepres-latch u1) (rng/rngstepres-latch u1) 5 32 1000 4096))
-         ;; Same-class max (64b < 256b) refuses release; distinct-class 256b releases
+         ((u-st rng/RngState) (rng/rng-release (rng/rng-state-init (rng/rngstepres-broker u1) (rng/rngstepres-latch u1)) 5 32 1000 4096 probe-id))
+         (u-rel-tok (ht/dev-outcome-token (rng/rng-state-outcome u-st)))
+         ;; Same-class max (64b < 256b) refuses release; distinct-class 256b releases & ratchets
          (r1 (rng/rng-ingest-sample b0 l0 1 1 (mk8 11)))
          (r2 (rng/rng-ingest-sample (rng/rngstepres-broker r1) (rng/rngstepres-latch r1) 2 1 (mk8 12)))
          (rs-same (rng/rng-reseed (rng/rngstepres-broker r2) (rng/rngstepres-latch r2) ""))
-         (rel-under (rng/rng-release (rng/rngstepres-broker rs-same) (rng/rngstepres-latch rs-same) (rng/rngstepres-latch rs-same) 5 32 1000 4096))
+         ((st-under rng/RngState) (rng/rng-release (rng/rng-state-init (rng/rngstepres-broker rs-same) (rng/rngstepres-latch rs-same)) 5 32 1000 4096 probe-id))
+         (under-tag (ht/dev-outcome-tag (rng/rng-state-outcome st-under)))
          (r3 (rng/rng-ingest-sample b0 l0 3 1 (mk32 22)))
          (rs-ok (rng/rng-reseed (rng/rngstepres-broker r3) (rng/rngstepres-latch r3) ""))
          (b-ok (rng/rngstepres-broker rs-ok)) (l-ok (rng/rngstepres-latch rs-ok))
-         (rel1 (rng/rng-release b-ok l-ok l-ok 5 32 1000 4096))
-         ;; Stale snapshot double-release by second worker against updated latch fails ERR_STALE!
-         (rel-dup-worker (rng/rng-release b-ok (rng/rngstepres-latch rel1) (rng/rngstepres-latch rel1) 5 32 1000 4096))
-         (rel2 (rng/rng-release (rng/rngstepres-broker rel1) (rng/rngstepres-latch rel1) (rng/rngstepres-latch rel1) 5 32 1000 4096))
-         (out1 (match (ht/dev-outcome-value (rng/rngstepres-outcome rel1)) ((ht/DvBytes s) s) (_ "")))
-         (out2 (match (ht/dev-outcome-value (rng/rngstepres-outcome rel2)) ((ht/DvBytes s) s) (_ "")))
-         (rel-quota (rng/rng-release (rng/rngstepres-broker rel2) (rng/rngstepres-latch rel2) (rng/rngstepres-latch rel2) 5 4096 1000 4096))
-         (rel-big (rng/rng-release b-ok l-ok l-ok 5 65537 1000 100000))
-         ;; Restore-gen race mid-release & health-fail race at copy-out abort & zeroize!
-         (l1 (match (rng/rng-latch-set-restore-gen l-ok g1) ((res/Ok lv) lv) ((res/Err _) (error "l1"))))
-         (rel-gen-race (rng/rng-release b-ok l-ok l1 5 32 1000 4096))
-         (l-fail-after (rng/rng-latch-mark-unhealthy l-ok 3))
-         (rel-health-race (rng/rng-release b-ok l-ok l-fail-after 5 32 1000 4096))
+         ((st-rel1 rng/RngState) (rng/rng-release (rng/rng-state-init b-ok l-ok) 5 32 1000 4096 probe-id))
+         (out1 (match (ht/dev-outcome-value (rng/rng-state-outcome st-rel1)) ((ht/DvBytes s) s) (_ "")))
+         ((st-rel2 rng/RngState) (rng/rng-release st-rel1 5 32 1000 4096 probe-id))
+         (out2 (match (ht/dev-outcome-value (rng/rng-state-outcome st-rel2)) ((ht/DvBytes s) s) (_ "")))
+         ((st-quota rng/RngState) (rng/rng-release st-rel2 5 4096 1000 4096 probe-id))
+         (quota-tok (ht/dev-outcome-token (rng/rng-state-outcome st-quota)))
+         ((st-big rng/RngState) (rng/rng-release (rng/rng-state-init b-ok l-ok) 5 65537 1000 100000 probe-id))
+         (big-tok (ht/dev-outcome-token (rng/rng-state-outcome st-big)))
+         ;; Live-latch races DURING generate abort copy-out and zeroize DRBG!
+         ((st-gen-race rng/RngState) (rng/rng-release (rng/rng-state-init b-ok l-ok) 5 32 1000 4096 probe-bump-gen))
+         (gen-race-tag (ht/dev-outcome-tag (rng/rng-state-outcome st-gen-race)))
+         ((st-hlth-race rng/RngState) (rng/rng-release (rng/rng-state-init b-ok l-ok) 5 32 1000 4096 probe-fail-src3))
+         (hlth-race-tag (ht/dev-outcome-tag (rng/rng-state-outcome st-hlth-race)))
+         (hlth-race-init (rng/rngbroker-drbg-init (rng/rng-state-broker st-hlth-race)))
          ;; Pre-restore pending samples dropped on restore-gen change; non-D4g stays disabled after restore!
          (b-nd (match (rng/rng-broker-init l-nod4g nil 100 all-sp drbg) ((res/Ok bv) bv) ((res/Err _) (error "bnd"))))
          (pre-s (rng/rng-ingest-sample b-nd l-nod4g 3 1 (mk32 44)))
@@ -489,50 +554,86 @@
          (rs-stale (rng/rng-reseed (rng/rngstepres-broker pre-s) l-nd1 ""))
          (post-v (rng/rng-ingest-sample (rng/rngstepres-broker rs-stale) l-nd1 3 2 (mk32 45)))
          (rs-nd-post (rng/rng-reseed (rng/rngstepres-broker post-v) (rng/rngstepres-latch post-v) ""))
-         (rel-nd-post (rng/rng-release (rng/rngstepres-broker rs-nd-post) (rng/rngstepres-latch rs-nd-post) (rng/rngstepres-latch rs-nd-post) 5 32 1000 4096))
-         ;; Seed spec binding, RESTORE-SEED width cap (1B -> 8b, 32B -> 256b) & D4g post-restore recovery
+         ((st-nd rng/RngState) (rng/rng-release (rng/rng-state-init (rng/rngstepres-broker rs-nd-post) (rng/rngstepres-latch rs-nd-post)) 5 32 1000 4096 probe-id))
+         (nd-tag (ht/dev-outcome-tag (rng/rng-state-outcome st-nd)))
+         ;; Seed spec binding checks
+         (l1 (match (rng/rng-latch-set-restore-gen l-ok g1) ((res/Ok lv) lv) ((res/Err _) (error "l1"))))
          (s1-bad-id (rng/rng-ingest-stage1-seed b0 l0 99 (mk32 70)))
          (s1-ok (rng/rng-ingest-stage1-seed b0 l0 10 (mk32 70)))
          (s1-dup (rng/rng-ingest-stage1-seed (rng/rngstepres-broker s1-ok) (rng/rngstepres-latch s1-ok) 10 (mk32 71)))
          (bs-ok (rng/rng-ingest-boot-seed b0 l0 6 (mk32 80)))
          (bs-post (rng/rng-ingest-boot-seed b0 l1 6 (mk32 82)))
          (rst-pre (rng/rng-ingest-restore-seed b0 l0 9 (mk32 90)))
-         (rst-1b (rng/rng-ingest-restore-seed b0 l1 9 (bytes-byte 7)))
-         (rst-d4g (rng/rng-ingest-restore-seed b0 l1 9 (mk32 90)))
-         (rs-d4g (rng/rng-reseed (rng/rngstepres-broker rst-d4g) (rng/rngstepres-latch rst-d4g) ""))
-         (rel-d4g (rng/rng-release (rng/rngstepres-broker rs-d4g) (rng/rngstepres-latch rs-d4g) (rng/rngstepres-latch rs-d4g) 5 32 1000 4096)))
+         (affine-rej (probe-rng-affine-double-use-rejected)))
     (list
       (ck "rng-unwired-d5-drbg-fails-closed"
           (and (equal (ht/dev-outcome-token (rng/rngstepres-outcome u-rs)) "ERR_NOSYS")
-               (equal (ht/dev-outcome-token (rng/rngstepres-outcome u-rel)) "ERR_NOSYS")))
+               (equal u-rel-tok "ERR_NOSYS")))
       (ck "rng-indep-class-max-not-sum"
-          (and (fx= (rng/rngbroker-seed-bits (rng/rngstepres-broker rs-same)) 64)
-               (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome rel-under)) 1)))
+          (and (fx= (rng/rngbroker-seed-bits (rng/rngstepres-broker rs-same)) 64) (fx= under-tag 1)))
       (ck "rng-distinct-classes-release-and-ratchet"
           (and (fx= (rng/rngbroker-seed-bits b-ok) 256) (fx= (len out1) 32) (fx= (len out2) 32) (not (cr/ct-eq out1 out2))))
-      (ck "rng-stale-snapshot-double-release-refused"
-          (equal (ht/dev-outcome-token (rng/rngstepres-outcome rel-dup-worker)) "ERR_STALE"))
-      (ck "rng-quota-and-max-bytes-enforced"
-          (and (equal (ht/dev-outcome-token (rng/rngstepres-outcome rel-quota)) "ERR_LIMIT")
-               (equal (ht/dev-outcome-token (rng/rngstepres-outcome rel-big)) "ERR_ARG")))
-      (ck "rng-restore-gen-and-health-races-zeroize"
-          (and (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome rel-gen-race)) 1)
-               (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome rel-health-race)) 1)
-               (not (rng/rngbroker-drbg-init (rng/rngstepres-broker rel-health-race)))))
+      (ck "rng-affine-double-use-statically-rejected" affine-rej)
+      (ck "rng-quota-and-max-bytes-enforced" (and (equal quota-tok "ERR_LIMIT") (equal big-tok "ERR_ARG")))
+      (ck "rng-live-latch-probe-races-zeroize"
+          (and (fx= gen-race-tag 1) (fx= hlth-race-tag 1) (not hlth-race-init)))
       (ck "rng-pre-restore-pending-dropped-and-nond4g-stays-disabled"
-          (and (equal (ht/dev-outcome-token (rng/rngstepres-outcome rs-stale)) "ERR_STALE")
-               (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome rel-nd-post)) 1)))
+          (and (equal (ht/dev-outcome-token (rng/rngstepres-outcome rs-stale)) "ERR_STALE") (fx= nd-tag 1)))
       (ck "rng-seed-apis-require-matching-spec"
           (and (equal (ht/dev-outcome-token (rng/rngstepres-outcome s1-bad-id)) "ERR_ARG")
                (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome s1-ok)) 0)
                (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome s1-dup)) 1)
                (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome bs-ok)) 0)
-               (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome bs-post)) 1)))
-      (ck "rng-restore-seed-requires-gen-change-and-width-cap"
-          (and (equal (ht/dev-outcome-token (rng/rngstepres-outcome rst-pre)) "ERR_STATE")
-               (match (ht/dev-outcome-value (rng/rngstepres-outcome rst-1b)) ((ht/DvInt b) (fx= b 8)) (_ nil))
-               (match (ht/dev-outcome-value (rng/rngstepres-outcome rst-d4g)) ((ht/DvInt b) (fx= b 256)) (_ nil))
-               (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome rel-d4g)) 0))))))
+               (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome bs-post)) 1)
+               (equal (ht/dev-outcome-token (rng/rngstepres-outcome rst-pre)) "ERR_STATE"))))))
+
+;; Section 3c: D4g post-restore recovery: failed insufficient batch does NOT consume RESTORE-SEED, and
+;; after successful D4g restore reseed, a 2nd ordinary physical-source reseed in the same gen succeeds!
+(def- test-rng-d4g-sustained-reseed () -> (list (pair str bool))
+  (let* ((g0 (rng/make-rnggen128 10 20 30 40)) (g1 (rng/make-rnggen128 10 20 30 41))
+         (drbg (mk-test-drbg))
+         (l0 (match (rng/rng-latch-init 1 g0 t) ((res/Ok lv) lv) ((res/Err _) (error "l0"))))
+         ;; Physical raw MMIO-TRNG (H=8 bits/sample: RCT=4, APT=14/512) + RESTORE-SEED (256b)
+         (sp-trng (rng/make-rngsourcespec 4 (rng/RNG-SRC-MMIO-TRNG) 4 8 4 14 512 t t))
+         (sp-rs (rng/make-rngsourcespec 9 (rng/RNG-SRC-RESTORE-SEED) (rng/RNG-CLASS-RESTORE-SEED) 256 0 0 0 t nil))
+         (b0 (match (rng/rng-broker-init l0 nil 100 (list sp-trng sp-rs) drbg) ((res/Ok bv) bv) ((res/Err _) (error "b0"))))
+         ;; Complete 1,024 start-up samples on physical MMIO-TRNG before restore
+         (p1024 (feed-distinct-samples b0 l0 4 1 1024))
+         (b-up (car p1024))
+         (l1 (match (rng/rng-latch-set-restore-gen (cdr p1024) g1) ((res/Ok lv) lv) ((res/Err _) (error "l1"))))
+         ;; (a) Insufficient 1-byte RESTORE-SEED (8 bits < 256) + reseed MUST NOT consume RESTORE-SEED!
+         (rst-1b (rng/rng-ingest-restore-seed b-up l1 9 (bytes-byte 7)))
+         (rs-insuff (rng/rng-reseed (rng/rngstepres-broker rst-1b) (rng/rngstepres-latch rst-1b) ""))
+         (l-after-insuff (rng/rngstepres-latch rs-insuff))
+         (b-after-insuff (rng/rngstepres-broker rs-insuff))
+         ;; Now valid 32-byte RESTORE-SEED in same gen g1 succeeds & qualifies g1!
+         (rst-ok (rng/rng-ingest-restore-seed b-after-insuff l-after-insuff 9 (mk32 90)))
+         (rs-ok (rng/rng-reseed (rng/rngstepres-broker rst-ok) (rng/rngstepres-latch rst-ok) ""))
+         (b-qual (rng/rngstepres-broker rs-ok)) (l-qual (rng/rngstepres-latch rs-ok))
+         ;; Second RESTORE-SEED in already-qualified g1 is refused ERR_STALE
+         (rst-dup (rng/rng-ingest-restore-seed b-qual l-qual 9 (mk32 91)))
+         ;; (b) Ordinary physical-source reseed (32 * 8b = 256b from MMIO-TRNG) in same gen g1 succeeds!
+         (p-phys (feed-distinct-samples b-qual l-qual 4 1025 32))
+         (rs-phys2 (rng/rng-reseed (car p-phys) (cdr p-phys) ""))
+         ((st-phys2 rng/RngState) (rng/rng-release (rng/rng-state-init (rng/rngstepres-broker rs-phys2) (rng/rngstepres-latch rs-phys2))
+                                    5 32 2000 4096 probe-id))
+         (phys2-tag (ht/dev-outcome-tag (rng/rng-state-outcome st-phys2))))
+    (list
+      (ck "rng-d4g-1b-restore-seed-capped-8b"
+          (match (ht/dev-outcome-value (rng/rngstepres-outcome rst-1b)) ((ht/DvInt b) (fx= b 8)) (_ nil)))
+      (ck "rng-d4g-insufficient-batch-does-not-consume-restore-seed"
+          (and (fx= (rng/rngbroker-seed-bits b-after-insuff) 0)
+               (res/none-p (rng/rngkernellatch-restore-seed-used-gen l-after-insuff))
+               (res/none-p (rng/rngkernellatch-restore-qualified-gen l-after-insuff))))
+      (ck "rng-d4g-subsequent-32b-restore-seed-qualifies-gen"
+          (and (fx= (rng/rngbroker-seed-bits b-qual) 256)
+               (res/some-p (rng/rngkernellatch-restore-seed-used-gen l-qual))
+               (res/some-p (rng/rngkernellatch-restore-qualified-gen l-qual))
+               (equal (ht/dev-outcome-token (rng/rngstepres-outcome rst-dup)) "ERR_STALE")))
+      (ck "rng-d4g-second-ordinary-physical-reseed-and-release-succeeds"
+          (and (fx= (rng/rngbroker-seed-bits (rng/rngstepres-broker rs-phys2)) 256)
+               (not (rng/rngbroker-needs-reseed (rng/rngstepres-broker rs-phys2)))
+               (fx= phys2-tag 0))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Consented Power Transitions, Quiesce & Staged Teardown (os_power_xn)
@@ -579,47 +680,50 @@
          (pm0 (match (pxn/permit-init 1 5 7 9) ((res/Ok pm) pm) ((res/Err _) (error "pm0")))))
     (vec pb3 reg6 pm0 wdt)))
 
-;; Mint receipt cid for (kind, digest) into pm.
-(def- mint-rcpt ((pm pxn/PermitState) (cid i64) (kind i64) (dig str)) -> pxn/PermitState
-  (match (pxn/permit-mint-receipt pm (pxn/make-permitreceipt cid 1 kind dig 5 7 9 6000))
-    ((res/Ok pm2) pm2)
-    ((res/Err _) (error "mint-rcpt"))))
+;; Mint receipt cid for canonical (kind, reason, plat-dev) digest into pm.
+(def- mint-rcpt ((pm pxn/PermitState) (cid i64) (kind i64) (reason str) (plat-dev i64)) -> pxn/PermitState
+  (let ((dig (pxn/power-xn-action-digest 1 kind reason plat-dev)))
+    (match (pxn/permit-mint-receipt pm (pxn/make-permitreceipt cid 1 kind dig 5 7 9 6000))
+      ((res/Ok pm2) pm2)
+      ((res/Err _) (error "mint-rcpt")))))
 
-;; Build a PowerConsentReq carrying canonical target-digest dig.
-(def- mk-consent-req ((rid i64) (cid i64) (kind i64) (dig str)) -> pxn/PowerConsentReq
-  (pxn/make-powerconsentreq rid cid 1 14 14 2 2 1 kind 3 1 dig 5 7 9 6000))
+;; Build a PowerConsentReq carrying actual action arguments (reason, plat-dev); no caller-supplied digest.
+(def- mk-consent-req ((rid i64) (cid i64) (kind i64) (reason str) (plat-dev i64)) -> pxn/PowerConsentReq
+  (pxn/make-powerconsentreq rid cid 1 14 14 2 2 1 kind 3 1 reason plat-dev 5 7 9 6000))
 
-;; Section 4a: Preflight, kernel-held PermitReceipt binding, PermitLock races (Roots 20/28) & concurrency.
+;; Section 4a: Preflight, canonical digest recomputation under PermitLock (Roots 20/28) & concurrency.
 (def- test-power-xn-admit-and-races () -> (list (pair str bool))
   (let* ((fx (mk-power-fixture))
          (pb0 (at fx 0)) (reg0 (at fx 1)) (pm0 (at fx 2))
          (xn0 (pxn/power-xn-init (list 1 2)))
-         (dig-rb "sha256:reboot-canonical-v1") (dig-bad "sha256:tampered-args")
-         (pm1 (mint-rcpt pm0 500 (pwr/PWR-REBOOT) dig-rb))
-         (pm2 (mint-rcpt pm1 501 (pwr/PWR-POWEROFF) "sha256:poweroff-v1"))
-         (req (mk-consent-req 100 500 (pwr/PWR-REBOOT) dig-rb))
-         (req-unminted (mk-consent-req 100 599 (pwr/PWR-REBOOT) dig-rb))
-         (req-bad-dig (mk-consent-req 100 500 (pwr/PWR-REBOOT) dig-bad))
-         (req-bad-kind (mk-consent-req 100 500 (pwr/PWR-POWEROFF) dig-rb))
+         (pm1 (mint-rcpt pm0 500 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (pm2 (mint-rcpt pm1 501 (pwr/PWR-POWEROFF) "user-poweroff" 20))
+         (req (mk-consent-req 100 500 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (req-unminted (mk-consent-req 100 599 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (req-bad-reason (mk-consent-req 100 500 (pwr/PWR-REBOOT) "tampered-reason" 20))
+         (req-bad-kind (mk-consent-req 100 500 (pwr/PWR-POWEROFF) "user-reboot" 20))
+         (req-bad-pdev (mk-consent-req 100 500 (pwr/PWR-REBOOT) "user-reboot" 21))
          (pf-ok (pxn/power-xn-preflight xn0 pb0 reg0 pm2 req))
          (r-unmint (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm2 req-unminted))
-         (r-bdig (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm2 req-bad-dig))
+         (r-breason (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm2 req-bad-reason))
          (r-bkind (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm2 req-bad-kind))
+         (r-bpdev (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm2 req-bad-pdev))
          (r-lock (pxn/power-xn-admit-and-latch xn0 pb0 reg0 (pxn/permit-set-lock-fence pm2 t) req))
          (r-epoch (pxn/power-xn-admit-and-latch xn0 pb0 reg0 (pxn/permit-bump-consent-epoch pm2) req))
          (r-cons (pxn/power-xn-admit-and-latch xn0 pb0 reg0 (pxn/permit-bump-consumer-gen pm2) req))
          (r-mint (pxn/power-xn-admit-and-latch xn0 pb0 reg0 (pxn/permit-bump-minter-gen pm2) req))
          (r-exp (pxn/power-xn-admit-and-latch xn0 pb0 (hc/hal-reg-with-now reg0 6000) pm2 req))
          (r-ok (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm2 req))
-         (req2 (mk-consent-req 101 501 (pwr/PWR-POWEROFF) "sha256:poweroff-v1"))
+         (req2 (mk-consent-req 101 501 (pwr/PWR-POWEROFF) "user-poweroff" 20))
          (r-conc (pxn/power-xn-admit-and-latch (pxn/powerxnres-xn r-ok) (pxn/powerxnres-broker r-ok)
                                                (pxn/powerxnres-reg r-ok) (pxn/powerxnres-permit r-ok) req2))
          (r-replay (pxn/power-xn-admit-and-latch xn0 pb0 reg0 (pxn/powerxnres-permit r-ok) req)))
     (list
       (ck "pxn-preflight-ok" (fx= (ht/dev-outcome-tag pf-ok) 0))
       (ck "pxn-unminted-receipt-refused-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-unmint)) 1) (not (pxn/powerxnres-burned r-unmint))))
-      (ck "pxn-recomputed-digest-mismatch-refused" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-bdig)) 1) (not (pxn/powerxnres-burned r-bdig))))
-      (ck "pxn-recomputed-kind-mismatch-refused" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-bkind)) 1) (not (pxn/powerxnres-burned r-bkind))))
+      (ck "pxn-recomputed-reason-mismatch-refused-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-breason)) 1) (not (pxn/powerxnres-burned r-breason))))
+      (ck "pxn-recomputed-kind-mismatch-refused-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-bkind)) 1) (not (pxn/powerxnres-burned r-bkind))))
+      (ck "pxn-recomputed-plat-dev-mismatch-refused-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-bpdev)) 1) (not (pxn/powerxnres-burned r-bpdev))))
       (ck "pxn-lock-fence-refuses-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-lock)) 1) (not (pxn/powerxnres-burned r-lock))))
       (ck "pxn-display-epoch-race-refuses-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-epoch)) 1) (not (pxn/powerxnres-burned r-epoch))))
       (ck "pxn-consumer-restart-refuses-unburned" (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome r-cons)) 1) (not (pxn/powerxnres-burned r-cons))))
@@ -636,9 +740,9 @@
 ;; Section 4b: Strict Step 4->5 ordering, explicit per-stage teardown, forced eff-kind downgrade & brown-out.
 (def- test-power-xn-flow-and-teardown () -> (list (pair str bool))
   (let* ((fx (mk-power-fixture))
-         (pb0 (at fx 0)) (reg0 (at fx 1)) (pm0 (mint-rcpt (at fx 2) 500 (pwr/PWR-POWEROFF) "sha256:poff-v1"))
+         (pb0 (at fx 0)) (reg0 (at fx 1)) (pm0 (mint-rcpt (at fx 2) 500 (pwr/PWR-POWEROFF) "user-poweroff" 20))
          (wdt (at fx 3)) (xn0 (pxn/power-xn-init (list 1 2)))
-         (req (mk-consent-req 100 500 (pwr/PWR-POWEROFF) "sha256:poff-v1"))
+         (req (mk-consent-req 100 500 (pwr/PWR-POWEROFF) "user-poweroff" 20))
          (r-ad (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm0 req))
          (xn1 (pxn/powerxnres-xn r-ad)) (pb1 (pxn/powerxnres-broker r-ad))
          (reg1 (hc/hal-reg-with-now (pxn/powerxnres-reg r-ad) 2000)) (pm1 (pxn/powerxnres-permit r-ad))
@@ -667,7 +771,8 @@
          (xn4 (pxn/power-xn-check-all-fenced xn3 reg-fenced))
          ;; Late fs-quiesce refused once XN-DEVS-FENCED!
          (late-fs (pxn/power-xn-fs-quiesce xn4))
-         ;; Step 6 -> Step 7 ordinary POWEROFF + fallback + mismatched plat-dev guard
+         ;; Step 6 -> Step 7 ordinary POWEROFF + fallback + mismatched plat-dev guard (at both commit & Step 7)
+         (r-cm-bad-dev (pxn/power-xn-commit xn4 pb2 reg-fenced pm1 99 0 14))
          (r-cm (pxn/power-xn-commit xn4 pb2 reg-fenced pm1 20 0 14))
          (r-act-off (pxn/power-xn-platform-action (pxn/powerxnres-xn r-cm) (pxn/powerxnres-broker r-cm) reg-fenced pm1 20 t))
          (r-act-fb (pxn/power-xn-platform-action (pxn/powerxnres-xn r-cm) (pxn/powerxnres-broker r-cm) reg-fenced pm1 20 nil))
@@ -695,7 +800,8 @@
                (fx= (hc/halgroup-state (hc/hal-group reg-fenced 2)) (hc/GS-FENCED))))
       (ck "pxn-late-quiesce-refused-after-devs-fenced" (err-code-p late-fs "ERR_STATE"))
       (ck "pxn-poweroff-action-fallback-and-plat-dev-guard"
-          (and (fx= (pxn/powerxnstate-platform-action (pxn/powerxnres-xn r-act-off)) (pxn/PLAT-ACT-POWEROFF))
+          (and (equal (ht/dev-outcome-token (pxn/powerxnres-outcome r-cm-bad-dev)) "ERR_ARG")
+               (fx= (pxn/powerxnstate-platform-action (pxn/powerxnres-xn r-act-off)) (pxn/PLAT-ACT-POWEROFF))
                (fx= (pxn/powerxnstate-platform-action (pxn/powerxnres-xn r-act-fb)) (pxn/PLAT-ACT-POWEROFF-FALLBACK-REBOOT))
                (equal (ht/dev-outcome-token (pxn/powerxnres-outcome r-act-bad-dev)) "ERR_ARG")))
       (ck "pxn-forced-unfenced-poweroff-downgrades-step7-to-reboot"
@@ -717,38 +823,104 @@
 ;; 6. T3-Wasm Host Bridge (examples/alien_os/web_hal_bridge.mjs) Node smoke test
 ;; ---------------------------------------------------------------------------
 
-;; Run node --check and live ESM smoke test on examples/alien_os/web_hal_bridge.mjs ([SKIP] with 0 checks if node absent).
-(def- test-web-hal-bridge () -> (list (pair str bool)) (!io !fs-ro !exec)
+;; Source of the live Wasm32 os_rng broker probe compiled and instantiated in test-web-hal-bridge.
+(def- wasm-rng-probe-src () -> str
+  (cat "(import result :as res)\n"
+       "(import crypto :as cr)\n"
+       "(import os_hal_types :as ht)\n"
+       "(import os_rng :as rng)\n"
+       "(def- drbg-inst ((ikm str) (pers str)) -> (res/Result any str)\n"
+       "  (let* ((k0 (cr/hmac-sha512 \"WASM-DRBG-K0\" (cat ikm pers))) (v0 (cr/hmac-sha512 k0 \"WASM-DRBG-V0\")))\n"
+       "    (res/Ok (cons k0 v0))))\n"
+       "(def- drbg-reseed ((st any) (ikm str) (extra str)) -> (res/Result any str)\n"
+       "  (let* ((k1 (cr/hmac-sha512 (car st) (cat (cdr st) ikm extra))) (v1 (cr/hmac-sha512 k1 (cdr st))))\n"
+       "    (res/Ok (cons k1 v1))))\n"
+       "(def- drbg-gen ((st any) (n i64)) -> (res/Result (pair any str) str)\n"
+       "  (let* ((k (car st)) (v1 (cr/hmac-sha512 k (cdr st))) (nk (cr/hmac-sha512 k (cat v1 (bytes-byte 0))))\n"
+       "         (nv (cr/hmac-sha512 nk v1)) (out (if (fx<= n 64) (sub v1 0 n) v1)))\n"
+       "    (res/Ok (cons (cons nk nv) out))))\n"
+       "(def- drbg-zero ((st any)) -> any (cons \"\" \"\"))\n"
+       "(def- probe-id ((l rng/RngKernelLatch)) -> rng/RngKernelLatch l)\n"
+       "(def hal-rng-init () -> i64 !ffi\n"
+       "  (let* ((g0 (rng/make-rnggen128 1 2 3 4))\n"
+       "         (l0 (match (rng/rng-latch-init 1 g0 nil) ((res/Ok v) v) ((res/Err _) (error \"l\"))))\n"
+       "         (sp (rng/make-rngsourcespec 7 (rng/RNG-SRC-HOST-CSPRNG) 7 256 2 0 0 t nil))\n"
+       "         (ops (rng/make-rngdrbgops t drbg-inst drbg-reseed drbg-gen drbg-zero))\n"
+       "         (b0 (match (rng/rng-broker-init l0 nil 100 (list sp) ops) ((res/Ok v) v) ((res/Err _) (error \"b\")))))\n"
+       "    (progn (ffi-state-set (cons b0 l0)) 0)))\n"
+       "(def hal-rng-ingest ((sample-seq i64) (in-ptr any) (in-len i64)) -> i64 !ffi\n"
+       "  (let ((st (ffi-state-get)))\n"
+       "    (if (or (null st) (fx<= in-len 0) (ffi-ptr-null? in-ptr))\n"
+       "      -1\n"
+       "      (let* ((raw (ffi-read-str in-ptr in-len))\n"
+       "             (r1 (rng/rng-ingest-sample (car st) (cdr st) 7 sample-seq raw)))\n"
+       "        (if (not (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome r1)) 0))\n"
+       "          -2\n"
+       "          (let ((r2 (rng/rng-reseed (rng/rngstepres-broker r1) (rng/rngstepres-latch r1) \"\")))\n"
+       "            (if (not (fx= (ht/dev-outcome-tag (rng/rngstepres-outcome r2)) 0))\n"
+       "              -3\n"
+       "              (progn (ffi-state-set (cons (rng/rngstepres-broker r2) (rng/rngstepres-latch r2)))\n"
+       "                     (rng/rngbroker-seed-bits (rng/rngstepres-broker r2))))))))))\n"
+       "(def hal-rng-release ((n-bytes i64) (now-ms i64) (out-ptr any) (out-cap i64)) -> i64 !ffi\n"
+       "  (let ((st (ffi-state-get)))\n"
+       "    (if (or (null st) (fx<= n-bytes 0) (fx> n-bytes out-cap) (ffi-ptr-null? out-ptr))\n"
+       "      -1\n"
+       "      (let* (((rs rng/RngState) (rng/rng-release (rng/rng-state-init (car st) (cdr st)) 1 n-bytes now-ms 65536 probe-id))\n"
+       "             (b2 (rng/rng-state-broker rs)) (l2 (rng/rng-state-latch rs))\n"
+       "             (out (rng/rng-state-outcome rs)))\n"
+       "        (progn (ffi-state-set (cons b2 l2))\n"
+       "               (if (not (fx= (ht/dev-outcome-tag out) 0))\n"
+       "                 -2\n"
+       "                 (match (ht/dev-outcome-value out)\n"
+       "                   ((ht/DvBytes s) (progn (ffi-write-bytes out-ptr out-cap s) (len s)))\n"
+       "                   (_ -3))))))))\n"
+       "(export-c \"hal_rng_init\" hal-rng-init () -> i64)\n"
+       "(export-c \"hal_rng_ingest\" hal-rng-ingest ((sample-seq i64) (in-ptr c-ptr) (in-len i64)) -> i64)\n"
+       "(export-c \"hal_rng_release\" hal-rng-release ((n-bytes i64) (now-ms i64) (out-ptr c-ptr) (out-cap i64)) -> i64)\n"))
+
+;; Run node --check and live ESM + compiled Wasm32 os_rng broker integration test ([SKIP] if node absent).
+(def- test-web-hal-bridge () -> (list (pair str bool)) (!io !fs !exec)
   (let ((has-node (sh/which "node")))
     (if (null has-node)
       (progn
         (print "[SKIP] web_hal_bridge: node not found")
         nil)
-      (let* ((chk (sh/exec-cmd (list has-node "--check" "examples/alien_os/web_hal_bridge.mjs") nil))
+      (let* ((dir (sh/mktemp-dir "fixer-wasm-hal"))
+             (probe-aln (cat dir "/probe.aln"))
+             (probe-wasm (cat dir "/probe.wasm"))
+             (_w (write-file probe-aln (wasm-rng-probe-src)))
+             (bld (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "-O2" "--wasm-strip" "--lib"
+                                     "--lib-dir" "lib" "--file" probe-aln "--out-obj" probe-wasm) nil))
+             (chk (sh/exec-cmd (list has-node "--check" "examples/alien_os/web_hal_bridge.mjs") nil))
              (smoke-js
                (cat
-                 "import { HAL_MAX_SAFE_INT, HAL_RNG_SRC_HOST_CSPRNG, assertSafeHalInt, createWebHalBridge } from './examples/alien_os/web_hal_bridge.mjs';"
+                 "import fs from 'node:fs';"
                  "import assert from 'node:assert/strict';"
+                 "import { HAL_MAX_SAFE_INT, HAL_RNG_SRC_HOST_CSPRNG, assertSafeHalInt, createWebHalBridge, createWasmRngHooks } from './examples/alien_os/web_hal_bridge.mjs';"
                  "assert.equal(assertSafeHalInt(0), 0);"
                  "assert.equal(assertSafeHalInt(HAL_MAX_SAFE_INT), HAL_MAX_SAFE_INT);"
                  "assert.throws(() => assertSafeHalInt(-1), RangeError);"
                  "assert.throws(() => assertSafeHalInt(HAL_MAX_SAFE_INT + 1), RangeError);"
                  "assert.throws(() => assertSafeHalInt(NaN), RangeError);"
                  "assert.throws(() => assertSafeHalInt(1.5), RangeError);"
-                 "let tMs = 12.345; let terminated = 0; const hooks = []; const samples = [];"
+                 "let tMs = 12.345; let terminated = 0; const hooks = [];"
                  "const brUnbound = createWebHalBridge({ perfNow: () => tMs, dateNow: () => 1796682878123.7, eventTarget: null });"
                  "assert.throws(() => brUnbound.getRandomBytes(32), /fail-closed/);"
-                 "const br = createWebHalBridge({"
-                 "  perfNow: () => tMs, dateNow: () => 1796682878123.7, eventTarget: null,"
-                 "  onEntropySample: (s) => samples.push(s),"
-                 "  releaseGate: (n) => (samples.length > 0 ? new Uint8Array(n).fill(7) : null),"
-                 "});"
+                 "const wb = fs.readFileSync('" probe-wasm "');"
+                 "const wm = new WebAssembly.Module(wb);"
+                 "assert.equal(WebAssembly.Module.imports(wm).length, 0);"
+                 "const we = (await WebAssembly.instantiate(wm, {})).exports;"
+                 "assert.equal(Number(we.hal_rng_init()), 0);"
+                 "const wasmHooks = createWasmRngHooks(we, () => 1796682878123);"
+                 "const br = createWebHalBridge({ perfNow: () => tMs, dateNow: () => 1796682878123.7, eventTarget: null, ...wasmHooks });"
                  "assert.equal(br.monoUs(), 12345); assert.equal(br.coarseMonoUs(), 12000);"
                  "assert.equal(br.wallMs(true), 1796682878123);"
                  "assert.throws(() => br.getRandomBytes(32), /refused release/);"
                  "const ent = br.sampleHostEntropy(32);"
                  "assert.equal(ent.srcKind, HAL_RNG_SRC_HOST_CSPRNG); assert.equal(ent.sampleSeq, 1); assert.equal(ent.bytes.length, 32);"
-                 "const rb = br.getRandomBytes(32); assert.equal(rb.length, 32); assert.equal(rb[0], 7);"
+                 "const rb1 = br.getRandomBytes(32); const rb2 = br.getRandomBytes(32);"
+                 "assert.equal(rb1.length, 32); assert.equal(rb2.length, 32);"
+                 "assert.notEqual(Buffer.from(rb1).toString('hex'), Buffer.from(rb2).toString('hex'));"
                  "assert.throws(() => br.getRandomBytes(0), RangeError); assert.throws(() => br.getRandomBytes(65537), RangeError);"
                  "br.registerWorker(7, { terminate() { terminated++; } }, 1000, 200, 100);"
                  "assert.deepEqual(br.pollWatchdog(1200), []);"
@@ -759,11 +931,13 @@
                  "const detach = br.attachPowerHooks((e) => hooks.push(e.event));"
                  "br.triggerLifecycle('beforeunload'); br.triggerLifecycle('pagehide'); detach();"
                  "assert.deepEqual(hooks, ['beforeunload', 'pagehide']);"
-                 "console.log('WEB_HAL_BRIDGE_OK');"))
+                 "console.log('WEB_HAL_BRIDGE_WASM_OK');"))
              (smk (sh/exec-cmd (list has-node "--input-type=module" "-e" smoke-js) nil)))
+        (sh/rm-rf dir)
         (list
+          (ck "web-hal-bridge-wasm32-broker-compiled" (fx= (at bld 0) 0))
           (ck "web-hal-bridge-node-syntax-check" (fx= (at chk 0) 0))
-          (ck "web-hal-bridge-esm-smoke-test" (fx= (at smk 0) 0)))))))
+          (ck "web-hal-bridge-esm-wasm-os-rng-integration" (fx= (at smk 0) 0)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Deterministic fuzzes across all three brokers
@@ -849,19 +1023,20 @@
       (ck "fuzz-brownout-root23-all8" (fuzz-brownout 0 xn-pf)))))
 
 ;; Entrypoint running all HW-HAL auth time, RNG, consented power transition and T3-Wasm bridge tests.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((s1a (section "roughtime-golden" (test-roughtime-golden)))
          (s1b (section "roughtime-draft12" (test-roughtime-draft12)))
          (s2 (section "quorum-and-x509" (test-quorum-and-x509)))
          (s3a (section "rng-health-and-latch" (test-rng-health-and-latch)))
          (s3b (section "rng-accounting-and-release" (test-rng-accounting-and-release)))
+         (s3c (section "rng-d4g-sustained-reseed" (test-rng-d4g-sustained-reseed)))
          (s4a (section "power-xn-admit-and-races" (test-power-xn-admit-and-races)))
          (s4b (section "power-xn-flow-and-teardown" (test-power-xn-flow-and-teardown)))
          (s5 (section "web-hal-bridge" (test-web-hal-bridge)))
          (s6 (section "deterministic-fuzzes" (test-fuzzes)))
          (tot (fx+ (at s1a 0) (fx+ (at s1b 0) (fx+ (at s2 0) (fx+ (at s3a 0) (fx+ (at s3b 0)
-                   (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s5 0) (at s6 0))))))))))
+                   (fx+ (at s3c 0) (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s5 0) (at s6 0)))))))))))
          (fails (fx+ (at s1a 1) (fx+ (at s1b 1) (fx+ (at s2 1) (fx+ (at s3a 1) (fx+ (at s3b 1)
-                     (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s5 1) (at s6 1)))))))))))
+                     (fx+ (at s3c 1) (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s5 1) (at s6 1))))))))))))
     (print (cat "SUMMARY: " (str tot) " checks, " (str fails) " failed"))
     (if (fx= fails 0) 0 1)))
