@@ -9609,7 +9609,10 @@ fun xavRunA64Selftest(comp: String, td: String, rtA: List<Any?>, verbose: Any?):
                                                                                                                                 xavA64NegR159bCases(),
                                                                                                                                 append(
                                                                                                                                     xavA64NegR159bCasesB(),
-                                                                                                                                    append(xavA64NegR159cCases(), append(xavA64NegR159cCasesB(), xavA64NegR181bCases()))
+                                                                                                                                    append(
+                                                                                                                                        xavA64NegR159cCases(),
+                                                                                                                                        append(xavA64NegR159cCasesB(), append(xavA64NegR181bCases(), xavA64NegCspCases()))
+                                                                                                                                    )
                                                                                                                                 )
                                                                                                                             )
                                                                                                                         )
@@ -9668,7 +9671,10 @@ fun xavRunA64Selftest(comp: String, td: String, rtA: List<Any?>, verbose: Any?):
                                                     xavA64R141cPosCases(),
                                                     append(
                                                         xavA64R159PosCases(),
-                                                        append(xavA64R159bPosCases(), append(xavA64R159cPosCases(), xavA64R181bPosCases()))
+                                                        append(
+                                                            xavA64R159bPosCases(),
+                                                            append(xavA64R159cPosCases(), append(xavA64R181bPosCases(), xavA64CspPosCases()))
+                                                        )
                                                     )
                                                 )
                                             )
@@ -9682,23 +9688,34 @@ fun xavRunA64Selftest(comp: String, td: String, rtA: List<Any?>, verbose: Any?):
             )
         )
     )
-    val (okp, np, errp) = xavA64RunPosLoop(poss, rtA, rtB, 0L)
+    val (okp, np, errp) = xavA64RunPosLoop(poss, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0L)
     if (okp == null) {
         return listOf(null, 0L, np, null, errp)
     } else {
-        val (okn, nn, errn) = xavA64RunNegLoop(negs, rtA, rtB, 0L)
+        val (okn, nn, errn) = xavA64RunNegLoop(negs, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0L)
         if (okn == null) {
             return listOf(null, nn, np, null, errn)
         } else {
-            val (okct, nct, errct) = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0L)
-            if (okct == null) {
-                return listOf(null, nn, np, null, errct)
+            val rc = xavA64CspRunReal(comp, td, rtA)
+            if (stringp(rc)) {
+                return listOf(null, nn, np, null, rc)
             } else {
-                val (okr, rf, ri, logs, errr) = xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
-                if (okr == null) {
-                    return listOf(null, nn, np, logs, errr)
+                val (okct, nct, errct) = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0L)
+                if (okct == null) {
+                    return listOf(null, nn, np, null, errct)
                 } else {
-                    return listOf(true, nn + nct, np, logs, "a64_fns=" + rf.toString() + " a64_insts=" + ri.toString())
+                    val (okr, rf, ri, logs, errr) = xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
+                    if (okr == null) {
+                        return listOf(null, nn, np, logs, errr)
+                    } else {
+                        return listOf(
+                            true,
+                            (nn + nct) + rc,
+                            np,
+                            logs,
+                            "a64_fns=" + rf.toString() + " a64_insts=" + ri.toString()
+                        )
+                    }
                 }
             }
         }

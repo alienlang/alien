@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 37 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2962,8 +2962,36 @@ def xa_dump_air_a64_fns_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, nh
             )
             return xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
 
+# Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+# xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+# `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+def xa_dump_air_a64_fns_ev_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, nhr, acc, fns):
+    if (funcs is None):
+        return cons(acc, reverse(fns))
+    else:
+        afn = head(funcs)
+        old_data = xa_cmod_xcmdata(cmod)
+        res = xa_be_a64_compile_fn_ev(afn, fn_lbl_map, data_map, cmod, target, sv_m, nhr)
+        if al_truthy(xa_air_err_p(res)):
+            raise RuntimeError(tail(res))
+        else:
+            payload = tail(res)
+            ir_list = nth(0, payload)
+            new_cmod = nth(1, payload)
+            flbl = xa_be_a64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map)
+            jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {}, None)
+            entry = xa_cat5(
+                xa_cat5("(", xa_ir_sexp_esc(flbl), " ", str(nth(1, nth(2, payload))), " "),
+                str(nth(2, nth(2, payload))),
+                (" t\n" if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(afn), "noguard")) else " nil\n"),
+                xa_dump_air_a64_insts(ir_list),
+                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), nth(3, payload), ")\n")
+            )
+            return xa_dump_air_a64_fns_ev_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc), cons(nth(4, payload), fns))
+
 # Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-# `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+# `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+# chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 # !caps: (!jit !io !try)
 def xa_dump_air_a64_mir_sexp_core(forms, o2):
     cmod0 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True)
@@ -2979,30 +3007,38 @@ def xa_dump_air_a64_mir_sexp_core(forms, o2):
     cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
     sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map)
     sh = xa_air_print_mod(hmod)
-    sl = xa_air_print_mod(lmod)
-    smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), cons("(\n", None))
+    er = xa_dump_air_a64_fns_ev_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), None, None)
+    sl = xa_air_print_mod(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), tail(er), xa_air_mod_attrs(lmod)))
     mode_str = ("\"a64-o2\"" if al_truthy(o2) else "\"a64\"")
-    return xa_cat5(
-        xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, ("\n" + sh)),
-        "\n",
-        sl,
-        "\n",
-        (smir + ")\n")
+    return cons(
+        xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, "\n"),
+        cons(sh, cons("\n", cons(sl, cons("\n(\n", reverse(cons("))\n", head(er)))))))
     )
+
+# Write the dump text chunks `chunks` to `out-path` in order.
+# !caps: (!fs-rw !io !try)
+def xa_dump_air_a64_write(out_path, chunks):
+    _w = write_file(out_path, "")
+    return xa_dump_air_a64_append(out_path, chunks)
+
+# Append each chunk of `chunks` to `out-path`, returning "OK".
+# !caps: (!fs-rw !io !try)
+def xa_dump_air_a64_append(out_path, chunks):
+    if (chunks is None):
+        return "OK"
+    else:
+        _a = append_file(out_path, head(chunks))
+        return xa_dump_air_a64_append(out_path, tail(chunks))
 
 # Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_a64_mir_to(forms, out_path):
-    src = xa_dump_air_a64_mir_sexp_core(forms, None)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_a64_mir_sexp_core(forms, None))
 
 # Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_a64_mir_o2_to(forms, out_path):
-    src = xa_dump_air_a64_mir_sexp_core(forms, True)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_a64_mir_sexp_core(forms, True))
 
 # Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
 def xa_dump_air_a64_s_lbls(routines, m):

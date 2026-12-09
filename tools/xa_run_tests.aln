@@ -1790,7 +1790,8 @@
       (xrt-cmd-job "p11-mt-gpu-fp16-wasm" "" (xrt-aln-script repo "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln" nil) env wd 300)
       (xrt-cmd-job "p12-wasm32-opt-w2" "" (xrt-aln-script repo "tests/multi_target/p12_wasm32_opt_w2_test.aln" nil) env wd 120)
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32_serial_par_r6_test.aln" nil) env wd 180)
-      (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/r2_r3_crc32_adler32_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/r2_r3_crc32_adler32_test.aln" nil) env wd 180)
+      (xrt-cmd-job "w13a-csp-targets" "" (xrt-aln-script repo "tests/multi_target/w13a_csp_targets_test.aln" nil) env wd 300))))
 
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
@@ -1866,6 +1867,8 @@
       (vec repo need-cd "w13edge" (xrt-aln-script repo "tests/compiler/w13_x64_edge_table_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "avx2-wide-map" ""
       (vec repo need-cd "avx2wide" (xrt-aln-script repo "tests/compiler/avx2_wide_map_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13a-a64-cold-call" ""
+      (vec repo need-cd "w13acsp" (xrt-aln-script repo "tests/compiler/w13a_a64_cold_call_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13c-wproof-airl" ""
       (vec repo need-cd "w13cwp" (xrt-aln-script repo "tests/compiler/w13c_wproof_airl_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13c-abi-entry" ""

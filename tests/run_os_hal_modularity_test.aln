@@ -82,8 +82,9 @@
       "os_hal_inputd" "os_hal_sensor" "os_hal_stage1" "os_hal_sim_*" "crypto*" "acr_tls*" "browser/*" "db/*" "touch/*"
       "web/*")
      ()
-     ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*"
-      "-*otp-uds-read-once*")
+     ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*flash-erase*" "-*flash-program*" "-*flash-write*"
+      "-os_hal_spinor/*erase*" "-os_hal_spinor/*program*" "-os_hal_spinand/*erase*" "-os_hal_spinand/*program*"
+      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
      ("native"))
     ("T1-x64-nor" "board" "T1" "T1 on x86-64 with SPI-NOR, no DTB, no GIC" ("os_hal_spinor") ()
      ("os_hal_spinand" "os_hal_psci" "os_hal_fdt" "os_hal_gic") () () ("native"))
@@ -180,8 +181,8 @@
     ("os_hal_spi" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_i2c" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_dma" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_flash" "ahal-2b" 1900 ("result" "os_sys" "os_dev_access" "os_hal_core"))
-    ("os_hal_flash_ro" "ahal-2b" 1900 ("result" "os_sys" "os_dev_access" "os_hal_core"))
+    ("os_hal_flash" "ahal-2b" 1900 ("result" "os_sys" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_flash_ro" "ahal-2b" 1900 ("result" "os_sys" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_spinor" "ahal-3" 1000 ("result" "os_hal_core" "os_hal_types" "os_hal_spi"))
     ("os_hal_spinand" "ahal-3" 1000 ("result" "os_hal_core" "os_hal_types" "os_hal_spi"))
     ("os_time" "ahal-4a" 1100 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
@@ -203,7 +204,7 @@
     ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_types"))
     ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_types"))
     ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
-    ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core"))
+    ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_bus" "ahal-3" 1400 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core"))))
@@ -213,10 +214,9 @@
 ;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_hal_flash" "ahal-2b") ("os_hal_flash_ro" "ahal-2b")
-    ("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
+  '(("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
     ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
-    ("os_hal_sim_flash" "ahal-2b") ("os_hal_sim_dev" "ahal-6")))
+    ("os_hal_sim_dev" "ahal-6")))
 
 ;; True iff module or artifact x is listed as pending.
 (def- pending-p ((x str)) -> bool
@@ -292,13 +292,9 @@
       (union (if (or (equal (at-l r 2) "") (equal (at-l r 1) "base")) nil (eff-syms (at-l r 2) ps (fx+ n 1)))
              (at-l r 8)))))
 
-;; True iff no symbol rule in xs is a flash erase, program or write ban.
-(def- no-flash-ban-p ((xs (list any))) -> bool
-  (cond ((null xs) t)
-        ((and (s/starts-with (car xs) "-")
-              (or (s/contains (car xs) "erase") (s/contains (car xs) "program") (s/contains (car xs) "flash-write")))
-         nil)
-        (t (no-flash-ban-p (cdr xs)))))
+;; True iff symbol rules xs enforce both flash-erase and flash-program bans.
+(def- has-flash-ban-p ((xs (list any))) -> bool
+  (and (mem "-*flash-erase*" xs) (mem "-*flash-program*" xs)))
 
 ;; Element i of list xs.
 (def- at-l ((xs (list any)) (i i64)) -> any
@@ -426,11 +422,11 @@
                   (ck "T0 forbids flash erase symbols" (and (mem "-*flash-erase*" (eff-syms "T0" ps 0))
                                                             (mem "-*flash-erase*" (eff-syms "T0-x64-nor" ps 0))
                                                             (mem "-*flash-program*" (eff-syms "T0-a64-nand" ps 0))))
-                  (ck "T1 has no flash erase or program ban"
-                      (and (no-flash-ban-p (eff-syms "T1" ps 0)) (no-flash-ban-p (eff-syms "T1-x64-nor" ps 0))
-                           (no-flash-ban-p (eff-syms "T1-a64-dt-gicv3-nand" ps 0)) (no-flash-ban-p (eff-syms "T1-Enc" ps 0))
-                           (no-flash-ban-p (eff-syms "T1-TLS" ps 0)) (no-flash-ban-p (eff-syms "T1-RoT" ps 0))
-                           (no-flash-ban-p (eff-syms "T1-TLS-RoT" ps 0))
+                  (ck "T1 enforces v1 read-only flash erase and program bans"
+                      (and (has-flash-ban-p (eff-syms "T1" ps 0)) (has-flash-ban-p (eff-syms "T1-x64-nor" ps 0))
+                           (has-flash-ban-p (eff-syms "T1-a64-dt-gicv3-nand" ps 0)) (has-flash-ban-p (eff-syms "T1-Enc" ps 0))
+                           (has-flash-ban-p (eff-syms "T1-TLS" ps 0)) (has-flash-ban-p (eff-syms "T1-RoT" ps 0))
+                           (has-flash-ban-p (eff-syms "T1-TLS-RoT" ps 0))
                            (mem "-*stage1-scrub-and-enter*" (eff-syms "T1" ps 0))
                            (mem "+os_hal_core/hal-drive" (eff-syms "T1-x64-nor" ps 0))))
                   (ck "T3-HW keeps stage1 ban and core symbol"
@@ -683,7 +679,7 @@
           (ck "build_hal native-only profiles skip wasm" (s/contains out "[SKIP] T0 wasm32-web: not a wasm32-web profile"))
           (ck "build_hal symbol rules" (and (s/contains out "[SYMS] T0 native probe")
                                             (s/contains out "[SYMS] T1 native probe")
-                                            (s/contains out "symbol rules: 4 violations: 0")))
+                                            (s/contains out "symbol rules: 12 violations: 0")))
           (ck "build_hal bridge artifact" (or (s/contains out "[SKIP] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs pending")
                                              (s/contains out "[ARTIFACT] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs present")))
           (ck "build_hal BOOT-STAGE1 complete & T3-HW pending" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "[SKIP] T3-HW")))
@@ -696,16 +692,22 @@
 ;; Scratch root under dir for the artifact audit: build/ points at this tree's binaries, lib/ holds the modules
 ;; the core closure needs plus a fake os_hal_spinor that os_hal_uart imports, exporting flash-erase (mode 1), a
 ;; read-only flash-read (mode 0), an !exec flash-read that builds natively but not for wasm32-web (mode 2), a
-;; manifest requiring a missing symbol from a sys module (mode 3), or a flash-read containing a lifted lambda
-;; audited with a module-qualified negative rule matching only the lifted name (mode 4).
+;; manifest requiring a missing symbol from a sys module (mode 3), a flash-read containing a lifted lambda
+;; audited with a module-qualified negative rule matching only the lifted name (mode 4), or a T1 profile whose
+;; os_hal_spinor exports flash-program caught by T1's -*flash-program* rule (mode 5).
 (def- scratch-root ((root str) (dir str) (mode i64)) -> bool (!fs !fs-ro !exec)
-  (let* ((lib (sh/path-join dir "lib")) (fn (if (fx= mode 1) "flash-erase" "flash-read"))
+  (let* ((lib (sh/path-join dir "lib"))
+         (fn (cond ((fx= mode 1) "flash-erase") ((fx= mode 5) "flash-program") (t "flash-read")))
          (body (cond ((fx= mode 2) "-> i64 !exec (at (sys-exec (list \"true\") \"\") 0)")
                      ((fx= mode 4) "-> i64 (let ((f (lambda ((y i64)) -> i64 (fx+ y 1)))) (funcall f x))")
                      (t "-> i64 (fx+ x 1)")))
          (req (cond ((fx= mode 3) "\"+os_hal_types/no-such-symbol\" ")
                     ((fx= mode 4) "\"+os_hal_types/bus-op-valid-p\" \"-os_hal_spinor/flash-read_*\" \"+os_hal_spinor/flash-read_*\" ")
-                    (t "\"+os_hal_types/bus-op-valid-p\" "))))
+                    (t "\"+os_hal_types/bus-op-valid-p\" ")))
+         (prof (if (fx= mode 5) "T1S" "T0S"))
+         (bans (if (fx= mode 5)
+                 "\"-*flash-erase*\" \"-*flash-program*\" \"-os_hal_spinor/*program*\""
+                 "\"-*flash-erase*\" \"-os_hal_spinor/*erase*\"")))
     (and (sh/mkdir-p lib) (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build") (sh/path-join dir "build")) "") 0) 0)
          (copy-mods root lib (list "result" "str" "os_sys" "os_dev_access" "os_hal_types" "os_hal_core"))
          (put-file (sh/path-join lib "os_hal_spinor.aln")
@@ -714,9 +716,9 @@
          (put-file (sh/path-join lib "os_hal_uart.aln")
                    "(module os_hal_uart (export uart-x)\n  (import os_hal_spinor :as nor)\n  ;; Scratch probe.\n  (def uart-x () -> i64 0))\n")
          (put-file (sh/path-join dir "manifest.aln")
-                   (cat "(def- hal-profiles () -> (list any)\n  '((\"T0S\" \"base\" \"\" \"scratch\" (\"os_dev_access\" \"os_hal_core\" \"os_hal_uart\" \"os_hal_spinor\")\n"
+                   (cat "(def- hal-profiles () -> (list any)\n  '((\"" prof "\" \"base\" \"\" \"scratch\" (\"os_dev_access\" \"os_hal_core\" \"os_hal_uart\" \"os_hal_spinor\")\n"
                         "     (\"result\" \"str\" \"os_sys\" \"os_hal_types\") (\"crypto*\") ()\n"
-                        "     (\"+os_hal_core/hal-drive\" " req "\"-*flash-erase*\" \"-os_hal_spinor/*erase*\") (\"native\" \"wasm32-web\"))))\n")))))
+                        "     (\"+os_hal_core/hal-drive\" " req bans ") (\"native\" \"wasm32-web\"))))\n")))))
 
 ;; Copy modules ms from root's lib into lib.
 (def- copy-mods ((root str) (lib str) (ms (list any))) -> bool (!fs !fs-ro !exec)
@@ -739,14 +741,14 @@
 (def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
   (let ((d1 (sh/mktemp-dir "alien-hal-sym")) (d2 (sh/mktemp-dir "alien-hal-sym"))
         (d3 (sh/mktemp-dir "alien-hal-sym")) (d4 (sh/mktemp-dir "alien-hal-sym"))
-        (d5 (sh/mktemp-dir "alien-hal-sym")))
-    (if (or (null d1) (null d2) (null d3) (null d4) (null d5)) (list (ck "scratch dirs" nil))
+        (d5 (sh/mktemp-dir "alien-hal-sym")) (d6 (sh/mktemp-dir "alien-hal-sym")))
+    (if (or (null d1) (null d2) (null d3) (null d4) (null d5) (null d6)) (list (ck "scratch dirs" nil))
       (let* ((ok (and (scratch-root root d1 1) (scratch-root root d2 0) (scratch-root root d3 2)
-                      (scratch-root root d4 3) (scratch-root root d5 4)))
+                      (scratch-root root d4 3) (scratch-root root d5 4) (scratch-root root d6 5)))
              (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3))
-             (ms (scratch-build root d4)) (lam (scratch-build root d5))
+             (ms (scratch-build root d4)) (lam (scratch-build root d5)) (t1p (scratch-build root d6))
              (wasm-ok (s/contains (at good 1) "[SYMS] T0S wasm32-web probe")))
-        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5)
+        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5) (sh/rm-rf d6)
         (if (not wasm-ok) (print "[SKIP] symbol audit fixture wasm32-web legs: toolchain cannot build wasm32-web"))
         (list (ck "scratch roots" ok)
               (ck "erase inside an allowed module fails" (and (not (fx= (at bad 0) 0)) (s/contains (at bad 1) "native probe linked symbols: forbidden os_hal_spinor/flash-erase")))
@@ -758,7 +760,10 @@
               (ck "lifted __air_lam_ caught by -mod/* rule and cannot satisfy +mod/* rule"
                   (and (not (fx= (at lam 0) 0))
                        (s/contains (at lam 1) "forbidden __air_lam_os_hal_spinor/flash-read_")
-                       (s/contains (at lam 1) "missing os_hal_spinor/flash-read_*"))))))))
+                       (s/contains (at lam 1) "missing os_hal_spinor/flash-read_*")))
+              (ck "T1 flash-program inside an allowed module fails"
+                  (and (not (fx= (at t1p 0) 0))
+                       (s/contains (at t1p 1) "native probe linked symbols: forbidden os_hal_spinor/flash-program"))))))))
 
 ;; True iff path p is crypto-owned (Hard Boundaries: CRYPTO_HITS = 0).
 (def- crypto-owned-p ((p str)) -> bool

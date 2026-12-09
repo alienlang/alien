@@ -281,6 +281,13 @@
     (if (fx>= i n) acc
       (step-have-names (fx+ i 1) n (cat acc (if (fx= i 0) "" ", ") "hs" (str i)))))
 
+  ;; Format crossfade segment-split terms ` + ((frames + L - 1) / L + 1)` across `bs` (section 6.3).
+  (def- xf-seg-terms ((bs (list sc/BankSpec)) (acc str)) -> str
+    (if (null bs) acc
+      (let ((fl (sc/bankspec-fade-len (car bs))))
+        (xf-seg-terms (cdr bs)
+          (if (fx> fl 0) (cat acc " + ((frames + " (str (fx- fl 1)) ") / " (str fl) " + 1)") acc)))))
+
   ;; Emit `<k>_step_*_prog` definitions and `<k>_work_bound` theorem proved directly via `staticBound`.
   (def- emit-work-thm ((p sc/Program)) -> str
     (let* ((k (sc/program-kernel p))
@@ -289,7 +296,7 @@
            (sts (ir/kernel-steps k))
            (wt (work-terms nm sts 0 "" "" "" ""))
            (fr-terms (car (car wt)))
-           (runs-terms (cdr (car wt)))
+           (runs-terms (cat (cdr (car wt)) (xf-seg-terms (sc/program-banks p) "")))
            (pcost-terms (car (cdr wt)))
            (eb (ir/kernel-budget-e k))
            (segs (cat "(" (str eb) " + 1" runs-terms ")"))

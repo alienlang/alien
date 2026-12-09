@@ -58,9 +58,9 @@
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
   (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
 
-;; 2-layer Llama parity model (D=256, H=8, KV=4, FFN=512, V=512, S=2048).
+;; 2-layer Llama parity model (D=256, H=4, KV=2, Dh=64 -> fused FA2, FFN=512, V=512, S=2048).
 (def- parity-model () -> pt/PtModel
-  (pt/make-ptmodel 'llama 512 256 2 8 4 512 2048 10000.0 0.00001))
+  (pt/make-ptmodel 'llama 512 256 2 4 2 512 2048 10000.0 0.00001))
 
 ;; Builds BF16 parity training opts (B=2, S=2048, lr=1e-3, seed=5555).
 (def- parity-opts () -> pt/PtOpts
