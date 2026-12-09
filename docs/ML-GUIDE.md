@@ -1758,13 +1758,13 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
   - **PyTorch (`2.15.0+cpu`):** 0.080 ms (417 GF/s)
   - **Comparison:** **2.45x faster single**
   - **Alien-ML tensor-pool peak:** 6.00 MiB
-  - **PyTorch process RSS:** 240.9 MiB
+  - **PyTorch process RSS:** 241.9 MiB
 - **`gemm_f32_256` (batch-8):**
   - **Alien-ML:** **0.201 ms (1338 GF/s)**
   - **PyTorch (`2.15.0+cpu`):** 0.464 ms (578 GF/s)
   - **Comparison:** **2.31x faster batch-8**
   - **Alien-ML tensor-pool peak:** 6.00 MiB
-  - **PyTorch process RSS:** 240.9 MiB
+  - **PyTorch process RSS:** 241.9 MiB
 - **`fused_rmsnorm_gelu_block` (eager, unfused):**
   - **Alien-ML:** **0.054 ms**
   - **PyTorch (`2.15.0+cpu`):** 0.110 ms
@@ -2183,7 +2183,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 240 `.aln` modules total; 149 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 241 `.aln` modules total; 149 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
