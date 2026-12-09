@@ -108,11 +108,11 @@
     (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock")) "")
     t))
 
-;; Pack a Capstone disk image for the given SVN and variant into out-img.
-(def- pack-disk ((work str) (out-img str) (svn i64) (variant str)) -> (vec any) (!fs-ro !exec)
+;; Pack a Capstone disk image using the specified kernel ELF for the given SVN and variant into out-img.
+(def- pack-disk-kern ((work str) (kern str) (out-img str) (svn i64) (variant str)) -> (vec any) (!fs-ro !exec)
   (let ((args (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                     "--pack-disk" out-img
-                    "--kernel" (cat work "/unified.elf")
+                    "--kernel" kern
                     "--init" (cat work "/cap_init.elf")
                     "--blk" (cat work "/cap_blk.elf")
                     "--files" (cat work "/cap_files.elf")
@@ -124,12 +124,16 @@
         args)
       "")))
 
-;; Run kvm_unified in Capstone mode on 4 vCPUs with the given disk, floor file, and extra flags.
-(def- run-vmm ((work str) (disk str) (floor-p str) (extra (list str))) -> (vec any) (!fs-ro !exec)
+;; Pack a Capstone disk image with the clean release unified.elf.
+(def- pack-disk ((work str) (out-img str) (svn i64) (variant str)) -> (vec any) (!fs-ro !exec)
+  (pack-disk-kern work (cat work "/unified.elf") out-img svn variant))
+
+;; Run kvm_unified in Capstone mode on 4 vCPUs with the specified kernel ELF, disk, floor file, and extra flags.
+(def- run-vmm-kern ((work str) (kern str) (disk str) (floor-p str) (extra (list str))) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 60 nil
     (append
       (list (cat work "/kvm_unified")
-            "--kernel" (cat work "/unified.elf")
+            "--kernel" kern
             "--disk" disk
             "--cpus" "4"
             "--timeout" "30"
@@ -137,6 +141,26 @@
             "--floor-file" floor-p)
       extra)
     ""))
+
+;; Run kvm_unified with clean release unified.elf.
+(def- run-vmm ((work str) (disk str) (floor-p str) (extra (list str))) -> (vec any) (!fs-ro !exec)
+  (run-vmm-kern work (cat work "/unified.elf") disk floor-p extra))
+
+;; Run kvm_unified with -DCAPSTONE_W1_TESTS test kernel unified_test.elf.
+(def- run-vmm-test ((work str) (disk str) (floor-p str) (extra (list str))) -> (vec any) (!fs-ro !exec)
+  (run-vmm-kern work (cat work "/unified_test.elf") disk floor-p extra))
+
+;; Collect lines containing needle from multi-line text.
+(def- lines-matching ((ls (list str)) (needle str) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((has-sub (car ls) needle) (lines-matching (cdr ls) needle (cons (car ls) acc)))
+    (t (lines-matching (cdr ls) needle acc))))
+
+;; Extract the cid=<hex> token from a --verify-fs-region object line, or "" if absent.
+(def- extract-cid ((line str)) -> str
+  (let ((i (string-find line "cid=" 0)))
+    (if (fx< i 0) "" (s/trim (sub line (fx+ i 4) (len line))))))
 
 ;; ---- Phase 1: Preflight & Offline Gates ----
 
@@ -146,14 +170,13 @@
                        (sh/file-p "build/alien-compiler")
                        (sh/file-p "build/alien-run")
                        (sh/file-p "build/alien-ir-verify")))
-         (tools-ok (and (not (null (sh/which "gcc")))
+         (tools-ok (and (not (null (sh/which "cc")))
                         (not (null (sh/which "as")))
-                        (not (null (sh/which "ld")))
-                        (not (null (sh/which "mkfifo")))))
+                        (not (null (sh/which "ld")))))
          (pcid-ok (host-cpu-flag-p "pcid"))
          (kvm-ok (kvm-available-p))
          (st1 (report (and bins-ok tools-ok) "wave1_preflight_control_test: toolchain"
-                      (if (and bins-ok tools-ok) "alien+compiler+run+ir-verify+gcc+as+ld+mkfifo" "missing tool")))
+                      (if (and bins-ok tools-ok) "alien+compiler+run+ir-verify+cc+as+ld" "missing tool")))
          (st2
            (cond
              ((and pcid-ok kvm-ok)
@@ -182,7 +205,30 @@
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 
-;; Run fresh 4-vCPU boot (svn=2 > floor=1), host AlienFS Region-3 mount witness, and cold reboot (svn=2 == floor=2).
+;; Verify release unified.elf has ZERO Wave-1 test symbols and --check-mir passes both legacy and Capstone 44/44.
+(def- check-release-hygiene ((work str)) -> (list sym) (!io !fs-ro !exec)
+  (let* ((nm (sh/which "nm"))
+         (rnm (if nm (sh/exec-timeout 30 nil (list nm (cat work "/unified.elf")) "")
+                (sh/exec-timeout 30 nil (list "objdump" "-t" (cat work "/unified.elf")) "")))
+         (syms (at rnm 1))
+         (clean-ok (and (fx= (at rnm 0) 0)
+                        (not (has-sub syms "capstone_run_w1_test"))
+                        (not (has-sub syms "g_test_"))))
+         (st1 (report clean-ok "build: release unified.elf has zero Wave-1 test symbols"
+                      (if clean-ok "0 capstone_run_w1_test / g_test_ symbols" (why rnm))))
+         (rmir (sh/exec-timeout 60 nil
+                 (list "build/alien-run" "--lib-dir" "lib"
+                       "examples/alien_os/unified_x64/build_unified.aln" "--check-mir" work) ""))
+         (mout (at rmir 1))
+         (mir-ok (and (fx= (at rmir 0) 0)
+                      (has-sub mout "MIR-GATE PASS x64=60/60 a64=60/60 isa=6/6 exports=66/66 parity=ok")
+                      (has-sub mout "CAPSTONE-GATE PASS capstone=44/44 parity=ok")))
+         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (44/44 + wrapper parity)"
+                      (if mir-ok "" (why rmir)))))
+    (list st1 st2)))
+
+;; Run fresh 4-vCPU boot (svn=2 > floor=1), host AlienFS Region-3 mount witness, cold reboot (svn=2 == floor=2)
+;; with exact Space-3 CID persistence, and live Ring-3 init multi-caller path on clean release unified.elf.
 (def- check-positive ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
   (let* ((img (cat work "/capstone_pos.img"))
          (flp (cat work "/floor_pos.bin"))
@@ -197,31 +243,60 @@
              (ok1 (and (fx= (at r1 0) 0)
                        (has-sub out1 "CAPSTONE_STAGE1_OK svn=2")
                        (has-sub out1 "CAPSTONE_W1_OK floor=2 space3_objs=1")
-                       (has-sub out1 "reboot=0")
+                       (has-sub out1 "oid=1 bytes=20 reboot=0")
                        (fx= fl1 2)))
              (st1 (report ok1 "pos: 4-vCPU boot svn=2 floor 1->2 + Space-3 boot.log persist"
                           (if ok1 (cat "floor=" (str fl1)) (why r1))))
-             (rv (sh/exec-timeout 60 nil
-                   (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
-                         "--verify-fs-region" img) ""))
-             (vout (at rv 1))
-             (okv (and (fx= (at rv 0) 0)
-                       (has-sub vout "etc/os-release")
-                       (has-sub vout "sunset.ppm")
-                       (has-sub vout "boot.log")))
-             (st2 (report okv "pos: host --verify-fs-region AlienFS mount (Space 1+2+3)"
-                          (if okv "" (why rv))))
+             (rv1 (sh/exec-timeout 60 nil
+                    (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                          "--verify-fs-region" img) ""))
+             (vout1 (at rv1 1))
+             (sp3-1 (lines-matching (s/split-lines vout1) "space=3 " nil))
+             (cid1 (if (fx= (length sp3-1) 1) (extract-cid (car sp3-1)) ""))
+             (okv1 (and (fx= (at rv1 0) 0)
+                        (has-sub vout1 "etc/os-release")
+                        (has-sub vout1 "sunset.ppm")
+                        (fx= (length sp3-1) 1)
+                        (has-sub (car sp3-1) "obj_id=1")
+                        (has-sub (car sp3-1) "label=boot.log")
+                        (fx= (len cid1) 64)))
+             (st2 (report okv1 "pos: host --verify-fs-region AlienFS mount (Space 1+2+3, exact 1 boot.log)"
+                          (if okv1 "" (why rv1))))
              (r2 (run-vmm work img flp nil))
              (out2 (at r2 1))
              (fl2 (read-floor-svn flp))
              (ok2 (and (fx= (at r2 0) 0)
                        (has-sub out2 "CAPSTONE_STAGE1_OK svn=2")
                        (has-sub out2 "CAPSTONE_W1_OK floor=2 space3_objs=1")
-                       (has-sub out2 "reboot=1")
+                       (has-sub out2 "oid=1 bytes=20 reboot=1")
                        (fx= fl2 2)))
-             (st3 (report ok2 "pos: cold reboot svn=2 == floor=2 (no overshoot + boot.log readback)"
-                          (if ok2 (cat "floor=" (str fl2)) (why r2)))))
-        (list st1 st2 st3)))))
+             (st3 (report ok2 "pos: cold reboot svn=2 == floor=2 (no overshoot + real boot.log replay)"
+                          (if ok2 (cat "floor=" (str fl2)) (why r2))))
+             (rv2 (sh/exec-timeout 60 nil
+                    (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                          "--verify-fs-region" img) ""))
+             (vout2 (at rv2 1))
+             (sp3-2 (lines-matching (s/split-lines vout2) "space=3 " nil))
+             (cid2 (if (fx= (length sp3-2) 1) (extract-cid (car sp3-2)) ""))
+             (okv2 (and (fx= (at rv2 0) 0)
+                        (fx= (length sp3-2) 1)
+                        (has-sub (car sp3-2) "obj_id=1")
+                        (has-sub (car sp3-2) "label=boot.log")
+                        (fx= (len cid1) 64)
+                        (equal cid1 cid2)))
+             (st4 (report okv2 "pos: post-reboot --verify-fs-region exact 1 Space-3 boot.log & identical CID"
+                          (if okv2 "" (cat "cid1=" cid1 " cid2=" cid2))))
+             (mc-img (cat work "/disk_multi_caller_rel.img"))
+             (mc-flp (cat work "/floor_multi_caller_rel.bin"))
+             (_ (progn (rm-floor mc-flp) (write-floor mc-flp 1)))
+             (rpm (pack-disk work mc-img 2 "multi_caller"))
+             (rmc (if (fx= (at rpm 0) 0) (run-vmm work mc-img mc-flp nil) rpm))
+             (okmc (and (fx= (at rpm 0) 0) (fx= (at rmc 0) 0)
+                        (has-sub (at rmc 1) "CAPSTONE_PROBE_OK ping=0x2a5a5a5a flush_denied=ERR_PERM")
+                        (has-sub (at rmc 1) "CAPSTONE_W1_OK floor=2 space3_objs=1")))
+             (st5 (report okmc "pos: live Ring-3 init multi-caller path on release unified.elf"
+                          (if okmc "" (why rmc)))))
+        (list st1 st2 st3 st4 st5)))))
 
 ;; ---- Phase 3: NEG-1 & NEG-2 Variant Matrix ----
 
@@ -276,7 +351,8 @@
             (list "bad_overflow" "ERR_CORRUPT" -1)
             (list "bad_kernel_cid" "ERR_CORRUPT" -1)
             (list "bad_init_cid" "ERR_CORRUPT" -1)
-            (list "bad_policy_digest" "ERR_CORRUPT" -1)))
+            (list "bad_policy_digest" "ERR_CORRUPT" -1)
+            (list "bad_aosc_newer_bad" "ERR_CORRUPT" -1)))
          (st-n1 (run-boot-neg-list work neg1-specs))
          (mr-img (cat work "/disk_mixed_role.img"))
          (mr-flp (cat work "/floor_mixed_role.bin"))
@@ -321,21 +397,21 @@
               "NEG-3(b): bad CRC32C floor file fails closed" ""))))
 
 ;; Verify concurrent second kvm_unified fails closed on <floor-file>.lock BOTH before AND after rename.
-(def- check-neg3b-lock ((work str) (img str)) -> sym (!io !fs !fs-ro !exec)
+(def- check-neg3b-lock ((work str) (test-img str)) -> sym (!io !fs !fs-ro !exec)
   (let* ((flp (cat work "/floor_lock.bin"))
          (_ (rm-floor flp))
          (_ (write-floor flp 1))
          (log1 (cat work "/lock_vmm1.log"))
          (cmd (cat
                 "rm -f " log1 "; "
-                work "/kvm_unified --kernel " work "/unified.elf --disk " img
+                work "/kvm_unified --kernel " work "/unified_test.elf --disk " test-img
                 " --cpus 4 --timeout 30 --capstone --floor-file " flp
                 " --capstone-test neg3b_lock >" log1 " 2>&1 & p1=$!; "
                 "i=0; while [ $i -lt 200 ] && ! grep -q FLOOR_LOCK_HELD_BEFORE " log1 " 2>/dev/null; do sleep 0.02; i=$((i+1)); done; "
-                "e1=$(" work "/kvm_unified --kernel " work "/unified.elf --disk " img
+                "e1=$(" work "/kvm_unified --kernel " work "/unified_test.elf --disk " test-img
                 " --cpus 4 --timeout 10 --capstone --floor-file " flp " 2>&1 >/dev/null); rc1=$?; "
                 "i=0; while [ $i -lt 200 ] && ! grep -q FLOOR_LOCK_HELD_AFTER " log1 " 2>/dev/null; do sleep 0.02; i=$((i+1)); done; "
-                "e2=$(" work "/kvm_unified --kernel " work "/unified.elf --disk " img
+                "e2=$(" work "/kvm_unified --kernel " work "/unified_test.elf --disk " test-img
                 " --cpus 4 --timeout 10 --capstone --floor-file " flp " 2>&1 >/dev/null); rc2=$?; "
                 "wait $p1; rc0=$?; "
                 "printf 'rc0=%s rc1=%s rc2=%s\\ne1=%s\\ne2=%s\\n' \"$rc0\" \"$rc1\" \"$rc2\" \"$e1\" \"$e2\""))
@@ -350,7 +426,7 @@
             (if ok "" (cat out " / " (why r))))))
 
 ;; Run NEG-3(a) anti-rollback, NEG-3(b) malformed + concurrent lock, and NEG-3(c) Dekker race.
-(def- check-neg3 ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
+(def- check-neg3 ((work str) (test-img str)) -> (list sym) (!io !fs !fs-ro !exec)
   (let* ((img1 (cat work "/disk_svn1.img"))
          (flp1 (cat work "/floor_svn2.bin"))
          (_ (rm-floor flp1))
@@ -364,37 +440,36 @@
                        (if (fx= (at r-rb 0) 1) "" (why r-rb))))
          (pos-img (cat work "/capstone_pos.img"))
          (st-mal (check-neg3b-malformed work pos-img))
-         (st-lck (check-neg3b-lock work pos-img))
+         (st-lck (check-neg3b-lock work test-img))
          (flp3c (cat work "/floor_neg3c.bin"))
          (_ (rm-floor flp3c))
          (_ (write-floor flp3c 1))
-         (r3c (run-vmm work pos-img flp3c (list "--capstone-test" "neg3c")))
+         (r3c (run-vmm-test work test-img flp3c (list "--capstone-test" "neg3c")))
          (st-c (report (and (fx= (at r3c 0) 0)
-                            (has-sub (at r3c 1) "CAPSTONE_NEG3C_OK stale_obs=1 dekker_race=1 health_inval=1 floor_denied=1")
+                            (has-sub (at r3c 1) "CAPSTONE_NEG3C_OK pos_live=1 stale_obs=1 dekker_a=1 dekker_b=1 health_inval=1 floor_denied=1")
                             (fx= (read-floor-svn flp3c) 1))
-                       "NEG-3(c): wave1_svc_ready_cut1_race_test + stale dep_obs + Cut-1 health invalidation"
+                       "NEG-3(c): positive HEALTH_LIVE + Cut-1 inval + stale dep_obs + BOTH Dekker interleavings"
                        (if (fx= (at r3c 0) 0) "" (why r3c)))))
     (append (list st-a) (append st-mal (list st-lck st-c)))))
 
 ;; ---- Phase 5: NEG-7D, NEG-8 & Strict VMM CLI Guards ----
 
-;; Run NEG-7D (generic IpcDesc32/ReplyTicket/races + multi-caller probe_caller).
-(def- check-neg7d ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
-  (let* ((pos-img (cat work "/capstone_pos.img"))
-         (flp1 (cat work "/floor_neg7d_ipc.bin"))
+;; Run NEG-7D (generic IpcDesc32/ReplyTicket/races + multi-caller probe_caller) against unified_test.elf.
+(def- check-neg7d ((work str) (test-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((flp1 (cat work "/floor_neg7d_ipc.bin"))
          (_ (rm-floor flp1))
          (_ (write-floor flp1 1))
-         (r1 (run-vmm work pos-img flp1 (list "--capstone-test" "neg7d_ipc")))
+         (r1 (run-vmm-test work test-img flp1 (list "--capstone-test" "neg7d_ipc")))
          (st1 (report (and (fx= (at r1 0) 0)
                            (has-sub (at r1 1) "CAPSTONE_NEG7D_IPC_OK ring32=1 timer=1 fullring=1 quota=1 cut2_survive=1 wake=1 revoke=1 eo=1 free56=56"))
                       "NEG-7D: IpcDesc32 + 500ms timer + full-ring + 8-quota + Cut-2 + revoke + eo + free56"
                       (if (fx= (at r1 0) 0) "" (why r1))))
-         (mc-img (cat work "/disk_multi_caller.img"))
+         (mc-img (cat work "/disk_multi_caller_test.img"))
          (flp2 (cat work "/floor_neg7d_mc.bin"))
          (_ (rm-floor flp2))
          (_ (write-floor flp2 1))
-         (rpm (pack-disk work mc-img 2 "multi_caller"))
-         (r2 (if (fx= (at rpm 0) 0) (run-vmm work mc-img flp2 (list "--capstone-test" "neg7d_mc")) rpm))
+         (rpm (pack-disk-kern work (cat work "/unified_test.elf") mc-img 2 "multi_caller"))
+         (r2 (if (fx= (at rpm 0) 0) (run-vmm-test work mc-img flp2 (list "--capstone-test" "neg7d_mc")) rpm))
          (st2 (report (and (fx= (at rpm 0) 0) (fx= (at r2 0) 0)
                            (has-sub (at r2 1) "CAPSTONE_PROBE_OK ping=0x2a5a5a5a flush_denied=ERR_PERM")
                            (has-sub (at r2 1) "CAPSTONE_NEG7D_MC_OK files_sat=8 probe_ok=1"))
@@ -403,44 +478,58 @@
     (list st1 st2)))
 
 ;; Run NEG-8 (extent isolation, Cut-2 retirement, failed-quiescence quarantine, VMM stale & stall DEVICE_NEEDS_RESET).
-(def- check-neg8 ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
-  (let* ((pos-img (cat work "/capstone_pos.img"))
-         (flp1 (cat work "/floor_neg8_blk.bin"))
+(def- check-neg8 ((work str) (test-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((flp1 (cat work "/floor_neg8_blk.bin"))
          (flp2 (cat work "/floor_neg8_stale.bin"))
-         (flp3 (cat work "/floor_neg8_stall.bin"))
+         (flp3 (cat work "/floor_neg8_stall_ctrl.bin"))
+         (flp4 (cat work "/floor_neg8_stall.bin"))
          (_ (progn (rm-floor flp1) (write-floor flp1 1)))
          (_ (progn (rm-floor flp2) (write-floor flp2 1)))
          (_ (progn (rm-floor flp3) (write-floor flp3 1)))
-         (r1 (run-vmm work pos-img flp1 (list "--capstone-test" "neg8_blk")))
+         (_ (progn (rm-floor flp4) (write-floor flp4 1)))
+         (r1 (run-vmm-test work test-img flp1 (list "--capstone-test" "neg8_blk")))
          (st1 (report (and (fx= (at r1 0) 0)
-                           (has-sub (at r1 1) "CAPSTONE_NEG8_BLK_OK extent=1 retire=1 frames=1 fq_quarantine=1"))
-                      "NEG-8: wave1_extent_isolation_test + blk Cut-2 retire + frames + failed-quiescence quarantine"
+                           (has-sub (at r1 1) "CAPSTONE_NEG8_BLK_OK extent=1 r3_ro=1 retire=1 live_old_gen=1 frames=1 fq_quarantine=1"))
+                      "NEG-8: sys_blk_io_cap extent + R3 ERR_RO + retire + live old_gen + frames + fq_quarantine"
                       (if (fx= (at r1 0) 0) "" (why r1))))
-         (r2 (run-vmm work pos-img flp2 (list "--capstone-test" "neg8_stale" "--inject-stale-blk-worker")))
+         (r2 (run-vmm-test work test-img flp2 (list "--capstone-test" "neg8_stale" "--inject-stale-blk-worker")))
          (st2 (report (and (fx= (at r2 0) 0)
                            (has-sub (at r2 1) "CAPSTONE_NEG8_STALE_OK canary_intact=1"))
                       "NEG-8: VMM --inject-stale-blk-worker (zero guest RAM writes after vdev_reset)"
                       (if (fx= (at r2 0) 0) "" (why r2))))
-         (r3 (run-vmm work pos-img flp3 (list "--capstone-test" "neg8_stall" "--inject-blk-stall-ms" "700")))
+         (r3 (run-vmm-test work test-img flp3 (list "--capstone-test" "neg8_stall")))
          (st3 (report (and (fx= (at r3 0) 0)
-                           (has-sub (at r3 1) "CAPSTONE_NEG8_STALL_OK quarantined=1 pool_reclaimed=1 dma_pinned=1"))
-                      "NEG-8: VMM --inject-blk-stall-ms 700 -> DEVICE_NEEDS_RESET -> DMA_QUARANTINED + pinned DMA"
-                      (if (fx= (at r3 0) 0) "" (why r3)))))
-    (list st1 st2 st3)))
+                           (has-sub (at r3 1) "CAPSTONE_NEG8_STALL_OK quarantined=0 needs_reset=0 cfg_irq=0 pool_reclaimed=1 dma_reclaimed=1"))
+                      "NEG-8: neg8_stall negative control (no stall -> not quarantined, all DMA reclaimed)"
+                      (if (fx= (at r3 0) 0) "" (why r3))))
+         (r4 (run-vmm-test work test-img flp4 (list "--capstone-test" "neg8_stall" "--inject-blk-stall-ms" "700")))
+         (st4 (report (and (fx= (at r4 0) 0)
+                           (has-sub (at r4 1) "CAPSTONE_NEG8_STALL_OK quarantined=1 needs_reset=1 cfg_irq=1 pool_reclaimed=1 dma_pinned=1"))
+                      "NEG-8: VMM --inject-blk-stall-ms 700 -> DEVICE_NEEDS_RESET + cfg_irq -> DMA_QUARANTINED + pinned DMA"
+                      (if (fx= (at r4 0) 0) "" (why r4)))))
+    (list st1 st2 st3 st4)))
 
-;; Verify strict CLI error handling (exit 2) on missing arguments and duplicate Capstone flags.
+;; Verify strict CLI error handling (exit 2) on missing arguments, duplicate flags, unknown/malformed --capstone-test,
+;; and --inject-blk-stall-ms without --capstone.
 (def- check-cli ((work str)) -> (list sym) (!io !fs-ro !exec)
   (let* ((bin (cat work "/kvm_unified"))
+         (kern (cat work "/unified.elf"))
          (r1 (sh/exec-timeout 10 nil (list bin "--floor-file") ""))
          (r2 (sh/exec-timeout 10 nil (list bin "--capstone-test") ""))
          (r3 (sh/exec-timeout 10 nil (list bin "--inject-blk-stall-ms") ""))
          (r4 (sh/exec-timeout 10 nil (list bin "--capstone" "--capstone") ""))
-         (r5 (sh/exec-timeout 10 nil (list bin "--inject-stale-blk-worker" "--inject-stale-blk-worker") "")))
+         (r5 (sh/exec-timeout 10 nil (list bin "--inject-stale-blk-worker" "--inject-stale-blk-worker") ""))
+         (r6 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--capstone-test" "unknown_test_name") ""))
+         (r7 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--capstone-test" "bad name") ""))
+         (r8 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--inject-blk-stall-ms" "700") "")))
     (list
       (report (and (fx= (at r1 0) 2) (fx= (at r2 0) 2) (fx= (at r3 0) 2))
               "cli: missing arg on --floor-file / --capstone-test / --inject-blk-stall-ms -> exit 2" "")
       (report (and (fx= (at r4 0) 2) (fx= (at r5 0) 2))
-              "cli: duplicate --capstone / --inject-stale-blk-worker -> exit 2" ""))))
+              "cli: duplicate --capstone / --inject-stale-blk-worker -> exit 2" "")
+      (report (and (fx= (at r6 0) 2) (fx= (at r7 0) 2) (fx= (at r8 0) 2))
+              "cli: unknown --capstone-test / space in --capstone-test / --inject-blk-stall-ms without --capstone -> exit 2"
+              ""))))
 
 ;; Parse optional positional WORKDIR from argv (ignoring --require-kvm).
 (def- parse-workdir ((args (list str))) -> str
@@ -463,17 +552,24 @@
   (let* ((rb (sh/exec-timeout 180 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/build_unified.aln" work) ""))
-         (st-b (report (fx= (at rb 0) 0) "build: build_unified.aln (unified.elf + kvm_unified + cap_* ELFs)"
+         (st-b (report (fx= (at rb 0) 0) "build: build_unified.aln (unified.elf + unified_test.elf + kvm_unified + cap_* ELFs)"
                        (if (fx= (at rb 0) 0) "" (why rb)))))
     (if (not (fx= (at rb 0) 0))
       (list st-b)
-      (append (list st-b)
-              (append (check-positive work)
-                      (append (check-neg1-neg2 work)
-                              (append (check-neg3 work)
-                                      (append (check-neg7d work)
-                                              (append (check-neg8 work)
-                                                      (check-cli work))))))))))
+      (let* ((test-img (cat work "/capstone_test.img"))
+             (rpt (pack-disk-kern work (cat work "/unified_test.elf") test-img 2 "normal"))
+             (st-pt (report (fx= (at rpt 0) 0) "build: pack matching test disk image for unified_test.elf"
+                            (if (fx= (at rpt 0) 0) "" (why rpt)))))
+        (if (not (fx= (at rpt 0) 0))
+          (list st-b st-pt)
+          (append (list st-b st-pt)
+                  (append (check-release-hygiene work)
+                          (append (check-positive work)
+                                  (append (check-neg1-neg2 work)
+                                          (append (check-neg3 work test-img)
+                                                  (append (check-neg7d work test-img)
+                                                          (append (check-neg8 work test-img)
+                                                                  (check-cli work)))))))))))))
 
 ;; CLI entrypoint for Wave-1 Capstone adversarial test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -488,7 +584,7 @@
       ((not can-kvm)
        (summarize (append st-pre
                           (append st-off
-                                  (list (skip "kvm: Wave-1 live KVM suite" "requires /dev/kvm + pcid + gcc/as/ld"))))
+                                  (list (skip "kvm: Wave-1 live KVM suite" "requires /dev/kvm + pcid + cc/as/ld"))))
                   req-kvm))
       ((fx> (len user-work) 0)
        (progn
