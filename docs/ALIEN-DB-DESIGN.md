@@ -8,7 +8,7 @@
 
 # AlienDB: Native Embedded & Distributed Database for Alien (`db`)
 
-- **Status**: Draft v3.1 (Maturation sync: AlienQL-only, 429 machine-checked public proofs, 63 modules / 39,318 LOC split into 27 core / lite and 36 opt-in modules)
+- **Status**: Draft v3.1 (Maturation sync: AlienQL-only, 434 machine-checked public proofs, 63 modules / 39,365 LOC split into 27 core / lite and 36 opt-in modules)
 - **Scope**: Opt-in Extension (`lib/db/`, `tests/db/`, `bench/db/`, `bench/verify/db/`, `docs/ALIEN-DB-DESIGN.md`)
 - **Core Alien Impact**: **Zero stock cost** (same principle as ACR: zero bytes added to default Alien compiler, embedded stdlib, or static ELF64 binaries unless explicitly imported or enabled; gated by build artifact byte-parity check)
 
@@ -41,7 +41,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 ## 2. System Architecture: One Pure Core, Two Deployment Profiles
 
-**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `39,318 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `7` `lib/db_mobile/*.aln` mobile storage modules · `5,058 LOC`; AlienQL only, SQL is rendered, never executed):
+**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `39,365 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `18` `lib/db_mobile/*.aln` mobile storage modules · `16,427 LOC`; AlienQL only, SQL is rendered, never executed):
 
 <blockquote>
 
@@ -57,12 +57,12 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 <blockquote>
 
-**`OPT-IN` · 36 extensions + 7 `lib/db_mobile/` modules**
+**`OPT-IN` · 36 extensions + 18 `lib/db_mobile/` modules**
 
 Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Edge:** `embed_wasm_wal` (`ADBW` v3 binary snapshots), `embed_wasm`, `embed_wasm_host_rows`
-- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1 segments, `ADMQ`/`ADMR` v1 codecs, crash recovery & admission control (`7` modules, `5,058 LOC`)
+- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1 segments, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search & admission control (`18` modules, `16,427 LOC`)
 - **Storage:** `pager_vacuum`, `backup_enc` (`ADBE` v1), `vector_1m_io`
 - **HTAP:** `dw_dist_htap`, `dw_htap_delta`, `dw_live_bridge`, `dw_bridge`
 - **Cluster (`11` ACR modules):** `ALNR`, Raft, 2PC, distributed AQL/joins, change streams, mTLS
@@ -74,7 +74,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 **`VERIFIED & CHAOS-TESTED`**
 
-- **Formal proofs:** `429` public proofs (`356` Lean 4.36.0 model theorems + `63` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
+- **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
 - **CI coverage:** `62/62` CI suites (`make test-db`)
 
@@ -549,7 +549,7 @@ Today `--acr` fails closed on CLI `--caps <restrictive>`, `--check-contracts`, a
   - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, sealed `--verify-acr-file` gate)
   - **Scope & Abstraction Boundary:** Abstract frame-list transition system parameterized on an opaque integrity predicate `ValidFrame`. Proves exact recovery of last complete `TXN_COMMIT` prefix under arbitrary tail truncation and non-interleaved FSM transitions; includes non-vacuity witnesses. Byte-level LE framing, `header_crc32c`, and corrupted-length rejection are bridged via conformance tests and `ChaosDisk` fuzzing.
 - **MVCC Snapshot Isolation & True SSI** (`AlienDbSafety.lean`)
-  - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, 0 custom axioms, Lean 4.36.0: 356 sealed public theorems with `#print axioms` audits plus 154 private helper lemmas in `AlienDbSafety.lean`; 429 public proofs with the 63 extracted-code theorems of `AlienDbExtractedProof.lean` across 11 shipped modules and the 10 `--verify` contracts)
+  - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, 0 custom axioms, Lean 4.36.0: 356 sealed public theorems with `#print axioms` audits plus 154 private helper lemmas in `AlienDbSafety.lean`; 434 public proofs with the 68 extracted-code theorems of `AlienDbExtractedProof.lean` across 11 shipped modules and the 10 `--verify` contracts)
   - **Scope & Abstraction Boundary:** Models `DbSnap` as abstract `Nat -> Option Row` (explicit assumption: Alien's 32-way HAMT implements finite-map semantics; tested by differential property checks). Proves snapshot immutability, monotonic reads (`tx_id <= snap_v`), First-Committer-Wins write-write conflict soundness for SI, and (landed in M4) 18 Cahill et al. True SSI theorems covering rw-antidependency pivot aborts, write-skew prevention, read-only optimization, phantom-range locks, and sticky-GC safety.
 - **Secondary Index Coherence** (`AlienDbSafety.lean`)
   - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`)
@@ -583,7 +583,7 @@ Today `--acr` fails closed on CLI `--caps <restrictive>`, `--check-contracts`, a
   - **Scope & Abstraction Boundary:** See the section breakdown below. Totals: **356** sealed public theorems (154 private lemmas, 510 total) + **10** `--verify` = **366** public proofs; every public theorem has a `#print axioms` audit and depends only on `propext`, `Quot.sound` and `Classical.choice`.
 - **Extracted-Code Proofs** (`AlienDbExtractedProof.lean` over `AlienDbExtracted.lean`)
   - **Verification Method:** **Mechanically extracted + Lean 4** (`alien-lean` extraction, `0 sorry`, Init-only, 0 custom axioms, Lean 4.36.0)
-  - **Scope & Abstraction Boundary:** **63** sealed public theorems (42 private lemmas, 105 total), each with a `#print axioms` audit, stated directly over `alien-lean` output of 11 shipped `lib/db/*.aln` modules rather than a hand-written model: `backup_enc` `ADBE` v1 u32, suite, chunk-count and tag-overhead fixnum bounds; `embed_wasm_wal` `ADBW` v2/v3 frame u32, frame-length, opcode and overflow bounds; `types` u60 / i61 range predicates and size caps; `pager_wb` `APG1` `fixp` parity and `layout_word` injectivity; `pager_vacuum` error-code positivity and distinctness; `dw_dist_htap` `ShardRange` ownership and disjointness; `embed_reactive_core` PAL buffer offset disjointness, int64 guard and 128-bit sum; `embed_wasm_accounts` staging row-count cap and linear-memory byte bounds; `acr_dist_alnr` interval routing, reroute safety and `move-ranges`; `sql_render` SQL identifier whitelist; and `pager_inline` entry/word bounds. `bench/verify/db/check-db-extraction.aln --check` re-extracts the modules and fails on any drift from the checked-in `AlienDbExtracted.lean`; `make verify-db` runs it before both proof files. AlienDB totals: **419** sealed Lean theorems (356 model + 63 extracted-code) + **10** `--verify` = **429** public proofs.
+  - **Scope & Abstraction Boundary:** **68** sealed public theorems (48 private lemmas, 116 total), each with a `#print axioms` audit, stated directly over `alien-lean` output of 11 shipped `lib/db/*.aln` modules rather than a hand-written model: `backup_enc` `ADBE` v1 u32, suite, chunk-count and tag-overhead fixnum bounds; `embed_wasm_wal` `ADBW` v2/v3 frame u32, frame-length, opcode and overflow bounds; `types` u60 / i61 range predicates and size caps; `pager_wb` `APG1` `fixp` parity and `layout_word` injectivity; `pager_vacuum` error-code positivity and distinctness; `dw_dist_htap` `ShardRange` ownership and disjointness; `embed_reactive_core` PAL buffer offset disjointness, int64 guard and 128-bit sum; `embed_wasm_accounts` staging row-count cap and linear-memory byte bounds; `acr_dist_alnr` interval routing, reroute safety and `move-ranges`; `sql_render` SQL identifier whitelist; and `pager_inline` entry/word bounds. `bench/verify/db/check-db-extraction.aln --check` re-extracts the modules and fails on any drift from the checked-in `AlienDbExtracted.lean`; `make verify-db` runs it before both proof files. AlienDB totals: **424** sealed Lean theorems (356 model + 68 extracted-code) + **10** `--verify` = **434** public proofs.
 - **Wave 14 Cycle 10 Property, Differential & Chaos Swarm**
   - **Verification Method:** **Property, differential & live chaos testing** (`tests/db/w14_chaos_c10_test.aln`)
   - **Scope & Abstraction Boundary:** **3,500/3,500 trials, 0 failures, `lingering=0`**: 700 `pager_vacuum` / inline-codec trials with real `strace` `fdatasync` `EIO`, `pwrite64` `ENOSPC`, `renameat` `EIO` and `renameat` `SIGKILL` injection; 700 native `--wasm-strip` / ordered-lane / `embed_wasm_wal` trials including 200 real `wasm32 --lib` runs under Node; 700 4- and 8-shard `dw_dist_htap` and `backup_enc` Suite 1 / Suite 2 trials; 700 live 4-shard TCP / mTLS join and `SIDX` trials; 700 live 4 x 3 replicated change-stream trials with leader failover and leaderless-window rediscovery.
@@ -679,7 +679,7 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 
 **`PROOFS & RELIABILITY`**
 
-- **Machine-checked proofs:** `429` public proofs (`356` model + `63` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
+- **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
 - **Strict build gate:** `63/63` `lib/db` modules passing `--strict-types -O2` and `62/62` CI suites
 - **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
 
@@ -827,14 +827,14 @@ Full methodology, every arm, and honest gaps: [User Guide §11](ALIEN-DB-GUIDE.m
 
 Every `.aln` module obeys Alien's Wave R0 modularity caps (`<= 2,000 LOC/file`, `<= 150 LOC/fn`, target `<= 80-100 LOC/fn`, concise `;;` docblocks, zero em dashes, `alien-fmt --check`).
 
-### 7.1 Module Map (63 Modules, 39,318 LOC)
+### 7.1 Module Map (63 Modules, 39,365 LOC)
 
-All 63 `lib/db/*.aln` modules build under `--strict-types -O2` (**63/63 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects, and the four ACR modules whose imports need `!exec` (`acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`) as `--acr` ELFs) and pass `alien-fmt --check`; the largest files are `pager.aln` at `1,995` LOC and `wal.aln` at `1,994` LOC (cap `2,000`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `39,318` (27 core / lite modules, `17,788` LOC; 36 opt-in modules, `21,530` LOC). There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](ALIEN-DB-GUIDE.md#2-module-map). The first four layers are the 27-module core / lite profile (17,788 LOC) checked by the import-graph gate (§2.4); the last five are the 36 opt-in modules (21,530 LOC). The `ChaosDisk` simulator lives outside the library in `tests/db/fixtures/chaos_disk.aln`, and release Wasm stripping is the compiler's native `--wasm-strip` flag.
+All 63 `lib/db/*.aln` modules build under `--strict-types -O2` (**63/63 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects, and the four ACR modules whose imports need `!exec` (`acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`) as `--acr` ELFs) and pass `alien-fmt --check`; the largest files are `wal.aln` at `1,996` LOC and `pager.aln` at `1,995` LOC (cap `2,000`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `39,365` (27 core / lite modules, `17,790` LOC; 36 opt-in modules, `21,575` LOC). There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](ALIEN-DB-GUIDE.md#2-module-map). The first four layers are the 27-module core / lite profile (17,790 LOC) checked by the import-graph gate (§2.4); the last five are the 36 opt-in modules (21,575 LOC). The `ChaosDisk` simulator lives outside the library in `tests/db/fixtures/chaos_disk.aln`, and release Wasm stripping is the compiler's native `--wasm-strip` flag.
 
 - **Core: pure engine** (`--caps none`, 9 modules, 5,508 LOC)
   - `types` (826), `btree` (966), `cidx` (224), `store` (1,219), `dense` (140), `dsl` (194), `ssi` (632), `aql` (839), `aql_opt` (468)
-- **Core: storage & durability** (`!fs !fs-ro !try`; `wal` keeps a pure codec, `pager_gap` / `pager_inline` are pure, 10 modules, 10,113 LOC)
-  - `wal` (1,994), `wal_fast` (340), `storage` (1,010), `pager` (1,995), `pager_wb` (553), `pager_gap` (483), `pager_inline` (365), `pager_mmap` (503), `pager_schema` (1,639), `pitr` (1,231)
+- **Core: storage & durability** (`!fs !fs-ro !try`; `wal` keeps a pure codec, `pager_gap` / `pager_inline` are pure, 10 modules, 10,115 LOC)
+  - `wal` (1,996), `wal_fast` (340), `storage` (1,010), `pager` (1,995), `pager_wb` (553), `pager_gap` (483), `pager_inline` (365), `pager_mmap` (503), `pager_schema` (1,639), `pitr` (1,231)
 - **Core: embedded lite** (`--lib`; `embed_lite_core` and `embed_reactive_core` are export-free, 7 modules, 1,440 LOC)
   - `embed_c` (261), `embed_reactive` (91), `embed_reactive_core` (348), `embed_wasm_accounts` (273), `embed_lite_core` (110), `embed_lite_wasm` (235), `embed_lite_c` (122)
 - **Core: network server** (`--acr`, 1 module, 727 LOC)
@@ -843,8 +843,8 @@ All 63 `lib/db/*.aln` modules build under `--strict-types -O2` (**63/63 PASS**: 
   - `aql_multi` (214), `branch` (161), `sql_render` (567), `graph` (354), `graph_sql` (63), `vector` (1,598), `vector_quant` (789), `vector_1m` (870), `fts` (1,499), `fts_codec` (537), `jsonb` (1,300), `jsonb_gin` (648), `ai_memory` (401), `pitr_multi` (80)
 - **Opt-in: storage extensions & backup** (`!fs !fs-ro !try`; `backup_enc` is pure, 4 modules, 1,713 LOC)
   - `pager_schema_jsonb` (53), `pager_vacuum` (453), `vector_1m_io` (454), `backup_enc` (753)
-- **Opt-in: distributed `ALNR` shells** (`--acr`, 11 modules, 7,333 LOC)
-  - `acr_raft_tcp` (1,457), `acr_mtls` (141), `acr_dist_alnr_node` (1,942), `acr_dist_alnr_side` (121), `acr_dist_alnr` (1,016), `acr_dist_aql_push` (664), `acr_dist_aql_alnr` (575), `acr_dist_aql_join` (161), `acr_dist_stream` (240), `acr_alnr_client` (318), `vector_acr` (698)
+- **Opt-in: distributed `ALNR` shells** (`--acr`, 11 modules, 7,378 LOC)
+  - `acr_raft_tcp` (1,470), `acr_mtls` (141), `acr_dist_alnr_node` (1,958), `acr_dist_alnr_side` (121), `acr_dist_alnr` (1,024), `acr_dist_aql_push` (664), `acr_dist_aql_alnr` (575), `acr_dist_aql_join` (161), `acr_dist_stream` (248), `acr_alnr_client` (318), `vector_acr` (698)
 - **Opt-in: HTAP bridges** (pure, 4 modules, 2,630 LOC)
   - `dw_bridge` (862), `dw_live_bridge` (289), `dw_htap_delta` (1,066), `dw_dist_htap` (413)
 - **Opt-in: full embedded & Wasm WAL** (`--lib`, 3 modules, 773 LOC)
