@@ -433,18 +433,21 @@
   (or (null alts)
       (and (xa-sb-has-p (cdar alts) recs) (xa-air-m4b-tmpl-have-jit-alts-p (cdr alts) recs))))
 
-;; Return (routine-names aliases records), optionally binding the compact static alternatives.
-(def xa-air-m4b-tmpl-standalone-link-info (index compact-p)
+;; Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+(def xa-air-m4b-tmpl-standalone-link-info-alts (index alts)
   (let* ((li (xa-air-m4b-tmpl-link-info index 0 nil (map)))
-         (recs (at index 3))
-         (alts (xa-air-rt-standalone-jit-alts)))
+         (recs (at index 3)))
     (cond
       ((null li) nil)
-      ((not compact-p) (list (car li) (cdr li) recs))
+      ((null alts) (list (car li) (cdr li) recs))
       ((xa-air-m4b-tmpl-have-jit-alts-p alts recs)
        (let ((link (xa-air-rt-standalone-jit-aliases alts recs (cdr li))))
          (list (car li) (cdr link) (car link))))
       (t nil))))
+
+;; Return (routine-names aliases records), optionally binding the compact static alternatives.
+(def xa-air-m4b-tmpl-standalone-link-info (index compact-p)
+  (xa-air-m4b-tmpl-standalone-link-info-alts index (if compact-p (xa-air-rt-standalone-jit-alts) nil)))
 
 ;; Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
 (def xa-air-m4b-standalone-jit-stubs (alts rt-names acc)

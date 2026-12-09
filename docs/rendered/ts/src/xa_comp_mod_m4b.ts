@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 194 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 201 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -677,10 +677,7 @@ export function xaAirM4bMergeBclos(a: unknown, b: unknown): unknown {
   return xaAirM4bMergeBclosLoop(xaAppendFast(a, b), new Map(), null);
 }
 
-/**
- * Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
- * (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
- */
+/** Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program. */
 export function xaAirM4bStaticRtRoots(): unknown {
   return [
     "rt_gc_run",
@@ -705,14 +702,11 @@ export function xaAirM4bStaticRtRoots(): unknown {
     "rt_w1s_str_from_cstr",
     "rt_b_cons",
     "rt_b_reverse",
-    "rt_cstr_to_num",
-    "rt_b_f64",
     "rt_prim_oob",
     "rt_sb_stack_err",
     "rt_alloc",
     "rt_alloc_slow",
     "rt_rem_slot",
-    "rt_w2p_alloc_vec_nil",
     "rt_cli_env_telemetry",
     "rt_print_profile"
   ];
@@ -724,6 +718,7 @@ export function xaAirM4bGenericCliRoots(): unknown {
     "rt_b_format_sexp",
     "rt_b_string_to_number",
     "rt_b_number_to_string",
+    "rt_cstr_to_num",
     "rt_b_parse_lisp",
     "rt_cli_args_list",
     "rt_b_car",
@@ -739,9 +734,8 @@ export function xaAirM4bGenericCliRoots(): unknown {
   ];
 }
 
-/** Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence. */
-export function xaAirM4bMainExportP(cmod: unknown): unknown {
-  const nm = "xa-cli-main";
+/** Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`. */
+export function xaAirM4bExportP(cmod: unknown, nm: unknown): unknown {
   return (
     al_truthy(xaSbHasP(nm, xaCmodXcmfuns(cmod)))
       ? (
@@ -760,6 +754,20 @@ export function xaAirM4bMainExportP(cmod: unknown): unknown {
   );
 }
 
+/** Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence. */
+export function xaAirM4bMainExportP(cmod: unknown): unknown {
+  return xaAirM4bExportP(cmod, "xa-cli-main");
+}
+
+/** True when `cmod` exports both `--compile-daemon` hooks (`xa-daemon-prefix` and `xa-daemon-compile`). */
+export function xaAirM4bDaemonExportP(cmod: unknown): unknown {
+  return (
+    al_truthy(xaAirM4bExportP(cmod, "xa-daemon-prefix"))
+      ? xaAirM4bExportP(cmod, "xa-daemon-compile")
+      : null
+  );
+}
+
 /** Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking. */
 export function xaAirM4bExtraRootsOpts(cmod: unknown, bcloRefs: unknown, bcloTbl: unknown, usesJitP: unknown): unknown {
   const base = xaAirM4bStaticRtRoots();
@@ -769,34 +777,15 @@ export function xaAirM4bExtraRootsOpts(cmod: unknown, bcloRefs: unknown, bcloTbl
       ? cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
       : r0a
   );
-  const r1 = ((xaCmodXcmbigord(cmod) === null) ? r0 : cons("rt_cstr_to_num", r0));
-  const r2 = (
-    (xaCmodXcmquos(cmod) === null)
-      ? r1
-      : cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1))))
-  );
-  return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, r2);
+  const __th_1 = ((xaCmodXcmbigord(cmod) === null) ? r0 : cons("rt_cstr_to_num", r0));
+  const __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), true, __th_1);
+  return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, __th_2);
 }
 
 /** True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`. */
 // local
 function xaRtShaniNeededP(rtNames: unknown): unknown {
-  return (
-    al_bool((!(xaSbHasP("rt_w1d_sha256_block", rtNames) === null))) ||
-    (
-      al_bool((!(xaSbHasP("rt_w1d_sha_update", rtNames) === null))) ||
-      (
-        al_bool((!(xaSbHasP("rt_sha256_raw", rtNames) === null))) ||
-        (
-          al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null))) ||
-          (
-            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames) === null))) ||
-            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) === null)))
-          )
-        )
-      )
-    )
-  );
+  return xaAirM4bRtShaniNeededP(rtNames);
 }
 
 /**
@@ -2329,10 +2318,37 @@ export function xaAirM4bParFusedChunk(task: unknown): unknown {
   }
 }
 
-/** Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs. */
-export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknown, chunksRev: unknown, jitP: unknown, bseen: unknown, bacc: unknown, rseen: unknown, racc: unknown, hasQuosP: unknown): unknown {
+/** Sum cons-cell counts of all static quote images (`>= xa-qs-min-cells` cells) in `(qid . qv)` list `quos`. */
+// local
+function xaAirM4bQsCellsSum(quos: unknown, acc: unknown): unknown {
+  if ((quos === null)) {
+    return acc;
+  } else {
+    const qv = tail(head(quos));
+    const n = (pairp(qv) ? xaQsCellsLoop([qv], 0n) : -1n);
+    return xaAirM4bQsCellsSum(tail(quos), ((n >= xaQsMinCells()) ? al_wrap((acc + n)) : acc));
+  }
+}
+
+/** Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots. */
+// local
+function xaAirM4bQsRoots(qsCells: unknown): unknown {
+  if ((qsCells <= 0n)) {
+    return null;
+  } else if ((qsCells >= 65536n)) {
+    return ["rt_w2s_qs_prefault", "rt_w2s_qs_pf_kick"];
+  } else {
+    return ["rt_w2s_qs_pf_kick"];
+  }
+}
+
+/**
+ * Unpack parallel fused M4b worker results into chunks while merging JIT flags, static quote cell totals, and
+ * deduplicated runtime refs (including exact bigint/quote initializer roots discovered per chunk).
+ */
+export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknown, chunksRev: unknown, jitP: unknown, bseen: unknown, bacc: unknown, rseen: unknown, racc: unknown, qsCells: unknown): unknown {
   if ((idx >= n)) {
-    return [xaAirListToVec(reverse(chunksRev)), jitP, reverse(bacc), racc, hasQuosP];
+    return [xaAirListToVec(reverse(chunksRev)), jitP, reverse(bacc), racc, qsCells];
   } else {
     const it = al_at(rawVec, idx);
     const pch = nth(0n, it);
@@ -2340,10 +2356,14 @@ export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknow
     const cbclos = nth(2n, it);
     const crefs = nth(3n, it);
     const njit = (al_truthy(jitP) ? jitP : cjit);
-    const nhq = (al_truthy(hasQuosP) ? hasQuosP : al_bool((!(nth(9n, pch) === null))));
+    const cquos = nth(9n, pch);
+    const nqs = (al_truthy(njit) ? qsCells : xaAirM4bQsCellsSum(cquos, qsCells));
+    const qrefs0 = ((al_truthy(njit) || (nth(8n, pch) === null)) ? null : ["rt_cstr_to_num"]);
+    const qrefs = (al_truthy(njit) ? null : xaAirRtScanQuosRoots(cquos, true, qrefs0));
+    const crefs1 = ((qrefs === null) ? crefs : xaRevPrepend(qrefs, crefs));
     const br = (al_truthy(njit) ? cons(bseen, bacc) : xaAirM4bDedupRefsLoop(cbclos, bseen, bacc));
-    const rr = (al_truthy(njit) ? cons(rseen, racc) : xaAirM4bDedupRefsLoop(crefs, rseen, racc));
-    return xaAirM4bUnpackFusedLoop(rawVec, al_wrap((idx + 1n)), n, cons(pch, chunksRev), njit, head(br), tail(br), head(rr), tail(rr), nhq);
+    const rr = (al_truthy(njit) ? cons(rseen, racc) : xaAirM4bDedupRefsLoop(crefs1, rseen, racc));
+    return xaAirM4bUnpackFusedLoop(rawVec, al_wrap((idx + 1n)), n, cons(pch, chunksRev), njit, head(br), tail(br), head(rr), tail(rr), nqs);
   }
 }
 
@@ -2361,7 +2381,7 @@ export function xaAirM4bSelectRtRaw(uRefs: unknown, cmod0b: unknown, usesJitP: u
  * selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
  */
 export function xaAirM4bSelectRtRawIndexed(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, bcloTbl: unknown, index: unknown): unknown {
-  return xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, null, al_bool((!al_truthy(xaCmodO2P(cmod0b)))));
+  return xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, null, true);
 }
 
 /** Select the runtime using the fused wave's preparation `prep` when available. */
@@ -2373,28 +2393,35 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
       return xaAirRtFullRawAndLblMap();
     }
   } else {
-    const linkMode = (al_truthy(compactP) ? sym("compact") : true);
     const er0 = xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null);
-    const extraRoots = (
-      al_truthy(hasQuosP)
-        ? cons(
-          "rt_w2s_qs_prefault",
-          cons(
-            "rt_w2s_qs_pf_kick",
-            cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
-          )
-        )
-        : er0
+    const er1 = (
+      al_truthy(compactP)
+        ? er0
+        : cons("rt_cstr_to_num", cons("rt_b_f64", cons("rt_w2p_alloc_vec_nil", er0)))
     );
+    const extraRoots = (pairp(hasQuosP) ? xaRevPrepend(hasQuosP, er1) : ((hasQuosP === null) ? er1 : cons(
+      "rt_w2s_qs_prefault",
+      cons(
+        "rt_w2s_qs_pf_kick",
+        cons(
+          "rt_w2p_alloc_vec_nil",
+          cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er1))))
+        )
+      )
+    )));
     const roots = (
       al_truthy(xaAirM4bMainExportP(cmod0b))
         ? extraRoots
         : xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots, compactP)
     );
+    const daemonP = xaAirM4bDaemonExportP(cmod0b);
+    const alts = (al_truthy(compactP) ? xaAirRtCompactElfAlts(uRefs, roots, daemonP) : null);
+    const parP = al_or(xaAirRtRefsUseParP(uRefs), () => xaAirRtRefsUseParP(roots));
+    const linkMode = (al_truthy(compactP) ? cons(sym("compact"), alts) : true);
     const fast = (
       ((index === null) || al_truthy(xaCmodSandboxP(cmod0b)))
         ? null
-        : xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP)
+        : xaAirM4bSelectRtTmplAlts(index, uRefs, roots, bcloTbl, prep, compactP, alts, parP)
     );
     if ((!(fast === null))) {
       return fast;
@@ -2418,36 +2445,25 @@ export function xaAirM4bSelectRtRawPrep(uRefs: unknown, cmod0b: unknown, usesJit
   }
 }
 
-/**
- * Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
- * by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
- * lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
- * (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
- * and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
- * its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
- * wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
- * holds (per-record-closure-lists) for the closure merge.
- */
-export function xaAirM4bSelectRtTmpl(index: unknown, uRefs: unknown, roots: unknown, bcloTbl: unknown, prep: unknown, compactP: unknown): unknown {
-  const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
+/** Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`. */
+// local
+function xaAirM4bSelectRtTmplAlts(index: unknown, uRefs: unknown, roots: unknown, bcloTbl: unknown, prep: unknown, compactP: unknown, alts: unknown, parP: unknown): unknown {
+  const li = xaAirM4bTmplStandaloneLinkInfoAlts(index, alts);
   if ((li === null)) {
     return null;
   } else {
     const rnames = head(li);
     const recs = nth(2n, li);
     const wl0 = xaAirM4bTmplErrRoots(rnames, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(roots, uRefs)));
-    const v0 = xaAirM4bTmplReach(
-      wl0,
-      (
-        ((prep === null) || (al_at(prep, 4n) === null) || (!(al_eq(compactP, al_at(prep, 7n)))))
-          ? new Map()
-          : al_at(prep, 4n)
-      ),
-      recs,
-      head(tail(li)),
-      bcloTbl,
-      index
+    const seed = (
+      ((!(prep === null)) &&
+        (!(al_at(prep, 4n) === null)) &&
+        al_eq(compactP, al_at(prep, 7n)) &&
+        (!al_truthy(parP)))
+        ? al_at(prep, 4n)
+        : new Map()
     );
+    const v0 = xaAirM4bTmplReach(wl0, seed, recs, head(tail(li)), bcloTbl, index);
     const v1 = (
       ((!(v0 === null)) &&
         al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", v0)) &&
@@ -2474,10 +2490,15 @@ export function xaAirM4bSelectRtTmpl(index: unknown, uRefs: unknown, roots: unkn
   }
 }
 
+/** Template-only runtime selection for a static x86-64 compile using the default standalone JIT alias set. */
+export function xaAirM4bSelectRtTmpl(index: unknown, uRefs: unknown, roots: unknown, bcloTbl: unknown, prep: unknown, compactP: unknown): unknown {
+  return xaAirM4bSelectRtTmplAlts(index, uRefs, roots, bcloTbl, prep, compactP, (al_truthy(compactP) ? xaAirRtStandaloneJitAlts() : null), true);
+}
+
 /**
  * M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
  * stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
- * collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+ * collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms cli-main-p rt-kept).
  */
 export function xaAirM4bStage2RtFromRefs(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, jitNoteP: unknown, compactP: unknown): unknown {
   return xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, null, compactP);
@@ -2494,6 +2515,7 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
   const rtData = nth(0n, raw);
   const rtRforms = nth(1n, raw);
   const rtFnLblMap = nth(3n, raw);
+  const rtKept = (al_truthy(usesJitP) ? null : nth(4n, raw));
   const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0b) : null);
   const sst1a = (
     ((!(prep === null)) && (!al_truthy(jitNoteP)) && al_equal(cliMainP, al_at(prep, 6n)))
@@ -2508,7 +2530,7 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
     al_truthy(usesJitP)
       ? xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304n, sst1a)
       : (() => {
-        const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
+        const stubs = xaAirM4bNonjitStubsIr(rtKept);
         if ((stubs === null)) {
           return sst1a;
         } else {
@@ -2529,7 +2551,12 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
     index
   );
   const cmod0d = nth(0n, rpr);
-  const sst2 = nth(1n, rpr);
+  const sst2a = nth(1n, rpr);
+  const sst2 = (
+    al_truthy(usesJitP)
+      ? sst2a
+      : [head(sst2a), xaM4bApplyZeroStubLbls(xaAirRtZeroStubAlts(), nth(1n, sst2a)), nth(2n, sst2a)]
+  );
   const bcloRefs = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : (pairp(nth(5n, raw)) ? xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromLists(nth(2n, rpr), head(nth(5n, raw)))) : xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2n, rpr), rtData, null, bcloTbl))));
   const jitSyms = (
     al_truthy(usesJitP)
@@ -2540,7 +2567,7 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
       })()
       : null
   );
-  return [cmod0d, sst2, bcloRefs, jitSyms];
+  return [cmod0d, sst2, bcloRefs, jitSyms, cliMainP, rtKept];
 }
 
 /** Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1. */
@@ -2699,17 +2726,40 @@ export function xaAirM4bRequireVerified(res: unknown): unknown {
   }
 }
 
+/** Collect exact x86-64 initializer runtime roots required by AIR functions `lfuncs` and module data `mod-data`. */
+// local
+function xaAirM4bModInitRoots(lfuncs: unknown, modData: unknown): unknown {
+  return xaAirRtScanModDataRoots(
+    modData,
+    true,
+    (al_truthy(xaAirRtScanFnsImmfP(lfuncs)) ? ["rt_b_f64"] : null)
+  );
+}
+
+/** Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts). */
+// local
+function xaAirM4bRtDataForLive(bcloRefs: unknown, jitSyms: unknown, usesJitP: unknown, sst: unknown, udata: unknown): unknown {
+  const live = (
+    al_truthy(usesJitP)
+      ? null
+      : xaAirM4bCollectUdataLbls(udata, xaAirM4bCollectCodeaccLbls(nth(2n, sst), new Map()))
+  );
+  return xaAirM4bRtDataShaken(bcloRefs, jitSyms, live);
+}
+
 /**
  * M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
  * compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
  */
 export function xaAirM4bStage2RtOpts(lmod: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, jitNoteP: unknown): unknown {
-  const uRefs = (
+  const lfuncs = ((al_truthy(usesJitP) || (lmod === null)) ? null : xaAirModFuncs(lmod));
+  const uRefs = ((lfuncs === null) ? null : xaAirRtShakeScanModFns(lfuncs, null));
+  const qRoots = (
     (al_truthy(usesJitP) || (lmod === null))
       ? null
-      : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
+      : xaAirM4bModInitRoots(lfuncs, xaAirModData(lmod))
   );
-  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, null, jitNoteP, al_bool((!al_truthy(xaCmodO2P(cmod0b)))));
+  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, qRoots, jitNoteP, true);
 }
 
 /**
@@ -3330,8 +3380,9 @@ export function xaAirM4bRtPrepIndex(task: unknown, index: unknown): unknown {
   const cliMainP = nth(2n, task);
   const bcloTbl = xaAirRtBcloTable();
   const pal = xaAirRtPalData();
-  const compactP = al_bool((!(al_truthy(nth(3n, task)))));
-  const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
+  const compactP = true;
+  const prepAlts = cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), xaAirRtStandaloneJitAlts());
+  const li = xaAirM4bTmplStandaloneLinkInfoAlts(index, prepAlts);
   return [
     xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(xaElfCodeOff(), null)),
     xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, null),
@@ -3543,7 +3594,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
     const rawVec = head(wave);
     const prep = tail(wave);
     const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
-    const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, null);
+    const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, 0n);
     const unp = (
       (topRaw === null)
         ? unp0
@@ -3560,7 +3611,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
     const jitChunks = nth(1n, unp);
     const chunkBclos = nth(2n, unp);
     const uRefs = nth(3n, unp);
-    const hasQuosP = nth(4n, unp);
+    const qsRoots = xaAirM4bQsRoots(nth(4n, unp));
     const mdBclos = (al_truthy(jitChunks) ? null : al_at(prep, 3n));
     const cmodBclos = (al_truthy(jitChunks) ? null : cmodBclos0);
     const bcloRefs0 = (
@@ -3571,7 +3622,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
     const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
     const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
     const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
-    const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, al_bool((!al_truthy(xaCmodO2P(cmodRt0)))));
+    const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, qsRoots, jitNoteP, prep, true);
     const cmod0d = nth(0n, s2);
     const sst2 = nth(1n, s2);
     const bcloRefs = nth(2n, s2);
@@ -3612,8 +3663,8 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
         ? bcloRefs
         : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
     );
-    const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
     const udata = xaAirM4bUserDataQs(modf, tail(iq));
+    const rtdata = xaAirM4bRtDataForLive(bcloRefsF, jitSyms, usesJitP, sstf, udata);
     return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
   }
 }
@@ -3914,7 +3965,7 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
         const rawVec = head(wave);
         const prep = tail(wave);
         const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
-        const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, null);
+        const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, 0n);
         const unp = (
           (topRaw === null)
             ? unp0
@@ -3931,13 +3982,13 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
         const jitChunks = nth(1n, unp);
         const chunkBclos = nth(2n, unp);
         const uRefs = nth(3n, unp);
-        const hasQuosP = nth(4n, unp);
+        const qsRoots = xaAirM4bQsRoots(nth(4n, unp));
         const cmodBclos = (al_truthy(jitChunks) ? null : al_at(prep, 2n));
         const bcloRefs0 = (al_truthy(jitChunks) ? null : xaAirM4bMergeBclos(chunkBclos, cmodBclos));
         const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
         const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
         const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
-        const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, al_bool((!al_truthy(xaCmodO2P(cmodRt0)))));
+        const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, qsRoots, jitNoteP, prep, true);
         const cmod0d = nth(0n, s2);
         const sst2 = nth(1n, s2);
         const bcloRefs = nth(2n, s2);
@@ -3978,8 +4029,8 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
             ? bcloRefs
             : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
         );
-        const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
         const udata = xaAirM4bUserDataQs(modf, tail(iq));
+        const rtdata = xaAirM4bRtDataForLive(bcloRefsF, jitSyms, usesJitP, sstf, udata);
         return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
       }
     }
@@ -4060,8 +4111,8 @@ export function xaAirM4bFinishHmodIr(cmod0: unknown, topFn: unknown, prof: unkno
       ? bcloRefs
       : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
   );
-  const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
   const udata = xaBuildUserDataPooled(modf);
+  const rtdata = xaAirM4bRtDataForLive(bcloRefsF, jitSyms, usesJitP, sstf, udata);
   return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
 }
 
@@ -4250,7 +4301,8 @@ export function xaDumpAirM4bImageTo(forms: unknown, elfPath: unknown, dumpPath: 
   const bcloTbl = xaAirRtBcloTable();
   const index = xaCompTmplIndex(xaAirM4bTmplTexts());
   const uRefs = xaAirRtShakeScanModFns(lfuncs, null);
-  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, null, bcloRefs0, null, bcloTbl, index, null, al_bool((!al_truthy(o2))));
+  const qRoots = xaAirM4bModInitRoots(lfuncs, modData);
+  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, null, bcloRefs0, qRoots, bcloTbl, index, null, true);
   const cliMainP = xaAirM4bMainExportP(cmod0b);
   const trampIr = xaAirM4bTrampolineIrOpts(cliMainP);
   const stubIr = xaAirM4bNonjitStubsIr(nth(4n, raw));
@@ -4268,12 +4320,14 @@ export function xaDumpAirM4bImageTo(forms: unknown, elfPath: unknown, dumpPath: 
     sst1,
     index
   );
+  const sst2a = nth(1n, rpr);
+  const sst2 = [head(sst2a), xaM4bApplyZeroStubLbls(xaAirRtZeroStubAlts(), nth(1n, sst2a)), nth(2n, sst2a)];
   const bcloRefs = (
     pairp(nth(5n, raw))
       ? xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromLists(nth(2n, rpr), head(nth(5n, raw))))
       : xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2n, rpr), nth(0n, raw), null, bcloTbl))
   );
-  const ipr3 = xaAirM4bStage3VerifiedIrs(lfuncs, fnLblMap, dataMap, nth(0n, rpr), topFn, nth(1n, rpr));
+  const ipr3 = xaAirM4bStage3VerifiedIrs(lfuncs, fnLblMap, dataMap, nth(0n, rpr), topFn, sst2);
   const modf = nth(0n, ipr3);
   const sstf = nth(1n, ipr3);
   const userIrs = nth(2n, ipr3);
@@ -4293,8 +4347,8 @@ export function xaDumpAirM4bImageTo(forms: unknown, elfPath: unknown, dumpPath: 
     new Map()
   );
   const bcloRefsF = xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf));
-  const rtdata = xaAirM4bRtDataOpts(bcloRefsF, null);
   const udata = xaBuildUserDataPooled(modf);
+  const rtdata = xaAirM4bRtDataForLive(bcloRefsF, null, null, sstf, udata);
   const bsssize = 0n;
   const parts = xaStreamFinishElfParts(sstf, rtdata, udata, bsssize, null);
   const elfBytes = xaChunksToBytes(tail(al_at(parts, 0n)));
