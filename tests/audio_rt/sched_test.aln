@@ -100,6 +100,23 @@
                      (sc/program-io-in rp) (sc/program-io-out rp) (sc/program-ring rp)
                      (sc/program-event-stage rp) (sc/program-stats rp) (sc/program-sched rp)
                      (sc/program-block-bufs rp)))
+         ;; Negative and +Inf stab-limit must be rejected by param-violations.
+         (bad-negsl (sc/make-program k0 (sc/program-layout rp) 0
+                      (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t -1.0)
+                            (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0))
+                      (sc/program-tables rp) (sc/program-banks rp) (sc/program-delays rp)
+                      (sc/program-step-wires rp) (sc/program-out-wires rp) (sc/program-resets rp)
+                      (sc/program-consts rp) nil (sc/program-io-in rp) (sc/program-io-out rp)
+                      (sc/program-ring rp) (sc/program-event-stage rp) (sc/program-stats rp)
+                      (sc/program-sched rp) (sc/program-block-bufs rp)))
+         (bad-infsl (sc/make-program k0 (sc/program-layout rp) 0
+                      (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t (f64/ 1.0 0.0))
+                            (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0))
+                      (sc/program-tables rp) (sc/program-banks rp) (sc/program-delays rp)
+                      (sc/program-step-wires rp) (sc/program-out-wires rp) (sc/program-resets rp)
+                      (sc/program-consts rp) nil (sc/program-io-in rp) (sc/program-io-out rp)
+                      (sc/program-ring rp) (sc/program-event-stage rp) (sc/program-stats rp)
+                      (sc/program-sched rp) (sc/program-block-bufs rp)))
          ;; Zero max_frames (negative fixture of section 8.2).
          (bad-mf (sc/make-program (ir/make-kernel "bad" 0 1 1 (list 48000) 4 8 4 nil 1000
                                                   (ir/kernel-regions k0) (ir/kernel-steps k0))
@@ -113,6 +130,8 @@
          (null (sc/program-violations gm-u))
          (null (sc/program-violations rp))
          (not (null (sc/program-violations bad-stab-p)))
+         (not (null (sc/program-violations bad-negsl)))
+         (not (null (sc/program-violations bad-infsl)))
          (not (null (sc/program-violations bad-bank)))
          (not (null (sc/program-violations bad-wire)))
          (not (null (sc/program-violations bad-mf))))))

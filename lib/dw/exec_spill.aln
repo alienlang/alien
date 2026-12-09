@@ -185,6 +185,24 @@
       (let ((_u (xa-try (lambda () (sys-unlink (car ps))))))
         (unlink-all-lp (cdr ps)))))
 
+  ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hex byte.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Encode raw bytes into lowercase hex inside a strbuf.
+  (def- hex-push-lp ((sb !strbuf) (raw str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((b (byte raw i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-push-lp s2 raw (fx+ i 1) n))))
+
+  ;; Generate an unpredictable 128-bit OS-CSPRNG hex nonce for exclusive spill filenames.
+  (def- spill-nonce () -> str !fs-ro
+    (let ((raw (sys-random-bytes 16)))
+      (strbuf-to-str (hex-push-lp (strbuf-new 32) raw 0 16))))
+
   ;; ---------------------------------------------------------------------------
   ;; 2. External Disk-Spilling Grace Hash-Join (`dw-spill-grace-hash-join-i64-f64`)
   ;; ---------------------------------------------------------------------------
@@ -388,7 +406,7 @@
                 (rcnts (count-parts-lp rkeys 0 rn (fx- n-parts 1) (i64-vec-make n-parts 0))))
            (if (not (and (check-part-caps-lp lcnts 0 n-parts) (check-part-caps-lp rcnts 0 n-parts)))
              (res/Err (s/DwErrValueTooLarge "grace-hash-join: skewed partition exceeds 4,194,302-row spill cap"))
-             (let ((nonce (str (fxand (fx* (fxxor (sys-time-ns) (fx+ ln rn)) 1140071481932319847) 1073741823))))
+             (let ((nonce (spill-nonce)))
                (match (spill-side-lp crc-tbl spill-dir nonce "L" lkeys lvals lcnts 0 n-parts (pvec-empty) nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok lres)
@@ -562,7 +580,7 @@
          (res/Err (s/DwErrInvalidArg "spill-merge-sort: keys must be 61-bit fixnums")))
         (t
          (let* ((crc-tbl (fmt/dw-crc32c-make-table))
-                (nonce (str (fxand (fx* (fxxor (sys-time-ns) n) 1140071481932319847) 1073741823))))
+                (nonce (spill-nonce)))
            (match (spill-runs-lp crc-tbl spill-dir nonce keys 0 n run-rows 0 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok paths)
@@ -624,7 +642,7 @@
                 (cnts (count-parts-lp keys 0 n (fx- n-parts 1) (i64-vec-make n-parts 0))))
            (if (not (check-part-caps-lp cnts 0 n-parts))
              (res/Err (s/DwErrValueTooLarge "spill-hash-agg: skewed partition exceeds spill cap"))
-             (let ((nonce (str (fxand (fx* (fxxor (sys-time-ns) n) 1140071481932319847) 1073741823))))
+             (let ((nonce (spill-nonce)))
                (match (spill-side-lp crc-tbl spill-dir nonce "A" keys vals cnts 0 n-parts (pvec-empty) nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok sres)
@@ -847,11 +865,11 @@
       ((or (not (pow2-p n-parts)) (fx< n-parts 2) (fx> n-parts 64))
        (res/Err (s/DwErrInvalidArg "stream-hash-agg: n-parts must be power of 2 in 2..64")))
       (t
-       (let ((in-fd (fd-open in-path 0 0)))
+       (let* ((nonce (spill-nonce))
+              (in-fd (fd-open in-path 0 0)))
          (if (fx< in-fd 0)
            (res/Err (s/DwErrNotFound (cat "stream-hash-agg: cannot open input: " in-path)))
-           (let* ((crc-tbl (fmt/dw-crc32c-make-table))
-                  (nonce (str (fxand (fx* (sys-time-ns) 1140071481932319847) 1073741823))))
+           (let ((crc-tbl (fmt/dw-crc32c-make-table)))
              (match (open-part-fds-lp spill-dir nonce "SA" 0 n-parts (i64-vec-make n-parts -1) (i64-vec-make n-parts 0) (pvec-empty))
                ((res/Err e) (progn (xa-try (lambda () (fd-close in-fd))) (res/Err e)))
                ((res/Ok t3)
@@ -892,13 +910,13 @@
       ((or (not (pow2-p n-parts)) (fx< n-parts 2) (fx> n-parts 64))
        (res/Err (s/DwErrInvalidArg "stream-grace-join: n-parts must be power of 2 in 2..64")))
       (t
-       (let ((lfd (fd-open left-path 0 0)) (rfd (fd-open right-path 0 0)))
+       (let* ((nonce (spill-nonce))
+              (lfd (fd-open left-path 0 0)) (rfd (fd-open right-path 0 0)))
          (if (or (fx< lfd 0) (fx< rfd 0))
            (progn (if (fx>= lfd 0) (xa-try (lambda () (fd-close lfd))) nil)
                   (if (fx>= rfd 0) (xa-try (lambda () (fd-close rfd))) nil)
                   (res/Err (s/DwErrNotFound "stream-grace-join: cannot open input file")))
-           (let* ((crc-tbl (fmt/dw-crc32c-make-table))
-                  (nonce (str (fxand (fx* (sys-time-ns) 1140071481932319847) 1073741823))))
+           (let ((crc-tbl (fmt/dw-crc32c-make-table)))
              (match (open-part-fds-lp spill-dir nonce "SL" 0 n-parts (i64-vec-make n-parts -1) (i64-vec-make n-parts 0) (pvec-empty))
                ((res/Err e) (progn (xa-try (lambda () (fd-close lfd))) (xa-try (lambda () (fd-close rfd))) (res/Err e)))
                ((res/Ok lt3)

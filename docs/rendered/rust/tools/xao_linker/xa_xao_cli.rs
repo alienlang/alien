@@ -2557,11 +2557,25 @@ pub fn xal_st_xif_resolution(comp: String) -> Val {
                                                                                             "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
                                                                                             "(import m2 :as m2) (def main () -> i64 (m2/g))"
                                                                                         ], "42", None),
-                                                                                        || xal_st_xif_build(comp, "private defmacro with unqualified cross-unit import", vec![
-                                                                                            "(module m1 (export f) (def f () -> i64 40))",
-                                                                                            "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
-                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
-                                                                                        ], "42", None)
+                                                                                        || al_or(
+                                                                                            xal_st_xif_build(comp, "private defmacro with unqualified cross-unit import", vec![
+                                                                                                "(module m1 (export f) (def f () -> i64 40))",
+                                                                                                "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                                                                                                "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                            ], "42", None),
+                                                                                            || al_or(
+                                                                                                xal_st_xif_build(comp, "private defmacro calling imported sibling pure helper", vec![
+                                                                                                    "(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))",
+                                                                                                    "(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))",
+                                                                                                    "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                                ], "42", None),
+                                                                                                || xal_st_xif_build(comp, "chained private-macro helper called by needed sibling private macro", vec![
+                                                                                                    "(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))",
+                                                                                                    "(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))",
+                                                                                                    "(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))"
+                                                                                                ], "42", None)
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
