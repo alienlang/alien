@@ -3723,20 +3723,23 @@
          (cosmo (if (or all-p (equal section "cosmo_star")) (run-cosmo-star repo alien tmp turbo) turbo)))
     (if (or all-p (equal section "gnss_nav")) (run-gnss-nav repo alien tmp cosmo) cosmo)))
 
-;; Counts the displayed package headings, grouped classical modules, and scripting table entries.
-(def- catalog-count (lines apps scripts)
+;; Counts the displayed package headings, grouped classical modules, and scripting extension bullet entries.
+(def- catalog-count (lines apps scripts in-scripts)
   (if (null lines) (cons apps scripts)
     (let ((line (car lines)))
-      (cond ((s/starts-with line "### `") (catalog-count (cdr lines) (fx+ apps 1) scripts))
+      (cond ((s/starts-with line "### `") (catalog-count (cdr lines) (fx+ apps 1) scripts nil))
         ((s/starts-with line "## Classical Statistics, Optimization, and Tree ML")
-         (catalog-count (cdr lines) (fx+ apps (fx- (len (s/split-str line "[`")) 1)) scripts))
-        ((and (s/starts-with line "| `") (s/contains line ".aln`](")) (catalog-count (cdr lines) apps (fx+ scripts 1)))
-        (t (catalog-count (cdr lines) apps scripts))))))
+         (catalog-count (cdr lines) (fx+ apps (fx- (len (s/split-str line "[`")) 1)) scripts nil))
+        ((s/starts-with line "## Scripting Extensions") (catalog-count (cdr lines) apps scripts t))
+        ((s/starts-with line "## ") (catalog-count (cdr lines) apps scripts nil))
+        ((and in-scripts (s/starts-with line "  - **File:** [`") (s/contains line ".aln`]("))
+         (catalog-count (cdr lines) apps (fx+ scripts 1) t))
+        (t (catalog-count (cdr lines) apps scripts in-scripts))))))
 
 ;; Keeps the library README summary synchronized with its documented package catalog.
 (def- run-catalog-count (repo-dir tally) (!io !fs-ro)
   (let* ((lines (s/split-lines (read-file (sh/path-join repo-dir "lib/README.md"))))
-         (counts (catalog-count lines 0 0))
+         (counts (catalog-count lines 0 0 nil))
          (expected (cat "(" (str (fx+ (car counts) (cdr counts))) " documented package entries: "
                         (str (car counts)) " packages below"))
          (scripts (cat "plus " (str (cdr counts)) " scripting modules"))
