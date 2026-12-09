@@ -521,7 +521,7 @@ func xalUnitNeedsMexpP(src any, pmset any) any {
 func xalXmePathNarrow(cacheDir string, compKey string, idx int64, srcSha string, typesSha string, macSha string, modsSha string) string {
 	return xalPathJoin(
 		cacheDir,
-		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme5", alStr(idx), srcSha, typesSha, macSha, modsSha}), ".xme"),
+		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme6", alStr(idx), srcSha, typesSha, macSha, modsSha}), ".xme"),
 	)
 }
 
@@ -793,7 +793,7 @@ func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrli
 
 // Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 func xalUprePath(cacheDir string, compKey string, idx int64, srcSha string, mayMac bool) string {
-	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu3", alStr(idx), srcSha} }; return []any{compKey, "xpu3", srcSha} }()
+	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu4", alStr(idx), srcSha} }; return []any{compKey, "xpu4", srcSha} }()
 	return xalPathJoin(cacheDir, alCat("xpu_", xalSha256MultiHex(parts), ".xpu"))
 }
 
@@ -1002,7 +1002,7 @@ func xalUprePutModPubs(ms any, pubSet any) any {
 	}
 }
 
-// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 func xalUprePutModExps(mnm string, exps any, pubSet any) any {
 	if (!pairp(exps)) {
 		return pubSet
@@ -1010,7 +1010,14 @@ func xalUprePutModExps(mnm string, exps any, pubSet any) any {
 		return xalUprePutModExps(
 			mnm,
 			alTail(exps),
-			func() any { if stringp(alHead(exps)) { return alPut(pubSet, alCat(mnm, "/", stringDowncase(alHead(exps))), true) }; return pubSet }(),
+			func() any {
+				if stringp(alHead(exps)) {
+					q := alCat(mnm, "/", stringDowncase(alHead(exps)))
+					return alPut(alPut(pubSet, q, true), alCat("@t:", q), true)
+				} else {
+					return pubSet
+				}
+			}(),
 		)
 	}
 }

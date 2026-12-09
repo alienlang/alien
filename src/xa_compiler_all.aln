@@ -324751,7 +324751,7 @@ SG U2 ^ !SG0 xA8w
            (fname (if (pairp fns) (xa-air-fn-name (car fns)) "xao_fn"))
            (opt1 (if preempt-p (xa-acr-inline-poll-x64 opt0 fname nil) opt0))
            (_ver (if preempt-p
-                   (let ((vr (xa-acr-verify-post-ra-cfg-norm fname opt1 jtbl-map nil)))
+                   (let ((vr (xa-acr-verify-post-ra-cfg-norm-pfx fname opt1 jtbl-map nil objid)))
                      (if (and (pairp vr) (car vr))
                        t
                        (error (cat "acr-compile: post-RA CFG verification failed in " fname))))
@@ -324951,7 +324951,7 @@ SG U2 ^ !SG0 xA8w
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))
          (cmod0c (xa-cmod-upd (nth 1 t-pl) :code nil))
-         (jtbl-map (if preempt-p (xa-acr-extract-jtbls (xa-cmod-xcmdata cmod0c) nil nil (map)) nil))
+         (jtbl-map (if preempt-p (xa-acr-extract-jtbls-pfx (xa-cmod-xcmdata cmod0c) nil nil (map) (cat objid "xjtbl_")) nil))
          (u-flat (if acr-mode
                    (xa-air-xao-x64-flatten-irs-acr u-irs (car f-sp) cmod0c objid preempt-p jtbl-map nil 0)
                    (cons (xa-air-xao-x64-flatten-irs u-irs cmod0c nil) 0)))
@@ -325913,14 +325913,15 @@ SG U2 ^ !SG0 xA8w
     acc
     (xa-xif-def-triggers (cdr defs) (cons (string-downcase (str (xa-def-hdr-name (nth 1 (car defs))))) acc))))
 
-;; Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+;; Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 (def xa-xif-mod-triggers (forms seen acc)
   (if (null forms)
     (cons seen acc)
     (let ((f (car forms)))
       (if (and (pairp f)
             (symbolp (car f))
-            (equal (string-downcase (str (car f))) "module")
+            (let ((hn (string-downcase (str (car f)))))
+              (or (equal hn "module") (equal hn "__xa_mod_meta")))
             (pairp (cdr f)))
         (let ((mp (string-downcase (str (nth 1 f)))))
           (if (null (xa-avl-get mp seen))
@@ -326064,8 +326065,8 @@ SG U2 ^ !SG0 xA8w
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !try)
-  (let* ((tp0 (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
-         (forms0b (xa-nt-desugar-forms (car tp0)))
+  (let* ((tp0 (if xme-p (xa-mod-xao-xme-meta forms0) (list forms0 nil nil)))
+         (forms0b (xa-nt-desugar-forms (nth 0 tp0)))
          (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
          (has-mac (xa-umac-has-defmacro-p forms0b))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0b)))
@@ -326074,10 +326075,12 @@ SG U2 ^ !SG0 xA8w
                     (has-mod (xa-xif-expand-mod-forms forms0b ifm partial))
                     (t forms0b)))
          (uif (if (xa-mod-has-forms-p forms0b) (xa-mod-unit-iface forms0b ifm) (cons nil nil)))
-         (mod-metas (car uif))
-         (privmap (if (null (cdr tp0))
+         (xme-mods (nth 2 tp0))
+         (mod-metas (if (null xme-mods) (car uif) (xa-append-fast (car uif) xme-mods)))
+         (xme-priv (nth 1 tp0))
+         (privmap (if (null xme-priv)
                     (cdr uif)
-                    (xa-mod-priv-union (xa-avl-keys-stk (list (cdr tp0)) nil) (cdr tp0) (cdr uif))))
+                    (xa-mod-priv-union (xa-avl-keys-stk (list xme-priv) nil) xme-priv (cdr uif))))
          (tares (xa-ta-xif-expand-if mforms0 ifm))
          (mforms (car tares))
          (tmetas (cdr tares))
@@ -326141,7 +326144,7 @@ SG U2 ^ !SG0 xA8w
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
          (trigs0 (xa-tgx-trigger-names tgen
                    (xa-trm-form-triggers mforms (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil)))))
-         (mtrig (xa-xif-mod-triggers forms0b nil trigs0))
+         (mtrig (xa-xif-mod-triggers (if (null xme-mods) forms0b (xa-append-fast forms0b xme-mods)) nil trigs0))
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
          (mlines (xa-xif-meta-lines metas nil)))
@@ -327448,18 +327451,20 @@ SG U2 ^ !SG0 xA8w
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
                     (sn (nth 0 hinfo))
                     (fields (xa-mac-struct-fields-in-with f nil (xa-str-list-to-avl (nth 2 hinfo) nil))))
-               (->> (xa-avl-put sn t (xa-avl-put (cat "make-" sn) t (xa-avl-put (cat sn "-p") t acc)))
+               (->> (xa-avl-put (cat "@t:" sn) t (xa-avl-put sn t (xa-avl-put (cat "make-" sn) t (xa-avl-put (cat sn "-p") t acc))))
                  (xa-umac-add-struct-ops sn fields t)
                  (xa-xao-collect-pub-defs (cdr forms)))))
             ((and (equal hn "data") (>= (xa-list-len f) 3)
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
              (let ((tn (nth 0 (xa-parse-type-hdr (nth 1 f) "Data error"))))
-               (->> (xa-avl-put tn t (xa-avl-put (cat tn "-p") t acc))
+               (->> (xa-avl-put (cat "@t:" tn) t (xa-avl-put tn t (xa-avl-put (cat tn "-p") t acc)))
                  (xa-umac-add-data-ops (cdr (cdr f)) t)
+                 (xa-xao-add-data-type-tags (cdr (cdr f)))
                  (xa-xao-collect-pub-defs (cdr forms)))))
             ((and (equal hn "type") (equal (xa-list-len f) 3)
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
-             (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error")) t acc)))
+             (let ((tn (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error"))))
+               (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (cat "@t:" tn) t (xa-avl-put tn t acc)))))
             (t (xa-xao-collect-pub-defs (cdr forms) acc))))
         (xa-xao-collect-pub-defs (cdr forms) acc)))))
 
@@ -327477,7 +327482,7 @@ SG U2 ^ !SG0 xA8w
                        (xa-xao-special-form-p nm)))))
       (xa-xao-collect-todo-ext-refs (cdr todo) hmap tmap mmap (if skip acc (xa-avl-put nm t acc))))))
 
-;; Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+;; Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 (def xa-xao-collect-helpers-ext-refs (helpers hmap tmap mmap acc)
   (if (null helpers)
     (if (null acc) nil (xa-avl-keys-stk (list acc) nil))
@@ -327487,9 +327492,10 @@ SG U2 ^ !SG0 xA8w
            (hbody (if is-def (nth 4 (xa-split-defun-sig (cdr (cdr (cdr hf))))) nil))
            (hlex (if is-def (xa-umac-bind-ps-avl (nth 2 hf) nil) nil))
            (hsyms0 (if is-def (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-umac-push-lex-list hbody hlex nil) nil) nil) nil))
-           (hsyms (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0)))
-      (xa-xao-collect-helpers-ext-refs (cdr helpers) hmap tmap mmap
-        (xa-xao-collect-todo-ext-refs hsyms hmap tmap mmap acc)))))
+           (hsyms (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0))
+           (acc1 (xa-xao-collect-todo-ext-refs hsyms hmap tmap mmap acc))
+           (acc2 (if is-def (xa-xao-put-type-ext-syms (xa-umac-all-syms-loop (list hbody) nil) hmap tmap acc1) acc1)))
+      (xa-xao-collect-helpers-ext-refs (cdr helpers) hmap tmap mmap acc2))))
 
 ;; Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
 ;; for incremental per-unit prelude assembly in `alien-link`.
@@ -327519,15 +327525,20 @@ SG U2 ^ !SG0 xA8w
               (hmap (nth 1 p2))
               (tmap (nth 2 p2))
               (pub-raw (cdr (nth 3 p2))))
+         ;; Module-private macros beside exported ones expand against the same prelude, so their references count too
+         ;; (only units with `(module ...)` forms can hold them, and only those module-expand cleanly in isolation).
          (cond
-           ((null tmacs0) (list (list 'xao-unit-pre types mods nil nil nil pub-defs nil)))
+           ((null tmacs0)
+            (list (list 'xao-unit-pre types mods nil nil nil pub-defs (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil))))
            ((not (null (xa-xao-macgen-set tmacs0 nil))) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
            (t
             (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
                    (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
                    (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
-                   (ext0 (xa-xao-collect-todo-ext-refs todo0 hmap tmap mmap0 nil))
-                   (ext-refs (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0))
+                   (ext0 (xa-xao-collect-mac-type-ext-refs tmacs0 hmap tmap
+                           (xa-xao-collect-todo-ext-refs todo0 hmap tmap mmap0 nil)))
+                   (ext-refs (xa-append-fast (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0)
+                               (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil)))
                    (pal (xa-xao-collect-pub-aliases helpers0 pub-raw nil nil))
                    (items (xa-xao-wrap-pre-items (xa-append-fast helpers0 tmacs0) nil)))
               (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs))))))))))
@@ -330360,15 +330371,19 @@ SG U2 ^ !SG0 xA8w
           (xa-xao-prescan-mods (cdr units) (car mr) (cdr mr)))
         (xa-xao-prescan-mods (cdr units) seen acc)))))
 
-;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-(def xa-xao-other-mods-for-unit (forms all-mods acc)
+;; Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+(def xa-xao-other-mod-metas (forms all-mods acc)
   (if (null all-mods)
-    (xa-mod-ifm-mods (reverse acc) nil)
+    (reverse acc)
     (let* ((m (car all-mods))
            (mnm (string-downcase (nth 1 m))))
       (if (xa-xao-unit-defines-mod-p forms mnm)
-        (xa-xao-other-mods-for-unit forms (cdr all-mods) acc)
-        (xa-xao-other-mods-for-unit forms (cdr all-mods) (cons m acc))))))
+        (xa-xao-other-mod-metas forms (cdr all-mods) acc)
+        (xa-xao-other-mod-metas forms (cdr all-mods) (cons m acc))))))
+
+;; Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+(def xa-xao-other-mods-for-unit (forms all-mods acc)
+  (xa-mod-ifm-mods (xa-xao-other-mod-metas forms all-mods acc) nil))
 
 ;; Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
 (def xa-xao-unit-defines-mod-p (forms mnm)
@@ -330625,7 +330640,8 @@ SG U2 ^ !SG0 xA8w
       (let* ((mmap (xa-xao-index-mac-map pmacs nil))
              (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
              (helpers (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
-             (ext0 (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil))
+             (ext0 (xa-xao-collect-mac-type-ext-refs pmacs hmap tmap
+                     (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil)))
              (ext-refs (xa-xao-collect-helpers-ext-refs helpers hmap tmap mmap ext0))
              (need-full (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0)))))
         (cons ext-refs need-full)))))
@@ -330766,9 +330782,14 @@ SG U2 ^ !SG0 xA8w
             (let ((mhit (xa-avl-get nm mmap)))
               (if (and (not (null mhit)) (null (xa-avl-get nm mseen)))
                 (let* ((mf (cdr mhit))
-                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil)))
-                  (xa-xao-reach-all (xa-rev-prepend msyms rem) hmap tmap mmap
-                    (cons (xa-avl-put nm t vvis) vemit) tseen (xa-avl-put nm t mseen) facc))
+                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil))
+                       (dhit (xa-avl-get nm hmap))
+                       (is-data (and (not (null dhit)) (pairp (cdr dhit)) (pairp (cdr (cdr dhit)))
+                                     (symbolp (car (cdr (cdr dhit))))
+                                     (equal (string-downcase (str (car (cdr (cdr dhit))))) "data")))
+                       (todo1 (xa-rev-prepend msyms rem)))
+                  (xa-xao-reach-all (if is-data (cons it todo1) todo1) hmap tmap mmap
+                    (if is-data vseen (cons (xa-avl-put nm t vvis) vemit)) tseen (xa-avl-put nm t mseen) facc))
                 (let ((hit (xa-avl-get nm hmap)))
                   (if (null hit)
                     (xa-xao-reach-all rem hmap tmap mmap (cons (xa-avl-put nm t vvis) vemit) tseen mseen facc)
@@ -331270,7 +331291,8 @@ SG U2 ^ !SG0 xA8w
          (_chk3p (xa-umac-chk-no-xam-in pitems t))
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
-         (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit uforms outer-mods nil) nil))
+         (other-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mod-metas uforms outer-mods nil) nil))
+         (seed-mods (if (null other-mods) nil (xa-mod-ifm-mods other-mods nil)))
          (mres (if hasm (xa-expand-modules-with-mods-ext uforms outer-types seed-mods nil nil) (cons uforms nil)))
          (umforms (car mres))
          (top-unqual (cdr mres))
@@ -331283,7 +331305,7 @@ SG U2 ^ !SG0 xA8w
     (if (and (null (xa-umac-has-defmacro-p uforms))
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
-      (list uforms nil nil (if hasm (cdr (xa-mod-unit-iface uforms nil)) nil))
+      (list uforms nil nil nil nil)
       (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
@@ -331297,7 +331319,44 @@ SG U2 ^ !SG0 xA8w
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
             (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names
-              (xa-umac-out-privmap hasm uout0))))))))
+              (xa-umac-out-privmap hasm uout0)
+              (if hasm (car (xa-mod-unit-iface uforms other-mods)) nil))))))))
+
+;; Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+;; special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+;; A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+(def xa-xao-put-type-ext-syms (syms hmap tmap acc)
+  (if (null syms)
+    acc
+    (let* ((nm (car syms))
+           (thit (xa-avl-get nm tmap))
+           (tag (cond
+                  ((not (null (xa-avl-get nm hmap))) nil)
+                  ((null thit) (cat "@t:" nm))
+                  ((xa-xao-alias-hit-p thit) (cat "@c:" nm))
+                  (t nil))))
+      (xa-xao-put-type-ext-syms (cdr syms) hmap tmap (if (null tag) acc (xa-avl-put tag t acc))))))
+
+;; True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+(def xa-xao-alias-hit-p (hit)
+  (and (pairp hit) (pairp (cdr hit)) (pairp (cdr (cdr hit))) (symbolp (car (cdr (cdr hit))))
+       (equal (string-downcase (str (car (cdr (cdr hit))))) "type")))
+
+;; Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+(def xa-xao-collect-mac-type-ext-refs (tmacs hmap tmap acc)
+  (if (null tmacs)
+    acc
+    (let ((all-s (xa-umac-all-syms-loop (list (cdr (cdr (cdr (cdr (car tmacs)))))) nil)))
+      (xa-xao-collect-mac-type-ext-refs (cdr tmacs) hmap tmap
+        (xa-xao-put-type-ext-syms all-s hmap tmap acc)))))
+
+;; Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+(def xa-xao-add-data-type-tags (vars acc)
+  (if (null vars)
+    acc
+    (let* ((v (car vars))
+           (vn (string-downcase (str (if (pairp v) (car v) v)))))
+      (xa-xao-add-data-type-tags (cdr vars) (xa-avl-put (cat "@c:" vn) t (xa-avl-put (cat "@t:" vn) t acc))))))
 
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
@@ -341646,14 +341705,22 @@ SG U2 ^ !SG0 xA8w
     (xa-mod-priv-union (cdr ks) src
       (if (null (xa-avl-get (car ks) dst)) (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) dst) dst))))
 
-;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-(def xa-mod-privmeta-src (privmap aliases)
-  (if (and (null privmap) (null aliases))
+;; Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+(def xa-mod-privmeta-src-ex (privmap aliases mod-metas)
+  (if (and (null privmap) (null aliases) (null mod-metas))
     nil
     (let ((pm (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil))))
-      (if (null aliases)
-        (list '__xa_mod_priv_meta pm)
-        (list '__xa_mod_priv_meta pm (list 'quote aliases))))))
+      (cond
+        ((not (null mod-metas))
+         (list '__xa_mod_priv_meta pm (list 'quote aliases) (list 'quote (xa-xao-mod-metas-to-entries mod-metas nil))))
+        ((null aliases)
+         (list '__xa_mod_priv_meta pm))
+        (t
+         (list '__xa_mod_priv_meta pm (list 'quote aliases)))))))
+
+;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+(def xa-mod-privmeta-src (privmap aliases)
+  (xa-mod-privmeta-src-ex privmap aliases nil))
 
 ;; `((name . owner) ...)` of a privacy map, in canonical key order.
 (def xa-mod-priv-alist (ks privmap acc)
@@ -341668,22 +341735,31 @@ SG U2 ^ !SG0 xA8w
     ((equal (xa-mpm-head (car forms)) "__xa_mod_priv_meta") t)
     (t (xa-mod-has-privmeta-p (cdr forms)))))
 
+;; Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+(def xa-mod-xao-xme-meta (forms)
+  (if (null (xa-mod-has-privmeta-p forms))
+    (list forms nil nil)
+    (xa-mod-xao-privmeta-loop forms nil nil nil nil)))
+
 ;; Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 (def xa-mod-xao-privmeta (forms)
-  (if (null (xa-mod-has-privmeta-p forms))
-    (cons forms nil)
-    (xa-mod-xao-privmeta-loop forms nil nil nil)))
+  (let ((r (xa-mod-xao-xme-meta forms)))
+    (cons (nth 0 r) (nth 1 r))))
 
 ;; Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-(def xa-mod-xao-privmeta-loop (forms pm aliases acc)
+(def xa-mod-xao-privmeta-loop (forms pm aliases mods acc)
   (if (null (pairp forms))
-    (cons (xa-xme-restore-aliases (reverse acc) aliases) pm)
+    (list (xa-xme-restore-aliases (reverse acc) aliases) pm mods)
     (let ((f (car forms)))
       (if (equal (xa-mpm-head f) "__xa_mod_priv_meta")
-        (let ((a (xa-list-nth-safe f 2)))
+        (let* ((a (xa-list-nth-safe f 2))
+               (m (xa-list-nth-safe f 3))
+               (nmods (if (and (pairp m) (eq (car m) 'quote))
+                        (xa-append-fast mods (xa-xao-read-pre-mods (xa-list-nth-safe m 1) nil))
+                        mods)))
           (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm)
-            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) acc))
-        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases (cons f acc))))))
+            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) nmods acc))
+        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases mods (cons f acc))))))
 
 ;; Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries; entries of any other shape
 ;; are ignored, and a hand-written record can only make more names private, never fewer.
@@ -342086,7 +342162,7 @@ SG U2 ^ !SG0 xA8w
          ;; are rebuilt per occurrence there and must not become aliases just because the XME pass came first.
          (forms (xa-norm-vec-lits (nth 0 res)))
          (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
-         (meta (xa-mod-privmeta-src (nth 3 res) (xa-xme-vec-aliases forms)))
+         (meta (xa-mod-privmeta-src-ex (nth 3 res) (xa-xme-vec-aliases forms) (nth 4 res)))
          (out (if (null meta) forms (xa-append-fast forms (list meta))))
          (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
     (cat hdr body)))
@@ -353952,6 +354028,62 @@ SG U2 ^ !SG0 xA8w
             (list 12 7 8) (list 5 "ne" ".Lhdr") (list 21)
             (list 0 ".Lacr_p_1") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_1")))))
 
+;; Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject.
+(def- xa-acr-st-expect-cfg-pfx-msg (label ir jm pfx needle) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-norm-pfx label ir jm nil pfx)))))
+    (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-cfg:")
+             (fx>= (string-find (at r 1) needle 0) 0))
+      t
+      (error (cat "acr-pass-selftest FAILED (expected acr-cfg reject containing \"" needle "\" for "
+               label "): " (format-sexp r))))))
+
+;; Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+;; unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+;; treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+(def- xa-acr-st-jtbl-pfx-cases () !try
+  (let* ((pfx "o16070c67_")
+         (data (list '(47 "o16070c67_xjta_b_1") '(0 "o16070c67_xjtbl_1")
+                     '(47 "xjta_b_2") '(0 "xjtbl_2")
+                     '(47 "o99999999_xjta_b_3") '(0 "o99999999_xjtbl_3")
+                     '(47 "o16070c67_3_xjta_b_4") '(0 "o16070c67_3_xjtbl_4")))
+         (ext (xa-acr-extract-jtbls-pfx data nil nil (map) (cat pfx "xjtbl_")))
+         (ok-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                      '(0 "o16070c67_xjta_b_1") '(7 "o16070c67_xfn:m/b") '(0 "o16070c67_xjta_b_2") '(21)))
+         (ok-jm (xa-sb-put "o16070c67_xjtbl_7" (list "o16070c67_xjta_b_1" "o16070c67_xjta_b_2") (map)))
+         (t03-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(7 "o16070c67_xfn:m/b")))
+         (t03-jm (xa-sb-put "xjtbl_7" (list "o16070c67_xjta_b_1") (map)))
+         (t04-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o99999999_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(7 "o16070c67_xfn:m/b")))
+         (t04-jm (xa-sb-put "o99999999_xjtbl_7" (list "o16070c67_xjta_b_1") (map)))
+         (t06-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(21) '(0 "o16070c67_xjta_b_2") '(7 "o16070c67_xfn:m/b")))
+         (t06-jm (xa-sb-put "o16070c67_xjtbl_7" (list "o16070c67_xjta_b_1") (map)))
+         (t23-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_3_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_3_xjta_b_1") '(7 "o16070c67_xfn:m/b") '(0 "o16070c67_3_xjta_b_2") '(21)))
+         (t23-jm (xa-sb-put "o16070c67_3_xjtbl_7" (list "o16070c67_3_xjta_b_1" "o16070c67_3_xjta_b_2") (map)))
+         (t24-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(21) '(0 "o16070c67_xjtd_b_9") '(7 "o16070c67_xfn:m/b")))
+         (t31-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                       '(0 "o16070c67_xjta_b_1") '(21) '(0 "xjta_b_5") '(7 "o16070c67_xfn:m/b")))
+         (t31d-ir (list '(0 "xfn:m/sw") '(9 "rt_acr_poll") '(15 11 "o16070c67_xjtbl_7") '(44 11 11 0) '(60 11)
+                        '(0 "o16070c67_xjta_b_1") '(21) '(0 "xjtd_b_9") '(7 "o16070c67_xfn:m/b"))))
+    (xa-acr-st-assert (equal (xa-sb-get-val "o16070c67_xjtbl_1" ext) (list "o16070c67_xjta_b_1"))
+      "extract-jtbls-pfx dropped own prefixed table")
+    (xa-acr-st-assert (not (xa-sb-has-p "xjtbl_2" ext)) "extract-jtbls-pfx accepted unprefixed table")
+    (xa-acr-st-assert (not (xa-sb-has-p "o99999999_xjtbl_3" ext)) "extract-jtbls-pfx accepted foreign-unit table")
+    (xa-acr-st-assert (not (xa-sb-has-p "o16070c67_3_xjtbl_4" ext)) "extract-jtbls-pfx accepted collision-prefix table")
+    (xa-acr-st-assert (eq (car (xa-acr-verify-post-ra-cfg-norm-pfx "pfx_ok" ok-ir ok-jm nil pfx)) t)
+      "prefixed jump-table verifier rejected valid XAO switch arm tail-call")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_wp_reject" ok-ir ok-jm "" "unpolled external tail-jump")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_tbl" t03-ir t03-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_foreign_tbl" t04-ir t04-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_orphan_arm" t06-ir t06-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_collide_unit" t23-ir t23-jm pfx "unpolled external tail-jump")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unclaimed_default" t24-ir t06-jm pfx "unclaimed jump-table target")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_arm" t31-ir t06-jm pfx "unpolled external tail-jump")
+    (xa-acr-st-expect-cfg-pfx-msg "pfx_unprefixed_default" t31d-ir t06-jm pfx "unpolled external tail-jump")))
+
 ;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 (def xa-acr-selftest-pass () (!jit !io !try)
   (xa-acr-st-audit-cases)
@@ -353961,6 +354093,7 @@ SG U2 ^ !SG0 xA8w
     (xa-acr-st-cfg-cases)
     (xa-acr-st-jtbl-move-cases)
     (xa-acr-st-jt-restore-cases)
+    (xa-acr-st-jtbl-pfx-cases)
     (xa-acr-st-inline-poll-cases)
     ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
     ;; malformed hook stub there with the canonical message.
@@ -381792,65 +381925,15 @@ SG U2 ^ !SG0 xA8w
            (equal lbl "rt_b_error")
            (equal lbl "rt_unwind_return"))))
 
-;; Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
-(def- xa-acr-p-skip-hex (s i n)
-  (if (>= i n)
-    i
-    (let ((c (char-code-at s i)))
-      (if (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102)))
-        (xa-acr-p-skip-hex s (+ i 1) n)
-        i))))
-
-;; Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
-(def- xa-acr-p-skip-digits (s i n)
-  (if (>= i n)
-    i
-    (let ((c (char-code-at s i)))
-      (if (and (>= c 48) (<= c 57))
-        (xa-acr-p-skip-digits s (+ i 1) n)
-        i))))
-
-;; True iff `s` matches `tag` starting at byte offset `off`.
-(def- xa-acr-p-match-at-p (s off tag)
-  (let ((n (len s))
-        (m (len tag)))
-    (and (>= off 0) (>= n (+ off m)) (equal (sub s off (+ off m)) tag))))
-
-;; True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
-;; `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
-(def- xa-acr-p-obj-lbl-p (s tag)
-  (if (not (stringp s))
-    nil
-    (let ((n (len s)))
-      (cond
-        ((xa-acr-p-starts-with-p s tag) t)
-        ((and (xa-acr-p-starts-with-p s "std_") (xa-acr-p-match-at-p s 4 tag)) t)
-        ((and (> n 3) (xa-acr-p-starts-with-p s "_p"))
-         (let ((e (xa-acr-p-skip-digits s 2 n)))
-           (and (> e 2) (< e n) (fx= (char-code-at s e) 95) (xa-acr-p-match-at-p s (+ e 1) tag))))
-        ((and (> n 2) (fx= (char-code-at s 0) 111))
-         (let ((e1 (xa-acr-p-skip-hex s 1 n)))
-           (if (and (> e1 1) (< e1 n) (fx= (char-code-at s e1) 95))
-             (or (xa-acr-p-match-at-p s (+ e1 1) tag)
-                 (let ((e2 (xa-acr-p-skip-digits s (+ e1 1) n)))
-                   (and (> e2 (+ e1 1)) (< e2 n) (fx= (char-code-at s e2) 95)
-                        (xa-acr-p-match-at-p s (+ e2 1) tag))))
-             nil)))
-        (t nil)))))
-
-;; True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
-(def- xa-acr-p-jtbl-lbl-p (s)
-  (xa-acr-p-obj-lbl-p s "xjtbl_"))
-
 ;; Update jump-table register tracking state across one non-terminating instruction using a strict
 ;; whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
-(def- xa-acr-cfg-step-jtbl (op ins jst)
+(def- xa-acr-cfg-step-jtbl (op ins jst tpfx)
   (cond
-    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* / <objpfx>xjtbl_* table base load and preserve its table label.
+    ;; (15 reg lbl): lea-rip into reg; recognize <objpfx>xjtbl_* table base load and preserve its table label.
     ((fx= op 15)
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
-       (if (xa-acr-p-jtbl-lbl-p lbl) (list 'lea r lbl) nil)))
+       (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl tpfx)) (list 'lea r lbl) nil)))
     ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
     ((fx= op 44)
      (let ((dst (nth 1 ins))
@@ -381981,7 +382064,7 @@ SG U2 ^ !SG0 xA8w
 
 ;; Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
 ;; (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
-(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b)
+(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b tpfx)
   (if (null xs)
     (if (or (fx> icnt 0) (not (null lbls-rev)))
       (cons (reverse (cons (xa-acr-cfg-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map)
@@ -381996,18 +382079,18 @@ SG U2 ^ !SG0 xA8w
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 2) t 'poll nil nil lbls-rev))
                (nbid (fx+ bid 1)))
            (xa-acr-cfg-split (cdr (cdr rest)) nbid 0 nil (list in-res)
-             (xa-sb-put in-res nbid lbl-map) (cons blk raw-acc) cold-map dec-b)))
+             (xa-sb-put in-res nbid lbl-map) (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 0: (label name)
         ((fx= op 0)
          (let ((lbl (nth 1 ins)))
            (if (fx> icnt 0)
              (let ((blk (xa-acr-cfg-mk-raw bid icnt nil 'fall nil t lbls-rev))
                    (nbid (fx+ bid 1)))
-               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) cold-map dec-b))
-             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc cold-map dec-b))))
+               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) cold-map dec-b tpfx))
+             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc cold-map dec-b tpfx))))
         ;; Alignment directives emit 0 instructions.
         ((or (fx= op 50) (fx= op 51) (fx= op 191))
-         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b))
+         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b tpfx))
         ;; Opcode 9: (call target) -- split immediately after rt_acr_poll, and terminate on known noreturn traps.
         ((fx= op 9)
          (let ((tgt (nth 1 ins))
@@ -382015,37 +382098,37 @@ SG U2 ^ !SG0 xA8w
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-cfg-mk-raw bid nic t 'poll nil nil lbls-rev)))
-                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
              ((xa-acr-cfg-known-trap-p tgt)
               (let* ((has-ud2 (and (pairp rest) (pairp (car rest)) (fx= (car (car rest)) 75)))
                      (rest1 (if has-ud2 (cdr rest) rest))
                      (nic1 (if has-ud2 (fx+ nic 1) nic))
                      (blk (xa-acr-cfg-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
-                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
              (t
-              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc cold-map dec-b)))))
+              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc cold-map dec-b tpfx)))))
         ;; Opcode 5 (jcc) / 6 (jcc-s): conditional branch + fallthrough.
         ((or (fx= op 5) (fx= op 6))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 7 (jmp) / 8 (jmp-s): unconditional jump.
         ((or (fx= op 7) (fx= op 8))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 21 (ret): function return.
         ((fx= op 21)
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Opcode 60 (jmp-r): either verified switch jump table or indirect external tail-jump.
         ((fx= op 60)
          (let* ((r (nth 1 ins))
                 (is-jtbl (and (pairp jst) (eq (car jst) 'loaded) (fx= (nth 1 jst) r)))
                 (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r)
                        (if is-jtbl (nth 2 jst) r) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b tpfx)))
         ;; Any other instruction.
         (t
-         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc cold-map dec-b))))))
+         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst tpfx) lbls-rev lbl-map raw-acc cold-map dec-b tpfx))))))
 
 ;; True iff any label in lbls starts with pfx.
 (def- xa-acr-cfg-lbls-has-pfx-p (lbls pfx)
@@ -382054,56 +382137,53 @@ SG U2 ^ !SG0 xA8w
     ((xa-acr-p-starts-with-p (car lbls) pfx) t)
     (t (xa-acr-cfg-lbls-has-pfx-p (cdr lbls) pfx))))
 
-;; True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
-(def- xa-acr-cfg-lbls-has-obj-tag-p (lbls tag)
-  (cond
-    ((null lbls) nil)
-    ((xa-acr-p-obj-lbl-p (car lbls) tag) t)
-    (t (xa-acr-cfg-lbls-has-obj-tag-p (cdr lbls) tag))))
-
 ;; Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
-;; contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
-(def- xa-acr-cfg-scan-local-jtbl (raw-vec i nb acc)
+;; contiguous <objpfx>xjta_* trampoline blocks up through the switch's <objpfx>xjtd_* default block.
+(def- xa-acr-cfg-scan-local-jtbl (raw-vec i nb apfx dpfx acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
       (cond
-        ((xa-acr-cfg-lbls-has-obj-tag-p lbls "xjta_")
-         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb (cons i acc)))
-        ((xa-acr-cfg-lbls-has-obj-tag-p lbls "xjtd_")
+        ((xa-acr-cfg-lbls-has-pfx-p lbls apfx)
+         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb apfx dpfx (cons i acc)))
+        ((xa-acr-cfg-lbls-has-pfx-p lbls dpfx)
          (reverse (cons i acc)))
         ((xa-acr-cfg-lbls-has-pfx-p lbls ".Lswdr_")
-         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb acc))
+         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb apfx dpfx acc))
         (t (reverse acc))))))
 
-;; Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
-(def- xa-acr-cfg-all-jtbl-targets (raw-vec i nb acc)
+;; Fallback: collect all block IDs in the function carrying any <objpfx>xjta_* or <objpfx>xjtd_* label.
+(def- xa-acr-cfg-all-jtbl-targets (raw-vec i nb apfx dpfx acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjta_")
-              (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjtd_"))
-        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb (cons i acc))
-        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb acc)))))
+      (if (or (xa-acr-cfg-lbls-has-pfx-p lbls apfx)
+              (xa-acr-cfg-lbls-has-pfx-p lbls dpfx))
+        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb apfx dpfx (cons i acc))
+        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb apfx dpfx acc)))))
 
 ;; Append block ID dst to succs if not already present.
 (def- xa-acr-cfg-add-succ (dst succs)
   (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
 
-;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each <tpfx>* label
 ;; to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
-(def xa-acr-extract-jtbls (cur stop-tail tgts acc)
+(def xa-acr-extract-jtbls-pfx (cur stop-tail tgts acc tpfx)
   (if (or (null cur) (eq cur stop-tail))
     acc
     (let* ((it (car cur))
            (op (if (and (pairp it) (numberp (car it))) (car it) -1)))
       (cond
         ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
-         (xa-acr-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
-        ((and (fx= op 0) (pairp (cdr it)) (xa-acr-p-jtbl-lbl-p (nth 1 it)))
-         (xa-acr-extract-jtbls (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc)))
+         (xa-acr-extract-jtbls-pfx (cdr cur) stop-tail (cons (nth 1 it) tgts) acc tpfx))
+        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it)) (xa-acr-p-starts-with-p (nth 1 it) tpfx))
+         (xa-acr-extract-jtbls-pfx (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc) tpfx))
         (t
-         (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
+         (xa-acr-extract-jtbls-pfx (cdr cur) stop-tail nil acc tpfx))))))
+
+;; Whole-program wrapper for `xa-acr-extract-jtbls-pfx` matching unprefixed `xjtbl_*` labels.
+(def xa-acr-extract-jtbls (cur stop-tail tgts acc)
+  (xa-acr-extract-jtbls-pfx cur stop-tail tgts acc "xjtbl_"))
 
 ;; Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
 (def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl seen acc)
@@ -382120,7 +382200,7 @@ SG U2 ^ !SG0 xA8w
            (xa-sb-put bid t seen) (cons bid acc)))))))
 
 ;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
-(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name ic-acc sc-acc ex-acc)
+(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name apfx dpfx ic-acc sc-acc ex-acc)
   (if (fx>= i nb)
     (list (xa-air-list-to-vec (reverse ic-acc))
           (xa-air-list-to-vec (reverse sc-acc))
@@ -382155,15 +382235,15 @@ SG U2 ^ !SG0 xA8w
                        ((not (null jtbl-map))
                         (error (xa-cat4 "acr-cfg: jump table " (str targ) " missing from .data metadata in " fn-name)))
                        (t
-                        (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb nil))
-                               (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb nil))))
+                        (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb apfx dpfx nil))
+                               (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb apfx dpfx nil))))
                           (if (null tgts)
                             (error (cat "acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " fn-name))
                             (cons tgts nil)))))))
                   ((eq tkind 'jmp-r)
                    (cons nil (cat "jmp-r:" (str targ))))
                   (t (cons s0 nil)))))
-      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name
+      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name apfx dpfx
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
 ;; Mark every target in succs as having at least one incoming CFG edge.
@@ -382189,16 +382269,16 @@ SG U2 ^ !SG0 xA8w
 (def- xa-acr-cfg-local-lbl-p (lbl)
   (or (numberp lbl) (xa-acr-p-starts-with-p lbl ".L")))
 
-;; True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
-;; is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
-(def- xa-acr-cfg-lbls-global-p (lbls)
+;; True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
+;; which is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+(def- xa-acr-cfg-lbls-global-p (lbls apfx dpfx)
   (cond
     ((null lbls) nil)
     ((and (not (xa-acr-cfg-local-lbl-p (car lbls)))
-          (not (xa-acr-p-obj-lbl-p (car lbls) "xjta_"))
-          (not (xa-acr-p-obj-lbl-p (car lbls) "xjtd_")))
+          (not (xa-acr-p-starts-with-p (car lbls) apfx))
+          (not (xa-acr-p-starts-with-p (car lbls) dpfx)))
      t)
-    (t (xa-acr-cfg-lbls-global-p (cdr lbls)))))
+    (t (xa-acr-cfg-lbls-global-p (cdr lbls) apfx dpfx))))
 
 ;; Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
 ;; op is a register or an immediate that the encoder never resolves as a label.
@@ -382237,24 +382317,24 @@ SG U2 ^ !SG0 xA8w
 ;; address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
 ;; landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
 ;; jump threading) never executes, so its block is not a root.
-(def- xa-acr-cfg-collect-roots (raw-vec i nb refs acc)
+(def- xa-acr-cfg-collect-roots (raw-vec i nb refs apfx dpfx acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (fx= i 0) (xa-acr-cfg-lbls-global-p lbls) (xa-acr-cfg-lbls-in-refs-p lbls refs))
-        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs (cons i acc))
-        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs acc)))))
+      (if (or (fx= i 0) (xa-acr-cfg-lbls-global-p lbls apfx dpfx) (xa-acr-cfg-lbls-in-refs-p lbls refs))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs apfx dpfx (cons i acc))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs apfx dpfx acc)))))
 
-;; Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
-(def- xa-acr-cfg-check-jtbl-covered (raw-vec i nb has-in fn-name)
+;; Fail closed if any <objpfx>xjta_/<objpfx>xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+(def- xa-acr-cfg-check-jtbl-covered (raw-vec i nb has-in fn-name apfx dpfx)
   (if (fx>= i nb)
     t
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (and (or (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjta_")
-                   (xa-acr-cfg-lbls-has-obj-tag-p lbls "xjtd_"))
+      (if (and (or (xa-acr-cfg-lbls-has-pfx-p lbls apfx)
+                   (xa-acr-cfg-lbls-has-pfx-p lbls dpfx))
                (not (xa-sb-has-p i has-in)))
         (error (xa-cat4 "acr-cfg: unclaimed jump-table target in " fn-name " at block " (str i)))
-        (xa-acr-cfg-check-jtbl-covered raw-vec (fx+ i 1) nb has-in fn-name)))))
+        (xa-acr-cfg-check-jtbl-covered raw-vec (fx+ i 1) nb has-in fn-name apfx dpfx)))))
 
 ;; Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
 (def- xa-acr-cfg-check-entry-tail (stk seen succs-v ext-v fn-name)
@@ -382312,36 +382392,44 @@ SG U2 ^ !SG0 xA8w
                 (xa-sb-put b -1 state) mx icnt-v succs-v fn-name prefix)))
        (xa-acr-cfg-all-paths (fx+ b 1) nb (car r) (cdr r) icnt-v succs-v fn-name prefix)))))
 
-;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
-;; r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
-;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map r15-p)
+;; Verify post-RA numeric IR from the peepholer with an explicit unit label prefix (`""` for whole-program builds,
+;; `objid` for XAO units) so `<objpfx>xjtbl_*` / `<objpfx>xjta_*` / `<objpfx>xjtd_*` switch tables verify fail-closed.
+(def xa-acr-verify-post-ra-cfg-norm-pfx (fn-name insts jtbl-map r15-p pfx)
   (let ((insts insts))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
-      (let* ((addr-refs (xa-acr-cfg-addr-refs insts (map)))
+      (let* ((tpfx (cat pfx "xjtbl_"))
+             (apfx (cat pfx "xjta_"))
+             (dpfx (cat pfx "xjtd_"))
+             (addr-refs (xa-acr-cfg-addr-refs insts (map)))
              (cold-map (xa-acr-cfg-scan-cold-stubs insts addr-refs (map)))
              (dec-b (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)))
-             (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b))
+             (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b tpfx))
              (raw-blks (car sr))
              (lbl-map (cdr sr))
              (raw-vec (xa-air-list-to-vec raw-blks))
              (nb (len raw-vec)))
         (if (fx<= nb 0)
           (error (cat "acr-cfg: no machine blocks for " fn-name))
-          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name nil nil nil))
+          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name apfx dpfx nil nil nil))
                  (icnt-v (nth 0 rr))
                  (succs-v (nth 1 rr))
                  (ext-v (nth 2 rr))
                  (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
-                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
-                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs nil))
+                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name apfx dpfx))
+                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs apfx dpfx nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                        "acr-cfg: poll-free cycle detected in ")))
             (if (fx> mx 100000)
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
+
+;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+;; r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
+;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map r15-p)
+  (xa-acr-verify-post-ra-cfg-norm-pfx fn-name insts jtbl-map r15-p ""))
 
 ;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 (def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)

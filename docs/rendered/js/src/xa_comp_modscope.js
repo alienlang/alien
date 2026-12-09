@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 95 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -574,18 +574,30 @@ function xaModPrivUnion(ks, src, dst) {
   }
 }
 
-/** Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text. */
-function xaModPrivmetaSrc(privmap, aliases) {
-  if (((privmap === null) && (aliases === null))) {
+/** Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload. */
+function xaModPrivmetaSrcEx(privmap, aliases, modMetas) {
+  if (((privmap === null) && (aliases === null) && (modMetas === null))) {
     return null;
   } else {
     const pm = [sym("quote"), xaModPrivAlist(xaAvlKeysStk([privmap], null), privmap, null)];
-    if ((aliases === null)) {
+    if ((!(modMetas === null))) {
+      return [
+        sym("__xa_mod_priv_meta"),
+        pm,
+        [sym("quote"), aliases],
+        [sym("quote"), xaXaoModMetasToEntries(modMetas, null)]
+      ];
+    } else if ((aliases === null)) {
       return [sym("__xa_mod_priv_meta"), pm];
     } else {
       return [sym("__xa_mod_priv_meta"), pm, [sym("quote"), aliases]];
     }
   }
+}
+
+/** Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text. */
+function xaModPrivmetaSrc(privmap, aliases) {
+  return xaModPrivmetaSrcEx(privmap, aliases, null);
 }
 
 /** `((name . owner) ...)` of a privacy map, in canonical key order. */
@@ -608,26 +620,38 @@ function xaModHasPrivmetaP(forms) {
   }
 }
 
-/** Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored. */
-function xaModXaoPrivmeta(forms) {
+/** Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored. */
+function xaModXaoXmeMeta(forms) {
   if ((xaModHasPrivmetaP(forms) === null)) {
-    return cons(forms, null);
+    return [forms, null, null];
   } else {
-    return xaModXaoPrivmetaLoop(forms, null, null, null);
+    return xaModXaoPrivmetaLoop(forms, null, null, null, null);
   }
 }
 
+/** Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored. */
+function xaModXaoPrivmeta(forms) {
+  const r = xaModXaoXmeMeta(forms);
+  return cons(nth(0n, r), nth(1n, r));
+}
+
 /** Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record. */
-function xaModXaoPrivmetaLoop(forms, pm, aliases, acc) {
+function xaModXaoPrivmetaLoop(forms, pm, aliases, mods, acc) {
   if ((pairp(forms) === null)) {
-    return cons(xaXmeRestoreAliases(reverse(acc), aliases), pm);
+    return [xaXmeRestoreAliases(reverse(acc), aliases), pm, mods];
   } else {
     const f = head(forms);
     if (al_equal(xaMpmHead(f), "__xa_mod_priv_meta")) {
       const a = xaListNthSafe(f, 2n);
-      return xaModXaoPrivmetaLoop(tail(forms), xaModPrivFromSrc(xaListNthSafe(f, 1n), pm), ((pairp(a) && al_eq(head(a), sym("quote"))) ? xaListNthSafe(a, 1n) : aliases), acc);
+      const m = xaListNthSafe(f, 3n);
+      const nmods = (
+        (pairp(m) && al_eq(head(m), sym("quote")))
+          ? xaAppendFast(mods, xaXaoReadPreMods(xaListNthSafe(m, 1n), null))
+          : mods
+      );
+      return xaModXaoPrivmetaLoop(tail(forms), xaModPrivFromSrc(xaListNthSafe(f, 1n), pm), ((pairp(a) && al_eq(head(a), sym("quote"))) ? xaListNthSafe(a, 1n) : aliases), nmods, acc);
     } else {
-      return xaModXaoPrivmetaLoop(tail(forms), pm, aliases, cons(f, acc));
+      return xaModXaoPrivmetaLoop(tail(forms), pm, aliases, mods, cons(f, acc));
     }
   }
 }
@@ -1320,7 +1344,7 @@ function xaXaoExpandUnitXme(unitForms, preludeItems, unitIdxStr) {
   const res = xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr);
   const forms = xaNormVecLits(nth(0n, res));
   const hdr = (";; xao-xme-meta: " + (xaStdFormatSexp([nth(1n, res), nth(2n, res)]) + "\n"));
-  const meta = xaModPrivmetaSrc(nth(3n, res), xaXmeVecAliases(forms));
+  const meta = xaModPrivmetaSrcEx(nth(3n, res), xaXmeVecAliases(forms), nth(4n, res));
   const out = ((meta === null) ? forms : xaAppendFast(forms, [meta]));
   const body = ((out === null) ? "" : xaFmtSrcProgLoop(out, null, xaStdLparen(), xaStdRparen()));
   return (hdr + body);

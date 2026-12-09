@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2352,114 +2352,14 @@ func xaAcrCfgKnownTrapP(lbl any) any {
 	)
 }
 
-// Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
-// local
-func xaAcrPSkipHex(s any, i any, n any) any {
-	if (i >= n) {
-		return i
-	} else {
-		c := alAt(s, i)
-		if (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))) {
-			return xaAcrPSkipHex(s, (i + 1), n)
-		} else {
-			return i
-		}
-	}
-}
-
-// Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
-// local
-func xaAcrPSkipDigits(s any, i any, n any) any {
-	if (i >= n) {
-		return i
-	} else {
-		c := alAt(s, i)
-		if ((c >= 48) && (c <= 57)) {
-			return xaAcrPSkipDigits(s, (i + 1), n)
-		} else {
-			return i
-		}
-	}
-}
-
-// True iff `s` matches `tag` starting at byte offset `off`.
-// local
-func xaAcrPMatchAtP(s any, off any, tag any) any {
-	n := alLen(s)
-	m := alLen(tag)
-	return ((off >= 0) && (n >= (off + m)) && alEqual(alSub(s, off, (off + m)), tag))
-}
-
-// True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
-// `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
-// local
-func xaAcrPObjLblP(s any, tag any) any {
-	if (!stringp(s)) {
-		return nil
-	} else {
-		n := alLen(s)
-		if alTruthy(xaAcrPStartsWithP(s, tag)) {
-			return true
-		} else if (alTruthy(xaAcrPStartsWithP(s, "std_")) && alTruthy(xaAcrPMatchAtP(s, 4, tag))) {
-			return true
-		} else if ((n > 3) && alTruthy(xaAcrPStartsWithP(s, "_p"))) {
-			e := xaAcrPSkipDigits(s, 2, n)
-			return alAnd(
-				(e > 2),
-				func() any {
-					return alAnd(
-						(e < n),
-						func() any {
-							return alAnd((alAt(s, e) == 95), func() any { return xaAcrPMatchAtP(s, (e + 1), tag) })
-						},
-					)
-				},
-			)
-		} else if ((n > 2) && (alAt(s, 0) == 111)) {
-			e1 := xaAcrPSkipHex(s, 1, n)
-			if ((e1 > 1) && (e1 < n) && (alAt(s, e1) == 95)) {
-				return alOr(
-					xaAcrPMatchAtP(s, (e1 + 1), tag),
-					func() any {
-						return func() any {
-							e2 := xaAcrPSkipDigits(s, (e1 + 1), n)
-							return alAnd(
-								(e2 > (e1 + 1)),
-								func() any {
-									return alAnd(
-										(e2 < n),
-										func() any {
-											return alAnd((alAt(s, e2) == 95), func() any { return xaAcrPMatchAtP(s, (e2 + 1), tag) })
-										},
-									)
-								},
-							)
-						}()
-					},
-				)
-			} else {
-				return nil
-			}
-		} else {
-			return nil
-		}
-	}
-}
-
-// True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
-// local
-func xaAcrPJtblLblP(s any) any {
-	return xaAcrPObjLblP(s, "xjtbl_")
-}
-
 // Update jump-table register tracking state across one non-terminating instruction using a strict
 // whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 // local
-func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
+func xaAcrCfgStepJtbl(op any, ins any, jst any, tpfx any) any {
 	if (op == 15) {
 		r := nth(1, ins)
 		lbl := nth(2, ins)
-		if alTruthy(xaAcrPJtblLblP(lbl)) {
+		if (stringp(lbl) && alTruthy(xaAcrPStartsWithP(lbl, tpfx))) {
 			return []any{alSym("lea"), r, lbl}
 		} else {
 			return nil
@@ -2672,7 +2572,7 @@ func xaAcrCfgMkRaw(bid any, icnt any, pollP any, tkind any, targ any, fallP any,
 // Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
 // (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
 // local
-func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any, coldMap any, decB any) any {
+func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any, coldMap any, decB any, tpfx any) any {
 	if (xs == nil) {
 		if ((icnt > 0) || (!(lblsRev == nil))) {
 			return alCons(reverse(alCons(xaAcrCfgMkRaw(bid, icnt, nil, alSym("none"), nil, nil, lblsRev), rawAcc)), lblMap)
@@ -2697,6 +2597,7 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 				alCons(blk, rawAcc),
 				coldMap,
 				decB,
+				tpfx,
 			)
 		} else if (op == 0) {
 			lbl := nth(1, ins)
@@ -2713,6 +2614,7 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 					alCons(blk, rawAcc),
 					coldMap,
 					decB,
+					tpfx,
 				)
 			} else {
 				return xaAcrCfgSplit(
@@ -2725,34 +2627,90 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 					rawAcc,
 					coldMap,
 					decB,
+					tpfx,
 				)
 			}
 		} else if ((op == 50) || (op == 51) || (op == 191)) {
-			return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB)
+			return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB, tpfx)
 		} else if (op == 9) {
 			tgt := nth(1, ins)
 			nic := alWrap((icnt + 1))
 			if alEqual(tgt, "rt_acr_poll") {
 				blk := xaAcrCfgMkRaw(bid, nic, true, alSym("poll"), nil, nil, lblsRev)
-				return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
+				return xaAcrCfgSplit(
+					rest,
+					alWrap((bid + 1)),
+					0,
+					nil,
+					nil,
+					lblMap,
+					alCons(blk, rawAcc),
+					coldMap,
+					decB,
+					tpfx,
+				)
 			} else if alTruthy(xaAcrCfgKnownTrapP(tgt)) {
 				hasUd2 := (pairp(rest) && pairp(alHead(rest)) && (alHead(alHead(rest)) == 75))
 				rest1 := func() any { if alTruthy(hasUd2) { return alTail(rest) }; return rest }()
 				nic1 := func() any { if alTruthy(hasUd2) { return alWrap((nic + 1)) }; return nic }()
 				blk := xaAcrCfgMkRaw(bid, nic1, nil, alSym("trap"), tgt, nil, lblsRev)
-				return xaAcrCfgSplit(rest1, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
+				return xaAcrCfgSplit(
+					rest1,
+					alWrap((bid + 1)),
+					0,
+					nil,
+					nil,
+					lblMap,
+					alCons(blk, rawAcc),
+					coldMap,
+					decB,
+					tpfx,
+				)
 			} else {
-				return xaAcrCfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc, coldMap, decB)
+				return xaAcrCfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc, coldMap, decB, tpfx)
 			}
 		} else if ((op == 5) || (op == 6)) {
 			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("jcc"), nth(2, ins), true, lblsRev)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
+			return xaAcrCfgSplit(
+				rest,
+				alWrap((bid + 1)),
+				0,
+				nil,
+				nil,
+				lblMap,
+				alCons(blk, rawAcc),
+				coldMap,
+				decB,
+				tpfx,
+			)
 		} else if ((op == 7) || (op == 8)) {
 			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("jmp"), nth(1, ins), nil, lblsRev)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
+			return xaAcrCfgSplit(
+				rest,
+				alWrap((bid + 1)),
+				0,
+				nil,
+				nil,
+				lblMap,
+				alCons(blk, rawAcc),
+				coldMap,
+				decB,
+				tpfx,
+			)
 		} else if (op == 21) {
 			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("ret"), nil, nil, lblsRev)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
+			return xaAcrCfgSplit(
+				rest,
+				alWrap((bid + 1)),
+				0,
+				nil,
+				nil,
+				lblMap,
+				alCons(blk, rawAcc),
+				coldMap,
+				decB,
+				tpfx,
+			)
 		} else if (op == 60) {
 			r := nth(1, ins)
 			isJtbl := (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (nth(1, jst) == r))
@@ -2765,18 +2723,30 @@ func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, 
 				nil,
 				lblsRev,
 			)
-			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), coldMap, decB)
+			return xaAcrCfgSplit(
+				rest,
+				alWrap((bid + 1)),
+				0,
+				nil,
+				nil,
+				lblMap,
+				alCons(blk, rawAcc),
+				coldMap,
+				decB,
+				tpfx,
+			)
 		} else {
 			return xaAcrCfgSplit(
 				rest,
 				bid,
 				alWrap((icnt + 1)),
-				xaAcrCfgStepJtbl(op, ins, jst),
+				xaAcrCfgStepJtbl(op, ins, jst, tpfx),
 				lblsRev,
 				lblMap,
 				rawAcc,
 				coldMap,
 				decB,
+				tpfx,
 			)
 		}
 	}
@@ -2794,50 +2764,37 @@ func xaAcrCfgLblsHasPfxP(lbls any, pfx any) any {
 	}
 }
 
-// True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
-// local
-func xaAcrCfgLblsHasObjTagP(lbls any, tag any) any {
-	if (lbls == nil) {
-		return nil
-	} else if alTruthy(xaAcrPObjLblP(alHead(lbls), tag)) {
-		return true
-	} else {
-		return xaAcrCfgLblsHasObjTagP(alTail(lbls), tag)
-	}
-}
-
 // Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
-// contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+// contiguous <objpfx>xjta_* trampoline blocks up through the switch's <objpfx>xjtd_* default block.
 // local
-func xaAcrCfgScanLocalJtbl(rawVec any, i any, nb any, acc any) any {
+func xaAcrCfgScanLocalJtbl(rawVec any, i any, nb any, apfx any, dpfx any, acc any) any {
 	if (i >= nb) {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) {
-			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, alCons(i, acc))
-		} else if alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_")) {
+		if alTruthy(xaAcrCfgLblsHasPfxP(lbls, apfx)) {
+			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, apfx, dpfx, alCons(i, acc))
+		} else if alTruthy(xaAcrCfgLblsHasPfxP(lbls, dpfx)) {
 			return reverse(alCons(i, acc))
 		} else if alTruthy(xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_")) {
-			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, acc)
+			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, apfx, dpfx, acc)
 		} else {
 			return reverse(acc)
 		}
 	}
 }
 
-// Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+// Fallback: collect all block IDs in the function carrying any <objpfx>xjta_* or <objpfx>xjtd_* label.
 // local
-func xaAcrCfgAllJtblTargets(rawVec any, i any, nb any, acc any) any {
+func xaAcrCfgAllJtblTargets(rawVec any, i any, nb any, apfx any, dpfx any, acc any) any {
 	if (i >= nb) {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if (alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) ||
-			alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_"))) {
-			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, alCons(i, acc))
+		if (alTruthy(xaAcrCfgLblsHasPfxP(lbls, apfx)) || alTruthy(xaAcrCfgLblsHasPfxP(lbls, dpfx))) {
+			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, apfx, dpfx, alCons(i, acc))
 		} else {
-			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, acc)
+			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, apfx, dpfx, acc)
 		}
 	}
 }
@@ -2852,22 +2809,30 @@ func xaAcrCfgAddSucc(dst any, succs any) any {
 	}
 }
 
-// Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+// Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each <tpfx>* label
 // to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
-func xaAcrExtractJtbls(cur any, stopTail any, tgts any, acc any) any {
+func xaAcrExtractJtblsPfx(cur any, stopTail any, tgts any, acc any, tpfx any) any {
 	if ((cur == nil) || alEq(cur, stopTail)) {
 		return acc
 	} else {
 		it := alHead(cur)
 		op := func() any { if (pairp(it) && numberp(alHead(it))) { return alHead(it) }; return -1 }()
 		if ((op == 47) && pairp(alTail(it)) && stringp(nth(1, it))) {
-			return xaAcrExtractJtbls(alTail(cur), stopTail, alCons(nth(1, it), tgts), acc)
-		} else if ((op == 0) && pairp(alTail(it)) && alTruthy(xaAcrPJtblLblP(nth(1, it)))) {
-			return xaAcrExtractJtbls(alTail(cur), stopTail, nil, xaSbPut(nth(1, it), tgts, acc))
+			return xaAcrExtractJtblsPfx(alTail(cur), stopTail, alCons(nth(1, it), tgts), acc, tpfx)
+		} else if ((op == 0) &&
+			pairp(alTail(it)) &&
+			stringp(nth(1, it)) &&
+			alTruthy(xaAcrPStartsWithP(nth(1, it), tpfx))) {
+			return xaAcrExtractJtblsPfx(alTail(cur), stopTail, nil, xaSbPut(nth(1, it), tgts, acc), tpfx)
 		} else {
-			return xaAcrExtractJtbls(alTail(cur), stopTail, nil, acc)
+			return xaAcrExtractJtblsPfx(alTail(cur), stopTail, nil, acc, tpfx)
 		}
 	}
+}
+
+// Whole-program wrapper for `xa-acr-extract-jtbls-pfx` matching unprefixed `xjtbl_*` labels.
+func xaAcrExtractJtbls(cur any, stopTail any, tgts any, acc any) any {
+	return xaAcrExtractJtblsPfx(cur, stopTail, tgts, acc, "xjtbl_")
 }
 
 // Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
@@ -2896,7 +2861,7 @@ func xaAcrCfgResolveJtblTgts(tgts any, lblMap any, fnName any, tlbl any, seen an
 
 // Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 // local
-func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnName any, icAcc any, scAcc any, exAcc any) any {
+func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnName any, apfx any, dpfx any, icAcc any, scAcc any, exAcc any) any {
 	if (i >= nb) {
 		return []any{
 			xaAirListToVec(reverse(icAcc)),
@@ -2936,8 +2901,8 @@ func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnName 
 				} else if (!(jtblMap == nil)) {
 					panic(xaCat4("acr-cfg: jump table ", alStr(targ), " missing from .data metadata in ", fnName))
 				} else {
-					loc := xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, nil)
-					tgts := func() any { if (!(loc == nil)) { return loc }; return xaAcrCfgAllJtblTargets(rawVec, 0, nb, nil) }()
+					loc := xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, apfx, dpfx, nil)
+					tgts := func() any { if (!(loc == nil)) { return loc }; return xaAcrCfgAllJtblTargets(rawVec, 0, nb, apfx, dpfx, nil) }()
 					if (tgts == nil) {
 						panic(alCat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fnName))
 					} else {
@@ -2957,6 +2922,8 @@ func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnName 
 			lblMap,
 			jtblMap,
 			fnName,
+			apfx,
+			dpfx,
 			alCons(icnt, icAcc),
 			alCons(alHead(res), scAcc),
 			alCons(alTail(res), exAcc),
@@ -2995,18 +2962,18 @@ func xaAcrCfgLocalLblP(lbl any) any {
 	return alOr(numberp(lbl), func() any { return xaAcrPStartsWithP(lbl, ".L") })
 }
 
-// True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
-// is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+// True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
+// which is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
 // local
-func xaAcrCfgLblsGlobalP(lbls any) any {
+func xaAcrCfgLblsGlobalP(lbls any, apfx any, dpfx any) any {
 	if (lbls == nil) {
 		return nil
 	} else if ((!alTruthy(xaAcrCfgLocalLblP(alHead(lbls)))) &&
-		(!(alTruthy(xaAcrPObjLblP(alHead(lbls), "xjta_")))) &&
-		(!(alTruthy(xaAcrPObjLblP(alHead(lbls), "xjtd_"))))) {
+		(!(alTruthy(xaAcrPStartsWithP(alHead(lbls), apfx)))) &&
+		(!(alTruthy(xaAcrPStartsWithP(alHead(lbls), dpfx))))) {
 		return true
 	} else {
-		return xaAcrCfgLblsGlobalP(alTail(lbls))
+		return xaAcrCfgLblsGlobalP(alTail(lbls), apfx, dpfx)
 	}
 }
 
@@ -3063,32 +3030,33 @@ func xaAcrCfgLblsInRefsP(lbls any, refs any) any {
 // landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
 // jump threading) never executes, so its block is not a root.
 // local
-func xaAcrCfgCollectRoots(rawVec any, i any, nb any, refs any, acc any) any {
+func xaAcrCfgCollectRoots(rawVec any, i any, nb any, refs any, apfx any, dpfx any, acc any) any {
 	if (i >= nb) {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if ((i == 0) || alTruthy(xaAcrCfgLblsGlobalP(lbls)) || alTruthy(xaAcrCfgLblsInRefsP(lbls, refs))) {
-			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, refs, alCons(i, acc))
+		if ((i == 0) ||
+			alTruthy(xaAcrCfgLblsGlobalP(lbls, apfx, dpfx)) ||
+			alTruthy(xaAcrCfgLblsInRefsP(lbls, refs))) {
+			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, refs, apfx, dpfx, alCons(i, acc))
 		} else {
-			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, refs, acc)
+			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, refs, apfx, dpfx, acc)
 		}
 	}
 }
 
-// Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+// Fail closed if any <objpfx>xjta_/<objpfx>xjtd_ jump-table target block was not claimed by at least one jtbl edge.
 // local
-func xaAcrCfgCheckJtblCovered(rawVec any, i any, nb any, hasIn any, fnName any) any {
+func xaAcrCfgCheckJtblCovered(rawVec any, i any, nb any, hasIn any, fnName any, apfx any, dpfx any) any {
 	if (i >= nb) {
 		return true
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if ((alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) ||
-				alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_"))) &&
+		if ((alTruthy(xaAcrCfgLblsHasPfxP(lbls, apfx)) || alTruthy(xaAcrCfgLblsHasPfxP(lbls, dpfx))) &&
 			(!(alTruthy(xaSbHasP(i, hasIn))))) {
 			panic(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", alStr(i)))
 		} else {
-			return xaAcrCfgCheckJtblCovered(rawVec, alWrap((i + 1)), nb, hasIn, fnName)
+			return xaAcrCfgCheckJtblCovered(rawVec, alWrap((i + 1)), nb, hasIn, fnName, apfx, dpfx)
 		}
 	}
 }
@@ -3195,18 +3163,20 @@ func xaAcrCfgAllPaths(b any, nb any, state any, mx any, icntV any, succsV any, f
 	}
 }
 
-// Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
-// r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
-// An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any, r15P any) any {
+// Verify post-RA numeric IR from the peepholer with an explicit unit label prefix (`""` for whole-program builds,
+// `objid` for XAO units) so `<objpfx>xjtbl_*` / `<objpfx>xjta_*` / `<objpfx>xjtd_*` switch tables verify fail-closed.
+func xaAcrVerifyPostRaCfgNormPfx(fnName any, insts any, jtblMap any, r15P any, pfx any) any {
 	insts_2 := insts
 	if (insts_2 == nil) {
 		panic(alCat("acr-cfg: empty IR for ", fnName))
 	} else {
+		tpfx := alCat(pfx, "xjtbl_")
+		apfx := alCat(pfx, "xjta_")
+		dpfx := alCat(pfx, "xjtd_")
 		addrRefs := xaAcrCfgAddrRefs(insts_2, map[any]any{})
 		coldMap := xaAcrCfgScanColdStubs(insts_2, addrRefs, map[any]any{})
 		decB := func() any { if alTruthy(r15P) { return xaAcrInlineDecBytesR15() }; return xaAcrInlineDecBytesGs() }()
-		sr := xaAcrCfgSplit(insts_2, 0, 0, nil, nil, map[any]any{}, nil, coldMap, decB)
+		sr := xaAcrCfgSplit(insts_2, 0, 0, nil, nil, map[any]any{}, nil, coldMap, decB, tpfx)
 		rawBlks := alHead(sr)
 		lblMap := alTail(sr)
 		rawVec := xaAirListToVec(rawBlks)
@@ -3214,13 +3184,13 @@ func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any, r15P any) any 
 		if (nb <= 0) {
 			panic(alCat("acr-cfg: no machine blocks for ", fnName))
 		} else {
-			rr := xaAcrCfgResolve(rawVec, 0, nb, lblMap, jtblMap, fnName, nil, nil, nil)
+			rr := xaAcrCfgResolve(rawVec, 0, nb, lblMap, jtblMap, fnName, apfx, dpfx, nil, nil, nil)
 			icntV := nth(0, rr)
 			succsV := nth(1, rr)
 			extV := nth(2, rr)
 			hasIn := xaAcrCfgCollectIndeg(rawVec, succsV, 0, nb, map[any]any{})
-			_jcov := xaAcrCfgCheckJtblCovered(rawVec, 0, nb, hasIn, fnName)
-			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, addrRefs, nil)
+			_jcov := xaAcrCfgCheckJtblCovered(rawVec, 0, nb, hasIn, fnName, apfx, dpfx)
+			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, addrRefs, apfx, dpfx, nil)
 			_e := xaAcrCfgCheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
 			mx := xaAcrCfgAllPaths(0, nb, nil, 0, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ")
 			if (mx > 100000) {
@@ -3230,6 +3200,13 @@ func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any, r15P any) any 
 			}
 		}
 	}
+}
+
+// Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+// r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
+// An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any, r15P any) any {
+	return xaAcrVerifyPostRaCfgNormPfx(fnName, insts, jtblMap, r15P, "")
 }
 
 // Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
