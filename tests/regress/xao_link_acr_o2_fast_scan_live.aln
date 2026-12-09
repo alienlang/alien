@@ -5,7 +5,9 @@
 ;; 3) multi-unit alien --file --strict-types/--no-typecheck --xao-cache without _bundle concatenation (plus claiming-generic fallback),
 ;; 4) multi-module alien --acr -O2/--acr-coop --strict-types --xao-cache with actor spawn, loopback TCP, and private macro,
 ;; 5) stdlib crypto_p256 and crypto_field25519 cross-unit private-macro pure helpers under --acr -O2 --strict-types --xao-cache,
-;; 6) mutual tail recursion and switch jump-table arms tail-calling a private sibling under --acr -O1 and --acr -O2 --xao-cache.
+;; 6) mutual tail recursion and switch jump-table arms tail-calling a private sibling under --acr -O1 and --acr -O2 --xao-cache,
+;; 7) cross-unit ADT constructor patterns in macros, .xme module metas with constrained generics, and prefixed jump tables,
+;; 8) special-form/builtin/macro-colliding ADT constructor names and mixed exported/private macro units under prelude slicing.
 
 ;; True when needle occurs anywhere inside hay.
 (def- xl-has ((hay str) (needle str)) -> bool
@@ -251,6 +253,107 @@
          (r2 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--file" pe "--bin" (cat d "/o2.elf") "--run" "main") "101")))
     (and r1 r2)))
 
+;; Exercise cross-unit ADT pattern slicing, .xme module-meta preservation with constrained generics, and ACR jump tables.
+(def- xl-check-xme-adt-jtbl-parity ((root str)) -> bool (!io !fs !exec)
+  (let* ((da (cat root "/adt"))
+         (ca (cat root "/cadt"))
+         (dl (cat root "/libs"))
+         (cl (cat root "/clibs"))
+         (dj (cat root "/jtbl"))
+         (cj (cat root "/cjtbl"))
+         (_m1 (xl-mkpriv da))
+         (_m2 (xl-mkpriv ca))
+         (_m3 (xl-mkpriv dl))
+         (_m4 (xl-mkpriv cl))
+         (_m5 (xl-mkpriv dj))
+         (_m6 (xl-mkpriv cj))
+         ;; 1) Cross-unit nullary ADT constructor pattern in direct defmacro and in a def- macro helper.
+         (pa0 (cat da "/u0.aln"))
+         (pa1 (cat da "/u1.aln"))
+         (pa2 (cat da "/u2.aln"))
+         (ma (cat da "/adt.manifest"))
+         (ea (cat da "/adt.elf"))
+         (_wa0 (write-file pa0 "(data Opt (Val i64) Empty)\n(data Color Red Blue)\n"))
+         (_wa1 (write-file pa1
+                 (cat "(defmacro test-empty (x) (match x (Empty 99) (_ 1)))\n"
+                      "(def- is-red (x) (match x (Red 99) (_ 1)))\n"
+                      "(defmacro chk-red (x) (is-red x))\n")))
+         (_wa2 (write-file pa2 "(def main () -> i64 (+ (test-empty 5) (chk-red 5)))\n"))
+         (_wma (write-file ma (cat pa0 "\n" pa1 "\n" pa2 "\n")))
+         (ra (sys-exec (list "./build/alien-link" "--manifest" ma "--out-elf" ea "--compiler" "./build/alien-compiler" "--cache-dir" ca) ""))
+         (oa (and (fx= (car ra) 0) (xl-run-expect (list ea "--call" "main") "2")))
+         ;; 2) .xme preserves __xa_mod_meta when lib/macros + lib/str (str/sort-ord) + lib/sjson coexist under --xao-cache.
+         (plm (cat dl "/app.aln"))
+         (_wlm (write-file plm
+                 (cat "(import macros)\n(import result :as r)\n(import str :as s)\n(import sjson :as j)\n"
+                      "(def main () -> (list any)\n"
+                      "  (let* ((a (r/result-unwrap-or (r/ok 40) 0))\n"
+                      "         (b (len (s/trim \"  hi  \")))\n"
+                      "         (c (j/decode \"{\\\"k\\\":42}\"))\n"
+                      "         (d (when t (+ a b))))\n"
+                      "    (list d (not (null c)) (s/sort-ord (list \"b\" \"a\")))))\n")))
+         (rl1 (xl-run-expect (list "./build/alien" "--lib-dir" "lib" "--xao-cache" cl "--file" plm "--bin" (cat dl "/l1.elf") "--run" "main") "(42 t (\"a\" \"b\"))"))
+         (rl2 (xl-run-expect (list "./build/alien" "--lib-dir" "lib" "--acr" "-O2" "--xao-cache" cl "--file" plm "--bin" (cat dl "/l2.elf") "--run" "main") "(42 t (\"a\" \"b\"))"))
+         ;; 3) Prefixed XAO jump tables (<objid>xjtbl_*/xjta_*/xjtd_*) with non-inlined mutual tail-call arm under alien-link --acr -O2.
+         (pj0 (cat dj "/sw.aln"))
+         (pj1 (cat dj "/main.aln"))
+         (mj (cat dj "/jtbl.manifest"))
+         (ej (cat dj "/jtbl.elf"))
+         (_wj0 (write-file pj0
+                 (cat "(module m_jtbl\n"
+                      "  (export a sw)\n"
+                      "  (def- b ((n i64)) -> i64 (if (<= n 0) 0 (a (- n 1))))\n"
+                      "  (def a ((n i64)) -> i64 (if (<= n 0) 1 (b (- n 1))))\n"
+                      "  (def sw ((x i64)) -> i64\n"
+                      "    (case x (0 10) (1 11) (2 (b (- x 1))) (3 13) (4 (b (- x 2))) (5 50)\n"
+                      "            (6 16) (7 17) (8 18) (9 19) (10 20) (11 21) (else -1))))\n")))
+         (_wj1 (write-file pj1
+                 (cat "(import m_jtbl :as mj)\n"
+                      "(def main () -> i64 !actors\n"
+                      "  (let ((me (self)))\n"
+                      "    (spawn (lambda () (send me (+ (mj/sw 5) (+ (* (mj/sw 4) 10) (mj/sw 2))))) nil)\n"
+                      "    (recv-match (v :when (numberp v) v) (_ -1))))\n")))
+         (_wmj (write-file mj (cat pj0 "\n" pj1 "\n")))
+         (rj (sys-exec (list "./build/alien-link" "--acr" "-O2" "--manifest" mj "--out-elf" ej "--compiler" "./build/alien-compiler" "--cache-dir" cj) ""))
+         (oj (and (fx= (car rj) 0) (xl-run-expect (list ej "--call" "main") "51"))))
+    (and oa rl1 rl2 oj)))
+
+;; Link one 3-unit manifest (sibling `data` unit, macro unit, `main` unit) in a fresh cache and expect `main` to print 1.
+(def- xl-adt-slice-one ((root str) (tag str) (src0 str) (src1 str) (src2 str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/adtn_" tag))
+         (c (cat root "/cadtn_" tag))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (p0 (cat d "/u0.aln"))
+         (p1 (cat d "/u1.aln"))
+         (p2 (cat d "/u2.aln"))
+         (man (cat d "/m.manifest"))
+         (elf (cat d "/m.elf"))
+         (_w0 (write-file p0 src0))
+         (_w1 (write-file p1 src1))
+         (_w2 (write-file p2 src2))
+         (_wm (write-file man (cat p0 "\n" p1 "\n" p2 "\n")))
+         (r (sys-exec (list "./build/alien-link" "--manifest" man "--out-elf" elf "--compiler" "./build/alien-compiler" "--cache-dir" c) "")))
+    (and (fx= (car r) 0) (xl-run-expect (list elf "--call" "main") "1"))))
+
+;; Cross-unit constructors named like special forms/builtins/macros/local type aliases, reached directly or through a
+;; helper, and module-private macros beside exported ones must pull the sibling `data` declaration into the macro
+;; prelude (whole-program parity). Each shape gets its own manifest: one unit that forces the full prelude would mask
+;; a slicing hole in any other unit of the same manifest.
+(def- xl-check-adt-slice-names ((root str)) -> bool (!io !fs !exec)
+  (let* ((opt "(data Opt (Val i64) Empty)\n")
+         (m2 "(def main () -> i64 (tm 5))\n")
+         (a (xl-adt-slice-one root "list" "(data D List (W i64))\n" "(defmacro tm (x) (match x (List 9) (_ 1)))\n" m2))
+         (b (xl-adt-slice-one root "if" "(data D If (W i64))\n"
+              "(def- ti (x) (match x (If 9) (_ 1)))\n(defmacro tm (x) (ti x))\n" m2))
+         (c (xl-adt-slice-one root "priv" opt
+              (cat "(defmacro unrelated (x) x)\n"
+                   "(module mm (export run) (defmacro te (x) (match x (Empty 9) (_ 1))) (def run () -> i64 (te 5)))\n")
+              "(import mm)\n(def main () -> i64 (mm/run))\n"))
+         (e (xl-adt-slice-one root "mac" opt "(defmacro empty () 0)\n(defmacro tm (x) (match x (Empty 9) (_ 1)))\n" m2))
+         (f (xl-adt-slice-one root "alias" opt "(type Empty i64)\n(defmacro tm (x) (match x (Empty 9) (_ 1)))\n" m2)))
+    (and a b c e f)))
+
 ;; Run all XAO linker and --xao-cache live regression checks in an isolated temp directory.
 (def main () -> (list bool) (!io !fs !exec)
   (let* ((root (cat "/tmp/alien_xao_fast_acr_" (str (sys-time-ns))))
@@ -260,5 +363,7 @@
          (g3 (xl-check-gap3 root))
          (cr (xl-check-crypto-xao root))
          (mt (xl-check-acr-mutual-tail root))
+         (s4 (xl-check-xme-adt-jtbl-parity root))
+         (s5 (xl-check-adt-slice-names root))
          (_rm (sys-exec (list "/bin/rm" "-rf" root) "")))
-    (list b12 p1 g3 cr mt)))
+    (list b12 p1 g3 cr mt s4 s5)))
