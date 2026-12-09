@@ -268,9 +268,9 @@ Timing boundaries differ slightly: the Alien arm builds its `Image` and copies t
   - **Alien (ms):** unsupported
   - **libwebp (ms):** 17.9
 
-- Lossy and animated WebP are rejected today ([`find-chunk`](../lib/webp_lossless.aln#L14)).
-- The VP8L fast loop runs only when the image has no color cache and one Huffman group ([`dispatch-loop`](../lib/webp_pixels.aln#L183)). Every fixture misses it because it uses multiple Huffman groups, a color cache, or both (the photo has 23 Huffman groups and no color cache); W1 records the flags per fixture.
-- `CodecLimits` caps a WebP raster at 8 MP ([`codec-limits`](../lib/image_codec.aln#L26)), and the VP8L reader repeats that cap ([`decode-pixels`](../lib/webp_pixels.aln#L253)), so a 12 MP WebP is rejected.
+- Lossy and animated WebP are rejected today ([`find-chunk`](../lib/webp_lossless.aln#L18)).
+- At W1 baseline, the VP8L fast loop ran only when the image had no color cache and one Huffman group (now unified in [`dispatch-tile`](../lib/webp_pixels.aln#L723)). Every fixture missed it because it uses multiple Huffman groups, a color cache, or both (the photo has 23 Huffman groups and no color cache); W1 records the flags per fixture.
+- `CodecLimits` caps default WebP rasters at 8 MP ([`codec-limits`](../lib/image_codec.aln#L26)), and the default VP8L reader repeats that cap ([`decode-pixels`](../lib/webp_pixels.aln#L895)), so a 12 MP WebP is rejected under default limits (Wave 7 adds opt-in `webp-16mp-limits`).
 
 - **Alien VP8L:**
   - **photo 1080p (ms):** 42.0
