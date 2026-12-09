@@ -26,24 +26,26 @@ Alien-S is intended to feel like Alien at the source level and like C at the mem
 
 On x86-64 and AArch64, typed leaves can access a caller-supplied device mapping through a byte slice. Use these explicit MMIO operations, not the normal-memory `at`, `load-u*`, `put*!`, or struct field operations:
 
-| Operation | Result or value |
-|---|---|
-| `(mmio-load-u8 regs off)` | Zero-extended `i64` (`0..255`, 1-byte access) |
-| `(mmio-load-u16 regs off)` | Zero-extended `i64` (`0..65535`, 2-byte aligned) |
-| `(mmio-load-u32 regs off)` | Zero-extended `i64` (`0..4294967295`, 4-byte aligned) |
-| `(mmio-load-u64 regs off)` | Raw `i64` bit pattern (8-byte aligned) |
-| `(mmio-put-u8! regs off val)` | Store unsigned `0..255` (1-byte volatile store) |
-| `(mmio-put-u16! regs off val)` | Store unsigned `0..65535` (2-byte aligned volatile store) |
-| `(mmio-put-u32! regs off val)` | Store unsigned `0..4294967295` (4-byte aligned volatile store) |
-| `(mmio-put-u64! regs off val)` | Store any `i64` bit pattern (8-byte aligned volatile store) |
+- **`(mmio-load-u8 regs off)`:** Zero-extended `i64` (`0..255`, 1-byte access)
+- **`(mmio-load-u16 regs off)`:** Zero-extended `i64` (`0..65535`, 2-byte aligned)
+- **`(mmio-load-u32 regs off)`:** Zero-extended `i64` (`0..4294967295`, 4-byte aligned)
+- **`(mmio-load-u64 regs off)`:** Raw `i64` bit pattern (8-byte aligned)
+- **`(mmio-put-u8! regs off val)`:** Store unsigned `0..255` (1-byte volatile store)
+- **`(mmio-put-u16! regs off val)`:** Store unsigned `0..65535` (2-byte aligned volatile store)
+- **`(mmio-put-u32! regs off val)`:** Store unsigned `0..4294967295` (4-byte aligned volatile store)
+- **`(mmio-put-u64! regs off val)`:** Store any `i64` bit pattern (8-byte aligned volatile store)
 
 Loads accept `(slice u8)` or `(slice u8 mut)`; writes require `(slice u8 mut)`. Offsets and lengths are **bytes**. Both the mapping base and `off` must be multiples of the register width, and `len >= width` and `0 <= off <= len - width` must hold. Misalignment, an out-of-range offset, or an out-of-range `u32` value traps with `bounds` before that register is touched. For example, offset 4 is aligned for a 32-bit register but not a 64-bit register. A valid access emits one little-endian, exact-width volatile operation (`l.load.vol` or `l.store.vol`), even if its result is ignored or the same register was just accessed. The compiler cannot merge, eliminate, or hoist the access. Volatility does not itself provide hardware ordering or make an access an atomic read-modify-write.
 
-| Statement | x86-64 | AArch64 |
-|---|---|---|
-| `(fence-acq)` | `lfence` | `dmb oshld` |
-| `(fence-rel)` | `sfence` | `dmb osh` |
-| `(fence-seq)` | `mfence` | `dsb sy` |
+- **`(fence-acq)`:**
+  - **x86-64:** `lfence`
+  - **AArch64:** `dmb oshld`
+- **`(fence-rel)`:**
+  - **x86-64:** `sfence`
+  - **AArch64:** `dmb osh`
+- **`(fence-seq)`:**
+  - **x86-64:** `mfence`
+  - **AArch64:** `dsb sy`
 
 These are hardware and compiler barriers. Use acquire after a device read before consuming data and release to order publication stores before a notification store. On x86-64, `fence-rel` (`sfence`) orders stores only, including write-combining stores. Regular write-back loads already stay ordered before later stores under x86-64 TSO; `sfence` itself does not order loads. Use `fence-seq` (`mfence`) when the protocol needs a full load/store barrier, for example with earlier loads from write-combining memory. On AArch64, `dmb oshld` orders prior loads and `dmb osh` orders prior loads and stores at Outer Shareable scope. Use `dsb sy` for Full System scope or when the core must wait for prior memory accesses to complete.
 

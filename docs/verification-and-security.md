@@ -28,11 +28,15 @@ In plain terms, Alien's built-in verification lets you effortlessly get strong, 
 
 Most software engineers are used to catching bugs with **unit tests**, **fuzzing**, and **type checkers**. Formal verification solves a different problem: proving that a rule holds for **every possible input**, not just the inputs you tested.
 
-| Approach | What It Guarantees | What It Can Still Miss |
-|---|---|---|
-| **Unit tests** | Specific input/output examples pass. | Untested boundary values, rare combinations, or subtle bugs that tests written by the same author (or AI agent) share blind spots on. |
-| **Fuzzing / property tests** | Thousands or millions of sampled inputs pass. | Rare edge cases (for example, a specific 64-bit boundary, deep AST shape, or rare branch condition) that random search never hits. |
-| **Formal verification (`--verify` / `--verify-native`)** | A mathematical proof that the property holds for **all** valid inputs, checked by a small independent proof kernel. | Bugs in the specification itself (if you specify the wrong requirement) or behavior outside the verified model (see [Model-Fidelity Policy](#model-fidelity-policy)). |
+- **Unit tests:**
+  - **What It Guarantees:** Specific input/output examples pass.
+  - **What It Can Still Miss:** Untested boundary values, rare combinations, or subtle bugs that tests written by the same author (or AI agent) share blind spots on.
+- **Fuzzing / property tests:**
+  - **What It Guarantees:** Thousands or millions of sampled inputs pass.
+  - **What It Can Still Miss:** Rare edge cases (for example, a specific 64-bit boundary, deep AST shape, or rare branch condition) that random search never hits.
+- **Formal verification (`--verify` / `--verify-native`):**
+  - **What It Guarantees:** A mathematical proof that the property holds for **all** valid inputs, checked by a small independent proof kernel.
+  - **What It Can Still Miss:** Bugs in the specification itself (if you specify the wrong requirement) or behavior outside the verified model (see [Model-Fidelity Policy](#model-fidelity-policy)).
 
 ### What Is Lean 4?
 
@@ -118,38 +122,68 @@ A common concern is that formal checks will become tedious whenever product requ
 
 Rust is widely respected for compile-time safety, and its borrow checker genuinely prevents use-after-free and data races in safe code. However, memory safety is only the floor, not functional correctness:
 
-| Safety Guarantee | Rust (Borrow Checker) | Alien (`--verify-native` / `--verify`) |
-|---|---|---|
-| Memory safety without `unsafe` | Proven in safe subset ([`mini_alien.rs`](../bench/mini_alien.rs) still needed 2 `unsafe` blocks, 9 FFI sites, 124 `mut` bindings, 10 `RefCell`s, 1 raw-pointer dereference: **146** static hazards) | Guaranteed by strict immutability + managed GC (**0** static hazards in [`mini_alien.aln`](../bench/mini_alien.aln)) |
-| Pure-by-default effect isolation | No (any `fn` can perform I/O, mutate statics/interior state, or call FFI) | Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`) |
-| Array / vector bounds without runtime panics | Runtime bounds checks panic on out-of-bounds access | Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2302), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2325)) with zero runtime panic |
-| Arbitrary postconditions & business invariants | Runtime `assert!` / `debug_assert!` or unit tests only | Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`) |
-| Termination of recursive functions | Not checked (infinite loops compile) | Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2376)) |
-| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L980) certificates |
-| Direct 1-to-1 Lean 4 extraction | Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling | Built into the compiler (`~4–6 ms`, zero Mathlib) |
+- **Memory safety without `unsafe`:**
+  - **Rust (Borrow Checker):** Proven in safe subset ([`mini_alien.rs`](../bench/mini_alien.rs) still needed 2 `unsafe` blocks, 9 FFI sites, 124 `mut` bindings, 10 `RefCell`s, 1 raw-pointer dereference: **146** static hazards)
+  - **Alien (`--verify-native` / `--verify`):** Guaranteed by strict immutability + managed GC (**0** static hazards in [`mini_alien.aln`](../bench/mini_alien.aln))
+- **Pure-by-default effect isolation:**
+  - **Rust (Borrow Checker):** No (any `fn` can perform I/O, mutate statics/interior state, or call FFI)
+  - **Alien (`--verify-native` / `--verify`):** Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`)
+- **Array / vector bounds without runtime panics:**
+  - **Rust (Borrow Checker):** Runtime bounds checks panic on out-of-bounds access
+  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2302), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2325)) with zero runtime panic
+- **Arbitrary postconditions & business invariants:**
+  - **Rust (Borrow Checker):** Runtime `assert!` / `debug_assert!` or unit tests only
+  - **Alien (`--verify-native` / `--verify`):** Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`)
+- **Termination of recursive functions:**
+  - **Rust (Borrow Checker):** Not checked (infinite loops compile)
+  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2376))
+- **Proof-carrying optimizer rewrites:**
+  - **Rust (Borrow Checker):** Trusted LLVM backend (miscompilations are unchecked)
+  - **Alien (`--verify-native` / `--verify`):** 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L980) certificates
+- **Direct 1-to-1 Lean 4 extraction:**
+  - **Rust (Borrow Checker):** Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling
+  - **Alien (`--verify-native` / `--verify`):** Built into the compiler (`~4–6 ms`, zero Mathlib)
 
 ### Real Extracted Theorems in This Repository
 
 Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorryAx`:
 
-| Artifact | Source `.aln` | Lean 4 File | Auto-Proved / Checked Scope |
-|---|---|---|---|
-| **Auto-extracted "freebie" contract proofs** *(0 lines handwritten Lean)* | [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln) | [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) | **13/13** auto-discharged `theorem *_spec` proofs ([`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2083), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2106), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2129), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2155), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2181), [`max2_spec`](../bench/verify/contracts_demo.lean#L2207), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2233), [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2256), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2279), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2302), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2325), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2348), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2376)); also passes `--verify-native` (`93` VCs, `67` kernel certs; `~7 ms` standalone `alien-verify`). |
-| **Mechanically extracted compiler/evaluator targets** | [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) | [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) + [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) | **8** universal theorems ([`opt_factor_sound`](../bench/verify/alien_proofs.lean#L20), [`opt_cancel_sound`](../bench/verify/alien_proofs.lean#L28), [`env_get_put_same`](../bench/verify/alien_proofs.lean#L36), [`env_get_put_other`](../bench/verify/alien_proofs.lean#L40), [`pure_audit_rejects_defvar`](../bench/verify/alien_proofs.lean#L51), [`pure_audit_rejects_setq`](../bench/verify/alien_proofs.lean#L56), [`list_rev_acc_spec`](../bench/verify/alien_proofs.lean#L61), [`list_rev_involutive`](../bench/verify/alien_proofs.lean#L80)) directly over extracted Alien code (`103` LOC / `1` hypothesis vs C11's `514` LOC / `53` hypotheses in [`c_model_proofs.lean`](../bench/verify/c_model_proofs.lean)). |
-| **Built-in self-test auto-proofs** | [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln) | Live kernel checks on every `make test` | **38** Lean 4 self-test blocks (`alien-lean --self-test`, incl. auto-discharged contract/`decreases` theorems, Wave-T7 through Wave-T18 + borrow-erasure checks, and byte-exact models) + **32** native verifier suites (`alien-verify --self-test`), including traits, refinements, typed ADT `match` binders, and rejection checks for invalid contracts and proof certificates. |
-| **Core Security & Runtime Suites** (`make verify`) | Compiler, runtime, optimizer & macro modules | [`alien_security_invariants.lean`](../bench/verify/alien_security_invariants.lean) (140), [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) (159, 53/53 laws), [`alien_macro_proofs.lean`](../bench/verify/alien_macro_proofs.lean) (86), [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (57), [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (45), [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (25) | **512** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L3221), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene. |
+- **Auto-extracted "freebie" contract proofs** *(0 lines handwritten Lean)*:
+  - **Source `.aln`:** [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln)
+  - **Lean 4 File:** [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean)
+  - **Auto-Proved / Checked Scope:** **13/13** auto-discharged `theorem *_spec` proofs ([`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2083), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2106), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2129), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2155), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2181), [`max2_spec`](../bench/verify/contracts_demo.lean#L2207), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2233), [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2256), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2279), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2302), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2325), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2348), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2376)); also passes `--verify-native` (`93` VCs, `67` kernel certs; `~7 ms` standalone `alien-verify`).
+- **Mechanically extracted compiler/evaluator targets:**
+  - **Source `.aln`:** [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln)
+  - **Lean 4 File:** [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) + [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean)
+  - **Auto-Proved / Checked Scope:** **8** universal theorems ([`opt_factor_sound`](../bench/verify/alien_proofs.lean#L20), [`opt_cancel_sound`](../bench/verify/alien_proofs.lean#L28), [`env_get_put_same`](../bench/verify/alien_proofs.lean#L36), [`env_get_put_other`](../bench/verify/alien_proofs.lean#L40), [`pure_audit_rejects_defvar`](../bench/verify/alien_proofs.lean#L51), [`pure_audit_rejects_setq`](../bench/verify/alien_proofs.lean#L56), [`list_rev_acc_spec`](../bench/verify/alien_proofs.lean#L61), [`list_rev_involutive`](../bench/verify/alien_proofs.lean#L80)) directly over extracted Alien code (`103` LOC / `1` hypothesis vs C11's `514` LOC / `53` hypotheses in [`c_model_proofs.lean`](../bench/verify/c_model_proofs.lean)).
+- **Built-in self-test auto-proofs:**
+  - **Source `.aln`:** [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln)
+  - **Lean 4 File:** Live kernel checks on every `make test`
+  - **Auto-Proved / Checked Scope:** **38** Lean 4 self-test blocks (`alien-lean --self-test`, incl. auto-discharged contract/`decreases` theorems, Wave-T7 through Wave-T18 + borrow-erasure checks, and byte-exact models) + **32** native verifier suites (`alien-verify --self-test`), including traits, refinements, typed ADT `match` binders, and rejection checks for invalid contracts and proof certificates.
+- **Core Security & Runtime Suites** (`make verify`):
+  - **Source `.aln`:** Compiler, runtime, optimizer & macro modules
+  - **Lean 4 File:** [`alien_security_invariants.lean`](../bench/verify/alien_security_invariants.lean) (140), [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) (159, 53/53 laws), [`alien_macro_proofs.lean`](../bench/verify/alien_macro_proofs.lean) (86), [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (57), [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (45), [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (25)
+  - **Auto-Proved / Checked Scope:** **512** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L3221), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
 
 ### Empirical Proof: Real Bugs Caught by Verification
 
 Verification in Alien is not theoretical: the repo's verification passes have caught real compiler, GC-root, GPU kernel, and specification bugs during active development. Below are concrete, in-tree examples grouped by verification layer:
 
-| Verification Layer | Real Issue Caught | Resolution & Locked Regression |
-|---|---|---|
-| **GPU SMEM & Barrier Verifier** ([`lib/ml/gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln), [`lib/ml/gpu_verify.aln`](../lib/ml/gpu_verify.aln)) | Caught **32-way / 16-way shared-memory bank conflicts** in [`flash-attn-fwd-kernel`](../lib/ml/flash_attn.aln#L55) and `flash-attn-bwd-kernel` (`lib/ml/flash_attn.aln`), as well as PTX 7.x `f64` ISA mismatches (`rsqrt-approx` / `exp2-approx` / `log2-approx`), divergent barriers, un-awaited `cp.async`, and OOB SMEM indexing. | Added odd SMEM row-stride padding (`head-dim + 1` when even) in [`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln), verified down to **1-way conflict-free, 0 OOB** in [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln). |
-| **x86-64 IR & GC-Root Verification** ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), post-RA checkers) | During x86-64 Round-4 hot-cold codegen optimization (`1402b12`), GC-root verification surfaced an **uninitialized GC-root slot** on hot paths entering `.Lhc_` bridges, where a major GC could scan garbage as a tagged pointer. | Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L1832)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln). |
-| **AIR-L Optimization & Dynamic GC Liveness** ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)) | Caught unsafe diamond-fusion edges across `ptr` / `unique` / `young` / `arena` / pinned `h.refine` prefixes (`e377d5d`), unmodeled below-window float/SIMD stack slots under dynamic `-O2` GC slot-count liveness (`8bc0ff3`, `e529c06`), and dead kind-contradicted guards rejected by ACR post-RA checks. | Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/xa_air_opt_airl_b.aln#L2650) (`xa-air-opt-st-w8-fd-gates-p`), exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), and `33,684/33,684` ELF-vs-GAS exact encoding checks whenever GNU `as`/`objdump` are installed. |
-| **Lean 4 & Native Contract Proofs** ([`tools/xa_lean.aln`](../tools/xa_lean.aln), [`tools/xa_verify.aln`](../tools/xa_verify.aln)) | Formalizing and auditing the 35 Lean 4 theorems for the M9 PagedKV Radix manager ([`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln), [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln)) forced explicit fixnum-overflow, refcount, reclamation, and prefix-cache isolation guards in [`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln), and exposed weakened/vacuous theorem predicates during review. | Hardened [`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln) and locked all 35 `0 sorry` theorems alongside the 320-step invariant fuzzer in [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln). |
-| **Fail-Closed Verifier Hardening** (negative self-test suites) | Adversarial audits also caught real soundness holes in earlier versions of the verifiers themselves: `:when` guard extraction (`0141229`), jump-table and GC-root tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), and branch `cp.async` state merging in [`lib/ml/gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln) (`9389dce`). | Every soundness bug became a permanent negative self-test (`1,054` x86-64 and `535` AArch64 rejected IR faults in `alien-ir-verify --self-test`, refuted Lean 4 cases in `alien-lean --self-test`, and negative GPU/contract checks in `m8_formal_proofs_test.aln` and `alien-verify --self-test`). |
+- **GPU SMEM & Barrier Verifier** ([`lib/ml/gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln), [`lib/ml/gpu_verify.aln`](../lib/ml/gpu_verify.aln)):
+  - **Real Issue Caught:** Caught **32-way / 16-way shared-memory bank conflicts** in [`flash-attn-fwd-kernel`](../lib/ml/flash_attn.aln#L55) and `flash-attn-bwd-kernel` (`lib/ml/flash_attn.aln`), as well as PTX 7.x `f64` ISA mismatches (`rsqrt-approx` / `exp2-approx` / `log2-approx`), divergent barriers, un-awaited `cp.async`, and OOB SMEM indexing.
+  - **Resolution & Locked Regression:** Added odd SMEM row-stride padding (`head-dim + 1` when even) in [`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln), verified down to **1-way conflict-free, 0 OOB** in [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln).
+- **x86-64 IR & GC-Root Verification** ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), post-RA checkers):
+  - **Real Issue Caught:** During x86-64 Round-4 hot-cold codegen optimization (`1402b12`), GC-root verification surfaced an **uninitialized GC-root slot** on hot paths entering `.Lhc_` bridges, where a major GC could scan garbage as a tagged pointer.
+  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L1832)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln).
+- **AIR-L Optimization & Dynamic GC Liveness** ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)):
+  - **Real Issue Caught:** Caught unsafe diamond-fusion edges across `ptr` / `unique` / `young` / `arena` / pinned `h.refine` prefixes (`e377d5d`), unmodeled below-window float/SIMD stack slots under dynamic `-O2` GC slot-count liveness (`8bc0ff3`, `e529c06`), and dead kind-contradicted guards rejected by ACR post-RA checks.
+  - **Resolution & Locked Regression:** Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/xa_air_opt_airl_b.aln#L2650) (`xa-air-opt-st-w8-fd-gates-p`), exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), and `33,684/33,684` ELF-vs-GAS exact encoding checks whenever GNU `as`/`objdump` are installed.
+- **Lean 4 & Native Contract Proofs** ([`tools/xa_lean.aln`](../tools/xa_lean.aln), [`tools/xa_verify.aln`](../tools/xa_verify.aln)):
+  - **Real Issue Caught:** Formalizing and auditing the 35 Lean 4 theorems for the M9 PagedKV Radix manager ([`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln), [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln)) forced explicit fixnum-overflow, refcount, reclamation, and prefix-cache isolation guards in [`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln), and exposed weakened/vacuous theorem predicates during review.
+  - **Resolution & Locked Regression:** Hardened [`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln) and locked all 35 `0 sorry` theorems alongside the 320-step invariant fuzzer in [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln).
+- **Fail-Closed Verifier Hardening** (negative self-test suites):
+  - **Real Issue Caught:** Adversarial audits also caught real soundness holes in earlier versions of the verifiers themselves: `:when` guard extraction (`0141229`), jump-table and GC-root tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), and branch `cp.async` state merging in [`lib/ml/gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln) (`9389dce`).
+  - **Resolution & Locked Regression:** Every soundness bug became a permanent negative self-test (`1,054` x86-64 and `535` AArch64 rejected IR faults in `alien-ir-verify --self-test`, refuted Lean 4 cases in `alien-lean --self-test`, and negative GPU/contract checks in `m8_formal_proofs_test.aln` and `alien-verify --self-test`).
 
 **What works best in practice:**
 
@@ -309,29 +343,132 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **102** Lean 4 proof files prove **7,727 public / 9,124 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) rather than being duplicated across extracted modules; totals include private helpers). `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-domains` (parallel batch of `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-dw`, `verify-browser`, `verify-touch`, and `verify-contracts`), `make verify-os`, `make verify-os-extract`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, and `make verify-audio-rt`:
 
-| Subsystem | Directory / Files | Files | Public Theorems | Total Theorems | Make Target / Notes |
-|---|---|---:|---:|---:|---|
-| **Shared Extracted Prelude** | [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) | 1 | 101 | 101 | Shared `alien-lean` prelude imported by extracted crypto, DB, AlienFS, and privacy proof modules |
-| **Core Security, Opt, Macro, Compiler, GC & Actor Suites** | [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`) | 6 | 512 | 844 | `make verify` (core suites) |
-| **Core Extracted Targets & C Model** | [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`) | 4 | 240 | 240 | `make verify` (Workload 5: 101+17+8) & `make verify-contracts` (114, via `verify-domains`) |
-| **ACR Green-Actor Runtime** | [`bench/verify/acr/`](../bench/verify/acr/) (`A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`) | 17 | 1,653 | 1,811 | `make verify-acr` (also run by `make verify`) |
-| **Cryptography & TLS/ASN.1** | [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`) | 26 | 1,227 | 1,478 | `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` for 1,328 deduplicated public theorems; breakdown in [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](CRYPTOGRAPHY.md)) |
-| **AlienWeb Safety** | [`bench/verify/web/`](../bench/verify/web/) (`AlienWebSafety.lean`, `AlienWebWave6Safety.lean`, `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`) | 5 | 925 | 1,167 | `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`) |
-| **Alien-ML** | [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`) | 3 | 143 | 143 | `make verify-ml` (also run by `make verify`) |
-| **AlienMVC Safety** | [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) | 1 | 143 | 143 | `make verify-mvc` (also run by `make verify`) |
-| **AlienDB Safety & Extracted Code** | [`bench/verify/db/`](../bench/verify/db/) (`AlienDbSafety.lean`, `AlienDbExtracted.lean`, `AlienDbExtractedProof.lean`) | 3 | 386 | 567 | `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 30 public / 57 total, imports `AlienPrelude.lean` + `check-db-extraction.aln` 0-drift gate) |
-| **AlienDW Optimizer & GPU Layout** | [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) | 1 | 148 | 155 | `make verify-dw` (via `verify-domains`; 148 `#print axioms`-audited) |
-| **AlienOS Layer-0 Microkernel** | [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`) | 6 | 215 | 389 | `make verify-os` (also run by `make verify`; see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md)) |
-| **AlienOS Proven Access (AlienFS)** | [`bench/verify/os/`](../bench/verify/os/) (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`) | 4 | 177 | 177 | `make verify-alienfs` (also run by `make verify`; see [AlienFS & Proven Access](ALIEN-FS-PROVEN-ACCESS-DESIGN.md)) |
-| **AlienOS Boot, Packages & Keystore** | [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`) | 4 | 501 | 501 | `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, each pinned again by a typed obligation, Appendix C pin certificate; see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)) |
-| **AlienOS HW-HAL Proven Device Access** | [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`) | 4 | 232 | 232 | `make verify-alienhal` (also run by `make verify`; see [AlienOS Hardware HAL](ALIEN-OS-HW-HAL-DESIGN.md)) |
-| **AlienOS Desktop Decision Kernel** | [`bench/verify/os/`](../bench/verify/os/) (`OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`) | 4 | 214 | 214 | `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses and the `AOSD1` certificate; see [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md)) |
-| **AlienNet Decision Kernel** | [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`) | 5 | 510 | 532 | `make verify-aliennet` (also run by `make verify`; `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, and 8 killed mutation fixtures plus 4 redundant-guard fixtures, each with a Lean equivalence lemma; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md)) |
-| **AlienOS Extracted Code & SMP** | [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`) | 3 | 178 | 178 | `make verify-os-extract` (also run by `make verify`; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md)) |
-| **Hardware Sensor Interlock FSM** | [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) | 1 | 8 | 12 | `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate) |
-| **Audio DSP (`audio_rt`) Shared Model & Wave 1 Kernels** | [`bench/verify/audio_rt/AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean) | 1 | 145 | 145 | `make verify-audio-rt` (also run by `make verify`; generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and the four certified Wave 1 kernels with a byte-exact freshness check; `AdspContract.txt` freezes the 133 shared-model theorems, and `cert_emit` generates 12 IR-level per-kernel theorems (`layout_ok`, `access_in_bounds` over `IExpr`/`AllInRange`/`wordEval`, and `work_bound` over `Prog`/`staticBound`) for fused `adsp_w1_gain_mix`, `adsp_w1_biquad8` (W1), `adsp_w2_svf16` (W2), and `adsp_w1_delay`; see [Audio DSP Design](ALIEN-AUDIO-DSP-DESIGN.md#64-lean-4-theorems)) |
-| **AlienPrivacy** | [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`) | 3 | 69 | 95 | `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)) |
-| **Total** | `bench/verify/**/*.lean` | **102** | **7,727** | **9,124** | **`0 sorry`, `0 axiom`** |
+- **Shared Extracted Prelude:**
+  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
+  - **Files:** 1
+  - **Public Theorems:** 101
+  - **Total Theorems:** 101
+  - **Make Target / Notes:** Shared `alien-lean` prelude imported by extracted crypto, DB, AlienFS, and privacy proof modules
+- **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
+  - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
+  - **Files:** 6
+  - **Public Theorems:** 512
+  - **Total Theorems:** 844
+  - **Make Target / Notes:** `make verify` (core suites)
+- **Core Extracted Targets & C Model:**
+  - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`)
+  - **Files:** 4
+  - **Public Theorems:** 240
+  - **Total Theorems:** 240
+  - **Make Target / Notes:** `make verify` (Workload 5: 101+17+8) & `make verify-contracts` (114, via `verify-domains`)
+- **ACR Green-Actor Runtime:**
+  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (`A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
+  - **Files:** 17
+  - **Public Theorems:** 1,653
+  - **Total Theorems:** 1,811
+  - **Make Target / Notes:** `make verify-acr` (also run by `make verify`)
+- **Cryptography & TLS/ASN.1:**
+  - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`)
+  - **Files:** 26
+  - **Public Theorems:** 1,227
+  - **Total Theorems:** 1,478
+  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` for 1,328 deduplicated public theorems; breakdown in [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](CRYPTOGRAPHY.md))
+- **AlienWeb Safety:**
+  - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) (`AlienWebSafety.lean`, `AlienWebWave6Safety.lean`, `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`)
+  - **Files:** 5
+  - **Public Theorems:** 925
+  - **Total Theorems:** 1,167
+  - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`)
+- **Alien-ML:**
+  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`)
+  - **Files:** 3
+  - **Public Theorems:** 143
+  - **Total Theorems:** 143
+  - **Make Target / Notes:** `make verify-ml` (also run by `make verify`)
+- **AlienMVC Safety:**
+  - **Directory / Files:** [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)
+  - **Files:** 1
+  - **Public Theorems:** 143
+  - **Total Theorems:** 143
+  - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`)
+- **AlienDB Safety & Extracted Code:**
+  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) (`AlienDbSafety.lean`, `AlienDbExtracted.lean`, `AlienDbExtractedProof.lean`)
+  - **Files:** 3
+  - **Public Theorems:** 386
+  - **Total Theorems:** 567
+  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 30 public / 57 total, imports `AlienPrelude.lean` + `check-db-extraction.aln` 0-drift gate)
+- **AlienDW Optimizer & GPU Layout:**
+  - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
+  - **Files:** 1
+  - **Public Theorems:** 148
+  - **Total Theorems:** 155
+  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`; 148 `#print axioms`-audited)
+- **AlienOS Layer-0 Microkernel:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`)
+  - **Files:** 6
+  - **Public Theorems:** 215
+  - **Total Theorems:** 389
+  - **Make Target / Notes:** `make verify-os` (also run by `make verify`; see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md))
+- **AlienOS Proven Access (AlienFS):**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`)
+  - **Files:** 4
+  - **Public Theorems:** 177
+  - **Total Theorems:** 177
+  - **Make Target / Notes:** `make verify-alienfs` (also run by `make verify`; see [AlienFS & Proven Access](ALIEN-FS-PROVEN-ACCESS-DESIGN.md))
+- **AlienOS Boot, Packages & Keystore:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`)
+  - **Files:** 4
+  - **Public Theorems:** 501
+  - **Total Theorems:** 501
+  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, each pinned again by a typed obligation, Appendix C pin certificate; see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md))
+- **AlienOS HW-HAL Proven Device Access:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`)
+  - **Files:** 4
+  - **Public Theorems:** 232
+  - **Total Theorems:** 232
+  - **Make Target / Notes:** `make verify-alienhal` (also run by `make verify`; see [AlienOS Hardware HAL](ALIEN-OS-HW-HAL-DESIGN.md))
+- **AlienOS Desktop Decision Kernel:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`)
+  - **Files:** 4
+  - **Public Theorems:** 214
+  - **Total Theorems:** 214
+  - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses and the `AOSD1` certificate; see [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md))
+- **AlienNet Decision Kernel:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`)
+  - **Files:** 5
+  - **Public Theorems:** 510
+  - **Total Theorems:** 532
+  - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, and 8 killed mutation fixtures plus 4 redundant-guard fixtures, each with a Lean equivalence lemma; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md))
+- **AlienOS Extracted Code & SMP:**
+  - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`)
+  - **Files:** 3
+  - **Public Theorems:** 178
+  - **Total Theorems:** 178
+  - **Make Target / Notes:** `make verify-os-extract` (also run by `make verify`; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md))
+- **Hardware Sensor Interlock FSM:**
+  - **Directory / Files:** [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean)
+  - **Files:** 1
+  - **Public Theorems:** 8
+  - **Total Theorems:** 12
+  - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate)
+- **Audio DSP (`audio_rt`) Shared Model & Wave 1 Kernels:**
+  - **Directory / Files:** [`bench/verify/audio_rt/AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean)
+  - **Files:** 1
+  - **Public Theorems:** 145
+  - **Total Theorems:** 145
+  - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and the four certified Wave 1 kernels with a byte-exact freshness check; `AdspContract.txt` freezes the 133 shared-model theorems, and `cert_emit` generates 12 IR-level per-kernel theorems (`layout_ok`, `access_in_bounds` over `IExpr`/`AllInRange`/`wordEval`, and `work_bound` over `Prog`/`staticBound`) for fused `adsp_w1_gain_mix`, `adsp_w1_biquad8` (W1), `adsp_w2_svf16` (W2), and `adsp_w1_delay`; see [Audio DSP Design](ALIEN-AUDIO-DSP-DESIGN.md#64-lean-4-theorems))
+- **AlienPrivacy:**
+  - **Directory / Files:** [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`)
+  - **Files:** 3
+  - **Public Theorems:** 69
+  - **Total Theorems:** 95
+  - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md))
+- **Total:**
+  - **Directory / Files:** `bench/verify/**/*.lean`
+  - **Files:** **102**
+  - **Public Theorems:** **7,727**
+  - **Total Theorems:** **9,124**
+  - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Wave 7, 7.5 & 8 web proofs.** [`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) covers BREACH-aware compression and conditional responses, GCRA rate limits, bounded S3-FIFO cache eviction and canonical cache keys, and OpenAPI secret exclusion. The cache invariant is proved by induction over get, put and namespace purge, including the states left by a busy put. These are proofs about the logical models, not runtime allocation or actor mailboxes. `make verify-wave7` checks the pinned model prefix, required theorem names, the generated vectors (included in the public count), and every public theorem's axiom report. [`AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean) proves RFC 9110 `HEAD` framing across H1/H2/H3, single byte-range / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints` injection freedom and protocol suppression (`make verify-wave75`, 49 public / 50 total theorems). [`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean) proves five Init-only Lean 4.36.0 safety models (`W8-M1 LivePatchSafety`, `W8-M2 AuthReplaySafety`, `W8-M3 AdminDisclosureSafety`, `W8-M4 ClientRedirectSafety`, and `W8-M5 BrotliStreamSafety`, **294 public / 379 total theorems** including 193 headline obligations, 57 joint non-vacuity witnesses, and 44 kernel-checked conformance vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)). `make verify-wave8` enforces the canonical path and marker line, Init-only imports, explicit `#print axioms` on every public theorem (zero synthetic fallback), witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; every rejection path is regression-tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
@@ -418,18 +555,36 @@ Alien is **strictly immutable** (zero mutable globals and zero heap write barrie
 
 Every `def` or `def-` with zero effect annotations is pure. Side effects require explicit, transitive capability tags:
 
-| Tag | `--caps` Name | Grants |
-|---|---|---|
-| `!io` | `io` | Standard output / I/O ([`print`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), etc.) |
-| `!fs-ro` | `fs-ro` | Read-only filesystem access & OS CSPRNG ([`read-file`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`mmap-file`](api-reference.md#os-filesystem--process-syscalls), [`sys-stat`](api-reference.md#os-filesystem--process-syscalls), [`sys-readdir`](api-reference.md#os-filesystem--process-syscalls), [`sys-random-bytes`](api-reference.md#os-filesystem--process-syscalls), read-only `fd-*` / `fd-mmap-*` / `uring-*`) |
-| `!fs` | `fs` (or `fs-rw`) | Read/write filesystem access ([`write-file`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`bytes-write-file`](api-reference.md#5-byte-scanners--immutable-binary-operations), [`sys-mkdir`](api-reference.md#os-filesystem--process-syscalls), [`sys-rename`](api-reference.md#os-filesystem--process-syscalls), [`sys-unlink`](api-reference.md#os-filesystem--process-syscalls), writable `fd-*` / `uring-*`) |
-| `!net` | `net` | Network / TCP actor transport, `AF_UNIX` sockets, and POSIX SHM rings ([`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`unix-*`](api-reference.md#generation-pinned-af_unix-domain-sockets-8), `shm-ring-*`) |
-| `!exec` | `exec` | External process execution ([`sys-exec`](api-reference.md#os-filesystem--process-syscalls), `proc-*`) |
-| `!actors` | `actors` | Actor concurrency ([`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-timeout`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`self`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) |
-| `!jit` | `jit` | In-process JIT & sandboxes ([`xa-jit-call`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), [`xa-jit-sandbox*`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4)) |
-| `!try` | `try` | Error trapping ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)); **independent of `jit`** |
-| `!ffi` | `ffi` | Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`); requires `--out-obj` and is unconditionally rejected inside sandboxes |
-| `!dyn` | *(annotation only)* | Required only for dynamic effectful closures/indirect calls not statically bounded by an effect-annotated or effect-polymorphic `(fn (A ...) R eff)` type |
+- **`!io`:**
+  - **`--caps` Name:** `io`
+  - **Grants:** Standard output / I/O ([`print`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), etc.)
+- **`!fs-ro`:**
+  - **`--caps` Name:** `fs-ro`
+  - **Grants:** Read-only filesystem access & OS CSPRNG ([`read-file`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`mmap-file`](api-reference.md#os-filesystem--process-syscalls), [`sys-stat`](api-reference.md#os-filesystem--process-syscalls), [`sys-readdir`](api-reference.md#os-filesystem--process-syscalls), [`sys-random-bytes`](api-reference.md#os-filesystem--process-syscalls), read-only `fd-*` / `fd-mmap-*` / `uring-*`)
+- **`!fs`:**
+  - **`--caps` Name:** `fs` (or `fs-rw`)
+  - **Grants:** Read/write filesystem access ([`write-file`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`bytes-write-file`](api-reference.md#5-byte-scanners--immutable-binary-operations), [`sys-mkdir`](api-reference.md#os-filesystem--process-syscalls), [`sys-rename`](api-reference.md#os-filesystem--process-syscalls), [`sys-unlink`](api-reference.md#os-filesystem--process-syscalls), writable `fd-*` / `uring-*`)
+- **`!net`:**
+  - **`--caps` Name:** `net`
+  - **Grants:** Network / TCP actor transport, `AF_UNIX` sockets, and POSIX SHM rings ([`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`unix-*`](api-reference.md#generation-pinned-af_unix-domain-sockets-8), `shm-ring-*`)
+- **`!exec`:**
+  - **`--caps` Name:** `exec`
+  - **Grants:** External process execution ([`sys-exec`](api-reference.md#os-filesystem--process-syscalls), `proc-*`)
+- **`!actors`:**
+  - **`--caps` Name:** `actors`
+  - **Grants:** Actor concurrency ([`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-timeout`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`self`](api-reference.md#os-thread-actors--distributed-tcp-nodes))
+- **`!jit`:**
+  - **`--caps` Name:** `jit`
+  - **Grants:** In-process JIT & sandboxes ([`xa-jit-call`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), [`xa-jit-sandbox*`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4))
+- **`!try`:**
+  - **`--caps` Name:** `try`
+  - **Grants:** Error trapping ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)); **independent of `jit`**
+- **`!ffi`:**
+  - **`--caps` Name:** `ffi`
+  - **Grants:** Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`); requires `--out-obj` and is unconditionally rejected inside sandboxes
+- **`!dyn`:**
+  - **`--caps` Name:** *(annotation only)*
+  - **Grants:** Required only for dynamic effectful closures/indirect calls not statically bounded by an effect-annotated or effect-polymorphic `(fn (A ...) R eff)` type
 
 ### Effect-Annotated & Effect-Polymorphic Function Types (Static Capabilities Without `!dyn`)
 
@@ -544,14 +699,24 @@ SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against
 
 ### Connection Budgets, Flood Eviction & Memory Back-Pressure
 
-| Limit / Parameter | Value | Enforcement & Behavior |
-|---|---|---|
-| Pre-auth handshake slots | **32** | Under >32 concurrent unauthenticated handshakes, evicts one pre-auth slot round-robin (**never** evicts an authenticated peer). Under flood, ~7.5% of legitimate connects may be evicted; `node-connect` raises a `LispError` naming the cause and callers should retry. |
-| Authenticated connections | **128** | Refuses before greeting when possible, otherwise returns a short rejection after client MAC; connector reports `listener at capacity`. |
-| Per-connection pending queue cap | **16 MiB** | Counts bytes of TCP-delivered messages queued in mailboxes (each small message costs its 4 KiB node size). A connection with nothing outstanding always receives its next frame. |
-| Process-wide pending queue cap | **256 MiB** | Plus a **32 MiB shared exemption pool** admitting quiet peers holding `<= 256 KiB`, giving a **288 MiB hard total bound** across both live and orphaned (already-closed) connections (measured: 2,000–6,000 connections queueing 256 KiB on a non-receiving actor plateau at `~288 MiB` RSS). |
-| Flow-control polling & stall disconnect | **`1..50 ms`** backoff / **`30 s`** stall | Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded. |
-| Wire decoding & quotas | **61-bit fixnum** / **8 MiB** symbols / **256** depth / **16 MiB** frame | Frames whose int tag does not fit a 61-bit fixnum are rejected as malformed. Bounded/recoverable decoding enforces `SO_RCVTIMEO`, cursor/depth quotas (AST nesting depth `<= 256`, frames `<= 16 MiB`), and an **8 MiB** remote-symbol interning quota. Packed `f32`/`i32`/`u8-vec` use wire tags `16..18`; futures and closures are rejected on remote TCP messages on every backend. |
+- **Pre-auth handshake slots:**
+  - **Value:** **32**
+  - **Enforcement & Behavior:** Under >32 concurrent unauthenticated handshakes, evicts one pre-auth slot round-robin (**never** evicts an authenticated peer). Under flood, ~7.5% of legitimate connects may be evicted; `node-connect` raises a `LispError` naming the cause and callers should retry.
+- **Authenticated connections:**
+  - **Value:** **128**
+  - **Enforcement & Behavior:** Refuses before greeting when possible, otherwise returns a short rejection after client MAC; connector reports `listener at capacity`.
+- **Per-connection pending queue cap:**
+  - **Value:** **16 MiB**
+  - **Enforcement & Behavior:** Counts bytes of TCP-delivered messages queued in mailboxes (each small message costs its 4 KiB node size). A connection with nothing outstanding always receives its next frame.
+- **Process-wide pending queue cap:**
+  - **Value:** **256 MiB**
+  - **Enforcement & Behavior:** Plus a **32 MiB shared exemption pool** admitting quiet peers holding `<= 256 KiB`, giving a **288 MiB hard total bound** across both live and orphaned (already-closed) connections (measured: 2,000–6,000 connections queueing 256 KiB on a non-receiving actor plateau at `~288 MiB` RSS).
+- **Flow-control polling & stall disconnect:**
+  - **Value:** **`1..50 ms`** backoff / **`30 s`** stall
+  - **Enforcement & Behavior:** Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded.
+- **Wire decoding & quotas:**
+  - **Value:** **61-bit fixnum** / **8 MiB** symbols / **256** depth / **16 MiB** frame
+  - **Enforcement & Behavior:** Frames whose int tag does not fit a 61-bit fixnum are rejected as malformed. Bounded/recoverable decoding enforces `SO_RCVTIMEO`, cursor/depth quotas (AST nesting depth `<= 256`, frames `<= 16 MiB`), and an **8 MiB** remote-symbol interning quota. Packed `f32`/`i32`/`u8-vec` use wire tags `16..18`; futures and closures are rejected on remote TCP messages on every backend.
 
 ### Post-Handshake Security & Remote Code Shipping
 

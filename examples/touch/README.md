@@ -33,13 +33,21 @@ On each reload the host sends a fresh 16-byte challenge, then reads the 60-byte 
 
 ### Build targets
 
-| `--target` | Output under `--out` | Prerequisites |
-|---|---|---|
-| `ambc` | `app.ambc`, checked AMBC v1 | Alien only |
-| `aot-c11` | `app.c`, compiler-checked freestanding C11 with `am_aot_vtable` | Clang |
-| `ios-arm64` | `ios-arm64.o`, iOS 17 arm64 Mach-O AOT module | Clang |
-| `android-arm64` | `android-arm64.o`, Android API 29 aarch64 ELF PIC AOT module | Clang |
-| `android-apk` | `app.apk`, signed arm64-v8a APK using the SDK activity | JDK 17, SDK platform 35, build-tools 35.0.0, Linux x86-64 NDK |
+- **`ambc`:**
+  - **Output under `--out`:** `app.ambc`, checked AMBC v1
+  - **Prerequisites:** Alien only
+- **`aot-c11`:**
+  - **Output under `--out`:** `app.c`, compiler-checked freestanding C11 with `am_aot_vtable`
+  - **Prerequisites:** Clang
+- **`ios-arm64`:**
+  - **Output under `--out`:** `ios-arm64.o`, iOS 17 arm64 Mach-O AOT module
+  - **Prerequisites:** Clang
+- **`android-arm64`:**
+  - **Output under `--out`:** `android-arm64.o`, Android API 29 aarch64 ELF PIC AOT module
+  - **Prerequisites:** Clang
+- **`android-apk`:**
+  - **Output under `--out`:** `app.apk`, signed arm64-v8a APK using the SDK activity
+  - **Prerequisites:** JDK 17, SDK platform 35, build-tools 35.0.0, Linux x86-64 NDK
 
 For **Direct Native ARM64 AOT** (emitting freestanding iOS Mach-O arm64 or Android ELF64 aarch64 `.o` modules directly from Alien with zero C compiler or Clang), use [`examples/touch/emit_arm64.aln`](emit_arm64.aln) (and [`bench/touch/bench_aot_arm64.aln`](../../bench/touch/bench_aot_arm64.aln)):
 
