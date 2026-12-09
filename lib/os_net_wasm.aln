@@ -839,6 +839,25 @@
            (ls2 (os-net-wasm-live-settle ls1 (bridgerecord-bridge-id br))))
       (live-res ls2 (cs/netcallresult-outcome cr))))
 
+  ;; Clear a pending 1-byte end-of-body probe after an empty non-final BYOB read so
+  ;; the next byob-plan call re-arms the probe cleanly.
+  (def- clear-probe-pending ((ls WasmLiveState) (br BridgeRecord)) -> WasmLiveState
+    (put-bridge ls
+      (make-bridgerecord
+        (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+        (bridgerecord-handle br) (bridgerecord-handle-gen br)
+        (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+        (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+        (bridgerecord-owner-dom br) (bridgerecord-owner-gen br) (bridgerecord-method br)
+        (bridgerecord-state br) (bridgerecord-abort-requested br)
+        (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+        (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+        (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+        (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+        (bridgerecord-head-entries br) (bridgerecord-status br)
+        (bridgerecord-head-begun br) (bridgerecord-head-committed br)
+        (bridgerecord-null-body br) nil 0 (bridgerecord-completed br))))
+
   ;; B9: consume one BYOB reader completion (bytes, done, byob-err). Requires head-committed == t;
   ;; enforces clen <= planned-view, transfers planned credit into core on publish (or releases it
   ;; on failure/zero-byte read), and fails closed with NetErrIndeterminate on any error.
@@ -859,9 +878,17 @@
              (let ((rel (release-planned-unit ls br)))
                (fail-bridge-indeterminate (car rel) (cdr rel) "read_failed")))
             ((bridgerecord-probe-pending br)
-             (if (and done (fx= clen 0))
-               (finish-bridge-eof ls br (bridgerecord-resp-delivered br) st0)
-               (fail-bridge-indeterminate ls br "response_too_large")))
+             (cond
+               ((and done (fx= clen 0))
+                (finish-bridge-eof ls br (bridgerecord-resp-delivered br) st0))
+               ((fx= clen 0)
+                (live-res (clear-probe-pending ls br)
+                          (cs/net-outcome-ok "ok" 3 (bridgerecord-status br)
+                                             (bridgerecord-staged-body-bytes br)
+                                             (bridgerecord-resp-delivered br) ""
+                                             (bridgerecord-handle br)
+                                             (bridgerecord-handle-gen br) nil)))
+               (t (fail-bridge-indeterminate ls br "response_too_large"))))
             ((fx= clen 0)
              (let* ((rel (release-planned-unit ls br))
                     (ls1 (car rel))
