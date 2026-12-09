@@ -229,34 +229,34 @@
   ;; True iff 64-bit WCV (lo, hi) is strictly greater than 1 (rejects 0 and 1 at any counter frequency).
   (def- wcv-valid-p ((lo i64) (hi i64)) -> bool (or (fx> hi 0) (fx> lo 1)))
 
-  ;; Conservative ms for 64-bit (alo:ahi - blo:bhi) at freq Hz; returns cap-ms+1 if diff exceeds cap-ms, 0 if <= 0.
+  ;; Conservative ms for 64-bit (wlo:whi - clo:chi) at freq Hz; returns cap-ms+1 if tick delta exceeds floor(cap-ms*freq/1000), 0 if <= 0.
   (def- wcv-diff-ms ((wlo i64) (whi i64) (clo i64) (chi i64) (freq i64) (cap-ms i64)) -> i64
     (if (or (fx<= freq 0) (fx<= cap-ms 0) (not (wcv-gt-p wlo whi clo chi))) 0
       (let* ((brw (if (fx< wlo clo) 1 0))
              (dlo (if (fx= brw 1) (fx- (fx+ wlo 4294967296) clo) (fx- wlo clo)))
-             (dhi (fx- (fx- whi chi) brw))
-             (lo-ms (fx/ (fx* dlo 1000) freq))
-             (per-hi (fx/ 4294967296000 freq))
-             (hi-ms (cond ((or (fx<= dhi 0) (fx<= per-hi 0)) 0)
-                          ((fx>= dhi (fx+ (fx/ cap-ms per-hi) 1)) (fx+ cap-ms 1))
-                          (t (fx* dhi per-hi))))
-             (tot (fx+ hi-ms lo-ms)))
-        (if (fx> tot cap-ms) (fx+ cap-ms 1) tot))))
+             (dhi (fx- (fx- whi chi) brw)) (q (fx/ cap-ms 1000)) (r (fxmod cap-ms 1000)))
+        (if (fx> q (fx/ 576460752303423487 freq))
+          (let ((tot (fx+ (fx* dhi (fx/ 4294967296000 freq)) (fx/ (fx* dlo 1000) freq))))
+            (if (fx> tot cap-ms) (fx+ cap-ms 1) tot))
+          (let ((max-t (fx+ (fx* q freq) (fx/ (fx* r freq) 1000))))
+            (if (wcv-gt-p dlo dhi (fxand max-t 4294967295) (fxshr max-t 32)) (fx+ cap-ms 1)
+              (let ((dt (fx+ (fxshl dhi 32) dlo)))
+                (fx+ (fx* (fx/ dt freq) 1000) (fx/ (fx* (fxmod dt freq) 1000) freq)))))))))
 
   ;; Record a monotonic hardware counter sample (clo, chi) observed at k-now ms.
   (def- record-cnt ((pb PowerBroker) (clo i64) (chi i64) (k-now i64)) -> PowerBroker
     (powerbroker-with-last-cnt-ms (powerbroker-with-last-cnt-hi (powerbroker-with-last-cnt-lo pb clo) chi) k-now))
 
-  ;; True iff (clo, chi) is monotonic against last-cnt and consistent with elapsed HalReg.now-ms since last-cnt-ms.
-  (def- cnt-fresh-p ((pb PowerBroker) (k-now i64) (freq i64) (clo i64) (chi i64)) -> bool
+  ;; Return conservative staleness in ms (>= 0) of (clo, chi) against observed last-cnt at k-now, or -1 if unobserved/stale/regressed.
+  (def- cnt-stale-ms ((pb PowerBroker) (k-now i64) (freq i64) (clo i64) (chi i64)) -> i64
     (let ((lms (powerbroker-last-cnt-ms pb)))
-      (if (fx< lms 0) t
+      (if (or (fx< lms 0) (fx<= freq 0)) -1
         (let ((llo (powerbroker-last-cnt-lo pb)) (lhi (powerbroker-last-cnt-hi pb)) (dt (fx- k-now lms)))
-          (cond ((or (fx< dt 0) (wcv-gt-p llo lhi clo chi)) nil)
-                ((fx<= freq 0) t)
-                (t (let ((slack (if (fx>= freq 1000) 1 (fx/ (fx+ 999 freq) freq))))
-                     (if (fx<= dt slack) t
-                       (fx>= (wcv-diff-ms clo chi llo lhi freq dt) (fx- dt slack))))))))))
+          (if (or (fx< dt 0) (wcv-gt-p llo lhi clo chi)) -1
+            (let* ((slack (if (fx>= freq 1000) 1 (fx/ (fx+ 999 freq) freq)))
+                   (el (if (fx= dt 0) 0 (wcv-diff-ms clo chi llo lhi freq dt)))
+                   (st (if (fx> dt el) (fx- dt el) 0)))
+              (if (fx> st slack) -1 st)))))))
 
   ;; Mark a latched transition as FINAL-PET with unknown expiry (needs-immediate-reset = t, deadline = now-ms).
   (def- mark-imm-final-pet ((pb PowerBroker) (now-ms i64)) -> PowerBroker
@@ -667,11 +667,11 @@
                  ((res/None) (step-err (mark-imm-final-pet pb k-now) "ERR_NOSYS"))
                  ((res/Some wdt) (start-wdt-pet pb wdt (WDT-OP-FINAL-PET) k-now 0 req-id worst-fence-ms)))))))
 
-  ;; Final pet step 2: verifies boot/dev/op-seq/phase, coherent WCV > 1, fresh counter & 0 < (WCV - now-cnt) <= armed-ms; else sets immediate-reset.
+  ;; Final pet step 2: verifies boot/dev/op-seq/phase, coherent WCV > 1, observed fresh counter & exact tick delta <= armed-ms; else sets immediate-reset.
   (def power-final-pet-complete ((pb PowerBroker) (reg hc/HalReg) (step ht/DrvStep) (now-cnt-lo i64) (now-cnt-hi i64))
       -> (pair PowerBroker ht/DevOutcome)
     (let* ((cfg (powerbroker-cfg pb)) (pend (powerbroker-pending pb)) (k-now (hc/halreg-now-ms reg))
-           (rid (wdtpending-req-id pend)) (now-ms (wdtpending-now-ms pend))
+           (rid (wdtpending-req-id pend)) (now-ms (wdtpending-now-ms pend)) (fq (wdtpending-freq-hz pend))
            (wf-ms (wdtpending-worst-fence-ms pend)) (armed-ms (powerbroker-wdt-armed-ms pb))
            (pb-clr (powerbroker-with-pending pb (no-pending))))
       (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (pb-err pb 1 "ERR_STALE"))
@@ -682,27 +682,24 @@
             ((or (not (wired-wdt-matches-p pb reg pend)) (not (fx= (hc/halreg-power-latch reg) rid))
                  (not (fx= (powerbroker-transition-req pb) rid)) (not (fx= (powerbroker-transition-state pb) (PWR-ST-ADMITTED))))
              (pb-err pb-clr 1 "ERR_STALE"))
-            (t (let* ((fresh (and (fx>= k-now now-ms) (cnt-fresh-p pb k-now (wdtpending-freq-hz pend) now-cnt-lo now-cnt-hi)))
-                      (wcv-opt (if (and fresh (powerconfig-wdt-readback cfg)) (step-new-wcv pb pend step) (res/None)))
+            (t (let* ((stale (if (fx>= k-now now-ms) (cnt-stale-ms pb k-now fq now-cnt-lo now-cnt-hi) -1))
+                      (wcv-opt (if (and (fx>= stale 0) (powerconfig-wdt-readback cfg)) (step-new-wcv pb pend step) (res/None)))
                       (rem-ms (match wcv-opt
-                                ((res/Some pr)
-                                 (wcv-diff-ms (car pr) (cdr pr) now-cnt-lo now-cnt-hi (wdtpending-freq-hz pend) armed-ms))
+                                ((res/Some pr) (wcv-diff-ms (car pr) (cdr pr) now-cnt-lo now-cnt-hi fq armed-ms))
                                 ((res/None) 0)))
                       (confirmed (and (res/some-p wcv-opt) (fx> rem-ms 0) (fx<= rem-ms armed-ms)))
-                      (budget (if confirmed (fx- rem-ms wf-ms) -1))
+                      (budget (if confirmed (fx- (fx- rem-ms stale) wf-ms) -1))
                       (imm (or (not confirmed) (fx<= budget 0)))
                       (dl (if imm k-now (fx+ k-now budget)))
                       (pb1 (powerbroker-with-commit-deadline-ms
                              (powerbroker-with-needs-immediate-reset
-                               (powerbroker-with-final-pet-done (powerbroker-with-transition-state pb-clr (PWR-ST-FINAL-PET)) t)
-                               imm) dl))
+                               (powerbroker-with-final-pet-done (powerbroker-with-transition-state pb-clr (PWR-ST-FINAL-PET)) t) imm) dl))
                       (pb2 (if confirmed
                              (match wcv-opt
                                ((res/Some pr) (record-cnt (record-pet-wcv pb1 k-now pr) now-cnt-lo now-cnt-hi k-now))
                                ((res/None) pb1))
                              pb1)))
-                 (if imm
-                   (cons pb2 (hc/hal-err 3 "ERR_DEV_TIMEOUT" (if confirmed budget -1)))
+                 (if imm (cons pb2 (hc/hal-err 3 "ERR_DEV_TIMEOUT" (if confirmed budget -1)))
                    (cons pb2 (hc/hal-ok (ht/DvInt budget) 0))))))))
 
   ;; Initialize broker transition fields on fresh admission or kernel-reset latch, preserving any prior needs-immediate-reset.
@@ -712,16 +709,15 @@
         (powerbroker-with-kernel-forced
           (powerbroker-with-final-pet-done
             (powerbroker-with-transition-state
-              (powerbroker-with-transition-kind (powerbroker-with-transition-req pb rid) kind) (PWR-ST-ADMITTED))
-            nil)
+              (powerbroker-with-transition-kind (powerbroker-with-transition-req pb rid) kind) (PWR-ST-ADMITTED)) nil)
           forced) reason) 0))
 
   ;; Record a confirmed watchdog pet's monotonic timestamp, count increment and 64-bit WCV pair.
   (def- record-pet-wcv ((pb PowerBroker) (lpet i64) (pr (pair i64 i64))) -> PowerBroker
     (powerbroker-with-last-wcv-hi
       (powerbroker-with-last-wcv-lo
-        (powerbroker-with-pet-count (powerbroker-with-last-confirmed-pet-ms pb lpet) (fx+ (powerbroker-pet-count pb) 1))
-        (car pr)) (cdr pr)))
+        (powerbroker-with-pet-count (powerbroker-with-last-confirmed-pet-ms pb lpet) (fx+ (powerbroker-pet-count pb) 1)) (car pr))
+      (cdr pr)))
 
   ;; True iff PlatformOps plat provides at least one action method for power transition kind.
   (def- plat-supports-kind-p ((plat ht/PlatformOps) (kind i64)) -> bool
