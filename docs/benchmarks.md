@@ -700,7 +700,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
-  - In a separate [6M-row direct-on-disk Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (20 interleaved runs on CPUs 0–7, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **33.51 ms** (down from 37.85 ms, `-11.4%`).
+  - In the [6M-row direct-on-disk `io_uring` Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (pinned quiet Genoa cores, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **20.50 ms** (down from `37.85 ms`, `-45.8%`; beating DuckDB `24.84 ms`) and PQ3 runs in **5.15 ms**. Full 22-query TPC-H SF1 Dynamic AQL (`T=8`) completes in **489.1 ms** (**2.57x** faster than DuckDB `1,258 ms`, **1.35x** faster than DataFusion `660 ms`).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -1150,40 +1150,33 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
-- **Full-Fidelity 720p Paint** (200 cards, rounded + glyphs):
-  - **AlienBrowser (`-O2`):** **104 us** (`9,615 FPS`)
-  - **C11 (`-O3`):** 222 us (**2.13x** faster)
-  - **Rust (`-O3`):** 279 us (**2.68x** faster)
-  - **Bun (JSC):** 1,322 us (**12.7x** faster)
-  - **Node.js (V8):** 1,623 us (**15.6x** faster)
+- **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
+  - **AlienBrowser (`-O2`):** **103 us** (`9,709 FPS`)
+  - **C11 (`-O3`):** 222 us | **Rust (`-O3`):** 279 us | **Bun (JSC):** 1,322 us | **Node.js (V8):** 1,623 us
+  - **Result:** **#1** (**2.16x** C11, **2.71x** Rust, **12.8x** Bun, **15.8x** Node)
 - **Dirty-Tile Repaint** (1/15 tile, full fidelity):
-  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`, **1.38x** faster than flat `11 us`)
-  - **C11 (`-O3`):** 30 us (**3.75x** faster; `11 us` flat)
-  - **Rust (`-O3`):** 35 us (**4.38x** faster; `11 us` flat)
-  - **Bun (JSC):** 106 us (**13.3x** faster)
-  - **Node.js (V8):** 213 us (**26.6x** faster)
+  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
+  - **C11 (`-O3`):** 30 us (`11 us` flat) | **Rust (`-O3`):** 35 us (`11 us` flat) | **Bun (JSC):** 106 us | **Node.js (V8):** 213 us
+  - **Result:** **#1** (**3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node; **1.38x** faster than flat `11 us`)
 - **20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx):
   - **AlienBrowser (`-O2`):** **8 us**
-  - **Bun (JSC):** 124 us (**15.5x** faster)
-  - **C11 (`-O3`):** 125 us (**15.6x** faster)
-  - **Rust (`-O3`):** 378 us (**47.3x** faster)
-  - **Node.js (V8):** 509 us (**63.6x** faster)
+  - **Bun (JSC):** 124 us | **C11 (`-O3`):** 125 us | **Rust (`-O3`):** 378 us | **Node.js (V8):** 509 us
+  - **Result:** **#1** (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **55 ns** / **68 ns**
-  - **C11 (`-O3`):** 42 ns (unsandboxed)
-  - **Rust (`-O3`):** 33 ns (unsandboxed)
-  - **Node.js (V8):** 297 ns (`AMLV1` **5.40x**, `JBC` **4.37x**)
-  - **Bun (JSC):** 480 ns (`AMLV1` **8.73x**)
+  - **AlienBrowser (`-O2`):** **56 ns** (`AMLV1`) / **70 ns** (`JBC`)
+  - **C11 (`-O3`):** 42 ns (unsandboxed) | **Rust (`-O3`):** 33 ns (unsandboxed) | **Node.js (V8):** 297 ns | **Bun (JSC):** 480 ns
+  - **Result:** **#1 vs VMs** (`AMLV1` **5.30x** V8 & **8.57x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC)
 - **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
-  - **AlienBrowser (`-O2`):** **206 us** (`35 us` parse, `33 us` layout)
-  - **Speedup vs Legacy (`1,278 us`):** **6.20x faster** cold frame, **32.8x faster** parse
+  - **AlienBrowser (`-O2`):** **202 us** (`35 us` parse, `30 us` layout, `103 us` paint) vs Legacy `1,342 us` (`19 us` layout, `79 us` paint)
+  - **Result:** **6.64x faster** cold frame & **32.8x faster** parse vs Legacy
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
-  - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `207 us` frame; full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame)
+  - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `202 us` frame)
+  - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
   - **AlienBrowser (`-O2`):** **1 us** layout / **9 us** E2E (**111,111 live DOM+pixel updates/sec**)
-- **Stripped Zero-Import Wasm32 Profiles:**
-  - **AlienBrowser (`-O2`):** **4.82 MiB** Full / **1.04 MiB** Slim / **534 KiB** Core (`220 KiB` gz)
-  - **Details:** `0` Wasm imports, `35` Full exports, `8.5 ms` cold 3-TTF boot, `0.00 MB` soak drift
+- **5 Stripped Zero-Import Wasm32 Profiles:**
+  - **Sizes (`python3 zlib` level 9 gzip):** **3.98 MiB** (`1.56 MiB` gz) Lean Web (+**1.01 MiB** / `413 KiB` gz Lazy Media) / **5.13 MiB** (`2.02 MiB` gz) Full / **1.04 MiB** (`421 KiB` gz) Slim / **535 KiB** (`221 KiB` gz) Core
+  - **Runtime:** `0` Wasm imports (`39` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; `0.00 MB` soak drift, `48.69 MB` peak)
 
 
 ## 9. Additional A/B Harnesses
