@@ -44,6 +44,7 @@
   (import dw.aql_exec_agg :as av)
   (import dw.aql_exec_fast :as sf)
   (import dw.aql_exec_ext :as ext)
+  (import dw.aql_exec_util :as au)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Stripe Pruning, Full-Inclusion Detection & Chunk Worklist Helpers
@@ -361,11 +362,6 @@
   (def- next-pow2-ge ((target i64) (p2 i64)) -> i64
     (if (fx>= p2 target) p2 (next-pow2-ge target (fxshl p2 1))))
 
-  (def- ht-hash-slot ((k i64) (mask i64)) -> i64
-    (let* ((h1 (fxxor k (fxshr k 29)))
-           (h2 (fx* h1 1140071481932319847)))
-      (fxand (fxxor h2 (fxshr h2 27)) mask)))
-
   ;; Collect all DwChunks of a DwTable into a flat pvec.
   (def- collect-all-chunks-st ((sts (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
     (if (fx>= si ns) acc
@@ -537,7 +533,7 @@
        (let* ((k (c/dw-col-i64-at kcol r))
               (mn1 (if (or (fx= seen 0) (fx< k bmin)) k bmin))
               (mx1 (if (or (fx= seen 0) (fx> k bmax)) k bmax))
-              (sl (ht-hash-slot k mask))
+              (sl (au/dw-hash-i64-slot k mask))
               (hd (i32-vec-ref hhead sl)))
          (cond
            ((fx= hd 0)
@@ -743,7 +739,7 @@
        (i32-vec-ref (dwvechashtable-dir-head ht) (fx- k (dwvechashtable-bmin ht))))
       (t
        (ht-probe-head (dwvechashtable-ht-keys ht) (dwvechashtable-ht-head ht) k
-                      (ht-hash-slot k (dwvechashtable-mask ht)) (dwvechashtable-mask ht)))))
+                      (au/dw-hash-i64-slot k (dwvechashtable-mask ht)) (dwvechashtable-mask ht)))))
 
   (def- probe-chunk-lp ((ht DwVecHashTable) (kind p/DwJoinKind) (lcols (pvec c/DwColChunk)) (kcol c/DwColChunk)
                         (idx (? i32-vec)) (i i64) (n i64)
@@ -1149,13 +1145,6 @@
   (def dw-vec-proj-rows ((rs (list (pvec s/DwVal))) (es (pvec p/DwExpr))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (proj-rows-lp rs es (pvec-len es) nil))
 
-  ;; Slice rows[off .. off + lim).
-  (def- slice-rows ((rs (list (pvec s/DwVal))) (off i64) (lim i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
-    (cond
-      ((or (null rs) (fx<= lim 0)) (reverse acc))
-      ((fx> off 0) (slice-rows (cdr rs) (fx- off 1) lim acc))
-      (t (slice-rows (cdr rs) 0 (fx- lim 1) (cons (car rs) acc)))))
-
   ;; Compare two rows by DwSortKey pvec (returns <0 if a precedes b).
   (def- cmp-rows-keys ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (keys (pvec p/DwSortKey)) (i i64) (n i64)) -> i64
     (if (fx>= i n) 0
@@ -1191,8 +1180,8 @@
 
   (def dw-vec-topn-rows ((rs (list (pvec s/DwVal))) (keys (pvec p/DwSortKey)) (lim i64) (off i64)) -> (list (pvec s/DwVal))
     (if (and (fx> lim 0) (fx<= lim 64) (fx>= off 0) (fx<= off 64) (fx<= (fx+ off lim) 64))
-      (slice-rows (topk-scan-lp rs keys (pvec-len keys) (fx+ off lim) nil) off lim nil)
-      (slice-rows (ea/dw-exec-sort-rows rs keys) off lim nil)))
+      (au/dw-slice-rows (topk-scan-lp rs keys (pvec-len keys) (fx+ off lim) nil) off lim nil)
+      (au/dw-slice-rows (ea/dw-exec-sort-rows rs keys) off lim nil)))
 
   ;; True iff proj is empty or identity [0, 1, ..., nc-1] (zero-copy scan!).
   (def- identity-proj-lp ((proj (pvec i64)) (i i64) (n i64)) -> bool
@@ -1286,19 +1275,6 @@
   ;; Check whether all stripes of tbl have 0 NULLs on column ci (zone maps AND chunk validity bitmaps).
   (def- col-nonnull-stripes-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
     (sf/dw-fast-col-nonnull-p sts ci si ns))
-
-  ;; Check if aggs is [AggCountStar, AggSum(f64 col)] -> return f64 col index or -1.
-  (def- match-cs-f64-aggs ((sc s/DwSchema) (aggs (pvec p/DwAggSpec))) -> i64
-    (if (not (fx= (pvec-len aggs) 2)) -1
-      (let ((a0 (pvec-ref aggs 0)) (a1 (pvec-ref aggs 1)))
-        (if (and (match (p/dwaggspec-op a0) (p/AggCountStar t) (_ nil))
-                 (match (p/dwaggspec-op a1) (p/AggSum t) (_ nil))
-                 (null (p/dwaggspec-expr a1))
-                 (fx>= (p/dwaggspec-col a1) 0)
-                 (fx< (p/dwaggspec-col a1) (s/dw-schema-col-count sc))
-                 (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (p/dwaggspec-col a1))) (s/DwF64 t) (_ nil)))
-          (p/dwaggspec-col a1)
-          -1))))
 
   ;; Match paired (col >= lo AND col <= hi) on the same f64 column -> (col, lo, hi) or nil.
   (def- match-f64-range-pred ((pr (? p/DwPred))) -> (? (tuple i64 f64 f64))
@@ -1400,7 +1376,7 @@
           (if (not (null d2q))
             (let ((work (dw-vec-collect-stripe-work tbl pred)))
               (res/Ok (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-slice d2q work 0 (pvec-len work)))))
-            (let ((gpl (av/dw-vec-plan-grp tbl gcs aggs)) (cs-fcol (match-cs-f64-aggs sc aggs)))
+            (let ((gpl (av/dw-vec-plan-grp tbl gcs aggs)) (cs-fcol (au/dw-match-cs-f64-aggs sc aggs)))
               (cond
                 ((null gpl) (agg-fallback-on-tbl sc tbl pred gcs aggs))
                 ;; Fast path 1: ChunkStrDict DirectArray (0 hashing, 0 string alloc per row!).
@@ -1497,10 +1473,6 @@
                     (let ((pr (sf/dw-fast-star-join-slice ht items 0 (pvec-len items) lk (p/dwaggspec-col a1))))
                       (res/Ok (cons t (sf/dw-fast-star-finalize ht pr))))))))))))))
 
-  ;; Check whether PlanProject is an exact column-only projection [ExprCol c0, ...] and map keys if so.
-  (def- simple-col-proj-p ((es (pvec p/DwExpr)) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((match (pvec-ref es i) ((p/ExprCol _) t) (_ nil)) (simple-col-proj-p es (fx+ i 1) n)) (t nil)))
-
   ;; Fused unboxed PlanTopN (PlanHashAgg (PlanScan ...)) -> skips boxing 50K+ group rows!
   (def- try-fused-agg-topn ((tables (map str c/DwTable)) (tn str) (proj (pvec i64)) (pred (? p/DwPred))
                             (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
@@ -1531,7 +1503,7 @@
       ((p/PlanEmpty _) (res/Ok nil))
       ;; Fused Limit(Project(Sort(HashAgg(Scan)))) -> unboxed Top-K before boxing!
       ((p/PlanLimit (p/PlanProject (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys) es _) lim off)
-       (if (simple-col-proj-p es 0 (pvec-len es))
+       (if (au/dw-simple-col-proj-p es (fx+ (pvec-len gcs) (pvec-len aggs)) 0 (pvec-len es))
          (match (try-fused-agg-topn tables tn proj pred gcs aggs keys lim off)
            ((res/Err e) (res/Err e))
            ((res/Ok mrs)
@@ -1539,10 +1511,10 @@
               (dw-vec-proj-rows mrs es)
               (match (dw-vec-eval-plan cfg tables (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys))
                 ((res/Err e) (res/Err e))
-                ((res/Ok rs) (match (dw-vec-proj-rows rs es) ((res/Err e) (res/Err e)) ((res/Ok p1) (res/Ok (slice-rows p1 off lim nil)))))))))
+                ((res/Ok rs) (match (dw-vec-proj-rows rs es) ((res/Err e) (res/Err e)) ((res/Ok p1) (res/Ok (au/dw-slice-rows p1 off lim nil)))))))))
          (match (dw-vec-eval-plan cfg tables (p/PlanProject (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys) es (pvec-empty)))
            ((res/Err e) (res/Err e))
-           ((res/Ok rs) (res/Ok (slice-rows rs off lim nil))))))
+           ((res/Ok rs) (res/Ok (au/dw-slice-rows rs off lim nil))))))
       ((p/PlanTopN (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys lim off)
        (match (try-fused-agg-topn tables tn proj pred gcs aggs keys lim off)
          ((res/Err e) (res/Err e))
@@ -1615,7 +1587,7 @@
       ((p/PlanLimit inp lim off)
        (match (dw-vec-eval-plan cfg tables inp)
          ((res/Err e) (res/Err e))
-         ((res/Ok rs) (res/Ok (slice-rows rs off lim nil)))))
+         ((res/Ok rs) (res/Ok (au/dw-slice-rows rs off lim nil)))))
       ((p/PlanScan tn proj pred)
        (match (dw-vec-eval-table cfg tables pl)
          ((res/Err e) (res/Err e))
