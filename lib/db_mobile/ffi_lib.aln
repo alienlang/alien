@@ -1,0 +1,69 @@
+;;; Thin !ffi embedding shell over the runtime GC-rooted FFI state slot for wasm32 builds of AlienDB Mobile
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.2 option E, 5.4, 5.6, 15.2).
+;;; Keeps zero extern-c imports so wasm32 modules instantiate with zero host-function imports.
+(module db_mobile.ffi_lib
+  (export
+    wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close)
+
+  (import db_mobile.ffi_slot :as sl)
+
+  ;; Read or initialize the per-instance FfiSlotTable stored in the GC-rooted FFI state slot (up to 4 handles).
+  (def- (get-table s) () -> (sl/FfiSlotTable s) !ffi
+    (let ((raw (ffi-state-get)))
+      (if (null raw) (sl/ffi-table-empty 4) raw)))
+
+  ;; Open a new database handle in Idle state initialized with init-payload; returns handle >= 1 or -1..-15.
+  (def (wasm-adm-open s) ((init-payload s)) -> i64 !ffi
+    (let* ((tbl (get-table))
+           (pr0 (sl/ffi-table-open tbl init-payload)))
+      (if (fx>= (cdr pr0) 1)
+        (progn (ffi-state-set (car pr0)) (cdr pr0))
+        (cdr pr0))))
+
+  ;; Execute one ADMQ request on handle h via pure step-fn: (payload, raw-bytes) -> (new-payload . (resp . poisoned)).
+  ;; Accepts full 64-bit C-ABI int parameters and rejects out-of-i61 values with ADM-ABI-ERR-RANGE (-4).
+  (def (wasm-adm-exec s) ((h int) (req-ptr int) (req-len int)
+                          (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
+    (let* ((tbl (get-table))
+           (chk-h (sl/ffi-table-get-for-exec tbl h))
+           (len-rc (sl/ffi-check-exec-len req-len t)))
+      (cond
+        ((fx< (car chk-h) 0) (car chk-h))
+        ((fx< len-rc 0) len-rc)
+        ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
+        (t
+         (let ((slot (cdr chk-h)))
+           (if (null slot)
+             (sl/ADM-ABI-ERR-BAD-HANDLE)
+             (let* ((hid (sl/ffislot-handle slot))
+                    (raw (ffi-read-str req-ptr len-rc))
+                    (out (funcall step-fn (sl/ffislot-payload slot) raw))
+                    (new-p (car out))
+                    (resp (car (cdr out)))
+                    (pois (cdr (cdr out)))
+                    (cm (sl/ffi-table-commit-exec tbl hid new-p resp pois)))
+               (ffi-state-set (car cm))
+               (cdr cm))))))))
+
+  ;; Copy pending ADMR response of handle h into caller buffer dst[0..cap); returns len, -len if cap < len, or -1..-15.
+  (def (wasm-adm-read-response s) ((h int) (dst int) (cap int)) -> i64 !ffi
+    (let* ((tbl (get-table))
+           (chk (sl/ffi-table-check-read tbl h cap))
+           (rc (car chk)))
+      (cond
+        ((fx< rc 0) rc)
+        ((and (fx> rc 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+        (t
+         (let ((resp (cdr chk))
+               (hid (sl/ffi-int-to-i61-or h 0)))
+           (ffi-write-bytes dst rc resp)
+           (ffi-state-set (sl/ffi-table-consume-read tbl hid))
+           rc)))))
+
+  ;; Close handle h from Idle, ResponsePending, or Poisoned; returns 0 on success or -1..-15.
+  (def (wasm-adm-close s) ((h int)) -> i64 !ffi
+    (let* ((tbl (get-table))
+           (pr0 (sl/ffi-table-close tbl h)))
+      (if (fx= (cdr pr0) 0)
+        (progn (ffi-state-set (car pr0)) 0)
+        (cdr pr0)))))
