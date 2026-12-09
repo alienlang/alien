@@ -803,21 +803,21 @@ Measurements are captured by [`bench/alien_os/alienhal_bench.aln`](../bench/alie
 </p>
 
 - **Policy roots** (targets: Root 5 `< 60 ns` native p50; Roots 14 and 24 `< 15 ns` native p50; Wasm32 `< 2 us`):
-  - **Root 5 (`os-dev-dma-map-allowed-core`):** **30.15 ns** p50 / 31.95 ns p99 native `-O2` (C11 `-O3`: 10.36 ns); **79.92 ns** p50 / 129.97 ns p99 Wasm32 `-O2` under Node.js (**MET**).
-  - **Root 14 (`os-time-cert-ok`):** **5.08 ns** p50 / 5.70 ns p99 native `-O2` (C11 `-O3`: 3.28 ns); **9.82 ns** p50 / 10.08 ns p99 Wasm32 `-O2` (**MET**).
-  - **Root 24 (`os-ej-blank-cert`):** **1.72 ns** p50 / 2.50 ns p99 native `-O2` (C11 `-O3`: 1.83 ns, **1.06x faster than C11 `-O3`**); **7.00 ns** p50 / 7.66 ns p99 Wasm32 `-O2` (**MET**).
+  - **Root 5 (`os-dev-dma-map-allowed-core`):** **33.42 ns** p50 / 56.56 ns p99 native `-O2` (C11 `-O3`: 10.33 ns); **71.34 ns** p50 / 96.09 ns p99 Wasm32 `-O2` under Node.js (**MET**).
+  - **Root 14 (`os-time-cert-ok`):** **5.27 ns** p50 / 8.94 ns p99 native `-O2` (C11 `-O3`: 2.11 ns); **9.75 ns** p50 / 10.08 ns p99 Wasm32 `-O2` (**MET**).
+  - **Root 24 (`os-ej-blank-cert`):** **1.74 ns** p50 / 3.06 ns p99 native `-O2` (C11 `-O3`: 1.70 ns); **6.94 ns** p50 / 7.09 ns p99 Wasm32 `-O2` (**MET**).
 - **`TimePage` (`AOSTP1`) 120-byte seqlock read** (target: `< 25 ns` native p50, no IPC; all three arms read the exact same canonical 120-byte `os_time/time-page-encode` buffer and return exact `utc_lo_ms`):
-  - **Typed Alien-S S2 seqlock reader leaf (`atomic-load-acq-u64`, x86-64 TSO path):** **1.81 ns** p50 / 2.47 ns p99 native x86-64 vs. C11 `-O3` **1.88 ns** p50 (**1.04x faster than C11 `-O3`**, **MET**).
-  - **Pure Alien `os_time/time-page-read-once`:** 100.42 ns p50 / 106.63 ns p99 (reference control-plane model).
+  - **Typed Alien-S S2 seqlock reader leaf (`atomic-load-acq-u64`, x86-64 TSO path):** **1.75 ns** p50 / 2.64 ns p99 native x86-64 vs. C11 `-O3` **1.69 ns** p50 / 3.02 ns p99 (`1.04x`, **MET** by 14x vs. `< 25 ns`).
+  - **Pure Alien `os_time/time-page-read-once`:** 138.18 ns p50 / 177.83 ns p99 (reference control-plane model).
 - **NVMe 4 KiB QD1 synthetic CPU-only data-plane leaf** (target: driver CPU cost `<= 1.0x` C baseline; synthetic in-place queue/SQE/CQE CPU path; physical NVMe hardware leg reported when present):
-  - **Typed Alien-S S2 NVMe ring leaf (`nvme_qd1_step_s2` in `bench/alien_os/alienhal_s2_leaves.aln`):** **39.54 ns** p50 / 56.48 ns p99 native x86-64 vs. fair inlined C11 `-O3` identical-validation mutable-struct baseline **44.83 ns** p50 (**1.13x faster than C11 `-O3`**, **MET**; bit-exact parity across Pure Alien, S2 leaf, and C11 `-O3` on 1-step, 4B-aligned 2-PRP, 70-step multi-wrap, 1,000-step, and 50,000-step batches plus Root 7 `ns_lbas=2^52` and negative checks).
-  - **Pure Alien `os_hal_nvme` control-plane path** (immutable `NvmeQueueState` + PRP + Root 7 + 64-byte SQE + submit + CQE decode/match + `NvmeCqeMatch` proof): 392.79 ns p50 / 422.90 ns p99 (reference control-plane model).
+  - **Typed Alien-S S2 NVMe ring leaf (`nvme_qd1_step_s2` in `bench/alien_os/alienhal_s2_leaves.aln`):** **38.22 ns** p50 / 53.66 ns p99 native x86-64 vs. fair inlined C11 `-O3` identical-validation mutable-struct baseline **43.90 ns** p50 (**1.15x faster than C11 `-O3`**, **MET**; bit-exact parity across Pure Alien, S2 leaf, and C11 `-O3` on 1-step, 4B-aligned 2-PRP, 70-step multi-wrap, 1,000-step, and 50,000-step batches plus Root 7 `ns_lbas=2^52` and negative checks).
+  - **Pure Alien `os_hal_nvme` control-plane path** (immutable `NvmeQueueState` + PRP + Root 7 + 64-byte SQE + submit + CQE decode/match + `NvmeCqeMatch` proof): 505.91 ns p50 / 666.88 ns p99 (reference control-plane model).
   - **Real NVMe PCIe hardware latency leg:** `[SKIP]` (no real NVMe PCIe controller exposed in this environment).
 - **Firmware table parsing** (targets: 64 KiB FDT parse at least as fast as C baseline; ACPI server table walk `< 50 us`):
-  - **Typed Alien-S S2 ACPI 8-table semantic validator (`acpi_walk_s2` in `bench/alien_os/alienhal_s2_leaves.aln`, `RSDP` + `XSDT` + `MADT` + `MCFG` + `DMAR` + `FADT` + `HPET` + `SPCR`):** **0.26 us** p50 / 0.41 us p99 native x86-64 vs. C11 `-O3` single-pass semantic validator baseline **0.31 us** p50 (**1.19x faster than C11 `-O3`**, with exact parity on >1 KiB checksum tables, 16-RMRR DMAR, and all negative fixtures).
-  - **Pure Alien `os_hal_acpi` control-plane path** (allocating immutable parsed table structs): **1.18 us** p50 / 1.65 us p99 native `-O2` (**MET** by 42x vs. `< 50 us`).
-  - **Typed Alien-S S2 FDT 64 KiB validator/walker leaf (`fdt_walk_64k_s2` in `bench/alien_os/alienhal_s2_leaves.aln`, 65,536 B, 385 nodes, 1,152 props):** **11.81 us** p50 / 18.73 us p99 native x86-64 vs. fair SWAR C11 `-O3` single-pass scanner baseline **11.79 us** p50 (parity within `0.17%`, `1.002x`, `fdt_le_1x_c = false` by `0.02 us`; bit-exact `(nodes, props, checksum)` parity across Pure Alien, S2 leaf, and C11 `-O3` plus depth-32/33, `END`-only, two-root, and overlapping `mem_rsvmap` negative checks).
-  - **Pure Alien `os_hal_fdt/fdt-parse` control-plane path** (materializing a full immutable `FdtTree` with node/property maps): 158.19 us p50 / 487.33 us p99 (reference control-plane model).
+  - **Typed Alien-S S2 ACPI 8-table semantic validator (`acpi_walk_s2` in `bench/alien_os/alienhal_s2_leaves.aln`, `RSDP` + `XSDT` + `MADT` + `MCFG` + `DMAR` + `FADT` + `HPET` + `SPCR`):** **0.26 us** p50 / 0.41 us p99 native x86-64 vs. C11 `-O3` single-pass semantic validator baseline **0.31 us** p50 / 0.48 us p99 (**1.19x faster than C11 `-O3`**, with exact parity on >1 KiB checksum tables, 16-RMRR DMAR, and all negative fixtures).
+  - **Pure Alien `os_hal_acpi` control-plane path** (allocating immutable parsed table structs): **1.33 us** p50 / 1.93 us p99 native `-O2` (**MET** by 37x vs. `< 50 us`).
+  - **Typed Alien-S S2 FDT 64 KiB validator/walker leaf (`fdt_walk_64k_s2` in `bench/alien_os/alienhal_s2_leaves.aln`, 65,536 B, 650 nodes, 1,947 props, `< 1%` `FDT_NOP`):** **13.05 us** p50 / 17.95 us p99 native x86-64 vs. fair SWAR C11 `-O3` single-pass scanner baseline **10.80 us** p50 / 15.68 us p99 (`1.21x`, `fdt_le_1x_c = false`; bit-exact `(nodes, props, checksum)` parity across Pure Alien, S2 leaf, and C11 `-O3` plus depth-32/33, `END`-only, two-root, and overlapping `mem_rsvmap` negative checks).
+  - **Pure Alien `os_hal_fdt/fdt-parse` control-plane path** (materializing a full immutable `FdtTree` with node/property maps): 221.97 us p50 / 441.06 us p99 (reference control-plane model).
 - **Raw flash:** no AlienFS store in v1, so a `T1` boot reads only its boot slots and signed images; journal figures belong to the companion flash-journal design.
 - **Footprint** (linked-delta probes from `examples/alien_os/hal/build_hal.aln`, `20/20` profiles `pending=0`):
   - **`T0`/`T1` forbidden-module isolation:** **0 B** PCI/ACPI/IOMMU/USB/NVMe/crypto/UI (`denied_linked = 0`, `outside_allowlist = 0`, `symbol_violations = 0`) (**MET**).
@@ -825,7 +825,7 @@ Measurements are captured by [`bench/alien_os/alienhal_bench.aln`](../bench/alie
   - **`T0` worst-case stack:** **OPEN / unmeasured** vs. `<= 4 KiB` target (awaits freestanding `D4d` static stack analysis).
   - **`T1` incremental budget over `T0`:** **OPEN** vs. `+48 KiB` `.text` / `+16 KiB` data target (hosted probe `T1` delta `1,002,914 B` `.text` / `219,088 B` `.data`, i.e. `+226,592 B` `.text` / `+50,368 B` `.data` over `T0` before `D4d` DCE).
   - **Other profile HAL linked deltas (`.text` / `.data`):** `BOOT-STAGE1` 357,070 B / 70,088 B; `T2` 1,584,409 B / 393,024 B; `T3-HW` 1,932,577 B / 496,832 B.
-  - **`T3-Wasm` (`--wasm-compact --wasm-strip`):** 3,402 B raw / **1,862 B gzip** (~1.8 KiB); unstripped `build_hal.aln` HAL probe `code = 553,550 B`, `data = 7,180 B`.
+  - **`T3-Wasm` unshaken stripped closure (`--no-shake --wasm-compact --wasm-strip`):** 1,195,621 B raw / **422,282 B gzip** (~412.4 KiB); unstripped `build_hal.aln` HAL probe `code = 553,550 B`, `data = 7,180 B` (total `1,126,847 B`).
 
 ---
 
