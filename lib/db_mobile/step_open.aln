@@ -63,8 +63,8 @@
                                    (st1 (ss/make-corestate (ss/corestate-profile st) hid (ss/PHASE-READY) eng
                                                            (ss/corestate-live st) rep rep (sy/sync-mgr-empty) 0 0 0
                                                            nil nil nil nil 0 gch 1 0 nil nil nil (map) (map) 0 nil
-                                                           (map) 0 structs (map) (map) (ss/corestate-decode-budget st)
-                                                           0 nil nil))
+                                                           (map) 0 structs nil nil (map) (map)
+                                                           (ss/corestate-decode-budget st) 0 nil nil))
                                    (resp (sc/mv-list-5 (pr/MvBytes (en/createresult-genesis-bytes cr))
                                                        (pr/MvBytes (en/createresult-log1-header cr))
                                                        (pr/MvBytes mb)
@@ -75,6 +75,13 @@
   ;; ---------------------------------------------------------------------------
   ;; OP-OPEN-SELECT & OP-OPEN-BEGIN
   ;; ---------------------------------------------------------------------------
+
+  ;; Find the first SEG-KIND-REGISTERS SegEntry in manifest segs (or nil).
+  (def- find-reg-seg-entry ((segs (list sg/SegEntry))) -> (? sg/SegEntry)
+    (cond
+      ((null segs) nil)
+      ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (car segs))
+      (t (find-reg-seg-entry (cdr segs)))))
 
   ;; OP-OPEN-SELECT body: [slot0-bytes, slot1-bytes]. Bounded manifest selection only (section 6.10 S7).
   (def handle-open-select ((st ss/CoreState) (body pr/Mv)) -> ss/StepOut
@@ -91,10 +98,11 @@
                 ((res/Ok pick)
                  (let* ((sl (sg/slotpick-slot pick))
                         (m (sg/slotpick-manifest pick))
+                        (rseg (find-reg-seg-entry (sg/manifest-segs m)))
                         (st1 (ss/make-corestate (ss/corestate-profile st) 0 (ss/PHASE-OPEN-SELECTED) nil
                                                 (ss/corestate-live st) nil nil (sy/sync-mgr-empty) 0 0 sl m nil nil
                                                 nil 0 0 0 0 nil nil nil (map) (map) 0 nil (map) 0 (sg/manifest-structs m)
-                                                (map) (map) (ss/corestate-decode-budget st) 0 nil nil))
+                                                rseg nil (map) (map) (ss/corestate-decode-budget st) 0 nil nil))
                         (hdr (sc/mv-list-8 (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m))
                                            (pr/MvInt (sg/manifest-dur-mode m)) (pr/MvInt (sg/manifest-dur-class m))
                                            (pr/MvInt (sg/manifest-heap-budget m)) (pr/MvInt (sg/manifest-schema-version m))
@@ -149,7 +157,8 @@
                      (let* ((st1 (ss/make-corestate prof hid (ss/PHASE-OPEN-INSPECTING) nil (ss/corestate-live st)
                                                     nil nil (sy/sync-mgr-empty) 0 0 (ss/corestate-sel-slot st) m
                                                     (fx= req-w 1) degraded degraded free-b gch 0 0 nil nil nil (map)
-                                                    (map) 0 nil (map) 0 (sg/manifest-structs m) (map) (map)
+                                                    (map) 0 nil (map) 0 (sg/manifest-structs m)
+                                                    (ss/corestate-active-reg-seg st) nil (map) (map)
                                                     (ss/corestate-decode-budget st) 0 nil nil))
                             (files (manifest-file-names (sg/manifest-segs m) (sg/manifest-logs m) nil))
                             (resp (sc/mv-list-4 (pr/MvBool writable) (pr/MvBool degraded)
@@ -223,8 +232,8 @@
                                                    (ss/corestate-max-seen-ckpt-id st)
                                                    (ss/corestate-has-more-obsolete st)
                                                    (ss/corestate-obsolete-files st) rem (map) (map) 0 nil (map) 0
-                                                   (ss/corestate-active-structs st) (map) (map)
-                                                   (ss/corestate-decode-budget st) 0 nil nil))
+                                                   (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
+                                                   (map) (map) (ss/corestate-decode-budget st) 0 nil nil))
                            (req-files (manifest-file-names (sg/manifest-segs m) (sg/manifest-logs m) nil)))
                       (ss/core-ok-out st1 (sc/mv-list-6 (pr/MvInt (ss/corestate-max-seen-log-seq st))
                                                         (pr/MvInt (ss/corestate-max-seen-ckpt-id st))
@@ -256,7 +265,8 @@
                                                          (rc/inspectsummary-max-ckpt-id summ)
                                                          (rc/inspectsummary-has-more-obsolete summ)
                                                          (rc/inspectsummary-obsolete-files summ) rem (map) (map) 0
-                                                         nil (map) 0 (ss/corestate-active-structs st) (map) (map)
+                                                         nil (map) 0 (ss/corestate-active-structs st)
+                                                         (ss/corestate-active-reg-seg st) nil (map) (map)
                                                          (ss/corestate-decode-budget st) 0 nil nil))
                                  (req-files (manifest-file-names (sg/manifest-segs m) (sg/manifest-logs m) nil)))
                             (ss/core-ok-out st1 (sc/mv-list-6 (pr/MvInt (rc/inspectsummary-max-log-seq summ))
@@ -518,7 +528,8 @@
                                                              (ss/corestate-max-seen-ckpt-id st)
                                                              (ss/corestate-has-more-obsolete st)
                                                              (ss/corestate-obsolete-files st) nil smap lmap lbytes t
-                                                             cut-tbls 0 (ss/corestate-active-structs st) (map) (map)
+                                                             cut-tbls 0 (ss/corestate-active-structs st)
+                                                             (ss/corestate-active-reg-seg st) nil (map) (map)
                                                              (ss/corestate-decode-budget st) 0 nil nil))
                                      (resp (sc/mv-list-3 (pr/MvInt (rc/replayresult-final-lsn rep))
                                                          (pr/MvInt (len (rc/replayresult-frames rep)))
@@ -587,7 +598,8 @@
                                                         (ss/corestate-max-seen-ckpt-id st)
                                                         (ss/corestate-has-more-obsolete st)
                                                         (ss/corestate-obsolete-files st) nil smap lmap nb nil (map) 0
-                                                        (ss/corestate-active-structs st) (map) (map)
+                                                        (ss/corestate-active-structs st)
+                                                        (ss/corestate-active-reg-seg st) nil (map) (map)
                                                         (ss/corestate-decode-budget st) 0 nil nil)))
                             (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil)))))))))))))))))
 
@@ -608,8 +620,8 @@
                                          (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
                                          (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st) nil
                                          (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                         (ss/corestate-active-structs st) (map) (map)
-                                         (ss/corestate-decode-budget st) 0 nil nil))
+                                         (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
+                                         (map) (map) (ss/corestate-decode-budget st) 0 nil nil))
                  (resp (sc/mv-list-8 (pr/MvBool nil) (pr/MvBool degraded) (pr/MvInt -1) (pr/MvBytes "")
                                      (pr/MvStr "") (pr/MvBytes "") (sc/mv-list-0) (pr/MvBool nil))))
             (ss/core-ok-out st1 resp)))))))
@@ -698,8 +710,9 @@
                                (if (ss/corestate-require-writable st)
                                  (ss/core-fail-out st rsv-code "adms: open reserve check failed")
                                  (finish-ro-open st m eng rep-res t))
-                               (match (ss/patch-manifest-structs (rc/openendplan-manifest-bytes plan)
-                                                                 (ss/corestate-active-structs st))
+                               (match (ss/patch-manifest-ckpt (rc/openendplan-manifest-bytes plan)
+                                                              (ss/corestate-active-structs st)
+                                                              (ss/corestate-active-reg-seg st))
                                  ((res/Err e) (ss/core-fail-out st e "adms: open-end manifest patch failed"))
                                  ((res/Ok mb)
                                   (match (reconstruct-sync-replica eng-w m (ss/corestate-loaded-segs st)
@@ -723,7 +736,8 @@
                                                                     (ss/corestate-has-more-obsolete st)
                                                                     (rc/openendplan-newly-obsolete plan) nil (map)
                                                                     (map) 0 nil (map) ogen
-                                                                    (ss/corestate-active-structs st) (map) (map)
+                                                                    (ss/corestate-active-structs st)
+                                                                    (ss/corestate-active-reg-seg st) nil (map) (map)
                                                                     (ss/corestate-decode-budget st) 0 nil nil))
                                             (resp (sc/mv-list-8 (pr/MvBool t) (pr/MvBool nil)
                                                                 (pr/MvInt (rc/openendplan-target-slot plan))
