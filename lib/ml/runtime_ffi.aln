@@ -30,7 +30,7 @@
           rtf-gemm rtf-bmm rtf-bmm-ex rtf-rmsnorm-fwd rtf-batch-run
           rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-run-handles rtf-plan-run-repeat
           rtf-pinned-alloc rtf-pinned-free rtf-plan-free rtf-plan-info
-          rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step
+          rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step rtf-quant-matmul
           rtf-kv-pool-alloc! rtf-kv-pool-apply! rtf-paged-attn! rtf-paged-attn-step)
 
   ;; ---------------------------------------------------------------------------
@@ -77,6 +77,9 @@
              (max-blocks i64) (causal i32) (scale f64) (out-h c-ptr)) -> i32)
   (extern-c c-rt-ffi-qgemm-step "alien_ml_ffi_qgemm_step"
             ((st c-ptr) (mode c-str) (a i64) (qw i64) (sc i64) (m i64) (n i64) (k i64) (out-h c-ptr)) -> i32)
+  (extern-c c-rt-ffi-quant-matmul "alien_ml_ffi_quant_matmul"
+            ((st c-ptr) (mode u32) (a i64) (w i64) (ws i64) (as i64) (bias i64)
+             (m i64) (n i64) (k i64) (out-dt i32) (out-h c-ptr)) -> i32)
   (extern-c c-rt-ffi-scratch-cas "alien_ml_ffi_scratch_cas" ((word c-ptr) (expected u32) (desired u32)) -> u32)
 
   ;; ---------------------------------------------------------------------------
@@ -1125,6 +1128,38 @@
                        (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-qgemm-step" rc))))))
          (close-cell sess oc)
          res))))
+
+  ;; Maps a quantized matmul mode symbol ('w8a16, 'w8a8 / 'w8a8_static, 'w8a8_dyn / 'w8a8_dynamic) to its C enum.
+  (def- quant-matmul-mode-code ((mode-s str)) -> i64
+    (cond
+      ((equal mode-s "w8a16") 0)
+      ((or (equal mode-s "w8a8") (equal mode-s "w8a8_static")) 1)
+      ((or (equal mode-s "w8a8_dyn") (equal mode-s "w8a8_dynamic")) 2)
+      (t -1)))
+
+  ;; Computes INT8 quantized matmul C[M,N] = dequant(A[M,K] @ W[N,K]^T) + optional bias[N] via
+  ;; alien_ml_ffi_quant_matmul. Pass 0 for a-scale-h in w8a16/w8a8_dyn and 0 for bias-h when absent.
+  (def rtf-quant-matmul ((sess RtFfiSession) (mode sym) (a-h i64) (w-h i64) (w-scale-h i64)
+                         (a-scale-h i64) (bias-h i64) (m i64) (n i64) (k i64)
+                         (out-dtype sym)) -> (pair sym any) !ffi
+    (let* ((mc (quant-matmul-mode-code (symbol-to-string mode)))
+           (dc (dtype-code (symbol-to-string out-dtype))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-quant-matmul"))
+        ((fx< mc 0) (cons 'err (cat "rtf-quant-matmul: ERR_INVALID_ARG unknown mode " (symbol-to-string mode))))
+        ((fx< dc 0) (cons 'err (cat "rtf-quant-matmul: ERR_DTYPE unknown out-dtype " (symbol-to-string out-dtype))))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (res (if (fx= cell 0)
+                       (cons 'err "rtf-quant-matmul: buffer allocation failed")
+                       (let ((rc (c-rt-ffi-quant-matmul (rtffisession-st sess) mc a-h w-h w-scale-h
+                                                        a-scale-h bias-h m n k dc cell)))
+                         (if (fx= rc 0)
+                           (cons 'ok (ffi-read-i64 cell 0))
+                           (ffi-err "rtf-quant-matmul" rc))))))
+           (close-cell sess oc)
+           res)))))
 
   ;; Allocates a zeroed KV pool [num-blocks, n-kv-heads, block-size, head-dim].
   (def rtf-kv-pool-alloc! ((sess RtFfiSession) (dtype sym) (num-blocks i64) (n-kv-heads i64) (block-size i64) (head-dim i64)) -> (pair sym any) !ffi
