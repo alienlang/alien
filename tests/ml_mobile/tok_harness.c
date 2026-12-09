@@ -65,20 +65,63 @@ static int setup_model(ampk_model *m, uint32_t fam, uint32_t vocab, uint32_t mer
     return 1;
 }
 
-static int check_roundtrip(const ampk_model *m, const uint8_t *text, size_t tlen,
+static uint8_t g_exp_bytes[AMPK_TOKENIZER_INPUT_CAP];
+
+static size_t match_active_special(const ampk_tok_info *tok, const uint8_t *s, size_t pos, size_t end, int parse_sp) {
+    if (!tok->trie || tok->trie_nodes == 0u) return 0u;
+    const ampk_trie_node *nodes = tok->trie;
+    uint32_t u = 0u;
+    size_t best_len = 0u;
+    size_t limit = (end - pos < 256u) ? (end - pos) : 256u;
+    for (size_t step = 0u; step < limit; step++) {
+        uint8_t ch = s[pos + step];
+        uint32_t lo = nodes[u].first_child, hi = lo + nodes[u].child_count, found = UINT32_MAX;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            if (ch < nodes[mid].edge_byte) hi = mid;
+            else if (ch > nodes[mid].edge_byte) lo = mid + 1u;
+            else { found = mid; break; }
+        }
+        if (found == UINT32_MAX) break;
+        u = found;
+        if (nodes[u].token_id >= 0 && (parse_sp || nodes[u].tok_flags == 2u)) best_len = step + 1u;
+    }
+    return best_len;
+}
+
+static int check_roundtrip(const ampk_model *m, const uint8_t *text, size_t tlen, uint32_t flags,
                            const int32_t *toks, int32_t ntok) {
+    /* Build exact expected retained bytes: active specials verbatim; literal bytes iff byte_tok[b] >= 0. */
+    const uint8_t *exp = text;
+    size_t elen = tlen;
+    if (m->tok.family == 3u && tlen <= sizeof(g_exp_bytes)) {
+        int parse_sp = (flags & AMPK_TOK_PARSE_SPECIAL) != 0u;
+        size_t pos = 0u, out_n = 0u;
+        while (pos < tlen) {
+            size_t sl = (parse_sp || m->tok.has_user_defined) ? match_active_special(&m->tok, text, pos, tlen, parse_sp) : 0u;
+            if (sl > 0u) {
+                for (size_t k = 0u; k < sl; k++) g_exp_bytes[out_n++] = text[pos + k];
+                pos += sl;
+            } else {
+                if (m->tok.byte_tok[text[pos]] >= 0) g_exp_bytes[out_n++] = text[pos];
+                pos++;
+            }
+        }
+        exp = g_exp_bytes;
+        elen = out_n;
+    }
     size_t pos = 0u;
     for (int32_t i = 0; i < ntok; i++) {
         const uint8_t *b = NULL;
         size_t bl = 0u;
         if (ampk_token_bytes(m, toks[i], &b, &bl) != AMPK_OK) return 0;
-        if (pos + bl > tlen) return 0;
+        if (pos + bl > elen) return 0;
         for (size_t j = 0; j < bl; j++) {
-            if (b[j] != text[pos + j]) return 0;
+            if (b[j] != exp[pos + j]) return 0;
         }
         pos += bl;
     }
-    return pos == tlen;
+    return pos == elen;
 }
 
 /* Worst-case 65,536-byte single-piece BPE stress (checking exact merged IDs), 65,537-byte rejection
@@ -208,7 +251,7 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
                     int32_t w = (int32_t)ampk_le32(want_p + 4ull * k);
                     if (g_out[k] != w) { hx_puts(2, "[FAIL] tok_harness tok mismatch\n"); return 1; }
                 }
-                if (!check_roundtrip(&m, text, tlen, g_out, got_n)) {
+                if (!check_roundtrip(&m, text, tlen, flags, g_out, got_n)) {
                     hx_puts(2, "[FAIL] tok_harness roundtrip failed\n");
                     return 1;
                 }
