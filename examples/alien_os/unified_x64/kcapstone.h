@@ -168,6 +168,8 @@ void nb_test_set_grant_concurrency(u16 max_c, u32 extra_dom_id);
 int nb_test_forged_files_inject(unsigned ap_s, unsigned files_s, u64 h_consent, u64 fva, int mode, u64 *out_tok);
 int nb_test_rx_forged_dst_inject(unsigned ap_s, int bad_mac, u64 *out_tok);
 int nb_test_rx_used_len_overflow_check(void);
+int nb_test_draining_timer_wake_check(void);
+int nb_test_gated_reset_closed_nic_check(void);
 #endif
 
 #endif

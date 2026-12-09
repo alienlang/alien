@@ -2532,15 +2532,16 @@
           (list "wasi_snapshot_preview1" "proc_exit" (list 127) nil))
     nil))
 
-;; Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
-(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+;; Lowering marks modules with validated extern-c imports privileged for FFI.
+(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p)
   (let* ((ffi-priv-p (and (pairp exts) (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged")))
          (check (xa-air-verify-mod-opts lmod ffi-priv-p))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
          (td tgt-desc)
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
-         (lmod1 (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps))
+         (lmod1 (if shake-p (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps) lmod))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod1 cmod))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
@@ -2630,7 +2631,9 @@
          (exports0 (cons (list "memory" 2 0)
                          (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
          (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
-         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp exp-fidxs bclo-refs1 mc3))
+         (root-fidxs (if shake-p exp-fidxs
+                       (xa-append-fast exp-fidxs (xa-be-wasm-iota-from (cdr r0) (fx- (cdr r1) (cdr r0)) nil))))
+         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3))
          (segs (nth 0 dl)) (amap (nth 1 dl)) (ffi-base (nth 2 dl)) (ffi-limit (nth 3 dl))
          (mmap-base (nth 4 dl)) (mc4 (nth 5 dl)) (live-seen (nth 6 dl))
          (thunks (xa-be-wasm-thunk-recs (get mc4 "thunk-ord") mc4 nil))
@@ -2644,8 +2647,8 @@
          (init-pages (nth 0 mplan)) (max-pages (nth 1 mplan)) (imp-mem (nth 2 mplan))
          (nthunk (get mc6 "nthunk"))
          (tslots (xa-be-wasm-iota-from thunk-base nthunk nil))
-         ;; drop functions that no export or closure table slot reaches, renumbering calls, exports and slots
-         (shk (xa-obj-wasm-pp-shake (nth 0 fin) nimp (xa-append-fast tslots exp-fidxs)))
+         ;; drop functions that no export, closure table slot, or unshaken user root reaches, renumbering calls, exports and slots
+         (shk (xa-obj-wasm-pp-shake (nth 0 fin) nimp (xa-append-fast tslots root-fidxs)))
          (remap (cdr shk))
          (exports (xa-be-wasm-remap-exports exports0 remap nil))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) (car shk)))
@@ -2665,6 +2668,10 @@
                                     (xa-be-wasm-keep-names (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin))
                                       0 remap nil))))))
     (xa-obj-wasm-emit spec)))
+
+;; Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+  (xa-be-wasm-compile-mod-opts cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes t))
 
 ;; Encoder import entries with interned type indices.
 (def xa-be-wasm-import-types (imps mc acc)

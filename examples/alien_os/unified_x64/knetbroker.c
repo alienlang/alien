@@ -125,7 +125,7 @@ static u64 g_next_wire_op_id;
 static u64 g_live_net_ep = 1;
 static u64 g_live_q_epoch = 1;
 static volatile int g_nic_live;
-static volatile int g_nic_resetting;
+static volatile int g_nic_resetting; /* Active reset depth counter (protected by frame_lock). */
 static volatile int g_nic_terminal_fault;
 static volatile u64 g_nic_owner_gen;
 static volatile u64 g_nic_closed_gen;
@@ -262,6 +262,7 @@ void netbroker_boot_init(void) {
     g_live_net_ep = 1;
     g_live_q_epoch = 1;
     g_nic_live = 0;
+    g_nic_resetting = 0;
     g_nic_terminal_fault = 0;
     g_nic_owner_gen = 0;
     g_nic_closed_gen = 0;
@@ -296,6 +297,12 @@ void netbroker_nic_close_locked(u64 dying_dom_gen) {
 void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced) {
     (void)dying_dom_gen;
     capstone_net_clear_owner(slot);
+    spin_lock(&net_slot_lock);
+    u64 rfr = spin_lock_irqsave(&frame_lock);
+    g_nic_resetting++;
+    spin_unlock_irqrestore(&frame_lock, rfr);
+    spin_unlock(&net_slot_lock);
+
     i64 rr = capstone_net_reset_sync(500);
     if (rr != 0 || !quiesced) {
         u64 rf = spin_lock_irqsave(&frame_lock);
@@ -306,10 +313,10 @@ void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced) {
     g_live_egress_epoch++;
     spin_unlock_irqrestore(&permit_lock, prf);
 
-    /* Retire any TX/RX inflight descriptors if VNET reset succeeded cleanly. */
+    /* Retire any TX/RX inflight descriptors if VNET reset succeeded cleanly, and release g_nic_resetting. */
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
     if (rr == 0) {
-        spin_lock(&net_slot_lock);
-        u64 rf = spin_lock_irqsave(&frame_lock);
         g_live_q_epoch++;
         nb_reset_desc_maps_locked();
         for (u32 i = 0; i < G_DMA_NET_POOL_FRAMES; ++i) {
@@ -325,9 +332,10 @@ void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced) {
                 }
             }
         }
-        spin_unlock_irqrestore(&frame_lock, rf);
-        spin_unlock(&net_slot_lock);
     }
+    if (g_nic_resetting > 0) g_nic_resetting--;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
     nb_wake_loop();
 }
 
@@ -1273,7 +1281,8 @@ void netbroker_timer_tick(u64 now_ns) {
     for (unsigned i = 0; i < MAX_NET_TX; ++i) {
         struct nb_tx *tx = &g_nb_tx[i];
         if (!tx->active) continue;
-        if ((tx->state == NB_WAIT_FILES || tx->state == NB_WAIT_TX || tx->state == NB_WAIT_RX) &&
+        if ((tx->state == NB_WAIT_FILES || tx->state == NB_WAIT_TX || tx->state == NB_WAIT_RX ||
+             tx->state == NB_DRAINING) &&
             tx->stage_deadline_ns != 0 && now_ns >= tx->stage_deadline_ns) {
             woke = 1;
             break;
@@ -1701,14 +1710,27 @@ static void nb_process_rx_done_slot(u32 si) {
 static void nb_gated_nic_reset_and_drain(void) {
     spin_lock(&net_slot_lock);
     u64 rf = spin_lock_irqsave(&frame_lock);
-    g_nic_resetting = 1;
+    if (!g_nic_live || capstone_dma_quarantined() || g_nic_resetting) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+        return;
+    }
+    g_nic_resetting++;
     spin_unlock_irqrestore(&frame_lock, rf);
     spin_unlock(&net_slot_lock);
 
-    int ok = (capstone_net_reset_sync(500) == 0 && capstone_net_reinit_queues() != 0);
-    if (ok) {
-        spin_lock(&net_slot_lock);
+    i64 rr = capstone_net_reset_sync(500);
+    int still_live = 0;
+    if (rr == 0) {
         rf = spin_lock_irqsave(&frame_lock);
+        still_live = (g_nic_live && !capstone_dma_quarantined());
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
+    int reinit_ok = (rr == 0 && still_live) ? (capstone_net_reinit_queues() != 0) : 0;
+
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    if (rr == 0 && still_live && reinit_ok) {
         g_live_q_epoch++;
         nb_reset_desc_maps_locked();
         for (u32 s = 0; s < G_DMA_NET_POOL_FRAMES; ++s) {
@@ -1724,18 +1746,13 @@ static void nb_gated_nic_reset_and_drain(void) {
                 }
             }
         }
-        g_nic_resetting = 0;
-        spin_unlock_irqrestore(&frame_lock, rf);
-        spin_unlock(&net_slot_lock);
-    } else {
-        spin_lock(&net_slot_lock);
-        rf = spin_lock_irqsave(&frame_lock);
+    } else if (rr != 0 || (still_live && !reinit_ok)) {
         capstone_blk_quarantine_latch_locked();
         g_nic_live = 0;
-        g_nic_resetting = 0;
-        spin_unlock_irqrestore(&frame_lock, rf);
-        spin_unlock(&net_slot_lock);
     }
+    if (g_nic_resetting > 0) g_nic_resetting--;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
     for (unsigned j = 0; j < MAX_NET_TX; ++j) {
         struct nb_tx *otx = &g_nb_tx[j];
         if (!__atomic_load_n(&otx->active, __ATOMIC_ACQUIRE)) continue;
@@ -2950,5 +2967,38 @@ int nb_test_rx_used_len_overflow_check(void) {
 
     int ok = capstone_dma_quarantined() && !g_nic_live && g_net_slots[si].state != NET_SLOT_RX_DONE;
     return ok ? 1 : -1;
+}
+
+/* Timer tick on an expired NB_DRAINING stage deadline MUST wake the deferred loop (an unexpired one MUST NOT), so a
+ * silently dropped in-flight descriptor is retired without other NIC traffic. Retries a spurious unrelated wake. */
+int nb_test_draining_timer_wake_check(void) {
+    u64 dl = 0;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    for (unsigned i = 0; i < MAX_NET_TX && dl == 0; ++i)
+        if (g_nb_tx[i].active && g_nb_tx[i].state == NB_DRAINING) dl = g_nb_tx[i].stage_deadline_ns;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (dl < 2u) return -1;
+    for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+        __atomic_store_n(&g_net_pending, 0u, __ATOMIC_RELEASE);
+        netbroker_timer_tick(dl - 1u);
+        if (__atomic_load_n(&g_net_pending, __ATOMIC_ACQUIRE) != 0u) continue;
+        netbroker_timer_tick(dl);
+        return __atomic_load_n(&g_net_pending, __ATOMIC_ACQUIRE) == 1u ? 1 : -3;
+    }
+    return -2;
+}
+
+/* The gated VirtIO-Net reset MUST re-check liveness under FrameLock and never reset or re-initialize a closed NIC. */
+int nb_test_gated_reset_closed_nic_check(void) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    int live = g_nic_live;
+    u64 ep = g_live_q_epoch;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (live) return -1;
+    nb_gated_nic_reset_and_drain();
+    rf = spin_lock_irqsave(&frame_lock);
+    int ok = g_live_q_epoch == ep && !g_nic_resetting && !g_nic_live;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return ok ? 1 : -2;
 }
 #endif
