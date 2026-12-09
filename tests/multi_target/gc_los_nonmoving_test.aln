@@ -199,10 +199,19 @@
        "    (let* ((s (mk-s 1153408 r))\n"
        "           (g (alloc-pairs 20000 nil)))\n"
        "      (transient-str-loop (fx- r 1) (fx+ acc (fx+ (byte s 0) (int (car (car g)))))))))\n"
+       "(def- live-200m ((n i64) (acc (list i64-vec))) -> (list i64-vec)\n"
+       "  (if (fx<= n 0) acc (live-200m (fx- n 1) (cons (i64-vec-make 131072 n) acc))))\n"
+       "(def- sum-200m ((xs (list i64-vec)) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sum-200m (cdr xs) (fx+ acc (i64-vec-ref (car xs) 0)))))\n"
        "(def main () -> i64 (!io !fs-ro)\n"
        "  (let* ((args (reverse (sys-argv)))\n"
        "         (mode (if (pairp args) (car args) \"\")))\n"
        "    (cond\n"
+       "      ((equal mode \"rlim\")\n"
+       "       (let* ((xs (live-200m 200 nil))\n"
+       "              (s (sum-200m xs 0)))\n"
+       "         (print (cat \"RLIM_OK sum=\" (str s)))\n"
+       "         0))\n"
        "      ((equal mode \"drop\")\n"
        "       (let* ((sum (drop-100x2m 20 0))\n"
        "              (_c (churn-major 10 0))\n"
@@ -265,6 +274,8 @@
        "(def- los-worker ((parent (pid any)) (k i64)) -> i64 !actors\n"
        "  (let* ((u (u8-vec-make 2097152 (fxand k 255)))\n"
        "         (s (mk-s 1048576 k))\n"
+       "         (_g1 (u8-vec-make 2097152 1))\n"
+       "         (_g2 (u8-vec-make 2097152 2))\n"
        "         (_c (churn-p 2000 nil))\n"
        "         (chk (fx+ (u8-vec-ref u 2097151) (byte s 0))))\n"
        "    (send parent (cons chk s))\n"
@@ -406,7 +417,10 @@
            (maj3 (parse-kv txt3 "MAJOR="))
            (rr4 (run-raw (list rss-bin "--gc-stats" "--" "trans")))
            (txt4 (cat (nth 1 rr4) "\n" (nth 2 rr4)))
-           (maj4 (parse-kv txt4 "MAJOR=")))
+           (maj4 (parse-kv txt4 "MAJOR="))
+           (rr5 (run-raw (list "/bin/sh" "-c" "ulimit -v 360000 && exec \"$1\" -- rlim" "_" rss-bin)))
+           (txt5 (cat (nth 1 rr5) "\n" (nth 2 rr5)))
+           (rlim-sum (parse-kv txt5 "sum=")))
       (if (or (not (fx= (nth 0 rr1) 0)) (not (fx= ok1 1)) (fx< maj 50) (fx<= plive 0) (fx> plive 5000000))
         (error (cat "non-moving LOS stats failed: " txt1)) t)
       (if (or (not (fx= (nth 0 rr2) 0)) (fx< rss-kb 0) (fx> rss-kb 65536))
@@ -415,9 +429,11 @@
         (error (cat "in-place !u8-vec minor-GC bounce regression: " txt3)) t)
       (if (or (not (fx= (nth 0 rr4) 0)) (fx< maj4 0) (fx> maj4 4))
         (error (cat "transient 1.1 MiB string spurious major GC regression: " txt4)) t)
-      (print (cat "PASS x86-64 LOS non-moving + zero-leak + major-only: MAJOR=" (str maj)
+      (if (or (not (fx= (nth 0 rr5) 0)) (not (fx= rlim-sum 20100)))
+        (error (cat "200 x 1 MiB page-aligned LOS under ulimit -v 360 MB failed: " txt5)) t)
+      (print (cat "PASS x86-64 LOS non-moving + zero-leak + major-only + page-aligned VA: MAJOR=" (str maj)
                   " PEAK_LIVE=" (str plive) "B (<5MB for 16MB live), drop100x2MB VmRSS=" (str rss-kb)
-                  "KiB, mut_maj=" (str maj3) " trans_maj=" (str maj4))))
+                  "KiB, mut_maj=" (str maj3) " trans_maj=" (str maj4) " rlim360M_sum=" (str rlim-sum))))
     (write-file sb-aln (src-sandbox))
     (let ((osb (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" sb-aln "--call" "main") "run sandbox"))))
       (if (not (equal osb "(#(err \"Sandbox memory limit exceeded\") #(ok 9))"))

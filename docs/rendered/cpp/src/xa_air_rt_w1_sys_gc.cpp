@@ -6009,42 +6009,24 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
       sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
       sexp(
         al_sym("let"),
-        sexp(sexp(al_sym("bytes"), al_sym("i64"), int64_t{65536})),
         sexp(
-          al_sym("while"),
+          sexp(
+            al_sym("mask"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{1}),
+              int64_t{16383},
+              int64_t{4095}
+            )
+          )
+        ),
+        sexp(
+          al_sym("ret"),
           sexp(
             al_sym("and"),
-            sexp(al_sym("u<"), al_sym("bytes"), al_sym("need")),
-            sexp(al_sym("u<"), al_sym("bytes"), int64_t{16777216})
-          ),
-          sexp(al_sym("set!"), al_sym("bytes"), sexp(al_sym("shl"), al_sym("bytes"), int64_t{2}))
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("u>="), al_sym("bytes"), al_sym("need")),
-          sexp(al_sym("ret"), al_sym("bytes"))
-        ),
-        sexp(
-          al_sym("let"),
-          sexp(
-            sexp(
-              al_sym("mask"),
-              al_sym("i64"),
-              sexp(
-                al_sym("if"),
-                sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{1}),
-                int64_t{16383},
-                int64_t{4095}
-              )
-            )
-          ),
-          sexp(
-            al_sym("ret"),
-            sexp(
-              al_sym("and"),
-              sexp(al_sym("+"), al_sym("need"), al_sym("mask")),
-              sexp(al_sym("xor"), al_sym("mask"), int64_t{-1})
-            )
+            sexp(al_sym("+"), al_sym("need"), al_sym("mask")),
+            sexp(al_sym("xor"), al_sym("mask"), int64_t{-1})
           )
         )
       )

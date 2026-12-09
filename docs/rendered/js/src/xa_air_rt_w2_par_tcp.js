@@ -840,11 +840,24 @@ function xaAirRtW2pXferPart03() {
         [sym("ret"), [sym("=="), 0n, 1n]]
       ],
       [
-        sym("ret"),
+        sym("let*"),
         [
-          sym("=="),
-          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], -16n],
-          [sym("call"), "rt_w2p_xf_map_bytes", [sym("+"), [sym("shr"), sym("hdr"), 8n], 24n]]
+          [sym("got"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], -16n]],
+          [sym("need"), sym("i64"), [sym("+"), [sym("shr"), sym("hdr"), 8n], 24n]],
+          [sym("mask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16383n, 4095n]],
+          [
+            sym("pg_bytes"),
+            sym("i64"),
+            [sym("and"), [sym("+"), sym("need"), sym("mask")], [sym("xor"), sym("mask"), -1n]]
+          ]
+        ],
+        [
+          sym("ret"),
+          [
+            sym("or"),
+            [sym("=="), sym("got"), sym("pg_bytes")],
+            [sym("=="), sym("got"), [sym("call"), "rt_w2p_xf_map_bytes", sym("need")]]
+          ]
         ]
       ]
     ],
