@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
 ;; Builds the SMP + VirtIO-Net guest twice (Typed Alien-S leaves and the C -O3 twin), the kvm_smp_net VMM,
 ;; the Linux socket baselines and both MIR dumps, then gates the build on alien-ir-verify --strict-unpriv
-;; (45/45 x86-64 and 45/45 AArch64 leaves, anchored raw-stdout PASS lines), structurally parsed dumps, a canonical
-;; leaf map and a byte-exact 21-export wrapper bound to it. Stale outputs (regular files and dangling symlinks) are
-;; removed before emission and after any failure. Usage: build_smp_net.aln WORKDIR [LEAF-MODE] |
-;; build_smp_net.aln --check-mir WORKDIR [VERIFIER]
+;; (45/45 x86-64 and 45/45 AArch64 leaves, anchored raw-stdout PASS lines) plus the dual MIR gate for the
+;; 7/7 privileged D4a x86-64 ISA leaves (non-strict PASS + --strict-unpriv REJECT, x86-64-only), structurally
+;; parsed dumps, canonical leaf maps and byte-exact wrappers bound to them. Stale outputs (regular files and
+;; dangling symlinks) are removed before emission and after any failure. Usage: build_smp_net.aln WORKDIR
+;; [LEAF-MODE] | build_smp_net.aln --check-mir WORKDIR [VERIFIER]
 
 (import sh :as sh)
 (import str :as s)
@@ -29,8 +30,9 @@
 ;; Every file this build writes into WORKDIR; all of them are unlinked before anything is emitted.
 (def- outputs () -> (list str)
   (list "emitter.aln" "emitter" "smp-net-leaves.elf" "smp-net-leaves.elf.map" "smp-net-leaves.S"
-        "smp-net-leaves.x64.airdump" "smp-net-leaves.a64.airdump" "smp-net-leaves.o" "smp_kernel.o" "net_c.o"
-        "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf" "kvm_smp_net" "net_linux"))
+        "smp-net-leaves.x64.airdump" "smp-net-leaves.a64.airdump" "smp-net-leaves.o"
+        "smp-isa.elf" "smp-isa.elf.map" "smp-isa.S" "smp-isa.x64.airdump" "smp-isa.o"
+        "smp_kernel.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf" "kvm_smp_net" "net_linux"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat, so a dangling link is seen),
 ;; attempting every entry even if one fails; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -57,10 +59,17 @@
                  600)
          (emit-call exe "xa-sn-emit" (list (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
                                            (cat work "/smp-net-leaves.x64.airdump") mode))
-         (emit-call exe "xa-sn-emit-a64-dump" (list (cat work "/smp-net-leaves.a64.airdump"))))))
+         (emit-call exe "xa-sn-emit-a64-dump" (list (cat work "/smp-net-leaves.a64.airdump")))
+         (emit-call exe "xa-sn-emit-isa" (list (cat work "/smp-isa.elf") (cat work "/smp-isa.S")
+                                               (cat work "/smp-isa.x64.airdump"))))))
 
 ;; Functions each MIR dump and the leaf map must hold (every leaf of the module, exported or internal).
 (def- want-mir-fns () -> i64 45)
+(def- want-isa-fns () -> i64 7)
+
+;; Exact ordered D4a ISA exports emitted by xa-sn-isa-src in net_emit.aln.
+(def- expected-isa-exports () -> (list str)
+  (list "smp_in8" "smp_in16" "smp_out8" "smp_out16" "smp_rdtsc" "smp_rdmsr" "smp_wrmsr"))
 
 ;; Exact ordered wrapper exports (xa-sn-exports in net_emit.aln): the ABI the kernel glue and the C twin share.
 (def- expected-exports () -> (list str)
@@ -104,13 +113,13 @@
       (wrapper-fields (cdr lines) prefix
         (if (s/starts-with ln prefix) (cons (s/trim (sub ln (len prefix) (len ln))) acc) acc)))))
 
-;; The single `.incbin "smp-net-leaves.elf",OFF,SIZE` span inside the blob file, as #(off size), or nil.
-(def- incbin-span ((wrapper str) (file-size i64)) -> (? (vec i64))
+;; The single `.incbin "<elf-name>",OFF,SIZE` span inside the blob file, as #(off size), or nil.
+(def- incbin-span ((wrapper str) (elf-name str) (file-size i64)) -> (? (vec i64))
   (let* ((fields (wrapper-fields (s/split-lines wrapper) ".incbin " nil))
          (parts (if (fx= (length fields) 1) (s/split-char (car fields) ",") nil))
          (off (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
          (size (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil)))
-    (if (and off size (equal (car parts) "\"smp-net-leaves.elf\"") (or (fx= off 176) (fx= off 192)) (fx> size 0)
+    (if (and off size (equal (car parts) (cat "\"" elf-name "\"")) (or (fx= off 176) (fx= off 192)) (fx> size 0)
              (fx<= off file-size) (fx<= size (fx- file-size off)))
       (vec off size)
       nil)))
@@ -151,22 +160,30 @@
       entries
       nil)))
 
-;; `.globl NAME` + `.set NAME, smp_net_leaves+OFF` stanzas for the exports, each at its map offset; nil if unmapped.
-(def- export-stanzas ((exports (list str)) (lmap (list pair)) (acc str)) -> (? str)
+;; `.globl NAME` + `.set NAME, <sym>+OFF` stanzas for the exports, each at its map offset; nil if unmapped.
+(def- export-stanzas ((exports (list str)) (sym str) (lmap (list pair)) (acc str)) -> (? str)
   (if (null exports) acc
     (let ((off (map-lookup lmap (car exports))))
       (if (fx< off 0) nil
-        (export-stanzas (cdr exports) lmap
-          (cat acc ".globl " (car exports) "\n.set " (car exports) ", smp_net_leaves+" (str off) "\n"))))))
+        (export-stanzas (cdr exports) sym lmap
+          (cat acc ".globl " (car exports) "\n.set " (car exports) ", " sym "+" (str off) "\n"))))))
 
 ;; The byte-exact wrapper the emitter writes for this blob span and leaf map (rejects any extra or altered line).
 (def- canonical-wrapper ((blob any) (lmap (list pair))) -> (? str)
-  (let ((body (export-stanzas (expected-exports) lmap "")))
+  (let ((body (export-stanzas (expected-exports) "smp_net_leaves" lmap "")))
     (if (null body) nil
       (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str (fx+ 4194304 (at blob 0))) "\n"
            ".section .alien.leaves,\"ax\",@progbits\nsmp_net_leaves:\n"
            ".incbin \"smp-net-leaves.elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
            ".section .rodata\n.globl smp_leaves_name\nsmp_leaves_name: .asciz \"aos\"\n"
+           ".section .note.GNU-stack,\"\",@progbits\n" body))))
+
+;; Canonical wrapper text for the 7 privileged D4a x86-64 ISA leaves.
+(def- canonical-isa-wrapper ((blob any) (lmap (list pair))) -> (? str)
+  (let ((body (export-stanzas (expected-isa-exports) "smp_isa" lmap "")))
+    (if (null body) nil
+      (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nsmp_isa:\n"
+           ".incbin \"smp-isa.elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
            ".section .note.GNU-stack,\"\",@progbits\n" body))))
 
 ;; First line where `got` departs from `want`, for a precise wrapper diagnostic ("" when the texts agree).
@@ -188,37 +205,70 @@
          (s/ends-with raw "\n") (fx< tail-at (fx- (len raw) 1))
          (equal (sub raw meta-at tail-at) meta) (s/digits-p (sub raw tail-at (fx- (len raw) 1))))))
 
-;; Runs alien-ir-verify --strict-unpriv on one dump; "" on the anchored 45/45 PASS line, otherwise the failure.
-(def- verify-dump ((verifier str) (path str) (label str)) -> str (!fs-ro !exec)
-  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
-         (n (want-mir-fns))
-         (meta (cat " air-file=" path " air_fns=0 mir_fns=" (str n) " mir_insts=")))
+;; Runs alien-ir-verify (with or without --strict-unpriv) on one dump; "" on the anchored PASS line.
+(def- verify-dump ((verifier str) (path str) (strict bool) (want-n i64) (label str)) -> str (!fs-ro !exec)
+  (let* ((argv (if strict (list verifier "--strict-unpriv" "--air-file" path) (list verifier "--air-file" path)))
+         (r (sh/exec-timeout 120 nil argv ""))
+         (meta (cat " air-file=" path " air_fns=0 mir_fns=" (str want-n) " mir_insts=")))
     (if (and (fx= (at r 0) 0) (verify-pass-p (at r 1) meta)) ""
-      (cat label " MIR --strict-unpriv did not pass " (str n) "/" (str n) ": rc=" (str (at r 0)) " stdout="
-           (str (s/rstrip-nl (at r 1))) " stderr=" (s/trim (at r 2))))))
+      (cat label " MIR " (if strict "--strict-unpriv " "") "did not pass " (str want-n) "/" (str want-n) ": rc="
+           (str (at r 0)) " stdout=" (str (s/rstrip-nl (at r 1))) " stderr=" (s/trim (at r 2))))))
 
-;; Export, map and wrapper parity of an emitted image whose dumps hold `names`; "" or the first failure.
-(def- export-parity ((work str) (names (list str))) -> str !fs-ro
-  (let* ((w-path (cat work "/smp-net-leaves.S"))
-         (e-path (cat work "/smp-net-leaves.elf"))
+;; Requires `verifier --strict-unpriv` to reject a privileged ISA dump with a normal non-zero exit (neither
+;; timeout 124 nor signal >= 128), no PASS anchor, and the verifier's privileged-op diagnostic.
+(def- verify-isa-unpriv-reject ((verifier str) (path str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (both (cat out err))
+         (ok (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+                  (s/contains both "IR-VERIFY FAIL (")
+                  (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+    (if ok ""
+      (cat "D4a ISA MIR --strict-unpriv did not report privileged-op rejection: rc=" (str rc) " stdout="
+           (str (s/rstrip-nl out)) " stderr=" (s/trim err)))))
+
+;; Checks map + canonical wrapper parity for one emitted blob (unprivileged leaves when `is-isa` is nil).
+(def- blob-parity ((work str) (stem str) (names (list str)) (want-n i64) (is-isa bool)) -> str !fs-ro
+  (let* ((w-path (cat work "/" stem ".S"))
+         (e-path (cat work "/" stem ".elf"))
+         (m-path (cat work "/" stem ".elf.map"))
          (wrapper (if (sh/file-p w-path) (read-file w-path) ""))
-         (blob (incbin-span wrapper (if (sh/file-p e-path) (sh/file-size e-path) 0)))
-         (lmap (if blob (leaf-map (cat work "/smp-net-leaves.elf.map") (at blob 1) names) nil))
-         (want (if lmap (canonical-wrapper blob lmap) nil)))
+         (blob (incbin-span wrapper (cat stem ".elf") (if (sh/file-p e-path) (sh/file-size e-path) 0)))
+         (lmap (if blob (leaf-map m-path (at blob 1) names) nil))
+         (want (if lmap (if is-isa (canonical-isa-wrapper blob lmap) (canonical-wrapper blob lmap)) nil)))
     (cond
       ((fx= (len wrapper) 0) (cat "wrapper export parity: missing assembler wrapper " w-path))
-      ((null blob) "wrapper export parity: missing blob or bad .incbin span")
+      ((null blob) (cat "wrapper export parity: missing blob or bad .incbin span for " stem ".elf"))
       ((null lmap)
-       (cat "leaf map parity: smp-net-leaves.elf.map is missing, malformed, unordered or not the "
-            (str (want-mir-fns)) " MIR leaves"))
-      ((null want) "wrapper export parity: an export has no leaf map entry")
+       (cat "leaf map parity: " stem ".elf.map is missing, malformed, unordered or not the "
+            (str want-n) " MIR leaves"))
+      ((null want) (cat "wrapper export parity: an export has no leaf map entry in " stem ".elf.map"))
       ((not (equal wrapper want))
-       (cat "wrapper export parity: smp-net-leaves.S is not the canonical 21-export wrapper bound to the leaf map: "
+       (cat "wrapper export parity: " stem ".S is not canonical for its leaf map: "
             (first-line-diff (s/split-lines want) (s/split-lines wrapper))))
       (t ""))))
 
-;; The MIR gate: both dumps parse to the same 45 leaves, the map and the 21-export wrapper are canonical and bound
-;; to them, and both dumps verify 45/45 under --strict-unpriv. Returns "" or the reason.
+;; Runs the D4a privileged ISA portion of the MIR gate (x86-64-only; smp-isa.a64.airdump must not be emitted):
+;; 7/7 structural parse, map/wrapper parity, non-strict PASS, and --strict-unpriv privileged-op REJECT.
+(def- isa-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((p (cat work "/smp-isa.x64.airdump"))
+         (a64 (cat work "/smp-isa.a64.airdump"))
+         (names (dump-names p t))
+         (want (s/sort-strings (expected-isa-exports))))
+    (cond
+      ((not (null (sys-lstat a64))) "unexpected smp-isa.a64.airdump: smp-isa is x86-64-only")
+      ((or (null names) (not (equal names want)))
+       (cat "D4a ISA MIR dump is missing, malformed or does not hold the " (str (want-isa-fns)) " ISA leaves"))
+      (t
+       (let ((par (blob-parity work "smp-isa" names (want-isa-fns) t)))
+         (if (fx> (len par) 0) par
+           (let ((vp (verify-dump verifier p nil (want-isa-fns) "D4a ISA x86-64")))
+             (if (fx> (len vp) 0) vp (verify-isa-unpriv-reject verifier p)))))))))
+
+;; Full MIR gate: 45/45 unprivileged x86-64 + AArch64 --strict-unpriv + 7/7 privileged D4a ISA dual gate +
+;; canonical map/wrapper parity on both blobs. Returns "" or the first failure reason.
 (def- mir-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
   (let* ((x-path (cat work "/smp-net-leaves.x64.airdump"))
          (a-path (cat work "/smp-net-leaves.a64.airdump"))
@@ -232,16 +282,23 @@
        (cat "x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as)) ") dumps do not hold the same "
             (str (want-mir-fns)) " leaves"))
       (t
-       (let ((par (export-parity work xs)))
+       (let ((par (blob-parity work "smp-net-leaves" xs (want-mir-fns) nil)))
          (if (fx> (len par) 0) par
-           (let ((vx (verify-dump verifier x-path "x86-64")))
-             (if (fx> (len vx) 0) vx (verify-dump verifier a-path "AArch64")))))))))
+           (let ((vx (verify-dump verifier x-path t (want-mir-fns) "x86-64")))
+             (if (fx> (len vx) 0) vx
+               (let ((va (verify-dump verifier a-path t (want-mir-fns) "AArch64")))
+                 (if (fx> (len va) 0) va (isa-gate work verifier)))))))))))
 
 ;; Prints the gate verdict; true only on a pass.
 (def- report-gate ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
-  (let ((why (mir-gate work verifier)) (n (str (want-mir-fns))) (e (str (length (expected-exports)))))
+  (let* ((why (mir-gate work verifier))
+         (n (str (want-mir-fns)))
+         (ni (str (want-isa-fns)))
+         (e (str (fx+ (length (expected-exports)) (want-isa-fns)))))
     (if (fx= (len why) 0)
-      (progn (print (cat "MIR-GATE PASS x64=" n "/" n " a64=" n "/" n " exports=" e "/" e " parity=ok")) t)
+      (progn (print (cat "MIR-GATE PASS x64=" n "/" n " a64=" n "/" n " isa=" ni "/" ni " exports=" e "/" e
+                         " parity=ok"))
+             t)
       (progn (print-err (cat "FAIL: MIR gate: " why)) nil))))
 
 ;; Freestanding kernel flags shared by the glue and the C -O3 twin (no SSE/MMX/x87, no red zone, no PIC).
@@ -259,11 +316,14 @@
          (run-ok (append (list cc "-O3") (kflags) (list "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
          (run-ok (list cc "-m64" "-c" (src "smp_entry.S") "-o" (cat work "/smp_entry.o")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-net-leaves.o") (cat work "/smp-net-leaves.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-isa.o") (cat work "/smp-isa.S")) 120)
          (run-ok (append base (list "-T" lds "-o" (cat work "/smpnet-aos.elf") (cat work "/smp_entry.o")
-                                    (cat work "/smp_kernel.o") (cat work "/smp-net-leaves.o")))
+                                    (cat work "/smp_kernel.o") (cat work "/smp-net-leaves.o")
+                                    (cat work "/smp-isa.o")))
                  120)
          (run-ok (append base (list "--defsym=__alien_leaves_vma=0x4000c0" "-T" lds "-o" (cat work "/smpnet-c.elf")
-                                    (cat work "/smp_entry.o") (cat work "/smp_kernel.o") (cat work "/net_c.o")))
+                                    (cat work "/smp_entry.o") (cat work "/smp_kernel.o") (cat work "/net_c.o")
+                                    (cat work "/smp-isa.o")))
                  120))))
 
 ;; Host programs: the multi-vCPU VMM and the Linux loopback/Unix-socket baselines.

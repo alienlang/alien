@@ -127,7 +127,8 @@
 
 ;; META kind, architecture and count cases (offset m is META's fixed prefix in the package).
 (def- count-cases ((b str)) -> (list fx/Case)
-  (let ((m 640))
+  (let* ((m 640) (nb (ad/u32 b (fx+ m 16))) (nr (ad/u32 b (fx+ m 20))) (np (ad/u32 b (fx+ m 24)))
+         (no (ad/u32 b (fx+ m 28))) (nv (ad/u32 b (fx+ m 32))))
     (list (fx/pc (fx/p32 b m 0) "META_KIND" "kind 0") (fx/pc (fx/p32 b m 5) "META_KIND" "kind 5") (fx/pc (fx/p32 b (fx+ m 4) 0) "META_ARCH" "arch 0")
           (fx/pc (fx/p32 b (fx+ m 4) 5) "META_ARCH" "text with the Whisper arch") (fx/pc (fx/p32 b (fx+ m 4) 4) "OK" "text arch 4")
           (fx/pc (fx/p32 b (fx+ m 12) 1) "META_COUNTS" "static region past 4 GiB") (fx/pc (fx/p64 b (fx+ m 8) 4294967296) "OK" "static region 4 GiB")
@@ -135,11 +136,11 @@
           (fx/pc (fx/p32 b (fx+ m 24) 0) "META_COUNTS" "0 programs") (fx/pc (fx/p32 b (fx+ m 24) 9) "META_COUNTS" "9 programs")
           (fx/pc (fx/p32 b (fx+ m 28) 0) "META_COUNTS" "0 ops") (fx/pc (fx/p32 b (fx+ m 28) 65537) "META_COUNTS" "65537 ops")
           (fx/pc (fx/p32 b (fx+ m 32) 0) "META_COUNTS" "0 views") (fx/pc (fx/p32 b (fx+ m 32) 65537) "META_COUNTS" "65537 views")
-          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 16) 1024)) 3 32816) (fx/ten b)) "OK" "1024 buffers")
-          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 20) 32)) 3 400) (fx/ten b)) "OK" "32 roles")
-          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 24) 8)) 2 240) (fx/ten b)) "OK" "8 programs")
-          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 28) 65536)) 2 4194368) (fx/ten b)) "OK" "65536 ops")
-          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 32) 65536)) 2 2097248) (fx/ten b)) "OK" "65536 views")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 16) 1024)) 3 (fx+ 16 (fx+ (fx* 32 1024) (fx* 8 nr)))) (fx/ten b)) "OK" "1024 buffers")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 20) 32)) 3 (fx+ 16 (fx+ (fx* 32 nb) (fx* 8 32)))) (fx/ten b)) "OK" "32 roles")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 24) 8)) 2 (fx+ 16 (fx+ (fx* 16 8) (fx+ (fx* 32 nv) (fx* 64 no))))) (fx/ten b)) "OK" "8 programs")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 28) 65536)) 2 (fx+ 16 (fx+ (fx* 16 np) (fx+ (fx* 32 nv) (fx* 64 65536))))) (fx/ten b)) "OK" "65536 ops")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 32) 65536)) 2 (fx+ 16 (fx+ (fx* 16 np) (fx+ (fx* 32 65536) (fx* 64 no))))) (fx/ten b)) "OK" "65536 views")
           (fx/pc (fx/p32 b (fx+ m 28) 2) "PLAN_LENGTH" "PLAN length") (fx/pc (fx/p32 b (fx+ m 20) 5) "MEMPLAN_LENGTH" "MEMPLAN roles")
           (fx/pc (fx/p32 b (fx+ m 16) 2) "MEMPLAN_LENGTH" "MEMPLAN buffers") (fx/pc (fx/p32 b (fx+ m 180) 1) "META_RESERVED" "META reserved start")
           (fx/pc (fx/p32 b (fx+ m 508) 1) "META_RESERVED" "META reserved end"))))
@@ -231,32 +232,32 @@
 ;; Span entry j of TENSORS bytes with nt tensors, field f.
 (def- se ((nt i64) (j i64) (f i64)) -> i64 (fx+ 16 (fx+ (fx* 64 nt) (fx+ (fx* 16 j) f))))
 
-;; TENSORS cases on b's TENSORS bytes and on the every-type package a.
+;; TENSORS cases on b's TENSORS bytes (4 tensors over 2 spans) and on the every-type package a.
 (def- tensors-cases ((b str) (a str)) -> (list fx/Case)
   (let* ((p (fx/pre b)) (tb (fx/ten b)) (pa (fx/pre a)) (ta (fx/ten a)) (g 1073741824)
          (wide (fx/relayout p 4 (fx+ g 65536)))
-         (span-g (fx/p64 (fx/p64 (fx/p64 (fx/p64 tb (se 3 0 8) g) (se 3 1 0) g) (te 2 32) g) (te 2 48) (fx+ g 256))))
+         (span-g (fx/p64 (fx/p64 (fx/p64 (fx/p64 (fx/p64 tb (se 4 0 8) g) (se 4 1 0) g) (te 2 32) g) (te 2 48) (fx+ g 256)) (te 3 32) (fx+ g 320))))
     (list (fx/fc (fx/fx-parts p (fx/p32 tb 0 99)) "TENSORS_LENGTH" "tensor count") (fx/fc (fx/fx-parts p (fx/p32 tb 0 0)) "TENSORS_LENGTH" "no tensors")
           (fx/fc (fx/fx-parts p (fx/p32 tb 4 0)) "TENSORS_LENGTH" "no spans") (fx/fc (fx/fx-parts p (sub tb 0 (fx- (len tb) 16))) "TENSORS_LENGTH" "bytes short of the descriptor")
           (fx/fc (fx/fx-parts (fx/relayout p 1 (fx+ (len tb) 16)) (cat tb (af/zeros 16))) "TENSORS_LENGTH" "descriptor longer than the tables")
           (fx/fc (fx/fx-parts (fx/relayout p 1 (fx+ (len tb) 16)) tb) "TENSORS_LENGTH" "descriptor longer than the bytes")
           (fx/fc (fx/fx-parts p (fx/p32 tb 8 1)) "TENSOR_RESERVED" "reserved low") (fx/fc (fx/fx-parts p (fx/p32 tb 12 1)) "TENSOR_RESERVED" "reserved high")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 0) 16384)) "SPAN_TABLE" "hole before span 0")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 0) 32768)) "SPAN_TABLE" "hole between spans")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 0) 0)) "SPAN_TABLE" "spans overlap") (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 8) 0)) "SPAN_TABLE" "empty span")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 8) 16448)) "SPAN_TABLE" "span not a 16 KiB multiple")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 8) 65536)) "SPAN_TABLE" "span past WEIGHTS")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 8) 131072)) "SPAN_TABLE" "span larger than WEIGHTS")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 0 0) 16384)) "SPAN_TABLE" "hole before span 0")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 1 0) 32768)) "SPAN_TABLE" "hole between spans")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 1 0) 0)) "SPAN_TABLE" "spans overlap") (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 0 8) 0)) "SPAN_TABLE" "empty span")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 0 8) 16448)) "SPAN_TABLE" "span not a 16 KiB multiple")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 1 8) 65536)) "SPAN_TABLE" "span past WEIGHTS")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 0 8) 131072)) "SPAN_TABLE" "span larger than WEIGHTS")
           (fx/fc (fx/fx-parts (fx/relayout p 4 131072) tb) "SPAN_TABLE" "64 KiB after the last span")
-          (fx/fc (fx/fx-parts (fx/relayout p 4 131072) (fx/p64 tb (se 3 1 8) 49152)) "SPAN_TABLE" "exactly 64 KiB after the last span")
-          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 8) 49152)) "OK" "spans filling WEIGHTS")
+          (fx/fc (fx/fx-parts (fx/relayout p 4 131072) (fx/p64 tb (se 4 1 8) 49152)) "SPAN_TABLE" "exactly 64 KiB after the last span")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 4 1 8) 49152)) "OK" "spans filling WEIGHTS")
           (fx/fc (fx/fx-parts p (fx/p64 (fx/p32 tb (te 0 16) 2147483647) (te 0 40) 8589934588)) "TENSOR_SPAN" "dimension 2^31 - 1")
           (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 16777216) (te 0 20) 16777216)) "TENSOR_DIMS" "exactly 2^48 elements")
           (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 16777216) (te 0 20) 16777215)) "TENSOR_SIZE" "2^48 - 2^24 elements")
           (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 1073741824) (te 0 20) 65536)) "TENSOR_SIZE" "exactly 2^48 bytes")
           (fx/fc (fx/fx-parts p (fx/p64 (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 1073741808) (te 0 20) 65536) (te 0 40) 281474972516352)) "TENSOR_SPAN" "2^48 - 2^22 bytes")
           (fx/fc (fx/fx-parts wide span-g) "OK" "1 GiB span")
-          (fx/fc (fx/fx-parts (fx/relayout p 4 (fx+ g 131072)) (fx/p64 (fx/p64 span-g (se 3 0 8) (fx+ g 16384)) (se 3 1 0) (fx+ g 16384))) "SPAN_TABLE" "span past 1 GiB")
+          (fx/fc (fx/fx-parts (fx/relayout p 4 (fx+ g 131072)) (fx/p64 (fx/p64 span-g (se 4 0 8) (fx+ g 16384)) (se 4 1 0) (fx+ g 16384))) "SPAN_TABLE" "span past 1 GiB")
           (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 0) 5)) "TENSOR_ID" "tensor id") (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 4) 3)) "TENSOR_TYPE" "type 3")
           (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 6) 1)) "TENSOR_TYPE" "F32 in layout 1") (fx/fc (fx/fx-parts p (fx/p16 tb (te 2 6) 3)) "TENSOR_TYPE" "Q4_0 in layout 3")
           (fx/fc (fx/fx-parts pa (fx/p16 ta (te 8 6) 1)) "TENSOR_TYPE" "Q4_K in layout 1") (fx/fc (fx/fx-parts pa (fx/p16 ta (te 9 6) 2)) "TENSOR_TYPE" "Q6_K in layout 2")
@@ -343,31 +344,47 @@
 
 ;; The golden file built independently from Section 4.1 offsets (hash field zero).
 (def- golden-expected () -> str
-  (let* ((meta (af/meta-section (append (fx/text-fields t) (list (cons 16 5) (cons 20 5) (cons 24 1) (cons 28 1) (cons 32 1))) 1577152 (fx/pattern 32 1)))
-         (plan (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 1) (af/le32 0) (af/le32 1) (af/le32 0) (af/le32 1) (af/le32 0)
-                                   (af/le32 0) (af/le32 0) (af/le64 0) (af/le32 4) (af/le32 4) (af/le32 1) (af/le32 0)
-                                   (af/le16 1) (af/le16 0) (af/le32 0) (af/zeros 56))))
-         (memplan (bytes-concat (list (af/le64 1577152) (af/le16 5) (af/le16 5) (af/le32 0)
-                                      (golden-buffer 0 0 16) (golden-buffer 1 64 1024) (golden-buffer 2 1088 64) (golden-buffer 3 1152 3104)
-                                      (golden-buffer 4 4288 1572864)
+  (let* ((meta (af/meta-section (append (fx/text-fields t) (list (cons 16 6) (cons 20 5) (cons 24 1) (cons 28 4) (cons 32 5))) 1578176 (fx/pattern 32 1)))
+         (plan (bytes-concat (list (af/le32 1) (af/le32 4) (af/le32 5) (af/le32 0) (af/le32 1) (af/le32 0) (af/le32 4) (af/le32 0)
+                                   (golden-view 2147483651 0 0 36 36 256) (golden-view 0 1 0 4 4 0)
+                                   (golden-view 5 1 0 256 256 0) (golden-view 5 1 0 256 128 0) (golden-view 5 1 128 256 128 0)
+                                   (golden-op 1 0 (list 0 1 2) nil 0 0) (golden-op 19 0 (list 3 4) (list 0) 0 0)
+                                   (golden-op 20 0 (list 2 2) (list 0 0) 1043649811 0) (golden-op 21 0 (list 2 0) nil 0 0))))
+         (memplan (bytes-concat (list (af/le64 1578176) (af/le16 6) (af/le16 5) (af/le32 0)
+                                      (golden-buffer 0 1 0 16) (golden-buffer 1 1 64 1024) (golden-buffer 2 1 1088 64)
+                                      (golden-buffer 3 1 1152 3104) (golden-buffer 4 1 4288 1572864) (golden-buffer 5 0 1577152 1024)
                                       (golden-role 1 0) (golden-role 4 1) (golden-role 7 2) (golden-role 11 3) (golden-role 12 4))))
-         (tensors (bytes-concat (list (af/le32 3) (af/le32 2) (af/le64 0)
+         (tensors (bytes-concat (list (af/le32 4) (af/le32 2) (af/le64 0)
                                       (golden-entry 0 0 0 1 0 (list 64 1 1 1) 0 256 0 0) (golden-entry 1 2 1 2 0 (list 64 6 1 1) 256 256 512 32)
                                       (golden-entry 2 14 3 2 1 (list 256 2 1 1) 16384 384 16768 36)
+                                      (golden-entry 3 2 0 2 1 (list 64 256 1 1) 16832 9216 0 0)
                                       (af/le64 0) (af/le64 16384) (af/le64 16384) (af/le64 16384))))
          (weights (bytes-concat (list (fx/pattern 256 7) (fx/pattern 256 8) (fx/pattern 32 9) (af/zeros (fx- 16384 544)) (fx/pattern 384 10)
-                                      (fx/pattern 36 11) (af/zeros (fx- 65536 16804)))))
-         (table (bytes-concat (list (golden-slot 1 0 640 544 6) (golden-slot 6 0 1216 40 6) (golden-slot 2 0 1280 240 6)
-                                    (golden-slot 4 0 1536 128 6) (golden-slot 5 0 1664 216 6) (golden-slot 90 1 2048 200 8)
+                                      (fx/pattern 36 11) (af/zeros 28) (fx/pattern 9216 12) (af/zeros (fx- 65536 26048)))))
+         (table (bytes-concat (list (golden-slot 1 0 640 544 6) (golden-slot 6 0 1216 40 6) (golden-slot 2 0 1280 304 6)
+                                    (golden-slot 4 0 1600 448 6) (golden-slot 5 0 2048 248 6) (golden-slot 90 1 2304 200 8)
                                     (golden-slot 3 0 65536 65536 16) (golden-slot 91 1 131072 300 12) (af/zeros (fx* 8 32)))))
          (header (bytes-concat (list (af/le32 1263553857) (af/le16 1) (af/le16 0) (af/le32 128) (af/le32 8) (af/le64 131372) (af/le32 0)
                                      (af/le32 0) "golden" (af/zeros 18) (af/le64 0) (af/zeros 64)))))
     (bytes-concat (list header table meta (af/zeros 32) (fx/pattern 40 4) (af/zeros 24) tensors (af/zeros 16) plan memplan
-                        (af/zeros 168) (fx/pattern 200 5) (af/zeros (fx- 65536 2248)) weights (fx/pattern 300 6)))))
+                        (af/zeros 8) (fx/pattern 200 5) (af/zeros (fx- 65536 2504)) weights (fx/pattern 300 6)))))
+
+;; One golden view record.
+(def- golden-view ((tgt i64) (mode i64) (off i64) (st i64) (rb i64) (rows i64)) -> str
+  (bytes-concat (list (af/le32 tgt) (af/le32 mode) (af/le64 off) (af/le32 st) (af/le32 rb) (af/le32 rows) (af/le32 0))))
+
+;; One golden op record.
+(def- golden-op ((op i64) (fl i64) (vs (list i64)) (ints (list i64)) (f0 i64) (f1 i64)) -> str
+  (bytes-concat (list (af/le16 op) (af/le16 fl) (bytes-byte (len vs)) (bytes-byte 0) (af/le16 0)
+                      (g-six vs 0) (g-six ints 0) (af/le32 f0) (af/le32 f1))))
+
+;; Six u32 slots from list xs, zero-padded.
+(def- g-six ((xs (list i64)) (k i64)) -> str
+  (if (fx>= k 6) "" (cat (af/le32 (if (null xs) 0 (car xs))) (g-six (if (null xs) nil (cdr xs)) (fx+ k 1)))))
 
 ;; One golden buffer entry.
-(def- golden-buffer ((id i64) (off i64) (size i64)) -> str
-  (bytes-concat (list (af/le32 id) (af/le32 1) (af/le64 off) (af/le64 size) (af/le32 6) (af/le32 0))))
+(def- golden-buffer ((id i64) (pers i64) (off i64) (size i64)) -> str
+  (bytes-concat (list (af/le32 id) (af/le32 pers) (af/le64 off) (af/le64 size) (af/le32 6) (af/le32 0))))
 
 ;; One golden role entry.
 (def- golden-role ((role i64) (buf i64)) -> str
@@ -383,7 +400,7 @@
   (bytes-concat (list (af/le32 kind) (af/le32 flags) (af/le64 off) (af/le64 size) (af/le32 align) (af/le32 0))))
 
 ;; The independently computed XXH64 of the golden file (hash field zero) as 8 little-endian bytes.
-(def- golden-hash-bytes () -> str (cat (af/le32 1945919128) (af/le32 1982039087)))
+(def- golden-hash-bytes () -> str (cat (af/le32 1663466949) (af/le32 141264349)))
 
 ;; The golden package check; returns failures.
 (def- check-golden () -> i64 !io
@@ -441,7 +458,7 @@
   (let* ((bad-meta (list (meta-refused (list (cons 12 1)) 0) (meta-refused (list (cons 510 1)) 0) (meta-refused (list (cons 512 1)) 0)
                          (meta-refused (list (cons 36 4294967296)) 0) (meta-refused (list (cons 36 -1)) 0) (meta-refused nil -1)
                          (not (meta-refused (fx/text-fields t) 4096))))
-         (golden (af/layout-file-size (list (cons 544 6) (cons 40 6) (cons 240 6) (cons 128 6) (cons 216 6) (cons 200 8) (cons 65536 16) (cons 300 12))))
+         (golden (af/layout-file-size (list (cons 544 6) (cons 40 6) (cons 304 6) (cons 448 6) (cons 248 6) (cons 200 8) (cons 65536 16) (cons 300 12))))
          (huge (af/layout-file-size (list (cons 512 6) (cons 240 6) (cons 128 6) (cons 80 6) (cons 1099511627776 16)))))
     (if (and (all-true bad-meta) (fx= golden 131372) (fx> huge 1099511627776))
       (progn (print "[PASS] format packer layout rules: invalid META writes refused, file size from lengths (golden 131372 bytes, 2^40 WEIGHTS over the limit)") 0)
@@ -566,8 +583,9 @@
     (if (null cc)
       (tc/skip "format mutation self-check: no gcc or clang")
       (let* ((hosted (inputs-of "format-hosted"))
-             (bad (fx+ (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" hosted (mutations) fix expected dir)
-                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/ampk_internal.h" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" hosted (internal-mutations) fix expected dir))))
+             (others (list "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
+             (bad (fx+ (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" others hosted (mutations) fix expected dir)
+                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/ampk_internal.h" "ext/ml_mobile/ampk_validate.c" others hosted (internal-mutations) fix expected dir))))
         (if (fx= bad 0)
           (print (cat "[PASS] format mutation self-check: every one of " (cat (str (fx+ (len (mutations)) (len (internal-mutations))))
                       " container validator mutations changes a verdict")))

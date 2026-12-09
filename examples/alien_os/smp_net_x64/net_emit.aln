@@ -972,15 +972,19 @@
 (def xa-sn-last-slash (path i)
   (cond ((< i 0) -1) ((= (at path i) 47) i) (t (xa-sn-last-slash path (- i 1)))))
 
-;; Assembler aliases into the verified machine-code blob at its original VMA (see boot_x64/kernel_emit.aln).
-(def xa-sn-asm-symbols (names labels base size acc)
+;; Assembler aliases into a verified machine-code blob under base symbol `sym`.
+(def xa-sn-asm-symbols-at (names sym labels base size acc)
   (if (null names) acc
     (let* ((name (car names))
            (addr (xa-lbl-get-val name labels)))
       (if (or (null addr) (< addr base) (>= addr (+ base size)))
         (error (cat "Missing or misplaced smp_net leaf: " name))
-        (xa-sn-asm-symbols (cdr names) labels base size
-          (cat acc ".globl " name "\n.set " name ", smp_net_leaves+" (str (- addr base)) "\n"))))))
+        (xa-sn-asm-symbols-at (cdr names) sym labels base size
+          (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
+
+;; Assembler aliases into the verified machine-code blob at its original VMA (see boot_x64/kernel_emit.aln).
+(def xa-sn-asm-symbols (names labels base size acc)
+  (xa-sn-asm-symbols-at names "smp_net_leaves" labels base size acc))
 
 ;; Renames every leaf label `name` in an instruction tree to the verifier's user code namespace `xfn:name`.
 (def xa-sn-relabel (x names)
@@ -1088,6 +1092,56 @@
              ".section .alien.leaves,\"ax\",@progbits\nsmp_net_leaves:\n"
              ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .rodata\n.globl smp_leaves_name\nsmp_leaves_name: .asciz \"aos\"\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Privileged D4a x86-64 ISA leaves replacing raw inline-asm port I/O, RDTSC, and MSR helpers in smp_kernel.c.
+(def xa-sn-isa-src ()
+  '((def smp_in8 ((port i64)) -> i64
+      (return (x64-in8 port)))
+    (def smp_in16 ((port i64)) -> i64
+      (return (x64-in16 port)))
+    (def smp_out8 ((port i64) (val i64)) -> i64
+      (x64-out8! port val)
+      (return 0))
+    (def smp_out16 ((port i64) (val i64)) -> i64
+      (x64-out16! port val)
+      (return 0))
+    (def smp_rdtsc () -> i64
+      (fence-acq)
+      (return (x64-rdtsc)))
+    (def smp_rdmsr ((msr i64)) -> i64
+      (return (x64-rdmsr msr)))
+    (def smp_wrmsr ((msr i64) (val i64)) -> i64
+      (x64-wrmsr! msr val)
+      (return 0))))
+
+;; Exported D4a ISA leaf names for smp_net_x64.
+(def xa-sn-isa-exports ()
+  '("smp_in8" "smp_in16" "smp_out8" "smp_out16" "smp_rdtsc" "smp_rdmsr" "smp_wrmsr"))
+
+;; Lowers, AIR-verifies (privileged), optimizes, and emits the 7 D4a x86-64 ISA leaves into a separate blob,
+;; assembler wrapper, leaf map, and x86-64 MIR dump. Returns "ok".
+(def xa-sn-emit-isa (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-sn-isa-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-s-lower-and-verify routines "x86-64"))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 ISA text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "smp_net ISA leaves need a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-sn-asm-symbols-at (xa-sn-isa-exports) "smp_isa" tbl base size
+        (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nsmp_isa:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))
     "ok"))
 

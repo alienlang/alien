@@ -946,7 +946,7 @@
   (def- db-mode ((d disk/DiskDb) (mode disk/DurabilityMode)) -> disk/DiskDb
     (disk/make-diskdb (disk/diskdb-dir d) mode (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d)
       (disk/diskdb-ckpt-thresh d) (disk/diskdb-engine d) (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d)
-      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d)))
+      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d) (disk/diskdb-last-ckpt-err d)))
 
   ;; Storage tier for a node durability mode.
   (def- tier ((mode i64)) -> disk/DurabilityMode (if (fx= mode 0) (disk/DurableTier2Sync) (disk/DurableWalBuffered)))
