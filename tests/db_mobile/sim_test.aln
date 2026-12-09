@@ -847,7 +847,30 @@
                        ((res/Err _) nil)
                        ((res/Ok dc)
                         (fx= (fx+ (sm/sim-ed-used-bytes (sm/simdb-fs dc) "dbcd" "0000000000000077")
-                                  (sm/simdb-free-bytes dc)) init-free)))))))))
+                                  (sm/simdb-free-bytes dc)) init-free))))
+                   ;; 5. sim-db-crash-and-reopen with unflushed sibling garbage edition credits discarded bytes cleanly!
+                   (match (sm/sim-db-create fs0 "dbcr" "0000000000000078" (list t1) 1 2 2 4194304 0 7
+                            "SALT0001" init-free)
+                     ((res/Err _) nil)
+                     ((res/Ok d0)
+                      (let* ((ed "0000000000000078")
+                             ;; Unflushed pending-only 16-byte sibling file discarded by power-loss crash:
+                             (fs-p (st/sim-put-raw (sm/simdb-fs d0) "dbcr" "0000000000000079" "tmp" "0123456789abcdef" nil))
+                             (d1 (sm/sim-db-with-free (sm/sim-db-with-fs d0 fs-p) (fx- (sm/simdb-free-bytes d0) 16))))
+                        (match (sm/sim-db-crash-and-reopen d1 t 2 "SALT0002" 0 nil t)
+                          ((res/Err _) nil)
+                          ((res/Ok d2)
+                           (fx= (fx+ (sm/sim-ed-used-bytes (sm/simdb-fs d2) "dbcr" ed)
+                                     (sm/simdb-free-bytes d2)) init-free))))))
+                   ;; 6. Missing genesis.adms fails cleanly with RecMissingFile (205) on both writable & RO reopen.
+                   (match (sm/sim-db-create fs0 "dbgn" "0000000000000080" (list t1) 1 2 2 4194304 0 7
+                            "SALT0001" init-free)
+                     ((res/Err _) nil)
+                     ((res/Ok d0)
+                      (let ((fs-ng (st/sim-del-raw (st/sim-crash (sm/simdb-fs d0) t)
+                                                   "dbgn" "0000000000000080" "genesis.adms" t)))
+                        (and (fx= (fail-code (sm/sim-db-reopen fs-ng "dbgn" init-free 2 "SALT0002" 0 nil t)) 205)
+                             (fx= (fail-code (sm/sim-db-reopen fs-ng "dbgn" init-free 2 "SALT0002" 0 t nil)) 205))))))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
