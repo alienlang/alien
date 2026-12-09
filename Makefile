@@ -1460,7 +1460,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln --require-a64-user; \
 	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock

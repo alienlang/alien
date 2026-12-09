@@ -191,14 +191,26 @@
         (xa-hal-x64-asm-syms (cdr names) sym labels base size
           (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
-;; Emits AArch64 `.globl` / `.type %function` / `.set` aliases into `a64_hal_leaves` for Tier-2 linking.
-(def xa-hal-a64-asm-syms (names lbls oob-va acc)
+;; Emits AArch64 `.globl` / `.type %function` / `.set` / `.size` aliases into `a64_hal_leaves` for Tier-2 linking.
+(def xa-hal-a64-asm-syms (names lbls oob-va end-va acc)
   (if (null names) acc
     (let* ((name (car names))
+           (next-name (if (null (cdr names)) nil (cadr names)))
            (va (xa-be-a64-lookup-lbl name lbls t))
-           (rel (- va oob-va)))
-      (xa-hal-a64-asm-syms (cdr names) lbls oob-va
-        (cat acc ".globl " name "\n.type " name ", %function\n.set " name ", a64_hal_leaves+" (str rel) "\n")))))
+           (next-va (if (null next-name) end-va (xa-be-a64-lookup-lbl next-name lbls t)))
+           (rel (- va oob-va))
+           (fn-len (- next-va va)))
+      (xa-hal-a64-asm-syms (cdr names) lbls oob-va end-va
+        (cat acc ".globl " name "\n.type " name ", %function\n.set " name ", a64_hal_leaves+" (str rel)
+             "\n.size " name ", " (str fn-len) "\n")))))
+
+;; Dumps each privileged D4a leaf individually to `<work>/hal_priv_<name>.a64.airdump` for per-leaf policy checks.
+(def xa-hal-dump-priv-each (work forms) !fs-rw
+  (if (null forms) "ok"
+    (let* ((form (car forms))
+           (name (str (nth 1 form))))
+      (xa-dump-air-a64-s-mir-to (list form) (cat work "/hal_priv_" name ".a64.airdump"))
+      (xa-hal-dump-priv-each work (cdr forms)))))
 
 ;; Checks byte-for-byte provenance for every symbol between ref ELF and target ELF.
 (def xa-hal-prov-loop (names end-lbl tgt-b tgt-lbls ref-b ref-lbls mir-str vbase pfx acc)
@@ -283,6 +295,7 @@
          (t2-sz (nth 2 t2-elf)))
     (xa-dump-air-a64-s-mir-to unpriv-src (cat work "/hal_unpriv.a64.airdump"))
     (xa-dump-air-a64-s-mir-to priv-src (cat work "/hal_priv.a64.airdump"))
+    (xa-hal-dump-priv-each work priv-src)
     (xa-dump-air-a64-s-mir-to all-src (cat work "/hal_all.a64.airdump"))
     (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names)
     (xa-write-elf-raw (cat work "/a64_hal_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
@@ -293,7 +306,7 @@
     (write-file (cat work "/a64_hal_leaves.S")
       (cat ".section .text,\"ax\",@progbits\n.balign 4\na64_hal_leaves:\n"
            ".incbin \"a64_hal_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
-           (xa-hal-a64-asm-syms all-names (nth 1 t2-elf) oob-va "")
+           (xa-hal-a64-asm-syms all-names (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) "")
            ".section .note.GNU-stack,\"\",@progbits\n"))
     (let* ((t2-b (read-file (cat work "/a64_hal_leaves.elf")))
            (ref-b (read-file (cat work "/a64_hal_ref.elf")))
