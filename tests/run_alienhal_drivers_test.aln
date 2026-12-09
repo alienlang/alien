@@ -77,6 +77,24 @@
               (if (and (fx= w 0) (fx= off target-off) (fx= lo target-lo)) t (has-mmio-write-val (cdr ops) target-off target-lo)))
              (_ (has-mmio-write-val (cdr ops) target-off target-lo))))))
 
+;; Return 0-based index of first matching MmioWr(win, off, width, lo, hi) in ops, or -1 if absent.
+(def- find-wr-idx ((ops (list ht/BusOp)) (win i64) (off i64) (wd i64) (lo i64) (hi i64) (idx i64)) -> i64
+  (cond ((null ops) -1)
+        (t (match (car ops)
+             ((ht/MmioWr w o ww l h)
+              (if (and (fx= w win) (fx= o off) (fx= ww wd) (fx= l lo) (fx= h hi)) idx
+                (find-wr-idx (cdr ops) win off wd lo hi (fx+ idx 1))))
+             (_ (find-wr-idx (cdr ops) win off wd lo hi (fx+ idx 1)))))))
+
+;; Return 0-based index of first matching DmaSync(iova, nbytes, dir) in ops, or -1 if absent.
+(def- find-sync-idx ((ops (list ht/BusOp)) (iova i64) (nbytes i64) (dir i64) (idx i64)) -> i64
+  (cond ((null ops) -1)
+        (t (match (car ops)
+             ((ht/DmaSync a l d)
+              (if (and (fx= a iova) (fx= l nbytes) (fx= d dir)) idx
+                (find-sync-idx (cdr ops) iova nbytes dir (fx+ idx 1))))
+             (_ (find-sync-idx (cdr ops) iova nbytes dir (fx+ idx 1)))))))
+
 ;; Repeat feeding EvRead(tg, val, 0) up to n times until transducer finishes.
 (def- poll-n ((st ht/DrvState) (tg i64) (val i64) (n i64)) -> ht/DrvStep
   (let ((step (xhci/xhci-init-step st (ht/EvRead tg val 0))))
@@ -93,8 +111,8 @@
          (st1 (xhci/xhci-init-step s0 (ht/EvStart)))
          (st2 (xhci/xhci-init-step (ht/drvstep-state st1) (ht/EvRead 1 32 0)))
          (st3 (xhci/xhci-init-step (ht/drvstep-state st2) (ht/EvRead 2 16 0)))
-         ;; HCSPARAMS2: Lo=2 (bits 31:27) -> 2 scratchpad buffers
-         (st3b (xhci/xhci-init-step (ht/drvstep-state st3) (ht/EvRead 12 (fxshl 2 27) 0)))
+         ;; HCSPARAMS2: Lo=2 (bits 31:27) -> 2 scratchpad buffers, ERSTMax=1 (bits 7:4) -> 2 ERST entries
+         (st3b (xhci/xhci-init-step (ht/drvstep-state st3) (ht/EvRead 12 (fxor (fxshl 2 27) (fxshl 1 4)) 0)))
          ;; HCCPARAMS1: CSZ=1 (64 B, bit 2) + xECP=0x10 (offset 64)
          (st4 (xhci/xhci-init-step (ht/drvstep-state st3b) (ht/EvRead 3 (fxor 4 (fxshl 16 16)) 0)))
          (st5 (xhci/xhci-init-step (ht/drvstep-state st4) (ht/EvRead 4 512 0)))
@@ -118,7 +136,7 @@
          ;; Non-4KiB PAGESIZE rejected cleanly with ERR_NOSYS
          (bad-pg (xhci/xhci-init-step (ht/drvstep-state st10) (ht/EvRead 9 2 0)))
          ;; Missing scratchpad array when count > 0 rejected cleanly with ERR_ARG
-         (s-nosp (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 2 0 4096 65536 0 0 2048 64 64 64 32768 64) ""))
+         (s-nosp (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 2 0 4096 65536 0 0 2048 64 64 64 32768 64 2) ""))
          (bad-sp (xhci/xhci-init-step s-nosp (ht/EvRead 9 1 0)))
          ;; Valid 4KiB PAGESIZE + scratchpads -> emits scratchpad DMA writes + DCBAA[0] + RS=1
          (st11 (xhci/xhci-init-step (ht/drvstep-state st10) (ht/EvRead 9 1 0)))
@@ -746,7 +764,7 @@
          (sp-over513 (xhci/xhci-scratchpad-ok-p 513 61440 4096 65536))
          (sp-fit600 (xhci/xhci-scratchpad-ok-p 600 57344 4096 65536))
          (sp-dup-pg (xhci/xhci-scratchpad-pages-ok-p 2 (list 24576 24576) 4096 65536))
-         (s-ovl (ht/make-drvstate 5 (vec 20480 8192 12288 16384 160 32 512 80 16 64 1 20480 4096 65536 0 0 2048 64 64 64 32768 64) ""))
+         (s-ovl (ht/make-drvstate 5 (vec 20480 8192 12288 16384 160 32 512 80 16 64 1 20480 4096 65536 0 0 2048 64 64 64 32768 64 2) ""))
          (ovl-res (xhci/xhci-init-step s-ovl (ht/EvRead 9 1 0)))
          ;; Link TRB overwrite protection while controller is paused at Link
          (t1 (xhci/xhci-trb-make (xhci/TRB-NORMAL) 0 0 1 1 0 0 8))
@@ -897,11 +915,11 @@
 ;; overflow cut-us repair barrier, fail-closed retention, resync-floor dedup, late renewal & off-cause preservation.
 (def- test-hardening-regressions () -> (list (pair str bool))
   (let* (;; xHCI: full (MaxSlotsEn+1)*8 DCBAA overlap (dcbaa=4096, dcbaa-bytes=264 -> [4096,4360), sp-arr=4160 overlaps!)
-         (s-dcbaa-ovl (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 1 4160 4096 65536 0 0 264 64 64 64 32768 64)
+         (s-dcbaa-ovl (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 1 4160 4096 65536 0 0 264 64 64 64 32768 64 2)
                         (bytes-of (list 0 96 0 0 0 0 0 0))))
          (r-dcbaa-ovl (xhci/xhci-init-step s-dcbaa-ovl (ht/EvRead 9 1 0)))
          ;; xHCI: DCBAA full span extends past iova-hi (dcbaa=65472, dcbaa-bytes=264 -> 65472+264 > 65536)
-         (s-dcbaa-oob (ht/make-drvstate 5 (vec 65472 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64) ""))
+         (s-dcbaa-oob (ht/make-drvstate 5 (vec 65472 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
          (r-dcbaa-oob (xhci/xhci-init-step s-dcbaa-oob (ht/EvRead 9 1 0)))
          ;; xHCI: overflow-free subtractive span check & 52-bit IOMMU ceiling (rejects near-fixnum-max wrap)
          (max-fx (fx- (fxshl 1 60) 1))
@@ -1033,10 +1051,10 @@
          (att-ep2 (get-or (inpd/inputdstate-attachments (inpd/inputdres-state stale-ov)) 1
                     (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
          ;; xHCI: full DCBAA [4096,4360) overlap with CRCR / ERSTBA / ERDP rejected; disjoint accepted
-         (s-ovl-crcr (ht/make-drvstate 5 (vec 4096 4160 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64) ""))
-         (s-ovl-erst (ht/make-drvstate 5 (vec 4096 8192 4160 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64) ""))
-         (s-ovl-erdp (ht/make-drvstate 5 (vec 4096 8192 12288 4160 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64) ""))
-         (s-disj-ok (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64) ""))
+         (s-ovl-crcr (ht/make-drvstate 5 (vec 4096 4160 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (s-ovl-erst (ht/make-drvstate 5 (vec 4096 8192 4160 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (s-ovl-erdp (ht/make-drvstate 5 (vec 4096 8192 12288 4160 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (s-disj-ok (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
          (r-ovl-crcr (xhci/xhci-init-step s-ovl-crcr (ht/EvRead 9 1 0)))
          (r-ovl-erst (xhci/xhci-init-step s-ovl-erst (ht/EvRead 9 1 0)))
          (r-ovl-erdp (xhci/xhci-init-step s-ovl-erdp (ht/EvRead 9 1 0)))
@@ -1120,18 +1138,18 @@
 ;; inputd deferred REC-LOSS flushing with captured loss-pend-req-gen across all record-emitting calls.
 (def- test-real-ring-and-flush-regressions () -> (list (pair str bool))
   (let* (;; xHCI M1: crcr=8192 with 256 TRBs (4096 B -> [8192,12288)), dcbaa=8256 with MaxSlots=32 -> ERR_ARG!
-         (s-m1 (ht/make-drvstate 5 (vec 8256 8192 16384 20480 160 32 512 80 32 64 0 0 4096 65536 0 0 264 256 64 64 24576 64) ""))
+         (s-m1 (ht/make-drvstate 5 (vec 8256 8192 16384 20480 160 32 512 80 32 64 0 0 4096 65536 0 0 264 256 64 64 24576 64 2) ""))
          (r-m1 (xhci/xhci-init-step s-m1 (ht/EvRead 9 1 0)))
          ;; xHCI M1: dcbaa-bytes=72 clamps MaxSlotsEn = min(32, floor(72/8)-1) = 8 in CONFIG and final outcome
-         (s-clamp (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 72 256 64 64 20480 64) ""))
+         (s-clamp (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 72 256 64 64 20480 64 2) ""))
          (r-clamp (xhci/xhci-init-step s-clamp (ht/EvRead 9 1 0)))
          (r-clamp-fin (xhci/xhci-init-step (ht/drvstep-state r-clamp) (ht/EvRead 10 0 0)))
          ;; xHCI M1: ERST seg1 overlap rejected; ERST bytes < 32 rejected; 1-segment ERST (seg1-trbs=0) writes ERSTSZ=1
-         (s-seg1-ovl (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 16448 64) ""))
+         (s-seg1-ovl (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 16448 64 2) ""))
          (r-seg1-ovl (xhci/xhci-init-step s-seg1-ovl (ht/EvRead 9 1 0)))
-         (s-erst-sm (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 16 64 20480 64) ""))
+         (s-erst-sm (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 16 64 20480 64 2) ""))
          (r-erst-sm (xhci/xhci-init-step s-erst-sm (ht/EvRead 9 1 0)))
-         (s-1seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 0 0) ""))
+         (s-1seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 0 0 1) ""))
          (r-1seg (xhci/xhci-init-step s-1seg (ht/EvRead 9 1 0)))
          ;; inputd L1: setup deferred overflow REC-LOSS when retain-buf is full (256 records), then ACK to free room
          (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
@@ -1191,6 +1209,95 @@
                (fx= (inpd/inputrecord-kind (car (cdr rp-recs))) (inpd/REC-ATTACH))
                (fx= (inpd/inputrecord-attach-epoch (car (cdr rp-recs))) 2))))))
 
+;; Regression tests for ERST DMA entry writes + DmaSync ordering, HCSPARAMS2.ERSTMax gating,
+;; xHCI segment size 16..4096 limits, replug pending-q clearing, and deferred-loss-first sequencing.
+(def- test-erst-replug-order-regressions () -> (list (pair str bool))
+  (let* (;; xHCI: ERST entries 0 & 1 DMA writes + DmaSync emitted strictly BEFORE ERSTBA (2-seg and 1-seg)
+         (s-2seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (ops-2 (ht/drvstep-ops (xhci/xhci-init-step s-2seg (ht/EvRead 9 1 0))))
+         (i-e0a (find-wr-idx ops-2 1 12288 8 16384 0 0))
+         (i-e0s (find-wr-idx ops-2 1 12296 4 64 0 0))
+         (i-e0z (find-wr-idx ops-2 1 12300 4 0 0 0))
+         (i-e1a (find-wr-idx ops-2 1 12304 8 32768 0 0))
+         (i-e1s (find-wr-idx ops-2 1 12312 4 64 0 0))
+         (i-e1z (find-wr-idx ops-2 1 12316 4 0 0 0))
+         (i-sy2 (find-sync-idx ops-2 12288 32 (ht/DMA-TO-DEVICE) 0))
+         (i-ba2 (find-wr-idx ops-2 0 (fx+ 544 (xhci/XHCI-RT-ERSTBA)) 8 12288 0 0))
+         (s-1seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 16 0 0 1) ""))
+         (ops-1 (ht/drvstep-ops (xhci/xhci-init-step s-1seg (ht/EvRead 9 1 0))))
+         (i-sy1 (find-sync-idx ops-1 12288 16 (ht/DMA-TO-DEVICE) 0))
+         (i-ba1 (find-wr-idx ops-1 0 (fx+ 544 (xhci/XHCI-RT-ERSTBA)) 8 12288 0 0))
+         ;; xHCI: HCSPARAMS2.ERSTMax=0 rejects 2-segment bring-up with ERR_NOSYS
+         (b0 (xhci/xhci-init-begin 4096 2048 8192 64 12288 64 16384 64 32768 64 160 0 nil 4096 65536))
+         (b1 (xhci/xhci-init-step (ht/drvstep-state (xhci/xhci-init-step b0 (ht/EvStart))) (ht/EvRead 1 32 0)))
+         (b2 (xhci/xhci-init-step (ht/drvstep-state b1) (ht/EvRead 2 16 0)))
+         (b3 (xhci/xhci-init-step (ht/drvstep-state b2) (ht/EvRead 12 0 0)))
+         (b4 (xhci/xhci-init-step (ht/drvstep-state b3) (ht/EvRead 3 4 0)))
+         (b5 (xhci/xhci-init-step (ht/drvstep-state b4) (ht/EvRead 4 512 0)))
+         (b6 (xhci/xhci-init-step (ht/drvstep-state b5) (ht/EvRead 7 1 0)))
+         (b7 (xhci/xhci-init-step (ht/drvstep-state b6) (ht/EvRead 8 0 0)))
+         (b8 (xhci/xhci-init-step (ht/drvstep-state b7) (ht/EvRead 11 0 0)))
+         (r-erstmax0 (xhci/xhci-init-step (ht/drvstep-state b8) (ht/EvRead 9 1 0)))
+         ;; xHCI: seg0-trbs < 16 (15), seg1-trbs < 16 (15), and > 4096 (4097) rejected with ERR_ARG
+         (s-seg0-15 (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 15 0 0 2) ""))
+         (s-seg1-15 (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 32768 15 2) ""))
+         (s-seg0-hi (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 4097 0 0 2) ""))
+         (r-seg0-15 (xhci/xhci-init-step s-seg0-15 (ht/EvRead 9 1 0)))
+         (r-seg1-15 (xhci/xhci-init-step s-seg1-15 (ht/EvRead 9 1 0)))
+         (r-seg0-hi (xhci/xhci-init-step s-seg0-hi (ht/EvRead 9 1 0)))
+         ;; inputd: 64 queued epoch-1 reports -> replug epoch-2 -> 1 epoch-2 report must NOT overflow or move cut
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (r-ep1 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1100 1110 t 0 (list 4) 0 1110))
+         (id-q64 (inpd/inputdres-state (inpd/inputd-enqueue-reports id0 (put (map) 1 (repeat-rep r-ep1 64 nil)))))
+         (id-rp (inpd/inputdres-state (inpd/inputd-attach id-q64 1 (inpd/INPUT-CLASS-KBD) t 80 0 5000)))
+         (r-ep2 (inpd/make-inputreport 1 2 (hid/HID-EV-KEY-DOWN) 5 0 0 0 nil nil 6000 6010 t 0 (list 5) 0 6010))
+         (rp-b (inpd/inputd-process-rr-batch id-rp (put (map) 1 (list r-ep2)) 1 1 14 1 1 1))
+         (att-rp (get-or (inpd/inputdstate-attachments (inpd/inputdres-state rp-b)) 1
+                   (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
+         ;; inputd: att-1 deferred loss MUST get strictly lower in_seq than att-2 new overflow loss after reset ACK!
+         (id2 (inpd/inputdres-state (inpd/inputd-attach id0 2 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (sr0 (inpd/inputdres-state (inpd/inputd-handle-seq-reset id2 1 1 99 2 1100)))
+         (sr-full (car (spam-watermarks sr0 254 1200 0 0)))
+         (r-a1a (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 3000000 3000010 t 0 (list 4) 0 3000010))
+         (r-a1b (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 3001000 3001010 t 0 nil 0 3001010))
+         (p1 (inpd/inputdres-state (inpd/inputd-process-rr-batch sr-full (put (map) 1 (repeat-rep r-a1a 64 nil)) 1 1 14 1 1 1)))
+         (p2 (inpd/inputdres-state (inpd/inputd-process-rr-batch p1 (put (map) 1 (list r-a1b)) 1 1 14 1 1 1)))
+         (p-ack (inpd/inputdres-state (inpd/inputd-handle-seq-reset-ack p2 1 7 2 99 1 0)))
+         (r-a2 (inpd/make-inputreport 2 1 (hid/HID-EV-KEY-DOWN) 6 0 0 0 nil nil 3002000 3002010 t 0 (list 6) 0 3002010))
+         (ord-b (inpd/inputd-process-rr-batch p-ack (put (map) 2 (repeat-rep r-a2 65 nil)) 0 1 14 1 1 1))
+         (ord-recs (inpd/inputdres-records ord-b)))
+    (list
+      (ck "xhci-erst-dma-entries-and-dmasync-before-erstba"
+          (and (ht/bus-ops-valid-p ops-2) (ht/bus-ops-valid-p ops-1)
+               (fx>= i-e0a 0) (fx>= i-e0s 0) (fx>= i-e0z 0)
+               (fx>= i-e1a 0) (fx>= i-e1s 0) (fx>= i-e1z 0)
+               (fx> i-sy2 i-e1z) (fx> i-ba2 i-sy2)
+               (fx>= i-sy1 0) (fx> i-ba1 i-sy1)
+               (fx= (find-wr-idx ops-1 1 12304 8 0 0 0) -1)))
+      (ck "xhci-hcsparams2-erstmax0-rejects-2seg-bringup"
+          (and (fx= (xhci/xhci-erst-max 0) 1) (fx= (xhci/xhci-erst-max 16) 2) (fx= (xhci/xhci-erst-max 48) 8)
+               (ht/drvstep-done r-erstmax0)
+               (equal (ht/dev-outcome-token (ht/drvstep-out r-erstmax0)) "ERR_NOSYS")))
+      (ck "xhci-seg-trbs-spec-bounds-16-to-4096"
+          (and (ht/drvstep-done r-seg0-15) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg0-15)) "ERR_ARG")
+               (ht/drvstep-done r-seg1-15) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg1-15)) "ERR_ARG")
+               (ht/drvstep-done r-seg0-hi) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg0-hi)) "ERR_ARG")))
+      (ck "inputd-replug-clears-old-pending-q-no-spurious-overflow"
+          (and (inpd/inputdres-ok rp-b) (fx= (length (inpd/inputdres-records rp-b)) 2)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records rp-b))) (inpd/REC-EVENT))
+               (fx= (inpd/inputrecord-attach-epoch (car (inpd/inputdres-records rp-b))) 2)
+               (fx= (inpd/inputrecord-kind (car (cdr (inpd/inputdres-records rp-b)))) (inpd/REC-SNAPSHOT))
+               (fx= (inpd/inputrecord-attach-epoch (car (cdr (inpd/inputdres-records rp-b)))) 2)
+               (not (inpd/inputattach-loss-outstanding att-rp))
+               (fx= (inpd/inputattach-cut-us att-rp) 5000)))
+      (ck "inputd-deferred-loss-sequenced-before-newer-batch-overflow-loss"
+          (and (inpd/inputdres-ok ord-b) (fx= (length ord-recs) 2)
+               (fx= (inpd/inputrecord-kind (car ord-recs)) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-attachment (car ord-recs)) 1)
+               (fx= (inpd/inputrecord-kind (car (cdr ord-recs))) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-attachment (car (cdr ord-recs))) 2)
+               (fx< (inpd/inputrecord-in-seq (car ord-recs)) (inpd/inputrecord-in-seq (car (cdr ord-recs)))))))))
+
 ;; Run deterministic fuzz checks across xHCI, HID, inputd and sensors.
 (def- test-drivers-fuzz () -> (list (pair str bool))
   (let* ((r0 (match (xhci/xhci-prod-ring-init 65536 6)
@@ -1220,13 +1327,16 @@
          (s10 (run-section "hardening-regressions" (test-hardening-regressions)))
          (s11 (run-section "final-polish-regressions" (test-final-polish-regressions)))
          (s12 (run-section "real-ring-and-flush-regressions" (test-real-ring-and-flush-regressions)))
-         (s13 (run-section "drivers-fuzz" (test-drivers-fuzz)))
+         (s13 (run-section "erst-replug-order-regressions" (test-erst-replug-order-regressions)))
+         (s14 (run-section "drivers-fuzz" (test-drivers-fuzz)))
          (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
                         (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
-                   (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (fx+ (at s12 0) (at s13 0))))))
+                   (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
+                        (fx+ (at s13 0) (at s14 0)))))
          (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
                         (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
-                   (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (fx+ (at s12 1) (at s13 1)))))))
+                   (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
+                        (fx+ (at s13 1) (at s14 1))))))
     (vec tot fls)))
 
 ;; CLI entrypoint for alien-run.
