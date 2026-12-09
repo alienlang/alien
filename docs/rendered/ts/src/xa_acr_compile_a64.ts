@@ -1414,7 +1414,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
     true,
     true,
     o2P,
-    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP()),
+    xaMtOptsMkCli(td1, true, libP1, pfx, null, null, xaBeA64CliLseP()),
     preemptP
   );
   const topFn = nth(0n, s1);

@@ -1699,7 +1699,7 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 // `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !try !jit)
 func xaObjPrepLmod(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any) any {
-	mtOpts := xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
+	mtOpts := xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP())
 	cmod0 := xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash))
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
@@ -2030,6 +2030,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "tc", true))
 		} else if alEqual(a, "--strict-types") {
 			return xaObjCliParse(rest, alPut(opts, "tc", alSym("strict")))
+		} else if alEqual(a, "--strict-c-abi") {
+			return xaObjCliParse(rest, alPut(opts, "strict-c-abi", true))
 		} else if alEqual(a, "--shake") {
 			return xaObjCliParse(rest, alPut(opts, "shake", true))
 		} else if alEqual(a, "--no-shake") {

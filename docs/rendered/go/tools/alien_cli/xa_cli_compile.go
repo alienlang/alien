@@ -1373,8 +1373,9 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
 	r2b := xacPushOptKv(r2a, "--emit-header", alGet(opts, "emit-header"))
 	r2c := xacPushOptKv(r2b, "--emit-modulemap", alGet(opts, "emit-modulemap"))
+	r2s := xacPushOptFlag(r2c, "--strict-c-abi", alGet(opts, "strict-c-abi"))
 	lseF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
-	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2c) }; return r2c }()
+	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2s) }; return r2s }()
 	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2d)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))
 	return reverse(r4)
@@ -1423,7 +1424,11 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 	}()
 	r9 := alCons(func() any { if alTruthy(alGet(opts, "no-shake")) { return "--no-shake" }; return "--shake" }(), r8)
 	r10 := xacPushOptFlag(
-		xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts")),
+		xacPushOptFlag(
+			xacPushOptFlag(r9, "--strict-c-abi", alGet(opts, "strict-c-abi")),
+			"--check-contracts",
+			alGet(opts, "check-contracts"),
+		),
 		"--verify-ir",
 		alGet(opts, "verify-ir"),
 	)

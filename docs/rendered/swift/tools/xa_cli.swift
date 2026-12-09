@@ -333,6 +333,8 @@ private func xacCheckOnlyConflictErr(_ opts: XacOpts) -> Any {
         return "--check-only cannot be combined with --acr"
     } else if opts["lib"] != nil {
         return "--check-only cannot be combined with --lib"
+    } else if opts["strict-c-abi"] != nil {
+        return "--check-only cannot be combined with --strict-c-abi"
     } else if opts["assemble"] != nil {
         return "--check-only cannot be combined with --assemble"
     } else {
@@ -719,7 +721,7 @@ func xacAcrConflictErr(_ opts: XacOpts) -> Any {
         return ("cli", "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process")
     } else if (xacAcrObjTargetP(opts) != nil &&
         (opts["manifest"] != nil || opts["minos"] != nil || opts["sdk-version"] != nil)) {
-        return ("compile", "--acr on " + opts["target"] + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types and -O2")
+        return ("compile", "--acr on " + opts["target"] + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types, --strict-c-abi and -O2")
     } else if (xacAcrObjTargetP(opts) != nil && opts["no-typecheck"] != nil) {
         return ("compile", "--acr on " + opts["target"] + " does not support --no-typecheck")
     } else if (xacAcrObjTargetP(opts) != nil &&
@@ -880,6 +882,8 @@ func xacFirstMtFlag(_ opts: XacOpts) -> Any {
         return "--link-staticlib"
     } else if opts["lib"] != nil {
         return "--lib"
+    } else if opts["strict-c-abi"] != nil {
+        return "--strict-c-abi"
     } else if opts["lib-prefix"] != nil {
         return "--lib-prefix"
     } else if opts["emit-header"] != nil {
@@ -1016,6 +1020,8 @@ func xacMtConflictErr(_ opts: XacOpts) -> Any {
         return ("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
     } else if (opts["emit-header"] != nil && !(xacObjModeP(opts) != nil)) {
         return ("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+    } else if (opts["strict-c-abi"] != nil && !(xacObjModeP(opts) != nil)) {
+        return ("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
     } else if ((opts["link-libs-rev"] != nil || opts["link-dirs-rev"] != nil) &&
         opts["link-exe"] == nil &&
         opts["link-shared"] == nil) {

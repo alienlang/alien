@@ -640,7 +640,8 @@ static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r
     if (m->pi.idx[AMPK_SEC_TOKENIZER] >= 0) {
         uint64_t tok_sz = m->pi.sec[m->pi.idx[AMPK_SEC_TOKENIZER]].size;
         int rc = ampk_validate_tokenizer(&m->pi, tok_dst, tok_sz, r1 + m->lay.rank_bmp_off,
-                                         m->lay.rank_bmp_size, &m->tok, e);
+                                         m->lay.rank_bmp_size, r1 + m->lay.trie_off,
+                                         m->lay.trie_size, &m->tok, e);
         if (rc != AMPK_OK) return rc;
         m->has_tok = 1u;
     }
