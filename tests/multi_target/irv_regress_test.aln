@@ -121,6 +121,11 @@
 (def- irvr-a64 ((insts str)) -> str
   (cat "(xa-air-a64-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((lbl \"xfn_t\") " insts ") nil)))"))
 
+;; Synthetic versioned -v2 AArch64 MIR dump of xfn_t for --air-file --strict-unpriv frame-link checks.
+(def- irvr-a64-v2 ((insts str)) -> str
+  (cat "(xa-air-a64-mir-dump-v2 \"air\" nil nil ((\"xfn_t\" 0 0 nil ((lbl \"xfn_t\") " insts
+       ") nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))))))"))
+
 ;; Synthetic x86-64 MIR dump of xfn_t (rdi secret under spec xfn_t:0) and its module callee xfn_c.
 (def- irvr-x64-call ((insts str) (callee str)) -> str
   (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((0 \"xfn_t\") " insts ") nil) (\"xfn_c\" 0 0 nil ((0 \"xfn_c\") "
@@ -621,8 +626,8 @@
               (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 1 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 1) (20 7) " b
                    " (4 7 7) (4 6 7) (9 \"rt_b_cons\") (1 4 5) (19 5) (21)))))")))
         (fr (lambda ((b str)) -> str
-              (irvr-a64 (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) " b
-                             " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")))))
+              (irvr-a64-v2 (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) " b
+                                " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")))))
     (list
       (list "x86-64 saved rbp writes the caller's return address" (funcall gc "(2 9 5 0) (4 0 4096) (3 9 8 0)") "x86-64"
             "store through frame-derived address of unknown offset")
@@ -633,7 +638,7 @@
             "aarch64" "store through unknown-offset frame/TC pointer x9")
       (list "AArch64 saved x29 loaded into d0" (funcall fr "(ldr-d 0 29 0)") "aarch64"
             "saved frame link escapes into an FP/SIMD register")
-      (list "AArch64 returns its caller's x29" (irvr-a64 "(mov-rr 0 29) (ret)") "aarch64"
+      (list "AArch64 returns its caller's x29" (irvr-a64-v2 "(mov-rr 0 29) (ret)") "aarch64"
             "ret returns a frame/stack/TC pointer in x0")
       (list "AArch64 multi-value marker of the caller's frame pointer"
             (funcall fr "(movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)") "aarch64" "")
