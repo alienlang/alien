@@ -448,7 +448,7 @@ static void *dw_upload(void *arg) {
         CUcontext ctx;
         if (st->cu.cuCtxPopCurrent(&ctx)) rc = RT_DW_CUDA_ERROR;
     }
-    st->final_status = rc == RT_DW_OK ? RT_DW_STOPPED : rc;
+    if (st->final_status == RT_DW_OK) st->final_status = rc == RT_DW_OK ? RT_DW_STOPPED : rc;
     st->finished = true;
     dw_stop(st);
     pthread_mutex_unlock(&st->mutex);
@@ -467,9 +467,36 @@ static int dw_cancel_pipe(int fds[2]) {
 #endif
 }
 
-static void dw_free(rt_dw_stream_t *st) {
+static void dw_cuda_free_faulted(rt_dw_stream_t *st, bool copy_drained) {
+    DwCuda *cu = &st->cu;
+    if (copy_drained) {
+        bool slabs_in_flight = false;
+        for (unsigned i = 0; i < RT_DW_SLAB_SLOTS; ++i) {
+            DwOutput *o = &st->output[i];
+            if (o->state == OUT_FAULTED) {
+                slabs_in_flight = true;
+            } else if (o->released && o->consumed && cu->cuEventSynchronize &&
+                       cu->cuEventSynchronize(o->consumed)) {
+                slabs_in_flight = true;
+            } else {
+                if (o->ready && cu->cuEventDestroy) cu->cuEventDestroy(o->ready);
+                if (o->consumed && cu->cuEventDestroy) cu->cuEventDestroy(o->consumed);
+            }
+        }
+        if (cu->input_done && cu->cuEventDestroy) cu->cuEventDestroy(cu->input_done);
+        if (cu->copy && cu->cuStreamDestroy) cu->cuStreamDestroy(cu->copy);
+        if (cu->options && cu->cuMemFree) cu->cuMemFree(cu->options);
+        if (cu->stage && cu->cuMemFree) cu->cuMemFree(cu->stage);
+        if (!slabs_in_flight && cu->slabs && cu->cuMemFree) cu->cuMemFree(cu->slabs);
+        if (st->host_ring && cu->cuMemFreeHost) cu->cuMemFreeHost(st->host_ring);
+        if (cu->module && cu->cuModuleUnload) cu->cuModuleUnload(cu->module);
+    }
+    dlclose(cu->lib);
+}
+
+static void dw_free_stream(rt_dw_stream_t *st, bool copy_drained) {
     if (st->cu.lib) {
-        if (st->cuda_faulted) dlclose(st->cu.lib);
+        if (st->cuda_faulted) dw_cuda_free_faulted(st, copy_drained);
         else dw_cuda_free(st);
     } else free(st->host_ring);
     free(st->cpu_slabs);
@@ -482,6 +509,8 @@ static void dw_free(rt_dw_stream_t *st) {
     pthread_mutex_destroy(&st->mutex);
     free(st);
 }
+
+static void dw_free(rt_dw_stream_t *st) { dw_free_stream(st, false); }
 
 int rt_dw_stream_create(rt_dw_stream_t **out, rt_dw_source_t source, const rt_dw_stream_config_t *config) {
     if (!out) return RT_DW_INVALID;
@@ -612,16 +641,20 @@ int rt_dw_stream_destroy(rt_dw_stream_t *st) {
     if (st->have_producer) pthread_join(st->producer, NULL);
     if (st->have_uploader) pthread_join(st->uploader, NULL);
     int rc = RT_DW_OK;
+    bool copy_drained = false;
     if (st->cu.lib) {
         if (faulted) {
             rc = RT_DW_CUDA_ERROR;
-            if (ctx_ok && st->cu.copy) (void)st->cu.cuStreamSynchronize(st->cu.copy);
+            if (ctx_ok) copy_drained = !st->cu.copy || st->cu.cuStreamSynchronize(st->cu.copy) == CUDA_SUCCESS;
         } else {
             rc = dw_cuda_drain(st);
-            if (rc != RT_DW_OK) st->cuda_faulted = true;
+            if (rc != RT_DW_OK) {
+                st->cuda_faulted = true;
+                copy_drained = !st->cu.copy || st->cu.cuStreamSynchronize(st->cu.copy) == CUDA_SUCCESS;
+            }
         }
     }
     if (st->source.close) st->source.close(st->source.ctx);
-    dw_free(st);
+    dw_free_stream(st, copy_drained);
     return rc;
 }

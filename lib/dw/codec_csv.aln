@@ -86,52 +86,35 @@
               (res/Err (s/DwErrOverflow (cat "integer overflow: " st)))
               (parse-i64-digits st (fx+ i 1) n (fx- (fx* acc 10) d) neg)))))))
 
-  ;; Parse unsigned ASCII decimal digits st[i..end) into f64.
-  (def- parse-uint-f64 ((st str) (i i64) (end i64) (acc f64)) -> (res/Result f64 s/DwErr)
-    (if (fx>= i end)
-      (res/Ok acc)
-      (let ((b (byte st i)))
-        (if (or (fx< b 48) (fx> b 57))
-          (res/Err (s/DwErrTypeError (cat "invalid float: " st)))
-          (parse-uint-f64 st (fx+ i 1) end (f64+ (f64* acc 10.0) (f64 (fx- b 48))))))))
+  ;; Validate strict decimal float grammar: [+-]?(digits(.digits?)?|.digits)([eE][+-]?digits)?.
+  (def- valid-f64-str-p ((st str) (i i64) (n i64) (digits bool) (dot bool)
+                         (exp bool) (exp-digits bool) (allow-sign bool)) -> bool
+    (if (fx>= i n)
+      (and digits (or (not exp) exp-digits))
+      (let ((c (byte st i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (valid-f64-str-p st (fx+ i 1) n t dot exp (if exp t exp-digits) nil))
+          ((and (fx= c 46) (not dot) (not exp))
+           (valid-f64-str-p st (fx+ i 1) n digits t exp exp-digits nil))
+          ((and (or (fx= c 101) (fx= c 69)) digits (not exp))
+           (valid-f64-str-p st (fx+ i 1) n digits dot t nil t))
+          ((and (or (fx= c 43) (fx= c 45)) allow-sign)
+           (valid-f64-str-p st (fx+ i 1) n digits dot exp exp-digits nil))
+          (t nil)))))
 
-  ;; Parse unsigned ASCII fractional digits st[i..end) directly into f64 without i64 overflow.
-  (def- parse-frac-f64 ((st str) (i i64) (end i64) (k i64) (acc f64) (div f64)) -> (res/Result f64 s/DwErr)
-    (if (fx>= i end)
-      (res/Ok (f64/ acc div))
-      (let ((b (byte st i)))
-        (if (or (fx< b 48) (fx> b 57))
-          (res/Err (s/DwErrTypeError (cat "invalid float: " st)))
-          (if (fx< k 300)
-            (parse-frac-f64 st (fx+ i 1) end (fx+ k 1) (f64+ (f64* acc 10.0) (f64 (fx- b 48))) (f64* div 10.0))
-            (parse-frac-f64 st (fx+ i 1) end k acc div))))))
-
-  ;; Parse simple decimal float string into f64 (rejects signs after '.', bare '.', and handles >18 fractional digits).
+  ;; Parse validated decimal float string into exact IEEE-754 f64 (handles arbitrary leading fractional zeros & exponents).
   (def- parse-f64-str ((st str)) -> (res/Result f64 s/DwErr)
     (let ((n (len st)))
-      (if (fx= n 0)
-        (res/Err (s/DwErrTypeError "empty float cell"))
-        (let* ((neg (fx= (byte st 0) 45))
-               (start (if (or neg (fx= (byte st 0) 43)) 1 0)))
-          (if (fx>= start n)
-            (res/Err (s/DwErrTypeError (cat "invalid float: " st)))
-            (let ((dot (bytes-find-byte st start 46)))
-              (if (fx< dot 0)
-                (match (parse-uint-f64 st start n 0.0)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok mag) (res/Ok (if neg (f64- 0.0 mag) mag))))
-                (let ((ilen (fx- dot start))
-                      (flen (fx- n (fx+ dot 1))))
-                  (if (and (fx= ilen 0) (fx= flen 0))
-                    (res/Err (s/DwErrTypeError (cat "invalid float: " st)))
-                    (match (parse-uint-f64 st start dot 0.0)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok ip)
-                       (match (parse-frac-f64 st (fx+ dot 1) n 0 0.0 1.0)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok fp)
-                          (let ((mag (f64+ ip fp)))
-                            (res/Ok (if neg (f64- 0.0 mag) mag))))))))))))))))
+      (cond
+        ((fx= n 0) (res/Err (s/DwErrTypeError "empty float cell")))
+        ((not (valid-f64-str-p st 0 n nil nil nil nil t))
+         (res/Err (s/DwErrTypeError (cat "invalid float: " st))))
+        (t
+         (let ((v (f64 st)))
+           (if (f64= v v)
+             (res/Ok v)
+             (res/Err (s/DwErrTypeError (cat "invalid float: " st)))))))))
 
   ;; Parse signed decimal integer cell and enforce 32-bit signed range [-2147483648, 2147483647].
   (def- parse-i32-cell ((cell str)) -> (res/Result s/DwVal s/DwErr)

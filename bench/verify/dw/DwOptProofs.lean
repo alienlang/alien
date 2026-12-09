@@ -1381,6 +1381,13 @@ private theorem hillisSteelePass_inv (a : Nat → Int) (k : Nat) :
         omega
       rw [hlen_eq, hstart_eq]
 
+/-- Theorem 83: Exact associative integer-monoid Hillis-Steele doubling recurrence.
+    Formalizes the parallel prefix-sum doubling schedule over `Int` (strictly associative `+`):
+    after `k` doubling passes (`i < 2^k`), `hillisSteelePass a k i` equals the exact sequential
+    prefix sum `rangeSum a 0 (i + 1)`.
+    Semantic boundary: the IEEE-754 `f64` GPU kernel (`dw_gpu_win_prefix_sum_f64`) executes the
+    same index/synchronization schedule, but IEEE-754 floating-point addition is non-associative,
+    so GPU `f64` parallel prefix sums may differ from left-to-right sequential sums by rounding ULPs. -/
 theorem gpu_hillis_steele_prefix_exact (a : Nat → Int) (k i : Nat) (hi : i < 2 ^ k) :
     hillisSteelePass a k i = rangeSum a 0 (i + 1) := by
   rw [hillisSteelePass_inv a k i]
@@ -1657,7 +1664,8 @@ theorem sql_render_quote_injective (a b : List Char)
       rw [ih, hshift rg init]
 
   -- 105. GPU K17 32-bit word-packed bit-unpack WITH word-straddling (`boff + bw > 32`) exact roundtrip
-  --      for all widths `1 <= bw <= 16` (including non-power-of-two widths like 5, 7, 12) and all offsets `boff < 32`.
+  --      for all widths `1 <= bw <= 32` (including word-straddling widths like 3, 5, 7, 12, 17, 32)
+  --      and all offsets `boff < 32` (`boff + bw <= 64`), matching `dw_gpu_bitunpack_i32`.
   def gpuBitPack32W0 (lo v hi0 boff bw : Nat) : Nat :=
     if boff + bw ≤ 32 then
       lo + v * 2 ^ boff + hi0 * 2 ^ (boff + bw)
@@ -1679,7 +1687,7 @@ theorem sql_render_quote_injective (a b : List Char)
       ((w0 / 2 ^ boff) + (w1 % 2 ^ hiBits) * 2 ^ loBits) % 2 ^ bw
 
   theorem gpu_bitunpack_roundtrip (base lo v hi0 hi1 boff bw : Nat)
-      (_hbw_lo : 1 ≤ bw) (_hbw_hi : bw ≤ 16) (hboff : boff < 32)
+      (_hbw_lo : 1 ≤ bw) (_hbw_hi : bw ≤ 32) (hboff : boff < 32) (_hspan : boff + bw ≤ 64)
       (hlo : lo < 2 ^ boff) (hv : v < 2 ^ bw) :
       base + gpuBitUnpack32 (gpuBitPack32W0 lo v hi0 boff bw) (gpuBitPack32W1 v hi1 boff bw) boff bw = base + v := by
     unfold gpuBitUnpack32 gpuBitPack32W0 gpuBitPack32W1
