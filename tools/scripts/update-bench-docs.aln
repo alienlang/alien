@@ -553,7 +553,7 @@
                   nil)
                 0))))))))
 
-;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when any A100 RecSys/Tabular/Attn/E2E JSON exists.
+;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when any A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb JSON exists.
 (def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let ((rec-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
         (tab-p (sh/path-join root "bench/ml/results_a100_tabular.json"))
@@ -561,9 +561,11 @@
         (los-p (sh/path-join root "bench/ml/results_a100_recsys_loss.json"))
         (att-p (sh/path-join root "bench/ml/results_a100_listwise_attn.json"))
         (e2e-p (sh/path-join root "bench/ml/results_a100_recsys_e2e.json"))
+        (emb-p (sh/path-join root "bench/ml/results_a100_recsys_sparse_emb.json"))
         (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
     (if (not (and (or (sh/file-p rec-p) (sh/file-p tab-p) (sh/file-p crs-p)
-                      (sh/file-p los-p) (sh/file-p att-p) (sh/file-p e2e-p))
+                      (sh/file-p los-p) (sh/file-p att-p) (sh/file-p e2e-p)
+                      (sh/file-p emb-p))
                   (sh/file-p scr-p)))
       0
       (let* ((local-ar (sh/path-join root "build/alien-run"))
@@ -574,7 +576,7 @@
              (rc (at res 0)))
         (if (not (fx= rc 0))
           (progn
-            (print-err (cat "ERROR: A100 RecSys/Tabular/Cross/Loss/Attn/E2E SVG check/update failed: " (str (at res 2))))
+            (print-err (cat "ERROR: A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb SVG check/update failed: " (str (at res 2))))
             1)
           (progn
             (if (not quiet)
