@@ -20,6 +20,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
    - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
    - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
    - [5.4 NVIDIA A100-40GB RecSys & 16-Bit Sequence-Op Benchmarks](#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)
+   - [5.5 Multi-GPU 70B RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards](#55-multi-gpu-70b-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards)
    - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
      - [Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-crypto-pqc--classical-vs-openssl-359--go-1273)
      - [Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)](#mobile-media-codecs-png-webp_lossless-vs-libpng-1659-wuffs--libwebp-160)
@@ -698,6 +699,23 @@ Overall across `43` cells (`3.0%` tie rule): **11 Alien wins, 6 ties, 26 PyTorch
   - Static CUDA-Graph replays (`K=50`) vs best-of-6 PyTorch (`compile+cudagraph`): Alien leads `ln_dwdb` (**82.2 / 80.6 us**, **1.15x / 1.15x** vs `94.8 / 92.5 us`), ties within `0.23%-1.03%` at the HBM2 bandwidth wall on `ln_fwd` (`78.5 / 78.4` vs `78.2 / 78.8 us`), `bar_silu` (`116.7 / 115.5` vs `115.5 / 115.3 us`), and `ams_silu` (`151.0 / 150.9` vs `149.5 / 149.5 us`), and trails PyTorch on `colsum` (`46.6 / 45.2` vs `42.3 / 42.0 us`, `0.91x-0.93x`).
 - **Correctness:** All `43/43` cells pass live GPU output parity against PyTorch on bit-identical seeded random inputs (`2.59e-8` to `6.83e-7` max relative error `|a-b|/(1+|b|)` on the `10` interleaved cells; `4.05e-8` to `6.98e-7` relative L2 on fused `FP32` and `1.27e-7` to `4.94e-3` relative L2 on fused `BF16`/`F16`).
 
+### 5.5 Multi-GPU 70B RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards
+
+- **8xA100-40GB EP=8 & 4xA100-40GB EP=4 Sparse MoE training (`Qwen3-30B-A3B`, 128E Top-8 vs PyTorch `2.8.0+cu128` + NCCL `2.27.3`):**
+  - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster across all 6 configs (`291.4 ms` vs `482.2 ms` on 8L `B=2 S=512`, up to `3,093.7 ms` vs `5,166.7 ms` on 48L `B=4 S=512`, **0** PyTorch wins).
+  - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster across all 6 configs (`269.4 ms` vs `452.0 ms` on 8L `B=2 S=512`, `1,645.7 ms` vs `2,682.9 ms` on 48L `B=2 S=512`, **0** PyTorch wins).
+- **4xA100-80GB TP4 Llama-3.3-70B Online RL (Zero-Copy DPO/GRPO & Long-CoT Reasoning RL):**
+  - DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): **1.33x** avg speedup over PyTorch BF16 across all 5 configs at **2.79x** less VRAM (**0** PyTorch wins).
+  - Long-CoT Reasoning RL ([`results_msl_4gpu_70b_reasoning_rl_oss.json`](../bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json)): **1.52x** avg speedup (**1.63x** peak, **1.78x** rollout) across all 4 configs at **2.79x** less VRAM (**0** PyTorch wins).
+- **4xA100-80GB TP4 Llama-3.3-70B Lossless Speculative Decoding ([`results_msl_4gpu_70b_spec_oss.json`](../bench/ml/results_msl_4gpu_70b_spec_oss.json)):**
+  - **1.54x** geomean speedup over PyTorch across all 4 configs (**0** PyTorch wins).
+  - Peak lossless throughput **113.9 tok/s** (**1.59x** over `71.6 tok/s` autoregressive decode).
+- **Single-GPU A100-80GB Multimodal Inference (`BF16` vs PyTorch `2.6.0+cu124` `torch.compile`; [`results_a100_multimodal_oss.json`](../bench/ml/results_a100_multimodal_oss.json)):**
+  - Whisper Large v3 (`1.55B`): **22.69x** (`B=1`, `195.8` vs `4,443.4 ms`), **14.80x** (`B=4`), **11.56x** (`B=8`).
+  - Qwen3-VL-8B ViT: **1.76x** (`224x224`), **1.66x** (`448x448`), **1.31x** (`768x512`), **1.14x** (`1024x1024`).
+  - Flux.1-Schnell (`12B`): **1.17x** (`512` end-to-end, `386.5` vs `451.7 ms`) and **1.04x** (`1024` end-to-end, `1,461.6` vs `1,524.9 ms`).
+  - **0** PyTorch wins across all 9 multimodal configs (`active_handles == 0`).
+
 ### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
@@ -776,6 +794,13 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
     - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json).
   - **Capstone V2 4-vCPU KVM vertical slice (`CAP-B1..CAP-B3`, loaded shared host `loadavg ~25`, `quiet_window = false`, `max_vcpu_tsc_skew_us = 0`):** Verified cold boot to first dual-band frame **66.82 ms** wall median (**27.18 ms** guest first dual-band flush; `16.43 ms` Stage-1 verify, `9.41 ms` service spawn); signed app vertical slice **466.8 ms** total (**450.2 ms** Root-11 protected exposure + **16.59 ms** OS execution excl. exposure with `--tab-delay-ms 0`); real hardware `#PF` (`pf_vec=14`) crash-reclaim-respawn **4.74 ms** median ([Capstone benchmarks](../bench/alien_os/capstone/README.md), [`results.json`](../bench/alien_os/capstone/results.json), [chart](assets/bench-os-capstone-light.svg)).
+  - **HW-HAL Typed Alien-S leaves ([`alienhal_results.json`](../bench/alien_os/alienhal_results.json)):**
+    - NVMe 4K QD1 queue/SQE/CQE leaf: **31.11 ns** p50 (`33.39 ns` p99) vs C11 `-O3` `44.52 ns` (**1.43x** faster).
+    - FDT 64 KiB scan leaf: **9.07 us** p50 (`13.23 us` p99) vs C11 `-O3` `10.21 us` (**1.13x** faster).
+    - Timepage seqlock read: **7.47 ns** p50 (`7.54 ns` p99).
+  - **Desktop compositor ([`desktop_results.json`](../bench/alien_os/desktop_results.json)):**
+    - Native x86-64: **9.64 us** (`10`-rect composite, **2.71x** V8 JS `26.12 us`) and **136.4 us** (`100`-rect composite, matching C11 `-O3` `132.8 us`).
+    - Wasm32 footprint: **353 KiB** (`361,582 B`) gzipped desktop kernel (`0` T2 symbol delta).
   - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **44** public (`54` total) Capstone bridge proofs.
   - **Reports:**
     - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
