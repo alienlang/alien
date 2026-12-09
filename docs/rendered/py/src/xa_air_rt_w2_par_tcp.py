@@ -835,11 +835,24 @@ def xa_air_rt_w2p_xfer_part_03():
                 [sym("ret"), [sym("=="), 0, 1]]
             ],
             [
-                sym("ret"),
+                sym("let*"),
                 [
-                    sym("=="),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], -16],
-                    [sym("call"), "rt_w2p_xf_map_bytes", [sym("+"), [sym("shr"), sym("hdr"), 8], 24]]
+                    [sym("got"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], -16]],
+                    [sym("need"), sym("i64"), [sym("+"), [sym("shr"), sym("hdr"), 8], 24]],
+                    [sym("mask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16383, 4095]],
+                    [
+                        sym("pg_bytes"),
+                        sym("i64"),
+                        [sym("and"), [sym("+"), sym("need"), sym("mask")], [sym("xor"), sym("mask"), -1]]
+                    ]
+                ],
+                [
+                    sym("ret"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("got"), sym("pg_bytes")],
+                        [sym("=="), sym("got"), [sym("call"), "rt_w2p_xf_map_bytes", sym("need")]]
+                    ]
                 ]
             ]
         ],
