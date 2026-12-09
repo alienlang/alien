@@ -214,8 +214,14 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg3")) return 103;
     if (!strcmp(name, "neg3b_lock")) return 132;
     if (!strcmp(name, "neg3c")) return 133;
+    if (!strcmp(name, "neg3c_w2")) return 134;
     if (!strcmp(name, "neg4")) return 104;
+    if (!strcmp(name, "neg4_gpu")) return 141;
+    if (!strcmp(name, "neg4_gpu_stall")) return 142;
     if (!strcmp(name, "neg5")) return 105;
+    if (!strcmp(name, "neg5_cap32")) return 151;
+    if (!strcmp(name, "neg5_consent")) return 152;
+    if (!strcmp(name, "neg5_nogesture")) return 153;
     if (!strcmp(name, "neg6")) return 106;
     if (!strcmp(name, "neg7")) return 107;
     if (!strcmp(name, "neg7d")) return 174;
