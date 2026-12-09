@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 68 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -430,6 +430,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{1}, "rt_b_bytes_sha1", "rt_clo_bytes_sha1");
   } else if (al_equal(name, "bytes-hmac-sha1")) {
     return al_list(int64_t{2}, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1");
+  } else if (al_equal(name, "bytes-hmac-sha256-init")) {
+    return al_list(int64_t{1}, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init");
+  } else if (al_equal(name, "bytes-hmac-sha256-mac")) {
+    return al_list(int64_t{2}, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac");
   } else if (al_equal(name, "bytes-blake2b")) {
     return al_list(int64_t{3}, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b");
   } else if (al_equal(name, "bytes-blake2b-param")) {
@@ -456,6 +460,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{1}, "rt_b_i64_ctz", "rt_clo_i64_ctz");
   } else if (al_equal(name, "i64-clz")) {
     return al_list(int64_t{1}, "rt_b_i64_clz", "rt_clo_i64_clz");
+  } else if (al_equal(name, "crc32-ieee-str")) {
+    return al_list(int64_t{4}, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str");
+  } else if (al_equal(name, "crc32-ieee-u8-vec")) {
+    return al_list(int64_t{4}, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec");
+  } else if (al_equal(name, "adler32-update")) {
+    return al_list(int64_t{4}, "rt_b_adler32_update", "rt_clo_adler32_update");
+  } else if (al_equal(name, "adler32-combine")) {
+    return al_list(int64_t{3}, "rt_b_adler32_combine", "rt_clo_adler32_combine");
   } else {
     return nullptr;
   }
@@ -570,6 +582,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`.
+[[nodiscard]] AlVal xa_word_hmac_keyed_p(auto hn, auto argc) {
+  if (al_equal(hn, "bytes-hmac-sha256-init")) {
+    return al_equal(argc, int64_t{1});
+  } else if (al_equal(hn, "bytes-hmac-sha256-mac")) {
+    return al_equal(argc, int64_t{2});
+  } else {
+    return nullptr;
+  }
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -617,9 +640,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "str";
   } else if (al_truthy(xa_word_sha1_p(hn, argc))) {
     return "str";
+  } else if (al_truthy(xa_word_hmac_keyed_p(hn, argc))) {
+    return "str";
   } else if (al_equal(argc, int64_t{4}) &&
     al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
     return "i64-vec";
+  } else if ((al_equal(argc, int64_t{4}) &&
+      al_truthy(xa_str_in(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) ||
+    (al_equal(argc, int64_t{3}) && al_equal(hn, "adler32-combine"))) {
+    return int64_t{1};
   } else {
     return int64_t{0};
   }
@@ -674,6 +703,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   } else if (al_truthy(xa_word_sha1_p(hn, argc))) {
     return "str";
+  } else if (al_truthy(xa_word_hmac_keyed_p(hn, argc))) {
+    return "str";
   } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "i64-vec-ntt")) {
     if (al_equal(idx, int64_t{0})) {
       return "i64-vec";
@@ -694,6 +725,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return int64_t{1};
     }
+  } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "crc32-ieee-str")) {
+    if (al_equal(idx, int64_t{1})) {
+      return "str";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "crc32-ieee-u8-vec")) {
+    if (al_equal(idx, int64_t{1})) {
+      return "u8-vec";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "adler32-update")) {
+    if (al_equal(idx, int64_t{1})) {
+      return int64_t{0};
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "adler32-combine")) {
+    return int64_t{1};
   } else {
     return int64_t{0};
   }
@@ -756,6 +807,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_sha384",
     "rt_b_bytes_sha1",
     "rt_b_bytes_hmac_sha1",
+    "rt_b_bytes_hmac_sha256_init",
+    "rt_b_bytes_hmac_sha256_mac",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
     "rt_b_bytes_keccak_f1600_4x",
@@ -763,7 +816,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   ))) {
     return "string";
   } else if (al_truthy(xa_word_rt_bitop_p(rtn)) ||
-    al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
+    al_truthy(xa_str_in(
+      rtn,
+      "rt_b_bytes_xxh32",
+      "rt_b_bytes_xxh64_low",
+      "rt_b_crc32_ieee_str",
+      "rt_b_crc32_ieee_u8_vec",
+      "rt_b_adler32_update",
+      "rt_b_adler32_combine"
+    ))) {
     return "fix";
   } else if (al_truthy(xa_word_strbuf_rt_p(rtn))) {
     return "strbuf";
@@ -847,7 +908,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 "rt_aead_aes128_ecb_hw",
                 "rt_aead_aes128_gcm_hw",
                 "rt_aead_aes256_gcm_hw",
-                "rt_aead_chacha20_avx2"
+                "rt_aead_chacha20_avx2",
+                "rt_media_hw_probe",
+                "rt_crc32_ieee_hw",
+                "rt_adler32_hw",
+                "rt_b_crc32_ieee_str",
+                "rt_b_crc32_ieee_u8_vec",
+                "rt_b_adler32_update",
+                "rt_b_adler32_combine"
               );
             }
           );
@@ -878,7 +946,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       "rt_b_f64_vec_make",
                       "rt_b_vec_make",
                       "rt_b_bytes_aes128_ecb_block",
-                      "rt_b_bytes_hmac_sha1"
+                      "rt_b_bytes_hmac_sha1",
+                      "rt_b_bytes_hmac_sha256_mac"
                     ),
                     [&]() -> AlVal {
                       return (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"));
@@ -924,9 +993,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 "rt_b_bytes_sha512",
                 "rt_b_bytes_sha384",
                 "rt_b_bytes_sha1",
+                "rt_b_bytes_hmac_sha256_init",
                 "rt_sha512_hw_probe",
                 "rt_b_bytes_keccak_f1600_4x",
-                "rt_pqc_hw_probe"
+                "rt_pqc_hw_probe",
+                "rt_media_hw_probe"
               );
             }
           );
@@ -950,9 +1021,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
+/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+/// Adler-32 combine, and the IEEE CRC-32 HW leaf.
 [[nodiscard]] AlVal xa_word_rt_arity3_p(auto rtn) {
-  return xa_str_in(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b");
+  return xa_str_in(
+    rtn,
+    "rt_b_bytes_keccak_absorb",
+    "rt_b_bytes_blake2b",
+    "rt_b_adler32_combine",
+    "rt_crc32_ieee_hw"
+  );
 }
 
 /// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
@@ -961,7 +1039,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-/// Keccak sponge, the NTT and the SHA-512 hardware compressor.
+/// Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
 [[nodiscard]] AlVal xa_word_rt_arity4_p(auto rtn) {
   return xa_str_in(
     rtn,
@@ -987,7 +1065,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_i64_vec_pqmul",
     "rt_fbip_i64_vec_pqmul",
     "rt_b_i64_vec_ecc",
-    "rt_fbip_i64_vec_ecc"
+    "rt_fbip_i64_vec_ecc",
+    "rt_b_crc32_ieee_str",
+    "rt_b_crc32_ieee_u8_vec",
+    "rt_b_adler32_update",
+    "rt_adler32_hw"
   );
 }
 
@@ -1013,7 +1095,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", int64_t{3})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", int64_t{5})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha1", int64_t{1})) &&
-    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", int64_t{2}))) {
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", int64_t{2})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_init", int64_t{1})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", int64_t{2})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", int64_t{4})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", int64_t{4})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_update", int64_t{4})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_combine", int64_t{3}))) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)"));
