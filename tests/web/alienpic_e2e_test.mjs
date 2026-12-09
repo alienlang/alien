@@ -93,7 +93,7 @@ function makeFakeEnv() {
   };
   const win = {
     document: doc, history, innerWidth: 390, innerHeight: 844, devicePixelRatio: 2,
-    location: { href: "https://yariv.github.io/alien/alienpic/", search: "" },
+    location: { href: "https://alienlang.github.io/alien/alienpic/", search: "" },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     getComputedStyle: () => ({ getPropertyValue: () => "0px" }),
     addEventListener() {}, removeEventListener() {},
@@ -367,7 +367,7 @@ async function main() {
   await new Promise((r) => setTimeout(r, 10));
   await flushAll();
   assert.equal(env.shared.length, 1, "navigator.share invoked under synchronous activation permit");
-  assert.equal(env.shared[0].url, "https://yariv.github.io/alien/alienpic/");
+  assert.equal(env.shared[0].url, "https://alienlang.github.io/alien/alienpic/");
   assert.ok(allTexts().some((t) => t.includes("Done!")), "AM_EV_EFFECT_RESULT updated toast");
 
   const copyBtn = findBtn(env.mount, "Copy Link");
@@ -376,7 +376,7 @@ async function main() {
   await new Promise((r) => setTimeout(r, 10));
   await flushAll();
   assert.equal(env.copied.length, 1, "navigator.clipboard.writeText invoked under synchronous permit");
-  assert.match(env.copied[0], /^https:\/\/yariv\.github\.io\/alien\/alienpic\/\?post=1$/);
+  assert.match(env.copied[0], /^https:\/\/alienlang\.github\.io\/alien\/alienpic\/\?post=1$/);
   console.log("[PASS] Synchronous activation permit -> native.share & native.clipboard -> AM_EV_EFFECT_RESULT");
 
   // Flow 13: Click creator Profile (@xen, hid 51) from Photo Page -> Full Profile Page!
