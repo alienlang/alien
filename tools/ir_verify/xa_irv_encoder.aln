@@ -325,7 +325,7 @@
       (xav-gen-cross 235 (list '(0 3 7 8 11 15)))
       (xav-gen-cross 236 (list '(0 3 7 8 11 15)))
       (xav-gen-cross 238 (list '(0 3 6 7 8 11 15)))
-      (append '((227) (228) (229) (230) (231) (232) (233) (234) (237))))))
+      (append '((227) (228) (229) (230) (231) (232) (233) (234) (237) (243) (244))))))
 
 ;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 ;; reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
