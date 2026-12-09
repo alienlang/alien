@@ -2313,8 +2313,9 @@
          (tt-errs (hyg/sdh-check-test-targets root))
          (ld-errs (hyg/sdh-check-layout-dirs root))
          (rl-errs (hyg/sdh-check-rendered-langs root))
-         (cmc-errs (hyg/sdh-check-compiler-mod-counts root)))
-    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs cmc-errs)))))))))
+         (cmc-errs (hyg/sdh-check-compiler-mod-counts root))
+         (smc-errs (hyg/sdh-check-subsys-mod-counts root)))
+    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs smc-errs))))))))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
 (def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap) (extra-toks StrList)) -> (vec any) (!fs-ro !try)

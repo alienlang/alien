@@ -9,6 +9,7 @@
 (import dw.ref_eval :as re)
 (import dw.aql :as aql)
 (import dw.aql_exec_agg :as av)
+(import dw.aql_exec_ext :as ext)
 (import dw.aql_exec_semi :as sj)
 (import dw.aql_exec_util :as au)
 (import dw.aql_exec_vec :as vec)
@@ -454,6 +455,82 @@
       (fx>= (string-find off-pg "LIMIT ALL OFFSET 2" 0) 0)
       (fx>= (string-find off-sq "LIMIT -1 OFFSET 2" 0) 0))))
 
+;; Verify disjunctive/conjunctive side-predicate extraction, multi-way unique-key join slice, and partitioned COUNT(DISTINCT).
+(def p2-multijoin-regress () -> bool
+  (let* (;; 1. Disjunctive OR / conjunctive AND side-predicate extraction (soundness + non-total rejection).
+         (b1 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 4) (p/ExprLit (s/DwValI64 2)))
+                        (p/PredCmp (p/CmpGe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 10)))))
+         (b2 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 5) (p/ExprLit (s/DwValI64 7)))
+                        (p/PredCmp (p/CmpLe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 20)))))
+         (or-both (p/PredOr b1 b2))
+         (rp (au/dw-extract-side-pred or-both 3 7 3))
+         (lp (au/dw-extract-side-pred or-both 0 3 0))
+         ;; Mixed OR where one branch has no right-side conjunct must return nil (cannot drop rows).
+         (or-partial (p/PredOr b1 (p/PredCmp (p/CmpEq) (p/ExprCol 1) (p/ExprLit (s/DwValI64 5)))))
+         (rp-nil (au/dw-extract-side-pred or-partial 3 7 3))
+         ;; Non-total predicate (BinDivChecked) must NOT be extracted.
+         (impure-p (p/PredCmp (p/CmpEq) (p/ExprBin (p/BinDivChecked) (p/ExprCol 4) (p/ExprLit (s/DwValI64 0)))
+                              (p/ExprLit (s/DwValI64 1))))
+         (rp-impure (au/dw-extract-side-pred impure-p 3 7 3))
+         ;; 2. Multi-way unique-key INNER join with payload gather + post-filter vs 3VL reference.
+         (lsc (match (s/dw-make-schema "lf" (s/dw-pvec-from-list (list (s/make-dwcoldef "k1" (s/DwI64) nil)
+                                                                       (s/make-dwcoldef "k2" (s/DwI64) nil)
+                                                                       (s/make-dwcoldef "v" (s/DwI64) nil))) (pvec-empty))
+                ((res/Ok sc) sc) ((res/Err _) (error "lsc"))))
+         (r1sc (match (s/dw-make-schema "r1" (s/dw-pvec-from-list (list (s/make-dwcoldef "rk1" (s/DwI64) nil)
+                                                                        (s/make-dwcoldef "a" (s/DwI32) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "r1sc"))))
+         (r2sc (match (s/dw-make-schema "r2" (s/dw-pvec-from-list (list (s/make-dwcoldef "rk2" (s/DwI64) nil)
+                                                                        (s/make-dwcoldef "b" (s/DwI32) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "r2sc"))))
+         (ltbl (re/dw-rows->table "lf" (s/dw-pvec-from-list (list "k1" "k2" "v"))
+                 (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10) (s/DwValI64 100)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 20) (s/DwValI64 200)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 3) (s/DwValI64 10) (s/DwValI64 300))))))
+         (r1tbl (re/dw-rows->table "r1" (s/dw-pvec-from-list (list "rk1" "a"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 7)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI32 8))))))
+         (r2tbl (re/dw-rows->table "r2" (s/dw-pvec-from-list (list "rk2" "b"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValI32 7)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 20) (s/DwValI32 9))))))
+         (dup-tbl (re/dw-rows->table "dup" (s/dw-pvec-from-list (list "rk1" "a"))
+                    (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 7)))
+                          (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 8))))))
+         (mb1 (sj/dw-mp-build r1tbl 0 0))
+         (mb2 (sj/dw-mp-build r2tbl 1 0))
+         (mb-dup (sj/dw-mp-build dup-tbl 0 0))
+         (mp-ok (if (or (null mb1) (null mb2)) nil
+                  (let* ((bs (list mb1 mb2))
+                         (po (sj/dw-mp-sort-probe-order bs))
+                         (jsc (sj/dw-mp-join-schema lsc bs))
+                         (bpv (pvec-push (pvec-push (pvec-empty) mb1) mb2))
+                         (work (vec/dw-vec-collect-stripe-work ltbl nil))
+                         ;; Post-filter: r1.a == r2.b (cols 4 and 6 in joined schema [k1,k2,v,rk1,a,rk2,b]) -> only row 0!
+                         (post (p/PredCmp (p/CmpEq) (p/ExprCol 4) (p/ExprCol 6))))
+                    (match (sj/dw-mp-join-slice lsc jsc work (car po) (cdr po) bpv post 0 (pvec-len work))
+                      ((res/Err _) nil)
+                      ((res/Ok chs) (fx= (chunk-rows chs 0 0) 1))))))
+         ;; 3. Partitioned COUNT(DISTINCT) p-only slice + merge-part parity with full merge.
+         (cdtbl (re/dw-rows->table "cd" (s/dw-pvec-from-list (list "g0" "g1" "g2" "v"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 20)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 2) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 30))))))
+         (cdpl (ext/dw-ext-plan-grp-cd cdtbl (s/dw-pvec-from-list (list 0 1 2))
+                 (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggCountDistinct) 3 nil "cnt")))))
+         (cd-ok (if (null cdpl) nil
+                  (let* ((sc (c/dwtable-schema cdtbl))
+                         (its (au/dw-tbl-all-items-st (c/dwtable-stripes cdtbl) 0 (pvec-len (c/dwtable-stripes cdtbl)) (pvec-empty))))
+                    (match (ext/dw-ext-grp-cd-slice-ponly sc cdpl its 0 (pvec-len its))
+                      ((res/Err _) nil)
+                      ((res/Ok st)
+                       (let* ((sts (list st))
+                              (r0 (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts 0 2)))
+                              (r1 (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts 1 2))))
+                         (fx= (fx+ (length r0) (length r1)) 2))))))))
+    (and (not (null rp)) (not (null lp)) (null rp-nil) (null rp-impure)
+         (null mb-dup) mp-ok cd-ok)))
+
 ;; Direct smoke checks on dw.aql_exec_agg, dw.aql_exec_semi, and dw.aql_exec_util.
 (def exec-helper-smoke () -> bool
   (let ((fk (av/dw-match-f64-expr (p/ExprCol 2)))
@@ -468,6 +545,6 @@
 (def main () -> str
   (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
            (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
-           (sql-render-regress) (exec-helper-smoke))
+           (sql-render-regress) (exec-helper-smoke) (p2-multijoin-regress))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))
