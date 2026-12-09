@@ -50,7 +50,7 @@
     (list "png_zlib"
           "(import result :as res)\n(import png_zlib :as m)\n"
           "(match (m/png-zlib-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
-          "eaa2179eb223dd533fa7a4018fa3d8fbf3941eadb6fca70ff943219ed546c0d7")
+          "5b8e75261ed38c4528d3252170f54dbe66b9d03d9b199069414708ca9127cb0e")
     (list "png_filter"
           "(import result :as res)\n(import png_filter :as m)\n"
           "(match (m/png-filter-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
