@@ -2013,6 +2013,32 @@
          (xa-be-a64-w256-exits-match-p (cdr as4) (cdr as2) h4vs h2vs)
          nil)))))
 
+;; Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
+(def- xa-be-a64-w256-param-vren (ps1 ps2 m)
+  (if (or (null ps1) (null ps2))
+    m
+    (xa-be-a64-w256-param-vren (cdr ps1) (cdr ps2)
+      (put m (xa-air-v-param-name (car ps1)) (list 'var (xa-air-v-param-name (car ps2)))))))
+
+;; True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming).
+(def- xa-be-a64-w256-pfacts-ok-p (p4s p2s vren)
+  (cond
+    ((and (null p4s) (null p2s)) t)
+    ((or (null p4s) (null p2s)) nil)
+    (t
+     (let* ((f4 (xa-air-v-param-facts (car p4s)))
+            (f2 (xa-air-opt-bw-ren-facts (xa-air-v-param-facts (car p2s)) vren nil)))
+       (if (xa-air-opt-licm-facts-sub-p f2 f4)
+         (xa-be-a64-w256-pfacts-ok-p (cdr p4s) (cdr p2s) vren)
+         nil)))))
+
+;; Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes.
+(def- xa-be-a64-w256-drop-avx2-attr (attrs acc)
+  (cond
+    ((null attrs) (reverse acc))
+    ((equal (car attrs) "lv-avx2") (xa-be-a64-w256-drop-avx2-attr (cdr attrs) acc))
+    (t (xa-be-a64-w256-drop-avx2-attr (cdr attrs) (cons (car attrs) acc)))))
+
 ;; Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 ;; returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 (def- xa-be-a64-w256-one-sel ((b i64) blocks blkidx preds-m)
@@ -2060,11 +2086,14 @@
           (let* ((lim4 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h4) 0 (vec-len (xa-air-blk-insts h4)) nil))
                  (lim2 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h2) 0 (vec-len (xa-air-blk-insts h2)) nil))
                  (same-lim (and (not (null lim4)) (equal lim4 lim2)))
-                 (h4vs (xa-air-opt-loop-param-vars (xa-air-blk-params h4) nil))
-                 (h2vs (xa-air-opt-loop-param-vars (xa-air-blk-params h2) nil))
+                 (h4ps (xa-air-blk-params h4))
+                 (h2ps (xa-air-blk-params h2))
+                 (h4vs (xa-air-opt-loop-param-vars h4ps nil))
+                 (h2vs (xa-air-opt-loop-param-vars h2ps nil))
                  (ex-ok (and (not (null ex2)) (equal (car jvz) (nth 1 ex2))
                              (xa-be-a64-w256-exits-match-p (cdr jvz) (nth 2 ex2) h4vs h2vs)))
-                 (chain-ok (and ex-ok (equal e4 e2) (xa-be-a64-w256-ptys-eq-p (xa-air-blk-params h4) (xa-air-blk-params h2))))
+                 (chain-ok (and ex-ok (equal e4 e2) (xa-be-a64-w256-ptys-eq-p h4ps h2ps)
+                                (xa-be-a64-w256-pfacts-ok-p h4ps h2ps (xa-be-a64-w256-param-vren h2ps h4ps (map)))))
                  (ent4 (nth 1 targs)))
             (cond
               (same-lim (list b ent4 (if pre-p t2i -1) h2i vzi (car jvz) (cdr jvz) h4vs 'direct))
@@ -2099,7 +2128,8 @@
            (h2nm (xa-air-blk-name h2blk))
            (vzblk (vec-ref blocks vzi))
            (nsblk (xa-air-mk-blk (xa-air-blk-id sblk) (xa-air-blk-name sblk) (xa-air-blk-params sblk)
-                    (xa-air-blk-insts sblk) (xa-air-opt-loop-jump ent4) nil))
+                    (xa-air-blk-insts sblk) (xa-air-opt-loop-jump ent4)
+                    (xa-be-a64-w256-drop-avx2-attr (xa-air-blk-attrs sblk) nil)))
            (vref (cond
                    ((eq mode 'pre2) (list 'blk-ref (xa-air-blk-name (vec-ref blocks p2i)) h4vs))
                    ((eq mode 'hdr2) (list 'blk-ref h2nm h4vs))
@@ -2118,14 +2148,21 @@
                       (xa-air-opt-loop-jump (list 'blk-ref h2nm p2vs)) (xa-air-blk-attrs p2blk))))
           (xa-be-a64-w256-apply-cfg (cdr sels) blocks valtbl (put bm1 p2i np2) (cdr rn)))))))
 
-;; Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+;; Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`.
 (def- xa-be-a64-w256-fresh-params (ps valtbl taken acc)
+  (let* ((r (xa-be-a64-w256-fresh-names ps valtbl taken (map) nil))
+         (vren (nth 0 r))
+         (rps (xa-air-opt-bw-ren-defs ps vren nil)))
+    (cons rps (nth 1 r))))
+
+;; Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`.
+(def- xa-be-a64-w256-fresh-names (ps valtbl taken vren acc)
   (if (null ps)
-    (cons (reverse acc) taken)
+    (list vren taken)
     (let* ((p (car ps))
-           (nm (xa-air-opt-licm-fresh "a64w_p" "_" 0 valtbl taken))
-           (np (if (pairp (cdr (cdr p))) (list nm (nth 1 p) (nth 2 p)) (list nm (nth 1 p)))))
-      (xa-be-a64-w256-fresh-params (cdr ps) valtbl (put taken nm t) (cons np acc)))))
+           (nm (xa-air-opt-licm-fresh "a64w_p" "_" 0 valtbl taken)))
+      (xa-be-a64-w256-fresh-names (cdr ps) valtbl (put taken nm t)
+        (put vren (xa-air-v-param-name p) (list 'var nm)) (cons nm acc)))))
 
 ;; Emit or reuse `off + 16` for a paired 128-bit load/store: returns `(list off2 insts-rev offm taken)`.
 (def- xa-be-a64-w256-off16 (off valtbl insts-rev offm taken)
@@ -2323,7 +2360,7 @@
 
 ;; True when `op` is a `(vec f32 4)` binary op whose 2nd operand must be quieted for ARMv8 sNaN-priority parity.
 (def- xa-be-a64-fq-bin-p (op)
-  (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")))
+  (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.min") (equal op "v.max")))
 
 ;; Scan `insts[i..n)` collecting quiet scalar `f32` names in `sqm` and quiet `(vec f32 4)` names in `vqm`.
 (def- xa-be-a64-fq-scan-insts (insts (i i64) (n i64) sqm vqm)
