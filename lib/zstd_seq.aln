@@ -1,6 +1,8 @@
 ;;; RFC 8878 sequence modes, repeat offsets, and register-lean sequence execution loops.
 (module zstd_seq
-  (export Entropy make-entropy entropy-huff empty-entropy Cursor AtBlock AtSequence Finish start-sequences start-sequences-budget expand expand-frame expand-budget prepare-table)
+  (export Entropy make-entropy entropy-huff empty-entropy Cursor AtBlock AtSequence Finish
+          StreamEmit SDecoded SInvalid SStopped
+          start-sequences start-sequences-budget expand expand-frame expand-budget expand-stream-budget prepare-table)
   (import compress_bytes :as b)
   (import compress_output :as out)
   (import zstd_fse :as f)
@@ -22,11 +24,17 @@
     (AtBlock (p i64) (entropy Entropy) (budget i64))
     (AtSequence (info SeqBlock) (bit i64) (count i64) (literal i64) (ll i64) (of i64) (ml i64)
                 (a i64) (b i64) (c i64))
-    (Finish (p i64)))
+    (Finish (p i64) (budget i64)))
+
+  ;; Frame decode outcome carrying remaining sequence and empty-block budgets for multi-frame accounting.
+  (data StreamEmit
+    (SDecoded (output str) (next i64) (seqs-left i64) (empty-left i64))
+    (SInvalid (message str))
+    (SStopped (fault out/DecodeFault)))
 
   ;; Selects the next block or trailer without changing entropy on raw/RLE blocks.
   (def- after-block ((end i64) (last bool) (entropy Entropy) (budget i64)) -> Cursor
-    (if last (Finish end) (AtBlock end entropy budget)))
+    (if last (Finish end budget) (AtBlock end entropy budget)))
 
   ;; Selects a predefined, constant, compressed, or previous table for one symbol alphabet.
   (def- read-table ((s str) (p i64) (end i64) (mode i64) (kind i64) (prev f/Fse)) -> (values f/Fse i64)
@@ -87,8 +95,8 @@
     (start-sequences-budget s p end last o cap msg lit lp n entropy tree budget nil nil))
 
   ;; A format limit and caller output limit have different HTTP error mappings.
-  (def- block-limit ((sb SeqBlock)) -> out/BudgetEmit
-    (if (seqblock-output-limit sb) (out/Stopped (out/OutputLimit)) (out/BInvalid (seqblock-message sb))))
+  (def- block-limit ((sb SeqBlock)) -> StreamEmit
+    (if (seqblock-output-limit sb) (SStopped (out/OutputLimit)) (SInvalid (seqblock-message sb))))
 
   ;; Decorates the small predefined or RLE tables that were not built from a distribution.
   (def- decorate ((raw i32-vec) (i i64) (kind i64) (out !i32-vec)) -> i32-vec
@@ -127,7 +135,7 @@
   (def- sequence-final ((fr Frame) (sb SeqBlock) (s str) (lit str) (lend i64) (end i64) (floor i64)
                         (cap i64) (win i64) (lt i32-vec) (ot i32-vec) (mt i32-vec)
                         (bit i64) (lp i64) (states i64) (a i64) (c i64) (d i64)
-                        (o i64) (buf !strbuf)) -> out/BudgetEmit
+                        (o i64) (buf !strbuf)) -> StreamEmit
     (let* ((dict (frame-dict fr)) (dn (len dict))
            (ll (i32-vec-ref lt (fxand states 511)))
            (of (i32-vec-ref ot (fxand (fxshr states 9) 511)))
@@ -135,17 +143,17 @@
            (lw (fxand (fxshr ll 13) 31)) (mw (fxand (fxshr ml 13) 31)) (ow (fxand of 255))
            (p (fx- bit (fx+ (fx+ lw mw) ow))))
       (if (not (fx= p floor))
-        (out/BInvalid (if (fx< p floor) "zstd: truncated sequence bits" "zstd: invalid end of sequence bitstream"))
+        (SInvalid (if (fx< p floor) "zstd: truncated sequence bits" "zstd: invalid end of sequence bitstream"))
         (let* ((l (fx+ (ll-base ll lw) (f/bits-at s end p lw)))
                (m (fx+ (ml-base ml mw) (f/bits-at s end (fx+ p lw) mw)))
                (v (fx+ (fxshl 1 ow) (f/bits-at s end (fx- bit ow) ow)))
                (rep (if (fx> v 3) 4 (fx+ v (if (fx= l 0) 1 0))))
                (dist (cond ((fx> v 3) (fx- v 3)) ((fx= rep 1) a) ((fx= rep 2) c) ((fx= rep 3) d) (t (fx- a 1))))
                (dst (fx+ o l)) (total (fx+ dst m)) (remain (fx- lend lp)))
-          (cond ((fx> l remain) (out/BInvalid "zstd: sequence overruns literals"))
+          (cond ((fx> l remain) (SInvalid "zstd: sequence overruns literals"))
                 ((fx> (fx+ total (fx- remain l)) cap) (block-limit sb))
                 ((or (fx<= dist 0) (if (fx> dist dst) (or (fx> dst win) (fx> (fx- dist dst) dn)) (fx> dist win)))
-                 (out/BInvalid "zstd: offset exceeds window or available history"))
+                 (SInvalid "zstd: offset exceeds window or available history"))
                 (t (let* (((b1 !strbuf) (push-lits buf lit lp l))
                           ((b2 !strbuf) (if (fx<= dist dst) (strbuf-push-backref! b1 dist m)
                                           (out/write-sequence b1 dict "" 0 0 dist m dst)))
@@ -161,7 +169,7 @@
   (def- sequence-slow-nodict ((fr Frame) (sb SeqBlock) (s str) (lit str) (lend i64) (end i64) (floor i64)
                               (cap i64) (win i64) (lt i32-vec) (ot i32-vec) (mt i32-vec)
                               (bit i64) (count i64) (lp i64) (states i64)
-                              (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> out/BudgetEmit
+                              (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> StreamEmit
     (let* ((ll (i32-vec-ref lt (fxand states 511)))
            (of (i32-vec-ref ot (fxand (fxshr states 9) 511)))
            (ml (i32-vec-ref mt (fxshr states 18)))
@@ -169,18 +177,18 @@
            (nw-of (fxand (fxshr of 8) 15)) (nw-ml (fxand ml 15)) (nw-ll (fxand ll 15))
            (wom (fx+ nw-of nw-ml)) (width (fx+ wom nw-ll))
            (p (fx- bit (fx+ (fx+ lw mw) ow))) (q (fx- p width)))
-      (if (fx< p floor) (out/BInvalid "zstd: truncated sequence bits")
+      (if (fx< p floor) (SInvalid "zstd: truncated sequence bits")
         (let* ((l (fx+ (ll-base ll lw) (f/bits-at s end p lw)))
                (m (fx+ (ml-base ml mw) (f/bits-at s end (fx+ p lw) mw)))
                (v (fx+ (fxshl 1 ow) (f/bits-at s end (fx- bit ow) ow)))
                (rep (if (fx> v 3) 4 (fx+ v (if (fx= l 0) 1 0))))
                (dist (cond ((fx> v 3) (fx- v 3)) ((fx= rep 1) a) ((fx= rep 2) c) ((fx= rep 3) d) (t (fx- a 1))))
                (dst (fx+ o l)) (total (fx+ dst m)) (remain (fx- lend lp)))
-          (cond ((fx> l remain) (out/BInvalid "zstd: sequence overruns literals"))
+          (cond ((fx> l remain) (SInvalid "zstd: sequence overruns literals"))
                 ((fx> (fx+ total (fx- remain l)) cap) (block-limit sb))
                 ((or (fx<= dist 0) (fx> dist dst) (fx> dist win))
-                 (out/BInvalid "zstd: offset exceeds window or available history"))
-                ((fx< q floor) (out/BInvalid "zstd: invalid end of sequence bitstream"))
+                 (SInvalid "zstd: offset exceeds window or available history"))
+                ((fx< q floor) (SInvalid "zstd: invalid end of sequence bitstream"))
                 (t (let* ((w (f/bits-at s end q width))
                           (os1 (fx+ (fxshr of 12) (fxand w (fx- (fxshl 1 nw-of) 1))))
                           (ms1 (fx+ (fxand (fxshr ml 4) 511) (fxand (fxshr w nw-of) (fx- (fxshl 1 nw-ml) 1))))
@@ -196,7 +204,7 @@
   (def- sequence-loop-nodict ((fr Frame) (sb SeqBlock) (s str) (lit str) (lend i64) (end i64) (floor i64)
                               (cap i64) (win i64) (lt i32-vec) (ot i32-vec) (mt i32-vec)
                               (bit i64) (count i64) (lp i64) (states i64)
-                              (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> out/BudgetEmit
+                              (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> StreamEmit
     (if (fx= count 1) (sequence-final fr sb s lit lend end floor cap win lt ot mt bit lp states a c d o buf)
       (let* ((ll (i32-vec-ref lt (fxand states 511)))
              (of (i32-vec-ref ot (fxand (fxshr states 9) 511)))
@@ -217,10 +225,10 @@
                  (rep (if (fx> v 3) 4 (fx+ v (if (fx= l 0) 1 0))))
                  (dist (cond ((fx> v 3) (fx- v 3)) ((fx= rep 1) a) ((fx= rep 2) c) ((fx= rep 3) d) (t (fx- a 1))))
                  (dst (fx+ o l)) (total (fx+ dst m)) (remain (fx- lend lp)))
-            (cond ((fx> l remain) (out/BInvalid "zstd: sequence overruns literals"))
+            (cond ((fx> l remain) (SInvalid "zstd: sequence overruns literals"))
                   ((fx> (fx+ total (fx- remain l)) cap) (block-limit sb))
                   ((or (fx<= dist 0) (fx> dist dst) (fx> dist win))
-                   (out/BInvalid "zstd: offset exceeds window or available history"))
+                   (SInvalid "zstd: offset exceeds window or available history"))
                   (t (let* ((os1 (fx+ (fxshr of 12) (fxand word (fx- (fxshl 1 nw-of) 1))))
                             (ms1 (fx+ (fxand (fxshr ml 4) 511) (fxand (fxshr word nw-of) (fx- (fxshl 1 nw-ml) 1))))
                             (ls1 (fx+ (fxand (fxshr ll 4) 511) (fxand (fxshr word wom) (fx- (fxshl 1 nw-ll) 1))))
@@ -235,7 +243,7 @@
   (def- sequence-loop-dict ((fr Frame) (sb SeqBlock) (s str) (lit str) (lend i64) (end i64) (floor i64)
                             (cap i64) (win i64) (dict str) (dn i64) (lt i32-vec) (ot i32-vec) (mt i32-vec)
                             (bit i64) (count i64) (lp i64) (states i64)
-                            (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> out/BudgetEmit
+                            (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> StreamEmit
     (if (fx= count 1) (sequence-final fr sb s lit lend end floor cap win lt ot mt bit lp states a c d o buf)
       (let* ((ll (i32-vec-ref lt (fxand states 511)))
              (of (i32-vec-ref ot (fxand (fxshr states 9) 511)))
@@ -245,18 +253,18 @@
              (nw-of (fxand (fxshr of 8) 15)) (nw-ml (fxand ml 15)) (nw-ll (fxand ll 15))
              (wom (fx+ nw-of nw-ml)) (width (fx+ wom nw-ll))
              (p (fx- bit extra)) (q (fx- p width)))
-        (if (fx< p floor) (out/BInvalid "zstd: truncated sequence bits")
+        (if (fx< p floor) (SInvalid "zstd: truncated sequence bits")
           (let* ((l (fx+ (ll-base ll lw) (f/bits-at s end p lw)))
                  (m (fx+ (ml-base ml mw) (f/bits-at s end (fx+ p lw) mw)))
                  (v (fx+ (fxshl 1 ow) (f/bits-at s end (fx- bit ow) ow)))
                  (rep (if (fx> v 3) 4 (fx+ v (if (fx= l 0) 1 0))))
                  (dist (cond ((fx> v 3) (fx- v 3)) ((fx= rep 1) a) ((fx= rep 2) c) ((fx= rep 3) d) (t (fx- a 1))))
                  (dst (fx+ o l)) (total (fx+ dst m)) (remain (fx- lend lp)))
-            (cond ((fx> l remain) (out/BInvalid "zstd: sequence overruns literals"))
+            (cond ((fx> l remain) (SInvalid "zstd: sequence overruns literals"))
                   ((fx> (fx+ total (fx- remain l)) cap) (block-limit sb))
                   ((or (fx<= dist 0) (if (fx> dist dst) (or (fx> dst win) (fx> (fx- dist dst) dn)) (fx> dist win)))
-                   (out/BInvalid "zstd: offset exceeds window or available history"))
-                  ((fx< q floor) (out/BInvalid "zstd: invalid end of sequence bitstream"))
+                   (SInvalid "zstd: offset exceeds window or available history"))
+                  ((fx< q floor) (SInvalid "zstd: invalid end of sequence bitstream"))
                   (t (let* ((w (f/bits-at s end q width))
                             (os1 (fx+ (fxshr of 12) (fxand w (fx- (fxshl 1 nw-of) 1))))
                             (ms1 (fx+ (fxand (fxshr ml 4) 511) (fxand (fxshr w nw-of) (fx- (fxshl 1 nw-ml) 1))))
@@ -269,12 +277,14 @@
                                            dist (if (fx= rep 1) c a) (if (fx<= rep 2) d c) total b2)))))))))
 
   ;; Dispatches protocol changes once per block and opens the specialized loop with its fixed metadata cached.
-  (def- emit-block ((fr Frame) (cursor Cursor) (o i64) (buf !strbuf)) -> out/BudgetEmit
+  (def- emit-block ((fr Frame) (cursor Cursor) (o i64) (buf !strbuf)) -> StreamEmit
     (match cursor
-      ((Finish p) (out/BDecoded (strbuf-to-str buf) p))
+      ((Finish p rem)
+       (let* ((w (frame-work fr)) (emp (if (null w) 0 (framework-empty-left w))))
+         (SDecoded (strbuf-to-str buf) p rem emp)))
       ((AtBlock p entropy budget)
-       (let ((step (funcall (frame-open fr) p entropy o budget)))
-         (if (null (frame-work fr)) (emit-command fr step o buf) (emit-budgeted fr step p o buf))))
+       (let ((step (funcall (frame-open fr) p entropy o budget)) (w (frame-work fr)))
+         (if (null w) (emit-command fr step o buf) (emit-budgeted fr w step p o buf))))
       ((AtSequence sb bit count lp ls os ms a c d)
        (let* ((st0 (fxor ls (fxor (fxshl os 9) (fxshl ms 18))))
               (dict (frame-dict fr)) (dn (len dict))
@@ -285,34 +295,50 @@
            (sequence-loop-dict fr sb (frame-src fr) (seqblock-lit sb) (seqblock-lit-end sb) (seqblock-end sb)
                                (seqblock-floor sb) (seqblock-cap sb) (frame-window fr) dict dn lt ot mt bit count lp st0 a c d o buf))))))
 
-  ;; Charge a valid block before emitting it. With zero sequences, only a fresh Huffman tree builds a table.
-  (def- emit-budgeted ((fr Frame) (step (out/Step Cursor)) (p i64) (o i64) (buf !strbuf)) -> out/BudgetEmit
+  ;; Charge a valid block and emit it in one step (eliminates redundant step dispatch on streaming non-empty blocks).
+  (def- emit-budgeted ((fr Frame) (work FrameWork) (step (out/Step Cursor)) (p i64) (o i64) (buf !strbuf)) -> StreamEmit
     (match step
-      ((out/Sequence next _ _ n _ k)
-       (let* ((work (frame-work fr)) (s (frame-src fr))
-              (data (or (fx> n 0) (fx> k 0) (match next ((AtSequence _ _ _ _ _ _ _ _ _ _) t) (_ nil))))
-              (empty (and (not data) (fx= (fxand (fxshr (byte s p) 1) 3) 2)
-                          (fx= (fxand (byte s (fx+ p 3)) 3) 2))))
-         (if (or (null work) (not (or data empty))) (emit-command fr step o buf)
-           (let ((d (fx- (framework-data-left work) (if data 1 0)))
+      ((out/Sequence next src sp n dist k)
+       (let* ((data (or (fx> n 0) (fx> k 0) (match next ((AtSequence _ _ _ _ _ _ _ _ _ _) t) (_ nil))))
+              (d0 (framework-data-left work))
+              (charge-d (and data (fx>= d0 0)))
+              (empty (and (not data) (fx= (fxand (fxshr (byte (frame-src fr) p) 1) 3) 2)
+                          (fx= (fxand (byte (frame-src fr) (fx+ p 3)) 3) 2))))
+         (if (not (or charge-d empty))
+           (emit-block fr next (fx+ o (fx+ n k))
+                       (if (and (fx= n 0) (fx= k 0)) buf (out/write-sequence buf (frame-dict fr) src sp n dist k o)))
+           (let ((d (if charge-d (fx- d0 1) d0))
                  (e (fx- (framework-empty-left work) (if empty 1 0))))
-             (if (or (fx< d 0) (fx< e 0)) (out/Stopped (out/WorkLimit))
-               (emit-command (make-frame s (frame-dict fr) (frame-window fr) (frame-open fr) (make-framework d e)) step o buf))))))
-      (_ (emit-command fr step o buf))))
+             (if (or (and charge-d (fx< d 0)) (fx< e 0))
+               (SStopped (out/WorkLimit))
+               (emit-block (make-frame (frame-src fr) (frame-dict fr) (frame-window fr) (frame-open fr) (make-framework d e))
+                           next (fx+ o (fx+ n k))
+                           (if (and (fx= n 0) (fx= k 0)) buf (out/write-sequence buf (frame-dict fr) src sp n dist k o))))))))
+      ((out/Fail msg) (SInvalid msg))
+      ((out/Stop fault) (SStopped fault))
+      ((out/Done next) (SDecoded (strbuf-to-str buf) next 0 0))))
 
   ;; Handles raw and RLE block literals as one checked bulk operation.
-  (def- emit-command ((fr Frame) (step (out/Step Cursor)) (o i64) (buf !strbuf)) -> out/BudgetEmit
+  (def- emit-command ((fr Frame) (step (out/Step Cursor)) (o i64) (buf !strbuf)) -> StreamEmit
     (match step
-      ((out/Fail msg) (out/BInvalid msg))
-      ((out/Stop fault) (out/Stopped fault))
-      ((out/Done next) (out/BDecoded (strbuf-to-str buf) next))
+      ((out/Fail msg) (SInvalid msg))
+      ((out/Stop fault) (SStopped fault))
+      ((out/Done next) (SDecoded (strbuf-to-str buf) next 0 0))
       ((out/Sequence next src p n dist k)
-       (emit-block fr next (fx+ o (fx+ n k)) (out/write-sequence buf (frame-dict fr) src p n dist k o)))))
+       (emit-block fr next (fx+ o (fx+ n k))
+                   (if (and (fx= n 0) (fx= k 0)) buf (out/write-sequence buf (frame-dict fr) src p n dist k o))))))
+
+  ;; Drops remaining budget fields for single-frame callers expecting out/BudgetEmit.
+  (def- to-budget-emit ((se StreamEmit)) -> out/BudgetEmit
+    (match se
+      ((SDecoded output q _ _) (out/BDecoded output q))
+      ((SInvalid err) (out/BInvalid err))
+      ((SStopped fault) (out/Stopped fault))))
 
   ;; Starts one frame with an affine builder sized from the input-bounded header hint.
   (def expand-frame ((s str) (dict str) (win i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor)))
                      (p i64) (entropy Entropy) (hint i64) (budget i64)) -> out/BudgetEmit
-    (emit-block (make-frame s dict win open nil) (AtBlock p entropy budget) 0 (strbuf-new hint)))
+    (to-budget-emit (emit-block (make-frame s dict win open nil) (AtBlock p entropy budget) 0 (strbuf-new hint))))
 
   ;; Keep the existing two-arm result shape for legacy sequence callers.
   (def expand ((s str) (dict str) (win i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor)))
@@ -325,5 +351,10 @@
   ;; Expand one frame with independent data and table-building empty-block ceilings.
   (def expand-budget ((s str) (win i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor)))
                        (p i64) (entropy Entropy) (hint i64) (budget i64) (data i64) (empty i64)) -> out/BudgetEmit
+    (to-budget-emit (expand-stream-budget s win open p entropy hint budget data empty)))
+
+  ;; Expand one frame with independent data and empty-block ceilings, returning remaining sequence and empty budgets.
+  (def expand-stream-budget ((s str) (win i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor)))
+                              (p i64) (entropy Entropy) (hint i64) (budget i64) (data i64) (empty i64)) -> StreamEmit
     (emit-block (make-frame s "" win open (make-framework data empty))
       (AtBlock p entropy budget) 0 (strbuf-new hint))))

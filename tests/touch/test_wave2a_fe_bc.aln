@@ -531,6 +531,12 @@
                            "(struct State (v VNode)) (def init () -> State (make-State (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
          (fails (+ fails (check-reject "int-overflow-i-mob"
                            "(def init () 288230376151711744) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         ;; Wave 18D: unannotated init MEIf must unify both branches (mismatched VNode else branch fails closed).
+         (fails (+ fails (check-reject "init-if-branch-mismatch-schema"
+                           "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (r-if-ok (fe/fe-compile
+                    "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (make-MySt 2))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))"))
+         (fails (+ fails (check "init-if-branch-match-ok" (fe/fe-ok? r-if-ok))))
          ;; Positive frontend + native Alien emission + schema hash check.
          (fe-ctr (fe/fe-compile (src-counter)))
          (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
