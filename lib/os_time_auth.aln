@@ -3,8 +3,9 @@
 ;;; Pure deterministic authenticated time broker extension (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 5.2,
 ;;; 11 item 5, 13.1 A M4 and Appendix B.1):
 ;;;   1. Canonical IETF Roughtime draft-12 (VER = 0x8000000C) outer frame ("ROUGHTIM" + 4-byte LE length)
-;;;      and inner message codecs, request builder (>= 1024 B framed), Ed25519 delegation/response
-;;;      verification and SHA-512 (32-byte truncated) Merkle inclusion over the exact framed request packet.
+;;;      and inner message codecs, request builder (>= 1024 B inner message, >= 1036 B framed, carrying
+;;;      VER, NONC, ZZZZ), Ed25519 delegation/response verification (requiring signed VER and VERS in
+;;;      SREP, no TYPE tag) and SHA-512 (32-byte truncated) Merkle inclusion over the exact framed request.
 ;;;   2. Exact RTT and upper-side drift interval widening [T - R, T + R + rtt + d] at t_recv_us.
 ;;;   3. Byzantine fault-tolerant quorum over n distinct-operator sources (f = floor((n - 1) / 2)),
 ;;;      duplicate-operator and shared-key rejection, round deadline enforcement, actual receipt instant
@@ -16,10 +17,10 @@
 (module os_time_auth
   (export
     ;; Roughtime draft-12 constants
-    RT-VER-DRAFT12 RT-FRAME-MAGIC RT-FRAME-HDR-BYTES RT-TYPE-REQUEST RT-TYPE-RESPONSE
-    RT-MIN-REQ-BYTES RT-NONCE-BYTES RT-HASH-BYTES RT-SIG-BYTES RT-PUBK-BYTES
+    RT-VER-DRAFT12 RT-FRAME-MAGIC RT-FRAME-HDR-BYTES RT-MIN-REQ-BYTES RT-MIN-REQ-FRAME-BYTES
+    RT-NONCE-BYTES RT-HASH-BYTES RT-SIG-BYTES RT-PUBK-BYTES
     RT-MAX-PATH-DEPTH RT-MAX-TAGS RT-MAX-PACKET-BYTES
-    RT-TAG-SIG RT-TAG-VER RT-TAG-NONC RT-TAG-DELE RT-TAG-TYPE RT-TAG-PATH RT-TAG-RADI RT-TAG-PUBK
+    RT-TAG-SIG RT-TAG-VER RT-TAG-NONC RT-TAG-DELE RT-TAG-PATH RT-TAG-RADI RT-TAG-PUBK
     RT-TAG-MIDP RT-TAG-SREP RT-TAG-VERS RT-TAG-MINT RT-TAG-ROOT RT-TAG-CERT RT-TAG-MAXT RT-TAG-INDX
     RT-TAG-ZZZZ rt-dele-ctx rt-srep-ctx
     ;; Wire codecs (frame vs inner message), Merkle and request builder
@@ -58,12 +59,10 @@
   (def RT-FRAME-MAGIC () -> str "ROUGHTIM")
   ;; Outer packet frame header width (8-byte magic + 4-byte LE payload length).
   (def RT-FRAME-HDR-BYTES () -> i64 12)
-  ;; TYPE tag value for client requests.
-  (def RT-TYPE-REQUEST () -> i64 0)
-  ;; TYPE tag value for server responses.
-  (def RT-TYPE-RESPONSE () -> i64 1)
-  ;; Minimum client framed request packet length in bytes (anti-amplification floor).
+  ;; Minimum client inner request message length in bytes (draft-12 Section 5.1 anti-amplification floor).
   (def RT-MIN-REQ-BYTES () -> i64 1024)
+  ;; Minimum client framed request packet length in bytes (12-byte ROUGHTIM header + 1024-byte inner message).
+  (def RT-MIN-REQ-FRAME-BYTES () -> i64 1036)
   ;; Roughtime nonce length in bytes.
   (def RT-NONCE-BYTES () -> i64 32)
   ;; Truncated SHA-512 hash width in bytes for draft-12 Merkle trees.
@@ -87,8 +86,6 @@
   (def RT-TAG-NONC () -> i64 1129205582)
   ;; Tag u32 LE for "DELE".
   (def RT-TAG-DELE () -> i64 1162626372)
-  ;; Tag u32 LE for "TYPE".
-  (def RT-TAG-TYPE () -> i64 1162893652)
   ;; Tag u32 LE for "PATH".
   (def RT-TAG-PATH () -> i64 1213481296)
   ;; Tag u32 LE for "RADI".
@@ -99,7 +96,7 @@
   (def RT-TAG-MIDP () -> i64 1346652493)
   ;; Tag u32 LE for "SREP".
   (def RT-TAG-SREP () -> i64 1346720339)
-  ;; Tag u32 LE for "VERS" (draft-12 request supported version list).
+  ;; Tag u32 LE for "VERS" (draft-12 SREP supported version list).
   (def RT-TAG-VERS () -> i64 1397900630)
   ;; Tag u32 LE for "MINT".
   (def RT-TAG-MINT () -> i64 1414416717)
@@ -285,14 +282,13 @@
           ((fx= (car (car entries)) tid) (res/Some (cdr (car entries))))
           (t (rt-tag-find (cdr entries) tid))))
 
-  ;; Build a canonical framed draft-12 client request (1024 B) carrying NONC, TYPE=0, VERS and ZZZZ.
+  ;; Build a canonical framed draft-12 client request (1024 B inner message, 1036 B framed) carrying VER, NONC and ZZZZ.
   (def rt-build-request ((nonce str)) -> (res/Result str str)
     (if (not (fx= (len nonce) (RT-NONCE-BYTES)))
       (res/Err "ERR_ARG")
-      (let ((pad (strbuf-to-str (push-zeros (strbuf-new 940) 940))))
-        (rt-packet-encode (list (cons (RT-TAG-NONC) nonce)
-                                (cons (RT-TAG-TYPE) (rt-u32-le-enc (RT-TYPE-REQUEST)))
-                                (cons (RT-TAG-VERS) (rt-u32-le-enc (RT-VER-DRAFT12)))
+      (let ((pad (strbuf-to-str (push-zeros (strbuf-new 964) 964))))
+        (rt-packet-encode (list (cons (RT-TAG-VER) (rt-u32-le-enc (RT-VER-DRAFT12)))
+                                (cons (RT-TAG-NONC) nonce)
                                 (cons (RT-TAG-ZZZZ) pad))))))
 
   ;; ---------------------------------------------------------------------------
@@ -316,10 +312,10 @@
              (next (if (fx= (fxand indx 1) 0) (rt-merkle-node cur sib) (rt-merkle-node sib cur))))
         (merkle-fold next path (fxshr indx 1) (fx+ lvl 1) depth))))
 
-  ;; Compute Merkle root from exact framed request packet (>= 1024 B), INDX and packed PATH (depth <= 32).
+  ;; Compute Merkle root from exact framed request packet (>= 1036 B), INDX and packed PATH (depth <= 32).
   (def rt-merkle-root ((req-packet str) (indx i64) (path str)) -> (res/Result str str)
     (let ((plen (len path)))
-      (cond ((fx< (len req-packet) (RT-MIN-REQ-BYTES)) (res/Err "ERR_ARG"))
+      (cond ((fx< (len req-packet) (RT-MIN-REQ-FRAME-BYTES)) (res/Err "ERR_ARG"))
             ((or (not (fx= (fxand plen 31) 0)) (fx< indx 0)) (res/Err "ERR_CORRUPT"))
             (t (let ((depth (fx/ plen (RT-HASH-BYTES))))
                  (if (or (fx> depth (RT-MAX-PATH-DEPTH))
@@ -367,30 +363,27 @@
           ((fx= (rt-u32-le-dec vers-b off) (RT-VER-DRAFT12)) t)
           (t (vers-has-draft12-p vers-b (fx+ off 4) vlen))))
 
-  ;; Decode and validate a framed draft-12 request packet (>= 1024 B, TYPE=0, VERS has draft-12), returning NONC.
+  ;; Decode and validate a framed draft-12 request packet (>= 1024 B inner message, VER has draft-12), returning NONC.
   (def- extract-req-nonce ((req-packet str)) -> (res/Result str str)
-    (if (fx< (len req-packet) (RT-MIN-REQ-BYTES))
-      (res/Err "ERR_ARG")
-      (match (rt-packet-decode req-packet)
-        ((res/Err _) (res/Err "ERR_ARG"))
-        ((res/Ok es)
-         (let ((o-type (rt-tag-find es (RT-TAG-TYPE)))
-               (o-vers (rt-tag-find es (RT-TAG-VERS)))
-               (o-nonc (rt-tag-find es (RT-TAG-NONC))))
-           (match o-type
-             ((res/None) (res/Err "ERR_ARG"))
-             ((res/Some tb)
-              (if (or (not (fx= (len tb) 4)) (not (fx= (rt-u32-le-dec tb 0) (RT-TYPE-REQUEST))))
-                (res/Err "ERR_ARG")
-                (match o-vers
-                  ((res/None) (res/Err "ERR_ARG"))
-                  ((res/Some vb)
-                   (if (or (fx< (len vb) 4) (not (vers-has-draft12-p vb 0 (len vb))))
-                     (res/Err "ERR_ARG")
-                     (match o-nonc
-                       ((res/None) (res/Err "ERR_ARG"))
-                       ((res/Some nb)
-                        (if (fx= (len nb) (RT-NONCE-BYTES)) (res/Ok nb) (res/Err "ERR_ARG")))))))))))))))
+    (match (rt-frame-decode req-packet)
+      ((res/Err _) (res/Err "ERR_ARG"))
+      ((res/Ok msg)
+       (if (fx< (len msg) (RT-MIN-REQ-BYTES))
+         (res/Err "ERR_ARG")
+         (match (rt-message-decode msg)
+           ((res/Err _) (res/Err "ERR_ARG"))
+           ((res/Ok es)
+            (let ((o-ver (rt-tag-find es (RT-TAG-VER)))
+                  (o-nonc (rt-tag-find es (RT-TAG-NONC))))
+              (match o-ver
+                ((res/None) (res/Err "ERR_ARG"))
+                ((res/Some vb)
+                 (if (or (fx< (len vb) 4) (not (vers-has-draft12-p vb 0 (len vb))))
+                   (res/Err "ERR_ARG")
+                   (match o-nonc
+                     ((res/None) (res/Err "ERR_ARG"))
+                     ((res/Some nb)
+                      (if (fx= (len nb) (RT-NONCE-BYTES)) (res/Ok nb) (res/Err "ERR_ARG"))))))))))))))
 
   ;; Extract and verify CERT -> DELE under pinned long-term pubkey, returning (pubk . (mint . maxt)).
   (def- verify-cert-dele ((cert-bytes str) (lt-pubk str)) -> (res/Result (pair str (pair i64 i64)) str)
@@ -428,12 +421,13 @@
                                    (res/Err "ERR_CORRUPT")
                                    (res/Ok (cons pk (cons mint maxt)))))))))))))))))))))))
 
-  ;; Parse and validate SREP fields (VER == draft-12, RADI > 0, MIDP in [mint, maxt], ROOT 32 B).
+  ;; Parse and validate SREP fields (VER == draft-12, VERS includes draft-12, RADI > 0, MIDP in [mint, maxt], ROOT 32 B).
   (def- parse-srep ((srep-bytes str) (mint i64) (maxt i64)) -> (res/Result (pair str (pair i64 i64)) str)
     (match (rt-message-decode srep-bytes)
       ((res/Err e) (res/Err e))
       ((res/Ok ses)
        (let ((o-ver (rt-tag-find ses (RT-TAG-VER)))
+             (o-vers (rt-tag-find ses (RT-TAG-VERS)))
              (o-root (rt-tag-find ses (RT-TAG-ROOT)))
              (o-midp (rt-tag-find ses (RT-TAG-MIDP)))
              (o-radi (rt-tag-find ses (RT-TAG-RADI))))
@@ -442,21 +436,26 @@
            ((res/Some ver-b)
             (if (or (not (fx= (len ver-b) 4)) (not (fx= (rt-u32-le-dec ver-b 0) (RT-VER-DRAFT12))))
               (res/Err "ERR_ARG")
-              (match o-root
+              (match o-vers
                 ((res/None) (res/Err "ERR_CORRUPT"))
-                ((res/Some root-b)
-                 (match o-midp
-                   ((res/None) (res/Err "ERR_CORRUPT"))
-                   ((res/Some midp-b)
-                    (match o-radi
-                      ((res/None) (res/Err "ERR_CORRUPT"))
-                      ((res/Some radi-b)
-                       (if (not (and (fx= (len root-b) (RT-HASH-BYTES)) (fx= (len midp-b) 8) (fx= (len radi-b) 4)))
-                         (res/Err "ERR_CORRUPT")
-                         (let ((midp (rt-u64-le-dec midp-b 0)) (radi (rt-u32-le-dec radi-b 0)))
-                           (cond ((fx<= radi 0) (res/Err "ERR_CORRUPT"))
-                                 ((or (fx< midp 0) (fx< midp mint) (fx> midp maxt)) (res/Err "ERR_STALE"))
-                                 (t (res/Ok (cons root-b (cons midp radi))))))))))))))))))))
+                ((res/Some vers-b)
+                 (if (or (fx< (len vers-b) 4) (not (vers-has-draft12-p vers-b 0 (len vers-b))))
+                   (res/Err "ERR_ARG")
+                   (match o-root
+                     ((res/None) (res/Err "ERR_CORRUPT"))
+                     ((res/Some root-b)
+                      (match o-midp
+                        ((res/None) (res/Err "ERR_CORRUPT"))
+                        ((res/Some midp-b)
+                         (match o-radi
+                           ((res/None) (res/Err "ERR_CORRUPT"))
+                           ((res/Some radi-b)
+                            (if (not (and (fx= (len root-b) (RT-HASH-BYTES)) (fx= (len midp-b) 8) (fx= (len radi-b) 4)))
+                              (res/Err "ERR_CORRUPT")
+                              (let ((midp (rt-u64-le-dec midp-b 0)) (radi (rt-u32-le-dec radi-b 0)))
+                                (cond ((fx<= radi 0) (res/Err "ERR_CORRUPT"))
+                                      ((or (fx< midp 0) (fx< midp mint) (fx> midp maxt)) (res/Err "ERR_STALE"))
+                                      (t (res/Ok (cons root-b (cons midp radi)))))))))))))))))))))))
 
   ;; Cryptographic, Merkle and interval-widening core of rt-verify-reply.
   (def- verify-reply-core ((src RtSource) (req-packet str) (cert-b str) (srep-b str) (srep-sig str)
@@ -497,43 +496,37 @@
                 (match (rt-packet-decode reply-bytes)
                   ((res/Err e) (res/Err e))
                   ((res/Ok es)
-                   (let ((o-type (rt-tag-find es (RT-TAG-TYPE)))
-                         (o-nonc (rt-tag-find es (RT-TAG-NONC)))
+                   (let ((o-nonc (rt-tag-find es (RT-TAG-NONC)))
                          (o-cert (rt-tag-find es (RT-TAG-CERT)))
                          (o-srep (rt-tag-find es (RT-TAG-SREP)))
                          (o-sig (rt-tag-find es (RT-TAG-SIG)))
                          (o-indx (rt-tag-find es (RT-TAG-INDX)))
                          (o-path (rt-tag-find es (RT-TAG-PATH))))
-                     (match o-type
+                     (match o-nonc
                        ((res/None) (res/Err "ERR_CORRUPT"))
-                       ((res/Some type-b)
-                        (if (or (not (fx= (len type-b) 4)) (not (fx= (rt-u32-le-dec type-b 0) (RT-TYPE-RESPONSE))))
-                          (res/Err "ERR_CORRUPT")
-                          (match o-nonc
+                       ((res/Some nonc-b)
+                        (if (or (not (fx= (len nonc-b) (RT-NONCE-BYTES))) (not (cr/ct-eq nonc-b req-nonce)))
+                          (res/Err "ERR_RIGHTS")
+                          (match o-cert
                             ((res/None) (res/Err "ERR_CORRUPT"))
-                            ((res/Some nonc-b)
-                             (if (or (not (fx= (len nonc-b) (RT-NONCE-BYTES))) (not (cr/ct-eq nonc-b req-nonce)))
-                               (res/Err "ERR_RIGHTS")
-                               (match o-cert
-                                 ((res/None) (res/Err "ERR_CORRUPT"))
-                                 ((res/Some cert-b)
-                                  (match o-srep
-                                    ((res/None) (res/Err "ERR_CORRUPT"))
-                                    ((res/Some srep-b)
-                                     (match o-sig
-                                       ((res/None) (res/Err "ERR_CORRUPT"))
-                                       ((res/Some srep-sig)
-                                        (match o-indx
-                                          ((res/None) (res/Err "ERR_CORRUPT"))
-                                          ((res/Some indx-b)
-                                           (match o-path
-                                             ((res/None) (res/Err "ERR_CORRUPT"))
-                                             ((res/Some path-b)
-                                              (if (not (and (fx= (len srep-sig) (RT-SIG-BYTES)) (fx= (len indx-b) 4)))
-                                                (res/Err "ERR_CORRUPT")
-                                                (verify-reply-core src req-packet cert-b srep-b srep-sig
-                                                                   (rt-u32-le-dec indx-b 0) path-b
-                                                                   t-send-us t-recv-us err-us drift-ppm))))))))))))))))))))))))))
+                            ((res/Some cert-b)
+                             (match o-srep
+                               ((res/None) (res/Err "ERR_CORRUPT"))
+                               ((res/Some srep-b)
+                                (match o-sig
+                                  ((res/None) (res/Err "ERR_CORRUPT"))
+                                  ((res/Some srep-sig)
+                                   (match o-indx
+                                     ((res/None) (res/Err "ERR_CORRUPT"))
+                                     ((res/Some indx-b)
+                                      (match o-path
+                                        ((res/None) (res/Err "ERR_CORRUPT"))
+                                        ((res/Some path-b)
+                                         (if (not (and (fx= (len srep-sig) (RT-SIG-BYTES)) (fx= (len indx-b) 4)))
+                                           (res/Err "ERR_CORRUPT")
+                                           (verify-reply-core src req-packet cert-b srep-b srep-sig
+                                                              (rt-u32-le-dec indx-b 0) path-b
+                                                              t-send-us t-recv-us err-us drift-ppm)))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Byzantine fault-tolerant quorum (Section 5.2)
@@ -627,7 +620,7 @@
       (reverse acc)
       (let* ((rp (car replies)) (sid (rtreply-src-id rp)) (exp-req (get-or reqs sid ""))
              (t-recv (rtreply-t-recv-us rp)))
-        (if (or (fx< (len exp-req) (RT-MIN-REQ-BYTES))
+        (if (or (fx< (len exp-req) (RT-MIN-REQ-FRAME-BYTES))
                 (fx> t-recv round-deadline-us)
                 (not (cr/ct-eq (rtreply-req-packet rp) exp-req)))
           (collect-valid-samples srcs reqs (cdr replies) round-deadline-us err-us ppm seen-ops acc)
@@ -665,8 +658,40 @@
   (def- quorum-err ((tb ot/TimeBroker) (code str) (r i64)) -> RtQuorumRes
     (make-rtquorumres tb (hc/hal-err 1 code 0) r nil nil 0 0))
 
+  ;; Compute whether >= k-anc distinct-operator replies cover the ACTUAL merged lower bound cand-lo
+  ;; that os_time/time-apply-sample will persist (including existing AUTH lower bound when quality == 3).
+  (def- compute-anchor-ok ((tb ot/TimeBroker) (cfg ot/TimeConfig) (samps (list RtSample))
+                           (m-us i64) (hlo i64) (hhi i64) (ivs (list (pair i64 i64))) (k-anc i64)) -> bool
+    (let ((m-eval (max2 (ot/timebroker-mono-us tb) m-us)))
+      (match (ot/time-broker-tick tb m-eval)
+        ((res/Err _) nil)
+        ((res/Ok tb0)
+         (match (ot/time-query-wall tb0)
+           ((res/Err _) nil)
+           ((res/Ok cur-iv)
+            (let* ((st0 (ot/timebroker-state tb0))
+                   (cur-q (ot/timestate-quality st0))
+                   (eff-fl (ot/timeconfig-build-floor-ms cfg))
+                   (alo-res (if (fx= m-eval m-us)
+                              (res/Ok hlo)
+                              (let ((hst (ot/make-timestate (ot/timeconfig-boot-id cfg) (ot/TQ-AUTH) m-us
+                                                            hlo hhi eff-fl (ot/timeconfig-drift-ppm cfg) 1)))
+                                (match (ot/time-widen-interval hst cfg m-eval)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok hiv) (res/Ok (car hiv)))))))
+                   (ivs-res (if (fx= m-eval m-us) (res/Ok ivs) (advance-samples samps cfg m-eval nil))))
+              (match alo-res
+                ((res/Err _) nil)
+                ((res/Ok alo)
+                 (match ivs-res
+                   ((res/Err _) nil)
+                   ((res/Ok ivs-m)
+                    (let ((cand-lo (acc/os-time-merge-lo cur-q (car cur-iv) (ot/TQ-AUTH) alo eff-fl)))
+                      (and (fx>= cand-lo 0) (fx>= (count-cover-pt ivs-m cand-lo 0) k-anc))))))))))))))
+
   ;; Run one Byzantine fault-tolerant Roughtime quorum round enforcing round-deadline-us, preserving the
-  ;; actual latest receipt instant for holdover and requiring >= max(2, f + 1) coverage at the anchor value.
+  ;; actual latest receipt instant for holdover and requiring >= max(2, f + 1) coverage at the actual
+  ;; persisted lower bound (including existing AUTH lower bound when quality == 3).
   (def time-auth-quorum-round ((tb ot/TimeBroker) (sources (list RtSource))
                                (round-requests (map i64 str)) (replies (list RtReply))
                                (round-deadline-us i64)) -> RtQuorumRes
@@ -692,7 +717,7 @@
                           ((res/Some hull)
                            (let* ((hlo (car hull))
                                   (hhi (cdr hull))
-                                  (anc-ok (fx>= (count-cover-pt ivs hlo 0) k-anc)))
+                                  (anc-ok (compute-anchor-ok tb cfg samps m-us hlo hhi ivs k-anc)))
                              (match (ot/time-apply-sample tb m-us (ot/TQ-AUTH) hlo hhi 1 anc-ok)
                                ((res/Err e) (quorum-err tb e r))
                                ((res/Ok tb2)
