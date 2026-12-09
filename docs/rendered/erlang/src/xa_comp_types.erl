@@ -1865,8 +1865,11 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                 true -> 1;
                                 false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "u8-vec-len", "u8-vec-sum"))) of
                                     true -> "u8-vec";
-                                    false -> case (((Argc =:= 2) andalso (Hn =:= "u8-vec-ref")) orelse
-                                        ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "u8-vec-set", "u8-vec-find")))) of
+                                    false -> case (((Argc =:= 2) andalso
+                                            al_truthy(xa_str_in(Hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) orelse
+                                        ((Argc =:= 3) andalso
+                                            al_truthy(xa_str_in(Hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) orelse
+                                        ((Argc =:= 4) andalso (Hn =:= "u8-vec-fill"))) of
                                         true -> case (Idx =:= 0) of
                                             true -> "u8-vec";
                                             false -> 1
@@ -1889,12 +1892,18 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                                             false -> 1
                                                         end
                                                     end;
-                                                    false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
-                                                        true -> case ((Idx =:= 0) orelse (Idx =:= 3)) of
+                                                    false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy")) of
+                                                        true -> case ((Idx =:= 0) orelse (Idx =:= 2)) of
                                                             true -> "u8-vec";
                                                             false -> 1
                                                         end;
-                                                        false -> nil
+                                                        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
+                                                            true -> case ((Idx =:= 0) orelse (Idx =:= 3)) of
+                                                                true -> "u8-vec";
+                                                                false -> 1
+                                                            end;
+                                                            false -> nil
+                                                        end
                                                     end
                                                 end
                                             end

@@ -800,7 +800,12 @@ func xavT2CheckAirAbiBody(fnm string, forms any, fmap any) (bool, string) {
 				return nil, alCat(fnm, ": unexpected (abi ...) clause on call to legacy callee ", cname)
 			} else if (abi == nil) {
 				return xavT2CheckAirAbiBody(fnm, alTail(forms), fmap)
-			} else if (!(pairp(abi) && (xavListLen(abi) >= 3) && pairp(nth(1, abi)) && pairp(nth(2, abi)))) {
+			} else if (!(pairp(abi) &&
+				(xavListLen(abi) == 3) &&
+				pairp(nth(1, abi)) &&
+				alEqual(xavAirId(alHead(nth(1, abi))), "params") &&
+				pairp(nth(2, abi)) &&
+				alEqual(xavAirId(alHead(nth(2, abi))), "rets"))) {
 				return nil, alCat(fnm, ": malformed (abi ...) clause on call to ", cname)
 			} else if (!(alTruthy(xavT2ConvEqP(nth(0, abi), fconv)))) {
 				return nil, alCat(fnm, ": (abi ...) CONVS disagrees with callee ", cname, " header")
@@ -887,7 +892,16 @@ func xavT2ScanAirBody(arch string, forms any, acc any, maxm int64, badTc bool) a
 			return xavT2ScanAirBody(arch, alTail(forms), acc, maxm, badTc)
 		} else {
 			convs := func() any { if pairp(abi) { return nth(0, abi) }; return nil }()
-			preps := func() any { if (pairp(abi) && pairp(alTail(abi)) && pairp(nth(1, abi))) { return alTail(nth(1, abi)) }; return nil }()
+			preps := func() any {
+				if (pairp(abi) &&
+					pairp(alTail(abi)) &&
+					pairp(nth(1, abi)) &&
+					alEqual(xavAirId(alHead(nth(1, abi))), "params")) {
+					return alTail(nth(1, abi))
+				} else {
+					return nil
+				}
+			}()
 			rc := xavT2RecomputeLayout(arch, convs, preps)
 			rows := alHead(rc)
 			m := alTail(rc)

@@ -1841,8 +1841,11 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
         (argc == 1L && xaStrIn(hn, "u8-vec-len", "u8-vec-sum") != null) -> {
             return "u8-vec"
         }
-        ((argc == 2L && hn == "u8-vec-ref") ||
-            (argc == 3L && xaStrIn(hn, "u8-vec-set", "u8-vec-find") != null)) -> {
+        ((argc == 2L &&
+                xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at") != null) ||
+            (argc == 3L &&
+                xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find") != null) ||
+            (argc == 4L && hn == "u8-vec-fill")) -> {
             if (idx == 0L) {
                 return "u8-vec"
             } else {
@@ -1876,6 +1879,13 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
                 else -> {
                     return 1L
                 }
+            }
+        }
+        (argc == 5L && hn == "u8-vec-copy") -> {
+            if (idx == 0L || idx == 2L) {
+                return "u8-vec"
+            } else {
+                return 1L
             }
         }
         (argc == 8L && hn == "u8-vec-blit-2d") -> {

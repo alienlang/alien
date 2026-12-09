@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 188 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2067,6 +2067,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xal_bytes_builtin_quaternary(op);
 }
 
+/// Maps 5-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+[[nodiscard]] AlVal xal_builtin_quinary(auto op) {
+  return xal_bytes_builtin_quinary(op);
+}
+
 /// Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments.
 [[nodiscard]] AlVal xal_emit_lambda_capture_vals(auto bvars, auto seen, auto int_vars, auto acc) {
   if (al_is_null(bvars)) {
@@ -2312,6 +2317,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     return al_cat("(", xal_builtin_ternary(hd), " ", xal_emit_expr(al_nth(int64_t{0}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{1}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{2}, args), nf, int_vars, tenv, bvars), ")");
   } else if ((!al_is_null(xal_builtin_quaternary(hd))) && (xal_proper_list_len(args) == int64_t{4})) {
     return al_cat("(", xal_builtin_quaternary(hd), " ", xal_emit_expr(al_nth(int64_t{0}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{1}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{2}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{3}, args), nf, int_vars, tenv, bvars), ")");
+  } else if ((!al_is_null(xal_builtin_quinary(hd))) && (xal_proper_list_len(args) == int64_t{5})) {
+    return al_cat("(", xal_builtin_quinary(hd), " ", xal_emit_expr(al_nth(int64_t{0}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{1}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{2}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{3}, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(al_nth(int64_t{4}, args), nf, int_vars, tenv, bvars), ")");
   } else if (al_truthy([&]() -> AlVal {
     const auto vmap = xal_tenv_vmap(tenv);
     return ((!al_is_null(vmap)) &&

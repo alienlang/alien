@@ -204,6 +204,22 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("u8-vec-set") {
         true
+    } else if __xar_case_k == sym("u8-vec-u16-at") {
+        true
+    } else if __xar_case_k == sym("u8-vec-u32-at") {
+        true
+    } else if __xar_case_k == sym("u8-vec-u56-at") {
+        true
+    } else if __xar_case_k == sym("u8-vec-set-u16") {
+        true
+    } else if __xar_case_k == sym("u8-vec-set-u32") {
+        true
+    } else if __xar_case_k == sym("u8-vec-set-u56") {
+        true
+    } else if __xar_case_k == sym("u8-vec-copy") {
+        true
+    } else if __xar_case_k == sym("u8-vec-fill") {
+        true
     } else if __xar_case_k == sym("u8-vec-find") {
         true
     } else if __xar_case_k == sym("u8-vec-sum") {

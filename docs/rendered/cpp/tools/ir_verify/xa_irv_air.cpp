@@ -2745,8 +2745,16 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     "i64-vec-radix-part8",
     "u8-vec-adc-rows",
     "u8-vec-blit-2d",
+    "u8-vec-copy",
     "u8-vec-copy-str-2d",
+    "u8-vec-fill",
     "u8-vec-hamming-rows",
+    "u8-vec-set-u16",
+    "u8-vec-set-u32",
+    "u8-vec-set-u56",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at",
     "uring-close",
     "uring-open",
     "uring-ring-pread-u8",
@@ -5368,7 +5376,7 @@ template <typename K, typename A, typename V>
         if (al_is_null(ok_g)) {
           return std::make_tuple(nullptr, err_g, int64_t{0});
         } else {
-          return xav_air_verify_fns_loop(
+          const auto [ok_f, msg_f, nf] = xav_air_verify_fns_loop(
             fns,
             fn_eff_map,
             int64_t{0},
@@ -5378,6 +5386,16 @@ template <typename K, typename A, typename V>
               xav_air_build_str_set(xav_air_builtin_clo_names(), AlMap{}),
             }
           );
+          if (al_is_null(ok_f)) {
+            return std::make_tuple(nullptr, msg_f, nf);
+          } else {
+            const auto [ok_a, msg_a] = xav_t2_check_air_abi_mod(mod_form);
+            if (al_is_null(ok_a)) {
+              return std::make_tuple(nullptr, msg_a, nf);
+            } else {
+              return std::make_tuple(true, "OK", nf);
+            }
+          }
         }
       }
     }

@@ -4829,7 +4829,9 @@ func xaAirVerifyModExtOpts(_ mod: Any?, _ allowPrivP: Any?, _ extSigs: Any?) -> 
         funcs,
         xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b)
     )
-    let errs = reverse(e2)
+    let abiErr = xaAirW13bVerifyAbiMod(mod)
+    let e3 = (abiErr == nil ? e2 : ("[AIR verify] " + String(xaAirModName(mod)) + ": " + abiErr, e2))
+    let errs = reverse(e3)
     return [errs == nil, errs]
 }
 

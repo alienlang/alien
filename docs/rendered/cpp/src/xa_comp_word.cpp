@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 75 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -344,6 +344,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_word_bounds_tr(auto ui_op, auto n, auto span, auto rebase, auto tblk, auto src, auto st);
 [[nodiscard]] AlVal xa_air_h2l_word_guard_trap(auto skip, auto gblk, auto s_op, auto idx_op, auto is_i64_idx, auto rtn, auto src, auto st);
 [[nodiscard]] AlVal xa_air_h2l_word_raw_idx(auto idx_op, auto is_i64_idx, auto const_k, auto st);
+[[nodiscard]] AlVal xa_air_h2l_word_emit_u8load(auto v_op, auto idx_op, auto known_v, auto known_fix, auto const_k, auto width, auto rtn, auto dst, auto st);
 
 /// Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 /// entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -536,7 +537,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "bytes-u56-at",
     "bytes-u16be-at",
     "bytes-u32be-at",
-    "fxmulhi"
+    "fxmulhi",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at"
   );
 }
 
@@ -930,6 +934,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_secret_slot_hkdf_expand"
     ))) {
     return "fix";
+  } else if (al_truthy(xa_str_in(
+    rtn,
+    "rt_b_u8_vec_set_u16",
+    "rt_fbip_u8_vec_set_u16",
+    "rt_b_u8_vec_set_u32",
+    "rt_fbip_u8_vec_set_u32",
+    "rt_b_u8_vec_set_u56",
+    "rt_fbip_u8_vec_set_u56",
+    "rt_b_u8_vec_copy",
+    "rt_fbip_u8_vec_copy",
+    "rt_b_u8_vec_fill",
+    "rt_fbip_u8_vec_fill"
+  ))) {
+    return "u8-vec";
   } else if (al_truthy(xa_word_strbuf_rt_p(rtn))) {
     return "strbuf";
   } else {
@@ -959,10 +977,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-/// fresh boxed vector, a string builder), else nil.
+/// fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 [[nodiscard]] AlVal xa_word_rt_kind_fact(auto rtn) {
   const auto k = xa_word_rt_kind(rtn);
-  if (al_equal(k, "vec") || al_equal(k, "strbuf")) {
+  if (al_equal(k, "vec") || al_equal(k, "strbuf") || al_equal(k, "u8-vec")) {
     return al_list("kind", k);
   } else {
     return nullptr;
@@ -978,7 +996,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_u56_at",
     "rt_b_bytes_u16be_at",
     "rt_b_bytes_u32be_at",
-    "rt_b_fxmulhi"
+    "rt_b_fxmulhi",
+    "rt_b_u8_vec_u16_at",
+    "rt_b_u8_vec_u32_at",
+    "rt_b_u8_vec_u56_at"
   );
 }
 
@@ -1136,7 +1157,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
-/// SecretSlot HMAC/IV12, Adler-32 combine, and the IEEE CRC-32 HW leaf.
+/// SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
 [[nodiscard]] AlVal xa_word_rt_arity3_p(auto rtn) {
   return xa_str_in(
     rtn,
@@ -1146,22 +1167,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_adler32_combine",
     "rt_crc32_ieee_hw",
     "rt_b_secret_slot_hmac_into",
-    "rt_b_secret_slot_hkdf_iv12"
+    "rt_b_secret_slot_hkdf_iv12",
+    "rt_b_u8_vec_set_u16",
+    "rt_fbip_u8_vec_set_u16",
+    "rt_b_u8_vec_set_u32",
+    "rt_fbip_u8_vec_set_u32",
+    "rt_b_u8_vec_set_u56",
+    "rt_fbip_u8_vec_set_u56"
   );
 }
 
-/// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b and SecretSlot AEAD.
+/// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
+/// and u8-vec-copy.
 [[nodiscard]] AlVal xa_word_rt_arity5_p(auto rtn) {
   return xa_str_in(
     rtn,
     "rt_b_bytes_blake2b_param",
     "rt_b_secret_slot_aead_seal",
-    "rt_b_secret_slot_aead_open"
+    "rt_b_secret_slot_aead_open",
+    "rt_b_u8_vec_copy",
+    "rt_fbip_u8_vec_copy"
   );
 }
 
 /// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-/// Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
+/// Keccak sponge, the NTT, the SHA-512 hardware compressor, IEEE CRC-32 / Adler-32 checksums, and u8-vec-fill.
 [[nodiscard]] AlVal xa_word_rt_arity4_p(auto rtn) {
   return xa_str_in(
     rtn,
@@ -1195,7 +1225,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_crc32_ieee_str",
     "rt_b_crc32_ieee_u8_vec",
     "rt_b_adler32_update",
-    "rt_adler32_hw"
+    "rt_adler32_hw",
+    "rt_b_u8_vec_fill",
+    "rt_fbip_u8_vec_fill"
   );
 }
 
@@ -1228,7 +1260,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", int64_t{4})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", int64_t{4})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_update", int64_t{4})) &&
-    al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_combine", int64_t{3}))) {
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_combine", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_u16_at", int64_t{2})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_u32_at", int64_t{2})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_u56_at", int64_t{2})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_set_u16", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_set_u16", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_set_u32", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_set_u32", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_set_u56", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_set_u56", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_copy", int64_t{5})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_copy", int64_t{5})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_fill", int64_t{4})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", int64_t{4}))) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)"));
@@ -1261,6 +1306,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Byte width of an inline u8-vec little-endian word load (`rt_b_u8_vec_u{16,32,56}_at`), or 0.
+[[nodiscard]] AlVal xa_word_u8load_width(auto rtn) {
+  if (al_equal(rtn, "rt_b_u8_vec_u16_at")) {
+    return int64_t{2};
+  } else if (al_equal(rtn, "rt_b_u8_vec_u32_at")) {
+    return int64_t{4};
+  } else if (al_equal(rtn, "rt_b_u8_vec_u56_at")) {
+    return int64_t{7};
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Byte width of an affine inline u8-vec little-endian word store (`rt_fbip_u8_vec_set_u{16,32,56}`), or 0.
+[[nodiscard]] AlVal xa_word_u8set_width(auto rtn) {
+  if (al_equal(rtn, "rt_fbip_u8_vec_set_u16")) {
+    return int64_t{2};
+  } else if (al_equal(rtn, "rt_fbip_u8_vec_set_u32")) {
+    return int64_t{4};
+  } else if (al_equal(rtn, "rt_fbip_u8_vec_set_u56")) {
+    return int64_t{7};
+  } else {
+    return int64_t{0};
+  }
+}
+
 /// Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. The 64-bit
 /// loads (`i64s` signed, `u64` unsigned) return a BigInt for a word outside the fixnum range.
 [[nodiscard]] AlVal xa_word_load_rt_kind(auto rtn) {
@@ -1284,8 +1355,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
-/// an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`, each with two tagged
-/// `val` arguments.
+/// a u8-vec LE word load, an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`,
+/// each with two tagged `val` arguments.
 [[nodiscard]] AlVal xa_air_h2l_word_p(auto cname, auto args, auto orig_args, auto ak1, auto kmap, auto valtbl, auto dst) {
   return al_and(
     (xa_list_len(args) == int64_t{3}),
@@ -1299,6 +1370,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               return [&]() -> AlVal {
                 if (!al_is_null(xa_word_load_rt_kind(cname))) {
                   return xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "string");
+                } else if (xa_word_u8load_width(cname) > int64_t{0}) {
+                  return ((!al_is_null(dst)) && al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")));
                 } else if (al_equal(cname, "rt_b_fxmulhi")) {
                   return (!al_is_null(dst));
                 } else if (xa_word_push_rt_width(cname) > int64_t{0}) {
@@ -1349,9 +1422,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   );
   const auto lk = xa_word_load_rt_kind(cname);
+  const auto u8w = xa_word_u8load_width(cname);
   if (!al_is_null(lk)) {
     const auto ck = xa_air_h2l_const_nonneg_idx(a2, nullptr, c2, int64_t{268435450});
     return xa_air_h2l_emit_str_word(a1, a2, nullptr, true, kf2, ck, lk, cname, dst, st);
+  } else if (u8w > int64_t{0}) {
+    const auto ck = xa_air_h2l_const_nonneg_idx(a2, nullptr, c2, int64_t{268435450});
+    const auto kv = xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "u8-vec");
+    return xa_air_h2l_word_emit_u8load(a1, a2, kv, kf2, ck, u8w, cname, dst, st);
   } else if (al_equal(cname, "rt_b_fxmulhi")) {
     const auto c1 = xa_air_h2l_const_fixnum(a1, valtbl, blocks);
     return xa_air_h2l_word_emit_mulhi(
@@ -2726,5 +2804,600 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, al_list(al_head(cr)), src), al_tail(cr));
     return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "val", nullptr)), nullptr, st4);
   }
+}
+
+/// Emit exact little-endian load of `width` (2, 4, or 7) bytes from u8-vec `v-op` at raw index `ui-op` or constant
+/// `const-k`; width 7 composes i32 + i16 + i8 so byte `off + 7` is never read. Returns `(i64-var . state)`.
+[[nodiscard]] AlVal xa_air_h2l_word_u8load_raw(auto v_op, auto ui_op, auto const_k, auto width, auto st) {
+  const auto has_ck = (!al_is_null(const_k));
+  if (width == int64_t{2}) {
+    const auto lr = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_fresh(
+          "i16",
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), "i16"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{11} + const_k))
+          ),
+          st
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          "i16",
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), "i16"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{11})
+          ),
+          st
+        );
+      }
+    }();
+    return xa_air_h2l_emit_fresh(
+      "i64",
+      "l.zext",
+      al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("var"), al_head(lr))),
+      al_tail(lr)
+    );
+  } else if (width == int64_t{4}) {
+    const auto lr = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_fresh(
+          "i32",
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), "i32"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{11} + const_k))
+          ),
+          st
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          "i32",
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), "i32"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{11})
+          ),
+          st
+        );
+      }
+    }();
+    return xa_air_h2l_emit_fresh(
+      "i64",
+      "l.zext",
+      al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("var"), al_head(lr))),
+      al_tail(lr)
+    );
+  } else {
+    const auto l0 = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_fresh(
+          "i32",
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), "i32"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{11} + const_k))
+          ),
+          st
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          "i32",
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), "i32"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{11})
+          ),
+          st
+        );
+      }
+    }();
+    const auto z0 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.zext",
+      al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("var"), al_head(l0))),
+      al_tail(l0)
+    );
+    const auto l1 = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_fresh(
+          "i16",
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), "i16"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{15} + const_k))
+          ),
+          al_tail(z0)
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          "i16",
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), "i16"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{15})
+          ),
+          al_tail(z0)
+        );
+      }
+    }();
+    const auto z1 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.zext",
+      al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("var"), al_head(l1))),
+      al_tail(l1)
+    );
+    const auto s1 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.shl",
+      al_list(al_list(al_sym("var"), al_head(z1)), al_list(al_sym("imm-i"), int64_t{32})),
+      al_tail(z1)
+    );
+    const auto o1 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.or",
+      al_list(al_list(al_sym("var"), al_head(z0)), al_list(al_sym("var"), al_head(s1))),
+      al_tail(s1)
+    );
+    const auto l2 = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_fresh(
+          "i8",
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), "i8"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{17} + const_k))
+          ),
+          al_tail(o1)
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          "i8",
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), "i8"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{17})
+          ),
+          al_tail(o1)
+        );
+      }
+    }();
+    const auto z2 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.zext",
+      al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("var"), al_head(l2))),
+      al_tail(l2)
+    );
+    const auto s2 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.shl",
+      al_list(al_list(al_sym("var"), al_head(z2)), al_list(al_sym("imm-i"), int64_t{48})),
+      al_tail(z2)
+    );
+    return xa_air_h2l_emit_fresh(
+      "i64",
+      "l.or",
+      al_list(al_list(al_sym("var"), al_head(o1)), al_list(al_sym("var"), al_head(s2))),
+      al_tail(s2)
+    );
+  }
+}
+
+/// Checked inline u8-vec little-endian word read (`u8-vec-u{16,32,56}-at`) into fixnum `dst`: bad offsets hit the
+/// shared `bounds` trap and wrong receivers delegate cold to `rtn`, keeping zero calls and zero joins on the hot path.
+[[nodiscard]] AlVal xa_air_h2l_word_emit_u8load(auto v_op, auto idx_op, auto known_v, auto known_fix, auto const_k, auto width, auto rtn, auto dst, auto st) {
+  const auto src = xa_air_h2l_st_src(st);
+  const auto has_ck = (!al_is_null(const_k));
+  const auto brg = al_if(al_truthy(known_v), [&]() { return al_cons(nullptr, st); }, [&]() { return xa_air_h2l_fresh_blk(st); });
+  const auto brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, al_tail(brg));
+  const auto tblk = al_head(brt);
+  const auto st1 = al_if(al_truthy(known_v), [&]() { return al_tail(brt); }, [&]() { return xa_air_h2l_emit_subtag_guard(v_op, int64_t{248}, al_head(brg), src, al_tail(brt)); });
+  const auto st2 = al_if((al_truthy(has_ck) || al_truthy(known_fix)), [&]() { return st1; }, [&]() { return xa_air_h2l_emit_fix_guard(idx_op, tblk, src, st1); });
+  const auto uir = xa_air_h2l_word_raw_idx(idx_op, nullptr, const_k, st2);
+  const auto lr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.load",
+    al_list(al_list(al_sym("imm-type"), "i64"), v_op, al_list(al_sym("imm-i"), int64_t{3})),
+    al_tail(uir)
+  );
+  const auto cr = [&]() -> AlVal {
+    if (al_truthy(has_ck)) {
+      const auto c1 = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.ult",
+        al_list(
+          al_list(al_sym("imm-i"), (const_k + (width - int64_t{1}))),
+          al_list(al_sym("var"), al_head(lr))
+        ),
+        al_tail(lr)
+      );
+      const auto brl = xa_air_h2l_fresh_blk(al_tail(c1));
+      return al_cons(al_head(brl), al_cons(nullptr, xa_air_h2l_close_blk(
+        xa_air_h2l_br_term(al_head(c1), al_head(brl), nullptr, tblk, nullptr, src),
+        al_tail(brl)
+      )));
+    } else {
+      return xa_air_h2l_word_bounds_tr(
+        al_head(uir),
+        al_head(lr),
+        width,
+        nullptr,
+        tblk,
+        src,
+        al_tail(lr)
+      );
+    }
+  }();
+  const auto st5 = xa_air_h2l_finish_local_trap_blk("bounds", tblk, src, al_tail(al_tail(cr)));
+  const auto st6 = [&]() -> AlVal {
+    if (al_truthy(known_v)) {
+      return st5;
+    } else {
+      return xa_air_h2l_close_trap_call(
+        rtn,
+        v_op,
+        idx_op,
+        src,
+        xa_air_h2l_open_blk(al_head(brg), nullptr, al_list("cold"), st5)
+      );
+    }
+  }();
+  const auto st7 = xa_air_h2l_open_blk(al_head(cr), nullptr, nullptr, st6);
+  const auto zr = xa_air_h2l_word_u8load_raw(v_op, al_head(uir), const_k, width, st7);
+  const auto shr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.shl",
+    al_list(al_list(al_sym("var"), al_head(zr)), al_list(al_sym("imm-i"), int64_t{3})),
+    al_tail(zr)
+  );
+  return xa_air_h2l_emit_dst(
+    dst,
+    "val",
+    "l.fix.word",
+    al_list(al_list(al_sym("var"), al_head(shr))),
+    al_list(al_list("tag0", true)),
+    al_tail(shr)
+  );
+}
+
+/// Emit exact little-endian store of the low `width` (2, 4, or 7) bytes of `raw-op` into u8-vec `v-op` at raw index
+/// `ui-op` or constant `const-k`; width 7 uses exact 4+2+1 stores so byte `off + 7` is never touched.
+[[nodiscard]] AlVal xa_air_h2l_word_u8set_store(auto v_op, auto ui_op, auto const_k, auto raw_op, auto width, auto st) {
+  const auto has_ck = (!al_is_null(const_k));
+  if (width == int64_t{2}) {
+    const auto t16 = xa_air_h2l_emit_fresh(
+      "i16",
+      "l.trunc",
+      al_list(al_list(al_sym("imm-type"), "i16"), raw_op),
+      st
+    );
+    if (al_truthy(has_ck)) {
+      return xa_air_h2l_emit_facts(
+        nullptr,
+        "l.store",
+        al_list(
+          al_list(al_sym("imm-type"), "i16"),
+          v_op,
+          al_list(al_sym("imm-i"), (int64_t{11} + const_k)),
+          al_list(al_sym("var"), al_head(t16))
+        ),
+        nullptr,
+        nullptr,
+        al_tail(t16)
+      );
+    } else {
+      return xa_air_h2l_emit_facts(
+        nullptr,
+        "l.storex",
+        al_list(
+          al_list(al_sym("imm-type"), "i16"),
+          v_op,
+          ui_op,
+          al_list(al_sym("imm-i"), int64_t{1}),
+          al_list(al_sym("imm-i"), int64_t{11}),
+          al_list(al_sym("var"), al_head(t16))
+        ),
+        nullptr,
+        nullptr,
+        al_tail(t16)
+      );
+    }
+  } else if (width == int64_t{4}) {
+    const auto t32 = xa_air_h2l_emit_fresh(
+      "i32",
+      "l.trunc",
+      al_list(al_list(al_sym("imm-type"), "i32"), raw_op),
+      st
+    );
+    if (al_truthy(has_ck)) {
+      return xa_air_h2l_emit_facts(
+        nullptr,
+        "l.store",
+        al_list(
+          al_list(al_sym("imm-type"), "i32"),
+          v_op,
+          al_list(al_sym("imm-i"), (int64_t{11} + const_k)),
+          al_list(al_sym("var"), al_head(t32))
+        ),
+        nullptr,
+        nullptr,
+        al_tail(t32)
+      );
+    } else {
+      return xa_air_h2l_emit_facts(
+        nullptr,
+        "l.storex",
+        al_list(
+          al_list(al_sym("imm-type"), "i32"),
+          v_op,
+          ui_op,
+          al_list(al_sym("imm-i"), int64_t{1}),
+          al_list(al_sym("imm-i"), int64_t{11}),
+          al_list(al_sym("var"), al_head(t32))
+        ),
+        nullptr,
+        nullptr,
+        al_tail(t32)
+      );
+    }
+  } else {
+    const auto t32 = xa_air_h2l_emit_fresh(
+      "i32",
+      "l.trunc",
+      al_list(al_list(al_sym("imm-type"), "i32"), raw_op),
+      st
+    );
+    const auto s1 = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_facts(
+          nullptr,
+          "l.store",
+          al_list(
+            al_list(al_sym("imm-type"), "i32"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{11} + const_k)),
+            al_list(al_sym("var"), al_head(t32))
+          ),
+          nullptr,
+          nullptr,
+          al_tail(t32)
+        );
+      } else {
+        return xa_air_h2l_emit_facts(
+          nullptr,
+          "l.storex",
+          al_list(
+            al_list(al_sym("imm-type"), "i32"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{11}),
+            al_list(al_sym("var"), al_head(t32))
+          ),
+          nullptr,
+          nullptr,
+          al_tail(t32)
+        );
+      }
+    }();
+    const auto r32 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.shr",
+      al_list(raw_op, al_list(al_sym("imm-i"), int64_t{32})),
+      s1
+    );
+    const auto t16 = xa_air_h2l_emit_fresh(
+      "i16",
+      "l.trunc",
+      al_list(al_list(al_sym("imm-type"), "i16"), al_list(al_sym("var"), al_head(r32))),
+      al_tail(r32)
+    );
+    const auto s2 = [&]() -> AlVal {
+      if (al_truthy(has_ck)) {
+        return xa_air_h2l_emit_facts(
+          nullptr,
+          "l.store",
+          al_list(
+            al_list(al_sym("imm-type"), "i16"),
+            v_op,
+            al_list(al_sym("imm-i"), (int64_t{15} + const_k)),
+            al_list(al_sym("var"), al_head(t16))
+          ),
+          nullptr,
+          nullptr,
+          al_tail(t16)
+        );
+      } else {
+        return xa_air_h2l_emit_facts(
+          nullptr,
+          "l.storex",
+          al_list(
+            al_list(al_sym("imm-type"), "i16"),
+            v_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), int64_t{15}),
+            al_list(al_sym("var"), al_head(t16))
+          ),
+          nullptr,
+          nullptr,
+          al_tail(t16)
+        );
+      }
+    }();
+    const auto r48 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.shr",
+      al_list(raw_op, al_list(al_sym("imm-i"), int64_t{48})),
+      s2
+    );
+    const auto t8 = xa_air_h2l_emit_fresh(
+      "i8",
+      "l.trunc",
+      al_list(al_list(al_sym("imm-type"), "i8"), al_list(al_sym("var"), al_head(r48))),
+      al_tail(r48)
+    );
+    if (al_truthy(has_ck)) {
+      return xa_air_h2l_emit_facts(
+        nullptr,
+        "l.store",
+        al_list(
+          al_list(al_sym("imm-type"), "i8"),
+          v_op,
+          al_list(al_sym("imm-i"), (int64_t{17} + const_k)),
+          al_list(al_sym("var"), al_head(t8))
+        ),
+        nullptr,
+        nullptr,
+        al_tail(t8)
+      );
+    } else {
+      return xa_air_h2l_emit_facts(
+        nullptr,
+        "l.storex",
+        al_list(
+          al_list(al_sym("imm-type"), "i8"),
+          v_op,
+          ui_op,
+          al_list(al_sym("imm-i"), int64_t{1}),
+          al_list(al_sym("imm-i"), int64_t{17}),
+          al_list(al_sym("var"), al_head(t8))
+        ),
+        nullptr,
+        nullptr,
+        al_tail(t8)
+      );
+    }
+  }
+}
+
+/// Inline affine FBIP u8-vec word store (`rt_fbip_u8_vec_set_u{16,32,56}`), structured for `xa-air-opt-pwf` writable-flag
+/// threading: checks sandbox != 2, subtag 248 (when unproven), `rt_w1d_vec_writable`, overflow-safe bounds, and fixnum
+/// value BEFORE any byte store; non-writable, sandboxed, or invalid calls delegate cold to the runtime entry.
+[[nodiscard]] AlVal xa_air_h2l_word_emit_u8set(auto width, auto args, auto known_v, auto known_i, auto known_x, auto const_k, auto dst, auto st) {
+  const auto v = al_nth(int64_t{1}, args);
+  const auto idx = al_nth(int64_t{2}, args);
+  const auto x = al_nth(int64_t{3}, args);
+  const auto has_ck = (!al_is_null(const_k));
+  const auto src = xa_air_h2l_st_src(st);
+  const auto slow = xa_air_h2l_fresh_blk(st);
+  const auto fail = al_head(slow);
+  const auto join = xa_air_h2l_fresh_blk(al_tail(slow));
+  const auto sbm = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.tc.load",
+    al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("imm-sym"), "sandbox")),
+    al_tail(join)
+  );
+  const auto s0 = xa_air_h2l_word_guard(
+    "l.ne",
+    al_list(al_list(al_sym("var"), al_head(sbm)), al_list(al_sym("imm-i"), int64_t{2})),
+    fail,
+    src,
+    al_tail(sbm)
+  );
+  const auto s1 = al_if(al_truthy(known_v), [&]() { return s0; }, [&]() { return xa_air_h2l_emit_subtag_guard(v, int64_t{248}, fail, src, s0); });
+  const auto s3 = xa_air_h2l_word_owner_guard(v, fail, src, s1);
+  const auto s4 = al_if((al_truthy(has_ck) || al_truthy(known_i)), [&]() { return s3; }, [&]() { return xa_air_h2l_emit_fix_guard(idx, fail, src, s3); });
+  const auto lenr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.load",
+    al_list(al_list(al_sym("imm-type"), "i64"), v, al_list(al_sym("imm-i"), int64_t{3})),
+    s4
+  );
+  const auto br = [&]() -> AlVal {
+    if (al_truthy(has_ck)) {
+      return al_cons(nullptr, xa_air_h2l_word_guard(
+        "l.ult",
+        al_list(
+          al_list(al_sym("imm-i"), (const_k + (width - int64_t{1}))),
+          al_list(al_sym("var"), al_head(lenr))
+        ),
+        fail,
+        src,
+        al_tail(lenr)
+      ));
+    } else {
+      const auto iw = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(idx), al_tail(lenr));
+      const auto ui = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.sar",
+        al_list(al_list(al_sym("var"), al_head(iw)), al_list(al_sym("imm-i"), int64_t{3})),
+        al_tail(iw)
+      );
+      const auto sb1 = xa_air_h2l_word_guard(
+        "l.ult",
+        al_list(al_list(al_sym("var"), al_head(ui)), al_list(al_sym("var"), al_head(lenr))),
+        fail,
+        src,
+        al_tail(ui)
+      );
+      const auto lst = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.add",
+        al_list(
+          al_list(al_sym("var"), al_head(ui)),
+          al_list(al_sym("imm-i"), (width - int64_t{1}))
+        ),
+        sb1
+      );
+      return al_cons(al_list(al_sym("var"), al_head(ui)), xa_air_h2l_word_guard(
+        "l.ult",
+        al_list(al_list(al_sym("var"), al_head(lst)), al_list(al_sym("var"), al_head(lenr))),
+        fail,
+        src,
+        al_tail(lst)
+      ));
+    }
+  }();
+  const auto s6 = al_if(al_truthy(known_x), [&]() { return al_tail(br); }, [&]() { return xa_air_h2l_emit_fix_guard(x, fail, src, al_tail(br)); });
+  const auto xw = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(x), s6);
+  const auto raw = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.sar",
+    al_list(al_list(al_sym("var"), al_head(xw)), al_list(al_sym("imm-i"), int64_t{3})),
+    al_tail(xw)
+  );
+  const auto s7 = xa_air_h2l_word_u8set_store(
+    v,
+    al_head(br),
+    const_k,
+    al_list(al_sym("var"), al_head(raw)),
+    width,
+    al_tail(raw)
+  );
+  const auto s8 = xa_air_h2l_close_blk(
+    xa_air_h2l_jump_term(al_head(join), al_list(xa_air_v_op_arg1(v)), src),
+    s7
+  );
+  const auto s9 = xa_air_h2l_open_blk(fail, nullptr, al_list("cold"), s8);
+  const auto ret = xa_air_h2l_emit_fresh("val", "call.rt", args, s9);
+  const auto s10 = xa_air_h2l_close_blk(
+    xa_air_h2l_jump_term(al_head(join), al_list(al_head(ret)), src),
+    al_tail(ret)
+  );
+  return xa_air_h2l_open_blk(al_head(join), al_list(al_list(dst, "val", nullptr)), nullptr, s10);
 }
 

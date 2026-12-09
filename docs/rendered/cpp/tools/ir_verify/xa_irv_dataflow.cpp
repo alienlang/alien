@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 124 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -398,6 +398,13 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -489,6 +496,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] XaiFpMap xav_fpm_catch_changed(XaiFpMap fpm);
 [[nodiscard]] XaiFpMap xav_fpm_catch_changed_loop(XaiFpMap fpm, int64_t r);
 [[nodiscard]] bool xav_fpm_bare_p(XaiFpMap fpm);
+[[nodiscard]] AlVal xav_us_revapp(auto acc, auto tail);
 [[nodiscard]] bool xav_us_hit_p(auto u, int64_t a, int64_t b);
 [[nodiscard]] int64_t xav_us_first_hit(auto u, int64_t a, int64_t b);
 [[nodiscard]] AlVal xav_us_union_loop(auto u, auto v);
@@ -1189,11 +1197,380 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
-/// no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+/// True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+/// provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 [[nodiscard]] bool xav_fpm_bare_p(XaiFpMap fpm) {
   const auto n = al_len(fpm);
-  return ((n == int64_t{0}) || ((n == int64_t{1}) && al_has(fpm, int64_t{40})));
+  return ((n == int64_t{0}) ||
+    (n == al_fx_add((al_has(fpm, int64_t{40}) ? int64_t{1} : int64_t{0}), (al_has(fpm, int64_t{41}) ? int64_t{1} : int64_t{0}))));
+}
+
+/// Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+[[nodiscard]] AlVal xav_fpm_hp(XaiFpMap fpm) {
+  if (al_len(fpm) == int64_t{0}) {
+    return nullptr;
+  } else {
+    return al_map_get_or(fpm, int64_t{41}, nullptr);
+  }
+}
+
+/// `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+[[nodiscard]] XaiFpMap xav_fpm_hp_put(XaiFpMap fpm, auto hp) {
+  if (al_is_null(hp) ||
+    ((al_nth(int64_t{0}, hp) == int64_t{0}) &&
+      (al_nth(int64_t{1}, hp) == int64_t{0}) &&
+      (al_nth(int64_t{2}, hp) == int64_t{0}) &&
+      (al_nth(int64_t{3}, hp) == int64_t{0}) &&
+      al_is_null(al_nth(int64_t{4}, hp)))) {
+    if (al_has(fpm, int64_t{41})) {
+      return al_del(fpm, int64_t{41});
+    } else {
+      return fpm;
+    }
+  } else {
+    return al_put(fpm, int64_t{41}, hp);
+  }
+}
+
+/// Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+// local
+[[nodiscard]] int64_t xav_hp_pre_get(auto pre, int64_t r) {
+  if (al_is_null(pre)) {
+    return int64_t{-1};
+  } else if (al_head(al_head(pre)) == r) {
+    return al_tail(al_head(pre));
+  } else if (al_head(al_head(pre)) > r) {
+    return int64_t{-1};
+  } else {
+    return xav_hp_pre_get(al_tail(pre), r);
+  }
+}
+
+/// Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+// local
+[[nodiscard]] AlVal xav_hp_pre_put(auto pre, int64_t r, int64_t d, auto acc) {
+  if (al_is_null(pre)) {
+    return xav_us_revapp(acc, al_list(al_cons(r, d)));
+  } else if (al_head(al_head(pre)) == r) {
+    return xav_us_revapp(acc, al_cons(al_cons(r, d), al_tail(pre)));
+  } else if (al_head(al_head(pre)) > r) {
+    return xav_us_revapp(acc, al_cons(al_cons(r, d), pre));
+  } else {
+    return xav_hp_pre_put(al_tail(pre), r, d, al_cons(al_head(pre), acc));
+  }
+}
+
+/// Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+// local
+[[nodiscard]] AlVal xav_hp_pre_del_mask(auto pre, int64_t wmask, auto acc) {
+  if (al_is_null(pre)) {
+    return xav_us_revapp(acc, nullptr);
+  } else if (!((wmask & xav_bit(al_head(al_head(pre)))) == int64_t{0})) {
+    return xav_hp_pre_del_mask(al_tail(pre), wmask, acc);
+  } else {
+    return xav_hp_pre_del_mask(al_tail(pre), wmask, al_cons(al_head(pre), acc));
+  }
+}
+
+/// Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+// local
+[[nodiscard]] AlVal xav_hp_pre_inter(auto a, auto b, auto acc) {
+  if (al_is_null(a) || al_is_null(b)) {
+    return xav_us_revapp(acc, nullptr);
+  } else if (al_head(al_head(a)) < al_head(al_head(b))) {
+    return xav_hp_pre_inter(al_tail(a), b, acc);
+  } else if (al_head(al_head(a)) > al_head(al_head(b))) {
+    return xav_hp_pre_inter(a, al_tail(b), acc);
+  } else if (al_tail(al_head(a)) == al_tail(al_head(b))) {
+    return xav_hp_pre_inter(al_tail(a), al_tail(b), al_cons(al_head(a), acc));
+  } else {
+    return xav_hp_pre_inter(al_tail(a), al_tail(b), acc);
+  }
+}
+
+/// Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+[[nodiscard]] AlVal xav_hp_join(auto a, auto b) {
+  if (al_is_null(a) || al_is_null(b)) {
+    return nullptr;
+  } else if (al_equal(a, b)) {
+    return a;
+  } else {
+    const auto r1 = al_nth(int64_t{0}, a);
+    const auto r2 = al_nth(int64_t{0}, b);
+    const auto g1 = al_nth(int64_t{1}, a);
+    const auto g2 = al_nth(int64_t{1}, b);
+    const auto k1 = al_nth(int64_t{2}, a);
+    const auto k2 = al_nth(int64_t{2}, b);
+    const auto rem = al_if((r1 < r2), [&]() { return r1; }, [&]() { return r2; });
+    const auto g = al_if((g1 < g2), [&]() { return g1; }, [&]() { return g2; });
+    const auto rk = al_if((k1 == k2), [&]() { return k1; }, [&]() { return int64_t{0}; });
+    const auto hc = (al_nth(int64_t{3}, a) & al_nth(int64_t{3}, b));
+    const auto pre = xav_hp_pre_inter(al_nth(int64_t{4}, a), al_nth(int64_t{4}, b), nullptr);
+    if ((rem == int64_t{0}) &&
+      (g == int64_t{0}) &&
+      (rk == int64_t{0}) &&
+      (hc == int64_t{0}) &&
+      al_is_null(pre)) {
+      return nullptr;
+    } else {
+      return al_list(rem, g, rk, hc, pre);
+    }
+  }
+}
+
+/// True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+/// (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+[[nodiscard]] bool xav_amir_hp_r12_ok_p(std::vector<AlVal> ins, XaiFpMap fpm, int64_t r12b) {
+  const auto op = al_head(ins);
+  const auto hp = xav_fpm_hp(fpm);
+  const auto rem = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{0}, hp); });
+  const auto grant = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{1}, hp); });
+  const auto hc = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{3}, hp); });
+  if ((op == int64_t{11}) && (xav_i1(ins) == int64_t{12})) {
+    const auto step = xav_i2(ins);
+    return (al_truthy(fixnump(step)) &&
+      (step > int64_t{0}) &&
+      ((step & int64_t{7}) == int64_t{0}) &&
+      (step <= rem));
+  } else if ((op == int64_t{14}) && (xav_i1(ins) == int64_t{12})) {
+    const auto base = xav_i2(ins);
+    const auto step = xav_i3(ins);
+    return (al_truthy(fixnump(step)) &&
+      (step > int64_t{0}) &&
+      ((step & int64_t{7}) == int64_t{0}) &&
+      (((base == int64_t{0}) && (grant > int64_t{0}) && (step <= grant)) ||
+        ((base == int64_t{12}) && (step <= rem))));
+  } else if ((op == int64_t{1}) && (xav_i1(ins) == int64_t{12})) {
+    const auto src = xav_i2(ins);
+    return (al_truthy(fixnump(src)) &&
+      (src >= int64_t{0}) &&
+      (src < int64_t{16}) &&
+      (!((r12b & xav_bit(src)) == int64_t{0})) &&
+      (!((hc & xav_bit(src)) == int64_t{0})));
+  } else {
+    return false;
+  }
+}
+
+/// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+[[nodiscard]] XaiFpMap xav_amir_hp_step(std::vector<AlVal> ins, int64_t op, int64_t wmask, bool r12_borrowed_p, XaiFpMap fpm, XaiFpMap fpm_out) {
+  if (r12_borrowed_p) {
+    return xav_fpm_hp_put(fpm_out, nullptr);
+  } else {
+    const auto hp = xav_fpm_hp(fpm);
+    const auto rem = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{0}, hp); });
+    const auto grant = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{1}, hp); });
+    const auto rk = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{2}, hp); });
+    const auto hc = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{3}, hp); });
+    const auto pre = al_if(al_is_null(hp), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{4}, hp); });
+    const auto rk1 = [&]() -> AlVal {
+      if ((op == int64_t{4}) && (xav_i1(ins) == int64_t{7})) {
+        const auto k = xav_i2(ins);
+        if (al_truthy(fixnump(k)) && (k > int64_t{0}) && ((k & int64_t{7}) == int64_t{0})) {
+          return k;
+        } else {
+          return int64_t{0};
+        }
+      } else if (!((wmask & int64_t{128}) == int64_t{0})) {
+        return int64_t{0};
+      } else {
+        return rk;
+      }
+    }();
+    if (!((wmask & int64_t{8192}) == int64_t{0})) {
+      return xav_fpm_hp_put(fpm_out, al_list(int64_t{0}, int64_t{0}, rk1, int64_t{0}, nullptr));
+    } else if (!((wmask & int64_t{4096}) == int64_t{0})) {
+      const auto rem1 = [&]() -> AlVal {
+        if ((op == int64_t{11}) &&
+          (xav_i1(ins) == int64_t{12}) &&
+          al_truthy(fixnump(xav_i2(ins))) &&
+          (rem >= xav_i2(ins))) {
+          return al_fx_sub(rem, xav_i2(ins));
+        } else if ((op == int64_t{14}) &&
+          (xav_i1(ins) == int64_t{12}) &&
+          (xav_i2(ins) == int64_t{0}) &&
+          al_truthy(fixnump(xav_i3(ins))) &&
+          (grant >= xav_i3(ins))) {
+          return al_fx_sub(grant, xav_i3(ins));
+        } else if ((op == int64_t{14}) &&
+          (xav_i1(ins) == int64_t{12}) &&
+          (xav_i2(ins) == int64_t{12}) &&
+          al_truthy(fixnump(xav_i3(ins))) &&
+          (rem >= xav_i3(ins))) {
+          return al_fx_sub(rem, xav_i3(ins));
+        } else {
+          return int64_t{0};
+        }
+      }();
+      return xav_fpm_hp_put(fpm_out, al_list(rem1, int64_t{0}, rk1, int64_t{0}, nullptr));
+    } else {
+      const auto grant1 = al_if(((wmask & int64_t{1}) == int64_t{0}), [&]() { return grant; }, [&]() { return int64_t{0}; });
+      const auto hc1 = (hc & ((wmask ^ int64_t{65535}) & int64_t{65535}));
+      const auto pre0 = al_if(al_is_null(pre), [&]() { return nullptr; }, [&]() { return xav_hp_pre_del_mask(pre, wmask, nullptr); });
+      const auto pre1 = [&]() -> AlVal {
+        if ((op == int64_t{14}) &&
+          (!(xav_i1(ins) == int64_t{12})) &&
+          al_truthy(fixnump(xav_i3(ins))) &&
+          (xav_i3(ins) > int64_t{0}) &&
+          ((xav_i3(ins) & int64_t{7}) == int64_t{0})) {
+          const auto b = xav_i2(ins);
+          if (b == int64_t{12}) {
+            return xav_hp_pre_put(pre0, xav_i1(ins), xav_i3(ins), nullptr);
+          } else if (xav_hp_pre_get(pre, b) >= int64_t{0}) {
+            return xav_hp_pre_put(
+              pre0,
+              xav_i1(ins),
+              al_fx_add(xav_hp_pre_get(pre, b), xav_i3(ins)),
+              nullptr
+            );
+          } else {
+            return pre0;
+          }
+        } else if ((op == int64_t{11}) &&
+          (!(xav_i1(ins) == int64_t{12})) &&
+          al_truthy(fixnump(xav_i2(ins))) &&
+          (xav_i2(ins) > int64_t{0}) &&
+          ((xav_i2(ins) & int64_t{7}) == int64_t{0}) &&
+          (xav_hp_pre_get(pre, xav_i1(ins)) >= int64_t{0})) {
+          return xav_hp_pre_put(
+            pre0,
+            xav_i1(ins),
+            al_fx_add(xav_hp_pre_get(pre, xav_i1(ins)), xav_i2(ins)),
+            nullptr
+          );
+        } else if ((op == int64_t{1}) && (!(xav_i1(ins) == int64_t{12}))) {
+          const auto s = xav_i2(ins);
+          if (s == int64_t{12}) {
+            return xav_hp_pre_put(pre0, xav_i1(ins), int64_t{0}, nullptr);
+          } else if (xav_hp_pre_get(pre, s) >= int64_t{0}) {
+            return xav_hp_pre_put(pre0, xav_i1(ins), xav_hp_pre_get(pre, s), nullptr);
+          } else {
+            return pre0;
+          }
+        } else {
+          return pre0;
+        }
+      }();
+      return xav_fpm_hp_put(fpm_out, al_list(rem, grant1, rk1, hc1, pre1));
+    }
+  }
+}
+
+/// Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+/// (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+[[nodiscard]] XaiFpMap xav_amir_hp_step_call(auto tgt, XaiFpMap fpm_in, XaiFpMap fpm_out) {
+  if (al_equal(tgt, "rt_alloc")) {
+    const auto hp = xav_fpm_hp(fpm_in);
+    const auto rk = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{2}, hp); });
+    return xav_fpm_hp_put(
+      fpm_out,
+      al_if(((rk > int64_t{0}) && (rk <= int64_t{32768})), [&]() { return al_list(int64_t{0}, rk, int64_t{0}, int64_t{0}, nullptr); }, [&]() { return nullptr; })
+    );
+  } else {
+    return xav_fpm_hp_put(fpm_out, nullptr);
+  }
+}
+
+/// Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+/// ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+[[nodiscard]] std::tuple<int64_t, int64_t, int64_t> xav_amir_hp_prove_edge(XaiInstVec imap, int64_t s, int64_t e, XaiStrIntMap l2b, int64_t fall_blk, XaiFpMap fpm) {
+  const auto hp = xav_fpm_hp(fpm);
+  if (al_is_null(hp) || al_is_null(al_nth(int64_t{4}, hp)) || (al_fx_sub(e, s) < int64_t{2})) {
+    return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+  } else {
+    const auto ins1 = al_at(imap, al_fx_sub(e, int64_t{2}));
+    const auto ins0 = al_at(imap, al_fx_sub(e, int64_t{1}));
+    const auto op1 = al_head(ins1);
+    const auto op0 = al_head(ins0);
+    if (!((op1 == int64_t{22}) && ((op0 == int64_t{5}) || (op0 == int64_t{6})))) {
+      return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+    } else {
+      const auto r1 = xav_i1(ins1);
+      const auto r2 = xav_i2(ins1);
+      const auto cc = xav_i1(ins0);
+      const auto tgt = xav_i2(ins0);
+      const auto tk = xav_lbl_key(tgt);
+      const auto tb = al_if(al_has(l2b, tk), [&]() { return al_get(l2b, tk); }, [&]() { return int64_t{-1}; });
+      const auto pre = al_nth(int64_t{4}, hp);
+      if (r2 == int64_t{13}) {
+        const auto d = xav_hp_pre_get(pre, r1);
+        if (d <= int64_t{0}) {
+          return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+        } else if (al_equal(cc, "a") &&
+          (al_truthy(xav_trap_label_p(tgt)) || ((tb >= int64_t{0}) && (!(tb == fall_blk))))) {
+          return std::make_tuple(fall_blk, r1, d);
+        } else if (al_equal(cc, "be") && (tb >= int64_t{0}) && (!(tb == fall_blk))) {
+          return std::make_tuple(tb, r1, d);
+        } else {
+          return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+        }
+      } else if (r1 == int64_t{13}) {
+        const auto d = xav_hp_pre_get(pre, r2);
+        if (d <= int64_t{0}) {
+          return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+        } else if (al_equal(cc, "b") &&
+          (al_truthy(xav_trap_label_p(tgt)) || ((tb >= int64_t{0}) && (!(tb == fall_blk))))) {
+          return std::make_tuple(fall_blk, r2, d);
+        } else if (al_equal(cc, "ae") && (tb >= int64_t{0}) && (!(tb == fall_blk))) {
+          return std::make_tuple(tb, r2, d);
+        } else {
+          return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+        }
+      } else {
+        return std::make_tuple(int64_t{-1}, int64_t{-1}, int64_t{0});
+      }
+    }
+  }
+}
+
+/// Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+[[nodiscard]] XaiEdgeList xav_amir_mark_hp_edges(XaiEdgeList edges, int64_t hp_blk, int64_t hp_reg, int64_t hp_d, XaiEdgeList acc) {
+  if (al_is_null(edges)) {
+    return al_reverse(acc);
+  } else {
+    const auto ed = al_head(edges);
+    const auto st = al_tail(ed);
+    if (!(al_head(ed) == hp_blk)) {
+      return xav_amir_mark_hp_edges(al_tail(edges), hp_blk, hp_reg, hp_d, al_cons(ed, acc));
+    } else {
+      const auto fpm = al_at_c<10>(st);
+      const auto hp = xav_fpm_hp(fpm);
+      const auto rem = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{0}, hp); });
+      const auto grant = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{1}, hp); });
+      const auto rk = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{2}, hp); });
+      const auto hc = al_if(al_is_null(hp), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{3}, hp); });
+      const auto pre = al_if(al_is_null(hp), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{4}, hp); });
+      const auto rem1 = al_if((hp_d > rem), [&]() { return hp_d; }, [&]() { return rem; });
+      const auto hc1 = (hc | xav_bit(hp_reg));
+      const auto nfpm = xav_fpm_hp_put(fpm, al_list(rem1, grant, rk, hc1, pre));
+      const auto nst = xav_amir_st_cfi_of(
+        xav_amir_mk_st(
+          al_at_c<0>(st),
+          al_at_c<1>(st),
+          al_at_c<2>(st),
+          al_at_c<3>(st),
+          al_at_c<4>(st),
+          al_at_c<5>(st),
+          al_at_c<6>(st),
+          al_at_c<7>(st),
+          al_at_c<8>(st),
+          al_at_c<9>(st),
+          nfpm,
+          al_at_c<11>(st),
+          al_at_c<12>(st),
+          al_at_c<13>(st)
+        ),
+        st
+      );
+      return xav_amir_mark_hp_edges(
+        al_tail(edges),
+        hp_blk,
+        hp_reg,
+        hp_d,
+        al_cons(al_cons(al_head(ed), nst), acc)
+      );
+    }
+  }
 }
 
 /// The reversed range list `acc` prepended onto `tail`.
@@ -1334,6 +1711,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else if (k == int64_t{40}) {
         const auto m = xav_us_union(va, al_map_get_or(b, k, nullptr));
         if (al_equal(m, va)) {
+          return a;
+        } else {
+          return al_put(a, k, m);
+        }
+      } else if (k == int64_t{41}) {
+        const auto m = xav_hp_join(va, al_map_get_or(b, k, nullptr));
+        if (al_is_null(m)) {
+          return al_del(a, k);
+        } else if (al_equal(m, va)) {
           return a;
         } else {
           return al_put(a, k, m);
