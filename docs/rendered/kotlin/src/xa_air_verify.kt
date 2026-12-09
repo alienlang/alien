@@ -5220,7 +5220,9 @@ fun xaAirVerifyModExtOpts(mod: Any?, allowPrivP: Any?, extSigs: Any?): Any? {
         funcs,
         xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b)
     )
-    val errs = reverse(e2)
+    val abiErr = xaAirW13bVerifyAbiMod(mod)
+    val e3 = if (abiErr == null) e2 else Pair("[AIR verify] " + xaAirModName(mod).toString() + ": " + abiErr, e2)
+    val errs = reverse(e3)
     return listOf(errs == null, errs)
 }
 

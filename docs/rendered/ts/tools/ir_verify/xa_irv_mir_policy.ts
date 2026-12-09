@@ -1823,20 +1823,30 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         return 0n;
       } else if ((al_equal(nm, "rt_b_uring_open") || al_equal(nm, "rt_b_uring_close"))) {
         return 1n;
-      } else if ((al_equal(nm, "rt_b_uring_batch_pwrite_sync") || al_equal(nm, "rt_b_uring_ring_pread_u8"))) {
+      } else if ((al_equal(nm, "rt_b_uring_batch_pwrite_sync") ||
+        al_equal(nm, "rt_b_uring_ring_pread_u8") ||
+        al_equal(nm, "rt_b_u8_vec_fill"))) {
         return 4n;
-      } else if ((al_equal(nm, "rt_b_uring_ring_pwrite_sync") || al_equal(nm, "rt_b_u8_vec_copy_str_2d"))) {
+      } else if ((al_equal(nm, "rt_b_uring_ring_pwrite_sync") ||
+        al_equal(nm, "rt_b_u8_vec_copy_str_2d") ||
+        al_equal(nm, "rt_b_u8_vec_copy"))) {
         return 5n;
       } else if ((al_equal(nm, "rt_b_unix_read_line_bounded") ||
         al_equal(nm, "rt_b_unix_write_bounded") ||
         al_equal(nm, "rt_b_u8_vec_set") ||
+        al_equal(nm, "rt_b_u8_vec_set_u16") ||
+        al_equal(nm, "rt_b_u8_vec_set_u32") ||
+        al_equal(nm, "rt_b_u8_vec_set_u56") ||
         al_equal(nm, "rt_b_u8_vec_find") ||
         al_equal(nm, "rt_b_u8_vec_copy_str") ||
         al_equal(nm, "rt_b_uring_batch_pread_u8"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_unix_write") ||
         al_equal(nm, "rt_b_u8_vec_make") ||
-        al_equal(nm, "rt_b_u8_vec_ref"))) {
+        al_equal(nm, "rt_b_u8_vec_ref") ||
+        al_equal(nm, "rt_b_u8_vec_u16_at") ||
+        al_equal(nm, "rt_b_u8_vec_u32_at") ||
+        al_equal(nm, "rt_b_u8_vec_u56_at"))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_unix_listen") ||
         al_equal(nm, "rt_b_unix_accept") ||

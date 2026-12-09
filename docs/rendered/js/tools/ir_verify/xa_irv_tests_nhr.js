@@ -1,6 +1,8 @@
-// [Alien pure view (js) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 22 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 
 /**
  * Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
@@ -2920,7 +2922,236 @@ function xavPolNegS1NhrCmpCases() {
       ),
       ("xfn_s1n141@1:" + r13)
     ]
-  ], null);
+  ], xavPolNegL1L2Cases());
+}
+
+/** Build an unprivileged AIR-bound x86-64 MIR dump with one function `fname` and instruction list `insts`. */
+// local
+/** @param {string} fname @param {readonly unknown[]} insts @returns {readonly unknown[]} */
+function xavPolAirBoundDump(fname, insts) {
+  return [
+    sym("xa-air-mir-dump-v2"),
+    "l2-neg",
+    null,
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        stringToSymbol(fname),
+        [[sym("a"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
+        [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a")]]
+      ]
+    ],
+    [[fname, 0n, 16n, true, insts, null, [sym("ev"), 1n]]]
+  ];
+}
+
+/** L1-Opus (x86-64 r12 nursery headroom) and L2-Opus (D4a privileged ops in unprivileged AIR-bound MIR in default mode). */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegL1L2Cases() {
+  return append(
+    xavPolBothTiers([
+      [
+        "l1-neg-x64-r12-del-limit-check",
+        null,
+        xavPolDump(
+          "xfn_l1n1",
+          0n,
+          [
+            [0n, "xfn_l1n1"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [1n, 0n, 12n],
+            [11n, 12n, 16n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ),
+        "xfn_l1n1@6: unauthorized write to nursery pointer r12"
+      ],
+      [
+        "l1-neg-x64-r12-over-bump",
+        null,
+        xavPolDump(
+          "xfn_l1n2",
+          0n,
+          [
+            [0n, "xfn_l1n2"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [14n, 11n, 12n, 16n],
+            [22n, 11n, 13n],
+            [5n, "a", 9510n],
+            [1n, 0n, 12n],
+            [11n, 12n, 24n],
+            [0n, 9510n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ),
+        "xfn_l1n2@9: unauthorized write to nursery pointer r12"
+      ],
+      [
+        "l1-neg-x64-r12-under-rt-alloc",
+        null,
+        xavPolDump(
+          "xfn_l1n3",
+          0n,
+          [
+            [0n, "xfn_l1n3"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [14n, 11n, 12n, 48n],
+            [22n, 11n, 13n],
+            [5n, "a", 9520n],
+            [1n, 0n, 12n],
+            [11n, 12n, 16n],
+            [0n, 9521n],
+            [1n, 0n, 12n],
+            [11n, 12n, 32n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n],
+            [0n, 9520n],
+            [4n, 7n, 24n],
+            [9n, "rt_alloc"],
+            [14n, 12n, 0n, 16n],
+            [7n, 9521n]
+          ]
+        ),
+        "xfn_l1n3@12: unauthorized write to nursery pointer r12"
+      ],
+      [
+        "l1-neg-x64-r12-under-rt-alloc-rewind",
+        null,
+        xavPolDump(
+          "xfn_l1n4",
+          0n,
+          [
+            [0n, "xfn_l1n4"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [4n, 7n, 16n],
+            [9n, "rt_alloc"],
+            [14n, 12n, 0n, 24n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ),
+        "xfn_l1n4@7: unauthorized write to nursery pointer r12"
+      ],
+      [
+        "l1-neg-x64-r12-mov-unchecked",
+        null,
+        xavPolDump(
+          "xfn_l1n5",
+          0n,
+          [
+            [0n, "xfn_l1n5"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [14n, 11n, 12n, 16n],
+            [1n, 0n, 12n],
+            [1n, 12n, 11n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ),
+        "xfn_l1n5@7: unauthorized write to nursery pointer r12"
+      ],
+      [
+        "l1-neg-x64-r12-large-rt-alloc-g2",
+        null,
+        xavPolDump(
+          "xfn_l1n6",
+          0n,
+          [
+            [0n, "xfn_l1n6"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [4n, 7n, 1048576n],
+            [9n, "rt_alloc"],
+            [14n, 12n, 0n, 8n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ),
+        "xfn_l1n6@7: unauthorized write to nursery pointer r12"
+      ],
+      [
+        "l1-neg-x64-r12-large-rt-alloc-g3",
+        null,
+        xavPolDump(
+          "xfn_l1n7",
+          0n,
+          [
+            [0n, "xfn_l1n7"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [4n, 7n, 1048576n],
+            [9n, "rt_alloc"],
+            [14n, 12n, 0n, 8n],
+            [11n, 12n, 1048568n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ),
+        "xfn_l1n7@7: unauthorized write to nursery pointer r12"
+      ]
+    ], null),
+    [
+      [
+        "l2-neg-x64-unpriv-air-in",
+        null,
+        xavPolAirBoundDump("xfn_l2n1", [[0n, "xfn_l2n1"], [227n], [4n, 0n, 7n], [21n]]),
+        "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227"
+      ],
+      [
+        "l2-neg-x64-unpriv-air-wrmsr",
+        null,
+        xavPolAirBoundDump("xfn_l2n2", [[0n, "xfn_l2n2"], [234n], [4n, 0n, 7n], [21n]]),
+        "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234"
+      ],
+      [
+        "l2-neg-x64-unpriv-air-hlt-dead",
+        null,
+        xavPolAirBoundDump("xfn_l2n3", [[0n, "xfn_l2n3"], [4n, 0n, 7n], [21n], [237n]]),
+        "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
+      ]
+    ]
+  );
 }
 
 /**
@@ -3074,6 +3305,38 @@ function xavPolPosS1NhrFphdrCases() {
           [19n, 5n],
           [4n, 0n, 7n],
           [21n]
+        ]
+      )
+    ],
+    [
+      "l1-pos-x64-r12-batch-headroom",
+      true,
+      xavPolDump(
+        "xfn_l1p1",
+        0n,
+        [
+          [0n, "xfn_l1p1"],
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 8n],
+          [14n, 11n, 12n, 48n],
+          [22n, 11n, 13n],
+          [5n, "a", 9530n],
+          [1n, 0n, 12n],
+          [11n, 12n, 16n],
+          [0n, 9531n],
+          [1n, 0n, 12n],
+          [11n, 12n, 32n],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n],
+          [0n, 9530n],
+          [4n, 7n, 48n],
+          [9n, "rt_alloc"],
+          [14n, 12n, 0n, 16n],
+          [7n, 9531n]
         ]
       )
     ]

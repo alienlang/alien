@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 22 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -3202,7 +3205,251 @@ func xavPolNegS1NhrCmpCases() []any {
 				alCat("xfn_s1n141@1:", r13),
 			},
 		},
+		xavPolNegL1L2Cases(),
+	)
+}
+
+// Build an unprivileged AIR-bound x86-64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+func xavPolAirBoundDump(fname string, insts []any) []any {
+	return []any{
+		alSym("xa-air-mir-dump-v2"),
+		"l2-neg",
 		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+				[]any{
+					alSym("block"),
+					alSym("b0"),
+					[]any{[]any{alSym("a"), alSym("val")}},
+					[]any{alSym("ret"), alSym("a")},
+				},
+			},
+		},
+		[]any{[]any{fname, 0, 16, true, insts, nil, []any{alSym("ev"), 1}}},
+	}
+}
+
+// L1-Opus (x86-64 r12 nursery headroom) and L2-Opus (D4a privileged ops in unprivileged AIR-bound MIR in default mode).
+// local
+func xavPolNegL1L2Cases() []any {
+	return append(
+		xavPolBothTiers(
+			[]any{
+				[]any{
+					"l1-neg-x64-r12-del-limit-check",
+					nil,
+					xavPolDump(
+						"xfn_l1n1",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n1"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{1, 0, 12},
+							[]any{11, 12, 16},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					"xfn_l1n1@6: unauthorized write to nursery pointer r12",
+				},
+				[]any{
+					"l1-neg-x64-r12-over-bump",
+					nil,
+					xavPolDump(
+						"xfn_l1n2",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n2"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{14, 11, 12, 16},
+							[]any{22, 11, 13},
+							[]any{5, "a", 9510},
+							[]any{1, 0, 12},
+							[]any{11, 12, 24},
+							[]any{0, 9510},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					"xfn_l1n2@9: unauthorized write to nursery pointer r12",
+				},
+				[]any{
+					"l1-neg-x64-r12-under-rt-alloc",
+					nil,
+					xavPolDump(
+						"xfn_l1n3",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n3"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{14, 11, 12, 48},
+							[]any{22, 11, 13},
+							[]any{5, "a", 9520},
+							[]any{1, 0, 12},
+							[]any{11, 12, 16},
+							[]any{0, 9521},
+							[]any{1, 0, 12},
+							[]any{11, 12, 32},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+							[]any{0, 9520},
+							[]any{4, 7, 24},
+							[]any{9, "rt_alloc"},
+							[]any{14, 12, 0, 16},
+							[]any{7, 9521},
+						},
+					),
+					"xfn_l1n3@12: unauthorized write to nursery pointer r12",
+				},
+				[]any{
+					"l1-neg-x64-r12-under-rt-alloc-rewind",
+					nil,
+					xavPolDump(
+						"xfn_l1n4",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n4"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{4, 7, 16},
+							[]any{9, "rt_alloc"},
+							[]any{14, 12, 0, 24},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					"xfn_l1n4@7: unauthorized write to nursery pointer r12",
+				},
+				[]any{
+					"l1-neg-x64-r12-mov-unchecked",
+					nil,
+					xavPolDump(
+						"xfn_l1n5",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n5"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{14, 11, 12, 16},
+							[]any{1, 0, 12},
+							[]any{1, 12, 11},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					"xfn_l1n5@7: unauthorized write to nursery pointer r12",
+				},
+				[]any{
+					"l1-neg-x64-r12-large-rt-alloc-g2",
+					nil,
+					xavPolDump(
+						"xfn_l1n6",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n6"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{4, 7, 1048576},
+							[]any{9, "rt_alloc"},
+							[]any{14, 12, 0, 8},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					"xfn_l1n6@7: unauthorized write to nursery pointer r12",
+				},
+				[]any{
+					"l1-neg-x64-r12-large-rt-alloc-g3",
+					nil,
+					xavPolDump(
+						"xfn_l1n7",
+						0,
+						[]any{
+							[]any{0, "xfn_l1n7"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{4, 7, 1048576},
+							[]any{9, "rt_alloc"},
+							[]any{14, 12, 0, 8},
+							[]any{11, 12, 1048568},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					"xfn_l1n7@7: unauthorized write to nursery pointer r12",
+				},
+			},
+			nil,
+		),
+		[]any{
+			[]any{
+				"l2-neg-x64-unpriv-air-in",
+				nil,
+				xavPolAirBoundDump(
+					"xfn_l2n1",
+					[]any{[]any{0, "xfn_l2n1"}, []any{227}, []any{4, 0, 7}, []any{21}},
+				),
+				"xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227",
+			},
+			[]any{
+				"l2-neg-x64-unpriv-air-wrmsr",
+				nil,
+				xavPolAirBoundDump(
+					"xfn_l2n2",
+					[]any{[]any{0, "xfn_l2n2"}, []any{234}, []any{4, 0, 7}, []any{21}},
+				),
+				"xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234",
+			},
+			[]any{
+				"l2-neg-x64-unpriv-air-hlt-dead",
+				nil,
+				xavPolAirBoundDump(
+					"xfn_l2n3",
+					[]any{[]any{0, "xfn_l2n3"}, []any{4, 0, 7}, []any{21}, []any{237}},
+				),
+				"xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237",
+			},
+		},
 	)
 }
 
@@ -3358,6 +3605,38 @@ func xavPolPosS1NhrFphdrCases() []any {
 					[]any{19, 5},
 					[]any{4, 0, 7},
 					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"l1-pos-x64-r12-batch-headroom",
+			true,
+			xavPolDump(
+				"xfn_l1p1",
+				0,
+				[]any{
+					[]any{0, "xfn_l1p1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{14, 11, 12, 48},
+					[]any{22, 11, 13},
+					[]any{5, "a", 9530},
+					[]any{1, 0, 12},
+					[]any{11, 12, 16},
+					[]any{0, 9531},
+					[]any{1, 0, 12},
+					[]any{11, 12, 32},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 9530},
+					[]any{4, 7, 48},
+					[]any{9, "rt_alloc"},
+					[]any{14, 12, 0, 16},
+					[]any{7, 9531},
 				},
 			),
 		},

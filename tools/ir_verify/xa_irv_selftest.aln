@@ -1644,7 +1644,7 @@
     (cons "air-mir-neg-w7-allocclo-const" "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry")
     (cons "air-mir-neg-w7-entry-heap-launder" "xfn_w7c_7@5: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-funcall-argv0-alu" "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]")
-    (cons "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9@10: unverified jmp-r target r11")
+    (cons "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9@13: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-param-offset-closure" "xfn_w7c_10@7: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-env-not-guarded" "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure")
     (cons "air-mir-neg-w7-arity-word-target" "xfn_w7c_12@6: unverified jmp-r target r11")

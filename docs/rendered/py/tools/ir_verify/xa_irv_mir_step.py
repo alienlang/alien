@@ -896,18 +896,7 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                 lambda mnhr:
                     (al_bool((not (mnhr is None))) and al_bool((fn_name in mnhr)))
             )(xav_rt_tbl(rt_tbls, 5, None))) or
-            (not ((al_num_eq(op, 11) and
-                    al_num_eq(xav_i1(ins), 12) and
-                    (xav_i2(ins) > 0) and
-                    al_num_eq((xav_i2(ins) & 7), 0)) or
-                (al_num_eq(op, 14) and
-                    al_num_eq(xav_i1(ins), 12) and
-                    (not al_num_eq((amask & xav_bitm(xav_i2(ins))), 0)) and
-                    (xav_i3(ins) > 0) and
-                    al_num_eq((xav_i3(ins) & 7), 0)) or
-                (al_num_eq(op, 1) and
-                    al_num_eq(xav_i1(ins), 12) and
-                    (not al_num_eq((r12b & xav_bitm(xav_i2(ins))), 0))))))):
+            (not al_truthy(xav_amir_hp_r12_ok_p(ins, fpm, r12b))))):
         return (None, st, (fn_name + "@" + str(idx) + ": unauthorized write to nursery pointer r12"))
     elif (not al_equal(nhr_rerr, "")):
         return (None, st, nhr_rerr)
@@ -1193,6 +1182,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
         )
         fpm1 = xav_amir_link_taint_fpm(xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3), ins, op, mkind, base, disp, width, rsp, framed, rbp_saved, fpm, xav_amir_fn_t2_in_b(rt_tbls, fn_name))
         fpm1u = xav_amir_us_step(ins, op, mkind, base, disp, width, rsp, framed, fpm, fpm1)
+        fpm1h = xav_amir_hp_step(ins, op, wmask, r12_borrowed_p, fpm, fpm1u)
         nhr_seed = (
             0
             if al_num_eq(nhr_cs0, nhr_cs3)
@@ -1233,16 +1223,16 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             code_lbls
         )
         if (al_num_eq(op, 18) or al_num_eq(op, 20) or al_num_eq(op, 19)):
-            return xav_amir_step_push_pop(ins, prev_ins, st, fn_name, idx, meta_ngc, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1, fpm1u, cd1, in_mir_nhr)
+            return xav_amir_step_push_pop(ins, prev_ins, st, fn_name, idx, meta_ngc, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1, fpm1h, cd1, in_mir_nhr)
         elif ((al_num_eq(op, 1) and al_num_eq(xav_i1(ins), 5) and al_num_eq(xav_i2(ins), 4)) or
             (al_num_eq(op, 1) and al_num_eq(xav_i1(ins), 4) and al_num_eq(xav_i2(ins), 5)) or
             (al_num_eq(op, 12) and al_num_eq(xav_i1(ins), 4)) or
             (al_num_eq(op, 11) and al_num_eq(xav_i1(ins), 4))):
-            return xav_amir_step_rsp(ins, prev_ins, st, fn_name, idx, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1, fpm1u, cd1)
+            return xav_amir_step_rsp(ins, prev_ins, st, fn_name, idx, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1, fpm1h, cd1)
         elif (al_num_eq(op, 9) or al_num_eq(op, 59)):
             return xav_amir_step_call(ins, prev_ins, st, fn_name, idx, meta_ngc, rt_tbls, l2b, code_lbls, sw, f4, soffs1, am1, b1, aux1)
         else:
-            return xav_amir_step_ctl(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, l2b, code_lbls, rt_tbls, (wmask | ((65536 if al_truthy(is_jtbl_last) else 0) | (131072 if al_truthy(mv_cmov_p) else 0))), f4, soffs1, am1, b1, aux1, fpm1u, cd1, sw)
+            return xav_amir_step_ctl(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, l2b, code_lbls, rt_tbls, (wmask | ((65536 if al_truthy(is_jtbl_last) else 0) | (131072 if al_truthy(mv_cmov_p) else 0))), f4, soffs1, am1, b1, aux1, fpm1h, cd1, sw)
 
 # Prologue push-i `imm` of a framed function (rsp -8, no push-i yet). A valid `0x5A5A5A__` header starts an uncounted
 # no-heap-regs frame (fpm key 38) only in a mir-nhr function (`in-mir-nhr`, meta-ngc 0); any other `0x5A5A5A__`
@@ -1581,7 +1571,7 @@ def xav_amir_call_post_st(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str,
     naux = xav_amir_pack_aux(0, naux_fx, 0)
     nnfx0 = (nfx & keep)
     nnfx = (xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt)) if al_truthy(writes_rax) else nnfx0)
-    nfpm = (
+    nfpm0 = (
         fpm
         if al_truthy(xav_fpm_bare_p(fpm))
         else xav_amir_llbl_clr(
@@ -1589,6 +1579,7 @@ def xav_amir_call_post_st(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str,
             (0 if al_equal(tgt, "rt_tail_guard_chk") else gclr)
         )
     )
+    nfpm = xav_amir_hp_step_call(tgt, fpm, nfpm0)
     ncd = xav_amir_call_dead_cd(al_at(st, 13), tgt, gset, gclr)
     nfl_call = (
         lambda fc:
@@ -3206,11 +3197,15 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec,
                     if ((ub_blk < 0) or (al_at(desc, 18) < 0))
                     else xav_ubnd_mark_edges(ub_edges1, ub_blk, al_at(desc, 18), al_at(desc, 14), None)
                 )
-                ub_edges = (
+                ub_edges2 = (
                     ub_edges0
                     if (al_at(desc, 17) is None)
                     else xav_amir_mark_clo_edges(ub_edges0, al_at(desc, 17), None)
                 )
+                ub_edges = (
+                    lambda hp_blk, hp_reg, hp_d:
+                        (ub_edges2 if (hp_blk < 0) else xav_amir_mark_hp_edges(ub_edges2, hp_blk, hp_reg, hp_d, None))
+                )(*(xav_amir_hp_prove_edge(imap, s, e, l2b, nb1, al_at(out_st, 10))))
                 all_edges = (
                     (ub_edges if (cedges is None) else xav_append_fast(ub_edges, cedges))
                     if al_truthy(xav_fpm_bare_p(al_at(out_st, 10)))
@@ -3661,63 +3656,71 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     strict_p = xav_rt_strict_unpriv_p(rt_tbls)
                     allow_fpx = xav_rt_image_fpx_p(rt_tbls)
-                    b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext = (
+                    d4a_err = (
+                        xav_amir_check_unpriv_d4a_fns(mir_fns)
+                        if ((not al_truthy(strict_p)) and ((not (hmod is None)) or (not (lmod is None))))
+                        else None
+                    )
+                    if (not (d4a_err is None)):
+                        return (None, ("[" + str(mode) + " MIR] " + d4a_err), al_wrap((nf_h + nf_l)), 0, 0)
+                    else:
+                        b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext = (
     (None, {}, {}, {}, {}, {}, {})
     if ((mir_fns is None) or (not (dup_err is None)))
     else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p, allow_fpx])
 )
-                    fn_mvmin1 = (
-                        xav_t2_seed_raw_mv_mvmin(nth(4, form), lmod, fn_mvmin, icache)
-                        if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
-                        else fn_mvmin
-                    )
-                    mir_nhr = (
-                        xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls), icache)
-                        if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
-                        else {}
-                    )
-                    mir_ipra = (
-                        xav_amir_compute_ipra(mir_fns, mir_nhr, icache)
-                        if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
-                        else {}
-                    )
-                    dump_no_tc = (
-                        xav_amir_dump_no_tc_p(mir_fns)
-                        if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
-                        else None
-                    )
-                    tbls = [
-                        nth(0, rt_tbls),
-                        nth(1, rt_tbls),
-                        nth(2, rt_tbls),
-                        nth(3, rt_tbls),
-                        nth(4, rt_tbls),
-                        mir_nhr,
-                        strict_p,
-                        fn_amasks,
-                        fn_mvmin1,
-                        icache,
-                        env_callers,
-                        env_roots,
-                        env_ext,
-                        mir_ipra,
-                        dump_no_tc,
-                        xav_t2_in_bytes_map(nth(4, form), lmod, {})
-                    ]
-                    ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else ((None, b_err, 0, 0) if (not (b_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, 0, 0))))
-                    if (ok_m is None):
-                        return (None, (
-                            ("[" + str(mode) + " MIR] " + msg_m)
-                            if ((not (dup_err is None)) or (not (b_err is None)))
-                            else xav_amir_mir_fail_msg(mir_fns, fn_entries, tbls, code_lbls, form, lmod, str(mode), msg_m)
-                        ), al_wrap((nf_h + nf_l)), m_fns, m_insts)
-                    else:
-                        v2_p = al_equal(nth(1, xav_mir_dump_root_of(form, "x64")), 2)
-                        ok_t2, msg_t2 = xav_x64_tier2_verify_mod(nth(4, form), lmod, v2_p)
-                        if (ok_t2 is None):
-                            return (None, ("[" + str(mode) + " MIR-T2] " + msg_t2), al_wrap((nf_h + nf_l)), m_fns, m_insts)
+                        fn_mvmin1 = (
+                            xav_t2_seed_raw_mv_mvmin(nth(4, form), lmod, fn_mvmin, icache)
+                            if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                            else fn_mvmin
+                        )
+                        mir_nhr = (
+                            xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls), icache)
+                            if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                            else {}
+                        )
+                        mir_ipra = (
+                            xav_amir_compute_ipra(mir_fns, mir_nhr, icache)
+                            if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                            else {}
+                        )
+                        dump_no_tc = (
+                            xav_amir_dump_no_tc_p(mir_fns)
+                            if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                            else None
+                        )
+                        tbls = [
+                            nth(0, rt_tbls),
+                            nth(1, rt_tbls),
+                            nth(2, rt_tbls),
+                            nth(3, rt_tbls),
+                            nth(4, rt_tbls),
+                            mir_nhr,
+                            strict_p,
+                            fn_amasks,
+                            fn_mvmin1,
+                            icache,
+                            env_callers,
+                            env_roots,
+                            env_ext,
+                            mir_ipra,
+                            dump_no_tc,
+                            xav_t2_in_bytes_map(nth(4, form), lmod, {})
+                        ]
+                        ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else ((None, b_err, 0, 0) if (not (b_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, 0, 0))))
+                        if (ok_m is None):
+                            return (None, (
+                                ("[" + str(mode) + " MIR] " + msg_m)
+                                if ((not (dup_err is None)) or (not (b_err is None)))
+                                else xav_amir_mir_fail_msg(mir_fns, fn_entries, tbls, code_lbls, form, lmod, str(mode), msg_m)
+                            ), al_wrap((nf_h + nf_l)), m_fns, m_insts)
                         else:
-                            return (True, "OK", al_wrap((nf_h + nf_l)), m_fns, m_insts)
+                            v2_p = al_equal(nth(1, xav_mir_dump_root_of(form, "x64")), 2)
+                            ok_t2, msg_t2 = xav_x64_tier2_verify_mod(nth(4, form), lmod, v2_p)
+                            if (ok_t2 is None):
+                                return (None, ("[" + str(mode) + " MIR-T2] " + msg_t2), al_wrap((nf_h + nf_l)), m_fns, m_insts)
+                            else:
+                                return (True, "OK", al_wrap((nf_h + nf_l)), m_fns, m_insts)
     else:
         return (None, ("unknown AIR dump head: " + str(head(form))), 0, 0, 0)
 

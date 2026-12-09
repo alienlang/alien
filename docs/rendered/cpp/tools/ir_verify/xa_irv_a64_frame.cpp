@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 48 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -174,6 +174,30 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -396,6 +420,7 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
   } else { (void)m; (void)k; return AlMap{}; }
 }
 
+[[nodiscard]] std::tuple<bool, int64_t> xav_a64_tc_base_off(int64_t base, XaiIntIntMap tc_ptrs);
 [[nodiscard]] int64_t xav_a64_dead_bits(int64_t m);
 [[nodiscard]] std::string xav_a64_unwind_deliver_err(auto tgt, std::vector<AlVal> st);
 [[nodiscard]] std::vector<AlVal> xav_a64_hdlv_post(std::vector<AlVal> ins, std::vector<AlVal> st, std::vector<AlVal> nst);
@@ -725,6 +750,156 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
       }
     } else {
       return al_cat(fn_name, "@", al_str(idx), ": unknown D4a privileged opcode: ", al_str(op));
+    }
+  }
+}
+
+/// Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
+// local
+[[nodiscard]] std::optional<std::string> xav_a64_unpriv_d4a_insts(auto insts, std::string fn_name, int64_t idx) {
+  if (al_is_null(insts)) {
+    return std::nullopt;
+  } else {
+    const auto ins = al_head(insts);
+    if (al_is_pair(ins) && xav_a64_d4a_priv_op_p(al_head(ins))) {
+      return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction in unprivileged AIR-bound MIR: ", al_str(al_head(ins)));
+    } else {
+      return xav_a64_unpriv_d4a_insts(al_tail(insts), fn_name, al_fx_add(idx, int64_t{1}));
+    }
+  }
+}
+
+/// Reject any D4a privileged/system opcode across all AArch64 MIR entries of an unprivileged AIR-bound dump.
+[[nodiscard]] std::optional<std::string> xav_a64_check_unpriv_d4a_fns(auto mir_fns) {
+  if (al_is_null(mir_fns)) {
+    return std::nullopt;
+  } else {
+    const auto fe = al_head(mir_fns);
+    const auto e = [&]() -> AlVal {
+      if (al_is_pair(fe) && (xav_list_len(fe) >= int64_t{5}) && al_is_pair(al_nth(int64_t{4}, fe))) {
+        return xav_a64_unpriv_d4a_insts(
+          al_nth(int64_t{4}, fe),
+          al_str(al_nth(int64_t{0}, fe)),
+          int64_t{0}
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    if (!al_is_null(e)) {
+      return e;
+    } else {
+      return xav_a64_check_unpriv_d4a_fns(al_tail(mir_fns));
+    }
+  }
+}
+
+/// Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
+// local
+[[nodiscard]] std::tuple<bool, int64_t> xav_a64_tc_base_off(int64_t base, XaiIntIntMap tc_ptrs) {
+  if (base == int64_t{28}) {
+    return std::make_tuple(true, int64_t{0});
+  } else if (al_has(tc_ptrs, base)) {
+    return std::make_tuple(true, al_narrow<int64_t>(al_get(tc_ptrs, base)));
+  } else {
+    return std::make_tuple(false, int64_t{0});
+  }
+}
+
+/// Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+/// `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
+// local
+[[nodiscard]] std::tuple<std::string, int64_t> xav_a64_check_reserved_writes(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t wmask, bool strict_p, std::string fn_name, int64_t idx) {
+  const auto op = al_head(ins);
+  const auto hp_rem = al_at_c<10>(st);
+  const auto consts = al_at_c<13>(st);
+  const auto tc_ptrs = al_at_c<14>(st);
+  const auto flags = al_at_c<20>(st);
+  if (!((wmask & xav_bit(int64_t{18})) == int64_t{0})) {
+    return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden write to platform register x18"), int64_t{0});
+  } else if (!((wmask & xav_bit(int64_t{28})) == int64_t{0})) {
+    return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden modification of TC register x28"), int64_t{0});
+  } else if (!((wmask & xav_bit(int64_t{26})) == int64_t{0})) {
+    if ((!strict_p) &&
+      (al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldur-x"))) &&
+      (xav_i1(ins) == int64_t{26})) {
+      const auto [is_tc, toff] = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs);
+      if (al_truthy(is_tc) && (al_fx_add(toff, xav_i3(ins)) == int64_t{70024})) {
+        return std::make_tuple("", int64_t{0});
+      } else {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden modification of heap-limit register x26"), int64_t{0});
+      }
+    } else {
+      return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden modification of heap-limit register x26"), int64_t{0});
+    }
+  } else if (!((wmask & xav_bit(int64_t{27})) == int64_t{0})) {
+    if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
+      (xav_i1(ins) == int64_t{27}) &&
+      (xav_i2(ins) == int64_t{27})) {
+      const auto step = al_if(al_eq(op, al_sym("add-i12")), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
+      if ((step <= int64_t{0}) || (!((step & int64_t{7}) == int64_t{0}))) {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unaligned or non-positive heap pointer bump on x27"), int64_t{0});
+      } else if (step > hp_rem) {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unchecked heap pointer bump on x27 without x26 limit proof"), int64_t{0});
+      } else {
+        return std::make_tuple("", al_fx_sub(hp_rem, step));
+      }
+    } else if ((al_eq(op, al_sym("add-r")) || al_eq(op, al_sym("add-ext"))) &&
+      (xav_i1(ins) == int64_t{27}) &&
+      (xav_i2(ins) == int64_t{27}) &&
+      al_has(consts, xav_i3(ins))) {
+      const auto step = al_get(consts, xav_i3(ins));
+      if ((step > int64_t{0}) && ((step & int64_t{7}) == int64_t{0}) && (step <= hp_rem)) {
+        return std::make_tuple("", al_fx_sub(hp_rem, step));
+      } else {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unchecked heap pointer bump on x27 without x26 limit proof"), int64_t{0});
+      }
+    } else if (al_eq(op, al_sym("mov-rr")) &&
+      (xav_i1(ins) == int64_t{27}) &&
+      (xav_i2(ins) < int64_t{31}) &&
+      (!((al_at_c<9>(st) & xav_bit(xav_i2(ins))) == int64_t{0}))) {
+      return std::make_tuple("", int64_t{0});
+    } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
+      (xav_i1(ins) == int64_t{27}) &&
+      (xav_i2(ins) == int64_t{0}) &&
+      (!((flags & int64_t{1}) == int64_t{0}))) {
+      const auto step = al_if(al_eq(op, al_sym("add-i12")), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
+      if ((step > int64_t{0}) && ((step & int64_t{7}) == int64_t{0}) && (step <= hp_rem)) {
+        return std::make_tuple("", al_fx_sub(hp_rem, step));
+      } else {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unaligned or unchecked batch bump on x27 after rt_alloc"), int64_t{0});
+      }
+    } else if (al_eq(op, al_sym("add-r")) &&
+      (xav_i1(ins) == int64_t{27}) &&
+      (xav_i2(ins) == int64_t{0}) &&
+      (!((flags & int64_t{1}) == int64_t{0})) &&
+      al_has(consts, xav_i3(ins))) {
+      const auto step = al_get(consts, xav_i3(ins));
+      if ((step > int64_t{0}) && ((step & int64_t{7}) == int64_t{0}) && (step <= hp_rem)) {
+        return std::make_tuple("", al_fx_sub(hp_rem, step));
+      } else {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unaligned or unchecked batch bump on x27 after rt_alloc"), int64_t{0});
+      }
+    } else if ((!strict_p) &&
+      (al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldur-x"))) &&
+      (xav_i1(ins) == int64_t{27})) {
+      const auto [is_tc, toff] = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs);
+      if (al_truthy(is_tc) && (al_fx_add(toff, xav_i3(ins)) == int64_t{70016})) {
+        return std::make_tuple("", int64_t{0});
+      } else {
+        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": corrupted heap pointer x27"), int64_t{0});
+      }
+    } else {
+      return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": corrupted heap pointer x27"), int64_t{0});
+    }
+  } else {
+    if (al_eq(op, al_sym("bl")) && al_equal(xav_i1(ins), "rt_alloc")) {
+      const auto k = al_if(al_has(consts, int64_t{0}), [&]() { return al_get(consts, int64_t{0}); }, [&]() { return int64_t{0}; });
+      return std::make_tuple("", al_if(((k > int64_t{0}) && (k <= int64_t{32768}) && ((k & int64_t{7}) == int64_t{0})), [&]() { return k; }, [&]() { return int64_t{0}; }));
+    } else if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
+      return std::make_tuple("", int64_t{0});
+    } else {
+      return std::make_tuple("", hp_rem);
     }
   }
 }

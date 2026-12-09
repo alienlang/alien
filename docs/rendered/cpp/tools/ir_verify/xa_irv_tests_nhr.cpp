@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 22 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -17,6 +17,14 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -63,6 +71,7 @@ struct AlVal {
   operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
   explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
   operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
   template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
   template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
   template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
@@ -157,6 +166,7 @@ struct AlPair {
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
 
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
@@ -265,6 +275,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_l1_l2_cases();
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -3751,8 +3763,274 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_cat("xfn_s1n141@1:", r13)
       ),
     },
-    {}
+    xav_pol_neg_l1_l2_cases()
   );
+}
+
+/// Build an unprivileged AIR-bound x86-64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_air_bound_dump(std::string fname, std::vector<AlVal> insts) {
+  return std::vector<AlVal>{
+    al_sym("xa-air-mir-dump-v2"),
+    "l2-neg",
+    nullptr,
+    al_list(
+      al_sym("air-module"),
+      al_sym("m"),
+      al_list(
+        al_sym("func"),
+        al_sym(fname),
+        sexp(sexp(al_sym("a"), al_sym("val"))),
+        al_sym("->"),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard")),
+        sexp(
+          al_sym("block"),
+          al_sym("b0"),
+          sexp(sexp(al_sym("a"), al_sym("val"))),
+          sexp(al_sym("ret"), al_sym("a"))
+        )
+      )
+    ),
+    al_list(
+      al_list(
+        fname,
+        int64_t{0},
+        int64_t{16},
+        true,
+        insts,
+        nullptr,
+        sexp(al_sym("ev"), int64_t{1})
+      )
+    ),
+  };
+}
+
+/// L1-Opus (x86-64 r12 nursery headroom) and L2-Opus (D4a privileged ops in unprivileged AIR-bound MIR in default mode).
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_l1_l2_cases() {
+  return al_append(xav_pol_both_tiers(
+    std::vector<AlVal>{
+      al_list(
+        "l1-neg-x64-r12-del-limit-check",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n1",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n1"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+            sexp(int64_t{11}, int64_t{12}, int64_t{16}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21})
+          )
+        ),
+        "xfn_l1n1@6: unauthorized write to nursery pointer r12"
+      ),
+      al_list(
+        "l1-neg-x64-r12-over-bump",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n2",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n2"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{14}, int64_t{11}, int64_t{12}, int64_t{16}),
+            sexp(int64_t{22}, int64_t{11}, int64_t{13}),
+            sexp(int64_t{5}, "a", int64_t{9510}),
+            sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+            sexp(int64_t{11}, int64_t{12}, int64_t{24}),
+            sexp(int64_t{0}, int64_t{9510}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21})
+          )
+        ),
+        "xfn_l1n2@9: unauthorized write to nursery pointer r12"
+      ),
+      al_list(
+        "l1-neg-x64-r12-under-rt-alloc",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n3",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n3"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{14}, int64_t{11}, int64_t{12}, int64_t{48}),
+            sexp(int64_t{22}, int64_t{11}, int64_t{13}),
+            sexp(int64_t{5}, "a", int64_t{9520}),
+            sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+            sexp(int64_t{11}, int64_t{12}, int64_t{16}),
+            sexp(int64_t{0}, int64_t{9521}),
+            sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+            sexp(int64_t{11}, int64_t{12}, int64_t{32}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21}),
+            sexp(int64_t{0}, int64_t{9520}),
+            sexp(int64_t{4}, int64_t{7}, int64_t{24}),
+            sexp(int64_t{9}, "rt_alloc"),
+            sexp(int64_t{14}, int64_t{12}, int64_t{0}, int64_t{16}),
+            sexp(int64_t{7}, int64_t{9521})
+          )
+        ),
+        "xfn_l1n3@12: unauthorized write to nursery pointer r12"
+      ),
+      al_list(
+        "l1-neg-x64-r12-under-rt-alloc-rewind",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n4",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n4"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{4}, int64_t{7}, int64_t{16}),
+            sexp(int64_t{9}, "rt_alloc"),
+            sexp(int64_t{14}, int64_t{12}, int64_t{0}, int64_t{24}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21})
+          )
+        ),
+        "xfn_l1n4@7: unauthorized write to nursery pointer r12"
+      ),
+      al_list(
+        "l1-neg-x64-r12-mov-unchecked",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n5",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n5"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{14}, int64_t{11}, int64_t{12}, int64_t{16}),
+            sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+            sexp(int64_t{1}, int64_t{12}, int64_t{11}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21})
+          )
+        ),
+        "xfn_l1n5@7: unauthorized write to nursery pointer r12"
+      ),
+      al_list(
+        "l1-neg-x64-r12-large-rt-alloc-g2",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n6",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n6"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{4}, int64_t{7}, int64_t{1048576}),
+            sexp(int64_t{9}, "rt_alloc"),
+            sexp(int64_t{14}, int64_t{12}, int64_t{0}, int64_t{8}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21})
+          )
+        ),
+        "xfn_l1n6@7: unauthorized write to nursery pointer r12"
+      ),
+      al_list(
+        "l1-neg-x64-r12-large-rt-alloc-g3",
+        nullptr,
+        xav_pol_dump(
+          "xfn_l1n7",
+          int64_t{0},
+          sexp(
+            sexp(int64_t{0}, "xfn_l1n7"),
+            sexp(int64_t{18}, int64_t{5}),
+            sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+            sexp(int64_t{20}, int64_t{0}),
+            sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+            sexp(int64_t{4}, int64_t{7}, int64_t{1048576}),
+            sexp(int64_t{9}, "rt_alloc"),
+            sexp(int64_t{14}, int64_t{12}, int64_t{0}, int64_t{8}),
+            sexp(int64_t{11}, int64_t{12}, int64_t{1048568}),
+            sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+            sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+            sexp(int64_t{19}, int64_t{5}),
+            sexp(int64_t{21})
+          )
+        ),
+        "xfn_l1n7@7: unauthorized write to nursery pointer r12"
+      ),
+    },
+    {}
+  ), al_list(
+    al_list(
+      "l2-neg-x64-unpriv-air-in",
+      nullptr,
+      xav_pol_air_bound_dump(
+        "xfn_l2n1",
+        sexp(
+          sexp(int64_t{0}, "xfn_l2n1"),
+          sexp(int64_t{227}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227"
+    ),
+    al_list(
+      "l2-neg-x64-unpriv-air-wrmsr",
+      nullptr,
+      xav_pol_air_bound_dump(
+        "xfn_l2n2",
+        sexp(
+          sexp(int64_t{0}, "xfn_l2n2"),
+          sexp(int64_t{234}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234"
+    ),
+    al_list(
+      "l2-neg-x64-unpriv-air-hlt-dead",
+      nullptr,
+      xav_pol_air_bound_dump(
+        "xfn_l2n3",
+        sexp(
+          sexp(int64_t{0}, "xfn_l2n3"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{237})
+        )
+      ),
+      "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
+    )
+  ));
 }
 
 /// Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's
@@ -3910,6 +4188,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(int64_t{19}, int64_t{5}),
           sexp(int64_t{4}, int64_t{0}, int64_t{7}),
           sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "l1-pos-x64-r12-batch-headroom",
+      true,
+      xav_pol_dump(
+        "xfn_l1p1",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_l1p1"),
+          sexp(int64_t{18}, int64_t{5}),
+          sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+          sexp(int64_t{20}, int64_t{0}),
+          sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+          sexp(int64_t{14}, int64_t{11}, int64_t{12}, int64_t{48}),
+          sexp(int64_t{22}, int64_t{11}, int64_t{13}),
+          sexp(int64_t{5}, "a", int64_t{9530}),
+          sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+          sexp(int64_t{11}, int64_t{12}, int64_t{16}),
+          sexp(int64_t{0}, int64_t{9531}),
+          sexp(int64_t{1}, int64_t{0}, int64_t{12}),
+          sexp(int64_t{11}, int64_t{12}, int64_t{32}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+          sexp(int64_t{19}, int64_t{5}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, int64_t{9530}),
+          sexp(int64_t{4}, int64_t{7}, int64_t{48}),
+          sexp(int64_t{9}, "rt_alloc"),
+          sexp(int64_t{14}, int64_t{12}, int64_t{0}, int64_t{16}),
+          sexp(int64_t{7}, int64_t{9531})
         )
       )
     ),
