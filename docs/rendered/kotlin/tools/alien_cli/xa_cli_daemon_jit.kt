@@ -927,7 +927,7 @@ fun xacUnsupportedSecFlagsErr(opts: XacOpts, mode: String): Any? {
     }
 }
 
-// Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
 // XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 fun xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: String): Any? {
     val secErr = xacUnsupportedSecFlagsErr(opts, mode)
@@ -935,14 +935,14 @@ fun xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: String): Any? {
         secErr != null -> {
             return secErr
         }
-        opts["no-typecheck"] != null -> {
-            return mode + " does not support --no-typecheck"
+        (opts["o2"] != null && xacA64TargetP(opts) != null) -> {
+            return mode + " does not support -O2 for aarch64-linux yet"
         }
-        opts["strict-types"] != null -> {
-            return mode + " does not support --strict-types"
+        (opts["acr"] != null && xacA64TargetP(opts) != null) -> {
+            return mode + " does not support --acr for aarch64-linux yet"
         }
-        opts["o2"] != null -> {
-            return mode + " does not support -O2"
+        (opts["acr"] != null && opts["acr-rt-qos"] != null) -> {
+            return mode + " does not support --acr-rt-qos"
         }
         opts["shake"] != null -> {
             return mode + " does not support --shake"

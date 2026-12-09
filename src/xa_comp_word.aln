@@ -50,6 +50,8 @@
     ((equal name "bytes-keccak-f1600") (list 1 "rt_b_bytes_keccak_f1600" "rt_clo_bytes_keccak_f1600"))
     ((equal name "bytes-sha512") (list 1 "rt_b_bytes_sha512" "rt_clo_bytes_sha512"))
     ((equal name "bytes-sha384") (list 1 "rt_b_bytes_sha384" "rt_clo_bytes_sha384"))
+    ((equal name "bytes-sha1") (list 1 "rt_b_bytes_sha1" "rt_clo_bytes_sha1"))
+    ((equal name "bytes-hmac-sha1") (list 2 "rt_b_bytes_hmac_sha1" "rt_clo_bytes_hmac_sha1"))
     ((equal name "bytes-blake2b") (list 3 "rt_b_bytes_blake2b" "rt_clo_bytes_blake2b"))
     ((equal name "bytes-blake2b-param") (list 5 "rt_b_bytes_blake2b_param" "rt_clo_bytes_blake2b_param"))
     ((equal name "bytes-keccak-absorb") (list 3 "rt_b_bytes_keccak_absorb" "rt_clo_bytes_keccak_absorb"))
@@ -120,6 +122,13 @@
     ((equal hn "bytes-blake2b-param") (equal argc 5))
     (t nil)))
 
+;; The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`.
+(def xa-word-sha1-p (hn argc)
+  (cond
+    ((equal hn "bytes-sha1") (equal argc 1))
+    ((equal hn "bytes-hmac-sha1") (equal argc 2))
+    (t nil)))
+
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 ;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 ;; XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -143,6 +152,7 @@
     ((xa-word-keccak-p hn argc) "str")
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((xa-word-blake2b-p hn argc) "str")
+    ((xa-word-sha1-p hn argc) "str")
     ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")) "i64-vec")
     (t 0)))
 
@@ -162,6 +172,7 @@
     ((xa-word-keccak-p hn argc) (if (equal idx 0) "str" 1))
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((xa-word-blake2b-p hn argc) (if (equal idx 1) 1 "str"))
+    ((xa-word-sha1-p hn argc) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-ecc")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) "str") (t 1)))
@@ -200,7 +211,8 @@
                     "rt_b_bytes_aes128_gcm_seal_iv" "rt_b_bytes_aes256_gcm_seal_iv"
                     "rt_b_bytes_chacha20_poly1305_seal" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str"
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
-                    "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param"
+                    "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_b_bytes_hmac_sha1"
+                    "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param"
                     "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
      "string")
     ((or (xa-word-rt-bitop-p rtn) (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low")) "fix")
@@ -241,7 +253,8 @@
 ;; AES-ECB, all of fixed arity two (backend ABI descriptors).
 (def xa-word-rt-arity2-p (rtn)
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
-      (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block")
+      (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block"
+                                            "rt_b_bytes_hmac_sha1")
       (equal rtn "rt_keccak4x_hw") (equal rtn "rt_keccak1x_hw")))
 
 ;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
@@ -252,7 +265,7 @@
       (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_b_list_to_vec" "rt_w1d_strbuf_writable"
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                  "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600"
-                 "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
+                 "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
                  "rt_pqc_hw_probe")))
 
 ;; The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
@@ -297,7 +310,9 @@
            (xa-word-abi-arity-ok-p "rt_b_i64_clz" 1)
            (xa-word-abi-arity-ok-p "rt_b_i64_bit_raw" 1)
            (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b" 3)
-           (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b_param" 5))
+           (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b_param" 5)
+           (xa-word-abi-arity-ok-p "rt_b_bytes_sha1" 1)
+           (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha1" 2))
     t
     (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 

@@ -88,6 +88,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_air_rt_w1_data_poly.aln",
         "xa_air_rt_w1_data_aead.aln",
         "xa_air_rt_w1_data_blake2b.aln",
+        "xa_air_rt_w1_data_sha1.aln",
         "xa_air_rt_w1_sys.aln",
         "xa_air_rt_w1_sys_gc.aln",
         "xa_air_rt_w1_sys_gc_b.aln",
@@ -893,8 +894,12 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
         return cons("cli", "--acr cannot be combined with --sandbox or --safe-jit")
     elif al_truthy(opts.get("fast")):
         return cons("compile", "--acr cannot be combined with --fast")
-    elif (al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))):
-        return cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+    elif ((al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))) and
+        al_truthy(xac_a64_target_p(opts))):
+        return cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
+    elif ((al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))) and
+        al_truthy(opts.get("acr-rt-qos"))):
+        return cons("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao")
     elif (not (opts.get("eval-fast") is None)):
         return cons("cli", "--acr cannot be combined with --eval-fast")
     elif (al_truthy(opts.get("compile-daemon")) or
