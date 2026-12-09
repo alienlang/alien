@@ -939,10 +939,16 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 <details>
 <summary>Full 60 FPS AlienPic live capture table (iOS 26 & Android 15)</summary>
 
-| Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live 104 B AMDP Push vs. Native | State After Edit |
-|---|---:|---:|---:|---|
-| **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.15 ms** p50 (`0.60 ms` max, 194 frames) | **0.29 ms** p50 (`6.33 ms` max, 128 frames) | **9.1 ms** (`104 B` `AMDP` TCP push) vs. **3.02 s** warm `swiftc` (**333x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
-| **Android 15 (`SDK 35` Emulator, Material 3)** | **0.28 ms** p50 (171 frames) | **0.45 ms** p50 (106 frames) | **1.28 ms** (`104 B` `AMDP` TCP push) vs. **5.91 s** SDK (**4,613x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+- **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols):**
+  - **Touch->Frame (Pinch/Pan/Heart):** **0.15 ms** p50 (`0.60 ms` max, 194 frames)
+  - **Fast 10K Scroll:** **0.29 ms** p50 (`6.33 ms` max, 128 frames)
+  - **1-Line Live 104 B AMDP Push vs. Native:** **9.1 ms** (`104 B` `AMDP` TCP push) vs. **3.02 s** warm `swiftc` (**333x**)
+  - **State After Edit:** **Preserved** (`#13`, `2.4x`, `1285`)
+- **Android 15 (`SDK 35` Emulator, Material 3):**
+  - **Touch->Frame (Pinch/Pan/Heart):** **0.28 ms** p50 (171 frames)
+  - **Fast 10K Scroll:** **0.45 ms** p50 (106 frames)
+  - **1-Line Live 104 B AMDP Push vs. Native:** **1.28 ms** (`104 B` `AMDP` TCP push) vs. **5.91 s** SDK (**4,613x**)
+  - **State After Edit:** **Preserved** (`#13`, `2.4x`, `1285`)
 
 </details>
 
