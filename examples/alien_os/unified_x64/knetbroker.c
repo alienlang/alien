@@ -137,6 +137,8 @@ struct nb_tx {
     u32 obj_meta_epoch;
     u16 obj_data_len;
     u16 res0;
+    u64 obj_space_epoch;
+    u64 grant_slot_ep;
     u64 bound_space_id;
     u64 bound_obj_id;
     u64 bound_obj_ver;
@@ -154,23 +156,46 @@ static u32 g_netbroker_in_flight;
 static u32 g_grant_live_conns[4];
 static u64 g_next_net_tx_gen;
 static u64 g_next_wire_op_id;
+static u64 g_live_net_ep = 1;
 static u64 g_live_q_epoch = 1;
 static volatile int g_nic_live;
 static volatile int g_nic_terminal_fault;
 static volatile u64 g_nic_owner_gen;
 static volatile u64 g_nic_closed_gen;
 
-/* Small FIFO rings tracking which G_DMA_NET_POOL slot was posted to TXQ / RXQ (protected by frame_lock). */
-static u8 g_txq_fifo[16];
-static u32 g_txq_head, g_txq_tail;
-static u8 g_rxq_fifo[16];
-static u32 g_rxq_head, g_rxq_tail;
+/* Per-virtqueue-descriptor mapping to G_DMA_NET_POOL slot index (-1 = free; protected by frame_lock). */
+static int g_tx_desc_slot[VQ_N];
+static int g_rx_desc_slot[VQ_N];
+#ifdef CAPSTONE_W1_TESTS
+static u16 g_test_max_conns_override;
+static u32 g_test_extra_grant_dom;
+#endif
 
 static u8 g_nb_sha_scratch[512];
 
 static inline u8 *nb_pa_ptr(u64 pa) { return (u8 *)(uintptr_t)pa; }
 static inline u8 *nb_caps_of(unsigned d) { return caps_all + d * CAPS_DOM; }
 static inline u64 nb_slot_pa(u32 idx) { return G_DMA_NET_POOL + (u64)idx * PG; }
+
+static void nb_reset_desc_maps_locked(void) {
+    for (unsigned i = 0; i < VQ_N; ++i) {
+        g_tx_desc_slot[i] = -1;
+        g_rx_desc_slot[i] = -1;
+    }
+}
+
+static void nb_tx_finalize_drained_locked(struct nb_tx *tx) {
+    if (tx->active && tx->state == NB_DRAINING && tx->transport_inflight_refs == 0) {
+        tx->active = 0;
+        tx->state = NB_IDLE;
+        if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
+        if (tx->conn_charged && tx->grant_id < 4 && g_grant_live_conns[tx->grant_id] > 0) {
+            g_grant_live_conns[tx->grant_id]--;
+            tx->conn_charged = 0;
+        }
+        tx->reply_t_idx = -1;
+    }
+}
 
 static void nb_wake_loop(void) {
     __atomic_store_n(&g_net_pending, 1u, __ATOMIC_RELEASE);
@@ -179,11 +204,21 @@ static void nb_wake_loop(void) {
 
 static const struct net_grant_desc *find_net_grant(u32 dom_id, u32 dest_ip, u16 dest_port) {
     for (unsigned i = 0; i < 1; ++i) {
-        if (g_net_grants[i].dom_id == dom_id && g_net_grants[i].dest_ip == dest_ip &&
-            g_net_grants[i].dest_port == dest_port)
+        int dom_ok = (g_net_grants[i].dom_id == dom_id);
+#ifdef CAPSTONE_W1_TESTS
+        if (g_test_extra_grant_dom && dom_id == g_test_extra_grant_dom) dom_ok = 1;
+#endif
+        if (dom_ok && g_net_grants[i].dest_ip == dest_ip && g_net_grants[i].dest_port == dest_port)
             return &g_net_grants[i];
     }
     return 0;
+}
+
+static u16 grant_max_conns(const struct net_grant_desc *gr) {
+#ifdef CAPSTONE_W1_TESTS
+    if (g_test_max_conns_override > 0) return g_test_max_conns_override;
+#endif
+    return gr->max_conns;
 }
 
 static u16 inet_csum_fold(u32 sum) {
@@ -208,6 +243,20 @@ static u16 udp_v4_csum(const u8 src_ip[4], const u8 dst_ip[4], const u8 *udp, u3
     if (ulen & 1u) sum += (u32)udp[ulen - 1] << 8;
     u16 c = inet_csum_fold(sum);
     return c == 0 ? 0xffffu : c;
+}
+
+static int udp_v4_csum_valid(const u8 src_ip[4], const u8 dst_ip[4], const u8 *udp, u32 ulen) {
+    u16 rx_csum = (u16)(((u16)udp[6] << 8) | udp[7]);
+    if (rx_csum == 0) return 1;
+    u32 sum = 0;
+    sum += ((u32)src_ip[0] << 8) | src_ip[1];
+    sum += ((u32)src_ip[2] << 8) | src_ip[3];
+    sum += ((u32)dst_ip[0] << 8) | dst_ip[1];
+    sum += ((u32)dst_ip[2] << 8) | dst_ip[3];
+    sum += 17u + ulen;
+    for (u32 i = 0; i + 1 < ulen; i += 2) sum += ((u32)udp[i] << 8) | udp[i + 1];
+    if (ulen & 1u) sum += (u32)udp[ulen - 1] << 8;
+    return inet_csum_fold(sum) == 0;
 }
 
 static void slot_retire_or_free_locked(u32 idx) {
@@ -243,13 +292,17 @@ void netbroker_boot_init(void) {
     memset(g_grant_live_conns, 0, sizeof g_grant_live_conns);
     g_next_net_tx_gen = 0;
     g_next_wire_op_id = 0;
+    g_live_net_ep = 1;
     g_live_q_epoch = 1;
     g_nic_live = 0;
     g_nic_terminal_fault = 0;
     g_nic_owner_gen = 0;
     g_nic_closed_gen = 0;
-    g_txq_head = g_txq_tail = 0;
-    g_rxq_head = g_rxq_tail = 0;
+    nb_reset_desc_maps_locked();
+#ifdef CAPSTONE_W1_TESTS
+    g_test_max_conns_override = 0;
+    g_test_extra_grant_dom = 0;
+#endif
     g_net_pending = 0;
     (void)capstone_net_reinit_queues();
 }
@@ -291,8 +344,7 @@ void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced) {
         spin_lock(&net_slot_lock);
         u64 rf = spin_lock_irqsave(&frame_lock);
         g_live_q_epoch++;
-        g_txq_head = g_txq_tail = 0;
-        g_rxq_head = g_rxq_tail = 0;
+        nb_reset_desc_maps_locked();
         for (u32 i = 0; i < G_DMA_NET_POOL_FRAMES; ++i) {
             u8 st = g_net_slots[i].state;
             if (st == NET_SLOT_TX_INFLIGHT || st == NET_SLOT_RX_INFLIGHT || st == NET_SLOT_TX_DONE ||
@@ -300,9 +352,9 @@ void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced) {
                 u16 tid = g_net_slots[i].owner_tx_id;
                 u64 tgen = g_net_slots[i].owner_tx_gen;
                 slot_retire_or_free_locked(i);
-                if (tid < MAX_NET_TX && g_nb_tx[tid].active && g_nb_tx[tid].tx_gen == tgen &&
-                    g_nb_tx[tid].transport_inflight_refs > 0) {
-                    g_nb_tx[tid].transport_inflight_refs--;
+                if (tid < MAX_NET_TX && g_nb_tx[tid].active && g_nb_tx[tid].tx_gen == tgen) {
+                    if (g_nb_tx[tid].transport_inflight_refs > 0) g_nb_tx[tid].transport_inflight_refs--;
+                    nb_tx_finalize_drained_locked(&g_nb_tx[tid]);
                 }
             }
         }
@@ -417,7 +469,22 @@ static void k_ipc_reply_from_kernel(struct nb_tx *tx, u16 err_code, u64 outcome,
                                     u16 plen, int stamp_peer_prov) {
     if (!nb_merge_pending_prov_for_tx(tx)) return;
     u64 rpa = frame_alloc(KERNEL_TRANSIT);
-    if (!rpa) return;
+    if (!rpa) {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        int ti = tx->reply_t_idx;
+        if (ti >= 0 && ti < (int)REPLY_TICKET_SHARED) {
+            struct reply_ticket *t = &g_tickets[ti];
+            if (t->state == TICKET_LIVE && tx->reply_slot_ep == g_ticket_slot_ep[ti] &&
+                t->reply_tok == tx->reply_tok && t->dst_dom_id == DOM_KERNEL && t->dst_dom_gen == tx->tx_gen) {
+                t->state = TICKET_EXPIRED_PENDING;
+                t->err_code = CAP_ERR_NET_RESET;
+                int ds = cap_find_live_slot_by_dom_id(tx->req_dom_id);
+                if (ds >= 0 && doms[ds].dom_gen == tx->req_dom_gen) cap_wake_slot_under_framelock((unsigned)ds);
+            }
+        }
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return;
+    }
     u8 *pg = nb_pa_ptr(rpa);
     memset(pg, 0, PG);
     struct cap_ipc_env *env = (struct cap_ipc_env *)pg;
@@ -716,7 +783,17 @@ void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 v
             f[F_RAX] = (u64)(pa == -2 ? AOS_ERR_MOVED : AOS_EFAULT);
             return;
         }
-        if (upt_tomb(dom_pt(d), PG, (i64)va) != pa) panic("netbroker upt_tomb");
+        if (upt_tomb(dom_pt(d), PG, (i64)va) != pa) {
+            rf = spin_lock_irqsave(&frame_lock);
+            if (tx->active && tx->tx_gen == reserved_tx_gen) {
+                tx->active = 0;
+                tx->state = NB_IDLE;
+                if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            f[F_RAX] = (u64)AOS_ERR_MOVED;
+            return;
+        }
         invlpg(va);
         if (ncpu > 1) {
             u32 mask = ((1u << ncpu) - 1u) & ~(1u << cpu_id());
@@ -726,6 +803,8 @@ void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 v
             spin_unlock(&shoot_lock);
             if (tw < 0) {
                 rf = spin_lock_irqsave(&frame_lock);
+                frame_owner[((u64)pa - G_POOL) / PG] = KERNEL_RECLAIM;
+                __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
                 if (tx->active && tx->tx_gen == reserved_tx_gen) {
                     tx->active = 0;
                     tx->state = NB_IDLE;
@@ -906,7 +985,10 @@ void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 
             f[F_RAX] = (u64)(pa == -2 ? AOS_ERR_MOVED : AOS_EFAULT);
             return;
         }
-        if (upt_tomb(dom_pt(d), PG, (i64)va) != pa) panic("netbroker files reply upt_tomb");
+        if (upt_tomb(dom_pt(d), PG, (i64)va) != pa) {
+            f[F_RAX] = (u64)AOS_ERR_MOVED;
+            return;
+        }
         invlpg(va);
         if (ncpu > 1) {
             u32 mask = ((1u << ncpu) - 1u) & ~(1u << cpu_id());
@@ -915,6 +997,10 @@ void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 
             i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
             spin_unlock(&shoot_lock);
             if (tw < 0) {
+                rf = spin_lock_irqsave(&frame_lock);
+                frame_owner[((u64)pa - G_POOL) / PG] = KERNEL_RECLAIM;
+                __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
+                spin_unlock_irqrestore(&frame_lock, rf);
                 doms[d].quarantined = 1;
                 f[F_RAX] = (u64)AOS_EIO;
                 return;
@@ -993,13 +1079,14 @@ void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 
     tx->staging_pa = moved_pa;
     if (moved_pa) frame_owner[(moved_pa - G_POOL) / PG] = KERNEL_NETBROKER;
 
-    if (rep_err == CAP_ERR_OK && moved_pa && rep_plen >= 20u) {
+    if (rep_err == CAP_ERR_OK && moved_pa && rep_plen >= 28u) {
         const u8 *pl = nb_pa_ptr(moved_pa) + 72;
         tx->obj_conf_cls = g32(pl, 0);
         tx->obj_origin_foreign = g32(pl, 4);
         tx->obj_allowed_sinks = g32(pl, 8);
         tx->obj_meta_epoch = g32(pl, 12);
         tx->obj_data_len = cap_rd_u16(pl, 16);
+        tx->obj_space_epoch = g64(pl, 20);
         tx->pending_prov_flags |= PROV_PEND_OBJ;
         /* Record onto outer caller ReplyTicket.req_prov_pending (R14-03) while holding FrameLock! */
         if (tx->reply_t_idx >= 0 && tx->reply_t_idx < (int)REPLY_TICKET_SHARED) {
@@ -1055,11 +1142,20 @@ i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
     }
 
     if (op == NET_OP_TX_IDX) {
-        if (((g_txq_tail - g_txq_head) & 0xffffffffu) >= 16u) {
+        int d_idx = -1;
+        for (unsigned k = 0; k < VQ_N; ++k) {
+            if (g_tx_desc_slot[k] < 0) {
+                d_idx = (int)k;
+                break;
+            }
+        }
+        if (d_idx < 0) {
             spin_unlock_irqrestore(&frame_lock, rf);
             return AOS_EBUSY;
         }
-        i64 rc = net_post(TXQ, VQ_LEN, (i64)nb_slot_pa(slot_idx), (i64)(VIRTIO_NET_HDR_SIZE + sl->tx_len), 0);
+        i64 rc = vq_desc(TXQ, VQ_LEN, (i64)d_idx, (i64)nb_slot_pa(slot_idx),
+                         (i64)(VIRTIO_NET_HDR_SIZE + sl->tx_len), 0);
+        if (rc == 0) rc = vq_publish(TXQ, VQ_LEN, (i64)d_idx);
         if (rc != 0) {
             spin_unlock_irqrestore(&frame_lock, rf);
             return AOS_EIO;
@@ -1077,23 +1173,29 @@ i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
         }
         tx->transport_inflight_refs++;
         sl->state = NET_SLOT_TX_INFLIGHT;
-        g_txq_fifo[g_txq_tail & 15u] = (u8)slot_idx;
-        g_txq_tail++;
+        g_tx_desc_slot[d_idx] = (int)slot_idx;
         vdev_notify(VNET, VDEV_LEN, 1);
     } else {
-        if (((g_rxq_tail - g_rxq_head) & 0xffffffffu) >= 16u) {
+        int d_idx = -1;
+        for (unsigned k = 0; k < VQ_N; ++k) {
+            if (g_rx_desc_slot[k] < 0) {
+                d_idx = (int)k;
+                break;
+            }
+        }
+        if (d_idx < 0) {
             spin_unlock_irqrestore(&frame_lock, rf);
             return AOS_EBUSY;
         }
-        i64 rc = net_post(RXQ, VQ_LEN, (i64)nb_slot_pa(slot_idx), (i64)PG, 1);
+        i64 rc = vq_desc(RXQ, VQ_LEN, (i64)d_idx, (i64)nb_slot_pa(slot_idx), (i64)PG, 2);
+        if (rc == 0) rc = vq_publish(RXQ, VQ_LEN, (i64)d_idx);
         if (rc != 0) {
             spin_unlock_irqrestore(&frame_lock, rf);
             return AOS_EIO;
         }
         tx->transport_inflight_refs++;
         sl->state = NET_SLOT_RX_INFLIGHT;
-        g_rxq_fifo[g_rxq_tail & 15u] = (u8)slot_idx;
-        g_rxq_tail++;
+        g_rx_desc_slot[d_idx] = (int)slot_idx;
         vdev_notify(VNET, VDEV_LEN, 0);
     }
     spin_unlock_irqrestore(&frame_lock, rf);
@@ -1104,29 +1206,52 @@ i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
 void netbroker_on_irq(void) {
     int woke = 0;
     u64 rf = spin_lock_irqsave(&frame_lock);
-    for (unsigned iter = 0; iter < 16; ++iter) {
-        i64 r = net_done(TXQ, VQ_LEN);
-        if (r <= 0) break;
-        if (g_txq_head != g_txq_tail) {
-            u32 si = g_txq_fifo[g_txq_head & 15u];
-            g_txq_head++;
-            if (si < G_DMA_NET_POOL_FRAMES && g_net_slots[si].state == NET_SLOT_TX_INFLIGHT) {
-                g_net_slots[si].state = NET_SLOT_TX_DONE;
-                woke = 1;
-            }
+    for (unsigned iter = 0; iter < VQ_N * 2u; ++iter) {
+        i64 u = vq_take(TXQ, VQ_LEN);
+        if (u == -1) break;
+        if (u < 0) {
+            capstone_blk_quarantine_latch_locked();
+            g_nic_live = 0;
+            woke = 1;
+            break;
+        }
+        u32 desc_id = (u32)(u & 0xffu);
+        if (desc_id >= VQ_N || g_tx_desc_slot[desc_id] < 0) {
+            capstone_blk_quarantine_latch_locked();
+            g_nic_live = 0;
+            woke = 1;
+            break;
+        }
+        u32 si = (u32)g_tx_desc_slot[desc_id];
+        g_tx_desc_slot[desc_id] = -1;
+        if (si < G_DMA_NET_POOL_FRAMES && g_net_slots[si].state == NET_SLOT_TX_INFLIGHT) {
+            g_net_slots[si].state = NET_SLOT_TX_DONE;
+            woke = 1;
         }
     }
-    for (unsigned iter = 0; iter < 16; ++iter) {
-        i64 r = net_done(RXQ, VQ_LEN);
-        if (r <= 0) break;
-        if (g_rxq_head != g_rxq_tail) {
-            u32 si = g_rxq_fifo[g_rxq_head & 15u];
-            g_rxq_head++;
-            if (si < G_DMA_NET_POOL_FRAMES && g_net_slots[si].state == NET_SLOT_RX_INFLIGHT) {
-                g_net_slots[si].rx_len = (u16)(r & 0xffffu);
-                g_net_slots[si].state = NET_SLOT_RX_DONE;
-                woke = 1;
-            }
+    for (unsigned iter = 0; iter < VQ_N * 2u; ++iter) {
+        i64 u = vq_take(RXQ, VQ_LEN);
+        if (u == -1) break;
+        if (u < 0) {
+            capstone_blk_quarantine_latch_locked();
+            g_nic_live = 0;
+            woke = 1;
+            break;
+        }
+        u32 desc_id = (u32)(u & 0xffu);
+        u32 used_len = (u32)((u64)u >> 8);
+        if (desc_id >= VQ_N || g_rx_desc_slot[desc_id] < 0) {
+            capstone_blk_quarantine_latch_locked();
+            g_nic_live = 0;
+            woke = 1;
+            break;
+        }
+        u32 si = (u32)g_rx_desc_slot[desc_id];
+        g_rx_desc_slot[desc_id] = -1;
+        if (si < G_DMA_NET_POOL_FRAMES && g_net_slots[si].state == NET_SLOT_RX_INFLIGHT) {
+            g_net_slots[si].rx_len = (u16)(used_len & 0xffffu);
+            g_net_slots[si].state = NET_SLOT_RX_DONE;
+            woke = 1;
         }
     }
     spin_unlock_irqrestore(&frame_lock, rf);
@@ -1292,6 +1417,7 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
             } else if (cb->presented_egress_epoch != g_live_egress_epoch ||
                        (g_space_epoch[cb->space_id] & 1ull) != 0 || g_space_needs_reconcile[cb->space_id] ||
                        cb->picker_space_epoch != g_space_epoch[cb->space_id] ||
+                       tx->obj_space_epoch != cb->picker_space_epoch ||
                        cb->obj_meta_epoch != tx->obj_meta_epoch) {
                 deny_err = CAP_ERR_STALE;
                 deny_stage = NB_STAGE_EPOCH;
@@ -1334,9 +1460,8 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
     /* ---- STEP B (Pre-Burn Fallible Resource Check & Reservation -- Section 4.3 Rank 5) ---- */
     u32 conn_room = 0;
     if (deny_err == CAP_ERR_OK) {
-        conn_room = g_grant_live_conns[gr->grant_id] < gr->max_conns
-                        ? (gr->max_conns - g_grant_live_conns[gr->grant_id])
-                        : 0u;
+        u16 mconns = grant_max_conns(gr);
+        conn_room = g_grant_live_conns[gr->grant_id] < mconns ? (mconns - g_grant_live_conns[gr->grant_id]) : 0u;
         int free_slot = -1;
         for (u32 i = 0; i < G_DMA_NET_POOL_FRAMES; ++i) {
             if (g_net_slots[i].state == NET_SLOT_FREE && g_net_slots[i].slot_gen < NET_SLOT_GEN_MAX) {
@@ -1355,16 +1480,24 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
     /* ---- STEP C (Sole Mutating Burn & Infallible Publication inside same critical section!) ---- */
     if (deny_err == CAP_ERR_OK) {
         if (is_consent) {
-            u64 ex_args[66] = {
-                tx->cap32_handle, AOS_R_USE, tx->req_dom_id, tx->req_dom_gen, cb->dst_dom_id, cb->dst_dom_gen,
-                cb->space_id, cb->obj_id, cb->obj_ver, cb->obj_meta_epoch, cb->sink, cb->dest_ip, cb->dest_port,
-                cb->proto, tx->bound_space_id, tx->bound_obj_id, tx->bound_obj_ver, tx->obj_meta_epoch, 16ull,
+            u64 zsink = (zone == 1) ? 8ull : 16ull;
+            u64 ex_args[86] = {
+                /* 0..13  */ tx->cap32_handle, AOS_R_USE, tx->req_dom_id, tx->req_dom_gen, cb->dst_dom_id,
+                cb->dst_dom_gen, cb->space_id, cb->obj_id, cb->obj_ver, cb->obj_meta_epoch, cb->sink, cb->dest_ip,
+                cb->dest_port, cb->proto,
+                /* 14..28 */ tx->bound_space_id, tx->bound_obj_id, tx->bound_obj_ver, tx->obj_meta_epoch, 16ull,
                 tx->dest_ip, tx->dest_port, 17ull, g_live_egress_epoch, cb->presented_egress_epoch,
-                g_space_epoch[cb->space_id], cb->picker_space_epoch, now_ms, cb->expiry_ms, 1ull, 1ull, 1ull,
-                g_boot_id, g_boot_id, 1ull, 1ull, 1ull, 1ull, 0ull, 0ull, doms[rs].untrusted, doms[rs].dom_hwm,
-                doms[rs].dom_fhwm, doms[rs].dom_sinks_ceil, 0ull, gr->cap_ops, gr->cap_flags, gr->cap_sinks,
-                gr->cap_zones, gr->cap_schemes, gr->cap_tls, gr->dest_port, gr->dest_port, 1ull, 32ull, (u64)zone,
-                1ull, 1ull, 0ull, conn_room, 1ull, 1ull, 1ull, 1ull, 0ull, 16ull + plen, gr->max_req_bytes};
+                g_space_epoch[cb->space_id], cb->picker_space_epoch, now_ms, cb->expiry_ms, 1ull,
+                /* 29..42 */ 1ull, 1ull, g_boot_id, g_boot_id, g_live_net_ep, g_live_net_ep, gr->grant_id,
+                gr->grant_id, 0ull, capstone_dma_quarantined() ? 1ull : 0ull, doms[rs].untrusted, doms[rs].dom_hwm,
+                doms[rs].dom_fhwm, doms[rs].dom_sinks_ceil,
+                /* 43..58 */ 0ull, gr->cap_ops, gr->cap_flags, gr->cap_sinks, gr->cap_zones, gr->cap_schemes,
+                gr->cap_tls, gr->dest_port, gr->dest_port, 1ull, 32ull, (u64)zone, 1ull, 1ull, 0ull, conn_room,
+                /* 59..64 */ tx->req_dom_id, tx->req_dom_gen, tx->dest_port, tx->obj_conf_cls, tx->obj_origin_foreign,
+                tx->obj_allowed_sinks,
+                /* 65..85 */ 1ull, 0ull, 1ull, gr->grant_id, gr->grant_id, g_boot_id, g_boot_id, tx->req_dom_id,
+                tx->req_dom_gen, g_live_net_ep, g_live_net_ep, g_live_q_epoch, g_live_q_epoch, g_nic_live ? 1ull : 0ull,
+                1ull, 0ull, capstone_dma_quarantined() ? 1ull : 0ull, zsink, 0ull, 16ull + plen, gr->max_req_bytes};
             if (capstone_export_admit(g_cap32_tbl, CAP32_LEN, objs, OBJS_LEN, ex_args, sizeof ex_args) != 1) {
                 deny_err = CAP_ERR_PERM;
                 deny_stage = NB_STAGE_CAP32;
@@ -1382,6 +1515,7 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
         g_grant_live_conns[gr->grant_id]++;
         tx->conn_charged = 1;
         tx->grant_id = gr->grant_id;
+        tx->grant_slot_ep = gr->grant_id;
         tx->wire_op_id = ++g_next_wire_op_id;
         tx->src_port = (u16)(40000u + (tx->wire_op_id & 0x3fffu));
         u16 flen = build_udp_tx_frame((u32)armed_slot, tx->dest_ip, tx->src_port, tx->dest_port, tx->wire_op_id,
@@ -1452,18 +1586,9 @@ static void nb_process_rx_done_slot(u32 si) {
             if (tx->transport_inflight_refs > 0) tx->transport_inflight_refs--;
             if (tx->state == NB_DRAINING || tx->posting_closed) {
                 /* Retirement-only path: complete NB_DRAINING refund+release if last ref. */
-                if (tx->transport_inflight_refs == 0) {
-                    tx->active = 0;
-                    tx->state = NB_IDLE;
-                    if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
-                    if (tx->conn_charged && tx->grant_id < 4 && g_grant_live_conns[tx->grant_id] > 0) {
-                        g_grant_live_conns[tx->grant_id]--;
-                        tx->conn_charged = 0;
-                    }
-                    tx->reply_t_idx = -1;
-                }
+                nb_tx_finalize_drained_locked(tx);
                 is_live = 0;
-            } else if (tx->state == NB_WAIT_RX) {
+            } else if (tx->state == NB_WAIT_RX || tx->state == NB_TX_DONE) {
                 tx->state = NB_DONE; /* keep tx->active = 1 owned by this RX continuation until nb_tx_release */
                 cap_req_dom = tx->req_dom_id;
                 cap_req_gen = tx->req_dom_gen;
@@ -1478,6 +1603,8 @@ static void nb_process_rx_done_slot(u32 si) {
     if (!is_live) return;
 
     /* Verify live requester (cap_req_dom, cap_req_gen) under DomainProvLock -> FrameLock BEFORE merging ingress prov! */
+    u32 obs_in_cls = 1u;
+    u32 obs_in_sinks = 23u;
     spin_lock(&prov_lock);
     rf = spin_lock_irqsave(&frame_lock);
     int rs = cap_find_live_slot_by_dom_id(cap_req_dom);
@@ -1488,6 +1615,8 @@ static void nb_process_rx_done_slot(u32 si) {
         return;
     }
     cap_merge_prov_locked((unsigned)rs, 1u, 1u, 23u);
+    obs_in_cls = doms[rs].dom_hwm;
+    obs_in_sinks = doms[rs].dom_sinks_ceil;
     spin_unlock_irqrestore(&frame_lock, rf);
     spin_unlock(&prov_lock);
 
@@ -1504,19 +1633,26 @@ static void nb_process_rx_done_slot(u32 si) {
     const u8 *ip = f + 14;
     const u8 *udp = ip + 20;
     const u8 *up = udp + 8;
+    u16 ip_len = (u16)(((u16)ip[2] << 8) | ip[3]);
+    u32 r_src_ip = ((u32)ip[12] << 24) | ((u32)ip[13] << 16) | ((u32)ip[14] << 8) | ip[15];
     u16 r_sport = (u16)(((u16)udp[0] << 8) | udp[1]);
     u16 r_dport = (u16)(((u16)udp[2] << 8) | udp[3]);
     u16 r_ulen = (u16)(((u16)udp[4] << 8) | udp[5]);
     u64 r_op_id = g64(up, 8);
+    u64 obs_chunk = (r_ulen >= 8u && 14u + ip_len <= flen && r_ulen == ip_len - 20u) ? (u64)(r_ulen - 8u) : 0ull;
+    u64 slot_ep = tx->grant_slot_ep ? tx->grant_slot_ep : 1ull;
 
     u64 rx_args[25] = {
-        1, 0, 1, 1, 1, g_boot_id, g_boot_id, cap_req_dom, cap_req_dom, cap_req_gen, cap_req_gen, 1, 1, 1, 1, 1, 1,
-        now_ms, 0, capstone_dma_quarantined() ? 1ull : 0ull, 1, 23, 0, 48, 1400};
-    int rx_ok = (os_net_rx_chunk_ok(rx_args, sizeof rx_args) == 1) && flen >= 14 + 20 + 8 + 48 && f[12] == 0x08 &&
-                f[13] == 0x00 && ip[0] == 0x45 && ip[9] == 17 && ipv4_hdr_csum(ip) == 0 &&
-                r_sport == tx->dest_port && r_dport == tx->src_port && r_ulen == 8 + 48 &&
-                cap_mem_eq(up, (const u8 *)"AOSRCPT1", 8) && r_op_id == tx->wire_op_id &&
-                cap_mem_eq(up + 16, tx->tx_payload_sha256, 32);
+        1, 0, 1, slot_ep, slot_ep, g_boot_id, g_boot_id, cap_req_dom, cap_req_dom, cap_req_gen, cap_req_gen,
+        g_live_net_ep, g_live_net_ep, g_live_q_epoch, g_live_q_epoch, g_nic_live ? 1ull : 0ull, 1, now_ms, 0,
+        capstone_dma_quarantined() ? 1ull : 0ull, obs_in_cls, obs_in_sinks, 0, obs_chunk, 1400};
+    int rx_ok = (os_net_rx_chunk_ok(rx_args, sizeof rx_args) == 1) && flen >= 14 + 20 + 8 + 48 &&
+                cap_mem_eq(f + 6, CAP_PEER_MAC, 6) && f[12] == 0x08 && f[13] == 0x00 && ip[0] == 0x45 && ip[9] == 17 &&
+                ((ip[6] & 0x3fu) | ip[7]) == 0 && ip_len >= 20u + 8u + 48u && 14u + ip_len <= flen &&
+                ipv4_hdr_csum(ip) == 0 && r_src_ip == tx->dest_ip && r_sport == tx->dest_port &&
+                r_dport == tx->src_port && r_ulen == 8 + 48 && r_ulen == ip_len - 20u &&
+                udp_v4_csum_valid(ip + 12, ip + 16, udp, r_ulen) && cap_mem_eq(up, (const u8 *)"AOSRCPT1", 8) &&
+                r_op_id == tx->wire_op_id && cap_mem_eq(up + 16, tx->tx_payload_sha256, 32);
 
     if (!rx_ok) {
         k_ipc_reply_from_kernel(tx, CAP_ERR_NET_PROTO, OUTCOME_SPENT_INDETERMINATE, NB_STAGE_NONE, 0, 0, 1);
@@ -1530,7 +1666,7 @@ static void nb_process_rx_done_slot(u32 si) {
     rpl[2] = 0u;
     rpl[3] = 0u;
     memcpy(rpl + 4, up, 48);
-    k_ipc_reply_from_kernel(tx, CAP_ERR_OK, OUTCOME_COMMITTED, NB_STAGE_NONE, rpl, sizeof rpl, 1);
+    k_ipc_reply_from_kernel(tx, CAP_ERR_OK, OUTCOME_COMMITTED, tx->wire_op_id, rpl, sizeof rpl, 1);
     nb_tx_release(tx, cap_tx_gen);
 }
 
@@ -1556,15 +1692,8 @@ int netbroker_step(void) {
             if (tid < MAX_NET_TX && g_nb_tx[tid].active && g_nb_tx[tid].tx_gen == tgen) {
                 struct nb_tx *tx = &g_nb_tx[tid];
                 if (tx->transport_inflight_refs > 0) tx->transport_inflight_refs--;
-                if (tx->state == NB_DRAINING && tx->transport_inflight_refs == 0) {
-                    tx->active = 0;
-                    tx->state = NB_IDLE;
-                    if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
-                    if (tx->conn_charged && tx->grant_id < 4 && g_grant_live_conns[tx->grant_id] > 0) {
-                        g_grant_live_conns[tx->grant_id]--;
-                        tx->conn_charged = 0;
-                    }
-                    tx->reply_t_idx = -1;
+                if (tx->state == NB_DRAINING) {
+                    nb_tx_finalize_drained_locked(tx);
                 } else if (tx->state == NB_WAIT_TX && !tx->posting_closed) {
                     tx->state = NB_TX_DONE;
                 }
@@ -1719,7 +1848,7 @@ int netbroker_step(void) {
                 nb_tx_release(tx, tx_gen);
                 continue;
             }
-            const u8 *obj_bytes = nb_pa_ptr(tx->staging_pa) + 72 + 20;
+            const u8 *obj_bytes = nb_pa_ptr(tx->staging_pa) + 72 + 28;
             nb_tx_admit_and_arm(tx, 1, obj_bytes, tx->obj_data_len);
             continue;
         }
@@ -1799,8 +1928,7 @@ int netbroker_step(void) {
                         spin_lock(&net_slot_lock);
                         rf = spin_lock_irqsave(&frame_lock);
                         g_live_q_epoch++;
-                        g_txq_head = g_txq_tail = 0;
-                        g_rxq_head = g_rxq_tail = 0;
+                        nb_reset_desc_maps_locked();
                         for (u32 s = 0; s < G_DMA_NET_POOL_FRAMES; ++s) {
                             u8 ss = g_net_slots[s].state;
                             if (ss == NET_SLOT_RX_INFLIGHT || ss == NET_SLOT_TX_INFLIGHT || ss == NET_SLOT_RX_DONE ||
@@ -1811,24 +1939,29 @@ int netbroker_step(void) {
                                 if (otid < MAX_NET_TX && g_nb_tx[otid].active && g_nb_tx[otid].tx_gen == otgen) {
                                     if (g_nb_tx[otid].transport_inflight_refs > 0)
                                         g_nb_tx[otid].transport_inflight_refs--;
-                                    if (g_nb_tx[otid].state == NB_DRAINING &&
-                                        g_nb_tx[otid].transport_inflight_refs == 0) {
-                                        g_nb_tx[otid].active = 0;
-                                        g_nb_tx[otid].state = NB_IDLE;
-                                        if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
-                                        if (g_nb_tx[otid].conn_charged && g_nb_tx[otid].grant_id < 4 &&
-                                            g_grant_live_conns[g_nb_tx[otid].grant_id] > 0) {
-                                            g_grant_live_conns[g_nb_tx[otid].grant_id]--;
-                                            g_nb_tx[otid].conn_charged = 0;
-                                        }
-                                        g_nb_tx[otid].reply_t_idx = -1;
-                                    }
+                                    nb_tx_finalize_drained_locked(&g_nb_tx[otid]);
                                 }
                             }
                         }
                         spin_unlock_irqrestore(&frame_lock, rf);
                         spin_unlock(&net_slot_lock);
                         (void)capstone_net_reinit_queues();
+                    } else {
+                        rf = spin_lock_irqsave(&frame_lock);
+                        capstone_blk_quarantine_latch_locked();
+                        g_nic_live = 0;
+                        spin_unlock_irqrestore(&frame_lock, rf);
+                        for (unsigned j = 0; j < MAX_NET_TX; ++j) {
+                            struct nb_tx *otx = &g_nb_tx[j];
+                            if (!__atomic_load_n(&otx->active, __ATOMIC_ACQUIRE)) continue;
+                            u8 ost = __atomic_load_n(&otx->state, __ATOMIC_ACQUIRE);
+                            if (ost == NB_WAIT_TX || ost == NB_WAIT_RX) {
+                                u64 ogen = otx->tx_gen;
+                                k_ipc_reply_from_kernel(otx, CAP_ERR_NET_RESET, OUTCOME_SPENT_INDETERMINATE,
+                                                        NB_STAGE_TRANSPORT, 0, 0, 1);
+                                nb_tx_release(otx, ogen);
+                            }
+                        }
                     }
                 }
             }
@@ -2432,8 +2565,7 @@ int nb_test_force_vnet_reset_drain(void) {
     spin_lock(&net_slot_lock);
     u64 rf = spin_lock_irqsave(&frame_lock);
     g_live_q_epoch++;
-    g_txq_head = g_txq_tail = 0;
-    g_rxq_head = g_rxq_tail = 0;
+    nb_reset_desc_maps_locked();
     for (u32 s = 0; s < G_DMA_NET_POOL_FRAMES; ++s) {
         u8 ss = g_net_slots[s].state;
         if (ss == NET_SLOT_TX_INFLIGHT || ss == NET_SLOT_RX_INFLIGHT || ss == NET_SLOT_TX_DONE ||
@@ -2443,17 +2575,7 @@ int nb_test_force_vnet_reset_drain(void) {
             slot_retire_or_free_locked(s);
             if (otid < MAX_NET_TX && g_nb_tx[otid].active && g_nb_tx[otid].tx_gen == otgen) {
                 if (g_nb_tx[otid].transport_inflight_refs > 0) g_nb_tx[otid].transport_inflight_refs--;
-                if (g_nb_tx[otid].state == NB_DRAINING && g_nb_tx[otid].transport_inflight_refs == 0) {
-                    g_nb_tx[otid].active = 0;
-                    g_nb_tx[otid].state = NB_IDLE;
-                    if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
-                    if (g_nb_tx[otid].conn_charged && g_nb_tx[otid].grant_id < 4 &&
-                        g_grant_live_conns[g_nb_tx[otid].grant_id] > 0) {
-                        g_grant_live_conns[g_nb_tx[otid].grant_id]--;
-                        g_nb_tx[otid].conn_charged = 0;
-                    }
-                    g_nb_tx[otid].reply_t_idx = -1;
-                }
+                nb_tx_finalize_drained_locked(&g_nb_tx[otid]);
             }
         }
     }
@@ -2461,6 +2583,13 @@ int nb_test_force_vnet_reset_drain(void) {
     spin_unlock(&net_slot_lock);
     (void)capstone_net_reinit_queues();
     return 0;
+}
+
+void nb_test_set_grant_concurrency(u16 max_c, u32 extra_dom_id) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    g_test_max_conns_override = max_c;
+    g_test_extra_grant_dom = extra_dom_id;
+    spin_unlock_irqrestore(&frame_lock, rf);
 }
 
 /* Test delayed RX arrival after alien-pic respawn (g2 > g1): zero reply to g2, clean provenance on g2,

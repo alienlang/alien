@@ -815,6 +815,10 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
 
     if (!mount_region3()) return 3;
+    for (u64 s = 1; s <= 3; ++s) {
+        i64 rr = sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_RECOVER, s, 0);
+        if (rr < 0 && rr != AOS_EINVAL) return 5;
+    }
 
     struct svc_ready_obs *obs = (struct svc_ready_obs *)(uintptr_t)(U_HEAP + 512);
     u_memset(obs, 0, sizeof *obs);
@@ -841,7 +845,14 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             continue;
         }
 
+        u32 src_dom = (u32)(rdx >> 32);
+
         if (op == OP_FS_CREATE) {
+            if (src_dom != DOM_INIT && src_dom != DOM_ALIEN_PIC) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             if (g_store_halted) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
@@ -855,6 +866,11 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             if (sid != 3ull || path_len == 0 || path_len > 63 || data_len > 1024 || 20u + path_len + data_len != plen) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (find_obj(sid, pl + 20, path_len) != 0) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_EXIST, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
             struct fs_obj *slot = 0;
@@ -898,8 +914,6 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 48u, rep);
             continue;
         }
-
-        u32 src_dom = (u32)(rdx >> 32);
 
         if (op == OP_FS_STAT) {
             if (plen < 12u) {
@@ -1015,7 +1029,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                 send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            if (sys3(SYS_CAP32_OP, CAP32_OP_SNAPSHOT_SPACE_EPOCH, 2ull, 0ull) < 0) {
+            i64 sep = sys3(SYS_CAP32_OP, CAP32_OP_SNAPSHOT_SPACE_EPOCH, 2ull, 0ull);
+            if (sep < 0) {
                 send_env_reply(rtok, op, CAP_ERR_STATE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
@@ -1038,15 +1053,16 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                 send_env_reply(rtok, op, CAP_ERR_SIZE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            static u8 brep[20 + 1384];
+            static u8 brep[28 + 1384];
             u_p32(brep, 0, found->conf_cls);
             u_p32(brep, 4, 0u); /* origin_foreign = 0 */
             u_p32(brep, 8, found->allowed_sinks);
             u_p32(brep, 12, found->obj_meta_epoch);
             u_p16(brep, 16, found->data_len);
             u_p16(brep, 18, 0u);
-            u_memcpy(brep + 20, found->data, found->data_len);
-            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)(20u + found->data_len), brep);
+            u_p64(brep, 20, (u64)sep);
+            u_memcpy(brep + 28, found->data, found->data_len);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)(28u + found->data_len), brep);
             continue;
         }
 
