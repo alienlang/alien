@@ -282,7 +282,7 @@ xa_air_xao_x64_flatten_irs_acr(Irs, Fns, Mod, Objid, PreemptP, JtblMap, Acc, Mf)
             end,
             _Ver = case al_truthy(PreemptP) of
                 true ->
-                    Vr = xa_acr_verify_post_ra_cfg_norm(Fname, Opt1, JtblMap, nil),
+                    Vr = xa_acr_verify_post_ra_cfg_norm_pfx(Fname, Opt1, JtblMap, nil, Objid),
                     case ((is_list(Vr) andalso Vr =/= []) andalso al_truthy(al_car(Vr))) of
                         true -> true;
                         false -> error(("acr-compile: post-RA CFG verification failed in " ++ Fname))
@@ -654,7 +654,7 @@ xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xa
     TIrs = al_nth(0, TPl),
     Cmod0c = xa_cmod_upd(al_nth(1, TPl), ':code', nil),
     JtblMap = case al_truthy(PreemptP) of
-        true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(Cmod0c), nil, nil, #{});
+        true -> xa_acr_extract_jtbls_pfx(xa_cmod_xcmdata(Cmod0c), nil, nil, #{}, (Objid ++ "xjtbl_"));
         false -> nil
     end,
     UFlat = case al_truthy(AcrMode) of
@@ -2326,7 +2326,7 @@ xa_xif_def_triggers(Defs, Acc) ->
             )
     end.
 
-%% Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+%% Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 xa_xif_mod_triggers(Forms, Seen, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> al_cons(Seen, Acc);
@@ -2334,7 +2334,10 @@ xa_xif_mod_triggers(Forms, Seen, Acc) ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso
                 is_atom(al_car(F)) andalso
-                (string:lowercase(al_str(al_car(F))) =:= "module") andalso
+                al_truthy(begin
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    ((Hn =:= "module") orelse (Hn =:= "__xa_mod_meta"))
+                end) andalso
                 al_pairp(al_cdr(F))) of
                 true ->
                     Mp = string:lowercase(al_str(al_nth(1, F))),
@@ -2551,10 +2554,10 @@ xa_xif_expand_mac_forms(Forms0, Ifm, Partial) ->
 % !caps: (!jit !try)
 xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
     Tp0 = case al_truthy(XmeP) of
-        true -> xa_mod_xao_privmeta(Forms0);
-        false -> [Forms0]
+        true -> xa_mod_xao_xme_meta(Forms0);
+        false -> [Forms0, nil, nil]
     end,
-    Forms0b = xa_nt_desugar_forms(al_car(Tp0)),
+    Forms0b = xa_nt_desugar_forms(al_nth(0, Tp0)),
     _Pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(Forms0b, nil, nil)),
     HasMac = xa_umac_has_defmacro_p(Forms0b),
     HasMod = case al_truthy(HasMac) of
@@ -2572,10 +2575,15 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         true -> xa_mod_unit_iface(Forms0b, Ifm);
         false -> [nil]
     end,
-    ModMetas = al_car(Uif),
-    Privmap = case al_null(al_cdr(Tp0)) of
+    XmeMods = al_nth(2, Tp0),
+    ModMetas = case (XmeMods =:= nil orelse XmeMods =:= []) of
+        true -> al_car(Uif);
+        false -> xa_append_fast(al_car(Uif), XmeMods)
+    end,
+    XmePriv = al_nth(1, Tp0),
+    Privmap = case (XmePriv =:= nil orelse XmePriv =:= []) of
         true -> al_cdr(Uif);
-        false -> xa_mod_priv_union(xa_avl_keys_stk([al_cdr(Tp0)], nil), al_cdr(Tp0), al_cdr(Uif))
+        false -> xa_mod_priv_union(xa_avl_keys_stk([XmePriv], nil), XmePriv, al_cdr(Uif))
     end,
     Tares = xa_ta_xif_expand_if(Mforms0, Ifm),
     Mforms = al_car(Tares),
@@ -2689,7 +2697,14 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         Tgen,
         xa_trm_form_triggers(Mforms, xa_xif_def_triggers(Gdefs, xa_xif_meta_triggers(PubMetas, nil)))
     ),
-    Mtrig = xa_xif_mod_triggers(Forms0b, nil, Trigs0),
+    Mtrig = xa_xif_mod_triggers(
+        case (XmeMods =:= nil orelse XmeMods =:= []) of
+            true -> Forms0b;
+            false -> xa_append_fast(Forms0b, XmeMods)
+        end,
+        nil,
+        Trigs0
+    ),
     Trigs = xa_xif_slash_mod_triggers(Trigs0, al_car(Mtrig), al_cdr(Mtrig)),
     Tline = xa_join_rev(al_cons("\n", xa_xif_join_names(Trigs, ["T"]))),
     Mlines = xa_xif_meta_lines(Metas, nil),
@@ -4932,22 +4947,28 @@ xa_xao_collect_pub_defs(Forms, Acc) ->
                             true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
                             Sn = al_nth(0, Hinfo),
                             Fields = xa_mac_struct_fields_in_with(F, nil, xa_str_list_to_avl(al_nth(2, Hinfo), nil)),
-                            _Th1 = xa_avl_put(Sn, true, xa_avl_put(("make-" ++ Sn), true, xa_avl_put((Sn ++ "-p"), true, Acc))),
+                            _Th1 = xa_avl_put(
+                                ("@t:" ++ Sn),
+                                true,
+                                xa_avl_put(Sn, true, xa_avl_put(("make-" ++ Sn), true, xa_avl_put((Sn ++ "-p"), true, Acc)))
+                            ),
                             _Th2 = xa_umac_add_struct_ops(Sn, Fields, true, _Th1),
                             xa_xao_collect_pub_defs(al_cdr(Forms), _Th2);
                             false -> case ((Hn =:= "data") andalso
                                 (xa_list_len(F) >= 3) andalso
                                 (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
                                 true -> Tn = al_nth(0, xa_parse_type_hdr(al_nth(1, F), "Data error")),
-                                _Th1_1 = xa_avl_put(Tn, true, xa_avl_put((Tn ++ "-p"), true, Acc)),
+                                _Th1_1 = xa_avl_put(("@t:" ++ Tn), true, xa_avl_put(Tn, true, xa_avl_put((Tn ++ "-p"), true, Acc))),
                                 _Th2_1 = xa_umac_add_data_ops(al_cdr(al_cdr(F)), true, _Th1_1),
-                                xa_xao_collect_pub_defs(al_cdr(Forms), _Th2_1);
+                                _Th3 = xa_xao_add_data_type_tags(al_cdr(al_cdr(F)), _Th2_1),
+                                xa_xao_collect_pub_defs(al_cdr(Forms), _Th3);
                                 false -> case ((Hn =:= "type") andalso
                                     (xa_list_len(F) =:= 3) andalso
                                     (is_atom(al_nth(1, F)) orelse (al_pairp(al_nth(1, F)) andalso is_atom(al_car(al_nth(1, F)))))) of
-                                    true -> xa_xao_collect_pub_defs(
+                                    true -> Tn_1 = al_nth(0, xa_parse_type_hdr(al_nth(1, F), "Type error")),
+                                    xa_xao_collect_pub_defs(
                                         al_cdr(Forms),
-                                        xa_avl_put(al_nth(0, xa_parse_type_hdr(al_nth(1, F), "Type error")), true, Acc)
+                                        xa_avl_put(("@t:" ++ Tn_1), true, xa_avl_put(Tn_1, true, Acc))
                                     );
                                     false -> xa_xao_collect_pub_defs(al_cdr(Forms), Acc)
                                 end
@@ -5010,7 +5031,7 @@ xa_xao_collect_todo_ext_refs(Todo, Hmap, Tmap, Mmap, Acc) ->
             )
     end.
 
-%% Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+%% Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 xa_xao_collect_helpers_ext_refs(Helpers, Hmap, Tmap, Mmap, Acc) ->
     case (Helpers =:= nil orelse Helpers =:= []) of
         true ->
@@ -5041,13 +5062,12 @@ xa_xao_collect_helpers_ext_refs(Helpers, Hmap, Tmap, Mmap, Acc) ->
                 false -> nil
             end,
             Hsyms = xa_rev_prepend(xa_xao_tagged_extra_syms(Hf, Hmap), Hsyms0),
-            xa_xao_collect_helpers_ext_refs(
-                al_cdr(Helpers),
-                Hmap,
-                Tmap,
-                Mmap,
-                xa_xao_collect_todo_ext_refs(Hsyms, Hmap, Tmap, Mmap, Acc)
-            )
+            Acc1 = xa_xao_collect_todo_ext_refs(Hsyms, Hmap, Tmap, Mmap, Acc),
+            Acc2 = case al_truthy(IsDef) of
+                true -> xa_xao_put_type_ext_syms(xa_umac_all_syms_loop([Hbody], nil), Hmap, Tmap, Acc1);
+                false -> Acc1
+            end,
+            xa_xao_collect_helpers_ext_refs(al_cdr(Helpers), Hmap, Tmap, Mmap, Acc2)
     end.
 
 %% Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
@@ -5084,14 +5104,39 @@ xa_xao_unit_prelude_slice(Uforms, UidStr) ->
                 Tmap = al_nth(2, P2),
                 PubRaw = al_cdr(al_nth(3, P2)),
                 case (Tmacs0 =:= nil orelse Tmacs0 =:= []) of
-                    true -> [['xao-unit-pre', Types, Mods, nil, nil, nil, PubDefs, nil]];
+                    true -> [
+                        [
+                            'xao-unit-pre',
+                            Types,
+                            Mods,
+                            nil,
+                            nil,
+                            nil,
+                            PubDefs,
+                            case al_truthy(Hasm) of
+                                true -> al_car(xa_xao_priv_mac_ext_refs(U0, TypesAvl));
+                                false -> nil
+                            end
+                        ]
+                    ];
                     false -> case (not al_null(xa_xao_macgen_set(Tmacs0, nil))) of
                         true -> [['xao-unit-pre', Types, Mods, true, nil, true, PubDefs, nil]];
                         false -> Mmap0 = xa_xao_index_mac_map(Tmacs0, nil),
                         Todo0 = xa_xao_seed_mac_syms(Tmacs0, Hmap, Tmap, nil),
                         Helpers0 = xa_xao_reach_all(Todo0, Hmap, Tmap, Mmap0, [nil], [nil], nil, nil),
-                        Ext0 = xa_xao_collect_todo_ext_refs(Todo0, Hmap, Tmap, Mmap0, nil),
-                        ExtRefs = xa_xao_collect_helpers_ext_refs(Helpers0, Hmap, Tmap, Mmap0, Ext0),
+                        Ext0 = xa_xao_collect_mac_type_ext_refs(
+                            Tmacs0,
+                            Hmap,
+                            Tmap,
+                            xa_xao_collect_todo_ext_refs(Todo0, Hmap, Tmap, Mmap0, nil)
+                        ),
+                        ExtRefs = xa_append_fast(
+                            xa_xao_collect_helpers_ext_refs(Helpers0, Hmap, Tmap, Mmap0, Ext0),
+                            case al_truthy(Hasm) of
+                                true -> al_car(xa_xao_priv_mac_ext_refs(U0, TypesAvl));
+                                false -> nil
+                            end
+                        ),
                         Pal = xa_xao_collect_pub_aliases(Helpers0, PubRaw, nil, nil),
                         Items = xa_xao_wrap_pre_items(xa_append_fast(Helpers0, Tmacs0), nil),
                         [['xao-unit-pre', Types, Mods, true, xa_append_fast(Items, al_cdr(Pal)), nil, PubDefs, ExtRefs]]

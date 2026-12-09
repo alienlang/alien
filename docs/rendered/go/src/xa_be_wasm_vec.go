@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 21 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 38 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,28 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
 func alStr(x any) string {
 	switch v := x.(type) {
 	case string:
@@ -83,6 +105,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -423,6 +446,451 @@ func xaBeWasmEnvImportP(imps any, field any) any {
 		return true
 	} else {
 		return xaBeWasmEnvImportP(alTail(imps), field)
+	}
+}
+
+// Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`) and
+// data-label placeholders (`a32`/`a64`), returning `(cons targets refs)`.
+func xaBeWasmScanRecBody(xs any, oobFidx any, tgs any, refs any) any {
+	if (xs == nil) {
+		return alCons(tgs, refs)
+	} else if pairp(alHead(xs)) {
+		h := alHead(alHead(xs))
+		if (alEq(h, alSym("a32")) || alEq(h, alSym("a64"))) {
+			return xaBeWasmScanRecBody(alTail(xs), oobFidx, tgs, alCons(nth(1, alHead(xs)), refs))
+		} else if alEq(h, alSym("tbr")) {
+			return xaBeWasmScanRecBody(alTail(xs), oobFidx, alCons(oobFidx, tgs), refs)
+		} else {
+			return xaBeWasmScanRecBody(alTail(xs), oobFidx, tgs, refs)
+		}
+	} else if ((alHead(xs) == 16) || (alHead(xs) == 18) || (alHead(xs) == 210)) {
+		r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		return xaBeWasmScanRecBody(alTail(r), oobFidx, alCons(alHead(r), tgs), refs)
+	} else {
+		return xaBeWasmScanRecBody(alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)), oobFidx, tgs, refs)
+	}
+}
+
+// Scan all pre-finished records starting at index `idx`, building `(cons callmap refmap)`.
+func xaBeWasmScanRecs(recs any, idx any, oobFidx any, cmap any, rmap any) any {
+	if (recs == nil) {
+		return alCons(cmap, rmap)
+	} else {
+		sr := xaBeWasmScanRecBody(reverse(nth(4, alHead(recs))), oobFidx, nil, nil)
+		return xaBeWasmScanRecs(
+			alTail(recs),
+			alWrap((idx + 1)),
+			oobFidx,
+			alPut(cmap, idx, alHead(sr)),
+			alPut(rmap, idx, alTail(sr)),
+		)
+	}
+}
+
+// First non-label opcode in a forward data block, or -1 if none.
+// local
+func xaBeWasmBlkFirstOp(ins any) any {
+	if (ins == nil) {
+		return -1
+	} else if (alHead(alHead(ins)) == 0) {
+		return xaBeWasmBlkFirstOp(alTail(ins))
+	} else {
+		return alHead(alHead(ins))
+	}
+}
+
+// Finalize one reversed data block with its leading align directives, enforcing align8 before quad/zero payloads.
+// local
+func xaBeWasmFinalizeBlk(alRev any, bodyRev any) any {
+	body := reverse(bodyRev)
+	fop := xaBeWasmBlkFirstOp(body)
+	if pairp(alRev) {
+		return xaAppendFast(reverse(alRev), body)
+	} else if ((fop == 46) || (fop == 47) || (fop == 49)) {
+		return alCons([]any{50}, body)
+	} else {
+		return body
+	}
+}
+
+// Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
+// Fails closed if any data payload appears without a preceding label.
+func xaBeWasmSplitDataBlocks(ins any, al any, lbls any, body any, inRoots any, acc any) any {
+	if (ins == nil) {
+		if (pairp(body) && (lbls == nil)) {
+			panic("xa-be-wasm-split-data-blocks: unlabeled data item")
+		} else {
+			return reverse(func() any { if pairp(lbls) { return alCons([]any{lbls, xaBeWasmFinalizeBlk(al, body)}, acc) }; return acc }())
+		}
+	} else {
+		x := alHead(ins)
+		op := alHead(x)
+		if alTruthy(inRoots) {
+			lbls1 := func() any { if (op == 0) { return alCons(nth(1, x), lbls) }; return lbls }()
+			body1 := alCons(x, body)
+			if ((op == 0) && alEqual(nth(1, x), "rt_static_roots_end")) {
+				return xaBeWasmSplitDataBlocks(
+					alTail(ins),
+					nil,
+					nil,
+					nil,
+					nil,
+					alCons([]any{lbls1, xaBeWasmFinalizeBlk(al, body1)}, acc),
+				)
+			} else {
+				return xaBeWasmSplitDataBlocks(alTail(ins), al, lbls1, body1, true, acc)
+			}
+		} else if ((op == 50) || (op == 51)) {
+			if pairp(body) {
+				if (lbls == nil) {
+					panic("xa-be-wasm-split-data-blocks: unlabeled data item")
+				} else {
+					return xaBeWasmSplitDataBlocks(
+						alTail(ins),
+						[]any{x},
+						nil,
+						nil,
+						nil,
+						alCons([]any{lbls, xaBeWasmFinalizeBlk(al, body)}, acc),
+					)
+				}
+			} else {
+				return xaBeWasmSplitDataBlocks(alTail(ins), alCons(x, al), lbls, body, nil, acc)
+			}
+		} else if (op == 0) {
+			nm := nth(1, x)
+			if alEqual(nm, "rt_static_roots_start") {
+				if (pairp(body) && (lbls == nil)) {
+					panic("xa-be-wasm-split-data-blocks: unlabeled data item")
+				} else {
+					acc1 := func() any { if pairp(lbls) { return alCons([]any{lbls, xaBeWasmFinalizeBlk(al, body)}, acc) }; return acc }()
+					return xaBeWasmSplitDataBlocks(
+						alTail(ins),
+						func() any { if pairp(body) { return nil }; return al }(),
+						[]any{nm},
+						[]any{x},
+						true,
+						acc1,
+					)
+				}
+			} else if (pairp(body) && (!(alHead(alHead(body)) == 0))) {
+				if (lbls == nil) {
+					panic("xa-be-wasm-split-data-blocks: unlabeled data item")
+				} else {
+					return xaBeWasmSplitDataBlocks(
+						alTail(ins),
+						nil,
+						[]any{nm},
+						[]any{x},
+						nil,
+						alCons([]any{lbls, xaBeWasmFinalizeBlk(al, body)}, acc),
+					)
+				}
+			} else {
+				return xaBeWasmSplitDataBlocks(alTail(ins), al, alCons(nm, lbls), alCons(x, body), nil, acc)
+			}
+		} else if (lbls == nil) {
+			panic(alCat("xa-be-wasm-split-data-blocks: unlabeled data item op ", alStr(op)))
+		} else {
+			return xaBeWasmSplitDataBlocks(alTail(ins), al, lbls, alCons(x, body), nil, acc)
+		}
+	}
+}
+
+// True when any label in `lbls` is present in `ref`.
+// local
+func xaBeWasmBlkLiveP(lbls any, ref any) any {
+	if (lbls == nil) {
+		return nil
+	} else if (!(alGet(ref, alHead(lbls)) == nil)) {
+		return true
+	} else {
+		return xaBeWasmBlkLiveP(alTail(lbls), ref)
+	}
+}
+
+// Collect quad-label references from every block in `blks` that is currently live in `ref`.
+// local
+func xaBeWasmFilterBlksRefs(blks any, ref any) any {
+	if (blks == nil) {
+		return ref
+	} else {
+		b := alHead(blks)
+		return xaBeWasmFilterBlksRefs(
+			alTail(blks),
+			func() any { if alTruthy(xaBeWasmBlkLiveP(alHead(b), ref)) { return xaBeWasmCollectDataRefs(nth(1, b), ref) }; return ref }(),
+		)
+	}
+}
+
+// Flatten instructions of all live blocks in `blks` in original emission order.
+func xaBeWasmFlattenLiveBlks(blks any, ref any, acc any) any {
+	if (blks == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(blks)
+		return xaBeWasmFlattenLiveBlks(
+			alTail(blks),
+			ref,
+			func() any { if alTruthy(xaBeWasmBlkLiveP(alHead(b), ref)) { return xaRevPrepend(nth(1, b), acc) }; return acc }(),
+		)
+	}
+}
+
+// Insert every string in `xs` into label-set map `m`.
+// local
+func xaBeWasmPutLbls(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		return xaBeWasmPutLbls(alTail(xs), alPut(m, alHead(xs), true))
+	}
+}
+
+// Add all data-label references of reachable function indices `ks` from `rmap` into `ref`.
+// local
+func xaBeWasmAddFidxRefs(ks any, rmap any, ref any) any {
+	if (ks == nil) {
+		return ref
+	} else {
+		return xaBeWasmAddFidxRefs(alTail(ks), rmap, xaBeWasmPutLbls(alGet(rmap, alHead(ks)), ref))
+	}
+}
+
+// Compute least-fixpoint data reachability across `rt-blks`, `raw-blks`, `fnclos`, and `strs`.
+// local
+func xaBeWasmDataFix(mod any, funord any, strord any, rtBlks any, rawBlks any, ref any) any {
+	ref1 := xaBeWasmFilterBlksRefs(rtBlks, ref)
+	ref2 := xaBeWasmFilterBlksRefs(rawBlks, ref1)
+	usedClos := xaBeWasmUsedFnclos(funord, mod, ref2, nil)
+	usedStrs := xaBeWasmUsedStrs(strord, mod, ref2, nil)
+	ref3 := xaBeWasmCollectDataRefs(xaNormInsts(reverse(xaEmitDataFnclos(usedClos, mod, nil))), ref2)
+	ref4 := xaBeWasmCollectDataRefs(xaNormInsts(reverse(xaEmitDataStrs(usedStrs, mod, nil))), ref3)
+	if (alLen(ref4) > alLen(ref)) {
+		return xaBeWasmDataFix(mod, funord, strord, rtBlks, rawBlks, ref4)
+	} else {
+		return []any{ref4, usedStrs, usedClos}
+	}
+}
+
+// Scan closure-thunk bodies for any newly reached code labels in `ks`, collecting new call targets and data refs.
+// local
+func xaBeWasmScanCodeThunks(ks any, mc3 any, oobFidx any, seenTh any, tgs any, refs any) any {
+	if (ks == nil) {
+		return []any{seenTh, tgs, refs}
+	} else {
+		fnm := xaBeWasmCodeLblName(alHead(ks), mc3)
+		if ((fnm == nil) || (!(alGet(seenTh, fnm) == nil))) {
+			return xaBeWasmScanCodeThunks(alTail(ks), mc3, oobFidx, seenTh, tgs, refs)
+		} else {
+			sr := xaBeWasmScanRecBody(reverse(xaBeWasmThunkBody(fnm, mc3)), oobFidx, tgs, refs)
+			return xaBeWasmScanCodeThunks(
+				alTail(ks),
+				mc3,
+				oobFidx,
+				alPut(seenTh, fnm, true),
+				alHead(sr),
+				alTail(sr),
+			)
+		}
+	}
+}
+
+// Scan pre-allocated dynamic-closure thunks in `ord` for initial call targets and data refs.
+// local
+func xaBeWasmScanDynThunks(ord any, mc3 any, oobFidx any, seenTh any, tgs any, refs any) any {
+	if (ord == nil) {
+		return []any{seenTh, tgs, refs}
+	} else {
+		fnm := alHead(ord)
+		if (!(alGet(seenTh, fnm) == nil)) {
+			return xaBeWasmScanDynThunks(alTail(ord), mc3, oobFidx, seenTh, tgs, refs)
+		} else {
+			sr := xaBeWasmScanRecBody(reverse(xaBeWasmThunkBody(fnm, mc3)), oobFidx, tgs, refs)
+			return xaBeWasmScanDynThunks(
+				alTail(ord),
+				mc3,
+				oobFidx,
+				alPut(seenTh, fnm, true),
+				alHead(sr),
+				alTail(sr),
+			)
+		}
+	}
+}
+
+// Filter `tgs` to function indices not yet present in `seen`.
+// local
+func xaBeWasmUnseenTgs(tgs any, seen any, acc any) any {
+	if (tgs == nil) {
+		return acc
+	} else if (!(alGet(seen, alHead(tgs)) == nil)) {
+		return xaBeWasmUnseenTgs(alTail(tgs), seen, acc)
+	} else {
+		return xaBeWasmUnseenTgs(alTail(tgs), seen, alCons(alHead(tgs), acc))
+	}
+}
+
+// Iterate joint function + data + closure-thunk reachability to a fixed point.
+// local
+func xaBeWasmJointLoop(roots any, seen any, seenTh any, ref any, cmap any, rmap any, mod any, funord any, strord any, rtBlks any, rawBlks any, mc3 any, oobFidx any) any {
+	seen1 := xaObjWasmPpReach(roots, cmap, seen)
+	ref1 := xaBeWasmAddFidxRefs(mapKeys(seen1), rmap, ref)
+	df := xaBeWasmDataFix(mod, funord, strord, rtBlks, rawBlks, ref1)
+	ref2 := nth(0, df)
+	tr := xaBeWasmScanCodeThunks(mapKeys(ref2), mc3, oobFidx, seenTh, nil, nil)
+	seenTh2 := nth(0, tr)
+	newTgs := xaBeWasmUnseenTgs(nth(1, tr), seen1, nil)
+	ref3 := xaBeWasmPutLbls(nth(2, tr), ref2)
+	if (pairp(newTgs) || (alLen(ref3) > alLen(ref2))) {
+		return xaBeWasmJointLoop(
+			newTgs,
+			seen1,
+			seenTh2,
+			ref3,
+			cmap,
+			rmap,
+			mod,
+			funord,
+			strord,
+			rtBlks,
+			rawBlks,
+			mc3,
+			oobFidx,
+		)
+	} else {
+		return []any{seen1, ref3, nth(1, df), nth(2, df)}
+	}
+}
+
+// Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
+// Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs any, mc3 any) any {
+	mod := alGet(mc3, "cmod")
+	oobFidx := xaBeWasmFidx("rt_wasm_oob_trap", mc3)
+	sr := xaBeWasmScanRecs(preRecs, nimp, oobFidx, map[any]any{}, map[any]any{})
+	dt := xaBeWasmScanDynThunks(alGet(mc3, "thunk-ord"), mc3, oobFidx, map[any]any{}, exportFidxs, nil)
+	rtBlks := xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), nil, nil, nil, nil, nil)
+	owndata := xaBeWasmOwnData()
+	rbigs := reverse(xaCmodXcmbigord(mod))
+	rsyms := reverse(xaCmodXcmsymord(mod))
+	d7 := func() any {
+		__th_1 := xaAsm(nil, label("xa_user_globals_start"), label("xa_const_globals_start"))
+		__th_2 := xaEmitDataBigslots(rbigs, mod, __th_1)
+		__th_3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, __th_2)
+		__th_4 := xaEmitDataSymslots(rsyms, mod, __th_3)
+		__th_5 := xaAsmLbl("xa_const_globals_end", __th_4)
+		__th_6 := xaAsmLbl("xa_mut_globals_start", __th_5)
+		__th_7 := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, __th_6)
+		__th_8 := xaAsmLbl("xa_mut_globals_end", __th_7)
+		__th_9 := xaAsmLbl("xa_user_globals_end", __th_8)
+		__th_10 := xaEmitDataSymstrs(rsyms, mod, __th_9)
+		return xaEmitDataBigstrs(rbigs, mod, __th_10)
+	}()
+	tailRev := func() any {
+		__th_1 := xaAsm(nil, label("xa_exports_table"))
+		__th_2 := xaEmitDataExportsBody(xaExportNamesFor(mod), mod, __th_1)
+		__th_3 := xaEmitExportsTermOnto(__th_2)
+		return xaEmitDataProfTable(mod, __th_3)
+	}()
+	rawBlks := xaBeWasmSplitDataBlocks(
+		xaNormInsts(xaAirPoolRawData(xaCmodXcmdata(mod))),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	baseRef := func() any {
+		__th_1 := alPut(alPut(alPut(map[any]any{}, "rt_static_roots_start", true), "rt_str_empty", true), "rt_semi_size", true)
+		__th_2 := xaBeWasmPutLbls(nth(2, dt), __th_1)
+		__th_3 := xaBeWasmCollectDataRefs(owndata, __th_2)
+		__th_4 := xaBeWasmCollectDataRefs(xaNormInsts(reverse(d7)), __th_3)
+		return xaBeWasmCollectDataRefs(xaNormInsts(reverse(tailRev)), __th_4)
+	}()
+	jf := xaBeWasmJointLoop(
+		nth(1, dt),
+		map[any]any{},
+		nth(0, dt),
+		baseRef,
+		alHead(sr),
+		alTail(sr),
+		mod,
+		xaCmodXcmfunord(mod),
+		reverse(xaCmodXcmstrord(mod)),
+		rtBlks,
+		rawBlks,
+		mc3,
+		oobFidx,
+	)
+	liveSeen := nth(0, jf)
+	refFinal := nth(1, jf)
+	rtdata := xaBeWasmFlattenLiveBlks(rtBlks, refFinal, nil)
+	rawKept := xaBeWasmFlattenLiveBlks(rawBlks, refFinal, nil)
+	udata := func() any {
+		__th_1 := d7
+		__th_2 := xaEmitDataStrs(nth(2, jf), mod, __th_1)
+		__th_3 := xaRevPrepend(rawKept, __th_2)
+		__th_4 := xaEmitDataFnclos(nth(3, jf), mod, __th_3)
+		__th_5 := xaRevPrepend(reverse(tailRev), __th_4)
+		__th_6 := reverse(__th_5)
+		return xaNormInsts(__th_6)
+	}()
+	dataAll := xaAppendFast(rtdata, xaAppendFast(udata, owndata))
+	base := xaBeWasmDataBase(mc3)
+	p1 := xaBeWasmDataPass1(dataAll, base, map[any]any{})
+	ffiBase := xaBeWasmAlign(alHead(p1), 65536)
+	ffiLimit := (ffiBase + xaBeWasmFfiSize(mc3))
+	mmapBase := ffiLimit
+	amap := func() any {
+		__th_1 := alTail(p1)
+		__th_2 := xaBeWasmMput("rt_wasm_scratch_cells", xaBeWasmScratch(mc3), __th_1)
+		__th_3 := xaBeWasmMput("rt_wasm_mmap_base", mmapBase, __th_2)
+		__th_4 := xaBeWasmMput("rt_wasm_ffi_base", ffiBase, __th_3)
+		return xaBeWasmMput("rt_wasm_ffi_limit", ffiLimit, __th_4)
+	}()
+	p2 := xaBeWasmDataPass2(dataAll, base, amap, mc3, nil)
+	segs := xaBeWasmSegments(reverse(alHead(p2)), base)
+	return []any{segs, amap, ffiBase, ffiLimit, mmapBase, alTail(p2), liveSeen}
+}
+
+// Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
+func xaBeWasmFinishFuncsLive(recs any, idx any, thunkBase any, liveSeen any, amap any, mc any, acc any, names any) any {
+	if (recs == nil) {
+		return []any{reverse(acc), mc, reverse(names)}
+	} else {
+		r := alHead(recs)
+		if ((idx < thunkBase) && (alGet(liveSeen, idx) == nil)) {
+			return xaBeWasmFinishFuncsLive(
+				alTail(recs),
+				alWrap((idx + 1)),
+				thunkBase,
+				liveSeen,
+				amap,
+				mc,
+				alCons([]any{0, nil, nil, nil, nil}, acc),
+				alCons(nth(0, r), names),
+			)
+		} else {
+			tr := xaBeWasmTypeIdx(nth(1, r), nth(2, r), mc)
+			pp := xaObjWasmPpBody(
+				xaBeWasmResolveBody(nth(4, r), amap, nil),
+				xaObjWasmLen(nth(1, r)),
+				nth(3, r),
+				nth(2, r),
+				xaBeWasmFidx("rt_wasm_oob_trap", mc),
+			)
+			return xaBeWasmFinishFuncsLive(
+				alTail(recs),
+				alWrap((idx + 1)),
+				thunkBase,
+				liveSeen,
+				amap,
+				alTail(tr),
+				alCons([]any{alHead(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)}, acc),
+				alCons(nth(0, r), names),
+			)
+		}
 	}
 }
 

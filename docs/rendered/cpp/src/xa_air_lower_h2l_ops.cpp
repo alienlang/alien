@@ -6476,6 +6476,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ki = xa_air_h2l_arg_fix_p(int64_t{2}, ak2, orig_args, args, kmap, valtbl, blocks);
     const auto kx = al_if(al_truthy(xa_air_h2l_tvec_float_p(ek)), [&]() { return xa_air_h2l_arg_kind_p(int64_t{3}, nullptr, orig_args, args, kmap, "f64"); }, [&]() { return xa_air_h2l_arg_fix_p(int64_t{3}, nullptr, orig_args, args, kmap, valtbl, blocks); });
     return xa_air_h2l_emit_packed_set(ek, args, kv, ki, kx, dst, st0);
+  } else if ((!al_is_null(dst)) &&
+    (xa_word_u8set_width(cname) > int64_t{0}) &&
+    (xa_list_len(args) == int64_t{4}) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
+    al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val") &&
+    al_equal(xa_air_v_op_type(al_nth(int64_t{2}, args), valtbl), "val") &&
+    al_equal(xa_air_v_op_type(al_nth(int64_t{3}, args), valtbl), "val")) {
+    const auto w = xa_word_u8set_width(cname);
+    const auto kv = xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "u8-vec");
+    const auto ck = xa_air_h2l_const_nonneg_idx(
+      al_nth(int64_t{2}, args),
+      nullptr,
+      xa_air_h2l_const_fixnum(al_nth(int64_t{2}, args), valtbl, blocks),
+      int64_t{268435450}
+    );
+    const auto ki = al_or(
+      (!al_is_null(ck)),
+      [&]() -> AlVal {
+        return xa_air_h2l_arg_fix_p(int64_t{2}, ak2, orig_args, args, kmap, valtbl, blocks);
+      }
+    );
+    const auto kx = xa_air_h2l_arg_fix_p(int64_t{3}, nullptr, orig_args, args, kmap, valtbl, blocks);
+    return xa_air_h2l_word_emit_u8set(w, args, kv, ki, kx, ck, dst, st0);
   } else if (al_equal(cname, "rt_fbip_strbuf_push_byte") &&
     (!al_is_null(dst)) &&
     (xa_list_len(args) == int64_t{3}) &&

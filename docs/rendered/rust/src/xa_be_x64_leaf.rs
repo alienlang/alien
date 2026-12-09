@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1001,12 +1001,13 @@ pub fn xa_be_x64_leaf_clone_ir(u_ir: Val, flbl: Val, leaf_lbl: Val, pfx: Val, fi
     }
 }
 
-/// Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
-/// and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
-/// miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
-pub fn xa_be_x64_emit_export_c_tramp_leaf(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, clone: Val) -> Val {
+/// Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+/// guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+/// returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+/// with every C argument register intact.
+pub fn xa_be_x64_emit_export_c_tramp_leaf_err(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, on_err: Val, clone: Val) -> Val {
     let l_slow = concat(".Ltramp_slow_", c_sym);
-    let slow = xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, None);
+    let slow = xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, None, on_err);
     let g0 = {
         let __th_1 = vec![vec![0, c_sym]];
         let __th_2 = cons(vec![16, 11, "rt_lib_init_state"], __th_1);
@@ -1024,6 +1025,11 @@ pub fn xa_be_x64_emit_export_c_tramp_leaf(c_sym: Val, alien_fn: Val, params: Val
     } else {
         panic!("{}", concat("xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: ", c_sym));
     }
+}
+
+/// Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel.
+pub fn xa_be_x64_emit_export_c_tramp_leaf(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, clone: Val) -> Val {
+    xa_be_x64_emit_export_c_tramp_leaf_err(c_sym, alien_fn, params, ret_ty, 0, clone)
 }
 
 /// Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
@@ -1080,7 +1086,7 @@ pub fn xa_be_x64_leaf_tramp_try(d: Val, flbl: Val, idx: Val) -> Val {
     if clone.is_none() {
         None
     } else {
-        xa_be_x64_emit_export_c_tramp_leaf(c_sym, flbl, params, ret_ty, clone)
+        xa_be_x64_emit_export_c_tramp_leaf_err(c_sym, flbl, params, ret_ty, xa_ffi_exp_on_error(d), clone)
     }
 }
 

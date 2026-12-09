@@ -1630,20 +1630,30 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return 0
 		} else if (alEqual(nm, "rt_b_uring_open") || alEqual(nm, "rt_b_uring_close")) {
 			return 1
-		} else if (alEqual(nm, "rt_b_uring_batch_pwrite_sync") || alEqual(nm, "rt_b_uring_ring_pread_u8")) {
+		} else if (alEqual(nm, "rt_b_uring_batch_pwrite_sync") ||
+			alEqual(nm, "rt_b_uring_ring_pread_u8") ||
+			alEqual(nm, "rt_b_u8_vec_fill")) {
 			return 4
-		} else if (alEqual(nm, "rt_b_uring_ring_pwrite_sync") || alEqual(nm, "rt_b_u8_vec_copy_str_2d")) {
+		} else if (alEqual(nm, "rt_b_uring_ring_pwrite_sync") ||
+			alEqual(nm, "rt_b_u8_vec_copy_str_2d") ||
+			alEqual(nm, "rt_b_u8_vec_copy")) {
 			return 5
 		} else if (alEqual(nm, "rt_b_unix_read_line_bounded") ||
 			alEqual(nm, "rt_b_unix_write_bounded") ||
 			alEqual(nm, "rt_b_u8_vec_set") ||
+			alEqual(nm, "rt_b_u8_vec_set_u16") ||
+			alEqual(nm, "rt_b_u8_vec_set_u32") ||
+			alEqual(nm, "rt_b_u8_vec_set_u56") ||
 			alEqual(nm, "rt_b_u8_vec_find") ||
 			alEqual(nm, "rt_b_u8_vec_copy_str") ||
 			alEqual(nm, "rt_b_uring_batch_pread_u8")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_unix_write") ||
 			alEqual(nm, "rt_b_u8_vec_make") ||
-			alEqual(nm, "rt_b_u8_vec_ref")) {
+			alEqual(nm, "rt_b_u8_vec_ref") ||
+			alEqual(nm, "rt_b_u8_vec_u16_at") ||
+			alEqual(nm, "rt_b_u8_vec_u32_at") ||
+			alEqual(nm, "rt_b_u8_vec_u56_at")) {
 			return 2
 		} else if (alEqual(nm, "rt_b_unix_listen") ||
 			alEqual(nm, "rt_b_unix_accept") ||

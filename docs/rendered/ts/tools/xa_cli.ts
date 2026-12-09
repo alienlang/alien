@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 36 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 38 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -296,6 +296,12 @@ export function xacFlagForKey(opts: XacOpts, k: string): string {
     return "--link-lib";
   } else if (al_equal(k, "link-dirs-rev")) {
     return "--link-dir";
+  } else if (al_equal(k, "a64-lse")) {
+    if (al_equal((opts.get("a64-lse") ?? null), "off")) {
+      return "--no-a64-lse";
+    } else {
+      return "--a64-lse";
+    }
   } else {
     return ("--" + k);
   }
@@ -432,6 +438,8 @@ function xacCheckOnlyConflictErr(opts: XacOpts): unknown {
     return "--check-only cannot be combined with --acr";
   } else if (al_truthy((opts.get("lib") ?? null))) {
     return "--check-only cannot be combined with --lib";
+  } else if (al_truthy((opts.get("strict-c-abi") ?? null))) {
+    return "--check-only cannot be combined with --strict-c-abi";
   } else if ((!((opts.get("assemble") ?? null) === null))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -978,7 +986,7 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
       (!((opts.get("sdk-version") ?? null) === null))))) {
     return cons(
       "compile",
-      ("--acr on " + (opts.get("target") ?? null) + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types and -O2")
+      ("--acr on " + (opts.get("target") ?? null) + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types, --strict-c-abi and -O2")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) && al_truthy((opts.get("no-typecheck") ?? null)))) {
     return cons("compile", ("--acr on " + (opts.get("target") ?? null) + " does not support --no-typecheck"));
@@ -1160,6 +1168,32 @@ export function xacOutputModeCount(opts: XacOpts): bigint {
   return al_wrap((((!((opts.get("bin") ?? null) === null)) ? 1n : 0n) + al_wrap((((!((opts.get("out-obj") ?? null) === null)) ? 1n : 0n) + al_wrap((((!((opts.get("link-exe") ?? null) === null)) ? 1n : 0n) + al_wrap((((!((opts.get("link-shared") ?? null) === null)) ? 1n : 0n) + ((!((opts.get("link-staticlib") ?? null) === null)) ? 1n : 0n)))))))));
 }
 
+/** Return the first active `--wasm-*` flag name in opts, or nil if none is set. */
+// local
+function xacFirstWasmFlag(opts: XacOpts): unknown {
+  if (al_truthy((opts.get("wasm-no-eh") ?? null))) {
+    return "--wasm-no-eh";
+  } else if (al_truthy((opts.get("wasm-no-simd") ?? null))) {
+    return "--wasm-no-simd";
+  } else if (al_truthy((opts.get("wasm-no-tail-call") ?? null))) {
+    return "--wasm-no-tail-call";
+  } else if (al_truthy((opts.get("wasm-compact") ?? null))) {
+    return "--wasm-compact";
+  } else if (al_truthy((opts.get("wasm-strip") ?? null))) {
+    return "--wasm-strip";
+  } else if (al_truthy((opts.get("wasm-embedded") ?? null))) {
+    return "--wasm-embedded";
+  } else if (al_truthy((opts.get("wasm-import-memory") ?? null))) {
+    return "--wasm-import-memory";
+  } else if ((!((opts.get("wasm-min-pages") ?? null) === null))) {
+    return "--wasm-min-pages";
+  } else if ((!((opts.get("wasm-max-pages") ?? null) === null))) {
+    return "--wasm-max-pages";
+  } else {
+    return null;
+  }
+}
+
 /** Return the first active multi-target/object/link flag name in opts, or nil if none is set. */
 export function xacFirstMtFlag(opts: XacOpts): unknown {
   if ((!((opts.get("out-obj") ?? null) === null))) {
@@ -1172,6 +1206,8 @@ export function xacFirstMtFlag(opts: XacOpts): unknown {
     return "--link-staticlib";
   } else if (al_truthy((opts.get("lib") ?? null))) {
     return "--lib";
+  } else if (al_truthy((opts.get("strict-c-abi") ?? null))) {
+    return "--strict-c-abi";
   } else if ((!((opts.get("lib-prefix") ?? null) === null))) {
     return "--lib-prefix";
   } else if ((!((opts.get("emit-header") ?? null) === null))) {
@@ -1188,6 +1224,14 @@ export function xacFirstMtFlag(opts: XacOpts): unknown {
     return "--link-lib";
   } else if ((!((opts.get("link-dirs-rev") ?? null) === null))) {
     return "--link-dir";
+  } else if (al_truthy(xacWasmFlagsP(opts))) {
+    return xacFirstWasmFlag(opts);
+  } else if ((!((opts.get("a64-lse") ?? null) === null))) {
+    if (al_equal((opts.get("a64-lse") ?? null), "off")) {
+      return "--no-a64-lse";
+    } else {
+      return "--a64-lse";
+    }
   } else {
     return null;
   }
@@ -1300,6 +1344,11 @@ export function xacMtConflictErr(opts: XacOpts): unknown {
       "cli",
       ("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " + tgt)
     );
+  } else if (((!((opts.get("a64-lse") ?? null) === null)) && (!al_truthy(xacAnyA64TargetP(opts))))) {
+    return cons(
+      "cli",
+      ((al_equal((opts.get("a64-lse") ?? null), "off") ? "--no-a64-lse" : "--a64-lse") + " is only supported on AArch64 targets; got " + tgt)
+    );
   } else if (((!((opts.get("emit-modulemap") ?? null) === null)) &&
     ((opts.get("emit-header") ?? null) === null))) {
     return cons("cli", "--emit-modulemap requires --emit-header <path>");
@@ -1347,6 +1396,8 @@ export function xacMtConflictErr(opts: XacOpts): unknown {
     return cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
   } else if (((!((opts.get("emit-header") ?? null) === null)) && (!al_truthy(xacObjModeP(opts))))) {
     return cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+  } else if ((al_truthy((opts.get("strict-c-abi") ?? null)) && (!al_truthy(xacObjModeP(opts))))) {
+    return cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
   } else if ((((!((opts.get("link-libs-rev") ?? null) === null)) ||
       (!((opts.get("link-dirs-rev") ?? null) === null))) &&
     ((opts.get("link-exe") ?? null) === null) &&
@@ -1374,6 +1425,29 @@ export function xacMtConflictErr(opts: XacOpts): unknown {
   }
 }
 
+/** Apply ALIEN_A64_LSE=1|0 only for AArch64 compile invocations after non-compile mode conflict checks pass. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacApplyLseEnv(opts: XacOpts): XacOpts {
+  if ((((opts.get("a64-lse") ?? null) === null) &&
+    (xacActiveNonCompileFlag(opts) === null) &&
+    (!(al_truthy((opts.get("check-only") ?? null)))) &&
+    (!(al_truthy((opts.get("assemble") ?? null)))) &&
+    (!(al_truthy((opts.get("help") ?? null)))) &&
+    al_truthy(xacAnyA64TargetP(opts)))) {
+    const lseEnv = xacGetenv("ALIEN_A64_LSE");
+    if (al_equal(lseEnv, "1")) {
+      return mapPut(opts, "a64-lse", "on");
+    } else if (al_equal(lseEnv, "0")) {
+      return mapPut(opts, "a64-lse", "off");
+    } else {
+      return opts;
+    }
+  } else {
+    return opts;
+  }
+}
+
 /** Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch. */
 /** @caps (!io !fs !net !exec !try) */
 export function xaCliMain(): bigint {
@@ -1398,10 +1472,8 @@ export function xaCliMain(): bigint {
   } else {
     return xacLetOkWith(
       e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))),
-      (opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs((opts00.get("args") ?? null)))),
+      (opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs((opts0.get("args") ?? null)))),
       (() => {
-        const lseEnv = (((opts00.get("a64-lse") ?? null) === null) ? xacGetenv("ALIEN_A64_LSE") : null);
-        const opts0 = (al_equal(lseEnv, "1") ? mapPut(opts00, "a64-lse", "on") : (al_equal(lseEnv, "0") ? mapPut(opts00, "a64-lse", "off") : opts00));
         const sourceOutputErr = xacSourceOutputConflictErr(opts0);
         const irErr = xacVerifyIrConflictErr(opts0);
         const preErr = (al_truthy((opts0.get("help") ?? null)) ? null : ((al_truthy((opts0.get("strict-types") ?? null)) &&
@@ -1440,17 +1512,18 @@ export function xaCliMain(): bigint {
         if ((!(preErr === null))) {
           return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
         } else {
+          const opts1 = xacApplyLseEnv(opts0);
           const mres = xacMatKeys(
             (
-              al_truthy((opts0.get("fmt-in-place") ?? null))
+              al_truthy((opts1.get("fmt-in-place") ?? null))
                 ? ["file-arg", "aln-file-arg", "jit-aln"]
                 : ["file", "file-arg", "aln-file-arg", "jit-aln"]
             ),
-            opts0,
+            opts1,
             null
           );
           if ((head(mres) === null)) {
-            const rc = xacErrOpts(opts0, "cli", head(tail(mres)), 1n, t0);
+            const rc = xacErrOpts(opts1, "cli", head(tail(mres)), 1n, t0);
             xacRmTempDir(tail(tail(mres)));
             return rc;
           } else {

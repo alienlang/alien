@@ -1659,21 +1659,33 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                 (nm == "rt_b_uring_open" || nm == "rt_b_uring_close") -> {
                     return 1L
                 }
-                (nm == "rt_b_uring_batch_pwrite_sync" || nm == "rt_b_uring_ring_pread_u8") -> {
+                (nm == "rt_b_uring_batch_pwrite_sync" ||
+                    nm == "rt_b_uring_ring_pread_u8" ||
+                    nm == "rt_b_u8_vec_fill") -> {
                     return 4L
                 }
-                (nm == "rt_b_uring_ring_pwrite_sync" || nm == "rt_b_u8_vec_copy_str_2d") -> {
+                (nm == "rt_b_uring_ring_pwrite_sync" ||
+                    nm == "rt_b_u8_vec_copy_str_2d" ||
+                    nm == "rt_b_u8_vec_copy") -> {
                     return 5L
                 }
                 (nm == "rt_b_unix_read_line_bounded" ||
                     nm == "rt_b_unix_write_bounded" ||
                     nm == "rt_b_u8_vec_set" ||
+                    nm == "rt_b_u8_vec_set_u16" ||
+                    nm == "rt_b_u8_vec_set_u32" ||
+                    nm == "rt_b_u8_vec_set_u56" ||
                     nm == "rt_b_u8_vec_find" ||
                     nm == "rt_b_u8_vec_copy_str" ||
                     nm == "rt_b_uring_batch_pread_u8") -> {
                     return 3L
                 }
-                (nm == "rt_b_unix_write" || nm == "rt_b_u8_vec_make" || nm == "rt_b_u8_vec_ref") -> {
+                (nm == "rt_b_unix_write" ||
+                    nm == "rt_b_u8_vec_make" ||
+                    nm == "rt_b_u8_vec_ref" ||
+                    nm == "rt_b_u8_vec_u16_at" ||
+                    nm == "rt_b_u8_vec_u32_at" ||
+                    nm == "rt_b_u8_vec_u56_at") -> {
                     return 2L
                 }
                 (nm == "rt_b_unix_listen" ||

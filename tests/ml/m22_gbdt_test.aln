@@ -1,0 +1,142 @@
+;;; tests/ml/m22_gbdt_test.aln -- Unit, Newton-gain parity & residual boosting tests for ml.gbdt.
+;;; verify: alien -O1 --caps none --lib-dir lib --file tests/ml/m22_gbdt_test.aln --run main
+;;; verify: alien -O2 --caps none --lib-dir lib --file tests/ml/m22_gbdt_test.aln --run main
+
+(import ml.gbdt :as gb)
+(import ml.eval_recsys :as ev)
+
+(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def assert-true ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "FAIL: " msg))))
+
+(def assert-near ((a f64) (b f64) (tol f64) (msg str)) -> i64
+  (if (f64< (abs-f64 (f64- a b)) tol)
+    0
+    (error (cat "FAIL: " msg " got=" (f64->str a) " expected=" (f64->str b)))))
+
+(def fill-f64 ((xs (list f64)) (v !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) v (fill-f64 (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+
+(def mk-f64 ((xs (list f64))) -> f64-vec
+  (let (((v !f64-vec) (f64-vec-make (length xs) 0.0)))
+    (fill-f64 xs v 0)))
+
+;; Test 1: Exact closed-form 1-tree depth-1 weighted MSE leaf values (-lr * G / (H + l2)).
+(def test-exact-mse-newton () -> i64
+  (let* ((x (mk-f64 (list 0.0 0.0 1.0 1.0)))
+         (y (mk-f64 (list 0.0 0.0 4.0 4.0)))
+         (w (mk-f64 (list 1.0 2.0 1.0 3.0)))
+         ;; Weighted mean = (0 + 0 + 4 + 12) / 7 = 16/7
+         ;; Left (x=0): G_L = 3 * (16/7 - 0) = 48/7, H_L = 3 -> v_L = -0.5 * (48/7) / (3 + 2) = -24/35
+         ;; Right (x=1): G_R = 4 * (16/7 - 4) = -48/7, H_R = 4 -> v_R = -0.5 * (-48/7) / (4 + 2) = 4/7
+         (cfg (gb/make-gbdtcfg 1 1 4 0.5 2.0 0.5 1.0 1 7))
+         (m (gb/gbdt-fit x y w 4 1 cfg))
+         (p (gb/gbdt-predict m x 4))
+         (bs (f64/ 16.0 7.0))
+         (exp-l (f64- bs (f64/ 24.0 35.0)))
+         (exp-r (f64+ bs (f64/ 4.0 7.0)))
+         (_1 (assert-near (gb/gbdtmodel-base-score m) bs 1e-12 "weighted MSE base score"))
+         (_2 (assert-near (f64-vec-ref p 0) exp-l 1e-12 "left leaf exact Newton step"))
+         (_3 (assert-near (f64-vec-ref p 2) exp-r 1e-12 "right leaf exact Newton step")))
+    0))
+
+;; Test 2: Non-linear XOR classification (linear model NE=1.0; depth-2 oblivious GBDT -> NE < 0.05, AUC = 1.0).
+(def build-xor-x ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    out
+    (let* ((q (fxmod i 4))
+           (x0 (if (or (fx= q 0) (fx= q 1)) -1.0 1.0))
+           (x1 (if (or (fx= q 0) (fx= q 2)) -1.0 1.0))
+           (noise (f64* 0.01 (f64 (fxmod i 7))))
+           ((o1 !f64-vec) (f64-vec-set out (fx* i 2) (f64+ x0 noise))))
+      (build-xor-x (f64-vec-set o1 (fx+ (fx* i 2) 1) (f64+ x1 noise)) (fx+ i 1) n))))
+
+(def build-xor-y ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    out
+    (let* ((q (fxmod i 4))
+           (yv (if (or (fx= q 1) (fx= q 2)) 1.0 0.0)))
+      (build-xor-y (f64-vec-set out i yv) (fx+ i 1) n))))
+
+(def build-w ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    out
+    (let* ((q (fxmod i 4))
+           (wv (cond ((fx= q 0) 1.0) ((fx= q 1) 2.5) ((fx= q 2) 1.5) (t 3.0))))
+      (build-w (f64-vec-set out i wv) (fx+ i 1) n))))
+
+(def test-xor-logloss () -> i64
+  (let* ((n 64)
+         ((xb !f64-vec) (f64-vec-make (fx* n 2) 0.0))
+         ((yb !f64-vec) (f64-vec-make n 0.0))
+         ((wb !f64-vec) (f64-vec-make n 0.0))
+         (x (build-xor-x xb 0 n))
+         (y (build-xor-y yb 0 n))
+         (w (build-w wb 0 n))
+         (cfg (gb/make-gbdtcfg 30 2 8 0.35 1.0 0.1 1.0 0 123))
+         (m (gb/gbdt-fit x y w n 2 cfg))
+         (z (gb/gbdt-predict m x n))
+         (ne (ev/weighted-ne-from-logits z y w))
+         (auc (ev/weighted-roc-auc z y w))
+         (_1 (assert-true (f64< ne 0.05) "XOR oblivious GBDT achieves NE < 0.05"))
+         (_2 (assert-near auc 1.0 1e-12 "XOR oblivious GBDT achieves ROC-AUC = 1.0")))
+    0))
+
+;; Test 3: Base-margin residual boosting improves over imperfect margin and is deterministic under col-subsample.
+(def test-base-margin-and-determinism () -> i64
+  (let* ((n 64)
+         ((xb !f64-vec) (f64-vec-make (fx* n 2) 0.0))
+         ((yb !f64-vec) (f64-vec-make n 0.0))
+         ((wb !f64-vec) (f64-vec-make n 0.0))
+         (x (build-xor-x xb 0 n))
+         (y (build-xor-y yb 0 n))
+         (w (build-w wb 0 n))
+         (bm (f64-vec-make n -0.3))
+         (ne0 (ev/weighted-ne-from-logits bm y w))
+         (cfg (gb/make-gbdtcfg 15 2 8 0.25 1.5 0.1 0.8 0 99))
+         (m1 (gb/gbdt-fit-margin x y w n 2 bm cfg))
+         (m2 (gb/gbdt-fit-margin x y w n 2 bm cfg))
+         (z1 (gb/gbdt-predict-margin m1 x n bm))
+         (z2 (gb/gbdt-predict-margin m2 x n bm))
+         (ne1 (ev/weighted-ne-from-logits z1 y w))
+         (_1 (assert-true (f64< ne1 (f64* ne0 0.25)) "base-margin GBDT slashes NE by >4x"))
+         (_2 (assert-near (f64-vec-ref z1 0) (f64-vec-ref z2 0) 1e-12 "seeded col-subsample determinism"))
+         (_3 (assert-near (f64-vec-ref z1 37) (f64-vec-ref z2 37) 1e-12 "seeded col-subsample determinism row 37")))
+    0))
+
+
+;; Test 4: Asymmetric leaf-wise best-first GBDT (exact 2-leaf Newton parity + asymmetric XOR NE < 0.05).
+(def test-leafwise-gbdt () -> i64
+  (let* ((x (mk-f64 (list 0.0 0.0 1.0 1.0)))
+         (y (mk-f64 (list 0.0 0.0 4.0 4.0)))
+         (w (mk-f64 (list 1.0 2.0 1.0 3.0)))
+         (cfg (gb/make-gbdtcfg 1 1 4 0.5 2.0 0.5 1.0 1 7))
+         (m (gb/gbdt-fit-leafwise x y w 4 1 2 cfg))
+         (p (gb/gbdt-predict-leafwise m x 4))
+         (bs (f64/ 16.0 7.0))
+         (_1 (assert-near (f64-vec-ref p 0) (f64- bs (f64/ 24.0 35.0)) 1e-12 "leafwise left exact Newton"))
+         (_2 (assert-near (f64-vec-ref p 2) (f64+ bs (f64/ 4.0 7.0)) 1e-12 "leafwise right exact Newton"))
+         (n 64)
+         ((xb !f64-vec) (f64-vec-make (fx* n 2) 0.0))
+         ((yb !f64-vec) (f64-vec-make n 0.0))
+         ((wb !f64-vec) (f64-vec-make n 0.0))
+         (xx (build-xor-x xb 0 n))
+         (yy (build-xor-y yb 0 n))
+         (ww (build-w wb 0 n))
+         (bm (f64-vec-make n -0.25))
+         (cfg2 (gb/make-gbdtcfg 25 2 8 0.30 1.0 0.1 1.0 0 55))
+         (m2 (gb/gbdt-fit-leafwise-margin xx yy ww n 2 bm 4 cfg2))
+         (z2 (gb/gbdt-predict-leafwise-margin m2 xx n bm))
+         (ne2 (ev/weighted-ne-from-logits z2 yy ww))
+         (auc2 (ev/weighted-roc-auc z2 yy ww))
+         (_3 (assert-true (f64< ne2 0.05) "leafwise XOR NE < 0.05"))
+         (_4 (assert-near auc2 1.0 1e-12 "leafwise XOR AUC = 1.0")))
+    0))
+
+(def main () -> str
+  (let* ((_1 (test-exact-mse-newton))
+         (_2 (test-xor-logloss))
+         (_3 (test-base-margin-and-determinism))
+         (_4 (test-leafwise-gbdt)))
+    "M22_GBDT_OK"))

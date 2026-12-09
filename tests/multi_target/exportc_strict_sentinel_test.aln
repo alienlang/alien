@@ -1,0 +1,418 @@
+#!/usr/bin/env alien-run
+;;; End-to-end tests for --strict-c-abi 64-bit integer soundness and export-c :on-error sentinels.
+;;; Covers compile-time checks, C99 header comments, x86-64/AArch64/Android/Win64/Darwin object codegen,
+;;; live x86-64 Linux C host, optional live AArch64 QEMU host, and live Wasm32 Node host.
+(import sh :as sh)
+(import str :as s)
+
+;; Execute a subprocess and return its (rc stdout stderr) list.
+(def- es-run ((cmd (list str))) -> (list any) (!exec)
+  (sys-exec cmd ""))
+
+;; Record one assertion outcome, printing [PASS] or [FAIL] with details on failure.
+(def- es-chk ((st i64) (name str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) st)
+    (progn (print-err (cat "[FAIL] " name ": " detail)) (+ st 1))))
+
+;; Combine stdout and stderr from a sys-exec result for substring matching.
+(def- es-out ((r (list any))) -> str
+  (cat (str (at r 1)) "\n" (str (at r 2))))
+
+;; Compile one Alien source snippet via build/alien with extra flags and return the sys-exec list.
+(def- es-compile ((dir str) (tag str) (src str) (flags (list str))) -> (list any) (!fs !exec)
+  (let ((sp (cat dir "/" tag ".aln"))
+        (op (cat dir "/" tag ".o")))
+    (write-file sp src)
+    (es-run (append (list "./build/alien" "--file" sp "--out-obj" op) flags))))
+
+;; Assert that compiling src with flags fails and mentions substr in diagnostics.
+(def- es-expect-fail ((st i64) (dir str) (tag str) (src str) (flags (list str)) (substr str) (name str)) -> i64 (!io !fs !exec)
+  (let* ((r (es-compile dir tag src flags))
+         (rc (at r 0))
+         (out (es-out r))
+         (ok (and (not (= rc 0)) (s/contains out substr))))
+    (es-chk st name ok (cat "rc=" (str rc) " expected '" substr "' in: " (s/trim out)))))
+
+;; Assert that compiling src with flags succeeds with exit code 0.
+(def- es-expect-ok ((st i64) (dir str) (tag str) (src str) (flags (list str)) (name str)) -> i64 (!io !fs !exec)
+  (let* ((r (es-compile dir tag src flags))
+         (rc (at r 0)))
+    (es-chk st name (= rc 0) (cat "rc=" (str rc) " out: " (s/trim (es-out r))))))
+
+;; Verify compile-time positive and negative --strict-c-abi checks across CLI and compiler entrypoints.
+(def- es-test-strict-c-abi ((st0 i64) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((narrow "(def f ((x i64)) -> i64 x)\n(export-c \"f_c\" f ((x i64)) -> i64)\n")
+         (narrow-fix "(def f ((x fixnum)) -> i64 x)\n(export-c \"f_c\" f ((x int)) -> i64)\n")
+         (narrow-cb (cat "(extern-c reg \"reg_cb\" ((cb (c-fn ((x i64)) -> i64))) -> i64)\n"
+                         "(def h ((x i64)) -> i64 x)\n"
+                         "(def run () -> i64 !ffi (reg (ffi-callback h ((x i64)) -> i64)))\n"
+                         "(export-c \"run_c\" run () -> i64)\n"))
+         (wide-ret-narrow "(def f ((x int)) -> i64 (if (= x 0) 0 1))\n(export-c \"f_c\" f ((x i64)) -> i64)\n")
+         (narrow-i32 "(def f ((x i64) (y i64)) -> i64 (+ x y))\n(export-c \"f_c\" f ((x i32) (y u32)) -> i64)\n")
+         (st1 (es-expect-fail st0 dir "sc1" narrow (list "--lib" "--strict-c-abi") "--strict-c-abi"
+                "strict-c-abi rejects narrow i64 param for C i64"))
+         (st2 (es-expect-fail st1 dir "sc2" narrow-fix (list "--lib" "--strict-c-abi") "--strict-c-abi"
+                "strict-c-abi rejects narrow fixnum param for C int"))
+         (st3 (es-expect-fail st2 dir "sc3" narrow-cb (list "--lib" "--strict-c-abi") "--strict-c-abi"
+                "strict-c-abi rejects narrow i64 callback param for C i64"))
+         (st4 (es-expect-ok st3 dir "sc4" narrow (list "--lib")
+                "non-strict accepts legacy narrow i64 param for C i64"))
+         (st5 (es-expect-ok st4 dir "sc5" wide-ret-narrow (list "--lib" "--strict-c-abi")
+                "strict-c-abi accepts int param and narrow i64 return"))
+         (st6 (es-expect-ok st5 dir "sc6" narrow-i32 (list "--lib" "--strict-c-abi")
+                "strict-c-abi accepts narrow i64 param for C i32 and u32"))
+         (st7 (es-expect-fail st6 dir "sc7" narrow (list "--target" "aarch64-linux" "--lib" "--strict-c-abi")
+                "--strict-c-abi" "strict-c-abi rejects narrow i64 on aarch64-linux"))
+         (st8 (es-expect-fail st7 dir "sc8" narrow (list "--target" "wasm32-unknown-unknown" "--lib" "--strict-c-abi")
+                "--strict-c-abi" "strict-c-abi rejects narrow i64 on wasm32"))
+         (st9 (es-expect-fail st8 dir "sc9" narrow (list "--target" "aarch64-apple-darwin" "--acr" "--lib" "--strict-c-abi")
+                "--strict-c-abi" "strict-c-abi rejects narrow i64 on acr darwin"))
+         (st10 (es-expect-fail st9 dir "sc10" narrow (list "--target" "x86-64-linux-android" "--acr" "--lib" "--strict-c-abi")
+                 "--strict-c-abi" "strict-c-abi rejects narrow i64 on acr x86-64 android"))
+         (r-elf (es-run (list "./build/alien" "--file" (cat dir "/sc1.aln") "--out-elf" (cat dir "/bad.elf") "--strict-c-abi")))
+         (st11 (es-chk st10 "strict-c-abi rejected with --out-elf"
+                 (and (not (= (at r-elf 0) 0)) (s/contains (es-out r-elf) "--strict-c-abi requires"))
+                 (s/trim (es-out r-elf))))
+         (r-dir (es-run (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                              "--target" "x86-64-linux" "--lib" "--strict-c-abi"
+                              "--file" (cat dir "/sc1.aln") "--out-obj" (cat dir "/sc_dir.o")))))
+    (es-chk st11 "alien-compiler direct --strict-c-abi rejects narrow i64"
+      (and (not (= (at r-dir 0) 0)) (s/contains (es-out r-dir) "--strict-c-abi"))
+      (s/trim (es-out r-dir)))))
+
+;; Verify compile-time validation of invalid :on-error types, values, ranges, and option spelling.
+(def- es-test-on-error-validation ((st0 i64) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((st1 (es-expect-fail st0 dir "oe1"
+                "(def f () nil)\n(export-c \"f_c\" f () -> void :on-error -1)\n"
+                (list "--lib") "only allowed on integer/pointer" "on-error rejected on void"))
+         (st2 (es-expect-fail st1 dir "oe2"
+                "(def f () -> bool t)\n(export-c \"f_c\" f () -> bool :on-error 0)\n"
+                (list "--lib") "only allowed on integer/pointer" "on-error rejected on bool even for 0"))
+         (st3 (es-expect-fail st2 dir "oe3"
+                "(def f () -> f64 1.0)\n(export-c \"f_c\" f () -> f64 :on-error -1)\n"
+                (list "--lib") "only allowed on integer/pointer" "on-error rejected on f64"))
+         (st4 (es-expect-fail st3 dir "oe4"
+                "(def f () -> f64 1.0)\n(export-c \"f_c\" f () -> f32 :on-error -1)\n"
+                (list "--lib") "only allowed on integer/pointer" "on-error rejected on f32"))
+         (st5 (es-expect-fail st4 dir "oe5"
+                "(def f () -> i64 0)\n(export-c \"f_c\" f () -> i32 :on-error -2147483649)\n"
+                (list "--lib") "out of range" "on-error i32 below INT32_MIN rejected"))
+         (st6 (es-expect-fail st5 dir "oe6"
+                "(def f () -> i64 0)\n(export-c \"f_c\" f () -> i32 :on-error 2147483648)\n"
+                (list "--lib") "out of range" "on-error i32 above INT32_MAX rejected"))
+         (st7 (es-expect-fail st6 dir "oe7"
+                "(def f () -> i64 0)\n(export-c \"f_c\" f () -> u32 :on-error -1)\n"
+                (list "--lib") "out of range" "on-error u32 negative rejected"))
+         (st8 (es-expect-fail st7 dir "oe8"
+                "(def f () -> i64 0)\n(export-c \"f_c\" f () -> u32 :on-error 4294967296)\n"
+                (list "--lib") "out of range" "on-error u32 above UINT32_MAX rejected"))
+         (st9 (es-expect-fail st8 dir "oe9"
+                "(def f () -> int 0)\n(export-c \"f_c\" f () -> i64 :on-error -9223372036854775809)\n"
+                (list "--lib") "out of range" "on-error i64 below INT64_MIN rejected"))
+         (st10 (es-expect-fail st9 dir "oe10"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> u64 :on-error -1)\n"
+                 (list "--lib") "out of range" "on-error u64 negative rejected"))
+         (st11 (es-expect-fail st10 dir "oe11"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> u64 :on-error 18446744073709551616)\n"
+                 (list "--lib") "out of range" "on-error u64 above UINT64_MAX rejected"))
+         (st12 (es-expect-fail st11 dir "oe12"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> i64 :on-error \"bad\")\n"
+                 (list "--lib") "compile-time integer literal" "on-error string rejected"))
+         (st13 (es-expect-fail st12 dir "oe13"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> i64 :on-error 1.5)\n"
+                 (list "--lib") "compile-time integer literal" "on-error float rejected"))
+         (st14 (es-expect-fail st13 dir "oe14"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> i64 :bad-opt -1)\n"
+                 (list "--lib") "unknown export-c option" "unknown export-c option rejected"))
+         (st15 (es-expect-fail st14 dir "oe15"
+                 "(def f () -> int 0)\n(export-c \"f_c\" f () -> c-ptr :on-error 4294967296)\n"
+                 (list "--target" "wasm32-unknown-unknown" "--lib") "wasm32 c-ptr"
+                 "on-error wasm32 c-ptr above u32 max rejected")))
+    st15))
+
+;; Return the Alien library source exercising all :on-error sentinel widths, leaf fastpath, and 64-bit BigInts.
+(def- es-lib-source () -> str
+  (cat "(def f-wide ((x int)) -> int\n"
+       "  (cond ((= x 13) (error \"boom\"))\n"
+       "        ((= x 0) 0)\n"
+       "        (t x)))\n"
+       "(def f-leaf ((x i64)) -> i64 (+ x 1))\n"
+       "(def f-narrow ((x i64)) -> i64 x)\n"
+       "(def f-i32 ((x i64)) -> i64 (if (= x 13) (error \"boom-i32\") x))\n"
+       "(def f-u32 ((x i64)) -> i64 (if (= x 13) (error \"boom-u32\") x))\n"
+       "(def f-u64 ((x int)) -> int (if (= x 13) (error \"boom-u64\") x))\n"
+       "(def f-ptr ((x i64)) -> int (if (= x 13) (error \"boom-ptr\") x))\n"
+       "(export-c \"fn_m1\" f-wide ((x i64)) -> i64 :on-error -1)\n"
+       "(export-c \"fn_m99\" f-leaf ((x i64)) -> i64 :on-error -99)\n"
+       "(export-c \"fn_i64min\" f-wide ((x i64)) -> i64 :on-error -9223372036854775808)\n"
+       "(export-c \"fn_i32min\" f-i32 ((x i32)) -> i32 :on-error -2147483648)\n"
+       "(export-c \"fn_u32max\" f-u32 ((x i32)) -> u32 :on-error 4294967295)\n"
+       "(export-c \"fn_u64max\" f-u64 ((x u64)) -> u64 :on-error 18446744073709551615)\n"
+       "(export-c \"fn_ptr_hi\" f-ptr ((x i32)) -> c-ptr :on-error 4294967295)\n"
+       "(export-c \"fn_narrow\" f-narrow ((x i64)) -> i64 :on-error -77)\n"
+       "(export-c \"fn_default\" f-wide ((x i64)) -> i64)\n"))
+
+;; Return the native C99 host testing lifecycle, lazy init, valid 0, 64-bit BigInts, traps, overflow, and post-shutdown.
+(def- es-native-host-c () -> str
+  (cat "#include <stdio.h>\n"
+       "#include <stdint.h>\n"
+       "#include <string.h>\n"
+       "#include \"sentinels.h\"\n"
+       "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n"
+       "int main(void) {\n"
+       "  const int64_t LIM = (int64_t)1 << 60;\n"
+       "  /* 1. Lazy init on first export-c call + idempotent explicit alien_lib_init() */\n"
+       "  CHK(fn_m99(41) == 42, \"lazy init leaf ok\"); CHK(alien_last_error() == NULL, \"lazy init err null\");\n"
+       "  CHK(alien_lib_init() == 0, \"idempotent init\");\n"
+       "  /* 2. Valid input returning 0 clears error */\n"
+       "  CHK(fn_m1(0) == 0, \"ok 0\"); CHK(alien_last_error() == NULL, \"ok 0 err null\");\n"
+       "  CHK(fn_m99(41) == 42, \"leaf fastpath ok 42\"); CHK(alien_last_error() == NULL, \"leaf fast err null\");\n"
+       "  /* 3. Full 64-bit INT64_MAX / INT64_MIN / 2^60 on (x int) */\n"
+       "  CHK(fn_m1(INT64_MAX) == INT64_MAX, \"INT64_MAX\"); CHK(alien_last_error() == NULL, \"INT64_MAX err\");\n"
+       "  CHK(fn_m1(INT64_MIN) == INT64_MIN, \"INT64_MIN\"); CHK(alien_last_error() == NULL, \"INT64_MIN err\");\n"
+       "  CHK(fn_m1(LIM) == LIM, \"2^60\"); CHK(alien_last_error() == NULL, \"2^60 err\");\n"
+       "  CHK(fn_m1(-LIM) == -LIM, \"-2^60\"); CHK(alien_last_error() == NULL, \"-2^60 err\");\n"
+       "  CHK(fn_u64max(UINT64_MAX) == UINT64_MAX, \"UINT64_MAX\"); CHK(alien_last_error() == NULL, \"UINT64_MAX err\");\n"
+       "  /* 4. Explicit (error \"boom\") returns exact sentinel + sets last_error, next call clears */\n"
+       "  CHK(fn_m1(13) == -1, \"boom -1\");\n"
+       "  { const char *e = alien_last_error(); CHK(e != NULL && strstr(e, \"boom\") != NULL, \"boom msg\"); }\n"
+       "  CHK(fn_m1(0) == 0 && alien_last_error() == NULL, \"recover after boom\");\n"
+       "  CHK(fn_i64min(13) == INT64_MIN, \"boom INT64_MIN\");\n"
+       "  CHK(fn_i32min(13) == INT32_MIN, \"boom INT32_MIN\");\n"
+       "  CHK(fn_u32max(13) == UINT32_MAX, \"boom UINT32_MAX\");\n"
+       "  CHK(fn_u64max(13) == UINT64_MAX, \"boom UINT64_MAX\");\n"
+       "  CHK((uintptr_t)fn_ptr_hi(13) == (uintptr_t)0xffffffffUL, \"boom ptr\");\n"
+       "  CHK(fn_default(13) == 0, \"boom default 0\");\n"
+       "  CHK(alien_last_error() != NULL, \"boom default err\");\n"
+       "  CHK(fn_m99(9) == 10 && alien_last_error() == NULL, \"leaf clears err\");\n"
+       "  /* 5. Narrow i64 overflow on non-strict fn_narrow and leaf fn_m99 returns -77 / -99 (not 0) */\n"
+       "  CHK(fn_narrow(INT64_MAX) == -77, \"narrow overflow -77\");\n"
+       "  CHK(alien_last_error() != NULL, \"narrow overflow err\");\n"
+       "  CHK(fn_m99(INT64_MAX) == -99, \"leaf overflow -99\");\n"
+       "  CHK(alien_last_error() != NULL, \"leaf overflow err\");\n"
+       "  CHK(fn_m99(7) == 8 && alien_last_error() == NULL, \"leaf recover after overflow\");\n"
+       "  /* 6. Calling AFTER alien_lib_shutdown() hits attach-fail path and returns exact sentinel */\n"
+       "  CHK(alien_lib_thread_detach() == 0, \"detach\");\n"
+       "  CHK(alien_lib_shutdown() == 0, \"shutdown\");\n"
+       "  CHK(fn_m1(0) == -1, \"post-shutdown fn_m1\"); CHK(alien_last_error() != NULL, \"post-sd err1\");\n"
+       "  CHK(fn_m99(5) == -99, \"post-shutdown fn_m99 leaf\");\n"
+       "  CHK(fn_i64min(0) == INT64_MIN, \"post-shutdown fn_i64min\");\n"
+       "  CHK(fn_i32min(0) == INT32_MIN, \"post-shutdown fn_i32min\");\n"
+       "  CHK(fn_u32max(0) == UINT32_MAX, \"post-shutdown fn_u32max\");\n"
+       "  CHK(fn_u64max(0) == UINT64_MAX, \"post-shutdown fn_u64max\");\n"
+       "  CHK((uintptr_t)fn_ptr_hi(0) == (uintptr_t)0xffffffffUL, \"post-shutdown fn_ptr_hi\");\n"
+       "  CHK(fn_narrow(0) == -77, \"post-shutdown fn_narrow\");\n"
+       "  CHK(fn_default(0) == 0, \"post-shutdown fn_default\");\n"
+       "  puts(\"NATIVE_SENTINEL_ALL_OK\");\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Return the native C99 host testing failed library initialization (before and after explicit alien_lib_init).
+(def- es-initfail-host-c () -> str
+  (cat "#include <stdio.h>\n"
+       "#include <stdint.h>\n"
+       "#include <string.h>\n"
+       "#include \"init_fail.h\"\n"
+       "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n"
+       "int main(void) {\n"
+       "  CHK(init_bad() == -42, \"pre-init failed library returns -42\");\n"
+       "  { const char *e = alien_last_error(); CHK(e != NULL && strstr(e, \"init-boom\") != NULL, \"init-boom msg\"); }\n"
+       "  CHK(init_bad_leaf(5) == -99, \"leaf export on failed library returns -99\");\n"
+       "  CHK(init_bad_i64min() == INT64_MIN, \"init fail INT64_MIN\");\n"
+       "  CHK(alien_lib_init() == -1, \"explicit alien_lib_init fails\");\n"
+       "  CHK(init_bad() == -42, \"repeat after failed init returns -42\");\n"
+       "  puts(\"NATIVE_INITFAIL_OK\");\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Verify --emit-header output for both default and --lib-prefix headers.
+(def- es-test-header ((st0 i64) (dir str) (src str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hdr (cat dir "/sentinels.h"))
+         (hdr-p (cat dir "/prefixed.h"))
+         (r1 (es-run (list "./build/alien" "--lib" "--file" src "--out-obj" (cat dir "/hdr_lib.o") "--emit-header" hdr)))
+         (r2 (es-run (list "./build/alien" "--lib" "--lib-prefix" "demo_" "--file" src
+                           "--out-obj" (cat dir "/hdr_pfx.o") "--emit-header" hdr-p)))
+         (h1 (if (= (at r1 0) 0) (read-file hdr) ""))
+         (h2 (if (= (at r2 0) 0) (read-file hdr-p) ""))
+         (st1 (es-chk st0 "header contains -1 sentinel comment"
+                (s/contains h1 "int64_t fn_m1(int64_t x); /* returns -1 on runtime/lifecycle error; inspect alien_last_error() */")
+                h1))
+         (st2 (es-chk st1 "header contains INT64_MIN sentinel comment"
+                (s/contains h1 "/* returns -9223372036854775808 on runtime/lifecycle error; inspect alien_last_error() */")
+                h1))
+         (st3 (es-chk st2 "header omits sentinel comment when :on-error is default 0"
+                (s/contains h1 "int64_t fn_default(int64_t x);\n")
+                h1)))
+    (es-chk st3 "prefixed header names <pfx>alien_last_error()"
+      (s/contains h2 "/* returns -1 on runtime/lifecycle error; inspect demo_alien_last_error() */")
+      h2)))
+
+;; Build and run the native x86-64 Linux --lib C host test at both -O1 and -O2.
+(def- es-test-x64-live ((st0 i64) (dir str) (src str) (cc any)) -> i64 (!io !fs !exec)
+  (if (null cc)
+    (progn (print "[SKIP] x86-64 Linux live sentinel C host: cc not found") st0)
+    (let* ((hdr (cat dir "/sentinels.h"))
+           (host-c (cat dir "/host.c")))
+      (write-file host-c (es-native-host-c))
+      (let* ((o1 (cat dir "/lib_x64_o1.o"))
+             (e1 (cat dir "/host_x64_o1"))
+             (b1 (es-run (list "./build/alien" "--lib" "-O1" "--file" src "--out-obj" o1 "--emit-header" hdr)))
+             (l1 (if (= (at b1 0) 0) (es-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c o1 "-o" e1)) b1))
+             (x1 (if (= (at l1 0) 0) (es-run (list e1)) l1))
+             (st1 (es-chk st0 "x86-64 Linux --lib -O1 live sentinel C host (all 7 paths)"
+                    (and (= (at x1 0) 0) (s/contains (str (at x1 1)) "NATIVE_SENTINEL_ALL_OK"))
+                    (s/trim (es-out x1))))
+             (o2 (cat dir "/lib_x64_o2.o"))
+             (e2 (cat dir "/host_x64_o2"))
+             (b2 (es-run (list "./build/alien" "--lib" "-O2" "--file" src "--out-obj" o2)))
+             (l2 (if (= (at b2 0) 0) (es-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c o2 "-o" e2)) b2))
+             (x2 (if (= (at l2 0) 0) (es-run (list e2)) l2))
+             (st2 (es-chk st1 "x86-64 Linux --lib -O2 live sentinel C host (all paths)"
+                    (and (= (at x2 0) 0) (s/contains (str (at x2 1)) "NATIVE_SENTINEL_ALL_OK"))
+                    (s/trim (es-out x2))))
+             (fsrc (cat dir "/init_fail_x64.aln"))
+             (fhdr (cat dir "/init_fail.h"))
+             (fhost (cat dir "/host_initfail.c"))
+             (fo (cat dir "/lib_initfail.o"))
+             (fe (cat dir "/host_initfail")))
+        (write-file fsrc
+          (cat "(error \"init-boom\")\n"
+               "(def ok-fn () -> i64 0)\n"
+               "(def lf-fn ((x i64)) -> i64 (+ x 1))\n"
+               "(export-c \"init_bad\" ok-fn () -> i64 :on-error -42)\n"
+               "(export-c \"init_bad_leaf\" lf-fn ((x i64)) -> i64 :on-error -99)\n"
+               "(export-c \"init_bad_i64min\" ok-fn () -> i64 :on-error -9223372036854775808)\n"))
+        (write-file fhost (es-initfail-host-c))
+        (let* ((bf (es-run (list "./build/alien" "--lib" "-O2" "--file" fsrc "--out-obj" fo "--emit-header" fhdr)))
+               (lf (if (= (at bf 0) 0) (es-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" fhost fo "-o" fe)) bf))
+               (xf (if (= (at lf 0) 0) (es-run (list fe)) lf)))
+          (es-chk st2 "x86-64 Linux --lib failed-init C host returns exact :on-error sentinels"
+            (and (= (at xf 0) 0) (s/contains (str (at xf 1)) "NATIVE_INITFAIL_OK"))
+            (s/trim (es-out xf))))))))
+
+;; Probe an AArch64-capable objdump binary (GNU binutils or LLVM), returning its path or nil.
+(def- es-find-a64-objdump () -> any (!exec)
+  (let* ((r (es-run (list "/bin/sh" "-c"
+                      "for b in /usr/local/bin/objdump /opt/llvm/bin/llvm-objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64 || \"$b\" --version 2>&1 | grep -qi llvm; then echo \"$b\"; exit 0; fi; fi; done")))
+         (p (s/trim (str (at r 1)))))
+    (if (and (= (at r 0) 0) (> (len p) 0)) p nil)))
+
+;; Cross-compile sentinel library to AArch64/Darwin/Android/Win64 objects, check A64 disasm, and run QEMU if cross-cc exists.
+(def- es-test-cross-and-a64 ((st0 i64) (dir str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((a64-o (cat dir "/lib_a64.o"))
+         (r-a64 (es-run (list "./build/alien" "--target" "aarch64-linux" "--lib" "-O2" "--file" src "--out-obj" a64-o)))
+         (st1 (es-chk st0 "aarch64-linux --lib sentinel object compiles" (= (at r-a64 0) 0) (s/trim (es-out r-a64))))
+         (r-dar (es-run (list "./build/alien" "--target" "aarch64-apple-darwin" "--lib" "--file" src "--out-obj" (cat dir "/lib_darwin.o"))))
+         (st2 (es-chk st1 "aarch64-apple-darwin --lib sentinel object compiles" (= (at r-dar 0) 0) (s/trim (es-out r-dar))))
+         (r-and64 (es-run (list "./build/alien" "--target" "x86-64-linux-android" "--lib" "--file" src "--out-obj" (cat dir "/lib_and_x64.o"))))
+         (st3 (es-chk st2 "x86-64-linux-android (tc-r15) --lib sentinel object compiles" (= (at r-and64 0) 0) (s/trim (es-out r-and64))))
+         (r-win (es-run (list "./build/alien" "--target" "x86-64-windows" "--lib" "--file" src "--out-obj" (cat dir "/lib_win64.obj"))))
+         (st4 (es-chk st3 "x86-64-windows (Win64) --lib sentinel object compiles" (= (at r-win 0) 0) (s/trim (es-out r-win))))
+         (od (es-find-a64-objdump))
+         (st5 (if (null od)
+                (progn (print "[SKIP] aarch64 sentinel disassembly check: aarch64-capable objdump not found") st4)
+                (let* ((d1 (es-run (list od "-d" "--disassemble=fn_i64min" a64-o)))
+                       (t1 (str (at d1 1)))
+                       (p1 (string-find t1 "d2f00000" 0))
+                       (p2 (if (>= p1 0) (string-find t1 "d2f00000" (+ p1 8)) -1))
+                       (s4a (es-chk st4 "aarch64 fn_i64min emits INT64_MIN (d2f00000) on both catch and fail exits"
+                              (and (= (at d1 0) 0) (>= p1 0) (>= p2 0)) (s/trim t1)))
+                       (d2 (es-run (list od "-d" "--disassemble=fn_m99" a64-o)))
+                       (t2 (str (at d2 1)))
+                       (q1 (string-find t2 "92800c40" 0))
+                       (q2 (if (>= q1 0) (string-find t2 "92800c40" (+ q1 8)) -1))
+                       (s4b (es-chk s4a "aarch64 leaf fn_m99 emits -99 (92800c40) on both slow catch and fail exits"
+                              (and (= (at d2 0) 0) (>= q1 0) (>= q2 0)) (s/trim t2)))
+                       (d3 (es-run (list od "-d" "--disassemble=fn_i64min" (cat dir "/lib_and_x64.o"))))
+                       (t3 (str (at d3 1)))
+                       (r1 (string-find t3 "0x8000000000000000,%rax" 0))
+                       (r2 (if (>= r1 0) (string-find t3 "0x8000000000000000,%rax" (+ r1 16)) -1))
+                       (s4c (es-chk s4b "x86-64 android tc-r15 fn_i64min emits movabs INT64_MIN on both catch and fail exits"
+                              (and (= (at d3 0) 0) (>= r1 0) (>= r2 0)) (s/trim t3)))
+                       (d4 (es-run (list od "-d" "--disassemble=fn_i64min" (cat dir "/lib_win64.obj"))))
+                       (t4 (str (at d4 1)))
+                       (w1 (string-find t4 "0x8000000000000000,%rax" 0))
+                       (w2 (if (>= w1 0) (string-find t4 "0x8000000000000000,%rax" (+ w1 16)) -1)))
+                  (es-chk s4c "x86-64 Win64 fn_i64min emits movabs INT64_MIN on both catch and fail exits"
+                    (and (= (at d4 0) 0) (>= w1 0) (>= w2 0)) (s/trim t4)))))
+         (cross-cc (or (let ((ov (sh/getenv "AARCH64_CC"))) (if (and (stringp ov) (sh/exec-p ov)) ov nil))
+                       (sh/which "aarch64-linux-gnu-gcc")))
+         (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((or (null cross-cc) (null qemu))
+       (print "[SKIP] aarch64-linux QEMU live sentinel C host: aarch64-linux-gnu-gcc or qemu-aarch64 not found")
+       st5)
+      (t
+       (let* ((e-a64 (cat dir "/host_a64"))
+              (lk (es-run (list cross-cc "-static" "-std=c99" "-I" dir "-O2" "-pthread" (cat dir "/host.c") a64-o "-o" e-a64)))
+              (xr (if (= (at lk 0) 0) (es-run (list qemu e-a64)) lk)))
+         (es-chk st5 "aarch64-linux --lib QEMU live sentinel C host (all 7 paths)"
+           (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "NATIVE_SENTINEL_ALL_OK"))
+           (s/trim (es-out xr))))))))
+
+;; Return the Node.js Wasm32 harness verifying all :on-error sentinels, 64-bit BigInts, errors, and init failure.
+(def- es-wasm-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "const failBytes = fs.readFileSync(process.argv[3]);\n"
+       "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\n"
+       "function cstr(p) { if (!p) return null; const mem = new Uint8Array(inst.memory.buffer); let e = p; while (mem[e]) e++; return Buffer.from(mem.subarray(p, e)).toString('utf8'); }\n"
+       "function chk(cond, msg) { if (!cond) { console.error('WASM FAIL:', msg); process.exit(1); } }\n"
+       "const I64_MAX = 9223372036854775807n, I64_MIN = -9223372036854775808n, LIM = 1n << 60n;\n"
+       "chk(inst.fn_m1(0n) === 0n && cstr(inst.alien_last_error()) === null, 'ok 0');\n"
+       "chk(inst.fn_m1(I64_MAX) === I64_MAX && cstr(inst.alien_last_error()) === null, 'I64_MAX');\n"
+       "chk(inst.fn_m1(I64_MIN) === I64_MIN && cstr(inst.alien_last_error()) === null, 'I64_MIN');\n"
+       "chk(inst.fn_m1(LIM) === LIM && cstr(inst.alien_last_error()) === null, 'LIM');\n"
+       "chk(inst.fn_m1(13n) === -1n, 'boom -1');\n"
+       "chk((cstr(inst.alien_last_error()) || '').includes('boom'), 'boom msg');\n"
+       "chk(inst.fn_m1(0n) === 0n && cstr(inst.alien_last_error()) === null, 'recover');\n"
+       "chk(inst.fn_i64min(13n) === I64_MIN, 'boom I64_MIN');\n"
+       "chk(inst.fn_i32min(13) === -2147483648, 'boom I32_MIN');\n"
+       "chk((inst.fn_u32max(13) >>> 0) === 4294967295, 'boom U32_MAX');\n"
+       "chk(BigInt.asUintN(64, inst.fn_u64max(13n)) === 18446744073709551615n, 'boom U64_MAX');\n"
+       "chk((inst.fn_ptr_hi(13) >>> 0) === 4294967295, 'boom c-ptr');\n"
+       "chk(inst.fn_narrow(I64_MAX) === -77n && cstr(inst.alien_last_error()) !== null, 'narrow overflow -77');\n"
+       "chk(inst.fn_m99(I64_MAX) === -99n && cstr(inst.alien_last_error()) !== null, 'fn_m99 overflow -99');\n"
+       "chk(inst.fn_default(13n) === 0n && cstr(inst.alien_last_error()) !== null, 'default 0');\n"
+       "const finst = new WebAssembly.Instance(new WebAssembly.Module(failBytes)).exports;\n"
+       "chk(finst.init_bad() === -42n, 'init failure returns -42');\n"
+       "chk(finst.init_bad() === -42n, 'repeat after init failure returns -42');\n"
+       "console.log('WASM_SENTINEL_ALL_OK');\n"))
+
+;; Compile and execute the Wasm32 sentinel and init-failure modules under Node.
+(def- es-test-wasm ((st0 i64) (dir str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((w1 (cat dir "/sentinels.wasm"))
+         (w2 (cat dir "/init_fail.wasm"))
+         (fsrc (cat dir "/init_fail.aln"))
+         (js (cat dir "/check_wasm.cjs"))
+         (b1 (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--file" src "--out-obj" w1)))
+         (st1 (es-chk st0 "wasm32 sentinel library compiles" (= (at b1 0) 0) (s/trim (es-out b1)))))
+    (write-file fsrc "(error \"init-boom\")\n(def ok-fn () -> i64 0)\n(export-c \"init_bad\" ok-fn () -> i64 :on-error -42)\n")
+    (write-file js (es-wasm-js))
+    (let* ((b2 (es-run (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--file" fsrc "--out-obj" w2)))
+           (st2 (es-chk st1 "wasm32 init-failure sentinel library compiles" (= (at b2 0) 0) (s/trim (es-out b2))))
+           (node (sh/which "node")))
+      (if (null node)
+        (progn (print "[SKIP] wasm32 live sentinel Node run: node not found") st2)
+        (let ((xr (es-run (list node js w1 w2))))
+          (es-chk st2 "wasm32 live sentinel Node run (sentinels, BigInt, overflow, init-fail)"
+            (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "WASM_SENTINEL_ALL_OK"))
+            (s/trim (es-out xr))))))))
+
+;; Run all --strict-c-abi and :on-error sentinel verification lanes in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-exportc-sentinel"
+    (lambda ((dir str))
+      (let* ((src (cat dir "/sentinels.aln")))
+        (write-file src (es-lib-source))
+        (let* ((st1 (es-test-strict-c-abi 0 dir))
+               (st2 (es-test-on-error-validation st1 dir))
+               (st3 (es-test-header st2 dir src))
+               (st4 (es-test-x64-live st3 dir src (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+               (st5 (es-test-cross-and-a64 st4 dir src))
+               (st6 (es-test-wasm st5 dir src)))
+          (if (= st6 0)
+            (print "=== exportc_strict_sentinel_test: ALL PASSED ===")
+            (print-err (cat "=== exportc_strict_sentinel_test: " (str st6) " FAILED ===")))
+          st6)))))

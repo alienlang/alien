@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1196,12 +1196,13 @@ func xaBeX64LeafCloneIr(uIr any, flbl any, leafLbl any, pfx any, fixr any, retTy
 	}
 }
 
-// Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
-// and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
-// miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
-func xaBeX64EmitExportCTrampLeaf(cSym any, alienFn any, params any, retTy any, clone any) any {
+// Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+// guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+// returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+// with every C argument register intact.
+func xaBeX64EmitExportCTrampLeafErr(cSym any, alienFn any, params any, retTy any, onErr any, clone any) any {
 	lSlow := alCat(".Ltramp_slow_", cSym)
-	slow := xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, nil)
+	slow := xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, nil, onErr)
 	g0 := func() any {
 		__th_1 := []any{[]any{0, cSym}}
 		__th_2 := alCons([]any{16, 11, "rt_lib_init_state"}, __th_1)
@@ -1219,6 +1220,11 @@ func xaBeX64EmitExportCTrampLeaf(cSym any, alienFn any, params any, retTy any, c
 	} else {
 		panic(alCat("xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: ", cSym))
 	}
+}
+
+// Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel.
+func xaBeX64EmitExportCTrampLeaf(cSym any, alienFn any, params any, retTy any, clone any) any {
+	return xaBeX64EmitExportCTrampLeafErr(cSym, alienFn, params, retTy, 0, clone)
 }
 
 // Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
@@ -1293,7 +1299,7 @@ func xaBeX64LeafTrampTry(d any, flbl any, idx any) any {
 	if (clone == nil) {
 		return nil
 	} else {
-		return xaBeX64EmitExportCTrampLeaf(cSym, flbl, params, retTy, clone)
+		return xaBeX64EmitExportCTrampLeafErr(cSym, flbl, params, retTy, xaFfiExpOnError(d), clone)
 	}
 }
 

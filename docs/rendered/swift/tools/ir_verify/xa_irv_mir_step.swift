@@ -918,13 +918,7 @@ private func xavAmirStepRegs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ p
                 let mnhr = xavRtTbl(rtTbls, 5, nil)
                 return (mnhr != nil && (mnhr.index(forKey: fnName) != nil))
             }()) ||
-            !((op == 11 && xavI1(ins) == 12 && xavI2(ins) > 0 && (xavI2(ins) & 7) == 0) ||
-                (op == 14 &&
-                    xavI1(ins) == 12 &&
-                    !((amask & xavBitm(xavI2(ins))) == 0) &&
-                    xavI3(ins) > 0 &&
-                    (xavI3(ins) & 7) == 0) ||
-                (op == 1 && xavI1(ins) == 12 && !((r12b & xavBitm(xavI2(ins))) == 0))))) {
+            !(xavAmirHpR12OkP(ins, fpm, r12b) != nil))) {
         return (nil, st, fnName + "@" + String(idx) + ": unauthorized write to nursery pointer r12")
     } else if !(nhrRerr == "") {
         return (nil, st, nhrRerr)
@@ -1254,6 +1248,7 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
             xavAmirFnT2InB(rtTbls, fnName)
         )
         let fpm1u = xavAmirUsStep(ins, op, mkind, base, disp, width, rsp, framed, fpm, fpm1)
+        let fpm1h = xavAmirHpStep(ins, op, wmask, r12BorrowedP, fpm, fpm1u)
         let nhrSeed = (nhrCs0 == nhrCs3 ? 0 : ((((nhrCs0 & 1) == 0 && !((nhrCs3 & 1) == 0)) ? 4096 : 0)) | ((((nhrCs0 & 2) == 0 && !((nhrCs3 & 2) == 0)) ? 8192 : 0)))
         let cdIn = st[13]
         let cd0 = (((cdIn & 2097151) == 0 && !(op == 71 || op == 150)) ? cdIn : xavAmirClobDeadStep(ins, prevIns, rsp, framed, rslots, fpm, cdIn, st[11], st[12], rmask, wmask))
@@ -1289,7 +1284,7 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
                 am1,
                 b1,
                 aux1,
-                fpm1u,
+                fpm1h,
                 cd1,
                 inMirNhr
             )
@@ -1311,7 +1306,7 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
                 am1,
                 b1,
                 aux1,
-                fpm1u,
+                fpm1h,
                 cd1
             )
         } else if (op == 9 || op == 59) {
@@ -1351,7 +1346,7 @@ private func xavAmirStepCs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ pre
                 am1,
                 b1,
                 aux1,
-                fpm1u,
+                fpm1h,
                 cd1,
                 sw
             )
@@ -1905,7 +1900,7 @@ private func xavAmirCallPostSt(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _
     let naux = xavAmirPackAux(0, nauxFx, 0)
     let nnfx0 = nfx & keep
     let nnfx = (writesRax != nil ? xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt)) : nnfx0)
-    let nfpm = ({
+    let nfpm0 = ({
         if xavFpmBareP(fpm) != nil {
             return fpm
         } else {
@@ -1915,6 +1910,7 @@ private func xavAmirCallPostSt(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _
             )
         }
     }())
+    let nfpm = xavAmirHpStepCall(tgt, fpm, nfpm0)
     let ncd = xavAmirCallDeadCd(st[13], tgt, gset, gclr)
     let nflCall = ({
         let fc = xavFlagClr(f4, 31232)
@@ -3748,7 +3744,15 @@ func xavAmirWlLoop(_ wl: XaiIntList, _ nb: Int64, _ bmap: XaiBlkVec, _ imap: Xai
                 let ubBlk = desc[12]
                 let ubEdges1 = (ubBlk < 0 ? fxEdges : xavUbndMarkEdges(fxEdges, ubBlk, desc[13], desc[14], nil))
                 let ubEdges0 = ((ubBlk < 0 || desc[18] < 0) ? ubEdges1 : xavUbndMarkEdges(ubEdges1, ubBlk, desc[18], desc[14], nil))
-                let ubEdges = (desc[17] == nil ? ubEdges0 : xavAmirMarkCloEdges(ubEdges0, desc[17], nil))
+                let ubEdges2 = (desc[17] == nil ? ubEdges0 : xavAmirMarkCloEdges(ubEdges0, desc[17], nil))
+                let ubEdges = ({
+                    let (hpBlk, hpReg, hpD) = xavAmirHpProveEdge(imap, s, e, l2b, nb1, outSt[10])
+                    if hpBlk < 0 {
+                        return ubEdges2
+                    } else {
+                        return xavAmirMarkHpEdges(ubEdges2, hpBlk, hpReg, hpD, nil)
+                    }
+                }())
                 let allEdges = ({
                     if xavFpmBareP(outSt[10]) != nil {
                         if cedges == nil {
@@ -4297,49 +4301,54 @@ func xavVerifyAirFormRt(_ form: Any?, _ rtTbls: [Any]) -> Any? {
                     let fnEntries = xavAmirCollectEntries(mirFns, [:])
                     let strictP = xavRtStrictUnprivP(rtTbls)
                     let allowFpx = xavRtImageFpxP(rtTbls)
-                    let (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = ((mirFns == nil || dupErr != nil) ? (nil, [:], [:], [:], [:], [:], [:]) : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx]))
-                    let fnMvmin1 = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavT2SeedRawMvMvmin(nth(4, form), lmod, fnMvmin, icache) : fnMvmin)
-                    let mirNhr = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirComputeNhrSet(mirFns, nth(0, rtTbls), icache) : [:])
-                    let mirIpra = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirComputeIpra(mirFns, mirNhr, icache) : [:])
-                    let dumpNoTc = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirDumpNoTcP(mirFns) : nil)
-                    let tbls = [
-                        nth(0, rtTbls),
-                        nth(1, rtTbls),
-                        nth(2, rtTbls),
-                        nth(3, rtTbls),
-                        nth(4, rtTbls),
-                        mirNhr,
-                        strictP,
-                        fnAmasks,
-                        fnMvmin1,
-                        icache,
-                        envCallers,
-                        envRoots,
-                        envExt,
-                        mirIpra,
-                        dumpNoTc,
-                        xavT2InBytesMap(nth(4, form), lmod, [:])
-                    ]
-                    let (okM, msgM, mFns, mInsts) = ({
-                        if mirFns == nil {
-                            return (true, "OK", 0, 0)
-                        } else if dupErr != nil {
-                            return (nil, dupErr, 0, 0)
-                        } else if bErr != nil {
-                            return (nil, bErr, 0, 0)
-                        } else {
-                            return xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0, 0)
-                        }
-                    }())
-                    if okM == nil {
-                        return (nil, ((dupErr != nil || bErr != nil) ? "[" + String(mode) + " MIR] " + msgM : xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, String(mode), msgM)), nfH + nfL, mFns, mInsts)
+                    let d4aErr = ((!(strictP != nil) && (hmod != nil || lmod != nil)) ? xavAmirCheckUnprivD4aFns(mirFns) : nil)
+                    if d4aErr != nil {
+                        return (nil, "[" + String(mode) + " MIR] " + d4aErr, nfH + nfL, 0, 0)
                     } else {
-                        let v2P = nth(1, xavMirDumpRootOf(form, "x64")) == 2
-                        let (okT2, msgT2) = xavX64Tier2VerifyMod(nth(4, form), lmod, v2P)
-                        if okT2 == nil {
-                            return (nil, "[" + String(mode) + " MIR-T2] " + msgT2, nfH + nfL, mFns, mInsts)
+                        let (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = ((mirFns == nil || dupErr != nil) ? (nil, [:], [:], [:], [:], [:], [:]) : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx]))
+                        let fnMvmin1 = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavT2SeedRawMvMvmin(nth(4, form), lmod, fnMvmin, icache) : fnMvmin)
+                        let mirNhr = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirComputeNhrSet(mirFns, nth(0, rtTbls), icache) : [:])
+                        let mirIpra = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirComputeIpra(mirFns, mirNhr, icache) : [:])
+                        let dumpNoTc = ((mirFns != nil && dupErr == nil && bErr == nil) ? xavAmirDumpNoTcP(mirFns) : nil)
+                        let tbls = [
+                            nth(0, rtTbls),
+                            nth(1, rtTbls),
+                            nth(2, rtTbls),
+                            nth(3, rtTbls),
+                            nth(4, rtTbls),
+                            mirNhr,
+                            strictP,
+                            fnAmasks,
+                            fnMvmin1,
+                            icache,
+                            envCallers,
+                            envRoots,
+                            envExt,
+                            mirIpra,
+                            dumpNoTc,
+                            xavT2InBytesMap(nth(4, form), lmod, [:])
+                        ]
+                        let (okM, msgM, mFns, mInsts) = ({
+                            if mirFns == nil {
+                                return (true, "OK", 0, 0)
+                            } else if dupErr != nil {
+                                return (nil, dupErr, 0, 0)
+                            } else if bErr != nil {
+                                return (nil, bErr, 0, 0)
+                            } else {
+                                return xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0, 0)
+                            }
+                        }())
+                        if okM == nil {
+                            return (nil, ((dupErr != nil || bErr != nil) ? "[" + String(mode) + " MIR] " + msgM : xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, String(mode), msgM)), nfH + nfL, mFns, mInsts)
                         } else {
-                            return (true, "OK", nfH + nfL, mFns, mInsts)
+                            let v2P = nth(1, xavMirDumpRootOf(form, "x64")) == 2
+                            let (okT2, msgT2) = xavX64Tier2VerifyMod(nth(4, form), lmod, v2P)
+                            if okT2 == nil {
+                                return (nil, "[" + String(mode) + " MIR-T2] " + msgT2, nfH + nfL, mFns, mInsts)
+                            } else {
+                                return (true, "OK", nfH + nfL, mFns, mInsts)
+                            }
                         }
                     }
                 }

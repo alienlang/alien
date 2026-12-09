@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 20 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 21 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2330,10 +2330,18 @@ def xa_air_m4b_stage1_user_mt(forms, caps_str, shk, pure, o2, mt_opts):
 # Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 # !caps: (!jit !io !try)
 def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, preempt_p):
+    return xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preempt_p, None)
+
+# `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+# !caps: (!jit !io !try)
+def xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preempt_p, fp_contract):
     cmod00 = (
-        xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True)
+        xa_xao_cmod_fp_contract_mode(
+            xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True),
+            fp_contract
+        )
         if (mt_opts is None)
-        else xa_xao_cmod_fp_contract(
+        else xa_xao_cmod_fp_contract_mode(
             xa_air_prep_cmod_core(
                 forms,
                 caps_str,
@@ -2348,7 +2356,8 @@ def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, pree
                 None,
                 None,
                 mt_opts
-            )
+            ),
+            fp_contract
         )
     )
     cmod0 = (xa_cmod_with_acr_preempt(cmod00) if al_truthy(preempt_p) else cmod00)

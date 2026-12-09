@@ -8,8 +8,8 @@
 #include "ampk_rt_internal.h"
 #include "harness_io.h"
 
-/* Static 2 MiB BSS slab for freestanding AArch64 execution (no mmap/malloc needed). */
-static uint8_t g_slab[2u * 1024u * 1024u + 65536u];
+/* Static 3 MiB BSS slab for freestanding AArch64 execution (no mmap/malloc needed). */
+static uint8_t g_slab[3u * 1024u * 1024u + 65536u];
 
 static void put_hex64(uint64_t v) {
     static const char hx[] = "0123456789abcdef";
@@ -98,7 +98,7 @@ int hx_main(int argc, char **argv) {
     if (ampk_compute_layout(&pi, &opts, r0_struct, AMPK_MIN_WORKER_STACK, &lay, NULL, &err) != AMPK_OK) {
         hx_puts(2, "[FAIL] layout\n"); return 1;
     }
-    if (lay.slab_size > 2u * 1024u * 1024u) { hx_puts(2, "[FAIL] slab > 2 MiB\n"); return 1; }
+    if (lay.slab_size > 3u * 1024u * 1024u) { hx_puts(2, "[FAIL] slab > 3 MiB\n"); return 1; }
 
     uintptr_t p = (uintptr_t)g_slab;
     uint8_t *slab = (uint8_t *)((p + 65535u) & ~(uintptr_t)65535u);

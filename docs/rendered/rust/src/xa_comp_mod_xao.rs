@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 13 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2674,7 +2674,10 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     } else {
         mod0a
     };
-    let mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid));
+    let mod0 = xa_be_a64_cmod_with_lse(
+        xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid)),
+        xa_be_a64_cli_lse_p()
+    );
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
     let _ffi = xa_ffi_validate_mod(mod1a);
@@ -2791,11 +2794,12 @@ pub fn xa_compile_xao7_a64_core(forms0: Val, objid: Val, extalist: Val, forcehoo
 }
 
 /// Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+// !caps: (!io !try)
 pub fn xa_compile_rt_xao_a64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
-    let cmod0 = xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_");
+    let cmod0 = xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_"), xa_be_a64_cli_lse_p());
     let rt_res = xa_be_a64_compile_mod_par_opts(rt_mod, rt_fn_lbl_map, cmod0, None, true, None, None);
     let rt_pl = (if al_truthy(&(xa_air_err_p(rt_res))) { panic!("{}", tail(rt_res)) } else { tail(rt_res) });
     let rt_irs = nth(0, rt_pl);
@@ -2839,11 +2843,13 @@ pub fn xa_compile_rt_xao_a64_fmt(xao7_p: Val) -> Val {
 }
 
 /// Compile the AArch64 runtime into `XAO1` text format.
+// !caps: (!io !try)
 pub fn xa_compile_rt_xao_a64() -> Val {
     xa_compile_rt_xao_a64_fmt(None)
 }
 
 /// Compile the AArch64 runtime into `XAO7` binary format.
+// !caps: (!io !try)
 pub fn xa_compile_rt_xao7_a64() -> Val {
     xa_compile_rt_xao_a64_fmt(true)
 }
@@ -2914,16 +2920,23 @@ pub fn xa_xao_fp_contract_key(mode: Val) -> Val {
     }
 }
 
-/// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
-/// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+/// Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
 // !caps: (!io !try)
-pub fn xa_xao_cmod_fp_contract(cmod: Val) -> Val {
-    let k = xa_xao_fp_contract_key(xa_cli_fp_contract());
+pub fn xa_xao_cmod_fp_contract_mode(cmod: Val, mode: Val) -> Val {
+    let eff = (if stringp(mode) { mode } else { xa_cli_fp_contract() });
+    let k = xa_xao_fp_contract_key(eff);
     if (k == "") {
         cmod
     } else {
         xa_cmod_set_cflags(cmod, xa_xao_cflags_put11(xa_cmod_cflags(cmod), 0, k, None))
     }
+}
+
+/// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+/// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+// !caps: (!io !try)
+pub fn xa_xao_cmod_fp_contract(cmod: Val) -> Val {
+    xa_xao_cmod_fp_contract_mode(cmod, None)
 }
 
 /// Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
