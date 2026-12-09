@@ -8,6 +8,7 @@
 (module ml_mobile.ampk_plan_check
   (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_plan_ops_check :as po)
   (export check-plan role-size kind-roles kind-programs)
 
   ;; The PLAN header: counts equal to META's, the reserved word zero and the exact length (which the prefix check
@@ -218,4 +219,5 @@
               (lambda () (ops-loop pl 0 (ad/u32 pl 4) (fx+ 16 (fx+ (fx* 16 (ad/u32 pl 0)) (fx* 32 (ad/u32 pl 8)))) (ad/u32 pl 8)))
               (lambda () (check-memplan-header p mp))
               (lambda () (buffers-loop mp 0 (ad/u16 mp 8) (ad/u64-at mp 0)))
-              (lambda () (roles-loop p mp 0 (ad/u16 mp 10) (ad/u16 mp 8) (kind-roles kind (ad/has-kind p 6 count)) 0 nil))))))
+              (lambda () (roles-loop p mp 0 (ad/u16 mp 10) (ad/u16 mp 8) (kind-roles kind (ad/has-kind p 6 count)) 0 nil))
+              (lambda () (po/check-plan-ops p ts pl mp))))))
