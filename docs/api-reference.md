@@ -2461,6 +2461,14 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
   - **Signature:** `(parse-unique-array-item s)`
   - **Cap:** `pure`
   - **Description:** Enforces unique object member names while reserving one nesting level for an enclosing array.
+- **[`parse-capped`](../lib/json.aln#L1006):**
+  - **Signature:** `(parse-capped s cap)`
+  - **Cap:** `pure`
+  - **Description:** Like `parse`, bounding container nesting to `cap` (clamped to `0..128`) without a pre-scan for small-stack callers such as compact Wasm32.
+- **[`parse-unique-capped`](../lib/json.aln#L1010):**
+  - **Signature:** `(parse-unique-capped s cap)`
+  - **Cap:** `pure`
+  - **Description:** Like `parse-unique`, rejecting duplicate decoded object member names while bounding container nesting to `cap` (clamped to `0..128`).
 - **[`parse-range`](../lib/json.aln#L453):**
   - **Signature:** `(parse-range s start end)`
   - **Cap:** `pure`
