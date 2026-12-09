@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 93 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 16 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -469,16 +469,27 @@ def xa_mod_priv_union(ks, src, dst):
             else dst
         ))
 
-# Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-def xa_mod_privmeta_src(privmap, aliases):
-    if ((privmap is None) and (aliases is None)):
+# Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+def xa_mod_privmeta_src_ex(privmap, aliases, mod_metas):
+    if ((privmap is None) and (aliases is None) and (mod_metas is None)):
         return None
     else:
         pm = [sym("quote"), xa_mod_priv_alist(xa_avl_keys_stk([privmap], None), privmap, None)]
-        if (aliases is None):
+        if (not (mod_metas is None)):
+            return [
+                sym("__xa_mod_priv_meta"),
+                pm,
+                [sym("quote"), aliases],
+                [sym("quote"), xa_xao_mod_metas_to_entries(mod_metas, None)]
+            ]
+        elif (aliases is None):
             return [sym("__xa_mod_priv_meta"), pm]
         else:
             return [sym("__xa_mod_priv_meta"), pm, [sym("quote"), aliases]]
+
+# Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+def xa_mod_privmeta_src(privmap, aliases):
+    return xa_mod_privmeta_src_ex(privmap, aliases, None)
 
 # `((name . owner) ...)` of a privacy map, in canonical key order.
 def xa_mod_priv_alist(ks, privmap, acc):
@@ -496,24 +507,35 @@ def xa_mod_has_privmeta_p(forms):
     else:
         return xa_mod_has_privmeta_p(tail(forms))
 
+# Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+def xa_mod_xao_xme_meta(forms):
+    if (xa_mod_has_privmeta_p(forms) is None):
+        return [forms, None, None]
+    else:
+        return xa_mod_xao_privmeta_loop(forms, None, None, None, None)
+
 # Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 def xa_mod_xao_privmeta(forms):
-    if (xa_mod_has_privmeta_p(forms) is None):
-        return cons(forms, None)
-    else:
-        return xa_mod_xao_privmeta_loop(forms, None, None, None)
+    r = xa_mod_xao_xme_meta(forms)
+    return cons(nth(0, r), nth(1, r))
 
 # Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-def xa_mod_xao_privmeta_loop(forms, pm, aliases, acc):
+def xa_mod_xao_privmeta_loop(forms, pm, aliases, mods, acc):
     if (pairp(forms) is None):
-        return cons(xa_xme_restore_aliases(reverse(acc), aliases), pm)
+        return [xa_xme_restore_aliases(reverse(acc), aliases), pm, mods]
     else:
         f = head(forms)
         if al_equal(xa_mpm_head(f), "__xa_mod_priv_meta"):
             a = xa_list_nth_safe(f, 2)
-            return xa_mod_xao_privmeta_loop(tail(forms), xa_mod_priv_from_src(xa_list_nth_safe(f, 1), pm), (xa_list_nth_safe(a, 1) if (pairp(a) and al_eq(head(a), sym("quote"))) else aliases), acc)
+            m = xa_list_nth_safe(f, 3)
+            nmods = (
+                xa_append_fast(mods, xa_xao_read_pre_mods(xa_list_nth_safe(m, 1), None))
+                if (pairp(m) and al_eq(head(m), sym("quote")))
+                else mods
+            )
+            return xa_mod_xao_privmeta_loop(tail(forms), xa_mod_priv_from_src(xa_list_nth_safe(f, 1), pm), (xa_list_nth_safe(a, 1) if (pairp(a) and al_eq(head(a), sym("quote"))) else aliases), nmods, acc)
         else:
-            return xa_mod_xao_privmeta_loop(tail(forms), pm, aliases, cons(f, acc))
+            return xa_mod_xao_privmeta_loop(tail(forms), pm, aliases, mods, cons(f, acc))
 
 # Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries; entries of any other shape
 # are ignored, and a hand-written record can only make more names private, never fewer.
@@ -1067,7 +1089,7 @@ def xa_xao_expand_unit_xme(unit_forms, prelude_items, unit_idx_str):
     res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str)
     forms = xa_norm_vec_lits(nth(0, res))
     hdr = (";; xao-xme-meta: " + (xa_std_format_sexp([nth(1, res), nth(2, res)]) + "\n"))
-    meta = xa_mod_privmeta_src(nth(3, res), xa_xme_vec_aliases(forms))
+    meta = xa_mod_privmeta_src_ex(nth(3, res), xa_xme_vec_aliases(forms), nth(4, res))
     out = (forms if (meta is None) else xa_append_fast(forms, [meta]))
     body = ("" if (out is None) else xa_fmt_src_prog_loop(out, None, xa_std_lparen(), xa_std_rparen()))
     return (hdr + body)

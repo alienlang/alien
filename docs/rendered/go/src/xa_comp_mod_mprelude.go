@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 196 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 37 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1021,19 +1021,24 @@ func xaXaoPrescanMods(units any, seen any, acc any) any {
 	}
 }
 
-// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-func xaXaoOtherModsForUnit(forms any, allMods any, acc any) any {
+// Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+func xaXaoOtherModMetas(forms any, allMods any, acc any) any {
 	if (allMods == nil) {
-		return xaModIfmMods(reverse(acc), nil)
+		return reverse(acc)
 	} else {
 		m := alHead(allMods)
 		mnm := stringDowncase(nth(1, m))
 		if alTruthy(xaXaoUnitDefinesModP(forms, mnm)) {
-			return xaXaoOtherModsForUnit(forms, alTail(allMods), acc)
+			return xaXaoOtherModMetas(forms, alTail(allMods), acc)
 		} else {
-			return xaXaoOtherModsForUnit(forms, alTail(allMods), alCons(m, acc))
+			return xaXaoOtherModMetas(forms, alTail(allMods), alCons(m, acc))
 		}
 	}
+}
+
+// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+func xaXaoOtherModsForUnit(forms any, allMods any, acc any) any {
+	return xaModIfmMods(xaXaoOtherModMetas(forms, allMods, acc), nil)
 }
 
 // Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
@@ -1465,7 +1470,12 @@ func xaXaoPrivMacExtRefs(u0 any, typesAvl any) any {
 		mmap := xaXaoIndexMacMap(pmacs, nil)
 		todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
 		helpers := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
-		ext0 := xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, nil)
+		ext0 := xaXaoCollectMacTypeExtRefs(
+			pmacs,
+			hmap,
+			tmap,
+			xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, nil),
+		)
 		extRefs := xaXaoCollectHelpersExtRefs(helpers, hmap, tmap, mmap, ext0)
 		needFull := alAnd((!(extRefs == nil)), func() any { return xaXaoUnitHasUnqualImportStk([]any{u0}) })
 		return alCons(extRefs, needFull)
@@ -1671,12 +1681,19 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 				if ((!(mhit == nil)) && (xaAvlGet(nm, mseen) == nil)) {
 					mf := alTail(mhit)
 					msyms := xaUmacTagValSyms(xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil), nil)
+					dhit := xaAvlGet(nm, hmap)
+					isData := ((!(dhit == nil)) &&
+						pairp(alTail(dhit)) &&
+						pairp(alTail(alTail(dhit))) &&
+						symbolp(alHead(alTail(alTail(dhit)))) &&
+						alEqual(stringDowncase(alStr(alHead(alTail(alTail(dhit))))), "data"))
+					todo1 := xaRevPrepend(msyms, rem)
 					return xaXaoReachAll(
-						xaRevPrepend(msyms, rem),
+						func() any { if alTruthy(isData) { return alCons(it, todo1) }; return todo1 }(),
 						hmap,
 						tmap,
 						mmap,
-						alCons(xaAvlPut(nm, true, vvis), vemit),
+						func() any { if alTruthy(isData) { return vseen }; return alCons(xaAvlPut(nm, true, vvis), vemit) }(),
 						tseen,
 						xaAvlPut(nm, true, mseen),
 						facc,
@@ -2448,7 +2465,8 @@ func xaXaoExpandUnitCore(unitForms any, preludeItems any, unitIdxStr any) any {
 	_chk3p := xaUmacChkNoXamIn(pitems, true)
 	_nchk := xaModChkNestedModimp(uforms)
 	hasm := xaModHasFormsP(uforms)
-	seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(uforms, outerMods, nil) }; return nil }()
+	otherMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModMetas(uforms, outerMods, nil) }; return nil }()
+	seedMods := func() any { if (otherMods == nil) { return nil }; return xaModIfmMods(otherMods, nil) }()
 	mres := func() any { if alTruthy(hasm) { return xaExpandModulesWithModsExt(uforms, outerTypes, seedMods, nil, nil) }; return alCons(uforms, nil) }()
 	umforms := alHead(mres)
 	topUnqual := alTail(mres)
@@ -2461,12 +2479,7 @@ func xaXaoExpandUnitCore(unitForms any, preludeItems any, unitIdxStr any) any {
 	if ((xaUmacHasDefmacroP(uforms) == nil) &&
 		(hasm == nil) &&
 		(xaUmacMentionsAny(uforms, pmset) == nil)) {
-		return []any{
-			uforms,
-			nil,
-			nil,
-			func() any { if alTruthy(hasm) { return alTail(xaModUnitIface(uforms, nil)) }; return nil }(),
-		}
+		return []any{uforms, nil, nil, nil, nil}
 	} else {
 		_clash0 := xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, nil))
 		startId := (xaUmacMaxMgLoop([]any{otherP, umforms}, 0) + 1)
@@ -2481,8 +2494,81 @@ func xaXaoExpandUnitCore(unitForms any, preludeItems any, unitIdxStr any) any {
 			macNames := func() any { if (seenUnit == nil) { return nil }; return xaAvlKeysStk([]any{seenUnit}, nil) }()
 			uout1 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaMhStrip(uout0)) }; return uout0 }()
 			_chk4 := xaCheckNoInternalOps(uout1)
-			return []any{xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames, xaUmacOutPrivmap(hasm, uout0)}
+			return []any{
+				xaUmacPruneDeadHelpers(uout1, hset),
+				macNames,
+				impNames,
+				xaUmacOutPrivmap(hasm, uout0),
+				func() any { if alTruthy(hasm) { return alHead(xaModUnitIface(uforms, otherMods)) }; return nil }(),
+			}
 		}
+	}
+}
+
+// Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+// special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+// A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+func xaXaoPutTypeExtSyms(syms any, hmap any, tmap any, acc any) any {
+	if (syms == nil) {
+		return acc
+	} else {
+		nm := alHead(syms)
+		thit := xaAvlGet(nm, tmap)
+		tag := func() any {
+			if (!(xaAvlGet(nm, hmap) == nil)) {
+				return nil
+			} else if (thit == nil) {
+				return alCat("@t:", nm)
+			} else if alTruthy(xaXaoAliasHitP(thit)) {
+				return alCat("@c:", nm)
+			} else {
+				return nil
+			}
+		}()
+		return xaXaoPutTypeExtSyms(
+			alTail(syms),
+			hmap,
+			tmap,
+			func() any { if (tag == nil) { return acc }; return xaAvlPut(tag, true, acc) }(),
+		)
+	}
+}
+
+// True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+func xaXaoAliasHitP(hit any) any {
+	return (pairp(hit) &&
+		pairp(alTail(hit)) &&
+		pairp(alTail(alTail(hit))) &&
+		symbolp(alHead(alTail(alTail(hit)))) &&
+		alEqual(stringDowncase(alStr(alHead(alTail(alTail(hit))))), "type"))
+}
+
+// Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+func xaXaoCollectMacTypeExtRefs(tmacs any, hmap any, tmap any, acc any) any {
+	if (tmacs == nil) {
+		return acc
+	} else {
+		allS := xaUmacAllSymsLoop([]any{alTail(alTail(alTail(alTail(alHead(tmacs)))))}, nil)
+		return xaXaoCollectMacTypeExtRefs(
+			alTail(tmacs),
+			hmap,
+			tmap,
+			xaXaoPutTypeExtSyms(allS, hmap, tmap, acc),
+		)
+	}
+}
+
+// Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+func xaXaoAddDataTypeTags(vars any, acc any) any {
+	if (vars == nil) {
+		return acc
+	} else {
+		v := alHead(vars)
+		vn := stringDowncase(alStr(func() any { if pairp(v) { return alHead(v) }; return v }()))
+		return xaXaoAddDataTypeTags(
+			alTail(vars),
+			xaAvlPut(alCat("@c:", vn), true, xaAvlPut(alCat("@t:", vn), true, acc)),
+		)
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 16 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -551,18 +551,30 @@ pub fn xa_mod_priv_union(ks: Val, src: Val, dst: Val) -> Val {
     }
 }
 
-/// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-pub fn xa_mod_privmeta_src(privmap: Val, aliases: Val) -> Val {
-    if (privmap.is_none() && aliases.is_none()) {
+/// Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+pub fn xa_mod_privmeta_src_ex(privmap: Val, aliases: Val, mod_metas: Val) -> Val {
+    if (privmap.is_none() && aliases.is_none() && mod_metas.is_none()) {
         None
     } else {
         let pm = vec![sym("quote"), xa_mod_priv_alist(xa_avl_keys_stk(vec![privmap], None), privmap, None)];
-        if aliases.is_none() {
+        if (!mod_metas.is_none()) {
+            vec![
+                sym("__xa_mod_priv_meta"),
+                pm,
+                vec![sym("quote"), aliases],
+                vec![sym("quote"), xa_xao_mod_metas_to_entries(mod_metas, None)]
+            ]
+        } else if aliases.is_none() {
             vec![sym("__xa_mod_priv_meta"), pm]
         } else {
             vec![sym("__xa_mod_priv_meta"), pm, vec![sym("quote"), aliases]]
         }
     }
+}
+
+/// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+pub fn xa_mod_privmeta_src(privmap: Val, aliases: Val) -> Val {
+    xa_mod_privmeta_src_ex(privmap, aliases, None)
 }
 
 /// `((name . owner) ...)` of a privacy map, in canonical key order.
@@ -585,26 +597,38 @@ pub fn xa_mod_has_privmeta_p(forms: Val) -> Val {
     }
 }
 
-/// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
-pub fn xa_mod_xao_privmeta(forms: Val) -> Val {
+/// Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+pub fn xa_mod_xao_xme_meta(forms: Val) -> Val {
     if xa_mod_has_privmeta_p(forms).is_none() {
-        cons(forms, None)
+        vec![forms, None, None]
     } else {
-        xa_mod_xao_privmeta_loop(forms, None, None, None)
+        xa_mod_xao_privmeta_loop(forms, None, None, None, None)
     }
 }
 
+/// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
+pub fn xa_mod_xao_privmeta(forms: Val) -> Val {
+    let r = xa_mod_xao_xme_meta(forms);
+    cons(nth(0, r), nth(1, r))
+}
+
 /// Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-pub fn xa_mod_xao_privmeta_loop(forms: Val, pm: Val, aliases: Val, acc: Val) -> Val {
+pub fn xa_mod_xao_privmeta_loop(forms: Val, pm: Val, aliases: Val, mods: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
-        cons(xa_xme_restore_aliases(reverse(acc), aliases), pm)
+        vec![xa_xme_restore_aliases(reverse(acc), aliases), pm, mods]
     } else {
         let f = head(forms);
         if (xa_mpm_head(f) == "__xa_mod_priv_meta") {
             let a = xa_list_nth_safe(f, 2);
-            xa_mod_xao_privmeta_loop(tail(forms), xa_mod_priv_from_src(xa_list_nth_safe(f, 1), pm), (if (pairp(a) && al_eq(head(a), sym("quote"))) { xa_list_nth_safe(a, 1) } else { aliases }), acc)
+            let m = xa_list_nth_safe(f, 3);
+            let nmods = if (pairp(m) && al_eq(head(m), sym("quote"))) {
+                xa_append_fast(mods, xa_xao_read_pre_mods(xa_list_nth_safe(m, 1), None))
+            } else {
+                mods
+            };
+            xa_mod_xao_privmeta_loop(tail(forms), xa_mod_priv_from_src(xa_list_nth_safe(f, 1), pm), (if (pairp(a) && al_eq(head(a), sym("quote"))) { xa_list_nth_safe(a, 1) } else { aliases }), nmods, acc)
         } else {
-            xa_mod_xao_privmeta_loop(tail(forms), pm, aliases, cons(f, acc))
+            xa_mod_xao_privmeta_loop(tail(forms), pm, aliases, mods, cons(f, acc))
         }
     }
 }
@@ -1284,7 +1308,7 @@ pub fn xa_xao_expand_unit_xme(unit_forms: Val, prelude_items: Val, unit_idx_str:
     let res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str);
     let forms = xa_norm_vec_lits(nth(0, res));
     let hdr = concat(";; xao-xme-meta: ", concat(xa_std_format_sexp(vec![nth(1, res), nth(2, res)]), "\n"));
-    let meta = xa_mod_privmeta_src(nth(3, res), xa_xme_vec_aliases(forms));
+    let meta = xa_mod_privmeta_src_ex(nth(3, res), xa_xme_vec_aliases(forms), nth(4, res));
     let out = (if meta.is_none() { forms } else { xa_append_fast(forms, vec![meta]) });
     let body = if out.is_none() {
         ""

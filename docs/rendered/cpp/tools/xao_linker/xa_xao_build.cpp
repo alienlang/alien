@@ -1000,7 +1000,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] std::string xal_xme_path_narrow(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, std::string types_sha, std::string mac_sha, std::string mods_sha) {
   return xal_path_join(
     cache_dir,
-    al_cat("xme_", xal_sha256_multi_hex(al_list(comp_key, "xme5", al_str(idx), src_sha, types_sha, mac_sha, mods_sha)), ".xme")
+    al_cat("xme_", xal_sha256_multi_hex(al_list(comp_key, "xme6", al_str(idx), src_sha, types_sha, mac_sha, mods_sha)), ".xme")
   );
 }
 
@@ -1347,7 +1347,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 [[nodiscard]] std::string xal_upre_path(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, bool may_mac) {
-  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu3", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu3", src_sha); });
+  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu4", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu4", src_sha); });
   return xal_path_join(cache_dir, al_cat("xpu_", xal_sha256_multi_hex(parts), ".xpu"));
 }
 
@@ -1575,7 +1575,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+/// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 [[nodiscard]] AlVal xal_upre_put_mod_exps(std::string mnm, auto exps, auto pub_set) {
   if (!al_is_pair(exps)) {
     return pub_set;
@@ -1583,7 +1583,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return xal_upre_put_mod_exps(
       mnm,
       al_tail(exps),
-      al_if(al_is_str(al_head(exps)), [&]() { return al_put(pub_set, al_cat(mnm, "/", al_string_downcase(al_head(exps))), true); }, [&]() { return pub_set; })
+      [&]() -> AlVal {
+        if (al_is_str(al_head(exps))) {
+          const auto q = al_cat(mnm, "/", al_string_downcase(al_head(exps)));
+          return al_put(al_put(pub_set, q, true), al_cat("@t:", q), true);
+        } else {
+          return pub_set;
+        }
+      }()
     );
   }
 }

@@ -271,7 +271,7 @@ pub fn xa_air_xao_x64_flatten_irs_acr(irs: Val, fns: Val, mod_: Val, objid: Val,
         let opt1 = (if al_truthy(&(preempt_p)) { xa_acr_inline_poll_x64(opt0, fname, None) } else { opt0 });
         let _ver = if al_truthy(&(preempt_p)) {
             {
-                let vr = xa_acr_verify_post_ra_cfg_norm(fname, opt1, jtbl_map, None);
+                let vr = xa_acr_verify_post_ra_cfg_norm_pfx(fname, opt1, jtbl_map, None, objid);
                 if (pairp(vr) && al_truthy(&(head(vr)))) {
                     true
                 } else {
@@ -578,7 +578,13 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let t_irs = nth(0, t_pl);
     let cmod0c = xa_cmod_upd(nth(1, t_pl), _code, None);
     let jtbl_map = if al_truthy(&(preempt_p)) {
-        xa_acr_extract_jtbls(xa_cmod_xcmdata(cmod0c), None, None, HashMap::new())
+        xa_acr_extract_jtbls_pfx(
+            xa_cmod_xcmdata(cmod0c),
+            None,
+            None,
+            HashMap::new(),
+            concat(objid, "xjtbl_")
+        )
     } else {
         None
     };
@@ -2083,7 +2089,7 @@ pub fn xa_xif_def_triggers(defs: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+/// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 pub fn xa_xif_mod_triggers(forms: Val, seen: Val, acc: Val) -> Val {
     if forms.is_none() {
         cons(seen, acc)
@@ -2091,7 +2097,10 @@ pub fn xa_xif_mod_triggers(forms: Val, seen: Val, acc: Val) -> Val {
         let f = head(forms);
         if (pairp(f) &&
             symbolp(head(f)) &&
-            (string_downcase(head(f).to_string()) == "module") &&
+            al_truthy(&({
+                let hn = string_downcase(head(f).to_string());
+                ((hn == "module") || (hn == "__xa_mod_meta"))
+            })) &&
             pairp(tail(f))) {
             let mp = string_downcase((nth(1, f)).to_string());
             if (xa_avl_get(mp, seen)).is_none() {
@@ -2294,8 +2303,8 @@ pub fn xa_xif_expand_mac_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
 /// and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: (!jit !try)
 pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: Val) -> Val {
-    let tp0 = (if al_truthy(&(xme_p)) { xa_mod_xao_privmeta(forms0) } else { cons(forms0, None) });
-    let forms0b = xa_nt_desugar_forms(head(tp0));
+    let tp0 = (if al_truthy(&(xme_p)) { xa_mod_xao_xme_meta(forms0) } else { vec![forms0, None, None] });
+    let forms0b = xa_nt_desugar_forms(nth(0, tp0));
     let _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0b, None, None));
     let has_mac = xa_umac_has_defmacro_p(forms0b);
     let has_mod = (if al_truthy(&(has_mac)) { None } else { xa_mod_has_forms_p(forms0b) });
@@ -2305,11 +2314,13 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     } else {
         cons(None, None)
     };
-    let mod_metas = head(uif);
-    let privmap = if tail(tp0).is_none() {
+    let xme_mods = nth(2, tp0);
+    let mod_metas = (if xme_mods.is_none() { head(uif) } else { xa_append_fast(head(uif), xme_mods) });
+    let xme_priv = nth(1, tp0);
+    let privmap = if xme_priv.is_none() {
         tail(uif)
     } else {
-        xa_mod_priv_union(xa_avl_keys_stk(vec![tail(tp0)], None), tail(tp0), tail(uif))
+        xa_mod_priv_union(xa_avl_keys_stk(vec![xme_priv], None), xme_priv, tail(uif))
     };
     let tares = xa_ta_xif_expand_if(mforms0, ifm);
     let mforms = head(tares);
@@ -2404,7 +2415,7 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
     );
-    let mtrig = xa_xif_mod_triggers(forms0b, None, trigs0);
+    let mtrig = xa_xif_mod_triggers((if xme_mods.is_none() { forms0b } else { xa_append_fast(forms0b, xme_mods) }), None, trigs0);
     let trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig));
     let tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, vec!["T"])));
     let mlines = xa_xif_meta_lines(metas, None);
@@ -4628,20 +4639,26 @@ pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let sn = nth(0, hinfo);
                 let fields = xa_mac_struct_fields_in_with(f, None, xa_str_list_to_avl(nth(2, hinfo), None));
-                let __th_1 = xa_avl_put(sn, true, xa_avl_put(concat("make-", sn), true, xa_avl_put(concat(sn, "-p"), true, acc)));
+                let __th_1 = xa_avl_put(
+                    concat("@t:", sn),
+                    true,
+                    xa_avl_put(sn, true, xa_avl_put(concat("make-", sn), true, xa_avl_put(concat(sn, "-p"), true, acc)))
+                );
                 let __th_2 = xa_umac_add_struct_ops(sn, fields, true, __th_1);
                 xa_xao_collect_pub_defs(tail(forms), __th_2)
             } else if ((hn == "data") &&
                 (xa_list_len(f) >= 3) &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let tn = nth(0, xa_parse_type_hdr(nth(1, f), "Data error"));
-                let __th_1 = xa_avl_put(tn, true, xa_avl_put(concat(tn, "-p"), true, acc));
+                let __th_1 = xa_avl_put(concat("@t:", tn), true, xa_avl_put(tn, true, xa_avl_put(concat(tn, "-p"), true, acc)));
                 let __th_2 = xa_umac_add_data_ops(tail(tail(f)), true, __th_1);
-                xa_xao_collect_pub_defs(tail(forms), __th_2)
+                let __th_3 = xa_xao_add_data_type_tags(tail(tail(f)), __th_2);
+                xa_xao_collect_pub_defs(tail(forms), __th_3)
             } else if ((hn == "type") &&
                 (xa_list_len(f) == 3) &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
-                xa_xao_collect_pub_defs(tail(forms), xa_avl_put(nth(0, xa_parse_type_hdr(nth(1, f), "Type error")), true, acc))
+                let tn = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"));
+                xa_xao_collect_pub_defs(tail(forms), xa_avl_put(concat("@t:", tn), true, xa_avl_put(tn, true, acc)))
             } else {
                 xa_xao_collect_pub_defs(tail(forms), acc)
             }
@@ -4690,7 +4707,7 @@ pub fn xa_xao_collect_todo_ext_refs(todo: Val, hmap: Val, tmap: Val, mmap: Val, 
     }
 }
 
-/// Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+/// Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 pub fn xa_xao_collect_helpers_ext_refs(helpers: Val, hmap: Val, tmap: Val, mmap: Val, acc: Val) -> Val {
     if helpers.is_none() {
         if acc.is_none() {
@@ -4710,7 +4727,13 @@ pub fn xa_xao_collect_helpers_ext_refs(helpers: Val, hmap: Val, tmap: Val, mmap:
             None
         };
         let hsyms = xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0);
-        xa_xao_collect_helpers_ext_refs(tail(helpers), hmap, tmap, mmap, xa_xao_collect_todo_ext_refs(hsyms, hmap, tmap, mmap, acc))
+        let acc1 = xa_xao_collect_todo_ext_refs(hsyms, hmap, tmap, mmap, acc);
+        let acc2 = if al_truthy(&(is_def)) {
+            xa_xao_put_type_ext_syms(xa_umac_all_syms_loop(vec![hbody], None), hmap, tmap, acc1)
+        } else {
+            acc1
+        };
+        xa_xao_collect_helpers_ext_refs(tail(helpers), hmap, tmap, mmap, acc2)
     }
 }
 
@@ -4751,15 +4774,34 @@ pub fn xa_xao_unit_prelude_slice(uforms: Val, uid_str: Val) -> Val {
         let tmap = nth(2, p2);
         let pub_raw = tail(nth(3, p2));
         if tmacs0.is_none() {
-            vec![vec![sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+            vec![
+                vec![
+                    sym("xao-unit-pre"),
+                    types,
+                    mods,
+                    None,
+                    None,
+                    None,
+                    pub_defs,
+                    (if al_truthy(&(hasm)) { head(xa_xao_priv_mac_ext_refs(u0, types_avl)) } else { None })
+                ]
+            ]
         } else if (!(xa_xao_macgen_set(tmacs0, None)).is_none()) {
             vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
         } else {
             let mmap0 = xa_xao_index_mac_map(tmacs0, None);
             let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None);
             let helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
-            let ext0 = xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None);
-            let ext_refs = xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0);
+            let ext0 = xa_xao_collect_mac_type_ext_refs(
+                tmacs0,
+                hmap,
+                tmap,
+                xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None)
+            );
+            let ext_refs = xa_append_fast(
+                xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0),
+                (if al_truthy(&(hasm)) { head(xa_xao_priv_mac_ext_refs(u0, types_avl)) } else { None })
+            );
             let pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None);
             let items = xa_xao_wrap_pre_items(xa_append_fast(helpers0, tmacs0), None);
             vec![

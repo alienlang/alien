@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 37 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -771,19 +771,24 @@ pub fn xa_xao_prescan_mods(units: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
-/// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
-pub fn xa_xao_other_mods_for_unit(forms: Val, all_mods: Val, acc: Val) -> Val {
+/// Filter `all-mods` to sibling `__xa_mod_meta` records not declared directly in `forms`.
+pub fn xa_xao_other_mod_metas(forms: Val, all_mods: Val, acc: Val) -> Val {
     if all_mods.is_none() {
-        xa_mod_ifm_mods(reverse(acc), None)
+        reverse(acc)
     } else {
         let m = head(all_mods);
         let mnm = string_downcase(nth(1, m));
         if al_truthy(&(xa_xao_unit_defines_mod_p(forms, mnm))) {
-            xa_xao_other_mods_for_unit(forms, tail(all_mods), acc)
+            xa_xao_other_mod_metas(forms, tail(all_mods), acc)
         } else {
-            xa_xao_other_mods_for_unit(forms, tail(all_mods), cons(m, acc))
+            xa_xao_other_mod_metas(forms, tail(all_mods), cons(m, acc))
         }
     }
+}
+
+/// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+pub fn xa_xao_other_mods_for_unit(forms: Val, all_mods: Val, acc: Val) -> Val {
+    xa_mod_ifm_mods(xa_xao_other_mod_metas(forms, all_mods, acc), None)
 }
 
 /// Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
@@ -1145,7 +1150,7 @@ pub fn xa_xao_priv_mac_ext_refs(u0: Val, types_avl: Val) -> Val {
         let mmap = xa_xao_index_mac_map(pmacs, None);
         let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
         let helpers = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
-        let ext0 = xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None);
+        let ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None));
         let ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
         let need_full = (if (!ext_refs.is_none()) { xa_xao_unit_has_unqual_import_stk(vec![u0]) } else { None });
         cons(ext_refs, need_full)
@@ -1334,7 +1339,22 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                 if ((!mhit.is_none()) && (xa_avl_get(nm, mseen)).is_none()) {
                     let mf = tail(mhit);
                     let msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop(vec![tail(tail(tail(mf)))], None), None);
-                    xa_xao_reach_all(xa_rev_prepend(msyms, rem), hmap, tmap, mmap, cons(xa_avl_put(nm, true, vvis), vemit), tseen, xa_avl_put(nm, true, mseen), facc)
+                    let dhit = xa_avl_get(nm, hmap);
+                    let is_data = (
+                        (!dhit.is_none()) &&
+                        (
+                            pairp(tail(dhit)) &&
+                            (
+                                pairp(tail(tail(dhit))) &&
+                                (
+                                    symbolp(head(tail(tail(dhit)))) &&
+                                    (string_downcase(head(tail(tail(dhit))).to_string()) == "data")
+                                )
+                            )
+                        )
+                    );
+                    let todo1 = xa_rev_prepend(msyms, rem);
+                    xa_xao_reach_all((if al_truthy(&(is_data)) { cons(it, todo1) } else { todo1 }), hmap, tmap, mmap, (if al_truthy(&(is_data)) { vseen } else { cons(xa_avl_put(nm, true, vvis), vemit) }), tseen, xa_avl_put(nm, true, mseen), facc)
                 } else {
                     let hit = xa_avl_get(nm, hmap);
                     if hit.is_none() {
@@ -2040,11 +2060,12 @@ pub fn xa_xao_expand_unit_core(unit_forms: Val, prelude_items: Val, unit_idx_str
     let _chk3p = xa_umac_chk_no_xam_in(pitems, true);
     let _nchk = xa_mod_chk_nested_modimp(uforms);
     let hasm = xa_mod_has_forms_p(uforms);
-    let seed_mods = if (al_truthy(&(hasm)) && (!outer_mods.is_none())) {
-        xa_xao_other_mods_for_unit(uforms, outer_mods, None)
+    let other_mods = if (al_truthy(&(hasm)) && (!outer_mods.is_none())) {
+        xa_xao_other_mod_metas(uforms, outer_mods, None)
     } else {
         None
     };
+    let seed_mods = (if other_mods.is_none() { None } else { xa_mod_ifm_mods(other_mods, None) });
     let mres = if al_truthy(&(hasm)) {
         xa_expand_modules_with_mods_ext(uforms, outer_types, seed_mods, None, None)
     } else {
@@ -2061,12 +2082,7 @@ pub fn xa_xao_expand_unit_core(unit_forms: Val, prelude_items: Val, unit_idx_str
     if (xa_umac_has_defmacro_p(uforms).is_none() &&
         hasm.is_none() &&
         (xa_umac_mentions_any(uforms, pmset)).is_none()) {
-        vec![
-            uforms,
-            None,
-            None,
-            (if al_truthy(&(hasm)) { tail(xa_mod_unit_iface(uforms, None)) } else { None })
-        ]
+        vec![uforms, None, None, None, None]
     } else {
         let _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None));
         let start_id = (xa_umac_max_mg_loop(vec![other_p, umforms], 0) + 1);
@@ -2095,9 +2111,62 @@ pub fn xa_xao_expand_unit_core(unit_forms: Val, prelude_items: Val, unit_idx_str
                 xa_umac_prune_dead_helpers(uout1, hset),
                 mac_names,
                 imp_names,
-                xa_umac_out_privmap(hasm, uout0)
+                xa_umac_out_privmap(hasm, uout0),
+                (if al_truthy(&(hasm)) { head(xa_mod_unit_iface(uforms, other_mods)) } else { None })
             ]
         }
+    }
+}
+
+/// Add `"@t:<sym>"` tags for every symbol in `syms` that is not a unit-local helper or type, constructors named like a
+/// special form, builtin type or local macro included, so slicing takes the full prelude whenever a sibling defines it.
+/// A unit-local `type` alias declares no constructor, so its name still records `"@c:<sym>"` for a sibling constructor.
+pub fn xa_xao_put_type_ext_syms(syms: Val, hmap: Val, tmap: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        acc
+    } else {
+        let nm = head(syms);
+        let thit = xa_avl_get(nm, tmap);
+        let tag = (if (!(xa_avl_get(nm, hmap)).is_none()) { None } else { (if thit.is_none() { concat("@t:", nm) } else { (if al_truthy(&(xa_xao_alias_hit_p(thit))) { concat("@c:", nm) } else { None }) }) });
+        xa_xao_put_type_ext_syms(tail(syms), hmap, tmap, (if tag.is_none() { acc } else { xa_avl_put(tag, true, acc) }))
+    }
+}
+
+/// True when a unit-local `tmap` hit is a `type` alias (no generated constructor or predicate that could clash at link).
+pub fn xa_xao_alias_hit_p(hit: Val) -> Val {
+    (
+        pairp(hit) &&
+        (
+            pairp(tail(hit)) &&
+            (
+                pairp(tail(tail(hit))) &&
+                (
+                    symbolp(head(tail(tail(hit)))) &&
+                    (string_downcase(head(tail(tail(hit))).to_string()) == "type")
+                )
+            )
+        )
+    )
+}
+
+/// Collect `"@t:<sym>"` tags over every symbol in exported macro bodies for cross-unit ADT/type fallback matching.
+pub fn xa_xao_collect_mac_type_ext_refs(tmacs: Val, hmap: Val, tmap: Val, acc: Val) -> Val {
+    if tmacs.is_none() {
+        acc
+    } else {
+        let all_s = xa_umac_all_syms_loop(vec![tail(tail(tail(tail(head(tmacs)))))], None);
+        xa_xao_collect_mac_type_ext_refs(tail(tmacs), hmap, tmap, xa_xao_put_type_ext_syms(all_s, hmap, tmap, acc))
+    }
+}
+
+/// Add `"@t:<ctor>"` and constructor-only `"@c:<ctor>"` tags for every ADT variant of a top-level `data` form.
+pub fn xa_xao_add_data_type_tags(vars: Val, acc: Val) -> Val {
+    if vars.is_none() {
+        acc
+    } else {
+        let v = head(vars);
+        let vn = string_downcase((if pairp(v) { head(v) } else { v }).to_string());
+        xa_xao_add_data_type_tags(tail(vars), xa_avl_put(concat("@c:", vn), true, xa_avl_put(concat("@t:", vn), true, acc)))
     }
 }
 
