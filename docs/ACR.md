@@ -31,19 +31,39 @@ For TLS servers using `acr-tls-accept-fd-opts`, a nonnegative `timeout-ms` gives
 
 Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets up to `69928`. ACR stores private per-TC state at `TC + 122880` (`0x1E000`, zero-initialized on `mmap`):
 
-| Offset | Field | Purpose |
-|---|---|---|
-| `122880` | `acr_reds` | Signed remaining reduction budget (default 2000; native main refills to `1<<50` and is never preempted) |
-| `122888` | `acr_actor` | `AcrActor*` for green actors; `0` for native main and scheduler workers |
-| `122896` | `acr_worker` | Owning `AcrWorker*` for green actors and worker threads; `0` for native main |
-| `122904` | `acr_suppress` | Suppression depth (`> 0` defers yields during unwind/startup) |
-| `122912` | `acr_pending_yield` | Deferred yield flag set if budget expires while suppressed |
-| `122920` | `acr_saved_try` | Saved outer `xa-try` unwind record pointer for `rt_acr_actor_catch` |
-| `122928` | `acr_yield_kind` | Switch reason: `1`=preempt, `2`=park, `3`=normal exit, `4`=error exit, `5`=park I/O (`ST_WAITING_IO`), `6`=recv park (eligible for TC detachment) |
-| `122936` | `acr_park_dl` | Monotonic absolute nanosecond deadline for `park` (`-1` = infinite, `> 0` = deadline) |
-| `122944` | `acr_send_act` | Pinned `AcrActor*` matching `acr_send_pid` (reused as pooled-TC freelist link when detached) |
-| `122952` | `acr_send_pid` | Per-actor destination PID cache for single-destination `send` (reused as pooled-TC batch link when detached) |
-| `122960` | `acr_direct_msg` | Lock-free direct immediate handoff word (`payload ^ 3`; `0` = empty), populated on untimed parked wake and consumed lock-free in `recv` |
+- **`122880`:**
+  - **Field:** `acr_reds`
+  - **Purpose:** Signed remaining reduction budget (default 2000; native main refills to `1<<50` and is never preempted)
+- **`122888`:**
+  - **Field:** `acr_actor`
+  - **Purpose:** `AcrActor*` for green actors; `0` for native main and scheduler workers
+- **`122896`:**
+  - **Field:** `acr_worker`
+  - **Purpose:** Owning `AcrWorker*` for green actors and worker threads; `0` for native main
+- **`122904`:**
+  - **Field:** `acr_suppress`
+  - **Purpose:** Suppression depth (`> 0` defers yields during unwind/startup)
+- **`122912`:**
+  - **Field:** `acr_pending_yield`
+  - **Purpose:** Deferred yield flag set if budget expires while suppressed
+- **`122920`:**
+  - **Field:** `acr_saved_try`
+  - **Purpose:** Saved outer `xa-try` unwind record pointer for `rt_acr_actor_catch`
+- **`122928`:**
+  - **Field:** `acr_yield_kind`
+  - **Purpose:** Switch reason: `1`=preempt, `2`=park, `3`=normal exit, `4`=error exit, `5`=park I/O (`ST_WAITING_IO`), `6`=recv park (eligible for TC detachment)
+- **`122936`:**
+  - **Field:** `acr_park_dl`
+  - **Purpose:** Monotonic absolute nanosecond deadline for `park` (`-1` = infinite, `> 0` = deadline)
+- **`122944`:**
+  - **Field:** `acr_send_act`
+  - **Purpose:** Pinned `AcrActor*` matching `acr_send_pid` (reused as pooled-TC freelist link when detached)
+- **`122952`:**
+  - **Field:** `acr_send_pid`
+  - **Purpose:** Per-actor destination PID cache for single-destination `send` (reused as pooled-TC batch link when detached)
+- **`122960`:**
+  - **Field:** `acr_direct_msg`
+  - **Purpose:** Lock-free direct immediate handoff word (`payload ^ 3`; `0` = empty), populated on untimed parked wake and consumed lock-free in `recv`
 
 ### Context switching (x86-64 FSGSBASE and AArch64 `x28`)
 
@@ -96,14 +116,12 @@ On a keep-alive connection, the server reuses its last parse for a standalone `G
 
 ### `build/alien` ACR CLI flags
 
-| Flag | Description |
-|---|---|
-| `--acr` *(or `--runtime=acr`)* | Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default). |
-| `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary. |
-| `--acr-coop` | Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`. |
-| `--acr-rt-qos` | Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`). |
-| `--no-actor-fastpath` | Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds. |
-| `--target <x86-64-linux\|aarch64-linux>` | Select x86-64 (default) or AArch64 ACR codegen and ELF64 output. |
+- **`--acr` *(or `--runtime=acr`)*:** Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default).
+- **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary.
+- **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
+- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
+- **`--no-actor-fastpath`:** Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds.
+- **`--target <x86-64-linux|aarch64-linux>`:** Select x86-64 (default) or AArch64 ACR codegen and ELF64 output.
 
 `--acr` ELF builds (x86-64 and AArch64 Linux) honor `--caps <mask>`, `--check-contracts` and `-g` (with `--debug-prefix-map`), alone or combined with `-O2`, `--acr-coop` and `--acr-rt-qos`; the CLI then calls `xa-acr-compile-elf-opts` / `xa-acr-compile-a64-elf-opts`, while builds without those flags keep their packed entries and stay byte-identical. `--caps` is checked statically before codegen: `--caps actors` admits `spawn`/`send`/`recv` and rejects `!io`, `!fs`, `!net` and `!exec` at compile time, `--caps none` also rejects `!actors`, and `--caps actors,io` adds `!io` only. Under `--check-contracts` a `requires`, `ensures` or refinement violation inside a green actor is catchable with `xa-try`; uncaught, it crashes only that actor (its monitors receive `(down pid error)`). `-g` appends DWARF 4 lines, parameters, CFI and `.symtab` to the unchanged image; `gdb` backtraces from a green actor end at `rt_acr_ctx_trampoline` (see [DEBUG-INFO.md](DEBUG-INFO.md#10-scope-limits--next-steps)). [`tests/acr/t64_acr_dwarf_caps.aln`](../tests/acr/t64_acr_dwarf_caps.aln) covers all three on x86-64 `-O1`/`-O2` (with a live `gdb` session) and AArch64 under `qemu-aarch64`.
 
@@ -119,42 +137,142 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1506). The dirty pool reads its own setting when the pool starts.
 
-| Environment variable | Range | Default | Purpose |
-|---|---|---|---|
-| `ALIEN_ACR_WORKERS` | `1..64` | `max(1, min(online CPUs, 4))` | Scheduler OS worker threads |
-| `ALIEN_ACR_BUDGET` | `1..100000000` | `2000` | Reductions per preemptive time slice |
-| `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Usable demand-paged stack (KiB) per green actor above the overflow trap (the guard margin is mapped below it) |
-| `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
-| `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox |
-| `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present |
-| `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Legacy per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`ALIEN_ACR_SLAB=0` / `ALIEN_ACR_GUARD_PAGES=1`) |
-| `ALIEN_ACR_SLAB` | `0..1` | `1` | Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings) |
-| `ALIEN_ACR_GUARD_PAGES` | `0..1` | `0` | Force per-actor mappings with a `PROT_NONE` guard page below every actor stack |
-| `ALIEN_ACR_NURSERY_KB` | `16..256` | `16` | Initial per-actor nursery size in KiB |
-| `ALIEN_ACR_NURSERY_MAX` | `0..262144` | automatic | Explicit adaptive nursery limit in bytes for slab actors; `0` disables adaptive growth |
-| `ALIEN_ACR_TC_CACHE` | `0..1000000` | `1024` | Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor) |
-| `ALIEN_ACR_MSG_POOL_CAP` | `0..65536` | `4096` (x64) / `1024` (AArch64) | Max pooled non-immediate ACR message nodes (16 MiB default). At `>= 512` nodes each worker also keeps a lock-free magazine of at most 256 KiB (64 nodes on x64, 16 on AArch64, outside the cap and never trimmed) that refills and spills in half-magazine batches. The global pool is trimmed to a 1 MiB warm floor only after 250 ms without pool activity (idle hysteresis; idle workers wake once the deferred trim is due), at most 256 nodes per native-main wait, and every pooled node and magazine is drained on `--lib` shutdown |
-| `ALIEN_ACR_OLD_POOL_CAP` | `0..1073741824` | `67108864` (64 MiB) | Byte cap for the power-of-2 ACR old-gen slab pool (`64K`/`128K`/`256K`/`512K`/`1M`/`2M`; per-worker magazines hold up to 512 KiB of each small bucket and one 1 MiB and one 2 MiB slab; `0` disables pooling; native ACR executables read it on first pool use, so it also covers a native-main GC before the first spawn. `--acr --lib` embedded objects do not populate `rt_cli_envp`, so they ignore this variable and use the 64 MiB default; `--lib` shutdown stores a `-1` sentinel so late frees unmap instead of re-pooling; trimmed at idle to a 4 MiB global warm floor, 1 MiB when cap < 4 MiB, 0 under low cap, and drained on `--lib` shutdown). Above a low cap a bucket is trimmed only after it has served no allocation for 250 ms (10 ms while the pool is over its warm budget), so the brief idle gaps of a busy server keep the slabs its next major GCs recycle. Pooled slabs stay resident up to a warm budget of 8 MiB per worker (32 to 64 MiB); past that, `rt_acr_old_zero` drops each freed slab's used pages after the first with `MADV_DONTNEED` (once a one-time probe has shown that a successful drop zeroes pages, never on Apple, whose `MADV_FREE` may keep the bytes; otherwise, and whenever a drop fails, it zeroes them by hand), so a burst of major GCs cannot keep hundreds of MiB of garbage resident under a raised cap. A major GC leaves a pooled to-space untrimmed and minor GCs then promote into it only up to about what a trim would have kept (`rt_acr_old_soft_end`: semi-space size + nursery + 4 KiB), so the next to-space lands in the same bucket |
-| `ALIEN_ACR_SIM_SEED` | `0..2^60` | `0` (off) | Deterministic single-worker seeded scheduling for repeatable actor-batch simulation |
-| `ALIEN_ACR_SIM_TC_OOM` | `0..1` | `0` | Test-only (active when `ALIEN_ACR_SIM_SEED!=0`): inject TC re-attach OOM to verify force-kill teardown |
-| `ALIEN_ACR_WAKE_STATS` | `0..1` | `0` | Diagnostic: count stack-detached wake restores in `rt_acr_park_heap_direct` (`direct_ok`, `direct_pair`, `direct_root` when a saved root register or TC root range was rebased, `fallback_gc` for a nonempty mixed image left to the minor-GC restore), template-delta parked images stored (`delta_img`) and restored (`delta_wake`), and words pushed onto native main's fan-in lane (`lane_push`), and print `ACR-WAKE-STAT <name>` to stderr on each counter's first event. Native ACR executables only (`--acr --lib` objects do not populate `rt_cli_envp` and stay off). Unset or `0`: no counting; each detached-wake restore adds one load of the cached setting plus untaken compare-and-branches |
-| `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
-| `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O worker pool size |
-| `ALIEN_ACR_REACTOR_SPIN` | `0..4096` | `0` | Opt-in non-blocking `epoll_pwait(0)` busy-poll rounds before reactor sleep |
-| `ALIEN_ACR_IO_URING` | `0..1` | `0` | Opt in to the native Linux `io_uring` readiness reactor; fall back to epoll if ring initialization fails |
-| `ALIEN_ACR_URING_PBUF` | `0`, `2..256` | `256` | With `ALIEN_ACR_IO_URING=1` on `DEFER_TASKRUN` rings: provided buffer ring size for multishot `IORING_OP_RECV` stream reads (rounded down to a power of two); `0` keeps the readiness path |
-| `ALIEN_ACR_URING_ACCEPT` | `0..1` | `1` | On opted-in `DEFER_TASKRUN` rings, use multishot TCP ACCEPT after a live loopback probe; `0` keeps `accept4` and readiness waits |
-| `ALIEN_ACR_URING_BATCH` | `0..1` | `0` | On opted-in `DEFER_TASKRUN` rings, combine non-cancel submissions with the owner's `GETEVENTS` poll; `0` keeps split submit/wait |
-| `ALIEN_ACR_URING_UDP_MSHOT` | `0..1` | `0` | Opt in to multishot UDP `IORING_OP_RECVMSG` on standalone Linux `DEFER_TASKRUN` worker rings after a live probe; `0` keeps readiness and `recvfrom`/`recvmmsg` |
-| `ALIEN_ACR_URING_SEND_ZC` | `0..1` | `0` | Opt in to staging blocking TCP writes from 16 KiB through 1 MiB with `IORING_OP_SEND_ZC` on supported standalone Linux completion-I/O rings (`PBUF` enabled); `0` keeps the ordinary write path |
-| `ALIEN_ACR_URING_SEND_ALL` | `0..1` | `0` | Send every ordinary completion-path stream write through `IORING_OP_SEND`, rather than trying `sendto` first for writes over 4 KiB through 64 KiB or when the worker has no other actors to batch |
-| `ALIEN_ACR_URING_SEND_POOL_CAP` | `0..8388608` | `4194304` (4 MiB) | Byte cap of the lock-free pool of 64 KiB staging slabs used by staged `IORING_OP_SEND` writes over 4 KiB, `SEND_ZC` attempts, and large completion-path reads on shallow stacks (`0` maps and unmaps a slab per write); cached slabs are unmapped on ring teardown and `--lib` shutdown |
-| `ALIEN_ACR_TEST_URING_GEN` | `0..2150483646` | `0` | Test-only: seed the `io_uring` token generation counter near its 31-bit wrap boundary |
-| `ALIEN_ACR_TEST_URING_FAIL_AFTER` | `0..N` | `0` | Test-only: force mid-flight `io_uring` -> `epoll` waiter migration after `N` polls |
-| `ALIEN_ACR_RT_QOS` | `0..1` | `0` | Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`) |
-| `ALIEN_ACR_PIN_WORKERS` | `0..1` | `0` | Pin QoS scheduler worker threads to distinct allowed CPUs (requires rt-qos) |
-| `ALIEN_ACR_HEAP_QUOTA_KB` | `1..1048576` | unset | Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos) |
-| `ALIEN_ACR_MBOX_WATERMARK` | `1..1048576` | `1024` | Default high watermark for bounded QoS mailboxes (requires rt-qos) |
+- **`ALIEN_ACR_WORKERS`:**
+  - **Range:** `1..64`
+  - **Default:** `max(1, min(online CPUs, 4))`
+  - **Purpose:** Scheduler OS worker threads
+- **`ALIEN_ACR_BUDGET`:**
+  - **Range:** `1..100000000`
+  - **Default:** `2000`
+  - **Purpose:** Reductions per preemptive time slice
+- **`ALIEN_ACR_STACK_KB`:**
+  - **Range:** `64..2048`
+  - **Default:** `256`
+  - **Purpose:** Usable demand-paged stack (KiB) per green actor above the overflow trap (the guard margin is mapped below it)
+- **`ALIEN_ACR_MAX_LIVE`:**
+  - **Range:** `1..1000000`
+  - **Default:** `100000`
+  - **Purpose:** Maximum simultaneous live green actors
+- **`ALIEN_ACR_MAX_MBOX`:**
+  - **Range:** `1..100000000`
+  - **Default:** `1000000`
+  - **Purpose:** Maximum queued messages per actor mailbox
+- **`ALIEN_ACR_FSGSBASE`:**
+  - **Range:** `0..1`
+  - **Default:** `1` (auto)
+  - **Purpose:** Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present
+- **`ALIEN_ACR_POOL_CAP`:**
+  - **Range:** `0..256`
+  - **Default:** `256`
+  - **Purpose:** Legacy per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`ALIEN_ACR_SLAB=0` / `ALIEN_ACR_GUARD_PAGES=1`)
+- **`ALIEN_ACR_SLAB`:**
+  - **Range:** `0..1`
+  - **Default:** `1`
+  - **Purpose:** Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings)
+- **`ALIEN_ACR_GUARD_PAGES`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Force per-actor mappings with a `PROT_NONE` guard page below every actor stack
+- **`ALIEN_ACR_NURSERY_KB`:**
+  - **Range:** `16..256`
+  - **Default:** `16`
+  - **Purpose:** Initial per-actor nursery size in KiB
+- **`ALIEN_ACR_NURSERY_MAX`:**
+  - **Range:** `0..262144`
+  - **Default:** automatic
+  - **Purpose:** Explicit adaptive nursery limit in bytes for slab actors; `0` disables adaptive growth
+- **`ALIEN_ACR_TC_CACHE`:**
+  - **Range:** `0..1000000`
+  - **Default:** `1024`
+  - **Purpose:** Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor)
+- **`ALIEN_ACR_MSG_POOL_CAP`:**
+  - **Range:** `0..65536`
+  - **Default:** `4096` (x64) / `1024` (AArch64)
+  - **Purpose:** Max pooled non-immediate ACR message nodes (16 MiB default). At `>= 512` nodes each worker also keeps a lock-free magazine of at most 256 KiB (64 nodes on x64, 16 on AArch64, outside the cap and never trimmed) that refills and spills in half-magazine batches. The global pool is trimmed to a 1 MiB warm floor only after 250 ms without pool activity (idle hysteresis; idle workers wake once the deferred trim is due), at most 256 nodes per native-main wait, and every pooled node and magazine is drained on `--lib` shutdown
+- **`ALIEN_ACR_OLD_POOL_CAP`:**
+  - **Range:** `0..1073741824`
+  - **Default:** `67108864` (64 MiB)
+  - **Purpose:** Byte cap for the power-of-2 ACR old-gen slab pool (`64K`/`128K`/`256K`/`512K`/`1M`/`2M`; per-worker magazines hold up to 512 KiB of each small bucket and one 1 MiB and one 2 MiB slab; `0` disables pooling; native ACR executables read it on first pool use, so it also covers a native-main GC before the first spawn. `--acr --lib` embedded objects do not populate `rt_cli_envp`, so they ignore this variable and use the 64 MiB default; `--lib` shutdown stores a `-1` sentinel so late frees unmap instead of re-pooling; trimmed at idle to a 4 MiB global warm floor, 1 MiB when cap < 4 MiB, 0 under low cap, and drained on `--lib` shutdown). Above a low cap a bucket is trimmed only after it has served no allocation for 250 ms (10 ms while the pool is over its warm budget), so the brief idle gaps of a busy server keep the slabs its next major GCs recycle. Pooled slabs stay resident up to a warm budget of 8 MiB per worker (32 to 64 MiB); past that, `rt_acr_old_zero` drops each freed slab's used pages after the first with `MADV_DONTNEED` (once a one-time probe has shown that a successful drop zeroes pages, never on Apple, whose `MADV_FREE` may keep the bytes; otherwise, and whenever a drop fails, it zeroes them by hand), so a burst of major GCs cannot keep hundreds of MiB of garbage resident under a raised cap. A major GC leaves a pooled to-space untrimmed and minor GCs then promote into it only up to about what a trim would have kept (`rt_acr_old_soft_end`: semi-space size + nursery + 4 KiB), so the next to-space lands in the same bucket
+- **`ALIEN_ACR_SIM_SEED`:**
+  - **Range:** `0..2^60`
+  - **Default:** `0` (off)
+  - **Purpose:** Deterministic single-worker seeded scheduling for repeatable actor-batch simulation
+- **`ALIEN_ACR_SIM_TC_OOM`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Test-only (active when `ALIEN_ACR_SIM_SEED!=0`): inject TC re-attach OOM to verify force-kill teardown
+- **`ALIEN_ACR_WAKE_STATS`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Diagnostic: count stack-detached wake restores in `rt_acr_park_heap_direct` (`direct_ok`, `direct_pair`, `direct_root` when a saved root register or TC root range was rebased, `fallback_gc` for a nonempty mixed image left to the minor-GC restore), template-delta parked images stored (`delta_img`) and restored (`delta_wake`), and words pushed onto native main's fan-in lane (`lane_push`), and print `ACR-WAKE-STAT <name>` to stderr on each counter's first event. Native ACR executables only (`--acr --lib` objects do not populate `rt_cli_envp` and stay off). Unset or `0`: no counting; each detached-wake restore adds one load of the cached setting plus untaken compare-and-branches
+- **`ALIEN_ACR_WORK_STEAL`:**
+  - **Range:** `0..1`
+  - **Default:** `1`
+  - **Purpose:** Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup
+- **`ALIEN_ACR_DIRTY_WORKERS`:**
+  - **Range:** `1..16`
+  - **Default:** `2`
+  - **Purpose:** Bounded dirty I/O worker pool size
+- **`ALIEN_ACR_REACTOR_SPIN`:**
+  - **Range:** `0..4096`
+  - **Default:** `0`
+  - **Purpose:** Opt-in non-blocking `epoll_pwait(0)` busy-poll rounds before reactor sleep
+- **`ALIEN_ACR_IO_URING`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Opt in to the native Linux `io_uring` readiness reactor; fall back to epoll if ring initialization fails
+- **`ALIEN_ACR_URING_PBUF`:**
+  - **Range:** `0`, `2..256`
+  - **Default:** `256`
+  - **Purpose:** With `ALIEN_ACR_IO_URING=1` on `DEFER_TASKRUN` rings: provided buffer ring size for multishot `IORING_OP_RECV` stream reads (rounded down to a power of two); `0` keeps the readiness path
+- **`ALIEN_ACR_URING_ACCEPT`:**
+  - **Range:** `0..1`
+  - **Default:** `1`
+  - **Purpose:** On opted-in `DEFER_TASKRUN` rings, use multishot TCP ACCEPT after a live loopback probe; `0` keeps `accept4` and readiness waits
+- **`ALIEN_ACR_URING_BATCH`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** On opted-in `DEFER_TASKRUN` rings, combine non-cancel submissions with the owner's `GETEVENTS` poll; `0` keeps split submit/wait
+- **`ALIEN_ACR_URING_UDP_MSHOT`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Opt in to multishot UDP `IORING_OP_RECVMSG` on standalone Linux `DEFER_TASKRUN` worker rings after a live probe; `0` keeps readiness and `recvfrom`/`recvmmsg`
+- **`ALIEN_ACR_URING_SEND_ZC`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Opt in to staging blocking TCP writes from 16 KiB through 1 MiB with `IORING_OP_SEND_ZC` on supported standalone Linux completion-I/O rings (`PBUF` enabled); `0` keeps the ordinary write path
+- **`ALIEN_ACR_URING_SEND_ALL`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Send every ordinary completion-path stream write through `IORING_OP_SEND`, rather than trying `sendto` first for writes over 4 KiB through 64 KiB or when the worker has no other actors to batch
+- **`ALIEN_ACR_URING_SEND_POOL_CAP`:**
+  - **Range:** `0..8388608`
+  - **Default:** `4194304` (4 MiB)
+  - **Purpose:** Byte cap of the lock-free pool of 64 KiB staging slabs used by staged `IORING_OP_SEND` writes over 4 KiB, `SEND_ZC` attempts, and large completion-path reads on shallow stacks (`0` maps and unmaps a slab per write); cached slabs are unmapped on ring teardown and `--lib` shutdown
+- **`ALIEN_ACR_TEST_URING_GEN`:**
+  - **Range:** `0..2150483646`
+  - **Default:** `0`
+  - **Purpose:** Test-only: seed the `io_uring` token generation counter near its 31-bit wrap boundary
+- **`ALIEN_ACR_TEST_URING_FAIL_AFTER`:**
+  - **Range:** `0..N`
+  - **Default:** `0`
+  - **Purpose:** Test-only: force mid-flight `io_uring` -> `epoll` waiter migration after `N` polls
+- **`ALIEN_ACR_RT_QOS`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`)
+- **`ALIEN_ACR_PIN_WORKERS`:**
+  - **Range:** `0..1`
+  - **Default:** `0`
+  - **Purpose:** Pin QoS scheduler worker threads to distinct allowed CPUs (requires rt-qos)
+- **`ALIEN_ACR_HEAP_QUOTA_KB`:**
+  - **Range:** `1..1048576`
+  - **Default:** unset
+  - **Purpose:** Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos)
+- **`ALIEN_ACR_MBOX_WATERMARK`:**
+  - **Range:** `1..1048576`
+  - **Default:** `1024`
+  - **Purpose:** Default high watermark for bounded QoS mailboxes (requires rt-qos)
 
 Slab actors start at `ALIEN_ACR_NURSERY_KB`, normally 16 KiB. After sustained allocation pressure, a collection can double the empty nursery; when a medium allocation (`<= 128 KiB`, such as a `strbuf` or HTTP response chunk) exceeds half the current nursery on an unsandboxed green actor (normal mode `0` or `xa-try` / `--lib` contained trap mode `3`; Tier-1 sandboxes `1` and `2` never grow external nurseries), `rt_alloc_slow` collects and jumps in one step to the smallest power-of-two size `>= 2 * sz` within the active cap and `acr_nur_grown` budget so the allocation stays young instead of bypassing into old-gen. The automatic policy grows up to 64 KiB for small-object churn. It can grow further, up to 256 KiB, when a medium/large allocation request fits the 4 MiB live-actor estimate or the grown-nursery budget (`acr_nur_grown`), when the next size times the live actor count fits a 4 MiB estimate, or when the collection promoted at least 1/16 of the nursery (data that outlives a small nursery, such as a request handler's in-flight state) and the grown nurseries actually mapped stay within a grown-nursery budget of 32 MiB, or 4 MiB per worker from 8 workers up (`acr_nur_grown`, counted exactly as nurseries grow, return to the slab size and exit). Neither figure reserves or caps process memory. An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy with a size limit. The limit also honors a smaller configured `--gc-size` and rounds down to a 16 KiB boundary. It does not change the initial slab size or limit individual allocations. A `recv` park that would detach the actor keeps a grown nursery warm while the grown nurseries fit that budget, so a keep-alive handler's next request neither collects into a fresh mapping nor faults its nursery in again; past the budget, eligible parks return a grown nursery to the slab size before detaching, so 10k to 100k idle actors still compact. Actor exit releases any external nursery still owned.
 
@@ -205,21 +323,65 @@ On Linux 6.16.1 (x86-64 AMD EPYC Genoa), every run used the same `taskset` mask 
 
 All 220 measured runs lasted at least 1.254 s. Each throughput cell below is **median req/s (CoV)**.
 
-| Workload | Clients × requests (warmups/client) | Shortest run (s) | epoll | Phase 1 | Accept-only | Batch-only | Phase 2 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `http` | 64 × 10,000 (80) | 1.254 | 439,144 (5.3%) | 459,485 (6.6%) | 463,419 (7.1%) | 477,804 (8.0%) | 481,647 (5.9%) |
-| `http-fresh` | 32 × 2,400 (24) | 1.885 | 33,591 (20.1%) | 27,646 (11.6%) | 29,340 (8.2%) | 29,588 (14.0%) | 28,399 (9.2%) |
-| `echo256` | 16 × 500 (5) | 1.793 | 3,855 (12.2%) | 3,199 (20.9%) | 3,059 (14.7%) | 3,141 (8.6%) | 2,859 (11.3%) |
-| `echo1024` | 8 × 320 (4) | 2.416 | 829 (14.7%) | 720 (8.9%) | 739 (13.6%) | 814 (17.3%) | 691 (11.2%) |
+- **`http`:**
+  - **Clients × requests (warmups/client):** 64 × 10,000 (80)
+  - **Shortest run (s):** 1.254
+  - **epoll:** 439,144 (5.3%)
+  - **Phase 1:** 459,485 (6.6%)
+  - **Accept-only:** 463,419 (7.1%)
+  - **Batch-only:** 477,804 (8.0%)
+  - **Phase 2:** 481,647 (5.9%)
+- **`http-fresh`:**
+  - **Clients × requests (warmups/client):** 32 × 2,400 (24)
+  - **Shortest run (s):** 1.885
+  - **epoll:** 33,591 (20.1%)
+  - **Phase 1:** 27,646 (11.6%)
+  - **Accept-only:** 29,340 (8.2%)
+  - **Batch-only:** 29,588 (14.0%)
+  - **Phase 2:** 28,399 (9.2%)
+- **`echo256`:**
+  - **Clients × requests (warmups/client):** 16 × 500 (5)
+  - **Shortest run (s):** 1.793
+  - **epoll:** 3,855 (12.2%)
+  - **Phase 1:** 3,199 (20.9%)
+  - **Accept-only:** 3,059 (14.7%)
+  - **Batch-only:** 3,141 (8.6%)
+  - **Phase 2:** 2,859 (11.3%)
+- **`echo1024`:**
+  - **Clients × requests (warmups/client):** 8 × 320 (4)
+  - **Shortest run (s):** 2.416
+  - **epoll:** 829 (14.7%)
+  - **Phase 1:** 720 (8.9%)
+  - **Accept-only:** 739 (13.6%)
+  - **Batch-only:** 814 (17.3%)
+  - **Phase 2:** 691 (11.2%)
 
 Each paired cell is **median ratio (wins out of 11)**; higher favors the numerator.
 
-| Workload | Accept-only / Phase 1 | Batch-only / Phase 1 | Phase 2 / Accept-only | Phase 2 / Phase 1 | Phase 2 / epoll |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `http` | 1.010× (6/11) | 1.018× (7/11) | 1.005× (7/11) | 1.006× (6/11) | 1.087× (10/11) |
-| `http-fresh` | 1.040× (8/11) | 1.059× (7/11) | 1.015× (6/11) | 1.016× (6/11) | 0.821× (2/11) |
-| `echo256` | 0.973× (4/11) | 0.982× (4/11) | 0.970× (3/11) | 0.948× (4/11) | 0.778× (0/11) |
-| `echo1024` | 1.028× (6/11) | 1.057× (6/11) | 1.035× (7/11) | 0.990× (5/11) | 0.859× (2/11) |
+- **`http`:**
+  - **Accept-only / Phase 1:** 1.010× (6/11)
+  - **Batch-only / Phase 1:** 1.018× (7/11)
+  - **Phase 2 / Accept-only:** 1.005× (7/11)
+  - **Phase 2 / Phase 1:** 1.006× (6/11)
+  - **Phase 2 / epoll:** 1.087× (10/11)
+- **`http-fresh`:**
+  - **Accept-only / Phase 1:** 1.040× (8/11)
+  - **Batch-only / Phase 1:** 1.059× (7/11)
+  - **Phase 2 / Accept-only:** 1.015× (6/11)
+  - **Phase 2 / Phase 1:** 1.016× (6/11)
+  - **Phase 2 / epoll:** 0.821× (2/11)
+- **`echo256`:**
+  - **Accept-only / Phase 1:** 0.973× (4/11)
+  - **Batch-only / Phase 1:** 0.982× (4/11)
+  - **Phase 2 / Accept-only:** 0.970× (3/11)
+  - **Phase 2 / Phase 1:** 0.948× (4/11)
+  - **Phase 2 / epoll:** 0.778× (0/11)
+- **`echo1024`:**
+  - **Accept-only / Phase 1:** 1.028× (6/11)
+  - **Batch-only / Phase 1:** 1.057× (6/11)
+  - **Phase 2 / Accept-only:** 1.035× (7/11)
+  - **Phase 2 / Phase 1:** 0.990× (5/11)
+  - **Phase 2 / epoll:** 0.859× (2/11)
 
 Phase 2 beat epoll in 10 of 11 keep-alive HTTP rounds. Epoll led on fresh HTTP and both echo workloads. Phase 2 did not consistently beat Phase 1: its paired gains on the HTTP workloads were small, and it trailed on both echo workloads. Batch-only showed small median gains in three workloads, but with only 6 or 7 wins out of 11; with multishot ACCEPT enabled, batching also regressed `echo256`. These measurements do not justify enabling BATCH by default. Epoll remains the overall default, and batching is opt-in on eligible rings.
 
@@ -237,19 +399,63 @@ ALIEN_ACR_WORKERS=4 ALIEN_ACR_IO_URING=1 ALIEN_ACR_URING_ACCEPT=1 ALIEN_ACR_URIN
 
 The 264-run bakeoff compared the Phase 2 runtime at `5d175624c` and Phase 3 using the same harness. Each of 11 rounds rotated all six configurations per workload. All io_uring arms used `ALIEN_ACR_IO_URING=1`, `ALIEN_ACR_URING_ACCEPT=1`, and `ALIEN_ACR_URING_BATCH=1` to match the Phase 2 comparison; epoll used `ALIEN_ACR_IO_URING=0`. “Default” refers to the two Phase 3 switches being unset, not to the overall backend or BATCH default. Warmups are excluded. Four workers and the calling thread shared an affinity mask of five separate cores on one NUMA node. Rates are medians (sample CoV): requests/s for HTTP and TCP, and 16-datagram bursts/s for UDP.
 
-| Workload | Clients × requests (warmups/client) | Phase 2 io_uring | Phase 3 epoll | Phase 3 io_uring default | + SEND_ZC | + UDP multishot | + both |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `http` | 64 × 10,000 (80) | 406,487 (4.9%) | 385,951 (4.7%) | 406,560 (7.8%) | 394,332 (9.1%) | 424,190 (5.8%) | 407,103 (5.8%) |
-| `echo64` | 16 × 800 (5) | 15,954 (4.3%) | 18,365 (5.9%) | 15,814 (4.6%) | 13,261 (4.7%) | 15,711 (3.7%) | 13,431 (2.9%) |
-| `echo256` | 16 × 240 (5) | 3,672 (4.1%) | 4,264 (3.7%) | 3,731 (4.3%) | 3,499 (1.9%) | 3,761 (3.2%) | 3,467 (4.0%) |
-| `udp_mshot` | 16 × 1,000 (5) | 17,669 (10.8%) | 17,510 (13.6%) | 17,853 (2.7%) | 17,928 (14.4%) | 15,017 (5.1%) | 15,055 (15.3%) |
+- **`http`:**
+  - **Clients × requests (warmups/client):** 64 × 10,000 (80)
+  - **Phase 2 io_uring:** 406,487 (4.9%)
+  - **Phase 3 epoll:** 385,951 (4.7%)
+  - **Phase 3 io_uring default:** 406,560 (7.8%)
+  - **+ SEND_ZC:** 394,332 (9.1%)
+  - **+ UDP multishot:** 424,190 (5.8%)
+  - **+ both:** 407,103 (5.8%)
+- **`echo64`:**
+  - **Clients × requests (warmups/client):** 16 × 800 (5)
+  - **Phase 2 io_uring:** 15,954 (4.3%)
+  - **Phase 3 epoll:** 18,365 (5.9%)
+  - **Phase 3 io_uring default:** 15,814 (4.6%)
+  - **+ SEND_ZC:** 13,261 (4.7%)
+  - **+ UDP multishot:** 15,711 (3.7%)
+  - **+ both:** 13,431 (2.9%)
+- **`echo256`:**
+  - **Clients × requests (warmups/client):** 16 × 240 (5)
+  - **Phase 2 io_uring:** 3,672 (4.1%)
+  - **Phase 3 epoll:** 4,264 (3.7%)
+  - **Phase 3 io_uring default:** 3,731 (4.3%)
+  - **+ SEND_ZC:** 3,499 (1.9%)
+  - **+ UDP multishot:** 3,761 (3.2%)
+  - **+ both:** 3,467 (4.0%)
+- **`udp_mshot`:**
+  - **Clients × requests (warmups/client):** 16 × 1,000 (5)
+  - **Phase 2 io_uring:** 17,669 (10.8%)
+  - **Phase 3 epoll:** 17,510 (13.6%)
+  - **Phase 3 io_uring default:** 17,853 (2.7%)
+  - **+ SEND_ZC:** 17,928 (14.4%)
+  - **+ UDP multishot:** 15,017 (5.1%)
+  - **+ both:** 15,055 (15.3%)
 
-| Workload | Default / Phase 2 | Default / epoll | SEND_ZC / default | UDP multishot / default | Both / default |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `http` | 0.992× (5/11) | 1.055× (8/11) | 1.012× (8/11) | 0.992× (5/11) | 0.989× (5/11) |
-| `echo64` | 0.982× (4/11) | 0.861× (0/11) | 0.852× (0/11) | 1.003× (6/11) | 0.858× (0/11) |
-| `echo256` | 1.003× (6/11) | 0.871× (0/11) | 0.945× (2/11) | 1.019× (8/11) | 0.956× (1/11) |
-| `udp_mshot` | 0.993× (4/11) | 0.979× (5/11) | 1.043× (8/11) | 0.845× (0/11) | 0.845× (4/11) |
+- **`http`:**
+  - **Default / Phase 2:** 0.992× (5/11)
+  - **Default / epoll:** 1.055× (8/11)
+  - **SEND_ZC / default:** 1.012× (8/11)
+  - **UDP multishot / default:** 0.992× (5/11)
+  - **Both / default:** 0.989× (5/11)
+- **`echo64`:**
+  - **Default / Phase 2:** 0.982× (4/11)
+  - **Default / epoll:** 0.861× (0/11)
+  - **SEND_ZC / default:** 0.852× (0/11)
+  - **UDP multishot / default:** 1.003× (6/11)
+  - **Both / default:** 0.858× (0/11)
+- **`echo256`:**
+  - **Default / Phase 2:** 1.003× (6/11)
+  - **Default / epoll:** 0.871× (0/11)
+  - **SEND_ZC / default:** 0.945× (2/11)
+  - **UDP multishot / default:** 1.019× (8/11)
+  - **Both / default:** 0.956× (1/11)
+- **`udp_mshot`:**
+  - **Default / Phase 2:** 0.993× (4/11)
+  - **Default / epoll:** 0.979× (5/11)
+  - **SEND_ZC / default:** 1.043× (8/11)
+  - **UDP multishot / default:** 0.845× (0/11)
+  - **Both / default:** 0.845× (4/11)
 
 The second table gives median within-round ratios and counts of rounds won. With both opt-ins off, the ordinary TCP CQE path bypasses Phase 3 per-operation bookkeeping. Its HTTP median was essentially even with Phase 2 and beat epoll in eight of 11 rounds. It fell short of 410k requests/s in this run, although the same runtime changes on the preceding compiler base (`9247f4b86`) measured 418,047 requests/s with the same protocol. Both echo sizes recovered to near Phase 2 rates with `SEND_ZC` off; epoll remained faster. With `SEND_ZC` on, loopback can copy anyway while charging for both the send result and the notification and retaining the staging slab. In a separate `-O2` four-worker regression run, 119 of 131 notifications were marked copied. Use `ALIEN_ACR_URING_SEND_ZC=1` only after measuring a real NIC workload; this benchmark does not establish a zero-copy gain.
 
@@ -281,18 +487,46 @@ The shared client for the other TLS workloads offers hybrid `X25519MLKEM768` and
 
 These single-run Linux x86-64 measurements were recorded on Linux x86-64 (AMD EPYC Genoa) at `199b4b14`; they are not pass thresholds. The `make bench-acr` wall column includes process overhead, while its primary metrics are timed inside the workloads. The separate [HTTP benchmark](../bench/acr/acr_http_bench.aln) uses a different load from the six-language benchmark and has no stock baseline. For encrypted protocols, Raft, and up to 500,000 live actors, see the [Protocol & Scale Showcase](../bench/acr/proto_bench/README.md).
 
-| Benchmark | Metric | Stock OS threads | ACR configuration and result |
-| --- | --- | ---: | --- |
-| `pingpong 50000` | ns/hop (wall ms) | 6,666 (669) | `W=1`: **71** (10); `W=4`: **70** (10) |
-| `pingpong 50000` | ns/hop (wall ms) | 6,666 (669) | `W=1`, `FSGSBASE=0`: 216 (25); `FSGSBASE=1`: 71 (10) |
-| `churn 5000` | us/actor (wall ms) | 84.76 (427) | `W=1`, `POOL_CAP=0`: **4.63** (27); `POOL_CAP=16`: **3.70** (22) |
-| `fanout 200` | elapsed ms (wall ms) | 6 (12) | `W=4`: **1** (4) |
-| `fanout 1000` | elapsed ms (wall ms) | 76 (82) | `W=4`: **3** (7) |
-| `fanout 10000` | elapsed ms (wall ms) | not run | `W=4`: **17** (22) |
-| `fanout 100000` | elapsed ms (wall ms) | not run | `W=4`: **167** (179) |
-| `hog 200` | p50 / p99 / max us | 13 / 22 / 49 | `W=1`: **6 / 12 / 25**; `W=4`: **1 / 17 / 27** |
-| HTTP/1.1 keep-alive (64 x 100) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **301,151** (149 / 695; 21) |
-| HTTP/1.1 fresh connection (32 x 50) | req/s (p50 / p99 us; elapsed ms) | not run | `W=4`: **23,310** (1,288 / 2,507; 68) |
+- **`pingpong 50000`:**
+  - **Metric:** ns/hop (wall ms)
+  - **Stock OS threads:** 6,666 (669)
+  - **ACR configuration and result:** `W=1`: **71** (10); `W=4`: **70** (10)
+- **`pingpong 50000`:**
+  - **Metric:** ns/hop (wall ms)
+  - **Stock OS threads:** 6,666 (669)
+  - **ACR configuration and result:** `W=1`, `FSGSBASE=0`: 216 (25); `FSGSBASE=1`: 71 (10)
+- **`churn 5000`:**
+  - **Metric:** us/actor (wall ms)
+  - **Stock OS threads:** 84.76 (427)
+  - **ACR configuration and result:** `W=1`, `POOL_CAP=0`: **4.63** (27); `POOL_CAP=16`: **3.70** (22)
+- **`fanout 200`:**
+  - **Metric:** elapsed ms (wall ms)
+  - **Stock OS threads:** 6 (12)
+  - **ACR configuration and result:** `W=4`: **1** (4)
+- **`fanout 1000`:**
+  - **Metric:** elapsed ms (wall ms)
+  - **Stock OS threads:** 76 (82)
+  - **ACR configuration and result:** `W=4`: **3** (7)
+- **`fanout 10000`:**
+  - **Metric:** elapsed ms (wall ms)
+  - **Stock OS threads:** not run
+  - **ACR configuration and result:** `W=4`: **17** (22)
+- **`fanout 100000`:**
+  - **Metric:** elapsed ms (wall ms)
+  - **Stock OS threads:** not run
+  - **ACR configuration and result:** `W=4`: **167** (179)
+- **`hog 200`:**
+  - **Metric:** p50 / p99 / max us
+  - **Stock OS threads:** 13 / 22 / 49
+  - **ACR configuration and result:** `W=1`: **6 / 12 / 25**; `W=4`: **1 / 17 / 27**
+- **HTTP/1.1 keep-alive (64 x 100):**
+  - **Metric:** req/s (p50 / p99 us; elapsed ms)
+  - **Stock OS threads:** not run
+  - **ACR configuration and result:** `W=4`: **301,151** (149 / 695; 21)
+- **HTTP/1.1 fresh connection (32 x 50):**
+  - **Metric:** req/s (p50 / p99 us; elapsed ms)
+  - **Stock OS threads:** not run
+  - **ACR configuration and result:** `W=4`: **23,310** (1,288 / 2,507; 68)
 
 ### Embedding ACR in a host process (`--acr --lib`)
 
