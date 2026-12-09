@@ -131,3 +131,19 @@ Tightened `cap_check` (selecting zero epoch on missing rights so missing rights 
 - **K1 Ring-0 KVM confirmation (CPU 28, 7 VMM procs x 3 rounds x 50k iters):** Alien-S wins **5/5** functional workloads vs fastest C `-O3` (`cap_check` **0.870x**, `frame_alloc_free` **0.959x**, `pte_map` **0.876x**, `ipc_send_recv` **0.979x**, `cap_mint_check_revoke` **0.992x**), with 12/12 traps, 200k differential fuzz, and strict MIR 27/28 x64 & 28/28 A64 passing.
 - **Spread caveat:** In the four-worker `fanout` row, Node Workers (`651-961 ms`) and C pthreads (`186-259 ms`) exhibit wide run-to-run spread; ranking conclusions should not be drawn from small differences between those two arms.
 
+## HW-HAL & Universal Device Brokers (`make bench-alienhal`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="alienhal_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="alienhal_bench_light.svg">
+    <img src="alienhal_bench_light.svg" alt="AlienOS HW-HAL x86-64 p50 Benchmark" width="390">
+  </picture>
+</p>
+
+[`alienhal_bench.aln`](alienhal_bench.aln) (`make bench-alienhal`; `--check` schema, XML/SVG, S2 leaf and parity gate in `make test-os-hal`) measures the Section 10 HW-HAL workloads ([`docs/ALIEN-OS-HW-HAL-DESIGN.md`](../../docs/ALIEN-OS-HW-HAL-DESIGN.md#10-design-targets-and-measured-results)) against the C11 `-O3` (`noipa`) baselines in [`alienhal_c_ref.c`](alienhal_c_ref.c) and writes [`alienhal_results.json`](alienhal_results.json):
+
+- **Policy roots (native x86-64 `-O2` / Wasm32 `-O2` p50):** Root 5 `26.98 ns` / `50.12 ns` (C11 `8.18 ns`), Root 14 `3.15 ns` / `10.23 ns` (C11 `1.92 ns`), Root 24 `1.67 ns` / `6.89 ns` (C11 `1.38 ns`).
+- **`TimePage` (`AOSTP1`) 120-byte seqlock read (canonical `time-page-encode` buffer, exact `utc_lo_ms`):** Typed Alien-S S2 leaf (`atomic-load-acq-u64`) **7.48 ns** p50 (C11 `2.01 ns`, target `< 25 ns` met); pure Alien `os_time/time-page-read-once` `62.98 ns` p50.
+- **ACPI server table walk (8 tables):** **1.49 us** p50 (immutable Alien record structs) vs. C11 single-pass semantic validator `0.14 us` (target `< 50 us` met).
+- **Open optimization targets:** pure control-plane NVMe 4 KiB QD1 CPU path (`393.73 ns` immutable `NvmeQueueState` vs. C11 mutable-struct baseline `44.87 ns`), 64 KiB FDT full tree parse (`390.54 us` immutable `FdtTree` vs. C11 single-pass counting scanner `8.78 us`), `T0` HAL linked-delta `.text` (`771,442 B` vs. `<= 24 KiB` freestanding target; `T0` stack `<= 4 KiB` and `T1` `+48 KiB .text / +16 KiB data` remain open pending `D4d`; `0 B` forbidden PCI/ACPI/IOMMU/USB/NVMe/crypto/UI confirmed; `T3-Wasm` stripped `461,871 B` gzip).
