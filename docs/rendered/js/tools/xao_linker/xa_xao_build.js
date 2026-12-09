@@ -652,7 +652,7 @@ function xalXmeLoadFstats(entries, secret, idx, pathsRev, fstatsRev, mowners, io
 /** Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear. */
 /** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {boolean} mayMac @returns {string} */
 function xalUprePath(cacheDir, compKey, idx, srcSha, mayMac) {
-  const parts = (al_truthy(mayMac) ? [compKey, "xpu2", al_str(idx), srcSha] : [compKey, "xpu2", srcSha]);
+  const parts = (al_truthy(mayMac) ? [compKey, "xpu3", al_str(idx), srcSha] : [compKey, "xpu3", srcSha]);
   return xalPathJoin(cacheDir, ("xpu_" + xalSha256MultiHex(parts) + ".xpu"));
 }
 
@@ -940,7 +940,7 @@ function xalFormatSexpLines(xs, acc) {
 function xalUpreLoadMerge(entries, secret, tmap, mseen, modsRev, macseen, itemsRev, pubSet, extSet, hasExp, needFull) {
   if ((entries === null)) {
     const typesList = ((al_len(tmap) === 0n) ? null : xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, null));
-    const hitPub = (al_truthy(hasExp) ? xalUpreRefsHitPubP(mapKeys(extSet), pubSet) : null);
+    const hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet);
     if ((al_truthy(needFull) || al_truthy(hitPub))) {
       return [sym("full"), "", null];
     } else if ((!al_truthy(hasExp))) {

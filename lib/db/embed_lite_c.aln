@@ -45,18 +45,18 @@
   ;; 2. Core OLTP Exports: PK Lookup, B+Tree Secondary Index & ColSegment SUM
   ;; ---------------------------------------------------------------------------
 
-  ;; Build DbSnap (n_rows) and execute n_lookups PK lookups, returning balance checksum (-1 on invalid args).
+  ;; Build DbSnap (n_rows) and execute n_lookups (capped at 1,000,000) PK lookups, returning balance checksum (-1 on invalid args).
   (def alndb-lite-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 1000000))
       -1
       (with-arena
         (core/pk-sum (acct/account-rows (build-snap n-rows)) n-rows n-lookups))))
 
   (export-c "alndb_lite_pk_batch" alndb-lite-pk-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Build DbSnap (n_rows) and execute n_lookups B+Tree secondary-index queries (-1 on invalid args).
+  ;; Build DbSnap (n_rows) and execute n_lookups (capped at 200,000) B+Tree secondary-index queries (-1 on invalid args).
   (def alndb-lite-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 200000))
       -1
       (with-arena
         (let ((snap (build-snap n-rows)))
@@ -64,9 +64,9 @@
 
   (export-c "alndb_lite_idx_batch" alndb-lite-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Build DbSnap + ColSegment on balance and execute reps filtered SUM (>= thresh) scans.
+  ;; Build DbSnap + ColSegment on balance and execute reps (capped at 10,000) filtered SUM (>= thresh) scans.
   (def alndb-lite-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0))
+    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0) (fx> reps 10000))
       -1
       (with-arena
         (core/sum-ge-reps (build-snap n-rows) thresh reps))))
@@ -110,9 +110,9 @@
   ;; 4. Incremental Reactive Aggregate View over DbSnap
   ;; ---------------------------------------------------------------------------
 
-  ;; Run n_ticks reactive updates on DbSnap, verify against ColSegment recompute, return verified sum (-1 on error).
+  ;; Run n_ticks (capped at 100,000) reactive updates on DbSnap, verify against ColSegment recompute, return verified sum (-1 on error).
   (def alndb-lite-reactive-delta ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
-    (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0))
+    (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0) (fx> n-ticks 100000))
       -1
       (with-arena
         (let ((pr (core/reactive-run (build-snap n-rows) n-rows n-ticks thresh)))
