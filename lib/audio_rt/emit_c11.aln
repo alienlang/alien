@@ -223,7 +223,19 @@
       ((ir/XLoad ty rn idx) (emit-load p ty rn idx))
       ((ir/XIdx idx) (emit-iexpr idx))
       ((ir/XFBin op ty a b) (emit-fbin op ty (emit-expr p si a) (emit-expr p si b)))
-      ((ir/XFUn op ty a) (emit-fun op ty (emit-expr p si a)))
+      ((ir/XFUn op ty a)
+       (if (and (equal op (ir/FFlush)) (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
+         (match a
+           ((ir/XGuard _ inner rst)
+            (let ((is-z (match rst
+                          ((ir/XF32 b) (fx= b 0))
+                          ((ir/XSplat _ (ir/XF32 b)) (fx= b 0))
+                          (_ nil))))
+              (if is-z
+                (cat (if (equal ty (ir/TF32x4)) "adsp_safe_f32x4(" "adsp_safe32(") (emit-expr p si inner) ")")
+                (emit-fun op ty (emit-expr p si a)))))
+           (_ (emit-fun op ty (emit-expr p si a))))
+         (emit-fun op ty (emit-expr p si a))))
       ((ir/XFma ty a b c)
        (cat (if (ir/ty-vector-p ty) "adsp_fma_f32x4(" "adsp_fma32(")
             (emit-expr p si a) ", " (emit-expr p si b) ", " (emit-expr p si c) ")"))
@@ -242,8 +254,11 @@
       ((ir/XCvt op from to a) (emit-cvt op from to (emit-expr p si a)))
       ((ir/XSplat ty a) (cat "adsp_splat_" (ty-suf ty) "(" (emit-expr p si a) ")"))
       ((ir/XExtract ty lane a)
-       (let ((ex (cat "(" (emit-expr p si a) ").v" (str lane))))
-         (if (equal ty (ir/TI16x8)) (cat "((int32_t)" ex ")") ex)))
+       (cond
+         ((equal ty (ir/TF32x4)) (cat "((" (emit-expr p si a) ")[" (str lane) "])"))
+         ((equal ty (ir/TMask4)) (cat "((uint8_t)(((" (emit-expr p si a) ")[" (str lane) "]) != 0))"))
+         ((equal ty (ir/TI16x8)) (cat "((int32_t)(" (emit-expr p si a) ").v" (str lane) ")"))
+         (t (cat "(" (emit-expr p si a) ").v" (str lane)))))
       ((ir/XInsert ty lane a v)
        (cat "adsp_ins_" (ty-suf ty) "(" (emit-expr p si a) ", " (str lane) ", " (emit-expr p si v) ")"))
       ((ir/XHadd ty a) (cat "adsp_hadd_" (ty-suf ty) "(" (emit-expr p si a) ")"))
@@ -1292,11 +1307,11 @@
           "  if (out == NULL) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n  for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n    if (out[c] == NULL || (((uintptr_t)out[c] & 3u) != 0u)) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n  }\n"
           "")
         (if (fx> ci 0)
-          "  for (uint32_t c = 0u; c < ADSP_CHANS_IN; c++) {\n    for (uint32_t f = 0u; f < frames; f++) {\n      float s = in[c][f];\n      adsp_wr_f32(b, (size_t)ADSP_OFF_IO_IN + ((size_t)c * (size_t)ADSP_MAX_FRAMES + (size_t)f) * 4u, s);\n      __asm__ volatile(\"\" : \"+m\"(b[0]));\n    }\n  }\n"
+          "  for (uint32_t c = 0u; c < ADSP_CHANS_IN; c++) {\n    size_t dst0 = (size_t)ADSP_OFF_IO_IN + (size_t)c * (size_t)ADSP_MAX_FRAMES * 4u;\n    uint32_t f = 0u;\n    for (; f + 4u <= frames; f += 4u) {\n      adsp_f32x4 v; __builtin_memcpy(&v, in[c] + f, 16u);\n      __builtin_memcpy(b + dst0 + (size_t)f * 4u, &v, 16u);\n      __asm__ volatile(\"\" : \"+m\"(b[dst0 + (size_t)f * 4u]));\n    }\n    for (; f < frames; f++) {\n      adsp_wr_f32(b, dst0 + (size_t)f * 4u, in[c][f]);\n      __asm__ volatile(\"\" : \"+m\"(b[dst0 + (size_t)f * 4u]));\n    }\n  }\n"
           "")
         "  uint32_t next_pos = _adsp_i_run_core(b, frames);\n"
         (if (fx> co 0)
-          "  for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n    for (uint32_t f = 0u; f < frames; f++) {\n      float s = adsp_rd_f32(b, (size_t)ADSP_OFF_IO_OUT + ((size_t)c * (size_t)ADSP_MAX_FRAMES + (size_t)f) * 4u);\n      out[c][f] = s;\n      __asm__ volatile(\"\" : \"+m\"(out[c][f]));\n    }\n  }\n"
+          "  for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n    size_t src0 = (size_t)ADSP_OFF_IO_OUT + (size_t)c * (size_t)ADSP_MAX_FRAMES * 4u;\n    uint32_t f = 0u;\n    for (; f + 4u <= frames; f += 4u) {\n      adsp_f32x4 v; __builtin_memcpy(&v, b + src0 + (size_t)f * 4u, 16u);\n      __builtin_memcpy(out[c] + f, &v, 16u);\n      __asm__ volatile(\"\" : \"+m\"(out[c][f]));\n    }\n    for (; f < frames; f++) {\n      out[c][f] = adsp_rd_f32(b, src0 + (size_t)f * 4u);\n      __asm__ volatile(\"\" : \"+m\"(out[c][f]));\n    }\n  }\n"
           "")
         "  adsp_at_store_rel(b, 260u, next_pos);\n"
         "  return 0;\n}\n\n"

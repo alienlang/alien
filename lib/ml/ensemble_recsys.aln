@@ -22,7 +22,8 @@
           apply-logit-blend fit-nonneg-logit-blend
           fit-group-platt-calibration apply-group-platt-calibration
           group-residual-correlation
-          assign-group-folds cv-oof-nonneg-blend cv-oof-group-platt)
+          assign-group-folds cv-oof-nonneg-blend cv-oof-group-platt
+          fit-greedy-logit-ensemble cv-oof-greedy-ensemble)
 
   (struct BlendFit
     (weights f64-vec)
@@ -911,4 +912,113 @@
     (let* ((n (f64-vec-len logits))
            (folds (assign-group-folds req-ids n-folds seed))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-      (cv-gplatt-fold-loop logits labels weights groups n-groups folds oof0 0 n-folds n shrink-l2))))
+      (cv-gplatt-fold-loop logits labels weights groups n-groups folds oof0 0 n-folds n shrink-l2)))
+  ;; ---------------------------------------------------------------------------
+  ;; Forward greedy logit ensemble selection with replacement (Caruana 2004)
+  ;; + post-selection Newton Platt calibration
+  ;; ---------------------------------------------------------------------------
+
+  (def- greedy-cand-loss ((cur-sum f64-vec) (cand f64-vec) (labels f64-vec)
+                          (weights f64-vec) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((u (ev/clamp-logit (f64* (f64+ (f64-vec-ref cur-sum i) (f64-vec-ref cand i)) inv-s)))
+             (y (f64-vec-ref labels i))
+             (w (f64-vec-ref weights i)))
+        (greedy-cand-loss cur-sum cand labels weights inv-s (fx+ i 1) n
+          (f64+ acc (f64* w (ev/bce-logit-term u y)))))))
+
+  (def- greedy-pick-best ((models vec) (cur-sum f64-vec) (labels f64-vec) (weights f64-vec)
+                          (inv-s f64) (k i64) (nm i64) (n i64)
+                          (best-k i64) (best-loss f64)) -> i64
+    (if (fx>= k nm)
+      best-k
+      (let ((l (greedy-cand-loss cur-sum (at models k) labels weights inv-s 0 n 0.0)))
+        (if (or (fx< best-k 0) (f64< l best-loss))
+          (greedy-pick-best models cur-sum labels weights inv-s (fx+ k 1) nm n k l)
+          (greedy-pick-best models cur-sum labels weights inv-s (fx+ k 1) nm n best-k best-loss)))))
+
+  (def- add-f64-into ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (add-f64-into a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i)))
+        (fx+ i 1) n)))
+
+  (def- greedy-step-loop ((models vec) (labels f64-vec) (weights f64-vec)
+                          (cur-sum f64-vec) (counts !f64-vec) (step i64)
+                          (max-steps i64) (nm i64) (n i64)) -> f64-vec
+    (if (fx> step max-steps)
+      counts
+      (let* ((inv-s (f64/ 1.0 (f64 step)))
+             (bk (greedy-pick-best models cur-sum labels weights inv-s 0 nm n -1 0.0))
+             ((nb !f64-vec) (f64-vec-make n 0.0))
+             (cs2 (add-f64-into cur-sum (at models bk) nb 0 n))
+             ((ct2 !f64-vec) (f64-vec-set counts bk (f64+ (f64-vec-ref counts bk) 1.0))))
+        (greedy-step-loop models labels weights cs2 ct2 (fx+ step 1) max-steps nm n))))
+
+  (def- scale-f64-vec ((src f64-vec) (dst !f64-vec) (fac f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (scale-f64-vec src (f64-vec-set dst i (f64* (f64-vec-ref src i) fac)) fac (fx+ i 1) n)))
+
+  ;; Forward greedy ensemble selection with replacement over K model logit vectors,
+  ;; followed by exact damped-Newton Platt calibration. Produces sparse,
+  ;; low-variance blends that naturally zero out redundant or weak models.
+  (def fit-greedy-logit-ensemble ((models vec) (labels f64-vec) (weights f64-vec)
+                                  (n-steps i64)) -> BlendFit
+    (let ((nm (vec-len models)))
+      (if (fx<= nm 0)
+        (error "fit-greedy-logit-ensemble: models must be non-empty")
+        (let* ((n (f64-vec-len labels))
+               (_1 (if (not (fx= (f64-vec-len weights) n))
+                     (error "fit-greedy-logit-ensemble: labels/weights length mismatch")
+                     0))
+               (_2 (if (fx<= n 0) (error "fit-greedy-logit-ensemble: empty input") 0))
+               (_3 (check-models-len "fit-greedy-logit-ensemble" models 0 nm n))
+               (_4 (check-weight-sum "fit-greedy-logit-ensemble" weights 0 n 0.0))
+               (steps (if (fx< n-steps 1) 40 n-steps))
+               ((w0 !f64-vec) (f64-vec-make nm (f64/ 1.0 (f64 nm))))
+               (pre-ne (ev/weighted-ne-from-logits (apply-logit-blend models w0 0.0) labels weights))
+               (cs0 (f64-vec-make n 0.0))
+               ((cnt0 !f64-vec) (f64-vec-make nm 0.0))
+               (counts (greedy-step-loop models labels weights cs0 cnt0 1 steps nm n))
+               ((wn0 !f64-vec) (f64-vec-make nm 0.0))
+               (wn (scale-f64-vec counts wn0 (f64/ 1.0 (f64 steps)) 0 nm))
+               (raw-z (apply-logit-blend models wn 0.0))
+               (cal (ev/fit-platt-calibration raw-z labels weights 25))
+               ((wf0 !f64-vec) (f64-vec-make nm 0.0))
+               (wf (scale-f64-vec wn wf0 (ev/plattcal-scale cal) 0 nm))
+               (bf (ev/plattcal-bias cal))
+               (post-ne (ev/plattcal-post-ne cal)))
+          (make-blendfit wf bf steps pre-ne post-ne)))))
+
+  (def- cv-greedy-fold-loop ((models vec) (labels f64-vec) (weights f64-vec)
+                             (folds i64-vec) (oof !f64-vec) (f i64) (nf i64)
+                             (n i64) (nm i64) (steps i64)) -> f64-vec
+    (if (fx>= f nf)
+      oof
+      (let ((ntr (count-not-fold folds f 0 n 0)))
+        (if (or (fx<= ntr 0) (fx>= ntr n))
+          (cv-greedy-fold-loop models labels weights folds oof (fx+ f 1) nf n nm steps)
+          (let* ((tr-m (gather-models-not-fold models folds f ntr 0 nm
+                         (vec-make nm (f64-vec-make 0 0.0))))
+                 ((yb !f64-vec) (f64-vec-make ntr 0.0))
+                 ((wb !f64-vec) (f64-vec-make ntr 0.0))
+                 (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+                 (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+                 (fit (fit-greedy-logit-ensemble tr-m tr-y tr-w steps))
+                 (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
+                 ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+            (cv-greedy-fold-loop models labels weights folds oof2 (fx+ f 1) nf n nm steps))))))
+
+  ;; Strictly group-clustered K-fold CV out-of-fold evaluation of greedy logit ensembling.
+  (def cv-oof-greedy-ensemble ((models vec) (labels f64-vec) (weights f64-vec)
+                               (req-ids i64-vec) (n-folds i64) (n-steps i64)
+                               (seed i64)) -> f64-vec
+    (let* ((nm (vec-len models))
+           (n (f64-vec-len labels))
+           (_ (if (fx<= nm 0) (error "cv-oof-greedy-ensemble: models must be non-empty") 0))
+           (folds (assign-group-folds req-ids n-folds seed))
+           ((oof0 !f64-vec) (f64-vec-make n 0.0)))
+      (cv-greedy-fold-loop models labels weights folds oof0 0 n-folds n nm n-steps)))
+)
