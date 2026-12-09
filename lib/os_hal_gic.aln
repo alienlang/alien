@@ -628,7 +628,9 @@
                           (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 23))))))))
         ((or (and (fx= ph 3) (fx= rd-id 22)) (and (fx= ph 4) (fx= rd-id 23)))
          (cond
-           ((fx= (fxand lo (GICR-WAKER-CHILDREN-ASLEEP)) 0) (ht/drv-finish st (hc/hal-ok (ht/DvInt foff) fidx)))
+           ((fx= (fxand lo 6) 0) (ht/drv-finish st (hc/hal-ok (ht/DvInt foff) fidx)))
+           ((not (fx= (fxand lo (GICR-WAKER-PROC-SLEEP)) 0))
+            (ht/drv-finish st (phase-err ph 4 "ERR_DEV_FAULT" lo)))
            ((fx>= polls max-polls) (ht/drv-finish st (phase-err ph 4 "ERR_DEV_TIMEOUT" foff)))
            (t (ht/drv-continue (gicr-find-next ws ph fidx foff (fx+ polls 1))
                 (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 rd-id))))))
@@ -650,15 +652,16 @@
           (_ (gic-err-event st ph 4 ev))))))
 
   ;; Build start state for SGI/PPI configuration (INTID 0..31, 16-aligned prio 0x00..0xF0) in SGI_base.
-  ;; Callers must hold IrqChipLock to serialize 32-bit RMWs. words = [frame-off, intid, prio, trig, enable, max-polls, polls].
-  (def gicr-sgi-ppi-cfg-begin ((frame-off i64) (intid i64) (prio i64) (trig i64)
+  ;; Verifies frame-off + 128 KiB <= win-len before any MMIO. words = [frame-off, intid, prio, trig, enable, max-polls, polls, win-len].
+  (def gicr-sgi-ppi-cfg-begin ((frame-off i64) (win-len i64) (intid i64) (prio i64) (trig i64)
                                (enable i64) (max-polls i64)) -> ht/DrvState
-    (ht/make-drvstate 0 (vec frame-off intid prio trig enable max-polls 0) ""))
+    (ht/make-drvstate 0 (vec frame-off intid prio trig enable max-polls 0 win-len) ""))
 
-  ;; Validate SGI/PPI arguments (frame-off leaves room for SGI_base in 52-bit domain; prio 16-aligned; SGI edge only).
+  ;; Validate SGI/PPI arguments (frame-off + 128 KiB <= win-len <= 2^52-1; prio 16-aligned; SGI edge only).
   (def- sgi-ppi-args-ok ((ws (vec i64))) -> bool
-    (and (fx>= (len ws) 7)
-         (inr (at ws 0) 0 (fx- 4503599627370495 (GICR-STRIDE-128K))) (fx= (fxand (at ws 0) 65535) 0)
+    (and (fx>= (len ws) 8)
+         (inr (at ws 7) (GICR-STRIDE-128K) 4503599627370495)
+         (inr (at ws 0) 0 (fx- (at ws 7) (GICR-STRIDE-128K))) (fx= (fxand (at ws 0) 65535) 0)
          (inr (at ws 1) 0 31) (inr (at ws 2) 0 240) (fx= (fxand (at ws 2) 15) 0)
          (if (fx< (at ws 1) 16) (fx= (at ws 3) (GIC-TRIG-EDGE)) (gic-trig-valid-p (at ws 3)))
          (inr (at ws 4) 0 1) (inr (at ws 5) 1 100000)))
@@ -728,7 +731,7 @@
   ;; Total transducer step for SGI/PPI configuration in a redistributor's SGI_base frame.
   (def gicr-sgi-ppi-cfg-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
-      (if (fx< (len ws) 7)
+      (if (fx< (len ws) 8)
         (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0))
         (match ev
           ((ht/EvStart)
@@ -756,10 +759,8 @@
 
   ;; True iff cfg matches the Section 7.6 CPU interface contract (SRE=1, PMR=0xF0, BPR1=0, EOImode=0, IGRPEN1=1).
   (def gic-cpu-cfg-valid-p ((cfg GicCpuCfg)) -> bool
-    (and (fx= (giccpucfg-sre cfg) (ICC-SRE-SRE))
-         (fx= (giccpucfg-pmr cfg) (ICC-PMR-DEFAULT))
-         (fx= (giccpucfg-bpr1 cfg) (ICC-BPR1-DEFAULT))
-         (fx= (giccpucfg-eoimode cfg) (ICC-CTLR-EOIMODE-0))
+    (and (fx= (giccpucfg-sre cfg) (ICC-SRE-SRE)) (fx= (giccpucfg-pmr cfg) (ICC-PMR-DEFAULT))
+         (fx= (giccpucfg-bpr1 cfg) (ICC-BPR1-DEFAULT)) (fx= (giccpucfg-eoimode cfg) (ICC-CTLR-EOIMODE-0))
          (fx= (giccpucfg-igrpen1 cfg) (ICC-IGRPEN1-ENABLE))))
 
   ;; Per-SPI interrupt storm accounting state bounded by IRQ_STORM_PER_MS (1..65,535).
@@ -767,9 +768,7 @@
 
   ;; Initialize storm state for an SPI with per-millisecond limit (1..65,535 per Appendix A).
   (def gic-storm-init ((limit i64)) -> (res/Result GicStormState str)
-    (if (not (inr limit 1 65535))
-      (res/Err "ERR_ARG")
-      (res/Ok (make-gicstormstate -1 0 limit nil))))
+    (if (not (inr limit 1 65535)) (res/Err "ERR_ARG") (res/Ok (make-gicstormstate -1 0 limit nil))))
 
   ;; Outcome of acknowledging ICC_IAR1_EL1: decoded INTID, class, EOI permission, device flag,
   ;; distributor mask ops (level-triggered mask-until-ack or storm mask) and quarantine signal.
@@ -837,19 +836,13 @@
     (let ((max-c 4503599627370495))
       (if (or (not (inr now-ticks 0 max-c)) (fx< delta-us 0) (not (inr freq-hz 1 1099511627776)))
         (res/Err "ERR_ARG")
-        (let* ((secs (fx/ delta-us 1000000))
-               (rem-us (fxmod delta-us 1000000))
-               (max-secs (fx/ max-c freq-hz)))
-          (if (fx> secs max-secs)
+        (let* ((secs (fx/ delta-us 1000000)) (rem-us (fxmod delta-us 1000000)))
+          (if (fx> secs (fx/ max-c freq-hz))
             (res/Err "ERR_LIMIT")
-            (let* ((sec-ticks (fx* secs freq-hz))
-                   (f-q (fx/ freq-hz 1000000))
-                   (f-r (fxmod freq-hz 1000000))
-                   (rem-lo (fx* rem-us f-r))
-                   (rem-ticks (fx+ (fx* rem-us f-q)
+            (let* ((sec-ticks (fx* secs freq-hz)) (rem-lo (fx* rem-us (fxmod freq-hz 1000000)))
+                   (rem-ticks (fx+ (fx* rem-us (fx/ freq-hz 1000000))
                                    (if (fx= rem-lo 0) 0 (fx+ (fx/ (fx- rem-lo 1) 1000000) 1)))))
-              (if (or (fx> rem-ticks (fx- max-c sec-ticks))
-                      (fx> (fx+ sec-ticks rem-ticks) (fx- max-c now-ticks)))
+              (if (or (fx> rem-ticks (fx- max-c sec-ticks)) (fx> (fx+ sec-ticks rem-ticks) (fx- max-c now-ticks)))
                 (res/Err "ERR_LIMIT")
                 (res/Ok (fx+ now-ticks (fx+ sec-ticks rem-ticks))))))))))
 
