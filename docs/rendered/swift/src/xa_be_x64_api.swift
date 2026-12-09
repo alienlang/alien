@@ -2222,8 +2222,26 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
     let gcdColdM = ((pairp(coldFirst) && coldFirst.0 == 0) ? (coldSet0 == nil ? [:] : coldSet0).merging([nth(1, coldFirst): true]) { _, new in new } : coldSet0)
     let callArM = ((((fscanFl == nil ? 17 : fscanFl)) & 17) == 0 ? nil : xaBeX64CollectFnArities(blks, 0, xaAirVNblks(blks), fnLblMap, [:]))
     let isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
-    let irPeep = (isrP != nil ? irRaw : xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM))
-    let irRcs = (isrP != nil ? irPeep : xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM))
+    let mvRetP = xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2
+    let irPeep = ({
+        if isrP != nil {
+            return irRaw
+        } else {
+            return xaBeX64PeepholeSvEx(
+                irRaw,
+                fr,
+                hasSw,
+                hasFpGet,
+                cmod1,
+                nth(2, st3),
+                coldFirst,
+                callArM,
+                svM,
+                mvRetP
+            )
+        }
+    }())
+    let irRcs = (isrP != nil ? irPeep : xaBeX64RemapCalleeSavedEx(irPeep, fr, cloSelfVids, hasFpGet, callArM, mvRetP))
     let irGcd = (isrP != nil ? xaBeX64TrimFrame(irRcs, fr) : xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM))
     let ccwRes = ({
         if isrP != nil {
@@ -2799,7 +2817,7 @@ func xaBeX64SvInitLoop(_ funcs: Any?, _ fnLblMap: Any?, _ svM: Any?, _ deps: Any
         let fn = funcs.0
         let blks = xaAirFnBlocks(fn)
         let flbl = xaBeX64FnLbl(xaAirFnName(fn), fnLblMap)
-        let sr = xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil)
+        let sr = (xaAirIntFnRawMvP(fn) != nil ? (nil, nil) : xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil))
         if sr.0 != nil {
             return xaBeX64SvInitLoop(
                 funcs.1,
