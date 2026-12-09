@@ -19,6 +19,7 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -693,6 +694,7 @@ static const char RT_FP8_AUX_SM80_PTX[] =
     "  mov.f32 sc_d, 1.0;\n"
     "  and.b32 tmp_u, flags, 0x00080000;\n"
     "  setp.ne.u32 pr_t, tmp_u, 0;\n"
+    "  and.pred pr_t, pr_t, pr_c_fp8;\n"
     "  @pr_t ld.global.f32 sc_d, [scd_p];\n"
     "\n"
     "  mul.lo.u64 row_base, row, n_dim;\n"
@@ -1236,6 +1238,7 @@ static const char RT_FP8_AUX_SM89_PTX[] =
     "  mov.f32 sc_d, 1.0;\n"
     "  and.b32 tmp_u, flags, 0x00080000;\n"
     "  setp.ne.u32 pr_t, tmp_u, 0;\n"
+    "  and.pred pr_t, pr_t, pr_c_fp8;\n"
     "  @pr_t ld.global.f32 sc_d, [scd_p];\n"
     "\n"
     "  mul.lo.u64 row_base, row, n_dim;\n"
@@ -2246,8 +2249,8 @@ static inline bool rt_fp8_launch_post_epilogue(RtState *st, RtFp8LtEngine *eng, 
                    | (apply_ab ? (1u << 15) : 0u)
                    | ((desc->scale_mode != RT_FP8_SCALE_NONE && desc->scale_a_ptr) ? (1u << 16) : 0u)
                    | ((desc->scale_mode != RT_FP8_SCALE_NONE && desc->scale_b_ptr) ? (1u << 17) : 0u)
-                   | (desc->scale_c_ptr ? (1u << 18) : 0u)
-                   | (desc->scale_d_ptr ? (1u << 19) : 0u)
+                   | ((rt_fp8_is_fp8_dt(desc->d_dtype) && desc->scale_c_ptr) ? (1u << 18) : 0u)
+                   | ((rt_fp8_is_fp8_dt(desc->d_dtype) && desc->scale_d_ptr) ? (1u << 19) : 0u)
                    | ((do_amax_d && desc->amax_d_ptr) ? (1u << 20) : 0u)
                    | ((do_row_amax_d && desc->row_amax_d_ptr) ? (1u << 21) : 0u)
                    | ((desc->c_ptr && desc->beta != 0.0f) ? (1u << 22) : 0u)
@@ -2420,12 +2423,31 @@ static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const 
         rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "invalid FP8 GEMM scale_mode");
         return false;
     }
+    if (!isfinite(desc->alpha) || !isfinite(desc->beta)) {
+        rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "FP8 GEMM alpha and beta must be finite");
+        return false;
+    }
     if (!desc->a_ptr || !desc->b_ptr || !desc->d_ptr) {
         rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "FP8 GEMM a_ptr/b_ptr/d_ptr must be non-NULL");
         return false;
     }
-    if (desc->d_ptr == desc->a_ptr || desc->d_ptr == desc->b_ptr) {
-        rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "FP8 GEMM d_ptr must not alias a_ptr or b_ptr");
+    if (desc->d_ptr == desc->a_ptr || desc->d_ptr == desc->b_ptr ||
+        (desc->bias_ptr && desc->d_ptr == desc->bias_ptr) ||
+        (desc->scale_a_ptr && desc->d_ptr == desc->scale_a_ptr) ||
+        (desc->scale_b_ptr && desc->d_ptr == desc->scale_b_ptr) ||
+        (desc->scale_c_ptr && desc->d_ptr == desc->scale_c_ptr) ||
+        (desc->scale_d_ptr && desc->d_ptr == desc->scale_d_ptr) ||
+        (desc->amax_d_ptr && (desc->amax_d_ptr == desc->d_ptr || desc->amax_d_ptr == desc->a_ptr ||
+                              desc->amax_d_ptr == desc->b_ptr || desc->amax_d_ptr == desc->c_ptr ||
+                              desc->amax_d_ptr == desc->bias_ptr || desc->amax_d_ptr == desc->scale_a_ptr ||
+                              desc->amax_d_ptr == desc->scale_b_ptr || desc->amax_d_ptr == desc->scale_c_ptr ||
+                              desc->amax_d_ptr == desc->scale_d_ptr || desc->amax_d_ptr == desc->row_amax_d_ptr)) ||
+        (desc->row_amax_d_ptr && (desc->row_amax_d_ptr == desc->d_ptr || desc->row_amax_d_ptr == desc->a_ptr ||
+                                  desc->row_amax_d_ptr == desc->b_ptr || desc->row_amax_d_ptr == desc->c_ptr ||
+                                  desc->row_amax_d_ptr == desc->bias_ptr || desc->row_amax_d_ptr == desc->scale_a_ptr ||
+                                  desc->row_amax_d_ptr == desc->scale_b_ptr || desc->row_amax_d_ptr == desc->scale_c_ptr ||
+                                  desc->row_amax_d_ptr == desc->scale_d_ptr))) {
+        rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "FP8 GEMM writable output must not alias another operand");
         return false;
     }
     if ((desc->d_ptr & (d_eb - 1)) != 0) {
@@ -2489,16 +2511,19 @@ static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const 
 
     bool d_is_fp8 = rt_fp8_is_fp8_dt(desc->d_dtype);
     /* cuBLASLt FP8 bias rules: BF16/FP16 D require matching bias type; F32 D supports BF16 bias only;
-     * FP8 D supports BF16 or FP16 bias. F32 bias or mismatched combinations route through Fast Path 3. */
+     * FP8 D supports BF16 or FP16 bias; bias_ptr must be 16-byte aligned. F32 bias, mismatched
+     * combinations, or element-only aligned bias_ptr route through Fast Path 3. */
     bool bias_lt_ok = !has_bias ||
-                      ((desc->d_dtype == RT_FP8_DT_BF16 || desc->d_dtype == RT_FP8_DT_FP16)
-                       ? (desc->bias_dtype == desc->d_dtype)
-                       : (desc->d_dtype == RT_FP8_DT_F32
-                          ? (desc->bias_dtype == RT_FP8_DT_BF16)
-                          : (desc->bias_dtype == RT_FP8_DT_BF16 || desc->bias_dtype == RT_FP8_DT_FP16)));
+                      (((desc->bias_ptr & 15) == 0) &&
+                       ((desc->d_dtype == RT_FP8_DT_BF16 || desc->d_dtype == RT_FP8_DT_FP16)
+                        ? (desc->bias_dtype == desc->d_dtype)
+                        : (desc->d_dtype == RT_FP8_DT_F32
+                           ? (desc->bias_dtype == RT_FP8_DT_BF16)
+                           : (desc->bias_dtype == RT_FP8_DT_BF16 || desc->bias_dtype == RT_FP8_DT_FP16))));
     bool scale_lt_ok = (desc->scale_mode == RT_FP8_SCALE_NONE) ||
                        (desc->scale_mode == RT_FP8_SCALE_TENSOR) ||
-                       (desc->scale_mode == RT_FP8_SCALE_ROWWISE && eng->has_native_outer_vec);
+                       (desc->scale_mode == RT_FP8_SCALE_ROWWISE && eng->has_native_outer_vec &&
+                        ((desc->scale_a_ptr & 15) == 0) && ((desc->scale_b_ptr & 15) == 0));
     bool silu = rt_fp8_epi_has_silu(desc->epilogue);
 
     /* Attempt Fast Path 1/2: native cuBLASLt FP8 directly into d_ptr (zero F32 scratch).

@@ -51,6 +51,9 @@ typedef struct {
     int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms, mask_smap, mask_umip;
     int capstone, inject_blk_stall_ms, inject_stale_blk_worker;
     int input_delay_ms, inject_gpu_stall_ms, inject_inp_overflow;
+    int net_udp_peer, net_peer_silent, inject_net_tx_hold;
+    uint8_t udp_peer_ip[4];
+    uint16_t udp_peer_port;
     const char *kernel, *disk, *script_path, *script_text, *scanout_ppm, *kvm_dev;
     const char *floor_file, *capstone_test;
     InpEv inp_evs[MAX_INP_EVENTS];
@@ -96,6 +99,9 @@ typedef struct {
     size_t pend_len;
     uint8_t pend[2048];
     uint64_t tx, rx, drops;
+    int tx_hold_pending;
+    uint32_t tx_hold_head;
+    uint64_t tx_hold_deadline_ns, tx_hold_gen;
 } Net;
 typedef struct {
     Vdev dev;
@@ -129,8 +135,8 @@ static Net net;
 static Gpu gpu;
 static Inp inp;
 static FloorDev floor_dev;
-static atomic_ullong echoed;
-static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected;
+static atomic_ullong echoed, udp_peer_rx;
+static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected, net_tx_hold_injected, net_gpa_checked;
 static uint64_t kimg_size;
 static uint8_t kimg_sha256[32];
 
@@ -222,16 +228,24 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg5_cap32")) return 151;
     if (!strcmp(name, "neg5_consent")) return 152;
     if (!strcmp(name, "neg5_nogesture")) return 153;
+    if (!strcmp(name, "neg5c_net")) return 154;
     if (!strcmp(name, "neg6")) return 106;
+    if (!strcmp(name, "neg6_ssrf")) return 161;
+    if (!strcmp(name, "neg6_cls2")) return 162;
     if (!strcmp(name, "neg7")) return 107;
     if (!strcmp(name, "neg7d")) return 174;
     if (!strcmp(name, "neg7d_ipc")) return 175;
     if (!strcmp(name, "neg7d_mc")) return 176;
+    if (!strcmp(name, "neg7_net")) return 177;
+    if (!strcmp(name, "neg7_silent")) return 178;
+    if (!strcmp(name, "neg7_txhold")) return 179;
     if (!strcmp(name, "neg8")) return 108;
     if (!strcmp(name, "neg8_blk")) return 181;
     if (!strcmp(name, "neg8_stale")) return 182;
     if (!strcmp(name, "neg8_stall")) return 183;
+    if (!strcmp(name, "neg8_nic")) return 184;
     if (!strcmp(name, "neg9")) return 109;
+    if (!strcmp(name, "neg9_smp")) return 191;
     return 0;
 }
 
@@ -721,6 +735,14 @@ static void net_tx(Net *n) {
             vd_fault(&n->dev, "runt transmit frame");
             return;
         }
+        if (opt.capstone && opt.inject_net_tx_hold && !n->tx_hold_pending &&
+            !atomic_exchange(&net_tx_hold_injected, 1)) {
+            n->tx_hold_pending = 1;
+            n->tx_hold_head = (uint32_t)head;
+            n->tx_hold_gen = n->dev.reset_gen;
+            n->tx_hold_deadline_ns = now_ns() + 700000000ull;
+            continue;
+        }
         if (send(n->fd, buf + VIRTIO_NET_HDR_SIZE, total - VIRTIO_NET_HDR_SIZE, MSG_DONTWAIT) < 0) ++n->drops;
         vd_push_used(&n->dev, q, (uint32_t)head, 0);
         ++n->tx;
@@ -729,11 +751,25 @@ static void net_tx(Net *n) {
     if (sent) vd_interrupt(&n->dev);
 }
 static void net_notify(Vdev *v, unsigned q) {
+    if (opt.capstone && !atomic_load(&net_gpa_checked)) {
+        int gpa_ok = (v->q[0].desc == G_DMA_NETQ + 0x000ull && v->q[0].avail == G_DMA_NETQ + 0x080ull &&
+                      v->q[0].used == G_DMA_NETQ + 0x100ull && v->q[1].desc == G_DMA_NETQ + 0x400ull &&
+                      v->q[1].avail == G_DMA_NETQ + 0x480ull && v->q[1].used == G_DMA_NETQ + 0x500ull);
+        if (!gpa_ok) {
+            vd_fault(v, "capstone virtio-net 6-GPA layout mismatch");
+            return;
+        }
+        atomic_store(&net_gpa_checked, 1);
+    }
     Net *n = (Net *)v;
     if (q == 1) net_tx(n);
     else net_deliver(n);
 }
-static void net_reset(Vdev *v) { ((Net *)v)->have = 0; }
+static void net_reset(Vdev *v) {
+    Net *n = (Net *)v;
+    n->have = 0;
+    n->tx_hold_pending = 0;
+}
 static void *net_rx_thread(void *arg) {
     (void)arg;
     while (!atomic_load(&vm.stop)) {
@@ -760,7 +796,101 @@ static void *net_rx_thread(void *arg) {
     }
     return NULL;
 }
-/* Host end of the wire: echo every frame back with the Ethernet addresses swapped. */
+static uint16_t inet_csum_fold(uint32_t sum) {
+    while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xffffu);
+}
+static uint16_t ipv4_hdr_csum(const uint8_t *hdr) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 20; i += 2) sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
+    return inet_csum_fold(sum);
+}
+static uint16_t udp_v4_csum(const uint8_t src_ip[4], const uint8_t dst_ip[4], const uint8_t *udp, size_t ulen) {
+    uint32_t sum = 0;
+    sum += ((uint32_t)src_ip[0] << 8) | src_ip[1];
+    sum += ((uint32_t)src_ip[2] << 8) | src_ip[3];
+    sum += ((uint32_t)dst_ip[0] << 8) | dst_ip[1];
+    sum += ((uint32_t)dst_ip[2] << 8) | dst_ip[3];
+    sum += 17u + (uint32_t)ulen;
+    for (size_t i = 0; i + 1 < ulen; i += 2) sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
+    if (ulen & 1u) sum += (uint32_t)udp[ulen - 1] << 8;
+    uint16_t c = inet_csum_fold(sum);
+    return c == 0 ? 0xffffu : c;
+}
+static int udp_v4_csum_valid(const uint8_t src_ip[4], const uint8_t dst_ip[4], const uint8_t *udp, size_t ulen) {
+    uint16_t rx_csum = (uint16_t)(((uint16_t)udp[6] << 8) | udp[7]);
+    if (rx_csum == 0) return 1;
+    uint32_t sum = 0;
+    sum += ((uint32_t)src_ip[0] << 8) | src_ip[1];
+    sum += ((uint32_t)src_ip[2] << 8) | src_ip[3];
+    sum += ((uint32_t)dst_ip[0] << 8) | dst_ip[1];
+    sum += ((uint32_t)dst_ip[2] << 8) | dst_ip[3];
+    sum += 17u + (uint32_t)ulen;
+    for (size_t i = 0; i + 1 < ulen; i += 2) sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
+    if (ulen & 1u) sum += (uint32_t)udp[ulen - 1] << 8;
+    return inet_csum_fold(sum) == 0;
+}
+/* Deterministic static-MAC (02:41:4f:53:00:01) IPv4+UDP responder for CAPSTONE-KVM-V1 Deviation D3. */
+static void handle_udp_peer_frame(int fd, const uint8_t *f, size_t len) {
+    static const uint8_t peer_mac[6] = {0x02, 0x41, 0x4f, 0x53, 0x00, 0x01};
+    if (len < 14 + 20 + 8 + 16 || len > 2048) return;
+    if (memcmp(f, peer_mac, 6) != 0 || f[12] != 0x08 || f[13] != 0x00) return;
+    const uint8_t *ip = f + 14;
+    if (ip[0] != 0x45 || ip[9] != 17) return;
+    if ((ip[6] & 0x3fu) | ip[7]) return;
+    size_t ip_len = ((size_t)ip[2] << 8) | ip[3];
+    if (ip_len < 20 + 8 + 16 || ip_len > 20 + 8 + 1400 || 14 + ip_len > len) return;
+    if (ipv4_hdr_csum(ip) != 0 || memcmp(ip + 16, opt.udp_peer_ip, 4) != 0) return;
+    const uint8_t *udp = ip + 20;
+    uint16_t src_port = (uint16_t)(((uint16_t)udp[0] << 8) | udp[1]);
+    uint16_t dst_port = (uint16_t)(((uint16_t)udp[2] << 8) | udp[3]);
+    size_t udp_len = ((size_t)udp[4] << 8) | udp[5];
+    if (dst_port != opt.udp_peer_port || udp_len < 8 + 16 || udp_len > 8 + 1400 || udp_len != ip_len - 20) return;
+    if (!udp_v4_csum_valid(ip + 12, ip + 16, udp, udp_len)) return;
+    const uint8_t *up = udp + 8;
+    size_t ulen = udp_len - 8;
+    if (memcmp(up, "AOSREQ1\0", 8) != 0) return;
+    uint64_t seq = atomic_fetch_add(&udp_peer_rx, 1) + 1;
+    if (opt.net_peer_silent) return;
+    uint8_t digest[32];
+    sha256_buf(up + 16, ulen - 16, digest);
+    uint8_t rep[14 + 20 + 8 + 48];
+    memset(rep, 0, sizeof rep);
+    memcpy(rep, f + 6, 6);
+    memcpy(rep + 6, peer_mac, 6);
+    rep[12] = 0x08;
+    rep[13] = 0x00;
+    uint8_t *rip = rep + 14;
+    rip[0] = 0x45;
+    rip[2] = 0;
+    rip[3] = 20 + 8 + 48;
+    rip[4] = (uint8_t)((seq >> 8) & 0xffu);
+    rip[5] = (uint8_t)(seq & 0xffu);
+    rip[6] = 0x40;
+    rip[8] = 64;
+    rip[9] = 17;
+    memcpy(rip + 12, opt.udp_peer_ip, 4);
+    memcpy(rip + 16, ip + 12, 4);
+    uint16_t ics = ipv4_hdr_csum(rip);
+    rip[10] = (uint8_t)(ics >> 8);
+    rip[11] = (uint8_t)(ics & 0xffu);
+    uint8_t *rudp = rip + 20;
+    rudp[0] = (uint8_t)(opt.udp_peer_port >> 8);
+    rudp[1] = (uint8_t)(opt.udp_peer_port & 0xffu);
+    rudp[2] = (uint8_t)(src_port >> 8);
+    rudp[3] = (uint8_t)(src_port & 0xffu);
+    rudp[4] = 0;
+    rudp[5] = 8 + 48;
+    uint8_t *rup = rudp + 8;
+    memcpy(rup, "AOSRCPT1", 8);
+    memcpy(rup + 8, up + 8, 8);
+    memcpy(rup + 16, digest, 32);
+    uint16_t ucs = udp_v4_csum(opt.udp_peer_ip, ip + 12, rudp, 8 + 48);
+    rudp[6] = (uint8_t)(ucs >> 8);
+    rudp[7] = (uint8_t)(ucs & 0xffu);
+    if (send(fd, rep, sizeof rep, MSG_DONTWAIT) == (ssize_t)sizeof rep) atomic_fetch_add(&echoed, 1);
+}
+/* Host end of the wire: static-MAC UDP responder (--net-udp-peer) or L2 echo (--net-echo). */
 static void *echo_thread(void *arg) {
     int fd = (int)(intptr_t)arg;
     while (!atomic_load(&vm.stop)) {
@@ -768,7 +898,12 @@ static void *echo_thread(void *arg) {
         if (poll(&p, 1, 20) <= 0) continue;
         uint8_t f[2048], t[6];
         ssize_t r = recv(fd, f, sizeof f, MSG_DONTWAIT);
-        if (r < 14 || !opt.net_echo) continue;
+        if (r < 14) continue;
+        if (opt.net_udp_peer) {
+            handle_udp_peer_frame(fd, f, (size_t)r);
+            continue;
+        }
+        if (!opt.net_echo) continue;
         memcpy(t, f, 6);
         memcpy(f, f + 6, 6);
         memcpy(f + 6, t, 6);
@@ -1090,6 +1225,17 @@ static void *capstone_timer_thread(void *arg) {
             }
         }
         pthread_mutex_unlock(&gpu.dev.lock);
+
+        pthread_mutex_lock(&net.dev.lock);
+        if (!atomic_load(&vm.stop) && net.tx_hold_pending && now >= net.tx_hold_deadline_ns) {
+            net.tx_hold_pending = 0;
+            if (net.dev.reset_gen == net.tx_hold_gen && vd_live(&net.dev, 1)) {
+                vd_push_used(&net.dev, &net.dev.q[1], net.tx_hold_head, 0);
+                ++net.tx;
+                vd_interrupt(&net.dev);
+            }
+        }
+        pthread_mutex_unlock(&net.dev.lock);
 
         pthread_mutex_lock(&inp.dev.lock);
         if (!atomic_load(&vm.stop) && inp.timer_active && now >= inp.timer_deadline_ns) {
@@ -1577,12 +1723,40 @@ static char *read_text(const char *path, size_t *len) {
     *len = want;
     return buf;
 }
+static void parse_udp_peer(const char *s) {
+    const char *p = s;
+    for (int i = 0; i < 4; ++i) {
+        if (*p < '0' || *p > '9') usage();
+        if (*p == '0' && p[1] >= '0' && p[1] <= '9') usage();
+        unsigned v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10u + (unsigned)(*p++ - '0');
+            if (v > 255u) usage();
+        }
+        opt.udp_peer_ip[i] = (uint8_t)v;
+        if (i < 3) {
+            if (*p++ != '.') usage();
+        } else {
+            if (*p++ != ':') usage();
+        }
+    }
+    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) usage();
+    unsigned port = 0;
+    while (*p >= '0' && *p <= '9') {
+        port = port * 10u + (unsigned)(*p++ - '0');
+        if (port > 65535u) usage();
+    }
+    if (*p != '\0' || port < 1u) usage();
+    opt.udp_peer_port = (uint16_t)port;
+    opt.net_udp_peer = 1;
+}
 static void usage(void) {
     fprintf(stderr,
             "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
             "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
             "       [--scanout-ppm FILE] [--input-event T:C:V] [--input-delay-ms MS] [--quiet] [--kvm-dev PATH]\n"
             "       [--nosmap] [--noumip] [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
+            "       [--net-udp-peer IP:PORT] [--net-peer-silent] [--inject-net-tx-hold]\n"
             "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
             "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n");
     exit(2);
@@ -1590,7 +1764,7 @@ static void usage(void) {
 static void parse_args(int argc, char **argv) {
     enum {
         S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_INPDELAY, S_PIN, S_KVM,
-        S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_N
+        S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_UDPPEER, S_N
     };
     int seen[S_N] = {0};
     opt.cpus = 1;
@@ -1607,7 +1781,8 @@ static void parse_args(int argc, char **argv) {
                    : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM
                    : !strcmp(a, "--floor-file") ? S_FLOOR : !strcmp(a, "--capstone-test") ? S_CAPTEST
                    : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL
-                   : !strcmp(a, "--inject-gpu-stall-ms") ? S_GPUSTALL : -1;
+                   : !strcmp(a, "--inject-gpu-stall-ms") ? S_GPUSTALL
+                   : !strcmp(a, "--net-udp-peer") ? S_UDPPEER : -1;
         if (!strcmp(a, "--net-echo")) opt_flag(&opt.net_echo);
         else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
         else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
@@ -1615,6 +1790,8 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--capstone")) opt_flag(&opt.capstone);
         else if (!strcmp(a, "--inject-stale-blk-worker")) opt_flag(&opt.inject_stale_blk_worker);
         else if (!strcmp(a, "--inject-inp-overflow")) opt_flag(&opt.inject_inp_overflow);
+        else if (!strcmp(a, "--net-peer-silent")) opt_flag(&opt.net_peer_silent);
+        else if (!strcmp(a, "--inject-net-tx-hold")) opt_flag(&opt.inject_net_tx_hold);
         else if (slot < 0 || !v || (slot != S_INP && seen[slot]++)) usage();
         else {
             ++i;
@@ -1634,15 +1811,18 @@ static void parse_args(int argc, char **argv) {
             case S_CAPTEST: opt.capstone_test = opt_path(v); break;
             case S_STALL: opt.inject_blk_stall_ms = opt_int(v, 0, 5000); break;
             case S_GPUSTALL: opt.inject_gpu_stall_ms = opt_int(v, 0, 5000); break;
+            case S_UDPPEER: parse_udp_peer(v); break;
             default: opt.kvm_dev = opt_path(v); break;
             }
         }
     }
-    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]))
+    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]) ||
+        (opt.net_echo && opt.net_udp_peer))
         usage();
     if (!opt.capstone &&
         (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test || seen[S_INPDELAY] ||
-         seen[S_GPUSTALL] || opt.inject_inp_overflow || opt.inp_ev_cnt > 1))
+         seen[S_GPUSTALL] || opt.inject_inp_overflow || opt.inp_ev_cnt > 1 ||
+         seen[S_UDPPEER] || opt.net_peer_silent || opt.inject_net_tx_hold))
         usage();
     if (opt.capstone_test) {
         size_t n = strlen(opt.capstone_test);
@@ -1763,10 +1943,18 @@ int main(int argc, char **argv) {
     com1_flush_locked(0);
     pthread_mutex_unlock(&com1.lock);
     int code = atomic_load(&vm.exit_code);
-    fprintf(stderr,
-            "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64 " net_rx=%" PRIu64
-            " net_irqs=%" PRIu64 " echoed=%llu)\n",
-            vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
-            (unsigned long long)atomic_load(&echoed));
+    if (opt.net_udp_peer)
+        fprintf(stderr,
+                "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64
+                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu udp_rx=%llu vnet_gpa_ok=%d)\n",
+                vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
+                (unsigned long long)atomic_load(&echoed), (unsigned long long)atomic_load(&udp_peer_rx),
+                atomic_load(&net_gpa_checked));
+    else
+        fprintf(stderr,
+                "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64
+                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu)\n",
+                vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
+                (unsigned long long)atomic_load(&echoed));
     return code;
 }
