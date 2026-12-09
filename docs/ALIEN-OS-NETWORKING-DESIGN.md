@@ -326,8 +326,8 @@ A deployment is one AlienFS profile plus one network profile.
   - **Track:** `anet-2`
 - **`lib/os_net_core_pipe.aln`:**
   - **Kind:** pure
-  - **Role:** `NetBroker` Phase 2A outbound pipeline (`S1..S9`), DNS LRU cache/rate/rollover/source tickets/route selection (Sections 5.3, 5.4), `K13` redirect stepping (Section 6.4), read-permit FSM, atomic `net-send` reservation+merge, and privileged `net-step` driver step (`--caps none --strict-types`; `os_net_l2l3`-free)
-  - **Imports (exact):** `os_net_abi`, `os_net_access`, `os_net_url`, `os_net_profiles`, `os_net_dns`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `result`
+  - **Role:** `NetBroker` Phase 2A outbound pipeline (`S1..S9`), DNS LRU cache/rate/rollover/source tickets/route selection (Sections 5.3, 5.4), `K13` redirect stepping (Section 6.4), read-permit FSM, atomic `net-send` reservation+merge, and privileged `net-step` driver step (`--caps none --strict-types`; `os_net_l2l3`-free and `os_net_dns`/`dns`-free so `T3-Wasm` mock builds cleanly on `wasm32`)
+  - **Imports (exact):** `os_net_abi`, `os_net_access`, `os_net_url`, `os_net_profiles`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `result`
   - **Track:** `anet-2`
 - **`lib/os_net_dns.aln`:**
   - **Kind:** pure
@@ -391,18 +391,18 @@ A deployment is one AlienFS profile plus one network profile.
   - **Track:** `anet-4`
 - **`lib/os_net_wasm_port.aln`:**
   - **Kind:** effectful
-  - **Role:** shared `KernelPort` glue of both Wasm images (the syscall shim and handle marshalling; no transport)
-  - **Imports (exact):** `os_sys`, `os_access`, `os_net_abi`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_store`, `os_fs_core`, `result`
+  - **Role:** shared `KernelPort` glue of both Wasm images (the syscall shim, handle marshalling, and lightweight `WasmFsState` `DomainState` + quarantine-latch projection; no transport and no RAM-disk/WAL `os_fs_store`/`os_fs_core`)
+  - **Imports (exact):** `os_sys`, `os_access`, `os_net_abi`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `result`
   - **Track:** `anet-5`
 - **`lib/os_net_wasm.aln`:**
   - **Kind:** effectful
   - **Role:** the live `fetch` adapter of `browser-live` (production only)
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_store`, `os_fs_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `result`
   - **Track:** `anet-5`
 - **`lib/os_net_mock.aln`:**
   - **Kind:** effectful
-  - **Role:** deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_access`, `os_net_url`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_net_profiles`, `os_fs_store`, `os_fs_core`, `result`
+  - **Role:** deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of fixture DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_access`, `os_net_url`, `os_net_http1`, `os_net_flow`, `os_net_profiles`, `result`
   - **Track:** `anet-5`
 
 `os_access` is the AlienFS module landed by `afs-1`; until it is on `main`, `os_net_core` and `os_net_flow` cannot land (Section 13).
@@ -429,12 +429,12 @@ The gate `tests/run_os_net_modularity_test.aln` distinguishes three checks: (1) 
   - **Forbidden (`0 B` transitive):** `os_net_l2l3`, `os_net_core_t1`, `os_net_tcp`, `os_net_virtio`, `os_net_native_loop`, `os_net_entropy_hal`, `os_net_wasm`, `os_net_mock`, `web.*`, `browser.*`, UI, `touch*`, `raster*`
 - **`T3-Wasm` (production):**
   - **Root file:** `examples/alien_os/net_wasm.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`
-  - **Forbidden (`0 B` transitive):** `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`, `os_sys`, `result`, `str` (carries the exact AlienFS `DomainState` + quarantine-latch projection via `WasmFsState` without RAM-disk/WAL `os_fs_store`/`os_fs_core`)
+  - **Forbidden (`0 B` transitive):** `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `os_fs_store`, `os_fs_core`, `os_fs_log`, `os_fs_wire`
 - **`T3-Wasm` (demo and tests):**
   - **Root file:** `examples/alien_os/net_wasm_mock.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_wasm_port`, `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`: the two roots share the common core and certificate modules and the glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
-  - **Forbidden (`0 B` transitive):** `os_net_wasm`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_wasm_port`, `os_net_mock`, `os_net_flow`, `os_net_http1`, `http1`, `http1_lex`, `os_sys`, `result`, `str`: the two roots share the common core and `KernelPort` glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
+  - **Forbidden (`0 B` transitive):** `os_net_wasm`, `os_net_dns`, `dns`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `os_fs_store`, `os_fs_core`, `os_fs_log`, `os_fs_wire`
 - **`T3-HW`:**
   - **Root file:** kernel: `T2` (`native`) root
   - **Network closure (plus the transitive imports above):** kernel as `T2` (`native`); applications link `os_net_client` only
