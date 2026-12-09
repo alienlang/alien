@@ -816,9 +816,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json).
   - **Capstone V2 4-vCPU KVM vertical slice (`CAP-B1..CAP-B3`, loaded shared host `loadavg ~25`, `quiet_window = false`, `max_vcpu_tsc_skew_us = 0`):** Verified cold boot to first dual-band frame **66.82 ms** wall median (**27.18 ms** guest first dual-band flush; `16.43 ms` Stage-1 verify, `9.41 ms` service spawn); signed app vertical slice **466.8 ms** total (**450.2 ms** Root-11 protected exposure + **16.59 ms** OS execution excl. exposure with `--tab-delay-ms 0`); real hardware `#PF` (`pf_vec=14`) crash-reclaim-respawn **4.74 ms** median ([Capstone benchmarks](../bench/alien_os/capstone/README.md), [`results.json`](../bench/alien_os/capstone/results.json), [chart](assets/bench-os-capstone-light.svg)).
   - **HW-HAL Typed Alien-S leaves ([`alienhal_results.json`](../bench/alien_os/alienhal_results.json)):**
-    - NVMe 4K QD1 queue/SQE/CQE leaf: **31.11 ns** p50 (`33.39 ns` p99) vs C11 `-O3` `44.52 ns` (**1.43x** faster).
-    - FDT 64 KiB scan leaf: **9.07 us** p50 (`13.23 us` p99) vs C11 `-O3` `10.21 us` (**1.13x** faster).
-    - Timepage seqlock read: **7.47 ns** p50 (`7.54 ns` p99).
+    - TimePage seqlock read: **1.81 ns** p50 (`2.47 ns` p99) vs C11 `-O3` `1.88 ns` (**1.04x** faster).
+    - NVMe 4K QD1 queue/SQE/CQE leaf: **39.54 ns** p50 (`56.48 ns` p99) vs fair inlined C11 `-O3` `44.83 ns` (**1.13x** faster).
+    - ACPI 8-table semantic walk leaf: **0.26 us** p50 (`0.41 us` p99) vs C11 `-O3` `0.31 us` (**1.19x** faster; pure Alien `1.18 us`).
+    - FDT 64 KiB scan leaf: **11.81 us** p50 (`18.73 us` p99) vs fair SWAR C11 `-O3` `11.79 us` (within `0.17%`; pure Alien `158.19 us`).
   - **Desktop compositor ([`desktop_results.json`](../bench/alien_os/desktop_results.json), byte-exact 1280x40 strip FNV-1a `4076434148887725` across all 4 targets):**
     - Native x86-64: **8.16 us** 10% damage blit (**1.38x** faster than C11 `-O3` `11.27 us`), **137.22 us** 100% full-frame compose (**1.05x** faster than C11 `-O3` `143.56 us`), **18.75 us** TCB strip render + bytewise self-check (p99 `41.71 us`), and **21.00 us** 48-command `FMT-COMPACT` admission (p99 `34.25 us`).
     - Wasm32 (Node v24): **12.81 us** 10% damage blit (**2.16x** faster than V8 JS `27.69 us`), **174.45 us** 100% full-frame compose (**1.07x** faster than V8 JS `186.74 us`), and **109.17 us** strip render + self-check (**1.14x** faster p50, **18.4x** faster p99 vs V8 JS `124.51 us` / `6,033.05 us`).
