@@ -1694,6 +1694,7 @@
 (def- xa-rt-sha512-probe-onto (acc)
   (xa-asm acc
     (label "rt_sha512_hw_probe")
+    (xor-rr 11 11)
     (mov-rrip 8 "rt_cli_envp")
     (cmp-ri 8 0)
     (jcc "e" ".Lshap_cpuid")
@@ -1723,14 +1724,24 @@
     (label ".Lshap_env_hit")
     (movzx-rm8 0 9 0)
     (cmp-ri 0 49)
-    (jcc "ne" ".Lshap_env_lp")
+    (jcc "ne" ".Lshap_env_chk2")
     (movzx-rm8 0 9 1)
     (cmp-ri 0 0)
     (jcc "ne" ".Lshap_env_lp")
     (add-ri 4 24)
     (mov-ri 0 1)
     (ret)
+    (label ".Lshap_env_chk2")
+    (cmp-ri 0 50)
+    (jcc "ne" ".Lshap_env_lp")
+    (movzx-rm8 0 9 1)
+    (cmp-ri 0 0)
+    (jcc "ne" ".Lshap_env_lp")
+    (mov-ri 11 1)
+    (jmp ".Lshap_env_done")
     (label ".Lshap_env_none")
+    (xor-rr 11 11)
+    (label ".Lshap_env_done")
     (add-ri 4 24)
     (label ".Lshap_cpuid")
     (push 3)
@@ -1744,6 +1755,7 @@
     (jcc "ne" ".Lshap_done")
     (xor-rr 1 1)
     (xgetbv)
+    (mov-rr 10 0)
     (and-ri 0 6)
     (cmp-ri 0 6)
     (jcc "ne" ".Lshap_done")
@@ -1755,10 +1767,22 @@
     (mov-ri 0 7)
     (xor-rr 1 1)
     (cpuid)
+    (mov-rr 9 3)
     (and-ri 3 264)
     (cmp-ri 3 264)
     (jcc "ne" ".Lshap_done")
     (mov-ri 8 3)
+    ;; Bit 2 (flags = 7): AVX-512VL + AVX-512BW + AVX-512F + AVX2 + ZMM XCR0 state (unless ALIEN_NO_HW_SHA=2).
+    (test-rr 11 11)
+    (jcc "ne" ".Lshap_done")
+    (and-ri 10 230)
+    (cmp-ri 10 230)
+    (jcc "ne" ".Lshap_done")
+    (mov-ri 0 3221291040)
+    (and-rr 9 0)
+    (cmp-rr 9 0)
+    (jcc "ne" ".Lshap_done")
+    (mov-ri 8 7)
     (label ".Lshap_done")
     (pop 3)
     (mov-rr 0 8)
@@ -2275,26 +2299,35 @@
       (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_open_iv" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_siv_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_siv_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aead_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aead_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aes128_ecb" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_hmac_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_hkdf_expand" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha512" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha384" rt-names)))
       (not (null (xa-sb-has-p "rt_w1d_pqc_hw_flags" rt-names)))))
 
 ;; Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 (def xa-rt-aead-x64-ir ()
-  (reverse
-    (->> nil
-      xa-rt-aead-probe-onto
-      xa-rt-aead-ecb-onto
-      xa-rt-aead-gcm128-onto
-      xa-rt-aead-gcm256-onto
-      xa-rt-aead-chacha20-onto
-      xa-rt-sha512-probe-onto
-      xa-rt-sha512-blocks-onto
-      xa-rt-pqc-probe-onto
-      xa-rt-keccak1x-onto
-      xa-rt-keccak4x-onto
-      xa-rt-ntt-avx2-onto
-      xa-rt-pqmul-avx2-onto)))
+  (xa-append-fast
+    (reverse
+      (->> nil
+        xa-rt-aead-probe-onto
+        xa-rt-aead-ecb-onto
+        xa-rt-aead-gcm128-onto
+        xa-rt-aead-gcm256-onto
+        xa-rt-aead-chacha20-onto
+        xa-rt-sha512-probe-onto
+        xa-rt-sha512-blocks-onto
+        xa-rt-pqc-probe-onto
+        xa-rt-keccak1x-onto
+        xa-rt-keccak4x-onto
+        xa-rt-ntt-avx2-onto
+        xa-rt-pqmul-avx2-onto))
+    (xa-rt-aead-simd-x64-ir)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 9. BMI2 + ADX field multiply leaves for the `i64-vec-ecc` VM (GF(2^255 - 19) and Montgomery P-256)
@@ -2671,3 +2704,180 @@
                     "rt_fe25519_sub_hw" 0 t)
                   "rt_p256_add_hw" 1 nil)
                 "rt_p256_sub_hw" 1 t))))))))
+
+;;; ----------------------------------------------------------------------------
+;;; 10. BMI2 + ADX + AVX2 Montgomery arithmetic leaves for `bytes-modexp-ct`
+;;; ----------------------------------------------------------------------------
+
+;; Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, [base + disp]`.
+(def- xa-modexp-adx-m (acc pfx dst base disp)
+  (xa-aead-emit-bytes acc
+    (cons pfx (cons (+ 72 (if (>= dst 8) 4 0) (if (>= base 8) 1 0))
+                (cons 15 (cons 56 (cons 246 (xa-aead-memop dst base disp))))))))
+
+;; Emit `sbb r64, [base + disp]`.
+(def- xa-modexp-sbbq-m (acc dst base disp) (xa-aead-gm acc '(27) dst base disp nil))
+
+;; Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
+(def- xa-modexp-limb (acc k lo hi-dst hi-prev)
+  (let* ((o (* k 8))
+         (a0 (xa-aead-mulx-m acc hi-dst lo 6 o))
+         (a1 (xa-modexp-adx-m a0 102 lo 7 o))
+         (a2 (xa-ecc-adx a1 243 lo hi-prev)))
+    (xa-aead-stq a2 7 o lo)))
+
+;; Emit 4 limbs `k0..k0+3` of a multiply-add loop (`[rdi + o] += [rsi + o] * rdx`).
+(def- xa-modexp-limb4 (acc k0)
+  (xa-modexp-limb
+    (xa-modexp-limb
+      (xa-modexp-limb (xa-modexp-limb acc k0 0 11 10) (+ k0 1) 9 10 11)
+      (+ k0 2) 0 11 10)
+    (+ k0 3) 9 10 11))
+
+;; Emit a 16x+8x+4x-unrolled multiply-add loop (`[rdi] += [rsi] * rdx`) over `rcx` limbs (`r8 == 0`, carry in `r10`).
+(def- xa-modexp-madd-loop (acc lp8 lp4 lp1c lp1 lpd)
+  (let* ((lp16 (cat lp8 "x"))
+         (a0 (xa-asm acc (cmp-ri 1 16) (jcc "b" (cat lp8 "c")) (label lp16) (xor-rr 0 0)))
+         (a1 (xa-modexp-limb4 (xa-modexp-limb4 (xa-modexp-limb4 (xa-modexp-limb4 a0 0) 4) 8) 12))
+         (a2 (xa-asm (xa-ecc-adx (xa-ecc-adx a1 102 10 8) 243 10 8)
+               (add-ri 6 128) (add-ri 7 128) (sub-ri 1 16) (cmp-ri 1 16) (jcc "ae" lp16)
+               (label (cat lp8 "c")) (cmp-ri 1 8) (jcc "b" (cat lp4 "c")) (label lp8) (xor-rr 0 0)))
+         (a3 (xa-modexp-limb4 (xa-modexp-limb4 a2 0) 4))
+         (a4 (xa-asm (xa-ecc-adx (xa-ecc-adx a3 102 10 8) 243 10 8)
+               (add-ri 6 64) (add-ri 7 64) (sub-ri 1 8)
+               (label (cat lp4 "c")) (cmp-ri 1 4) (jcc "b" lp1c) (label lp4) (xor-rr 0 0)))
+         (a5 (xa-modexp-limb4 a4 0))
+         (a6 (xa-asm (xa-ecc-adx (xa-ecc-adx a5 102 10 8) 243 10 8)
+               (add-ri 6 32) (add-ri 7 32) (sub-ri 1 4)
+               (label lp1c) (cmp-ri 1 0) (jcc "e" lpd) (label lp1) (xor-rr 0 0)))
+         (a7 (xa-modexp-limb a6 0 0 11 10)))
+    (xa-asm (xa-ecc-adx (xa-ecc-adx (xa-asm a7 (mov-rr 10 11)) 102 10 8) 243 10 8)
+      (add-ri 6 8) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" lp1) (label lpd))))
+
+;; Emit SOS Montgomery reduction (`t[0..2n-1]` -> canonical `dst[0..n-1]`) with `n0_inv` at `[r14 + 1040]`,
+;; `[rsp+0] = dst`, `r13 = mod`, `r14 = tbuf`, `r15 = nlimbs`, `rbx = 8 * nlimbs`, local labels prefixed `pfx`.
+(def- xa-modexp-sos-reduce (acc pfx)
+  (let* ((a0 (xa-asm acc (xor-rr 8 8) (xor-rr 12 12) (mov-rr 5 15) (mov-mr 4 8 14)
+               (label (cat pfx "ro")) (mov-rm 7 4 8)))
+         (a1 (xa-aead-imulq-m (xa-aead-ldq a0 2 7 0) 2 14 1040))
+         (a2 (xa-asm a1 (mov-rr 6 13) (mov-rr 1 15) (xor-rr 10 10)))
+         (a3 (xa-modexp-madd-loop a2 (cat pfx "r8") (cat pfx "r4") (cat pfx "r1c") (cat pfx "r1") (cat pfx "rd")))
+         (a4 (xa-aead-stq (xa-asm (xa-aead-ldq a3 0 7 0) (add-rr 0 10) (mov-rr 9 8) (adc-rr 9 8)
+                            (add-rr 0 12) (adc-rr 9 8)) 7 0 0))
+         (a5 (xa-asm a4 (mov-rr 12 9) (mov-rm 0 4 8) (add-ri 0 8) (mov-mr 4 8 0)
+               (sub-ri 5 1) (jcc "ne" (cat pfx "ro"))
+               (mov-rm 7 4 0) (mov-rr 6 14) (add-rr 6 3) (mov-rr 8 13) (mov-rr 1 15) (xor-rr 9 9)
+               (label (cat pfx "sb"))))
+         (a6 (xa-aead-stq (xa-asm (xa-modexp-sbbq-m (xa-asm (xa-aead-ldq a5 0 6 0) (add-rr 9 9)) 0 8 0) (sbb-rr 9 9)) 7 0 0))
+         (a7 (xa-asm a6 (add-ri 6 8) (add-ri 8 8) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" (cat pfx "sb"))
+               (mov-rr 0 12) (add-rr 9 9)))
+         (a8 (xa-asm (xa-ecc-grp1-i8 a7 3 0 0) (sbb-rr 9 9)
+               (mov-rm 7 4 0) (mov-rr 6 14) (add-rr 6 3) (mov-rr 1 15) (label (cat pfx "sl"))))
+         (a9 (xa-asm (xa-aead-ldq (xa-aead-ldq a8 0 7 0) 2 6 0) (xor-rr 2 0) (and-rr 2 9) (xor-rr 0 2))))
+    (xa-asm (xa-aead-stq a9 7 0 0) (add-ri 7 8) (add-ri 6 8) (sub-ri 1 1) (jcc "ne" (cat pfx "sl")))))
+
+;; Shared epilogue for `rt_mont_mul_hw` and `rt_mont_sqr_hw`: free `fsz` public stack bytes, restore callee-saved, scrub.
+(def- xa-modexp-leaf-exit (acc fsz)
+  (xa-asm acc (add-ri 4 fsz) (pop 15) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3)
+    (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 7 7) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11)
+    (mov-ri 0 1) (ret)))
+
+;; Emit `rt_mont_mul_hw(rdi = dst, rsi = a, rdx = b, rcx = mod, r8 = tbuf, r9 = nlimbs) -> 1`:
+;; 4x-unrolled BMI2+ADX SOS Montgomery multiply; reads `n0_inv` at `[tbuf+1040]`, zero stack secrets, full GPR scrub.
+(def- xa-rt-mont-mul-hw-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_mont_mul_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 24) (mov-mr 4 0 7) (mov-mr 4 8 2) (mov-rr 12 6) (mov-rr 13 1) (mov-rr 14 8) (mov-rr 15 9)
+               (mov-rr 3 9) (shl-ri 3 3) (xor-rr 0 0) (mov-rr 7 14) (mov-rr 1 15) (shl-ri 1 1) (label ".Lmm_z")))
+         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lmm_z")
+               (mov-rr 5 15) (xor-rr 8 8) (mov-mr 4 16 14) (label ".Lmm_out") (mov-rm 0 4 8)))
+         (a2 (xa-asm (xa-aead-ldq a1 2 0 0) (add-ri 0 8) (mov-mr 4 8 0)
+               (mov-rr 6 12) (mov-rm 7 4 16) (mov-rr 1 15) (xor-rr 10 10)))
+         (a3 (xa-modexp-madd-loop a2 ".Lmm_m8" ".Lmm_m4" ".Lmm_m1c" ".Lmm_m1" ".Lmm_md"))
+         (a4 (xa-asm (xa-aead-stq a3 7 0 10) (mov-rm 0 4 16) (add-ri 0 8) (mov-mr 4 16 0)
+               (sub-ri 5 1) (jcc "ne" ".Lmm_out"))))
+    (xa-modexp-leaf-exit (xa-modexp-sos-reduce a4 ".Lmm_") 24)))
+
+;; Emit `rt_mont_sqr_hw(rdi = dst, rsi = a, rdx = mod, rcx = tbuf, r8 = nlimbs, r9 = count) -> 1`:
+;; Runs `count >= 1` consecutive BMI2+ADX SOS Montgomery squarings (triangular product + fused double/diag + SOS reduce).
+(def- xa-rt-mont-sqr-hw-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_mont_sqr_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 40) (mov-mr 4 0 7) (mov-mr 4 16 9) (mov-rr 12 6) (mov-rr 13 2) (mov-rr 14 1) (mov-rr 15 8)
+               (mov-rr 3 8) (shl-ri 3 3) (label ".Lms_cnt")
+               (xor-rr 0 0) (mov-rr 7 14) (mov-rr 1 15) (shl-ri 1 1) (label ".Lms_z")))
+         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lms_z")
+               (cmp-ri 15 1) (jcc "be" ".Lms_dg0")
+               (xor-rr 8 8) (mov-rr 5 15) (sub-ri 5 1) (mov-mr 4 24 12) (mov-rr 0 14) (add-ri 0 8) (mov-mr 4 32 0)
+               (label ".Lms_tri") (mov-rm 6 4 24)))
+         (a2 (xa-asm (xa-aead-ldq a1 2 6 0) (add-ri 6 8) (mov-mr 4 24 6)
+               (mov-rm 7 4 32) (mov-rr 1 5) (xor-rr 10 10)))
+         (a3 (xa-modexp-madd-loop a2 ".Lms_t8" ".Lms_t4" ".Lms_t1c" ".Lms_t1" ".Lms_td"))
+         (a4 (xa-asm (xa-aead-stq a3 7 0 10) (mov-rm 0 4 32) (add-ri 0 16) (mov-mr 4 32 0)
+               (sub-ri 5 1) (jcc "ne" ".Lms_tri")
+               (label ".Lms_dg0") (mov-rr 6 12) (mov-rr 7 14) (mov-rr 1 15) (xor-rr 10 10) (xor-rr 11 11)
+               (label ".Lms_dg")))
+         (a5 (xa-aead-ldq (xa-aead-ldq (xa-aead-mulx (xa-aead-ldq a4 2 6 0) 9 0 2) 8 7 0) 5 7 8))
+         (a6 (xa-asm a5 (add-rr 8 8) (adc-rr 5 5) (sbb-rr 2 2) (neg-r 2) (or-rr 8 10) (mov-rr 10 2)
+               (add-rr 11 11) (adc-rr 8 0) (adc-rr 5 9) (sbb-rr 11 11)))
+         (a7 (xa-asm (xa-aead-stq (xa-aead-stq a6 7 0 8) 7 8 5)
+               (add-ri 6 8) (add-ri 7 16) (sub-ri 1 1) (jcc "ne" ".Lms_dg")))
+         (a8 (xa-asm (xa-modexp-sos-reduce a7 ".Lms_")
+               (mov-rm 12 4 0) (mov-rm 0 4 16) (sub-ri 0 1) (mov-mr 4 16 0) (jcc "ne" ".Lms_cnt"))))
+    (xa-modexp-leaf-exit a8 40)))
+
+;; Emit `rt_mont_gather_hw(rdi = dst, rsi = tbl, rdx = idx, rcx = nlimbs) -> 1`:
+;; Constant-time AVX2 linear masked gather over all 16 table entries (`idx` secret, `vzeroall` + GPR scrub).
+(def- xa-rt-mont-gather-hw-onto (acc)
+  (let* ((a0 (xa-asm (xa-aead-vzeroall (xa-asm acc (label "rt_mont_gather_hw") (push 3)))
+               (shl-ri 1 3) (mov-rr 8 7) (mov-rr 9 1) (xor-rr 0 0) (label ".Lmg_z")))
+         (a1 (xa-asm (xa-aead-stq a0 8 0 0) (add-ri 8 8) (sub-ri 9 8) (jcc "ne" ".Lmg_z")
+               (xor-rr 8 8) (label ".Lmg_out")
+               (mov-rr 10 8) (xor-rr 10 2) (mov-rr 11 10) (neg-r 11) (or-rr 10 11) (sar-ri 10 63) (not-r 10)))
+         (a2 (xa-asm (xa-aead-vx (xa-ecc-vmovq a1 3 10) 1 1 2 0 89 3 3 -1)
+               (mov-rr 0 7) (mov-rr 9 1) (cmp-ri 9 32) (jcc "b" ".Lmg_1c") (label ".Lmg_4")))
+         (a3 (xa-aead-yst (xa-aead-vpor (xa-aead-vxm (xa-aead-yld a2 0 0 0) 1 1 1 3 219 1 6 0 -1) 0 0 1) 0 0 0))
+         (a4 (xa-asm a3 (add-ri 0 32) (add-ri 6 32) (sub-ri 9 32) (cmp-ri 9 32) (jcc "ae" ".Lmg_4")
+               (label ".Lmg_1c") (cmp-ri 9 0) (jcc "e" ".Lmg_nx") (label ".Lmg_1")))
+         (a5 (xa-aead-stq (xa-asm (xa-aead-ldq (xa-aead-ldq a4 11 6 0) 3 0 0) (and-rr 11 10) (or-rr 3 11)) 0 0 3))
+         (a6 (xa-asm a5 (add-ri 0 8) (add-ri 6 8) (sub-ri 9 8) (jcc "ne" ".Lmg_1")
+               (label ".Lmg_nx") (add-ri 8 1) (cmp-ri 8 16) (jcc "b" ".Lmg_out"))))
+    (xa-asm (xa-aead-vzeroall a6) (pop 3) (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 7 7)
+      (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11) (mov-ri 0 1) (ret))))
+
+;; Emit `rt_mont_rmodn_hw(rdi = dst, rsi = mod, rdx = tmp, rcx = nlimbs) -> 1`:
+;; Constant-time computation of `R mod N = 2^(64*nlimbs) mod N` via `64*nlimbs` fused x86-64 modular doublings.
+(def- xa-rt-mont-rmodn-hw-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_mont_rmodn_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (mov-rr 12 7) (mov-rr 13 6) (mov-rr 14 2) (mov-rr 15 1) (xor-rr 0 0) (mov-rr 7 12) (mov-rr 1 15)
+               (label ".Lmr_z")))
+         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lmr_z")
+               (mov-ri 0 1)))
+         (a2 (xa-asm (xa-aead-stq a1 12 0 0) (mov-rr 5 15) (shl-ri 5 6) (label ".Lmr_bit")
+               (mov-rr 7 12) (mov-rr 6 13) (mov-rr 3 14) (mov-rr 1 15) (xor-rr 8 8) (xor-rr 9 9) (label ".Lmr_p1")))
+         (a3 (xa-asm (xa-aead-ldq a2 0 7 0) (mov-rr 10 0) (shl-ri 10 1) (or-rr 10 8) (shr-ri 0 63) (mov-rr 8 0)))
+         (a4 (xa-aead-stq (xa-asm (xa-modexp-sbbq-m (xa-asm (xa-aead-stq a3 7 0 10) (add-rr 9 9)) 10 6 0) (sbb-rr 9 9)) 3 0 10))
+         (a5 (xa-asm a4 (add-ri 7 8) (add-ri 6 8) (add-ri 3 8) (sub-ri 1 1) (jcc "ne" ".Lmr_p1")
+               (mov-rr 0 8) (add-rr 9 9)))
+         (a6 (xa-asm (xa-ecc-grp1-i8 a5 3 0 0) (sbb-rr 9 9)
+               (mov-rr 7 12) (mov-rr 3 14) (mov-rr 1 15) (label ".Lmr_p2")))
+         (a7 (xa-asm (xa-aead-ldq (xa-aead-ldq a6 0 3 0) 2 7 0) (xor-rr 2 0) (and-rr 2 9) (xor-rr 0 2)))
+         (a8 (xa-asm (xa-aead-stq a7 7 0 0) (add-ri 7 8) (add-ri 3 8) (sub-ri 1 1) (jcc "ne" ".Lmr_p2")
+               (sub-ri 5 1) (jcc "ne" ".Lmr_bit"))))
+    (xa-asm a8 (pop 15) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3)
+      (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 7 7) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11)
+      (mov-ri 0 1) (ret))))
+
+;; Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
+;; and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
+(def- xa-rt-modexp-probe-onto (acc)
+  (xa-rt-env-cpuid-probe-onto acc "rt_modexp_hw_probe" ".Lmep_" '(1162431553 1330536270 1599555679 1027886925) 524576 1 3))
+
+;; True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
+(def xa-rt-modexp-needed-p (rt-names)
+  (not (null (xa-sb-has-p "rt_w1d_modexp_hw_flags" rt-names))))
+
+;; Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
+(def xa-rt-modexp-x64-ir ()
+  (reverse
+    (xa-rt-mont-rmodn-hw-onto
+      (xa-rt-mont-gather-hw-onto
+        (xa-rt-mont-sqr-hw-onto (xa-rt-mont-mul-hw-onto (xa-rt-modexp-probe-onto nil)))))))

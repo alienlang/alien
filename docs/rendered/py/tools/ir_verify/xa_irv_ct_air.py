@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1102,14 +1102,18 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_aes256_gcm_seal") or
         al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") or
         al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") or
-        al_equal(name, "rt_b_bytes_chacha20_poly1305_seal")):
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal")):
         return "aead-seal"
     elif (al_equal(name, "rt_b_bytes_aes128_gcm_open") or
         al_equal(name, "rt_b_bytes_aes256_gcm_open") or
         al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") or
         al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") or
-        al_equal(name, "rt_b_bytes_chacha20_poly1305_open")):
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_open") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_open")):
         return "aead-open"
+    elif al_equal(name, "rt_b_bytes_modexp_ct"):
+        return "modexp"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif al_equal(name, "rt_alloc"):
@@ -1204,6 +1208,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_blake2b(c, name, args, site, where)
     elif (al_equal(kind, "aead-ecb") or al_equal(kind, "aead-seal") or al_equal(kind, "aead-open")):
         return xct_rt_aead(c, kind, name, args, site, where)
+    elif al_equal(kind, "modexp"):
+        return xct_rt_modexp(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
         return xct_rt_strcopy(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
@@ -1495,6 +1501,19 @@ def xct_rt_aead(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, 
         else xct_with_ln(xct_ptr_av(site, "str"), ln)
     )
     return (c3, ret)
+
+# CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+# (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+# linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+def xct_rt_modexp(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where)
+    ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)))
+    ms, mfx = xct_rg_read_meta(c1, ids)
+    cs, cfx = xct_rg_read_loop(c1, ids, 16, None, True)
+    return (xct_rg_put((xct_viol(c1, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c1), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)))
 
 # Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 def xct_hash_ln(name: str, a3):

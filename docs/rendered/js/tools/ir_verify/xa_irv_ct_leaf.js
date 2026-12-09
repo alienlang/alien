@@ -1242,7 +1242,11 @@ function xclX64EccLeaves() {
     "rt_p256_madd_hw",
     "rt_fe25519_ed_dbl_hw",
     "rt_fe25519_ed_add_hw",
-    "rt_ecc_lookup_hw"
+    "rt_ecc_lookup_hw",
+    "rt_mont_mul_hw",
+    "rt_mont_sqr_hw",
+    "rt_mont_gather_hw",
+    "rt_mont_rmodn_hw"
   ];
 }
 
@@ -1278,7 +1282,10 @@ function xclPolicy(arch, name) {
         ["rt_aead_aes128_gcm_hw", 1n, 1n],
         ["rt_aead_aes256_gcm_hw", 1n, 1n],
         ["rt_aead_chacha20_avx2", 1n, 1n],
+        ["rt_aead_chacha20_avx512", 1n, 1n],
+        ["rt_aead_aes256_gcm_siv_hw", 1n, 1n],
         ["rt_sha512_blocks_hw", 2n, 0n],
+        ["rt_sha512_blocks_avx512", 2n, 0n],
         ["rt_keccak1x_hw", 2n, 0n],
         ["rt_keccak4x_hw", 2n, 0n],
         ["rt_ntt_avx2", 2n, 4n],
@@ -1287,7 +1294,8 @@ function xclPolicy(arch, name) {
         ["rt_sha1_blocks_shani", 2n, 0n]
       ]
   );
-  if ((al_equal(arch, "x86-64") && al_equal(name, "rt_ecc_hw_probe"))) {
+  if ((al_equal(arch, "x86-64") &&
+    (al_equal(name, "rt_ecc_hw_probe") || al_equal(name, "rt_modexp_hw_probe")))) {
     return [0n, 0n];
   } else if ((al_equal(arch, "x86-64") && al_truthy(member(name, xclX64EccLeaves())))) {
     return [3n, 0n];
@@ -1342,14 +1350,18 @@ function xclKnownLeaves(arch) {
         "rt_aead_aes128_gcm_hw",
         "rt_aead_aes256_gcm_hw",
         "rt_aead_chacha20_avx2",
+        "rt_aead_chacha20_avx512",
+        "rt_aead_aes256_gcm_siv_hw",
         "rt_sha512_blocks_hw",
+        "rt_sha512_blocks_avx512",
         "rt_keccak1x_hw",
         "rt_keccak4x_hw",
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
         "rt_sha256_blocks_shani",
         "rt_sha1_blocks_shani",
-        "rt_ecc_hw_probe"
+        "rt_ecc_hw_probe",
+        "rt_modexp_hw_probe"
       ],
       xclX64EccLeaves()
     );
@@ -1447,7 +1459,9 @@ function xclAudit(code, p, size, addr, arch, sym_2, pol) {
   const av = xclAv(arch, pk);
   const ctxk = (al_equal(arch, "aarch64") ? 0n : 7n);
   const initRegs = ((pk === 1n) ? [cons(ctxk, 3n)] : ((al_equal(arch, "x86-64") &&
-    (al_equal(sym_2, "rt_p256_madd_hw") || al_equal(sym_2, "rt_fe25519_ed_add_hw"))) ? [cons(2n, 2n)] : ((al_equal(arch, "x86-64") && al_equal(sym_2, "rt_ecc_lookup_hw")) ? [cons(8n, 2n)] : null)));
+    (al_equal(sym_2, "rt_p256_madd_hw") ||
+      al_equal(sym_2, "rt_fe25519_ed_add_hw") ||
+      al_equal(sym_2, "rt_mont_gather_hw"))) ? [cons(2n, 2n)] : ((al_equal(arch, "x86-64") && al_equal(sym_2, "rt_ecc_lookup_hw")) ? [cons(8n, 2n)] : null)));
   const st0 = xclInitSt(al_at(av, 0n), initRegs);
   const extra = ((al_len(pol) > 2n) ? al_at(pol, 2n) : null);
   const strictCc = al_eq(extra, sym("strict-cc"));
