@@ -241,16 +241,12 @@ private theorem dt_split_sum (dt : DType) :
   cases dt <;> rfl
 
 /-- B18 [M] W2: Layout size formula over the complete validator-accepted domain:
-    (1) Unconditionally for all `rows, cols : Nat`: layouts 0 and 3 occupy exactly the GGUF byte
-    size, and layouts 1 and 2 add whole padding rows (`rows <= paddedRows < rows + R`).
-    (2) Under the tensor validator's actual span-fit check (`ampk_validate.c`: every span has size
-    `<= 1 GiB = 2^30` bytes and both arrays lie inside the tensor's span, so `layoutQuantSize <= spanSize`
-    and `layoutScaleSize <= spanSize`), both arrays and their sum stay strictly below `2^48`. -/
-theorem layout_size_formula (dt : DType) (lay rows cols spanSize : Nat)
-    (_hlay : validLayout dt lay)
-    (hspan : spanSize <= 1073741824)
-    (hqfit : layoutQuantSize dt lay rows cols <= spanSize)
-    (hsfit : layoutScaleSize dt lay rows cols <= spanSize) :
+    (1) Unconditionally for all `rows, cols : Nat` (no span hypothesis): layouts 0 and 3 occupy
+    exactly the GGUF byte size, and layouts 1 and 2 add whole padding rows (`rows <= paddedRows < rows + R`).
+    (2) As a scoped implication for any validated span (`ampk_validate.c`: `spanSize <= 1 GiB = 2^30`
+    and both arrays fit in the span), both array sizes and their sum stay strictly below `2^48`. -/
+theorem layout_size_formula (dt : DType) (lay rows cols : Nat)
+    (_hlay : validLayout dt lay) :
     (lay = 0 -> layoutQuantSize dt lay rows cols = ggufSize dt rows cols /\
                 layoutScaleSize dt lay rows cols = 0) /\
     (lay = 3 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
@@ -261,15 +257,19 @@ theorem layout_size_formula (dt : DType) (lay rows cols spanSize : Nat)
     (lay = 2 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
                 paddedRows rows 8 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
                 rows <= paddedRows rows 8 /\ paddedRows rows 8 < rows + 8) /\
-    layoutQuantSize dt lay rows cols < 2^48 /\
-    layoutScaleSize dt lay rows cols < 2^48 /\
-    layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols < 2^48 := by
+    (forall spanSize,
+      spanSize <= 1073741824 ->
+      layoutQuantSize dt lay rows cols <= spanSize ->
+      layoutScaleSize dt lay rows cols <= spanSize ->
+      layoutQuantSize dt lay rows cols < 2^48 /\
+      layoutScaleSize dt lay rows cols < 2^48 /\
+      layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols < 2^48) := by
   have hsplit : forall a : Nat, a * dtQuantBytes dt + a * dtScaleBytes dt = a * dtBlockBytes dt := by
     intro a
     rw [<- Nat.mul_add, dt_split_sum dt]
   have hpad4 := paddedRows_bounds rows 4 (by omega)
   have hpad8 := paddedRows_bounds rows 8 (by omega)
-  refine ⟨?_, ?_, ?_, ?_, by omega, by omega, by omega⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro hl; subst hl; simp [layoutQuantSize, layoutScaleSize, ggufSize]
   · intro hl; subst hl
     simp only [layoutQuantSize, layoutScaleSize, ggufSize]
@@ -282,6 +282,8 @@ theorem layout_size_formula (dt : DType) (lay rows cols spanSize : Nat)
     refine ⟨?_, hpad8.1, hpad8.2⟩
     simp only [layoutQuantSize, layoutScaleSize]
     exact hsplit (paddedRows rows 8 * (cols / dtBlockElems dt))
+  · intro spanSize hspan hqfit hsfit
+    omega
 
 /-- Number of row groups of size `R` covering `rows` rows: `ceil(rows / R)`. -/
 def numGroups (rows R : Nat) : Nat :=
