@@ -103,7 +103,7 @@ export async function attachAlienPicDb({ host, wasmBytes, storage = globalThis.l
       el.style.fontSize = "11px";
       el.style.fontWeight = "600";
       el.style.color = "#2dd4bf";
-      el.textContent = `AlienDB \u00b7 ${st.photos} \u00b7 tx #${st.tx} \u00b7 ADML v1 (${st.wal_bytes}B)`;
+      el.textContent = `AlienDB Mobile \u00b7 ${st.photos} \u00b7 tx #${st.tx}${st.sync_merges ? ` \u00b7 HLC ${st.sync_merges}` : ""} \u00b7 ADML v1 (${st.wal_bytes}B)`;
     }
   };
 
@@ -111,7 +111,7 @@ export async function attachAlienPicDb({ host, wasmBytes, storage = globalThis.l
     const hit = findDbNode();
     if (!hit || host.state !== "READY") return;
     const h = hit.r.node.b?.[18] ?? 80;
-    host.enqueue({ kind: 18, target: hit.id, handler: h, arg0: op, arg1: a1, arg2: a2, arg3: host.epoch(), text: txt });
+    host.enqueue({ kind: 18, target: hit.id, handler: h, arg0: op, arg1: a1, arg2: a2, arg3: host.epoch(), str: txt });
   };
 
   const pushStateToUi = (st) => {
@@ -121,6 +121,7 @@ export async function attachAlienPicDb({ host, wasmBytes, storage = globalThis.l
     for (const pid of st.saved || []) emitDbEvent(2, pid, 0, "");
     for (const uid of st.follows || []) emitDbEvent(3, uid, 0, "");
     for (const cm of st.comments || []) emitDbEvent(4, cm.pid | 0, 0, String(cm.body || ""));
+    if (st.sync_merges > 0) emitDbEvent(8, st.sync_merges | 0, 0, "");
     emitDbEvent(5, st.tx | 0, st.photos | 0, "");
     updateEl(st);
   };
@@ -139,12 +140,25 @@ export async function attachAlienPicDb({ host, wasmBytes, storage = globalThis.l
       const mode = m.get("mode") || "";
       const query = m.get("query") || "";
       if (!store || !mode || !query) return { status: -26, detail: "" };
+      if (query.startsWith("search:")) {
+        const res = db.search(walHex, query.slice(7), 12);
+        if (!res?.ok) return { status: -26, detail: "" };
+        const top = res.hits?.[0];
+        emitDbEvent(7, res.count | 0, top ? (top.id | 0) : -1, top ? String(top.title || "") : "");
+        return { status: 0, detail: `bm25:${res.count | 0}` };
+      }
       const next = db.apply(walHex, store, mode, query);
       if (!next?.ok) return { status: -26, detail: "" };
       cur = next;
       walHex = next.wal_hex || walHex;
       saveWal();
       updateEl(cur);
+      if (query.startsWith("sync_remote:")) {
+        const parts = query.split(":");
+        const pid = Number(parts[2]) | 0;
+        if (parts[1] === "like") emitDbEvent(parts[3] === "1" ? 1 : 6, pid, 0, "");
+        emitDbEvent(8, cur.sync_merges | 0, pid, "");
+      }
       return { status: 0, detail: `db:tx=${cur.tx}` };
     },
   };
