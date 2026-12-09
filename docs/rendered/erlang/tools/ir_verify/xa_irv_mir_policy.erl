@@ -1058,7 +1058,13 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 true -> 2;
                 false -> case (Nm =:= "rt_b_at") of
                     true -> 2;
-                    false -> -1
+                    false -> case (Nm =:= "rt_b_adler32_combine") of
+                        true -> 3;
+                        false -> case (Nm =:= "rt_b_adler32_update") of
+                            true -> 4;
+                            false -> -1
+                        end
+                    end
                 end
             end
         end;
@@ -1073,6 +1079,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_sha512") orelse
             (Nm =:= "rt_b_bytes_sha384") orelse
             (Nm =:= "rt_b_bytes_sha1") orelse
+            (Nm =:= "rt_b_bytes_hmac_sha256_init") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
@@ -1090,7 +1097,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_scan_atom") orelse
                 (Nm =:= "rt_b_bytes_find_html_special") orelse
                 (Nm =:= "rt_b_bytes_aes128_ecb_block") orelse
-                (Nm =:= "rt_b_bytes_hmac_sha1")) of
+                (Nm =:= "rt_b_bytes_hmac_sha1") orelse
+                (Nm =:= "rt_b_bytes_hmac_sha256_mac")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse
                     (Nm =:= "rt_b_bytes_write_file") orelse
@@ -1145,7 +1153,10 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_cdar") orelse
                         (Nm =:= "rt_b_char_code")) of
                         true -> 1;
-                        false -> case ((Nm =:= "rt_b_crc32c_str") orelse (Nm =:= "rt_b_crc32c_u8_vec")) of
+                        false -> case ((Nm =:= "rt_b_crc32c_str") orelse
+                            (Nm =:= "rt_b_crc32c_u8_vec") orelse
+                            (Nm =:= "rt_b_crc32_ieee_str") orelse
+                            (Nm =:= "rt_b_crc32_ieee_u8_vec")) of
                             true -> 4;
                             false -> -1
                         end

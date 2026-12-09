@@ -709,7 +709,9 @@ xa_rt_shani_needed_p(RtNames) ->
     ((not al_null(xa_sb_has_p("rt_w1d_sha256_block", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_w1d_sha_update", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_sha256_raw", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_hmac_sha256_raw", RtNames)))).
+        (not al_null(xa_sb_has_p("rt_hmac_sha256_raw", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", RtNames)))).
 
 %% Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 %% `rt-names` is the name -> t membership map of the kept runtime routines.

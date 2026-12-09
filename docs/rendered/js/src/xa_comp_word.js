@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -99,6 +99,10 @@ function xaWordBuiltinInfo(name) {
     return [1n, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"];
   } else if (al_equal(name, "bytes-hmac-sha1")) {
     return [2n, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"];
+  } else if (al_equal(name, "bytes-hmac-sha256-init")) {
+    return [1n, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init"];
+  } else if (al_equal(name, "bytes-hmac-sha256-mac")) {
+    return [2n, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac"];
   } else if (al_equal(name, "bytes-blake2b")) {
     return [3n, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"];
   } else if (al_equal(name, "bytes-blake2b-param")) {
@@ -125,6 +129,14 @@ function xaWordBuiltinInfo(name) {
     return [1n, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
   } else if (al_equal(name, "i64-clz")) {
     return [1n, "rt_b_i64_clz", "rt_clo_i64_clz"];
+  } else if (al_equal(name, "crc32-ieee-str")) {
+    return [4n, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
+  } else if (al_equal(name, "crc32-ieee-u8-vec")) {
+    return [4n, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
+  } else if (al_equal(name, "adler32-update")) {
+    return [4n, "rt_b_adler32_update", "rt_clo_adler32_update"];
+  } else if (al_equal(name, "adler32-combine")) {
+    return [3n, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
   } else {
     return null;
   }
@@ -239,6 +251,17 @@ function xaWordSha1P(hn, argc) {
   }
 }
 
+/** The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`. */
+function xaWordHmacKeyedP(hn, argc) {
+  if (al_equal(hn, "bytes-hmac-sha256-init")) {
+    return al_equal(argc, 1n);
+  } else if (al_equal(hn, "bytes-hmac-sha256-mac")) {
+    return al_equal(argc, 2n);
+  } else {
+    return null;
+  }
+}
+
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
  * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
@@ -288,8 +311,14 @@ function xaWordRetType(hn, argc) {
     return "str";
   } else if (al_truthy(xaWordSha1P(hn, argc))) {
     return "str";
+  } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
+    return "str";
   } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
     return "i64-vec";
+  } else if (((al_equal(argc, 4n) &&
+      al_truthy(xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) ||
+    (al_equal(argc, 3n) && al_equal(hn, "adler32-combine")))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -346,6 +375,8 @@ function xaWordArgType(hn, argc, idx) {
     }
   } else if (al_truthy(xaWordSha1P(hn, argc))) {
     return "str";
+  } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
+    return "str";
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
     if (al_equal(idx, 0n)) {
       return "i64-vec";
@@ -366,6 +397,26 @@ function xaWordArgType(hn, argc, idx) {
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "crc32-ieee-str"))) {
+    if (al_equal(idx, 1n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "crc32-ieee-u8-vec"))) {
+    if (al_equal(idx, 1n)) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "adler32-update"))) {
+    if (al_equal(idx, 1n)) {
+      return 0n;
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "adler32-combine"))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -430,6 +481,8 @@ function xaWordRtKind(rtn) {
     "rt_b_bytes_sha384",
     "rt_b_bytes_sha1",
     "rt_b_bytes_hmac_sha1",
+    "rt_b_bytes_hmac_sha256_init",
+    "rt_b_bytes_hmac_sha256_mac",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
     "rt_b_bytes_keccak_f1600_4x",
@@ -437,7 +490,15 @@ function xaWordRtKind(rtn) {
   ))) {
     return "string";
   } else if ((al_truthy(xaWordRtBitopP(rtn)) ||
-    al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")))) {
+    al_truthy(xaStrIn(
+      rtn,
+      "rt_b_bytes_xxh32",
+      "rt_b_bytes_xxh64_low",
+      "rt_b_crc32_ieee_str",
+      "rt_b_crc32_ieee_u8_vec",
+      "rt_b_adler32_update",
+      "rt_b_adler32_combine"
+    )))) {
     return "fix";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
     return "strbuf";
@@ -517,7 +578,14 @@ function xaWordRtNogcP(rtn) {
             "rt_aead_aes128_ecb_hw",
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2"
+            "rt_aead_chacha20_avx2",
+            "rt_media_hw_probe",
+            "rt_crc32_ieee_hw",
+            "rt_adler32_hw",
+            "rt_b_crc32_ieee_str",
+            "rt_b_crc32_ieee_u8_vec",
+            "rt_b_adler32_update",
+            "rt_b_adler32_combine"
           )
       )
     )
@@ -545,7 +613,8 @@ function xaWordRtArity2P(rtn) {
                   "rt_b_f64_vec_make",
                   "rt_b_vec_make",
                   "rt_b_bytes_aes128_ecb_block",
-                  "rt_b_bytes_hmac_sha1"
+                  "rt_b_bytes_hmac_sha1",
+                  "rt_b_bytes_hmac_sha256_mac"
                 ),
                 () => (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"))
               )
@@ -585,9 +654,11 @@ function xaWordRtArity1P(rtn) {
             "rt_b_bytes_sha512",
             "rt_b_bytes_sha384",
             "rt_b_bytes_sha1",
+            "rt_b_bytes_hmac_sha256_init",
             "rt_sha512_hw_probe",
             "rt_b_bytes_keccak_f1600_4x",
-            "rt_pqc_hw_probe"
+            "rt_pqc_hw_probe",
+            "rt_media_hw_probe"
           )
       )
     )
@@ -610,9 +681,18 @@ function xaWordNttRtP(rtn) {
   );
 }
 
-/** Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b. */
+/**
+ * Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+ * Adler-32 combine, and the IEEE CRC-32 HW leaf.
+ */
 function xaWordRtArity3P(rtn) {
-  return xaStrIn(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b");
+  return xaStrIn(
+    rtn,
+    "rt_b_bytes_keccak_absorb",
+    "rt_b_bytes_blake2b",
+    "rt_b_adler32_combine",
+    "rt_crc32_ieee_hw"
+  );
 }
 
 /** Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b. */
@@ -622,7 +702,7 @@ function xaWordRtArity5P(rtn) {
 
 /**
  * Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
- * Keccak sponge, the NTT and the SHA-512 hardware compressor.
+ * Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
  */
 function xaWordRtArity4P(rtn) {
   return xaStrIn(
@@ -649,7 +729,11 @@ function xaWordRtArity4P(rtn) {
     "rt_b_i64_vec_pqmul",
     "rt_fbip_i64_vec_pqmul",
     "rt_b_i64_vec_ecc",
-    "rt_fbip_i64_vec_ecc"
+    "rt_fbip_i64_vec_ecc",
+    "rt_b_crc32_ieee_str",
+    "rt_b_crc32_ieee_u8_vec",
+    "rt_b_adler32_update",
+    "rt_adler32_hw"
   );
 }
 
@@ -677,7 +761,13 @@ function xaWordAbiSelftest() {
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b", 3n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_sha1", 1n)) &&
-    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2n)))) {
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_adler32_update", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_adler32_combine", 3n)))) {
     return true;
   } else {
     throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
