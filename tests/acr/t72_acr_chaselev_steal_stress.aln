@@ -1,0 +1,438 @@
+;;; tests/acr/t72_acr_chaselev_steal_stress.aln -- Hostile multi-core Split Chase-Lev work-stealing torture suite:
+;;; 1-element t == split - 1 pop-vs-steal races with live affine !u8-vec duplicate detection, 100k overflow spills
+;;; (> 390x ring capacity), rapid park/wake Dekker sleeper cycles, concurrent kill/preempt storms, green-spawner
+;;; K=4/K=8 CPU work-stealing scaling (Repro A), and non-preemptible driver wake latency (Repro C) across W=1..16.
+
+(import acr_supervisor :as sup)
+
+;; Fail loudly with label when condition ok is false.
+(def- assert-true ((ok any) (label str)) -> bool !io
+  (if ok t (error (cat "t72_acr_chaselev_steal_stress FAIL: " label))))
+
+;; Parse a positive base-10 integer from str s starting at i, returning -1 on invalid characters.
+(def- parse-pos-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        -1))))
+
+;; Find the next NUL byte in s starting at i.
+(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 0)) i (env-nul-at s (fx+ i 1) n)))
+
+;; Scan NUL-separated /proc/self/environ entries for prefix pfx ("KEY=").
+(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let ((e (env-nul-at env i n))
+          (plen (len pfx)))
+      (if (and (fx>= (fx- e i) plen) (string-eq-at env i pfx))
+        (sub env (fx+ i plen) e)
+        (env-scan env pfx (fx+ e 1) n)))))
+
+;; Look up environment variable name from /proc/self/environ.
+(def- env-get ((name str)) -> (? str) !fs-ro
+  (let ((env (read-file "/proc/self/environ")))
+    (env-scan env (cat name "=") 0 (len env))))
+
+;; Return a positive integer override from environment variable name, or fallback when unset/invalid.
+(def- env-i64 ((name str) (fallback i64)) -> i64 !fs-ro
+  (let ((v (env-get name)))
+    (if (or (null v) (fx= (len v) 0))
+      fallback
+      (let ((n (parse-pos-loop v 0 (len v) 0)))
+        (if (fx<= n 0) fallback n)))))
+
+;; Confirm affine !u8-vec put threading persists updates so Phase 1 and Phase 2 duplicate traps are live.
+(def- verify-seen-live () -> bool !io
+  (let* (((v0 !u8-vec) (u8-vec-make 4 0))
+         ((v1 !u8-vec) (put v0 2 1)))
+    (assert-true (and (fx= (at v1 2) 1) (fx= (at v1 0) 0) (fx= (at v1 3) 0))
+                 "affine !u8-vec duplicate bitmap did not persist update")))
+
+;; Deterministic CPU spin loop forcing reduction slices and creating real steal opportunities.
+(def- spin-work ((iters i64) (acc i64)) -> i64
+  (if (fx<= iters 0)
+    acc
+    (spin-work (fx- iters 1) (fxxor (fx+ acc iters) (fxshr acc 3)))))
+
+;; Phase 1 worker: burn CPU work long enough to trigger peer work-stealing, then reply with unique token id.
+(def- p1-race-worker ((parent pid) (id i64) (work i64)) -> i64 (!actors)
+  (let ((w (spin-work work id)))
+    (send parent (fx+ id (fx* 0 w)))
+    id))
+
+;; Spawn a wave of k race workers numbered base..base+k-1.
+(def- p1-spawn-wave ((parent pid) (base i64) (k i64) (work i64)) -> bool (!actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn p1-race-worker (list parent base work))
+      (p1-spawn-wave parent (fx+ base 1) (fx- k 1) work))))
+
+;; Receive k replies in [base..base+k-1], threading affine !u8-vec seen in-place to trap ANY duplicate execution.
+(def- p1-collect-exact ((rem i64) (base i64) (k i64) (seen !u8-vec) (acc i64)) -> i64 (!actors !io)
+  (if (fx<= rem 0)
+    acc
+    (let ((r (recv-timeout 20000)))
+      (assert-true (pairp r) "p1 timeout waiting for race worker (lost actor or wakeup)")
+      (let* ((id (cdr r))
+             (idx (fx- id base)))
+        (assert-true (and (fx>= idx 0) (fx< idx k)) "p1 reply id out of wave range")
+        (assert-true (fx= (at seen idx) 0) "p1 DUPLICATE actor execution detected in Chase-Lev race")
+        (p1-collect-exact (fx- rem 1) base k (put seen idx 1) (fx+ acc id))))))
+
+;; Choose wave size hammering 1-element t == split - 1 races and split boundaries (1, 2, 3, 8, 9, 16, 17, 24).
+(def- p1-wave-size ((r i64)) -> i64
+  (let ((m (fxand r 7)))
+    (cond
+      ((fx= m 0) 1)
+      ((fx= m 1) 2)
+      ((fx= m 2) 3)
+      ((fx= m 3) 8)
+      ((fx= m 4) 9)
+      ((fx= m 5) 16)
+      ((fx= m 6) 17)
+      (t 24))))
+
+;; Tail loop for Phase 1 race waves verifying exact-once execution and zero stray duplicate replies.
+(def- p1-loop ((r i64) (rounds i64) (next-id i64) (total-actors i64)) -> i64 (!actors !io)
+  (if (fx>= r rounds)
+    total-actors
+    (let* ((k (p1-wave-size r))
+           (work (if (fx= (fxand r 3) 0) 4000 350))
+           ((seen !u8-vec) (u8-vec-make k 0))
+           (me (self)))
+      (p1-spawn-wave me next-id k work)
+      (let* ((got-sum (p1-collect-exact k next-id k seen 0))
+             (exp-sum (fx/ (fx* k (fx+ (fx* 2 next-id) (fx- k 1))) 2)))
+        (assert-true (fx= got-sum exp-sum) "p1 wave checksum mismatch")
+        (let ((extra (recv-timeout 0)))
+          (assert-true (null extra) "p1 unexpected extra/duplicate message after wave"))
+        (p1-loop (fx+ r 1) rounds (fx+ next-id k) (fx+ total-actors k))))))
+
+;; Run Phase 1 across rounds waves with varying CPU spin work, verifying zero drops and zero duplicate executions.
+(def- p1-driver ((parent pid) (rounds i64)) -> i64 (!actors !io)
+  (let ((tot (p1-loop 0 rounds 1 0)))
+    (send parent tot)
+    tot))
+
+;; Phase 2 overflow worker: reply with unique id 1..N after crossing the 256-slot deque capacity (> 390x spill).
+(def- p2-ovf-worker ((parent pid) (id i64)) -> i64 (!actors)
+  (send parent id)
+  id)
+
+;; Spawn n Phase 2 overflow workers back-to-back without yielding to force deep overflow FIFO spill + batch drains.
+(def- p2-spawn-burst ((parent pid) (i i64) (n i64)) -> bool (!actors)
+  (if (fx> i n)
+    t
+    (progn
+      (spawn p2-ovf-worker (list parent i))
+      (p2-spawn-burst parent (fx+ i 1) n))))
+
+;; Collect all n unique ids 1..n in Phase 2 using an O(1) in-place affine !u8-vec bitmap to trap any duplicate.
+(def- p2-collect-burst ((rem i64) (n i64) (seen !u8-vec) (acc i64)) -> i64 (!actors !io)
+  (if (fx<= rem 0)
+    acc
+    (let ((r (recv-timeout 60000)))
+      (assert-true (pairp r) "p2 timeout draining 100k overflow spill")
+      (let* ((id (cdr r))
+             (idx (fx- id 1)))
+        (assert-true (and (fx>= idx 0) (fx< idx n)) "p2 id out of bounds")
+        (assert-true (fx= (at seen idx) 0) "p2 DUPLICATE execution in overflow spill")
+        (p2-collect-burst (fx- rem 1) n (put seen idx 1) (fx+ acc id))))))
+
+;; Run Phase 2 from a green driver actor so owner push + overflow spill + batch drains + stealing run concurrently.
+(def- p2-driver ((parent pid) (n i64)) -> i64 (!actors !io)
+  (let ((me (self))
+        ((seen !u8-vec) (u8-vec-make n 0)))
+    (p2-spawn-burst me 1 n)
+    (let* ((got (p2-collect-burst n n seen 0))
+           (exp (fx/ (fx* n (fx+ n 1)) 2)))
+      (assert-true (fx= got exp) "p2 overflow burst checksum mismatch")
+      (let ((extra (recv-timeout 0)))
+        (assert-true (null extra) "p2 stray duplicate message after burst"))
+      (send parent got)
+      got)))
+
+;; Tail loop for Phase 3 parked worker echoing token + 1 until 'stop arrives.
+(def- p3-worker-loop ((parent pid) (cnt i64)) -> i64 (!actors)
+  (let ((m (recv)))
+    (if (eq m 'stop)
+      (progn (send parent (cons 'done cnt)) cnt)
+      (progn
+        (send parent (fx+ m 1))
+        (p3-worker-loop parent (fx+ cnt 1))))))
+
+;; Phase 3 park/wake worker: park on recv, then echo token + 1 back to driver (tests Dekker idle-sleeper wakeup).
+(def- p3-park-worker ((parent pid)) -> i64 (!actors)
+  (p3-worker-loop parent 0))
+
+;; Spawn k Phase 3 parked workers.
+(def- p3-spawn-pool ((parent pid) (k i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx<= k 0)
+    acc
+    (p3-spawn-pool parent (fx- k 1) (cons (spawn p3-park-worker (list parent)) acc))))
+
+;; Send one token to each pid in ps.
+(def- p3-send-all ((ps (list pid)) (tok i64)) -> bool (!actors)
+  (if (null ps)
+    t
+    (progn
+      (send (car ps) tok)
+      (p3-send-all (cdr ps) (fx+ tok 1)))))
+
+;; Collect k numeric replies with bounded timeout (catches any lost Dekker wakeup).
+(def- p3-collect-all ((k i64) (acc i64)) -> i64 (!actors !io)
+  (if (fx<= k 0)
+    acc
+    (let ((r (recv-timeout 15000)))
+      (assert-true (pairp r) "p3 lost wakeup waiting on park/wake pool")
+      (p3-collect-all (fx- k 1) (fx+ acc (cdr r))))))
+
+;; Send 'stop to every worker in ps.
+(def- p3-send-stop ((ps (list pid))) -> bool (!actors)
+  (if (null ps)
+    t
+    (progn
+      (send (car ps) 'stop)
+      (p3-send-stop (cdr ps)))))
+
+;; Wait for rem 'done replies confirming each worker processed exactly rounds tokens.
+(def- p3-wait-done ((rem i64) (rounds i64)) -> bool (!actors !io)
+  (if (fx<= rem 0)
+    t
+    (let ((r (recv-timeout 15000)))
+      (assert-true (and (pairp r) (pairp (cdr r)) (eq (car (cdr r)) 'done)
+                        (fx= (cdr (cdr r)) rounds))
+                   "p3 worker exit count mismatch")
+      (p3-wait-done (fx- rem 1) rounds))))
+
+;; Tail loop for Phase 3 rapid park/wake rounds with periodic 1 ms gaps exercising unbounded idle sleep.
+(def- p3-loop ((ps (list pid)) (k i64) (r i64) (rounds i64) (acc i64)) -> i64 (!actors !io)
+  (if (fx>= r rounds)
+    acc
+    (progn
+      (if (fx= (fxand r 63) 0) (recv-timeout 1) nil)
+      (p3-send-all ps (fx+ 1 (fx* r k)))
+      (let* ((s (p3-collect-all k 0))
+             (base (fx+ 2 (fx* r k)))
+             (exp (fx/ (fx* k (fx+ (fx* 2 base) (fx- k 1))) 2)))
+        (assert-true (fx= s exp) "p3 round sum mismatch")
+        (p3-loop ps k (fx+ r 1) rounds (fx+ acc s))))))
+
+;; Run Phase 3 rapid park/wake cycles with periodic brief sleeps so workers cycle through idle sleep and wakeup.
+(def- p3-driver ((parent pid) (rounds i64)) -> i64 (!actors !io)
+  (let* ((me (self))
+         (k 8)
+         (ps (p3-spawn-pool me k nil))
+         (tot (p3-loop ps k 0 rounds 0)))
+    (p3-send-stop ps)
+    (p3-wait-done k rounds)
+    (send parent tot)
+    tot))
+
+;; Phase 4 preempt/kill worker: heavy CPU loop triggering YIELD_PREEMPT (publishes CL_SPLIT = CL_BOT) while racing kills.
+(def- p4-cpu-worker ((iters i64)) -> i64 (!actors)
+  (spin-work iters 17))
+
+;; Spawn and monitor k Phase 4 workers, returning their pids.
+(def- p4-spawn-mon ((k i64) (iters i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx<= k 0)
+    acc
+    (let ((p (spawn p4-cpu-worker (list iters))))
+      (monitor p)
+      (p4-spawn-mon (fx- k 1) iters (cons p acc)))))
+
+;; Kill every even-indexed pid in ps concurrently while odd-indexed pids finish normally or get stolen.
+(def- p4-kill-half ((ps (list pid)) (idx i64)) -> i64 (!actors)
+  (if (null ps)
+    0
+    (let ((killed (if (fx= (fxand idx 1) 0) (progn (sup/exit-actor (car ps) 'kill) 1) 0)))
+      (fx+ killed (p4-kill-half (cdr ps) (fx+ idx 1))))))
+
+;; Wait for exactly rem 'down notifications across both killed and normally-exiting workers.
+(def- p4-wait-downs ((rem i64)) -> i64 (!actors !io)
+  (if (fx<= rem 0)
+    0
+    (let ((r (recv-timeout 20000)))
+      (assert-true (and (pairp r) (pairp (cdr r)) (eq (car (cdr r)) 'down))
+                   "p4 missing down notice under concurrent kill + steal + preempt")
+      (fx+ 1 (p4-wait-downs (fx- rem 1))))))
+
+;; Tail loop for Phase 4 concurrent kill + YIELD_PREEMPT + Chase-Lev stealing rounds.
+(def- p4-loop ((r i64) (rounds i64) (downs i64)) -> i64 (!actors !io)
+  (if (fx>= r rounds)
+    downs
+    (let ((ps (p4-spawn-mon 24 8000 nil)))
+      (p4-kill-half ps 0)
+      (let ((d (p4-wait-downs 24)))
+        (assert-true (fx= d 24) "p4 down count mismatch")
+        (p4-loop (fx+ r 1) rounds (fx+ downs d))))))
+
+;; Run Phase 4 concurrent kill + YIELD_PREEMPT + Chase-Lev stealing rounds.
+(def- p4-driver ((parent pid) (rounds i64)) -> i64 (!actors !io)
+  (let ((tot (p4-loop 0 rounds 0)))
+    (send parent tot)
+    tot))
+
+;; Phase 5 (Repro A) child: run heavy CPU spin loop and report id back to green spawner.
+(def- p5-spin-child ((parent pid) (id i64) (iters i64)) -> i64 (!actors)
+  (let ((w (spin-work iters id)))
+    (send parent (fx+ id (fx* 0 w)))
+    id))
+
+;; Spawn k Phase 5 CPU children from inside a green actor (all land on cur_w before stealing).
+(def- p5-spawn-k ((parent pid) (i i64) (k i64) (iters i64)) -> bool (!actors)
+  (if (fx> i k)
+    t
+    (progn
+      (spawn p5-spin-child (list parent i iters))
+      (p5-spawn-k parent (fx+ i 1) k iters))))
+
+;; Collect k replies in Phase 5 and return their sum.
+(def- p5-collect-k ((rem i64) (acc i64)) -> i64 (!actors !io)
+  (if (fx<= rem 0)
+    acc
+    (let ((r (recv-timeout 30000)))
+      (assert-true (pairp r) "p5 timeout waiting for green-spawned CPU child")
+      (p5-collect-k (fx- rem 1) (fx+ acc (cdr r))))))
+
+;; Time a single green-spawned wave of k CPU children, verifying exact 1..k checksum, returning elapsed ns.
+(def- p5-run-wave ((k i64) (iters i64)) -> i64 (!actors !io)
+  (let* ((me (self))
+         (t0 (sys-time-ns)))
+    (p5-spawn-k me 1 k iters)
+    (let* ((got (p5-collect-k k 0))
+           (t1 (sys-time-ns))
+           (exp (fx/ (fx* k (fx+ k 1)) 2)))
+      (assert-true (fx= got exp) "p5 CPU fanout checksum mismatch")
+      (if (> t1 t0) (- t1 t0) 1))))
+
+;; Phase 5 green driver (Repro A): verify K=4 (W>=4) and K=8 (W>=8) green-spawned CPU children scale across cores.
+(def- p5-driver ((parent pid) (workers i64) (iters i64)) -> i64 (!actors !io)
+  (let* ((t1 (p5-run-wave 1 iters))
+         (t4 (p5-run-wave 4 iters))
+         (t8 (if (fx>= workers 8) (p5-run-wave 8 iters) 0)))
+    (if (fx>= workers 4)
+      (assert-true (<= (* t4 2) (* 4 t1))
+                   (cat "p5 K=4 scaling regression (t1_ms=" (str (/ t1 1000000))
+                        " t4_ms=" (str (/ t4 1000000)) ")"))
+      nil)
+    (if (fx>= workers 8)
+      (assert-true (<= (* t8 3) (* 8 t1))
+                   (cat "p5 K=8 scaling regression (t1_ms=" (str (/ t1 1000000))
+                        " t8_ms=" (str (/ t8 1000000)) ")"))
+      nil)
+    (let ((res (list (/ t1 1000000) (/ t4 1000000) (/ t8 1000000))))
+      (send parent res)
+      (/ t4 1000000))))
+
+;; Build a byte buffer of size 16 * 2^steps by repeated self-concatenation for Phase 6 sha256 burn.
+(def- make-blob ((s str) (steps i64)) -> str
+  (if (fx<= steps 0) s (make-blob (cat s s) (fx- steps 1))))
+
+;; Run reps consecutive non-preemptible sha256 calls over blob, returning final digest length.
+(def- burn-sha256 ((blob str) (reps i64) (acc i64)) -> i64
+  (if (fx<= reps 0)
+    acc
+    (burn-sha256 blob (fx- reps 1) (fx+ acc (len (sha256 blob))))))
+
+;; Phase 6 (Repro C) parked actor: signal readiness, wait for 'go, then immediately timestamp wakeup and reply.
+(def- p6-wake-target ((parent pid)) -> i64 (!actors !io)
+  (send parent 'ready)
+  (let ((_g (recv))
+        (ts (sys-time-ns)))
+    (send parent ts)
+    ts))
+
+;; Wait for rem 'ready handshakes from Phase 6 parked targets.
+(def- p6-wait-ready ((rem i64)) -> bool (!actors !io)
+  (if (fx<= rem 0)
+    t
+    (let ((r (recv-timeout 15000)))
+      (assert-true (and (pairp r) (eq (cdr r) 'ready)) "p6 target ready handshake failed")
+      (p6-wait-ready (fx- rem 1)))))
+
+;; Collect rem wakeup timestamps and return max wakeup latency in ms relative to t0.
+(def- p6-max-wake-ms ((rem i64) (t0 i64) (max-ms i64)) -> i64 (!actors !io)
+  (if (fx<= rem 0)
+    max-ms
+    (let ((r (recv-timeout 20000)))
+      (assert-true (pairp r) "p6 woken target timed out")
+      (let* ((ts (cdr r))
+             (ms (if (> ts t0) (/ (- ts t0) 1000000) 0)))
+        (p6-max-wake-ms (fx- rem 1) t0 (if (> ms max-ms) ms max-ms))))))
+
+;; Phase 6 green driver (Repro C): wake 3 parked targets on own worker then run non-preemptible sha256 burn.
+(def- p6-driver ((parent pid) (workers i64) (burn-reps i64)) -> i64 (!actors !io)
+  (let* ((me (self))
+         (a1 (spawn p6-wake-target (list me)))
+         (a2 (spawn p6-wake-target (list me)))
+         (a3 (spawn p6-wake-target (list me)))
+         (_rdy (p6-wait-ready 3))
+         (blob (make-blob "0123456789abcdef" 18))
+         (_settle (recv-timeout 2))
+         (t0 (sys-time-ns)))
+    (send a1 'go)
+    (send a2 'go)
+    (send a3 'go)
+    (let* ((_dig (burn-sha256 blob burn-reps 0))
+           (t1 (sys-time-ns))
+           (burn-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 1))
+           (max-lat (p6-max-wake-ms 3 t0 0)))
+      (if (and (fx>= workers 2) (fx>= burn-ms 40))
+        (assert-true (and (< (* max-lat 2) burn-ms) (< max-lat 80))
+                     (cat "p6 Repro C woken actors stranded behind non-preemptible driver (max_lat_ms="
+                          (str max-lat) " burn_ms=" (str burn-ms) ")"))
+        nil)
+      (send parent (cons max-lat burn-ms))
+      max-lat)))
+
+;; Entry point: execute all six Split Chase-Lev torture, scaling, and wake-latency phases.
+(def run-t72 () -> i64 (!actors !io !fs-ro)
+  (verify-seen-live)
+  (let* ((races (env-i64 "T72_RACES" 400))
+         (ovf-n (env-i64 "T72_OVERFLOW_N" 100000))
+         (park-r (env-i64 "T72_PARK_ROUNDS" 400))
+         (kill-r (env-i64 "T72_KILL_ROUNDS" 80))
+         (workers (env-i64 "ALIEN_ACR_WORKERS" 4))
+         (scale-iters (env-i64 "T72_SCALE_ITERS" 15000000))
+         (burn-reps (env-i64 "T72_BURN_REPS" 40))
+         (me (self)))
+    (spawn p1-driver (list me races))
+    (let ((r1 (recv-timeout 60000)))
+      (assert-true (pairp r1) "p1 driver timed out")
+      (let ((p1-tot (cdr r1)))
+        (spawn p2-driver (list me ovf-n))
+        (let ((r2 (recv-timeout 90000)))
+          (assert-true (pairp r2) "p2 driver timed out")
+          (let ((p2-sum (cdr r2)))
+            (spawn p3-driver (list me park-r))
+            (let ((r3 (recv-timeout 60000)))
+              (assert-true (pairp r3) "p3 driver timed out")
+              (let ((p3-sum (cdr r3)))
+                (spawn p4-driver (list me kill-r))
+                (let ((r4 (recv-timeout 60000)))
+                  (assert-true (pairp r4) "p4 driver timed out")
+                  (let ((p4-downs (cdr r4)))
+                    (spawn p5-driver (list me workers scale-iters))
+                    (let ((r5 (recv-timeout 60000)))
+                      (assert-true (pairp r5) "p5 scaling driver timed out")
+                      (let ((p5-ms (cdr r5)))
+                        (spawn p6-driver (list me workers burn-reps))
+                        (let ((r6 (recv-timeout 60000)))
+                          (assert-true (pairp r6) "p6 wake-latency driver timed out")
+                          (let ((p6-res (cdr r6)))
+                            (print (cat "PASS t72_acr_chaselev_steal_stress: races=" (str races)
+                                        " p1_actors=" (str p1-tot) " ovf_n=" (str ovf-n)
+                                        " ovf_sum=" (str p2-sum) " park_rounds=" (str park-r)
+                                        " park_sum=" (str p3-sum) " kill_downs=" (str p4-downs)
+                                        " p5_t1_t4_t8_ms=" (str (nth 0 p5-ms)) "/" (str (nth 1 p5-ms))
+                                        "/" (str (nth 2 p5-ms))
+                                        " p6_wake_burn_ms=" (str (car p6-res)) "/" (str (cdr p6-res))))
+                            0))))))))))))))
+
+(run-t72)
