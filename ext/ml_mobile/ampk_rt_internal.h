@@ -115,6 +115,7 @@ struct ampk_model {
     const ampk_tier *tier;
     void *pool;
     ampk_par_run_fn par_run;
+    void (*record_sp)(void *pool, uint32_t tid, uintptr_t leaf_addr);
     /* Program slice for STEP (first_op, op_count). */
     uint32_t step_first_op;
     uint32_t step_op_count;
@@ -177,6 +178,7 @@ size_t ampk_pool_struct_bytes(uint32_t eff_threads);
 int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disable_pinning, uint32_t *out_stack_used);
 int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx);
 void ampk_pool_destroy(void *pool);
+void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr);
 uint32_t ampk_pool_max_stack_used(const void *pool);
 
 /* Test hooks for deterministic admission & stack-depth testing (implemented in ampk_open.c). */

@@ -1058,6 +1058,7 @@
   (append (wasm-kernel-exports)
           (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan"
                 "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
+                "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
                 "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode"
                 "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
