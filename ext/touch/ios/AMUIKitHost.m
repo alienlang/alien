@@ -219,7 +219,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) AmIosHost *alienHost;
 @property(nonatomic) uint32_t uiProfile;
 @property(nonatomic, strong) UIView *rootNodeView;
-@property(nonatomic, strong) NSMutableArray<UIView *> *modalViews;
+@property(nonatomic, strong) NSMutableArray *modalViews;
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *modalScreenIds;
 @property(nonatomic, strong)
     NSMutableArray<AMUIKitSheetController *> *presentedSheets;
@@ -257,6 +257,7 @@ static UIFontWeight weight(int32_t w) {
 - (int)sendViewportRequestReset:(BOOL)reset;
 - (void)retryPendingScrollForNode:(AMUIKitNode *)node;
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender;
+- (void)stopAnimDisplayLink;
 - (void)gestureDoubleTap:(UITapGestureRecognizer *)g;
 - (void)gesturePinch:(UIPinchGestureRecognizer *)g;
 - (void)gesturePan:(UIPanGestureRecognizer *)g;
@@ -426,6 +427,10 @@ static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n,
 static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGAffineTransform target = am_uikit_build_transform(
       n.translateXQ4, n.translateYQ4, n.rotateQ4, n.scaleQ8);
+  if (n.view.layer.animationKeys.count == 0 &&
+      CGAffineTransformEqualToTransform(n.view.transform, target)) {
+    return;
+  }
   applyVisualProps(vc, n, ^{ n.view.transform = target; }, NO);
 }
 
@@ -434,6 +439,12 @@ static int ui_reset(void *c) {
   BOOL wasSuppressed = v.suppressCallbacks;
   v.suppressCallbacks = YES;
   v.suppressAnimations = YES;
+  [v stopAnimDisplayLink];
+  am_anim_init(&v->_animEngine);
+  v->_animHeroMask = 0ULL;
+  for (uint32_t s = 0U; s < AM_ANIM_MAX_SLOTS; ++s) {
+    v->_animSlotHandles[s] = AM_ANIM_INVALID_HANDLE;
+  }
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) {
     if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
@@ -443,8 +454,9 @@ static int ui_reset(void *c) {
     if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
   }
   [v.presentedSheets removeAllObjects];
-  for (UIView *overlay in v.modalViews)
-    [overlay removeFromSuperview];
+  for (id overlay in v.modalViews) {
+    if ([overlay isKindOfClass:UIView.class]) [(UIView *)overlay removeFromSuperview];
+  }
   node_map_clear(&v->_nodes);
   [v.modalViews removeAllObjects];
   [v.modalScreenIds removeAllObjects];
@@ -820,8 +832,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (vc.suppressAnimations || vc.themeSwitching ||
         am_ios_host_is_bulk_update(vc.alienHost) ||
         !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
-      v.alpha = alpha;
-    } else {
+      if (v.layer.animationKeys.count != 0 || v.alpha != alpha) v.alpha = alpha;
+    } else if (v.layer.animationKeys.count != 0 || v.alpha != alpha) {
       applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
     }
     break;
@@ -1884,9 +1896,10 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender {
   NSCAssert([NSThread isMainThread], @"Alien dismissal off main thread");
   uint32_t depth = sender.resultingDepth;
-  if (depth < _modalScreenIds.count &&
+  if (depth < _modalScreenIds.count && depth < _modalViews.count &&
       _modalScreenIds[depth].unsignedIntValue == sender.screenId &&
-      [sender isDescendantOfView:_modalViews[depth]]) {
+      [_modalViews[depth] isKindOfClass:UIView.class] &&
+      [sender isDescendantOfView:(UIView *)_modalViews[depth]]) {
     (void)am_ios_host_send_dismiss_modal(_alienHost, am_ios_host_view_epoch(_alienHost), depth, 0);
     [self dispatchCommittedEffects];
   }

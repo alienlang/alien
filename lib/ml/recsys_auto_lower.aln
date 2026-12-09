@@ -1,0 +1,596 @@
+;;; lib/ml/recsys_auto_lower.aln -- Pure autograd DAG matchers for 1-pass 16-bit (Swish-)LayerNorm backward.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Detects LayerNorm backward (dx, optional dw, optional db)
+;;; and fused Swish-LayerNorm backward (silu_bwd(ln_bwd(...))) produced by ml.autograd over
+;;; ops/t-layernorm (bf16 / f16, cols in {128, 256, 384, 512}) and prepares launch specs for
+;;; ml.cuda_ln_bwd_warp Stage 1 (alien_pk_[swish_]ln_bwd_w32_<dt>_c<cols>) + Stage 2 (alien_pk_dwdb_s2).
+;;; Multi-consumer safety: pre-SiLU fusion only triggers when both u = silu(x) and dx_ln are
+;;; single-consumer internal nodes (never graph outputs and never shared with another branch).
+
+(module ml.recsys_auto_lower
+  (import ml.tensor :as ten)
+  (import ml.cuda_ln_bwd_warp :as lbw)
+  (import ml.exec_wire :as ew)
+  (export LnBwdPkMatch make-lnbwdpkmatch lnbwdpkmatch-p
+          lnbwdpkmatch-dx lnbwdpkmatch-dw lnbwdpkmatch-db
+          lnbwdpkmatch-dy lnbwdpkmatch-x lnbwdpkmatch-w
+          lnbwdpkmatch-dt lnbwdpkmatch-eps lnbwdpkmatch-rows lnbwdpkmatch-cols lnbwdpkmatch-pre-silu
+          ln-bwd-pk-match-dx ln-bwd-pk-groups
+          ln-bwd-pk-splits
+          ln-bwd-pk-s1-key ln-bwd-pk-s1-ptx ln-bwd-pk-s1-grid ln-bwd-pk-s1-args
+          ln-bwd-pk-s2-key ln-bwd-pk-s2-ptx ln-bwd-pk-s2-grid ln-bwd-pk-s2-args)
+
+  ;; One 16-bit (bf16 / f16) 1-pass LayerNorm or Swish-LayerNorm backward match (dx + optional dw, db).
+  (struct LnBwdPkMatch
+    (dx ten/Tensor)
+    (dw any)
+    (db any)
+    (dy ten/Tensor)
+    (x ten/Tensor)
+    (w ten/Tensor)
+    (dt sym)
+    (eps f64)
+    (rows i64)
+    (cols i64)
+    (pre-silu bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small DAG inspection helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Op symbol of a lazy op node, or nil.
+  (def- node-op ((tn ten/Tensor)) -> any
+    (let ((nd (ten/tensor-node tn)))
+      (if (and (pairp nd) (eq (car nd) 'op)) (cadr nd) nil)))
+
+  ;; Input list of an op node.
+  (def- node-ins ((tn ten/Tensor)) -> (list ten/Tensor)
+    (at (ten/tensor-node tn) 2))
+
+  ;; Attribute list of an op node.
+  (def- node-attrs ((tn ten/Tensor)) -> any
+    (at (ten/tensor-node tn) 3))
+
+  ;; Last element of a non-empty list.
+  (def- last-of ((xs (list any))) -> any
+    (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; Product of a list of integers.
+  (def- prod ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod (cdr xs) (fx* acc (car xs)))))
+
+  ;; True when dt is bf16 or f16.
+  (def- half-dt-p ((dt any)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when dt is f32 or f64 (accumulation dtype of t-layernorm).
+  (def- acc-dt-p ((dt any)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64)))
+
+  ;; Binary op inputs (p . q) when tn has op, else nil.
+  (def- bin ((tn ten/Tensor) (op sym)) -> any
+    (if (and (eq (node-op tn) op) (fx= (length (node-ins tn)) 2))
+      (cons (car (node-ins tn)) (cadr (node-ins tn)))
+      nil))
+
+  ;; True when x is an un-memoized lazy op with exactly n consumers and 0 graph outputs.
+  (def- inner-n-p ((x ten/Tensor) (n i64) (ctx any) (memo any)) -> bool
+    (let ((id (ten/tensor-id x)))
+      (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
+           (fx= (map-get-or (car ctx) id 0) n) (fx= (map-get-or (cdr ctx) id 0) 0))))
+
+  ;; Unwraps cast(f32|f64, src) when src has 16-bit dtype dt (or any 16-bit if dt is nil), else nil.
+  (def- unwrap-half-cast ((tn ten/Tensor) (dt any)) -> any
+    (if (and (eq (node-op tn) 'cast) (acc-dt-p (ten/tensor-dtype tn)))
+      (let* ((x (car (node-ins tn))) (xdt (ten/tensor-dtype x)))
+        (if (and (half-dt-p xdt) (or (null dt) (eq xdt dt))) x nil))
+      nil))
+
+  ;; Value of a scalar float fill (behind expand views), or nil.
+  (def- fill-val ((tn ten/Tensor)) -> any
+    (let ((op (node-op tn)))
+      (cond
+        ((and (eq op 'fill) (fx= (ten/tensor-numel tn) 1) (f64p (car (node-attrs tn))))
+         (car (node-attrs tn)))
+        ((eq op 'expand) (fill-val (car (node-ins tn))))
+        (t nil))))
+
+  ;; Rounds an f64 through f32.
+  (def- f32-round ((v f64)) -> f64
+    (f32-vec-ref (f32-vec-from-list (list v)) 0))
+
+  ;; True when constant v equals 1 / cols in f64 or f32.
+  (def- inv-cols-p ((v any) (cols i64)) -> bool
+    (and (f64p v)
+         (or (f64= v (f64/ 1.0 (f64 cols)))
+             (f64= (f64 (f32-round v)) (f64 (f32-round (f64/ 1.0 (f64 cols))))))))
+
+  ;; True when constant v equals cols.
+  (def- eq-cols-p ((v any) (cols i64)) -> bool
+    (and (f64p v) (f64= v (f64 cols))))
+
+  ;; Unwraps expand(s) where s has last dim 1 and same rank as e, else nil.
+  (def- unwrap-col-exp ((e ten/Tensor)) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((s (car (node-ins e))) (sh (ten/tensor-shape s)))
+        (if (and (pairp sh) (fx= (last-of sh) 1) (fx= (length sh) (length (ten/tensor-shape e))))
+          s nil))
+      nil))
+
+  ;; Unwraps expand(cast(acc-dt, w)) where w has dtype dt and shape [cols], else nil.
+  (def- unwrap-row-w ((e ten/Tensor) (cols i64) (dt sym)) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((s (unwrap-half-cast (car (node-ins e)) dt))
+             (sh (if (null s) nil (ten/tensor-shape s))))
+        (if (and (not (null s)) (pairp sh) (fx= (last-of sh) cols) (fx= (prod sh 1) cols))
+          s nil))
+      nil))
+
+  ;; Matches mean(y, last-axis, keepdim=t) as div(sum(y), cols) or mul(sum(y), 1/cols), returning y or nil.
+  (def- match-row-mean ((m ten/Tensor) (cols i64)) -> any
+    (let* ((pqm (bin m 'mul))
+           (pqd (if (null pqm) (bin m 'div) nil))
+           (pq (if (null pqm) pqd pqm))
+           (is-div (null pqm))
+           (s (if (null pq) nil (car pq)))
+           (c (if (null pq) nil (cdr pq)))
+           (fv (if (null c) nil (fill-val c))))
+      (if (and (not (null s)) (eq (node-op s) 'sum)
+               (if is-div (eq-cols-p fv cols) (inv-cols-p fv cols))
+               (fx= (last-of (ten/tensor-shape s)) 1)
+               (equal (car (node-attrs s)) (fx- (length (ten/tensor-shape s)) 1)))
+        (car (node-ins s))
+        nil)))
+
+  ;; Matches rstd = rsqrt(mean(xc * xc) + eps) returning (xc . eps), else nil.
+  (def- match-rstd ((r ten/Tensor) (cols i64)) -> any
+    (let* ((v (if (eq (node-op r) 'rsqrt) (car (node-ins r)) nil))
+           (pq (if (null v) nil (bin v 'add)))
+           (eps (if (null pq) nil (fill-val (cdr pq))))
+           (sq (if (null eps) nil (match-row-mean (car pq) cols)))
+           (xx (if (null sq) nil (bin sq 'mul))))
+      (if (and (not (null xx)) (equal (ten/tensor-id (car xx)) (ten/tensor-id (cdr xx)))
+               (f64p eps) (not (f64< eps 0.0)))
+        (cons (car xx) eps)
+        nil)))
+
+  ;; Verifies xc = sub(cast(acc-dt, u), expand(mean(cast(acc-dt, u)))) returning u (16-bit), else nil.
+  (def- match-xc-u ((xc ten/Tensor) (cols i64) (dt sym) (sh (list i64))) -> any
+    (let* ((sub (bin xc 'sub))
+           (a (if (null sub) nil (car sub)))
+           (mu (if (null sub) nil (unwrap-col-exp (cdr sub))))
+           (a2 (if (null mu) nil (match-row-mean mu cols)))
+           (u (if (and (not (null a2)) (equal (ten/tensor-id a) (ten/tensor-id a2)))
+                (unwrap-half-cast a dt) nil)))
+      (if (and (not (null u)) (equal (ten/tensor-shape u) sh)) u nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; LayerNorm backward dx matcher (autograd VJP over ops/t-layernorm)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Matches da = add(dxc, expand(mean(neg(dxc)))) in either operand order, returning dxc or nil.
+  (def- match-da-dxc ((da ten/Tensor) (cols i64)) -> any
+    (let ((pq (bin da 'add)))
+      (if (null pq)
+        nil
+        (let ((d1 (check-dxc-dmu (car pq) (cdr pq) cols)))
+          (if (not (null d1)) d1 (check-dxc-dmu (cdr pq) (car pq) cols))))))
+
+  ;; Verifies dmu == expand(mean(neg(dxc))), returning dxc or nil.
+  (def- check-dxc-dmu ((dxc ten/Tensor) (dmu ten/Tensor) (cols i64)) -> any
+    (let* ((s (unwrap-col-exp dmu))
+           (ng (if (null s) nil (match-row-mean s cols))))
+      (if (and (not (null ng)) (eq (node-op ng) 'neg)
+               (equal (ten/tensor-id (car (node-ins ng))) (ten/tensor-id dxc)))
+        dxc nil)))
+
+  ;; Matches dxc = add(add(t1, t2), t2) (or add(t1, add(t2, t2))), returning (t1 . t2) or nil.
+  (def- match-dxc-terms ((dxc ten/Tensor)) -> any
+    (let ((pq (bin dxc 'add)))
+      (if (null pq)
+        nil
+        (let* ((a (car pq)) (b (cdr pq)) (ab (bin a 'add)) (bb (bin b 'add)))
+          (cond
+            ((and (not (null ab)) (equal (ten/tensor-id (cdr ab)) (ten/tensor-id b)))
+             (cons (car ab) b))
+            ((and (not (null ab)) (equal (ten/tensor-id (car ab)) (ten/tensor-id b)))
+             (cons (cdr ab) b))
+            ((and (not (null bb)) (equal (ten/tensor-id (car bb)) (ten/tensor-id (cdr bb))))
+             (cons a (car bb)))
+            (t nil))))))
+
+  ;; Matches t1 = mul(dy_w, expand(rstd)) in either order, returning (dy_w . rstd) or nil.
+  (def- match-t1 ((t1 ten/Tensor)) -> any
+    (let ((pq (bin t1 'mul)))
+      (if (null pq)
+        nil
+        (let ((r2 (unwrap-col-exp (cdr pq))) (r1 (unwrap-col-exp (car pq))))
+          (cond
+            ((and (not (null r2)) (eq (node-op r2) 'rsqrt)) (cons (car pq) r2))
+            ((and (not (null r1)) (eq (node-op r1) 'rsqrt)) (cons (cdr pq) r1))
+            (t nil))))))
+
+  ;; Matches dy_w = mul(cast(acc-dt, dy), expand(cast(acc-dt, w))) in either order, returning (dy . w) or nil.
+  (def- match-dy-w ((dyw ten/Tensor) (cols i64) (dt sym) (sh (list i64))) -> any
+    (let ((pq (bin dyw 'mul)))
+      (if (null pq)
+        nil
+        (let* ((w2 (unwrap-row-w (cdr pq) cols dt))
+               (dy1 (if (null w2) nil (unwrap-half-cast (car pq) dt)))
+               (w1 (if (not (null dy1)) nil (unwrap-row-w (car pq) cols dt)))
+               (dy2 (if (null w1) nil (unwrap-half-cast (cdr pq) dt))))
+          (cond
+            ((and (not (null dy1)) (equal (ten/tensor-shape dy1) sh)) (cons dy1 w2))
+            ((and (not (null dy2)) (equal (ten/tensor-shape dy2) sh)) (cons dy2 w1))
+            (t nil))))))
+
+  ;; True when node c equals mul(mul(rstd, rstd), rstd) (either parenthesization).
+  (def- rstd-cubed-p ((c ten/Tensor) (rstd-id any)) -> bool
+    (let ((pq (bin c 'mul)))
+      (if (null pq)
+        nil
+        (let ((a (car pq)) (b (cdr pq)))
+          (or (and (equal (ten/tensor-id b) rstd-id)
+                   (let ((ab (bin a 'mul)))
+                     (and (not (null ab))
+                          (equal (ten/tensor-id (car ab)) rstd-id)
+                          (equal (ten/tensor-id (cdr ab)) rstd-id))))
+              (and (equal (ten/tensor-id a) rstd-id)
+                   (let ((bb (bin b 'mul)))
+                     (and (not (null bb))
+                          (equal (ten/tensor-id (car bb)) rstd-id)
+                          (equal (ten/tensor-id (cdr bb)) rstd-id)))))))))
+
+  ;; True when node h equals mul(fill(-0.5), rstd^3) in either order.
+  (def- neg-half-rstd3-p ((h ten/Tensor) (rstd-id any)) -> bool
+    (let ((pq (bin h 'mul)))
+      (if (null pq)
+        nil
+        (let ((f1 (fill-val (car pq))) (f2 (fill-val (cdr pq))))
+          (or (and (f64p f1) (f64= f1 -0.5) (rstd-cubed-p (cdr pq) rstd-id))
+              (and (f64p f2) (f64= f2 -0.5) (rstd-cubed-p (car pq) rstd-id)))))))
+
+  ;; True when node s equals sum(mul(dy_w, xc), last-ax, keepdim=t) (either mul order).
+  (def- sum-dyw-xc-p ((s ten/Tensor) (dyw-id any) (xc-id any)) -> bool
+    (if (and (eq (node-op s) 'sum) (fx= (last-of (ten/tensor-shape s)) 1)
+             (equal (car (node-attrs s)) (fx- (length (ten/tensor-shape s)) 1)))
+      (let ((pq (bin (car (node-ins s)) 'mul)))
+        (and (not (null pq))
+             (or (and (equal (ten/tensor-id (car pq)) dyw-id) (equal (ten/tensor-id (cdr pq)) xc-id))
+                 (and (equal (ten/tensor-id (car pq)) xc-id) (equal (ten/tensor-id (cdr pq)) dyw-id)))))
+      nil))
+
+  ;; Verifies t2 = mul(expand(div(mul(sum(dy_w * xc), -0.5 * rstd^3), cols)), xc).
+  (def- verify-t2 ((t2 ten/Tensor) (dyw-id any) (xc-id any) (rstd-id any) (cols i64)) -> bool
+    (let ((pq (bin t2 'mul)))
+      (if (null pq)
+        nil
+        (let* ((a (car pq)) (b (cdr pq))
+               (coeff-exp (cond
+                            ((equal (ten/tensor-id b) xc-id) a)
+                            ((equal (ten/tensor-id a) xc-id) b)
+                            (t nil)))
+               (coeff (if (null coeff-exp) nil (unwrap-col-exp coeff-exp)))
+               (cd (if (null coeff) nil (or (bin coeff 'div) (bin coeff 'mul))))
+               (is-div (and (not (null coeff)) (eq (node-op coeff) 'div)))
+               (num (if (null cd) nil (car cd)))
+               (den (if (null cd) nil (fill-val (cdr cd))))
+               (nm (if (and (not (null num)) (if is-div (eq-cols-p den cols) (inv-cols-p den cols)))
+                     (bin num 'mul) nil)))
+          (and (not (null nm))
+               (or (and (sum-dyw-xc-p (car nm) dyw-id xc-id) (neg-half-rstd3-p (cdr nm) rstd-id))
+                   (and (sum-dyw-xc-p (cdr nm) dyw-id xc-id) (neg-half-rstd3-p (car nm) rstd-id))))))))
+
+  ;; Matches plain LayerNorm backward dx_ln = cast(dt, da), returning (dx_ln dy u w eps rows cols) or nil.
+  (def- match-dx-ln ((tn ten/Tensor)) -> any
+    (let* ((dt (ten/tensor-dtype tn))
+           (sh (ten/tensor-shape tn))
+           (cols (if (pairp sh) (last-of sh) 0))
+           (rows (if (fx> cols 0) (fx/ (ten/tensor-numel tn) cols) 0)))
+      (if (or (not (eq (node-op tn) 'cast)) (not (lbw/ln-bwd-pk-ok-p dt cols))
+              (fx<= rows 0) (fx> rows (fx/ 2147483647 cols)))
+        nil
+        (let* ((da (car (node-ins tn)))
+               (dxc (if (acc-dt-p (ten/tensor-dtype da)) (match-da-dxc da cols) nil))
+               (t12 (if (null dxc) nil (match-dxc-terms dxc)))
+               (tr (if (null t12) nil (match-t1 (car t12))))
+               (dyw (if (null tr) nil (car tr)))
+               (rstd (if (null tr) nil (cdr tr)))
+               (dy-w (if (null dyw) nil (match-dy-w dyw cols dt sh)))
+               (xe (if (null dy-w) nil (match-rstd rstd cols)))
+               (xc (if (null xe) nil (car xe)))
+               (u (if (null xc) nil (match-xc-u xc cols dt sh))))
+          (if (and (not (null u))
+                   (verify-t2 (cdr t12) (ten/tensor-id dyw) (ten/tensor-id xc) (ten/tensor-id rstd) cols))
+            (list tn (car dy-w) u (cdr dy-w) (f64 (f32-round (cdr xe))) rows cols)
+            nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SiLU derivative matcher for fused Swish-LayerNorm backward
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when node s1ms equals mul(sig, sub(1.0, sig)) (either mul order).
+  (def- match-s1ms-p ((s1ms ten/Tensor) (sig-id any)) -> bool
+    (let ((pq (bin s1ms 'mul)))
+      (if (null pq)
+        nil
+        (let ((a (car pq)) (b (cdr pq)))
+          (or (and (equal (ten/tensor-id a) sig-id) (one-minus-p b sig-id))
+              (and (equal (ten/tensor-id b) sig-id) (one-minus-p a sig-id)))))))
+
+  ;; True when node n equals sub(fill(1.0), sig).
+  (def- one-minus-p ((n ten/Tensor) (sig-id any)) -> bool
+    (let ((pq (bin n 'sub)))
+      (and (not (null pq)) (f64p (fill-val (car pq))) (f64= (fill-val (car pq)) 1.0)
+           (equal (ten/tensor-id (cdr pq)) sig-id))))
+
+  ;; True when node xt equals mul(x, s1ms) (either order) or zero-safe where(eq(s1ms, 0), 0, mul(x, s1ms)).
+  (def- match-silu-xterm-p ((xt ten/Tensor) (x-id any) (sig-id any)) -> bool
+    (cond
+      ((eq (node-op xt) 'where)
+       (let* ((ins (node-ins xt))
+              (c (if (fx= (length ins) 3) (car ins) nil))
+              (z (if (fx= (length ins) 3) (cadr ins) nil))
+              (br (if (fx= (length ins) 3) (at ins 2) nil))
+              (eqp (if (null c) nil (bin c 'eq)))
+              (zv (if (null z) nil (fill-val z))))
+         (and (not (null eqp)) (f64p zv) (f64= zv 0.0)
+              (or (and (match-s1ms-p (car eqp) sig-id) (f64p (fill-val (cdr eqp))) (f64= (fill-val (cdr eqp)) 0.0))
+                  (and (match-s1ms-p (cdr eqp) sig-id) (f64p (fill-val (car eqp))) (f64= (fill-val (car eqp)) 0.0)))
+              (match-x-s1ms-p br x-id sig-id))))
+      (t (match-x-s1ms-p xt x-id sig-id))))
+
+  ;; True when node p equals mul(x, s1ms) in either order.
+  (def- match-x-s1ms-p ((p ten/Tensor) (x-id any) (sig-id any)) -> bool
+    (let ((pq (bin p 'mul)))
+      (and (not (null pq))
+           (or (and (equal (ten/tensor-id (car pq)) x-id) (match-s1ms-p (cdr pq) sig-id))
+               (and (equal (ten/tensor-id (cdr pq)) x-id) (match-s1ms-p (car pq) sig-id))))))
+
+  ;; True when node dsilu is the exact SiLU derivative of x.
+  (def- match-dsilu-p ((dsilu ten/Tensor) (x ten/Tensor)) -> bool
+    (let ((pq (bin dsilu 'add)))
+      (if (null pq)
+        nil
+        (let* ((a (car pq)) (b (cdr pq)) (xid (ten/tensor-id x)))
+          (or (and (eq (node-op a) 'sigmoid) (equal (ten/tensor-id (car (node-ins a))) xid)
+                   (match-silu-xterm-p b xid (ten/tensor-id a)))
+              (and (eq (node-op b) 'sigmoid) (equal (ten/tensor-id (car (node-ins b))) xid)
+                   (match-silu-xterm-p a xid (ten/tensor-id b))))))))
+
+  ;; Tries cand-ln as dx_ln and cand-ds as dsilu(x), enforcing single-consumer safety on both dx_ln and u=silu(x).
+  ;; Returns (LnBwdPkMatch dx_ln u) or nil.
+  (def- try-swish-pair-ex ((root ten/Tensor) (cand-ln ten/Tensor) (cand-ds ten/Tensor) (ctx any) (memo any)) -> any
+    (let ((m (if (inner-n-p cand-ln 1 ctx memo) (match-dx-ln cand-ln) nil)))
+      (if (null m)
+        nil
+        (let* ((u (at m 2))
+               (x (if (and (eq (node-op u) 'silu) (inner-n-p u 1 ctx memo)) (car (node-ins u)) nil)))
+          (if (and (not (null x)) (eq (ten/tensor-dtype x) (ten/tensor-dtype root))
+                   (equal (ten/tensor-shape x) (ten/tensor-shape root))
+                   (match-dsilu-p cand-ds x))
+            (list (make-lnbwdpkmatch root nil nil (at m 1) x (at m 3) (ten/tensor-dtype root)
+                                     (at m 4) (at m 5) (at m 6) t)
+                  cand-ln u)
+            nil)))))
+
+  ;; Matches Swish-LN backward dx = mul(dx_ln, dsilu(x)), returning (LnBwdPkMatch dx_ln u) or nil.
+  (def- match-dx-swish-ln-ex ((tn ten/Tensor) (ctx any) (memo any)) -> any
+    (let ((pq (if (and (not (null ctx)) (half-dt-p (ten/tensor-dtype tn))) (bin tn 'mul) nil)))
+      (if (null pq)
+        nil
+        (or (try-swish-pair-ex tn (car pq) (cdr pq) ctx memo)
+            (try-swish-pair-ex tn (cdr pq) (car pq) ctx memo)))))
+
+  ;; Matches a single dx node (Swish-LN backward if fused, else plain LN backward), with dw=nil, db=nil.
+  (def ln-bwd-pk-match-dx ((tn ten/Tensor) (ctx any) (memo any)) -> (? LnBwdPkMatch)
+    (let ((ms (match-dx-swish-ln-ex tn ctx memo)))
+      (if (not (null ms))
+        (car ms)
+        (let ((m (match-dx-ln tn)))
+          (if (null m)
+            nil
+            (make-lnbwdpkmatch tn nil nil (at m 1) (at m 2) (at m 3) (ten/tensor-dtype tn)
+                               (at m 4) (at m 5) (at m 6) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pairing dx with dw and db across reachable DAG nodes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strips leading axis=0 sums (1 for 2D [R,D], k for (k+1)D [B1..Bk,D]) returning the pre-sum tensor, or nil.
+  (def- strip-leading-sums ((tn ten/Tensor)) -> any
+    (if (and (eq (node-op tn) 'sum) (equal (car (node-attrs tn)) 0))
+      (let ((inner (car (node-ins tn))))
+        (if (and (eq (node-op inner) 'sum) (equal (car (node-attrs inner)) 0))
+          (strip-leading-sums inner)
+          inner))
+      nil))
+
+  ;; Unwraps optional cast(dt|f32, sum_axis0+(src)) returning src when tn has 1D shape (cols), else nil.
+  (def- unwrap-grad-sum ((tn ten/Tensor)) -> any
+    (let ((sh (ten/tensor-shape tn)) (dt (ten/tensor-dtype tn)))
+      (if (not (and (pairp sh) (null (cdr sh)) (or (half-dt-p dt) (eq dt 'f32))))
+        nil
+        (let ((s (if (and (eq (node-op tn) 'cast) (acc-dt-p (ten/tensor-dtype (car (node-ins tn)))))
+                   (car (node-ins tn)) tn)))
+          (if (acc-dt-p (ten/tensor-dtype s)) (strip-leading-sums s) nil)))))
+
+  ;; Matches db candidate = [cast] sum_axis0+(cast(acc-dt, dy)), returning dy or nil.
+  (def- match-db-dy ((tn ten/Tensor)) -> any
+    (let ((src (unwrap-grad-sum tn)))
+      (if (null src) nil (unwrap-half-cast src nil))))
+
+  ;; Matches dw candidate = [cast] sum_axis0+(mul(dy_acc, mul(xc, expand(rstd)))) returning (dy u eps), else nil.
+  (def- match-dw-sig ((tn ten/Tensor)) -> any
+    (let ((src (unwrap-grad-sum tn)))
+      (if (null src)
+        nil
+        (let* ((sh (ten/tensor-shape src)) (cols (if (pairp sh) (last-of sh) 0))
+               (pq (if (fx> cols 0) (bin src 'mul) nil)))
+          (if (null pq)
+            nil
+            (or (check-dw-pair (car pq) (cdr pq) cols sh)
+                (check-dw-pair (cdr pq) (car pq) cols sh)))))))
+
+  ;; Checks whether dy-cand = cast(acc-dt, dy) and xh-cand = mul(xc, expand(rstd)) (either order).
+  (def- check-dw-pair ((dy-cand ten/Tensor) (xh-cand ten/Tensor) (cols i64) (sh (list i64))) -> any
+    (let ((dy (unwrap-half-cast dy-cand nil)) (pq (bin xh-cand 'mul)))
+      (if (or (null dy) (null pq) (not (equal (ten/tensor-shape dy) sh)))
+        nil
+        (let* ((dt (ten/tensor-dtype dy))
+               (r2 (unwrap-col-exp (cdr pq))) (r1 (unwrap-col-exp (car pq)))
+               (xc (cond ((and (not (null r2)) (eq (node-op r2) 'rsqrt)) (car pq))
+                         ((and (not (null r1)) (eq (node-op r1) 'rsqrt)) (cdr pq))
+                         (t nil)))
+               (rs (cond ((and (not (null r2)) (eq (node-op r2) 'rsqrt)) r2)
+                         ((and (not (null r1)) (eq (node-op r1) 'rsqrt)) r1)
+                         (t nil)))
+               (xe (if (null rs) nil (match-rstd rs cols)))
+               (u (if (and (not (null xe)) (equal (ten/tensor-id (car xe)) (ten/tensor-id xc)))
+                    (match-xc-u xc cols dt sh) nil)))
+          (if (null u) nil (list dy u (f64 (f32-round (cdr xe)))))))))
+
+  ;; Prepends ('visit . child) entries onto work.
+  (def- push-visits ((cs (list ten/Tensor)) (work (list any))) -> (list any)
+    (if (null cs) work (push-visits (cdr cs) (cons (cons 'visit (car cs)) work))))
+
+  ;; Collects all reachable un-memoized lazy op nodes in post-order.
+  (def- collect-postorder ((work (list any)) (memo any) (vis any) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null work)
+      (reverse acc)
+      (let* ((item (car work)) (tag (car item)) (tn (cdr item)) (id (ten/tensor-id tn)))
+        (cond
+          ((eq tag 'emit) (collect-postorder (cdr work) memo vis (cons tn acc)))
+          ((or (has vis id) (has memo id) (not (null (ten/tensor-storage tn))) (null (node-op tn)))
+           (collect-postorder (cdr work) memo vis acc))
+          (t (collect-postorder (push-visits (node-ins tn) (cons (cons 'emit tn) (cdr work)))
+                                memo (put vis id t) acc))))))
+
+  ;; Indexes dw candidates by (dy-id u-id eps) and db candidates by dy-id.
+  (def- index-dwdb ((nodes (list ten/Tensor)) (dw-m any) (db-m any)) -> (pair any any)
+    (if (null nodes)
+      (cons dw-m db-m)
+      (let* ((tn (car nodes))
+             (dw-sig (match-dw-sig tn))
+             (db-dy (if (null dw-sig) (match-db-dy tn) nil))
+             (dw-m2 (if (null dw-sig) dw-m
+                      (let ((k (list (ten/tensor-id (at dw-sig 0)) (ten/tensor-id (at dw-sig 1)) (at dw-sig 2))))
+                        (put dw-m k (cons tn (map-get-or dw-m k nil))))))
+             (db-m2 (if (null db-dy) db-m
+                      (let ((k (ten/tensor-id db-dy)))
+                        (put db-m k (cons tn (map-get-or db-m k nil)))))))
+        (index-dwdb (cdr nodes) dw-m2 db-m2))))
+
+  ;; Picks the first tensor in cands not in seen, else nil.
+  (def- pick-unseen ((cands (list ten/Tensor)) (seen any)) -> any
+    (cond
+      ((null cands) nil)
+      ((has seen (ten/tensor-id (car cands))) (pick-unseen (cdr cands) seen))
+      (t (car cands))))
+
+  ;; Collects all 1-pass (Swish-)LayerNorm backward groups (dx + paired dw, db) reachable from outputs.
+  ;; Pass 1 matches fused Swish-LN backward (claiming dx_swish + inner dx_ln); Pass 2 matches plain LN backward.
+  (def ln-bwd-pk-groups ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list LnBwdPkMatch)
+    (if (null ctx)
+      nil
+      (let* ((nodes (collect-postorder (push-visits outputs nil) memo (map) nil))
+             (idx (index-dwdb nodes (map) (map)))
+             (p1 (groups-pass-swish nodes (car idx) (cdr idx) ctx memo (map) nil)))
+        (groups-pass-plain nodes (car idx) (cdr idx) memo (car p1) (cdr p1)))))
+
+  ;; Pass 1: matches fused Swish-LN backward nodes and marks both dx_swish and inner dx_ln as seen.
+  (def- groups-pass-swish ((rest (list ten/Tensor)) (dw-m any) (db-m any) (ctx any) (memo any)
+                           (seen any) (acc (list LnBwdPkMatch))) -> (pair any (list LnBwdPkMatch))
+    (if (null rest)
+      (cons seen acc)
+      (let* ((tn (car rest)) (id (ten/tensor-id tn)))
+        (if (or (has memo id) (has seen id))
+          (groups-pass-swish (cdr rest) dw-m db-m ctx memo seen acc)
+          (let ((ms (match-dx-swish-ln-ex tn ctx memo)))
+            (if (null ms)
+              (groups-pass-swish (cdr rest) dw-m db-m ctx memo seen acc)
+              (let* ((m (at ms 0)) (dx-ln (at ms 1)) (u-src (at ms 2))
+                     (dy-id (ten/tensor-id (lnbwdpkmatch-dy m)))
+                     (dw-k (list dy-id (ten/tensor-id u-src) (lnbwdpkmatch-eps m)))
+                     (dw (pick-unseen (map-get-or dw-m dw-k nil) seen))
+                     (db (pick-unseen (map-get-or db-m dy-id nil) seen))
+                     (m2 (make-lnbwdpkmatch (lnbwdpkmatch-dx m) dw db
+                                            (lnbwdpkmatch-dy m) (lnbwdpkmatch-x m) (lnbwdpkmatch-w m)
+                                            (lnbwdpkmatch-dt m) (lnbwdpkmatch-eps m)
+                                            (lnbwdpkmatch-rows m) (lnbwdpkmatch-cols m) t))
+                     (seen1 (put (put seen id t) (ten/tensor-id dx-ln) t))
+                     (seen2 (if (null dw) seen1 (put seen1 (ten/tensor-id dw) t)))
+                     (seen3 (if (null db) seen2 (put seen2 (ten/tensor-id db) t))))
+                (groups-pass-swish (cdr rest) dw-m db-m ctx memo seen3 (cons m2 acc)))))))))
+
+  ;; Pass 2: matches remaining plain LayerNorm backward nodes and pairs them with unseen dw and db.
+  (def- groups-pass-plain ((rest (list ten/Tensor)) (dw-m any) (db-m any) (memo any)
+                           (seen any) (acc (list LnBwdPkMatch))) -> (list LnBwdPkMatch)
+    (if (null rest)
+      (reverse acc)
+      (let* ((tn (car rest)) (id (ten/tensor-id tn)))
+        (if (or (has memo id) (has seen id))
+          (groups-pass-plain (cdr rest) dw-m db-m memo seen acc)
+          (let ((m (match-dx-ln tn)))
+            (if (null m)
+              (groups-pass-plain (cdr rest) dw-m db-m memo seen acc)
+              (let* ((dy (at m 1)) (u (at m 2)) (w (at m 3)) (eps (at m 4))
+                     (rows (at m 5)) (cols (at m 6))
+                     (dy-id (ten/tensor-id dy))
+                     (dw-k (list dy-id (ten/tensor-id u) eps))
+                     (dw (pick-unseen (map-get-or dw-m dw-k nil) seen))
+                     (db (pick-unseen (map-get-or db-m dy-id nil) seen))
+                     (m2 (make-lnbwdpkmatch tn dw db dy u w (ten/tensor-dtype tn) eps rows cols nil))
+                     (seen1 (put seen id t))
+                     (seen2 (if (null dw) seen1 (put seen1 (ten/tensor-id dw) t)))
+                     (seen3 (if (null db) seen2 (put seen2 (ten/tensor-id db) t))))
+                (groups-pass-plain (cdr rest) dw-m db-m memo seen3 (cons m2 acc)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch spec helpers for ml.cuda_ln_bwd_warp Stage 1 + Stage 2
+  ;; ---------------------------------------------------------------------------
+
+  ;; Split CTA count S for m.
+  (def ln-bwd-pk-splits ((m LnBwdPkMatch)) -> i64
+    (lbw/ln-bwd-pk-splits (lnbwdpkmatch-rows m) (lnbwdpkmatch-cols m)))
+
+  ;; Stage 1 entry name / kernel cache key.
+  (def ln-bwd-pk-s1-key ((m LnBwdPkMatch)) -> str
+    (lbw/ln-bwd-pk-s1-name (lnbwdpkmatch-dt m) (lnbwdpkmatch-cols m) (lnbwdpkmatch-pre-silu m)))
+
+  ;; Stage 1 PTX module text.
+  (def ln-bwd-pk-s1-ptx ((m LnBwdPkMatch)) -> str
+    (lbw/ln-bwd-pk-s1-module (lnbwdpkmatch-dt m) (lnbwdpkmatch-cols m) (lnbwdpkmatch-pre-silu m)))
+
+  ;; Stage 1 launch grid.
+  (def ln-bwd-pk-s1-grid ((m LnBwdPkMatch)) -> (list i64)
+    (lbw/ln-bwd-pk-s1-grid (lnbwdpkmatch-rows m) (lnbwdpkmatch-cols m)))
+
+  ;; Stage 1 KERNEL_LAUNCH arguments.
+  (def ln-bwd-pk-s1-args ((m LnBwdPkMatch) (dy-ref str) (x-ref str) (w-ref str)
+                          (dx-ref str) (pdw-ref str) (pdb-ref str)) -> (list str)
+    (let ((dts (str (lnbwdpkmatch-dt m)))
+          (rows (lnbwdpkmatch-rows m))
+          (cols (lnbwdpkmatch-cols m)))
+      (list (cat "r:" dts ":" dy-ref) (cat "r:" dts ":" x-ref) (cat "r:" dts ":" w-ref)
+            (cat "w:" dts ":" dx-ref) (cat "w:f32:" pdw-ref) (cat "w:f32:" pdb-ref)
+            (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+            (cat "s:u32:" (str (lbw/ln-bwd-pk-rps rows cols)))
+            (cat "s:f32:" (cdr (ew/format-fill-scalar 'f32 (lnbwdpkmatch-eps m)))))))
+
+  ;; Stage 2 entry name / kernel cache key.
+  (def ln-bwd-pk-s2-key () -> str
+    (lbw/ln-bwd-pk-s2-name))
+
+  ;; Stage 2 PTX module text.
+  (def ln-bwd-pk-s2-ptx () -> str
+    (lbw/ln-bwd-pk-s2-module))
+
+  ;; Stage 2 launch grid.
+  (def ln-bwd-pk-s2-grid ((m LnBwdPkMatch)) -> (list i64)
+    (lbw/ln-bwd-pk-s2-grid (lnbwdpkmatch-cols m)))
+
+  ;; Stage 2 KERNEL_LAUNCH arguments.
+  (def ln-bwd-pk-s2-args ((m LnBwdPkMatch) (pdw-ref str) (pdb-ref str) (dw-ref str) (db-ref str)) -> (list str)
+    (list (cat "r:f32:" pdw-ref) (cat "r:f32:" pdb-ref) (cat "w:f32:" dw-ref) (cat "w:f32:" db-ref)
+          (cat "s:u32:" (str (lnbwdpkmatch-cols m))) (cat "s:u32:" (str (ln-bwd-pk-splits m))))))

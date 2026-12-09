@@ -147,20 +147,149 @@
         (emit-binds (cdr bs) types
                     (cons (cat "(" (fe/mirbind-name b) " " (emit-expr (fe/mirbind-val b) types) ")") acc)))))
 
-  ;; True iff bs is the 3-temp binding emitted by dynamic `(pack-layout-flags w ac r)`.
-  (def- plf-binds? ((bs (list fe/MirBind))) -> bool
-    (and (= (len bs) 3)
-         (equal (fe/mirbind-name (nth 0 bs)) "__plf_w")
-         (equal (fe/mirbind-name (nth 1 bs)) "__plf_ac")
-         (equal (fe/mirbind-name (nth 2 bs)) "__plf_r")))
+  ;; True iff every byte in s[i..n) is an ASCII decimal digit.
+  (def- plf-digits? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) t)
+      ((and (>= (byte s i) 48) (<= (byte s i) 57)) (plf-digits? s (+ i 1) n))
+      (t nil)))
+
+  ;; True iff (wn, acn, rn) is a matching dynamic pack-layout-flags temp triple (`__plf_<n>_{w,ac,r}` or legacy `__plf_{w,ac,r}`).
+  (def- plf-names-match? ((wn str) (acn str) (rn str)) -> bool
+    (cond
+      ((and (equal wn "__plf_0_w") (equal acn "__plf_0_ac") (equal rn "__plf_0_r")) t)
+      ((and (equal wn "__plf_w") (equal acn "__plf_ac") (equal rn "__plf_r")) t)
+      ((and (sx/str-starts-with? wn "__plf_") (> (len wn) 8)
+            (equal (sub wn (- (len wn) 2) (len wn)) "_w")
+            (plf-digits? wn 6 (- (len wn) 2)))
+       (let ((pfx (sub wn 0 (- (len wn) 1))))
+         (and (equal acn (cat pfx "ac")) (equal rn (cat pfx "r")))))
+      (t nil)))
+
+  ;; True iff e is `(MEBinOp op (MEVar nm) (MEInt k))`.
+  (def- plf-bin-var-int? ((e fe/MirExpr) (op str) (nm str) (k i64)) -> bool
+    (match e
+      ((fe/MEBinOp o l r)
+       (and (equal o op)
+            (match l ((fe/MEVar v) (equal v nm)) (_ nil))
+            (match r ((fe/MEInt n) (fx= n k)) (_ nil))))
+      (_ nil)))
+
+  ;; Zero-alloc structural check matching `fe-pack-layout-flags-body wn acn rn`.
+  (def- plf-body-matches? ((body fe/MirExpr) (wn str) (acn str) (rn str)) -> bool
+    (match body
+      ((fe/MEIf ok packed ee)
+       (and (match ee ((fe/MEInt n) (fx= n -1)) (_ nil))
+            (match ok
+              ((fe/MEAnd es)
+               (and (fx= (len es) 6)
+                    (plf-bin-var-int? (nth 0 es) ">=" wn 0) (plf-bin-var-int? (nth 1 es) "<=" wn 2)
+                    (plf-bin-var-int? (nth 2 es) ">=" acn 0) (plf-bin-var-int? (nth 3 es) "<=" acn 5)
+                    (plf-bin-var-int? (nth 4 es) ">=" rn 0) (plf-bin-var-int? (nth 5 es) "<=" rn 1)))
+              (_ nil))
+            (match packed
+              ((fe/MEBinOp op1 l1 r1)
+               (and (equal op1 "bit-or")
+                    (plf-bin-var-int? r1 "shl" rn 5)
+                    (match l1
+                      ((fe/MEBinOp op2 l2 r2)
+                       (and (equal op2 "bit-or")
+                            (match l2 ((fe/MEVar v) (equal v wn)) (_ nil))
+                            (plf-bin-var-int? r2 "shl" acn 2)))
+                      (_ nil))))
+              (_ nil))))
+      (_ nil)))
+
+  ;; True iff any MirExpr in es has a free reference to non-empty nm1 or nm2.
+  (def- exprs-free-var2? ((es (list fe/MirExpr)) (nm1 str) (nm2 str)) -> bool
+    (cond
+      ((null es) nil)
+      ((expr-free-var2? (car es) nm1 nm2) t)
+      (t (exprs-free-var2? (cdr es) nm1 nm2))))
+
+  ;; True iff any case arm body has a free reference to non-empty nm1 or nm2.
+  (def- case-arms-free-var2? ((arms (list fe/MirCaseArm)) (nm1 str) (nm2 str)) -> bool
+    (cond
+      ((null arms) nil)
+      ((expr-free-var2? (fe/mircasearm-body (car arms)) nm1 nm2) t)
+      (t (case-arms-free-var2? (cdr arms) nm1 nm2))))
+
+  ;; True iff any match arm body has a free reference to non-empty nm1 or nm2 (respecting arm shadowing).
+  (def- match-arms-free-var2? ((arms (list fe/MirMatchArm)) (nm1 str) (nm2 str)) -> bool
+    (if (null arms)
+      nil
+      (let* ((arm (car arms))
+             (bvs (fe/mirmatcharm-bind-vars arm))
+             (a1 (if (or (equal nm1 "") (sx/str-in-list? nm1 bvs)) "" nm1))
+             (a2 (if (or (equal nm2 "") (sx/str-in-list? nm2 bvs)) "" nm2)))
+        (if (and (or (not (equal a1 "")) (not (equal a2 "")))
+                 (expr-free-var2? (fe/mirmatcharm-body arm) a1 a2))
+          t
+          (match-arms-free-var2? (cdr arms) nm1 nm2)))))
+
+  ;; True iff sequential let* `(MELet bs body)` has a free reference to non-empty nm1 or nm2.
+  (def- let-free-var2? ((bs (list fe/MirBind)) (body fe/MirExpr) (nm1 str) (nm2 str)) -> bool
+    (cond
+      ((and (equal nm1 "") (equal nm2 "")) nil)
+      ((null bs) (expr-free-var2? body nm1 nm2))
+      ((expr-free-var2? (fe/mirbind-val (car bs)) nm1 nm2) t)
+      (t (let* ((bnm (fe/mirbind-name (car bs)))
+                (n1 (if (equal bnm nm1) "" nm1))
+                (n2 (if (equal bnm nm2) "" nm2)))
+           (let-free-var2? (cdr bs) body n1 n2)))))
+
+  ;; True iff MirExpr e has a free reference to non-empty nm1 or nm2.
+  (def- expr-free-var2? ((e fe/MirExpr) (nm1 str) (nm2 str)) -> bool
+    (if (and (equal nm1 "") (equal nm2 ""))
+      nil
+      (match e
+        ((fe/MEVar v) (or (and (not (equal nm1 "")) (equal v nm1)) (and (not (equal nm2 "")) (equal v nm2))))
+        ((fe/MELet bs body) (let-free-var2? bs body nm1 nm2))
+        ((fe/MEIf c te ee)
+         (or (expr-free-var2? c nm1 nm2) (expr-free-var2? te nm1 nm2) (expr-free-var2? ee nm1 nm2)))
+        ((fe/MECase sc arms de)
+         (or (expr-free-var2? sc nm1 nm2) (case-arms-free-var2? arms nm1 nm2) (expr-free-var2? de nm1 nm2)))
+        ((fe/MEMatch sc arms)
+         (or (expr-free-var2? sc nm1 nm2) (match-arms-free-var2? arms nm1 nm2)))
+        ((fe/MEAnd es) (exprs-free-var2? es nm1 nm2))
+        ((fe/MEOr es) (exprs-free-var2? es nm1 nm2))
+        ((fe/MENot a) (expr-free-var2? a nm1 nm2))
+        ((fe/MEProgn es) (exprs-free-var2? es nm1 nm2))
+        ((fe/MEBinOp _ l r) (or (expr-free-var2? l nm1 nm2) (expr-free-var2? r nm1 nm2)))
+        ((fe/MEStrOp _ es) (exprs-free-var2? es nm1 nm2))
+        ((fe/MEPrim _ es) (exprs-free-var2? es nm1 nm2))
+        ((fe/MEMkStruct _ _ es) (exprs-free-var2? es nm1 nm2))
+        ((fe/MEStructGet a _ _) (expr-free-var2? a nm1 nm2))
+        ((fe/MEStructPred a _ _) (expr-free-var2? a nm1 nm2))
+        ((fe/MEMkVNode _ k pr bd ch st ex)
+         (or (expr-free-var2? k nm1 nm2) (expr-free-var2? pr nm1 nm2) (expr-free-var2? bd nm1 nm2)
+             (expr-free-var2? ch nm1 nm2) (expr-free-var2? st nm1 nm2) (expr-free-var2? ex nm1 nm2)))
+        ((fe/MECall _ _ es _ _) (exprs-free-var2? es nm1 nm2))
+        (_ nil))))
+
+  ;; Emit a 3-binding MELet whose names and body match pack-layout-flags, guarding against sequential capture.
+  (def- emit-plf-or-let ((b0 fe/MirBind) (b1 fe/MirBind) (b2 fe/MirBind) (body fe/MirExpr)
+                         (types (list fe/MirTypeDef))) -> str
+    (let* ((wn (fe/mirbind-name b0)) (acn (fe/mirbind-name b1)) (rn (fe/mirbind-name b2))
+           (e1 (fe/mirbind-val b1)) (e2 (fe/mirbind-val b2))
+           (s0 (emit-expr (fe/mirbind-val b0) types))
+           (s1 (emit-expr e1 types))
+           (s2 (emit-expr e2 types))
+           (cap1 (and (fx>= (string-find s1 wn 0) 0) (expr-free-var2? e1 wn "")))
+           (cap2 (and (or (fx>= (string-find s2 wn 0) 0) (fx>= (string-find s2 acn 0) 0))
+                      (expr-free-var2? e2 wn acn))))
+      (if (or cap1 cap2)
+        (cat "(let* ((" wn " " s0 ") (" acn " " s1 ") (" rn " " s2 ")) " (emit-expr body types) ")")
+        (cat "(pack-layout-flags " s0 " " s1 " " s2 ")"))))
 
   ;; Render MELet as the parallel `let` or `pack-layout-flags` it was lowered from, or as `let*`.
   (def- emit-let ((bs (list fe/MirBind)) (body fe/MirExpr) (types (list fe/MirTypeDef))) -> str
-    (if (plf-binds? bs)
-      (cat "(pack-layout-flags "
-           (emit-expr (fe/mirbind-val (nth 0 bs)) types) " "
-           (emit-expr (fe/mirbind-val (nth 1 bs)) types) " "
-           (emit-expr (fe/mirbind-val (nth 2 bs)) types) ")")
+    (if (and (fx= (len bs) 3)
+             (let ((wn (fe/mirbind-name (nth 0 bs)))
+                   (acn (fe/mirbind-name (nth 1 bs)))
+                   (rn (fe/mirbind-name (nth 2 bs))))
+               (and (plf-names-match? wn acn rn) (plf-body-matches? body wn acn rn))))
+      (emit-plf-or-let (nth 0 bs) (nth 1 bs) (nth 2 bs) body types)
       (let ((k (count-let-tmps bs 0)))
         (if (and (> k 0) (= (len bs) (* 2 k))
                  (par-let-tail? (take-binds bs k nil) (drop-binds bs k)))

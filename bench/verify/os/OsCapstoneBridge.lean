@@ -454,13 +454,14 @@ def objNetbroker : Nat := 8
 def objConsent : Nat := 9
 def objGpu : Nat := 10
 def objInp : Nat := 11
+def objFloor : Nat := 13
 def objKindNetbroker : Nat := 9
 def objDom (d : Nat) : Nat := 16 + d
 
-/-- Ordered list of fixed kernel ObjectTable IDs `0..11`. -/
+/-- Ordered list of fixed kernel ObjectTable IDs (`0..11, 13`). -/
 def capstoneFixedObjIds : List Nat :=
   [objConsole, objSpawn, objBlk, objNet, objIrqBlk, objIrqNet,
-   objDma, objShared, objNetbroker, objConsent, objGpu, objInp]
+   objDma, objShared, objNetbroker, objConsent, objGpu, objInp, objFloor]
 
 /-- Check pairwise distinctness of a `List Nat`. -/
 def allDistinctNat : List Nat → Bool
@@ -495,17 +496,19 @@ theorem capstone_c5_policy_join_neg_probe :
   decide
 
 /-- **C5c (`ObjectTable` ID Disjointness)**:
-exact pinned fixed kernel object IDs (`0..11`, `OBJ_NETBROKER = 8`, `OBJ_KIND_NETBROKER = 9`)
-are pairwise distinct and disjoint from `OBJ_DOM(d) = 16 + d` for all domain IDs `d : Nat`. -/
-theorem capstone_c5_obj_ids_disjoint (oid d : Nat) (hfixed : oid ≤ 11) :
+exact pinned fixed kernel object IDs (`0..11, 13`, `OBJ_NETBROKER = 8`, `OBJ_KIND_NETBROKER = 9`,
+`OBJ_FLOOR = 13`) are pairwise distinct and disjoint from `OBJ_DOM(d) = 16 + d` for all domain IDs `d : Nat`. -/
+theorem capstone_c5_obj_ids_disjoint (oid d : Nat) (hfixed : oid ≤ 13) :
     allDistinctNat capstoneFixedObjIds = true ∧
-    capstoneFixedObjIds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] ∧
+    capstoneFixedObjIds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13] ∧
     objNetbroker = 8 ∧
     objKindNetbroker = 9 ∧
-    oid ≠ objDom d ∧ objNetbroker ≠ objDom d := by
-  refine ⟨rfl, rfl, rfl, rfl, ?_, ?_⟩
+    objFloor = 13 ∧
+    oid ≠ objDom d ∧ objNetbroker ≠ objDom d ∧ objFloor ≠ objDom d := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
   · unfold objDom; omega
   · unfold objDom objNetbroker; omega
+  · unfold objDom objFloor; omega
 
 /-! ## Section 4: C6a Consent-Mint Admission & Positive Witness -/
 
@@ -1129,5 +1132,295 @@ theorem capstone_c7_export_untrusted_rejects (args : Slice) (z : W)
   rw [hz] at hrz; cases hrz
   rw [net_zone_ok_untrusted_rejects_012 z cz ld hz012] at hzo
   cases hzo
+
+/-! ## Section 11: Boot Stage-1 & IpcDesc32 Direct Extraction Proofs -/
+
+/-- **BS1.1 (AOSC Validation Rejects Bad Magic)**:
+if the 4-byte magic at offset 0 of `buf` is not `"AOSC"` (`1129533249`), `cap_aosc_valid` never returns `some 0`. -/
+theorem cap_aosc_valid_bad_magic_fails (buf : Slice) (m : W)
+    (hm : Slice.load buf 0#64 0 4 = some m) (hne : m ≠ 1129533249#64) :
+    cap_aosc_valid buf ≠ some 0#64 := by
+  unfold cap_aosc_valid
+  cases hlen : BitVec.slt buf.len 128#64 with
+  | true => simp
+  | false =>
+    cases hcrc : cap_crc32c buf 124#64 with
+    | none => simp
+    | some c =>
+      cases hlc : Slice.load buf 124#64 0 4 with
+      | none => simp
+      | some c2 =>
+        by_cases hceq : c = c2
+        · simp [hceq, hm, hne]
+        · simp [hceq]
+
+/-- **BS1.2 (AOSC Check Rejects Short Buffers)**:
+any buffer shorter than 128 bytes is rejected by `cap_aosc_check` with `some (-1)`. -/
+theorem cap_aosc_check_short_fails (buf : Slice) (hlen : BitVec.slt buf.len 128#64 = true) :
+    cap_aosc_check buf = some (-1#64) := by
+  unfold cap_aosc_check cap_aosc_valid
+  simp [hlen]
+
+/-- **BS1.3 (AOSC Check Requires Valid & Bootable Active Slot)**:
+if `cap_aosc_check buf` returns a non-negative slot `act`, then `cap_aosc_valid buf = some 0`. -/
+theorem cap_aosc_check_requires_bootable (buf : Slice) (act : W)
+    (hok : cap_aosc_check buf = some act) (hnn : (0 : Int) ≤ act.toInt) :
+    cap_aosc_valid buf = some 0#64 := by
+  unfold cap_aosc_check at hok
+  cases hv : cap_aosc_valid buf with
+  | none => simp [hv] at hok
+  | some v =>
+    by_cases hveq : v = 0#64
+    · subst hveq; rfl
+    · simp [hv, hveq] at hok
+      subst hok
+      exact absurd hnn (by decide)
+
+/-- **BS1.4 (AOSSLOT1 Framing Bounds & Zero Trailing Region)**:
+`cap_aosslot1_frame_check` rejects short headers (`len < 20`), wrong magic, non-zero `n3`, and overflow past `slot_cap`. -/
+theorem cap_aosslot1_frame_check_bounds (hdr : Slice) (slot_cap off : W)
+    (hok : cap_aosslot1_frame_check hdr slot_cap = some off) (hnn : (0 : Int) ≤ off.toInt) :
+    BitVec.slt hdr.len 20#64 = false ∧
+    BitVec.slt slot_cap 4096#64 = false ∧
+    Slice.load hdr 0#64 0 8 = some 3554553195136241473#64 ∧
+    Slice.load hdr 16#64 0 4 = some 0#64 ∧
+    BitVec.slt slot_cap off = false := by
+  unfold cap_aosslot1_frame_check at hok
+  cases hlen : BitVec.slt hdr.len 20#64 with
+  | true => simp [hlen] at hok; subst hok; exact absurd hnn (by decide)
+  | false =>
+  cases hcap_lo : BitVec.slt slot_cap 4096#64 with
+  | true => simp [hlen, hcap_lo] at hok; subst hok; exact absurd hnn (by decide)
+  | false =>
+  cases hcap_hi : BitVec.slt 4503599627370495#64 slot_cap with
+  | true => simp [hlen, hcap_lo, hcap_hi] at hok; subst hok; exact absurd hnn (by decide)
+  | false =>
+  by_cases hcap_al : (slot_cap &&& 4095#64) = 0#64
+  · simp [hlen, hcap_lo, hcap_hi, hcap_al] at hok
+    cases hmag : Slice.load hdr 0#64 0 8 with
+    | none => simp [hmag] at hok
+    | some mag =>
+      by_cases hmeq : mag = 3554553195136241473#64
+      · simp [hmag, hmeq] at hok
+        cases hn1 : Slice.load hdr 8#64 0 4 with
+        | none => simp [hn1] at hok
+        | some n1 =>
+        cases hn2 : Slice.load hdr 12#64 0 4 with
+        | none => simp [hn1, hn2] at hok
+        | some n2 =>
+        cases hn3 : Slice.load hdr 16#64 0 4 with
+        | none => simp [hn1, hn2, hn3] at hok
+        | some n3 =>
+          simp [hn1, hn2, hn3] at hok
+          cases hn1b : BitVec.slt 65536#64 n1 with
+          | true => simp [hn1b] at hok; subst hok; exact absurd hnn (by decide)
+          | false =>
+          cases hn2b : BitVec.slt 54481#64 n2 with
+          | true => simp [hn1b, hn2b] at hok; subst hok; exact absurd hnn (by decide)
+          | false =>
+          by_cases hn3z : n3 = 0#64
+          · simp [hn1b, hn2b, hn3z] at hok
+            cases hov1 : BitVec.slt slot_cap (20#64 + (n1 + n2)) with
+            | true => simp [hov1] at hok; subst hok; exact absurd hnn (by decide)
+            | false =>
+            cases hov2 : BitVec.slt slot_cap (((20#64 + (n1 + n2)) + 511#64) &&& 18446744073709551104#64) with
+            | true => simp [hov1, hov2] at hok; subst hok; exact absurd hnn (by decide)
+            | false =>
+              simp [hov1, hov2] at hok
+              subst hok
+              exact ⟨rfl, rfl, by rw [hmeq], by rw [hn3z], hov1⟩
+          · simp [hn1b, hn2b, hn3z] at hok; subst hok; exact absurd hnn (by decide)
+      · simp [hmag, hmeq] at hok; subst hok; exact absurd hnn (by decide)
+  · simp [hlen, hcap_lo, hcap_hi, hcap_al] at hok; subst hok; exact absurd hnn (by decide)
+
+/-- **BS1.5 (Root 3 Release Admission Soundness)**:
+`cap_ba_release_admit args = some 1` forces `¬(args.len < 144)`, `¬(n_valid < thr)`, `¬(rel_svn < floor)`,
+`rel_epoch = eff_epoch`, `rel_class = pinned_class`, and `rel_tier = pinned_tier`. -/
+theorem cap_ba_release_admit_sound (args : Slice)
+    (hok : cap_ba_release_admit args = some 1#64) :
+    BitVec.slt args.len 144#64 = false ∧
+    ∃ n_valid thr rel_epoch eff_epoch rel_svn floor rel_class pin_class rel_tier pin_tier : W,
+      Slice.load args 0#64 0 8 = some n_valid ∧
+      Slice.load args 8#64 0 8 = some thr ∧
+      Slice.load args 56#64 0 8 = some rel_epoch ∧
+      Slice.load args 64#64 0 8 = some eff_epoch ∧
+      Slice.load args 72#64 0 8 = some rel_svn ∧
+      Slice.load args 80#64 0 8 = some floor ∧
+      Slice.load args 96#64 0 8 = some rel_class ∧
+      Slice.load args 104#64 0 8 = some pin_class ∧
+      Slice.load args 112#64 0 8 = some rel_tier ∧
+      Slice.load args 120#64 0 8 = some pin_tier ∧
+      BitVec.slt n_valid thr = false ∧
+      BitVec.slt rel_svn floor = false ∧
+      rel_epoch = eff_epoch ∧
+      rel_class = pin_class ∧
+      rel_tier = pin_tier := by
+  unfold cap_ba_release_admit at hok
+  cases hlen : BitVec.slt args.len 144#64 with
+  | true => simp [hlen] at hok
+  | false =>
+    simp [hlen] at hok
+    cases h0 : Slice.load args 0#64 0 8 with | none => rw [h0] at hok; contradiction | some n_valid =>
+    rw [h0] at hok; dsimp only [bind, Option.bind] at hok
+    cases h8 : Slice.load args 8#64 0 8 with | none => rw [h8] at hok; contradiction | some thr =>
+    rw [h8] at hok; dsimp only [bind, Option.bind] at hok
+    cases h16 : Slice.load args 16#64 0 8 with | none => rw [h16] at hok; contradiction | some rot =>
+    rw [h16] at hok; dsimp only [bind, Option.bind] at hok
+    cases h24 : Slice.load args 24#64 0 8 with | none => rw [h24] at hok; contradiction | some n_cur =>
+    rw [h24] at hok; dsimp only [bind, Option.bind] at hok
+    cases h32 : Slice.load args 32#64 0 8 with | none => rw [h32] at hok; contradiction | some thr_cur =>
+    rw [h32] at hok; dsimp only [bind, Option.bind] at hok
+    cases h40 : Slice.load args 40#64 0 8 with | none => rw [h40] at hok; contradiction | some rkind =>
+    rw [h40] at hok; dsimp only [bind, Option.bind] at hok
+    cases h48 : Slice.load args 48#64 0 8 with | none => rw [h48] at hok; contradiction | some wkind =>
+    rw [h48] at hok; dsimp only [bind, Option.bind] at hok
+    cases h56 : Slice.load args 56#64 0 8 with | none => rw [h56] at hok; contradiction | some rep =>
+    rw [h56] at hok; dsimp only [bind, Option.bind] at hok
+    cases h64 : Slice.load args 64#64 0 8 with | none => rw [h64] at hok; contradiction | some eep =>
+    rw [h64] at hok; dsimp only [bind, Option.bind] at hok
+    cases h72 : Slice.load args 72#64 0 8 with | none => rw [h72] at hok; contradiction | some rsvn =>
+    rw [h72] at hok; dsimp only [bind, Option.bind] at hok
+    cases h80 : Slice.load args 80#64 0 8 with | none => rw [h80] at hok; contradiction | some flr =>
+    rw [h80] at hok; dsimp only [bind, Option.bind] at hok
+    cases h88 : Slice.load args 88#64 0 8 with | none => rw [h88] at hok; contradiction | some msvn =>
+    rw [h88] at hok; dsimp only [bind, Option.bind] at hok
+    cases h96 : Slice.load args 96#64 0 8 with | none => rw [h96] at hok; contradiction | some rcls =>
+    rw [h96] at hok; dsimp only [bind, Option.bind] at hok
+    cases h104 : Slice.load args 104#64 0 8 with | none => rw [h104] at hok; contradiction | some pcls =>
+    rw [h104] at hok; dsimp only [bind, Option.bind] at hok
+    cases h112 : Slice.load args 112#64 0 8 with | none => rw [h112] at hok; contradiction | some rtier =>
+    rw [h112] at hok; dsimp only [bind, Option.bind] at hok
+    cases h120 : Slice.load args 120#64 0 8 with | none => rw [h120] at hok; contradiction | some ptier =>
+    rw [h120] at hok; dsimp only [bind, Option.bind] at hok
+    cases h128 : Slice.load args 128#64 0 8 with | none => rw [h128] at hok; contradiction | some ms1 =>
+    rw [h128] at hok; dsimp only [bind, Option.bind] at hok
+    cases h136 : Slice.load args 136#64 0 8 with | none => rw [h136] at hok; contradiction | some cs1 =>
+    rw [h136] at hok; dsimp only [bind, Option.bind] at hok
+    have hthr : BitVec.slt n_valid thr = false := by
+      cases hc : BitVec.slt n_valid thr with | false => rfl | true => simp [hc] at hok
+    have hsvn : BitVec.slt rsvn flr = false := by
+      cases hc : BitVec.slt rsvn flr with | false => rfl | true => simp [hc] at hok
+    have hep : rep = eep := by
+      by_cases h : rep = eep
+      · exact h
+      · simp [h] at hok
+    have hcls : rcls = pcls := by
+      by_cases h : rcls = pcls
+      · exact h
+      · simp [h] at hok
+    have htr : rtier = ptier := by
+      by_cases h : rtier = ptier
+      · exact h
+      · simp [h] at hok
+    exact ⟨rfl, n_valid, thr, rep, eep, rsvn, flr, rcls, pcls, rtier, ptier,
+           rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hthr, hsvn, hep, hcls, htr⟩
+
+/-- **BS1.6 (Root 3 Release Admission Rejects Rollback)**:
+if `rel_svn < floor`, `cap_ba_release_admit` never returns `some 1`. -/
+theorem cap_ba_release_admit_rollback_reject (args : Slice) (rel_svn floor : W)
+    (hs : Slice.load args 72#64 0 8 = some rel_svn)
+    (hf : Slice.load args 80#64 0 8 = some floor)
+    (hlt : BitVec.slt rel_svn floor = true) :
+    cap_ba_release_admit args ≠ some 1#64 := by
+  intro hok
+  obtain ⟨_, _, _, _, _, rsvn, flr, _, _, _, _, _, _, _, _, h72, h80, _, _, _, _, _, hsvn, _, _, _⟩ :=
+    cap_ba_release_admit_sound args hok
+  rw [hs] at h72; rw [hf] at h80; cases h72; cases h80
+  exact Bool.noConfusion (hsvn.symm.trans hlt)
+
+/-- **BS1.7 (Root 11 Egress Admission Soundness)**:
+`cap_egress_allowed args = some 1` forces `¬(args.len < 152)` and enforces both `cap_sinks` and `dom_sinks_ceil`
+(`(cap_sinks &&& req_sink) = req_sink` and `(dom_sinks_ceil &&& req_sink) = req_sink`). -/
+theorem cap_egress_allowed_sound (args : Slice)
+    (hok : cap_egress_allowed args = some 1#64) :
+    BitVec.slt args.len 152#64 = false ∧
+    ∃ cap_sinks dom_sinks_ceil req_sink : W,
+      Slice.load args 96#64 0 8 = some cap_sinks ∧
+      Slice.load args 120#64 0 8 = some dom_sinks_ceil ∧
+      Slice.load args 128#64 0 8 = some req_sink ∧
+      (cap_sinks &&& req_sink) = req_sink ∧
+      (dom_sinks_ceil &&& req_sink) = req_sink := by
+  unfold cap_egress_allowed at hok
+  cases hlen : BitVec.slt args.len 152#64 with
+  | true => simp [hlen] at hok
+  | false =>
+    simp [hlen] at hok
+    cases h0 : Slice.load args 0#64 0 8 with | none => rw [h0] at hok; contradiction | some a0 =>
+    rw [h0] at hok; dsimp only [bind, Option.bind] at hok
+    cases h8 : Slice.load args 8#64 0 8 with | none => rw [h8] at hok; contradiction | some a1 =>
+    rw [h8] at hok; dsimp only [bind, Option.bind] at hok
+    cases h16 : Slice.load args 16#64 0 8 with | none => rw [h16] at hok; contradiction | some a2 =>
+    rw [h16] at hok; dsimp only [bind, Option.bind] at hok
+    cases h24 : Slice.load args 24#64 0 8 with | none => rw [h24] at hok; contradiction | some a3 =>
+    rw [h24] at hok; dsimp only [bind, Option.bind] at hok
+    cases h32 : Slice.load args 32#64 0 8 with | none => rw [h32] at hok; contradiction | some a4 =>
+    rw [h32] at hok; dsimp only [bind, Option.bind] at hok
+    cases h40 : Slice.load args 40#64 0 8 with | none => rw [h40] at hok; contradiction | some a5 =>
+    rw [h40] at hok; dsimp only [bind, Option.bind] at hok
+    cases h48 : Slice.load args 48#64 0 8 with | none => rw [h48] at hok; contradiction | some a6 =>
+    rw [h48] at hok; dsimp only [bind, Option.bind] at hok
+    cases h56 : Slice.load args 56#64 0 8 with | none => rw [h56] at hok; contradiction | some a7 =>
+    rw [h56] at hok; dsimp only [bind, Option.bind] at hok
+    cases h64 : Slice.load args 64#64 0 8 with | none => rw [h64] at hok; contradiction | some a8 =>
+    rw [h64] at hok; dsimp only [bind, Option.bind] at hok
+    cases h72 : Slice.load args 72#64 0 8 with | none => rw [h72] at hok; contradiction | some a9 =>
+    rw [h72] at hok; dsimp only [bind, Option.bind] at hok
+    cases h80 : Slice.load args 80#64 0 8 with | none => rw [h80] at hok; contradiction | some a10 =>
+    rw [h80] at hok; dsimp only [bind, Option.bind] at hok
+    cases h88 : Slice.load args 88#64 0 8 with | none => rw [h88] at hok; contradiction | some a11 =>
+    rw [h88] at hok; dsimp only [bind, Option.bind] at hok
+    cases h96 : Slice.load args 96#64 0 8 with | none => rw [h96] at hok; contradiction | some cap_sinks =>
+    rw [h96] at hok; dsimp only [bind, Option.bind] at hok
+    cases h104 : Slice.load args 104#64 0 8 with | none => rw [h104] at hok; contradiction | some a13 =>
+    rw [h104] at hok; dsimp only [bind, Option.bind] at hok
+    cases h112 : Slice.load args 112#64 0 8 with | none => rw [h112] at hok; contradiction | some a14 =>
+    rw [h112] at hok; dsimp only [bind, Option.bind] at hok
+    cases h120 : Slice.load args 120#64 0 8 with | none => rw [h120] at hok; contradiction | some dom_ceil =>
+    rw [h120] at hok; dsimp only [bind, Option.bind] at hok
+    cases h128 : Slice.load args 128#64 0 8 with | none => rw [h128] at hok; contradiction | some req_sink =>
+    rw [h128] at hok; dsimp only [bind, Option.bind] at hok
+    cases h136 : Slice.load args 136#64 0 8 with | none => rw [h136] at hok; contradiction | some a17 =>
+    rw [h136] at hok; dsimp only [bind, Option.bind] at hok
+    cases h144 : Slice.load args 144#64 0 8 with | none => rw [h144] at hok; contradiction | some a18 =>
+    rw [h144] at hok; dsimp only [bind, Option.bind] at hok
+    have hcs : (cap_sinks &&& req_sink) = req_sink := by
+      by_cases h : (cap_sinks &&& req_sink) = req_sink
+      · exact h
+      · simp [h] at hok
+    have hdc : (dom_ceil &&& req_sink) = req_sink := by
+      by_cases h : (dom_ceil &&& req_sink) = req_sink
+      · exact h
+      · simp [h] at hok
+    exact ⟨rfl, cap_sinks, dom_ceil, req_sink, rfl, rfl, rfl, hcs, hdc⟩
+
+/-- **IPC32.1 (Push32 Bounds Safety)**:
+`ipc_ring_push32` rejects short ring (`< 528`) or descriptor (`< 32`) buffers without mutating `ring`. -/
+theorem ipc_ring_push32_short_fails (ring desc_in : Slice)
+    (hshort : BitVec.slt ring.len 528#64 = true ∨ BitVec.slt desc_in.len 32#64 = true) :
+    ipc_ring_push32 ring desc_in = some ((-1#64), ring) := by
+  unfold ipc_ring_push32
+  rcases hshort with h | h <;> simp [h]
+
+/-- **IPC32.2 (Take32 Empty Ring)**:
+when `head = tail` and `mask = 15`, `ipc_take32` returns `-1` without mutating `ring` or `out`. -/
+theorem ipc_take32_empty_returns_neg1 (ring out : Slice) (h : W)
+    (hr : BitVec.slt ring.len 528#64 = false) (ho : BitVec.slt out.len 32#64 = false)
+    (hh : Slice.load ring 0#64 0 4 = some h)
+    (ht : Slice.load ring 4#64 0 4 = some h)
+    (hm : Slice.load ring 8#64 0 4 = some 15#64) :
+    ipc_take32 ring out = some ((-1#64), ring, out) := by
+  unfold ipc_take32
+  simp [hr, ho, hh, ht, hm]
+  have hlf : loopFuel = (loopFuel - 1) + 1 := by decide
+  rw [hlf, ipc_take32.loop_8]
+  simp [Flow.done]
+
+/-- **IPC32.3 (Retire32 Bounds Safety)**:
+`ipc_retire32` rejects short ring buffers (`< 528`) without mutating `ring`. -/
+theorem ipc_retire32_short_fails (ring : Slice) (src_dom_id src_dom_gen : W)
+    (hshort : BitVec.slt ring.len 528#64 = true) :
+    ipc_retire32 ring src_dom_id src_dom_gen = some ((-1#64), ring) := by
+  unfold ipc_retire32
+  simp [hshort]
 
 end AlienOSCapstoneBridge
