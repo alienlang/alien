@@ -1192,16 +1192,18 @@
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK"))))
 
-;; Check both SHA dispatch settings without giving emulation any timing interpretation: `sha` is "sha256" (SHA-NI /
-;; ARMv8 SHA-2 switches), "sha512" (ALIEN_NO_HW_SHA), "pqc" (ALIEN_NO_HW_PQC: AVX2 Keccak-4x and NTT leaves) or "" for
-;; suites without a hardware switch.
+;; Check both hardware dispatch settings without giving emulation any timing interpretation: `sha` is "sha256" (SHA-NI /
+;; ARMv8 SHA-2 switches), "sha512" (ALIEN_NO_HW_SHA), "pqc" (ALIEN_NO_HW_PQC: AVX2 Keccak-4x and NTT leaves), "modexp"
+;; (ALIEN_NO_HW_MOD: x86-64 BMI2+ADX+AVX2 Montgomery leaves) or "" for suites without a hardware switch.
 (def- run-linked-crypto-binary ((repo-dir str) (label str) (cmd (list str)) (marker str) (sha str) (a64 bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let ((scalar (cond ((equal sha "sha512") (list (cons "ALIEN_NO_HW_SHA" "1")))
                       ((equal sha "pqc") (list (cons "ALIEN_NO_HW_PQC" "1")))
+                      ((equal sha "modexp") (list (cons "ALIEN_NO_HW_MOD" "1")))
                       (a64 (list (cons "ALIEN_A64_SHA2" "0")))
                       (t (list (cons "ALIEN_NO_SHA_NI" "1")))))
         (auto (cond ((equal sha "sha512") (list (cons "ALIEN_NO_HW_SHA" nil)))
                     ((equal sha "pqc") (list (cons "ALIEN_NO_HW_PQC" nil)))
+                    ((equal sha "modexp") (list (cons "ALIEN_NO_HW_MOD" nil)))
                     (a64 (list (cons "ALIEN_A64_SHA2" "1") (cons "ALIEN_NO_SHA_NI" nil)))
                     (t (list (cons "ALIEN_NO_SHA_NI" nil))))))
     (if (fx> (len sha) 0)
@@ -1221,8 +1223,11 @@
                   (append (list alien opt "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin) target)
                   nil nil tally))
          (cmd (if (null qemu) (list bin) (list qemu "-cpu" "max" bin)))
-         (sha (cond ((equal suite "sha256_hw_parity_test") "sha256") ((equal suite "sha512_hw_parity_test") "sha512")
-                    ((equal suite "pqc_simd_parity_test") "pqc") (t ""))))
+         (sha (cond ((or (equal suite "sha256_hw_parity_test") (equal suite "hmac_sha256_keyed_test") (equal suite "sha1_test")) "sha256")
+                    ((equal suite "sha512_hw_parity_test") "sha512")
+                    ((equal suite "pqc_simd_parity_test") "pqc")
+                    ((and (equal suite "modexp_ct_test") (null qemu)) "modexp")
+                    (t ""))))
     (if (fx> (car built) (car tally))
       (->> built
         (run-linked-crypto-binary repo-dir label cmd marker sha (not (null qemu)))
@@ -1316,6 +1321,10 @@
     (run-linked-crypto repo-dir alien tmp-dir "sha512_hw_parity_test" "PASS SHA-512/SHA-384: 4101 lengths (0..4096 + 4 large), 7 FIPS 180-4 known answers")
     (run-linked-crypto repo-dir alien tmp-dir "blake2b_test" "PASS BLAKE2b: RFC 7693 KATs, 650-case sweep (21102 B), closures, and 9 error checks")
     (run-linked-crypto repo-dir alien tmp-dir "sha1_test" "PASS SHA-1/HMAC-SHA1: FIPS 180-4 KATs, RFC 2202 7/7, 357-case sweep (7140 B), closures, and 3 error checks")
+    (run-linked-crypto repo-dir alien tmp-dir "hmac_sha256_keyed_test"
+      "PASS HMAC-SHA256 keyed: RFC 4231 7/7, 330 boundary + 400 random pairs, 64 KiB/arena, closures, and 8 error checks")
+    (run-linked-crypto repo-dir alien tmp-dir "modexp_ct_test"
+      "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 12 error checks")
     (run-linked-crypto repo-dir alien tmp-dir "pqc_simd_parity_test"
       "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")
     (run-linked-crypto repo-dir alien tmp-dir "ct_dudect_linked" "PASS linked smoke (no timing claim)")))
@@ -3723,20 +3732,23 @@
          (cosmo (if (or all-p (equal section "cosmo_star")) (run-cosmo-star repo alien tmp turbo) turbo)))
     (if (or all-p (equal section "gnss_nav")) (run-gnss-nav repo alien tmp cosmo) cosmo)))
 
-;; Counts the displayed package headings, grouped classical modules, and scripting table entries.
-(def- catalog-count (lines apps scripts)
+;; Counts the displayed package headings, grouped classical modules, and scripting extension bullet entries.
+(def- catalog-count (lines apps scripts in-scripts)
   (if (null lines) (cons apps scripts)
     (let ((line (car lines)))
-      (cond ((s/starts-with line "### `") (catalog-count (cdr lines) (fx+ apps 1) scripts))
+      (cond ((s/starts-with line "### `") (catalog-count (cdr lines) (fx+ apps 1) scripts nil))
         ((s/starts-with line "## Classical Statistics, Optimization, and Tree ML")
-         (catalog-count (cdr lines) (fx+ apps (fx- (len (s/split-str line "[`")) 1)) scripts))
-        ((and (s/starts-with line "| `") (s/contains line ".aln`](")) (catalog-count (cdr lines) apps (fx+ scripts 1)))
-        (t (catalog-count (cdr lines) apps scripts))))))
+         (catalog-count (cdr lines) (fx+ apps (fx- (len (s/split-str line "[`")) 1)) scripts nil))
+        ((s/starts-with line "## Scripting Extensions") (catalog-count (cdr lines) apps scripts t))
+        ((s/starts-with line "## ") (catalog-count (cdr lines) apps scripts nil))
+        ((and in-scripts (s/starts-with line "  - **File:** [`") (s/contains line ".aln`]("))
+         (catalog-count (cdr lines) apps (fx+ scripts 1) t))
+        (t (catalog-count (cdr lines) apps scripts in-scripts))))))
 
 ;; Keeps the library README summary synchronized with its documented package catalog.
 (def- run-catalog-count (repo-dir tally) (!io !fs-ro)
   (let* ((lines (s/split-lines (read-file (sh/path-join repo-dir "lib/README.md"))))
-         (counts (catalog-count lines 0 0))
+         (counts (catalog-count lines 0 0 nil))
          (expected (cat "(" (str (fx+ (car counts) (cdr counts))) " documented package entries: "
                         (str (car counts)) " packages below"))
          (scripts (cat "plus " (str (cdr counts)) " scripting modules"))

@@ -846,13 +846,25 @@ xcl_step(St, Ins, Av) ->
                                     Av,
                                     E0
                                 );
-                                false -> xcl_finish(
-                                    St,
-                                    Ins,
-                                    xcl_add2_v(xcl_rv(St, al_car(al_at(Ins, 3))), xcl_rv(St, al_nth(1, al_at(Ins, 3)))),
-                                    Av,
-                                    E0
-                                )
+                                false -> case (Op =:= 17) of
+                                    true -> xcl_finish(
+                                        St,
+                                        Ins,
+                                        xcl_norm(Gv),
+                                        Av,
+                                        case (xcl_rv(St, al_at(Ins, 9)) =:= 2) of
+                                            true -> al_cons("secret variable shift count", E0);
+                                            false -> E0
+                                        end
+                                    );
+                                    false -> xcl_finish(
+                                        St,
+                                        Ins,
+                                        xcl_add2_v(xcl_rv(St, al_car(al_at(Ins, 3))), xcl_rv(St, al_nth(1, al_at(Ins, 3)))),
+                                        Av,
+                                        E0
+                                    )
+                                end
                             end
                         end
                     end
@@ -1393,7 +1405,16 @@ xcl_x64_ecc_leaves() ->
         "rt_p256_mont_mul_hw",
         "rt_p256_mont_sq_hw",
         "rt_p256_add_hw",
-        "rt_p256_sub_hw"
+        "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ].
 
 %% Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
@@ -1414,6 +1435,7 @@ xcl_policy(Arch, Name) ->
                 ["rt_sha512_blocks_hw", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
                 ["rt_sha256_blocks_shani", 2, 0],
+                ["rt_sha1_blocks_shani", 2, 0],
                 ["rt_ntt_a64", 2, 0],
                 ["rt_pqmul_a64", 2, 0]
             ];
@@ -1426,15 +1448,20 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
                 ["rt_aead_chacha20_avx2", 1, 1],
+                ["rt_aead_chacha20_avx512", 1, 1],
+                ["rt_aead_aes256_gcm_siv_hw", 1, 1],
                 ["rt_sha512_blocks_hw", 2, 0],
+                ["rt_sha512_blocks_avx512", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
                 ["rt_keccak4x_hw", 2, 0],
                 ["rt_ntt_avx2", 2, 4],
                 ["rt_pqmul_avx2", 2, 2],
-                ["rt_sha256_blocks_shani", 2, 0]
+                ["rt_sha256_blocks_shani", 2, 0],
+                ["rt_sha1_blocks_shani", 2, 0]
             ]
     end,
-    case ((Arch =:= "x86-64") andalso (Name =:= "rt_ecc_hw_probe")) of
+    case ((Arch =:= "x86-64") andalso
+        ((Name =:= "rt_ecc_hw_probe") orelse (Name =:= "rt_modexp_hw_probe"))) of
         true -> al_vec([0, 0]);
         false -> case ((Arch =:= "x86-64") andalso al_truthy(member(Name, xcl_x64_ecc_leaves()))) of
             true -> al_vec([3, 0]);
@@ -1473,6 +1500,7 @@ xcl_known_leaves(Arch) ->
                 "rt_sha512_blocks_hw",
                 "rt_keccak1x_hw",
                 "rt_sha256_blocks_shani",
+                "rt_sha1_blocks_shani",
                 "rt_ntt_a64",
                 "rt_pqmul_a64"
             ];
@@ -1486,13 +1514,18 @@ xcl_known_leaves(Arch) ->
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
                     "rt_aead_chacha20_avx2",
+                    "rt_aead_chacha20_avx512",
+                    "rt_aead_aes256_gcm_siv_hw",
                     "rt_sha512_blocks_hw",
+                    "rt_sha512_blocks_avx512",
                     "rt_keccak1x_hw",
                     "rt_keccak4x_hw",
                     "rt_ntt_avx2",
                     "rt_pqmul_avx2",
                     "rt_sha256_blocks_shani",
-                    "rt_ecc_hw_probe"
+                    "rt_sha1_blocks_shani",
+                    "rt_ecc_hw_probe",
+                    "rt_modexp_hw_probe"
                 ],
                 xcl_x64_ecc_leaves()
             )
@@ -1586,13 +1619,20 @@ xcl_audit(Code, P, Size, Addr, Arch, Sym, Pol) ->
         true -> 0;
         false -> 7
     end,
-    St0 = xcl_init_st(
-        al_at(Av, 0),
-        case (Pk =:= 1) of
-            true -> [al_cons(Ctxk, 3)];
-            false -> nil
+    InitRegs = case (Pk =:= 1) of
+        true -> [al_cons(Ctxk, 3)];
+        false -> case ((Arch =:= "x86-64") andalso
+            ((Sym =:= "rt_p256_madd_hw") orelse
+                (Sym =:= "rt_fe25519_ed_add_hw") orelse
+                (Sym =:= "rt_mont_gather_hw"))) of
+            true -> [al_cons(2, 2)];
+            false -> case ((Arch =:= "x86-64") andalso (Sym =:= "rt_ecc_lookup_hw")) of
+                true -> [al_cons(8, 2)];
+                false -> nil
+            end
         end
-    ),
+    end,
+    St0 = xcl_init_st(al_at(Av, 0), InitRegs),
     Extra = case (al_len(Pol) > 2) of
         true -> al_at(Pol, 2);
         false -> nil
@@ -2114,9 +2154,12 @@ xcl_x86_grp2(Code, P0, Q, End, Pf, Rex, B) ->
             case (al_wrap((P0 + N)) > End) of
                 true -> xcl_bad(0, "truncated");
                 false ->
-                    xcl_eop(
+                    Ins = xcl_eop(
                         N,
-                        0,
+                        case (B >= 210) of
+                            true -> 17;
+                            false -> 0
+                        end,
                         Mr,
                         [Ek],
                         case al_truthy(Byte) of
@@ -2131,7 +2174,11 @@ xcl_x86_grp2(Code, P0, Q, End, Pf, Rex, B) ->
                             false -> [80]
                         end,
                         "shift"
-                    )
+                    ),
+                    case (B >= 210) of
+                        true -> vec_set(Ins, 9, 1);
+                        false -> Ins
+                    end
             end
     end.
 
@@ -2737,7 +2784,7 @@ xcl_x86_adx(Code, P0, Q, End, Pf, Rex) ->
             )
     end.
 
-%% Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+%% Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 % -spec xcl_x86_0f38(string(), integer(), integer(), integer(), integer(), integer()) -> any().
 xcl_x86_0f38(Code, P0, Q, End, Pf, Rex) ->
     case (Q >= End) of
@@ -2752,11 +2799,14 @@ xcl_x86_0f38(Code, P0, Q, End, Pf, Rex) ->
                         true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 0, "aesimc", nil, nil, nil);
                         false -> case ((Pf =:= 1) andalso (B =:= 23)) of
                             true -> xcl_xop(Code, P0, Q, End, Rex, 3, 16, 0, "ptest", nil, nil, nil);
-                            false -> case ((Pf =:= 0) andalso (B =:= 203)) of
-                                true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256rnds2", nil, nil, [16]);
-                                false -> case ((Pf =:= 0) andalso ((B =:= 204) orelse (B =:= 205))) of
-                                    true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256msg", nil, nil, nil);
-                                    false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 1)), ("unknown opcode 0x0f 0x38 0x" ++ xcl_hex(B)))
+                            false -> case ((Pf =:= 0) andalso ((B =:= 200) orelse (B =:= 201) orelse (B =:= 202))) of
+                                true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha1", nil, nil, nil);
+                                false -> case ((Pf =:= 0) andalso (B =:= 203)) of
+                                    true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256rnds2", nil, nil, [16]);
+                                    false -> case ((Pf =:= 0) andalso ((B =:= 204) orelse (B =:= 205))) of
+                                        true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256msg", nil, nil, nil);
+                                        false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 1)), ("unknown opcode 0x0f 0x38 0x" ++ xcl_hex(B)))
+                                    end
                                 end
                             end
                         end
@@ -2765,7 +2815,7 @@ xcl_x86_0f38(Code, P0, Q, End, Pf, Rex) ->
             end
     end.
 
-%% Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+%% Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 % -spec xcl_x86_0f3a(string(), integer(), integer(), integer(), integer(), integer()) -> any().
 xcl_x86_0f3a(Code, P0, Q, End, Pf, Rex) ->
     case (Q >= End) of
@@ -2776,7 +2826,10 @@ xcl_x86_0f3a(Code, P0, Q, End, Pf, Rex) ->
                 true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 1, "sse3a", nil, nil, nil);
                 false -> case ((Pf =:= 1) andalso (B =:= 223)) of
                     true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 1, "aeskeygenassist", nil, nil, nil);
-                    false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 1)), ("unknown opcode 0x0f 0x3a 0x" ++ xcl_hex(B)))
+                    false -> case ((Pf =:= 0) andalso (B =:= 204)) of
+                        true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 1, "sha1rnds4", nil, nil, nil);
+                        false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 1)), ("unknown opcode 0x0f 0x3a 0x" ++ xcl_hex(B)))
+                    end
                 end
             end
     end.

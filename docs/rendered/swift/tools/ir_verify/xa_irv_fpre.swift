@@ -1662,6 +1662,16 @@ private func xavFpKnownStubP(_ nm: String) -> Bool {
         nm == "rt_fe25519_sub_hw" ||
         nm == "rt_p256_add_hw" ||
         nm == "rt_p256_sub_hw" ||
+        nm == "rt_p256_dbl_hw" ||
+        nm == "rt_p256_madd_hw" ||
+        nm == "rt_fe25519_ed_dbl_hw" ||
+        nm == "rt_fe25519_ed_add_hw" ||
+        nm == "rt_ecc_lookup_hw" ||
+        nm == "rt_modexp_hw_probe" ||
+        nm == "rt_mont_mul_hw" ||
+        nm == "rt_mont_sqr_hw" ||
+        nm == "rt_mont_gather_hw" ||
+        nm == "rt_mont_rmodn_hw" ||
         nm == "rt_ffi_bmi2_probe" ||
         nm == "rt_ffi_leb128_dec_bmi2" ||
         nm == "rt_ffi_leb128_enc_bmi2" ||

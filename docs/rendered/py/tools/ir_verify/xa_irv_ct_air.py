@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 227 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1085,14 +1085,35 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_sha512") or
         al_equal(name, "rt_b_bytes_sha384") or
         al_equal(name, "rt_b_bytes_sha1") or
+        al_equal(name, "rt_b_bytes_hmac_sha256_init") or
         al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x") or
         al_equal(name, "rt_b_bytes_keccak_xof4x")):
         return "keccak"
-    elif (al_equal(name, "rt_b_hmac_sha256") or al_equal(name, "rt_b_bytes_hmac_sha1")):
+    elif (al_equal(name, "rt_b_hmac_sha256") or
+        al_equal(name, "rt_b_bytes_hmac_sha1") or
+        al_equal(name, "rt_b_bytes_hmac_sha256_mac")):
         return "hmac"
     elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):
         return "blake2b"
+    elif al_equal(name, "rt_b_bytes_aes128_ecb_block"):
+        return "aead-ecb"
+    elif (al_equal(name, "rt_b_bytes_aes128_gcm_seal") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_seal") or
+        al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") or
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal")):
+        return "aead-seal"
+    elif (al_equal(name, "rt_b_bytes_aes128_gcm_open") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_open") or
+        al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") or
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_open") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_open")):
+        return "aead-open"
+    elif al_equal(name, "rt_b_bytes_modexp_ct"):
+        return "modexp"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif al_equal(name, "rt_alloc"):
@@ -1185,6 +1206,10 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_hmac(c, name, args, site, where)
     elif al_equal(kind, "blake2b"):
         return xct_rt_blake2b(c, name, args, site, where)
+    elif (al_equal(kind, "aead-ecb") or al_equal(kind, "aead-seal") or al_equal(kind, "aead-open")):
+        return xct_rt_aead(c, kind, name, args, site, where)
+    elif al_equal(kind, "modexp"):
+        return xct_rt_modexp(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
         return xct_rt_strcopy(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
@@ -1378,6 +1403,7 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
         al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_sha384") or
         al_equal(name, "rt_b_bytes_sha1") or
+        al_equal(name, "rt_b_bytes_hmac_sha256_init") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
     c2 = (
@@ -1394,9 +1420,9 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
     cs, cfx = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, True)
     return (xct_rg_put((xct_viol(c3, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c3), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 
-# CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
-# pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
-# hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+# CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+# be public (they select the key/state path and fix the block count and padding); the hash compression is
+# data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     k = xct_base_ids(xct_arg(args, 0))
     m = xct_base_ids(xct_arg(args, 1))
@@ -1445,10 +1471,56 @@ def xct_rt_blake2b(c: XaiCfgMap, name: str, args: list[Any], site: str, where: s
     cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
     return (xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 
+# CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+# `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+# length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+# content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+# bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+def xct_rt_aead(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, where: str):
+    ecb = al_equal(kind, "aead-ecb")
+    opn = al_equal(kind, "aead-open")
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = (None if al_truthy(ecb) else xct_arg(args, 2))
+    a3 = (None if al_truthy(ecb) else xct_arg(args, 3))
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("key pointer passed to " + name), where), a1, (("block" if al_truthy(ecb) else "nonce/iv") + " pointer passed to " + name), where)
+    c2 = (
+        c1
+        if al_truthy(ecb)
+        else xct_need_pub(xct_need_pub(c1, a2, ("aad pointer passed to " + name), where), a3, (("ciphertext" if al_truthy(opn) else "plaintext") + " pointer passed to " + name), where)
+    )
+    ids0 = append(xct_base_ids(a0), xct_base_ids(a1))
+    ids = (ids0 if al_truthy(ecb) else append(ids0, append(xct_base_ids(a2), xct_base_ids(a3))))
+    ln = (map_put({}, 16, True) if al_truthy(ecb) else (xav_list_fold((lambda m, n: map_put(m, al_wrap((n + 16)), True)), {}, map_keys(xct_ln(a3))) if ((not al_truthy(opn)) and (not (xct_ln(a3) is None))) else None))
+    ms, mfx = xct_rg_read_meta(c2, ids)
+    cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
+    c3 = xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str")
+    ret = (
+        xct_with_po(xct_mk(None, 0, 0, None, None, map_put({}, site, True), None), 2)
+        if al_truthy(opn)
+        else xct_with_ln(xct_ptr_av(site, "str"), ln)
+    )
+    return (c3, ret)
+
+# CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+# (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+# linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+def xct_rt_modexp(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where)
+    ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)))
+    ms, mfx = xct_rg_read_meta(c1, ids)
+    cs, cfx = xct_rg_read_loop(c1, ids, 16, None, True)
+    return (xct_rg_put((xct_viol(c1, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c1), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)))
+
 # Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 def xct_hash_ln(name: str, a3):
     if al_equal(name, "rt_b_bytes_sha1"):
         return map_put({}, 20, True)
+    elif al_equal(name, "rt_b_bytes_hmac_sha256_init"):
+        return map_put({}, 64, True)
     elif al_equal(name, "rt_b_sha256"):
         return map_put({}, 32, True)
     elif al_equal(name, "rt_b_bytes_sha512"):

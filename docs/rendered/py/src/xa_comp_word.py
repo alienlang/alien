@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -97,6 +97,32 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     elif al_equal(name, "bytes-chacha20-poly1305-open"):
         return [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
+    elif al_equal(name, "bytes-aes256-gcm-siv-seal"):
+        return [4, "rt_b_bytes_aes256_gcm_siv_seal", "rt_clo_bytes_aes256_gcm_siv_seal"]
+    elif al_equal(name, "bytes-aes256-gcm-siv-open"):
+        return [4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"]
+    elif al_equal(name, "secret-slot-from-bytes"):
+        return [1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"]
+    elif al_equal(name, "secret-slot-random"):
+        return [1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
+    elif al_equal(name, "secret-slot-len"):
+        return [1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"]
+    elif al_equal(name, "secret-slot-wipe!"):
+        return [1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"]
+    elif al_equal(name, "secret-slot-aead-seal"):
+        return [5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"]
+    elif al_equal(name, "secret-slot-aead-open"):
+        return [5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"]
+    elif al_equal(name, "secret-slot-hmac-into"):
+        return [3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"]
+    elif al_equal(name, "secret-slot-hkdf-expand"):
+        return [4, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand"]
+    elif al_equal(name, "secret-slot-hkdf-iv12"):
+        return [3, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12"]
+    elif al_equal(name, "secret-slot-aes128-ecb"):
+        return [2, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb"]
+    elif al_equal(name, "secret-slot-ct-eq"):
+        return [2, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq"]
     elif al_equal(name, "bytes-keccak-f1600"):
         return [1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"]
     elif al_equal(name, "bytes-sha512"):
@@ -107,10 +133,16 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"]
     elif al_equal(name, "bytes-hmac-sha1"):
         return [2, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"]
+    elif al_equal(name, "bytes-hmac-sha256-init"):
+        return [1, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init"]
+    elif al_equal(name, "bytes-hmac-sha256-mac"):
+        return [2, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac"]
     elif al_equal(name, "bytes-blake2b"):
         return [3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     elif al_equal(name, "bytes-blake2b-param"):
         return [5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"]
+    elif al_equal(name, "bytes-modexp-ct"):
+        return [3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"]
     elif al_equal(name, "bytes-keccak-absorb"):
         return [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     elif al_equal(name, "bytes-keccak-sponge"):
@@ -133,6 +165,14 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"]
     elif al_equal(name, "i64-clz"):
         return [1, "rt_b_i64_clz", "rt_clo_i64_clz"]
+    elif al_equal(name, "crc32-ieee-str"):
+        return [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
+    elif al_equal(name, "crc32-ieee-u8-vec"):
+        return [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
+    elif al_equal(name, "adler32-update"):
+        return [4, "rt_b_adler32_update", "rt_clo_adler32_update"]
+    elif al_equal(name, "adler32-combine"):
+        return [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
     else:
         return None
 
@@ -183,7 +223,9 @@ def xa_word_aead4_p(hn):
         "bytes-aes256-gcm-seal-iv",
         "bytes-aes256-gcm-open-iv",
         "bytes-chacha20-poly1305-seal",
-        "bytes-chacha20-poly1305-open"
+        "bytes-chacha20-poly1305-open",
+        "bytes-aes256-gcm-siv-seal",
+        "bytes-aes256-gcm-siv-open"
     )
 
 # The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
@@ -225,6 +267,19 @@ def xa_word_sha1_p(hn, argc):
     else:
         return None
 
+# The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`.
+def xa_word_hmac_keyed_p(hn, argc):
+    if al_equal(hn, "bytes-hmac-sha256-init"):
+        return al_equal(argc, 1)
+    elif al_equal(hn, "bytes-hmac-sha256-mac"):
+        return al_equal(argc, 2)
+    else:
+        return None
+
+# The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+def xa_word_modexp_p(hn, argc):
+    return (al_equal(hn, "bytes-modexp-ct") and al_equal(argc, 3))
+
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 # f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 # XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -252,8 +307,22 @@ def xa_word_ret_type(hn, argc):
             "bytes-aes256-gcm-seal",
             "bytes-aes128-gcm-seal-iv",
             "bytes-aes256-gcm-seal-iv",
-            "bytes-chacha20-poly1305-seal"
+            "bytes-chacha20-poly1305-seal",
+            "bytes-aes256-gcm-siv-seal"
         ))):
+        return "str"
+    elif (al_equal(argc, 1) and
+        al_truthy(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))):
+        return 1
+    elif (al_equal(argc, 5) and al_equal(hn, "secret-slot-aead-seal")):
+        return "str"
+    elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-hmac-into")):
+        return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "secret-slot-hkdf-expand")):
+        return 1
+    elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-hkdf-iv12")):
+        return "str"
+    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-aes128-ecb")):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "f64->bits")):
         return "int"
@@ -271,8 +340,16 @@ def xa_word_ret_type(hn, argc):
         return "str"
     elif al_truthy(xa_word_sha1_p(hn, argc)):
         return "str"
+    elif al_truthy(xa_word_hmac_keyed_p(hn, argc)):
+        return "str"
+    elif al_truthy(xa_word_modexp_p(hn, argc)):
+        return "str"
     elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))):
         return "i64-vec"
+    elif ((al_equal(argc, 4) and
+            al_truthy(xa_str_in(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) or
+        (al_equal(argc, 3) and al_equal(hn, "adler32-combine"))):
+        return 1
     else:
         return 0
 
@@ -304,6 +381,35 @@ def xa_word_arg_type(hn, argc, idx):
             return 1
     elif (al_equal(argc, 4) and al_truthy(xa_word_aead4_p(hn))):
         return "str"
+    elif (al_equal(argc, 1) and al_equal(hn, "secret-slot-from-bytes")):
+        return "str"
+    elif (al_equal(argc, 1) and
+        al_truthy(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!"))):
+        return 1
+    elif (al_equal(argc, 5) and
+        al_truthy(xa_str_in(hn, "secret-slot-aead-seal", "secret-slot-aead-open"))):
+        if (idx < 2):
+            return 1
+        else:
+            return "str"
+    elif (al_equal(argc, 3) and
+        al_truthy(xa_str_in(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12"))):
+        if (idx < 2):
+            return 1
+        else:
+            return "str"
+    elif (al_equal(argc, 4) and al_equal(hn, "secret-slot-hkdf-expand")):
+        if al_equal(idx, 2):
+            return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-aes128-ecb")):
+        if al_equal(idx, 0):
+            return 1
+        else:
+            return "str"
+    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-ct-eq")):
+        return 1
     elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "bits->f64", "f16-bits->f32"))):
         return "int"
     elif al_truthy(xa_word_keccak_p(hn, argc)):
@@ -319,6 +425,10 @@ def xa_word_arg_type(hn, argc, idx):
         else:
             return "str"
     elif al_truthy(xa_word_sha1_p(hn, argc)):
+        return "str"
+    elif al_truthy(xa_word_hmac_keyed_p(hn, argc)):
+        return "str"
+    elif al_truthy(xa_word_modexp_p(hn, argc)):
         return "str"
     elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
         if al_equal(idx, 0):
@@ -337,6 +447,23 @@ def xa_word_arg_type(hn, argc, idx):
             return "str"
         else:
             return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "crc32-ieee-str")):
+        if al_equal(idx, 1):
+            return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "crc32-ieee-u8-vec")):
+        if al_equal(idx, 1):
+            return "u8-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "adler32-update")):
+        if al_equal(idx, 1):
+            return 0
+        else:
+            return 1
+    elif (al_equal(argc, 3) and al_equal(hn, "adler32-combine")):
+        return 1
     else:
         return 0
 
@@ -383,6 +510,10 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_aes128_gcm_seal_iv",
         "rt_b_bytes_aes256_gcm_seal_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_bytes_aes256_gcm_siv_seal",
+        "rt_b_secret_slot_aead_seal",
+        "rt_b_secret_slot_aes128_ecb",
+        "rt_b_secret_slot_hkdf_iv12",
         "rt_b_strbuf_to_str",
         "rt_fbip_strbuf_to_str",
         "rt_b_bytes_keccak_f1600",
@@ -392,14 +523,30 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_sha384",
         "rt_b_bytes_sha1",
         "rt_b_bytes_hmac_sha1",
+        "rt_b_bytes_hmac_sha256_init",
+        "rt_b_bytes_hmac_sha256_mac",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
+        "rt_b_bytes_modexp_ct",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
     )):
         return "string"
     elif (al_truthy(xa_word_rt_bitop_p(rtn)) or
-        al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))):
+        al_truthy(xa_str_in(
+            rtn,
+            "rt_b_bytes_xxh32",
+            "rt_b_bytes_xxh64_low",
+            "rt_b_crc32_ieee_str",
+            "rt_b_crc32_ieee_u8_vec",
+            "rt_b_adler32_update",
+            "rt_b_adler32_combine",
+            "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_random",
+            "rt_b_secret_slot_len",
+            "rt_b_secret_slot_hmac_into",
+            "rt_b_secret_slot_hkdf_expand"
+        ))):
         return "fix"
     elif al_truthy(xa_word_strbuf_rt_p(rtn)):
         return "strbuf"
@@ -464,7 +611,16 @@ def xa_word_rt_nogc_p(rtn):
                     "rt_aead_aes128_ecb_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
-                    "rt_aead_chacha20_avx2"
+                    "rt_aead_chacha20_avx2",
+                    "rt_aead_chacha20_avx512",
+                    "rt_aead_aes256_gcm_siv_hw",
+                    "rt_media_hw_probe",
+                    "rt_crc32_ieee_hw",
+                    "rt_adler32_hw",
+                    "rt_b_crc32_ieee_str",
+                    "rt_b_crc32_ieee_u8_vec",
+                    "rt_b_adler32_update",
+                    "rt_b_adler32_combine"
                 )
             )
         )
@@ -489,7 +645,10 @@ def xa_word_rt_arity2_p(rtn):
                             "rt_b_f64_vec_make",
                             "rt_b_vec_make",
                             "rt_b_bytes_aes128_ecb_block",
-                            "rt_b_bytes_hmac_sha1"
+                            "rt_b_bytes_hmac_sha1",
+                            "rt_b_bytes_hmac_sha256_mac",
+                            "rt_b_secret_slot_aes128_ecb",
+                            "rt_b_secret_slot_ct_eq"
                         ),
                         lambda: (al_equal(rtn, "rt_keccak4x_hw") or al_equal(rtn, "rt_keccak1x_hw"))
                     )
@@ -522,13 +681,21 @@ def xa_word_rt_arity1_p(rtn):
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
                     "rt_aead_chacha20_avx2",
+                    "rt_aead_chacha20_avx512",
+                    "rt_aead_aes256_gcm_siv_hw",
                     "rt_b_bytes_keccak_f1600",
                     "rt_b_bytes_sha512",
                     "rt_b_bytes_sha384",
                     "rt_b_bytes_sha1",
+                    "rt_b_bytes_hmac_sha256_init",
                     "rt_sha512_hw_probe",
                     "rt_b_bytes_keccak_f1600_4x",
-                    "rt_pqc_hw_probe"
+                    "rt_pqc_hw_probe",
+                    "rt_media_hw_probe",
+                    "rt_b_secret_slot_from_bytes",
+                    "rt_b_secret_slot_random",
+                    "rt_b_secret_slot_len",
+                    "rt_b_secret_slot_wipe"
                 )
             )
         )
@@ -547,16 +714,31 @@ def xa_word_ntt_rt_p(rtn):
         "rt_fbip_i64_vec_ecc"
     )
 
-# Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
+# Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
+# SecretSlot HMAC/IV12, Adler-32 combine, and the IEEE CRC-32 HW leaf.
 def xa_word_rt_arity3_p(rtn):
-    return xa_str_in(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b")
+    return xa_str_in(
+        rtn,
+        "rt_b_bytes_keccak_absorb",
+        "rt_b_bytes_blake2b",
+        "rt_b_bytes_modexp_ct",
+        "rt_b_adler32_combine",
+        "rt_crc32_ieee_hw",
+        "rt_b_secret_slot_hmac_into",
+        "rt_b_secret_slot_hkdf_iv12"
+    )
 
-# Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
+# Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b and SecretSlot AEAD.
 def xa_word_rt_arity5_p(rtn):
-    return al_equal(rtn, "rt_b_bytes_blake2b_param")
+    return xa_str_in(
+        rtn,
+        "rt_b_bytes_blake2b_param",
+        "rt_b_secret_slot_aead_seal",
+        "rt_b_secret_slot_aead_open"
+    )
 
 # Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-# Keccak sponge, the NTT and the SHA-512 hardware compressor.
+# Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
 def xa_word_rt_arity4_p(rtn):
     return xa_str_in(
         rtn,
@@ -573,16 +755,24 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_aes256_gcm_open_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_bytes_chacha20_poly1305_open",
+        "rt_b_bytes_aes256_gcm_siv_seal",
+        "rt_b_bytes_aes256_gcm_siv_open",
+        "rt_b_secret_slot_hkdf_expand",
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
         "rt_sha512_blocks_hw",
+        "rt_sha512_blocks_avx512",
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
         "rt_fbip_i64_vec_pqmul",
         "rt_b_i64_vec_ecc",
-        "rt_fbip_i64_vec_ecc"
+        "rt_fbip_i64_vec_ecc",
+        "rt_b_crc32_ieee_str",
+        "rt_b_crc32_ieee_u8_vec",
+        "rt_b_adler32_update",
+        "rt_adler32_hw"
     )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.
@@ -609,7 +799,14 @@ def xa_word_abi_selftest():
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", 3)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", 5)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha1", 1)) and
-        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2))):
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_init", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_update", 4)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_adler32_combine", 3))):
         return True
     else:
         raise RuntimeError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
