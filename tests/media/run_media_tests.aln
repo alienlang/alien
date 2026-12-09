@@ -25,52 +25,9 @@
 (def- suites () -> (list (list str))
   (list (list "tests/media/golden_test.aln" "MEDIA_GOLDEN_OK")
         (list "tests/media/png_mutants_test.aln" "MEDIA_PNG_MUTANTS_OK")
-        (list "tests/media/vp8l_mutants_test.aln" "MEDIA_VP8L_MUTANTS_OK")))
-
-;; Modules that must build and pass runtime parity across all 4 wasm32 cells (Node & Bun vs native x86-64 -O2).
-;; Each entry is (module body-returning-non-zero-code-on-pass extra-imports-flag); each wave adds its pool-free modules.
-(def- wasm-allowlist () -> (list (list str))
-  (list
-    (list "png_geom"
-          (cat "(if (and (fx= (m/png-expected-bytes 255 128 0 8 0) 32768) "
-               "(fx= (m/png-expected-bytes -1 1 0 8 0) -1) "
-               "(fx= (m/png-expected-bytes 0 1 0 8 1) -1) "
-               "(fx= (m/a7-scatter-offset 17 3 2 1 1) 624) "
-               "(fx= (m/a7-pass-row-start 17 3 2 1) 612) "
-               "(fx= (m/a7-pixel-step 3 2) 12) "
-               "(fx= (m/paeth 10 20 15) 15) "
-               "(fx= (m/paeth 0 3 1) 3)) 42 1)"))
-    (list "png_unfilter"
-          (cat "(let* ((r0 (m/unfilter-str-row (cat (bytes-byte 1) \"abcdef\") 0 \"\" nil 6 3)) "
-               "(r1 (m/unfilter-str-row (cat (bytes-byte 4) \"12345678\") 0 \"abcdefgh\" t 8 4)) "
-               "(r2 (m/unfilter-str-row (cat (bytes-byte 2) \"abcdefg\") 0 \"1234567\" t 7 1)) "
-               "(e1 (m/unfilter-str-row (cat (bytes-byte 1) \"abcdeXYZW\") 0 \"\" nil 5 4)) "
-               "(e2 (m/unfilter-str-row \"0123\" 0 \"\" t 3 1)) "
-               "(ok0 (match r0 ((res/Ok s) (and (fx= (len s) 6) (fx= (byte s 3) (fxand (fx+ 97 100) 255)))) ((res/Err _) nil))) "
-               "(ok1 (match r1 ((res/Ok s) (fx= (len s) 8)) ((res/Err _) nil))) "
-               "(ok2 (match r2 ((res/Ok s) (and (fx= (len s) 7) (fx= (byte s 0) (fxand (fx+ 97 49) 255)))) ((res/Err _) nil))) "
-               "(ok3 (match e1 ((res/Ok _) nil) ((res/Err m) (equal m \"png: scanline width not divisible by bpp\")))) "
-               "(ok4 (match e2 ((res/Ok _) nil) ((res/Err m) (equal m \"png: previous scanline too short\"))))) "
-               "(if (and ok0 (and ok1 (and ok2 (and ok3 ok4)))) 57 1))"))))
-
-;; Reduced-ceiling routing checks required on wasm32 (Section 7.2) in addition to the pool-free allowlist.
-(def- wasm-routing-probes () -> (list (list str))
-  (list
-    (list "png_zlib" "(match (m/png-zlib-check-selftest) ((res/Ok n) n) ((res/Err _) 99))")
-    (list "png_filter" "(match (m/png-filter-check-selftest) ((res/Ok n) n) ((res/Err _) 99))")))
-
-;; The probe self-check: a module known to build for wasm32 today goes through the same allowlist path (its probe
-;; imports only that module), so the pass path is exercised before any wave adds a module.
-(def- wasm-positive () -> (list (list str)) (list (list "result" "(match (m/Ok 1) ((m/Ok v) v) ((m/Err _) 0))")))
-
-;; The four scored entry points, each with a probe body that calls it (recorded, not yet required: Section 6.5).
-(def- wasm-recorded () -> (list (list str))
-  (list (list "png" "png-decode" "(match (m/png-decode-image \"\") ((res/Ok _) 1) ((res/Err _) 0))")
-        (list "png" "png-encode"
-              "(match (img/image-make 1 1 4 8 (u8-vec-make 4 0)) ((res/Ok im) (match (m/png-encode im) ((res/Ok s) (len s)) ((res/Err _) -1))) ((res/Err _) -2))")
-        (list "webp_lossless" "vp8l-decode" "(match (m/webp-lossless-decode \"\") ((res/Ok _) 1) ((res/Err _) 0))")
-        (list "webp_lossless" "vp8l-encode"
-              "(match (img/image-make 1 1 4 8 (u8-vec-make 4 0)) ((res/Ok im) (match (m/webp-lossless-encode im) ((res/Ok s) (len s)) ((res/Err _) -1))) ((res/Err _) -2))")))
+        (list "tests/media/vp8l_mutants_test.aln" "MEDIA_VP8L_MUTANTS_OK")
+        (list "tests/media/w5_camera_test.aln" "MEDIA_W5_CAMERA_OK")
+        (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
@@ -211,6 +168,8 @@
              (t "")))
       ((equal marker "MEDIA_CHARTS_OK")
        (if (and (fx= (length ws) 6) (uint? (nth 1 ws)) (equal (nth 2 ws) "generated")) "" "malformed chart record"))
+      ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK"))
+       (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_ORACLES_OK")
        (if (and (keys-exact? (cdr ws) (list "groups" "fault_tests" "telemetry")) (equal (field rec "groups") "8")
                 (equal (field rec "fault_tests") "14") (uint? (field rec "telemetry")) (fx> (uval (field rec "telemetry") 0 0) 0))
@@ -393,7 +352,8 @@
          (start (sys-time-ns))
          (budgeted (and (not full) (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK"))))
          (deadline (if budgeted (fx+ start (fx* (uval (presubmit-s) 0 0) 1000000000)) 0))
-         (entry (if (and full (not (equal marker "MEDIA_GOLDEN_OK"))) "main-full" "main"))
+         (is-mut (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK")))
+         (entry (if (and full is-mut) "main-full" "main"))
          (results (mode-results alien tmp file marker entry (modes full) full deadline nil))
          (qemu (sh/find-qemu-aarch64))
          (a64 (cond ((not full) nil)
@@ -409,7 +369,7 @@
          (fails (+ budget (count-fails all 0)))
          (ref (nth 1 (car all)))
          (diverged (transcript-diverged all ref))
-         (frozen (if (equal marker "MEDIA_GOLDEN_OK") "" (frozen-mismatch marker full all))))
+         (frozen (if (not is-mut) "" (frozen-mismatch marker full all))))
     (cond
       ((> fails 0) 1)
       (diverged (progn (print (cat "[FAIL] " (stem file) ": per-input transcripts differ across modes or targets")) 1))
@@ -513,103 +473,18 @@
 (def- import-lines ((ims (list (list str))) (acc str)) -> str
   (if (null ims) acc (import-lines (cdr ims) (cat acc "(import " (nth 0 (car ims)) " :as " (nth 1 (car ims)) ")\n"))))
 
-;; The codec blocker of Section 6.5: the only failure a recorded codec probe may report as [BLOCKED].
-(def- wasm-blocker () -> str "unsupported on wasm32: syscall prlimit64")
-
-;; Every (target simd) cell of the wasm32 matrix.
-(def- wasm-cells () -> (list (list str))
-  (list (list "wasm32-wasi" "simd") (list "wasm32-wasi" "nosimd") (list "wasm32-web" "simd") (list "wasm32-web" "nosimd")))
-
-;; Records every scored entry point in every cell (never a failure in W1); returns (failures skips).
-(def- wasm-record ((alien str) (tmp str) (eps (list (list str))) (cells (list (list str)))) -> (list i64) (!io !fs !exec)
-  (cond
-    ((null eps) (list 0 0))
-    ((null cells) (wasm-record alien tmp (cdr eps) (wasm-cells)))
-    (t (let* ((ep (car eps)) (cell (car cells))
-              (r (wasm-build alien tmp (list (list "result" "res") (list "image" "img") (list (nth 0 ep) "m")) (nth 1 ep) (nth 2 ep) (nth 0 cell)
-                             (equal (nth 1 cell) "simd")))
-              (name (cat (nth 1 ep) " " (nth 0 cell) " " (nth 1 cell)))
-              (tally (lambda ((f i64) (rest (list i64))) (list (+ f (nth 0 rest)) (+ (uval (nth 2 r) 0 0) (nth 1 rest))))))
-         (cond
-           ((equal (nth 0 r) "0") (progn (print (cat "[BUILT] wasm32 " name ": builds; add its module to the allowlist in the wave that claims it"))
-                                         (tally 0 (wasm-record alien tmp eps (cdr cells)))))
-           ((fx>= (string-find (nth 1 r) (wasm-blocker) 0) 0) (progn (print (cat "[BLOCKED] wasm32 " name ": " (nth 1 r)))
-                                                                     (tally 0 (wasm-record alien tmp eps (cdr cells)))))
-           (t (progn (print (cat "[FAIL] wasm32 " name ": not the known blocker: " (nth 1 r))) (tally 1 (wasm-record alien tmp eps (cdr cells))))))))))
-
-;; JS harness running a compiled wasm32-wasi or wasm32-web module in Node or Bun and printing main()'s integer result.
-(def- wasm-js-runner () -> str
-  (cat "const fs=require('fs'),mode=process.argv[2],file=process.argv[3];\n"
-       "const mod=new WebAssembly.Module(fs.readFileSync(file));\n"
-       "if(mode==='wasm32-web'){const i=new WebAssembly.Instance(mod,{});console.log(String(i.exports.main()));}\n"
-       "else{let mem,code=0;const imp={wasi_snapshot_preview1:{"
-       "fd_write(fd,iovs,len,nwr){const dv=new DataView(mem.buffer);let t=0;"
-       "for(let k=0;k<len;k++)t+=dv.getUint32(iovs+k*8+4,true);dv.setUint32(nwr,t,true);return 0;},"
-       "fd_read(){return 0;},"
-       "clock_time_get(a,b,p){new DataView(mem.buffer).setBigUint64(p,0n,true);return 0;},"
-       "proc_exit(c){code=c;throw{exit:c};}}};\n"
-       "const inst=new WebAssembly.Instance(mod,imp);mem=inst.exports.memory;\n"
-       "try{inst.exports._start();}catch(e){if(!e||e.exit===undefined)throw e;}\n"
-       "console.log(String(code));}\n"))
-
-;; Runs the native x86-64 -O2 reference of a probe source and returns its printed integer string ("" on failure).
-(def- wasm-native-ref ((alien str) (tmp str) (tag str) (src str)) -> str (!fs !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp (cat "nat_" tag)))
-         (b (native-quiet (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin" bin) bin)))
-    (if (fx> (len (nth 0 b)) 0)
-      ""
-      (let ((r (sh/exec-cmd (list bin "--call" "main") "")))
-        (if (= (at r 0) 0) (terminal-record (at r 1)) "")))))
-
-;; Executes one compiled wasm file on JS runtime rt ("node" or "bun"), comparing against native ref; returns (fails skips).
-(def- wasm-exec-one ((rt str) (js str) (target str) (wasm str) (name str) (want str)) -> (list i64) (!io !fs-ro !exec)
-  (let ((bin (sh/which rt)))
-    (if (null bin)
-      (progn (print (cat "[SKIP] wasm32 " name " " rt ": " rt " not found")) (list 0 1))
-      (let* ((r (sh/exec-cmd (list bin js target wasm) ""))
-             (got (terminal-record (at r 1))))
-        (if (and (= (at r 0) 0) (equal got want))
-          (list 0 0)
-          (progn (print (cat "[FAIL] wasm32 " name " " rt ": expected " want ", got rc=" (str (at r 0)) " val=" got " " (at r 2)))
-                 (list 1 0)))))))
-
-;; Requires every allowlisted module probe to build AND match native x86-64 -O2 at runtime in Node & Bun across all 4 cells.
-(def- wasm-required ((alien str) (tmp str) (mods (list (list str))) (cells (list (list str)))) -> (list i64) (!io !fs !fs-ro !exec)
-  (let ((js (sh/path-join tmp "run_wasm.js")))
-    (write-file js (wasm-js-runner))
-    (wasm-req-loop alien tmp js mods cells "")))
-
-;; Inner loop for wasm-required: computes native reference once per module, then checks build + Node + Bun per cell.
-(def- wasm-req-loop ((alien str) (tmp str) (js str) (mods (list (list str))) (cells (list (list str)))
-                     (nat-ref str)) -> (list i64) (!io !fs !fs-ro !exec)
-  (cond
-    ((null mods) (list 0 0))
-    ((null cells) (wasm-req-loop alien tmp js (cdr mods) (wasm-cells) ""))
-    (t (let* ((md (car mods)) (cell (car cells))
-              (mod-nm (nth 0 md))
-              (tag (cat "allow_" mod-nm))
-              (imps (if (equal mod-nm "result")
-                      (list (list "result" "m"))
-                      (list (list mod-nm "m") (list "result" "res"))))
-              (target (nth 0 cell))
-              (simd (equal (nth 1 cell) "simd"))
-              (r (wasm-build alien tmp imps tag (nth 1 md) target simd))
-              (src (sh/path-join tmp (cat "wasm_" tag ".aln")))
-              (wasm (sh/path-join tmp (cat "wasm_" tag "_" target (if simd "" "_nosimd") ".wasm")))
-              (want (if (fx> (len nat-ref) 0) nat-ref (wasm-native-ref alien tmp tag src)))
-              (nm (cat mod-nm " " target " " (nth 1 cell)))
-              (built (equal (nth 0 r) "0"))
-              (nr (if (and built (fx> (len want) 0)) (wasm-exec-one "node" js target wasm nm want) (list 0 0)))
-              (br (if (and built (fx> (len want) 0)) (wasm-exec-one "bun" js target wasm nm want) (list 0 0)))
-              (cell-f (+ (if (and built (fx> (len want) 0)) 0 1) (+ (nth 0 nr) (nth 0 br))))
-              (cell-s (+ (uval (nth 2 r) 0 0) (+ (nth 1 nr) (nth 1 br))))
-              (_ (cond
-                   ((not built) (print (cat "[FAIL] wasm32 " nm ": " (nth 1 r))))
-                   ((fx= (len want) 0) (print (cat "[FAIL] wasm32 " nm ": native x86-64 -O2 reference failed")))
-                   ((= cell-f 0) (print (cat "[PASS] wasm32 " nm " builds & matches native (" want ")")))
-                   (t nil)))
-              (rest (wasm-req-loop alien tmp js mods (cdr cells) want)))
-         (list (+ cell-f (nth 0 rest)) (+ cell-s (nth 1 rest)))))))
+;; Runs the Wave 5 Wasm32 promoted parity suite (16 modules x 4 cells x Node/Bun + 4 negative self-tests,
+;; retiring the W1/W2 wasm-blocker path). Returns (failures skips).
+(def- run-wasm-parity ((alien str) (tmp str) (req-rt bool)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((wdir (sh/path-join tmp "wasm_parity"))
+         (argv (append (list (alien-run) "--lib-dir" "lib" "tests/media/wasm_parity_test.aln")
+                       (append (if req-rt (list "--require-wasm-rt") nil) (list wdir alien))))
+         (r (sh/exec-cmd argv ""))
+         (rec (terminal-record (at r 1))))
+    (show (at r 1) (at r 2))
+    (if (and (= (at r 0) 0) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=17 cells=4 neg=4"))
+      (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
+      (progn (print "[FAIL] tests/media/wasm_parity_test.aln") (list 1 0)))))
 
 ;; Chart freshness (Section 7.5, active from W1): gen_charts.aln --check against the checked-in results.json.
 (def- charts-fresh () -> (list i64) (!io !exec)
@@ -888,9 +763,9 @@
            (st (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--self-test") ""))
            (st-rec (terminal-record (at st 1))))
       (cond
-        ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=16")))
+        ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=40")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
-        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=4")))
+        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=12")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
         (t (let ((k (+ (child-skips r) (child-skips st))))
              (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))
@@ -911,33 +786,25 @@
         (progn (print "[FAIL] tests/media/routing_scale_test.aln") (show (at r 1) (at r 2)) (list 1 0))))))
 
 ;; Parent entry: self-check, suites in parallel, the wasm32 check, chart and extraction freshness, and optional oracles.
-(def- run-all ((alien str) (tmp str) (full bool) (oracles bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier) ===")))
          (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
          (scl (self-check tmp)) (sc (nth 0 scl))
          (self (car (sys-argv)))
-         (rs (sh/run-parallel 3 (suite-specs self alien tmp full (suites) nil)))
+         (rs (sh/run-parallel 5 (suite-specs self alien tmp full (suites) nil)))
          (fs (collect rs (if full "full" "fast") 0 0))
          (rsl (routing-scale alien tmp full))
          (_ (print "=== wasm32 build and runtime parity check ==="))
-         (w0l (wasm-required alien tmp (wasm-positive) (wasm-cells))) (w0 (nth 0 w0l))
-         (_ (print (if (= w0 0) "[PASS] wasm32 probe self-check: a known pool-free module builds and matches native in all four cells"
-                     (cat "[FAIL] wasm32 probe self-check: " (str w0) " cell(s) failed"))))
-         (wal (wasm-required alien tmp (wasm-allowlist) (wasm-cells))) (wa (nth 0 wal))
-         (wrl (wasm-required alien tmp (wasm-routing-probes) (wasm-cells))) (wr (nth 0 wrl))
-         (w1 (+ w0 (+ wa wr)))
-         (_ (print (if (= (+ wa wr) 0)
-                     (cat "[PASS] wasm32 allowlist + reduced routing: " (str (+ (length (wasm-allowlist)) (length (wasm-routing-probes)))) " module(s) verified")
-                     (cat "[FAIL] wasm32 allowlist + reduced routing: " (str (+ wa wr)) " failure(s)"))))
-         (w2l (wasm-record alien tmp (wasm-recorded) (wasm-cells))) (w2 (nth 0 w2l))
-         (wsk (+ (nth 1 w0l) (+ (nth 1 wal) (+ (nth 1 wrl) (nth 1 w2l)))))
+         (wpl (run-wasm-parity alien tmp req-wasm-rt))
+         (w1 (nth 0 wpl))
+         (wsk (nth 1 wpl))
          (_ (print "=== chart and extraction freshness ==="))
          (cf (charts-fresh)) (ef (extraction-fresh)) (bt (bench-self-test)) (ct (classify-self-test alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
          (c1 (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
-         (fails (+ sc (+ (nth 0 fs) (+ w1 (+ w2 (+ c1 (nth 0 o)))))))
+         (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
          (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))
     (cond
       ((> fails 0) (progn (print (cat "[FAIL] mobile media suite: " (str fails) " failure(s)")) 1))
@@ -954,16 +821,19 @@
        (run-one-suite (nth 5 args) (nth 2 args) (nth 3 args) (nth 4 args) (equal (nth 1 args) "full")))
       (t (let* ((full (and (not (member "--fast" args)) (or env-full (member "--full" args))))
                 (oracles (member "--oracles" args))
+                (req-wasm-rt (member "--require-wasm-rt" args))
                 (pos (positional args nil)))
            (if (not (or (= (len pos) 1) (= (len pos) 2)))
-             (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] SCRATCH_DIR [ALIEN]") 2)
+             (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2)
              (let ((tmp (car pos)))
                (sh/mkdir-p tmp)
-               (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil)))))))))
+               (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) (if req-wasm-rt t nil)))))))))
 
-;; Arguments that are not tier or oracle flags.
+;; Arguments that are not tier, oracle, or wasm-rt flags.
 (def- positional ((args (list str)) (acc (list str))) -> (list str)
   (cond
     ((null args) (reverse acc))
-    ((or (equal (car args) "--fast") (equal (car args) "--full") (equal (car args) "--oracles")) (positional (cdr args) acc))
+    ((or (equal (car args) "--fast") (equal (car args) "--full")
+         (equal (car args) "--oracles") (equal (car args) "--require-wasm-rt"))
+     (positional (cdr args) acc))
     (t (positional (cdr args) (cons (car args) acc)))))

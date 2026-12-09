@@ -21,6 +21,13 @@
 (import png_filter :as pf)
 (import webp_lossless :as webp)
 (import deflate :as z)
+(import media_frame :as mf)
+(import media_row :as mrow)
+(import media_yuv :as myuv)
+(import media_lut :as mlut)
+(import media_resize :as mres)
+(import media_pipeline :as mp)
+(import media_par :as mpar)
 
 ;; Unwraps a Result or aborts the benchmark.
 (def- (ok a) ((r (res/Result a str))) -> a
@@ -354,6 +361,128 @@
                   (t (match (webp/webp-lossless-decode raw) ((res/Ok _) "acc") ((res/Err _) "rej"))))))
     (cat "telemetry outcome=" o " vmhwm_kb=" (str (vmhwm-kb)))))
 
+;; ---------------------------------------------------------------------------------------- Wave 5 camera stages
+;; Wraps one u8-vec in a 1-element (vec u8-vec).
+(def- cam-u8v1 ((v u8-vec)) -> (vec u8-vec) (vec v))
+
+;; Loads a 1920x1080 NV21 file (3,110,400 bytes) into a validated media_frame Frame.
+(def- load-nv21-1080p ((path str) (fl mf/FrameLimits)) -> mf/Frame !fs-ro
+  (let* ((raw (read-file path))
+         (buf (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw))
+         (py (mf/plane-make 0 0 1920 1 1920 1080 1))
+         (pvu (mf/plane-make 0 2073600 1920 2 960 540 2)))
+    (ok (mf/frame-make 1920 1080 'nv21 (cam-u8v1 buf) (vec py pvu) fl))))
+
+;; Loads a 1920x1080 RGBA8 file (8,294,400 bytes) into a validated media_frame Frame.
+(def- load-rgba-1080p ((path str) (fl mf/FrameLimits)) -> mf/Frame !fs-ro
+  (let* ((raw (read-file path))
+         (buf (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw)))
+    (ok (mf/frame-make-packed 1920 1080 'rgba8 buf fl))))
+
+;; SHA-256 hex digest of a u8-vec.
+(def- sha-u8 ((v u8-vec)) -> str
+  (hex (sha256 (c/u8-string v)) 0 ""))
+
+;; SHA-256 hex digest of an i32-vec (little-endian 4 bytes per element, deterministic LUT digest).
+(def- sha-i32-go ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (hex (sha256 (strbuf-to-str sb)) 0 "")
+    (sha-i32-go v (fx+ i 1) n (strbuf-push-u32! sb (i32-vec-ref v i)))))
+
+;; Times reps calls of reused-destination yuv-to-rgba-into-planned.
+(def- t-cam-nv21-reused ((plan myuv/YuvIntoPlan) (dst !u8-vec) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           ((d1 !u8-vec) (myuv/yuv-to-rgba-into-planned plan dst))
+           (t1 (sys-time-ns))
+           (b0 (u8-vec-ref d1 0)))
+      (t-cam-nv21-reused plan d1 (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink b0)))))
+
+;; Times reps calls of fresh-allocation yuv-to-rgba.
+(def- t-cam-nv21-fresh ((fr mf/Frame) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                        (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (myuv/yuv-to-rgba fr (myuv/YuvLibyuvBt601) fl pl)))
+           (t1 (sys-time-ns)))
+      (t-cam-nv21-fresh fr fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Times reps calls of media_resize.
+(def- t-cam-resize ((fr mf/Frame) (dw i64) (dh i64) (rm mres/ResizeMode) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                    (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (mres/resize-frame fr dw dh rm fl pl)))
+           (t1 (sys-time-ns)))
+      (t-cam-resize fr dw dh rm fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Times reps calls of media_row/rgba-to-gray-frame.
+(def- t-cam-gray ((fr mf/Frame) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                  (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (mrow/rgba-to-gray-frame fr fl pl)))
+           (t1 (sys-time-ns)))
+      (t-cam-gray fr fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Times reps calls of the W5 static G5 pipeline (serial 1-core or stock-parallel 4-core).
+(def- t-cam-g5 ((fr mf/Frame) (sp mp/PipeSpec) (par? bool) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (if par? (mpar/par-run fr sp fl pl) (mp/pipeline-run fr sp fl pl))))
+           (t1 (sys-time-ns)))
+      (t-cam-g5 fr sp par? fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Dispatches Wave 5 camera stage and W5 static G5 benchmarks.
+(def- run-camera ((file str) (reps i64) (stage str) (variant str)) -> str (!io !fs-ro)
+  (let ((fl (mf/frame-default-limits))
+        (pl (mf/pipeline-default-limits)))
+    (cond
+      ((equal stage "nv21-rgba")
+       (let ((fr (load-nv21-1080p file fl)))
+         (if (equal variant "reused")
+           (let* ((plan (ok (myuv/yuv-to-rgba-plan fr (myuv/YuvLibyuvBt601) 8294400 0 7680 pl)))
+                  ((d0 !u8-vec) (myuv/yuv-to-rgba-into-planned plan (u8-vec-make 8294400 0)))
+                  (sha (sha-u8 d0))
+                  (ts (t-cam-nv21-reused plan (u8-vec-make 8294400 0) reps nil 0)))
+             (cat (report ts 8294400) " sha256=" sha))
+           (let* ((w0 (ok (myuv/yuv-to-rgba fr (myuv/YuvLibyuvBt601) fl pl)))
+                  (sha (sha-u8 (mf/frame-buffer w0 0)))
+                  (ts (t-cam-nv21-fresh fr fl pl reps nil 0)))
+             (cat (report ts 8294400) " sha256=" sha)))))
+      ((equal stage "bilinear-720p")
+       (let* ((fr (load-rgba-1080p file fl))
+              (w0 (ok (mres/resize-frame fr 1280 720 (mres/ResizeBilinear) fl pl)))
+              (sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-resize fr 1280 720 (mres/ResizeBilinear) fl pl reps nil 0) 3686400) " sha256=" sha)))
+      ((equal stage "box-480x270")
+       (let* ((fr (load-rgba-1080p file fl))
+              (w0 (ok (mres/resize-frame fr 480 270 (mres/ResizeArea) fl pl)))
+              (sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-resize fr 480 270 (mres/ResizeArea) fl pl reps nil 0) 518400) " sha256=" sha)))
+      ((equal stage "rgba-gray")
+       (let* ((fr (load-rgba-1080p file fl))
+              (w0 (ok (mrow/rgba-to-gray-frame fr fl pl)))
+              (sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-gray fr fl pl reps nil 0) 2073600) " sha256=" sha)))
+      ((equal stage "w5-static-1080p-grade-to-720p")
+       (let* ((fr (load-nv21-1080p file fl))
+              (sp (mp/pipe-spec-g5-static))
+              (par? (equal variant "4core"))
+              (lut-sha (let ((e (mlut/lut-entries (mlut/lut-g5-reference-33))))
+                         (sha-i32-go e 0 (i32-vec-len e) (strbuf-new (fxshl (i32-vec-len e) 2)))))
+              (w0 (ok (if par? (mpar/par-run fr sp fl pl) (mp/pipeline-run fr sp fl pl))))
+              (out-sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-g5 fr sp par? fl pl reps nil 0) 3686400)
+              " lut_sha256=" lut-sha " out_sha256=" out-sha)))
+      (t (error (cat "unknown camera stage " stage))))))
+
 ;; ---------------------------------------------------------------------------------------- entry point
 (def main ((mode str) (file str) (reps-s str) (a str) (b str) (cc str) (dd str)) -> str (!io !fs)
   (let ((reps (num reps-s)))
@@ -372,6 +501,7 @@
        (let* ((raw (raw-file file (num a) (num b) 4)) (o (ok (webp/webp-lossless-encode (adapt raw (num a) (num b) 4)))))
          (if (not (equal cc "0")) (write-file cc o) nil)
          (let ((r (t-enc-webp raw (num a) (num b) reps nil 0))) (report (car r) (cdr r)))))
+      ((equal mode "camera") (run-camera file reps a b))
       ((equal mode "png-stages") (stages file reps))
       ((equal mode "telemetry") (telemetry file a b))
       ((or (equal mode "oracle-png") (equal mode "oracle-webp"))
