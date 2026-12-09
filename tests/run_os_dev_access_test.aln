@@ -2,7 +2,7 @@
 ;;; tests/run_os_dev_access_test.aln -- HW-HAL Proven Device Access adversarial runtime & Lean 4 formal gate
 ;;;
 ;;; Verifies track ahal-1-proven-dev-lean (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4 and 11):
-;;;   1. Runtime parity of all 28 roots of lib/os_dev_access.aln with their H1..H27 statements: the 116
+;;;   1. Runtime parity of all 28 roots of lib/os_dev_access.aln with their H1..H27 statements: the 117
 ;;;      Appendix C.7 witness tuples, 112,000 boundary-biased mutation checks (28 x 4,000) and 136,432
 ;;;      exhaustive small-domain checks (Roots 9, 8, 26, 25 and 24).
 ;;;   2. Root 1 (os-dev-chain-alive) parity with AlienFS os-acc-chain-alive (lib/os_access.aln) over an
@@ -21,7 +21,7 @@
 ;;;      flags, and four semantic root mutations (an unremapped untrusted MSI, a unit certified below
 ;;;      cert_from, a time downgrade, a dropped power-of-two page check) that must each break their theorem,
 ;;;      a weakened H5 that must break its statement-type obligation, a dropped witness that must fail the
-;;;      Obl_W inventory, and a certificate row mutation that must break its manifest theorem. The 116 witness
+;;;      Obl_W inventory, and a certificate row mutation that must break its manifest theorem. The 117 witness
 ;;;      theorems are pinned verbatim, the Obligations file by digest, and Appendix D of the design must stay
 ;;;      byte-identical to lib/os_dev_access.aln.
 ;;;   6. Section 11 item 2: argument-swap mutations and 52-bit / JS safe-integer boundaries.
@@ -230,16 +230,19 @@
 
 ;; Theorem predicate of the flash root(s): the Section 4.5 statement holds for arguments a and result r.
 (def- th-flash ((a (vec any)) (r any)) -> bool
-  (let ((op (at a 0)) (off (at a 1)) (ln (at a 2)) (pu (at a 4)) (pp (at a 5)) (ps (at a 6)) (po (at a 7))
-        (wlo (at a 8)) (whi (at a 9)))
-    (imp r (and (fx>= ln 1) (fx>= off 0) (fx<= (fx+ off ln) ps) (fx<= pu pp) (fx<= pp (at a 3))
+  (let ((op (at a 0)) (off (at a 1)) (ln (at a 2)) (eb (at a 3)) (pu (at a 4)) (pp (at a 5)) (ps (at a 6))
+        (po (at a 7)) (wlo (at a 8)) (whi (at a 9)))
+    (imp r (and (fx>= ln 1) (fx>= off 0) (fx<= (fx+ off ln) ps) (fx>= pu 1) (fx<= pu pp) (fx<= pp eb)
+                (fx>= eb 4096)
                 (or (fx= wlo whi) (fx<= (fx+ (fx+ po off) ln) wlo) (fx>= (fx+ po off) whi))
-                (imp (fx= op 2) (and (fx= (at a 10) 1) (fx= (at a 13) 0) (fx= (at a 14) 0) (fx= (at a 15) 0) (fx= (at a 16) 0)
-                                     (fx= (fxand off (fx- pu 1)) 0) (fx<= (fx+ (fxand off (fx- pp 1)) ln) pp)))
-                (imp (fx= op 3) (and (fx= ln (at a 3)) (fx= (at a 14) 0) (fx= (at a 15) 0) (fx= (at a 16) 0)))
-                (imp (fx= op 4) (and (fx= (at a 13) 1) (fx= (at a 11) 1) (fx= (at a 12) 1)
-                                     (fx= (at a 14) 0) (fx= (at a 15) 0) (fx= (at a 16) 0)
-                                     (fx<= (fx+ (fxand off (fx- pp 1)) ln) pp)))))))
+                (imp (fx= op 2) (and (fx= (at a 10) 1) (fx= (at a 13) 0) (fx= (at a 14) 0) (fx= (at a 15) 0)
+                                     (fx= (at a 16) 0) (fx= (fxmod off pu) 0) (fx= (fxmod ln pu) 0)
+                                     (fx<= (fx+ (fxmod off pp) ln) pp)))
+                (imp (fx= op 3) (and (fx= (fxmod off eb) 0) (fx= ln eb) (fx= (at a 14) 0) (fx= (at a 15) 0)
+                                     (fx= (at a 16) 0)))
+                (imp (fx= op 4) (and (fx= (at a 13) 1) (fx= (at a 11) 1) (fx= (at a 12) 1) (fx= (at a 14) 0)
+                                     (fx= (at a 15) 0) (fx= (at a 16) 0) (fx= (fxmod off pu) 0)
+                                     (fx= (fxmod ln pu) 0) (fx<= (fx+ (fxmod off pp) ln) pp)))))))
 
 ;; Theorem predicate of the outcome root(s): the Section 4.5 statement holds for arguments a and result r.
 (def- th-outcome ((a (vec any)) (r any)) -> bool
@@ -506,6 +509,7 @@
 (def- run-witnesses-c () -> i64 !io
   (sum-vec (vec
     (witness "flash-erase-ro" d/os-flash-op-ok (vec 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 1) nil)
+    (witness "flash-erase-misaligned" d/os-flash-op-ok (vec 3 4352 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 0) nil)
     (witness "flash-read+" d/os-flash-op-ok (vec 1 4096 100 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 1 1 1) t)
     (witness "out-not-issued" d/os-flash-outcome (w-out) 1)
     (witness "out-untrusted" d/os-flash-outcome (vset (w-out) 4 1) 2)
@@ -593,7 +597,7 @@
                             (vec -1 0 5 8) (vec 0 1 5 8 9)))
               (exhaust "blank" d/os-ej-blank-cert th-blank
                        (vec (vec 0 1 2) (vec 0 1 2) (vec -1 0 1 2 3) (vec -1 0 5 8 9) (vec -1 0 5 8 9) (vec 0 1 8 32768 32769))))))
-;; The 116 Appendix C.7 witness theorems pinned in bench/verify/os/OsDevAccessObligations.lean (name and
+;; The 117 Appendix C.7 witness theorems pinned in bench/verify/os/OsDevAccessObligations.lean (name and
 ;; proposition), emitted by the generator of that file from the same Appendix C.7 tuples.
 (def- lean-witness-pins () -> (list str)
   (list
@@ -675,6 +679,7 @@
     "theorem Obl_W_flash_inval_cert :\n    os_dev_access_os_flash_op_ok_typed 4 4096 256 4096 1 256 6291456 1048576 0 1048576 0 1 0 1 0 0 0 = false := by decide"
     "theorem Obl_W_flash_erase_pos :\n    os_dev_access_os_flash_op_ok_typed 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 0 = true := by decide"
     "theorem Obl_W_flash_erase_ro :\n    os_dev_access_os_flash_op_ok_typed 3 4096 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 1 = false := by decide"
+    "theorem Obl_W_flash_erase_misaligned :\n    os_dev_access_os_flash_op_ok_typed 3 4352 4096 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 0 0 0 = false := by decide"
     "theorem Obl_W_flash_read_pos :\n    os_dev_access_os_flash_op_ok_typed 1 4096 100 4096 1 256 6291456 1048576 0 1048576 0 0 0 0 1 1 1 = true := by decide"
     "theorem Obl_W_out_not_issued :\n    os_dev_access_os_flash_outcome_typed 2 0 0 0 0 0 0 = 1 := by decide"
     "theorem Obl_W_out_untrusted :\n    os_dev_access_os_flash_outcome_typed 2 0 0 0 1 0 0 = 2 := by decide"
@@ -1044,7 +1049,7 @@
 ;; string literal or other decoy) can stand in for a weakened witness or statement obligation, and weakening a
 ;; theorem in both OsDevAccessSafety.lean and OsDevAccessObligations.lean together still fails. Regenerating the
 ;; file updates this pin.
-(def- obl-file-pin () -> str "76b4eabdfdf84ddae19cd90884c4ce374d57d1e294c8f5c395eab2a7d9293695")
+(def- obl-file-pin () -> str "248aa48739fc18134ba92164e142c6b891831fa2c7c0a25c992a6a83bfaf33b3")
 
 ;; The fenced Appendix D source of the design document, or "" when absent.
 (def- appendix-d-source ((doc str)) -> str
@@ -1061,7 +1066,7 @@
          (doc (read-file (sh/path-join root "docs/ALIEN-OS-HW-HAL-DESIGN.md")))
          (lib-src (read-file (sh/path-join root "lib/os_dev_access.aln")))
          (ok t)
-         (ok (chk (fx= (len (lean-witness-pins)) 116) "116 pinned witness theorems" ok))
+         (ok (chk (fx= (len (lean-witness-pins)) 117) "117 pinned witness theorems" ok))
          (ok (pins-loop (lean-witness-pins) (strip-lean txt) ok))
          (ok (chk (and (s/contains txt pin) (not (pins-all-p (lean-witness-pins) (strip-lean weak))))
                   "a weakened witness hidden behind a comment decoy of its pinned text fails the pin check" ok))
@@ -1318,11 +1323,15 @@
                  "(aFxWrap __xal_var_src_45_q) >= (aFxWrap __xal_var_cur_45_q)"
                  "(aFxWrap __xal_var_src_45_q) >= (aFxWrap 0)"))
          (pow2 (mutated-safety-run root lean-bin tdir "(os_dev_access_pow2_p_typed __xal_var_ppage)" "true"))
+         (erase-align (mutated-safety-run root lean-bin tdir
+                        "(decide ((aFxWrap (aFxAndInt __xal_var_off (aFxSubInt __xal_var_erase_45_blk 1))) = (aFxWrap 0)))"
+                        "true"))
          (weak (weakened-obligations-run root lean-bin tdir))
          (crt (cert-mutation-run root lean-bin tdir))
          (ok t)
          (ok (chk (and (fx= (at r-pre 0) 0) (fx= (at msi 0) 0) (fx= (at blank 0) 0) (fx= (at down 0) 0)
-                       (fx= (at pow2 0) 0) (at msi 1) (at blank 1) (at down 1) (at pow2 1))
+                       (fx= (at pow2 0) 0) (fx= (at erase-align 0) 0)
+                       (at msi 1) (at blank 1) (at down 1) (at pow2 1) (at erase-align 1))
                   "neg semantic setups: every mutation applies and the mutated extraction compiles" ok))
          (ok (chk (and (not (fx= (at msi 2) 0)) (sorry-report-p (at msi 3) "H4_irq_remap_required"))
                   "neg-5: an unremapped untrusted MSI breaks H4_irq_remap_required" ok))
@@ -1335,6 +1344,10 @@
                        (or (sorry-report-p (at pow2 3) "H21_flash_discipline")
                            (error-in-theorem-p (at pow2 3) saf-src "H21_flash_discipline")))
                   "neg-11: dropping the power-of-two program-page check breaks H21_flash_discipline" ok))
+         (ok (chk (and (not (fx= (at erase-align 2) 0))
+                       (or (sorry-report-p (at erase-align 3) "H21_flash_discipline")
+                           (error-in-theorem-p (at erase-align 3) saf-src "H21_flash_discipline")))
+                  "neg-12: dropping the erase-offset alignment check breaks H21_flash_discipline" ok))
          (ok (chk (and (at weak 0) (not (fx= (at weak 1) 0)) (s/contains (at weak 2) "Obl_H5_dma_frame_confinement"))
                   "neg-8: weakening H5_dma_frame_confinement breaks OsDevAccessObligations on Obl_H5" ok))
          (ok (chk (and (at crt 0) (fx= (at crt 1) 0) (not (fx= (at crt 2) 0))
@@ -1399,7 +1412,7 @@
                       (s-ok (if g-ok (test-lean-negatives-semantic root lean-bin tdir) nil))
                       (_ (sh/rm-rf tdir)))
                  (if (and g-ok s-ok)
-                   (progn (print "[OK] verify-alienhal all 11 negative mutation tests passed") 1)
+                   (progn (print "[OK] verify-alienhal all 12 negative mutation tests passed") 1)
                    -1))))))))))
 
 ;; Assert condition is true; prints [FAIL] and returns nil on failure.
@@ -1427,7 +1440,7 @@
     (if (and rt-ok (fx>= lg 0))
       (progn
         (print (if (fx= lg 1)
-                 "[PASS] run_os_dev_access_test: 28 roots, 116 witnesses, mutation, exhaustive & chain parity, V1..V12 validator, AOSH1 vectors, cert, DevOutcome ABI & Lean 4.36.0 gate OK"
+                 "[PASS] run_os_dev_access_test: 28 roots, 117 witnesses, mutation, exhaustive & chain parity, V1..V12 validator, AOSH1 vectors, cert, DevOutcome ABI & Lean 4.36.0 gate OK"
                  "[PASS] run_os_dev_access_test: runtime checks OK (Lean gate SKIPPED)"))
         0)
       1)))
