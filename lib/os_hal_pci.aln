@@ -1299,7 +1299,7 @@
   (struct PciRevalReceipt (hal hc/HalRes) (group-id i64) (target-bdf i64) (gen i64) (saved-cmd i64) (ok bool))
 
   ;; Re-validate reset completion (target & live fence-gen match) and BARs; returns valid receipt, ERR_STALE on
-  ;; stale/mismatched reset step, ERR_DEV_FAULT on moved BAR/fault while fenced, or quarantines if live.
+  ;; stale/mismatched reset step, ERR_DEV_FAULT + GS-DEAD (CAUSE-BAR-MOVED) on fault while fenced, or quarantines.
   (def pci-post-reset-revalidate-bars ((reg hc/HalReg) (group-id i64) (detector i64) (target-func PciFunc)
                                        (reset-step ht/DrvStep) (old-bars (vec PciBar)) (new-bars (vec PciBar))
                                        (host-windows (list PciRange)) (ram-ranges (list PciRange))
@@ -1318,9 +1318,9 @@
         (let ((hr (cond ((not id-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
                         (can-q (hc/hal-enter-quarantine reg group-id detector (hc/CAUSE-BAR-MOVED)))
                         ((not fenced-ok) (hc/make-halres reg nil "ERR_STATE" nil))
-                        ((not step-ok) (hc/make-halres reg nil "ERR_DEV_FAULT" nil))
                         ((not step-m) (hc/make-halres reg nil "ERR_STALE" nil))
-                        (t (hc/make-halres reg nil "ERR_DEV_FAULT" nil)))))
+                        (t (hc/make-halres (hc/halres-reg (hc/hal-mark-fenced-fault reg group-id (hc/CAUSE-BAR-MOVED)))
+                                           nil "ERR_DEV_FAULT" nil)))))
           (make-pcirevalreceipt hr group-id tbdf lgen 0 nil)))))
 
   ;; Emit Command Memory/IO decode re-enable BusOps (keeping BME=0) ONLY after verifying target- and

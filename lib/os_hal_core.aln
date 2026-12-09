@@ -58,7 +58,8 @@
     HalRes make-halres halres-p halres-reg halres-ok halres-code halres-acts
     hal-reg-empty hal-reg-with-now hal-group hal-dev hal-slot hal-dom-gen
     hal-add-device hal-attach hal-add-slot hal-reserve hal-reserve-done hal-begin-drain
-    hal-enter-quarantine hal-planned-fence hal-irq-handler hal-teardown-fence hal-teardown-readback-done
+    hal-enter-quarantine hal-mark-fenced-fault hal-planned-fence hal-irq-handler hal-teardown-fence
+    hal-teardown-readback-done
     hal-teardown-shutdown-done hal-teardown-irq-cleared hal-teardown-complete
     hal-respawn hal-respawn-done hal-power-latch hal-dma-freeze
     ;; 3. Installed authority
@@ -552,6 +553,17 @@
                  (and (fx= s (GS-FENCED)) (fx= (halgroup-phase gr) (PH-ENABLING))))
              (latch g gr detector cause))
             ((fx= s (GS-QUARANTINING)) (lose-latch g gr cause))
+            (t (no g "ERR_STATE")))))
+
+  ;; Record a post-fence device fault on an already-FENCED (not PH-ENABLING) group, setting cause and causes
+  ;; bitmask and moving the group to GS-DEAD without falsely transitioning to GS-QUARANTINING.
+  (def hal-mark-fenced-fault ((g HalReg) (grp i64) (cause i64)) -> HalRes
+    (let* ((gr (hal-group g grp)) (s (halgroup-state gr)))
+      (cond ((or (fx< s 0) (not (and (inr cause 1 8) (not (fx= cause (CAUSE-PLANNED)))))) (no g "ERR_ARG"))
+            ((and (fx= s (GS-FENCED)) (not (fx= (halgroup-phase gr) (PH-ENABLING))))
+             (let ((g2 (halgroup-with-causes (halgroup-with-cause (halgroup-with-state gr (GS-DEAD)) cause)
+                                             (fxor (halgroup-causes gr) (cause-bit cause)))))
+               (ok (put-group g g2) nil)))
             (t (no g "ERR_STATE")))))
 
   ;; Mark every pending retirement of group grp held by the teardown until hal-teardown-complete.
