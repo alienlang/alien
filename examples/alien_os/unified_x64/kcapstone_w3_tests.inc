@@ -1057,14 +1057,34 @@ static _Noreturn void w3_bench_b3(void) {
         (err != CAP_ERR_OK && err != CAP_ERR_ENOENT))
         test_fail("bench_b3_warm", (i64)err);
 
-    /* Timed cut: #PF fault trap -> Cut-1 + Cut-2 quiescence reaper (tlb_shoot/tlb_wait + as_destroy_capstone +
-     * fpu_scrub) -> init respawn (g2 > g1) -> first healthy IPC reply from files (3). */
-    u64 t0_ns = clock_ns();
-    u64 srf = spin_lock_irqsave(&sched_lock);
-    cut1_end_locked(ap1_s, END_FAULT, -1);
-    spin_unlock_irqrestore(&sched_lock, srf);
-    while (capstone_reaper_step()) {
+    /* Timed cut: REAL hardware Ring-3 #PF (vector 14 on unmapped VA 0x401f0000) on a sibling vCPU
+     * -> trap_dispatch -> domain_fault -> capstone_cut1_fault (captures g_b3_pf_start_ns) -> Cut-1
+     * + Cut-2 quiescence reaper (tlb_shoot/tlb_wait + as_destroy_capstone + fpu_scrub)
+     * -> init respawn (g2 > g1) -> first healthy IPC reply from files (3). */
+    __atomic_store_n(&g_b3_pf_start_ns, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_b3_pf_watch_slot, (int)ap1_s, __ATOMIC_RELEASE);
+    {
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        u64 *ctx = (u64 *)(st + ST_DOM(ap1_s) + D_CTX);
+        ctx[F_RIP] = 0x401f0000ull; /* unmapped VA in [U_SHARED+PG, U_STACK_LO) -> hardware #PF */
+        __atomic_store_n((u32 *)(st + ST_DOM(ap1_s) + D_STATE), DS_RUNNABLE, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        for (unsigned k = 1; k < ncpu; ++k) kick_cpu(k);
     }
+    u64 wait_t0 = rdtsc(), wait_lim = 2000ull * tsc_khz;
+    u64 t0_ns = 0;
+    while (!(t0_ns = __atomic_load_n(&g_b3_pf_start_ns, __ATOMIC_ACQUIRE))) {
+        (void)capstone_reaper_step();
+        if (rdtsc() - wait_t0 > wait_lim) test_fail("bench_b3_pf_timeout", -1);
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    u64 pf_vec = doms[ap1_s].fvec;
+    if (pf_vec != 14ull) test_fail("bench_b3_pf_vec", (i64)pf_vec);
+    while (doms[ap1_s].used) {
+        if (!capstone_reaper_step()) __asm__ volatile("sti; pause; cli" ::: "memory");
+        if (rdtsc() - wait_t0 > wait_lim) test_fail("bench_b3_reap_timeout", -1);
+    }
+    __atomic_store_n(&g_b3_pf_watch_slot, -1, __ATOMIC_RELEASE);
     unsigned ap2_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
     u64 ap2_gen = doms[ap2_s].dom_gen;
     if (ap2_gen <= ap1_gen) test_fail("bench_b3_gen", -1);
@@ -1075,10 +1095,15 @@ static _Noreturn void w3_bench_b3(void) {
     u64 t1_ns = clock_ns();
 
     if (!dom_is_live_slot((unsigned)files_s) || !dom_is_live_slot(disp_s)) test_fail("bench_b3_svcs", -1);
-    u64 rec_ns = t1_ns >= t0_ns ? (t1_ns - t0_ns) : 0ull;
+    if (t1_ns <= t0_ns) test_fail("bench_b3_clock", -1);
+    u64 rec_ns = t1_ns - t0_ns;
     test_stop_smp_timer();
-    print("CAP_B3_GUEST recovery_us=");
-    num(rec_ns / 1000ull);
+    print("CAP_TSC_SKEW max_us=");
+    num(g_max_vcpu_tsc_skew_us);
+    print("\n");
+    print("CAP_B3_GUEST pf_vec=");
+    num(pf_vec);
+    kv("recovery_us", rec_ns / 1000ull);
     kv("recovery_ns", rec_ns);
     kv("g1", ap1_gen);
     kv("g2", ap2_gen);
