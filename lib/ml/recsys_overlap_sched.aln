@@ -1,0 +1,939 @@
+;;; lib/ml/recsys_overlap_sched.aln -- Pure 2-Stream RecSys Comm-Compute Overlap Planner
+;;;
+;;; Formalizes the 2-stream (compute + comm) dependency DAG, cross-stream event synchronization,
+;;; deterministic gradient bucketing, and critical-path cost model for model-parallel sharded
+;;; RecSys architectures (DLRM-V2 and Sharded HSTU). Pure (--caps none, zero !dyn).
+
+(module ml.recsys_overlap_sched
+  (export OverlapSpec make-overlapspec overlapspec-p
+          overlapspec-arch overlapspec-world-size overlapspec-b-global
+          overlapspec-table-sizes overlapspec-emb-dim overlapspec-dense-param-counts
+          overlapspec-bucket-cap-elems overlapspec-wire-prec overlapspec-overlapped
+          overlapspec-fused-opt
+          CostModel make-costmodel costmodel-p
+          costmodel-tbe-fwd-us costmodel-bottom-fwd-us costmodel-top-fwd-us
+          costmodel-top-bwd-us costmodel-bottom-bwd-us costmodel-tbe-bwd-us
+          costmodel-opt-us costmodel-nccl-bw-gbps costmodel-nccl-lat-us
+          SchedOp make-schedop schedop-p
+          schedop-id schedop-kind schedop-stream schedop-phase
+          schedop-deps schedop-event-id schedop-cost-us schedop-bytes
+          GradBucket make-gradbucket gradbucket-p
+          gradbucket-bucket-id gradbucket-layer-indices gradbucket-offset
+          gradbucket-numel gradbucket-bytes
+          OverlapSchedule make-overlapschedule overlapschedule-p
+          overlapschedule-spec overlapschedule-ops overlapschedule-buckets
+          overlapschedule-events overlapschedule-serial-us
+          overlapschedule-critical-path-us overlapschedule-expected-speedup
+          SpeedupReport make-speedupreport speedupreport-p
+          speedupreport-serial-us speedupreport-overlap-us speedupreport-speedup
+          speedupreport-comm-hidden-us speedupreport-comm-total-us
+          default-cost-model
+          overlap-spec-validate
+          overlap-table-shard-splits
+          overlap-bucket-grads
+          overlap-comm-bytes
+          overlap-schedule-build
+          overlap-schedule-validate
+          overlap-critical-path-us
+          overlap-expected-speedup)
+
+  ;; Configuration for a sharded RecSys overlap schedule.
+  (struct OverlapSpec
+    (arch sym)
+    (world-size i64)
+    (b-global i64)
+    (table-sizes (list i64))
+    (emb-dim i64)
+    (dense-param-counts (list i64))
+    (bucket-cap-elems i64)
+    (wire-prec sym)
+    (overlapped bool)
+    (fused-opt bool))
+
+  ;; Microsecond compute latency and NCCL bandwidth/latency parameters.
+  (struct CostModel
+    (tbe-fwd-us f64)
+    (bottom-fwd-us f64)
+    (top-fwd-us f64)
+    (top-bwd-us f64)
+    (bottom-bwd-us f64)
+    (tbe-bwd-us f64)
+    (opt-us f64)
+    (nccl-bw-gbps f64)
+    (nccl-lat-us f64))
+
+  ;; One node in the 2-stream execution DAG.
+  (struct SchedOp
+    (id sym)
+    (kind sym)
+    (stream sym)
+    (phase sym)
+    (deps (list sym))
+    (event-id sym)
+    (cost-us f64)
+    (bytes i64))
+
+  ;; One deterministic dense gradient AllReduce bucket.
+  (struct GradBucket
+    (bucket-id i64)
+    (layer-indices (list i64))
+    (offset i64)
+    (numel i64)
+    (bytes i64))
+
+  ;; Complete validated 2-stream (or 1-stream serialized) schedule with critical-path metrics.
+  (struct OverlapSchedule
+    (spec OverlapSpec)
+    (ops (list SchedOp))
+    (buckets (list GradBucket))
+    (events (list sym))
+    (serial-us f64)
+    (critical-path-us f64)
+    (expected-speedup f64))
+
+  ;; Comparison between serialized and overlapped schedule execution times.
+  (struct SpeedupReport
+    (serial-us f64)
+    (overlap-us f64)
+    (speedup f64)
+    (comm-hidden-us f64)
+    (comm-total-us f64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure list, numeric, and symbol helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a finite non-negative f64.
+  (def- nonneg-f64-p ((x f64)) -> bool
+    (and (f64= x x) (not (f64< x 0.0)) (f64= (f64- x x) 0.0)))
+
+  ;; True iff x is a finite strictly positive f64.
+  (def- pos-f64-p ((x f64)) -> bool
+    (and (nonneg-f64-p x) (f64> x 0.0)))
+
+  ;; True iff every element of xs is strictly positive.
+  (def- all-pos-i64-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((fx<= (car xs) 0) nil)
+      (t (all-pos-i64-p (cdr xs)))))
+
+  ;; Sums an i64 list with tail recursion.
+  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Drops n elements from an i64 list.
+  (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
+
+  ;; Takes n elements from an i64 list preserving order.
+  (def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; True iff s appears in symbol list xs.
+  (def- sym-in-p ((s sym) (xs (list sym))) -> bool
+    (cond
+      ((null xs) nil)
+      ((eq s (car xs)) t)
+      (t (sym-in-p s (cdr xs)))))
+
+  ;; Returns wire element byte width for precision symbol ('f32 -> 4, 'bf16 -> 2, else 0).
+  (def- wire-elem-bytes ((prec sym)) -> i64
+    (cond
+      ((eq prec 'f32) 4)
+      ((eq prec 'bf16) 2)
+      (t 0)))
+
+  ;; Builds a symbol from prefix and integer index (e.g. 'ar-dense-b0).
+  (def- indexed-sym ((pfx str) (idx i64)) -> sym
+    (sym (cat pfx (str idx))))
+
+  ;; Returns a default A100 NVLink cost model for RecSys overlap planning.
+  (def default-cost-model () -> CostModel
+    (make-costmodel 120.0 180.0 210.0 260.0 190.0 140.0 90.0 120.0 15.0))
+
+  ;; Validates CostModel fields are finite and non-negative (bandwidth strictly positive).
+  (def- cost-model-validate ((cm CostModel)) -> str
+    (cond
+      ((not (nonneg-f64-p (costmodel-tbe-fwd-us cm))) "cost-model: tbe-fwd-us must be finite >= 0")
+      ((not (nonneg-f64-p (costmodel-bottom-fwd-us cm))) "cost-model: bottom-fwd-us must be finite >= 0")
+      ((not (nonneg-f64-p (costmodel-top-fwd-us cm))) "cost-model: top-fwd-us must be finite >= 0")
+      ((not (nonneg-f64-p (costmodel-top-bwd-us cm))) "cost-model: top-bwd-us must be finite >= 0")
+      ((not (nonneg-f64-p (costmodel-bottom-bwd-us cm))) "cost-model: bottom-bwd-us must be finite >= 0")
+      ((not (nonneg-f64-p (costmodel-tbe-bwd-us cm))) "cost-model: tbe-bwd-us must be finite >= 0")
+      ((not (nonneg-f64-p (costmodel-opt-us cm))) "cost-model: opt-us must be finite >= 0")
+      ((not (pos-f64-p (costmodel-nccl-bw-gbps cm))) "cost-model: nccl-bw-gbps must be finite > 0")
+      ((not (nonneg-f64-p (costmodel-nccl-lat-us cm))) "cost-model: nccl-lat-us must be finite >= 0")
+      (t "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Spec validation, table sharding, and deterministic gradient bucketing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates an OverlapSpec fail-closed, returning "" when valid or an error message.
+  (def overlap-spec-validate ((spec OverlapSpec)) -> str
+    (let* ((arch (overlapspec-arch spec))
+           (w (overlapspec-world-size spec))
+           (bg (overlapspec-b-global spec))
+           (ts (overlapspec-table-sizes spec))
+           (nt (length ts))
+           (d (overlapspec-emb-dim spec))
+           (dp (overlapspec-dense-param-counts spec))
+           (cap (overlapspec-bucket-cap-elems spec))
+           (wp (overlapspec-wire-prec spec)))
+      (cond
+        ((not (or (eq arch 'dlrm-v2) (eq arch 'sharded-hstu)))
+         "overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu")
+        ((or (fx< w 1) (fx> w 64))
+         "overlap-spec: world-size must be in 1..64")
+        ((or (fx<= bg 0) (not (fx= (fxmod bg w) 0)))
+         "overlap-spec: b-global must be > 0 and divisible by world-size")
+        ((or (fx<= nt 0) (not (all-pos-i64-p ts)))
+         "overlap-spec: table-sizes must be non-empty positive integers")
+        ((not (fx= (fxmod nt w) 0))
+         "overlap-spec: table count must be divisible by world-size")
+        ((fx<= d 0)
+         "overlap-spec: emb-dim must be > 0")
+        ((or (null dp) (not (all-pos-i64-p dp)))
+         "overlap-spec: dense-param-counts must be non-empty positive integers")
+        ((fx<= cap 0)
+         "overlap-spec: bucket-cap-elems must be > 0")
+        ((fx= (wire-elem-bytes wp) 0)
+         "overlap-spec: wire-prec must be 'f32 or 'bf16")
+        (t ""))))
+
+  ;; Slices table-sizes into world-size equal contiguous shards, one list per rank.
+  (def- shard-splits-loop ((ts (list i64)) (t-loc i64) (r i64) (w i64)
+                          (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= r w)
+      (reverse acc)
+      (shard-splits-loop (drop-i64 ts t-loc) t-loc (fx+ r 1) w
+                         (cons (take-i64 ts t-loc nil) acc))))
+
+  ;; Partitions table-sizes across world-size ranks with fail-closed validation.
+  (def overlap-table-shard-splits ((table-sizes (list i64)) (world-size i64)) -> (pair sym any)
+    (let ((nt (length table-sizes)))
+      (cond
+        ((or (fx< world-size 1) (fx> world-size 64))
+         (cons 'err "overlap-table-shard-splits: world-size must be in 1..64"))
+        ((or (fx<= nt 0) (not (all-pos-i64-p table-sizes)))
+         (cons 'err "overlap-table-shard-splits: table-sizes must be non-empty positive integers"))
+        ((not (fx= (fxmod nt world-size) 0))
+         (cons 'err "overlap-table-shard-splits: table count must be divisible by world-size"))
+        (t (cons 'ok (shard-splits-loop table-sizes (fx/ nt world-size) 0 world-size nil))))))
+
+  ;; Attaches original layer indices [0..n-1] to dense-param-counts in reverse (backward) order.
+  (def- index-layers-rev ((counts (list i64)) (idx i64) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null counts)
+      acc
+      (index-layers-rev (cdr counts) (fx+ idx 1) (cons (cons idx (car counts)) acc))))
+
+  ;; Greedily packs (layer-idx . numel) pairs into deterministic GradBuckets bounded by cap.
+  (def- bucket-pack-loop ((items (list (pair i64 i64))) (cap i64) (elem-b i64)
+                          (bid i64) (cur-off i64) (cur-layers (list i64)) (cur-n i64)
+                          (acc (list GradBucket))) -> (list GradBucket)
+    (if (null items)
+      (if (fx> cur-n 0)
+        (reverse (cons (make-gradbucket bid (reverse cur-layers) cur-off cur-n (fx* cur-n elem-b)) acc))
+        (reverse acc))
+      (let* ((it (car items))
+             (lidx (car it))
+             (cnt (cdr it)))
+        (if (and (fx> cur-n 0) (fx> (fx+ cur-n cnt) cap))
+          (let ((b (make-gradbucket bid (reverse cur-layers) cur-off cur-n (fx* cur-n elem-b))))
+            (bucket-pack-loop (cdr items) cap elem-b (fx+ bid 1) (fx+ cur-off cur-n)
+                              (list lidx) cnt (cons b acc)))
+          (bucket-pack-loop (cdr items) cap elem-b bid cur-off
+                            (cons lidx cur-layers) (fx+ cur-n cnt) acc)))))
+
+  ;; Deterministically buckets dense layer gradients in backward arrival order across all ranks.
+  (def overlap-bucket-grads ((dense-param-counts (list i64)) (bucket-cap-elems i64) (wire-prec sym))
+    -> (pair sym any)
+    (let ((elem-b (wire-elem-bytes wire-prec)))
+      (cond
+        ((or (null dense-param-counts) (not (all-pos-i64-p dense-param-counts)))
+         (cons 'err "overlap-bucket-grads: dense-param-counts must be non-empty positive integers"))
+        ((fx<= bucket-cap-elems 0)
+         (cons 'err "overlap-bucket-grads: bucket-cap-elems must be > 0"))
+        ((fx= elem-b 0)
+         (cons 'err "overlap-bucket-grads: wire-prec must be 'f32 or 'bf16"))
+        (t
+         (let ((rev-items (index-layers-rev dense-param-counts 0 nil)))
+           (cons 'ok (bucket-pack-loop rev-items bucket-cap-elems elem-b 0 0 nil 0 nil)))))))
+
+  ;; Computes per-rank (alltoall-bytes . allreduce-bytes) for one training step.
+  (def overlap-comm-bytes ((spec OverlapSpec)) -> (pair i64 i64)
+    (let* ((w (overlapspec-world-size spec))
+           (elem-b (wire-elem-bytes (overlapspec-wire-prec spec))))
+      (if (fx<= w 1)
+        (cons 0 0)
+        (let* ((b-loc (fx/ (overlapspec-b-global spec) w))
+               (t-loc (fx/ (length (overlapspec-table-sizes spec)) w))
+               (d (overlapspec-emb-dim spec))
+               ;; AllToAll sends (w-1) peer slices of [b-loc, t-loc, d] per rank.
+               (a2a-bytes (fx* (fx- w 1) (fx* b-loc (fx* t-loc (fx* d elem-b)))))
+               (dense-elems (sum-i64 (overlapspec-dense-param-counts spec) 0))
+               ;; Ring AllReduce transfers 2*(w-1)/w * dense_bytes per rank.
+               (ar-bytes (fx/ (fx* (fx* 2 (fx- w 1)) (fx* dense-elems elem-b)) w)))
+          (cons a2a-bytes ar-bytes)))))
+
+  ;; Estimates collective time in microseconds from payload bytes and CostModel.
+  (def- comm-time-us ((nbytes i64) (cm CostModel)) -> f64
+    (if (fx<= nbytes 0)
+      0.0
+      (f64+ (costmodel-nccl-lat-us cm)
+            (f64/ (f64 nbytes) (f64* (costmodel-nccl-bw-gbps cm) 1000.0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2-stream overlapped & 1-stream serialized DAG builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes ring AllReduce bytes transferred per rank for one GradBucket.
+  (def- bucket-ring-bytes ((bk GradBucket) (w i64)) -> i64
+    (if (fx<= w 1) 0 (fx/ (fx* (fx* 2 (fx- w 1)) (gradbucket-bytes bk)) w)))
+
+  ;; Builds pipelined dense AllReduce ops on stream for every gradient bucket.
+  (def- build-ar-ops ((buckets (list GradBucket)) (stream sym) (prev-comm sym)
+                      (extra-dep sym) (cm CostModel) (w i64) (acc (list SchedOp)))
+    -> (pair sym (list SchedOp))
+    (if (null buckets)
+      (cons prev-comm (reverse acc))
+      (let* ((bk (car buckets))
+             (bid (gradbucket-bucket-id bk))
+             (op-id (indexed-sym "ar-dense-b" bid))
+             (ring-bytes (bucket-ring-bytes bk w))
+             (deps (if (and (fx= bid 0) (not (eq extra-dep 'none)))
+                     (list prev-comm extra-dep)
+                     (list prev-comm)))
+             (op (make-schedop op-id 'comm stream 'bwd deps 'none (comm-time-us ring-bytes cm) ring-bytes)))
+        (build-ar-ops (cdr buckets) stream op-id 'none cm w (cons op acc)))))
+
+  ;; Builds the single-GPU (world-size == 1) compute-only DAG matching unfused or fused-opt order.
+  (def- build-1gpu-ops ((cm CostModel) (fused-opt bool)) -> (list SchedOp)
+    (let ((head
+            (list
+              (make-schedop 'tbe-fwd 'compute 'compute 'fwd nil 'none (costmodel-tbe-fwd-us cm) 0)
+              (make-schedop 'bottom-mlp-fwd 'compute 'compute 'fwd '(tbe-fwd) 'none (costmodel-bottom-fwd-us cm) 0)
+              (make-schedop 'interact-top-fwd-loss 'compute 'compute 'fwd '(bottom-mlp-fwd) 'none (costmodel-top-fwd-us cm) 0)
+              (make-schedop 'top-interact-bwd 'compute 'compute 'bwd '(interact-top-fwd-loss) 'none (costmodel-top-bwd-us cm) 0)
+              (make-schedop 'bottom-mlp-bwd 'compute 'compute 'bwd '(top-interact-bwd) 'none (costmodel-bottom-bwd-us cm) 0))))
+      (append
+        head
+        (if fused-opt
+          (list
+            (make-schedop 'dense-opt-step 'compute 'compute 'bwd '(bottom-mlp-bwd) 'none (costmodel-opt-us cm) 0)
+            (make-schedop 'tbe-bwd-update 'compute 'compute 'bwd '(dense-opt-step) 'none (costmodel-tbe-bwd-us cm) 0))
+          (list
+            (make-schedop 'tbe-bwd-update 'compute 'compute 'bwd '(bottom-mlp-bwd) 'none (costmodel-tbe-bwd-us cm) 0)
+            (make-schedop 'dense-opt-step 'compute 'compute 'bwd '(tbe-bwd-update) 'none (costmodel-opt-us cm) 0))))))
+
+  ;; Builds the serialized 1-stream multi-GPU DAG (zero comm-compute overlap).
+  (def- build-serial-ops ((spec OverlapSpec) (buckets (list GradBucket)) (cm CostModel))
+    -> (list SchedOp)
+    (let* ((w (overlapspec-world-size spec))
+           (fused-opt (overlapspec-fused-opt spec))
+           (cb (overlap-comm-bytes spec))
+           (a2a-b (car cb))
+           (a2a-us (comm-time-us a2a-b cm))
+           (pre-ar (if fused-opt 'sparse-poison 'a2a-bwd))
+           (ar-pr (build-ar-ops buckets 'compute pre-ar 'none cm w nil))
+           (last-ar (car ar-pr))
+           (ar-ops (cdr ar-pr))
+           (poison-ops (if fused-opt
+                         (list (make-schedop 'sparse-poison 'compute 'compute 'bwd '(a2a-bwd) 'none 0.0 0))
+                         nil)))
+      (append
+        (list
+          (make-schedop 'tbe-fwd 'compute 'compute 'fwd nil 'none (costmodel-tbe-fwd-us cm) 0)
+          (make-schedop 'a2a-fwd 'comm 'compute 'fwd '(tbe-fwd) 'none a2a-us a2a-b)
+          (make-schedop 'bottom-mlp-fwd 'compute 'compute 'fwd '(a2a-fwd) 'none (costmodel-bottom-fwd-us cm) 0)
+          (make-schedop 'interact-top-fwd-loss 'compute 'compute 'fwd '(bottom-mlp-fwd) 'none (costmodel-top-fwd-us cm) 0)
+          (make-schedop 'top-interact-bwd 'compute 'compute 'bwd '(interact-top-fwd-loss) 'none (costmodel-top-bwd-us cm) 0)
+          (make-schedop 'bottom-mlp-bwd 'compute 'compute 'bwd '(top-interact-bwd) 'none (costmodel-bottom-bwd-us cm) 0)
+          (make-schedop 'a2a-bwd 'comm 'compute 'bwd '(bottom-mlp-bwd) 'none a2a-us a2a-b))
+        (append
+          poison-ops
+          (append
+            ar-ops
+            (list
+              (make-schedop 'dense-opt-step 'compute 'compute 'bwd (list last-ar) 'none (costmodel-opt-us cm) 0)
+              (make-schedop 'tbe-bwd-update 'compute 'compute 'bwd '(dense-opt-step) 'none (costmodel-tbe-bwd-us cm) 0)))))))
+
+  ;; Builds Stage 1+2 ops shared by both unfused and fused-opt 2-stream overlapped schedules.
+  (def- build-overlapped-stage12 ((a2a-us f64) (a2a-b i64) (cm CostModel)) -> (list SchedOp)
+    (list
+      ;; Stage 1: TBE_FWD -> ev_tbe_done -> (comm: A2A_FWD) || (compute: bottom_mlp_fwd) -> ev_a2a_done -> interact+top+loss
+      (make-schedop 'tbe-fwd 'compute 'compute 'fwd nil 'none (costmodel-tbe-fwd-us cm) 0)
+      (make-schedop 'ev-tbe-done 'event-record 'compute 'fwd '(tbe-fwd) 'ev-tbe-done 0.0 0)
+      (make-schedop 'wait-tbe-done 'event-wait 'comm 'fwd '(ev-tbe-done) 'ev-tbe-done 0.0 0)
+      (make-schedop 'a2a-fwd 'comm 'comm 'fwd '(wait-tbe-done) 'none a2a-us a2a-b)
+      (make-schedop 'ev-a2a-done 'event-record 'comm 'fwd '(a2a-fwd) 'ev-a2a-done 0.0 0)
+      (make-schedop 'bottom-mlp-fwd 'compute 'compute 'fwd '(ev-tbe-done) 'none (costmodel-bottom-fwd-us cm) 0)
+      (make-schedop 'wait-a2a-done 'event-wait 'compute 'fwd '(bottom-mlp-fwd ev-a2a-done) 'ev-a2a-done 0.0 0)
+      (make-schedop 'interact-top-fwd-loss 'compute 'compute 'fwd '(wait-a2a-done) 'none (costmodel-top-fwd-us cm) 0)
+      ;; Stage 2: top+interact bwd -> ev_grad_emb_ready -> (comm: A2A_BWD) || (compute: bottom_mlp_bwd)
+      (make-schedop 'top-interact-bwd 'compute 'compute 'bwd '(interact-top-fwd-loss) 'none (costmodel-top-bwd-us cm) 0)
+      (make-schedop 'ev-grad-emb-ready 'event-record 'compute 'bwd '(top-interact-bwd) 'ev-grad-emb-ready 0.0 0)
+      (make-schedop 'wait-grad-emb-ready 'event-wait 'comm 'bwd '(ev-grad-emb-ready) 'ev-grad-emb-ready 0.0 0)
+      (make-schedop 'a2a-bwd 'comm 'comm 'bwd '(wait-grad-emb-ready) 'none a2a-us a2a-b)
+      (make-schedop 'ev-a2a-bwd-done 'event-record 'comm 'bwd '(a2a-bwd) 'ev-a2a-bwd-done 0.0 0)
+      (make-schedop 'bottom-mlp-bwd 'compute 'compute 'bwd '(ev-grad-emb-ready) 'none (costmodel-bottom-bwd-us cm) 0)))
+
+  ;; Builds the 2-stream overlapped multi-GPU DAG matching unfused or fused-opt execution faithfully.
+  (def- build-overlapped-ops ((spec OverlapSpec) (buckets (list GradBucket)) (cm CostModel))
+    -> (pair (list SchedOp) (list sym))
+    (let* ((w (overlapspec-world-size spec))
+           (fused-opt (overlapspec-fused-opt spec))
+           (cb (overlap-comm-bytes spec))
+           (a2a-b (car cb))
+           (a2a-us (comm-time-us a2a-b cm))
+           (s12 (build-overlapped-stage12 a2a-us a2a-b cm)))
+      (if fused-opt
+        ;; Stage 3 (fused-opt=t): wait a2a-bwd -> sparse-poison -> ar-dense -> dense-opt-step -> tbe-bwd-update
+        (let* ((ar-pr (build-ar-ops buckets 'comm 'wait-sparse-poison-done 'none cm w nil))
+               (last-ar (car ar-pr))
+               (ar-ops (cdr ar-pr))
+               (s3-pre
+                 (list
+                   (make-schedop 'wait-a2a-bwd-done 'event-wait 'compute 'bwd '(bottom-mlp-bwd ev-a2a-bwd-done) 'ev-a2a-bwd-done 0.0 0)
+                   (make-schedop 'sparse-poison 'compute 'compute 'bwd '(wait-a2a-bwd-done) 'none 0.0 0)
+                   (make-schedop 'ev-sparse-poison-done 'event-record 'compute 'bwd '(sparse-poison) 'ev-sparse-poison-done 0.0 0)
+                   (make-schedop 'wait-sparse-poison-done 'event-wait 'comm 'bwd '(ev-a2a-bwd-done ev-sparse-poison-done) 'ev-sparse-poison-done 0.0 0)))
+               (s3-post
+                 (list
+                   (make-schedop 'ev-ar-done 'event-record 'comm 'bwd (list last-ar) 'ev-ar-done 0.0 0)
+                   (make-schedop 'wait-ar-done 'event-wait 'compute 'bwd '(ev-sparse-poison-done ev-ar-done) 'ev-ar-done 0.0 0)
+                   (make-schedop 'dense-opt-step 'compute 'compute 'bwd '(wait-ar-done) 'none (costmodel-opt-us cm) 0)
+                   (make-schedop 'tbe-bwd-update 'compute 'compute 'bwd '(dense-opt-step) 'none (costmodel-tbe-bwd-us cm) 0)))
+               (evs '(ev-tbe-done ev-a2a-done ev-grad-emb-ready ev-a2a-bwd-done ev-sparse-poison-done ev-ar-done)))
+          (cons (append s12 (append s3-pre (append ar-ops s3-post))) evs))
+        ;; Stage 3 (default unfused): (comm: ar-dense-b*) || (compute: wait a2a-bwd -> tbe-bwd-update) -> wait ar -> dense-opt-step
+        (let* ((ar-pr (build-ar-ops buckets 'comm 'wait-bottom-bwd-done 'none cm w nil))
+               (last-ar (car ar-pr))
+               (ar-ops (cdr ar-pr))
+               (s3-pre
+                 (list
+                   (make-schedop 'ev-bottom-bwd-done 'event-record 'compute 'bwd '(bottom-mlp-bwd) 'ev-bottom-bwd-done 0.0 0)
+                   (make-schedop 'wait-bottom-bwd-done 'event-wait 'comm 'bwd '(ev-a2a-bwd-done ev-bottom-bwd-done) 'ev-bottom-bwd-done 0.0 0)))
+               (s3-post
+                 (list
+                   (make-schedop 'ev-ar-done 'event-record 'comm 'bwd (list last-ar) 'ev-ar-done 0.0 0)
+                   (make-schedop 'wait-a2a-bwd-done 'event-wait 'compute 'bwd '(ev-bottom-bwd-done ev-a2a-bwd-done) 'ev-a2a-bwd-done 0.0 0)
+                   (make-schedop 'tbe-bwd-update 'compute 'compute 'bwd '(wait-a2a-bwd-done) 'none (costmodel-tbe-bwd-us cm) 0)
+                   (make-schedop 'wait-ar-done 'event-wait 'compute 'bwd '(tbe-bwd-update ev-ar-done) 'ev-ar-done 0.0 0)
+                   (make-schedop 'dense-opt-step 'compute 'compute 'bwd '(wait-ar-done) 'none (costmodel-opt-us cm) 0)))
+               (evs '(ev-tbe-done ev-a2a-done ev-grad-emb-ready ev-a2a-bwd-done ev-bottom-bwd-done ev-ar-done)))
+          (cons (append s12 (append s3-pre (append ar-ops s3-post))) evs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Critical-path solver & fail-closed DAG validator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums cost-us across all ops (upper bound = fully serialized time).
+  (def- sum-op-costs ((ops (list SchedOp)) (acc f64)) -> f64
+    (if (null ops) acc (sum-op-costs (cdr ops) (f64+ acc (schedop-cost-us (car ops))))))
+
+  ;; Indexes ops by id into a map while rejecting duplicate op IDs.
+  (def- index-ops ((ops (list SchedOp)) (m (map sym SchedOp))) -> (pair sym any)
+    (if (null ops)
+      (cons 'ok m)
+      (let* ((op (car ops))
+             (id (schedop-id op)))
+        (if (has m id)
+          (cons 'err (cat "overlap-schedule: duplicate op id: " (str id)))
+          (index-ops (cdr ops) (put m id op))))))
+
+  ;; True iff every dependency of op is present in the done map.
+  (def- deps-ready-p ((deps (list sym)) (done (map sym f64))) -> bool
+    (cond
+      ((null deps) t)
+      ((not (has done (car deps))) nil)
+      (t (deps-ready-p (cdr deps) done))))
+
+  ;; Returns max finish time among deps in done map.
+  (def- deps-max-finish ((deps (list sym)) (done (map sym f64)) (mx f64)) -> f64
+    (if (null deps)
+      mx
+      (let ((ft (map-get-or done (car deps) 0.0)))
+        (deps-max-finish (cdr deps) done (if (f64> ft mx) ft mx)))))
+
+  ;; Absolute value of an f64.
+  (def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True iff a and b are finite non-negative and agree within relative 1e-6 tolerance.
+  (def- metric-match-p ((stored f64) (calc f64)) -> bool
+    (let ((tol (f64* 1e-6 (if (f64> calc 1.0) calc 1.0))))
+      (and (nonneg-f64-p stored) (not (f64> (abs-f64 (f64- stored calc)) tol)))))
+
+  ;; Indexes event-record ops into (ok . (ev-map . ev-list)) rejecting duplicate event records.
+  (def- index-event-records ((ops (list SchedOp)) (ev-map (map sym sym)) (ev-list (list sym)))
+    -> (pair sym any)
+    (if (null ops)
+      (cons 'ok (cons ev-map (reverse ev-list)))
+      (let ((op (car ops)))
+        (if (eq (schedop-kind op) 'event-record)
+          (let ((ev (schedop-event-id op)))
+            (cond
+              ((eq ev 'none)
+               (cons 'err (cat "overlap-schedule: event-record missing event-id: " (str (schedop-id op)))))
+              ((has ev-map ev)
+               (cons 'err (cat "overlap-schedule: duplicate event-record for " (str ev))))
+              (t (index-event-records (cdr ops) (put ev-map ev (schedop-id op)) (cons ev ev-list)))))
+          (index-event-records (cdr ops) ev-map ev-list)))))
+
+  ;; Returns effective dependency list for op, appending matching event-record id for event-wait ops.
+  (def- effective-deps ((op SchedOp) (ev-map (map sym sym))) -> (pair sym any)
+    (let ((deps (schedop-deps op)))
+      (if (not (eq (schedop-kind op) 'event-wait))
+        (cons 'ok deps)
+        (let ((ev (schedop-event-id op)))
+          (if (not (has ev-map ev))
+            (cons 'err (cat "overlap-schedule: event-wait has no matching event-record for " (str ev)))
+            (let ((rec-id (map-get-or ev-map ev 'none)))
+              (cons 'ok (if (sym-in-p rec-id deps) deps (cons rec-id deps)))))))))
+
+  ;; Runs one Kahn pass over pending ops, propagating start(wait_op) >= finish(record_op).
+  (def- topo-pass ((pending (list SchedOp)) (ev-map (map sym sym)) (done (map sym f64))
+                   (order (list sym)) (rem (list SchedOp)) (progressed bool)) -> (list any)
+    (if (null pending)
+      (list done order (reverse rem) progressed "")
+      (let* ((op (car pending))
+             (id (schedop-id op))
+             (ed (effective-deps op ev-map)))
+        (if (eq (car ed) 'err)
+          (list done order nil nil (str (cdr ed)))
+          (let ((deps (cdr ed)))
+            (if (deps-ready-p deps done)
+              (let ((fin (f64+ (deps-max-finish deps done 0.0) (schedop-cost-us op))))
+                (topo-pass (cdr pending) ev-map (put done id fin) (cons id order) rem t))
+              (topo-pass (cdr pending) ev-map done order (cons op rem) progressed)))))))
+
+  ;; Iterates Kahn passes until all ops are scheduled or a cycle/missing-event blocks progress.
+  (def- topo-solve ((pending (list SchedOp)) (ev-map (map sym sym)) (done (map sym f64)) (order (list sym)))
+    -> (pair sym any)
+    (if (null pending)
+      (cons 'ok (cons done (reverse order)))
+      (let* ((step (topo-pass pending ev-map done order nil nil))
+             (done1 (at step 0))
+             (order1 (at step 1))
+             (rem1 (at step 2))
+             (prog (at step 3))
+             (err-s (at step 4)))
+        (cond
+          ((not (equal err-s "")) (cons 'err err-s))
+          ((not prog) (cons 'err "overlap-schedule: circular dependency detected in DAG"))
+          (t (topo-solve rem1 ev-map done1 order1))))))
+
+  ;; Returns the maximum finish time across all scheduled ops.
+  (def- max-finish-in-ops ((ops (list SchedOp)) (done (map sym f64)) (mx f64)) -> f64
+    (if (null ops)
+      mx
+      (let ((ft (map-get-or done (schedop-id (car ops)) 0.0)))
+        (max-finish-in-ops (cdr ops) done (if (f64> ft mx) ft mx)))))
+
+  ;; Computes exact critical-path latency in microseconds for a valid schedule (-1.0 on cycle/error).
+  (def overlap-critical-path-us ((sched OverlapSchedule)) -> f64
+    (let* ((ops (overlapschedule-ops sched))
+           (ev-r (index-event-records ops (map) nil)))
+      (if (eq (car ev-r) 'err)
+        -1.0
+        (let ((tr (topo-solve ops (car (cdr ev-r)) (map) nil)))
+          (if (eq (car tr) 'err)
+            -1.0
+            (max-finish-in-ops ops (car (cdr tr)) 0.0))))))
+
+  ;; Validates single-op structural fields and checks all deps exist in op-map.
+  (def- validate-op-deps ((op SchedOp) (deps (list sym)) (op-map (map sym SchedOp))) -> str
+    (if (null deps)
+      ""
+      (let ((did (car deps)))
+        (if (not (has op-map did))
+          (cat "overlap-schedule: op " (str (schedop-id op)) " depends on unknown op " (str did))
+          (let* ((dop (map-get-or op-map did op))
+                 (s1 (schedop-stream dop))
+                 (s2 (schedop-stream op)))
+            (if (and (not (eq s1 s2))
+                     (not (and (eq (schedop-kind dop) 'event-record)
+                               (eq (schedop-kind op) 'event-wait)
+                               (eq (schedop-event-id dop) (schedop-event-id op)))))
+              (cat "overlap-schedule: unsynchronized cross-stream edge "
+                   (str did) " -> " (str (schedop-id op)))
+              (validate-op-deps op (cdr deps) op-map)))))))
+
+  ;; Validates all ops for valid kind/stream/phase/cost/bytes, event-wait linkage, and cross-stream discipline.
+  (def- validate-ops-loop ((ops (list SchedOp)) (op-map (map sym SchedOp)) (ev-map (map sym sym))
+                           (allow-comm-stream bool)) -> str
+    (if (null ops)
+      ""
+      (let* ((op (car ops))
+             (k (schedop-kind op))
+             (st (schedop-stream op))
+             (ph (schedop-phase op))
+             (ev (schedop-event-id op)))
+        (cond
+          ((not (or (eq k 'compute) (eq k 'comm) (eq k 'event-record) (eq k 'event-wait)))
+           (cat "overlap-schedule: invalid op kind: " (str k)))
+          ((not (or (eq st 'compute) (eq st 'comm)))
+           (cat "overlap-schedule: invalid stream: " (str st)))
+          ((and (not allow-comm-stream) (eq st 'comm))
+           (cat "overlap-schedule: comm stream disallowed in serialized/1gpu mode on " (str (schedop-id op))))
+          ((not (or (eq ph 'fwd) (eq ph 'bwd)))
+           (cat "overlap-schedule: invalid phase: " (str ph)))
+          ((not (nonneg-f64-p (schedop-cost-us op)))
+           (cat "overlap-schedule: negative or non-finite cost on " (str (schedop-id op))))
+          ((fx< (schedop-bytes op) 0)
+           (cat "overlap-schedule: negative bytes on " (str (schedop-id op))))
+          ((and (or (eq k 'event-record) (eq k 'event-wait)) (eq ev 'none))
+           (cat "overlap-schedule: event op missing event-id: " (str (schedop-id op))))
+          ((and (eq k 'event-wait) (not (has ev-map ev)))
+           (cat "overlap-schedule: event-wait references unrecorded event " (str ev)))
+          ((and (eq k 'event-wait) (not (sym-in-p (map-get-or ev-map ev 'none) (schedop-deps op))))
+           (cat "overlap-schedule: event-wait " (str (schedop-id op))
+                " must depend on matching event-record " (str (map-get-or ev-map ev 'none))))
+          (t
+           (let ((de (validate-op-deps op (schedop-deps op) op-map)))
+             (if (not (equal de "")) de (validate-ops-loop (cdr ops) op-map ev-map allow-comm-stream))))))))
+
+  ;; Verifies event-record uniqueness and that every event-wait occurs after its event-record in topo order.
+  (def- validate-events-topo ((order (list sym)) (op-map (map sym SchedOp)) (seen (map sym bool))) -> str
+    (if (null order)
+      ""
+      (let* ((id (car order))
+             (op (map-get-or op-map id (make-schedop 'none 'compute 'compute 'fwd nil 'none 0.0 0)))
+             (k (schedop-kind op))
+             (ev (schedop-event-id op)))
+        (cond
+          ((eq k 'event-record)
+           (if (has seen ev)
+             (cat "overlap-schedule: duplicate event-record for " (str ev))
+             (validate-events-topo (cdr order) op-map (put seen ev t))))
+          ((eq k 'event-wait)
+           (if (not (has seen ev))
+             (cat "overlap-schedule: event-wait before event-record for " (str ev))
+             (validate-events-topo (cdr order) op-map seen)))
+          (t (validate-events-topo (cdr order) op-map seen))))))
+
+  ;; Indexes dense-param-counts as a map from layer index [0..n-1] to element count.
+  (def- index-layer-counts ((counts (list i64)) (idx i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null counts) m (index-layer-counts (cdr counts) (fx+ idx 1) (put m idx (car counts)))))
+
+  ;; Validates layer indices in one bucket: in-range, zero duplicates, returning (ok . (seen . sum-elems)).
+  (def- validate-bucket-layers ((lidxs (list i64)) (lmap (map i64 i64)) (seen (map i64 bool)) (acc i64))
+    -> (pair sym any)
+    (if (null lidxs)
+      (cons 'ok (cons seen acc))
+      (let ((li (car lidxs)))
+        (cond
+          ((not (has lmap li))
+           (cons 'err (cat "overlap-schedule: bucket layer index out of range: " (str li))))
+          ((has seen li)
+           (cons 'err (cat "overlap-schedule: duplicate layer index in buckets: " (str li))))
+          (t (validate-bucket-layers (cdr lidxs) lmap (put seen li t) (fx+ acc (map-get-or lmap li 0))))))))
+
+  ;; Validates buckets for sequential IDs, contiguous offsets, exact layer coverage, numel, and wire bytes.
+  (def- validate-buckets-loop ((bs (list GradBucket)) (lmap (map i64 i64)) (seen (map i64 bool))
+                               (exp-bid i64) (exp-off i64) (elem-b i64) (acc-n i64)) -> (pair sym any)
+    (if (null bs)
+      (cons 'ok (cons seen acc-n))
+      (let ((b (car bs)))
+        (cond
+          ((not (fx= (gradbucket-bucket-id b) exp-bid))
+           (cons 'err "overlap-schedule: non-sequential bucket-id"))
+          ((not (fx= (gradbucket-offset b) exp-off))
+           (cons 'err "overlap-schedule: non-contiguous bucket offset"))
+          ((or (fx<= (gradbucket-numel b) 0) (null (gradbucket-layer-indices b)))
+           (cons 'err "overlap-schedule: empty gradient bucket"))
+          ((not (fx= (gradbucket-bytes b) (fx* (gradbucket-numel b) elem-b)))
+           (cons 'err "overlap-schedule: bucket wire byte mismatch"))
+          (t
+           (let ((lr (validate-bucket-layers (gradbucket-layer-indices b) lmap seen 0)))
+             (if (eq (car lr) 'err)
+               lr
+               (let ((seen1 (car (cdr lr)))
+                     (sum-n (cdr (cdr lr))))
+                 (if (not (fx= sum-n (gradbucket-numel b)))
+                   (cons 'err "overlap-schedule: bucket numel does not match sum of its layers")
+                   (validate-buckets-loop (cdr bs) lmap seen1 (fx+ exp-bid 1)
+                                          (fx+ exp-off (gradbucket-numel b)) elem-b
+                                          (fx+ acc-n (gradbucket-numel b))))))))))))
+
+  ;; Counts ops whose symbol name begins with prefix pfx.
+  (def- count-ops-with-prefix ((ops (list SchedOp)) (pfx str) (acc i64)) -> i64
+    (if (null ops)
+      acc
+      (let* ((nm (str (schedop-id (car ops))))
+             (plen (len pfx))
+             (hit (and (fx>= (len nm) plen) (equal (sub nm 0 plen) pfx))))
+        (count-ops-with-prefix (cdr ops) pfx (if hit (fx+ acc 1) acc)))))
+
+  ;; Counts all 'comm ops in ops.
+  (def- count-comm-ops ((ops (list SchedOp)) (acc i64)) -> i64
+    (if (null ops)
+      acc
+      (count-comm-ops (cdr ops) (if (eq (schedop-kind (car ops)) 'comm) (fx+ acc 1) acc))))
+
+  ;; Collects the set of event-ids waited on by event-wait ops.
+  (def- index-event-waits ((ops (list SchedOp)) (m (map sym bool))) -> (map sym bool)
+    (if (null ops)
+      m
+      (let ((op (car ops)))
+        (index-event-waits (cdr ops)
+                           (if (eq (schedop-kind op) 'event-wait)
+                             (put m (schedop-event-id op) t)
+                             m)))))
+
+  ;; Verifies every recorded event has at least one matching event-wait op (rejects racy unwaited records).
+  (def- check-recorded-events-waited ((evs (list sym)) (waited (map sym bool))) -> str
+    (cond
+      ((null evs) "")
+      ((not (has waited (car evs)))
+       (cat "overlap-schedule: event-record has no matching event-wait for " (str (car evs))))
+      (t (check-recorded-events-waited (cdr evs) waited))))
+
+  ;; Verifies every bucket 0..n-1 has a matching ar-dense-b{id} comm op with exact ring bytes on exp-stream.
+  (def- check-ar-bucket-ops ((bs (list GradBucket)) (op-map (map sym SchedOp))
+                             (exp-stream sym) (w i64)) -> str
+    (if (null bs)
+      ""
+      (let* ((bk (car bs))
+             (bid (gradbucket-bucket-id bk))
+             (id (indexed-sym "ar-dense-b" bid))
+             (want-b (bucket-ring-bytes bk w)))
+        (if (not (has op-map id))
+          (cat "overlap-schedule: missing required collective " (str id))
+          (let ((op (map-get-or op-map id (make-schedop 'none 'compute 'compute 'fwd nil 'none 0.0 0))))
+            (cond
+              ((not (eq (schedop-kind op) 'comm))
+               (cat "overlap-schedule: " (str id) " must have kind 'comm"))
+              ((not (eq (schedop-stream op) exp-stream))
+               (cat "overlap-schedule: " (str id) " must be on stream " (str exp-stream)))
+              ((not (fx= (schedop-bytes op) want-b))
+               (cat "overlap-schedule: " (str id) " bytes mismatch: got " (str (schedop-bytes op))
+                    " expected " (str want-b)))
+              (t (check-ar-bucket-ops (cdr bs) op-map exp-stream w))))))))
+
+  ;; Verifies required collectives (a2a-fwd, a2a-bwd, ar-dense-b*) and exact payload bytes for W >= 2.
+  (def- validate-required-collectives ((spec OverlapSpec) (ops (list SchedOp))
+                                       (op-map (map sym SchedOp)) (bs (list GradBucket))) -> str
+    (let ((w (overlapspec-world-size spec)))
+      (if (fx<= w 1)
+        (if (fx> (count-comm-ops ops 0) 0)
+          "overlap-schedule: W=1 schedule must not contain comm ops"
+          "")
+        (let* ((exp-st (if (overlapspec-overlapped spec) 'comm 'compute))
+               (want-a2a (car (overlap-comm-bytes spec)))
+               (nb (length bs))
+               (a2f (if (has op-map 'a2a-fwd) (map-get-or op-map 'a2a-fwd (car ops)) nil))
+               (a2b (if (has op-map 'a2a-bwd) (map-get-or op-map 'a2a-bwd (car ops)) nil))
+               (ar-cnt (count-ops-with-prefix ops "ar-dense-b" 0)))
+          (cond
+            ((or (null a2f) (not (eq (schedop-kind a2f) 'comm)) (not (eq (schedop-stream a2f) exp-st)))
+             "overlap-schedule: W>=2 schedule missing valid a2a-fwd comm op")
+            ((not (fx= (schedop-bytes a2f) want-a2a))
+             (cat "overlap-schedule: a2a-fwd bytes mismatch: got " (str (schedop-bytes a2f))
+                  " expected " (str want-a2a)))
+            ((or (null a2b) (not (eq (schedop-kind a2b) 'comm)) (not (eq (schedop-stream a2b) exp-st)))
+             "overlap-schedule: W>=2 schedule missing valid a2a-bwd comm op")
+            ((not (fx= (schedop-bytes a2b) want-a2a))
+             (cat "overlap-schedule: a2a-bwd bytes mismatch: got " (str (schedop-bytes a2b))
+                  " expected " (str want-a2a)))
+            ((not (fx= ar-cnt nb))
+             "overlap-schedule: ar-dense-b* op count does not match bucket count")
+            (t (check-ar-bucket-ops bs op-map exp-st w)))))))
+
+  ;; Builds canonical (ops buckets events) for a validated OverlapSpec and CostModel.
+  (def- build-canonical-dag ((spec OverlapSpec) (cm CostModel)) -> (pair sym any)
+    (let ((br (overlap-bucket-grads (overlapspec-dense-param-counts spec)
+                                    (overlapspec-bucket-cap-elems spec)
+                                    (overlapspec-wire-prec spec))))
+      (if (eq (car br) 'err)
+        br
+        (let* ((buckets (cdr br))
+               (w (overlapspec-world-size spec))
+               (ov (overlapspec-overlapped spec))
+               (pr (cond
+                     ((fx= w 1) (cons (build-1gpu-ops cm (overlapspec-fused-opt spec)) nil))
+                     (ov (build-overlapped-ops spec buckets cm))
+                     (t (cons (build-serial-ops spec buckets cm) nil)))))
+          (cons 'ok (list (car pr) buckets (cdr pr)))))))
+
+  ;; Enforces exact op-by-op structural equality against the canonical DAG (allowing custom cost-us).
+  (def- validate-canonical-ops ((ops (list SchedOp)) (canon (list SchedOp))) -> str
+    (cond
+      ((and (null ops) (null canon)) "")
+      ((or (null ops) (null canon))
+       "overlap-schedule: op list length disagrees with canonical DAG for spec")
+      (t
+       (let ((a (car ops))
+             (b (car canon)))
+         (cond
+           ((not (eq (schedop-id a) (schedop-id b)))
+            (cat "overlap-schedule: op id mismatch vs canonical DAG: got "
+                 (str (schedop-id a)) " expected " (str (schedop-id b))))
+           ((not (eq (schedop-kind a) (schedop-kind b)))
+            (cat "overlap-schedule: op kind mismatch on " (str (schedop-id a))))
+           ((not (eq (schedop-stream a) (schedop-stream b)))
+            (cat "overlap-schedule: op stream mismatch on " (str (schedop-id a))))
+           ((not (eq (schedop-phase a) (schedop-phase b)))
+            (cat "overlap-schedule: op phase mismatch on " (str (schedop-id a))))
+           ((not (equal (schedop-deps a) (schedop-deps b)))
+            (cat "overlap-schedule: op deps mismatch on " (str (schedop-id a))))
+           ((not (eq (schedop-event-id a) (schedop-event-id b)))
+            (cat "overlap-schedule: op event-id mismatch on " (str (schedop-id a))))
+           ((not (fx= (schedop-bytes a) (schedop-bytes b)))
+            (cat "overlap-schedule: op bytes mismatch on " (str (schedop-id a))))
+           (t (validate-canonical-ops (cdr ops) (cdr canon))))))))
+
+  ;; Verifies sched matches the canonical DAG for spec on buckets, events, and every op's structure.
+  (def- validate-canonical-dag ((sched OverlapSchedule)) -> str
+    (let ((cr (build-canonical-dag (overlapschedule-spec sched) (default-cost-model))))
+      (if (eq (car cr) 'err)
+        (str (cdr cr))
+        (let* ((canon-ops (at (cdr cr) 0))
+               (canon-bs (at (cdr cr) 1))
+               (canon-evs (at (cdr cr) 2)))
+          (cond
+            ((not (equal (overlapschedule-buckets sched) canon-bs))
+             "overlap-schedule: buckets disagree with canonical spec bucketing")
+            ((not (equal (overlapschedule-events sched) canon-evs))
+             "overlap-schedule: events list disagrees with canonical DAG")
+            (t (validate-canonical-ops (overlapschedule-ops sched) canon-ops)))))))
+
+  ;; Validates recomputed metrics (serial-us, critical-path-us, expected-speedup) and events list.
+  (def- validate-metrics-and-events ((sched OverlapSchedule) (done (map sym f64))
+                                     (calc-evs (list sym))) -> str
+    (let* ((ops (overlapschedule-ops sched))
+           (c-ser (sum-op-costs ops 0.0))
+           (c-cp (max-finish-in-ops ops done 0.0))
+           (c-spd (if (f64> c-cp 0.0) (f64/ c-ser c-cp) 1.0)))
+      (cond
+        ((not (equal (overlapschedule-events sched) calc-evs))
+         "overlap-schedule: stored events list does not match event-record ops")
+        ((not (metric-match-p (overlapschedule-serial-us sched) c-ser))
+         "overlap-schedule: stored serial-us disagrees with recomputed op cost sum")
+        ((not (metric-match-p (overlapschedule-critical-path-us sched) c-cp))
+         "overlap-schedule: stored critical-path-us disagrees with recomputed DAG critical path")
+        ((not (metric-match-p (overlapschedule-expected-speedup sched) c-spd))
+         "overlap-schedule: stored expected-speedup disagrees with recomputed serial/critical-path ratio")
+        (t ""))))
+
+  ;; Validates an OverlapSchedule fail-closed, returning "" when valid or an error string.
+  (def overlap-schedule-validate ((sched OverlapSchedule)) -> str
+    (let* ((spec (overlapschedule-spec sched))
+           (se (overlap-spec-validate spec)))
+      (if (not (equal se ""))
+        se
+        (let* ((ops (overlapschedule-ops sched))
+               (idx-r (index-ops ops (map)))
+               (ev-r (index-event-records ops (map) nil)))
+          (cond
+            ((null ops) "overlap-schedule: ops list must not be empty")
+            ((eq (car idx-r) 'err) (str (cdr idx-r)))
+            ((eq (car ev-r) 'err) (str (cdr ev-r)))
+            (t
+             (let* ((op-map (cdr idx-r))
+                    (ev-map (car (cdr ev-r)))
+                    (calc-evs (cdr (cdr ev-r)))
+                    (allow-comm (and (overlapspec-overlapped spec) (fx> (overlapspec-world-size spec) 1)))
+                    (oe (validate-ops-loop ops op-map ev-map allow-comm))
+                    (we (check-recorded-events-waited calc-evs (index-event-waits ops (map)))))
+               (cond
+                 ((not (equal oe "")) oe)
+                 ((not (equal we "")) we)
+                 (t
+                  (let ((tr (topo-solve ops ev-map (map) nil)))
+                    (if (eq (car tr) 'err)
+                      (str (cdr tr))
+                      (let* ((done (car (cdr tr)))
+                             (order (cdr (cdr tr)))
+                             (ee (validate-events-topo order op-map (map))))
+                        (if (not (equal ee ""))
+                          ee
+                          (let* ((dp (overlapspec-dense-param-counts spec))
+                                 (lmap (index-layer-counts dp 0 (map)))
+                                 (elem-b (wire-elem-bytes (overlapspec-wire-prec spec)))
+                                 (bs (overlapschedule-buckets sched))
+                                 (br (validate-buckets-loop bs lmap (map) 0 0 elem-b 0))
+                                 (want-n (sum-i64 dp 0)))
+                            (cond
+                              ((eq (car br) 'err) (str (cdr br)))
+                              ((not (fx= (len (car (cdr br))) (length dp)))
+                               "overlap-schedule: buckets do not cover all dense layers")
+                              ((not (fx= (cdr (cdr br)) want-n))
+                               "overlap-schedule: buckets do not cover total dense params")
+                              (t
+                               (let ((ce (validate-required-collectives spec ops op-map bs)))
+                                 (if (not (equal ce ""))
+                                   ce
+                                   (let ((de (validate-canonical-dag sched)))
+                                     (if (not (equal de ""))
+                                       de
+                                       (validate-metrics-and-events sched done calc-evs)))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Top-level schedule builder & speedup estimator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and validates an OverlapSchedule for spec and cm, returning (ok . sched) or (err . msg).
+  (def overlap-schedule-build ((spec OverlapSpec) (cm CostModel)) -> (pair sym any)
+    (let ((se (overlap-spec-validate spec))
+          (ce (cost-model-validate cm)))
+      (cond
+        ((not (equal se "")) (cons 'err se))
+        ((not (equal ce "")) (cons 'err ce))
+        (t
+         (let ((cr (build-canonical-dag spec cm)))
+           (if (eq (car cr) 'err)
+             cr
+             (let* ((ops (at (cdr cr) 0))
+                    (buckets (at (cdr cr) 1))
+                    (evs (at (cdr cr) 2))
+                    (serial-us (sum-op-costs ops 0.0))
+                    (tmp (make-overlapschedule spec ops buckets evs serial-us serial-us 1.0))
+                    (cp-us (overlap-critical-path-us tmp))
+                    (spd (if (f64> cp-us 0.0) (f64/ serial-us cp-us) 1.0))
+                    (sched (make-overlapschedule spec ops buckets evs serial-us cp-us spd))
+                    (ve (overlap-schedule-validate sched)))
+               (if (not (equal ve ""))
+                 (cons 'err ve)
+                 (cons 'ok sched)))))))))
+
+  ;; Sums cost-us of all 'comm ops in a schedule.
+  (def- sum-comm-costs ((ops (list SchedOp)) (acc f64)) -> f64
+    (if (null ops)
+      acc
+      (let ((op (car ops)))
+        (sum-comm-costs (cdr ops)
+                        (if (eq (schedop-kind op) 'comm) (f64+ acc (schedop-cost-us op)) acc)))))
+
+  ;; Compares serialized vs 2-stream overlapped schedules, returning (ok . SpeedupReport).
+  (def overlap-expected-speedup ((spec OverlapSpec) (cm CostModel)) -> (pair sym any)
+    (let* ((s-ser (make-overlapspec
+                    (overlapspec-arch spec) (overlapspec-world-size spec)
+                    (overlapspec-b-global spec) (overlapspec-table-sizes spec)
+                    (overlapspec-emb-dim spec) (overlapspec-dense-param-counts spec)
+                    (overlapspec-bucket-cap-elems spec) (overlapspec-wire-prec spec)
+                    nil (overlapspec-fused-opt spec)))
+           (s-ov (make-overlapspec
+                   (overlapspec-arch spec) (overlapspec-world-size spec)
+                   (overlapspec-b-global spec) (overlapspec-table-sizes spec)
+                   (overlapspec-emb-dim spec) (overlapspec-dense-param-counts spec)
+                   (overlapspec-bucket-cap-elems spec) (overlapspec-wire-prec spec)
+                   t (overlapspec-fused-opt spec)))
+           (r-ser (overlap-schedule-build s-ser cm))
+           (r-ov (overlap-schedule-build s-ov cm)))
+      (cond
+        ((eq (car r-ser) 'err) r-ser)
+        ((eq (car r-ov) 'err) r-ov)
+        (t
+         (let* ((sc-ser (cdr r-ser))
+                (sc-ov (cdr r-ov))
+                (t-ser (overlapschedule-critical-path-us sc-ser))
+                (t-ov (overlapschedule-critical-path-us sc-ov))
+                (spd (if (f64> t-ov 0.0) (f64/ t-ser t-ov) 1.0))
+                (hidden (f64- t-ser t-ov))
+                (comm-tot (sum-comm-costs (overlapschedule-ops sc-ov) 0.0)))
+           (cons 'ok (make-speedupreport t-ser t-ov spd hidden comm-tot))))))))
