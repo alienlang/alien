@@ -835,9 +835,19 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 - `(f32-fma a b c)` first rounds each input to binary32, fuses at binary32 precision, and returns the result as an Alien float.
 - `(f16-bits->f32 h)` decodes the low 16 bits of a signed 64-bit integer. It preserves signed zeros, subnormals, and NaN signs and payloads, quieting signaling NaNs.
 - `(f32->f16-bits x)` rounds `x` to binary32 and then to binary16, returning an integer in `0..65535`. Overflow yields infinity and all NaNs map to `0x7e00`.
-| [`f64<`](../src/xa_air_lower.aln#L1875) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
-| [`f64>`](../src/xa_air_lower.aln#L1876) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
-| [`f64=`](../src/xa_air_lower.aln#L1877) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
+
+- **[`f64<`](../src/xa_air_lower.aln#L1875):**
+  - **Signature:** `(f64< a b)`
+  - **Cap:** `pure`
+  - **Description:** IEEE-754 less-than (`nil` if either operand is `NaN`).
+- **[`f64>`](../src/xa_air_lower.aln#L1876):**
+  - **Signature:** `(f64> a b)`
+  - **Cap:** `pure`
+  - **Description:** IEEE-754 greater-than (`nil` if either operand is `NaN`).
+- **[`f64=`](../src/xa_air_lower.aln#L1877):**
+  - **Signature:** `(f64= a b)`
+  - **Cap:** `pure`
+  - **Description:** IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`).
 
 
 **4-Wide 256-Bit AVX2+FMA3 `f64-vec` (`12`)**:
