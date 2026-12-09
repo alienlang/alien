@@ -30,7 +30,7 @@
     ;; ECAM & BDF
     PciRange make-pcirange pcirange-p pcirange-base pcirange-size
     PciEcamWindow make-pciecamwindow pciecamwindow-p pciecamwindow-origin pciecamwindow-seg
-    pciecamwindow-base pciecamwindow-start-bus pciecamwindow-end-bus
+    pciecamwindow-base pciecamwindow-start-bus pciecamwindow-end-bus pciecamwindow-win-idx
     pci-bdf-pack pci-bdf-seg pci-bdf-bus pci-bdf-dev pci-bdf-fn pci-rid
     pci-ecam-normalize pci-ecam-addr
     ;; BARs & Capabilities
@@ -195,8 +195,8 @@
   ;; Half-open physical address range [base, base + size).
   (struct PciRange (base i64) (size i64))
 
-  ;; Normalized ECAM window carrying its origin (MCFG vs DT), segment, base and bus bounds.
-  (struct PciEcamWindow (origin i64) (seg i64) (base i64) (start-bus i64) (end-bus i64))
+  ;; Normalized ECAM window carrying its origin (MCFG vs DT), segment, base, bus bounds & BusOp window index.
+  (struct PciEcamWindow (origin i64) (seg i64) (base i64) (start-bus i64) (end-bus i64) (win-idx i64))
 
   ;; True iff x is in [lo, hi].
   (def- inr ((x i64) (lo i64) (hi i64)) -> bool
@@ -240,12 +240,13 @@
   (def pci-rid ((bus i64) (dev i64) (fn i64)) -> i64
     (fxor (fxshl (fxand bus 255) 8) (fxor (fxshl (fxand dev 31) 3) (fxand fn 7))))
 
-  ;; Normalize an MCFG or DT ECAM window and validate its effective physical span against apertures and < 2^52.
+  ;; Normalize an MCFG or DT ECAM window (binding win-idx in 0..5) and validate its effective physical span.
   (def pci-ecam-normalize ((origin i64) (seg i64) (base i64) (start-bus i64) (end-bus i64)
-                           (apertures (list PciRange))) -> (res/Result PciEcamWindow str)
+                           (win-idx i64) (apertures (list PciRange))) -> (res/Result PciEcamWindow str)
     (cond
       ((not (or (fx= origin (PCI-ORIGIN-MCFG)) (fx= origin (PCI-ORIGIN-DT)))) (res/Err "ERR_ARG"))
-      ((not (and (inr seg 0 65535) (inr start-bus 0 255) (inr end-bus start-bus 255))) (res/Err "ERR_ARG"))
+      ((not (and (inr seg 0 65535) (inr start-bus 0 255) (inr end-bus start-bus 255) (inr win-idx 0 5)))
+       (res/Err "ERR_ARG"))
       ((or (fx< base 0) (fx> base (PCI-MAX-ADDR)) (not (fx= (fxand base 4095) 0))) (res/Err "ERR_ARG"))
       (t
        (let* ((nbus (fx+ (fx- end-bus start-bus) 1))
@@ -255,7 +256,7 @@
            ((or (fx< ebase 0) (fx> ebase (PCI-MAX-ADDR)) (fx> esize (fx- (fx+ (PCI-MAX-ADDR) 1) ebase)))
             (res/Err "ERR_ARG"))
            ((not (in-any-range-p ebase esize apertures)) (res/Err "ERR_RIGHTS"))
-           (t (res/Ok (make-pciecamwindow origin seg base start-bus end-bus))))))))
+           (t (res/Ok (make-pciecamwindow origin seg base start-bus end-bus win-idx))))))))
 
   ;; Compute the ECAM physical address for (bus, dev, fn, reg) under normalized window win.
   (def pci-ecam-addr ((win PciEcamWindow) (bus i64) (dev i64) (fn i64) (reg i64)) -> (res/Result i64 str)
@@ -977,16 +978,22 @@
               (pci-reset-allowed-p reg groups (cdr domain-bdfs))
               nil))))))
 
-  ;; Derive exact ECAM window offset for PciFunc f, verifying segment match and bus bounds.
+  ;; Derive exact ECAM window offset relative to the window's effective mapped base (ebase), verifying
+  ;; win-idx in 0..5, segment match, and bus bounds (handles MCFG start-bus > 0 cleanly).
   (def- derive-fn-off ((win PciEcamWindow) (f PciFunc)) -> (res/Result i64 str)
-    (if (not (fx= (pciecamwindow-seg win) (pcifunc-seg f)))
-      (res/Err "ERR_RIGHTS")
-      (match (pci-ecam-addr win (pcifunc-bus f) (pcifunc-dev f) (pcifunc-fn f) 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok addr)
-         (let ((off (fx- addr (pciecamwindow-base win))))
-           (if (and (fx>= off 0) (fx<= off (fx- (PCI-MAX-ADDR) 4096)) (fx= (fxand off 4095) 0))
-             (res/Ok off) (res/Err "ERR_ARG")))))))
+    (cond
+      ((not (inr (pciecamwindow-win-idx win) 0 5)) (res/Err "ERR_ARG"))
+      ((not (fx= (pciecamwindow-seg win) (pcifunc-seg f))) (res/Err "ERR_RIGHTS"))
+      (t
+       (match (pci-ecam-addr win (pcifunc-bus f) (pcifunc-dev f) (pcifunc-fn f) 0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok addr)
+          (let* ((ebase (if (fx= (pciecamwindow-origin win) (PCI-ORIGIN-MCFG))
+                          (fx+ (pciecamwindow-base win) (fxshl (pciecamwindow-start-bus win) 20))
+                          (pciecamwindow-base win)))
+                 (off (fx- addr ebase)))
+            (if (and (fx>= off 0) (fx<= off (fx- (PCI-MAX-ADDR) 4096)) (fx= (fxand off 4095) 0))
+              (res/Ok off) (res/Err "ERR_ARG"))))))))
 
   ;; True iff BAR slot idx is occupied by any implemented BAR (or upper DWORD of a 64-bit BAR) in bars.
   (def- bar-slot-used-p ((bars (vec PciBar)) (idx i64) (i i64)) -> bool
@@ -1039,17 +1046,16 @@
           nil))))
 
   ;; Begin state for a pure FLR transducer: enforces pci-reset-domain + pci-reset-allowed-p + HalReg device
-  ;; binding, derives fn-off directly from PciEcamWindow + target PciFunc (preventing mismatched target
-  ;; offsets), validates all bcnt saved-bars DWORDs, and captures Command.
+  ;; binding, derives BOTH ecam-win AND fn-off directly from PciEcamWindow + target PciFunc, validates all
+  ;; bcnt saved-bars DWORDs, and captures Command.
   ;; words = (ecam-win fn-off pcie-off saved-cmd polls max-polls b0 b1 b2 b3 b4 b5 bar-count saved-devctl).
   (def pci-flr-begin ((reg hc/HalReg) (groups PciIsoGroups) (funcs (vec PciFunc)) (target-bdf i64)
-                      (ecam-win i64) (win PciEcamWindow) (saved-bars (vec i64)) (max-polls i64))
+                      (win PciEcamWindow) (saved-bars (vec i64)) (max-polls i64))
       -> (res/Result ht/DrvState str)
     (match (pci-reset-domain funcs target-bdf (PCI-RESET-FLR))
       ((res/Err e) (res/Err e))
       ((res/Ok dom)
        (cond
-         ((not (inr ecam-win 0 5)) (res/Err "ERR_ARG"))
          ((not (pci-reset-allowed-p reg groups dom)) (res/Err "ERR_STATE"))
          ((not (domain-bdfs-in-halreg-p reg groups dom)) (res/Err "ERR_RIGHTS"))
          (t
@@ -1059,7 +1065,8 @@
              (match (derive-fn-off win f)
                ((res/Err e) (res/Err e))
                ((res/Ok fn-off)
-                (let* ((po (pcicaps-pcie-off (pcifunc-caps f)))
+                (let* ((ecam-win (pciecamwindow-win-idx win))
+                       (po (pcicaps-pcie-off (pcifunc-caps f)))
                        (scmd (fxand (pcifunc-cmd f) 65535))
                        (bcnt (if (fx= (pcifunc-hdr-type f) (PCI-HDR-TYPE-1)) 2 6)))
                   (if (or (not (fx= (len saved-bars) bcnt))
@@ -1194,14 +1201,13 @@
         (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
 
   ;; Begin state for a pure Secondary Bus Reset transducer: enforces pci-reset-domain + pci-reset-allowed-p +
-  ;; HalReg device binding and derives bridge-off directly from PciEcamWindow + bridge PciFunc.
+  ;; HalReg device binding and derives BOTH ecam-win AND bridge-off directly from PciEcamWindow + bridge PciFunc.
   (def pci-sbr-begin ((reg hc/HalReg) (groups PciIsoGroups) (funcs (vec PciFunc)) (bridge-bdf i64)
-                      (ecam-win i64) (win PciEcamWindow) (saved-bctl i64)) -> (res/Result ht/DrvState str)
+                      (win PciEcamWindow) (saved-bctl i64)) -> (res/Result ht/DrvState str)
     (match (pci-reset-domain funcs bridge-bdf (PCI-RESET-SBR))
       ((res/Err e) (res/Err e))
       ((res/Ok dom)
        (cond
-         ((not (inr ecam-win 0 5)) (res/Err "ERR_ARG"))
          ((not (pci-reset-allowed-p reg groups dom)) (res/Err "ERR_STATE"))
          ((not (domain-bdfs-in-halreg-p reg groups dom)) (res/Err "ERR_RIGHTS"))
          (t
@@ -1211,7 +1217,8 @@
              (match (derive-fn-off win bf)
                ((res/Err e) (res/Err e))
                ((res/Ok boff)
-                (res/Ok (ht/make-drvstate 0 (vec ecam-win boff (fxand saved-bctl 65535)) "")))))))))))
+                (res/Ok (ht/make-drvstate 0
+                          (vec (pciecamwindow-win-idx win) boff (fxand saved-bctl 65535)) "")))))))))))
 
   ;; Pure Secondary Bus Reset transducer with typed readback & delay verification: assert SBR -> verify tag 30
   ;; has SBR=1 -> delay 10 ms -> verify EvComplete -> deassert SBR -> verify tag 31 has SBR=0 -> delay 100 ms ->
@@ -1299,13 +1306,12 @@
                               group-id tbdf 0 nil))))
 
   ;; Emit Command Memory/IO decode re-enable BusOps (keeping BME=0) ONLY after verifying target-bound
-  ;; PciRevalReceipt and deriving fn-off directly from PciEcamWindow + target-func.
-  (def pci-post-reset-enable-decode-ops ((ecam-win i64) (win PciEcamWindow) (target-func PciFunc)
+  ;; PciRevalReceipt and deriving BOTH ecam-win AND fn-off directly from PciEcamWindow + target-func.
+  (def pci-post-reset-enable-decode-ops ((win PciEcamWindow) (target-func PciFunc)
                                          (rcpt PciRevalReceipt)) -> (res/Result (list ht/BusOp) str)
     (let* ((hres (pcirevalreceipt-hal rcpt))
            (gr (hc/hal-group (hc/halres-reg hres) (pcirevalreceipt-group-id rcpt))))
       (cond
-        ((not (inr ecam-win 0 5)) (res/Err "ERR_ARG"))
         ((not (fx= (func-bdf target-func) (pcirevalreceipt-target-bdf rcpt))) (res/Err "ERR_RIGHTS"))
         ((or (not (pcirevalreceipt-ok rcpt)) (not (hc/halres-ok hres))
              (fx= (hc/halgroup-state gr) (hc/GS-QUARANTINING))
@@ -1315,7 +1321,8 @@
          (match (derive-fn-off win target-func)
            ((res/Err e) (res/Err e))
            ((res/Ok fn-off)
-            (let ((dec-cmd (fxand (pcirevalreceipt-saved-cmd rcpt) 65531)))
+            (let ((ecam-win (pciecamwindow-win-idx win))
+                  (dec-cmd (fxand (pcirevalreceipt-saved-cmd rcpt) 65531)))
               (res/Ok (list (ht/MmioWr ecam-win (fx+ fn-off (PCI-REG-CMD)) 2 dec-cmd 0)
                             (ht/Fence (ht/FENCE-FULL))
                             (ht/MmioRd ecam-win (fx+ fn-off (PCI-REG-CMD)) 2 29))))))))))
