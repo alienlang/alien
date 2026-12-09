@@ -52,9 +52,10 @@ export class WorkletCreditController {
     return { epoch: this.epoch, remainingInFlight: this.inFlight };
   }
 
-  // Emit ordered retirement acknowledgment only after all posted blocks have been ingested/disposed (Opus M8).
+  // Emit ordered retirement acknowledgment once after all posted blocks have been ingested/disposed (Opus M8).
   completeWorkletRetire() {
     if (!this.retiring) return { ok: false, detail: 'not retiring' };
+    if (this.retiredAcked) return { ok: false, detail: 'already retired' };
     if (this.inFlight > 0) return { ok: false, detail: `unsettled posted blocks: ${this.inFlight}` };
     this.retiredAcked = true;
     return { ok: true, type: 'retire_ack', epoch: this.epoch };
@@ -62,7 +63,7 @@ export class WorkletCreditController {
 
   // Record AudioContext.close() settlement (rejected close holds the slot permanently, failing closed).
   onContextClose(resolvedOk) {
-    if (!this.retiring) return false;
+    if (!this.retiring || this.permanentlyHeld) return false;
     if (!resolvedOk) {
       this.permanentlyHeld = true;
       return false;
@@ -96,7 +97,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
           }
         } else if (m.type === 'retire') {
           this.ctrl.beginRetire();
-          if (this.ctrl.inFlight === 0) {
+          if (!this.ctrl.retiredAcked && this.ctrl.inFlight === 0) {
             this.port.postMessage(this.ctrl.completeWorkletRetire());
           }
         }
