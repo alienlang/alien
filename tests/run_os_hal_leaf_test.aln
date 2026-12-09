@@ -55,6 +55,39 @@
 (def- pkt-set-byte ((pkt str) (idx i64) (b i64)) -> str
   (bytes-concat (list (sub pkt 0 idx) (bytes-byte b) (sub pkt (fx+ idx 1) (len pkt)))))
 
+;; Build a byte string from a list of 0..255 byte integers for exact wire-format assertions.
+(def- bytes-of-list-loop ((xs list) (acc list)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (bytes-of-list-loop (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Convert a list of byte integers into an exact byte string.
+(def- bytes-of-list ((xs list)) -> str
+  (bytes-of-list-loop xs nil))
+
+;; Verify every byte 0..47 of hal-dma-win-pack for unequal (dmin=32, own=64) geometry and nonzero high VA word.
+(def- check-dma-win-pack-bytes () -> bool
+  (let* ((r1 (lf/hal-dma-win-pack 4096 65536 4294934528 65536 t 32 64))
+         (r2 (lf/hal-dma-win-pack 8192 131072 1 192 nil 32 64))
+         (b1 (res/result-unwrap-or r1 ""))
+         (b2 (res/result-unwrap-or r2 ""))
+         (exp1 (bytes-of-list
+                 '(0 16 0 0 0 0 0 0
+                   0 0 1 0 0 128 255 255
+                   0 0 1 0 0 0 0 0
+                   1 0 0 0 0 0 0 0
+                   32 0 0 0 0 0 0 0
+                   64 0 0 0 0 0 0 0)))
+         (exp2 (bytes-of-list
+                 '(0 32 0 0 0 0 0 0
+                   0 0 2 0 1 0 0 0
+                   192 0 0 0 0 0 0 0
+                   0 0 0 0 0 0 0 0
+                   32 0 0 0 0 0 0 0
+                   64 0 0 0 0 0 0 0))))
+    (and (res/ok-p r1) (fx= (len b1) 48) (equal b1 exp1)
+         (res/ok-p r2) (fx= (len b2) 48) (equal b2 exp2))))
+
 ;; Run pure BusOp packet codec, DMA window packer, watchdog support and LeafExecResult decoding checks.
 (def- check-pure-codec () -> bool !io
   (let* ((op-rd (ht/MmioRd 0 16 8 42))
@@ -144,6 +177,7 @@
                       (res/err-p (lf/hal-a64-pack-geom 64 8192))
                       (res/ok-p dw-ok)
                       (fx= (len (res/result-unwrap-or dw-ok "")) (lf/DMA-WIN-BYTES))
+                      (check-dma-win-pack-bytes)
                       (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 t 32 64))
                       (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 64 64))
                       (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 32 64))
@@ -443,7 +477,38 @@
 ;; Typed Alien-S user-space-safe live harness for privileged AArch64 leaves (CNTVCT, DMA, FwCall, split BusOp).
 (def- priv-a64-live-src () -> list
   (append (priv-a64-dma-live-src)
-    '((def hl_priv_a64_short ((short_pkt (slice u8 mut)) (short_win (slice u8 mut))) -> i64
+    '((def hl_priv_a64_packed ((pkt (slice u8 mut)) (packed96 (slice u8)) (nc_win (slice u8 mut))) -> i64
+        (let ((nread i64 (load-u64 nc_win 0))
+              (dma_buf_va i64 (load-u64 nc_win 8))
+              (g64 i64 4194368)
+              (g32_64 i64 4194336))
+          (if (!= nread 96) (return 41))
+          (let ((aligned_va i64 (bit-and (+ dma_buf_va 63) (bit-not 63))))
+            ;; 1. Unmodified 48 bytes from hal-dma-win-pack(4096, 65536, 0xFFFF8000, 65536, t, 32, 64).
+            (field-put! HalBusOpPkt kind pkt 0 5)
+            (field-put! HalBusOpPkt a0 pkt 0 4096)
+            (field-put! HalBusOpPkt a1 pkt 0 64)
+            (field-put! HalBusOpPkt a2 pkt 0 1)
+            (if (!= (call-leaf hal_busop_exec_a64_dma pkt packed96 g32_64) 0) (return 43))
+            (if (!= (call-leaf hal_busop_exec_a64_dma pkt packed96 g64) -1) (return 44))
+            ;; 2. Copy bytes 48..95 from hal-dma-win-pack(4096, 65536, 0, 192, nil, 32, 64), patch only mapped va_base.
+            (put-u64! nc_win 0 (load-u64 packed96 48))
+            (put-u64! nc_win 8 aligned_va)
+            (put-u64! nc_win 16 (load-u64 packed96 64))
+            (put-u64! nc_win 24 (load-u64 packed96 72))
+            (put-u64! nc_win 32 (load-u64 packed96 80))
+            (put-u64! nc_win 40 (load-u64 packed96 88))
+            (field-put! HalBusOpPkt a0 pkt 0 4160)
+            (field-put! HalBusOpPkt a1 pkt 0 128)
+            (field-put! HalBusOpPkt a2 pkt 0 3)
+            (if (!= (call-leaf hal_busop_exec_a64_dma pkt nc_win g32_64) 0) (return 45))
+            (if (!= (call-leaf hal_busop_exec_a64_dma pkt nc_win g64) -1) (return 46))
+            (field-put! HalBusOpPkt a0 pkt 0 4128)
+            (field-put! HalBusOpPkt a1 pkt 0 64)
+            (field-put! HalBusOpPkt a2 pkt 0 2)
+            (if (!= (call-leaf hal_busop_exec_a64_dma pkt nc_win g32_64) -1) (return 47))
+            (return 0))))
+      (def hl_priv_a64_short ((short_pkt (slice u8 mut)) (short_win (slice u8 mut))) -> i64
         (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 short_win 4194368) -1) (return 1))
         (if (!= (call-leaf hal_busop_exec_a64_dma short_pkt short_win 4194368) -1) (return 2))
         (if (!= (call-leaf hal_a64_fw_call short_pkt) -1) (return 3))
@@ -835,7 +900,8 @@
     "         (data (list (list 51) (list 0 \"hl_regs\") (list 49 256)\n"
     "                     (list 51) (list 0 \"hl_pkt\") (list 49 128)\n"
     "                     (list 51) (list 0 \"hl_dma_win\") (list 49 64)\n"
-    "                     (list 51) (list 0 \"hl_dma_buf\") (list 49 256)))\n"
+    "                     (list 51) (list 0 \"hl_dma_buf\") (list 49 256)\n"
+    "                     (list 51) (list 0 \"hl_packed_win\") (list 49 128)))\n"
     "         (packed (if (equal tgt \"x86-64\")\n"
     "                   (let* ((res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
     "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
@@ -849,6 +915,15 @@
     "                   (let* ((res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
     "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
     "                          (ent (list (list 'lbl \"_start\") (list 'movz 28 0 0)\n"
+    "                                     (list 'movz 8 63 0) (list 'movz 0 0 0)\n"
+    "                                     (list 'adr-lbl 1 \"hl_packed_win\") (list 'movz 2 96 0) (list 'svc 0)\n"
+    "                                     (list 'adr-lbl 4 \"hl_dma_win\") (list 'adr-lbl 6 \"hl_dma_buf\")\n"
+    "                                     (list 'str-x 0 4 0) (list 'str-x 6 4 8)\n"
+    "                                     (list 'adr-lbl 0 \"hl_pkt\") (list 'movz 1 72 0)\n"
+    "                                     (list 'adr-lbl 2 \"hl_packed_win\") (list 'movz 3 96 0)\n"
+    "                                     (list 'movz 5 48 0)\n"
+    "                                     (list 'bl \"hl_priv_a64_packed\")\n"
+    "                                     (list 'cbnz 0 \"_fail\")\n"
     "                                     (list 'adr-lbl 0 \"hl_pkt\") (list 'movz 1 16 0)\n"
     "                                     (list 'adr-lbl 2 \"hl_dma_win\") (list 'movz 3 16 0)\n"
     "                                     (list 'bl \"hl_priv_a64_short\")\n"
@@ -1029,13 +1104,18 @@
 (def- run-arch-exec ((st-bin str) (work str) (arch str) (runner (? str))) -> bool (!fs-ro !io !exec)
   (let ((e2e (cat work "/hl_e2e_" arch ".elf"))
         (trap (cat work "/hl_trap_" arch ".elf"))
-        (priv (cat work "/hl_priv_" arch ".elf")))
+        (priv (cat work "/hl_priv_" arch ".elf"))
+        (priv-in (if (equal arch "aarch64")
+                   (bytes-concat
+                     (list (res/result-unwrap-or (lf/hal-dma-win-pack 4096 65536 4294934528 65536 t 32 64) "")
+                           (res/result-unwrap-or (lf/hal-dma-win-pack 4096 65536 0 192 nil 32 64) "")))
+                   "")))
     (and (run-driver-ok st-bin "xa-hl-emit-e2e" (cat "(\"" arch "\" " (format-sexp e2e) ")"))
          (run-driver-ok st-bin "xa-hl-emit-trap" (cat "(\"" arch "\" " (format-sexp trap) ")"))
          (run-driver-ok st-bin "xa-hl-emit-priv-live" (cat "(\"" arch "\" " (format-sexp priv) ")"))
          (run-elf e2e runner "" (cat arch " MMIO/BusOp/WDT E2E") 42)
          (run-trap-list trap runner arch (trap-cases))
-         (run-elf priv runner "" (cat arch " priv counter/BusOp live") 42))))
+         (run-elf priv runner priv-in (cat arch " priv counter/BusOp live") 42))))
 
 ;; Execute live trace-instrumented hal_a64_dma_sync plus doubled-stride and dir-2/dir-3-swap mutant checks.
 (def- run-dma-trace-checks ((st-bin str) (work str)) -> bool (!fs-ro !io !exec)
@@ -1048,9 +1128,9 @@
              (run-elf ok-elf nil "" "DMA trace live (dir 1/2/3, 32/64 geom, high-half VA)" 42))
       (let ((r1 (at (sh/exec-timeout 30 nil (list m1-elf) "") 0))
             (r2 (at (sh/exec-timeout 30 nil (list m2-elf) "") 0)))
-        (if (and (not (fx= r1 42)) (not (fx= r2 42)))
+        (if (and (fx= r1 2) (fx= r2 4))
           (progn (print (cat "[OK] DMA trace live + mutants killed (stride rc=" (str r1) ", dir23 rc=" (str r2) ")")) t)
-          (progn (print-err (cat "FAIL: DMA trace mutant survived (stride rc=" (str r1) ", dir23 rc=" (str r2) ")")) nil)))
+          (progn (print-err (cat "FAIL: DMA trace mutant exit mismatch (stride rc=" (str r1) " want 2, dir23 rc=" (str r2) " want 4)")) nil)))
       nil)))
 
 ;; Emit AArch64 ELFs without executing when qemu-aarch64 is unavailable on the host.
