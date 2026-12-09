@@ -126,6 +126,32 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-open") {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"}
+	} else if alEqual(name, "bytes-aes256-gcm-siv-seal") {
+		return []any{4, "rt_b_bytes_aes256_gcm_siv_seal", "rt_clo_bytes_aes256_gcm_siv_seal"}
+	} else if alEqual(name, "bytes-aes256-gcm-siv-open") {
+		return []any{4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"}
+	} else if alEqual(name, "secret-slot-from-bytes") {
+		return []any{1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"}
+	} else if alEqual(name, "secret-slot-random") {
+		return []any{1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"}
+	} else if alEqual(name, "secret-slot-len") {
+		return []any{1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"}
+	} else if alEqual(name, "secret-slot-wipe!") {
+		return []any{1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"}
+	} else if alEqual(name, "secret-slot-aead-seal") {
+		return []any{5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"}
+	} else if alEqual(name, "secret-slot-aead-open") {
+		return []any{5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"}
+	} else if alEqual(name, "secret-slot-hmac-into") {
+		return []any{3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"}
+	} else if alEqual(name, "secret-slot-hkdf-expand") {
+		return []any{4, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand"}
+	} else if alEqual(name, "secret-slot-hkdf-iv12") {
+		return []any{3, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12"}
+	} else if alEqual(name, "secret-slot-aes128-ecb") {
+		return []any{2, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb"}
+	} else if alEqual(name, "secret-slot-ct-eq") {
+		return []any{2, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq"}
 	} else if alEqual(name, "bytes-keccak-f1600") {
 		return []any{1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"}
 	} else if alEqual(name, "bytes-sha512") {
@@ -235,6 +261,8 @@ func xaWordAead4P(hn any) any {
 		"bytes-aes256-gcm-open-iv",
 		"bytes-chacha20-poly1305-seal",
 		"bytes-chacha20-poly1305-open",
+		"bytes-aes256-gcm-siv-seal",
+		"bytes-aes256-gcm-siv-open",
 	)
 }
 
@@ -329,7 +357,21 @@ func xaWordRetType(hn any, argc any) any {
 			"bytes-aes128-gcm-seal-iv",
 			"bytes-aes256-gcm-seal-iv",
 			"bytes-chacha20-poly1305-seal",
+			"bytes-aes256-gcm-siv-seal",
 		))) {
+		return "str"
+	} else if (alEqual(argc, 1) &&
+		alTruthy(xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))) {
+		return 1
+	} else if (alEqual(argc, 5) && alEqual(hn, "secret-slot-aead-seal")) {
+		return "str"
+	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hmac-into")) {
+		return 1
+	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
+		return 1
+	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hkdf-iv12")) {
+		return "str"
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-aes128-ecb")) {
 		return "str"
 	} else if (alEqual(argc, 1) && alEqual(hn, "f64->bits")) {
 		return "int"
@@ -393,6 +435,37 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		}
 	} else if (alEqual(argc, 4) && alTruthy(xaWordAead4P(hn))) {
 		return "str"
+	} else if (alEqual(argc, 1) && alEqual(hn, "secret-slot-from-bytes")) {
+		return "str"
+	} else if (alEqual(argc, 1) &&
+		alTruthy(xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!"))) {
+		return 1
+	} else if (alEqual(argc, 5) && alTruthy(xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open"))) {
+		if (idx < 2) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12"))) {
+		if (idx < 2) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
+		if alEqual(idx, 2) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-aes128-ecb")) {
+		if alEqual(idx, 0) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-ct-eq")) {
+		return 1
 	} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "bits->f64", "f16-bits->f32"))) {
 		return "int"
 	} else if alTruthy(xaWordKeccakP(hn, argc)) {
@@ -508,6 +581,10 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_aes128_gcm_seal_iv",
 		"rt_b_bytes_aes256_gcm_seal_iv",
 		"rt_b_bytes_chacha20_poly1305_seal",
+		"rt_b_bytes_aes256_gcm_siv_seal",
+		"rt_b_secret_slot_aead_seal",
+		"rt_b_secret_slot_aes128_ecb",
+		"rt_b_secret_slot_hkdf_iv12",
 		"rt_b_strbuf_to_str",
 		"rt_fbip_strbuf_to_str",
 		"rt_b_bytes_keccak_f1600",
@@ -535,6 +612,11 @@ func xaWordRtKind(rtn any) any {
 			"rt_b_crc32_ieee_u8_vec",
 			"rt_b_adler32_update",
 			"rt_b_adler32_combine",
+			"rt_b_secret_slot_from_bytes",
+			"rt_b_secret_slot_random",
+			"rt_b_secret_slot_len",
+			"rt_b_secret_slot_hmac_into",
+			"rt_b_secret_slot_hkdf_expand",
 		))) {
 		return "fix"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
@@ -615,6 +697,8 @@ func xaWordRtNogcP(rtn any) any {
 								"rt_aead_aes128_gcm_hw",
 								"rt_aead_aes256_gcm_hw",
 								"rt_aead_chacha20_avx2",
+								"rt_aead_chacha20_avx512",
+								"rt_aead_aes256_gcm_siv_hw",
 								"rt_media_hw_probe",
 								"rt_crc32_ieee_hw",
 								"rt_adler32_hw",
@@ -654,6 +738,8 @@ func xaWordRtArity2P(rtn any) any {
 											"rt_b_bytes_aes128_ecb_block",
 											"rt_b_bytes_hmac_sha1",
 											"rt_b_bytes_hmac_sha256_mac",
+											"rt_b_secret_slot_aes128_ecb",
+											"rt_b_secret_slot_ct_eq",
 										),
 										func() any {
 											return (alEqual(rtn, "rt_keccak4x_hw") || alEqual(rtn, "rt_keccak1x_hw"))
@@ -695,6 +781,8 @@ func xaWordRtArity1P(rtn any) any {
 								"rt_aead_aes128_gcm_hw",
 								"rt_aead_aes256_gcm_hw",
 								"rt_aead_chacha20_avx2",
+								"rt_aead_chacha20_avx512",
+								"rt_aead_aes256_gcm_siv_hw",
 								"rt_b_bytes_keccak_f1600",
 								"rt_b_bytes_sha512",
 								"rt_b_bytes_sha384",
@@ -704,6 +792,10 @@ func xaWordRtArity1P(rtn any) any {
 								"rt_b_bytes_keccak_f1600_4x",
 								"rt_pqc_hw_probe",
 								"rt_media_hw_probe",
+								"rt_b_secret_slot_from_bytes",
+								"rt_b_secret_slot_random",
+								"rt_b_secret_slot_len",
+								"rt_b_secret_slot_wipe",
 							)
 						},
 					)
@@ -728,7 +820,7 @@ func xaWordNttRtP(rtn any) any {
 }
 
 // Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
-// Adler-32 combine, and the IEEE CRC-32 HW leaf.
+// SecretSlot HMAC/IV12, Adler-32 combine, and the IEEE CRC-32 HW leaf.
 func xaWordRtArity3P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -737,12 +829,19 @@ func xaWordRtArity3P(rtn any) any {
 		"rt_b_bytes_modexp_ct",
 		"rt_b_adler32_combine",
 		"rt_crc32_ieee_hw",
+		"rt_b_secret_slot_hmac_into",
+		"rt_b_secret_slot_hkdf_iv12",
 	)
 }
 
-// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
+// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b and SecretSlot AEAD.
 func xaWordRtArity5P(rtn any) any {
-	return alEqual(rtn, "rt_b_bytes_blake2b_param")
+	return xaStrIn(
+		rtn,
+		"rt_b_bytes_blake2b_param",
+		"rt_b_secret_slot_aead_seal",
+		"rt_b_secret_slot_aead_open",
+	)
 }
 
 // Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
@@ -763,10 +862,14 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_b_bytes_aes256_gcm_open_iv",
 		"rt_b_bytes_chacha20_poly1305_seal",
 		"rt_b_bytes_chacha20_poly1305_open",
+		"rt_b_bytes_aes256_gcm_siv_seal",
+		"rt_b_bytes_aes256_gcm_siv_open",
+		"rt_b_secret_slot_hkdf_expand",
 		"rt_b_bytes_keccak_sponge",
 		"rt_b_i64_vec_ntt",
 		"rt_fbip_i64_vec_ntt",
 		"rt_sha512_blocks_hw",
+		"rt_sha512_blocks_avx512",
 		"rt_b_bytes_keccak_xof4x",
 		"rt_ntt_avx2",
 		"rt_b_i64_vec_pqmul",

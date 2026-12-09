@@ -364,6 +364,14 @@ func xaoPureOpP(sym any) any {
 		return true
 	case alSym("u8-vec-sum"):
 		return true
+	case alSym("crc32-ieee-str"):
+		return true
+	case alSym("crc32-ieee-u8-vec"):
+		return true
+	case alSym("adler32-update"):
+		return true
+	case alSym("adler32-combine"):
+		return true
 	default:
 		return nil
 	}

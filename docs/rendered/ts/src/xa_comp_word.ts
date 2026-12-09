@@ -89,6 +89,32 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [4n, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
+  } else if (al_equal(name, "bytes-aes256-gcm-siv-seal")) {
+    return [4n, "rt_b_bytes_aes256_gcm_siv_seal", "rt_clo_bytes_aes256_gcm_siv_seal"];
+  } else if (al_equal(name, "bytes-aes256-gcm-siv-open")) {
+    return [4n, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"];
+  } else if (al_equal(name, "secret-slot-from-bytes")) {
+    return [1n, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"];
+  } else if (al_equal(name, "secret-slot-random")) {
+    return [1n, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"];
+  } else if (al_equal(name, "secret-slot-len")) {
+    return [1n, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"];
+  } else if (al_equal(name, "secret-slot-wipe!")) {
+    return [1n, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"];
+  } else if (al_equal(name, "secret-slot-aead-seal")) {
+    return [5n, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"];
+  } else if (al_equal(name, "secret-slot-aead-open")) {
+    return [5n, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"];
+  } else if (al_equal(name, "secret-slot-hmac-into")) {
+    return [3n, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"];
+  } else if (al_equal(name, "secret-slot-hkdf-expand")) {
+    return [4n, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand"];
+  } else if (al_equal(name, "secret-slot-hkdf-iv12")) {
+    return [3n, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12"];
+  } else if (al_equal(name, "secret-slot-aes128-ecb")) {
+    return [2n, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb"];
+  } else if (al_equal(name, "secret-slot-ct-eq")) {
+    return [2n, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq"];
   } else if (al_equal(name, "bytes-keccak-f1600")) {
     return [1n, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"];
   } else if (al_equal(name, "bytes-sha512")) {
@@ -201,7 +227,9 @@ export function xaWordAead4P(hn: unknown): unknown {
     "bytes-aes256-gcm-seal-iv",
     "bytes-aes256-gcm-open-iv",
     "bytes-chacha20-poly1305-seal",
-    "bytes-chacha20-poly1305-open"
+    "bytes-chacha20-poly1305-open",
+    "bytes-aes256-gcm-siv-seal",
+    "bytes-aes256-gcm-siv-open"
   );
 }
 
@@ -299,8 +327,22 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
       "bytes-aes256-gcm-seal",
       "bytes-aes128-gcm-seal-iv",
       "bytes-aes256-gcm-seal-iv",
-      "bytes-chacha20-poly1305-seal"
+      "bytes-chacha20-poly1305-seal",
+      "bytes-aes256-gcm-siv-seal"
     )))) {
+    return "str";
+  } else if ((al_equal(argc, 1n) &&
+    al_truthy(xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")))) {
+    return 1n;
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "secret-slot-aead-seal"))) {
+    return "str";
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hmac-into"))) {
+    return 1n;
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
+    return 1n;
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hkdf-iv12"))) {
+    return "str";
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-aes128-ecb"))) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "f64->bits"))) {
     return "int";
@@ -366,6 +408,37 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
     }
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordAead4P(hn)))) {
     return "str";
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "secret-slot-from-bytes"))) {
+    return "str";
+  } else if ((al_equal(argc, 1n) &&
+    al_truthy(xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!")))) {
+    return 1n;
+  } else if ((al_equal(argc, 5n) && al_truthy(xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open")))) {
+    if ((idx < 2n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")))) {
+    if ((idx < 2n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
+    if (al_equal(idx, 2n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-aes128-ecb"))) {
+    if (al_equal(idx, 0n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-ct-eq"))) {
+    return 1n;
   } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "bits->f64", "f16-bits->f32")))) {
     return "int";
   } else if (al_truthy(xaWordKeccakP(hn, argc))) {
@@ -483,6 +556,10 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_aes128_gcm_seal_iv",
     "rt_b_bytes_aes256_gcm_seal_iv",
     "rt_b_bytes_chacha20_poly1305_seal",
+    "rt_b_bytes_aes256_gcm_siv_seal",
+    "rt_b_secret_slot_aead_seal",
+    "rt_b_secret_slot_aes128_ecb",
+    "rt_b_secret_slot_hkdf_iv12",
     "rt_b_strbuf_to_str",
     "rt_fbip_strbuf_to_str",
     "rt_b_bytes_keccak_f1600",
@@ -509,7 +586,12 @@ export function xaWordRtKind(rtn: unknown): unknown {
       "rt_b_crc32_ieee_str",
       "rt_b_crc32_ieee_u8_vec",
       "rt_b_adler32_update",
-      "rt_b_adler32_combine"
+      "rt_b_adler32_combine",
+      "rt_b_secret_slot_from_bytes",
+      "rt_b_secret_slot_random",
+      "rt_b_secret_slot_len",
+      "rt_b_secret_slot_hmac_into",
+      "rt_b_secret_slot_hkdf_expand"
     )))) {
     return "fix";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
@@ -591,6 +673,8 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
+            "rt_aead_chacha20_avx512",
+            "rt_aead_aes256_gcm_siv_hw",
             "rt_media_hw_probe",
             "rt_crc32_ieee_hw",
             "rt_adler32_hw",
@@ -626,7 +710,9 @@ export function xaWordRtArity2P(rtn: unknown): unknown {
                   "rt_b_vec_make",
                   "rt_b_bytes_aes128_ecb_block",
                   "rt_b_bytes_hmac_sha1",
-                  "rt_b_bytes_hmac_sha256_mac"
+                  "rt_b_bytes_hmac_sha256_mac",
+                  "rt_b_secret_slot_aes128_ecb",
+                  "rt_b_secret_slot_ct_eq"
                 ),
                 () => (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"))
               )
@@ -662,6 +748,8 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
+            "rt_aead_chacha20_avx512",
+            "rt_aead_aes256_gcm_siv_hw",
             "rt_b_bytes_keccak_f1600",
             "rt_b_bytes_sha512",
             "rt_b_bytes_sha384",
@@ -670,7 +758,11 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
             "rt_sha512_hw_probe",
             "rt_b_bytes_keccak_f1600_4x",
             "rt_pqc_hw_probe",
-            "rt_media_hw_probe"
+            "rt_media_hw_probe",
+            "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_random",
+            "rt_b_secret_slot_len",
+            "rt_b_secret_slot_wipe"
           )
       )
     )
@@ -695,7 +787,7 @@ export function xaWordNttRtP(rtn: unknown): unknown {
 
 /**
  * Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
- * Adler-32 combine, and the IEEE CRC-32 HW leaf.
+ * SecretSlot HMAC/IV12, Adler-32 combine, and the IEEE CRC-32 HW leaf.
  */
 export function xaWordRtArity3P(rtn: unknown): unknown {
   return xaStrIn(
@@ -704,13 +796,15 @@ export function xaWordRtArity3P(rtn: unknown): unknown {
     "rt_b_bytes_blake2b",
     "rt_b_bytes_modexp_ct",
     "rt_b_adler32_combine",
-    "rt_crc32_ieee_hw"
+    "rt_crc32_ieee_hw",
+    "rt_b_secret_slot_hmac_into",
+    "rt_b_secret_slot_hkdf_iv12"
   );
 }
 
-/** Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b. */
+/** Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b and SecretSlot AEAD. */
 export function xaWordRtArity5P(rtn: unknown): unknown {
-  return al_equal(rtn, "rt_b_bytes_blake2b_param");
+  return xaStrIn(rtn, "rt_b_bytes_blake2b_param", "rt_b_secret_slot_aead_seal", "rt_b_secret_slot_aead_open");
 }
 
 /**
@@ -733,10 +827,14 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_b_bytes_aes256_gcm_open_iv",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_bytes_chacha20_poly1305_open",
+    "rt_b_bytes_aes256_gcm_siv_seal",
+    "rt_b_bytes_aes256_gcm_siv_open",
+    "rt_b_secret_slot_hkdf_expand",
     "rt_b_bytes_keccak_sponge",
     "rt_b_i64_vec_ntt",
     "rt_fbip_i64_vec_ntt",
     "rt_sha512_blocks_hw",
+    "rt_sha512_blocks_avx512",
     "rt_b_bytes_keccak_xof4x",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",

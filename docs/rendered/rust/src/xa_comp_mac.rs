@@ -872,8 +872,12 @@ pub fn xa_builtin_info_a(name: Val) -> Val {
         vec![2, "rt_b_assoc", "rt_clo_assoc"]
     } else if (name == "apply") {
         vec![-1, "rt_b_apply", "rt_clo_apply"]
+    } else if (name == "adler32-update") {
+        vec![4, "rt_b_adler32_update", "rt_clo_adler32_update"]
+    } else if (name == "adler32-combine") {
+        vec![3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -962,8 +966,12 @@ pub fn xa_builtin_info_c(name: Val) -> Val {
         vec![4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
     } else if (name == "crc32c-str") {
         vec![4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
+    } else if (name == "crc32-ieee-u8-vec") {
+        vec![4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
+    } else if (name == "crc32-ieee-str") {
+        vec![4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -1646,7 +1654,7 @@ pub fn xa_builtin_info_s(name: Val) -> Val {
                 } else if (name == "send") {
                     vec![2, "rt_b_send", "rt_clo_send"]
                 } else {
-                    None
+                    xa_word_builtin_info(name)
                 }
             }
             _ => {
@@ -3859,13 +3867,13 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
             1
         } else {
             0
         }
     } else if (argc == 4) {
-        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
+        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
             1
         } else {
             0
