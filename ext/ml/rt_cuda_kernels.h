@@ -6,6 +6,44 @@
 #endif
 #include "rt_ptx_entry.h"
 
+/* Per-DSO reference table for loaded CUDA driver handles so closing DSO A clears A's optional
+ * symbols immediately without disturbing another live session holding DSO B. */
+typedef struct {
+    void *dl_handle;
+    int refs;
+} RtCuDlRef;
+
+static RtCuDlRef g_cu_dl_refs[64];
+
+static void rt_cu_dl_ref_inc(void *h) {
+    if (!h) return;
+    int free_idx = -1;
+    for (int i = 0; i < 64; ++i) {
+        if (g_cu_dl_refs[i].dl_handle == h) {
+            g_cu_dl_refs[i].refs++;
+            return;
+        }
+        if (free_idx < 0 && g_cu_dl_refs[i].refs == 0) free_idx = i;
+    }
+    if (free_idx >= 0) {
+        g_cu_dl_refs[free_idx].dl_handle = h;
+        g_cu_dl_refs[free_idx].refs = 1;
+    }
+}
+
+static int rt_cu_dl_ref_dec(void *h) {
+    if (!h) return 0;
+    for (int i = 0; i < 64; ++i) {
+        if (g_cu_dl_refs[i].dl_handle == h && g_cu_dl_refs[i].refs > 0) {
+            g_cu_dl_refs[i].refs--;
+            int rem = g_cu_dl_refs[i].refs;
+            if (rem == 0) g_cu_dl_refs[i].dl_handle = NULL;
+            return rem;
+        }
+    }
+    return 0;
+}
+
 static inline size_t rt_cuda_align_alloc(size_t nbytes) {
     if (nbytes < 256u) return 256u;
     if (nbytes <= (1u << 20)) {
@@ -145,6 +183,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoDAsync_v2", &cu.cuMemcpyDtoDAsync_v2);
     rt_cuda_load_opt_sym(h, "cuStreamBeginCapture_v2", &cu.cuStreamBeginCapture_v2);
     rt_cuda_load_opt_sym(h, "cuStreamEndCapture", &cu.cuStreamEndCapture);
+    rt_cuda_load_opt_sym(h, "cuStreamIsCapturing", &cu.cuStreamIsCapturing);
     rt_cuda_load_opt_sym(h, "cuGraphInstantiateWithFlags", &cu.cuGraphInstantiateWithFlags);
     rt_cuda_load_opt_sym(h, "cuGraphLaunch", &cu.cuGraphLaunch);
     rt_cuda_load_opt_sym(h, "cuGraphExecDestroy", &cu.cuGraphExecDestroy);
@@ -275,6 +314,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     cu.loaded = true;
     st->cu = cu;
     st->is_cuda = true;
+    rt_cu_dl_ref_inc(st->cu.dl_handle);
     st->device_id = device_id;
     st->device_count = dev_count;
     rt_cuda_sanitize_name(st->device_name, sizeof(st->device_name), raw_name);
@@ -297,6 +337,7 @@ static void rt_hstu_fast_unbind(const RtState *st); /* rt_cuda_hstu_fast.h (CR6-
 static void rt_topk_fast_unbind(const RtState *st); /* rt_cuda_topk_fast.h (CR7-W2) */
 static void rt_cuda_cast_unbind(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
+static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle); /* rt_nccl_p2p.h */
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
@@ -311,6 +352,7 @@ static void rt_cuda_shutdown(RtState *st) {
         if (st->cu.stream) (void)rt_cuda_sync(st);
         /* 3. Libraries: release engine cuBLASLt caches before tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
+        if (st->cu.qm_teardown) st->cu.qm_teardown(st);
         rt_cublas_shutdown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
@@ -494,6 +536,7 @@ static void rt_cuda_shutdown(RtState *st) {
     }
 
     if (st->cu.dl_handle) {
+        if (rt_cu_dl_ref_dec(st->cu.dl_handle) == 0) rt_nccl_p2p_on_cuda_dlclose(st->cu.dl_handle);
         dlclose(st->cu.dl_handle);
         st->cu.dl_handle = NULL;
     }

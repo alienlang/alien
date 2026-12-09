@@ -3287,7 +3287,10 @@ def adsp_w1_gain_mix_step_2_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_gain_mix_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (28 + staticBound adsp_w1_gain_mix_step_0_prog + staticBound adsp_w1_gain_mix_step_1_prog + staticBound adsp_w1_gain_mix_step_2_prog) + 32 * (16 + 1) + 16 * 80 + 152 ≤ 16384 := by
-  simp only [staticBound, adsp_w1_gain_mix_step_0_prog, adsp_w1_gain_mix_step_1_prog, adsp_w1_gain_mix_step_2_prog]
+  have hs0 : staticBound adsp_w1_gain_mix_step_0_prog = 7 := rfl
+  have hs1 : staticBound adsp_w1_gain_mix_step_1_prog = 7 := rfl
+  have hs2 : staticBound adsp_w1_gain_mix_step_2_prog = 8 := rfl
+  rw [hs0, hs1, hs2]
   omega
 
 end AdspCertificates
@@ -3465,7 +3468,8 @@ def adsp_w1_biquad8_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_biquad8_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (24 + staticBound adsp_w1_biquad8_step_0_prog) + 32 * (16 + 1) + 16 * 368 + 144 ≤ 131072 := by
-  simp only [staticBound, adsp_w1_biquad8_step_0_prog]
+  have hs0 : staticBound adsp_w1_biquad8_step_0_prog = 614 := rfl
+  rw [hs0]
   omega
 
 end AdspCertificates
@@ -3553,7 +3557,8 @@ def adsp_w2_svf16_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w2_svf16_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (20 + staticBound adsp_w2_svf16_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 136 ≤ 65536 := by
-  simp only [staticBound, adsp_w2_svf16_step_0_prog]
+  have hs0 : staticBound adsp_w2_svf16_step_0_prog = 190 := rfl
+  rw [hs0]
   omega
 
 end AdspCertificates
@@ -3655,7 +3660,8 @@ def adsp_w1_delay_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_delay_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (28 + staticBound adsp_w1_delay_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 144 ≤ 32768 := by
-  simp only [staticBound, adsp_w1_delay_step_0_prog]
+  have hs0 : staticBound adsp_w1_delay_step_0_prog = 34 := rfl
+  rw [hs0]
   omega
 
 end AdspCertificates

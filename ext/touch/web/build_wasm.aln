@@ -344,37 +344,39 @@
           (witness-bytes b q q names (cons (framed callee) (cons (framed (sub b start p)) acc))))
         (witness-bytes b q start names acc)))))
 
-;; Dev-only witnesses: the AMST codec walks plus the depth-guarded structural
-;; State migration (mig_val, mig_synth_default) linked by am_wasm_hot_reload_live
-;; and am_wasm_tape_replay_reload.
-(def- dev-witnesses () -> (list (tuple str str))
-  (list (tuple "dec_direct" "e2a0a19ec8b6876ae23243fd94a778c08cda2eaa327eed4c6bee3a9b61ac87b6")
-        (tuple "dec_generic" "b1c2b575f1084fa3160b76b01e065db852b44e2dc8091ca326d5d16587e3c8f3")
-        (tuple "enc_val" "e3bb1fb03072e268df2148aabd439f8e7f17dc63afb11d955ac759d8b0951cb6")
-        (tuple "mig_val" "c46e66ccf8648a9b154410ec7e4d475d193f5c96dc0b5089157c8175b0156103")
-        (tuple "mig_synth_default" "4879ff31cbf7dbc081d97a3d791aadd10cbb55b0a1e7c53037c3b4ef7dae03a7")))
-
-;; Add each (name, digest) witness to a proof map.
-(def- put-witnesses ((m (map str str)) (ws (list (tuple str str)))) -> (map str str)
-  (if (null ws) m (put-witnesses (put m (at (car ws) 0) (at (car ws) 1)) (cdr ws))))
-
-;; Linked guard witnesses for the reviewed LLVM -Oz code shape. These include
-;; the producers of the validated flat layout tree used by the recursive passes.
-;; Re-audit changed instructions before adding a new compiler/core witness.
+;; Linked guard witnesses for the reviewed LLVM -Oz -flto code shape. These
+;; include finish_turn (which inlines am_layout_run to produce the validated
+;; flat layout tree) and every bounded recursive traversal. Re-audit changed
+;; instructions before updating any compiler/core witness.
 (def- linked-witnesses ((dev bool)) -> (map str str)
-  (let ((base
-          (map "am_layout_run" "c2af20bba9f653310db565dbfeb12e4f4064d5f24784435c77bc2758e55a9e91"
-               "conf_val" "8f46d6e73b86ad7c64ea2a7095a5cc6822925f43e9742ad56bd70c3e6db3718b"
-               "lay_assign_h" "6f28270c998aca0de22859b41661d3003ca3b575688ed890d2f6910e6e6350a1"
-               "lay_assign_w" "55adf1ccd1c262f7e689aa2f474e83b332129b4d45f18cb8f814484df57a9beb"
-               "lay_fill" "99b4124b95d753874e4750db2de82e62b8c9bdcd414e0e012f5de29b07386656"
-               "lay_round1_iw" "c66a312f92999ad95962461ea88d11644db749c8827db4bf9306085570e9538b"
-               "lay_round2_ih" "390ef900a610c9578d06262c22e0b2e2ef6ba93b3ccaab53b53fb1322c9df2b4"
-               "rec_match_children" "0eca7f23b489de9ce602d0f07b248dd135a1bd94427671c916c7b720d962fc16"
-               "rec_postorder_from" "9efaa7d4764edd559520cf48429576bbf4790a1fd02d01cbf870669919c5897e"
-               "rec_preorder_from" "b0c1060f8539c1ee92c9331eca307d5a02f376a176022d25160a1d4efca1adb8"
-               "val_eq_rec" "4036461dd2d179d5aba50072f85a987b9f60ef31129be372c6c3d87c97633b22")))
-    (if dev (put-witnesses base (dev-witnesses)) base)))
+  (if dev
+    (map "conf_val" "3742629db058b73994d79e6baa35c7477cdc9dc46fbf5dad14390c0f5e688718"
+         "dec_direct" "24d4ef65f421e9f78b5443ece07ae5f59095dc857136ac5733a025c8595fcb84"
+         "dec_generic" "4e44be03dd2681ddb09c2f8d38b356a880b5e75f85e265f4e6468a1316cf6c24"
+         "enc_val" "df49268f5e28856ad4e34ac5f460b234d9e34b70452ae0b42b8e91d2539b655c"
+         "finish_turn" "034e5b55531565b2b2059eae09e1496a55d075ca360979168b101d723e778e72"
+         "lay_assign_h" "55908c5a97c3975f4093264d93095aa3a5c906f0eea2715a8794a6bf43b224b1"
+         "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
+         "lay_fill" "89b3941fd30aa15edeaf9caad00883108f26018cc5ada9d19d8985c5a4c91258"
+         "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
+         "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
+         "mig_synth_default" "3ceb9a302b094656dc9b5c54d174c96a6534782864297253c908e5efe94371aa"
+         "mig_val" "ac46885168e13d18d7db4c48bf3183e7efb1ffb1315839cefd8c0d4979b535cc"
+         "rec_match_children" "efdc8e023c8620ce446c99c961968bda8309a0aab1d74013150d56f47c4e415c"
+         "rec_postorder_from" "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
+         "rec_preorder_from" "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
+         "val_eq_rec" "90a5fa6c07b948adc8a4e803c1287bc5e83884567b8a7e033e01635cc1f876a5")
+    (map "conf_val" "340cb97c432462c2f3e3928277a9b427672b19d1af276795ecdee4ceb5065ecf"
+         "finish_turn" "0d982b0f8aad8eed92ed284bc3dfe26ffcf8710dca5ea35f1bc40ef609285825"
+         "lay_assign_h" "6bf50af2368f51b3bec6f61e2c0235fe25338df3df7c9789cbd115048357d562"
+         "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
+         "lay_fill" "c98b8176620145eac61eaa12714241399c81b96a9ff436f5149197b271d7a90a"
+         "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
+         "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
+         "rec_match_children" "2c0ce24f0f013a5fac46c4d35faf356e903bde561f073c3a902ad3e57ab7c2c2"
+         "rec_postorder_from" "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
+         "rec_preorder_from" "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
+         "val_eq_rec" "509a6bc91c4cc591effe740e6c112644d44af0267552b737020490b4ed419f22")))
 
 ;; Bind each bounded edge to verified linked instructions, not just a symbol.
 (def- check-witness ((proofs (map str str)) (left (map str str)) (name str) (b str) (entry i64)
@@ -581,15 +583,15 @@
                                    "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                                    "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" (cat "-I" core))
                              (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
-         (core-flags (append base-flags (list "-Oz")))
-         (aux-flags (append base-flags (list "-Oz")))
+         (core-flags (append base-flags (list "-Oz" "-flto")))
+         (aux-flags (append base-flags (list "-Oz" "-flto")))
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
                            (compile-files core-src core-flags tmp nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                            "--strip-debug" "--merge-data-segments" "-o" wasm) objects)))
+                            "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
   (check-bound-sources core (bound-sources))
   (let* ((audited (read-file wasm))
          (stack (audit audited dev))
@@ -619,7 +621,7 @@
     (check-bound-sources core (bound-sources))
     (let ((objects (compile-files src flags tmp nil)))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                             "--strip-debug" "--lto-O3" "-o" wasm) objects)))
+                             "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
     (let* ((bytes (strip-custom-sections (read-file wasm) t))
            (stripped (cat tmp "/stripped_" file))

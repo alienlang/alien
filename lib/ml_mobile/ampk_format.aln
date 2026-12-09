@@ -25,7 +25,7 @@
           block-elems block-bytes tensor-sizes
           AmpkProgram make-ampkprogram AmpkView make-ampkview AmpkOp make-ampkop AmpkBuffer make-ampkbuffer ampkbuffer-offset ampkbuffer-size AmpkRole make-ampkrole
           plan-section plan-error memplan-section memplan-error
-          meta-section meta-error layout-file-size pack-error pack-ampk)
+          meta-section meta-error layout-file-size pack-error pack-ampk pack-ampk-full)
 
   ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
   ;; belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
@@ -561,7 +561,21 @@
             (cons nil (cat "the structural checker rejects it: rule " (cat (str (ac/verdict-check v)) (cat " at " (str (ac/verdict-where v))))))))
         (cons nil e))))
 
-  ;; The plan checker's verdict on a package whose prefix and TENSORS were accepted.
+  ;; Pack and gate on full container + predicates 1 to 7 + Section 7.3 step 6 validation.
+  (def pack-ampk-full ((spec AmpkSpec)) -> (pair bool str)
+    (let ((e (pack-error spec)))
+      (if (null e)
+        (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil)) (v (if (ac/v-ok-p v0) (plan-verdict-full b) v0)))
+          (if (ac/v-ok-p v)
+            (cons t b)
+            (cons nil (cat "the structural checker rejects it: rule " (cat (str (ac/verdict-check v)) (cat " at " (str (ac/verdict-where v))))))))
+        (cons nil e))))
+
+  ;; The full plan checker's verdict on a package whose prefix and TENSORS were accepted.
+  (def- plan-verdict-full ((b str)) -> ac/Verdict
+    (pc/check-plan-full (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5)))
+
+  ;; The plan checker's structural verdict on a package whose prefix and TENSORS were accepted.
   (def- plan-verdict ((b str)) -> ac/Verdict
     (pc/check-plan (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5)))
 

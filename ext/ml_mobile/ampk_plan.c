@@ -78,6 +78,7 @@ static int view_bytes_ok(const uint8_t *v, const uint8_t *ts, int tensor, uint32
     if (ampk_le16(ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF) {
         return off == 0 && stride == 0 && rb == 0 && rows == trows;
     }
+    if (row_size == 0) return 0;
     return stride == row_size && rb == row_size && off % row_size == 0 && off / row_size <= trows && rows <= trows - off / row_size;
 }
 

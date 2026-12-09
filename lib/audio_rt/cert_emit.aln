@@ -268,6 +268,18 @@
              (work-terms nm (cdr sts) (fx+ si 1) fr-acc (cat runs-acc " + " re) (cat pcost-acc " + " re " * " sb) da)))
           (_ (work-terms nm (cdr sts) (fx+ si 1) fr-acc runs-acc pcost-acc da))))))
 
+  ;; Emit `  have hs<i> : staticBound <nm>_step_<i>_prog = <cost> := rfl` lines for every step of `sts`.
+  (def- emit-step-cost-haves ((nm str) (sts (list ir/Step)) (si i64) (acc str)) -> str
+    (if (null sts) acc
+      (emit-step-cost-haves nm (cdr sts) (fx+ si 1)
+        (cat acc "  have hs" (str si) " : staticBound " nm "_step_" (str si) "_prog = "
+             (str (wk/step-cost (car sts))) " := rfl\n"))))
+
+  ;; Format comma-separated `hs0, hs1, ...` rewrite targets for `n` steps.
+  (def- step-have-names ((i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (step-have-names (fx+ i 1) n (cat acc (if (fx= i 0) "" ", ") "hs" (str i)))))
+
   ;; Emit `<k>_step_*_prog` definitions and `<k>_work_bound` theorem proved directly via `staticBound`.
   (def- emit-work-thm ((p sc/Program)) -> str
     (let* ((k (sc/program-kernel p))
@@ -278,16 +290,20 @@
            (fr-terms (car (car wt)))
            (runs-terms (cdr (car wt)))
            (pcost-terms (car (cdr wt)))
-           (def-names (cdr (cdr wt)))
            (eb (ir/kernel-budget-e k))
            (segs (cat "(" (str eb) " + 1" runs-terms ")"))
            (lhs (cat "frames * (" (str (wk/template-a-seg tm)) fr-terms ") + " (str (wk/template-k-seg tm)) " * " segs
-                     pcost-terms " + " (str eb) " * " (str (wk/template-ev tm)) " + " (str (wk/template-fixed tm)))))
+                     pcost-terms " + " (str eb) " * " (str (wk/template-ev tm)) " + " (str (wk/template-fixed tm))))
+           (proof (if (null sts)
+                    "  omega\n"
+                    (cat (emit-step-cost-haves nm sts 0 "")
+                         "  rw [" (step-have-names 0 (len sts) "") "]\n"
+                         "  omega\n"))))
       (cat (emit-step-progs nm sts 0 "")
            "/-- IR-level work-bound certificate for kernel " nm ": evaluates staticBound directly on each\n"
            "step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/\n"
            "theorem " nm "_work_bound (frames : Nat) (hf : frames ≤ " (str (ir/kernel-max-frames k)) ") :\n    "
-           lhs " ≤ " (str (ir/kernel-ceiling k)) " := by\n  simp only [staticBound" def-names "]\n  omega\n")))
+           lhs " ≤ " (str (ir/kernel-ceiling k)) " := by\n" proof)))
 
   ;; True when any step is an `SKEvent` (defensive guard for future event-step work terms).
   (def- has-event-step-p ((sts (list ir/Step))) -> bool

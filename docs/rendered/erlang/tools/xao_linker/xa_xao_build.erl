@@ -720,8 +720,8 @@ xal_xme_load_fstats(Entries, Secret, Idx, PathsRev, FstatsRev, Mowners, Iowners)
 % -spec xal_upre_path(string(), string(), integer(), string(), boolean()) -> string().
 xal_upre_path(CacheDir, CompKey, Idx, SrcSha, MayMac) ->
     Parts = case al_truthy(MayMac) of
-        true -> [CompKey, "xpu2", al_str(Idx), SrcSha];
-        false -> [CompKey, "xpu2", SrcSha]
+        true -> [CompKey, "xpu3", al_str(Idx), SrcSha];
+        false -> [CompKey, "xpu3", SrcSha]
     end,
     xal_path_join(CacheDir, ("xpu_" ++ xal_sha256_multi_hex(Parts) ++ ".xpu")).
 
@@ -1069,11 +1069,7 @@ xal_upre_load_merge(Entries, Secret, Tmap, Mseen, ModsRev, Macseen, ItemsRev, Pu
                 true -> nil;
                 false -> xal_upre_types_list(xal_sort_str_list(maps:keys(Tmap)), Tmap, nil)
             end,
-            HitPub = case al_truthy(HasExp) of
-                true ->
-                    xal_upre_refs_hit_pub_p(maps:keys(ExtSet), PubSet);
-                false -> nil
-            end,
+            HitPub = xal_upre_refs_hit_pub_p(maps:keys(ExtSet), PubSet),
             case (al_truthy(NeedFull) orelse al_truthy(HitPub)) of
                 true -> {values, full, "", nil};
                 false -> case (not al_truthy(HasExp)) of
