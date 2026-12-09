@@ -380,7 +380,7 @@ pub fn xal_unit_needs_mexp_p(src: Val, pmset: Val) -> Val {
 pub fn xal_xme_path_narrow(cache_dir: String, comp_key: String, idx: i64, src_sha: String, types_sha: String, mac_sha: String, mods_sha: String) -> String {
     xal_path_join(
         cache_dir,
-        concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme5", idx.to_string(), src_sha, types_sha, mac_sha, mods_sha]), ".xme")
+        concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme6", idx.to_string(), src_sha, types_sha, mac_sha, mods_sha]), ".xme")
     )
 }
 
@@ -581,9 +581,9 @@ pub fn xal_xme_load_fstats(entries: Vec<Val>, secret: String, idx: i64, paths_re
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 pub fn xal_upre_path(cache_dir: String, comp_key: String, idx: i64, src_sha: String, may_mac: bool) -> String {
     let parts = if al_truthy(&(may_mac)) {
-        vec![comp_key, "xpu3", idx.to_string(), src_sha]
+        vec![comp_key, "xpu4", idx.to_string(), src_sha]
     } else {
-        vec![comp_key, "xpu3", src_sha]
+        vec![comp_key, "xpu4", src_sha]
     };
     xal_path_join(cache_dir, concat("xpu_", xal_sha256_multi_hex(parts), ".xpu"))
 }
@@ -769,13 +769,16 @@ pub fn xal_upre_put_mod_pubs(ms: Val, pub_set: Val) -> Val {
     }
 }
 
-/// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+/// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 pub fn xal_upre_put_mod_exps(mnm: String, exps: Val, pub_set: Val) -> Val {
     if (!pairp(exps)) {
         pub_set
     } else {
         xal_upre_put_mod_exps(mnm, tail(exps), if stringp(head(exps)) {
-            map_put(pub_set, concat(mnm, "/", string_downcase(head(exps))), true)
+            {
+                let q = concat(mnm, "/", string_downcase(head(exps)));
+                map_put(map_put(pub_set, q, true), concat("@t:", q), true)
+            }
         } else {
             pub_set
         })

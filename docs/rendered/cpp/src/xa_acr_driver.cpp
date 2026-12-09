@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 127 fns, 0 structs | 28 effectful]
+// [Alien pure view (cpp) | 129 fns, 0 structs | 30 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5257,6 +5257,215 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   );
 }
 
+/// Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject.
+// local
+// effects: !try
+[[nodiscard]] AlVal xa_acr_st_expect_cfg_pfx_msg(auto label, auto ir, auto jm, auto pfx, auto needle) {
+  const auto r = al_try([=]() -> AlVal {
+    return xa_acr_verify_post_ra_cfg_norm_pfx(label, ir, jm, nullptr, pfx);
+  });
+  if (al_eq(al_at_c<0>(r), al_sym("err")) &&
+    al_truthy(xa_acr_p_starts_with_p(al_at_c<1>(r), "acr-cfg:")) &&
+    (al_string_find(al_at_c<1>(r), needle, int64_t{0}) >= int64_t{0})) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str(al_cat("acr-pass-selftest FAILED (expected acr-cfg reject containing \"", needle, "\" for ", label, "): ", al_format_sexp(r))));
+  }
+}
+
+/// Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+/// unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+/// treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+// local
+// effects: !try
+[[nodiscard]] AlVal xa_acr_st_jtbl_pfx_cases() {
+  const auto pfx = "o16070c67_";
+  const auto data = al_list(
+    sexp(int64_t{47}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{0}, "o16070c67_xjtbl_1"),
+    sexp(int64_t{47}, "xjta_b_2"),
+    sexp(int64_t{0}, "xjtbl_2"),
+    sexp(int64_t{47}, "o99999999_xjta_b_3"),
+    sexp(int64_t{0}, "o99999999_xjtbl_3"),
+    sexp(int64_t{47}, "o16070c67_3_xjta_b_4"),
+    sexp(int64_t{0}, "o16070c67_3_xjtbl_4")
+  );
+  const auto ext = xa_acr_extract_jtbls_pfx(data, nullptr, nullptr, AlMap{}, al_cat(pfx, "xjtbl_"));
+  const auto ok_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o16070c67_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b"),
+    sexp(int64_t{0}, "o16070c67_xjta_b_2"),
+    sexp(int64_t{21})
+  );
+  const auto ok_jm = xa_sb_put(
+    "o16070c67_xjtbl_7",
+    al_list("o16070c67_xjta_b_1", "o16070c67_xjta_b_2"),
+    AlMap{}
+  );
+  const auto t03_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b")
+  );
+  const auto t03_jm = xa_sb_put("xjtbl_7", al_list("o16070c67_xjta_b_1"), AlMap{});
+  const auto t04_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o99999999_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b")
+  );
+  const auto t04_jm = xa_sb_put("o99999999_xjtbl_7", al_list("o16070c67_xjta_b_1"), AlMap{});
+  const auto t06_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o16070c67_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_2"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b")
+  );
+  const auto t06_jm = xa_sb_put("o16070c67_xjtbl_7", al_list("o16070c67_xjta_b_1"), AlMap{});
+  const auto t23_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o16070c67_3_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_3_xjta_b_1"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b"),
+    sexp(int64_t{0}, "o16070c67_3_xjta_b_2"),
+    sexp(int64_t{21})
+  );
+  const auto t23_jm = xa_sb_put(
+    "o16070c67_3_xjtbl_7",
+    al_list("o16070c67_3_xjta_b_1", "o16070c67_3_xjta_b_2"),
+    AlMap{}
+  );
+  const auto t24_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o16070c67_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, "o16070c67_xjtd_b_9"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b")
+  );
+  const auto t31_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o16070c67_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, "xjta_b_5"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b")
+  );
+  const auto t31d_ir = al_list(
+    sexp(int64_t{0}, "xfn:m/sw"),
+    sexp(int64_t{9}, "rt_acr_poll"),
+    sexp(int64_t{15}, int64_t{11}, "o16070c67_xjtbl_7"),
+    sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+    sexp(int64_t{60}, int64_t{11}),
+    sexp(int64_t{0}, "o16070c67_xjta_b_1"),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, "xjtd_b_9"),
+    sexp(int64_t{7}, "o16070c67_xfn:m/b")
+  );
+  (void)(xa_acr_st_assert(
+    al_equal(xa_sb_get_val("o16070c67_xjtbl_1", ext), al_list("o16070c67_xjta_b_1")),
+    "extract-jtbls-pfx dropped own prefixed table"
+  ));
+  (void)(xa_acr_st_assert(
+    (!(al_truthy(xa_sb_has_p("xjtbl_2", ext)))),
+    "extract-jtbls-pfx accepted unprefixed table"
+  ));
+  (void)(xa_acr_st_assert(
+    (!(al_truthy(xa_sb_has_p("o99999999_xjtbl_3", ext)))),
+    "extract-jtbls-pfx accepted foreign-unit table"
+  ));
+  (void)(xa_acr_st_assert(
+    (!(al_truthy(xa_sb_has_p("o16070c67_3_xjtbl_4", ext)))),
+    "extract-jtbls-pfx accepted collision-prefix table"
+  ));
+  (void)(xa_acr_st_assert(
+    al_eq(al_head(xa_acr_verify_post_ra_cfg_norm_pfx("pfx_ok", ok_ir, ok_jm, nullptr, pfx)), true),
+    "prefixed jump-table verifier rejected valid XAO switch arm tail-call"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_wp_reject",
+    ok_ir,
+    ok_jm,
+    "",
+    "unpolled external tail-jump"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_unprefixed_tbl",
+    t03_ir,
+    t03_jm,
+    pfx,
+    "unclaimed jump-table target"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_foreign_tbl",
+    t04_ir,
+    t04_jm,
+    pfx,
+    "unclaimed jump-table target"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_orphan_arm",
+    t06_ir,
+    t06_jm,
+    pfx,
+    "unclaimed jump-table target"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_collide_unit",
+    t23_ir,
+    t23_jm,
+    pfx,
+    "unpolled external tail-jump"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_unclaimed_default",
+    t24_ir,
+    t06_jm,
+    pfx,
+    "unclaimed jump-table target"
+  ));
+  (void)(xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_unprefixed_arm",
+    t31_ir,
+    t06_jm,
+    pfx,
+    "unpolled external tail-jump"
+  ));
+  return xa_acr_st_expect_cfg_pfx_msg(
+    "pfx_unprefixed_default",
+    t31d_ir,
+    t06_jm,
+    pfx,
+    "unpolled external tail-jump"
+  );
+}
+
 /// Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_acr_selftest_pass() {
@@ -5267,6 +5476,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   (void)(xa_acr_st_cfg_cases());
   (void)(xa_acr_st_jtbl_move_cases());
   (void)(xa_acr_st_jt_restore_cases());
+  (void)(xa_acr_st_jtbl_pfx_cases());
   (void)(xa_acr_st_inline_poll_cases());
   (void)(xa_acr_st_front_fast_path());
   return al_cat("acr-pass-selftest ok: funcs=", al_str(al_head(cv)), " rewrites=", al_str(al_nth(int64_t{1}, stats)), " polls=", al_str(al_nth(int64_t{2}, stats)), " max_nonpoll=", al_str(al_tail(cv)));

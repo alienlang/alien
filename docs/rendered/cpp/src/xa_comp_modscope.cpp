@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (cpp) | 95 fns, 0 structs | 16 effectful]
 
 #include <any>
 #include <cstddef>
@@ -480,7 +480,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_mod_trait_forms(auto forms, auto acc);
 [[nodiscard]] AlVal xa_mod_priv_union(auto ks, auto src, auto dst);
 [[nodiscard]] AlVal xa_mod_priv_alist(auto ks, auto privmap, auto acc);
-[[nodiscard]] AlVal xa_mod_xao_privmeta_loop(auto forms, auto pm, auto aliases, auto acc);
+[[nodiscard]] AlVal xa_mod_xao_privmeta_loop(auto forms, auto pm, auto aliases, auto mods, auto acc);
 [[nodiscard]] AlVal xa_mod_priv_from_src(auto x, auto pm);
 [[nodiscard]] AlVal xa_mod_priv_put_alist(auto al, auto pm);
 [[nodiscard]] AlVal xa_mpp_drop_syms(auto syms, auto mset, auto acc);
@@ -1183,21 +1183,33 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-[[nodiscard]] AlVal xa_mod_privmeta_src(auto privmap, auto aliases) {
-  if (al_is_null(privmap) && al_is_null(aliases)) {
+/// Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+[[nodiscard]] AlVal xa_mod_privmeta_src_ex(auto privmap, auto aliases, auto mod_metas) {
+  if (al_is_null(privmap) && al_is_null(aliases) && al_is_null(mod_metas)) {
     return nullptr;
   } else {
     const auto pm = al_list(
       al_sym("quote"),
       xa_mod_priv_alist(xa_avl_keys_stk(al_list(privmap), nullptr), privmap, nullptr)
     );
-    if (al_is_null(aliases)) {
+    if (!al_is_null(mod_metas)) {
+      return al_list(
+        al_sym("__xa_mod_priv_meta"),
+        pm,
+        al_list(al_sym("quote"), aliases),
+        al_list(al_sym("quote"), xa_xao_mod_metas_to_entries(mod_metas, nullptr))
+      );
+    } else if (al_is_null(aliases)) {
       return al_list(al_sym("__xa_mod_priv_meta"), pm);
     } else {
       return al_list(al_sym("__xa_mod_priv_meta"), pm, al_list(al_sym("quote"), aliases));
     }
   }
+}
+
+/// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+[[nodiscard]] AlVal xa_mod_privmeta_src(auto privmap, auto aliases) {
+  return xa_mod_privmeta_src_ex(privmap, aliases, nullptr);
 }
 
 /// `((name . owner) ...)` of a privacy map, in canonical key order.
@@ -1224,31 +1236,40 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
-[[nodiscard]] AlVal xa_mod_xao_privmeta(auto forms) {
+/// Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+[[nodiscard]] AlVal xa_mod_xao_xme_meta(auto forms) {
   if (al_is_null(xa_mod_has_privmeta_p(forms))) {
-    return al_cons(forms, nullptr);
+    return al_list(forms, nullptr, nullptr);
   } else {
-    return xa_mod_xao_privmeta_loop(forms, nullptr, nullptr, nullptr);
+    return xa_mod_xao_privmeta_loop(forms, nullptr, nullptr, nullptr, nullptr);
   }
 }
 
+/// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
+[[nodiscard]] AlVal xa_mod_xao_privmeta(auto forms) {
+  const auto r = xa_mod_xao_xme_meta(forms);
+  return al_cons(al_nth(int64_t{0}, r), al_nth(int64_t{1}, r));
+}
+
 /// Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-[[nodiscard]] AlVal xa_mod_xao_privmeta_loop(auto forms, auto pm, auto aliases, auto acc) {
+[[nodiscard]] AlVal xa_mod_xao_privmeta_loop(auto forms, auto pm, auto aliases, auto mods, auto acc) {
   if (al_is_null(al_is_pair(forms))) {
-    return al_cons(xa_xme_restore_aliases(al_reverse(acc), aliases), pm);
+    return al_list(xa_xme_restore_aliases(al_reverse(acc), aliases), pm, mods);
   } else {
     const auto f = al_head(forms);
     if (al_equal(xa_mpm_head(f), "__xa_mod_priv_meta")) {
       const auto a = xa_list_nth_safe(f, int64_t{2});
+      const auto m = xa_list_nth_safe(f, int64_t{3});
+      const auto nmods = al_if((al_is_pair(m) && al_eq(al_head(m), al_sym("quote"))), [&]() { return xa_append_fast(mods, xa_xao_read_pre_mods(xa_list_nth_safe(m, int64_t{1}), nullptr)); }, [&]() { return mods; });
       return xa_mod_xao_privmeta_loop(
         al_tail(forms),
         xa_mod_priv_from_src(xa_list_nth_safe(f, int64_t{1}), pm),
         al_if((al_is_pair(a) && al_eq(al_head(a), al_sym("quote"))), [&]() { return xa_list_nth_safe(a, int64_t{1}); }, [&]() { return aliases; }),
+        nmods,
         acc
       );
     } else {
-      return xa_mod_xao_privmeta_loop(al_tail(forms), pm, aliases, al_cons(f, acc));
+      return xa_mod_xao_privmeta_loop(al_tail(forms), pm, aliases, mods, al_cons(f, acc));
     }
   }
 }
@@ -2011,7 +2032,11 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   const auto res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str);
   const auto forms = xa_norm_vec_lits(al_nth(int64_t{0}, res));
   const auto hdr = al_cat(";; xao-xme-meta: ", al_cat(xa_std_format_sexp(al_list(al_nth(int64_t{1}, res), al_nth(int64_t{2}, res))), "\n"));
-  const auto meta = xa_mod_privmeta_src(al_nth(int64_t{3}, res), xa_xme_vec_aliases(forms));
+  const auto meta = xa_mod_privmeta_src_ex(
+    al_nth(int64_t{3}, res),
+    xa_xme_vec_aliases(forms),
+    al_nth(int64_t{4}, res)
+  );
   const auto out = al_if(al_is_null(meta), [&]() { return forms; }, [&]() { return xa_append_fast(forms, al_list(meta)); });
   const auto body = al_if(al_is_null(out), [&]() { return ""; }, [&]() { return xa_fmt_src_prog_loop(out, nullptr, xa_std_lparen(), xa_std_rparen()); });
   return al_cat(hdr, body);
