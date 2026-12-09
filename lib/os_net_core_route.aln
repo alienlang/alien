@@ -26,8 +26,11 @@
     S3SpecResult make-s3specresult s3specresult-p
     s3specresult-ok s3specresult-code s3specresult-route s3specresult-ticket
     s3specresult-from-cache s3specresult-cache-expires-ms
-    ;; DNS cache helpers over (map str DnsCacheEntry)
+    ;; DNS cache & route/S3/redirect helpers over pure broker & interface maps
     route-dns-cache-key route-dns-cache-put route-dns-cache-get route-dns-cache-drop-ifc
+    route-init-ifcs route-source-ticket-valid-p route-resolve-ifc-id-epoch
+    route-s3-speculative route-s4-candidate-ports
+    route-redirect-convert-method route-find-location
     ;; IPv4 & IPv6 effective-zone classifiers, on-link checks, eff-mtu & native route selection
     scan-ifcs-eff-loop pipe-effective-zone-v4
     os-net-ipv6-on-link-p os-net-ipv6-subnet-anycast-p
@@ -251,7 +254,8 @@
           (let ((own6 (cs/netinterfacestate-ipv6 is))
                 (ll6 (cs/netinterfacestate-link-local-ipv6 is))
                 (plen (cs/netinterfacestate-v6-prefix-len is)))
-            (if (or (not (fx= (len own6) 16)) (fx< plen 1) (fx> plen 128))
+            (if (or (not (fx= (len own6) 16)) (not (fx= (len ll6) 16))
+                    (fx< plen 8) (fx> plen 126))
               (cons t on-link)
               (let* ((same-pfx (os-net-ipv6-on-link-p ip6 own6 plen))
                      (is-anycast (and same-pfx (os-net-ipv6-subnet-anycast-p ip6 plen)))
@@ -399,4 +403,143 @@
     (let ((eff-z (os-net-effective-zone-v6 ip6 t imap)))
       (if (or (fx= eff-z 2) (fx= eff-z 3))
         (select-native-v6-loop ks imap ip6 eff-z 0 -1 0 "" "" eff-z)
-        nil))))
+        nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. S3 Speculative Route, Ticket, Interface & Redirect-Header Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert bool to 0/1 integer for os_net_access bitmask checks.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Seed TupleTable and IfcLifecycle maps for every interface in broker state.
+  (def route-init-ifcs ((ks (list i64)) (imap (map i64 cs/NetInterfaceState)) (hw-hal bool)
+                        (ttm (map i64 ifc/TupleTable)) (im (map i64 ifc/IfcLifecycle)))
+    -> (pair (map i64 ifc/TupleTable) (map i64 ifc/IfcLifecycle))
+    (if (null ks)
+      (cons ttm im)
+      (let* ((k (car ks))
+             (is (get imap k)))
+        (route-init-ifcs
+          (cdr ks) imap hw-hal
+          (put ttm k (ifc/net-tuple-table-new k))
+          (put im k (ifc/net-ifc-lifecycle-new k (cs/netinterfacestate-ifc-epoch is) hw-hal))))))
+
+  ;; True iff an immutable DnsSourceTicket is still valid under current broker state (Section 5.3).
+  (def route-source-ticket-valid-p ((st cs/NetBrokerState) (is-native bool) (is-quar bool)
+                                    (tkt DnsSourceTicket)) -> bool
+    (if is-quar
+      nil
+      (let* ((iid (dnssourceticket-ifc-id tkt))
+             (iep (dnssourceticket-ifc-epoch tkt))
+             (ifcs (cs/netbrokerstate-ifcs st)))
+        (if (fx= iid 0)
+          (and (not is-native) (fx= iep 1)
+               (or (not (has ifcs 0))
+                   (and (cs/netinterfacestate-ifc-up (get ifcs 0))
+                        (fx= (cs/netinterfacestate-ifc-epoch (get ifcs 0)) 1))))
+          (and (has ifcs iid)
+               (cs/netinterfacestate-ifc-up (get ifcs iid))
+               (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))))))
+
+  ;; Find the lowest ifc-id whose NetInterfaceState is currently up, or (0 . 0) when none is up.
+  (def- pick-up-ifc-loop ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))
+                          (best-id i64) (best-ep i64)) -> (pair i64 i64)
+    (if (null ks)
+      (cons best-id best-ep)
+      (let* ((k (car ks)) (is (get ifcs k)))
+        (if (and (cs/netinterfacestate-ifc-up is) (or (fx= best-id 0) (fx< k best-id)))
+          (pick-up-ifc-loop (cdr ks) ifcs k (cs/netinterfacestate-ifc-epoch is))
+          (pick-up-ifc-loop (cdr ks) ifcs best-id best-ep)))))
+
+  ;; Determine active interface (ifc-id, ifc-epoch) for resolver queries (0, 1 on host; lowest UP ifc on native).
+  (def route-resolve-ifc-id-epoch ((ifcs (map i64 cs/NetInterfaceState))
+                                   (is-host-or-wasm bool)) -> (pair i64 i64)
+    (if is-host-or-wasm
+      (cons 0 1)
+      (let* ((ks (map-keys ifcs))
+             (up (pick-up-ifc-loop ks ifcs 0 0)))
+        (if (or (fx> (car up) 0) (null ks))
+          up
+          (cons (car ks) (cs/netinterfacestate-ifc-epoch (get ifcs (car ks))))))))
+
+  ;; S3 speculative classification, strict all-answers rule & deterministic route selection (Sections 4.3, 5.4).
+  (def route-s3-speculative ((st cs/NetBrokerState) (is-native bool) (op-id i64) (addrs (list str))
+                             (ticket (? DnsSourceTicket)) (from-cache bool)
+                             (cache-expires-ms i64)) -> S3SpecResult
+    (cond
+      ((or (null addrs) (not (has (cs/netbrokerstate-ops st) op-id)))
+       (make-s3specresult nil "ERR_ENOENT" nil ticket from-cache cache-expires-ms))
+      (t
+       (let* ((op (get (cs/netbrokerstate-ops st) op-id))
+              (sid (cs/oprecord-slot-id op)))
+         (if (not (has (cs/netbrokerstate-slots st) sid))
+           (make-s3specresult nil "ERR_REVOKED" nil ticket from-cache cache-expires-ms)
+           (let* ((slot (get (cs/netbrokerstate-slots st) sid))
+                  (p (get (cs/netbrokerstate-principals st) (cs/oprecord-owner-dom op)))
+                  (imap (cs/netbrokerstate-ifcs st))
+                  (iks (if is-native (map-keys imap) nil))
+                  (cap-zones (cs/netcaprecord-zone-mask slot))
+                  (cap-sinks (cs/netcaprecord-sink-mask slot))
+                  (untr (b01 (cs/netprincipal-untrusted p)))
+                  (lo-dev (cs/netbrokerstate-allow-loopback st)))
+             (if (or (not (acc/os-net-sinks-shape-p cap-sinks))
+                     (not (os-net-check-all-addrs-ok-p addrs is-native iks imap
+                                                       cap-zones cap-sinks untr lo-dev)))
+               (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms)
+               (let* ((first-ip (car addrs))
+                      (eff-z (os-net-effective-zone-addr first-ip is-native iks imap)))
+                 (cond
+                   ((not is-native)
+                    (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
+                                       ticket from-cache cache-expires-ms))
+                   ((and (fx= (len first-ip) 4) (fx= (byte first-ip 0) 127))
+                    (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                   (t
+                    (let ((rt-opt (if (fx= (len first-ip) 16)
+                                    (os-net-select-native-route-v6 iks imap first-ip)
+                                    (os-net-select-native-route-v4 iks imap first-ip))))
+                      (if (null rt-opt)
+                        (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
+                        (make-s3specresult
+                          t ""
+                          (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
+                                            (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
+                                            first-ip eff-z)
+                          ticket from-cache cache-expires-ms)))))))))))))
+
+  ;; Generate 16 deterministic ephemeral UDP candidate ports in [49152..65535] (Sections 4.6, 6.7).
+  (def route-s4-candidate-ports ((i i64) (seed i64) (acc-rev (list i64))) -> (list i64)
+    (if (fx>= i (ifc/TUPLE-MAX-DRAWS))
+      (reverse acc-rev)
+      (let ((p (fx+ (ifc/TUPLE-PORT-MIN) (fxand (fx+ seed (fx* i 251)) 16383))))
+        (route-s4-candidate-ports (fx+ i 1) seed (cons p acc-rev)))))
+
+  ;; RFC 9110 method/body conversion for 301/302/303/307/308 redirects (Section 6.4).
+  (def route-redirect-convert-method ((status i64) (method str) (body str)) -> (pair str str)
+    (cond
+      ((and (or (fx= status 301) (fx= status 302)) (equal method "POST")) (cons "GET" ""))
+      ((and (fx= status 303) (not (equal method "HEAD"))) (cons "GET" ""))
+      ((fx= status 303) (cons "HEAD" ""))
+      (t (cons method body))))
+
+  ;; Case-insensitive ASCII comparison of a against lowercase literal b.
+  (def- ascii-lower-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((ca (byte a i))
+             (la (if (and (fx>= ca 65) (fx<= ca 90)) (fx+ ca 32) ca)))
+        (and (fx= la (byte b i)) (ascii-lower-eq-loop a b (fx+ i 1) n)))))
+
+  ;; Count Location headers in hs and return (count . first-value) (Section 6.4 requires count == 1).
+  (def- find-location-loop ((hs (list (pair str str))) (cnt i64) (val str)) -> (pair i64 str)
+    (if (null hs)
+      (cons cnt val)
+      (let ((h (car hs)))
+        (if (and (fx= (len (car h)) 8) (ascii-lower-eq-loop (car h) "location" 0 8))
+          (find-location-loop (cdr hs) (fx+ cnt 1) (if (fx= cnt 0) (cdr h) val))
+          (find-location-loop (cdr hs) cnt val)))))
+
+  ;; Find Location header in hs, returning (count . value) (Section 6.4 requires count == 1).
+  (def route-find-location ((hs (list (pair str str)))) -> (pair i64 str)
+    (find-location-loop hs 0 "")))
