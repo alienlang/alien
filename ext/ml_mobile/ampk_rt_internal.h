@@ -63,6 +63,7 @@ typedef struct {
     uint64_t vocab_idx_off;
     uint64_t vocab_idx_size;
     uint64_t meta_off, tensors_off, plan_off, memplan_off, tok_off;
+    uint64_t wasm_ingress_off, wasm_ingress_size;
     uint32_t eff_ctx;
     uint32_t eff_threads;
 } ampk_layout;
@@ -136,9 +137,13 @@ struct ampk_model {
     void *pool;
     ampk_par_run_fn par_run;
     void (*record_sp)(void *pool, uint32_t tid, uintptr_t leaf_addr);
-    /* Program slice for STEP (first_op, op_count) and FFI tokenize result count in r0_bounce. */
+    /* Program slice for STEP (first_op, op_count), vision WASM ingress, and FFI tokenize result count. */
     uint32_t step_first_op;
     uint32_t step_op_count;
+    uint8_t *wasm_ingress_ptr;
+    uint32_t wasm_ingress_cap;
+    uint32_t wasm_max_input;
+    uint32_t wasm_ingress_valid;
     int32_t ffi_tok_count;
 };
 
@@ -196,6 +201,9 @@ static inline uint64_t ampk_tok_vocab_idx_bytes(uint32_t arch, uint32_t vocab, u
 }
 AMPK_INTERNAL void ampk_tok_build_vocab_idx(ampk_tok_info *tok, uint8_t *buf, uint64_t buf_sz);
 AMPK_INTERNAL int ampk_init_roles(ampk_model *m, ampk_err *e);
+#if defined(__wasm__)
+AMPK_INTERNAL int ampk_wasm_is_open_model(const ampk_model *m);
+#endif
 typedef int (*ampk_tok_iter_fn)(const void *ctx, uint32_t idx, int32_t *out);
 AMPK_INTERNAL int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);
 
