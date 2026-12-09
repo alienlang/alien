@@ -103,6 +103,26 @@
     ((pairp e) (or (expr-uses-var? (car e) name) (expr-uses-var? (cdr e) name)))
     (t nil)))
 
+;; Constant-folds a sequence of expressions to the truth of its final element.
+(def- const-seq ((xs (list any))) -> sym
+  (cond
+    ((null xs) 'unknown)
+    ((null (cdr xs)) (const-truth (car xs)))
+    (t (const-seq (cdr xs)))))
+
+;; Constant-folds a cond clause list.
+(def- const-cond ((clauses (list any))) -> sym
+  (if (null clauses)
+    'false
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (const-cond (cdr clauses)))
+        ((eq ct 'true) (const-seq body))
+        (t 'unknown)))))
+
 ;; Evaluates constant boolean truth of an S-expression: 'true, 'false, or 'unknown.
 (def- const-truth ((e any)) -> sym
   (cond
@@ -115,6 +135,17 @@
             (let ((v (const-truth (car tl)))) (cond ((eq v 'true) 'false) ((eq v 'false) 'true) (t 'unknown))))
            ((and (stringp hd) (equal hd "or")) (const-or tl 'false))
            ((and (stringp hd) (equal hd "and")) (const-and tl 'true))
+           ((and (stringp hd) (equal hd "if") (pairp tl) (pairp (cdr tl)))
+            (let* ((ct (const-truth (car tl)))
+                   (t-br (car (cdr tl)))
+                   (e-br (if (pairp (cdr (cdr tl))) (car (cdr (cdr tl))) "nil")))
+              (cond
+                ((eq ct 'true) (const-truth t-br))
+                ((eq ct 'false) (const-truth e-br))
+                (t (let ((tv (const-truth t-br)) (ev (const-truth e-br)))
+                     (if (and (not (eq tv 'unknown)) (eq tv ev)) tv 'unknown))))))
+           ((and (stringp hd) (equal hd "cond")) (const-cond tl))
+           ((and (stringp hd) (equal hd "progn")) (const-seq tl))
            (t 'unknown))))))
 
 ;; Constant-folds (or xs...).
@@ -267,6 +298,73 @@
         ((eq ct 'false) (count-live-calls-in-cond (cdr clauses) callee (fx+ acc tc)))
         ((eq ct 'true) (fx+ acc (fx+ tc (count-live-calls-in-seq body callee))))
         (t (count-live-calls-in-cond (cdr clauses) callee (fx+ acc (fx+ tc (count-live-calls-in-seq body callee)))))))))
+
+;; True iff AST e represents a live store (i32-vec-set _ dst-expr (callee ...)) whose destination and call args match exact patterns.
+(def- store-matches-lane? ((e any) (dst-pat any) (callee str) (a0-pat any) (a1-pat any)) -> bool
+  (and (pairp e) (stringp (car e)) (equal (car e) "i32-vec-set")
+       (fx>= (len e) 4)
+       (equal (nth 2 e) dst-pat)
+       (let ((val (nth 3 e)))
+         (and (pairp val) (stringp (car val)) (equal (car val) callee)
+              (if (equal a1-pat "")
+                (and (fx>= (len val) 2) (equal (nth 1 val) a0-pat))
+                (and (fx>= (len val) 5) (equal (nth 2 val) a0-pat) (equal (nth 4 val) a1-pat)))))))
+
+;; Walks live reachable AST e checking whether any live store matches (dst-pat, callee, a0-pat, a1-pat).
+(def- live-lane-store? ((e any) (dst-pat any) (callee str) (a0-pat any) (a1-pat any)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((store-matches-lane? e dst-pat callee a0-pat a1-pat) t)
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (or (live-lane-in-binds? (car tl) (cdr tl) dst-pat callee a0-pat a1-pat)
+             (live-lane-in-seq? (cdr tl) dst-pat callee a0-pat a1-pat)))
+        ((and (stringp hd) (equal hd "bind"))
+         (or (live-lane-store? (nth 1 tl) dst-pat callee a0-pat a1-pat)
+             (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl)) (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (live-lane-store? then-br dst-pat callee a0-pat a1-pat))
+             ((eq ct 'false) (live-lane-store? else-br dst-pat callee a0-pat a1-pat))
+             (t (or (live-lane-store? then-br dst-pat callee a0-pat a1-pat)
+                    (live-lane-store? else-br dst-pat callee a0-pat a1-pat))))))
+        ((and (stringp hd) (equal hd "cond")) (live-lane-in-cond? tl dst-pat callee a0-pat a1-pat))
+        ((and (stringp hd) (equal hd "progn")) (live-lane-in-seq? tl dst-pat callee a0-pat a1-pat))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-"))) (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat))
+        (t (live-lane-in-list? tl dst-pat callee a0-pat a1-pat))))))
+
+;; Helper walking sequence for live-lane-store?.
+(def- live-lane-in-seq? ((xs (list any)) (dp any) (c str) (a0 any) (a1 any)) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-lane-store? (car xs) dp c a0 a1)) (t (live-lane-in-seq? (cdr xs) dp c a0 a1))))
+
+;; Helper walking list for live-lane-store?.
+(def- live-lane-in-list? ((xs (list any)) (dp any) (c str) (a0 any) (a1 any)) -> bool
+  (cond ((null xs) nil) ((live-lane-store? (car xs) dp c a0 a1) t) (t (live-lane-in-list? (cdr xs) dp c a0 a1))))
+
+;; Helper walking reachable cond clauses for live-lane-store?.
+(def- live-lane-in-cond? ((clauses (list any)) (dp any) (c str) (a0 any) (a1 any)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil)) (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (live-lane-in-cond? (cdr clauses) dp c a0 a1))
+        ((eq ct 'true) (live-lane-in-seq? body dp c a0 a1))
+        (t (or (live-lane-in-seq? body dp c a0 a1) (live-lane-in-cond? (cdr clauses) dp c a0 a1)))))))
+
+;; Helper walking non-discarded live bindings for live-lane-store?.
+(def- live-lane-in-binds? ((binds (list any)) (body (list any)) (dp any) (c str) (a0 any) (a1 any)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds)) (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_")) (live-lane-store? rhs dp c a0 a1) (var-reaches-live? rest body vname))
+        t
+        (live-lane-in-binds? rest body dp c a0 a1)))))
 
 ;; True iff AST e contains atom tok anywhere.
 (def- ast-has-token? ((e any) (tok str)) -> bool
@@ -622,17 +720,22 @@
              (list "media_resize:h-pass-rows!:area" (live-call-in-expr? f-hpr "h-area-row!"))
              (list "media_resize:h-bilin-ch!" (live-call-in-expr? f-hb "mg/bilinear-h-q8"))
              (list "media_resize:h-bilin-row4!:lanes4"
-                   (and (fx>= (count-live-calls-in-expr f-hb4 "mg/bilinear-h-q8") 4)
-                        (live-call-with-tok? f-hb4 "mg/bilinear-h-q8" "8")
-                        (live-call-with-tok? f-hb4 "mg/bilinear-h-q8" "16")
-                        (live-call-with-tok? f-hb4 "mg/bilinear-h-q8" "24")))
+                   (and (live-lane-store? f-hb4 "ho" "mg/bilinear-h-q8" (list "fxand" "p0" "255") (list "fxand" "p1" "255"))
+                        (live-lane-store? f-hb4 (list "fx+" "ho" "1") "mg/bilinear-h-q8"
+                                          (list "fxand" (list "fxshr" "p0" "8") "255")
+                                          (list "fxand" (list "fxshr" "p1" "8") "255"))
+                        (live-lane-store? f-hb4 (list "fx+" "ho" "2") "mg/bilinear-h-q8"
+                                          (list "fxand" (list "fxshr" "p0" "16") "255")
+                                          (list "fxand" (list "fxshr" "p1" "16") "255"))
+                        (live-lane-store? f-hb4 (list "fx+" "ho" "3") "mg/bilinear-h-q8"
+                                          (list "fxshr" "p0" "24")
+                                          (list "fxshr" "p1" "24"))))
              (list "media_resize:h-area-ch!" (live-call-in-expr? f-ha "mg/area-h-q8"))
              (list "media_resize:h-area-row4!:lanes4"
-                   (and (fx>= (count-live-calls-in-expr f-ha4 "mg/area-h-q8") 4)
-                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s0")
-                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s1")
-                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s2")
-                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s3")))
+                   (and (live-lane-store? f-ha4 "ho" "mg/area-h-q8" "s0" "")
+                        (live-lane-store? f-ha4 (list "fx+" "ho" "1") "mg/area-h-q8" "s1" "")
+                        (live-lane-store? f-ha4 (list "fx+" "ho" "2") "mg/area-h-q8" "s2" "")
+                        (live-lane-store? f-ha4 (list "fx+" "ho" "3") "mg/area-h-q8" "s3" "")))
              (list "media_resize:v-bilin-row!:lanes5" (fx>= (count-live-calls-in-expr f-vb "mg/bilinear-v-u8") 5))
              (list "media_resize:v-area-row!:lanes5" (fx>= (count-live-calls-in-expr f-va "mg/area-v-u8") 5)))))
     (missing-checks checks nil)))
@@ -730,9 +833,9 @@
                        "(plane-row-stride pl) rspan max-bytes)"
                        "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
              (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
-             ;; 13) Replacing alpha-lane inputs with red inputs inside h-bilin-row4!
+             ;; 13) Replacing ONLY p0's alpha input with red inside h-bilin-row4! (p1 still uses 24)
              (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))"
-                                       "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxand p1 255))"))
+                                       "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxshr p1 24))"))
              (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
              ;; 14) Disabling RGBA h-bilin-row4! dispatch via constant-false branch (if nil ...)
              (mz-disp (replace-once mz "(if (fx= ch 4)" "(if nil"))
@@ -740,6 +843,9 @@
              ;; 15) Disabling v-bilin-row! scalar tail cond clause via constant-false test
              (mz-tail (replace-once mz "((fx< i row-elems)" "(nil"))
              (miss15 (check-all-caller-links pf pu pn im mf mr my ml mz-tail))
+             ;; 16) Disabling RGBA dispatch via wrapped constant (if t nil (fx= ch 4))
+             (mz-wrap (replace-once mz "(if (fx= ch 4)" "(if (if t nil (fx= ch 4))"))
+             (miss16 (check-all-caller-links pf pu pn im mf mr my ml mz-wrap))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -754,10 +860,11 @@
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
           ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
           ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
-          ((null miss13) (progn (print-err "[FAIL] media proof self-test: swapped alpha-lane inputs in h-bilin-row4! was accepted") 1))
+          ((null miss13) (progn (print-err "[FAIL] media proof self-test: single-input alpha swap in h-bilin-row4! was accepted") 1))
           ((null miss14) (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
           ((null miss15) (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=15") 0)))))))
+          ((null miss16) (progn (print-err "[FAIL] media proof self-test: wrapped (if t nil ...) RGBA dispatch was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=16") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
