@@ -41,11 +41,60 @@ static int64_t sys_floor_advance(void) {
   return (int64_t)ver;
 }
 
+static const uint64_t g_idle_ttbr0_pg[512] __attribute__((aligned(4096))) = {0ULL};
+_Static_assert(sizeof(g_idle_ttbr0_pg) == 4096U, "idle TTBR0 table must match 4 KiB granule");
+
+static inline uint64_t a64_kva_to_pa(const void *p) {
+  uint64_t va = (uint64_t)(uintptr_t)p;
+  if (va >= A64_KERNEL_VA_BASE) {
+    va -= (A64_KERNEL_VA_BASE - A64_RAM_PA_BASE);
+  }
+  return va & 0x0000fffffffff000ULL;
+}
+
+/* Activates a user domain TTBR0_EL1 (strictly ASID 1..ST_ND, A1=0; ASID 0 reserved for idle)
+ * and clears TCR_EL1.EPD0 via RMW so the newly dispatched domain can walk TTBR0. */
+void a64_ttbr0_activate(uint64_t pt_pa, uint16_t asid) {
+  if (asid == 0U || asid > ST_ND) {
+    return;
+  }
+  uint64_t ttbr0 = (((uint64_t)asid & 0xffULL) << 48) | (pt_pa & 0x0000fffffffff000ULL);
+  uint64_t tcr = 0ULL;
+  __asm__ volatile("msr ttbr0_el1, %1\n"
+                   "mrs %0, tcr_el1\n"
+                   "bic %0, %0, #(1 << 7)\n"
+                   "msr tcr_el1, %0\n"
+                   "isb\n" : "=&r"(tcr) : "r"(ttbr0) : "memory");
+}
+
+/* Scheduler dispatch helper: selects a DS_RUNNABLE domain under SchedLock, binds loaded_slot/gen,
+ * and activates its TTBR0_EL1 (ASID = slot + 1) + clears TCR_EL1.EPD0. */
+static int a64_try_dispatch_next(uint32_t cpu) {
+  a64_spin_lock(&g_sched_lock);
+  for (uint32_t s = 0U; s < ST_ND; s++) {
+    if (g_doms[s].used && g_doms[s].d_state == DS_RUNNABLE && g_doms[s].ttbr0_pa != 0ULL) {
+      g_doms[s].d_state = DS_RUNNING;
+      g_percpu[cpu].loaded_slot = s;
+      g_percpu[cpu].loaded_gen = g_doms[s].dom_gen;
+      g_percpu[cpu].cur_dom_dying = 0U;
+      uint64_t pt_pa = g_doms[s].ttbr0_pa;
+      a64_spin_unlock(&g_sched_lock);
+      a64_ttbr0_activate(pt_pa, (uint16_t)(s + 1U));
+      return 1;
+    }
+  }
+  a64_spin_unlock(&g_sched_lock);
+  return 0;
+}
+
 static void a64_idle_el1(void) {
-  /* EL1 idle loop with IRQs unmasked so scheduler ticks / SGI kicks can dispatch runnable domains. */
+  /* EL1 idle/scheduler loop with IRQs unmasked so timer ticks / SGI kicks dispatch runnable domains. */
   __asm__ volatile("msr daifclr, #2" ::: "memory");
+  uint32_t cpu = a64_cpu_id();
   for (;;) {
-    __asm__ volatile("wfi");
+    if (!a64_try_dispatch_next(cpu)) {
+      __asm__ volatile("wfi");
+    }
   }
 }
 
@@ -68,9 +117,18 @@ void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr) {
   g_percpu[cpu].loaded_slot = ST_ND;
   g_percpu[cpu].loaded_gen = 0ULL;
   a64_spin_unlock(&g_sched_lock);
-  /* Switch TTBR0_EL1 away from the retiring user ASID and eret to EL1h with IRQs unmasked (SPSR=0x5). */
-  __asm__ volatile("msr ttbr0_el1, xzr\n"
-                   "isb\n" ::: "memory");
+  /* Switch TTBR0_EL1 to the zeroed idle L0 table (ASID 0) and set TCR_EL1.EPD0=1 via RMW + ISB FIRST,
+   * and ONLY THEN invalidate the retiring ASID so speculative walks can never repopulate stale entries. */
+  uint64_t idle_pa = a64_kva_to_pa(g_idle_ttbr0_pg);
+  uint64_t tcr = 0ULL;
+  __asm__ volatile("msr ttbr0_el1, %1\n"
+                   "mrs %0, tcr_el1\n"
+                   "orr %0, %0, #(1 << 7)\n"
+                   "msr tcr_el1, %0\n"
+                   "isb\n" : "=&r"(tcr) : "r"(idle_pa) : "memory");
+  if (caller_slot < ST_ND) {
+    a64_tlbi_asid(caller_slot);
+  }
   tf->elr_el1 = (uint64_t)(uintptr_t)a64_idle_el1;
   tf->spsr_el1 = 0x5ULL;
 }
