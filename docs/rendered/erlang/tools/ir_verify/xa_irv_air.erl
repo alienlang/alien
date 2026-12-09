@@ -2117,8 +2117,16 @@ xav_air_builtin_clo_names() ->
         "i64-vec-radix-part8",
         "u8-vec-adc-rows",
         "u8-vec-blit-2d",
+        "u8-vec-copy",
         "u8-vec-copy-str-2d",
+        "u8-vec-fill",
         "u8-vec-hamming-rows",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "uring-close",
         "uring-open",
         "uring-ring-pread-u8",
@@ -4718,7 +4726,7 @@ xav_air_verify_mod_opts(ModForm, AllowEmpty) ->
                                     case (OkG =:= nil orelse OkG =:= []) of
                                         true -> {values, nil, ErrG, 0};
                                         false ->
-                                            xav_air_verify_fns_loop(
+                                            {values, OkF, MsgF, Nf} = xav_air_verify_fns_loop(
                                                 Fns,
                                                 FnEffMap,
                                                 0,
@@ -4727,7 +4735,16 @@ xav_air_verify_mod_opts(ModForm, AllowEmpty) ->
                                                     Sigm,
                                                     xav_air_build_str_set(xav_air_builtin_clo_names(), #{})
                                                 ])
-                                            )
+                                            ),
+                                            case (OkF =:= nil orelse OkF =:= []) of
+                                                true -> {values, nil, MsgF, Nf};
+                                                false ->
+                                                    {values, OkA, MsgA} = xav_t2_check_air_abi_mod(ModForm),
+                                                    case (OkA =:= nil orelse OkA =:= []) of
+                                                        true -> {values, nil, MsgA, Nf};
+                                                        false -> {values, true, "OK", Nf}
+                                                    end
+                                            end
                                     end
                             end
                         end

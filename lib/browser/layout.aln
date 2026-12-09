@@ -34,7 +34,7 @@
 
   ;; Default 1280x720 light-mode layout environment.
   (def default-layout-env ((w-px i64) (h-px i64)) -> LayoutEnv
-    (make-layoutenv (vs/sec-q4-clamp (* w-px 16)) (vs/sec-q4-clamp (* h-px 16))
+    (make-layoutenv (vs/sec-q4-clamp (fxshl w-px 4)) (vs/sec-q4-clamp (fxshl h-px 4))
                     nil 0 nil nil (lim/browser-default-limits)))
 
   ;; Deterministic f64 -> Q4 conversion (NaN/Inf/<=0 -> 0, else floor(x * 16 + 0.5) clamped to [0, 2^29 - 1]).
@@ -149,7 +149,7 @@
         ((fx= n 0) nil)
         ((null font)
          (let* ((sz (if (fx<= font-sz-q4 0) 256 font-sz-q4))
-                (cw (fx/ (fx* sz 6) 10)))
+                (cw (if (fx= sz 256) 153 (fx/ (fx* sz 6) 10))))
            (if (or (fx<= avail-w-q4 0) (fx<= (fx* n cw) avail-w-q4))
              (list s)
              (let* ((char-w (if (fx> cw 16) cw 16))
@@ -267,12 +267,12 @@
            (v (car vp)) (u (cdr vp))
            (end-p (skip-tok s u n)))
       (cond
-        ((and (fx<= (fx+ u 2) n) (equal (sub s u (fx+ u 2)) "fr"))
+        ((and (fx<= (fx+ u 2) n) (string-eq-at s u "fr"))
          (cons (cons 1 (clamp-fr v)) end-p))
-        ((and (fx<= (fx+ u 2) n) (equal (sub s u (fx+ u 2)) "px"))
-         (cons (cons 0 (qclamp (fx* v 16))) end-p))
-        ((and (fx<= (fx+ u 3) n) (equal (sub s u (fx+ u 3)) "rem"))
-         (cons (cons 0 (qclamp (fx* v 256))) end-p))
+        ((and (fx<= (fx+ u 2) n) (string-eq-at s u "px"))
+         (cons (cons 0 (qclamp (fxshl v 4))) end-p))
+        ((and (fx<= (fx+ u 3) n) (string-eq-at s u "rem"))
+         (cons (cons 0 (qclamp (fxshl v 8))) end-p))
         (t (cons (cons 1 1) end-p)))))
 
   ;; Push cnt copies of track tk onto acc.
@@ -287,7 +287,7 @@
       (let ((p (skip-ws s i n)))
         (cond
           ((fx>= p n) (reverse acc))
-          ((and (fx<= (fx+ p 7) n) (equal (sub s p (fx+ p 7)) "repeat("))
+          ((and (fx<= (fx+ p 7) n) (string-eq-at s p "repeat("))
            (let* ((np (parse-uint-pair s (skip-ws s (fx+ p 7) n) n 0))
                   (cnt (let ((c (car np))) (cond ((fx< c 1) 1) ((fx> c rem) rem) (t c))))
                   (tp (skip-ws s (cdr np) n))
@@ -518,7 +518,7 @@
                           (cx i64) (cy i64) (cw i64) (pt i64) (pb i64) (mb i64) (nid i64)) -> BoxStep
     (let* ((cs (ast/amlnode-children nd))
            (fs (effective-font-size-q4 k st))
-           (line-h (qadd fs (fx/ fs 3)))
+           (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3))))
            (txt (ast/amlnode-text nd))
            (link-url (if (fx= k (ast/NK-LINK)) txt ""))
            (aid (ast/amlnode-action-id nd))
@@ -575,16 +575,6 @@
          (fx= (ast/computedstyle-margin-l-q4 st) 0)
          (fx= (fxand (ast/computedstyle-text-weight-flags st) 32) 0)))
 
-  ;; Check whether a ComputedStyle is completely plain (zero-margin + zero padding + auto height + zero gap).
-  (def- style-is-plain? ((st ast/ComputedStyle)) -> bool
-    (and (style-is-zmargin? st)
-         (fx= (ast/computedstyle-h-q4 st) -1)
-         (fx= (ast/computedstyle-pad-t-q4 st) 0)
-         (fx= (ast/computedstyle-pad-r-q4 st) 0)
-         (fx= (ast/computedstyle-pad-b-q4 st) 0)
-         (fx= (ast/computedstyle-pad-l-q4 st) 0)
-         (fx= (ast/computedstyle-gap-q4 st) 0)))
-
   ;; Precompute (pmask . zmask) 60-bit masks for styles[0..59] in one pass.
   (def- build-style-masks ((styles (vec ast/ComputedStyle)) (i i64) (n i64) (pm i64) (zm i64)) -> (pair i64 i64)
     (if (fx>= i n)
@@ -602,7 +592,7 @@
   (def- text-leaf-box ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (font (? ttf/TtfFont))
                        (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> LayoutBox
     (let* ((fs (let ((f (ast/computedstyle-font-size-q4 st))) (if (fx<= f 0) 256 f)))
-           (line-h (qadd fs (fx/ fs 3)))
+           (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3))))
            (disp (ast/amlnode-text nd))
            (lines (wrap-text-lines disp avail-w fs font))
            (final-h (if (or (null lines) (null (cdr lines))) line-h (fx* (len lines) line-h))))
@@ -620,14 +610,14 @@
     (let* ((c (car (ast/amlnode-children nd)))
            (csid (ast/amlnode-style-id c))
            (fs (effective-font-size-q4 k st))
-           (line-h (qadd fs (fx/ fs 3)))
+           (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3))))
            (txt (ast/amlnode-text nd)))
       (if (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
                (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
                (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0))
         (let* ((cst (at (lctx-styles lc) csid))
                (cfs (let ((f (ast/computedstyle-font-size-q4 cst))) (if (fx<= f 0) 256 f)))
-               (cline-h (qadd cfs (fx/ cfs 3)))
+               (cline-h (if (fx= cfs 256) 341 (qadd cfs (fx/ cfs 3))))
                (disp (ast/amlnode-text c))
                (lines (wrap-text-lines disp avail-w cfs (lctx-font lc)))
                (bh (if (or (null lines) (null (cdr lines))) cline-h (fx* (len lines) cline-h)))

@@ -13,6 +13,14 @@
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m16_swish_ln_ffi_test: " label))))
 
+;; Pins finite and non-subnormal ssq guards on every SwishLN forward NR rsqrt refinement.
+(def- ptx-nr-guard-pin! () -> bool (!io !fs-ro)
+  (let ((hdr (read-file "ext/ml/rt_cuda_swish_ln.h")))
+    (check! "SwishLN rsqrt NR guards finite +Inf ssq" (s/contains hdr "setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;"))
+    (check! "SwishLN rsqrt NR guards subnormal ssq" (s/contains hdr "setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;"))
+    (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins")
+    t))
+
 ;; Prints each line of txt with prefix pfx.
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io
   (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
@@ -199,6 +207,7 @@
        (tk/skip-suite! "m16_swish_ln_ffi_test" "no C compiler found")
        0)
       (t
+       (ptx-nr-guard-pin!)
        (sh/with-temp-dir
          "m16_swish_ln_ffi"
          (lambda (tmp)

@@ -763,7 +763,7 @@
   ;; Execute one S1..S9 HTTP hop on mock, recursing on K13 redirects up to redirect-limit (Section 6.4).
   (def- mock-run-http-hop ((ms MockNetState) (dom-id i64) (op-id i64) (hid i64) (hgen i64)
                            (raw-url str) (method str) (headers (list (pair str str)))
-                           (body str) (hops-left i64)) -> MockStepResult
+                           (body str) (hops-left i64) (hop-rs (? pipe/RedirectState))) -> MockStepResult
     (match (url/os-net-url-parse raw-url)
       ((res/Err e) (mock-hop-pre-m1-fail ms dom-id op-id hid hgen (cs/net-url-err-code e)))
       ((res/Ok pu)
@@ -817,14 +817,18 @@
                                   (mock-pub-err ms3 dom-id hid hgen (abi/NetErrReset) (pipe/piperesult-code s6))
                                   (mock-send-and-recv-hop
                                     ms3 dom-id op-id hid hgen cid pu slot method headers body
-                                    route flt hops-left)))))))))))))))))))
+                                    route flt hops-left hop-rs)))))))))))))))))))
 
   ;; Execute S8 TX reserve/claim + S9 HTTP/1.1 response framing + K13 redirect step on mock.
   (def- mock-send-and-recv-hop ((ms MockNetState) (dom-id i64) (op-id i64) (hid i64) (hgen i64)
                                  (cid i64) (pu url/ParsedUrl) (slot cs/NetCapRecord)
                                  (method str) (headers (list (pair str str))) (body str)
-                                 (route MockHttpRoute) (flt i64) (hops-left i64)) -> MockStepResult
-    (match (h1/os-net-http1-build-request method pu headers body (cs/netcaprecord-max-req-bytes slot))
+                                 (route MockHttpRoute) (flt i64) (hops-left i64)
+                                 (hop-rs (? pipe/RedirectState))) -> MockStepResult
+    ;; Only cross-origin redirect hops pass a non-nil hop-rs and need broker-header stripping.
+    (match (if (null hop-rs)
+             (h1/os-net-http1-build-request method pu headers body (cs/netcaprecord-max-req-bytes slot))
+             (h1/os-net-http1-build-hop-request hop-rs (cs/netcaprecord-max-req-bytes slot)))
       ((res/Err e)
        (mock-pub-err (with-pipe ms (pipe/net-pipe-retire-conn (mocknetstate-pipe ms) cid))
                      dom-id hid hgen (abi/NetErrClean) e))
@@ -881,7 +885,8 @@
                                                   (pipe/redirectstate-cur-method rs)
                                                   (pipe/redirectstate-cur-headers rs)
                                                   (pipe/redirectstate-cur-body rs)
-                                                  (fx- hops-left 1)))
+                                                  (fx- hops-left 1)
+                                                  (if (pipe/redirectstate-chain-same-origin rs) nil rs)))
                              (let* ((p-ret (pipe/net-pipe-retire-conn p2 cid))
                                     (ms3 (with-pipe ms2 p-ret))
                                     (out (pipe/piperesult-outcome rd)))
@@ -952,7 +957,7 @@
                                              (mocknetstate-pipe ms1) op-id raw-url method headers body redirect-limit))
                             ms1)))
                 (mock-run-http-hop ms2 (cs/netcaller-dom-id caller) op-id hid hgen
-                                   raw-url method headers body redirect-limit)))
+                                   raw-url method headers body redirect-limit nil)))
              (_ (step-res ms1 out))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1298,16 +1303,19 @@
                      (with-rx-pending ms1 (put rxp handle pend1))))))))))))
 
   ;; Receive published body bytes from a mock handle via KernelPort, pumping further <= 64 KiB
-  ;; chunks from any backpressured response stream as buffer credit frees up.
+  ;; chunks from any backpressured response stream only after an authorized recv succeeds.
   (def os-net-mock-recv ((ms0 MockNetState) (caller cs/NetCaller)
                          (handle i64) (handle-gen i64) (max-bytes i64)) -> MockStepResult
     (let* ((ms (mock-check-fs-quarantine ms0))
            (wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
                                              (wp/WasmSysRecv caller handle handle-gen max-bytes)))
+           (out (wp/wasmportresult-outcome wr))
            (ms1 (os-net-mock-sync-fs-prov (with-port ms (wp/wasmportresult-port wr))
                                           (cs/netcaller-dom-id caller)))
-           (ms2 (pump-pending-rx ms1 handle)))
-      (make-mockstepresult ms2 (wp/wasmportresult-outcome wr) (wp/wasmportresult-head wr)
+           (can-pump (or (mock-outcome-ok-p out)
+                         (match (abi/netoutcome-res out) ((abi/NetPending) t) (_ nil))))
+           (ms2 (if can-pump (pump-pending-rx ms1 handle) ms1)))
+      (make-mockstepresult ms2 out (wp/wasmportresult-head wr)
                            (wp/wasmportresult-bytes wr) nil)))
 
   ;; Close a mock handle via KernelPort, retiring any pending backpressured connection and

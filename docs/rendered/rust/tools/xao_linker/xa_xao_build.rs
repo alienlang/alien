@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 62 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 62 effectful]
 // effects: sys-exec=9, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -380,7 +380,7 @@ pub fn xal_unit_needs_mexp_p(src: Val, pmset: Val) -> Val {
 pub fn xal_xme_path_narrow(cache_dir: String, comp_key: String, idx: i64, src_sha: String, types_sha: String, mac_sha: String, mods_sha: String) -> String {
     xal_path_join(
         cache_dir,
-        concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme5", idx.to_string(), src_sha, types_sha, mac_sha, mods_sha]), ".xme")
+        concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme6", idx.to_string(), src_sha, types_sha, mac_sha, mods_sha]), ".xme")
     )
 }
 
@@ -581,9 +581,9 @@ pub fn xal_xme_load_fstats(entries: Vec<Val>, secret: String, idx: i64, paths_re
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 pub fn xal_upre_path(cache_dir: String, comp_key: String, idx: i64, src_sha: String, may_mac: bool) -> String {
     let parts = if al_truthy(&(may_mac)) {
-        vec![comp_key, "xpu3", idx.to_string(), src_sha]
+        vec![comp_key, "xpu4", idx.to_string(), src_sha]
     } else {
-        vec![comp_key, "xpu3", src_sha]
+        vec![comp_key, "xpu4", src_sha]
     };
     xal_path_join(cache_dir, concat("xpu_", xal_sha256_multi_hex(parts), ".xpu"))
 }
@@ -769,13 +769,16 @@ pub fn xal_upre_put_mod_pubs(ms: Val, pub_set: Val) -> Val {
     }
 }
 
-/// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+/// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 pub fn xal_upre_put_mod_exps(mnm: String, exps: Val, pub_set: Val) -> Val {
     if (!pairp(exps)) {
         pub_set
     } else {
         xal_upre_put_mod_exps(mnm, tail(exps), if stringp(head(exps)) {
-            map_put(pub_set, concat(mnm, "/", string_downcase(head(exps))), true)
+            {
+                let q = concat(mnm, "/", string_downcase(head(exps)));
+                map_put(map_put(pub_set, q, true), concat("@t:", q), true)
+            }
         } else {
             pub_set
         })
@@ -2396,17 +2399,12 @@ fn xal_preflight_and_key(cache_dir: String, out_elf: String, target: String, tc_
     }
 }
 
-/// Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key.
-pub fn xal_compiler_build_mode_ex(tc_mode: String, verify_ir: bool, fpc: String, o2: bool, acr_mode: String) -> String {
+/// Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+pub fn xal_compiler_build_mode_ex(tc_mode: String, verify_ir: bool, fpc: String, o2: bool, acr_mode: String, a64_lse: String) -> String {
     let m0 = xal_compiler_build_mode(tc_mode, verify_ir, fpc);
     let m1 = (if al_truthy(&(o2)) { concat(m0, "+O2") } else { m0 });
-    if (acr_mode == "acr") {
-        concat(m1, "+acr")
-    } else if (acr_mode == "acr-coop") {
-        concat(m1, "+acr-coop")
-    } else {
-        m1
-    }
+    let m2 = (if (acr_mode == "acr") { concat(m1, "+acr") } else { (if (acr_mode == "acr-coop") { concat(m1, "+acr-coop") } else { m1 }) });
+    xal_compiler_build_mode_lse(m2, a64_lse)
 }
 
 /// Detect the `+O2` optimization suffix in a compiler build mode.
@@ -2425,9 +2423,22 @@ pub fn xal_acr_mode_of(mode: String) -> String {
     }
 }
 
+/// Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+// local
+fn xal_a64_lse_dd_flag(mode: String) -> Val {
+    if (string_find(mode, "+no-a64-lse", 0) >= 0) {
+        "--no-a64-lse"
+    } else if (string_find(mode, "+a64-lse", 0) >= 0) {
+        "--a64-lse"
+    } else {
+        None
+    }
+}
+
 /// Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 pub fn xal_build_dd_flags_ext(mode: String) -> XalStrlist {
     let acr = xal_acr_mode_of(mode);
+    let lse = xal_a64_lse_dd_flag(mode);
     append(
         (if al_truthy(&(xal_verify_ir_mode_p(mode))) { vec!["--verify-ir"] } else { None }),
         append(
@@ -2438,7 +2449,10 @@ pub fn xal_build_dd_flags_ext(mode: String) -> XalStrlist {
             },
             append(
                 (if al_truthy(&(xal_o2_mode_p(mode))) { vec!["-O2"] } else { None }),
-                (if (acr == "acr") { vec!["--acr"] } else { (if (acr == "acr-coop") { vec!["--acr-coop"] } else { None }) })
+                append(
+                    (if (acr == "acr") { vec!["--acr"] } else { (if (acr == "acr-coop") { vec!["--acr-coop"] } else { None }) }),
+                    (if al_truthy(&(lse)) { vec![lse] } else { None })
+                )
             )
         )
     )
@@ -2808,17 +2822,36 @@ fn xal_run_miss_build_checked(user_paths: Val, fstats: Val, src_map: Val, mkey: 
     let rt_raw = xal_read_authentic(secret, rt_x2);
     let rt_hit = (!rt_raw.is_none());
     let rt_entry = (if (target == "aarch64-linux") { "xa-compile-rt-xao-a64" } else { (if al_truthy(&(acr_p)) { "xa-compile-rt-acr-xao-air-x64" } else { "xa-compile-rt-xao-air-x64" }) });
+    let rt_bmode = if al_truthy(&(is_a64)) {
+        (if (string_find(tc_mode, "+no-a64-lse", 0) >= 0) { "+no-a64-lse" } else { (if (string_find(tc_mode, "+a64-lse", 0) >= 0) { "+a64-lse" } else { None }) })
+    } else {
+        None
+    };
     let rt_job = if (!al_truthy(&(rt_hit))) {
-        vec![
-            sym("base"),
-            compiler_bin,
-            rt_entry,
-            (if al_truthy(&(acr_p)) { "_runtime_acr" } else { "_runtime" }),
-            cache_dir,
-            rt_x2,
-            200000,
-            secret
-        ]
+        if al_truthy(&(rt_bmode)) {
+            vec![
+                sym("base"),
+                compiler_bin,
+                rt_entry,
+                (if al_truthy(&(acr_p)) { "_runtime_acr" } else { "_runtime" }),
+                cache_dir,
+                rt_x2,
+                200000,
+                secret,
+                rt_bmode
+            ]
+        } else {
+            vec![
+                sym("base"),
+                compiler_bin,
+                rt_entry,
+                (if al_truthy(&(acr_p)) { "_runtime_acr" } else { "_runtime" }),
+                cache_dir,
+                rt_x2,
+                200000,
+                secret
+            ]
+        }
     } else {
         None
     };

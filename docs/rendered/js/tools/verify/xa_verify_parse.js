@@ -2310,6 +2310,14 @@ function xanReservedOpP(sym_2) {
                     case sym("crc32-ieee-u8-vec"):
                     case sym("adler32-update"):
                     case sym("adler32-combine"):
+                    case sym("u8-vec-u16-at"):
+                    case sym("u8-vec-u32-at"):
+                    case sym("u8-vec-u56-at"):
+                    case sym("u8-vec-set-u16"):
+                    case sym("u8-vec-set-u32"):
+                    case sym("u8-vec-set-u56"):
+                    case sym("u8-vec-copy"):
+                    case sym("u8-vec-fill"):
                     {
                       return true;
                     }

@@ -1181,6 +1181,7 @@
     (print "                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     (print "  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
     (print "  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+    (print "  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
     (xac-print-help-wasm)
     (print "  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
     (print "  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
@@ -1689,6 +1690,7 @@
     ((equal a "--verify-ir") "verify-ir")
     ((equal a "--no-typecheck") "no-typecheck")
     ((equal a "--strict-types") "strict-types")
+    ((equal a "--strict-c-abi") "strict-c-abi")
     ((equal a "--acr-coop") "acr-coop")
     ((equal a "--acr-rt-qos") "acr-rt-qos")
     ((equal a "--no-actor-fastpath") "no-actor-fastpath")
@@ -1754,6 +1756,16 @@
     ((equal a "--fmt-bin") "fmt-bin")
     (t nil)))
 
+;; Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+(def xac-take-wasm-pages ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag " (expected integer 1..65536)"))
+    (let* ((raw (car rest))
+           (n (xac-parse-uint raw)))
+      (if (and (not (null n)) (>= n 1) (<= n 65536))
+        (xac-parse-args-loop (cdr rest) (put opts key (str n)))
+        (cons nil (cat flag " expects a page count from 1 to 65536, got: " raw))))))
+
 ;; Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 (def- xac-uint-flag-key ((a str)) -> any
   (cond
@@ -1762,8 +1774,6 @@
     ((equal a "--max-steps") "max-steps")
     ((equal a "--workers") "workers")
     ((equal a "--bench") "bench")
-    ((equal a "--wasm-min-pages") "wasm-min-pages")
-    ((equal a "--wasm-max-pages") "wasm-max-pages")
     (t nil)))
 
 ;; Parse all CLI argv tokens into a HAMT options map, rejecting unknown flags and post-'--' args.
@@ -1789,6 +1799,8 @@
         ((equal a "--acr-workers") (xac-take-acr-workers rest opts))
         ((xac-starts-with-p a "--acr-workers=") (xac-set-acr-workers (sub a 14 (len a)) rest opts))
         ((equal a "--target") (xac-take-target rest opts))
+        ((equal a "--wasm-min-pages") (xac-take-wasm-pages a rest opts "wasm-min-pages"))
+        ((equal a "--wasm-max-pages") (xac-take-wasm-pages a rest opts "wasm-max-pages"))
         ((equal a "--a64-lse") (xac-parse-args-loop rest (put opts "a64-lse" "on")))
         ((equal a "--no-a64-lse") (xac-parse-args-loop rest (put opts "a64-lse" "off")))
         ((equal a "--lib-prefix") (xac-take-lib-prefix rest opts))

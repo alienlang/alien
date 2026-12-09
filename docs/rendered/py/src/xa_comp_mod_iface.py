@@ -253,7 +253,7 @@ def xa_air_xao_x64_flatten_irs_acr(irs, fns, mod, objid, preempt_p, jtbl_map, ac
                         if (pairp(vr) and al_truthy(head(vr)))
                         else raise_err(("acr-compile: post-RA CFG verification failed in " + fname))
                     )
-            )(xa_acr_verify_post_ra_cfg_norm(fname, opt1, jtbl_map, None))
+            )(xa_acr_verify_post_ra_cfg_norm_pfx(fname, opt1, jtbl_map, None, objid))
             if al_truthy(preempt_p)
             else True
         )
@@ -530,7 +530,7 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     t_irs = nth(0, t_pl)
     cmod0c = xa_cmod_upd(nth(1, t_pl), _code, None)
     jtbl_map = (
-        xa_acr_extract_jtbls(xa_cmod_xcmdata(cmod0c), None, None, {})
+        xa_acr_extract_jtbls_pfx(xa_cmod_xcmdata(cmod0c), None, None, {}, (objid + "xjtbl_"))
         if al_truthy(preempt_p)
         else None
     )
@@ -1843,7 +1843,7 @@ def xa_xif_def_triggers(defs, acc):
     else:
         return xa_xif_def_triggers(tail(defs), cons(string_downcase(str(xa_def_hdr_name(nth(1, head(defs))))), acc))
 
-# Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+# Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 def xa_xif_mod_triggers(forms, seen, acc):
     if (forms is None):
         return cons(seen, acc)
@@ -1851,7 +1851,10 @@ def xa_xif_mod_triggers(forms, seen, acc):
         f = head(forms)
         if (pairp(f) and
             symbolp(head(f)) and
-            al_equal(string_downcase(str(head(f))), "module") and
+            al_truthy((
+                lambda hn:
+                    (al_equal(hn, "module") or al_equal(hn, "__xa_mod_meta"))
+            )(string_downcase(str(head(f))))) and
             pairp(tail(f))):
             mp = string_downcase(str(nth(1, f)))
             if (xa_avl_get(mp, seen) is None):
@@ -2023,8 +2026,8 @@ def xa_xif_expand_mac_forms(forms0, ifm, partial):
 # and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 # !caps: (!jit !try)
 def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
-    tp0 = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
-    forms0b = xa_nt_desugar_forms(head(tp0))
+    tp0 = (xa_mod_xao_xme_meta(forms0) if al_truthy(xme_p) else [forms0, None, None])
+    forms0b = xa_nt_desugar_forms(nth(0, tp0))
     _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0b, None, None))
     has_mac = xa_umac_has_defmacro_p(forms0b)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0b))
@@ -2034,11 +2037,13 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         if al_truthy(xa_mod_has_forms_p(forms0b))
         else cons(None, None)
     )
-    mod_metas = head(uif)
+    xme_mods = nth(2, tp0)
+    mod_metas = (head(uif) if (xme_mods is None) else xa_append_fast(head(uif), xme_mods))
+    xme_priv = nth(1, tp0)
     privmap = (
         tail(uif)
-        if (tail(tp0) is None)
-        else xa_mod_priv_union(xa_avl_keys_stk([tail(tp0)], None), tail(tp0), tail(uif))
+        if (xme_priv is None)
+        else xa_mod_priv_union(xa_avl_keys_stk([xme_priv], None), xme_priv, tail(uif))
     )
     tares = xa_ta_xif_expand_if(mforms0, ifm)
     mforms = head(tares)
@@ -2125,7 +2130,7 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
     )
-    mtrig = xa_xif_mod_triggers(forms0b, None, trigs0)
+    mtrig = xa_xif_mod_triggers((forms0b if (xme_mods is None) else xa_append_fast(forms0b, xme_mods)), None, trigs0)
     trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig))
     tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, ["T"])))
     mlines = xa_xif_meta_lines(metas, None)
@@ -3959,20 +3964,26 @@ def xa_xao_collect_pub_defs(forms, acc):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 sn = nth(0, hinfo)
                 fields = xa_mac_struct_fields_in_with(f, None, xa_str_list_to_avl(nth(2, hinfo), None))
-                __th_1 = xa_avl_put(sn, True, xa_avl_put(("make-" + sn), True, xa_avl_put((sn + "-p"), True, acc)))
+                __th_1 = xa_avl_put(
+                    ("@t:" + sn),
+                    True,
+                    xa_avl_put(sn, True, xa_avl_put(("make-" + sn), True, xa_avl_put((sn + "-p"), True, acc)))
+                )
                 __th_2 = xa_umac_add_struct_ops(sn, fields, True, __th_1)
                 return xa_xao_collect_pub_defs(tail(forms), __th_2)
             elif (al_equal(hn, "data") and
                 (xa_list_len(f) >= 3) and
                 (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
                 tn = nth(0, xa_parse_type_hdr(nth(1, f), "Data error"))
-                __th_1 = xa_avl_put(tn, True, xa_avl_put((tn + "-p"), True, acc))
+                __th_1 = xa_avl_put(("@t:" + tn), True, xa_avl_put(tn, True, xa_avl_put((tn + "-p"), True, acc)))
                 __th_2 = xa_umac_add_data_ops(tail(tail(f)), True, __th_1)
-                return xa_xao_collect_pub_defs(tail(forms), __th_2)
+                __th_3 = xa_xao_add_data_type_tags(tail(tail(f)), __th_2)
+                return xa_xao_collect_pub_defs(tail(forms), __th_3)
             elif (al_equal(hn, "type") and
                 al_equal(xa_list_len(f), 3) and
                 (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
-                return xa_xao_collect_pub_defs(tail(forms), xa_avl_put(nth(0, xa_parse_type_hdr(nth(1, f), "Type error")), True, acc))
+                tn = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"))
+                return xa_xao_collect_pub_defs(tail(forms), xa_avl_put(("@t:" + tn), True, xa_avl_put(tn, True, acc)))
             else:
                 return xa_xao_collect_pub_defs(tail(forms), acc)
         else:
@@ -4015,7 +4026,7 @@ def xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, acc):
         )
         return xa_xao_collect_todo_ext_refs(tail(todo), hmap, tmap, mmap, (acc if al_truthy(skip) else xa_avl_put(nm, True, acc)))
 
-# Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+# Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 def xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, acc):
     if (helpers is None):
         if (acc is None):
@@ -4037,7 +4048,13 @@ def xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, acc):
             else None
         )
         hsyms = xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0)
-        return xa_xao_collect_helpers_ext_refs(tail(helpers), hmap, tmap, mmap, xa_xao_collect_todo_ext_refs(hsyms, hmap, tmap, mmap, acc))
+        acc1 = xa_xao_collect_todo_ext_refs(hsyms, hmap, tmap, mmap, acc)
+        acc2 = (
+            xa_xao_put_type_ext_syms(xa_umac_all_syms_loop([hbody], None), hmap, tmap, acc1)
+            if al_truthy(is_def)
+            else acc1
+        )
+        return xa_xao_collect_helpers_ext_refs(tail(helpers), hmap, tmap, mmap, acc2)
 
 # Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
 # for incremental per-unit prelude assembly in `alien-link`.
@@ -4076,15 +4093,34 @@ def xa_xao_unit_prelude_slice(uforms, uid_str):
         tmap = nth(2, p2)
         pub_raw = tail(nth(3, p2))
         if (tmacs0 is None):
-            return [[sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+            return [
+                [
+                    sym("xao-unit-pre"),
+                    types,
+                    mods,
+                    None,
+                    None,
+                    None,
+                    pub_defs,
+                    (head(xa_xao_priv_mac_ext_refs(u0, types_avl)) if al_truthy(hasm) else None)
+                ]
+            ]
         elif (not (xa_xao_macgen_set(tmacs0, None) is None)):
             return [[sym("xao-unit-pre"), types, mods, True, None, True, pub_defs, None]]
         else:
             mmap0 = xa_xao_index_mac_map(tmacs0, None)
             todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None)
             helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None)
-            ext0 = xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None)
-            ext_refs = xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0)
+            ext0 = xa_xao_collect_mac_type_ext_refs(
+                tmacs0,
+                hmap,
+                tmap,
+                xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None)
+            )
+            ext_refs = xa_append_fast(
+                xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0),
+                (head(xa_xao_priv_mac_ext_refs(u0, types_avl)) if al_truthy(hasm) else None)
+            )
             pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None)
             items = xa_xao_wrap_pre_items(xa_append_fast(helpers0, tmacs0), None)
             return [[sym("xao-unit-pre"), types, mods, True, xa_append_fast(items, tail(pal)), None, pub_defs, ext_refs]]

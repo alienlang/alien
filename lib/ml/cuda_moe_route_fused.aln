@@ -53,7 +53,10 @@
           moe-topk-softmax-bwd-ptx-for moe-topk-softmax-bwd-ptx
           moe-route-input-keys moe-route-output-keys
           moe-route-kernels-for moe-route-kernels moe-route-all-kernels-for
-          moe-route-plan-build moe-route-plan-compile! moe-route-plan-run! moe-route-plan-free!)
+          moe-route-plan-build moe-route-plan-compile! moe-route-plan-run! moe-route-plan-free!
+          ceil-div dt-vec-w check-dt! check-arch!
+          ins map-ins cat-lines for-n rg decl-params head load-params
+          need-lines extra-lines addr ld-elem st-elem unpack2 pack2 silu-mul)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration, structs, and fail-closed validation
@@ -92,19 +95,19 @@
     (if (fx> (moeroutecfg-cap c) 0) (moeroutecfg-cap c) (moeroutecfg-t-tok c)))
 
   ;; Ceiling division of positive a by positive b.
-  (def- ceil-div ((a i64) (b i64)) -> i64
+  (def ceil-div ((a i64) (b i64)) -> i64
     (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
 
   ;; Vector element width for 128-bit loads/stores (4 for f32, 8 for bf16/f16).
-  (def- dt-vec-w ((dt sym)) -> i64
+  (def dt-vec-w ((dt sym)) -> i64
     (if (eq dt 'f32) 4 8))
 
   ;; Fails closed when dt is unsupported.
-  (def- check-dt! ((who str) (dt sym)) -> bool
+  (def check-dt! ((who str) (dt sym)) -> bool
     (if (moe-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
 
   ;; Fails closed when arch is neither "sm_80" nor "sm_90".
-  (def- check-arch! ((who str) (arch str)) -> bool
+  (def check-arch! ((who str) (arch str)) -> bool
     (if (or (equal arch "sm_80") (equal arch "sm_90")) t
       (error (cat who ": unsupported arch " arch))))
 
@@ -151,14 +154,14 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Formats one indented PTX instruction line.
-  (def- ins ((s str)) -> str (cat "  " s ";"))
+  (def ins ((s str)) -> str (cat "  " s ";"))
 
   ;; Maps ins over a list of raw PTX instruction strings.
-  (def- map-ins ((xs (list str))) -> (list str)
+  (def map-ins ((xs (list str))) -> (list str)
     (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
 
   ;; Flattens a list of line lists in order.
-  (def- cat-lines ((xs (list (list str)))) -> (list str)
+  (def cat-lines ((xs (list (list str)))) -> (list str)
     (cat-acc (reverse xs) nil))
 
   ;; Tail accumulator for cat-lines.
@@ -166,7 +169,7 @@
     (if (null xs) acc (cat-acc (cdr xs) (append (car xs) acc))))
 
   ;; Concatenates (gen i) for i in [0, n).
-  (def- for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str)
+  (def for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str)
     (cat-lines (for-acc 0 n gen nil)))
 
   ;; Tail loop for for-n.
@@ -174,7 +177,7 @@
     (if (fx>= i n) (reverse acc) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
 
   ;; Register name %<pfx><i>.
-  (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+  (def rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
 
   ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
   (def moe-ptx-module-for ((arch str) (entries (list (list str)))) -> str
@@ -188,7 +191,7 @@
     (moe-ptx-module-for "sm_80" entries))
 
   ;; Declares slice (ptr + len) and u32 scalar PTX kernel parameters.
-  (def- decl-params ((ps (list any))) -> (list str)
+  (def decl-params ((ps (list any))) -> (list str)
     (if (null ps) nil
       (let ((k (car (car ps))) (n (cdr (car ps))))
         (cons (if (eq k 'u32)
@@ -197,7 +200,7 @@
               (decl-params (cdr ps))))))
 
   ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
-  (def- head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
+  (def head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
     (append
       (list (cat ".visible .entry " name "(" (string-join params ", ") ")")
             (cat ".maxntid " (str threads) ", 1, 1")
@@ -212,7 +215,7 @@
         (list (ins "mov.b16 %h15, 0")))))
 
   ;; Loads slice pointers into %rd1.. with element counts into %rd20.. and u32 scalars into %r80..
-  (def- load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str)
+  (def load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str)
     (if (null ps) nil
       (let ((k (car (car ps))) (n (cdr (car ps))))
         (if (eq k 'u32)
@@ -260,14 +263,14 @@
     (cond ((null done) nil) ((equal fs (car done)) t) (t (seen-p fs (cdr done)))))
 
   ;; Emits each distinct factor product once and checks every slice length needing it.
-  (def- need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
+  (def need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
     (cond ((null needs) nil)
           ((seen-p (cdr (car needs)) done) (need-lines (cdr needs) done))
           (t (let ((fs (cdr (car needs))))
                (append (product-lines fs) (cmp-lines fs needs) (need-lines (cdr needs) (cons fs done)))))))
 
   ;; Emits each extra bound check (whose last instruction sets %p29) or-ed into %p28.
-  (def- extra-lines ((xs (list (list str)))) -> (list str)
+  (def extra-lines ((xs (list (list str)))) -> (list str)
     (if (null xs) nil
       (append (map-ins (car xs)) (list (ins "or.pred %p28, %p28, %p29")) (extra-lines (cdr xs)))))
 
@@ -280,12 +283,12 @@
             (list (ins "@%p28 trap"))))
 
   ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
-  (def- addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
+  (def addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
     (list (ins (cat "mul.wide.u32 " out ", " idx ", " (str esz)))
           (ins (cat "add.u64 " out ", " out ", " base))))
 
   ;; Cached (.nc) scalar global load of element idx from base (dtype dt) into f32 dst (clobbers %rd32, %h0).
-  (def- ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
+  (def ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
     (append (addr "%rd32" base idx (if (eq dt 'f32) 4 2))
             (cond
               ((eq dt 'f32) (list (ins (cat "ld.global.nc.f32 " dst ", [%rd32]"))))
@@ -295,7 +298,7 @@
                        (ins (cat "cvt.f32.f16 " dst ", %h0")))))))
 
   ;; Stores f32 register src into element idx of global slice base (dtype dt; clobbers %rd33, %h1).
-  (def- st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str)
+  (def st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str)
     (append (addr "%rd33" base idx (if (eq dt 'f32) 4 2))
             (if (eq dt 'f32)
               (list (ins (cat "st.global.f32 [%rd33], " src)))
@@ -303,7 +306,7 @@
                     (ins "st.global.b16 [%rd33], %h1")))))
 
   ;; Unpacks one 16-bit pair register b32 into two f32 registers (clobbers %h0, %h1).
-  (def- unpack2 ((dt sym) (f0 str) (f1 str) (b32 str)) -> (list str)
+  (def unpack2 ((dt sym) (f0 str) (f1 str) (b32 str)) -> (list str)
     (if (eq dt 'bf16)
       (list (ins (cat "mov.b32 {%h0, %h1}, " b32))
             (ins (cat "mov.b32 " f0 ", {%h15, %h0}"))
@@ -313,13 +316,13 @@
             (ins (cat "cvt.f32.f16 " f1 ", %h1")))))
 
   ;; Packs two f32 registers into one 16-bit pair b32 register (clobbers %h2, %h3).
-  (def- pack2 ((dt sym) (dst str) (f0 str) (f1 str)) -> (list str)
+  (def pack2 ((dt sym) (dst str) (f0 str) (f1 str)) -> (list str)
     (list (ins (cat "cvt.rn." (str dt) ".f32 %h2, " f0))
           (ins (cat "cvt.rn." (str dt) ".f32 %h3, " f1))
           (ins (cat "mov.b32 " dst ", {%h2, %h3}"))))
 
   ;; Emits silu(g) * u into dst using f32 (clobbers %f44, %f45).
-  (def- silu-mul ((dst str) (g str) (u str)) -> (list str)
+  (def silu-mul ((dst str) (g str) (u str)) -> (list str)
     (list (ins (cat "neg.f32 %f44, " g))
           (ins "mul.rn.f32 %f44, %f44, 0f3FB8AA3B")
           (ins "ex2.approx.f32 %f44, %f44")

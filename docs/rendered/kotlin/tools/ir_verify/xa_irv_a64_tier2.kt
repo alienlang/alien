@@ -611,7 +611,12 @@ private fun xavT2CheckAirAbiBody(fnm: String, forms: Any?, fmap: Any?): Pair<Boo
                 abi == null -> {
                     return xavT2CheckAirAbiBody(fnm, forms.second, fmap)
                 }
-                !(pairp(abi) && xavListLen(abi) >= 3L && pairp(nth(1L, abi)) && pairp(nth(2L, abi))) -> {
+                !(pairp(abi) &&
+                    xavListLen(abi) == 3L &&
+                    pairp(nth(1L, abi)) &&
+                    xavAirId((nth(1L, abi)).first) == "params" &&
+                    pairp(nth(2L, abi)) &&
+                    xavAirId((nth(2L, abi)).first) == "rets") -> {
                     return Pair(null, fnm + ": malformed (abi ...) clause on call to " + cname)
                 }
                 !(xavT2ConvEqP(nth(0L, abi), fconv)) -> {
@@ -709,7 +714,16 @@ private fun xavT2ScanAirBody(arch: String, forms: Any?, acc: Any?, maxm: Long, b
             return xavT2ScanAirBody(arch, forms.second, acc, maxm, badTc)
         } else {
             val convs = if (pairp(abi)) nth(0L, abi) else null
-            val preps = if (pairp(abi) && pairp(abi.second) && pairp(nth(1L, abi))) (nth(1L, abi)).second else null
+            val preps = run {
+                if (pairp(abi) &&
+                    pairp(abi.second) &&
+                    pairp(nth(1L, abi)) &&
+                    xavAirId((nth(1L, abi)).first) == "params") {
+                    (nth(1L, abi)).second
+                } else {
+                    null
+                }
+            }
             val rc = xavT2RecomputeLayout(arch, convs, preps)
             val rows = rc.first
             val m = rc.second

@@ -11,7 +11,7 @@
           jsdomnode-attrs jsdomnode-children
           JS-MAX-TIMERS JS-MAX-TIMER-DELAY-MS
           TimerEntry make-timerentry timerentry-p timerentry-id timerentry-delay-ms timerentry-order timerentry-fn-idx
-          timer-clamp-delay timer-sort-queue
+          timer-clamp-delay timer-sort-queue timer-enqueue-ok?
           dom-to-entries query-dom-metered query-dom
           dom-classlist-op
           dataset-prop-to-attr dataset-attr-to-prop dataset-extract-map
@@ -44,7 +44,7 @@
   (import browser.cors :as cors)
   (import browser.verify_sec :as vs)
   (import browser.storage :as bstor)
-  (import browser.web_media :as wm)
+  (import browser.web_media_core :as wm)
 
   ;; Async network/timer/storage effect returned as data from pure JS VM to the tab driver.
   (struct JsEffect
@@ -98,6 +98,17 @@
   ;; Deterministically sort queued timers by (delay-ms asc, order asc).
   (def timer-sort-queue ((ts (list TimerEntry))) -> (list TimerEntry)
     (sort-timers-go ts nil))
+
+  ;; Validate `setTimeout` queue admission against `max-pending`, clamped delay [0, 60000], and Lean `sec-timer-queue-ok`.
+  (def timer-enqueue-ok? ((pend i64) (max-pending i64) (delay-raw f64) (fuel-rem i64)) -> (res/Result i64 str)
+    (let* ((max-t (cond ((fx< max-pending 0) 0) ((fx> max-pending (JS-MAX-TIMERS)) (JS-MAX-TIMERS)) (t max-pending)))
+           (delay (timer-clamp-delay delay-raw))
+           (fl (cond ((fx> fuel-rem 100000000) 100000000) ((fx< fuel-rem -100000000) -100000000) (t fuel-rem))))
+      (cond
+        ((fx<= max-t 0) (res/Err "ERR_LIMIT: setTimeout disabled (max_pending_timers = 0)"))
+        ((or (fx< pend 0) (fx>= pend max-t) (not (fx= (vs/sec-timer-queue-ok pend max-t delay fl) 1)))
+         (res/Err "ERR_LIMIT: setTimeout queue cap exceeded"))
+        (t (res/Ok delay)))))
 
   ;; --- Mediated DOM Query Projection (reusing js_dom_v10) ---
 

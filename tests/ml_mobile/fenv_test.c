@@ -59,23 +59,32 @@ typedef struct {
     uint32_t direct;
     int snan_status;
     uint64_t invalid_raised;
+    int snan256_status;
+    uint64_t invalid256_raised;
     uint32_t tiny, sub, round, tie;
-    int nonfinite, range;
+    int nonfinite, range, range256;
 } probe_out;
 
 static void run_probes(const ampk_tier *t, probe_out *o) {
-    float a[2], b[2], x[32];
-    uint8_t blk[AMPK_A8_32_BYTES];
+    float a[2], b[2], x[32], x256[256];
+    uint8_t blk[AMPK_A8_32_BYTES], blk256[AMPK_A8_256_BYTES];
     uint64_t status_in, c_before, s_before, c_after, s_after;
     ampk_fenv_read(&o->control_in, &status_in);
-    /* First probe: a signaling NaN block must fail without raising the invalid flag (Sections 5.2 and 5.4:
-     * no floating-point instruction touches an input before the finiteness check). */
+    /* First probe: signaling NaN in A8_32 and A8_256 must fail without raising the invalid flag. */
     for (int i = 0; i < 32; i++) x[i] = 1.0f;
     x[5] = ampk_bits_f32(v_snan_bits);
     ampk_fenv_read(&c_before, &s_before);
     o->snan_status = t->quant_a8_32(x, 32, blk);
     ampk_fenv_read(&c_after, &s_after);
     o->invalid_raised = (HX_INVALID_BITS(c_after, s_after) & ~HX_INVALID_BITS(c_before, s_before)) != 0;
+    for (int i = 0; i < 256; i++) x256[i] = 1.0f;
+    x256[173] = ampk_bits_f32(v_snan_bits);
+    ampk_fenv_read(&c_before, &s_before);
+    o->snan256_status = t->quant_a8_256(x256, 256, blk256);
+    ampk_fenv_read(&c_after, &s_after);
+    o->invalid256_raised = (HX_INVALID_BITS(c_after, s_after) & ~HX_INVALID_BITS(c_before, s_before)) != 0;
+    x256[173] = v_big;
+    o->range256 = t->quant_a8_256(x256, 256, blk256);
     a[0] = v_tiny[0];
     b[0] = v_tiny[1];
     o->tiny = ampk_f32_bits(t->dot_f32(a, b, 1));
@@ -142,6 +151,9 @@ static int run_case(const ampk_tier *t, const env_case *c) {
     bad += expect(c->label, "control inside", o.control_in, CONTRACT_CONTROL);
     bad += expect(c->label, "signaling NaN status", (uint64_t)o.snan_status, AMPK_ERR_NONFINITE);
     bad += expect(c->label, "invalid flag raised by a signaling NaN input", o.invalid_raised, 0);
+    bad += expect(c->label, "A8_256 signaling NaN status", (uint64_t)o.snan256_status, AMPK_ERR_NONFINITE);
+    bad += expect(c->label, "A8_256 invalid flag raised by a signaling NaN input", o.invalid256_raised, 0);
+    bad += expect(c->label, "A8_256 scale overflow status", (uint64_t)o.range256, AMPK_ERR_RANGE);
     bad += expect(c->label, "2^-126 * 0.5 (no flush)", o.tiny, 0x00400000u);
     bad += expect(c->label, "2^-127 * 2 (no denormals-are-zero)", o.sub, 0x00800000u);
     bad += expect(c->label, "2^-127 * 2 written in the bracketed work", o.direct, 0x00800000u);

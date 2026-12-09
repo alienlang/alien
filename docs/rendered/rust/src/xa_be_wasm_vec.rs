@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 21 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 38 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -352,6 +352,354 @@ pub fn xa_be_wasm_env_import_p(imps: Val, field: Val) -> Val {
         true
     } else {
         xa_be_wasm_env_import_p(tail(imps), field)
+    }
+}
+
+/// Scan one forward unresolved Wasm body for direct call/ref targets (`call`/`return_call`/`ref.func`/`tbr`) and
+/// data-label placeholders (`a32`/`a64`), returning `(cons targets refs)`.
+pub fn xa_be_wasm_scan_rec_body(xs: Val, oob_fidx: Val, tgs: Val, refs: Val) -> Val {
+    if xs.is_none() {
+        cons(tgs, refs)
+    } else if pairp(head(xs)) {
+        let h = head(head(xs));
+        if (al_eq(h, sym("a32")) || al_eq(h, sym("a64"))) {
+            xa_be_wasm_scan_rec_body(tail(xs), oob_fidx, tgs, cons(nth(1, head(xs)), refs))
+        } else if al_eq(h, sym("tbr")) {
+            xa_be_wasm_scan_rec_body(tail(xs), oob_fidx, cons(oob_fidx, tgs), refs)
+        } else {
+            xa_be_wasm_scan_rec_body(tail(xs), oob_fidx, tgs, refs)
+        }
+    } else if ((head(xs) == 16) || (head(xs) == 18) || (head(xs) == 210)) {
+        let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        xa_be_wasm_scan_rec_body(tail(r), oob_fidx, cons(head(r), tgs), refs)
+    } else {
+        xa_be_wasm_scan_rec_body(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), oob_fidx, tgs, refs)
+    }
+}
+
+/// Scan all pre-finished records starting at index `idx`, building `(cons callmap refmap)`.
+pub fn xa_be_wasm_scan_recs(recs: Val, idx: Val, oob_fidx: Val, cmap: Val, rmap: Val) -> Val {
+    if recs.is_none() {
+        cons(cmap, rmap)
+    } else {
+        let sr = xa_be_wasm_scan_rec_body(reverse(nth(4, head(recs))), oob_fidx, None, None);
+        xa_be_wasm_scan_recs(tail(recs), al_wrap((idx + 1)), oob_fidx, map_put(cmap, idx, head(sr)), map_put(rmap, idx, tail(sr)))
+    }
+}
+
+/// First non-label opcode in a forward data block, or -1 if none.
+// local
+fn xa_be_wasm_blk_first_op(ins: Val) -> Val {
+    if ins.is_none() {
+        -1
+    } else if (head(head(ins)) == 0) {
+        xa_be_wasm_blk_first_op(tail(ins))
+    } else {
+        head(head(ins))
+    }
+}
+
+/// Finalize one reversed data block with its leading align directives, enforcing align8 before quad/zero payloads.
+// local
+fn xa_be_wasm_finalize_blk(al_rev: Val, body_rev: Val) -> Val {
+    let body = reverse(body_rev);
+    let fop = xa_be_wasm_blk_first_op(body);
+    if pairp(al_rev) {
+        xa_append_fast(reverse(al_rev), body)
+    } else if ((fop == 46) || (fop == 47) || (fop == 49)) {
+        cons(vec![50], body)
+    } else {
+        body
+    }
+}
+
+/// Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
+/// Fails closed if any data payload appears without a preceding label.
+pub fn xa_be_wasm_split_data_blocks(ins: Val, al: Val, lbls: Val, body: Val, in_roots: Val, acc: Val) -> Val {
+    if ins.is_none() {
+        if (pairp(body) && lbls.is_none()) {
+            panic!("{}", "xa-be-wasm-split-data-blocks: unlabeled data item");
+        } else {
+            reverse((if pairp(lbls) { cons(vec![lbls, xa_be_wasm_finalize_blk(al, body)], acc) } else { acc }))
+        }
+    } else {
+        let x = head(ins);
+        let op = head(x);
+        if al_truthy(&(in_roots)) {
+            let lbls1 = (if (op == 0) { cons(nth(1, x), lbls) } else { lbls });
+            let body1 = cons(x, body);
+            if ((op == 0) && (nth(1, x) == "rt_static_roots_end")) {
+                xa_be_wasm_split_data_blocks(tail(ins), None, None, None, None, cons(vec![lbls1, xa_be_wasm_finalize_blk(al, body1)], acc))
+            } else {
+                xa_be_wasm_split_data_blocks(tail(ins), al, lbls1, body1, true, acc)
+            }
+        } else if ((op == 50) || (op == 51)) {
+            if pairp(body) {
+                if lbls.is_none() {
+                    panic!("{}", "xa-be-wasm-split-data-blocks: unlabeled data item");
+                } else {
+                    xa_be_wasm_split_data_blocks(tail(ins), vec![x], None, None, None, cons(vec![lbls, xa_be_wasm_finalize_blk(al, body)], acc))
+                }
+            } else {
+                xa_be_wasm_split_data_blocks(tail(ins), cons(x, al), lbls, body, None, acc)
+            }
+        } else if (op == 0) {
+            let nm = nth(1, x);
+            if (nm == "rt_static_roots_start") {
+                if (pairp(body) && lbls.is_none()) {
+                    panic!("{}", "xa-be-wasm-split-data-blocks: unlabeled data item");
+                } else {
+                    let acc1 = (if pairp(lbls) { cons(vec![lbls, xa_be_wasm_finalize_blk(al, body)], acc) } else { acc });
+                    xa_be_wasm_split_data_blocks(tail(ins), (if pairp(body) { None } else { al }), vec![nm], vec![x], true, acc1)
+                }
+            } else if (pairp(body) && (!(head(head(body)) == 0))) {
+                if lbls.is_none() {
+                    panic!("{}", "xa-be-wasm-split-data-blocks: unlabeled data item");
+                } else {
+                    xa_be_wasm_split_data_blocks(tail(ins), None, vec![nm], vec![x], None, cons(vec![lbls, xa_be_wasm_finalize_blk(al, body)], acc))
+                }
+            } else {
+                xa_be_wasm_split_data_blocks(tail(ins), al, cons(nm, lbls), cons(x, body), None, acc)
+            }
+        } else if lbls.is_none() {
+            panic!("{}", concat("xa-be-wasm-split-data-blocks: unlabeled data item op ", op.to_string()));
+        } else {
+            xa_be_wasm_split_data_blocks(tail(ins), al, lbls, cons(x, body), None, acc)
+        }
+    }
+}
+
+/// True when any label in `lbls` is present in `ref`.
+// local
+fn xa_be_wasm_blk_live_p(lbls: Val, ref_: Val) -> Val {
+    if lbls.is_none() {
+        None
+    } else if (!ref_.get(head(lbls)).is_none()) {
+        true
+    } else {
+        xa_be_wasm_blk_live_p(tail(lbls), ref_)
+    }
+}
+
+/// Collect quad-label references from every block in `blks` that is currently live in `ref`.
+// local
+fn xa_be_wasm_filter_blks_refs(blks: Val, ref_: Val) -> Val {
+    if blks.is_none() {
+        ref_
+    } else {
+        let b = head(blks);
+        xa_be_wasm_filter_blks_refs(tail(blks), if al_truthy(&(xa_be_wasm_blk_live_p(head(b), ref_))) {
+            xa_be_wasm_collect_data_refs(nth(1, b), ref_)
+        } else {
+            ref_
+        })
+    }
+}
+
+/// Flatten instructions of all live blocks in `blks` in original emission order.
+pub fn xa_be_wasm_flatten_live_blks(blks: Val, ref_: Val, acc: Val) -> Val {
+    if blks.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(blks);
+        xa_be_wasm_flatten_live_blks(tail(blks), ref_, if al_truthy(&(xa_be_wasm_blk_live_p(head(b), ref_))) {
+            xa_rev_prepend(nth(1, b), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Insert every string in `xs` into label-set map `m`.
+// local
+fn xa_be_wasm_put_lbls(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        xa_be_wasm_put_lbls(tail(xs), map_put(m, head(xs), true))
+    }
+}
+
+/// Add all data-label references of reachable function indices `ks` from `rmap` into `ref`.
+// local
+fn xa_be_wasm_add_fidx_refs(ks: Val, rmap: Val, ref_: Val) -> Val {
+    if ks.is_none() {
+        ref_
+    } else {
+        xa_be_wasm_add_fidx_refs(tail(ks), rmap, xa_be_wasm_put_lbls(rmap.get(head(ks)), ref_))
+    }
+}
+
+/// Compute least-fixpoint data reachability across `rt-blks`, `raw-blks`, `fnclos`, and `strs`.
+// local
+fn xa_be_wasm_data_fix(mod_: Val, funord: Val, strord: Val, rt_blks: Val, raw_blks: Val, ref_: Val) -> Val {
+    let ref1 = xa_be_wasm_filter_blks_refs(rt_blks, ref_);
+    let ref2 = xa_be_wasm_filter_blks_refs(raw_blks, ref1);
+    let used_clos = xa_be_wasm_used_fnclos(funord, mod_, ref2, None);
+    let used_strs = xa_be_wasm_used_strs(strord, mod_, ref2, None);
+    let ref3 = xa_be_wasm_collect_data_refs(
+        xa_norm_insts(reverse(xa_emit_data_fnclos(used_clos, mod_, None))),
+        ref2
+    );
+    let ref4 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(xa_emit_data_strs(used_strs, mod_, None))), ref3);
+    if (ref4.len() > ref_.len()) {
+        xa_be_wasm_data_fix(mod_, funord, strord, rt_blks, raw_blks, ref4)
+    } else {
+        vec![ref4, used_strs, used_clos]
+    }
+}
+
+/// Scan closure-thunk bodies for any newly reached code labels in `ks`, collecting new call targets and data refs.
+// local
+fn xa_be_wasm_scan_code_thunks(ks: Val, mc3: Val, oob_fidx: Val, seen_th: Val, tgs: Val, refs: Val) -> Val {
+    if ks.is_none() {
+        vec![seen_th, tgs, refs]
+    } else {
+        let fnm = xa_be_wasm_code_lbl_name(head(ks), mc3);
+        if (fnm.is_none() || (!seen_th.get(fnm).is_none())) {
+            xa_be_wasm_scan_code_thunks(tail(ks), mc3, oob_fidx, seen_th, tgs, refs)
+        } else {
+            let sr = xa_be_wasm_scan_rec_body(reverse(xa_be_wasm_thunk_body(fnm, mc3)), oob_fidx, tgs, refs);
+            xa_be_wasm_scan_code_thunks(tail(ks), mc3, oob_fidx, map_put(seen_th, fnm, true), head(sr), tail(sr))
+        }
+    }
+}
+
+/// Scan pre-allocated dynamic-closure thunks in `ord` for initial call targets and data refs.
+// local
+fn xa_be_wasm_scan_dyn_thunks(ord: Val, mc3: Val, oob_fidx: Val, seen_th: Val, tgs: Val, refs: Val) -> Val {
+    if ord.is_none() {
+        vec![seen_th, tgs, refs]
+    } else {
+        let fnm = head(ord);
+        if (!seen_th.get(fnm).is_none()) {
+            xa_be_wasm_scan_dyn_thunks(tail(ord), mc3, oob_fidx, seen_th, tgs, refs)
+        } else {
+            let sr = xa_be_wasm_scan_rec_body(reverse(xa_be_wasm_thunk_body(fnm, mc3)), oob_fidx, tgs, refs);
+            xa_be_wasm_scan_dyn_thunks(tail(ord), mc3, oob_fidx, map_put(seen_th, fnm, true), head(sr), tail(sr))
+        }
+    }
+}
+
+/// Filter `tgs` to function indices not yet present in `seen`.
+// local
+fn xa_be_wasm_unseen_tgs(tgs: Val, seen: Val, acc: Val) -> Val {
+    if tgs.is_none() {
+        acc
+    } else if (!seen.get(head(tgs)).is_none()) {
+        xa_be_wasm_unseen_tgs(tail(tgs), seen, acc)
+    } else {
+        xa_be_wasm_unseen_tgs(tail(tgs), seen, cons(head(tgs), acc))
+    }
+}
+
+/// Iterate joint function + data + closure-thunk reachability to a fixed point.
+// local
+fn xa_be_wasm_joint_loop(roots: Val, seen: Val, seen_th: Val, ref_: Val, cmap: Val, rmap: Val, mod_: Val, funord: Val, strord: Val, rt_blks: Val, raw_blks: Val, mc3: Val, oob_fidx: Val) -> Val {
+    let seen1 = xa_obj_wasm_pp_reach(roots, cmap, seen);
+    let ref1 = xa_be_wasm_add_fidx_refs(map_keys(seen1), rmap, ref_);
+    let df = xa_be_wasm_data_fix(mod_, funord, strord, rt_blks, raw_blks, ref1);
+    let ref2 = nth(0, df);
+    let tr = xa_be_wasm_scan_code_thunks(map_keys(ref2), mc3, oob_fidx, seen_th, None, None);
+    let seen_th2 = nth(0, tr);
+    let new_tgs = xa_be_wasm_unseen_tgs(nth(1, tr), seen1, None);
+    let ref3 = xa_be_wasm_put_lbls(nth(2, tr), ref2);
+    if (pairp(new_tgs) || (ref3.len() > ref2.len())) {
+        xa_be_wasm_joint_loop(new_tgs, seen1, seen_th2, ref3, cmap, rmap, mod_, funord, strord, rt_blks, raw_blks, mc3, oob_fidx)
+    } else {
+        vec![seen1, ref3, nth(1, df), nth(2, df)]
+    }
+}
+
+/// Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
+/// Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+pub fn xa_be_wasm_layout_data_shaken(pre_recs: Val, nimp: Val, export_fidxs: Val, bclo_refs: Val, mc3: Val) -> Val {
+    let mod_ = mc3.get("cmod");
+    let oob_fidx = xa_be_wasm_fidx("rt_wasm_oob_trap", mc3);
+    let sr = xa_be_wasm_scan_recs(pre_recs, nimp, oob_fidx, HashMap::new(), HashMap::new());
+    let dt = xa_be_wasm_scan_dyn_thunks(mc3.get("thunk-ord"), mc3, oob_fidx, HashMap::new(), export_fidxs, None);
+    let rt_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(bclo_refs)), None, None, None, None, None);
+    let owndata = xa_be_wasm_own_data();
+    let rbigs = reverse(xa_cmod_xcmbigord(mod_));
+    let rsyms = reverse(xa_cmod_xcmsymord(mod_));
+    let d7 = {
+        let __th_1 = xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start"));
+        let __th_2 = xa_emit_data_bigslots(rbigs, mod_, __th_1);
+        let __th_3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod_)), mod_, __th_2);
+        let __th_4 = xa_emit_data_symslots(rsyms, mod_, __th_3);
+        let __th_5 = xa_asm_lbl("xa_const_globals_end", __th_4);
+        let __th_6 = xa_asm_lbl("xa_mut_globals_start", __th_5);
+        let __th_7 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, __th_6);
+        let __th_8 = xa_asm_lbl("xa_mut_globals_end", __th_7);
+        let __th_9 = xa_asm_lbl("xa_user_globals_end", __th_8);
+        let __th_10 = xa_emit_data_symstrs(rsyms, mod_, __th_9);
+        xa_emit_data_bigstrs(rbigs, mod_, __th_10)
+    };
+    let tail_rev = {
+        let __th_1 = xa_asm(None, label("xa_exports_table"));
+        let __th_2 = xa_emit_data_exports_body(xa_export_names_for(mod_), mod_, __th_1);
+        let __th_3 = xa_emit_exports_term_onto(__th_2);
+        xa_emit_data_prof_table(mod_, __th_3)
+    };
+    let raw_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod_))), None, None, None, None, None);
+    let base_ref = {
+        let __th_1 = map_put(map_put(map_put(HashMap::new(), "rt_static_roots_start", true), "rt_str_empty", true), "rt_semi_size", true);
+        let __th_2 = xa_be_wasm_put_lbls(nth(2, dt), __th_1);
+        let __th_3 = xa_be_wasm_collect_data_refs(owndata, __th_2);
+        let __th_4 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(d7)), __th_3);
+        xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(tail_rev)), __th_4)
+    };
+    let jf = xa_be_wasm_joint_loop(nth(1, dt), HashMap::new(), nth(0, dt), base_ref, head(sr), tail(sr), mod_, xa_cmod_xcmfunord(mod_), reverse(xa_cmod_xcmstrord(mod_)), rt_blks, raw_blks, mc3, oob_fidx);
+    let live_seen = nth(0, jf);
+    let ref_final = nth(1, jf);
+    let rtdata = xa_be_wasm_flatten_live_blks(rt_blks, ref_final, None);
+    let raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, None);
+    let udata = {
+        let __th_1 = d7;
+        let __th_2 = xa_emit_data_strs(nth(2, jf), mod_, __th_1);
+        let __th_3 = xa_rev_prepend(raw_kept, __th_2);
+        let __th_4 = xa_emit_data_fnclos(nth(3, jf), mod_, __th_3);
+        let __th_5 = xa_rev_prepend(reverse(tail_rev), __th_4);
+        let __th_6 = reverse(__th_5);
+        xa_norm_insts(__th_6)
+    };
+    let data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
+    let base = xa_be_wasm_data_base(mc3);
+    let p1 = xa_be_wasm_data_pass1(data_all, base, HashMap::new());
+    let ffi_base = xa_be_wasm_align(head(p1), 65536);
+    let ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3));
+    let mmap_base = ffi_limit;
+    let amap = {
+        let __th_1 = tail(p1);
+        let __th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(mc3), __th_1);
+        let __th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2);
+        let __th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3);
+        xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, __th_4)
+    };
+    let p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None);
+    let segs = xa_be_wasm_segments(reverse(head(p2)), base);
+    vec![segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2), live_seen]
+}
+
+/// Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
+pub fn xa_be_wasm_finish_funcs_live(recs: Val, idx: Val, thunk_base: Val, live_seen: Val, amap: Val, mc: Val, acc: Val, names: Val) -> Val {
+    if recs.is_none() {
+        vec![reverse(acc), mc, reverse(names)]
+    } else {
+        let r = head(recs);
+        if ((idx < thunk_base) && live_seen.get(idx).is_none()) {
+            xa_be_wasm_finish_funcs_live(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, amap, mc, cons(vec![0, None, None, None, None], acc), cons(nth(0, r), names))
+        } else {
+            let tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc);
+            let pp = xa_obj_wasm_pp_body(
+                xa_be_wasm_resolve_body(nth(4, r), amap, None),
+                xa_obj_wasm_len(nth(1, r)),
+                nth(3, r),
+                nth(2, r),
+                xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
+            );
+            xa_be_wasm_finish_funcs_live(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, amap, tail(tr), cons(vec![head(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)], acc), cons(nth(0, r), names))
+        }
     }
 }
 

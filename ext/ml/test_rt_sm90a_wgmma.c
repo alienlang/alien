@@ -829,10 +829,111 @@ static void run_mock_arch_scenario(const char *mock_cuda_path, const char *cc_ma
            label, expect_90a ? 1 : 0);
 }
 
+/* Regression: Softmax NaN scores must propagate NaN to LSE (never mask as -INFINITY). */
+static void test_cpu_jagged_attn_nan_lse(RtFfiState *st) {
+    uint16_t q[64], k[64], v[64], o[64];
+    for (int i = 0; i < 64; ++i) {
+        q[i] = 0x3f80u;
+        k[i] = 0x3f80u;
+        v[i] = 0x3f80u;
+        o[i] = 0u;
+    }
+    q[0] = 0x7fc0u; /* BF16 qNaN */
+    int32_t cu[2] = { 0, 1 };
+    float lse[1] = { 0.0f };
+    uint64_t hq = up_buf(st, RT_FFI_BF16, q, 64);
+    uint64_t hk = up_buf(st, RT_FFI_BF16, k, 64);
+    uint64_t hv = up_buf(st, RT_FFI_BF16, v, 64);
+    uint64_t hcu = up_buf(st, RT_FFI_I32, cu, 2);
+    uint64_t ho = up_buf(st, RT_FFI_BF16, o, 64);
+    uint64_t hlse = up_buf(st, RT_FFI_F32, lse, 1);
+
+    RtFfiWgmmaJaggedAttnDesc d;
+    memset(&d, 0, sizeof(d));
+    d.q_h = hq; d.k_h = hk; d.v_h = hv;
+    d.cu_q_h = hcu; d.cu_k_h = hcu; d.out_h = ho; d.lse_h = hlse;
+    d.B = 1; d.total_q = 1; d.total_k = 1; d.max_q = 1;
+    d.H = 1; d.H_kv = 1; d.head_dim = 64;
+    d.mode = RT_FFI_WGMMA_ATTN_SOFTMAX_FULL;
+    d.eff_scale = 0.125f; d.out_scale = 1.0f;
+    CHECK(alien_ml_ffi_wgmma_jagged_attn_fwd(st, &d) == RT_FFI_OK);
+    dl_buf(st, hlse, lse, sizeof(lse));
+    CHECK(isnan(lse[0]));
+
+    CHECK(alien_ml_ffi_free(st, hq) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hk) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hv) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hcu) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, ho) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hlse) == RT_FFI_OK);
+}
+
+/* Regression: destroying a session with live captured WGMMA CUDA Graphs must destroy
+ * graphs (cuGraphExecDestroy) BEFORE unloading PTX modules (cuModuleUnload). */
+static void test_mock_live_graph_teardown_order(const char *mock_cuda_path) {
+    char cu_log[256];
+    snprintf(cu_log, sizeof(cu_log), "/tmp/test_wgmma_teardown_%ld.log", (long)getpid());
+    unlink(cu_log);
+    setenv("ALIEN_ML_ALLOW_MOCK", "1", 1);
+    setenv("ALIEN_ML_CUDA_LIB", mock_cuda_path, 1);
+    setenv("ALIEN_ML_MOCK_CC_MAJOR", "8", 1);
+    setenv("ALIEN_ML_MOCK_CC_MINOR", "0", 1);
+    unsetenv("ALIEN_ML_ENABLE_SM90A_WGMMA");
+
+    RtFfiState *st = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    CHECK(st != NULL);
+    CHECK(alien_ml_ffi_wgmma_prepare(st) == RT_FFI_OK);
+    uint64_t hq = up_zeros(st, RT_FFI_BF16, 64, 2);
+    uint64_t hk = up_zeros(st, RT_FFI_BF16, 64, 2);
+    uint64_t hv = up_zeros(st, RT_FFI_BF16, 64, 2);
+    uint64_t ho = up_zeros(st, RT_FFI_BF16, 64, 2);
+    int32_t cu[2] = { 0, 1 };
+    uint64_t hcu = up_buf(st, RT_FFI_I32, cu, 2);
+
+    RtFfiWgmmaJaggedAttnDesc ad;
+    memset(&ad, 0, sizeof(ad));
+    ad.q_h = hq; ad.k_h = hk; ad.v_h = hv;
+    ad.cu_q_h = hcu; ad.cu_k_h = hcu; ad.out_h = ho;
+    ad.B = 1; ad.total_q = 1; ad.total_k = 1; ad.max_q = 1;
+    ad.H = 1; ad.H_kv = 1; ad.head_dim = 64;
+    ad.mode = RT_FFI_WGMMA_ATTN_SOFTMAX_FULL;
+    ad.eff_scale = 0.125f; ad.out_scale = 1.0f;
+
+    CHECK(alien_ml_ffi_cgraph_begin(st) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_wgmma_jagged_attn_fwd(st, &ad) == RT_FFI_OK);
+    int32_t gid = -1;
+    CHECK(alien_ml_ffi_cgraph_end(st, &gid) == RT_FFI_OK && gid >= 0);
+
+    /* Intentionally destroy session without calling alien_ml_ffi_cgraph_free first. */
+    setenv("ALIEN_ML_MOCK_CUDA_LOG", cu_log, 1);
+    CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
+    unsetenv("ALIEN_ML_MOCK_CUDA_LOG");
+
+    FILE *f = fopen(cu_log, "r");
+    CHECK(f != NULL);
+    int first_unload = -1, last_gdest = -1, idx = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        idx++;
+        if (strstr(line, "cuModuleUnload") && first_unload < 0) first_unload = idx;
+        if (strstr(line, "cuGraphExecDestroy")) last_gdest = idx;
+    }
+    fclose(f);
+    unlink(cu_log);
+    CHECK(last_gdest > 0 && first_unload > 0 && last_gdest < first_unload);
+
+    unsetenv("ALIEN_ML_MOCK_CC_MAJOR");
+    unsetenv("ALIEN_ML_MOCK_CC_MINOR");
+    unsetenv("ALIEN_ML_CUDA_LIB");
+    unsetenv("ALIEN_ML_ALLOW_MOCK");
+    printf("[PASS] Mock CUDA live-graph teardown destroys graphs before unloading WGMMA modules\n");
+}
+
 int main(int argc, char **argv) {
     RtFfiState *st = alien_ml_ffi_create("cpu", 2);
     CHECK(st != NULL);
     test_cpu_jagged_attn(st);
+    test_cpu_jagged_attn_nan_lse(st);
     test_cpu_grouped_gemm(st);
     test_validation_errors(st);
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
@@ -843,6 +944,7 @@ int main(int argc, char **argv) {
         run_mock_arch_scenario(argv[1], "10", "0", "1", false, "cc=10.0 Blackwell -> sm_89 fallback (never sm_90a)");
         run_mock_arch_scenario(argv[1], "9", "0", NULL, false, "cc=9.0 Hopper default -> sm_89 fallback");
         run_mock_arch_scenario(argv[1], "9", "0", "1",  true,  "cc=9.0 Hopper + ENABLE_SM90A=1 -> sm_90a WGMMA+TMA");
+        test_mock_live_graph_teardown_order(argv[1]);
     } else {
         printf("[SKIP] Mock CUDA WGMMA checks: no mock_libcuda.so argument provided\n");
     }

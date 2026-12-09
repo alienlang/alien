@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1195,6 +1195,54 @@ template <typename V = AlVal>
         return nullptr;
       }()) ||
       xav_amir_rt_data_global_p(al_narrow<std::string>(lbl), c3));
+  }
+}
+
+/// True when x86-64 MIR opcode `op` is a D4a privileged ISA instruction (`in`/`out` 227..232, `rdmsr`/`wrmsr` 233..234, `hlt` 237).
+// local
+[[nodiscard]] bool xav_amir_d4a_priv_op_p(int64_t op) {
+  return (((op >= int64_t{227}) && (op <= int64_t{234})) || (op == int64_t{237}));
+}
+
+/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+// local
+[[nodiscard]] std::optional<std::string> xav_amir_unpriv_d4a_insts(auto insts, std::string fn_name, int64_t idx) {
+  if (al_is_null(insts)) {
+    return std::nullopt;
+  } else {
+    const auto ins = al_head(insts);
+    if (al_is_pair(ins) &&
+      al_truthy(fixnump(al_head(ins))) &&
+      xav_amir_d4a_priv_op_p(al_head(ins))) {
+      return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", al_str(al_head(ins)));
+    } else {
+      return xav_amir_unpriv_d4a_insts(al_tail(insts), fn_name, al_fx_add(idx, int64_t{1}));
+    }
+  }
+}
+
+/// Reject any D4a privileged ISA opcode (`227..234`, `237`) across all MIR entries of an unprivileged AIR-bound dump.
+[[nodiscard]] std::optional<std::string> xav_amir_check_unpriv_d4a_fns(auto mir_fns) {
+  if (al_is_null(mir_fns)) {
+    return std::nullopt;
+  } else {
+    const auto fe = al_head(mir_fns);
+    const auto e = [&]() -> AlVal {
+      if (al_is_pair(fe) && (xav_list_len(fe) >= int64_t{5}) && al_is_pair(al_nth(int64_t{4}, fe))) {
+        return xav_amir_unpriv_d4a_insts(
+          al_nth(int64_t{4}, fe),
+          al_str(al_nth(int64_t{0}, fe)),
+          int64_t{0}
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    if (!al_is_null(e)) {
+      return e;
+    } else {
+      return xav_amir_check_unpriv_d4a_fns(al_tail(mir_fns));
+    }
   }
 }
 

@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="light dark" />
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
-  <title>AlienBrowser V11 (Lean Split WebAssembly)</title>
-  <link rel="preload" href="./alien_browser_web.wasm?v=11.0" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=11.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf?v=11.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf?v=11.0" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css?v=11.0" />
+  <title>AlienBrowser V12 (Lean Split WebAssembly)</title>
+  <link rel="preload" href="./alien_browser_web.wasm?v=12.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=12.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=12.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=12.0" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=12.0" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
@@ -37,26 +37,13 @@
         <svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
       </span>
       <input id="url-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off" autocorrect="off"
-             enterkeyhint="go" aria-label="Address" placeholder="Search or type a URL (example.com, aml://home)"
-             list="url-suggest" />
-      <datalist id="url-suggest">
-        <option value="aml://home"></option>
-        <option value="about:pdf"></option>
-        <option value="about:audio"></option>
-        <option value="aml://html-js-demo"></option>
-        <option value="aml://aml-demo"></option>
-        <option value="example.com"></option>
-        <option value="info.cern.ch"></option>
-        <option value="lite.cnn.com"></option>
-        <option value="text.npr.org"></option>
-        <option value="motherfuckingwebsite.com"></option>
-        <option value="news.ycombinator.com"></option>
-        <option value="en.wikipedia.org/wiki/WebAssembly"></option>
-      </datalist>
+             enterkeyhint="go" aria-label="Address" aria-autocomplete="list" aria-controls="omni-drop"
+             aria-expanded="false" placeholder="Search or type a URL (example.com, aml://home)" />
       <span id="url-spinner" class="spinner" aria-hidden="true"></span>
+      <div id="omni-drop" class="omni-drop" role="listbox" aria-label="Omnibox suggestions" hidden></div>
     </form>
 
-    <button id="shield-badge" class="shield" type="button" title="AlienOS V11 Shield: 408 Lean 4 Proofs, 655 Security Assertions, ADML v1 WAL, Lean Split Wasm32">V11 &middot; 408 Proofs</button>
+    <button id="shield-badge" class="shield" type="button" title="AlienOS V12 Shield: 444 Lean 4 Proofs, 731 Security Assertions, ANET-5, BM25 Omnibox, ADML v1 WAL, Lean Split Wasm32">V12 &middot; 444 Proofs</button>
     <span id="speed-badge" class="speed" title="Last frame time inside Lean Split Wasm32">Lean Wasm32</span>
 
     <div class="tools">
@@ -170,6 +157,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=11.0"></script>
+  <script type="module" src="browser_demo.mjs?v=12.0"></script>
 </body>
 </html>

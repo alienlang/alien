@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2706,7 +2706,7 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod0 = xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid));
+  const mod0 = xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP());
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
   const _ffi = xaFfiValidateMod(mod1a);
@@ -2813,11 +2813,12 @@ export function xaCompileXao7A64Core(forms0: unknown, objid: unknown, extalist: 
 }
 
 /** Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`. */
+/** @caps (!io !try) */
 export function xaCompileRtXaoA64Fmt(xao7P: unknown): unknown {
   const rtPr = xaAirRtFullModAndLblMap("aarch64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
-  const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
+  const cmod0 = xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP());
   const rtRes = xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, null, true, null, null);
   const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
   const rtIrs = nth(0n, rtPl);
@@ -2853,11 +2854,13 @@ export function xaCompileRtXaoA64Fmt(xao7P: unknown): unknown {
 }
 
 /** Compile the AArch64 runtime into `XAO1` text format. */
+/** @caps (!io !try) */
 export function xaCompileRtXaoA64(): unknown {
   return xaCompileRtXaoA64Fmt(null);
 }
 
 /** Compile the AArch64 runtime into `XAO7` binary format. */
+/** @caps (!io !try) */
 export function xaCompileRtXao7A64(): unknown {
   return xaCompileRtXaoA64Fmt(true);
 }
@@ -2932,18 +2935,25 @@ export function xaXaoFpContractKey(mode: unknown): unknown {
   }
 }
 
+/** Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`. */
+/** @caps (!io !try) */
+export function xaXaoCmodFpContractMode(cmod: unknown, mode: unknown): unknown {
+  const eff = (stringp(mode) ? mode : xaCliFpContract());
+  const k = xaXaoFpContractKey(eff);
+  if (al_equal(k, "")) {
+    return cmod;
+  } else {
+    return xaCmodSetCflags(cmod, xaXaoCflagsPut11(xaCmodCflags(cmod), 0n, k, null));
+  }
+}
+
 /**
  * XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
  * xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
  */
 /** @caps (!io !try) */
 export function xaXaoCmodFpContract(cmod: unknown): unknown {
-  const k = xaXaoFpContractKey(xaCliFpContract());
-  if (al_equal(k, "")) {
-    return cmod;
-  } else {
-    return xaCmodSetCflags(cmod, xaXaoCflagsPut11(xaCmodCflags(cmod), 0n, k, null));
-  }
+  return xaXaoCmodFpContractMode(cmod, null);
 }
 
 /** Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped). */

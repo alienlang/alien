@@ -247,7 +247,7 @@
              (cons (list "--target" "aarch64-apple-darwin" "--acr" "--acr-coop" "--out-obj" o "--file" src)
                "--acr-coop and --acr-rt-qos are not supported for aarch64-apple-darwin ACR objects")
              (cons (list "--target" "aarch64-apple-ios" "--acr" "--minos" "17.0" "--out-obj" o "--file" src)
-               "supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size, --strict-types and -O2")
+               "supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size, --strict-types, --strict-c-abi and -O2")
              (cons (list "--target" "x86-64-linux" "--acr" "--lib" "--file" src)
                "--acr on x86-64-linux builds an ELF64 object: use --out-obj")
              (cons (list "--target" "aarch64-apple-darwin" "--jit-aln" src) "--jit-aln is not supported on aarch64-apple-darwin")

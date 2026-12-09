@@ -2965,7 +2965,9 @@
          (e1 (cdr fm-res))
          (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) e1))
          (e2 (xa-air-wproof-verify-mod funcs (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b)))
-         (errs (reverse e2)))
+         (abi-err (xa-air-w13b-verify-abi-mod mod))
+         (e3 (if (null abi-err) e2 (cons (cat "[AIR verify] " (cat (str (xa-air-mod-name mod)) (cat ": " abi-err))) e2)))
+         (errs (reverse e3)))
     (list (null errs) errs)))
 
 ;; Public entry point verifying an unprivileged air-mod record.

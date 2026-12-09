@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 52 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1501,6 +1501,7 @@ def xac_print_help() -> int:
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+    print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
     xac_print_help_wasm()
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
@@ -2199,6 +2200,8 @@ def xac_bool_flag_key(a: str) -> Any:
         return "no-typecheck"
     elif al_equal(a, "--strict-types"):
         return "strict-types"
+    elif al_equal(a, "--strict-c-abi"):
+        return "strict-c-abi"
     elif al_equal(a, "--acr-coop"):
         return "acr-coop"
     elif al_equal(a, "--acr-rt-qos"):
@@ -2324,6 +2327,18 @@ def xac_str_flag_key(a: str) -> Any:
     else:
         return None
 
+# Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+def xac_take_wasm_pages(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, ("missing value for " + flag + " (expected integer 1..65536)"))
+    else:
+        raw = head(rest)
+        n = xac_parse_uint(raw)
+        if ((not (n is None)) and (n >= 1) and (n <= 65536)):
+            return xac_parse_args_loop(tail(rest), map_put(opts, key, str(n)))
+        else:
+            return cons(None, (flag + " expects a page count from 1 to 65536, got: " + raw))
+
 # Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 # local
 def xac_uint_flag_key(a: str) -> Any:
@@ -2337,10 +2352,6 @@ def xac_uint_flag_key(a: str) -> Any:
         return "workers"
     elif al_equal(a, "--bench"):
         return "bench"
-    elif al_equal(a, "--wasm-min-pages"):
-        return "wasm-min-pages"
-    elif al_equal(a, "--wasm-max-pages"):
-        return "wasm-max-pages"
     else:
         return None
 
@@ -2380,6 +2391,10 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_set_acr_workers(al_sub(a, 14, al_len(a)), rest, opts)
         elif al_equal(a, "--target"):
             return xac_take_target(rest, opts)
+        elif al_equal(a, "--wasm-min-pages"):
+            return xac_take_wasm_pages(a, rest, opts, "wasm-min-pages")
+        elif al_equal(a, "--wasm-max-pages"):
+            return xac_take_wasm_pages(a, rest, opts, "wasm-max-pages")
         elif al_equal(a, "--a64-lse"):
             return xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
         elif al_equal(a, "--no-a64-lse"):
