@@ -1036,7 +1036,7 @@
   ;; Grid-stride over 16-byte vectors, U vectors in flight per input per trip. bar's stride is a multiple of the
   ;; row's cols / 8 vectors, so each thread keeps one column vector and its bias in registers for every row.
   (def- pk-ew-ptx ((op sym) (act sym) (dt sym)) -> (list str)
-    (let* ((u (pk-ew-unroll op)) (ams (eq op 'ams)) (nin (if ams 3 2))
+    (let* ((u (pk-ew-unroll op)) (ams (eq op 'ams)) (hoist (and (not ams) (fx= u 1))) (nin (if ams 3 2))
            (ps (if ams (list (cons 'r "a") (cons 'r "b") (cons 'r "c") (cons 'w "out") (cons 'u32 "n"))
                  (list (cons 'r "x") (cons 'r "res") (cons 'r "bias") (cons 'w "out") (cons 'u32 "rows") (cons 'u32 "cols"))))
            (outp "%rd4"))
@@ -1049,10 +1049,22 @@
                 (list (pi "shr.u32 %r7, %r101, 3") (pi "mul.lo.u32 %r6, %r100, %r7")))
               (pk-ew-guard ams)
               (list (pi "@%p29 bra L_scalar"))
-              (if ams nil (list (pi "rem.u32 %r30, %r4, %r7") (pi "rem.u32 %r34, %r5, %r7")))
+              (cond
+                (ams nil)
+                (hoist (list (pi "rem.u32 %r30, %r4, %r7") (pi "rem.u32 %r34, %r5, %r7")
+                             (pi "setp.eq.u32 %p16, %r34, 0")
+                             (pi "setp.lt.u32 %p1, %r4, %r6")
+                             (pi "@!%p16 bra L_top")))
+                (t (list (pi "rem.u32 %r30, %r4, %r7") (pi "rem.u32 %r34, %r5, %r7"))))
+              (if hoist (pk-bar-bias dt 0) nil)
               (list "L_top:" (pi "setp.ge.u32 %p0, %r4, %r6") (pi (if ams "@%p0 bra L_tail" "@%p0 bra L_done")))
               (for-n u (lambda ((k i64)) -> (list str) (pk-ew-load nin k)))
-              (if ams nil (for-n u (lambda ((k i64)) -> (list str) (pk-bar-bias dt k))))
+              (cond
+                (ams nil)
+                (hoist (append (list (pi "@%p16 bra L_bar_st"))
+                               (pk-bar-bias dt 0)
+                               (list "L_bar_st:")))
+                (t (for-n u (lambda ((k i64)) -> (list str) (pk-bar-bias dt k)))))
               (for-n u (lambda ((k i64)) -> (list str) (pk-ew-store op act dt nin outp k)))
               (if ams nil
                 (list (pi (cat "add.u32 %r30, " (rg "r" (fx+ 29 u)) ", %r34"))
@@ -1303,11 +1315,11 @@
   ;; Stage 1 block: 256 threads = 16 row lanes x 16 column vectors.
   (def pk-sr-block () -> (list i64) '(256 1 1))
 
-  ;; Split count S of a split-row reduction: about 216 (colsum, u=8) or 324 (dwdb, u=4) Stage 1 CTAs
-  ;; (A100 optimum for [65536, 384] bf16), at least 16 rows per split, at most 1024 splits.
+  ;; Split count S of a split-row reduction: about 432 (colsum, u=8) or 324 (dwdb, u=4) Stage 1 CTAs,
+  ;; at least 16 rows per split, at most 1024 splits.
   (def pk-sr-splits ((op sym) (rows i64) (cols i64)) -> i64
     (let* ((gx (ceil-div (fx/ cols 8) (pk-sr-vc)))
-           (want (ceil-div (if (eq op 'colsum) 216 324) (if (fx< gx 1) 1 gx)))
+           (want (ceil-div (if (eq op 'colsum) 432 324) (if (fx< gx 1) 1 gx)))
            (cap (ceil-div rows 16))
            (s0 (cond ((fx> want cap) cap) ((fx> want 1024) 1024) (t want)))
            (s1 (if (fx< s0 1) 1 s0))
@@ -1331,7 +1343,7 @@
   (def pk-sr-s2-block () -> (list i64) (list (fx* 32 (pk-s2-lanes)) 1 1))
 
   ;; PTX module text of a split-row Stage 1 kernel ('colsum or 'dwdb) for 16-bit dt.
-  ;; colsum uses u=8 (8 rows of 128-bit loads in flight, 40 regs); dwdb uses u=4 to keep 0 spills.
+  ;; colsum uses u=8 (8 rows of 128-bit loads in flight); dwdb uses u=4 to keep 0 spills.
   (def pk-sr-s1-module ((op sym) (dt sym)) -> str
     (cond ((not (half-dt-p dt)) (error (cat "pk-sr-s1-module: unsupported dtype " (str dt))))
           ((not (or (eq op 'colsum) (eq op 'dwdb))) (error (cat "pk-sr-s1-module: unsupported op " (str op))))
