@@ -525,6 +525,8 @@ fun view(s: State): Any? {
   - `Flash-NODE` & `NODE` oblivious decision trees (A100-40GB, 1 CUDA Graph; [results](bench/ml/results_a100_tabular.json)): **3.77x-6.36x** faster per step (`622.9-1,150.9 us` vs `3,964-4,598 us` PyTorch 2.8 Eager)
   - Low-rank `DCN-V2` cross & dense `Bilinear-FM` (A100-40GB, `B=4096`; [results](bench/ml/results_a100_recsys_cross.json)): **1.04x-3.98x** faster than PyTorch 2.8 Eager across all 7 configs, beating Manual CUDAGraph on `DCN-V2` fwd (**1.37x**), `DCN-V2` train (**1.04x**), and `BFM` FP32 train (**1.10x**)
   - Fused multi-task `BCE` & `Focal` loss+grad (A100-40GB; [results](bench/ml/results_a100_recsys_loss.json)): **2.00x-3.35x** faster than PyTorch 2.8 Manual CUDAGraph (**14.61x-31.44x** vs Eager) across all 6 configs (`28.7-35.8 us`, **0** PyTorch wins)
+  - Variable-length listwise `Self-Attn` & `PMA Cross-Attn` (A100-40GB; [results](bench/ml/results_a100_listwise_attn.json)): **1.22x-1.87x** faster than PyTorch 2.8 Manual CUDAGraph (**1.24x-1.97x** vs Eager) across all 8 configs (**0** PyTorch wins)
+  - End-to-end 4-kernel RecSys ranking pipeline (`PLE` + `DCN-V2` + `Listwise Attn` + `8-task BCE` in 1 CUDA Graph; [results](bench/ml/results_a100_recsys_e2e.json)): **86.2 us** serving (`B=16`, up to **1.50M req/s** / **29.9M cands/s** at `B=256`, **1.28x-1.49x** vs PT CG / **3.55x-6.76x** vs Eager) and **534.6-856.1 us** training (**1.00x-1.20x** vs PT CG / **2.99x-4.49x** vs Eager)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
   - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
