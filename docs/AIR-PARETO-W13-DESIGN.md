@@ -1,6 +1,6 @@
 # AIR Pareto Program: Waves 13 and 14 (Multi-Target AIR and Compiler Pareto Frontier)
 
-Status: **APPROVED (v20, unanimous 3-model sign-off; Wave 13 active, Wave 14 deferred)**. Nothing in this document is implemented yet. It is the implementation specification for
+Status: **IMPLEMENTED (Wave 13 tracks W13-A through W13-D plus Wave 14 shared cold trap pads and AArch64 LSE landed on `main`; historical v20 design specification retained for reference)**. It is the implementation specification for
 eight parallel tracks (four in Wave 13, four in Wave 14) plus one scaffolding commit per wave. v2 resolved every
 finding of the two R1 adversarial design reviews, v3 every finding of the two R2 reviews, v4 every finding of the
 two R3 reviews, v5 every finding of the two R4 reviews (reviewer A approved with no findings), v6 every finding
