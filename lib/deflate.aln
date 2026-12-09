@@ -1254,6 +1254,20 @@
   ;; Length of the common prefix of s[a ..] and s[b ..] (a < b) from k, capped at mx (b + mx <= len).
   (def- match-len ((s str) (a i64) (b i64) (k i64) (mx i64)) -> i64
     (cond
+      ((fx<= (fx+ k 28) mx)
+       (let ((x0 (fxxor (bytes-u56-at s (fx+ a k)) (bytes-u56-at s (fx+ b k)))))
+         (if (not (fx= x0 0))
+           (fx+ k (same-word-bytes x0))
+           (let ((x1 (fxxor (bytes-u56-at s (fx+ a (fx+ k 7))) (bytes-u56-at s (fx+ b (fx+ k 7))))))
+             (if (not (fx= x1 0))
+               (fx+ (fx+ k 7) (same-word-bytes x1))
+               (let ((x2 (fxxor (bytes-u56-at s (fx+ a (fx+ k 14))) (bytes-u56-at s (fx+ b (fx+ k 14))))))
+                 (if (not (fx= x2 0))
+                   (fx+ (fx+ k 14) (same-word-bytes x2))
+                   (let ((x3 (fxxor (bytes-u56-at s (fx+ a (fx+ k 21))) (bytes-u56-at s (fx+ b (fx+ k 21))))))
+                     (if (not (fx= x3 0))
+                       (fx+ (fx+ k 21) (same-word-bytes x3))
+                       (match-len s a b (fx+ k 28) mx))))))))))
       ((fx<= (fx+ k 7) mx)
        (let ((x (fxxor (bytes-u56-at s (fx+ a k)) (bytes-u56-at s (fx+ b k)))))
          (if (fx= x 0) (match-len s a b (fx+ k 7) mx) (fx+ k (same-word-bytes x)))))

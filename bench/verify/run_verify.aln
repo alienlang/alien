@@ -3601,6 +3601,9 @@
     (vec "OsUiAccessSafety" 'proof "bench/verify/os/OsUiAccessSafety.lean" nil nil)
     (vec "OsUiAccessObligations" 'proof "bench/verify/os/OsUiAccessObligations.lean" nil nil)
     (vec "AlienOsDesktopCert" 'proof "bench/verify/os/AlienOsDesktopCert.lean" nil nil)
+    (vec "OsUiHwSmExtracted" 'extracted "bench/verify/os/OsUiHwSmExtracted.lean" "lib/os_ui_hw_sm.aln"
+         (rv-os-ui-hw-sm-roots))
+    (vec "OsUiHwSmSafety" 'proof "bench/verify/os/OsUiHwSmSafety.lean" nil nil)
     (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/OsNetAccessExtracted.lean" "lib/os_net_access.aln"
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
@@ -3668,6 +3671,20 @@
        "os_ui_access/os-ui-activation-ok-core,os_ui_access/os-ui-consent-admit-core,os_ui_access/os-ui-consent-complete-ok-core,"
        "os_ui_access/os-ui-media-deliver-ok-core,os_ui_access/os-ui-sensor-power-ok-core,os_ui_access/os-ui-indicator-on-core,"
        "os_ui_access/os-ui-derive-sub-ok-core,os_ui_access/os-ui-sys-decide-ok-core"))
+
+;; alien-lean roots of OsUiHwSmExtracted: the 22 pure R1+R2 wrapper state-machine roots of lib/os_ui_hw_sm.aln.
+(def rv-os-ui-hw-sm-roots ()
+  (cat "os_ui_hw_sm/os-ui-sm-p3-can-release-sub,os_ui_hw_sm/os-ui-sm-p3-next-lock-latched-gen,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-complete-lock,os_ui_hw_sm/os-ui-sm-p3-next-quarantine-gen,"
+       "os_ui_hw_sm/os-ui-sm-p3-recovery-allowed,os_ui_hw_sm/os-ui-sm-p7-ev-kind-activating,"
+       "os_ui_hw_sm/os-ui-sm-p7-can-activate,os_ui_hw_sm/os-ui-sm-p7-sak-reclaim-active,"
+       "os_ui_hw_sm/os-ui-sm-p7-next-trunc-floor,os_ui_hw_sm/os-ui-sm-p6-on-power-loss-epoch,"
+       "os_ui_hw_sm/os-ui-sm-p6-resync-valid-state,os_ui_hw_sm/os-ui-sm-p6-hw-power-state-valid,"
+       "os_ui_hw_sm/os-ui-sm-p6-can-renew-permit,os_ui_hw_sm/os-ui-sm-p6-can-deliver-sample,"
+       "os_ui_hw_sm/os-ui-sm-p6-can-enqueue-speaker,os_ui_hw_sm/os-ui-sm-lf-supervised-rev-handle,"
+       "os_ui_hw_sm/os-ui-sm-lf-cap-handle-valid,os_ui_hw_sm/os-ui-sm-lf-mac-host-handle,"
+       "os_ui_hw_sm/os-ui-sm-lf-mac-app-handle,os_ui_hw_sm/os-ui-sm-lf-can-burn-receipt,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-materialize-outcome,os_ui_hw_sm/os-ui-sm-lf-can-focus-request"))
 
 ;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
 ;; lib/os_net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
@@ -8726,6 +8743,27 @@
           "manifest_ceilings_valid" "manifest_trust_matches_aosp1" "manifest_picker_owner_matches_aosp1"
           "manifest_consent_gated_rows" "manifest_permanent_confinement")))
 
+;; Required qualified theorem names for OsUiHwSmSafety.lean (39 public R1+R2 desktop wrapper state-machine theorems).
+(def rv-os-ui-hw-sm-required ()
+  (rv-prefix-names "OsUiHwSmSafety."
+    (list "p3_release_sub_iff" "p3_custody_required_for_release"
+          "p3_next_lock_latched_gen_resets_on_fault_or_quarantine" "p3_next_lock_latched_gen_latches_exact_fence"
+          "p3_complete_lock_iff" "p3_fault_blocks_lock_completion_until_fresh_latch"
+          "p3_quarantine_gen_bumps_only_on_entry" "p3_quarantine_gen_monotonic_in_range" "p3_recovery_allowed_iff"
+          "p7_ev_kind_activating_iff" "p7_non_activating_kinds_never_activate" "p7_can_activate_iff"
+          "p7_can_activate_requires_lock_watermark_quiet_auth_epoch_seq" "p7_sak_reclaim_terminal_only"
+          "p7_trunc_floor_monotonic" "p7_trunc_floor_two_step_monotonic" "p7_eviction_blocks_pre_floor_activation"
+          "p6_power_loss_epoch_checked_successor" "p6_resync_valid_state_iff" "p6_hw_power_state_valid_iff"
+          "p6_can_renew_permit_iff" "p6_renew_permit_blocked_by_guard_failure"
+          "p6_power_loss_blocks_stale_permit_renewal" "p6_can_deliver_sample_iff"
+          "p6_power_loss_blocks_stale_sample_delivery" "p6_can_enqueue_speaker_iff"
+          "p6_speaker_blocked_when_fenced_flushing_unconfined_or_stale" "lf_supervised_rev_handle_range"
+          "lf_cap_handle_valid_iff" "lf_rev_handle_disjoint_from_cap_handle" "lf_mac_handle_ranges"
+          "lf_host_app_mac_handles_disjoint" "lf_mac_handles_injective_non_clamped"
+          "lf_can_burn_receipt_iff" "lf_can_materialize_outcome_iff" "lf_decode_dom17_never_reads_result"
+          "lf_locked_or_quarantined_never_burns_receipt_or_materializes" "lf_can_focus_request_iff"
+          "lf_secure_mode_or_locked_or_hidden_blocks_focus_request")))
+
 ;; Required qualified theorem names for AlienOsAccessCert.lean.
 (def rv-alienfs-cert-required ()
   (rv-prefix-names "AlienOsAccessCert."
@@ -8957,6 +8995,8 @@
     ((equal label "OsUiAccessObligations.lean")
      (list "Init" "AlienPrelude" "OsUiAccessExtracted" "OsAccessExtracted" "OsUiAccessSafety"))
     ((equal label "AlienOsDesktopCert.lean") (list "Init"))
+    ((equal label "OsUiHwSmExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsUiHwSmSafety.lean") (list "Init" "AlienPrelude" "OsUiHwSmExtracted"))
     ((equal label "OsNetAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
@@ -9971,6 +10011,7 @@
     ((equal label "OsUiAccessSafety.lean") (rv-prefix-names "OsUiAccessSafety." (rv-os-ui-safety-stems)))
     ((equal label "OsUiAccessObligations.lean") (rv-os-ui-obligations-required))
     ((equal label "AlienOsDesktopCert.lean") (rv-os-ui-cert-required))
+    ((equal label "OsUiHwSmSafety.lean") (rv-os-ui-hw-sm-required))
     ((equal label "OsNetAccessSafety.lean")
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))

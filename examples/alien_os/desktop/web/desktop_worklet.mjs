@@ -123,4 +123,51 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
     }
   }
   registerProcessor('alien-pcm-capture', AlienPcmCaptureProcessor);
+
+  // Bounded optional chime synthesizer processor wired through ui_audio_play / host_audio_chime.
+  class AlienChimeSynthProcessor extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.remaining = 0;
+      this.total = 1;
+      this.phase = 0;
+      this.freq = 660;
+      this.port.onmessage = (ev) => {
+        const m = ev.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'chime') {
+          const hz = Number.isFinite(m.freqHz) ? Math.max(220, Math.min(2000, m.freqHz)) : 660;
+          const ms = Number.isFinite(m.durationMs) ? Math.max(20, Math.min(500, m.durationMs)) : 140;
+          this.freq = hz;
+          this.total = Math.max(1, Math.floor((sampleRate * ms) / 1000));
+          this.remaining = this.total;
+          this.phase = 0;
+        } else if (m.type === 'stop') {
+          this.remaining = 0;
+        }
+      };
+    }
+
+    process(_inputs, outputs) {
+      const ch0 = outputs?.[0]?.[0];
+      if (!ch0) return true;
+      if (this.remaining <= 0) {
+        ch0.fill(0);
+        return true;
+      }
+      const inc = (2 * Math.PI * this.freq) / sampleRate;
+      for (let i = 0; i < ch0.length; i++) {
+        if (this.remaining <= 0) {
+          ch0[i] = 0;
+        } else {
+          const env = Math.min(1, this.remaining / Math.max(1, this.total * 0.35));
+          ch0[i] = Math.sin(this.phase) * 0.12 * env;
+          this.phase += inc;
+          this.remaining--;
+        }
+      }
+      return true;
+    }
+  }
+  registerProcessor('alien-chime-synth', AlienChimeSynthProcessor);
 }
