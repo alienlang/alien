@@ -237,15 +237,15 @@
 
   ;; -- 4. Structure block token parser --
 
-  ;; Skip consecutive FDT_NOP tokens without heap allocation (32-byte unrolled fast path).
+  ;; Skip consecutive FDT_NOP tokens without heap allocation (16-byte unrolled u32 fast path, always fixnum).
   (def- skip-nops ((blob str) (pos i64) (s-end i64)) -> i64
     (cond
-      ((and (fx<= 32 (fx- s-end pos))
-            (fx= (bytes-u64-at blob pos) 288230376218820608)
-            (fx= (bytes-u64-at blob (fx+ pos 8)) 288230376218820608)
-            (fx= (bytes-u64-at blob (fx+ pos 16)) 288230376218820608)
-            (fx= (bytes-u64-at blob (fx+ pos 24)) 288230376218820608))
-       (skip-nops blob (fx+ pos 32) s-end))
+      ((and (fx<= 16 (fx- s-end pos))
+            (fx= (bytes-u32be-at blob pos) 4)
+            (fx= (bytes-u32be-at blob (fx+ pos 4)) 4)
+            (fx= (bytes-u32be-at blob (fx+ pos 8)) 4)
+            (fx= (bytes-u32be-at blob (fx+ pos 12)) 4))
+       (skip-nops blob (fx+ pos 16) s-end))
       ((and (fx<= 4 (fx- s-end pos)) (fx= (bytes-u32be-at blob pos) 4))
        (skip-nops blob (fx+ pos 4) s-end))
       (t pos)))
