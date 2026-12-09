@@ -21,8 +21,10 @@
 (import os_access :as acc-fs)
 (import os_net_abi :as abi)
 (import os_net_profiles :as prof)
+(import os_net_url :as url)
 (import os_net_core_state :as cs)
 (import os_net_core :as core)
+(import os_net_core_v2 :as corev2)
 (import os_net_core_pipe :as pipe)
 (import os_net_flow :as flow)
 (import os_net_client :as client)
@@ -1740,7 +1742,29 @@
          (ms6 (nm/os-net-mock-retire-sweep (nm/mockstepresult-state cr) (abi/netoutcome-handle o-dr) t))
          (p1 (nm/os-net-mock-poll ms6 br (abi/netoutcome-handle o-dr) (abi/netoutcome-handle-gen o-dr)))
          (p2 (nm/os-net-mock-poll (nm/mockstepresult-state p1) br
-                                  (abi/netoutcome-handle o-dr) (abi/netoutcome-handle-gen o-dr))))
+                                  (abi/netoutcome-handle o-dr) (abi/netoutcome-handle-gen o-dr)))
+         ;; 6. V2-05 (mock): K13 drain-redirect-head-only = t checks rx-framing charge; overflow -> ERR_NET_PROTO + conn retired
+         (p-k (nm/mocknetstate-pipe ms2))
+         (rq-k (corev2/net-request-v2 (pipe/netpipestate-broker p-k) br 3 1 90 "https://example.com/redir" "GET" nil "" 0 t))
+         (st-k (cs/netcallresult-state rq-k))
+         (hk (abi/netoutcome-handle (cs/netcallresult-outcome rq-k)))
+         (hgk (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-k)))
+         (oidk (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st-k) hk)))
+         (puk (res/ok-val (url/os-net-url-parse "https://example.com/redir")))
+         (rtk (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 34) "" (prof/os-net-ipv4-bytes 93 184 216 34) 3))
+         (tktk (pipe/make-dnssourceticket 1 1 0 1))
+         (s4k (pipe/net-s4-commit (pipe/net-pipe-with-broker p-k st-k) oidk rtk tktk puk hk hgk nil))
+         (cidk (pipe/piperesult-conn-id s4k))
+         (s5k (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4k) cidk))
+         (s6k (pipe/net-s6-session-ready (pipe/piperesult-pipe s5k) cidk hk hgk 13 1 1 1 1 1 0 1))
+         (ms-k (nm/make-mocknetstate (nm/mocknetstate-port ms2) (pipe/piperesult-pipe s6k)
+                                     (nm/mocknetstate-keys ms2) (nm/mocknetstate-vhosts ms2)
+                                     (nm/mocknetstate-dns ms2) (nm/mocknetstate-mock-fs ms2)
+                                     (nm/mocknetstate-uploads ms2) (nm/mocknetstate-nonce-seq ms2)
+                                     (nm/mocknetstate-rx-pending ms2)))
+         (hd-k (abi/make-netresponsehead 302 (list (cons "location" "https://example.com/")) 10))
+         (vk-ovf (nm/os-net-mock-apply-k13-drain-verdict ms-k 5 oidk hk hgk cidk hd-k 262145 10))
+         (k-conns (cs/netbrokerstate-conns (pipe/netpipestate-broker (nm/mocknetstate-pipe (nm/mockstepresult-state vk-ovf))))))
     (section "Wave 0 v2 mock RequestV2, SlotInfo, K13 drain & CloseRetire"
              (list
                (ck "mock slot-info returns boot slot-epoch = 1"
@@ -1758,7 +1782,11 @@
                (ck "mock CloseRetire -> RetireSweep -> Poll close_retired ONCE -> ERR_PERM"
                    (and (equal (abi/netoutcome-code (nm/mockstepresult-outcome cr)) "closing_retire")
                         (equal (abi/netoutcome-code (nm/mockstepresult-outcome p1)) "close_retired")
-                        (equal (abi/netoutcome-code (nm/mockstepresult-outcome p2)) "ERR_PERM")))))))
+                        (equal (abi/netoutcome-code (nm/mockstepresult-outcome p2)) "ERR_PERM")))
+               (ck "V2-05 (mock): K13 drain-only framing charge failure retires conn and publishes ERR_NET_PROTO"
+                   (and (equal (abi/netoutcome-code (nm/mockstepresult-outcome vk-ovf)) "ERR_NET_PROTO")
+                        (null (nm/mockstepresult-head vk-ovf))
+                        (not (has k-conns cidk))))))))
 
 ;; Standalone test runner entry point (Section 13.1 item 6).
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)

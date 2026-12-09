@@ -172,11 +172,13 @@
   ;; Emit broker-confirmed NoHandleFinal completion for a pre-install rejection (idempotent).
   (def net-v2-no-handle-final ((st cs/NetBrokerState) (caller cs/NetCaller)
                                (dispatch-id i64) (err-code str)) -> cs/NetCallResult
-    (let* ((dom (cs/netcaller-dom-id caller))
-           (gen (cs/netcaller-domain-gen caller))
-           (dk (dispatch-key dom gen dispatch-id))
-           (st1 (clear-dispatch-resv st dom gen dispatch-id dk)))
-      (cs/net-call-res st1 (cs/net-outcome-clean err-code (core/net-quarantined-p st1)))))
+    (if (not (cs/net-principal-live-p st caller))
+      (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (core/net-quarantined-p st)))
+      (let* ((dom (cs/netcaller-dom-id caller))
+             (gen (cs/netcaller-domain-gen caller))
+             (dk (dispatch-key dom gen dispatch-id))
+             (st1 (clear-dispatch-resv st dom gen dispatch-id dk)))
+        (cs/net-call-res st1 (cs/net-outcome-clean err-code (core/net-quarantined-p st1))))))
 
   ;; Pre-staging T1-TLS checks run BEFORE cs/net-build-staged-head and BEFORE ERR_QUOTA (Section 7.2).
   (def- check-t1-tls-pre-stage ((st cs/NetBrokerState) (raw-url str) (method str)
@@ -216,11 +218,17 @@
            (ext0 (cs/netbrokerstate-v2-ext st)))
       (cond
         ((not (cs/net-principal-live-p st caller))
-         (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (core/net-quarantined-p st))))
+         (let ((st1 (if (and (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st))
+                             (has (cs/netbrokerv2ext-dispatch-inflight ext0) dk))
+                      (clear-dispatch-resv st dom gen dispatch-id dk)
+                      st)))
+           (cs/net-call-res st1 (cs/net-outcome-clean "ERR_PRINCIPAL" (core/net-quarantined-p st1)))))
         ((core/net-quarantined-p st)
-         (cs/net-call-res st (cs/net-outcome-clean "ERR_STATE" t)))
-        ((or (fx< expected-slot-epoch 0) (not (accept-dispatch-id-p ext0 dom gen dispatch-id)))
-         (cs/net-call-res st (cs/net-outcome-clean "ERR_ARG" nil)))
+         (net-v2-no-handle-final st caller dispatch-id "ERR_STATE"))
+        ((or (fx<= expected-slot-epoch 0)
+             (and drain-redirect-head-only (fx> redirect-limit 0))
+             (not (accept-dispatch-id-p ext0 dom gen dispatch-id)))
+         (net-v2-no-handle-final st caller dispatch-id "ERR_ARG"))
         ((not (has (cs/netbrokerstate-slots st) slot-id))
          (net-v2-no-handle-final st caller dispatch-id "ERR_RIGHTS"))
         (t
@@ -228,8 +236,7 @@
            (cond
              ((not (cs/net-slot-usable-for-s0-p st caller slot))
               (net-v2-no-handle-final st caller dispatch-id "ERR_RIGHTS"))
-             ((and (fx> expected-slot-epoch 0)
-                   (not (fx= (cs/netcaprecord-slot-epoch slot) expected-slot-epoch)))
+             ((not (fx= (cs/netcaprecord-slot-epoch slot) expected-slot-epoch))
               (net-v2-no-handle-final st caller dispatch-id "ERR_STALE"))
              (t
               (let ((t1-err (check-t1-tls-pre-stage st raw-url method headers body redirect-limit)))
@@ -304,8 +311,12 @@
   ;; ERR_LIMIT before modifying the handle if reserved + active == 64; duplicate calls are idempotent.
   (def net-close-retire ((st cs/NetBrokerState) (caller cs/NetCaller)
                          (handle i64) (handle-gen i64) (deadline-ms i64)) -> cs/NetCallResult
-    (if (not (cs/net-principal-live-p st caller))
-      (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (core/net-quarantined-p st)))
+    (cond
+      ((not (cs/net-principal-live-p st caller))
+       (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (core/net-quarantined-p st))))
+      ((fx<= deadline-ms 0)
+       (cs/net-call-res st (cs/net-outcome-clean "ERR_ARG" (core/net-quarantined-p st))))
+      (t
       (let* ((dom (cs/netcaller-dom-id caller))
              (gen (cs/netcaller-domain-gen caller))
              (dkey (cs/net-dom-gen-key dom gen))
@@ -356,10 +367,24 @@
                                  (put hrmap handle rkey) (put crmap0 handle ce))))
                     (cs/net-call-res (cs/net-broker-with-v2-ext st1 ext1)
                                      (cs/net-outcome-pending "closing_retire" handle handle-gen
-                                                             (core/net-quarantined-p st1))))))))))))
+                                                             (core/net-quarantined-p st1)))))))))))))
+
+  ;; Decrement active receipt count for (dom, gen) and prune row when both reserved and active reach 0.
+  (def- dec-active-receipt-count ((drc (map str (pair i64 i64))) (dom i64) (gen i64))
+    -> (map str (pair i64 i64))
+    (let ((dkey (cs/net-dom-gen-key dom gen)))
+      (if (not (has drc dkey))
+        drc
+        (let* ((cp (get drc dkey))
+               (r-cnt (car cp))
+               (a-cnt (if (fx> (cdr cp) 0) (fx- (cdr cp) 1) 0)))
+          (if (and (fx= r-cnt 0) (fx= a-cnt 0))
+            (del drc dkey)
+            (put drc dkey (cons r-cnt a-cnt)))))))
 
   ;; Non-blocking broker reaper: refunds K7 conn and deletes handle when physical-done is true,
-  ;; converting the CloseRetireReceipt to RECEIPT-RETIRED; marks RECEIPT-TIMED-OUT past deadline.
+  ;; converting the CloseRetireReceipt to RECEIPT-RETIRED (or pruning if owner generation is dead);
+  ;; marks RECEIPT-TIMED-OUT past deadline.
   (def net-retire-sweep ((st cs/NetBrokerState) (handle i64) (physical-done bool)) -> cs/NetBrokerState
     (let* ((ext0 (cs/netbrokerstate-v2-ext st))
            (crmap0 (cs/netbrokerv2ext-closing-retire ext0)))
@@ -383,17 +408,35 @@
                            (cs/netcallresult-state (core/net-close st1 caller handle hgen))
                            st1))
                     (ext2 (cs/netbrokerstate-v2-ext st2))
+                    (owner-live (cs/net-owner-gen-live-p st2 dom gen))
                     (rrmap2 (cs/netbrokerv2ext-retire-receipts ext2))
-                    (rec-done (cs/make-closeretirereceipt
-                                (cs/netbrokerstate-boot-id st2) dom gen handle hgen
-                                (cs/RECEIPT-RETIRED)))
-                    (ext3 (ext-with-receipts
-                            ext2 (put rrmap2 rkey rec-done)
+                    (rrmap3
+                      (cond
+                        (owner-live
+                         (put rrmap2 rkey (cs/make-closeretirereceipt
+                                            (cs/netbrokerstate-boot-id st2) dom gen handle hgen
+                                            (cs/RECEIPT-RETIRED))))
+                        ((has rrmap2 rkey) (del rrmap2 rkey))
+                        (t rrmap2)))
+                    (drc3 (if owner-live
                             (cs/netbrokerv2ext-dom-receipt-counts ext2)
-                            (if (has (cs/netbrokerv2ext-handle-receipts ext2) handle)
-                              (del (cs/netbrokerv2ext-handle-receipts ext2) handle)
-                              (cs/netbrokerv2ext-handle-receipts ext2))
-                            (del (cs/netbrokerv2ext-closing-retire ext2) handle))))
+                            (dec-active-receipt-count (cs/netbrokerv2ext-dom-receipt-counts ext2) dom gen)))
+                    (hr3 (if (has (cs/netbrokerv2ext-handle-receipts ext2) handle)
+                           (del (cs/netbrokerv2ext-handle-receipts ext2) handle)
+                           (cs/netbrokerv2ext-handle-receipts ext2)))
+                    (hdid3 (if (and (not owner-live) (has (cs/netbrokerv2ext-handle-dispatch-ids ext2) handle))
+                             (del (cs/netbrokerv2ext-handle-dispatch-ids ext2) handle)
+                             (cs/netbrokerv2ext-handle-dispatch-ids ext2)))
+                    (drh3 (if (and (not owner-live) (has (cs/netbrokerv2ext-drain-redirect-handles ext2) handle))
+                            (del (cs/netbrokerv2ext-drain-redirect-handles ext2) handle)
+                            (cs/netbrokerv2ext-drain-redirect-handles ext2)))
+                    (ext3 (cs/make-netbrokerv2ext
+                            rrmap3 drc3 hr3 (del (cs/netbrokerv2ext-closing-retire ext2) handle)
+                            hdid3 (cs/netbrokerv2ext-dom-last-dispatch ext2)
+                            (cs/netbrokerv2ext-dispatch-inflight ext2) (cs/netbrokerv2ext-dispatch-resv ext2)
+                            drh3 (cs/netbrokerv2ext-tcp-slot-bindings ext2)
+                            (cs/netbrokerv2ext-terminal-records ext2) (cs/netbrokerv2ext-duplex-closing ext2)
+                            (cs/netbrokerv2ext-route-epochs ext2))))
                (cs/net-broker-with-v2-ext st2 ext3)))
             ((and (fx> dl 0) (fx>= now dl))
              (let* ((ce1 (cs/make-closingretireentry
@@ -450,29 +493,10 @@
                                                  (core/net-quarantined-p st)))))
           (t (core/net-poll st caller handle handle-gen))))))
 
-  ;; Remove every CloseRetireReceipt belonging to (dom-id, dom-gen) from rrmap.
-  (def- drop-dom-receipts-loop ((ks (list str)) (rrmap (map str cs/CloseRetireReceipt))
-                                (dom-id i64) (dom-gen i64)) -> (map str cs/CloseRetireReceipt)
-    (if (null ks)
-      rrmap
-      (let* ((k (car ks)) (r (get rrmap k)))
-        (if (and (fx= (cs/closeretirereceipt-owner-dom r) dom-id)
-                 (fx= (cs/closeretirereceipt-owner-gen r) dom-gen))
-          (drop-dom-receipts-loop (cdr ks) (del rrmap k) dom-id dom-gen)
-          (drop-dom-receipts-loop (cdr ks) rrmap dom-id dom-gen)))))
-
-  ;; Reclaim all CloseRetireReceipts and counts for a dead principal generation (Section 1.2).
+  ;; Reclaim all v2 receipts and dispatch/handle tables for a dead principal generation (Section 1.2).
   (def net-v2-reclaim-dom-receipts ((st cs/NetBrokerState) (dom-id i64)
                                     (dom-gen i64)) -> cs/NetBrokerState
-    (let* ((ext0 (cs/netbrokerstate-v2-ext st))
-           (rrmap1 (drop-dom-receipts-loop (map-keys (cs/netbrokerv2ext-retire-receipts ext0))
-                                           (cs/netbrokerv2ext-retire-receipts ext0) dom-id dom-gen))
-           (dkey (cs/net-dom-gen-key dom-id dom-gen))
-           (drc0 (cs/netbrokerv2ext-dom-receipt-counts ext0))
-           (drc1 (if (has drc0 dkey) (del drc0 dkey) drc0))
-           (ext1 (ext-with-receipts ext0 rrmap1 drc1 (cs/netbrokerv2ext-handle-receipts ext0)
-                                    (cs/netbrokerv2ext-closing-retire ext0))))
-      (cs/net-broker-with-v2-ext st ext1)))
+    (cs/net-v2-reclaim-dead-dom st dom-id dom-gen))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Shared Normative Live-Authority Predicate & 0-Byte Terminal RX K17

@@ -860,7 +860,8 @@
         (if (or (not (cs/netprincipal-live p)) (not (fx= (cs/netprincipal-domain-gen p) domain-gen)))
           st
           (let* ((pmap2 (put (cs/netbrokerstate-principals st) dom-id (cs/net-principal-with-live p nil)))
-                 (st1 (cs/net-broker-with-principals st pmap2 (cs/netbrokerstate-next-gen st)))
+                 (st1a (cs/net-broker-with-principals st pmap2 (cs/netbrokerstate-next-gen st)))
+                 (st1 (cs/net-v2-reclaim-dead-dom st1a dom-id domain-gen))
                  (omap2 (cs/net-cancel-ops-for-dom (map-keys (cs/netbrokerstate-ops st1)) dom-id domain-gen
                                             (cs/netbrokerstate-ops st1)))
                  (hmap2 (cs/net-drop-handles-for-dom (map-keys (cs/netbrokerstate-handles st1)) dom-id domain-gen
@@ -1117,14 +1118,21 @@
                (cs/net-call-res st2 (cs/net-outcome-pending "" hid gen nil)))))))))
 
   ;; S0 entry point for net-request: speculative staging followed by guarded admission (Sections 4.3, 4.9).
+  ;; Rejects PROFILE-T1-TLS with ERR_NOSYS so T1-TLS enters strictly via net-request-v2 (v2 Section 1.1).
   (def net-request ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
                     (raw-url str) (method str) (headers (list (pair str str)))
                     (body str) (redirect-limit i64)) -> cs/NetCallResult
-    (let* ((sr (net-s0-stage-request st caller slot-id raw-url method headers body redirect-limit))
-           (stg (cs/netstageresult-staged sr)))
-      (if (or (not (cs/netstageresult-ok sr)) (null stg))
-        (cs/net-call-res st (cs/netstageresult-outcome sr))
-        (net-s0-admit-request st caller stg))))
+    (cond
+      ((not (cs/net-principal-live-p st caller))
+       (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st))))
+      ((cs/net-broker-is-t1-tls-p st)
+       (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" (net-quarantined-p st))))
+      (t
+       (let* ((sr (net-s0-stage-request st caller slot-id raw-url method headers body redirect-limit))
+              (stg (cs/netstageresult-staged sr)))
+         (if (or (not (cs/netstageresult-ok sr)) (null stg))
+           (cs/net-call-res st (cs/netstageresult-outcome sr))
+           (net-s0-admit-request st caller stg))))))
 
   ;; Step 1 of S0 for net-open (tcp or udp stream, no head credit, Sections 4.3, 4.9).
   (def net-s0-stage-open ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
@@ -1894,37 +1902,6 @@
                 (cs/net-call-res-bytes st (cs/oprecord-terminal-result op) ""))
                (t (cs/net-call-res-bytes st (cs/net-outcome-pending "pending" handle handle-gen nil) "")))))))))
 
-  ;; Release any unused V2 admission-reserved CloseRetireReceipt bound to hid (Exit 3, v2 Section 1.2).
-  (def- release-v2-handle-receipt ((st cs/NetBrokerState) (dom-id i64) (gen i64)
-                                   (hid i64)) -> cs/NetBrokerState
-    (let* ((ext (cs/netbrokerstate-v2-ext st))
-           (hrmap (cs/netbrokerv2ext-handle-receipts ext))
-           (drh (cs/netbrokerv2ext-drain-redirect-handles ext))
-           (hdid (cs/netbrokerv2ext-handle-dispatch-ids ext)))
-      (if (and (not (has hrmap hid)) (not (has drh hid)) (not (has hdid hid)))
-        st
-        (let* ((rkey (get-or hrmap hid ""))
-               (rrmap0 (cs/netbrokerv2ext-retire-receipts ext))
-               (drc0 (cs/netbrokerv2ext-dom-receipt-counts ext))
-               (dkey (cs/net-dom-gen-key dom-id gen))
-               (is-resv (and (has rrmap0 rkey)
-                             (fx= (cs/closeretirereceipt-status (get rrmap0 rkey)) (cs/RECEIPT-RESERVED))))
-               (rrmap1 (if is-resv (del rrmap0 rkey) rrmap0))
-               (drc1 (if (and is-resv (has drc0 dkey))
-                       (let ((cp (get drc0 dkey)))
-                         (put drc0 dkey (cons (if (fx> (car cp) 0) (fx- (car cp) 1) 0) (cdr cp))))
-                       drc0))
-               (ext1 (cs/make-netbrokerv2ext
-                       rrmap1 drc1 (if (has hrmap hid) (del hrmap hid) hrmap)
-                       (cs/netbrokerv2ext-closing-retire ext)
-                       (if (has hdid hid) (del hdid hid) hdid)
-                       (cs/netbrokerv2ext-dom-last-dispatch ext)
-                       (cs/netbrokerv2ext-dispatch-inflight ext) (cs/netbrokerv2ext-dispatch-resv ext)
-                       (if (has drh hid) (del drh hid) drh) (cs/netbrokerv2ext-tcp-slot-bindings ext)
-                       (cs/netbrokerv2ext-terminal-records ext) (cs/netbrokerv2ext-duplex-closing ext)
-                       (cs/netbrokerv2ext-route-epochs ext))))
-          (cs/net-broker-with-v2-ext st ext1)))))
-
   ;; Release handle and handle/head/unread-buf credits, then attempt immediate OpRecord retirement.
   (def- release-handle-and-retire ((st cs/NetBrokerState) (dom-id i64) (gen i64)
                                     (h cs/NetHandleEntry) (op cs/OpRecord)) -> cs/NetBrokerState
@@ -1947,7 +1924,7 @@
                   (cs/netbrokerstate-next-handle-id st) (cs/netbrokerstate-next-gen st)
                   (cs/netbrokerstate-total-ops st)))
            (st2 (cs/net-put-dom-counters st1 dom-id gen dc2))
-           (st3 (release-v2-handle-receipt st2 dom-id gen hid))
+           (st3 (cs/net-v2-release-handle-receipt st2 dom-id gen hid))
            (st4 (if underflow (latch-invariant-violation st3 "handle_credit_underflow") st3)))
       (net-op-retire st4 oid)))
 

@@ -319,7 +319,15 @@
       (match dup-check
         ((res/Ok pu0)
          (if (hdup/host-duplex-scheme-p (url/parsedurl-scheme-bit pu0))
-           (hs/loop-res hst-s (hdup/host-duplex-dispatch p0 (url/parsedurl-scheme-bit pu0)))
+           (cond
+             ((not (cs/net-principal-live-p st0 caller))
+              (hs/loop-res hst-s (cs/net-outcome-clean "ERR_PRINCIPAL" (core/net-quarantined-p st0))))
+             ((core/net-quarantined-p st0)
+              (hs/loop-res hst-s (cs/net-outcome-clean "ERR_STATE" t)))
+             ((or (not (has (cs/netbrokerstate-slots st0) slot-id))
+                  (not (cs/net-slot-usable-for-s0-p st0 caller (get (cs/netbrokerstate-slots st0) slot-id))))
+              (hs/loop-res hst-s (cs/net-outcome-clean "ERR_RIGHTS" nil)))
+             (t (hs/loop-res hst-s (hdup/host-duplex-dispatch p0 (url/parsedurl-scheme-bit pu0)))))
            (host-run-open-tcp hst-s caller slot-id url-str timeout-ms)))
         ((res/Err _) (host-run-open-tcp hst-s caller slot-id url-str timeout-ms)))))
 

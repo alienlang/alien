@@ -508,11 +508,7 @@
            (cur-ep (if (has ifcs iid) (cs/netinterfacestate-ifc-epoch (get ifcs iid)) (ifclifecycle-ticket-epoch ifc)))
            (new-ep (if (fx>= cur-ep (cs/NET-MAX-ID)) (cs/NET-MAX-ID) (fx+ cur-ep 1)))
            (ifcs2 (if (has ifcs iid)
-                    (let ((is (get ifcs iid)))
-                      (put ifcs iid (cs/make-netinterfacestate iid new-ep nil
-                                      (cs/netinterfacestate-addr is)
-                                      (cs/netinterfacestate-prefix-len is)
-                                      (cs/netinterfacestate-mtu is))))
+                    (put ifcs iid (cs/net-ifc-with-epoch-up (get ifcs iid) new-ep nil))
                     ifcs))
            (tkt (cs/netbrokerstate-next-gen st))
            (st1 (broker-with-ifcs-gen st ifcs2 (fx+ tkt 1)))
@@ -789,10 +785,7 @@
          (make-ifcfsmresult nil "ERR_STATE" st ifc tbl (cs/net-outcome-clean "ERR_STATE" q) nil))
         (t
          (let* ((is (get ifcs iid))
-                (ifcs2 (put ifcs iid (cs/make-netinterfacestate iid live-ep t
-                                       (cs/netinterfacestate-addr is)
-                                       (cs/netinterfacestate-prefix-len is)
-                                       (cs/netinterfacestate-mtu is))))
+                (ifcs2 (put ifcs iid (cs/net-ifc-with-epoch-up is live-ep t)))
                 (st1 (broker-with-ifcs-gen st ifcs2 (cs/netbrokerstate-next-gen st)))
                 (st2 (if planned-p
                        (elect-admin-handle st1 (ifclifecycle-owner-handle ifc)
