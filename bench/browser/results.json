@@ -1,5 +1,5 @@
 {
-  "suite": "alien_browser_v9",
+  "suite": "alien_browser_v11",
   "corpus": "200-card / ~1000-node interactive page, 1280x720 RGBA",
   "rounds": 5,
   "host": "192-vCPU AMD EPYC Genoa (Linux x86-64, pinned core)",
@@ -23,19 +23,19 @@
       "legacy_html5_css4": 1149
     },
     "layout_us": {
-      "aml": 33,
-      "legacy": 23
+      "aml": 30,
+      "legacy": 19
     },
     "paint_720p_us": {
-      "aml_full": 104,
-      "legacy": 82
+      "aml_full": 103,
+      "legacy": 79
     },
     "dirty_tile_1_of_15_us": {
       "aml_indexed": 8
     },
     "cold_first_frame_us": {
-      "amlb": 206,
-      "legacy_html5_css4": 1278
+      "amlb": 202,
+      "legacy_html5_css4": 1342
     },
     "amlp1_live_patch": {
       "wire_bytes": 30,
@@ -43,8 +43,8 @@
       "live_patch_e2e_us": 9
     },
     "reactive_ns": {
-      "amlv1": 55,
-      "legacy_js_jbc": 68,
+      "amlv1": 56,
+      "legacy_js_jbc": 70,
       "legacy_js_ast": 101000
     }
   },
@@ -54,19 +54,25 @@
     "cold_h3_to_720p_first_pixel_us": 3290
   },
   "wasm32_bytes": {
-    "full_raw": 5056523,
-    "full_gzip": 1999300,
-    "slim_raw": 1086293,
-    "slim_gzip": 428534,
-    "core_raw": 546389,
-    "core_gzip": 225433,
-    "fonts_ofl_ttf_gzip": 51988,
+    "gzip_method": "python3 gzip.compress(level=9, zlib 1.2.11)",
+    "lean_web_raw": 4181641,
+    "lean_web_gzip": 1633986,
+    "lazy_media_raw": 1059950,
+    "lazy_media_gzip": 423235,
+    "full_raw": 5378729,
+    "full_gzip": 2114228,
+    "slim_raw": 1092552,
+    "slim_gzip": 431539,
+    "core_raw": 547655,
+    "core_gzip": 226304,
+    "fonts_ofl_ttf_gzip": 52224,
     "boot_3ttf_ms": 8.5,
-    "soak_100nav_500scroll_drift_mb": 0.0
+    "soak_drift_mb": 0.0,
+    "soak_peak_mb": 48.69
   },
   "engines": {
     "paint_full_720p_us": {
-      "alien": 104,
+      "alien": 103,
       "c_o3": 222,
       "rust_o3": 279,
       "bun_jsc": 1322,
@@ -94,11 +100,23 @@
       "node_v8": 509
     },
     "reactive_ns": {
-      "alien_amlv1": 55,
-      "alien_js_jbc": 68,
+      "alien_amlv1": 56,
+      "alien_js_jbc": 70,
       "node_v8": 297,
       "bun_jsc": 480,
       "alien_js_ast": 101000
     }
+  },
+  "mobile_touch_w14d_bytes": {
+    "ambc_raw": 9857,
+    "ambc_gzip": 4720,
+    "aot_c11_raw": 143765,
+    "aot_c11_gzip": 13893,
+    "ios_arm64_macho_raw": 29523,
+    "ios_arm64_macho_gzip": 11372,
+    "android_aarch64_elf64_raw": 34992,
+    "android_aarch64_elf64_gzip": 11836,
+    "wasm32_aot_raw": 21659,
+    "wasm32_aot_gzip": 6809
   }
 }

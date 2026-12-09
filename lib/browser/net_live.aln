@@ -18,6 +18,7 @@
           pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused pooledfetchoutcome-protocol
           site-pool-new site-pool-count site-pool-close-all
           net-live-aosn1-backend-id net-live-aosn1-check-host-ip
+          net-live-anet2-dns-answers-ok
           net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
           net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
           net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
@@ -26,7 +27,9 @@
 
   (import result :as res)
   (import acr_net :as anet)
+  (import acr_tls :as tls)
   (import acr_http :as http)
+  (import acr_http_parse :as hp)
   (import acr_http_client :as hc)
   (import acr_http_pool :as hpool)
   (import acr_h2 :as h2)
@@ -127,6 +130,52 @@
               ((res/Ok hs) (aosn1-check-v6 hs allow-loopback))
               ((res/Err _) (res/Err "ERR_AOSN1_IP: resolved IP is neither IPv4 nor canonical IPv6")))))))))
 
+  ;; Classify every resolved IP answer via the proven AlienNet kernel roots (os-net-zone-v4 / os-net-zone-v6),
+  ;; mirroring os_net_dns Section 5.4 all-answers homogeneity directly over os_net_access for --acr compatibility.
+  ;; Fails closed if any answer is unparseable, in ZONE-DENY (0), or spans more than one zone.
+  (def- classify-dns-ips ((ips (list str)) (want-zone i64)) -> (res/Result i64 str)
+    (if (null ips)
+      (if (fx>= want-zone 1) (res/Ok want-zone) (res/Err "ERR_ANET2_DNS: no valid DNS answers"))
+      (let ((ip-s (strip-brackets-lower (car ips))))
+        (match (onu/os-net-parse-ipv4 ip-s)
+          ((res/Ok os)
+           (let* ((a (at os 0)) (b (at os 1)) (c (at os 2)) (d (at os 3))
+                  (z (if (ona/os-net-v4-deny-p a b c d) 0 (ona/os-net-zone-v4 a b c d))))
+             (cond
+               ((or (fx< z 1) (fx> z 3))
+                (res/Err "ERR_ANET2_DNS_MIXED_ZONE: DNS answer in denied AlienNet zone"))
+               ((and (fx>= want-zone 1) (not (fx= z want-zone)))
+                (res/Err "ERR_ANET2_DNS_MIXED_ZONE: DNS answers span mixed AlienNet zones"))
+               (t (classify-dns-ips (cdr ips) z)))))
+          ((res/Err _)
+           (match (onu/os-net-parse-ipv6-canonical ip-s)
+             ((res/Ok hs)
+              (let* ((h0 (at hs 0)) (h1 (at hs 1)) (h2 (at hs 2)) (h3 (at hs 3))
+                     (h4 (at hs 4)) (h5 (at hs 5)) (h6 (at hs 6)) (h7 (at hs 7))
+                     (z (if (ona/os-net-v6-gua-deny-p h0 h1) 0 (ona/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7))))
+                (cond
+                  ((or (fx< z 1) (fx> z 3))
+                   (res/Err "ERR_ANET2_DNS_MIXED_ZONE: IPv6 DNS answer in denied AlienNet zone"))
+                  ((and (fx>= want-zone 1) (not (fx= z want-zone)))
+                   (res/Err "ERR_ANET2_DNS_MIXED_ZONE: DNS answers span mixed AlienNet zones"))
+                  (t (classify-dns-ips (cdr ips) z)))))
+             ((res/Err _)
+              (res/Err "ERR_ANET2_DNS_IP: DNS answer is neither IPv4 nor canonical IPv6"))))))))
+
+  ;; Enforce AlienNet anet-2 strict all-answers zone homogeneity: multi-A / dual-stack responses mixing
+  ;; public + LAN/metadata/loopback zones or containing any denied/disallowed zone fail closed.
+  (def net-live-anet2-dns-answers-ok ((ips (list str)) (allow-loopback bool)) -> (res/Result i64 str)
+    (if (null ips)
+      (res/Err "ERR_ANET2_DNS: empty DNS answer set")
+      (match (classify-dns-ips ips 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok z)
+         (cond
+           ((fx= z 3) (res/Ok z))
+           ((and (fx= z 1) allow-loopback) (res/Ok z))
+           ((fx= z 1) (res/Err "ERR_ANET2_DNS_LOOPBACK: loopback DNS answer denied"))
+           (t (res/Err "ERR_ANET2_DNS_ZONE: private/LAN or denied DNS answer zone")))))))
+
   ;; Validate every resolved IP against UrlPolicy and AlienNet AOSN1 (blocks DNS rebinding to private/metadata IPs!).
   (def- validate-ip-list ((ips (list str)) (host str) (scheme str) (port i64) (upol u/UrlPolicy)) -> (res/Result str str)
     (if (null ips)
@@ -141,7 +190,8 @@
              ((res/Err _) (validate-ip-list (cdr ips) host scheme port upol))))
           ((res/Err _) (validate-ip-list (cdr ips) host scheme port upol))))))
 
-  ;; Resolve hostname via pure RFC-1035 acr_net DNS and pin the first UrlPolicy+AOSN1-approved IP (zero TOCTOU rebind).
+  ;; Resolve hostname via pure RFC-1035 acr_net DNS, enforce anet-2 all-answers zone homogeneity,
+  ;; and pin the first UrlPolicy+AOSN1-approved IP (zero TOCTOU rebind).
   (def net-resolve-and-pin-ip ((su u/SafeUrl) (upol u/UrlPolicy) (timeout-ms i64))
       -> (res/Result str str) (!io !fs-ro !try)
     (let* ((orig (u/safeurl-origin su))
@@ -157,7 +207,9 @@
         (let ((ips (anet/acr-dns-resolve host timeout-ms)))
           (if (null ips)
             (res/Err (cat "ERR_DNS: failed to resolve host " host))
-            (validate-ip-list ips host scheme port upol))))))
+            (match (net-live-anet2-dns-answers-ok ips (u/urlpolicy-allow-loopback upol))
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (validate-ip-list ips host scheme port upol))))))))
 
   ;; Convert HttpFetchPlan header pair-list into a map and force the canonical Host header for IP-pinned sockets.
   (def- pairs-to-hdr-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
@@ -433,8 +485,39 @@
                               (get-or opts 'client-cert-pem "") "\0" (get-or opts 'client-cert-der "")))))
         (cat acc "|tls:" tag))))
 
+  ;; Close the latest TLS connection carried inside an HttpReadEx source on best effort.
+  (def- close-dl-tls ((src hp/DlSrc)) -> bool (!io !try)
+    (match src
+      ((hp/DlTls c) (let ((_ (xa-try (lambda () -> bool (tls/acr-tls-close c))))) t))
+      (_ t)))
+
+  ;; Perform one deadline-bounded DNS-rebind-safe HTTPS exchange using tls/acr-tls-write-deadline
+  ;; and hc/tls-read-http-response-ex so slowloris or half-open peers cannot hang writes or reads.
+  (def- https-fetch-dial-deadline ((dial-ip str) (port i64) (sni str) (method str) (req-path str)
+                                   (headers (map str str)) (body str) (tls-opts (map sym str))
+                                   (timeout-ms i64) (max-resp-bytes i64))
+      -> (? (map sym any)) (!io !fs-ro !try)
+    (let* ((tmo (if (fx> timeout-ms 0) timeout-ms 10000))
+           (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000)))
+           (conn (hc/tls-connect-safe dial-ip port sni (put tls-opts 'timeout-ms (str tmo)))))
+      (if (null conn)
+        nil
+        (let* ((wire (hc/format-http-request-wire sni port method req-path headers body nil))
+               (c2 (tls/acr-tls-write-deadline conn wire deadline-ns)))
+          (if (null c2)
+            (let ((_ (close-dl-tls (hp/DlTls conn))))
+              nil)
+            (let* ((rx (hc/tls-read-http-response-ex c2 "" method deadline-ns 65536 max-resp-bytes))
+                   (rp (hc/httpreadex-resp rx))
+                   (_ (close-dl-tls (hc/httpreadex-src rx))))
+              (if (null rp)
+                nil
+                (map (quote :status) (hc/httprespex-status rp)
+                     (quote :headers) (norm-hdr-pairs-loop (hc/httprespex-header-list rp) (map))
+                     (quote :body) (hc/httprespex-body rp)))))))))
+
   ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).
-  ;; Uses ACR Wave 13E `hc/https-fetch-dial-impl` (dial-ip + explicit SNI + pin/ca-pem trust) on HTTPS.
+  ;; Uses deadline-bounded `tls/acr-tls-write-deadline` + explicit SNI + pin/ca-pem trust on HTTPS.
   (def- fetch-hop-loop-tls ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
                             (upol u/UrlPolicy) (lims lim/BrowserLimits) (tls-opts (map sym str))
                             (timeout-ms i64) (check-sse? bool) (cap-mask i64)
@@ -453,12 +536,13 @@
                   (port (u/origin-port orig))
                   (sni (u/origin-host orig))
                   (trust-ok? (tls-opts-trust-ok? tls-opts))
+                  (max-b (lim/browserlimits-max-response-bytes lims))
                   (raw-resp
                     (cond
                       ((= sid (vs/SCHEME-HTTP))
                        (http/acr-http-request pinned-ip port "GET" rpath hdrs "" timeout-ms))
                       ((and (= sid (vs/SCHEME-HTTPS)) trust-ok?)
-                       (hc/https-fetch-dial-impl pinned-ip port sni "GET" rpath hdrs "" tls-opts timeout-ms))
+                       (https-fetch-dial-deadline pinned-ip port sni "GET" rpath hdrs "" tls-opts timeout-ms max-b))
                       (t nil))))
              (if (null raw-resp)
                (if (and (= sid (vs/SCHEME-HTTPS)) (not trust-ok?))
