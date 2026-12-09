@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 32 effectful]
+// [Alien pure view (rust) | 193 fns, 0 structs | 35 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -585,9 +585,9 @@ pub fn xa_xao_run_base_waves(forms: Val, base_mset: Val, start_id: Val, pass_num
     }
 }
 
-/// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+/// Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
 // !caps: !jit
-pub fn xa_xao_expand_priv_mod_macs(um: Val, mod_exps: Val) -> Val {
+pub fn xa_xao_expand_priv_mod_macs_with(um: Val, mod_exps: Val, sib_forms: Val) -> Val {
     let sp = xa_xao_split_unit_macs(um, mod_exps, None, None, None);
     let pmacs = nth(0, sp);
     let emacs = nth(1, sp);
@@ -599,9 +599,10 @@ pub fn xa_xao_expand_priv_mod_macs(um: Val, mod_exps: Val) -> Val {
         if (al_or(xa_umac_mentions_any(emacs, pmset), || xa_umac_mentions_any(others, pmset))).is_none() {
             um
         } else {
-            let start_id = (xa_umac_max_mg_loop(vec![um], 0) + 1);
-            let comb = xa_append_fast(pmacs, cons(vec![sym("__xa_xao_unit_sep__")], xa_append_fast(others, emacs)));
-            let res = xa_xao_run_base_waves(comb, pmset, start_id, 0, None, xa_umac_total_fuel());
+            let start_id = (xa_umac_max_mg_loop(vec![sib_forms, um], 0) + 1);
+            let pre = (if sib_forms.is_none() { pmacs } else { xa_append_fast(sib_forms, pmacs) });
+            let comb = xa_append_fast(pre, cons(vec![sym("__xa_xao_unit_sep__")], xa_append_fast(others, emacs)));
+            let res = xa_xao_run_base_waves(comb, pmset, start_id, 0, (!sib_forms.is_none()), xa_umac_total_fuel());
             if head(res).is_none() {
                 panic!("{}", concat("Macro expansion error: ", tail(res)));
             } else {
@@ -610,6 +611,12 @@ pub fn xa_xao_expand_priv_mod_macs(um: Val, mod_exps: Val) -> Val {
             }
         }
     }
+}
+
+/// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+// !caps: !jit
+pub fn xa_xao_expand_priv_mod_macs(um: Val, mod_exps: Val) -> Val {
+    xa_xao_expand_priv_mod_macs_with(um, mod_exps, None)
 }
 
 /// Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
@@ -798,9 +805,95 @@ pub fn xa_xao_unit_defines_mod_p(forms: Val, mnm: Val) -> Val {
     }
 }
 
-/// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-// !caps: !jit
-pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val, outer_types: Val, outer_mods: Val) -> Val {
+/// Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
+pub fn xa_xao_collect_unit_priv_macs(forms: Val, uid: Val, mod_exps: Val, rmap: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if (al_truthy(&(xa_umac_form_is_defmacro_p(f))) &&
+            al_truthy(&(xa_proper_list_p(f))) &&
+            (xa_list_len(f) >= 4) &&
+            symbolp(nth(1, f)) &&
+            (xa_xao_mac_exported_p(f, mod_exps)).is_none()) {
+            xa_xao_collect_unit_priv_macs(tail(forms), uid, mod_exps, rmap, cons(cons(uid, xa_xao_arw_mac_form(f, rmap)), acc))
+        } else {
+            xa_xao_collect_unit_priv_macs(tail(forms), uid, mod_exps, rmap, acc)
+        }
+    }
+}
+
+/// Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
+pub fn xa_xao_filter_other_uid(tforms: Val, self_uid: Val, acc: Val) -> Val {
+    if tforms.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(tforms);
+        xa_xao_filter_other_uid(tail(tforms), self_uid, (if (head(it) == self_uid) { acc } else { cons(it, acc) }))
+    }
+}
+
+/// Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
+pub fn xa_xao_strip_alias_defs(aliases: Val, acc: Val) -> Val {
+    if aliases.is_none() {
+        reverse(acc)
+    } else {
+        xa_xao_strip_alias_defs(tail(aliases), cons(nth(3, head(aliases)), acc))
+    }
+}
+
+/// Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
+pub fn xa_xao_dedup_tagged_helpers(tforms: Val, seen: Val, acc: Val) -> Val {
+    if tforms.is_none() {
+        cons(seen, reverse(acc))
+    } else {
+        let it = head(tforms);
+        let uid = head(it);
+        let hf = tail(it);
+        let hhd = (if (pairp(hf) && symbolp(head(hf))) { string_downcase(head(hf).to_string()) } else { "" });
+        let kind = if ((hhd == "struct") || (hhd == "defstruct") || (hhd == "data") || (hhd == "type")) {
+            "T:"
+        } else {
+            "V:"
+        };
+        let hnm0 = if (pairp(hf) && pairp(tail(hf))) {
+            {
+                let h1 = nth(1, hf);
+                string_downcase((if pairp(h1) { head(h1) } else { h1 }).to_string())
+            }
+        } else {
+            ""
+        };
+        let k = concat(kind, concat(uid.to_string(), concat(":", hnm0)));
+        if (!(xa_avl_get(k, seen)).is_none()) {
+            xa_xao_dedup_tagged_helpers(tail(tforms), seen, acc)
+        } else {
+            xa_xao_dedup_tagged_helpers(tail(tforms), xa_avl_put(k, true, seen), cons(it, acc))
+        }
+    }
+}
+
+/// Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`.
+pub fn xa_xao_sib_forms_for_unit(uid: Val, pmacs: Val, hmap: Val, tmap: Val, pub_raw: Val) -> Val {
+    if pmacs.is_none() {
+        None
+    } else {
+        let mmap = xa_xao_index_mac_map(pmacs, None);
+        let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
+        let h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+        let sib_h = xa_xao_filter_other_uid(h0, uid, None);
+        if sib_h.is_none() {
+            None
+        } else {
+            let pal = tail(xa_xao_collect_pub_aliases(sib_h, pub_raw, None, None));
+            xa_append_fast(xa_xao_strip_tags(sib_h, None), xa_xao_strip_alias_defs(pal, None))
+        }
+    }
+}
+
+/// Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+/// expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+pub fn xa_xao_pass1a_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val, outer_types: Val, outer_mods: Val) -> Val {
     if units.is_none() {
         cons(pub_rmap, reverse(uinfo_acc))
     } else {
@@ -820,10 +913,279 @@ pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val, o
         } else {
             u0
         };
-        let um = (if al_truthy(&(hasm)) { xa_xao_expand_priv_mod_macs(um0, mod_exps) } else { um0 });
-        let priv_rmap = xa_xao_collect_priv_rmap(um, uid, None);
-        let pub_rmap1 = xa_xao_collect_pub_rmap(um, uid, pub_rmap);
-        xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons(vec![uid, mod_exps, um, priv_rmap], uinfo_acc), outer_types, outer_mods)
+        let priv_rmap = xa_xao_collect_priv_rmap(um0, uid, None);
+        let pub_rmap1 = xa_xao_collect_pub_rmap(um0, uid, pub_rmap);
+        xa_xao_pass1a_units(tail(units), (uid + 1), pub_rmap1, cons(vec![uid, mod_exps, um0, priv_rmap, hasm], uinfo_acc), outer_types, outer_mods)
+    }
+}
+
+/// Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
+pub fn xa_xao_index_pass1a(uinfos: Val, pub_rmap: Val, hmap: Val, tmap: Val, pub_raw: Val) -> Val {
+    if uinfos.is_none() {
+        vec![hmap, tmap, pub_raw]
+    } else {
+        let ui = head(uinfos);
+        let uid = nth(0, ui);
+        let um0 = nth(2, ui);
+        let rmap = xa_xao_merge_avl(nth(3, ui), pub_rmap);
+        let hr = xa_xao_index_unit_helpers(um0, uid, rmap, hmap, tmap, None, pub_raw);
+        xa_xao_index_pass1a(tail(uinfos), pub_rmap, nth(0, hr), nth(1, hr), tail(nth(2, hr)))
+    }
+}
+
+/// Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
+pub fn xa_xao_mark_uids(tforms: Val, self_uid: Val, acc: Val) -> Val {
+    if tforms.is_none() {
+        acc
+    } else {
+        let u = head(head(tforms));
+        xa_xao_mark_uids(tail(tforms), self_uid, (if (u == self_uid) { acc } else { xa_avl_put(u.to_string(), true, acc) }))
+    }
+}
+
+/// Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
+pub fn xa_xao_pass1b_needed_uids(uinfos: Val, pub_rmap0: Val, hmap: Val, tmap: Val, acc: Val) -> Val {
+    if uinfos.is_none() {
+        acc
+    } else {
+        let ui = head(uinfos);
+        let uid = nth(0, ui);
+        let mod_exps = nth(1, ui);
+        let um0 = nth(2, ui);
+        let rmap = xa_xao_merge_avl(nth(3, ui), pub_rmap0);
+        let sp = xa_xao_split_unit_macs(um0, mod_exps, None, None, None);
+        let emacs_raw = nth(1, sp);
+        let acc1 = (if emacs_raw.is_none() { acc } else { xa_avl_put(uid.to_string(), true, acc) });
+        let pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, None);
+        let emacs = xa_xao_arw_mac_list(emacs_raw, uid, rmap, None);
+        let allm = xa_append_fast(pmacs, emacs);
+        if allm.is_none() {
+            xa_xao_pass1b_needed_uids(tail(uinfos), pub_rmap0, hmap, tmap, acc1)
+        } else {
+            let mmap = xa_xao_index_mac_map(allm, None);
+            let todo = xa_xao_seed_mac_syms(allm, hmap, tmap, None);
+            let h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+            xa_xao_pass1b_needed_uids(tail(uinfos), pub_rmap0, hmap, tmap, xa_xao_mark_uids(h0, uid, acc1))
+        }
+    }
+}
+
+/// Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
+pub fn xa_xao_arw_mac_list(ms: Val, uid: Val, rmap: Val, acc: Val) -> Val {
+    if ms.is_none() {
+        reverse(acc)
+    } else {
+        xa_xao_arw_mac_list(tail(ms), uid, rmap, cons(cons(uid, xa_xao_arw_mac_form(head(ms), rmap)), acc))
+    }
+}
+
+/// True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
+pub fn xa_xao_has_pending_sib_p(tforms: Val, self_uid: Val, pending: Val) -> Val {
+    if tforms.is_none() {
+        None
+    } else if ((!(head(head(tforms)) == self_uid)) &&
+        (!(xa_avl_get(head(head(tforms)).to_string(), pending)).is_none())) {
+        true
+    } else {
+        xa_xao_has_pending_sib_p(tail(tforms), self_uid, pending)
+    }
+}
+
+/// Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
+pub fn xa_xao_pass1b_pending_init(uinfos: Val, need_uids: Val, acc: Val) -> Val {
+    if uinfos.is_none() {
+        acc
+    } else {
+        let ui = head(uinfos);
+        let uid = nth(0, ui);
+        let mod_exps = nth(1, ui);
+        let um0 = nth(2, ui);
+        let hasm = nth(4, ui);
+        let has_pm = if al_truthy(&(hasm)) {
+            (
+                (!(xa_avl_get(uid.to_string(), need_uids)).is_none()) &&
+                (!(nth(0, xa_xao_split_unit_macs(um0, mod_exps, None, None, None))).is_none())
+            )
+        } else {
+            None
+        };
+        xa_xao_pass1b_pending_init(tail(uinfos), need_uids, (if al_truthy(&(has_pm)) { xa_avl_put(uid.to_string(), true, acc) } else { acc }))
+    }
+}
+
+/// One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+/// Returns `(list uinfos2 new-pending changed-p)`.
+// !caps: !jit
+pub fn xa_xao_pass1b_wave(uinfos: Val, pub_rmap0: Val, hmap: Val, tmap: Val, pub_raw: Val, pending: Val, force_2: Val, pend_acc: Val, chg: Val, acc: Val) -> Val {
+    if uinfos.is_none() {
+        vec![reverse(acc), pend_acc, chg]
+    } else {
+        let ui = head(uinfos);
+        let uid = nth(0, ui);
+        let mod_exps = nth(1, ui);
+        let um0 = nth(2, ui);
+        let priv_rmap0 = nth(3, ui);
+        let hasm = nth(4, ui);
+        if (xa_avl_get(uid.to_string(), pending)).is_none() {
+            xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, pend_acc, chg, cons(ui, acc))
+        } else {
+            let rmap = xa_xao_merge_avl(priv_rmap0, pub_rmap0);
+            let pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, None);
+            let mmap = xa_xao_index_mac_map(pmacs, None);
+            let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
+            let h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+            let blocked = (if force_2.is_none() { xa_xao_has_pending_sib_p(h0, uid, pending) } else { None });
+            if al_truthy(&(blocked)) {
+                xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, xa_avl_put(uid.to_string(), true, pend_acc), chg, cons(ui, acc))
+            } else {
+                let sib_h = xa_xao_filter_other_uid(h0, uid, None);
+                let sib_forms = if sib_h.is_none() {
+                    None
+                } else {
+                    {
+                        let pal = tail(xa_xao_collect_pub_aliases(sib_h, pub_raw, None, None));
+                        xa_append_fast(xa_xao_strip_tags(sib_h, None), xa_xao_strip_alias_defs(pal, None))
+                    }
+                };
+                let um = xa_xao_expand_priv_mod_macs_with(um0, mod_exps, sib_forms);
+                let priv_rmap1 = (if al_eq(um, um0) { priv_rmap0 } else { xa_xao_collect_priv_rmap(um, uid, None) });
+                xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, pend_acc, true, cons(vec![uid, mod_exps, um, priv_rmap1, hasm], acc))
+            }
+        }
+    }
+}
+
+/// Rebuild the shared public mangling map across all units after Pass 1b waves finish.
+pub fn xa_xao_pass1b_finish(uinfos: Val, pub_rmap: Val, acc: Val) -> Val {
+    if uinfos.is_none() {
+        cons(pub_rmap, reverse(acc))
+    } else {
+        let ui = head(uinfos);
+        let uid = nth(0, ui);
+        let um = nth(2, ui);
+        xa_xao_pass1b_finish(tail(uinfos), xa_xao_collect_pub_rmap(um, uid, pub_rmap), cons(vec![uid, nth(1, ui), um, nth(3, ui)], acc))
+    }
+}
+
+/// Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+/// can call a sibling helper whose own body relies on that sibling's private macro.
+// !caps: !jit
+pub fn xa_xao_pass1b_fixpt(uinfos: Val, pub_rmap0: Val, hmap: Val, tmap: Val, pub_raw: Val, pending: Val, round: Val) -> Val {
+    if (pending.is_none() || (round >= 16)) {
+        uinfos
+    } else {
+        let w = xa_xao_pass1b_wave(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, None, None, None, None);
+        let uinfos1 = nth(0, w);
+        let pend1 = nth(1, w);
+        let chg = nth(2, w);
+        if pend1.is_none() {
+            uinfos1
+        } else if chg.is_none() {
+            nth(0, xa_xao_pass1b_wave(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, true, None, None, None))
+        } else {
+            let pub1 = head(xa_xao_pass1b_finish(uinfos1, None, None));
+            let idx1 = xa_xao_index_pass1a(uinfos1, pub1, None, None, None);
+            xa_xao_pass1b_fixpt(uinfos1, pub1, nth(0, idx1), nth(1, idx1), nth(2, idx1), pend1, (round + 1))
+        }
+    }
+}
+
+/// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+/// (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+// !caps: !jit
+pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val, outer_types: Val, outer_mods: Val) -> Val {
+    let p1a = xa_xao_pass1a_units(units, uid, pub_rmap, None, outer_types, outer_mods);
+    let pub0 = head(p1a);
+    let uinfos0 = tail(p1a);
+    let idx = xa_xao_index_pass1a(uinfos0, pub0, None, None, None);
+    let need_uids = xa_xao_pass1b_needed_uids(uinfos0, pub0, nth(0, idx), nth(1, idx), None);
+    let pending0 = xa_xao_pass1b_pending_init(uinfos0, need_uids, None);
+    let uinfos1 = xa_xao_pass1b_fixpt(uinfos0, pub0, nth(0, idx), nth(1, idx), nth(2, idx), pending0, 0);
+    let fin = xa_xao_pass1b_finish(uinfos1, pub_rmap, None);
+    cons(head(fin), xa_append_fast(reverse(uinfo_acc), tail(fin)))
+}
+
+/// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
+pub fn xa_xao_collect_priv_ext_helpers(uinfos: Val, rmaps: Val, hmap: Val, tmap: Val, seen: Val, acc: Val) -> Val {
+    if uinfos.is_none() {
+        acc
+    } else {
+        let ui = head(uinfos);
+        let uid = nth(0, ui);
+        let mod_exps = nth(1, ui);
+        let um = nth(2, ui);
+        let rhit = xa_avl_get(uid.to_string(), rmaps);
+        let rmap = (if rhit.is_none() { None } else { tail(rhit) });
+        let pmacs = xa_xao_collect_unit_priv_macs(um, uid, mod_exps, rmap, None);
+        if pmacs.is_none() {
+            xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, seen, acc)
+        } else {
+            let mmap = xa_xao_index_mac_map(pmacs, None);
+            let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
+            let h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+            let sib_h = xa_xao_filter_other_uid(h0, uid, None);
+            let dd = xa_xao_dedup_tagged_helpers(sib_h, seen, None);
+            xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, head(dd), xa_append_fast(acc, tail(dd)))
+        }
+    }
+}
+
+/// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+/// plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+pub fn xa_xao_priv_mac_ext_refs(u0: Val, types_avl: Val) -> Val {
+    let um0 = xa_expand_modules_with_mods_opt(u0, types_avl, None, true);
+    let mod_exps = xa_xao_unit_mod_exports(u0, None);
+    let hr = xa_xao_index_unit_helpers(um0, 0, None, None, None, None, None);
+    let hmap = nth(0, hr);
+    let tmap = nth(1, hr);
+    let pmacs = xa_xao_collect_unit_priv_macs(um0, 0, mod_exps, None, None);
+    if pmacs.is_none() {
+        cons(None, None)
+    } else {
+        let mmap = xa_xao_index_mac_map(pmacs, None);
+        let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
+        let helpers = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+        let ext0 = xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None);
+        let ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
+        let need_full = (if (!ext_refs.is_none()) { xa_xao_unit_has_unqual_import_stk(vec![u0]) } else { None });
+        cons(ext_refs, need_full)
+    }
+}
+
+/// Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
+pub fn xa_xao_unit_has_unqual_import_stk(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if pairp(head(stk)).is_none() {
+        xa_xao_unit_has_unqual_import_stk(tail(stk))
+    } else {
+        let f = head(head(stk));
+        let rest = tail(head(stk));
+        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "import")) {
+            if al_truthy(&(xa_xao_imp_has_as_p(tail(tail(f))))) {
+                xa_xao_unit_has_unqual_import_stk(cons(rest, tail(stk)))
+            } else {
+                true
+            }
+        } else if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f))) {
+            xa_xao_unit_has_unqual_import_stk(cons(tail(tail(f)), cons(rest, tail(stk))))
+        } else {
+            xa_xao_unit_has_unqual_import_stk(cons(rest, tail(stk)))
+        }
+    }
+}
+
+/// True when an `(import M ...)` option list carries `:as`.
+pub fn xa_xao_imp_has_as_p(opts: Val) -> Val {
+    if pairp(opts).is_none() {
+        None
+    } else if (symbolp(head(opts)) && (string_downcase(head(opts).to_string()) == ":as")) {
+        true
+    } else {
+        xa_xao_imp_has_as_p(tail(opts))
     }
 }
 
@@ -1370,7 +1732,8 @@ pub fn xa_xao_macro_prelude(units: Val) -> Val {
     }
 }
 
-/// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+/// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+/// including cross-unit pure helpers called by module-private `defmacro`s.
 // !caps: !jit
 pub fn xa_xao_macro_prelude_with_types(units: Val, outer_types: Val, outer_mods: Val) -> Val {
     let p1 = xa_xao_pass1_units(units, 0, None, None, outer_types, outer_mods);
@@ -1384,12 +1747,18 @@ pub fn xa_xao_macro_prelude_with_types(units: Val, outer_types: Val, outer_mods:
     let priv_raw = head(raw_pair);
     let pub_raw = tail(raw_pair);
     let rmaps = nth(4, p2);
-    if tmacs0.is_none() {
+    let priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, None, None);
+    if (tmacs0.is_none() && priv_ext_h.is_none()) {
         None
     } else {
         let mmap0 = xa_xao_index_mac_map(tmacs0, None);
         let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None);
-        let helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
+        let helpers0a = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
+        let helpers0 = if priv_ext_h.is_none() {
+            helpers0a
+        } else {
+            tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers0a, priv_ext_h), None, None))
+        };
         let mgset = xa_xao_macgen_set(tmacs0, None);
         if mgset.is_none() {
             let pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None);
@@ -1405,7 +1774,12 @@ pub fn xa_xao_macro_prelude_with_types(units: Val, outer_types: Val, outer_mods:
             let tmacs1 = (if extra_tmacs.is_none() { tmacs0 } else { xa_append_fast(tmacs0, reverse(extra_tmacs)) });
             let mmap1 = xa_xao_index_mac_map(tmacs1, None);
             let todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, None));
-            let helpers1 = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None);
+            let helpers1a = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None);
+            let helpers1 = if priv_ext_h.is_none() {
+                helpers1a
+            } else {
+                tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers1a, priv_ext_h), None, None))
+            };
             let mg_seen = xa_xao_alias_names_set(mg_aliases, None);
             let pal = xa_xao_collect_pub_aliases(helpers1, pub_raw, mg_seen, None);
             let items = xa_xao_wrap_pre_items(xa_append_fast(helpers1, tmacs1), None);
