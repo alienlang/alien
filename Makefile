@@ -1285,13 +1285,17 @@ test-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
-# lib/os_hal_types.aln, the os_hal_types/os_hal_core unit and adversarial suite, and the modularity suite
-# (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas, zero-crypto-edit).
-test-os-hal: build/alien-compiler build/alien build/alien-run
+# lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
+# os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
+# modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
+# zero-crypto-edit), and the firmware-table parser suite.
+test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
 
