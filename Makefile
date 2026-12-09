@@ -1295,7 +1295,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
 # Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
@@ -1355,12 +1356,16 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_time.aln --bin "$$tmp/os_time.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_power.aln --bin "$$tmp/os_power.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln
 
 # Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,
 # Ring-3 AC/DF/UMIP witness, --nosmap/--noumip, watchdog, XSAVE, VirtIO-Blk/Net/GPU/Input, Cap32, IPC, faults).
