@@ -39,9 +39,13 @@ int a64_virtio_probe_all(void) {
     uint32_t dev_id = (uint32_t)rc;
     uint32_t intid = A64_INTID_BLK + k;
     if (dev_id == 1U && !found_net) {
+      if (a64_gicv3_bind_spi(intid, g_vslots[1].owner_slot) != 0) {
+        g_vslots[1].mmio_base = 0ULL;
+        g_vslots[1].intid = 0U;
+        return -4;
+      }
       g_vslots[1].mmio_base = base;
       g_vslots[1].intid = intid;
-      a64_gicv3_bind_spi(intid, g_vslots[1].owner_slot);
       found_net = 1U;
     } else if (dev_id == 2U && g_blk_cand_cnt < 4U) {
       g_blk_cands[g_blk_cand_cnt].mmio_base = base;
@@ -66,10 +70,14 @@ int a64_virtio_bind_blk_role(uint32_t cand_idx, uint64_t sector0_magic_le) {
   if (g_vslots[target_slot].mmio_base != 0ULL) {
     return -3; /* reject duplicate role binding */
   }
+  if (a64_gicv3_bind_spi(g_blk_cands[cand_idx].intid, g_vslots[target_slot].owner_slot) != 0) {
+    g_vslots[target_slot].mmio_base = 0ULL;
+    g_vslots[target_slot].intid = 0U;
+    return -4;
+  }
   g_vslots[target_slot].mmio_base = g_blk_cands[cand_idx].mmio_base;
   g_vslots[target_slot].intid = g_blk_cands[cand_idx].intid;
   g_blk_cands[cand_idx].bound = 1U;
-  a64_gicv3_bind_spi(g_vslots[target_slot].intid, g_vslots[target_slot].owner_slot);
   return 0;
 }
 

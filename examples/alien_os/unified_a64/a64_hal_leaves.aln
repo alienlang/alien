@@ -1,29 +1,89 @@
 ;;; examples/alien_os/unified_a64/a64_hal_leaves.aln -- Typed Alien-S HW-HAL AArch64 leaves for
 ;;; AlienOS Unified AArch64 (CAPSTONE-A64-V1): 8 --strict-unpriv GICv3/VirtIO-MMIO register and
-;;; policy leaves plus 4 privileged D4a GICv3 CPU-interface (ICC_* / DSB / ISB) leaves.
+;;; policy leaves plus 5 privileged D4a GICv3 CPU-interface/MPIDR (ICC_* / MPIDR / DSB / ISB) leaves.
 
-;; Unprivileged GICv3 Distributor/Redistributor and VirtIO-MMIO v2 register and policy leaves.
+;; Unprivileged GICv3 Distributor/Redistributor register and INTID ownership leaves.
 ;; Zero privileged ops; passes build/alien-ir-verify --strict-unpriv on both AArch64 and x86-64.
-(def xa-a64-hal-unpriv-src ()
-  '(;; Wakes GICv3 Redistributor: clears GICR_WAKER.ProcessorSleep (bit 1) at 0x0014 and polls
-    ;; ChildrenAsleep (bit 2) == 0 up to 1,000,000 spins. Returns 0 if awake, -1 short slice, -2 timeout.
-    (def hal_a64_gic_redist_wake ((gicr (slice u8 mut))) -> i64
-      (if (< (len gicr) 24) (return -1))
-      (let ((waker i64 (mmio-load-u32 gicr 20)))
-        (mmio-put-u32! gicr 20 (bit-and waker 4294967293))
-        (let ((spins i64 0))
-          (while (< spins 1000000)
-            (if (= (bit-and (mmio-load-u32 gicr 20) 4) 0)
-              (return 0))
-            (set! spins (+ spins 1)))
-          (return -2))))
+(def xa-a64-hal-unpriv-gic-src ()
+  '(;; Walks 128 KiB GICv3 Redistributor frames matching aff32 against GICR_TYPER[63:32], wakes
+    ;; GICR_WAKER, configures SGI 0 in SGI_base, polls GICR_CTLR.RWP, and verifies readback.
+    ;; Returns 0 on success, -1 short slice, -2 timeout, -3 readback mismatch, -4 affinity not found.
+    (def hal_a64_gic_redist_wake ((gicr (slice u8 mut)) (aff32 i64)) -> i64
+      (if (< (len gicr) 131072) (return -1))
+      (let ((want_aff i64 (bit-and aff32 4294967295))
+            (frame i64 0))
+        (while (<= (+ frame 131072) (len gicr))
+          (let ((typer_lo i64 (mmio-load-u32 gicr (+ frame 8)))
+                (typer_hi i64 (mmio-load-u32 gicr (+ frame 12))))
+            (if (= typer_hi want_aff)
+              (progn
+                (let ((waker i64 (mmio-load-u32 gicr (+ frame 20))))
+                  (mmio-put-u32! gicr (+ frame 20) (bit-and waker 4294967293)))
+                (fence-seq)
+                (let ((spins i64 0) (awake i64 0))
+                  (while (and (< spins 1000000) (= awake 0))
+                    (if (= (bit-and (mmio-load-u32 gicr (+ frame 20)) 4) 0)
+                      (set! awake 1)
+                      (set! spins (+ spins 1))))
+                  (if (= awake 0) (return -2)))
+                (mmio-put-u32! gicr (+ frame 65664) (bit-or (mmio-load-u32 gicr (+ frame 65664)) 1))
+                (mmio-put-u32! gicr (+ frame 68864) (bit-and (mmio-load-u32 gicr (+ frame 68864)) 4294967294))
+                (mmio-put-u32! gicr (+ frame 66560)
+                  (bit-or (bit-and (mmio-load-u32 gicr (+ frame 66560)) 4294967040) 128))
+                (mmio-put-u32! gicr (+ frame 65792) 1)
+                (fence-seq)
+                (let ((rspins i64 0) (rwp_ok i64 0))
+                  (while (and (< rspins 1000000) (= rwp_ok 0))
+                    (if (= (bit-and (mmio-load-u32 gicr frame) 8) 0)
+                      (set! rwp_ok 1)
+                      (set! rspins (+ rspins 1))))
+                  (if (= rwp_ok 0) (return -2)))
+                (if (or (= (bit-and (mmio-load-u32 gicr (+ frame 65664)) 1) 0)
+                        (= (bit-and (mmio-load-u32 gicr (+ frame 65792)) 1) 0))
+                  (return -3))
+                (return 0)))
+            (if (!= (bit-and typer_lo 16) 0) (return -4))
+            (set! frame (+ frame 131072))))
+        (return -4)))
 
-    ;; Enables GICv3 Distributor Group 1 NS with Affinity Routing (ARE_NS | EnableGrp1NS = 18).
-    ;; Returns 0 on success or -1 if gicd slice is shorter than 4 bytes.
+    ;; Enables GICv3 Distributor Group 1 NS via staged RWP-polled GICD_CTLR transitions:
+    ;; clear group enables -> RWP -> set ARE_NS -> RWP -> set EnableGrp1NS -> RWP + readbacks.
+    ;; Returns 0 on success, -1 short slice, -2 RWP timeout, -3 readback mismatch.
     (def hal_a64_gic_dist_enable ((gicd (slice u8 mut))) -> i64
       (if (< (len gicd) 4) (return -1))
-      (mmio-put-u32! gicd 0 18)
-      (return 0))
+      (let ((cur i64 (mmio-load-u32 gicd 0)))
+        (mmio-put-u32! gicd 0 (bit-and cur 4294967288))
+        (fence-seq)
+        (let ((s1 i64 0) (ok1 i64 0))
+          (while (and (< s1 1000000) (= ok1 0))
+            (if (= (bit-and (mmio-load-u32 gicd 0) 2147483648) 0)
+              (set! ok1 1)
+              (set! s1 (+ s1 1))))
+          (if (= ok1 0) (return -2)))
+        (let ((v1 i64 (mmio-load-u32 gicd 0)))
+          (if (!= (bit-and v1 7) 0) (return -3))
+          (mmio-put-u32! gicd 0 (bit-or v1 16))
+          (fence-seq)
+          (let ((s2 i64 0) (ok2 i64 0))
+            (while (and (< s2 1000000) (= ok2 0))
+              (if (= (bit-and (mmio-load-u32 gicd 0) 2147483648) 0)
+                (set! ok2 1)
+                (set! s2 (+ s2 1))))
+            (if (= ok2 0) (return -2)))
+          (let ((v2 i64 (mmio-load-u32 gicd 0)))
+            (if (or (!= (bit-and v2 16) 16) (!= (bit-and v2 7) 0)) (return -3))
+            (mmio-put-u32! gicd 0 (bit-or v2 2))
+            (fence-seq)
+            (let ((s3 i64 0) (ok3 i64 0))
+              (while (and (< s3 1000000) (= ok3 0))
+                (if (= (bit-and (mmio-load-u32 gicd 0) 2147483648) 0)
+                  (set! ok3 1)
+                  (set! s3 (+ s3 1))))
+              (if (= ok3 0) (return -2)))
+            (let ((v3 i64 (mmio-load-u32 gicd 0)))
+              (if (!= (bit-and v3 18) 18) (return -3))
+              (fence-seq)
+              (return 0))))))
 
     ;; Enables SPI INTID (32..95) in GICD_IGROUPR (0x0080 + 4*reg) and GICD_ISENABLER (0x0100 + 4*reg).
     ;; Returns 0 on success or -1 on invalid INTID or short gicd slice.
@@ -47,9 +107,12 @@
       (let ((owner i64 (load-u32 owners (* intid 4))))
         (if (>= owner 2147483648) (return 0))
         (if (= owner caller_slot) (return 1))
-        (return 0)))
+        (return 0)))))
 
-    ;; Probes one VirtIO-MMIO slot: verifies magic 0x74726976, filters to net (1) or blk (2),
+;; Unprivileged VirtIO-MMIO v2 probe, role classification, reset, and SYS_BLK_IO admission leaves.
+;; Zero privileged ops; passes build/alien-ir-verify --strict-unpriv on both AArch64 and x86-64.
+(def xa-a64-hal-unpriv-virtio-src ()
+  '(;; Probes one VirtIO-MMIO slot: verifies magic 0x74726976, filters to net (1) or blk (2),
     ;; and fails closed (-2) on legacy v1. Returns 1 or 2 on match, 0 non-target, -1 short slice.
     (def hal_a64_virtio_probe_slot ((mmio (slice u8))) -> i64
       (if (< (len mmio) 16) (return -1))
@@ -87,11 +150,21 @@
       (if (!= dma_quarantined 0) (return -116))
       (return 0))))
 
-;; Privileged D4a AArch64 GICv3 CPU-interface leaves (ICC_* MSR/MRS, DSB ISHST, ISB).
+;; Combined 8 unprivileged GICv3/VirtIO-MMIO leaves.
+(def xa-a64-hal-unpriv-src ()
+  (append (xa-a64-hal-unpriv-gic-src) (xa-a64-hal-unpriv-virtio-src)))
+
+;; Privileged D4a AArch64 GICv3 CPU-interface and MPIDR leaves (ICC_* / MPIDR_EL1 / DSB / ISB).
 ;; Passes build/alien-ir-verify on AArch64 and is rejected by --strict-unpriv.
 (def xa-a64-hal-priv-src ()
-  '(;; Enables GICv3 CPU interface Group 1 NS interrupts (ICC_PMR_EL1 = 0xFF, ICC_IGRPEN1_EL1 = 1, ISB).
+  '(;; Enables GICv3 CPU interface: SRE=1 + ISB + readback verify (-2 on fail), BPR1=0,
+    ;; CTLR.EOImode=0, PMR=0xFF (Tier-2 policy), IGRPEN1=1, ISB. Returns 0 on success.
     (def hal_a64_gic_cpu_init () -> i64
+      (a64-msr! ICC_SRE_EL1 (bit-or (a64-mrs ICC_SRE_EL1) 1))
+      (a64-isb)
+      (if (= (bit-and (a64-mrs ICC_SRE_EL1) 1) 0) (return -2))
+      (a64-msr! ICC_BPR1_EL1 0)
+      (a64-msr! ICC_CTLR_EL1 (bit-and (a64-mrs ICC_CTLR_EL1) -3))
       (a64-msr! ICC_PMR_EL1 255)
       (a64-msr! ICC_IGRPEN1_EL1 1)
       (a64-isb)
@@ -108,13 +181,20 @@
     (def hal_a64_gic_ack () -> i64
       (return (bit-and (a64-mrs ICC_IAR1_EL1) 16777215)))
 
-    ;; Completes interrupt intid via ICC_EOIR1_EL1 and ISB; filters spurious INTID 1023 as a no-op.
+    ;; Completes interrupt intid via ICC_EOIR1_EL1[23:0] and ISB; filters negative and special
+    ;; INTIDs (>= 1020, covering 1020..1023) as a no-op returning 0.
     (def hal_a64_gic_eoi ((intid i64)) -> i64
-      (if (= intid 1023) (return 0))
-      (a64-msr! ICC_EOIR1_EL1 intid)
+      (if (or (< intid 0) (>= intid 1020)) (return 0))
+      (a64-msr! ICC_EOIR1_EL1 (bit-and intid 16777215))
       (a64-isb)
-      (return 0))))
+      (return 0))
 
-;; Combined 12-leaf AArch64 HW-HAL module (8 unprivileged + 4 privileged D4a leaves).
+    ;; Reads MPIDR_EL1 and packs GICv3 32-bit affinity (Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0)
+    ;; matching GICR_TYPER[63:32].
+    (def hal_a64_gic_mpidr_aff () -> i64
+      (let ((m i64 (a64-mrs MPIDR_EL1)))
+        (return (bit-or (bit-and m 16777215) (bit-and (shr m 8) 4278190080)))))))
+
+;; Combined 13-leaf AArch64 HW-HAL module (8 unprivileged + 5 privileged D4a leaves).
 (def xa-a64-hal-all-src ()
   (append (xa-a64-hal-unpriv-src) (xa-a64-hal-priv-src)))
