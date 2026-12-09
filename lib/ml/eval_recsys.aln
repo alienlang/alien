@@ -30,7 +30,24 @@
           slice-ne-by-group
           fit-platt-calibration apply-platt-calibration
           paired-bootstrap-ne-delta
-          eval-summary-json)
+          eval-summary-json
+          StreamingWindowMetric make-streamingwindowmetric streamingwindowmetric-p
+          streamingwindowmetric-window-idx streamingwindowmetric-count
+          streamingwindowmetric-weight-sum streamingwindowmetric-weighted-pos-rate
+          streamingwindowmetric-raw-ne streamingwindowmetric-raw-cal-ratio
+          streamingwindowmetric-ewma-bias-applied streamingwindowmetric-ewma-ne
+          streamingwindowmetric-ewma-cal-ratio streamingwindowmetric-platt-ne
+          streamingwindowmetric-platt-cal-ratio
+          StreamingCalSummary make-streamingcalsummary streamingcalsummary-p
+          streamingcalsummary-n-windows streamingcalsummary-decay
+          streamingcalsummary-total-weight
+          streamingcalsummary-raw-ne streamingcalsummary-raw-cal-ratio
+          streamingcalsummary-ewma-ne streamingcalsummary-ewma-cal-ratio
+          streamingcalsummary-platt-ne streamingcalsummary-platt-cal-ratio
+          streamingcalsummary-max-raw-cal-drift streamingcalsummary-max-ewma-cal-drift
+          streamingcalsummary-final-ewma-bias streamingcalsummary-windows
+          online-ewma-bias-step eval-streaming-windowed-ne
+          streaming-cal-summary-json)
 
   (struct EvalSummary
     (count i64)
@@ -962,4 +979,287 @@
          ",\"ne\":" (json-f64 (evalsummary-ne s))
          ",\"roc_auc\":" (json-f64 (evalsummary-roc-auc s))
          ",\"cal_ratio\":" (json-f64 (evalsummary-cal-ratio s))
-         ",\"ece\":" (json-f64 (evalsummary-ece s)) "}")))
+         ",\"ece\":" (json-f64 (evalsummary-ece s)) "}"))
+  ;; ---------------------------------------------------------------------------
+  ;; Causal Streaming / Online Calibration & Windowed Drift Evaluation
+  ;; ---------------------------------------------------------------------------
+
+  (struct StreamingWindowMetric
+    (window-idx i64)
+    (count i64)
+    (weight-sum f64)
+    (weighted-pos-rate f64)
+    (raw-ne f64)
+    (raw-cal-ratio f64)
+    (ewma-bias-applied f64)
+    (ewma-ne f64)
+    (ewma-cal-ratio f64)
+    (platt-ne f64)
+    (platt-cal-ratio f64))
+
+  (struct StreamingCalSummary
+    (n-windows i64)
+    (decay f64)
+    (total-weight f64)
+    (raw-ne f64)
+    (raw-cal-ratio f64)
+    (ewma-ne f64)
+    (ewma-cal-ratio f64)
+    (platt-ne f64)
+    (platt-cal-ratio f64)
+    (max-raw-cal-drift f64)
+    (max-ewma-cal-drift f64)
+    (final-ewma-bias f64)
+    (windows (list StreamingWindowMetric)))
+
+  (def- bias-grad-hess-loop ((logits f64-vec) (labels f64-vec) (nw f64-vec)
+                             (shift f64) (i i64) (n i64)
+                             (g f64) (h f64)) -> (pair f64 f64)
+    (if (fx>= i n)
+      (cons g h)
+      (let* ((w (f64-vec-ref nw i))
+             (y (f64-vec-ref labels i))
+             (u (clamp-logit (f64+ (f64-vec-ref logits i) shift)))
+             (pr (sigmoid-clamped u))
+             (diff (f64- pr y))
+             (var (f64* pr (f64- 1.0 pr))))
+        (bias-grad-hess-loop logits labels nw shift (fx+ i 1) n
+          (f64+ g (f64* w diff))
+          (f64+ h (f64* w var))))))
+
+  (def- bias-newton-loop ((logits f64-vec) (labels f64-vec) (nw f64-vec)
+                          (base-b f64) (l2 f64) (delta f64)
+                          (it i64) (max-it i64) (n i64)) -> f64
+    (if (fx>= it max-it)
+      delta
+      (let* ((gh (bias-grad-hess-loop logits labels nw (f64+ base-b delta) 0 n 0.0 0.0))
+             (g (f64+ (car gh) (f64* l2 delta)))
+             (h (f64+ (cdr gh) (f64+ l2 1e-9))))
+        (if (num/f64-le (num/f64-abs g) 1e-12)
+          delta
+          (let* ((step (clamp-box (f64/ g h) -2.0 2.0))
+                 (nd (clamp-box (f64- delta step) -4.0 4.0)))
+            (if (num/f64-le (num/f64-abs (f64- nd delta)) 1e-12)
+              nd
+              (bias-newton-loop logits labels nw base-b l2 nd (fx+ it 1) max-it n)))))))
+
+  ;; Performs one strictly causal damped 1D Newton online bias update on a single
+  ;; evaluation window. Solves delta = argmin_d [weighted_BCE(z + cur_bias + d, y)
+  ;; + 0.5 * l2_reg * d^2] and returns clamp(cur_bias + decay * delta, -10, 10).
+  (def online-ewma-bias-step ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                              (cur-bias f64) (decay f64) (l2-reg f64)) -> f64
+    (let ((n (check-len3 "online-ewma-bias-step" logits labels weights)))
+      (cond
+        ((not (num/f64-finite-p cur-bias))
+         (error "online-ewma-bias-step: cur-bias must be finite"))
+        ((or (not (num/f64-finite-p decay)) (num/f64-le decay 0.0) (f64> decay 1.0))
+         (error "online-ewma-bias-step: decay must be in (0, 1]"))
+        ((or (not (num/f64-finite-p l2-reg)) (f64< l2-reg 0.0))
+         (error "online-ewma-bias-step: l2-reg must be finite and >= 0"))
+        ((fx= n 0) cur-bias)
+        (t
+         (let ((mx (max-weight-loop "online-ewma-bias-step" weights 0 n 0.0)))
+           (cond
+             ((or (any-nan-loop logits 0 n) (any-nan-loop labels 0 n)
+                  (any-nan-loop weights 0 n) (any-inf-loop weights 0 n))
+              (num/f64-nan))
+             ((num/f64-le mx 0.0) cur-bias)
+             (t
+              (let* ((nw (platt-norm-weights weights mx n))
+                     (delta (bias-newton-loop logits labels nw cur-bias l2-reg 0.0 0 15 n)))
+                (clamp-box (f64+ cur-bias (f64* decay delta)) -10.0 10.0)))))))))
+
+  (def- stream-count-loop ((wids i64-vec) (cnt !i64-vec) (i i64) (n i64) (nw i64)) -> !i64-vec
+    (if (fx>= i n)
+      cnt
+      (let ((w (i64-vec-ref wids i)))
+        (if (or (fx< w 0) (fx>= w nw))
+          (error "eval-streaming-windowed-ne: window-id out of [0, n-windows)")
+          (stream-count-loop wids
+            (i64-vec-set cnt w (fx+ (i64-vec-ref cnt w) 1))
+            (fx+ i 1) n nw)))))
+
+  (def- stream-prefix-loop ((cnt i64-vec) (off !i64-vec) (w i64) (nw i64) (acc i64)) -> !i64-vec
+    (if (fx>= w nw)
+      (i64-vec-set off nw acc)
+      (stream-prefix-loop cnt (i64-vec-set off w acc)
+        (fx+ w 1) nw (fx+ acc (i64-vec-ref cnt w)))))
+
+  (def- stream-scatter-loop ((wids i64-vec) (cur !i64-vec) (ord !i64-vec)
+                             (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      ord
+      (let* ((w (i64-vec-ref wids i))
+             (pos (i64-vec-ref cur w)))
+        (stream-scatter-loop wids
+          (i64-vec-set cur w (fx+ pos 1))
+          (i64-vec-set ord pos i)
+          (fx+ i 1) n))))
+
+  (def- stream-gather-loop ((src f64-vec) (ord i64-vec) (dst !f64-vec)
+                            (base i64) (j i64) (m i64)) -> f64-vec
+    (if (fx>= j m)
+      dst
+      (stream-gather-loop src ord
+        (f64-vec-set dst j (f64-vec-ref src (i64-vec-ref ord (fx+ base j))))
+        base (fx+ j 1) m)))
+
+  (def- shift-logits-loop ((src f64-vec) (dst !f64-vec) (a f64) (b f64)
+                           (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (shift-logits-loop src
+        (f64-vec-set dst i (f64+ (f64* a (f64-vec-ref src i)) b))
+        a b (fx+ i 1) n)))
+
+  (def- stream-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (stream-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- stream-metric-from-stats ((st vec)) -> (pair f64 f64)
+    (let* ((ws (at st 0))
+           (wys (at st 1))
+           (wps (at st 2))
+           (wls (at st 3)))
+      (if (num/f64-le ws 0.0)
+        (cons (num/f64-nan) (num/f64-nan))
+        (let* ((pw (f64/ wys ws))
+               (h0 (binary-entropy pw))
+               (ne (if (num/f64-le h0 0.0) (num/f64-nan) (f64/ (f64/ wls ws) h0)))
+               (cal (if (num/f64-le wys 0.0) (num/f64-nan) (f64/ wps wys))))
+          (cons ne cal)))))
+
+  (def- stream-update-drift ((cur-max f64) (cal f64)) -> f64
+    (if (not (num/f64-finite-p cal))
+      cur-max
+      (let ((d (num/f64-abs (f64- cal 1.0))))
+        (if (f64> d cur-max) d cur-max))))
+
+  (def- stream-window-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                            (off i64-vec) (ord i64-vec) (w i64) (nw i64)
+                            (decay f64) (l2 f64) (b-ewma f64) (pa f64) (pb f64)
+                            (scale-inv f64)
+                            (tot-ws f64) (tot-raw-ws f64) (tot-wy f64)
+                            (tot-raw-wp f64) (tot-raw-wl f64)
+                            (tot-ew-wp f64) (tot-ew-wl f64)
+                            (tot-pl-wp f64) (tot-pl-wl f64)
+                            (max-raw-d f64) (max-ew-d f64)
+                            (acc (list StreamingWindowMetric))) -> StreamingCalSummary
+    (if (fx>= w nw)
+      (let* ((pw (if (num/f64-le tot-ws 0.0) 0.0 (f64/ tot-wy tot-ws)))
+             (h0 (binary-entropy pw))
+             (g-raw-ne (if (or (num/f64-le tot-ws 0.0) (num/f64-le h0 0.0))
+                         (num/f64-nan) (f64/ (f64/ tot-raw-wl tot-ws) h0)))
+             (g-ew-ne (if (or (num/f64-le tot-ws 0.0) (num/f64-le h0 0.0))
+                        (num/f64-nan) (f64/ (f64/ tot-ew-wl tot-ws) h0)))
+             (g-pl-ne (if (or (num/f64-le tot-ws 0.0) (num/f64-le h0 0.0))
+                        (num/f64-nan) (f64/ (f64/ tot-pl-wl tot-ws) h0)))
+             (g-raw-cal (if (num/f64-le tot-wy 0.0) (num/f64-nan) (f64/ tot-raw-wp tot-wy)))
+             (g-ew-cal (if (num/f64-le tot-wy 0.0) (num/f64-nan) (f64/ tot-ew-wp tot-wy)))
+             (g-pl-cal (if (num/f64-le tot-wy 0.0) (num/f64-nan) (f64/ tot-pl-wp tot-wy))))
+        (make-streamingcalsummary nw decay tot-raw-ws
+          g-raw-ne g-raw-cal g-ew-ne g-ew-cal g-pl-ne g-pl-cal
+          max-raw-d max-ew-d b-ewma (reverse acc)))
+      (let* ((s0 (i64-vec-ref off w))
+             (s1 (i64-vec-ref off (fx+ w 1)))
+             (m (fx- s1 s0)))
+        (if (fx<= m 0)
+          (let ((wm (make-streamingwindowmetric w 0 0.0 (num/f64-nan)
+                      (num/f64-nan) (num/f64-nan) b-ewma
+                      (num/f64-nan) (num/f64-nan) (num/f64-nan) (num/f64-nan))))
+            (stream-window-loop logits labels weights off ord (fx+ w 1) nw
+              decay l2 b-ewma pa pb scale-inv
+              tot-ws tot-raw-ws tot-wy tot-raw-wp tot-raw-wl
+              tot-ew-wp tot-ew-wl tot-pl-wp tot-pl-wl
+              max-raw-d max-ew-d (cons wm acc)))
+          (let* ((lw (let (((b0 !f64-vec) (f64-vec-make m 0.0)))
+                       (stream-gather-loop logits ord b0 s0 0 m)))
+                 (yw (let (((b1 !f64-vec) (f64-vec-make m 0.0)))
+                       (stream-gather-loop labels ord b1 s0 0 m)))
+                 (ww (let (((b2 !f64-vec) (f64-vec-make m 0.0)))
+                       (stream-gather-loop weights ord b2 s0 0 m)))
+                 (z-ew (let (((b3 !f64-vec) (f64-vec-make m 0.0)))
+                         (shift-logits-loop lw b3 1.0 b-ewma 0 m)))
+                 (z-pl (let (((b4 !f64-vec) (f64-vec-make m 0.0)))
+                         (shift-logits-loop lw b4 pa pb 0 m)))
+                 (st-raw (bce-stats-loop-scaled lw yw ww scale-inv 0 m 0.0 0.0 0.0 0.0))
+                 (st-ew (bce-stats-loop-scaled z-ew yw ww scale-inv 0 m 0.0 0.0 0.0 0.0))
+                 (st-pl (bce-stats-loop-scaled z-pl yw ww scale-inv 0 m 0.0 0.0 0.0 0.0))
+                 (m-raw (stream-metric-from-stats st-raw))
+                 (m-ew (stream-metric-from-stats st-ew))
+                 (m-pl (stream-metric-from-stats st-pl))
+                 (w-raw-sum (f64/ (at st-raw 0) scale-inv))
+                 (w-pos (if (num/f64-le (at st-raw 0) 0.0) (num/f64-nan)
+                          (f64/ (at st-raw 1) (at st-raw 0))))
+                 (wm (make-streamingwindowmetric w m w-raw-sum w-pos
+                       (car m-raw) (cdr m-raw) b-ewma
+                       (car m-ew) (cdr m-ew) (car m-pl) (cdr m-pl)))
+                 ;; Strictly causal update from window w for subsequent windows > w.
+                 (cand-b (online-ewma-bias-step lw yw ww b-ewma decay l2))
+                 (next-b (if (num/f64-finite-p cand-b) cand-b b-ewma))
+                 (has-both (and (num/f64-finite-p (at st-raw 0)) (num/f64-finite-p (at st-raw 1))
+                                (f64> (at st-raw 1) 0.0) (f64< (at st-raw 1) (at st-raw 0))))
+                 (next-pl (if has-both (fit-platt-calibration lw yw ww 25) nil))
+                 (npa (if (and (not (null next-pl)) (num/f64-finite-p (plattcal-scale next-pl)))
+                        (plattcal-scale next-pl) pa))
+                 (npb (if (and (not (null next-pl)) (num/f64-finite-p (plattcal-bias next-pl)))
+                        (plattcal-bias next-pl) pb)))
+            (stream-window-loop logits labels weights off ord (fx+ w 1) nw
+              decay l2 next-b npa npb scale-inv
+              (f64+ tot-ws (at st-raw 0)) (f64+ tot-raw-ws w-raw-sum) (f64+ tot-wy (at st-raw 1))
+              (f64+ tot-raw-wp (at st-raw 2)) (f64+ tot-raw-wl (at st-raw 3))
+              (f64+ tot-ew-wp (at st-ew 2)) (f64+ tot-ew-wl (at st-ew 3))
+              (f64+ tot-pl-wp (at st-pl 2)) (f64+ tot-pl-wl (at st-pl 3))
+              (stream-update-drift max-raw-d (cdr m-raw))
+              (stream-update-drift max-ew-d (cdr m-ew))
+              (cons wm acc)))))))
+
+  ;; Evaluates chronological streaming windows 0..n-windows-1 with zero future
+  ;; lookahead, comparing static logits (b=0), causal EWMA online bias tracking,
+  ;; and causal lagged previous-window Newton Platt calibration.
+  (def eval-streaming-windowed-ne ((logits f64-vec) (labels f64-vec)
+                                   (weights f64-vec) (window-ids i64-vec)
+                                   (n-windows i64) (decay f64)
+                                   (l2-reg f64)) -> StreamingCalSummary
+    (let ((n (check-len3 "eval-streaming-windowed-ne" logits labels weights)))
+      (cond
+        ((not (fx= n (i64-vec-len window-ids)))
+         (error "eval-streaming-windowed-ne: window-ids length must match"))
+        ((fx< n-windows 1)
+         (error "eval-streaming-windowed-ne: n-windows must be >= 1"))
+        ((or (not (num/f64-finite-p decay)) (num/f64-le decay 0.0) (f64> decay 1.0))
+         (error "eval-streaming-windowed-ne: decay must be in (0, 1]"))
+        ((or (not (num/f64-finite-p l2-reg)) (f64< l2-reg 0.0))
+         (error "eval-streaming-windowed-ne: l2-reg must be finite and >= 0"))
+        (t
+         (let* ((mx (max-weight-loop "eval-streaming-windowed-ne" weights 0 n 0.0))
+                (inv-mx (if (and (num/f64-finite-p mx) (f64> mx 0.0)) (f64/ 1.0 mx) 1.0))
+                (scale-inv (if (num/f64-finite-p inv-mx) inv-mx 1.0))
+                (cnt (let (((c0 !i64-vec) (i64-vec-make n-windows 0)))
+                       (stream-count-loop window-ids c0 0 n n-windows)))
+                (off (let (((o0 !i64-vec) (i64-vec-make (fx+ n-windows 1) 0)))
+                       (stream-prefix-loop cnt o0 0 n-windows 0)))
+                (ord (let (((cur0 !i64-vec) (i64-vec-make (fx+ n-windows 1) 0))
+                           ((r0 !i64-vec) (i64-vec-make n 0)))
+                       (let (((cur1 !i64-vec) (stream-copy-i64 off cur0 0 (fx+ n-windows 1))))
+                         (stream-scatter-loop window-ids cur1 r0 0 n)))))
+           (stream-window-loop logits labels weights off ord 0 n-windows
+             decay l2-reg 0.0 1.0 0.0 scale-inv
+             0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 nil))))))
+
+  ;; Formats a StreamingCalSummary as a compact JSON object string.
+  (def streaming-cal-summary-json ((name str) (s StreamingCalSummary)) -> str
+    (cat "{\"name\":\"" (json-escape-loop name 0 (len name) nil) "\""
+         ",\"n_windows\":" (str (streamingcalsummary-n-windows s))
+         ",\"decay\":" (json-f64 (streamingcalsummary-decay s))
+         ",\"total_weight\":" (json-f64 (streamingcalsummary-total-weight s))
+         ",\"raw_ne\":" (json-f64 (streamingcalsummary-raw-ne s))
+         ",\"raw_cal_ratio\":" (json-f64 (streamingcalsummary-raw-cal-ratio s))
+         ",\"ewma_ne\":" (json-f64 (streamingcalsummary-ewma-ne s))
+         ",\"ewma_cal_ratio\":" (json-f64 (streamingcalsummary-ewma-cal-ratio s))
+         ",\"platt_ne\":" (json-f64 (streamingcalsummary-platt-ne s))
+         ",\"platt_cal_ratio\":" (json-f64 (streamingcalsummary-platt-cal-ratio s))
+         ",\"max_raw_cal_drift\":" (json-f64 (streamingcalsummary-max-raw-cal-drift s))
+         ",\"max_ewma_cal_drift\":" (json-f64 (streamingcalsummary-max-ewma-cal-drift s))
+         ",\"final_ewma_bias\":" (json-f64 (streamingcalsummary-final-ewma-bias s)) "}")))

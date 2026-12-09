@@ -1936,19 +1936,19 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
         }
+        /* Authoritative binding: validate dest_port, proto, ev_m_gen, and picker_space_epoch BEFORE mutating
+         * g_cap32_tbl so a stale/invalid ticket never leaks a live Cap32 slot. */
+        if (tk->dest_port == 0 || tk->proto == 0 || tk->ev_m_gen != g_ev_m_gen ||
+            tk->picker_space_epoch != g_space_epoch[tk->space_id]) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ESTALE;
+        }
         i64 h = cap32_mint(g_cap32_tbl, CAP32_LEN, objs, OBJS_LEN,
                            (i64)((u64)free_slot | ((u64)OBJ_CONSENT << 32)),
                            (i64)((u64)AOS_R_USE | ((u64)(CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) << 32)));
         if (h < 0) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
-        }
-        /* Authoritative binding: dest_port, proto, ev_m_gen, and picker_space_epoch are bound directly
-         * from the verified kernel ConsentTicket (never trusted from user cap32_mint_req). */
-        if (tk->dest_port == 0 || tk->proto == 0 || tk->ev_m_gen != g_ev_m_gen ||
-            tk->picker_space_epoch != g_space_epoch[tk->space_id]) {
-            spin_unlock_irqrestore(&permit_lock, prf);
-            return AOS_ESTALE;
         }
         tk->state = CTICKET_PUBLISHED;
         struct consent_bind *cb = &g_consent_bind[free_slot];

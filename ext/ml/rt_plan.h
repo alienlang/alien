@@ -77,7 +77,9 @@ typedef enum {
     POP_ADAGRAD_GUARDED,
     POP_GUARD_STEP_ADVANCE,
     /* Generic INT8 quantized inference matmul (W8A16, W8A8 static/dynamic). */
-    POP_QUANT_MATMUL
+    POP_QUANT_MATMUL,
+    /* Fused multi-tensor GPU/CPU AdamW step (reuses alien_optim_adamw_f32, 1 launch for K tensors). */
+    POP_ADAMW_MULTI
 } RtPlanOpKind;
 
 typedef enum {
@@ -172,7 +174,37 @@ typedef struct {
     int *lt_route;
     /* CR11-W3: literal hyperparameters of a guarded optimizer op (NULL for every other op). */
     RtOgCfg *og_cfg;
+    /* Fused multi-tensor AdamW step descriptor & refs (POP_ADAMW_MULTI only). */
+    struct RtPlanAdamwMulti *adamw_multi;
 } RtPlanOp;
+
+#define RT_PLAN_ADAMW_MULTI_MAX_K 512
+#define RT_PLAN_ADAMW_MULTI_ALLOWED_FLAGS \
+    (RT_OPTIM_F_DECOUPLED | RT_OPTIM_F_ZERO_GRAD | RT_OPTIM_F_LR_FROM_STATE | RT_OPTIM_F_NO_ADVANCE)
+
+struct RtPlanAdamwMulti {
+    RtPlanRef state_ref;
+    int k;
+    RtPlanRef *refs;        /* 4 * k refs: p, g, m, v */
+    double lr, beta1, beta2, eps, wd;
+    uint32_t flags;
+    /* Capture-owned descriptor state (reads op->dscratch; never mutated by eager runs). */
+    uint64_t *host_desc;
+    size_t host_desc_bytes;
+    uint64_t blk_off;
+    uint64_t chunk;
+    uint32_t n_blocks;
+    bool desc_uploaded;
+    bool desc_pending_flush;
+    /* Eager-only descriptor state (separate from op->dscratch so eager runs never clobber a live graph). */
+    RtCudaScratch eager_dscratch;
+    uint64_t *eager_host_desc;
+    size_t eager_host_desc_bytes;
+    uint64_t eager_blk_off;
+    uint64_t eager_chunk;
+    uint32_t eager_n_blocks;
+    bool eager_uploaded;
+};
 
 typedef struct {
     CUdeviceptr dev_ptr;
@@ -210,6 +242,8 @@ struct RtCompiledPlan {
     bool cgraph_enable;
     bool cg_captured;
     bool cg_disabled;
+    bool cg_tf32;
+    bool has_adamw_multi_in_ref;
     /* CR9-W3: compute epoch closed by the newest PLAN_RUN ASYNC replay (0 = none). Until a join proves it
      * complete, freeing the graph or its plan-owned buffers first joins the stream. */
     uint64_t cg_async_epoch;
@@ -453,6 +487,13 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     memset(pl->cg_out_numel, 0, sizeof(pl->cg_out_numel));
     memset(pl->cg_out_dtype, 0, sizeof(pl->cg_out_dtype));
     pl->cg_captured = false;
+    pl->cg_tf32 = false;
+    for (int i = 0; pl->ops && i < pl->n_ops; ++i) {
+        if (pl->ops[i].adamw_multi) {
+            pl->ops[i].adamw_multi->desc_uploaded = false;
+            pl->ops[i].adamw_multi->desc_pending_flush = false;
+        }
+    }
     /* Retired cuBLASLt buffers of freed streams wait for the last live graph, which may be this one. */
     if (had_exec && clean) rt_cublaslt_reap_retired(st);
     return clean;
@@ -685,6 +726,12 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
             free(pl->ops[i].dscratch);
             free(pl->ops[i].lt_route); /* CR10-W1 */
             free(pl->ops[i].og_cfg); /* CR11-W3 */
+            if (pl->ops[i].adamw_multi) {
+                free(pl->ops[i].adamw_multi->refs);
+                free(pl->ops[i].adamw_multi->host_desc);
+                free(pl->ops[i].adamw_multi->eager_host_desc);
+                free(pl->ops[i].adamw_multi);
+            }
             /* CR2-W3 end */
         }
         free(pl->ops);
@@ -705,9 +752,11 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
 /* True iff pl owns a CUDA Graph exec or device buffers, which freeing would cuMemFree. */
 static bool rt_plan_owns_cg(const RtCompiledPlan *pl) {
     if (pl->cg_exec || pl->cg_n_in > 0 || pl->cg_n_out > 0 || pl->cg_n_scratch > 0) return true;
-    /* CR2-W3: plan-owned persistent device scratch (TBE_BWD_ADAGRAD) is cuMemFree'd too. */
-    for (int i = 0; pl->ops && i < pl->n_ops; ++i)
+    /* CR2-W3: plan-owned persistent device scratch (TBE_BWD_ADAGRAD / ADAMW_MULTI) is cuMemFree'd too. */
+    for (int i = 0; pl->ops && i < pl->n_ops; ++i) {
         if (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr) return true;
+        if (pl->ops[i].adamw_multi && pl->ops[i].adamw_multi->eager_dscratch.ptr) return true;
+    }
     return false;
 }
 
@@ -718,14 +767,24 @@ static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
     /* CR2-W3 begin */
     if (pl->ops && st && st->is_cuda && st->cu.loaded) {
         bool any = false;
-        for (int i = 0; i < pl->n_ops; ++i) any = any || (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr);
+        for (int i = 0; i < pl->n_ops; ++i) {
+            any = any || (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr) ||
+                  (pl->ops[i].adamw_multi && pl->ops[i].adamw_multi->eager_dscratch.ptr);
+        }
         /* Eager runs may still have kernels reading the scratch in flight, on any stream they ran on. */
         if (any && clean && !st->cu.is_capturing)
             clean = st->has_user_streams ? rt_streams_drain_all(st, false) : rt_cuda_sync(st) == CUDA_SUCCESS;
         /* A failed join leaves the scratch to the context release instead of freeing live memory. */
-        for (int i = 0; i < pl->n_ops; ++i)
-            if (clean) rt_cuda_scratch_release(st, pl->ops[i].dscratch);
-            else if (pl->ops[i].dscratch) pl->ops[i].dscratch->ptr = 0;
+        for (int i = 0; i < pl->n_ops; ++i) {
+            if (clean) {
+                rt_cuda_scratch_release(st, pl->ops[i].dscratch);
+                if (pl->ops[i].adamw_multi)
+                    rt_cuda_scratch_release(st, &pl->ops[i].adamw_multi->eager_dscratch);
+            } else {
+                if (pl->ops[i].dscratch) pl->ops[i].dscratch->ptr = 0;
+                if (pl->ops[i].adamw_multi) pl->ops[i].adamw_multi->eager_dscratch.ptr = 0;
+            }
+        }
     }
     /* CR2-W3 end */
     /* CR1-W3 begin */
@@ -763,6 +822,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
              op->dims[5] != 0 || op->refs[7].kind != REF_NONE || !op->dscratch)) return false;
         /* In-place LT_GEMM bgradb / drelu_bgrad dbias cannot be p: (rejected at PLAN_CREATE). */
         /* CR2-W3 end */
+        if (k == POP_ADAMW_MULTI && (!op->adamw_multi || !op->dscratch)) return false;
         if (k == POP_KERNEL_LAUNCH) {
             if (!op->klaunch) return false;
             if (op->klaunch->checked) return false;
@@ -783,6 +843,15 @@ static bool rt_plan_ref_handles_live(RtState *st, const RtCompiledPlan *pl) {
         for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
             if (op->refs[r].kind == REF_HANDLE && !rt_lookup_handle(st, op->refs[r].handle))
                 return false;
+        }
+        if (op->kind == POP_ADAMW_MULTI && op->adamw_multi) {
+            const struct RtPlanAdamwMulti *am = op->adamw_multi;
+            if (am->state_ref.kind == REF_HANDLE && !rt_lookup_handle(st, am->state_ref.handle))
+                return false;
+            for (int t = 0; t < am->k * 4; ++t) {
+                if (am->refs[t].kind == REF_HANDLE && !rt_lookup_handle(st, am->refs[t].handle))
+                    return false;
+            }
         }
         if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
             for (int a = 0; a < op->klaunch->nargs; ++a) {
@@ -813,6 +882,18 @@ static unsigned rt_plan_inplace_mask(RtPlanOpKind k) {
 
 /* True when an op updates a non-register (caller-visible) tensor in place. */
 static bool rt_plan_op_mutates_ext(const RtPlanOp *op) {
+    if (op->kind == POP_ADAMW_MULTI && op->adamw_multi) {
+        const struct RtPlanAdamwMulti *am = op->adamw_multi;
+        if (am->state_ref.kind != REF_REG) return true;
+        bool zg = (am->flags & RT_OPTIM_F_ZERO_GRAD) != 0;
+        for (int t = 0; t < am->k; ++t) {
+            const RtPlanRef *r = &am->refs[t * 4];
+            if (r[0].kind != REF_REG || r[2].kind != REF_REG || r[3].kind != REF_REG ||
+                (zg && r[1].kind != REF_REG))
+                return true;
+        }
+        return false;
+    }
     unsigned mask = rt_plan_inplace_mask(op->kind);
     if (op->kind == POP_LT_GEMM &&
         ((RtLtEpilogue)op->dims[5] == RT_LT_BGRADB || (RtLtEpilogue)op->dims[5] == RT_LT_DRELU_BGRAD))
@@ -851,6 +932,25 @@ static bool rt_plan_input_aliases_update(RtState *st, const RtCompiledPlan *pl,
     if (!pl->cg_mutates_ext) return false;
     for (int i = 0; i < pl->n_ops; ++i) {
         const RtPlanOp *op = &pl->ops[i];
+        if (op->kind == POP_ADAMW_MULTI && op->adamw_multi) {
+            const struct RtPlanAdamwMulti *am = op->adamw_multi;
+            if (am->state_ref.kind == REF_HANDLE) {
+                const RtSlot *ms = rt_lookup_handle(st, am->state_ref.handle);
+                for (int k = 0; ms && k < ni; ++k)
+                    if (rt_plan_slots_alias(in_slots[k], ms)) return true;
+            }
+            bool zg = (am->flags & RT_OPTIM_F_ZERO_GRAD) != 0;
+            for (int t = 0; t < am->k; ++t) {
+                for (int j = 0; j < 4; ++j) {
+                    if (j == 1 && !zg) continue;
+                    const RtPlanRef *rf = &am->refs[t * 4 + j];
+                    const RtSlot *m = rf->kind == REF_HANDLE ? rt_lookup_handle(st, rf->handle) : NULL;
+                    for (int k = 0; m && k < ni; ++k)
+                        if (rt_plan_slots_alias(in_slots[k], m)) return true;
+                }
+            }
+            continue;
+        }
         unsigned mask = rt_plan_inplace_mask(op->kind); /* CR11-W3: guard ops too */
         if (op->kind == POP_LT_GEMM &&
             ((RtLtEpilogue)op->dims[5] == RT_LT_BGRADB || (RtLtEpilogue)op->dims[5] == RT_LT_DRELU_BGRAD))
@@ -870,7 +970,7 @@ static bool rt_plan_input_aliases_update(RtState *st, const RtCompiledPlan *pl,
 static void rt_plan_cgp_env(RtCompiledPlan *pl) {
     const char *pen = getenv("ALIEN_ML_PLAN_CG_PATCH");
     const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
-    pl->cg_patch_enable = pen && pen[0] == '1' && pen[1] == '\0';
+    pl->cg_patch_enable = !pl->has_adamw_multi_in_ref && pen && pen[0] == '1' && pen[1] == '\0';
     pl->cg_patch_release = !(ren && ren[0] == '0' && ren[1] == '\0');
 }
 
@@ -1527,6 +1627,571 @@ static bool rt_plan_exec_og(RtState *st, const RtPlanOp *op, const uint64_t *reg
     return ok;
 }
 /* CR11-W3 end */
+
+/* -------------------------------------------------------------------------
+ * Multi-Tensor Fused AdamW (POP_ADAMW_MULTI / ADAMW_MULTI_STEP) + TF32 Plan Invalidation
+ *
+ * Updates K (param, grad, m, v) f32 tuples + GPU-resident step state in ONE
+ * kernel launch (reusing alien_optim_adamw_f32 from rt_cuda_optim.h), with
+ * zero per-replay H2D copies inside captured PLAN_RUN CUDA Graphs.
+ * ------------------------------------------------------------------------- */
+
+/* Invalidates live captured CUDA Graphs and POP_LT_GEMM route memos across all
+ * compiled plans when SET_TF32 toggles st->tf32. */
+static void rt_plan_on_tf32_change(RtState *st) {
+    if (!st) return;
+    for (int i = 1; i < RT_MAX_PLANS; ++i) {
+        RtCompiledPlan *pl = st->plans[i];
+        if (!pl) continue;
+        (void)rt_plan_cg_destroy(st, pl);
+        for (int j = 0; pl->ops && j < pl->n_ops; ++j) {
+            if (pl->ops[j].lt_route) *pl->ops[j].lt_route = 0;
+        }
+    }
+}
+
+typedef struct {
+    uint64_t base;
+    uint64_t end;
+    bool is_write;
+} RtAdamwSpan;
+
+static int rt_adamw_span_cmp(const void *a, const void *b) {
+    const RtAdamwSpan *sa = (const RtAdamwSpan *)a;
+    const RtAdamwSpan *sb = (const RtAdamwSpan *)b;
+    if (sa->base != sb->base) return sa->base < sb->base ? -1 : 1;
+    if (sa->end != sb->end) return sa->end < sb->end ? -1 : 1;
+    return (int)sb->is_write - (int)sa->is_write;
+}
+
+static bool rt_adamw_multi_hyper_ok(double lr, double b1, double b2, double eps, double wd, uint32_t flags) {
+    return (flags & ~RT_PLAN_ADAMW_MULTI_ALLOWED_FLAGS) == 0u &&
+           isfinite(lr) && lr >= 0.0 &&
+           b1 >= 0.0 && b1 < 1.0 &&
+           b2 >= 0.0 && b2 < 1.0 &&
+           isfinite(eps) && eps >= 0.0 &&
+           isfinite(wd) && wd >= 0.0;
+}
+
+static bool rt_adamw_multi_validate_slots(RtState *st, RtSlot *state, uint64_t state_h, int k,
+                                          RtSlot *const *slots, uint32_t flags,
+                                          char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda) {
+        if (state_h == 0 || !rt_optim_state_by_handle(st, state_h, NULL, errcode, errbuf, errsz))
+            return false;
+    } else {
+        if (!state || state->is_cuda || state->dtype != DT_F32 ||
+            state->numel < RT_OPTIM_STATE_LANES || !state->host_ptr) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "ADAMW_MULTI_STEP CPU state must be an f32[%d] slot", RT_OPTIM_STATE_LANES);
+            return false;
+        }
+    }
+    size_t max_spans = (size_t)k * 4u + 1u;
+    RtAdamwSpan *spans = (RtAdamwSpan *)malloc(max_spans * sizeof(RtAdamwSpan));
+    if (!spans) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "ADAMW_MULTI_STEP overlap check alloc failed");
+        return false;
+    }
+    size_t ns = 0;
+    uint64_t st_base = st->is_cuda ? (uint64_t)state->dev_ptr : (uint64_t)(uintptr_t)state->host_ptr;
+    if (st->is_cuda && (st_base == 0 || (st_base & 15ULL) != 0ULL)) {
+        free(spans);
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "ADAMW_MULTI_STEP state requires a 16-byte aligned CUDA buffer");
+        return false;
+    }
+    spans[ns++] = (RtAdamwSpan){st_base, st_base + (uint64_t)state->nbytes, true};
+    bool zg = (flags & RT_OPTIM_F_ZERO_GRAD) != 0;
+    bool ok = true;
+    for (int t = 0; t < k && ok; ++t) {
+        RtSlot *sp = slots[t * 4 + 0];
+        RtSlot *sg = slots[t * 4 + 1];
+        RtSlot *sm = slots[t * 4 + 2];
+        RtSlot *sv = slots[t * 4 + 3];
+        if (!sp || !sg || !sm || !sv ||
+            sp->is_cuda != st->is_cuda || sg->is_cuda != st->is_cuda ||
+            sm->is_cuda != st->is_cuda || sv->is_cuda != st->is_cuda ||
+            sp->dtype != DT_F32 || sg->dtype != DT_F32 || sm->dtype != DT_F32 || sv->dtype != DT_F32) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "ADAMW_MULTI_STEP tuple %d requires live f32 tensors on session backend", t);
+            ok = false; break;
+        }
+        if (sp->numel != sg->numel || sp->numel != sm->numel || sp->numel != sv->numel) {
+            strcpy(errcode, "SHAPE_MISMATCH");
+            snprintf(errbuf, errsz, "ADAMW_MULTI_STEP tuple %d param/grad/m/v sizes differ", t);
+            ok = false; break;
+        }
+        RtSlot *tu[4] = {sp, sg, sm, sv};
+        for (int j = 0; j < 4; ++j) {
+            if (tu[j]->nbytes == 0) continue;
+            uint64_t b = st->is_cuda ? (uint64_t)tu[j]->dev_ptr : (uint64_t)(uintptr_t)tu[j]->host_ptr;
+            if (b == 0) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "ADAMW_MULTI_STEP tuple %d has null buffer", t);
+                ok = false; break;
+            }
+            if (st->is_cuda && (b & 15ULL) != 0ULL) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "ADAMW_MULTI_STEP tuple %d requires 16-byte aligned CUDA buffers", t);
+                ok = false; break;
+            }
+            spans[ns++] = (RtAdamwSpan){b, b + (uint64_t)tu[j]->nbytes, (j != 1) || zg};
+        }
+    }
+    if (ok && ns > 1) {
+        qsort(spans, ns, sizeof(RtAdamwSpan), rt_adamw_span_cmp);
+        uint64_t max_end = spans[0].end;
+        uint64_t max_write_end = spans[0].is_write ? spans[0].end : 0;
+        for (size_t i = 1; i < ns; ++i) {
+            bool conflict = spans[i].is_write ? (spans[i].base < max_end) : (spans[i].base < max_write_end);
+            if (conflict) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "ADAMW_MULTI_STEP updated tensor aliases another operand");
+                ok = false; break;
+            }
+            if (spans[i].end > max_end) max_end = spans[i].end;
+            if (spans[i].is_write && spans[i].end > max_write_end) max_write_end = spans[i].end;
+        }
+    }
+    free(spans);
+    return ok;
+}
+
+static bool rt_adamw_multi_build_desc(int k, RtSlot *const *slots, uint64_t **desc_out, size_t *bytes_out,
+                                      uint64_t *blk_off_out, uint64_t *chunk_out, uint32_t *nblk_out,
+                                      char *errcode, char *errbuf, size_t errsz) {
+    uint64_t total = 0;
+    for (int t = 0; t < k; ++t) total += (uint64_t)slots[t * 4]->numel;
+    uint64_t chunk = (total <= 262144ULL) ? 4096ULL : 8192ULL;
+    uint64_t nblk = 0;
+    for (int t = 0; t < k; ++t) {
+        uint64_t nc = ((uint64_t)slots[t * 4]->numel + chunk - 1ULL) / chunk;
+        if (nc > 0xFFFFFFFFULL) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "ADAMW_MULTI_STEP tensor too large");
+            return false;
+        }
+        nblk += nc;
+    }
+    bool dummy = (nblk == 0);
+    if (dummy) nblk = 1;
+    if (nblk > 0x7FFFFFFFULL) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "ADAMW_MULTI_STEP exceeds CTA grid limit");
+        return false;
+    }
+    uint64_t tens_words = ((uint64_t)k + 1ULL) * 8ULL;
+    uint64_t words = 8ULL + tens_words + nblk;
+    size_t desc_bytes = (size_t)(words * 8ULL);
+    uint64_t *buf = (uint64_t *)calloc((size_t)words, sizeof(uint64_t));
+    if (!buf) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "ADAMW_MULTI_STEP descriptor alloc failed");
+        return false;
+    }
+    uint64_t blk_off = (8ULL + tens_words) * 8ULL;
+    buf[0] = RT_OPTIM_MAGIC | ((uint64_t)RT_OPTIM_KIND_ADAM << 32);
+    buf[1] = (uint64_t)k;
+    buf[2] = nblk;
+    buf[3] = chunk;
+    buf[4] = 8;
+    buf[5] = 64;
+    buf[6] = blk_off;
+    double def_wd = -1.0;
+    uint64_t b = 0;
+    for (int t = 0; t < k; ++t) {
+        uint64_t *e = buf + 8 + (size_t)t * 8;
+        int64_t numel = slots[t * 4]->numel;
+        e[0] = (uint64_t)numel;
+        for (int j = 0; j < 4; ++j) e[1 + j] = (uint64_t)slots[t * 4 + j]->dev_ptr;
+        memcpy(&e[6], &def_wd, sizeof(double));
+        uint64_t nc = ((uint64_t)numel + chunk - 1ULL) / chunk;
+        for (uint64_t c = 0; c < nc; ++c) buf[8 + tens_words + b++] = ((uint64_t)t << 32) | c;
+    }
+    memcpy(&buf[8 + (size_t)k * 8 + 6], &def_wd, sizeof(double));
+    if (dummy) buf[8 + tens_words] = ((uint64_t)k << 32);
+    *desc_out = buf;
+    *bytes_out = desc_bytes;
+    *blk_off_out = blk_off;
+    *chunk_out = chunk;
+    *nblk_out = (uint32_t)nblk;
+    return true;
+}
+
+static void rt_adamw_multi_cpu(RtSlot *state, int k, RtSlot *const *slots,
+                               double lr, double b1, double b2, double eps, double wd, uint32_t flags) {
+    RtOptimStateImg img;
+    memcpy(&img, state->host_ptr, sizeof(img));
+    double lr_eff = (flags & RT_OPTIM_F_LR_FROM_STATE) ? img.lr : lr;
+    double b1_pow = img.beta1_pow * b1;
+    double b2_pow = img.beta2_pow * b2;
+    float step_size = (float)(-(lr_eff / (1.0 - b1_pow)));
+    float bc2s = (float)sqrt(1.0 - b2_pow);
+    float omb1 = (float)(1.0 - b1);
+    float neg_b1 = -(1.0f - omb1);
+    bool small_lerp = fabsf(omb1) < 0.5f;
+    float b2f = (float)b2;
+    float omb2 = (float)(1.0 - b2);
+    float epsf = (float)eps;
+    bool has_wd = wd != 0.0;
+    bool decoupled = (flags & RT_OPTIM_F_DECOUPLED) != 0;
+    bool zg = (flags & RT_OPTIM_F_ZERO_GRAD) != 0;
+    float wd_fac = decoupled ? (float)(1.0 - lr_eff * wd) : (float)wd;
+    for (int t = 0; t < k; ++t) {
+        float *P = (float *)slots[t * 4 + 0]->host_ptr;
+        float *G = (float *)slots[t * 4 + 1]->host_ptr;
+        float *M = (float *)slots[t * 4 + 2]->host_ptr;
+        float *V = (float *)slots[t * 4 + 3]->host_ptr;
+        int64_t n = slots[t * 4 + 0]->numel;
+        for (int64_t i = 0; i < n; ++i) {
+            float p = P[i], g = G[i], m = M[i], v = V[i];
+            if (has_wd) {
+                if (decoupled) p = p * wd_fac;
+                else g = fmaf(wd_fac, p, g);
+            }
+            float diff = g - m;
+            m = small_lerp ? fmaf(omb1, diff, m) : fmaf(diff, neg_b1, g);
+            v = fmaf(omb2, g * g, v * b2f);
+            float denom = sqrtf(v) / bc2s + epsf;
+            p = fmaf(step_size, m / denom, p);
+            P[i] = p; M[i] = m; V[i] = v;
+            if (zg) G[i] = 0.0f;
+        }
+    }
+    if (!(flags & RT_OPTIM_F_NO_ADVANCE)) {
+        img.beta1_pow = b1_pow;
+        img.beta2_pow = b2_pow;
+        img.step += 1.0f;
+        memcpy(state->host_ptr, &img, sizeof(img));
+    }
+}
+
+/* Parses ADAMW_MULTI_STEP <state> <lr> <b1> <b2> <eps> <wd> <flags> <K> <p0> <g0> <m0> <v0> ... */
+static bool rt_plan_parse_adamw_multi(RtState *st, char **toks, int ntoks, int n_inputs, int cur_op,
+                                      int *last_use, RtPlanOp *op, bool *has_in_ref_out,
+                                      char *errbuf, size_t errsz) {
+    if (ntoks < 13) {
+        snprintf(errbuf, errsz, "plan ADAMW_MULTI_STEP expects state lr b1 b2 eps wd flags K p0 g0 m0 v0 ...");
+        return false;
+    }
+    RtPlanRef state_ref = {0};
+    double lr = 0.0, b1 = 0.0, b2 = 0.0, eps = 0.0, wd = 0.0;
+    uint64_t flags64 = 0;
+    int k = 0;
+    if (!rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &state_ref, errbuf, errsz) ||
+        !rt_optim_parse_f64(toks[2], &lr) || !rt_optim_parse_f64(toks[3], &b1) ||
+        !rt_optim_parse_f64(toks[4], &b2) || !rt_optim_parse_f64(toks[5], &eps) ||
+        !rt_optim_parse_f64(toks[6], &wd) || !rt_parse_u64(toks[7], &flags64) ||
+        !rt_parse_int(toks[8], &k) || k < 1 || k > RT_PLAN_ADAMW_MULTI_MAX_K ||
+        ntoks != 9 + 4 * k || flags64 > UINT32_MAX ||
+        !rt_adamw_multi_hyper_ok(lr, b1, b2, eps, wd, (uint32_t)flags64)) {
+        if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan ADAMW_MULTI_STEP header or hyperparameters");
+        return false;
+    }
+    if (state_ref.kind == REF_INPUT || (st->is_cuda && state_ref.kind != REF_HANDLE)) {
+        snprintf(errbuf, errsz, "plan ADAMW_MULTI_STEP state must be a resident h: handle");
+        return false;
+    }
+    bool zg = (((uint32_t)flags64) & RT_OPTIM_F_ZERO_GRAD) != 0;
+    struct RtPlanAdamwMulti *am = (struct RtPlanAdamwMulti *)calloc(1, sizeof(*am));
+    RtPlanRef *refs = (RtPlanRef *)calloc((size_t)k * 4u, sizeof(RtPlanRef));
+    if (!am || !refs) {
+        free(am); free(refs);
+        snprintf(errbuf, errsz, "plan ADAMW_MULTI_STEP alloc failed");
+        return false;
+    }
+    bool has_in_ref = false;
+    for (int t = 0; t < k; ++t) {
+        for (int j = 0; j < 4; ++j) {
+            if (!rt_plan_parse_ref(toks[9 + t * 4 + j], n_inputs, cur_op, last_use, &refs[t * 4 + j], errbuf, errsz)) {
+                free(am); free(refs);
+                return false;
+            }
+            if (refs[t * 4 + j].kind == REF_INPUT) {
+                if (j != 1 || zg) {
+                    free(am); free(refs);
+                    snprintf(errbuf, errsz, "plan ADAMW_MULTI_STEP updated operand cannot be p:");
+                    return false;
+                }
+                has_in_ref = true;
+            }
+        }
+    }
+    if (st->is_cuda) {
+        op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch));
+        if (!op->dscratch) {
+            free(am); free(refs);
+            snprintf(errbuf, errsz, "plan ADAMW_MULTI_STEP scratch alloc failed");
+            return false;
+        }
+    }
+    am->state_ref = state_ref;
+    am->k = k;
+    am->refs = refs;
+    am->lr = lr; am->beta1 = b1; am->beta2 = b2; am->eps = eps; am->wd = wd;
+    am->flags = (uint32_t)flags64;
+    op->kind = POP_ADAMW_MULTI;
+    op->adamw_multi = am;
+    if (has_in_ref_out && has_in_ref) *has_in_ref_out = true;
+    return true;
+}
+
+/* Flushes any pending capture-time ADAMW_MULTI_STEP descriptors into their plan-owned
+ * device scratch buffers right after cuStreamEndCapture and before the first cuGraphLaunch. */
+static bool rt_plan_flush_adamw_descs(RtState *st, RtCompiledPlan *pl,
+                                      char *errcode, char *errbuf, size_t errsz) {
+    if (!st || !st->is_cuda || !pl || !pl->ops) return true;
+    for (int i = 0; i < pl->n_ops; ++i) {
+        RtPlanOp *op = &pl->ops[i];
+        if (op->kind != POP_ADAMW_MULTI || !op->adamw_multi || !op->adamw_multi->desc_pending_flush) continue;
+        struct RtPlanAdamwMulti *am = op->adamw_multi;
+        if (!op->dscratch || !op->dscratch->ptr || op->dscratch->bytes < am->host_desc_bytes || !am->host_desc) {
+            strcpy(errcode, "ERR_INTERNAL");
+            snprintf(errbuf, errsz, "ADAMW_MULTI_STEP capture scratch missing");
+            return false;
+        }
+        CUresult r = st->cu.cuMemcpyHtoD_v2(op->dscratch->ptr, am->host_desc, am->host_desc_bytes);
+        if (r != CUDA_SUCCESS) {
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "ADAMW_MULTI_STEP descriptor flush failed: %d", r);
+            return false;
+        }
+        am->desc_pending_flush = false;
+        am->desc_uploaded = true;
+    }
+    return true;
+}
+
+static bool rt_plan_exec_adamw_multi(RtState *st, const RtPlanOp *op, const uint64_t *reg_h,
+                                     RtSlot *const *in_slots, uint64_t *out_h, bool *mutated_ext,
+                                     char *errcode, char *errbuf, size_t errsz) {
+    struct RtPlanAdamwMulti *am = op->adamw_multi;
+    if (!am) {
+        strcpy(errcode, "ERR_INTERNAL"); snprintf(errbuf, errsz, "missing ADAMW_MULTI_STEP config"); return false;
+    }
+    if (st->is_cuda && st->cu.is_capturing && !st->plan_own_capture) {
+        strcpy(errcode, "ERR_CAPTURE");
+        snprintf(errbuf, errsz, "plan ADAMW_MULTI_STEP does not support external CGRAPH_BEGIN capture");
+        return false;
+    }
+    RtSlot *state = rt_plan_resolve_slot(st, &am->state_ref, reg_h, in_slots);
+    if (!state) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale state handle"); return false; }
+    uint64_t state_h = am->state_ref.kind == REF_HANDLE ? am->state_ref.handle : 0;
+    RtSlot *slots_buf[RT_PLAN_ADAMW_MULTI_MAX_K * 4];
+    for (int i = 0; i < am->k * 4; ++i) {
+        slots_buf[i] = rt_plan_resolve_slot(st, &am->refs[i], reg_h, in_slots);
+        if (!slots_buf[i]) {
+            strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale ADAMW_MULTI_STEP handle"); return false;
+        }
+    }
+    if (!rt_adamw_multi_validate_slots(st, state, state_h, am->k, slots_buf, am->flags, errcode, errbuf, errsz))
+        return false;
+
+    int oslot = rt_alloc_slot_ex(st, DT_U32, 1, false, out_h, errbuf, errsz);
+    if (oslot < 0) {
+        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    RtSlot *out_s = &st->slots[oslot];
+    if (!st->is_cuda) {
+        *(uint32_t *)out_s->host_ptr = 0u;
+        rt_adamw_multi_cpu(state, am->k, slots_buf, am->lr, am->beta1, am->beta2, am->eps, am->wd, am->flags);
+        if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
+        return true;
+    }
+    if (!rt_cuda_ensure_optim_mod(st, errcode, errbuf, errsz)) {
+        rt_free_slot_idx(st, oslot); *out_h = 0; return false;
+    }
+    RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
+    uint64_t *desc = NULL;
+    size_t desc_bytes = 0;
+    uint64_t blk_off = 0, chunk = 0;
+    uint32_t nblk = 0;
+    if (!rt_adamw_multi_build_desc(am->k, slots_buf, &desc, &desc_bytes, &blk_off, &chunk, &nblk,
+                                   errcode, errbuf, errsz)) {
+        rt_free_slot_idx(st, oslot); *out_h = 0; return false;
+    }
+    if (st->cu.cuMemsetD32Async(out_s->dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
+        free(desc); rt_free_slot_idx(st, oslot); *out_h = 0;
+        strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "ADAMW_MULTI_STEP status zero failed");
+        return false;
+    }
+    if (st->plan_warmup_dry) {
+        bool fresh = false;
+        bool ok = op->dscratch && rt_cuda_scratch_ensure(st, op->dscratch, desc_bytes, &fresh, errcode, errbuf, errsz);
+        free(desc);
+        if (!ok) { rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
+        am->desc_uploaded = false;
+        am->desc_pending_flush = false;
+        return true;
+    }
+    CUdeviceptr base_ptr = 0;
+    uint64_t use_blk_off = 0, use_chunk = 0;
+    uint32_t use_nblk = 0;
+    if (st->cu.is_capturing) {
+        if (!op->dscratch || !op->dscratch->ptr || op->dscratch->bytes < desc_bytes) {
+            free(desc); rt_free_slot_idx(st, oslot); *out_h = 0;
+            rt_cgraph_mark_failed(st);
+            strcpy(errcode, "ERR_CAPTURE"); snprintf(errbuf, errsz, "ADAMW_MULTI_STEP capture scratch too small");
+            return false;
+        }
+        free(am->host_desc);
+        am->host_desc = desc;
+        am->host_desc_bytes = desc_bytes;
+        am->blk_off = blk_off;
+        am->chunk = chunk;
+        am->n_blocks = nblk;
+        am->desc_uploaded = false;
+        am->desc_pending_flush = true;
+        base_ptr = op->dscratch->ptr;
+        use_blk_off = am->blk_off;
+        use_chunk = am->chunk;
+        use_nblk = am->n_blocks;
+    } else {
+        /* Eager execution uses am->eager_dscratch, keeping capture-owned op->dscratch untouched. */
+        bool same = am->eager_uploaded && am->eager_dscratch.ptr && am->eager_host_desc &&
+                    am->eager_host_desc_bytes == desc_bytes &&
+                    memcmp(am->eager_host_desc, desc, desc_bytes) == 0;
+        if (!same) {
+            bool fresh = false;
+            if (!rt_cuda_scratch_ensure(st, &am->eager_dscratch, desc_bytes, &fresh, errcode, errbuf, errsz)) {
+                free(desc); rt_free_slot_idx(st, oslot); *out_h = 0; return false;
+            }
+            if (rt_cuda_sync(st) != CUDA_SUCCESS ||
+                st->cu.cuMemcpyHtoD_v2(am->eager_dscratch.ptr, desc, desc_bytes) != CUDA_SUCCESS) {
+                free(desc); rt_free_slot_idx(st, oslot); *out_h = 0;
+                strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "ADAMW_MULTI_STEP descriptor upload failed");
+                return false;
+            }
+            free(am->eager_host_desc);
+            am->eager_host_desc = desc;
+            am->eager_host_desc_bytes = desc_bytes;
+            am->eager_blk_off = blk_off;
+            am->eager_chunk = chunk;
+            am->eager_n_blocks = nblk;
+            am->eager_uploaded = true;
+        } else {
+            free(desc);
+        }
+        base_ptr = am->eager_dscratch.ptr;
+        use_blk_off = am->eager_blk_off;
+        use_chunk = am->eager_chunk;
+        use_nblk = am->eager_n_blocks;
+    }
+    CUdeviceptr pblk = base_ptr + (CUdeviceptr)use_blk_off;
+    CUdeviceptr ptens = base_ptr + 64u;
+    uint64_t ch = use_chunk;
+    CUdeviceptr pst = state->dev_ptr;
+    uint32_t nb = use_nblk;
+    uint32_t fl = am->flags;
+    double lr = am->lr, b1 = am->beta1, b2 = am->beta2, eps = am->eps, wd = am->wd;
+    void *params[11] = { &pblk, &ptens, &ch, &pst, &nb, &fl, &lr, &b1, &b2, &eps, &wd };
+    CUresult r = st->cu.cuLaunchKernel(cx->fn_adamw_f32, nb, 1u, 1u, RT_OPTIM_THREADS, 1u, 1u, 0,
+                                       st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, oslot); *out_h = 0;
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "ADAMW_MULTI_STEP launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true;
+    return true;
+}
+
+/* Standalone RPC: V1 <req_id> ADAMW_MULTI_STEP <state_h> <lr> <b1> <b2> <eps> <wd> <flags> <K> <p0> <g0> <m0> <v0> ... */
+static void handle_adamw_multi_step(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
+    if (ntoks < 15) {
+        send_err(fd, req_id, 0, "ERR_PARSE", "ADAMW_MULTI_STEP expects state lr b1 b2 eps wd flags K p0 g0 m0 v0 ...");
+        return;
+    }
+    uint64_t state_h = 0, flags64 = 0;
+    double lr = 0.0, b1 = 0.0, b2 = 0.0, eps = 0.0, wd = 0.0;
+    int k = 0;
+    if (!rt_parse_u64(toks[3], &state_h) || !rt_optim_parse_f64(toks[4], &lr) ||
+        !rt_optim_parse_f64(toks[5], &b1) || !rt_optim_parse_f64(toks[6], &b2) ||
+        !rt_optim_parse_f64(toks[7], &eps) || !rt_optim_parse_f64(toks[8], &wd) ||
+        !rt_parse_u64(toks[9], &flags64) || !rt_parse_int(toks[10], &k) ||
+        k < 1 || k > RT_PLAN_ADAMW_MULTI_MAX_K || ntoks != 11 + 4 * k || flags64 > UINT32_MAX ||
+        !rt_adamw_multi_hyper_ok(lr, b1, b2, eps, wd, (uint32_t)flags64)) {
+        send_err(fd, req_id, 0, "ERR_PARSE", "bad ADAMW_MULTI_STEP arguments");
+        return;
+    }
+    if (st->is_cuda && st->cu.is_capturing) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", "standalone ADAMW_MULTI_STEP is not allowed during CGRAPH capture; use PLAN_CREATE or OPTIM_MULTI_ADAMW");
+        return;
+    }
+    RtSlot *state = rt_lookup_handle(st, state_h);
+    if (!state) { send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale state handle"); return; }
+    RtSlot *slots_buf[RT_PLAN_ADAMW_MULTI_MAX_K * 4];
+    for (int i = 0; i < k * 4; ++i) {
+        uint64_t h = 0;
+        if (!rt_parse_u64(toks[11 + i], &h) || !(slots_buf[i] = rt_lookup_handle(st, h))) {
+            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale ADAMW_MULTI_STEP handle");
+            return;
+        }
+    }
+    char errcode[64] = {0}, errbuf[256] = {0};
+    if (!rt_adamw_multi_validate_slots(st, state, state_h, k, slots_buf, (uint32_t)flags64,
+                                       errcode, errbuf, sizeof(errbuf))) {
+        send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf);
+        return;
+    }
+    if (!st->is_cuda) {
+        rt_adamw_multi_cpu(state, k, slots_buf, lr, b1, b2, eps, wd, (uint32_t)flags64);
+        send_ok(fd, req_id, NULL);
+        return;
+    }
+    if (!rt_cuda_ensure_optim_mod(st, errcode, errbuf, sizeof(errbuf))) {
+        send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_CUDA", errbuf);
+        return;
+    }
+    RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
+    uint64_t *desc = NULL;
+    size_t desc_bytes = 0;
+    uint64_t blk_off = 0, chunk = 0;
+    uint32_t nblk = 0;
+    if (!rt_adamw_multi_build_desc(k, slots_buf, &desc, &desc_bytes, &blk_off, &chunk, &nblk,
+                                   errcode, errbuf, sizeof(errbuf))) {
+        send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_OOM", errbuf);
+        return;
+    }
+    if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        free(desc); send_err(fd, req_id, 0, "ERR_CUDA", "CUDA sync failed before ADAMW_MULTI_STEP"); return;
+    }
+    if (cx->multi_step_alloc < desc_bytes) {
+        if (cx->multi_step_dev) {
+            (void)st->cu.cuMemFree_v2(cx->multi_step_dev);
+            cx->multi_step_dev = 0;
+            cx->multi_step_alloc = 0;
+        }
+        size_t alloc_sz = (desc_bytes + 4095u) & ~(size_t)4095u;
+        if (st->cu.cuMemAlloc_v2(&cx->multi_step_dev, alloc_sz) != CUDA_SUCCESS) {
+            free(desc); send_err(fd, req_id, 0, "ERR_OOM", "ADAMW_MULTI_STEP scratch alloc failed"); return;
+        }
+        cx->multi_step_alloc = alloc_sz;
+        st->cuda_allocs++;
+    }
+    CUresult r = st->cu.cuMemcpyHtoD_v2(cx->multi_step_dev, desc, desc_bytes);
+    free(desc);
+    if (r != CUDA_SUCCESS) {
+        send_err(fd, req_id, 0, "ERR_CUDA", "ADAMW_MULTI_STEP descriptor upload failed"); return;
+    }
+    CUdeviceptr pblk = cx->multi_step_dev + (CUdeviceptr)blk_off;
+    CUdeviceptr ptens = cx->multi_step_dev + 64u;
+    CUdeviceptr pst = state->dev_ptr;
+    uint32_t fl = (uint32_t)flags64;
+    void *params[11] = { &pblk, &ptens, &chunk, &pst, &nblk, &fl, &lr, &b1, &b2, &eps, &wd };
+    r = st->cu.cuLaunchKernel(cx->fn_adamw_f32, nblk, 1u, 1u, RT_OPTIM_THREADS, 1u, 1u, 0,
+                              st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        send_err(fd, req_id, 0, "ERR_CUDA", "ADAMW_MULTI_STEP launch failed"); return;
+    }
+    st->cuda_launches++;
+    send_ok(fd, req_id, NULL);
+}
 
 
 static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
@@ -2417,7 +3082,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     for (uint64_t i = 0; i < no; ++i) is_out[out_regs[i]] = true;
 
     for (uint64_t i = 0; i < k; ++i) {
-        int ont = split_ws(lines[3 + i], toks, 64);
+        int ont = split_ws(lines[3 + i], toks, RT_PLAN_MAX_IO + 16);
         if (ont <= 0) {
             free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "empty plan op at %llu", (unsigned long long)i);
@@ -2430,7 +3095,11 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         }
         errcode[0] = '\0';
         errbuf[0] = '\0';
-        if (!rt_plan_parse_op(st, toks, ont, (int)ni, (int)i, last_use, &ops[i], errcode, errbuf, errsz)) {
+        bool parsed_ok = strcmp(toks[0], "ADAMW_MULTI_STEP") == 0
+            ? rt_plan_parse_adamw_multi(st, toks, ont, (int)ni, (int)i, last_use, &ops[i],
+                                        &pl->has_adamw_multi_in_ref, errbuf, errsz)
+            : rt_plan_parse_op(st, toks, ont, (int)ni, (int)i, last_use, &ops[i], errcode, errbuf, errsz);
+        if (!parsed_ok) {
             *failed_at = (int)i;
             free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
             if (!errcode[0]) strcpy(errcode, "ERR_PARSE");
@@ -2481,8 +3150,12 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
      * disturbed; high-level ml-compile-fast enables it when the reduce-overhead
      * path is desired. ALIEN_ML_PLAN_CGRAPH=0 unconditionally disables it. */
     if (st->is_cuda && st->cu.loaded && rt_cgraph_plan_supported(st) && rt_plan_is_cgraph_safe(pl)) {
-        const char *en = getenv("ALIEN_ML_PLAN_CGRAPH");
-        pl->cgraph_enable = (en && en[0] == '1' && en[1] == '\0');
+        if (st->plan_cgraph_mode != 0) {
+            pl->cgraph_enable = st->plan_cgraph_mode > 0;
+        } else {
+            const char *en = getenv("ALIEN_ML_PLAN_CGRAPH");
+            pl->cgraph_enable = (en && en[0] == '1' && en[1] == '\0');
+        }
     }
     pl->cg_mutates_ext = rt_plan_mutates_ext(pl);
     /* CR3-W1: zero-copy bound replay inputs (ALIEN_ML_PLAN_CG_BIND=0 keeps every input staged). */
@@ -2492,6 +3165,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         const char *cen = getenv("ALIEN_ML_PLAN_CG_BATCH_COPY");
         pl->cg_bcopy_enable = !(cen && cen[0] == '0' && cen[1] == '\0');
         rt_plan_cgp_env(pl); /* CR11-W5 */
+        if (pl->has_adamw_multi_in_ref) pl->cg_patch_enable = false;
     }
     st->plans[slot_id] = pl;
     *out_plan_id = pl->id;
@@ -3434,6 +4108,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         case POP_ADAGRAD_GUARDED:
         case POP_GUARD_STEP_ADVANCE:
             return rt_plan_exec_og(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
+        case POP_ADAMW_MULTI:
+            return rt_plan_exec_adamw_multi(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
         case POP_GEMM_EPI: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
@@ -3624,9 +4300,9 @@ static void rt_plan_send_outputs(RtState *st, int fd, uint64_t req_id,
 
 /* Returns true when the input signature on this PLAN_RUN still matches the one
  * captured by the plan's live CUDA Graph. */
-static bool rt_plan_cg_sig_match(const RtCompiledPlan *pl,
+static bool rt_plan_cg_sig_match(const RtState *st, const RtCompiledPlan *pl,
                                  RtSlot *const *in_slots, int ni) {
-    if (!pl->cg_captured || pl->cg_n_in != ni) return false;
+    if (!pl->cg_captured || pl->cg_n_in != ni || pl->cg_tf32 != st->tf32) return false;
     for (int i = 0; i < ni; ++i) {
         RtSlot *s = in_slots[i];
         if (!s || !s->is_cuda ||
@@ -4170,8 +4846,9 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     /* CR3-W1: bound-input move bookkeeping runs on signature hits and misses alike. A capture forced
      * by the bind policy (a bound input moved while the signature still matched, or a pending bind)
      * is counted in cg_bind_captures, apart from first-run and signature-change captures. */
-    bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !cg_alias;
-    bool cg_sig = cg_elig && rt_plan_cg_sig_match(pl, in_slots, (int)ni);
+    bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
+                   st->plan_cgraph_mode >= 0 && !cg_alias;
+    bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)ni);
     bool cg_bind_capture = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)ni) && cg_sig;
     if (cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
         rt_plan_ref_handles_live(st, pl) && rt_plan_cg_bind_gate(st, pl, in_slots, (int)ni, &cg_bind_capture)) {
@@ -4254,7 +4931,8 @@ cg_replay_fail:
     int failed_at = 0, n_written = 0;
     uint64_t colred_before = st->colred_launches; /* CR5-W1: reset at plan_exec */
     bool do_capture = (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
-                       !pl->cg_disabled && !cg_alias && rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
+                       st->plan_cgraph_mode >= 0 && !pl->cg_disabled && !cg_alias &&
+                       rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
     static RtPlanCaptureScratch *plan_capture_scratch;
     /* Set once this run begins its own capture; the warm-up has then already run every op. */
@@ -4301,6 +4979,17 @@ cg_replay_fail:
         for (int i = 0; do_capture && i < pl->n_ops; ++i) {
             if (rt_plan_inplace_mask(pl->ops[i].kind) != 0u && pl->ops[i].kind != POP_TBE_BWD_ADAGRAD) {
                 if (!rt_og_prepare_capture(st)) {
+                    pl->cg_disabled = true;
+                    do_capture = false;
+                }
+                break;
+            }
+        }
+        /* Pre-load the multi-tensor optimizer PTX module outside capture for POP_ADAMW_MULTI. */
+        for (int i = 0; do_capture && i < pl->n_ops; ++i) {
+            if (pl->ops[i].kind == POP_ADAMW_MULTI) {
+                char ec[64] = {0}, eb[256] = {0};
+                if (!rt_cuda_ensure_optim_mod(st, ec, eb, sizeof(eb))) {
                     pl->cg_disabled = true;
                     do_capture = false;
                 }
@@ -4593,9 +5282,15 @@ plan_exec:
             reg_h[i] = 0;
         }
         pl->cg_captured = true;
+        pl->cg_tf32 = st->tf32;
         pl->cg_captures++;
         rt_plan_cg_patch_attach(st, pl, graph); /* CR11-W5: takes the template graph */
         graph = NULL;
+        if (!rt_plan_flush_adamw_descs(st, pl, errcode, errbuf, sizeof(errbuf))) {
+            failed_at = pl->n_ops;
+            rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
+            goto plan_failed;
+        }
         /* CR3-W1 begin */
         {
             bool any_bound = false;
