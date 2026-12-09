@@ -830,7 +830,7 @@ pub fn xa_air_opt_licm_cand_op(ins: Val, dsts: Val, dty: Val, op: Val, cx: Val, 
     } else {
         None
     };
-    let vl_p = if al_truthy(&((if al_truthy(&(prefix_ok)) { prefix_ok } else { (!al_truthy(&(cx[11]))) }))) {
+    let vl_p = if (!al_truthy(&(cx[11]))) {
         if (op == "l.load") {
             (if (dty == "i64") { xa_air_opt_licm_vec_len_args_p(args, cx[3]) } else { None })
         } else {

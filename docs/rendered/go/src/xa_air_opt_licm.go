@@ -1039,7 +1039,7 @@ func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, pre
 		},
 	)
 	vlP := alAnd(
-		alOr(prefixOk, func() any { return (!(alTruthy(alVecRef(cx, 11)))) }),
+		(!(alTruthy(alVecRef(cx, 11)))),
 		func() any {
 			return alAnd(
 				alEqual(op, "l.load"),

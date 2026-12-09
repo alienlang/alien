@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -983,6 +983,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
+[[nodiscard]] AlVal xa_air_opt_bw_str_p(auto vn, auto cx) {
+  return xa_air_opt_licm_str_kind_p(xa_air_opt_licm_facts_of(vn, al_at_c<2>(cx)));
+}
+
+/// Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+/// proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+[[nodiscard]] AlVal xa_air_opt_bw_str_count(auto n, auto cx) {
+  const auto as = xa_air_opt_loop_def_args(n, cx);
+  const auto vr = [&]() -> AlVal {
+    if (al_equal(xa_air_opt_loop_def_op(n, cx), "l.load") &&
+      (xa_list_len(as) == int64_t{3}) &&
+      al_is_pair(al_nth(int64_t{0}, as)) &&
+      al_eq(al_head(al_nth(int64_t{0}, as)), al_sym("imm-type")) &&
+      al_equal(al_str(al_nth(int64_t{1}, al_nth(int64_t{0}, as))), "i64") &&
+      al_truthy(xa_air_opt_licm_var_p(al_nth(int64_t{1}, as))) &&
+      al_equal(xa_air_opt_loop_imm(al_nth(int64_t{2}, as)), int64_t{6})) {
+      return xa_air_opt_bw_lroot(al_nth(int64_t{1}, al_nth(int64_t{1}, as)), cx, int64_t{0}, nullptr);
+    } else {
+      return nullptr;
+    }
+  }();
+  if (al_is_str(vr) && al_truthy(xa_air_opt_bw_str_p(vr, cx))) {
+    return vr;
+  } else {
+    return nullptr;
+  }
+}
+
 /// Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 /// proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
 [[nodiscard]] AlVal xa_air_opt_bw_count(auto n, int64_t b, auto cx) {
@@ -1007,36 +1036,47 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
-/// shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+/// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+/// that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 [[nodiscard]] AlVal xa_air_opt_bw_bound(auto n, int64_t b, auto cx) {
   const auto as = xa_air_opt_loop_def_args(n, cx);
   if (al_equal(xa_air_opt_loop_def_op(n, cx), "l.shl") &&
     (xa_list_len(as) == int64_t{2}) &&
     al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, as)), int64_t{3})) {
     const auto v = xa_air_opt_bw_count(al_nth(int64_t{0}, as), b, cx);
-    if (al_is_null(v)) {
-      return nullptr;
-    } else {
+    if (!al_is_null(v)) {
       return al_cons(v, true);
+    } else {
+      const auto sv = xa_air_opt_bw_str_count(al_nth(int64_t{0}, as), cx);
+      if (al_is_null(sv)) {
+        return nullptr;
+      } else {
+        return al_cons(sv, al_sym("ts"));
+      }
     }
   } else {
     const auto v = xa_air_opt_bw_count(n, b, cx);
-    if (al_is_null(v)) {
-      return nullptr;
-    } else {
+    if (!al_is_null(v)) {
       return al_cons(v, al_sym("r"));
+    } else {
+      const auto sv = xa_air_opt_bw_str_count(n, cx);
+      if (al_is_null(sv)) {
+        return nullptr;
+      } else {
+        return al_cons(sv, al_sym("rs"));
+      }
     }
   }
 }
 
-/// `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
-/// an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+/// `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+/// 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+/// 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
 [[nodiscard]] AlVal xa_air_opt_bw_form(auto a, auto lk, auto cx) {
   const auto l = xa_air_opt_bw_lin(a, cx, int64_t{0}, int64_t{0});
   if (al_is_null(l)) {
     return nullptr;
-  } else if (al_eq(lk, true)) {
+  } else if (al_eq(lk, true) || al_eq(lk, al_sym("ts"))) {
     if (al_is_null(al_head(l))) {
       return nullptr;
     } else {
@@ -1050,18 +1090,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   } else {
     const auto r = al_list(al_sym("var"), al_head(l));
+    const auto d = al_tail(l);
     const auto as = xa_air_opt_loop_def_args(r, cx);
     const auto w = [&]() -> AlVal {
-      if (al_equal(al_tail(l), int64_t{0}) &&
+      if (al_is_int(d) &&
+        (d >= int64_t{-131071}) &&
+        (d <= int64_t{131071}) &&
         al_equal(xa_air_opt_loop_def_op(r, cx), "l.sar") &&
         (xa_list_len(as) == int64_t{2}) &&
         al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, as)), int64_t{3})) {
-        return xa_air_opt_bw_lin(al_nth(int64_t{0}, as), cx, int64_t{0}, int64_t{0});
+        return xa_air_opt_bw_lin(al_nth(int64_t{0}, as), cx, al_fx_mul(d, int64_t{8}), int64_t{0});
       } else {
         return nullptr;
       }
     }();
-    if ((!al_is_null(w)) && (!al_is_null(al_head(w)))) {
+    if ((!al_is_null(w)) &&
+      (!al_is_null(al_head(w))) &&
+      (al_tail(w) >= int64_t{-1048576}) &&
+      (al_tail(w) <= int64_t{1048576})) {
       return al_list(al_sym("s"), al_head(w), al_tail(w));
     } else {
       return al_list(al_sym("p"), al_head(l), al_tail(l));
@@ -1330,7 +1376,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
-/// has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+/// has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 [[nodiscard]] AlVal xa_air_opt_bw_elig_p(auto s, int64_t h, auto cx) {
   return al_and(
     al_or(
@@ -1346,7 +1392,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return al_and(
             xa_air_opt_bw_avail_p(al_nth(int64_t{4}, s), h, cx),
             [&]() -> AlVal {
-              return xa_air_opt_bw_vec_p(al_nth(int64_t{4}, s), h, cx);
+              return al_if((al_eq(al_nth(int64_t{5}, s), al_sym("rs")) || al_eq(al_nth(int64_t{5}, s), al_sym("ts"))), [&]() { return xa_air_opt_bw_str_p(al_nth(int64_t{4}, s), cx); }, [&]() { return xa_air_opt_bw_vec_p(al_nth(int64_t{4}, s), h, cx); });
             }
           );
         }
@@ -2657,24 +2703,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
-/// vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+/// vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
 [[nodiscard]] AlVal xa_air_opt_bw_g_bound(auto s, int64_t h, auto cx, auto gname, auto acc) {
   if (al_truthy(xa_air_opt_bw_avail_p(al_nth(int64_t{9}, s), h, cx))) {
     return al_cons(acc, al_list(al_sym("var"), al_nth(int64_t{9}, s)));
   } else {
+    const auto lk = al_nth(int64_t{5}, s);
+    const auto off = ((al_eq(lk, al_sym("rs")) || al_eq(lk, al_sym("ts"))) ? int64_t{6} : int64_t{3});
     const auto ld = xa_air_mk_inst(
       al_list(al_list(gname, "i64")),
       "l.load",
       al_list(
         al_list(al_sym("imm-type"), "i64"),
         al_list(al_sym("var"), al_nth(int64_t{4}, s)),
-        al_list(al_sym("imm-i"), int64_t{3})
+        al_list(al_sym("imm-i"), off)
       ),
       nullptr,
       nullptr,
       nullptr
     );
-    if (al_eq(al_nth(int64_t{5}, s), true)) {
+    if (al_eq(lk, true) || al_eq(lk, al_sym("ts"))) {
       return al_cons(al_cons(xa_air_mk_inst(
         al_list(al_list(al_cat(gname, "s"), "i64")),
         "l.shl",
@@ -4830,11 +4878,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+/// (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+// local
+[[nodiscard]] AlVal xa_air_opt_su_has_cand_p(std::vector<AlVal> blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto ps = xa_air_blk_params(blk);
+    if (al_is_pair(ps) &&
+      al_is_null(al_tail(ps)) &&
+      (al_len(xa_air_blk_insts(blk)) == int64_t{1}) &&
+      al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "loop-header")) &&
+      al_truthy([&]() -> AlVal {
+        const auto ty = xa_air_v_param_type(al_head(ps));
+        return al_equal(al_if(al_is_str(ty), [&]() { return ty; }, [&]() { return al_str(ty); }), "i64");
+      }())) {
+      return true;
+    } else {
+      return xa_air_opt_su_has_cand_p(blocks, al_fx_add(b, int64_t{1}), nb);
+    }
+  }
+}
+
 /// Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`.
 [[nodiscard]] AlVal xa_air_opt_l_unroll_scan_fn(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
   if ((nb < int64_t{5}) ||
+    (!(al_truthy(xa_air_opt_su_has_cand_p(blocks, int64_t{1}, nb)))) ||
     al_truthy(xa_air_opt_has_handler_p(blocks, int64_t{0}, nb)) ||
     (!(al_truthy(xa_air_opt_su_no_abn_blks_p(blocks, int64_t{0}, nb))))) {
     return fn;

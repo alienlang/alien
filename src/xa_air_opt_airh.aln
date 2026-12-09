@@ -2834,8 +2834,10 @@
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
   (xa-air-w13b-promote-mod
     (xa-air-ipa-ret-sroa
-      (xa-air-opt-h-inline-local-fns
-        (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+      (xa-air-opt-h-inline-leaf-loops-fns
+        (xa-air-opt-h-inline-local-fns
+          (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+          data-kinds)
         data-kinds)
       data-kinds)
     data-kinds))
@@ -2850,8 +2852,10 @@
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
            (nfuns (xa-air-w13b-promote-mod
                     (xa-air-ipa-ret-sroa
-                      (xa-air-opt-h-inline-local-fns
-                        (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                      (xa-air-opt-h-inline-leaf-loops-fns
+                        (xa-air-opt-h-inline-local-fns
+                          (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                          data-kinds)
                         data-kinds)
                       data-kinds)
                     data-kinds)))

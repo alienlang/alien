@@ -515,7 +515,7 @@
   (let* ((cls (xa-air-opt-licm-op-class op))
          (args (xa-air-inst-args ins))
          (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
-         (vl-p (and (or prefix-ok (not (vec-ref cx 11))) (equal op "l.load") (equal dty "i64")
+         (vl-p (and (not (vec-ref cx 11)) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3)))))
     (if (or (null cls)
             (and (not sb-p) (not vl-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
