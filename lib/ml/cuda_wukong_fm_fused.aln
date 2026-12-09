@@ -72,9 +72,11 @@
   (def wukong-act-ok-p ((act sym)) -> bool
     (or (eq act 'silu) (eq act 'relu)))
 
-  ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32).
+  ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32) without fx* overflow.
   (def wukong-index-ok-p ((a i64) (b i64)) -> bool
-    (and (fx>= a 0) (fx>= b 0) (fx< (fx* a b) 4294967296)))
+    (and (fx>= a 0) (fx>= b 0)
+         (or (fx= a 0) (fx= b 0)
+             (and (fx< a 4294967296) (fx< b 4294967296) (fx<= a (fx/ 4294967295 b))))))
 
   ;; Ceiling division of positive a by positive b.
   (def- ceil-div ((a i64) (b i64)) -> i64
@@ -112,27 +114,29 @@
   (def- eps-ok-p ((eps f64)) -> bool
     (and (f64= eps eps) (f64> eps 0.0) (f64< eps 1.0) (not (fx= (bc/f32-to-bits eps) 0))))
 
-  ;; True when c satisfies all Wukong-FM bounds, grid ceilings, and 32-bit index limits.
+  ;; True when c satisfies all Wukong-FM bounds, CUDA grid/GEMM i32 ceilings, and 32-bit index limits.
   (def wukong-cfg-ok-p ((c WukongCfg)) -> bool
     (let* ((dt (wukongcfg-dt c)) (act (wukongcfg-act c))
            (bb (wukongcfg-b-sz c)) (nn (wukongcfg-n-tok c)) (dd (wukongcfg-d-dim c))
            (kk (wukongcfg-k-rank c)) (nf (wukongcfg-n-fmb c)) (nl (wukongcfg-n-lcb c))
-           (ll (wukongcfg-layers c)) (ep (wukongcfg-eps c))
-           (nk (fx* nn kk)) (nfd (fx* nf dd)) (bn (fx* bb nn)))
+           (ll (wukongcfg-layers c)) (ep (wukongcfg-eps c)))
       (and (wukong-dt-ok-p dt) (wukong-act-ok-p act) (eps-ok-p ep)
-           (fx>= bb 1) (fx>= nn 2) (fx>= dd 1) (fx>= kk 1)
-           (fx>= nf 1) (fx>= nl 1) (fx= (fx+ nf nl) nn)
+           (fx>= bb 1) (fx<= bb 2147483647) (fx>= nn 2) (fx<= nn 2147483647)
+           (fx>= dd 1) (fx<= dd 2147483647) (fx>= kk 1) (fx<= kk 2147483647)
+           (fx>= nf 1) (fx>= nl 1) (fx<= nf (fx- nn nl)) (fx= (fx+ nf nl) nn)
            (fx>= ll 1) (fx<= ll 64)
-           (wukong-index-ok-p bb nn) (wukong-index-ok-p bn dd)
-           (wukong-index-ok-p bb kk) (wukong-index-ok-p (fx* bb kk) dd)
-           (wukong-index-ok-p nn kk) (wukong-index-ok-p bb nk)
-           (wukong-index-ok-p nf dd) (wukong-index-ok-p bb nfd)
-           (wukong-index-ok-p nfd nk)
-           (wukong-index-ok-p nl nn) (wukong-index-ok-p bb (fx* nl nn))
-           (wukong-index-ok-p bb (fx* nl dd))
-           (wukong-index-ok-p (wukong-num-splits bn dd) dd)
-           (wukong-index-ok-p (wukong-num-splits bb nk) nk)
-           (fx<= (ceil-div (fx* bn dd) 256) 2147483647))))
+           (wukong-index-ok-p bb nn) (wukong-index-ok-p nn kk) (wukong-index-ok-p nf dd)
+           (let ((nk (fx* nn kk)) (nfd (fx* nf dd)) (bn (fx* bb nn)))
+             (and (fx<= bn 2147483647) (fx<= nk 2147483647) (fx<= nfd 2147483647)
+                  (wukong-index-ok-p bn dd)
+                  (wukong-index-ok-p bb kk) (wukong-index-ok-p (fx* bb kk) dd)
+                  (wukong-index-ok-p bb nk) (wukong-index-ok-p bb nfd)
+                  (wukong-index-ok-p nfd nk)
+                  (wukong-index-ok-p nl nn) (wukong-index-ok-p bb (fx* nl nn))
+                  (wukong-index-ok-p bb (fx* nl dd))
+                  (wukong-index-ok-p (wukong-num-splits bn dd) dd)
+                  (wukong-index-ok-p (wukong-num-splits bb nk) nk)
+                  (fx<= (ceil-div (fx* bn dd) 256) 2147483647))))))
 
   ;; Fails closed on an invalid WukongCfg.
   (def- check-cfg! ((who str) (c WukongCfg)) -> bool
@@ -398,7 +402,7 @@
             (ins (cat "ld.shared.f32 " reg ", [%r94]"))
             (ins "bar.sync 0"))))
 
-  ;; Applies act ('silu or 'relu) to f32 register dst in-place (clobbers %f44).
+  ;; Applies act ('silu or 'relu) to f32 register dst in-place (clobbers %f44, %p24; NaN-preserving, -Inf safe).
   (def- apply-act ((act sym) (dst str)) -> (list str)
     (if (eq act 'silu)
       (list (ins (cat "neg.f32 %f44, " dst))
@@ -406,7 +410,9 @@
             (ins "ex2.approx.f32 %f44, %f44")
             (ins "add.rn.f32 %f44, %f44, 0f3F800000")
             (ins "rcp.rn.f32 %f44, %f44")
-            (ins (cat "mul.rn.f32 " dst ", " dst ", %f44")))
+            (ins (cat "mul.rn.f32 %f44, " dst ", %f44"))
+            (ins (cat "setp.lt.f32 %p24, " dst ", 0fC2B00000"))
+            (ins (cat "selp.f32 " dst ", 0f00000000, %f44, %p24")))
       (list (ins (cat "max.NaN.f32 " dst ", " dst ", 0f00000000")))))
 
   ;; ---------------------------------------------------------------------------
@@ -486,6 +492,7 @@
                         '("%rd23" "%r80" "%r81") '("%rd24" "%r80") '("%rd25" "%r80")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
                         '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
                         '("setp.leu.f32 %p29, %f40, 0f00000000")
                         '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r80")
                         (align-chk "%rd1" am) (align-chk "%rd2" 3) (align-chk "%rd3" 3)
@@ -734,6 +741,7 @@
                         '("setp.eq.u32 %p29, %r81, 0")
                         '("setp.eq.u32 %p29, %r82, 0")
                         '("setp.eq.u32 %p29, %r83, 0")
+                        '("setp.gt.u32 %p29, %r83, 4294967040")
                         '("setp.lt.u32 %p29, %r84, %r81")
                         '("setp.leu.f32 %p29, %f40, 0f00000000")
                         '("mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r80, %r84"
@@ -922,6 +930,7 @@
                         '("%rd29" "%r80" "%r85" "%r83") '("%rd30" "%r84" "%r83") '("%rd31" "%r84" "%r83")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.eq.u32 %p29, %r83, 0")
+                        '("setp.gt.u32 %p29, %r83, 4294967040")
                         '("setp.eq.u32 %p29, %r84, 0") '("setp.lt.u32 %p29, %r85, %r81")
                         '("setp.gt.u64 %p29, %rd39, 4294967295")
                         '("cvt.u64.u32 %rd40, %r84" "setp.gt.u64 %p29, %rd40, %rd39")
@@ -1031,7 +1040,7 @@
   ;; Grid dims (S 1 1) for wukong-fmb-ln-act-bwd on S split tiles.
   (def wukong-fmb-ln-act-bwd-grid ((splits i64)) -> (list i64) (list splits 1 1))
 
-  ;; Emits dpre = dh * act'(pre) into dst (inputs: dh, pre; clobbers %f44, %f45, %p24).
+  ;; Emits dpre = dh * act'(pre) into dst (inputs: dh, pre; clobbers %f44, %f45, %p24; NaN-preserving, +-Inf safe).
   (def- apply-act-bwd ((act sym) (dst str) (dh str) (pre str)) -> (list str)
     (if (eq act 'silu)
       (list (ins (cat "neg.f32 %f44, " pre))
@@ -1042,9 +1051,15 @@
             (ins "sub.rn.f32 %f45, 0f3F800000, %f44")
             (ins (cat "fma.rn.f32 %f45, " pre ", %f45, 0f3F800000"))
             (ins "mul.rn.f32 %f44, %f44, %f45")
+            (ins (cat "setp.lt.f32 %p24, " pre ", 0fC2B00000"))
+            (ins "selp.f32 %f44, 0f00000000, %f44, %p24")
+            (ins (cat "setp.gt.f32 %p24, " pre ", 0f42B00000"))
+            (ins "selp.f32 %f44, 0f3F800000, %f44, %p24")
             (ins (cat "mul.rn.f32 " dst ", " dh ", %f44")))
       (list (ins (cat "setp.gt.f32 %p24, " pre ", 0f00000000"))
-            (ins (cat "selp.f32 " dst ", " dh ", 0f00000000, %p24")))))
+            (ins (cat "selp.f32 " dst ", " dh ", 0f00000000, %p24"))
+            (ins (cat "setp.nan.f32 %p24, " pre ", " pre))
+            (ins (cat "selp.f32 " dst ", " pre ", " dst ", %p24")))))
 
   ;; Emits PTX entry lines for wukong-fmb-ln-act-bwd (Stage 1: dZ + split partials, 0 atomics).
   ;; Params: dh [B*NK], z [B*NK], w [NK] f32, b [NK] f32, mean [B] f32, rstd [B] f32,
@@ -1061,6 +1076,7 @@
                         '("%rd24" "%r80") '("%rd25" "%r80")
                         '("%rd26" "%r80" "%r81") '("%rd27" "%r82" "%r81") '("%rd28" "%r82" "%r81")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, %r80")
                         '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r82")
                         (align-chk "%rd1" am) (align-chk "%rd2" am) (align-chk "%rd3" 3)

@@ -25,7 +25,7 @@
           StubChunk stubchunk-id stubchunk-words stubchunk-relocs
           STUB-TRAP STUB-VAL-EQ STUB-STR-EQ STUB-STR-FROM-INT
           STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET STUB-VEC-PUSH
-          STUB-STR-BYTE-LEN STUB-STRUCT-TAG-OF
+          STUB-STR-BYTE-LEN STUB-STRUCT-TAG-OF STUB-STRUCT-PRED STUB-FREEZE
           emit-used-stubs)
 
   ;; Negative FnCallFixup IDs for module-local runtime stubs.
@@ -58,6 +58,10 @@
   (def STUB-STR-BYTE-LEN () -> i64 -19)
   ;; -20: __a64_struct_tag_of(x0=struct) -> w0=type_tag, w1=0 / !=0
   (def STUB-STRUCT-TAG-OF () -> i64 -20)
+  ;; -21: __a64_struct_pred(x0=obj, x1=expected, x2=shift) -> x0=AM_TRUE/AM_FALSE, w1=0 / !=0
+  (def STUB-STRUCT-PRED () -> i64 -21)
+  ;; -22: __a64_freeze(x0=v) -> x0=v, w1=0 / !=0
+  (def STUB-FREEZE () -> i64 -22)
 
   (struct StubReloc
     (widx i64)
@@ -600,15 +604,28 @@
       (sb-finish (STUB-CSTR) s24)))
 
   ;; -9: __a64_mk_vnode(x1=args_ptr, x2=argc) -> x0=AM_TAG_VNODE.
-  ;; Leaf fast path for argc==2 (nil props/binds/children/style/extra, kind in 0..11 excluding
-  ;; TEXT_FIELD=6 & LAZY_LIST=9): 1-work nursery alloc of default-style 152B AmVNodeObj.
-  ;; Tail-calls am_rt_mk_vnode on all other shapes, OOM, fuel, or errors.
+  ;; Leaf fast path for argc in 2..6 where optional args[2..argc-1] are all AM_NIL (1)
+  ;; and kind in 0..11 excluding TEXT_FIELD=6 & LAZY_LIST=9: 1-work nursery alloc of
+  ;; default-style 152B AmVNodeObj. Tail-calls am_rt_mk_vnode on all other shapes/OOM/err.
   (def- build-mk-vnode-tramp () -> StubChunk
     (let* ((s0 (sb-new))
-           (s1 (sb-w s0 (enc/ins-cmp-imm 2 2))) ; argc == 2?
-           (s2 (sb-bcond s1 (enc/cc-ne) 1))
+           (s1 (sb-w s0 (enc/ins-cmp-imm 2 2))) ; argc >= 2?
+           (s1a (sb-bcond s1 (enc/cc-lo) 1))
+           (s1b (sb-w s1a (enc/ins-cmp-imm 2 6))) ; argc <= 6?
+           (s2 (sb-bcond s1b (enc/cc-hi) 1))
            (s3 (sb-cbz s2 1 t 1)) ; args != NULL
-           (s4 (sb-w s3 (enc/ins-ldp 3 4 1 0))) ; x3=args[0](kind), x4=args[1](key)
+           ;; Verify all trailing optional args[2..argc-1] are AM_NIL (1).
+           (s3a (sb-w s3 (enc/ins-movz 9 2 0))) ; i = 2
+           (s3b (sb-lbl s3a 2))
+           (s3c (sb-w s3b (enc/ins-cmp-reg 9 2))) ; i >= argc?
+           (s3d (sb-bcond s3c (enc/cc-hs) 3))
+           (s3e (sb-w s3d (enc/ins-ldr-x-reg-lsl3 10 1 9))) ; args[i]
+           (s3f (sb-w s3e (enc/ins-cmp-imm 10 1))) ; == AM_NIL (1)?
+           (s3g (sb-bcond s3f (enc/cc-ne) 1))
+           (s3h (sb-w s3g (enc/ins-add-imm 9 9 1)))
+           (s3i (sb-b s3h 2))
+           (s3j (sb-lbl s3i 3))
+           (s4 (sb-w s3j (enc/ins-ldp 3 4 1 0))) ; x3=args[0](kind), x4=args[1](key)
            (s5 (sb-w s4 (enc/ins-orr-reg 9 3 4)))
            (s6 (sb-w s5 (enc/ins-tst-7 9))) ; both i59 fixnums?
            (s7 (sb-bcond s6 (enc/cc-ne) 1))
@@ -1131,6 +1148,88 @@
            (s30 (sb-w s29 (enc/ins-ret 30))))
       (sb-finish (STUB-STRUCT-TAG-OF) s30)))
 
+  ;; -21: __a64_struct_pred(x0=obj, x1=expected, x2=shift) -> x0=AM_TRUE(17)/AM_FALSE(9), w1=0 / !=0.
+  ;; Matches VM/C11/Wasm32: non-struct returns AM_FALSE at 0 work; valid struct pays 1 work unit
+  ;; and tests ((type_tag >>u shift) == expected); bad provenance traps AM_ERR_INVALID (-1).
+  (def- build-struct-pred () -> StubChunk
+    (let* ((s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-and-7 9 0)))
+           (s2 (sb-w s1 (enc/ins-cmp-imm 9 4))) ; AM_TAG_STRUCT
+           (s3 (sb-bcond s2 (enc/cc-ne) 5)) ; non-struct -> AM_FALSE
+           (s4 (sb-w s3 (enc/ins-and-not7 9 0)))
+           (s5 (emit-spaces-scan s4 2 3 4 1)) ; lbl 1 = invalid provenance
+           (s6 (sb-lbl s5 4))
+           (s7 (emit-obj-kind s6 4))
+           (s8 (sb-w s7 (enc/ins-ldr-w 10 9 1))) ; payload_len
+           (s9 (sb-w s8 (enc/ins-cmp-imm 10 8)))
+           (s10 (sb-bcond s9 (enc/cc-lo) 1))
+           (s11 (sb-w s10 (enc/ins-add-imm 11 10 8)))
+           (s12 (sb-w s11 (enc/ins-cmp-reg 11 14)))
+           (s13 (sb-bcond s12 (enc/cc-hi) 1))
+           (s14 (sb-w s13 (enc/ins-ldr-w 11 9 3))) ; field_count at h + 12
+           (s15 (sb-w s14 (enc/ins-lsl3 11 11)))
+           (s16 (sb-w s15 (enc/ins-add-imm 11 11 8)))
+           (s17 (sb-w s16 (enc/ins-cmp-reg 11 10)))
+           (s18 (sb-bcond s17 (enc/cc-ne) 1))
+           ;; Charge 1 work unit (matching VM CMP_EQ & C11/Wasm32 MEStructPred)
+           (s19 (sb-w s18 (enc/ins-ldr-x 10 19 12))) ; ctx->work (offset 96)
+           (s20 (sb-w s19 (enc/ins-subs-imm 10 10 1)))
+           (s21 (sb-bcond s20 (enc/cc-lt) 6)) ; lbl 6 = AM_ERR_FUEL (-5)
+           (s22 (sb-w s21 (enc/ins-str-x 10 19 12)))
+           (s23 (sb-w s22 (enc/ins-ldr-w 10 9 2))) ; so->type_tag at h + 8
+           (s24 (sb-w s23 (enc/ins-lsrv-w 10 10 2))) ; >> shift (0 or 16)
+           (s25 (sb-w s24 (enc/ins-cmp-w-reg 10 1)))
+           (s26 (sb-bcond s25 (enc/cc-ne) 5))
+           (s27 (sb-w s26 (enc/ins-movz 0 17 0))) ; AM_TRUE
+           (s28 (sb-w s27 (enc/ins-movz 1 0 0)))
+           (s29 (sb-w s28 (enc/ins-ret 30)))
+           ;; lbl 5: return AM_FALSE (9), w1 = 0
+           (s30 (sb-lbl s29 5))
+           (s31 (sb-w s30 (enc/ins-movz 0 9 0)))
+           (s32 (sb-w s31 (enc/ins-movz 1 0 0)))
+           (s33 (sb-w s32 (enc/ins-ret 30)))
+           ;; lbl 6: fuel exhausted -> ctx->work = 0, trap = -5 (AM_ERR_FUEL)
+           (s34 (sb-lbl s33 6))
+           (s35 (sb-w s34 (enc/ins-str-x 31 19 12)))
+           (s36 (sb-w s35 (enc/ins-movn 1 4 0))) ; -5
+           (s37 (sb-b s36 7))
+           ;; lbl 1: invalid struct provenance -> trap = -1 (AM_ERR_INVALID)
+           (s38 (sb-lbl s37 1))
+           (s39 (sb-w s38 (enc/ins-movn 1 0 0))) ; -1
+           ;; lbl 7: sticky ctx->trap (offset 108 = word 27), *err = w1, x0 = AM_NIL(1)
+           (s40 (sb-lbl s39 7))
+           (s41 (sb-w s40 (enc/ins-ldr-w 10 19 27)))
+           (s42 (sb-cbnz s41 10 8))
+           (s43 (sb-w s42 (enc/ins-str-w 1 19 27)))
+           (s44 (sb-lbl s43 8))
+           (s45 (sb-w s44 (enc/ins-str-w 1 20 0)))
+           (s46 (sb-w s45 (enc/ins-movz 0 1 0)))
+           (s47 (sb-w s46 (enc/ins-ret 30))))
+      (sb-finish (STUB-STRUCT-PRED) s47)))
+
+  ;; -22: __a64_freeze(x0=v) -> x0=v, w1=0 / !=0.
+  ;; Leaf fast path for fixnums (tag 0), imm/bool/nil (tag 1), and VNodes (tag 5).
+  (def- build-freeze () -> StubChunk
+    (let* ((s0 (sb-new))
+           (s1 (sb-w s0 (enc/ins-and-7 9 0)))
+           (s2 (sb-w s1 (enc/ins-cmp-imm 9 1)))
+           (s3 (sb-bcond s2 (enc/cc-ls) 2)) ; fixnum or imm
+           (s4 (sb-w s3 (enc/ins-cmp-imm 9 5))) ; AM_TAG_VNODE
+           (s5 (sb-bcond s4 (enc/cc-ne) 1))
+           (s6 (sb-lbl s5 2))
+           (s7 (sb-w s6 (enc/ins-movz 1 0 0)))
+           (s8 (sb-w s7 (enc/ins-ret 30)))
+           (s9 (sb-lbl s8 1))
+           (s10 (sb-w s9 (enc/ins-stp-pre 29 30 31 -2)))
+           (s11 (sb-w s10 (enc/ins-mov 1 0)))
+           (s12 (sb-w s11 (enc/ins-mov 0 19)))
+           (s13 (sb-w s12 (enc/ins-mov 2 20)))
+           (s14 (sb-ext s13 "am_rt_freeze" nil))
+           (s15 (sb-w s14 (enc/ins-ldr-w 1 20 0)))
+           (s16 (sb-w s15 (enc/ins-ldp-post 29 30 31 2)))
+           (s17 (sb-w s16 (enc/ins-ret 30))))
+      (sb-finish (STUB-FREEZE) s17)))
+
   ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
     (cond
@@ -1153,6 +1252,8 @@
       ((= id (STUB-VEC-PUSH)) (build-vec-push))
       ((= id (STUB-STR-BYTE-LEN)) (build-str-byte-len))
       ((= id (STUB-STRUCT-TAG-OF)) (build-struct-tag-of))
+      ((= id (STUB-STRUCT-PRED)) (build-struct-pred))
+      ((= id (STUB-FREEZE)) (build-freeze))
       (t (build-vec-set))))
 
   (def- emit-stubs-loop ((ids (list i64)) (used (map i64 i64))
@@ -1172,5 +1273,6 @@
             (STUB-CSTR) (STUB-MK-VNODE) (STUB-STR-CAT) (STUB-TRAP)
             (STUB-VAL-EQ) (STUB-STR-EQ) (STUB-STR-FROM-INT) (STUB-MK-EFFECT)
             (STUB-MK-STRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH)
-            (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF))
+            (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF)
+            (STUB-STRUCT-PRED) (STUB-FREEZE))
       used nil)))

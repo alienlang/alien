@@ -291,12 +291,10 @@ static uint64_t mk_hash(const AmMKey *k) {
                   ((uint64_t)k->text_len << 48);
     uint64_t w1 = ((uint64_t)(uint32_t)k->font_size_q4) |
                   ((uint64_t)(uint32_t)k->max_w_q4 << 32);
-    uint64_t h = mk_mix64(w0 ^ UINT64_C(0x9E3779B97F4A7C15));
-    h = mk_mix64(h ^ w1);
+    uint64_t h = (w0 ^ UINT64_C(0x9E3779B97F4A7C15)) * UINT64_C(0xBF58476D1CE4E5B9);
+    h = (h ^ (h >> 32) ^ w1) * UINT64_C(0x94D049BB133111EB);
     const uint8_t *p = k->text;
     uint32_t n = k->text_len;
-    /* Hot path: 8-byte chunks via two shift-combined aligned-safe u32 reads
-     * (zero stack spill vs the former 8-byte am_memcpy(&chunk, p, 8)). */
     while (n >= 8U) {
         uint64_t chunk = (uint64_t)am_rd_u32(p) |
                          ((uint64_t)am_rd_u32(p + 4U) << 32);
@@ -305,8 +303,6 @@ static uint64_t mk_hash(const AmMKey *k) {
         p += 8U;
         n -= 8U;
     }
-    /* Tail (1..7 bytes): shift-combine via am_rd_u32 / am_rd_u16 / p[0] with
-     * zero am_memcpy spill. Mirrors the LE memcpy-into-u64 byte layout. */
     if (n != 0U) {
         uint64_t tail = 0;
         uint32_t shift = 0;
@@ -524,50 +520,49 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
 
     /* props: single-pass filter + cached string provenance (0 stack array in recursive lay_fill) */
     if (vn->prop_count > 64U) return AM_ERR_INVALID;
+    bool is_tf = vn->kind == AM_VIEW_TEXT_FIELD;
+    bool is_native = vn->kind == AM_VIEW_NATIVE;
     uint32_t kept = 0;
     uint64_t keep_mask = 0;
     bool has_text = false;
     bool has_native_kind = false;
     for (uint32_t i = 0; i < vn->prop_count; ++i) {
         const AmPropEntry *e = &vn->props[i];
+        if (!e->is_str) {
+            if (e->i32_val == am_prop_i32_default(e->prop_id) &&
+                (!is_tf || e->prop_id != AM_PROP_FIELD_ID)) {
+                continue;
+            }
+            keep_mask |= (UINT64_C(1) << i);
+            kept += 1U;
+            continue;
+        }
         if (e->prop_id == AM_PROP_NATIVE_KIND || e->prop_id == AM_PROP_NATIVE_CONFIG) {
-            if (vn->kind != AM_VIEW_NATIVE) return AM_ERR_INVALID;
+            if (!is_native) return AM_ERR_INVALID;
         }
-        bool keep;
-        if (e->is_str) {
-            const uint8_t *s = NULL;
-            uint32_t l = 0;
-            bool ok = am_val_get_str(L->ctx, e->str_val, &s, &l);
-            L->prop_sp[i] = s;
-            L->prop_sl[i] = l;
-            keep = (vn->kind == AM_VIEW_TEXT_FIELD && e->prop_id == AM_PROP_TEXT) || (ok && l != 0U);
-        } else {
-            keep = (vn->kind == AM_VIEW_TEXT_FIELD && e->prop_id == AM_PROP_FIELD_ID) ||
-                   (e->i32_val != am_prop_i32_default(e->prop_id));
-        }
-        if (!keep) continue;
+        const uint8_t *s = NULL;
+        uint32_t l = 0;
+        bool ok = am_val_get_str(L->ctx, e->str_val, &s, &l);
+        L->prop_sp[i] = s;
+        L->prop_sl[i] = l;
+        if (!((is_tf && e->prop_id == AM_PROP_TEXT) || (ok && l != 0U))) continue;
         keep_mask |= (UINT64_C(1) << i);
         kept += 1U;
         if (e->prop_id == AM_PROP_TEXT) has_text = true;
-        if (e->is_str) {
-            const uint8_t *s = L->prop_sp[i];
-            uint32_t l = L->prop_sl[i];
-            if (e->prop_id == AM_PROP_NATIVE_KIND) {
-                if (!am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) return AM_ERR_INVALID;
-                has_native_kind = true;
-            }
-            if (e->prop_id == AM_PROP_NATIVE_CONFIG) {
-                uint32_t cap = (L->app->slab_bytes < 1024U * 1024U)
-                    ? AM_NATIVE_CONFIG_AGG_WIDGET
-                    : AM_NATIVE_CONFIG_AGG_LARGE;
-                if (l > cap || L->agg_native_config_bytes > cap - l) return AM_ERR_OOM;
-                L->agg_native_config_bytes += l;
-            }
+        if (e->prop_id == AM_PROP_NATIVE_KIND) {
+            if (!am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) return AM_ERR_INVALID;
+            has_native_kind = true;
+        } else if (e->prop_id == AM_PROP_NATIVE_CONFIG) {
+            uint32_t cap = (L->app->slab_bytes < 1024U * 1024U)
+                ? AM_NATIVE_CONFIG_AGG_WIDGET
+                : AM_NATIVE_CONFIG_AGG_LARGE;
+            if (l > cap || L->agg_native_config_bytes > cap - l) return AM_ERR_OOM;
+            L->agg_native_config_bytes += l;
         }
     }
-    if (vn->kind == AM_VIEW_NATIVE && !has_native_kind) return AM_ERR_INVALID;
-    bool inj_rev = vn->kind == AM_VIEW_TEXT_FIELD;
-    bool inj_text = vn->kind == AM_VIEW_TEXT_FIELD && !has_text;
+    if (is_native && !has_native_kind) return AM_ERR_INVALID;
+    bool inj_rev = is_tf;
+    bool inj_text = is_tf && !has_text;
     bool inj_sch = vn->kind == AM_VIEW_SCROLL_VIEW;
     uint32_t pc = kept + (inj_rev ? 1U : 0U) + (inj_text ? 1U : 0U) + (inj_sch ? 1U : 0U);
     uint32_t block = 16U * pc + 8U * vn->bind_count;
@@ -672,12 +667,11 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
         }
     }
     if (vn->bind_count != 0U) {
-        AmTBind *tbd = am_tree_binds(L->tb, n);
-        for (uint32_t i = 0; i < vn->bind_count; ++i) {
-            tbd[i].ev_kind = vn->binds[i].ev_kind;
-            tbd[i]._pad[0] = 0; tbd[i]._pad[1] = 0; tbd[i]._pad[2] = 0;
-            tbd[i].handler_id = vn->binds[i].handler_id;
-        }
+        _Static_assert(sizeof(AmTBind) == sizeof(AmBindEntry) &&
+                       offsetof(AmTBind, ev_kind) == offsetof(AmBindEntry, ev_kind) &&
+                       offsetof(AmTBind, handler_id) == offsetof(AmBindEntry, handler_id),
+                       "AmTBind and AmBindEntry layout must match");
+        am_memcpy(am_tree_binds(L->tb, n), vn->binds, (size_t)vn->bind_count * sizeof(AmTBind));
     }
     if (vn->child_count == 0U) return AM_OK;
     return lay_fill_children(L, idx, vn, depth, in_row);

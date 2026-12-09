@@ -1153,9 +1153,9 @@
       (sdh-strip-html-comments-loop line 0 (len line) in-comm nil)))
 
   ;; Runs prose em-dash, README table/timeless, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
-  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) (in-html-blk bool) bench-open
-                                 (bench-seen (map str i64)) (gl-bt i64) (gl-br i64) (icon-tbl (? (vec any)))
-                                 (ip-toks (list str)) (errs-rev (list str))) -> (list str)
+  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) (in-html-blk bool)
+                                 (prev-pipe bool) bench-open (bench-seen (map str i64)) (gl-bt i64) (gl-br i64)
+                                 (icon-tbl (? (vec any))) (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
       (let* ((ef1 (if (null bench-open)
                     errs-rev
@@ -1187,15 +1187,29 @@
                    (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) disallowed")
                          errs-rev)
                    errs-rev))
+             (is-tsep (and (not in-fence) (sdt/sdh-line-is-md-table-sep-p vis-line line-html-blk)))
+             (is-prow (and (not in-fence) (not in-itbl) (not is-tsep) (sdt/sdh-line-is-pipe-table-row-p vis-line)))
              (rt (cond
                    ((and (not in-fence) (equal doc-rel "README.md"))
-                    (sdt/sdh-check-readme-table-line doc-rel ln line vis-line in-comm line-html-blk icon-tbl e1))
-                   ((and (not in-fence) (sdt/sdh-line-is-md-table-sep-p vis-line line-html-blk))
+                    (let* ((r0 (sdt/sdh-check-readme-table-line doc-rel ln line vis-line in-comm line-html-blk icon-tbl e1))
+                           (e0 (if (and prev-pipe is-prow (not (sdt/sdh-itbl-open-p (at r0 0))))
+                                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                            ": consecutive pipe-table rows in README.md (use nested bullets per AGENTS.md)")
+                                       (at r0 1))
+                                 (at r0 1))))
+                      (vec (at r0 0) e0)))
+                   (is-tsep
                     (vec icon-tbl
                          (cons (cat "[NO-TABLE] " doc-rel ":" (str ln)
                                     ": table disallowed under No-Table Policy (use nested bullets or selectable HTML <blockquote>/<details> boxes per AGENTS.md)")
                                e1)))
+                   ((and prev-pipe is-prow)
+                    (vec icon-tbl
+                         (cons (cat "[NO-TABLE] " doc-rel ":" (str ln)
+                                    ": consecutive pipe-table rows disallowed under No-Table Policy (use nested bullets or selectable HTML <blockquote>/<details> boxes per AGENTS.md)")
+                               e1)))
                    (t (vec icon-tbl e1))))
+             (next-prev-pipe (and is-prow (not (sdt/sdh-itbl-open-p (at rt 0)))))
              (next-icon-tbl (at rt 0))
              (e2 (at rt 1))
              (e2b (cond
@@ -1231,11 +1245,11 @@
              (e4 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e3)
                    e3)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm line-html-blk next-bench next-seen next-gl-bt next-gl-br next-icon-tbl ip-toks e4))))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm line-html-blk next-prev-pipe next-bench next-seen next-gl-bt next-gl-br next-icon-tbl ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
+    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
 
   ;; Pure entry point auditing one Markdown document for prose em dashes, garbled links, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)

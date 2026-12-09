@@ -357,7 +357,7 @@
          "finish_turn" "8908b58495fdf8dc297b530db4c98e84f3fd4c51408cea7897ff80c589f5f94d"
          "lay_assign_h" "55908c5a97c3975f4093264d93095aa3a5c906f0eea2715a8794a6bf43b224b1"
          "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-         "lay_fill" "57ae1360a084a5fb68cbf7a4a06825f1b9e519a9f85f85585cba2ab0ecce1f9f"
+         "lay_fill" "36781e45cc458906a12d6ff28f76de0deba931053c89f2abf392ee49dc3e4322"
          "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
          "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
          "mig_synth_default" "b44d04978ac17f6dccfb77ee1960f9941592c33ca4fe23c1488235ab3ea42645"
@@ -370,7 +370,7 @@
          "finish_turn" "15d7f1c0ca1a8dd18a879787254a6b9af3eea7d83f0333946b6473ab67dbf42c"
          "lay_assign_h" "6bf50af2368f51b3bec6f61e2c0235fe25338df3df7c9789cbd115048357d562"
          "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-         "lay_fill" "a219a066d816e5fe034e495ee175dbd0eeac90cd64b735c1faf63416b6962179"
+         "lay_fill" "c5659c0c8f4fd5a647ce2233b1f3aaaa687c55767256563a6f1fbb12d3c1ecec"
          "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
          "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
          "rec_match_children" "2c0ce24f0f013a5fac46c4d35faf356e903bde561f073c3a902ad3e57ab7c2c2"
@@ -423,9 +423,9 @@
 ;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "39d3d0bf62d8a4786307bf5d2d5e8ad5693c3deb3503d099af2d8fd2796a1499")
-        (tuple "am_reconcile.c" "4eea2976c64a275083e8e956783d49ff932a63f4fc39ea7fd70f76b3330e7f78")
-        (tuple "am_vm.c" "634662cf30c778f8d79cb3c5685b2f3c52d7b62d6f6c905df18e17d830860486")
+  (list (tuple "am_layout.c" "22520d68e2c28a2a31cf9f2d8e86f6498a97f08b911382a9930f691df2739f89")
+        (tuple "am_reconcile.c" "fced51a29933f43ff50c3d523a87d394c3a5af54296b73a471c3611f62ee3845")
+        (tuple "am_vm.c" "cd4183b791601360d032863f18bd059e95db57d0776211f726dd97bbdfb3b05b")
         (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
