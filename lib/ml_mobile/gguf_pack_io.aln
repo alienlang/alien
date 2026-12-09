@@ -109,10 +109,10 @@
 
   ;; ---- Chunked fd-pread / fd-pwrite helpers (strictly bounded <= 16 MiB per string!) ----
 
-  ;; Read exactly `need` bytes (`need <= 16777216`) from `fd` at `off`; returns (ok . bytes-or-err).
+  ;; Read exactly `need` bytes (`0 <= need <= 67108864`, `off >= 0`) from `fd` at `off`; returns (ok . bytes-or-err).
   (def- pread-exact ((fd i64) (off i64) (need i64)) -> (pair bool str) !fs-ro
-    (if (fx> need 67108864)
-      (cons nil "internal pread-exact exceeds 64 MiB bound")
+    (if (or (fx< need 0) (fx< off 0) (fx> need 67108864))
+      (cons nil "internal pread-exact offset/length out of bounds")
       (pread-loop fd off need nil)))
 
   ;; Loop for pread-exact.
@@ -313,27 +313,29 @@
                     (be (if (fx= lay 3) 256 32))
                     (bb (cond ((fx= ddt 2) 18) ((fx= ddt 8) 34) ((fx= ddt 12) 144) (t 210)))
                     (rf (cond ((fx= lay 1) 4) ((fx= lay 2) 8) (t 1)))
-                    (nb (fx/ d0 be)) (row-b (fx* nb bb))
-                    (raw-tr (fx/ 8388608 row-b))
-                    (tr-al (fx- raw-tr (fxand raw-tr (fx- rf 1))))
-                    (tile-rows (if (fx< tr-al rf) rf tr-al))
-                    (qp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff qo) nil 0 st0)))
-               (cond
-                 ((not (car qp)) (cons nil (cons (car (cdr qp)) (cons cur st0))))
-                 ((not (fx= (car (cdr (cdr qp))) ql))
-                  (cons nil (cons (cat "tiled repack quant count mismatch on " (pp/fetchtask-name t0))
-                                  (cons cur (cdr (cdr (cdr qp)))))))
-                 (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
-                           (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
-                      (if (not (car z2))
-                        (cons nil (cons "tiled scale pad write failed or negative gap" (cons c1 st1)))
-                        (let ((sp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff so) t 0 (cdr z2))))
-                          (cond
-                            ((not (car sp)) (cons nil (cons (car (cdr sp)) (cons c1 (cdr z2)))))
-                            ((not (fx= (car (cdr (cdr sp))) sl))
-                             (cons nil (cons (cat "tiled repack scale count mismatch on " (pp/fetchtask-name t0))
-                                             (cons c1 (cdr (cdr (cdr sp)))))))
-                            (t (cons t (cons "" (cons (fx+ so sl) (cdr (cdr (cdr sp))))))))))))))))))))
+                    (nb (fx/ d0 be)) (row-b (fx* nb bb)))
+               (if (or (fx<= row-b 0) (fx<= rows 0))
+                 (cons nil (cons (cat "invalid tiled repack geometry on " (pp/fetchtask-name t0)) (cons cur st0)))
+                 (let* ((raw-tr (fx/ 8388608 row-b))
+                        (tr-al (fx- raw-tr (fxand raw-tr (fx- rf 1))))
+                        (tile-rows (if (fx< tr-al rf) rf tr-al))
+                        (qp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff qo) nil 0 st0)))
+                   (cond
+                     ((not (car qp)) (cons nil (cons (car (cdr qp)) (cons cur st0))))
+                     ((not (fx= (car (cdr (cdr qp))) ql))
+                      (cons nil (cons (cat "tiled repack quant count mismatch on " (pp/fetchtask-name t0))
+                                      (cons cur (cdr (cdr (cdr qp)))))))
+                     (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
+                               (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                          (if (not (car z2))
+                            (cons nil (cons "tiled scale pad write failed or negative gap" (cons c1 st1)))
+                            (let ((sp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff so) t 0 (cdr z2))))
+                              (cond
+                                ((not (car sp)) (cons nil (cons (car (cdr sp)) (cons c1 (cdr z2)))))
+                                ((not (fx= (car (cdr (cdr sp))) sl))
+                                 (cons nil (cons (cat "tiled repack scale count mismatch on " (pp/fetchtask-name t0))
+                                                 (cons c1 (cdr (cdr (cdr sp)))))))
+                                (t (cons t (cons "" (cons (fx+ so sl) (cdr (cdr (cdr sp))))))))))))))))))))))
 
   ;; Stream all tasks sequentially from `in-fd` to `out-fd` + XXH64, ending with trailing WEIGHTS pad.
   (def- stream-weights-loop ((in-fd i64) (out-fd i64) (woff i64) (cur i64) (wsize i64)
