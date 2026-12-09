@@ -118,9 +118,15 @@
                             ((and (s/starts-with x "+") (equal hit "") (mem m have)) (cons (cat "missing " p) acc))
                             (t acc))))))
 
-;; The first name of ns matching glob p (raw only), or "".
+;; True iff nm is a compiler-lifted lambda symbol (Wasm32 __air_lam_* or native DWARF *.lambda*).
+(def- lifted-lam-p ((nm str)) -> bool
+  (or (s/starts-with nm "__air_lam_") (s/contains nm ".lambda")))
+
+;; The first non-lifted name of ns matching glob p (callable symbol only), or "".
 (def- some-glob ((p str) (ns (list any))) -> str
-  (cond ((null ns) "") ((glob p (car ns)) (car ns)) (t (some-glob p (cdr ns)))))
+  (cond ((null ns) "")
+        ((and (not (lifted-lam-p (car ns))) (glob p (car ns))) (car ns))
+        (t (some-glob p (cdr ns)))))
 
 ;; The first name of ns matching glob p either raw or after stripping __air_lam_, or "".
 (def- some-glob-neg ((p str) (ns (list any))) -> str
