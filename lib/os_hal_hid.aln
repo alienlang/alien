@@ -29,10 +29,10 @@
     ;; State and event types
     HidEvent make-hidevent hidevent-p hidevent-kind hidevent-code hidevent-dx hidevent-dy
     hidevent-wheel hidevent-mods hidevent-t-lo-us hidevent-t-hi-us hidevent-sak
-    HidKbdState make-hidkbdstate hidkbdstate-p hidkbdstate-mods hidkbdstate-keys hidkbdstate-valid
-    HidMouseState make-hidmousestate hidmousestate-p hidmousestate-buttons hidmousestate-valid
+    HidKbdState make-hidkbdstate hidkbdstate-p hidkbdstate-mods hidkbdstate-keys hidkbdstate-state-known
+    HidMouseState make-hidmousestate hidmousestate-p hidmousestate-buttons hidmousestate-state-known
     HidDecodeRes make-hiddecoderes hiddecoderes-p hiddecoderes-events hiddecoderes-loss
-    hiddecoderes-loss-reason hiddecoderes-kbd-state hiddecoderes-mouse-state
+    hiddecoderes-loss-reason hiddecoderes-baseline-adopted hiddecoderes-kbd-state hiddecoderes-mouse-state
     ;; Decoders and coalescer
     hid-kbd-state-init hid-mouse-state-init hid-kbd-sak-p
     hid-decode-kbd hid-decode-mouse hid-coalesce-events)
@@ -155,15 +155,15 @@
     (kind i64) (code i64) (dx i64) (dy i64) (wheel i64) (mods i64)
     (t-lo-us i64) (t-hi-us i64) (sak bool))
 
-  ;; Boot-protocol keyboard baseline state: modifier bitmap, active keycodes and validity flag.
-  (struct HidKbdState (mods i64) (keys (list i64)) (valid bool))
+  ;; Boot-protocol keyboard baseline state: modifier bitmap, active keycodes and state-known flag.
+  (struct HidKbdState (mods i64) (keys (list i64)) (state-known bool))
 
-  ;; Boot-protocol mouse baseline state: button bitmap and validity flag.
-  (struct HidMouseState (buttons i64) (valid bool))
+  ;; Boot-protocol mouse baseline state: button bitmap and state-known flag.
+  (struct HidMouseState (buttons i64) (state-known bool))
 
-  ;; Output of decoding one HID boot report.
+  ;; Output of decoding one HID boot report (baseline-adopted = t on first valid full report after loss).
   (struct HidDecodeRes
-    (events (list HidEvent)) (loss bool) (loss-reason i64)
+    (events (list HidEvent)) (loss bool) (loss-reason i64) (baseline-adopted bool)
     (kbd-state HidKbdState) (mouse-state HidMouseState))
 
   ;; Empty valid initial keyboard state (all keys released).
@@ -248,7 +248,8 @@
                                     acc))))))
 
   ;; Decode one boot-protocol keyboard report (8 B minimum; extra bytes ignored). Short reports or
-  ;; ErrorRollOver/POSTFail/ErrorUndefined (0x01..0x03) emit an explicit loss marker and invalidate state.
+  ;; ErrorRollOver/POSTFail/ErrorUndefined (0x01..0x03) emit an explicit loss marker and set state-known = nil.
+  ;; The first valid full report after a loss adopts the new baseline with zero phantom press/release edges.
   (def hid-decode-kbd ((prev HidKbdState) (buf str) (requested i64) (residual i64)
                        (t-lo-us i64) (t-hi-us i64)) -> HidDecodeRes
     (let* ((iv-ok (hid-interval-valid-p (make-obsinterval t-lo-us t-hi-us)))
@@ -257,21 +258,22 @@
            (bad-ks (make-hidkbdstate (hidkbdstate-mods prev) (hidkbdstate-keys prev) nil)))
       (cond ((or (not iv-ok) (fx< xferred 0))
              (make-hiddecoderes (list (make-loss-ev (HID-LOSS-MALFORMED) (max2 0 t-lo-us) (max2 (max2 0 t-lo-us) t-hi-us)))
-                                t (HID-LOSS-MALFORMED) bad-ks ms))
+                                t (HID-LOSS-MALFORMED) nil bad-ks ms))
             ((fx< xferred (HID-KBD-REPORT-LEN))
              (make-hiddecoderes (list (make-loss-ev (HID-LOSS-SHORT) t-lo-us t-hi-us))
-                                t (HID-LOSS-SHORT) bad-ks ms))
+                                t (HID-LOSS-SHORT) nil bad-ks ms))
             ((kbd-has-error-code buf 2)
              (make-hiddecoderes (list (make-loss-ev (HID-LOSS-ROLLOVER) t-lo-us t-hi-us))
-                                t (HID-LOSS-ROLLOVER) bad-ks ms))
+                                t (HID-LOSS-ROLLOVER) nil bad-ks ms))
             (t (let* ((new-mods (byte buf 0))
                       (new-keys (kbd-extract-keys buf 2 nil))
-                      (old-mods (if (hidkbdstate-valid prev) (hidkbdstate-mods prev) 0))
-                      (old-keys (if (hidkbdstate-valid prev) (hidkbdstate-keys prev) nil))
-                      (e1 (kbd-mod-edges old-mods new-mods 0 t-lo-us t-hi-us nil))
-                      (e2 (kbd-key-ups old-keys new-keys new-mods t-lo-us t-hi-us e1))
-                      (e3 (kbd-key-downs new-keys old-keys new-mods t-lo-us t-hi-us e2)))
-                 (make-hiddecoderes (rev-evs e3 nil) nil 0 (make-hidkbdstate new-mods new-keys t) ms))))))
+                      (new-ks (make-hidkbdstate new-mods new-keys t)))
+                 (if (not (hidkbdstate-state-known prev))
+                   (make-hiddecoderes nil nil 0 t new-ks ms)
+                   (let* ((e1 (kbd-mod-edges (hidkbdstate-mods prev) new-mods 0 t-lo-us t-hi-us nil))
+                          (e2 (kbd-key-ups (hidkbdstate-keys prev) new-keys new-mods t-lo-us t-hi-us e1))
+                          (e3 (kbd-key-downs new-keys (hidkbdstate-keys prev) new-mods t-lo-us t-hi-us e2)))
+                     (make-hiddecoderes (rev-evs e3 nil) nil 0 nil new-ks ms))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Boot-protocol mouse decoder (3 B minimum, optional 4th wheel byte)
@@ -292,7 +294,8 @@
               (t (mouse-btn-edges old-b new-b (fx+ bit 1) t-lo t-hi acc))))))
 
   ;; Decode one boot-protocol mouse report (3 B minimum; optional 4th wheel byte; extra bytes ignored).
-  ;; Emits ordered button edges BEFORE motion and wheel events; short reports emit an explicit loss marker.
+  ;; Short reports emit an explicit loss marker and set state-known = nil; the first valid full report
+  ;; after a loss adopts the button baseline with zero phantom PTR-DOWN/PTR-UP edges.
   (def hid-decode-mouse ((prev HidMouseState) (buf str) (requested i64) (residual i64)
                          (t-lo-us i64) (t-hi-us i64) (has-wheel bool)) -> HidDecodeRes
     (let* ((iv-ok (hid-interval-valid-p (make-obsinterval t-lo-us t-hi-us)))
@@ -301,23 +304,25 @@
            (bad-ms (make-hidmousestate (hidmousestate-buttons prev) nil)))
       (cond ((or (not iv-ok) (fx< xferred 0))
              (make-hiddecoderes (list (make-loss-ev (HID-LOSS-MALFORMED) (max2 0 t-lo-us) (max2 (max2 0 t-lo-us) t-hi-us)))
-                                t (HID-LOSS-MALFORMED) ks bad-ms))
+                                t (HID-LOSS-MALFORMED) nil ks bad-ms))
             ((fx< xferred (HID-MOUSE-REPORT-LEN))
              (make-hiddecoderes (list (make-loss-ev (HID-LOSS-SHORT) t-lo-us t-hi-us))
-                                t (HID-LOSS-SHORT) ks bad-ms))
+                                t (HID-LOSS-SHORT) nil ks bad-ms))
             (t (let* ((new-btns (byte buf 0))
-                      (dx (hid-i8-decode (byte buf 1)))
-                      (dy (hid-i8-decode (byte buf 2)))
-                      (wh (if (and has-wheel (fx>= xferred 4)) (hid-i8-decode (byte buf 3)) 0))
-                      (old-btns (if (hidmousestate-valid prev) (hidmousestate-buttons prev) 0))
-                      (e1 (mouse-btn-edges old-btns new-btns 0 t-lo-us t-hi-us nil))
-                      (e2 (if (or (not (fx= dx 0)) (not (fx= dy 0)))
-                            (cons (make-hidevent (HID-EV-PTR-MOVE) 0 dx dy 0 new-btns t-lo-us t-hi-us nil) e1)
-                            e1))
-                      (e3 (if (not (fx= wh 0))
-                            (cons (make-hidevent (HID-EV-PTR-WHEEL) 0 0 0 wh new-btns t-lo-us t-hi-us nil) e2)
-                            e2)))
-                 (make-hiddecoderes (rev-evs e3 nil) nil 0 ks (make-hidmousestate new-btns t)))))))
+                      (new-ms (make-hidmousestate new-btns t)))
+                 (if (not (hidmousestate-state-known prev))
+                   (make-hiddecoderes nil nil 0 t ks new-ms)
+                   (let* ((dx (hid-i8-decode (byte buf 1)))
+                          (dy (hid-i8-decode (byte buf 2)))
+                          (wh (if (and has-wheel (fx>= xferred 4)) (hid-i8-decode (byte buf 3)) 0))
+                          (e1 (mouse-btn-edges (hidmousestate-buttons prev) new-btns 0 t-lo-us t-hi-us nil))
+                          (e2 (if (or (not (fx= dx 0)) (not (fx= dy 0)))
+                                (cons (make-hidevent (HID-EV-PTR-MOVE) 0 dx dy 0 new-btns t-lo-us t-hi-us nil) e1)
+                                e1))
+                          (e3 (if (not (fx= wh 0))
+                                (cons (make-hidevent (HID-EV-PTR-WHEEL) 0 0 0 wh new-btns t-lo-us t-hi-us nil) e2)
+                                e2)))
+                     (make-hiddecoderes (rev-evs e3 nil) nil 0 nil ks new-ms))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Motion and wheel coalescing (Section 7.5, Section 13.1 P7)
