@@ -348,7 +348,7 @@
 
 ;; Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 (def xal-upre-path ((cache-dir str) (comp-key str) (idx i64) (src-sha str) (may-mac bool)) -> str
-  (let ((parts (if may-mac (list comp-key "xpu2" (str idx) src-sha) (list comp-key "xpu2" src-sha))))
+  (let ((parts (if may-mac (list comp-key "xpu3" (str idx) src-sha) (list comp-key "xpu3" src-sha))))
     (xal-path-join cache-dir (cat "xpu_" (xal-sha256-multi-hex parts) ".xpu"))))
 
 ;; Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record.
@@ -516,7 +516,7 @@
 (def xal-upre-load-merge (entries secret tmap mseen mods-rev macseen items-rev pub-set ext-set has-exp need-full) (!fs-ro !try)
   (if (null entries)
     (let* ((types-list (if (fx= (len tmap) 0) nil (xal-upre-types-list (xal-sort-str-list (map-keys tmap)) tmap nil)))
-           (hit-pub (and has-exp (xal-upre-refs-hit-pub-p (map-keys ext-set) pub-set))))
+           (hit-pub (xal-upre-refs-hit-pub-p (map-keys ext-set) pub-set)))
       (cond
         ((or need-full hit-pub) (values 'full "" nil))
         ((not has-exp)
