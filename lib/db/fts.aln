@@ -292,7 +292,7 @@
            (toff (cdr opr))
            ((cur !i32-vec) (i32-copy poff 0 nt (i32-vec-make nt 0)))
            (posts (scatter-postings rtid rpost 0 rl cur (i64-vec-make rl 0)))
-           (avgdl (f64/ (f64 tot) (f64 n)))
+           (avgdl (if (fx> n 0) (f64/ (f64 tot) (f64 n)) 0.0))
            (dnorm (compute-doc-norms dl n avgdl))
            (tblob (bytes-from-tvec tbytes 1 (fx- tb-len 1))))
       (make-ftsindex cfg n n tot avgdl dl dnorm (u8-vec-make n 0) nil docs

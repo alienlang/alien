@@ -95,9 +95,10 @@
     (let* ((r (daq/dist-aql-round s (health-jobs 0 (daq/daqsess-n s) nil))) (v (scan-prims (cdr r) 0 (daq/daqsess-n s) (map) (map) (map))))
       (vec (car r) (at v 0) (at v 1) (wm-into (pairs (at v 1) (map-keys (at v 1)) nil) (at v 2)))))
 
-  ;; Copy of st with a new session, view and high water after a refresh.
-  (def- with-view ((st DistChangeStream) (s daq/DaqSess) (view (map i64 i64)) (hw (map i64 i64))) -> DistChangeStream
-    (make-distchangestream s view (distchangestream-wm st) hw (distchangestream-delivered st) (distchangestream-dups st) (distchangestream-polls st)
+  ;; Copy of st with a new session, view, high water and start watermarks for newly discovered groups.
+  (def- with-view ((st DistChangeStream) (s daq/DaqSess) (view (map i64 i64)) (hw (map i64 i64)) (dwm (map i64 i64))) -> DistChangeStream
+    (make-distchangestream s view (wm-into (pairs (distchangestream-wm st) (map-keys (distchangestream-wm st)) nil) dwm) hw
+      (distchangestream-delivered st) (distchangestream-dups st) (distchangestream-polls st)
       (fx+ (distchangestream-refreshes st) 1) (distchangestream-err st)))
 
   ;; Open a stream over the replica endpoints (tls nil: plain TCP, else keep-alive mTLS) starting after every shard's
@@ -193,7 +194,7 @@
            (a (apply-got (cdr r) (distchangestream-view st) gs (make-pacc (distchangestream-wm st) (distchangestream-hw st) nil 0 0 nil (distchangestream-err st))))
            (st1 (make-distchangestream (car r) (distchangestream-view st) (pacc-wm a) (pacc-hw a) (fx+ (distchangestream-delivered st) (pacc-n a))
                   (fx+ (distchangestream-dups st) (pacc-dups a)) (fx+ (distchangestream-polls st) 1) (distchangestream-refreshes st) (pacc-err a)))
-           (st2 (if (or (pacc-retry a) (null gs) (missing-group-p (distchangestream-wm st1) (distchangestream-view st1))) (let ((d (discover (distchangestream-sess st1)))) (with-view st1 (at d 0) (at d 1) (merge-hw (pacc-hw a) (at d 2)))) st1)))
+           (st2 (if (or (pacc-retry a) (null gs) (missing-group-p (distchangestream-wm st1) (distchangestream-view st1))) (let ((d (discover (distchangestream-sess st1)))) (with-view st1 (at d 0) (at d 1) (merge-hw (pacc-hw a) (at d 2)) (at d 3))) st1)))
       (cons st2 (flatten (pacc-out a) nil))))
 
   ;; True when some group with a watermark (seen earlier) has no primary in the view, so it must be rediscovered.
