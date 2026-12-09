@@ -1,12 +1,15 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Wave 15C Opt-in AlienPic Studio v3
+;;; examples/alienpic/studio/studio_bridges.aln -- Wave 17B Opt-in AlienPic Studio v4
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
 ;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a real vision AMPK v1 container
 ;;;                   (PLAN + MEMPLAN + Q8_0 weights) via unmodified lib/ml_mobile/ampk_format.aln
 ;;;                   & ampk_plan_check.aln (--emit-ampk OUT.ampk).
 ;;;   3. db_mobile    (touch.bridge.db.v1): verifies ADML v1 WAL torn-tail crash recovery &
-;;;                   tamper rejection via lib/db_mobile/log.aln + edition metadata & crash-safe
-;;;                   open verification via lib/db_mobile/store.aln (ADMK/ADMT + SimFs).
+;;;                   tamper rejection via lib/db_mobile/log.aln, edition metadata & crash-safe
+;;;                   open verification via lib/db_mobile/store.aln (ADMK/ADMT + SimFs), PLUS
+;;;                   Wave 1 budgeted AQL grouped analytics & O(n log n) sort (db_mobile.query),
+;;;                   reactive live-query invalidation with SHA-256 digest dedup (db_mobile.live),
+;;;                   and 120-bit XOR path-compressed Merkle sync tree (db_mobile.sync_tree).
 ;;;   4. audio_rt     (touch.bridge.audio.v1): builds & emits a real checked freestanding C11
 ;;;                   48 kHz stereo shutter-chime DSP kernel via unmodified lib/audio_rt/gain_kernel.aln
 ;;;                   & emit_c11.aln (--emit-audio-c OUT.c).
@@ -21,9 +24,17 @@
 (import touch.bridges :as br)
 (import ml_mobile.ampk_format :as af)
 (import ml_mobile.ampk_plan_check :as pc)
+(import db.types :as dbt)
 (import db_mobile.log :as adml)
 (import db_mobile.segment :as dbsg)
 (import db_mobile.store :as dbs)
+(import db_mobile.validate :as dbv)
+(import db_mobile.codec :as dbc)
+(import db_mobile.engine :as dbe)
+(import db_mobile.query :as dbq)
+(import db_mobile.live :as dbl)
+(import db_mobile.registers :as dbr)
+(import db_mobile.sync_tree :as fpt)
 (import audio_rt.gain_kernel :as agk)
 (import audio_rt.emit_c11 :as ac11)
 (import jpeg :as jpeg)
@@ -145,6 +156,98 @@
                                                     " B) + ADMS/ADMN/ADMK SimFs reboot recovery PASS"))
                                         0))))))))))))))))))))))))
 
+;; Pillar 2b (db_mobile Wave 1): budgeted AQL grouped analytics & sort + live-query invalidation + Merkle sync tree.
+(def- studio-commit-ops ((eng dbe/Engine) (ops (list dbc/WriteOp))) -> dbe/Engine
+  (match (dbe/eng-stage-write eng ops 8388608)
+    ((res/Err _) eng)
+    ((res/Ok sr)
+     (match (dbe/eng-on-append-ok (dbe/stageresult-engine sr) (dbe/stageresult-lsn sr))
+       ((res/Err _) eng)
+       ((res/Ok e2)
+        (match (dbe/eng-on-flush-ok e2 (dbe/stageresult-lsn sr))
+          ((res/Err _) eng)
+          ((res/Ok e3) e3)))))))
+
+(def- studio-photo-row ((pk i64) (world str) (likes i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                                       1 (dbt/DbText world))
+                              2 (dbt/DbInt likes))))
+
+(def- verify-studio-db-mobile-wave1 () -> i64 !io
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "world" 'str t ""))
+         (c2 (dbt/make-coldef "likes" 'i64 t ""))
+         (sc (dbt/make-tableschema 1 "photos" 1 "id" (list c0 c1 c2) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (dbv/col-limit-none)) 0 (dbv/col-limit-none))
+                                 1 (dbv/col-limit-bytes 32))
+                        2 (dbv/col-limit-none)))
+         (tbl (dbv/make-mobiletable sc cids lims (dbv/SyncCell) nil 0)))
+    (match (dbe/eng-create (list tbl) 1 2 2 8388608 0 1 "STW1SALT")
+      ((res/Err e) (need nil (cat "eng-create: " (dbe/eng-err-msg e))))
+      ((res/Ok cr)
+       (let* ((ops (list (dbc/OpPut 1 (studio-photo-row 1 "Europa" 420))
+                         (dbc/OpPut 1 (studio-photo-row 2 "Mars" 890))
+                         (dbc/OpPut 1 (studio-photo-row 3 "Europa" 610))
+                         (dbc/OpPut 1 (studio-photo-row 4 "Kepler" 740))
+                         (dbc/OpPut 1 (studio-photo-row 5 "Mars" 310))
+                         (dbc/OpPut 1 (studio-photo-row 6 "Europa" 530))))
+              (eng (studio-commit-ops (dbe/createresult-engine cr) ops))
+              (snap (dbe/engine-pub-snap eng))
+              (sid (dbq/make-snapid 1 1))
+              (bud (dbq/qry-default-budget)))
+         ;; 1. Budgeted AQL query sorted by likes DESC (top photo must be PK 2 Mars 890).
+         (match (dbq/qry-exec snap sid 1 (dbq/AccScan) (dbq/QPredTrue)
+                              (list (dbq/make-sortkey 2 t nil)) nil (dbq/PageAll 0) bud)
+           ((res/Err qe) (need nil (cat "qry-exec: " (dbq/qry-err-msg qe))))
+           ((res/Ok qr)
+            (let ((rs (dbq/qryresult-rows qr)))
+              (need (fx= (len rs) 6) "qry-exec returned all 6 photos")
+              (need (fx= (dbt/dbrow-pk (car rs)) 2) "qry-exec DESC top photo is PK 2 (890 likes)"))))
+         ;; 2. Budgeted AQL grouped analytics by world (3 worlds: Europa, Kepler, Mars).
+         (match (dbq/qry-exec-group snap sid 1 (dbq/AccScan) (dbq/QPredTrue) 1
+                                    (list (dbq/AggCountStar) (dbq/AggSumInt 2) (dbq/AggMax 2)) bud)
+           ((res/Err qe) (need nil (cat "qry-exec-group: " (dbq/qry-err-msg qe))))
+           ((res/Ok gr)
+            (need (fx= (len (dbq/groupresult-groups gr)) 3) "qry-exec-group found 3 distinct worlds")))
+         ;; 3. Reactive live-query subscription invalidation & SHA-256 result-digest dedup.
+         (match (dbl/live-empty 64)
+           ((res/Err le) (need nil (cat "live-empty: " (dbl/live-err-msg le))))
+           ((res/Ok reg0)
+            (match (dbl/live-subscribe reg0 (list 1) nil 1 "top=1:420")
+              ((res/Err le) (need nil (cat "live-subscribe: " (dbl/live-err-msg le))))
+              ((res/Ok subr)
+               (let* ((sub-id (dbl/subresult-id subr))
+                      (reg1 (dbl/live-invalidate-tables (dbl/subresult-registry subr) 2 (list 1)))
+                      (dirty (dbl/live-dirty-ids reg1)))
+                 (need (and (fx= (len dirty) 1) (fx= (car dirty) sub-id)) "live subscription invalidated on table 1 write")
+                 (match (dbl/live-reeval-check reg1 sub-id 2 "top=2:890")
+                   ((res/Err le) (need nil (cat "live-reeval 1: " (dbl/live-err-msg le))))
+                   ((res/Ok rr1)
+                    (need (dbl/reevalresult-changed rr1) "first reeval marks result changed")
+                    (match (dbl/live-deliver (dbl/reevalresult-registry rr1) sub-id 2 "top=2:890")
+                      ((res/Err le) (need nil (cat "live-deliver: " (dbl/live-err-msg le))))
+                      ((res/Ok reg-deliv)
+                       (let ((reg2 (dbl/live-invalidate-tables reg-deliv 3 (list 1))))
+                         (match (dbl/live-reeval-check reg2 sub-id 3 "top=2:890")
+                           ((res/Err le) (need nil (cat "live-reeval 2: " (dbl/live-err-msg le))))
+                           ((res/Ok rr2)
+                            (need (not (dbl/reevalresult-changed rr2)) "identical SHA-256 digest deduplicated")))))))))))))
+         ;; 4. Path-compressed 120-bit XOR Merkle fingerprint sync tree (db_mobile.sync_tree).
+         (let* ((d1 (dbr/make-rowdigest 101 201))
+                (d2 (dbr/make-rowdigest 102 202))
+                (d3 (dbr/make-rowdigest 103 203))
+                (t0 (fpt/fpt-empty))
+                (t1 (fpt/fpt-put (fpt/fpt-put (fpt/fpt-put t0 1 d1) 2 d2) 3 d3))
+                (t2 (fpt/fpt-put (fpt/fpt-put (fpt/fpt-put t0 3 d3) 1 d1) 2 d2))
+                (s1 (fpt/fpt-root-summary t1))
+                (s2 (fpt/fpt-root-summary t2)))
+           (need (fpt/fpt-check-invariants t1) "sync_tree invariants hold")
+           (need (fx= (fpt/fpsummary-count s1) 3) "sync_tree root count == 3")
+           (need (fpt/fpsummary-eq s1 s2) "sync_tree 120-bit XOR root is insertion-order independent")
+           (print "[OK] studio db_mobile Wave 1 AQL query + grouped analytics + live-query dedup + 120-bit Merkle sync_tree PASS")
+           0))))))
+
 ;; Pillar 3 (audio_rt): compile checked 48 kHz stereo shutter-chime DSP kernel to freestanding C11.
 (def- build-studio-audio-c11 () -> str !io
   (let ((prog (agk/gain-mix-program "adsp_studio_shutter" nil)))
@@ -212,6 +315,7 @@
         (need (sh/write-atomic audio-out audio-c11 420) "write studio_shutter_dsp.c")
         0)
       (verify-studio-db-mobile)
+      (verify-studio-db-mobile-wave1)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v3: all 4 companion pillars (ml_mobile + db_mobile + audio_rt + mobile_media) verified")
+      (print "[PASS] AlienPic Studio v4: all 4 companion pillars (ml_mobile + db_mobile AQL/live/sync_tree + audio_rt + mobile_media) verified")
       0)))
