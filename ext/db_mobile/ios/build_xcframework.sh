@@ -1,8 +1,8 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # ext/db_mobile/ios/build_xcframework.sh -- Build AlienDBMobile.xcframework (arm64 iOS device + arm64 iOS simulator).
-# Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
+# Prints [SKIP] and exits 0 when run off macOS, when Xcode tools are absent, or when adm_core.h is not yet present.
 
-set -eu
+set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
@@ -14,19 +14,22 @@ OUT_XCF="$REPO_ROOT/build/AlienDBMobile.xcframework"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --profile)
+            [ "$#" -ge 2 ] || { printf "build_xcframework: --profile requires a value\n" >&2; exit 2; }
             PROFILE="$2"
             shift 2
             ;;
         --minos)
+            [ "$#" -ge 2 ] || { printf "build_xcframework: --minos requires a value\n" >&2; exit 2; }
             MINOS="$2"
             shift 2
             ;;
         --out)
+            [ "$#" -ge 2 ] || { printf "build_xcframework: --out requires a value\n" >&2; exit 2; }
             OUT_XCF="$2"
             shift 2
             ;;
         -h|--help)
-            printf "Usage: %s [--profile core|search|full] [--minos 17.0] [--out path]\n" "$0"
+            printf "Usage: %s [--profile core|search|full] [--minos 17.0] [--out path/Name.xcframework]\n" "$0"
             exit 0
             ;;
         *)
@@ -44,6 +47,23 @@ case "$PROFILE" in
         ;;
 esac
 
+if [[ ! "$MINOS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    printf "build_xcframework: invalid --minos '%s' (expected numeric version such as 17.0)\n" "$MINOS" >&2
+    exit 2
+fi
+
+OUT_XCF="${OUT_XCF%/}"
+if [ -z "$OUT_XCF" ] || [ "$OUT_XCF" = "/" ] || [ "$OUT_XCF" = "." ] || [ "$OUT_XCF" = ".." ]; then
+    printf "build_xcframework: invalid --out '%s'\n" "$OUT_XCF" >&2
+    exit 2
+fi
+OUT_BASE="$(basename -- "$OUT_XCF")"
+OUT_PARENT="$(dirname -- "$OUT_XCF")"
+if [[ ! "$OUT_BASE" =~ ^[A-Za-z0-9._-]+\.xcframework$ ]] || [ "$OUT_BASE" = ".xcframework" ]; then
+    printf "build_xcframework: --out must end with <name>.xcframework (got '%s')\n" "$OUT_XCF" >&2
+    exit 2
+fi
+
 HOST_OS="$(uname -s)"
 if [ "$HOST_OS" != "Darwin" ]; then
     printf "[SKIP] build_xcframework: macOS host required (detected %s)\n" "$HOST_OS"
@@ -57,16 +77,16 @@ for tool in xcodebuild xcrun libtool; do
     fi
 done
 
-ALIEN_BIN="$REPO_ROOT/build/alien"
-if [ ! -x "$ALIEN_BIN" ]; then
-    printf "[FAIL] build_xcframework: %s not found (run make build first)\n" "$ALIEN_BIN" >&2
-    exit 1
-fi
-
 CORE_DIR="$REPO_ROOT/ext/db_mobile/core"
 if [ ! -f "$CORE_DIR/adm_core.h" ]; then
     printf "[SKIP] build_xcframework: %s/adm_core.h not present yet\n" "$CORE_DIR"
     exit 0
+fi
+
+ALIEN_BIN="$REPO_ROOT/build/alien"
+if [ ! -x "$ALIEN_BIN" ]; then
+    printf "[FAIL] build_xcframework: %s not found (run make build first)\n" "$ALIEN_BIN" >&2
+    exit 1
 fi
 
 ENTRY_ALN="$REPO_ROOT/lib/db_mobile/profile_${PROFILE}_native.aln"
@@ -76,16 +96,23 @@ if [ ! -f "$ENTRY_ALN" ]; then
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adm-xcf.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+TMP_XCF=""
+cleanup() {
+    rm -rf -- "$WORK_DIR"
+    if [ -n "$TMP_XCF" ] && [ -e "$TMP_XCF" ]; then
+        rm -rf -- "$TMP_XCF"
+    fi
+}
+trap cleanup EXIT INT TERM
 
 build_slice() {
-    SLICE_NAME="$1"
-    ALIEN_TARGET="$2"
-    APPLE_SDK="$3"
-    MIN_FLAG="$4"
+    local SLICE_NAME="$1"
+    local ALIEN_TARGET="$2"
+    local APPLE_SDK="$3"
+    local MIN_FLAG="$4"
 
-    SLICE_DIR="$WORK_DIR/$SLICE_NAME"
-    mkdir -p "$SLICE_DIR"
+    local SLICE_DIR="$WORK_DIR/$SLICE_NAME"
+    mkdir -p -- "$SLICE_DIR"
 
     "$ALIEN_BIN" \
         --target "$ALIEN_TARGET" \
@@ -98,18 +125,22 @@ build_slice() {
         --file "$ENTRY_ALN" \
         --out-obj "$SLICE_DIR/adm_engine.o"
 
+    local CC_BIN
+    local SDK_PATH
     CC_BIN="$(xcrun --sdk "$APPLE_SDK" --find clang)"
     SDK_PATH="$(xcrun --sdk "$APPLE_SDK" --show-sdk-path)"
-    CFLAGS="-std=c11 -O2 -Wall -Wextra -Werror -arch arm64 -isysroot $SDK_PATH $MIN_FLAG -I$CORE_DIR"
+    local -a CFLAGS=(
+        -std=c11 -O2 -Wall -Wextra -Werror
+        -arch arm64
+        -isysroot "$SDK_PATH"
+        "$MIN_FLAG"
+        "-I$CORE_DIR"
+    )
 
-    # shellcheck disable=SC2086
-    "$CC_BIN" $CFLAGS -c "$CORE_DIR/adm_crc32c.c" -o "$SLICE_DIR/adm_crc32c.o"
-    # shellcheck disable=SC2086
-    "$CC_BIN" $CFLAGS -c "$CORE_DIR/adm_store_posix.c" -o "$SLICE_DIR/adm_store_posix.o"
-    # shellcheck disable=SC2086
-    "$CC_BIN" $CFLAGS -c "$CORE_DIR/adm_core.c" -o "$SLICE_DIR/adm_core.o"
-    # shellcheck disable=SC2086
-    "$CC_BIN" $CFLAGS -fobjc-arc -c "$CORE_DIR/adm_apple_hooks.m" -o "$SLICE_DIR/adm_apple_hooks.o"
+    "$CC_BIN" "${CFLAGS[@]}" -c "$CORE_DIR/adm_crc32c.c" -o "$SLICE_DIR/adm_crc32c.o"
+    "$CC_BIN" "${CFLAGS[@]}" -c "$CORE_DIR/adm_store_posix.c" -o "$SLICE_DIR/adm_store_posix.o"
+    "$CC_BIN" "${CFLAGS[@]}" -c "$CORE_DIR/adm_core.c" -o "$SLICE_DIR/adm_core.o"
+    "$CC_BIN" "${CFLAGS[@]}" -fobjc-arc -c "$CORE_DIR/adm_apple_hooks.m" -o "$SLICE_DIR/adm_apple_hooks.o"
 
     libtool -static -o "$SLICE_DIR/libaliendb_mobile.a" \
         "$SLICE_DIR/adm_engine.o" \
@@ -123,8 +154,8 @@ build_slice "ios-arm64" "aarch64-apple-ios" "iphoneos" "-miphoneos-version-min=$
 build_slice "ios-arm64-sim" "aarch64-apple-ios-sim" "iphonesimulator" "-mios-simulator-version-min=$MINOS"
 
 HEADERS_DIR="$WORK_DIR/headers"
-mkdir -p "$HEADERS_DIR"
-cp "$CORE_DIR/adm_core.h" "$HEADERS_DIR/adm_core.h"
+mkdir -p -- "$HEADERS_DIR"
+cp -- "$CORE_DIR/adm_core.h" "$HEADERS_DIR/adm_core.h"
 
 cat > "$HEADERS_DIR/module.modulemap" <<'EOF'
 module AlienDBMobileCore {
@@ -133,12 +164,26 @@ module AlienDBMobileCore {
 }
 EOF
 
-rm -rf "$OUT_XCF"
-mkdir -p "$(dirname -- "$OUT_XCF")"
+mkdir -p -- "$OUT_PARENT"
+if [ -e "$OUT_XCF" ]; then
+    if [ ! -d "$OUT_XCF" ] || [ ! -f "$OUT_XCF/Info.plist" ]; then
+        printf "build_xcframework: refusing to replace non-xcframework path '%s'\n" "$OUT_XCF" >&2
+        exit 1
+    fi
+fi
+
+TMP_XCF="$OUT_PARENT/.${OUT_BASE}.tmp.$$"
+rm -rf -- "$TMP_XCF"
 
 xcodebuild -create-xcframework \
     -library "$WORK_DIR/ios-arm64/libaliendb_mobile.a" -headers "$HEADERS_DIR" \
     -library "$WORK_DIR/ios-arm64-sim/libaliendb_mobile.a" -headers "$HEADERS_DIR" \
-    -output "$OUT_XCF"
+    -output "$TMP_XCF"
+
+if [ -d "$OUT_XCF" ] && [ -f "$OUT_XCF/Info.plist" ]; then
+    rm -rf -- "$OUT_XCF"
+fi
+mv -- "$TMP_XCF" "$OUT_XCF"
+TMP_XCF=""
 
 printf "[PASS] built %s (profile=%s, minos=%s)\n" "$OUT_XCF" "$PROFILE" "$MINOS"

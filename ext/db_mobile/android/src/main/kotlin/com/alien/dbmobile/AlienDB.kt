@@ -1,18 +1,23 @@
 package com.alien.dbmobile
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
 
 /** Status codes matching C AdmStatus in ext/db_mobile/core/adm_core.h. */
 enum class AlienDBStatus(val code: Int) {
@@ -72,6 +77,12 @@ enum class AlienDBDurabilityClass(val code: Int) {
 data class AlienDBOpenResult(
     val writable: Boolean,
     val durabilityDegraded: Boolean
+)
+
+/** Event emitted when a flush fails for already-appended frames in normal or full durability mode. */
+data class AlienDBDurabilityLossEvent(
+    val fromLsn: Long,
+    val toLsn: Long
 )
 
 /** Coalesced live-query invalidation hint for AlienTouch touch.bridge.db.v1 (zero result payloads). */
@@ -234,7 +245,16 @@ internal object AlienDBNative {
     ): ByteArray?
 
     @JvmStatic
+    external fun nativeSetDurabilityLostCallback(dbHandle: Long, enabled: Boolean): Int
+
+    @JvmStatic
+    external fun nativePollDurabilityLoss(dbHandle: Long, outRange: LongArray): Int
+
+    @JvmStatic
     external fun nativeDbClose(dbHandle: Long): Int
+
+    @JvmStatic
+    external fun nativeDbCloseWithLoss(dbHandle: Long, outLossRange: LongArray): Int
 
     @JvmStatic
     external fun nativeDbDestroy(shellHandle: Long, dbName: String): Int
@@ -244,6 +264,9 @@ internal object AlienDBNative {
 
     @JvmStatic
     external fun nativeValidateBridgeStoreId(storeId: String): Int
+
+    @JvmStatic
+    external fun nativeEmitLiveHint(storeId: String, queryTag: String, generation: Long): Int
 
     @JvmStatic
     external fun nativeDetectDurabilityClass(shellHandle: Long, outClass: IntArray): Int
@@ -264,21 +287,27 @@ class AlienDB private constructor(
     private val containerDir: File,
     private val processBudgetBytes: Long,
     private val maxOpenSlots: Int
-) {
+) : AutoCloseable {
 
-    private val dbDispatcher: ExecutorCoroutineDispatcher =
-        Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "AlienDB-Mobile").apply { isDaemon = true }
-        }.asCoroutineDispatcher()
+    private data class LiveSubscriber(
+        val queryTag: String,
+        val channel: Channel<AlienDBLiveHint>
+    )
 
+    private val dbExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "AlienDB-Mobile").apply { isDaemon = true }
+    }
+    private val dbDispatcher: ExecutorCoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
+
+    @Volatile
+    private var isShutDown: Boolean = false
     private var shellHandle: Long = 0L
     private var dbHandle: Long = 0L
     private val liveGenerations = HashMap<String, Long>()
-    private val liveHintsFlow = MutableSharedFlow<AlienDBLiveHint>(
-        replay = 0,
-        extraBufferCapacity = 64,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
-    )
+    private val subscribersLock = Any()
+    private val nextSubscriberId = AtomicLong(1L)
+    private val liveSubscribers = LinkedHashMap<Long, LiveSubscriber>()
+    private val durabilitySubscribers = LinkedHashMap<Long, Channel<AlienDBDurabilityLossEvent>>()
 
     companion object {
         const val BRIDGE_KIND_DB: String = "touch.bridge.db.v1"
@@ -288,6 +317,7 @@ class AlienDB private constructor(
         const val MAX_RESPONSE_BYTES: Int = 4 * 1024 * 1024
         const val MAX_DATABASE_NAME_BYTES: Int = 120
         const val MAX_BRIDGE_STORE_ID_BYTES: Int = 64
+        const val MAX_LIVE_GENERATION_ENTRIES: Int = 256
         const val DEFAULT_PROCESS_BUDGET_BYTES: Long = 64L * 1024L * 1024L
         const val DEFAULT_HEAP_BUDGET_BYTES: Long = 32L * 1024L * 1024L
         const val DEFAULT_MAX_OPEN_SLOTS: Int = 4
@@ -302,7 +332,7 @@ class AlienDB private constructor(
          * Construct an AlienDB wrapper rooted at <Context.getDataDir()>/no_backup/AlienDB-Mobile-v1/.
          * Uses Context.getDataDir() directly rather than getNoBackupFilesDir() to avoid premature directory creation.
          */
-        fun fromContext(
+        fun create(
             context: Context,
             processBudgetBytes: Long = DEFAULT_PROCESS_BUDGET_BYTES,
             maxOpenSlots: Int = DEFAULT_MAX_OPEN_SLOTS
@@ -312,8 +342,15 @@ class AlienDB private constructor(
             return AlienDB(rootDir, dataDir, processBudgetBytes, maxOpenSlots)
         }
 
-        /** Construct an AlienDB wrapper from an explicit container directory (for host tests). */
-        fun fromContainerDir(
+        /** Alias for create(context) computing <Context.dataDir>/no_backup/AlienDB-Mobile-v1/. */
+        fun fromContext(
+            context: Context,
+            processBudgetBytes: Long = DEFAULT_PROCESS_BUDGET_BYTES,
+            maxOpenSlots: Int = DEFAULT_MAX_OPEN_SLOTS
+        ): AlienDB = create(context, processBudgetBytes, maxOpenSlots)
+
+        /** Test-only constructor from an explicit container directory. */
+        internal fun fromContainerDir(
             containerDir: File,
             processBudgetBytes: Long = DEFAULT_PROCESS_BUDGET_BYTES,
             maxOpenSlots: Int = DEFAULT_MAX_OPEN_SLOTS
@@ -337,7 +374,7 @@ class AlienDB private constructor(
             return value
         }
 
-        /** Validate an AlienTouch touch.bridge.db.v1 store-id (1..64 ASCII bytes, [A-Za-z0-9._:-], no '..'). */
+        /** Validate an AlienTouch touch.bridge.db.v1 store-id (1..64 ASCII bytes, strict [A-Za-z0-9_-]). */
         fun validateBridgeStoreId(storeId: String) {
             val bytes = storeId.toByteArray(Charsets.UTF_8)
             if (bytes.isEmpty() || bytes.size > MAX_BRIDGE_STORE_ID_BYTES) {
@@ -346,27 +383,69 @@ class AlienDB private constructor(
                     "touch.bridge.db.v1 store-id '$storeId' violates 1..64 byte limit"
                 )
             }
-            var prev = 0
             for (raw in bytes) {
                 val b = raw.toInt() and 0xFF
-                if (b == 46 && prev == 46) {
-                    throw AlienDBException(AlienDBStatus.BAD_ARG, "store-id cannot contain '..'")
-                }
-                val ok = (b in 48..57) || (b in 65..90) || (b in 97..122) ||
-                    b == 45 || b == 46 || b == 58 || b == 95
+                val ok = (b in 48..57) || (b in 65..90) || (b in 97..122) || b == 45 || b == 95
                 if (!ok) {
                     throw AlienDBException(AlienDBStatus.BAD_ARG, "store-id contains invalid ASCII byte $b")
                 }
-                prev = b
             }
             val nativeRc = AlienDBNative.nativeValidateBridgeStoreId(storeId)
             if (nativeRc != AlienDBStatus.OK.code) {
                 throw AlienDBException(AlienDBStatus.fromCode(nativeRc), "native rejected bridge store-id '$storeId'")
             }
         }
+
+        /** Validate an AlienTouch touch.bridge.db.v1 query-tag (1..64 ASCII [A-Za-z0-9_.:-], no '..'). */
+        fun validateBridgeQueryTag(queryTag: String) {
+            val bytes = queryTag.toByteArray(Charsets.UTF_8)
+            if (bytes.isEmpty() || bytes.size > MAX_BRIDGE_STORE_ID_BYTES) {
+                throw AlienDBException(
+                    AlienDBStatus.BAD_ARG,
+                    "touch.bridge.db.v1 query-tag '$queryTag' violates 1..64 byte limit"
+                )
+            }
+            var prev = 0
+            for (raw in bytes) {
+                val b = raw.toInt() and 0xFF
+                if (b == 46 && prev == 46) {
+                    throw AlienDBException(AlienDBStatus.BAD_ARG, "query-tag cannot contain '..'")
+                }
+                val ok = (b in 48..57) || (b in 65..90) || (b in 97..122) ||
+                    b == 45 || b == 46 || b == 58 || b == 95
+                if (!ok) {
+                    throw AlienDBException(AlienDBStatus.BAD_ARG, "query-tag contains invalid ASCII byte $b")
+                }
+                prev = b
+            }
+        }
+    }
+
+    private suspend fun <T> runOnDbThread(block: () -> T): T {
+        if (isShutDown) {
+            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+        }
+        return try {
+            withContext(dbDispatcher) {
+                if (isShutDown) {
+                    throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+                }
+                block()
+            }
+        } catch (e: RejectedExecutionException) {
+            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+        } catch (e: CancellationException) {
+            if (isShutDown) {
+                throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+            }
+            throw e
+        }
     }
 
     private fun ensureShellLocked(): Long {
+        if (isShutDown) {
+            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+        }
         if (shellHandle != 0L) {
             return shellHandle
         }
@@ -378,7 +457,7 @@ class AlienDB private constructor(
             maxOpenSlots,
             outStatus
         )
-        if (created == 0L || outStatus[0] != AlienDBStatus.OK.code) {
+        if (created <= 0L || outStatus[0] != AlienDBStatus.OK.code) {
             throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
         }
         shellHandle = created
@@ -399,13 +478,66 @@ class AlienDB private constructor(
         }
     }
 
+    private fun deliverDurabilityLoss(event: AlienDBDurabilityLossEvent) {
+        val snapshot = synchronized(subscribersLock) {
+            durabilitySubscribers.values.toList()
+        }
+        for (ch in snapshot) {
+            ch.trySend(event)
+        }
+    }
+
+    private fun closeAllObservationFlows() {
+        val liveList: List<Channel<AlienDBLiveHint>>
+        val durList: List<Channel<AlienDBDurabilityLossEvent>>
+        synchronized(subscribersLock) {
+            liveList = liveSubscribers.values.map { it.channel }
+            liveSubscribers.clear()
+            durList = durabilitySubscribers.values.toList()
+            durabilitySubscribers.clear()
+        }
+        for (ch in liveList) {
+            ch.close()
+        }
+        for (ch in durList) {
+            ch.close()
+        }
+    }
+
+    private fun closeDbHandleLocked(): Throwable? {
+        val h = dbHandle
+        if (h == 0L) {
+            closeAllObservationFlows()
+            liveGenerations.clear()
+            return null
+        }
+        dbHandle = 0L
+        val lossRange = LongArray(3)
+        val rc = AlienDBNative.nativeDbCloseWithLoss(h, lossRange)
+        if (lossRange[0] != 0L) {
+            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[1], lossRange[2]))
+        }
+        closeAllObservationFlows()
+        liveGenerations.clear()
+        return if (rc != AlienDBStatus.OK.code) {
+            val msg = if (rc == AlienDBStatus.DURABILITY_LOST.code && lossRange[0] != 0L) {
+                "AlienDB durability lost for LSN range ${lossRange[1]}..${lossRange[2]}"
+            } else {
+                "AlienDB close failed: ${AlienDBStatus.fromCode(rc).name} ($rc)"
+            }
+            AlienDBException(AlienDBStatus.fromCode(rc), msg)
+        } else {
+            null
+        }
+    }
+
     /** Create a new database under <dataDir>/no_backup/AlienDB-Mobile-v1/. */
     suspend fun create(
         name: String,
         durabilityMode: AlienDBDurabilityMode = AlienDBDurabilityMode.FULL,
         heapBudgetBytes: Long = DEFAULT_HEAP_BUDGET_BYTES,
         createRequest: ByteArray
-    ): ByteArray = withContext(dbDispatcher) {
+    ): ByteArray = runOnDbThread {
         validateDatabaseName(name)
         if (createRequest.isEmpty() || createRequest.size > MAX_REQUEST_BYTES) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "create request exceeds 16 MiB ADMQ limit")
@@ -428,7 +560,7 @@ class AlienDB private constructor(
 
     /** Open an existing database on the dedicated single-thread CoroutineDispatcher. */
     suspend fun open(name: String, requireWritable: Boolean = true): AlienDBOpenResult =
-        withContext(dbDispatcher) {
+        runOnDbThread {
             validateDatabaseName(name)
             if (dbHandle != 0L) {
                 throw AlienDBException(AlienDBStatus.LOCKED, "database handle already open")
@@ -436,7 +568,7 @@ class AlienDB private constructor(
             val shell = ensureShellLocked()
             val outFlags = IntArray(3)
             val opened = AlienDBNative.nativeDbOpen(shell, name, requireWritable, outFlags)
-            if (opened == 0L || outFlags[0] != AlienDBStatus.OK.code) {
+            if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
                 throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
             }
             dbHandle = opened
@@ -447,7 +579,7 @@ class AlienDB private constructor(
         }
 
     /** Execute one framed ADMQ request on the open database handle and return the ADMR response. */
-    suspend fun execRaw(request: ByteArray): ByteArray = withContext(dbDispatcher) {
+    suspend fun execRaw(request: ByteArray): ByteArray = runOnDbThread {
         if (dbHandle == 0L) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
         }
@@ -456,26 +588,33 @@ class AlienDB private constructor(
         }
         val outStatus = IntArray(1)
         val resp = AlienDBNative.nativeDbExecRaw(dbHandle, request, outStatus)
+        val lossRange = LongArray(2)
+        val polled = AlienDBNative.nativePollDurabilityLoss(dbHandle, lossRange)
+        if (polled > 0) {
+            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[0], lossRange[1]))
+        }
         if (resp == null || outStatus[0] != AlienDBStatus.OK.code) {
-            throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
+            val st = AlienDBStatus.fromCode(outStatus[0])
+            val msg = if (st == AlienDBStatus.DURABILITY_LOST && polled > 0) {
+                "AlienDB durability lost for LSN range ${lossRange[0]}..${lossRange[1]}"
+            } else {
+                "AlienDB error: ${st.name} (${st.code})"
+            }
+            throw AlienDBException(st, msg)
         }
         resp
     }
 
-    /** Run the clean close fence on the open database handle. */
-    suspend fun close() = withContext(dbDispatcher) {
-        val h = dbHandle
-        if (h == 0L) return@withContext
-        dbHandle = 0L
-        liveGenerations.clear()
-        val rc = AlienDBNative.nativeDbClose(h)
-        if (rc != AlienDBStatus.OK.code) {
-            throw AlienDBException(AlienDBStatus.fromCode(rc))
+    /** Run the clean close fence on the open database handle and terminate all observation Flows. */
+    suspend fun closeDatabase() = runOnDbThread {
+        val err = closeDbHandleLocked()
+        if (err != null) {
+            throw err
         }
     }
 
     /** Destroy a database by name under lifecycle exclusion (S9). */
-    suspend fun destroy(name: String) = withContext(dbDispatcher) {
+    suspend fun destroy(name: String) = runOnDbThread {
         validateDatabaseName(name)
         val shell = ensureShellLocked()
         val rc = AlienDBNative.nativeDbDestroy(shell, name)
@@ -485,7 +624,7 @@ class AlienDB private constructor(
     }
 
     /** Detect the platform durability class for the storage root. */
-    suspend fun detectDurabilityClass(): AlienDBDurabilityClass = withContext(dbDispatcher) {
+    suspend fun detectDurabilityClass(): AlienDBDurabilityClass = runOnDbThread {
         val shell = ensureShellLocked()
         val outClass = IntArray(1)
         val rc = AlienDBNative.nativeDetectDurabilityClass(shell, outClass)
@@ -496,7 +635,7 @@ class AlienDB private constructor(
     }
 
     /** Query available storage bytes for the storage root. */
-    suspend fun freeSpaceBytes(): Long = withContext(dbDispatcher) {
+    suspend fun freeSpaceBytes(): Long = runOnDbThread {
         val shell = ensureShellLocked()
         val outBytes = LongArray(1)
         val rc = AlienDBNative.nativeFreeSpaceBytes(shell, outBytes)
@@ -507,40 +646,125 @@ class AlienDB private constructor(
     }
 
     /** Return the compiled engine profile level (1=core, 2=search, 3=full). */
-    suspend fun profileLevel(): Int = withContext(dbDispatcher) {
+    suspend fun profileLevel(): Int = runOnDbThread {
         val shell = ensureShellLocked()
         AlienDBNative.nativeProfileLevel(shell)
     }
 
-    /** Observe coalesced live-query invalidation hints for a queryTag (zero result payloads). */
-    fun observeLiveHints(queryTag: String): Flow<AlienDBLiveHint> =
-        liveHintsFlow.filter { it.queryTag == queryTag }
+    /** Observe durability-lost flush failures until the database handle closes or shuts down. */
+    fun observeDurabilityLoss(): Flow<AlienDBDurabilityLossEvent> = callbackFlow {
+        if (isShutDown) {
+            close()
+            return@callbackFlow
+        }
+        val id = nextSubscriberId.getAndIncrement()
+        val ch = Channel<AlienDBDurabilityLossEvent>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        synchronized(subscribersLock) {
+            if (isShutDown) {
+                ch.close()
+                close()
+                return@callbackFlow
+            }
+            durabilitySubscribers[id] = ch
+        }
+        try {
+            for (event in ch) {
+                trySend(event)
+            }
+            close()
+        } finally {
+            synchronized(subscribersLock) {
+                durabilitySubscribers.remove(id)
+            }
+            ch.close()
+        }
+        awaitClose {
+            synchronized(subscribersLock) {
+                durabilitySubscribers.remove(id)
+            }
+            ch.close()
+        }
+    }
 
-    /** Emit a validated touch.bridge.db.v1 hint, coalescing non-decreasing generations. */
+    /** Observe coalesced live-query invalidation hints for a validated queryTag; terminates on close/shutdown. */
+    fun observeLiveHints(queryTag: String): Flow<AlienDBLiveHint> {
+        validateBridgeQueryTag(queryTag)
+        return callbackFlow {
+            if (isShutDown) {
+                close()
+                return@callbackFlow
+            }
+            val id = nextSubscriberId.getAndIncrement()
+            val ch = Channel<AlienDBLiveHint>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            synchronized(subscribersLock) {
+                if (isShutDown) {
+                    ch.close()
+                    close()
+                    return@callbackFlow
+                }
+                liveSubscribers[id] = LiveSubscriber(queryTag, ch)
+            }
+            try {
+                for (hint in ch) {
+                    trySend(hint)
+                }
+                close()
+            } finally {
+                synchronized(subscribersLock) {
+                    liveSubscribers.remove(id)
+                }
+                ch.close()
+            }
+            awaitClose {
+                synchronized(subscribersLock) {
+                    liveSubscribers.remove(id)
+                }
+                ch.close()
+            }
+        }
+    }
+
+    /** Emit a validated touch.bridge.db.v1 hint through JNI adm_bridge_emit_hint, coalescing non-decreasing generations. */
     suspend fun emitLiveHint(storeId: String, queryTag: String, generation: Long) =
-        withContext(dbDispatcher) {
+        runOnDbThread {
+            if (generation < 0L) {
+                throw AlienDBException(AlienDBStatus.BAD_ARG, "live hint generation cannot be negative")
+            }
             validateBridgeStoreId(storeId)
+            validateBridgeQueryTag(queryTag)
+            val rc = AlienDBNative.nativeEmitLiveHint(storeId, queryTag, generation)
+            if (rc != AlienDBStatus.OK.code) {
+                throw AlienDBException(AlienDBStatus.fromCode(rc), "native rejected bridge live hint")
+            }
             val key = "$storeId\u0000$queryTag"
             val prev = liveGenerations[key] ?: -1L
             if (generation >= prev) {
+                if (!liveGenerations.containsKey(key) && liveGenerations.size >= MAX_LIVE_GENERATION_ENTRIES) {
+                    val oldestKey = liveGenerations.minByOrNull { it.value }?.key
+                    if (oldestKey != null) {
+                        liveGenerations.remove(oldestKey)
+                    }
+                }
                 liveGenerations[key] = generation
-                liveHintsFlow.tryEmit(AlienDBLiveHint(storeId, queryTag, generation))
+                val hint = AlienDBLiveHint(storeId, queryTag, generation)
+                val targets = synchronized(subscribersLock) {
+                    liveSubscribers.values.filter { it.queryTag == queryTag }.map { it.channel }
+                }
+                for (ch in targets) {
+                    ch.trySend(hint)
+                }
             }
         }
 
-    /** Close any open database, destroy the native shell, and shut down the dedicated dispatcher. */
+    /** Close any open database, destroy the native shell, terminate all Flows, and shut down the dispatcher. */
     suspend fun shutdown() {
+        if (isShutDown) {
+            return
+        }
         var firstErr: Throwable? = null
         try {
             withContext(dbDispatcher) {
-                if (dbHandle != 0L) {
-                    val h = dbHandle
-                    dbHandle = 0L
-                    val rc = AlienDBNative.nativeDbClose(h)
-                    if (rc != AlienDBStatus.OK.code) {
-                        firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
-                    }
-                }
+                firstErr = closeDbHandleLocked()
                 if (shellHandle != 0L) {
                     val s = shellHandle
                     shellHandle = 0L
@@ -549,10 +773,43 @@ class AlienDB private constructor(
                         firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
                     }
                 }
-                liveGenerations.clear()
             }
+        } catch (_: RejectedExecutionException) {
+            // Already shut down concurrently.
         } finally {
+            isShutDown = true
+            closeAllObservationFlows()
             dbDispatcher.close()
+            dbExecutor.shutdown()
+        }
+        firstErr?.let { throw it }
+    }
+
+    /** Synchronous AutoCloseable shutdown for try-with-resources / Kotlin use { ... } blocks. */
+    override fun close() {
+        if (isShutDown) {
+            return
+        }
+        var firstErr: Throwable? = null
+        try {
+            dbExecutor.submit {
+                firstErr = closeDbHandleLocked()
+                if (shellHandle != 0L) {
+                    val s = shellHandle
+                    shellHandle = 0L
+                    val rc = AlienDBNative.nativeShellDestroy(s)
+                    if (rc != AlienDBStatus.OK.code && firstErr == null) {
+                        firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
+                    }
+                }
+            }.get()
+        } catch (_: RejectedExecutionException) {
+            // Already shut down concurrently.
+        } finally {
+            isShutDown = true
+            closeAllObservationFlows()
+            dbDispatcher.close()
+            dbExecutor.shutdown()
         }
         firstErr?.let { throw it }
     }

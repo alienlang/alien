@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "AlienDBMobile",
-    platforms: [.iOS(.v17), .macOS(.v14)],
+    platforms: [.iOS(.v17)],
     products: [
         // Standalone library product with zero dependency on AlienTouchUIKit.
         .library(name: "AlienDBMobile", targets: ["AlienDBMobile"])
