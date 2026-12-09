@@ -721,7 +721,7 @@
                      1)
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
-                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt")))
+                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile")))
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
@@ -852,6 +852,36 @@
          (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
          1)))))
 
+;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 6 files:
+;; no `.RECIPEPREFIX`, no indirect variable/eval rule naming the target, single definitions of `SCRIPT_CACHE_SH`
+;; and `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
+(def- check-ml-mobile-recipe ((lines (list str))) -> i64 !io
+  (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+                   (cat " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
+                        (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \\"
+                             (cat " \t  bench/verify/ml_mobile/MlMobileQuantContracts.lean \\"
+                                  (cat " \t  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \\"
+                                       (cat " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
+                                            (cat " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
+                                                 (cat " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
+                                                      " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean"))))))))))
+    (cond
+      ((mk-has-recipeprefix-p lines)
+       (progn (print-err "[FAIL] Makefile verify-ml-mobile: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))
+      ((mk-indirect-target-ref-p lines "verify-ml-mobile")
+       (progn (print-err "[FAIL] Makefile verify-ml-mobile: target may not appear in a variable definition or eval rule") 1))
+      ((not (and (fx= (mk-var-def-count lines "SCRIPT_CACHE_SH" 0) 1) (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)))
+       (progn (print-err "[FAIL] Makefile verify-ml-mobile: SCRIPT_CACHE_SH and TOOL_PATH must each be defined exactly once") 1))
+      ((not (fx= (target-rule-count lines "verify-ml-mobile" 0) 1))
+       (progn
+         (print-err "[FAIL] Makefile verify-ml-mobile: exactly one rule may name the target (a later rule replaces the pinned recipe)")
+         1))
+      ((equal (recipe-of lines "verify-ml-mobile") want) 0)
+      (t
+       (progn
+         (print-err "[FAIL] Makefile verify-ml-mobile: the recipe must be exactly the pinned fail-closed manifest recipe")
+         1)))))
+
 ;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.
 (def- lean-path-wired-p ((rel str) (mk str) (rv str) (crypto-r str) (os-f str) (os-e str)) -> bool
   (let* ((base (sh/basename rel))
@@ -926,7 +956,9 @@
              (f5m (fx+ f5b (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
              (f7 (check-all-lean-wiring root mk f6))
-             (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk)) (check-audio-rt-recipe (s/split-lines mk))))))
+             (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
+                              (fx+ (check-audio-rt-recipe (s/split-lines mk))
+                                   (check-ml-mobile-recipe (s/split-lines mk)))))))
         (if (fx= f8 0)
           (progn
             (print "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, complete verify: prerequisites")
