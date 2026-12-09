@@ -1352,6 +1352,37 @@
                (fx= (inpd/inputrecord-attachment (car (cdr ord-recs))) 2)
                (fx< (inpd/inputrecord-in-seq (car ord-recs)) (inpd/inputrecord-in-seq (car (cdr ord-recs)))))))))
 
+;; Helper: drive xhci-init-begin through capability/halt/reset reads to PAGESIZE (tag 9) with ERSTMax=1.
+(def- drive-xhci-to-pagesize ((seg1-base i64) (seg1-len i64)) -> ht/DrvStep
+  (let* ((b0 (xhci/xhci-init-begin 4096 2048 8192 64 12288 64 16384 16 seg1-base seg1-len 160 0 nil 4096 65536))
+         (b1 (xhci/xhci-init-step (ht/drvstep-state (xhci/xhci-init-step b0 (ht/EvStart))) (ht/EvRead 1 32 0)))
+         (b2 (xhci/xhci-init-step (ht/drvstep-state b1) (ht/EvRead 2 16 0)))
+         (b3 (xhci/xhci-init-step (ht/drvstep-state b2) (ht/EvRead 12 0 0)))
+         (b4 (xhci/xhci-init-step (ht/drvstep-state b3) (ht/EvRead 3 4 0)))
+         (b5 (xhci/xhci-init-step (ht/drvstep-state b4) (ht/EvRead 4 512 0)))
+         (b6 (xhci/xhci-init-step (ht/drvstep-state b5) (ht/EvRead 7 1 0)))
+         (b7 (xhci/xhci-init-step (ht/drvstep-state b6) (ht/EvRead 8 0 0)))
+         (b8 (xhci/xhci-init-step (ht/drvstep-state b7) (ht/EvRead 11 0 0))))
+    (xhci/xhci-init-step (ht/drvstep-state b8) (ht/EvRead 9 1 0))))
+
+;; Regression test: bring-up and xhci-evring-init enforce identical 1-segment ring contract (seg1-len=0 requires seg1-base=0).
+(def- test-xhci-1seg-contract-regression () -> (list (pair str bool))
+  (let* ((ev1 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 1 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (s16 (vec-make 16 ev1))
+         (init-bad (drive-xhci-to-pagesize 32768 0))
+         (init-ok (drive-xhci-to-pagesize 0 0))
+         (ev-bad (xhci/xhci-evring-init 16384 16 32768 0 s16 (vec)))
+         (ev-ok (xhci/xhci-evring-init 16384 16 0 0 s16 (vec))))
+    (list
+      (ck "xhci-1seg-contract-parity-bringup-and-evring"
+          (and (ht/drvstep-done init-bad)
+               (equal (ht/dev-outcome-token (ht/drvstep-out init-bad)) "ERR_ARG")
+               (match ev-bad ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (not (ht/drvstep-done init-ok))
+               (ht/bus-ops-valid-p (ht/drvstep-ops init-ok))
+               (has-mmio-write-val (ht/drvstep-ops init-ok) (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 1)
+               (match ev-ok ((res/Ok _) t) ((res/Err _) nil)))))))
+
 ;; Run deterministic fuzz checks across xHCI, HID, inputd and sensors.
 (def- test-drivers-fuzz () -> (list (pair str bool))
   (let* ((r0 (match (xhci/xhci-prod-ring-init 65536 6)
@@ -1382,15 +1413,16 @@
          (s11 (run-section "final-polish-regressions" (test-final-polish-regressions)))
          (s12 (run-section "real-ring-and-flush-regressions" (test-real-ring-and-flush-regressions)))
          (s13 (run-section "erst-replug-order-regressions" (test-erst-replug-order-regressions)))
-         (s14 (run-section "drivers-fuzz" (test-drivers-fuzz)))
+         (s14 (run-section "xhci-1seg-contract" (test-xhci-1seg-contract-regression)))
+         (s15 (run-section "drivers-fuzz" (test-drivers-fuzz)))
          (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
                         (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
                    (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
-                        (fx+ (at s13 0) (at s14 0)))))
+                        (fx+ (fx+ (at s13 0) (at s14 0)) (at s15 0)))))
          (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
                         (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
                    (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
-                        (fx+ (at s13 1) (at s14 1))))))
+                        (fx+ (fx+ (at s13 1) (at s14 1)) (at s15 1))))))
     (vec tot fls)))
 
 ;; CLI entrypoint for alien-run.
