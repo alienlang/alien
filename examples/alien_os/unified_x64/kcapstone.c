@@ -45,6 +45,7 @@ static volatile int g_init_done;
 static volatile int g_init_exit_code;
 static u64 g_b1_boot_ns, g_b1_stage1_done_ns, g_b1_spawn_done_ns;
 static int g_b1_seen_client, g_b1_logged;
+static i64 g_b1_s1_us = -1, g_b1_sp_us = -1, g_b1_ff_us = -1;
 
 /* Wave-2 Cap32, ConsentTicket, ConsentBindTable & SpaceEpoch state (all under PermitLock IRQ-save). */
 u8 g_cap32_tbl[CAP32_LEN] __attribute__((aligned(64)));
@@ -63,6 +64,8 @@ static int g_test_revoke_before_step3 = -1;
 static int g_test_spawn_parked = 0;
 static int g_test_spawn_cut1_kill_slot = -1;
 static int g_test_spawn_saw_dying_before_inval = 0;
+static volatile int g_b3_pf_watch_slot = -1;
+static volatile u64 g_b3_pf_start_ns = 0;
 static void cut1_end_locked(unsigned d, int why, int code);
 #endif
 
@@ -712,11 +715,22 @@ static void cut1_end_locked(unsigned d, int why, int code) {
 }
 
 void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
+#ifdef CAPSTONE_W1_TESTS
+    {
+        i64 cur_d = (i64)g64(st, ST_CPU(c) + P_CUR);
+        if (cur_d >= 0 && (int)cur_d == __atomic_load_n(&g_b3_pf_watch_slot, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&g_b3_pf_start_ns, __ATOMIC_RELAXED))
+            __atomic_store_n(&g_b3_pf_start_ns, clock_ns(), __ATOMIC_RELEASE);
+    }
+#endif
     u64 rf = spin_lock_irqsave(&sched_lock);
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
     if (d >= 0) {
         u64 cr2 = 0;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        doms[d].fvec = vec;
+        doms[d].fcr2 = cr2;
+        doms[d].frip = f[F_RIP];
         doms[d].moved = vec == 14 && upt_lookup(dom_pt((unsigned)d), PG, (i64)(cr2 & ~(PG - 1)), 0) == -2;
         cut1_end_locked((unsigned)d, END_FAULT, -1);
     }
@@ -2055,16 +2069,16 @@ static i64 sys_gpu_commit(unsigned d, u64 gpu_cap, u64 band, u64 rect_xy, u64 re
         } else if (band == 1 && __atomic_load_n(&g_b1_seen_client, __ATOMIC_ACQUIRE) &&
                    !__atomic_exchange_n(&g_b1_logged, 1, __ATOMIC_ACQ_REL)) {
             u64 flush_ns = clock_ns();
-            u64 s1_us = g_b1_stage1_done_ns >= g_b1_boot_ns ? (g_b1_stage1_done_ns - g_b1_boot_ns) / 1000ull : 0ull;
             u64 sp_end = __atomic_load_n(&g_b1_spawn_done_ns, __ATOMIC_ACQUIRE);
-            if (!sp_end) sp_end = flush_ns;
-            u64 sp_us = sp_end >= g_b1_stage1_done_ns ? (sp_end - g_b1_stage1_done_ns) / 1000ull : 0ull;
-            u64 ff_us = flush_ns >= g_b1_boot_ns ? (flush_ns - g_b1_boot_ns) / 1000ull : 0ull;
-            print("CAP_B1_GUEST stage1_us=");
-            num(s1_us);
-            kv("spawn_us", sp_us);
-            kv("first_flush_us", ff_us);
-            print("\n");
+            g_b1_s1_us = (g_b1_stage1_done_ns > g_b1_boot_ns)
+                             ? (i64)((g_b1_stage1_done_ns - g_b1_boot_ns) / 1000ull)
+                             : -1;
+            g_b1_sp_us = (sp_end > g_b1_stage1_done_ns)
+                             ? (i64)((sp_end - g_b1_stage1_done_ns) / 1000ull)
+                             : -1;
+            g_b1_ff_us = (flush_ns > g_b1_boot_ns)
+                             ? (i64)((flush_ns - g_b1_boot_ns) / 1000ull)
+                             : -1;
         }
     }
     return cr;
@@ -2560,6 +2574,18 @@ _Noreturn void capstone_boot_stage1(void) {
     if (g_init_exit_code != 0) {
         print("CAPSTONE_INIT_FAIL exit=");
         snum(g_init_exit_code);
+        print("\n");
+    }
+    print("CAP_TSC_SKEW max_us=");
+    num(g_max_vcpu_tsc_skew_us);
+    print("\n");
+    if (__atomic_load_n(&g_b1_logged, __ATOMIC_ACQUIRE)) {
+        print("CAP_B1_GUEST stage1_us=");
+        snum(g_b1_s1_us);
+        print(" spawn_us=");
+        snum(g_b1_sp_us);
+        print(" first_flush_us=");
+        snum(g_b1_ff_us);
         print("\n");
     }
     poweroff(g_init_exit_code != 0);
