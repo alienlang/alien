@@ -4485,4 +4485,475 @@ theorem touch_w19d_cli_subst_env_eliminates_vars
 #print axioms touch_w19d_fe_helper_collision_guard_disjoint
 #print axioms touch_w19d_cli_subst_env_eliminates_vars
 
+/-! Wave 20 Formal Verification Theorems (301..325):
+    Executable Init-only models, inductive/structural proofs, and guard lemmas covering:
+    - Wave 20A: animation-safe iOS UIKit & Android transform/prop skip predicates
+      and chrome:root system-bar synchronization;
+    - Wave 20B: web_bundle.aln token-bounded EOL bare-AM scanner, negative-constant
+      parenthesization, surviving-constant filter preservation, ASI '}' newline guard,
+      Wasm32 argstack headroom, ARM64 16-bit LDRH kind+arena_id range & injectivity,
+      and native nursery vector fast-path bounds;
+    - Wave 20C: UTF-16->UTF-8 lower-bound induction (O(1) reject soundness), cross-segment
+      state-carry composition theorem & surrogate exact counts, Android source-preserving
+      cleanup Error precedence (apply > abort > clear), iOS modalViews/modalScreenIds
+      length & ID alignment invariant with NSNull placeholders, iOS staged viewport scale
+      commit/rollback, AmPrimGrid nonzero divisor guard, ARM64 14/19/26-bit upper+lower
+      branch displacement bounds, direct-MIR entry arity guard, and ARM64-vs-C inline
+      1-work charge equivalence;
+    - Wave 20D: AlienPic Studio v7 BPE vocab bounds, inductive geometric decay of the
+      delayed-feedback echo recurrence (ratio 3/4 for all k), and exact scaled-integer
+      L=8 crossfade handoff & strict monotonicity. -/
+
+/-! Wave 20A executable models & guard lemmas (301..304) -/
+
+def uikitTransformSkip (animCount : Nat) (eqModel : Bool) : Bool :=
+  decide (animCount = 0) && eqModel
+
+theorem touch_w20a_uikit_skip_requires_no_anims (animCount : Nat) (eqModel : Bool) :
+    uikitTransformSkip animCount eqModel = true → animCount = 0 ∧ eqModel = true := by
+  unfold uikitTransformSkip
+  intro h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h
+
+theorem touch_w20a_uikit_skip_active_anim_false (animCount : Nat) (eqModel : Bool)
+    (hpos : animCount > 0) : uikitTransformSkip animCount eqModel = false := by
+  unfold uikitTransformSkip
+  have hne : animCount ≠ 0 := Nat.ne_of_gt hpos
+  simp [hne]
+
+def androidTransformSkip (hasAnim : Bool) (liveEq : Bool) : Bool :=
+  (!hasAnim) && liveEq
+
+theorem touch_w20a_android_transform_skip_sound (hasAnim liveEq : Bool) :
+    androidTransformSkip hasAnim liveEq = true → hasAnim = false ∧ liveEq = true := by
+  cases hasAnim <;> cases liveEq <;> simp [androidTransformSkip]
+
+def androidBgSyncBars (isRoot unchanged : Bool) : Bool × Bool :=
+  (isRoot, !unchanged)
+
+theorem touch_w20a_android_bg_root_always_syncs_bars (unchanged : Bool) :
+    (androidBgSyncBars true unchanged).1 = true := by
+  cases unchanged <;> rfl
+
+/-! Wave 20B executable models & guard lemmas (305..311) -/
+
+def jsIdentByte (c : Nat) : Bool :=
+  decide ((65 ≤ c ∧ c ≤ 90) ∨ (97 ≤ c ∧ c ≤ 122) ∨ (48 ≤ c ∧ c ≤ 57) ∨ c = 95 ∨ c = 36)
+
+/-- ASCII-identifier-bounded check mirroring web_bundle.aln am-unsafe-scan (`ident-byte?` over
+    `[A-Za-z0-9_$]` on ASCII JS source): requires non-ident/non-dot left boundary, `"AM"` (65,77),
+    non-ident right boundary, and returns true iff not immediately followed by `'.'` (46). -/
+def isUnsafeAmAt (bs : List Nat) (i : Nat) : Bool :=
+  let leftOk := match i with
+    | 0 => true
+    | k + 1 => match bs.drop k with
+      | prev :: _ => (!jsIdentByte prev) && decide (prev ≠ 46)
+      | [] => false
+  if !leftOk then false
+  else match bs.drop i with
+    | 65 :: 77 :: rest =>
+      match rest with
+      | [] => true
+      | nxt :: _ => (!jsIdentByte nxt) && decide (nxt ≠ 46)
+    | _ => false
+
+theorem touch_w20b_am_unsafe_scan_catches_eol (pfx : List Nat) :
+    isUnsafeAmAt (pfx ++ [32, 65, 77]) (pfx.length + 1) = true ∧
+    isUnsafeAmAt [65, 77, 80] 0 = false ∧
+    isUnsafeAmAt [88, 65, 77] 1 = false := by
+  refine ⟨?_, by decide, by decide⟩
+  unfold isUnsafeAmAt
+  have h1 : (pfx ++ [32, 65, 77]).drop pfx.length = [32, 65, 77] := by
+    rw [List.drop_append_of_le_length (Nat.le_refl _)]
+    simp
+  have h2 : (pfx ++ [32, 65, 77]).drop (pfx.length + 1) = [65, 77] := by
+    have hlen : pfx.length + 1 = (pfx ++ [32]).length := by simp
+    have hassoc : pfx ++ [32, 65, 77] = (pfx ++ [32]) ++ [65, 77] := by simp
+    rw [hassoc, hlen, List.drop_append_of_le_length (Nat.le_refl _)]
+    simp
+  simp [h1, h2, jsIdentByte]
+
+def fmtFoldedIntBytes (isNeg : Bool) (digits : List Nat) : List Nat :=
+  if isNeg then [40, 45] ++ digits ++ [41] else digits
+
+theorem touch_w20b_neg_const_parenthesized_safe (ds : List Nat) :
+    (fmtFoldedIntBytes true ds).head? = some 40 ∧
+    (fmtFoldedIntBytes true ds).getLast? = some 41 := by
+  unfold fmtFoldedIntBytes
+  refine ⟨rfl, ?_⟩
+  have hlast : ∀ (xs : List Nat), (xs ++ [41]).getLast? = some 41 := by
+    intro xs
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      cases xs with
+      | nil => rfl
+      | cons y ys => simpa [List.getLast?] using ih
+  exact hlast (40 :: 45 :: ds)
+
+def retainSurvivingModel (consts : List Nat) (surviving : Nat → Bool) : List Nat :=
+  consts.filter surviving
+
+theorem touch_w20b_retain_const_preserves_surviving :
+    ∀ (cs : List Nat) (surv : Nat → Bool) (k : Nat),
+      k ∈ cs → surv k = true → k ∈ retainSurvivingModel cs surv := by
+  intro cs surv k hmem hsurv
+  induction cs with
+  | nil => cases hmem
+  | cons x xs ih =>
+    simp only [retainSurvivingModel, List.filter]
+    cases List.mem_cons.mp hmem with
+    | inl hEq =>
+      subst hEq
+      simp [hsurv]
+    | inr hTail =>
+      have hsub := ih hTail
+      cases hxs : surv x <;> simp [retainSurvivingModel] at hsub ⊢
+      · exact hsub
+      · exact Or.inr hsub
+
+def dropNewlineAfter (prevByte : Nat) : Bool :=
+  decide (prevByte = 59 ∨ prevByte = 123)
+
+theorem touch_w20b_js_minifier_asi_after_rbrace :
+    dropNewlineAfter 125 = false ∧ dropNewlineAfter 59 = true ∧ dropNewlineAfter 123 = true := by
+  decide
+
+theorem touch_w20b_wasm_argstack_leaf_headroom :
+    64 * 48 + 7 ≤ 4096 := by
+  omega
+
+def packKindArena16 (tag aid : Nat) : Nat := tag + aid * 256
+
+theorem touch_w20b_a64_ldrh_kind_arena_injective (t1 a1 t2 a2 : Nat)
+    (ht1 : t1 < 256) (ha1 : a1 < 256) (ht2 : t2 < 256) (ha2 : a2 < 256)
+    (heq : packKindArena16 t1 a1 = packKindArena16 t2 a2) :
+    packKindArena16 t1 a1 < 65536 ∧ packKindArena16 t2 a2 < 65536 ∧ t1 = t2 ∧ a1 = a2 := by
+  unfold packKindArena16 at heq ⊢
+  have h1 : t1 + a1 * 256 < 65536 := by
+    have : a1 ≤ 255 := Nat.lt_succ_iff.mp ha1
+    omega
+  have h2 : t2 + a2 * 256 < 65536 := by
+    have : a2 ≤ 255 := Nat.lt_succ_iff.mp ha2
+    omega
+  exact ⟨h1, h2, by omega, by omega⟩
+
+def vnFastVecAdmitted (p base used plen : Nat) : Bool :=
+  decide (used ≥ 8 ∧ base ≤ p ∧ p - base ≤ used - 8 ∧ plen % 8 = 0 ∧ plen ≤ (used - (p - base)) - 8)
+
+theorem touch_w20b_vm_fast_vec_bounds_sound (p base used plen : Nat) :
+    vnFastVecAdmitted p base used plen = true →
+      base ≤ p ∧ plen % 8 = 0 ∧ (p - base) + 8 + plen ≤ used := by
+  unfold vnFastVecAdmitted
+  intro h
+  simp only [decide_eq_true_eq] at h
+  omega
+
+/-! Wave 20C executable models & proofs (312..321) -/
+
+inductive Utf16Class where
+  | ascii | twoByte | threeByte | highSurr | lowSurr
+deriving DecidableEq
+
+/-- Segment-composable UTF-8 counter matching AmProtocol.countUtf8Seg: returns (bytes, pendHi). -/
+def utf8SegScan : Bool → List Utf16Class → Nat × Bool
+  | pendHi, [] => (0, pendHi)
+  | pendHi, c :: cs =>
+    let (stepBytes, nextPend) := match pendHi, c with
+      | true, .lowSurr => (4, false)
+      | true, .highSurr => (1, true)
+      | true, .ascii => (2, false)
+      | true, .twoByte => (3, false)
+      | true, .threeByte => (4, false)
+      | false, .highSurr => (0, true)
+      | false, .lowSurr => (1, false)
+      | false, .ascii => (1, false)
+      | false, .twoByte => (2, false)
+      | false, .threeByte => (3, false)
+    let (restBytes, finPend) := utf8SegScan nextPend cs
+    (stepBytes + restBytes, finPend)
+
+def utf8Finish (st : Nat × Bool) : Nat := st.1 + (if st.2 then 1 else 0)
+
+def utf8EditTotal (s1 s2 s3 : List Utf16Class) : Nat :=
+  let r1 := utf8SegScan false s1
+  let r2 := utf8SegScan r1.2 s2
+  let r3 := utf8SegScan r2.2 s3
+  r1.1 + r2.1 + r3.1 + (if r3.2 then 1 else 0)
+
+private theorem utf8SegScan_ge_len_aux :
+    ∀ (xs : List Utf16Class) (p : Bool),
+      utf8Finish (utf8SegScan p xs) ≥ xs.length + (if p then 1 else 0) := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro p; cases p <;> simp [utf8SegScan, utf8Finish]
+  | cons c cs ih =>
+    intro p
+    cases hf_eq : utf8SegScan false cs with
+    | mk bf pf =>
+      cases ht_eq : utf8SegScan true cs with
+      | mk bt pt =>
+        have hf := ih false
+        have ht := ih true
+        rw [hf_eq] at hf
+        rw [ht_eq] at ht
+        cases pf <;> cases pt <;> cases p <;> cases c <;>
+          simp only [utf8SegScan, utf8Finish, hf_eq, ht_eq, List.length_cons, Bool.false_eq_true, ↓reduceIte] at hf ht ⊢ <;> omega
+
+theorem touch_w20c_utf8_code_unit_lower_bound (xs : List Utf16Class) :
+    utf8Finish (utf8SegScan false xs) ≥ xs.length := by
+  have h := utf8SegScan_ge_len_aux xs false
+  simp at h
+  exact h
+
+private theorem utf8SegScan_append :
+    ∀ (xs ys : List Utf16Class) (p : Bool),
+      utf8SegScan p (xs ++ ys) =
+        let r1 := utf8SegScan p xs
+        let r2 := utf8SegScan r1.2 ys
+        (r1.1 + r2.1, r2.2) := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro ys p
+    simp [utf8SegScan]
+  | cons c cs ih =>
+    intro ys p
+    cases p <;> cases c <;> simp [utf8SegScan, ih, Nat.add_assoc]
+
+theorem touch_w20c_utf8_surrogate_pair_exact_4 (s1 s2 s3 : List Utf16Class) :
+    utf8EditTotal s1 s2 s3 = utf8Finish (utf8SegScan false (s1 ++ s2 ++ s3)) ∧
+    utf8EditTotal [Utf16Class.highSurr] [Utf16Class.lowSurr] [] = 4 := by
+  constructor
+  · unfold utf8EditTotal utf8Finish
+    rw [utf8SegScan_append, utf8SegScan_append, Nat.add_assoc]
+  · rfl
+
+theorem touch_w20c_utf8_unpaired_surrogate_exact_1 :
+    utf8Finish (utf8SegScan false [Utf16Class.highSurr]) = 1 ∧
+    utf8Finish (utf8SegScan false [Utf16Class.lowSurr]) = 1 := by
+  exact ⟨rfl, rfl⟩
+
+inductive ThrowKind where
+  | none | runtime | fatalErr
+deriving DecidableEq
+
+inductive CleanupSource where
+  | applySrc | abortSrc | clearSrc | noneSrc
+deriving DecidableEq
+
+/-- Source-preserving selector mirroring AlienTouchHost.cleanupFailedDirectApply:
+    returns which throwable escapes (apply Error > abort Error > clear Error > abort Runtime > clear Runtime). -/
+def selectCleanupSource (applyK abortK clearK : ThrowKind) : CleanupSource :=
+  if applyK = .fatalErr then .applySrc
+  else if abortK = .fatalErr then .abortSrc
+  else if clearK = .fatalErr then .clearSrc
+  else if abortK = .runtime then .abortSrc
+  else if clearK = .runtime then .clearSrc
+  else .noneSrc
+
+theorem touch_w20c_android_cleanup_error_precedence (applyK abortK clearK : ThrowKind) :
+    selectCleanupSource .fatalErr abortK clearK = .applySrc ∧
+    (applyK ≠ .fatalErr → selectCleanupSource applyK .fatalErr clearK = .abortSrc) ∧
+    (applyK ≠ .fatalErr → abortK ≠ .fatalErr → selectCleanupSource applyK abortK .fatalErr = .clearSrc) := by
+  refine ⟨by simp [selectCleanupSource], ?_, ?_⟩
+  · intro ha; simp [selectCleanupSource, ha]
+  · intro ha hab; simp [selectCleanupSource, ha, hab]
+
+inductive PresEntry where
+  | nativeSheet | overlayView
+deriving DecidableEq
+
+/-- Model of AMUIKitHost ui_present populating modalViews (false=NSNull sheet, true=UIView) and modalScreenIds. -/
+def buildModalLists : List (PresEntry × Nat) → List Bool × List Nat
+  | [] => ([], [])
+  | (.nativeSheet, sid) :: xs =>
+    let (vs, ids) := buildModalLists xs
+    (false :: vs, sid :: ids)
+  | (.overlayView, sid) :: xs =>
+    let (vs, ids) := buildModalLists xs
+    (true :: vs, sid :: ids)
+
+theorem touch_w20c_ios_modal_views_len_invariant (ps : List (PresEntry × Nat)) :
+    (buildModalLists ps).1.length = (buildModalLists ps).2.length ∧
+    (buildModalLists ps).2 = ps.map Prod.snd := by
+  induction ps with
+  | nil => simp [buildModalLists]
+  | cons hd xs ih =>
+    rcases hd with ⟨p, sid⟩
+    cases p <;> simp [buildModalLists, ih.1, ih.2]
+
+def finishTurnScale (prev cand : Nat) (ok : Bool) : Nat :=
+  if ok then cand else prev
+
+theorem touch_w20c_ios_viewport_scale_rollback (prev cand : Nat) :
+    finishTurnScale prev cand false = prev ∧ finishTurnScale prev cand true = cand := by
+  exact ⟨rfl, rfl⟩
+
+def primGridWindowAdmitted (vh count cols gh ygap itemLimit : Int) : Bool :=
+  decide (vh > 0 ∧ count > 0 ∧ cols > 0 ∧ gh > 0 ∧ ygap ≥ 0 ∧ gh ≤ itemLimit ∧ ygap ≤ itemLimit)
+
+theorem touch_w20c_prim_grid_window_guarded_divisor (vh count cols gh ygap lim : Int) :
+    primGridWindowAdmitted vh count cols gh ygap lim = true →
+      gh + ygap > 0 ∧ cols > 0 := by
+  unfold primGridWindowAdmitted
+  intro h
+  simp only [decide_eq_true_eq] at h
+  omega
+
+def dispInRange (d lo hi : Int) : Bool := decide (lo ≤ d ∧ d ≤ hi)
+
+theorem touch_w20c_a64_branch_disp_bounds_sound :
+    dispInRange (-8192) (-8192) 8191 = true ∧ dispInRange (-8193) (-8192) 8191 = false ∧
+    dispInRange 8191 (-8192) 8191 = true ∧ dispInRange 8192 (-8192) 8191 = false ∧
+    dispInRange (-262144) (-262144) 262143 = true ∧ dispInRange (-262145) (-262144) 262143 = false ∧
+    dispInRange 262143 (-262144) 262143 = true ∧ dispInRange 262144 (-262144) 262143 = false ∧
+    dispInRange (-33554432) (-33554432) 33554431 = true ∧ dispInRange (-33554433) (-33554432) 33554431 = false ∧
+    dispInRange 33554431 (-33554432) 33554431 = true ∧ dispInRange 33554432 (-33554432) 33554431 = false := by
+  decide
+
+def arm64EntryArityOk (ai au av : Nat) (hasRrow : Bool) (ar : Nat) (hasMig : Bool) (am : Nat) : Bool :=
+  decide (ai = 0 ∧ au = 2 ∧ av = 1 ∧ (hasRrow = false ∨ ar = 3) ∧ (hasMig = false ∨ am = 2))
+
+theorem touch_w20c_a64_entry_arity_exact (ai au av ar am : Nat) (hr hm : Bool) :
+    arm64EntryArityOk ai au av hr ar hm am = true →
+      ai = 0 ∧ au = 2 ∧ av = 1 ∧ (hr = true → ar = 3) ∧ (hm = true → am = 2) := by
+  unfold arm64EntryArityOk
+  intro h
+  simp only [decide_eq_true_eq] at h
+  rcases h with ⟨hi, hu, hv, hrr, hmg⟩
+  refine ⟨hi, hu, hv, ?_, ?_⟩
+  · intro hrt; cases hrr with
+    | inl hf => rw [hrt] at hf; cases hf
+    | inr heq => exact heq
+  · intro hmt; cases hmg with
+    | inl hf => rw [hmt] at hf; cases hf
+    | inr heq => exact heq
+
+/-- Inline ARM64 `subs x10, work, #1; b.lt fuel` vs C reference `am_ctx_charge_work(ctx, 1)`. -/
+def a64Work1Step (work : Int) : Bool × Int :=
+  let next := work - 1
+  if next < 0 then (false, 0) else (true, next)
+
+def cRefChargeWork1 (work : Int) : Bool × Int :=
+  if work < 1 then (false, 0) else (true, work - 1)
+
+theorem touch_w20c_a64_work_charge_parity (work : Int) :
+    a64Work1Step work = cRefChargeWork1 work := by
+  unfold a64Work1Step cRefChargeWork1
+  by_cases h : work < 1
+  · have h1 : work - 1 < 0 := by omega
+    simp [h, h1]
+  · have h1 : ¬ (work - 1 < 0) := by omega
+    simp [h, h1]
+
+/-! Wave 20D executable models & proofs (322..325) -/
+
+theorem touch_w20d_bpe_vocab_bounds_sound :
+    let byteToks := 256
+    let mergeToks := 9
+    let bosId := byteToks + mergeToks
+    let eosId := bosId + 1
+    let vocab := eosId + 1
+    vocab = 267 ∧ bosId = 265 ∧ eosId = 266 ∧ bosId < vocab ∧ eosId < vocab ∧ bosId ≠ eosId := by
+  omega
+
+/-- Exact rational recurrence (num, den) for the k-th echo of adsp_studio_delay_fb (fb=1/4, bq=1/2):
+    d[0] = (1, 1), d[k+1] = (3 * d[k].1, 4 * d[k].2), echo y[4*(k+1)] = bq * d[k] = (d[k].1, 2 * d[k].2). -/
+def delayLoopState : Nat → Nat × Nat
+  | 0 => (1, 1)
+  | k + 1 =>
+    let prev := delayLoopState k
+    (3 * prev.1, 4 * prev.2)
+
+def delayEchoFrac (k : Nat) : Nat × Nat :=
+  let st := delayLoopState k
+  (st.1, 2 * st.2)
+
+theorem touch_w20d_delay_fb_echo_decay_positive :
+    (∀ k : Nat, (delayEchoFrac k).1 > 0 ∧ (delayEchoFrac k).2 > 0 ∧
+      4 * (delayEchoFrac (k + 1)).1 * (delayEchoFrac k).2 =
+        3 * (delayEchoFrac k).1 * (delayEchoFrac (k + 1)).2) ∧
+    delayEchoFrac 0 = (1, 2) ∧ delayEchoFrac 1 = (3, 8) ∧ delayEchoFrac 2 = (9, 32) := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  intro k
+  induction k with
+  | zero => decide
+  | succ n ih =>
+    rcases ih with ⟨hposN, hposD, _⟩
+    have hn1 : (delayEchoFrac (n + 1)).1 = 3 * (delayEchoFrac n).1 := rfl
+    have hd1 : (delayEchoFrac (n + 1)).2 = 4 * (delayEchoFrac n).2 := by
+      unfold delayEchoFrac
+      exact Nat.mul_left_comm 2 4 (delayLoopState n).2
+    refine ⟨by omega, by omega, ?_⟩
+    have hmul : ∀ a b : Nat, 4 * (3 * a) * (2 * b) = 3 * a * (2 * (4 * b)) := by
+      intro a b
+      calc
+        4 * (3 * a) * (2 * b) = 3 * a * 4 * (2 * b) := by rw [Nat.mul_comm 4 (3 * a)]
+        _ = 3 * a * (4 * (2 * b)) := by rw [Nat.mul_assoc]
+        _ = 3 * a * (2 * (4 * b)) := by rw [Nat.mul_left_comm 4 2 b]
+    exact hmul (delayLoopState (n + 1)).1 (delayLoopState (n + 1)).2
+
+/-- Exact scaled-integer L=8 linear interpolation: 8 * ((1 - (pr+1)/8) * g0 + ((pr+1)/8) * g1). -/
+def xfadeGain8 (pr g0 g1 : Nat) : Nat :=
+  (8 - (pr + 1)) * g0 + (pr + 1) * g1
+
+theorem touch_w20d_delay_fb_xfade_handoff_exact :
+    xfadeGain8 7 16 8 = 8 * 8 ∧
+    xfadeGain8 2 16 8 = 104 ∧
+    xfadeGain8 4 16 8 = 88 ∧
+    xfadeGain8 5 16 8 = 80 := by
+  decide
+
+theorem touch_w20d_delay_fb_xfade_strictly_monotone (pr1 pr2 g0 g1 : Nat)
+    (h1 : pr1 < pr2) (h2 : pr2 < 8) (hg : g1 < g0) :
+    xfadeGain8 pr2 g0 g1 < xfadeGain8 pr1 g0 g1 := by
+  unfold xfadeGain8
+  have h1' : pr1 + 1 ≤ 8 := by omega
+  have h2' : pr2 + 1 ≤ 8 := by omega
+  have hd : pr2 - pr1 ≥ 1 := by omega
+  have hmul : (pr2 - pr1) * g1 < (pr2 - pr1) * g0 := Nat.mul_lt_mul_of_pos_left hg (by omega)
+  have hL : xfadeGain8 pr2 g0 g1 + (pr2 - pr1) * g0 = xfadeGain8 pr1 g0 g1 + (pr2 - pr1) * g1 := by
+    unfold xfadeGain8
+    have ha : (8 - (pr2 + 1)) + (pr2 - pr1) = 8 - (pr1 + 1) := by omega
+    have hb : (pr1 + 1) + (pr2 - pr1) = pr2 + 1 := by omega
+    calc
+      (8 - (pr2 + 1)) * g0 + (pr2 + 1) * g1 + (pr2 - pr1) * g0
+        = ((8 - (pr2 + 1)) + (pr2 - pr1)) * g0 + (pr2 + 1) * g1 := by
+          rw [Nat.add_right_comm, ← Nat.add_mul]
+      _ = (8 - (pr1 + 1)) * g0 + ((pr1 + 1) + (pr2 - pr1)) * g1 := by
+          rw [ha, hb]
+      _ = (8 - (pr1 + 1)) * g0 + (pr1 + 1) * g1 + (pr2 - pr1) * g1 := by
+          rw [Nat.add_mul, Nat.add_assoc]
+  unfold xfadeGain8 at hL
+  omega
+
+#print axioms touch_w20a_uikit_skip_requires_no_anims
+#print axioms touch_w20a_uikit_skip_active_anim_false
+#print axioms touch_w20a_android_transform_skip_sound
+#print axioms touch_w20a_android_bg_root_always_syncs_bars
+#print axioms touch_w20b_am_unsafe_scan_catches_eol
+#print axioms touch_w20b_neg_const_parenthesized_safe
+#print axioms touch_w20b_retain_const_preserves_surviving
+#print axioms touch_w20b_js_minifier_asi_after_rbrace
+#print axioms touch_w20b_wasm_argstack_leaf_headroom
+#print axioms touch_w20b_a64_ldrh_kind_arena_injective
+#print axioms touch_w20b_vm_fast_vec_bounds_sound
+#print axioms touch_w20c_utf8_code_unit_lower_bound
+#print axioms touch_w20c_utf8_surrogate_pair_exact_4
+#print axioms touch_w20c_utf8_unpaired_surrogate_exact_1
+#print axioms touch_w20c_android_cleanup_error_precedence
+#print axioms touch_w20c_ios_modal_views_len_invariant
+#print axioms touch_w20c_ios_viewport_scale_rollback
+#print axioms touch_w20c_prim_grid_window_guarded_divisor
+#print axioms touch_w20c_a64_branch_disp_bounds_sound
+#print axioms touch_w20c_a64_entry_arity_exact
+#print axioms touch_w20c_a64_work_charge_parity
+#print axioms touch_w20d_bpe_vocab_bounds_sound
+#print axioms touch_w20d_delay_fb_echo_decay_positive
+#print axioms touch_w20d_delay_fb_xfade_handoff_exact
+#print axioms touch_w20d_delay_fb_xfade_strictly_monotone
+
 end AlienTouch
