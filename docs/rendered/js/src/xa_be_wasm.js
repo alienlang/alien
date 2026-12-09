@@ -2291,7 +2291,7 @@ function xaBeWasmStubBody(nm, mc) {
   ), "rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([null, xaObjWasmUnreachable(null)]), "rt_crc32c_hw"([null, xaObjWasmI64Const(0n, null)]), "rt_clone_thread"([null, xaObjWasmI64Const(-38n, null)]), "rt_wasm_memory_size"([[126n], xaBeWasmAsm(null, msize(), op(173n), ltee(0n), xaBeWasmSyncMemlim(), lget(0n))]), "rt_wasm_memory_grow"(
     [
       [127n],
-      xaBeWasmAsm(null, lget(0n), op(167n), mgrow(), ltee(1n), i32(-1n), op(71n), if_(64n), msize(), op(173n), xaBeWasmSyncMemlim(), end(), lget(1n), op(172n))
+      xaBeWasmAsm(null, lget(0n), i64(65536n), op(86n), if_(64n), i64(-1n), ret(), end(), lget(0n), op(167n), mgrow(), ltee(1n), i32(-1n), op(71n), if_(64n), msize(), op(173n), xaBeWasmSyncMemlim(), end(), lget(1n), op(172n))
     ]
   ), "rt_wasm_host_write"(
     (() => {

@@ -2640,6 +2640,13 @@ fun xaBeWasmStubBody(nm: Any?, mc: Any?): Any? {
                 xaBeWasmAsm(
                     null,
                     lget(0L),
+                    i64(65536L),
+                    op(86L),
+                    `if`(64L),
+                    i64(-1L),
+                    ret(),
+                    end(),
+                    lget(0L),
                     op(167L),
                     mgrow(),
                     ltee(1L),

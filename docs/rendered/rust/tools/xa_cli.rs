@@ -394,6 +394,8 @@ fn xac_check_only_conflict_err(opts: XacOpts) -> Val {
         "--check-only cannot be combined with --lib"
     } else if al_truthy(&(opts.get("strict-c-abi"))) {
         "--check-only cannot be combined with --strict-c-abi"
+    } else if (!opts.get("a64-lse").is_none()) {
+        concat("--check-only cannot be combined with ", (if (opts.get("a64-lse") == "off") { "--no-a64-lse" } else { "--a64-lse" }))
     } else if (!opts.get("assemble").is_none()) {
         "--check-only cannot be combined with --assemble"
     } else {
@@ -1269,6 +1271,10 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         cons("jit", concat("--jit-aln is not supported on ", tgt))
     } else if ((!nc_flag.is_none()) && (!mt_flag.is_none())) {
         cons("cli", concat(mt_flag, " cannot be combined with ", nc_flag))
+    } else if ((!opts.get("assemble").is_none()) &&
+        (!al_truthy(&(xac_has_action_after_assemble(opts)))) &&
+        (!mt_flag.is_none())) {
+        cons("cli", concat(mt_flag, " cannot be combined with --assemble"))
     } else if ((!al_truthy(&(xac_elf_exe_target_p(opts)))) && (!opts.get("bin").is_none())) {
         cons("compile", concat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"))
     } else if (al_truthy(&(wasm)) && (!xac_link_mode(opts).is_none())) {

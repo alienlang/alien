@@ -4921,7 +4921,8 @@ xa_xao_special_form_p(Nm) ->
             xa_str_in(Nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values")
     end.
 
-%% Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+%% Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+%% strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 xa_xao_collect_pub_defs(Forms, Acc) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
         true ->
@@ -4970,7 +4971,13 @@ xa_xao_collect_pub_defs(Forms, Acc) ->
                                         al_cdr(Forms),
                                         xa_avl_put(("@t:" ++ Tn_1), true, xa_avl_put(Tn_1, true, Acc))
                                     );
-                                    false -> xa_xao_collect_pub_defs(al_cdr(Forms), Acc)
+                                    false -> case ((Hn =:= "defmacro") andalso is_atom(al_nth(1, F))) of
+                                        true -> xa_xao_collect_pub_defs(
+                                            al_cdr(Forms),
+                                            xa_avl_put(string:lowercase(al_str(al_nth(1, F))), true, Acc)
+                                        );
+                                        false -> xa_xao_collect_pub_defs(al_cdr(Forms), Acc)
+                                    end
                                 end
                             end
                         end
@@ -5104,42 +5111,29 @@ xa_xao_unit_prelude_slice(Uforms, UidStr) ->
                 Tmap = al_nth(2, P2),
                 PubRaw = al_cdr(al_nth(3, P2)),
                 case (Tmacs0 =:= nil orelse Tmacs0 =:= []) of
-                    true -> [
-                        [
-                            'xao-unit-pre',
-                            Types,
-                            Mods,
-                            nil,
-                            nil,
-                            nil,
-                            PubDefs,
-                            case al_truthy(Hasm) of
-                                true -> al_car(xa_xao_priv_mac_ext_refs(U0, TypesAvl));
-                                false -> nil
-                            end
-                        ]
-                    ];
+                    true -> Pmr = case al_truthy(Hasm) of
+                        true -> xa_xao_priv_mac_ext_refs(U0, TypesAvl);
+                        false -> [nil]
+                    end,
+                    [['xao-unit-pre', Types, Mods, nil, nil, al_cdr(Pmr), PubDefs, al_car(Pmr)]];
                     false -> case (not al_null(xa_xao_macgen_set(Tmacs0, nil))) of
                         true -> [['xao-unit-pre', Types, Mods, true, nil, true, PubDefs, nil]];
-                        false -> Mmap0 = xa_xao_index_mac_map(Tmacs0, nil),
+                        false -> Pmr_1 = case al_truthy(Hasm) of
+                            true -> xa_xao_priv_mac_ext_refs(U0, TypesAvl);
+                            false -> [nil]
+                        end,
+                        Mmap0 = xa_xao_index_mac_map(Tmacs0, nil),
                         Todo0 = xa_xao_seed_mac_syms(Tmacs0, Hmap, Tmap, nil),
-                        Helpers0 = xa_xao_reach_all(Todo0, Hmap, Tmap, Mmap0, [nil], [nil], nil, nil),
-                        Ext0 = xa_xao_collect_mac_type_ext_refs(
-                            Tmacs0,
-                            Hmap,
-                            Tmap,
-                            xa_xao_collect_todo_ext_refs(Todo0, Hmap, Tmap, Mmap0, nil)
-                        ),
-                        ExtRefs = xa_append_fast(
-                            xa_xao_collect_helpers_ext_refs(Helpers0, Hmap, Tmap, Mmap0, Ext0),
-                            case al_truthy(Hasm) of
-                                true -> al_car(xa_xao_priv_mac_ext_refs(U0, TypesAvl));
-                                false -> nil
-                            end
-                        ),
+                        Rr0 = xa_xao_reach_all_ext(Todo0, Hmap, Tmap, Mmap0, [nil], [nil], nil, nil, nil, al_car(P1)),
+                        Helpers0 = al_car(Rr0),
+                        Ext0 = xa_xao_collect_mac_type_ext_refs(Tmacs0, Hmap, Tmap, al_cdr(Rr0)),
+                        ExtRefs = xa_append_fast(xa_xao_collect_helpers_ext_refs(Helpers0, Hmap, Tmap, Mmap0, Ext0), al_car(Pmr_1)),
                         Pal = xa_xao_collect_pub_aliases(Helpers0, PubRaw, nil, nil),
                         Items = xa_xao_wrap_pre_items(xa_append_fast(Helpers0, Tmacs0), nil),
-                        [['xao-unit-pre', Types, Mods, true, xa_append_fast(Items, al_cdr(Pal)), nil, PubDefs, ExtRefs]]
+                        case al_truthy(al_cdr(Pmr_1)) of
+                            true -> [['xao-unit-pre', Types, Mods, true, nil, true, PubDefs, nil]];
+                            false -> [['xao-unit-pre', Types, Mods, true, xa_append_fast(Items, al_cdr(Pal)), nil, PubDefs, ExtRefs]]
+                        end
                     end
                 end
             end

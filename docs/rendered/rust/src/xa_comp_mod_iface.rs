@@ -4620,7 +4620,8 @@ pub fn xa_xao_special_form_p(nm: Val) -> Val {
     )
 }
 
-/// Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+/// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+/// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
         if acc.is_none() {
@@ -4659,6 +4660,8 @@ pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let tn = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"));
                 xa_xao_collect_pub_defs(tail(forms), xa_avl_put(concat("@t:", tn), true, xa_avl_put(tn, true, acc)))
+            } else if ((hn == "defmacro") && symbolp(nth(1, f))) {
+                xa_xao_collect_pub_defs(tail(forms), xa_avl_put(string_downcase((nth(1, f)).to_string()), true, acc))
             } else {
                 xa_xao_collect_pub_defs(tail(forms), acc)
             }
@@ -4774,48 +4777,47 @@ pub fn xa_xao_unit_prelude_slice(uforms: Val, uid_str: Val) -> Val {
         let tmap = nth(2, p2);
         let pub_raw = tail(nth(3, p2));
         if tmacs0.is_none() {
-            vec![
-                vec![
-                    sym("xao-unit-pre"),
-                    types,
-                    mods,
-                    None,
-                    None,
-                    None,
-                    pub_defs,
-                    (if al_truthy(&(hasm)) { head(xa_xao_priv_mac_ext_refs(u0, types_avl)) } else { None })
-                ]
-            ]
+            let pmr = (if al_truthy(&(hasm)) { xa_xao_priv_mac_ext_refs(u0, types_avl) } else { cons(None, None) });
+            vec![vec![sym("xao-unit-pre"), types, mods, None, None, tail(pmr), pub_defs, head(pmr)]]
         } else if (!(xa_xao_macgen_set(tmacs0, None)).is_none()) {
             vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
         } else {
+            let pmr = (if al_truthy(&(hasm)) { xa_xao_priv_mac_ext_refs(u0, types_avl) } else { cons(None, None) });
             let mmap0 = xa_xao_index_mac_map(tmacs0, None);
             let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None);
-            let helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
-            let ext0 = xa_xao_collect_mac_type_ext_refs(
-                tmacs0,
+            let rr0 = xa_xao_reach_all_ext(
+                todo0,
                 hmap,
                 tmap,
-                xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None)
+                mmap0,
+                cons(None, None),
+                cons(None, None),
+                None,
+                None,
+                None,
+                head(p1)
             );
-            let ext_refs = xa_append_fast(
-                xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0),
-                (if al_truthy(&(hasm)) { head(xa_xao_priv_mac_ext_refs(u0, types_avl)) } else { None })
-            );
+            let helpers0 = head(rr0);
+            let ext0 = xa_xao_collect_mac_type_ext_refs(tmacs0, hmap, tmap, tail(rr0));
+            let ext_refs = xa_append_fast(xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0), head(pmr));
             let pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None);
             let items = xa_xao_wrap_pre_items(xa_append_fast(helpers0, tmacs0), None);
-            vec![
+            if al_truthy(&(tail(pmr))) {
+                vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
+            } else {
                 vec![
-                    sym("xao-unit-pre"),
-                    types,
-                    mods,
-                    true,
-                    xa_append_fast(items, tail(pal)),
-                    None,
-                    pub_defs,
-                    ext_refs
+                    vec![
+                        sym("xao-unit-pre"),
+                        types,
+                        mods,
+                        true,
+                        xa_append_fast(items, tail(pal)),
+                        None,
+                        pub_defs,
+                        ext_refs
+                    ]
                 ]
-            ]
+            }
         }
     }
 }
