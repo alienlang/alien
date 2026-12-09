@@ -24,7 +24,10 @@
           group-residual-correlation
           assign-group-folds cv-oof-nonneg-blend cv-oof-group-platt
           fit-greedy-logit-ensemble cv-oof-greedy-ensemble
-          project-simplex fit-simplex-logit-blend cv-oof-simplex-blend)
+          project-simplex fit-simplex-logit-blend cv-oof-simplex-blend
+          SiblingCal siblingcal-coef siblingcal-bias siblingcal-mean-p siblingcal-pre-ne siblingcal-post-ne
+          fit-group-sibling-calibrator apply-group-sibling-calibrator
+          cv-oof-group-sibling-calibrator)
 
   (struct BlendFit
     (weights f64-vec)
@@ -1254,4 +1257,195 @@
            (_ (if (fx<= nm 0) (error "cv-oof-simplex-blend: models must be non-empty") 0))
            (folds (assign-group-folds req-ids n-folds seed))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-      (cv-simplex-fold-loop models labels weights folds oof0 0 n-folds n nm l2-reg fit-bias max-iters))))
+      (cv-simplex-fold-loop models labels weights folds oof0 0 n-folds n nm l2-reg fit-bias max-iters)))
+  ;; ---------------------------------------------------------------------------
+  ;; Within-group Leave-One-Out (LOO) sibling probability calibrator
+  ;; Captures unobserved session/group-level affinity (corr(y - p, other_mean_p) != 0)
+  ;; via 2-parameter L2-regularized damped Newton: z' = z + c * (loo_p - mu_p) + b.
+  ;; ---------------------------------------------------------------------------
+
+  (defstruct SiblingCal
+    (coef f64)
+    (bias f64)
+    (mean-p f64)
+    (pre-ne f64)
+    (post-ne f64))
+
+  (def- probs-from-logits-loop ((z f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (probs-from-logits-loop z
+        (f64-vec-set out i (ev/sigmoid-clamped (ev/clamp-logit (f64-vec-ref z i))))
+        (fx+ i 1) n)))
+
+  (def- write-group-loo-p ((ord i64-vec) (probs f64-vec) (out !f64-vec)
+                           (start i64) (end i64) (sum-p f64) (mean-p f64) (k i64)) -> !f64-vec
+    (if (fx>= k end)
+      out
+      (let* ((idx (i64-vec-ref ord k))
+             (cnt (fx- end start))
+             (lp (if (fx> cnt 1)
+                   (f64/ (f64- sum-p (f64-vec-ref probs idx)) (f64 (fx- cnt 1)))
+                   mean-p)))
+        (write-group-loo-p ord probs (f64-vec-set out idx lp) start end sum-p mean-p (fx+ k 1)))))
+
+  (def- sum-group-probs ((ord i64-vec) (probs f64-vec) (k i64) (end i64) (acc f64)) -> f64
+    (if (fx>= k end)
+      acc
+      (sum-group-probs ord probs (fx+ k 1) end (f64+ acc (f64-vec-ref probs (i64-vec-ref ord k))))))
+
+  (def- group-run-end ((ord i64-vec) (gids i64-vec) (gid i64) (k i64) (n i64)) -> i64
+    (if (or (fx>= k n) (not (fx= (i64-vec-ref gids (i64-vec-ref ord k)) gid)))
+      k
+      (group-run-end ord gids gid (fx+ k 1) n)))
+
+  (def- compute-loo-p-groups ((ord i64-vec) (gids i64-vec) (probs f64-vec)
+                              (out !f64-vec) (k i64) (n i64) (mean-p f64)) -> f64-vec
+    (if (fx>= k n)
+      out
+      (let* ((gid (i64-vec-ref gids (i64-vec-ref ord k)))
+             (end (group-run-end ord gids gid (fx+ k 1) n))
+             (sp (sum-group-probs ord probs k end 0.0))
+             ((o2 !f64-vec) (write-group-loo-p ord probs out k end sp mean-p k)))
+        (compute-loo-p-groups ord gids probs o2 end n mean-p))))
+
+  ;; Compute exact O(N log N) LOO within-group mean probability for every row.
+  (def- compute-loo-mean-p ((logits f64-vec) (req-ids i64-vec)) -> vec
+    (let* ((n (f64-vec-len logits))
+           ((pb !f64-vec) (f64-vec-make n 0.0))
+           (probs (probs-from-logits-loop logits pb 0 n))
+           (mean-p (f64/ (sum-f64 probs 0 n 0.0) (f64 n)))
+           ((iota0 !i64-vec) (i64-vec-make n 0))
+           (ord (sort-idx-by-key (iota-i64 iota0 0 n) req-ids 1 n))
+           ((out !f64-vec) (f64-vec-make n 0.0))
+           (loo-p (compute-loo-p-groups ord req-ids probs out 0 n mean-p)))
+      (vec loo-p mean-p)))
+
+  (def- sib-loss ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                  (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      (f64+ (f64* inv-w acc) (f64* (f64* 0.5 l2) (f64* c c)))
+      (let* ((u (ev/clamp-logit (f64+ (f64-vec-ref z i) (f64+ (f64* c (f64- (f64-vec-ref lp i) mu)) b))))
+             (term (f64* (f64-vec-ref w i) (ev/bce-logit-term u (f64-vec-ref y i)))))
+        (sib-loss z lp y w inv-w mu c b l2 (fx+ i 1) n (f64+ acc term)))))
+
+  (def- sib-grad-hess ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                       (inv-w f64) (mu f64) (c f64) (b f64) (i i64) (n i64)
+                       (g0 f64) (g1 f64) (h00 f64) (h01 f64) (h11 f64)) -> vec
+    (if (fx>= i n)
+      (vec g0 g1 h00 h01 h11)
+      (let* ((x (f64- (f64-vec-ref lp i) mu))
+             (u (ev/clamp-logit (f64+ (f64-vec-ref z i) (f64+ (f64* c x) b))))
+             (p (ev/sigmoid-clamped u))
+             (wi (f64* inv-w (f64-vec-ref w i)))
+             (r (f64* wi (f64- p (f64-vec-ref y i))))
+             (v (f64* wi (f64* p (f64- 1.0 p)))))
+        (sib-grad-hess z lp y w inv-w mu c b (fx+ i 1) n
+          (f64+ g0 (f64* r x)) (f64+ g1 r)
+          (f64+ h00 (f64* v (f64* x x))) (f64+ h01 (f64* v x)) (f64+ h11 v)))))
+
+  (def- sib-backtrack ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                       (inv-w f64) (mu f64) (c f64) (b f64) (dc f64) (db f64)
+                       (f0 f64) (l2 f64) (step f64) (n i64) (bt i64)) -> vec
+    (let* ((c1 (f64+ c (f64* step dc)))
+           (b1 (f64+ b (f64* step db)))
+           (f1 (sib-loss z lp y w inv-w mu c1 b1 l2 0 n 0.0)))
+      (if (or (not (f64> f1 f0)) (fx>= bt 15))
+        (vec c1 b1 f1)
+        (sib-backtrack z lp y w inv-w mu c b dc db f0 l2 (f64* step 0.5) n (fx+ bt 1)))))
+
+  (def- sib-newton-loop ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                         (inv-w f64) (mu f64) (c f64) (b f64) (fval f64)
+                         (l2 f64) (it i64) (max-it i64) (n i64)) -> vec
+    (if (fx>= it max-it)
+      (vec c b)
+      (let* ((gh (sib-grad-hess z lp y w inv-w mu c b 0 n 0.0 0.0 0.0 0.0 0.0))
+             (g0 (f64+ (at gh 0) (f64* l2 c)))
+             (g1 (at gh 1))
+             (h00 (f64+ (at gh 2) (f64+ l2 1e-9)))
+             (h01 (at gh 3))
+             (h11 (f64+ (at gh 4) 1e-9))
+             (det (f64- (f64* h00 h11) (f64* h01 h01))))
+        (if (f64< det 1e-18)
+          (vec c b)
+          (let* ((dc (f64/ (f64- (f64* h01 g1) (f64* h11 g0)) det))
+                 (db (f64/ (f64- (f64* h01 g0) (f64* h00 g1)) det)))
+            (if (f64< (f64+ (f64* dc dc) (f64* db db)) 1e-18)
+              (vec c b)
+              (let ((nxt (sib-backtrack z lp y w inv-w mu c b dc db fval l2 1.0 n 0)))
+                (sib-newton-loop z lp y w inv-w mu (at nxt 0) (at nxt 1) (at nxt 2)
+                  l2 (fx+ it 1) max-it n))))))))
+
+  (def- apply-sib-loop ((z f64-vec) (lp f64-vec) (out !f64-vec)
+                        (c f64) (b f64) (mu f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (apply-sib-loop z lp
+        (f64-vec-set out i (f64+ (f64-vec-ref z i) (f64+ (f64* c (f64- (f64-vec-ref lp i) mu)) b)))
+        c b mu (fx+ i 1) n)))
+
+  ;; Apply a fitted SiblingCal to logits grouped by req-ids (zero label touch).
+  (def apply-group-sibling-calibrator ((logits f64-vec) (req-ids i64-vec) (cal SiblingCal)) -> f64-vec
+    (let* ((n (f64-vec-len logits))
+           (_ (if (not (fx= (i64-vec-len req-ids) n))
+                (error "apply-group-sibling-calibrator: length mismatch") 0))
+           (lp-info (compute-loo-mean-p logits req-ids))
+           ((out !f64-vec) (f64-vec-make n 0.0)))
+      (apply-sib-loop logits (at lp-info 0) out
+        (siblingcal-coef cal) (siblingcal-bias cal) (siblingcal-mean-p cal) 0 n)))
+
+  ;; Fit a 2-parameter L2-regularized within-group LOO sibling probability calibrator.
+  (def fit-group-sibling-calibrator ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                                     (req-ids i64-vec) (l2-reg f64) (max-iters i64)) -> SiblingCal
+    (let* ((n (f64-vec-len logits))
+           (_1 (if (or (not (fx= (f64-vec-len labels) n))
+                       (not (fx= (f64-vec-len weights) n))
+                       (not (fx= (i64-vec-len req-ids) n)))
+                 (error "fit-group-sibling-calibrator: length mismatch") 0))
+           (wsum (check-weight-sum "fit-group-sibling-calibrator" weights 0 n 0.0))
+           (inv-w (f64/ 1.0 wsum))
+           (l2 (if (f64< l2-reg 0.0) 0.0 l2-reg))
+           (iters (if (fx< max-iters 1) 20 max-iters))
+           (pre-ne (ev/weighted-ne-from-logits logits labels weights))
+           (lp-info (compute-loo-mean-p logits req-ids))
+           (lp (at lp-info 0))
+           (mu (at lp-info 1))
+           (f0 (sib-loss logits lp labels weights inv-w mu 0.0 0.0 l2 0 n 0.0))
+           (cb (sib-newton-loop logits lp labels weights inv-w mu 0.0 0.0 f0 l2 0 iters n))
+           (cf (at cb 0))
+           (bf (at cb 1))
+           ((out !f64-vec) (f64-vec-make n 0.0))
+           (z-post (apply-sib-loop logits lp out cf bf mu 0 n))
+           (post-ne (ev/weighted-ne-from-logits z-post labels weights)))
+      (make-siblingcal cf bf mu pre-ne post-ne)))
+
+  (def- cv-sib-fold-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                          (req-ids i64-vec) (folds i64-vec) (oof !f64-vec)
+                          (f i64) (nf i64) (n i64) (l2 f64) (iters i64)) -> f64-vec
+    (if (fx>= f nf)
+      oof
+      (let ((ntr (count-not-fold folds f 0 n 0)))
+        (if (or (fx<= ntr 0) (fx>= ntr n))
+          (cv-sib-fold-loop logits labels weights req-ids folds oof (fx+ f 1) nf n l2 iters)
+          (let* (((zb !f64-vec) (f64-vec-make ntr 0.0))
+                 ((yb !f64-vec) (f64-vec-make ntr 0.0))
+                 ((wb !f64-vec) (f64-vec-make ntr 0.0))
+                 ((rb !i64-vec) (i64-vec-make ntr 0))
+                 (tr-z (gather-f64-not-fold logits folds f zb 0 n 0))
+                 (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+                 (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+                 (tr-r (gather-i64-not-fold req-ids folds f rb 0 n 0))
+                 (cal (fit-group-sibling-calibrator tr-z tr-y tr-w tr-r l2 iters))
+                 (preds (apply-group-sibling-calibrator logits req-ids cal))
+                 ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+            (cv-sib-fold-loop logits labels weights req-ids folds oof2 (fx+ f 1) nf n l2 iters))))))
+
+  ;; Strictly group-clustered K-fold CV evaluation of within-group LOO sibling calibration.
+  (def cv-oof-group-sibling-calibrator ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                                        (req-ids i64-vec) (n-folds i64) (l2-reg f64)
+                                        (max-iters i64) (seed i64)) -> f64-vec
+    (let* ((n (f64-vec-len logits))
+           (folds (assign-group-folds req-ids n-folds seed))
+           ((oof0 !f64-vec) (f64-vec-make n 0.0)))
+      (cv-sib-fold-loop logits labels weights req-ids folds oof0 0 n-folds n l2-reg max-iters)))
+)
