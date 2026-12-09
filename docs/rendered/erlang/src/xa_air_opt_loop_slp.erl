@@ -2004,7 +2004,13 @@ xa_air_opt_lv_vt_f32(A, Cx, Lds) ->
                                     (Wop =:= "l.fmax"))) of
                                 true -> Vop = xa_air_opt_lv_map_vop(Wop, "f32"),
                                 Lx = xa_air_opt_lv_vt_f32_leaf(al_nth(0, Wa), Cx, Lds),
-                                Ly = xa_air_opt_lv_vt_f32_leaf(al_nth(1, Wa), Cx, Lds),
+                                Ly0 = xa_air_opt_lv_vt_f32_leaf(al_nth(1, Wa), Cx, Lds),
+                                Ly = case ((is_list(Ly0) andalso Ly0 =/= []) andalso
+                                    (al_car(Ly0) =:= l) andalso
+                                    ((Vop =:= "v.min") orelse (Vop =:= "v.max"))) of
+                                    true -> [o, "v.add", Ly0, ['if32-nz']];
+                                    false -> Ly0
+                                end,
                                 case (al_truthy(Vop) andalso al_truthy(Lx) andalso al_truthy(Ly)) of
                                     true -> [o, Vop, Lx, Ly];
                                     false -> nil

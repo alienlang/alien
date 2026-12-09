@@ -2650,7 +2650,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(wop, "l.fmax"))) {
       const auto vop = xa_air_opt_lv_map_vop(wop, "f32");
       const auto lx = xa_air_opt_lv_vt_f32_leaf(al_nth(int64_t{0}, wa), cx, lds);
-      const auto ly = xa_air_opt_lv_vt_f32_leaf(al_nth(int64_t{1}, wa), cx, lds);
+      const auto ly0 = xa_air_opt_lv_vt_f32_leaf(al_nth(int64_t{1}, wa), cx, lds);
+      const auto ly = [&]() -> AlVal {
+        if (al_is_pair(ly0) &&
+          al_eq(al_head(ly0), al_sym("l")) &&
+          (al_equal(vop, "v.min") || al_equal(vop, "v.max"))) {
+          return al_list(al_sym("o"), "v.add", ly0, al_list(al_sym("if32-nz")));
+        } else {
+          return ly0;
+        }
+      }();
       if (al_truthy(vop) && al_truthy(lx) && al_truthy(ly)) {
         return al_list(al_sym("o"), vop, lx, ly);
       } else {

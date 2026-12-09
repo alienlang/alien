@@ -1419,7 +1419,14 @@ def xa_air_opt_lv_vt_f32(a, cx, lds):
                 al_equal(wop, "l.fmax"))):
             vop = xa_air_opt_lv_map_vop(wop, "f32")
             lx = xa_air_opt_lv_vt_f32_leaf(nth(0, wa), cx, lds)
-            ly = xa_air_opt_lv_vt_f32_leaf(nth(1, wa), cx, lds)
+            ly0 = xa_air_opt_lv_vt_f32_leaf(nth(1, wa), cx, lds)
+            ly = (
+                [sym("o"), "v.add", ly0, [sym("if32-nz")]]
+                if (pairp(ly0) and
+                    al_eq(head(ly0), sym("l")) and
+                    (al_equal(vop, "v.min") or al_equal(vop, "v.max")))
+                else ly0
+            )
             if (al_truthy(vop) and al_truthy(lx) and al_truthy(ly)):
                 return [sym("o"), vop, lx, ly]
             else:

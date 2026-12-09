@@ -374,7 +374,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ret"), int64_t{0})
         ),
         sexp(
-          al_sym("let*"),
+          al_sym("let"),
           sexp(
             sexp(
               al_sym("max_l"),
@@ -385,33 +385,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_max_live")),
                 int64_t{0}
               )
-            ),
-            sexp(
-              al_sym("prev_l"),
-              al_sym("i64"),
-              sexp(
-                al_sym("xadd"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_live_actors")),
-                int64_t{0},
-                int64_t{1}
-              )
             )
           ),
           sexp(
             al_sym("if"),
-            sexp(al_sym(">="), al_sym("prev_l"), al_sym("max_l")),
             sexp(
-              al_sym("progn"),
-              sexp(
-                al_sym("xadd"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_live_actors")),
-                int64_t{0},
-                int64_t{-1}
-              ),
-              sexp(al_sym("ret"), int64_t{0})
-            )
+              al_sym("<"),
+              sexp(al_sym("call"), "rt_acr_live_take", int64_t{0}, al_sym("max_l")),
+              int64_t{0}
+            ),
+            sexp(al_sym("ret"), int64_t{0})
           ),
           sexp(
             al_sym("let"),

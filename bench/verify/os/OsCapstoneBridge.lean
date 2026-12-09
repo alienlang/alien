@@ -261,7 +261,7 @@ theorem capstone_c4b_net_prov_ok_iff (dom_hwm dom_fhwm dom_sinks req_sink : W) :
         rintro ⟨rfl, rfl⟩
         simp at h216
   · rintro ⟨h0, h3, hf0, hf2, hs0, hs63, hr, h216, hsink⟩
-    have h4i : (4 : W).toInt = 4 := rfl
+    have h4i : (4 : W).toInt = 4 := Eq.refl _
     have g1 : ((BitVec.slt dom_hwm (0 : W)) || ((BitVec.slt (4 : W) dom_hwm) ||
         ((BitVec.slt dom_fhwm (0 : W)) || ((BitVec.slt (4 : W) dom_fhwm) ||
         ((BitVec.slt dom_sinks (0 : W)) || ((BitVec.slt (63 : W) dom_sinks) ||
@@ -301,31 +301,27 @@ theorem capstone_c4b_dial_implies_zone_and_prov (args : Slice)
       os_net_prov_ok dom_hwm dom_fhwm dom_sinks
         (if req_zone == (1 : W) then (8 : W) else (16 : W)) = some (1 : W) := by
   unfold os_net_dial_allowed_core at h; dsimp only at h
-  split at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
   · cases h
-  · rename_i hlen
-    have hlen_ge : (288 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+  · have hlen_ge : (288 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
     repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
-    split at h
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
     · cases h
-    · split at h
+    · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
       · cases h
-      · split at h
+      · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
         · cases h
         · rw [option_bind_eq_some] at h; rcases h with ⟨cl_z, hcl_z, h⟩
-          split at h
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hcl_z_ok, h2⟩
           · cases h
-          · rename_i hcl_z_ok
-            have hz1 : cl_z = (1 : W) := (bne_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hcl_z_ok)
+          · have hz1 : cl_z = (1 : W) := (bne_eq_false_iff _ _).mp hcl_z_ok
             subst hz1
-            split at h
-            · cases h
-            · rw [option_bind_eq_some] at h; rcases h with ⟨sc, hsc, h⟩
-              split at h
-              · cases h
-              · rename_i hsc_f
-                have hsc_false : sc = false := (not_eq_true_iff _).mp hsc_f
-                subst hsc_false
+            rcases if_eq_some_elim h2 with ⟨_, h2⟩ | ⟨_, h2⟩
+            · cases h2
+            · rw [option_bind_eq_some] at h2; rcases h2 with ⟨sc, hsc, h2⟩
+              rcases if_eq_some_elim h2 with ⟨_, h2⟩ | ⟨hsc_f, _⟩
+              · cases h2
+              · subst hsc_f
                 rcases if_eq_some_elim hsc with ⟨_, hsc⟩ | ⟨_, hsc⟩
                 · cases hsc
                 · rw [option_bind_eq_some] at hsc; rcases hsc with ⟨cl_p, hcl_p, hsc⟩
@@ -355,24 +351,20 @@ theorem capstone_c4b_tx_chunk_bounds (args : Slice)
       (0 : Int) ≤ bytes_sent.toInt ∧ bytes_sent.toInt ≤ max_bytes.toInt ∧
       chunk_len.toInt ≤ (max_bytes - bytes_sent).toInt := by
   unfold os_net_tx_chunk_ok at h; dsimp only at h
-  split at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
   · cases h
-  · rename_i hlen
-    have hlen_ge : (216 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+  · have hlen_ge : (216 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
     repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
-    split at h
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
     · cases h
     · rw [option_bind_eq_some] at h; rcases h with ⟨cl_p, hcl_p, h⟩
-      split at h
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hcl_p_ok, h2⟩
       · cases h
-      · rename_i hcl_p_ok
-        have hp1 : cl_p = (1 : W) := (bne_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hcl_p_ok)
+      · have hp1 : cl_p = (1 : W) := (bne_eq_false_iff _ _).mp hcl_p_ok
         subst hp1
-        split at h
-        · cases h
-        · rename_i hbnd
-          rw [not_eq_true_iff] at hbnd
-          simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
+        rcases if_eq_some_elim h2 with ⟨_, h2⟩ | ⟨hbnd, _⟩
+        · cases h2
+        · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
           rcases hbnd with ⟨hbs0, _, _, _, hbm, hcl1, hcl64, hrem⟩
           exact ⟨hlen_ge, _, _, _, _, _, _, _, by assumption, by assumption, by assumption,
             by assumption, by assumption, by assumption, by assumption, hcl_p,
@@ -396,18 +388,15 @@ theorem capstone_c4b_rx_chunk_bounds (args : Slice)
       (0 : Int) ≤ bytes_recv.toInt ∧ bytes_recv.toInt ≤ max_bytes.toInt ∧
       chunk_len.toInt ≤ (max_bytes - bytes_recv).toInt := by
   unfold os_net_rx_chunk_ok at h; dsimp only at h
-  split at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
   · cases h
-  · rename_i hlen
-    have hlen_ge : (200 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+  · have hlen_ge : (200 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
     repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
-    split at h
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
     · cases h
-    · split at h
+    · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hbnd, _⟩
       · cases h
-      · rename_i hbnd
-        rw [not_eq_true_iff] at hbnd
-        simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
+      · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
         rcases hbnd with ⟨hc0, hc3, hs0, hs63, hbr0, _, _, _, hbm, hcl1, hcl64, hrem⟩
         exact ⟨hlen_ge, _, _, _, _, _, by assumption, by assumption, by assumption,
           by assumption, by assumption, hc0, hc3, hs0, hs63, hcl1, hcl64, hbr0, hbm, hrem⟩
@@ -541,87 +530,127 @@ theorem capstone_c6a_mint_admit_sound (args : Slice)
       confirm_ms.toInt ≤ now_ms.toInt ∧ now_ms.toInt ≤ deadline_ms.toInt := by
   have hs := capstone_consent_mint_admit_sound args h
   have hlen := hs.1
-  rcases hs.2 with ⟨caller_dom, owner_dom, req_dom, _, state, decision, _, _, _, _, _, _, _, _,
-    _, _, _, now_ms, deadline_ms, confirm_ms, _, _, _, _, ticket_armed, cancelled, _, _, _, _, _, _,
-    picker_space_ep, live_space_ep, _, _, hbody⟩
-  have h0 := hbody.1
-  have h1 := hbody.2.1
-  have h2 := hbody.2.2.1
-  have h4 := hbody.2.2.2.2.1
-  have h5 := hbody.2.2.2.2.2.1
-  have hb16 := hbody.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
-  have h17 := hb16.2.1
-  have h18 := hb16.2.2.1
-  have h19 := hb16.2.2.2.1
-  have h24 := hb16.2.2.2.2.2.2.2.2.1
-  have h25 := hb16.2.2.2.2.2.2.2.2.2.1
-  have hb32 := hb16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
-  have h32 := hb32.1
-  have h33 := hb32.2.1
-  have hp := hb32.2.2.2.2
-  have hc3 := hp.1
-  have ho3 := hp.2.1
-  have hr3 := hp.2.2.1
-  have hst := hp.2.2.2.2.1
-  have hdec := hp.2.2.2.2.2.1
-  have hp13 := hp.2.2.2.2.2.2.2.2.2.2.2.2.2
-  have hcf := hp13.1
-  have hdl := hp13.2.1
-  have hp21 := hp13.2.2.2.2.2.2.2.2
-  have hta := hp21.1
-  have hcan := hp21.2.1
-  have hpe := hp21.2.2.2.2.2.1
-  have hps := hp21.2.2.2.2.2.2.1
-  exact ⟨hlen, caller_dom, owner_dom, req_dom, state, decision, ticket_armed, cancelled,
-    now_ms, deadline_ms, confirm_ms, picker_space_ep, live_space_ep,
-    h0, h1, h2, h4, h5, h17, h18, h19, h24, h25, h32, h33,
-    hc3, ho3, hr3, hst, hdec, hta, hcan, hpe, hps, hcf, hdl⟩
-
+  match hs.2 with
+  | ⟨caller_dom, owner_dom, req_dom, _, state, decision, _, _, _, _, _, _, _, _,
+     _, _, _, now_ms, deadline_ms, confirm_ms, _, _, _, _, ticket_armed, cancelled, _, _, _, _, _, _,
+     picker_space_ep, live_space_ep, _, _, hbody⟩ =>
+    have h0 := hbody.1
+    have h1 := hbody.2.1
+    have h2 := hbody.2.2.1
+    have h4 := hbody.2.2.2.2.1
+    have h5 := hbody.2.2.2.2.2.1
+    have hb16 := hbody.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have h17 := hb16.2.1
+    have h18 := hb16.2.2.1
+    have h19 := hb16.2.2.2.1
+    have h24 := hb16.2.2.2.2.2.2.2.2.1
+    have h25 := hb16.2.2.2.2.2.2.2.2.2.1
+    have hb32 := hb16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have h32 := hb32.1
+    have h33 := hb32.2.1
+    have hp := hb32.2.2.2.2
+    have hc3 := hp.1
+    have ho3 := hp.2.1
+    have hr3 := hp.2.2.1
+    have hst := hp.2.2.2.2.1
+    have hdec := hp.2.2.2.2.2.1
+    have hp13 := hp.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have hcf := hp13.1
+    have hdl := hp13.2.1
+    have hp21 := hp13.2.2.2.2.2.2.2.2
+    have hta := hp21.1
+    have hcan := hp21.2.1
+    have hpe := hp21.2.2.2.2.2.1
+    have hps := hp21.2.2.2.2.2.2.1
+    exact ⟨hlen, caller_dom, owner_dom, req_dom, state, decision, ticket_armed, cancelled,
+      now_ms, deadline_ms, confirm_ms, picker_space_ep, live_space_ep,
+      h0, h1, h2, h4, h5, h17, h18, h19, h24, h25, h32, h33,
+      hc3, ho3, hr3, hst, hdec, hta, hcan, hpe, hps, hcf, hdl⟩
 /-- Concrete valid 36-word argument slice for `capstone_consent_mint_admit` (`files=3` -> `alien-pic=6`). -/
+-- Word layout for `c6aGoodArgs` (36 words, 288 bytes):
+--  0: caller_dom = 3 (files)        1: owner_dom = 3 (files)         2: req_dom = 6 (alien-pic)
+--  3: kind = 1 (export object)      4: state = 3 (ARMED/CONFIRMED)   5: decision = 1 (ALLOW)
+--  6: req_live = 1                  7: req_gen = 1                   8: live_req_gen = 1
+--  9: req_boot = 1                 10: live_boot = 1                11: owner_gen = 1
+-- 12: live_owner_gen = 1           13: req_win_live = 1             14: obj_id = 1
+-- 15: bound_match = 1              16: eligible = 1                 17: now_ms = 1000
+-- 18: deadline_ms = 5000           19: confirm_ms = 900             20: owner_limit_ms = 10000
+-- 21: page_visible = 1             22: framed_ro = 0                23: quarantined = 0
+-- 24: ticket_armed = 1             25: cancelled = 0                26: display_dom_gen = 1
+-- 27: live_display_dom_gen = 1     28: ev_m_gen = 1                 29: live_ev_m_gen = 1
+-- 30: presented_egress_ep = 1      31: live_egress_ep = 1           32: picker_space_ep = 2 (even)
+-- 33: live_space_ep = 2 (even)     34: ticket_obj_meta_ep = 1       35: req_obj_meta_ep = 1
 def c6aGoodArgs : Slice :=
   mkWordSlice (288 : W) (fun i =>
-    match i with
-    | 0  => (3 : W)     -- caller_dom = files
-    | 1  => (3 : W)     -- owner_dom = files
-    | 2  => (6 : W)     -- req_dom = alien-pic
-    | 3  => (1 : W)     -- kind = 1 (export object)
-    | 4  => (3 : W)     -- state = ARMED/CONFIRMED
-    | 5  => (1 : W)     -- decision = ALLOW
-    | 6  => (1 : W)     -- req_live
-    | 7  => (1 : W)     -- req_gen
-    | 8  => (1 : W)     -- live_req_gen
-    | 9  => (1 : W)     -- req_boot
-    | 10 => (1 : W)     -- live_boot
-    | 11 => (1 : W)     -- owner_gen
-    | 12 => (1 : W)     -- live_owner_gen
-    | 13 => (1 : W)     -- req_win_live
-    | 14 => (1 : W)     -- obj_id
-    | 15 => (1 : W)     -- bound_match
-    | 16 => (1 : W)     -- eligible
-    | 17 => (1000 : W)  -- now_ms
-    | 18 => (5000 : W)  -- deadline_ms
-    | 19 => (900 : W)   -- confirm_ms
-    | 20 => (10000 : W) -- owner_limit_ms
-    | 21 => (1 : W)     -- page_visible
-    | 22 => (0 : W)     -- framed_ro
-    | 23 => (0 : W)     -- quarantined
-    | 24 => (1 : W)     -- ticket_armed
-    | 25 => (0 : W)     -- cancelled
-    | 26 => (1 : W)     -- display_dom_gen
-    | 27 => (1 : W)     -- live_display_dom_gen
-    | 28 => (1 : W)     -- ev_m_gen
-    | 29 => (1 : W)     -- live_ev_m_gen
-    | 30 => (1 : W)     -- presented_egress_ep
-    | 31 => (1 : W)     -- live_egress_ep
-    | 32 => (2 : W)     -- picker_space_ep (even)
-    | 33 => (2 : W)     -- live_space_ep (even)
-    | 34 => (1 : W)     -- ticket_obj_meta_ep
-    | 35 => (1 : W)     -- req_obj_meta_ep
-    | _  => (0 : W))
+    match Nat.blt i 20 with
+    | true =>
+      match Nat.blt i 5 with
+      | true =>
+        match Nat.blt i 3 with
+        | true =>
+          match Nat.blt i 2 with
+          | true =>
+            (3 : W)
+          | false =>
+            (6 : W)
+        | false =>
+          match Nat.blt i 4 with
+          | true =>
+            (1 : W)
+          | false =>
+            (3 : W)
+      | false =>
+        match Nat.blt i 18 with
+        | true =>
+          match Nat.blt i 17 with
+          | true =>
+            (1 : W)
+          | false =>
+            (1000 : W)
+        | false =>
+          match Nat.blt i 19 with
+          | true =>
+            (5000 : W)
+          | false =>
+            (900 : W)
+    | false =>
+      match Nat.blt i 25 with
+      | true =>
+        match Nat.blt i 22 with
+        | true =>
+          match Nat.blt i 21 with
+          | true =>
+            (10000 : W)
+          | false =>
+            (1 : W)
+        | false =>
+          match Nat.blt i 24 with
+          | true =>
+            (0 : W)
+          | false =>
+            (1 : W)
+      | false =>
+        match Nat.blt i 32 with
+        | true =>
+          match Nat.blt i 26 with
+          | true =>
+            (0 : W)
+          | false =>
+            (1 : W)
+        | false =>
+          match Nat.blt i 34 with
+          | true =>
+            (2 : W)
+          | false =>
+            match Nat.blt i 36 with
+            | true =>
+              (1 : W)
+            | false =>
+              (0 : W))
 
 /-- **C6a.2 (Consent-Mint Positive Witness)**: `c6aGoodArgs` is admitted (`some 1`). -/
 theorem capstone_c6a_mint_positive_witness :
-    capstone_consent_mint_admit c6aGoodArgs = some (1 : W) := rfl
+    capstone_consent_mint_admit c6aGoodArgs = some (1 : W) := Eq.refl _
 
 /-! ## Section 5: C6b Export Admission, Zero-Burn Denial & Concrete Witnesses -/
 
@@ -841,103 +870,272 @@ def c6bGoodObjs : Slice :=
 
 /-- Concrete valid 86-word argument slice for `capstone_export_admit`
 (`alien-pic = 6`, `10.42.0.1:4242` private zone `2`, `obj_cls = 1`, `chunk_len = 64`). -/
+-- Word layout for `c6bGoodArgsWord` (86 words, 688 bytes; mutated by index in `c6bArgsWith` witnesses):
+--  0: handle = 1<<<32 (slot=0, gen=1)   1: req_rights = 1                2: caller_dom = 6 (alien-pic)
+--  3: caller_gen = 1                    4: bind_dom = 6                  5: bind_gen = 1
+--  6: bind_a = 1                        7: bind_b = 1                    8: bind_c = 1
+--  9: bind_meta_ep = 1                 10: bind_sink = 16 (net sink)    11: bind_ip_a = 10
+-- 12: bind_port = 4242                 13: bind_e = 1                   14: req_a = 1
+-- 15: req_b = 1                        16: req_c = 1                    17: req_meta_ep = 1
+-- 18: req_sink = 16                    19: req_ip_a = 10                20: req_port_bind = 4242
+-- 21: req_e = 1                        22: live_egress_ep = 1           23: cap_egress_ep = 1
+-- 24: live_space_ep = 2 (even)         25: cap_space_ep = 2             26: now_ms = 1000
+-- 27: expiry_ms = 5000                 28: bind_valid = 1               29: net cap_active = 1
+-- 30: net anc_alive = 1                31: cap_boot = 1                 32: live_boot = 1
+-- 33: cap_net_ep = 1                   34: live_net_ep = 1              35: cap_slot_ep = 1
+-- 36: live_slot_ep = 1                 37: net_lease = 0 (no expiry)    38: quarantined = 0
+-- 39: dom_untrusted = 0 (trusted)      40: dom_hwm = 1                  41: dom_fhwm = 0
+-- 42: dom_sinks = 16                   43: cap_kind = 0                 44: cap_ops = 1
+-- 45: cap_flags = 0                    46: cap_sinks = 16               47: cap_zones = 2 (private bit)
+-- 48: cap_schemes = 8 (tcp)            49: cap_tls = 0                  50: cap_pmin = 4242
+-- 51: cap_pmax = 4242                  52: req_op = 1                   53: req_scheme = 8
+-- 54: req_zone = 2 (10.42.0.1)         55: host_match = 1               56: host_ip = 1
+-- 57: lo_dev = 0                       58: conn_room = 1                59: cap_owner = 6 (alien-pic)
+-- 60: cap_gen = 1                      61: req_port = 4242              62: obj_cls = 1
+-- 63: obj_foreign = 0                  64: obj_sinks = 16               65: s_anc_alive = 1
+-- 66: s_oneshot = 1                    67: s_slot_active = 1            68: s_slot_ep = 1
+-- 69: s_live_slot_ep = 1               70: s_boot = 1                   71: s_live_boot = 1
+-- 72: s_owner = 6                      73: s_gen = 1                    74: s_net_ep = 1
+-- 75: s_live_net_ep = 1                76: s_ifc_ep = 1                 77: s_live_ifc_ep = 1
+-- 78: s_ifc_up = 1                     79: s_conn_open = 1              80: s_lease = 0
+-- 81: s_quarantined = 0                82: s_sink = 16                  83: bytes_sent = 0
+-- 84: chunk_len = 64                   85: max_bytes = 1400             >=86: 0
 def c6bGoodArgsWord (i : Nat) : W :=
-  match i with
-  | 0  => (1 : W) <<< 32 -- handle: slot=0, gen=1
-  | 1  => (1 : W)        -- req_rights = 1
-  | 2  => (6 : W)        -- caller_dom = alien-pic (6)
-  | 3  => (1 : W)        -- caller_gen = 1
-  | 4  => (6 : W)        -- bind_dom = 6
-  | 5  => (1 : W)        -- bind_gen = 1
-  | 6  => (1 : W)        -- bind_a
-  | 7  => (1 : W)        -- bind_b
-  | 8  => (1 : W)        -- bind_c
-  | 9  => (1 : W)        -- bind_meta_ep = 1
-  | 10 => (16 : W)       -- bind_sink = 16 (private/public net sink)
-  | 11 => (10 : W)       -- bind_ip_a = 10
-  | 12 => (4242 : W)     -- bind_port = 4242
-  | 13 => (1 : W)        -- bind_e
-  | 14 => (1 : W)        -- req_a
-  | 15 => (1 : W)        -- req_b
-  | 16 => (1 : W)        -- req_c
-  | 17 => (1 : W)        -- req_meta_ep = 1
-  | 18 => (16 : W)       -- req_sink = 16
-  | 19 => (10 : W)       -- req_ip_a = 10
-  | 20 => (4242 : W)     -- req_port_bind = 4242
-  | 21 => (1 : W)        -- req_e
-  | 22 => (1 : W)        -- live_egress_ep = 1
-  | 23 => (1 : W)        -- cap_egress_ep = 1
-  | 24 => (2 : W)        -- live_space_ep = 2 (even)
-  | 25 => (2 : W)        -- cap_space_ep = 2
-  | 26 => (1000 : W)     -- now_ms = 1000
-  | 27 => (5000 : W)     -- expiry_ms = 5000
-  | 28 => (1 : W)        -- bind_valid = 1
-  | 29 => (1 : W)        -- net cap_active = 1
-  | 30 => (1 : W)        -- net anc_alive = 1
-  | 31 => (1 : W)        -- cap_boot = 1
-  | 32 => (1 : W)        -- live_boot = 1
-  | 33 => (1 : W)        -- cap_net_ep = 1
-  | 34 => (1 : W)        -- live_net_ep = 1
-  | 35 => (1 : W)        -- cap_slot_ep = 1
-  | 36 => (1 : W)        -- live_slot_ep = 1
-  | 37 => (0 : W)        -- net_lease = 0 (no lease expiry)
-  | 38 => (0 : W)        -- quarantined = 0
-  | 39 => (0 : W)        -- dom_untrusted = 0 (trusted alien-pic)
-  | 40 => (1 : W)        -- dom_hwm = 1
-  | 41 => (0 : W)        -- dom_fhwm = 0
-  | 42 => (16 : W)       -- dom_sinks = 16
-  | 43 => (0 : W)        -- cap_kind = 0
-  | 44 => (1 : W)        -- cap_ops = 1
-  | 45 => (0 : W)        -- cap_flags = 0
-  | 46 => (16 : W)       -- cap_sinks = 16
-  | 47 => (2 : W)        -- cap_zones = 2 (private zone bit)
-  | 48 => (8 : W)        -- cap_schemes = 8 (plaintext/tcp)
-  | 49 => (0 : W)        -- cap_tls = 0
-  | 50 => (4242 : W)     -- cap_pmin = 4242
-  | 51 => (4242 : W)     -- cap_pmax = 4242
-  | 52 => (1 : W)        -- req_op = 1
-  | 53 => (8 : W)        -- req_scheme = 8
-  | 54 => (2 : W)        -- req_zone = 2 (private 10.42.0.1)
-  | 55 => (1 : W)        -- host_match = 1
-  | 56 => (1 : W)        -- host_ip = 1
-  | 57 => (0 : W)        -- lo_dev = 0
-  | 58 => (1 : W)        -- conn_room = 1
-  | 59 => (6 : W)        -- cap_owner = 6 (alien-pic)
-  | 60 => (1 : W)        -- cap_gen = 1
-  | 61 => (4242 : W)     -- req_port = 4242
-  | 62 => (1 : W)        -- obj_cls = 1
-  | 63 => (0 : W)        -- obj_foreign = 0
-  | 64 => (16 : W)       -- obj_sinks = 16
-  | 65 => (1 : W)        -- s_anc_alive = 1
-  | 66 => (1 : W)        -- s_oneshot = 1
-  | 67 => (1 : W)        -- s_slot_active = 1
-  | 68 => (1 : W)        -- s_slot_ep = 1
-  | 69 => (1 : W)        -- s_live_slot_ep = 1
-  | 70 => (1 : W)        -- s_boot = 1
-  | 71 => (1 : W)        -- s_live_boot = 1
-  | 72 => (6 : W)        -- s_owner = 6
-  | 73 => (1 : W)        -- s_gen = 1
-  | 74 => (1 : W)        -- s_net_ep = 1
-  | 75 => (1 : W)        -- s_live_net_ep = 1
-  | 76 => (1 : W)        -- s_ifc_ep = 1
-  | 77 => (1 : W)        -- s_live_ifc_ep = 1
-  | 78 => (1 : W)        -- s_ifc_up = 1
-  | 79 => (1 : W)        -- s_conn_open = 1
-  | 80 => (0 : W)        -- s_lease = 0
-  | 81 => (0 : W)        -- s_quarantined = 0
-  | 82 => (16 : W)       -- s_sink = 16
-  | 83 => (0 : W)        -- bytes_sent = 0
-  | 84 => (64 : W)       -- chunk_len = 64
-  | 85 => (1400 : W)     -- max_bytes = 1400
-  | _  => (0 : W)
+  match Nat.blt i 46 with
+  | true =>
+    match Nat.blt i 20 with
+    | true =>
+      match Nat.blt i 10 with
+      | true =>
+        match Nat.blt i 3 with
+        | true =>
+          match Nat.blt i 1 with
+          | true =>
+            (1 : W) <<< 32
+          | false =>
+            match Nat.blt i 2 with
+            | true =>
+              (1 : W)
+            | false =>
+              (6 : W)
+        | false =>
+          match Nat.blt i 4 with
+          | true =>
+            (1 : W)
+          | false =>
+            match Nat.blt i 5 with
+            | true =>
+              (6 : W)
+            | false =>
+              (1 : W)
+      | false =>
+        match Nat.blt i 13 with
+        | true =>
+          match Nat.blt i 11 with
+          | true =>
+            (16 : W)
+          | false =>
+            match Nat.blt i 12 with
+            | true =>
+              (10 : W)
+            | false =>
+              (4242 : W)
+        | false =>
+          match Nat.blt i 18 with
+          | true =>
+            (1 : W)
+          | false =>
+            match Nat.blt i 19 with
+            | true =>
+              (16 : W)
+            | false =>
+              (10 : W)
+    | false =>
+      match Nat.blt i 37 with
+      | true =>
+        match Nat.blt i 26 with
+        | true =>
+          match Nat.blt i 21 with
+          | true =>
+            (4242 : W)
+          | false =>
+            match Nat.blt i 24 with
+            | true =>
+              (1 : W)
+            | false =>
+              (2 : W)
+        | false =>
+          match Nat.blt i 27 with
+          | true =>
+            (1000 : W)
+          | false =>
+            match Nat.blt i 28 with
+            | true =>
+              (5000 : W)
+            | false =>
+              (1 : W)
+      | false =>
+        match Nat.blt i 42 with
+        | true =>
+          match Nat.blt i 40 with
+          | true =>
+            (0 : W)
+          | false =>
+            match Nat.blt i 41 with
+            | true =>
+              (1 : W)
+            | false =>
+              (0 : W)
+        | false =>
+          match Nat.blt i 44 with
+          | true =>
+            match Nat.blt i 43 with
+            | true =>
+              (16 : W)
+            | false =>
+              (0 : W)
+          | false =>
+            match Nat.blt i 45 with
+            | true =>
+              (1 : W)
+            | false =>
+              (0 : W)
+  | false =>
+    match Nat.blt i 61 with
+    | true =>
+      match Nat.blt i 53 with
+      | true =>
+        match Nat.blt i 49 with
+        | true =>
+          match Nat.blt i 47 with
+          | true =>
+            (16 : W)
+          | false =>
+            match Nat.blt i 48 with
+            | true =>
+              (2 : W)
+            | false =>
+              (8 : W)
+        | false =>
+          match Nat.blt i 50 with
+          | true =>
+            (0 : W)
+          | false =>
+            match Nat.blt i 52 with
+            | true =>
+              (4242 : W)
+            | false =>
+              (1 : W)
+      | false =>
+        match Nat.blt i 57 with
+        | true =>
+          match Nat.blt i 54 with
+          | true =>
+            (8 : W)
+          | false =>
+            match Nat.blt i 55 with
+            | true =>
+              (2 : W)
+            | false =>
+              (1 : W)
+        | false =>
+          match Nat.blt i 59 with
+          | true =>
+            match Nat.blt i 58 with
+            | true =>
+              (0 : W)
+            | false =>
+              (1 : W)
+          | false =>
+            match Nat.blt i 60 with
+            | true =>
+              (6 : W)
+            | false =>
+              (1 : W)
+    | false =>
+      match Nat.blt i 73 with
+      | true =>
+        match Nat.blt i 64 with
+        | true =>
+          match Nat.blt i 62 with
+          | true =>
+            (4242 : W)
+          | false =>
+            match Nat.blt i 63 with
+            | true =>
+              (1 : W)
+            | false =>
+              (0 : W)
+        | false =>
+          match Nat.blt i 65 with
+          | true =>
+            (16 : W)
+          | false =>
+            match Nat.blt i 72 with
+            | true =>
+              (1 : W)
+            | false =>
+              (6 : W)
+      | false =>
+        match Nat.blt i 83 with
+        | true =>
+          match Nat.blt i 80 with
+          | true =>
+            (1 : W)
+          | false =>
+            match Nat.blt i 82 with
+            | true =>
+              (0 : W)
+            | false =>
+              (16 : W)
+        | false =>
+          match Nat.blt i 85 with
+          | true =>
+            match Nat.blt i 84 with
+            | true =>
+              (0 : W)
+            | false =>
+              (64 : W)
+          | false =>
+            match Nat.blt i 86 with
+            | true =>
+              (1400 : W)
+            | false =>
+              (0 : W)
+
+/-- Byte-level reader for `c6bGoodArgsWord` (extensionally identical to `(mkWordSlice 688 c6bGoodArgsWord).mem`),
+short-circuiting zero high bytes (`j % 8 >= 2`, except byte 4 = 1) during concrete witness evaluation. -/
+def c6bGoodArgsByte (j : Nat) : BitVec 8 :=
+  match j % 8 with
+  | 0 => BitVec.ofNat 8 (c6bGoodArgsWord (j / 8)).toNat
+  | 1 =>
+    let w := j / 8
+    match Nat.blt w 50 with
+    | true =>
+      match Nat.blt w 26 with
+      | true => if w == 12 || w == 20 then (16 : BitVec 8) else (0 : BitVec 8)
+      | false => if w == 26 then (3 : BitVec 8) else if w == 27 then (19 : BitVec 8) else (0 : BitVec 8)
+    | false =>
+      match Nat.blt w 61 with
+      | true => if w == 50 || w == 51 then (16 : BitVec 8) else (0 : BitVec 8)
+      | false => if w == 61 then (16 : BitVec 8) else if w == 85 then (5 : BitVec 8) else (0 : BitVec 8)
+  | 4 => if j == 4 then (1 : BitVec 8) else (0 : BitVec 8)
+  | _ => (0 : BitVec 8)
 
 /-- Mutate a single word index of `c6bGoodArgsWord`. -/
 def c6bArgsWith (idx : Nat) (val : W) : Slice :=
-  mkWordSlice (688 : W) (fun i => if i == idx then val else c6bGoodArgsWord i)
+  { len := (688 : W)
+    mem := fun j =>
+      if j / 8 == idx then BitVec.ofNat 8 (val.toNat >>> (8 * (j % 8)))
+      else c6bGoodArgsByte j }
 
 /-- Mutate two word indices of `c6bGoodArgsWord`. -/
 def c6bArgsWith2 (idx1 : Nat) (val1 : W) (idx2 : Nat) (val2 : W) : Slice :=
-  mkWordSlice (688 : W) (fun i => if i == idx1 then val1 else if i == idx2 then val2 else c6bGoodArgsWord i)
+  { len := (688 : W)
+    mem := fun j =>
+      if j / 8 == idx1 then BitVec.ofNat 8 (val1.toNat >>> (8 * (j % 8)))
+      else if j / 8 == idx2 then BitVec.ofNat 8 (val2.toNat >>> (8 * (j % 8)))
+      else c6bGoodArgsByte j }
 
 /-- Concrete post-burn `tbl'` obtained from `c6bGoodTbl` after burning slot 0
 (`flags = 0`, `rights = 0`, `slot_epoch = 2`). -/
@@ -976,55 +1174,55 @@ theorem capstone_c6b_export_positive_witness :
 post-burn `c6bPostBurnTbl` is rejected (`some (0, c6bPostBurnTbl)`). -/
 theorem capstone_c6b_export_replay_denied :
     capstone_export_admit c6bPostBurnTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
-      some ((0 : W), c6bPostBurnTbl) := rfl
+      some ((0 : W), c6bPostBurnTbl) := Eq.refl _
 
 /-- **C6b.4 (Export Rejects `obj_cls = 2`)**: secret-class object (`obj_cls = 2`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_cls2 :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (2 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (2 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.5 (Export Rejects `chunk_len = 1401`)**: oversized chunk (`> 1400`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_over_1400 :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 84 (1401 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 84 (1401 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.6 (Export Rejects Wrong `cap_owner`)**: mismatched net-cap owner (`13 != 6`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_bad_owner :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 59 (13 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 59 (13 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.7 (Export Rejects Wrong Port)**: mismatched port (`4243 != 4242`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_bad_port :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 61 (4243 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 61 (4243 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.8 (Export Rejects Stale Stream)**: stale stream `s_slot_ep` (`2 != 1`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_stale_stream :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 68 (2 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 68 (2 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.9 (Export Rejects Untrusted Domain)**: `dom_untrusted = 1` is rejected without burn. -/
 theorem capstone_c6b_export_rejects_untrusted :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 39 (1 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 39 (1 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.10 (Export Rejects Loopback Disabled)**: `req_zone = 1` with `lo_dev = 0` (even when
 `cap_zones = 3` includes loopback) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_loopback_disabled :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith2 47 (3 : W) 54 (1 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith2 47 (3 : W) 54 (1 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.11 (Export Rejects Zone Mask Mismatch)**: `cap_zones = 4` (missing bit `2` for private zone)
 is rejected without burn. -/
 theorem capstone_c6b_export_rejects_zone_mask :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 47 (4 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 47 (4 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.12 (Export Rejects `obj_cls = 3`)**: top-secret object (`obj_cls = 3`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_cls3 :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (3 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (3 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.13 (Export Rejects Budget Exhausted)**: `bytes_sent = 1400` (`max_bytes - bytes_sent < chunk_len`)
 is rejected without burn. -/
 theorem capstone_c6b_export_rejects_budget_exhausted :
-    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 83 (1400 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 83 (1400 : W)) = some ((0 : W), c6bGoodTbl) := Eq.refl _
 
 /-- **C6b.14 (Export Rejects Already-Consumed Slot)**: slot with `flags = 0` is rejected without mutation. -/
 theorem capstone_c6b_export_rejects_consumed :
     capstone_export_admit c6bConsumedTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
-      some ((0 : W), c6bConsumedTbl) := rfl
+      some ((0 : W), c6bConsumedTbl) := Eq.refl _
 
 /-! ## Section 6: C7 Universal Untrusted-Domain SSRF Impossibility -/
 
@@ -1070,10 +1268,10 @@ theorem capstone_c7_untrusted_ssrf_impossible (a b c d cap_zones lo_dev : W)
             rw [not_eq_true_iff] at hnot0 hnot127 hnot2
             simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, beq_eq_false_iff,
               sle_eq_false_iff] at hnot0 hnot127 hnot2
-            have h16 : (16 : W).toInt = 16 := rfl
-            have h31 : (31 : W).toInt = 31 := rfl
-            have h64 : (64 : W).toInt = 64 := rfl
-            have h127 : (127 : W).toInt = 127 := rfl
+            have h16 : (16 : W).toInt = 16 := Eq.refl _
+            have h31 : (31 : W).toInt = 31 := Eq.refl _
+            have h64 : (64 : W).toInt = 64 := Eq.refl _
+            have h127 : (127 : W).toInt = 127 := Eq.refl _
             rcases hnot2 with ⟨hna10, hna100, hna172, hna192⟩
             rcases hssrf with rfl | ⟨rfl, hb16, hb31⟩ | ⟨rfl, rfl⟩ | ⟨rfl, hb64, hb127⟩ | ⟨rfl, rfl⟩ | rfl
             · exact absurd rfl hna10
@@ -1255,66 +1453,48 @@ theorem cap_ba_release_admit_sound (args : Slice)
       rel_epoch = eff_epoch ∧
       rel_class = pin_class ∧
       rel_tier = pin_tier := by
-  unfold cap_ba_release_admit at hok
-  cases hlen : BitVec.slt args.len 144#64 with
-  | true => simp [hlen] at hok
-  | false =>
-    simp [hlen] at hok
-    cases h0 : Slice.load args 0#64 0 8 with | none => rw [h0] at hok; contradiction | some n_valid =>
-    rw [h0] at hok; dsimp only [bind, Option.bind] at hok
-    cases h8 : Slice.load args 8#64 0 8 with | none => rw [h8] at hok; contradiction | some thr =>
-    rw [h8] at hok; dsimp only [bind, Option.bind] at hok
-    cases h16 : Slice.load args 16#64 0 8 with | none => rw [h16] at hok; contradiction | some rot =>
-    rw [h16] at hok; dsimp only [bind, Option.bind] at hok
-    cases h24 : Slice.load args 24#64 0 8 with | none => rw [h24] at hok; contradiction | some n_cur =>
-    rw [h24] at hok; dsimp only [bind, Option.bind] at hok
-    cases h32 : Slice.load args 32#64 0 8 with | none => rw [h32] at hok; contradiction | some thr_cur =>
-    rw [h32] at hok; dsimp only [bind, Option.bind] at hok
-    cases h40 : Slice.load args 40#64 0 8 with | none => rw [h40] at hok; contradiction | some rkind =>
-    rw [h40] at hok; dsimp only [bind, Option.bind] at hok
-    cases h48 : Slice.load args 48#64 0 8 with | none => rw [h48] at hok; contradiction | some wkind =>
-    rw [h48] at hok; dsimp only [bind, Option.bind] at hok
-    cases h56 : Slice.load args 56#64 0 8 with | none => rw [h56] at hok; contradiction | some rep =>
-    rw [h56] at hok; dsimp only [bind, Option.bind] at hok
-    cases h64 : Slice.load args 64#64 0 8 with | none => rw [h64] at hok; contradiction | some eep =>
-    rw [h64] at hok; dsimp only [bind, Option.bind] at hok
-    cases h72 : Slice.load args 72#64 0 8 with | none => rw [h72] at hok; contradiction | some rsvn =>
-    rw [h72] at hok; dsimp only [bind, Option.bind] at hok
-    cases h80 : Slice.load args 80#64 0 8 with | none => rw [h80] at hok; contradiction | some flr =>
-    rw [h80] at hok; dsimp only [bind, Option.bind] at hok
-    cases h88 : Slice.load args 88#64 0 8 with | none => rw [h88] at hok; contradiction | some msvn =>
-    rw [h88] at hok; dsimp only [bind, Option.bind] at hok
-    cases h96 : Slice.load args 96#64 0 8 with | none => rw [h96] at hok; contradiction | some rcls =>
-    rw [h96] at hok; dsimp only [bind, Option.bind] at hok
-    cases h104 : Slice.load args 104#64 0 8 with | none => rw [h104] at hok; contradiction | some pcls =>
-    rw [h104] at hok; dsimp only [bind, Option.bind] at hok
-    cases h112 : Slice.load args 112#64 0 8 with | none => rw [h112] at hok; contradiction | some rtier =>
-    rw [h112] at hok; dsimp only [bind, Option.bind] at hok
-    cases h120 : Slice.load args 120#64 0 8 with | none => rw [h120] at hok; contradiction | some ptier =>
-    rw [h120] at hok; dsimp only [bind, Option.bind] at hok
-    cases h128 : Slice.load args 128#64 0 8 with | none => rw [h128] at hok; contradiction | some ms1 =>
-    rw [h128] at hok; dsimp only [bind, Option.bind] at hok
-    cases h136 : Slice.load args 136#64 0 8 with | none => rw [h136] at hok; contradiction | some cs1 =>
-    rw [h136] at hok; dsimp only [bind, Option.bind] at hok
-    have hthr : BitVec.slt n_valid thr = false := by
-      cases hc : BitVec.slt n_valid thr with | false => rfl | true => simp [hc] at hok
-    have hsvn : BitVec.slt rsvn flr = false := by
-      cases hc : BitVec.slt rsvn flr with | false => rfl | true => simp [hc] at hok
-    have hep : rep = eep := by
-      by_cases h : rep = eep
-      · exact h
-      · simp [h] at hok
-    have hcls : rcls = pcls := by
-      by_cases h : rcls = pcls
-      · exact h
-      · simp [h] at hok
-    have htr : rtier = ptier := by
-      by_cases h : rtier = ptier
-      · exact h
-      · simp [h] at hok
-    exact ⟨rfl, n_valid, thr, rep, eep, rsvn, flr, rcls, pcls, rtier, ptier,
-           rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hthr, hsvn, hep, hcls, htr⟩
-
+  unfold cap_ba_release_admit at hok; dsimp only at hok
+  rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨hlen, hok⟩
+  · cases hok
+  · rw [option_bind_eq_some] at hok; rcases hok with ⟨n_valid, h0, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨thr, h8, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨rep, h56, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨eep, h64, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨rsvn, h72, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨flr, h80, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨rcls, h96, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨pcls, h104, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨rtier, h112, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨ptier, h120, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+    · cases hok
+    · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨hthr, hok⟩
+      · cases hok
+      · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+        · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+          · cases hok
+          · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨hcond, _⟩
+            · cases hok
+            · simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at hcond
+              rcases hcond with ⟨_, hep, hsvn, _, hcls, htr, _⟩
+              exact ⟨hlen, n_valid, thr, rep, eep, rsvn, flr, rcls, pcls, rtier, ptier,
+                     h0, h8, h56, h64, h72, h80, h96, h104, h112, h120, hthr, hsvn, hep, hcls, htr⟩
+        · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+          · cases hok
+          · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨hcond, _⟩
+            · cases hok
+            · simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at hcond
+              rcases hcond with ⟨_, hep, hsvn, _, hcls, htr, _⟩
+              exact ⟨hlen, n_valid, thr, rep, eep, rsvn, flr, rcls, pcls, rtier, ptier,
+                     h0, h8, h56, h64, h72, h80, h96, h104, h112, h120, hthr, hsvn, hep, hcls, htr⟩
 /-- **BS1.6 (Root 3 Release Admission Rejects Rollback)**:
 if `rel_svn < floor`, `cap_ba_release_admit` never returns `some 1`. -/
 theorem cap_ba_release_admit_rollback_reject (args : Slice) (rel_svn floor : W)
@@ -1340,59 +1520,44 @@ theorem cap_egress_allowed_sound (args : Slice)
       Slice.load args 128#64 0 8 = some req_sink ∧
       (cap_sinks &&& req_sink) = req_sink ∧
       (dom_sinks_ceil &&& req_sink) = req_sink := by
-  unfold cap_egress_allowed at hok
-  cases hlen : BitVec.slt args.len 152#64 with
-  | true => simp [hlen] at hok
-  | false =>
-    simp [hlen] at hok
-    cases h0 : Slice.load args 0#64 0 8 with | none => rw [h0] at hok; contradiction | some a0 =>
-    rw [h0] at hok; dsimp only [bind, Option.bind] at hok
-    cases h8 : Slice.load args 8#64 0 8 with | none => rw [h8] at hok; contradiction | some a1 =>
-    rw [h8] at hok; dsimp only [bind, Option.bind] at hok
-    cases h16 : Slice.load args 16#64 0 8 with | none => rw [h16] at hok; contradiction | some a2 =>
-    rw [h16] at hok; dsimp only [bind, Option.bind] at hok
-    cases h24 : Slice.load args 24#64 0 8 with | none => rw [h24] at hok; contradiction | some a3 =>
-    rw [h24] at hok; dsimp only [bind, Option.bind] at hok
-    cases h32 : Slice.load args 32#64 0 8 with | none => rw [h32] at hok; contradiction | some a4 =>
-    rw [h32] at hok; dsimp only [bind, Option.bind] at hok
-    cases h40 : Slice.load args 40#64 0 8 with | none => rw [h40] at hok; contradiction | some a5 =>
-    rw [h40] at hok; dsimp only [bind, Option.bind] at hok
-    cases h48 : Slice.load args 48#64 0 8 with | none => rw [h48] at hok; contradiction | some a6 =>
-    rw [h48] at hok; dsimp only [bind, Option.bind] at hok
-    cases h56 : Slice.load args 56#64 0 8 with | none => rw [h56] at hok; contradiction | some a7 =>
-    rw [h56] at hok; dsimp only [bind, Option.bind] at hok
-    cases h64 : Slice.load args 64#64 0 8 with | none => rw [h64] at hok; contradiction | some a8 =>
-    rw [h64] at hok; dsimp only [bind, Option.bind] at hok
-    cases h72 : Slice.load args 72#64 0 8 with | none => rw [h72] at hok; contradiction | some a9 =>
-    rw [h72] at hok; dsimp only [bind, Option.bind] at hok
-    cases h80 : Slice.load args 80#64 0 8 with | none => rw [h80] at hok; contradiction | some a10 =>
-    rw [h80] at hok; dsimp only [bind, Option.bind] at hok
-    cases h88 : Slice.load args 88#64 0 8 with | none => rw [h88] at hok; contradiction | some a11 =>
-    rw [h88] at hok; dsimp only [bind, Option.bind] at hok
-    cases h96 : Slice.load args 96#64 0 8 with | none => rw [h96] at hok; contradiction | some cap_sinks =>
-    rw [h96] at hok; dsimp only [bind, Option.bind] at hok
-    cases h104 : Slice.load args 104#64 0 8 with | none => rw [h104] at hok; contradiction | some a13 =>
-    rw [h104] at hok; dsimp only [bind, Option.bind] at hok
-    cases h112 : Slice.load args 112#64 0 8 with | none => rw [h112] at hok; contradiction | some a14 =>
-    rw [h112] at hok; dsimp only [bind, Option.bind] at hok
-    cases h120 : Slice.load args 120#64 0 8 with | none => rw [h120] at hok; contradiction | some dom_ceil =>
-    rw [h120] at hok; dsimp only [bind, Option.bind] at hok
-    cases h128 : Slice.load args 128#64 0 8 with | none => rw [h128] at hok; contradiction | some req_sink =>
-    rw [h128] at hok; dsimp only [bind, Option.bind] at hok
-    cases h136 : Slice.load args 136#64 0 8 with | none => rw [h136] at hok; contradiction | some a17 =>
-    rw [h136] at hok; dsimp only [bind, Option.bind] at hok
-    cases h144 : Slice.load args 144#64 0 8 with | none => rw [h144] at hok; contradiction | some a18 =>
-    rw [h144] at hok; dsimp only [bind, Option.bind] at hok
-    have hcs : (cap_sinks &&& req_sink) = req_sink := by
-      by_cases h : (cap_sinks &&& req_sink) = req_sink
-      · exact h
-      · simp [h] at hok
-    have hdc : (dom_ceil &&& req_sink) = req_sink := by
-      by_cases h : (dom_ceil &&& req_sink) = req_sink
-      · exact h
-      · simp [h] at hok
-    exact ⟨rfl, cap_sinks, dom_ceil, req_sink, rfl, rfl, rfl, hcs, hdc⟩
-
+  unfold cap_egress_allowed at hok; dsimp only at hok
+  rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨hlen, hok⟩
+  · cases hok
+  · rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨cap_sinks, h96, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨dom_ceil, h120, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨req_sink, h128, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rw [option_bind_eq_some] at hok; rcases hok with ⟨_, _, hok⟩
+    rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+    · cases hok
+    · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+      · cases hok
+      · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+        · cases hok
+        · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+          · cases hok
+          · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+            · cases hok
+            · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨_, hok⟩
+              · cases hok
+              · rcases if_eq_some_elim hok with ⟨_, hok⟩ | ⟨hsink, _⟩
+                · cases hok
+                · simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at hsink
+                  exact ⟨hlen, cap_sinks, dom_ceil, req_sink, h96, h120, h128, hsink.1, hsink.2⟩
 /-- **IPC32.1 (Push32 Bounds Safety)**:
 `ipc_ring_push32` rejects short ring (`< 528`) or descriptor (`< 32`) buffers without mutating `ring`. -/
 theorem ipc_ring_push32_short_fails (ring desc_in : Slice)

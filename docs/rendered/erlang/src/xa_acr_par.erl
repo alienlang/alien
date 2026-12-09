@@ -86,16 +86,9 @@ xa_acr_par_spawn_routines() ->
                 [[fn_keep, val, fn], [lid, i64, [call, "rt_w2p_alloc_local_id"]]],
                 ['if', ['or', ['<=', lid, 0], ['u>=', lid, 4294967295]], [ret, 0]],
                 [
-                    'let*',
-                    [
-                        [max_l, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_max_live"]], 0]],
-                        [prev_l, i64, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0, 1]]
-                    ],
-                    [
-                        'if',
-                        ['>=', prev_l, max_l],
-                        [progn, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0, -1], [ret, 0]]
-                    ],
+                    'let',
+                    [[max_l, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_max_live"]], 0]]],
+                    ['if', ['<', [call, "rt_acr_live_take", 0, max_l], 0], [ret, 0]],
                     [
                         'let',
                         [[act, i64, [call, "rt_acr_desc_alloc"]]],

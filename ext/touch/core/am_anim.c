@@ -273,18 +273,9 @@ static bool am_hero_rect_valid(AmHeroRect r) {
            am_isfinite_f(r.h) && am_isfinite_f(r.radius) && am_isfinite_f(r.opacity);
 }
 
-static uint16_t am_next_generation(AmAnimEngine *eng) {
-    uint32_t g = eng->next_gen;
-    if (g == 0U || g > 0xFFFFU) {
-        g = 1U;
-    }
-    uint16_t out = (uint16_t)g;
-    g += 1U;
-    if (g > 0xFFFFU) {
-        g = 1U;
-    }
-    eng->next_gen = g;
-    return out;
+static uint16_t am_slot_next_gen(AmAnimSlot *s) {
+    uint16_t g = (uint16_t)(s->generation + 1U);
+    return g == 0U ? 1U : g;
 }
 
 static bool am_alloc_slot(AmAnimEngine *eng, uint32_t *out_idx, AmAnimHandle *out_handle) {
@@ -296,7 +287,7 @@ static bool am_alloc_slot(AmAnimEngine *eng, uint32_t *out_idx, AmAnimHandle *ou
     if (idx >= AM_ANIM_MAX_SLOTS) {
         return false;
     }
-    uint16_t gen = am_next_generation(eng);
+    uint16_t gen = am_slot_next_gen(&eng->slots[idx]);
     eng->active_mask |= (1ULL << idx);
     eng->active_count += 1U;
     eng->slots[idx].generation = gen;
@@ -315,8 +306,8 @@ static void am_deactivate_slot(AmAnimEngine *eng, uint32_t idx) {
         }
     }
     eng->slots[idx].kind = (uint8_t)AM_ANIM_NONE;
-    /* Bump generation so any retained handle to this slot becomes stale. */
-    eng->slots[idx].generation = am_next_generation(eng);
+    /* Bump per-slot generation so retained handles become stale without cross-slot wrap exhaustion. */
+    eng->slots[idx].generation = am_slot_next_gen(&eng->slots[idx]);
 }
 
 static const AmAnimSlot *am_lookup_slot_const(const AmAnimEngine *eng, AmAnimHandle h) {
@@ -376,7 +367,7 @@ static bool am_step_spring_ode(double *io_pos,
     double w0 = am_sqrt_d(k / m);
     double gamma = (0.5 * c) / m; /* overflows only when c/(2m) itself does (see am_spring_cfg_valid) */
     double zeta = (w0 > 0.0) ? (gamma / w0) : 1.0;
-    if (!am_isfinite_d(w0) || w0 <= 0.0 || !am_isfinite_d(gamma) || !am_isfinite_d(zeta)) {
+    if (!am_isfinite_d(w0) || w0 <= 0.0 || !am_isfinite_d(gamma)) {
         *io_pos = target;
         *io_vel = 0.0;
         return true;
@@ -385,7 +376,14 @@ static bool am_step_spring_ode(double *io_pos,
     double x_new = 0.0;
     double v_new = 0.0;
 
-    if (zeta < 1.0 - 1.0e-6) {
+    if (!am_isfinite_d(zeta)) {
+        /* Extreme overdamping (zeta overflowed to +Inf with finite w0, gamma):
+         * fast mode decays instantaneously, leaving the slow root r1 = -k/c. */
+        double r1 = (c > 0.0) ? (-k / c) : 0.0;
+        double e1 = am_exp_d(r1 * dt_s);
+        x_new = x0 * e1;
+        v_new = x0 * r1 * e1;
+    } else if (zeta < 1.0 - 1.0e-6) {
         /* Under-damped: oscillatory exponential envelope. */
         double wd = w0 * am_sqrt_d(1.0 - zeta * zeta);
         double decay = am_exp_d(-gamma * dt_s);

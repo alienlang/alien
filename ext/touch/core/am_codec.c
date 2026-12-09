@@ -165,7 +165,11 @@ int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmE
                 if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
                 break;
             case AM_EV_SCROLL:
+                if (r->arg0 < 0 || r->arg0 > (int64_t)AM_MAX_LAZY_TOTAL * (int64_t)AM_LAZY_ITEM_H_MAX) {
+                    return AM_ERR_INVALID;
+                }
                 if (r->arg1 < 0) return AM_ERR_INVALID;
+                if (r->arg2 < AM_Q4_COORD_MIN || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
                 break;
             case AM_EV_TOGGLE:
                 if (r->arg1 != 0 && r->arg1 != 1) return AM_ERR_INVALID;
@@ -336,6 +340,7 @@ void am_amef_begin(AmEfWriter *w, uint8_t *buf, uint32_t cap) {
 
 int am_amef_add(AmEfWriter *w, uint32_t effect_id, uint8_t kind,
                 const uint8_t *payload, uint32_t payload_len) {
+    _Static_assert(AM_STR_MAX_BYTES <= 0xFFFFU, "AMEF payload length must fit in u16");
     if (payload_len > AM_STR_MAX_BYTES) return AM_ERR_EFFECT_CAP;
     if (w->count >= AM_MAX_EFFECTS_LIVE) return AM_ERR_EFFECT_CAP;
     uint32_t need = 8U + payload_len;
