@@ -61,10 +61,11 @@
     (u8-vec-fill "aU8VecFill")
     (else nil)))
 
-;; Five-argument u8-vec copy builtin whose AVal model lives in the bytes prelude chunk.
+;; Five-argument u8-vec copy and range-equality builtins whose AVal models live in the bytes prelude chunk.
 (def xal-bytes-builtin-quinary (op)
   (case op
     (u8-vec-copy "aU8VecCopy")
+    (u8-vec-eq-range "aU8VecEqRange")
     (else nil)))
 
 ;; Admits the modelled byte builtins to the purity whitelist.
@@ -306,7 +307,20 @@
     "    if !(aIsFix o && aIsFix cnt) ∨ o < 0 ∨ cnt < 0 ∨ ds.length < o.toNat + cnt.toNat then AVal.err \"oob\"\n"
     "    else AVal.err \"not-num\"\n"
     "  | AVal.u8vec _, _, _, _ => AVal.err \"oob\"\n"
-    "  | _, _, _, _ => AVal.err \"type\"\n")))
+    "  | _, _, _, _ => AVal.err \"type\"\n"
+    "-- Checked byte-range equality between two u8-vecs: validates receivers and fixnum bounds before comparing bytes.\n"
+    "@[simp] def aU8VecEqRange : AVal -> AVal -> AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.u8vec xs, AVal.int aoff, AVal.u8vec ys, AVal.int boff, AVal.int cnt =>\n"
+    "    if !(aIsFix aoff && aIsFix boff && aIsFix cnt) then AVal.err \"oob\"\n"
+    "    else if aoff < 0 ∨ boff < 0 ∨ cnt < 0 ∨ xs.length < aoff.toNat + cnt.toNat ∨ ys.length < boff.toNat + cnt.toNat then\n"
+    "      AVal.err \"oob\"\n"
+    "    else if cnt == 0 then aTrue\n"
+    "    else\n"
+    "      let xa := ((xs.drop aoff.toNat).take cnt.toNat).map aU8Wrap\n"
+    "      let yb := ((ys.drop boff.toNat).take cnt.toNat).map aU8Wrap\n"
+    "      aBool (decide (xa = yb))\n"
+    "  | AVal.u8vec _, _, AVal.u8vec _, _, _ => AVal.err \"oob\"\n"
+    "  | _, _, _, _, _ => AVal.err \"type\"\n")))
 
 ;; Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, checksums, and u8-vec ops.
 (def xal-emit-prelude-bytes () -> str
@@ -322,4 +336,4 @@
        "aCrc32IeeeBit aCrc32IeeeByte aCrc32IeeeBytes aCrc32IeeeSlice aCrc32IeeeStr aCrc32IeeeU8Vec "
        "aAdler32Canon aAdler32Step aAdler32Slice aAdler32Update aAdler32Combine "
        "aU8VecLoad aU8VecU16At aU8VecU32At aU8VecU56At aU8VecSetWord aU8VecSetU16 aU8VecSetU32 aU8VecSetU56 "
-       "aU8VecCopy aU8VecFill"))
+       "aU8VecCopy aU8VecFill aU8VecEqRange"))

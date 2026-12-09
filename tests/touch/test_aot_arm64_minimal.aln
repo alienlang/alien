@@ -22,6 +22,7 @@
 (import touch.aot_arm64 :as aa)
 (import touch.aot_arm64_emit :as em)
 (import touch.aot_arm64_mir :as mir)
+(import touch.aot_arm64_opt :as ao)
 (import touch.fe :as fe)
 (import touch.proto_ids :as p)
 (import str :as s)
@@ -477,6 +478,26 @@
       (progn (print "[PASS] w20c ARM64 guards: direct-MIR entry arity & 14/19/26-bit branch bounds verified") 0)
       (progn (print "[FAIL] w20c ARM64 guards check failed") 1))))
 
+;; Verify aot_arm64_opt never drops string literal conditions whose materialization can fail at runtime.
+(def- check-opt-str-materialization () -> i64 (!io)
+  (let* ((src1 (cat "(def init () -> i64 (if \"hi\" 42 0))\n"
+                    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+                    "(def view ((s i64)) (v-text 1 (default-style) \"ok\"))\n"))
+         (src2 (cat "(def init () -> bool (not \"hi\"))\n"
+                    "(def update ((s bool) (ev Event)) (cons s nil))\n"
+                    "(def view ((s bool)) (v-text 1 (default-style) \"ok\"))\n"))
+         (ok1 (match (fe/fe-compile src1)
+                ((fe/FeErr _ _) nil)
+                ((fe/FeOk m) (match (ao/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))
+                               ((fe/MEIf _ _ _) t) (_ nil)))))
+         (ok2 (match (fe/fe-compile src2)
+                ((fe/FeErr _ _) nil)
+                ((fe/FeOk m) (match (ao/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))
+                               ((fe/MENot _) t) (_ nil))))))
+    (if (and ok1 ok2)
+      (progn (print "[PASS] aot_arm64_opt preserves string literal materialization in if/not") 0)
+      (progn (print "[FAIL] aot_arm64_opt dropped string literal condition") 1))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -501,8 +522,9 @@
          (f12 (check-mirmod-metadata))
          (f13 (check-w19a-stubs))
          (f14 (check-w20c-arm64-guards))
-         (f15 (check-w21e-vec-reg-stubs)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+         (f15 (check-w21e-vec-reg-stubs))
+         (f16 (check-opt-str-materialization)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16)))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
