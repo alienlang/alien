@@ -8,7 +8,7 @@
 
 # AlienTouch: Cross-Platform Native Mobile UI & Core Engine (`touch`)
 
-- **Status**: Approved v1.0 (Unanimously converged across Opus, Codex, and Neon in Round 68; 0 CRITICAL, 0 HIGH)
+- **Status**: Stable v1.0 specification and production cross-platform implementation
 - **Scope**: Opt-in Extension (`lib/touch/`, `ext/touch/`, `tests/touch/`, `examples/touch/`, `bench/touch/`, `docs/TOUCH.md`)
 - **Core Alien Impact**: **Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static Linux ELF64 binaries**
 
@@ -45,19 +45,21 @@ Following `docs/ML.md` §1.1 and `AGENTS.md`:
 
 ### Host Verification vs Platform Certification Status
 Verification gates are split across four distinct tiers:
-1. **Linux Host Execution & Cross-Object Checks (Landed & Running in `tests/touch/run_touch_tests.aln`)**:
+1. **Linux Host Execution & Cross-Object Checks (Running in `tests/touch/run_touch_tests.aln`)**:
    - Native Alien x86-64 and AArch64 (`qemu-aarch64`) execution, kernel differential fuzzing, and 3-way app parity (`native_alien == am_vm == aot_c11`).
-   - Direct native ARM64 AOT codegen and Mach-O/ELF64 object emission (`lib/touch/aot_arm64.aln`, `examples/touch/emit_arm64.aln`, `bench/touch/bench_aot_arm64.aln`, landed in Milestone 1 `4ad0585bc`).
+   - Direct native ARM64 AOT codegen and Mach-O/ELF64 object emission (`lib/touch/aot_arm64.aln`, `examples/touch/emit_arm64.aln`, `bench/touch/bench_aot_arm64.aln`).
    - Pure C11 core + iOS C reconciler (`am_ios_reconciler.c` driving `AMUIKitOps` vtable via `AMUIKitMockRuntime.c`) under `-Wall -Wextra -Werror -fsanitize=address,undefined`.
    - Cross-object compilation of `am_vm.c`, `am_runtime.c`, `am_ios_reconciler.c`, `AMUIKitHost.m` (`-DALIEN_TOUCH_IOS_SHIM -fobjc-arc`), and generated AOT C11 with `clang --target=arm64-apple-ios17.0` to `Mach-O 64-bit arm64` `.o` files (and direct ARM64 `.o` emission without Clang).
    - Cross-object compilation of `am_vm.c`, `am_runtime.c`, `am_jni_bridge.c` (`-DALIEN_TOUCH_ANDROID_SHIM` when no NDK sysroot is present), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
-   - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienTouchHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` (including Wave 3 `AndroidWave3Test.java`) calling real compiled Linux `libalien_touch_jni.so`.
+   - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienTouchHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` (including `AndroidWave3Test.java`) calling real compiled Linux `libalien_touch_jni.so`.
      - `AndroidPlatformBackend.java` requires `android.jar` and reports `[SKIP]` when absent.
    - Mechanized Lean 4 (`4.36.0`, `0 sorry`, `0 sorryAx`) and `build/alien --verify-native` proofs on `verify_touch.aln` with named-theorem audits and negative mutation tests.
-2. **SDK Link Certification (Landed on Apple Silicon macOS & Android SDK 35; see §10)**:
+2. **SDK Link Certification (Verified on Apple Silicon macOS & Android SDK 35; see §10)**:
    - Real Apple `UIKit.framework` + SwiftUI builds in Xcode (`examples/alienpic/ios/`) and real Android NDK bionic + `android.jar` APK builds (`ext/touch/android/sdk/`, `examples/touch/touch_cli.aln build --target android-apk`) are live and verified.
-3. **Simulator / Emulator Live Certification (Landed; see §10)**: Real iPhone 17 Pro (`iOS 26.2` M1 Simulator, SF Symbols + `UIVisualEffectView`) and Android 15 (`SDK 35` Emulator, Material 3) runs with 60 FPS continuous capture, 10K scroll, pinch-to-zoom, and live hot-reload state preservation are certified in §10.
-4. **Physical 120 Hz Device Performance Certification (Ongoing / Hardware-Dependent)**:
+3. **Simulator / Emulator Live Certification (Verified; see §10)**:
+   - Real iPhone 17 Pro (`iOS 26.2` Apple Silicon Simulator, SF Symbols + `UIVisualEffectView`) and Android 15 (`SDK 35` Emulator, Material 3) runs are certified in §10.
+   - Covers 60 FPS continuous capture, 10K scroll, pinch-to-zoom, and live hot-reload state preservation.
+4. **Physical 120 Hz Device Performance Certification (Hardware-Dependent)**:
    - Head-to-head physical iPhone / Pixel 120 Hz hardware runs comparing against matched release SwiftUI, Jetpack Compose, and React Native Fabric/Hermes builds remain separate from Simulator/Emulator captures.
    - Dev hot-reload is strictly an internal development feature and no App Store distribution claim is made for it.
 
@@ -117,10 +119,9 @@ One shared front end (`lib/touch/fe.aln`) parses source via Alien's builtin `par
 
 ---
 
-## 3. Phase 0 Frozen Contracts & Binary Protocols
+## 3. Frozen Contracts & Binary Protocols
 
-**Phase 0 Execution Prerequisite (Coordinator-Owned, Before Parallel Wave 1)**:
-Freeze ALL six wire/ABI specs plus positive and negative golden byte vectors in:
+All six wire and ABI specifications plus positive and negative golden byte vectors are frozen in:
 1. `ext/touch/core/am_protocol.h` (`AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, prop registry with per-kind defaults/ranges, LE byte helpers, UTF-8 validator, `OP_SCROLL_TO target_y_q4 >= 0` rule)
 2. `ext/touch/core/am_bc_spec.h` (`AMBC v1` 48-byte header, tagged 12-byte constant pool, length-delimited `(offset, byte_len)` string table, 36-opcode fixed-frame register ISA with per-opcode register/window operand masks, `AmstVal` runtime ADT tag layout, verifier spec)
 3. `ext/touch/core/am_aot_rt.h` (`AmVal`, `AmArena`, `AmAotVTable`, unified C ABI, `AmstVal` struct/tag layout)
@@ -246,7 +247,7 @@ Cross-role identity reuse (swapping a main root with a presentation root, or pro
     - `EV_EFFECT_RESULT(9)`: `arg1=effect_id (raw u32), arg2=status_code, arg3=origin_code_epoch (raw u32), utf8=payload`
 - **`AMEF v1` (Post-Commit Effect Output Buffer)**:
   - 16-byte header: `magic="AMEF"`, `version:u16=1`, `flags:u16=0`, `code_epoch:u32`, `effect_count:u32` (`<= 256`; cap `<= 256 KiB`). Record: `effect_id:u32, kind:u8, reserved:u8, payload_len:u16, payload[]`.
-  - Host enforces compiled-in immutable `host_policy_mask` + resource allowlist on every emitted record in BOTH VM and AOT modes. `IMAGE.asset_id` resolves strictly to bundled local assets unless `CAP_NET` is explicitly allowed. Prototype M0-M4 defaults to zero external network/disk effects.
+  - Host enforces compiled-in immutable `host_policy_mask` + resource allowlist on every emitted record in BOTH VM and AOT modes. `IMAGE.asset_id` resolves strictly to bundled local assets unless `CAP_NET` is explicitly allowed. The core profile defaults to zero external network or disk effects.
 - **`AMMQ v1` / `AMMR v1` (Synchronous Measurement Exchange)**:
   - `AMMQ`: 24-byte naturally aligned header (`magic="AMMQ"`, `version:u16=1`, `round:u16`, `pending_token:u64`, `measure_env_gen:u32`, `req_count:u32 <= 512`), records `(req_id:u32, font_id:u16, font_weight:u16, font_size_q4:i32, max_w_q4:i32, max_lines:u16, text_len:u16, utf8[])`.
   - `AMMR`: 24-byte naturally aligned header (`magic="AMMR"`, `version:u16=1`, `round:u16`, `pending_token:u64`, `measure_env_gen:u32`, `res_count:u32 <= 512`), records `(req_id:u32, w_q4:i32, h_q4:i32)`.
@@ -256,7 +257,7 @@ Cross-role identity reuse (swapping a main root with a presentation root, or pro
   - Hard encode/decode caps: `depth <= 64`, `expanded_nodes <= 100000`, `bytes <= 4 MiB`.
     - `AMST` serialization runs a **bounded traversal** that stops immediately on the first exceeded cap and returns `AM_ERR_STATE_TOO_LARGE` transactionally (leaving committed code and state untouched).
     - Hot-reload state preservation applies strictly to states within this expanded-tree envelope, so heavily shared DAGs fail closed cleanly rather than hanging or corrupting state, and the dev client may explicitly request a fresh-state reload.
-  - Migration signature: `(def migrate ((old-state AmstVal) (old-schema-hex str)) -> State ...)` receives a lossless 16-char lowercase ASCII hex schema identifier and typed `AmstVal` ADT (runtime tag layout pinned in Phase 0 `am_bc_spec.h` / `am_aot_rt.h`).
+  - Migration signature: `(def migrate ((old-state AmstVal) (old-schema-hex str)) -> State ...)` receives a lossless 16-char lowercase ASCII hex schema identifier and typed `AmstVal` ADT (runtime tag layout defined in `am_bc_spec.h` / `am_aot_rt.h`).
 
 ### 3.3 `AMBC v1`: Exact 48-Byte Naturally Aligned Header & Verified Register VM (`am_bc_spec.h`)
 
@@ -323,10 +324,10 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 - **Synchronous Bounded Multi-Round Text Measurement (Measurement-Environment Bound, Turn FSM Bound, Zero Flicker)**:
   - **Measurement-environment generation binding (`measure_env_gen`)**:
     - The host maintains a strictly monotonic `uint32_t host_measure_env_gen` (starting at `1`), incremented whenever display scale, system font scale / Dynamic Type, or font configuration affecting text measurement changes (immediately recording `pending_viewport` with the new `host_measure_env_gen`).
-    - Every layout turn (`am_app_step` or `am_app_hot_reload`) binds its entire execution (cache hits AND all Round 1/Round 2 `AMMQ`/`AMMR` batches) to one `turn_measure_env_gen` (`staged_measure_env_gen` from any `EV_VIEWPORT` in the batch, else `committed_measure_env_gen`).
+    - Every layout turn (`am_app_step` or `am_app_hot_reload`) binds its entire execution (cache hits AND both pass-1 and pass-2 `AMMQ`/`AMMR` measurement batches) to one `turn_measure_env_gen` (`staged_measure_env_gen` from any `EV_VIEWPORT` in the batch, else `committed_measure_env_gen`).
     - Before reading any cache entry, core verifies `cache_measure_env_gen == turn_measure_env_gen`; on any mismatch (including after an aborted turn that ran under a different generation), core invalidates the entire text-measurement cache and sets `cache_measure_env_gen = turn_measure_env_gen`.
     - Cache compares **exact UTF-8 bytes** + `(font_id, font_weight, font_size_q4, max_w_q4, max_lines)` on hash hit.
-  - Up to 2 semantic layout rounds (Round 1: intrinsic widths; Round 2: wrapped height-for-width after flex widths resolve). If a round has `> 512` uncached strings, it chunks `AMMQ` into `<= 512`-entry batches within the same semantic round (hard cap `<= 4096` total misses per frame, else `AM_ERR_MEASURE_LIMIT`).
+  - Up to 2 semantic layout measurement passes (pass 1: intrinsic widths; pass 2: wrapped height-for-width after flex widths resolve). If a pass has `> 512` uncached strings, it chunks `AMMQ` into `<= 512`-entry batches within the same semantic pass (hard cap `<= 4096` total misses per frame, else `AM_ERR_MEASURE_LIMIT`).
   - **Turn suspension & host/core `measure_env_gen` validation**:
     - Suspension transitions turn state `IDLE -> MEASURE_PENDING(token, round, turn_measure_env_gen)` (issuing `pending_token` BEFORE the first suspension, without replaying `update()`). Every `AMMQ` header carries `turn_measure_env_gen`.
     - Before measuring any `AMMQ` batch, the host checks `ammq.measure_env_gen == host_measure_env_gen`; if mismatched, it immediately aborts (`am_app_abort(token, AM_ABORT_VALIDATION)`) without measuring and retries with `pending_viewport`.
@@ -341,11 +342,11 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
   - Presentation stack entries are checked in stack order: a screen id outside `0..2^32-1`, a kind other than `NAV`/`SHEET`/`ALERT`, or a title over 65,535 bytes fails with `AM_ERR_INVALID`, and a repeated screen id fails with `AM_ERR_DUP_KEY`, so two entries never share or alias one mounted root.
 - **Deterministic LIS + Right-to-Left Anchor Simulation Emitter**:
   1. Compute LIS over retained children's old indices using strict `lower_bound` on `tails[]` with `prev[]` links, reconstructing from the final tail.
-  2. **Phase 4a (`OP_MOVE_CHILD`)**: Maintain simulated current retained sequence `cur[]` and `right_anchor = NONE`. Walk the target retained list **right-to-left (`k = m - 1` down to `0`)**:
+  2. **Step 4a (`OP_MOVE_CHILD`)**: Maintain simulated current retained sequence `cur[]` and `right_anchor = NONE`. Walk the target retained list **right-to-left (`k = m - 1` down to `0`)**:
      - If `target[k]` is in the LIS: leave it in place and set `right_anchor = target[k]`.
      - Otherwise: remove `u = target[k]` from `cur[]`; compute `target_index = (right_anchor == NONE) ? len(cur) : index_of(right_anchor in cur)` in the **post-removal** list `cur[]`; emit `OP_MOVE_CHILD(parent, u, target_index)`, insert `u` into `cur[]` at `target_index`, and set `right_anchor = u`.
      *(Exhaustively tested on all permutations of sizes `0..5`, including `[A,B,C]->[C,B,A]`, `[C,D,A,B]->[A,B,D,C]`, and `[A,B]->[N0,B,N1,A]`.)*
-  3. **Phase 4b (`OP_INSERT_CHILD`)**: With retained children now in exact final relative order, iterate `i = 0 .. final_len - 1` ascending and emit `OP_INSERT_CHILD(parent, new_child, i)` for each newly created child at index `i`.
+  3. **Step 4b (`OP_INSERT_CHILD`)**: With retained children now in exact final relative order, iterate `i = 0 .. final_len - 1` ascending and emit `OP_INSERT_CHILD(parent, new_child, i)` for each newly created child at index `i`.
 - **Window-Relative `LazyList` v1 (Checked `render-row`, Jump Ordering, Visible-First Budget & Rebased Scroll Surface)**:
   - Fixed `item_h_q4` in `[16, 65536]`, `total_items <= 2^24`, `base_overscan + max_overscan <= 64`, host owns `UIScrollView`/`AlienScrollView` inertia.
   - **O(1) Placeholder + Checked `render-row` Contract**:
@@ -553,7 +554,7 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
     - (b) `(end_idx - first_idx) * item_h_q4 * host_display_scale_q4 <= 2097152 * 256` on **EVERY live `LAZY_LIST`** in the resulting candidate shadow tree (both updated and retained lists).
     - (c) `content_h_q4 * host_display_scale_q4 <= 4194304 * 256` on **EVERY live ordinary `SCROLL_VIEW`** in the candidate shadow tree.
   - If ANY check fails, Pass 1 rejects the patch cleanly (`am_app_abort(token, AM_ABORT_VALIDATION)`, 0 native mutations) and schedules the retained `EV_VIEWPORT(host_display_scale_q4, ..., host_measure_env_gen)` with `AM_EV_FLAG_REQUEST_RESET`.
-    - Core flushes its text cache and recomputes scale/environment-compatible layout and scroll surfaces cleanly (fault-injection tested for display/font-scale changes between Round 1 and Round 2 AND after cache-hit layout prior to Pass 1).
+    - Core flushes its text cache and recomputes scale/environment-compatible layout and scroll surfaces cleanly (fault-injection tested for display/font-scale changes between measurement pass 1 and pass 2 AND after cache-hit layout prior to Pass 1).
 - **Direct Non-Failing Snapshot Recovery (`am_app_emit_recovery_reset`) & Geometry/Environment Change Retention**:
   - Whenever `force_full_reset == true` after a Pass 2 host-reset abort or host-sync mismatch (and a committed tree already exists), recovery leaves `state_nursery[state_active]` and `old_gen[old_active]` **completely untouched** (`state_changed_this_turn = false`, `compacted_this_turn = false`).
   - Clones the self-contained flat snapshot from `tree_snapshot[tree_active]` into equal-sized `tree_snapshot[1 - tree_active]` while deterministically renumbering live nodes `1..N` in pre-order (0-byte size change -> guaranteed to fit).
@@ -853,76 +854,114 @@ Report each stage separately (emit, compile, link, load, first applied patch) on
 
 ---
 
-## 8. Phased Implementation Plan (4 Implementation Phases + Review Gate)
+<a id="8-phased-implementation-plan-4-implementation-phases--review-gate"></a>
+## 8. Implementation Architecture & Verification Gates
 
-All work runs in `<worktree>` (`feat/exp-touch`) with strict contract-first phasing:
+AlienTouch is organized into four contract-first layers verified end-to-end by `tests/touch/run_touch_tests.aln`:
 
-- **Phase 0 (Coordinator - Complete Contract Freeze & Golden Vectors)**:
-  - Commit `ext/touch/core/{am_protocol.h,am_bc_spec.h,am_aot_rt.h,am_mem.h}`, `lib/touch/proto_ids.aln`, and golden valid/invalid `AMBP`/`AMEV`/`AMEF`/`AMMQ`/`AMMR`/`AMST`/`AMBC` vectors.
-  - Golden vectors (tree & LIS): root replacement, dismiss-sheet + destroy-root, main/presentation swap, exhaustive LIS permutations `0..5` + `[A,B,C]->[C,B,A]` + `[C,D,A,B]->[A,B,D,C]` + `[A,B]->[N0,B,N1,A]`.
-  - Golden vectors (wire, limits & verifier): two-record `AMEV` with nonzero `arg4` + embedded-NUL UTF-8 + `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset & over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundary, and AMBC verifier rejection cases.
-- **Phase 1 (Parallel Wave 1 - Reference Engines & Formal Proofs)**:
-  - *Worker 1A*: Pure Alien engine (`lib/touch/{ui,layout,reconcile,codec,app}.aln`).
-  - *Worker 1B*: Core C11 engine (`ext/touch/core/{am_arena.h,am_val.h,am_layout.c,am_reconcile.c,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`).
-  - *Worker 1C*: Formal proofs (`lib/touch/verify_touch.aln` + Lean 4 `0 sorry` & `--verify-native` + negative mutation test).
-  - *Phase 1 Gate*: Kernel differential fuzzing (`layout.aln == am_layout.c`, `reconcile.aln == am_reconcile.c`), nested-reference old-gen compaction + abort-after-compaction + OOM-mid-compaction tests, direct snapshot recovery test, ASan/UBSan clean, Lean 4 `0 sorry` pass.
-- **Phase 2 (Parallel Wave 2 - Shared Frontend, Dual Compilers & Platform Hosts)**:
-  - *Worker 2A*: Checked frontend + dual compilers + dev server (`lib/touch/{fe,bc_emit,aot_c11,dev_server}.aln`).
-  - *Worker 2B*: iOS Host (`ext/touch/ios/{am_ios_reconciler.c,AMUIKitHost.h,AMUIKitHost.m,AMUIKitMockRuntime.c,ios_shims.h,Package.swift,AppDelegate.m}`).
-  - *Worker 2C*: Android Host (`ext/touch/android/{am_jni_bridge.c,AlienViewReconciler.java,AlienTouchHost.java,HeadlessAndroidBackend.java,AndroidPlatformBackend.java,AlienLayoutViewGroup.java,CMakeLists.txt}`).
-  - *Phase 2 Gate*:
-    - 3-way parity (`native_alien == am_vm == aot_c11`, incl. embedded-NUL strings & metered release-AOT infinite-loop / `fib(90)` / acyclic call-amplification tests) and `Mach-O 64-bit arm64` + `ELF 64-bit ARM aarch64` cross-object builds.
-    - Live iOS C-reconciler ASan test (incl. `destroy` inside Pass 2 callback), live Android JVM `-Xcheck:jni` + concurrent-destroy/fault-injection/effect-ack tests, release-build reload-exclusion check, and `qemu-aarch64` check.
-- **Phase 3 (Parallel Wave 3 - Showcase App, Full Test Runner & Benchmarks)**:
-  - *Worker 3A*: `examples/touch/pulse_feed.aln` + `tests/touch/run_touch_tests.aln` (3-way parity, fuzzing under memory cap, negative verifier/reload/codec/IME/commit/epoch tests, hygiene gates).
-  - *Worker 3B*: `bench/touch/` (all perf arms incl. Node N-API C11 boundary proxy + all compile/iteration baselines + reproducible Markdown/JSON report).
-- **Review Gate (Mandatory Independent Adversarial Review & Merge)**:
-  - Read-only Opus, Codex, and Neon code review over the complete prototype diff; resolve every CRITICAL/HIGH/MEDIUM finding, re-verify all gates, rebase onto latest `origin/main`, merge, and push.
+- **Frozen Wire Contracts & Golden Vectors**:
+  - Headers and ID mirror: `ext/touch/core/{am_protocol.h,am_bc_spec.h,am_aot_rt.h,am_mem.h}` and `lib/touch/proto_ids.aln`, backed by valid/invalid golden vectors for `AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, and `AMBC`.
+  - Tree & LIS coverage: root replacement, dismiss-sheet + destroy-root, main/presentation swap, and exhaustive LIS permutations `0..5` (including `[A,B,C]->[C,B,A]`, `[C,D,A,B]->[A,B,D,C]`, and `[A,B]->[N0,B,N1,A]`).
+  - Wire, limit & verifier coverage: two-record `AMEV` with nonzero `arg4`, embedded-NUL UTF-8, `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset and over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundaries, and AMBC verifier rejection cases.
+- **Reference Engines & Formal Proofs**:
+  - Pure Alien reference engine (`lib/touch/{ui,layout,reconcile,codec,app}.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_val.h,am_layout.c,am_reconcile.c,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
+  - Verified by kernel differential fuzzing (`layout.aln == am_layout.c`, `reconcile.aln == am_reconcile.c`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 `0 sorry` proofs with negative mutation tests.
+- **Shared Frontend, Dual Compilers & Platform Hosts**:
+  - Checked frontend, dual compilers, and dev server (`lib/touch/{fe,fe_emit,bc_emit,aot_c11,dev_server}.aln`).
+  - iOS Host (`ext/touch/ios/{am_ios_reconciler.c,AMUIKitHost.h,AMUIKitHost.m,AMUIKitMockRuntime.c,ios_shims.h,Package.swift,AppDelegate.m}`) and Android Host (`ext/touch/android/{am_jni_bridge.c,AlienViewReconciler.java,AlienTouchHost.java,HeadlessAndroidBackend.java,AndroidPlatformBackend.java,AlienLayoutViewGroup.java,CMakeLists.txt}`).
+  - Verified by 3-way parity (`native_alien == am_vm == aot_c11`, including embedded-NUL strings and metered release-AOT infinite-loop / `fib(90)` / acyclic call-amplification tests) plus `Mach-O 64-bit arm64` and `ELF 64-bit ARM aarch64` cross-object builds.
+  - Verified by live iOS C-reconciler ASan (including `destroy` inside Pass 2), live Android JVM `-Xcheck:jni` fault injection, release-build reload exclusion, and `qemu-aarch64`.
+- **Showcase Apps, Full Test Runner & Benchmarks**:
+  - `examples/touch/pulse_feed.aln`, `examples/alienpic/alienpic.aln`, and `tests/touch/run_touch_tests.aln` (3-way parity, memory-capped fuzzing, negative verifier/reload/codec/IME/commit/epoch tests, and hygiene gates).
+  - `bench/touch/` perf suite (including Node N-API C11 boundary proxy and compile/iteration baselines) producing reproducible Markdown and JSON reports.
 
 ---
 
-## 9. Post-Prototype Status & Remaining Roadmap
+## 9. Production Capabilities & Remaining Roadmap
 
-- **Landed since prototype**:
-  - Real Apple Silicon Xcode/UIKit SDK link and iOS 26.2 Simulator 60 FPS certification plus real Android 15 NDK/Gradle APK and Emulator certification with live differential hot reload (`hotReloadDiffWithBytecodeData:` / `hotReloadDiff`, §10).
-  - Direct ARM64 AOT Milestones 1-7 (`lib/touch/aot_arm64*.aln`, `a19168251`): zero-clang Mach-O/ELF64 codegen with bounded leaf inlining, Granlund-Montgomery `SMULH` const div/mod, and 64B `LDP`/`STP` copy loops achieving a **6/6 clean sweep vs Clang C11 `-O2`** on live Apple Silicon M1 (`224.3 KB` iOS dylib, `210.8 KB` Android `.so`).
-  - Direct Wasm32 AOT v3 (`lib/touch/aot_wasm32*.aln`, `1b2bbfc3f`): pure-Alien zero-clang Wasm32 backend with inlined stubs, constant folding, and reachable-call DCE (`12.4 KiB` / `12,702 B` gz9 `alienpic.aot.wasm`, `75.9 KiB` / `77,681 B` total cold PWA shell, live on GitHub Pages `/alienpic/` and `/touch/`).
-  - Wave 3 Core AMEV/insets/deep-link admission (`392532337`), Wave 3 Android View Host (`c2bfa5657`, see [TOUCH-WAVE3.md](TOUCH-WAVE3.md)), smooth compositor/host transitions (`d1f11fde4`), `ALIEN_TOUCH_AOT_ONLY` slab trim (`629 KB` widget slab, `a01c72446`), hardened offline-first sync (`lib/touch/offline_sync.aln`), pure-Alien AlienPic build/install scripts (`0` `.sh`/`.py` remaining), and **101/101 zero-sorry Init-only Lean 4 v4.36.0** theorems (`lib/touch/verify_touch_theorems.lean`, `aeb5e36bd`, covering core protocol/layout/AOT plus Wave 10 `AMDP v1`, `State` structural auto-migration, `AmDevTape` rollback, and incremental hash stability).
-  - Wave 10 In-the-Zone Mobile Iteration Engine (`lib/touch/inc_compile.aln`, `examples/touch/touch_dev_daemon.aln`, `examples/touch/touch_dev_posix.c`, `ext/touch/core/am_reload.c`, `ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java`, [`bench/touch/bench_inc_iteration.aln`](../bench/touch/bench_inc_iteration.aln), [`bench/touch/iteration_scaling_report.json`](../bench/touch/iteration_scaling_report.json)): pure-Alien incremental per-`def` compiler (**0.03 ms** on `AlienPic`, **0.22 ms** at **10k LOC**, **0.46 ms** at **25k LOC** = **186.5x** faster than cold), `AMDP v1` compact delta patches (**104 B-820 B** verified byte-exact by freestanding C11 `am_bc_apply_delta`), zero-poll `inotify`/`kqueue` + persistent `AMDV` TCP push (**0.98 ms** save-to-socket), structural field-name `State` auto-migration (`AM_RELOAD_FLAG_AUTO_MIGRATE`, **0** view resets across `State` schema edits), deterministic 64-turn `AmDevTape` gesture replay, and non-destructive error HUD across iOS, Android, and Web (all compiled out with `0` symbols under `-DALIEN_TOUCH_RELEASE`).
-  - Wave 11 multi-file iteration and end-to-end gesture replay (`a8d59ae82`): `inc-compile-modules` / `inc-update-modules` in `lib/touch/inc_compile.aln` hash each module's source with SHA-256, skip unchanged modules without re-splitting, and reuse the per-`def` cache across edited modules (`14.6 us` median 1-function edit in a 10-module / 30-function app; `State` struct/ADT edits report `INC-MODE-SCHEMA`, body and constant edits `INC-MODE-FAST`). A module that does not end on a top-level form boundary (an open form, string or `|symbol|` that the next file would close) is refused with its own reader error instead of being stitched to the next file. Only the first module may open with a `#!` line, which the reader skips there as in a single source. `touch_dev_daemon --replay` broadcasts `AMDV_KIND_REPLAY_AMBC` (4) with the full AMBC, and every dev host replays its recorded `AmDevTape` against it: iOS (`am_ios_host_tape_*`, `-startGestureTape` / `-hotReloadReplayTapeWithBytecodeData:flags:`), Android (`nativeTape*`, `AlienTouchHost.startGestureTape` / `hotReloadReplayTape`, `AlienDevPushClient.HostListener`) and Web (`am_wasm_tape_*`, `am_wasm_hot_reload_live`, `am_wasm_apply_delta`, installed on the host by `am_web_dev_client.mjs`). Only committed turns are recorded, a trapping replay rolls back to the exact prior frame, and release builds keep `0` tape or reload symbols.
-  - Wave 11 iOS reload polish, 120 Hz physics, consumer primitives, browser Playground & companion bridges (`d087f386c`, `359ab6e17`, `501d6ace0`, `e928862ca`, `4cb2f6985`, [`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json)):
-    - **iOS 26 Reload & Live App Shootout:** `AMUIKitHost.m` `CATransaction` batching + `UIColor`/SF-Symbol caching + property deduplication cut live M1 `104 B AMDP` reload to **2.12 ms cold** / **0.76 ms warm** / **0.12 ms same-theme**; full `AlienPic` Release shootout beats Apple SwiftUI on cold-start TTFF (**156.0 vs 178.1 ms**, `1.14x`), peak RAM (**38.1 vs 49.2 MiB**, `-22.7%`), 240-frame p50 (**0.23 vs 0.75 ms**, `3.34x`), p99 (**3.31 vs 4.42 ms**), and 120 Hz jank (**0.00% vs 0.83%**). On Android 15, AlienTouch beats Native Android SDK on cold-start TTFF (**203 vs 738 ms**, `3.64x`) and peak PSS (**56.1 vs 90.3 MiB**, `-37.9%`).
-    - **120 Hz Interruptible Physics & Hero Engine (`ext/touch/core/am_anim.{h,c}`, `lib/touch/anim.aln`):** freestanding 0-malloc 0-libc `7,192 B` 64-slot engine running analytical under-/critically-/over-damped springs, velocity-preserving retargeting, fling decay, Apple rubber-band overscroll, detent snapping, and `AmHeroRect` transitions in **0.194 us** (1 spring) and **9.99 us** (64 full simultaneous springs = **0.15%** of the 8.33 ms 120 Hz frame budget).
-    - **Consumer Mobile Primitives & A11y (`lib/touch/primitives.aln`, `ext/touch/core/am_primitives.{h,c}`):** virtualized 10K 2D Grid (`O(1)`) & Masonry (`O(log N)`), sticky headers with push-up collision math, rich multiline UTF-8/emoji wrapping, 0-alloc pull-to-refresh/detent-sheet/swipe-row reducers, and VoiceOver/TalkBack/ARIA focus-trap & WCAG/44pt linter (`33/33` Alien-vs-C11 differential parity).
-    - **Live Browser Playground (`examples/alienpic/playground/touch_compiler_wasm.aln`, live on `/playground/`):** stateless GC-safe `ambc_inc_diff` Wasm32 compiler (`262.5 ms` cold -> `3.3 ms` noop / `27.96 ms` 1-fn `176 B AMDP` delta verified byte-exact by `am_wasm_apply_delta`) + in-place `State` auto-migration + `AmDevTape` replay.
-    - **Opt-In Companion Pillar Bridges (`lib/touch/bridges.aln`):** zero-import fail-closed contracts for `touch.bridge.{ml,audio,media,db}.v1` (`0 B` core slab bloat when unimported).
-  - Wave 12 production host physics, Layout Engine v2, Zero-VM AOT packaging, DevTools & **139** public (**147** total) Lean 4 proofs (`e39a5ee34`, `016026df1`, `6b9160824`, `0d0b28a99`, [`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json)):
-    - **Live 120 Hz Host Physics (`AMUIKitHost.{h,m}`, `am_jni_bridge.c`, `AlienTouchHost.java`, `am_wasm_exports.c`, `am_web_anim.mjs`):** `am_anim` wired onto lazy iOS ProMotion `CADisplayLink` (via weak `AMUIKitDisplayLinkProxy`, 0 retain cycles, 0% idle CPU when settled), Android JNI + `AlienTouchHost.tickPhysics`, and Wasm32 `AlienWebPhysics` (`42.8 KB <= 48 KB` gz, exact `12,704 B` stack witness, live on `/playground/`).
-    - **Layout Engine v2 (`ext/touch/core/am_layout_v2.{h,c}`, `lib/touch/layout_v2.aln`):** freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` + scroll-anchor stability, multi-line `flex-wrap` (`NOWRAP`/`WRAP`/`WRAP_REVERSE` + all 6 `align-content` & `justify-content` modes), and exact RTL/Bidi horizontal mirroring & logical insets (**53/53** bit-exact C11-vs-Alien parity vectors + 10,000-item stress).
-    - **Zero-VM Release AOT Packaging & `AMBS v2` Streaming (`am_vm.c`, `ext/touch/core/am_ambp_stream.{h,c}`, `lib/touch/ambp_stream.aln`):** bytecode verifier & VM dispatch dead-stripped under `-DALIEN_TOUCH_AOT_ONLY` across iOS & Android (`0` VM/reload/tape symbols): live M1 iPhone 17 Pro iOS 26 cold-start TTFF drops to **119.5 ms** (**1.49x** faster than SwiftUI `178.1 ms`) and peak RAM to **19.38 MiB** (**-60.6%** vs SwiftUI `49.23 MiB`); real NDK r27b Android 15 ARM64 `.so` drops to **89,752 B** (`87.6 KiB`) runtime / **171,344 B** (`167.3 KiB`) with all 42 `AlienPic` AOT functions retained. Adds fail-closed multi-chunk `AMBS v2` (`CONTINUES`, sticky atomic abort) and compact 16 B/site `O(log N)` AOT source line maps.
-    - **DevTools Visual Inspector (`lib/touch/devtools.aln`, `touch_dev_daemon.aln --inspect`):** zero-import pure-Alien companion emitting self-contained zero-CDN HTML/JS inspector with Widget & `q4` Flexbox overlay, 120 Hz & `am_anim` telemetry, `State AUTO_MIGRATE` diff viewer, interactive 64-turn `AmDevTape` scrubber, and deterministic `.aln` regression exporter (`0 B` release impact).
-    - **Formal Verification (`lib/touch/verify_touch_theorems.lean`):** expanded to **139 public / 147 total** zero-sorry Init-only axiom-audited Lean 4 v4.36.0 theorems (+30 Layout v2 + 8 `AMBS v2`/line-map proofs).
-    - **Layout v2 & `AMBS v2` hardening:** the variable-height window always keeps every visible row (overscan spends only the `AM_MAX_LAZY_ROWS` budget the visible rows leave, and more visible rows fail closed with `AM_ERR_VIEWPORT_ROWS`, as in TOUCH 4.2); `justify-content` hands out the integer remainder exactly like `am_flex_positions`, so `space-between` ends flush; flex inputs are clamped to the TOUCH 4.1 envelope (no signed overflow, negative sizes or wrapped weights); a rejected `AMBS v2` chunk 0 binds no frame state. **60/60** C11-vs-Alien parity vectors, trapping UBSan, Valgrind and ASan+UBSan runs of both C11 units, and **139 public / 147 total** Lean 4 theorems (window coverage, exact remainder, closed-form steps, int64 headroom).
-  - Authenticated AMDV v2 push and reconnect catch-up (`examples/touch/touch_dev_posix.c` `push-hub`): the hub needs a per-session 32-byte key, either fresh from `--key-out KEY` (written mode 0600 for provisioning hosts) or a private provisioned file from `--key KEY`, and `touch_dev_daemon` passes the same flag. Every connection first gets `HELLO` (version 2, session id, hub nonce) and must answer within 2 s with `AUTH`, an HMAC-SHA256 proof of the key, before it takes one of the 16 broadcast slots; at most 16 sockets wait in that state, the oldest giving way. Each later frame carries a 32-byte tag, `HMAC(Kc, counter || header || SHA-256(payload))` under a key bound to both nonces, so a process or app without the key can neither read the stream nor feed a host code or gesture replays: `AlienDevPushClient(port, key, listener)` and the Web dev client (`connectDevClient({ amdvKey })` or `aw-dev-cfg` `amdvKey`) drop the connection on a bad tag or when no frame verifies within 5 s of connecting, so a listener that stalls the handshake cannot hold them off the real hub; until that first verified frame a `HELLO` changes no resume state, and only that frame restarts their reconnect backoff. The hub keeps the newest full AMBC (the daemon seeds epoch 0 with its cold compile and attaches the post-edit image to every `DELTA_AMDP`) and the last 64 frames (8 MiB cap). A reconnecting host sends its session id and last seq; the hub replays the frames it missed in order, or sends the newest image first when the ring no longer reaches back that far, and a `PING` carrying the head seq ends catch-up. Regression coverage: `tests/touch/test_touch_dev_push.c` (hub and daemon end to end, including delta-chain parity with the image a fresh host gets), `tests/touch/test_touch_dev_push_web.mjs`, `tests/touch/AlienDevPushClientLoopCheck.java` (the Android client's own connect loop against stalling and refusing listeners), the JVM live session and the daemon exit paths in `tests/touch/test_touch_cli.aln`.
-  - Wave 13 end-to-end Protocol/Layout v2 wiring, live 60 FPS GIF refresh, streaming DevTools HUD, `--aot-only` release packager, `AlienPic Studio` & **157 public / 165 total** Lean 4 proofs (`d7c9ce209`, `2d35f7e10`, `fc621387c`, `54c091efb`, `d5936f4c2`, [`docs/TOUCH-PROTOCOL-V2-DESIGN.md`](./TOUCH-PROTOCOL-V2-DESIGN.md)):
-    - **End-to-End Layout Engine v2 & `AMBS v2` Host Gate (`am_aot_rt.h`, `am_vm.c`, `am_layout.c`, `am_ambp_stream.{h,c}`, iOS/Android/Web):** zero-growth 8-bit `AmLayoutStyle.layout_flags` (`flex-wrap`, `align-content`, single-pass clamped RTL mirroring with Pass-1 persisted `wrap_line` in `LAux` tail padding) callable from `.aln` apps via 18-arg `make-style` & `pack-layout-flags`; shared freestanding `AmAmbsHostGate` enforcing universal monotonic `(epoch, seq) > max(applied, inflight)` admission, envelope-vs-`AMBP` header binding, and two-phase validate-before-mutate atomicity across iOS, Android, and Web/Wasm32 (`46,168 B <= 48 KiB` release gz, exact `12,704 B` stack witness, AOT-core shrunk to `32,917 B` gz / `75,957 B` cold `AlienPic` shell).
-    - **Live Streaming DevTools HUD, `--aot-only` Release Packager & `touch symbolicate` (`lib/touch/devtools.aln`, `touch_dev_posix.c`, `touch_dev_daemon.aln`, `touch_cli.aln`):** loopback `devtools-http` server (`GET /`, `GET /api/snapshot`, `POST /api/scrub?turn=N`) with live `q4` flexbox SVG overlay and device rewind button, one-command `touch_cli.aln build --release --aot-only` (`0` VM/reload/tape symbols + `app.linemap.tsv`), and `O(log N)` `touch_cli.aln symbolicate`.
-    - **Opt-In Companion Mobile Pillar Showcase (`examples/alienpic/studio/`):** validates all 4 `touch.bridges` descriptors under the 120 Hz budget and wires live `AlienPic Studio` (`AM_EFF_NATIVE` -> `touch.bridge.ml.v1` -> `AM_EV_EFFECT_RESULT`) directly to unmodified `ext/ml_mobile/` AMPK quantization and dot-product kernels (`0 B` core `lib/touch` bloat).
-    - **Multi-Framework Shootout & Formal Verification:** adds matched Jetpack Compose (`bench/touch/comparators/android-compose/AlienPicComposeActivity.kt`) and React Native (`bench/touch/comparators/react-native/AlienPicRNApp.js`) comparators, live zero-VM AOT pinch (`34.14 us` p50 / `51.43 us` p99 vs `132.00 us` V8 JSON-bridge p99) & 64-spring (`5.91 us` p50 / `0.071%` 120 Hz budget) measurements, and expands Lean 4 verification to **157 public / 165 total** Init-only zero-sorry proofs (`min-touch-theorems = 157`).
-  - Wave 14 `AlienPic 2.0` live `AlienDB` + `ADML v1` persistence, 5-backend Layout v2 parity, `AlienPic Studio` v2, end-to-end `AmVarList` & primitives host wiring, CLI `a11y-lint` & **177 public / 185 total** Lean 4 proofs (`343451b82`, `4298cd865`, `eb2a8e8cf`, `21c567182`, [`docs/TOUCH-VARLIST-PRIM-DESIGN.md`](./TOUCH-VARLIST-PRIM-DESIGN.md)):
-    - **5-Backend Layout v2 Dynamic `pack-layout-flags` Parity & Frontend Split (`lib/touch/fe.aln`, `lib/touch/fe_emit.aln`):** extracted `fe-emit-native-alien` into pure `lib/touch/fe_emit.aln` (`fe.aln` shrunk from `1,995 -> 1,686 LOC`) and wired range-checked single-eval dynamic `(pack-layout-flags wrap align-content rtl)` identically across AMBC VM, C11 AOT, Direct Wasm32 AOT, Direct ARM64 AOT, and `fe_emit`; live Apple Silicon M1 Direct ARM64 AOT runs **1.076x** faster than Clang `-O2` (`0.542 us` vs `0.583 us` p50 over 2,000 live LTR/RTL wrap toggles).
-    - **`AlienPic 2.0` Backed by Real `AlienDB` + `ADML v1` WAL & Live Layout v2 (`examples/alienpic/alienpic.aln`, `examples/alienpic/mvc/alienpic_db*.aln`, `examples/alienpic/web/db.mjs`):** wired standalone `AlienPic` across Web PWA (`https://alienlang.github.io/alien/alienpic/`), iOS, and Android to read and persist likes, unlikes, bookmarks, follows, and comments through real `db.store` MVCC tables + `lib/db_mobile/log.aln` salted CRC32C `ADML v1` WAL over `touch.bridge.db.v1` (`145.6 KiB` gz9 lazy `alienpic_db.wasm`, `77.3 KiB <= 85 KiB` cold shell, `6,141 B <= 6 KiB` glue, `20/20` E2E PASS, `IP_HITS=0`, `0 B` core `ext/touch/core/` bloat) alongside a live header `LTR/RTL` toggle and wrapping world filter bar.
-    - **`AlienPic Studio` v2 (`examples/alienpic/studio/`):** packs and validates a real vision (`IMAGE_ENCODE`) AMPK v1 container (`PLAN` + `MEMPLAN` + `TENSORS` via unmodified `lib/ml_mobile/ampk_format.aln` & `ext/ml_mobile/ampk_validate.c` + `ampk_plan.c`, including tampered-`PLAN` fail-closed rejection) and verifies AI-tag persistence & torn-tail crash recovery via `lib/db_mobile/log.aln` (`ADML v1`).
-    - **End-to-End `AmVarList` & `am_primitives` Host Wiring, CLI `a11y-lint` & 177 Lean 4 Proofs:** wired lazy allocate-before-free `AmVarList` (`am_varlist_set_height_anchored`, `am_varlist_window_checked`), envelope/sort-guarded sticky headers, and `pull`/`sheet`/`swipe` gesture reducers across iOS, Android JNI (Java 8 `-Xlint:all -Werror` + Android SHIM clean), and Web/Wasm32 (`48,449 B <= 48 KiB` release gz9, exact `12,704 B` release stack witness, `0 B` slab growth), added 0-release-bloat `touch_cli.aln a11y-lint [--strict]`, verified Wave 14C NDK r27b Android 15 live capture (`0.29 ms` p50 / `1.90 ms` max touch-to-frame across 169 frames, `100%` under 120 Hz budget), and expanded Lean 4 proofs to **177 public / 185 total** Init-only zero-sorry theorems (`min-touch-theorems = 177`).
-- **Remaining roadmap**:
-  - Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, Flutter, and React Native Fabric/Hermes builds.
-  - Core `src/xa_be_a64.aln` `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission and full DWARF/dSYM unwinding integration.
+### Native Backends, Packaging & Platform Certification
+
+- **Live Apple Silicon iOS & Android 15 SDK Certification**:
+  - Real Apple Silicon Xcode/UIKit SDK link and iOS 26.2 Simulator 60 FPS certification, plus real Android 15 NDK/Gradle APK and Emulator certification with live differential hot reload (`hotReloadDiffWithBytecodeData:` / `hotReloadDiff`, §10).
+  - Core AMEV/insets/deep-link admission, Android View Host (see [`TOUCH-WAVE3.md`](TOUCH-WAVE3.md)), smooth compositor/host transitions, hardened offline-first sync (`lib/touch/offline_sync.aln`), and pure-Alien `AlienPic` build/install scripts (zero `.sh`/`.py` wrappers).
+- **Direct ARM64 AOT Backend (`lib/touch/aot_arm64*.aln`)**:
+  - Zero-clang Mach-O/ELF64 codegen with bounded leaf inlining, Granlund-Montgomery `SMULH` const div/mod, and 64B `LDP`/`STP` copy loops.
+  - Beats Clang C11 `-O2` across all 6 benchmarks on live Apple Silicon M1 (`224.3 KB` iOS dylib, `210.8 KB` Android `.so`), and runs **1.076x** faster than Clang `-O2` (`0.542 us` vs `0.583 us` p50) over 2,000 live LTR/RTL wrap toggles.
+- **Direct Wasm32 AOT Backend (`lib/touch/aot_wasm32*.aln`)**:
+  - Pure-Alien zero-clang Wasm32 backend with inlined stubs, constant folding, and reachable-call DCE.
+  - Produces a `12.4 KiB` (`12,702 B`) gz9 `alienpic.aot.wasm` and `75.9 KiB` (`77,681 B`) cold PWA shell, live on GitHub Pages `/alienpic/` and `/touch/`.
+- **Zero-VM Release AOT Packaging & `AMBS v2` Streaming (`am_vm.c`, `ext/touch/core/am_ambp_stream.{h,c}`, `lib/touch/ambp_stream.aln`)**:
+  - Under `-DALIEN_TOUCH_AOT_ONLY` (`629 KB` widget slab trim, `touch_cli.aln build --release --aot-only`), the bytecode verifier, VM dispatch, reload, and tape paths dead-strip completely (`0` VM/reload/tape symbols).
+  - Ships compact 16 B/site `O(log N)` AOT source line maps (`app.linemap.tsv`) and `touch_cli.aln symbolicate`.
+  - **iOS 26 Release (`iPhone 17 Pro` Apple Silicon):** cold-start TTFF is **119.5 ms** (**1.49x** faster than SwiftUI `178.1 ms`); peak RAM is **19.38 MiB** (**-60.6%** vs SwiftUI `49.23 MiB`).
+  - **Android 15 Release (NDK r27b ARM64 `.so`):** **87.6 KiB** (`89,752 B`) runtime core, or **167.3 KiB** (`171,344 B`) with all 42 `AlienPic` AOT functions retained.
+  - **Fail-closed `AMBS v2` Streaming:** supports multi-chunk `CONTINUES` with sticky atomic abort (rejected chunk 0 binds no frame state) across iOS, Android, and Web/Wasm32 ([`docs/TOUCH-PROTOCOL-V2-DESIGN.md`](./TOUCH-PROTOCOL-V2-DESIGN.md)).
+  - **Shared `AmAmbsHostGate`:** enforces monotonic `(epoch, seq) > max(applied, inflight)` admission, envelope-vs-`AMBP` header binding, and validate-before-mutate atomicity.
+
+### Incremental Hot-Reload, Authenticated Push & DevTools
+
+- **Incremental Mobile Iteration Engine (`lib/touch/inc_compile.aln`, `examples/touch/touch_dev_daemon.aln`, `examples/touch/touch_dev_posix.c`, `ext/touch/core/am_reload.c`, `ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java`)**:
+  - Per-`def` pure-Alien incremental compiler ([`bench/touch/bench_inc_iteration.aln`](../bench/touch/bench_inc_iteration.aln), [`bench/touch/iteration_scaling_report.json`](../bench/touch/iteration_scaling_report.json)): **0.03 ms** on `AlienPic`, **0.22 ms** at 10k LOC, and **0.46 ms** at 25k LOC (**186.5x** faster than cold).
+  - Multi-file incremental builds (`inc-compile-modules` / `inc-update-modules`): SHA-256 hashes each module, skips unchanged files, and reuses per-`def` caches (**14.6 us** median 1-function edit in a 10-module / 30-function app).
+  - Mode classification & reader guards: `State` struct/ADT edits report `INC-MODE-SCHEMA`, body/constant edits report `INC-MODE-FAST`, incomplete forms fail closed with the module's own error, and only the first module may start with `#!`.
+  - Compact `AMDP v1` delta patches (**104 B-820 B**, verified byte-exact by freestanding C11 `am_bc_apply_delta`) with zero-poll `inotify`/`kqueue` watch and persistent `AMDV` TCP push (**0.98 ms** save-to-socket).
+  - Structural field-name `State` auto-migration (`AM_RELOAD_FLAG_AUTO_MIGRATE`, zero view resets across `State` edits) and non-destructive error HUD across iOS, Android, and Web (zero symbols under `-DALIEN_TOUCH_RELEASE`).
+- **Deterministic 64-Turn `AmDevTape` Gesture Replay**:
+  - `touch_dev_daemon --replay` broadcasts `AMDV_KIND_REPLAY_AMBC` (4) with the full AMBC, and every dev host replays its recorded tape against it.
+  - Host entrypoints: iOS (`am_ios_host_tape_*`, `-startGestureTape`, `-hotReloadReplayTapeWithBytecodeData:flags:`), Android (`nativeTape*`, `AlienTouchHost.startGestureTape`, `hotReloadReplayTape`, `AlienDevPushClient.HostListener`), and Web (`am_wasm_tape_*`, `am_wasm_hot_reload_live`, `am_wasm_apply_delta` via `am_web_dev_client.mjs`).
+  - Only committed turns are recorded, a trapping replay rolls back cleanly to the exact prior frame, and release builds contain zero tape or reload symbols.
+- **Authenticated `AMDV v2` Push & Reconnect Catch-Up (`examples/touch/touch_dev_posix.c` `push-hub`)**:
+  - Requires a per-session 32-byte key from `--key-out KEY` (mode `0600`) or `--key KEY`, forwarded by `touch_dev_daemon`.
+  - Handshake: connections receive `HELLO` (version 2, session id, hub nonce) and must reply within 2 s with HMAC-SHA256 `AUTH` before entering one of 16 broadcast slots (up to 16 pending sockets, oldest evicted).
+  - Per-frame MAC: every subsequent frame carries a 32-byte tag `HMAC(Kc, counter || header || SHA-256(payload))` bound to both nonces.
+  - Client timeout & resilience: `AlienDevPushClient(port, key, listener)` and the Web client (`connectDevClient({ amdvKey })` / `aw-dev-cfg`) drop connections on a bad tag or if no frame verifies within 5 s; until the first verified frame, `HELLO` mutates no resume state and never resets reconnect backoff.
+  - Catch-up ring: the hub retains the newest full AMBC (seeded at epoch 0 and attached to every `DELTA_AMDP`) plus the last 64 frames (8 MiB cap). Reconnecting hosts send their session id and last seq, receive missed frames in order (or the newest full image first when evicted), and conclude catch-up on a `PING` carrying head seq.
+  - Regression coverage: `tests/touch/test_touch_dev_push.c`, `tests/touch/test_touch_dev_push_web.mjs`, `tests/touch/AlienDevPushClientLoopCheck.java`, and JVM/daemon suites in `tests/touch/test_touch_cli.aln`.
+- **Live Streaming DevTools Visual Inspector (`lib/touch/devtools.aln`, `touch_dev_daemon.aln --inspect`)**:
+  - Zero-import pure-Alien companion emitting a self-contained zero-CDN HTML/JS inspector (`0 B` release impact) over loopback `devtools-http` (`GET /`, `GET /api/snapshot`, `POST /api/scrub?turn=N`).
+  - Displays a live Widget & `q4` Flexbox SVG overlay, 120 Hz & `am_anim` telemetry, `State AUTO_MIGRATE` diff viewer, interactive 64-turn `AmDevTape` scrubber with device rewind, and deterministic `.aln` regression exporter.
+- **Live Browser Playground (`examples/alienpic/playground/touch_compiler_wasm.aln`, live on `/playground/`)**:
+  - Stateless GC-safe `ambc_inc_diff` Wasm32 compiler: `262.5 ms` cold, `3.3 ms` noop, and `27.96 ms` for a 1-function `176 B AMDP` delta verified byte-exact by `am_wasm_apply_delta`, with in-place `State` auto-migration and `AmDevTape` replay.
+
+### 120 Hz Physics, Layout Engine v2, Primitives & `AlienPic` Ecosystem
+
+- **120 Hz Interruptible Physics & Hero Engine (`ext/touch/core/am_anim.{h,c}`, `lib/touch/anim.aln`)**:
+  - Freestanding 0-malloc 0-libc `7,192 B` 64-slot engine supporting analytical under-/critically-/over-damped springs, velocity-preserving retargeting, fling decay, Apple rubber-band overscroll, detent snapping, and `AmHeroRect` transitions.
+  - Throughput: **0.194 us** for 1 spring, and **5.91-9.99 us** for 64 simultaneous springs (**0.071%-0.15%** of the 8.33 ms 120 Hz budget).
+  - Wired onto lazy iOS ProMotion `CADisplayLink` (via weak `AMUIKitDisplayLinkProxy`, zero retain cycles, 0% idle CPU when settled), Android JNI (`AlienTouchHost.tickPhysics`), and Wasm32 `AlienWebPhysics` (exact `12,704 B` stack witness, live on `/playground/`).
+- **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.{h,c}`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
+  - Freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` (`AmVarList`: `am_varlist_set_height_anchored`, `am_varlist_window_checked`) with scroll-anchor stability.
+  - Multi-line `flex-wrap` (`NOWRAP`/`WRAP`/`WRAP_REVERSE` + all 6 `align-content` and `justify-content` modes) and single-pass clamped RTL/Bidi horizontal mirroring & logical insets (`AmLayoutStyle.layout_flags`, `18`-arg `make-style`).
+  - Range-checked dynamic `(pack-layout-flags wrap align-content rtl)` is wired identically across all 5 backends (AMBC VM, C11 AOT, Direct Wasm32 AOT, Direct ARM64 AOT, and `fe_emit`).
+  - Hardened against signed overflow and visible-row drops (`AM_MAX_LAZY_ROWS` / `AM_ERR_VIEWPORT_ROWS` matching §4.2, flush `space-between` remainder): passes **60/60** C11-vs-Alien parity vectors, 10,000-item stress, trapping UBSan, Valgrind, and ASan+UBSan.
+- **Consumer Mobile Primitives, Host Wiring & CLI `a11y-lint` (`lib/touch/primitives.aln`, `ext/touch/core/am_primitives.{h,c}`, [`docs/TOUCH-VARLIST-PRIM-DESIGN.md`](./TOUCH-VARLIST-PRIM-DESIGN.md))**:
+  - Virtualized 10K 2D Grid (`O(1)`) & Masonry (`O(log N)`), envelope/sort-guarded sticky headers with push-up collision math, rich multiline UTF-8/emoji wrapping, and zero-alloc `pull`/`sheet`/`swipe` gesture reducers.
+  - Accessibility: VoiceOver/TalkBack/ARIA focus-trap and WCAG/44pt linter (`33/33` Alien-vs-C11 parity; zero-release-bloat `touch_cli.aln a11y-lint [--strict]`).
+  - Host wiring: iOS, Android JNI (Java 8 `-Xlint:all -Werror` + Android SHIM clean), and Web/Wasm32 (`48,449 B` release gz9, exact `12,704 B` release stack witness, `0 B` slab growth; AOT core `32,917 B` gz).
+- **`AlienPic 2.0` with Live `AlienDB` + `ADML v1` Persistence & `AlienPic Studio` (`examples/alienpic/`)**:
+  - Standalone `AlienPic` across Web PWA (`https://alienlang.github.io/alien/alienpic/`), iOS, and Android persists likes, unlikes, bookmarks, follows, and comments via real `db.store` MVCC tables + `lib/db_mobile/log.aln` salted CRC32C `ADML v1` WAL over `touch.bridge.db.v1`, plus a live header `LTR/RTL` toggle and wrapping world filter bar.
+  - Footprints & tests: `145.6 KiB` gz9 lazy `alienpic_db.wasm`, `77.3 KiB` cold shell, `6,141 B` glue, `20/20` E2E PASS, and `0 B` core `ext/touch/core/` bloat.
+  - Opt-in companion pillar bridges (`lib/touch/bridges.aln`, `touch.bridge.{ml,audio,media,db}.v1`, `0 B` core slab bloat when unimported) drive `examples/alienpic/studio/`.
+  - `AlienPic Studio` packs and validates a vision (`IMAGE_ENCODE`) AMPK v1 container via unmodified `lib/ml_mobile/ampk_format.aln` and `ext/ml_mobile/ampk_{validate,plan}.c` (including tampered-`PLAN` fail-closed rejection) and verifies AI-tag persistence & torn-tail crash recovery via `ADML v1`.
+- **Live App Shootout & Multi-Framework Comparators ([`bench/touch/app_shootout_report.json`](../bench/touch/app_shootout_report.json))**:
+  - **iOS 26 Reload:** `AMUIKitHost.m` `CATransaction` batching + `UIColor`/SF-Symbol caching + property deduplication cut live M1 `104 B AMDP` reload to **2.12 ms cold**, **0.76 ms warm**, and **0.12 ms same-theme**.
+  - **iOS 26 `AlienPic` vs SwiftUI (startup & RAM):** cold-start TTFF **156.0 vs 178.1 ms** (`1.14x`; **119.5 ms** zero-VM AOT) and peak RAM **38.1 vs 49.2 MiB** (`-22.7%`; **19.38 MiB** zero-VM AOT).
+  - **iOS 26 `AlienPic` vs SwiftUI (240-frame runtime):** p50 **0.23 vs 0.75 ms** (`3.34x`), p99 **3.31 vs 4.42 ms**, and 120 Hz jank **0.00% vs 0.83%**.
+  - **Android 15 `AlienPic` vs Native SDK:** cold-start TTFF **203 vs 738 ms** (`3.64x`), peak PSS **56.1 vs 90.3 MiB** (`-37.9%`), and live touch-to-frame **0.29 ms** p50 / **1.90 ms** max across 169 frames (`100%` under the 120 Hz budget).
+  - **Zero-VM AOT Pinch & Comparators:** zero-VM AOT pinch runs in **34.14 us** p50 / **51.43 us** p99 (vs `132.00 us` V8 JSON-bridge p99), alongside matched Jetpack Compose (`bench/touch/comparators/android-compose/AlienPicComposeActivity.kt`) and React Native (`bench/touch/comparators/react-native/AlienPicRNApp.js`) comparators.
+- **Formal Verification (`lib/touch/verify_touch_theorems.lean`)**:
+  - **177 public / 185 total** zero-sorry Init-only axiom-audited Lean 4 v4.36.0 theorems (`min-touch-theorems = 177`), covering core protocol/layout/AOT, `AMDP v1`, `State` auto-migration, `AmDevTape` rollback, Layout v2, `AMBS v2`/line-maps, and `AmVarList`/primitives invariants.
+
+### Remaining Roadmap
+
+- Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, Flutter, and React Native Fabric/Hermes builds.
+- Core `src/xa_be_a64.aln` `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission and full DWARF/dSYM unwinding integration.
 
 ---
 
 ## 10. Live 60 FPS `AlienPic` Showcase & High-FPS Capture Pipeline
 
-The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editorial 10,000-photo journal demonstrates all three stages end-to-end on real Apple Silicon **iPhone 17 Pro (`iOS 26.2`, SF Symbols + `UIVisualEffectView` glass)** and **Android 15 (`SDK 35`, Material 3 bars + VectorDrawables)** targets:
+The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editorial 10,000-photo journal runs end-to-end on real Apple Silicon **iPhone 17 Pro** (`iOS 26.2`, SF Symbols + `UIVisualEffectView` glass) and **Android 15** (`SDK 35`, Material 3 bars + VectorDrawables), demonstrating three stages:
 
 1. Virtualized 10K scroll across 240 bespoke alien photos (`40` per world across 6 alien locations) and 12 dedicated creator portraits in [`examples/alienpic/assets/`](../examples/alienpic/assets/).
 2. GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, and double-tap heart burst animation.
@@ -933,21 +972,28 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 ![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
-- **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.15 ms** (`152.6 us`) p50 touch->frame (`0.60 ms` max), **0.29 ms** (`285.3 us`) p50 10K scroll (`6.33 ms` max), **9.1 ms** (`0.04 ms` inc compile + `0.40 ms` TCP push of `104 B` `AMDP v1` + `8.63 ms` `hotReloadDeltaAmdp`) vs **3.02 s** warm `swiftc` (**333x** faster, zero polling), state preserved (`#13`, `2.4x`, `1285`).
-- **Android 15 (`SDK 35` Emulator, Material 3):** **0.28 ms** (`277.0 us`) p50 touch->frame, **0.45 ms** (`452.5 us`) p50 10K scroll, **1.28 ms** (`0.03 ms` inc compile + `0.32 ms` TCP push of `104 B` `AMDP v1` + `0.93 ms` `applyDeltaAmdp` + `hotReloadLive`) vs **5.91 s** SDK (**4,613x** faster), state preserved (`#13`, `2.4x`, `1285`).
+
+- **iOS 26 (`iPhone 17 Pro` Apple Silicon Simulator, SF Symbols):**
+  - **Touch->frame:** **0.15 ms** (`152.6 us`) p50 (`0.60 ms` max).
+  - **10K scroll:** **0.29 ms** (`285.3 us`) p50 (`6.33 ms` max).
+  - **1-line live reload:** **9.1 ms** (`0.04 ms` inc compile + `0.40 ms` TCP push of `104 B` `AMDP v1` + `8.63 ms` `hotReloadDeltaAmdp`) vs **3.02 s** warm `swiftc` (**333x** faster, zero polling), preserving state (`#13`, `2.4x`, `1285`).
+- **Android 15 (`SDK 35` Emulator, Material 3):**
+  - **Touch->frame:** **0.28 ms** (`277.0 us`) p50.
+  - **10K scroll:** **0.45 ms** (`452.5 us`) p50.
+  - **1-line live reload:** **1.28 ms** (`0.03 ms` inc compile + `0.32 ms` TCP push of `104 B` `AMDP v1` + `0.93 ms` `applyDeltaAmdp` + `hotReloadLive`) vs **5.91 s** SDK (**4,613x** faster), preserving state (`#13`, `2.4x`, `1285`).
 
 <details>
-<summary>Full 60 FPS AlienPic live capture table (iOS 26 & Android 15)</summary>
+<summary>Full 60 FPS AlienPic live capture breakdown (iOS 26 & Android 15)</summary>
 
-- **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols):**
+- **iOS 26 (`iPhone 17 Pro` Apple Silicon Simulator, SF Symbols):**
   - **Touch->Frame (Pinch/Pan/Heart):** **0.15 ms** p50 (`0.60 ms` max, 194 frames)
   - **Fast 10K Scroll:** **0.29 ms** p50 (`6.33 ms` max, 128 frames)
-  - **1-Line Live 104 B AMDP Push vs. Native:** **9.1 ms** (`104 B` `AMDP` TCP push) vs. **3.02 s** warm `swiftc` (**333x**)
+  - **1-Line Live Reload vs. Native:** **9.1 ms** (`104 B` `AMDP` TCP push) vs. **3.02 s** warm `swiftc` (**333x**)
   - **State After Edit:** **Preserved** (`#13`, `2.4x`, `1285`)
 - **Android 15 (`SDK 35` Emulator, Material 3):**
   - **Touch->Frame (Pinch/Pan/Heart):** **0.28 ms** p50 (171 frames)
   - **Fast 10K Scroll:** **0.45 ms** p50 (106 frames)
-  - **1-Line Live 104 B AMDP Push vs. Native:** **1.28 ms** (`104 B` `AMDP` TCP push) vs. **5.91 s** SDK (**4,613x**)
+  - **1-Line Live Reload vs. Native:** **1.28 ms** (`104 B` `AMDP` TCP push) vs. **5.91 s** SDK (**4,613x**)
   - **State After Edit:** **Preserved** (`#13`, `2.4x`, `1285`)
 
 </details>
