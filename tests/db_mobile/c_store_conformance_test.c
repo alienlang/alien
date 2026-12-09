@@ -837,11 +837,19 @@ static int64_t mock_serve_loop(void *ctx) {
                 /* OP-LOAD */
                 mb_bool(&body, true);
             } else if (req_op == 6u) {
-                /* OP-OPEN-END: return writable=true, degraded=false, target_slot=-1 (no manifest rewrite needed in mock) */
+                /* OP-OPEN-END: return writable=true, degraded=false, target_slot=1 with valid ADMN + log-2.adml */
+                uint8_t *m1 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+                make_valid_slot(m1, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u);
+                uint8_t l2[ADM_ADML_HEADER_BYTES];
+                memset(l2, 0x5B, sizeof(l2));
                 mb_list(&body, 8u);
-                mb_bool(&body, true); mb_bool(&body, false); mb_int(&body, -1);
-                mb_bytes(&body, NULL, 0u); mb_str(&body, ""); mb_bytes(&body, NULL, 0u);
+                mb_bool(&body, true); mb_bool(&body, false); mb_int(&body, 1);
+                mb_bytes(&body, m1, ADM_ADMN_SLOT_BYTES); mb_str(&body, "log-2.adml"); mb_bytes(&body, l2, sizeof(l2));
                 mb_list(&body, 0u); mb_int(&body, 0);
+                free(m1);
+            } else if (req_op == 68u) {
+                /* OP-MANIFEST-PUBLISHED */
+                mb_bool(&body, true);
             } else {
                 /* Echo request tag byte into a 48-byte payload so multi-thread test verifies exact reply routing! */
                 uint8_t payload[48];
