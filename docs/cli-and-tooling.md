@@ -1065,7 +1065,7 @@ All major subsystem and formal-verification runners support parallel execution a
 - **`make test-sanitizers`:**
   - **Runner / Behavior:** `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core and the `ext/ml_mobile/` units)
   - **Parallelism & Tier Knobs:** `SAN_STRICT_FLAG=--strict`
-- **`make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract,alienfs,alienboot,alienhal,interlock,os-ui,audio-rt}`):**
+- **`make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract,os-unified-extract,os-capstone,alienfs,aliennet,alienboot,alienhal,os-ui,interlock,audio-rt,ml-mobile}`):**
   - **Runner / Behavior:** Lean 4 formal proof gates (`verify-acr`, `verify-ml`, `verify-domains`, and `verify-os` run in parallel)
   - **Parallelism & Tier Knobs:** `VERIFY_JOBS=16`
 

@@ -24,6 +24,7 @@
   (import path :as path)
   (import sync_doc_tables :as sdt)
   (import sync_doc_lean :as sdl)
+  (import sync_doc_extra :as sde)
 
   ;; ===========================================================================
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
@@ -1249,7 +1250,8 @@
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
+    (append (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil)
+            (sde/sde-check-dup-lines doc-rel lines)))
 
   ;; Pure entry point auditing one Markdown document for prose em dashes, garbled links, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
@@ -1815,7 +1817,9 @@
              (let ((txt (sdh-read-file-fast raw-p)))
                (if (null txt)
                  (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
-                 (sdh-check-doc-verify-toks doc-rel (sdh-doc-visible-text txt) toks nil)))))))))
+                 (let ((vis (sdh-doc-visible-text txt)))
+                   (append (sdh-check-doc-verify-toks doc-rel vis toks nil)
+                           (sde/sde-check-verify-brace-groups doc-rel vis toks)))))))))))
 
   ;; Verifies that every verify-* prerequisite on Makefile verify: is documented in cli-and-tooling and verification-and-security.
   (def sdh-check-verify-targets ((root str)) -> (list str) (!fs-ro !try)
