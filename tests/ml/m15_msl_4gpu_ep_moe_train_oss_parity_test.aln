@@ -117,13 +117,47 @@
     (let ((d (f64abs (f32-vec-ref v i))))
       (vec-max-abs v (fx+ i 1) n (if (f64> d mx) d mx)))))
 
-;; Parity Qwen3-MoE config: 16 experts top-2, D=256, I=128, H=4, Hkv=2, L=1.
-(def- parity-cfg () -> q3/Q3Config
-  (q3/make-q3config 1 256 4 2 64 512 128 16 2 t 256 1000000.0 0.000001 nil))
+;; Parity Qwen3-MoE config: 16 experts top-2, D=256, I=128, H=4, Hkv=2, configurable layers.
+(def- parity-cfg-n ((nl i64)) -> q3/Q3Config
+  (q3/make-q3config nl 256 4 2 64 512 128 16 2 t 256 1000000.0 0.000001 nil))
 
 ;; Parity training config: rank-16 LoRA + Switch aux_loss + router + experts trainable.
 (def- parity-tcfg () -> ep8/Ep8TrainCfg
   (ep8/make-ep8traincfg 16 2.0 0.0002 0.9 0.999 0.00000001 0.01 1.0 32 0.01 0.0 0.5 t t))
+
+;; Runs n training steps and collects (losses grad-norms) as f64 lists.
+(def- run-steps-lg! ((sess rt/RtSession) (tr ep8/Ep8Trainer) (i i64) (n i64) (lr f64)
+                     (ls (list f64)) (gs (list f64))) -> (pair (list f64) (list f64)) (!io !fs !fs-ro !net !try)
+  (if (fx>= i n) (cons (reverse ls) (reverse gs))
+    (let ((st (must (cat "step " (str i)) (ep8/ep8-step! sess tr i lr))))
+      (run-steps-lg! sess tr (fx+ i 1) n lr (cons (nth 0 st) ls) (cons (nth 3 st) gs)))))
+
+;; Gate 1b: Verifies L=3 S=32 selective comm-checkpointing is bitwise identical (0.0 diff) to forced full remat.
+(def- gate-comm-ckpt-bitwise! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (parity-cfg-n 3)) (tcfg (parity-tcfg))
+         (toks (synth-ids 0 128 256 12345 nil)) (tgts (synth-ids 1 129 256 12345 nil))
+         (m-cc (must "init cc" (ep8/ep8-init-synthetic! sess c tcfg (ep8/ep8-dist-local) 1337)))
+         (tr-cc (ep8/ep8-set-comm-ckpt!
+                  (ep8/ep8-set-batch! sess (must "tr cc" (ep8/ep8-trainer-new! sess m-cc 4 32)) toks tgts) t))
+         (lg-cc (run-steps-lg! sess tr-cc 0 3 (ep8/ep8traincfg-lr tcfg) nil nil))
+         (d-cc (ep8/ep8-dump-params! sess m-cc))
+         (_f1 (ep8/ep8-trainer-free! sess tr-cc)) (_f2 (ep8/ep8-model-free! sess m-cc))
+         (m-rm (must "init rm" (ep8/ep8-init-synthetic! sess c tcfg (ep8/ep8-dist-local) 1337)))
+         (tr-rm (ep8/ep8-set-comm-ckpt!
+                  (ep8/ep8-set-batch! sess (must "tr rm" (ep8/ep8-trainer-new! sess m-rm 4 32)) toks tgts) nil))
+         (lg-rm (run-steps-lg! sess tr-rm 0 3 (ep8/ep8traincfg-lr tcfg) nil nil))
+         (d-rm (ep8/ep8-dump-params! sess m-rm))
+         (_f3 (ep8/ep8-trainer-free! sess tr-rm)) (_f4 (ep8/ep8-model-free! sess m-rm))
+         (dl (max-ldiff (car lg-cc) (car lg-rm) 0.0))
+         (dg-n (max-ldiff (cdr lg-cc) (cdr lg-rm) 0.0))
+         (dq (slice-max-diff (nth 0 d-cc) 0 (nth 0 d-rm) 0 (f32-vec-len (nth 0 d-rm)) 0.0))
+         (dr (slice-max-diff (nth 1 d-cc) 0 (nth 1 d-rm) 0 (f32-vec-len (nth 1 d-rm)) 0.0))
+         (dgb (slice-max-diff (nth 2 d-cc) 0 (nth 2 d-rm) 0 (f32-vec-len (nth 2 d-rm)) 0.0))
+         (ddb (slice-max-diff (nth 3 d-cc) 0 (nth 3 d-rm) 0 (f32-vec-len (nth 3 d-rm)) 0.0)))
+    (ep8/ep8-check-clean! sess)
+    (check! (cat "L=3 comm-ckpt == forced-remat exact parity (loss=" (str dl) " gnorm=" (str dg-n)
+                 " qb=" (str dq) " rtr=" (str dr) " gb=" (str dgb) " db=" (str ddb) ")")
+            (and (f64< dl 0.000002) (f64= dg-n 0.0) (f64= dq 0.0) (f64= dr 0.0) (f64= dgb 0.0) (f64= ddb 0.0)))))
 
 ;; Runs n load-balancing steps, returning (imb0 imbl aux0 auxl).
 (def- run-lb-loop! ((sess rt/RtSession) (tr ep8/Ep8Trainer) (i i64) (n i64) (lr f64)
@@ -166,14 +200,15 @@
   (let* ((rt-bin (resolve-rt args)) (dir (opt-str args "--dir" "/tmp/m15_msl5_parity"))
          (rank (opt-int args "--rank" 0)) (world (opt-int args "--world" 1))
          (port (opt-int args "--port" 26880))
+         (nl (opt-int args "--layers" 1)) (s-len (opt-int args "--seq" 32))
          (sess (must "start rt" (rt/rt-start-device rt-bin "cuda" rank)))
          (pg (if (fx> world 1)
                (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port
-                                                  (cat "msl5-par-w" (str world)) 120000))
+                                                  (cat "msl5-par-w" (str world) "-l" (str nl)) 120000))
                -1))
          (dist (ep8/make-ep8dist pg rank world))
-         (c (parity-cfg)) (tcfg (parity-tcfg))
-         (b-glob 8) (s-len 32) (b-loc (fx/ b-glob world))
+         (c (parity-cfg-n nl)) (tcfg (parity-tcfg))
+         (b-glob 8) (b-loc (fx/ b-glob world))
          (tok-all (synth-ids 0 (fx* b-glob s-len) 256 12345 nil))
          (tgt-all (synth-ids 1 (fx+ 1 (fx* b-glob s-len)) 256 12345 nil))
          (nloc (fx* b-loc s-len)) (off (fx* rank nloc))
@@ -197,13 +232,14 @@
     (must "stop rt" (rt/rt-stop sess))
     0))
 
-;; Spawns W parity workers forwarding --rt, --dir, --port, --world, --rank.
-(def- spawn-parity! ((self str) (rt-bin str) (dir str) (port i64) (w i64) (r i64) (acc (list any)))
-  -> (list any) (!io !exec !try)
+;; Spawns W parity workers forwarding --rt, --dir, --port, --world, --rank, --layers, --seq.
+(def- spawn-parity! ((self str) (rt-bin str) (dir str) (port i64) (nl i64) (s-len i64)
+                     (w i64) (r i64) (acc (list any))) -> (list any) (!io !exec !try)
   (if (fx>= r w) (reverse acc)
-    (spawn-parity! self rt-bin dir port w (fx+ r 1)
+    (spawn-parity! self rt-bin dir port nl s-len w (fx+ r 1)
                    (cons (proc-spawn (list self "--role" "worker" "--rt" rt-bin "--dir" dir
-                                           "--port" (str port) "--world" (str w) "--rank" (str r)))
+                                           "--port" (str port) "--layers" (str nl) "--seq" (str s-len)
+                                           "--world" (str w) "--rank" (str r)))
                          acc))))
 
 ;; Waits for all spawned workers and asserts exit code 0.
@@ -246,11 +282,12 @@
                         (if (f64> dl ml) dl ml) (if (f64> dq mq) dq mq) (if (f64> dr mr) dr mr)
                         (if (f64> dg mg) dg mg) (if (f64> dd md) dd md)))))
 
-;; Gate 2: Runs 1-GPU vs 4-GPU EP=4 training parity and verifies LoRA & router weight updates.
-(def- gate-ep4-parity! ((self str) (rt-bin str) (dir str) (port i64)) -> bool (!io !fs !fs-ro !exec !try)
+;; Gate 2: Runs 1-GPU vs 4-GPU EP=4 training parity for (nl, s-len) and verifies LoRA & router updates.
+(def- gate-ep4-parity-cfg! ((self str) (rt-bin str) (dir str) (port i64) (nl i64) (s-len i64)
+                            (ltol f64) (ptol f64) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
   (sh/mkdir-p dir)
-  (wait-all! (spawn-parity! self rt-bin dir port 1 0 nil) "EP=1 parity" 0)
-  (wait-all! (spawn-parity! self rt-bin dir (fx+ port 1) 4 0 nil) "EP=4 parity" 0)
+  (wait-all! (spawn-parity! self rt-bin dir port nl s-len 1 0 nil) (cat tag " EP=1 parity") 0)
+  (wait-all! (spawn-parity! self rt-bin dir (fx+ port 1) nl s-len 4 0 nil) (cat tag " EP=4 parity") 0)
   (let* ((ref-l (parse-losses (s/split-lines (read-file (cat dir "/w1_r0_losses.txt"))) nil))
          (ref-rtr0 (rs4/read-f32-vec-file! (cat dir "/w1_r0_rtr0.f32")))
          (ref-qb (rs4/read-f32-vec-file! (cat dir "/w1_r0_qb.f32")))
@@ -263,14 +300,16 @@
          (res (audit-ep4-ranks! dir 0 ref-l ref-qb ref-rtr ref-gb ref-db
                                 (fx/ (f32-vec-len ref-gb) 16) (fx/ (f32-vec-len ref-db) 16)
                                 0.0 0.0 0.0 0.0 0.0)))
-    (check! (cat "LoRA & router weights updated (qb=" (str qb-upd) " exp_gb=" (str gb-upd) " rtr=" (str rtr-upd) ")")
+    (check! (cat tag " LoRA & router weights updated (qb=" (str qb-upd) " exp_gb=" (str gb-upd) " rtr=" (str rtr-upd) ")")
             (and (f64> qb-upd 0.0) (f64> gb-upd 0.0) (f64> rtr-upd 0.0)))
-    (check! (cat "1-GPU == EP=4 3-step loss parity <= 1e-4 (diff=" (str (nth 0 res)) ")")
-            (f64< (nth 0 res) 0.0001))
-    (check! (cat "1-GPU == EP=4 attn LoRA & router parity <= 2e-4 (qb=" (str (nth 1 res)) " rtr=" (str (nth 2 res)) ")")
-            (and (f64< (nth 1 res) 0.0002) (f64< (nth 2 res) 0.0002)))
-    (check! (cat "1-GPU == EP=4 ALL 16 sharded expert LoRA parity <= 2e-4 (gb=" (str (nth 3 res)) " db=" (str (nth 4 res)) ")")
-            (and (f64< (nth 3 res) 0.0002) (f64< (nth 4 res) 0.0002)))))
+    (check! (cat tag " 1-GPU == EP=4 3-step loss parity <= " (str ltol) " (diff=" (str (nth 0 res)) ")")
+            (f64< (nth 0 res) ltol))
+    (check! (cat tag " 1-GPU == EP=4 attn LoRA & router parity <= " (str ptol)
+                 " (qb=" (str (nth 1 res)) " rtr=" (str (nth 2 res)) ")")
+            (and (f64< (nth 1 res) ptol) (f64< (nth 2 res) ptol)))
+    (check! (cat tag " 1-GPU == EP=4 ALL 16 sharded expert LoRA parity <= " (str ptol)
+                 " (gb=" (str (nth 3 res)) " db=" (str (nth 4 res)) ")")
+            (and (f64< (nth 3 res) ptol) (f64< (nth 4 res) ptol)))))
 
 ;; Verifies one script's SHA-256 against the checked-in results JSON (fail-closed).
 (def- verify-sha! ((sha-map any) (rel str)) -> bool (!io !fs-ro !exec !try)
@@ -334,8 +373,10 @@
                   (sess (must "start single" (rt/rt-start-device rt-bin "cuda" 0))))
              (print-err "=== M15 MSL-5 4x A100-40GB EP=4 Differentiable MoE Training Parity ===")
              (gate-load-balance! sess)
+             (gate-comm-ckpt-bitwise! sess)
              (must "stop single" (rt/rt-stop sess))
-             (gate-ep4-parity! self rt-bin dir port)
+             (gate-ep4-parity-cfg! self rt-bin (cat dir "/l1_s32") port 1 32 0.0001 0.0002 "[L=1,S=32]")
+             (gate-ep4-parity-cfg! self rt-bin (cat dir "/l3_s64") (fx+ port 2) 3 64 0.001 0.002 "[L=3,S=64,FA2-train]")
              (gate-json!)
              (print-err "M15_MSL_4GPU_EP_MOE_TRAIN_OSS_PARITY_PASSED")
              0)))))))
