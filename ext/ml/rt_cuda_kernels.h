@@ -438,9 +438,32 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.awq_mod);
             st->cu.awq_mod = NULL;
         }
+        if (st->cu.nvfp4_aux_stream && st->cu.cuStreamSynchronize) {
+            (void)st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream);
+        }
         if (st->cu.nvfp4_mod) {
             st->cu.cuModuleUnload(st->cu.nvfp4_mod);
             st->cu.nvfp4_mod = NULL;
+        }
+        for (int ni = 0; ni < 2; ++ni) {
+            if (st->cu.nvfp4_deq_done[ni]) {
+                st->cu.cuEventDestroy_v2(st->cu.nvfp4_deq_done[ni]);
+                st->cu.nvfp4_deq_done[ni] = NULL;
+            }
+            if (st->cu.nvfp4_gemm_done[ni]) {
+                st->cu.cuEventDestroy_v2(st->cu.nvfp4_gemm_done[ni]);
+                st->cu.nvfp4_gemm_done[ni] = NULL;
+            }
+            if (st->cu.nvfp4_main_ready[ni]) {
+                st->cu.cuEventDestroy_v2(st->cu.nvfp4_main_ready[ni]);
+                st->cu.nvfp4_main_ready[ni] = NULL;
+            }
+            st->cu.nvfp4_deq_rec[ni] = false;
+            st->cu.nvfp4_gemm_rec[ni] = false;
+        }
+        if (st->cu.nvfp4_aux_stream) {
+            st->cu.cuStreamDestroy_v2(st->cu.nvfp4_aux_stream);
+            st->cu.nvfp4_aux_stream = NULL;
         }
         if (st->cu.grammar_mod) {
             st->cu.cuModuleUnload(st->cu.grammar_mod);
@@ -607,6 +630,14 @@ static bool rt_cu_pool_join(RtState *st) {
     if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
         st->poisoned = true;
         return false;
+    }
+    if (st->cu.nvfp4_aux_stream) {
+        if (st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return false;
+        }
+        st->cu.nvfp4_deq_rec[0] = false;
+        st->cu.nvfp4_deq_rec[1] = false;
     }
     if (!rt_streams_sync_local(st)) return false;
     rt_streams_free_parked(st);
@@ -793,6 +824,16 @@ static void rt_cu_pool_cap_from_env(RtState *st) {
 
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (ptr == 0) return;
+    if (!st->cu.is_capturing && st->cu.nvfp4_aux_stream &&
+        (st->cu.nvfp4_deq_rec[0] || st->cu.nvfp4_deq_rec[1])) {
+        if (st->cu.cuStreamSynchronize &&
+            st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream) == CUDA_SUCCESS) {
+            st->cu.nvfp4_deq_rec[0] = false;
+            st->cu.nvfp4_deq_rec[1] = false;
+        } else {
+            st->poisoned = true;
+        }
+    }
     if (rt_cgraph_park_free(st, ptr, alloc_bytes)) return;
     /* CR11-W5: a block larger than the whole idle cap is never parked. It goes back to the driver only
      * once rt_cu_pool_join proved no async replay or adopted caller stream can still touch it; a failed
