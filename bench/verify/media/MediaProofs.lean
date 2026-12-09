@@ -2,12 +2,18 @@ import MediaExtracted
 
 /-
   Formal safety and correctness proofs directly over shipped mobile-media geometry
-  and predictor code extracted by `alien-lean` from `lib/png_geom.aln`
-  (design `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` Section 8.2, obligations P1-P3):
+  and predictor code extracted by `alien-lean` from `lib/png_geom.aln` and
+  `lib/media_geom.aln` (design `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` Section 8.2
+  and `docs/ALIEN-MOBILE-MEDIA-W5-ADDENDUM.md` Section 8, obligations P1-P8):
     - P1: PNG filtered scanline byte count (`png-expected-bytes`, plain + Adam7 + error cases)
     - P2: Adam7 pass partition, coordinate round-trip, contiguous scatter bounds,
           strided row-step equivalence, and disjoint pixel-span injectivity
     - P3: Branchless compare-and-select Paeth predictor equivalence to ISO/IEC 15948
+    - P4: Packed raster (`check-dims-code`/`check-dims-bytes`) and planar frame (`check-frame-dims`) bounds
+    - P5: Bilinear and exact-overlap area resampling taps, weights, overlap sums, and accumulators
+    - P6: Frame plane byte-span bounds and interval disjointness
+    - P7: Alien Q14 reference YUV -> RGB (BT.601/BT.709 x limited/full) within 1 of exact clamped rational ITU specs
+    - P8: 3D tetrahedral LUT positions, weights, identity exactness, unclipped affine bound, and premultiply
 -/
 
 set_option maxRecDepth 4096
@@ -1098,6 +1104,2184 @@ theorem p3_paeth_col0_up (b : Int) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :
     · omega
 
 -- ===========================================================================
+-- Private Init-only arithmetic helpers for P4-P8
+-- ===========================================================================
+
+private theorem wrap_bounds (x : Int) :
+    -1152921504606846976 ≤ aFxWrap x ∧ aFxWrap x < 1152921504606846976 := by
+  unfold aFxWrap aFxHalf aFxModVal
+  dsimp only
+  have hm0 : 0 ≤ x.emod 2305843009213693952 := Int.emod_nonneg x (by decide)
+  have hm1 : x.emod 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos x (by decide)
+  split <;> omega
+
+private theorem mul_le_prod {a b A B : Int} (ha0 : 0 ≤ a) (ha1 : a ≤ A)
+    (hb0 : 0 ≤ b) (hb1 : b ≤ B) : a * b ≤ A * B := by
+  have h1 : a * b ≤ A * b := Int.mul_le_mul_of_nonneg_right ha1 hb0
+  have h2 : A * b ≤ A * B := Int.mul_le_mul_of_nonneg_left hb1 (by omega)
+  omega
+
+private theorem mul_le_cancel_pos {a b d : Int} (hd : 0 < d) (h : d * a ≤ d * b) : a ≤ b := by
+  by_cases hle : a ≤ b
+  · exact hle
+  · have hlt : b < a := by omega
+    have hmul : d * b < d * a := Int.mul_lt_mul_of_pos_left hlt hd
+    omega
+
+private theorem mul_lt_cancel_pos {a b d : Int} (hd : 0 < d) (h : d * a < d * b) : a < b := by
+  by_cases hlt : a < b
+  · exact hlt
+  · have hle : b ≤ a := by omega
+    have hmul : d * b ≤ d * a := Int.mul_le_mul_of_nonneg_left hle (by omega)
+    omega
+
+private theorem div_id (a b : Int) (ha0 : 0 ≤ a) (ha1 : a < 1152921504606846976)
+    (hb0 : 1 ≤ b) (hb1 : b < 1152921504606846976) :
+    aFxDivInt a b = a / b := by
+  unfold aFxDivInt
+  rw [wrap_id b (by omega) hb1, wrap_id a (by omega) ha1]
+  have hne : (b == 0) = false := by
+    cases h : (b == 0)
+    · rfl
+    · simp only [beq_iff_eq] at h; omega
+  simp only [hne, Bool.false_eq_true, ite_false]
+  rw [Int.fdiv_eq_ediv_of_nonneg a (by omega)]
+  have q0 : 0 ≤ a / b := Int.ediv_nonneg ha0 (by omega)
+  have q1 : a / b ≤ a := Int.ediv_le_self b ha0
+  exact wrap_id (a / b) (by omega) (by omega)
+
+private theorem shr_signed_id (x k d : Int) (h0 : -1152921504606846976 ≤ x)
+    (h1 : x < 1152921504606846976) (hk0 : 0 ≤ k) (hk1 : k < 64)
+    (hd : (2 : Int) ^ k.toNat = d) (hd0 : 1 ≤ d) :
+    aFxShrInt x k = x / d := by
+  unfold aFxShrInt
+  rw [wrap_id k (by omega) (by omega), wrap_id x h0 h1]
+  have e : Int.emod k 64 = k := Int.emod_eq_of_lt hk0 hk1
+  rw [e]
+  dsimp only
+  rw [hd, Int.fdiv_eq_ediv_of_nonneg x (by omega)]
+  have hmul := Int.mul_ediv_add_emod x d
+  have hm0 : 0 ≤ x % d := Int.emod_nonneg x (by omega)
+  have hm1 : x % d < d := Int.emod_lt_of_pos x (by omega)
+  have hlo1 : d * (-1152921504606846976) ≤ d * (x / d) := by
+    have hdiff : (-1152921504606846975 : Int) * (d - 1) ≤ 0 :=
+      Int.mul_nonpos_of_nonpos_of_nonneg (by decide) (by omega)
+    have hexp : (-1152921504606846975 : Int) * (d - 1) = (-1152921504606846976) * d + d - ((-1152921504606846976) * 1 + 1) := by
+      rw [Int.mul_sub]; omega
+    have hcomm : d * (-1152921504606846976) = (-1152921504606846976) * d := Int.mul_comm _ _
+    omega
+  have hhi1 : d * (x / d) < d * 1152921504606846976 := by
+    have h1' : (1152921504606846976 : Int) * 1 ≤ 1152921504606846976 * d :=
+      Int.mul_le_mul_of_nonneg_left hd0 (by decide)
+    have hcomm : d * 1152921504606846976 = 1152921504606846976 * d := Int.mul_comm _ _
+    omega
+  have hlo : -1152921504606846976 ≤ x / d := mul_le_cancel_pos (by omega) hlo1
+  have hhi : x / d < 1152921504606846976 := mul_lt_cancel_pos (by omega) hhi1
+  exact wrap_id (x / d) hlo hhi
+
+private theorem shl8_id (a : Int) (ha0 : 0 ≤ a) (ha1 : a < 4503599627370496) :
+    aFxShlInt a 8 = a * 256 := by
+  unfold aFxShlInt
+  rw [wrap_c 8]
+  have es : (Int.emod 8 64).toNat = 8 := by decide
+  rw [es]
+  dsimp only
+  have hm : Int.emod a aFxModVal = a := Int.emod_eq_of_lt ha0 (by unfold aFxModVal; omega)
+  rw [hm]
+  have hsh : Int.ofNat (a.toNat <<< 8) = a * 256 := by
+    rw [Nat.shiftLeft_eq]
+    have h28 : (2 ^ 8 : Nat) = 256 := by decide
+    rw [h28]
+    have hmul : Int.ofNat (a.toNat * 256) = Int.ofNat a.toNat * Int.ofNat 256 := rfl
+    have htn : Int.ofNat a.toNat = a := Int.toNat_of_nonneg ha0
+    rw [hmul, htn]; rfl
+  rw [hsh]
+  exact wrap_id (a * 256) (by omega) (by omega)
+
+private theorem min2_eq (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb1 : -1152921504606846976 ≤ b) (hb2 : b < 1152921504606846976) :
+    media_geom_min2_typed a b = if a < b then a else b := by
+  unfold media_geom_min2_typed
+  rw [wrap_id a ha1 ha2, wrap_id b hb1 hb2]
+  by_cases h : a < b <;> simp only [h, dite_true, dite_false, ite_true, ite_false]
+
+private theorem max2_eq (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb1 : -1152921504606846976 ≤ b) (hb2 : b < 1152921504606846976) :
+    media_geom_max2_typed a b = if a > b then a else b := by
+  unfold media_geom_max2_typed
+  rw [wrap_id a ha1 ha2, wrap_id b hb1 hb2]
+  by_cases h : a > b <;> simp only [h, dite_true, dite_false, ite_true, ite_false]
+
+private theorem clamp_u8_eq (x : Int) (h1 : -1152921504606846976 ≤ x) (h2 : x < 1152921504606846976) :
+    media_geom_clamp_u8_typed x = if x < 0 then 0 else if x > 255 then 255 else x := by
+  unfold media_geom_clamp_u8_typed
+  rw [wrap_id x h1 h2, wrap_c 0, wrap_c 255]
+  by_cases hlt : x < 0
+  · simp only [hlt, dite_true, ite_true]
+  · simp only [hlt, dite_false, ite_false]
+    by_cases hgt : x > 255 <;> simp only [hgt, dite_true, dite_false, ite_true, ite_false]
+
+-- ===========================================================================
+-- P4: Packed raster and planar frame dimension guards
+-- ===========================================================================
+
+/-- P4 packed raster dimension check: `check-dims-code >= 0` iff all dimension, channel, depth,
+pixel, and byte constraints hold (against caps clamped to hard ceilings), and on acceptance it
+equals `w * h * (ch * (depth / 8))` with zero 61-bit wrap. -/
+theorem p4_check_dims_code_ok_iff (w h ch depth max_w max_h max_px max_bytes : Int)
+    (hw1 : -1152921504606846976 ≤ w) (hw2 : w < 1152921504606846976)
+    (hh1 : -1152921504606846976 ≤ h) (hh2 : h < 1152921504606846976)
+    (hc1 : -1152921504606846976 ≤ ch) (hc2 : ch < 1152921504606846976)
+    (hd1 : -1152921504606846976 ≤ depth) (hd2 : depth < 1152921504606846976)
+    (hmw1 : -1152921504606846976 ≤ max_w) (hmw2 : max_w < 1152921504606846976)
+    (hmh1 : -1152921504606846976 ≤ max_h) (hmh2 : max_h < 1152921504606846976)
+    (hmp1 : -1152921504606846976 ≤ max_px) (hmp2 : max_px < 1152921504606846976)
+    (hmb1 : -1152921504606846976 ≤ max_bytes) (hmb2 : max_bytes < 1152921504606846976) :
+    let cw := if max_w < 1048576 then max_w else 1048576
+    let chl := if max_h < 1048576 then max_h else 1048576
+    let cpx := if max_px < 1073741824 then max_px else 1073741824
+    let cb := if max_bytes < 8589934592 then max_bytes else 8589934592
+    let ok := 1 ≤ w ∧ w ≤ cw ∧ 1 ≤ h ∧ h ≤ chl ∧ 1 ≤ ch ∧ ch ≤ 4 ∧
+      (depth = 8 ∨ depth = 16) ∧ w * h ≤ cpx ∧ w * h * (ch * (depth / 8)) ≤ cb
+    (media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes ≥ 0 ↔ ok) ∧
+    (ok → media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes =
+      w * h * (ch * (depth / 8))) := by
+  dsimp only
+  unfold media_geom_check_dims_code_typed
+  simp only [media_geom_max_dim_cap_typed, media_geom_max_px_cap_typed, media_geom_max_byte_cap_typed,
+    min2_eq max_w 1048576 hmw1 hmw2 (by decide) (by decide),
+    min2_eq max_h 1048576 hmh1 hmh2 (by decide) (by decide),
+    min2_eq max_px 1073741824 hmp1 hmp2 (by decide) (by decide),
+    min2_eq max_bytes 8589934592 hmb1 hmb2 (by decide) (by decide)]
+  have hcw1 : -1152921504606846976 ≤ (if max_w < 1048576 then max_w else 1048576) := by split <;> omega
+  have hcw2 : (if max_w < 1048576 then max_w else 1048576) ≤ 1048576 := by split <;> omega
+  have hchl1 : -1152921504606846976 ≤ (if max_h < 1048576 then max_h else 1048576) := by split <;> omega
+  have hchl2 : (if max_h < 1048576 then max_h else 1048576) ≤ 1048576 := by split <;> omega
+  have hcpx1 : -1152921504606846976 ≤ (if max_px < 1073741824 then max_px else 1073741824) := by split <;> omega
+  have hcpx2 : (if max_px < 1073741824 then max_px else 1073741824) ≤ 1073741824 := by split <;> omega
+  have hcb1 : -1152921504606846976 ≤ (if max_bytes < 8589934592 then max_bytes else 8589934592) := by split <;> omega
+  have hcb2 : (if max_bytes < 8589934592 then max_bytes else 8589934592) ≤ 8589934592 := by split <;> omega
+  revert hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2 hcb1 hcb2
+  generalize (if max_w < 1048576 then max_w else 1048576) = cw'
+  generalize (if max_h < 1048576 then max_h else 1048576) = chl'
+  generalize (if max_px < 1073741824 then max_px else 1073741824) = cpx'
+  generalize (if max_bytes < 8589934592 then max_bytes else 8589934592) = cb'
+  intro hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2 hcb1 hcb2
+  simp only [wrap_id w hw1 hw2, wrap_id h hh1 hh2, wrap_id ch hc1 hc2, wrap_id depth hd1 hd2,
+      wrap_id cw' hcw1 (by omega), wrap_id chl' hchl1 (by omega),
+      wrap_c 0, wrap_c 1, wrap_c 4, wrap_c 8, wrap_c 16]
+  by_cases h1 : w ≤ 0 ∨ h ≤ 0
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = true := by
+      rcases h1 with h1 | h1 <;> simp [h1]
+    simp only [hb, dite_true]; constructor <;> omega
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = false := by
+      have : ¬(w ≤ 0) ∧ ¬(h ≤ 0) := by omega
+      simp [this.1, this.2]
+    simp only [hb, Bool.false_eq_true, dite_false]
+    by_cases h2 : ch < 1 ∨ ch > 4
+    · have hb2 : (decide (ch < 1) || decide (ch > 4)) = true := by
+        rcases h2 with h2 | h2 <;> simp [h2]
+      simp only [hb2, dite_true]; constructor <;> omega
+    · have hb2 : (decide (ch < 1) || decide (ch > 4)) = false := by
+        have : ¬(ch < 1) ∧ ¬(ch > 4) := by omega
+        simp [this.1, this.2]
+      simp only [hb2, Bool.false_eq_true, dite_false]
+      by_cases h3 : depth ≠ 8 ∧ depth ≠ 16
+      · have hb3 : ((!decide (depth = 8)) && (!decide (depth = 16))) = true := by
+          simp [h3.1, h3.2]
+        simp only [hb3, dite_true]; constructor <;> omega
+      · have hd816 : depth = 8 ∨ depth = 16 := by omega
+        have hb3 : ((!decide (depth = 8)) && (!decide (depth = 16))) = false := by
+          rcases hd816 with h8 | h16
+          · simp [h8]
+          · simp [h16]
+        simp only [hb3, Bool.false_eq_true, dite_false]
+        by_cases h4 : w > cw'
+        · simp only [h4, dite_true]; constructor <;> omega
+        · simp only [h4, dite_false]
+          by_cases h5 : h > chl'
+          · simp only [h5, dite_true]; constructor <;> omega
+          · simp only [h5, dite_false]
+            have hpx_lo : 1 ≤ w * h := by
+              have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ w) (by decide) (by omega : 1 ≤ h)
+              omega
+            have hpx_hi : w * h ≤ 1048576 * 1048576 :=
+              mul_le_prod (by omega) (by omega) (by omega) (by omega)
+            simp only [mul_id w h hw1 hw2 hh1 hh2 (by omega) (by omega),
+                wrap_id (w * h) (by omega) (by omega), wrap_id cpx' hcpx1 (by omega)]
+            by_cases h6 : w * h > cpx'
+            · simp only [h6, dite_true]; constructor <;> omega
+            · simp only [h6, dite_false]
+              have hsh : aFxShrInt depth 3 = depth / 8 := shr3_id depth (by omega) (by omega)
+              have hbpp_lo : 1 ≤ ch * (depth / 8) := by rcases hd816 with rfl | rfl <;> omega
+              have hbpp_hi : ch * (depth / 8) ≤ 8 := by rcases hd816 with rfl | rfl <;> omega
+              have htot_lo : 1 ≤ w * h * (ch * (depth / 8)) := by
+                have := mul_le_prod (by decide : (0 : Int) ≤ 1) hpx_lo (by decide) hbpp_lo
+                omega
+              have htot_hi : w * h * (ch * (depth / 8)) ≤ 1073741824 * 8 :=
+                mul_le_prod (by omega) (by omega) (by omega) hbpp_hi
+              simp only [hsh,
+                  mul_id ch (depth / 8) hc1 hc2 (by omega) (by omega) (by omega) (by omega),
+                  mul_id (w * h) (ch * (depth / 8)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+                  wrap_id (w * h * (ch * (depth / 8))) (by omega) (by omega), wrap_id cb' hcb1 (by omega)]
+              by_cases h7 : w * h * (ch * (depth / 8)) > cb'
+              · simp only [h7, dite_true]; constructor <;> omega
+              · simp only [h7, dite_false]
+                constructor
+                · constructor
+                  · intro _; exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, hd816, by omega, by omega⟩
+                  · intro _; omega
+                · intro _; trivial
+
+/-- Independent 7-way ordered decision tree specifying `check-dims-code` exact error precedence (-1..-7). -/
+def checkDimsSpec (w h ch depth max_w max_h max_px max_bytes : Int) : Int :=
+  let cw := if max_w < 1048576 then max_w else 1048576
+  let chl := if max_h < 1048576 then max_h else 1048576
+  let cpx := if max_px < 1073741824 then max_px else 1073741824
+  let cb := if max_bytes < 8589934592 then max_bytes else 8589934592
+  if w ≤ 0 ∨ h ≤ 0 then -1
+  else if ch < 1 ∨ ch > 4 then -2
+  else if depth ≠ 8 ∧ depth ≠ 16 then -3
+  else if w > cw then -4
+  else if h > chl then -5
+  else if w * h > cpx then -6
+  else if w * h * (ch * (depth / 8)) > cb then -7
+  else w * h * (ch * (depth / 8))
+
+/-- P4 exact 7-way error precedence: `check-dims-code` equals the independent ordered decision tree
+`checkDimsSpec` on every 61-bit input, freezing exact error codes `-1..-7` and accepted byte count. -/
+theorem p4_check_dims_code_exact (w h ch depth max_w max_h max_px max_bytes : Int)
+    (hw1 : -1152921504606846976 ≤ w) (hw2 : w < 1152921504606846976)
+    (hh1 : -1152921504606846976 ≤ h) (hh2 : h < 1152921504606846976)
+    (hc1 : -1152921504606846976 ≤ ch) (hc2 : ch < 1152921504606846976)
+    (hd1 : -1152921504606846976 ≤ depth) (hd2 : depth < 1152921504606846976)
+    (hmw1 : -1152921504606846976 ≤ max_w) (hmw2 : max_w < 1152921504606846976)
+    (hmh1 : -1152921504606846976 ≤ max_h) (hmh2 : max_h < 1152921504606846976)
+    (hmp1 : -1152921504606846976 ≤ max_px) (hmp2 : max_px < 1152921504606846976)
+    (hmb1 : -1152921504606846976 ≤ max_bytes) (hmb2 : max_bytes < 1152921504606846976) :
+    media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes =
+      checkDimsSpec w h ch depth max_w max_h max_px max_bytes := by
+  unfold media_geom_check_dims_code_typed checkDimsSpec
+  simp only [media_geom_max_dim_cap_typed, media_geom_max_px_cap_typed, media_geom_max_byte_cap_typed,
+    min2_eq max_w 1048576 hmw1 hmw2 (by decide) (by decide),
+    min2_eq max_h 1048576 hmh1 hmh2 (by decide) (by decide),
+    min2_eq max_px 1073741824 hmp1 hmp2 (by decide) (by decide),
+    min2_eq max_bytes 8589934592 hmb1 hmb2 (by decide) (by decide)]
+  have hcw1 : -1152921504606846976 ≤ (if max_w < 1048576 then max_w else 1048576) := by split <;> omega
+  have hcw2 : (if max_w < 1048576 then max_w else 1048576) ≤ 1048576 := by split <;> omega
+  have hchl1 : -1152921504606846976 ≤ (if max_h < 1048576 then max_h else 1048576) := by split <;> omega
+  have hchl2 : (if max_h < 1048576 then max_h else 1048576) ≤ 1048576 := by split <;> omega
+  have hcpx1 : -1152921504606846976 ≤ (if max_px < 1073741824 then max_px else 1073741824) := by split <;> omega
+  have hcpx2 : (if max_px < 1073741824 then max_px else 1073741824) ≤ 1073741824 := by split <;> omega
+  have hcb1 : -1152921504606846976 ≤ (if max_bytes < 8589934592 then max_bytes else 8589934592) := by split <;> omega
+  have hcb2 : (if max_bytes < 8589934592 then max_bytes else 8589934592) ≤ 8589934592 := by split <;> omega
+  revert hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2 hcb1 hcb2
+  generalize (if max_w < 1048576 then max_w else 1048576) = cw'
+  generalize (if max_h < 1048576 then max_h else 1048576) = chl'
+  generalize (if max_px < 1073741824 then max_px else 1073741824) = cpx'
+  generalize (if max_bytes < 8589934592 then max_bytes else 8589934592) = cb'
+  intro hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2 hcb1 hcb2
+  simp only [wrap_id w hw1 hw2, wrap_id h hh1 hh2, wrap_id ch hc1 hc2, wrap_id depth hd1 hd2,
+      wrap_id cw' hcw1 (by omega), wrap_id chl' hchl1 (by omega),
+      wrap_c 0, wrap_c 1, wrap_c 4, wrap_c 8, wrap_c 16]
+  by_cases h1 : w ≤ 0 ∨ h ≤ 0
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = true := by rcases h1 with h1 | h1 <;> simp [h1]
+    simp only [h1, hb, dite_true, ite_true]
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = false := by
+      have : ¬(w ≤ 0) ∧ ¬(h ≤ 0) := by omega
+      simp [this.1, this.2]
+    simp only [h1, hb, Bool.false_eq_true, dite_false, ite_false]
+    by_cases h2 : ch < 1 ∨ ch > 4
+    · have hb2 : (decide (ch < 1) || decide (ch > 4)) = true := by rcases h2 with h2 | h2 <;> simp [h2]
+      simp only [h2, hb2, dite_true, ite_true]
+    · have hb2 : (decide (ch < 1) || decide (ch > 4)) = false := by
+        have : ¬(ch < 1) ∧ ¬(ch > 4) := by omega
+        simp [this.1, this.2]
+      simp only [h2, hb2, Bool.false_eq_true, dite_false, ite_false]
+      by_cases h3 : depth ≠ 8 ∧ depth ≠ 16
+      · have hb3 : ((!decide (depth = 8)) && (!decide (depth = 16))) = true := by simp [h3.1, h3.2]
+        rw [hb3]; simp only [dite_true]; split
+        · rfl
+        · contradiction
+      · have hd816 : depth = 8 ∨ depth = 16 := by omega
+        have hb3 : ((!decide (depth = 8)) && (!decide (depth = 16))) = false := by
+          rcases hd816 with h8 | h16
+          · simp [h8]
+          · simp [h16]
+        rw [hb3]; simp only [Bool.false_eq_true, dite_false, h3, ite_false]
+        by_cases h4 : w > cw'
+        · simp only [h4, dite_true, ite_true]
+        · simp only [h4, dite_false, ite_false]
+          by_cases h5 : h > chl'
+          · simp only [h5, dite_true, ite_true]
+          · simp only [h5, dite_false, ite_false]
+            have hpx_lo : 1 ≤ w * h := by
+              have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ w) (by decide) (by omega : 1 ≤ h)
+              omega
+            have hpx_hi : w * h ≤ 1048576 * 1048576 :=
+              mul_le_prod (by omega) (by omega) (by omega) (by omega)
+            simp only [mul_id w h hw1 hw2 hh1 hh2 (by omega) (by omega),
+                wrap_id (w * h) (by omega) (by omega), wrap_id cpx' hcpx1 (by omega)]
+            by_cases h6 : w * h > cpx'
+            · simp only [h6, dite_true, ite_true]
+            · simp only [h6, dite_false, ite_false]
+              have hsh : aFxShrInt depth 3 = depth / 8 := shr3_id depth (by omega) (by omega)
+              have hbpp_lo : 1 ≤ ch * (depth / 8) := by rcases hd816 with rfl | rfl <;> omega
+              have hbpp_hi : ch * (depth / 8) ≤ 8 := by rcases hd816 with rfl | rfl <;> omega
+              have htot_lo : 1 ≤ w * h * (ch * (depth / 8)) := by
+                have := mul_le_prod (by decide : (0 : Int) ≤ 1) hpx_lo (by decide) hbpp_lo
+                omega
+              have htot_hi : w * h * (ch * (depth / 8)) ≤ 1073741824 * 8 :=
+                mul_le_prod (by omega) (by omega) (by omega) hbpp_hi
+              simp only [hsh,
+                  mul_id ch (depth / 8) hc1 hc2 (by omega) (by omega) (by omega) (by omega),
+                  mul_id (w * h) (ch * (depth / 8)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+                  wrap_id (w * h * (ch * (depth / 8))) (by omega) (by omega), wrap_id cb' hcb1 (by omega)]
+              by_cases h7 : w * h * (ch * (depth / 8)) > cb' <;> simp only [h7, dite_true, dite_false, ite_true, ite_false]
+
+/-- P4 `check-dims-bytes`: returns exact byte count `>= 0` when valid, or `-1` on any rejection. -/
+theorem p4_check_dims_bytes_spec (w h ch depth max_w max_h max_px max_bytes : Int)
+    (hw1 : -1152921504606846976 ≤ w) (hw2 : w < 1152921504606846976)
+    (hh1 : -1152921504606846976 ≤ h) (hh2 : h < 1152921504606846976)
+    (hc1 : -1152921504606846976 ≤ ch) (hc2 : ch < 1152921504606846976)
+    (hd1 : -1152921504606846976 ≤ depth) (hd2 : depth < 1152921504606846976)
+    (hmw1 : -1152921504606846976 ≤ max_w) (hmw2 : max_w < 1152921504606846976)
+    (hmh1 : -1152921504606846976 ≤ max_h) (hmh2 : max_h < 1152921504606846976)
+    (hmp1 : -1152921504606846976 ≤ max_px) (hmp2 : max_px < 1152921504606846976)
+    (hmb1 : -1152921504606846976 ≤ max_bytes) (hmb2 : max_bytes < 1152921504606846976) :
+    let rc := media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes
+    media_geom_check_dims_bytes_typed w h ch depth max_w max_h max_px max_bytes =
+      if rc < 0 then -1 else rc := by
+  dsimp only
+  unfold media_geom_check_dims_bytes_typed
+  dsimp only
+  have hp := p4_check_dims_code_ok_iff w h ch depth max_w max_h max_px max_bytes
+    hw1 hw2 hh1 hh2 hc1 hc2 hd1 hd2 hmw1 hmw2 hmh1 hmh2 hmp1 hmp2 hmb1 hmb2
+  dsimp only at hp
+  have hrc_b : -1152921504606846976 ≤ media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes ∧
+      media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes < 1152921504606846976 := by
+    by_cases hge : media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes ≥ 0
+    · have hok := hp.1.mp hge
+      have heq := hp.2 hok
+      have hcb : (if max_bytes < 8589934592 then max_bytes else 8589934592) ≤ 8589934592 := by split <;> omega
+      omega
+    · unfold media_geom_check_dims_code_typed
+      dsimp only
+      repeat (first | split | omega)
+      · unfold aFxMulInt; exact wrap_bounds _
+  rw [wrap_id _ hrc_b.1 hrc_b.2, wrap_c 0]
+  by_cases hlt : media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes < 0 <;>
+    simp only [hlt, dite_true, dite_false, ite_true, ite_false]
+
+/-- P4 planar frame dimension check: `check-frame-dims > 0` iff width, height, and pixel count
+satisfy the clamped limits, and on acceptance it equals `w * h` with zero wrap. -/
+theorem p4_check_frame_dims_ok_iff (w h max_w max_h max_px : Int)
+    (hw1 : -1152921504606846976 ≤ w) (hw2 : w < 1152921504606846976)
+    (hh1 : -1152921504606846976 ≤ h) (hh2 : h < 1152921504606846976)
+    (hmw1 : -1152921504606846976 ≤ max_w) (hmw2 : max_w < 1152921504606846976)
+    (hmh1 : -1152921504606846976 ≤ max_h) (hmh2 : max_h < 1152921504606846976)
+    (hmp1 : -1152921504606846976 ≤ max_px) (hmp2 : max_px < 1152921504606846976) :
+    let cw := if max_w < 1048576 then max_w else 1048576
+    let chl := if max_h < 1048576 then max_h else 1048576
+    let cpx := if max_px < 1073741824 then max_px else 1073741824
+    let ok := 1 ≤ w ∧ w ≤ cw ∧ 1 ≤ h ∧ h ≤ chl ∧ w * h ≤ cpx
+    (media_geom_check_frame_dims_typed w h max_w max_h max_px > 0 ↔ ok) ∧
+    (ok → media_geom_check_frame_dims_typed w h max_w max_h max_px = w * h) := by
+  dsimp only
+  unfold media_geom_check_frame_dims_typed
+  simp only [media_geom_max_dim_cap_typed, media_geom_max_px_cap_typed,
+      min2_eq max_w 1048576 hmw1 hmw2 (by decide) (by decide),
+      min2_eq max_h 1048576 hmh1 hmh2 (by decide) (by decide),
+      min2_eq max_px 1073741824 hmp1 hmp2 (by decide) (by decide)]
+  have hcw1 : -1152921504606846976 ≤ (if max_w < 1048576 then max_w else 1048576) := by split <;> omega
+  have hcw2 : (if max_w < 1048576 then max_w else 1048576) ≤ 1048576 := by split <;> omega
+  have hchl1 : -1152921504606846976 ≤ (if max_h < 1048576 then max_h else 1048576) := by split <;> omega
+  have hchl2 : (if max_h < 1048576 then max_h else 1048576) ≤ 1048576 := by split <;> omega
+  have hcpx1 : -1152921504606846976 ≤ (if max_px < 1073741824 then max_px else 1073741824) := by split <;> omega
+  have hcpx2 : (if max_px < 1073741824 then max_px else 1073741824) ≤ 1073741824 := by split <;> omega
+  revert hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2
+  generalize (if max_w < 1048576 then max_w else 1048576) = cw'
+  generalize (if max_h < 1048576 then max_h else 1048576) = chl'
+  generalize (if max_px < 1073741824 then max_px else 1073741824) = cpx'
+  intro hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2
+  simp only [wrap_id w hw1 hw2, wrap_id h hh1 hh2, wrap_id cw' hcw1 (by omega),
+      wrap_id chl' hchl1 (by omega), wrap_c 0]
+  by_cases h1 : w ≤ 0 ∨ h ≤ 0
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = true := by rcases h1 with h1 | h1 <;> simp [h1]
+    simp only [hb, dite_true]; constructor <;> omega
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = false := by
+      have : ¬(w ≤ 0) ∧ ¬(h ≤ 0) := by omega
+      simp [this.1, this.2]
+    simp only [hb, Bool.false_eq_true, dite_false]
+    by_cases h4 : w > cw'
+    · simp only [h4, dite_true]; constructor <;> omega
+    · simp only [h4, dite_false]
+      by_cases h5 : h > chl'
+      · simp only [h5, dite_true]; constructor <;> omega
+      · simp only [h5, dite_false]
+        have hpx_lo : 1 ≤ w * h := by
+          have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ w) (by decide) (by omega : 1 ≤ h)
+          omega
+        have hpx_hi : w * h ≤ 1048576 * 1048576 :=
+          mul_le_prod (by omega) (by omega) (by omega) (by omega)
+        simp only [mul_id w h hw1 hw2 hh1 hh2 (by omega) (by omega),
+            wrap_id (w * h) (by omega) (by omega), wrap_id cpx' hcpx1 (by omega)]
+        by_cases h6 : w * h > cpx'
+        · simp only [h6, dite_true]; constructor <;> omega
+        · simp only [h6, dite_false]
+          constructor
+          · constructor
+            · intro _; exact ⟨by omega, by omega, by omega, by omega, by omega⟩
+            · intro _; omega
+          · intro _; trivial
+
+-- ===========================================================================
+-- P6: Frame plane byte-span bounds and interval disjointness
+-- ===========================================================================
+
+/-- P6 plane row bounds: for any plane accepted by `plane-in-bounds?` and any row `0 <= r < rows`,
+`[plane-row-offset(offset, row_stride, r), + row_span)` satisfies `0 <= start` and `end <= buf_len`
+with zero 61-bit fixnum wrap. -/
+theorem p6_plane_row_in_bounds (buf_len offset rows row_stride row_span max_bytes r : Int)
+    (hb1 : -1152921504606846976 ≤ buf_len) (hb2 : buf_len < 1152921504606846976)
+    (ho1 : -1152921504606846976 ≤ offset) (ho2 : offset < 1152921504606846976)
+    (hr1 : -1152921504606846976 ≤ rows) (hr2 : rows < 1152921504606846976)
+    (hs1 : -1152921504606846976 ≤ row_stride) (hs2 : row_stride < 1152921504606846976)
+    (hp1 : -1152921504606846976 ≤ row_span) (hp2 : row_span < 1152921504606846976)
+    (hm1 : -1152921504606846976 ≤ max_bytes) (hm2 : max_bytes < 1152921504606846976)
+    (hacc : media_geom_plane_in_bounds_p_typed buf_len offset rows row_stride row_span max_bytes = true)
+    (hri0 : 0 ≤ r) (hri1 : r < rows) :
+    let start := media_geom_plane_row_offset_typed offset row_stride r
+    start = offset + r * row_stride ∧ 0 ≤ start ∧ start + row_span ≤ buf_len := by
+  dsimp only
+  unfold media_geom_plane_in_bounds_p_typed at hacc
+  simp only [media_geom_max_dim_cap_typed, media_geom_max_byte_cap_typed,
+      min2_eq max_bytes 8589934592 hm1 hm2 (by decide) (by decide)] at hacc
+  have hcb1 : -1152921504606846976 ≤ (if max_bytes < 8589934592 then max_bytes else 8589934592) := by split <;> omega
+  have hcb2 : (if max_bytes < 8589934592 then max_bytes else 8589934592) ≤ 8589934592 := by split <;> omega
+  have hcb_w : aFxWrap (if max_bytes < 8589934592 then max_bytes else 8589934592) =
+      (if max_bytes < 8589934592 then max_bytes else 8589934592) := wrap_id _ hcb1 (by omega)
+  simp only [wrap_id rows hr1 hr2, wrap_id row_span hp1 hp2, wrap_id row_stride hs1 hs2,
+      hcb_w, wrap_id buf_len hb1 hb2, wrap_id offset ho1 ho2,
+      wrap_c 0, wrap_c 1, wrap_c 1048576, wrap_c 8589934592] at hacc
+  split at hacc
+  · rename_i hrows_ge
+    split at hacc
+    · rename_i hrows_le
+      split at hacc
+      · rename_i hspan_ge
+        split at hacc
+        · rename_i hspan_le
+          split at hacc
+          · rename_i hstr_le
+            split at hacc
+            · rename_i hbl_ge
+              split at hacc
+              · rename_i hbl_le
+                split at hacc
+                · rename_i hoff_ge
+                  split at hacc
+                  · rename_i hoff_le
+                    rw [min2_eq max_bytes 8589934592 hm1 hm2 (by decide) (by decide), hcb_w] at hstr_le
+                    have hstr_cap : row_stride ≤ 8589934592 := by omega
+                    have htot_lo : 0 ≤ (rows - 1) * row_stride := Int.mul_nonneg (by omega) (by omega)
+                    have htot_hi : (rows - 1) * row_stride ≤ 1048575 * 8589934592 :=
+                      mul_le_prod (by omega) (by omega) (by omega) hstr_cap
+                    unfold media_geom_plane_total_span_typed at hacc
+                    rw [sub_id rows 1 hr1 hr2 (by decide) (by decide) (by omega) (by omega),
+                        mul_id (rows - 1) row_stride (by omega) (by omega) hs1 hs2 (by omega) (by omega),
+                        add_id ((rows - 1) * row_stride) row_span (by omega) (by omega) hp1 hp2 (by omega) (by omega),
+                        sub_id buf_len offset hb1 hb2 ho1 ho2 (by omega) (by omega),
+                        wrap_id ((rows - 1) * row_stride + row_span) (by omega) (by omega),
+                        wrap_id (buf_len - offset) (by omega) (by omega)] at hacc
+                    simp only [decide_eq_true_eq] at hacc
+                    unfold media_geom_plane_row_offset_typed
+                    have hrm_lo : 0 ≤ r * row_stride := Int.mul_nonneg hri0 (by omega)
+                    have hrm_le : r * row_stride ≤ (rows - 1) * row_stride :=
+                      Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+                    rw [mul_id r row_stride (by omega) (by omega) hs1 hs2 (by omega) (by omega),
+                        add_id offset (r * row_stride) ho1 ho2 (by omega) (by omega) (by omega) (by omega)]
+                    exact ⟨rfl, by omega, by omega⟩
+                  · exact False.elim (Bool.false_ne_true hacc)
+                · exact False.elim (Bool.false_ne_true hacc)
+              · exact False.elim (Bool.false_ne_true hacc)
+            · exact False.elim (Bool.false_ne_true hacc)
+          · exact False.elim (Bool.false_ne_true hacc)
+        · exact False.elim (Bool.false_ne_true hacc)
+      · exact False.elim (Bool.false_ne_true hacc)
+    · exact False.elim (Bool.false_ne_true hacc)
+  · exact False.elim (Bool.false_ne_true hacc)
+
+/-- P6 plane row span exactness: `plane-row-span` equals `(w - 1) * ps + sb` with zero wrap. -/
+theorem p6_plane_row_span_eq (w ps sb : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 1048576) (hp0 : 1 ≤ ps) (hp1 : ps ≤ 8) (hs0 : 1 ≤ sb) (hs1 : sb ≤ ps) :
+    media_geom_plane_row_span_typed w ps sb = (w - 1) * ps + sb := by
+  unfold media_geom_plane_row_span_typed
+  have hm0 : 0 ≤ (w - 1) * ps := Int.mul_nonneg (by omega) (by omega)
+  have hm1 : (w - 1) * ps ≤ 1048575 * 8 := mul_le_prod (by omega) (by omega) (by omega) hp1
+  rw [sub_id w 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      mul_id (w - 1) ps (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id ((w - 1) * ps) sb (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+
+/-- P6 span disjointness soundness: if `spans-disjoint?` accepts `[s1, e1)` and `[s2, e2)`,
+no byte index `k` lies in both half-open intervals. -/
+theorem p6_spans_disjoint_sound (s1 e1 s2 e2 k : Int)
+    (hs1a : -1152921504606846976 ≤ s1) (hs1b : s1 < 1152921504606846976)
+    (he1a : -1152921504606846976 ≤ e1) (he1b : e1 < 1152921504606846976)
+    (hs2a : -1152921504606846976 ≤ s2) (hs2b : s2 < 1152921504606846976)
+    (he2a : -1152921504606846976 ≤ e2) (he2b : e2 < 1152921504606846976)
+    (hdisj : media_geom_spans_disjoint_p_typed s1 e1 s2 e2 = true) :
+    ¬(s1 ≤ k ∧ k < e1 ∧ s2 ≤ k ∧ k < e2) := by
+  unfold media_geom_spans_disjoint_p_typed at hdisj
+  rw [wrap_id e1 he1a he1b, wrap_id s2 hs2a hs2b, wrap_id e2 he2a he2b, wrap_id s1 hs1a hs1b] at hdisj
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at hdisj
+  omega
+
+-- ===========================================================================
+-- P7: Alien Q14 reference YUV -> RGB (modes 0..3) vs exact clamped rational ITU specs
+-- ===========================================================================
+
+/-- Exact integer clamp to `[0, hi]`. -/
+def clampRange (hi x : Int) : Int :=
+  if x < 0 then 0 else if x > hi then hi else x
+
+/-- Exact cross-multiplied numerator for ITU-R BT.601/BT.709 red channel. -/
+def yuvExactRNum (y v mode : Int) : Int :=
+  if mode = 0 then 255 * 224 * 1000 * (y - 16) + 255 * 219 * 1402 * (v - 128)
+  else if mode = 1 then 1000 * y + 1402 * (v - 128)
+  else if mode = 2 then 255 * 224 * 10000 * (y - 16) + 255 * 219 * 15748 * (v - 128)
+  else 10000 * y + 15748 * (v - 128)
+
+/-- Exact positive denominator for ITU-R BT.601/BT.709 red channel. -/
+def yuvExactRDen (mode : Int) : Int :=
+  if mode = 0 then 219 * 224 * 1000
+  else if mode = 1 then 1000
+  else if mode = 2 then 219 * 224 * 10000
+  else 10000
+
+/-- Exact cross-multiplied numerator for ITU-R BT.601/BT.709 green channel. -/
+def yuvExactGNum (y u v mode : Int) : Int :=
+  if mode = 0 then
+    255 * 224 * 587000 * (y - 16) - 255 * 219 * 202008 * (u - 128) - 255 * 219 * 419198 * (v - 128)
+  else if mode = 1 then
+    587000 * y - 202008 * (u - 128) - 419198 * (v - 128)
+  else if mode = 2 then
+    255 * 224 * 71520000 * (y - 16) - 255 * 219 * 13397432 * (u - 128) - 255 * 219 * 33480248 * (v - 128)
+  else
+    71520000 * y - 13397432 * (u - 128) - 33480248 * (v - 128)
+
+/-- Exact positive denominator for ITU-R BT.601/BT.709 green channel. -/
+def yuvExactGDen (mode : Int) : Int :=
+  if mode = 0 then 219 * 224 * 587000
+  else if mode = 1 then 587000
+  else if mode = 2 then 219 * 224 * 71520000
+  else 71520000
+
+/-- Exact cross-multiplied numerator for ITU-R BT.601/BT.709 blue channel. -/
+def yuvExactBNum (y u mode : Int) : Int :=
+  if mode = 0 then 255 * 224 * 1000 * (y - 16) + 255 * 219 * 1772 * (u - 128)
+  else if mode = 1 then 1000 * y + 1772 * (u - 128)
+  else if mode = 2 then 255 * 224 * 10000 * (y - 16) + 255 * 219 * 18556 * (u - 128)
+  else 10000 * y + 18556 * (u - 128)
+
+/-- Exact positive denominator for ITU-R BT.601/BT.709 blue channel. -/
+def yuvExactBDen (mode : Int) : Int :=
+  if mode = 0 then 219 * 224 * 1000
+  else if mode = 1 then 1000
+  else if mode = 2 then 219 * 224 * 10000
+  else 10000
+
+private theorem yuv_r_eval (y v mode : Int) (hy0 : 0 ≤ y) (hy1 : y ≤ 255)
+    (hv0 : 0 ≤ v) (hv1 : v ≤ 255) (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    media_geom_yuv_ref_r_typed y v mode =
+      clampRange 255 ((if mode = 0 then (19077 * (y - 16) + 26149 * (v - 128) + 8192) / 16384
+        else if mode = 1 then (16384 * y + 22970 * (v - 128) + 8192) / 16384
+        else if mode = 2 then (19077 * (y - 16) + 29372 * (v - 128) + 8192) / 16384
+        else (16384 * y + 25802 * (v - 128) + 8192) / 16384)) := by
+  unfold media_geom_yuv_ref_r_typed clampRange
+  have hm : mode = 0 ∨ mode = 1 ∨ mode = 2 ∨ mode = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl
+  · simp only [wrap_c 0, dite_true, ite_true]
+    rw [sub_id y 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 19077 (y - 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 26149 (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (19077 * (y - 16)) (26149 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, show ¬((1 : Int) = 0) by decide, dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 16384 y (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 22970 (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (16384 * y) (22970 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, wrap_c 2, show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide,
+               dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id y 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 19077 (y - 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 29372 (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (19077 * (y - 16)) (29372 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, wrap_c 2, wrap_c 3, show ¬((3 : Int) = 0) by decide,
+               show ¬((3 : Int) = 1) by decide, show ¬((3 : Int) = 2) by decide,
+               dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 16384 y (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 25802 (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (16384 * y) (25802 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+
+private theorem yuv_g_eval (y u v mode : Int) (hy0 : 0 ≤ y) (hy1 : y ≤ 255)
+    (hu0 : 0 ≤ u) (hu1 : u ≤ 255) (hv0 : 0 ≤ v) (hv1 : v ≤ 255) (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    media_geom_yuv_ref_g_typed y u v mode =
+      clampRange 255 ((if mode = 0 then (19077 * (y - 16) + (-6419) * (u - 128) + (-13320) * (v - 128) + 8192) / 16384
+        else if mode = 1 then (16384 * y + (-5638) * (u - 128) + (-11700) * (v - 128) + 8192) / 16384
+        else if mode = 2 then (19077 * (y - 16) + (-3494) * (u - 128) + (-8731) * (v - 128) + 8192) / 16384
+        else (16384 * y + (-3069) * (u - 128) + (-7670) * (v - 128) + 8192) / 16384)) := by
+  unfold media_geom_yuv_ref_g_typed clampRange
+  have hm : mode = 0 ∨ mode = 1 ∨ mode = 2 ∨ mode = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl
+  · simp only [wrap_c 0, dite_true, ite_true]
+    rw [sub_id y 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 19077 (y - 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-6419) (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-13320) (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (19077 * (y - 16)) (-6419 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ (-13320 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, show ¬((1 : Int) = 0) by decide, dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 16384 y (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-5638) (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-11700) (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (16384 * y) (-5638 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ (-11700 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, wrap_c 2, show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide,
+               dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id y 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 19077 (y - 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-3494) (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-8731) (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (19077 * (y - 16)) (-3494 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ (-8731 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, wrap_c 2, wrap_c 3, show ¬((3 : Int) = 0) by decide,
+               show ¬((3 : Int) = 1) by decide, show ¬((3 : Int) = 2) by decide,
+               dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id v 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 16384 y (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-3069) (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (-7670) (v - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (16384 * y) (-3069 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ (-7670 * (v - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+
+private theorem yuv_b_eval (y u mode : Int) (hy0 : 0 ≤ y) (hy1 : y ≤ 255)
+    (hu0 : 0 ≤ u) (hu1 : u ≤ 255) (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    media_geom_yuv_ref_b_typed y u mode =
+      clampRange 255 ((if mode = 0 then (19077 * (y - 16) + 33050 * (u - 128) + 8192) / 16384
+        else if mode = 1 then (16384 * y + 29032 * (u - 128) + 8192) / 16384
+        else if mode = 2 then (19077 * (y - 16) + 34610 * (u - 128) + 8192) / 16384
+        else (16384 * y + 30402 * (u - 128) + 8192) / 16384)) := by
+  unfold media_geom_yuv_ref_b_typed clampRange
+  have hm : mode = 0 ∨ mode = 1 ∨ mode = 2 ∨ mode = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl
+  · simp only [wrap_c 0, dite_true, ite_true]
+    rw [sub_id y 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 19077 (y - 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 33050 (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (19077 * (y - 16)) (33050 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, show ¬((1 : Int) = 0) by decide, dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 16384 y (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 29032 (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (16384 * y) (29032 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, wrap_c 2, show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide,
+               dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id y 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 19077 (y - 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 34610 (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (19077 * (y - 16)) (34610 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+  · simp only [wrap_c 0, wrap_c 1, wrap_c 2, wrap_c 3, show ¬((3 : Int) = 0) by decide,
+               show ¬((3 : Int) = 1) by decide, show ¬((3 : Int) = 2) by decide,
+               dite_true, dite_false, ite_true, ite_false]
+    rw [sub_id u 128 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 16384 y (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id 30402 (u - 128) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (16384 * y) (30402 * (u - 128)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id _ 8192 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        shr_signed_id _ 14 16384 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+        clamp_u8_eq _ (by omega) (by omega)]
+
+private theorem clamp_dist_le (a b d : Int) (hd : 0 < d) (h : -d ≤ d * a - b ∧ d * a - b ≤ d) :
+    -d ≤ d * clampRange 255 a - clampRange (255 * d) b ∧
+    d * clampRange 255 a - clampRange (255 * d) b ≤ d := by
+  unfold clampRange
+  by_cases ha0 : a < 0
+  · simp only [ha0, ite_true]
+    have hda : d * a ≤ -d := by
+      have := Int.mul_le_mul_of_nonneg_left (by omega : a ≤ -1) (by omega : 0 ≤ d)
+      omega
+    by_cases hb0 : b < 0
+    · simp only [hb0, ite_true]; omega
+    · simp only [hb0, ite_false]
+      by_cases hb1 : b > 255 * d
+      · simp only [hb1, ite_true]; omega
+      · simp only [hb1, ite_false]; omega
+  · simp only [ha0, ite_false]
+    by_cases ha1 : a > 255
+    · simp only [ha1, ite_true]
+      have hda : 256 * d ≤ d * a := by
+        have := Int.mul_le_mul_of_nonneg_left (by omega : 256 ≤ a) (by omega : 0 ≤ d)
+        have hc : d * 256 = 256 * d := Int.mul_comm _ _
+        omega
+      by_cases hb0 : b < 0
+      · simp only [hb0, ite_true]; omega
+      · simp only [hb0, ite_false]
+        by_cases hb1 : b > 255 * d
+        · simp only [hb1, ite_true]; omega
+        · simp only [hb1, ite_false]; omega
+    · simp only [ha1, ite_false]
+      have hda0 : 0 ≤ d * a := Int.mul_nonneg (by omega) (by omega)
+      have hda1 : d * a ≤ 255 * d := by
+        have := Int.mul_le_mul_of_nonneg_left (by omega : a ≤ 255) (by omega : 0 ≤ d)
+        have hc : d * 255 = 255 * d := Int.mul_comm _ _
+        omega
+      by_cases hb0 : b < 0
+      · simp only [hb0, ite_true]; omega
+      · simp only [hb0, ite_false]
+        by_cases hb1 : b > 255 * d
+        · simp only [hb1, ite_true]; omega
+        · simp only [hb1, ite_false]; omega
+
+/-- P7 output bounds: all four Q14 YUV reference modes produce RGB outputs in `[0, 255]`. -/
+theorem p7_yuv_ref_in_u8 (y u v mode : Int)
+    (hy0 : 0 ≤ y) (hy1 : y ≤ 255) (hu0 : 0 ≤ u) (hu1 : u ≤ 255) (hv0 : 0 ≤ v) (hv1 : v ≤ 255)
+    (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    0 ≤ media_geom_yuv_ref_r_typed y v mode ∧ media_geom_yuv_ref_r_typed y v mode ≤ 255 ∧
+    0 ≤ media_geom_yuv_ref_g_typed y u v mode ∧ media_geom_yuv_ref_g_typed y u v mode ≤ 255 ∧
+    0 ≤ media_geom_yuv_ref_b_typed y u mode ∧ media_geom_yuv_ref_b_typed y u mode ≤ 255 := by
+  rw [yuv_r_eval y v mode hy0 hy1 hv0 hv1 hm0 hm1,
+      yuv_g_eval y u v mode hy0 hy1 hu0 hu1 hv0 hv1 hm0 hm1,
+      yuv_b_eval y u mode hy0 hy1 hu0 hu1 hm0 hm1]
+  unfold clampRange
+  refine ⟨by split <;> try split <;> omega, by split <;> try split <;> omega,
+          by split <;> try split <;> omega, by split <;> try split <;> omega,
+          by split <;> try split <;> omega, by split <;> try split <;> omega⟩
+
+/-- P7 red accuracy: for all 4 reference modes and all 8-bit `(Y, V)`, `yuv-ref-r` is within 1
+of the clamped exact rational ITU-R BT.601 / BT.709 red channel. -/
+theorem p7_yuv_ref_r_within_one (y v mode : Int)
+    (hy0 : 0 ≤ y) (hy1 : y ≤ 255) (hv0 : 0 ≤ v) (hv1 : v ≤ 255) (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    let d := yuvExactRDen mode
+    let diff := d * media_geom_yuv_ref_r_typed y v mode - clampRange (255 * d) (yuvExactRNum y v mode)
+    (-d ≤ diff ∧ diff ≤ d) := by
+  dsimp only
+  rw [yuv_r_eval y v mode hy0 hy1 hv0 hv1 hm0 hm1]
+  have hm : mode = 0 ∨ mode = 1 ∨ mode = 2 ∨ mode = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl <;>
+    (unfold yuvExactRDen yuvExactRNum;
+     simp only [show ¬((1 : Int) = 0) by decide, show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide,
+                show ¬((3 : Int) = 0) by decide, show ¬((3 : Int) = 1) by decide, show ¬((3 : Int) = 2) by decide,
+                ite_true, ite_false];
+     apply clamp_dist_le _ _ _ (by decide);
+     omega)
+
+/-- P7 green accuracy: for all 4 reference modes and all 8-bit `(Y, U, V)`, `yuv-ref-g` is within 1
+of the clamped exact rational ITU-R BT.601 / BT.709 green channel. -/
+theorem p7_yuv_ref_g_within_one (y u v mode : Int)
+    (hy0 : 0 ≤ y) (hy1 : y ≤ 255) (hu0 : 0 ≤ u) (hu1 : u ≤ 255) (hv0 : 0 ≤ v) (hv1 : v ≤ 255)
+    (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    let d := yuvExactGDen mode
+    let diff := d * media_geom_yuv_ref_g_typed y u v mode - clampRange (255 * d) (yuvExactGNum y u v mode)
+    (-d ≤ diff ∧ diff ≤ d) := by
+  dsimp only
+  rw [yuv_g_eval y u v mode hy0 hy1 hu0 hu1 hv0 hv1 hm0 hm1]
+  have hm : mode = 0 ∨ mode = 1 ∨ mode = 2 ∨ mode = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl <;>
+    (unfold yuvExactGDen yuvExactGNum;
+     simp only [show ¬((1 : Int) = 0) by decide, show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide,
+                show ¬((3 : Int) = 0) by decide, show ¬((3 : Int) = 1) by decide, show ¬((3 : Int) = 2) by decide,
+                ite_true, ite_false];
+     apply clamp_dist_le _ _ _ (by decide);
+     omega)
+
+/-- P7 blue accuracy: for all 4 reference modes and all 8-bit `(Y, U)`, `yuv-ref-b` is within 1
+of the clamped exact rational ITU-R BT.601 / BT.709 blue channel. -/
+theorem p7_yuv_ref_b_within_one (y u mode : Int)
+    (hy0 : 0 ≤ y) (hy1 : y ≤ 255) (hu0 : 0 ≤ u) (hu1 : u ≤ 255) (hm0 : 0 ≤ mode) (hm1 : mode ≤ 3) :
+    let d := yuvExactBDen mode
+    let diff := d * media_geom_yuv_ref_b_typed y u mode - clampRange (255 * d) (yuvExactBNum y u mode)
+    (-d ≤ diff ∧ diff ≤ d) := by
+  dsimp only
+  rw [yuv_b_eval y u mode hy0 hy1 hu0 hu1 hm0 hm1]
+  have hm : mode = 0 ∨ mode = 1 ∨ mode = 2 ∨ mode = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl <;>
+    (unfold yuvExactBDen yuvExactBNum;
+     simp only [show ¬((1 : Int) = 0) by decide, show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide,
+                show ¬((3 : Int) = 0) by decide, show ¬((3 : Int) = 1) by decide, show ¬((3 : Int) = 2) by decide,
+                ite_true, ite_false];
+     apply clamp_dist_le _ _ _ (by decide);
+     omega)
+
+-- ===========================================================================
+-- P8: 3D tetrahedral LUT positions, weights, identity exactness, affine bound, and premultiply
+-- ===========================================================================
+
+private theorem div255_recip_eq (x : Int) (hx0 : 0 ≤ x) (hx1 : x ≤ 4200000) :
+    (x * 16843010) / 4294967296 = x / 255 := by
+  have hq := Int.mul_ediv_add_emod x 255
+  have hr0 : 0 ≤ x % 255 := Int.emod_nonneg x (by decide)
+  have hr1 : x % 255 < 255 := Int.emod_lt_of_pos x (by decide)
+  omega
+
+/-- P8 LUT position, index, and fraction bounds: for all `2 <= n <= 65` and `0 <= v <= 255`,
+`lut-pos` matches `(v * (n - 1) * 256 + 127) / 255`, `0 <= idx <= n - 2`, `0 <= frac <= 256`,
+with `v = 0 -> (0, 0)` and `v = 255 -> (n - 2, 256)`. -/
+theorem p8_lut_pos_idx_frac_bounds (v n : Int)
+    (hv0 : 0 ≤ v) (hv1 : v ≤ 255) (hn0 : 2 ≤ n) (hn1 : n ≤ 65) :
+    let p := media_geom_lut_pos_typed v n
+    let idx := media_geom_lut_idx_typed p n
+    let f := media_geom_lut_frac_typed p idx
+    p = (v * (n - 1) * 256 + 127) / 255 ∧
+    0 ≤ idx ∧ idx ≤ n - 2 ∧ 0 ≤ f ∧ f ≤ 256 ∧
+    idx * 256 + f = p ∧
+    (v = 0 → idx = 0 ∧ f = 0) ∧
+    (v = 255 → idx = n - 2 ∧ f = 256) := by
+  dsimp only
+  unfold media_geom_lut_pos_typed media_geom_lut_idx_typed media_geom_lut_frac_typed
+  have hvnm0 : 0 ≤ v * (n - 1) := Int.mul_nonneg hv0 (by omega)
+  have hvnm1 : v * (n - 1) ≤ 255 * 64 := mul_le_prod hv0 hv1 (by omega) (by omega)
+  have hnm1 : aFxSubInt n 1 = n - 1 := sub_id n 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hvnm : aFxMulInt v (n - 1) = v * (n - 1) :=
+    mul_id v (n - 1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have h256 : aFxMulInt (v * (n - 1)) 256 = v * (n - 1) * 256 :=
+    mul_id _ 256 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have h127 : aFxAddInt (v * (n - 1) * 256) 127 = v * (n - 1) * 256 + 127 :=
+    add_id _ 127 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hx_lo : 0 ≤ v * (n - 1) * 256 + 127 := by omega
+  have hx_hi : v * (n - 1) * 256 + 127 ≤ 4200000 := by omega
+  have hrec : aFxMulInt (v * (n - 1) * 256 + 127) 16843010 = (v * (n - 1) * 256 + 127) * 16843010 :=
+    mul_id _ 16843010 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hshr : aFxShrInt ((v * (n - 1) * 256 + 127) * 16843010) 32 =
+      ((v * (n - 1) * 256 + 127) * 16843010) / 4294967296 :=
+    shr_id _ 32 4294967296 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  rw [hnm1, hvnm, h256, h127, hrec, hshr, div255_recip_eq _ hx_lo hx_hi]
+  have hp_lo : 0 ≤ (v * (n - 1) * 256 + 127) / 255 := Int.ediv_nonneg hx_lo (by decide)
+  have hp_hi : (v * (n - 1) * 256 + 127) / 255 ≤ (n - 1) * 256 := by
+    have h1 : v * (n - 1) ≤ 255 * (n - 1) := Int.mul_le_mul_of_nonneg_right hv1 (by omega)
+    omega
+  have hpshr : aFxShrInt ((v * (n - 1) * 256 + 127) / 255) 8 = ((v * (n - 1) * 256 + 127) / 255) / 256 :=
+    shr_id _ 8 256 hp_lo (by omega) (by decide) (by decide) (by decide) (by decide)
+  have hnm2 : aFxSubInt n 2 = n - 2 := sub_id n 2 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  rw [hpshr, hnm2, min2_eq _ (n - 2) (by omega) (by omega) (by omega) (by omega)]
+  have hidx_b : 0 ≤ (if ((v * (n - 1) * 256 + 127) / 255) / 256 < n - 2 then ((v * (n - 1) * 256 + 127) / 255) / 256 else n - 2) ∧
+      (if ((v * (n - 1) * 256 + 127) / 255) / 256 < n - 2 then ((v * (n - 1) * 256 + 127) / 255) / 256 else n - 2) ≤ n - 2 := by
+    split <;> omega
+  have hshl := shl8_id _ hidx_b.1 (by omega)
+  rw [hshl]
+  have hf_eq := sub_id ((v * (n - 1) * 256 + 127) / 255)
+      ((if ((v * (n - 1) * 256 + 127) / 255) / 256 < n - 2 then ((v * (n - 1) * 256 + 127) / 255) / 256 else n - 2) * 256)
+      (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  rw [hf_eq]
+  have hf_b : 0 ≤ (v * (n - 1) * 256 + 127) / 255 -
+      (if ((v * (n - 1) * 256 + 127) / 255) / 256 < n - 2 then ((v * (n - 1) * 256 + 127) / 255) / 256 else n - 2) * 256 ∧
+      (v * (n - 1) * 256 + 127) / 255 -
+      (if ((v * (n - 1) * 256 + 127) / 255) / 256 < n - 2 then ((v * (n - 1) * 256 + 127) / 255) / 256 else n - 2) * 256 ≤ 256 := by
+    split <;> omega
+  refine ⟨rfl, hidx_b.1, hidx_b.2, hf_b.1, hf_b.2, by omega, ?_, ?_⟩
+  · intro hvz
+    subst hvz
+    have hz : (0 * (n - 1) * 256 + 127) / 255 = 0 := by omega
+    rw [hz]
+    split <;> omega
+  · intro hv255
+    subst hv255
+    have h255 : (255 * (n - 1) * 256 + 127) / 255 = (n - 1) * 256 := by omega
+    rw [h255]
+    split <;> omega
+
+/-- P8 tetrahedral weights: for `0 <= fr, fg, fb <= 256`, all four weights are non-negative
+and sum to exactly `256`. -/
+theorem p8_lut_tet_weights_sum (fr fg fb : Int)
+    (hr0 : 0 ≤ fr) (hr1 : fr ≤ 256) (hg0 : 0 ≤ fg) (hg1 : fg ≤ 256) (hb0 : 0 ≤ fb) (hb1 : fb ≤ 256) :
+    let w0 := media_geom_lut_tet_w0_typed fr fg fb
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
+    0 ≤ w0 ∧ 0 ≤ w1 ∧ 0 ≤ w2 ∧ 0 ≤ w3 ∧ w0 + w1 + w2 + w3 = 256 := by
+  dsimp only
+  unfold media_geom_lut_tet_w0_typed media_geom_lut_tet_w1_typed media_geom_lut_tet_w2_typed media_geom_lut_tet_w3_typed
+  have h1 : -1152921504606846976 ≤ (if fg > fb then fg else fb) ∧ (if fg > fb then fg else fb) < 1152921504606846976 := by
+    split <;> omega
+  have h2 : -1152921504606846976 ≤ (if fg < fb then fg else fb) ∧ (if fg < fb then fg else fb) < 1152921504606846976 := by
+    split <;> omega
+  rw [max2_eq fg fb (by omega) (by omega) (by omega) (by omega),
+      min2_eq fg fb (by omega) (by omega) (by omega) (by omega),
+      max2_eq fr _ (by omega) (by omega) h1.1 h1.2,
+      min2_eq fr _ (by omega) (by omega) h2.1 h2.2]
+  dsimp only
+  have hhi : 0 ≤ (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) ∧
+             (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) ≤ 256 := by
+    split <;> try split <;> omega
+  have hlo : 0 ≤ (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ∧
+             (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ≤ 256 := by
+    split <;> try split <;> omega
+  have hord : (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ≤
+      fr + fg + fb - ((if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) +
+                      (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb)) ∧
+      fr + fg + fb - ((if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) +
+                      (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb)) ≤
+      (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) := by
+    by_cases h1 : fg > fb <;> by_cases h2 : fg < fb <;> simp only [h1, h2, ite_true, ite_false] <;>
+      split <;> try split <;> omega
+  revert hhi hlo hord
+  generalize (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = hi
+  generalize (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = lo
+  intro hhi hlo hord
+  rw [sub_id 256 hi (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+      add_id fr fg (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (fr + fg) fb (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id hi lo (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id (fr + fg + fb) (hi + lo) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id hi (fr + fg + fb - (hi + lo)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id (fr + fg + fb - (hi + lo)) lo (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+/-- Identity 1D Q8 lattice entry for grid index `i` of size `n` (`round(i * 65280 / (n - 1))`). -/
+def lutIdentityEntry (i n : Int) : Int :=
+  (i * 65280 + (n - 1) / 2) / (n - 1)
+
+/-- P8 identity table exactness: for every `2 <= n <= 65` and every `0 <= v <= 255`, interpolating
+an identity lattice returns `v` identically (in a 3D identity LUT, each channel depends only on its
+own axis because the tetrahedral weights stepping that axis sum to `f`). -/
+theorem p8_lut_identity_exact (v n : Int)
+    (hv0 : 0 ≤ v) (hv1 : v ≤ 255) (hn0 : 2 ≤ n) (hn1 : n ≤ 65) :
+    let p := media_geom_lut_pos_typed v n
+    let idx := media_geom_lut_idx_typed p n
+    let f := media_geom_lut_frac_typed p idx
+    let c0 := lutIdentityEntry idx n
+    let c1 := lutIdentityEntry (idx + 1) n
+    media_geom_lut_tet_interp_typed (256 - f) c0 f c1 0 0 0 0 = v := by
+  dsimp only
+  have hp := p8_lut_pos_idx_frac_bounds v n hv0 hv1 hn0 hn1
+  dsimp only at hp
+  revert hp
+  generalize media_geom_lut_pos_typed v n = p
+  intro hp
+  revert hp
+  generalize media_geom_lut_idx_typed p n = idx
+  intro hp
+  revert hp
+  generalize media_geom_lut_frac_typed p idx = f
+  intro hp
+  rcases hp with ⟨hp_eq, hidx0, hidx1, hf0, hf1, hpf, _, _⟩
+  have hc0_b : 0 ≤ lutIdentityEntry idx n ∧ lutIdentityEntry idx n ≤ 65280 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod (idx * 65280 + (n - 1) / 2) (n - 1)
+    have hm0 : 0 ≤ (idx * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have htop : idx * 65280 + (n - 1) / 2 ≤ (n - 1) * 65280 + (n - 1) / 2 := by
+      have : idx * 65280 ≤ (n - 1) * 65280 := Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+      omega
+    have hlo : 0 ≤ idx * 65280 + (n - 1) / 2 := by omega
+    refine ⟨Int.ediv_nonneg hlo (by omega), ?_⟩
+    have hmul : (n - 1) * ((idx * 65280 + (n - 1) / 2) / (n - 1)) < (n - 1) * 65281 := by
+      have hcomm : (n - 1) * 65281 = 65281 * (n - 1) := Int.mul_comm _ _
+      omega
+    have := mul_lt_cancel_pos (by omega : 0 < n - 1) hmul
+    omega
+  have hc1_b : 0 ≤ lutIdentityEntry (idx + 1) n ∧ lutIdentityEntry (idx + 1) n ≤ 65280 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod ((idx + 1) * 65280 + (n - 1) / 2) (n - 1)
+    have hm0 : 0 ≤ ((idx + 1) * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have htop : (idx + 1) * 65280 + (n - 1) / 2 ≤ (n - 1) * 65280 + (n - 1) / 2 := by
+      have : (idx + 1) * 65280 ≤ (n - 1) * 65280 := Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+      omega
+    have hlo : 0 ≤ (idx + 1) * 65280 + (n - 1) / 2 := by omega
+    refine ⟨Int.ediv_nonneg hlo (by omega), ?_⟩
+    have hmul : (n - 1) * (((idx + 1) * 65280 + (n - 1) / 2) / (n - 1)) < (n - 1) * 65281 := by
+      have hcomm : (n - 1) * 65281 = 65281 * (n - 1) := Int.mul_comm _ _
+      omega
+    have := mul_lt_cancel_pos (by omega : 0 < n - 1) hmul
+    omega
+  have hm0_lo : 0 ≤ (256 - f) * lutIdentityEntry idx n := Int.mul_nonneg (by omega) hc0_b.1
+  have hm0_hi : (256 - f) * lutIdentityEntry idx n ≤ 256 * 65280 := mul_le_prod (by omega) (by omega) hc0_b.1 hc0_b.2
+  have hm1_lo : 0 ≤ f * lutIdentityEntry (idx + 1) n := Int.mul_nonneg hf0 hc1_b.1
+  have hm1_hi : f * lutIdentityEntry (idx + 1) n ≤ 256 * 65280 := mul_le_prod hf0 hf1 hc1_b.1 hc1_b.2
+  unfold media_geom_lut_tet_interp_typed
+  rw [mul_id (256 - f) (lutIdentityEntry idx n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id f (lutIdentityEntry (idx + 1) n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+      show aFxAddInt (0 * 0) (0 * 0) = 0 by decide,
+      add_id ((256 - f) * lutIdentityEntry idx n) (f * lutIdentityEntry (idx + 1) n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id _ 0 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id _ 32768 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      shr_id _ 16 65536 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)]
+  -- Error bound: |(256-f)*c0 + f*c1 - v*65536| < 32768
+  have hc0_err : -(n - 1) ≤ 2 * ((n - 1) * lutIdentityEntry idx n - idx * 65280) ∧
+                 2 * ((n - 1) * lutIdentityEntry idx n - idx * 65280) ≤ n - 1 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod (idx * 65280 + (n - 1) / 2) (n - 1)
+    have hr0 : 0 ≤ (idx * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have hr1 : (idx * 65280 + (n - 1) / 2) % (n - 1) < n - 1 := Int.emod_lt_of_pos _ (by omega)
+    omega
+  have hc1_err : -(n - 1) ≤ 2 * ((n - 1) * lutIdentityEntry (idx + 1) n - (idx + 1) * 65280) ∧
+                 2 * ((n - 1) * lutIdentityEntry (idx + 1) n - (idx + 1) * 65280) ≤ n - 1 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod ((idx + 1) * 65280 + (n - 1) / 2) (n - 1)
+    have hr0 : 0 ≤ ((idx + 1) * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have hr1 : ((idx + 1) * 65280 + (n - 1) / 2) % (n - 1) < n - 1 := Int.emod_lt_of_pos _ (by omega)
+    omega
+  have hp_err : -127 ≤ 255 * p - v * (n - 1) * 256 ∧ 255 * p - v * (n - 1) * 256 ≤ 127 := by
+    rw [hp_eq]
+    have hq := Int.mul_ediv_add_emod (v * (n - 1) * 256 + 127) 255
+    have hr0 : 0 ≤ (v * (n - 1) * 256 + 127) % 255 := Int.emod_nonneg _ (by decide)
+    have hr1 : (v * (n - 1) * 256 + 127) % 255 < 255 := Int.emod_lt_of_pos _ (by decide)
+    omega
+  have ht0_lo : (256 - f) * (-(n - 1)) ≤ (256 - f) * (2 * ((n - 1) * lutIdentityEntry idx n - idx * 65280)) :=
+    Int.mul_le_mul_of_nonneg_left hc0_err.1 (by omega)
+  have ht0_hi : (256 - f) * (2 * ((n - 1) * lutIdentityEntry idx n - idx * 65280)) ≤ (256 - f) * (n - 1) :=
+    Int.mul_le_mul_of_nonneg_left hc0_err.2 (by omega)
+  have ht1_lo : f * (-(n - 1)) ≤ f * (2 * ((n - 1) * lutIdentityEntry (idx + 1) n - (idx + 1) * 65280)) :=
+    Int.mul_le_mul_of_nonneg_left hc1_err.1 hf0
+  have ht1_hi : f * (2 * ((n - 1) * lutIdentityEntry (idx + 1) n - (idx + 1) * 65280)) ≤ f * (n - 1) :=
+    Int.mul_le_mul_of_nonneg_left hc1_err.2 hf0
+  have he0 : (256 - f) * (2 * ((n - 1) * lutIdentityEntry idx n - idx * 65280)) =
+      2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n) - 130560 * ((256 - f) * idx) := by
+    rw [Int.mul_sub 2, Int.mul_sub (256 - f)]
+    have ha : (256 - f) * (2 * ((n - 1) * lutIdentityEntry idx n)) =
+        2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n) := by
+      rw [Int.mul_left_comm (256 - f) 2, Int.mul_left_comm (256 - f) (n - 1), ← Int.mul_assoc]
+    have hb : (256 - f) * (2 * (idx * 65280)) = 130560 * ((256 - f) * idx) := by
+      rw [Int.mul_comm idx 65280, ← Int.mul_assoc 2 65280 idx, Int.mul_left_comm (256 - f) (2 * 65280)]
+      rfl
+    rw [ha, hb]
+  have he1 : f * (2 * ((n - 1) * lutIdentityEntry (idx + 1) n - (idx + 1) * 65280)) =
+      2 * (n - 1) * (f * lutIdentityEntry (idx + 1) n) - 130560 * (f * (idx + 1)) := by
+    rw [Int.mul_sub 2, Int.mul_sub f]
+    have ha : f * (2 * ((n - 1) * lutIdentityEntry (idx + 1) n)) =
+        2 * (n - 1) * (f * lutIdentityEntry (idx + 1) n) := by
+      rw [Int.mul_left_comm f 2, Int.mul_left_comm f (n - 1), ← Int.mul_assoc]
+    have hb : f * (2 * ((idx + 1) * 65280)) = 130560 * (f * (idx + 1)) := by
+      rw [Int.mul_comm (idx + 1) 65280, ← Int.mul_assoc 2 65280 (idx + 1), Int.mul_left_comm f (2 * 65280)]
+      rfl
+    rw [ha, hb]
+  have hlin : (256 - f) * idx + f * (idx + 1) = p := by
+    rw [Int.sub_mul, Int.mul_add, Int.mul_comm 256 idx]
+    omega
+  have hsum_lo : -256 * (n - 1) ≤
+      2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) - 130560 * p := by
+    rw [he0] at ht0_lo
+    rw [he1] at ht1_lo
+    have h1 : (256 - f) * (-(n - 1)) + f * (-(n - 1)) = -256 * (n - 1) := by
+      rw [← Int.add_mul]; omega
+    have h2 : 2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) =
+        2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n) + 2 * (n - 1) * (f * lutIdentityEntry (idx + 1) n) :=
+      Int.mul_add _ _ _
+    have h3 : 130560 * p = 130560 * ((256 - f) * idx) + 130560 * (f * (idx + 1)) := by
+      rw [← Int.mul_add, hlin]
+    omega
+  have hsum_hi : 2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) - 130560 * p ≤
+      256 * (n - 1) := by
+    rw [he0] at ht0_hi
+    rw [he1] at ht1_hi
+    have h1 : (256 - f) * (n - 1) + f * (n - 1) = 256 * (n - 1) := by
+      rw [← Int.add_mul]; omega
+    have h2 : 2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) =
+        2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n) + 2 * (n - 1) * (f * lutIdentityEntry (idx + 1) n) :=
+      Int.mul_add _ _ _
+    have h3 : 130560 * p = 130560 * ((256 - f) * idx) + 130560 * (f * (idx + 1)) := by
+      rw [← Int.mul_add, hlin]
+    omega
+  have ha_mul : (510 * (n - 1)) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) =
+      255 * (2 * (n - 1) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n)) := by
+    have h510 : (510 : Int) = 255 * 2 := by decide
+    rw [h510, Int.mul_assoc 255 2 (n - 1), Int.mul_assoc 255 (2 * (n - 1))]
+  have hb1_mul : (510 * (n - 1)) * (v * 65536) = 130560 * (v * (n - 1) * 256) := by
+    have lhs : (510 * (n - 1)) * (v * 65536) = (510 * 65536) * ((n - 1) * v) := by
+      rw [Int.mul_comm v 65536, ← Int.mul_assoc (510 * (n - 1)) 65536 v,
+          Int.mul_right_comm 510 (n - 1) 65536, Int.mul_assoc (510 * 65536)]
+    have rhs : 130560 * (v * (n - 1) * 256) = (130560 * 256) * ((n - 1) * v) := by
+      rw [Int.mul_comm (v * (n - 1)) 256, ← Int.mul_assoc 130560 256, Int.mul_comm v (n - 1)]
+    rw [lhs, rhs]; rfl
+  have hb2_mul : (510 * (n - 1)) * 32768 = 16711680 * (n - 1) := by
+    rw [Int.mul_comm (510 * (n - 1)) 32768, ← Int.mul_assoc]; rfl
+  have h510_lo : (510 * (n - 1)) * (v * 65536 - 32768) <
+      (510 * (n - 1)) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) := by
+    rw [ha_mul, Int.mul_sub (510 * (n - 1)), hb1_mul, hb2_mul]
+    omega
+  have h510_hi : (510 * (n - 1)) * ((256 - f) * lutIdentityEntry idx n + f * lutIdentityEntry (idx + 1) n) <
+      (510 * (n - 1)) * (v * 65536 + 32768) := by
+    rw [ha_mul, Int.mul_add (510 * (n - 1)), hb1_mul, hb2_mul]
+    omega
+  have hlo_f := mul_lt_cancel_pos (by omega : 0 < 510 * (n - 1)) h510_lo
+  have hhi_f := mul_lt_cancel_pos (by omega : 0 < 510 * (n - 1)) h510_hi
+  omega
+
+/-- 6-tetrahedra vertex-1 axis offsets (dr1, dg1, db1) matching `lib/media_lut.aln`. -/
+def tetCorner1R (fr fg fb : Int) : Int := if fr ≥ fg then (if fr ≥ fb then 1 else 0) else 0
+def tetCorner1G (fr fg fb : Int) : Int := if fr ≥ fg then 0 else (if fg ≥ fb then 1 else 0)
+def tetCorner1B (fr fg fb : Int) : Int := if fr ≥ fg then (if fr ≥ fb then 0 else 1) else (if fg ≥ fb then 0 else 1)
+
+/-- 6-tetrahedra vertex-2 axis offsets (dr2, dg2, db2) matching `lib/media_lut.aln`. -/
+def tetCorner2R (fr fg fb : Int) : Int := if fr ≥ fg then 1 else (if fr ≥ fb then 1 else 0)
+def tetCorner2G (fr fg fb : Int) : Int := if fr ≥ fg then (if fg ≥ fb then 1 else 0) else 1
+def tetCorner2B (fr fg fb : Int) : Int := if fr ≥ fg then (if fg ≥ fb then 0 else 1) else (if fr ≥ fb then 0 else 1)
+
+/-- P8 3D tetrahedral axis weight identity: across all 6 `(fr, fg, fb)` orderings, the summed
+tetrahedral weight of corners stepping each axis equals that axis's exact fraction `fr`, `fg`, `fb`. -/
+theorem p8_lut_tet_axis_weights (fr fg fb : Int)
+    (hr0 : 0 ≤ fr) (hr1 : fr ≤ 256) (hg0 : 0 ≤ fg) (hg1 : fg ≤ 256) (hb0 : 0 ≤ fb) (hb1 : fb ≤ 256) :
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
+    w1 * tetCorner1R fr fg fb + w2 * tetCorner2R fr fg fb + w3 = fr ∧
+    w1 * tetCorner1G fr fg fb + w2 * tetCorner2G fr fg fb + w3 = fg ∧
+    w1 * tetCorner1B fr fg fb + w2 * tetCorner2B fr fg fb + w3 = fb := by
+  dsimp only
+  unfold media_geom_lut_tet_w1_typed media_geom_lut_tet_w2_typed media_geom_lut_tet_w3_typed
+    tetCorner1R tetCorner1G tetCorner1B tetCorner2R tetCorner2G tetCorner2B
+  have h1 : -1152921504606846976 ≤ (if fg > fb then fg else fb) ∧ (if fg > fb then fg else fb) < 1152921504606846976 := by
+    split <;> omega
+  have h2 : -1152921504606846976 ≤ (if fg < fb then fg else fb) ∧ (if fg < fb then fg else fb) < 1152921504606846976 := by
+    split <;> omega
+  rw [max2_eq fg fb (by omega) (by omega) (by omega) (by omega),
+      min2_eq fg fb (by omega) (by omega) (by omega) (by omega),
+      max2_eq fr _ (by omega) (by omega) h1.1 h1.2,
+      min2_eq fr _ (by omega) (by omega) h2.1 h2.2]
+  dsimp only
+  have hhi_b : 0 ≤ (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) ∧
+      (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) ≤ 256 := by
+    split <;> try split <;> omega
+  have hlo_b : 0 ≤ (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ∧
+      (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ≤ 256 := by
+    split <;> try split <;> omega
+  have hhi_def :
+      ((fr ≥ fg ∧ fg ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fr ∧
+                            (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fb) ∧
+       (fr ≥ fg ∧ ¬(fg ≥ fb) ∧ fr ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fr ∧
+                                          (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fg) ∧
+       (fr ≥ fg ∧ ¬(fr ≥ fb) → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fb ∧
+                               (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fg) ∧
+       (¬(fr ≥ fg) ∧ fr ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fg ∧
+                               (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fb) ∧
+       (¬(fr ≥ fg) ∧ ¬(fr ≥ fb) ∧ fg ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fg ∧
+                                             (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fr) ∧
+       (¬(fr ≥ fg) ∧ ¬(fg ≥ fb) → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fb ∧
+                                  (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fr)) := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro hc <;> constructor <;> (split <;> try split <;> omega)
+  revert hhi_b hlo_b hhi_def
+  generalize (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = hi
+  generalize (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = lo
+  intro hhi_b hlo_b hhi_def
+  rw [add_id fr fg (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (fr + fg) fb (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id hi lo (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id (fr + fg + fb) (hi + lo) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id hi (fr + fg + fb - (hi + lo)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id (fr + fg + fb - (hi + lo)) lo (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  by_cases hrg : fr ≥ fg <;> by_cases hgb : fg ≥ fb <;> by_cases hrb : fr ≥ fb <;>
+    simp only [hrg, hgb, hrb, ite_true, ite_false] <;> omega
+
+/-- P8 full 3D tetrahedral identity exactness: for any `(r, g, b)` in `[0, 255]^3` and any grid
+size `2 <= n <= 65`, full 4-corner 3D tetrahedral interpolation of an identity lattice using
+`lut-tet-w0..w3` and the 6-tetrahedra corner selector returns `r` (and by symmetry `g`, `b`) identically. -/
+theorem p8_lut_identity_3d_exact (r g b n : Int)
+    (hr0 : 0 ≤ r) (hr1 : r ≤ 255) (hg0 : 0 ≤ g) (hg1 : g ≤ 255) (hb0 : 0 ≤ b) (hb1 : b ≤ 255)
+    (hn0 : 2 ≤ n) (hn1 : n ≤ 65) :
+    let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+    let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+    let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+    let w0 := media_geom_lut_tet_w0_typed fr fg fb
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
+    let c0 := lutIdentityEntry ir n
+    let c1 := lutIdentityEntry (ir + tetCorner1R fr fg fb) n
+    let c2 := lutIdentityEntry (ir + tetCorner2R fr fg fb) n
+    let c3 := lutIdentityEntry (ir + 1) n
+    media_geom_lut_tet_interp_typed w0 c0 w1 c1 w2 c2 w3 c3 = r := by
+  dsimp only
+  have hpr := p8_lut_pos_idx_frac_bounds r n hr0 hr1 hn0 hn1
+  have hpg := p8_lut_pos_idx_frac_bounds g n hg0 hg1 hn0 hn1
+  have hpb := p8_lut_pos_idx_frac_bounds b n hb0 hb1 hn0 hn1
+  dsimp only at hpr hpg hpb
+  have hws := p8_lut_tet_weights_sum (media_geom_lut_frac_typed (media_geom_lut_pos_typed r n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed r n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed g n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed g n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed b n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed b n) n))
+    hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  have hax := p8_lut_tet_axis_weights (media_geom_lut_frac_typed (media_geom_lut_pos_typed r n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed r n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed g n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed g n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed b n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed b n) n))
+    hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  have hid := p8_lut_identity_exact r n hr0 hr1 hn0 hn1
+  dsimp only at hws hax hid
+  revert hpr hws hax hid
+  generalize media_geom_lut_pos_typed r n = pr
+  intro hpr hws hax hid
+  revert hpr hws hax hid
+  generalize media_geom_lut_idx_typed pr n = ir
+  intro hpr hws hax hid
+  revert hpr hws hax hid
+  generalize media_geom_lut_frac_typed pr ir = fr
+  intro hpr hws hax hid
+  revert hws hax
+  generalize media_geom_lut_frac_typed (media_geom_lut_pos_typed g n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed g n) n) = fg
+  generalize media_geom_lut_frac_typed (media_geom_lut_pos_typed b n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed b n) n) = fb
+  intro hws hax
+  have hc0_b : 0 ≤ lutIdentityEntry ir n ∧ lutIdentityEntry ir n ≤ 65280 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod (ir * 65280 + (n - 1) / 2) (n - 1)
+    have hm0 : 0 ≤ (ir * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have htop : ir * 65280 ≤ (n - 1) * 65280 := Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+    refine ⟨Int.ediv_nonneg (by omega) (by omega), ?_⟩
+    have hmul : (n - 1) * ((ir * 65280 + (n - 1) / 2) / (n - 1)) < (n - 1) * 65281 := by
+      have hc : (n - 1) * 65281 = 65281 * (n - 1) := Int.mul_comm _ _; omega
+    have := mul_lt_cancel_pos (by omega : 0 < n - 1) hmul; omega
+  have hc1_b : 0 ≤ lutIdentityEntry (ir + 1) n ∧ lutIdentityEntry (ir + 1) n ≤ 65280 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod ((ir + 1) * 65280 + (n - 1) / 2) (n - 1)
+    have hm0 : 0 ≤ ((ir + 1) * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have htop : (ir + 1) * 65280 ≤ (n - 1) * 65280 := Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+    refine ⟨Int.ediv_nonneg (by omega) (by omega), ?_⟩
+    have hmul : (n - 1) * (((ir + 1) * 65280 + (n - 1) / 2) / (n - 1)) < (n - 1) * 65281 := by
+      have hc : (n - 1) * 65281 = 65281 * (n - 1) := Int.mul_comm _ _; omega
+    have := mul_lt_cancel_pos (by omega : 0 < n - 1) hmul; omega
+  have hd1 : tetCorner1R fr fg fb = 0 ∨ tetCorner1R fr fg fb = 1 := by
+    unfold tetCorner1R; by_cases h1 : fr ≥ fg <;> by_cases h2 : fr ≥ fb <;> simp [h1, h2]
+  have hd2 : tetCorner2R fr fg fb = 0 ∨ tetCorner2R fr fg fb = 1 := by
+    unfold tetCorner2R; by_cases h1 : fr ≥ fg <;> by_cases h2 : fr ≥ fb <;> simp [h1, h2]
+  -- Evaluate both sides to pure Int sums and show they are algebraically identical!
+  have hsum_eq :
+      media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n +
+      media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n +
+      (media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n +
+       media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n) =
+      (256 - fr) * lutIdentityEntry ir n + fr * lutIdentityEntry (ir + 1) n := by
+    rcases hd1 with h1 | h1 <;> rcases hd2 with h2 | h2 <;> rw [h1, h2] at hax ⊢ <;>
+      simp only [Int.add_zero, Int.mul_zero, Int.mul_one] at hax ⊢
+    · have ha : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb + media_geom_lut_tet_w2_typed fr fg fb) * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at ha; omega
+    · have ha : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb) * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : (media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at ha hb; omega
+    · have ha : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w2_typed fr fg fb) * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : (media_geom_lut_tet_w1_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at ha hb; omega
+    · have ha : media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : (media_geom_lut_tet_w1_typed fr fg fb + media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at hb; omega
+  have hc1_v : 0 ≤ lutIdentityEntry (ir + tetCorner1R fr fg fb) n ∧ lutIdentityEntry (ir + tetCorner1R fr fg fb) n ≤ 65280 := by
+    rcases hd1 with h1 | h1
+    · rw [h1, Int.add_zero]; exact hc0_b
+    · rw [h1]; exact hc1_b
+  have hc2_v : 0 ≤ lutIdentityEntry (ir + tetCorner2R fr fg fb) n ∧ lutIdentityEntry (ir + tetCorner2R fr fg fb) n ≤ 65280 := by
+    rcases hd2 with h2 | h2
+    · rw [h2, Int.add_zero]; exact hc0_b
+    · rw [h2]; exact hc1_b
+  have hm0 : 0 ≤ media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n ∧
+             media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n ≤ media_geom_lut_tet_w0_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.1 hc0_b.1, Int.mul_le_mul_of_nonneg_left hc0_b.2 hws.1⟩
+  have hm1 : 0 ≤ media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n ∧
+             media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n ≤ media_geom_lut_tet_w1_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.1 hc1_v.1, Int.mul_le_mul_of_nonneg_left hc1_v.2 hws.2.1⟩
+  have hm2 : 0 ≤ media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n ∧
+             media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n ≤ media_geom_lut_tet_w2_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.1 hc2_v.1, Int.mul_le_mul_of_nonneg_left hc2_v.2 hws.2.2.1⟩
+  have hm3 : 0 ≤ media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n ∧
+             media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n ≤ media_geom_lut_tet_w3_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.2.1 hc1_b.1, Int.mul_le_mul_of_nonneg_left hc1_b.2 hws.2.2.2.1⟩
+  unfold media_geom_lut_tet_interp_typed at hid ⊢
+  rw [mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n + media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      hsum_eq]
+  have hf0 : 0 ≤ (256 - fr) * lutIdentityEntry ir n ∧ (256 - fr) * lutIdentityEntry ir n ≤ (256 - fr) * 65280 :=
+    ⟨Int.mul_nonneg (by omega) hc0_b.1, Int.mul_le_mul_of_nonneg_left hc0_b.2 (by omega)⟩
+  have hf1 : 0 ≤ fr * lutIdentityEntry (ir + 1) n ∧ fr * lutIdentityEntry (ir + 1) n ≤ fr * 65280 :=
+    ⟨Int.mul_nonneg (by omega) hc1_b.1, Int.mul_le_mul_of_nonneg_left hc1_b.2 (by omega)⟩
+  rw [mul_id (256 - fr) (lutIdentityEntry ir n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id fr (lutIdentityEntry (ir + 1) n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+      show aFxAddInt (0 * 0) (0 * 0) = 0 by decide,
+      add_id ((256 - fr) * lutIdentityEntry ir n) (fr * lutIdentityEntry (ir + 1) n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id _ 0 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega), Int.add_zero] at hid
+  exact hid
+
+/-- Exact rational Q8 numerator of an affine function `F(r,g,b) = (ar*r + ag*g + ab*b + a0) / D`
+evaluated at grid corner `(ir, ig, ib)` of an `n`-point cube (common denominator `D * (n - 1)`):
+`256 * (ar * 255 * ir + ag * 255 * ig + ab * 255 * ib + a0 * (n - 1))`. -/
+def affineCornerQ8Num (ar ag ab a0 n ir ig ib : Int) : Int :=
+  256 * (ar * (255 * ir) + ag * (255 * ig) + ab * (255 * ib) + a0 * (n - 1))
+
+/-- P8 unclipped 3D affine accuracy (true rational common denominator `D > 0`, true `±0.5` Q8
+lattice rounding, full 6-tetrahedra corner selection, and full lattice-position quantization):
+for ANY affine function `F(r,g,b) = (ar*r + ag*g + ab*b + a0) / D` bounded in `[0, 255]` on the
+cube (`|ar| + |ag| + |ab| ≤ D`) whose lattice entries `c0..c3` are rounded to nearest Q8 integer
+without clipping (`-Dn ≤ 2 * (Dn * c_k - Q_k) ≤ Dn` where `Dn = D * (n - 1)`), 3D tetrahedral
+interpolation at `(r, g, b)` reproduces `F(r, g, b)` strictly within `1`! -/
+theorem p8_lut_affine_within_one (ar ag ab a0 D r g b n c0 c1 c2 c3 : Int)
+    (hD : 0 < D) (hlip : Int.natAbs ar + Int.natAbs ag + Int.natAbs ab ≤ D)
+    (hr0 : 0 ≤ r) (hr1 : r ≤ 255) (hg0 : 0 ≤ g) (hg1 : g ≤ 255) (hb0 : 0 ≤ b) (hb1 : b ≤ 255)
+    (hn0 : 2 ≤ n) (hn1 : n ≤ 65)
+    (hc0 : 0 ≤ c0 ∧ c0 ≤ 65280) (hc1 : 0 ≤ c1 ∧ c1 ≤ 65280)
+    (hc2 : 0 ≤ c2 ∧ c2 ≤ 65280) (hc3 : 0 ≤ c3 ∧ c3 ≤ 65280)
+    (he0 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n
+           let dn := D * (n - 1)
+           (-dn ≤ 2 * (dn * c0 - affineCornerQ8Num ar ag ab a0 n ir ig ib) ∧
+            2 * (dn * c0 - affineCornerQ8Num ar ag ab a0 n ir ig ib) ≤ dn))
+    (he1 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+           let dn := D * (n - 1)
+           let q1 := affineCornerQ8Num ar ag ab a0 n (ir + tetCorner1R fr fg fb) (ig + tetCorner1G fr fg fb) (ib + tetCorner1B fr fg fb)
+           (-dn ≤ 2 * (dn * c1 - q1) ∧ 2 * (dn * c1 - q1) ≤ dn))
+    (he2 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+           let dn := D * (n - 1)
+           let q2 := affineCornerQ8Num ar ag ab a0 n (ir + tetCorner2R fr fg fb) (ig + tetCorner2G fr fg fb) (ib + tetCorner2B fr fg fb)
+           (-dn ≤ 2 * (dn * c2 - q2) ∧ 2 * (dn * c2 - q2) ≤ dn))
+    (he3 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n
+           let dn := D * (n - 1)
+           let q3 := affineCornerQ8Num ar ag ab a0 n (ir + 1) (ig + 1) (ib + 1)
+           (-dn ≤ 2 * (dn * c3 - q3) ∧ 2 * (dn * c3 - q3) ≤ dn)) :
+    let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+    let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+    let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+    let w0 := media_geom_lut_tet_w0_typed fr fg fb
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
+    let out := media_geom_lut_tet_interp_typed w0 c0 w1 c1 w2 c2 w3 c3
+    let fnum := ar * r + ag * g + ab * b + a0
+    (0 ≤ out ∧ out ≤ 255 ∧ -D ≤ D * out - fnum ∧ D * out - fnum ≤ D) := by
+  dsimp only
+  dsimp only at he0 he1 he2 he3
+  have hpr := p8_lut_pos_idx_frac_bounds r n hr0 hr1 hn0 hn1
+  have hpg := p8_lut_pos_idx_frac_bounds g n hg0 hg1 hn0 hn1
+  have hpb := p8_lut_pos_idx_frac_bounds b n hb0 hb1 hn0 hn1
+  dsimp only at hpr hpg hpb
+  have hws := p8_lut_tet_weights_sum _ _ _ hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  have hax := p8_lut_tet_axis_weights _ _ _ hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  dsimp only at hws hax
+  revert he0 he1 he2 he3 hpr hpg hpb hws hax
+  generalize media_geom_lut_pos_typed r n = pr
+  generalize media_geom_lut_pos_typed g n = pg
+  generalize media_geom_lut_pos_typed b n = pb
+  intro he0 he1 he2 he3 hpr hpg hpb hws hax
+  revert he0 he1 he2 he3 hpr hpg hpb hws hax
+  generalize media_geom_lut_idx_typed pr n = ir
+  generalize media_geom_lut_idx_typed pg n = ig
+  generalize media_geom_lut_idx_typed pb n = ib
+  intro he0 he1 he2 he3 hpr hpg hpb hws hax
+  revert he0 he1 he2 he3 hpr hpg hpb hws hax
+  generalize media_geom_lut_frac_typed pr ir = fr
+  generalize media_geom_lut_frac_typed pg ig = fg
+  generalize media_geom_lut_frac_typed pb ib = fb
+  intro he0 he1 he2 he3 hpr hpg hpb hws hax
+  -- Evaluate media_geom_lut_tet_interp_typed cleanly with zero wrap
+  unfold media_geom_lut_tet_interp_typed
+  have hm0 : 0 ≤ media_geom_lut_tet_w0_typed fr fg fb * c0 ∧ media_geom_lut_tet_w0_typed fr fg fb * c0 ≤ media_geom_lut_tet_w0_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.1 hc0.1, Int.mul_le_mul_of_nonneg_left hc0.2 hws.1⟩
+  have hm1 : 0 ≤ media_geom_lut_tet_w1_typed fr fg fb * c1 ∧ media_geom_lut_tet_w1_typed fr fg fb * c1 ≤ media_geom_lut_tet_w1_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.1 hc1.1, Int.mul_le_mul_of_nonneg_left hc1.2 hws.2.1⟩
+  have hm2 : 0 ≤ media_geom_lut_tet_w2_typed fr fg fb * c2 ∧ media_geom_lut_tet_w2_typed fr fg fb * c2 ≤ media_geom_lut_tet_w2_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.1 hc2.1, Int.mul_le_mul_of_nonneg_left hc2.2 hws.2.2.1⟩
+  have hm3 : 0 ≤ media_geom_lut_tet_w3_typed fr fg fb * c3 ∧ media_geom_lut_tet_w3_typed fr fg fb * c3 ≤ media_geom_lut_tet_w3_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.2.1 hc3.1, Int.mul_le_mul_of_nonneg_left hc3.2 hws.2.2.2.1⟩
+  rw [mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * c0) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w2_typed fr fg fb * c2) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1)
+             (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3)
+             (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id _ 32768 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      shr_id _ 16 65536 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)]
+  -- Step 1: exact tetrahedral affine identity: sum w_k * Q_k = 256 * (ar*255*pr + ag*255*pg + ab*255*pb + a0*(n-1)*256)
+  have hdn0 : 0 < D * (n - 1) := Int.mul_pos hD (by omega)
+  have htet_exact :
+      media_geom_lut_tet_w0_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n ir ig ib +
+      media_geom_lut_tet_w1_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n (ir + tetCorner1R fr fg fb) (ig + tetCorner1G fr fg fb) (ib + tetCorner1B fr fg fb) +
+      media_geom_lut_tet_w2_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n (ir + tetCorner2R fr fg fb) (ig + tetCorner2G fr fg fb) (ib + tetCorner2B fr fg fb) +
+      media_geom_lut_tet_w3_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n (ir + 1) (ig + 1) (ib + 1) =
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) := by
+    unfold affineCornerQ8Num
+    have hwr : media_geom_lut_tet_w0_typed fr fg fb * ir +
+        media_geom_lut_tet_w1_typed fr fg fb * (ir + tetCorner1R fr fg fb) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ir + tetCorner2R fr fg fb) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ir + 1) = pr := by
+      have : ir * 256 + fr = pr := hpr.2.2.2.2.2.1
+      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
+      have hs : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+                 media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * ir = 256 * ir := by
+        rw [hws.2.2.2.2]
+      rw [Int.add_mul, Int.add_mul, Int.add_mul] at hs
+      have hc : 256 * ir = ir * 256 := Int.mul_comm _ _
+      omega
+    have hwg : media_geom_lut_tet_w0_typed fr fg fb * ig +
+        media_geom_lut_tet_w1_typed fr fg fb * (ig + tetCorner1G fr fg fb) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ig + tetCorner2G fr fg fb) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ig + 1) = pg := by
+      have : ig * 256 + fg = pg := hpg.2.2.2.2.2.1
+      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
+      have hs : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+                 media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * ig = 256 * ig := by
+        rw [hws.2.2.2.2]
+      rw [Int.add_mul, Int.add_mul, Int.add_mul] at hs
+      have hc : 256 * ig = ig * 256 := Int.mul_comm _ _
+      omega
+    have hwb : media_geom_lut_tet_w0_typed fr fg fb * ib +
+        media_geom_lut_tet_w1_typed fr fg fb * (ib + tetCorner1B fr fg fb) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ib + tetCorner2B fr fg fb) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ib + 1) = pb := by
+      have : ib * 256 + fb = pb := hpb.2.2.2.2.2.1
+      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
+      have hs : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+                 media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * ib = 256 * ib := by
+        rw [hws.2.2.2.2]
+      rw [Int.add_mul, Int.add_mul, Int.add_mul] at hs
+      have hc : 256 * ib = ib * 256 := Int.mul_comm _ _
+      omega
+    have ha0s : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+        media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * (a0 * (n - 1)) =
+        256 * (a0 * (n - 1)) := by rw [hws.2.2.2.2]
+    rw [Int.add_mul, Int.add_mul, Int.add_mul] at ha0s
+    have hr_fac : ar * (255 * pr) = media_geom_lut_tet_w0_typed fr fg fb * (ar * (255 * ir)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (ar * (255 * (ir + tetCorner1R fr fg fb))) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ar * (255 * (ir + tetCorner2R fr fg fb))) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ar * (255 * (ir + 1))) := by
+      rw [← hwr, Int.mul_add 255, Int.mul_add 255, Int.mul_add 255,
+          Int.mul_add ar, Int.mul_add ar, Int.mul_add ar]
+      have e0 : ar * (255 * (media_geom_lut_tet_w0_typed fr fg fb * ir)) = media_geom_lut_tet_w0_typed fr fg fb * (ar * (255 * ir)) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      have e1 : ar * (255 * (media_geom_lut_tet_w1_typed fr fg fb * (ir + tetCorner1R fr fg fb))) = media_geom_lut_tet_w1_typed fr fg fb * (ar * (255 * (ir + tetCorner1R fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      have e2 : ar * (255 * (media_geom_lut_tet_w2_typed fr fg fb * (ir + tetCorner2R fr fg fb))) = media_geom_lut_tet_w2_typed fr fg fb * (ar * (255 * (ir + tetCorner2R fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      have e3 : ar * (255 * (media_geom_lut_tet_w3_typed fr fg fb * (ir + 1))) = media_geom_lut_tet_w3_typed fr fg fb * (ar * (255 * (ir + 1))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      rw [e0, e1, e2, e3]
+    have hg_fac : ag * (255 * pg) = media_geom_lut_tet_w0_typed fr fg fb * (ag * (255 * ig)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (ag * (255 * (ig + tetCorner1G fr fg fb))) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ag * (255 * (ig + tetCorner2G fr fg fb))) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ag * (255 * (ig + 1))) := by
+      rw [← hwg, Int.mul_add 255, Int.mul_add 255, Int.mul_add 255,
+          Int.mul_add ag, Int.mul_add ag, Int.mul_add ag]
+      have e0 : ag * (255 * (media_geom_lut_tet_w0_typed fr fg fb * ig)) = media_geom_lut_tet_w0_typed fr fg fb * (ag * (255 * ig)) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      have e1 : ag * (255 * (media_geom_lut_tet_w1_typed fr fg fb * (ig + tetCorner1G fr fg fb))) = media_geom_lut_tet_w1_typed fr fg fb * (ag * (255 * (ig + tetCorner1G fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      have e2 : ag * (255 * (media_geom_lut_tet_w2_typed fr fg fb * (ig + tetCorner2G fr fg fb))) = media_geom_lut_tet_w2_typed fr fg fb * (ag * (255 * (ig + tetCorner2G fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      have e3 : ag * (255 * (media_geom_lut_tet_w3_typed fr fg fb * (ig + 1))) = media_geom_lut_tet_w3_typed fr fg fb * (ag * (255 * (ig + 1))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      rw [e0, e1, e2, e3]
+    have hb_fac : ab * (255 * pb) = media_geom_lut_tet_w0_typed fr fg fb * (ab * (255 * ib)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (ab * (255 * (ib + tetCorner1B fr fg fb))) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ab * (255 * (ib + tetCorner2B fr fg fb))) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ab * (255 * (ib + 1))) := by
+      rw [← hwb, Int.mul_add 255, Int.mul_add 255, Int.mul_add 255,
+          Int.mul_add ab, Int.mul_add ab, Int.mul_add ab]
+      have e0 : ab * (255 * (media_geom_lut_tet_w0_typed fr fg fb * ib)) = media_geom_lut_tet_w0_typed fr fg fb * (ab * (255 * ib)) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      have e1 : ab * (255 * (media_geom_lut_tet_w1_typed fr fg fb * (ib + tetCorner1B fr fg fb))) = media_geom_lut_tet_w1_typed fr fg fb * (ab * (255 * (ib + tetCorner1B fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      have e2 : ab * (255 * (media_geom_lut_tet_w2_typed fr fg fb * (ib + tetCorner2B fr fg fb))) = media_geom_lut_tet_w2_typed fr fg fb * (ab * (255 * (ib + tetCorner2B fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      have e3 : ab * (255 * (media_geom_lut_tet_w3_typed fr fg fb * (ib + 1))) = media_geom_lut_tet_w3_typed fr fg fb * (ab * (255 * (ib + 1))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      rw [e0, e1, e2, e3]
+    rw [hr_fac, hg_fac, hb_fac, ← ha0s]
+    simp only [Int.mul_add, Int.add_mul]
+    have t0 : ∀ x, media_geom_lut_tet_w0_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w0_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    have t1 : ∀ x, media_geom_lut_tet_w1_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w1_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    have t2 : ∀ x, media_geom_lut_tet_w2_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w2_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    have t3 : ∀ x, media_geom_lut_tet_w3_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w3_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    simp only [t0, t1, t2, t3]
+    omega
+  -- Step 2: vertex rounding error |2*(dn * S - Q_tet)| <= 256 * dn
+  have hvr_err :
+      -(256 * (D * (n - 1))) ≤
+        2 * (D * (n - 1) * (media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+          (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3)) -
+          256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1)))) ∧
+      2 * (D * (n - 1) * (media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+          (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3)) -
+          256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1)))) ≤
+        256 * (D * (n - 1)) := by
+    rw [← htet_exact]
+    have d0l := Int.mul_le_mul_of_nonneg_left he0.1 hws.1
+    have d0h := Int.mul_le_mul_of_nonneg_left he0.2 hws.1
+    have d1l := Int.mul_le_mul_of_nonneg_left he1.1 hws.2.1
+    have d1h := Int.mul_le_mul_of_nonneg_left he1.2 hws.2.1
+    have d2l := Int.mul_le_mul_of_nonneg_left he2.1 hws.2.2.1
+    have d2h := Int.mul_le_mul_of_nonneg_left he2.2 hws.2.2.1
+    have d3l := Int.mul_le_mul_of_nonneg_left he3.1 hws.2.2.2.1
+    have d3h := Int.mul_le_mul_of_nonneg_left he3.2 hws.2.2.2.1
+    have hsum_lo : media_geom_lut_tet_w0_typed fr fg fb * -(D * (n - 1)) +
+        media_geom_lut_tet_w1_typed fr fg fb * -(D * (n - 1)) +
+        media_geom_lut_tet_w2_typed fr fg fb * -(D * (n - 1)) +
+        media_geom_lut_tet_w3_typed fr fg fb * -(D * (n - 1)) = -(256 * (D * (n - 1))) := by
+      rw [← Int.add_mul, ← Int.add_mul, ← Int.add_mul, hws.2.2.2.2, Int.mul_neg]
+    have hsum_hi : media_geom_lut_tet_w0_typed fr fg fb * (D * (n - 1)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (D * (n - 1)) +
+        media_geom_lut_tet_w2_typed fr fg fb * (D * (n - 1)) +
+        media_geom_lut_tet_w3_typed fr fg fb * (D * (n - 1)) = 256 * (D * (n - 1)) := by
+      rw [← Int.add_mul, ← Int.add_mul, ← Int.add_mul, hws.2.2.2.2]
+    have e0 : ∀ w c q, w * (2 * (D * (n - 1) * c - q)) = 2 * (D * (n - 1) * (w * c) - w * q) := by
+      intro w c q
+      rw [Int.mul_left_comm w 2, Int.mul_sub w, Int.mul_left_comm w (D * (n - 1)) c]
+    rw [e0] at d0l d0h d1l d1h d2l d2h d3l d3h
+    simp only [Int.mul_add]
+    omega
+  -- Step 3: position quantization error |255*p_axis - v_axis*(n-1)*256| <= 127 on each axis
+  have hperr : ∀ v p : Int, p = (v * (n - 1) * 256 + 127) / 255 →
+      -127 ≤ 255 * p - v * (n - 1) * 256 ∧ 255 * p - v * (n - 1) * 256 ≤ 127 := by
+    intro v p hp; rw [hp]
+    have hq := Int.mul_ediv_add_emod (v * (n - 1) * 256 + 127) 255
+    have hm0 : 0 ≤ (v * (n - 1) * 256 + 127) % 255 := Int.emod_nonneg _ (by decide)
+    have hm1 : (v * (n - 1) * 256 + 127) % 255 < 255 := Int.emod_lt_of_pos _ (by decide)
+    omega
+  have herr_r := hperr r pr hpr.1
+  have herr_g := hperr g pg hpg.1
+  have herr_b := hperr b pb hpb.1
+  have habs_mul : ∀ a x : Int, -127 ≤ x → x ≤ 127 →
+      -127 * (Int.natAbs a : Int) ≤ a * x ∧ a * x ≤ 127 * (Int.natAbs a : Int) := by
+    intro a x hx0 hx1
+    by_cases ha : 0 ≤ a
+    · have haeq : (Int.natAbs a : Int) = a := Int.natAbs_of_nonneg ha
+      rw [haeq]
+      have h1 := Int.mul_le_mul_of_nonneg_left hx0 ha
+      have h2 := Int.mul_le_mul_of_nonneg_left hx1 ha
+      have c1 : a * (-127) = -127 * a := Int.mul_comm _ _
+      have c2 : a * 127 = 127 * a := Int.mul_comm _ _
+      omega
+    · have haeq : (Int.natAbs a : Int) = -a := by omega
+      rw [haeq]
+      have h1 := Int.mul_le_mul_of_nonneg_left hx0 (by omega : 0 ≤ -a)
+      have h2 := Int.mul_le_mul_of_nonneg_left hx1 (by omega : 0 ≤ -a)
+      have c1 : (-a) * (-127) = 127 * a := by rw [Int.neg_mul, Int.mul_neg, Int.neg_neg, Int.mul_comm]
+      have c2 : (-a) * 127 = -(127 * a) := by rw [Int.neg_mul, Int.mul_comm]
+      have c3 : (-a) * x = -(a * x) := Int.neg_mul a x
+      omega
+  have hpr_b := habs_mul ar (255 * pr - r * (n - 1) * 256) herr_r.1 herr_r.2
+  have hpg_b := habs_mul ag (255 * pg - g * (n - 1) * 256) herr_g.1 herr_g.2
+  have hpb_b := habs_mul ab (255 * pb - b * (n - 1) * 256) herr_b.1 herr_b.2
+  have hpos_diff :
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) -
+      65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) =
+      256 * (ar * (255 * pr - r * (n - 1) * 256) + ag * (255 * pg - g * (n - 1) * 256) +
+             ab * (255 * pb - b * (n - 1) * 256)) := by
+    have e1 : ar * (255 * pr - r * (n - 1) * 256) = ar * (255 * pr) - 256 * ((n - 1) * (ar * r)) := by
+      rw [Int.mul_sub]
+      have : ar * (r * (n - 1) * 256) = 256 * ((n - 1) * (ar * r)) := by
+        rw [Int.mul_comm (r * (n - 1)) 256, Int.mul_left_comm ar 256, Int.mul_comm r (n - 1), Int.mul_left_comm ar (n - 1)]
+      rw [this]
+    have e2 : ag * (255 * pg - g * (n - 1) * 256) = ag * (255 * pg) - 256 * ((n - 1) * (ag * g)) := by
+      rw [Int.mul_sub]
+      have : ag * (g * (n - 1) * 256) = 256 * ((n - 1) * (ag * g)) := by
+        rw [Int.mul_comm (g * (n - 1)) 256, Int.mul_left_comm ag 256, Int.mul_comm g (n - 1), Int.mul_left_comm ag (n - 1)]
+      rw [this]
+    have e3 : ab * (255 * pb - b * (n - 1) * 256) = ab * (255 * pb) - 256 * ((n - 1) * (ab * b)) := by
+      rw [Int.mul_sub]
+      have : ab * (b * (n - 1) * 256) = 256 * ((n - 1) * (ab * b)) := by
+        rw [Int.mul_comm (b * (n - 1)) 256, Int.mul_left_comm ab 256, Int.mul_comm b (n - 1), Int.mul_left_comm ab (n - 1)]
+      rw [this]
+    have e4 : 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) =
+        256 * (256 * ((n - 1) * (ar * r)) + 256 * ((n - 1) * (ag * g)) +
+               256 * ((n - 1) * (ab * b)) + 256 * (a0 * (n - 1))) := by
+      simp only [Int.mul_add]
+      have ha0 : (n - 1) * a0 = a0 * (n - 1) := Int.mul_comm _ _
+      rw [ha0]; omega
+    rw [e1, e2, e3, e4]; omega
+  -- Combine vertex error (<= 256*dn), position error (<= 2*256*127*D <= 65024*dn), and >>16 rounding (<= 65536*dn):
+  have hD_le_dn : D ≤ D * (n - 1) := by
+    have := Int.mul_le_mul_of_nonneg_left (by omega : 1 ≤ n - 1) (by omega : 0 ≤ D)
+    omega
+  have hpos_b : -(256 * 127 * D) ≤
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) -
+      65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) ∧
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) -
+      65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) ≤ 256 * 127 * D := by
+    rw [hpos_diff]; omega
+  have hS_b : 0 ≤ media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+      (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3) ∧
+      media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+      (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3) ≤ 256 * 65280 := by omega
+  revert hS_b hvr_err
+  generalize media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+      (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3) = S
+  intro hS_b hvr_err
+  have hS_diff : -(65280 * (D * (n - 1))) ≤
+      2 * (D * (n - 1) * S - 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0))) ∧
+      2 * (D * (n - 1) * S - 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0))) ≤
+      65280 * (D * (n - 1)) := by
+    have h1 := hvr_err.1; have h2 := hvr_err.2
+    have h3 := hpos_b.1; have h4 := hpos_b.2
+    omega
+  have hq := Int.mul_ediv_add_emod (S + 32768) 65536
+  have hmq0 : 0 ≤ (S + 32768) % 65536 := Int.emod_nonneg _ (by decide)
+  have hmq1 : (S + 32768) % 65536 < 65536 := Int.emod_lt_of_pos _ (by decide)
+  have hround_lo : D * (n - 1) * S - 32768 * (D * (n - 1)) < D * (n - 1) * (65536 * ((S + 32768) / 65536)) := by
+    have h1 : D * (n - 1) * (S - 32768) < D * (n - 1) * (65536 * ((S + 32768) / 65536)) :=
+      Int.mul_lt_mul_of_pos_left (by omega) hdn0
+    have h2 : D * (n - 1) * (S - 32768) = D * (n - 1) * S - 32768 * (D * (n - 1)) := by
+      rw [Int.mul_sub, Int.mul_comm (D * (n - 1)) 32768]
+    omega
+  have hround_hi : D * (n - 1) * (65536 * ((S + 32768) / 65536)) ≤ D * (n - 1) * S + 32768 * (D * (n - 1)) := by
+    have h1 : D * (n - 1) * (65536 * ((S + 32768) / 65536)) ≤ D * (n - 1) * (S + 32768) :=
+      Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+    have h2 : D * (n - 1) * (S + 32768) = D * (n - 1) * S + 32768 * (D * (n - 1)) := by
+      rw [Int.mul_add, Int.mul_comm (D * (n - 1)) 32768]
+    omega
+  have hscale_eq : (65536 * (n - 1)) * (D * ((S + 32768) / 65536) - (ar * r + ag * g + ab * b + a0)) =
+      D * (n - 1) * (65536 * ((S + 32768) / 65536)) - 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) := by
+    rw [Int.mul_sub]
+    have ea : (65536 * (n - 1)) * (D * ((S + 32768) / 65536)) = D * (n - 1) * (65536 * ((S + 32768) / 65536)) := by
+      rw [Int.mul_comm 65536 (n - 1), Int.mul_assoc (n - 1) 65536, Int.mul_left_comm 65536 D,
+          ← Int.mul_assoc (n - 1) D, Int.mul_comm (n - 1) D]
+    have eb : (65536 * (n - 1)) * (ar * r + ag * g + ab * b + a0) = 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) :=
+      Int.mul_assoc 65536 (n - 1) _
+    rw [ea, eb]
+  have htot_lo : (65536 * (n - 1)) * (-D) ≤ (65536 * (n - 1)) * (D * ((S + 32768) / 65536) - (ar * r + ag * g + ab * b + a0)) := by
+    have hlhs : (65536 * (n - 1)) * (-D) = -(65536 * (D * (n - 1))) := by
+      rw [Int.mul_neg, Int.mul_assoc 65536 (n - 1) D, Int.mul_comm (n - 1) D]
+    rw [hlhs, hscale_eq]
+    have h1 := hS_diff.1
+    omega
+  have htot_hi : (65536 * (n - 1)) * (D * ((S + 32768) / 65536) - (ar * r + ag * g + ab * b + a0)) ≤ (65536 * (n - 1)) * D := by
+    have hrhs : (65536 * (n - 1)) * D = 65536 * (D * (n - 1)) := by
+      rw [Int.mul_assoc 65536 (n - 1) D, Int.mul_comm (n - 1) D]
+    rw [hrhs, hscale_eq]
+    have h2 := hS_diff.2
+    omega
+  refine ⟨by omega, by omega,
+          mul_le_cancel_pos (by omega : 0 < 65536 * (n - 1)) htot_lo,
+          mul_le_cancel_pos (by omega : 0 < 65536 * (n - 1)) htot_hi⟩
+
+/-- P8 / Section 3 premultiply exactness: `premul-u8` equals `(c * a + 127) / 255` with
+`0 <= premul <= a <= 255`, exact `0` at `a = 0`, and exact `c` at `a = 255`. -/
+theorem p8_premul_u8_exact (c a : Int) (hc0 : 0 ≤ c) (hc1 : c ≤ 255) (ha0 : 0 ≤ a) (ha1 : a ≤ 255) :
+    media_geom_premul_u8_typed c a = (c * a + 127) / 255 ∧
+    0 ≤ media_geom_premul_u8_typed c a ∧
+    media_geom_premul_u8_typed c a ≤ a := by
+  unfold media_geom_premul_u8_typed
+  have hca0 : 0 ≤ c * a := Int.mul_nonneg hc0 ha0
+  have hca1 : c * a ≤ 255 * a := Int.mul_le_mul_of_nonneg_right hc1 ha0
+  rw [mul_id c a (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (c * a) 127 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      mul_id (c * a + 127) 16843010 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      shr_id _ 32 4294967296 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+      div255_recip_eq (c * a + 127) (by omega) (by omega)]
+  omega
+
+-- ===========================================================================
+-- P5: Bilinear and exact-overlap area resampling taps, weights, and accumulators
+-- ===========================================================================
+
+/-- P5 bilinear taps and weights: for `1 <= n_src, n_dst <= 1048576` and `0 <= d < n_dst`,
+taps stay in `[0, n_src - 1]` with `x0 <= x1`, weights stay in `[0, 16384]`, and `w0 + w1 = 16384`. -/
+theorem p5_bilinear_taps_and_weights (d n_src n_dst : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576)
+    (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) :
+    let x0 := media_geom_bilinear_x0_typed d n_src n_dst
+    let x1 := media_geom_bilinear_x1_typed d n_src n_dst
+    let w0 := media_geom_bilinear_w0_typed d n_src n_dst
+    let w1 := media_geom_bilinear_w1_typed d n_src n_dst
+    0 ≤ x0 ∧ x0 ≤ x1 ∧ x1 ≤ n_src - 1 ∧ 0 ≤ w1 ∧ w1 ≤ 16384 ∧ 0 ≤ w0 ∧ w0 ≤ 16384 ∧ w0 + w1 = 16384 := by
+  dsimp only
+  unfold media_geom_bilinear_w0_typed media_geom_bilinear_x0_typed media_geom_bilinear_x1_typed media_geom_bilinear_w1_typed
+  simp only [wrap_id n_src (by omega) (by omega), wrap_id n_dst (by omega) (by omega),
+      wrap_id d (by omega) (by omega), wrap_c 0, wrap_c 1]
+  by_cases hle1 : n_src ≤ 1
+  · have htr : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = true := by simp [hle1]
+    simp only [htr, dite_true]
+    rw [sub_id 16384 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)]
+    omega
+  · have hfl : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = false := by
+      have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d < 0) := by omega
+      simp [this.1, this.2.1, this.2.2]
+    simp only [hfl, Bool.false_eq_true, dite_false]
+    have h2d : aFxMulInt 2 d = 2 * d := mul_id 2 d (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+    have h2d1 : aFxAddInt (2 * d) 1 = 2 * d + 1 := add_id (2 * d) 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have hprod_lo : 0 ≤ (2 * d + 1) * n_src := Int.mul_nonneg (by omega) (by omega)
+    have hprod_hi : (2 * d + 1) * n_src ≤ 2097152 * 1048576 :=
+      mul_le_prod (by omega) (by omega) (by omega) hs1
+    have hmul : aFxMulInt (2 * d + 1) n_src = (2 * d + 1) * n_src :=
+      mul_id (2 * d + 1) n_src (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hnum_eq : aFxSubInt ((2 * d + 1) * n_src) n_dst = (2 * d + 1) * n_src - n_dst :=
+      sub_id _ n_dst (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    simp only [h2d, h2d1, hmul, hnum_eq,
+        wrap_id ((2 * d + 1) * n_src - n_dst) (by omega) (by omega), wrap_c 0]
+    by_cases hneg : (2 * d + 1) * n_src - n_dst < 0
+    · simp only [hneg, dite_true]
+      rw [sub_id 16384 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)]
+      omega
+    · simp only [hneg, dite_false]
+      have hnum0 : 0 ≤ (2 * d + 1) * n_src - n_dst := by omega
+      have hnum_hi : (2 * d + 1) * n_src - n_dst < 1152921504606846976 := by omega
+      have hshr1 : aFxShrInt ((2 * d + 1) * n_src - n_dst) 1 = ((2 * d + 1) * n_src - n_dst) / 2 :=
+        shr_id _ 1 2 hnum0 hnum_hi (by decide) (by decide) (by decide) (by decide)
+      have hdiv_x : aFxDivInt (((2 * d + 1) * n_src - n_dst) / 2) n_dst =
+          (((2 * d + 1) * n_src - n_dst) / 2) / n_dst :=
+        div_id _ n_dst (by omega) (by omega) hd0 (by omega)
+      have hx0 : 0 ≤ (((2 * d + 1) * n_src - n_dst) / 2) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+      have hx_hi : (((2 * d + 1) * n_src - n_dst) / 2) / n_dst ≤ ((2 * d + 1) * n_src - n_dst) / 2 :=
+        Int.ediv_le_self n_dst (by omega)
+      have hnsm1 : aFxSubInt n_src 1 = n_src - 1 :=
+        sub_id n_src 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+      simp only [hshr1, hdiv_x, hnsm1,
+          wrap_id ((((2 * d + 1) * n_src - n_dst) / 2) / n_dst) (by omega) (by omega),
+          wrap_id (n_src - 1) (by omega) (by omega)]
+      by_cases hge : (((2 * d + 1) * n_src - n_dst) / 2) / n_dst ≥ n_src - 1
+      · simp only [hge, dite_true]
+        rw [sub_id 16384 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)]
+        omega
+      · simp only [hge, dite_false]
+        revert hnum0 hnum_hi hx0 hx_hi hge
+        generalize ((2 * d + 1) * n_src - n_dst) = num
+        intro hnum0 hnum_hi hx0 hx_hi hge
+        have hx1_eq : aFxAddInt ((num / 2) / n_dst) 1 = (num / 2) / n_dst + 1 :=
+          add_id _ 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+        have h2nd : aFxMulInt 2 n_dst = 2 * n_dst :=
+          mul_id 2 n_dst (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+        have hxd_lo : 0 ≤ ((num / 2) / n_dst) * (2 * n_dst) := Int.mul_nonneg hx0 (by omega)
+        have hxd_hi : ((num / 2) / n_dst) * (2 * n_dst) ≤ 1048576 * 2097152 :=
+          mul_le_prod hx0 (by omega) (by omega) (by omega)
+        have hxd_eq : aFxMulInt ((num / 2) / n_dst) (2 * n_dst) = ((num / 2) / n_dst) * (2 * n_dst) :=
+          mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+        have hr_bounds : 0 ≤ num - ((num / 2) / n_dst) * (2 * n_dst) ∧
+            num - ((num / 2) / n_dst) * (2 * n_dst) < 2 * n_dst := by
+          have hq1 := Int.mul_ediv_add_emod num 2
+          have hq2 := Int.mul_ediv_add_emod (num / 2) n_dst
+          have hm1 : 0 ≤ num % 2 ∧ num % 2 < 2 := ⟨Int.emod_nonneg num (by decide), Int.emod_lt_of_pos num (by decide)⟩
+          have hm2 : 0 ≤ (num / 2) % n_dst ∧ (num / 2) % n_dst < n_dst :=
+            ⟨Int.emod_nonneg (num / 2) (by omega), Int.emod_lt_of_pos (num / 2) (by omega)⟩
+          have hcomm : ((num / 2) / n_dst) * (2 * n_dst) = 2 * (n_dst * ((num / 2) / n_dst)) := by
+            rw [Int.mul_comm ((num / 2) / n_dst), Int.mul_assoc]
+          omega
+        have hr_eq : aFxSubInt num (((num / 2) / n_dst) * (2 * n_dst)) = num - ((num / 2) / n_dst) * (2 * n_dst) :=
+          sub_id _ _ (by omega) hnum_hi (by omega) (by omega) (by omega) (by omega)
+        rw [hx1_eq, h2nd, hxd_eq, hr_eq]
+        revert hr_bounds
+        generalize (num - ((num / 2) / n_dst) * (2 * n_dst)) = r
+        intro hr_bounds
+        have hr16_eq : aFxMulInt r 16384 = r * 16384 :=
+          mul_id r 16384 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+        have hadd_eq : aFxAddInt (r * 16384) n_dst = r * 16384 + n_dst :=
+          add_id _ n_dst (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+        have hshr_w : aFxShrInt (r * 16384 + n_dst) 1 = (r * 16384 + n_dst) / 2 :=
+          shr_id _ 1 2 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+        have hdiv_w : aFxDivInt ((r * 16384 + n_dst) / 2) n_dst = ((r * 16384 + n_dst) / 2) / n_dst :=
+          div_id _ n_dst (by omega) (by omega) hd0 (by omega)
+        rw [hr16_eq, hadd_eq, hshr_w, hdiv_w]
+        have hw1_0 : 0 ≤ ((r * 16384 + n_dst) / 2) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+        have hw1_hi : ((r * 16384 + n_dst) / 2) / n_dst ≤ 16384 := by
+          have hq := Int.mul_ediv_add_emod ((r * 16384 + n_dst) / 2) n_dst
+          have hm0 : 0 ≤ ((r * 16384 + n_dst) / 2) % n_dst := Int.emod_nonneg _ (by omega)
+          have hmul : n_dst * (((r * 16384 + n_dst) / 2) / n_dst) < n_dst * 16385 := by
+            have hc : n_dst * 16385 = 16385 * n_dst := Int.mul_comm _ _
+            omega
+          have := mul_lt_cancel_pos (by omega : 0 < n_dst) hmul
+          omega
+        rw [sub_id 16384 (((r * 16384 + n_dst) / 2) / n_dst) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+        omega
+
+/-- P5 bilinear accumulators: horizontal Q8 intermediate stays in `[0, 65280]` and vertical
+8-bit output stays in `[0, 255]` with zero fixnum wrap. -/
+theorem p5_bilinear_accum_bounds (w0 w1 v0 v1 h0 h1 : Int)
+    (hw0 : 0 ≤ w0) (hw1 : 0 ≤ w1) (hsum : w0 + w1 = 16384)
+    (hv0 : 0 ≤ v0) (hv0m : v0 ≤ 255) (hv1 : 0 ≤ v1) (hv1m : v1 ≤ 255)
+    (hh0 : 0 ≤ h0) (hh0m : h0 ≤ 65280) (hh1 : 0 ≤ h1) (hh1m : h1 ≤ 65280) :
+    0 ≤ media_geom_bilinear_h_q8_typed w0 v0 w1 v1 ∧
+    media_geom_bilinear_h_q8_typed w0 v0 w1 v1 ≤ 65280 ∧
+    0 ≤ media_geom_bilinear_v_u8_typed w0 h0 w1 h1 ∧
+    media_geom_bilinear_v_u8_typed w0 h0 w1 h1 ≤ 255 := by
+  unfold media_geom_bilinear_h_q8_typed media_geom_bilinear_v_u8_typed
+  have hv0_b : 0 ≤ w0 * v0 ∧ w0 * v0 ≤ w0 * 255 := ⟨Int.mul_nonneg hw0 hv0, Int.mul_le_mul_of_nonneg_left hv0m hw0⟩
+  have hv1_b : 0 ≤ w1 * v1 ∧ w1 * v1 ≤ w1 * 255 := ⟨Int.mul_nonneg hw1 hv1, Int.mul_le_mul_of_nonneg_left hv1m hw1⟩
+  have hh0_b : 0 ≤ w0 * h0 ∧ w0 * h0 ≤ w0 * 65280 := ⟨Int.mul_nonneg hw0 hh0, Int.mul_le_mul_of_nonneg_left hh0m hw0⟩
+  have hh1_b : 0 ≤ w1 * h1 ∧ w1 * h1 ≤ w1 * 65280 := ⟨Int.mul_nonneg hw1 hh1, Int.mul_le_mul_of_nonneg_left hh1m hw1⟩
+  rw [mul_id w0 v0 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id w1 v1 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (w0 * v0) (w1 * v1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (w0 * v0 + w1 * v1) 32 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      shr_id (w0 * v0 + w1 * v1 + 32) 6 64 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide),
+      mul_id w0 h0 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id w1 h1 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (w0 * h0) (w1 * h1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (w0 * h0 + w1 * h1) 2097152 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      shr_id (w0 * h0 + w1 * h1 + 2097152) 22 4194304 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)]
+  omega
+
+private theorem area_overlap_formula (d i n_src n_dst : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576) (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) (hj0 : 0 ≤ i) (hj1 : i < n_src) :
+    media_geom_area_overlap_typed d i n_src n_dst =
+      let lo := max (i * n_dst) (d * n_src)
+      let hi := min ((i + 1) * n_dst) ((d + 1) * n_src)
+      if hi > lo then hi - lo else 0 := by
+  dsimp only
+  unfold media_geom_area_overlap_typed
+  have hid_b : 0 ≤ i * n_dst ∧ i * n_dst ≤ 1048576 * 1048576 :=
+    ⟨Int.mul_nonneg hj0 (by omega), mul_le_prod hj0 (by omega) (by omega) hd1⟩
+  have hds_b : 0 ≤ d * n_src ∧ d * n_src ≤ 1048576 * 1048576 :=
+    ⟨Int.mul_nonneg hi0 (by omega), mul_le_prod hi0 (by omega) (by omega) hs1⟩
+  have hi1d_b : 0 ≤ (i + 1) * n_dst ∧ (i + 1) * n_dst ≤ 1048576 * 1048576 :=
+    ⟨Int.mul_nonneg (by omega) (by omega), mul_le_prod (by omega) (by omega) (by omega) hd1⟩
+  have hd1s_b : 0 ≤ (d + 1) * n_src ∧ (d + 1) * n_src ≤ 1048576 * 1048576 :=
+    ⟨Int.mul_nonneg (by omega) (by omega), mul_le_prod (by omega) (by omega) (by omega) hs1⟩
+  rw [mul_id i n_dst (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id d n_src (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id i 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id d 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      mul_id (i + 1) n_dst (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id (d + 1) n_src (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      max2_eq _ _ (by omega) (by omega) (by omega) (by omega),
+      min2_eq _ _ (by omega) (by omega) (by omega) (by omega)]
+  dsimp only
+  have hmax : (if i * n_dst > d * n_src then i * n_dst else d * n_src) = max (i * n_dst) (d * n_src) := by
+    by_cases h : i * n_dst > d * n_src <;> simp only [h, ite_true, ite_false] <;> omega
+  have hmin : (if (i + 1) * n_dst < (d + 1) * n_src then (i + 1) * n_dst else (d + 1) * n_src) =
+      min ((i + 1) * n_dst) ((d + 1) * n_src) := by
+    by_cases h : (i + 1) * n_dst < (d + 1) * n_src <;> simp only [h, ite_true, ite_false] <;> omega
+  simp only [hmax, hmin]
+  have hlo_b : 0 ≤ max (i * n_dst) (d * n_src) ∧ max (i * n_dst) (d * n_src) ≤ 1048576 * 1048576 := by omega
+  have hhi_b : 0 ≤ min ((i + 1) * n_dst) ((d + 1) * n_src) ∧
+      min ((i + 1) * n_dst) ((d + 1) * n_src) ≤ 1048576 * 1048576 := by omega
+  simp only [wrap_id (min ((i + 1) * n_dst) ((d + 1) * n_src)) (by omega) (by omega),
+      wrap_id (max (i * n_dst) (d * n_src)) (by omega) (by omega)]
+  by_cases hgt : min ((i + 1) * n_dst) ((d + 1) * n_src) > max (i * n_dst) (d * n_src)
+  · simp only [hgt, dite_true, ite_true]
+    exact sub_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  · simp only [hgt, dite_false, ite_false]
+
+/-- P5 area taps and overlap bounds: tap indices lie in `[0, n_src - 1]` with `start <= end`,
+each overlap lies in `[0, n_dst]`, and overlaps vanish outside `[start, end]`. -/
+theorem p5_area_taps_and_overlap_bounds (d i n_src n_dst : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576)
+    (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) (hj0 : 0 ≤ i) (hj1 : i < n_src) :
+    let s := media_geom_area_tap_start_typed d n_src n_dst
+    let e := media_geom_area_tap_end_typed d n_src n_dst
+    let ov := media_geom_area_overlap_typed d i n_src n_dst
+    0 ≤ s ∧ s ≤ e ∧ e ≤ n_src - 1 ∧ 0 ≤ ov ∧ ov ≤ n_dst ∧
+    (i < s ∨ i > e → ov = 0) := by
+  dsimp only
+  rw [area_overlap_formula d i n_src n_dst hs0 hs1 hd0 hd1 hi0 hi1 hj0 hj1]
+  dsimp only
+  have hi1d_eq : (i + 1) * n_dst = i * n_dst + n_dst := by rw [Int.add_mul]; omega
+  have hov_b : 0 ≤ (if min ((i + 1) * n_dst) ((d + 1) * n_src) > max (i * n_dst) (d * n_src)
+      then min ((i + 1) * n_dst) ((d + 1) * n_src) - max (i * n_dst) (d * n_src) else 0) ∧
+      (if min ((i + 1) * n_dst) ((d + 1) * n_src) > max (i * n_dst) (d * n_src)
+      then min ((i + 1) * n_dst) ((d + 1) * n_src) - max (i * n_dst) (d * n_src) else 0) ≤ n_dst := by
+    split <;> omega
+  unfold media_geom_area_tap_start_typed media_geom_area_tap_end_typed
+  simp only [wrap_id n_src (by omega) (by omega), wrap_id n_dst (by omega) (by omega),
+      wrap_id d (by omega) (by omega), wrap_c 0, wrap_c 1]
+  by_cases hs1_eq : n_src ≤ 1
+  · have ht1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = true := by simp [hs1_eq]
+    have ht2 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = true := by simp [hs1_eq]
+    simp only [ht1, ht2, dite_true]
+    refine ⟨by omega, by omega, by omega, hov_b.1, hov_b.2, ?_⟩
+    intro hor; omega
+  · have hfl2 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = false := by
+      have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d < 0) := by omega
+      simp [this.1, this.2.1, this.2.2]
+    simp only [hfl2, Bool.false_eq_true, dite_false]
+    have hd1_eq : aFxAddInt d 1 = d + 1 := add_id d 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have hd1s_lo : 1 ≤ (d + 1) * n_src := by
+      have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ d + 1) (by decide) hs0
+      omega
+    have hd1s_hi : (d + 1) * n_src ≤ 1048576 * 1048576 := mul_le_prod (by omega) (by omega) (by omega) hs1
+    have hd1s : aFxMulInt (d + 1) n_src = (d + 1) * n_src :=
+      mul_id (d + 1) n_src (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have he_num : aFxSubInt ((d + 1) * n_src) 1 = (d + 1) * n_src - 1 :=
+      sub_id _ 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have he_div : aFxDivInt ((d + 1) * n_src - 1) n_dst = ((d + 1) * n_src - 1) / n_dst :=
+      div_id _ n_dst (by omega) (by omega) hd0 (by omega)
+    have hev0 : 0 ≤ ((d + 1) * n_src - 1) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+    have hev_lt : ((d + 1) * n_src - 1) / n_dst < n_src := by
+      have hq := Int.mul_ediv_add_emod ((d + 1) * n_src - 1) n_dst
+      have hm0 : 0 ≤ ((d + 1) * n_src - 1) % n_dst := Int.emod_nonneg _ (by omega)
+      have htop : (d + 1) * n_src ≤ n_dst * n_src := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+      exact mul_lt_cancel_pos (by omega : 0 < n_dst) (by omega)
+    simp only [hd1_eq, hd1s, he_num, he_div,
+        wrap_id (((d + 1) * n_src - 1) / n_dst) (by omega) (by omega),
+        show ¬(((d + 1) * n_src - 1) / n_dst ≥ n_src) by omega, dite_false]
+    have hgt_zero : i > ((d + 1) * n_src - 1) / n_dst →
+        (if min ((i + 1) * n_dst) ((d + 1) * n_src) > max (i * n_dst) (d * n_src)
+         then min ((i + 1) * n_dst) ((d + 1) * n_src) - max (i * n_dst) (d * n_src) else 0) = 0 := by
+      intro higt
+      have hq := Int.mul_ediv_add_emod ((d + 1) * n_src - 1) n_dst
+      have hm1 : ((d + 1) * n_src - 1) % n_dst < n_dst := Int.emod_lt_of_pos _ (by omega)
+      have hle : (((d + 1) * n_src - 1) / n_dst + 1) * n_dst ≤ i * n_dst :=
+        Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+      have hexp : (((d + 1) * n_src - 1) / n_dst + 1) * n_dst = n_dst * (((d + 1) * n_src - 1) / n_dst) + n_dst := by
+        rw [Int.add_mul, Int.mul_comm _ n_dst]; omega
+      have hnotgt : ¬(min ((i + 1) * n_dst) ((d + 1) * n_src) > max (i * n_dst) (d * n_src)) := by omega
+      simp only [hnotgt, ite_false]
+    by_cases hd_z : d ≤ 0
+    · have ht1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = true := by simp [hd_z]
+      simp only [ht1, dite_true]
+      refine ⟨by omega, by omega, by omega, hov_b.1, hov_b.2, ?_⟩
+      intro hor; exact hgt_zero (by omega)
+    · have hfl1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = false := by
+        have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d ≤ 0) := by omega
+        simp [this.1, this.2.1, this.2.2]
+      simp only [hfl1, Bool.false_eq_true, dite_false]
+      have hds_lo : 0 ≤ d * n_src := Int.mul_nonneg hi0 (by omega)
+      have hds_hi : d * n_src ≤ 1048576 * 1048576 := mul_le_prod hi0 (by omega) (by omega) hs1
+      have hds : aFxMulInt d n_src = d * n_src :=
+        mul_id d n_src (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+      have hs_div : aFxDivInt (d * n_src) n_dst = (d * n_src) / n_dst :=
+        div_id _ n_dst hds_lo (by omega) hd0 (by omega)
+      have hsv0 : 0 ≤ (d * n_src) / n_dst := Int.ediv_nonneg hds_lo (by omega)
+      have hds_le_end : d * n_src ≤ (d + 1) * n_src - 1 := by rw [Int.add_mul]; omega
+      have hsv_le_ev : (d * n_src) / n_dst ≤ ((d + 1) * n_src - 1) / n_dst :=
+        Int.ediv_le_ediv (by omega) hds_le_end
+      simp only [hds, hs_div,
+          wrap_id ((d * n_src) / n_dst) (by omega) (by omega),
+          show ¬((d * n_src) / n_dst ≥ n_src) by omega, dite_false]
+      refine ⟨hsv0, hsv_le_ev, by omega, hov_b.1, hov_b.2, ?_⟩
+      intro hor
+      rcases hor with hilt | higt
+      · have hq := Int.mul_ediv_add_emod (d * n_src) n_dst
+        have hm0 : 0 ≤ (d * n_src) % n_dst := Int.emod_nonneg _ (by omega)
+        have hle : (i + 1) * n_dst ≤ ((d * n_src) / n_dst) * n_dst :=
+          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+        have hcomm : ((d * n_src) / n_dst) * n_dst = n_dst * ((d * n_src) / n_dst) := Int.mul_comm _ _
+        have hnotgt : ¬(min ((i + 1) * n_dst) ((d + 1) * n_src) > max (i * n_dst) (d * n_src)) := by omega
+        simp only [hnotgt, ite_false]
+      · exact hgt_zero higt
+
+/-- Specification sum of area overlaps over source indices `0 .. k - 1`. -/
+def areaOverlapSum (d n_src n_dst : Int) : Nat → Int
+  | 0 => 0
+  | k + 1 => areaOverlapSum d n_src n_dst k + media_geom_area_overlap_typed d k n_src n_dst
+
+private theorem area_overlap_sum_prefix (d n_src n_dst : Int) (k : Nat)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576) (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) (hk : (k : Int) ≤ n_src) :
+    areaOverlapSum d n_src n_dst k =
+      max (d * n_src) (min ((k : Int) * n_dst) ((d + 1) * n_src)) - d * n_src := by
+  induction k with
+  | zero =>
+    unfold areaOverlapSum
+    have h0 : ((0 : Nat) : Int) * n_dst = 0 := by omega
+    have hds0 : 0 ≤ d * n_src := Int.mul_nonneg hi0 (by omega)
+    rw [h0]; omega
+  | succ k ih =>
+    unfold areaOverlapSum
+    rw [ih (by omega), area_overlap_formula d k n_src n_dst hs0 hs1 hd0 hd1 hi0 hi1 (by omega) (by omega)]
+    dsimp only
+    have hstep1 : ((k + 1 : Nat) : Int) * n_dst = (k : Int) * n_dst + n_dst := by
+      have : ((k + 1 : Nat) : Int) = (k : Int) + 1 := by omega
+      rw [this, Int.add_mul]; omega
+    have hstep2 : ((k : Int) + 1) * n_dst = (k : Int) * n_dst + n_dst := by
+      rw [Int.add_mul]; omega
+    rw [hstep1, hstep2]
+    have hle : d * n_src ≤ (d + 1) * n_src := by rw [Int.add_mul]; omega
+    split <;> omega
+
+/-- P5 exact area overlap conservation: summing `area-overlap` across `0 .. n_src - 1` equals `n_src`. -/
+theorem p5_area_overlap_sum (d n_src n_dst : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576) (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) :
+    areaOverlapSum d n_src n_dst n_src.toNat = n_src := by
+  have hk : (n_src.toNat : Int) = n_src := Int.toNat_of_nonneg (by omega)
+  rw [area_overlap_sum_prefix d n_src n_dst n_src.toNat hs0 hs1 hd0 hd1 hi0 hi1 (by omega), hk]
+  have h1 : (d + 1) * n_src ≤ n_src * n_dst := by
+    have := Int.mul_le_mul_of_nonneg_right (by omega : d + 1 ≤ n_dst) (by omega : 0 ≤ n_src)
+    have hc : n_dst * n_src = n_src * n_dst := Int.mul_comm _ _
+    omega
+  have h2 : (d + 1) * n_src = d * n_src + n_src := by rw [Int.add_mul]; omega
+  omega
+
+/-- P5 area accumulators: horizontal Q8 intermediate stays in `[0, 65280]` and vertical
+8-bit output stays in `[0, 255]` with zero fixnum wrap. -/
+theorem p5_area_accum_bounds (sum_v sum_h n_src : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576)
+    (hv0 : 0 ≤ sum_v) (hv1 : sum_v ≤ 255 * n_src)
+    (hh0 : 0 ≤ sum_h) (hh1 : sum_h ≤ 65280 * n_src) :
+    0 ≤ media_geom_area_h_q8_typed sum_v n_src ∧
+    media_geom_area_h_q8_typed sum_v n_src ≤ 65280 ∧
+    0 ≤ media_geom_area_v_u8_typed sum_h n_src ∧
+    media_geom_area_v_u8_typed sum_h n_src ≤ 255 := by
+  unfold media_geom_area_h_q8_typed media_geom_area_v_u8_typed
+  simp only [wrap_id n_src (by omega) (by omega), wrap_c 0, show ¬(n_src ≤ 0) by omega, dite_false]
+  have hv_m : aFxMulInt sum_v 256 = sum_v * 256 :=
+    mul_id sum_v 256 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hsr : aFxShrInt n_src 1 = n_src / 2 :=
+    shr_id n_src 1 2 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  have hv_a : aFxAddInt (sum_v * 256) (n_src / 2) = sum_v * 256 + n_src / 2 :=
+    add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have hv_d : aFxDivInt (sum_v * 256 + n_src / 2) n_src = (sum_v * 256 + n_src / 2) / n_src :=
+    div_id _ n_src (by omega) (by omega) hs0 (by omega)
+  have hh_m : aFxMulInt 128 n_src = 128 * n_src :=
+    mul_id 128 n_src (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+  have hh_a : aFxAddInt sum_h (128 * n_src) = sum_h + 128 * n_src :=
+    add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have hh_s : aFxShrInt (sum_h + 128 * n_src) 8 = (sum_h + 128 * n_src) / 256 :=
+    shr_id _ 8 256 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  have hh_d : aFxDivInt ((sum_h + 128 * n_src) / 256) n_src = ((sum_h + 128 * n_src) / 256) / n_src :=
+    div_id _ n_src (by omega) (by omega) hs0 (by omega)
+  rw [hv_m, hsr, hv_a, hv_d, hh_m, hh_a, hh_s, hh_d]
+  have h1 : 0 ≤ (sum_v * 256 + n_src / 2) / n_src := Int.ediv_nonneg (by omega) (by omega)
+  have h2 : (sum_v * 256 + n_src / 2) / n_src ≤ 65280 := by
+    have hq := Int.mul_ediv_add_emod (sum_v * 256 + n_src / 2) n_src
+    have hm0 : 0 ≤ (sum_v * 256 + n_src / 2) % n_src := Int.emod_nonneg _ (by omega)
+    have hmul : n_src * ((sum_v * 256 + n_src / 2) / n_src) < n_src * 65281 := by
+      have hc : n_src * 65281 = 65281 * n_src := Int.mul_comm _ _
+      omega
+    have := mul_lt_cancel_pos (by omega : 0 < n_src) hmul
+    omega
+  have h3 : 0 ≤ ((sum_h + 128 * n_src) / 256) / n_src := Int.ediv_nonneg (by omega) (by omega)
+  have h4 : ((sum_h + 128 * n_src) / 256) / n_src ≤ 255 := by
+    have hq := Int.mul_ediv_add_emod ((sum_h + 128 * n_src) / 256) n_src
+    have hm0 : 0 ≤ ((sum_h + 128 * n_src) / 256) % n_src := Int.emod_nonneg _ (by omega)
+    have hmul : n_src * (((sum_h + 128 * n_src) / 256) / n_src) < n_src * 256 := by
+      have hc : n_src * 256 = 256 * n_src := Int.mul_comm _ _
+      omega
+    have := mul_lt_cancel_pos (by omega : 0 < n_src) hmul
+    omega
+  exact ⟨h1, h2, h3, h4⟩
+
+/-- P5 area tap count bound: each output coordinate `d` uses at most `ceil(n_src / n_dst) + 1` taps,
+matching the `i64-vec` tap table allocation in `lib/media_resize.aln`. -/
+theorem p5_area_tap_count_bound (d n_src n_dst : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576) (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) :
+    media_geom_area_tap_end_typed d n_src n_dst - media_geom_area_tap_start_typed d n_src n_dst + 1 ≤
+      (n_src + n_dst - 1) / n_dst + 1 := by
+  unfold media_geom_area_tap_start_typed media_geom_area_tap_end_typed
+  simp only [wrap_id n_src (by omega) (by omega), wrap_id n_dst (by omega) (by omega),
+      wrap_id d (by omega) (by omega), wrap_c 0, wrap_c 1]
+  by_cases hs1_eq : n_src ≤ 1
+  · have ht1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = true := by simp [hs1_eq]
+    have ht2 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = true := by simp [hs1_eq]
+    simp only [ht1, ht2, dite_true]
+    have : 0 ≤ (n_src + n_dst - 1) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+    omega
+  · have hfl2 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = false := by
+      have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d < 0) := by omega
+      simp [this.1, this.2.1, this.2.2]
+    simp only [hfl2, Bool.false_eq_true, dite_false]
+    have hd1_eq : aFxAddInt d 1 = d + 1 := add_id d 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have hd1s_lo : 1 ≤ (d + 1) * n_src := by
+      have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ d + 1) (by decide) hs0; omega
+    have hd1s_hi : (d + 1) * n_src ≤ 1048576 * 1048576 := mul_le_prod (by omega) (by omega) (by omega) hs1
+    have hd1s : aFxMulInt (d + 1) n_src = (d + 1) * n_src := mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have he_num : aFxSubInt ((d + 1) * n_src) 1 = (d + 1) * n_src - 1 := sub_id _ 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have he_div : aFxDivInt ((d + 1) * n_src - 1) n_dst = ((d + 1) * n_src - 1) / n_dst := div_id _ n_dst (by omega) (by omega) hd0 (by omega)
+    have hev0 : 0 ≤ ((d + 1) * n_src - 1) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+    have hev_lt : ((d + 1) * n_src - 1) / n_dst < n_src := by
+      have hq := Int.mul_ediv_add_emod ((d + 1) * n_src - 1) n_dst
+      have hm0 : 0 ≤ ((d + 1) * n_src - 1) % n_dst := Int.emod_nonneg _ (by omega)
+      have htop : (d + 1) * n_src ≤ n_dst * n_src := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+      exact mul_lt_cancel_pos (by omega : 0 < n_dst) (by omega)
+    simp only [hd1_eq, hd1s, he_num, he_div,
+        wrap_id (((d + 1) * n_src - 1) / n_dst) (by omega) (by omega),
+        show ¬(((d + 1) * n_src - 1) / n_dst ≥ n_src) by omega, dite_false]
+    have hqe := Int.mul_ediv_add_emod ((d + 1) * n_src - 1) n_dst
+    have hme0 : 0 ≤ ((d + 1) * n_src - 1) % n_dst := Int.emod_nonneg _ (by omega)
+    have hqc := Int.mul_ediv_add_emod (n_src + n_dst - 1) n_dst
+    have hmc1 : (n_src + n_dst - 1) % n_dst < n_dst := Int.emod_lt_of_pos _ (by omega)
+    have hexp : (d + 1) * n_src = d * n_src + n_src := by rw [Int.add_mul]; omega
+    by_cases hd_z : d ≤ 0
+    · have ht1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = true := by simp [hd_z]
+      simp only [ht1, dite_true]
+      have hdz : d = 0 := by omega
+      subst hdz
+      have hmul : n_dst * (((0 + 1) * n_src - 1) / n_dst) ≤ n_dst * ((n_src + n_dst - 1) / n_dst) := by omega
+      have := mul_le_cancel_pos (by omega : 0 < n_dst) hmul
+      omega
+    · have hfl1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = false := by
+        have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d ≤ 0) := by omega
+        simp [this.1, this.2.1, this.2.2]
+      simp only [hfl1, Bool.false_eq_true, dite_false]
+      have hds_lo : 0 ≤ d * n_src := Int.mul_nonneg hi0 (by omega)
+      have hds_hi : d * n_src ≤ 1048576 * 1048576 := mul_le_prod hi0 (by omega) (by omega) hs1
+      have hds : aFxMulInt d n_src = d * n_src := mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+      have hs_div : aFxDivInt (d * n_src) n_dst = (d * n_src) / n_dst := div_id _ n_dst hds_lo (by omega) hd0 (by omega)
+      have hsv0 : 0 ≤ (d * n_src) / n_dst := Int.ediv_nonneg hds_lo (by omega)
+      have hsv_lt : (d * n_src) / n_dst < n_src := by
+        have hqs := Int.mul_ediv_add_emod (d * n_src) n_dst
+        have hms0 : 0 ≤ (d * n_src) % n_dst := Int.emod_nonneg _ (by omega)
+        have htop : d * n_src < n_dst * n_src := Int.mul_lt_mul_of_pos_right hi1 (by omega)
+        exact mul_lt_cancel_pos (by omega : 0 < n_dst) (by omega)
+      simp only [hds, hs_div,
+          wrap_id ((d * n_src) / n_dst) (by omega) (by omega),
+          show ¬((d * n_src) / n_dst ≥ n_src) by omega, dite_false]
+      have hqs := Int.mul_ediv_add_emod (d * n_src) n_dst
+      have hms1 : (d * n_src) % n_dst < n_dst := Int.emod_lt_of_pos _ (by omega)
+      have hmul : n_dst * (((d + 1) * n_src - 1) / n_dst - (d * n_src) / n_dst) <
+          n_dst * ((n_src + n_dst - 1) / n_dst + 1) := by
+        rw [Int.mul_sub, Int.mul_add, Int.mul_one]; omega
+      have := mul_lt_cancel_pos (by omega : 0 < n_dst) hmul
+      omega
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -1117,5 +3301,29 @@ theorem p3_paeth_col0_up (b : Int) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :
 #print axioms p3_paeth_in_u8
 #print axioms p3_paeth_row0_sub
 #print axioms p3_paeth_col0_up
+#print axioms p4_check_dims_code_ok_iff
+#print axioms p4_check_dims_code_exact
+#print axioms p4_check_dims_bytes_spec
+#print axioms p4_check_frame_dims_ok_iff
+#print axioms p5_bilinear_taps_and_weights
+#print axioms p5_bilinear_accum_bounds
+#print axioms p5_area_taps_and_overlap_bounds
+#print axioms p5_area_overlap_sum
+#print axioms p5_area_accum_bounds
+#print axioms p5_area_tap_count_bound
+#print axioms p6_plane_row_in_bounds
+#print axioms p6_plane_row_span_eq
+#print axioms p6_spans_disjoint_sound
+#print axioms p7_yuv_ref_in_u8
+#print axioms p7_yuv_ref_r_within_one
+#print axioms p7_yuv_ref_g_within_one
+#print axioms p7_yuv_ref_b_within_one
+#print axioms p8_lut_pos_idx_frac_bounds
+#print axioms p8_lut_tet_weights_sum
+#print axioms p8_lut_tet_axis_weights
+#print axioms p8_lut_identity_exact
+#print axioms p8_lut_identity_3d_exact
+#print axioms p8_lut_affine_within_one
+#print axioms p8_premul_u8_exact
 
 end MediaProofs

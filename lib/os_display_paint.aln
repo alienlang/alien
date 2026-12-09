@@ -87,6 +87,22 @@
   (def- dims-ok-p ((w i64) (h i64)) -> bool
     (and (fx>= w 1) (fx<= w (UI-MAX-FB-W)) (fx>= h 1) (fx<= h (UI-MAX-FB-H))))
 
+  ;; Minimum framebuffer width needed to lay out the Alien button, 3 indicator slots and clock without overlap.
+  (def- min-strip-w () -> i64
+    (fx+ (disp/UI-STRIP-BUTTON-W) (fx+ (fx* (disp/UI-STRIP-SLOTS) (disp/UI-STRIP-SLOT-W)) (disp/UI-STRIP-CLOCK-W))))
+
+  ;; True when framebuffer width and strip height hold every trusted strip region on screen without clipping or overlap.
+  (def- strip-dims-ok-p ((w i64) (h i64) (strip-h i64)) -> bool
+    (and (dims-ok-p w h) (fx>= w (min-strip-w)) (fx>= strip-h 40) (fx<= strip-h h)))
+
+  ;; Overflow-safe min(hi, x + delta) for delta >= 0 and hi >= 0 (never wraps on x < 0 or large delta).
+  (def- add-clamp-hi ((x i64) (delta i64) (hi i64)) -> i64
+    (cond
+      ((fx>= x hi) hi)
+      ((fx< x 0) (min-i hi (fx+ x delta)))
+      ((fx> delta (fx- hi x)) hi)
+      (t (fx+ x delta))))
+
   ;; Pack opaque RGBA8 (r, g, b in 0..255; alpha is always forced to 255 per Section 5.2).
   (def os-paint-rgba ((r i64) (g i64) (b i64)) -> i64
     (fxor (fxshl (fxand r 255) 24)
@@ -185,7 +201,7 @@
       (let* ((nx (uidirtytiles-nx dt)) (ny (uidirtytiles-ny dt))
              (max-x (fx* nx 256)) (max-y (fx* ny 256))
              (x0 (max-i 0 x)) (y0 (max-i 0 y))
-             (x1 (min-i max-x (fx+ x w))) (y1 (min-i max-y (fx+ y h))))
+             (x1 (add-clamp-hi x w max-x)) (y1 (add-clamp-hi y h max-y)))
         (if (or (fx<= x1 x0) (fx<= y1 y0))
           dt
           (let ((tx0 (fx/ x0 256)) (ty0 (fx/ y0 256))
@@ -223,8 +239,8 @@
       (let* ((cx0 (max-i 0 (vec-ref clip 0))) (cy0 (max-i 0 (vec-ref clip 1)))
              (cx1 (min-i bw (vec-ref clip 2))) (cy1 (min-i bh (vec-ref clip 3)))
              (x0 (max-i cx0 x)) (y0 (max-i cy0 y))
-             (x1 (min-i cx1 (if (fx> w (fx- cx1 x)) cx1 (fx+ x w))))
-             (y1 (min-i cy1 (if (fx> h (fx- cy1 y)) cy1 (fx+ y h)))))
+             (x1 (add-clamp-hi x w cx1))
+             (y1 (add-clamp-hi y h cy1)))
         (if (or (fx<= x1 x0) (fx<= y1 y0))
           buf
           (u8-vec-copy-str-2d buf (fxshl (fx+ (fx* y0 bw) x0) 2) (fxshl bw 2) (fx- y1 y0)
@@ -236,10 +252,12 @@
     (if (or (fx<= w 0) (fx<= h 0))
       buf
       (let* ((s (min-i (min-i w h) (max-i 1 sw)))
+             (ry (add-clamp-hi y (fx- h s) bh))
+             (rx (add-clamp-hi x (fx- w s) bw))
              ((b1 !u8-vec) (fill-rect! buf bw bh x y w s rgba clip))
-             ((b2 !u8-vec) (fill-rect! b1 bw bh x (fx- (fx+ y h) s) w s rgba clip))
+             ((b2 !u8-vec) (if (fx< ry bh) (fill-rect! b1 bw bh x ry w s rgba clip) b1))
              ((b3 !u8-vec) (fill-rect! b2 bw bh x y s h rgba clip)))
-        (fill-rect! b3 bw bh (fx- (fx+ x w) s) y s h rgba clip))))
+        (if (fx< rx bw) (fill-rect! b3 bw bh rx y s h rgba clip) b3))))
 
   ;; Set one opaque pixel at (x, y) if inside clip and [0, bw) x [0, bh).
   (def- set-px! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (r i64) (g i64) (b i64) (clip (vec i64))) -> !u8-vec
@@ -277,17 +295,21 @@
     (draw-text-loop! buf bw bh x y s 0 (len s)
                      (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) clip))
 
-  ;; Loop behind draw-text! (passes raw byte directly to glyph-rows! -> font/os-ui-font-row).
+  ;; Loop behind draw-text! (passes raw byte directly to glyph-rows! -> font/os-ui-font-row, overflow-safe x).
   (def- draw-text-loop! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (s str) (i i64) (n i64)
                          (r i64) (g i64) (b i64) (clip (vec i64))) -> !u8-vec
-    (if (fx>= i n)
-      buf
-      (let* ((gx (fx+ x (fx* i 8)))
-             ((b1 !u8-vec)
-              (if (or (fx>= gx (min-i bw (vec-ref clip 2))) (fx<= (fx+ gx 8) (max-i 0 (vec-ref clip 0))))
-                buf
-                (glyph-rows! buf bw bh gx y (byte s i) 0 r g b clip))))
-        (draw-text-loop! b1 bw bh x y s (fx+ i 1) n r g b clip))))
+    (let ((cx0 (max-i 0 (vec-ref clip 0))) (cx1 (min-i bw (vec-ref clip 2))))
+      (if (or (fx>= i n) (fx>= x cx1))
+        buf
+        (let* ((dx (fx* i 8))
+               (gx (add-clamp-hi x dx cx1)))
+          (if (fx>= gx cx1)
+            buf
+            (let (((b1 !u8-vec)
+                   (if (fx<= (add-clamp-hi gx 8 cx1) cx0)
+                     buf
+                     (glyph-rows! buf bw bh gx y (byte s i) 0 r g b clip))))
+              (draw-text-loop! b1 bw bh x y s (fx+ i 1) n r g b clip)))))))
 
   ;; Copy one clipped scanline of an RGBA8 source string into buf at row dy, forcing every alpha byte to 255.
   (def- blit-row-opaque! ((buf !u8-vec) (src str) (dst-off i64) (src-off i64) (rem i64)) -> !u8-vec
@@ -302,13 +324,17 @@
   ;; Blit RGBA8 pixel buffer src (sw x sh) at (dx, dy) opaque (alpha forced to 255), hard-clipped to clip.
   (def- blit-opaque! ((buf !u8-vec) (bw i64) (bh i64) (dx i64) (dy i64) (sw i64) (sh i64) (src str)
                       (clip (vec i64))) -> !u8-vec
-    (let* ((x0 (max-i (max-i 0 (vec-ref clip 0)) dx))
-           (y0 (max-i (max-i 0 (vec-ref clip 1)) dy))
-           (x1 (min-i (min-i bw (vec-ref clip 2)) (fx+ dx sw)))
-           (y1 (min-i (min-i bh (vec-ref clip 3)) (fx+ dy sh))))
-      (if (or (fx<= x1 x0) (fx<= y1 y0) (fx<= sw 0) (fx<= sh 0) (fx< (len src) (fx* (fx* 4 sw) sh)))
-        buf
-        (blit-rows-loop! buf bw sw src dx dy x0 x1 y0 y1))))
+    (if (or (fx<= sw 0) (fx<= sh 0) (fx> sw (UI-MAX-FB-W)) (fx> sh (UI-MAX-FB-H))
+            (fx< (len src) (fx* (fx* 4 sw) sh)))
+      buf
+      (let* ((cx1 (min-i bw (vec-ref clip 2))) (cy1 (min-i bh (vec-ref clip 3)))
+             (x0 (max-i (max-i 0 (vec-ref clip 0)) dx))
+             (y0 (max-i (max-i 0 (vec-ref clip 1)) dy))
+             (x1 (add-clamp-hi dx sw cx1))
+             (y1 (add-clamp-hi dy sh cy1)))
+        (if (or (fx<= x1 x0) (fx<= y1 y0))
+          buf
+          (blit-rows-loop! buf bw sw src dx dy x0 x1 y0 y1)))))
 
   ;; Row loop behind blit-opaque!.
   (def- blit-rows-loop! ((buf !u8-vec) (bw i64) (sw i64) (src str) (dx i64) (dy i64) (x0 i64) (x1 i64)
@@ -371,9 +397,11 @@
                                    (disp/uidrawcmd-text c) (disp/uidrawcmd-rgba c) cur)
                        bw bh sx sy (cdr cs) cstack))
           ((fx= k (disp/CMD-PUSH-CLIP))
-           (let ((nc (clip-isect cur (vec (fx+ sx (disp/uidrawcmd-x c)) (fx+ sy (disp/uidrawcmd-y c))
-                                          (fx+ (fx+ sx (disp/uidrawcmd-x c)) (disp/uidrawcmd-w c))
-                                          (fx+ (fx+ sy (disp/uidrawcmd-y c)) (disp/uidrawcmd-h c))))))
+           (let* ((px (fx+ sx (disp/uidrawcmd-x c)))
+                  (py (fx+ sy (disp/uidrawcmd-y c)))
+                  (pw (max-i 0 (disp/uidrawcmd-w c)))
+                  (ph (max-i 0 (disp/uidrawcmd-h c)))
+                  (nc (clip-isect cur (vec px py (add-clamp-hi px pw bw) (add-clamp-hi py ph bh)))))
              (exec-cmds! buf bw bh sx sy (cdr cs) (cons nc cstack))))
           ((fx= k (disp/CMD-POP-CLIP))
            (exec-cmds! buf bw bh sx sy (cdr cs) (if (null (cdr cstack)) cstack (cdr cstack))))
@@ -529,7 +557,7 @@
 
   ;; Render the trusted strip independently into a 4 * w * strip-h scratch buffer from TCB state only.
   (def os-paint-strip-scratch ((w i64) (strip-h i64) (st disp/UiStrip) (clock-str str)) -> u8-vec
-    (if (not (dims-ok-p w strip-h))
+    (if (not (strip-dims-ok-p w strip-h strip-h))
       (u8-vec-make 0 0)
       (let (((b0 !u8-vec) (u8-vec-make (fxshl (fx* w strip-h) 2) 0)))
         (draw-strip-into! b0 w strip-h strip-h st clock-str))))
@@ -541,12 +569,12 @@
       ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
       (t (eq-bytes-loop a b (fx+ i 1) n))))
 
-  ;; Mandatory Section 5.2 strip self-check: validates certified framebuffer dimensions AND exact full length
-  ;; 4 * w * h (rejecting truncated buffers), then re-renders the strip into a fresh scratch buffer from TCB
-  ;; state and compares every byte of rows [0, strip-h) with fb.
+  ;; Mandatory Section 5.2 strip self-check: validates certified framebuffer & strip dimensions (ensuring every
+  ;; indicator slot, label and Alien button fits on screen without overlap) AND exact full length 4 * w * h
+  ;; (rejecting truncated buffers), then re-renders the strip into a fresh scratch buffer and compares every byte.
   (def os-paint-strip-verify ((fb UiFramebuffer) (strip-h i64) (st disp/UiStrip) (clock-str str)) -> bool
     (let* ((w (uiframebuffer-w fb)) (h (uiframebuffer-h fb)))
-      (if (or (not (dims-ok-p w h)) (fx<= strip-h 0) (fx> strip-h h)
+      (if (or (not (strip-dims-ok-p w h strip-h))
               (not (fx= (u8-vec-len (uiframebuffer-pixels fb)) (fxshl (fx* w h) 2))))
         nil
         (let ((n (fxshl (fx* w strip-h) 2))
@@ -623,26 +651,29 @@
   ;; Paint one TCB launcher tile (112 x 112, raw 96x96 RGBA8 icon or fallback + wrapped 1..16-byte app name).
   (def os-paint-render-launcher-tile ((fb UiFramebuffer) (x i64) (y i64) (name str) (icon-rgba str)
                                       (selected bool) (running bool)) -> UiFramebuffer
-    (let* ((bw (uiframebuffer-w fb)) (bh (uiframebuffer-h fb))
-           (clip (vec 0 0 bw bh)) (tclip (vec x y (fx+ x 112) (fx+ y 112)))
-           (bg (if selected (os-paint-rgba 54 102 168) (os-paint-rgba 32 40 54)))
-           (nlen (len name))
-           (line1 (if (fx> nlen 12) (sub name 0 12) name))
-           (line2 (if (fx> nlen 12) (sub name 12 nlen) ""))
-           ((b0 !u8-vec) (u8-vec-make (u8-vec-len (uiframebuffer-pixels fb)) 0))
-           ((b1 !u8-vec) (u8-vec-blit-2d b0 0 (fxshl bw 2) (uiframebuffer-pixels fb) 0 (fxshl bw 2) (fxshl bw 2) bh))
-           ((b2 !u8-vec) (fill-rect! b1 bw bh x y 112 112 bg clip))
-           ((b3 !u8-vec) (if (fx= (len icon-rgba) (fx* (fx* 96 96) 4))
-                           (blit-opaque! b2 bw bh (fx+ x 8) (fx+ y 4) 96 70 icon-rgba tclip)
-                           (fill-rect! b2 bw bh (fx+ x 8) (fx+ y 4) 96 68 (os-paint-rgba 68 88 122) tclip)))
-           ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ x 8) (fx+ y 74) line1 (os-paint-rgba 246 250 255) tclip))
-           ((b5 !u8-vec) (if (fx> (len line2) 0)
-                           (draw-text! b4 bw bh (fx+ x 8) (fx+ y 90) line2 (os-paint-rgba 246 250 255) tclip)
-                           b4))
-           ((b6 !u8-vec) (if running
-                           (fill-rect! b5 bw bh (fx+ x 48) (fx+ y 108) 16 4 (os-paint-rgba 88 214 142) tclip)
-                           b5)))
-      (make-uiframebuffer bw bh b6)))
+    (let ((bw (uiframebuffer-w fb)) (bh (uiframebuffer-h fb)) (px (uiframebuffer-pixels fb)))
+      (if (or (not (dims-ok-p bw bh)) (not (fx= (u8-vec-len px) (fxshl (fx* bw bh) 2))))
+        fb
+        (let* ((clip (vec 0 0 bw bh))
+               (tclip (vec (max-i 0 x) (max-i 0 y) (add-clamp-hi x 112 bw) (add-clamp-hi y 112 bh)))
+               (bg (if selected (os-paint-rgba 54 102 168) (os-paint-rgba 32 40 54)))
+               (nlen (len name))
+               (line1 (if (fx> nlen 12) (sub name 0 12) name))
+               (line2 (if (fx> nlen 12) (sub name 12 nlen) ""))
+               ((b0 !u8-vec) (u8-vec-make (u8-vec-len px) 0))
+               ((b1 !u8-vec) (u8-vec-blit-2d b0 0 (fxshl bw 2) px 0 (fxshl bw 2) (fxshl bw 2) bh))
+               ((b2 !u8-vec) (fill-rect! b1 bw bh x y 112 112 bg clip))
+               ((b3 !u8-vec) (if (fx= (len icon-rgba) (fx* (fx* 96 96) 4))
+                               (blit-opaque! b2 bw bh (fx+ x 8) (fx+ y 4) 96 70 icon-rgba tclip)
+                               (fill-rect! b2 bw bh (fx+ x 8) (fx+ y 4) 96 68 (os-paint-rgba 68 88 122) tclip)))
+               ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ x 8) (fx+ y 74) line1 (os-paint-rgba 246 250 255) tclip))
+               ((b5 !u8-vec) (if (fx> (len line2) 0)
+                               (draw-text! b4 bw bh (fx+ x 8) (fx+ y 90) line2 (os-paint-rgba 246 250 255) tclip)
+                               b4))
+               ((b6 !u8-vec) (if running
+                               (fill-rect! b5 bw bh (fx+ x 48) (fx+ y 108) 16 4 (os-paint-rgba 88 214 142) tclip)
+                               b5)))
+          (make-uiframebuffer bw bh b6)))))
 
   ;; Compose scene sc of display d bottom-to-top (layers 0..2, optional 35% dimming, then layer-3 surfaces and
   ;; overlay at full luminance, then trusted strip st last), run the mandatory bytewise strip self-check over
@@ -652,7 +683,7 @@
                                   (clock-str str) (ov UiOverlayPaint) (bg-rgba i64) (submission-id i64)
                                   (authority-gen i64)) -> (res/Result UiSealedFrame str)
     (let ((bw (disp/uiscene-screen-w sc)) (bh (disp/uiscene-screen-h sc)) (sh (disp/uiscene-strip-h sc)))
-      (if (or (not (dims-ok-p bw bh)) (fx<= sh 0) (fx> sh bh)
+      (if (or (not (strip-dims-ok-p bw bh sh))
               (not (ui/os-ui-valid-id-p submission-id)) (not (ui/os-ui-valid-id-p authority-gen)))
         (res/Err "ERR_ARG: invalid framebuffer dimensions or submission identity")
         (let* ((phs (os-paint-plan-placeholders d sc (uipaintmeta-placeholders meta)))
