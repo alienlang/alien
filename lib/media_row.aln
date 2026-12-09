@@ -63,9 +63,9 @@
 
   ;; Computes Q8 luminance (77*R + 150*G + 29*B + 128) >> 8 inline from 3 RGB bytes at src[off..off+3).
   (defmacro luma-at (src off)
-    `(let ((__o ,off))
-       (fxshr (fx+ (fx+ (fx+ (fx* 77 (u8-vec-ref ,src __o)) (fx* 150 (u8-vec-ref ,src (fx+ __o 1))))
-                        (fx* 29 (u8-vec-ref ,src (fx+ __o 2))))
+    `(let ((s# ,src) (o# ,off))
+       (fxshr (fx+ (fx+ (fx+ (fx* 77 (u8-vec-ref s# o#)) (fx* 150 (u8-vec-ref s# (fx+ o# 1))))
+                        (fx* 29 (u8-vec-ref s# (fx+ o# 2))))
                    128)
               8)))
 
