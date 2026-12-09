@@ -185,6 +185,12 @@
             (member x '((insec (if (equal (get-or topts 'insecure-skip-verify "false") "true") "true" "false"))
                         (put (put (put m0 'sni sni) 'alpn alpn) 'insecure-skip-verify insec))))
            (t nil)))
+    ;; AlienNet mode-3 PIN-only TLS opt-in: strictly gated to NET-TLS-MODE-PIN inside os-net-tls-build-opts.
+    ((equal p "lib/os_net_tls_host.aln")
+     (and (equal fnm "os-net-tls-build-opts")
+          (equal x '(if (fx= tls-mode (NET-TLS-MODE-PIN))
+                      (put m0 'insecure-skip-verify "true")
+                      (put m0 'ca-pem ca-pem)))))
     (t nil)))
 
 ;; Emit stable rule IDs so self-tests cannot pass because of an unrelated failure.
@@ -322,7 +328,8 @@
 
 ;; The pinned checks are allowed only at their real sites, with a false default and the rejection predicate intact.
 (def- pinned-tls-tests-p () -> bool
-  (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln") (browser "lib/browser/net_live.aln"))
+  (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln")
+        (browser "lib/browser/net_live.aln") (host-tls "lib/os_net_tls_host.aln"))
     (and (null (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"false\"))"))
          (equal (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"true\"))") "tls-default")
          (equal (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"true\") \"false\"))") "tls-default")
@@ -331,7 +338,11 @@
          (equal (scan client "(def elsewhere (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"false\") \"false\"))") "tls-default")
          (null (scan pool "(def http-pool-dial-error (to) (cond ((not (equal (get-or to 'insecure-skip-verify \"false\") \"false\")) \"ERR_POOL_TLS_INSECURE\")))"))
          (equal (scan pool "(def http-pool-dial-error (to) (cond ((equal (get-or to 'insecure-skip-verify \"false\") \"false\") \"ERR_POOL_TLS_INSECURE\")))") "tls-default")
-         (equal (scan pool "(def http-pool-dial-error (to) (cond ((not (equal (get-or to 'insecure-skip-verify \"true\") \"false\")) \"ERR_POOL_TLS_INSECURE\")))") "tls-default"))))
+         (equal (scan pool "(def http-pool-dial-error (to) (cond ((not (equal (get-or to 'insecure-skip-verify \"true\") \"false\")) \"ERR_POOL_TLS_INSECURE\")))") "tls-default")
+         (null (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-PIN)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))"))
+         (equal (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-CA)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default")
+         (equal (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (put m0 'insecure-skip-verify \"true\"))") "tls-default")
+         (equal (scan host-tls "(def elsewhere (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-PIN)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default"))))
 ;; Exercise the same source path as the file walk, including multiline and bar-quoted comparators.
 (def- self-tests-p () -> bool
   (let ((auth "lib/web/auth.aln") (tls "lib/acr_tls.aln"))
