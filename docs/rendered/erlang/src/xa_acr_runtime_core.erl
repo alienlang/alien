@@ -3451,21 +3451,25 @@ xa_acr_rt_core_peer_wake() ->
                     ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0],
                     [tailcall, "rt_acr_signal_sleeping_peer", w]
                 ],
-                ['if', ['<=', ql, 1], [ret]]
-            ],
-            [
-                'let',
+                ['if', ['<=', ql, 1], [ret]],
                 [
-                    [ep, i64, ['load-acq', i64, ['i64->ptr', w], 160]],
-                    [slot, i64, ['+', [load, i64, ['i64->ptr', w], 48], 124120]]
+                    'let',
+                    [
+                        [ep, i64, ['load-acq', i64, ['i64->ptr', w], 160]],
+                        [slot, i64, ['+', [load, i64, ['i64->ptr', w], 48], 124120]]
+                    ],
+                    [
+                        'if',
+                        ['!=', ep, [load, i64, ['i64->ptr', slot], 0]],
+                        [progn, [store, i64, ['i64->ptr', slot], 0, ep], [ret]]
+                    ]
                 ],
                 [
                     'if',
-                    ['!=', ep, [load, i64, ['i64->ptr', slot], 0]],
-                    [progn, [store, i64, ['i64->ptr', slot], 0, ep], [ret]]
+                    ['or', ['==', ql, 2], ['and', ['>=', ql, 256], ['==', ['and', ql, 255], 0]]],
+                    [tailcall, "rt_acr_signal_sleeping_peer", w]
                 ]
-            ],
-            [tailcall, "rt_acr_wake_sleeping_peer", w]
+            ]
         ],
         [
             routine,
@@ -3972,8 +3976,7 @@ xa_acr_rt_core_io_wake() ->
                 [progn, ['call-void', "rt_spin_unlock", w], [ret, 0]]
             ],
             ['store-rel', i64, ['i64->ptr', waiter], 56, 1],
-            ['store-rel', i64, ['i64->ptr', act], 216, 1],
-            [store, i64, ['i64->ptr', act], 128, 0],
+            [store, i64, ['i64->ptr', act], 128, 1],
             [store, i64, ['i64->ptr', act], 16, ['if', ['!=', take, 0], 1, 0]],
             ['if', ['==', take, 0], ['call-void', "rt_acr_runq_push_locked", w, act]],
             ['call-void', "rt_spin_unlock", w],
@@ -4022,8 +4025,7 @@ xa_acr_rt_core_io_wake_batch() ->
                                 'let',
                                 [[take, i64, ['if', ['and', ['==', first_act, 0], ['!=', take_first, 0]], 1, 0]]],
                                 ['store-rel', i64, ['i64->ptr', cur], 56, 1],
-                                ['store-rel', i64, ['i64->ptr', act], 216, 1],
-                                [store, i64, ['i64->ptr', act], 128, 0],
+                                [store, i64, ['i64->ptr', act], 128, 1],
                                 [store, i64, ['i64->ptr', act], 16, take],
                                 [
                                     'if',

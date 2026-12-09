@@ -1785,7 +1785,7 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             if (argc == 2 && idx == 1 && hn == "at") {
                 return 1
             } else {
-                return 0
+                return xaWordArgType(hn, argc, idx)
             }
         default:
             return 0

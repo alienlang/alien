@@ -2868,6 +2868,14 @@ def xa_air_l_rt_builtin_lo(hn):
         return [4, 4, "rt_b_crc32c_u8_vec", None]
     elif al_equal(hn, "crc32c-str"):
         return [4, 4, "rt_b_crc32c_str", None]
+    elif al_equal(hn, "crc32-ieee-u8-vec"):
+        return [4, 4, "rt_b_crc32_ieee_u8_vec", None]
+    elif al_equal(hn, "crc32-ieee-str"):
+        return [4, 4, "rt_b_crc32_ieee_str", None]
+    elif al_equal(hn, "adler32-update"):
+        return [4, 4, "rt_b_adler32_update", None]
+    elif al_equal(hn, "adler32-combine"):
+        return [3, 3, "rt_b_adler32_combine", None]
     elif al_equal(hn, "fd-fdatasync"):
         return [1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     elif al_equal(hn, "fd-ftruncate"):
@@ -3040,6 +3048,8 @@ def xa_air_l_rt_builtin_hi(hn):
         return [0, 0, "rt_b_sys_wall_seconds", "io"]
     elif al_equal(hn, "sys-random-bytes"):
         return [1, 1, "rt_b_sys_random_bytes", "fs-ro"]
+    elif al_equal(hn, "secret-slot-random"):
+        return [1, 1, "rt_b_secret_slot_random", "fs-ro"]
     elif al_equal(hn, "sys-fd-read-ptr"):
         return [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     elif al_equal(hn, "sys-fd-read-exact-ptr"):
