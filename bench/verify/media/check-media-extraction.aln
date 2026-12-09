@@ -142,20 +142,22 @@
     ((and (pairp lhs) (stringp (car lhs))) (car lhs))
     (t "_")))
 
-;; Returns true iff variable name reaches a live non-discarded expression in bindings+body (rejects (_ name) dead chains).
+;; Returns true iff variable vname reaches a live non-discarded expression in bindings+body
+;; respecting lexical shadowing (stops tracing old vname once a later binding rebinds lhs == vname).
 (def- var-reaches-live? ((binds (list any)) (body (list any)) (vname str)) -> bool
-  (cond
-    ((live-var-in-seq? body vname) t)
-    ((null binds) nil)
-    (t (let* ((b (car binds))
-              (rest (cdr binds))
-              (lhs (if (pairp b) (bind-name (car b)) "_"))
-              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
-         (if (and (not (equal lhs "_"))
-                  (live-var-in-expr? rhs vname)
-                  (var-reaches-live? rest body lhs))
-           t
-           (var-reaches-live? rest body vname))))))
+  (if (null binds)
+    (live-var-in-seq? body vname)
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (lhs (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (via-this (and (not (equal lhs "_"))
+                          (live-var-in-expr? rhs vname)
+                          (var-reaches-live? rest body lhs))))
+      (cond
+        (via-this t)
+        ((equal lhs vname) nil)
+        (t (var-reaches-live? rest body vname))))))
 
 ;; Returns true iff variable vname appears in a live non-discarded position of expression e.
 (def- live-var-in-expr? ((e any) (vname str)) -> bool
@@ -208,21 +210,21 @@
          (fx+ (count-cond-distinct tl (last-cond-br tl) pred-callee 0) (count-list-pred tl pred-callee 0)))
         (t (count-list-pred tl pred-callee 0))))))
 
-;; Counts cond clauses referencing pred-callee whose branch differs from fallthrough-br.
+;; Counts cond clauses referencing pred-callee live in test whose branch differs from fallthrough-br.
 (def- count-cond-distinct ((clauses (list any)) (fall-br any) (pred-callee str) (acc i64)) -> i64
   (if (or (null clauses) (null (cdr clauses)))
     acc
     (let* ((c0 (car clauses))
            (test (if (pairp c0) (car c0) nil))
            (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
-           (hit (if (and (expr-calls? test pred-callee) (not (equal br0 fall-br))) 1 0)))
+           (hit (if (and (live-call-in-expr? test pred-callee) (not (equal br0 fall-br))) 1 0)))
       (count-cond-distinct (cdr clauses) fall-br pred-callee (fx+ acc hit)))))
 
 ;; Sums count-pred-branches over a list of expressions.
 (def- count-list-pred ((xs (list any)) (pred-callee str) (acc i64)) -> i64
   (if (null xs) acc (count-list-pred (cdr xs) pred-callee (fx+ acc (count-pred-branches (car xs) pred-callee)))))
 
-;; Checks whether cond clauses contain a test referencing var/callee with syntactically distinct branches.
+;; Checks whether cond clauses contain a live test referencing var/callee with syntactically distinct branches.
 (def- cond-distinct-for? ((clauses (list any)) (pred-callee str) (bound-var str)) -> bool
   (if (null clauses)
     nil
@@ -230,8 +232,8 @@
            (rest (cdr clauses))
            (test (if (pairp c0) (car c0) nil))
            (then-br (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
-           (uses? (or (and (fx> (len pred-callee) 0) (expr-calls? test pred-callee))
-                      (and (fx> (len bound-var) 0) (expr-uses-var? test bound-var)))))
+           (uses? (or (and (fx> (len pred-callee) 0) (live-call-in-expr? test pred-callee))
+                      (and (fx> (len bound-var) 0) (live-var-in-expr? test bound-var)))))
       (if (and uses? (not (null rest)))
         (let* ((c1 (car rest))
                (else-br (if (and (pairp c1) (pairp (cdr c1))) (cdr c1) nil)))
@@ -239,7 +241,7 @@
         (cond-distinct-for? rest pred-callee bound-var)))))
 
 ;; Checks Rule 1 (predicate controls conditional with distinct accept/reject branches):
-;; either (if <uses pred/var> A B) with A != B, or (cond (<uses pred/var> A) (_ B)) with A != B.
+;; either (if <live pred/var> A B) with A != B, or (cond (<live pred/var> A) (_ B)) with A != B.
 (def- pred-controls-distinct-branch? ((e any) (pred-callee str) (bound-var str)) -> bool
   (if (not (pairp e))
     nil
@@ -250,8 +252,8 @@
          (let ((test (nth 0 tl))
                (br1 (nth 1 tl))
                (br2 (nth 2 tl)))
-           (or (and (or (and (fx> (len pred-callee) 0) (expr-calls? test pred-callee))
-                        (and (fx> (len bound-var) 0) (expr-uses-var? test bound-var)))
+           (or (and (or (and (fx> (len pred-callee) 0) (live-call-in-expr? test pred-callee))
+                        (and (fx> (len bound-var) 0) (live-var-in-expr? test bound-var)))
                     (not (equal br1 br2)))
                (pred-controls-distinct-branch? br1 pred-callee bound-var)
                (pred-controls-distinct-branch? br2 pred-callee bound-var))))
@@ -452,6 +454,19 @@
              ;; 8) Missing one of the 3 required spans-disjoint? guards in make-tri-yuv-validated
              (mf-disj (replace-once mf "(not (mg/spans-disjoint? s1 e1 s2 e2))" "nil"))
              (miss8 (check-all-caller-links pf pu pn im mf-disj mr my ml mz))
+             ;; 9) Lexical shadowing violation: binding pr to mg/premul-u8 then immediately shadowing pr with r
+             (mf-sh1 (replace-once mf "(pr (mg/premul-u8 r a))" "(pr (mg/premul-u8 r a)) (pr r)"))
+             (mf-sh2 (replace-once mf-sh1 "(pg (mg/premul-u8 g a))" "(pg g)"))
+             (mf-sh3 (replace-once mf-sh2 "(pb (mg/premul-u8 b a))" "(pb b)"))
+             (miss9 (check-all-caller-links pf pu pn im mf-sh3 mr my ml mz))
+             ;; 10) Predicate discarded inside branch test: (if (let ((_ (mg/plane-in-bounds? ...))) t) ...)
+             (mf-dt0 (replace-once mf
+                       "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
+                       "(if (let ((_ (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+             (mf-dt (replace-once mf-dt0
+                      "(plane-row-stride pl) rspan max-bytes)"
+                      "(plane-row-stride pl) rspan max-bytes))) t)"))
+             (miss10 (check-all-caller-links pf pu pn im mf-dt mr my ml mz))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -462,7 +477,9 @@
           ((null miss6) (progn (print-err "[FAIL] media proof self-test: identical-branch conditional was accepted") 1))
           ((null miss7) (progn (print-err "[FAIL] media proof self-test: dead-chain binding to _ was accepted") 1))
           ((null miss8) (progn (print-err "[FAIL] media proof self-test: dropped 1 of 3 spans-disjoint? guards was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=8") 0)))))))
+          ((null miss9) (progn (print-err "[FAIL] media proof self-test: shadowed mg/premul-u8 binding was accepted") 1))
+          ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=10") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

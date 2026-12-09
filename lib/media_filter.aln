@@ -143,9 +143,11 @@
          (collect-vig-tabs (cdr xs) (cons (build-vig-tab-go str-q8 inn out 0 (i32-vec-make 257 0)) acc)))
         (_ (collect-vig-tabs (cdr xs) acc)))))
 
-  ;; Builds a FilterPlan with precomputed read-only vignette gain tables.
-  (def filter-build-plan ((stages (list FilterStage))) -> FilterPlan
-    (make-FilterPlan stages (collect-vig-tabs stages nil)))
+  ;; Validates stages and builds a FilterPlan with precomputed read-only vignette gain tables (never traps on bad params).
+  (def filter-build-plan ((stages (list FilterStage))) -> (res/Result FilterPlan str)
+    (match (filter-preflight stages 1099511627776)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok (make-FilterPlan stages (collect-vig-tabs stages nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; In-place stage kernels over packed rgb8 (ch=3) or straight rgba8 (ch=4)
@@ -309,25 +311,28 @@
       (apply-stages-go! (filterplan-stages plan) (filterplan-vig-tabs plan)
                         buf off stride w full-h y0 rows ch)))
 
-  ;; Applies a list of FilterStages to a straight-alpha rgba8 or rgb8 Frame under limits.
+  ;; Applies a list of FilterStages to a straight-alpha rgba8 or rgb8 Frame under limits (checks working-bytes before preflight alloc).
   (def filter-frame ((src mf/Frame) (stages (list FilterStage))
                      (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
     (let ((fmt (mf/frame-format src)))
       (if (and (not (eq fmt 'rgba8)) (not (eq fmt 'rgb8)))
         (res/Err "media: filters require straight rgba8 or rgb8")
-        (match (filter-preflight stages (mf/pipelinelimits-max-work plim))
-          ((res/Err e) (res/Err e))
-          ((res/Ok pf)
-           (let* ((w (mf/frame-width src))
-                  (h (mf/frame-height src))
-                  (ch (mf/format-packed-channels fmt))
-                  (nbytes (mg/check-dims-bytes w h ch 8
-                            (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                            (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
-             (cond
-               ((fx< nbytes 0) (res/Err "media: filter output exceeds frame limits"))
-               ((fx> nbytes 268435456) (res/Err "media: filter output exceeds 256 MiB single-vector limit"))
-               (t
+        (let* ((w (mf/frame-width src))
+               (h (mf/frame-height src))
+               (ch (mf/format-packed-channels fmt))
+               (nbytes (mg/check-dims-bytes w h ch 8
+                         (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
+                         (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
+          (cond
+            ((fx< nbytes 0) (res/Err "media: filter output exceeds frame limits"))
+            ((fx> nbytes 268435456) (res/Err "media: filter output exceeds 256 MiB single-vector limit"))
+            ((fx> (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes))
+                  (mf/pipelinelimits-max-working-bytes plim))
+             (res/Err "media: filter working bytes exceed limit"))
+            (t
+             (match (filter-preflight stages (mf/pipelinelimits-max-work plim))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pf)
                 (let* ((ns (filterpreflight-n-stages pf))
                        (nv (filterpreflight-n-vig pf))
                        (wpx (filterpreflight-w-px pf))
@@ -344,7 +349,7 @@
                     ((fx> wk (mf/pipelinelimits-max-work plim))
                      (res/Err "media: filter work exceeds limit"))
                     (t
-                     (let* ((plan (filter-build-plan stages))
+                     (let* ((plan (make-FilterPlan stages (collect-vig-tabs stages nil)))
                             (p0 (mf/frame-plane src 0))
                             (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
                             (soff (mf/plane-offset p0))

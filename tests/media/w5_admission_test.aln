@@ -249,11 +249,18 @@
                  (s2 (match (md/png-admit-budget png-1s-strip-a ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
                  (s3 (match (md/png-admit-budget png-ch-strip-p ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
                  (s4 (match (md/png-admit-budget png-ch-strip-a ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
-                 ;; 1024-block dynamic-block work dominance check on 11,533-byte IDAT stream (W_png >= 2560*11533 > 1024*23257)
-                 (big-idat (rep-str "x" 11533 (strbuf-new 11533)))
-                 (png-1024 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "IDAT" big-idat) (mk-chunk "IEND" "")))
+                 ;; Real 1,024-empty-dynamic-block valid PNG (512 x 23-byte 2-block pairs = 1,024 dynamic blocks + stored [0,0], 11,789-byte zlib stream!)
+                 (dyn2 (unhex "04c0810800000000207feb43001c880000000000f2b73e"))
+                 (z1024 (cat (unhex "7801") (rep-str dyn2 512 (strbuf-new 11776)) (unhex "010200fdff000000020001")))
+                 (png-1024 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "IDAT" z1024) (mk-chunk "IEND" "")))
                  (w1024-ok (match (md/png-admit-budget png-1024 ml-def)
-                             ((res/Ok b) (fx>= (md/pngbudget-work b) (fx* 1024 23257)))
+                             ((res/Ok b)
+                              (let ((wb (md/pngbudget-working-bytes b))
+                                    (wk (fx+ (md/pngbudget-work b) 16)))
+                                (and (fx>= (md/pngbudget-work b) (fx* 1024 23257))
+                                     (res/ok-p (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb wk))))
+                                     (err-eq? (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb (fx- wk 1))))
+                                              "media: PNG work exceeds limit"))))
                              ((res/Err _) nil))))
             (chk (and fok w1024-ok
                       (r-ok png-1s-cont-p) (r-ok png-1s-cont-a)
@@ -261,7 +268,7 @@
                       (r-ok png-ch-cont-p) (r-ok png-ch-cont-a)
                       (r-ok png-ch-strip-p) (r-ok png-ch-strip-a)
                       (fx> s1 268435456) (fx> s2 s1) (fx> s3 268435456) (fx> s4 s3))
-                 "png-all-4-routes-2-interlace-frag-and-1024blk" e4))))
+                 "png-all-4-routes-2-interlace-frag-and-real-1024blk" e4))))
     e5))
 
 ;; ---------------------------------------------------------------------------
@@ -336,23 +343,24 @@
                                  (res/ok-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits wb wk)))
                                  (res/err-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits (fx- wb 1) wk))))
                             "lut65-b-shared-boundary" e1))))))))))
-         ;; 4) media_par 1 MiB transfer cap: cap_align(band_out_bytes) >= 1,048,576 rejected,
-         ;;    cap_align(band_out_bytes) <= 1,048,512 accepted!
-         ;;    4096x64 RGBA B=1 -> 1,048,576 raw -> cap_align = 1,048,640 >= 1,048,576 -> REJECT!
-         ;;    4096x63 RGBA B=1 -> 1,032,192 raw -> cap_align = 1,032,256 < 1,048,576 -> ACCEPT!
+         ;; 4) media_par 1 MiB transfer cap on ACTUAL direct-pool B=4 (with pre-existing live 2 MiB slab held by caller):
+         ;;    4096x256 RGBA B=4 -> each band 4096x64 = 1,048,576 raw -> cap_align = 1,048,640 >= 1,048,576 -> REJECT!
+         ;;    4096x252 RGBA B=4 -> each band 4096x63 = 1,032,192 raw -> cap_align = 1,032,256 < 1,048,576 -> ACCEPT!
+         (live-slab (u8-vec-make 2097152 33))
          (e3
-          (match (mf/frame-make-packed 4096 64 'rgba8 (u8-vec-make (fx* 4096 (fx* 64 4)) 10) fl)
+          (match (mf/frame-make-packed 4096 256 'rgba8 (u8-vec-make (fx* 4096 (fx* 256 4)) 10) fl)
             ((res/Err _) (chk nil "par-1m-big-src" e2))
             ((res/Ok fbig)
-             (match (mf/frame-make-packed 4096 63 'rgba8 (u8-vec-make (fx* 4096 (fx* 63 4)) 10) fl)
+             (match (mf/frame-make-packed 4096 252 'rgba8 (u8-vec-make (fx* 4096 (fx* 252 4)) 10) fl)
                ((res/Err _) (chk nil "par-1m-ok-src" e2))
                ((res/Ok fok)
                 (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
                                         (res/None) nil (mp/NoResize))))
-                  (chk (and (err-eq? (mpar/par-run-bands fbig sp 1 fl pl-big)
+                  (chk (and (fx= (u8-vec-ref live-slab 0) 33)
+                            (err-eq? (mpar/par-run-bands fbig sp 4 fl pl-big)
                                      "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
-                            (res/ok-p (mpar/par-run-bands fok sp 1 fl pl-big)))
-                       "par-1mib-transfer-cap" e2)))))))
+                            (res/ok-p (mpar/par-run-bands fok sp 4 fl pl-big)))
+                       "par-b4-1mib-transfer-cap-with-live-slab" e2)))))))
          ;; 5) Shared rem_work cross-phase preflight: 3 stages (48 work) + 10 bands (80 work) = 128 preflight.
          ;;    With max-work = 80: stage walk spends 48 (leaves 32), band-span walk aborts at band 4!
          (e4
@@ -481,8 +489,36 @@
                                   ;; Verify wasm32-default-limits caps match Addendum Section 7
                                   (fx= (md/medialimits-max-input (md/wasm32-default-limits)) 8388608)
                                   (fx= (mf/pipelinelimits-max-working-bytes (md/medialimits-plim (md/wasm32-default-limits))) 67108864))
-                             "h3-thumbnail-combined-budgets" e3))))))))))))
-    e4))
+                             "h3-thumbnail-combined-budgets" e3)))))))))))
+         ;; 6) Genuine combined-memory thumbnail dominance test (256x256 uniform RGBA -> 128x128):
+         ;;    retained norm_frame + B_resize_serial STRICTLY EXCEEDS both B_png alone AND B_resize_serial alone!
+         (e5
+          (match (img/image-make 256 256 4 8 (u8-vec-make 262144 90))
+            ((res/Err _) (chk nil "thumb-256-im" e4))
+            ((res/Ok im256)
+             (match (png/png-encode im256)
+               ((res/Err _) (chk nil "thumb-256-enc" e4))
+               ((res/Ok p256)
+                (match (md/png-admit-budget p256 ml-def)
+                  ((res/Err _) (chk nil "thumb-256-pbud" e4))
+                  ((res/Ok pbud)
+                   (match (mres/resize-admit 256 256 128 128 4 (mres/ResizeArea) 1 nil fl-def
+                                             (mf/pipeline-default-limits) 1000000000)
+                     ((res/Err _) (chk nil "thumb-256-rbud" e4))
+                     ((res/Ok rbud)
+                      (let* ((b-png (md/pngbudget-working-bytes pbud))
+                             (b-rsz (mres/resizebudget-working-bytes rbud))
+                             (b-comb (fx+ (ind-cap-align 262144) (fx+ 1024 b-rsz)))
+                             (w-tot (fx+ (fx+ (md/pngbudget-work pbud) 16) (mres/resizebudget-work rbud)))
+                             (ml-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits b-comb w-tot)))
+                             (ml-m1 (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- b-comb 1) w-tot))))
+                        (chk (and (fx> b-comb b-png)
+                                  (fx> b-comb b-rsz)
+                                  (res/ok-p (md/decode-image p256 ml-m1))
+                                  (err-eq? (md/thumbnail p256 128 128 ml-m1) "media: thumbnail working bytes exceed limit")
+                                  (res/ok-p (md/thumbnail p256 128 128 ml-ok)))
+                             "h3-thumbnail-genuine-combined-memory" e4))))))))))))
+    e5))
 
 ;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
 (def main () -> str (!io)

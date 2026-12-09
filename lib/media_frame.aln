@@ -445,14 +445,22 @@
          (let ((pl (make-Plane 0 0 (fx* w ch) ch w h ch)))
            (frame-make w h fmt (vec buf) (vec pl) flim))))))
 
-  ;; Compares one plane row sample-by-sample stepping by each plane's pixel-stride (ignores inactive holes).
+  ;; Compares sb bytes at ba[ia..ia+sb) and bb[ib..ib+sb) with zero heap allocation.
+  (def- sample-bytes-eq? ((ba u8-vec) (ia i64) (bb u8-vec) (ib i64) (k i64) (sb i64)) -> bool
+    (cond
+      ((fx>= k sb) t)
+      ((fx= (u8-vec-ref ba (fx+ ia k)) (u8-vec-ref bb (fx+ ib k)))
+       (sample-bytes-eq? ba ia bb ib (fx+ k 1) sb))
+      (t nil)))
+
+  ;; Compares one plane row sample-by-sample stepping by each plane's pixel-stride (zero alloc, ignores holes).
   (def- plane-row-samples-eq? ((ba u8-vec) (oa i64) (psa i64) (bb u8-vec) (ob i64) (psb i64)
                                (sb i64) (x i64) (w i64)) -> bool
     (if (fx>= x w)
       t
       (let ((ia (fx+ oa (fx* x psa)))
             (ib (fx+ ob (fx* x psb))))
-        (if (equal (bytes-from-tvec ba ia sb) (bytes-from-tvec bb ib sb))
+        (if (sample-bytes-eq? ba ia bb ib 0 sb)
           (plane-row-samples-eq? ba oa psa bb ob psb sb (fx+ x 1) w)
           nil))))
 
