@@ -11,9 +11,10 @@
 ;;;      sample_seq, generation-bound one-use samples, independence-class max-credit aggregation, 128-bit
 ;;;      restore-generation tracking (separating D4g restore-qualified-gen from per-reseed entropy
 ;;;      accounting) and truly opaque affine single-use RngState (no copyable broker or latch escapes).
-;;;   4. D5 crypto-owned DRBG & kernel critical-section transaction interface (RngDrbgOps: instantiate,
-;;;      reseed, zeroize, release-tx) gated by Root 17 (os-rng-release-ok) before release-tx and again
-;;;      inside release-tx's single lock via an unforgeable per-call RngReleasePermit before copy-out.
+;;;   4. D5 crypto-owned DRBG & two-phase kernel critical-section interface (RngDrbgOps: instantiate,
+;;;      reseed, zeroize, tx-begin, tx-finish) gated by Root 17 (os-rng-release-ok) before tx-begin and
+;;;      again exactly once by the broker between tx-begin and tx-finish (minting a single-use
+;;;      RngReleasePermit only on approval; passing None on denial to wipe uncommitted output).
 ;;;      os_rng implements NO cryptographic primitive; unwired profiles fail closed ERR_NOSYS.
 ;;; Pure (--caps none), imports result, os_dev_access, os_hal_core, os_hal_types and crypto (ct-eq only).
 
@@ -26,9 +27,9 @@
     RNG-STARTUP-SAMPLES RNG-MAX-REQ-BYTES RNG-MIN-SEED-BITS RNG-STUCK-RCT-CUTOFF
     RNG-STAGE1-SEED-LEN RNG-STAGE1-CREDIT-BITS RNG-DEFAULT-RESEED-MAX
     ;; D5 crypto-owned DRBG transaction interface (RngReleasePermit constructor is intentionally private)
-    RngReleasePermit RngTxRes RngTxOk RngTxErr
+    RngReleasePermit RngTxBeginRes RngTxReady RngTxBeginErr RngTxFinishRes RngTxCommitted RngTxAborted
     RngDrbgOps make-rngdrbgops rngdrbgops-p rngdrbgops-qualified rngdrbgops-instantiate
-    rngdrbgops-reseed rngdrbgops-zeroize rngdrbgops-release-tx
+    rngdrbgops-reseed rngdrbgops-zeroize rngdrbgops-tx-begin rngdrbgops-tx-finish
     rng-drbg-unwired
     ;; SP 800-90B cutoff tables and source validation
     rng-rct-cutoff rng-apt-window rng-apt-cutoff
@@ -105,20 +106,25 @@
   ;; Default maximum generate requests before reseed is required.
   (def RNG-DEFAULT-RESEED-MAX () -> i64 65536)
 
-  ;; Private opaque capability minted only by release-tx-step's gate (constructor not exported).
+  ;; Private opaque capability minted only by release-tx-step (constructor not exported).
   (struct RngReleasePermit (call-id any) (tx-seq i64) (live-latch RngKernelLatch))
 
-  ;; Result of a D5 atomic critical-section release transaction (permit+state+bytes or event+err+zeroed).
-  (data RngTxRes (RngTxOk RngReleasePermit any str) (RngTxErr RngLatchEvent str any))
+  ;; Phase-1 result of D5 tx-begin: observed live latch event + D5 tx handle, or error + zeroed state.
+  (data RngTxBeginRes (RngTxReady RngLatchEvent any) (RngTxBeginErr RngLatchEvent str any))
 
-  ;; D5 crypto-owned DRBG and kernel critical-section interface; os_rng implements no crypto primitive.
-  ;; release-tx holds the kernel latch lock across wipeable generation, gate approval, and copy-out.
+  ;; Phase-2 result of D5 tx-finish: committed (permit, next-st, bytes) or aborted (zeroed state).
+  (data RngTxFinishRes (RngTxCommitted RngReleasePermit any str) (RngTxAborted any))
+
+  ;; D5 crypto-owned DRBG two-phase critical-section interface; os_rng implements no crypto primitive.
+  ;; The broker owns the single gate evaluation between tx-begin (lock + wipeable generation + live
+  ;; latch probe) and tx-finish (Some permit -> copy-out + wipe, None -> wipe + zeroize).
   (struct RngDrbgOps
     (qualified bool)
     (instantiate (fn (str str) (res/Result any str)))
     (reseed (fn (any str str) (res/Result any str)))
     (zeroize (fn (any) any))
-    (release-tx (fn (any i64 (fn (RngLatchEvent) (res/Result RngReleasePermit str))) RngTxRes)))
+    (tx-begin (fn (any i64) RngTxBeginRes))
+    (tx-finish (fn (any (res/Option RngReleasePermit)) RngTxFinishRes)))
 
   ;; Unwired DRBG instantiate stub returning ERR_NOSYS.
   (def- unwired-inst ((ikm str) (pers str)) -> (res/Result any str) (res/Err "ERR_NOSYS"))
@@ -126,14 +132,15 @@
   (def- unwired-reseed ((st any) (ikm str) (extra str)) -> (res/Result any str) (res/Err "ERR_NOSYS"))
   ;; Unwired DRBG zeroize stub.
   (def- unwired-zero ((st any)) -> any nil)
-  ;; Unwired critical-section release transaction stub returning ERR_NOSYS.
-  (def- unwired-release-tx ((st any) (n i64) (gate (fn (RngLatchEvent) (res/Result RngReleasePermit str))))
-      -> RngTxRes
-    (RngTxErr (LatchUnchanged) "ERR_NOSYS" st))
+  ;; Unwired phase-1 release stub returning ERR_NOSYS.
+  (def- unwired-tx-begin ((st any) (n i64)) -> RngTxBeginRes (RngTxBeginErr (LatchUnchanged) "ERR_NOSYS" st))
+  ;; Unwired phase-2 release stub returning aborted state.
+  (def- unwired-tx-finish ((tx-h any) (permit (res/Option RngReleasePermit))) -> RngTxFinishRes
+    (RngTxAborted tx-h))
 
   ;; Fail-closed unwired DRBG placeholder used when no D5 crypto-owned DRBG adapter is bound.
   (def rng-drbg-unwired () -> RngDrbgOps
-    (make-rngdrbgops nil unwired-inst unwired-reseed unwired-zero unwired-release-tx))
+    (make-rngdrbgops nil unwired-inst unwired-reseed unwired-zero unwired-tx-begin unwired-tx-finish))
 
   ;; Positive 52-bit identifier.
   (def- idp ((x i64)) -> bool (and (fx>= x 1) (fx<= x (acc/os-dev-max))))
@@ -917,47 +924,54 @@
       (make-rngstepres (invalidate-drbg b gen-st (rngkernellatch-release-tx-seq l2)) l2
                        (hc/hal-err 1 code 0))))
 
-  ;; Execute one atomic D5 release transaction under Root 17: mints a per-call RngReleasePermit
-  ;; only when live-latch validation and Root 17 pass; fails closed and zeroizes on bypass or error.
+  ;; Invoke D5 tx-finish with None to wipe uncommitted output and extract the zeroed DRBG state.
+  (def- tx-abort-st ((ops RngDrbgOps) (tx-h any)) -> any
+    (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/None))
+      ((RngTxAborted st) st) ((RngTxCommitted _ st _) st)))
+
+  ;; Execute one two-phase D5 release transaction under Root 17: the broker evaluates the single
+  ;; observed latch event once (no reusable gate callback escapes); denial mints zero permits.
   (def- release-tx-step ((b RngBroker) (l0 RngKernelLatch) (ops RngDrbgOps)
                          (dom-id i64) (n-bytes i64) (sec i64) (used i64)) -> RngStepRes
     (let* ((tx0 (rngkernellatch-release-tx-seq l0))
            (call-id (cons tx0 dom-id))
-           (gate (lambda ((ev RngLatchEvent))
-                   (match (apply-latch-event l0 ev)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok l-live)
-                      (if (and (fx= (rngkernellatch-release-tx-seq l-live) tx0) (release-gate-ok-p b l-live))
-                        (res/Ok (make-rngreleasepermit call-id tx0 l-live))
-                        (res/Err "ERR_STALE"))))))
-           (tx-r (funcall (rngdrbgops-release-tx ops) (rngbroker-drbg-state b) n-bytes gate)))
-      (match tx-r
-        ((RngTxErr obs-ev code zst)
+           (beg (funcall (rngdrbgops-tx-begin ops) (rngbroker-drbg-state b) n-bytes)))
+      (match beg
+        ((RngTxBeginErr obs-ev code zst)
          (let ((ec (if (fx= (len code) 0) "ERR_DEV_FAULT" code)))
            (match (apply-latch-event l0 obs-ev)
              ((res/Err e) (abort-release b l0 zst e))
              ((res/Ok l-live) (abort-release b l-live zst ec)))))
-        ((RngTxOk permit next-st out)
-         (if (not (and (rngreleasepermit-p permit)
-                       (eq (rngreleasepermit-call-id permit) call-id)
-                       (fx= (rngreleasepermit-tx-seq permit) tx0)))
-           (abort-release b l0 next-st "ERR_STATE")
-           (let ((l-live (rngreleasepermit-live-latch permit)))
-             (cond ((not (release-gate-ok-p b l-live)) (abort-release b l-live next-st "ERR_STALE"))
-                   ((not (fx= (len out) n-bytes)) (abort-release b l-live next-st "ERR_DEV_FAULT"))
-                   (t (let* ((l2 (latch-bump-tx l-live))
-                             (nq (put (rngbroker-quotas b) dom-id (make-rngquotarec sec (fx+ used n-bytes))))
-                             (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
-                                                 (rngbroker-reseed-max b) (rngbroker-specs b)
-                                                 (rngbroker-health b) (rngbroker-pending b)
-                                                 ops next-st t (rngbroker-drbg-gen b)
-                                                 (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                                                 (fx+ (rngbroker-reseed-ctr b) 1) nil
-                                                 (rngkernellatch-release-tx-seq l2) nq)))
-                        (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes out) 0)))))))))))
+        ((RngTxReady obs-ev tx-h)
+         (match (apply-latch-event l0 obs-ev)
+           ((res/Err e) (abort-release b l0 (tx-abort-st ops tx-h) e))
+           ((res/Ok l-live)
+            (if (not (and (fx= (rngkernellatch-release-tx-seq l-live) tx0) (release-gate-ok-p b l-live)))
+              (abort-release b l-live (tx-abort-st ops tx-h) "ERR_STALE")
+              (let ((permit (make-rngreleasepermit call-id tx0 l-live)))
+                (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/Some permit))
+                  ((RngTxAborted zst) (abort-release b l-live zst "ERR_DEV_FAULT"))
+                  ((RngTxCommitted ret-p next-st out)
+                   (cond ((not (and (rngreleasepermit-p ret-p)
+                                    (eq (rngreleasepermit-call-id ret-p) call-id)
+                                    (fx= (rngreleasepermit-tx-seq ret-p) tx0)))
+                          (abort-release b l-live next-st "ERR_STATE"))
+                         ((not (fx= (len out) n-bytes))
+                          (abort-release b l-live next-st "ERR_DEV_FAULT"))
+                         (t (let* ((l2 (latch-bump-tx l-live))
+                                   (nq (put (rngbroker-quotas b) dom-id
+                                            (make-rngquotarec sec (fx+ used n-bytes))))
+                                   (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
+                                                       (rngbroker-reseed-max b) (rngbroker-specs b)
+                                                       (rngbroker-health b) (rngbroker-pending b)
+                                                       ops next-st t (rngbroker-drbg-gen b)
+                                                       (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
+                                                       (fx+ (rngbroker-reseed-ctr b) 1) nil
+                                                       (rngkernellatch-release-tx-seq l2) nq)))
+                              (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes out) 0)))))))))))))))
 
-  ;; Release n-bytes in one affine single-use transaction gated by Root 17 before and inside
-  ;; RngDrbgOps.release-tx (delegating kernel lock + wipeable buffer to D5; unwired -> ERR_NOSYS).
+  ;; Release n-bytes in one affine single-use transaction gated by Root 17 before tx-begin and
+  ;; between tx-begin and tx-finish (delegating lock + wipeable buffer to D5; unwired -> ERR_NOSYS).
   (def rng-state-release ((st RngState) (dom-id i64) (n-bytes i64) (now-ms i64) (quota-bps i64)) -> RngState
     (let* (((v !vec) (rngstate-val st))
            (cell (at v 0)) (b (funcall cell 0)) (l0 (funcall cell 1))
