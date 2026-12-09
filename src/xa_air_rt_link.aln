@@ -314,7 +314,7 @@
         ("u8_vec_copy_str_2d" 5) ("u8_vec_blit_2d" 8)
         ("u8_vec_u16_at" 2) ("u8_vec_u32_at" 2) ("u8_vec_u56_at" 2)
         ("u8_vec_set_u16" 3) ("u8_vec_set_u32" 3) ("u8_vec_set_u56" 3)
-        ("u8_vec_copy" 5) ("u8_vec_fill" 4)
+        ("u8_vec_copy" 5) ("u8_vec_fill" 4) ("u8_vec_eq_range" 5)
         ("u8_vec_sum" 1) ("pmap_vec" 2) ("pfold" 4) ("par_run" 1) ("future" 1)
         ("force" 1) ("futurep" 1) ("sha256" 1) ("hmac_sha256" 2)
         ("xa_jit_sandbox_isolated" -1))

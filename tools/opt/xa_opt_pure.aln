@@ -109,6 +109,7 @@
     (u8-vec-set-u56 t)
     (u8-vec-copy t)
     (u8-vec-fill t)
+    (u8-vec-eq-range t)
     (u8-vec-find t)
     (u8-vec-sum t)
     (crc32-ieee-str t)

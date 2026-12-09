@@ -56,7 +56,7 @@
     (207 3)
     (4 (xa-movri-size (nth 1 ins) (nth 2 ins)))
     (5 6)
-    ((6 8 52 53 54 68 75 228 231 233 234) 2)
+    ((6 8 52 53 54 68 75 228 231 233 234 243) 2)
     ((7 9 69 79 80 92 93) 5)
     ((10 11 12 31 32 33) (xa-aluri-size (nth 1 ins) (nth 2 ins)))
     (13 (xa-testri-size (nth 1 ins) (nth 2 ins)))
@@ -130,7 +130,7 @@
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     (163 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
     (238 (if (fx>= (nth 1 ins) 8) 3 2))
-    ((1 22 23 24 25 26 27 28 29 30 55 56 57 58 61 62 63 64 65 66 67 182) 3)
+    ((1 22 23 24 25 26 27 28 29 30 55 56 57 58 61 62 63 64 65 66 67 182 244) 3)
     (else (xa-x64-mir-unknown-err (car ins)))))
 
 ;; Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
@@ -403,6 +403,8 @@
     (240 (xa-enc-0f38-xx-raw 200 (nth 1 ins) (nth 2 ins) acc))
     (241 (xa-enc-0f38-xx-raw 201 (nth 1 ins) (nth 2 ins) acc))
     (242 (xa-enc-0f38-xx-raw 202 (nth 1 ins) (nth 2 ins) acc))
+    (243 (cons (xa-pk2 243 170) acc))
+    (244 (cons (xa-pk3 243 72 171) acc))
     (161 (xa-enc-vex-rrr-pp-raw 2 1 1 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (162 (xa-enc-vex-rrr-pp-raw 2 1 0 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (163 (xa-enc-xorrr32-raw (nth 1 ins) (nth 2 ins) acc))

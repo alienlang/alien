@@ -27,18 +27,55 @@ static void fill_rect_opaque(uint8_t *fb, int fw, int fh, int x0, int y0, int w,
   if (y0 + h > fh) h = fh - y0;
   if (w <= 0 || h <= 0) return;
   uint8_t px[4] = {
-    (uint8_t)((rgba >> 24) & 255),
-    (uint8_t)((rgba >> 16) & 255),
-    (uint8_t)((rgba >> 8) & 255),
-    255
+    (uint8_t)((rgba >> 24) & 255U),
+    (uint8_t)((rgba >> 16) & 255U),
+    (uint8_t)((rgba >> 8) & 255U),
+    255U
   };
-  uint8_t *span = (uint8_t *)malloc((size_t)w * 4);
-  if (!span) return;
-  for (int i = 0; i < w; i++) memcpy(span + i * 4, px, 4);
-  for (int y = y0; y < y0 + h; y++) {
-    memcpy(fb + ((size_t)y * fw + x0) * 4, span, (size_t)w * 4);
+  uint8_t *r0 = fb + ((size_t)y0 * fw + x0) * 4;
+  for (int i = 0; i < w; i++) memcpy(r0 + (size_t)i * 4, px, 4);
+  for (int y = y0 + 1; y < y0 + h; y++) {
+    memcpy(fb + ((size_t)y * fw + x0) * 4, r0, (size_t)w * 4);
   }
-  free(span);
+}
+
+static void draw_glyph_str(uint8_t *fb, int fw, int fh, int x, int y, const char *s, uint32_t rgba) {
+  uint8_t px[4] = {
+    (uint8_t)((rgba >> 24) & 255U),
+    (uint8_t)((rgba >> 16) & 255U),
+    (uint8_t)((rgba >> 8) & 255U),
+    255U
+  };
+  for (int ci = 0; s[ci]; ci++) {
+    uint8_t ch = (uint8_t)s[ci];
+    int gx = x + ci * 8;
+    if (gx >= fw) break;
+    for (int row = 0; row < 16; row++) {
+      int py = y + row;
+      if (py < 0 || py >= fh) continue;
+      uint8_t bits = (uint8_t)(((ch * 31U + (uint32_t)row * 17U) ^ 0x5AU) & 0x7EU);
+      for (int col = 0; col < 8; col++) {
+        if ((bits & (1U << (7 - col))) && gx + col >= 0 && gx + col < fw) {
+          memcpy(fb + ((size_t)py * fw + (gx + col)) * 4, px, 4);
+        }
+      }
+    }
+  }
+}
+
+static void render_strip_matched(uint8_t *buf, int w, int sh) {
+  /* Matched 1280x40 TCB strip: bg + Alien button + 3 indicator slots + badges + clock glyphs */
+  fill_rect_opaque(buf, w, sh, 0, 0, w, sh, 0x161b22ffU);
+  fill_rect_opaque(buf, w, sh, 0, sh - 1, w, 1, 0x30363dffU);
+  fill_rect_opaque(buf, w, sh, 4, 4, 88, sh - 8, 0x1f6febffU);
+  draw_glyph_str(buf, w, sh, 12, 12, "Alien", 0xf0f6fcffU);
+  draw_glyph_str(buf, w, sh, 108, 12, "AlienPic [app]", 0xe6edf3ffU);
+  int sx = w - 104 - 3 * 124;
+  fill_rect_opaque(buf, w, sh, sx, 4, 118, sh - 8, 0xda3633ffU);
+  draw_glyph_str(buf, w, sh, sx + 8, 12, "CAM:AlienPic", 0xffffffffU);
+  fill_rect_opaque(buf, w, sh, sx + 124, 4, 118, sh - 8, 0x21262dffU);
+  fill_rect_opaque(buf, w, sh, sx + 248, 4, 118, sh - 8, 0x21262dffU);
+  draw_glyph_str(buf, w, sh, w - 92, 12, "12:00", 0xc9d1d9ffU);
 }
 
 static void blit_opaque_2d(uint8_t *dst, int dw, int dx, int dy, const uint8_t *src, int sw, int w, int h) {
@@ -60,7 +97,7 @@ static int root6_commit_ok(int64_t live, int64_t boot, int64_t live_boot, int64_
 }
 
 int main(void) {
-  const int W = 1280, H = 800, SH = 36;
+  const int W = 1280, H = 800, SH = 40;
   const int ITERS = 60;
   uint8_t *fb = (uint8_t *)calloc((size_t)W * H * 4, 1);
   uint8_t *surf10 = (uint8_t *)malloc(400 * 256 * 4);
@@ -68,7 +105,8 @@ int main(void) {
   uint8_t *strip_ref = (uint8_t *)malloc((size_t)W * SH * 4);
   memset(surf10, 0x55, 400 * 256 * 4);
   memset(surf100, 0x66, (size_t)W * (H - SH) * 4);
-  memset(strip_ref, 0x22, (size_t)W * SH * 4);
+  render_strip_matched(strip_ref, W, SH);
+  memcpy(fb, strip_ref, (size_t)W * SH * 4);
 
   /* 1. Root 6 commit decision (batch 100k per sample for clean timer resolution) */
   uint64_t r6[60];
@@ -114,13 +152,21 @@ int main(void) {
   }
   qsort(c100, ITERS, sizeof(uint64_t), cmp_u64);
 
-  /* 4. Strip render + bytewise self-check */
+  /* 4. Matched strip render into fresh scratch buffer + full 204,800-byte self-check */
   uint64_t st[60];
+  render_strip_matched(fb, W, SH);
+  for (int i = 0; i < 5; i++) {
+    uint8_t *sc = (uint8_t *)calloc((size_t)W * SH * 4, 1);
+    render_strip_matched(sc, W, SH);
+    g_sink ^= (uint64_t)(memcmp(fb, sc, (size_t)W * SH * 4) == 0);
+    free(sc);
+  }
   for (int i = 0; i < ITERS; i++) {
     uint64_t t0 = now_ns();
-    fill_rect_opaque(strip_ref, W, SH, 0, 0, W, SH, 0x161b22ffU);
-    memcpy(fb, strip_ref, (size_t)W * SH * 4);
-    int eq = memcmp(fb, strip_ref, (size_t)W * SH * 4) == 0;
+    uint8_t *sc = (uint8_t *)calloc((size_t)W * SH * 4, 1);
+    render_strip_matched(sc, W, SH);
+    int eq = memcmp(fb, sc, (size_t)W * SH * 4) == 0;
+    free(sc);
     uint64_t t1 = now_ns();
     g_sink ^= (uint64_t)eq;
     st[i] = t1 - t0;
