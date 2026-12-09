@@ -4154,6 +4154,55 @@ static void test_vnode_peek_commit_guards(void) {
     CHECK_EQ(stale_pad, 0U);
 }
 
+/* Wave 21C regressions: AM_EV_SCROLL range validation + unconditional viewport env commit. */
+static void test_w21c_scroll_and_vp_commit(void) {
+    /* 1. AM_EV_SCROLL rejects negative arg0, huge arg0, and out-of-range arg2 velocity. */
+    uint8_t evbuf[128];
+    AmEvHdr hdr;
+    AmEvRec rec;
+    AmEvRec bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.kind = AM_EV_SCROLL;
+    bad.target_node_id = 1U;
+    bad.handler_id = 1U;
+    bad.aux_seq = 1U;
+    bad.arg0 = -16;
+    int h = am_amev_write_header(evbuf, sizeof(evbuf), 0U, 1U, 1U, 1U);
+    int rlen = am_amev_write_record(evbuf + h, sizeof(evbuf) - (size_t)h, &bad);
+    CHECK(am_amev_decode(evbuf, (size_t)(h + rlen), &hdr, &rec, 1U) == AM_ERR_INVALID);
+
+    bad.arg0 = (int64_t)AM_MAX_LAZY_TOTAL * (int64_t)AM_LAZY_ITEM_H_MAX + 1;
+    rlen = am_amev_write_record(evbuf + h, sizeof(evbuf) - (size_t)h, &bad);
+    CHECK(am_amev_decode(evbuf, (size_t)(h + rlen), &hdr, &rec, 1U) == AM_ERR_INVALID);
+
+    bad.arg0 = 160;
+    bad.arg2 = AM_Q4_COORD_MAX + 1;
+    rlen = am_amev_write_record(evbuf + h, sizeof(evbuf) - (size_t)h, &bad);
+    CHECK(am_amev_decode(evbuf, (size_t)(h + rlen), &hdr, &rec, 1U) == AM_ERR_INVALID);
+
+    bad.arg2 = 0;
+    rlen = am_amev_write_record(evbuf + h, sizeof(evbuf) - (size_t)h, &bad);
+    CHECK(am_amev_decode(evbuf, (size_t)(h + rlen), &hdr, &rec, 1U) == AM_OK);
+
+    /* 2. am_app_commit commits measure_env_gen & vp even when tree_changed is false. */
+    static uint8_t slab[2 * 1024 * 1024];
+    AmApp *app = am_app_init_with_config(0x1FU, slab, sizeof(slab), &AM_SLAB_WIDGET);
+    CHECK(app != NULL);
+    if (app != NULL) {
+        app->turn_state = AM_TURN_PATCH;
+        app->turn.token = 77U;
+        app->turn.tree_changed = false;
+        app->turn.measure_env_gen = 9U;
+        app->turn.vp.scale = 48;
+        app->committed_measure_env_gen = 5U;
+        app->committed_vp.scale = 32;
+        CHECK(am_app_commit(app, 77U) == AM_OK);
+        CHECK(app->committed_measure_env_gen == 9U);
+        CHECK(app->committed_vp.scale == 48);
+        am_app_destroy(app);
+    }
+}
+
 int main(void) {
     printf("am_app_required_bytes = %zu\n", am_app_required_bytes());
     test_lis_kernel();
@@ -4201,6 +4250,8 @@ int main(void) {
     printf("[ok] VNode dead-bind commit shrinks payload and arena->used exactly\n");
     test_vnode_peek_commit_guards();
     printf("[ok] VNode peek-path capacity, header and NULL-arena commit guards\n");
+    test_w21c_scroll_and_vp_commit();
+    printf("[ok] Wave 21C AM_EV_SCROLL range validation & unconditional viewport env commit\n");
     printf("%s: %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

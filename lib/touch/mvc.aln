@@ -181,14 +181,17 @@
          (split-segs path (+ i 1) n (+ i 1) acc1)))
       (t (split-segs path (+ i 1) n start acc))))
 
-  ;; Parse non-negative base-10 integer string strictly (empty or non-digit -> None).
+  ;; Parse non-negative base-10 integer string strictly within 61-bit Alien fixnum max (2^60 - 1 = 1152921504606846975).
   (def- parse-uint-loop ((src str) (i i64) (n i64) (acc i64)) -> (res/Option i64)
     (if (>= i n)
       (res/Some acc)
-      (let ((b (byte src i)))
-        (if (or (< b 48) (> b 57) (> acc 900000000000000000))
+      (let* ((b (byte src i))
+             (d (- b 48)))
+        (if (or (< b 48) (> b 57)
+                (> acc 115292150460684697)
+                (and (= acc 115292150460684697) (> d 5)))
           (res/None)
-          (parse-uint-loop src (+ i 1) n (+ (* acc 10) (- b 48)))))))
+          (parse-uint-loop src (+ i 1) n (+ (* acc 10) d))))))
 
   ;; Parse a strictly non-negative integer segment.
   (def- parse-uint ((src str)) -> (res/Option i64)
@@ -254,23 +257,42 @@
          ((res/None) fallback)
          ((res/Some n) n)))))
 
+  ;; True iff s is a non-empty canonical route segment ([A-Za-z0-9_-]+, no '/' or '..').
+  (def- valid-route-seg-loop? ((s str) (i i64) (n i64)) -> bool
+    (if (>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (>= b 48) (<= b 57))
+                (and (>= b 65) (<= b 90))
+                (and (>= b 97) (<= b 122))
+                (= b 95) (= b 45))
+          (valid-route-seg-loop? s (+ i 1) n)
+          nil))))
+
+  (def- valid-route-seg? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (> n 0) (valid-route-seg-loop? s 0 n))))
+
   ;; Substitute :param placeholders in pattern using params to produce a canonical path.
+  ;; Fails closed (returns "") if any required param is missing, invalid, or contains path injection chars.
   (def- build-segs ((pats (list str)) (params (list (pair str str)))
                     (acc (list str))) -> str
     (if (null pats)
       (if (null acc) "/" (bytes-concat (reverse acc)))
-      (let* ((pat (car pats))
-             (seg
-               (if (and (> (len pat) 1) (= (byte pat 0) 58))
-                 (let* ((body (sub pat 1 (len pat)))
-                        (pname (if (str-ends-with? body ":i64")
-                                 (sub body 0 (- (len body) 4))
-                                 body)))
-                   (match (lookup-param params pname)
-                     ((res/None) "")
-                     ((res/Some v) v)))
-                 pat)))
-        (build-segs (cdr pats) params (cons (cat "/" seg) acc)))))
+      (let ((pat (car pats)))
+        (if (and (> (len pat) 1) (= (byte pat 0) 58))
+          (let* ((body (sub pat 1 (len pat)))
+                 (is-i64 (str-ends-with? body ":i64"))
+                 (pname (if is-i64 (sub body 0 (- (len body) 4)) body)))
+            (match (lookup-param params pname)
+              ((res/None) "")
+              ((res/Some v)
+               (let ((ok (if is-i64
+                           (match (parse-uint v) ((res/Some _) t) ((res/None) nil))
+                           (valid-route-seg? v))))
+                 (if ok
+                   (build-segs (cdr pats) params (cons (cat "/" v) acc))
+                   "")))))
+          (build-segs (cdr pats) params (cons (cat "/" pat) acc))))))
 
   ;; Build a canonical route path string from pattern and named params.
   (def build-route-path ((pattern str) (params (list (pair str str)))) -> str
@@ -419,8 +441,8 @@
 
   (def- skip-json-nested ((s str) (i i64) (n i64) (depth i64)) -> i64
     (cond
-      ((or (>= i n) (> depth 32)) -1)
       ((= depth 0) i)
+      ((or (>= i n) (> depth 32)) -1)
       (t
        (let ((b (byte s i)))
          (cond
@@ -664,25 +686,35 @@
       ((= (byte s i) 123) (sub s i n))
       (t (strip-outer-json s (+ i 1) n))))
 
-  ;; Decode one AlienPic domain delta JSON payload from a StreamOp SafeHtmlFragment body.
+  ;; Parse raw JSON object bytes into an AlienPicDelta without HTML unescaping.
+  (def- parse-alienpic-delta-json ((raw str)) -> (res/Option AlienPicDelta)
+    (match (jfield-str raw "k")
+      ((res/None) (res/None))
+      ((res/Some k)
+       (match (jfield-i64 raw "p")
+         ((res/None) (res/None))
+         ((res/Some pid)
+          (match (jfield-i64 raw "u")
+            ((res/None) (res/None))
+            ((res/Some uid)
+             (match (jfield-i64 raw "v")
+               ((res/None) (res/None))
+               ((res/Some v)
+                (match (jfield-str raw "b")
+                  ((res/None) (res/None))
+                  ((res/Some body) (res/Some (make-alienpicdelta k pid uid v body)))))))))))))
+
+  ;; Decode one AlienPic domain delta payload: tries raw JSON first (handling any legal
+  ;; leading/internal JSON whitespace while preserving literal HTML entities like "&amp;" / "&quot;"),
+  ;; falling back to HTML-unescaped SafeHtmlFragment decoding only when raw JSON parse fails.
   (def decode-alienpic-delta ((payload str)) -> (res/Option AlienPicDelta)
-    (let* ((u (unescape-html-text payload))
-           (raw (strip-outer-json u 0 (len u))))
-      (match (jfield-str raw "k")
-        ((res/None) (res/None))
-        ((res/Some k)
-         (match (jfield-i64 raw "p")
-           ((res/None) (res/None))
-           ((res/Some pid)
-            (match (jfield-i64 raw "u")
-              ((res/None) (res/None))
-              ((res/Some uid)
-               (match (jfield-i64 raw "v")
-                 ((res/None) (res/None))
-                 ((res/Some v)
-                  (match (jfield-str raw "b")
-                    ((res/None) (res/None))
-                    ((res/Some body) (res/Some (make-alienpicdelta k pid uid v body))))))))))))))
+    (let ((raw (strip-outer-json payload 0 (len payload))))
+      (match (parse-alienpic-delta-json raw)
+        ((res/Some d) (res/Some d))
+        ((res/None)
+         (let* ((u (unescape-html-text payload))
+                (raw-u (strip-outer-json u 0 (len u))))
+           (parse-alienpic-delta-json raw-u))))))
 
   (def- unescape-html-text ((s str)) -> str
     (unescape-html-loop s 0 (len s) nil))
