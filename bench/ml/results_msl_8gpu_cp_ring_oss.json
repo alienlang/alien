@@ -1,0 +1,275 @@
+{
+  "meta": {
+    "benchmark": "8x A100-40GB Long-Context Zig-Zag Ring FA2 & Context-Parallel Training",
+    "gpu": "NVIDIA A100-40GB",
+    "gpu_count": 8,
+    "model": {
+      "vocab": 32000,
+      "dim": 2048,
+      "layers": 16,
+      "heads": 16,
+      "kv_heads": 8,
+      "ffn": 5632,
+      "theta": 500000.0,
+      "eps": 1e-05
+    },
+    "pytorch_version": "2.8.0+cu128",
+    "nccl_version": "2.27.3",
+    "pytorch_baseline": "native_FA2_GQA + async_batch_isend_irecv_zigzag_ring + eager_token_ops + activation_checkpointing + chunked_ce_2048 + fused_AdamW",
+    "script_sha256": {
+      "bench_msl_8gpu_cp_ring_oss.aln": "cefab53abec94fd6ae51550226301ec3b65b4130bded9165f84a1ff905d739e6",
+      "bench_msl_8gpu_cp_ring_oss.py": "5ec1b8eda1528a8675f2161adbed0f7c5393d8151a99ef8f9a789d31c95a0e19",
+      "m15_msl_8gpu_cp_ring_oss_parity_test.aln": "016b02500b1c4fb8d67134f9c512cd0b102230a55a25916350a0da1b928e3233"
+    },
+    "protocol": {
+      "warmup_steps": 2,
+      "trials": 3,
+      "steps_per_trial": 3,
+      "allow_tf32": false
+    }
+  },
+  "results": {
+    "cp8_s16k": {
+      "mesh": "CP=8",
+      "seq": 16384,
+      "b_global": 1,
+      "tokens_per_step": 16384,
+      "alien_ml": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 16384,
+        "total_step_ms": 2301.6517,
+        "reps_ms": [
+          2299.3606,
+          2302.0408,
+          2301.6517
+        ],
+        "tok_per_s": 7118.3663,
+        "vram_peak_gib": 14.3073,
+        "cold_start_s": 7.3265,
+        "loss_first": 10.7803,
+        "loss_last": 10.7335,
+        "grad_norm": 1.9493,
+        "active_handles": 0,
+        "oom": false
+      },
+      "pytorch": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 16384,
+        "total_step_ms": 2657.9514,
+        "reps_ms": [
+          2687.8034,
+          2657.9514,
+          2656.3651
+        ],
+        "tok_per_s": 6164.1458,
+        "vram_peak_gib": 13.619,
+        "cold_start_s": 8.9054,
+        "loss_first": 10.7756,
+        "loss_last": 10.7136,
+        "grad_norm": 0.8871,
+        "oom": false
+      },
+      "speedup_vs_pt": 1.15,
+      "vram_ratio_pt_over_aln": 0.95
+    },
+    "cp8_s32k": {
+      "mesh": "CP=8",
+      "seq": 32768,
+      "b_global": 1,
+      "tokens_per_step": 32768,
+      "alien_ml": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 32768,
+        "total_step_ms": 3733.6511,
+        "reps_ms": [
+          3734.1813,
+          3731.7364,
+          3733.6511
+        ],
+        "tok_per_s": 8776.3958,
+        "vram_peak_gib": 14.9798,
+        "cold_start_s": 10.7141,
+        "loss_first": 10.7848,
+        "loss_last": 10.5755,
+        "grad_norm": 0.3641,
+        "active_handles": 0,
+        "oom": false
+      },
+      "pytorch": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 32768,
+        "total_step_ms": 4111.6143,
+        "reps_ms": [
+          4111.6143,
+          4112.1752,
+          4108.6628
+        ],
+        "tok_per_s": 7969.6191,
+        "vram_peak_gib": 14.1042,
+        "cold_start_s": 9.6464,
+        "loss_first": 10.7833,
+        "loss_last": 10.5307,
+        "grad_norm": 0.3178,
+        "oom": false
+      },
+      "speedup_vs_pt": 1.1,
+      "vram_ratio_pt_over_aln": 0.94
+    },
+    "cp8_s64k": {
+      "mesh": "CP=8",
+      "seq": 65536,
+      "b_global": 1,
+      "tokens_per_step": 65536,
+      "alien_ml": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 65536,
+        "total_step_ms": 6352.3961,
+        "reps_ms": [
+          6354.9567,
+          6352.3961,
+          6348.2427
+        ],
+        "tok_per_s": 10316.737,
+        "vram_peak_gib": 16.3249,
+        "cold_start_s": 16.1571,
+        "loss_first": 10.7867,
+        "loss_last": 10.4781,
+        "grad_norm": 0.2272,
+        "active_handles": 0,
+        "oom": false
+      },
+      "pytorch": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 65536,
+        "total_step_ms": 6751.9877,
+        "reps_ms": [
+          6755.3689,
+          6750.6947,
+          6751.9877
+        ],
+        "tok_per_s": 9706.1788,
+        "vram_peak_gib": 15.0977,
+        "cold_start_s": 14.3596,
+        "loss_first": 10.786,
+        "loss_last": 10.4514,
+        "grad_norm": 0.2173,
+        "oom": false
+      },
+      "speedup_vs_pt": 1.06,
+      "vram_ratio_pt_over_aln": 0.92
+    },
+    "cp8_s128k": {
+      "mesh": "CP=8",
+      "seq": 131072,
+      "b_global": 1,
+      "tokens_per_step": 131072,
+      "alien_ml": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 131072,
+        "total_step_ms": 13615.2824,
+        "reps_ms": [
+          13623.3869,
+          13615.2824,
+          13614.9093
+        ],
+        "tok_per_s": 9626.8293,
+        "vram_peak_gib": 19.015,
+        "cold_start_s": 30.569,
+        "loss_first": 10.7848,
+        "loss_last": 10.4227,
+        "grad_norm": 0.1572,
+        "active_handles": 0,
+        "oom": false
+      },
+      "pytorch": {
+        "cp": 8,
+        "dp": 1,
+        "b_global": 1,
+        "seq": 131072,
+        "total_step_ms": 12650.3045,
+        "reps_ms": [
+          12661.5591,
+          12645.0957,
+          12650.3045
+        ],
+        "tok_per_s": 10361.1735,
+        "vram_peak_gib": 17.0847,
+        "cold_start_s": 25.9628,
+        "loss_first": 10.7876,
+        "loss_last": 10.4219,
+        "grad_norm": 0.1574,
+        "oom": false
+      },
+      "speedup_vs_pt": 0.93,
+      "vram_ratio_pt_over_aln": 0.9
+    },
+    "cp4_dp2_s32k": {
+      "mesh": "CP=4xDP=2",
+      "seq": 32768,
+      "b_global": 2,
+      "tokens_per_step": 65536,
+      "alien_ml": {
+        "cp": 4,
+        "dp": 2,
+        "b_global": 2,
+        "seq": 32768,
+        "total_step_ms": 3921.6433,
+        "reps_ms": [
+          3927.0417,
+          3921.6433,
+          3919.3308
+        ],
+        "tok_per_s": 16711.3618,
+        "vram_peak_gib": 16.3249,
+        "cold_start_s": 12.0914,
+        "loss_first": 10.7822,
+        "loss_last": 10.4982,
+        "grad_norm": 0.24,
+        "active_handles": 0,
+        "oom": false
+      },
+      "pytorch": {
+        "cp": 4,
+        "dp": 2,
+        "b_global": 2,
+        "seq": 32768,
+        "total_step_ms": 4795.7479,
+        "reps_ms": [
+          4795.7479,
+          4796.753,
+          4795.1699
+        ],
+        "tok_per_s": 13665.4389,
+        "vram_peak_gib": 15.0977,
+        "cold_start_s": 11.3069,
+        "loss_first": 10.7829,
+        "loss_last": 10.4724,
+        "grad_norm": 0.2292,
+        "oom": false
+      },
+      "speedup_vs_pt": 1.22,
+      "vram_ratio_pt_over_aln": 0.92
+    }
+  },
+  "summary": {
+    "alien_ml_wins": 4,
+    "pytorch_wins": 1,
+    "pytorch_ooms": 0,
+    "total_cells": 5,
+    "avg_speedup_vs_pt": 1.09
+  }
+}
