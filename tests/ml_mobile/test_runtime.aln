@@ -593,7 +593,8 @@
         "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
         "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
-        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
+        "ext/ml_mobile/ampk_ffi.c"))
 
 ;; Freestanding C units for AArch64 static E2E build.
 (def- a64-c-units () -> (list str)

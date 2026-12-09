@@ -224,7 +224,25 @@
 (def- fmt-mono ((a (list f64)) (acc str)) -> str
   (if (null a) acc (fmt-mono (cdr a) (cat acc " " (hex-n (fe/f32-bits (car a)) 8 "")))))
 
-;; Compute expected reference lines for the 4 certified Wave 1 kernels + adsp_core_chain.
+;; Build `adsp_xf_fb`: crossfaded biquad (`L=8, H_w=8`) inside a graph-level `NDelayInt` feedback loop (`fb=0.25`).
+(def- xf-fb-program () -> sc/Program
+  (let* ((ps (list (gr/make-gparam 0 "d" 1.0 16.0 4.0 0.0)
+                   (gr/make-gparam 1 "fb" -0.9 0.9 0.25 1.0)))
+         (bk (gr/make-gbank 0 "fbq" 1 t 100.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 8 8))
+         (g (gr/make-graph "adsp_xf_fb" 64 1 1 (list 48000) 6 32 8 t 131072 ps (list bk)
+                           (list (gr/make-gnode 0 "dl" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 2 0)))
+                                 (gr/make-gnode 1 "bq" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0)))
+                                 (gr/make-gnode 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 1 0))))
+                           (list (gr/GNodePort 2 0)))))
+    (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error (cat "xf_fb lower: " m))))))
+
+;; Build a clean deterministic `n`-sample f32 signal `(i % 8 - 3.5) * 0.2`.
+(def- xf-sig ((i i64) (n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let ((v (fe/f32-round (f64* (f64- (f64 (fxmod (fx+ i seed) 8)) 3.5) 0.2))))
+      (xf-sig (fx+ i 1) n seed (cons v acc)))))
+
+;; Compute expected reference lines for the 4 certified Wave 1 kernels + adsp_core_chain + W1_BQ8_XF + W2_XF_FB.
 (def- compute-w1-expected () -> (list str)
   (let* ((s0 (list 1.0 (fe/f32-of-bits 2139095040) (fe/f32-of-bits 2141192193) (fe/f32-of-bits 2147483648)
                    (fe/f32-of-bits 1) 0.5 -0.75 0.25 0.125 -0.5 0.875 -0.25 0.375 -0.125 0.625 -0.375))
@@ -239,6 +257,31 @@
                       (sc/make-event 4 2 2 8 0 0.25) (sc/make-event 4 2 3 8 0 0.0) (sc/make-event 4 2 4 8 0 0.0)))
          (sbq1 (cdr (sc/sched-ring-push-n pbq (cdr (sc/sched-init pbq (sc/sched-empty pbq) 48000)) bq-ev)))
          (rbq (sc/sched-process pbq sbq1 (list s0 s1) 16))
+         ;; W1_BQ8_XF: 140-frame full crossfade + pending + BOTH retirements (compare ALL 140 frames!).
+         (xf-s0a (xf-sig 0 128 0 nil)) (xf-s1a (xf-sig 0 128 3 nil))
+         (xf-s0b (xf-sig 0 12 2 nil)) (xf-s1b (xf-sig 0 12 5 nil))
+         (bg1 (list (sc/make-event 3 1 0 4 6 0.0)
+                    (sc/make-event 4 2 0 4 0 0.6) (sc/make-event 4 2 1 4 0 0.1)
+                    (sc/make-event 4 2 2 4 0 0.05) (sc/make-event 4 2 3 4 0 -0.25) (sc/make-event 4 2 4 4 0 0.1)))
+         (bg2 (list (sc/make-event 3 1 0 12 6 0.0)
+                    (sc/make-event 4 2 5 12 0 0.4) (sc/make-event 4 2 6 12 0 0.0)
+                    (sc/make-event 4 2 7 12 0 0.0) (sc/make-event 4 2 8 12 0 -0.3) (sc/make-event 4 2 9 12 0 0.1)))
+         (sxf0 (cdr (sc/sched-init pbq (sc/sched-empty pbq) 48000)))
+         (sxf1 (cdr (sc/sched-ring-push-n pbq (cdr (sc/sched-ring-push-n pbq sxf0 bg1)) bg2)))
+         (rxf1 (sc/sched-process pbq sxf1 (list xf-s0a xf-s1a) 128))
+         (rxf2 (sc/sched-process pbq (sc/schedout-state rxf1) (list xf-s0b xf-s1b) 12))
+         ;; W2_XF_FB: crossfaded biquad inside feedback delay loop (`fb=0.25`, 32 frames, 2 bank swaps)!
+         (pfb (xf-fb-program))
+         (fb-in (xf-sig 0 32 1 nil))
+         (fb1 (list (sc/make-event 3 1 0 4 6 0.0)
+                    (sc/make-event 4 2 0 4 0 0.7) (sc/make-event 4 2 1 4 0 0.05)
+                    (sc/make-event 4 2 2 4 0 0.0) (sc/make-event 4 2 3 4 0 -0.2) (sc/make-event 4 2 4 4 0 0.05)))
+         (fb2 (list (sc/make-event 3 1 0 7 6 0.0)
+                    (sc/make-event 4 2 0 7 0 0.35) (sc/make-event 4 2 1 7 0 0.0)
+                    (sc/make-event 4 2 2 7 0 0.0) (sc/make-event 4 2 3 7 0 -0.1) (sc/make-event 4 2 4 7 0 0.0)))
+         (sfb0 (cdr (sc/sched-init pfb (sc/sched-empty pfb) 48000)))
+         (sfb1 (cdr (sc/sched-ring-push-n pfb (cdr (sc/sched-ring-push-n pfb sfb0 fb1)) fb2)))
+         (rfb (sc/sched-process pfb sfb1 (list fb-in) 32))
          (psv (kw1/w2-svf16 t))
          (rsv (sc/sched-process psv (cdr (sc/sched-init psv (sc/sched-empty psv) 48000)) (list s0) 16))
          (pdl (kw1/w1-delay t))
@@ -249,6 +292,10 @@
          (rcc (sc/sched-process pcc (cdr (sc/sched-init pcc (sc/sched-empty pcc) 48000)) (list s0) 16)))
     (list (cat "W1_GM" (fmt-pairs (nth 0 (sc/schedout-outs rgm)) (nth 1 (sc/schedout-outs rgm)) ""))
           (cat "W1_BQ8" (fmt-pairs (nth 0 (sc/schedout-outs rbq)) (nth 1 (sc/schedout-outs rbq)) ""))
+          (cat "W1_BQ8_XF"
+               (fmt-pairs (append (nth 0 (sc/schedout-outs rxf1)) (nth 0 (sc/schedout-outs rxf2)))
+                          (append (nth 1 (sc/schedout-outs rxf1)) (nth 1 (sc/schedout-outs rxf2))) ""))
+          (cat "W2_XF_FB" (fmt-mono (nth 0 (sc/schedout-outs rfb)) ""))
           (cat "W2_SVF16" (fmt-mono (nth 0 (sc/schedout-outs rsv)) ""))
           (cat "W1_DLY" (fmt-pairs (nth 0 (sc/schedout-outs rdl)) (nth 1 (sc/schedout-outs rdl)) ""))
           (cat "CORE_CH" (fmt-pairs (nth 0 (sc/schedout-outs rcc)) (nth 1 (sc/schedout-outs rcc)) "")))))
@@ -367,6 +414,17 @@
          "#define OPS_OFF_SCHED " (str (off-of po (sc/program-sched po))) "u\n"
          "#define OPS_SCHED_CNT " (str sc-cnt) "u\n"
          "#define W1_BQ_OFF_ST " (str (off-of (kw1/w1-biquad8 t) "st_bq8")) "u\n"
+         "#define W1_BQ_OFF_XF " (str (off-of (kw1/w1-biquad8 t) "xf_bq8")) "u\n"
+         "#define W1_BQ_OFF_HIST " (str (off-of (kw1/w1-biquad8 t) "hist_bq8")) "u\n"
+         "#define W1_BQ_OFF_ACT " (str (off-of (kw1/w1-biquad8 t) "bk_0_act")) "u\n"
+         "#define W1_BQ_OFF_TGT " (str (off-of (kw1/w1-biquad8 t) "bk_0_tgt")) "u\n"
+         "#define W1_BQ_OFF_PND " (str (off-of (kw1/w1-biquad8 t) "bk_0_pnd")) "u\n"
+         "#define W1_BQ_OFF_SCHED " (str (off-of (kw1/w1-biquad8 t) (sc/program-sched (kw1/w1-biquad8 t)))) "u\n"
+         "#define W2_XFFB_OFF_ST " (str (off-of (xf-fb-program) "st_bq")) "u\n"
+         "#define W2_XFFB_OFF_XF " (str (off-of (xf-fb-program) "xf_bq")) "u\n"
+         "#define W2_XFFB_OFF_HIST " (str (off-of (xf-fb-program) "hist_bq")) "u\n"
+         "#define W2_XFFB_OFF_DL " (str (off-of (xf-fb-program) "dl_dl_0")) "u\n"
+         "#define W2_XFFB_OFF_SCHED " (str (off-of (xf-fb-program) (sc/program-sched (xf-fb-program)))) "u\n"
          "#define W2_SVF_OFF_ST " (str (off-of (kw1/w2-svf16 t) "st_svf16")) "u\n"
          "#endif\n")))
 
@@ -1081,8 +1139,9 @@
               (e5 (if (equal e4 "") (audit-kernel-targets clang dir "adsp_w1_biquad8" targets tls) e4))
               (e6 (if (equal e5 "") (audit-kernel-targets clang dir "adsp_w2_svf16" targets tls) e5))
               (e7 (if (equal e6 "") (audit-kernel-targets clang dir "adsp_w1_delay" targets tls) e6))
-              (e8 (if (equal e7 "") (audit-kernel-targets clang dir "adsp_core_chain" targets tls) e7)))
-         (if (not (equal e8 "")) e8 (run-audit-negatives clang dir tls)))))))
+              (e8 (if (equal e7 "") (audit-kernel-targets clang dir "adsp_core_chain" targets tls) e7))
+              (e9 (if (equal e8 "") (audit-kernel-targets clang dir "adsp_xf_fb" targets tls) e8)))
+         (if (not (equal e9 "")) e9 (run-audit-negatives clang dir tls)))))))
 
 ;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
 (def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
@@ -1099,6 +1158,7 @@
                      (sh/path-join dir (cat "adsp_w2_svf16_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_w1_delay_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_core_chain_" obj-tag ".o"))
+                     (sh/path-join dir (cat "adsp_xf_fb_" obj-tag ".o"))
                      "-o" bin))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
@@ -1125,6 +1185,7 @@
                                      (sh/path-join dir "adsp_w2_svf16.c")
                                      (sh/path-join dir "adsp_w1_delay.c")
                                      (sh/path-join dir "adsp_core_chain.c")
+                                     (sh/path-join dir "adsp_xf_fb.c")
                                      "-o" bin))))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
@@ -1167,6 +1228,7 @@
              (o-w2sv (sh/path-join dir "adsp_w2_svf16_a64_gnu.o"))
              (o-w1dl (sh/path-join dir "adsp_w1_delay_a64_gnu.o"))
              (o-cc (sh/path-join dir "adsp_core_chain_a64_gnu.o"))
+             (o-xfb (sh/path-join dir "adsp_xf_fb_a64_gnu.o"))
              (o-st (sh/path-join dir "q_start.o"))
              (b4 (build-freestanding clang "aarch64-linux-gnu"
                                      (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
@@ -1174,7 +1236,7 @@
         (if (not (equal b4 "")) b4
           (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-gmf) (read-file o-gmu) (read-file o-ops)
                                         (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv) (read-file o-w1dl)
-                                        (read-file o-cc))
+                                        (read-file o-cc) (read-file o-xfb))
                                   "_start")))
             (match lk
               ((res/Err m) (cat "AArch64 static ELF link failed: " m))
@@ -1213,8 +1275,9 @@
                     (e-w3 (emit-to-dir (kw1/w2-svf16 t) dir))
                     (e-w4 (emit-to-dir (kw1/w1-delay t) dir))
                     (e-cc (emit-to-dir (core-chain-program) dir))
+                    (e-xfb (emit-to-dir (xf-fb-program) dir))
                     (_oh (write-file (sh/path-join dir "ops_offsets.h") (make-offsets-h pf po)))
-                    (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4 e-cc))
+                    (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4 e-cc e-xfb))
                     (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em))))
                (if (not (equal e-aud ""))
                  (progn (print-err (cat "[FAIL] c11_oracle audit: " e-aud)) 1)
