@@ -124,6 +124,16 @@ void spin_lock(volatile u32 *l) {
         while (*l) pause();
 }
 void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+u64 spin_lock_irqsave(volatile u32 *l) {
+    u64 rf;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf) :: "memory");
+    spin_lock(l);
+    return rf;
+}
+void spin_unlock_irqrestore(volatile u32 *l, u64 rf) {
+    spin_unlock(l);
+    if (rf & 0x200ull) __asm__ volatile("sti" ::: "memory");
+}
 u64 g64(const u8 *p, u64 off) {
     u64 v;
     memcpy(&v, p + off, 8);
@@ -494,6 +504,7 @@ static void finish_switch(unsigned c, i64 prev, i64 next) {
     fpu_switch(prev, next);
     if (next >= 0) doms[next].cpu_mask |= 1u << c;
     switch_cr3(&percpu[c], next >= 0 ? doms[next].cr3 : (u64)(uintptr_t)kernel_pml4);
+    __atomic_add_fetch(&percpu[c].cr3_gen, 1, __ATOMIC_RELEASE);
 }
 void resched_locked(u64 *f, unsigned c) {
     i64 prev = (i64)g64(st, ST_CPU(c) + P_CUR);
@@ -523,9 +534,11 @@ static void timer_tick(u64 *f, int eoi) {
     unsigned c = cpu_id();
     struct percpu *p = &percpu[c];
     if ((f[F_CS] & 3) == 0 && (i64)g64(st, ST_CPU(c) + P_CUR) >= 0) {
+        if (capstone_mode && c == 0) capstone_timer_tick();
         if (eoi) lapic_eoi(LAPIC, LAPIC_LEN); /* a syscall waiting for I/O is never preempted */
         return;
     }
+    if (capstone_mode && c == 0) capstone_timer_tick();
     spin_lock(&sched_lock);
     if (c == 0 && sched_deadline && (t0 >= sched_deadline || !live_domains())) {
         run_timed_out = t0 >= sched_deadline && live_domains();
@@ -812,6 +825,7 @@ _Noreturn void kernel_main(void) {
     st_reset();
     dom_boot();
     dev_boot();
+    if (capstone_mode) capstone_boot_stage1();
     print("AlienOS unified x86-64");
     kv("cpus", ncpu);
     kv("tsc_khz", tsc_khz);
