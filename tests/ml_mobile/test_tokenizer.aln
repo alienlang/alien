@@ -109,16 +109,27 @@
 (def- s-emo-ws () -> str (cat (bs (list 240 159 154 128 194 160 227 128 128)) "hi"))
 (def- s-bad-utf () -> str (cat "a" (cat (bs (list 128 192 175 237 160 128 244 144 128 128 255)) "b")))
 
+;; Latin Small Letter Long S contraction probe: "'<U+017F>a" (UTF-8: 39 197 191 97).
+(def- s-long-s () -> str (cat "'" (cat (bs (list 197 191)) "a")))
+
 ;; Verify pre-tokenizer piece splits against independently hand-worked expected lists; returns failure count.
 (def- check-pretok-expectations ((r1 rt/RefTok) (r2 rt/RefTok) (r3 rt/RefTok)) -> i64 !io
   (let* ((cases
           (list
             (list "f1 contractions+digits" (rt/ref-pretokenize r1 "I'm DON'T 1234567")
                   (list "I" "'m" " DON" "'T" " " "123" "456" "7"))
+            (list "f1 unicode U+017F contraction" (rt/ref-pretokenize r1 (s-long-s))
+                  (list (cat "'" (bs (list 197 191))) "a"))
+            (list "f2 unicode U+017F contraction" (rt/ref-pretokenize r2 (s-long-s))
+                  (list (cat "'" (bs (list 197 191))) "a"))
+            (list "f3 no U+017F contraction" (rt/ref-pretokenize r3 (s-long-s))
+                  (list "'" (cat (bs (list 197 191)) "a")))
             (list "f2 single digits" (rt/ref-pretokenize r2 "I'm DON'T 1234")
                   (list "I" "'m" " DON" "'T" " " "1" "2" "3" "4"))
             (list "f3 gpt2 case-sens+single digits" (rt/ref-pretokenize r3 "don't DON'T 123")
                   (list "don" "'t" " DON" "'" "T" " " "1" "2" "3"))
+            (list "f3 ws before digit whole" (rt/ref-pretokenize r3 "x  1\n\n2")
+                  (list "x" "  " "1" "\n\n" "2"))
             (list "f1 ws+newlines" (rt/ref-pretokenize r1 "  \n\r  hello!?  \n")
                   (list "  \n\r" " " " hello" "!?" "  \n"))
             (list "f1 punct+crlf" (rt/ref-pretokenize r1 "!?\r\nabc")
@@ -215,7 +226,17 @@
                                 (ad/le32 (len sec)) (ad/le32 (len cases)) sec)
                           cases))))
 
-;; Build all 5 test models and write tok_cases.bin into path; returns (r1 r2 r3).
+;; Encode one negative tokenizer-validation model (n_cases = 0xFFFFFFFF -> must fail ampk_validate_tokenizer).
+(def- enc-bad-model ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
+                     (rbytes str) (nranges i64)) -> str
+  (let* ((sec-p (rt/build-tok-section fam vocab merges rbytes nranges))
+         (sec (car sec-p))
+         (nm (car (cdr sec-p)))
+         (spb (cdr (cdr sec-p))))
+    (bytes-concat (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 spb)
+                        (ad/le32 (len sec)) (ad/le32 4294967295) sec))))
+
+;; Build all 7 test models (5 valid + 2 negative validator models) and write tok_cases.bin; returns (r1 r2 r3).
 (def- emit-tok-fixture ((path str)) -> (list rt/RefTok) !fs
   (let* ((rv (tu/unicode-ranges-vec))
          (nr (tu/unicode-range-count))
@@ -227,12 +248,16 @@
          (r3 (rt/init-reftok 3 sv sm rv nr))
          (spv (sp255-vocab))
          (r-sp (rt/init-reftok 1 spv nil rv nr))
+         ;; Negative model A: text family with ranges == 0 must be rejected.
+         ;; Negative model B: merge producing special token 271 ("<|" from '<'=60 + '|'=124) must be rejected.
+         (bad-merge-sp (append sm (list (list 60 124 271 15))))
          (c1 (list (enc-pos-case r1 "" nil)
                    (enc-pos-case r1 "aaa" nil)
                    (enc-pos-case r1 "aaaa" nil)
                    (enc-pos-case r1 "aaaaa" nil)
                    (enc-pos-case r1 "hello hi abababaa" nil)
                    (enc-pos-case r1 "I'm don't WE'RE they've I'LL he'd 'S 'T 'RE 'VE 'M 'LL 'D" nil)
+                   (enc-pos-case r1 (s-long-s) nil)
                    (enc-pos-case r1 "1 12 123 1234 1234567 2026-12-09" nil)
                    (enc-pos-case r1 "a  b   \n\r\n  c\t\t\nd   " nil)
                    (enc-pos-case r1 "  hello!?\r\nworld" nil)
@@ -248,10 +273,13 @@
                    (enc-neg-case "hello" 0 0 1)    ;; cap too small -> AMPK_ERR_ARG (1)
                    (enc-neg-case "hello" 2 16 1))) ;; unknown flag -> AMPK_ERR_ARG (1)
          (c2 (list (enc-pos-case r2 "I'm DON'T 1234 123" nil)
+                   (enc-pos-case r2 (s-long-s) nil)
                    (enc-pos-case r2 (s-cjk) nil)
                    (enc-pos-case r2 (s-cafe) nil)
                    (enc-pos-case r2 "<|begin_of_text|> 123<|eot_id|>" t)))
          (c3 (list (enc-pos-case r3 "don't DON'T 123 !?\r\nabc" nil)
+                   (enc-pos-case r3 "x  1\n\n2 a   123" nil)
+                   (enc-pos-case r3 (s-long-s) nil)
                    (enc-pos-case r3 "hello  hi 456" nil)
                    (enc-pos-case r3 "<|a|>don't" t)))
          (p0 "<|long_shared_prefix_0123456789_0123456789_0123456789_00|>")
@@ -262,23 +290,30 @@
                      (enc-pos-case r-sp pbad t)
                      (enc-pos-case r-sp (cat p0 pbad) nil)))
          (c-wh (list (enc-neg-case "hello" 0 16 4))) ;; Whisper family 4 -> AMPK_ERR_UNSUPPORTED (4)
-         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 5)
+         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 7)
                                   (enc-model 1 sv sm rb nr c1)
                                   (enc-model 2 sv sm rb nr c2)
                                   (enc-model 3 sv sm rb nr c3)
                                   (enc-model 1 spv nil rb nr c-sp)
-                                  (enc-model 4 (byte-vocab 0 nil) nil "" 0 c-wh)))))
+                                  (enc-model 4 (byte-vocab 0 nil) nil "" 0 c-wh)
+                                  (enc-bad-model 1 sv sm "" 0)
+                                  (enc-bad-model 1 sv bad-merge-sp rb nr)))))
     (write-file path bin)
     (list r1 r2 r3)))
 
-;; Run one built harness command and check for [PASS] marker.
+;; Run one built harness command, check [PASS] marker, and enforce worst-case timing bound on native -O2.
 (def- run-harness ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] tokenizer " (cat label (cat " build: " (at c 2))))) 1)
-    (let ((r (sh/exec-cmd argv "")))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] tok_harness") (not (s/contains (at r 1) "[FAIL]")))
-        (progn (print (cat "[PASS] tokenizer " (cat label (cat ": " (s/trim (at r 1)))))) 0)
-        (progn (print-err (cat "[FAIL] tokenizer " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)))))
+    (let* ((t0 (sys-time-ns))
+           (r (sh/exec-cmd argv ""))
+           (ms (fx/ (- (sys-time-ns) t0) 1000000)))
+      (cond
+        ((not (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] tok_harness") (not (s/contains (at r 1) "[FAIL]"))))
+         (print-err (cat "[FAIL] tokenizer " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)
+        ((and (equal label "clang-O2") (fx> ms 5000))
+         (print-err (cat "[FAIL] tokenizer 64 KiB worst-case timing exceeded 5000 ms (" (cat (str ms) " ms)"))) 1)
+        (t (print (cat "[PASS] tokenizer " (cat label (cat " (" (cat (str ms) (cat " ms): " (s/trim (at r 1)))))))) 0)))))
 
 ;; Build & run native hosted builds (Clang, GCC, trapping UBSan, Linux --wrap zero-alloc).
 (def- run-native ((dir str) (fix str) (full bool)) -> i64 (!io !fs-ro !exec)

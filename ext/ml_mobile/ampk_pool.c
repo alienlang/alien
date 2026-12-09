@@ -1,9 +1,10 @@
 /* AMPK fixed worker thread pool (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.3 step 8 and 7.6).
  * Lives inside Region 0 of the static slab: zero heap allocation after open, static work-range
  * dispatch, sense-reversing barrier with bounded spinning then futex (Linux/Android) or condvar
- * (Apple/POSIX), Android/Linux cpufreq big-core pinning and Apple user-interactive QoS (each
- * disabled by opts.disable_thread_pinning), ampk_fenv_call on every worker task, and measured
- * stack touch at startup. */
+ * (Apple/POSIX), Android/Linux cpufreq big-core pinning (intersected with inherited affinity and
+ * never collapsing workers onto fewer cores than worker count) and Apple user-interactive QoS
+ * (each disabled by opts.disable_thread_pinning), ampk_fenv_call on every worker task, and
+ * measured stack touch at startup. */
 #define _DARWIN_C_SOURCE 1
 #define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE
@@ -23,8 +24,9 @@
 
 #if defined(AMPK_POSIX_POOL)
 #if defined(AMPK_AUDIT_POSIX_SHIM)
-/* Minimal POSIX pthread declarations for cross-target AArch64 ISA auditing without a sysroot,
- * so the real C11 _Atomic barrier and worker code is disassembled and verified free of LSE/FMA. */
+/* Minimal POSIX/Linux/Apple declarations for cross-target AArch64 ISA auditing without a sysroot:
+ * Linux/Android targets audit the REAL futex + cpufreq + sched_setaffinity code path, while Apple
+ * targets audit the REAL condvar + QoS code path, verifying zero LSE/FMA in shipped code. */
 typedef struct { uint64_t _opaque[8]; } pthread_mutex_t;
 typedef struct { uint64_t _opaque[8]; } pthread_cond_t;
 typedef struct { uint64_t _opaque[8]; } pthread_attr_t;
@@ -43,9 +45,34 @@ int pthread_attr_destroy(pthread_attr_t *);
 int pthread_attr_setstacksize(pthread_attr_t *, size_t);
 int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 int pthread_join(pthread_t, void **);
+#if defined(__linux__)
+#define AMPK_USE_FUTEX 1
+#define SYS_futex 98
+#define FUTEX_WAIT_PRIVATE 128
+#define FUTEX_WAKE_PRIVATE 129
+#define INT_MAX 2147483647
+#define O_RDONLY 0
+#define O_CLOEXEC 02000000
+#define CPU_SETSIZE 1024
+typedef struct { uint64_t bits[16]; } cpu_set_t;
+static inline void CPU_ZERO(cpu_set_t *s) { AMPK_MEMSET(s, 0, sizeof(*s)); }
+static inline void CPU_SET(int c, cpu_set_t *s) { s->bits[(unsigned)c >> 6] |= 1ull << ((unsigned)c & 63u); }
+static inline int CPU_ISSET(int c, const cpu_set_t *s) { return (int)((s->bits[(unsigned)c >> 6] >> ((unsigned)c & 63u)) & 1ull); }
+typedef long ssize_t;
+long syscall(long, ...);
+int open(const char *, int, ...);
+ssize_t read(int, void *, size_t);
+int close(int);
+int sched_getaffinity(int, size_t, cpu_set_t *);
+int sched_setaffinity(int, size_t, const cpu_set_t *);
+#elif defined(__APPLE__)
+#define QOS_CLASS_USER_INTERACTIVE 0x21u
+int pthread_set_qos_class_self_np(unsigned, int);
+#endif
 #else
 #include <pthread.h>
 #if defined(__linux__)
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -58,6 +85,11 @@ int pthread_join(pthread_t, void **);
 #endif
 #endif
 #include <stdatomic.h>
+
+#if defined(AMPK_USE_FUTEX)
+_Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t) && _Alignof(_Atomic uint32_t) == _Alignof(uint32_t),
+               "futex requires _Atomic uint32_t to match uint32_t layout");
+#endif
 
 #define AMPK_POOL_MAX_WORKERS 64u
 #define AMPK_POOL_SPIN_ITERS 200u
@@ -129,10 +161,19 @@ static void fmt_cpufreq_path(uint32_t cpu, char out[80]) {
 static uint64_t read_cpu_max_freq(uint32_t cpu) {
     char path[80];
     fmt_cpufreq_path(cpu, path);
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0u;
     char buf[32];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1u);
+    } while (n < 0
+#if !defined(AMPK_AUDIT_POSIX_SHIM)
+             && errno == EINTR
+#else
+             && 0
+#endif
+    );
     close(fd);
     if (n <= 0) return 0u;
     uint64_t v = 0u;
@@ -143,34 +184,48 @@ static uint64_t read_cpu_max_freq(uint32_t cpu) {
     return v;
 }
 
-/* Detect heterogeneous max-frequency cores (Android big.LITTLE, Section 7.6); leaves unpinned if uniform/unreadable. */
-static int detect_big_cores(cpu_set_t *mask) {
+/* Detect fastest heterogeneous cores within the process's inherited affinity mask (Section 7.6):
+ * picks descending frequency tiers until at least `need_cores` (worker count) cores are selected so
+ * 1+4+4 / 1+3+2+2 Android SoCs never collapse all workers onto one prime core, and never widens host
+ * cpuset/taskset masks. Returns 1 iff a strict subset of allowed cores with >= need_cores was built. */
+static int detect_big_cores(uint32_t need_cores, cpu_set_t *out_mask) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return 0;
+    uint32_t limit = (CPU_SETSIZE < 1024) ? (uint32_t)CPU_SETSIZE : 1024u;
+    uint32_t cpus[256];
     uint64_t freqs[256];
-    uint32_t limit = (CPU_SETSIZE < 256) ? (uint32_t)CPU_SETSIZE : 256u;
+    uint32_t n_avail = 0u;
     uint64_t fmax = 0u, fmin = UINT64_MAX;
-    uint32_t found = 0u;
-    for (uint32_t c = 0u; c < limit; c++) {
+    for (uint32_t c = 0u; c < limit && n_avail < 256u; c++) {
+        if (!CPU_ISSET((int)c, &allowed)) continue;
         uint64_t f = read_cpu_max_freq(c);
-        freqs[c] = f;
-        if (f > 0u) {
-            if (f > fmax) fmax = f;
-            if (f < fmin) fmin = f;
-            found++;
-        } else if (c >= 16u && found > 0u) {
-            limit = c;
-            break;
-        }
+        if (f == 0u) return 0; /* incomplete cpufreq visibility: leave unpinned */
+        cpus[n_avail] = c;
+        freqs[n_avail] = f;
+        if (f > fmax) fmax = f;
+        if (f < fmin) fmin = f;
+        n_avail++;
     }
-    if (found < 2u || fmax == 0u || fmax <= fmin) return 0;
-    CPU_ZERO(mask);
-    uint32_t big_cnt = 0u;
-    for (uint32_t c = 0u; c < limit; c++) {
-        if (freqs[c] == fmax) {
-            CPU_SET((int)c, mask);
-            big_cnt++;
+    if (n_avail <= need_cores || fmax <= fmin) return 0;
+    CPU_ZERO(out_mask);
+    uint32_t picked = 0u;
+    uint64_t ceil_f = UINT64_MAX;
+    while (picked < need_cores) {
+        uint64_t tier_f = 0u;
+        for (uint32_t i = 0u; i < n_avail; i++) {
+            if (freqs[i] < ceil_f && freqs[i] > tier_f) tier_f = freqs[i];
         }
+        if (tier_f == 0u) break;
+        for (uint32_t i = 0u; i < n_avail; i++) {
+            if (freqs[i] == tier_f) {
+                CPU_SET((int)cpus[i], out_mask);
+                picked++;
+            }
+        }
+        ceil_f = tier_f;
     }
-    return big_cnt > 0u;
+    return picked >= need_cores && picked < n_avail;
 }
 #endif
 
@@ -225,7 +280,7 @@ static void apply_worker_placement(const ampk_pool *p) {
     if (p->disable_pinning) return;
 #if defined(AMPK_USE_FUTEX)
     if (p->has_big_mask) (void)sched_setaffinity(0, sizeof(cpu_set_t), &p->big_mask);
-#elif defined(__APPLE__) && !defined(AMPK_AUDIT_POSIX_SHIM)
+#elif defined(__APPLE__)
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #else
     (void)p;
@@ -333,8 +388,9 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
     AMPK_MEMSET(p, 0, sizeof(*p));
     p->n_threads = eff_threads;
     p->disable_pinning = disable_pinning;
+    uint32_t workers = eff_threads - 1u;
 #if defined(AMPK_USE_FUTEX)
-    if (!disable_pinning) p->has_big_mask = detect_big_cores(&p->big_mask);
+    if (!disable_pinning) p->has_big_mask = detect_big_cores(workers, &p->big_mask);
 #else
     if (pthread_mutex_init(&p->mu, NULL) != 0) return AMPK_ERR_MEMORY;
     if (pthread_cond_init(&p->cv_work, NULL) != 0) { pthread_mutex_destroy(&p->mu); return AMPK_ERR_MEMORY; }
@@ -343,14 +399,19 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
     }
 #endif
     pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0 || pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
+    if (pthread_attr_init(&attr) != 0) {
+#if !defined(AMPK_USE_FUTEX)
+        pthread_cond_destroy(&p->cv_done); pthread_cond_destroy(&p->cv_work); pthread_mutex_destroy(&p->mu);
+#endif
+        return AMPK_ERR_MEMORY;
+    }
+    if (pthread_attr_setstacksize(&attr, stack_bytes) != 0) {
         pthread_attr_destroy(&attr);
 #if !defined(AMPK_USE_FUTEX)
         pthread_cond_destroy(&p->cv_done); pthread_cond_destroy(&p->cv_work); pthread_mutex_destroy(&p->mu);
 #endif
         return AMPK_ERR_MEMORY;
     }
-    uint32_t workers = eff_threads - 1u;
     for (uint32_t i = 0; i < workers; i++) {
         p->args[i].pool = p;
         p->args[i].tid = i + 1u;

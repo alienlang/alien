@@ -126,6 +126,9 @@ static int validate_merges(const uint8_t *sec, uint64_t tok_off, uint64_t merge_
         const uint8_t *tl = sec + tok_off + 12ull * l;
         const uint8_t *tr = sec + tok_off + 12ull * r;
         const uint8_t *td = sec + tok_off + 12ull * dst;
+        if (ampk_le32(tl + 8u) != 0u || ampk_le32(tr + 8u) != 0u || ampk_le32(td + 8u) != 0u) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "merge references special token");
+        }
         uint32_t ll = ampk_le32(tl + 4u), rl = ampk_le32(tr + 4u), dl = ampk_le32(td + 4u);
         if (dl != ll + rl) return ampk_set_err(e, AMPK_ERR_FORMAT, "merge length mismatch");
         const uint8_t *bl = blob + ampk_le32(tl), *br = blob + ampk_le32(tr), *bd = blob + ampk_le32(td);
@@ -153,7 +156,9 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
         uint32_t want_fam = (arch == AMPK_ARCH_LLAMA) ? 1u
                             : (arch == AMPK_ARCH_QWEN2 || arch == AMPK_ARCH_QWEN3) ? 2u
                             : (arch == AMPK_ARCH_SMOLLM2) ? 3u : 0u;
-        if (want_fam == 0u || fam != want_fam) return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer family mismatch");
+        if (want_fam == 0u || fam != want_fam || ranges == 0u) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer family or missing unicode ranges");
+        }
     } else if (kind == AMPK_KIND_WHISPER) {
         if (fam != 4u || merges != 0u || ranges != 0u) return ampk_set_err(e, AMPK_ERR_FORMAT, "bad whisper tokenizer");
     } else {
@@ -287,6 +292,8 @@ static size_t match_contraction(const uint8_t *s, size_t pos, size_t end, int ci
     if (pos >= end || s[pos] != '\'') return pos;
     size_t rem = end - pos;
     if (rem < 2u) return pos;
+    /* Unicode case-fold equivalent of 's: U+017F (LATIN SMALL LETTER LONG S, UTF-8 0xC5 0xBF). */
+    if (ci && rem >= 3u && s[pos + 1u] == 0xC5u && s[pos + 2u] == 0xBFu) return pos + 3u;
     uint8_t b1 = s[pos + 1u];
     if (ci && b1 >= 'A' && b1 <= 'Z') b1 = (uint8_t)(b1 + 32u);
     if (b1 == 's' || b1 == 't' || b1 == 'm' || b1 == 'd') return pos + 2u;
@@ -339,16 +346,19 @@ static size_t next_piece_end(const ampk_tok_info *tok, const uint8_t *s, size_t 
         return p;
     }
     size_t p = pos, prev_ws = pos, last_nl = pos;
+    uint32_t stop_cat = 3u;
     while (p < end) {
         uint32_t cp = 0u;
         size_t nb = decode_utf8(s, p, end, &cp);
-        if (ucat_of(tok, cp) != 3u) break;
+        uint32_t c = ucat_of(tok, cp);
+        if (c != 3u) { stop_cat = c; break; }
         prev_ws = p;
         p += nb;
         if (cp == '\n' || cp == '\r') last_nl = p;
     }
     if (!f3 && last_nl > pos) return last_nl;
-    if (p == end) return p;
+    /* Family 3 (SmolLM2) splits digits before GPT-2, so whitespace ending before a digit sees end-of-segment. */
+    if (p == end || (f3 && stop_cat == 2u)) return p;
     if (prev_ws > pos) return prev_ws;
     return (p > pos) ? p : (pos + 1u);
 }
@@ -474,8 +484,13 @@ static int encode_bpe_piece(const ampk_tok_info *tok, uint8_t *scratch, const ui
                             int32_t *out, int32_t cap, int32_t *out_cnt) {
     if (plen == 0u) return AMPK_OK;
     if (plen == 1u || tok->merges == 0u) {
-        if (*out_cnt > cap - (int32_t)plen) return AMPK_ERR_ARG;
-        for (size_t i = 0u; i < plen; i++) out[(*out_cnt)++] = tok->byte_tok[piece[i]];
+        if (out) {
+            if (*out_cnt > cap - (int32_t)plen) return AMPK_ERR_ARG;
+            for (size_t i = 0u; i < plen; i++) out[(*out_cnt)++] = tok->byte_tok[piece[i]];
+        } else {
+            if (*out_cnt > cap - (int32_t)plen) return AMPK_ERR_ARG;
+            *out_cnt += (int32_t)plen;
+        }
         return AMPK_OK;
     }
     bpe_sym *syms = (bpe_sym *)(void *)scratch;
@@ -518,7 +533,8 @@ static int encode_bpe_piece(const ampk_tok_info *tok, uint8_t *scratch, const ui
     }
     for (int32_t cur = 0; cur >= 0; cur = syms[cur].next) {
         if (*out_cnt >= cap) return AMPK_ERR_ARG;
-        out[(*out_cnt)++] = syms[cur].tok;
+        if (out) out[*out_cnt] = syms[cur].tok;
+        (*out_cnt)++;
     }
     return AMPK_OK;
 }
@@ -536,10 +552,45 @@ static int encode_literal_span(const ampk_tok_info *tok, uint8_t *scratch, const
     return AMPK_OK;
 }
 
+/* Execute one tokenization pass (when out == NULL, validates count <= cap without touching caller output). */
+static int tokenize_pass(const ampk_tok_info *tok, uint8_t *scratch, const uint8_t *text, size_t len,
+                         int parse_sp, int32_t *out, int32_t cap, int32_t *out_cnt) {
+    int32_t cnt = 0;
+    if (!parse_sp) {
+        int rc = encode_literal_span(tok, scratch, text, 0u, len, out, cap, &cnt);
+        if (rc != AMPK_OK) return rc;
+        *out_cnt = cnt;
+        return AMPK_OK;
+    }
+    size_t lit = 0u, pos = 0u;
+    while (pos < len) {
+        int32_t sp_tok = -1;
+        size_t sp_len = 0u;
+        if (trie_longest_match(tok, text, pos, len, &sp_tok, &sp_len)) {
+            if (pos > lit) {
+                int rc = encode_literal_span(tok, scratch, text, lit, pos, out, cap, &cnt);
+                if (rc != AMPK_OK) return rc;
+            }
+            if (cnt >= cap) return AMPK_ERR_ARG;
+            if (out) out[cnt] = sp_tok;
+            cnt++;
+            pos += sp_len;
+            lit = pos;
+        } else {
+            pos++;
+        }
+    }
+    if (len > lit) {
+        int rc = encode_literal_span(tok, scratch, text, lit, len, out, cap, &cnt);
+        if (rc != AMPK_OK) return rc;
+    }
+    *out_cnt = cnt;
+    return AMPK_OK;
+}
+
 int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags,
                   int32_t *out, int32_t cap, int32_t *out_n, ampk_err *e) {
     if (!m || !out_n) return ampk_set_err(e, AMPK_ERR_ARG, "null model or out_n");
-    *out_n = 0;
     if ((flags & ~AMPK_TOK_PARSE_SPECIAL) != 0u) return ampk_set_err(e, AMPK_ERR_ARG, "unknown tokenize flags");
     if (len > 0u && !text) return ampk_set_err(e, AMPK_ERR_ARG, "null text");
     if (cap < 0 || (cap > 0 && !out)) return ampk_set_err(e, AMPK_ERR_ARG, "invalid output buffer");
@@ -551,36 +602,20 @@ int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags
     if (!scratch || m->role_size[AMPK_ROLE_TOKENIZER_SCRATCH] < AMPK_TOKENIZER_SCRATCH_BYTES) {
         return ampk_set_err(e, AMPK_ERR_BACKEND, "tokenizer scratch unavailable");
     }
-    if (len == 0u) return AMPK_OK;
-    int32_t cnt = 0;
-    int parse_sp = ((flags & AMPK_TOK_PARSE_SPECIAL) != 0u) && (m->tok.specials > 0u);
-    if (!parse_sp) {
-        int rc = encode_literal_span(&m->tok, scratch, text, 0u, len, out, cap, &cnt);
-        if (rc != AMPK_OK) return ampk_set_err(e, rc, "tokenize output buffer too small");
-        *out_n = cnt;
+    if (len == 0u) {
+        *out_n = 0;
         return AMPK_OK;
     }
-    size_t lit = 0u, pos = 0u;
-    while (pos < len) {
-        int32_t sp_tok = -1;
-        size_t sp_len = 0u;
-        if (trie_longest_match(&m->tok, text, pos, len, &sp_tok, &sp_len)) {
-            if (pos > lit) {
-                int rc = encode_literal_span(&m->tok, scratch, text, lit, pos, out, cap, &cnt);
-                if (rc != AMPK_OK) return ampk_set_err(e, rc, "tokenize output buffer too small");
-            }
-            if (cnt >= cap) return ampk_set_err(e, AMPK_ERR_ARG, "tokenize output buffer too small");
-            out[cnt++] = sp_tok;
-            pos += sp_len;
-            lit = pos;
-        } else {
-            pos++;
-        }
-    }
-    if (len > lit) {
-        int rc = encode_literal_span(&m->tok, scratch, text, lit, len, out, cap, &cnt);
+    int parse_sp = ((flags & AMPK_TOK_PARSE_SPECIAL) != 0u) && (m->tok.specials > 0u);
+    int32_t cnt = 0;
+    /* Section 7.2: output parameters are written only on success. When cap < len (so overflow is possible),
+     * verify count <= cap in a dry-run pass before writing any byte of out[]. */
+    if ((size_t)cap < len) {
+        int rc = tokenize_pass(&m->tok, scratch, text, len, parse_sp, NULL, cap, &cnt);
         if (rc != AMPK_OK) return ampk_set_err(e, rc, "tokenize output buffer too small");
     }
+    int rc = tokenize_pass(&m->tok, scratch, text, len, parse_sp, out, cap, &cnt);
+    if (rc != AMPK_OK) return ampk_set_err(e, rc, "tokenize output buffer too small");
     *out_n = cnt;
     return AMPK_OK;
 }

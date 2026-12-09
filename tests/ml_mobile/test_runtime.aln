@@ -25,6 +25,7 @@
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.ref_sample :as rs)
+(import ml_mobile.tok_unicode :as tu)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
@@ -92,13 +93,16 @@
     (let ((s1 (lcg st)))
       (gen-q-bytes (fx- k 1) s1 (cons (bytes-byte (fxand (fxshr s1 24) 255)) acc)))))
 
-;; Build a valid 256-byte TOKENIZER section for family `fam` (1=Llama, 2=Qwen2/3, 3=SmolLM2).
+;; Build a valid 256-byte TOKENIZER section for family `fam` (1=Llama, 2=Qwen2/3, 3=SmolLM2)
+;; carrying the pinned Unicode category range table.
 (def- build-byte-tokenizer ((fam i64)) -> str
-  (let* ((hdr (bytes-concat (list (ad/le32 fam) (ad/le32 256) (ad/le32 0) (ad/le32 0)
+  (let* ((nr (if (fx<= fam 3) (tu/unicode-range-count) 0))
+         (rb (if (fx<= fam 3) (tu/unicode-ranges-bytes) ""))
+         (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 256) (ad/le32 0) (ad/le32 nr)
                                   (ad/le32 256) (ad/le32 0) (ad/le32 0) (ad/le32 0))))
          (tab (tok-tab-loop 0 nil))
          (blob (tok-blob-loop 0 nil)))
-    (cat hdr (cat tab blob))))
+    (cat hdr (cat tab (cat rb blob)))))
 
 ;; Token table entries for byte tokens 0..255.
 (def- tok-tab-loop ((i i64) (acc (list str))) -> str

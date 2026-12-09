@@ -35,7 +35,7 @@ lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,fmt
 lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,fmt
 lib/ml_mobile/ref_sample.aln pure,runtime,fmt
 lib/ml_mobile/ref_tok.aln pure,tokenizer,fmt
-lib/ml_mobile/tok_unicode.aln pure,tokenizer,fmt
+lib/ml_mobile/tok_unicode.aln pure,runtime,packer,tokenizer,fmt
 lib/ml_mobile/ampk_defs.aln pure,format,plan,runtime,packer,tokenizer,fmt
 lib/ml_mobile/ampk_format.aln pure,format,plan,runtime,packer,fmt
 lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,fmt

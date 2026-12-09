@@ -12,6 +12,7 @@
   (import ml_mobile.gguf_stream :as gs)
   (import ml_mobile.ref_layout :as rl)
   (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.tok_unicode :as tu)
   (export BufReq make-bufreq bufreq-id bufreq-persistent bufreq-size bufreq-align bufreq-first bufreq-last
           PlacedPlan make-placedplan placedplan-region placedplan-buffers
           plan-static-buffers build-rope-cos-sin
@@ -391,10 +392,12 @@
         (t (let ((sorted-sp (sort-specials sp-acc)))
              (if (not (specials-strict-p sorted-sp))
                (cons nil (cons 0 "duplicate special token text in tokenizer"))
-               (let* ((hdr (bytes-concat (list (ad/le32 fam) (ad/le32 vocab) (ad/le32 0) (ad/le32 0)
+               (let* ((nr (if (fx<= fam 3) (tu/unicode-range-count) 0))
+                      (rb (if (fx<= fam 3) (tu/unicode-ranges-bytes) ""))
+                      (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 vocab) (ad/le32 0) (ad/le32 nr)
                                                (ad/le32 off) (ad/le32 sp-cnt) (ad/le32 sp-bytes) (ad/le32 0))))
                       (sec (bytes-concat (list hdr (bytes-concat (reverse t-acc))
-                                               (enc-sp-idx sorted-sp nil) (bytes-concat (reverse b-acc))))))
+                                               (enc-sp-idx sorted-sp nil) rb (bytes-concat (reverse b-acc))))))
                  (if (fx> (len sec) 50331648)
                    (cons nil (cons 0 "TOKENIZER section exceeds 48 MiB"))
                    (cons t (cons sp-bytes sec))))))))
