@@ -1461,20 +1461,28 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+/// last flag wins, else `nil`.
 [[nodiscard]] AlVal xa_be_a64_cli_lse_after_dd_p(auto argv, auto seen_dd, auto mode) {
   if (!al_is_pair(argv)) {
     return mode;
   } else {
     const auto a = al_head(argv);
-    if (al_truthy(seen_dd) && al_equal(a, "--a64-lse")) {
-      return xa_be_a64_cli_lse_after_dd_p(al_tail(argv), true, al_sym("on"));
-    } else if (al_truthy(seen_dd) && al_equal(a, "--no-a64-lse")) {
-      return xa_be_a64_cli_lse_after_dd_p(al_tail(argv), true, al_sym("off"));
-    } else if (al_equal(a, "--")) {
-      return xa_be_a64_cli_lse_after_dd_p(al_tail(argv), true, mode);
+    const auto rest = al_tail(argv);
+    if (!al_truthy(seen_dd)) {
+      return xa_be_a64_cli_lse_after_dd_p(rest, al_equal(a, "--"), mode);
+    } else if (al_equal(a, "--a64-lse")) {
+      return xa_be_a64_cli_lse_after_dd_p(rest, true, al_sym("on"));
+    } else if (al_equal(a, "--no-a64-lse")) {
+      return xa_be_a64_cli_lse_after_dd_p(rest, true, al_sym("off"));
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_be_a64_cli_lse_after_dd_p(al_tail(rest), true, mode);
+      } else {
+        return mode;
+      }
     } else {
-      return xa_be_a64_cli_lse_after_dd_p(al_tail(argv), seen_dd, mode);
+      return xa_be_a64_cli_lse_after_dd_p(rest, true, mode);
     }
   }
 }

@@ -425,7 +425,7 @@
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "22520d68e2c28a2a31cf9f2d8e86f6498a97f08b911382a9930f691df2739f89")
         (tuple "am_reconcile.c" "3f68bd3cc212719f0123df4ff14de14c22f726abe8ea3bdc57f348ef0dc0eadd")
-        (tuple "am_vm.c" "0467f66fd26f0cfc4ab3f1bba487f15d67ea5b32fd29e18f02f16713dd79c0b2")
+        (tuple "am_vm.c" "7c04a5504436683fa0da5dd58342091a5e047caa95edc17377724ca6e962035f")
         (tuple "am_codec.c" "d6dda920fb9c1e97efc4f0189ec1505e9e8bf697dafc59c9ab5a11a31b8b77e5")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
@@ -615,6 +615,7 @@
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
+                      "-mllvm" "-inline-threshold=-100"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
          (file "alien_touch_core.wasm")
@@ -622,7 +623,8 @@
     (check-bound-sources core (bound-sources))
     (let ((objects (compile-files src flags tmp nil)))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                             "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
+                             "--strip-debug" "--merge-data-segments" "--lto-O3"
+                             "-mllvm" "-inline-threshold=-100" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
     (let* ((bytes (strip-custom-sections (read-file wasm) t))
            (stripped (cat tmp "/stripped_" file))
@@ -630,8 +632,8 @@
            (raw (len bytes))
            (gz (len (command (list gzip "-6nc" stripped)))))
       (need (and (>= raw 8) (equal (sub bytes 1 4) "asm") (= (byte bytes 0) 0)) "bad Wasm header")
-      (need (<= raw (* 1024 76)) "AOT core raw size budget exceeded")
-      (need (<= gz (* 1024 34)) "AOT core gzip size budget exceeded")
+      (need (<= raw (* 1024 70)) "AOT core raw size budget exceeded")
+      (need (<= gz (* 1024 33)) "AOT core gzip size budget exceeded")
       (need (sh/mkdir-p out-dir) "cannot create output directory")
       (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish AOT core Wasm")
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))

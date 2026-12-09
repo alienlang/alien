@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 172 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -475,6 +475,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_gtyp_unify_or_all(auto ss, auto ms, auto subst, auto n);
 [[nodiscard]] AlVal xa_gtyp_unify_or_every(auto ss, auto tk, auto subst, auto n);
 [[nodiscard]] AlVal xa_gtyp_init_dyn(auto st0, auto wlim, auto w);
+[[nodiscard]] AlVal xa_gtyp_with_fn(auto fn, auto dyn);
 [[nodiscard]] AlVal xa_gtyp_inv_mode(auto name);
 [[nodiscard]] AlVal xa_gtyp_inv_mode_at(auto name, auto mode, auto idx, auto subst);
 [[nodiscard]] AlVal xa_gtyp_push_g_args(auto name, auto mode, auto as, auto bs, auto subst, auto idx, auto rem);
@@ -885,7 +886,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(stk)) {
     return subst;
   } else {
-    [[maybe_unused]] const auto _c = xa_gtyp_size_chk(n, (int64_t{4} * xa_gtyp_size_lim()));
+    [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n, (int64_t{4} * xa_gtyp_size_lim()), subst);
     const auto fk = xa_gtyp_flex_bot_key(al_head(stk), subst);
     const auto subst_2 = [&]() -> AlVal {
       if (al_is_null(fk)) {
@@ -1805,7 +1806,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_if(al_is_null(fntps), [&]() { return nullptr; }, [&]() { return xa_gtyp_skolem_tmap(fntps, nullptr); })
   );
   const auto ptypes = xa_rest_fix_ptypes(fn, st0, xa_gtyp_raw_list(rawps, sktmap, st0, nullptr));
-  const auto dyni = xa_gtyp_init_dyn(st0, wlim, w);
+  const auto dyni = xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w));
   const auto gret = al_if(al_is_null(al_tail(ghit)), [&]() { return xa_sb_get_val(fn, grtbl); }, [&]() { return nullptr; });
   const auto gfr = al_if((al_is_null(gret) || al_truthy(xa_gtyp_widened_p(gret))), [&]() { return nullptr; }, [&]() { return xa_gtyp_fresh_uvs_eval(gret, nullptr, nullptr, nullptr, al_tail(dyni)); });
   const auto ret = [&]() -> AlVal {
@@ -2608,7 +2609,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto pr = al_head(stk);
     const auto rem = al_tail(stk);
     const auto n = (n0 + int64_t{1});
-    [[maybe_unused]] const auto _c = xa_gtyp_size_chk(n, (int64_t{4} * xa_gtyp_size_lim()));
+    [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n, (int64_t{4} * xa_gtyp_size_lim()), subst);
     const auto t1 = xa_gtyp_deref(al_head(pr), subst);
     const auto t2 = xa_gtyp_deref(al_tail(pr), subst);
     if (al_eq(t1, al_sym("xa-gtyp-inv-recheck"))) {
@@ -2674,6 +2675,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_cons(nullptr, subst);
     } else if (al_is_null(t1) && al_truthy(xa_gtrec_top_rec_p(t2, subst))) {
       return al_cons(nullptr, subst);
+    } else if (al_is_null(t1) &&
+      al_is_pair(t2) &&
+      al_equal(al_head(t2), "uv") &&
+      (al_truthy(xa_gtyp_ja_p(xa_gtyp_deref_raw(al_head(pr), subst))) ||
+        al_truthy(xa_gtyp_ea_p(xa_gtyp_deref_raw(al_head(pr), subst))))) {
+      return xa_gtyp_unify_loop_n(
+        rem,
+        xa_avl_put(
+          xa_gtyp_uv_key(al_nth(int64_t{1}, t2)),
+          xa_gtyp_deref_raw(al_head(pr), subst),
+          subst
+        ),
+        n
+      );
     } else if (al_is_null(t1) && al_is_pair(t2) && (!(al_equal(al_head(t2), "eff")))) {
       return xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(al_tail(pr), subst), n);
     } else if (al_equal(t2, "__err__") && al_is_pair(t1) && al_equal(al_head(t1), "uv")) {
@@ -3396,7 +3411,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(ms)) {
     return al_cons(nullptr, subst);
   } else {
-    [[maybe_unused]] const auto _c = xa_gtyp_size_chk(n, (int64_t{4} * xa_gtyp_size_lim()));
+    [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n, (int64_t{4} * xa_gtyp_size_lim()), subst);
     const auto r = xa_gtyp_unify_loop_n(al_list(al_cons(t1, al_head(ms))), subst, n);
     if (al_truthy(al_head(r)) && al_truthy(xa_vlu_tx_trial_ok_p(al_tail(r)))) {
       return r;
@@ -3425,7 +3440,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(ss)) {
     return al_cons(true, subst);
   } else {
-    [[maybe_unused]] const auto _c = xa_gtyp_size_chk(n, (int64_t{4} * xa_gtyp_size_lim()));
+    [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n, (int64_t{4} * xa_gtyp_size_lim()), subst);
     const auto r = xa_gtyp_unify_loop_n(al_list(al_cons(al_head(ss), tk)), subst, n);
     if (al_truthy(al_head(r))) {
       return xa_gtyp_unify_or_every(al_tail(ss), tk, al_tail(r), (n + int64_t{1}));
@@ -3491,6 +3506,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto s6 = al_if(al_is_null(fn), [&]() { return s5; }, [&]() { return xa_avl_put(" ?fnnoms", fn, s5); });
     const auto s7 = al_if(al_is_null(nmk), [&]() { return s6; }, [&]() { return xa_avl_put(" ?effntp", nmk, s6); });
     return al_cons(al_if(al_is_null(mk), [&]() { return s7; }, [&]() { return xa_avl_put(" ?efftp", mk, s7); }), gid);
+  }
+}
+
+/// Records the enclosing function name `fn` in `dyn`'s substitution under `" ?fn"` so deep diagnostics name it.
+[[nodiscard]] AlVal xa_gtyp_with_fn(auto fn, auto dyn) {
+  if (al_is_str(fn)) {
+    return al_cons(xa_avl_put(" ?fn", fn, al_head(dyn)), al_tail(dyn));
+  } else {
+    return dyn;
   }
 }
 
@@ -4456,16 +4480,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 /// an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 [[nodiscard]] AlVal xa_gtyp_unify_one(auto t1, auto t2, auto dyn) {
-  if (al_is_null(t1) &&
+  const auto p1 = al_or(xa_gtyp_ja_p(t1), [&]() -> AlVal { return xa_gtyp_ea_p(t1); });
+  const auto a1 = al_or(al_is_null(t1), [&]() -> AlVal { return p1; });
+  const auto a2 = al_or(
+    al_is_null(t2),
+    [&]() -> AlVal {
+      return al_or(xa_gtyp_ja_p(t2), [&]() -> AlVal { return xa_gtyp_ea_p(t2); });
+    }
+  );
+  const auto d2 = al_if(al_truthy(p1), [&]() { return xa_gtyp_deref_raw(t2, al_head(dyn)); }, [&]() { return nullptr; });
+  if (al_truthy(p1) && al_truthy(xa_gtyp_open_uv_p(d2))) {
+    return al_cons(true, al_cons(xa_avl_put(xa_gtyp_uv_key(al_nth(int64_t{1}, d2)), t1, al_head(dyn)), al_tail(dyn)));
+  } else if (al_truthy(a1) &&
     al_truthy(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, al_head(dyn))))) {
     return al_cons(nullptr, dyn);
-  } else if (al_is_null(t1)) {
+  } else if (al_truthy(a1)) {
     return al_cons(true, al_cons(xa_gtyp_absorb_unk_deep(t2, al_head(dyn)), al_tail(dyn)));
   } else if (al_truthy(xa_gtrec_map_boundary_p(t1, t2, al_head(dyn)))) {
     return al_cons(true, al_cons(xa_gtyp_absorb_unk_deep(t2, al_head(dyn)), al_tail(dyn)));
-  } else if (al_is_null(t2) && al_truthy(xa_gtyp_eff_claim_neg_p(t1, al_head(dyn)))) {
+  } else if (al_truthy(a2) && al_truthy(xa_gtyp_eff_claim_neg_p(t1, al_head(dyn)))) {
     return al_cons(nullptr, dyn);
-  } else if (al_is_null(t2) ||
+  } else if (al_truthy(a2) ||
     al_equal(t1, "__err__") ||
     al_equal(t2, "__err__") ||
     (al_is_str(t1) && al_equal(t1, t2))) {
@@ -5443,17 +5478,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
-/// so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
-/// off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
-/// under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
-/// the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
-/// anything else falls back to the common kind, which claims nothing about elements.
-[[nodiscard]] AlVal xa_gtyp_join_vn_one(auto dv, auto dother, auto subst) {
+/// Joins a length-indexed vector `dv` with a non-indexed partner. A bare polymorphic `"vec"` claims nothing about its
+/// elements, so joining it with `(vec T N)` always drops to bare `"vec"` (never inventing `T` for the unknown elements).
+/// A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
+/// length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
+/// same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
+[[nodiscard]] AlVal xa_gtyp_join_vn_one(auto dv, auto dother, [[maybe_unused]] auto subst) {
   const auto oe = xa_gtyp_join_vn_other_elem(dother);
-  if (al_equal(dother, al_nth(int64_t{1}, dv)) &&
-    al_equal(dother, "vec") &&
-    al_truthy(xa_gtyp_claim_bot_p(al_list(al_list("?", al_nth(int64_t{2}, dv))), subst))) {
+  if (al_equal(dother, al_nth(int64_t{1}, dv)) && al_equal(dother, "vec")) {
     return "vec";
   } else if (al_equal(dother, al_nth(int64_t{1}, dv))) {
     return xa_gtyp_mk_vn_k(

@@ -1574,6 +1574,8 @@ xa_acr_lib_gate_routines() ->
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_cur"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_batches"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_attached"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_eff_cap"]], 0, 1024],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_glane_any"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nur_grown"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_ptr"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_end"]], 0, 0],

@@ -16,7 +16,7 @@
 (module touch.aot_wasm32_stubs
   (import touch.aot_wasm32_enc :as we)
   (export build-local-trap-fn build-local-obj-ptr-fn build-local-mk-pair-fn
-          build-local-mk-vec-fn build-local-mk-vec-n-fn build-local-car-fn build-local-cdr-fn
+          build-local-mk-vec-fn build-local-mk-vec-n-fn build-local-mk-struct-n-fn build-local-car-fn build-local-cdr-fn
           build-local-vec-get-fn build-local-vec-len-fn build-local-struct-get-fn
           build-local-vec-push-fn build-local-vec-set-fn build-local-mk-struct-fn
           build-local-struct-tag-of-fn build-local-struct-pred-fn
@@ -308,6 +308,29 @@
                                                 (we/OP-I32-CONST) n)
                                           (we/OP-LOCAL-GET) 1)
                                     (we/OP-CALL) fn-mk-vec)
+                              (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s2))))
+
+  ;; Fixed-arity operand-stack struct constructor __w_mk_struct_n(ctx:i32, err:i32, tag:i32, f0..f{n-1}:i64) -> i64.
+  (def- emit-struct-n-stores! ((sb !strbuf) (sp-loc i64) (i i64) (n i64)) -> !strbuf
+    (if (>= i n)
+      sb
+      (emit-struct-n-stores!
+        (mem! (opu! (opu! sb (we/OP-LOCAL-GET) sp-loc) (we/OP-LOCAL-GET) (+ 3 i))
+              (we/OP-I64-STORE) 3 (* i 8))
+        sp-loc (+ i 1) n)))
+
+  (def build-local-mk-struct-n-fn ((fn-mk-struct i64) (n i64)) -> str
+    (let* ((sp-loc (+ 3 n))
+           (locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
+           ((s0 !strbuf) (opu! (opu! (strbuf-new 96) (we/OP-GLOBAL-GET) 1) (we/OP-LOCAL-SET) sp-loc))
+           ((s1 !strbuf) (emit-struct-n-stores! s0 sp-loc 0 n))
+           ((s2 !strbuf) (op! (opu! (opu! (ops! (opu! (opu! (opu! s1 (we/OP-LOCAL-GET) 0)
+                                                           (we/OP-LOCAL-GET) 2)
+                                                     (we/OP-LOCAL-GET) sp-loc)
+                                                (we/OP-I32-CONST) n)
+                                          (we/OP-LOCAL-GET) 1)
+                                    (we/OP-CALL) fn-mk-struct)
                               (we/OP-END))))
       (wrap-fn locs (strbuf-to-str s2))))
 
