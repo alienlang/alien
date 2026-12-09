@@ -2505,13 +2505,22 @@
            (cons (cons (and ok1 (step-valid-p s2) (ht/drvstep-done s2)) s2) ops1)))
         (_ (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))) ops1))))))
 
-;; Drive a PSCI CPU_ON start state through exact CPU_ON, AFFINITY_INFO and secondary ack batches.
+;; Drive a PSCI CPU_ON start state with a custom step transducer through phase-checked CPU_ON, AFFINITY_INFO and ack.
+(def- run-psci-cpu-on-state-with ((step-fn (fn (ht/DrvState ht/DevEvent) ht/DrvStep))
+                                  (st ht/DrvState) (conduit i64) (mpidr i64) (entry i64) (ctx i64)
+                                  (max-polls i64) (deadline i64) (cpu-on-ret i64) (aff-pending-n i64)
+                                  (ack-id i64) (ack-att i64) (ack-ok bool))
+    -> (pair (pair bool ht/DrvStep) (list ht/BusOp))
+  (let ((exp (vec conduit (psci/psci-normalize-mpidr mpidr) entry ctx deadline max-polls)))
+    (psci-cpu-on-loop step-fn st (ht/EvStart) exp ack-id ack-att cpu-on-ret aff-pending-n ack-ok 0 0 t nil)))
+
+;; Drive a PSCI CPU_ON start state through exact phase-checked CPU_ON, AFFINITY_INFO and secondary ack batches.
 (def- run-psci-cpu-on-state-ex ((st ht/DrvState) (conduit i64) (mpidr i64) (entry i64) (ctx i64)
-                                (deadline i64) (cpu-on-ret i64) (aff-pending-n i64)
+                                (max-polls i64) (deadline i64) (cpu-on-ret i64) (aff-pending-n i64)
                                 (ack-id i64) (ack-att i64) (ack-ok bool))
     -> (pair (pair bool ht/DrvStep) (list ht/BusOp))
-  (let ((exp (vec conduit (psci/psci-normalize-mpidr mpidr) entry ctx deadline)))
-    (psci-cpu-on-loop st (ht/EvStart) exp ack-id ack-att cpu-on-ret aff-pending-n ack-ok 0 nil t nil)))
+  (run-psci-cpu-on-state-with
+    psci/psci-step st conduit mpidr entry ctx max-polls deadline cpu-on-ret aff-pending-n ack-id ack-att ack-ok))
 
 ;; Drive psci-cpu-on-begin through CPU_ON, AFFINITY_INFO polling and secondary entry ack with attempt-id.
 (def- run-psci-cpu-on-ex ((conduit i64) (mpidr i64) (entry i64) (ctx i64) (known-on i64) (max-polls i64)
@@ -2520,49 +2529,91 @@
     -> (pair (pair bool ht/DrvStep) (list ht/BusOp))
   (run-psci-cpu-on-state-ex
     (psci/psci-cpu-on-begin conduit mpidr entry ctx known-on max-polls 50000 attempt-id)
-    conduit mpidr entry ctx 50000 cpu-on-ret aff-pending-n ack-id ack-att ack-ok))
+    conduit mpidr entry ctx max-polls 50000 cpu-on-ret aff-pending-n ack-id ack-att ack-ok))
 
-;; Loop driving CPU_ON -> AFFINITY_INFO -> secondary ack requiring exact per-phase BusOp batches and 0 terminal ops.
-(def- psci-cpu-on-loop ((st ht/DrvState) (ev ht/DevEvent) (exp (vec i64)) (ack-id i64) (ack-att i64)
-                        (cpu-on-ret i64) (aff-pending-n i64) (ack-ok bool) (steps i64) (expect-ack bool)
+;; Phase-specific oracle loop (0=CPU_ON, 1=CPU_ON-reply, 2=AFF-poll, 3=WaitEvent, 4=ack-done) rejecting early done.
+(def- psci-cpu-on-loop ((step-fn (fn (ht/DrvState ht/DevEvent) ht/DrvStep))
+                        (st ht/DrvState) (ev ht/DevEvent) (exp (vec i64)) (ack-id i64) (ack-att i64)
+                        (cpu-on-ret i64) (aff-pending-n i64) (ack-ok bool) (phase i64) (polls-done i64)
                         (all-ok bool) (trace (list ht/BusOp))) -> (pair (pair bool ht/DrvStep) (list ht/BusOp))
-  (if (fx> steps 200)
+  (if (fx> polls-done 200)
     (cons (cons nil (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 99))) trace)
-    (let* ((sp (psci/psci-step st ev))
+    (let* ((sp (step-fn st ev))
            (ops (ht/drvstep-ops sp))
+           (done (ht/drvstep-done sp))
            (ok-now (and all-ok (step-valid-p sp)))
            (ntrace (append trace ops))
            (cd (at exp 0))
            (canon (at exp 1))
            (entry (at exp 2))
            (ctx (at exp 3))
-           (deadline (at exp 4)))
+           (deadline (at exp 4))
+           (max-polls (at exp 5)))
       (cond
-        ((ht/drvstep-done sp) (cons (cons (and ok-now (null ops)) sp) ntrace))
-        ((fx= steps 0)
-         (if (not (ops-is-exact-fw-tag-p ops cd 3288334339 canon entry ctx 3))
+        ((fx= phase 0)
+         (if (or done (not (ops-is-exact-fw-tag-p ops cd 3288334339 canon entry ctx 3)))
            (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 3))) ntrace)
-           (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead 3 (psci/psci-encode-ret cpu-on-ret) 0)
-                             exp ack-id ack-att cpu-on-ret aff-pending-n ack-ok 1 nil ok-now ntrace)))
-        ((fx= steps 1)
-         (if (not (ops-is-exact-fw-tag-p ops cd 3288334340 canon 0 0 4))
-           (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 4))) ntrace)
-           (let ((st-val (if (fx> aff-pending-n 0) 2 0)))
-             (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead 4 st-val 0) exp ack-id ack-att cpu-on-ret
-                               (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)
-                               ack-ok 2 (fx= st-val 0) ok-now ntrace))))
-        ((not expect-ack)
-         (if (not (ops-is-exact-delay-fw-p ops 100 cd 3288334340 canon 0 0 4))
-           (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 5))) ntrace)
-           (let ((st-val (if (fx> aff-pending-n 0) 2 0)))
-             (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead 4 st-val 0) exp ack-id ack-att cpu-on-ret
-                               (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)
-                               ack-ok (fx+ steps 1) (fx= st-val 0) ok-now ntrace))))
-        ((ops-is-exact-wait-p ops (ht/WAIT-COMPLETION) deadline)
-         (let ((nev (if ack-ok (ht/EvComplete ack-id ack-att) (ht/EvTimeout (ht/WAIT-COMPLETION)))))
-           (psci-cpu-on-loop (ht/drvstep-state sp) nev exp ack-id ack-att cpu-on-ret
-                             aff-pending-n ack-ok (fx+ steps 1) t ok-now ntrace)))
+           (psci-cpu-on-loop step-fn (ht/drvstep-state sp) (ht/EvRead 3 (psci/psci-encode-ret cpu-on-ret) 0)
+                             exp ack-id ack-att cpu-on-ret aff-pending-n ack-ok 1 0 ok-now ntrace)))
+        ((fx= phase 1)
+         (cond
+           ((not (or (fx= cpu-on-ret 0) (fx= cpu-on-ret -5)))
+            (cons (cons (and ok-now done (null ops)) sp) ntrace))
+           ((or done (not (ops-is-exact-fw-tag-p ops cd 3288334340 canon 0 0 4)))
+            (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 4))) ntrace))
+           (t
+            (let ((st-val (if (fx> aff-pending-n 0) 2 0))
+                  (rem (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)))
+              (psci-cpu-on-loop step-fn (ht/drvstep-state sp) (ht/EvRead 4 st-val 0) exp ack-id ack-att
+                                cpu-on-ret rem ack-ok (if (fx= st-val 0) 3 2) 0 ok-now ntrace)))))
+        ((fx= phase 2)
+         (cond
+           ((fx>= polls-done max-polls)
+            (cons (cons (and ok-now done (null ops) (fx= (ht/dev-outcome-tag (ht/drvstep-out sp)) 3)) sp) ntrace))
+           ((or done (not (ops-is-exact-delay-fw-p ops 100 cd 3288334340 canon 0 0 4)))
+            (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 5))) ntrace))
+           (t
+            (let ((st-val (if (fx> aff-pending-n 0) 2 0))
+                  (rem (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)))
+              (psci-cpu-on-loop step-fn (ht/drvstep-state sp) (ht/EvRead 4 st-val 0) exp ack-id ack-att
+                                cpu-on-ret rem ack-ok (if (fx= st-val 0) 3 2) (fx+ polls-done 1)
+                                ok-now ntrace)))))
+        ((fx= phase 3)
+         (if (or done (not (ops-is-exact-wait-p ops (ht/WAIT-COMPLETION) deadline)))
+           (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 6))) ntrace)
+           (let ((nev (if ack-ok (ht/EvComplete ack-id ack-att) (ht/EvTimeout (ht/WAIT-COMPLETION)))))
+             (psci-cpu-on-loop step-fn (ht/drvstep-state sp) nev exp ack-id ack-att cpu-on-ret
+                               aff-pending-n ack-ok 4 polls-done ok-now ntrace))))
+        ((fx= phase 4)
+         (cons (cons (and ok-now done (null ops)) sp) ntrace))
         (t (cons (cons nil (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))) ntrace))))))
+
+;; Mutant PSCI step returning zero-op DevOk on first AFFINITY_INFO=ON_PENDING (regression guard for oracle).
+(def- mutant-psci-early-aff-ok ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+  (match ev
+    ((ht/EvRead rd-id lo _hi)
+     (if (and (fx= rd-id 4) (fx= lo 2))
+       (ht/drv-finish st (hc/hal-ok (ht/DvInt 4) 0))
+       (psci/psci-step st ev)))
+    (_ (psci/psci-step st ev))))
+
+;; Mutant PSCI step returning zero-op DevOk on AFFINITY_INFO=ON, skipping WaitEvent and EvComplete.
+(def- mutant-psci-skip-wait-ok ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+  (match ev
+    ((ht/EvRead rd-id lo _hi)
+     (if (and (fx= rd-id 4) (fx= lo 0))
+       (ht/drv-finish st (hc/hal-ok (ht/DvInt 4) 0))
+       (psci/psci-step st ev)))
+    (_ (psci/psci-step st ev))))
+
+;; Mutant PSCI step returning zero-op DevOk on CPU_ON reply, skipping AFFINITY_INFO and secondary ack.
+(def- mutant-psci-early-cpuon-ok ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+  (match ev
+    ((ht/EvRead rd-id _lo _hi)
+     (if (fx= rd-id 3)
+       (ht/drv-finish st (hc/hal-ok (ht/DvInt 4) 0))
+       (psci/psci-step st ev)))
+    (_ (psci/psci-step st ev))))
 
 ;; Verify PSCI literal FIDs/args, MPIDR masking, unrecognized CPU_ON replies, ALREADY_ON & PlatformOps.
 (def- test-psci ((st (pair i64 i64))) -> (pair i64 i64) !io
@@ -2740,7 +2791,14 @@
                     (b-to (step (ht/drvstep-state b-stale) (ht/EvTimeout (ht/WAIT-COMPLETION))))
                     (b-ok (step (ht/drvstep-state b-stale) (ht/EvComplete 4 102)))
                     ;; Full exact-batch oracle loop on bound HVC callback with 100000 us deadline & 2 pending polls.
-                    (loop-hvc (run-psci-cpu-on-state-ex (cb 4 4096 104) 1 4 4096 104 100000 -5 2 4 104 t))
+                    (loop-hvc (run-psci-cpu-on-state-ex (cb 4 4096 104) 1 4 4096 104 64 100000 -5 2 4 104 t))
+                    ;; Regression guards: phase-specific oracle MUST reject premature zero-op DevOk at any earlier phase.
+                    (mut-aff (run-psci-cpu-on-state-with
+                               mutant-psci-early-aff-ok (cb 4 4096 104) 1 4 4096 104 64 100000 -5 2 4 104 t))
+                    (mut-wait (run-psci-cpu-on-state-with
+                                mutant-psci-skip-wait-ok (cb 4 4096 104) 1 4 4096 104 64 100000 -5 2 4 104 t))
+                    (mut-on (run-psci-cpu-on-state-with
+                              mutant-psci-early-cpuon-ok (cb 4 4096 104) 1 4 4096 104 64 100000 -5 2 4 104 t))
                     (cm0 (psci/psci-cpu-record-outcome (map) 4 101 a3))
                     (cm1 (psci/psci-cpu-record-outcome cm0 4 102 b-to))
                     (cm-replay (psci/psci-cpu-record-outcome cm1 4 102 a3))
@@ -2774,6 +2832,7 @@
                     (fx= (ht/dev-outcome-tag (ht/drvstep-out b-ok)) 0)
                     (car (car loop-hvc)) (null (ht/drvstep-ops (cdr (car loop-hvc))))
                     (fx= (ht/dev-outcome-tag (ht/drvstep-out (cdr (car loop-hvc)))) 0)
+                    (not (car (car mut-aff))) (not (car (car mut-wait))) (not (car (car mut-on)))
                     (psci/psci-cpu-schedulable-p cm0 4)
                     (not (psci/psci-cpu-schedulable-p cm1 4))
                     (not (psci/psci-cpu-schedulable-p cm-replay 4))
@@ -2802,7 +2861,7 @@
                     (c-ok (step (ht/drvstep-state c-stale) (ht/EvComplete 16777220 103)))
                     (c-val-ok (match (ht/dev-outcome-value (ht/drvstep-out c-ok)) ((ht/DvInt v) (fx= v 4)) (_ nil)))
                     ;; Full exact-batch oracle loop on bound SMC callback with 100000 us deadline & 2 pending polls.
-                    (loop-smc (run-psci-cpu-on-state-ex (cb 4 12288 105) 2 4 12288 105 100000 -5 2 4 105 t))
+                    (loop-smc (run-psci-cpu-on-state-ex (cb 4 12288 105) 2 4 12288 105 64 100000 -5 2 4 105 t))
                     (cm (psci/psci-cpu-record-outcome (map) 4 103 c-ok)))
                (and (ht/drvstep-done l0) (null (ht/drvstep-ops l0))
                     (fx= (ht/dev-outcome-tag (ht/drvstep-out l0)) 1)
