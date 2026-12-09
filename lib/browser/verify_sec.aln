@@ -30,7 +30,10 @@
           sec-media-scroll-ok sec-find-budget-ok
           sec-webstorage-quota-ok sec-sync-replica-ok
           sec-zindex-stack-ok sec-admc-wire-ok
-          sec-js-async-fetch-ok sec-css-sel-pseudo-ok)
+          sec-js-async-fetch-ok sec-css-sel-pseudo-ok
+          sec-css-var-calc-ok sec-transform-sticky-ok
+          sec-js-dom-mut-v14-ok sec-promise-coll-ok
+          sec-alienfs-persist-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -998,5 +1001,133 @@
              (<= 0 compound-cnt) (<= compound-cnt 64)
              (<= 0 pseudo-len) (<= pseudo-len 256)
              (<= 0 pseudo-depth) (<= pseudo-depth 1))
+      1
+      0))
+
+  ;; CSS V14 custom-property var() & math calc()/min()/max()/clamp() anti-DoS guard:
+  ;; var-depth <= 8, calc-depth <= 16, calc-tokens <= 64, expanded-bytes <= 512.
+  (def sec-css-var-calc-ok ((var-depth i64) (calc-depth i64) (calc-tokens i64) (expanded-bytes i64)) -> i64
+    (requires (and (<= -1000000 var-depth) (<= var-depth 1000000)
+                   (<= -1000000 calc-depth) (<= calc-depth 1000000)
+                   (<= -1000000 calc-tokens) (<= calc-tokens 1000000)
+                   (<= -1000000 expanded-bytes) (<= expanded-bytes 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 var-depth) (<= var-depth 8)
+                           (<= 0 calc-depth) (<= calc-depth 16)
+                           (<= 0 calc-tokens) (<= calc-tokens 64)
+                           (<= 0 expanded-bytes) (<= expanded-bytes 512)))
+                  (or (= result 1)
+                      (< var-depth 0) (> var-depth 8)
+                      (< calc-depth 0) (> calc-depth 16)
+                      (< calc-tokens 0) (> calc-tokens 64)
+                      (< expanded-bytes 0) (> expanded-bytes 512))))
+    (if (and (<= 0 var-depth) (<= var-depth 8)
+             (<= 0 calc-depth) (<= calc-depth 16)
+             (<= 0 calc-tokens) (<= calc-tokens 64)
+             (<= 0 expanded-bytes) (<= expanded-bytes 512))
+      1
+      0))
+
+  ;; CSS V14 transform & container-bounded sticky guard:
+  ;; tx, ty in [-4096, 4096], scale-pct in [25, 400], sticky-depth in [0, 64].
+  (def sec-transform-sticky-ok ((tx i64) (ty i64) (scale-pct i64) (sticky-depth i64)) -> i64
+    (requires (and (<= -1000000 tx) (<= tx 1000000)
+                   (<= -1000000 ty) (<= ty 1000000)
+                   (<= -1000000 scale-pct) (<= scale-pct 1000000)
+                   (<= -1000000 sticky-depth) (<= sticky-depth 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= -4096 tx) (<= tx 4096)
+                           (<= -4096 ty) (<= ty 4096)
+                           (<= 25 scale-pct) (<= scale-pct 400)
+                           (<= 0 sticky-depth) (<= sticky-depth 64)))
+                  (or (= result 1)
+                      (< tx -4096) (> tx 4096)
+                      (< ty -4096) (> ty 4096)
+                      (< scale-pct 25) (> scale-pct 400)
+                      (< sticky-depth 0) (> sticky-depth 64))))
+    (if (and (<= -4096 tx) (<= tx 4096)
+             (<= -4096 ty) (<= ty 4096)
+             (<= 25 scale-pct) (<= scale-pct 400)
+             (<= 0 sticky-depth) (<= sticky-depth 64))
+      1
+      0))
+
+  ;; JS-DOM V14 dynamic node creation, insertBefore, and el.style.* mutation guard:
+  ;; created-nodes <= 256, tree-depth <= 32, style-props <= 64, text-bytes <= 8192.
+  (def sec-js-dom-mut-v14-ok ((created-nodes i64) (tree-depth i64) (style-props i64) (text-bytes i64)) -> i64
+    (requires (and (<= -1000000 created-nodes) (<= created-nodes 1000000)
+                   (<= -1000000 tree-depth) (<= tree-depth 1000000)
+                   (<= -1000000 style-props) (<= style-props 1000000)
+                   (<= -1000000 text-bytes) (<= text-bytes 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 created-nodes) (<= created-nodes 256)
+                           (<= 0 tree-depth) (<= tree-depth 32)
+                           (<= 0 style-props) (<= style-props 64)
+                           (<= 0 text-bytes) (<= text-bytes 8192)))
+                  (or (= result 1)
+                      (< created-nodes 0) (> created-nodes 256)
+                      (< tree-depth 0) (> tree-depth 32)
+                      (< style-props 0) (> style-props 64)
+                      (< text-bytes 0) (> text-bytes 8192))))
+    (if (and (<= 0 created-nodes) (<= created-nodes 256)
+             (<= 0 tree-depth) (<= tree-depth 32)
+             (<= 0 style-props) (<= style-props 64)
+             (<= 0 text-bytes) (<= text-bytes 8192))
+      1
+      0))
+
+  ;; JS-DOM V14 Promise & Map/Set collection budget guard:
+  ;; promises <= 64, microtasks <= 64, coll-entries <= 256, ticks <= 8.
+  (def sec-promise-coll-ok ((promises i64) (microtasks i64) (coll-entries i64) (ticks i64)) -> i64
+    (requires (and (<= -1000000 promises) (<= promises 1000000)
+                   (<= -1000000 microtasks) (<= microtasks 1000000)
+                   (<= -1000000 coll-entries) (<= coll-entries 1000000)
+                   (<= -1000000 ticks) (<= ticks 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 promises) (<= promises 64)
+                           (<= 0 microtasks) (<= microtasks 64)
+                           (<= 0 coll-entries) (<= coll-entries 256)
+                           (<= 0 ticks) (<= ticks 8)))
+                  (or (= result 1)
+                      (< promises 0) (> promises 64)
+                      (< microtasks 0) (> microtasks 64)
+                      (< coll-entries 0) (> coll-entries 256)
+                      (< ticks 0) (> ticks 8))))
+    (if (and (<= 0 promises) (<= promises 64)
+             (<= 0 microtasks) (<= microtasks 64)
+             (<= 0 coll-entries) (<= coll-entries 256)
+             (<= 0 ticks) (<= ticks 8))
+      1
+      0))
+
+  ;; AlienFS OPFS/IDB A/B persistence frame & origin quota guard:
+  ;; has-magic == 1, crc-ok == 1, 32 <= origin-bytes <= 262144, 32 <= total-bytes <= 4194304, origin <= total.
+  (def sec-alienfs-persist-ok ((has-magic i64) (crc-ok i64) (origin-bytes i64) (total-bytes i64)) -> i64
+    (requires (and (<= 0 has-magic) (<= has-magic 1)
+                   (<= 0 crc-ok) (<= crc-ok 1)
+                   (<= -100000000 origin-bytes) (<= origin-bytes 100000000)
+                   (<= -100000000 total-bytes) (<= total-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= has-magic 0)) (= result 0))
+                  (or (not (= crc-ok 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= has-magic 1) (= crc-ok 1)
+                           (<= 32 origin-bytes) (<= origin-bytes 262144)
+                           (<= 32 total-bytes) (<= total-bytes 4194304)
+                           (<= origin-bytes total-bytes)))
+                  (or (= result 1)
+                      (not (= has-magic 1))
+                      (not (= crc-ok 1))
+                      (< origin-bytes 32) (> origin-bytes 262144)
+                      (< total-bytes 32) (> total-bytes 4194304)
+                      (> origin-bytes total-bytes))))
+    (if (and (= has-magic 1) (= crc-ok 1)
+             (<= 32 origin-bytes) (<= origin-bytes 262144)
+             (<= 32 total-bytes) (<= total-bytes 4194304)
+             (<= origin-bytes total-bytes))
       1
       0)))

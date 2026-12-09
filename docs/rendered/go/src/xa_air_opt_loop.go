@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 253 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -519,10 +519,75 @@ func xaAirOptLoopRecN(h any, fx any, lim int64) any {
 	}
 }
 
-// True when header parameter `vn` (at index k) is passed back unchanged by the latch.
+// Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+func xaAirOptLoopJoinInArgs(u any, lp any, fx any) any {
+	site := func() any { if alTruthy(xaAirOptLicmVarP(u)) { return xaAirOptLicmSite(nth(1, u), alVecRef(fx, 2), alVecRef(fx, 0)) }; return nil }()
+	m := func() any { if (pairp(site) && (nth(1, site) == nil)) { return nth(0, site) }; return nil }()
+	mb := func() any { if numberp(m) { return alVecRef(alVecRef(fx, 0), m) }; return nil }()
+	as := func() any {
+		if ((mb == nil) || (m == alVecRef(lp, 0)) || (!(alHas(alVecRef(lp, 1), m)))) {
+			return alSym("no")
+		} else {
+			return xaAirOptLoopInArgs(
+				xaAirOptLoopParamIdx(xaAirBlkParams(mb), nth(1, u), 0),
+				alGet(alVecRef(fx, 3), m),
+				alVecRef(fx, 0),
+				xaAirBlkName(mb),
+				nil,
+			)
+		}
+	}()
+	if (alEq(as, alSym("no")) || (as == nil)) {
+		return nil
+	} else {
+		return as
+	}
+}
+
+// True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+func xaAirOptLoopInvWl(ws any, want any, lp any, fx any, seen any, n int64) any {
+	if (ws == nil) {
+		return true
+	} else if alEqual(alHead(ws), want) {
+		return xaAirOptLoopInvWl(alTail(ws), want, lp, fx, seen, n)
+	} else if ((n > 16) || (!alTruthy(xaAirOptLicmVarP(alHead(ws))))) {
+		return nil
+	} else if alHas(seen, nth(1, alHead(ws))) {
+		return xaAirOptLoopInvWl(alTail(ws), want, lp, fx, seen, n)
+	} else {
+		as := xaAirOptLoopJoinInArgs(alHead(ws), lp, fx)
+		if (as == nil) {
+			return nil
+		} else {
+			return xaAirOptLoopInvWl(
+				append(as, alTail(ws)),
+				want,
+				lp,
+				fx,
+				alPut(seen, nth(1, alHead(ws)), true),
+				alWrap((n + 1)),
+			)
+		}
+	}
+}
+
+// True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+// non-header body joins, as xa-air-opt-loop-fwd's merged latch).
 func xaAirOptLoopInvParamP(vn any, lp any, fx any) any {
 	k := xaAirOptLoopParamIdx(xaAirBlkParams(alVecRef(alVecRef(fx, 0), alVecRef(lp, 0))), vn, 0)
-	return ((k >= 0) && alEqual(nth(k, alVecRef(lp, 6)), []any{alSym("var"), vn}))
+	la := func() any { if (k < 0) { return nil }; return nth(k, alVecRef(lp, 6)) }()
+	want := []any{alSym("var"), vn}
+	return alAnd(
+		(k >= 0),
+		func() any {
+			return alOr(
+				alEqual(la, want),
+				func() any {
+					return xaAirOptLoopInvWl([]any{la}, want, lp, fx, map[any]any{}, 0)
+				},
+			)
+		},
+	)
 }
 
 // Fresh materialization state over the `taken` name map.
@@ -1118,42 +1183,56 @@ func xaAirOptLoopPlainStep(u any, p any, pval any, fx any) any {
 	}
 }
 
-// Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
-// merged latch, xa-air-opt-loop-fwd), or nil.
-func xaAirOptLoopJoinStep(u any, p any, pval any, lp any, fx any) any {
-	site := func() any { if alTruthy(xaAirOptLicmVarP(u)) { return xaAirOptLicmSite(nth(1, u), alVecRef(fx, 2), alVecRef(fx, 0)) }; return nil }()
-	m := func() any { if (pairp(site) && (nth(1, site) == nil)) { return nth(0, site) }; return nil }()
-	mb := func() any { if numberp(m) { return alVecRef(alVecRef(fx, 0), m) }; return nil }()
-	as := func() any {
-		if ((mb == nil) || (m == alVecRef(lp, 0)) || (!(alHas(alVecRef(lp, 1), m)))) {
-			return alSym("no")
-		} else {
-			return xaAirOptLoopInArgs(
-				xaAirOptLoopParamIdx(xaAirBlkParams(mb), nth(1, u), 0),
-				alGet(alVecRef(fx, 3), m),
-				alVecRef(fx, 0),
-				xaAirBlkName(mb),
-				nil,
-			)
-		}
-	}()
-	if (alEq(as, alSym("no")) || (as == nil)) {
-		return nil
-	} else {
-		return xaAirOptLoopSameStep(as, p, pval, fx, nil)
-	}
-}
-
-// The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
-func xaAirOptLoopSameStep(as any, p any, pval any, fx any, c any) any {
-	if (as == nil) {
-		return c
-	} else {
-		c1 := xaAirOptLoopPlainStep(alHead(as), p, pval, fx)
-		if (numberp(c1) && ((c == nil) || alEqual(c, c1))) {
-			return xaAirOptLoopSameStep(alTail(as), p, pval, fx, c1)
+// Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+// operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+func xaAirOptLoopJoinIv(ws any, p any, pval any, lp any, fx any, c any, ovf any, rs any, seen any, n int64) any {
+	if (ws == nil) {
+		if numberp(c) {
+			return []any{c, ovf, rs}
 		} else {
 			return nil
+		}
+	} else if ((n > 16) || (!alTruthy(xaAirOptLicmVarP(alHead(ws))))) {
+		return nil
+	} else {
+		a := alHead(ws)
+		c1 := xaAirOptLoopPlainStep(a, p, pval, fx)
+		ov := func() any { if (numberp(c1) || (!alTruthy(pval))) { return nil }; return xaAirOptLoopOvfStep(a, lp, p, fx) }()
+		if (numberp(c1) && ((c == nil) || alEqual(c, c1))) {
+			return xaAirOptLoopJoinIv(alTail(ws), p, pval, lp, fx, c1, ovf, rs, seen, n)
+		} else if (pairp(ov) && ((c == nil) || alEqual(c, nth(0, ov)))) {
+			return xaAirOptLoopJoinIv(
+				alTail(ws),
+				p,
+				pval,
+				lp,
+				fx,
+				nth(0, ov),
+				true,
+				append(nth(1, ov), rs),
+				seen,
+				n,
+			)
+		} else if alHas(seen, nth(1, a)) {
+			return xaAirOptLoopJoinIv(alTail(ws), p, pval, lp, fx, c, ovf, rs, seen, n)
+		} else {
+			nx := xaAirOptLoopJoinInArgs(a, lp, fx)
+			if (nx == nil) {
+				return nil
+			} else {
+				return xaAirOptLoopJoinIv(
+					append(nx, alTail(ws)),
+					p,
+					pval,
+					lp,
+					fx,
+					c,
+					ovf,
+					rs,
+					alPut(seen, nth(1, a), true),
+					alWrap((n + 1)),
+				)
+			}
 		}
 	}
 }
@@ -1287,12 +1366,43 @@ func xaAirOptLoopIvX(lp any, fx any, gm int64) any {
 	} else {
 		u := nth(k, alVecRef(lp, 6))
 		c1 := xaAirOptLoopPlainStep(u, pn, pval, fx)
-		c0 := func() any { if (numberp(c1) || (gm == 0)) { return c1 }; return xaAirOptLoopJoinStep(u, pn, pval, lp, fx) }()
-		ov := func() any { if (numberp(c0) || (!alTruthy(pval))) { return nil }; return xaAirOptLoopOvfStep(u, lp, pn, fx) }()
-		c := func() any { if pairp(ov) { return nth(0, ov) }; return c0 }()
+		ov0 := func() any { if (numberp(c1) || (!alTruthy(pval))) { return nil }; return xaAirOptLoopOvfStep(u, lp, pn, fx) }()
+		jv := func() any {
+			if (numberp(c1) || pairp(ov0) || (gm == 0)) {
+				return nil
+			} else {
+				as := xaAirOptLoopJoinInArgs(u, lp, fx)
+				if (as == nil) {
+					return nil
+				} else {
+					return xaAirOptLoopJoinIv(as, pn, pval, lp, fx, nil, nil, nil, map[any]any{}, 0)
+				}
+			}
+		}()
+		c := func() any {
+			if numberp(c1) {
+				return c1
+			} else if pairp(ov0) {
+				return nth(0, ov0)
+			} else if pairp(jv) {
+				return nth(0, jv)
+			} else {
+				return nil
+			}
+		}()
+		ovp := alOr(pairp(ov0), func() any { return alAnd(pairp(jv), func() any { return nth(1, jv) }) })
+		rs := func() any {
+			if pairp(ov0) {
+				return nth(1, ov0)
+			} else if pairp(jv) {
+				return nth(2, jv)
+			} else {
+				return nil
+			}
+		}()
 		if (alTruthy(nth(9, g)) && numberp(c) && (!((c & alWrap((c - 1))) == 0))) {
 			return nil
-		} else if (numberp(c0) || pairp(ov)) {
+		} else if numberp(c) {
 			return []any{
 				k,
 				pn,
@@ -1302,8 +1412,8 @@ func xaAirOptLoopIvX(lp any, fx any, gm int64) any {
 				c,
 				nth(3, g),
 				nth(4, g),
-				func() any { if numberp(c0) { return alSym("add") }; return alSym("ovf") }(),
-				func() any { if numberp(c0) { return nil }; return nth(1, ov) }(),
+				func() any { if alTruthy(ovp) { return alSym("ovf") }; return alSym("add") }(),
+				rs,
 				nth(0, g),
 				nth(5, g),
 				nth(6, g),
@@ -4463,19 +4573,67 @@ func xaAirOptLoopFwdRm(ps any, blocks any, bm any, rm any) any {
 	}
 }
 
+// True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+func xaAirOptLoopReachesP(wl any, tgt int64, s1 int64, s2 int64, fx any, seen any) any {
+	if (wl == nil) {
+		return nil
+	} else {
+		b := alHead(wl)
+		if (!numberp(b)) {
+			return xaAirOptLoopReachesP(alTail(wl), tgt, s1, s2, fx, seen)
+		} else if (b == tgt) {
+			return true
+		} else if ((b == s1) || (b == s2) || alHas(seen, b)) {
+			return xaAirOptLoopReachesP(alTail(wl), tgt, s1, s2, fx, seen)
+		} else {
+			return xaAirOptLoopReachesP(
+				xaAirOptLoopRefIds(
+					xaAirOptLoopBlkRefs(alVecRef(alVecRef(fx, 0), b)),
+					alVecRef(fx, 1),
+					alTail(wl),
+				),
+				tgt,
+				s1,
+				s2,
+				fx,
+				alPut(seen, b, true),
+			)
+		}
+	}
+}
+
 // BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
 // (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
-// inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
-// sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+// inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+// `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
 func xaAirOptLoopSepBce(cs any, fn any, fx any, h int64, mn int64) any {
 	if (cs == nil) {
 		return nil
 	} else {
-		f1 := xaAirOptLoopFwd(fn, fx, h, alHead(cs))
+		cand := alHead(cs)
+		f1 := xaAirOptLoopFwd(fn, fx, h, alHead(cand))
 		fx1 := xaAirOptLoopFcx(f1)
 		lp := func() any { if (fx1 == nil) { return nil }; return xaAirOptLoopRecN(h, fx1, 128) }()
 		iv := func() any { if ((!(lp == nil)) && numberp(alVecRef(lp, 4))) { return xaAirOptLoopIvX(lp, fx1, 2) }; return nil }()
-		r := func() any { if (iv == nil) { return nil }; return xaAirOptLoopBceN(f1, fx1, lp, iv, mn) }()
+		ok := alAnd(
+			(!(iv == nil)),
+			func() any {
+				return alOr(
+					(alTail(cand) == nil),
+					func() any {
+						return xaAirOptLoopReachesP(
+							[]any{alGet(alVecRef(fx1, 1), nth(1, alVecRef(iv, 7)))},
+							alTail(cand),
+							h,
+							alVecRef(lp, 4),
+							fx1,
+							map[any]any{},
+						)
+					},
+				)
+			},
+		)
+		r := func() any { if (!alTruthy(ok)) { return nil }; return xaAirOptLoopBceN(f1, fx1, lp, iv, mn) }()
 		if (r == nil) {
 			return xaAirOptLoopSepBce(alTail(cs), fn, fx, h, 4)
 		} else {
@@ -4484,24 +4642,21 @@ func xaAirOptLoopSepBce(cs any, fn any, fx any, h int64, mn int64) any {
 	}
 }
 
-// Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
-// latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
-// latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+// Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+// merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
 func xaAirOptLoopSepSets(ls any, fx any, h int64) any {
-	return alCons(ls, func() any { if pairp(alTail(alTail(ls))) { return nil }; return xaAirOptLoopSepEach(xaAirOptLoopBySize(ls, fx, h, nil), alGet(alVecRef(fx, 3), h), nil) }())
-}
-
-// Predecessor lists `ps` without each latch of `ls` in turn.
-func xaAirOptLoopSepEach(ls any, ps any, acc any) any {
-	if (ls == nil) {
-		return reverse(acc)
-	} else {
-		return xaAirOptLoopSepEach(
-			alTail(ls),
-			ps,
-			alCons(xaAirOptLicmOutsidePreds(ps, alPut(map[any]any{}, alHead(ls), true), nil), acc),
-		)
-	}
+	return alCons(alCons(ls, nil), func() any {
+		if pairp(alTail(alTail(ls))) {
+			return nil
+		} else {
+			ord := xaAirOptLoopBySize(ls, fx, h, nil)
+			ps := alGet(alVecRef(fx, 3), h)
+			return []any{
+				alCons(xaAirOptLicmOutsidePreds(ps, alPut(map[any]any{}, nth(0, ord), true), nil), nth(1, ord)),
+				alCons(xaAirOptLicmOutsidePreds(ps, alPut(map[any]any{}, nth(1, ord), true), nil), nth(0, ord)),
+			}
+		}
+	}())
 }
 
 // Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.

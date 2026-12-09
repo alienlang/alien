@@ -5149,9 +5149,9 @@ fun xaAirOptLKindGuardFold(fn: Any?): Any? {
 // merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
 // box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 // invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
-// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
-// and last revalidates (or demotes) `wproof` sites on the result.
+// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
+// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
+// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 fun xaAirOptLFn(fn0: Any?): Any? {
     val f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))
     val f1 = xaAirOptLicmFn(f0)
@@ -5166,7 +5166,7 @@ fun xaAirOptLFn(fn0: Any?): Any? {
             f1
         }
     }
-    return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))))
+    return xaAirWproofLCheck(xaAirOptLvIdTrampFn(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
   hasLiveFrame,
@@ -481,7 +482,7 @@ async function lazyJsWasmWorkerE2e() {
   const jsInst = await WebAssembly.instantiate(jsMod, {});
   const J = new AlienWasm(jsInst.exports);
 
-  assert.equal(Number(J.e.browser_js_version()), 13, "browser_js_version() must return 13");
+  assert.equal(Number(J.e.browser_js_version()), 14, "browser_js_version() must return 14");
 
   const pageHtml = `<!doctype html><html><body>` +
     `<div id="card" class="box" data-user-id="42">Init</div>` +
@@ -494,7 +495,9 @@ async function lazyJsWasmWorkerE2e() {
     `let items = document.querySelectorAll(".item");` +
     `let parsed = JSON.parse('{"k":7}');` +
     `let str = JSON.stringify({k: parsed.k, ok: true});` +
-    `console.log("init:" + hasAct + ":" + uid + ":" + items.length + ":" + str);` +
+    `let mp = new Map(); mp.set("x", 5); let st = new Set(); st.add("a"); st.add("a");` +
+    `let pv = 0; Promise.resolve(mp.get("x") + st.size).then(v => { pv = v * 2; });` +
+    `console.log("init:" + hasAct + ":" + uid + ":" + items.length + ":" + str + ":v14=" + pv);` +
     `queueMicrotask(() => { console.log("micro:1"); });` +
     `setTimeout(() => { console.log("timer:1"); }, 5);` +
     `fetch("https://app.example/api/data");` +
@@ -510,6 +513,7 @@ async function lazyJsWasmWorkerE2e() {
   assert.ok(Array.isArray(execRes.logs), "expected logs array");
   const joinedLogs = execRes.logs.join("|");
   assert.ok(joinedLogs.includes("init:true:42:2:"), `expected classList/dataset/qsa/JSON log, got: ${joinedLogs}`);
+  assert.ok(joinedLogs.includes("v14=12"), `expected V14 Promise/Map/Set log v14=12, got: ${joinedLogs}`);
   assert.ok(joinedLogs.includes("micro:1"), `expected microtask log, got: ${joinedLogs}`);
   assert.ok(joinedLogs.includes("timer:1"), `expected timer log, got: ${joinedLogs}`);
   assert.ok(Array.isArray(execRes.pending_fetches), "expected pending_fetches array");
@@ -528,7 +532,62 @@ async function lazyJsWasmWorkerE2e() {
   assert.equal(replRes.value, "7", `expected REPL value "7", got: ${JSON.stringify(replRes)}`);
 }
 
-for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e]) {
+// V14 AlienFS AOSOPFS1 A/B crash-atomic persistence & torn-write/CRC-flip fault-injection E2E
+async function alienFsPersistAbRecoveryE2e() {
+  const mod = await import(pathToFileURL(path.resolve("examples/alien_browser/web/browser_persist_alienfs.mjs")).href);
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  assert.equal(mod.crc32c(te.encode("123456789")), 0xe3069283, "Castagnoli CRC-32C canonical vector mismatch");
+  assert.throws(() => mod.crc32c(te.encode("a"), 0, Infinity), /ERR_ARG/);
+  assert.throws(() => mod.crc32c(te.encode("a"), 0, 5), /ERR_ARG/);
+  await assert.rejects(() => mod.createAlienFsPersist("../bad"), /ERR_ARG/);
+  assert.throws(() => mod.assertSafeU52(-1), /ERR_ARG/);
+  assert.throws(() => mod.assertSafeU52(mod.ACC_MAX_ID + 1), /ERR_ARG/);
+  assert.throws(() => mod.assertSafeU52(1.5), /ERR_ARG/);
+  const be = new mod.MemAbPersistBackend();
+  await be.save(te.encode('{"v":1}'));
+  await be.save(te.encode('{"v":2}'));
+  let fr = await be.load();
+  assert.ok(fr && fr.gen === 2 && td.decode(fr.payload) === '{"v":2}', "expected gen 2 load");
+  for (const faultMode of ["truncate", "flip-crc", "flip-payload"]) {
+    await be.save(te.encode('{"v":3}'), { faultMode });
+    const rec = await be.load();
+    assert.ok(rec && rec.gen === 2 && td.decode(rec.payload) === '{"v":2}', `must survive ${faultMode}`);
+  }
+  await be.save(te.encode('{"v":3}'));
+  fr = await be.load();
+  assert.ok(fr && fr.gen === 3 && td.decode(fr.payload) === '{"v":3}', "expected clean gen 3 recovery");
+}
+
+// V14 Opt-In Lazy Reader AI Summarize & AMPK Wasm32 SIMD128/Relaxed probe E2E
+async function readerAiLazyModuleE2e() {
+  const ai = await import(pathToFileURL(path.resolve("examples/alien_browser/web/browser_reader_ai.mjs")).href);
+  const tier = ai.detectAmpkWasmTier();
+  assert.ok(tier === "relaxed" || tier === "simd128" || tier === "none", `unexpected tier: ${tier}`);
+  assert.ok(ai.defaultAmpkCeilingBytes() >= 1024 * 1024 * 1024);
+  const bad = ai.inspectAmpkPrefix(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+  assert.equal(bad.ok, false, "invalid AMPK magic must fail closed");
+  const big = new Uint8Array(1153); big.set([0x41, 0x4d, 0x50, 0x4b], 0);
+  assert.equal(ai.inspectAmpkPrefix(big).ok, false, "oversized AMPK prefix (>1152 B) must fail closed");
+  assert.throws(() => ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x01,0x01])), /ERR_FORMAT/);
+  assert.throws(() => ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x04,0x01,0x00,0x01,0x00])), /ERR_FORMAT/);
+  const sNan = ai.summarizeReaderText("AlienBrowser V14 runs clean offline summaries with bounded memory.", { maxBullets: Number.NaN });
+  assert.equal(sNan.ok, true);
+  assert.equal(sNan.bullets.length, 1);
+  const good = ai.inspectAmpkPrefix(new Uint8Array([0x41, 0x4d, 0x50, 0x4b, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+  assert.equal(good.ok, true);
+  assert.equal(good.version, 1);
+  const s = ai.summarizeReaderText(
+    "AlienBrowser compiles into sub-900 KiB cold Wasm32 with zero host imports. " +
+    "AlienFS provides crash-atomic A/B OPFS persistence with Castagnoli CRC-32C verification. " +
+    "Lean 4 proves 543 public browser security invariants with zero sorry.",
+    { maxBullets: 2, title: "V14" },
+  );
+  assert.equal(s.ok, true);
+  assert.equal(s.bullets.length, 2);
+}
+
+for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e]) {
   await t();
   console.log(`[PASS] browser_demo proxy race: ${t.name}`);
 }

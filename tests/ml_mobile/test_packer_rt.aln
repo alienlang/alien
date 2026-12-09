@@ -1041,6 +1041,8 @@
          (r-dec (pio/pack-gguf-file-ex dec-g dec-a 0 1 8 2 64))
          ;; 98-layer (> 96!) alternating mixed-QKV (F32,Q4_0,Q4_0) / (Q4_0,F32,Q4_0) plan must stay well under 1024 buffers!
          (ok-98 (test-98-layer-mixed-plan))
+         ;; Fail-closed typed optional/attention KV negatives (no silent default fallback on wrong GGUF type).
+         (ok-tkv (test-w2-typed-kv-negatives base-kvs base-ts))
          (ok-all (and (not (car p-badmg)) (s/contains (car (cdr p-badmg)) "malformed GGUF BPE merge")
                       (not (car p-dupmg)) (s/contains (car (cdr p-dupmg)) "duplicate BPE merge")
                       (not (car p-spmg)) (s/contains (car (cdr p-spmg)) "missing, empty, or special")
@@ -1058,10 +1060,48 @@
                       (not (car p-hd80)) (s/contains (car (cdr p-hd80)) "Q8_0")
                       (not (car p-q2bk)) (s/contains (car (cdr p-q2bk)) "blk.0.attn_k.bias")
                       (not (car p-q3no)) (s/contains (car (cdr p-q3no)) "blk.0.attn_q_norm.weight")
-                      (car r-dec) ok-98)))
+                      (car r-dec) ok-98 ok-tkv)))
     (if (not ok-all)
       (progn (print-err "[FAIL] Wave 2 Track 3 pure negative / 98-layer alternating mixed-dtype checks failed") 1)
-      (progn (print "[PASS] Wave 2 Track 3 pure checks: 18 negative error-substring assertions (merges/model/token_type/causal/pre/yarn/sliding_window/extra-tensor/hd80-q8/qwen2-bias/qwen3-qknorm) + 98-layer alternating mixed-QKV plan validated") 0))))
+      (progn (print "[PASS] Wave 2 Track 3 pure checks: 32 negative error-substring assertions (merges/model/token_type/causal/pre/yarn/sliding_window/typed-KVs/extra-tensor/hd80-q8/qwen2-bias/qwen3-qknorm) + 98-layer alternating mixed-QKV plan validated") 0))))
+
+;; Replace existing KV with key k in kvs, or append new-kv when absent.
+(def- replace-kv-entry ((kvs (list gs/GgufKv)) (k str) (new-kv gs/GgufKv)) -> (list gs/GgufKv)
+  (cond
+    ((null kvs) (list new-kv))
+    ((equal (gs/ggufkv-key (car kvs)) k) (cons new-kv (cdr kvs)))
+    (t (cons (car kvs) (replace-kv-entry (cdr kvs) k new-kv)))))
+
+;; Verify optional/attention KVs with wrong GGUF value type or negative sliding_window fail closed (no default fallback).
+(def- test-w2-typed-kv-negatives ((base-kvs (list gs/GgufKv)) (base-ts (list gs/GgufWriteTensor))) -> bool
+  (let* ((kv-f64 (lambda ((k str)) (gs/make-ggufkv k 12 0 0 nil "" 0 nil nil)))
+         (kv-i32 (lambda ((k str) (v i64)) (gs/make-ggufkv k 5 0 v t "" 0 nil nil)))
+         (chk (lambda ((k str) (v gs/GgufKv) (want str))
+                (let ((r (plan-parsed (gs/gguf-parse-header (gs/gguf-write-v3 (replace-kv-entry base-kvs k v) base-ts)) nil 0)))
+                  (and (not (car r)) (s/contains (car (cdr r)) want))))))
+    (and (funcall chk "llama.rope.scaling.factor" (funcall kv-f64 "llama.rope.scaling.factor") "rope.scaling.factor must be a GGUF f32")
+         (funcall chk "llama.rope.scaling.factor" (kv-u32 "llama.rope.scaling.factor" 2) "rope.scaling.factor must be a GGUF f32")
+         (funcall chk "llama.attention.sliding_window" (kv-f32 "llama.attention.sliding_window" 1166016512) "sliding_window must be a valid GGUF integer")
+         (funcall chk "llama.attention.sliding_window" (funcall kv-i32 "llama.attention.sliding_window" -1) "sliding_window must be non-negative")
+         (funcall chk "llama.attention.head_count_kv" (kv-str "llama.attention.head_count_kv" "1") "head_count_kv must be a valid GGUF integer")
+         (funcall chk "llama.context_length" (kv-str "llama.context_length" "64") "context_length must be a valid GGUF integer")
+         (funcall chk "llama.rope.dimension_count" (kv-str "llama.rope.dimension_count" "16") "rope.dimension_count must be a valid GGUF integer")
+         (funcall chk "llama.attention.value_length" (kv-str "llama.attention.value_length" "16") "value_length must be a valid GGUF integer")
+         (funcall chk "llama.rope.freq_base" (funcall kv-f64 "llama.rope.freq_base") "rope.freq_base must be a GGUF f32")
+         (funcall chk "llama.attention.layer_norm_rms_epsilon" (funcall kv-f64 "llama.attention.layer_norm_rms_epsilon") "layer_norm_rms_epsilon must be a GGUF f32")
+         (funcall chk "llama.attention.key_length" (kv-str "llama.attention.key_length" "32") "key_length must be a valid GGUF integer")
+         (funcall chk "tokenizer.ggml.bos_token_id" (kv-str "tokenizer.ggml.bos_token_id" "1") "bos_token_id must be a valid GGUF integer")
+         (funcall chk "tokenizer.ggml.eos_token_id" (kv-f32 "tokenizer.ggml.eos_token_id" 1065353216) "eos_token_id must be a valid GGUF integer")
+         ;; u64 2^48 decodes with ival-ok nil and must not fall back to the default context length.
+         (funcall chk "llama.context_length" (gs/make-ggufkv "llama.context_length" 10 0 281474976710656 t "" 0 nil nil)
+                  "context_length must be a valid GGUF integer")
+         ;; smollm2: a wrongly typed smollm2.block_count still selects the smollm2.* prefix (no silent llama.* fallback).
+         (let* ((k1 (replace-kv-entry base-kvs "general.architecture" (kv-str "general.architecture" "smollm2")))
+                (k2 (replace-kv-entry k1 "tokenizer.ggml.pre" (kv-str "tokenizer.ggml.pre" "smollm")))
+                (k3 (replace-kv-entry k2 "smollm2.block_count" (kv-str "smollm2.block_count" "1")))
+                (ok2 (plan-parsed (gs/gguf-parse-header (gs/gguf-write-v3 k2 base-ts)) nil 0))
+                (r3 (plan-parsed (gs/gguf-parse-header (gs/gguf-write-v3 k3 base-ts)) nil 0)))
+           (and (car ok2) (not (car r3)) (s/contains (car (cdr r3)) "missing required typed text hyperparameters"))))))
 
 ;; Verify a 98-layer (> 96 grouped path!) alternating mixed-QKV GGUF header (even layers F32/Q4_0/Q4_0 + Q4_0 down,
 ;; odd layers Q4_0/F32/Q4_0 + Q6_K down) reuses groups per (window, signature) and passes full validation (< 1024 bufs).

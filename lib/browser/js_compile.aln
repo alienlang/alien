@@ -733,6 +733,10 @@
   ;; JBudgetNative (or Object.keys JNative) value bound to a native key.
   (def- native ((key str)) -> js/JsVal
     (cond ((equal key "Object.keys") (js/JNative js/js-object-keys))
+          ((equal key "Object.entries") (js/JNative js/js-object-entries))
+          ((equal key "Object.assign") (js/JNative js/js-object-assign))
+          ((equal key "Promise.resolve") (js/JNative js/js-promise-resolve))
+          ((equal key "Promise.reject") (js/JNative js/js-promise-reject))
           ((equal key "JSON.parse") (js/JBudgetNative json-parse-native))
           ((equal key "JSON.stringify") (js/JBudgetNative json-stringify-native))
           (t (js/JBudgetNative (lambda ((xs (list js/JsVal)) (fuel i64) (heap i64))
@@ -744,7 +748,7 @@
     (if (null ms) (js/JObj acc) (ns-obj ns (cdr ms) (put acc (car ms) (native (cat ns "." (car ms)))))))
 
   ;; Install the pure builtin library into a realm: Math, JSON, Number, String, Boolean, parseInt, parseFloat, isNaN,
-  ;; Array.isArray, Object.keys/values and Date.now. Scripts may shadow these globals.
+  ;; Array.isArray, Object.keys/values/entries/assign, Promise.resolve/reject, and Date.now. Scripts may shadow these globals.
   (def js-install-builtins ((realm js/JsRealm)) -> js/JsRealm
     (let* ((math (match (ns-obj "Math" (list "floor" "ceil" "round" "trunc" "abs" "sign" "sqrt" "min" "max" "pow" "random") (map))
                    ((js/JObj m) (js/JObj (put (put m "PI" (js/JNum 3.141592653589793)) "E" (js/JNum 2.718281828459045))))
@@ -752,7 +756,9 @@
            (v0 (js/jsrealm-vars realm))
            (v1 (put (put (put v0 "Math" math) "JSON" (ns-obj "JSON" (list "parse" "stringify") (map)))
                     "Array" (ns-obj "Array" (list "isArray") (map))))
-           (v2 (put (put v1 "Object" (ns-obj "Object" (list "keys" "values") (map))) "Date" (ns-obj "Date" (list "now") (map))))
+           (v2 (put (put (put v1 "Object" (ns-obj "Object" (list "keys" "values" "entries" "assign") (map)))
+                         "Promise" (ns-obj "Promise" (list "resolve" "reject") (map)))
+                    "Date" (ns-obj "Date" (list "now") (map))))
            (v3 (put (put (put (put (put (put v2 "Number" (native "Number")) "String" (native "String")) "Boolean" (native "Boolean"))
                               "parseInt" (native "parseInt")) "parseFloat" (native "parseFloat")) "isNaN" (native "isNaN"))))
       (js/make-jsrealm v3 (js/jsrealm-dom realm) (js/jsrealm-logs realm) (js/jsrealm-effects realm)

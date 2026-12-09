@@ -15,11 +15,13 @@
 (import result :as res)
 (import json :as json)
 (import browser.limits :as lim)
+(import browser.os_browser :as osb)
 (import browser.paint :as pt)
-(import browser.web_engine :as we)
+(import browser.web_engine_core :as we)
 (import browser.web_media :as wm)
 (import browser.web_v10 :as w10)
 (import browser.decode :as dec)
+(import browser.storage_wal :as wal)
 
 ;; Maximum input byte budget accepted by media FFI entrypoints (16 MiB).
 (def- max-media-bytes () -> i64 16777216)
@@ -170,6 +172,100 @@
        (match (wm/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
          ((res/Err _) -1)
          ((res/Ok bm) (write-out (pack-bitmap-rgba bm) out-ptr out-cap)))))))
+
+;; Boot the live 20-domain / 60-object ANET-v2 AlienOS browser manifest in lazy Wasm, perform a DRAIN_SLOT recycle, and report JSON metrics.
+(def browser-os-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (with-arena
+      (match (osb/browser-os-boot-v2 1 "wasm-playground")
+        ((res/Err e)
+         (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+        ((res/Ok bs0)
+         (match (osb/os-browser-recycle-slot bs0 "tab-0")
+           ((res/Err e)
+            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok bs1)
+            (write-out (cat "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+                            (str (osb/browserosstate-next-nav-id bs1))
+                            ",\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
+                       out-buf out-cap))))))))
+
+;; Append JSON array of `[url, title]` string pairs into a BrowserWalState.
+(def- wal-add-pairs ((arr any) (i i64) (n i64) (is-bm bool) (st wal/BrowserWalState))
+    -> (res/Result wal/BrowserWalState str)
+  (if (fx>= i n)
+    (res/Ok st)
+    (let ((item (at arr i)))
+      (if (or (not (vecp item)) (not (fx= (len item) 2))
+              (not (stringp (at item 0))) (not (stringp (at item 1))))
+        (res/Err "ERR_WAL_JSON: expected [url, title] string pair")
+        (let ((r (if is-bm
+                   (wal/browser-wal-append-bookmark st (at item 0) (at item 1))
+                   (wal/browser-wal-append-history st (at item 0) (at item 1)))))
+          (match r
+            ((res/Err e) (res/Err e))
+            ((res/Ok st1) (wal-add-pairs arr (fx+ i 1) n is-bm st1))))))))
+
+;; Parse JSON `{bookmarks:[[u,t],...], history:[[u,t],...]}` and build a BrowserWalState.
+(def- wal-state-from-json ((raw str)) -> (res/Result wal/BrowserWalState str)
+  (let ((pr (json/parse raw)))
+    (if (or (not (car pr)) (not (mapp (cdr pr))))
+      (res/Err "ERR_WAL_JSON: expected JSON object")
+      (let* ((obj (cdr pr))
+             (bms (get-or obj "bookmarks" nil))
+             (hs (get-or obj "history" nil))
+             (st0 (wal/browser-wal-empty)))
+        (cond
+          ((and (not (null bms)) (not (vecp bms))) (res/Err "ERR_WAL_JSON: bookmarks must be array"))
+          ((and (not (null hs)) (not (vecp hs))) (res/Err "ERR_WAL_JSON: history must be array"))
+          (t
+           (let ((r1 (if (null bms) (res/Ok st0) (wal-add-pairs bms 0 (len bms) t st0))))
+             (match r1
+               ((res/Err e) (res/Err e))
+               ((res/Ok st1)
+                (if (null hs) (res/Ok st1) (wal-add-pairs hs 0 (len hs) nil st1)))))))))))
+
+;; Encode compact bookmarks+history JSON into CRC32C-checksummed, salt-bound ADML v1 WAL bytes.
+(def browser-storage-export-wal ((json-ptr any) (json-len i64) (salt-ptr any) (salt-len i64)
+                                 (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< json-len 2) (fx> json-len 2097152) (ffi-ptr-null? json-ptr)
+         (not (fx= salt-len 8)) (ffi-ptr-null? salt-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str json-ptr json-len))
+             (salt (ffi-read-str salt-ptr salt-len)))
+         (match (wal-state-from-json raw)
+           ((res/Err _) -1)
+           ((res/Ok st)
+            (match (wal/browser-wal-encode st salt)
+              ((res/Err _) -1)
+              ((res/Ok blob) (write-out blob out-buf out-cap))))))))))
+
+;; CRC32C and salt verify raw ADML v1 WAL bytes and serialize the recovered state to JSON (-1 on any tamper).
+(def browser-storage-import-wal ((wal-ptr any) (wal-len i64) (salt-ptr any) (salt-len i64)
+                                 (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< wal-len 1) (fx> wal-len 2097152) (ffi-ptr-null? wal-ptr)
+         (not (fx= salt-len 8)) (ffi-ptr-null? salt-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str wal-ptr wal-len))
+             (salt (ffi-read-str salt-ptr salt-len)))
+         (match (wal/browser-wal-decode raw salt)
+           ((res/Err _) -1)
+           ((res/Ok st) (write-out (wal/browser-wal-to-json st) out-buf out-cap))))))))
+
+(export-c "browser_storage_export_wal" browser-storage-export-wal
+  ((json-ptr c-ptr) (json-len i64) (salt-ptr c-ptr) (salt-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_storage_import_wal" browser-storage-import-wal
+  ((wal-ptr c-ptr) (wal-len i64) (salt-ptr c-ptr) (salt-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_os_status_json" browser-os-status-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "browser_media_load_pdf_json" browser-media-load-pdf-json
   ((url-ptr c-ptr) (url-len i64) (pdf-ptr c-ptr) (pdf-len i64) (w i64) (h i64) (dark i64)

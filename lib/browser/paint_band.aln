@@ -85,7 +85,7 @@
         (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new (fxshl n 2)) row) n (fx* n 3))))))
 
   ;; Contiguous 4-row-chunked + tail row blit via native 2D runtime builtin `u8-vec-copy-str-2d`
-  ;; (1 bounds/FBIP check for all 4-row chunks + 1 for the 0..3 row tail).
+  ;; (reads purely from L1-resident 20 KiB s4 with zero framebuffer readback; 1 check per chunk).
   (def copy-contig-rows! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64)
                           (s4 str) (s1 str)) -> !u8-vec
     (let ((r4 (fxshl row-bytes 2)))

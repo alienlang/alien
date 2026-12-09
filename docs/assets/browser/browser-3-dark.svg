@@ -10,9 +10,9 @@
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="79.0" width="4.9" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienOS drained (2q)</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">165 us</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">91 us</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="117.0" width="114.8" height="11.0" rx="4" fill="#5eead4"/>
+  <rect x="16.0" y="117.0" width="63.3" height="11.0" rx="4" fill="#5eead4"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#94a3b8">Bun (VM ctx baseline)</text>
   <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">124 us</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>

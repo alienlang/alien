@@ -14,7 +14,7 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "13.0";
+const ASSET_VER = "14.0";
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75;
@@ -248,8 +248,8 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </head>
 <body>
 <main>
-<h1>AlienBrowser V13</h1>
-<p class="lead">OS-integrated browser engine compiled to 3-Tier Lazy WebAssembly (0 imports): cold boot loads only <code>alien_browser_web.wasm</code> (zero JS VM, zero media codecs), loading <code>alien_browser_js.wasm</code> and <code>alien_browser_media.wasm</code> strictly on demand.</p>
+<h1>AlienBrowser V14</h1>
+<p class="lead">OS-integrated browser engine compiled to Sub-900 KiB 3-Tier Lazy WebAssembly (0 imports): cold boot loads only <code>alien_browser_web.wasm</code> (887 KiB gz9, zero JS VM, zero media codecs), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web (tap to type)">
 <select name="kl" id="home-preset">
@@ -260,22 +260,23 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <button type="submit">Search</button>
 </form>
 <div class="badges">
-<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">0 Wasm Imports &middot; 490 Lean 4 Proofs &middot; 816 Security Checks &middot; ADMC v1 Sync</span>
+<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">887 KiB Cold Wasm32 &middot; 0 Imports &middot; 543 Lean 4 Proofs &middot; 934 Security Checks &middot; AlienFS OPFS A/B</span>
 </div>
-<p class="badges">New in V13: 3-Tier Lazy Wasm32 &middot; CSS position:absolute + z-index &middot; :nth-child / ::before &middot; Multi-line &lt;textarea&gt; &middot; Lazy JS-DOM V13 (classList, dataset, querySelectorAll, setTimeout, fetch) &middot; ADMC v1 Merkle Sync</p>
+<p class="badges">New in V14: Sub-900 KiB Cold Wasm32 &middot; CSS min()/max()/clamp() + transform &middot; &lt;progress&gt;/&lt;meter&gt; gauges &middot; Lazy JS-DOM V14 (Promise, Map/Set, insertBefore, Object.entries/assign) &middot; AlienFS A/B CRC32C Persistence &middot; Opt-In Reader AI</p>
 <details>
-<summary>AlienOS V13 Architecture (ANET-5 + AOSN1 + AOSD1 + ADMC v1 + 490 Lean 4 Proofs + 816 Security Assertions)</summary>
-<p>20 isolated microkernel domains, 47 capability objects, ANET-5 + AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 816 security assertions, ADML v1 CRC32C-checksummed WAL + ADMC v1 Merkle sync, BM25 Omnibox search, and 3-tier zero-import lazy Wasm32 (web + js + media).</p>
+<summary>AlienOS V14 Architecture (ANET-v2 60-Object Manifest + AOSN1 + AOSD1 + AlienFS OPFS A/B + 543 Lean 4 Proofs + 934 Security Assertions)</summary>
+<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 934 security assertions, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, BM25 Omnibox search, opt-in lazy Reader AI, and sub-900 KiB 3-tier zero-import lazy Wasm32.</p>
 </details>
 <div class="v13-stage">
 <div class="v13-abs">z-index: 5</div>
-<p class="v13-tag"><b>Pure CSS V13 Layering &amp; Pseudo-Elements</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
+<p class="v13-tag"><b>Pure CSS V14 Gauges, Math &amp; Layering</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
+<p>Diet Progress: <progress value="92" max="100"></progress> &nbsp; Shield Health: <meter value="96" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
 <p>Press <code>Tab</code> to cycle focus onto the multi-line <code>&lt;textarea&gt;</code> below and type with zero JS loaded:</p>
-<textarea id="v13-notes" name="notes">AlienBrowser V13 script-free start page (0 KB JS Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V14 script-free start page (887 KiB cold Wasm32, 0 KB JS Wasm loaded).</textarea>
 </div>
-<h2>V13 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
+<h2>V14 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
 <div class="grid">
-${link("aml://html-js-demo", "V13 Lazy JS-DOM Demo", "classList, dataset, querySelectorAll, setTimeout, fetch()")}
+${link("aml://html-js-demo", "V14 Lazy JS-DOM Demo", "Promise, Map/Set, insertBefore, classList, dataset, fetch()")}
 ${link("about:pdf", "Zero-Cap PDF Viewer", "Lazy alien_browser_media.wasm PDF viewer")}
 ${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
 ${link("aml://aml-demo", "AML Tier-1 Demo", "Pure S-expression reactive page")}
@@ -1330,7 +1331,7 @@ export const REQUIRED_WEB_EXPORTS = [
   "alien_wasm_alloc",
   "alien_wasm_free",
   "browser_render_web_rgba",
-  "browser_os_status_json",
+  "browser_web_status_json",
   "browser_web_put_image_rgba",
 ];
 
@@ -2899,9 +2900,202 @@ async function boot() {
     return [u, trimUtf8(title || u, MAX_WAL_FIELD_BYTES)];
   }
 
+  // O(1) fixed-offset ASCII case-insensitive prefix match (never scans past needle length).
+  function startsWithAsciiCI(src, needleLower, pos) {
+    const m = needleLower.length;
+    if (pos + m > src.length) return false;
+    for (let j = 0; j < m; j += 1) {
+      let c = src.charCodeAt(pos + j);
+      if (c >= 65 && c <= 90) c += 32;
+      if (c !== needleLower.charCodeAt(j)) return false;
+    }
+    return true;
+  }
+
+  // Strictly O(n) zero-allocation ASCII case-insensitive substring search (used only for closing tags).
+  function indexOfAsciiCI(src, needleLower, from) {
+    const n = src.length;
+    const m = needleLower.length;
+    if (m === 0) return from;
+    const first = needleLower.charCodeAt(0);
+    for (let i = from; i <= n - m; i += 1) {
+      let c = src.charCodeAt(i);
+      if (c >= 65 && c <= 90) c += 32;
+      if (c === first && startsWithAsciiCI(src, needleLower, i)) return i;
+    }
+    return -1;
+  }
+
+  // Linear O(n) HTML text extractor (bounded to 128 KiB, zero regex, zero toLowerCase(), exact offsets).
+  function stripHtmlLinear(raw, maxBytes = 131072) {
+    const src = String(raw || "").slice(0, maxBytes);
+    const parts = [];
+    let i = 0;
+    const n = src.length;
+    const isTagBound = (idx) => {
+      if (idx >= n) return true;
+      const c = src.charCodeAt(idx);
+      return c <= 32 || c === 47 || c === 62;
+    };
+    while (i < n) {
+      const lt = src.indexOf("<", i);
+      if (lt < 0) { parts.push(src.slice(i)); break; }
+      if (lt > i) parts.push(src.slice(i, lt));
+      if (startsWithAsciiCI(src, "script", lt + 1) && isTagBound(lt + 7)) {
+        const end = indexOfAsciiCI(src, "</script>", lt + 7);
+        i = end < 0 ? n : end + 9;
+        parts.push(" ");
+      } else if (startsWithAsciiCI(src, "style", lt + 1) && isTagBound(lt + 6)) {
+        const end = indexOfAsciiCI(src, "</style>", lt + 6);
+        i = end < 0 ? n : end + 8;
+        parts.push(" ");
+      } else {
+        const gt = src.indexOf(">", lt + 1);
+        i = gt < 0 ? n : gt + 1;
+        parts.push(" ");
+      }
+    }
+    return parts.join("");
+  }
+
+  // Lazy opt-in AlienFS OPFS/IDB A/B persistence handle & serialized library commit queue (0 B cold-boot cost).
+  let alienFsPersistPromise = null;
+  let alienFsQueue = Promise.resolve();
+  let alienFsHydrated = false;
+  function ensureAlienFsPersist() {
+    if (!alienFsPersistPromise) {
+      alienFsPersistPromise = import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}`)
+        .then((m) => m.createAlienFsPersist("alien_browser_state"))
+        .catch(() => null);
+    }
+    return alienFsPersistPromise;
+  }
+
+  function mergeLibraryEntries(existing, incoming, cap = 256) {
+    const mp = new Map();
+    for (const x of incoming || []) {
+      if (Array.isArray(x) && x.length === 2) {
+        const p = sanitizeWalPair(x[0], x[1]);
+        if (p) mp.set(p[0], p);
+      }
+    }
+    for (const x of existing || []) {
+      if (Array.isArray(x) && x.length === 2) {
+        const p = sanitizeWalPair(x[0], x[1]);
+        if (p) mp.set(p[0], p);
+      }
+    }
+    const vals = [...mp.values()];
+    return vals.length > cap ? vals.slice(vals.length - cap) : vals;
+  }
+
+  // Lazy opt-in On-Device Reader AI Summarize (0 B cold-boot cost; zero cold fetches).
+  let readerAiModPromise = null;
+  async function runReaderAiSummarize() {
+    const d = S.doc;
+    if (!d || !d.src) {
+      showSubPill("Open a page first to summarize", 1600);
+      return;
+    }
+    try {
+      if (!readerAiModPromise) readerAiModPromise = import(`./browser_reader_ai.mjs?v=${ASSET_VER}`);
+      const ai = await readerAiModPromise;
+      const plain = stripHtmlLinear(d.src, 131072);
+      const res = ai.summarizeReaderText(plain, { maxBullets: 3, title: d.title || "" });
+      const topLine = res.bullets && res.bullets.length ? res.bullets[0] : "No summary sentences found";
+      showSubPill(`AI Summary (${res.wasmTier}/${res.sentences} sents): ${topLine.slice(0, 120)}`, 5000);
+      const btnAi = $("btn-reader-ai");
+      if (btnAi) btnAi.setAttribute("aria-pressed", "true");
+    } catch (err) {
+      showSubPill(`Reader AI error: ${err?.message || err}`, 2200);
+    }
+  }
+  const btnReaderAi = $("btn-reader-ai");
+  if (btnReaderAi) btnReaderAi.addEventListener("click", () => { void runReaderAiSummarize(); });
+
+  // Unlocked hydration body (invoked strictly inside `alienFsQueue` -- zero self-deadlock).
+  async function hydrateAlienFsUnlocked() {
+    if (alienFsHydrated) return;
+    let hasV14 = false;
+    let legacyWalB64 = null;
+    try {
+      hasV14 = localStorage.getItem("alien_browser_alienfs_v14") === "1";
+      legacyWalB64 = localStorage.getItem(WAL_STORAGE_KEY);
+    } catch {}
+    if (!hasV14 && !legacyWalB64) { alienFsHydrated = true; return; }
+    const be = await ensureAlienFsPersist();
+    if (!be) { alienFsHydrated = true; return; }
+    try {
+      const fr = await be.load();
+      if (fr && fr.payload) {
+        const parsed = JSON.parse(TD.decode(fr.payload));
+        if (parsed && Array.isArray(parsed.bookmarks)) {
+          S.library.bookmarks = mergeLibraryEntries(S.library.bookmarks, parsed.bookmarks, 256);
+          S.library.history = mergeLibraryEntries(S.library.history, parsed.history, 256);
+          S.library.walBytes = fr.payload.byteLength;
+          S.library.walValid = !!be.durable;
+        }
+      } else if (legacyWalB64) {
+        const MW = await loadMediaWasm();
+        if (MW && MW.e.browser_storage_import_wal) {
+          const bytes = base64ToBytes(legacyWalB64);
+          const parsed = MW.withStrings([bytes, WAL_SALT], (w, s) =>
+            MW.callJson("browser_storage_import_wal", [...w, ...s]));
+          if (parsed && Array.isArray(parsed.bookmarks)) {
+            const migBms = mergeLibraryEntries(S.library.bookmarks, parsed.bookmarks, 256);
+            const migHist = mergeLibraryEntries(S.library.history, parsed.history, 256);
+            const migBlob = TE.encode(JSON.stringify({ bookmarks: migBms, history: migHist }));
+            if (migBlob.byteLength + 32 <= 262144) {
+              // Atomic conditional migration under lock: never overwrites a frame committed concurrently by another tab.
+              const res = await be.update((existingPayload) => {
+                if (existingPayload) {
+                  try {
+                    const ex = JSON.parse(TD.decode(existingPayload));
+                    if (ex && Array.isArray(ex.bookmarks)) {
+                      S.library.bookmarks = mergeLibraryEntries(S.library.bookmarks, ex.bookmarks, 256);
+                      S.library.history = mergeLibraryEntries(S.library.history, ex.history, 256);
+                    }
+                  } catch {}
+                  return null;
+                }
+                S.library.bookmarks = migBms;
+                S.library.history = migHist;
+                return migBlob;
+              });
+              if (res) {
+                S.library.walBytes = migBlob.byteLength;
+                S.library.walValid = !!res.durable;
+                if (res.durable) { try { localStorage.setItem("alien_browser_alienfs_v14", "1"); } catch {} }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      S.library.walValid = false;
+    } finally {
+      alienFsHydrated = true;
+      try { updateBookmarkButton(); } catch {}
+    }
+  }
+
+  function hydrateAlienFsLibrary() {
+    alienFsQueue = alienFsQueue.then(() => hydrateAlienFsUnlocked(), () => hydrateAlienFsUnlocked());
+    return alienFsQueue;
+  }
+
   function loadLibraryFromWal() {
     S.library = { bookmarks: [], history: [], walBytes: 0, walValid: true };
-    if (!W || !W.e.browser_storage_import_wal) return;
+    if (!W || !W.e.browser_storage_import_wal) {
+      // Zero cold fetches when neither V14 AlienFS state nor V13 legacy WAL exists.
+      let needHydrate = false;
+      try {
+        needHydrate = localStorage.getItem("alien_browser_alienfs_v14") === "1" || !!localStorage.getItem(WAL_STORAGE_KEY);
+      } catch {}
+      if (needHydrate) void hydrateAlienFsLibrary();
+      else alienFsHydrated = true;
+      return;
+    }
     let rawB64 = null;
     try { rawB64 = localStorage.getItem(WAL_STORAGE_KEY); } catch { return; }
     if (!rawB64) return;
@@ -2947,7 +3141,76 @@ async function boot() {
   }
 
   function commitLibraryWalSync(bmDelta = null, attempt = 0) {
-    if (!W || !W.e.browser_storage_export_wal) return false;
+    if (!W || !W.e.browser_storage_export_wal) {
+      // Optimistic in-memory update + serialized cross-tab atomic read-modify-write via `be.update(...)`.
+      const applyDelta = (baseBms, delta) => {
+        const bmMap = new Map();
+        for (const x of baseBms || []) {
+          if (Array.isArray(x) && x.length === 2) {
+            const p = sanitizeWalPair(x[0], x[1]);
+            if (p) bmMap.set(p[0], p);
+          }
+        }
+        if (delta && delta.remove) bmMap.delete(delta.remove);
+        else if (delta && delta.toggle) {
+          const p = sanitizeWalPair(delta.toggle[0], delta.toggle[1]);
+          if (p) {
+            if (bmMap.has(p[0])) bmMap.delete(p[0]);
+            else bmMap.set(p[0], p);
+          }
+        }
+        const vals = [...bmMap.values()];
+        return vals.length > 256 ? vals.slice(vals.length - 256) : vals;
+      };
+      const preBms = (S.library.bookmarks || []).map((x) => (Array.isArray(x) ? [...x] : x));
+      S.library.bookmarks = applyDelta(preBms, bmDelta);
+      const latestHistEntry = (S.library.history || []).length > 0 ? S.library.history[S.library.history.length - 1] : null;
+      // Skip lazy AlienFS module fetch on fresh aml://home cold boot until the user bookmarks or navigates.
+      const hasNonHome = S.library.bookmarks.length > 0 || (S.library.history || []).some((h) => Array.isArray(h) && h[0] && h[0] !== "about:home" && h[0] !== "aml://home");
+      if (!bmDelta && !hasNonHome) return true;
+      const deltaSnap = bmDelta ? { remove: bmDelta.remove || null, toggle: bmDelta.toggle ? [...bmDelta.toggle] : null } : null;
+      const histSnap = latestHistEntry ? [...latestHistEntry] : null;
+      alienFsQueue = alienFsQueue.then(async () => {
+        if (!alienFsHydrated) await hydrateAlienFsUnlocked();
+        const be = await ensureAlienFsPersist();
+        if (!be) { S.library.walValid = false; return; }
+        let committedBytes = 0;
+        const res = await be.update((latestPayload) => {
+          let diskBms = preBms;
+          let diskHist = S.library.history || [];
+          if (latestPayload) {
+            try {
+              const parsed = JSON.parse(TD.decode(latestPayload));
+              if (parsed && Array.isArray(parsed.bookmarks)) diskBms = parsed.bookmarks;
+              if (parsed && Array.isArray(parsed.history)) diskHist = parsed.history;
+            } catch {}
+          }
+          const nextBms = applyDelta(diskBms, deltaSnap);
+          let nextHist = histSnap ? mergeLibraryEntries([histSnap], diskHist, 256) : diskHist.slice(-256);
+          let blob = TE.encode(JSON.stringify({ bookmarks: nextBms, history: nextHist }));
+          while (blob.byteLength + 32 > 262144 && nextHist.length > 0) {
+            nextHist = nextHist.slice(Math.ceil(nextHist.length / 2));
+            blob = TE.encode(JSON.stringify({ bookmarks: nextBms, history: nextHist }));
+          }
+          if (blob.byteLength + 32 > 262144) throw new RangeError("ERR_QUOTA: 256 KiB ceiling exceeded");
+          S.library.bookmarks = nextBms;
+          S.library.history = nextHist;
+          committedBytes = blob.byteLength;
+          return blob;
+        });
+        S.library.walBytes = committedBytes;
+        S.library.walValid = !!(res && res.durable);
+        if (res && res.durable) {
+          try { localStorage.setItem("alien_browser_alienfs_v14", "1"); } catch {}
+        } else {
+          showSubPill("Storage unavailable: library is session-only", 2200);
+        }
+        try { updateBookmarkButton(); } catch {}
+      }).catch(() => {
+        S.library.walValid = false;
+      });
+      return true;
+    }
     const beforeRaw = (() => { try { return localStorage.getItem(WAL_STORAGE_KEY); } catch { return null; } })();
     const disk = readStoredWalSnapshot();
     const bmMap = new Map();
@@ -4011,11 +4274,18 @@ async function boot() {
   }
 
   function getOsStatus() {
-    if (!S.osStatus && W && W.e.browser_os_status_json) {
-      S.osStatus = W.callJson("browser_os_status_json", []);
+    if (!S.osStatusLive && mediaWasm && mediaWasm.e.browser_os_status_json) {
+      S.osStatusLive = mediaWasm.callJson("browser_os_status_json", []);
+    } else if (!S.osStatusLive && W && W.e.browser_os_status_json) {
+      S.osStatusLive = W.callJson("browser_os_status_json", []);
     }
-    return S.osStatus || {
-      ok: true, version: "13.0", lean4_theorems: 490, security_assertions: 816, anet5: true, bm25_omnibox: true,
+    if (S.osStatusLive) return S.osStatusLive;
+    if (!S.webStatus && W && W.e.browser_web_status_json) {
+      S.webStatus = W.callJson("browser_web_status_json", []);
+    }
+    return S.webStatus || {
+      ok: true, version: "14.0", lean4_theorems: 543, security_assertions: 934, anet5: true, anet_v2_manifest: true,
+      bm25_omnibox: true, alienfs_opfs: true, reader_ai_lazy: true,
       wal_format: "ADML-v1", wasm_profile: wasmProfile,
       aosn1_backend: 3, aosd1_confined: true,
       codecs: ["jpeg", "png", "gif", "webp-lossless", "bmp", "svg", "wav-pcm", "flac-pcm", "pdf", "zstd", "brotli", "gzip"],
@@ -4025,14 +4295,14 @@ async function boot() {
   function renderShieldBanner(os) {
     if (!dtShield) return;
     const chips = [
-      `AlienBrowser v${os.version ?? "13.0"}`,
-      os.anet5 !== false ? "ANET-5 + AOSN1 #3" : `AOSN1 Backend #${os.aosn1_backend ?? 3}`,
+      `AlienBrowser v${os.version ?? "14.0"}`,
+      os.anet_v2_manifest !== false ? "ANET-v2 (60 obj) + AOSN1 #3" : "ANET-5 + AOSN1 #3",
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
-      `${os.lean4_theorems ?? 490} Lean 4 Proofs`,
-      `${os.security_assertions ?? 816} Security Assertions`,
-      os.bm25_omnibox !== false ? "BM25 Omnibox" : "Omnibox",
-      `${os.wal_format ?? "ADML-v1"} WAL + ADMC v1`,
-      os.wasm_tier === "3-tier-lazy" ? `3-Tier Lazy Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})` : "Full Wasm32",
+      `${os.lean4_theorems ?? 543} Lean 4 Proofs`,
+      `${os.security_assertions ?? 934} Security Assertions`,
+      os.alienfs_opfs !== false ? "AlienFS OPFS A/B CRC32C" : "ADML-v1 WAL",
+      os.reader_ai_lazy !== false ? "Reader AI (Opt-In Lazy)" : "Reader Mode",
+      os.wasm_tier === "3-tier-lazy" ? `Sub-900 KiB Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})` : "Full Wasm32",
     ];
     dtShield.textContent = "";
     for (const c of chips) {
