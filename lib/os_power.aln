@@ -28,12 +28,14 @@
     wdtclient-gen wdtclient-spawn-ms wdtclient-last-hb-ms wdtclient-answered wdtclient-challenge-id
     wdtclient-challenge-issued-ms wdtclient-challenge-deadline-ms wdtclient-last-progress-ctr
     wdtclient-work-outstanding wdtclient-stalled
-    WdtPending make-wdtpending wdtpending-p wdtpending-kind wdtpending-wdt-kind wdtpending-freq-hz wdtpending-timeout-ms
-    wdtpending-now-ms wdtpending-tick-seq wdtpending-req-id wdtpending-worst-fence-ms wdtpending-op-seq
-    PowerConfig make-powerconfig powerconfig-p powerconfig-boot-id powerconfig-wdt-timeout-ms
-    powerconfig-wdt-pet-ms powerconfig-arming-budget-ms powerconfig-format-budget-ms
-    powerconfig-trial-deadline-ms powerconfig-trial-period-ms powerconfig-restricted-boot
-    powerconfig-slot-pending powerconfig-kernel-resident-powerd powerconfig-wdt-readback
+    WdtPending make-wdtpending wdtpending-p wdtpending-kind wdtpending-boot-id wdtpending-wdt-dev-id
+    wdtpending-wdt-kind wdtpending-freq-hz wdtpending-timeout-ms wdtpending-now-ms wdtpending-tick-seq
+    wdtpending-req-id wdtpending-worst-fence-ms wdtpending-op-seq
+    PowerConfig make-powerconfig powerconfig-p powerconfig-boot-id powerconfig-wdt-dev-id
+    powerconfig-wdt-timeout-ms powerconfig-wdt-pet-ms powerconfig-arming-budget-ms
+    powerconfig-format-budget-ms powerconfig-trial-deadline-ms powerconfig-trial-period-ms
+    powerconfig-restricted-boot powerconfig-slot-pending powerconfig-kernel-resident-powerd
+    powerconfig-wdt-readback
     PowerBroker make-powerbroker powerbroker-p powerbroker-cfg powerbroker-clients powerbroker-clients-frozen
     powerbroker-handoff-ms powerbroker-trial-pending powerbroker-trial-progress-reported
     powerbroker-trial-progress-gen powerbroker-last-trial-progress-ms powerbroker-last-tick-seq
@@ -50,7 +52,7 @@
     ;; Broker lifecycle, clients, trial boot
     power-broker-init power-add-client power-client-of power-client-spawn power-set-work-outstanding
     power-issue-challenge power-heartbeat power-heartbeat-res power-client-alive-p power-poll-clients
-    power-wdt-arm power-wdt-arm-confirm power-trial-progress power-trial-progress-ok-p power-trial-confirm
+    power-wdt-arm power-wdt-arm-confirm power-wdt-abort-pending power-trial-progress power-trial-progress-ok-p power-trial-confirm
     ;; Petting, admission, commit, kernel-reset
     power-periodic-pet-begin power-periodic-pet-complete power-admit
     power-final-pet-begin power-final-pet-complete power-commit power-kernel-reset
@@ -129,16 +131,11 @@
   (def SBSA-WRR () -> i64 0)
 
   ;; Positive 52-bit identifier.
-  (def- idp ((x i64)) -> bool
-    (and (fx>= x 1) (fx<= x (acc/os-dev-max))))
-
+  (def- idp ((x i64)) -> bool (and (fx>= x 1) (fx<= x (acc/os-dev-max))))
   ;; Non-negative 52-bit integer.
-  (def- natp ((x i64)) -> bool
-    (and (fx>= x 0) (fx<= x (acc/os-dev-max))))
-
+  (def- natp ((x i64)) -> bool (and (fx>= x 0) (fx<= x (acc/os-dev-max))))
   ;; Value within [lo, hi].
-  (def- inr ((x i64) (lo i64) (hi i64)) -> bool
-    (and (fx>= x lo) (fx<= x hi)))
+  (def- inr ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Structs and 64-bit WCV helpers
@@ -152,14 +149,14 @@
     (challenge-issued-ms i64) (challenge-deadline-ms i64) (last-progress-ctr i64)
     (work-outstanding bool) (stalled bool))
 
-  ;; Pending watchdog operation bound under PetLock with monotonic op-seq (consumed at most once on completion).
+  ;; Pending watchdog operation bound under PetLock to (boot-id, wdt-dev-id, op-seq, kind, wdt-kind, req-id).
   (struct WdtPending
-    (kind i64) (wdt-kind i64) (freq-hz i64) (timeout-ms i64) (now-ms i64) (tick-seq i64)
-    (req-id i64) (worst-fence-ms i64) (op-seq i64))
+    (kind i64) (boot-id i64) (wdt-dev-id i64) (wdt-kind i64) (freq-hz i64) (timeout-ms i64)
+    (now-ms i64) (tick-seq i64) (req-id i64) (worst-fence-ms i64) (op-seq i64))
 
   ;; Static watchdog and power broker configuration derived from manifest and BootHandoff.
   (struct PowerConfig
-    (boot-id i64) (wdt-timeout-ms i64) (wdt-pet-ms i64) (arming-budget-ms i64)
+    (boot-id i64) (wdt-dev-id i64) (wdt-timeout-ms i64) (wdt-pet-ms i64) (arming-budget-ms i64)
     (format-budget-ms i64) (trial-deadline-ms i64) (trial-period-ms i64)
     (restricted-boot bool) (slot-pending bool) (kernel-resident-powerd bool) (wdt-readback bool))
 
@@ -183,50 +180,71 @@
   (struct PowerRes (broker PowerBroker) (reg hc/HalReg) (outcome ht/DevOutcome) (burned bool))
 
   ;; Empty pending watchdog operation record.
-  (def- no-pending () -> WdtPending
-    (make-wdtpending (WDT-OP-NONE) 0 0 0 0 0 0 0 0))
-
-  ;; Build a unique watchdog operation binding tag from (op-seq, op-kind, wdt-kind, req-id).
-  (def- wdt-op-tag ((seq i64) (kind i64) (wkind i64) (rid i64)) -> str
-    (cat "WDT:" (str seq) ":" (str kind) ":" (str wkind) ":" (str rid)))
-
-  ;; Expected binding tag for pending watchdog operation pend.
-  (def- pend-tag ((pend WdtPending)) -> str
-    (wdt-op-tag (wdtpending-op-seq pend) (wdtpending-kind pend) (wdtpending-wdt-kind pend) (wdtpending-req-id pend)))
-
-  ;; Stamp a watchdog DrvState with monotonic op-seq in words and unique binding tag in buf.
-  (def- stamp-wdt-st ((st ht/DrvState) (seq i64) (tag str)) -> ht/DrvState
-    (ht/make-drvstate (ht/drvstate-phase st) (vec-push (ht/drvstate-words st) seq) tag))
-
+  (def- no-pending () -> WdtPending (make-wdtpending (WDT-OP-NONE) 0 0 0 0 0 0 0 0 0 0))
+  ;; Build a unique watchdog operation binding key from (boot-id, wdt-dev-id, op-seq, op-kind, wdt-kind, req-id).
+  (def- wdt-op-key ((boot i64) (dev i64) (seq i64) (kind i64) (wkind i64) (rid i64)) -> str
+    (cat "WDT:" (str boot) ":" (str dev) ":" (str seq) ":" (str kind) ":" (str wkind) ":" (str rid)))
+  ;; Expected binding key for pending watchdog operation pend.
+  (def- pend-key ((pend WdtPending)) -> str
+    (wdt-op-key (wdtpending-boot-id pend) (wdtpending-wdt-dev-id pend) (wdtpending-op-seq pend)
+                (wdtpending-kind pend) (wdtpending-wdt-kind pend) (wdtpending-req-id pend)))
+  ;; Stamp a watchdog DrvState with monotonic op-seq in words and unique binding key in bytes.
+  (def- stamp-wdt-st ((st ht/DrvState) (seq i64) (key str)) -> ht/DrvState
+    (ht/make-drvstate (ht/drvstate-phase st) (vec-push (ht/drvstate-words st) seq) key))
+  ;; Construct a (broker . DevErr) pair.
+  (def- pb-err ((pb PowerBroker) (cls i64) (code str)) -> (pair PowerBroker ht/DevOutcome)
+    (cons pb (hc/hal-err cls code 0)))
+  ;; Construct a (broker . (DevErr . nil)) step-begin error result.
+  (def- step-err ((pb PowerBroker) (code str)) -> (pair PowerBroker (pair ht/DevOutcome (? ht/DrvStep)))
+    (cons pb (cons (hc/hal-err 1 code 0) nil)))
+  ;; Construct a PowerRes error without burning any cap.
+  (def- pwr-err ((pb PowerBroker) (reg hc/HalReg) (code str)) -> PowerRes
+    (make-powerres pb reg (hc/hal-err 1 code 0) nil))
+  ;; Look up the broker's bound WatchdogOps from HalReg and check validity.
+  (def- wired-wdt ((pb PowerBroker) (reg hc/HalReg)) -> (res/Option ht/WatchdogOps)
+    (match (hc/hal-watchdog-of reg (powerconfig-wdt-dev-id (powerbroker-cfg pb)))
+      ((res/Some w) (if (hc/hal-watchdog-ok-p w) (res/Some w) (res/None)))
+      ((res/None) (res/None))))
+  ;; True iff HalReg still has the broker's bound watchdog wired with kind matching pend.
+  (def- wired-wdt-matches-p ((pb PowerBroker) (reg hc/HalReg) (pend WdtPending)) -> bool
+    (let ((cfg (powerbroker-cfg pb)))
+      (and (fx= (wdtpending-boot-id pend) (powerconfig-boot-id cfg))
+           (fx= (wdtpending-wdt-dev-id pend) (powerconfig-wdt-dev-id cfg))
+           (match (wired-wdt pb reg)
+             ((res/Some w) (fx= (ht/watchdogops-kind w) (wdtpending-wdt-kind pend)))
+             ((res/None) nil)))))
   ;; Push a little-endian u32 into sb.
   (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
-
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
+      (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
   ;; Read a little-endian u32 from b at off.
   (def- rd-u32 ((b str) (off i64)) -> i64
     (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
           (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
-
   ;; Encode a 64-bit WCV (lo, hi) u32 pair as an 8-byte little-endian string.
-  (def power-wcv-encode ((lo i64) (hi i64)) -> str
-    (strbuf-to-str (push-u32 (push-u32 (strbuf-new 8) lo) hi)))
-
+  (def power-wcv-encode ((lo i64) (hi i64)) -> str (strbuf-to-str (push-u32 (push-u32 (strbuf-new 8) lo) hi)))
   ;; Decode an 8-byte little-endian WCV string into (lo . hi), or Err on bad length.
   (def power-wcv-decode ((b str)) -> (res/Result (pair i64 i64) str)
-    (if (not (fx= (len b) 8)) (res/Err "ERR_CORRUPT")
-      (res/Ok (cons (rd-u32 b 0) (rd-u32 b 4)))))
-
+    (if (not (fx= (len b) 8)) (res/Err "ERR_CORRUPT") (res/Ok (cons (rd-u32 b 0) (rd-u32 b 4)))))
   ;; True iff 64-bit WCV (nlo, nhi) is strictly greater than (olo, ohi).
   (def- wcv-gt-p ((nlo i64) (nhi i64) (olo i64) (ohi i64)) -> bool
     (or (fx> nhi ohi) (and (fx= nhi ohi) (fx> nlo olo))))
-
   ;; True iff 64-bit WCV (lo, hi) is non-zero.
-  (def- wcv-nz-p ((lo i64) (hi i64)) -> bool
-    (or (fx> lo 0) (fx> hi 0)))
+  (def- wcv-nz-p ((lo i64) (hi i64)) -> bool (or (fx> lo 0) (fx> hi 0)))
+
+  ;; Conservative remaining ms for 64-bit (wcv - now-cnt) at freq Hz, capped at cap-ms (0 if wcv <= now-cnt or freq <= 0).
+  (def- wcv-rem-ms ((wlo i64) (whi i64) (clo i64) (chi i64) (freq i64) (cap-ms i64)) -> i64
+    (if (or (fx<= freq 0) (fx<= cap-ms 0) (not (wcv-gt-p wlo whi clo chi))) 0
+      (let* ((brw (if (fx< wlo clo) 1 0))
+             (dlo (if (fx= brw 1) (fx- (fx+ wlo 4294967296) clo) (fx- wlo clo)))
+             (dhi (fx- (fx- whi chi) brw))
+             (lo-ms (fx/ (fx* dlo 1000) freq))
+             (per-hi (fx/ 4294967296000 freq))
+             (hi-ms (cond ((or (fx<= dhi 0) (fx<= per-hi 0)) 0)
+                          ((fx>= dhi (fx+ (fx/ cap-ms per-hi) 1)) cap-ms)
+                          (t (fx* dhi per-hi))))
+             (tot (fx+ hi-ms lo-ms)))
+        (if (fx> tot cap-ms) cap-ms tot))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Initialization, client registration, spawn and challenge-response (Root 18)
@@ -235,7 +253,7 @@
   ;; Initialize a PowerBroker: trial-pending = t, trial-progress-reported = nil, os_init critical from boot.
   (def power-broker-init ((cfg PowerConfig) (handoff-ms i64)) -> (res/Result PowerBroker str)
     (let ((to (powerconfig-wdt-timeout-ms cfg)) (pet (powerconfig-wdt-pet-ms cfg)))
-      (cond ((not (and (idp (powerconfig-boot-id cfg)) (natp handoff-ms)
+      (cond ((not (and (idp (powerconfig-boot-id cfg)) (idp (powerconfig-wdt-dev-id cfg)) (natp handoff-ms)
                        (inr to 1000 600000) (inr pet 1 (fx- (fx/ to 2) 1))
                        (inr (powerconfig-arming-budget-ms cfg) 1000 600000)
                        (inr (powerconfig-format-budget-ms cfg) 0 86400000)
@@ -265,8 +283,7 @@
 
   ;; Look up a registered watchdog client by domain ID.
   (def power-client-of ((pb PowerBroker) (dom-id i64)) -> (res/Option WdtClient)
-    (let ((cs (powerbroker-clients pb)))
-      (if (has cs dom-id) (res/Some (get cs dom-id)) (res/None))))
+    (let ((cs (powerbroker-clients pb))) (if (has cs dom-id) (res/Some (get cs dom-id)) (res/None))))
 
   ;; Record a client spawn with strictly increasing generation, freezing the manifest client set; first spawn grants grace once per boot.
   (def power-client-spawn ((pb PowerBroker) (dom-id i64) (gen i64) (now-ms i64)) -> (res/Result PowerBroker str)
@@ -274,8 +291,7 @@
       (cond ((not (and (has cs dom-id) (idp gen) (natp now-ms))) (res/Err "ERR_ARG"))
             (t (let ((c (get cs dom-id)))
                  (if (fx<= gen (wdtclient-gen c)) (res/Err "ERR_STALE")
-                   (let* ((first-p (not (wdtclient-ever-spawned c)))
-                          (grace-p (if (wdtclient-critical c) first-p t))
+                   (let* ((grace-p (if (wdtclient-critical c) (not (wdtclient-ever-spawned c)) t))
                           (nc (make-wdtclient dom-id (wdtclient-period-ms c) (wdtclient-grace-ms c)
                                               (wdtclient-critical c) (wdtclient-action c) t t grace-p gen
                                               now-ms now-ms nil 0 0 0 0 nil nil)))
@@ -285,52 +301,42 @@
   (def power-set-work-outstanding ((pb PowerBroker) (dom-id i64) (outstanding bool)) -> (res/Result PowerBroker str)
     (let ((cs (powerbroker-clients pb)))
       (if (not (has cs dom-id)) (res/Err "ERR_ENOENT")
-        (let* ((c (get cs dom-id))
-               (nc (wdtclient-with-work-outstanding c outstanding)))
-          (res/Ok (powerbroker-with-clients pb (put cs dom-id nc)))))))
+        (res/Ok (powerbroker-with-clients pb (put cs dom-id (wdtclient-with-work-outstanding (get cs dom-id) outstanding)))))))
 
   ;; Issue one fresh challenge for a spawned client generation on [now-ms, deadline-ms) (at most one outstanding).
   (def power-issue-challenge ((pb PowerBroker) (dom-id i64) (now-ms i64) (deadline-ms i64))
       -> (res/Result (pair PowerBroker i64) str)
     (let ((cs (powerbroker-clients pb)))
-      (cond ((not (and (has cs dom-id) (natp now-ms) (natp deadline-ms) (fx> deadline-ms now-ms)))
-             (res/Err "ERR_ARG"))
+      (cond ((not (and (has cs dom-id) (natp now-ms) (natp deadline-ms) (fx> deadline-ms now-ms))) (res/Err "ERR_ARG"))
             (t (let ((c (get cs dom-id)))
-                 (cond ((not (wdtclient-spawned c)) (res/Err "ERR_STATE"))
-                       ((and (fx> (wdtclient-challenge-id c) 0) (fx< now-ms (wdtclient-challenge-deadline-ms c)))
+                 (cond ((or (not (wdtclient-spawned c))
+                            (and (fx> (wdtclient-challenge-id c) 0) (fx< now-ms (wdtclient-challenge-deadline-ms c))))
                         (res/Err "ERR_STATE"))
                        (t (let* ((cid (fx+ (powerbroker-challenge-seq pb) 1))
                                  (nc (wdtclient-with-challenge-deadline-ms
-                                       (wdtclient-with-challenge-issued-ms
-                                         (wdtclient-with-challenge-id c cid) now-ms) deadline-ms))
-                                 (pb1 (powerbroker-with-challenge-seq (powerbroker-with-clients pb (put cs dom-id nc)) cid)))
-                            (res/Ok (cons pb1 cid))))))))))
+                                       (wdtclient-with-challenge-issued-ms (wdtclient-with-challenge-id c cid) now-ms) deadline-ms)))
+                            (res/Ok (cons (powerbroker-with-challenge-seq (powerbroker-with-clients pb (put cs dom-id nc)) cid) cid))))))))))
 
   ;; Canonical heartbeat handler: binds reply to [issued, deadline), rejects >= deadline, and returns updated stall state.
   (def power-heartbeat ((pb PowerBroker) (dom-id i64) (gen i64) (challenge-id i64) (now-ms i64)
                         (progress-ctr i64)) -> (pair PowerBroker ht/DevOutcome)
     (let ((cs (powerbroker-clients pb)))
-      (cond ((not (and (has cs dom-id) (idp gen) (idp challenge-id) (natp now-ms) (natp progress-ctr)))
-             (cons pb (hc/hal-err 1 "ERR_ARG" 0)))
+      (cond ((not (and (has cs dom-id) (idp gen) (idp challenge-id) (natp now-ms) (natp progress-ctr))) (pb-err pb 1 "ERR_ARG"))
             (t (let ((c (get cs dom-id)))
-                 (cond ((not (wdtclient-spawned c)) (cons pb (hc/hal-err 1 "ERR_STATE" 0)))
-                       ((not (fx= gen (wdtclient-gen c))) (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-                       ((or (fx= (wdtclient-challenge-id c) 0) (not (fx= challenge-id (wdtclient-challenge-id c))))
-                        (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-                       ((fx< now-ms (wdtclient-challenge-issued-ms c)) (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-                       ((fx>= now-ms (wdtclient-challenge-deadline-ms c)) (cons pb (hc/hal-err 1 "ERR_DEV_TIMEOUT" 0)))
+                 (cond ((not (wdtclient-spawned c)) (pb-err pb 1 "ERR_STATE"))
+                       ((or (not (fx= gen (wdtclient-gen c))) (fx= (wdtclient-challenge-id c) 0)
+                            (not (fx= challenge-id (wdtclient-challenge-id c))) (fx< now-ms (wdtclient-challenge-issued-ms c)))
+                        (pb-err pb 1 "ERR_STALE"))
+                       ((fx>= now-ms (wdtclient-challenge-deadline-ms c)) (pb-err pb 1 "ERR_DEV_TIMEOUT"))
                        ((and (not (wdtclient-critical c)) (wdtclient-work-outstanding c)
                              (fx<= progress-ctr (wdtclient-last-progress-ctr c)))
-                        (let ((nc (make-wdtclient dom-id (wdtclient-period-ms c) (wdtclient-grace-ms c)
-                                                  nil (wdtclient-action c) t t nil gen
-                                                  (wdtclient-spawn-ms c) (wdtclient-last-hb-ms c)
-                                                  (wdtclient-answered c) 0 0 0 (wdtclient-last-progress-ctr c)
-                                                  t t)))
-                          (cons (powerbroker-with-clients pb (put cs dom-id nc)) (hc/hal-err 1 "ERR_DEV_TIMEOUT" 0))))
-                       (t (let ((nc (make-wdtclient dom-id (wdtclient-period-ms c) (wdtclient-grace-ms c)
-                                                    (wdtclient-critical c) (wdtclient-action c) t t nil gen
-                                                    (wdtclient-spawn-ms c) now-ms t 0 0 0 progress-ctr
-                                                    (wdtclient-work-outstanding c) nil)))
+                        (let ((nc (make-wdtclient dom-id (wdtclient-period-ms c) (wdtclient-grace-ms c) nil (wdtclient-action c)
+                                                  t t nil gen (wdtclient-spawn-ms c) (wdtclient-last-hb-ms c)
+                                                  (wdtclient-answered c) 0 0 0 (wdtclient-last-progress-ctr c) t t)))
+                          (pb-err (powerbroker-with-clients pb (put cs dom-id nc)) 1 "ERR_DEV_TIMEOUT")))
+                       (t (let ((nc (make-wdtclient dom-id (wdtclient-period-ms c) (wdtclient-grace-ms c) (wdtclient-critical c)
+                                                    (wdtclient-action c) t t nil gen (wdtclient-spawn-ms c) now-ms t 0 0 0
+                                                    progress-ctr (wdtclient-work-outstanding c) nil)))
                             (cons (powerbroker-with-clients pb (put cs dom-id nc)) (hc/hal-ok (ht/DvNone) 0))))))))))
 
   ;; Alias for power-heartbeat returning (updated-broker . DevOutcome) so stall state is never discarded.
@@ -373,67 +379,82 @@
   ;; 4. Hardware arming (PetLock-bound) and trial boot confirmation
   ;; ---------------------------------------------------------------------------
 
-  ;; Begin one-time pre-transition hardware watchdog arming under PetLock; refuses after arming, admission, or external latch.
-  (def power-wdt-arm ((pb PowerBroker) (reg hc/HalReg) (wdt ht/WatchdogOps) (timeout-ms i64))
+  ;; Begin one-time pre-transition hardware watchdog arming using HalReg's wired watchdog under PetLock.
+  (def power-wdt-arm ((pb PowerBroker) (reg hc/HalReg) (timeout-ms i64))
       -> (res/Result (pair PowerBroker ht/DrvStep) str)
-    (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id (powerbroker-cfg pb)))) (res/Err "ERR_STALE"))
-          ((or (powerbroker-wdt-armed pb) (not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE)))
-               (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0))
-               (not (fx= (powerbroker-transition-state pb) (PWR-ST-IDLE))))
-           (res/Err "ERR_STATE"))
-          ((not (hc/hal-watchdog-ok-p wdt)) (res/Err "ERR_ARG"))
-          ((not (inr timeout-ms (ht/watchdogops-min-timeout-ms wdt) (ht/watchdogops-max-timeout-ms wdt)))
-           (res/Err "ERR_ARG"))
-          (t (let* ((seq (fx+ (powerbroker-op-seq pb) 1))
-                    (wk (ht/watchdogops-kind wdt))
-                    (st0 (stamp-wdt-st (funcall (ht/watchdogops-arm-begin wdt) timeout-ms) seq (wdt-op-tag seq (WDT-OP-ARM) wk 0)))
-                    (step (funcall (ht/watchdogops-step wdt) st0 (ht/EvStart))))
-               (if (and (ht/drvstep-done step) (not (fx= (ht/dev-outcome-tag (ht/drvstep-out step)) 0)))
-                 (res/Err (ht/dev-outcome-token (ht/drvstep-out step)))
-                 (let* ((ws (ht/drvstate-words st0))
-                        (freq (if (fx>= (len ws) 3) (at ws 2) 0))
-                        (pend (make-wdtpending (WDT-OP-ARM) wk freq timeout-ms 0 0 0 0 seq)))
-                   (res/Ok (cons (powerbroker-with-pending (powerbroker-with-op-seq pb seq) pend) step))))))))
+    (let ((cfg (powerbroker-cfg pb)))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (res/Err "ERR_STALE"))
+            ((or (powerbroker-wdt-armed pb) (not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE)))
+                 (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0))
+                 (not (fx= (powerbroker-transition-state pb) (PWR-ST-IDLE))))
+             (res/Err "ERR_STATE"))
+            (t (match (wired-wdt pb reg)
+                 ((res/None) (res/Err "ERR_NOSYS"))
+                 ((res/Some wdt)
+                  (if (not (inr timeout-ms (ht/watchdogops-min-timeout-ms wdt) (ht/watchdogops-max-timeout-ms wdt)))
+                    (res/Err "ERR_ARG")
+                    (let* ((seq (fx+ (powerbroker-op-seq pb) 1)) (wk (ht/watchdogops-kind wdt))
+                           (bt (powerconfig-boot-id cfg)) (dev (powerconfig-wdt-dev-id cfg))
+                           (st0 (stamp-wdt-st (funcall (ht/watchdogops-arm-begin wdt) timeout-ms) seq
+                                              (wdt-op-key bt dev seq (WDT-OP-ARM) wk 0)))
+                           (step (funcall (ht/watchdogops-step wdt) st0 (ht/EvStart))))
+                      (if (and (ht/drvstep-done step) (not (fx= (ht/dev-outcome-tag (ht/drvstep-out step)) 0)))
+                        (res/Err (ht/dev-outcome-token (ht/drvstep-out step)))
+                        (let* ((ws (ht/drvstate-words st0))
+                               (freq (if (fx>= (len ws) 3) (at ws 2) 0))
+                               (pend (make-wdtpending (WDT-OP-ARM) bt dev wk freq timeout-ms 0 0 0 0 seq)))
+                          (res/Ok (cons (powerbroker-with-pending (powerbroker-with-op-seq pb seq) pend) step))))))))))))
 
-  ;; Confirm a pending watchdog arm: binds op-seq/phase/params, ALWAYS releases PetLock on matching completed fault/timeout, and credits conservative armed ms.
+  ;; Confirm a pending watchdog arm: binds boot/dev/op-seq/phase/params, releases PetLock on matching fault/timeout, and credits conservative armed ms.
   (def power-wdt-arm-confirm ((pb PowerBroker) (reg hc/HalReg) (step ht/DrvStep)) -> (pair PowerBroker ht/DevOutcome)
     (let* ((pend (powerbroker-pending pb)) (st (ht/drvstep-state step)) (ws (ht/drvstate-words st))
            (pb-clr (powerbroker-with-pending pb (no-pending))))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id (powerbroker-cfg pb))))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-            ((not (and (fx= (wdtpending-kind pend) (WDT-OP-ARM)) (ht/drvstep-done step)))
-             (cons pb (hc/hal-err 1 "ERR_STATE" 0)))
-            ((not (equal (ht/drvstate-bytes st) (pend-tag pend)))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id (powerbroker-cfg pb)))) (pb-err pb 1 "ERR_STALE"))
+            ((not (ht/drvstep-done step)) (pb-err pb 1 "ERR_STATE"))
+            ((not (equal (ht/drvstate-bytes st) (pend-key pend))) (pb-err pb 1 "ERR_STALE"))
+            ((not (fx= (wdtpending-kind pend) (WDT-OP-ARM))) (pb-err pb 1 "ERR_STATE"))
+            ((not (wired-wdt-matches-p pb reg pend)) (pb-err pb 1 "ERR_STALE"))
             ((or (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0))
                  (not (fx= (powerbroker-transition-state pb) (PWR-ST-IDLE))))
-             (cons pb-clr (hc/hal-err 1 "ERR_STALE" 0)))
-            ((not (fx= (ht/dev-outcome-tag (ht/drvstep-out step)) 0))
-             (cons pb-clr (ht/drvstep-out step)))
+             (pb-err pb-clr 1 "ERR_STALE"))
+            ((not (fx= (ht/dev-outcome-tag (ht/drvstep-out step)) 0)) (cons pb-clr (ht/drvstep-out step)))
             ((and (fx= (wdtpending-wdt-kind pend) 1)
                   (or (not (fx= (ht/drvstate-phase st) 12)) (fx< (len ws) 5)
                       (not (fx= (at ws 1) (wdtpending-timeout-ms pend)))
                       (not (fx= (at ws 3) (wdtpending-freq-hz pend)))
                       (not (fx= (at ws 4) (wdtpending-op-seq pend)))))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
+             (pb-err pb 1 "ERR_STALE"))
             (t (match (ht/dev-outcome-value (ht/drvstep-out step))
                  ((ht/DvBytes b)
                   (match (power-wcv-decode b)
-                    ((res/Err e) (cons pb-clr (hc/hal-err 3 e 0)))
+                    ((res/Err e) (pb-err pb-clr 3 e))
                     ((res/Ok pr)
-                     (if (not (wcv-nz-p (car pr) (cdr pr)))
-                       (cons pb-clr (hc/hal-err 3 "ERR_DEV_FAULT" 0))
+                     (if (not (wcv-nz-p (car pr) (cdr pr))) (pb-err pb-clr 3 "ERR_DEV_FAULT")
                        (let* ((eff-ms (if (and (fx= (wdtpending-wdt-kind pend) 1) (fx> (wdtpending-freq-hz pend) 0))
                                         (fx/ (fx* (at ws 2) 2000) (wdtpending-freq-hz pend))
                                         (wdtpending-timeout-ms pend)))
                               (pb1 (powerbroker-with-last-wcv-hi
                                      (powerbroker-with-last-wcv-lo
-                                       (powerbroker-with-wdt-armed-ms
-                                         (powerbroker-with-wdt-armed pb-clr t) eff-ms)
-                                       (car pr))
-                                     (cdr pr))))
+                                       (powerbroker-with-needs-immediate-reset
+                                         (powerbroker-with-wdt-armed-ms (powerbroker-with-wdt-armed pb-clr t) eff-ms) nil)
+                                       (car pr)) (cdr pr))))
                          (cons pb1 (hc/hal-ok (ht/DvInt eff-ms) 0)))))))
-                 (_ (cons pb-clr (hc/hal-err 3 "ERR_DEV_FAULT" 0))))))))
+                 (_ (pb-err pb-clr 3 "ERR_DEV_FAULT")))))))
+
+  ;; Bounded serialized abort of a pending watchdog op: requires exec-stopped = t, advances op-seq, clears pending, and forces immediate-reset path.
+  (def power-wdt-abort-pending ((pb PowerBroker) (reg hc/HalReg) (exec-stopped bool)) -> (pair PowerBroker ht/DevOutcome)
+    (let* ((pend (powerbroker-pending pb)) (pk (wdtpending-kind pend)))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id (powerbroker-cfg pb)))) (pb-err pb 1 "ERR_STALE"))
+            ((or (fx= pk (WDT-OP-NONE)) (not exec-stopped)) (pb-err pb 1 "ERR_STATE"))
+            (t (let* ((pb1 (powerbroker-with-needs-immediate-reset
+                             (powerbroker-with-op-seq (powerbroker-with-pending pb (no-pending)) (fx+ (powerbroker-op-seq pb) 1)) t))
+                      (pb2 (if (and (fx= pk (WDT-OP-FINAL-PET)) (fx= (powerbroker-transition-state pb) (PWR-ST-ADMITTED)))
+                             (powerbroker-with-commit-deadline-ms
+                               (powerbroker-with-final-pet-done
+                                 (powerbroker-with-transition-state pb1 (PWR-ST-FINAL-PET)) t)
+                               (hc/halreg-now-ms reg))
+                             pb1)))
+                 (cons pb2 (hc/hal-ok (ht/DvInt pk) 0)))))))
 
   ;; Record an actual current-generation os_init progress report during trial boot (distinct from boot handoff).
   (def power-trial-progress ((pb PowerBroker) (gen i64) (now-ms i64)) -> (res/Result PowerBroker str)
@@ -446,20 +467,15 @@
                        ((fx>= now-ms (fx+ (powerbroker-handoff-ms pb) (powerconfig-trial-deadline-ms cfg)))
                         (res/Err "ERR_DEV_TIMEOUT"))
                        (t (res/Ok (powerbroker-with-last-trial-progress-ms
-                                    (powerbroker-with-trial-progress-gen
-                                      (powerbroker-with-trial-progress-reported pb t) gen)
-                                    now-ms)))))))))
+                                    (powerbroker-with-trial-progress-gen (powerbroker-with-trial-progress-reported pb t) gen) now-ms)))))))))
 
   ;; True iff a real current-generation os_init trial progress report is fresh and strictly within trial_deadline_ms.
   (def power-trial-progress-ok-p ((pb PowerBroker) (now-ms i64)) -> bool
     (let ((cfg (powerbroker-cfg pb)) (cs (powerbroker-clients pb)))
-      (and (powerbroker-trial-pending pb) (powerbroker-trial-progress-reported pb) (natp now-ms)
-           (has cs (OS-INIT-DOM))
-           (let ((c (get cs (OS-INIT-DOM))))
-             (and (wdtclient-spawned c) (fx= (wdtclient-gen c) (powerbroker-trial-progress-gen pb))))
+      (and (powerbroker-trial-pending pb) (powerbroker-trial-progress-reported pb) (natp now-ms) (has cs (OS-INIT-DOM))
+           (let ((c (get cs (OS-INIT-DOM)))) (and (wdtclient-spawned c) (fx= (wdtclient-gen c) (powerbroker-trial-progress-gen pb))))
            (fx< now-ms (fx+ (powerbroker-handoff-ms pb) (powerconfig-trial-deadline-ms cfg)))
-           (acc/os-wdt-client-alive now-ms (powerbroker-last-trial-progress-ms pb)
-                                    (powerconfig-trial-period-ms cfg) 0))))
+           (acc/os-wdt-client-alive now-ms (powerbroker-last-trial-progress-ms pb) (powerconfig-trial-period-ms cfg) 0))))
 
   ;; True iff every manifest critical client has spawned, answered and is alive at now-ms.
   (def- all-crit-answered-p ((cs (map i64 WdtClient)) (ks (list i64)) (now-ms i64)) -> bool
@@ -467,21 +483,17 @@
       (let ((c (get cs (car ks))))
         (if (and (wdtclient-critical c)
                  (not (and (wdtclient-spawned c) (wdtclient-answered c) (power-client-alive-p c now-ms))))
-          nil
-          (all-crit-answered-p cs (cdr ks) now-ms)))))
+          nil (all-crit-answered-p cs (cdr ks) now-ms)))))
 
   ;; Confirm trial boot before trial_deadline_ms: requires health token, C2 for unrestricted PENDING slot, and all criticals answered.
-  (def power-trial-confirm ((pb PowerBroker) (health-token-ok bool) (c2-commit-ok bool) (now-ms i64))
-      -> (res/Result PowerBroker str)
+  (def power-trial-confirm ((pb PowerBroker) (health-token-ok bool) (c2-commit-ok bool) (now-ms i64)) -> (res/Result PowerBroker str)
     (let ((cfg (powerbroker-cfg pb)) (cs (powerbroker-clients pb)))
       (cond ((not (powerbroker-trial-pending pb)) (res/Err "ERR_STATE"))
             ((not (natp now-ms)) (res/Err "ERR_ARG"))
-            ((fx>= now-ms (fx+ (powerbroker-handoff-ms pb) (powerconfig-trial-deadline-ms cfg)))
-             (res/Err "ERR_DEV_TIMEOUT"))
+            ((fx>= now-ms (fx+ (powerbroker-handoff-ms pb) (powerconfig-trial-deadline-ms cfg))) (res/Err "ERR_DEV_TIMEOUT"))
             ((not health-token-ok) (res/Err "ERR_PERM"))
-            ((and (powerconfig-slot-pending cfg) (not (powerconfig-restricted-boot cfg)) (not c2-commit-ok))
-             (res/Err "ERR_STATE"))
-            ((or (not (has cs (OS-INIT-DOM))) (not (all-crit-answered-p cs (map-keys cs) now-ms)))
+            ((or (and (powerconfig-slot-pending cfg) (not (powerconfig-restricted-boot cfg)) (not c2-commit-ok))
+                 (not (has cs (OS-INIT-DOM))) (not (all-crit-answered-p cs (map-keys cs) now-ms)))
              (res/Err "ERR_STATE"))
             (t (res/Ok (powerbroker-with-trial-pending pb nil))))))
 
@@ -513,79 +525,76 @@
     (and (null (hc/halreg-installed reg))
          (groups-fenced-loop reg (map-keys (hc/halreg-groups reg)))))
 
-  ;; True iff step is a completed pet transducer step bound to pend's op-seq, tag and watchdog kind (phase 22 for SBSA).
+  ;; True iff step is a completed pet transducer step bound to pend's boot/dev/op-seq, key, kind and freq (phase 22 for SBSA).
   (def- pet-step-ok-p ((pend WdtPending) (step ht/DrvStep)) -> bool
     (let* ((st (ht/drvstep-state step)) (ws (ht/drvstate-words st)))
       (and (ht/drvstep-done step) (fx= (ht/dev-outcome-tag (ht/drvstep-out step)) 0)
-           (equal (ht/drvstate-bytes st) (pend-tag pend))
+           (equal (ht/drvstate-bytes st) (pend-key pend))
            (or (not (fx= (wdtpending-wdt-kind pend) 1))
-               (and (fx= (ht/drvstate-phase st) 22) (fx>= (len ws) 2) (fx= (at ws 1) (wdtpending-op-seq pend)))))))
+               (and (fx= (ht/drvstate-phase st) 22) (fx>= (len ws) 3)
+                    (fx= (at ws 1) (wdtpending-op-seq pend)) (fx= (at ws 2) (wdtpending-freq-hz pend)))))))
 
   ;; Extract verified 64-bit WCV (lo . hi) strictly greater than stored last-wcv from a completed pet transducer step.
   (def- step-new-wcv ((pb PowerBroker) (pend WdtPending) (step ht/DrvStep)) -> (res/Option (pair i64 i64))
-    (if (not (pet-step-ok-p pend step))
-      (res/None)
+    (if (not (pet-step-ok-p pend step)) (res/None)
       (match (ht/dev-outcome-value (ht/drvstep-out step))
         ((ht/DvBytes b)
          (match (power-wcv-decode b)
            ((res/Ok pr)
             (if (wcv-gt-p (car pr) (cdr pr) (powerbroker-last-wcv-lo pb) (powerbroker-last-wcv-hi pb))
-              (res/Some pr)
-              (res/None)))
+              (res/Some pr) (res/None)))
            (_ (res/None))))
         (_ (res/None)))))
 
-  ;; PetLock step 1: validate Root 19, live HalReg latch and kernel clock now-ms == halreg-now-ms, then bind pending pet.
-  (def power-periodic-pet-begin ((pb PowerBroker) (reg hc/HalReg) (wdt ht/WatchdogOps) (now-ms i64)
+  ;; PetLock step 1: validate Root 19, live HalReg latch, wired watchdog and now-ms == halreg-now-ms, then bind pending pet.
+  (def power-periodic-pet-begin ((pb PowerBroker) (reg hc/HalReg) (now-ms i64)
                                  (tick-seq i64) (powerd-alive bool) (wdt-quarantined bool))
       -> (pair PowerBroker (pair ht/DevOutcome (? ht/DrvStep)))
-    (let* ((cfg (powerbroker-cfg pb))
-           (k-now (hc/halreg-now-ms reg))
-           (cs (powerbroker-clients pb))
+    (let* ((cfg (powerbroker-cfg pb)) (k-now (hc/halreg-now-ms reg)) (cs (powerbroker-clients pb))
            (cnt (count-crit pb cs (map-keys cs) k-now 0 0))
            (tick-adv (if (and (natp tick-seq) (fx> tick-seq (powerbroker-last-tick-seq pb))) 1 0))
            (eff-pwrd (cond ((powerconfig-kernel-resident-powerd cfg) tick-adv) (powerd-alive 1) (t 0)))
            (tp (if (or (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0))) 1 0))
-           (wq (if wdt-quarantined 1 0))
-           (trp (if (powerbroker-trial-pending pb) 1 0))
+           (wq (if wdt-quarantined 1 0)) (trp (if (powerbroker-trial-pending pb) 1 0))
            (tprog (if (power-trial-progress-ok-p pb k-now) 1 0)))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (cons pb (cons (hc/hal-err 1 "ERR_STALE" 0) nil)))
-            ((not (and (natp now-ms) (fx= now-ms k-now) (hc/hal-watchdog-ok-p wdt)))
-             (cons pb (cons (hc/hal-err 1 "ERR_ARG" 0) nil)))
-            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE)))
-             (cons pb (cons (hc/hal-err 1 "ERR_STATE" 0) nil)))
-            ((fx<= (car cnt) 0) (cons pb (cons (hc/hal-err 1 "ERR_STATE" 0) nil)))
-            ((not (acc/os-wdt-pet-ok (car cnt) (cdr cnt) tick-adv eff-pwrd tp wq trp tprog))
-             (cons pb (cons (hc/hal-err 1 "ERR_STATE" 0) nil)))
-            (t (let* ((seq (fx+ (powerbroker-op-seq pb) 1)) (wk (ht/watchdogops-kind wdt))
-                      (st0 (stamp-wdt-st (funcall (ht/watchdogops-pet-begin wdt)) seq (wdt-op-tag seq (WDT-OP-PET) wk 0)))
-                      (step (funcall (ht/watchdogops-step wdt) st0 (ht/EvStart)))
-                      (pend (make-wdtpending (WDT-OP-PET) wk 0 0 k-now tick-seq 0 0 seq)))
-                 (cons (powerbroker-with-pending (powerbroker-with-op-seq pb seq) pend) (cons (hc/hal-ok (ht/DvNone) 0) step)))))))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (step-err pb "ERR_STALE"))
+            ((not (and (natp now-ms) (fx= now-ms k-now))) (step-err pb "ERR_ARG"))
+            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE))) (step-err pb "ERR_STATE"))
+            ((or (fx<= (car cnt) 0) (not (acc/os-wdt-pet-ok (car cnt) (cdr cnt) tick-adv eff-pwrd tp wq trp tprog)))
+             (step-err pb "ERR_STATE"))
+            (t (match (wired-wdt pb reg)
+                 ((res/None) (step-err pb "ERR_NOSYS"))
+                 ((res/Some wdt)
+                  (let* ((seq (fx+ (powerbroker-op-seq pb) 1)) (wk (ht/watchdogops-kind wdt))
+                         (bt (powerconfig-boot-id cfg)) (dev (powerconfig-wdt-dev-id cfg))
+                         (raw0 (funcall (ht/watchdogops-pet-begin wdt)))
+                         (freq (if (fx>= (len (ht/drvstate-words raw0)) 1) (at (ht/drvstate-words raw0) 0) 0))
+                         (st0 (stamp-wdt-st raw0 seq (wdt-op-key bt dev seq (WDT-OP-PET) wk 0)))
+                         (step (funcall (ht/watchdogops-step wdt) st0 (ht/EvStart)))
+                         (pend (make-wdtpending (WDT-OP-PET) bt dev wk freq 0 k-now tick-seq 0 0 seq)))
+                    (cons (powerbroker-with-pending (powerbroker-with-op-seq pb seq) pend) (cons (hc/hal-ok (ht/DvNone) 0) step)))))))))
 
-  ;; PetLock step 2: consume pending periodic pet once, validating op-seq/phase/WCV and crediting last-confirmed-pet-ms only on readback.
+  ;; PetLock step 2: consume pending periodic pet once, validating boot/dev/op-seq/phase/WCV and crediting last-confirmed-pet-ms only on readback.
   (def power-periodic-pet-complete ((pb PowerBroker) (reg hc/HalReg) (step ht/DrvStep))
       -> (pair PowerBroker ht/DevOutcome)
     (let* ((cfg (powerbroker-cfg pb)) (pend (powerbroker-pending pb))
            (pb-clr (powerbroker-with-pending pb (no-pending))))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-            ((not (and (fx= (wdtpending-kind pend) (WDT-OP-PET)) (ht/drvstep-done step)))
-             (cons pb (hc/hal-err 1 "ERR_STATE" 0)))
-            ((not (equal (ht/drvstate-bytes (ht/drvstep-state step)) (pend-tag pend)))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-            ((or (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0)))
-             (cons pb-clr (hc/hal-err 1 "ERR_STALE" 0)))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (pb-err pb 1 "ERR_STALE"))
+            ((not (ht/drvstep-done step)) (pb-err pb 1 "ERR_STATE"))
+            ((not (equal (ht/drvstate-bytes (ht/drvstep-state step)) (pend-key pend))) (pb-err pb 1 "ERR_STALE"))
+            ((not (fx= (wdtpending-kind pend) (WDT-OP-PET))) (pb-err pb 1 "ERR_STATE"))
+            ((or (not (wired-wdt-matches-p pb reg pend))
+                 (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0)))
+             (pb-err pb-clr 1 "ERR_STALE"))
             ((not (powerconfig-wdt-readback cfg))
              (if (pet-step-ok-p pend step)
                (let ((pb1 (powerbroker-with-pet-count
                             (powerbroker-with-last-tick-seq pb-clr (wdtpending-tick-seq pend))
                             (fx+ (powerbroker-pet-count pb) 1))))
                  (cons pb1 (hc/hal-ok (ht/DvInt (powerbroker-pet-count pb1)) 0)))
-               (cons pb-clr (hc/hal-err 3 "ERR_DEV_FAULT" 0))))
+               (pb-err pb-clr 3 "ERR_DEV_FAULT")))
             (t (match (step-new-wcv pb pend step)
-                 ((res/None) (cons pb-clr (hc/hal-err 3 "ERR_DEV_FAULT" 0)))
+                 ((res/None) (pb-err pb-clr 3 "ERR_DEV_FAULT"))
                  ((res/Some pr)
                   (let ((pb1 (record-pet-wcv (powerbroker-with-last-tick-seq pb-clr (wdtpending-tick-seq pend))
                                              (wdtpending-now-ms pend) pr)))
@@ -596,108 +605,99 @@
     (let* ((cfg (powerbroker-cfg pb))
            (tp (if (or (fx> (powerbroker-transition-req pb) 0) (not (fx= (hc/halreg-power-latch reg) 0))) 1 0))
            (rid (poweradmitreq-req-id req)))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_STALE" 0) nil))
-            ((not (idp rid)) (make-powerres pb reg (hc/hal-err 1 "ERR_ARG" 0) nil))
-            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (pwr-err pb reg "ERR_STALE"))
+            ((not (idp rid)) (pwr-err pb reg "ERR_ARG"))
+            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE))) (pwr-err pb reg "ERR_STATE"))
             ((or (fx= (poweradmitreq-oneshot-required req) 1) (not (fx= (poweradmitreq-caller-dom req) 1)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_ONESHOT" 0) nil))
+             (pwr-err pb reg "ERR_ONESHOT"))
             ((not (acc/os-power-admit-ok (poweradmitreq-cap-active req) (poweradmitreq-cap-owner req)
                                          (poweradmitreq-caller-dom req) (poweradmitreq-cap-gen req)
                                          (poweradmitreq-caller-gen req) (poweradmitreq-cap-boot req)
                                          (powerconfig-boot-id cfg) (poweradmitreq-kind req)
                                          (poweradmitreq-kind-mask req) (poweradmitreq-oneshot-required req)
                                          (poweradmitreq-cap-oneshot req) (poweradmitreq-binding-ok req) tp))
-             (make-powerres pb reg (hc/hal-err 1 (if (fx= tp 1) "ERR_STATE" "ERR_RIGHTS") 0) nil))
+             (pwr-err pb reg (if (fx= tp 1) "ERR_STATE" "ERR_RIGHTS")))
             (t (let ((lr (hc/hal-power-latch reg rid)))
-                 (if (not (hc/halres-ok lr))
-                   (make-powerres pb reg (hc/hal-err 1 (hc/halres-code lr) 0) nil)
+                 (if (not (hc/halres-ok lr)) (pwr-err pb reg (hc/halres-code lr))
                    (make-powerres (admit-pb pb rid (poweradmitreq-kind req) nil 0)
                                   (hc/halres-reg lr) (hc/hal-ok (ht/DvInt rid) 0) nil)))))))
 
-  ;; Latch owner's single post-latch final pet step 1 under PetLock, bound to os_hal_core's live ticket and kernel clock halreg-now-ms.
-  (def power-final-pet-begin ((pb PowerBroker) (reg hc/HalReg) (wdt ht/WatchdogOps) (req-id i64)
+  ;; Latch owner's single post-latch final pet step 1 under PetLock, bound to HalReg's wired watchdog, live ticket and kernel clock.
+  (def power-final-pet-begin ((pb PowerBroker) (reg hc/HalReg) (req-id i64)
                               (now-ms i64) (worst-fence-ms i64))
       -> (pair PowerBroker (pair ht/DevOutcome (? ht/DrvStep)))
     (let ((cfg (powerbroker-cfg pb)) (k-now (hc/halreg-now-ms reg)))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (cons pb (cons (hc/hal-err 1 "ERR_STALE" 0) nil)))
-            ((not (and (idp req-id) (natp now-ms) (fx= now-ms k-now) (natp worst-fence-ms) (hc/hal-watchdog-ok-p wdt)))
-             (cons pb (cons (hc/hal-err 1 "ERR_ARG" 0) nil)))
-            ((or (not (fx= (hc/halreg-power-latch reg) req-id))
-                 (not (fx= (powerbroker-transition-req pb) req-id))
-                 (not (fx= (powerbroker-transition-state pb) (PWR-ST-ADMITTED)))
-                 (powerbroker-final-pet-done pb))
-             (cons pb (cons (hc/hal-err 1 "ERR_STALE" 0) nil)))
-            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE)))
-             (cons pb (cons (hc/hal-err 1 "ERR_STATE" 0) nil)))
-            (t (let* ((seq (fx+ (powerbroker-op-seq pb) 1)) (wk (ht/watchdogops-kind wdt))
-                      (st0 (stamp-wdt-st (funcall (ht/watchdogops-pet-begin wdt)) seq (wdt-op-tag seq (WDT-OP-FINAL-PET) wk req-id)))
-                      (step (funcall (ht/watchdogops-step wdt) st0 (ht/EvStart)))
-                      (pend (make-wdtpending (WDT-OP-FINAL-PET) wk 0 0 k-now 0 req-id worst-fence-ms seq)))
-                 (cons (powerbroker-with-pending (powerbroker-with-op-seq pb seq) pend) (cons (hc/hal-ok (ht/DvNone) 0) step)))))))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (step-err pb "ERR_STALE"))
+            ((not (and (idp req-id) (natp now-ms) (fx= now-ms k-now) (natp worst-fence-ms))) (step-err pb "ERR_ARG"))
+            ((or (not (fx= (hc/halreg-power-latch reg) req-id)) (not (fx= (powerbroker-transition-req pb) req-id))
+                 (not (fx= (powerbroker-transition-state pb) (PWR-ST-ADMITTED))) (powerbroker-final-pet-done pb))
+             (step-err pb "ERR_STALE"))
+            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE))) (step-err pb "ERR_STATE"))
+            (t (match (wired-wdt pb reg)
+                 ((res/None) (step-err pb "ERR_NOSYS"))
+                 ((res/Some wdt)
+                  (let* ((seq (fx+ (powerbroker-op-seq pb) 1)) (wk (ht/watchdogops-kind wdt))
+                         (bt (powerconfig-boot-id cfg)) (dev (powerconfig-wdt-dev-id cfg))
+                         (raw0 (funcall (ht/watchdogops-pet-begin wdt)))
+                         (freq (if (fx>= (len (ht/drvstate-words raw0)) 1) (at (ht/drvstate-words raw0) 0) 0))
+                         (st0 (stamp-wdt-st raw0 seq (wdt-op-key bt dev seq (WDT-OP-FINAL-PET) wk req-id)))
+                         (step (funcall (ht/watchdogops-step wdt) st0 (ht/EvStart)))
+                         (pend (make-wdtpending (WDT-OP-FINAL-PET) bt dev wk freq 0 k-now 0 req-id worst-fence-ms seq)))
+                    (cons (powerbroker-with-pending (powerbroker-with-op-seq pb seq) pend) (cons (hc/hal-ok (ht/DvNone) 0) step)))))))))
 
-  ;; Final pet step 2: verifies op-seq/phase + WCV > prev-wcv (or sets unknown expiry -> qualified reset fallback) and stores commit-deadline-ms.
-  (def power-final-pet-complete ((pb PowerBroker) (reg hc/HalReg) (step ht/DrvStep))
+  ;; Final pet step 2: verifies boot/dev/op-seq/phase + conservative (WCV - now-cnt) remaining ms > worst-fence-ms; else sets immediate-reset.
+  (def power-final-pet-complete ((pb PowerBroker) (reg hc/HalReg) (step ht/DrvStep) (now-cnt-lo i64) (now-cnt-hi i64))
       -> (pair PowerBroker ht/DevOutcome)
     (let* ((cfg (powerbroker-cfg pb)) (pend (powerbroker-pending pb))
            (rid (wdtpending-req-id pend)) (now-ms (wdtpending-now-ms pend))
            (wf-ms (wdtpending-worst-fence-ms pend))
            (pb-clr (powerbroker-with-pending pb (no-pending))))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-            ((not (and (fx= (wdtpending-kind pend) (WDT-OP-FINAL-PET)) (ht/drvstep-done step)))
-             (cons pb (hc/hal-err 1 "ERR_STATE" 0)))
-            ((not (equal (ht/drvstate-bytes (ht/drvstep-state step)) (pend-tag pend)))
-             (cons pb (hc/hal-err 1 "ERR_STALE" 0)))
-            ((or (not (fx= (hc/halreg-power-latch reg) rid))
-                 (not (fx= (powerbroker-transition-req pb) rid))
-                 (not (fx= (powerbroker-transition-state pb) (PWR-ST-ADMITTED))))
-             (cons pb-clr (hc/hal-err 1 "ERR_STALE" 0)))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (pb-err pb 1 "ERR_STALE"))
+            ((not (and (inr now-cnt-lo 0 4294967295) (inr now-cnt-hi 0 4294967295))) (pb-err pb 1 "ERR_ARG"))
+            ((not (ht/drvstep-done step)) (pb-err pb 1 "ERR_STATE"))
+            ((not (equal (ht/drvstate-bytes (ht/drvstep-state step)) (pend-key pend))) (pb-err pb 1 "ERR_STALE"))
+            ((not (fx= (wdtpending-kind pend) (WDT-OP-FINAL-PET))) (pb-err pb 1 "ERR_STATE"))
+            ((or (not (wired-wdt-matches-p pb reg pend)) (not (fx= (hc/halreg-power-latch reg) rid))
+                 (not (fx= (powerbroker-transition-req pb) rid)) (not (fx= (powerbroker-transition-state pb) (PWR-ST-ADMITTED))))
+             (pb-err pb-clr 1 "ERR_STALE"))
             (t (let* ((wcv-opt (if (powerconfig-wdt-readback cfg) (step-new-wcv pb pend step) (res/None)))
-                      (confirmed (res/some-p wcv-opt))
-                      (lpet (if confirmed now-ms (powerbroker-last-confirmed-pet-ms pb)))
-                      (budget (if confirmed (fx- (powerbroker-wdt-armed-ms pb) wf-ms) -1))
+                      (rem-ms (match wcv-opt
+                                ((res/Some pr)
+                                 (wcv-rem-ms (car pr) (cdr pr) now-cnt-lo now-cnt-hi (wdtpending-freq-hz pend) (powerbroker-wdt-armed-ms pb)))
+                                ((res/None) 0)))
+                      (confirmed (and (res/some-p wcv-opt) (fx> rem-ms 0)))
+                      (lpet (if (res/some-p wcv-opt) now-ms (powerbroker-last-confirmed-pet-ms pb)))
+                      (budget (if confirmed (fx- rem-ms wf-ms) -1))
                       (imm (or (not confirmed) (fx<= budget 0)))
                       (dl (if imm now-ms (fx+ now-ms budget)))
                       (pb1 (powerbroker-with-commit-deadline-ms
                              (powerbroker-with-needs-immediate-reset
-                               (powerbroker-with-final-pet-done
-                                 (powerbroker-with-transition-state pb-clr (PWR-ST-FINAL-PET))
-                                 t)
-                               imm)
-                             dl))
+                               (powerbroker-with-final-pet-done (powerbroker-with-transition-state pb-clr (PWR-ST-FINAL-PET)) t)
+                               imm) dl))
                       (pb2 (match wcv-opt ((res/Some pr) (record-pet-wcv pb1 lpet pr)) ((res/None) pb1))))
                  (if imm
                    (cons pb2 (hc/hal-err 3 "ERR_DEV_TIMEOUT" (if confirmed budget -1)))
                    (cons pb2 (hc/hal-ok (ht/DvInt budget) 0))))))))
 
-  ;; True iff PlatformOps plat provides at least one action method for power transition kind.
-
-  ;; Initialize broker transition fields on fresh admission or kernel-reset latch.
+  ;; Initialize broker transition fields on fresh admission or kernel-reset latch, preserving any prior needs-immediate-reset.
   (def- admit-pb ((pb PowerBroker) (rid i64) (kind i64) (forced bool) (reason i64)) -> PowerBroker
     (powerbroker-with-commit-deadline-ms
       (powerbroker-with-reset-reason
         (powerbroker-with-kernel-forced
-          (powerbroker-with-needs-immediate-reset
-            (powerbroker-with-final-pet-done
-              (powerbroker-with-transition-state
-                (powerbroker-with-transition-kind (powerbroker-with-transition-req pb rid) kind)
-                (PWR-ST-ADMITTED))
-              nil)
+          (powerbroker-with-final-pet-done
+            (powerbroker-with-transition-state
+              (powerbroker-with-transition-kind (powerbroker-with-transition-req pb rid) kind) (PWR-ST-ADMITTED))
             nil)
-          forced)
-        reason)
-      0))
+          forced) reason) 0))
 
   ;; Record a confirmed watchdog pet's monotonic timestamp, count increment and 64-bit WCV pair.
   (def- record-pet-wcv ((pb PowerBroker) (lpet i64) (pr (pair i64 i64))) -> PowerBroker
     (powerbroker-with-last-wcv-hi
       (powerbroker-with-last-wcv-lo
         (powerbroker-with-pet-count (powerbroker-with-last-confirmed-pet-ms pb lpet) (fx+ (powerbroker-pet-count pb) 1))
-        (car pr))
-      (cdr pr)))
+        (car pr)) (cdr pr)))
+
+  ;; True iff PlatformOps plat provides at least one action method for power transition kind.
   (def- plat-supports-kind-p ((plat ht/PlatformOps) (kind i64)) -> bool
     (cond ((fx= kind (PWR-REBOOT)) (not (fx= (ht/platformops-reset-methods plat) 0)))
           ((fx= kind (PWR-POWEROFF))
@@ -712,61 +712,54 @@
            (eff-kind (if (and (fx= force 1) (or imm (not fenced))) (PWR-REBOOT) kind))
            (st (powerbroker-transition-state pb)) (dl-ms (powerbroker-commit-deadline-ms pb))
            (dl-passed (if (or imm (and (fx> dl-ms 0) (fx>= (hc/halreg-now-ms reg) dl-ms))) 1 0)))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_STALE" 0) nil))
-            ((not (and (idp req-id) (idp plat-dev)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_ARG" 0) nil))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (pwr-err pb reg "ERR_STALE"))
+            ((not (and (idp req-id) (idp plat-dev))) (pwr-err pb reg "ERR_ARG"))
             (t (match (hc/hal-platform-of reg plat-dev)
-                 ((res/None) (make-powerres pb reg (hc/hal-err 1 "ERR_NOSYS" 0) nil))
+                 ((res/None) (pwr-err pb reg "ERR_NOSYS"))
                  ((res/Some plat)
                   (cond ((or (not (hc/hal-platform-ok-p plat)) (not (plat-supports-kind-p plat eff-kind)))
-                         (make-powerres pb reg (hc/hal-err 1 "ERR_NOSYS" 0) nil))
+                         (pwr-err pb reg "ERR_NOSYS"))
                         ((or (not (fx= (powerbroker-transition-req pb) req-id))
-                             (not (fx= (hc/halreg-power-latch reg) req-id))
-                             (fx= st (PWR-ST-COMMITTED)))
-                         (make-powerres pb reg (hc/hal-err 1 "ERR_STALE" 0) nil))
+                             (not (fx= (hc/halreg-power-latch reg) req-id)) (fx= st (PWR-ST-COMMITTED)))
+                         (pwr-err pb reg "ERR_STALE"))
                         ((or (not (fx= st (PWR-ST-FINAL-PET))) (not (powerbroker-final-pet-done pb)))
-                         (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil))
-                        ((and (fx= force 0) (or imm (not fenced)))
-                         (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil))
+                         (pwr-err pb reg "ERR_STATE"))
+                        ((and (fx= force 0) (or imm (not fenced))) (pwr-err pb reg "ERR_STATE"))
                         ((and (fx= force 1)
                               (or (not (or (powerbroker-kernel-forced pb) imm (and (fx> dl-ms 0) (fx= dl-passed 1))))
-                                  (not (fx= caller-dom 1))
-                                  (not (fx= dl-passed 1))
+                                  (not (fx= caller-dom 1)) (not (fx= dl-passed 1))
                                   (and (not fenced) (not (ht/platformops-dma-reset-qualified plat)))))
-                         (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil))
+                         (pwr-err pb reg "ERR_STATE"))
                         ((not (acc/os-power-commit-ok eff-kind fs-q devs-q net-q force caller-dom dl-passed))
-                         (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil))
+                         (pwr-err pb reg "ERR_STATE"))
                         (t (make-powerres (powerbroker-with-transition-state pb (PWR-ST-COMMITTED))
                                           reg (hc/hal-ok (ht/DvInt eff-kind) 0) nil)))))))))
 
-  ;; Consent-free kernel-internal reset (SPINE-9(q)): refuses while PetLock is held; takeover preserves any completed post-latch final pet and deadline (at most one final pet per latch).
+  ;; Consent-free kernel-internal reset (SPINE-9(q)): refuses while PetLock is held; proceeds directly to immediate reset if watchdog was aborted.
   (def power-kernel-reset ((pb PowerBroker) (reg hc/HalReg) (reason i64)) -> PowerRes
     (let ((cfg (powerbroker-cfg pb)) (cur-latch (hc/halreg-power-latch reg))
           (cur-req (powerbroker-transition-req pb)) (st (powerbroker-transition-state pb)))
-      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_STALE" 0) nil))
-            ((not (inr reason (RST-REASON-C2-REBOOT) (RST-REASON-PANIC)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_ARG" 0) nil))
-            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE)))
-             (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil))
+      (cond ((not (fx= (hc/halreg-boot reg) (powerconfig-boot-id cfg))) (pwr-err pb reg "ERR_STALE"))
+            ((not (inr reason (RST-REASON-C2-REBOOT) (RST-REASON-PANIC))) (pwr-err pb reg "ERR_ARG"))
+            ((not (fx= (wdtpending-kind (powerbroker-pending pb)) (WDT-OP-NONE))) (pwr-err pb reg "ERR_STATE"))
             ((and (fx= cur-latch 0) (fx= cur-req 0))
              (let ((rid (fx+ (hc/halreg-seq reg) 1)))
-               (if (not (idp rid))
-                 (make-powerres pb reg (hc/hal-err 1 "ERR_LIMIT" 0) nil)
+               (if (not (idp rid)) (pwr-err pb reg "ERR_LIMIT")
                  (let ((lr (hc/hal-power-latch reg rid)))
-                   (if (not (hc/halres-ok lr))
-                     (make-powerres pb reg (hc/hal-err 1 (hc/halres-code lr) 0) nil)
-                     (make-powerres (admit-pb pb rid (PWR-REBOOT) t reason)
-                                    (hc/halres-reg lr) (hc/hal-ok (ht/DvInt rid) reason) nil))))))
+                   (if (not (hc/halres-ok lr)) (pwr-err pb reg (hc/halres-code lr))
+                     (let* ((pb0 (admit-pb pb rid (PWR-REBOOT) t reason))
+                            (pb1 (if (powerbroker-needs-immediate-reset pb)
+                                   (powerbroker-with-commit-deadline-ms
+                                     (powerbroker-with-final-pet-done
+                                       (powerbroker-with-transition-state pb0 (PWR-ST-FINAL-PET)) t)
+                                     (hc/halreg-now-ms reg))
+                                   pb0)))
+                       (make-powerres pb1 (hc/halres-reg lr) (hc/hal-ok (ht/DvInt rid) reason) nil)))))))
             ((and (fx> cur-latch 0) (fx= cur-req cur-latch) (not (fx= st (PWR-ST-COMMITTED))))
              (let ((pb1 (powerbroker-with-reset-reason
-                          (powerbroker-with-kernel-forced
-                            (powerbroker-with-transition-kind pb (PWR-REBOOT))
-                            t)
-                          reason)))
+                          (powerbroker-with-kernel-forced (powerbroker-with-transition-kind pb (PWR-REBOOT)) t) reason)))
                (make-powerres pb1 reg (hc/hal-ok (ht/DvInt cur-latch) reason) nil)))
-            (t (make-powerres pb reg (hc/hal-err 1 "ERR_STATE" 0) nil)))))
+            (t (pwr-err pb reg "ERR_STATE")))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Pure WatchdogOps (SBSA) and PlatformOps (PSCI, x86-64) transducers
@@ -819,34 +812,28 @@
                     (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 0))
                     (ht/drv-finish (ht/drvstate-with-phase st 12) (hc/hal-ok (ht/DvBytes (power-wcv-encode wlo lo)) 0)))))
                ((and (fx= ph 20) (fx= tg 3))
-                (let ((seq (if (fx>= (len ws) 1) (at ws 0) 0)))
-                  (ht/drv-continue (ht/make-drvstate 21 (vec lo seq) bf) nil)))
+                (let ((freq (if (fx>= (len ws) 1) (at ws 0) 0))
+                      (seq (if (fx>= (len ws) 2) (at ws 1) 0)))
+                  (ht/drv-continue (ht/make-drvstate 21 (vec lo seq freq) bf) nil)))
                ((and (fx= ph 21) (fx= tg 4))
                 (let ((wlo (at ws 0)))
                   (if (not (wcv-nz-p wlo lo))
                     (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 0))
                     (ht/drv-finish (ht/drvstate-with-phase st 22) (hc/hal-ok (ht/DvBytes (power-wcv-encode wlo lo)) 0)))))
                ((and (fx= ph 30) (fx= tg 5))
-                (if (not (fx= (fxand lo 1) 1))
-                  (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" lo))
+                (if (not (fx= (fxand lo 1) 1)) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" lo))
                   (ht/drv-continue (ht/drvstate-with-phase st 31)
-                                   (list (ht/MmioRd 0 (SBSA-WCV-LO) 4 6)
-                                         (ht/MmioRd 0 (SBSA-WCV-HI) 4 7)))))
-               ((and (fx= ph 31) (fx= tg 6))
-                (ht/drv-continue (ht/make-drvstate 32 (vec lo) bf) nil))
+                                   (list (ht/MmioRd 0 (SBSA-WCV-LO) 4 6) (ht/MmioRd 0 (SBSA-WCV-HI) 4 7)))))
+               ((and (fx= ph 31) (fx= tg 6)) (ht/drv-continue (ht/make-drvstate 32 (vec lo) bf) nil))
                ((and (fx= ph 32) (fx= tg 7))
                 (ht/drv-finish (ht/drvstate-with-phase st 33) (hc/hal-ok (ht/DvBytes (power-wcv-encode (at ws 0) lo)) 0)))
                (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
         ((ht/EvComplete _ status)
-         (if (not (fx= status 0))
-           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" status))
-           (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))
+         (ht/drv-finish st (if (not (fx= status 0)) (hc/hal-err 3 "ERR_DEV_FAULT" status) (hc/hal-err 1 "ERR_STATE" 0))))
         ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 0)))
         ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))))
 
-  ;; Start state for SBSA pet (refresh frame WRR + two 32-bit WCV reads).
-  (def- sbsa-pet-begin () -> ht/DrvState (ht/make-drvstate 2 (vec) ""))
   ;; Start state for SBSA readback (WCS enable check + two 32-bit WCV reads).
   (def- sbsa-readback-begin () -> ht/DrvState (ht/make-drvstate 3 (vec) ""))
 
@@ -859,22 +846,17 @@
       (res/Ok (ht/make-watchdogops 1 min-ms max-ms t
                                    (lambda ((to i64)) -> ht/DrvState
                                      (ht/make-drvstate 1 (vec to (ms-to-wor-ticks to cntfrq-hz) cntfrq-hz) ""))
-                                   sbsa-pet-begin sbsa-readback-begin sbsa-wdt-step))))
+                                   (lambda () -> ht/DrvState (ht/make-drvstate 2 (vec cntfrq-hz) ""))
+                                   sbsa-readback-begin sbsa-wdt-step))))
 
   ;; AArch64 PSCI platform transducer: SYSTEM_RESET and SYSTEM_OFF never return on success (any return is a fault); CPU_ON returns 0 on success.
   (def- psci-plat-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
       (match ev
         ((ht/EvStart)
-         (cond ((fx= ph 1)
-                (ht/drv-continue (ht/drvstate-with-phase st 10)
-                                 (list (ht/FwCall (at ws 0) 2214592521 0 0 0 1))))
-               ((fx= ph 2)
-                (ht/drv-continue (ht/drvstate-with-phase st 20)
-                                 (list (ht/FwCall (at ws 0) 2214592520 0 0 0 2))))
-               ((fx= ph 3)
-                (ht/drv-continue (ht/drvstate-with-phase st 30)
-                                 (list (ht/FwCall (at ws 0) 3288334339 (at ws 1) (at ws 2) 0 3))))
+         (cond ((fx= ph 1) (ht/drv-continue (ht/drvstate-with-phase st 10) (list (ht/FwCall (at ws 0) 2214592521 0 0 0 1))))
+               ((fx= ph 2) (ht/drv-continue (ht/drvstate-with-phase st 20) (list (ht/FwCall (at ws 0) 2214592520 0 0 0 2))))
+               ((fx= ph 3) (ht/drv-continue (ht/drvstate-with-phase st 30) (list (ht/FwCall (at ws 0) 3288334339 (at ws 1) (at ws 2) 0 3))))
                (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
         ((ht/EvRead tg lo _hi)
          (cond ((or (and (fx= ph 10) (fx= tg 1)) (and (fx= ph 20) (fx= tg 2)))
@@ -929,6 +911,12 @@
           (started (ht/drv-finish (ht/drvstate-with-phase st 98) (hc/hal-err 3 "ERR_DEV_FAULT" 0)))
           (t (ht/drv-finish st (hc/hal-err 1 "ERR_NOSYS" 0)))))
 
+  ;; Advance x86-64 reset or power-off fallback chain on settle completion, timeout, or fault.
+  (def- x64-fallback ((st ht/DrvState) (ws (vec i64)) (ph i64) (err ht/DevOutcome)) -> ht/DrvStep
+    (cond ((or (fx= ph 10) (fx= ph 11)) (x64-next-reset st (at ws 0) (at ws 1) (at ws 2) (at ws 3) t))
+          ((inr ph 20 24) (x64-next-off st (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) t))
+          (t (ht/drv-finish st err))))
+
   ;; x86-64 platform transducer: performs masked RMW for SLEEP_CONTROL/PM1_CNT (preserving SCI_EN) and waits 1 s DelayUs settle after EvComplete(0).
   (def- x64-plat-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
@@ -954,28 +942,22 @@
         ((ht/EvComplete _ status)
          (cond ((and (fx= ph 10) (fx= status 0)) (ht/drv-continue (ht/drvstate-with-phase st 11) (list (ht/DelayUs 1000000))))
                ((and (fx= ph 20) (fx= status 0)) (ht/drv-continue (ht/drvstate-with-phase st 21) (list (ht/DelayUs 1000000))))
-               ((or (fx= ph 10) (fx= ph 11)) (x64-next-reset st (at ws 0) (at ws 1) (at ws 2) (at ws 3) t))
-               ((inr ph 20 24) (x64-next-off st (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) t))
-               (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
-        ((ht/EvTimeout _)
-         (cond ((or (fx= ph 10) (fx= ph 11)) (x64-next-reset st (at ws 0) (at ws 1) (at ws 2) (at ws 3) t))
-               ((inr ph 20 24) (x64-next-off st (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) t))
-               (t (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 0)))))
-        ((ht/EvFault c)
-         (cond ((or (fx= ph 10) (fx= ph 11)) (x64-next-reset st (at ws 0) (at ws 1) (at ws 2) (at ws 3) t))
-               ((inr ph 20 24) (x64-next-off st (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) t))
-               (t (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))))
+               (t (x64-fallback st ws ph (hc/hal-err 1 "ERR_STATE" 0)))))
+        ((ht/EvTimeout _) (x64-fallback st ws ph (hc/hal-err 3 "ERR_DEV_TIMEOUT" 0)))
+        ((ht/EvFault c) (x64-fallback st ws ph (hc/hal-err 3 "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))))
 
   ;; x86-64 CPU_ON start state (INIT/SIPI handled by platform layer).
   (def- x64-cpu-on-begin ((mpidr i64) (entry i64)) -> ht/DrvState
     (ht/make-drvstate 3 (vec mpidr entry) ""))
 
-  ;; Build a validated x86-64 PlatformOps record with explicit FADT GAS access width (1/2/4/8) and byte-aligned bit offset.
+  ;; Build a validated x86-64 PlatformOps record with explicit FADT GAS access width (1/2/4/8), byte-aligned bit offset, and explicit CF9 board qualification.
   (def power-plat-x64-ops-gas ((reset-methods i64) (off-methods i64) (slp-typa i64) (slp-typb i64)
-                               (fadt-reset-val i64) (fadt-width i64) (fadt-bit-off i64) (dma-qual bool) (cpus i64))
+                               (fadt-reset-val i64) (fadt-width i64) (fadt-bit-off i64)
+                               (cf9-literal-qualified bool) (dma-qual bool) (cpus i64))
       -> (res/Result ht/PlatformOps str)
     (if (not (and (inr reset-methods 0 31) (fx= (fxand reset-methods 1) 0)
+                  (or (fx= (fxand reset-methods 4) 0) cf9-literal-qualified)
                   (inr off-methods 0 15) (fx= (fxand off-methods 1) 0)
                   (inr slp-typa -1 7) (inr slp-typb -1 7)
                   (or (fx= (fxand off-methods 6) 0) (fx>= slp-typa 0))
@@ -992,7 +974,8 @@
                                      (ht/make-drvstate 2 (vec off-methods slp-typa slp-typb reset-methods fadt-reset-val fadt-width fadt-bit-off r) ""))
                                    x64-cpu-on-begin x64-plat-step))))
 
-  ;; Build a validated x86-64 PlatformOps record with 1-byte FADT reset register at bit offset 0.
+  ;; Build a validated x86-64 PlatformOps record with 1-byte FADT reset register at bit offset 0 and explicit CF9 board qualification.
   (def power-plat-x64-ops ((reset-methods i64) (off-methods i64) (slp-typa i64) (slp-typb i64)
-                           (fadt-reset-val i64) (dma-qual bool) (cpus i64)) -> (res/Result ht/PlatformOps str)
-    (power-plat-x64-ops-gas reset-methods off-methods slp-typa slp-typb fadt-reset-val 1 0 dma-qual cpus)))
+                           (fadt-reset-val i64) (cf9-literal-qualified bool) (dma-qual bool) (cpus i64))
+      -> (res/Result ht/PlatformOps str)
+    (power-plat-x64-ops-gas reset-methods off-methods slp-typa slp-typb fadt-reset-val 1 0 cf9-literal-qualified dma-qual cpus)))
