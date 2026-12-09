@@ -649,17 +649,24 @@
 (def- w4-emit-rle258 ((w Bw) (k i64)) -> Bw
   (if (fx<= k 0) w (w4-emit-rle258 (bcode (bput (bcode w 1022 10) 31 5) 0 1) (fx- k 1))))
 
-;; Builds a dynamic stream whose final 15-bit secondary literal starts at bit offset pad-bits (0 or 1 mod 8),
-;; followed by a 7-byte trailing empty/2-byte stored block to exercise the lim-bits and lim-bits + 1 handoff.
+;; Builds a dynamic stream whose 15-bit secondary literal 'A' (32766) starts at EXACT bit offset:
+;;   pad-bits=0 -> bp == lim-bits == (n - 7) * 8 (byte-aligned, 56 bits = 7 bytes remain to EOF)
+;;   pad-bits=1 -> bp == lim-bits + 1 == (n - 7) * 8 + 1 (55 bits remain to EOF -> hands off via exit-inf-slow).
+;; Layout from bp: 15b lit 'A' + 1b EOB + 3b final stored header (BFINAL=1, BTYPE=0) + (5 - pad-bits) align bits + 4B 0000ffff.
 (def- w4-build-cursor-case ((ll (list i64)) (dl (list i64)) (pad-bits i64)) -> str
-  (let* ((wf0 (bput (bput (bw0) 0 1) 1 2))
-         (wf1 (if (fx= pad-bits 1) (bcode (fx-lit wf0 144) 0 7) (bcode (fx-lit wf0 0) 0 7)))
-         (wd0 (dyn-head-ex wf1 nil ll dl))
-         (wd1 (bcode (bcode wd0 32766 15) 0 1))
-         (wf-fin (bput (bput wd1 1 1) 0 2))
-         (pad-z (fxand (fx- 8 (bw-n wf-fin)) 7))
-         (w-al (bput wf-fin 0 pad-z)))
-    (cat (bdone w-al) (unhex "0200fdff7879"))))
+  (let* (;; Dynamic header bit length for ll(286) + dl(30): 3 + 5 + 5 + 4 + 57 + 316*4 = 1338 bits (1338 % 8 == 2).
+         ;; Non-final fixed block: 3b hdr + 4x 9b lit(144) + 7b EOB = 46b -> 46+1338 = 1384 == (180-7)*8 == lim-bits;
+         ;; with 5x 9b lit(144) = 55b -> 55+1338 = 1393 == (181-7)*8 + 1 == lim-bits + 1.
+         (wf0 (bput (bput (bw0) 0 1) 1 2))
+         (wf1 (fx-lit (fx-lit (fx-lit (fx-lit wf0 144) 144) 144) 144))
+         (wf2 (if (fx= pad-bits 1) (fx-lit wf1 144) wf1))
+         (wf3 (bcode wf2 0 7))
+         (wd1 (dyn-head-ex wf3 nil ll dl))
+         ;; At this point (bw-n wd1) == pad-bits EXACTLY! Emit 15b 'A' + 1b EOB + 3b final stored hdr + align + 4B 0000ffff!
+         (wd2 (bcode (bcode wd1 32766 15) 0 1))
+         (wf-fin (bput (bput wd2 1 1) 0 2))
+         (w-al (bput wf-fin 0 (fxand (fx- 8 (bw-n wf-fin)) 7))))
+    (cat (bdone w-al) (unhex "0000ffff"))))
 
 ;; Wave 4A regression suite covering R2/R3 checksums (empty, negative, non-canonical, streaming), FHCRC at h==0 and h>0,
 ;; 10,000 leading empty gzip members under 16 MiB cap, all 30 full SHA-256 encoder digests (levels 0..9),
@@ -705,10 +712,15 @@
          (z43-end (w4-zlib-wrap raw43-end (match r43 ((res/Ok o) (sub o 0 33026)) ((res/Err _) ""))))
          ;; Secondary dist > olen precedence inside inf-codes
          (s-dist-oob (bdone (bcode (bcode-rep (bput (bcode (bput (bcode (bcode (dyn-head ll43 dl43) 32766 15) 1022 10) 31 5) 32767 15) 8191 13) 32767 15 8) 0 1)))
-         ;; Cursor placement around lim-bits (pad=0 & pad=1) and exact EOF error on truncated s43
+         ;; Exact bp == lim-bits (pad=0, 56b to EOF) & bp == lim-bits + 1 (pad=1, 55b to EOF) with cap=4096 (>= 258!)
+         ;; plus exact-boundary truncation cuts removing the final 6 bytes (leaving only 8b / 7b of the 15b literal!).
          (s-cur0 (w4-build-cursor-case ll43 dl43 0))
          (s-cur1 (w4-build-cursor-case ll43 dl43 1))
-         (trunc-eof (and (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 1)) 65536) "deflate: unexpected end of stream")
+         (cur0-want (cat (rep (bytes-byte 144) 4) "A"))
+         (cur1-want (cat (rep (bytes-byte 144) 5) "A"))
+         (trunc-eof (and (err-is (z/deflate-decompress-limit (sub s-cur0 0 (fx- (len s-cur0) 6)) 4096) "deflate: unexpected end of stream")
+                         (err-is (z/deflate-decompress-limit (sub s-cur1 0 (fx- (len s-cur1) 6)) 4096) "deflate: unexpected end of stream")
+                         (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 1)) 65536) "deflate: unexpected end of stream")
                          (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 7)) 65536) "deflate: unexpected end of stream")
                          (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 8)) 65536) "deflate: unexpected end of stream")))
          ;; InflateWork exact data-left=2 exhaustion (cap=1024 -> data-left = 1 + 1024/1024 = 2, empty-left = 0):
@@ -757,9 +769,11 @@
                   (err-is (z/zlib-decompress-limit z43-end 33025) "deflate: output exceeds limit")))
       (check "w4a W4-D secondary dist > olen error precedence inside inf-codes"
              (err-is (z/deflate-decompress-limit s-dist-oob 65536) "deflate: invalid distance too far back"))
-      (check "w4a W4-D lim-bits cursor alignment (pad 0 and 1) and exact EOF truncations"
-             (and (ok-is (z/deflate-decompress-limit s-cur0 64) (cat (bytes-byte 0) "Axy"))
-                  (ok-is (z/deflate-decompress-limit s-cur1 64) (cat (bytes-byte 144) "Axy"))
+      (check "w4a W4-D exact bp==lim-bits and bp==lim-bits+1 cursor handoff (cap=4096) and EOF truncations"
+             (and (fx= (len s-cur0) 180)
+                  (fx= (len s-cur1) 181)
+                  (ok-is (z/deflate-decompress-limit s-cur0 4096) cur0-want)
+                  (ok-is (z/deflate-decompress-limit s-cur1 4096) cur1-want)
                   trunc-eof))
       (check "w4a W4-D InflateWork exact data-left=2 Ok and data-left=3 DeflateWorkBudget"
              (and (match (z/zlib-decompress-budget z-sec2 1024 0) ((res/Ok o) (equal o "ABBBBBBBB")) (_ nil))
