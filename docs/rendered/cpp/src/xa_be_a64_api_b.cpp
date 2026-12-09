@@ -4487,6 +4487,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         single_ret_p,
         al_cons(xa_be_a64_peep_fold_csel_op(ins, al_head(r1)), acc)
       );
+    } else if (al_eq(op, al_sym("add-i")) &&
+      al_equal(al_nth(int64_t{3}, ins), int64_t{16}) &&
+      (al_nth(int64_t{1}, ins) < int64_t{26}) &&
+      al_truthy(xa_be_a64_pp_dead_after_p(
+        al_nth(int64_t{1}, ins),
+        r1,
+        lbl_m,
+        lin_m,
+        call_use_m,
+        single_ret_p,
+        int64_t{48}
+      ))) {
+      return xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, call_use_m, single_ret_p, acc);
     } else {
       return xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, call_use_m, single_ret_p, al_cons(ins, acc));
     }
@@ -5147,10 +5160,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-/// after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
-/// vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+/// after every dual-width `lv-avx2` arm is legalized into paired 2x128-bit NEON ops (xa-be-a64-neon-w256-fn, falling back
+/// to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 [[nodiscard]] AlVal xa_be_a64_ra_remat_nhr_ipra(auto air_fn00, auto fast_ra_p, auto check_p, auto target, auto fn_lbl_map, auto nhr_m, auto ipra_m, auto csp_on) {
-  const auto air_fn0 = xa_be_a64_fmls_combine(xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00)));
+  const auto air_fn0 = xa_be_a64_neon_f32_quiet_fn(xa_be_a64_fmls_combine(xa_air_l_r1w_fn(xa_be_a64_neon_w256_fn(air_fn00))));
   const auto air_fn = al_if(al_truthy(fast_ra_p), [&]() { return air_fn0; }, [&]() { return xa_air_ra_remat_presplit(air_fn0, target); });
   const auto mir0 = xa_be_a64_ipra_apply(
     xa_be_a64_build_mir_with_scan_nhr_csp(air_fn, target, fn_lbl_map, nhr_m, csp_on),

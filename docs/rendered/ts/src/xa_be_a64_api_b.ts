@@ -3545,6 +3545,11 @@ function xaBeA64PostPeepLoop(xs: unknown, lblM: unknown, linM: unknown, callUseM
       (al_equal(nth(1n, head(r1)), nth(1n, ins)) ||
         al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, 12n))))) {
       return xaBeA64PostPeepLoop(tail(r1), lblM, linM, callUseM, singleRetP, cons(xaBeA64PeepFoldCselOp(ins, head(r1)), acc));
+    } else if ((al_eq(op, sym("add-i")) &&
+      al_equal(nth(3n, ins), 16n) &&
+      (nth(1n, ins) < 26n) &&
+      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), r1, lblM, linM, callUseM, singleRetP, 48n)))) {
+      return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, acc);
     } else {
       return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, cons(ins, acc));
     }
@@ -4238,11 +4243,11 @@ function xaBeA64FmlsCombine(fn: unknown): unknown {
 
 /**
  * MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
- * after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
- * vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+ * after every dual-width `lv-avx2` arm is legalized into paired 2x128-bit NEON ops (xa-be-a64-neon-w256-fn, falling back
+ * to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
  */
 export function xaBeA64RaRematNhrIpra(airFn00: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, nhrM: unknown, ipraM: unknown, cspOn: unknown): unknown {
-  const airFn0 = xaBeA64FmlsCombine(xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00)));
+  const airFn0 = xaBeA64NeonF32QuietFn(xaBeA64FmlsCombine(xaAirLR1wFn(xaBeA64NeonW256Fn(airFn00))));
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
   const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhrCsp(airFn, target, fnLblMap, nhrM, cspOn), airFn, ipraM);
   const ra0 = (

@@ -417,6 +417,7 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[str]:
         "tests/compiler/w13b_layout_sites_test.aln",
         "tests/multi_target/w13b_mv_f64_abi_test.aln",
         "tests/multi_target/w13a_csp_targets_test.aln",
+        "tests/multi_target/a64_neon_autovec_test.aln",
         "tests/compiler/p12_typefacts_debug_compat_test.aln",
         "tests/compiler/p12_scalar_fp_los_test.aln",
         "tests/compiler/p12_compile_speed_inliner_test.aln",
