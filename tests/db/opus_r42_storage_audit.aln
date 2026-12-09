@@ -102,7 +102,8 @@
             (r42-chk (cat tag ": acknowledged rows survive reopen, lost pks " (str lost)) (null lost))
             (r42-chk (cat tag ": reopened writer commits") (r42-acked-p w)))))))
 
-;; Case 2a: an explicit checkpoint whose directory fsync fails after the MANIFEST rename.
+;; Case 2a (M3): an explicit checkpoint whose pre-rename directory fsync fails in chmod 300 fails cleanly with DbErrIo
+;; before renaming MANIFEST, keeping the handle usable at epoch 1 and preserving all acknowledged commits on reopen.
 (def- r42-ckpt-explicit ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let ((dir (cat root "/explicit")))
     (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
@@ -114,16 +115,18 @@
            (let* ((_m (sh/chmod "300" dir))
                   (ck (stor/disk-db-checkpoint (r42-out-db r1)))
                   (_r (sh/chmod "700" dir))
-                  (fenced (match ck ((res/Ok h2) (stor/diskdb-fenced-p h2)) ((res/Err _) nil)))
+                  (pre-err (match ck ((res/Err (dbt/DbErrIo _)) t) (_ nil)))
                   (h (match ck ((res/Ok h2) h2) ((res/Err _) (r42-out-db r1))))
                   (r2 (r42-put h 2 nil))
                   (_ (stor/disk-db-close (r42-out-db r2))))
-             (and (r42-chk "explicit: a failure after the MANIFEST rename returns a fenced handle" fenced)
-                  (r42-chk "explicit: the fenced handle refuses the next commit" (not (r42-acked-p r2)))
+             (and (r42-chk "explicit: pre-rename dir fsync failure in chmod 300 fails cleanly with DbErrIo" pre-err)
+                  (r42-chk "explicit: handle remains usable at epoch 1" (r42-acked-p r2))
                   (r42-reopen-check dir (stor/DurableTier2Sync) "explicit"
                                     (list (cons 1 t) (cons 2 (r42-acked-p r2))))))))))))
 
-;; Case 2b: every commit auto-checkpoints; the first checkpoint fails after its rename, the next one before it.
+;; Case 2b (H3 + M3 + HIGH-1): every commit auto-checkpoints; when chmod 300 fails the pre-rename dir fsync, the
+;; already-durable commit still returns DiskTxnOk with disk-db-ckpt-failed-p set, a subsequent commit via
+;; disk-db-exec-txn advances wal-bytes cleanly without overwriting frame 1, and a later successful checkpoint clears it.
 (def- r42-ckpt-auto ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let ((dir (cat root "/auto")))
     (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 1)
@@ -131,14 +134,31 @@
       ((res/Ok d0)
        (let* ((_m (sh/chmod "300" dir))
               (r1 (r42-put d0 1 t))
+              (d1 (r42-out-db r1))
+              (flagged1 (and (stor/disk-db-ckpt-failed-p d1) (fx> (len (stor/disk-db-last-ckpt-err d1)) 0)))
+              (r1b (stor/disk-db-exec-txn d1
+                     (lambda ((tx st/DbTxn))
+                       (match (st/db-txn-put tx 1 (r42-row 3))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok tx2) (res/Ok (cons tx2 t)))))))
+              (r1b-ok (match r1b ((res/Ok _) t) (_ nil)))
+              (d1b (match r1b ((res/Ok pr) (car pr)) (_ d1)))
+              (off-adv (fx> (stor/diskdb-wal-bytes d1b) (stor/diskdb-wal-bytes d1)))
+              (flagged1b (stor/disk-db-ckpt-failed-p d1b))
               (_r (sh/chmod "700" dir))
-              (_ro (sh/chmod "444" (cat dir "/ckpt.2.adbc")))
-              (r2 (r42-put (r42-out-db r1) 2 nil))
-              (_ (stor/disk-db-close (r42-out-db r2)))
-              (_rw (sh/chmod "644" (cat dir "/ckpt.2.adbc"))))
-         (and (r42-chk "auto: first commit" (r42-acked-p r1))
+              (r2 (r42-put d1b 2 nil))
+              (d2 (r42-out-db r2))
+              (cleared2 (and (not (stor/disk-db-ckpt-failed-p d2)) (equal (stor/disk-db-last-ckpt-err d2) "")))
+              (_ (stor/disk-db-close d2)))
+         (and (r42-chk "auto: first commit acknowledged despite failed auto-checkpoint" (r42-acked-p r1))
+              (r42-chk "auto: failed auto-checkpoint recorded on handle" flagged1)
+              (r42-chk "auto: subsequent disk-db-exec-txn on flagged handle succeeds" r1b-ok)
+              (r42-chk "auto: subsequent commit advances wal-bytes without overwriting frame 1" off-adv)
+              (r42-chk "auto: sticky checkpoint-failed flag stays set while auto-ckpt still fails" flagged1b)
+              (r42-chk "auto: commit after chmod 700 checkpoints cleanly" (r42-acked-p r2))
+              (r42-chk "auto: successful checkpoint clears sticky checkpoint-failed status" cleared2)
               (r42-reopen-check dir (stor/DurableTier2Sync) "auto"
-                                (list (cons 1 t) (cons 2 (r42-acked-p r2))))))))))
+                                (list (cons 1 t) (cons 3 t) (cons 2 (r42-acked-p r2))))))))))
 
 ;; True when permission bits do not stop this process from opening a write-only directory (root), which case 2 needs.
 (def- r42-privileged-p ((root str)) -> bool (!fs !fs-ro !try !exec)
