@@ -153,15 +153,6 @@ rt_dw_source_t rt_dw_source_fd_open(int fd) {
         errno = EINVAL;
         return (rt_dw_source_t){0};
     }
-    if (!sock) {
-        int fl = fcntl(copy, F_GETFL, 0);
-        if (fl < 0 || ((fl & O_NONBLOCK) == 0 && fcntl(copy, F_SETFL, fl | O_NONBLOCK) < 0)) {
-            int err = errno;
-            close(copy);
-            errno = err;
-            return (rt_dw_source_t){0};
-        }
-    }
     return dw_source_open((DwSource){.fd = copy, .kind = sock ? DW_SOCKET : DW_FD});
 }
 

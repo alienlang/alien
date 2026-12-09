@@ -162,7 +162,11 @@
              (_ (error "iceberg missing current-schema-id must return DwErrCorrupt")))))
     (and ok-match miss-rej)))
 
-;; NEON-H3: CSV integer overflow, i32/date32 bounds, malformed fractional signs, and >20 fractional digits.
+;; Build a string of `n` ASCII '0' characters.
+(def- mk-zeros ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-zeros (fx- n 1) (cat acc "0"))))
+
+;; NEON-H3 & SOL-11: CSV integer overflow, i32/date32 bounds, malformed fractional signs, >20 frac digits, and 1e-301.
 (def csv-parsing-guards () -> bool
   (let* ((sbbf (i64-vec-make 0 0))
          (mk-sc (lambda ((nm str) (ty s/DwType)) -> s/DwSchema
@@ -175,6 +179,7 @@
          (bad-f1 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.-5\n" nil 44) ((res/Err _) t) (_ (error "1.-5 must fail"))))
          (bad-f2 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.+5\n" nil 44) ((res/Err _) t) (_ (error "1.+5 must fail"))))
          (bad-f3 (match (csv/dw-csv-parse-table sbbf sc-f64 ".\n" nil 44) ((res/Err _) t) (_ (error "bare . must fail"))))
+         (bad-f4 (match (csv/dw-csv-parse-table sbbf sc-f64 "1e\n" nil 44) ((res/Err _) t) (_ (error "bare 1e must fail"))))
          (bad-i64 (match (csv/dw-csv-parse-table sbbf sc-i64 "99999999999999999999\n" nil 44)
                     ((res/Err (s/DwErrOverflow _)) t) (_ (error "i64 overflow must return DwErrOverflow"))))
          (ok-i61-min (match (csv/dw-csv-parse-table sbbf sc-i64 "-1152921504606846976\n" nil 44)
@@ -194,8 +199,18 @@
                    (let ((d (f64- (f64-vec-ref fv 0) 1.1234567890123457)))
                      (and (f64> d -1.0e-12) (f64< d 1.0e-12))))
                   (_ nil))))
-             ((res/Err e) (error (cat ">20 frac digits failed: " (s/dw-err-msg e)))))))
-    (and bad-f1 bad-f2 bad-f3 bad-i64 ok-i61-min bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac)))
+             ((res/Err e) (error (cat ">20 frac digits failed: " (s/dw-err-msg e))))))
+         (ok-tiny-frac
+           (match (csv/dw-csv-parse-table sbbf sc-f64 (cat "0." (mk-zeros 300 "") "1\n") nil 44)
+             ((res/Ok tbl)
+              (let ((col0 (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0)) 0)))
+                (match col0
+                  ((c/ChunkF64 fv _)
+                   (let ((v (f64-vec-ref fv 0)))
+                     (and (f64> v 0.0) (f64= v 1.0e-301))))
+                  (_ nil))))
+             ((res/Err e) (error (cat "1e-301 frac failed: " (s/dw-err-msg e)))))))
+    (and bad-f1 bad-f2 bad-f3 bad-f4 bad-i64 ok-i61-min bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac ok-tiny-frac)))
 
 (def main () -> str
   (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards))
