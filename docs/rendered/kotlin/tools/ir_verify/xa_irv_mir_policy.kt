@@ -448,7 +448,7 @@ fun xavAmirJtblBoundsErr(ins: List<Any?>, st: XaiAmirSt, tlbl: String, span: Lon
 // Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 // Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 // raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 private fun xavAmirRtCoreAllowP(lbl: String): Boolean {
     if (lbl.length < 6L) {
         return null
@@ -1140,6 +1140,12 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                 nm == "rt_b_at" -> {
                     return 2L
                 }
+                nm == "rt_b_adler32_combine" -> {
+                    return 3L
+                }
+                nm == "rt_b_adler32_update" -> {
+                    return 4L
+                }
                 else -> {
                     return -1L
                 }
@@ -1158,6 +1164,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_sha512" ||
                     nm == "rt_b_bytes_sha384" ||
                     nm == "rt_b_bytes_sha1" ||
+                    nm == "rt_b_bytes_hmac_sha256_init" ||
                     nm == "rt_b_bytes_keccak_f1600_4x") -> {
                     return 1L
                 }
@@ -1176,7 +1183,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_scan_atom" ||
                     nm == "rt_b_bytes_find_html_special" ||
                     nm == "rt_b_bytes_aes128_ecb_block" ||
-                    nm == "rt_b_bytes_hmac_sha1") -> {
+                    nm == "rt_b_bytes_hmac_sha1" ||
+                    nm == "rt_b_bytes_hmac_sha256_mac") -> {
                     return 2L
                 }
                 (nm == "rt_b_bytes_patch_u32" ||
@@ -1191,7 +1199,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_to_f32_vec" ||
                     nm == "rt_b_bytes_crc32c" ||
                     nm == "rt_b_bytes_keccak_absorb" ||
-                    nm == "rt_b_bytes_blake2b") -> {
+                    nm == "rt_b_bytes_blake2b" ||
+                    nm == "rt_b_bytes_modexp_ct") -> {
                     return 3L
                 }
                 (nm == "rt_b_bytes_find_byte_in" ||
@@ -1208,6 +1217,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_aes256_gcm_open_iv" ||
                     nm == "rt_b_bytes_chacha20_poly1305_seal" ||
                     nm == "rt_b_bytes_chacha20_poly1305_open" ||
+                    nm == "rt_b_bytes_aes256_gcm_siv_seal" ||
+                    nm == "rt_b_bytes_aes256_gcm_siv_open" ||
                     nm == "rt_b_bytes_keccak_sponge" ||
                     nm == "rt_b_bytes_keccak_xof4x") -> {
                     return 4L
@@ -1240,7 +1251,10 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_char_code") -> {
                     return 1L
                 }
-                (nm == "rt_b_crc32c_str" || nm == "rt_b_crc32c_u8_vec") -> {
+                (nm == "rt_b_crc32c_str" ||
+                    nm == "rt_b_crc32c_u8_vec" ||
+                    nm == "rt_b_crc32_ieee_str" ||
+                    nm == "rt_b_crc32_ieee_u8_vec") -> {
                     return 4L
                 }
                 else -> {
@@ -1562,7 +1576,10 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_self") -> {
                     return 0L
                 }
-                nm == "rt_b_sys_fd_write_bytes" -> {
+                (nm == "rt_b_secret_slot_aead_seal" || nm == "rt_b_secret_slot_aead_open") -> {
+                    return 5L
+                }
+                (nm == "rt_b_sys_fd_write_bytes" || nm == "rt_b_secret_slot_hkdf_expand") -> {
                     return 4L
                 }
                 nm == "rt_b_strbuf_push_slice" -> {
@@ -1576,7 +1593,9 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_sys_fd_read_ptr" ||
                     nm == "rt_b_sys_fd_read_exact_ptr" ||
                     nm == "rt_b_sys_fd_write_ptr" ||
-                    nm == "rt_b_strbuf_push_backref") -> {
+                    nm == "rt_b_strbuf_push_backref" ||
+                    nm == "rt_b_secret_slot_hmac_into" ||
+                    nm == "rt_b_secret_slot_hkdf_iv12") -> {
                     return 3L
                 }
                 (nm == "rt_b_string_ref" ||
@@ -1588,6 +1607,8 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_sys_fd_read_bytes" ||
                     nm == "rt_b_slice_ref" ||
                     nm == "rt_b_slice_eq" ||
+                    nm == "rt_b_secret_slot_aes128_ecb" ||
+                    nm == "rt_b_secret_slot_ct_eq" ||
                     xavStrStartsWithP(nm, "rt_b_strbuf_push_") != null) -> {
                     return 2L
                 }
@@ -1616,6 +1637,10 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_shm_ring_close" ||
                     nm == "rt_b_strbuf_new" ||
                     nm == "rt_b_sys_random_bytes" ||
+                    nm == "rt_b_secret_slot_from_bytes" ||
+                    nm == "rt_b_secret_slot_random" ||
+                    nm == "rt_b_secret_slot_len" ||
+                    nm == "rt_b_secret_slot_wipe" ||
                     nm == "rt_b_strbuf_len" ||
                     nm == "rt_b_strbuf_to_str" ||
                     nm == "rt_b_strbuf_clear") -> {
@@ -2229,7 +2254,8 @@ private fun xavAmirRtArity(tgt: String): Long {
             tgt == "rt_str_range_to_str" ||
             tgt == "rt_str_range_to_sym" ||
             tgt == "rt_crc32c_hw" ||
-            tgt == "rt_sha256_blocks_shani") -> {
+            tgt == "rt_sha256_blocks_shani" ||
+            tgt == "rt_sha1_blocks_shani") -> {
             return 3L
         }
         (tgt == "rt_map_get_str_range" || tgt == "rt_str_range_eq" || tgt == "rt_clone_thread") -> {

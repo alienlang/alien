@@ -2168,6 +2168,16 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_fe25519_sub_hw") orelse
         (Nm =:= "rt_p256_add_hw") orelse
         (Nm =:= "rt_p256_sub_hw") orelse
+        (Nm =:= "rt_p256_dbl_hw") orelse
+        (Nm =:= "rt_p256_madd_hw") orelse
+        (Nm =:= "rt_fe25519_ed_dbl_hw") orelse
+        (Nm =:= "rt_fe25519_ed_add_hw") orelse
+        (Nm =:= "rt_ecc_lookup_hw") orelse
+        (Nm =:= "rt_modexp_hw_probe") orelse
+        (Nm =:= "rt_mont_mul_hw") orelse
+        (Nm =:= "rt_mont_sqr_hw") orelse
+        (Nm =:= "rt_mont_gather_hw") orelse
+        (Nm =:= "rt_mont_rmodn_hw") orelse
         (Nm =:= "rt_ffi_bmi2_probe") orelse
         (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
         (Nm =:= "rt_ffi_leb128_enc_bmi2") orelse

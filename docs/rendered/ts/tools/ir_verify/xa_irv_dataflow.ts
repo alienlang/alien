@@ -1365,6 +1365,10 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 205n:
     case 206n:
     case 208n:
+    case 239n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       const d = xavI1(ins);
       const s = xavI2(ins);
@@ -2694,6 +2698,10 @@ export function xavGprWriteSuperset(ins: readonly unknown[]): bigint {
     case 232n:
     case 234n:
     case 237n:
+    case 239n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       return 0n;
     }

@@ -1324,7 +1324,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return ((!(al_is_null(xa_sb_has_p("rt_w1d_sha256_block", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_w1d_sha_update", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_sha256_raw", rt_names)))) ||
-    (!(al_is_null(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)))));
+    (!(al_is_null(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)))));
 }
 
 /// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
@@ -1363,10 +1365,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto with_shani = al_if(al_truthy(xa_rt_shani_needed_p(rt_names)), [&]() { return xa_append_fast(base, al_reverse(xa_air_m4b_tramp_shani_only_ir(nullptr))); }, [&]() { return base; });
   const auto with_aead = al_if(al_truthy(xa_rt_aead_needed_p(rt_names)), [&]() { return xa_append_fast(with_shani, xa_rt_aead_x64_ir()); }, [&]() { return with_shani; });
   const auto with_ecc = al_if(al_truthy(xa_rt_ecc_needed_p(rt_names)), [&]() { return xa_append_fast(with_aead, xa_rt_ecc_x64_ir()); }, [&]() { return with_aead; });
+  const auto with_modexp = al_if(al_truthy(xa_rt_modexp_needed_p(rt_names)), [&]() { return xa_append_fast(with_ecc, xa_rt_modexp_x64_ir()); }, [&]() { return with_ecc; });
   if (al_truthy(xa_rt_ffi_bmi2_needed_p(rt_names))) {
-    return xa_append_fast(with_ecc, xa_rt_ffi_bmi2_x64_ir());
+    return xa_append_fast(with_modexp, xa_rt_ffi_bmi2_x64_ir());
   } else {
-    return with_ecc;
+    return with_modexp;
   }
 }
 
@@ -1414,7 +1417,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_reverse(xa_air_m4b_tramp_shani_only_ir(nullptr)),
       xa_append_fast(
         xa_rt_aead_x64_ir(),
-        xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir())
+        xa_append_fast(
+          xa_rt_ecc_x64_ir(),
+          xa_append_fast(xa_rt_modexp_x64_ir(), xa_rt_ffi_bmi2_x64_ir())
+        )
       )
     )
   );

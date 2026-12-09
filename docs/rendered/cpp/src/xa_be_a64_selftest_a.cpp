@@ -768,6 +768,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     sexp(sexp(al_sym("crc32cw"), int64_t{0}, int64_t{1}, int64_t{3}), int64_t{449009696}),
     sexp(sexp(al_sym("crc32cx"), int64_t{0}, int64_t{1}, int64_t{3}), int64_t{2596494368LL}),
     sexp(sexp(al_sym("v-rev32"), int64_t{4}, int64_t{5}), int64_t{1847593124}),
+    sexp(sexp(al_sym("v-sha1c"), int64_t{0}, int64_t{1}, int64_t{2}), int64_t{1577189408}),
+    sexp(sexp(al_sym("v-sha1p"), int64_t{0}, int64_t{1}, int64_t{2}), int64_t{1577193504}),
+    sexp(sexp(al_sym("v-sha1m"), int64_t{0}, int64_t{1}, int64_t{2}), int64_t{1577197600}),
+    sexp(sexp(al_sym("v-sha1su0"), int64_t{4}, int64_t{5}, int64_t{6}), int64_t{1577463972}),
+    sexp(sexp(al_sym("v-sha1h"), int64_t{2}, int64_t{0}), int64_t{1579681794}),
+    sexp(sexp(al_sym("v-sha1su1"), int64_t{4}, int64_t{7}), int64_t{1579686116}),
     sexp(
       sexp(al_sym("v-sha256h"), int64_t{0}, int64_t{1}, int64_t{16}),
       int64_t{1578123296}
