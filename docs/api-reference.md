@@ -477,7 +477,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L156):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1315)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1320)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L164):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1565,7 +1565,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Cap:** `pure`
   - **Description:** Constant-time NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
   - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf (`|x| < 2^29` ML-DSA, `2^15` ML-KEM) and AArch64 Linux ASIMD 2-lane leaf unless `ALIEN_NO_HW_PQC=1`; invalid spec or OOB index is fatal.
-- **[`i64-vec-ecc`](../src/xa_air_rt_w1_data_aead.aln#L2421):**
+- **[`i64-vec-ecc`](../src/xa_air_rt_w1_data_aead.aln#L2873):**
   - **Signature:** `(i64-vec-ecc st code lo hi)`
   - **Cap:** `pure`
   - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`), running words `lo..(hi & 4095)-1` of `code` over 4-lane 256-bit slots of `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln)).
