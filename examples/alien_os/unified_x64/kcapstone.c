@@ -847,10 +847,11 @@ void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
 }
 
 int capstone_reaper_step(void) {
+    int ks_did = kkeystore_reap_step();
     u64 qrf = spin_lock_irqsave(&g_reaper_lock);
     if (g_reaper_head == g_reaper_tail) {
         spin_unlock_irqrestore(&g_reaper_lock, qrf);
-        return 0;
+        return ks_did;
     }
     struct reaper_item it = g_reaper_q[g_reaper_head];
     g_reaper_head = (g_reaper_head + 1u) % CAP_REAPER_Q_CAP;
@@ -2437,7 +2438,8 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     case SYS_SVC_READY: f[F_RAX] = (u64)sys_svc_ready(d, f[F_RDI], f[F_RSI]); break;
     case SYS_KEYSTORE_OP: {
         u64 rdx_out = BOOT_ERR_CLEAN;
-        f[F_RAX] = (u64)kkeystore_syscall(f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8], f[F_R9], &rdx_out);
+        f[F_RAX] = (u64)kkeystore_syscall(d, doms[d].dom_id, doms[d].dom_gen,
+                                          f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8], f[F_R9], &rdx_out);
         f[F_RDX] = rdx_out;
         break;
     }
