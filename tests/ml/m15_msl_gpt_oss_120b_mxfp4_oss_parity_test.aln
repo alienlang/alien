@@ -1,0 +1,482 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_gpt_oss_120b_mxfp4_oss_parity_test.aln -- MSL-11 GPT-OSS-120B MXFP4 Parity Gate
+;;;
+;;; Verifies:
+;;;   1. Pure-host FP64 OCP MXFP4 E2M1/UE8M0, clamped SwiGLU, and compression parity.
+;;;   2. Fail-closed JSON schema, 4/4 3-trial medians, 3/3 script SHA-256, and 201k-vocab parity.
+;;;   3. Live GPU MXFP4 dequant, SIMT+Tensor-Core MoE, SLICE_LAST, and 2L Graph==eager parity
+;;;      with active_handles == 0 (cleanly [SKIP]s on CPU-only hosts).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.gpt_oss_serve :as go)
+
+;; Asserts cond is truthy or aborts with message msg.
+(def- assert! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ASSERT FAILED: " msg))))
+
+;; Unwraps an (ok . v) result or raises a tagged error.
+(def- must ((tag str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "m15_gptoss: " tag ": " (format-sexp res)))))
+
+;; Returns absolute value of an f64.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Pure f64 range-halved Taylor exp(x/256)^256 accurate across [-80, 80].
+(def- f64-exp ((x f64)) -> f64
+  (cond
+    ((f64< x -80.0) 0.0)
+    ((f64> x 80.0) 5.54062238439351e34)
+    (t
+     (let* ((y (f64* x 0.00390625))
+            (y2 (f64* y y))
+            (y3 (f64* y2 y))
+            (y4 (f64* y2 y2))
+            (y5 (f64* y4 y))
+            (y6 (f64* y4 y2))
+            (e1 (f64+ 1.0 (f64+ y (f64+ (f64* y2 0.5)
+                                        (f64+ (f64* y3 0.16666666666666666)
+                                              (f64+ (f64* y4 0.041666666666666664)
+                                                    (f64+ (f64* y5 0.008333333333333333)
+                                                          (f64* y6 0.001388888888888889))))))))
+            (e2 (f64* e1 e1))
+            (e4 (f64* e2 e2))
+            (e8 (f64* e4 e4))
+            (e16 (f64* e8 e8))
+            (e32 (f64* e16 e16))
+            (e64 (f64* e32 e32))
+            (e128 (f64* e64 e64)))
+       (f64* e128 e128)))))
+
+;; Tail-recursive power-of-two helper for UE8M0 exponent decoding.
+(def- pow2-loop ((d i64) (acc f64)) -> f64
+  (cond
+    ((fx= d 0) acc)
+    ((fx> d 0) (pow2-loop (fx- d 1) (f64* acc 2.0)))
+    (t (pow2-loop (fx+ d 1) (f64* acc 0.5)))))
+
+;; Decodes an OCP UE8M0 exponent byte (1..254) to exact 2^(sc - 127).
+(def- ue8m0-f64 ((sc i64)) -> f64
+  (pow2-loop (fx- sc 127) 1.0))
+
+;; Decodes an OCP MXFP4 E2M1 4-bit nibble (0..15) to exact f64.
+(def- e2m1-f64 ((nib i64)) -> f64
+  (let* ((m (fxand nib 7))
+         (mag (cond
+                ((fx= m 0) 0.0) ((fx= m 1) 0.5) ((fx= m 2) 1.0) ((fx= m 3) 1.5)
+                ((fx= m 4) 2.0) ((fx= m 5) 3.0) ((fx= m 6) 4.0) (t 6.0))))
+    (if (fx>= nib 8) (f64- 0.0 mag) mag)))
+
+;; Computes pure-host GPT-OSS clamped SwiGLU activation.
+(def- clamped-swiglu ((g f64) (u f64) (alpha f64) (lim f64)) -> f64
+  (let* ((gc (if (f64> g lim) lim g))
+         (uc0 (if (f64< u (f64- 0.0 lim)) (f64- 0.0 lim) u))
+         (uc (if (f64> uc0 lim) lim uc0))
+         (sig (f64/ 1.0 (f64+ 1.0 (f64-exp (f64- 0.0 (f64* alpha gc)))))))
+    (f64* (f64+ uc 1.0) (f64* gc sig))))
+
+;; Verifies pure-host OCP MXFP4 math, clamped SwiGLU, and 120B compression ratio.
+(def- test-pure-host! () -> bool !io
+  (let* ((w0 (e2m1-f64 7))
+         (w1 (e2m1-f64 15))
+         (sw (clamped-swiglu 9.0 9.0 1.702 7.0))
+         (exp-sw (f64* 8.0 (f64/ 7.0 (f64+ 1.0 (f64-exp (f64- 0.0 (f64* 1.702 7.0)))))))
+         (bf16-blk 64.0)
+         (mxfp4-blk 17.0)
+         (ratio (f64/ bf16-blk mxfp4-blk)))
+    (assert! (f64< (f64-abs (f64- w0 6.0)) 1e-12) "e2m1(+7) != 6.0")
+    (assert! (f64< (f64-abs (f64- w1 -6.0)) 1e-12) "e2m1(-7) != -6.0")
+    (assert! (f64< (f64-abs (f64- sw exp-sw)) 1e-6) "clamped swiglu mismatch")
+    (assert! (f64> ratio 3.76) "MXFP4 block-32 compression must exceed 3.76x")
+    (print "  [PASS] Pure-host f64 parity: OCP MXFP4 E2M1/UE8M0, clamped SwiGLU, 3.76x block-32 compression")
+    t))
+
+;; Computes lowercase SHA-256 hex digest of a file using sha256sum.
+(def- sha256-file ((path str)) -> str (!io !exec !try)
+  (let* ((res (sh/exec-cmd (list "sha256sum" path) nil))
+         (rc (at res 0))
+         (stdout (at res 1)))
+    (if (not (fx= rc 0))
+      (error (cat "sha256sum failed on " path))
+      (s/trim (car (s/split-char stdout 32))))))
+
+;; Returns median of a 3-element JSON array vector.
+(def- vec-median3 ((v any)) -> f64
+  (assert! (and (vecp v) (fx= (len v) 3)) "reps_ms must have 3 trials")
+  (let ((a (f64 (at v 0))) (b (f64 (at v 1))) (c (f64 (at v 2))))
+    (cond
+      ((and (not (f64< a b)) (not (f64> a c))) a)
+      ((and (not (f64< a c)) (not (f64> a b))) a)
+      ((and (not (f64< b a)) (not (f64> b c))) b)
+      ((and (not (f64< b c)) (not (f64> b a))) b)
+      (t c))))
+
+;; Validates one benchmark cell's 3-trial medians and speedup_vs_pt math.
+(def- verify-cell! ((res any) (cell str)) -> f64
+  (let* ((cm (sj/jget-map res cell nil))
+         (_ok (assert! (mapp cm) (cat "missing cell " cell)))
+         (am (sj/jget-map cm "alien_ml" nil))
+         (pm (sj/jget-map cm "pytorch" nil))
+         (ams (sj/jget-f64 am "ms_per_step" 0.0))
+         (pms (sj/jget-f64 pm "ms_per_step" 0.0))
+         (amed (vec-median3 (sj/jget-vec am "reps_ms" nil)))
+         (pmed (vec-median3 (sj/jget-vec pm "reps_ms" nil)))
+         (sp (sj/jget-f64 cm "speedup_vs_pt" 0.0))
+         (exp-sp (f64/ pms ams)))
+    (assert! (and (f64> ams 0.0) (f64> pms 0.0)) (cat "non-positive latency in " cell))
+    (assert! (f64< (f64-abs (f64- ams amed)) 1e-4) (cat "alien median mismatch in " cell))
+    (assert! (f64< (f64-abs (f64- pms pmed)) 1e-4) (cat "pytorch median mismatch in " cell))
+    (assert! (f64< (f64-abs (f64- sp exp-sp)) 1e-3) (cat "speedup mismatch in " cell))
+    sp))
+
+;; Validates checked-in JSON schema, medians, 3/3 SHA-256 digests, and 201k-vocab parity.
+(def- verify-json! () -> bool (!io !fs-ro !exec !try)
+  (let* ((jpath "bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json")
+         (_ex (assert! (sh/file-p jpath) (cat "missing " jpath)))
+         (dec (sj/decode (read-file jpath)))
+         (_dk (assert! (eq (car dec) 'ok) "JSON decode failed"))
+         (doc (cdr dec))
+         (meta (sj/jget-map doc "meta" nil))
+         (par (sj/jget-map doc "parity" nil))
+         (res (sj/jget-map doc "results" nil))
+         (summ (sj/jget-map doc "summary" nil))
+         (shas (sj/jget-map meta "script_sha256" nil)))
+    (assert! (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-SXM4-80GB") "unexpected gpu string")
+    (assert! (fx= (sj/jget-int meta "alien_active_handles" -1) 0) "alien_active_handles != 0")
+    (assert! (fx= (sj/jget-int meta "alien_live_graphs" -1) 0) "alien_live_graphs != 0")
+    (assert! (fx= (sj/jget-int par "vocab_size" 0) 201088) "vocab_size != 201088")
+    (assert! (sj/jget-bool par "exact_greedy_token_match" nil) "greedy token mismatch")
+    (assert! (not (f64< (sj/jget-f64 par "logit_head256_cosine" 0.0) 0.998)) "head256 cosine < 0.998")
+    (assert! (not (f64< (sj/jget-f64 par "logit_stride1024_cosine" 0.0) 0.998)) "stride1024 cosine < 0.998")
+    (assert! (s/contains (sj/jget-str par "alien_generated_text" "") "Canberra") "alien text missing Canberra")
+    (assert! (s/contains (sj/jget-str par "pytorch_generated_text" "") "Canberra") "pytorch text missing Canberra")
+    (let ((s1 (verify-cell! res "gptoss_120b_decode_b1_ctx1024"))
+          (s2 (verify-cell! res "gptoss_120b_decode_b8_ctx1024"))
+          (s3 (verify-cell! res "gptoss_120b_decode_b32_ctx1024"))
+          (s4 (verify-cell! res "gptoss_120b_prefill_s512"))
+          (wins (sj/jget-int summ "alien_wins" 0)))
+      (assert! (fx= (sj/jget-int summ "cells_total" 0) 4) "cells_total != 4")
+      (assert! (fx= wins 4) "expected 4/4 Alien-ML wins")
+      (assert! (and (f64> s1 1.0) (f64> s2 1.0) (f64> s3 1.0) (f64> s4 1.0)) "all 4 cells must win"))
+    (verify-sha-list! shas (list "bench/ml/bench_msl_gpt_oss_120b_mxfp4_oss.aln"
+                                 "bench/ml/bench_msl_gpt_oss_120b_mxfp4_oss.py"
+                                 "tests/ml/m15_msl_gpt_oss_120b_mxfp4_oss_parity_test.aln"))
+    (print "  [PASS] Fail-closed JSON schema + 4/4 3-trial medians + 3/3 SHA-256 + 201k-vocab parity OK")
+    t))
+
+;; Verifies every tracked script matches its recorded SHA-256 digest.
+(def- verify-sha-list! ((shas any) (paths (list str))) -> bool (!io !exec !try)
+  (if (null paths)
+    t
+    (let* ((p (car paths))
+           (exp (sj/jget-str shas p ""))
+           (got (sha256-file p)))
+      (assert! (equal exp got) (cat "SHA-256 mismatch for " p ": exp=" exp " got=" got))
+      (verify-sha-list! shas (cdr paths)))))
+
+;; Parses an integer key=value field from INFO output.
+(def- find-kv ((toks (list str)) (pfx str)) -> i64
+  (cond
+    ((null toks) -1)
+    ((s/starts-with (car toks) pfx)
+     (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks))))))
+       (if (null v) -1 v)))
+    (t (find-kv (cdr toks) pfx))))
+
+;; Queries an integer counter from the runtime daemon INFO command.
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (find-kv (s/split-ws (go/mx-call! sess "INFO")) (cat key "=")))
+
+;; Computes max absolute difference between two equal-length f32-vecs.
+(def- max-diff-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((d (f64-abs (f64- (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref b i))))))
+      (max-diff-f32 a b (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; Runs n decode steps in graph or eager mode and returns collected token lists.
+(def- decode-n! ((sess rt/RtSession) (eg go/GptOssEngine) (n i64) (use-g bool) (acc (list any)))
+  -> (list any) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((toks (must "dec" (if use-g (go/gptoss-decode-step! sess eg) (go/gptoss-decode-eager! sess eg)))))
+      (decode-n! sess eg (fx- n 1) use-g (cons toks acc)))))
+
+;; Fills packed OCP MXFP4 nibble bytes with deterministic non-constant values.
+(def- fill-mxfp4-blks ((v !u8-vec) (i i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((lo (fxand (fx+ (fx* i a) b) 15))
+           (hi (fxand (fx+ (fx* i c) d) 15))
+           ((v2 !u8-vec) (put v i (fxor lo (fxshl hi 4)))))
+      (fill-mxfp4-blks v2 (fx+ i 1) n a b c d))))
+
+;; Fills UE8M0 scale bytes cycling across four distinct power-of-two exponents.
+(def- fill-ue8m0-scs ((v !u8-vec) (i i64) (n i64) (base i64) (mul i64) (add i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let (((v2 !u8-vec) (put v i (fx+ base (fxand (fx+ (fx* i mul) add) 3)))))
+      (fill-ue8m0-scs v2 (fx+ i 1) n base mul add))))
+
+;; Fills an f32-vec with deterministic non-constant bf16-exact dyadic values.
+(def- fill-dyadic-f32 ((v !f32-vec) (i i64) (n i64) (mul i64) (add i64) (step f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((q (fx- (fxmod (fx+ (fx* i mul) add) 31) 15))
+           ((v2 !f32-vec) (put v i (f64* (f64 q) step))))
+      (fill-dyadic-f32 v2 (fx+ i 1) n mul add step))))
+
+;; Fills non-constant router logits [M, E] with strictly distinct per-token expert scores.
+(def- fill-rlog-f32 ((v !f32-vec) (t-idx i64) (ex i64) (m i64) (e i64)) -> !f32-vec
+  (cond
+    ((fx>= t-idx m) v)
+    ((fx>= ex e) (fill-rlog-f32 v (fx+ t-idx 1) 0 m e))
+    (t
+     (let* ((h (fxmod (fx+ (fx* (fx+ t-idx 3) (fx+ (fx* ex 7) 5)) (fx* ex 11)) 31))
+            (q (fx- (fx+ (fx* 4 h) ex) 60))
+            ((v2 !f32-vec) (put v (fx+ (fx* t-idx e) ex) (f64* (f64 q) 0.03125))))
+       (fill-rlog-f32 v2 t-idx (fx+ ex 1) m e)))))
+
+;; Computes exact FP64 dot product of one 32-element MXFP4 block against x.
+(def- mxfp4-dot-blk ((x f32-vec) (x-off i64) (blks u8-vec) (b-off i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 16)
+    acc
+    (let* ((by (u8-vec-ref blks (fx+ b-off j)))
+           (w0 (e2m1-f64 (fxand by 15)))
+           (w1 (e2m1-f64 (fxand (fxshr by 4) 15)))
+           (x0 (f64 (f32-vec-ref x (fx+ x-off (fx* 2 j)))))
+           (x1 (f64 (f32-vec-ref x (fx+ x-off (fx+ (fx* 2 j) 1))))))
+      (mxfp4-dot-blk x x-off blks b-off (fx+ j 1) (f64+ acc (f64+ (f64* w0 x0) (f64* w1 x1)))))))
+
+;; Computes exact FP64 dot product of one packed MXFP4 weight row against x.
+(def- mxfp4-dot-row ((x f32-vec) (x-off i64) (blks u8-vec) (b-off i64)
+                     (scs u8-vec) (s-off i64) (blk i64) (nblk i64) (acc f64)) -> f64
+  (if (fx>= blk nblk)
+    acc
+    (let* ((d32 (mxfp4-dot-blk x (fx+ x-off (fx* blk 32)) blks (fx+ b-off (fx* blk 16)) 0 0.0))
+           (sc (ue8m0-f64 (u8-vec-ref scs (fx+ s-off blk)))))
+      (mxfp4-dot-row x x-off blks b-off scs s-off (fx+ blk 1) nblk (f64+ acc (f64* d32 sc))))))
+
+;; Scans router logits for one token to find the top-2 experts and their softmax weights.
+(def- top2-scan ((rlog f32-vec) (off i64) (ex i64) (e i64) (e0 i64) (v0 f64) (e1 i64) (v1 f64)) -> (list any)
+  (if (fx>= ex e)
+    (let* ((w0 (f64/ 1.0 (f64+ 1.0 (f64-exp (f64- v1 v0)))))
+           (w1 (f64- 1.0 w0)))
+      (list e0 w0 e1 w1))
+    (let ((v (f64 (f32-vec-ref rlog (fx+ off ex)))))
+      (cond
+        ((or (fx< e0 0) (f64> v v0)) (top2-scan rlog off (fx+ ex 1) e ex v e0 v0))
+        ((or (fx< e1 0) (f64> v v1)) (top2-scan rlog off (fx+ ex 1) e e0 v0 ex v))
+        (t (top2-scan rlog off (fx+ ex 1) e e0 v0 e1 v1))))))
+
+;; Computes exact FP64 Gate+Up+Bias+Clamped-SwiGLU activations for one (token, expert).
+(def- ref-gate-up ((act !f32-vec) (i i64) (inter i64) (d i64) (ex i64) (x f32-vec) (x-off i64)
+                   (gu-blks u8-vec) (gu-scs u8-vec) (gu-b f32-vec)) -> !f32-vec
+  (if (fx>= i inter)
+    act
+    (let* ((nblk (fx/ d 32))
+           (bstr (fx/ d 2))
+           (rg (fx+ (fx* ex (fx* 2 inter)) (fx* 2 i)))
+           (ru (fx+ rg 1))
+           (g (f64+ (mxfp4-dot-row x x-off gu-blks (fx* rg bstr) gu-scs (fx* rg nblk) 0 nblk 0.0)
+                    (f64 (f32-vec-ref gu-b rg))))
+           (u (f64+ (mxfp4-dot-row x x-off gu-blks (fx* ru bstr) gu-scs (fx* ru nblk) 0 nblk 0.0)
+                    (f64 (f32-vec-ref gu-b ru))))
+           ((act2 !f32-vec) (put act i (clamped-swiglu g u 1.702 7.0))))
+      (ref-gate-up act2 (fx+ i 1) inter d ex x x-off gu-blks gu-scs gu-b))))
+
+;; Accumulates weighted Down-Proj+Bias output for one (token, expert) into out.
+(def- ref-down-add ((out !f64-vec) (c i64) (d i64) (inter i64) (t-off i64) (ex i64) (wt f64)
+                    (act f32-vec) (dn-blks u8-vec) (dn-scs u8-vec) (dn-b f32-vec)) -> !f64-vec
+  (if (fx>= c d)
+    out
+    (let* ((nblk (fx/ inter 32))
+           (bstr (fx/ inter 2))
+           (rd (fx+ (fx* ex d) c))
+           (dv (f64+ (mxfp4-dot-row act 0 dn-blks (fx* rd bstr) dn-scs (fx* rd nblk) 0 nblk 0.0)
+                     (f64 (f32-vec-ref dn-b rd))))
+           (cur (f64-vec-ref out (fx+ t-off c)))
+           ((out2 !f64-vec) (put out (fx+ t-off c) (f64+ cur (f64* wt dv)))))
+      (ref-down-add out2 (fx+ c 1) d inter t-off ex wt act dn-blks dn-scs dn-b))))
+
+;; Initializes reference output vector from residual h.
+(def- copy-f32-to-f64 ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (let (((dst2 !f64-vec) (put dst i (f64 (f32-vec-ref src i)))))
+      (copy-f32-to-f64 src dst2 (fx+ i 1) n))))
+
+;; Computes exact FP64 CPU reference for full-batch top-2 MXFP4 MoE output [M, D].
+(def- ref-moe-tokens ((out !f64-vec) (t-idx i64) (m i64) (e i64) (d i64) (inter i64)
+                      (x f32-vec) (rlog f32-vec) (gu-blks u8-vec) (gu-scs u8-vec) (gu-b f32-vec)
+                      (dn-blks u8-vec) (dn-scs u8-vec) (dn-b f32-vec)) -> !f64-vec
+  (if (fx>= t-idx m)
+    out
+    (let* ((top2 (top2-scan rlog (fx* t-idx e) 0 e -1 -1e30 -1 -1e30))
+           (e0 (int (at top2 0)))
+           (w0 (f64 (at top2 1)))
+           (e1 (int (at top2 2)))
+           (w1 (f64 (at top2 3)))
+           (t-off (fx* t-idx d))
+           ((a0-mut !f32-vec) (ref-gate-up (f32-vec-make inter 0.0) 0 inter d e0 x t-off gu-blks gu-scs gu-b))
+           (a0 a0-mut)
+           ((o1 !f64-vec) (ref-down-add out 0 d inter t-off e0 w0 a0 dn-blks dn-scs dn-b))
+           ((a1-mut !f32-vec) (ref-gate-up (f32-vec-make inter 0.0) 0 inter d e1 x t-off gu-blks gu-scs gu-b))
+           (a1 a1-mut)
+           ((o2 !f64-vec) (ref-down-add o1 0 d inter t-off e1 w1 a1 dn-blks dn-scs dn-b)))
+      (ref-moe-tokens o2 (fx+ t-idx 1) m e d inter x rlog gu-blks gu-scs gu-b dn-blks dn-scs dn-b))))
+
+;; Computes full-vector (cosine, max-abs-err, rel-max-err) between GPU f32-vec and FP64 ref.
+(def- vec-parity-stats ((got f32-vec) (ref f64-vec) (i i64) (n i64)
+                        (dot f64) (ng f64) (nr f64) (mx-err f64) (mx-ref f64)) -> (list f64)
+  (if (fx>= i n)
+    (let* ((cos (f64/ dot (f64* (f64sqrt ng) (f64sqrt nr))))
+           (rel (f64/ mx-err mx-ref)))
+      (list cos mx-err rel))
+    (let* ((g (f64 (f32-vec-ref got i)))
+           (r (f64-vec-ref ref i))
+           (err (f64-abs (f64- g r)))
+           (ar (f64-abs r)))
+      (vec-parity-stats got ref (fx+ i 1) n
+                        (f64+ dot (f64* g r))
+                        (f64+ ng (f64* g g))
+                        (f64+ nr (f64* r r))
+                        (if (f64> err mx-err) err mx-err)
+                        (if (f64> ar mx-ref) ar mx-ref)))))
+
+;; Exercises one MXFP4 MoE configuration (SIMT or TC, single or multi-K) vs full-vector FP64 CPU ref.
+(def- run-gpu-moe-case! ((sess rt/RtSession) (label str) (m i64) (e i64) (kt i64)
+                         (d i64) (inter i64) (tm i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((mk (fx* m kt))
+         (gu-bn (fx* e (fx* (fx* 2 inter) (fx/ d 2))))
+         (gu-sn (fx* e (fx* (fx* 2 inter) (fx/ d 32))))
+         (dn-bn (fx* e (fx* d (fx/ inter 2))))
+         (dn-sn (fx* e (fx* d (fx/ inter 32))))
+         ((gu-bv-m !u8-vec) (fill-mxfp4-blks (u8-vec-make gu-bn 0) 0 gu-bn 7 3 13 9))
+         (gu-bv gu-bv-m)
+         ((gu-sv-m !u8-vec) (fill-ue8m0-scs (u8-vec-make gu-sn 0) 0 gu-sn 125 5 1))
+         (gu-sv gu-sv-m)
+         ((gu-b-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* e (fx* 2 inter)) 0.0) 0 (fx* e (fx* 2 inter)) 17 3 0.0625))
+         (gu-bv-f gu-b-m)
+         ((dn-bv-m !u8-vec) (fill-mxfp4-blks (u8-vec-make dn-bn 0) 0 dn-bn 11 5 3 14))
+         (dn-bv dn-bv-m)
+         ((dn-sv-m !u8-vec) (fill-ue8m0-scs (u8-vec-make dn-sn 0) 0 dn-sn 124 7 2))
+         (dn-sv dn-sv-m)
+         ((dn-b-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* e d) 0.0) 0 (fx* e d) 29 11 0.0625))
+         (dn-bv-f dn-b-m)
+         ((xv-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* m d) 0.0) 0 (fx* m d) 19 7 0.03125))
+         (xv xv-m)
+         ((hv0-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* m d) 0.0) 0 (fx* m d) 23 5 0.0625))
+         (hv0 hv0-m)
+         ((rl-m !f32-vec) (fill-rlog-f32 (f32-vec-make (fx* m e) 0.0) 0 0 m e))
+         (rlv rl-m)
+         (gu-blk (must "gu blk" (rt/rt-upload-bytes sess "u8" gu-bn gu-bv)))
+         (gu-sc (must "gu sc" (rt/rt-upload-bytes sess "u8" gu-sn gu-sv)))
+         (gu-b (must "gu b" (rt/rt-upload-bf16 sess gu-bv-f)))
+         (dn-blk (must "dn blk" (rt/rt-upload-bytes sess "u8" dn-bn dn-bv)))
+         (dn-sc (must "dn sc" (rt/rt-upload-bytes sess "u8" dn-sn dn-sv)))
+         (dn-b (must "dn b" (rt/rt-upload-bf16 sess dn-bv-f)))
+         (x (must "x" (rt/rt-upload-bf16 sess xv)))
+         (h (must "h" (rt/rt-upload-bf16 sess hv0)))
+         (rlog (must "rlog" (rt/rt-upload-bf16 sess rlv)))
+         (tke (go/mx-zalloc! sess "i32" mk)) (tkw (go/mx-zalloc! sess "f32" mk))
+         (tids (go/mx-zalloc! sess "i32" mk)) (sids (go/mx-zalloc! sess "i32" mk))
+         (wts (go/mx-zalloc! sess "f32" mk)) (texp (go/mx-zalloc! sess "i32" mk))
+         (tst (go/mx-zalloc! sess "i32" mk)) (tcnt (go/mx-zalloc! sess "i32" mk))
+         (nt (go/mx-zalloc! sess "i32" 1))
+         (act (go/mx-zalloc! sess "bf16" (fx* mk inter)))
+         (ds (go/mx-zalloc! sess "f32" (fx* mk d))))
+    (if (fx= m 64)
+      (let ((bad (go/mx-moe-route! sess rlog tke tkw tids sids wts texp tst tcnt nt m e kt 17)))
+        (assert! (and (pairp bad) (eq (car bad) 'err)) "tile_m=17 must fail closed"))
+      nil)
+    (must "route" (go/mx-moe-route! sess rlog tke tkw tids sids wts texp tst tcnt nt m e kt tm))
+    (must "gu" (go/mx-moe-gate-up! sess x gu-blk gu-sc gu-b tids sids texp tst tcnt nt act mk e inter d 1.702 7.0))
+    (must "dn" (go/mx-moe-down! sess act dn-blk dn-sc dn-b sids wts texp tst tcnt nt ds mk e d inter))
+    (must "comb" (go/mx-moe-combine! sess h ds m kt d))
+    (let* ((hv (must "dl h" (rt/rt-download-bf16 sess h)))
+           ((ref0 !f64-vec) (copy-f32-to-f64 hv0 (f64-vec-make (fx* m d) 0.0) 0 (fx* m d)))
+           ((ref-m !f64-vec) (ref-moe-tokens ref0 0 m e d inter xv rlv gu-bv gu-sv gu-bv-f dn-bv dn-sv dn-bv-f))
+           (ref ref-m)
+           (st (vec-parity-stats hv ref 0 (fx* m d) 0.0 0.0 0.0 0.0 0.0))
+           (cos (at st 0))
+           (mx-err (at st 1))
+           (rel (at st 2)))
+      (go/mx-free-all! sess (list gu-blk gu-sc gu-b dn-blk dn-sc dn-b x h rlog
+                                  tke tkw tids sids wts texp tst tcnt nt act ds))
+      (assert! (and (not (f64< cos 0.999)) (f64< rel 0.05))
+               (cat label " parity failed: cosine=" (str cos) " max_abs_err=" (str mx-err) " rel=" (str rel)))
+      (print (cat "  [PASS] " label " (" (str (fx* m d)) " elems): cosine=" (str cos)
+                  " max_abs_err=" (str mx-err) " rel_max_err=" (str rel)))
+      t)))
+
+;; Runs TC (K=64, K=128) and SIMT (tile_m=16, mk=128) full-vector MXFP4 MoE parity checks.
+(def- test-gpu-moe-all! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (run-gpu-moe-case! sess "TC MoE non-constant K=64" 128 4 2 64 64 16)
+  (run-gpu-moe-case! sess "SIMT MoE tile_m=16 (mk=128)" 64 4 2 64 64 16)
+  (run-gpu-moe-case! sess "TC MoE multi-K K=128" 128 4 2 128 128 16)
+  t)
+
+;; Resolves the CUDA runtime daemon binary from env or builds it.
+(def- resolve-rtbin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((e (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp e) (fx> (len e) 0) (sh/file-p e))
+      e
+      (must "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Runs live GPU MXFP4 TC MoE + synthetic 2L GPT-OSS Graph==Eager parity + leak check.
+(def- test-gpu! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rtbin (resolve-rtbin))
+         (sr (rt/rt-start rtbin "cuda")))
+    (if (eq (car sr) 'err)
+      (progn (print (cat "[SKIP] m15_msl_gpt_oss_120b_mxfp4_oss: CUDA unavailable (" (str (cdr sr)) ")")) t)
+      (let* ((sess (cdr sr))
+             (_fi (must "fast ipc" (rt/rt-enable-fast-ipc! sess)))
+             (r (xa-try (lambda ()
+                          (go/mx-call! sess "MXFP4_PREPARE")
+                          (go/mx-call! sess "L3_PREPARE")
+                          (test-gpu-moe-all! sess)
+                          (let* ((td (sh/mktemp-dir "m15_gptoss"))
+                                 (ckpt (sh/path-join td "synth.safetensors"))
+                                 (cfg (go/gptoss-config-tiny 2))
+                                 (_w (must "synth ckpt" (go/gptoss-make-synthetic-ckpt! sess cfg ckpt 42)))
+                                 (md (must "load synth" (go/gptoss-load! sess cfg ckpt)))
+                                 (eg-g (must "eng g" (go/gptoss-engine-new! sess md 2 64 t)))
+                                 (eg-e (must "eng e" (go/gptoss-engine-new! sess md 2 64 nil)))
+                                 (ps (list (list 1 5 9 13 17 21 25 29) (list 2 6 10 14 18 22 26 30)))
+                                 (f1 (must "pf g" (go/gptoss-prefill! sess eg-g ps)))
+                                 (f2 (must "pf e" (go/gptoss-prefill! sess eg-e ps)))
+                                 (dg (decode-n! sess eg-g 4 t nil))
+                                 (de (decode-n! sess eg-e 4 nil nil))
+                                 (lg-g (go/gptoss-download-logits-f32 sess eg-g))
+                                 (lg-e (go/gptoss-download-logits-f32 sess eg-e))
+                                 (diff (max-diff-f32 lg-g lg-e 0 (fx* 2 256) 0.0)))
+                            (go/gptoss-engine-free! sess eg-g)
+                            (go/gptoss-engine-free! sess eg-e)
+                            (go/gptoss-model-free! sess md)
+                            (sh/rm-rf td)
+                            (assert! (and (equal f1 f2) (equal dg de) (not (f64> diff 0.0)))
+                                     (cat "Graph!=Eager diff=" (str diff))))
+                          (let ((ah (info-int sess "active_handles"))
+                                (lg (info-int sess "live_graphs")))
+                            (assert! (and (fx= ah 0) (fx= lg 0))
+                                     (cat "leaks: handles=" (str ah) " graphs=" (str lg)))
+                            (print "  [PASS] Live GPU MXFP4 TC MoE (M=128) + 2L Graph==eager (diff=0.0) + active_handles=0"))))))
+        (rt/rt-stop sess)
+        (if (eq (at r 0) 'ok) t (error (str (at r 1))))))))
+
+;; Entry point: runs host parity, JSON verification, and live GPU parity (or CPU [SKIP]).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M15 MSL-11 GPT-OSS-120B MXFP4 Parity & JSON Integrity Test ===")
+  (test-pure-host!)
+  (verify-json!)
+  (if (not (sh/exists-p "/dev/nvidiactl"))
+    (print "[SKIP] m15_msl_gpt_oss_120b_mxfp4_oss: no /dev/nvidiactl")
+    (test-gpu!))
+  (print "M15_MSL_GPT_OSS_120B_MXFP4_OSS_PARITY_PASSED")
+  0)
