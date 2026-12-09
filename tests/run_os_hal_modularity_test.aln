@@ -197,10 +197,10 @@
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_types"))
     ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_types"))
     ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
@@ -214,9 +214,7 @@
 ;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
-    ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
-    ("os_hal_sim_dev" "ahal-6")))
+  '(("os_hal_nvme" "ahal-6") ("os_hal_sim_dev" "ahal-6")))
 
 ;; True iff module or artifact x is listed as pending.
 (def- pending-p ((x str)) -> bool
