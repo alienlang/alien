@@ -24,6 +24,17 @@ extern u64 g_tpm_effective_svn;
 i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
                      const char **err_tag, const char **err_reason);
 
+/* Public helpers for kkeystore.c (Ring-0 KeystoreCap broker). */
+void ktpm_sha256_pub(const void *data, u64 n, u8 out[32]);
+void ktpm_hkdf_sha256_pub(const u8 *ikm, u64 ikm_len, const char *domain, u8 out[32]);
+int ktpm_go_idle_quiesce_pub(void);
+i64 ktpm_fresh_read(u8 out112[112]);
+i64 ktpm_fresh_write(const u8 in112[112]);
+i64 ktpm_ctr_svn_increment(void);
+i64 ktpm_try_unseal_post_stage1(void);
+extern int g_tpm_pcr12_closed;
+extern u64 g_tpm_nv_write_count;
+
 #ifdef CAPSTONE_W1_TESTS
 /* Wave V2.1-W1 in-guest CRB transport spike & NEG-10a test runner (unified_test.elf ONLY). */
 void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn);

@@ -221,6 +221,13 @@ static uint32_t crc32c_buf(const uint8_t *data, size_t len) {
 static uint64_t capstone_test_id(const char *name) {
     if (!name || !name[0]) return 0;
     if (!strcmp(name, "pos") || !strcmp(name, "wave1-pos")) return 1;
+    if (!strcmp(name, "v21_w2_100")) return 2100;
+    if (!strcmp(name, "v21_w2_101")) return 2101;
+    if (!strcmp(name, "v21_w2_102")) return 2102;
+    if (!strcmp(name, "v21_w2_103")) return 2103;
+    if (!strcmp(name, "v21_w2_104")) return 2104;
+    if (!strcmp(name, "v21_w2_105")) return 2105;
+    if (!strcmp(name, "v21_pq_reject")) return 2106;
     if (!strcmp(name, "neg1")) return 101;
     if (!strcmp(name, "neg2")) return 102;
     if (!strcmp(name, "neg3")) return 103;
@@ -1882,6 +1889,7 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--net-peer-silent")) opt_flag(&opt.net_peer_silent);
         else if (!strcmp(a, "--inject-net-tx-hold")) opt_flag(&opt.inject_net_tx_hold);
         else if (!strcmp(a, "--inject-tpm-timeout")) opt_flag(&opt.inject_tpm_timeout);
+        else if (!strcmp(a, "--inject-pq-reject")) opt.capstone_test = "v21_pq_reject";
         else if (!strcmp(a, "--inject-tpm-tamper")) opt_flag(&opt.inject_tpm_tamper);
         else if (!strcmp(a, "--inject-tpm-dirsync-fail")) opt_flag(&opt.inject_tpm_dirsync_fail);
         else if (slot < 0 || !v || (slot != S_INP && seen[slot]++)) usage();
