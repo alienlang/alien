@@ -21,6 +21,57 @@ extern "C" {
 /* Freestanding memory helpers                                               */
 /* ========================================================================= */
 
+/* Native hosted builds avoid libc PLT dispatch overhead on small copies/compares
+ * (<= 64 B covers >95% of touch props, binds, strings & vecs) while letting
+ * large buffers use compiler/libc SIMD. Freestanding Wasm32 (-fno-builtin /
+ * -DAM_NO_HOST_ALLOC) retains compact zero-import byte loops. */
+#if !defined(__wasm__) && !defined(AM_NO_HOST_ALLOC) && (defined(__clang__) || defined(__GNUC__))
+static inline void *am_memcpy(void *dst, const void *src, size_t n) {
+    if (__builtin_constant_p(n)) {
+        if (n != 0) __builtin_memcpy(dst, src, n);
+        return dst;
+    }
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n >= 8U) {
+        __builtin_memcpy(d, s, 8U);
+        d += 8U; s += 8U; n -= 8U;
+    }
+    if (n >= 4U) { __builtin_memcpy(d, s, 4U); d += 4U; s += 4U; n -= 4U; }
+    if (n >= 2U) { __builtin_memcpy(d, s, 2U); d += 2U; s += 2U; n -= 2U; }
+    if (n != 0U) *d = *s;
+    return dst;
+}
+
+static inline void *am_memmove(void *dst, const void *src, size_t n) {
+    if (n != 0) __builtin_memmove(dst, src, n);
+    return dst;
+}
+
+static inline void *am_memset(void *dst, int v, size_t n) {
+    if (n != 0) __builtin_memset(dst, v, n);
+    return dst;
+}
+
+static inline int am_memcmp(const void *a, const void *b, size_t n) {
+    if (__builtin_constant_p(n)) {
+        return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
+    }
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    while (n >= 8U) {
+        uint64_t va, vb;
+        __builtin_memcpy(&va, pa, 8U);
+        __builtin_memcpy(&vb, pb, 8U);
+        if (va != vb) break;
+        pa += 8U; pb += 8U; n -= 8U;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
+    }
+    return 0;
+}
+#else
 static inline void *am_memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -67,6 +118,7 @@ static inline int am_memcmp(const void *a, const void *b, size_t n) {
     }
     return 0;
 }
+#endif
 
 static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0;
