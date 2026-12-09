@@ -112,7 +112,7 @@
                                  (lay/listwindowinfo-content-h-q4 lw)
                                  (lay/listwindowinfo-window-origin-y-q4 lw)
                                  (lay/listwindowinfo-restore-scroll-y-q4 lw)
-                                 (lay/listwindowinfo-scroll-gen lw)
+                                 (if is-reset 0 (lay/listwindowinfo-scroll-gen lw))
                                  (lay/listwindowinfo-jump-seq lw)))
            "reconciler preserves verified endpoint order on the wire")))
 
@@ -145,7 +145,7 @@
     (check (contains-ast v2 '(p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX))) "layout v2 length clamp matches lv2Len")))
 
 ;; Public theorem count the gate must report for lib/touch/verify_touch_theorems.lean, so a deleted proof fails.
-(def- min-touch-theorems () -> i64 325)
+(def- min-touch-theorems () -> i64 350)
 
 ;; Require both agreement lemmas and every public lazy-window safety proof to stay declared in the Lean model.
 (def- require-mobile-decls ((names (list str)) (src str)) -> i64
