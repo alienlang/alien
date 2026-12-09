@@ -116,6 +116,9 @@
     (dt/make-dlrmtrainkspec (dk/dlrm-smallk-bias-relu-name 'f32) (dk/dlrm-smallk-bias-relu-ptx-for arch 'f32) 256)
     (dt/make-dlrmtrainkspec (dk/dlrm-smallk-bias-relu-name 'bf16) (dk/dlrm-smallk-bias-relu-ptx-for arch 'bf16) 256)
     (dt/make-dlrmtrainkspec (dk/dlrm-smallk-bias-relu-name 'f16) (dk/dlrm-smallk-bias-relu-ptx-for arch 'f16) 256)
+    (dt/make-dlrmtrainkspec (dk/dlrm-copy-cols-name 'f32) (dk/dlrm-copy-cols-ptx-for arch 'f32) 256)
+    (dt/make-dlrmtrainkspec (dk/dlrm-copy-cols-name 'bf16) (dk/dlrm-copy-cols-ptx-for arch 'bf16) 256)
+    (dt/make-dlrmtrainkspec (dk/dlrm-copy-cols-name 'f16) (dk/dlrm-copy-cols-ptx-for arch 'f16) 256)
     (dt/make-dlrmtrainkspec (dk/dlrm-out-bwd-relu-colsum-name 'f32) (dk/dlrm-out-bwd-relu-colsum-ptx-for arch 'f32) 256)
     (dt/make-dlrmtrainkspec (dk/dlrm-out-bwd-relu-colsum-name 'bf16) (dk/dlrm-out-bwd-relu-colsum-ptx-for arch 'bf16) 256)
     (dt/make-dlrmtrainkspec (dk/dlrm-out-bwd-relu-colsum-name 'f16) (dk/dlrm-out-bwd-relu-colsum-ptx-for arch 'f16) 256)
@@ -660,7 +663,7 @@
       "static uint16_t f32_to_f16(float x) {"
       "  uint32_t u; memcpy(&u, &x, 4); uint32_t s = (u >> 16) & 0x8000u; int e = (int)((u >> 23) & 0xffu) - 112;"
       "  uint32_t m = u & 0x7fffffu; if (e <= 0) return (uint16_t)s; if (e >= 31) return (uint16_t)(s | 0x7c00u);"
-      "  return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13));"
+      "  return (uint16_t)(s | (((uint32_t)e << 10) + ((m + 0x1000u) >> 13)));"
       "}"
       "static float f16_to_f32(uint16_t h) {"
       "  uint32_t s = ((uint32_t)(h & 0x8000u)) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu, u;"
@@ -768,14 +771,67 @@
       "}")
     "\n"))
 
-;; C11 driver-API probe trap checks: OK control followed by strict 719 trap (never 0 or 716).
+;; C11 driver-API extra parity: dlrm-copy-cols pad/unpad (+2B/+4B misaligned & grid-stride) and
+;; dlrm-dot-interact-bwd M=37 > 32 (nt=36, D=32, istr=700) 16-bit/f32 vector d_sym div-path parity.
+(def- c-probe-parity-extra () -> str
+  (string-join
+    (list
+      "static void parity_extra(Cu *c, const char *dir) {"
+      "  const char *dts[3] = {\"f32\", \"bf16\", \"f16\"};"
+      "  for (int dt = 0; dt < 3; ++dt) {"
+      "    size_t off = (dt == 0) ? 4 : 2; char nm[128];"
+      "    snprintf(nm, sizeof(nm), \"dlrm_copy_cols_%s\", dts[dt]); void *fn = load_fn(c, dir, nm);"
+      "    /* 6a. dlrm-copy-cols pad (src_n < dst_n, canary-prefilled dst -> zero-filled pad cols) + misaligned */"
+      "    { uint32_t M=17, SN=13, DN=20; double s[17*13], ref[17*20], got[17*20]; gen_arr(s,17*13,1001+dt,0.5);"
+      "      for(uint32_t r=0;r<M;++r) for(uint32_t j=0;j<DN;++j) ref[r*DN+j]=(j<SN)?s[r*SN+j]:0.0;"
+      "      uint64_t rs, rd, ps=up_off(c,s,M*SN,dt,&rs,off);"
+      "      if(c->alloc(&rd,(size_t)M*DN*4+32)) { exit(3); } uint64_t pd=rd+off;"
+      "      uint8_t *z=malloc((size_t)M*DN*4); memset(z,0x55,(size_t)M*DN*4);"
+      "      if(c->htod(pd,z,(size_t)M*DN*(dt==0?4:2))) { exit(3); } free(z);"
+      "      uint64_t ls=M*SN, ld=M*DN; void *args[7]={&ps,&ls,&pd,&ld,&M,&SN,&DN};"
+      "      if(c->launch(fn,1,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
+      "      dl_off(c,pd,M*DN,dt,got); chk_l2(\"copy_cols_pad\",got,ref,M*DN,dt);"
+      "      for(uint32_t r=0;r<M;++r) for(uint32_t j=SN;j<DN;++j) if(got[r*DN+j]!=0.0){ fprintf(stderr,\"pad non-zero\\n\"); exit(4); }"
+      "      c->dfree(rs); c->dfree(rd); }"
+      "    /* 6b. dlrm-copy-cols unpad (src_n > dst_n) + misaligned + multi-trip grid-stride (gx=1, 340>256) */"
+      "    { uint32_t M=27, SN=20, DN=13; double s[27*20], ref[27*13], got[27*13]; gen_arr(s,27*20,1103+dt,0.5);"
+      "      for(uint32_t r=0;r<M;++r) for(uint32_t j=0;j<DN;++j) ref[r*DN+j]=s[r*SN+j];"
+      "      uint64_t rs, rd, ps=up_off(c,s,M*SN,dt,&rs,off);"
+      "      if(c->alloc(&rd,(size_t)M*DN*4+32)) { exit(3); } uint64_t pd=rd+off;"
+      "      uint64_t ls=M*SN, ld=M*DN; void *args[7]={&ps,&ls,&pd,&ld,&M,&SN,&DN};"
+      "      if(c->launch(fn,1,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
+      "      dl_off(c,pd,M*DN,dt,got); chk_l2(\"copy_cols_unpad\",got,ref,M*DN,dt);"
+      "      c->dfree(rs); c->dfree(rd); }"
+      "    /* 7. dlrm-dot-interact-bwd M=37 > 32 (T=36, D=32, I=700, aligned) -> vector d_sym div path */"
+      "    { uint32_t B=4, T=36, D=32, I=700; size_t ni=(size_t)B*I, nb=(size_t)B*D, ns=(size_t)B*T*D;"
+      "      double *d0=malloc(ni*8), *dn=malloc(nb*8), *sp=malloc(ns*8), *rdb=calloc(nb,8), *rds=calloc(ns,8);"
+      "      double *gdb=malloc(nb*8), *gds=malloc(ns*8); gen_arr(d0,(int)ni,1201+dt,0.2); gen_arr(dn,(int)nb,1213+dt,0.2); gen_arr(sp,(int)ns,1223+dt,0.2);"
+      "      for(uint32_t b=0;b<B;++b){ for(uint32_t j=0;j<D;++j) rdb[b*D+j]=d0[b*I+j]; uint32_t p=0;"
+      "        for(uint32_t r=0;r<=T;++r) for(uint32_t q=r+1;q<=T;++q){ double g=d0[b*I+D+p++];"
+      "          for(uint32_t j=0;j<D;++j){ if(r==0){ rdb[b*D+j]+=g*sp[(b*T+q-1)*D+j]; rds[(b*T+q-1)*D+j]+=g*dn[b*D+j]; }"
+      "            else { rds[(b*T+r-1)*D+j]+=g*sp[(b*T+q-1)*D+j]; rds[(b*T+q-1)*D+j]+=g*sp[(b*T+r-1)*D+j]; } } } }"
+      "      uint64_t r0,r1,r2,r3,r4, p0=up_off(c,d0,(int)ni,dt,&r0,0), p1=up_off(c,dn,(int)nb,dt,&r1,0), p2=up_off(c,sp,(int)ns,dt,&r2,0);"
+      "      if(c->alloc(&r3,nb*4+32)||c->alloc(&r4,ns*4+32)) exit(3);"
+      "      uint64_t p3=r3, p4=r4, l0=ni, l1=nb, l2=ns, l3=nb, l4=ns;"
+      "      void *args[14]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&p4,&l4,&B,&T,&D,&I};"
+      "      snprintf(nm,sizeof(nm),\"dlrm_dot_interact_bwd_%s\",dts[dt]); void *fnb=load_fn(c,dir,nm);"
+      "      if(c->launch(fnb,B,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
+      "      dl_off(c,p3,(int)nb,dt,gdb); dl_off(c,p4,(int)ns,dt,gds); chk_l2(\"dib_m37_bot\",gdb,rdb,(int)nb,dt); chk_l2(\"dib_m37_emb\",gds,rds,(int)ns,dt);"
+      "      c->dfree(r0); c->dfree(r1); c->dfree(r2); c->dfree(r3); c->dfree(r4);"
+      "      free(d0); free(dn); free(sp); free(rdb); free(rds); free(gdb); free(gds); }"
+      "  }"
+      "  printf(\"[OK] driver-api dlrm-copy-cols pad/unpad + M=37 vector d_sym div-path FP64 parity: 9/9 pass\\n\");"
+      "}")
+    "\n"))
+
+;; C11 driver-API probe trap checks: OK control followed by strict rc==0 && sync==719 trap.
 (def- c-probe-traps () -> str
   (string-join
     (list
       "static void expect_719(Cu *c, const char *tag, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, void **args) {"
       "  int r = c->launch(fn, gx, gy, gz, bx, 1, 1, 0, NULL, args, NULL);"
       "  int s = (r == 0) ? c->sync() : r;"
-      "  if (s != 719) { fprintf(stderr, \"[FAIL] trap %s expected 719, got r=%d s=%d\\n\", tag, r, s); exit(6); }"
+      "  if (r != 0 || s != 719) { fprintf(stderr, \"[FAIL] trap %s expected rc==0 && sync==719, got r=%d s=%d\\n\", tag, r, s); exit(6); }"
       "}"
       "static void run_trap(Cu *c, const char *dir, const char *tc) {"
       "  uint64_t b0=0,b1=0,b2=0,b3=0,b4=0,b5=0;"
@@ -826,11 +882,27 @@
       "    else if (!strcmp(tc,\"dic_gridz\")) expect_719(c,tc,fn,4,1,2,256,ok);"
       "    else if (!strcmp(tc,\"dic_gridx\")) expect_719(c,tc,fn,3,1,1,256,ok);"
       "    else expect_719(c,tc,fn,4,1,1,256,ba);"
+      "  } else if (!strncmp(tc, \"cc_\", 3)) {"
+      "    const char *kn = !strcmp(tc,\"cc_align_bf16\") ? \"dlrm_copy_cols_bf16\" : (!strcmp(tc,\"cc_align_f16\") ? \"dlrm_copy_cols_f16\" : \"dlrm_copy_cols_f32\");"
+      "    void *fn = load_fn(c, dir, kn);"
+      "    uint32_t M=16, SN=13, DN=16; void *ok[7]={&b0,&L,&b1,&L,&M,&SN,&DN};"
+      "    if(c->launch(fn,1,1,1,256,1,1,0,NULL,ok,NULL)||c->sync()) { fprintf(stderr,\"ctrl %s failed\\n\",tc); exit(7); }"
+      "    uint64_t bpa = b0 + (!strcmp(tc,\"cc_align_f32\") ? 2 : 1), bpb = b1 + 1;"
+      "    void *bs0[7]={&b0,&LS,&b1,&L,&M,&SN,&DN}, *bs1[7]={&b0,&L,&b1,&LS,&M,&SN,&DN};"
+      "    void *ba0[7]={&bpa,&L,&b1,&L,&M,&SN,&DN}, *ba1[7]={&b0,&L,&bpb,&L,&M,&SN,&DN};"
+      "    if (!strcmp(tc,\"cc_ntid\")) expect_719(c,tc,fn,1,1,1,128,ok);"
+      "    else if (!strcmp(tc,\"cc_gridx_ovf\")) expect_719(c,tc,fn,16777217u,1,1,256,ok);"
+      "    else if (!strcmp(tc,\"cc_gridy\")) expect_719(c,tc,fn,1,2,1,256,ok);"
+      "    else if (!strcmp(tc,\"cc_gridz\")) expect_719(c,tc,fn,1,1,2,256,ok);"
+      "    else if (!strcmp(tc,\"cc_short_src\")) expect_719(c,tc,fn,1,1,1,256,bs0);"
+      "    else if (!strcmp(tc,\"cc_short_dst\")) expect_719(c,tc,fn,1,1,1,256,bs1);"
+      "    else if (!strcmp(tc,\"cc_align_f16\")) expect_719(c,tc,fn,1,1,1,256,ba1);"
+      "    else expect_719(c,tc,fn,1,1,1,256,ba0);"
       "  } else { exit(8); }"
       "}"
       "int main(int argc, char **argv) {"
       "  if (argc < 3) { return 2; } Cu c; if (cu_open(&c)) { fprintf(stderr, \"cu_open failed\\n\"); return 1; }"
-      "  if (!strcmp(argv[1], \"--parity\")) { parity_all(&c, argv[2]); return 0; }"
+      "  if (!strcmp(argv[1], \"--parity\")) { parity_all(&c, argv[2]); parity_extra(&c, argv[2]); return 0; }"
       "  if (!strcmp(argv[1], \"--trap\") && argc >= 4) { run_trap(&c, argv[2], argv[3]); return 0; }"
       "  return 2;"
       "}")
@@ -865,7 +937,7 @@
              (r (xa-try
                   (lambda ()
                     (write-probe-ptxs! pdir (cr17-ptx-specs "sm_80"))
-                    (let* ((src (cat (c-probe-hdr) "\n" (c-probe-parity) "\n" (c-probe-traps) "\n"))
+                    (let* ((src (cat (c-probe-hdr) "\n" (c-probe-parity) "\n" (c-probe-parity-extra) "\n" (c-probe-traps) "\n"))
                            (cf (sh/path-join pdir "probe.c"))
                            (bin (sh/path-join pdir "probe"))
                            (_w (write-file cf src))
@@ -876,7 +948,9 @@
                       (run-probe-traps! bin pdir
                         '("sk_blockdim" "sk_gridx" "sk_gridy" "sk_gridz" "sk_short" "sk_align_f32" "sk_align_bf16"
                           "ob_gridz" "ob_gridy" "ob_align_bf16" "rb_gridz" "rb_align_f32"
-                          "dib_gridy" "dib_gridz" "dib_align_f16" "dic_gridx" "dic_gridy" "dic_gridz" "dic_align_bf16"))
+                          "dib_gridy" "dib_gridz" "dib_align_f16" "dic_gridx" "dic_gridy" "dic_gridz" "dic_align_bf16"
+                          "cc_ntid" "cc_gridx_ovf" "cc_gridy" "cc_gridz" "cc_short_src" "cc_short_dst"
+                          "cc_align_f32" "cc_align_bf16" "cc_align_f16"))
                       t))))
              (_rm (sh/rm-rf pdir)))
         (if (eq (at r 0) 'err) (error (str (at r 1))) t)))))
@@ -887,7 +961,7 @@
   (test-nan-smallk! sess 'bf16)
   (test-nan-smallk! sess 'f16)
   (run-driver-probe!)
-  (print "[PASS] Gate 2b: max.NaN.f32 + live C11 driver-API +2B/+4B misaligned FP64 parity (15/15) & 19 strict 719 traps")
+  (print "[PASS] Gate 2b: max.NaN.f32 + live C11 driver-API misaligned/copy-cols/M=37 FP64 parity (24/24) & 28 strict 719 traps")
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -947,7 +1021,12 @@
                       (ok "dw" (rt/rt-fill s 'f16 8 0.0)) (ok "db" (rt/rt-fill s 'f32 8 0.0))))
               (lambda ((k i64)) (klaunch k '(1 1 1) 256 '("r:f32:p:0" "r:f32:p:1" "w:f16:p:2" "w:f32:p:3" "s:u32:4" "s:u32:8")))
               (lambda ((k i64)) (klaunch k '(1 1 1) 256 '("r:f32:p:0" "r:f32:p:1" "w:f16:p:2" "w:f32:p:3" "s:u32:4" "s:u32:9"))))
-  (print "[PASS] Gate 2c: live 719 trap guards on smallk-bias-relu, out-bwd-relu-colsum, and out-bwd-final")
+  (trap-case! launcher "copy-cols-short-dst" (dk/dlrm-copy-cols-name 'f16) (dk/dlrm-copy-cols-ptx 'f16) 2
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 52 1 0.1) 'f16) (ok "dst" (rt/rt-fill s 'f16 64 0.0))))
+              (lambda ((k i64)) (klaunch k '(1 1 1) 256 '("r:f16:p:0" "w:f16:p:1" "s:u32:4" "s:u32:13" "s:u32:16")))
+              (lambda ((k i64)) (klaunch k '(1 1 1) 256 '("r:f16:p:0" "w:f16:p:1" "s:u32:4" "s:u32:13" "s:u32:17"))))
+  (print "[PASS] Gate 2c: live 719 trap guards on smallk-bias-relu, out-bwd-relu-colsum, out-bwd-final, and copy-cols")
   t)
 
 ;; ---------------------------------------------------------------------------
