@@ -611,7 +611,50 @@
        (and want-chunks (fx= olen (len want))
             (equal (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)) want)))))
 
-  ;; Reduced-ceiling self-check for packed-span limit guard and one-shot/large routing boundaries (Sections 4.2 & 7.2).
+  ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
+  (def- push-be32-sb ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Builds a deterministic zlib stream: stored block (prefix) + fixed-Huffman match (len=258, dist=3, EOB).
+  ;; Exercises copy-in-pg (len(prefix)=3 -> po=3, dist=3, k=258) and copy-cross-pg (len(prefix)=32768 -> k1=3, k2=255).
+  (def- make-dist3-len258-zlib ((prefix str) (tail-byte0 i64) (tail-byte1 i64) (tail-byte2 i64)) -> (pair str str)
+    (let* ((plen (len prefix))
+           (nlen (fxxor plen 65535))
+           ((wb !strbuf) (strbuf-new (fx+ plen 258)))
+           ((wb1 !strbuf) (strbuf-push-str! wb prefix))
+           (pat (cat (bytes-byte tail-byte0) (bytes-byte tail-byte1) (bytes-byte tail-byte2)))
+           ((wb2 !strbuf) (push-rep-str wb1 pat 86))
+           (want (strbuf-to-str wb2))
+           (ad (adler32-update 1 want 0 (len want)))
+           ((zb !strbuf) (strbuf-new (fx+ plen 14)))
+           ((z1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! zb 120) 1))
+           ((z2 !strbuf) (strbuf-push-byte! z1 0))
+           ((z3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z2 (fxand plen 255)) (fxshr plen 8)))
+           ((z4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z3 (fxand nlen 255)) (fxshr nlen 8)))
+           ((z5 !strbuf) (strbuf-push-str! z4 prefix))
+           ((z6 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! z5 27) 69) 0))
+           (zstr (strbuf-to-str (push-be32-sb z6 ad))))
+      (cons zstr want)))
+
+  ;; Pushes s into affine strbuf sb k times.
+  (def- push-rep-str ((sb !strbuf) (s str) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+  ;; Verifies a PngInflated chunked result matches want bytes and exact 32 KiB page sizing.
+  (def- selftest-chunks-layout? ((inf PngInflated) (want str) (want-pages i64) (want-last i64)) -> bool
+    (match inf
+      ((PngInfStr _) nil)
+      ((PngInfChunks olen chunks)
+       (and (fx= olen (len want))
+            (fx= (vec-len chunks) want-pages)
+            (fx= (u8-vec-len (vec-ref chunks (fx- want-pages 1))) want-last)
+            (or (fx<= want-pages 1) (fx= (u8-vec-len (vec-ref chunks 0)) 32768))
+            (equal (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)) want)))))
+
+  ;; Reduced-ceiling self-check for packed-span limit guard, routing boundaries, and overlapping page matches.
   (def png-zlib-check-selftest () -> (res/Result i64 str)
     (let* ((payload "hello-world-png-zlib-routing-check")
            (plen (len payload))
@@ -631,6 +674,15 @@
            (small-z (z/zlib-compress small-p))
            (rep-p "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
            (rep-z (z/zlib-compress rep-p))
+           ;; Case 8: in-page overlapping period-3 doubling match (copy-in-pg: po=3, dist=3, k=258).
+           (c8 (make-dist3-len258-zlib "ABC" 65 66 67))
+           (z8 (car c8))
+           (w8 (cdr c8))
+           ;; Case 9: page-crossing overlapping period-3 doubling match (copy-cross-pg: k1=3 from prev, k2=255 in pg).
+           (p9 (cat (bytes-from-tvec (u8-vec-make 32765 65) 0 32765) "XYZ"))
+           (c9 (make-dist3-len258-zlib p9 88 89 90))
+           (z9 (car c9))
+           (w9 (cdr c9))
            (bcap (if (fx> plen zlen) plen zlen))
            (r1 (zlib-inflate-png-slices-with zbytes sp-empty zlen plen 4 4))
            (r2 (zlib-inflate-png-slices-with zbytes sp-four zlen plen 4 4))
@@ -638,7 +690,9 @@
            (r4 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 65536 4))
            (r5 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen bcap 4))
            (r6 (zlib-inflate-png-slices-with small-z (list (cons 0 (len small-z))) (len small-z) (len small-p) (len small-p) 4))
-           (r7 (zlib-inflate-png-slices-with rep-z (list (cons 0 (len rep-z))) (len rep-z) (len rep-p) (len rep-z) 4)))
+           (r7 (zlib-inflate-png-slices-with rep-z (list (cons 0 (len rep-z))) (len rep-z) (len rep-p) (len rep-z) 4))
+           (r8 (zlib-inflate-png-slices-with z8 (list (cons 0 (len z8))) (len z8) (len w8) 4 4))
+           (r9 (zlib-inflate-png-slices-with z9 (list (cons 0 (len z9))) (len z9) (len w9) 4 4)))
       (cond
         ((not (match r1 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
          (res/Err "selftest: empty-padded spans within packed-span cap failed"))
@@ -654,4 +708,8 @@
          (res/Err "selftest: tot-idat-only over threshold did not route to PngInfChunks"))
         ((not (match r7 ((res/Ok v) (selftest-match? v rep-p t)) ((res/Err _) nil)))
          (res/Err "selftest: expected-only over threshold did not route to PngInfChunks"))
-        (t (res/Ok 7))))))
+        ((not (match r8 ((res/Ok v) (selftest-chunks-layout? v w8 1 261)) ((res/Err _) nil)))
+         (res/Err "selftest: in-page overlapping period-3 match failed"))
+        ((not (match r9 ((res/Ok v) (selftest-chunks-layout? v w9 2 258)) ((res/Err _) nil)))
+         (res/Err "selftest: cross-page overlapping period-3 match failed"))
+        (t (res/Ok 9))))))
