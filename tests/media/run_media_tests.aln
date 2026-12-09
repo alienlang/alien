@@ -28,7 +28,9 @@
         (list "tests/media/vp8l_mutants_test.aln" "MEDIA_VP8L_MUTANTS_OK")
         (list "tests/media/w5_camera_test.aln" "MEDIA_W5_CAMERA_OK")
         (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")
-        (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")))
+        (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")
+        (list "tests/media/r4_simd_test.aln" "MEDIA_R4_SIMD_OK")
+        (list "tests/media/r5_pool_cap_test.aln" "MEDIA_R5_POOL_CAP_OK")))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
