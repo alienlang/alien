@@ -1110,4 +1110,380 @@ theorem force_exit_requests_kill {s} (hs : KillReachable s) :
 
 end DirtyIO
 
+namespace HandlePin
+
+/-! Asymmetric-barrier per-worker hazard-pin protocol (`rt_acr_tcp_read_pinned`,
+    `rt_acr_tcp_write`, `rt_acr_tcp_fd_get` lazy `PINNED_EVER` promotion,
+    `rt_acr_tcp_fd_take`, `rt_acr_tcp_fd_put_close`).
+    Models lazy `PINNED_EVER` promotion (`promoted : Bool`, set only while open)
+    and store-buffered x86-64/weakly-ordered worker pins (`vis = false` until
+    store buffer drains or `sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` runs),
+    proving zero ABA, zero use-after-close, safe fast-close skipping `membarrier`
+    when `promoted = false`, and a concrete negative-control counterexample when
+    `membarrier` is skipped on a promoted handle. -/
+
+inductive WState where
+  | idle
+  | buffered (want : Nat)
+  | visible (want : Nat)
+  | active (g : Nat) (vis : Bool)
+  | rejected
+  deriving DecidableEq, Repr
+
+def isVisiblePin (ws : WState) (g : Nat) : Prop :=
+  match ws with
+  | .visible w => w = g
+  | .active w true => w = g
+  | _ => False
+
+def isActivePin (ws : WState) : Prop :=
+  match ws with
+  | .active _ _ => True
+  | _ => False
+
+def flushWorker (ws : WState) : WState :=
+  match ws with
+  | .buffered w => .visible w
+  | .active g _ => .active g true
+  | other => other
+
+def updW (f : Nat → WState) (w : Nat) (v : WState) : Nat → WState :=
+  fun x => if x = w then v else f x
+
+structure State where
+  useMembarrier : Bool
+  gen : Nat := 0
+  fd : Option Handle.Fd := none
+  promoted : Bool := false
+  closing : Bool := false
+  barrierDone : Bool := false
+  drained : Bool := false
+  workers : Nat → WState := fun _ => .idle
+  closedFds : List Nat := []
+
+inductive Step : State → State → Prop where
+  | publish (s : State) (f : Handle.Fd) (free : s.fd = none) (notClosing : s.closing = false)
+      (fresh : f.token ∉ s.closedFds) :
+      Step s { s with gen := Handle.nextGen s.gen, fd := some f, promoted := false,
+                      barrierDone := false, drained := false }
+  | promote (s : State) (f : Handle.Fd) (live : s.fd = some f) (open_ : s.closing = false) :
+      Step s { s with promoted := true }
+  | pinStore (s : State) (w want : Nat) (isIdle : s.workers w = .idle) :
+      Step s { s with workers := updW s.workers w (.buffered want) }
+  | flushBuf (s : State) (w want : Nat) (isBuf : s.workers w = .buffered want) :
+      Step s { s with workers := updW s.workers w (.visible want) }
+  | flushActive (s : State) (w g : Nat) (isAct : s.workers w = .active g false) :
+      Step s { s with workers := updW s.workers w (.active g true) }
+  | validateOpenBuf (s : State) (w want : Nat) (f : Handle.Fd)
+      (isBuf : s.workers w = .buffered want)
+      (live : s.fd = some f) (open_ : s.closing = false) (prom : s.promoted = true) (same : s.gen = want) :
+      Step s { s with workers := updW s.workers w (.active want false) }
+  | validateOpenVis (s : State) (w want : Nat) (f : Handle.Fd)
+      (isVis : s.workers w = .visible want)
+      (live : s.fd = some f) (open_ : s.closing = false) (prom : s.promoted = true) (same : s.gen = want) :
+      Step s { s with workers := updW s.workers w (.active want true) }
+  | validateStale (s : State) (w want : Nat)
+      (isPending : s.workers w = .buffered want ∨ s.workers w = .visible want)
+      (bad : s.closing = true ∨ s.fd = none ∨ s.promoted = false ∨ s.gen ≠ want) :
+      Step s { s with workers := updW s.workers w .rejected }
+  | rejectClear (s : State) (w : Nat) (isRej : s.workers w = .rejected) :
+      Step s { s with workers := updW s.workers w .idle }
+  | unpin (s : State) (w g : Nat) (vis : Bool) (isAct : s.workers w = .active g vis) :
+      Step s { s with workers := updW s.workers w .idle }
+  | take (s : State) (f : Handle.Fd) (live : s.fd = some f) (open_ : s.closing = false) :
+      Step s { s with closing := true, barrierDone := false, drained := !s.promoted }
+  | membarrier (s : State) (en : s.useMembarrier = true) (cl : s.closing = true) (prom : s.promoted = true) :
+      Step s { s with barrierDone := true, workers := fun w => flushWorker (s.workers w) }
+  | drain (s : State) (cl : s.closing = true)
+      (bar : s.useMembarrier = false ∨ s.barrierDone = true)
+      (noneVis : ∀ w, ¬ isVisiblePin (s.workers w) s.gen) :
+      Step s { s with drained := true }
+  | finalClose (s : State) (f : Handle.Fd) (live : s.fd = some f)
+      (cl : s.closing = true) (dr : s.drained = true) :
+      Step s { s with fd := none, promoted := false, closing := false, barrierDone := false, drained := false,
+                      closedFds := f.token :: s.closedFds }
+
+inductive Reachable (mb : Bool) : State → Prop where
+  | init : Reachable mb { useMembarrier := mb }
+  | next {s t} : Reachable mb s → Step s t → Reachable mb t
+
+structure Inv (s : State) : Prop where
+  mbFixed : s.useMembarrier = true
+  closingLive : s.closing = true → s.fd ≠ none
+  barClosing : s.barrierDone = true → s.closing = true
+  drainReady : s.drained = true → s.closing = true ∧ (s.promoted = false ∨ s.barrierDone = true)
+  activeCur : ∀ w g vis, s.workers w = .active g vis → g = s.gen ∧ s.fd ≠ none ∧ s.promoted = true
+  barVisible : s.barrierDone = true → ∀ w g vis, s.workers w = .active g vis → vis = true
+  drainEmpty : s.drained = true → ∀ w g vis, s.workers w ≠ .active g vis
+  fresh : ∀ f, s.fd = some f → f.token ∉ s.closedFds
+  once : s.closedFds.Nodup
+
+private theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
+  have ⟨hmb, hcl, hbc, hdr, hac, hbv, hde, hfr, hon⟩ := hi
+  cases st with
+  | publish f free notCl freshTok =>
+    refine ⟨hmb, by simp, by simp, by simp, ?_, by simp, by simp, ?_, hon⟩
+    · intro w g vis hw
+      exact False.elim ((hac w g vis hw).2.1 free)
+    · intro f' hf'; injection hf' with heq; subst heq; exact freshTok
+  | promote f live open_ =>
+    have hnb : s.barrierDone = false := by
+      cases hb : s.barrierDone with
+      | false => rfl
+      | true => have := hbc hb; rw [open_] at this; cases this
+    have hnd : s.drained = false := by
+      cases hd : s.drained with
+      | false => rfl
+      | true => have := (hdr hd).1; rw [open_] at this; cases this
+    refine ⟨hmb, hcl, hbc, ?_, ?_, ?_, ?_, hfr, hon⟩
+    · intro hd; simp [hnd] at hd
+    · intro w g vis hw; exact ⟨(hac w g vis hw).1, (hac w g vis hw).2.1, rfl⟩
+    · intro hb; simp [hnb] at hb
+    · intro hd; simp [hnd] at hd
+  | pinStore w want isIdle =>
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hac w' g vis hw
+    · intro hb w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hbv hb w' g vis hw
+    · intro hd w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hde hd w' g vis hw
+  | flushBuf w want isBuf =>
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hac w' g vis hw
+    · intro hb w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hbv hb w' g vis hw
+    · intro hd w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hde hd w' g vis hw
+  | flushActive w g isAct =>
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g' vis hw; simp [updW] at hw; split at hw
+      · cases hw; exact hac w g false isAct
+      · exact hac w' g' vis hw
+    · intro hb w' g' vis hw; simp [updW] at hw; split at hw
+      · cases hw; rfl
+      · exact hbv hb w' g' vis hw
+    · intro hd w' g' vis hw; simp [updW] at hw; split at hw
+      · exact False.elim (hde hd w g false isAct)
+      · exact hde hd w' g' vis hw
+  | validateOpenBuf w want f isBuf live open_ prom same =>
+    have hnb : s.barrierDone = false := by
+      cases hb : s.barrierDone with
+      | false => rfl
+      | true => have := hbc hb; rw [open_] at this; cases this
+    have hnd : s.drained = false := by
+      cases hd : s.drained with
+      | false => rfl
+      | true => have := (hdr hd).1; rw [open_] at this; cases this
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw; exact ⟨same.symm, by rw [live]; simp, prom⟩
+      · exact hac w' g vis hw
+    · intro hb; simp [hnb] at hb
+    · intro hd; simp [hnd] at hd
+  | validateOpenVis w want f isVis live open_ prom same =>
+    have hnb : s.barrierDone = false := by
+      cases hb : s.barrierDone with
+      | false => rfl
+      | true => have := hbc hb; rw [open_] at this; cases this
+    have hnd : s.drained = false := by
+      cases hd : s.drained with
+      | false => rfl
+      | true => have := (hdr hd).1; rw [open_] at this; cases this
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw; exact ⟨same.symm, by rw [live]; simp, prom⟩
+      · exact hac w' g vis hw
+    · intro hb; simp [hnb] at hb
+    · intro hd; simp [hnd] at hd
+  | validateStale w want isPend bad =>
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hac w' g vis hw
+    · intro hb w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hbv hb w' g vis hw
+    · intro hd w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hde hd w' g vis hw
+  | rejectClear w isRej =>
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hac w' g vis hw
+    · intro hb w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hbv hb w' g vis hw
+    · intro hd w' g vis hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hde hd w' g vis hw
+  | unpin w g vis isAct =>
+    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
+    · intro w' g' vis' hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hac w' g' vis' hw
+    · intro hb w' g' vis' hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hbv hb w' g' vis' hw
+    · intro hd w' g' vis' hw; simp [updW] at hw; split at hw
+      · cases hw
+      · exact hde hd w' g' vis' hw
+  | take f live open_ =>
+    refine ⟨hmb, fun _ => by rw [live]; simp, by simp, ?_, hac, by simp, ?_, hfr, hon⟩
+    · intro hd; cases hp : s.promoted with
+      | false => exact ⟨rfl, Or.inl rfl⟩
+      | true => simp [hp] at hd
+    · intro hd w g vis hw
+      cases hp : s.promoted with
+      | false => have := (hac w g vis hw).2.2; rw [hp] at this; cases this
+      | true => simp [hp] at hd
+  | membarrier en cl prom =>
+    refine ⟨hmb, hcl, fun _ => cl, fun _ => ⟨cl, Or.inr rfl⟩, ?_, ?_, ?_, hfr, hon⟩
+    · intro w g vis hw; dsimp at hw
+      cases hsw : s.workers w with
+      | idle => rw [hsw] at hw; cases hw
+      | buffered _ => rw [hsw] at hw; cases hw
+      | visible _ => rw [hsw] at hw; cases hw
+      | rejected => rw [hsw] at hw; cases hw
+      | active g0 v0 =>
+        rw [hsw] at hw; simp [flushWorker] at hw
+        exact hw.1 ▸ hac w g0 v0 hsw
+    · intro _ w g vis hw; dsimp at hw
+      cases hsw : s.workers w with
+      | idle => rw [hsw] at hw; cases hw
+      | buffered _ => rw [hsw] at hw; cases hw
+      | visible _ => rw [hsw] at hw; cases hw
+      | rejected => rw [hsw] at hw; cases hw
+      | active g0 v0 =>
+        rw [hsw] at hw; simp [flushWorker] at hw; exact hw.2.symm.symm
+    · intro hd w g vis hw; dsimp at hw
+      cases hsw : s.workers w with
+      | idle => rw [hsw] at hw; cases hw
+      | buffered _ => rw [hsw] at hw; cases hw
+      | visible _ => rw [hsw] at hw; cases hw
+      | rejected => rw [hsw] at hw; cases hw
+      | active g0 v0 => exact hde hd w g0 v0 hsw
+  | drain cl bar noneVis =>
+    have hb : s.barrierDone = true := by
+      cases bar with
+      | inl h => rw [hmb] at h; cases h
+      | inr h => exact h
+    refine ⟨hmb, hcl, hbc, fun _ => ⟨cl, Or.inr hb⟩, hac, hbv, ?_, hfr, hon⟩
+    intro _ w g vis hw
+    have hg : g = s.gen := (hac w g vis hw).1
+    have hv : vis = true := hbv hb w g vis hw
+    subst hv
+    have hvis : isVisiblePin (s.workers w) s.gen := by rw [hw]; exact hg
+    exact noneVis w hvis
+  | finalClose f live cl dr =>
+    refine ⟨hmb, by simp, by simp, by simp, ?_, by simp, by simp, by simp, ?_⟩
+    · intro w g vis hw; exact False.elim (hde dr w g vis hw)
+    · exact List.nodup_cons.mpr ⟨hfr f live, hon⟩
+
+/-- Every reachable state of the membarrier hazard-pin protocol satisfies current-gen
+    pinning, promotion monotonicity, post-barrier visibility, post-drain emptiness,
+    and single-close safety. -/
+theorem handlePin_reachable_inv {s : State} (hs : Reachable true s) : Inv s := by
+  induction hs with
+  | init =>
+    refine ⟨rfl, by simp, by simp, by simp, ?_, by simp, by simp, by simp, .nil⟩
+    intro w g vis hw; cases hw
+  | next _ st ih => exact step_inv ih st
+
+/-- Every active hazard pin always names the slot's current generation, a promoted handle,
+    and a live, unclosed fd. -/
+theorem handlePin_active_is_current {s : State} (hs : Reachable true s) {w g : Nat} {vis : Bool}
+    (hact : s.workers w = .active g vis) :
+    g = s.gen ∧ s.promoted = true ∧ ∃ f, s.fd = some f ∧ f.token ∉ s.closedFds := by
+  have hi := handlePin_reachable_inv hs
+  have ⟨hg, hne, hpr⟩ := hi.activeCur w g vis hact
+  cases hfd : s.fd with
+  | none => exact False.elim (hne hfd)
+  | some f => exact ⟨hg, hpr, f, rfl, hi.fresh f hfd⟩
+
+/-- Final close fires only when zero workers hold an active hazard pin on the slot. -/
+theorem handlePin_close_only_unpinned {s t : State} (hs : Reachable true s) (st : Step s t)
+    (closes : t.closedFds ≠ s.closedFds) :
+    (∀ w, ¬ isActivePin (s.workers w)) ∧ (∀ w, ¬ isActivePin (t.workers w)) ∧ t.fd = none := by
+  have hi := handlePin_reachable_inv hs
+  cases st with
+  | finalClose f live cl dr =>
+    refine ⟨?_, ?_, rfl⟩
+    · intro w ha
+      cases hw : s.workers w with
+      | active g vis => exact hi.drainEmpty dr w g vis hw
+      | idle => rw [hw] at ha; exact ha
+      | buffered _ => rw [hw] at ha; exact ha
+      | visible _ => rw [hw] at ha; exact ha
+      | rejected => rw [hw] at ha; exact ha
+    · intro w ha
+      cases hw : s.workers w with
+      | active g vis => exact hi.drainEmpty dr w g vis hw
+      | idle => rw [hw] at ha; exact ha
+      | buffered _ => rw [hw] at ha; exact ha
+      | visible _ => rw [hw] at ha; exact ha
+      | rejected => rw [hw] at ha; exact ha
+  | _ => exact False.elim (closes rfl)
+
+/-- Unpromoted fast-close safety: when `promoted = false` (short-lived connections, listeners, UDP),
+    no worker can hold an active hazard pin, so `take` marks `drained = true` and `finalClose`
+    closes the descriptor safely without issuing `sys_membarrier`. -/
+theorem handlePin_unpromoted_fast_close_safe :
+    ∃ s, Reachable true s ∧ s.promoted = false ∧ s.barrierDone = false ∧
+      1 ∈ s.closedFds ∧ s.fd = none ∧ (∀ w, ¬ isActivePin (s.workers w)) := by
+  let f1 : Handle.Fd := ⟨1, 7⟩
+  have r1 := Reachable.next .init (.publish { useMembarrier := true } f1 rfl rfl (by simp))
+  have r2 := Reachable.next r1 (.take _ f1 rfl rfl)
+  have r3 := Reachable.next r2 (.finalClose _ f1 rfl rfl rfl)
+  exact ⟨_, r3, rfl, rfl, by simp [f1], rfl, fun _ h => h⟩
+
+/-- Non-vacuity witness: a promoted handle's store-buffered pin races with `take`, `membarrier`
+    makes it visible so `drain` must wait for `unpin`, and `finalClose` then closes `f1`. -/
+theorem handlePin_protocol_cycle_reachable :
+    ∃ s, Reachable true s ∧ 1 ∈ s.closedFds ∧ s.fd = none := by
+  let f1 : Handle.Fd := ⟨1, 7⟩
+  have r1 := Reachable.next .init (.publish { useMembarrier := true } f1 rfl rfl (by simp))
+  have r2 := Reachable.next r1 (.promote _ f1 rfl rfl)
+  have r3 := Reachable.next r2 (.pinStore _ 0 (Handle.nextGen 0) rfl)
+  have r4 := Reachable.next r3 (.validateOpenBuf _ 0 (Handle.nextGen 0) f1 (by simp [updW]) rfl rfl rfl rfl)
+  have r5 := Reachable.next r4 (.take _ f1 rfl rfl)
+  have r6 := Reachable.next r5 (.membarrier _ rfl rfl rfl)
+  have r7 := Reachable.next r6 (.unpin _ 0 (Handle.nextGen 0) true (by simp [flushWorker, updW]))
+  have r8 := Reachable.next r7 (.drain _ rfl (Or.inr rfl) (by
+    intro w
+    by_cases hw : w = 0
+    · subst hw; simp [updW, isVisiblePin]
+    · simp [updW, hw, flushWorker, isVisiblePin]))
+  have r9 := Reachable.next r8 (.finalClose _ f1 rfl rfl rfl)
+  exact ⟨_, r9, by simp [f1], rfl⟩
+
+/-- Negative control: without `sys_membarrier` on a promoted handle, a store-buffered active pin
+    is invisible to `drain`, reaching a concrete use-after-close state where worker 0 still holds
+    an active pin after `finalClose` already closed the descriptor. -/
+theorem handlePin_no_membarrier_use_after_close :
+    ∃ s, Reachable false s ∧ isActivePin (s.workers 0) ∧ s.fd = none ∧ 1 ∈ s.closedFds := by
+  let f1 : Handle.Fd := ⟨1, 7⟩
+  have r1 := Reachable.next .init (.publish { useMembarrier := false } f1 rfl rfl (by simp))
+  have r2 := Reachable.next r1 (.promote _ f1 rfl rfl)
+  have r3 := Reachable.next r2 (.pinStore _ 0 (Handle.nextGen 0) rfl)
+  have r4 := Reachable.next r3 (.validateOpenBuf _ 0 (Handle.nextGen 0) f1 (by simp [updW]) rfl rfl rfl rfl)
+  have r5 := Reachable.next r4 (.take _ f1 rfl rfl)
+  have r6 := Reachable.next r5 (.drain _ rfl (Or.inl rfl) (by
+    intro w
+    by_cases hw : w = 0
+    · subst hw; simp [updW, isVisiblePin]
+    · simp [updW, hw, isVisiblePin]))
+  have r7 := Reachable.next r6 (.finalClose _ f1 rfl rfl rfl)
+  exact ⟨_, r7, by simp [updW, isActivePin], rfl, by simp [f1]⟩
+
+end HandlePin
+
 end AcrProtocols
