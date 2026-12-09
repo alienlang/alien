@@ -323,6 +323,8 @@
     (xa-write-elf-raw (cat work "/a64_hal_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
     (write-file (cat work "/a64_hal_sym_offsets.txt")
       (xa-hal-sym-offs-loop all-names (nth 1 t2-elf) t2-sz 4194304 ""))
+    (write-file (cat work "/a64_hal_runner_sym_offsets.txt")
+      (xa-hal-sym-offs-loop unpriv-names (nth 1 runner-elf) (nth 2 runner-elf) 4194304 ""))
     (write-file (cat work "/a64_hal_leaves.S")
       (cat ".section .text,\"ax\",@progbits\n.balign 4\na64_hal_leaves:\n"
            ".incbin \"a64_hal_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
