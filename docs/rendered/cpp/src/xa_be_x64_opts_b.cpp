@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -963,10 +963,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
-/// liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
-/// slot-store removal.
-[[nodiscard]] AlVal xa_be_x64_peephole_sv(auto ir_list, auto fr, auto has_jtbl_p, auto has_fp_get_p, auto cmod_in, auto cmod_out, auto cold_first, auto call_arity_m, auto sv_m) {
+/// Run the full x86-64 peephole pipeline with explicit `mv-ret-p` multi-return liveness seeding: exact jump-table label
+/// seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
+/// dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
+[[nodiscard]] AlVal xa_be_x64_peephole_sv_ex(auto ir_list, auto fr, auto has_jtbl_p, auto has_fp_get_p, auto cmod_in, auto cmod_out, auto cold_first, auto call_arity_m, auto sv_m, auto mv_ret_p) {
   if (al_is_null(ir_list)) {
     return ir_list;
   } else {
@@ -1024,12 +1024,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{2}, pre)
     );
     const auto ref2 = xa_be_x64_collect_ref_lbls(al_head(rot), ref0);
-    const auto p2 = xa_be_x64_liveness_opt_r2(
+    const auto p2 = xa_be_x64_liveness_opt_r3(
       al_head(rot),
       ref2,
       cold_first,
       call_arity_m,
-      al_if(al_truthy(has_fp_get_p), [&]() { return nullptr; }, [&]() { return safe_slot_min; })
+      al_if(al_truthy(has_fp_get_p), [&]() { return nullptr; }, [&]() { return safe_slot_min; }),
+      mv_ret_p
     );
     const auto p3 = xa_be_x64_post_lv_br_clean(p2, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
     const auto p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
@@ -1037,6 +1038,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min);
     return xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p);
   }
+}
+
+/// Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
+[[nodiscard]] AlVal xa_be_x64_peephole_sv(auto ir_list, auto fr, auto has_jtbl_p, auto has_fp_get_p, auto cmod_in, auto cmod_out, auto cold_first, auto call_arity_m, auto sv_m) {
+  return xa_be_x64_peephole_sv_ex(
+    ir_list,
+    fr,
+    has_jtbl_p,
+    has_fp_get_p,
+    cmod_in,
+    cmod_out,
+    cold_first,
+    call_arity_m,
+    sv_m,
+    nullptr
+  );
 }
 
 /// Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`.
@@ -2474,10 +2491,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-/// remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
-/// header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-[[nodiscard]] AlVal xa_be_x64_remap_callee_saved(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_arity_m) {
+/// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference (with
+/// explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
+/// callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
+/// and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
+[[nodiscard]] AlVal xa_be_x64_remap_callee_saved_ex(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_arity_m, auto mv_ret_p) {
   if (al_is_null(ir) ||
     al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
     al_truthy(xa_be_x64_fr_counted_p(fr)) ||
@@ -2512,7 +2530,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         nullptr,
         nullptr,
-        nullptr,
+        mv_ret_p,
         nullptr,
         AlMap{}
       );
@@ -2570,6 +2588,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   }
+}
+
+/// Backwards-compatible 5-argument callee-saved remapper entry point (`mv-ret-p` inferred from TC ops only).
+[[nodiscard]] AlVal xa_be_x64_remap_callee_saved(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_arity_m) {
+  return xa_be_x64_remap_callee_saved_ex(
+    ir,
+    fr,
+    clo_self_vids,
+    has_fp_get_p,
+    call_arity_m,
+    nullptr
+  );
 }
 
 /// Return `(cons rmask wmask)` of GPRs read/written by a pure/load/cmp instruction allowed in shrink-wrap hoisted
@@ -5633,6 +5663,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_pair(clo_self_vids) ||
     (al_truthy(xa_be_x64_fr_counted_p(fr)) &&
       (!(xa_be_x64_fr_n_tot(fr) == xa_list_len(xa_be_x64_fr_saved_roots(fr))))) ||
+    ((!al_is_null(air_l_fn)) &&
+      (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), int64_t{0}) >= int64_t{2})) ||
     al_truthy(xa_cmod_sandbox_p(cmod))) {
     return al_cons(ir, cmod);
   } else {

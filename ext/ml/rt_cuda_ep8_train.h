@@ -3760,6 +3760,32 @@ typedef struct {
 
 static RtEp8tState g_ep8t;
 
+static CUresult rt_ep8t_h2d_async(RtState *st, CUdeviceptr dst, const void *src, size_t n) {
+    if (st->cu.cuMemcpyHtoDAsync_v2) return st->cu.cuMemcpyHtoDAsync_v2(dst, src, n, st->cu.stream);
+    return st->cu.cuMemcpyHtoD_v2(dst, src, n);
+}
+
+static CUresult rt_ep8t_d2h_sync(RtState *st, void *dst, CUdeviceptr src, size_t n) {
+    if (st->cu.cuMemcpyDtoHAsync_v2) {
+        CUresult r = st->cu.cuMemcpyDtoHAsync_v2(dst, src, n, st->cu.stream);
+        if (r != CUDA_SUCCESS) return r;
+        return rt_cuda_sync(st);
+    }
+    CUresult r = rt_cuda_sync(st);
+    if (r != CUDA_SUCCESS) return r;
+    return st->cu.cuMemcpyDtoH_v2(dst, src, n);
+}
+
+static CUresult rt_ep8t_d2d_async(RtState *st, CUdeviceptr dst, CUdeviceptr src, size_t n) {
+    if (st->cu.cuMemcpyDtoDAsync_v2) return st->cu.cuMemcpyDtoDAsync_v2(dst, src, n, st->cu.stream);
+    if (st->cu.cuMemcpyDtoD_v2) {
+        CUresult r = rt_cuda_sync(st);
+        if (r != CUDA_SUCCESS) return r;
+        return st->cu.cuMemcpyDtoD_v2(dst, src, n);
+    }
+    return (CUresult)801; /* CUDA_ERROR_NOT_SUPPORTED */
+}
+
 static bool rt_ep8t_buf_ensure(RtState *st, RtEp8tBuf *b, size_t need, CUdeviceptr *out) {
     size_t want = need > 16u ? need : 16u;
     if (b->ptr && b->cap >= want) {
@@ -4057,7 +4083,7 @@ static bool rt_ep8t_alltoallv(RtState *st, RtDistGroup *pg,
         size_t nbytes = (size_t)send_cnt[r] * row_bytes;
         CUdeviceptr s = send_ptr + (size_t)send_off[r] * row_bytes;
         CUdeviceptr d = recv_ptr + (size_t)recv_off[r] * row_bytes;
-        if (st->cu.cuMemcpyDtoDAsync_v2(d, s, nbytes, stream) != CUDA_SUCCESS) {
+        if (rt_ep8t_d2d_async(st, d, s, nbytes) != CUDA_SUCCESS) {
             RT_EP8T_ERR("ERR_CUDA", "EP8T alltoallv self copy failed");
             return false;
         }
@@ -4604,9 +4630,8 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *payload, size_t psz,
         if (gslot < 0) { strcpy(errcode, "ERR_OOM"); goto cleanup; }
         uint64_t out_h = 0;
         if (!rt_dist_allgather_into(st, pg_id, seq, cnt_slot_h, gcnt_all_h, &out_h, errcode, errbuf, errsz)) goto cleanup;
-        if (st->cu.cuMemcpyDtoHAsync_v2(all_counts, st->slots[gslot].dev_ptr,
-                                        (size_t)W * (size_t)E * sizeof(int32_t), st->cu.stream) != CUDA_SUCCESS ||
-            rt_cuda_sync(st) != CUDA_SUCCESS) {
+        if (rt_ep8t_d2h_sync(st, all_counts, st->slots[gslot].dev_ptr,
+                             (size_t)W * (size_t)E * sizeof(int32_t)) != CUDA_SUCCESS) {
             RT_EP8T_ERR("ERR_CUDA", "EP8T_MOE_EP_FWD: all_counts readback failed");
             goto cleanup;
         }
@@ -4618,8 +4643,7 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *payload, size_t psz,
             }
         }
     } else {
-        if (st->cu.cuMemcpyDtoHAsync_v2(all_counts[0], d_cnt, (size_t)E * sizeof(int32_t), st->cu.stream) != CUDA_SUCCESS ||
-            rt_cuda_sync(st) != CUDA_SUCCESS) {
+        if (rt_ep8t_d2h_sync(st, all_counts[0], d_cnt, (size_t)E * sizeof(int32_t)) != CUDA_SUCCESS) {
             RT_EP8T_ERR("ERR_CUDA", "EP8T_MOE_EP_FWD: local counts readback failed");
             goto cleanup;
         }
@@ -4778,11 +4802,12 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *payload, size_t psz,
 
     /* Selective MoE comm-checkpoint (cache_bwd == 2): save post-dispatch d_recv with graceful OOM fallback. */
     const char *fr_env = getenv("ALIEN_ML_EP8_FORCE_REMAT");
-    bool cc_ok = (cache_bwd == 2 && !(fr_env && fr_env[0] == '1' && fr_env[1] == '\0'));
+    bool has_d2d = (st->cu.cuMemcpyDtoDAsync_v2 != NULL || st->cu.cuMemcpyDtoD_v2 != NULL);
+    bool cc_ok = (cache_bwd == 2 && has_d2d && !(fr_env && fr_env[0] == '1' && fr_env[1] == '\0'));
     if (cc_ok && nr_tot > 0) {
         CUdeviceptr d_crecv = 0;
         if (!rt_ep8t_buf_ensure(st, &pl->c_recv, recv_bytes, &d_crecv) ||
-            st->cu.cuMemcpyDtoDAsync_v2(d_crecv, d_recv, recv_bytes, st->cu.stream) != CUDA_SUCCESS) {
+            rt_ep8t_d2d_async(st, d_crecv, d_recv, recv_bytes) != CUDA_SUCCESS) {
             if (!st->poisoned) (void)rt_cuda_sync(st);
             rt_ep8t_free_plan_comm_cache(st, pl);
             cc_ok = false;
@@ -4856,11 +4881,11 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *payload, size_t psz,
             !rt_ep8t_buf_ensure(st, &pl->c_ids, tk_b, &p_id) ||
             !rt_ep8t_buf_ensure(st, &pl->c_wts, tk_b, &p_wt) ||
             !rt_ep8t_buf_ensure(st, &pl->c_perm, tk_b, &p_pm) ||
-            st->cu.cuMemcpyDtoDAsync_v2(p_ret, ws_ret->dev_ptr, tk_d_b, st->cu.stream) != CUDA_SUCCESS ||
-            st->cu.cuMemcpyDtoDAsync_v2(p_pr, ws_probs->dev_ptr, probs_b, st->cu.stream) != CUDA_SUCCESS ||
-            st->cu.cuMemcpyDtoDAsync_v2(p_id, ws_ids->dev_ptr, tk_b, st->cu.stream) != CUDA_SUCCESS ||
-            st->cu.cuMemcpyDtoDAsync_v2(p_wt, ws_wts->dev_ptr, tk_b, st->cu.stream) != CUDA_SUCCESS ||
-            st->cu.cuMemcpyDtoDAsync_v2(p_pm, ws_perm->dev_ptr, tk_b, st->cu.stream) != CUDA_SUCCESS) {
+            rt_ep8t_d2d_async(st, p_ret, ws_ret->dev_ptr, tk_d_b) != CUDA_SUCCESS ||
+            rt_ep8t_d2d_async(st, p_pr, ws_probs->dev_ptr, probs_b) != CUDA_SUCCESS ||
+            rt_ep8t_d2d_async(st, p_id, ws_ids->dev_ptr, tk_b) != CUDA_SUCCESS ||
+            rt_ep8t_d2d_async(st, p_wt, ws_wts->dev_ptr, tk_b) != CUDA_SUCCESS ||
+            rt_ep8t_d2d_async(st, p_pm, ws_perm->dev_ptr, tk_b) != CUDA_SUCCESS) {
             if (!st->poisoned) (void)rt_cuda_sync(st);
             rt_ep8t_free_plan_comm_cache(st, pl);
             cc_ok = false;
@@ -4882,7 +4907,10 @@ static int rt_ep8t_moe_ep_fwd(RtState *st, char **a, char *payload, size_t psz,
     ok = true;
 
 cleanup:
-    if (!ok && !st->poisoned) (void)rt_cuda_sync(st);
+    if (!ok) {
+        if (!st->poisoned) (void)rt_cuda_sync(st);
+        rt_ep8t_free_plan_comm_cache(st, pl);
+    }
     if (cnt_slot_h) rt_free_slot_idx(st, rt_handle_slot(cnt_slot_h));
     if (gcnt_all_h) rt_free_slot_idx(st, rt_handle_slot(gcnt_all_h));
     if (psum_slot_h) rt_free_slot_idx(st, rt_handle_slot(psum_slot_h));
@@ -4918,11 +4946,12 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
         if (!pg) return -1;
     }
     int W = pg ? pg->world_size : 1;
+    int rank = pg ? pg->rank : 0;
     if (!rt_ep8t_check_dims(W, T, D, I, E, K, R, lora_alpha_d, norm_topk, aux_alpha_d, errcode, errbuf, errsz))
         return -1;
     RtEp8tPlan *pl = &g_ep8t.plans[plan_slot];
     if (!pl->valid || (!pl->has_cache && !pl->has_comm_cache) ||
-        pl->W != W || pl->T != T || pl->D != D || pl->I != I || pl->E != E || pl->K != K) {
+        pl->W != W || pl->rank != rank || pl->T != T || pl->D != D || pl->I != I || pl->E != E || pl->K != K) {
         RT_EP8T_ERR("ERR_INVALID_ARG", "EP8T_MOE_EP_BWD: missing or mismatched cached forward plan");
         return -1;
     }
@@ -5075,7 +5104,7 @@ static int rt_ep8t_moe_ep_bwd(RtState *st, char **a, char *errcode, char *errbuf
 
     /* 2. Router backward (with exact Switch aux_loss grad) -> d_logits_bf16 [T, E] */
     if (aux_alpha_d > 0.0) {
-        if (st->cu.cuMemcpyHtoDAsync_v2(d_gcnt, pl->global_counts, (size_t)E * sizeof(int32_t), st->cu.stream) != CUDA_SUCCESS) {
+        if (rt_ep8t_h2d_async(st, d_gcnt, pl->global_counts, (size_t)E * sizeof(int32_t)) != CUDA_SUCCESS) {
             RT_EP8T_ERR("ERR_CUDA", "EP8T_MOE_EP_BWD: gcnt upload failed");
             goto cleanup;
         }
