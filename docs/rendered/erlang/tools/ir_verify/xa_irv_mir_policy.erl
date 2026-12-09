@@ -403,7 +403,7 @@ xav_amir_jtbl_bounds_err(Ins, St, Tlbl, Span, FnName, Idx) ->
 %% Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 %% Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 %% raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-%% rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+%% rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 % local
 % -spec xav_amir_rt_core_allow_p(string()) -> boolean().
 xav_amir_rt_core_allow_p(Lbl) ->
@@ -1112,7 +1112,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_to_f32_vec") orelse
                     (Nm =:= "rt_b_bytes_crc32c") orelse
                     (Nm =:= "rt_b_bytes_keccak_absorb") orelse
-                    (Nm =:= "rt_b_bytes_blake2b")) of
+                    (Nm =:= "rt_b_bytes_blake2b") orelse
+                    (Nm =:= "rt_b_bytes_modexp_ct")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
                         (Nm =:= "rt_b_bytes_xxh32") orelse
@@ -1972,7 +1973,8 @@ xav_amir_rt_arity(Tgt) ->
                                         (Tgt =:= "rt_str_range_to_str") orelse
                                         (Tgt =:= "rt_str_range_to_sym") orelse
                                         (Tgt =:= "rt_crc32c_hw") orelse
-                                        (Tgt =:= "rt_sha256_blocks_shani")) of
+                                        (Tgt =:= "rt_sha256_blocks_shani") orelse
+                                        (Tgt =:= "rt_sha1_blocks_shani")) of
                                         true -> 3;
                                         false -> case ((Tgt =:= "rt_map_get_str_range") orelse
                                             (Tgt =:= "rt_str_range_eq") orelse

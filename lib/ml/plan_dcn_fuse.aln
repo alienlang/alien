@@ -1244,11 +1244,21 @@
   (def- reg-ids ((refs (list str)) (acc (list i64))) -> (list i64)
     (if (null refs) (reverse acc) (reg-ids (cdr refs) (cons (plain-reg (car refs)) acc))))
 
+  ;; True when every kernel id in kids is positive.
+  (def- kids-pos-p ((kids (list i64))) -> bool
+    (cond ((null kids) t) ((not (fx> (car kids) 0)) nil) (t (kids-pos-p (cdr kids)))))
+
   ;; The whole DCN-V2 plan for cfg c with kernel ids kids (fwd [dy fin bce], dcn-kernel-specs order). Infer:
   ;; one output, the f32 [rows, 1] logits. Train: loss f32 [1], then dW_l [cols, cols] and db_l [cols] for
   ;; l = 0 .. layers - 1, then head.w [1, cols] and head.b [1] grads, all in grad-dt.
   (def dcn-fused-plan ((c DcnCfg) (kids (list i64))) -> DcnPlan
-    (let* ((dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
+    (let* ((cerr (dcn-cfg-error c))
+           (_ec (if (equal cerr "") t (error (cat "dcn-fused-plan: invalid DcnCfg: " cerr))))
+           (need-k (fx+ (if (dcncfg-train c) 4 1) (if (dcn-f32-nn-p c) 1 0)))
+           (_ek (if (and (fx= (length kids) need-k) (kids-pos-p kids))
+                  t
+                  (error (cat "dcn-fused-plan: expected " (str need-k) " positive kernel ids, got " (str (length kids))))))
+           (dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
            (e0 (if (eq (dcncfg-x-dt c) dt) (cons "p:0" (make-la nil 0)) (emit (make-la nil 0) (cat "CAST " (str dt) " p:0"))))
            (fw (fwd-layers c (car kids) (if (dcn-f32-nn-p c) (last-i64 kids) -1) (car e0) (car e0) 0 nil (cdr e0)))
            (xs (car fw)))

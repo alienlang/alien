@@ -1024,8 +1024,14 @@
     (crc32ch (xa-be-a64-dproc2-word 448812032 a1 a2 a3))
     (crc32cw (xa-be-a64-dproc2-word 448813056 a1 a2 a3))
     (crc32cx (xa-be-a64-dproc2-word 2596297728 a1 a2 a3))
-    ;; ARMv8 SHA-256 & 128-bit byte-swap within 32-bit lanes (REV32 Vd.16B, Vn.16B).
+    ;; ARMv8 SHA-1 / SHA-256 & 128-bit byte-swap within 32-bit lanes (REV32 Vd.16B, Vn.16B).
     (v-rev32 (xa-be-a64-dproc2-word 1847592960 a1 a2 0))
+    (v-sha1c (xa-be-a64-dproc2-word 1577058304 a1 a2 a3))
+    (v-sha1p (xa-be-a64-dproc2-word 1577062400 a1 a2 a3))
+    (v-sha1m (xa-be-a64-dproc2-word 1577066496 a1 a2 a3))
+    (v-sha1su0 (xa-be-a64-dproc2-word 1577070592 a1 a2 a3))
+    (v-sha1h (xa-be-a64-dproc2-word 1579681792 a1 a2 0))
+    (v-sha1su1 (xa-be-a64-dproc2-word 1579685888 a1 a2 0))
     (v-sha256h (xa-be-a64-dproc2-word 1577074688 a1 a2 a3))
     (v-sha256h2 (xa-be-a64-dproc2-word 1577078784 a1 a2 a3))
     (v-sha256su0 (xa-be-a64-dproc2-word 1579689984 a1 a2 0))

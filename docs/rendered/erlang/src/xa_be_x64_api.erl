@@ -4149,129 +4149,120 @@ xa_be_x64_compile_fn_ra_sv_td_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Ch
 
 %% Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 xa_be_x64_compile_fn_legalized(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target0, SvM, Td, NogcFns, NhrCtx, IpraM) ->
-    Fn0Name = xa_air_fn_name(AirLFn0),
-    NhrTag = case (is_list(NhrCtx) andalso NhrCtx =/= []) of
-        true -> al_car(NhrCtx);
-        false -> NhrCtx
-    end,
-    NhrTgt = case (is_list(NhrCtx) andalso NhrCtx =/= []) of
-        true -> al_cdr(NhrCtx);
-        false -> nil
-    end,
-    IsNhr = case (not al_truthy(FastRaP)) of
-        true ->
-            case (not al_truthy(xa_cmod_sandbox_p(Cmod))) of
+    case (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn0), "x64-hw-leaf")) andalso
+        ((Td =:= nil orelse Td =:= []) orelse (not al_truthy(xa_tgt_windows_p(Td))))) of
+        true -> xa_x64_compile_media_leaf(xa_air_fn_name(AirLFn0), Cmod);
+        false -> case ((xa_air_fn_name(AirLFn0) =:= "rt_sha1_blocks_shani") andalso
+            al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn0), "hw-sha1")) andalso
+            al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn0), "noguard")) andalso
+            ((Td =:= nil orelse Td =:= []) orelse (not al_truthy(xa_tgt_windows_p(Td))))) of
+            true -> Bl = xa_be_x64_reserve_blk_lbls(2, Cmod),
+            xa_air_ok(
+                [
+                    xa_be_x64_sha1_hw_ir(
+                        xa_be_x64_fn_lbl("rt_sha1_blocks_shani", FnLblMap),
+                        al_car(Bl),
+                        al_wrap((al_car(Bl) + 1))
+                    ),
+                    al_cdr(Bl),
+                    [
+                        0,
+                        0,
+                        0,
+                        fast,
+                        case al_truthy(CheckP) of
+                            true -> [nil, 0, true, 0];
+                            false -> nil
+                        end
+                    ]
+                ]
+            );
+            false -> Fn0Name = xa_air_fn_name(AirLFn0),
+            NhrTag = case (is_list(NhrCtx) andalso NhrCtx =/= []) of
+                true -> al_car(NhrCtx);
+                false -> NhrCtx
+            end,
+            NhrTgt = case (is_list(NhrCtx) andalso NhrCtx =/= []) of
+                true -> al_cdr(NhrCtx);
+                false -> nil
+            end,
+            IsNhr = case (not al_truthy(FastRaP)) of
                 true ->
-                    case (xa_air_ra_tgt_name(Target0) =:= "x86-64") of
+                    case (not al_truthy(xa_cmod_sandbox_p(Cmod))) of
                         true ->
-                            case (NhrTag =:= local) of
-                                true -> xa_be_x64_fn_local_nhr_p(AirLFn0);
-                                false -> case (NhrTag =:= nil orelse NhrTag =:= []) of
-                                    true -> nil;
-                                    false -> maps:is_key(Fn0Name, NhrTag)
-                                end
+                            case (xa_air_ra_tgt_name(Target0) =:= "x86-64") of
+                                true ->
+                                    case (NhrTag =:= local) of
+                                        true -> xa_be_x64_fn_local_nhr_p(AirLFn0);
+                                        false -> case (NhrTag =:= nil orelse NhrTag =:= []) of
+                                            true -> nil;
+                                            false -> maps:is_key(Fn0Name, NhrTag)
+                                        end
+                                    end;
+                                false -> nil
                             end;
                         false -> nil
                     end;
                 false -> nil
-            end;
-        false -> nil
-    end,
-    Target = case al_truthy(IsNhr) of
-        true ->
-            case (NhrTgt =:= nil orelse NhrTgt =:= []) of
-                true -> xa_air_ra_target_x64_for_nhr(Target0);
-                false -> NhrTgt
-            end;
-        false -> Target0
-    end,
-    EffNogc = case (not al_truthy(IsNhr)) of
-        true -> NogcFns;
-        false -> case (NogcFns =:= nil orelse NogcFns =:= []) of
-            true -> al_put(#{}, Fn0Name, true);
-            false -> case maps:is_key(Fn0Name, NogcFns) of
+            end,
+            Target = case al_truthy(IsNhr) of
+                true ->
+                    case (NhrTgt =:= nil orelse NhrTgt =:= []) of
+                        true -> xa_air_ra_target_x64_for_nhr(Target0);
+                        false -> NhrTgt
+                    end;
+                false -> Target0
+            end,
+            EffNogc = case (not al_truthy(IsNhr)) of
                 true -> NogcFns;
-                false -> al_put(NogcFns, Fn0Name, true)
-            end
-        end
-    end,
-    Rm = xa_be_x64_ra_remat_ipra(AirLFn0, FastRaP, CheckP, Target, EffNogc, IpraM),
-    AirLFn = al_nth(0, Rm),
-    MirRes = al_nth(1, Rm),
-    Mfn = al_nth(0, MirRes),
-    Vmap = al_nth(1, MirRes),
-    VrepM = al_nth(2, MirRes),
-    Bmap = al_nth(3, MirRes),
-    CloSelfVids = al_nth(4, MirRes),
-    RaRes = al_nth(2, Rm),
-    RaChk = case al_truthy(CheckP) of
-        true -> xa_air_ra_check_result(Mfn, Target, RaRes);
-        false -> [true, nil]
-    end,
-    case al_null(al_nth(0, RaChk)) of
-        true -> xa_air_err(("Post-RA check failed in " ++ (xa_air_fn_name(AirLFn) ++ (": " ++ xa_be_x64_join_errs(al_nth(1, RaChk))))));
-        false ->
-            Fname = xa_air_fn_name(AirLFn),
-            FnLbl = xa_be_x64_fn_lbl(Fname, FnLblMap),
-            Fattrs = xa_air_fn_attrs(AirLFn),
-            NoguardP = xa_air_v_has_attr_p(Fattrs, "noguard"),
-            EntryAliases = xa_be_x64_fn_entry_aliases(Fattrs, nil),
-            Blks = xa_air_fn_blocks(AirLFn),
-            Nblks = xa_air_v_nblks(Blks),
-            BlRes = xa_be_x64_reserve_blk_lbls(Nblks, Cmod),
-            BlkLblMap = al_car(BlRes),
-            Cmod1 = al_cdr(BlRes),
-            LocMap = xa_air_ra_res_loc_map(RaRes),
-            UseCntM = xa_be_x64_count_fn_uses(Blks, Nblks, Vmap, al_len(xa_air_ra_mfn_vregs(Mfn))),
-            BjoinM = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(Blks, 0, Nblks, UseCntM, #{})),
-            EmitOrd = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(RaRes), Blks, BjoinM, nil, nil),
-            Fr0 = xa_be_x64_fr_with_scratch(
-                xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'try-frameless'),
-                Target
-            ),
-            Res0 = xa_be_x64_emit_fn_body_sv_td(
-                AirLFn,
-                RaRes,
-                LocMap,
-                Vmap,
-                Fr0,
-                FnLblMap,
-                DataMap,
-                FnLbl,
-                EntryAliases,
-                NoguardP,
-                BlkLblMap,
-                Bmap,
-                UseCntM,
-                BjoinM,
-                EmitOrd,
-                Target,
-                CloSelfVids,
-                Cmod1,
-                SvM,
-                Td
-            ),
-            NeedRetry = case al_truthy(xa_be_x64_fr_frameless_p(Fr0)) of
-                true ->
-                    xa_be_x64_ir_uses_neg_rbp_p(al_car(Res0));
-                false -> nil
+                false -> case (NogcFns =:= nil orelse NogcFns =:= []) of
+                    true -> al_put(#{}, Fn0Name, true);
+                    false -> case maps:is_key(Fn0Name, NogcFns) of
+                        true -> NogcFns;
+                        false -> al_put(NogcFns, Fn0Name, true)
+                    end
+                end
             end,
-            Fr = case al_truthy(NeedRetry) of
-                true ->
-                    xa_be_x64_fr_with_scratch(
-                        xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'force-frame'),
+            Rm = xa_be_x64_ra_remat_ipra(AirLFn0, FastRaP, CheckP, Target, EffNogc, IpraM),
+            AirLFn = al_nth(0, Rm),
+            MirRes = al_nth(1, Rm),
+            Mfn = al_nth(0, MirRes),
+            Vmap = al_nth(1, MirRes),
+            VrepM = al_nth(2, MirRes),
+            Bmap = al_nth(3, MirRes),
+            CloSelfVids = al_nth(4, MirRes),
+            RaRes = al_nth(2, Rm),
+            RaChk = case al_truthy(CheckP) of
+                true -> xa_air_ra_check_result(Mfn, Target, RaRes);
+                false -> [true, nil]
+            end,
+            case al_null(al_nth(0, RaChk)) of
+                true -> xa_air_err(("Post-RA check failed in " ++ (xa_air_fn_name(AirLFn) ++ (": " ++ xa_be_x64_join_errs(al_nth(1, RaChk))))));
+                false ->
+                    Fname = xa_air_fn_name(AirLFn),
+                    FnLbl = xa_be_x64_fn_lbl(Fname, FnLblMap),
+                    Fattrs = xa_air_fn_attrs(AirLFn),
+                    NoguardP = xa_air_v_has_attr_p(Fattrs, "noguard"),
+                    EntryAliases = xa_be_x64_fn_entry_aliases(Fattrs, nil),
+                    Blks = xa_air_fn_blocks(AirLFn),
+                    Nblks = xa_air_v_nblks(Blks),
+                    BlRes = xa_be_x64_reserve_blk_lbls(Nblks, Cmod),
+                    BlkLblMap = al_car(BlRes),
+                    Cmod1 = al_cdr(BlRes),
+                    LocMap = xa_air_ra_res_loc_map(RaRes),
+                    UseCntM = xa_be_x64_count_fn_uses(Blks, Nblks, Vmap, al_len(xa_air_ra_mfn_vregs(Mfn))),
+                    BjoinM = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(Blks, 0, Nblks, UseCntM, #{})),
+                    EmitOrd = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(RaRes), Blks, BjoinM, nil, nil),
+                    Fr0 = xa_be_x64_fr_with_scratch(
+                        xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'try-frameless'),
                         Target
-                    );
-                false -> Fr0
-            end,
-            Res1 = case al_truthy(NeedRetry) of
-                true ->
-                    xa_be_x64_emit_fn_body_sv_td(
+                    ),
+                    Res0 = xa_be_x64_emit_fn_body_sv_td(
                         AirLFn,
                         RaRes,
                         LocMap,
                         Vmap,
-                        Fr,
+                        Fr0,
                         FnLblMap,
                         DataMap,
                         FnLbl,
@@ -4287,47 +4278,86 @@ xa_be_x64_compile_fn_legalized(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP
                         Cmod1,
                         SvM,
                         Td
-                    );
-                false -> Res0
-            end,
-            IrList = al_car(Res1),
-            NewCmod = al_cdr(Res1),
-            NVregs = al_len(xa_air_ra_mfn_vregs(Mfn)),
-            NGcSlots = xa_be_x64_fr_n_tot(Fr),
-            TotBytes = xa_be_x64_fr_tot_bytes(Fr),
-            Pushi0 = xa_be_x64_ir_first_pushi(IrList),
-            NGcMin = case (is_number(Pushi0) andalso (Pushi0 < NGcSlots) andalso al_truthy(xa_cmod_o2_p(Cmod1))) of
-                true -> xa_list_len(xa_be_x64_fr_saved_roots(Fr));
-                false -> NGcSlots
-            end,
-            MinGuard = case al_truthy(xa_be_x64_fr_frameless_p(Fr)) of
-                true -> 0;
-                false -> al_wrap((TotBytes + 16))
-            end,
-            Chk = case al_truthy(CheckP) of
-                true -> xa_be_x64_check_ir_full(IrList, xa_be_x64_fr_counted_p(Fr), NGcMin, NoguardP, MinGuard);
-                false -> [true]
-            end,
-            case al_null(al_car(Chk)) of
-                true -> xa_air_err(("Post-emission IR check failed in " ++ (Fname ++ (": " ++ xa_be_x64_join_errs(al_cdr(Chk))))));
-                false ->
-                    xa_air_ok(
-                        [
-                            IrList,
-                            NewCmod,
-                            [
-                                NVregs,
-                                NGcSlots,
-                                TotBytes,
-                                xa_air_ra_res_mode(RaRes),
-                                case al_truthy(CheckP) of
-                                    true -> [xa_be_x64_fr_counted_p(Fr), NGcMin, NoguardP, MinGuard];
-                                    false -> nil
-                                end
-                            ]
-                        ]
-                    )
+                    ),
+                    NeedRetry = case al_truthy(xa_be_x64_fr_frameless_p(Fr0)) of
+                        true ->
+                            xa_be_x64_ir_uses_neg_rbp_p(al_car(Res0));
+                        false -> nil
+                    end,
+                    Fr = case al_truthy(NeedRetry) of
+                        true ->
+                            xa_be_x64_fr_with_scratch(
+                                xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'force-frame'),
+                                Target
+                            );
+                        false -> Fr0
+                    end,
+                    Res1 = case al_truthy(NeedRetry) of
+                        true ->
+                            xa_be_x64_emit_fn_body_sv_td(
+                                AirLFn,
+                                RaRes,
+                                LocMap,
+                                Vmap,
+                                Fr,
+                                FnLblMap,
+                                DataMap,
+                                FnLbl,
+                                EntryAliases,
+                                NoguardP,
+                                BlkLblMap,
+                                Bmap,
+                                UseCntM,
+                                BjoinM,
+                                EmitOrd,
+                                Target,
+                                CloSelfVids,
+                                Cmod1,
+                                SvM,
+                                Td
+                            );
+                        false -> Res0
+                    end,
+                    IrList = al_car(Res1),
+                    NewCmod = al_cdr(Res1),
+                    NVregs = al_len(xa_air_ra_mfn_vregs(Mfn)),
+                    NGcSlots = xa_be_x64_fr_n_tot(Fr),
+                    TotBytes = xa_be_x64_fr_tot_bytes(Fr),
+                    Pushi0 = xa_be_x64_ir_first_pushi(IrList),
+                    NGcMin = case (is_number(Pushi0) andalso (Pushi0 < NGcSlots) andalso al_truthy(xa_cmod_o2_p(Cmod1))) of
+                        true -> xa_list_len(xa_be_x64_fr_saved_roots(Fr));
+                        false -> NGcSlots
+                    end,
+                    MinGuard = case al_truthy(xa_be_x64_fr_frameless_p(Fr)) of
+                        true -> 0;
+                        false -> al_wrap((TotBytes + 16))
+                    end,
+                    Chk = case al_truthy(CheckP) of
+                        true -> xa_be_x64_check_ir_full(IrList, xa_be_x64_fr_counted_p(Fr), NGcMin, NoguardP, MinGuard);
+                        false -> [true]
+                    end,
+                    case al_null(al_car(Chk)) of
+                        true -> xa_air_err(("Post-emission IR check failed in " ++ (Fname ++ (": " ++ xa_be_x64_join_errs(al_cdr(Chk))))));
+                        false ->
+                            xa_air_ok(
+                                [
+                                    IrList,
+                                    NewCmod,
+                                    [
+                                        NVregs,
+                                        NGcSlots,
+                                        TotBytes,
+                                        xa_air_ra_res_mode(RaRes),
+                                        case al_truthy(CheckP) of
+                                            true -> [xa_be_x64_fr_counted_p(Fr), NGcMin, NoguardP, MinGuard];
+                                            false -> nil
+                                        end
+                                    ]
+                                ]
+                            )
+                    end
             end
+        end
     end.
 
 %% Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with

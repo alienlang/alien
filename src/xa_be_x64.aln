@@ -299,7 +299,7 @@
        (109 (equal rt-name "rt_map_get_str_range"))
        (114 (or (equal rt-name "rt_rem_slot") (equal rt-name "rt_ryu_ent_mv")))
        (115 (or (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_eq")
-                (equal rt-name "rt_sha256_blocks_shani")))
+                (equal rt-name "rt_sha256_blocks_shani") (equal rt-name "rt_sha1_blocks_shani")))
        (118 (or (equal rt-name "rt_val_to_i64") (equal rt-name "rt_val_to_raw_i64")))
        (else nil)))))
 
@@ -537,7 +537,7 @@
            ((or (equal rt-name "rt_sub2") (equal rt-name "rt_str_append2") (equal rt-name "rt_sub2_fold")) 2)
            ((equal rt-name "rt_sb_longjmp") 1)
            ((or (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_to_str")
-                (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_sha256_blocks_shani")) 3)
+                (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_sha256_blocks_shani") (equal rt-name "rt_sha1_blocks_shani")) 3)
            ((equal rt-name "rt_str_range_eq") 4)
            (t -1)))
     (117 (if (or (equal rt-name "rt_unwind_return") (equal rt-name "rt_u64_to_val")) 1 -1))

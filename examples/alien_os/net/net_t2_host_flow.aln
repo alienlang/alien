@@ -1,0 +1,383 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t2_host_flow.aln -- FLOW-capable T2 (host) AlienNet root (Sections 2.4, 10.1, 13.2).
+;;;
+;;; Links the exact T2 (host) network closure PLUS os_net_flow_exec:
+;;;   os_net_host_loop, os_net_flow_exec, os_net_profiles, os_net_cert, os_net_abi, os_net_core_state,
+;;;   os_net_core, os_net_core_pipe, os_net_dns, os_net_http1, os_net_flow, os_net_tls_host,
+;;;   os_net_entropy_host, os_fs_core, os_fs_store, os_fs_wire, os_fs_log, os_access, result.
+;;; ZERO os_net_l2l3, ZERO os_net_core_t1, ZERO os_net_mock, ZERO os_net_wasm.
+;;; os_net_tls_host remains the sole direct importer of acr_tls (Section 6.2).
+;;;
+;;; Boots a live AlienFS FsStore + aosn1_demo_t2h HostLoopState, provisions user_photos (photo_7,
+;;; class 1, allowed sinks 27) and a ONESHOT | SCOPED-OBJ picker ObjectCap for alien-pic (dom 6),
+;;; drives the full F0..F6 AlienPic upload through os_net_flow_exec + os_net_host_loop, verifies
+;;; SHA-256, cap burn, reservation cleanup, and FLOW label (sinks = 27), and exits 0.
+
+(import result :as res)
+(import os_access :as acc-fs)
+(import os_fs_wire :as fsw)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+(import os_fs_core :as fsc)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_cert :as cert)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_pipe :as pipe)
+(import os_net_dns :as ndns)
+(import os_net_http1 :as h1)
+(import os_net_flow :as flow)
+(import os_net_tls_host :as th)
+(import os_net_entropy_host :as ent)
+(import os_net_host_loop :as hloop)
+(import os_net_flow_exec :as fex)
+
+;; Assert ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] net_t2_host_flow: " msg)) nil)))
+
+;; Build deterministic repeating photo bytes of exact length n.
+(def- mk-photo-bytes ((n i64)) -> str
+  (let* ((pat "ALIENPIC-PHOTO-7-RAW-PIXEL-DATA-0123456789ABCDEF")
+         (b1 (cat pat pat pat pat pat pat pat pat))
+         (b2 (cat b1 b1 b1 b1 b1 b1 b1 b1))
+         (b3 (cat b2 b2 b2 b2)))
+    (sub b3 0 n)))
+
+;; Build the aosn1_demo_t2h policy with live CA digest and hostmap entry for upload.alienos.example.
+(def- make-t2-flow-policy ((ca-digest str)) -> prof/NetPolicy
+  (let* ((base (prof/os-net-demo-policy-t2h))
+         (hm (list (prof/make-nethostmapentry
+                     "upload.alienos.example"
+                     (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 93 184 216 34)))))))
+    (prof/make-netpolicy
+      (prof/netpolicy-profile base)
+      (prof/netpolicy-backend base)
+      (prof/netpolicy-global-flags base)
+      (prof/netpolicy-aosp1-digest base)
+      ca-digest
+      (prof/netpolicy-domains base)
+      (prof/netpolicy-interfaces base)
+      (prof/netpolicy-resolvers base)
+      (prof/netpolicy-pinsets base)
+      hm
+      (prof/netpolicy-grants base))))
+
+;; Provision RAM AlienFS store, user_photos Space, photo_7 (class 1, sinks 27), and picker ObjectCap.
+(def- provision-alienpic-fs ((photo-bytes str) (now-ms i64)) -> (res/Result (vec any) str)
+  (let* ((be (fsl/os-fs-make-ram-backend 4096 1 262144))
+         (rf (fss/os-fs-format be (fsl/os-fs-make-sim-media 262144) 1 "0123456789abcdef" "t2-flow-boot")))
+    (match rf
+      ((res/Err e) (res/Err e))
+      ((res/Ok st0)
+       (let* ((st1 (fss/os-fs-register-domain st0 1 "kernel" nil))
+              (st2 (fss/os-fs-register-domain st1 3 "files" nil))
+              (st3 (fss/os-fs-register-domain st2 5 "alien-browser" nil))
+              (st4 (fss/os-fs-register-domain st3 6 "alien-pic" nil))
+              (sp-out (fsc/os-fs-create-space st4 1 "user_photos" 3 1 nil nil
+                                              1048576 262144 64 4 16384 4096)))
+         (if (not (fss/os-fs-outcome-ok-p sp-out))
+           (res/Err (fsw/fsoutcome-err sp-out))
+           (let* ((st5 (fsw/fsoutcome-store sp-out))
+                  (sid (fsw/fsoutcome-val sp-out))
+                  (rc-r (fss/os-fs-mint-root-cap st5 sid)))
+             (match rc-r
+               ((res/Err e) (res/Err e))
+               ((res/Ok rc-pair)
+                (let* ((st6 (car rc-pair))
+                       (rcap (cdr rc-pair))
+                       (cr-out (fsc/os-fs-create st6 (acc-fs/caprecord-slot-id rcap) 3 now-ms
+                                                 sid (acc-fs/TYPE-PHOTO) 1 27 0 "photo_7"
+                                                 nil (map) photo-bytes)))
+                  (if (not (fss/os-fs-outcome-ok-p cr-out))
+                    (res/Err (fsw/fsoutcome-err cr-out))
+                    (let* ((st7 (fsw/fsoutcome-store cr-out))
+                           (oid (fsw/fsoutcome-val cr-out))
+                           (sp (get (fss/fsstore-spaces st7) sid))
+                           (om (get (fsw/spacestate-entries sp) oid))
+                           (lease-exp (fx+ now-ms 61000))
+                           (req-cap (acc-fs/make-caprecord
+                                      0 (acc-fs/CAP-KIND-OBJECT) 0 0 0 (fss/fsstore-boot-id st7)
+                                      sid oid 3 (fsw/objectmeta-policy-epoch om)
+                                      (fsw/objectmeta-cid om) 6 1 (fsw/spacestate-obj-epoch sp) 1
+                                      (acc-fs/OP-READ) (acc-fs/TYPE-PHOTO)
+                                      (acc-fs/SINK-NET-EXTERNAL) 0 3 1 "" lease-exp t))
+                           (dr (fss/os-fs-cap-derive st7 (acc-fs/caprecord-slot-id rcap) 3 now-ms
+                                                     req-cap oid)))
+                      (match dr
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok dp)
+                         (res/Ok (vec (car dp) sid oid (cdr dp)))))))))))))))))
+
+;; Apply a pure FlowStepResult into HostLoopState and sync alien-pic provenance to AlienFS.
+(def- apply-step ((hst hloop/HostLoopState) (fr flow/FlowStepResult) (dom-id i64)) -> hloop/HostLoopState
+  (let* ((p1 (pipe/net-pipe-with-broker (hloop/hostloopstate-pipe hst) (flow/flowstepresult-broker fr)))
+         (hst1 (hloop/os-net-host-loop-with-keys (hloop/os-net-host-loop-with-pipe hst p1)
+                                                 (flow/flowstepresult-keys fr))))
+    (hloop/os-net-host-loop-sync-fs-prov hst1 dom-id)))
+
+;; Drive F5a (FsRead) and F5b (FsChunkCheck) loop until F6, accumulating transmitted chunks.
+(def- stream-chunks-loop ((hst hloop/HostLoopState) (fsx fex/FlowExecState) (ctx flow/FlowCtx)
+                          (dom-id i64) (acc-bytes str) (chunks i64))
+    -> (vec any) !io
+  (let* ((p0 (hloop/hostloopstate-pipe hst))
+         (req (flow/flow-f5a-request-read (pipe/netpipestate-broker p0) (hloop/hostloopstate-keys hst)
+                                          ctx (flow/FLOW-MAX-CHUNK-BYTES)))
+         (hst1 (apply-step hst req dom-id))
+         (ctx1 (flow/flowstepresult-ctx req))
+         (cmd1 (flow/flowstepresult-cmd req)))
+    (if (or (null ctx1) (null cmd1))
+      (vec hst1 fsx ctx1 acc-bytes chunks (flow/flowstepresult-outcome req))
+      (let* ((ex1 (fex/os-net-flow-exec-run-cmd hst1 fsx 0 dom-id 0 cmd1))
+             (hst2 (fex/flowexeccmdout-loop-state ex1))
+             (fsx2 (fex/flowexeccmdout-exec-state ex1))
+             (p2 (hloop/hostloopstate-pipe hst2))
+             (rr (flow/flow-f5a-read-result (pipe/netpipestate-broker p2) (hloop/hostloopstate-keys hst2)
+                                            ctx1 (fex/flowexeccmdout-fs-res ex1)))
+             (hst3 (apply-step hst2 rr dom-id))
+             (ctx2 (flow/flowstepresult-ctx rr))
+             (cmd2 (flow/flowstepresult-cmd rr)))
+        (cond
+          ((and (not (null ctx2)) (fx= (flow/flowctx-phase ctx2) (flow/FLOW-PHASE-F6)))
+           (let* ((ex-cl (if (null cmd2)
+                           (fex/make-flowexeccmdout hst3 fsx2 (abi/FsClosed))
+                           (fex/os-net-flow-exec-run-cmd hst3 fsx2 0 dom-id 0 cmd2))))
+             (vec (fex/flowexeccmdout-loop-state ex-cl) (fex/flowexeccmdout-exec-state ex-cl)
+                  ctx2 acc-bytes chunks nil)))
+          ((or (null ctx2) (null cmd2))
+           (vec hst3 fsx2 ctx2 acc-bytes chunks (flow/flowstepresult-outcome rr)))
+          (t
+           (let* ((ex-ck (fex/os-net-flow-exec-run-cmd
+                           hst3 fsx2 (flow/flowctx-guard-locator ctx2) dom-id
+                           (flow/flowctx-op-id ctx2) cmd2))
+                  (hst4 (fex/flowexeccmdout-loop-state ex-ck))
+                  (fsx4 (fex/flowexeccmdout-exec-state ex-ck))
+                  (p4 (hloop/hostloopstate-pipe hst4))
+                  (clm (flow/flow-f5b-claim-chunk (pipe/netpipestate-broker p4)
+                                                  (hloop/hostloopstate-keys hst4)
+                                                  ctx2 (fex/flowexeccmdout-fs-res ex-ck)))
+                  (hst5 (apply-step hst4 clm dom-id))
+                  (ctx3 (flow/flowstepresult-ctx clm)))
+             (if (or (null ctx3) (not (null (flow/flowstepresult-outcome clm))))
+               (vec hst5 fsx4 ctx3 acc-bytes chunks (flow/flowstepresult-outcome clm))
+               (let* ((chunk (flow/flowctx-staged-chunk ctx3))
+                      (p5 (hloop/hostloopstate-pipe hst5))
+                      (wd (flow/flow-f5b-write-done (pipe/netpipestate-broker p5)
+                                                    (hloop/hostloopstate-keys hst5) ctx3 t))
+                      (hst6 (apply-step hst5 wd dom-id))
+                      (ctx4 (flow/flowstepresult-ctx wd)))
+                 (if (null ctx4)
+                   (vec hst6 fsx4 ctx3 (cat acc-bytes chunk) (fx+ chunks 1)
+                        (flow/flowstepresult-outcome wd))
+                   (stream-chunks-loop hst6 fsx4 ctx4 dom-id
+                                       (cat acc-bytes chunk) (fx+ chunks 1))))))))))))
+
+;; Unwrap an optional FlowCtx, raising an error if nil.
+(def- must-ctx ((c (? flow/FlowCtx)) (tag str)) -> flow/FlowCtx
+  (if (null c) (error (cat "net_t2_host_flow: missing FlowCtx at " tag)) c))
+
+;; Unwrap an optional FsExportCmd, raising an error if nil.
+(def- must-cmd ((c (? abi/FsExportCmd)) (tag str)) -> abi/FsExportCmd
+  (if (null c) (error (cat "net_t2_host_flow: missing FsExportCmd at " tag)) c))
+
+;; Unwrap an optional RouteChoice, raising an error if nil.
+(def- must-route ((r (? pipe/RouteChoice))) -> pipe/RouteChoice
+  (if (null r) (error "net_t2_host_flow: missing RouteChoice") r))
+
+;; Unwrap an optional NetOutcome, raising an error if nil.
+(def- must-out ((o (? abi/NetOutcome))) -> abi/NetOutcome
+  (if (null o) (error "net_t2_host_flow: missing NetOutcome") o))
+
+;; Drive full F0..F6 AlienPic upload through os_net_flow_exec + os_net_host_loop.
+(def- run-alienpic-f0-f6 ((hst0 hloop/HostLoopState) (fsx0 fex/FlowExecState)
+                           (boot-id i64) (picker-slot i64) (picker-epoch i64)) -> (vec any) (!io !fs-ro !try)
+  (let* ((pic (cs/make-netcaller boot-id 6 1))
+         (url-str "https://upload.alienos.example/v1/photos")
+         (p0 (hloop/hostloopstate-pipe hst0))
+         (f0a (flow/flow-f0-begin (pipe/netpipestate-broker p0) (hloop/hostloopstate-keys hst0)
+                                  pic t 4 picker-slot picker-epoch url-str ""))
+         (hst1 (apply-step hst0 f0a 6))
+         (ctx0 (must-ctx (flow/flowstepresult-ctx f0a) "F0a"))
+         (ex0 (fex/os-net-flow-exec-run-cmd hst1 fsx0 0 6 0 (must-cmd (flow/flowstepresult-cmd f0a) "F0a")))
+         (hst2 (fex/flowexeccmdout-loop-state ex0))
+         (fsx1 (fex/flowexeccmdout-exec-state ex0))
+         (p2 (hloop/hostloopstate-pipe hst2))
+         (f0b (flow/flow-f0-owner-result (pipe/netpipestate-broker p2) (hloop/hostloopstate-keys hst2)
+                                         ctx0 (fex/flowexeccmdout-fs-res ex0)))
+         (hst3 (apply-step hst2 f0b 6))
+         (ctx1 (must-ctx (flow/flowstepresult-ctx f0b) "F0b"))
+         (rres (hloop/os-net-host-loop-resolve hst3 (flow/flowctx-op-id ctx1) url-str))
+         (hst4 (hloop/hostresolveout-state rres))
+         (rt (must-route (hloop/hostresolveout-route rres)))
+         (nonce (res/ok-val (ent/os-net-entropy-host-nonce)))
+         (seed (res/ok-val (ent/os-net-entropy-host-tls-seed)))
+         (p4 (hloop/hostloopstate-pipe hst4))
+         (f1a (flow/flow-f1a-preflight (pipe/netpipestate-broker p4) (hloop/hostloopstate-keys hst4)
+                                       ctx1 nonce seed (hloop/hostresolveout-used-resolver rres)
+                                       (pipe/routechoice-ifc-id rt) (pipe/routechoice-ifc-epoch rt)
+                                       "93.184.216.34" (pipe/routechoice-eff-zone rt)))
+         (hst5 (apply-step hst4 f1a 6))
+         (ctx2 (must-ctx (flow/flowstepresult-ctx f1a) "F1a"))
+         (p5 (hloop/hostloopstate-pipe hst5))
+         (f1b (flow/flow-f1b-begin (pipe/netpipestate-broker p5) (hloop/hostloopstate-keys hst5) ctx2))
+         (hst6 (apply-step hst5 f1b 6))
+         (ctx3 (must-ctx (flow/flowstepresult-ctx f1b) "F1b"))
+         (ex1 (fex/os-net-flow-exec-run-cmd hst6 fsx1 (flow/flowctx-guard-locator ctx3) 6
+                                            (flow/flowctx-op-id ctx3)
+                                            (must-cmd (flow/flowstepresult-cmd f1b) "F1b")))
+         (hst7 (fex/flowexeccmdout-loop-state ex1))
+         (fsx2 (fex/flowexeccmdout-exec-state ex1))
+         (p7 (hloop/hostloopstate-pipe hst7))
+         (f1br (flow/flow-f1b-result (pipe/netpipestate-broker p7) (hloop/hostloopstate-keys hst7)
+                                     ctx3 (fex/flowexeccmdout-fs-res ex1)))
+         (hst8 (apply-step hst7 f1br 6))
+         (ctx4 (must-ctx (flow/flowstepresult-ctx f1br) "F1br"))
+         (p8 (hloop/hostloopstate-pipe hst8))
+         (f2b (flow/flow-f2-begin (pipe/netpipestate-broker p8) (hloop/hostloopstate-keys hst8) ctx4 t t))
+         (hst9 (apply-step hst8 f2b 6))
+         (ctx5 (must-ctx (flow/flowstepresult-ctx f2b) "F2b"))
+         (ex2 (fex/os-net-flow-exec-run-cmd hst9 fsx2 (flow/flowctx-guard-locator ctx5) 6
+                                            (flow/flowctx-op-id ctx5)
+                                            (must-cmd (flow/flowstepresult-cmd f2b) "F2b")))
+         (hst10 (fex/flowexeccmdout-loop-state ex2))
+         (fsx3 (fex/flowexeccmdout-exec-state ex2))
+         (p10 (hloop/hostloopstate-pipe hst10))
+         (f2r (flow/flow-f2-result (pipe/netpipestate-broker p10) (hloop/hostloopstate-keys hst10)
+                                   ctx5 (fex/flowexeccmdout-fs-res ex2)))
+         (hst11 (apply-step hst10 f2r 6))
+         (ctx6 (must-ctx (flow/flowstepresult-ctx f2r) "F2r"))
+         (p11 (hloop/hostloopstate-pipe hst11))
+         (f3 (flow/flow-f3-connected (pipe/netpipestate-broker p11) (hloop/hostloopstate-keys hst11)
+                                     ctx6 t ""))
+         (hst12 (apply-step hst11 f3 6))
+         (ctx7 (must-ctx (flow/flowstepresult-ctx f3) "F3"))
+         (p12 (hloop/hostloopstate-pipe hst12))
+         (f4a (flow/flow-f4-admit-head (pipe/netpipestate-broker p12) (hloop/hostloopstate-keys hst12) ctx7))
+         (hst13 (apply-step hst12 f4a 6))
+         (ctx8 (must-ctx (flow/flowstepresult-ctx f4a) "F4a"))
+         (ex4 (fex/os-net-flow-exec-run-cmd hst13 fsx3 (flow/flowctx-guard-locator ctx8) 6
+                                            (flow/flowctx-op-id ctx8)
+                                            (must-cmd (flow/flowstepresult-cmd f4a) "F4a")))
+         (hst14 (fex/flowexeccmdout-loop-state ex4))
+         (fsx4 (fex/flowexeccmdout-exec-state ex4))
+         (p14 (hloop/hostloopstate-pipe hst14))
+         (f4b (flow/flow-f4-claim-head (pipe/netpipestate-broker p14) (hloop/hostloopstate-keys hst14)
+                                       ctx8 (fex/flowexeccmdout-fs-res ex4)))
+         (hst15 (apply-step hst14 f4b 6))
+         (ctx9 (must-ctx (flow/flowstepresult-ctx f4b) "F4b"))
+         (strm (stream-chunks-loop hst15 fsx4 ctx9 6 "" 0))
+         (hst16 (at strm 0))
+         (fsx5 (at strm 1))
+         (ctx10 (must-ctx (at strm 2) "F5"))
+         (sent-body (at strm 3))
+         (chunks (at strm 4))
+         (p16 (hloop/hostloopstate-pipe hst16))
+         (f6 (flow/flow-f6-response-head (pipe/netpipestate-broker p16) (hloop/hostloopstate-keys hst16)
+                                         ctx10 200 0 nil t))
+         (hst17 (apply-step hst16 f6 6))
+         (out (must-out (flow/flowstepresult-outcome f6)))
+         (p17 (hloop/hostloopstate-pipe hst17))
+         (ret (flow/flow-retire-transport (pipe/netpipestate-broker p17) (hloop/hostloopstate-keys hst17)
+                                          (must-ctx (flow/flowstepresult-ctx f6) "F6")))
+         (hst18 (apply-step hst17 ret 6)))
+    (vec hst18 fsx5 out sent-body chunks (flow/flowctx-head-bytes ctx9))))
+
+;; Build a DER TLV with definite length (< 65536 B) for the static test CA fixture.
+(def- der-tlv ((tag i64) (body str)) -> str
+  (let ((n (len body)))
+    (cond
+      ((fx< n 128) (cat (bytes-byte tag) (bytes-byte n) body))
+      ((fx< n 256) (cat (bytes-byte tag) (bytes-byte 129) (bytes-byte n) body))
+      (t (cat (bytes-byte tag) (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)) body)))))
+
+;; Repeat byte b n times for deterministic test fixture bytes.
+(def- repeat-byte-loop ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (repeat-byte-loop b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+;; Build a static parseable Ed25519 X.509v3 test CA DER certificate without importing acr_tls.
+(def- make-static-test-ca-der () -> str
+  (let* ((ed-oid (der-tlv 6 (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112))))
+         (version (der-tlv 160 (der-tlv 2 (bytes-byte 2))))
+         (serial (der-tlv 2 (bytes-byte 1)))
+         (sig-alg (der-tlv 48 ed-oid))
+         (cn-oid (der-tlv 6 (cat (bytes-byte 85) (bytes-byte 4) (bytes-byte 3))))
+         (dn (der-tlv 48 (der-tlv 49 (der-tlv 48 (cat cn-oid (der-tlv 12 "alien-t2-flow-ca"))))))
+         (val (der-tlv 48 (cat (der-tlv 23 "240101000000Z") (der-tlv 23 "340101000000Z"))))
+         (pub (repeat-byte-loop 90 0 32 (strbuf-new 32)))
+         (spki (der-tlv 48 (cat sig-alg (der-tlv 3 (cat (bytes-byte 0) pub)))))
+         (tbs (der-tlv 48 (cat version serial sig-alg dn val dn spki)))
+         (sig (repeat-byte-loop 0 0 64 (strbuf-new 64))))
+    (der-tlv 48 (cat tbs sig-alg (der-tlv 3 (cat (bytes-byte 0) sig))))))
+
+;; FLOW-capable T2 (host) entry point (Sections 2.4, 10.1, 13.2).
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let* ((ok t)
+         (now-ms 1000)
+         (photo (mk-photo-bytes 9000))
+         (ca-der (make-static-test-ca-der))
+         (ca-ders (list ca-der))
+         (ca-dig (res/ok-val (th/os-net-tls-ca-bundle-digest ca-ders)))
+         (pol (make-t2-flow-policy ca-dig))
+         (pol-hex (cert/os-net-cert-policy-digest-hex pol))
+         (ok (chk (and (res/ok-p pol-hex) (fx= (len (res/ok-val pol-hex)) 64))
+                  "AOSN1 T2 host flow policy validates" ok))
+         (prov (provision-alienpic-fs photo now-ms))
+         (ok (chk (res/ok-p prov)
+                  (if (res/err-p prov) (cat "provision failed: " (res/err-err prov)) "provision ok") ok)))
+    (if (not ok)
+      1
+      (let* ((pv (res/ok-val prov))
+             (fs0 (at pv 0))
+             (boot-id (fss/fsstore-boot-id fs0))
+             (pcap (at pv 3))
+             (pslot (acc-fs/caprecord-slot-id pcap))
+             (pepoch (acc-fs/caprecord-slot-epoch pcap))
+             (boot-r (hloop/os-net-host-loop-boot boot-id now-ms pol ca-ders fs0 nil nil
+                                                  (cs/net-boot-prereqs-ok)))
+             (fex-r (fex/os-net-flow-exec-init fs0 1 now-ms))
+             (ok (chk (and (res/ok-p boot-r) (res/ok-p fex-r))
+                      "HostLoopState and FlowExecState booted cleanly" ok)))
+        (if (not ok)
+          1
+          (let* ((hst0 (res/ok-val boot-r))
+                 (fsx0 (res/ok-val fex-r))
+                 (resv (run-alienpic-f0-f6 hst0 fsx0 boot-id pslot pepoch))
+                 (hst1 (at resv 0))
+                 (_fsx1 (at resv 1))
+                 (out (at resv 2))
+                 (sent-body (at resv 3))
+                 (chunks (at resv 4))
+                 (head (at resv 5))
+                 (hfs-end (hloop/hostloopstate-fs hst1))
+                 (hpic-dom (get (fss/fsstore-domains hfs-end) 6))
+                 (hcaps-end (fss/fsstore-cap-table hfs-end))
+                 (hcap-burned (or (not (has hcaps-end pslot))
+                                  (not (acc-fs/caprecord-active (get hcaps-end pslot)))))
+                 (hg-end (fss/fsstore-guards hfs-end))
+                 (ok (chk (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil))
+                          "F6 outcome is NetOk" ok))
+                 (ok (chk (and (fx= (abi/netoutcome-status out) 200)
+                               (fx= (len (abi/netoutcome-idem-key out)) 32)
+                               (fx= (abi/netoutcome-payload-claimed out) (len photo)))
+                          "F6 status 200, 32-char idem-key, exact payload-claimed" ok))
+                 (ok (chk (and (fx= chunks 3)
+                               (equal (sha256 sent-body) (sha256 photo)))
+                          "3 verified chunks match original photo_7 SHA-256" ok))
+                 (ok (chk (fx>= (string-find head "PUT /v1/photos HTTP/1.1" 0) 0)
+                          "F4 flow head carries PUT /v1/photos" ok))
+                 (ok (chk hcap-burned
+                          "ONESHOT picker cap burned in single authoritative HostLoopState FsStore" ok))
+                 (ok (chk (null (map-keys (fss/fsstore-broker-resvs hfs-end)))
+                          "FsClose drained fsstore-broker-resvs in HostLoopState FsStore" ok))
+                 (ok (chk (fx= (acc-fs/domainstate-sinks-ceil hpic-dom) 27)
+                          "alien-pic FLOW label keeps sinks=27 in HostLoopState FsStore" ok))
+                 (ok (chk (and (fx> (fss/guardstate-acq-count hg-end) 0)
+                               (fx= (fss/guardstate-acq-count hg-end) (fss/guardstate-rel-count hg-end))
+                               (fx= (fss/guardstate-delivery-shared hg-end) 0))
+                          "AlienFS guards exercised and balanced in HostLoopState FsStore" ok)))
+            (if ok
+              (progn (print "[PASS] net_t2_host_flow") 0)
+              1)))))))

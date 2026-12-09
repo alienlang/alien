@@ -1476,6 +1476,7 @@ func xrtCompilerModules() -> Any? {
         "src/xa_air_rt_w1_data_blake2b.aln",
         "src/xa_air_rt_w1_data_sha1.aln",
         "src/xa_air_rt_w1_data_hmac.aln",
+        "src/xa_air_rt_w1_data_modexp.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",

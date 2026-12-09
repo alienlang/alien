@@ -4442,12 +4442,12 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             case (not is_number(Op)) of
                 true -> al_cons(("non-integer opcode at #" ++ al_str(Idx)), Errs);
                 false -> case ((Op < 0) orelse
-                    (Op > 238) orelse
+                    (Op > 242) orelse
                     (Op =:= 146) orelse
                     (Op =:= 147) orelse
                     (Op =:= 149) orelse
                     (Op =:= 182)) of
-                    true -> al_cons(("opcode out of range 0..238 at #" ++ al_str(Idx)), Errs);
+                    true -> al_cons(("opcode out of range 0..242 at #" ++ al_str(Idx)), Errs);
                     false -> case (Op =:= 191) of
                         true -> case (al_null(al_cdr(Ins)) orelse
                             (al_null(al_cdr(al_cdr(Ins))) andalso
@@ -4644,6 +4644,9 @@ xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs) ->
         (Op =:= 158) orelse
         (Op =:= 159) orelse
         (Op =:= 160) orelse
+        (Op =:= 240) orelse
+        (Op =:= 241) orelse
+        (Op =:= 242) orelse
         (Op =:= 164) orelse
         (Op =:= 165) orelse
         (Op =:= 166) orelse
@@ -4708,7 +4711,7 @@ xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs) ->
                         true -> Errs;
                         false -> al_cons(("invalid FMA/dot/FP16 operand at #" ++ al_str(Idx)), Errs)
                     end;
-                    false -> case ((Op =:= 155) orelse (Op =:= 157)) of
+                    false -> case ((Op =:= 155) orelse (Op =:= 157) orelse (Op =:= 239)) of
                         true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
                             al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
                             is_number(al_nth(3, Ins)) andalso

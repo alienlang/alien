@@ -715,19 +715,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     _x_th_38
   );
   [[maybe_unused]] const auto _x_th_40 = xa_sb_put(
-    "rt_ffi_bmi2_probe",
-    al_list("rt_ffi_bmi2_probe", nullptr, int64_t{1}),
+    "rt_modexp_hw_probe",
+    al_list("rt_modexp_hw_probe", nullptr, int64_t{1}),
     _x_th_39
   );
-  [[maybe_unused]] const auto _x_th_41 = xa_sb_put(
+  [[maybe_unused]] const auto _x_th_41 = xa_sb_put("rt_mont_mul_hw", al_list("rt_mont_mul_hw", nullptr, int64_t{6}), _x_th_40);
+  [[maybe_unused]] const auto _x_th_42 = xa_sb_put("rt_mont_sqr_hw", al_list("rt_mont_sqr_hw", nullptr, int64_t{6}), _x_th_41);
+  [[maybe_unused]] const auto _x_th_43 = xa_sb_put(
+    "rt_mont_gather_hw",
+    al_list("rt_mont_gather_hw", nullptr, int64_t{4}),
+    _x_th_42
+  );
+  [[maybe_unused]] const auto _x_th_44 = xa_sb_put(
+    "rt_mont_rmodn_hw",
+    al_list("rt_mont_rmodn_hw", nullptr, int64_t{4}),
+    _x_th_43
+  );
+  [[maybe_unused]] const auto _x_th_45 = xa_sb_put(
+    "rt_ffi_bmi2_probe",
+    al_list("rt_ffi_bmi2_probe", nullptr, int64_t{1}),
+    _x_th_44
+  );
+  [[maybe_unused]] const auto _x_th_46 = xa_sb_put(
     "rt_ffi_leb128_dec_bmi2",
     al_list("rt_ffi_leb128_dec_bmi2", nullptr, int64_t{5}),
-    _x_th_40
+    _x_th_45
   );
   return xa_sb_put(
     "rt_ffi_leb128_enc_bmi2",
     al_list("rt_ffi_leb128_enc_bmi2", nullptr, int64_t{5}),
-    _x_th_41
+    _x_th_46
   );
 }
 
@@ -774,6 +791,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_rt_w1n_routines(),
       xa_air_rt_w1d_routines(),
       xa_air_rt_w1d_aead_nonx64_stubs(),
+      xa_air_rt_w1d_modexp_nonx64_stubs(),
       xa_air_rt_w1s_routines(),
       xa_air_rt_w1f_routines(),
       xa_air_rt_w1u_routines(),
@@ -792,9 +810,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (al_truthy(xa_air_rt_target_x64_sysv_p(target))) {
         return f0;
       } else if (al_truthy(xa_air_rt_target_a64_hw_aead_p(target))) {
-        return xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs());
+        return xa_append_fast(
+          xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()),
+          xa_air_rt_w1d_modexp_nonx64_stubs()
+        );
       } else {
-        return xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs());
+        return xa_append_fast(
+          xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs()),
+          xa_air_rt_w1d_modexp_nonx64_stubs()
+        );
       }
     }();
     if (al_truthy(xa_air_rt_target_x64_sysv_bmi2_p(target))) {
@@ -1310,6 +1334,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sexp("bytes_hmac_sha256_mac", int64_t{2}),
       sexp("bytes_blake2b", int64_t{3}),
       sexp("bytes_blake2b_param", int64_t{5}),
+      sexp("bytes_modexp_ct", int64_t{3}),
       sexp("bytes_keccak_f1600", int64_t{1}),
       sexp("bytes_keccak_absorb", int64_t{3}),
       sexp("bytes_keccak_sponge", int64_t{4}),
@@ -3225,6 +3250,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_fe25519_ed_dbl_hw",
     "rt_fe25519_ed_add_hw",
     "rt_ecc_lookup_hw",
+    "rt_modexp_hw_probe",
+    "rt_mont_mul_hw",
+    "rt_mont_sqr_hw",
+    "rt_mont_gather_hw",
+    "rt_mont_rmodn_hw",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",

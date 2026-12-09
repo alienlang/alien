@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 96 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -24,6 +24,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -2263,4 +2271,121 @@ def xa_a64_aead_leaf_ir(fname, lbl):
         return xa_a64ae_sha512_ir(lbl)
     else:
         raise RuntimeError(("xa-a64-aead-leaf-ir: unknown AEAD leaf " + fname))
+
+# Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`.
+# local
+def xa_a64_sha1_k(acc, vreg, lo, hi):
+    __th_1 = acc
+    __th_2 = cons([sym("movz"), 3, lo, 0], __th_1)
+    __th_3 = cons([sym("movk"), 3, hi, 1], __th_2)
+    return cons([sym("v-dup-gpr"), sym("s4"), vreg, 3], __th_3)
+
+# Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
+# local
+def xa_a64_sha1_group(acc, g):
+    m0 = (4 + (g & 3))
+    m1 = (4 + ((g + 1) & 3))
+    m2 = (4 + ((g + 2) & 3))
+    m3 = (4 + ((g + 3) & 3))
+    kreg = (16 + al_div(g, 5))
+    e_cur = (1 if al_num_eq((g & 1), 0) else 2)
+    e_nxt = (2 if al_num_eq((g & 1), 0) else 1)
+    op = (sym("v-sha1c") if (g < 5) else (sym("v-sha1p") if (g < 10) else (sym("v-sha1m") if (g < 15) else sym("v-sha1p"))))
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (lambda __th_3: cons([op, 0, e_cur, 3], __th_3))(cons([sym("v-sha1h"), e_nxt, 0], __th_2))
+            )(cons([sym("v-add"), sym("s4"), 3, m0, kreg], __th_1))
+    )(acc)
+    if (g < 16):
+        __th_1 = a1
+        __th_2 = cons([sym("v-sha1su0"), m0, m1, m2], __th_1)
+        return cons([sym("v-sha1su1"), m0, m3], __th_2)
+    else:
+        return a1
+
+# Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79).
+# local
+def xa_a64_sha1_groups(acc, g):
+    if (g >= 20):
+        return acc
+    else:
+        return xa_a64_sha1_groups(xa_a64_sha1_group(acc, g), (g + 1))
+
+# Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret.
+def xa_a64_sha1_hw_ir(lbl):
+    a0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    cons([sym("bcond"), "le", ".La_sha1_done"], __th_2)
+            )(cons([sym("cmp-i"), 2, 0], __th_1))
+    )([[sym("lbl"), lbl]])
+    a1 = xa_a64_sha1_k(xa_a64_sha1_k(xa_a64_sha1_k(xa_a64_sha1_k(a0, 16, 31129, 23170), 17, 60321, 28377), 18, 48348, 36635), 19, 49622, 51810)
+    a2 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    (lambda __th_15: cons([sym("add-i"), 1, 1, 64], __th_15))(cons([sym("v-rev32"), 7, 7], __th_14))
+                                                                                                            )(cons([sym("ldr-q"), 7, 1, 48], __th_13))
+                                                                                                    )(cons([sym("v-rev32"), 6, 6], __th_12))
+                                                                                            )(cons([sym("ldr-q"), 6, 1, 32], __th_11))
+                                                                                    )(cons([sym("v-rev32"), 5, 5], __th_10))
+                                                                            )(cons([sym("ldr-q"), 5, 1, 16], __th_9))
+                                                                    )(cons([sym("v-rev32"), 4, 4], __th_8))
+                                                            )(cons([sym("ldr-q"), 4, 1, 0], __th_7))
+                                                    )(cons([sym("v-mov"), 21, 1], __th_6))
+                                            )(cons([sym("v-mov"), 20, 0], __th_5))
+                                    )(cons([sym("lbl"), ".La_sha1_blk"], __th_4))
+                            )(cons([sym("ldr-s"), 1, 0, 16], __th_3))
+                    )(cons([sym("ldr-q"), 0, 0, 0], __th_2))
+            )(cons([sym("movz"), 3, 0, 0], __th_1))
+    )(a1)
+    a3 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (lambda __th_6: cons([sym("str-s"), 1, 0, 16], __th_6))(cons([sym("str-q"), 0, 0, 0], __th_5))
+                                    )(cons([sym("bcond"), "ne", ".La_sha1_blk"], __th_4))
+                            )(cons([sym("subs-i"), 2, 2, 1], __th_3))
+                    )(cons([sym("v-add"), sym("s4"), 1, 1, 21], __th_2))
+            )(cons([sym("v-add"), sym("s4"), 0, 0, 20], __th_1))
+    )(xa_a64_sha1_groups(a2, 0))
+    return reverse(
+        (
+            lambda __th_1:
+                (lambda __th_2: cons([sym("ret")], __th_2))(cons([sym("lbl"), ".La_sha1_done"], __th_1))
+        )(xa_a64ae_zero_vregs(a3, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]))
+    )
 

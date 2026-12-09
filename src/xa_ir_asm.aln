@@ -229,6 +229,10 @@
     ((equal op "sha256rnds2-xx") 158)
     ((equal op "sha256msg1-xx") 159)
     ((equal op "sha256msg2-xx") 160)
+    ((equal op "sha1rnds4-xxi") 239)
+    ((equal op "sha1nexte-xx") 240)
+    ((equal op "sha1msg1-xx") 241)
+    ((equal op "sha1msg2-xx") 242)
     ((equal op "shufps-xxi") 221)
     (t (xa-op-id-bad op))))
 
@@ -1964,7 +1968,8 @@
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
       119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
       164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195
-      198 199 200 201 202 203 204 205 206 208 209 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226)
+      198 199 200 201 202 203 204 205 206 208 209 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
+      239 240 241 242)
      nil)
     (else 'unk)))
 
@@ -2689,6 +2694,10 @@
     (158 (xa-cat5 "  sha256rnds2 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) ", xmm0\n"))
     (159 (xa-gas-xx "  sha256msg1 " (nth 1 ins) (nth 2 ins)))
     (160 (xa-gas-xx "  sha256msg2 " (nth 1 ins) (nth 2 ins)))
+    (239 (xa-cat5 "  sha1rnds4 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+    (240 (xa-gas-xx "  sha1nexte " (nth 1 ins) (nth 2 ins)))
+    (241 (xa-gas-xx "  sha1msg1 " (nth 1 ins) (nth 2 ins)))
+    (242 (xa-gas-xx "  sha1msg2 " (nth 1 ins) (nth 2 ins)))
     (161 (xa-gas-xxx "  vfmadd231sd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (162 (xa-gas-xxx "  vfmadd231ss " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (163 (xa-cat5 "  xor " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
