@@ -569,6 +569,53 @@ i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms) {
     return done == 1 ? 0 : AOS_EIO;
 }
 
+/* Kernel-internal 4 KiB VirtIO-Blk read/write for persistent authenticated AOSK manifest sectors (Region 3). */
+i64 blk_kernel_rw4k_timeout(u64 sector, u8 *buf4k, int is_write, u64 timeout_ms) {
+    if (!buf4k) return AOS_EINVAL;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (blk_owner_gen != 0) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    if (!blk_up) {
+        vq_reset(BLKQ, VQ_LEN);
+        blk_up = vdev_init(VBLK, VDEV_LEN, 2, (i64)G_DMA_BLKQ, 1) == 0;
+        if (!blk_up) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EIO;
+        }
+    }
+    if (blk_busy) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EBUSY;
+    }
+    if (is_write) memcpy((void *)(uintptr_t)G_DMA_STAGE, buf4k, 4096);
+    blk_busy = BUSY_KERNEL;
+    blk_kdone = 0;
+    blk_kcpu = cpu_id();
+    pin_kernel(0, 1);
+    i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector,
+                        (i64)(G_DMA_STAGE | (is_write ? 1ULL : 0ULL)), 4096);
+    if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    int timed_out = 0;
+    while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) {
+        if (rdtsc() - t0 > lim) {
+            timed_out = 1;
+            break;
+        }
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    rf = spin_lock_irqsave(&frame_lock);
+    i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
+    if (done == 1 && !is_write) memcpy(buf4k, (const void *)(uintptr_t)G_DMA_STAGE, 4096);
+    blk_busy = 0;
+    pin_kernel(0, 0);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return done == 1 ? 0 : AOS_EIO;
+}
+
 i64 capstone_blk_reset_sync(u64 timeout_ms) {
     /* Caller must NOT hold frame_lock (vdev_reset may wait up to 500 ms for VMM worker drain). */
     vdev_reset(VBLK, VDEV_LEN);
