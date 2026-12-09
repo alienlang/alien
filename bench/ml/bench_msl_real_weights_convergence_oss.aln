@@ -1,0 +1,352 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_msl_real_weights_convergence_oss.aln
+;;; MSL-3: Real Pretrained Llama-3.1-8B-Instruct W4A16 Inference (Part A)
+;;;      + Live 500-Step Real-Corpus BF16 Llama Training Convergence (Part B)
+;;;
+;;; Modes:
+;;;   --mode infer (default): Loads real /tmp/llama3_1_8b_ckpt, generates 64 greedy
+;;;     tokens, runs 64 teacher-forced real-prose PPL predictions + dumps final-pos
+;;;     [128256] FP32 logits, and measures 3-trial decode at B=1, 8, 32 (S=512).
+;;;   --mode train: Initializes 6L Llama BF16 AMP (FP32 master, FA2, NeoX RoPE,
+;;;     SwiGLU, fused AdamW, CUDA Graph), dumps exact 8 FP32 init buffers for
+;;;     PyTorch bit-exact weight sharing, and runs 500 live consecutive steps on
+;;;     500 pre-staged diverse real-prose batches from --data-dir.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_tokenizer :as tok)
+(import ml.llm_pretrain_4gpu :as pt)
+
+;; Unwraps (ok . v) or raises with context.
+(def- ok! ((ctx str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+      (error (cat "MSL3 [" ctx "]: " (str (cdr r))))))
+
+;; Reads --key value from argv.
+(def- flag ((args (list str)) (key str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) key) (car (cdr args)))
+        (t (flag (cdr args) key dflt))))
+
+;; Formats f64 to 4 decimal places.
+(def- f4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000)) (fr (fxmod sc 10000))
+         (fs (cond ((fx< fr 10) (cat "000" (str fr)))
+                   ((fx< fr 100) (cat "00" (str fr)))
+                   ((fx< fr 1000) (cat "0" (str fr)))
+                   (t (str fr)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> f64 !io
+  (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+;; Insertion sort for f64 lists.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Inserts x into sorted f64 list ys.
+(def- ins-f64 ((x f64) (ys (list f64))) -> (list f64)
+  (cond ((null ys) (list x))
+        ((not (f64> x (car ys))) (cons x ys))
+        (t (cons (car ys) (ins-f64 x (cdr ys))))))
+
+;; Median of an f64 list.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sv (sort-f64 xs nil)) (n (length sv)))
+    (nth (fx/ n 2) sv)))
+
+;; Minimum of two i64 values.
+(def- imin ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+;; Takes the first n items from a list.
+(def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) (reverse acc)
+    (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Returns active_handles from the runtime daemon.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (let* ((info (ok! "info" (rt/rt-info sess)))
+         (v (s/parse-int-strict (map-get-or info "active_handles" "0"))))
+    (if (null v) 0 v)))
+
+;; Resolves the runtime daemon binary path.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((e1 (sh/getenv "ALIEN_ML_RT_BIN"))
+        (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2)
+          (t (ok! "rt-build" (rt/rt-build-daemon "." nil))))))
+
+;; Formats f64 list as JSON array.
+(def- json-f64-list ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (json-f64-list (cdr xs) (cons (f4 (car xs)) acc))))
+
+;; Formats i64 list as JSON array.
+(def- json-i64-list ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (json-i64-list (cdr xs) (cons (str (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Part A: Real-Weight Llama-3.1-8B-Instruct W4A16 Inference + Real-Prose PPL
+;; ---------------------------------------------------------------------------
+
+;; Builds deterministic prompt of length sl from vocab V.
+(def- mk-prompt ((sl i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx<= sl 0) (reverse acc)
+    (let ((t-id (fxmod (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647) v)))
+      (mk-prompt (fx- sl 1) v (fx+ t-id 1) (cons t-id acc)))))
+
+;; Builds B deterministic prompts of length sl.
+(def- mk-prompts ((b i64) (sl i64) (v i64) (acc (list any))) -> (list any)
+  (if (fx<= b 0) acc
+    (mk-prompts (fx- b 1) sl v (cons (mk-prompt sl v (fx+ b 7) nil) acc))))
+
+;; Runs n trials of decode at batch B, context S, returning list of ms/step.
+(def- bench-decode-trials! ((sess rt/RtSession) (md l3/L3Model) (b i64) (sl i64)
+                            (warmup i64) (steps i64) (n i64) (acc (list f64)))
+  -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((v (l3/l3config-vocab (l3/l3model-cfg md)))
+           (max-ctx (fx+ sl (fx+ warmup (fx+ steps 16))))
+           (eng (ok! "dec eng" (l3/l3-engine-new! sess md b max-ctx (l3/l3-greedy) 'auto t)))
+           (ps (mk-prompts b sl v nil))
+           (out (ok! "gen batch" (l3/l3-generate-batch! sess eng ps warmup steps 8)))
+           (dec-ms (f64/ (f64 (nth 1 out)) 1000000.0))
+           (tpot (f64/ dec-ms (f64 steps)))
+           (_fe (l3/l3-engine-free! sess eng)))
+      (bench-decode-trials! sess md b sl warmup steps (fx- n 1) (cons tpot acc)))))
+
+;; Finds max value of an f32-vec in f64.
+(def- f32v-max ((v f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((x (f64 (at v i))))
+      (f32v-max v (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+;; Accumulates sum(exp(v[i] - mx)) in f64.
+(def- f32v-sumexp ((v f32-vec) (i i64) (n i64) (mx f64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (f32v-sumexp v (fx+ i 1) n mx (f64+ acc (mp/exp (f64- (f64 (at v i)) mx))))))
+
+;; Computes exact f64 negative log-likelihood -(v[tgt] - logsumexp(v)).
+(def- nll-from-logits ((v f32-vec) (tgt i64)) -> f64
+  (let* ((n (len v))
+         (mx (f32v-max v 1 n (f64 (at v 0))))
+         (se (f32v-sumexp v 0 n mx 0.0))
+         (lse (f64+ mx (mp/log se))))
+    (f64- lse (f64 (at v tgt)))))
+
+;; Evaluates teacher-forced NLL over prefix lengths k in [k-start, k-end) on real prose.
+;; Dumps raw f32 logits of the final prefix k=(k-end - 1) to logits-path when non-empty.
+(def- eval-ppl-go! ((sess rt/RtSession) (eng l3/L3Engine) (toks (list i64))
+                    (blocks (list i64)) (k i64) (k-end i64) (logits-path str)
+                    (nll-acc f64) (cnt i64)) -> f64 (!io !fs !fs-ro !net !try)
+  (if (fx>= k k-end)
+    (mp/exp (f64/ nll-acc (f64 cnt)))
+    (let* ((pref (take-n toks k nil))
+           (tgt (nth k toks))
+           (res (l3/l3-prefill! sess eng (list pref) (list blocks) t))
+           (lh (cdr res))
+           (lv (l3/l3-download-logits sess lh))
+           (nll (nll-from-logits lv tgt))
+           (_dump (if (and (fx= (fx+ k 1) k-end) (fx> (len logits-path) 0))
+                    (let ((raw (ok! "dl raw logits" (rt/rt-download-bytes sess lh))))
+                      (write-file logits-path raw))
+                    nil))
+           (_fr (ok! "free logits" (rt/rt-free sess lh))))
+      (eval-ppl-go! sess eng toks blocks (fx+ k 1) k-end logits-path
+                    (f64+ nll-acc nll) (fx+ cnt 1)))))
+
+;; Runs Part A: real-weight load, greedy 64-tok gen, real-prose PPL + logits, 3-trial decode.
+(def- run-infer! ((sess rt/RtSession) (ckpt-dir str) (readme-path str)
+                  (ppl-tok-path str) (logits-path str) (out-json str) (iters i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tok-path (cat ckpt-dir "/tokenizer.json"))
+         (t0 (now-ms))
+         (md (ok! "load" (l3/l3-load-dir! sess ckpt-dir 'bf16)))
+         (load-ms (f64- (now-ms) t0))
+         (tokenizer (ok! "tokenizer" (tok/l3tok-load-hf tok-path)))
+         (prompt-str "The key insight behind attention mechanisms is")
+         (prompt-toks (tok/l3tok-encode tokenizer prompt-str))
+         (eng-gen (ok! "gen eng" (l3/l3-engine-new! sess md 1 512 (l3/l3-greedy) 'auto t)))
+         (gen-res (ok! "generate" (l3/l3-generate! sess eng-gen (list (list 1 prompt-toks 64)) 128009)))
+         (gen-toks (cdr (car gen-res)))
+         ;; Real-prose teacher-forced PPL on 64 next-token predictions (k=16..79, 80 tokens)
+         (prose (sh/read-file-or readme-path "Alien is a pure compiled programming language for high-performance systems and machine learning."))
+         (all-toks (tok/l3tok-encode tokenizer (sub prose 0 (imin (len prose) 2000))))
+         (ppl-toks (take-n all-toks 80 nil))
+         (_save-toks (if (fx> (len ppl-tok-path) 0)
+                       (sh/write-atomic ppl-tok-path (json-i64-list ppl-toks nil) 420)
+                       nil))
+         (ppl-n (length ppl-toks))
+         (blocks (list 0 1 2 3 4 5 6 7))
+         (ppl-w4 (eval-ppl-go! sess eng-gen ppl-toks blocks 16 ppl-n logits-path 0.0 0))
+         (_feg (l3/l3-engine-free! sess eng-gen))
+         ;; 3-trial decode benchmarks (steps=10 matching PyTorch)
+         (dec-b1 (bench-decode-trials! sess md 1 512 3 10 iters nil))
+         (dec-b8 (bench-decode-trials! sess md 8 512 3 10 iters nil))
+         (dec-b32 (bench-decode-trials! sess md 32 512 3 10 iters nil))
+         (_fm (l3/l3-model-free! sess md))
+         (ah (active-handles! sess)))
+    (print-err (cat "  Loaded W4A16+BF16-head in " (f4 load-ms) " ms"))
+    (print-err (cat "  Generated " (str (length gen-toks)) " greedy tokens; real-prose PPL(W4A16)=" (f4 ppl-w4)))
+    (print-err (cat "  Decode B=1: " (f4 (median-f64 dec-b1)) " ms | B=8: " (f4 (median-f64 dec-b8))
+                    " ms | B=32: " (f4 (median-f64 dec-b32)) " ms | active_handles=" (str ah)))
+    (if (fx> (len out-json) 0)
+      (sh/write-atomic out-json
+        (cat "{\"load_ms\":" (f4 load-ms)
+             ",\"mode\":\"W4A16_g128\",\"lm_head_dtype\":\"bf16\""
+             ",\"prompt_tokens\":" (json-i64-list prompt-toks nil)
+             ",\"gen_tokens\":" (json-i64-list gen-toks nil)
+             ",\"ppl_alien_w4\":" (f4 ppl-w4)
+             ",\"ppl_eval_tokens\":" (str (fx- ppl-n 16))
+             ",\"decode_b1\":{\"median_ms\":" (f4 (median-f64 dec-b1)) ",\"reps_ms\":" (json-f64-list dec-b1 nil) "}"
+             ",\"decode_b8\":{\"median_ms\":" (f4 (median-f64 dec-b8)) ",\"reps_ms\":" (json-f64-list dec-b8 nil) "}"
+             ",\"decode_b32\":{\"median_ms\":" (f4 (median-f64 dec-b32)) ",\"reps_ms\":" (json-f64-list dec-b32 nil) "}"
+             ",\"active_handles\":" (str ah) "}")
+        420)
+      nil)
+    (if (not (fx= ah 0)) (error (cat "LEAK in infer: active_handles=" (str ah))) 0)))
+
+;; ---------------------------------------------------------------------------
+;; Part B: Live 500-Step Real-Corpus BF16 Llama Pre-Training Convergence
+;; ---------------------------------------------------------------------------
+
+;; Writes raw FP32 parameter buffers from pt-dump-params-raw! to <dir>/init_buf_<i>.f32.
+(def- save-init-bufs! ((dir str) (bufs (list str)) (i i64)) -> bool (!io !fs)
+  (if (null bufs) t
+    (progn
+      (write-file (cat dir "/init_buf_" (str i) ".f32") (car bufs))
+      (save-init-bufs! dir (cdr bufs) (fx+ i 1)))))
+
+;; Pre-uploads n_batches slices from raw i64 bytes into GPU slots (reversed -> normal order).
+(def- prestage-batches! ((sess rt/RtSession) (raw str) (bsz-elems i64) (i i64) (n i64)
+                         (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (fx>= i n) (reverse acc)
+    (let* ((bbytes (fx* bsz-elems 8))
+           (off (fx* i bbytes))
+           (slice (sub raw off (fx+ off bbytes)))
+           (h (ok! "up batch" (rt/rt-upload-bytes sess "i64" bsz-elems slice))))
+      (prestage-batches! sess raw bsz-elems (fx+ i 1) n (cons h acc)))))
+
+;; Frees a list of GPU handles.
+(def- free-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (ok! "free batch" (rt/rt-free sess (car hs))) (free-list! sess (cdr hs)))))
+
+;; Runs 500 consecutive diverse-corpus training steps recording every 25th step + step 499.
+(def- train-500-go! ((sess rt/RtSession) (eng pt/PtEngine) (ids-h i64) (tgt-h i64)
+                     (hxs (list i64)) (hys (list i64)) (step i64) (n-steps i64)
+                     (traj (list str)) (nans i64)) -> (pair (list str) i64) (!io !fs-ro !net !try)
+  (if (fx>= step n-steps)
+    (progn (ok! "sync 500" (rt/rt-sync sess)) (cons (reverse traj) nans))
+    (let* ((hx (car hxs)) (hy (car hys))
+           (_cx (ok! "cp x" (cg/cg-copy-into! sess hx ids-h)))
+           (_cy (ok! "cp y" (cg/cg-copy-into! sess hy tgt-h)))
+           (_st (pt/pt-step! eng))
+           (rec-p (or (fx= (fxmod step 25) 0) (fx= step (fx- n-steps 1)))))
+      (if rec-p
+        (let* ((loss (pt/pt-read-loss! eng))
+               (gn (pt/pt-grad-norm! eng))
+               (bad (if (and (num/f64-finite-p loss) (num/f64-finite-p gn)) 0 1))
+               (entry (cat "{\"step\":" (str step)
+                           ",\"loss_alien\":" (f4 loss)
+                           ",\"grad_norm_alien\":" (f4 gn)
+                           ",\"nan_count\":" (str bad) "}")))
+          (print-err (cat "  Alien step " (str step) ": loss=" (f4 loss) " gnorm=" (f4 gn)))
+          (train-500-go! sess eng ids-h tgt-h (cdr hxs) (cdr hys) (fx+ step 1) n-steps
+                         (cons entry traj) (fx+ nans bad)))
+        (train-500-go! sess eng ids-h tgt-h (cdr hxs) (cdr hys) (fx+ step 1) n-steps traj nans)))))
+
+;; Times 20 steady-state pre-staged steps for one trial (returns ms/step).
+(def- steady-trial! ((sess rt/RtSession) (eng pt/PtEngine) (ids-h i64) (tgt-h i64)
+                     (hxs (list i64)) (hys (list i64)) (k i64)) -> f64 (!io !net !try)
+  (ok! "sync pre" (rt/rt-sync sess))
+  (let ((t0 (now-ms)))
+    (steady-loop! sess eng ids-h tgt-h hxs hys k)
+    (ok! "sync post" (rt/rt-sync sess))
+    (f64/ (f64- (now-ms) t0) (f64 k))))
+
+;; Inner steady-state loop over k steps.
+(def- steady-loop! ((sess rt/RtSession) (eng pt/PtEngine) (ids-h i64) (tgt-h i64)
+                    (hxs (list i64)) (hys (list i64)) (rem i64)) -> bool (!io !net !try)
+  (if (fx<= rem 0) t
+    (progn
+      (ok! "cp sx" (cg/cg-copy-into! sess (car hxs) ids-h))
+      (ok! "cp sy" (cg/cg-copy-into! sess (car hys) tgt-h))
+      (pt/pt-step! eng)
+      (steady-loop! sess eng ids-h tgt-h (cdr hxs) (cdr hys) (fx- rem 1)))))
+
+;; Runs Part B: dumps shared init weights, runs 500 live diverse steps + 3 steady trials.
+(def- run-train! ((sess rt/RtSession) (data-dir str) (out-json str))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((md (pt/make-ptmodel 'llama 50304 768 6 12 4 2048 512 10000.0 0.00001))
+         (opts (pt/default-opts 'single 8 512))
+         (dist (pt/pt-init-dist! sess 0 1 'single 0 "msl3"))
+         (bsz-elems (fx* 8 512))
+         (raw-x (read-file (cat data-dir "/batches_x.i64")))
+         (raw-y (read-file (cat data-dir "/batches_y.i64")))
+         (hxs (prestage-batches! sess raw-x bsz-elems 0 500 nil))
+         (hys (prestage-batches! sess raw-y bsz-elems 0 500 nil))
+         ;; Dump exact FP32 initial buffers BEFORE timing cold-to-500
+         (eng-dump (pt/pt-engine-new! sess dist md opts))
+         (_save (save-init-bufs! data-dir (pt/pt-dump-params-raw! eng-dump) 0))
+         (_fd (pt/pt-engine-free! eng-dump))
+         ;; Measure REAL cold-to-step-500 wall clock (engine init + CUDA Graph + 500 steps)
+         (t-cold (now-ms))
+         (eng (pt/pt-engine-new! sess dist md opts))
+         (ids-h (pt/pt-slot eng "ids"))
+         (tgt-h (pt/pt-slot eng "tgt"))
+         (tr (train-500-go! sess eng ids-h tgt-h hxs hys 0 500 nil 0))
+         (cold-s (f64/ (f64- (now-ms) t-cold) 1000.0))
+         ;; 3 real independent 20-step steady-state trials
+         (ss0 (steady-trial! sess eng ids-h tgt-h hxs hys 20))
+         (ss1 (steady-trial! sess eng ids-h tgt-h (take-n (cdr hxs) 20 nil) (take-n (cdr hys) 20 nil) 20))
+         (ss2 (steady-trial! sess eng ids-h tgt-h (take-n (cdr (cdr hxs)) 20 nil) (take-n (cdr (cdr hys)) 20 nil) 20))
+         (ss-list (list ss0 ss1 ss2))
+         (ss-med (median-f64 ss-list))
+         (_fe (pt/pt-engine-free! eng))
+         (_fx (free-list! sess hxs))
+         (_fy (free-list! sess hys))
+         (ah (active-handles! sess)))
+    (print-err (cat "  Alien 500-step LIVE: cold_to_500=" (f4 cold-s) " s, steady=" (f4 ss-med)
+                    " ms/step, nans=" (str (cdr tr)) ", active_handles=" (str ah)))
+    (if (fx> (len out-json) 0)
+      (sh/write-atomic out-json
+        (cat "{\"model\":\"llama-6L-105M (6L D=768 H=12 Hkv=4 FF=2048 V=50304 B=8 S=512 BF16+FP32 master)\""
+             ",\"cold_to_step_500_s\":" (f4 cold-s)
+             ",\"steady_state_ms_per_step\":{\"reported\":" (f4 ss-med) ",\"reps_ms\":" (json-f64-list ss-list nil) "}"
+             ",\"nan_count\":" (str (cdr tr))
+             ",\"trajectory\":[" (string-join (car tr) ",") "]"
+             ",\"active_handles\":" (str ah) "}")
+        420)
+      nil)
+    (if (not (fx= ah 0)) (error (cat "LEAK in train: active_handles=" (str ah))) 0)))
+
+;; CLI entrypoint dispatching --mode infer | train.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (mode (flag args "--mode" "infer"))
+         (ckpt-dir (flag args "--ckpt" "/tmp/llama3_1_8b_ckpt"))
+         (readme-path (flag args "--readme" "README.md"))
+         (ppl-tok-path (flag args "--ppl-tokens" "/tmp/msl3_ppl_tokens.json"))
+         (logits-path (flag args "--logits-out" "/tmp/msl3_aln_last_logits.f32"))
+         (data-dir (flag args "--data-dir" "/tmp/msl3_train_data"))
+         (out-json (flag args "--out-json" ""))
+         (iters (let ((v (s/parse-int-strict (flag args "--iters" "3")))) (if (null v) 3 v)))
+         (rt-bin (resolve-rt))
+         (sess (ok! "start" (rt/rt-start-device rt-bin "cuda" 0)))
+         (rc (if (equal mode "train")
+               (run-train! sess data-dir out-json)
+               (run-infer! sess ckpt-dir readme-path ppl-tok-path logits-path out-json iters))))
+    (rt/rt-stop sess)
+    rc))
