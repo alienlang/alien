@@ -494,7 +494,7 @@ export class DesktopHostShim {
 
   renderCurrentFramebuffer(w, h, frameClass, submissionId, authorityGen, stripVerified, indicators = []) {
     if (this.halted) return { written: false, reason: 'HALTED' };
-    const cw = Math.max(320, Math.min(1920, Math.floor(w)));
+    const cw = Math.max(512, Math.min(1920, Math.floor(w)));
     const ch = Math.max(200, Math.min(1200, Math.floor(h)));
     const rgba = this.kernel.readFramebufferRgba(cw, ch);
     const snap0 = this.measureViewFn();
@@ -644,7 +644,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const qualified = visible && !liveFramed && !window.opener && inVp && idTf;
       return {
         visible,
-        w: Math.max(320, Math.min(1920, Math.floor(rect.width || window.innerWidth))),
+        w: Math.max(512, Math.min(1920, Math.floor(rect.width || window.innerWidth))),
         h: Math.max(200, Math.min(1200, Math.floor(rect.height || window.innerHeight))),
         dpr: window.devicePixelRatio || 1,
         ox: Math.floor(rect.left || 0),
