@@ -200,12 +200,11 @@
 
   (export-c "alndb_wasm_idx_batch" alndb-wasm-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Build DbSnap + ColSegment on balance and execute reps (capped at 10,000) filtered SUM (>= thresh) scans.
+  ;; Build the balance ColSegment directly from the fixture and execute reps (capped at 10,000) filtered SUM (>= thresh) scans.
   (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
     (if (or (not (valid-rows-p n-rows)) (fx<= reps 0) (fx> reps 10000))
       -1
-      (let ((snap (build-accounts-snap n-rows)))
-        (if snap (core/sum-ge-reps snap thresh reps) -1))))
+      (core/fixture-sum-ge-reps n-rows thresh reps)))
 
   (export-c "alndb_wasm_sum_ge" alndb-wasm-sum-ge ((n_rows i64) (thresh i64) (reps i64)) -> i64)
 
