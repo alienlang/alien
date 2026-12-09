@@ -14,7 +14,7 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "11.0";
+const ASSET_VER = "12.0";
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75;
@@ -241,7 +241,7 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </head>
 <body>
 <main>
-<h1>AlienBrowser V11</h1>
+<h1>AlienBrowser V12</h1>
 <p class="lead">OS-integrated browser engine compiled to Lean Split WebAssembly (0 imports): HTML, CSS, JS, Reader Mode, ADML v1 WAL persistence, and lazy on-demand Zero-Cap PDF + Pure-Alien WAV/FLAC PCM.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web (tap to type)">
@@ -253,14 +253,14 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <button type="submit">Search</button>
 </form>
 <div class="badges">
-<svg width="248" height="44"><rect x="0" y="0" width="248" height="44" rx="10" fill="#1a7f37"/><circle cx="22" cy="22" r="10" fill="#ffffff"/><path d="M16 22 l4 5 l9 -11" stroke="#1a7f37" stroke-width="3" fill="none"/><rect x="42" y="13" width="188" height="6" rx="3" fill="#ffffff"/><rect x="42" y="25" width="136" height="5" rx="2" fill="#b6e3c2"/></svg>
+<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">0 Wasm Imports &middot; 444 Lean 4 Proofs &middot; 731 Security Checks</span>
 </div>
-<p class="badges">New in V11: Lean Split Wasm32 &middot; 1-Click Reader Mode &middot; ADML v1 WAL Bookmarks &amp; History &middot; Tab Focus &middot; HiDPI Zoom &middot; 408 Lean 4 Proofs</p>
+<p class="badges">New in V12: Lean Split Wasm32 (-1.0 MiB Cold) &middot; BM25 Omnibox &middot; Live Find-in-Page &middot; CSS @media &middot; Interactive &lt;details&gt;/&lt;select&gt; &middot; 444 Lean 4 Proofs</p>
 <details>
-<summary>AlienOS V11 Architecture (AOSN1 + AOSD1 + 408 Lean 4 Proofs + 655 Security Assertions)</summary>
-<p>20 isolated microkernel domains, 47 capability objects, AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 655 security assertions, ADML v1 CRC32C-checksummed WAL, and lazy on-demand PDF/WAV/FLAC/Zstd Wasm32 media codecs.</p>
+<summary>AlienOS V12 Architecture (ANET-5 + AOSN1 + AOSD1 + 444 Lean 4 Proofs + 731 Security Assertions)</summary>
+<p>20 isolated microkernel domains, 47 capability objects, ANET-5 + AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 731 security assertions, ADML v1 CRC32C-checksummed WAL, BM25 Omnibox search, and lazy on-demand image/SVG/PDF/WAV/FLAC/Zstd Wasm32 media codecs.</p>
 </details>
-<h2>V11 Media &amp; Built-in Demos</h2>
+<h2>V12 Media &amp; Built-in Demos</h2>
 <div class="grid">
 ${link("about:pdf", "Zero-Cap PDF Viewer", "Open built-in PDF or drop any .pdf file")}
 ${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
@@ -457,7 +457,7 @@ function toWasmArg(x) {
   return BigInt(Math.trunc(Number(x) || 0));
 }
 
-class AlienWasm {
+export class AlienWasm {
   constructor(exports) {
     this.e = exports;
     this.frame = { ptr: 0, cap: 0 };
@@ -938,8 +938,7 @@ async function fetchUrlPdfBytes(rawUrl, signal) {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const cl = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
       if (cl > MAX_PDF_BYTES) throw new Error("PDF exceeds 4 MiB limit");
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (!bytes.length || bytes.length > MAX_PDF_BYTES) throw new Error("PDF size out of bounds");
+      const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES);
       return { bytes, via: t.via, type: (resp.headers.get("content-type") || "").toLowerCase() };
     } catch (err) {
       if (signal && signal.aborted) throw err;
@@ -1084,12 +1083,146 @@ export function imagePxBudget(total) {
   return Math.max(16384, Math.min(1048576, Math.floor(4194304 / Math.max(1, total))));
 }
 
+// True when a cached Wasm frame buffer is live and safe to re-blit for overlays (Find highlights, etc.).
+export function hasLiveFrame(hasFrame, doc, wasm) {
+  return Boolean(hasFrame && doc && wasm && wasm.frame && wasm.frame.ptr > 0);
+}
+
+// Resolve a clicked href against `baseUrl`, returning null when a non-aml: page targets an internal `aml:` URL.
+export function resolveFollowHref(navUrl, baseUrl) {
+  if (!navUrl) return null;
+  const target = resolveHref(navUrl, baseUrl);
+  if (/^aml:/i.test(target) && !String(baseUrl || "").toLowerCase().startsWith("aml:")) return null;
+  return target;
+}
+
+// Close any active form overlay (without committing) and clear stale form values whenever new HTML is rendered.
+export function resetFieldForNewHtml(state, nextSrc, closeFieldFn) {
+  if (state.renderedSrc !== nextSrc) {
+    if (state.field) closeFieldFn(false);
+    state.formVals = {};
+    state.renderedSrc = nextSrc;
+    return true;
+  }
+  return false;
+}
+
+// True when Wasm `browser_web_set_input_json` refused a stale or unknown control handle.
+export function isUnknownControlReply(reply) {
+  return Boolean(reply && reply.ok === false && reply.error === "unknown control");
+}
+
+// Re-key saved non-password form values (`n:<oldGen>:<nid>`) to the active parse generation `parseGen`
+// strictly when restoring a snapshot of the identical HTML document (history back/forward, tab switch, Wasm recycle).
+export function rekeyFormValsForGen(formVals, parseGen) {
+  if (!formVals || typeof parseGen !== "number" || !Number.isInteger(parseGen) || parseGen < 0) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(formVals)) {
+    const m = /^(n:|__details:n:)\d+:(\d+)$/.exec(k);
+    if (m) out[`${m[1]}${parseGen}:${m[2]}`] = v;
+  }
+  return out;
+}
+
+// Read a Fetch response body up to maxBytes, canceling the stream immediately if a chunked server exceeds the cap.
+export async function readBoundedBytes(resp, maxBytes) {
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (bytes.length > maxBytes || !bytes.length) throw new Error("bad size");
+    return bytes;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        received += value.byteLength;
+        if (received > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new Error("too large");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  if (!received) throw new Error("bad size");
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(received);
+  let off = 0;
+  for (const ch of chunks) {
+    out.set(ch, off);
+    off += ch.byteLength;
+  }
+  return out;
+}
+
 // Clip a document to the Wasm input cap without splitting a UTF-8 sequence.
 function capBytes(bytes, cap) {
   if (bytes.length <= cap) return bytes;
   let n = cap;
   while (n > 0 && (bytes[n] & 0xc0) === 0x80) n--;
   return bytes.subarray(0, n);
+}
+
+export const REQUIRED_WEB_EXPORTS = [
+  "alien_wasm_alloc",
+  "alien_wasm_free",
+  "browser_render_web_rgba",
+  "browser_os_status_json",
+  "browser_web_put_image_rgba",
+];
+
+// Compile, verify zero-import ABI + memory/function export kinds, and test-instantiate a web Wasm candidate.
+export async function tryCompileAndValidateWebWasm(buf, requiredExports = REQUIRED_WEB_EXPORTS) {
+  if (!buf) return null;
+  try {
+    const mod = await WebAssembly.compile(buf);
+    if (WebAssembly.Module.imports(mod).length !== 0) return null;
+    const expMap = new Map(WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]));
+    if (expMap.get("memory") !== "memory") return null;
+    if (!requiredExports.every((k) => expMap.get(k) === "function")) return null;
+    const inst = await WebAssembly.instantiate(mod, {});
+    return { mod, inst };
+  } catch {
+    return null;
+  }
+}
+
+// Inject pre-decoded RGBA pixels into a loaded AlienWasm web instance.
+export function putImageRgbaOnWasm(w, url, width, height, rgbaBytes) {
+  if (!w || !w.e.browser_web_put_image_rgba || !width || !height || !rgbaBytes || rgbaBytes.length !== width * height * 4) return -1;
+  return w.withStrings([url, rgbaBytes], (u, r) =>
+    Number(w.e.browser_web_put_image_rgba(u[0].v, u[1], BigInt(width), BigInt(height), r[0].v, r[1])));
+}
+
+// Classify whether an inline media item payload is a data: URI (vs raw inline <svg> markup like iseq:<idx>).
+export function isInlineMediaDataUri(item) {
+  if (!item) return false;
+  return item.kind === "data"
+    || (typeof item.payload === "string" && /^data:/i.test(item.payload))
+    || (typeof item.key === "string" && /^idata:/i.test(item.key));
+}
+
+// Decode raw image/SVG bytes or a data: URI via an instantiated alien_browser_media.wasm AlienWasm adapter.
+export function decodeImageViaMediaWasm(mw, bytes, isDataUri) {
+  if (!mw) return null;
+  const fnName = isDataUri ? "browser_media_decode_data_uri_rgba" : "browser_media_decode_image_rgba";
+  if (!mw.e[fnName]) return null;
+  const maxCap = 16 * 1024 * 1024 + 64;
+  const raw = mw.withStrings([bytes], (b) =>
+    mw.callRawBytes(fnName, isDataUri ? [...b] : [...b, 4096n], mw.frame, 262144, maxCap));
+  if (!raw || raw.length <= 8) return null;
+  const dv = new DataView(raw.buffer, raw.byteOffset, 8);
+  const w = dv.getUint32(0, true);
+  const h = dv.getUint32(4, true);
+  const rgba = raw.subarray(8);
+  if (!w || !h || rgba.length !== w * h * 4) return null;
+  return { w, h, rgba };
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,6 +1236,7 @@ async function boot() {
   const ctx = canvas.getContext("2d", { alpha: false });
   const urlInput = $("url-input");
   const urlForm = $("url-form");
+  const omniDrop = $("omni-drop");
   const lock = $("url-lock");
   const badge = $("speed-badge");
   const progress = $("progress");
@@ -1160,16 +1294,31 @@ async function boot() {
     ...fontFiles.map(getBuf),
   ]);
   let wasmProfile = "lean-web";
-  let wasmBuf = webWasmBuf;
-  if (!wasmBuf) {
-    wasmProfile = "full";
-    wasmBuf = await getBuf(`./alien_browser.wasm?v=${ASSET_VER}`);
+  let wasmModule = null;
+  let initialInst = null;
+  const leanCand = await tryCompileAndValidateWebWasm(webWasmBuf, REQUIRED_WEB_EXPORTS);
+  if (leanCand) {
+    wasmModule = leanCand.mod;
+    initialInst = leanCand.inst;
   }
-  if (!wasmBuf) {
+  if (!wasmModule) {
+    wasmProfile = "full";
+    const fullBuf = await getBuf(`./alien_browser.wasm?v=${ASSET_VER}`);
+    const fullCand = await tryCompileAndValidateWebWasm(fullBuf, [
+      "alien_wasm_alloc",
+      "alien_wasm_free",
+      "browser_render_web_rgba",
+      "browser_os_status_json",
+    ]);
+    if (fullCand) {
+      wasmModule = fullCand.mod;
+      initialInst = fullCand.inst;
+    }
+  }
+  if (!wasmModule) {
     bootMsg.textContent = "Could not load ./alien_browser_web.wasm or ./alien_browser.wasm";
     return;
   }
-  const wasmModule = await WebAssembly.compile(wasmBuf);
   const fontBytes = fontBufs.map((buf) => (buf ? new Uint8Array(buf) : null));
   let fontsLoaded = 0;
   let mediaWasm = null;
@@ -1199,7 +1348,8 @@ async function boot() {
 
   // Instantiate the module and load the TrueType fonts (glyphs are rasterized lazily on first paint).
   async function startWasm() {
-    const inst = await WebAssembly.instantiate(wasmModule, {});
+    const inst = initialInst || await WebAssembly.instantiate(wasmModule, {});
+    initialInst = null;
     const w = new AlienWasm(inst.exports);
     let n = 0;
     fontBytes.forEach((bytes, slot) => {
@@ -1261,6 +1411,7 @@ async function boot() {
     subTimer: 0,
     field: null, // open floating form-field editor
     fieldTimer: 0,
+    renderedSrc: null,
     find: { open: false, q: "", matches: [], idx: 0, timer: 0 },
     sel: { dragging: false, x0: 0, y0: 0, x1: 0, y1: 0, text: "", rects: [], suppressClick: false, raf: 0 },
     audio: { ctx: null, src: null, buf: null, info: null, playing: false, label: "" },
@@ -1372,7 +1523,7 @@ async function boot() {
     const ky = S.phys.h / S.cssH;
     ctx.save();
     f.matches.forEach((m, i) => {
-      const top = m.y - S.scrollY;
+      const top = m.fixed === true ? m.y : m.y - S.scrollY;
       if (top + m.h < 0 || top > S.cssH) return;
       const x = Math.round(m.x * kx);
       const y = Math.round(top * ky);
@@ -1392,7 +1543,7 @@ async function boot() {
 
   // Re-blit the last Wasm frame (still in linear memory) so overlays update without a repaint.
   function redrawOverlay() {
-    if (S.hasFrame && S.doc && W && W.frame && W.frame.ptr > 0) blit();
+    if (hasLiveFrame(S.hasFrame, S.doc, W)) blit();
   }
 
   function renderArgsHtml() {
@@ -1409,7 +1560,10 @@ async function boot() {
       S.focusIdx = -1;
       focusedNonTextCtl = null;
       closeField(false);
+    } else if (S.field) {
+      closeField(false);
     }
+    S.renderedSrc = d.kind === "html" ? d.src : null;
     const need = S.phys.w * S.phys.h * 4;
     const t0 = performance.now();
     let r;
@@ -1602,7 +1756,9 @@ async function boot() {
   // ----- navigation -----
 
   function snapshot() {
-    return S.doc ? { ...S.doc, scrollY: S.scrollY, stateN: S.stateN, formVals: { ...S.formVals } } : null;
+    return S.doc
+      ? { ...S.doc, scrollY: S.scrollY, stateN: S.stateN, formVals: { ...S.formVals }, formValsSrc: S.doc.src }
+      : null;
   }
 
   // Show a new document: cancel the previous page's subresource loads, drop its Wasm-side CSS/image/form caches,
@@ -1734,6 +1890,7 @@ async function boot() {
           updateNavButtons();
           show(pdoc, 0, 0);
         } else {
+          resetFieldForNewHtml(S, pdoc.src, closeField);
           S.doc = pdoc;
           setUrlBar(pdoc.url, pdoc.via);
           renderDoc();
@@ -1758,6 +1915,7 @@ async function boot() {
       const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, fetchMs: performance.now() - t0 };
       if (pushed) {
         const keepY = S.scrollY;
+        resetFieldForNewHtml(S, finalDoc.kind === "html" ? finalDoc.src : null, closeField);
         S.doc = finalDoc;
         setUrlBar(finalDoc.url, finalDoc.via);
         renderDoc();
@@ -1835,7 +1993,8 @@ async function boot() {
       scrollTo(0);
       return true;
     }
-    const target = resolveHref(navUrl, S.doc.url);
+    const target = resolveFollowHref(navUrl, S.doc.url);
+    if (!target) return false;
     if (inNewTab && tabs.length < MAX_TABS) newTab(target);
     else navigate(target);
     return true;
@@ -2149,22 +2308,187 @@ async function boot() {
     }
   });
 
-  // ----- chrome events -----
+  // ----- chrome events & V12 BM25 omnibox autocomplete -----
+
+  const omniState = { hits: [], idx: -1, timer: 0, query: "" };
+
+  function closeOmniDrop() {
+    clearTimeout(omniState.timer);
+    omniState.hits = [];
+    omniState.idx = -1;
+    omniState.query = "";
+    urlInput.removeAttribute("aria-activedescendant");
+    if (omniDrop) {
+      omniDrop.hidden = true;
+      omniDrop.textContent = "";
+    }
+    urlInput.setAttribute("aria-expanded", "false");
+  }
+
+  function buildOmniboxDocs() {
+    const MAX_DOCS = 1024;
+    const docs = [];
+    let id = 1;
+    const pushDoc = (kind, url, title, visits) => {
+      if (docs.length >= MAX_DOCS || !url) return;
+      docs.push({ id: id++, kind, url: String(url).slice(0, 512), title: String(title || url).slice(0, 256), visits });
+    };
+    for (const b of S.library.bookmarks || []) {
+      if (b && b[0]) pushDoc("bookmark", b[0], b[1] || b[0], 10);
+    }
+    for (const h of S.library.history || []) {
+      if (h && h[0]) pushDoc("history", h[0], h[1] || h[0], 3);
+    }
+    for (const t of tabs) {
+      const u = (t && t.doc && t.doc.url) || "";
+      const tt = (t && t.doc && t.doc.title) || u;
+      if (u) pushDoc("tab", u, tt, 5);
+    }
+    const builtins = [
+      ["aml://home", "AlienBrowser V12 Home"],
+      ["about:pdf", "Pure Alien Zero-Cap PDF Viewer Demo"],
+      ["about:audio", "Pure Alien WAV/FLAC PCM Audio Demo"],
+      ["aml://html-js-demo", "Sandboxed HTML5 + CSS4 + JS-DOM Demo"],
+      ["aml://aml-demo", "Native AML v1 Binary (.amlb) Demo"],
+      ["https://example.com/", "Example Domain"],
+      ["https://en.wikipedia.org/wiki/WebAssembly", "WebAssembly - Wikipedia"],
+    ];
+    for (const [u, tt] of builtins) {
+      pushDoc("bookmark", u, tt, 2);
+    }
+    return docs;
+  }
+
+  function renderOmniDrop() {
+    if (!omniDrop) return;
+    omniDrop.textContent = "";
+    if (!omniState.hits.length) {
+      omniDrop.hidden = true;
+      urlInput.setAttribute("aria-expanded", "false");
+      urlInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    omniState.hits.forEach((h, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = `omni-opt-${i}`;
+      btn.className = "omni-item" + (i === omniState.idx ? " active" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(i === omniState.idx));
+
+      const badgeEl = document.createElement("span");
+      const k = h.kind === "bookmark" ? "BM" : h.kind === "tab" ? "TAB" : "HIST";
+      badgeEl.className = "omni-badge " + (h.kind === "bookmark" ? "bm" : h.kind === "tab" ? "tab" : "hist");
+      badgeEl.textContent = k;
+
+      const txt = document.createElement("span");
+      txt.className = "omni-text";
+      const ttl = document.createElement("span");
+      ttl.className = "omni-title";
+      ttl.textContent = h.title || h.url || "";
+      const urlEl = document.createElement("span");
+      urlEl.className = "omni-url";
+      urlEl.textContent = h.url || "";
+      txt.appendChild(ttl);
+      txt.appendChild(urlEl);
+
+      btn.appendChild(badgeEl);
+      btn.appendChild(txt);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        closeOmniDrop();
+        urlInput.value = h.url || "";
+        navigate(h.url || "");
+        urlInput.blur();
+        viewport.focus({ preventScroll: true });
+      });
+      omniDrop.appendChild(btn);
+    });
+    if (omniState.idx >= 0 && omniState.idx < omniState.hits.length) {
+      urlInput.setAttribute("aria-activedescendant", `omni-opt-${omniState.idx}`);
+    } else {
+      urlInput.removeAttribute("aria-activedescendant");
+    }
+    omniDrop.hidden = false;
+    urlInput.setAttribute("aria-expanded", "true");
+  }
+
+  function runOmniboxSearch() {
+    const q = urlInput.value.trim();
+    if (!q || !W || !W.e.browser_omnibox_search_json) {
+      closeOmniDrop();
+      return;
+    }
+    const docs = buildOmniboxDocs();
+    let docsJson = JSON.stringify(docs);
+    while (docs.length > 0 && TE.encode(docsJson).length > 524288) {
+      docs.pop();
+      docsJson = JSON.stringify(docs);
+    }
+    const hits = W.withStrings([TE.encode(docsJson), capBytes(TE.encode(q), 256)], (ds, qs) =>
+      W.callJson("browser_omnibox_search_json", [...ds, ...qs]));
+    if (urlInput.value.trim() !== q) return;
+    omniState.query = q;
+    omniState.hits = Array.isArray(hits) ? hits.slice(0, 8) : [];
+    omniState.idx = -1;
+    renderOmniDrop();
+  }
 
   urlForm.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    navigate(urlInput.value);
+    const curQ = urlInput.value.trim();
+    const canPick =
+      omniState.idx >= 0 && omniState.hits[omniState.idx] && omniState.query === curQ;
+    const pick = canPick ? omniState.hits[omniState.idx].url : urlInput.value;
+    closeOmniDrop();
+    navigate(pick);
     urlInput.blur();
     viewport.focus({ preventScroll: true });
   });
   urlInput.addEventListener("focus", () => setTimeout(() => urlInput.select(), 0));
+  urlInput.addEventListener("input", () => {
+    clearTimeout(omniState.timer);
+    omniState.idx = -1;
+    omniState.hits = [];
+    omniState.query = "";
+    urlInput.removeAttribute("aria-activedescendant");
+    if (omniDrop) {
+      omniDrop.hidden = true;
+      omniDrop.textContent = "";
+      urlInput.setAttribute("aria-expanded", "false");
+    }
+    omniState.timer = setTimeout(runOmniboxSearch, 35);
+  });
   urlInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && S.doc) {
-      urlInput.value = S.doc.url;
-      urlInput.blur();
+    if (omniState.hits.length) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        omniState.idx = (omniState.idx + 1) % omniState.hits.length;
+        renderOmniDrop();
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        omniState.idx = (omniState.idx - 1 + omniState.hits.length) % omniState.hits.length;
+        renderOmniDrop();
+        return;
+      }
+    }
+    if (ev.key === "Escape") {
+      if (omniState.hits.length) {
+        ev.preventDefault();
+        closeOmniDrop();
+        return;
+      }
+      if (S.doc) {
+        urlInput.value = S.doc.url;
+        urlInput.blur();
+      }
     }
   });
-  urlInput.addEventListener("blur", () => {
+  urlInput.addEventListener("blur", (ev) => {
+    if (omniDrop && ev.relatedTarget && omniDrop.contains(ev.relatedTarget)) return;
+    setTimeout(closeOmniDrop, 180);
     if (S.doc && !urlInput.value.trim()) urlInput.value = S.doc.url;
   });
   btnBack.addEventListener("click", goBack);
@@ -2827,8 +3151,7 @@ async function boot() {
         const resp = await fetch(t.url, { ...t.opts, signal: c.signal, redirect: "follow", credentials: "omit" });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         if ((parseInt(resp.headers.get("content-length") || "0", 10) || 0) > maxBytes) throw new Error("too large");
-        const bytes = new Uint8Array(await resp.arrayBuffer());
-        if (bytes.length > maxBytes || !bytes.length) throw new Error("bad size");
+        const bytes = await readBoundedBytes(resp, maxBytes);
         return { bytes, type: (resp.headers.get("content-type") || "").toLowerCase() };
       } catch (err) {
         if (signal.aborted) throw err;
@@ -2871,6 +3194,15 @@ async function boot() {
     return W.withStrings([url, bytes], (u, b) => Number(W.e.browser_web_add_image(u[0].v, u[1], b[0].v, b[1])));
   }
 
+  function putImageRgba(url, w, h, rgbaBytes) {
+    return putImageRgbaOnWasm(W, url, w, h, rgbaBytes);
+  }
+
+  async function decodeImageViaMedia(bytes, isDataUri) {
+    const mw = await ensureMediaWasm();
+    return decodeImageViaMediaWasm(mw, bytes, isDataUri);
+  }
+
   // Hand finished stylesheets to Wasm strictly in document order, so the cascade matches the page.
   function flushCss(st) {
     let added = false;
@@ -2903,12 +3235,25 @@ async function boot() {
     try {
       const { bytes, type } = await fetchSubBytes(url, st.ctl.signal, SUB_IMG_BYTES);
       if (!st.live()) return;
-      const isSvg = /svg/i.test(type || "") || /^\s*(?:<\?xml|<svg)\b/i.test(TD.decode(bytes.subarray(0, 96)));
-      let rc = addImage(url, bytes);
-      if (rc !== 0 && !isSvg) {
-        const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
+      const headText = TD.decode(bytes.subarray(0, 4096)).replace(/^\uFEFF/, "").replace(/^(?:\s|<!--[\s\S]*?-->)*/, "");
+      const isSvg = /svg/i.test(type || "") || /^(?:<\?xml|<svg)\b/i.test(headText);
+      let rc = -1;
+      if (wasmProfile === "full") {
+        rc = addImage(url, bytes);
+        if (rc !== 0 && !isSvg) {
+          const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
+          if (!st.live()) return;
+          if (png) rc = addImage(url, png);
+        }
+      } else {
+        let dec = await decodeImageViaMedia(bytes, false).catch(() => null);
         if (!st.live()) return;
-        if (png) rc = addImage(url, png);
+        if (!dec && !isSvg) {
+          const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
+          if (!st.live()) return;
+          if (png) dec = await decodeImageViaMedia(png, false).catch(() => null);
+        }
+        if (dec && st.live()) rc = putImageRgba(url, dec.w, dec.h, dec.rgba);
       }
       if (rc === 0) {
         st.imgOk++;
@@ -2918,24 +3263,40 @@ async function boot() {
     if (st.live()) showSubPill(subProgress(st));
   }
 
+  async function loadInlineMediaItem(st, item) {
+    try {
+      if (!item || typeof item.key !== "string" || !item.key || typeof item.payload !== "string" || !item.payload) return;
+      const isData = isInlineMediaDataUri(item);
+      const dec = await decodeImageViaMedia(TE.encode(item.payload), isData).catch(() => null);
+      if (!dec || !st.live()) return;
+      if (putImageRgba(item.key, dec.w, dec.h, dec.rgba) === 0) {
+        st.imgOk++;
+        scheduleSubPaint(st);
+      }
+    } catch {}
+  }
+
   // After a page finishes streaming, fetch up to SUB_MAX_CSS stylesheets and SUB_MAX_IMGS images (audited
-  // http/https URLs from Wasm) with SUB_CONCURRENCY in flight. Everything is tied to one AbortController that is
-  // cancelled on navigation or tab switch, and results are dropped unless the same document and instance are live.
+  // http/https URLs from Wasm) plus lazy-decoded inline data:image/* & <svg> via alien_browser_media.wasm.
   function startSubresources() {
     abortSubresources();
     const d = S.doc;
     if (!d || d.kind !== "html" || d.streaming || d.via === "error" || d.via === "blocked") return;
-    if (!/^https?:/i.test(d.base || d.url) || !W.e.browser_web_subresources_json) return;
-    const list = W.callJson("browser_web_subresources_json", []);
-    if (!list) return;
-    const css = (list.stylesheets || []).slice(0, SUB_MAX_CSS);
-    const imgs = (list.images || []).slice(0, SUB_MAX_IMGS);
-    const audios = (list.audios || []).slice(0, 1);
-    if (!css.length && !imgs.length && !audios.length) return;
+    const isHttp = /^https?:/i.test(d.base || d.url);
+    const list = isHttp && W.e.browser_web_subresources_json ? W.callJson("browser_web_subresources_json", []) : null;
+    const css = ((list && list.stylesheets) || []).slice(0, SUB_MAX_CSS);
+    const imgs = ((list && list.images) || []).slice(0, SUB_MAX_IMGS);
+    const audios = ((list && list.audios) || []).slice(0, 1);
+    const inlineItems =
+      wasmProfile !== "full" && W.e.browser_web_inline_media_json
+        ? (W.callJson("browser_web_inline_media_json", []) || []).slice(0, 24)
+        : [];
+    if (!css.length && !imgs.length && !audios.length && !inlineItems.length) return;
     const ctl = new AbortController();
     const inst = W;
     const st = {
-      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length, imgOk: 0, cssNext: 0, cssRes: new Array(css.length),
+      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length + inlineItems.length, imgOk: 0,
+      cssNext: 0, cssRes: new Array(css.length),
       live: () => S.sub === st && !ctl.signal.aborted && S.doc === d && W === inst,
     };
     S.sub = st;
@@ -2946,7 +3307,13 @@ async function boot() {
         if (st.live()) decodeAndLoadWav(bytes, u.split("/").pop() || "WAV Audio").catch(() => {});
       } catch {}
     });
-    const jobs = [...css.map((u, i) => () => loadCss(st, u, i)), ...imgs.map((u) => () => loadImg(st, u)), ...audioJobs];
+    const inlineJobs = inlineItems.map((it) => () => loadInlineMediaItem(st, it));
+    const jobs = [
+      ...css.map((u, i) => () => loadCss(st, u, i)),
+      ...imgs.map((u) => () => loadImg(st, u)),
+      ...inlineJobs,
+      ...audioJobs,
+    ];
     runPool(jobs, SUB_CONCURRENCY, ctl.signal).then(() => {
       if (!st.live()) return;
       if (S.subTimer) {
@@ -2986,14 +3353,30 @@ async function boot() {
   // ----- form inputs -----
 
   function setInput(ctl, value, submit) {
-    return W.withStrings([ctl, value], (c, v) => W.callJson("browser_web_set_input_json", [...c, ...v, submit ? 1 : 0]));
+    const r = W.withStrings([ctl, value], (c, v) => W.callJson("browser_web_set_input_json", [...c, ...v, submit ? 1 : 0]));
+    if (isUnknownControlReply(r)) {
+      if (S.field && S.field.ctl === ctl) closeField(false);
+      if (S.formVals && Object.prototype.hasOwnProperty.call(S.formVals, ctl)) delete S.formVals[ctl];
+    }
+    return r;
   }
 
-  // Re-apply saved form values after a document is rendered (history entries and tab switches).
+  // Re-apply saved form values after a document is rendered (history entries, tab switches, Wasm recycle).
+  // Re-keys `n:<oldGen>:<nid>` to the active `meta.parse_gen` only when re-rendering the identical snapshot source.
   function restoreFormVals() {
     const d = S.doc;
-    const ent = Object.entries(S.formVals || {});
-    if (!d || d.kind !== "html" || !ent.length || !W.e.browser_web_set_input_json) return;
+    const raw = S.formVals || {};
+    const ent0 = Object.entries(raw);
+    if (!d || d.kind !== "html" || !ent0.length || !W.e.browser_web_set_input_json) return;
+    if (d.formValsSrc !== undefined && d.formValsSrc !== d.src) {
+      S.formVals = {};
+      return;
+    }
+    const gen = d.meta && typeof d.meta.parse_gen === "number" ? d.meta.parse_gen : null;
+    const vals = gen !== null ? rekeyFormValsForGen(raw, gen) : raw;
+    S.formVals = vals;
+    const ent = Object.entries(vals);
+    if (!ent.length) return;
     for (const [ctl, v] of ent) setInput(ctl, v, false);
     repaint();
   }
@@ -3033,6 +3416,28 @@ async function boot() {
     syncFocusIdx(info.ctl);
     if (TEXT_CTL_KINDS.has(r.kind)) {
       openField(info, r.kind);
+      return true;
+    }
+    if (info.action === "details_toggle" || r.action === "details_toggle") {
+      if (r.changed) {
+        S.formVals[info.ctl] = info.value || "";
+        return false;
+      }
+      const next = info.value === "open" ? "closed" : "open";
+      S.formVals[info.ctl] = next;
+      setInput(info.ctl, next, false);
+      repaint();
+      return true;
+    }
+    if (info.action === "select_cycle" || r.action === "select_cycle") {
+      if (r.changed) {
+        S.formVals[info.ctl] = info.value || "";
+        return false;
+      }
+      const next = info.value || "";
+      S.formVals[info.ctl] = next;
+      setInput(info.ctl, next, false);
+      repaint();
       return true;
     }
     if (r.kind === "checkbox") {
@@ -3096,7 +3501,7 @@ async function boot() {
     S.field = null;
     clearTimeout(S.fieldTimer);
     const val = f.el.value;
-    if (f.kind === "password") f.el.value = "";
+    if (!commit || f.kind === "password") f.el.value = "";
     fieldPill.hidden = true;
     if (commit) {
       if (f.kind !== "password") S.formVals[f.ctl] = val;
@@ -3150,7 +3555,8 @@ async function boot() {
   function updateFindCount() {
     const f = S.find;
     const n = f.matches.length;
-    findCount.textContent = f.amlCount !== undefined ? `${f.amlCount} found` : `${n ? f.idx + 1 : 0} / ${n}${n >= 64 ? "+" : ""}`;
+    findCount.textContent =
+      f.amlCount !== undefined ? `${f.amlCount} found` : `${n ? f.idx + 1 : 0} / ${n}${f.truncated ? "+" : ""}`;
     findbar.classList.toggle("nomatch", !!f.q && !n && !f.amlCount);
   }
 
@@ -3159,11 +3565,14 @@ async function boot() {
     const q = findInput.value.trim();
     f.q = q;
     f.matches = [];
+    f.truncated = false;
     f.amlCount = undefined;
     const d = S.doc;
     if (q && d && (d.kind === "html" || d.kind === "pdf")) {
-      const r = W.withStrings([capBytes(TE.encode(q), 256)], (s) => W.callJson("browser_web_find_json", s));
+      const fn = W.e.browser_web_find_v12_json ? "browser_web_find_v12_json" : "browser_web_find_json";
+      const r = W.withStrings([capBytes(TE.encode(q), 256)], (s) => W.callJson(fn, s));
       f.matches = r && r.ok && Array.isArray(r.matches) ? r.matches : [];
+      f.truncated = !!(r && r.truncated);
     } else if (q && d && d.kind === "aml") {
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
       const r = W.withStrings([src, capBytes(TE.encode(q), 256)], (s, qq) => W.callJson("browser_find_in_page_json", [...s, ...qq]));
@@ -3183,7 +3592,9 @@ async function boot() {
     updateFindCount();
     const m = f.matches[f.idx];
     const before = S.scrollY;
-    if (m.y < S.scrollY + 8 || m.y + m.h > S.scrollY + S.cssH - 8) scrollTo(m.y - Math.floor(S.cssH / 3));
+    if (m.fixed !== true && (m.y < S.scrollY + 8 || m.y + m.h > S.scrollY + S.cssH - 8)) {
+      scrollTo(m.y - Math.floor(S.cssH / 3));
+    }
     if (S.scrollY === before) redrawOverlay();
   }
 
@@ -3249,6 +3660,7 @@ async function boot() {
       const kind = isAmlSource(src) ? "aml" : "html";
       const base = S.doc ? S.doc.url : HOME_URL;
       const keepState = S.doc && S.doc.kind === kind ? S.stateN : 0;
+      resetFieldForNewHtml(S, kind === "html" ? src : null, closeField);
       S.doc = { kind, url: base, base: S.doc ? S.doc.base : undefined, src, title: S.doc ? S.doc.title : "", live: true };
       S.stateN = keepState;
       markupKind.textContent = kind === "aml" ? "AML" : "HTML";
@@ -3289,7 +3701,8 @@ async function boot() {
       S.osStatus = W.callJson("browser_os_status_json", []);
     }
     return S.osStatus || {
-      ok: true, lean4_theorems: 408, security_assertions: 655, wal_format: "ADML-v1", wasm_profile: wasmProfile,
+      ok: true, version: "12.0", lean4_theorems: 444, security_assertions: 731, anet5: true, bm25_omnibox: true,
+      wal_format: "ADML-v1", wasm_profile: wasmProfile,
       aosn1_backend: 3, aosd1_confined: true,
       codecs: ["jpeg", "png", "gif", "webp-lossless", "bmp", "svg", "wav-pcm", "flac-pcm", "pdf", "zstd", "brotli", "gzip"],
     };
@@ -3298,14 +3711,22 @@ async function boot() {
   function renderShieldBanner(os) {
     if (!dtShield) return;
     const chips = [
-      `AOSN1 Backend #${os.aosn1_backend ?? 3}`,
+      `AlienBrowser v${os.version ?? "12.0"}`,
+      os.anet5 !== false ? "ANET-5 + AOSN1 #3" : `AOSN1 Backend #${os.aosn1_backend ?? 3}`,
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
-      `${os.lean4_theorems ?? 408} Lean 4 Proofs`,
-      `${os.security_assertions ?? 655} Security Assertions`,
+      `${os.lean4_theorems ?? 444} Lean 4 Proofs`,
+      `${os.security_assertions ?? 731} Security Assertions`,
+      os.bm25_omnibox !== false ? "BM25 Omnibox" : "Omnibox",
       `${os.wal_format ?? "ADML-v1"} WAL`,
       os.wasm_profile === "lean-web" ? "Lean Split Wasm32" : "Full Wasm32",
     ];
-    dtShield.innerHTML = chips.map((c) => `<span class="dt-chip">${escapeHtml(c)}</span>`).join("");
+    dtShield.textContent = "";
+    for (const c of chips) {
+      const sp = document.createElement("span");
+      sp.className = "dt-chip";
+      sp.textContent = c;
+      dtShield.appendChild(sp);
+    }
   }
 
   function updateDevtools() {

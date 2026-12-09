@@ -871,7 +871,11 @@ xa_be_a64_mt_opts_with_lse(Mo, LseMode) ->
     case (LseMode =:= nil orelse LseMode =:= []) of
         true -> Mo;
         false ->
-            [
+            StrictC = case (is_list(Mo) andalso Mo =/= []) of
+                true -> xa_nth_safe(7, Mo);
+                false -> nil
+            end,
+            Base = [
                 case (is_list(Mo) andalso Mo =/= []) of
                     true -> xa_nth_safe(0, Mo);
                     false -> nil
@@ -900,7 +904,11 @@ xa_be_a64_mt_opts_with_lse(Mo, LseMode) ->
                     true -> off;
                     false -> on
                 end
-            ]
+            ],
+            case (StrictC =:= nil orelse StrictC =:= []) of
+                true -> Base;
+                false -> xa_append_fast(Base, [StrictC])
+            end
     end.
 
 %% Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.

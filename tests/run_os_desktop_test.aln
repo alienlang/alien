@@ -1735,7 +1735,6 @@
   (progn
     (print "[SKIP] INPUT EV-L sequencer, watermark, resync and HAL loss cases: osh-6 behind P3 and P7")
     (print "[SKIP] LOCK multi-core HW PermitLock/ConsentLedgerLock/quarantine-finisher races: osh-6")
-    (print "[SKIP] MOD linked-artifact ELF and wasm32-web size delta: osh-5")
     t))
 
 ;; CLI entry point.

@@ -640,7 +640,8 @@ static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r
     if (m->pi.idx[AMPK_SEC_TOKENIZER] >= 0) {
         uint64_t tok_sz = m->pi.sec[m->pi.idx[AMPK_SEC_TOKENIZER]].size;
         int rc = ampk_validate_tokenizer(&m->pi, tok_dst, tok_sz, r1 + m->lay.rank_bmp_off,
-                                         m->lay.rank_bmp_size, &m->tok, e);
+                                         m->lay.rank_bmp_size, r1 + m->lay.trie_off,
+                                         m->lay.trie_size, &m->tok, e);
         if (rc != AMPK_OK) return rc;
         m->has_tok = 1u;
     }
@@ -703,14 +704,6 @@ static int open_load_weights_and_eof(ampk_model *m, stream_cursor *cur, int map_
     return AMPK_OK;
 }
 
-static int tier_supported_on_cpu(const ampk_tier *t) {
-    if (!t || !t->name) return 0;
-    if (t->name[0] == 'd' && t->name[1] == 'o' && t->name[2] == 't' && t->name[3] == 'p') {
-        return ampk_cpu_detect().dotprod != 0u;
-    }
-    return 1;
-}
-
 /* Core open implementation shared by path, fd and reader entry points (Section 7.3 steps 2..10). */
 static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opts, ampk_model **out, ampk_err *e) {
     if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) {
@@ -726,8 +719,9 @@ static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opt
     if (opts && opts->backend == AMPK_BACKEND_METAL_REQUIRED) {
         return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "Metal backend lands in Wave 4");
     }
-    const ampk_tier *tier = (opts && opts->force_tier) ? ampk_find_tier(opts->force_tier) : ampk_select_tier(ampk_cpu_detect());
-    if (!tier || !tier_supported_on_cpu(tier)) {
+    ampk_cpu_features feats = ampk_cpu_detect();
+    const ampk_tier *tier = (opts && opts->force_tier) ? ampk_find_tier(opts->force_tier) : ampk_select_tier(feats);
+    if (!tier || !ampk_tier_supported(tier, feats)) {
         return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "requested CPU tier not supported on this CPU");
     }
 

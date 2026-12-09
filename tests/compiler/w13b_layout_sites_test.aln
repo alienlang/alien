@@ -260,6 +260,34 @@
                 "disagrees with positional AIR-L binding")))
     (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 f10)))))))))))
 
+;; Negative standalone AIR checks (M1-Opus): `alien-ir-verify --air-file` on pure `(air-module ...)` rejects
+;; missing `(abi ...)`, CONVS mismatch, and stale `(abi ...)` after twin redirection, and `xa-air-verify-str` rejects
+;; reserved internal W13-B attrs (`raw-mv`, `raw-f64-v2`, `closed-world`) in parsed external AIR.
+(def- check-neg-air-standalone ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((callee-rmv "  (func xfn_rmv ((a val)) -> (i64 f64) (attrs noguard closed-world raw-mv) (block b0 ((a val)) (= (k i64) (l.val.bits a)) (= (x f64) (l.bitcast (type f64) k)) (ret k x)))")
+         (callee-leg "  (func __air_u_xfn_rmv ((a val)) -> (i64 f64) (attrs noguard) (block b0 ((a val)) (= (k i64) (l.val.bits a)) (= (x f64) (l.bitcast (type f64) k)) (ret k x)))")
+         (m-miss (cat "(air-module m\n" callee-rmv "\n  (func xfn_c ((a val)) -> (val) (attrs noguard) (block b0 ((a val)) (= ((k i64) (x f64)) (call.u (sym xfn_rmv) a)) (ret a))))\n"))
+         (m-bad (cat "(air-module m\n" callee-rmv "\n  (func xfn_c ((a val)) -> (val) (attrs noguard) (block b0 ((a val)) (= ((k i64) (x f64)) (call.u (sym xfn_rmv) a) (attr abi ((raw-f64-v2) (params val) (rets i64 f64)))) (ret a))))\n"))
+         (m-swap (cat "(air-module m\n" callee-rmv "\n  (func xfn_c ((a val)) -> (val) (attrs noguard) (block b0 ((a val)) (= ((k i64) (x f64)) (call.u (sym xfn_rmv) a) (attr abi ((raw-mv) (rets val) (params i64 f64)))) (ret a))))\n"))
+         (m-stale (cat "(air-module m\n" callee-leg "\n  (func xfn_c ((a val)) -> (val) (attrs noguard) (block b0 ((a val)) (= ((k i64) (x f64)) (call.u (sym __air_u_xfn_rmv) a) (attr abi ((raw-mv) (params val) (rets i64 f64)))) (ret a))))\n"))
+         (f1 (check-neg-dump irv comp work "air_standalone_missing_abi" m-miss "missing required (abi ...) clause"))
+         (f2 (check-neg-dump irv comp work "air_standalone_bad_convs" m-bad "CONVS disagrees with callee"))
+         (f2b (check-neg-dump irv comp work "air_standalone_swapped_abi_sections" m-swap "malformed (abi ...) clause on call to"))
+         (f3 (check-neg-dump irv comp work "air_standalone_stale_twin_abi" m-stale "unexpected (abi ...) clause on call to legacy callee"))
+         (r-rmv (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--arg"
+                  "(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))") ""))
+         (r-v2 (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--arg"
+                 "(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))") ""))
+         (r-cw (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--arg"
+                 "(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))") ""))
+         (f4 (ck (and (fx= (vec-ref r-rmv 0) 0) (s/contains (vec-ref r-rmv 1) "reserved (raw-mv ...)"))
+               "xa-air-verify-str rejects parsed raw-mv attr" (cat (vec-ref r-rmv 1) (vec-ref r-rmv 2))))
+         (f5 (ck (and (fx= (vec-ref r-v2 0) 0) (s/contains (vec-ref r-v2 1) "reserved (raw-f64-v2 ...)"))
+               "xa-air-verify-str rejects parsed raw-f64-v2 attr" (cat (vec-ref r-v2 1) (vec-ref r-v2 2))))
+         (f6 (ck (and (fx= (vec-ref r-cw 0) 0) (s/contains (vec-ref r-cw 1) "reserved (closed-world ...)"))
+               "xa-air-verify-str rejects parsed closed-world attr" (cat (vec-ref r-cw 1) (vec-ref r-cw 2)))))
+    (fx+ f1 (fx+ f2 (fx+ f2b (fx+ f3 (fx+ f4 (fx+ f5 f6))))))))
+
 ;; Run all W13-B static, selftest and negative MIR verifier checks.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
@@ -273,6 +301,7 @@
                "compiler xa-air-w13b-selftest" (cat (vec-ref st 1) (vec-ref st 2))))
          (f3 (check-neg-part-a irv comp work))
          (f4 (check-neg-part-b irv comp work))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+         (f5 (check-neg-air-standalone irv comp work))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
     (print (if (fx= fails 0) "w13b_layout_sites_test: PASS" (cat "w13b_layout_sites_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))

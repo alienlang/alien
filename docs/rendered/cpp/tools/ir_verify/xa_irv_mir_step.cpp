@@ -1665,18 +1665,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
         return ((!al_is_null(mnhr)) && al_has(mnhr, fn_name));
       }()) ||
-      (!(((op == int64_t{11}) &&
-          (xav_i1(ins) == int64_t{12}) &&
-          (xav_i2(ins) > int64_t{0}) &&
-          ((xav_i2(ins) & int64_t{7}) == int64_t{0})) ||
-        ((op == int64_t{14}) &&
-          (xav_i1(ins) == int64_t{12}) &&
-          (!((amask & xav_bitm(xav_i2(ins))) == int64_t{0})) &&
-          (xav_i3(ins) > int64_t{0}) &&
-          ((xav_i3(ins) & int64_t{7}) == int64_t{0})) ||
-        ((op == int64_t{1}) &&
-          (xav_i1(ins) == int64_t{12}) &&
-          (!((r12b & xav_bitm(xav_i2(ins))) == int64_t{0}))))))) {
+      (!(al_truthy(xav_amir_hp_r12_ok_p(ins, fpm, r12b)))))) {
     return std::make_tuple(nullptr, st, al_cat(fn_name, "@", al_str(idx), ": unauthorized write to nursery pointer r12"));
   } else if (!(al_equal(nhr_rerr, ""))) {
     return std::make_tuple(nullptr, st, nhr_rerr);
@@ -2107,6 +2096,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       xav_amir_fn_t2_in_b(rt_tbls, fn_name)
     );
     const auto fpm1u = xav_amir_us_step(ins, op, mkind, base, disp, width, rsp, al_truthy(framed), fpm, fpm1);
+    const auto fpm1h = xav_amir_hp_step(ins, op, wmask, r12_borrowed_p, fpm, fpm1u);
     const auto nhr_seed = al_if((nhr_cs0 == nhr_cs3), [&]() { return int64_t{0}; }, [&]() { return (((((nhr_cs0 & int64_t{1}) == int64_t{0}) && (!((nhr_cs3 & int64_t{1}) == int64_t{0}))) ? int64_t{4096} : int64_t{0}) | ((((nhr_cs0 & int64_t{2}) == int64_t{0}) && (!((nhr_cs3 & int64_t{2}) == int64_t{0}))) ? int64_t{8192} : int64_t{0})); });
     const auto cd_in = al_at_c<13>(st);
     const auto cd0 = [&]() -> AlVal {
@@ -2161,7 +2151,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         am1,
         b1,
         aux1,
-        fpm1u,
+        fpm1h,
         cd1,
         al_truthy(in_mir_nhr)
       );
@@ -2183,7 +2173,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         am1,
         b1,
         aux1,
-        fpm1u,
+        fpm1h,
         cd1
       );
     } else if ((op == int64_t{9}) || (op == int64_t{59})) {
@@ -2223,7 +2213,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         am1,
         b1,
         aux1,
-        fpm1u,
+        fpm1h,
         cd1,
         sw
       );
@@ -2914,7 +2904,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto naux = xav_amir_pack_aux(int64_t{0}, naux_fx, int64_t{0});
   const auto nnfx0 = (nfx & keep);
   const auto nnfx = al_if(al_truthy(writes_rax), [&]() { return xav_nfx_put(nnfx0, int64_t{0}, xav_rt_nonfx_ret_p(tgt)); }, [&]() { return nnfx0; });
-  const auto nfpm = [&]() -> AlVal {
+  const auto nfpm0 = [&]() -> AlVal {
     if (al_truthy(xav_fpm_bare_p(fpm))) {
       return fpm;
     } else {
@@ -2924,6 +2914,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       );
     }
   }();
+  const auto nfpm = xav_amir_hp_step_call(tgt, fpm, nfpm0);
   const auto ncd = xav_amir_call_dead_cd(al_at_c<13>(st), tgt, gset, gclr);
   const auto nfl_call = [&]() -> AlVal {
     const auto fc = xav_flag_clr(f4, int64_t{31232});
@@ -5085,7 +5076,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
         const auto ub_blk = al_at_c<12>(desc);
         const auto ub_edges1 = al_if((ub_blk < int64_t{0}), [&]() { return fx_edges; }, [&]() { return xav_ubnd_mark_edges(fx_edges, ub_blk, al_at_c<13>(desc), al_at_c<14>(desc), nullptr); });
         const auto ub_edges0 = al_if(((ub_blk < int64_t{0}) || (al_at_c<18>(desc) < int64_t{0})), [&]() { return ub_edges1; }, [&]() { return xav_ubnd_mark_edges(ub_edges1, ub_blk, al_at_c<18>(desc), al_at_c<14>(desc), nullptr); });
-        const auto ub_edges = al_if(al_is_null(al_at_c<17>(desc)), [&]() { return ub_edges0; }, [&]() { return xav_amir_mark_clo_edges(ub_edges0, al_at_c<17>(desc), nullptr); });
+        const auto ub_edges2 = al_if(al_is_null(al_at_c<17>(desc)), [&]() { return ub_edges0; }, [&]() { return xav_amir_mark_clo_edges(ub_edges0, al_at_c<17>(desc), nullptr); });
+        const auto ub_edges = [&]() -> AlVal {
+          const auto [hp_blk, hp_reg, hp_d] = xav_amir_hp_prove_edge(imap, s, e, l2b, nb1, al_at_c<10>(out_st));
+          if (hp_blk < int64_t{0}) {
+            return ub_edges2;
+          } else {
+            return xav_amir_mark_hp_edges(ub_edges2, hp_blk, hp_reg, hp_d, nullptr);
+          }
+        }();
         const auto all_edges = [&]() -> AlVal {
           if (al_truthy(xav_fpm_bare_p(al_at_c<10>(out_st)))) {
             if (al_is_null(cedges)) {
@@ -5799,74 +5798,79 @@ inline std::string al_read_file(const std::string&) { return {}; }
           const auto fn_entries = xav_amir_collect_entries(mir_fns, AlMap{});
           const auto strict_p = xav_rt_strict_unpriv_p(rt_tbls);
           const auto allow_fpx = xav_rt_image_fpx_p(rt_tbls);
-          const auto [b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> {
-            if (al_is_null(mir_fns) || (!al_is_null(dup_err))) {
-              return std::make_tuple(nullptr, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{});
-            } else {
-              return xav_amir_compute_interproc(
-                mir_fns,
-                llmaps,
-                al_list(fn_entries, code_lbls, strict_p, allow_fpx)
-              );
-            }
-          }();
-          const auto fn_mvmin1 = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_t2_seed_raw_mv_mvmin(al_nth(int64_t{4}, form), lmod, fn_mvmin, icache); }, [&]() { return fn_mvmin; });
-          const auto mir_nhr = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_nhr_set(mir_fns, al_nth(int64_t{0}, rt_tbls), icache); }, [&]() { return AlMap{}; });
-          const auto mir_ipra = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_ipra(mir_fns, mir_nhr, icache); }, [&]() { return AlMap{}; });
-          const auto dump_no_tc = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_dump_no_tc_p(mir_fns); }, [&]() { return nullptr; });
-          const auto tbls = al_list(
-            al_nth(int64_t{0}, rt_tbls),
-            al_nth(int64_t{1}, rt_tbls),
-            al_nth(int64_t{2}, rt_tbls),
-            al_nth(int64_t{3}, rt_tbls),
-            al_nth(int64_t{4}, rt_tbls),
-            mir_nhr,
-            strict_p,
-            fn_amasks,
-            fn_mvmin1,
-            icache,
-            env_callers,
-            env_roots,
-            env_ext,
-            mir_ipra,
-            dump_no_tc,
-            xav_t2_in_bytes_map(al_nth(int64_t{4}, form), lmod, AlMap{})
-          );
-          const auto [ok_m, msg_m, m_fns, m_insts] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
-            if (al_is_null(mir_fns)) {
-              return std::make_tuple(true, "OK", int64_t{0}, int64_t{0});
-            } else if (!al_is_null(dup_err)) {
-              return std::make_tuple(nullptr, dup_err, int64_t{0}, int64_t{0});
-            } else if (!al_is_null(b_err)) {
-              return std::make_tuple(nullptr, b_err, int64_t{0}, int64_t{0});
-            } else {
-              return xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, int64_t{0}, int64_t{0});
-            }
-          }();
-          if (al_is_null(ok_m)) {
-            return std::make_tuple(nullptr, [&]() -> AlVal {
-              if ((!al_is_null(dup_err)) || (!al_is_null(b_err))) {
-                return al_cat("[", al_str(mode), " MIR] ", msg_m);
+          const auto d4a_err = al_if(((!al_truthy(strict_p)) && ((!al_is_null(hmod)) || (!al_is_null(lmod)))), [&]() { return xav_amir_check_unpriv_d4a_fns(mir_fns); }, [&]() { return nullptr; });
+          if (!al_is_null(d4a_err)) {
+            return std::make_tuple(nullptr, al_cat("[", al_str(mode), " MIR] ", d4a_err), al_fx_add(nf_h, nf_l), int64_t{0}, int64_t{0});
+          } else {
+            const auto [b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> {
+              if (al_is_null(mir_fns) || (!al_is_null(dup_err))) {
+                return std::make_tuple(nullptr, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{});
               } else {
-                return xav_amir_mir_fail_msg(
+                return xav_amir_compute_interproc(
                   mir_fns,
-                  fn_entries,
-                  tbls,
-                  code_lbls,
-                  form,
-                  lmod,
-                  al_str(mode),
-                  msg_m
+                  llmaps,
+                  al_list(fn_entries, code_lbls, strict_p, allow_fpx)
                 );
               }
-            }(), al_fx_add(nf_h, nf_l), m_fns, m_insts);
-          } else {
-            const auto v2_p = al_equal(al_nth(int64_t{1}, xav_mir_dump_root_of(form, "x64")), int64_t{2});
-            const auto [ok_t2, msg_t2] = xav_x64_tier2_verify_mod(al_nth(int64_t{4}, form), lmod, v2_p);
-            if (al_is_null(ok_t2)) {
-              return std::make_tuple(nullptr, al_cat("[", al_str(mode), " MIR-T2] ", msg_t2), al_fx_add(nf_h, nf_l), m_fns, m_insts);
+            }();
+            const auto fn_mvmin1 = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_t2_seed_raw_mv_mvmin(al_nth(int64_t{4}, form), lmod, fn_mvmin, icache); }, [&]() { return fn_mvmin; });
+            const auto mir_nhr = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_nhr_set(mir_fns, al_nth(int64_t{0}, rt_tbls), icache); }, [&]() { return AlMap{}; });
+            const auto mir_ipra = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_ipra(mir_fns, mir_nhr, icache); }, [&]() { return AlMap{}; });
+            const auto dump_no_tc = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_dump_no_tc_p(mir_fns); }, [&]() { return nullptr; });
+            const auto tbls = al_list(
+              al_nth(int64_t{0}, rt_tbls),
+              al_nth(int64_t{1}, rt_tbls),
+              al_nth(int64_t{2}, rt_tbls),
+              al_nth(int64_t{3}, rt_tbls),
+              al_nth(int64_t{4}, rt_tbls),
+              mir_nhr,
+              strict_p,
+              fn_amasks,
+              fn_mvmin1,
+              icache,
+              env_callers,
+              env_roots,
+              env_ext,
+              mir_ipra,
+              dump_no_tc,
+              xav_t2_in_bytes_map(al_nth(int64_t{4}, form), lmod, AlMap{})
+            );
+            const auto [ok_m, msg_m, m_fns, m_insts] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
+              if (al_is_null(mir_fns)) {
+                return std::make_tuple(true, "OK", int64_t{0}, int64_t{0});
+              } else if (!al_is_null(dup_err)) {
+                return std::make_tuple(nullptr, dup_err, int64_t{0}, int64_t{0});
+              } else if (!al_is_null(b_err)) {
+                return std::make_tuple(nullptr, b_err, int64_t{0}, int64_t{0});
+              } else {
+                return xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, int64_t{0}, int64_t{0});
+              }
+            }();
+            if (al_is_null(ok_m)) {
+              return std::make_tuple(nullptr, [&]() -> AlVal {
+                if ((!al_is_null(dup_err)) || (!al_is_null(b_err))) {
+                  return al_cat("[", al_str(mode), " MIR] ", msg_m);
+                } else {
+                  return xav_amir_mir_fail_msg(
+                    mir_fns,
+                    fn_entries,
+                    tbls,
+                    code_lbls,
+                    form,
+                    lmod,
+                    al_str(mode),
+                    msg_m
+                  );
+                }
+              }(), al_fx_add(nf_h, nf_l), m_fns, m_insts);
             } else {
-              return std::make_tuple(true, "OK", al_fx_add(nf_h, nf_l), m_fns, m_insts);
+              const auto v2_p = al_equal(al_nth(int64_t{1}, xav_mir_dump_root_of(form, "x64")), int64_t{2});
+              const auto [ok_t2, msg_t2] = xav_x64_tier2_verify_mod(al_nth(int64_t{4}, form), lmod, v2_p);
+              if (al_is_null(ok_t2)) {
+                return std::make_tuple(nullptr, al_cat("[", al_str(mode), " MIR-T2] ", msg_t2), al_fx_add(nf_h, nf_l), m_fns, m_insts);
+              } else {
+                return std::make_tuple(true, "OK", al_fx_add(nf_h, nf_l), m_fns, m_insts);
+              }
             }
           }
         }

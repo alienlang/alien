@@ -60,6 +60,25 @@
   (def sharded-jagged-max-len ((lens (list i64))) -> i64
     (max-lens lens 0))
 
+  ;; Validates jagged-lens entries in [0, 2^31-1] and total <= 2^31-1 in one zero-alloc pass, then checks cu_seqlens.
+  (def- validate-jagged-lens-loop ((lens (list i64)) (cur (list i64)) (tot i64) (mx i64) (max-seq-len i64)) -> str
+    (if (null cur)
+      (let ((ve (pw/jagged-cu-seqlens-error lens tot mx)))
+        (cond
+          ((not (equal ve "")) ve)
+          ((fx<= tot 0) "jagged-lens total tokens must be > 0")
+          ((fx<= mx 0) "jagged-lens max sequence length must be > 0")
+          ((and (fx> max-seq-len 0) (fx> mx max-seq-len))
+           (cat "jagged-lens max length (" (str mx) ") exceeds seq-len (" (str max-seq-len) ")"))
+          (t "")))
+      (let ((x (car cur)))
+        (cond
+          ((or (fx< x 0) (fx> x 2147483647))
+           (cat "jagged-lens entry out of i32 range [0, 2147483647]: " (str x)))
+          ((fx> x (fx- 2147483647 tot))
+           "jagged-lens total tokens exceeds i32 cu_seqlens limit (2147483647)")
+          (t (validate-jagged-lens-loop lens (cdr cur) (fx+ tot x) (if (fx> x mx) x mx) max-seq-len))))))
+
   ;; Validates ShardedOpts against b-local, max-seq-len (>0 caps jagged lengths), and allow-jagged.
   (def sharded-opts-validate ((o ShardedOpts) (b-local i64) (allow-jagged bool) (max-seq-len i64)) -> str
     (let ((lens (shardedopts-jagged-lens o)))
@@ -68,17 +87,7 @@
         ((not allow-jagged) "jagged-lens is only supported by sharded HSTU")
         ((not (fx= (length lens) b-local))
          (cat "jagged-lens length (" (str (length lens)) ") must equal b-local (" (str b-local) ")"))
-        (t
-         (let* ((tot (sharded-jagged-total lens))
-                (mx (sharded-jagged-max-len lens))
-                (ve (pw/jagged-cu-seqlens-error lens tot mx)))
-           (cond
-             ((not (equal ve "")) ve)
-             ((fx<= tot 0) "jagged-lens total tokens must be > 0")
-             ((fx<= mx 0) "jagged-lens max sequence length must be > 0")
-             ((and (fx> max-seq-len 0) (fx> mx max-seq-len))
-              (cat "jagged-lens max length (" (str mx) ") exceeds seq-len (" (str max-seq-len) ")"))
-             (t "")))))))
+        (t (validate-jagged-lens-loop lens lens 0 0 max-seq-len)))))
 
   ;; Narrows i64-vec[i..n) into !i32-vec, failing closed if any entry falls outside [0, 2^31 - 1].
   (def- narrow-i64-loop ((src i64-vec) (dst !i32-vec) (i i64) (n i64)) -> (pair sym any)
@@ -141,14 +150,21 @@
   (def sharded-csr-validate-i32 ((offsets i32-vec) (indices i32-vec)
                                  (b-global i64) (local-ts (list i64))) -> str
     (let* ((t-local (length local-ts))
-           (nb (fx* t-local b-global))
            (olen (i32-vec-len offsets))
-           (nnz (i32-vec-len indices)))
+           (nb (fx- olen 1))
+           (nnz (i32-vec-len indices))
+           (nb-ok (and (fx> olen 1)
+                       (fx> t-local 0)
+                       (fx> b-global 0)
+                       (if (and (fx<= b-global 1073741823) (fx<= t-local 1073741823))
+                         (fx= nb (fx* t-local b-global))
+                         (and (fx= (fxmod nb t-local) 0) (fx= (fx/ nb t-local) b-global))))))
       (cond
         ((or (fx<= b-global 0) (fx<= t-local 0))
          "CSR validation requires positive b-global and non-empty local-ts")
-        ((not (fx= olen (fx+ nb 1)))
-         (cat "CSR offsets length (" (str olen) ") must equal t_local*b_global+1 (" (str (fx+ nb 1)) ")"))
+        ((not nb-ok)
+         (cat "CSR offsets length (" (str olen) ") must equal t_local*b_global+1 (t_local="
+              (str t-local) ", b_global=" (str b-global) ")"))
         ((not (fx= (i32-vec-ref offsets 0) 0))
          (cat "CSR offsets[0] must be 0, got " (str (i32-vec-ref offsets 0))))
         ((not (fx= (i32-vec-ref offsets nb) nnz))
@@ -402,8 +418,8 @@
           "  .param .u64 p_step, .param .u64 p_step_len,"
           "  .param .f32 p_lr, .param .f32 p_beta1, .param .f32 p_beta2, .param .f32 p_eps, .param .f32 p_wd"
           ") {"
-          "  .reg .pred %p<2>; .reg .u32 %r<7>; .reg .u16 %hu0; .reg .b16 %hb0;"
-          "  .reg .u64 %rd<22>; .reg .f32 %f<18>;"
+          "  .reg .pred %p<3>; .reg .u32 %r<7>; .reg .u16 %hu0; .reg .b16 %hb0;"
+          "  .reg .u64 %rd<22>; .reg .f32 %f<18>; .reg .f64 %d<4>;"
           "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 256; @%p0 trap;"
           "  ld.param.u64 %rd16, [p_flag]; ld.param.u64 %rd17, [p_flag_len]; cvta.to.global.u64 %rd16, %rd16;"
           "  setp.lt.u64 %p0, %rd17, 1; @%p0 trap;"
@@ -422,7 +438,7 @@
           "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;"
           "  cvt.u64.u32 %rd6, %r2; mad.wide.u32 %rd6, %r1, %r0, %rd6; mul.wide.u32 %rd15, %r3, %r0;"
           "  setp.ge.u64 %p0, %rd6, %rd5; @%p0 bra L_END;"
-          "  ld.global.f32 %f5, [%rd4]; ld.global.f32 %f6, [%rd4 + 4];"
+          "  ld.global.f32 %f5, [%rd4]; ld.global.f32 %f6, [%rd4 + 4]; sqrt.rn.f32 %f6, %f6;"
           "L_LOOP:"
           "  shl.b64 %rd7, %rd6, 2; shl.b64 %rd13, %rd6, 1;"
           "  add.u64 %rd8, %rd0, %rd7; ld.global.f32 %f7, [%rd8];"
@@ -431,12 +447,25 @@
           "  add.u64 %rd10, %rd2, %rd7; ld.global.f32 %f9, [%rd10];"
           "  add.u64 %rd11, %rd3, %rd7; ld.global.f32 %f10, [%rd11];"
           "  fma.rn.f32 %f8, %f4, %f7, %f8;"
-          "  sub.f32 %f12, 1.0, %f1; mul.f32 %f9, %f1, %f9; fma.rn.f32 %f9, %f12, %f8, %f9;"
-          "  sub.f32 %f13, 1.0, %f2; mul.f32 %f10, %f2, %f10; mul.f32 %f14, %f8, %f8; fma.rn.f32 %f10, %f13, %f14, %f10;"
+          "  neg.f32 %f12, %f1; fma.rn.f32 %f12, %f12, %f8, %f8; fma.rn.f32 %f9, %f1, %f9, %f12;"
+          "  mul.f32 %f14, %f8, %f8; setp.eq.f32 %p2, %f14, 0f7f800000; @%p2 bra L_SCALE_SQ;"
+          "  neg.f32 %f13, %f2; fma.rn.f32 %f13, %f13, %f14, %f14; bra L_ADD_VAR;"
+          "L_SCALE_SQ:"
+          "  sub.f32 %f13, 1.0, %f2; mul.f32 %f13, %f13, %f8; mul.f32 %f13, %f13, %f8;"
+          "L_ADD_VAR:"
+          "  fma.rn.f32 %f10, %f2, %f10, %f13;"
           "  st.global.f32 [%rd10], %f9; st.global.f32 [%rd11], %f10;"
-          "  div.rn.f32 %f15, %f9, %f5; div.rn.f32 %f16, %f10, %f6;"
-          "  sqrt.rn.f32 %f16, %f16; add.f32 %f16, %f16, %f3;"
-          "  div.rn.f32 %f17, %f15, %f16; neg.f32 %f17, %f17; fma.rn.f32 %f7, %f0, %f17, %f7;"
+          "  div.rn.f32 %f15, %f0, %f5; mul.f32 %f15, %f15, %f9;"
+          "  sqrt.rn.f32 %f16, %f10; div.rn.f32 %f16, %f16, %f6; add.f32 %f16, %f16, %f3;"
+          "  abs.f32 %f14, %f15; setp.ge.f32 %p0, %f14, 0f00800000;"
+          "  setp.lt.and.f32 %p0, %f14, 0f7f800000, %p0; setp.eq.f32 %p1, %f9, 0.0; setp.eq.f32 %p2, %f0, 0.0;"
+          "  or.pred %p0, %p0, %p1; or.pred %p0, %p0, %p2; @!%p0 bra L_WIDE;"
+          "  div.rn.f32 %f17, %f15, %f16; sub.f32 %f7, %f7, %f17; bra L_STORE;"
+          "L_WIDE:"
+          "  cvt.f64.f32 %d0, %f0; cvt.f64.f32 %d1, %f5; cvt.f64.f32 %d2, %f9; cvt.f64.f32 %d3, %f16;"
+          "  mul.f64 %d0, %d0, %d2; mul.f64 %d1, %d1, %d3; div.rn.f64 %d0, %d0, %d1;"
+          "  cvt.f64.f32 %d3, %f7; sub.f64 %d3, %d3, %d0; cvt.rn.f32.f64 %f7, %d3;"
+          "L_STORE:"
           "  st.global.f32 [%rd8], %f7;"
           "  cvt.rn.bf16.f32 %hb0, %f7; add.u64 %rd14, %rd12, %rd13; st.global.u16 [%rd14], %hb0;"
           "  add.u64 %rd6, %rd6, %rd15; setp.lt.u64 %p0, %rd6, %rd5; @%p0 bra L_LOOP;"

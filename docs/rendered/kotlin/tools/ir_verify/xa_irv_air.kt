@@ -2163,8 +2163,16 @@ fun xavAirBuiltinCloNames(): XaiStrList {
         "i64-vec-radix-part8",
         "u8-vec-adc-rows",
         "u8-vec-blit-2d",
+        "u8-vec-copy",
         "u8-vec-copy-str-2d",
+        "u8-vec-fill",
         "u8-vec-hamming-rows",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "uring-close",
         "uring-open",
         "uring-ring-pread-u8",
@@ -4532,7 +4540,7 @@ fun xavAirVerifyModOpts(modForm: Any?, allowEmpty: Boolean): Any? {
                     if (okG == null) {
                         return Triple(null, errG, 0L)
                     } else {
-                        return xavAirVerifyFnsLoop(
+                        val (okF, msgF, nf) = xavAirVerifyFnsLoop(
                             fns,
                             fnEffMap,
                             0L,
@@ -4542,6 +4550,16 @@ fun xavAirVerifyModOpts(modForm: Any?, allowEmpty: Boolean): Any? {
                                 xavAirBuildStrSet(xavAirBuiltinCloNames(), emptyMap())
                             )
                         )
+                        if (okF == null) {
+                            return Triple(null, msgF, nf)
+                        } else {
+                            val (okA, msgA) = xavT2CheckAirAbiMod(modForm)
+                            if (okA == null) {
+                                return Triple(null, msgA, nf)
+                            } else {
+                                return Triple(true, "OK", nf)
+                            }
+                        }
                     }
                 }
             }

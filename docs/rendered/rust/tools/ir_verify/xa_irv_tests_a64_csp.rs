@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 43 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -429,10 +429,95 @@ fn xav_a64_neg_csp_cases_c() -> Vec<Val> {
     ]
 }
 
-/// All machine-only csp-v1 negative fixtures.
+/// Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+fn xav_a64_l2_air_dump(fname: String, insts: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "l2-neg",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("block"), sym("b0"), vec![vec![sym("a"), sym("val")]], vec![sym("ret"), sym("a")]]
+            ]
+        ],
+        vec![vec![fname, 0, 16, true, insts, None, vec![sym("ev"), 1]]]
+    ]
+}
+
+/// L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+// local
+fn xav_a64_neg_l2_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "l2-neg-a64-unpriv-air-msr",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_1", vec![
+                vec![sym("lbl"), "xfn_a64l2_1"],
+                vec![sym("msr-sysreg"), 0, 24345],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+        ],
+        vec![
+            "l2-neg-a64-unpriv-air-dc-ivac",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_2", vec![
+                vec![sym("lbl"), "xfn_a64l2_2"],
+                vec![sym("dc-ivac"), 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+        ],
+        vec![
+            "l2-neg-a64-unpriv-air-wfi-dead",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_3", vec![
+                vec![sym("lbl"), "xfn_a64l2_3"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("wfi")]
+            ]),
+            "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+        ],
+        vec![
+            "l1-neg-a64-x27-large-rt-alloc",
+            None,
+            xav_a64_csp_t_dump("xfn_a64l1_1", 0, vec![
+                vec![sym("lbl"), "xfn_a64l1_1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("movz"), 0, 16, 1],
+                vec![sym("bl"), "rt_alloc"],
+                vec![sym("add-i"), 27, 0, 8],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ]
+    ]
+}
+
+/// All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
-    append(xav_a64_neg_csp_cases_a(), append(xav_a64_neg_csp_cases_b(), xav_a64_neg_csp_cases_c()))
+    append(
+        xav_a64_neg_csp_cases_a(),
+        append(xav_a64_neg_csp_cases_b(), append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases()))
+    )
 }
 
 /// `xs` without its first `k` elements.

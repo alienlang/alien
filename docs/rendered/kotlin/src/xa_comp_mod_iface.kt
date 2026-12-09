@@ -309,7 +309,7 @@ fun xaAirXaoX64FlattenIrsAcr(irs: Any?, fns: Any?, mod: Any?, objid: Any?, preem
         val opt1 = if (preemptP != null) xaAcrInlinePollX64(opt0, fname, null) else opt0
         val _ver = run {
             if (preemptP != null) {
-                val vr = xaAcrVerifyPostRaCfgNorm(fname, opt1, jtblMap, null)
+                val vr = xaAcrVerifyPostRaCfgNormPfx(fname, opt1, jtblMap, null, objid)
                 if (pairp(vr) && vr.first != null) {
                     true
                 } else {
@@ -582,7 +582,7 @@ fun xaCompileXaoAirX64CoreFmt(forms0: Any?, objid: Any?, extalist: Any?, forceho
     val tPl = if (xaAirErrP(tRes) != null) error(tRes.second) else tRes.second
     val tIrs = nth(0L, tPl)
     val cmod0c = xaCmodUpd(nth(1L, tPl), _code, null)
-    val jtblMap = if (preemptP != null) xaAcrExtractJtbls(xaCmodXcmdata(cmod0c), null, null, emptyMap()) else null
+    val jtblMap = if (preemptP != null) xaAcrExtractJtblsPfx(xaCmodXcmdata(cmod0c), null, null, emptyMap(), objid + "xjtbl_") else null
     val uFlat = if (acrMode != null) xaAirXaoX64FlattenIrsAcr(uIrs, fSp.first, cmod0c, objid, preemptP, jtblMap, null, 0L) else Pair(xaAirXaoX64FlattenIrs(uIrs, cmod0c, null), 0L)
     val btEndLbl = objid + "xbt_end"
     val tFlat = run {
@@ -2187,7 +2187,7 @@ fun xaXifDefTriggers(defs: Any?, acc: Any?): Any? {
     }
 }
 
-// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 fun xaXifModTriggers(forms: Any?, seen: Any?, acc: Any?): Any? {
     if (forms == null) {
         return Pair(seen, acc)
@@ -2195,7 +2195,10 @@ fun xaXifModTriggers(forms: Any?, seen: Any?, acc: Any?): Any? {
         val f = forms.first
         if (pairp(f) &&
             symbolp(f.first) &&
-            stringDowncase(f.first.toString()) == "module" &&
+            run {
+                val hn = stringDowncase(f.first.toString())
+                (hn == "module" || hn == "__xa_mod_meta")
+            } &&
             pairp(f.second)) {
             val mp = stringDowncase((nth(1L, f)).toString())
             if ((xaAvlGet(mp, seen)) == null) {
@@ -2407,8 +2410,8 @@ fun xaXifExpandMacForms(forms0: Any?, ifm: Any?, partial: Any?): Any? {
 // and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: (!jit !try)
 fun xaXaoIfaceCore(forms0: Any?, ifm: Any?, pins: Any?, partial: Any?, xmeP: Any?): Any? {
-    val tp0 = if (xmeP != null) xaModXaoPrivmeta(forms0) else Pair(forms0, null)
-    val forms0b = xaNtDesugarForms(tp0.first)
+    val tp0 = if (xmeP != null) xaModXaoXmeMeta(forms0) else listOf(forms0, null, null)
+    val forms0b = xaNtDesugarForms(nth(0L, tp0))
     val _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, null, null))
     val hasMac = xaUmacHasDefmacroP(forms0b)
     val hasMod = if (hasMac != null) null else xaModHasFormsP(forms0b)
@@ -2426,8 +2429,10 @@ fun xaXaoIfaceCore(forms0: Any?, ifm: Any?, pins: Any?, partial: Any?, xmeP: Any
         }
     }
     val uif = if (xaModHasFormsP(forms0b) != null) xaModUnitIface(forms0b, ifm) else Pair(null, null)
-    val modMetas = uif.first
-    val privmap = if (tp0.second == null) uif.second else xaModPrivUnion(xaAvlKeysStk(listOf(tp0.second), null), tp0.second, uif.second)
+    val xmeMods = nth(2L, tp0)
+    val modMetas = if (xmeMods == null) uif.first else xaAppendFast(uif.first, xmeMods)
+    val xmePriv = nth(1L, tp0)
+    val privmap = if (xmePriv == null) uif.second else xaModPrivUnion(xaAvlKeysStk(listOf(xmePriv), null), xmePriv, uif.second)
     val tares = xaTaXifExpandIf(mforms0, ifm)
     val mforms = tares.first
     val tmetas = tares.second
@@ -2510,7 +2515,7 @@ fun xaXaoIfaceCore(forms0: Any?, ifm: Any?, pins: Any?, partial: Any?, xmeP: Any
         tgen,
         xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)))
     )
-    val mtrig = xaXifModTriggers(forms0b, null, trigs0)
+    val mtrig = xaXifModTriggers(if (xmeMods == null) forms0b else xaAppendFast(forms0b, xmeMods), null, trigs0)
     val trigs = xaXifSlashModTriggers(trigs0, mtrig.first, mtrig.second)
     val tline = xaJoinRev(Pair("\n", xaXifJoinNames(trigs, listOf("T"))))
     val mlines = xaXifMetaLines(metas, null)
@@ -4756,7 +4761,11 @@ fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
                     val hinfo = xaParseTypeHdr(nth(1L, f), "Struct error")
                     val sn = nth(0L, hinfo)
                     val fields = xaMacStructFieldsInWith(f, null, xaStrListToAvl(nth(2L, hinfo), null))
-                    val __th_1 = xaAvlPut(sn, true, xaAvlPut("make-" + sn, true, xaAvlPut(sn + "-p", true, acc)))
+                    val __th_1 = xaAvlPut(
+                        "@t:" + sn,
+                        true,
+                        xaAvlPut(sn, true, xaAvlPut("make-" + sn, true, xaAvlPut(sn + "-p", true, acc)))
+                    )
                     val __th_2 = xaUmacAddStructOps(sn, fields, true, __th_1)
                     return xaXaoCollectPubDefs(forms.second, __th_2)
                 }
@@ -4764,17 +4773,16 @@ fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
                     xaListLen(f) >= 3L &&
                     (symbolp(nth(1L, f)) || (pairp(nth(1L, f)) && symbolp((nth(1L, f)).first)))) -> {
                     val tn = nth(0L, xaParseTypeHdr(nth(1L, f), "Data error"))
-                    val __th_1 = xaAvlPut(tn, true, xaAvlPut(tn + "-p", true, acc))
+                    val __th_1 = xaAvlPut("@t:" + tn, true, xaAvlPut(tn, true, xaAvlPut(tn + "-p", true, acc)))
                     val __th_2 = xaUmacAddDataOps(f.second.second, true, __th_1)
-                    return xaXaoCollectPubDefs(forms.second, __th_2)
+                    val __th_3 = xaXaoAddDataTypeTags(f.second.second, __th_2)
+                    return xaXaoCollectPubDefs(forms.second, __th_3)
                 }
                 (hn == "type" &&
                     xaListLen(f) == 3L &&
                     (symbolp(nth(1L, f)) || (pairp(nth(1L, f)) && symbolp((nth(1L, f)).first)))) -> {
-                    return xaXaoCollectPubDefs(
-                        forms.second,
-                        xaAvlPut(nth(0L, xaParseTypeHdr(nth(1L, f), "Type error")), true, acc)
-                    )
+                    val tn = nth(0L, xaParseTypeHdr(nth(1L, f), "Type error"))
+                    return xaXaoCollectPubDefs(forms.second, xaAvlPut("@t:" + tn, true, xaAvlPut(tn, true, acc)))
                 }
                 else -> {
                     return xaXaoCollectPubDefs(forms.second, acc)
@@ -4814,7 +4822,7 @@ fun xaXaoCollectTodoExtRefs(todo: Any?, hmap: Any?, tmap: Any?, mmap: Any?, acc:
     }
 }
 
-// Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+// Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 fun xaXaoCollectHelpersExtRefs(helpers: Any?, hmap: Any?, tmap: Any?, mmap: Any?, acc: Any?): Any? {
     if (helpers == null) {
         if (acc == null) {
@@ -4830,13 +4838,9 @@ fun xaXaoCollectHelpersExtRefs(helpers: Any?, hmap: Any?, tmap: Any?, mmap: Any?
         val hlex = if (isDef != null) xaUmacBindPsAvl(nth(2L, hf), null) else null
         val hsyms0 = if (isDef != null) xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, null), null), null) else null
         val hsyms = xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0)
-        return xaXaoCollectHelpersExtRefs(
-            helpers.second,
-            hmap,
-            tmap,
-            mmap,
-            xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc)
-        )
+        val acc1 = xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc)
+        val acc2 = if (isDef != null) xaXaoPutTypeExtSyms(xaUmacAllSymsLoop(listOf(hbody), null), hmap, tmap, acc1) else acc1
+        return xaXaoCollectHelpersExtRefs(helpers.second, hmap, tmap, mmap, acc2)
     }
 }
 
@@ -4874,7 +4878,18 @@ fun xaXaoUnitPreludeSlice(uforms: Any?, uidStr: Any?): Any? {
             val pubRaw = (nth(3L, p2)).second
             when {
                 tmacs0 == null -> {
-                    return listOf(listOf("xao-unit-pre", types, mods, null, null, null, pubDefs, null))
+                    return listOf(
+                        listOf(
+                            "xao-unit-pre",
+                            types,
+                            mods,
+                            null,
+                            null,
+                            null,
+                            pubDefs,
+                            if (hasm != null) (xaXaoPrivMacExtRefs(u0, typesAvl)).first else null
+                        )
+                    )
                 }
                 (xaXaoMacgenSet(tmacs0, null)) != null -> {
                     return listOf(listOf("xao-unit-pre", types, mods, true, null, true, pubDefs, null))
@@ -4883,8 +4898,16 @@ fun xaXaoUnitPreludeSlice(uforms: Any?, uidStr: Any?): Any? {
                     val mmap0 = xaXaoIndexMacMap(tmacs0, null)
                     val todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, null)
                     val helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, Pair(null, null), Pair(null, null), null, null)
-                    val ext0 = xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, null)
-                    val extRefs = xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0)
+                    val ext0 = xaXaoCollectMacTypeExtRefs(
+                        tmacs0,
+                        hmap,
+                        tmap,
+                        xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, null)
+                    )
+                    val extRefs = xaAppendFast(
+                        xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
+                        if (hasm != null) (xaXaoPrivMacExtRefs(u0, typesAvl)).first else null
+                    )
                     val pal = xaXaoCollectPubAliases(helpers0, pubRaw, null, null)
                     val items = xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), null)
                     return listOf(

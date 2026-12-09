@@ -228,7 +228,9 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
                 const r6 = xacPushOptFlag(r5, "-O2", (opts.get("o2") ?? null));
                 const r7 = (al_truthy((opts.get("acr-coop") ?? null)) ? cons("--acr-coop", r6) : (al_truthy((opts.get("acr") ?? null)) ? cons("--acr", r6) : r6));
                 const fpc = (opts.get("fp-contract") ?? null);
-                const cmd = reverse(((fpc === null) ? r7 : cons(("--fp-contract=" + fpc), r7)));
+                const r8 = ((fpc === null) ? r7 : cons(("--fp-contract=" + fpc), r7));
+                const lseF = (al_truthy(xacA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
+                const cmd = reverse(((lseF === null) ? r8 : cons(lseF, r8)));
                 const ex = sysExec(cmd, "");
                 const rc = nth(0n, ex);
                 const out = nth(1n, ex);
@@ -1269,9 +1271,12 @@ export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: str
   const r2a = xacPushOptKv(r2, "--gc-size", (opts.get("gc-size") ?? null));
   const r2b = xacPushOptKv(r2a, "--emit-header", (opts.get("emit-header") ?? null));
   const r2c = xacPushOptKv(r2b, "--emit-modulemap", (opts.get("emit-modulemap") ?? null));
+  const r2s = xacPushOptFlag(r2c, "--strict-c-abi", (opts.get("strict-c-abi") ?? null));
   const lseF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
-  const r2d = ((!(lseF === null)) ? cons(lseF, r2c) : r2c);
-  const r3 = cons((al_truthy((opts.get("o2") ?? null)) ? "-O2" : "-O1"), r2d);
+  const r2d = ((!(lseF === null)) ? cons(lseF, r2s) : r2s);
+  const fpc = (opts.get("fp-contract") ?? null);
+  const r2e = ((fpc === null) ? r2d : cons(("--fp-contract=" + fpc), r2d));
+  const r3 = cons((al_truthy((opts.get("o2") ?? null)) ? "-O2" : "-O1"), r2e);
   const r4 = xacPushOptKv(r3, "--file", (opts.get("file") ?? null));
   return reverse(r4);
 }
@@ -1311,7 +1316,11 @@ export function xacStockObjCompileArgv(opts: XacOpts, compiler: string, objPath:
   const r8 = (al_truthy((opts.get("no-typecheck") ?? null)) ? cons("--no-typecheck", r7) : (al_truthy((opts.get("strict-types") ?? null)) ? cons("--strict-types", r7) : r7));
   const r9 = cons((al_truthy((opts.get("no-shake") ?? null)) ? "--no-shake" : "--shake"), r8);
   const r10 = xacPushOptFlag(
-    xacPushOptFlag(r9, "--check-contracts", (opts.get("check-contracts") ?? null)),
+    xacPushOptFlag(
+      xacPushOptFlag(r9, "--strict-c-abi", (opts.get("strict-c-abi") ?? null)),
+      "--check-contracts",
+      (opts.get("check-contracts") ?? null)
+    ),
     "--verify-ir",
     (opts.get("verify-ir") ?? null)
   );

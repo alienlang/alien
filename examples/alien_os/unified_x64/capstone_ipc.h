@@ -33,6 +33,16 @@
 #define FLOOR_OP_READ 0u
 #define FLOOR_OP_ADVANCE 1u
 
+/* ---- SYS_CAP32_OP operations (Section 4.1) ---- */
+#define CAP32_OP_TICKET_CREATE 0u
+#define CAP32_OP_MINT 1u
+#define CAP32_OP_REVOKE 2u
+#define CAP32_OP_SNAPSHOT_EGRESS 3u
+#define CAP32_OP_SPACE_MUT_BEGIN 4u
+#define CAP32_OP_SPACE_MUT_END 5u
+#define CAP32_OP_SPACE_MUT_RECOVER 6u
+#define CAP32_OP_SNAPSHOT_SPACE_EPOCH 7u
+
 /* ---- Canonical 28-code wire IPC error registry (1-based index into lib/os_sys.aln err-codes) ---- */
 #define CAP_ERR_OK 0u
 #define CAP_ERR_ARG 1u
@@ -150,5 +160,65 @@ struct cap_ipc_env {
     uint64_t arg2;
     uint64_t arg3;
 };
+
+/* ---- Wave-2 SYS_CAP32_OP & SYS_INP_RECV naturally aligned ABI structs (Section 4.1) ---- */
+struct consent_ticket_req {
+    uint32_t req_dom_id;             /* 0..3 */
+    uint32_t owner_dom_id;           /* 4..7 (=3) */
+    uint64_t req_dom_gen;            /* 8..15 */
+    uint64_t space_id;               /* 16..23 */
+    uint64_t obj_id;                 /* 24..31 */
+    uint64_t obj_ver;                /* 32..39 */
+    uint64_t expiry_ms;              /* 40..47 */
+    uint64_t presented_egress_epoch; /* 48..55 */
+    uint32_t obj_meta_epoch;         /* 56..59 */
+    uint32_t sink;                   /* 60..63 */
+    uint32_t dest_ip;                /* 64..67 */
+    uint16_t dest_port;              /* 68..69 */
+    uint16_t proto;                  /* 70..71 */
+    uint32_t ev_m_gen;               /* 72..75 */
+    uint32_t reserved;               /* 76..79 (=0) */
+    uint64_t picker_space_epoch;     /* 80..87 */
+    uint8_t photo_cid[32];           /* 88..119 */
+};
+
+struct cap32_mint_req {
+    uint64_t ticket_id;      /* 0..7 */
+    uint32_t dst_dom_id;     /* 8..11 */
+    uint32_t obj_meta_epoch; /* 12..15 */
+    uint64_t dst_dom_gen;    /* 16..23 */
+    uint64_t space_id;       /* 24..31 */
+    uint64_t obj_id;         /* 32..39 */
+    uint64_t obj_ver;        /* 40..47 */
+    uint64_t expiry_ms;      /* 48..55 */
+    uint32_t sink;           /* 56..59 */
+    uint32_t dest_ip;        /* 60..63 */
+    uint8_t photo_cid[32];   /* 64..95 */
+};
+
+struct egress_snapshot {
+    uint64_t egress_epoch;  /* 0..7 */
+    uint32_t dest_ip;       /* 8..11 */
+    uint16_t dest_port;     /* 12..13 */
+    uint16_t proto;         /* 14..15 */
+    uint32_t zone_mask;     /* 16..19 */
+    uint32_t max_req_bytes; /* 20..23 */
+    uint32_t flags;         /* 24..27 */
+    uint32_t res;           /* 28..31 */
+};
+
+struct cap_inp_event {
+    uint16_t type;         /* 0..1 */
+    uint16_t code;         /* 2..3 */
+    uint32_t value;        /* 4..7 */
+    uint64_t t_us;         /* 8..15 */
+    uint64_t in_seq;       /* 16..23 */
+    uint64_t overflow_cnt; /* 24..31 */
+};
+
+_Static_assert(sizeof(struct consent_ticket_req) == 120, "consent_ticket_req must be 120 bytes");
+_Static_assert(sizeof(struct cap32_mint_req) == 96, "cap32_mint_req must be 96 bytes");
+_Static_assert(sizeof(struct egress_snapshot) == 32, "egress_snapshot must be 32 bytes");
+_Static_assert(sizeof(struct cap_inp_event) == 32, "cap_inp_event must be 32 bytes");
 
 #endif

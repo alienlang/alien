@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -391,6 +391,39 @@ pub fn xa_cmod_sdk_ver(mod_: Val) -> Val {
     } else {
         0
     }
+}
+
+/// Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+pub fn xa_mt_opts_with_strict_c_abi(mo: Val, strict_p: Val) -> Val {
+    if strict_p.is_none() {
+        mo
+    } else {
+        vec![
+            (if pairp(mo) { xa_nth_safe(0, mo) } else { None }),
+            (if pairp(mo) { xa_nth_safe(1, mo) } else { None }),
+            (if pairp(mo) { xa_nth_safe(2, mo) } else { None }),
+            (if pairp(mo) { xa_nth_safe(3, mo) } else { "" }),
+            (if pairp(mo) { xa_nth_safe(4, mo) } else { 0 }),
+            (if pairp(mo) { xa_nth_safe(5, mo) } else { 0 }),
+            (if pairp(mo) { xa_nth_safe(6, mo) } else { None }),
+            true
+        ]
+    }
+}
+
+/// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+// !caps: (!io !try)
+pub fn xa_mt_opts_mk_cli(tgt_desc: Val, out_obj_p: Val, lib_mode_p: Val, lib_prefix: Val, minos: Val, sdk_ver: Val, lse_mode: Val) -> Val {
+    xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
+        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+        lse_mode
+    ), xa_ffi_cli_strict_c_abi_p())
+}
+
+/// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+pub fn xa_cmod_strict_c_abi_p(mod_: Val) -> Val {
+    let mo = xa_cmod_mt_opts(mod_);
+    (pairp(mo) && (!(xa_nth_safe(7, mo)).is_none()))
 }
 
 /// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.

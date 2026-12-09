@@ -15,6 +15,7 @@
           v11-apply-extra-style
           content-w has-complex-child? non-summary-kids
           flex-grow-go flex-shrink-go flex-fit-count
+          flex-needs-rowh? flex-item-yoff flex-stretch-style
           raw-attr js-attrs scripts-need-classes? scripts-need-text?
           has-onclick-sink? has-js-state? count-ignored has-nonempty-scripts?
           merge-ui-keys ui-toggle-key?
@@ -801,6 +802,39 @@
     (if (or (null prefs) (and (fx> k 0) (fx> (fx+ w (fx+ gap (car prefs))) cw)))
       k
       (flex-fit-count (cdr prefs) cw gap (fx+ k 1) (fx+ w (fx+ (if (fx> k 0) gap 0) (car prefs))))))
+
+  ;; True when a flex row needs precomputed item heights (align-items center/end/stretch or any child align-self).
+  (def flex-needs-rowh? ((ai i64) (its (list (pair lh/LegacyNode ws/Sty)))) -> bool
+    (cond
+      ((or (fx= ai 1) (fx= ai 2) (fx= ai 3)) t)
+      ((null its) nil)
+      ((fx>= (ws/sg (cdr (car its)) "aself" 0) 2) t)
+      (t (flex-needs-rowh? ai (cdr its)))))
+
+  ;; Vertical offset for a flex item given container align-items (ai), item align-self (aself), row height, item height.
+  ;; aself: 0=auto, 1=flex-start, 2=center, 3=flex-end, 4=stretch; ai: 0=start, 1=center, 2=end, 3=stretch.
+  (def flex-item-yoff ((ai i64) (aself i64) (rowh i64) (ih i64)) -> i64
+    (if (fx<= rowh 0)
+      0
+      (let ((eff
+              (cond
+                ((fx> aself 0) aself)
+                ((fx= ai 1) 2)
+                ((fx= ai 2) 3)
+                ((fx= ai 3) 4)
+                (t 1))))
+        (cond
+          ((fx= eff 2) (ws/imax 0 (fx/ (fx- rowh ih) 2)))
+          ((fx= eff 3) (ws/imax 0 (fx- rowh ih)))
+          (t 0)))))
+
+  ;; Apply `align-self: stretch` (or container `align-items: stretch`) by setting min-height when height is auto.
+  (def flex-stretch-style ((st ws/Sty) (ai i64) (aself i64) (rowh i64)) -> ws/Sty
+    (let ((stretch? (or (fx= aself 4) (and (fx= aself 0) (fx= ai 3)))))
+      (if (and stretch? (fx> rowh 0) (fx< (ws/sg st "h" -1) 0))
+        (let ((inner-h (ws/imax 0 (fx- rowh (fx+ (ws/imax 0 (ws/sg st "mt" 0)) (ws/imax 0 (ws/sg st "mb" 0)))))))
+          (ws/sp st "minh" (ws/imax (ws/sg st "minh" 0) inner-h)))
+        st)))
 
   ;; Raw (unfiltered) attribute of an html5 node, "" when absent.
   (def raw-attr ((hdoc (? h5/HtmlDoc)) (nid i64) (name str)) -> str

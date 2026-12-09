@@ -450,9 +450,9 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 
-/// Options vec (14 slots):
+/// Options vec (15 slots):
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-/// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+/// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
 /// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 [[nodiscard]] std::vector<AlVal> xal_default_cli_opts() {
@@ -470,6 +470,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     nullptr,
     "",
     nullptr,
+    "",
     "",
   };
 }
@@ -521,6 +522,15 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         return std::make_tuple(nullptr, "Internal error: --fp-contract requires a 12-slot options vector");
       } else {
         return xal_parse_cli(rem, al_put(opts, int64_t{11}, al_sub(flag, int64_t{14}, al_len(flag))));
+      }
+    } else if (al_equal(flag, "--a64-lse") || al_equal(flag, "--no-a64-lse")) {
+      if (al_len(opts) < int64_t{15}) {
+        return std::make_tuple(nullptr, "Internal error: --a64-lse requires a 15-slot options vector");
+      } else {
+        return xal_parse_cli(
+          rem,
+          al_put(opts, int64_t{14}, (al_equal(flag, "--a64-lse") ? "on" : "off"))
+        );
       }
     } else if (al_equal(flag, "--strict-types")) {
       if (al_equal(al_at_c<9>(opts), "notc")) {

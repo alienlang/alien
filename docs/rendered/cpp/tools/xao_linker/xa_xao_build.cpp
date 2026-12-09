@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 169 fns, 0 structs | 62 effectful]
+// [Alien pure view (cpp) | 170 fns, 0 structs | 62 effectful]
 // effects: sys-exec=9, spawn=2
 
 #include <any>
@@ -1000,7 +1000,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] std::string xal_xme_path_narrow(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, std::string types_sha, std::string mac_sha, std::string mods_sha) {
   return xal_path_join(
     cache_dir,
-    al_cat("xme_", xal_sha256_multi_hex(al_list(comp_key, "xme5", al_str(idx), src_sha, types_sha, mac_sha, mods_sha)), ".xme")
+    al_cat("xme_", xal_sha256_multi_hex(al_list(comp_key, "xme6", al_str(idx), src_sha, types_sha, mac_sha, mods_sha)), ".xme")
   );
 }
 
@@ -1347,7 +1347,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 [[nodiscard]] std::string xal_upre_path(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, bool may_mac) {
-  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu3", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu3", src_sha); });
+  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu4", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu4", src_sha); });
   return xal_path_join(cache_dir, al_cat("xpu_", xal_sha256_multi_hex(parts), ".xpu"));
 }
 
@@ -1575,7 +1575,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+/// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 [[nodiscard]] AlVal xal_upre_put_mod_exps(std::string mnm, auto exps, auto pub_set) {
   if (!al_is_pair(exps)) {
     return pub_set;
@@ -1583,7 +1583,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return xal_upre_put_mod_exps(
       mnm,
       al_tail(exps),
-      al_if(al_is_str(al_head(exps)), [&]() { return al_put(pub_set, al_cat(mnm, "/", al_string_downcase(al_head(exps))), true); }, [&]() { return pub_set; })
+      [&]() -> AlVal {
+        if (al_is_str(al_head(exps))) {
+          const auto q = al_cat(mnm, "/", al_string_downcase(al_head(exps)));
+          return al_put(al_put(pub_set, q, true), al_cat("@t:", q), true);
+        } else {
+          return pub_set;
+        }
+      }()
     );
   }
 }
@@ -3405,17 +3412,20 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key.
-[[nodiscard]] std::string xal_compiler_build_mode_ex(std::string tc_mode, bool verify_ir, std::string fpc, bool o2, std::string acr_mode) {
+/// Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+[[nodiscard]] std::string xal_compiler_build_mode_ex(std::string tc_mode, bool verify_ir, std::string fpc, bool o2, std::string acr_mode, std::string a64_lse) {
   const auto m0 = xal_compiler_build_mode(tc_mode, verify_ir, fpc);
   const auto m1 = al_if(o2, [&]() { return al_cat(m0, "+O2"); }, [&]() { return m0; });
-  if (al_equal(acr_mode, "acr")) {
-    return al_cat(m1, "+acr");
-  } else if (al_equal(acr_mode, "acr-coop")) {
-    return al_cat(m1, "+acr-coop");
-  } else {
-    return m1;
-  }
+  const auto m2 = [&]() -> AlVal {
+    if (al_equal(acr_mode, "acr")) {
+      return al_cat(m1, "+acr");
+    } else if (al_equal(acr_mode, "acr-coop")) {
+      return al_cat(m1, "+acr-coop");
+    } else {
+      return m1;
+    }
+  }();
+  return xal_compiler_build_mode_lse(m2, a64_lse);
 }
 
 /// Detect the `+O2` optimization suffix in a compiler build mode.
@@ -3434,10 +3444,23 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
+/// Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+// local
+[[nodiscard]] AlVal xal_a64_lse_dd_flag(std::string mode) {
+  if (al_string_find(mode, "+no-a64-lse", int64_t{0}) >= int64_t{0}) {
+    return "--no-a64-lse";
+  } else if (al_string_find(mode, "+a64-lse", int64_t{0}) >= int64_t{0}) {
+    return "--a64-lse";
+  } else {
+    return nullptr;
+  }
+}
+
 /// Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 [[nodiscard]] XalStrlist xal_build_dd_flags_ext(std::string mode) {
   const auto acr = xal_acr_mode_of(mode);
-  return al_append(al_if(al_truthy(xal_verify_ir_mode_p(mode)), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_append(al_if((al_string_find(mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_list("--fp-contract=fast"); }, [&]() { return nullptr; }), al_append(al_if(xal_o2_mode_p(mode), [&]() { return al_list("-O2"); }, [&]() { return nullptr; }), [&]() -> AlVal {
+  const auto lse = xal_a64_lse_dd_flag(mode);
+  return al_append(al_if(al_truthy(xal_verify_ir_mode_p(mode)), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_append(al_if((al_string_find(mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_list("--fp-contract=fast"); }, [&]() { return nullptr; }), al_append(al_if(xal_o2_mode_p(mode), [&]() { return al_list("-O2"); }, [&]() { return nullptr; }), al_append([&]() -> AlVal {
     if (al_equal(acr, "acr")) {
       return al_list("--acr");
     } else if (al_equal(acr, "acr-coop")) {
@@ -3445,7 +3468,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     } else {
       return nullptr;
     }
-  }())));
+  }(), al_if(al_truthy(lse), [&]() { return al_list(lse); }, [&]() { return nullptr; })))));
 }
 
 /// Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
@@ -3912,18 +3935,45 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       return "xa-compile-rt-xao-air-x64";
     }
   }();
+  const auto rt_bmode = [&]() -> AlVal {
+    if (al_truthy(is_a64)) {
+      if (al_string_find(tc_mode, "+no-a64-lse", int64_t{0}) >= int64_t{0}) {
+        return "+no-a64-lse";
+      } else if (al_string_find(tc_mode, "+a64-lse", int64_t{0}) >= int64_t{0}) {
+        return "+a64-lse";
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }();
   const auto rt_job = [&]() -> AlVal {
     if (!al_truthy(rt_hit)) {
-      return std::vector<AlVal>{
-        al_sym("base"),
-        compiler_bin,
-        rt_entry,
-        (al_truthy(acr_p) ? "_runtime_acr" : "_runtime"),
-        cache_dir,
-        rt_x2,
-        int64_t{200000},
-        secret,
-      };
+      if (al_truthy(rt_bmode)) {
+        return std::vector<AlVal>{
+          al_sym("base"),
+          compiler_bin,
+          rt_entry,
+          (al_truthy(acr_p) ? "_runtime_acr" : "_runtime"),
+          cache_dir,
+          rt_x2,
+          int64_t{200000},
+          secret,
+          rt_bmode,
+        };
+      } else {
+        return std::vector<AlVal>{
+          al_sym("base"),
+          compiler_bin,
+          rt_entry,
+          (al_truthy(acr_p) ? "_runtime_acr" : "_runtime"),
+          cache_dir,
+          rt_x2,
+          int64_t{200000},
+          secret,
+        };
+      }
     } else {
       return nullptr;
     }

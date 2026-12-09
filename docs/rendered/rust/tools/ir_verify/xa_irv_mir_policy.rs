@@ -1725,18 +1725,30 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 0
             } else if ((nm == "rt_b_uring_open") || (nm == "rt_b_uring_close")) {
                 1
-            } else if ((nm == "rt_b_uring_batch_pwrite_sync") || (nm == "rt_b_uring_ring_pread_u8")) {
+            } else if ((nm == "rt_b_uring_batch_pwrite_sync") ||
+                (nm == "rt_b_uring_ring_pread_u8") ||
+                (nm == "rt_b_u8_vec_fill")) {
                 4
-            } else if ((nm == "rt_b_uring_ring_pwrite_sync") || (nm == "rt_b_u8_vec_copy_str_2d")) {
+            } else if ((nm == "rt_b_uring_ring_pwrite_sync") ||
+                (nm == "rt_b_u8_vec_copy_str_2d") ||
+                (nm == "rt_b_u8_vec_copy")) {
                 5
             } else if ((nm == "rt_b_unix_read_line_bounded") ||
                 (nm == "rt_b_unix_write_bounded") ||
                 (nm == "rt_b_u8_vec_set") ||
+                (nm == "rt_b_u8_vec_set_u16") ||
+                (nm == "rt_b_u8_vec_set_u32") ||
+                (nm == "rt_b_u8_vec_set_u56") ||
                 (nm == "rt_b_u8_vec_find") ||
                 (nm == "rt_b_u8_vec_copy_str") ||
                 (nm == "rt_b_uring_batch_pread_u8")) {
                 3
-            } else if ((nm == "rt_b_unix_write") || (nm == "rt_b_u8_vec_make") || (nm == "rt_b_u8_vec_ref")) {
+            } else if ((nm == "rt_b_unix_write") ||
+                (nm == "rt_b_u8_vec_make") ||
+                (nm == "rt_b_u8_vec_ref") ||
+                (nm == "rt_b_u8_vec_u16_at") ||
+                (nm == "rt_b_u8_vec_u32_at") ||
+                (nm == "rt_b_u8_vec_u56_at")) {
                 2
             } else if ((nm == "rt_b_unix_listen") ||
                 (nm == "rt_b_unix_accept") ||

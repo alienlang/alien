@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/4, xav_a64_inst_policy_err/8, xav_a64_exit_ptr_err/2, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_tail_err/1, xav_a64_step_post/3, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/4]).
+-export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/4, xav_a64_check_unpriv_d4a_fns/1, xav_a64_inst_policy_err/8, xav_a64_exit_ptr_err/2, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_tail_err/1, xav_a64_step_post/3, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/4]).
 
 %% True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 %% `crec-m`).
@@ -275,6 +275,162 @@ xav_a64_chk_d4a_op(Ins, FnName, Idx, StrictP) ->
                 end;
                 _ -> (FnName ++ "@" ++ al_str(Idx) ++ ": unknown D4a privileged opcode: " ++ al_str(Op))
             end
+    end.
+
+%% Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
+% local
+% -spec xav_a64_unpriv_d4a_insts(any(), string(), integer()) -> string() | nil.
+xav_a64_unpriv_d4a_insts(Insts, FnName, Idx) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> nil;
+        false ->
+            Ins = al_car(Insts),
+            case ((is_list(Ins) andalso Ins =/= []) andalso al_truthy(xav_a64_d4a_priv_op_p(al_car(Ins)))) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden privileged/system instruction in unprivileged AIR-bound MIR: " ++ al_str(al_car(Ins)));
+                false -> xav_a64_unpriv_d4a_insts(al_cdr(Insts), FnName, al_wrap((Idx + 1)))
+            end
+    end.
+
+%% Reject any D4a privileged/system opcode across all AArch64 MIR entries of an unprivileged AIR-bound dump.
+% -spec xav_a64_check_unpriv_d4a_fns(any()) -> string() | nil.
+xav_a64_check_unpriv_d4a_fns(MirFns) ->
+    case (MirFns =:= nil orelse MirFns =:= []) of
+        true -> nil;
+        false ->
+            Fe = al_car(MirFns),
+            E = case ((is_list(Fe) andalso Fe =/= []) andalso
+                (xav_list_len(Fe) >= 5) andalso
+                al_pairp(al_nth(4, Fe))) of
+                true -> xav_a64_unpriv_d4a_insts(al_nth(4, Fe), al_str(al_nth(0, Fe)), 0);
+                false -> nil
+            end,
+            case (not (E =:= nil orelse E =:= [])) of
+                true -> E;
+                false -> xav_a64_check_unpriv_d4a_fns(al_cdr(MirFns))
+            end
+    end.
+
+%% Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
+% local
+% -spec xav_a64_tc_base_off(integer(), xai_int_int_map()) -> {boolean(), integer()}.
+xav_a64_tc_base_off(Base, TcPtrs) ->
+    case (Base =:= 28) of
+        true -> {values, true, 0};
+        false -> case maps:is_key(Base, TcPtrs) of
+            true -> {values, true, maps:get(Base, TcPtrs, nil)};
+            false -> {values, nil, 0}
+        end
+    end.
+
+%% Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+%% `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
+% local
+% -spec xav_a64_check_reserved_writes(list(), list(), integer(), boolean(), string(), integer()) -> {string(), integer()}.
+xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx) ->
+    Op = al_car(Ins),
+    HpRem = al_at(St, 10),
+    Consts = al_at(St, 13),
+    TcPtrs = al_at(St, 14),
+    Flags = al_at(St, 20),
+    case (not ((Wmask band xav_bit(18)) =:= 0)) of
+        true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to platform register x18"), 0};
+        false -> case (not ((Wmask band xav_bit(28)) =:= 0)) of
+            true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of TC register x28"), 0};
+            false -> case (not ((Wmask band xav_bit(26)) =:= 0)) of
+                true -> case ((not al_truthy(StrictP)) andalso
+                    ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
+                    (xav_i1(Ins) =:= 26)) of
+                    true ->
+                        {values, IsTc, Toff} = xav_a64_tc_base_off(xav_i2(Ins), TcPtrs),
+                        case (al_truthy(IsTc) andalso (al_wrap((Toff + xav_i3(Ins))) =:= 70024)) of
+                            true -> {values, "", 0};
+                            false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of heap-limit register x26"), 0}
+                        end;
+                    false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of heap-limit register x26"), 0}
+                end;
+                false -> case (not ((Wmask band xav_bit(27)) =:= 0)) of
+                    true -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
+                        (xav_i1(Ins) =:= 27) andalso
+                        (xav_i2(Ins) =:= 27)) of
+                        true -> Step = case (Op =:= 'add-i12') of
+                            true -> al_wrap((xav_i3(Ins) * 4096));
+                            false -> xav_i3(Ins)
+                        end,
+                        case ((Step =< 0) orelse (not ((Step band 7) =:= 0))) of
+                            true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or non-positive heap pointer bump on x27"), 0};
+                            false -> case (Step > HpRem) of
+                                true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unchecked heap pointer bump on x27 without x26 limit proof"), 0};
+                                false -> {values, "", al_wrap((HpRem - Step))}
+                            end
+                        end;
+                        false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso
+                            (xav_i1(Ins) =:= 27) andalso
+                            (xav_i2(Ins) =:= 27) andalso
+                            maps:is_key(xav_i3(Ins), Consts)) of
+                            true -> Step_1 = maps:get(xav_i3(Ins), Consts, nil),
+                            case ((Step_1 > 0) andalso ((Step_1 band 7) =:= 0) andalso (Step_1 =< HpRem)) of
+                                true -> {values, "", al_wrap((HpRem - Step_1))};
+                                false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unchecked heap pointer bump on x27 without x26 limit proof"), 0}
+                            end;
+                            false -> case ((Op =:= 'mov-rr') andalso
+                                (xav_i1(Ins) =:= 27) andalso
+                                (xav_i2(Ins) < 31) andalso
+                                (not ((al_at(St, 9) band xav_bit(xav_i2(Ins))) =:= 0))) of
+                                true -> {values, "", 0};
+                                false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
+                                    (xav_i1(Ins) =:= 27) andalso
+                                    (xav_i2(Ins) =:= 0) andalso
+                                    (not ((Flags band 1) =:= 0))) of
+                                    true -> Step_2 = case (Op =:= 'add-i12') of
+                                        true -> al_wrap((xav_i3(Ins) * 4096));
+                                        false -> xav_i3(Ins)
+                                    end,
+                                    case ((Step_2 > 0) andalso ((Step_2 band 7) =:= 0) andalso (Step_2 =< HpRem)) of
+                                        true -> {values, "", al_wrap((HpRem - Step_2))};
+                                        false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0}
+                                    end;
+                                    false -> case ((Op =:= 'add-r') andalso
+                                        (xav_i1(Ins) =:= 27) andalso
+                                        (xav_i2(Ins) =:= 0) andalso
+                                        (not ((Flags band 1) =:= 0)) andalso
+                                        maps:is_key(xav_i3(Ins), Consts)) of
+                                        true -> Step_3 = maps:get(xav_i3(Ins), Consts, nil),
+                                        case ((Step_3 > 0) andalso ((Step_3 band 7) =:= 0) andalso (Step_3 =< HpRem)) of
+                                            true -> {values, "", al_wrap((HpRem - Step_3))};
+                                            false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0}
+                                        end;
+                                        false -> case ((not al_truthy(StrictP)) andalso
+                                            ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
+                                            (xav_i1(Ins) =:= 27)) of
+                                            true -> {values, IsTc_1, Toff_1} = xav_a64_tc_base_off(xav_i2(Ins), TcPtrs),
+                                            case (al_truthy(IsTc_1) andalso (al_wrap((Toff_1 + xav_i3(Ins))) =:= 70016)) of
+                                                true -> {values, "", 0};
+                                                false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": corrupted heap pointer x27"), 0}
+                                            end;
+                                            false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": corrupted heap pointer x27"), 0}
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> case ((Op =:= bl) andalso (xav_i1(Ins) =:= "rt_alloc")) of
+                        true -> K = case maps:is_key(0, Consts) of
+                            true -> maps:get(0, Consts, nil);
+                            false -> 0
+                        end,
+                        {values, "", case ((K > 0) andalso (K =< 32768) andalso ((K band 7) =:= 0)) of
+    true -> K;
+    false -> 0
+end};
+                        false -> case ((Op =:= bl) orelse (Op =:= blr)) of
+                            true -> {values, "", 0};
+                            false -> {values, "", HpRem}
+                        end
+                    end
+                end
+            end
+        end
     end.
 
 %% Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
@@ -944,4 +1100,7 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 

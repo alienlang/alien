@@ -1498,20 +1498,30 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 0
         elif (al_equal(nm, "rt_b_uring_open") or al_equal(nm, "rt_b_uring_close")):
             return 1
-        elif (al_equal(nm, "rt_b_uring_batch_pwrite_sync") or al_equal(nm, "rt_b_uring_ring_pread_u8")):
+        elif (al_equal(nm, "rt_b_uring_batch_pwrite_sync") or
+            al_equal(nm, "rt_b_uring_ring_pread_u8") or
+            al_equal(nm, "rt_b_u8_vec_fill")):
             return 4
-        elif (al_equal(nm, "rt_b_uring_ring_pwrite_sync") or al_equal(nm, "rt_b_u8_vec_copy_str_2d")):
+        elif (al_equal(nm, "rt_b_uring_ring_pwrite_sync") or
+            al_equal(nm, "rt_b_u8_vec_copy_str_2d") or
+            al_equal(nm, "rt_b_u8_vec_copy")):
             return 5
         elif (al_equal(nm, "rt_b_unix_read_line_bounded") or
             al_equal(nm, "rt_b_unix_write_bounded") or
             al_equal(nm, "rt_b_u8_vec_set") or
+            al_equal(nm, "rt_b_u8_vec_set_u16") or
+            al_equal(nm, "rt_b_u8_vec_set_u32") or
+            al_equal(nm, "rt_b_u8_vec_set_u56") or
             al_equal(nm, "rt_b_u8_vec_find") or
             al_equal(nm, "rt_b_u8_vec_copy_str") or
             al_equal(nm, "rt_b_uring_batch_pread_u8")):
             return 3
         elif (al_equal(nm, "rt_b_unix_write") or
             al_equal(nm, "rt_b_u8_vec_make") or
-            al_equal(nm, "rt_b_u8_vec_ref")):
+            al_equal(nm, "rt_b_u8_vec_ref") or
+            al_equal(nm, "rt_b_u8_vec_u16_at") or
+            al_equal(nm, "rt_b_u8_vec_u32_at") or
+            al_equal(nm, "rt_b_u8_vec_u56_at")):
             return 2
         elif (al_equal(nm, "rt_b_unix_listen") or
             al_equal(nm, "rt_b_unix_accept") or

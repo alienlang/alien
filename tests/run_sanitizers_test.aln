@@ -55,28 +55,37 @@
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
         "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; An ml_mobile unit's architecture flags on this host, as the Makefile's MLM_ISA and MLM_ISA_DOTPROD give them:
-;; none off AArch64; -march=armv8-a, or -march=armv8.2-a+dotprod for the DotProd unit; -mcpu=generic too on Apple.
-(def- mlm-isa ((dotprod bool)) -> (list str) (!io !exec)
+;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
+(def- mlm-isa ((feat str)) -> (list str) (!io !exec)
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-        (march (if dotprod "-march=armv8.2-a+dotprod" "-march=armv8-a")))
+        (march (cond ((equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm")
+                     ((equal feat "dotprod") "-march=armv8.2-a+dotprod")
+                     (t "-march=armv8-a"))))
     (cond
       ((equal m "aarch64") (list march))
       ((equal m "arm64") (list "-mcpu=generic" march))
       (t nil))))
 
-;; The ml_mobile tiers fenv_test runs on this host: scalar; on AArch64 also neon, and dotprod when the CPU reports
-;; DotProd (/proc/cpuinfo asimddp on Linux, /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd on Apple).
+;; The ml_mobile tiers fenv_test runs on this host: scalar; on AArch64 also neon, dotprod and i8mm when supported.
 (def- mlm-tiers () -> (list str) (!io !fs-ro !exec)
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (cond
       ((equal m "aarch64")
-       (if (and (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " asimddp"))
-         (list "scalar" "neon" "dotprod")
-         (list "scalar" "neon")))
+       (let* ((cpu (if (sh/file-p "/proc/cpuinfo") (read-file "/proc/cpuinfo") ""))
+              (dp (s/contains cpu " asimddp"))
+              (i8 (and dp (s/contains cpu " i8mm"))))
+         (cond (i8 (list "scalar" "neon" "dotprod" "i8mm"))
+               (dp (list "scalar" "neon" "dotprod"))
+               (t (list "scalar" "neon")))))
       ((equal m "arm64")
-       (let ((r (if (sh/exec-p "/usr/sbin/sysctl") (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "") nil)))
-         (if (and (not (null r)) (fx= (at r 0) 0) (equal (s/trim (at r 1)) "1")) (list "scalar" "neon" "dotprod") (list "scalar" "neon"))))
+       (let* ((has-sys (sh/exec-p "/usr/sbin/sysctl"))
+              (r1 (if has-sys (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "") nil))
+              (r2 (if has-sys (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_I8MM") "") nil))
+              (dp (and (not (null r1)) (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "1")))
+              (i8 (and dp (not (null r2)) (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "1"))))
+         (cond (i8 (list "scalar" "neon" "dotprod" "i8mm"))
+               (dp (list "scalar" "neon" "dotprod"))
+               (t (list "scalar" "neon")))))
       (t (list "scalar")))))
 
 ;; True on an AArch64 host whose DotProd probe is unavailable (no /proc/cpuinfo, or /usr/sbin/sysctl missing or
@@ -114,7 +123,11 @@
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
         "tests/ml_mobile/runtime_harness.c"))
 
-;; Write the container, plan and runtime fixtures and their expected outputs into wd/mlm-{format,plan,runtime};
+;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).
+(def- mlm-tok-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; Write the container, plan, runtime and tokenizer fixtures into wd/mlm-{format,plan,runtime,tok};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) ""))
@@ -122,10 +135,13 @@
          (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_plan.aln" "--emit" (cat wd "/mlm-plan")) ""))
          (ok2 (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] plan fixtures written")))
          (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd "/mlm-runtime")) ""))
-         (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written"))))
+         (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written")))
+         (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat wd "/mlm-tok")) ""))
+         (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written"))))
     (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
          (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
-              (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))))))
+              (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
+                   (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1)))))))
 
 ;; The run checks of one tier's format and runtime harnesses over container, plan and full text runtime paths.
 (def- mlm-format-checks ((wd str) (t0 Tier)) -> (list Check)
@@ -163,7 +179,10 @@
                       "[PASS] admission")
           (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
                            (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
-                      "[PASS] ffi handle-table"))))
+                      "[PASS] ffi handle-table")
+          (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
+                           (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
+                      "[PASS] tok_harness"))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -222,12 +241,16 @@
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
                                                                                       "-o" (art wd t0 "ampk_fenv.o")))))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa t) (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
                                                                                           "-o" (art wd t0 "ampk_tier_dotprod.o")))))
+               nil nil 300)
+          (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
+                                                                                          "-o" (art wd t0 "ampk_tier_i8mm.o")))))
                nil nil 300))))
 
 ;; Paths of one tier's prebuilt Touch core objects.
@@ -337,18 +360,22 @@
                   ((eq kind 'compile) (compile-specs wd t0))
                   ((eq kind 'link)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
+                              nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list "-o" (art wd t0 "ampk_tok_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-runtime-srcs)
-                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
+                                                                                                  (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

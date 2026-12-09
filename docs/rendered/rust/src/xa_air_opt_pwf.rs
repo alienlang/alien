@@ -31,7 +31,10 @@ pub fn xa_air_pwf_rt_kind(rtn: Val) -> Val {
         sym("i32")
     } else if (rtn == "rt_fbip_f32_vec_set") {
         sym("f32")
-    } else if (rtn == "rt_fbip_u8_vec_set") {
+    } else if ((rtn == "rt_fbip_u8_vec_set") ||
+        (rtn == "rt_fbip_u8_vec_set_u16") ||
+        (rtn == "rt_fbip_u8_vec_set_u32") ||
+        (rtn == "rt_fbip_u8_vec_set_u56")) {
         sym("u8")
     } else if al_truthy(&(string_eq_at(rtn, 0, "rt_fbip_strbuf_push_"))) {
         sym("strbuf")

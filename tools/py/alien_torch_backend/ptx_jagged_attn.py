@@ -215,7 +215,7 @@ def _emit_epilogue_act(epilogue: str, f_reg: str, ft0: str, ft1: str) -> str:
             f"  mul.f32 {ft0}, {f_reg}, {f_reg};\n"
             f"  mul.f32 {ft0}, {ft0}, {f_reg};\n"
             f"  fma.rn.f32 {ft0}, {ft0}, 0f3D372713, {f_reg};\n"  # 0.044715
-            f"  mul.f32 {ft0}, {ft0}, 0fC01357A8;\n"  # -2 * sqrt(2/pi) * log2(e) = -2.3022251
+            f"  mul.f32 {ft0}, {ft0}, 0fC0135761;\n"  # -2 * sqrt(2/pi) * log2(e) = -2.3022082
             f"  ex2.approx.f32 {ft0}, {ft0};\n"
             f"  add.f32 {ft0}, {ft0}, 0f3F800000;\n"
             f"  rcp.approx.f32 {ft0}, {ft0};\n"

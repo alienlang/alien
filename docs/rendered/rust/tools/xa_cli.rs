@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 36 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 38 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -256,6 +256,12 @@ pub fn xac_flag_for_key(opts: XacOpts, k: String) -> String {
         "--link-lib"
     } else if (k == "link-dirs-rev") {
         "--link-dir"
+    } else if (k == "a64-lse") {
+        if (opts.get("a64-lse") == "off") {
+            "--no-a64-lse"
+        } else {
+            "--a64-lse"
+        }
     } else {
         concat("--", k)
     }
@@ -386,6 +392,8 @@ fn xac_check_only_conflict_err(opts: XacOpts) -> Val {
         "--check-only cannot be combined with --acr"
     } else if al_truthy(&(opts.get("lib"))) {
         "--check-only cannot be combined with --lib"
+    } else if al_truthy(&(opts.get("strict-c-abi"))) {
+        "--check-only cannot be combined with --strict-c-abi"
     } else if (!opts.get("assemble").is_none()) {
         "--check-only cannot be combined with --assemble"
     } else {
@@ -921,7 +929,7 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
             (!opts.get("sdk-version").is_none()))) {
         cons(
             "compile",
-            concat("--acr on ", opts.get("target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2")
+            concat("--acr on ", opts.get("target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types, --strict-c-abi and -O2")
         )
     } else if (al_truthy(&(xac_acr_obj_target_p(opts))) && al_truthy(&(opts.get("no-typecheck")))) {
         cons("compile", concat("--acr on ", opts.get("target"), " does not support --no-typecheck"))
@@ -1102,6 +1110,32 @@ pub fn xac_output_mode_count(opts: XacOpts) -> i64 {
     al_wrap(((if (!opts.get("bin").is_none()) { 1 } else { 0 }) + al_wrap(((if (!opts.get("out-obj").is_none()) { 1 } else { 0 }) + al_wrap(((if (!opts.get("link-exe").is_none()) { 1 } else { 0 }) + al_wrap(((if (!opts.get("link-shared").is_none()) { 1 } else { 0 }) + (if (!opts.get("link-staticlib").is_none()) { 1 } else { 0 })))))))))
 }
 
+/// Return the first active `--wasm-*` flag name in opts, or nil if none is set.
+// local
+fn xac_first_wasm_flag(opts: XacOpts) -> Val {
+    if al_truthy(&(opts.get("wasm-no-eh"))) {
+        "--wasm-no-eh"
+    } else if al_truthy(&(opts.get("wasm-no-simd"))) {
+        "--wasm-no-simd"
+    } else if al_truthy(&(opts.get("wasm-no-tail-call"))) {
+        "--wasm-no-tail-call"
+    } else if al_truthy(&(opts.get("wasm-compact"))) {
+        "--wasm-compact"
+    } else if al_truthy(&(opts.get("wasm-strip"))) {
+        "--wasm-strip"
+    } else if al_truthy(&(opts.get("wasm-embedded"))) {
+        "--wasm-embedded"
+    } else if al_truthy(&(opts.get("wasm-import-memory"))) {
+        "--wasm-import-memory"
+    } else if (!opts.get("wasm-min-pages").is_none()) {
+        "--wasm-min-pages"
+    } else if (!opts.get("wasm-max-pages").is_none()) {
+        "--wasm-max-pages"
+    } else {
+        None
+    }
+}
+
 /// Return the first active multi-target/object/link flag name in opts, or nil if none is set.
 pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
     if (!opts.get("out-obj").is_none()) {
@@ -1114,6 +1148,8 @@ pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
         "--link-staticlib"
     } else if al_truthy(&(opts.get("lib"))) {
         "--lib"
+    } else if al_truthy(&(opts.get("strict-c-abi"))) {
+        "--strict-c-abi"
     } else if (!opts.get("lib-prefix").is_none()) {
         "--lib-prefix"
     } else if (!opts.get("emit-header").is_none()) {
@@ -1130,6 +1166,14 @@ pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
         "--link-lib"
     } else if (!opts.get("link-dirs-rev").is_none()) {
         "--link-dir"
+    } else if al_truthy(&(xac_wasm_flags_p(opts))) {
+        xac_first_wasm_flag(opts)
+    } else if (!opts.get("a64-lse").is_none()) {
+        if (opts.get("a64-lse") == "off") {
+            "--no-a64-lse"
+        } else {
+            "--a64-lse"
+        }
     } else {
         None
     }
@@ -1242,6 +1286,11 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
             "cli",
             concat("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got ", tgt)
         )
+    } else if ((!opts.get("a64-lse").is_none()) && (!al_truthy(&(xac_any_a64_target_p(opts))))) {
+        cons(
+            "cli",
+            concat((if (opts.get("a64-lse") == "off") { "--no-a64-lse" } else { "--a64-lse" }), " is only supported on AArch64 targets; got ", tgt)
+        )
     } else if ((!opts.get("emit-modulemap").is_none()) && opts.get("emit-header").is_none()) {
         cons("cli", "--emit-modulemap requires --emit-header <path>")
     } else if (al_truthy(&(ios)) && (!opts.get("link-exe").is_none())) {
@@ -1288,6 +1337,8 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
     } else if ((!opts.get("emit-header").is_none()) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
         cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+    } else if (al_truthy(&(opts.get("strict-c-abi"))) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
+        cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
     } else if (((!opts.get("link-libs-rev").is_none()) || (!opts.get("link-dirs-rev").is_none())) &&
         opts.get("link-exe").is_none() &&
         opts.get("link-shared").is_none()) {
@@ -1311,6 +1362,29 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         cons("compile", concat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"))
     } else {
         None
+    }
+}
+
+/// Apply ALIEN_A64_LSE=1|0 only for AArch64 compile invocations after non-compile mode conflict checks pass.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_apply_lse_env(opts: XacOpts) -> XacOpts {
+    if (opts.get("a64-lse").is_none() &&
+        xac_active_non_compile_flag(opts).is_none() &&
+        (!al_truthy(&(opts.get("check-only")))) &&
+        (!al_truthy(&(opts.get("assemble")))) &&
+        (!al_truthy(&(opts.get("help")))) &&
+        al_truthy(&(xac_any_a64_target_p(opts)))) {
+        let lse_env = xac_getenv("ALIEN_A64_LSE");
+        if (lse_env == "1") {
+            map_put(opts, "a64-lse", "on")
+        } else if (lse_env == "0") {
+            map_put(opts, "a64-lse", "off")
+        } else {
+            opts
+        }
+    } else {
+        opts
     }
 }
 
@@ -1340,10 +1414,8 @@ pub fn xa_cli_main() -> i64 {
                     xac_err(e)
                 }
             ),
-            (opts00(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts00.get("args")))),
+            (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))),
             {
-                let lse_env = (if opts00.get("a64-lse").is_none() { xac_getenv("ALIEN_A64_LSE") } else { None });
-                let opts0 = (if (lse_env == "1") { map_put(opts00, "a64-lse", "on") } else { (if (lse_env == "0") { map_put(opts00, "a64-lse", "off") } else { opts00 }) });
                 let source_output_err = xac_source_output_conflict_err(opts0);
                 let ir_err = xac_verify_ir_conflict_err(opts0);
                 let pre_err = (if al_truthy(&(opts0.get("help"))) { None } else { (if (al_truthy(&(opts0.get("strict-types"))) && al_truthy(&(opts0.get("no-typecheck")))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(&(source_output_err)) { cons("cli", source_output_err) } else { (if al_truthy(&(ir_err)) { ir_err } else { (if (!xac_check_only_conflict_err(opts0).is_none()) { cons("cli", xac_check_only_conflict_err(opts0)) } else { (if (al_truthy(&(opts0.get("native"))) &&
@@ -1381,17 +1453,18 @@ pub fn xa_cli_main() -> i64 {
                 if (!pre_err.is_none()) {
                     xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
                 } else {
+                    let opts1 = xac_apply_lse_env(opts0);
                     let mres = xac_mat_keys(
-                        if al_truthy(&(opts0.get("fmt-in-place"))) {
+                        if al_truthy(&(opts1.get("fmt-in-place"))) {
                             vec!["file-arg", "aln-file-arg", "jit-aln"]
                         } else {
                             vec!["file", "file-arg", "aln-file-arg", "jit-aln"]
                         },
-                        opts0,
+                        opts1,
                         None
                     );
                     if head(mres).is_none() {
-                        let rc = xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0);
+                        let rc = xac_err_opts(opts1, "cli", head(tail(mres)), 1, t0);
                         xac_rm_temp_dir(tail(tail(mres)));
                         rc
                     } else {

@@ -1,0 +1,255 @@
+;;; examples/alien_os/embedded/embedded_io.aln -- T1 (embedded-io) standalone pure --caps none target
+;;;
+;;; Imports ONLY `result`, `os_sys`, `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`,
+;;; `os_fs_store`, and `os_fs_core` (0 B of `os_access_cert`, `os_fs_query`, `os_fs_sync`,
+;;; `os_fs_crypto`, `os_fs_service`, `os_fs_compat`, browser, touch, raster, db, web, crypto, UI,
+;;; or !actors).
+;;; Exercises boot policy validation (`os_access_profiles`) and a 4 KiB-chunk fixed-ring simulated
+;;; NOR flash/SRAM store through:
+;;;   validate-profile -> format -> create-space -> mint-root-cap -> create -> read -> update ->
+;;;   snapshot -> log-append -> log-flush -> compact -> cold remount -> OsDriver trap read + drain.
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_access :as acc)
+(import os_access_profiles :as prof)
+(import os_fs_wire)
+(import os_fs_log)
+(import os_fs_store)
+(import os_fs_core)
+
+;; Build a deterministic 16-byte store UUID without external helpers.
+(def- embedded-uuid16 () -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-byte!
+                      (strbuf-push-byte!
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte! (strbuf-new 16) 17)
+                                  18) 19) 20) 21) 22) 23) 24) 25) 26) 27) 28) 29) 30) 31) 32)))
+
+;; Exercise format, Space creation, root cap minting, create, read, update, and snapshot on NOR flash.
+(def- run-crud-and-snap ((be FsBackend)) -> (res/Result (vec any) i64)
+  (let ((rf (os-fs-format be (os-fs-make-sim-media 131072) 1 (embedded-uuid16) "t1-boot-1")))
+    (if (res/err-p rf)
+      (res/Err 1)
+      (let* ((st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val rf) 1 "kernel" nil) 3 "sensor" nil))
+             (o-sp (os-fs-create-space st0 1 "telemetry" 3 (acc/CLS-PUBLIC) nil nil
+                                       65536 32768 64 4 16384 4096)))
+        (if (not (os-fs-outcome-ok-p o-sp))
+          (res/Err 2)
+          (let ((rmc (os-fs-mint-root-cap (fsoutcome-store o-sp) 1)))
+            (if (res/err-p rmc)
+              (res/Err 3)
+              (let* ((st1 (car (res/ok-val rmc)))
+                     (slot (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                     (o-cr (os-fs-create st1 slot 3 100 1 (acc/TYPE-TEXT) (acc/CLS-PUBLIC)
+                                         (acc/SINK-LOCAL) 0 "config.cfg" (list "cfg") (map)
+                                         "rate=100;mode=low-power")))
+                (if (not (os-fs-outcome-ok-p o-cr))
+                  (res/Err 4)
+                  (let* ((st2 (fsoutcome-store o-cr))
+                         (rr1 (os-fs-read st2 slot 3 110 1 1)))
+                    (if (or (res/err-p (cdr rr1)) (not (equal (res/ok-val (cdr rr1)) "rate=100;mode=low-power")))
+                      (res/Err 5)
+                      (let* ((st3 (car rr1))
+                             (o-sn (os-fs-snapshot-create st3 slot 3 115 1 "snap-v1")))
+                        (if (not (os-fs-outcome-ok-p o-sn))
+                          (res/Err 6)
+                          (let* ((st4 (fsoutcome-store o-sn))
+                                 (o-up (os-fs-update st4 slot 3 120 1 1 (acc/CLS-PUBLIC) (acc/SINK-LOCAL) 0
+                                                     (list "cfg") (map) "rate=250;mode=active")))
+                            (if (not (os-fs-outcome-ok-p o-up))
+                              (res/Err 7)
+                              (let* ((st5 (fsoutcome-store o-up))
+                                     (rr2 (os-fs-read st5 slot 3 130 1 1)))
+                                (if (or (res/err-p (cdr rr2))
+                                        (not (equal (res/ok-val (cdr rr2)) "rate=250;mode=active")))
+                                  (res/Err 8)
+                                  (res/Ok (vec (car rr2) slot)))))))))))))))))))
+
+;; Exercise fast append-only log create, append, flush, and block-disjoint NOR compaction.
+(def- run-log-and-compact ((st0 FsStore) (slot i64)) -> (res/Result FsStore i64)
+  (let* ((log-attrs (put (map) "alienfs.kind" "log"))
+         (o-log (os-fs-create st0 slot 3 150 1 (acc/TYPE-TEXT) (acc/CLS-PUBLIC)
+                              (acc/SINK-LOCAL) 0 "sensor.log" (list "log") log-attrs "")))
+    (if (not (os-fs-outcome-ok-p o-log))
+      (res/Err 9)
+      (let* ((st1 (fsoutcome-store o-log))
+             (o-a1 (os-fs-log-append st1 slot 3 160 1 2 "t=1,v=21.5")))
+        (if (not (os-fs-outcome-ok-p o-a1))
+          (res/Err 10)
+          (let ((o-a2 (os-fs-log-append (fsoutcome-store o-a1) slot 3 170 1 2 "t=2,v=22.0")))
+            (if (not (os-fs-outcome-ok-p o-a2))
+              (res/Err 11)
+              (let ((o-fl (os-fs-log-flush (fsoutcome-store o-a2) slot 3 180 1 2)))
+                (if (not (os-fs-outcome-ok-p o-fl))
+                  (res/Err 12)
+                  (let ((o-cp (os-fs-compact (fsoutcome-store o-fl))))
+                    (if (not (os-fs-outcome-ok-p o-cp))
+                      (res/Err 13)
+                      (res/Ok (fsoutcome-store o-cp)))))))))))))
+
+;; Read historical snapshot content via stream API and verify it matches pre-update v1 payload.
+(def- verify-snapshot-v1 ((st FsStore) (slot i64) (snap-id i64)) -> (res/Result FsStore i64)
+  (let ((ro (os-fs-open-stream st slot 3 205 1 1 snap-id)))
+    (if (res/err-p ro)
+      (res/Err 19)
+      (let* ((st1 (car (res/ok-val ro)))
+             (sh-id (cdr (res/ok-val ro)))
+             (rc (os-fs-read-stream-chunk st1 sh-id 3 206 0 128)))
+        (if (res/err-p rc)
+          (res/Err 20)
+          (let* ((st2 (os-fs-close-stream (car (res/ok-val rc)) sh-id))
+                 (snap-bytes (cdr (res/ok-val rc))))
+            (if (equal snap-bytes "rate=100;mode=low-power")
+              (res/Ok st2)
+              (res/Err 21))))))))
+
+;; Build literal expected framed log wire bytes: u32-LE(10) + "t=1,v=21.5" + u32-LE(10) + "t=2,v=22.0".
+(def- expected-log-wire-bytes () -> str
+  (let* (((b0 !strbuf) (strbuf-new 28))
+         ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b0 10) 0) 0) 0))
+         ((b2 !strbuf) (strbuf-push-str! b1 "t=1,v=21.5"))
+         ((b3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b2 10) 0) 0) 0))
+         ((b4 !strbuf) (strbuf-push-str! b3 "t=2,v=22.0")))
+    (strbuf-to-str b4)))
+
+;; Minimal pure T1 OsDriver trap handler binding FsStore, cap slot, domain, Space, and clock in
+;; trusted driver state and servicing the public `sys/svc-fs-read` `(slot-name, path)` ABI.
+(def- t1-fs-driver-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+  (let* ((st (car kst))
+         (c-rem (cdr kst))
+         (dom (os-fs-get-domain st 3)))
+    (cond
+      ((or (not (fx= (sys/principal-boot-id p) (fsstore-boot-id st)))
+           (not (equal (sys/principal-dom p) "sensor"))
+           (null dom))
+       (sys/os-fail kst "ERR_PRINCIPAL" "principal mismatch"))
+      ((not (fx= (sys/principal-gen p) (acc/domainstate-gen dom)))
+       (sys/os-fail kst "ERR_STALE" "stale principal generation"))
+      ((equal op "fs_read")
+       (if (or (not (fx= (len args) 2)) (not (stringp (at args 0))) (not (stringp (at args 1)))
+               (not (equal (at args 0) "fs:1")))
+         (sys/os-fail kst "ERR_ARG" "fs_read requires slot fs:1 and path")
+         (let* ((lbl (at args 1))
+                (sp (os-fs-get-space st 1)))
+           (if (null sp)
+             (sys/os-fail kst "ERR_RIGHTS" "access denied")
+             (let ((lkey (os-fs-label-key 3 lbl)))
+               (if (not (has (spacestate-labels sp) lkey))
+                 (sys/os-fail kst "ERR_RIGHTS" "access denied")
+                 (let ((rr (os-fs-read st c-rem 3 220 1 (get (spacestate-labels sp) lkey))))
+                   (if (res/ok-p (cdr rr))
+                     (sys/os-ok (cons (car rr) c-rem) (res/ok-val (cdr rr)))
+                     (sys/os-fail (cons (car rr) c-rem) "ERR_RIGHTS" "access denied")))))))))
+      (t (sys/os-fail kst "ERR_NOSYS" op)))))
+
+;; Minimal pure T1 OsDriver effect drain returning an empty effect vector.
+(def- t1-fs-driver-drain ((kst any)) -> (vec any)
+  (vec kst (vec)))
+
+;; Dispatch a real T1 storage read of `config.cfg` via public `sys/svc-fs-read` through a pure
+;; `--caps none` `sys/OsDriver` wrapping the remounted `FsStore` plus `sys/os-drain`.
+(def- verify-t1-driver-read ((st FsStore) (c-rem i64)) -> i64
+  (let* ((bid (fsstore-boot-id st))
+         (drv (sys/make-osdriver "t1-fs" bid t1-fs-driver-trap t1-fs-driver-drain))
+         (p (sys/make-principal bid "sensor" 1))
+         (p-stale (sys/make-principal bid "sensor" 99))
+         (r1 (sys/svc-fs-read drv (cons st c-rem) p "fs:1" "config.cfg"))
+         (r-st (sys/svc-fs-read drv (at r1 0) p-stale "fs:1" "config.cfg"))
+         ;; Revoke c-rem and verify absent vs existing labels return identical uniform ERR_RIGHTS denial (zero existence oracle)!
+         (o-rev (os-fs-cap-revoke-slot (car (at r-st 0)) c-rem 3 221 c-rem))
+         (kst-rev (cons (if (res/ok-p o-rev) (res/ok-val o-rev) (car (at r-st 0))) c-rem))
+         (r-rev-ex (sys/svc-fs-read drv kst-rev p "fs:1" "config.cfg"))
+         (r-rev-no (sys/svc-fs-read drv kst-rev p "fs:1" "missing.cfg"))
+         (r2 (sys/os-trap drv (at r-st 0) p "unknown_op" (vec)))
+         (dr (sys/os-drain drv (at r2 0))))
+    (cond
+      ((or (null (at r1 1)) (not (equal (at r1 2) "rate=250;mode=active"))) 29)
+      ((or (not (null (at r-st 1))) (not (equal (sys/os-err-code (at r-st 2)) "ERR_STALE"))) 32)
+      ((not (res/ok-p o-rev)) 33)
+      ((or (not (null (at r-rev-ex 1))) (not (null (at r-rev-no 1)))
+           (not (equal (sys/os-err-code (at r-rev-ex 2)) "ERR_RIGHTS"))
+           (not (equal (sys/os-err-code (at r-rev-no 2)) "ERR_RIGHTS"))
+           (not (equal (at r-rev-ex 2) (at r-rev-no 2)))) 34)
+      ((or (not (null (at r2 1))) (not (equal (sys/os-err-code (at r2 2)) "ERR_NOSYS"))) 30)
+      ((not (fx= (len (at dr 1)) 0)) 31)
+      (t 0))))
+
+;; Cold-remount the simulated NOR media and verify monotonic boot ID, live v2 payload,
+;; historical v1 snapshot content, exact ordered framed log bytes, and OsDriver trap read.
+(def- verify-cold-remount ((be FsBackend) (st-pre FsStore)) -> i64
+  (let* ((prev-boot (fsstore-boot-id st-pre))
+         (rm (os-fs-mount be (fsstore-media st-pre) 1 nil prev-boot "t1-boot-2"
+                          (fsstore-domains st-pre) nil nil nil 4096)))
+    (if (res/err-p rm)
+      14
+      (let ((st1 (res/ok-val rm)))
+        (if (not (fx> (fsstore-boot-id st1) prev-boot))
+          15
+          (let ((rmc (os-fs-mint-root-cap st1 1)))
+            (if (res/err-p rmc)
+              16
+              (let* ((st2 (car (res/ok-val rmc)))
+                     (c-rem (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                     (rr-cfg (os-fs-read st2 c-rem 3 200 1 1)))
+                (if (or (res/err-p (cdr rr-cfg)) (not (equal (res/ok-val (cdr rr-cfg)) "rate=250;mode=active")))
+                  17
+                  (let* ((st3 (car rr-cfg))
+                         (sp (os-fs-get-space st3 1))
+                         (snaps (if (null sp) nil (map-keys (spacestate-snapshots sp)))))
+                    (if (or (null sp) (not (fx= (len snaps) 1)))
+                      18
+                      (let ((rs (verify-snapshot-v1 st3 c-rem (car snaps))))
+                        (if (res/err-p rs)
+                          (res/err-err rs)
+                          (let* ((st4 (res/ok-val rs))
+                                 (want-log (expected-log-wire-bytes))
+                                 (rr-log (os-fs-log-read-range st4 c-rem 3 210 1 2 0 128)))
+                            (cond
+                              ((res/err-p rr-log) 22)
+                              ((not (equal (cdr (res/ok-val rr-log)) want-log)) 23)
+                              (t (verify-t1-driver-read (car (res/ok-val rr-log)) c-rem)))))))))))))))))
+
+;; Validate the canonical T1 AlienPic boot policy and a custom telemetry SpacePolicy via `os_access_profiles`.
+(def- check-t1-boot-profile () -> i64
+  (let* ((spaces (prof/os-prof-alienpic-spaces-t1))
+         (grants (prof/os-prof-alienpic-grants))
+         (rv (prof/os-prof-validate-profile spaces grants nil))
+         (sp (prof/make-spacepolicy 1 "telemetry" 3 (acc/CLS-PUBLIC) nil nil 65536 32768 64 4096))
+         (rs (prof/os-prof-validate-spaces (list sp))))
+    (cond
+      ((not (fx= (prof/OS-BOOT-CHUNK-SIZE-T1) 4096)) 25)
+      ((res/err-p rv) 26)
+      ((res/err-p rs) 27)
+      ((not (fx= (prof/spacepolicy-space-id sp) 1)) 28)
+      (t 0))))
+
+;; Pure --caps none entry point; returns 0 iff the full T1 embedded-io NOR lifecycle passes.
+(def xa-cli-main () -> i64
+  (if (not (sys/os-ctr-p 4096))
+    24
+    (let ((ep (check-t1-boot-profile)))
+      (if (not (fx= ep 0))
+        ep
+        (let* ((be (os-fs-make-nor-backend 4096 16 131072 t))
+               (r1 (run-crud-and-snap be)))
+          (if (res/err-p r1)
+            (res/err-err r1)
+            (let* ((v1 (res/ok-val r1))
+                   (r2 (run-log-and-compact (at v1 0) (at v1 1))))
+              (if (res/err-p r2)
+                (res/err-err r2)
+                (verify-cold-remount be (res/ok-val r2))))))))))

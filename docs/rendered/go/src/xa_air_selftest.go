@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5406,7 +5406,35 @@ func xaAirW13bSelftest() any {
 			return alCons("b3-box-placement", e5)
 		}
 	}()
-	wmod := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")))
+	wmod0 := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
+	wfn0 := func() any { if alTruthy(xaAirErrP(wmod0)) { return nil }; return alHead(xaAirModFuncs(alTail(wmod0))) }()
+	wmod := func() any {
+		if (wfn0 == nil) {
+			return wmod0
+		} else {
+			return xaAirOk(
+				xaAirMkMod(
+					"m",
+					nil,
+					[]any{
+						xaAirMkFn(
+							xaAirFnName(wfn0),
+							xaAirFnParams(wfn0),
+							xaAirFnRets(wfn0),
+							xaAirFnEffects(wfn0),
+							xaAirFnCaps(wfn0),
+							xaAirFnBlocks(wfn0),
+							xaAirFnValtbl(wfn0),
+							xaAirFnValord(wfn0),
+							xaAirFnBlkidx(wfn0),
+							[]any{"closed-world"},
+						),
+					},
+					nil,
+				),
+			)
+		}
+	}()
 	umod := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
 	xao7Min := bytesConcat([]any{"XAO7", bytesU32(0), xaAirStZeros(88, nil)})
 	d1 := func() any { if alTruthy(xaAirErrP(wmod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(wmod), nil, "OBJ") }()
@@ -5468,11 +5496,135 @@ func xaAirW13bSelftest() any {
 			return alCons("win64-mir-dump-ev", e7)
 		}
 	}()
-	if (e8 == nil) {
+	e9 := xaAirW13bVerifySt(e8)
+	if (e9 == nil) {
 		return []any{true, "xa-air-w13b-selftest"}
 	} else {
-		return []any{nil, "xa-air-w13b-selftest", reverse(e8)}
+		return []any{nil, "xa-air-w13b-selftest", reverse(e9)}
 	}
+}
+
+// Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+func xaAirW13bMkAbiC(fc any, cb0 any, ci0 any, abiv any) any {
+	nb := xaAirMkBlk(
+		0,
+		"e",
+		xaAirBlkParams(cb0),
+		[]any{
+			xaAirMkInst(
+				xaAirInstDsts(ci0),
+				xaAirInstOp(ci0),
+				xaAirInstArgs(ci0),
+				xaAirInstFacts(ci0),
+				xaAirInstSrc(ci0),
+				[]any{alCons("abi", abiv)},
+			),
+		},
+		xaAirBlkTerm(cb0),
+		nil,
+	)
+	return xaAirMkFn(
+		xaAirFnName(fc),
+		xaAirFnParams(fc),
+		xaAirFnRets(fc),
+		xaAirFnEffects(fc),
+		xaAirFnCaps(fc),
+		[]any{nb},
+		xaAirFnValtbl(fc),
+		xaAirFnValord(fc),
+		xaAirFnBlkidx(fc),
+		nil,
+	)
+}
+
+// M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+func xaAirW13bVerifySt(acc any) any {
+	pRmv := xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))")
+	pV2 := xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))")
+	pCw := xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))")
+	pr := xaAirParseStr("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))")
+	fns := func() any { if alTruthy(alHead(pr)) { return xaAirModFuncs(alTail(pr)) }; return nil }()
+	fg := nth(0, fns)
+	fc := nth(1, fns)
+	fgRmv := xaAirMkFn(
+		xaAirFnName(fg),
+		xaAirFnParams(fg),
+		xaAirFnRets(fg),
+		xaAirFnEffects(fg),
+		xaAirFnCaps(fg),
+		xaAirFnBlocks(fg),
+		xaAirFnValtbl(fg),
+		xaAirFnValord(fg),
+		xaAirFnBlkidx(fg),
+		[]any{"closed-world", "raw-mv"},
+	)
+	cb0 := alVecRef(xaAirFnBlocks(fc), 0)
+	ci0 := alVecRef(xaAirBlkInsts(cb0), 0)
+	vMiss := xaAirVerifyMod(xaAirMkMod("m", nil, []any{fgRmv, fc}, nil))
+	vBad := xaAirVerifyMod(
+		xaAirMkMod(
+			"m",
+			nil,
+			[]any{
+				fgRmv,
+				xaAirW13bMkAbiC(
+					fc,
+					cb0,
+					ci0,
+					[]any{
+						[]any{alSym("raw-f64-v2")},
+						[]any{alSym("params"), "val"},
+						[]any{alSym("rets"), "val", "val"},
+					},
+				),
+			},
+			nil,
+		),
+	)
+	vSwap := xaAirVerifyMod(
+		xaAirMkMod(
+			"m",
+			nil,
+			[]any{
+				fgRmv,
+				xaAirW13bMkAbiC(
+					fc,
+					cb0,
+					ci0,
+					[]any{[]any{alSym("raw-mv")}, []any{alSym("rets"), "val"}, []any{alSym("params"), "val", "val"}},
+				),
+			},
+			nil,
+		),
+	)
+	vStale := xaAirVerifyMod(
+		xaAirMkMod(
+			"m",
+			nil,
+			[]any{
+				fg,
+				xaAirW13bMkAbiC(
+					fc,
+					cb0,
+					ci0,
+					[]any{[]any{alSym("raw-mv")}, []any{alSym("params"), "val"}, []any{alSym("rets"), "val", "val"}},
+				),
+			},
+			nil,
+		),
+	)
+	e1 := func() any { if ((alHead(pRmv) == nil) && (alHead(pV2) == nil) && (alHead(pCw) == nil)) { return acc }; return alCons("w13b-reserved-attr-parse", acc) }()
+	e2 := func() any {
+		if ((alHead(vMiss) == nil) &&
+			(alHead(vBad) == nil) &&
+			(alHead(vSwap) == nil) &&
+			(alHead(vStale) == nil)) {
+			return e1
+		} else {
+			return alCons("w13b-verify-abi-mod", e1)
+		}
+	}()
+	return e2
 }
 
 // Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.

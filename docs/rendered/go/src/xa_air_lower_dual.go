@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3179,7 +3179,16 @@ func xaAirW13bVerifyAbiFns(fns any, fm any) any {
 		return nil
 	} else {
 		fn := alHead(fns)
-		blks := xaAirFnBlocks(fn)
+		blks0 := xaAirFnBlocks(fn)
+		blks := func() any {
+			if vecp(blks0) {
+				return blks0
+			} else if pairp(blks0) {
+				return xaAirListToVec(blks0)
+			} else {
+				return []any{}
+			}
+		}()
 		err := xaAirW13bVerifyAbiBlks(blks, 0, alLen(blks), fm)
 		if (!(err == nil)) {
 			return err
@@ -3195,13 +3204,22 @@ func xaAirW13bVerifyAbiBlks(blks any, b any, nb any, fm any) any {
 		return nil
 	} else {
 		blk := alVecRef(blks, b)
-		insts := xaAirBlkInsts(blk)
+		insts0 := xaAirBlkInsts(blk)
+		insts := func() any {
+			if vecp(insts0) {
+				return insts0
+			} else if pairp(insts0) {
+				return xaAirListToVec(insts0)
+			} else {
+				return []any{}
+			}
+		}()
 		e1 := xaAirW13bVerifyAbiInsts(insts, 0, alLen(insts), fm)
 		if (!(e1 == nil)) {
 			return e1
 		} else {
 			tm := xaAirBlkTerm(blk)
-			top := alStr(xaAirTermOp(tm))
+			top := func() any { if pairp(tm) { return alStr(xaAirTermOp(tm)) }; return "" }()
 			e2 := func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) { return xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), nil, fm) }; return nil }()
 			if (!(e2 == nil)) {
 				return e2
@@ -3228,6 +3246,19 @@ func xaAirW13bVerifyAbiInsts(insts any, i any, n any, fm any) any {
 	}
 }
 
+// True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+func xaAirW13bRepsEqP(a any, b any) any {
+	if ((a == nil) && (b == nil)) {
+		return true
+	} else if ((a == nil) || (b == nil)) {
+		return nil
+	} else if alEqual(alStr(alHead(a)), alStr(alHead(b))) {
+		return xaAirW13bRepsEqP(alTail(a), alTail(b))
+	} else {
+		return nil
+	}
+}
+
 // Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
 func xaAirW13bVerifyAbiSite(site any, args any, dsts any, fm any) any {
 	if (!(pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))) {
@@ -3247,16 +3278,29 @@ func xaAirW13bVerifyAbiSite(site any, args any, dsts any, fm any) any {
 				return alCat("unexpected (abi ...) clause on call to legacy callee ", cname)
 			} else if (abi == nil) {
 				return nil
+			} else if (!(pairp(abi) &&
+				pairp(alTail(abi)) &&
+				pairp(alTail(alTail(abi))) &&
+				(alTail(alTail(alTail(abi))) == nil) &&
+				pairp(nth(1, abi)) &&
+				alEq(alHead(nth(1, abi)), alSym("params")) &&
+				pairp(nth(2, abi)) &&
+				alEq(alHead(nth(2, abi)), alSym("rets")))) {
+				return alCat("malformed (abi ...) clause on call to ", cname)
 			} else {
 				cV2 := xaAirIntConvHasP(nth(0, abi), "raw-f64-v2")
 				cRmv := xaAirIntConvHasP(nth(0, abi), "raw-mv")
 				fV2 := xaAirIntConvHasP(fconv, "raw-f64-v2")
 				fRmv := xaAirIntConvHasP(fconv, "raw-mv")
+				cpreps := reverse(xaAirIntParamTypes(xaAirFnParams(callee), nil))
+				crreps := xaAirFnRets(callee)
 				if ((!(alEq(cV2, fV2))) || (!(alEq(cRmv, fRmv)))) {
 					return alCat("CONVS mismatch on call to ", cname)
-				} else if (alTruthy(fRmv) &&
-					(!(dsts == nil)) &&
-					(!(alTruthy(xaAirW13bDstsMatchP(dsts, xaAirFnRets(callee)))))) {
+				} else if (!(alTruthy(xaAirW13bRepsEqP(alTail(nth(1, abi)), cpreps)))) {
+					return alCat("(abi ...) param reps mismatch on call to ", cname)
+				} else if (!(alTruthy(xaAirW13bRepsEqP(alTail(nth(2, abi)), crreps)))) {
+					return alCat("(abi ...) ret reps mismatch on call to ", cname)
+				} else if (alTruthy(fRmv) && (!(dsts == nil)) && (!(alTruthy(xaAirW13bDstsMatchP(dsts, crreps))))) {
 					return alCat("raw-mv destination reps mismatch on call to ", cname)
 				} else {
 					return nil

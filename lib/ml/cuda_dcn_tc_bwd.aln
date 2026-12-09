@@ -56,10 +56,10 @@
   (def dcn-tc-bwd-prep8w-grid-x ((n i64)) -> i64
     (let ((g (ceil-div n 256))) (if (fx< g 1) 1 g)))
 
-  ;; Grid Y for 8-warp backward prep (caps row stripes at 14 for wide N to minimize atomic contention).
+  ;; Grid Y for 8-warp backward prep (27 stripes for N >= 2048 gives 216 CTAs at N=2048 and 432 = 4/SM on A100 at N=4096; 14/16 otherwise).
   (def dcn-tc-bwd-prep8w-grid-y ((m i64) (n i64)) -> i64
-    (let* ((cap (if (fx>= n 1024) 14 16))
-           (step (if (fx>= n 1024) 128 32))
+    (let* ((cap (cond ((fx>= n 2048) 27) ((fx>= n 1024) 14) (t 16)))
+           (step (cond ((fx>= n 2048) 64) ((fx>= n 1024) 128) (t 32)))
            (g (ceil-div m step)))
       (cond ((fx> g cap) cap) ((fx< g 1) 1) (t g))))
 
@@ -154,7 +154,32 @@
              (ins "and.b32 %r3, %r2, 7") (ins (cat "setp.ne.u32 " ps ", %r3, 0"))
              (ins (cat "or.pred %p4, %p4, " ps))))))
 
-  ;; Emits the 8-warp vectorized inner loop + 8 KiB SMEM warp reduction + warp-0 red.global.add.f32.
+  ;; Emits the 4x-packed math + pack for 8 elements of one prep8w row.
+  (def- prep8w-row-math ((dt sym) (accum-dx0 bool) (rg-base i64) (rx-base i64) (ry-base i64)
+                         (rdy-base i64) (rdx-base i64)) -> (list str)
+    (for-range 0 4
+      (lambda ((i i64))
+        (let ((rg-g (rg (fx+ rg-base i))) (rg-x0 (rg (fx+ rx-base i))) (rg-yb (rg (fx+ ry-base i)))
+              (rg-dy (rg (fx+ rdy-base i))) (rg-dx (rg (fx+ rdx-base i)))
+              (fa0 (fg (fx* i 2))) (fa1 (fg (fx+ (fx* i 2) 1))))
+          (append
+           (unpack2-to-f32 dt rg-g "%f8" "%f9")
+           (unpack2-to-f32 dt rg-x0 "%f10" "%f11")
+           (unpack2-to-f32 dt rg-yb "%f12" "%f13")
+           (list (ins "mul.f32 %f14, %f8, %f10") (ins "mul.f32 %f15, %f9, %f11")
+                 (ins (cat "add.f32 " fa0 ", " fa0 ", %f14"))
+                 (ins (cat "add.f32 " fa1 ", " fa1 ", %f15")))
+           (pack2-from-f32 dt rg-dy "%f14" "%f15")
+           (if accum-dx0
+             (append (unpack2-to-f32 dt rg-dx "%f16" "%f17")
+                     (list (ins "fma.rn.f32 %f16, %f8, %f12, %f16")
+                           (ins "fma.rn.f32 %f17, %f9, %f13, %f17")))
+             (list (ins "mul.f32 %f16, %f8, %f12") (ins "mul.f32 %f17, %f9, %f13")))
+           (pack2-from-f32 dt rg-dx "%f16" "%f17"))))
+      nil))
+
+  ;; Emits the 8-warp vectorized inner loop (2x-unrolled with hoisted base pointers + 1-row tail)
+  ;; plus 8 KiB SMEM warp reduction and warp-0 red.global.add.f32.
   (def- prep8w-vec-body ((dt sym) (accum-dx0 bool)) -> (list str)
     (append
      (list (ins "shl.b32 %r7, %r4, 3") (ins "add.u32 %r8, %r6, %r7")
@@ -164,38 +189,49 @@
            (ins "add.u32 %r14, %r12, %r5")
            (ins "mul.wide.u32 %rd8, %r14, %r2") (ins "cvt.u64.u32 %rd9, %r8")
            (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
+           (ins "add.u64 %rd1, %rd1, %rd8") (ins "add.u64 %rd2, %rd2, %rd8")
+           (ins "add.u64 %rd3, %rd3, %rd8") (ins "add.u64 %rd4, %rd4, %rd8")
+           (ins "add.u64 %rd5, %rd5, %rd8")
            (ins "cvt.u64.u32 %rd7, %r2") (ins "shl.b64 %rd7, %rd7, 4")
-           "L_p8w_loop:"
-           (ins "setp.ge.u32 %p1, %r14, %r13") (ins "@%p1 bra L_p8w_red")
-           (ins "add.u64 %rd10, %rd1, %rd8") (ins "ld.global.cs.v4.b32 {%r20, %r21, %r22, %r23}, [%rd10]")
-           (ins "add.u64 %rd10, %rd2, %rd8") (ins "ld.global.v4.b32 {%r24, %r25, %r26, %r27}, [%rd10]")
-           (ins "add.u64 %rd10, %rd3, %rd8") (ins "ld.global.cs.v4.b32 {%r28, %r29, %r30, %r31}, [%rd10]"))
+           (ins "shl.b64 %rd15, %rd7, 1")
+           "L_p8w_loop2:"
+           (ins "add.u32 %r19, %r14, 8")
+           (ins "setp.ge.u32 %p1, %r19, %r13") (ins "@%p1 bra L_p8w_tail")
+           ;; Issue loads for both row 0 and row 1 before compute to hide HBM latency.
+           (ins "ld.global.cs.v4.b32 {%r20, %r21, %r22, %r23}, [%rd1]")
+           (ins "ld.global.v4.b32 {%r24, %r25, %r26, %r27}, [%rd2]")
+           (ins "ld.global.cs.v4.b32 {%r28, %r29, %r30, %r31}, [%rd3]"))
      (if accum-dx0
-       (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "ld.global.v4.b32 {%r36, %r37, %r38, %r39}, [%rd10]"))
+       (list (ins "ld.global.v4.b32 {%r36, %r37, %r38, %r39}, [%rd5]"))
        nil)
-     (for-range 0 4
-       (lambda ((i i64))
-         (let ((rg-g (rg (fx+ 20 i))) (rg-x0 (rg (fx+ 24 i))) (rg-yb (rg (fx+ 28 i)))
-               (rg-dy (rg (fx+ 32 i))) (rg-dx (rg (fx+ 36 i)))
-               (fa0 (fg (fx* i 2))) (fa1 (fg (fx+ (fx* i 2) 1))))
-           (append
-            (unpack2-to-f32 dt rg-g "%f8" "%f9")
-            (unpack2-to-f32 dt rg-x0 "%f10" "%f11")
-            (unpack2-to-f32 dt rg-yb "%f12" "%f13")
-            (list (ins "mul.f32 %f14, %f8, %f10") (ins "mul.f32 %f15, %f9, %f11")
-                  (ins (cat "add.f32 " fa0 ", " fa0 ", %f14"))
-                  (ins (cat "add.f32 " fa1 ", " fa1 ", %f15")))
-            (pack2-from-f32 dt rg-dy "%f14" "%f15")
-            (if accum-dx0
-              (append (unpack2-to-f32 dt rg-dx "%f16" "%f17")
-                      (list (ins "fma.rn.f32 %f16, %f8, %f12, %f16")
-                            (ins "fma.rn.f32 %f17, %f9, %f13, %f17")))
-              (list (ins "mul.f32 %f16, %f8, %f12") (ins "mul.f32 %f17, %f9, %f13")))
-            (pack2-from-f32 dt rg-dx "%f16" "%f17"))))
+     (list (ins "add.u64 %rd10, %rd1, %rd7") (ins "ld.global.cs.v4.b32 {%r44, %r45, %r46, %r47}, [%rd10]")
+           (ins "add.u64 %rd10, %rd2, %rd7") (ins "ld.global.v4.b32 {%r48, %r49, %r50, %r51}, [%rd10]")
+           (ins "add.u64 %rd10, %rd3, %rd7") (ins "ld.global.cs.v4.b32 {%r52, %r53, %r54, %r55}, [%rd10]"))
+     (if accum-dx0
+       (list (ins "add.u64 %rd10, %rd5, %rd7") (ins "ld.global.v4.b32 {%r60, %r61, %r62, %r63}, [%rd10]"))
        nil)
-     (list (ins "add.u64 %rd10, %rd4, %rd8") (ins "st.global.cs.v4.b32 [%rd10], {%r32, %r33, %r34, %r35}")
-           (ins "add.u64 %rd10, %rd5, %rd8") (ins "st.global.v4.b32 [%rd10], {%r36, %r37, %r38, %r39}")
-           (ins "add.u32 %r14, %r14, 8") (ins "add.u64 %rd8, %rd8, %rd7") (ins "bra L_p8w_loop")
+     (prep8w-row-math dt accum-dx0 20 24 28 32 36)
+     (list (ins "st.global.cs.v4.b32 [%rd4], {%r32, %r33, %r34, %r35}")
+           (ins "st.global.v4.b32 [%rd5], {%r36, %r37, %r38, %r39}"))
+     (prep8w-row-math dt accum-dx0 44 48 52 56 60)
+     (list (ins "add.u64 %rd10, %rd4, %rd7") (ins "st.global.cs.v4.b32 [%rd10], {%r56, %r57, %r58, %r59}")
+           (ins "add.u64 %rd10, %rd5, %rd7") (ins "st.global.v4.b32 [%rd10], {%r60, %r61, %r62, %r63}")
+           (ins "add.u32 %r14, %r14, 16")
+           (ins "add.u64 %rd1, %rd1, %rd15") (ins "add.u64 %rd2, %rd2, %rd15")
+           (ins "add.u64 %rd3, %rd3, %rd15") (ins "add.u64 %rd4, %rd4, %rd15")
+           (ins "add.u64 %rd5, %rd5, %rd15")
+           (ins "bra L_p8w_loop2")
+           "L_p8w_tail:"
+           (ins "setp.ge.u32 %p1, %r14, %r13") (ins "@%p1 bra L_p8w_red")
+           (ins "ld.global.cs.v4.b32 {%r20, %r21, %r22, %r23}, [%rd1]")
+           (ins "ld.global.v4.b32 {%r24, %r25, %r26, %r27}, [%rd2]")
+           (ins "ld.global.cs.v4.b32 {%r28, %r29, %r30, %r31}, [%rd3]"))
+     (if accum-dx0
+       (list (ins "ld.global.v4.b32 {%r36, %r37, %r38, %r39}, [%rd5]"))
+       nil)
+     (prep8w-row-math dt accum-dx0 20 24 28 32 36)
+     (list (ins "st.global.cs.v4.b32 [%rd4], {%r32, %r33, %r34, %r35}")
+           (ins "st.global.v4.b32 [%rd5], {%r36, %r37, %r38, %r39}")
            "L_p8w_red:"
            (ins "shl.b32 %r15, %r5, 8") (ins "add.u32 %r15, %r15, %r7")
            (ins "shl.b32 %r15, %r15, 2") (ins "mov.u32 %r17, sm_db")
@@ -267,7 +303,7 @@
               "  .shared .align 16 .f32 sm_db[2048];"
               "  .reg .pred %p<6>;"
               "  .reg .b16 %h<4>;"
-              "  .reg .b32 %r<48>;"
+              "  .reg .b32 %r<68>;"
               "  .reg .b64 %rd<16>;"
               "  .reg .f32 %f<20>;")
         (prep8w-guards)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 48 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -451,6 +451,156 @@ function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
       {
         return (fnName + "@" + al_str(idx) + ": unknown D4a privileged opcode: " + al_str(op));
       }
+    }
+  }
+}
+
+/** Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump. */
+// local
+/** @param {string} fnName @param {bigint} idx @returns {(string | null)} */
+function xavA64UnprivD4aInsts(insts, fnName, idx) {
+  if ((insts === null)) {
+    return null;
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) && al_truthy(xavA64D4aPrivOpP(head(ins))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction in unprivileged AIR-bound MIR: " + al_str(head(ins)));
+    } else {
+      return xavA64UnprivD4aInsts(tail(insts), fnName, al_wrap((idx + 1n)));
+    }
+  }
+}
+
+/** Reject any D4a privileged/system opcode across all AArch64 MIR entries of an unprivileged AIR-bound dump. */
+/** @returns {(string | null)} */
+function xavA64CheckUnprivD4aFns(mirFns) {
+  if ((mirFns === null)) {
+    return null;
+  } else {
+    const fe = head(mirFns);
+    const e = (
+      (pairp(fe) && (xavListLen(fe) >= 5n) && pairp(nth(4n, fe)))
+        ? xavA64UnprivD4aInsts(nth(4n, fe), al_str(nth(0n, fe)), 0n)
+        : null
+    );
+    if ((!(e === null))) {
+      return e;
+    } else {
+      return xavA64CheckUnprivD4aFns(tail(mirFns));
+    }
+  }
+}
+
+/** Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`. */
+// local
+/** @param {bigint} base @param {XaiIntIntMap} tcPtrs @returns {[boolean, bigint]} */
+function xavA64TcBaseOff(base, tcPtrs) {
+  if ((base === 28n)) {
+    return [true, 0n];
+  } else if (tcPtrs.has(base)) {
+    return [true, (tcPtrs.get(base) ?? null)];
+  } else {
+    return [null, 0n];
+  }
+}
+
+/**
+ * Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+ * `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
+ */
+// local
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} wmask @param {boolean} strictP @param {string} fnName @param {bigint} idx @returns {[string, bigint]} */
+function xavA64CheckReservedWrites(ins, st, wmask, strictP, fnName, idx) {
+  const op = head(ins);
+  const hpRem = al_at(st, 10n);
+  const consts = al_at(st, 13n);
+  const tcPtrs = al_at(st, 14n);
+  const flags = al_at(st, 20n);
+  if ((!((wmask & xavBit(18n)) === 0n))) {
+    return [(fnName + "@" + al_str(idx) + ": forbidden write to platform register x18"), 0n];
+  } else if ((!((wmask & xavBit(28n)) === 0n))) {
+    return [(fnName + "@" + al_str(idx) + ": forbidden modification of TC register x28"), 0n];
+  } else if ((!((wmask & xavBit(26n)) === 0n))) {
+    if (((!al_truthy(strictP)) &&
+      (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+      (xavI1(ins) === 26n))) {
+      const [isTc, toff] = xavA64TcBaseOff(xavI2(ins), tcPtrs);
+      if ((al_truthy(isTc) && (al_wrap((toff + xavI3(ins))) === 70024n))) {
+        return ["", 0n];
+      } else {
+        return [(fnName + "@" + al_str(idx) + ": forbidden modification of heap-limit register x26"), 0n];
+      }
+    } else {
+      return [(fnName + "@" + al_str(idx) + ": forbidden modification of heap-limit register x26"), 0n];
+    }
+  } else if ((!((wmask & xavBit(27n)) === 0n))) {
+    if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+      (xavI1(ins) === 27n) &&
+      (xavI2(ins) === 27n))) {
+      const step = (al_eq(op, sym("add-i12")) ? al_wrap((xavI3(ins) * 4096n)) : xavI3(ins));
+      if (((step <= 0n) || (!((step & 7n) === 0n)))) {
+        return [(fnName + "@" + al_str(idx) + ": unaligned or non-positive heap pointer bump on x27"), 0n];
+      } else if ((step > hpRem)) {
+        return [(fnName + "@" + al_str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0n];
+      } else {
+        return ["", al_wrap((hpRem - step))];
+      }
+    } else if (((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) &&
+      (xavI1(ins) === 27n) &&
+      (xavI2(ins) === 27n) &&
+      consts.has(xavI3(ins)))) {
+      const step = (consts.get(xavI3(ins)) ?? null);
+      if (((step > 0n) && ((step & 7n) === 0n) && (step <= hpRem))) {
+        return ["", al_wrap((hpRem - step))];
+      } else {
+        return [(fnName + "@" + al_str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0n];
+      }
+    } else if ((al_eq(op, sym("mov-rr")) &&
+      (xavI1(ins) === 27n) &&
+      (xavI2(ins) < 31n) &&
+      (!((al_at(st, 9n) & xavBit(xavI2(ins))) === 0n)))) {
+      return ["", 0n];
+    } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+      (xavI1(ins) === 27n) &&
+      (xavI2(ins) === 0n) &&
+      (!((flags & 1n) === 0n)))) {
+      const step = (al_eq(op, sym("add-i12")) ? al_wrap((xavI3(ins) * 4096n)) : xavI3(ins));
+      if (((step > 0n) && ((step & 7n) === 0n) && (step <= hpRem))) {
+        return ["", al_wrap((hpRem - step))];
+      } else {
+        return [(fnName + "@" + al_str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0n];
+      }
+    } else if ((al_eq(op, sym("add-r")) &&
+      (xavI1(ins) === 27n) &&
+      (xavI2(ins) === 0n) &&
+      (!((flags & 1n) === 0n)) &&
+      consts.has(xavI3(ins)))) {
+      const step = (consts.get(xavI3(ins)) ?? null);
+      if (((step > 0n) && ((step & 7n) === 0n) && (step <= hpRem))) {
+        return ["", al_wrap((hpRem - step))];
+      } else {
+        return [(fnName + "@" + al_str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0n];
+      }
+    } else if (((!al_truthy(strictP)) &&
+      (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+      (xavI1(ins) === 27n))) {
+      const [isTc, toff] = xavA64TcBaseOff(xavI2(ins), tcPtrs);
+      if ((al_truthy(isTc) && (al_wrap((toff + xavI3(ins))) === 70016n))) {
+        return ["", 0n];
+      } else {
+        return [(fnName + "@" + al_str(idx) + ": corrupted heap pointer x27"), 0n];
+      }
+    } else {
+      return [(fnName + "@" + al_str(idx) + ": corrupted heap pointer x27"), 0n];
+    }
+  } else {
+    if ((al_eq(op, sym("bl")) && al_equal(xavI1(ins), "rt_alloc"))) {
+      const k = (consts.has(0n) ? (consts.get(0n) ?? null) : 0n);
+      return ["", (((k > 0n) && (k <= 32768n) && ((k & 7n) === 0n)) ? k : 0n)];
+    } else if ((al_eq(op, sym("bl")) || al_eq(op, sym("blr")))) {
+      return ["", 0n];
+    } else {
+      return ["", hpRem];
     }
   }
 }

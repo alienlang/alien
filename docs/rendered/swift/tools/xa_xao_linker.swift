@@ -3,7 +3,7 @@
 
 /// Return the single-line CLI usage string for alien-link.
 func xalUsageLine() -> String {
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -64,15 +64,20 @@ func xaCliMain() -> Int64 {
             let workers = opts[4]
             let bssSz = opts[5]
             let asJson = opts[6]
+            let a64Lse = vecGetOr(opts, 14, "")
             let mode = xalCompilerBuildModeEx(
                 opts[9],
                 opts[10],
                 vecGetOr(opts, 11, ""),
                 vecGetOr(opts, 12, nil),
-                vecGetOr(opts, 13, "")
+                vecGetOr(opts, 13, ""),
+                a64Lse
             )
             let target = opts[8]
-            if (man == "" || outElf == "" || comp == "") {
+            if (!(a64Lse == "") && !(target == "aarch64-linux")) {
+                print("ERROR: " + (a64Lse == "off" ? "--no-a64-lse" : "--a64-lse") + " is only supported on --target aarch64-linux")
+                return 1
+            } else if (man == "" || outElf == "" || comp == "") {
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
                 return 1
             } else {
