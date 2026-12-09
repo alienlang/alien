@@ -5110,37 +5110,19 @@ func xaAirRtW1sLosRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("bytes"), alSym("i64"), 65536}},
 				[]any{
-					alSym("while"),
+					[]any{
+						alSym("mask"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16383, 4095},
+					},
+				},
+				[]any{
+					alSym("ret"),
 					[]any{
 						alSym("and"),
-						[]any{alSym("u<"), alSym("bytes"), alSym("need")},
-						[]any{alSym("u<"), alSym("bytes"), 16777216},
-					},
-					[]any{alSym("set!"), alSym("bytes"), []any{alSym("shl"), alSym("bytes"), 2}},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("u>="), alSym("bytes"), alSym("need")},
-					[]any{alSym("ret"), alSym("bytes")},
-				},
-				[]any{
-					alSym("let"),
-					[]any{
-						[]any{
-							alSym("mask"),
-							alSym("i64"),
-							[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16383, 4095},
-						},
-					},
-					[]any{
-						alSym("ret"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("+"), alSym("need"), alSym("mask")},
-							[]any{alSym("xor"), alSym("mask"), -1},
-						},
+						[]any{alSym("+"), alSym("need"), alSym("mask")},
+						[]any{alSym("xor"), alSym("mask"), -1},
 					},
 				},
 			},

@@ -1070,7 +1070,7 @@ VERIFY_JOBS ?= 16
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
+	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety ChaseLevDequeSafety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	ls bench/verify/acr/*.lean >/dev/null 2>&1 || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }; \
@@ -1434,6 +1434,16 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
