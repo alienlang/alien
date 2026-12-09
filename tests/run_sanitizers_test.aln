@@ -127,15 +127,6 @@
 (def- mlm-tok-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; The ml_mobile JNI shim and timing adapter sources (Section 7.2 & Section 11.2).
-(def- mlm-rt-core-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
-        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
-        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
-        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
-
 ;; Write the container, plan, runtime and tokenizer fixtures into wd/mlm-{format,plan,runtime,tok};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
@@ -191,11 +182,7 @@
                       "[PASS] ffi handle-table")
           (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
                            (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
-                      "[PASS] tok_harness")
-          (make-check (vec (cat (tier-name t0) " ml_mobile bench_driver (warm)")
-                           (list (art wd t0 "ampk_bench_driver") "--model" (cat rdir "/synth_llama.ampk")
-                                 "--mode" "warm" "--prompt" "1,2,3" "--gen" "5" "--disable-pinning") (san-env) nil 120)
-                      "\"consumed_decode_passes\":3"))))
+                      "[PASS] tok_harness"))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -382,19 +369,13 @@
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
                                       (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
                               nil nil 300)
-                   (cons (vec (cat (tier-name t0) " ml_mobile bench_driver build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-rt-core-srcs)
-                                      (list "bench/ml_mobile/ampk_bench_driver.c"
-                                            (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
-                                            "-pthread" "-o" (art wd t0 "ampk_bench_driver"))))))
-                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

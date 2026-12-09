@@ -1,10 +1,12 @@
 package com.alienlang.ampk;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * Zero-copy Android JNI wrapper for libampk.so (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.2).
- * All bulk inputs/outputs cross JNI via direct ByteBuffers so no Java array is copied per step.
+ * All bulk transfers use caller-owned direct ByteBuffers in native byte order; no raw executor
+ * pointers are ever exposed to Java (preventing UAF and writable slab mutation).
  */
 public final class Ampk implements AutoCloseable {
     public static final int WEIGHTS_COPY = 0;
@@ -30,48 +32,75 @@ public final class Ampk implements AutoCloseable {
         return new Ampk(h);
     }
 
+    private static void requireDirect(ByteBuffer buf, boolean needWritable, boolean needNativeOrder) {
+        if (buf == null || !buf.isDirect()) {
+            throw new IllegalArgumentException("ByteBuffer must be non-null and direct");
+        }
+        if (needWritable && buf.isReadOnly()) {
+            throw new IllegalArgumentException("Destination ByteBuffer must be writable");
+        }
+        if (needNativeOrder && buf.order() != ByteOrder.nativeOrder()) {
+            throw new IllegalArgumentException("Multi-byte ByteBuffer must use ByteOrder.nativeOrder()");
+        }
+    }
+
     @Override
-    public void close() {
+    public synchronized void close() {
         if (handle > 0L) {
-            nativeClose(handle);
+            int rc = nativeClose(handle);
+            if (rc != 0) {
+                throw new IllegalStateException("ampk close failed (rc=" + rc + "): " + nativeLastError());
+            }
             handle = 0L;
         }
     }
 
-    public int tokenize(ByteBuffer utf8Direct, int len, int flags, ByteBuffer outI32Direct) {
+    public synchronized int tokenize(ByteBuffer utf8Direct, int len, int flags, ByteBuffer outI32Direct) {
+        if (len > 0) {
+            requireDirect(utf8Direct, false, false);
+        }
+        requireDirect(outI32Direct, true, true);
         return nativeTokenize(handle, utf8Direct, len, flags, outI32Direct);
     }
 
-    public int prefill(ByteBuffer tokensI32Direct, int count) {
+    public synchronized int prefill(ByteBuffer tokensI32Direct, int count) {
+        requireDirect(tokensI32Direct, false, true);
         return nativePrefill(handle, tokensI32Direct, count);
     }
 
-    public int sample(float temp, int topK, float topP, float minP, float repPen, long seed) {
+    public synchronized int sample(double temp, int topK, double topP, double minP, double repPen, long seed) {
         return nativeSample(handle, temp, topK, topP, minP, repPen, seed);
     }
 
-    public int append(int token) {
+    public synchronized int append(int token) {
         return nativeAppend(handle, token);
     }
 
-    public int decode(float temp, int topK, float topP, float minP, float repPen, long seed) {
+    public synchronized int decode(double temp, int topK, double topP, double minP, double repPen, long seed) {
         return nativeDecode(handle, temp, topK, topP, minP, repPen, seed);
     }
 
-    public int reset(int keepPos) {
+    public synchronized int reset(int keepPos) {
         return nativeReset(handle, keepPos);
     }
 
-    public ByteBuffer logitsView() {
-        return nativeLogitsView(handle);
+    /** Copies the current logits into caller-owned direct ByteBuffer (native byte order); returns vocab or -err. */
+    public synchronized int copyLogits(ByteBuffer dstF32Direct) {
+        requireDirect(dstF32Direct, true, true);
+        return nativeCopyLogits(handle, dstF32Direct);
     }
 
-    public int tokenBytes(int token, ByteBuffer dstDirect) {
+    public synchronized int tokenBytes(int token, ByteBuffer dstDirect) {
+        requireDirect(dstDirect, true, false);
         return nativeTokenBytes(handle, token, dstDirect);
     }
 
-    public ByteBuffer imageEmbed(ByteBuffer rgbDirect, int width, int height, int stride) {
-        return nativeImageEmbed(handle, rgbDirect, width, height, stride);
+    /** Embeds RGB8 direct ByteBuffer into caller-owned direct float32 ByteBuffer; returns dim or -err. */
+    public synchronized int imageEmbed(ByteBuffer rgbDirect, int width, int height, int stride,
+                                       ByteBuffer dstF32Direct) {
+        requireDirect(rgbDirect, false, false);
+        requireDirect(dstF32Direct, true, true);
+        return nativeImageEmbed(handle, rgbDirect, width, height, stride, dstF32Direct);
     }
 
     public static String lastError() {
@@ -84,15 +113,15 @@ public final class Ampk implements AutoCloseable {
     private static native int nativeTokenize(long handle, ByteBuffer utf8Direct, int len, int flags,
                                              ByteBuffer outI32Direct);
     private static native int nativePrefill(long handle, ByteBuffer tokensI32Direct, int count);
-    private static native int nativeSample(long handle, float temp, int topK, float topP,
-                                           float minP, float repPen, long seed);
+    private static native int nativeSample(long handle, double temp, int topK, double topP,
+                                           double minP, double repPen, long seed);
     private static native int nativeAppend(long handle, int token);
-    private static native int nativeDecode(long handle, float temp, int topK, float topP,
-                                           float minP, float repPen, long seed);
+    private static native int nativeDecode(long handle, double temp, int topK, double topP,
+                                           double minP, double repPen, long seed);
     private static native int nativeReset(long handle, int keepPos);
-    private static native ByteBuffer nativeLogitsView(long handle);
+    private static native int nativeCopyLogits(long handle, ByteBuffer dstF32Direct);
     private static native int nativeTokenBytes(long handle, int token, ByteBuffer dstDirect);
-    private static native ByteBuffer nativeImageEmbed(long handle, ByteBuffer rgbDirect,
-                                                      int width, int height, int stride);
+    private static native int nativeImageEmbed(long handle, ByteBuffer rgbDirect, int width, int height,
+                                               int stride, ByteBuffer dstF32Direct);
     private static native String nativeLastError();
 }
