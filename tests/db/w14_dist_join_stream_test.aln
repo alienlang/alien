@@ -19,9 +19,11 @@
 ;;; lingering processes are counted by pgrep.
 (import result :as res)
 (import db.types :as dbt)
+(import db.store :as st)
 (import db.aql :as aq)
 (import db.acr_dist_alnr :as da)
 (import db.acr_dist_aql_alnr :as daq)
+(import db.acr_dist_aql_push :as pq)
 (import db.acr_dist_aql_join :as dj)
 (import db.acr_dist_stream :as ds)
 
@@ -522,15 +524,88 @@
          (_ (check (cat "PUT after the secondary's restart reconnects instead of reporting LOST (status " (str (cdr p)) ")") (fx= (cdr p) 0))))
     (cons r (car p))))
 
-;; Phase 3: 2 groups x 1 replica; join page bounds, column clamps, empty range, refused page and the session check.
+;; M1 regression: a shard group discovered for the first time during a view refresh must start at its discovered
+;; high-water seq (never falling back to 0 and replaying ancient history or triggering a permanent gap error).
+(def- late-discover-check ((cl da/DanCluster) (s da/DanSess)) -> (pair da/DanCluster da/DanSess) (!io !fs-ro !actors !exec !try)
+  (let* ((old1 (primary-of (da/dancluster-procs cl) 1))
+         (ep1 (daq/make-daqep (da/danproc-port old1) (da/danproc-tport old1)))
+         (k1 (da/dist-alnr-kill9 cl 1 (da/danproc-rep old1)))
+         (cs0 (ds/dist-stream-open (list ep1) nil))
+         (_0 (check "M1 stream opens with 0 watermarks while shard 1 is down" (null (ds/dist-stream-watermarks cs0))))
+         (cl1 (must (da/dist-alnr-restart (car k1) old1)))
+         (r1 (ds/dist-stream-poll cs0))
+         (wms (ds/dist-stream-watermarks (car r1)))
+         (_1 (check (cat "M1 late-discovered shard 1 adopts its discovered high-water seq (" (str wms) ")")
+               (and (fx= (len wms) 1) (fx= (car (car wms)) 1) (fx>= (cdr (car wms)) 4))))
+         (r2 (ds/dist-stream-poll (car r1)))
+         (_2 (check "M1 second poll replays zero ancient events and records no gap error"
+               (and (null (cdr r2)) (equal (ds/distchangestream-err (car r2)) ""))))
+         (s1 (da/dist-alnr-refresh s))
+         (p (da/dist-alnr-put s1 600123 42))
+         (r3 (ds/dist-stream-poll (car r2)))
+         (_3 (check "M1 subsequent write on shard 1 is delivered cleanly"
+               (and (fx= (cdr p) 0) (fx= (len (cdr r3)) 1) (fx= (ds/dstreamev-key (car (cdr r3))) 600123))))
+         (_c (ds/dist-stream-close (car r3))))
+    (cons cl1 (car p))))
+
+;; Insert n KV rows (pk=i, val=i, ver=1) into table 1 of snap for pure serve-agg unit tests.
+(def- fill-kv-snap ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n) snap
+    (let* ((r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt i) (dbt/DbInt 1))))
+           (next (match (st/db-snap-put snap 1 r) ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e))))))
+      (fill-kv-snap next (fx+ i 1) n))))
+
+;; L2 regression: serve-agg accepts exactly 16,384 groups (daq-max-groups) and fails closed on 16,385 groups.
+(def- agg-group-cap-check () -> bool (!io !try)
+  (let* ((sch (dbt/make-tableschema 1 "kv" 1 "id"
+                (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil "") (dbt/make-coldef "ver" 'i64 nil ""))
+                nil 'none))
+         (s0 (match (st/db-create-table (st/db-empty-snap "agg-cap") sch)
+               ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (cap (pq/daq-max-groups))
+         (s-ok (fill-kv-snap s0 0 cap))
+         (body (pq/daq-agg-body 0 (fx+ cap 10) 1 0 1 (aq/AqlTrue)))
+         (all-own (lambda ((_k i64)) -> bool t))
+         (rep-ok (pq/daq-serve s-ok (pq/daq-op-agg) body all-own))
+         (_1 (check (cat "L2 serve-agg accepts exactly " (str cap) " groups") (fx= (len (pq/daq-dec-parts rep-ok)) cap)))
+         (s-over (fill-kv-snap s-ok cap (fx+ cap 1)))
+         (tr (res/from-try (xa-try (lambda () -> str (pq/daq-serve s-over (pq/daq-op-agg) body all-own)))))
+         (over-err (match tr ((res/Err msg) (not (fx< (string-find msg "too many groups" 0) 0))) ((res/Ok _) nil))))
+    (check (cat "L2 serve-agg fails closed on " (str (fx+ cap 1)) " groups (cap exceeded)") over-err)))
+
+;; L1 regression: dist-aql-copart-agg sum-parts fails closed on cross-shard i61 SUM overflow when each shard's local
+;; partial fits inside i61.
+(def- copart-overflow-check ((cl da/DanCluster) (s da/DanSess)) -> da/DanSess (!io !fs-ro !actors)
+  (let* ((big 1000000000000000000)
+         (p1 (da/dist-alnr-put s 500000 big))
+         (d1 (da/dist-alnr-doc-put (car p1) 500000 (f32-vec-from-list (list 1.0)) "ov0"))
+         (p2 (da/dist-alnr-put (car d1) 600000 big))
+         (d2 (da/dist-alnr-doc-put (car p2) 600000 (f32-vec-from-list (list 1.0)) "ov1"))
+         (_w (check "L1 seeded 10^18 KV+doc rows on shards 0 and 1"
+               (and (fx= (cdr p1) 0) (fx= (cdr d1) 0) (fx= (cdr p2) 0) (fx= (cdr d2) 0))))
+         (q0 (daq/dist-aql-open (daq/dist-aql-endpoints cl) nil))
+         (a0 (dj/dist-aql-copart-agg q0 500000 500000 (aq/AqlTrue)))
+         (a1 (dj/dist-aql-copart-agg (car a0) 600000 600000 (aq/AqlTrue)))
+         (ab (dj/dist-aql-copart-agg (car a1) 500000 600000 (aq/AqlTrue)))
+         (_c (daq/dist-aql-close (car ab)))
+         (_s (check "L1 single-shard copart-agg partials succeed within i61"
+               (and (equal (cdr a0) (vec 1 big 3)) (equal (cdr a1) (vec 1 big 3)))))
+         (_o (check "L1 cross-shard copart-agg sum-parts fails closed on i61 overflow" (null (cdr ab)))))
+    (car d2)))
+
+;; Phase 3: 2 groups x 1 replica; join page bounds, column clamps, empty range, refused page, session, M1 and L1/L2 checks.
 (def- regress-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/r") 2 0 1 1 nil (KMAX)))) (seeds (da/dancluster-seeds cl))
+  (let* ((_l2 (agg-group-cap-check))
+         (cl (must (da/dist-alnr-launch exe (cat base "/r") 2 0 1 1 nil (KMAX)))) (seeds (da/dancluster-seeds cl))
          (ld (load7 (da/dist-alnr-session seeds nil 1601) 0 4200 nil))
          (dd (docs-pad (car ld) 0 4200 (rep 300 "d") nil)) (_c (da/dist-alnr-close (car dd)))
          (s (daq/dist-aql-open (daq/dist-aql-endpoints cl) nil))
          (_x (daq/dist-aql-close (page-checks s (cdr ld) (cdr dd))))
-         (pc (piped-check cl (da/dist-alnr-session seeds nil 1602))) (_s (da/dist-alnr-close (cdr pc))))
-    (check "regression cluster clean shutdown (2 shard processes)" (fx= (da/dist-alnr-shutdown (car pc)) 2))))
+         (pc (piped-check cl (da/dist-alnr-session seeds nil 1602)))
+         (ldc (late-discover-check (car pc) (cdr pc)))
+         (s-ov (copart-overflow-check (car ldc) (cdr ldc)))
+         (_s (da/dist-alnr-close s-ov)))
+    (check "regression cluster clean shutdown (2 shard processes)" (fx= (da/dist-alnr-shutdown (car ldc)) 2))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite Driver
