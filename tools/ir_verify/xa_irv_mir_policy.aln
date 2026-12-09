@@ -239,7 +239,7 @@
                 (values cur (xav-i2 i2))
                 (values -1 nil)))
             (values -1 nil)))
-         ((or (fx= op 9) (fx= op 59) (fx= op 53) (fx= op 54) (fx= op 55)) (values -1 nil))
+         ((or (fx= op 9) (fx= op 59) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244)) (values -1 nil))
          ((not (fx= (fxand (xav-gpr-write-superset ins) (xav-bitm dst-reg)) 0)) (values -1 nil))
          (t (xav-amir-jtbl-load-site imap s (fx- cur 1) dst-reg (fx- rem 1))))))))
 
@@ -758,7 +758,7 @@
            ((or (equal nm "rt_b_uring_batch_pwrite_sync") (equal nm "rt_b_uring_ring_pread_u8")
                 (equal nm "rt_b_u8_vec_fill")) 4)
            ((or (equal nm "rt_b_uring_ring_pwrite_sync") (equal nm "rt_b_u8_vec_copy_str_2d")
-                (equal nm "rt_b_u8_vec_copy")) 5)
+                (equal nm "rt_b_u8_vec_copy") (equal nm "rt_b_u8_vec_eq_range")) 5)
            ((or (equal nm "rt_b_unix_read_line_bounded") (equal nm "rt_b_unix_write_bounded")
                 (equal nm "rt_b_u8_vec_set") (equal nm "rt_b_u8_vec_set_u16") (equal nm "rt_b_u8_vec_set_u32")
                 (equal nm "rt_b_u8_vec_set_u56") (equal nm "rt_b_u8_vec_find") (equal nm "rt_b_u8_vec_copy_str")
@@ -1269,6 +1269,10 @@
        (if (and (null (xav-fp-base-ea 6 rsp framed fpm)) (null (xav-fp-base-ea 7 rsp framed fpm)))
          ""
          "rep movs over the frame while a call-clobbered spill is live"))
+      ((or (fx= op 243) (fx= op 244))
+       (if (null (xav-fp-base-ea 7 rsp framed fpm))
+         ""
+         "rep stos over the frame while a call-clobbered spill is live"))
       ((fx= op 19) (if (xav-amir-clob-range-p rslots (fx+ rsp 8) 8) "pop of a call-clobbered spill slot" ""))
       ((and (fx>= mkind 1) (fx<= mkind 5))
        (let ((be (xav-fp-base-ea base rsp framed fpm)))
@@ -1311,6 +1315,8 @@
            (cat "call-clobbered register " (xav-reg-name esc) " escapes register file"))
           ((and (or (fx= op 54) (fx= op 55)) (not (fx= (fxand c0 194) 0)))
            "rep movs through call-clobbered rcx/rsi/rdi")
+          ((and (or (fx= op 243) (fx= op 244)) (not (fx= (fxand c0 131) 0)))
+           "rep stos through call-clobbered rax/rcx/rdi")
           ((and (fx= op 53) (not (fx= (fxand c0 1989) 0)))
            "call-clobbered register passed to syscall")
           (t ""))))))
