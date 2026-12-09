@@ -18,7 +18,7 @@
     spigpiocs-active-high spigpiocs-is-set-clr spigpiocs-serialized
     SpiCfg make-spicfg spicfg-p spicfg-kind spicfg-win spicfg-mode spicfg-cs
     spicfg-clk-hz spicfg-clk-div spicfg-poll-us spicfg-max-polls spicfg-fifo-depth spicfg-cs-gpio
-    SpiPort spiport-p spiport-cfg spiport-dirty spiport-epoch
+    SpiPort spiport-p spiport-cfg spiport-dirty spiport-epoch spiport-attach-id
     SpiRegSpec make-spiregspec spiregspec-p spiregspec-off spiregspec-width
     spiregspec-rw spiregspec-readback
     spi-pl022-div spi-wire-us spi-gpio-cs-ok-p spi-cfg-ok-p spi-reg-table
@@ -99,8 +99,8 @@
     (kind i64) (win i64) (mode i64) (cs i64) (clk-hz i64) (clk-div i64)
     (poll-us i64) (max-polls i64) (fifo-depth i64) (cs-gpio (res/Option SpiGpioCs)))
 
-  ;; Attachment-scoped SPI controller handle enforcing epoch-bound health quarantine across transfers and CS ops.
-  (struct SpiPort (cfg SpiCfg) (dirty bool) (epoch i64))
+  ;; Attachment-scoped SPI controller handle enforcing attach-id and epoch-bound quarantine across ops.
+  (struct SpiPort (cfg SpiCfg) (dirty bool) (epoch i64) (attach-id i64))
 
   ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct SpiRegSpec (off i64) (width i64) (rw i64) (readback bool))
@@ -235,45 +235,48 @@
     (and (not (fx= (ht/dev-outcome-tag o) 0))
          (not (fx= (fxand (ht/dev-outcome-diag o) (SPI-DIAG-DIRTY)) 0))))
 
-  ;; Serialize 16 SpiCfg words starting at base plus 64-bit dirty epoch seq into exact 76-byte init proof.
-  (def- ws-init-proof ((ws (vec i64)) (base i64) (seq i64) (i i64) (acc str)) -> str
+  ;; Serialize 16 SpiCfg words at base plus 64-bit attach-id and epoch into exact 84-byte init proof.
+  (def- ws-init-proof ((ws (vec i64)) (base i64) (aid i64) (seq i64) (i i64) (acc str)) -> str
     (if (fx>= i 16)
-      (cat acc (bytes-u32 (fxand (fxshr seq 32) 4294967295)) (bytes-u32 (fxand seq 4294967295)))
-      (ws-init-proof ws base seq (fx+ i 1) (cat acc (bytes-u32 (at ws (fx+ base i)))))))
+      (cat acc (bytes-u32 (fxand (fxshr aid 32) 4294967295)) (bytes-u32 (fxand aid 4294967295))
+               (bytes-u32 (fxand (fxshr seq 32) 4294967295)) (bytes-u32 (fxand seq 4294967295)))
+      (ws-init-proof ws base aid seq (fx+ i 1) (cat acc (bytes-u32 (at ws (fx+ base i)))))))
 
-  ;; Verify an init DevOk outcome against exact cfg and epoch seq, returning a healthy SpiPort at epoch seq.
-  (def- port-from-proof ((cfg SpiCfg) (out ht/DevOutcome) (seq i64)) -> (res/Result SpiPort str)
-    (if (not (and (spi-cfg-ok-p cfg) (fx= (ht/dev-outcome-tag out) 0)))
+  ;; Verify init DevOk against exact cfg, attach-id (>= 1) and epoch seq, returning a healthy SpiPort.
+  (def- port-from-proof ((cfg SpiCfg) (aid i64) (out ht/DevOutcome) (seq i64)) -> (res/Result SpiPort str)
+    (if (not (and (spi-cfg-ok-p cfg) (fx>= aid 1) (fx= (ht/dev-outcome-tag out) 0)))
       (res/Err "ERR_STATE")
       (match (ht/dev-outcome-value out)
         ((ht/DvBytes bs)
-         (if (equal bs (ws-init-proof (spi-cfg-to-words cfg) 0 seq 0 (bytes-u32 1397770569)))
-           (res/Ok (make-spiport cfg nil seq))
+         (if (equal bs (ws-init-proof (spi-cfg-to-words cfg) 0 aid seq 0 (bytes-u32 1397770569)))
+           (res/Ok (make-spiport cfg nil seq aid))
            (res/Err "ERR_RIGHTS")))
         (_ (res/Err "ERR_STATE")))))
 
-  ;; Produce a healthy SpiPort handle only from a verified spi-init-begin DevOk (epoch 0) matching exact cfg.
-  (def spi-port-from-init ((cfg SpiCfg) (out ht/DevOutcome)) -> (res/Result SpiPort str)
-    (port-from-proof cfg out 0))
+  ;; Produce a healthy SpiPort from a verified spi-init-begin DevOk (epoch 0, attach-id >= 1); call once per attach-id.
+  (def spi-port-from-init ((cfg SpiCfg) (attach-id i64) (out ht/DevOutcome)) -> (res/Result SpiPort str)
+    (port-from-proof cfg attach-id out 0))
 
   ;; Record an SPI operation outcome on port, latching dirty quarantine and advancing epoch on failed cleanup.
   (def spi-port-record ((p SpiPort) (out ht/DevOutcome)) -> SpiPort
-    (if (spi-outcome-dirty-p out) (make-spiport (spiport-cfg p) t (fx+ (spiport-epoch p) 1)) p))
+    (if (spi-outcome-dirty-p out) (make-spiport (spiport-cfg p) t (fx+ (spiport-epoch p) 1) (spiport-attach-id p)) p))
 
-  ;; Clear dirty quarantine on port only from a verified spi-recover-begin DevOk matching exact cfg and dirty epoch.
+  ;; Clear dirty quarantine on port only from a verified spi-recover-begin DevOk matching cfg, attach-id and dirty epoch.
   (def spi-port-recover ((p SpiPort) (init-out ht/DevOutcome)) -> (res/Result SpiPort str)
-    (if (not (spiport-dirty p)) (res/Err "ERR_STATE") (port-from-proof (spiport-cfg p) init-out (spiport-epoch p))))
+    (if (not (spiport-dirty p))
+      (res/Err "ERR_STATE")
+      (port-from-proof (spiport-cfg p) (spiport-attach-id p) init-out (spiport-epoch p))))
 
-  ;; Begin polled SPI controller initialization (epoch 0; 8-bit frames, IRQs masked, PL022 DMA off, CS inactive).
-  (def spi-init-begin ((cfg SpiCfg)) -> ht/DrvState
-    (if (not (spi-cfg-ok-p cfg)) (bad-state 1) (ht/make-drvstate 0 (make-spi-ws 1 cfg 0 0 0) "")))
+  ;; Begin polled SPI init for unique attach-id >= 1 (epoch 0; 8-bit, IRQs masked, PL022 DMA off, CS inactive).
+  (def spi-init-begin ((cfg SpiCfg) (attach-id i64)) -> ht/DrvState
+    (if (or (not (spi-cfg-ok-p cfg)) (fx< attach-id 1)) (bad-state 1) (ht/make-drvstate 0 (make-spi-ws 1 cfg 0 0 attach-id) "")))
 
-  ;; Begin epoch-bound recovery re-initialization for a dirty SpiPort; stamps port.epoch into the 76-byte proof.
+  ;; Begin attachment- and epoch-bound recovery re-init for a dirty SpiPort; stamps attach-id+epoch into proof.
   (def spi-recover-begin ((p SpiPort)) -> ht/DrvState
-    (let ((cfg (spiport-cfg p)))
+    (let ((cfg (spiport-cfg p)) (aid (spiport-attach-id p)))
       (cond ((not (spiport-dirty p)) (bad-state 3))
-            ((not (spi-cfg-ok-p cfg)) (bad-state 1))
-            (t (ht/make-drvstate 0 (make-spi-ws 1 cfg (spiport-epoch p) 0 0) "")))))
+            ((or (not (spi-cfg-ok-p cfg)) (fx< aid 1)) (bad-state 1))
+            (t (ht/make-drvstate 0 (make-spi-ws 1 cfg (spiport-epoch p) 0 aid) "")))))
 
   ;; Begin explicit chip-select assert/deassert on port; refuses while dirty or for DW without GPIO CS.
   (def spi-cs-begin ((port SpiPort) (assert bool)) -> ht/DrvState
@@ -429,10 +432,10 @@
                           (list (ht/MmioWr w (BCM-SPI-CLK) 4 dv 0) (ht/MmioWr w (BCM-SPI-CS) 4 (bcm-cs-clear-val m cs) 0)
                                 (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (BCM-SPI-CS) 4 2)))))))
 
-  ;; Produce verified init DevOk carrying exact 76-byte SpiCfg+epoch proof for spi-port-from-init / spi-port-recover.
+  ;; Produce verified init DevOk carrying exact 84-byte SpiCfg+attach-id+epoch proof for port construction/recovery.
   (def- init-ok-step ((ws (vec i64))) -> ht/DrvStep
     (ht/drv-finish (next-st 99 ws 0 0 0 "")
-                   (core/hal-ok (ht/DvBytes (ws-init-proof ws 1 (at ws 17) 0 (bytes-u32 1397770569))) 0)))
+                   (core/hal-ok (ht/DvBytes (ws-init-proof ws 1 (at ws 19) (at ws 17) 0 (bytes-u32 1397770569))) 0)))
 
   ;; Step SPI init readbacks with strict gating: verifies GPIO CS ownership before any write, then controller setup.
   (def- step-init-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
