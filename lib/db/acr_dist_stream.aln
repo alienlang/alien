@@ -153,12 +153,18 @@
     (if (or (null rs) (null (car rs)) (fx= (len (car rs)) 0)) (GRetry)
       (let ((r (car rs)))
         (cond ((and (fx= (byte r 0) 0) (fx>= (len r) 21))
-               (match (res/from-try (xa-try (lambda () -> (list DStreamEv) (reverse (dec-evs r g 21 (bytes-u32-at r 17) nil))))) 
-                 ((res/Ok evs) (GEvents evs (rd r 9) (rd r 1)))
+               (match (res/from-try (xa-try (lambda () -> Got (GEvents (reverse (dec-evs r g 21 (bytes-u32-at r 17) nil)) (rd r 9) (rd r 1)))))
+                 ((res/Ok g-ev) g-ev)
                  ((res/Err _) (GRetry))))
               ((fx= (byte r 0) 1) (GGap (cat "shard " (str g) " log window passed the cursor")))
               ((fx= (byte r 0) 3) (GGap (cat "shard " (str g) " is behind the cursor")))
               (t (GRetry))))))
+
+  ;; True when every event in evs has non-decreasing seq in (0, upto] so contradictory replies trigger GRetry.
+  (def- evs-ordered-p ((evs (list DStreamEv)) (prev i64) (upto i64)) -> bool
+    (if (null evs) t
+      (let ((sq (dstreamev-seq (car evs))))
+        (and (fx> sq 0) (fx>= sq prev) (fx<= sq upto) (evs-ordered-p (cdr evs) sq upto)))))
 
   ;; Events of evs past the watermark w (the rest are duplicates).
   (def- fresh ((evs (list DStreamEv)) (w i64) (acc (list DStreamEv))) -> (list DStreamEv)
@@ -174,9 +180,11 @@
         (apply-got m view (cdr gs)
           (match (got-of g (get-or m (get view g) nil))
             ((GEvents evs upto hw)
-             (let ((f (fresh evs w nil)))
-               (make-pacc (put (pacc-wm a) g (if (fx> upto w) upto w)) (put (pacc-hw a) g hw) (cons f (pacc-out a)) (fx+ (pacc-n a) (len f))
-                 (fx+ (pacc-dups a) (fx- (len evs) (len f))) (pacc-retry a) (pacc-err a))))
+             (if (or (fx< upto 0) (not (evs-ordered-p evs 0 upto)))
+               (make-pacc (pacc-wm a) (pacc-hw a) (pacc-out a) (pacc-n a) (pacc-dups a) t (pacc-err a))
+               (let ((f (fresh evs w nil)))
+                 (make-pacc (put (pacc-wm a) g (if (fx> upto w) upto w)) (put (pacc-hw a) g hw) (cons f (pacc-out a)) (fx+ (pacc-n a) (len f))
+                   (fx+ (pacc-dups a) (fx- (len evs) (len f))) (pacc-retry a) (pacc-err a)))))
             ((GGap why) (make-pacc (pacc-wm a) (pacc-hw a) (pacc-out a) (pacc-n a) (pacc-dups a) (pacc-retry a) (if (equal (pacc-err a) "") why (pacc-err a))))
             ((GRetry) (make-pacc (pacc-wm a) (pacc-hw a) (pacc-out a) (pacc-n a) (pacc-dups a) t (pacc-err a))))))))
 

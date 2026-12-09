@@ -269,8 +269,8 @@
     (if (or (fx<= ttl-sec 0) (null addrs))
       pipe
       (let* ((now-ms (cs/netbrokerstate-now-ms (netpipestate-broker pipe)))
-             (raw-ms (fx* ttl-sec 1000))
-             (ttl-ms (if (fx> raw-ms (DNS-CACHE-MAX-TTL-MS)) (DNS-CACHE-MAX-TTL-MS) raw-ms))
+             (capped-sec (if (fx> ttl-sec 300) 300 ttl-sec))
+             (ttl-ms (fx* capped-sec 1000))
              (dk (cs/net-dom-gen-key dom-id dom-gen))
              (key (net-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
              (cm0 (netpipestate-dns-cache pipe))
@@ -378,16 +378,29 @@
       ((fx= (prof/netresolverspec-resolver-id (car rs)) rid) (car rs))
       (t (find-resolver-loop (cdr rs) rid))))
 
-  ;; Determine active interface (ifc-id, ifc-epoch) for resolver queries (0, 1 on host).
+  ;; Find the lowest ifc-id whose NetInterfaceState is currently up, or (0 . 0) when none is up.
+  (def- pick-up-ifc-loop ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))
+                          (best-id i64) (best-ep i64)) -> (pair i64 i64)
+    (if (null ks)
+      (cons best-id best-ep)
+      (let* ((k (car ks))
+             (is (get ifcs k)))
+        (if (and (cs/netinterfacestate-ifc-up is) (or (fx= best-id 0) (fx< k best-id)))
+          (pick-up-ifc-loop (cdr ks) ifcs k (cs/netinterfacestate-ifc-epoch is))
+          (pick-up-ifc-loop (cdr ks) ifcs best-id best-ep)))))
+
+  ;; Determine active interface (ifc-id, ifc-epoch) for resolver queries (0, 1 on host; lowest UP ifc on native).
+  ;; With no UP interface (a Section 7.2 fence), bind to a fenced one so H-DNS fails closed with ifc_reset.
   (def- resolve-ifc-id-epoch ((st cs/NetBrokerState)) -> (pair i64 i64)
     (let ((b (prof/netpolicy-backend (cs/netbrokerstate-policy st))))
       (if (or (fx= b (prof/BACKEND-HOST)) (fx= b (prof/BACKEND-BROWSER-LIVE)))
         (cons 0 1)
-        (let ((ks (map-keys (cs/netbrokerstate-ifcs st))))
-          (if (null ks)
-            (cons 0 0)
-            (let* ((k (car ks)) (is (get (cs/netbrokerstate-ifcs st) k)))
-              (cons k (cs/netinterfacestate-ifc-epoch is))))))))
+        (let* ((ifcs (cs/netbrokerstate-ifcs st))
+               (ks (map-keys ifcs))
+               (up (pick-up-ifc-loop ks ifcs 0 0)))
+          (cond
+            ((or (fx> (car up) 0) (null ks)) up)
+            (t (cons (car ks) (cs/netinterfacestate-ifc-epoch (get ifcs (car ks))))))))))
 
   ;; Consume 1 query slot from a domain generation's 20/s sliding window (Section 5.3).
   (def- dns-rate-try ((pipe NetPipeState) (dom i64) (gen i64)) -> (pair bool NetPipeState)
@@ -516,6 +529,7 @@
            (now-ms (cs/netbrokerstate-now-ms st)))
       (cond
         ((not (fx= (cs/resolverecord-state r) (cs/RES-STATE-ACTIVE))) "closing")
+        ((not (equal (url/parsedurl-host pu) (cs/resolverecord-question r))) "ERR_ARG")
         ((core/net-quarantined-p st) "quarantined")
         ((fx> now-ms (cs/resolverecord-admission-deadline-ms r)) "ERR_NET_TIMEOUT")
         ((not (core/net-source-live-p st oid sid sep 0 0 (if (fx> iid 0) iid -1) iep -1))
@@ -1731,9 +1745,9 @@
                                                        handle handle-gen nil))
                                (pub (core/net-publish-live st1 handle handle-gen (cs/PUB-CLASS-PEER)
                                                            t out head t t))
-                               (st2 (core/net-conn-retire (cs/netcallresult-state pub) conn-id)))
+                               (pipe-ret (net-pipe-retire-conn (net-pipe-with-broker pipe (cs/netcallresult-state pub)) conn-id)))
                           (make-piperesult t "redirect_not_followed: body_too_large; body_discarded"
-                                           (net-pipe-with-broker pipe st2)
+                                           pipe-ret
                                            (cs/netcallresult-outcome pub) 0 conn-id 0)))
                        (t
                         ;; Merge Location/head provenance (K17) into caller BEFORE next hop!
@@ -1764,23 +1778,22 @@
                                    (st-m (cs/net-broker-with-principals
                                            st-d (put (cs/netbrokerstate-principals st-d) odom p2)
                                            (cs/netbrokerstate-next-gen st-d)))
-                                   (st-cl (cs/net-broker-with-conns-resolves
-                                            st-m (put (cs/netbrokerstate-conns st-m) conn-id
-                                                      (cs/net-conn-with-state c (cs/CONN-STATE-CLOSING)))
-                                            (cs/netbrokerstate-resolves st-m)))
-                                   (st-ret0 (core/net-conn-retire (core/net-ledger-refund st-cl conn-id) conn-id))
+                                   (pipe-ret (net-pipe-retire-conn (net-pipe-with-broker pipe st-m) conn-id))
+                                   (st-ret0 (netpipestate-broker pipe-ret))
                                    ;; Clear retired hop's conn binding on OpRecord so next hop S4 can attach fresh conn.
-                                   (op-clr (cs/net-op-with-conn (get (cs/netbrokerstate-ops st-ret0) op-id)
-                                                                0 0 (cs/connrecord-ifc-id c)
-                                                                (cs/connrecord-ifc-epoch c)))
-                                   (st-ret (cs/net-broker-with-ops-handles
-                                             st-ret0 (put (cs/netbrokerstate-ops st-ret0) op-id op-clr)
-                                             (cs/netbrokerstate-handles st-ret0)
-                                             (cs/netbrokerstate-staged st-ret0)
-                                             (cs/netbrokerstate-next-rec-id st-ret0)
-                                             (cs/netbrokerstate-next-handle-id st-ret0)
-                                             (cs/netbrokerstate-next-gen st-ret0)
-                                             (cs/netbrokerstate-total-ops st-ret0)))
+                                   (st-ret (if (not (has (cs/netbrokerstate-ops st-ret0) op-id))
+                                             st-ret0
+                                             (let ((op-clr (cs/net-op-with-conn (get (cs/netbrokerstate-ops st-ret0) op-id)
+                                                                                0 0 (cs/connrecord-ifc-id c)
+                                                                                (cs/connrecord-ifc-epoch c))))
+                                               (cs/net-broker-with-ops-handles
+                                                 st-ret0 (put (cs/netbrokerstate-ops st-ret0) op-id op-clr)
+                                                 (cs/netbrokerstate-handles st-ret0)
+                                                 (cs/netbrokerstate-staged st-ret0)
+                                                 (cs/netbrokerstate-next-rec-id st-ret0)
+                                                 (cs/netbrokerstate-next-handle-id st-ret0)
+                                                 (cs/netbrokerstate-next-gen st-ret0)
+                                                 (cs/netbrokerstate-total-ops st-ret0)))))
                                    (snap (cs/make-netsnapshotauth
                                            (cs/connrecord-slot-id c) (cs/connrecord-slot-epoch c)
                                            (cs/connrecord-ifc-id c)
@@ -1795,12 +1808,12 @@
                                           same-orig (url/parsedurl-canonical next-pu)
                                           next-m next-hdrs next-b snap body-drain-bytes))
                                    (pipe2 (make-netpipestate
-                                            st-ret (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-                                            (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                                            (del (netpipestate-tx-queues pipe) conn-id)
-                                            (netpipestate-read-permits pipe)
-                                            (put rmap op-id rs2) (netpipestate-op-stages pipe)
-                                            (netpipestate-next-ticket-id pipe))))
+                                            st-ret (netpipestate-dns-cache pipe-ret) (netpipestate-dns-rates pipe-ret)
+                                            (netpipestate-tuple-tables pipe-ret) (netpipestate-ifcs pipe-ret)
+                                            (netpipestate-tx-queues pipe-ret)
+                                            (netpipestate-read-permits pipe-ret)
+                                            (put rmap op-id rs2) (netpipestate-op-stages pipe-ret)
+                                            (netpipestate-next-ticket-id pipe-ret))))
                               (pipe-ok pipe2 (if (fx= step 1) "follow_same_origin" "follow_cross_origin")
                                        (cs/oprecord-milestone op-d) 0 0 0)))))))))))))))))
 
