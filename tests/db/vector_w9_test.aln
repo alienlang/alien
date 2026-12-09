@@ -118,7 +118,10 @@
          (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 20000 10 32) 2) "plan 20% -> native skip HNSW"))
          (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 30000 10 32) 2) "plan 30% -> native skip HNSW"))
          (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 35000 10 32) 3) "plan 35% -> fast HNSW beam"))
-         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 32) 3) "plan 50% -> fast HNSW beam")))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 32) 3) "plan 50% -> fast HNSW beam"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 (fxshl 1 58)) 1) "plan huge ef 2^58 -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 (fxshl 1 59)) 1) "plan huge ef 2^59 -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 (fx- (fxshl 1 60) 1)) 1) "plan huge ef 2^60-1 -> pre-filter SIMD")))
     0))
 
 ;; Test 2: Filtered HNSW Recall@10 at 1%, 5%, 20%, 50% selectivity + tombstones + skewed fallback.
@@ -155,6 +158,17 @@
          (_ (assert-true (not (f64< r5-ad 0.999)) "5% selectivity adaptive must be 100% recall"))
          (_ (assert-true (not (f64< r20-ad 0.98)) "20% selectivity native skip HNSW must be >= 98% recall"))
          (_ (assert-true (not (f64< r50-ad 0.95)) "50% selectivity broad adaptive beam must be >= 95% recall"))
+         ;; Huge ef (2^59, 2^60-1) must not overflow 61-bit fixnum math in bitmap or adaptive search.
+         (bp50 (vec/hnsw-bitmap-from-pred n p50))
+         (r50-bm-huge (avg-recall-metric 0 data qs k p50
+                        (lambda ((q f32-vec)) (vec/hnsw-search-filtered-bitmap ix q k (fxshl 1 59) (car bp50) (cdr bp50))) 0 0 0))
+         (r50-ad-huge (avg-recall-metric 0 data qs k p50
+                        (lambda ((q f32-vec)) (vec/hnsw-search-filtered-adaptive ix q k (fx- (fxshl 1 60) 1) p50)) 0 0 0))
+         (_ (assert-true (not (f64< r50-bm-huge 0.999)) "50% bitmap huge ef=2^59 must select exact pre-filter (100% recall)"))
+         (_ (assert-true (not (f64< r50-ad-huge 0.999)) "50% adaptive huge ef=2^60-1 must stay exact (100% recall)"))
+         (r50-pf-huge (avg-recall-metric 0 data qs k p50
+                        (lambda ((q f32-vec)) (vec/hnsw-search-filtered ix q k (fxshl 1 59) p50)) 0 0 0))
+         (_ (assert-true (not (f64< r50-pf-huge 0.95)) "50% 4x-beam huge ef=2^59 must not overflow (>= 95% recall)"))
          ;; Tombstone check across regimes 1, 2, 3
          (ix-del (vec/hnsw-delete (vec/hnsw-delete ix 0) 20))
          (res-del1 (vec/hnsw-search-filtered-adaptive ix-del (vec-ref data 0) 5 ef p1))

@@ -12,6 +12,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -19,11 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #if defined(__linux__) && !defined(__APPLE__)
 #include <pthread.h>
-#include <unistd.h>
 #endif
 
 #if defined(__APPLE__)
@@ -95,7 +97,13 @@ static int parse_status_kb(const char *buf, const char *key, uint64_t *out) {
             while (*p == ' ' || *p == '\t') p++;
             if (*p < '0' || *p > '9') return 0;
             uint64_t kb = 0u;
-            while (*p >= '0' && *p <= '9') { kb = kb * 10u + (uint64_t)(*p - '0'); p++; }
+            while (*p >= '0' && *p <= '9') {
+                uint64_t d = (uint64_t)(*p - '0');
+                if (kb > (UINT64_MAX - d) / 10u) return 0;
+                kb = kb * 10u + d;
+                p++;
+            }
+            if (kb > UINT64_MAX / 1024ull) return 0;
             *out = kb * 1024ull;
             return 1;
         }
@@ -237,8 +245,16 @@ static paging_snap snap_paging(void) {
 }
 
 static uint32_t read_pkg_p_cap(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0u;
+#ifdef O_CLOEXEC
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+#endif
+    if (fd < 0) return 0u;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 0u; }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return 0u; }
     uint8_t b[4] = {0u, 0u, 0u, 0u};
     int ok = (fseek(f, 640L + 72L, SEEK_SET) == 0 && fread(b, 1u, 4u, f) == 4u);
     fclose(f);
@@ -457,8 +473,6 @@ static int run_measured(const bench_cfg *c) {
     opts.disable_thread_pinning = c->disable_pinning ? 1u : 0u;
     opts.disable_avail_check = is_physical_ios() ? 0u : 1u;
 
-    uint32_t p_cap = read_pkg_p_cap(c->model_path);
-    int32_t prefill_chunks = (p_cap > 0u) ? (int32_t)(((uint32_t)c->n_prompt + p_cap - 1u) / p_cap) : 1;
     ampk_model *m = NULL;
     ampk_err err = {0, NULL};
     int warm = (strcmp(c->mode, "warm") == 0);
@@ -468,40 +482,37 @@ static int run_measured(const bench_cfg *c) {
 
 #if defined(__linux__) && !defined(__APPLE__)
     anon_sampler smpl;
+    int smpl_active = 1;
     anon_sampler_start(&smpl);
 #endif
     paging_snap pg_open = snap_paging();
     uint64_t t_open_start = mono_ns();
     if (ampk_open_path(c->model_path, &opts, &m, &err) != AMPK_OK) {
-#if defined(__linux__) && !defined(__APPLE__)
-        uint64_t dp = 0u; int dok = 0; anon_sampler_stop(&smpl, &dp, &dok);
-#endif
         fprintf(stderr, "[FAIL] ampk_bench_driver open: %s\n", err.message ? err.message : "unknown");
-        return 1;
+        goto fail;
     }
     uint64_t t_open_end = mono_ns();
+    uint32_t p_cap = read_pkg_p_cap(c->model_path);
+    int32_t prefill_chunks =
+        (p_cap > 0u) ? (int32_t)(((uint64_t)c->n_prompt + (uint64_t)p_cap - 1ull) / (uint64_t)p_cap) : 1;
 
     int reset_verified = 0;
     if (warm) {
         reset_verified = verify_warm_reset(m, c, &samp);
         if (!reset_verified) {
-#if defined(__linux__) && !defined(__APPLE__)
-            uint64_t dp = 0u; int dok = 0; anon_sampler_stop(&smpl, &dp, &dok);
-#endif
             fprintf(stderr, "[FAIL] warm-trial reset parity failed\n");
-            ampk_close(m);
-            return 1;
+            goto fail;
         }
     }
 
     paging_snap pg0 = warm ? snap_paging() : pg_open;
     uint64_t t_pre_start = mono_ns();
     uint64_t t_ttft_start = warm ? t_pre_start : t_open_start;
-    if (ampk_prefill(m, c->prompt, c->n_prompt, &err) != AMPK_OK) { ampk_close(m); return 1; }
+    if (ampk_prefill(m, c->prompt, c->n_prompt, &err) != AMPK_OK) goto fail;
     uint64_t t_pre_end = mono_ns();
     paging_snap pg_pre = snap_paging();
     int32_t tok0 = -1;
-    if (ampk_sample(m, &samp, &tok0, &err) != AMPK_OK) { ampk_close(m); return 1; }
+    if (ampk_sample(m, &samp, &tok0, &err) != AMPK_OK) goto fail;
     int32_t del0 = deliver_token_cb(c, 0, tok0, delivered);
     uint64_t t_ttft_end = mono_ns();
     paging_snap pg1 = snap_paging();
@@ -511,10 +522,7 @@ static int run_measured(const bench_cfg *c) {
     uint64_t t_br_start = t_ttft_end;
     appended[0] = del0;
     int32_t tok1 = -1;
-    if (ampk_append(m, appended[0], &err) != AMPK_OK || ampk_sample(m, &samp, &tok1, &err) != AMPK_OK) {
-        ampk_close(m);
-        return 1;
-    }
+    if (ampk_append(m, appended[0], &err) != AMPK_OK || ampk_sample(m, &samp, &tok1, &err) != AMPK_OK) goto fail;
     int32_t del1 = deliver_token_cb(c, 1, tok1, delivered);
     uint64_t t_br_end = mono_ns();
     paging_snap pg2 = snap_paging();
@@ -528,10 +536,7 @@ static int run_measured(const bench_cfg *c) {
         int32_t st = -1;
         appended[n_appended] = prev_del;
         if (ampk_append(m, appended[n_appended], &err) != AMPK_OK ||
-            ampk_sample(m, &samp, &st, &err) != AMPK_OK) {
-            ampk_close(m);
-            return 1;
-        }
+            ampk_sample(m, &samp, &st, &err) != AMPK_OK) goto fail;
         n_appended++;
         prev_del = deliver_token_cb(c, step, st, delivered);
         uint64_t pe = mono_ns();
@@ -547,6 +552,7 @@ static int run_measured(const bench_cfg *c) {
     uint64_t spk = 0u;
     int sok = 0;
     anon_sampler_stop(&smpl, &spk, &sok);
+    smpl_active = 0;
     if (sok) {
         if (!ms.anon_ok || spk > ms.rss_anon_swap) ms.rss_anon_swap = spk;
         ms.anon_ok = 1;
@@ -554,6 +560,7 @@ static int run_measured(const bench_cfg *c) {
     }
 #endif
     ampk_close(m);
+    m = NULL;
 
     if (dec_passes != c->gen_tokens - 2 || n_appended != c->gen_tokens - 1) return 1;
     if (c->n_fixed > 0) {
@@ -575,6 +582,13 @@ static int run_measured(const bench_cfg *c) {
     };
     emit_measured_json(c, &out);
     return 0;
+
+fail:
+#if defined(__linux__) && !defined(__APPLE__)
+    if (smpl_active) { uint64_t dp = 0u; int dok = 0; anon_sampler_stop(&smpl, &dp, &dok); }
+#endif
+    if (m) ampk_close(m);
+    return 1;
 }
 #endif
 
