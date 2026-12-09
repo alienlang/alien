@@ -72,12 +72,16 @@
   ;; Emit verified NVIDIA PTX assembly for an OLAP GirKernel targeting `arch` (e.g. 'sm_80 or 'sm_90).
   (def dw-gpu-emit-ptx ((k ir/GirKernel) (arch sym)) -> (res/Result str s/DwErr)
     (let ((vr (gv/verify-kernel k)))
-      (if (eq (car vr) 'err)
-        (res/Err (s/DwErrInvalidArg (cat "dw-gpu-emit-ptx verify failed: " (str (cdr vr)))))
-        (let ((er (ptx/emit-ptx k arch)))
-          (if (eq (car er) 'err)
-            (res/Err (s/DwErrInvalidArg (cat "dw-gpu-emit-ptx emit failed: " (str (cdr er)))))
-            (res/Ok (str (cdr er))))))))
+      (cond
+        ((eq (car vr) 'err)
+         (res/Err (s/DwErrInvalidArg (cat "dw-gpu-emit-ptx verify failed: " (str (cdr vr))))))
+        ((not (ir/girkernel-checked k))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-emit-ptx requires a :checked t kernel")))
+        (t
+         (let ((er (ptx/emit-ptx k arch)))
+           (if (eq (car er) 'err)
+             (res/Err (s/DwErrInvalidArg (cat "dw-gpu-emit-ptx emit failed: " (str (cdr er)))))
+             (res/Ok (str (cdr er)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Fused TPC-H Q6 Filter + Exact f64 Revenue Dot-Product Kernel
@@ -118,7 +122,7 @@
                 (qty_hi i32)
                 (d_lo f64)
                 (d_hi f64))
-              '(:block (256 1 1) :smem ((sdata f64 256)))
+              '(:block (256 1 1) :smem ((sdata f64 256)) :checked t)
               body))))
 
   ;; ---------------------------------------------------------------------------
@@ -183,7 +187,7 @@
                 (out_cnt (slice i64 global mut))
                 (n i64)
                 (sd_hi i32))
-              '(:block (256 1 1) :smem ((srev f64 256) (scnt i64 256)))
+              '(:block (256 1 1) :smem ((srev f64 256) (scnt i64 256)) :checked t)
               body))))
 
   ;; ---------------------------------------------------------------------------
@@ -199,7 +203,7 @@
           (out (slice f32 global mut))
           (n i64)
           (n_groups i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -240,7 +244,7 @@
                 (out (slice f64 global mut))
                 (n i64)
                 (dim_n i64))
-              '(:block (256 1 1) :smem ((sdata f64 256)))
+              '(:block (256 1 1) :smem ((sdata f64 256)) :checked t)
               body))))
 
   ;; ---------------------------------------------------------------------------
@@ -261,7 +265,7 @@
           (disc (slice f64 global mut))
           (fv (slice f32 global mut))
           (n i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -299,7 +303,7 @@
           (fv (slice f32 global mut))
           (n i64)
           (row_offset i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -324,31 +328,37 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Synthesize & verify GPU open-addressing hash-join probe + f64 revenue aggregation kernel.
-  ;; Uses power-of-2 mask `ht_mask`, empty-key sentinel `-1`, and bounded linear probe (<= 64 steps).
+  ;; Uses power-of-2 mask `ht_mask >= 0`, Murmur3 fmix32 avalanche, empty-key sentinel `-1`, and full-table linear probe.
   (def dw-gpu-hash-join-agg-kernel () -> (res/Result ir/GirKernel s/DwErr)
     (let* ((tree (make-smem-fold 'sdata 128))
            (finish (append (list '(shared-put! sdata tid acc) '(sync-threads))
                            (append tree (list '(if (= tid 0) (put! out bid (shared-at sdata 0)))))))
            (probe-loop
-             '(while (< i n)
-                (let ((k i32 (at fact_fk i)))
-                  (if (!= k -1)
-                    (let* ((h0 i64 (* (cast i64 k) (cast i64 1640531527)))
-                           (slot i64 (bit-and h0 ht_mask))
-                           (steps i32 0)
-                           (done i32 0))
-                      (while (and (= done 0) (< steps 64))
-                        (let ((hk i32 (at ht_keys slot)))
-                          (if (= hk k)
-                            (progn
-                              (set! acc (+ acc (* (* (at fact_ep i) (- 1.0 (at fact_disc i))) (at ht_mult slot))))
-                              (set! done 1))
-                            (if (= hk -1)
-                              (set! done 1)
+             '(if (>= ht_mask (cast i64 0))
+                (while (< i n)
+                  (let ((k i32 (at fact_fk i)))
+                    (if (!= k -1)
+                      (let* ((u0 u32 (cast u32 k))
+                             (u1 u32 (bit-xor u0 (shr u0 (cast u32 16))))
+                             (u2 u32 (* u1 (cast u32 -2048144789)))
+                             (u3 u32 (bit-xor u2 (shr u2 (cast u32 13))))
+                             (u4 u32 (* u3 (cast u32 -1028477387)))
+                             (u5 u32 (bit-xor u4 (shr u4 (cast u32 16))))
+                             (slot i64 (bit-and (cast i64 u5) ht_mask))
+                             (steps i64 (cast i64 0))
+                             (done i32 0))
+                        (while (and (= done 0) (<= steps ht_mask))
+                          (let ((hk i32 (at ht_keys slot)))
+                            (if (= hk k)
                               (progn
-                                (set! slot (bit-and (+ slot (cast i64 1)) ht_mask))
-                                (set! steps (+ steps 1))))))))))
-                (set! i (+ i stride))))
+                                (set! acc (+ acc (* (* (at fact_ep i) (- 1.0 (at fact_disc i))) (at ht_mult slot))))
+                                (set! done 1))
+                              (if (= hk -1)
+                                (set! done 1)
+                                (progn
+                                  (set! slot (bit-and (+ slot (cast i64 1)) ht_mask))
+                                  (set! steps (+ steps (cast i64 1)))))))))))
+                  (set! i (+ i stride)))))
            (body (cons 'let*
                        (cons '((tid i32 (tid-x))
                                (bid i64 (cast i64 (bid-x)))
@@ -366,7 +376,7 @@
                 (out (slice f64 global mut))
                 (n i64)
                 (ht_mask i64))
-              '(:block (256 1 1) :smem ((sdata f64 256)))
+              '(:block (256 1 1) :smem ((sdata f64 256)) :checked t)
               body))))
 
   ;; ---------------------------------------------------------------------------
@@ -384,7 +394,7 @@
           (shift i32)
           (lo_val i32)
           (hi_val i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stripe_off i64 (* (bit-and bid (cast i64 63)) (cast i64 256)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
@@ -410,7 +420,7 @@
           (lo_val i32)
           (hi_val i32)
           (max_out i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -446,7 +456,7 @@
           (d_hi i32)
           (q_hi i32)
           (max_rows i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -524,7 +534,8 @@
                 (out_grad (slice f32 global mut))
                 (n i64))
               '(:block (256 1 1)
-                :smem ((sg0 f32 256) (sg1 f32 256) (sg2 f32 256) (sg3 f32 256) (sloss f32 256)))
+                :smem ((sg0 f32 256) (sg1 f32 256) (sg2 f32 256) (sg3 f32 256) (sloss f32 256))
+                :checked t)
               body))))
 
   ;; ---------------------------------------------------------------------------
@@ -538,7 +549,7 @@
          ((keys (slice i64 global))
           (out_hist (slice i32 global mut))
           (n i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -574,7 +585,7 @@
           (n i64)
           (thresh f64)
           (max_out i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -606,7 +617,8 @@
                   (append (make-hs-step 'sa 'sb 64)
                           (make-hs-step 'sb 'sa 128)))))))))
            (tail (list '(if (< gi n) (put! out_scan gi (shared-at sa tid)))
-                       '(if (= tid 255) (put! block_sums bid (shared-at sa 255)))))
+                       '(if (and (= tid 255) (< (* bid (cast i64 256)) n))
+                          (put! block_sums bid (shared-at sa 255)))))
            (body (cons 'let*
                        (cons '((tid i32 (tid-x))
                                (bid i64 (cast i64 (bid-x)))
@@ -621,7 +633,8 @@
                 (block_sums (slice f64 global mut))
                 (n i64))
               '(:block (256 1 1)
-                :smem ((sa f64 256) (sb f64 256)))
+                :smem ((sa f64 256) (sb f64 256))
+                :checked t)
               body))))
 
   ;; Kernel 15: GPU Branchless ChunkStrDict LUT Filter + Histogram (ClickBench Q20/Q21 on A100!).
@@ -634,7 +647,7 @@
           (out_hist (slice i32 global mut))
           (n i64)
           (dict_len i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -657,7 +670,7 @@
           (p (slice f32 global))
           (out_grad (slice f32 global mut))
           (n i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x))))
@@ -731,13 +744,15 @@
   ;; ===========================================================================
 
   ;; Kernel 17: GPU Bit-Packed i32 Decompressor (`ALNDW1`/Parquet bit-pack -> HBM2e i32 vector)
-  ;; Unpacks `bit_w`-bit integers (`1 <= bit_w <= 16`, power-of-two `per_word = 32 / bit_w`) + `base_val`.
+  ;; Unpacks `bit_w`-bit integers (`1 <= bit_w <= 32`, handling 32-bit word straddling) + `base_val`.
   (def dw-gpu-bitunpack-i32-kernel () -> (res/Result ir/GirKernel s/DwErr)
     (compile-verify-gir
       '(def-kernel dw_gpu_bitunpack_i32
          ((packed (slice i32 global)) (out_vals (slice i32 global mut))
           (n i64) (bit_w i32) (mask_w i32) (base_val i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
+         (if (or (< bit_w 1) (> bit_w 32))
+           (return))
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (bw i64 (cast i64 bit_w))
@@ -746,8 +761,13 @@
              (let* ((bpos i64 (* i bw))
                     (widx i64 (shr bpos (cast i64 5)))
                     (boff i32 (cast i32 (bit-and bpos (cast i64 31))))
-                    (w0 i32 (at packed widx))
-                    (v0 i32 (bit-and (shr w0 boff) mask_w)))
+                    (w0 u32 (cast u32 (at packed widx)))
+                    (lo u32 (shr w0 (cast u32 boff)))
+                    (raw u32 (if (> (+ boff bit_w) 32)
+                               (bit-or lo (shl (cast u32 (at packed (+ widx (cast i64 1))))
+                                               (cast u32 (- 32 boff))))
+                               lo))
+                    (v0 i32 (bit-and (cast i32 raw) mask_w)))
                (put! out_vals i (+ base_val v0)))
              (set! i (+ i stride)))))))
 
@@ -757,7 +777,7 @@
       '(def-kernel dw_gpu_gather_f64
          ((src (slice f64 global)) (idxs (slice i32 global)) (out_vals (slice f64 global mut))
           (n_idx i64) (s_lim i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -778,7 +798,7 @@
           (ht_a (slice i32 global)) (ht_b (slice i32 global))
           (out_sum (slice f32 global mut)) (out_cnt (slice i32 global mut))
           (n i64) (a_cap i64) (b_cap i64) (d_lo i32) (d_hi i32) (n_grps i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -812,7 +832,8 @@
                 (dim_flag (slice i32 global)) (out_num (slice f64 global mut)) (out_den (slice f64 global mut))
                 (n i64) (dim_cap i64) (d_lo i32) (d_hi i32))
               '(:block (256 1 1)
-                :smem ((s_num f64 256) (s_den f64 256)))
+                :smem ((s_num f64 256) (s_den f64 256))
+                :checked t)
               (append
                 (list 'let*
                       (list '(tid i32 (tid-x))
@@ -849,7 +870,7 @@
          ((fk (slice i32 global)) (bs_words (slice i32 global))
           (out_idx (slice i32 global mut)) (out_cnt (slice i32 global mut))
           (n i64) (bs_cap i64) (max_out i64) (is_anti i32))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
@@ -863,9 +884,10 @@
                                  (if (!= (bit-and (shr w0 bi) 1) 0) 1 0))
                                0))
                     (keep i32 (if (= is_anti 0) hit (- 1 hit))))
-               (if (!= keep 0)
+               (if (and (!= keep 0) (>= i (cast i64 0)) (<= i (cast i64 2147483647)))
                  (let ((slot i64 (cast i64 (atomic-add out_cnt (cast i64 0) 1))))
-                   (if (< slot max_out) (put! out_idx slot (cast i32 i))))))
+                   (if (and (>= slot (cast i64 0)) (< slot max_out))
+                     (put! out_idx slot (cast i32 i))))))
              (set! i (+ i stride)))))))
 
   ;; Kernel 22: GPU Zero-Copy OLAP -> ml Feature-Store Z-Score Normalization & Label Packing (DDP Ready!)
@@ -877,7 +899,7 @@
          ((ship (slice i32 global)) (qty (slice i32 global)) (ep (slice f64 global)) (disc (slice f64 global)) (tax (slice f32 global))
           (stats (slice f32 global)) (x_out (slice f32 global mut)) (y_out (slice f32 global mut)) (out_cnt (slice i32 global mut))
           (n i64) (d_lo i32) (max_out i64))
-         (:block (256 1 1))
+         (:block (256 1 1) :checked t)
          (let* ((bid i64 (cast i64 (bid-x)))
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (m0 f32 (at stats (cast i64 0))) (s0 f32 (at stats (cast i64 1)))
@@ -888,7 +910,7 @@
            (while (< i n)
              (if (>= (at ship i) d_lo)
                (let ((slot i64 (cast i64 (atomic-add out_cnt (cast i64 0) 1))))
-                 (if (< slot max_out)
+                 (if (and (>= slot (cast i64 0)) (< slot max_out))
                    (let* ((q f32 (cast f32 (at qty i)))
                           (e f32 (cast f32 (at ep i)))
                           (d f32 (cast f32 (at disc i)))

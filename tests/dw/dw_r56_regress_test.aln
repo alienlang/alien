@@ -8,6 +8,11 @@
 (import dw.exec_scan :as es)
 (import dw.ref_eval :as re)
 (import dw.aql :as aql)
+(import dw.aql_exec_agg :as av)
+(import dw.aql_exec_semi :as sj)
+(import dw.aql_exec_util :as au)
+(import dw.aql_exec_vec :as vec)
+(import dw.sql_render :as sr)
 
 ;; ---------------------------------------------------------------------------
 ;; Vectorized scan vs row oracle
@@ -320,8 +325,149 @@
                "(query :from t :select (id) :order ((asc nonexistent_col)))"
                "ERR corrupt:")))
 
+;; OFFSET without LIMIT must preserve offset (both ordered and unordered); negative LIMIT/OFFSET must fail closed.
+(def offset-and-neg-limit () -> bool
+  (let ((r-nlim (aql/dw-aql-parse-plan (tables) "(query :from t :select (id) :limit -1)"))
+        (r-noff (aql/dw-aql-parse-plan (tables) "(query :from t :select (id) :offset -2)")))
+    (and (expect "ordered OFFSET without LIMIT"
+                 "(query :from t :select (id) :order ((asc id)) :offset 4)"
+                 "[4][5]")
+         (expect "unordered OFFSET without LIMIT"
+                 "(query :from t :select (id) :offset 5)"
+                 "[-1152921504606846975]")
+         (match r-nlim ((res/Err (s/DwErrInvalidArg _)) t) (_ (error "negative :limit not rejected")))
+         (match r-noff ((res/Err (s/DwErrInvalidArg _)) t) (_ (error "negative :offset not rejected"))))))
+
+;; Fallible projection (division by zero on discarded group) must fail identically in ref_eval and vec_eval,
+;; and dw-simple-col-proj-p must reject both non-column expressions and out-of-bounds ExprCol ordinals.
+(def topn-fallible-proj () -> bool
+  (let* ((sc (match (s/dw-make-schema "gdiv"
+                      (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "k" (s/DwI64) nil)
+                              (s/make-dwcoldef "x" (s/DwI64) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "schema gdiv"))))
+         (tbl (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+                (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 0)))))
+                0))
+         (cat1 (map-put (make-map) "gdiv" tbl))
+         (scan (p/PlanScan "gdiv" (s/dw-pvec-from-list (list 0 1)) nil))
+         (agg (p/PlanHashAgg scan (s/dw-pvec-from-list (list 0))
+                             (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggSum) 1 nil "sx")))))
+         (srt (p/PlanSort agg (s/dw-pvec-from-list (list (p/make-dwsortkey 1 t nil)))))
+         (es-div (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprBin (p/BinDivChecked) (p/ExprLit (s/DwValI64 100)) (p/ExprCol 1)))))
+         (es-oob (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 9))))
+         (es-ok (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 1))))
+         (pl (p/PlanLimit (p/PlanProject srt es-div (s/dw-pvec-from-list (list "k" "q"))) 1 0))
+         (cfg (s/dw-default-config))
+         (r-ref (re/dw-ref-eval-plan cfg cat1 pl))
+         (r-vec (vec/dw-vec-eval-plan cfg cat1 pl)))
+    (and (not (au/dw-simple-col-proj-p es-div 2 0 2))
+         (not (au/dw-simple-col-proj-p es-oob 2 0 2))
+         (au/dw-simple-col-proj-p es-ok 2 0 2)
+         (res/err-p r-ref)
+         (res/err-p r-vec))))
+
+;; SQL renderer regressions: explicit aliased join cols, literal "_l.x" col, OOB col idx, ESCAPE '!',
+;; high escape byte rejection, and unlimited-with-offset dialect rendering.
+(def sql-render-regress () -> bool
+  (let* ((sc-q (match (s/dw-make-schema "q"
+                        (s/dw-pvec-from-list
+                          (list (s/make-dwcoldef "_l.x" (s/DwStrView) nil)
+                                (s/make-dwcoldef "id" (s/DwI64) nil)))
+                        (pvec-empty))
+                 ((res/Ok x) x) ((res/Err _) (error "schema q"))))
+         (tq (c/dw-table-from-stripes sc-q (pvec-empty)))
+         (catq (map-put (tables) "q" tq))
+         ;; 1. Inner join with colliding column names emits explicit aliases (_l.id AS id, _r.id AS id_1).
+         (j-sql (match (aql/dw-aql-parse-plan catq
+                         "(query :from t :join ((inner (as t t2) :on (= t.id t2.id))) :select (t.id t2.id))")
+                  ((res/Err e) (error (cat "join parse: " (s/dw-err-msg e))))
+                  ((res/Ok b)
+                   (match (sr/dw-render-query (sr/DialectPostgres) catq (aql/dwaqlbound-plan b))
+                     ((res/Err e) (error (cat "join render: " (s/dw-err-msg e))))
+                     ((res/Ok r) (sr/renderedsql-sql r))))))
+         ;; 2. Literal column named "_l.x" outside a join is quoted as "\"_l.x\"", not _l."x".
+         (lit-col-sql (match (sr/dw-render-query (sr/DialectPostgres) catq
+                               (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) nil))
+                        ((res/Err e) (error (cat "lit-col render: " (s/dw-err-msg e))))
+                        ((res/Ok r) (sr/renderedsql-sql r))))
+         ;; 3. OOB column indices in PlanScan proj, PlanHashAgg group col, and PlanProject ExprCol fail closed.
+         (oob-scan (sr/dw-render-query (sr/DialectPostgres) catq (p/PlanScan "q" (s/dw-pvec-from-list (list 9)) nil)))
+         (oob-agg (sr/dw-render-query (sr/DialectPostgres) catq
+                    (p/PlanHashAgg (p/PlanScan "q" (pvec-empty) nil) (s/dw-pvec-from-list (list 9)) (pvec-empty))))
+         (oob-proj (sr/dw-render-query (sr/DialectPostgres) catq
+                     (p/PlanProject (p/PlanScan "q" (pvec-empty) nil)
+                                    (s/dw-pvec-from-list (list (p/ExprCol 9)))
+                                    (s/dw-pvec-from-list (list "bad")))))
+         ;; 4. PredPrefix uses ESCAPE '!' on Postgres/DuckDB and bytewise GLOB on SQLite.
+         (pfx-res (match (sr/dw-render-query (sr/DialectPostgres) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredPrefix 0 "a!%_b")))
+                    ((res/Err e) (error (cat "pfx render: " (s/dw-err-msg e))))
+                    ((res/Ok r) r)))
+         (pfx-sq (match (sr/dw-render-query (sr/DialectSqlite) catq
+                          (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredPrefix 0 "a*?[b")))
+                   ((res/Err e) (error (cat "pfx sq render: " (s/dw-err-msg e))))
+                   ((res/Ok r) r)))
+         ;; 5. PredLike rejects escape bytes > 127; no-escape on Postgres emits ESCAPE ''.
+         (hi-esc (sr/dw-render-query (sr/DialectPostgres) catq
+                   (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a%" 200))))
+         (like-pg (match (sr/dw-render-query (sr/DialectPostgres) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a\\b%" -1)))
+                    ((res/Err e) (error (cat "like pg render: " (s/dw-err-msg e))))
+                    ((res/Ok r) (sr/renderedsql-sql r))))
+         (like-sq (match (sr/dw-render-query (sr/DialectSqlite) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a\\b%" -1)))
+                    ((res/Err e) (error (cat "like sq render: " (s/dw-err-msg e))))
+                    ((res/Ok r) (sr/renderedsql-sql r))))
+         ;; 6. OFFSET without LIMIT renders LIMIT ALL OFFSET N (Postgres/DuckDB) and LIMIT -1 OFFSET N (SQLite).
+         (off-bnd (match (aql/dw-aql-parse-plan catq "(query :from t :select (id) :order ((asc id)) :offset 2)")
+                    ((res/Err e) (error (cat "off parse: " (s/dw-err-msg e))))
+                    ((res/Ok b) b)))
+         (off-pg (match (sr/dw-render-query (sr/DialectPostgres) catq (aql/dwaqlbound-plan off-bnd))
+                   ((res/Err e) (error (cat "off pg: " (s/dw-err-msg e))))
+                   ((res/Ok r) (sr/renderedsql-sql r))))
+         (off-sq (match (sr/dw-render-query (sr/DialectSqlite) catq (aql/dwaqlbound-plan off-bnd))
+                   ((res/Err e) (error (cat "off sq: " (s/dw-err-msg e))))
+                   ((res/Ok r) (sr/renderedsql-sql r)))))
+    (and (fx>= (string-find j-sql "_l.id AS id" 0) 0)
+      (fx>= (string-find j-sql "_r.id AS id_1" 0) 0)
+      (fx< (string-find j-sql "SELECT * FROM" 0) 0)
+      (equal lit-col-sql "SELECT \"_l.x\" FROM q")
+      (match oob-scan ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (match oob-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (match oob-proj ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (fx>= (string-find (sr/renderedsql-sql pfx-res) "ESCAPE '!'" 0) 0)
+      (match (car (sr/renderedsql-params pfx-res))
+        ((s/DwValStr pv) (equal pv "a!!!%!_b%"))
+        (_ nil))
+      (fx>= (string-find (sr/renderedsql-sql pfx-sq) "GLOB ?1" 0) 0)
+      (match (car (sr/renderedsql-params pfx-sq))
+        ((s/DwValStr pv) (equal pv "a[*][?][[]b*"))
+        (_ nil))
+      (match hi-esc ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+      (fx>= (string-find like-pg "LIKE $1 ESCAPE ''" 0) 0)
+      (fx>= (string-find like-sq "LIKE ?1" 0) 0)
+      (fx< (string-find like-sq "ESCAPE ''" 0) 0)
+      (fx>= (string-find off-pg "LIMIT ALL OFFSET 2" 0) 0)
+      (fx>= (string-find off-sq "LIMIT -1 OFFSET 2" 0) 0))))
+
+;; Direct smoke checks on dw.aql_exec_agg, dw.aql_exec_semi, and dw.aql_exec_util.
+(def exec-helper-smoke () -> bool
+  (let ((fk (av/dw-match-f64-expr (p/ExprCol 2)))
+        (inl (sj/dw-semi-inline-build (tables) "c0" 1 (p/PlanScan "t" (pvec-empty) nil) (p/PlanScan "t" (pvec-empty) nil)))
+        (sl (au/dw-hash-i64-slot 42 63)))
+    (and (match fk ((av/F64Col 2) t) (_ nil))
+      (null inl)
+      (fx>= sl 0)
+      (fx<= sl 63))))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
-  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone) (join-scope))
+  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
+           (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
+           (sql-render-regress) (exec-helper-smoke))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))

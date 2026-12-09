@@ -106,13 +106,13 @@
         (and (fx>= cp 65339) (fx<= cp 65344))
         (and (fx>= cp 65371) (fx<= cp 65381))))
 
-  ;; True iff code point cp is a token character after combining-mark removal (section 7.2 step 4).
+  ;; True iff code point cp is a valid Unicode scalar token character after combining-mark removal (section 7.2 step 4).
   (def is-token-cp-p ((cp i64)) -> bool
     (cond
       ((and (fx>= cp 97) (fx<= cp 122)) t)
       ((and (fx>= cp 65) (fx<= cp 90)) t)
       ((and (fx>= cp 48) (fx<= cp 57)) t)
-      ((fx>= cp 192) (not (is-high-sep-p cp)))
+      ((and (fx>= cp 192) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343)))) (not (is-high-sep-p cp)))
       (t nil)))
 
   ;; Fold one code point under fold-v1 (section 7.2 step 3): ASCII A..Z -> a..z, Latin-1 Supplement U+00C0..U+00FF

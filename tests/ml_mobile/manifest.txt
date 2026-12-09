@@ -29,3 +29,6 @@ lib/ml_mobile/ampk_format.aln pure,format,plan,fmt
 lib/ml_mobile/ampk_check.aln pure,format,plan,fmt
 lib/ml_mobile/ampk_plan_check.aln pure,format,plan,fmt
 lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,fmt
+lib/ml_mobile/verify_quant.aln pure,fmt
+lib/ml_mobile/verify_layout.aln pure,fmt
+lib/ml_mobile/verify_plan.aln pure,fmt
