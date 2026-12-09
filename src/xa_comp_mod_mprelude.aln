@@ -2403,8 +2403,34 @@
                           (xa-be-a64-mir-dump-ev-data afn ir-list (xa-cmod-xcmdata new-cmod)) ")\n"))))
           (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
 
+;; Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+;; xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+;; `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+(def xa-dump-air-a64-fns-ev-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc fns)
+  (if (null funcs)
+    (cons acc (reverse fns))
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-ev afn fn-lbl-map data-map cmod target sv-m nhr)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
+               (entry (xa-cat5
+                        (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 (nth 2 payload))) " ")
+                        (str (nth 2 (nth 2 payload)))
+                        (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+                        (xa-dump-air-a64-insts ir-list)
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (nth 3 payload) ")\n"))))
+          (xa-dump-air-a64-fns-ev-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)
+            (cons (nth 4 payload) fns)))))))
+
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-;; `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+;; `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+;; chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 (def xa-dump-air-a64-mir-sexp-core (forms o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
@@ -2419,28 +2445,32 @@
          (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
          (sv-m (xa-be-a64-compute-sv-lbls lfuncs fn-lbl-map))
          (sh (xa-air-print-mod hmod))
-         (sl (xa-air-print-mod lmod))
-         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
-                 (xa-be-a64-user-nhr-fns lfuncs cmod0b) (cons "(\n" nil)))
+         (er (xa-dump-air-a64-fns-ev-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
+               (xa-be-a64-user-nhr-fns lfuncs cmod0b) nil nil))
+         (sl (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (cdr er) (xa-air-mod-attrs lmod))))
          (mode-str (if o2 "\"a64-o2\"" "\"a64\"")))
-    (xa-cat5
-      (xa-cat5 "(" (xa-be-a64-mir-dump-root) " " mode-str (cat "\n" sh))
-      "\n"
-      sl
-      "\n"
-      (cat smir ")\n"))))
+    (cons (xa-cat5 "(" (xa-be-a64-mir-dump-root) " " mode-str "\n")
+      (cons sh (cons "\n" (cons sl (cons "\n(\n" (reverse (cons "))\n" (car er))))))))))
+
+;; Write the dump text chunks `chunks` to `out-path` in order.
+(def xa-dump-air-a64-write (out-path chunks) (!fs-rw !io !try)
+  (let ((_w (write-file out-path "")))
+    (xa-dump-air-a64-append out-path chunks)))
+
+;; Append each chunk of `chunks` to `out-path`, returning "OK".
+(def xa-dump-air-a64-append (out-path chunks) (!fs-rw !io !try)
+  (if (null chunks)
+    "OK"
+    (let ((_a (append-file out-path (car chunks))))
+      (xa-dump-air-a64-append out-path (cdr chunks)))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 (def xa-dump-air-a64-mir-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-a64-mir-sexp-core forms nil))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core forms nil)))
 
 ;; Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 (def xa-dump-air-a64-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-a64-mir-sexp-core forms t))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core forms t)))
 
 ;; Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
 (def xa-dump-air-a64-s-lbls (routines m)

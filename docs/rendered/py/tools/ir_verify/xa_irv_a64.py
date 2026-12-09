@@ -4338,6 +4338,9 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
         return (None, "malformed xa-air-a64-mir-dump root form", 0, 0, 0)
     elif ((nth(2, form) is None) and (nth(3, form) is None) and (nth(4, form) is None)):
         return (None, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0)
+    elif (al_equal(nth(1, xav_mir_dump_root_of(form, "a64")), 1) and
+        (not al_truthy(xav_a64_csp_legacy_p(rt_tbls)))):
+        return (None, "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)", 0, 0, 0)
     elif (not (xav_mir_dump_form_ev_err(form, "a64") is None)):
         return (None, ("[" + nth(1, form) + " A64-MIR] " + str(xav_mir_dump_form_ev_err(form, "a64"))), 0, 0, 0)
     else:
@@ -4383,7 +4386,7 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
     (lambda acc, c: (map_put(acc, head(c), tail(c)) if pairp(tail(c)) else acc)),
     {},
     cfgs
-), 0, 0, lmod)
+), 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls))
                     if (not al_truthy(ok_m)):
                         return (None, ("[" + mode + " A64-MIR] " + msg_m), al_wrap((nf_h + nf_l)), mf, mi)
                     else:

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 275 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 276 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4511,14 +4511,26 @@ template <typename A = AlVal>
   }
 }
 
-/// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-/// `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+/// True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+/// descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+[[nodiscard]] AlVal xa_air_ra_tgt_cold_calls_p(auto target) {
+  const auto nm = xa_air_ra_tgt_name(al_narrow<std::vector<AlVal>>(target));
+  return al_or(
+    (al_equal(nm, "x86-64") &&
+      xa_air_ra_tgt_is_pinned_p(al_narrow<std::vector<AlVal>>(target), "r12")),
+    [&]() -> AlVal {
+      return al_equal(nm, "aarch64");
+    }
+  );
+}
+
+/// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// handler, catch or arena region.
 [[nodiscard]] AlVal xa_air_ra_xc_mark_exit_calls(auto air_fn, auto target) {
   const auto blocks = xa_air_fn_blocks(air_fn);
   const auto n = (al_is_vec(blocks) ? al_len(blocks) : int64_t{0});
-  if ((n < int64_t{2}) ||
-    (!(al_equal(xa_air_ra_tgt_name(al_narrow<std::vector<AlVal>>(target)), "x86-64"))) ||
-    (!(xa_air_ra_tgt_is_pinned_p(al_narrow<std::vector<AlVal>>(target), "r12")))) {
+  if ((n < int64_t{2}) || (!al_truthy(xa_air_ra_tgt_cold_calls_p(target)))) {
     return air_fn;
   } else {
     const auto bi = xa_air_ra_xc_blocks(

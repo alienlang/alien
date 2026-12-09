@@ -1770,14 +1770,14 @@
       (xa-air-ra-ld-groups (xa-air-ra-sort-car hl) posv (xa-air-ra-liv-preds-pv blks n) n (i64-vec-make (fx* 2 n) 0)))))
 
 ;;; ----------------------------------------------------------------------------
-;;; 3c. Loop-Exit Calls as Cold Safepoints (x86-64 pre-allocation block hint)
+;;; 3c. Loop-Exit Calls as Cold Safepoints (x86-64 and AArch64 pre-allocation block hint)
 ;;; ----------------------------------------------------------------------------
 ;;; A raw value live through a loop and across a call on the path leaving it (a loop result used after a runtime call)
 ;;; must sit in memory at that call, and with one location per value it would take a stack slot for its whole life:
 ;;; the hot loop would reload and store it on every iteration, around its inline allocations too. Call blocks that no
-;;; loop contains but a loop reaches run at most once per invocation, so they are marked `cold`: x86-64 MIR turns their
-;;; calls into cold safepoints (xa-be-x64-mir-cold-call), the RA save plan stores and reloads the live caller-saved
-;;; registers around each such call, and the loop keeps its values in registers. Only a block that every path from the
+;;; loop contains but a loop reaches run at most once per invocation, so they are marked `cold`: x86-64 and AArch64 MIR
+;;; turn their calls into cold safepoints (xa-be-x64-mir-cold-call, xa-be-a64-mir-cold-call), the RA save plan stores and
+;;; reloads the live caller-saved registers around each such call, and the loop keeps its values in registers. Only a block that every path from the
 ;;; entry reaches through a loop, and that reads a raw value from outside the exit region after its first call, gains:
 ;;; a block a path reaches around the loop also runs on that path, a value computed after the loop would just trade a
 ;;; callee-saved register for the save traffic, and a `val` already has callee-saved root registers. That traffic grows
@@ -2001,12 +2001,19 @@
                 blk)
               acc)))))
 
-;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-;; `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+;; True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+;; descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+(def xa-air-ra-tgt-cold-calls-p (target)
+  (let ((nm (xa-air-ra-tgt-name target)))
+    (or (and (equal nm "x86-64") (xa-air-ra-tgt-is-pinned-p target "r12")) (equal nm "aarch64"))))
+
+;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+;; (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+;; handler, catch or arena region.
 (def xa-air-ra-xc-mark-exit-calls (air-fn target)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (n (if (vecp blocks) (vec-len blocks) 0)))
-    (if (or (fx< n 2) (not (equal (xa-air-ra-tgt-name target) "x86-64")) (not (xa-air-ra-tgt-is-pinned-p target "r12")))
+    (if (or (fx< n 2) (not (xa-air-ra-tgt-cold-calls-p target)))
       air-fn
       (let* ((bi (xa-air-ra-xc-blocks blocks 0 n (xa-air-ra-bridge-blk-map-loop blocks 0 n (map)) nil nil nil))
              (pd (if (vec-ref bi 2) nil (xa-air-ra-xc-preds (vec-ref bi 0) 0 n (map) (map))))

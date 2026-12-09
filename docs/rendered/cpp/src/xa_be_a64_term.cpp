@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 117 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -476,6 +476,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts_fuse(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st, auto ins, auto op0, auto c0);
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st);
 [[nodiscard]] AlVal xa_be_a64_try_rotate(auto insts, auto i, auto n, auto air_fn, auto ctx, auto st);
+[[nodiscard]] AlVal xa_be_a64_ev_mark(auto ctx, auto k, auto st);
 [[nodiscard]] AlVal xa_be_a64_block_label(auto labels, auto bid);
 [[nodiscard]] AlVal xa_be_a64_chk_one_inst_g2(auto ins, auto idx, auto errs, auto op);
 [[nodiscard]] AlVal xa_be_a64_chk_v_arr_p(auto op, auto arr);
@@ -3991,7 +3992,8 @@ inline std::string al_string_downcase(std::string s) {
 /// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 /// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
-[[nodiscard]] AlVal xa_be_a64_lower_blk_insts_op(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st, auto ins, auto op0, auto c0) {
+[[nodiscard]] AlVal xa_be_a64_lower_blk_insts_op(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st0, auto ins, auto op0, auto c0) {
+  const auto st = xa_be_a64_ev_mark(ctx, i, st0);
   const auto rot = al_if(((c0 == int64_t{108}) && (al_len(op0) > int64_t{2}) && (al_at_c<2>(op0) == int64_t{115})), [&]() { return xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st); }, [&]() { return nullptr; });
   if (al_is_null(rot)) {
     return xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0);
@@ -4450,7 +4452,10 @@ inline std::string al_string_downcase(std::string s) {
     const auto ivinfo = xa_air_ra_res_ivinfo(al_at_c<5>(ctx));
     const auto bsh = al_get(xa_air_ra_ivinfo_blk_spans(ivinfo), bid);
     const auto bstart = al_if(al_is_null(bsh), [&]() { return int64_t{0}; }, [&]() { return al_head(bsh); });
-    const auto st0 = xa_be_a64_emit(al_list(al_sym("lbl"), blbl), st);
+    const auto st0 = xa_be_a64_emit(
+      al_list(al_sym("lbl"), blbl),
+      xa_be_a64_ev_mark(ctx, al_fx_sub(int64_t{-1}, bid), st)
+    );
     const auto jmap = al_if((al_len(ctx) > int64_t{11}), [&]() { return al_at_c<11>(ctx); }, [&]() { return nullptr; });
     const auto jlbl = al_if(al_is_null(jmap), [&]() { return nullptr; }, [&]() { return al_get(jmap, bid); });
     const auto st0a = al_if(al_is_null(jlbl), [&]() { return st0; }, [&]() { return xa_be_a64_emit(al_list(al_sym("lbl"), jlbl), st0); });
@@ -4503,7 +4508,11 @@ inline std::string al_string_downcase(std::string s) {
         return ni;
       }
     }();
-    const auto st2 = xa_be_a64_lower_blk_insts(insts, int64_t{0}, emit_n, bstart, air_fn, ctx, st1);
+    const auto st2 = xa_be_a64_ev_mark(
+      ctx,
+      ni,
+      xa_be_a64_lower_blk_insts(insts, int64_t{0}, emit_n, bstart, air_fn, ctx, st1)
+    );
     const auto st3 = [&]() -> AlVal {
       if (al_is_pair(bfus)) {
         const auto fk = al_head(bfus);
@@ -4540,6 +4549,18 @@ inline std::string al_string_downcase(std::string s) {
       }
     }();
     return xa_be_a64_lower_blks_loop(al_tail(ord), air_fn, ctx, st3);
+  }
+}
+
+/// `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+/// dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+/// `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+[[nodiscard]] AlVal xa_be_a64_ev_mark(auto ctx, auto k, auto st) {
+  if ((al_len(ctx) > int64_t{15}) && (!al_is_null(al_at_c<15>(ctx)))) {
+    const auto m = al_list(al_sym("air-mark"), k);
+    return al_cons(al_cons(m, al_head(st)), al_cons(al_cons(m, al_head(al_tail(st))), al_tail(al_tail(st))));
+  } else {
+    return st;
   }
 }
 

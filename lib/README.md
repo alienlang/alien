@@ -2738,11 +2738,15 @@ Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numeri
 
 ### `ml_mobile`
 
-Opt-in pure modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (`--caps none --strict-types`), separate from the `ml.*` extension, whose `ml.num` and `ml.bin_codec` they import:
+15 opt-in modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (13 pure `--caps none --strict-types` modules plus `gguf_pack_io` (`!fs,!fs-ro`) and `rt` (`!ffi`)), separate from the `ml.*` extension:
 
-- [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln): the normative reference of the CPU numerics contract (binary16 conversions, the `max`, `min` and `relu` signed-zero rules, `A8_32` activation quantization, `Q8_0` and `Q4_0` block dot products, the eight-partial `f32` dot product). Every binary32 operation is the binary64 operation narrowed once, and the C11 executor tiers in `ext/ml_mobile/` must match it bit for bit.
+- References (3): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout-1 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler).
+- AMPK container & plan validators (5): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln).
+- Streaming GGUF packer & planner (3): [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer).
+- Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).
+- Native FFI bindings (1): [`ml_mobile.rt`](ml_mobile/rt.aln) (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`).
 
-Run `make test-ml-mobile` for the strict compiles, the bit-exact kernel vectors and the build audits.
+Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer suites, build audits, and Lean 4 verification gate.
 
 ### `brotli` and `inflate_stream`
 

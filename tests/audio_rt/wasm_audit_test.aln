@@ -311,7 +311,31 @@
          ;; 34. Shared-mode partial-overlap load straddling HDR-PROD-OFF (`i32.const 0; i32.load16_u align=0 off=sbase+127; drop`)
          (m-sh-ov (patch-func-body bs 20
                     (strbuf-to-str
-                      (we/sb-drop! (we/sb-i32-ld16u! (we/sb-i32-c! (strbuf-new 16) 0) 0 (fx+ sbase 127)))))))
+                      (we/sb-drop! (we/sb-i32-ld16u! (we/sb-i32-c! (strbuf-new 16) 0) 0 (fx+ sbase 127))))))
+         ;; 35. Crossfade copy-loop off-by-one (`ge_u` -> `gt_u` with count = 40 on bq8 target bank) -> exceeds region!
+         (bq-wml (wl/wasm-layout-of bq))
+         (bq-taddr (wl/wasm-region-addr bq bq-wml "bk_0_tgt"))
+         (m-xf-oob (patch-func-body bq-u 20
+                     (strbuf-to-str
+                       (we/sb-end! (we/sb-end! (we/sb-br!
+                         (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget!
+                           (we/sb-f32-st!
+                             (we/sb-f32-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget!
+                               (we/sb-br-if!
+                                 (we/sb-op! (we/sb-i32-c! (we/sb-lget!
+                                   (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 64) 0) 1) (we/WT-VOID))
+                                                (we/WT-VOID))
+                                   1) 40) (we/OP-I32-GT-U))
+                                 1)
+                               1) 2) (we/OP-I32-SHL)) 0)
+                             2 bq-taddr)
+                           1) 1) (we/OP-I32-ADD)) 1)
+                         0))))))
+         ;; 36. Crossfade history store with dropped `& 63` mask (unproven dynamic offset into `hist_bq8`)!
+         (bq-haddr (wl/wasm-region-addr bq bq-wml "hist_bq8"))
+         (m-xf-nomask (patch-func-body bq-u 20
+                        (strbuf-to-str
+                          (we/sb-f32-st! (we/sb-f32-c! (we/sb-lget! (strbuf-new 24) 0) 0) 2 bq-haddr)))))
     (and (neg-rejects p nil m-mm "decode failed")
          (neg-rejects p nil m-lane-st "unknown or disallowed opcode")
          (neg-rejects p nil m-relsimd "unknown or disallowed opcode")
@@ -327,7 +351,9 @@
          (neg-rejects p nil m-add-ro "read-only constant/metadata area")
          (neg-rejects p nil m-if-lp "unproven dynamic store")
          (neg-rejects p t m-dyn-hdr "overlaps header atomic word")
-         (neg-rejects p t m-sh-ov "overlaps header atomic word"))))
+         (neg-rejects p t m-sh-ov "overlaps header atomic word")
+         (neg-rejects bq nil m-xf-oob "exceeds target region bounds")
+         (neg-rejects bq nil m-xf-nomask "unproven dynamic offset into crossfade history region"))))
 
 ;; Minimal valid shared Lean model text for pure WasmBundle manifest tests.
 (def- mini-model () -> str
