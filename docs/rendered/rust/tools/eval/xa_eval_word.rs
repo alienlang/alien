@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 7 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -21,6 +21,30 @@ pub fn xae_b_bytes_xxh(args: Val, name: Val, mode: Val) -> Val {
     } else {
         bytes_xxh64_low(s, a, b, k)
     }
+}
+
+/// Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+pub fn xae_b_crc32_ieee_str(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "crc32-ieee-str");
+    crc32_ieee_str(head(args), head(tail(args)), nth(2, args), nth(3, args))
+}
+
+/// Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+pub fn xae_b_crc32_ieee_u8_vec(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "crc32-ieee-u8-vec");
+    crc32_ieee_u8_vec(head(args), head(tail(args)), nth(2, args), nth(3, args))
+}
+
+/// RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+pub fn xae_b_adler32_update(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "adler32-update");
+    adler32_update(head(args), head(tail(args)), nth(2, args), nth(3, args))
+}
+
+/// RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+pub fn xae_b_adler32_combine(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "adler32-combine");
+    adler32_combine(head(args), head(tail(args)), nth(2, args))
 }
 
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
@@ -53,7 +77,11 @@ pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
             sym("bits->f64"),
             sym("i64-popcnt"),
             sym("i64-ctz"),
-            sym("i64-clz")
+            sym("i64-clz"),
+            sym("crc32-ieee-str"),
+            sym("crc32-ieee-u8-vec"),
+            sym("adler32-update"),
+            sym("adler32-combine")
         ]
     )
 }
@@ -113,6 +141,14 @@ pub fn xae_dispatch_word(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_i64_ctz(arg_vals, genv)
     } else if __xar_case_k == sym("i64-clz") {
         xae_b_i64_clz(arg_vals, genv)
+    } else if __xar_case_k == sym("crc32-ieee-str") {
+        xae_b_crc32_ieee_str(arg_vals, genv)
+    } else if __xar_case_k == sym("crc32-ieee-u8-vec") {
+        xae_b_crc32_ieee_u8_vec(arg_vals, genv)
+    } else if __xar_case_k == sym("adler32-update") {
+        xae_b_adler32_update(arg_vals, genv)
+    } else if __xar_case_k == sym("adler32-combine") {
+        xae_b_adler32_combine(arg_vals, genv)
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }

@@ -159,6 +159,10 @@ export function xaAcrReactorDataIr(): unknown {
         quadData(0n),
         label("acr_tcp_rbufs"),
         quadData(0n),
+        label("acr_tcp_fd_pins"),
+        quadData(0n),
+        label("acr_tcp_fd_pins_raw"),
+        quadData(0n),
         label("acr_udp_batch_cache"),
         quadData(0n),
         quadData(0n),
@@ -211,6 +215,8 @@ export function xaAcrReactorDataLabels(): unknown {
     "acr_ctrl_fl_lock",
     "acr_ctrl_fl_head",
     "acr_tcp_rbufs",
+    "acr_tcp_fd_pins",
+    "acr_tcp_fd_pins_raw",
     "acr_udp_batch_cache",
     "acr_shutdown_pending",
     "acr_shutdown_armed",
@@ -380,6 +386,10 @@ export function xaAcrReactorX64AsmIr(): unknown {
       movRr(10n, 1n),
       movRi(0n, 307n),
       syscall(),
+      ret(),
+      label("rt_acr_sys_membarrier"),
+      movRi(0n, 324n),
+      syscall(),
       ret()
     )
   );
@@ -456,20 +466,27 @@ export function xaAcrReactorA64AsmIr(): unknown {
     [sym("lbl"), "rt_acr_sys_sendmmsg"],
     [sym("movz"), 8n, 269n, 0n],
     [sym("svc"), 0n],
+    [sym("ret")],
+    [sym("lbl"), "rt_acr_sys_membarrier"],
+    [sym("movz"), 8n, 283n, 0n],
+    [sym("svc"), 0n],
     [sym("ret")]
   ];
 }
 
 /**
  * True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
- * release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+ * release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
  */
 export function xaAcrAndroidBlockedStubP(lbl: unknown): unknown {
   return (
     al_equal(lbl, "rt_acr_sys_io_uring_setup") ||
     (
       al_equal(lbl, "rt_acr_sys_io_uring_enter") ||
-      (al_equal(lbl, "rt_acr_sys_io_uring_register") || al_equal(lbl, "rt_acr_sys_epoll_pwait2"))
+      (
+        al_equal(lbl, "rt_acr_sys_io_uring_register") ||
+        (al_equal(lbl, "rt_acr_sys_epoll_pwait2") || al_equal(lbl, "rt_acr_sys_membarrier"))
+      )
     )
   );
 }
@@ -552,7 +569,8 @@ export function xaAcrReactorAsmRoots(x64P: unknown): unknown {
       ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
       ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
       ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-      ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
+      ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_membarrier", ["i64", "i64"], ["i64"]]
     ]
   );
 }
@@ -1251,6 +1269,15 @@ function xaAcrReactorAppleSysRoutines(): unknown {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_sys_membarrier",
+      [[sym("cmd"), sym("i64")], [sym("fl"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
     ]
   ];
 }
@@ -1283,7 +1310,8 @@ export function xaAcrReactorAppleExpectedSigs(): unknown {
     ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
+    ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_sys_membarrier", ["i64", "i64"], ["i64"]]
   ];
 }
 
@@ -1384,6 +1412,7 @@ function xaAcrReactorCoreSigs(): unknown {
     ["rt_acr_uring_sqe", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
     ["rt_acr_uring_find_locked", ["i64", "i64"], ["i64"]],
     ["rt_acr_uring_token_locked", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_reactor_arm_rel_locked", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_reactor_expire_locked", ["i64", "i64", "i64"], ["i64", "i64"]],
     ["rt_acr_reactor_dispatch_locked", ["i64", "i64", "i64", "i64"], ["i64", "i64"]],
     ["rt_acr_uring_stage_locked", ["i64", "i64", "i64", "i64", "i64"], ["i64", "i64", "i64"]],
@@ -1468,8 +1497,10 @@ function xaAcrReactorNetSigs(): unknown {
     ["rt_acr_tcp_fd_publish", ["i64"], ["val"]],
     ["rt_acr_tcp_fd_slot_locked", ["i64"], ["i64"]],
     ["rt_acr_tcp_fd_live_p", ["i64"], ["i64"]],
+    ["rt_acr_tcp_fd_unpin_cur", null, null],
     ["rt_acr_tcp_fd_get", ["i64"], ["i64"]],
     ["rt_acr_tcp_fd_take", ["i64"], ["i64"]],
+    ["rt_acr_tcp_fd_put_close", ["i64"], null],
     ["rt_acr_tcp_fd_put", ["i64"], null],
     ["rt_acr_net_wait_dl", ["i64", "i64"], ["i64", "i64"]],
     ["rt_acr_connect_wait", ["i64", "i64", "i64"], ["i64"]],
@@ -1483,10 +1514,12 @@ function xaAcrReactorNetSigs(): unknown {
     ["rt_acr_tcp_connect", ["val", "val", "val"], ["val"]],
     ["rt_acr_tcp_read", ["val", "val", "val"], ["val"]],
     ["rt_acr_tcp_read_stk", ["val", "val", "val"], ["val"]],
+    ["rt_acr_tcp_read_pinned", ["i64", "i64", "i64", "i64"], ["val"]],
     ["rt_acr_tcp_read_core", ["val", "val", "val", "i64"], ["val"]],
     ["rt_acr_tcp_rbuf", null, ["i64"]],
     ["rt_acr_tcp_peer_format", ["val", "i64", "i64", "i64"], ["val"]],
     ["rt_acr_tcp_peer_addr", ["val"], ["val"]],
+    ["rt_acr_tcp_write_slow", ["i64", "val", "i64", "i64"], ["val"]],
     ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
     ["rt_acr_tcp_owner_cas", ["val", "val", "val", "val"], ["val"]],
     ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],

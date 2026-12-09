@@ -855,8 +855,14 @@ fun xaBuiltinInfoA(name: Any?): Any? {
         name == "apply" -> {
             return listOf(-1L, "rt_b_apply", "rt_clo_apply")
         }
+        name == "adler32-update" -> {
+            return listOf(4L, "rt_b_adler32_update", "rt_clo_adler32_update")
+        }
+        name == "adler32-combine" -> {
+            return listOf(3L, "rt_b_adler32_combine", "rt_clo_adler32_combine")
+        }
         else -> {
-            return null
+            return xaWordBuiltinInfo(name)
         }
     }
 }
@@ -987,8 +993,14 @@ fun xaBuiltinInfoC(name: Any?): Any? {
         name == "crc32c-str" -> {
             return listOf(4L, "rt_b_crc32c_str", "rt_clo_crc32c_str")
         }
+        name == "crc32-ieee-u8-vec" -> {
+            return listOf(4L, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec")
+        }
+        name == "crc32-ieee-str" -> {
+            return listOf(4L, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str")
+        }
         else -> {
-            return null
+            return xaWordBuiltinInfo(name)
         }
     }
 }
@@ -1957,7 +1969,7 @@ fun xaBuiltinInfoS(name: Any?): Any? {
                         return listOf(2L, "rt_b_send", "rt_clo_send")
                     }
                     else -> {
-                        return null
+                        return xaWordBuiltinInfo(name)
                     }
                 }
             }
@@ -4872,6 +4884,7 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 "bytes-crc32c",
                 "u8-vec-find",
                 "ffi-write-bytes",
+                "adler32-combine",
                 "bytes-find-json-special",
                 "bytes-skip-json-ws",
                 "ffi-find-json-special",
@@ -4892,7 +4905,8 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
         argc == 4L -> {
             if (xaStrIn(
                 hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec",
-                "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"
+                "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update",
+                "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"
             ) != null) {
                 return 1L
             } else {

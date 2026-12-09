@@ -480,6 +480,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       quad_data(int64_t{0}),
       label("acr_tcp_rbufs"),
       quad_data(int64_t{0}),
+      label("acr_tcp_fd_pins"),
+      quad_data(int64_t{0}),
+      label("acr_tcp_fd_pins_raw"),
+      quad_data(int64_t{0}),
       label("acr_udp_batch_cache"),
       quad_data(int64_t{0}),
       quad_data(int64_t{0}),
@@ -546,6 +550,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     "acr_ctrl_fl_lock",
     "acr_ctrl_fl_head",
     "acr_tcp_rbufs",
+    "acr_tcp_fd_pins",
+    "acr_tcp_fd_pins_raw",
     "acr_udp_batch_cache",
     "acr_shutdown_pending",
     "acr_shutdown_armed",
@@ -710,6 +716,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     mov_rr(int64_t{10}, int64_t{1}),
     mov_ri(int64_t{0}, int64_t{307}),
     syscall(),
+    ret(),
+    label("rt_acr_sys_membarrier"),
+    mov_ri(int64_t{0}, int64_t{324}),
+    syscall(),
     ret()
   ));
 }
@@ -783,17 +793,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list(al_sym("lbl"), "rt_acr_sys_sendmmsg"),
     al_list(al_sym("movz"), int64_t{8}, int64_t{269}, int64_t{0}),
     al_list(al_sym("svc"), int64_t{0}),
+    al_list(al_sym("ret")),
+    al_list(al_sym("lbl"), "rt_acr_sys_membarrier"),
+    al_list(al_sym("movz"), int64_t{8}, int64_t{283}, int64_t{0}),
+    al_list(al_sym("svc"), int64_t{0}),
     al_list(al_sym("ret"))
   );
 }
 
 /// True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
-/// release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+/// release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
 [[nodiscard]] AlVal xa_acr_android_blocked_stub_p(auto lbl) {
   return (al_equal(lbl, "rt_acr_sys_io_uring_setup") ||
     al_equal(lbl, "rt_acr_sys_io_uring_enter") ||
     al_equal(lbl, "rt_acr_sys_io_uring_register") ||
-    al_equal(lbl, "rt_acr_sys_epoll_pwait2"));
+    al_equal(lbl, "rt_acr_sys_epoll_pwait2") ||
+    al_equal(lbl, "rt_acr_sys_membarrier"));
 }
 
 /// Drop normalized x86-64 IR up to and including the next ret (op 21).
@@ -906,7 +921,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_list("i64", "i64", "i64", "i64", "i64"),
         al_list("i64")
       ),
-      al_list("rt_acr_sys_sendmmsg", al_list("i64", "i64", "i64", "i64"), al_list("i64"))
+      al_list("rt_acr_sys_sendmmsg", al_list("i64", "i64", "i64", "i64"), al_list("i64")),
+      al_list("rt_acr_sys_membarrier", al_list("i64", "i64"), al_list("i64"))
     )
   );
 }
@@ -1936,6 +1952,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(al_sym("ret"), int64_t{-38})
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_acr_sys_membarrier",
+      sexp(sexp(al_sym("cmd"), al_sym("i64")), sexp(al_sym("fl"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), int64_t{-38})
     )
   );
 }
@@ -2000,7 +2025,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_list("i64", "i64", "i64", "i64", "i64"),
       al_list("i64")
     ),
-    al_list("rt_acr_sys_sendmmsg", al_list("i64", "i64", "i64", "i64"), al_list("i64"))
+    al_list("rt_acr_sys_sendmmsg", al_list("i64", "i64", "i64", "i64"), al_list("i64")),
+    al_list("rt_acr_sys_membarrier", al_list("i64", "i64"), al_list("i64"))
   );
 }
 
@@ -2115,6 +2141,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_uring_sqe", al_list("i64", "i64", "i64", "i64", "i64", "i64"), nullptr),
     al_list("rt_acr_uring_find_locked", al_list("i64", "i64"), al_list("i64")),
     al_list("rt_acr_uring_token_locked", al_list("i64", "i64", "i64"), al_list("i64")),
+    al_list("rt_acr_reactor_arm_rel_locked", al_list("i64", "i64", "i64"), al_list("i64")),
     al_list(
       "rt_acr_reactor_expire_locked",
       al_list("i64", "i64", "i64"),
@@ -2259,8 +2286,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_tcp_fd_publish", al_list("i64"), al_list("val")),
     al_list("rt_acr_tcp_fd_slot_locked", al_list("i64"), al_list("i64")),
     al_list("rt_acr_tcp_fd_live_p", al_list("i64"), al_list("i64")),
+    al_list("rt_acr_tcp_fd_unpin_cur", nullptr, nullptr),
     al_list("rt_acr_tcp_fd_get", al_list("i64"), al_list("i64")),
     al_list("rt_acr_tcp_fd_take", al_list("i64"), al_list("i64")),
+    al_list("rt_acr_tcp_fd_put_close", al_list("i64"), nullptr),
     al_list("rt_acr_tcp_fd_put", al_list("i64"), nullptr),
     al_list("rt_acr_net_wait_dl", al_list("i64", "i64"), al_list("i64", "i64")),
     al_list("rt_acr_connect_wait", al_list("i64", "i64", "i64"), al_list("i64")),
@@ -2274,10 +2303,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_tcp_connect", al_list("val", "val", "val"), al_list("val")),
     al_list("rt_acr_tcp_read", al_list("val", "val", "val"), al_list("val")),
     al_list("rt_acr_tcp_read_stk", al_list("val", "val", "val"), al_list("val")),
+    al_list("rt_acr_tcp_read_pinned", al_list("i64", "i64", "i64", "i64"), al_list("val")),
     al_list("rt_acr_tcp_read_core", al_list("val", "val", "val", "i64"), al_list("val")),
     al_list("rt_acr_tcp_rbuf", nullptr, al_list("i64")),
     al_list("rt_acr_tcp_peer_format", al_list("val", "i64", "i64", "i64"), al_list("val")),
     al_list("rt_acr_tcp_peer_addr", al_list("val"), al_list("val")),
+    al_list("rt_acr_tcp_write_slow", al_list("i64", "val", "i64", "i64"), al_list("val")),
     al_list("rt_acr_tcp_write", al_list("val", "val", "val"), al_list("val")),
     al_list("rt_acr_tcp_owner_cas", al_list("val", "val", "val", "val"), al_list("val")),
     al_list("rt_acr_tcp_sendfile", al_list("val", "val", "val"), al_list("val")),
