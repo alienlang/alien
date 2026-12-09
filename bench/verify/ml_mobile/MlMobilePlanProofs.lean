@@ -148,9 +148,9 @@ private theorem maxRef_mem (refs : List Nat) (hne : refs ≠ []) :
     reference); for a persistent-role buffer (`persistent = true`, `numOps >= 1`),
     `derivedInterval true` contains `op` iff `op < numOps`. -/
 theorem derived_interval_correct (persistent : Bool) (numOps : Nat) (refs : List Nat)
-    (hne : refs ≠ []) (hNum : 1 <= numOps) (op : Nat) :
+    (hNum : 1 <= numOps) (op : Nat) :
     let (lo, hi) := derivedInterval persistent numOps refs
-    (persistent = false ->
+    (persistent = false -> refs ≠ [] ->
       (inInterval lo hi op <-> exists r1 r2, r1 ∈ refs /\ r2 ∈ refs /\ r1 <= op /\ op <= r2)) /\
     (persistent = true ->
       (inInterval lo hi op <-> op < numOps)) := by
@@ -158,7 +158,7 @@ theorem derived_interval_correct (persistent : Bool) (numOps : Nat) (refs : List
   | false =>
     simp only [derivedInterval]
     constructor
-    · intro _
+    · intro _ hne
       constructor
       · intro ⟨hlo, hhi⟩
         exact ⟨minRef refs, maxRef refs, minRef_mem refs hne, maxRef_mem refs hne, hlo, hhi⟩
@@ -683,50 +683,101 @@ private theorem mem_filterMap_strided (ws : List StridedSpan) (r : Nat) (sp : By
       obtain ⟨w', hIn', h1, h2, hEq⟩ := ih hMem
       exact ⟨w', List.Mem.tail _ hIn', h1, h2, hEq⟩
 
-/-- Program role-publication state modeling executor contract (Section 7.2 / Appendix B32):
-    output roles are published iff all terminal ops succeed and the run is a final chunk. -/
-structure RoleRun where
-  succeeded : Bool
-  finalChunk : Bool
-  writeEndOp : Nat
-  firstReadOp : Nat
+/-- An op-indexed 1D role write event `(opIdx, span)` in a program. -/
+structure OpByteWrite where
+  opIdx : Nat
+  span : ByteSpan
 
-def rolePublished (rr : RoleRun) : Bool :=
-  rr.succeeded && rr.finalChunk
+/-- An op-indexed 2D strided role write event `(opIdx, slice)` in a program. -/
+structure OpStridedWrite where
+  opIdx : Nat
+  slice : StridedSpan
 
-/-- B32 [M] W1: Role writes completeness covering both 1D span cover and 2D strided cover,
-    together with executor publication and write-before-read ordering:
-    (1) under `spansCoverAll`, every byte `p < size` is covered by a 1D write span;
-    (2) under `stridedCoverAll`, every `(r, c)` with `r < totalRows, c < rowBytes` is covered by
-        a 2D strided write slice;
-    (3) when `rolePublished rr = true` and `rr.writeEndOp < rr.firstReadOp`, every byte is
-        written strictly before any dependent read; when `rr.succeeded = false` or
-        `rr.finalChunk = false`, `rolePublished rr = false` (no output role is published). -/
+/-- Validator write-before-read schedule check: every role write op completes before every
+    dependent read op index in `readOps`. -/
+def writesBeforeReads (writeOps readOps : List Nat) : Prop :=
+  forall w r, w ∈ writeOps -> r ∈ readOps -> w < r
+
+private theorem mem_map_span (ws : List OpByteWrite) (sp : ByteSpan)
+    (h : sp ∈ ws.map OpByteWrite.span) :
+    exists ew, ew ∈ ws /\ ew.span = sp := by
+  induction ws with
+  | nil => cases h
+  | cons a tl ih =>
+    simp only [List.map] at h
+    cases h with
+    | head => exact ⟨a, List.Mem.head _, rfl⟩
+    | tail _ hm =>
+      obtain ⟨ew, hIn, hEq⟩ := ih hm
+      exact ⟨ew, List.Mem.tail _ hIn, hEq⟩
+
+private theorem mem_map_slice (ws : List OpStridedWrite) (sl : StridedSpan)
+    (h : sl ∈ ws.map OpStridedWrite.slice) :
+    exists ew, ew ∈ ws /\ ew.slice = sl := by
+  induction ws with
+  | nil => cases h
+  | cons a tl ih =>
+    simp only [List.map] at h
+    cases h with
+    | head => exact ⟨a, List.Mem.head _, rfl⟩
+    | tail _ hm =>
+      obtain ⟨ew, hIn, hEq⟩ := ih hm
+      exact ⟨ew, List.Mem.tail _ hIn, hEq⟩
+
+private theorem mem_map_op1 (ws : List OpByteWrite) (ew : OpByteWrite) (h : ew ∈ ws) :
+    ew.opIdx ∈ ws.map OpByteWrite.opIdx := by
+  induction ws with
+  | nil => cases h
+  | cons a tl ih =>
+    cases h with
+    | head => exact List.Mem.head _
+    | tail _ hm => exact List.Mem.tail _ (ih hm)
+
+private theorem mem_map_op2 (ws : List OpStridedWrite) (ew : OpStridedWrite) (h : ew ∈ ws) :
+    ew.opIdx ∈ ws.map OpStridedWrite.opIdx := by
+  induction ws with
+  | nil => cases h
+  | cons a tl ih =>
+    cases h with
+    | head => exact List.Mem.head _
+    | tail _ hm => exact List.Mem.tail _ (ih hm)
+
+/-- B32 [M] W1: Role writes completeness covering both 1D span cover (`spansCoverAll`) and 2D
+    strided cover (`stridedCoverAll`), derived over op-indexed program write events:
+    (1) for every byte `p < size` and every dependent read op `rd ∈ readOps1`, there exists a
+        1D write event `ew ∈ ws1` covering `p` that executed strictly before `rd` (`ew.opIdx < rd`);
+    (2) for every `(r, c)` with `r < totalRows, c < rowBytes` and every dependent read op
+        `rd ∈ readOps2`, there exists a 2D strided write event `ew ∈ ws2` covering `(r, c)` that
+        executed strictly before `rd` (`ew.opIdx < rd`).
+    (As stated in Appendix B32, executor-level failure and non-final-chunk publication suppression
+    are executor assumptions rather than static checker predicates.) -/
 theorem role_writes_complete
-    (size : Nat) (sps : List ByteSpan) (h1D : spansCoverAll size sps)
-    (totalRows rowBytes : Nat) (ws : List StridedSpan) (h2D : stridedCoverAll totalRows rowBytes ws)
-    (rr : RoleRun) (hOrder : rr.writeEndOp < rr.firstReadOp) :
-    (forall p, p < size -> exists sp, sp ∈ sps /\ sp.lo <= p /\ p < sp.hi) /\
+    (size : Nat) (ws1 : List OpByteWrite) (readOps1 : List Nat)
+    (h1D : spansCoverAll size (ws1.map OpByteWrite.span))
+    (hOrd1 : writesBeforeReads (ws1.map OpByteWrite.opIdx) readOps1)
+    (totalRows rowBytes : Nat) (ws2 : List OpStridedWrite) (readOps2 : List Nat)
+    (h2D : stridedCoverAll totalRows rowBytes (ws2.map OpStridedWrite.slice))
+    (hOrd2 : writesBeforeReads (ws2.map OpStridedWrite.opIdx) readOps2) :
+    (forall p, p < size ->
+      exists ew, ew ∈ ws1 /\ ew.span.lo <= p /\ p < ew.span.hi /\
+        forall rd, rd ∈ readOps1 -> ew.opIdx < rd) /\
     (forall r c, r < totalRows -> c < rowBytes ->
-      exists w, w ∈ ws /\ w.rowLo <= r /\ r < w.rowHi /\ w.colLo <= c /\ c < w.colHi) /\
-    (rolePublished rr = true -> rr.succeeded = true /\ rr.finalChunk = true /\ rr.writeEndOp < rr.firstReadOp) /\
-    ((rr.succeeded = false \/ rr.finalChunk = false) -> rolePublished rr = false) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+      exists ew, ew ∈ ws2 /\ ew.slice.rowLo <= r /\ r < ew.slice.rowHi /\
+        ew.slice.colLo <= c /\ c < ew.slice.colHi /\
+        forall rd, rd ∈ readOps2 -> ew.opIdx < rd) := by
+  constructor
   · intro p hp
-    exact spansCoverFrom_sound sps 0 size h1D p (Nat.zero_le p) hp
+    obtain ⟨sp, hMem, h1, h2⟩ := spansCoverFrom_sound _ 0 size h1D p (Nat.zero_le p) hp
+    obtain ⟨ew, hIn, hEq⟩ := mem_map_span ws1 sp hMem
+    rw [<- hEq] at h1 h2
+    exact ⟨ew, hIn, h1, h2, fun rd hRd => hOrd1 ew.opIdx rd (mem_map_op1 ws1 ew hIn) hRd⟩
   · intro r c hr hc
     obtain ⟨sp, hMem, h1, h2⟩ := spansCoverFrom_sound _ 0 rowBytes (h2D r hr) c (Nat.zero_le c) hc
-    obtain ⟨w, hwMem, hrl, hrh, hEq⟩ := mem_filterMap_strided ws r sp hMem
-    subst hEq
-    exact ⟨w, hwMem, hrl, hrh, h1, h2⟩
-  · intro hPub
-    unfold rolePublished at hPub
-    cases hs : rr.succeeded <;> cases hf : rr.finalChunk <;> simp_all
-  · intro hNo
-    unfold rolePublished
-    cases hNo with
-    | inl h => simp [h]
-    | inr h => simp [h]
+    obtain ⟨sl, hSlMem, hrl, hrh, hEqSp⟩ := mem_filterMap_strided _ r sp hMem
+    subst hEqSp
+    obtain ⟨ew, hIn, hEqSl⟩ := mem_map_slice ws2 sl hSlMem
+    rw [<- hEqSl] at hrl hrh h1 h2
+    exact ⟨ew, hIn, hrl, hrh, h1, h2, fun rd hRd => hOrd2 ew.opIdx rd (mem_map_op2 ws2 ew hIn) hRd⟩
 
 -- =============================================================================
 -- B33 [M] W1: STEP prefill vs sequential append row equivalence (NON-VACUOUS!)

@@ -66,10 +66,10 @@
 
 ;; ---- Lean 4.36.0 lexer (comments, nested block comments, strings, raw strings, UTF-8 chars, guillemets) ----
 
-;; True when byte c is an ASCII identifier / numeral / prime byte.
+;; True when byte c is an ASCII identifier / numeral / prime byte (`!` and `?` excluded so `!'"'` and `!r"..."` lex cleanly).
 (def- id-byte-p ((c i64)) -> bool
   (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
-      (fx= c 95) (fx= c 39) (fx= c 33) (fx= c 63)))
+      (fx= c 95) (fx= c 39)))
 
 ;; True when byte c may glue with `-` or `/` to form a Lean operator token rather than a comment opener.
 (def- op-glue-p ((c i64)) -> bool
@@ -243,24 +243,38 @@
         (reverse (cons (sub s0 i n) acc))
         (split-exact-lines s0 (fx+ nl 1) n (cons (sub s0 i (fx+ nl 1)) acc))))))
 
-;; True when `raw-line` (NOT blanked!) is strictly a standalone `[ \t]*#print[ \t]+axioms[ \t]+<ident>[ \t]*(--...)?\r?\n?`.
-;; Because this inspects the RAW line directly, `-/ #print axioms x` or `" #print axioms x` NEVER matches!
-(def- raw-standalone-print-axioms-p ((raw-line str)) -> bool
+;; True when s0 is a strict pure Lean dotted identifier (`[A-Za-z0-9_.']`, non-empty, no `-`, `/`, `"`, etc.).
+(def- pure-lean-ident-p ((s0 str)) -> bool
+  (and (fx> (len s0) 0) (pure-ident-loop s0 0 (len s0))))
+
+;; Byte loop for pure-lean-ident-p.
+(def- pure-ident-loop ((s0 str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (byte s0 i)))
+      (if (or (id-byte-p c) (fx= c 46)) (pure-ident-loop s0 (fx+ i 1) n) nil))))
+
+;; Extract the non-comment trimmed head of a raw line (stopping at `--` if present).
+(def- raw-line-head ((raw-line str)) -> str
   (let* ((n0 (len raw-line))
          (n1 (if (and (fx> n0 0) (fx= (byte raw-line (fx- n0 1)) 10)) (fx- n0 1) n0))
          (n2 (if (and (fx> n1 0) (fx= (byte raw-line (fx- n1 1)) 13)) (fx- n1 1) n1))
          (body (sub raw-line 0 n2))
-         (cmt (string-find body "--" 0))
-         (head (s/trim (if (fx>= cmt 0) (sub body 0 cmt) body)))
+         (cmt (string-find body "--" 0)))
+    (s/trim (if (fx>= cmt 0) (sub body 0 cmt) body))))
+
+;; True when `raw-line` (NOT blanked!) is strictly a standalone `[ \t]*#print[ \t]+axioms[ \t]+<pure-ident>[ \t]*(--...)?\r?\n?`.
+;; Token 3 must be a strict Lean identifier (no glued `/-`, `"`, guillemets, etc.), and `-/ #print axioms x` never matches.
+(def- raw-standalone-print-axioms-p ((raw-line str)) -> bool
+  (let* ((head (raw-line-head raw-line))
          (ws (s/split-ws head)))
-    (and (fx= (len ws) 3) (equal (car ws) "#print") (equal (cadr ws) "axioms"))))
+    (and (fx= (len ws) 3)
+         (equal (car ws) "#print")
+         (equal (cadr ws) "axioms")
+         (pure-lean-ident-p (car (cdr (cdr ws)))))))
 
-;; True when `clean-line` also contains `#print axioms` (confirming CODE state, not inside a string or comment).
-(def- clean-has-print-axioms-p ((clean-line str)) -> bool
-  (let ((ws (s/split-ws (s/trim clean-line))))
-    (and (fx= (len ws) 3) (equal (car ws) "#print") (equal (cadr ws) "axioms"))))
-
-;; Strip ONLY standalone `#print axioms` lines in CODE state, preserving every other byte (including CRLF).
+;; Strip ONLY standalone `#print axioms` lines in CODE state where the blanked line equals the raw head verbatim
+;; (confirming zero block comments, strings, or guillemets opened or closed on that line).
 (def- strip-print-axioms ((raw str)) -> (pair str i64)
   (let* ((clean (blank-noncode raw 0 (len raw) nil))
          (rl (split-exact-lines raw 0 (len raw) nil))
@@ -271,7 +285,7 @@
 (def- strip-exact-loop ((rl (list str)) (cl (list str)) (acc (list str)) (nrem i64)) -> (pair str i64)
   (cond
     ((or (null rl) (null cl)) (cons (bytes-concat (reverse acc)) nrem))
-    ((and (raw-standalone-print-axioms-p (car rl)) (clean-has-print-axioms-p (car cl)))
+    ((and (raw-standalone-print-axioms-p (car rl)) (equal (s/trim (car cl)) (raw-line-head (car rl))))
      (strip-exact-loop (cdr rl) (cdr cl) acc (fx+ nrem 1)))
     (t (strip-exact-loop (cdr rl) (cdr cl) (cons (car rl) acc) nrem))))
 
@@ -380,21 +394,35 @@
 
 ;; ---- Kernel-elaborated obligation-closure runner (Lean.Elab.runFrontend on UNEDITED snapshot) ----
 
-;; Lean 4.36.0 metaprogram run via `lean --run` on an UNEDITED snapshot file:
+;; Lean 4.36.0 metaprogram run via `lean --run` on a snapshot file:
 ;;   1. Verifies the snapshot imports ONLY `Init` (rejects `Std`, `Lean`, or external modules).
-;;   2. Elaborates the exact unedited snapshot bytes with deterministic module name `modName`.
-;;   3. For each required theorem `tStr`, asserts it is a `.thmInfo`, walks `Expr.getUsedConstants`
-;;      transitively over all file-local constants (`env.getModuleIdxFor? n == none`):
+;;   2. Elaborates the exact snapshot bytes with deterministic module name `modName`.
+;;   3. For each required theorem `tStr`, asserts it is a `.thmInfo`, checks via `Lean.collectAxioms`
+;;      that its axioms are strictly within `{propext, Classical.choice, Quot.sound}` (rejecting `sorryAx`
+;;      and custom axioms), and walks `Expr.getUsedConstants` transitively over all file-local constants:
 ;;      - root theorem: `ci.type` ONLY (so proof tactics are not hashed, while `let`/`have`/`ensures` ARE!);
 ;;      - all other reachable file-local constants (`def`, `private def`, `abbrev`, `structure`, `inductive`,
 ;;        `class`, `instance`, `opaque`, `axiom`, constructors, structure projections, recursors): BOTH
 ;;        `ci.type` AND `ci.value?`!
-;;   4. Pretty-prints every constant in canonical sorted order under `pp.all = true` directly to `outDir/ob_<i>.txt`.
+;;   4. Pretty-prints every constant in canonical sorted order with `pp.all = true`, `pp.maxSteps = 100000000`,
+;;      `pp.deepTerms = true`, `pp.rawOnError = true`, `maxRecDepth = 100000`, failing closed if any output
+;;      contains U+22EF (ellipsis truncation) or `failed to pretty print`, directly to `outDir/ob_<i>.txt`.
 (def- lean-ob-dumper-src () -> str
   (string-join
     (list
       "import Lean"
       "open Lean"
+      ""
+      "def hasSubstr (hay needle : String) : Bool :="
+      "  (hay.splitOn needle).length > 1"
+      ""
+      "def checkNoTrunc (tag s : String) : IO Unit := do"
+      "  let ell := String.singleton (Char.ofNat 0x22ef)"
+      "  if hasSubstr s ell || hasSubstr s \"failed to pretty print\" then"
+      "    throw (IO.userError s!\"pretty-printer truncation/error in {tag}\")"
+      ""
+      "def allowedAxiom (a : Name) : Bool :="
+      "  a == `propext || a == `Classical.choice || a == `Quot.sound"
       ""
       "unsafe def main (args : List String) : IO Unit := do"
       "  enableInitializersExecution"
@@ -408,6 +436,7 @@
       "    for imp in env.header.imports do"
       "      if imp.module != `Init then"
       "        throw (IO.userError s!\"forbidden non-Init import: {imp.module}\")"
+      "    let ppOpts := ((((opts.setBool `pp.all true).set `pp.maxSteps (100000000 : Nat)).setBool `pp.deepTerms true).setBool `pp.rawOnError true).set `maxRecDepth (100000 : Nat)"
       "    let mut idx := 0"
       "    for tStr in targets do"
       "      let tName := tStr.toName"
@@ -415,6 +444,10 @@
       "      match rootCi with"
       "      | .thmInfo _ => pure ()"
       "      | _ => throw (IO.userError s!\"not a theorem: {tStr}\")"
+      "      let (axArr, _) <- (Lean.collectAxioms tName : CoreM (Array Name)).toIO { fileName := modName, fileMap := FileMap.ofString \"\", options := ppOpts } { env := env }"
+      "      for ax in axArr do"
+      "        if !allowedAxiom ax then"
+      "          throw (IO.userError s!\"disallowed axiom {ax} in {tStr}\")"
       "      let mut queue : List Name := [tName]"
       "      let mut seen : NameSet := {}"
       "      let mut locals : List Name := []"
@@ -445,7 +478,6 @@
       "              if !seen.contains u then queue := u :: queue"
       "      let sorted := locals.toArray.qsort (fun a b => a.toString < b.toString)"
       "      let mut lines : Array String := #[]"
-      "      let ppOpts := opts.setBool `pp.all true"
       "      for n in sorted do"
       "        let some c := env.find? n | continue"
       "        let kind := match c with"
@@ -458,14 +490,18 @@
       "          | .axiomInfo _ => \"axiom\""
       "          | .quotInfo _ => \"quot\""
       "        let fmtTy <- (Meta.ppExpr c.type).run' {} {} |>.toIO { fileName := modName, fileMap := FileMap.ofString \"\", options := ppOpts } { env := env }"
-      "        lines := lines.push s!\"{kind} {n} : {fmtTy.1.pretty}\""
+      "        let sTy := fmtTy.1.pretty"
+      "        checkNoTrunc s!\"{n} type\" sTy"
+      "        lines := lines.push s!\"{kind} {n} : {sTy}\""
       "        if n != tName then"
       "          match c with"
       "          | .thmInfo _ => pure ()"
       "          | _ =>"
       "            if let some v := c.value? then"
       "              let fmtVal <- (Meta.ppExpr v).run' {} {} |>.toIO { fileName := modName, fileMap := FileMap.ofString \"\", options := ppOpts } { env := env }"
-      "              lines := lines.push s!\"val {n} := {fmtVal.1.pretty}\""
+      "              let sVal := fmtVal.1.pretty"
+      "              checkNoTrunc s!\"{n} val\" sVal"
+      "              lines := lines.push s!\"val {n} := {sVal}\""
       "      IO.FS.writeFile s!\"{outDir}/ob_{idx}.txt\" (\"\\n\".intercalate lines.toList ++ \"\\n\")"
       "      idx := idx + 1"
       "  | _ => throw (IO.userError \"usage: snap mod outDir targets...\")")
@@ -567,8 +603,17 @@
                        (cat (reqentry-name rq) (cat ": got " (cat got (cat ", pinned " (reqentry-sha rq)))))))
         (compare-req-hashes (cdr reqs) hm)))))
 
+;; Verify two hash maps agree identically for every theorem name in `tnames`.
+(def- hash-maps-equal ((tnames (list str)) (a (map str str)) (b (map str str))) -> bool
+  (cond
+    ((null tnames) t)
+    ((equal (get-or a (car tnames) "") (get-or b (car tnames) "")) (hash-maps-equal (cdr tnames) a b))
+    (t nil)))
+
 ;; Audit one private UNEDITED snapshot file `raw-snap` (whose contents are already in `raw`) with explicit
 ;; parsed theorem list `names` (allowing negative tests to inject bad parser outputs).
+;; Binds `raw-snap` to `edited` by requiring BOTH to pass kernel obligation extraction (standard axioms only,
+;; Init-only imports, zero truncation) with IDENTICAL SHA-256 hashes matching `theorems.txt`.
 (def- audit-snapshot ((lean str) (raw-snap str) (raw str) (mod-name str) (names (list str)) (reqs (list ReqEntry)) (dir str) (tag str))
   -> (pair bool str) (!io !fs !fs-ro !exec)
   (let* ((st (strip-print-axioms raw))
@@ -593,10 +638,15 @@
           (t (let ((miss (missing-reqs reqs names)))
                (if (not (null miss))
                  (cons nil (cat tag (cat ": missing required theorem " (car miss))))
-                 (let ((br (obligation-hashes-kernel lean raw-snap mod-name (req-names reqs) dir tag)))
-                   (if (not (car br))
-                     (cons nil (car (cdr br)))
-                     (compare-req-hashes reqs (cdr (cdr br)))))))))))))
+                 (let* ((tnames (req-names reqs))
+                        (br-raw (obligation-hashes-kernel lean raw-snap mod-name tnames dir (cat tag "_raw")))
+                        (br-ed (obligation-hashes-kernel lean snap mod-name tnames dir (cat tag "_ed"))))
+                   (cond
+                     ((not (car br-raw)) (cons nil (car (cdr br-raw))))
+                     ((not (car br-ed)) (cons nil (car (cdr br-ed))))
+                     ((not (hash-maps-equal tnames (cdr (cdr br-raw)) (cdr (cdr br-ed))))
+                      (cons nil (cat tag ": unedited snapshot and audited edited snapshot disagree on obligation closure")))
+                     (t (compare-req-hashes reqs (cdr (cdr br-raw))))))))))))))
 
 ;; ---- Strict manifest parsing and canonical coverage checks ----
 
@@ -617,7 +667,9 @@
       (cond
         ((or (fx= (len tr) 0) (s/starts-with tr "#")) (parse-manifest-loop (cdr ls) (fx+ lno 1) ver seen acc))
         ((s/starts-with tr "lean_version:")
-         (parse-manifest-loop (cdr ls) (fx+ lno 1) (s/trim (sub tr 13 (len tr))) seen acc))
+         (if (fx> (len ver) 0)
+           (cons nil (cons (cat "duplicate lean_version: line " (str lno)) (cons "" nil)))
+           (parse-manifest-loop (cdr ls) (fx+ lno 1) (s/trim (sub tr 13 (len tr))) seen acc)))
         (t (let ((ws (s/split-ws tr)))
              (if (not (fx= (len ws) 3))
                (cons nil (cons (cat "malformed manifest line " (cat (str lno) (cat ": expected 3 tokens, got '" (cat tr "'")))) (cons "" nil)))
@@ -875,18 +927,52 @@
                                    (get-or (cdr (cdr hsp2)) "Sp.goal" ""))))
                 0
                 (progn (print-err "[FAIL] self-test 13: marker-spoofing string froze obligation hash") 1)))
-         ;; 14. Malformed manifest line and missing required file must both fail closed!
+         ;; 14. Malformed manifest line, duplicate lean_version:, and missing required file must all fail closed!
          (bad-mf (parse-manifest-strict "lean_version: version 4.36.0, commit abc\nfoo.lean bar.baz 0123 # trailing\n"))
+         (dup-ver (parse-manifest-strict "lean_version: v1\nlean_version: v2\nfoo.lean bar.baz 0123\n"))
          (miss-f (missing-manifest-files (manifest-files reqs (map) nil) (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean")))
-         (f14 (if (and (not (car bad-mf)) (not (null miss-f))) 0
-                (progn (print-err "[FAIL] self-test 14: malformed manifest line or missing required file was accepted") 1)))
+         (f14 (if (and (not (car bad-mf)) (not (car dup-ver)) (not (null miss-f))) 0
+                (progn (print-err "[FAIL] self-test 14: malformed manifest, duplicate lean_version, or missing file accepted") 1)))
+         ;; 15. Glued `#print axioms foo/-` polarity-swap + `sorry` bypass MUST be rejected fail-closed!
+         (pol-src (cat "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\n"
+                       "#print axioms helper/-\ntheorem goal : True := trivial\n"
+                       "def _s : String := \"-/ def _q : String := \" /- \"\n"
+                       "theorem goal (x : S) (h : helper x) : x.ok := sorry\n-- -/\nend Mini\n"))
+         (pol-p (cat dir "/st_pol.lean"))
+         (_wpol (write-file pol-p pol-src))
+         (pol-st (strip-print-axioms pol-src))
+         (pol-aud (audit-snapshot lean pol-p pol-src "Mini" (parse-public-theorems pol-src) req0 dir "st_pol"))
+         (f15 (if (and (fx= (cdr pol-st) 0) (not (car pol-aud))) 0
+                (progn (print-err "[FAIL] self-test 15: glued '#print axioms foo/-' polarity-swap bypass was not rejected") 1)))
+         ;; 16. Deep nested term (beyond default pp.maxSteps=5000) must hash WITHOUT ellipsis truncation and distinguish changes!
+         (dp1 (deep-term-src "1"))
+         (dp2 (deep-term-src "2"))
+         (_wdp1 (write-file (cat dir "/st_dp1.lean") dp1))
+         (_wdp2 (write-file (cat dir "/st_dp2.lean") dp2))
+         (hdp1 (obligation-hashes-kernel lean (cat dir "/st_dp1.lean") "Deep" (list "Deep.goal") dir "st_dp1"))
+         (hdp2 (obligation-hashes-kernel lean (cat dir "/st_dp2.lean") "Deep" (list "Deep.goal") dir "st_dp2"))
+         (f16 (if (and (car hdp1) (car hdp2)
+                       (not (equal (get-or (cdr (cdr hdp1)) "Deep.goal" "")
+                                   (get-or (cdr (cdr hdp2)) "Deep.goal" ""))))
+                0
+                (progn (print-err "[FAIL] self-test 16: deep term truncated or collided in obligation hash") 1)))
          (bad (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4))
                    (fx+ (fx+ (fx+ f5 f6) (fx+ f7 f8))
-                        (fx+ (fx+ (fx+ f9 f10) (fx+ f11 f12)) (fx+ f13 f14))))))
+                        (fx+ (fx+ (fx+ f9 f10) (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16)))))))
     (if (fx= bad 0)
-      (print "[PASS] check_manifest self-test: all 14 Section 10.1 positive, negative, lexer, and bypass fixtures passed")
+      (print "[PASS] check_manifest self-test: all 16 Section 10.1 positive, negative, lexer, and bypass fixtures passed")
       nil)
     bad))
+
+;; Build a deep nested Nat expression (`+ 1` repeated 120 times around `tail`) to verify zero `pp.maxSteps` truncation.
+(def- deep-term-src ((tail str)) -> str
+  (cat "namespace Deep\ndef big (x : Nat) : Nat := "
+       (cat (deep-add-chain 120 (cat "x + " tail))
+            "\ntheorem goal (x : Nat) : big x = big x := rfl\nend Deep\n")))
+
+;; Nested addition chain helper for deep-term-src.
+(def- deep-add-chain ((k i64) (inner str)) -> str
+  (if (fx<= k 0) inner (deep-add-chain (fx- k 1) (cat "(" (cat inner " + 1)")))))
 
 ;; ---- Worker & parallel runner ----
 
@@ -979,6 +1065,9 @@
              (mf-raw (read-file manifest))
              (mf-parsed (parse-manifest-strict mf-raw)))
         (cond
+          ((not (fx= (at v-res 0) 0))
+           (print-err "[FAIL] verify-ml-mobile: lean --version failed")
+           (if (null dir) nil (sh/rm-rf dir)) 1)
           ((null dir) (print-err "[FAIL] verify-ml-mobile: could not create temp dir") 1)
           ((not (car mf-parsed))
            (print-err (cat "[FAIL] verify-ml-mobile: " (car (cdr mf-parsed))))
@@ -1022,6 +1111,6 @@
                         (progn (print (cat "[PASS] verify-ml-mobile: "
                                            (cat (str (len files))
                                                 (cat " Lean files, "
-                                                     (cat (str (len reqs)) " W1 obligations + extraction drift + 14 self-tests verified")))))
+                                                     (cat (str (len reqs)) " W1 obligations + extraction drift + 16 self-tests verified")))))
                                0)
                         (progn (print-err (cat "[FAIL] verify-ml-mobile: " (cat (str tot) " check(s) failed"))) 1))))))))))))))
