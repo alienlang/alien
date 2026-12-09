@@ -14,7 +14,7 @@
   (import ml.cpu_emit :as cpu)
   (import ml.ptx_emit :as ptx)
   (import ml.runtime_build :as builder)
-  (export RtSession rtsession-p rtsession-backend rtsession-dir
+  (export RtSession rtsession-p rtsession-sock rtsession-backend rtsession-dir
           rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
           rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64

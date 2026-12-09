@@ -3825,6 +3825,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
             return -1;
         }
         int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_l3am_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_mamba2_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
@@ -5361,6 +5362,78 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         char payload[32];
         snprintf(payload, sizeof(payload), "%d", pg_id);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DIST_ALLREDUCE_SLICE") == 0) {
+        /* DIST_ALLREDUCE_SLICE pg seq op in_h into_h elem_off numel */
+        if (ntoks != 10) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLREDUCE_SLICE expects 7 args");
+            return true;
+        }
+        int pg_id = 0;
+        int64_t seq_num = 0, elem_off = 0, numel = 0;
+        uint64_t in_h = 0, into_h = 0;
+        if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
+            !rt_parse_u64(toks[6], &in_h) || !rt_parse_u64(toks[7], &into_h) ||
+            !rt_parse_i64(toks[8], &elem_off) || !rt_parse_i64(toks[9], &numel) ||
+            elem_off < 0 || numel < 0) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLREDUCE_SLICE args");
+            return true;
+        }
+        if (rt_handle_is_mmap(st, in_h) || rt_handle_is_mmap(st, into_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        RtSlot *in = rt_lookup_handle(st, in_h), *out = rt_lookup_handle(st, into_h);
+        if (!in || !out || !in->is_cuda || !out->is_cuda || in->dtype != out->dtype ||
+            elem_off > in->numel || numel > in->numel - elem_off ||
+            elem_off > out->numel || numel > out->numel - elem_off) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "invalid DIST_ALLREDUCE_SLICE slots or range");
+            return true;
+        }
+        int red_op = strcmp(toks[5], "sum") == 0 ? 0 : (strcmp(toks[5], "mean") == 0 ? 1 : (strcmp(toks[5], "max") == 0 ? 2 : -1));
+        if (red_op < 0) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unsupported DIST_ALLREDUCE_SLICE op");
+            return true;
+        }
+        size_t es = rt_dtype_size(in->dtype);
+        CUdeviceptr ip = in->dev_ptr + (CUdeviceptr)((uint64_t)elem_off * es);
+        CUdeviceptr op = out->dev_ptr + (CUdeviceptr)((uint64_t)elem_off * es);
+        if (st->cu.is_capturing) {
+            if (!rt_dist_graph_capture_allreduce_ptr(st, pg_id, seq_num, red_op, ip, op, numel, in->dtype,
+                                                     errcode, errbuf, sizeof(errbuf))) {
+                send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+                return true;
+            }
+        } else {
+            RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, sizeof(errbuf));
+            ncclDataType_t ndt = ncclFloat32;
+            if (!pg || !pg->is_nccl || !pg->nccl_comm || !rt_dtype_to_nccl(in->dtype, &ndt)) {
+                send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INVALID_ARG",
+                         errbuf[0] ? errbuf : "DIST_ALLREDUCE_SLICE requires an active NCCL group and valid dtype");
+                return true;
+            }
+            ncclRedOp_t nop = (red_op == 0) ? ncclSum : (red_op == 1 ? ncclAvg : ncclMax);
+            DistPreflight npf = { pg_id, 1, seq_num, numel, (int32_t)in->dtype, red_op };
+            if (!dist_nccl_preflight(st, pg, &npf, true, NULL, errcode, errbuf, sizeof(errbuf))) {
+                send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_DIST_NCCL", errbuf);
+                return true;
+            }
+            if (numel > 0 && g_nccl.ncclAllReduce((const void *)(uintptr_t)ip, (void *)(uintptr_t)op,
+                                                  (size_t)numel, ndt, nop, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
+                rt_nccl_abort_comm(pg);
+                send_err(fd, req_id, 0, "ERR_DIST_NCCL", "DIST_ALLREDUCE_SLICE ncclAllReduce failed");
+                return true;
+            }
+            if (!dist_nccl_wait(st, pg, "ncclAllReduce", errcode, errbuf, sizeof(errbuf))) {
+                send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_DIST_NCCL", errbuf);
+                return true;
+            }
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, into_h);
         send_ok(fd, req_id, payload);
         return true;
     }

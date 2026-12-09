@@ -11415,8 +11415,33 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
 }
 
 /* AWQ_W4_GEMM x packed scales zeros perm|0 residual|0 out ws|0 sem|0 xgsum M N K splits */
+/* Parses "handle" or "handle+elem_off" for row-sliced AWQ_W4_GEMM calls (zero-copy micro-batching). */
+static bool rt_awq_slot_off(RtState *st, const char *tok, bool optional, RtSlot **out, uint64_t *off_elems) {
+    *out = NULL;
+    *off_elems = 0;
+    const char *plus = strchr(tok, '+');
+    if (!plus) return rt_l3_slot(st, tok, optional, out);
+    char hbuf[32];
+    size_t hlen = (size_t)(plus - tok);
+    if (hlen == 0 || hlen >= sizeof(hbuf)) return false;
+    memcpy(hbuf, tok, hlen);
+    hbuf[hlen] = '\0';
+    uint64_t h = 0, off = 0;
+    if (!rt_parse_u64(hbuf, &h) || h == 0 || !rt_parse_u64(plus + 1, &off)) return false;
+    RtSlot *s = rt_lookup_handle(st, h);
+    if (!s || !s->is_cuda || !s->dev_ptr || off > (uint64_t)s->numel) return false;
+    *out = s;
+    *off_elems = off;
+    return true;
+}
+
+static bool rt_awq_range_overlap(CUdeviceptr a0, uint64_t an, CUdeviceptr b0, uint64_t bn) {
+    return a0 < b0 + bn && b0 < a0 + an;
+}
+
 static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     RtSlot *x, *pk, *sc, *zr, *perm, *res, *out, *ws, *sem, *xgsum;
+    uint64_t x_off = 0, res_off = 0, out_off = 0;
     int M = 0, N = 0, K = 0, sp = 0;
     if (!rt_parse_int(a[10], &M) || !rt_parse_int(a[11], &N) ||
         !rt_parse_int(a[12], &K) || !rt_parse_int(a[13], &sp) ||
@@ -11425,10 +11450,10 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
         return -1;
     }
     bool sem_dirty0 = g_rt_l3_sem_dirty;
-    if (!rt_l3_slot(st, a[0], false, &x) || !rt_l3_slot(st, a[1], false, &pk) ||
+    if (!rt_awq_slot_off(st, a[0], false, &x, &x_off) || !rt_l3_slot(st, a[1], false, &pk) ||
         !rt_l3_slot(st, a[2], false, &sc) || !rt_l3_slot(st, a[3], false, &zr) ||
-        !rt_l3_slot(st, a[4], true, &perm) || !rt_l3_slot(st, a[5], true, &res) ||
-        !rt_l3_slot(st, a[6], false, &out) || !rt_l3_slot(st, a[7], true, &ws) ||
+        !rt_l3_slot(st, a[4], true, &perm) || !rt_awq_slot_off(st, a[5], true, &res, &res_off) ||
+        !rt_awq_slot_off(st, a[6], false, &out, &out_off) || !rt_l3_slot(st, a[7], true, &ws) ||
         !rt_l3_slot(st, a[8], true, &sem) || !rt_l3_slot(st, a[9], true, &xgsum)) {
         RT_AWQ_ERR("ERR_STALE_HANDLE", "AWQ_W4_GEMM: invalid handle");
         return -1;
@@ -11463,30 +11488,39 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
                                    !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need)))) {
         splits = 1u;
     }
-    if ((uint64_t)x->numel < mk || pk->dtype != DT_U32 || (uint64_t)pk->numel != words ||
+    size_t x_es = in_f32 ? 4u : 2u, out_es = out_f32 ? 4u : 2u;
+    CUdeviceptr px_raw = x->dev_ptr + (CUdeviceptr)(x_off * x_es);
+    CUdeviceptr pr_raw = res ? (res->dev_ptr + (CUdeviceptr)(res_off * 2u)) : 0;
+    CUdeviceptr po_raw = out->dev_ptr + (CUdeviceptr)(out_off * out_es);
+    if ((uint64_t)x->numel - x_off < mk || pk->dtype != DT_U32 || (uint64_t)pk->numel != words ||
         sc->dtype != DT_F32 || (uint64_t)sc->numel != ng ||
         zr->dtype != DT_U8 || (uint64_t)zr->numel != ng ||
         (perm && !rt_l3_fits(perm, DT_I32, k)) ||
-        (res && !rt_l3_fits(res, DT_BF16, mn)) ||
-        (uint64_t)out->numel < mn ||
+        (res && (res->dtype != DT_BF16 || (uint64_t)res->numel - res_off < mn)) ||
+        (uint64_t)out->numel - out_off < mn ||
         (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) ||
-        (!in_f32 && !perm && (((uint64_t)x->dev_ptr & (m > 1u ? 15ULL : 7ULL)) != 0ULL)) ||
-        (!in_f32 && m > 1u && !out_f32 && (((uint64_t)out->dev_ptr & 3ULL) != 0ULL)) ||
-        (!in_f32 && m > 1u && res && (((uint64_t)res->dev_ptr & 3ULL) != 0ULL)) ||
+        (!in_f32 && !perm && (((uint64_t)px_raw & (m > 1u ? 15ULL : 7ULL)) != 0ULL)) ||
+        (!in_f32 && m > 1u && !out_f32 && (((uint64_t)po_raw & 3ULL) != 0ULL)) ||
+        (!in_f32 && m > 1u && res && (((uint64_t)pr_raw & 3ULL) != 0ULL)) ||
         (!in_f32 && (!xgsum || !rt_l3_fits(xgsum, DT_F32, mg))) ||
         (splits > 1u && (!ws || !sem || !rt_l3_fits(ws, DT_F32, ws_need) ||
                          !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need))))) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size/alignment mismatch");
         return -1;
     }
-    const RtSlot *ro[] = {x, pk, sc, zr, perm, ws, sem, xgsum};
+    uint64_t out_bytes = mn * (uint64_t)out_es;
+    if (rt_awq_range_overlap(po_raw, out_bytes, px_raw, mk * (uint64_t)x_es)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: out overlaps x");
+        return -1;
+    }
+    const RtSlot *ro[] = {pk, sc, zr, perm, ws, sem, xgsum};
     for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); ++i) {
-        if (ro[i] && rt_l3_overlap(out, ro[i])) {
+        if (ro[i] && rt_awq_range_overlap(po_raw, out_bytes, ro[i]->dev_ptr, ro[i]->nbytes)) {
             RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: out overlaps an input or workspace");
             return -1;
         }
     }
-    if (res && res != out && rt_l3_overlap(out, res)) {
+    if (res && pr_raw != po_raw && rt_awq_range_overlap(po_raw, out_bytes, pr_raw, mn * 2u)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: partial residual overlap");
         return -1;
     }
@@ -11512,7 +11546,7 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
 
-    CUdeviceptr px = x->dev_ptr;
+    CUdeviceptr px = px_raw;
     if (perm) {
         size_t need_bytes = (size_t)mk * (in_f32 ? 4u : 2u);
         if (st->cu.is_capturing && (!g_awq_scratch.xperm_buf || g_awq_scratch.xperm_alloc < need_bytes)) {
@@ -11523,7 +11557,7 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
             RT_AWQ_ERR("ERR_OOM", "AWQ_W4_GEMM: xperm scratch alloc failed");
             return -1;
         }
-        CUdeviceptr psrc = x->dev_ptr, pdst = g_awq_scratch.xperm_buf, pprm = perm->dev_ptr;
+        CUdeviceptr psrc = px_raw, pdst = g_awq_scratch.xperm_buf, pprm = perm->dev_ptr;
         uint32_t uf32 = in_f32 ? 1u : 0u;
         void *pp[] = {&psrc, &pdst, &pprm, &m, &k, &uf32};
         if (rt_awq_launch3(st, RT_AWQ_FN_PERMUTE_X, (unsigned)((mk + 255u) / 256u), 1u, 1u, 256u, pp, errcode, errbuf, errsz) < 0)
@@ -11532,7 +11566,7 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
     }
 
     CUdeviceptr pp = pk->dev_ptr, ps = sc->dev_ptr, pz = zr->dev_ptr;
-    CUdeviceptr pr = res ? res->dev_ptr : 0, po = out->dev_ptr;
+    CUdeviceptr pr = res ? pr_raw : 0, po = po_raw;
     uint32_t uout = out_f32 ? 1u : 0u;
 
     if (in_f32) {
@@ -12139,6 +12173,154 @@ static int rt_awq_load_symgptq_moe_w4(RtState *st, char **a, char *errcode, char
     return ok ? 1 : -1;
 }
 
+/* AWQ_LOAD_SAFETENSORS_AWQ_SLICED fid pk so zo 128 tok1 [..tok8]:
+ * TP-sliced streaming AutoAWQ loader ("PREFIX[@r0:nr:c0:nc]"), repacking directly on GPU into W4T L3 layout. */
+static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
+                                              char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.is_capturing) {
+        RT_AWQ_ERR("ERR_CAPTURE", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED outside capture");
+        return -1;
+    }
+    if (!rt_st_cuda_ok(st) || !rt_w4t_supported(st)) {
+        RT_AWQ_ERR("ERR_UNSUPPORTED", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED requires sm_80+ CUDA");
+        return -1;
+    }
+    RtStState *s = rt_st_state(st);
+    RtStFile *f = s ? rt_st_file(s, a[0]) : NULL;
+    RtSlot *pk = NULL, *so = NULL, *zo = NULL;
+    int gsz = 0, np = nargs - 5;
+    if (!f || np < 1 || np > 8 ||
+        !rt_l3_slot(st, a[1], false, &pk) || !rt_l3_slot(st, a[2], false, &so) ||
+        !rt_l3_slot(st, a[3], false, &zo) || !rt_parse_int(a[4], &gsz) || gsz != 128) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED expects fid pk so zo 128 tok1 [..tok8]");
+        return -1;
+    }
+    if (rt_l3_overlap(pk, so) || rt_l3_overlap(pk, zo) || rt_l3_overlap(so, zo) ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: overlapping/misaligned outputs");
+        return -1;
+    }
+    if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
+
+    int iw[8], iz[8], isc[8];
+    uint64_t r0[8], nr[8], c0[8], nc[8], nf[8], kf[8];
+    uint64_t K = 0, tot_n = 0;
+    size_t max_qw_b = 0, max_qz_b = 0, max_sc_b = 0;
+    char tname[560];
+    for (int i = 0; i < np; ++i) {
+        char pfx[512];
+        bool sliced = false;
+        if (!rt_awq_parse_sym_tok(a[5 + i], pfx, sizeof(pfx), &sliced, &r0[i], &nr[i], &c0[i], &nc[i])) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: invalid token");
+            return -1;
+        }
+        snprintf(tname, sizeof(tname), "%s.qweight", pfx); iw[i] = rt_st_lookup(f, tname);
+        snprintf(tname, sizeof(tname), "%s.qzeros", pfx);  iz[i] = rt_st_lookup(f, tname);
+        snprintf(tname, sizeof(tname), "%s.scales", pfx);  isc[i] = rt_st_lookup(f, tname);
+        if (iw[i] < 0 || iz[i] < 0 || isc[i] < 0) {
+            RT_AWQ_ERR("ERR_NOT_FOUND", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: missing tensors for %.200s", pfx);
+            return -1;
+        }
+        const RtStTensor *tw = &f->tensors[iw[i]], *tz = &f->tensors[iz[i]], *ts = &f->tensors[isc[i]];
+        int rtw = rt_st_dtypes[tw->dtype].rt, rtz = rt_st_dtypes[tz->dtype].rt, rts = rt_st_dtypes[ts->dtype].rt;
+        if (tw->rank != 2 || tz->rank != 2 || ts->rank != 2 ||
+            (rtw != DT_I32 && rtw != DT_U32) || (rtz != DT_I32 && rtz != DT_U32) ||
+            rts < 0 || rt_awq_scale_dt_code((RtDtype)rts) < 0) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: bad rank/dtype for %.200s", pfx);
+            return -1;
+        }
+        kf[i] = tw->shape[0];
+        if (!rt_awq_u64_mul(tw->shape[1], 8u, &nf[i]) ||
+            kf[i] < 128u || (kf[i] & 127u) || nf[i] < 8u || (nf[i] & 7u) ||
+            tz->shape[0] != (kf[i] >> 7) || tz->shape[1] != (nf[i] >> 3) ||
+            ts->shape[0] != (kf[i] >> 7) || ts->shape[1] != nf[i]) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: bad tensor shapes for %.200s", pfx);
+            return -1;
+        }
+        if (!sliced) { r0[i] = 0; nr[i] = nf[i]; c0[i] = 0; nc[i] = kf[i]; }
+        if (nr[i] < 8u || (nr[i] & 7u) || (r0[i] & 7u) || nc[i] < 128u || (nc[i] & 127u) || (c0[i] & 127u) ||
+            r0[i] > nf[i] || nr[i] > nf[i] - r0[i] || c0[i] > kf[i] || nc[i] > kf[i] - c0[i]) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: invalid slice for %.200s", pfx);
+            return -1;
+        }
+        if (i == 0) K = nc[i];
+        else if (nc[i] != K) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: mismatched K");
+            return -1;
+        }
+        if (!rt_awq_u64_add(tot_n, nr[i], &tot_n)) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: total N overflow");
+            return -1;
+        }
+        uint64_t wb = 0, zb = 0, sb = 0, es = (uint64_t)rt_st_dtypes[ts->dtype].size;
+        if (!rt_awq_u64_mul(nc[i], (nr[i] >> 3) * 4u, &wb) ||
+            !rt_awq_u64_mul(nc[i] >> 7, (nr[i] >> 3) * 4u, &zb) ||
+            !rt_awq_u64_mul(nc[i] >> 7, nr[i] * es, &sb) ||
+            wb > (uint64_t)SIZE_MAX || zb > (uint64_t)SIZE_MAX || sb > (uint64_t)SIZE_MAX) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: slice byte overflow");
+            return -1;
+        }
+        if ((size_t)wb > max_qw_b) max_qw_b = (size_t)wb;
+        if ((size_t)zb > max_qz_b) max_qz_b = (size_t)zb;
+        if ((size_t)sb > max_sc_b) max_sc_b = (size_t)sb;
+    }
+    uint64_t G = K >> 7, out_sc_need = 0;
+    if (K > (uint64_t)UINT32_MAX || tot_n > (uint64_t)UINT32_MAX ||
+        !rt_awq_u64_mul(tot_n, G, &out_sc_need)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: output geometry overflow");
+        return -1;
+    }
+    uint32_t uNtot = (uint32_t)tot_n, uK = (uint32_t)K, uG = (uint32_t)G;
+    uint64_t pk_need = rt_w4t_packed_words(uNtot, uK);
+    if (!rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: destination buffer too small");
+        return -1;
+    }
+    if (!rt_awq_ensure_buf(st, &g_awq_scratch.qw_buf, &g_awq_scratch.qw_alloc, max_qw_b) ||
+        !rt_awq_ensure_buf(st, &g_awq_scratch.qz_buf, &g_awq_scratch.qz_alloc, max_qz_b) ||
+        !rt_awq_ensure_buf(st, &g_awq_scratch.sc_buf, &g_awq_scratch.sc_alloc, max_sc_b)) {
+        RT_AWQ_ERR("ERR_OOM", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: scratch GPU alloc failed");
+        return -1;
+    }
+    uint32_t row_off = 0;
+    CUdeviceptr ppk = pk->dev_ptr, pso = so->dev_ptr, pzo = zo->dev_ptr;
+    for (int i = 0; i < np; ++i) {
+        const RtStTensor *tw = &f->tensors[iw[i]], *tz = &f->tensors[iz[i]], *ts = &f->tensors[isc[i]];
+        const RtStShard *shw = &f->shards[tw->shard], *shz = &f->shards[tz->shard], *shs = &f->shards[ts->shard];
+        uint64_t es = (uint64_t)rt_st_dtypes[ts->dtype].size;
+        uint64_t qw_row_b = tw->shape[1] * 4u, qw_copy_b = (nr[i] >> 3) * 4u, qw_col_b = (r0[i] >> 3) * 4u;
+        uint64_t qz_row_b = tz->shape[1] * 4u, qz_copy_b = (nr[i] >> 3) * 4u, qz_col_b = (r0[i] >> 3) * 4u;
+        uint64_t sc_row_b = ts->shape[1] * es, sc_copy_b = nr[i] * es, sc_col_b = r0[i] * es;
+        uint64_t qw_off = shw->data_off + tw->begin + c0[i] * qw_row_b;
+        uint64_t qz_off = shz->data_off + tz->begin + (c0[i] >> 7) * qz_row_b;
+        uint64_t sc_off = shs->data_off + ts->begin + (c0[i] >> 7) * sc_row_b;
+        if (!rt_st_upload_strided_rows(st, s, shw, qw_off, nc[i], qw_row_b, qw_col_b, qw_copy_b, qw_copy_b,
+                                       g_awq_scratch.qw_buf, errcode, errbuf, errsz) ||
+            !rt_st_upload_strided_rows(st, s, shz, qz_off, nc[i] >> 7, qz_row_b, qz_col_b, qz_copy_b, qz_copy_b,
+                                       g_awq_scratch.qz_buf, errcode, errbuf, errsz) ||
+            !rt_st_upload_strided_rows(st, s, shs, sc_off, nc[i] >> 7, sc_row_b, sc_col_b, sc_copy_b, sc_copy_b,
+                                       g_awq_scratch.sc_buf, errcode, errbuf, errsz)) {
+            return -1;
+        }
+        uint32_t uN = (uint32_t)nr[i];
+        uint32_t usdt = (uint32_t)rt_awq_scale_dt_code((RtDtype)rt_st_dtypes[ts->dtype].rt);
+        void *p1[] = {&g_awq_scratch.qw_buf, &ppk, &uN, &uK, &row_off};
+        unsigned gx1 = (unsigned)(((uN >> 3) + 7u) >> 3);
+        if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_QW, gx1, uG, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
+        void *p2[] = {&g_awq_scratch.qz_buf, &g_awq_scratch.sc_buf, &usdt, &pso, &pzo, &uN, &uG, &uNtot, &row_off};
+        unsigned gx2 = (unsigned)(((uint64_t)uN * (uint64_t)uG + 255u) / 256u);
+        if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_SZ, gx2, 1u, 1u, 256u, p2, errcode, errbuf, errsz) < 0) return -1;
+        row_off += uN;
+    }
+    if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        RT_AWQ_ERR("ERR_CUDA", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: sync failed");
+        return -1;
+    }
+    s->tensors_loaded += (uint64_t)np * 3u;
+    return 1;
+}
+
 /* Returns 1 handled OK, -1 handled error, 0 not an AWQ_ verb. */
 static int rt_cuda_awq_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
@@ -12173,6 +12355,9 @@ static int rt_cuda_awq_try_dispatch(RtState *st, const char *verb, char **toks, 
     }
     if (strcmp(verb, "AWQ_LOAD_SAFETENSORS_AWQ") == 0) {
         return rt_awq_load_safetensors(st, false, a, nargs, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "AWQ_LOAD_SAFETENSORS_AWQ_SLICED") == 0) {
+        return rt_awq_load_safetensors_awq_sliced(st, a, nargs, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "AWQ_LOAD_SAFETENSORS_GPTQ") == 0) {
         return rt_awq_load_safetensors(st, true, a, nargs, errcode, errbuf, errsz);
