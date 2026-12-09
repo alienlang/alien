@@ -45,6 +45,7 @@
   (import dw.plan :as p)
   (import dw.exec_scan :as es)
   (import dw.aql_exec_agg :as av)
+  (import dw.aql_exec_util :as au)
 
   ;; ---------------------------------------------------------------------------
   ;; 0. Shared 32-bit-per-word Fixnum-Safe Bitset Primitives (shift+mask, 0 division!)
@@ -1237,11 +1238,8 @@
     (g-cap i64) (g-cnt i64) (g-keys i64-vec) (g-used u8-vec) (g-cd i64-vec) (g-csum i64-vec)
     (p-cap i64) (p-cnt i64) (p-gkeys i64-vec) (p-vals i64-vec) (p-used u8-vec))
 
-  (def- hash-k ((k i64) (mask i64)) -> i64
-    (let* ((h1 (fxxor k (fxshr k 29))) (h2 (fx* h1 1140071481932319847)))
-      (fxand (fxxor h2 (fxshr h2 27)) mask)))
   (def- hash-pair ((a i64) (b i64) (mask i64)) -> i64
-    (hash-k (fxxor a (fx* b 2654435761)) mask))
+    (au/dw-hash-i64-slot (fxxor a (fx* b 2654435761)) mask))
 
   (def dw-ext-plan-grp-cd ((tbl c/DwTable) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (? DwGrpCdPlan)
     (let* ((sc (c/dwtable-schema tbl)) (ng (pvec-len gcs)) (na (pvec-len aggs)))
@@ -1309,7 +1307,7 @@
       (if (fx= (u8-vec-ref ous ri) 1)
         (let ((k (i64-vec-ref oks ri)))
           (ght-rehash-ins oks ous ocd ocs ri ocap k (i64-vec-ref ocd ri) (i64-vec-ref ocs ri)
-                          (hash-k k nmask) nmask nks nus ncd ncs
+                          (au/dw-hash-i64-slot k nmask) nmask nks nus ncd ncs
                           sc pl items lo hi c0 c1 c2 cdc idx cm i n gcnt pcap pcnt pgks pvs pus))
         (ght-rehash-lp oks ous ocd ocs (fx+ ri 1) ocap nmask nks nus ncd ncs
                        sc pl items lo hi c0 c1 c2 cdc idx cm i n gcnt pcap pcnt pgks pvs pus))))
@@ -1383,12 +1381,12 @@
                    -> (res/Result DwGrpCdState s/DwErr)
     (if (fx= (u8-vec-ref pus sl) 0)
       (let ((gmask (fx- gcap 1)))
-        (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 1 dcs (hash-k gk gmask) gmask
+        (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 1 dcs (au/dw-hash-i64-slot gk gmask) gmask
                     gcap gcnt gks gus gcds gcss pcap (fx+ pcnt 1)
                     (i64-vec-set pgks sl gk) (i64-vec-set pvs sl v) (u8-vec-set pus sl 1)))
       (if (and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v))
         (let ((gmask (fx- gcap 1)))
-          (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 0 dcs (hash-k gk gmask) gmask
+          (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 0 dcs (au/dw-hash-i64-slot gk gmask) gmask
                       gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus))
         (cd-p-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk v dcs (fxand (fx+ sl 1) pmask) pmask
                     gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus))))
@@ -1422,7 +1420,7 @@
              (cd-p-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk v dcs (hash-pair gk v pmask) pmask
                          gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus))
            (let ((gmask (fx- gcap 1)))
-             (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 0 dcs (hash-k gk gmask) gmask
+             (cd-g-probe sc pl items lo hi c0 c1 c2 cdc idx cm i n gk 0 dcs (au/dw-hash-i64-slot gk gmask) gmask
                          gcap gcnt gks gus gcds gcss pcap pcnt pgks pvs pus)))))))
 
   (def- cd-next-chunk ((sc s/DwSchema) (pl DwGrpCdPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
@@ -1484,7 +1482,7 @@
                     (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec) (pmask i64) (pcnt i64) (gk i64) (v i64) (sl i64)
                     (sts (list DwGrpCdState)) (src DwGrpCdState) (si i64) (scap i64)) -> DwGrpCdState
     (if (fx= (u8-vec-ref pus sl) 0)
-      (mg-g-probe gks gus gcds gcss gmask gcnt gk 1 0 (hash-k gk gmask)
+      (mg-g-probe gks gus gcds gcss gmask gcnt gk 1 0 (au/dw-hash-i64-slot gk gmask)
                   (i64-vec-set pgks sl gk) (i64-vec-set pvs sl v) (u8-vec-set pus sl 1) pmask (fx+ pcnt 1)
                   sts 0 src si scap)
       (if (and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v))
@@ -1511,7 +1509,7 @@
              (mg-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt (cdr sts) 0 nx 0 (dwgrpcdstate-p-cap nx))))
          (if (fx= (u8-vec-ref (dwgrpcdstate-g-used src) si) 1)
            (let ((gk (i64-vec-ref (dwgrpcdstate-g-keys src) si)) (cs (i64-vec-ref (dwgrpcdstate-g-csum src) si)))
-             (mg-g-probe gks gus gcds gcss gmask gcnt gk 0 cs (hash-k gk gmask)
+             (mg-g-probe gks gus gcds gcss gmask gcnt gk 0 cs (au/dw-hash-i64-slot gk gmask)
                          pgks pvs pus pmask pcnt sts 1 src si scap))
            (mg-cd-lp gks gus gcds gcss gmask gcnt pgks pvs pus pmask pcnt sts 1 src (fx+ si 1) scap))))))
 
@@ -1678,9 +1676,10 @@
   ;; Zero-boxing TopN directly over columnar DwTable for non-null F64 primary sort key (lim+off <= 128 -> Q18/Q11/Q2!).
   (def dw-ext-table-topn ((tbl c/DwTable) (keys (pvec p/DwSortKey)) (lim i64) (off i64))
                          -> (? (list (pvec s/DwVal)))
-    (let ((nk (pvec-len keys)) (kcap (fx+ off lim)))
-      (if (or (fx= nk 0) (fx<= lim 0) (fx< off 0) (fx> kcap 128)) nil
-        (let* ((sc (c/dwtable-schema tbl)) (sk0 (pvec-ref keys 0)) (scol (p/dwsortkey-col sk0))
+    (let ((nk (pvec-len keys)))
+      (if (or (fx= nk 0) (fx<= lim 0) (fx> lim 128) (fx< off 0) (fx> off 128) (fx> (fx+ off lim) 128)) nil
+        (let* ((kcap (fx+ off lim))
+               (sc (c/dwtable-schema tbl)) (sk0 (pvec-ref keys 0)) (scol (p/dwsortkey-col sk0))
                (ty0 (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) scol))))
           (if (not (match ty0 (s/DwF64 t) (_ nil))) nil
             (let* ((sts (c/dwtable-stripes tbl))
