@@ -1440,6 +1440,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ((argc == int64_t{3}) ||
           al_string_eq_at(xa_bi_name(hn), int64_t{0}, "strbuf-") ||
           (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= int64_t{0}) ||
+          ((argc == int64_t{4}) && al_equal(xa_bi_name(hn), "u8-vec-fill")) ||
           ((argc == int64_t{5}) && al_equal(xa_bi_name(hn), "u8-vec-copy-str-2d"))) &&
         (!(al_is_null(xa_air_l_fbip_upd_lbl(hn, args, env, st))))) {
         return xa_air_l_eval_args(
@@ -1670,6 +1671,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{7};
   } else if ((argc == int64_t{8}) && al_equal(bn, "u8-vec-blit-2d")) {
     return int64_t{0};
+  } else if ((argc == int64_t{5}) && al_equal(bn, "u8-vec-copy")) {
+    return int64_t{0};
   } else if ((argc == int64_t{7}) && al_equal(bn, "f32-vec-dot-rows")) {
     return int64_t{6};
   } else if ((argc == int64_t{6}) &&
@@ -1693,11 +1696,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-/// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
+/// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 [[nodiscard]] AlVal xa_air_l_ro_upd_base(auto bn) {
   if (al_equal(bn, "f32-vec-rng-select")) {
     return "i32-vec";
-  } else if (al_equal(bn, "u8-vec-blit-2d")) {
+  } else if (al_equal(bn, "u8-vec-blit-2d") || al_equal(bn, "u8-vec-copy")) {
     return "u8-vec";
   } else if (al_equal(bn, "i64-vec-ntt") ||
     al_equal(bn, "i64-vec-pqmul") ||
@@ -1725,9 +1728,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(bn, "f32-vec-set") ||
       al_equal(bn, "i32-vec-set") ||
       al_equal(bn, "u8-vec-set") ||
+      al_equal(bn, "u8-vec-set-u16") ||
+      al_equal(bn, "u8-vec-set-u32") ||
+      al_equal(bn, "u8-vec-set-u56") ||
       al_equal(bn, "u8-vec-copy-str") ||
       al_equal(bn, "map-put") ||
       al_equal(bn, "ffi-read-f64-vec-into!"))) {
+    return int64_t{0};
+  } else if ((argc == int64_t{4}) && al_equal(bn, "u8-vec-fill")) {
     return int64_t{0};
   } else if ((argc == int64_t{5}) && al_equal(bn, "u8-vec-copy-str-2d")) {
     return int64_t{0};
@@ -1868,6 +1876,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(bn, "u8-vec-copy-str-2d")) {
     if (al_equal(xa_air_l_uniq_expr_base(al_head(args), env, st), "u8-vec")) {
       return "rt_fbip_u8_vec_copy_str_2d";
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(bn, "u8-vec-fill")) {
+    if (al_equal(xa_air_l_uniq_expr_base(al_head(args), env, st), "u8-vec")) {
+      return "rt_fbip_u8_vec_fill";
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(bn, "u8-vec-set-u16") ||
+    al_equal(bn, "u8-vec-set-u32") ||
+    al_equal(bn, "u8-vec-set-u56")) {
+    if (al_equal(xa_air_l_uniq_expr_base(al_head(args), env, st), "u8-vec")) {
+      return al_cat("rt_fbip_", al_sub(al_nth(int64_t{1}, xa_builtin_info(bn)), int64_t{5}, al_len(al_nth(int64_t{1}, xa_builtin_info(bn)))));
     } else {
       return nullptr;
     }

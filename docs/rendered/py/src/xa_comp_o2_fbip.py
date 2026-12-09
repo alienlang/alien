@@ -431,6 +431,9 @@ def xa_o2_fbip_body_mask_loop(stk, fname, mask):
                     al_equal(hn, "f32-vec-set") or
                     al_equal(hn, "i32-vec-set") or
                     al_equal(hn, "u8-vec-set") or
+                    al_equal(hn, "u8-vec-set-u16") or
+                    al_equal(hn, "u8-vec-set-u32") or
+                    al_equal(hn, "u8-vec-set-u56") or
                     al_equal(hn, "f64-vec-axpy")) else m1)))))
                 return xa_o2_fbip_body_mask_loop(cons(tail(e), rem), fname, m2)
             else:
@@ -690,7 +693,10 @@ def xa_o2_fresh_vec_p(expr, shad, mod):
                     "f64-vec-axpy",
                     "f32-vec-set",
                     "i32-vec-set",
-                    "u8-vec-set"
+                    "u8-vec-set",
+                    "u8-vec-set-u16",
+                    "u8-vec-set-u32",
+                    "u8-vec-set-u56"
                 )
             else:
                 return None
@@ -810,6 +816,9 @@ def xa_o2_vlin_safe_read_push(hn, args, active, shad, funs, rem):
                 "f32-vec-ref",
                 "i32-vec-ref",
                 "u8-vec-ref",
+                "u8-vec-u16-at",
+                "u8-vec-u32-at",
+                "u8-vec-u56-at",
                 "at"
             )):
                 if al_truthy(xa_o2_is_var_p(head(args), active)):
@@ -857,7 +866,10 @@ def xa_o2_vlin_self_arg_k(ak, active, shad, funs):
             al_equal(op, "put") or
             al_equal(op, "f32-vec-set") or
             al_equal(op, "i32-vec-set") or
-            al_equal(op, "u8-vec-set")):
+            al_equal(op, "u8-vec-set") or
+            al_equal(op, "u8-vec-set-u16") or
+            al_equal(op, "u8-vec-set-u32") or
+            al_equal(op, "u8-vec-set-u56")):
             if al_truthy(xa_o2_is_var_p(head(args), active)):
                 return cons(1, [nth(1, args), nth(2, args)])
             else:

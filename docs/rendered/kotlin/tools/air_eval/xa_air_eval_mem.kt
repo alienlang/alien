@@ -3409,6 +3409,30 @@ fun xairePackedRtSpec(rname: String): Any? {
         "rt_b_u8_vec_set", "rt_fbip_u8_vec_set" -> {
             return Pair(3L, u8VecSet)
         }
+        "rt_b_u8_vec_u16_at" -> {
+            return Pair(2L, u8VecU16At)
+        }
+        "rt_b_u8_vec_u32_at" -> {
+            return Pair(2L, u8VecU32At)
+        }
+        "rt_b_u8_vec_u56_at" -> {
+            return Pair(2L, u8VecU56At)
+        }
+        "rt_b_u8_vec_set_u16", "rt_fbip_u8_vec_set_u16" -> {
+            return Pair(3L, u8VecSetU16)
+        }
+        "rt_b_u8_vec_set_u32", "rt_fbip_u8_vec_set_u32" -> {
+            return Pair(3L, u8VecSetU32)
+        }
+        "rt_b_u8_vec_set_u56", "rt_fbip_u8_vec_set_u56" -> {
+            return Pair(3L, u8VecSetU56)
+        }
+        "rt_b_u8_vec_copy", "rt_fbip_u8_vec_copy" -> {
+            return Pair(5L, u8VecCopy)
+        }
+        "rt_b_u8_vec_fill", "rt_fbip_u8_vec_fill" -> {
+            return Pair(4L, u8VecFill)
+        }
         "rt_b_u8_vec_sum" -> {
             return Pair(1L, u8VecSum)
         }

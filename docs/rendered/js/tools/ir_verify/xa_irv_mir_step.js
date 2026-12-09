@@ -981,13 +981,7 @@ function xavAmirStepRegs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         const mnhr = xavRtTbl(rtTbls, 5n, null);
         return (al_bool((!(mnhr === null))) && al_bool(mnhr.has(fnName)));
       })()) ||
-      (!(((op === 11n) && (xavI1(ins) === 12n) && (xavI2(ins) > 0n) && ((xavI2(ins) & 7n) === 0n)) ||
-        ((op === 14n) &&
-          (xavI1(ins) === 12n) &&
-          (!((amask & xavBitm(xavI2(ins))) === 0n)) &&
-          (xavI3(ins) > 0n) &&
-          ((xavI3(ins) & 7n) === 0n)) ||
-        ((op === 1n) && (xavI1(ins) === 12n) && (!((r12b & xavBitm(xavI2(ins))) === 0n)))))))) {
+      (!(al_truthy(xavAmirHpR12OkP(ins, fpm, r12b))))))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": unauthorized write to nursery pointer r12")];
   } else if ((!(al_equal(nhrRerr, "")))) {
     return [null, st, nhrRerr];
@@ -1313,6 +1307,7 @@ function xavAmirStepCs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, 
     );
     const fpm1 = xavAmirLinkTaintFpm(xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3), ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm, xavAmirFnT2InB(rtTbls, fnName));
     const fpm1u = xavAmirUsStep(ins, op, mkind, base, disp, width, rsp, framed, fpm, fpm1);
+    const fpm1h = xavAmirHpStep(ins, op, wmask, r12BorrowedP, fpm, fpm1u);
     const nhrSeed = (
       (nhrCs0 === nhrCs3)
         ? 0n
@@ -1339,16 +1334,16 @@ function xavAmirStepCs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, 
     const cd0b = ((nhrSeed === 0n) ? cd0 : (cd0 | al_wrap((nhrSeed << 21n))));
     const cd1 = xavAmirAdrCdFast(ins, prevIns, op, mkind, base, st, cd0b, fpm, amask, aux, rmask, wmask, codeLbls);
     if (((op === 18n) || (op === 20n) || (op === 19n))) {
-      return xavAmirStepPushPop(ins, prevIns, st, fnName, idx, metaNgc, l2b, codeLbls, sw, f4, soffs1, am1, b1, aux1, fpm1u, cd1, inMirNhr);
+      return xavAmirStepPushPop(ins, prevIns, st, fnName, idx, metaNgc, l2b, codeLbls, sw, f4, soffs1, am1, b1, aux1, fpm1h, cd1, inMirNhr);
     } else if ((((op === 1n) && (xavI1(ins) === 5n) && (xavI2(ins) === 4n)) ||
       ((op === 1n) && (xavI1(ins) === 4n) && (xavI2(ins) === 5n)) ||
       ((op === 12n) && (xavI1(ins) === 4n)) ||
       ((op === 11n) && (xavI1(ins) === 4n)))) {
-      return xavAmirStepRsp(ins, prevIns, st, fnName, idx, l2b, codeLbls, sw, f4, soffs1, am1, b1, aux1, fpm1u, cd1);
+      return xavAmirStepRsp(ins, prevIns, st, fnName, idx, l2b, codeLbls, sw, f4, soffs1, am1, b1, aux1, fpm1h, cd1);
     } else if (((op === 9n) || (op === 59n))) {
       return xavAmirStepCall(ins, prevIns, st, fnName, idx, metaNgc, rtTbls, l2b, codeLbls, sw, f4, soffs1, am1, b1, aux1);
     } else {
-      return xavAmirStepCtl(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, l2b, codeLbls, rtTbls, (wmask | ((al_truthy(isJtblLast) ? 65536n : 0n) | (al_truthy(mvCmovP) ? 131072n : 0n))), f4, soffs1, am1, b1, aux1, fpm1u, cd1, sw);
+      return xavAmirStepCtl(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, l2b, codeLbls, rtTbls, (wmask | ((al_truthy(isJtblLast) ? 65536n : 0n) | (al_truthy(mvCmovP) ? 131072n : 0n))), f4, soffs1, am1, b1, aux1, fpm1h, cd1, sw);
     }
   }
 }
@@ -1698,7 +1693,7 @@ function xavAmirCallPostSt(ins, prevIns, st, fnName, tgt, isGcCall, rtTbls, l2b,
   const naux = xavAmirPackAux(0n, nauxFx, 0n);
   const nnfx0 = (nfx & keep);
   const nnfx = (al_truthy(writesRax) ? xavNfxPut(nnfx0, 0n, xavRtNonfxRetP(tgt)) : nnfx0);
-  const nfpm = (
+  const nfpm0 = (
     al_truthy(xavFpmBareP(fpm))
       ? fpm
       : xavAmirLlblClr(
@@ -1706,6 +1701,7 @@ function xavAmirCallPostSt(ins, prevIns, st, fnName, tgt, isGcCall, rtTbls, l2b,
         (al_equal(tgt, "rt_tail_guard_chk") ? 0n : gclr)
       )
   );
+  const nfpm = xavAmirHpStepCall(tgt, fpm, nfpm0);
   const ncd = xavAmirCallDeadCd(al_at(st, 13n), tgt, gset, gclr);
   const nflCall = (() => {
     const fc = xavFlagClr(f4, 31232n);
@@ -3523,7 +3519,15 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
             ? ubEdges1
             : xavUbndMarkEdges(ubEdges1, ubBlk, al_at(desc, 18n), al_at(desc, 14n), null)
         );
-        const ubEdges = ((al_at(desc, 17n) === null) ? ubEdges0 : xavAmirMarkCloEdges(ubEdges0, al_at(desc, 17n), null));
+        const ubEdges2 = ((al_at(desc, 17n) === null) ? ubEdges0 : xavAmirMarkCloEdges(ubEdges0, al_at(desc, 17n), null));
+        const ubEdges = (() => {
+          const [hpBlk, hpReg, hpD] = xavAmirHpProveEdge(imap, s, e, l2b, nb1, al_at(outSt, 10n));
+          if ((hpBlk < 0n)) {
+            return ubEdges2;
+          } else {
+            return xavAmirMarkHpEdges(ubEdges2, hpBlk, hpReg, hpD, null);
+          }
+        })();
         const allEdges = (
           al_truthy(xavFpmBareP(al_at(outSt, 10n)))
             ? ((cedges === null) ? ubEdges : xavAppendFast(ubEdges, cedges))
@@ -4046,63 +4050,72 @@ function xavVerifyAirFormRt(form, rtTbls) {
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const strictP = xavRtStrictUnprivP(rtTbls);
           const allowFpx = xavRtImageFpxP(rtTbls);
-          const [bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt] = (
+          const d4aErr = (
+            ((!al_truthy(strictP)) && ((!(hmod === null)) || (!(lmod === null))))
+              ? xavAmirCheckUnprivD4aFns(mirFns)
+              : null
+          );
+          if ((!(d4aErr === null))) {
+            return [null, ("[" + al_str(mode) + " MIR] " + d4aErr), al_wrap((nfH + nfL)), 0n, 0n];
+          } else {
+            const [bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt] = (
   ((mirFns === null) || (!(dupErr === null)))
     ? [null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]
     : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx])
 );
-          const fnMvmin1 = (
-            ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
-              ? xavT2SeedRawMvMvmin(nth(4n, form), lmod, fnMvmin, icache)
-              : fnMvmin
-          );
-          const mirNhr = (
-            ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
-              ? xavAmirComputeNhrSet(mirFns, nth(0n, rtTbls), icache)
-              : new Map()
-          );
-          const mirIpra = (
-            ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
-              ? xavAmirComputeIpra(mirFns, mirNhr, icache)
-              : new Map()
-          );
-          const dumpNoTc = (
-            ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
-              ? xavAmirDumpNoTcP(mirFns)
-              : null
-          );
-          const tbls = [
-            nth(0n, rtTbls),
-            nth(1n, rtTbls),
-            nth(2n, rtTbls),
-            nth(3n, rtTbls),
-            nth(4n, rtTbls),
-            mirNhr,
-            strictP,
-            fnAmasks,
-            fnMvmin1,
-            icache,
-            envCallers,
-            envRoots,
-            envExt,
-            mirIpra,
-            dumpNoTc,
-            xavT2InBytesMap(nth(4n, form), lmod, new Map())
-          ];
-          const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : ((!(bErr === null)) ? [null, bErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0n, 0n))));
-          if ((okM === null)) {
-            return [null, (
-              ((!(dupErr === null)) || (!(bErr === null)))
-                ? ("[" + al_str(mode) + " MIR] " + msgM)
-                : xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, al_str(mode), msgM)
-            ), al_wrap((nfH + nfL)), mFns, mInsts];
-          } else {
-            const v2P = al_equal(nth(1n, xavMirDumpRootOf(form, "x64")), 2n);
-            const [okT2, msgT2] = xavX64Tier2VerifyMod(nth(4n, form), lmod, v2P);
-            if ((okT2 === null)) {
-              return [null, ("[" + al_str(mode) + " MIR-T2] " + msgT2), al_wrap((nfH + nfL)), mFns, mInsts];
+            const fnMvmin1 = (
+              ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
+                ? xavT2SeedRawMvMvmin(nth(4n, form), lmod, fnMvmin, icache)
+                : fnMvmin
+            );
+            const mirNhr = (
+              ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
+                ? xavAmirComputeNhrSet(mirFns, nth(0n, rtTbls), icache)
+                : new Map()
+            );
+            const mirIpra = (
+              ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
+                ? xavAmirComputeIpra(mirFns, mirNhr, icache)
+                : new Map()
+            );
+            const dumpNoTc = (
+              ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
+                ? xavAmirDumpNoTcP(mirFns)
+                : null
+            );
+            const tbls = [
+              nth(0n, rtTbls),
+              nth(1n, rtTbls),
+              nth(2n, rtTbls),
+              nth(3n, rtTbls),
+              nth(4n, rtTbls),
+              mirNhr,
+              strictP,
+              fnAmasks,
+              fnMvmin1,
+              icache,
+              envCallers,
+              envRoots,
+              envExt,
+              mirIpra,
+              dumpNoTc,
+              xavT2InBytesMap(nth(4n, form), lmod, new Map())
+            ];
+            const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : ((!(bErr === null)) ? [null, bErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0n, 0n))));
+            if ((okM === null)) {
+              return [null, (
+                ((!(dupErr === null)) || (!(bErr === null)))
+                  ? ("[" + al_str(mode) + " MIR] " + msgM)
+                  : xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, al_str(mode), msgM)
+              ), al_wrap((nfH + nfL)), mFns, mInsts];
             } else {
-              return [true, "OK", al_wrap((nfH + nfL)), mFns, mInsts];
+              const v2P = al_equal(nth(1n, xavMirDumpRootOf(form, "x64")), 2n);
+              const [okT2, msgT2] = xavX64Tier2VerifyMod(nth(4n, form), lmod, v2P);
+              if ((okT2 === null)) {
+                return [null, ("[" + al_str(mode) + " MIR-T2] " + msgT2), al_wrap((nfH + nfL)), mFns, mInsts];
+              } else {
+                return [true, "OK", al_wrap((nfH + nfL)), mFns, mInsts];
+              }
             }
           }
         }

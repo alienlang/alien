@@ -15,11 +15,17 @@
 /* Upper bounds of one record, so every buffer is static (no allocator in freestanding builds). */
 #define MAX_FLOATS (1u << 16)
 #define MAX_BLOCKS (MAX_FLOATS / 32u)
+#define MAX_KBLOCKS (MAX_FLOATS / 256u)
+#define MAX_L2_M 16u
+#define MAX_L2_NB 32u
 
 static float g_x_static[MAX_FLOATS];
 static float g_y_static[MAX_FLOATS];
 static uint8_t g_w_static[MAX_BLOCKS * AMPK_Q8_0_BYTES];
 static uint8_t g_a_static[MAX_BLOCKS * AMPK_A8_32_BYTES];
+static uint8_t g_wq3[MAX_KBLOCKS * AMPK_Q6_K_Q_BYTES];
+static uint8_t g_wh3[MAX_KBLOCKS * AMPK_Q6_K_HDR_BYTES];
+static uint8_t g_ws2[MAX_L2_NB * 16u];
 
 /* The input buffers. Where the platform offers guard pages (hx_guarded) each ends where an inaccessible page
  * begins, and every record's inputs are placed at the end of their buffer, so a kernel that reads past n
@@ -205,6 +211,98 @@ static int run_dot_q(cursor *c, const ampk_tier *tier, long idx, int q4) {
     return 1;
 }
 
+/* QA256 k x... status payload: A8_256 quantization (Section 5.4, Appendix A.9). */
+static int run_qa256(cursor *c, const ampk_tier *tier, long idx) {
+    size_t k;
+    uint32_t want_status;
+    if (!parse_dec(next_token(c), &k) || k == 0 || k % 256 != 0 || k > MAX_FLOATS) return 0;
+    g_x = g_xb + (MAX_FLOATS - k);
+    if (!parse_floats(c, g_x, k) || !parse_u32(next_token(c), &want_status)) return 0;
+    const char *payload = next_token(c);
+    if (payload == 0) return 0;
+    size_t nbytes = (k / 256u) * AMPK_A8_256_BYTES;
+    if (want_status == AMPK_OK) {
+        if (!parse_bytes(payload, g_want, nbytes)) return 0;
+    } else if (!hx_streq(payload, "-")) {
+        return 0;
+    }
+    for (size_t i = 0; i < GUARD_BYTES; i++) g_got[nbytes + i] = GUARD_FILL;
+    int rc = tier->quant_a8_256(g_x, k, g_got);
+    for (size_t i = 0; i < GUARD_BYTES; i++) {
+        if (g_got[nbytes + i] != GUARD_FILL) {
+            report("QA256 wrote past output", idx, (uint32_t)i, GUARD_FILL);
+            break;
+        }
+    }
+    if ((uint32_t)rc != want_status) {
+        report("QA256 status", idx, (uint32_t)rc, want_status);
+    } else if (rc == AMPK_OK) {
+        size_t i = first_difference(g_got, g_want, nbytes);
+        if (i < nbytes) report_byte(idx, i, g_got[i], g_want[i]);
+    }
+    return 1;
+}
+
+/* DQ4K / DQ6K nb w_hex a_hex want_hex: checks BOTH Layout 0 and Layout 3 split arrays bit-exact. */
+static int run_dot_k(cursor *c, const ampk_tier *tier, long idx, int q6) {
+    size_t nb;
+    uint32_t want;
+    size_t wb = q6 ? AMPK_Q6_K_BYTES : AMPK_Q4_K_BYTES;
+    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_KBLOCKS) return 0;
+    g_w = g_wb + (sizeof g_w_static - nb * wb);
+    g_a = g_ab + (sizeof g_a_static - nb * AMPK_A8_256_BYTES);
+    if (!parse_bytes(next_token(c), g_w, nb * wb) ||
+        !parse_bytes(next_token(c), g_a, nb * AMPK_A8_256_BYTES) || !parse_u32(next_token(c), &want)) {
+        return 0;
+    }
+    float r0 = q6 ? tier->dot_q6_k(g_w, g_a, nb) : tier->dot_q4_k(g_w, g_a, nb);
+    if (ampk_f32_bits(r0) != want) report(q6 ? "DQ6K" : "DQ4K", idx, ampk_f32_bits(r0), want);
+    for (size_t s = 0; s < nb; s++) {
+        if (q6) {
+            AMPK_MEMCPY(g_wq3 + s * AMPK_Q6_K_Q_BYTES, g_w + s * AMPK_Q6_K_BYTES, AMPK_Q6_K_Q_BYTES);
+            AMPK_MEMCPY(g_wh3 + s * AMPK_Q6_K_HDR_BYTES, g_w + s * AMPK_Q6_K_BYTES + AMPK_Q6_K_Q_BYTES, AMPK_Q6_K_HDR_BYTES);
+        } else {
+            AMPK_MEMCPY(g_wh3 + s * AMPK_Q4_K_HDR_BYTES, g_w + s * AMPK_Q4_K_BYTES, AMPK_Q4_K_HDR_BYTES);
+            AMPK_MEMCPY(g_wq3 + s * AMPK_Q4_K_Q_BYTES, g_w + s * AMPK_Q4_K_BYTES + AMPK_Q4_K_HDR_BYTES, AMPK_Q4_K_Q_BYTES);
+        }
+    }
+    float r3 = q6 ? tier->dot_q6_k_l3(g_wq3, g_wh3, g_a, nb) : tier->dot_q4_k_l3(g_wq3, g_wh3, g_a, nb);
+    if (ampk_f32_bits(r3) != want) report(q6 ? "DQ6K_L3" : "DQ4K_L3", idx, ampk_f32_bits(r3), want);
+    return 1;
+}
+
+/* DL28 / DL24 m nb wq_hex ws_hex a_0 ... a_{m-1} want_0 ... want_{8*m-1}: Layout 2 (R=8, C=8). */
+static int run_dot_l2(cursor *c, const ampk_tier *tier, long idx, int q4) {
+    size_t m, nb;
+    if (!parse_dec(next_token(c), &m) || m == 0 || m > MAX_L2_M) return 0;
+    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_L2_NB) return 0;
+    size_t qbytes = nb * (q4 ? 128u : 256u);
+    size_t sbytes = nb * 16u;
+    size_t abytes = nb * AMPK_A8_32_BYTES;
+    g_w = g_wb + (sizeof g_w_static - qbytes);
+    g_a = g_ab + (sizeof g_a_static - m * abytes);
+    if (!parse_bytes(next_token(c), g_w, qbytes) || !parse_bytes(next_token(c), g_ws2, sbytes)) return 0;
+    const uint8_t *ap[MAX_L2_M];
+    for (size_t t = 0; t < m; t++) {
+        ap[t] = g_a + t * abytes;
+        if (!parse_bytes(next_token(c), g_a + t * abytes, abytes)) return 0;
+    }
+    uint32_t want[MAX_L2_M * 8u];
+    for (size_t i = 0; i < m * 8u; i++) {
+        if (!parse_u32(next_token(c), &want[i])) return 0;
+    }
+    float out[MAX_L2_M * 8u];
+    if (q4) tier->dot_q4_0_l2(g_w, g_ws2, ap, m, nb, out);
+    else tier->dot_q8_0_l2(g_w, g_ws2, ap, m, nb, out);
+    for (size_t i = 0; i < m * 8u; i++) {
+        if (ampk_f32_bits(out[i]) != want[i]) {
+            report(q4 ? "DL24" : "DL28", idx, ampk_f32_bits(out[i]), want[i]);
+            break;
+        }
+    }
+    return 1;
+}
+
 static int run_dot_f32(cursor *c, const ampk_tier *tier, long idx) {
     size_t n;
     uint32_t want;
@@ -252,8 +350,13 @@ static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long i
         return 1;
     }
     if (hx_streq(kind, "QA8")) return run_qa8(c, tier, idx);
+    if (hx_streq(kind, "QA256")) return run_qa256(c, tier, idx);
     if (hx_streq(kind, "DQ8")) return run_dot_q(c, tier, idx, 0);
     if (hx_streq(kind, "DQ4")) return run_dot_q(c, tier, idx, 1);
+    if (hx_streq(kind, "DQ4K")) return run_dot_k(c, tier, idx, 0);
+    if (hx_streq(kind, "DQ6K")) return run_dot_k(c, tier, idx, 1);
+    if (hx_streq(kind, "DL28")) return run_dot_l2(c, tier, idx, 0);
+    if (hx_streq(kind, "DL24")) return run_dot_l2(c, tier, idx, 1);
     if (hx_streq(kind, "DF32")) return run_dot_f32(c, tier, idx);
     if (hx_streq(kind, "MAX") || hx_streq(kind, "MIN") || hx_streq(kind, "RELU")) return run_cmp(c, kind, idx);
     return 0;
@@ -270,6 +373,7 @@ typedef struct {
 static int run_records(void *ctx) {
     run_ctx *rc = ctx;
     if (rc->tier->quant_a8_32(g_x, 33, g_got) != AMPK_ERR_ARG) report("QA8 k = 33 status", 0, 0, AMPK_ERR_ARG);
+    if (rc->tier->quant_a8_256(g_x, 257, g_got) != AMPK_ERR_ARG) report("QA256 k = 257 status", 0, 0, AMPK_ERR_ARG);
     const char *kind;
     while ((kind = next_token(rc->c)) != 0) {
         rc->n++;

@@ -52,7 +52,10 @@ def xa_air_pwf_rt_kind(rtn):
         return sym("i32")
     elif al_equal(rtn, "rt_fbip_f32_vec_set"):
         return sym("f32")
-    elif al_equal(rtn, "rt_fbip_u8_vec_set"):
+    elif (al_equal(rtn, "rt_fbip_u8_vec_set") or
+        al_equal(rtn, "rt_fbip_u8_vec_set_u16") or
+        al_equal(rtn, "rt_fbip_u8_vec_set_u32") or
+        al_equal(rtn, "rt_fbip_u8_vec_set_u56")):
         return sym("u8")
     elif al_truthy(string_eq_at(rtn, 0, "rt_fbip_strbuf_push_")):
         return sym("strbuf")
