@@ -103,6 +103,10 @@ static int is_physical_ios(void) {
 #endif
 }
 
+static uint64_t add_u64_sat(uint64_t a, uint64_t b) {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
 static int run_charged_bound(const host_cfg *c) {
     int on_mac = ampk_apple_is_ios_on_mac();
     ampk_open_opts opts;
@@ -172,11 +176,19 @@ static int run_charged_bound(const host_cfg *c) {
     uint32_t eff_ctx = bi.eff_ctx > 0u ? bi.eff_ctx : 16u;
     uint32_t n_pre = eff_ctx >= 8u ? 8u : 1u;
     int32_t prompt[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    if (ampk_prefill(m, prompt, (int32_t)n_pre, &err) != AMPK_OK) { ampk_close(m); return 2; }
+    if (ampk_prefill(m, prompt, (int32_t)n_pre, &err) != AMPK_OK) {
+        ampk_close(m);
+        if (drop_disc) munmap(drop_disc, dd_sz);
+        return 2;
+    }
     ampk_sampling samp = {0.0, 0, 1.0, 0.0, 1.0, 0u};
     int32_t tok = -1;
     for (uint32_t i = 0u; i + n_pre < eff_ctx; i++) {
-        if (ampk_decode(m, &samp, &tok, &err) != AMPK_OK) { ampk_close(m); return 2; }
+        if (ampk_decode(m, &samp, &tok, &err) != AMPK_OK) {
+            ampk_close(m);
+            if (drop_disc) munmap(drop_disc, dd_sz);
+            return 2;
+        }
     }
     uint64_t mid_cur = 0u, mid_peak = 0u, post_cur = 0u, post_peak = 0u;
     int mid_peak_ok = 0, post_peak_ok = 0;
@@ -186,8 +198,10 @@ static int run_charged_bound(const host_cfg *c) {
     if (drop_disc) munmap(drop_disc, dd_sz);
     (void)post_peak; (void)post_peak_ok;
 
-    uint64_t tol = c->r1_spread + 1048576ull;
-    if (!mid_ok || !mid_peak_ok || !post_ok || (post_cur + tol < pre_cur + c->r1_bytes)) {
+    uint64_t tol = add_u64_sat(c->r1_spread, 1048576ull);
+    uint64_t lhs = add_u64_sat(post_cur, tol);
+    uint64_t rhs = add_u64_sat(pre_cur, c->r1_bytes);
+    if (!mid_ok || !mid_peak_ok || !post_ok || (lhs < rhs)) {
         printf("[INCONCLUSIVE] apple-charged-bound: baseline drift pre_cur=%llu r1=%llu post_cur=%llu tol=%llu\n",
                (unsigned long long)pre_cur, (unsigned long long)c->r1_bytes,
                (unsigned long long)post_cur, (unsigned long long)tol);
