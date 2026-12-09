@@ -28,7 +28,8 @@
     psci-system-off-begin psci-system-reset-begin psci-step
     ;; PlatformOps wiring (zero anonymous lambdas)
     psci-reset-begin-hvc psci-reset-begin-smc psci-off-begin-hvc psci-off-begin-smc
-    psci-cpu-on-begin-legacy psci-cpu-on-begin-hvc psci-cpu-on-begin-smc psci-platform-ops)
+    psci-cpu-on-begin-legacy psci-cpu-on-begin-hvc psci-cpu-on-begin-smc
+    psci-platform-ops psci-platform-ops-bound)
 
   (import result :as res)
   (import os_hal_core :as hc)
@@ -417,24 +418,31 @@
   (def psci-cpu-on-begin-legacy ((_mpidr i64) (_entry i64)) -> ht/DrvState
     (ht/make-drvstate 0 (vec (OP-UNSUPPORTED) 0) ""))
 
-  ;; Named PlatformOps cpu-on-begin-bound for HVC conduit; binds ctx-id (1..2^32-1, 0 refused) as context_id/attempt-id.
+  ;; Named PlatformOpsBound cpu-on-begin-bound for HVC conduit; binds ctx-id (1..2^32-1, 0 refused).
   (def psci-cpu-on-begin-hvc ((mpidr i64) (entry i64) (ctx-id i64)) -> ht/DrvState
     (psci-cpu-on-begin (ht/FW-HVC) mpidr entry ctx-id 0 64 100000 ctx-id))
 
-  ;; Named PlatformOps cpu-on-begin-bound for SMC conduit; binds ctx-id (1..2^32-1, 0 refused) as context_id/attempt-id.
+  ;; Named PlatformOpsBound cpu-on-begin-bound for SMC conduit; binds ctx-id (1..2^32-1, 0 refused).
   (def psci-cpu-on-begin-smc ((mpidr i64) (entry i64) (ctx-id i64)) -> ht/DrvState
     (psci-cpu-on-begin (ht/FW-SMC) mpidr entry ctx-id 0 64 100000 ctx-id))
 
-  ;; Construct a validated AArch64 ht/PlatformOps backed by PSCI (refuses invalid conduit, version < 0.2 or cpu-count).
+  ;; Construct a validated 13-field AArch64 ht/PlatformOps backed by PSCI (refuses invalid conduit/version/cpus).
   (def psci-platform-ops ((conduit i64) (version i64) (dma-reset-qualified bool) (cpu-count i64))
       -> (res/Result ht/PlatformOps str)
     (if (not (and (psci-conduit-valid-p conduit) (psci-version-ok-p version) (inr cpu-count 1 4096)))
       (res/Err "ERR_ARG")
       (let ((po (if (fx= conduit (ht/FW-HVC))
                   (ht/make-platformops 2 1 1 conduit version -1 -1 dma-reset-qualified cpu-count
-                    psci-reset-begin-hvc psci-off-begin-hvc psci-cpu-on-begin-legacy psci-step
-                    psci-cpu-on-begin-hvc)
+                    psci-reset-begin-hvc psci-off-begin-hvc psci-cpu-on-begin-legacy psci-step)
                   (ht/make-platformops 2 1 1 conduit version -1 -1 dma-reset-qualified cpu-count
-                    psci-reset-begin-smc psci-off-begin-smc psci-cpu-on-begin-legacy psci-step
-                    psci-cpu-on-begin-smc))))
-        (if (hc/hal-platform-ok-p po) (res/Ok po) (res/Err "ERR_ARG"))))))
+                    psci-reset-begin-smc psci-off-begin-smc psci-cpu-on-begin-legacy psci-step))))
+        (if (hc/hal-platform-ok-p po) (res/Ok po) (res/Err "ERR_ARG")))))
+
+  ;; Construct a validated AArch64 ht/PlatformOpsBound pairing psci-platform-ops with ctx-id-bound CPU_ON.
+  (def psci-platform-ops-bound ((conduit i64) (version i64) (dma-reset-qualified bool) (cpu-count i64))
+      -> (res/Result ht/PlatformOpsBound str)
+    (match (psci-platform-ops conduit version dma-reset-qualified cpu-count)
+      ((res/Ok po)
+       (res/Ok (ht/make-platformopsbound po
+                 (if (fx= conduit (ht/FW-HVC)) psci-cpu-on-begin-hvc psci-cpu-on-begin-smc))))
+      ((res/Err e) (res/Err e)))))
