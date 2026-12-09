@@ -1,0 +1,1045 @@
+#!/usr/bin/env alien-run
+;;; tests/run_aliennet_test.aln -- Adversarial transition & invariant tests for AlienNet Phase 1.
+;;;
+;;; Verifies lib/os_net_abi.aln, lib/os_net_client.aln, lib/os_net_core_state.aln, and
+;;; lib/os_net_core.aln against docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 1.3 (K1..K18), 2.3,
+;;; 2.5, 3.2, 4.1-4.3, 4.5-4.9, 6.4, 9.2, 11, and Appendix A.1.
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_client :as cli)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+
+;; Assert ok is true; prints [FAIL] and returns nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] aliennet: " msg)) nil)))
+
+;; Build a standard caller identity on boot 1.
+(def- mk-caller ((dom i64) (gen i64)) -> cs/NetCaller
+  (cs/make-netcaller 1 dom gen))
+
+;; Build a default narrow NetDeriveSpec matching alien-browser's t2h grant.
+(def- mk-browser-derive-spec ((host str) (flags i64) (meta i64) (conns i64) (lease i64)) -> cs/NetDeriveSpec
+  (cs/make-netderivespec 1 16 4 1 meta flags host 443 443 conns 0 1048576 8388608 lease))
+
+;; Boot the canonical T2-host demo broker on boot 1 at now-ms = 1000.
+(def- boot-t2h () -> cs/NetBrokerState
+  (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil (cs/net-boot-prereqs-ok))
+    ((res/Ok st) st)
+    ((res/Err e) (error (cat "boot-t2h failed: " e)))))
+
+;; Boot the canonical T1 demo broker on boot 1 at now-ms = 1000.
+(def- boot-t1 () -> cs/NetBrokerState
+  (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t1) nil nil (cs/net-boot-prereqs-ok))
+    ((res/Ok st) st)
+    ((res/Err e) (error (cat "boot-t1 failed: " e)))))
+
+;; Build a string of n ASCII 'a' bytes for boundary sizing tests.
+(def- repeat-a-loop ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-a-loop (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; Return a string of n ASCII 'a' bytes.
+(def- repeat-a ((n i64)) -> str
+  (repeat-a-loop n (strbuf-new n)))
+
+;; Find the first slot ID owned by dom-id with given cap-kind in slots map.
+(def- find-dom-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-dom-slot-loop (cdr ks) slots dom kind)))))
+
+;; Find first slot ID owned by dom-id with given cap-kind.
+(def- find-dom-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
+  (find-dom-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
+
+;; Build an empty FlowSnapshot placeholder for non-FLOW test ConnRecords.
+(def- empty-flow-snap () -> abi/FlowSnapshot
+  (abi/make-flowsnapshot "" 0 0 0 0 0 0 "" 0 ""))
+
+;; Construct a ConnRecord bound to (oid, sid, dom, gen, ifc) in the given state.
+(def- mk-test-conn ((cid i64) (cgen i64) (oid i64) (state i64) (sid i64) (sep i64)
+                    (dom i64) (gen i64) (ifc i64) (iep i64) (max-resp i64)
+                    (icls i64) (isinks i64) (lease i64)) -> cs/ConnRecord
+  (cs/make-connrecord
+    cid cgen oid 0 state sid sep 0 1 dom gen 1 ifc iep
+    "93.184.216.34" "192.168.1.20" 1 "93.184.216.34" 443 3 16 "api.example.com" 1
+    0 0 0 0 1048576 max-resp icls isinks lease nil
+    0 (empty-flow-snap) 0 0 63 "" 0 0 nil 1))
+
+;; Attach a test ConnRecord via net-attach-conn and unwrap.
+(def- attach-conn-ok ((st cs/NetBrokerState) (c cs/ConnRecord)) -> cs/NetBrokerState
+  (match (core/net-attach-conn st c)
+    ((res/Ok st2) st2)
+    ((res/Err e) (error (cat "attach-conn-ok failed: " e)))))
+
+;; Update a slot's ingress-cls and ingress-sinks for K17 label tests.
+(def- set-slot-ingress ((st cs/NetBrokerState) (sid i64) (icls i64) (isinks i64)) -> cs/NetBrokerState
+  (let* ((s (get (cs/netbrokerstate-slots st) sid))
+         (s2 (cs/make-netcaprecord
+               (cs/netcaprecord-slot-id s) (cs/netcaprecord-cap-kind s)
+               (cs/netcaprecord-parent-slot-id s) (cs/netcaprecord-parent-slot-epoch s)
+               (cs/netcaprecord-depth s) (cs/netcaprecord-boot-id s)
+               (cs/netcaprecord-owner-dom s) (cs/netcaprecord-owner-gen s)
+               (cs/netcaprecord-grantor-dom s) (cs/netcaprecord-net-epoch s)
+               (cs/netcaprecord-slot-epoch s) (cs/netcaprecord-op-mask s)
+               (cs/netcaprecord-sink-mask s) (cs/netcaprecord-zone-mask s)
+               (cs/netcaprecord-scheme-mask s) (cs/netcaprecord-tls-mode s)
+               (cs/netcaprecord-kex-policy s) (cs/netcaprecord-pin-set-id s)
+               (cs/netcaprecord-resolver-id s) (cs/netcaprecord-meta-mask s)
+               (cs/netcaprecord-flags s) (cs/netcaprecord-host-pattern s)
+               (cs/netcaprecord-port-min s) (cs/netcaprecord-port-max s)
+               (cs/netcaprecord-max-conns s) (cs/netcaprecord-max-redirects s)
+               (cs/netcaprecord-max-req-bytes s) (cs/netcaprecord-max-resp-bytes s)
+               icls isinks (cs/netcaprecord-flow-method s) (cs/netcaprecord-flow-path s)
+               (cs/netcaprecord-lease-exp s) (cs/netcaprecord-active s)
+               (cs/netcaprecord-active-conns s) (cs/netcaprecord-bound s)
+               (cs/netcaprecord-burned-by-conn s) (cs/netcaprecord-burned-by-gen s)
+               (cs/netcaprecord-refs s))))
+    (cs/net-broker-with-slots st (put (cs/netbrokerstate-slots st) sid s2)
+                              (cs/netbrokerstate-next-slot-id st)
+                              (cs/netbrokerstate-total-slots st))))
+
+;; Check every AlienNet error code in os_net_abi is registered in os_sys.
+(def- check-err-codes-loop ((cs-list (list str)) (ok bool)) -> bool !io
+  (if (null cs-list)
+    ok
+    (let* ((c (car cs-list))
+           (ok1 (chk (sys/os-err-known-p c) (cat "os_sys missing error code: " c) ok)))
+      (check-err-codes-loop (cdr cs-list) ok1))))
+
+;; Test 1: ABI error codes and os_net_client constructors/handle helpers (Sections 2.3, 4.9, 11).
+(def- test-abi-and-client () -> bool !io
+  (let* ((ok t)
+         (ok (check-err-codes-loop (abi/net-err-codes) ok))
+         (ok (chk (equal (abi/net-err-reset) "ERR_NET_RESET") "net-err-reset" ok))
+         (ok (chk (equal (abi/net-err-timeout) "ERR_NET_TIMEOUT") "net-err-timeout" ok))
+         (ok (chk (equal (abi/net-err-proto) "ERR_NET_PROTO") "net-err-proto" ok))
+         (out-pend (cs/net-outcome-pending "" 7 3 nil))
+         (ok (chk (cli/net-outcome-pending-p out-pend) "client pending pred" ok))
+         (ok (chk (not (cli/net-outcome-ok-p out-pend)) "client not ok pred" ok))
+         (h-res (cli/net-handle-from-outcome out-pend (cli/NET-HANDLE-REQUEST)))
+         (ok (chk (res/ok-p h-res) "client handle extraction" ok))
+         (h (match h-res ((res/Ok x) x) ((res/Err _) (cli/make-nethandle 0 0 0))))
+         (ok (chk (cli/net-handle-valid-p h) "client handle valid" ok))
+         (ok (chk (res/err-p (cli/net-handle-from-outcome (cs/net-outcome-clean "ERR_ARG" nil) 1))
+                  "client handle from 0-handle outcome fails" ok))
+         (r1 (cli/net-req-request 3 "https://example.com/" "GET" nil "" 0))
+         (r2 (cli/net-req-open 3 "tcp://1.1.1.1:80"))
+         (r3 (cli/net-req-flow-export 9 4 "https://upload.alienos.example/v1/photos" ""))
+         (r4 (cli/net-req-poll h))
+         (r5 (cli/net-req-recv h 1024))
+         (r6 (cli/net-req-send h "hi"))
+         (r7 (cli/net-req-close h))
+         (dspec (cli/make-clientderivespec 1 16 4 1 0 1 "a.example" 443 443 1 0 1024 4096 2000))
+         (r8 (cli/net-req-derive 3 5 dspec))
+         (r9 (cli/net-req-revoke 3))
+         (r10 (cli/net-req-drop 3))
+         (r11 (cli/net-req-admin 1 (cli/NET-ADMIN-OP-KILL) 0))
+         (r12 (cli/net-req-listen 3 "tcp://127.0.0.1:8080"))
+         (r13 (cli/net-req-accept h))
+         (ok (chk (match r1 ((cli/NetReqRequest _ _ _ _ _ _) t) (_ nil)) "client req-request" ok))
+         (ok (chk (match r2 ((cli/NetReqOpen _ _) t) (_ nil)) "client req-open" ok))
+         (ok (chk (match r3 ((cli/NetReqFlowExport _ _ _ _) t) (_ nil)) "client req-flow" ok))
+         (ok (chk (match r4 ((cli/NetReqPoll _) t) (_ nil)) "client req-poll" ok))
+         (ok (chk (match r5 ((cli/NetReqRecv _ _) t) (_ nil)) "client req-recv" ok))
+         (ok (chk (match r6 ((cli/NetReqSend _ _) t) (_ nil)) "client req-send" ok))
+         (ok (chk (match r7 ((cli/NetReqClose _) t) (_ nil)) "client req-close" ok))
+         (ok (chk (match r8 ((cli/NetReqDerive _ _ _) t) (_ nil)) "client req-derive" ok))
+         (ok (chk (match r9 ((cli/NetReqRevoke _) t) (_ nil)) "client req-revoke" ok))
+         (ok (chk (match r10 ((cli/NetReqDrop _) t) (_ nil)) "client req-drop" ok))
+         (ok (chk (match r11 ((cli/NetReqAdmin _ _ _) t) (_ nil)) "client req-admin" ok))
+         (ok (chk (match r12 ((cli/NetReqListen _ _) t) (_ nil)) "client req-listen" ok))
+         (ok (chk (match r13 ((cli/NetReqAccept _) t) (_ nil)) "client req-accept" ok))
+         (ok (chk (cli/net-outcome-eof-p (cs/net-outcome-ok "eof" 0 0 0 0 "" 1 1 nil)) "client eof pred" ok)))
+    ok))
+
+;; Test 2: K16 & K18 boot minting, Section 2.5 prerequisites, interim vs post-interlock DMA, no phantom ifc 0.
+(def- test-K16-K18-boot-mint () -> bool !io
+  (let* ((ok t)
+         (pr-ok (cs/net-boot-prereqs-ok))
+         (pr-post (cs/net-boot-prereqs-post-interlock))
+         (p-t0 (prof/make-netpolicy (prof/PROFILE-T0) (prof/BACKEND-NONE) 0
+                                    (prof/os-net-zero-digest32) (prof/os-net-zero-digest32)
+                                    nil nil nil nil nil nil))
+         (b-t0 (cs/net-broker-boot 1 100 p-t0 nil nil pr-ok))
+         (ok (chk (res/ok-p b-t0) "T0 boot succeeds" ok))
+         (st-t0 (match b-t0 ((res/Ok x) x) ((res/Err _) (boot-t2h))))
+         (ok (chk (fx= (cs/netbrokerstate-total-slots st-t0) 0) "T0 mints 0 slots" ok))
+         (st-t1 (boot-t1))
+         (ok (chk (fx= (cs/netbrokerstate-total-slots st-t1) 3) "T1 mints 2 admin + 1 counter slot" ok))
+         ;; Neon H2 regression: native T1 has ifc_id = 1 and NO phantom ifc_id = 0.
+         (ok (chk (and (has (cs/netbrokerstate-ifcs st-t1) 1) (not (has (cs/netbrokerstate-ifcs st-t1) 0)))
+                  "T1 native policy has ifc 1 and no phantom ifc 0" ok))
+         (st-t2 (boot-t2h))
+         (ok (chk (fx= (cs/netbrokerstate-total-slots st-t2) 4) "T2h mints 2 admin + 2 grant slots" ok))
+         (ok (chk (has (cs/netbrokerstate-ifcs st-t2) 0) "host policy has pseudo-interface 0" ok))
+         ;; Neon L2 regression: implicit kernel and init have net-recv-ok = nil when uncertified.
+         (ok (chk (and (not (cs/netprincipal-net-recv-ok
+                              (get (cs/netbrokerstate-principals st-t2) (prof/DOM-KERNEL))))
+                       (not (cs/netprincipal-net-recv-ok
+                              (get (cs/netbrokerstate-principals st-t2) (prof/DOM-INIT)))))
+                  "implicit kernel/init net-recv-ok default nil" ok))
+         (ok (chk (fx= (find-dom-slot st-t2 (prof/DOM-KERNEL) (cs/NET-CAP-KIND-ADMIN)) 1) "kernel admin slot 1" ok))
+         (ok (chk (fx= (find-dom-slot st-t2 (prof/DOM-INIT) (cs/NET-CAP-KIND-ADMIN)) 2) "init admin slot 2" ok))
+         (ok (chk (fx= (find-dom-slot st-t2 (prof/DOM-FILES) (cs/NET-CAP-KIND-ENDPOINT)) 0) "files gets 0 slots" ok))
+         (ok (chk (res/ok-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t3w) nil nil pr-ok))
+                  "T3w boot succeeds" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 0 1000 (prof/os-net-demo-policy-t2h) nil nil pr-ok))
+                  "boot_id=0 rejected" ok))
+         ;; Opus H1 / Codex H6 regression: interim K18 forbids ANY non-kernel DMA (files=3, nic_drv=46).
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) (list 3 46) nil pr-ok))
+                  "K18 interim rejects DMA on network-free files/nic_drv" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t1) (list 3) nil pr-ok))
+                  "K18 interim T1 rejects DMA on files" ok))
+         ;; Post-interlock mode allows non-delivery-eligible DMA (files=3, nic_drv=46), rejects delivery-eligible.
+         (ok (chk (res/ok-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) (list 3 46) nil pr-post))
+                  "K18 post-interlock allows non-delivery-eligible DMA" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h)
+                                                 (list (prof/DOM-ALIEN-BROWSER)) nil pr-post))
+                  "K18 post-interlock rejects delivery-eligible DMA" ok))
+         ;; Opus M7 regression: missing ANY Section 2.5 prerequisite rejects boot.
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs nil t t t t t nil nil)))
+                  "missing ipc-egress-gate rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs t nil t t t t nil nil)))
+                  "missing ipc-ingress-merge rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs t t nil t t t nil nil)))
+                  "missing ramfs-freeze rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs t t t nil t t nil nil)))
+                  "missing no-cross-dom-aliases rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs t t t t nil t nil nil)))
+                  "missing fs-network-handoffs-disabled rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs t t t t t nil nil nil)))
+                  "missing fs-quarantine-latch-hook rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil
+                                                 (cs/make-netbootprereqs t t t t t t t t)))
+                  "unqualified bus masters rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h)
+                                                 nil (list (prof/DOM-ALIEN-PIC)) pr-ok))
+                  "Section 4.5 delivery-eligible shared alias rejected" ok))
+         (ok (chk (res/err-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h)
+                                                 (list (prof/DOM-INIT)) nil pr-post))
+                  "K18 init with dma rejected" ok))
+         (ok (chk (res/ok-p (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h)
+                                                (list (prof/DOM-KERNEL)) nil pr-ok))
+                  "K18 kernel device allocations permitted" ok)))
+    ok))
+
+;; Helper: derive n times in a chain to test depth-8 limit.
+(def- derive-chain-loop ((st cs/NetBrokerState) (caller cs/NetCaller) (par-sid i64)
+                         (left i64)) -> cs/NetCallResult
+  (if (fx<= left 0)
+    (cs/net-call-res-slot st (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 nil) par-sid)
+    (let* ((sp (mk-browser-derive-spec "api.example.com" 0 3 4 0))
+           (r (core/net-derive st caller par-sid (cs/netcaller-dom-id caller) sp)))
+      (if (not (cli/net-outcome-ok-p (cs/netcallresult-outcome r)))
+        r
+        (derive-chain-loop (cs/netcallresult-state r) caller (cs/netcallresult-child-slot r)
+                           (fx- left 1))))))
+
+;; Helper: derive n flat children from par-sid to test 96-slot non-init reserve.
+(def- derive-flat-loop ((st cs/NetBrokerState) (caller cs/NetCaller) (par-sid i64)
+                        (left i64)) -> cs/NetCallResult
+  (if (fx<= left 0)
+    (cs/net-call-res st (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 nil))
+    (let* ((sp (mk-browser-derive-spec "sub.example.com" 1 0 1 5000))
+           (r (core/net-derive st caller par-sid (cs/netcaller-dom-id caller) sp)))
+      (if (not (cli/net-outcome-ok-p (cs/netcallresult-outcome r)))
+        r
+        (derive-flat-loop (cs/netcallresult-state r) caller par-sid (fx- left 1))))))
+
+;; Test 3: K16 & K18 net-derive: self-derivation, cross-principal ERR_NOSYS, uniform ERR_RIGHTS,
+;; ONESHOT, depth-8, 96-slot reserve, lease monotonicity, slot-ID non-reuse, ID exhaustion.
+(def- test-K16-K18-derive () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (c-pic (mk-caller (prof/DOM-ALIEN-PIC) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (sp-one (mk-browser-derive-spec "api.example.com" 1 0 1 5000))
+         (r-x (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-PIC) sp-one))
+         (ok (chk (and (cli/net-outcome-err-clean-p (cs/netcallresult-outcome r-x))
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-x)) "ERR_NOSYS"))
+                  "derive cross-principal -> ERR_NOSYS" ok))
+         (r-for (core/net-derive st0 c-pic br-slot (prof/DOM-ALIEN-PIC) sp-one))
+         (r-unk (core/net-derive st0 c-br 9999 (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome r-for)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-unk)) "ERR_RIGHTS"))
+                  "derive foreign & unknown slot -> uniform ERR_RIGHTS" ok))
+         (r-ok (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (cli/net-outcome-ok-p (cs/netcallresult-outcome r-ok)) "derive ONESHOT child ok" ok))
+         (cid1 (cs/netcallresult-child-slot r-ok))
+         (st1 (cs/netcallresult-state r-ok))
+         (r-os (core/net-derive st1 c-br cid1 (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-os)) "ERR_ONESHOT")
+                  "derive from ONESHOT -> ERR_ONESHOT" ok))
+         (sp-lp (mk-browser-derive-spec "api.example.com" 0 3 2 2000))
+         (r-lp (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-BROWSER) sp-lp))
+         (lp-id (cs/netcallresult-child-slot r-lp))
+         (st-lp (cs/netcallresult-state r-lp))
+         (r-l0 (core/net-derive st-lp c-br lp-id (prof/DOM-ALIEN-BROWSER)
+                                (mk-browser-derive-spec "api.example.com" 0 0 1 0)))
+         (r-lhi (core/net-derive st-lp c-br lp-id (prof/DOM-ALIEN-BROWSER)
+                                 (mk-browser-derive-spec "api.example.com" 0 0 1 3000)))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome r-l0)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-lhi)) "ERR_RIGHTS"))
+                  "derive lease cannot widen or drop parent lease" ok))
+         (r-d8 (derive-chain-loop st0 c-br br-slot 8))
+         (ok (chk (cli/net-outcome-ok-p (cs/netcallresult-outcome r-d8)) "derive depth 8 ok" ok))
+         (r-d9 (core/net-derive (cs/netcallresult-state r-d8) c-br (cs/netcallresult-child-slot r-d8)
+                                (prof/DOM-ALIEN-BROWSER) (mk-browser-derive-spec "api.example.com" 0 0 1 0)))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-d9)) "ERR_LIMIT")
+                  "derive depth 9 -> ERR_LIMIT" ok))
+         (r-95 (derive-flat-loop st0 c-br br-slot 95))
+         (ok (chk (cli/net-outcome-ok-p (cs/netcallresult-outcome r-95)) "derive 95 children (total 96) ok" ok))
+         (r-96 (core/net-derive (cs/netcallresult-state r-95) c-br br-slot (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-96)) "ERR_LIMIT")
+                  "derive 97th slot hits 96-slot non-init reserve -> ERR_LIMIT" ok))
+         (r-dr (core/net-drop st1 c-br cid1))
+         (st-dr (cs/netcallresult-state r-dr))
+         (r-new (core/net-derive st-dr c-br br-slot (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (fx> (cs/netcallresult-child-slot r-new) cid1)
+                  "slot-ID non-reuse after drop + reclamation" ok))
+         ;; Codex M5 regression: slot allocator seeded at NET-MAX-ID mints MAX then refuses MAX+1.
+         (st-max (cs/net-broker-with-slots st0 (cs/netbrokerstate-slots st0) (cs/NET-MAX-ID)
+                                           (cs/netbrokerstate-total-slots st0)))
+         (r-m1 (core/net-derive st-max c-br br-slot (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (and (cli/net-outcome-ok-p (cs/netcallresult-outcome r-m1))
+                       (fx= (cs/netcallresult-child-slot r-m1) (cs/NET-MAX-ID)))
+                  "slot allocator mints NET-MAX-ID" ok))
+         (r-m2 (core/net-derive (cs/netcallresult-state r-m1) c-br br-slot (prof/DOM-ALIEN-BROWSER) sp-one))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-m2)) "ERR_LIMIT")
+                  "slot allocator refuses NET-MAX-ID + 1 with ERR_LIMIT" ok)))
+    ok))
+
+;; Test 4: K9 revoke, drop, uniform ERR_RIGHTS on stale pinned slots, supervisor & ancestor revoke.
+(def- test-K9-revoke-and-drop () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-k (mk-caller (prof/DOM-KERNEL) 1))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (c-pic (mk-caller (prof/DOM-ALIEN-PIC) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (sp (mk-browser-derive-spec "api.example.com" 0 3 2 0))
+         (r1 (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-BROWSER) sp))
+         (st1 (cs/netcallresult-state r1))
+         (c1 (cs/netcallresult-child-slot r1))
+         (rv-unrel (core/net-revoke st1 c-pic c1))
+         (rv-unk (core/net-revoke st1 c-br 9999))
+         (dr-unrel (core/net-drop st1 c-pic c1))
+         (dr-unk (core/net-drop st1 c-br 9999))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome rv-unrel)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome rv-unk)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome dr-unrel)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome dr-unk)) "ERR_RIGHTS"))
+                  "revoke/drop unrelated & unknown -> uniform ERR_RIGHTS" ok))
+         (ok (chk (fx= (core/net-slot-anc-alive st1 (get (cs/netbrokerstate-slots st1) c1)) 1)
+                  "K9 descendant anc-alive = 1 before parent revoke" ok))
+         (rv-par (core/net-revoke st1 c-k br-slot))
+         (ok (chk (cli/net-outcome-ok-p (cs/netcallresult-outcome rv-par)) "supervisor revoke parent ok" ok))
+         (st2 (cs/netcallresult-state rv-par))
+         ;; Codex M4 / Opus L1 regression: br-slot is still pinned by c1; repeat revoke/drop/S0 all return ERR_RIGHTS.
+         (ok (chk (has (cs/netbrokerstate-slots st2) br-slot) "parent slot stays pinned while child exists" ok))
+         (rv-rep (core/net-revoke st2 c-k br-slot))
+         (dr-rep (core/net-drop st2 c-br br-slot))
+         (rq-pin (core/net-request st2 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome rv-rep)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome dr-rep)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome rq-pin)) "ERR_RIGHTS"))
+                  "stale pinned slot returns uniform ERR_RIGHTS on revoke, drop, and S0" ok))
+         (ok (chk (fx= (core/net-slot-anc-alive st2 (get (cs/netbrokerstate-slots st2) c1)) 0)
+                  "K9 descendant anc-alive = 0 after parent revoke" ok))
+         (r-dead (core/net-derive st2 c-br c1 (prof/DOM-ALIEN-BROWSER) sp))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-dead)) "ERR_REVOKED")
+                  "derive from descendant of revoked parent -> ERR_REVOKED" ok)))
+    ok))
+
+;; Test 5: K6 & K9 domain death sweep, op retirement (no total-ops leak), respawn guard, per-gen counters.
+(def- test-K6-K9-domain-death () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (rq (core/net-request st0 c-br br-slot "https://api.example.com/v1" "GET" nil "" 0))
+         (st1 (cs/netcallresult-state rq))
+         (hid (abi/netoutcome-handle (cs/netcallresult-outcome rq)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq)))
+         (ok (chk (fx= (cs/netbrokerstate-total-ops st1) 1) "total-ops = 1 before death" ok))
+         ;; Opus M4 / Neon M2 regression: spawning over live gen fails ERR_STATE.
+         (ok (chk (res/err-p (core/net-principal-spawn st1 (prof/DOM-ALIEN-BROWSER) nil t nil nil))
+                  "net-principal-spawn over live generation fails ERR_STATE" ok))
+         (rd (core/net-derive st1 c-br br-slot (prof/DOM-ALIEN-BROWSER)
+                              (mk-browser-derive-spec "api.example.com" 0 0 1 0)))
+         (st2 (cs/netcallresult-state rd))
+         (st3 (core/net-domain-death st2 (prof/DOM-ALIEN-BROWSER) 1))
+         ;; Opus M3 / Neon H5 regression: domain death retires unpinned ops and decrements total-ops to 0.
+         (ok (chk (and (fx= (cs/netbrokerstate-total-ops st3) 0)
+                       (null (map-keys (cs/netbrokerstate-ops st3)))
+                       (null (map-keys (cs/netbrokerstate-staged st3))))
+                  "domain death retires unpinned ops & staged entries (no total-ops leak)" ok))
+         (pl-dead (core/net-poll st3 c-br hid hgen))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome pl-dead)) "ERR_PRINCIPAL")
+                  "dead principal poll -> ERR_PRINCIPAL" ok))
+         (ok (chk (not (has (cs/netbrokerstate-handles st3) hid)) "domain death releases handles" ok))
+         (sp-res (core/net-principal-spawn st3 (prof/DOM-ALIEN-BROWSER) nil t nil nil))
+         (ok (chk (res/ok-p sp-res) "respawn alien-browser after death ok" ok))
+         (st4 (match sp-res ((res/Ok x) x) ((res/Err _) st3)))
+         (new-gen (cs/netprincipal-domain-gen (get (cs/netbrokerstate-principals st4) (prof/DOM-ALIEN-BROWSER))))
+         (c-br2 (mk-caller (prof/DOM-ALIEN-BROWSER) new-gen))
+         (pl-stale (core/net-poll st4 c-br2 hid hgen))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome pl-stale)) "ERR_PERM")
+                  "respawned principal polling old handle -> ERR_PERM" ok))
+         (rq-stale (core/net-request st4 c-br2 br-slot "https://api.example.com/" "GET" nil "" 0))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome rq-stale)) "ERR_RIGHTS")
+                  "respawned principal using old slot -> uniform ERR_RIGHTS" ok)))
+    ok))
+
+;; Test 6: K8 network quarantine: NORMAL -> PENDING -> LATCHED, winner-bound token (Codex M7), cross-subsys.
+(def- test-K8-quarantine () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-k (mk-caller (prof/DOM-KERNEL) 1))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (forged-lr (cs/make-netquarlatchresult t nil 0 st0))
+         ;; Codex M6 / M7 / Opus L2: finalize on NORMAL or with forged token stays unchanged.
+         (st-f0 (core/net-quarantine-finalize st0 forged-lr))
+         (ok (chk (fx= (cs/netbrokerstate-quar-state st-f0) (cs/NET-QUAR-NORMAL))
+                  "K8 finalize on NORMAL state is no-op" ok))
+         (l1 (core/net-quarantine-latch st0 "invariant_violation"))
+         (ok (chk (and (cs/netquarlatchresult-won l1) (not (cs/netquarlatchresult-already-latched l1))
+                       (fx> (cs/netquarlatchresult-token l1) 0))
+                  "K8 first quarantine latch wins with non-zero token" ok))
+         (st1 (cs/netquarlatchresult-state l1))
+         (ok (chk (fx= (cs/netbrokerstate-quar-state st1) (cs/NET-QUAR-PENDING)) "K8 state is PENDING" ok))
+         (l2 (core/net-quarantine-latch st1 "second_fault"))
+         (ok (chk (and (not (cs/netquarlatchresult-won l2)) (fx= (cs/netquarlatchresult-token l2) 0))
+                  "K8 second quarantine latch loses with token=0" ok))
+         (rq-p (core/net-request st1 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome rq-p)) "ERR_STATE")
+                       (abi/netoutcome-quarantined (cs/netcallresult-outcome rq-p)))
+                  "K8 PENDING stops new S0 admission with ERR_STATE" ok))
+         (ok (chk (not (core/net-source-live-p st1 0 br-slot 1 0 0 0 1 -1))
+                  "K8 PENDING stops source-live claim" ok))
+         ;; Loser result AND forged token=0/wrong-token result CANNOT finalize PENDING!
+         (st-noop1 (core/net-quarantine-finalize st1 l2))
+         (st-noop2 (core/net-quarantine-finalize st1 (cs/make-netquarlatchresult t nil 999999 st1)))
+         (ok (chk (and (fx= (cs/netbrokerstate-quar-state st-noop1) (cs/NET-QUAR-PENDING))
+                       (fx= (cs/netbrokerstate-quar-state st-noop2) (cs/NET-QUAR-PENDING)))
+                  "Codex M7: loser & forged token cannot finalize PENDING" ok))
+         (st2 (core/net-quarantine-finalize st1 l1))
+         (ok (chk (fx= (cs/netbrokerstate-quar-state st2) (cs/NET-QUAR-LATCHED))
+                  "K8 winner finalize -> LATCHED" ok))
+         (rst (core/net-admin-reset st2 c-k 1))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome rst)) "ERR_NOSYS")
+                  "K8 net-admin-reset -> ERR_NOSYS" ok))
+         (kill-bad (core/net-admin-kill st0 c-br 1))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome kill-bad)) "ERR_RIGHTS")
+                  "K8 non-supervisor net-admin-kill -> uniform ERR_RIGHTS" ok))
+         (kill-ok (core/net-admin-kill st0 c-k 1))
+         (ok (chk (and (cli/net-outcome-ok-p (cs/netcallresult-outcome kill-ok))
+                       (abi/netoutcome-quarantined (cs/netcallresult-outcome kill-ok))
+                       (fx= (cs/netbrokerstate-quar-state (cs/netcallresult-state kill-ok))
+                            (cs/NET-QUAR-LATCHED)))
+                  "K8 kernel net-admin-kill latches quarantine" ok))
+         (lx (core/net-quarantine-latch-cross st0 "unqualified_dma"))
+         (ok (chk (and (cs/netquarlatchresult-won lx)
+                       (cs/netbrokerstate-fs-quar-latched (cs/netquarlatchresult-state lx)))
+                  "K8/K18 trigger (vi) latches both network and AlienFS quarantine" ok)))
+    ok))
+
+;; Test 7: K3 burn, K14 continuation (non-vacuous paired before/after!), saturated slot_epoch (Neon H1),
+;; and K7 slot refcounting + ancestor ledger refund + idempotent double refund (Opus H4/L3).
+(def- test-K3-K7-K14-burn-ledgers () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (c-k (mk-caller (prof/DOM-KERNEL) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (r-os (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-BROWSER)
+                                (mk-browser-derive-spec "api.example.com" 1 0 1 5000)))
+         (st1 (cs/netcallresult-state r-os))
+         (os-id (cs/netcallresult-child-slot r-os))
+         (rq (core/net-request st1 c-br os-id "https://api.example.com/" "GET" nil "" 0))
+         (st1b (cs/netcallresult-state rq))
+         (oid (cs/nethandleentry-op-id
+                (get (cs/netbrokerstate-handles st1b) (abi/netoutcome-handle (cs/netcallresult-outcome rq)))))
+         (st1c (attach-conn-ok st1b (mk-test-conn 10 1 oid (cs/CONN-STATE-READY) os-id 1
+                                                  (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 5000)))
+         ;; K3: burn ONESHOT slot for conn (10, 1); double-burn refused; slot_epoch unchanged.
+         (b1 (core/net-burn-oneshot st1c os-id 10 1))
+         (ok (chk (res/ok-p b1) "K3 first burn succeeds" ok))
+         (st2 (match b1 ((res/Ok x) x) ((res/Err _) st1c)))
+         (ok (chk (res/err-p (core/net-burn-oneshot st2 os-id 11 1)) "K3 double burn refused" ok))
+         ;; Paired non-vacuous K14 check: source-live with live burned conn is TRUE before drop, FALSE after.
+         (ok (chk (core/net-source-live-p st2 oid os-id 1 10 1 0 1 (cs/CONN-STATE-READY))
+                  "K14 burned ONESHOT continuation is LIVE before net-drop" ok))
+         (dr (core/net-drop st2 c-br os-id))
+         (st3 (cs/netcallresult-state dr))
+         (ok (chk (not (core/net-source-live-p st3 oid os-id 1 10 1 0 1 (cs/CONN-STATE-READY)))
+                  "K14 net-drop epoch bump ends live continuation" ok))
+         ;; Neon H1 regression: saturated slot_epoch == NET-MAX-ID burned ONESHOT killed on net-revoke.
+         (s-sat (cs/net-slot-with-active-epoch (get (cs/netbrokerstate-slots st2) os-id) nil (cs/NET-MAX-ID)))
+         (st-sat (cs/net-broker-with-slots st2 (put (cs/netbrokerstate-slots st2) os-id s-sat)
+                                           (cs/netbrokerstate-next-slot-id st2)
+                                           (cs/netbrokerstate-total-slots st2)))
+         (ok (chk (and (fx= (core/net-k14-cap-active s-sat 10 1 (cs/NET-MAX-ID)) 0)
+                       (not (core/net-source-live-p st-sat oid os-id (cs/NET-MAX-ID) 10 1 0 1 -1)))
+                  "Neon H1: saturated slot_epoch == NET-MAX-ID is permanently dead" ok))
+         (rv-b (core/net-revoke st2 c-k os-id))
+         (s-rvb (get (cs/netbrokerstate-slots (cs/netcallresult-state rv-b)) os-id))
+         (ok (chk (fx= (cs/netcaprecord-burned-by-conn s-rvb) 0)
+                  "net-revoke clears burned-by-conn on burned ONESHOT slot" ok))
+         ;; Opus H4 / M5 / Codex M3: net-attach-conn atomically charges K7; READY conn cannot refund;
+         ;; drop pins slot until conn retires; refund + retire leaves NET-QUAR-NORMAL!
+         (r-ch (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-BROWSER)
+                                (mk-browser-derive-spec "api.example.com" 0 0 1 0)))
+         (st-k7 (cs/netcallresult-state r-ch))
+         (ch-id (cs/netcallresult-child-slot r-ch))
+         (st-k7-2 (attach-conn-ok st-k7 (mk-test-conn 20 1 0 (cs/CONN-STATE-READY) ch-id 1
+                                                      (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 0)))
+         (ok (chk (and (fx= (cs/netcaprecord-active-conns (get (cs/netbrokerstate-slots st-k7-2) ch-id)) 1)
+                       (fx= (cs/netcaprecord-active-conns (get (cs/netbrokerstate-slots st-k7-2) br-slot)) 1))
+                  "Opus M5 / Codex M3: net-attach-conn charges K7 ledger atomically" ok))
+         ;; Codex M3: refunding a still-READY conn is refused (no double-charge bypass).
+         (st-k7-nr (core/net-ledger-refund st-k7-2 20))
+         (ok (chk (fx= (cs/netcaprecord-active-conns (get (cs/netbrokerstate-slots st-k7-nr) ch-id)) 1)
+                  "Codex M3: net-ledger-refund refuses still-READY conn" ok))
+         (st-k7-3 (cs/netcallresult-state (core/net-drop st-k7-2 c-br ch-id)))
+         (ok (chk (has (cs/netbrokerstate-slots st-k7-3) ch-id)
+                  "K7 child slot stays pinned while ConnRecord holds ref" ok))
+         (st-k7-4 (core/net-ledger-refund st-k7-3 20))
+         (st-k7-5 (core/net-ledger-refund st-k7-4 20))
+         (ok (chk (and (fx= (cs/netcaprecord-active-conns (get (cs/netbrokerstate-slots st-k7-5) ch-id)) 0)
+                       (fx= (cs/netcaprecord-active-conns (get (cs/netbrokerstate-slots st-k7-5) br-slot)) 0)
+                       (fx= (cs/netbrokerstate-quar-state st-k7-5) (cs/NET-QUAR-NORMAL)))
+                  "K7 ancestor ledger refunded cleanly after CLOSING and double refund is idempotent" ok))
+         (st-k7-6 (core/net-conn-retire st-k7-5 20))
+         (ok (chk (and (not (has (cs/netbrokerstate-slots st-k7-6) ch-id))
+                       (fx= (cs/netbrokerstate-quar-state st-k7-6) (cs/NET-QUAR-NORMAL)))
+                  "K7 conn retirement drops ref, reclaims dead child slot, stays NET-QUAR-NORMAL" ok))
+         ;; Codex H1: retired conn-id cannot be reattached.
+         (ok (chk (res/err-p (core/net-attach-conn
+                               st-k7-6 (mk-test-conn 20 1 0 (cs/CONN-STATE-READY) br-slot 1
+                                                     (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 0)))
+                  "Codex H1: retired conn-id cannot be reattached" ok)))
+    ok))
+
+;; Helper: open n request handles to test the 1 MiB head pool (16 x 64 KiB = 1 MiB).
+(def- open-n-requests-loop ((st cs/NetBrokerState) (caller cs/NetCaller) (sid i64)
+                            (left i64)) -> cs/NetCallResult
+  (if (fx<= left 0)
+    (cs/net-call-res st (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 nil))
+    (let ((r (core/net-request st caller sid "https://api.example.com/item" "GET" nil "" 0)))
+      (if (not (cli/net-outcome-pending-p (cs/netcallresult-outcome r)))
+        r
+        (open-n-requests-loop (cs/netcallresult-state r) caller sid (fx- left 1))))))
+
+;; Test 8: S0 admission, HTTP method/header rules (Codex M2), staging principal binding (Codex H5),
+;; head pool (16), and death/quarantine races.
+(def- test-S0-admission-and-races () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (c-pic (mk-caller (prof/DOM-ALIEN-PIC) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (r-for (core/net-request st0 c-pic br-slot "not a url" "GET" nil "" 0))
+         (r-unk (core/net-request st0 c-br 9999 "not a url" "GET" nil "" 0))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome r-for)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-unk)) "ERR_RIGHTS"))
+                  "S0 ownership-first uniform ERR_RIGHTS precedes URL parse" ok))
+         (r-loc (core/net-request st0 c-br br-slot "https://localhost/secret" "GET" nil "" 0))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-loc)) "ERR_RIGHTS")
+                  "S0 special-use localhost -> ERR_RIGHTS" ok))
+         ;; Codex M2 regressions: HTTP method allowlist, case-insensitive reserved headers, 8 KiB cap.
+         (r-tr (core/net-request st0 c-br br-slot "https://api.example.com/" "TRACE" nil "" 0))
+         (r-hs (core/net-request st0 c-br br-slot "https://api.example.com/" "GET"
+                                 (list (cons "hOsT" "evil.example")) "" 0))
+         (r-pr (core/net-request st0 c-br br-slot "https://api.example.com/" "GET"
+                                 (list (cons "Proxy-Authorization" "Basic x")) "" 0))
+         (r-h8 (core/net-request st0 c-br br-slot "https://api.example.com/" "GET"
+                                 (list (cons "X-Big" (repeat-a 8200))) "" 0))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome r-tr)) "ERR_ARG")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-hs)) "ERR_ARG")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-pr)) "ERR_ARG")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-h8)) "ERR_SIZE"))
+                  "Codex M2: S0 rejects TRACE, hOsT, Proxy-*, and >8 KiB caller headers" ok))
+         (r-wss (core/net-request st0 c-br br-slot "wss://api.example.com/" "GET" nil "" 0))
+         (r-lsn (core/net-listen st0 c-br br-slot "tcp://1.1.1.1:80"))
+         (r-acc (core/net-accept st0 c-br 1 1))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome r-wss)) "ERR_NOSYS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-lsn)) "ERR_NOSYS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-acc)) "ERR_NOSYS"))
+                  "S0 wss, net-listen, net-accept -> ERR_NOSYS" ok))
+         (r-red (core/net-request st0 c-br br-slot "https://api.example.com/" "GET" nil "" 1))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-red)) "ERR_ARG")
+                  "S0 redirect_limit > max_redirects -> ERR_ARG" ok))
+         (r-16 (open-n-requests-loop st0 c-br br-slot 16))
+         (ok (chk (cli/net-outcome-ok-p (cs/netcallresult-outcome r-16)) "S0 16 handles fit 1 MiB head pool" ok))
+         (r-17 (core/net-request (cs/netcallresult-state r-16) c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-17)) "ERR_LIMIT")
+                  "S0 17th handle exceeds 1 MiB head pool -> ERR_LIMIT" ok))
+         ;; Codex H5 regression: staged request bound to (boot, dom, gen); cannot be admitted by other principal/gen.
+         (stg (core/net-s0-stage-request st0 c-br br-slot "https://api.example.com/" "POST" nil "hello" 0))
+         (stg-v (cs/netstageresult-staged stg))
+         (ad-pic (if (null stg-v)
+                   (cs/net-call-res st0 (cs/net-outcome-clean "ERR_ARG" nil))
+                   (core/net-s0-admit-request st0 c-pic stg-v)))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome ad-pic)) "ERR_PRINCIPAL")
+                  "Codex H5: foreign principal cannot admit browser's staged request" ok))
+         (st-dead (core/net-domain-death st0 (prof/DOM-ALIEN-BROWSER) 1))
+         (st-sp (match (core/net-principal-spawn st-dead (prof/DOM-ALIEN-BROWSER) nil t nil nil)
+                  ((res/Ok x) x) ((res/Err _) st-dead)))
+         (g2 (cs/netprincipal-domain-gen (get (cs/netbrokerstate-principals st-sp) (prof/DOM-ALIEN-BROWSER))))
+         (ad-g2 (if (null stg-v)
+                  (cs/net-call-res st-sp (cs/net-outcome-clean "ERR_ARG" nil))
+                  (core/net-s0-admit-request st-sp (mk-caller (prof/DOM-ALIEN-BROWSER) g2) stg-v)))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome ad-g2)) "ERR_PRINCIPAL")
+                  "Codex H5: replacement gen cannot admit dead gen's staged request" ok))
+         (st-q (cs/netquarlatchresult-state (core/net-quarantine-latch st0 "race")))
+         (ad-q (if (null stg-v)
+                 (cs/net-call-res st-q (cs/net-outcome-clean "ERR_ARG" t))
+                 (core/net-s0-admit-request st-q c-br stg-v)))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome ad-q)) "ERR_STATE")
+                  "S0 quarantine during admission fails ERR_STATE" ok)))
+    ok))
+
+;; Test 9: Handle model (net-poll, net-recv, net-close), public projection (Codex H4), EOF ordering
+;; (Opus M2 / Neon H3), UDP ERR_SIZE on T1 and non-T1 (Opus M5 / Neon M1), T1 net-open NetOk (Opus L5).
+(def- test-handles-poll-recv-close () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (c-pic (mk-caller (prof/DOM-ALIEN-PIC) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (rq (core/net-request st0 c-br br-slot "https://api.example.com/data" "GET" nil "" 0))
+         (st1 (cs/netcallresult-state rq))
+         (hid (abi/netoutcome-handle (cs/netcallresult-outcome rq)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq)))
+         (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) hid)))
+         (st1c (attach-conn-ok st1 (mk-test-conn 30 1 oid (cs/CONN-STATE-READY) br-slot 1
+                                                 (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 0)))
+         ;; Publish "early" at milestone 0 / claimed 0, then advance private op to milestone 2 / claimed 123.
+         (st2 (core/net-op-add-dep-ingress st1c oid (cs/DEP-PEER)))
+         (prx (core/net-publish-rx-chunk st2 hid hgen "early"))
+         (st3 (core/net-op-record-progress (cs/netcallresult-state prx) oid 2 123 5))
+         ;; Codex H4 / Opus L6 regression: net-recv reads publication-time snapshot (claimed=0), NOT private 123!
+         (rv1 (core/net-recv st3 c-br hid hgen 1024))
+         (ok (chk (and (cli/net-outcome-ok-p (cs/netcallresult-outcome rv1))
+                       (equal (cs/netcallresult-bytes rv1) "early")
+                       (fx= (abi/netoutcome-payload-claimed (cs/netcallresult-outcome rv1)) 0))
+                  "Codex H4: net-recv does not leak unpublished private progress" ok))
+         ;; Foreign caller or wrong handle-gen -> ERR_PERM.
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome (core/net-poll st3 c-pic hid hgen)))
+                              "ERR_PERM")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome (core/net-poll st3 c-br hid (fx+ hgen 1))))
+                              "ERR_PERM"))
+                  "foreign / stale handle-gen -> ERR_PERM" ok))
+         ;; Codex M1 regression: net-close transitions bound ConnRecord to CLOSING and keeps op until conn retires.
+         (cl1 (core/net-close (cs/netcallresult-state rv1) c-br hid hgen))
+         (st-cl (cs/netcallresult-state cl1))
+         (ok (chk (and (fx= (cs/connrecord-state (get (cs/netbrokerstate-conns st-cl) 30)) (cs/CONN-STATE-CLOSING))
+                       (has (cs/netbrokerstate-ops st-cl) oid))
+                  "Codex M1: net-close marks bound conn CLOSING and retains op until conn retires" ok))
+         (st-ret (core/net-conn-retire st-cl 30))
+         (ok (chk (and (not (has (cs/netbrokerstate-conns st-ret) 30))
+                       (not (has (cs/netbrokerstate-ops st-ret) oid))
+                       (fx= (cs/netbrokerstate-total-ops st-ret) 0)
+                       (fx= (cs/netbrokerstate-quar-state st-ret) (cs/NET-QUAR-NORMAL)))
+                  "Codex M1 / Opus M5: conn retirement removes conn/op cleanly & stays NET-QUAR-NORMAL" ok))
+         ;; Opus M2 / Neon H3 regression: unreported READ-ENDED + terminal failure -> failure, NEVER eof!
+         (opn (core/net-open st0 c-br br-slot "tcp://93.184.216.34:443"))
+         (sts1 (cs/netcallresult-state opn))
+         (sh (abi/netoutcome-handle (cs/netcallresult-outcome opn)))
+         (shg (abi/netoutcome-handle-gen (cs/netcallresult-outcome opn)))
+         (soid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles sts1) sh)))
+         (sts1c (attach-conn-ok sts1 (mk-test-conn 31 1 soid (cs/CONN-STATE-READY) br-slot 1
+                                                   (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 0)))
+         (sts2 (core/net-op-add-dep-ingress sts1c soid (cs/DEP-PEER)))
+         (sts3 (cs/netcallresult-state (core/net-publish-read-end sts2 sh shg)))
+         ;; Opus M3 / Codex M1: RX after READ-ENDED refused!
+         (prx-eof (core/net-publish-rx-chunk sts3 sh shg "AFTER-EOF"))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome prx-eof)) "ERR_STATE")
+                  "Opus M3 / Codex M1: RX after READ-ENDED refused with ERR_STATE" ok))
+         (sts4 (cs/netcallresult-state
+                 (core/net-publish-sanitized-terminal sts3 sh shg (abi/NetErrIndeterminate) "ERR_NET_RESET" "" nil)))
+         (rv-fail (core/net-recv sts4 c-br sh shg 64))
+         (ok (chk (and (cli/net-outcome-err-indeterminate-p (cs/netcallresult-outcome rv-fail))
+                       (not (cli/net-outcome-eof-p (cs/netcallresult-outcome rv-fail))))
+                  "Opus M2 / Neon H3: unreported READ-ENDED + terminal failure returns failure, never eof" ok))
+         ;; Opus M5 / Neon M1 regression: non-T1 UDP handle enforces NetErrCall(ERR_SIZE), AND auto-labels PEER!
+         (u2 (core/net-open st0 c-br br-slot "udp://93.184.216.34:9000"))
+         (stu1 (cs/netcallresult-state u2))
+         (uh2 (abi/netoutcome-handle (cs/netcallresult-outcome u2)))
+         (uhg2 (abi/netoutcome-handle-gen (cs/netcallresult-outcome u2)))
+         (uoid2 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles stu1) uh2)))
+         (stu1c (attach-conn-ok stu1 (mk-test-conn 32 1 uoid2 (cs/CONN-STATE-READY) br-slot 1
+                                                   (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 0)))
+         (stu2 (cs/netcallresult-state (core/net-publish-rx-chunk stu1c uh2 uhg2 "12345678")))
+         (rv-sm2 (core/net-recv stu2 c-br uh2 uhg2 4))
+         (ok (chk (and (cli/net-outcome-err-call-p (cs/netcallresult-outcome rv-sm2))
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome rv-sm2)) "ERR_SIZE"))
+                  "Opus M5 / Neon M1: non-T1 UDP undersized recv -> NetErrCall(ERR_SIZE)" ok))
+         ;; Codex H4 / Neon M1 / Opus L2: T1 net-open checks auth, commits READY conn, poll & close return NetOk!
+         (st-t1 (boot-t1))
+         (c-cnt (mk-caller (prof/DOM-COUNTER) 1))
+         (c-k (mk-caller (prof/DOM-KERNEL) 1))
+         (cnt-slot (find-dom-slot st-t1 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (uop-bad1 (core/net-open st-t1 c-cnt cnt-slot "udp://93.184.216.34:1234"))
+         (uop-bad2 (core/net-open st-t1 c-k 1 "udp://collector.lan:9000"))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome uop-bad1)) "ERR_RIGHTS")
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome uop-bad2)) "ERR_KIND"))
+                  "Codex H4: T1 net-open rejects unauthorized destination & admin slot" ok))
+         (uop (core/net-open st-t1 c-cnt cnt-slot "udp://collector.lan:9000"))
+         (st-t1a (cs/netcallresult-state uop))
+         (t1h (abi/netoutcome-handle (cs/netcallresult-outcome uop)))
+         (t1hg (abi/netoutcome-handle-gen (cs/netcallresult-outcome uop)))
+         (t1-pl (core/net-poll st-t1a c-cnt t1h t1hg))
+         (t1-po (core/net-publish-open st-t1a t1h t1hg (cs/net-outcome-ok "overwrite" 1 0 0 0 "" t1h t1hg nil)))
+         (t1-cl (core/net-close st-t1a c-cnt t1h t1hg))
+         (ok (chk (and (cli/net-outcome-ok-p (cs/netcallresult-outcome uop))
+                       (fx= (cs/netbrokerstate-total-conns st-t1a) 1)
+                       (cli/net-outcome-ok-p (cs/netcallresult-outcome t1-pl))
+                       (fx= (abi/netoutcome-milestone (cs/netcallresult-outcome t1-pl)) 1)
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome t1-po)) "")
+                       (cli/net-outcome-ok-p (cs/netcallresult-outcome t1-cl)))
+                  "Codex H4 / Neon M1 / Opus L2: T1 udp open commits READY conn, poll/close NetOk, no overwrite" ok)))
+    ok))
+
+;; Test 10a: K2, K6, K10, K17 RX root, auto-labeling, stickiness, head budget & open single-winner.
+(def- test-K2-K10-publication-core () -> bool !io
+  (let* ((ok t)
+         (st0 (set-slot-ingress (boot-t2h) 3 2 27))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (pic-slot (find-dom-slot st0 (prof/DOM-ALIEN-PIC) (cs/NET-CAP-KIND-ENDPOINT)))
+         (rq1 (core/net-request st0 c-br br-slot "https://intranet.example.com/" "GET" nil "" 0))
+         (st1 (cs/netcallresult-state rq1))
+         (h1 (abi/netoutcome-handle (cs/netcallresult-outcome rq1)))
+         (hg1 (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq1)))
+         (o1 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h1)))
+         (st1c (attach-conn-ok st1 (mk-test-conn 40 1 o1 (cs/CONN-STATE-READY) br-slot 1
+                                                 (prof/DOM-ALIEN-BROWSER) 1 0 1 10 2 27 0)))
+         ;; Codex H2 regression: RX WITHOUT prior net-op-add-dep-ingress STILL applies slot label (2, 27)!
+         (prx-big (core/net-publish-rx-chunk st1c h1 hg1 "12345678901"))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome prx-big)) "ERR_QUOTA")
+                  "Neon C2 / Codex H2: RX > max_resp_bytes rejected with ERR_QUOTA" ok))
+         (prx-ok (core/net-publish-rx-chunk st1c h1 hg1 "hello"))
+         (st2b (cs/netcallresult-state prx-ok))
+         (p-br (get (cs/netbrokerstate-principals st2b) (prof/DOM-ALIEN-BROWSER)))
+         (ok (chk (and (fx= (cs/netprincipal-hwm-cls p-br) 2)
+                       (fx= (cs/netprincipal-foreign-hwm p-br) 2)
+                       (fx= (cs/netprincipal-sinks-ceil p-br) 27)
+                       (cs/netprincipal-ramfs-frozen p-br))
+                  "Codex H2 / K17: unlabeled RX auto-installs bound slot ingress (2, 27) & freeze gates" ok))
+         (hd1 (abi/make-netresponsehead 200 nil 5))
+         (pl1 (core/net-publish-live st2b h1 hg1 (cs/PUB-CLASS-PEER) t
+                                     (cs/net-outcome-ok "first" 3 200 0 5 "" h1 hg1 nil) hd1 t t))
+         (st3 (cs/netcallresult-state pl1))
+         (ok (chk (fx= (cs/connrecord-state (get (cs/netbrokerstate-conns st3) 40)) (cs/CONN-STATE-CLOSING))
+                  "Codex M1: terminal publication marks bound conn CLOSING" ok))
+         (hd-late (abi/make-netresponsehead 500 nil 0))
+         (st3a (cs/netcallresult-state
+                 (core/net-publish-live st3 h1 hg1 (cs/PUB-CLASS-PEER) t
+                                        (cs/net-outcome-ok "late" 3 500 0 5 "" h1 hg1 nil) hd-late nil nil)))
+         (st3b (cs/netcallresult-state (core/net-publish-rx-chunk st3a h1 hg1 "LATE")))
+         (st3c (cs/netcallresult-state (core/net-publish-read-end st3b h1 hg1)))
+         (h-chk (get (cs/netbrokerstate-handles st3c) h1))
+         (hd-chk (cs/nethandleentry-head h-chk))
+         (hd-200 (if (null hd-chk) nil (fx= (abi/netresponsehead-status hd-chk) 200)))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome (core/net-poll st3c c-br h1 hg1)))
+                              "first")
+                       hd-200 (fx= (len (cs/nethandleentry-rx-chunks h-chk)) 1))
+                  "Opus H3 / Codex H3 / Neon H4: late head/RX/read-end cannot mutate elected terminal" ok))
+         ;; Neon C2 / Codex H2 / Opus L6: CONNECTING RX refused with "not_ready", CONNECTING handshake err allowed!
+         (rq-c (core/net-request st0 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (stc1 (cs/netcallresult-state rq-c))
+         (hc (abi/netoutcome-handle (cs/netcallresult-outcome rq-c)))
+         (hgc (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-c)))
+         (oc (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles stc1) hc)))
+         (stc2 (attach-conn-ok stc1 (mk-test-conn 41 1 oc (cs/CONN-STATE-CONNECTING) br-slot 1
+                                                  (prof/DOM-ALIEN-BROWSER) 1 0 1 100 2 27 0)))
+         (prx-c (core/net-publish-rx-chunk stc2 hc hgc "abc"))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome prx-c)) "not_ready")
+                  "Neon C2 / Opus L6: RX on CONNECTING conn rejected with not_ready" ok))
+         (phs-err (core/net-publish-live stc2 hc hgc (cs/PUB-CLASS-PEER) t
+                                         (abi/make-netoutcome (abi/NetErrReset) "ERR_NET_TIMEOUT" 1 0 0 0 "" hc hgc nil)
+                                         nil t nil))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome phs-err)) "ERR_NET_TIMEOUT")
+                  "Codex M2: CONNECTING handshake error accepted on PUB-CLASS-PEER" ok))
+         ;; Codex H3 / Opus L5: net-attach-conn refuses foreign slot, inflated max_resp_bytes, or rebind!
+         (ok (chk (res/err-p (core/net-attach-conn
+                               stc1 (mk-test-conn 42 1 oc (cs/CONN-STATE-READY) pic-slot 1
+                                                  (prof/DOM-ALIEN-PIC) 1 0 1 100 0 63 0)))
+                  "Neon C1 / Opus L5: foreign conn refused at attach time" ok))
+         (ok (chk (res/err-p (core/net-attach-conn
+                               stc1 (mk-test-conn 42 1 oc (cs/CONN-STATE-READY) br-slot 1
+                                                  (prof/DOM-ALIEN-BROWSER) 1 0 1 99999999 2 27 0)))
+                  "Codex H3: conn max_resp_bytes > slot cap refused at attach time" ok))
+         (ok (chk (res/err-p (core/net-attach-conn
+                               stc2 (mk-test-conn 43 1 oc (cs/CONN-STATE-READY) br-slot 1
+                                                  (prof/DOM-ALIEN-BROWSER) 1 0 1 100 2 27 0)))
+                  "Opus L5: second conn attach on same op refused" ok))
+         ;; Codex M3: oversized response head (> 64 KiB) rejected with ERR_NET_PROTO.
+         (rq-hb (core/net-request st0 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (sthb1 (cs/netcallresult-state rq-hb))
+         (hhb (abi/netoutcome-handle (cs/netcallresult-outcome rq-hb)))
+         (hhgb (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-hb)))
+         (ohb (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles sthb1) hhb)))
+         (sthb2 (attach-conn-ok sthb1 (mk-test-conn 44 1 ohb (cs/CONN-STATE-READY) br-slot 1
+                                                    (prof/DOM-ALIEN-BROWSER) 1 0 1 100 2 27 0)))
+         (hd-big (abi/make-netresponsehead 200 (list (cons "X-Big" (repeat-a 65537))) 0))
+         (pl-hb (core/net-publish-live sthb2 hhb hhgb (cs/PUB-CLASS-PEER) t
+                                       (cs/net-outcome-ok "" 3 200 0 0 "" hhb hhgb nil) hd-big t t))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome pl-hb)) "ERR_NET_PROTO")
+                  "Codex M3: response head > 64 KiB rejected with ERR_NET_PROTO" ok)))
+    ok))
+
+;; Test 10b: K17 open single-winner, class preconditions (Opus M1), snapshot ifc binding (Opus M2/L3),
+;; clean-end derivation (Opus M4), read-end stream-only (Opus M3), object labels & merge failure.
+(def- test-K17-election-and-snapshots () -> bool !io
+  (let* ((ok t)
+         (st0 (set-slot-ingress (boot-t2h) 3 2 27))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         ;; Opus M1 / M3 / M4: class checks, stream-only read-end, clean-end forced false on failure.
+         (rq0 (core/net-request st0 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (str0 (cs/netcallresult-state rq0))
+         (hr0 (abi/netoutcome-handle (cs/netcallresult-outcome rq0)))
+         (hgr0 (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq0)))
+         (or0 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles str0) hr0)))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome
+                                                (core/net-publish-live str0 hr0 hgr0 99 t
+                                                                       (cs/net-outcome-ok "" 0 0 0 0 "" hr0 hgr0 nil)
+                                                                       nil nil nil)))
+                         "ERR_ARG")
+                  "Opus M1: unknown pub-class 99 rejected with ERR_ARG" ok))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome
+                                                (core/net-publish-live str0 hr0 hgr0 (cs/PUB-CLASS-LOCAL) t
+                                                                       (cs/net-outcome-ok "" 0 200 0 5 "" hr0 hgr0 nil)
+                                                                       nil nil nil)))
+                         "ERR_ARG")
+                  "Opus M1: LOCAL with status/delivered rejected" ok))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome (core/net-publish-read-end str0 hr0 hgr0)))
+                         "ERR_KIND")
+                  "Opus M3: net-publish-read-end on REQUEST handle -> ERR_KIND" ok))
+         (str0c (attach-conn-ok str0 (mk-test-conn 45 1 or0 (cs/CONN-STATE-READY) br-slot 1
+                                                   (prof/DOM-ALIEN-BROWSER) 1 0 1 100 2 27 0)))
+         (pl-rst (core/net-publish-live str0c hr0 hgr0 (cs/PUB-CLASS-PEER) t
+                                        (abi/make-netoutcome (abi/NetErrReset) "boom" 1 0 0 0 "" hr0 hgr0 nil)
+                                        nil t t))
+         (rv-rst (core/net-recv (cs/netcallresult-state pl-rst) c-br hr0 hgr0 64))
+         (ok (chk (not (cli/net-outcome-eof-p (cs/netcallresult-outcome rv-rst)))
+                  "Opus M4: terminal NetErrReset with clean-end=t never reports eof" ok))
+         ;; Opus M1 / Codex M2: net-publish-open requires bound READY conn & is single-winner.
+         (opn2 (core/net-open st0 c-br br-slot "tcp://93.184.216.34:443"))
+         (sto1 (cs/netcallresult-state opn2))
+         (sho (abi/netoutcome-handle (cs/netcallresult-outcome opn2)))
+         (shgo (abi/netoutcome-handle-gen (cs/netcallresult-outcome opn2)))
+         (soid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles sto1) sho)))
+         (ok (chk (not (cli/net-outcome-ok-p (cs/netcallresult-outcome
+                                               (core/net-publish-open sto1 sho shgo
+                                                                      (cs/net-outcome-ok "no-conn" 1 0 0 0 "" sho shgo nil)))))
+                  "Codex M2: net-publish-open without bound conn fails" ok))
+         (sto2 (attach-conn-ok sto1 (mk-test-conn 46 1 soid (cs/CONN-STATE-READY) br-slot 1
+                                                  (prof/DOM-ALIEN-BROWSER) 1 0 1 100 2 27 0)))
+         (po1 (core/net-publish-open sto2 sho shgo (cs/net-outcome-ok "open1" 1 0 0 0 "" sho shgo nil)))
+         (po2 (core/net-publish-open (cs/netcallresult-state po1) sho shgo
+                                     (abi/make-netoutcome (abi/NetErrReset) "open2" 1 0 0 0 "" sho shgo nil)))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome (core/net-poll
+                                                                         (cs/netcallresult-state po2)
+                                                                         c-br sho shgo)))
+                         "open1")
+                  "Opus M1: bound READY net-publish-open is single-winner" ok))
+         ;; Opus M2 / L3: snapshot fallback rejects ifc=-1 and mismatched ifc-epoch, and refuses after head published.
+         (rq-sf (core/net-request st0 c-br br-slot "https://api.example.com/old" "GET" nil "" 0))
+         (stsf1 (cs/netcallresult-state rq-sf))
+         (hsf (abi/netoutcome-handle (cs/netcallresult-outcome rq-sf)))
+         (hgsf (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-sf)))
+         (snap-bad (cs/make-netsnapshotauth br-slot 1 -1 0 (abi/make-netresponsehead 302 nil 0)))
+         (ok (chk (not (cli/net-outcome-ok-p (cs/netcallresult-outcome
+                                               (core/net-publish-snapshot-fallback stsf1 hsf hgsf snap-bad "z"))))
+                  "Opus M2: snapshot fallback rejects ifc-id = -1" ok))
+         (snap (cs/make-netsnapshotauth br-slot 1 0 1 (abi/make-netresponsehead 302 nil 0)))
+         (sf-ok (core/net-publish-snapshot-fallback stsf1 hsf hgsf snap "zone_denied"))
+         (ok (chk (and (cli/net-outcome-ok-p (cs/netcallresult-outcome sf-ok))
+                       (fx= (abi/netoutcome-status (cs/netcallresult-outcome sf-ok)) 302))
+                  "K17 snapshot fallback publishes 302 when live" ok))
+         (stsf-q (cs/netquarlatchresult-state (core/net-quarantine-latch stsf1 "fault")))
+         (sf-q (core/net-publish-snapshot-fallback stsf-q hsf hgsf snap "zone_denied"))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome sf-q)) "quarantined")
+                  "K17 snapshot fallback discarded under quarantine" ok))
+         ;; FLOW object label composition + merge failure FIXED result + Codex M4 causes.
+         (rq-f (core/net-request st0 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (stf1 (cs/netcallresult-state rq-f))
+         (hf (abi/netoutcome-handle (cs/netcallresult-outcome rq-f)))
+         (hgf (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-f)))
+         (of (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles stf1) hf)))
+         (stf2 (core/net-op-add-dep-object stf1 of 1 0 27 (prof/DOM-ALIEN-BROWSER) (prof/DOM-ALIEN-BROWSER)))
+         (stf3 (core/net-op-add-dep-object stf2 of 2 1 63 (prof/DOM-ALIEN-PIC) (prof/DOM-ALIEN-BROWSER)))
+         (stf4 (cs/netcallresult-state
+                 (core/net-publish-sanitized-terminal stf3 hf hgf (abi/NetErrClean) "flow_refused" "" nil)))
+         (p-f (get (cs/netbrokerstate-principals stf4) (prof/DOM-ALIEN-BROWSER)))
+         (ok (chk (and (fx= (cs/netprincipal-hwm-cls p-f) 2) (fx= (cs/netprincipal-sinks-ceil p-f) 27))
+                  "K17 net-op-add-dep-object composes F1b + F2 labels -> (2, 2, 27)" ok))
+         (st-bad (set-slot-ingress st0 br-slot 99 63))
+         (rq-mf (core/net-request st-bad c-br br-slot "https://api.example.com/m2" "POST" nil "body" 0))
+         (stm1 (cs/netcallresult-state rq-mf))
+         (hmf (abi/netoutcome-handle (cs/netcallresult-outcome rq-mf)))
+         (hgmf (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-mf)))
+         (omf (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles stm1) hmf)))
+         (stm2 (core/net-op-add-dep-ingress (core/net-op-record-progress stm1 omf 2 512 0) omf (cs/DEP-PEER)))
+         (mf (core/net-publish-sanitized-terminal stm2 hmf hgmf (abi/NetErrIndeterminate) "cancelled" "idem" nil))
+         (mf-out (cs/netcallresult-outcome mf))
+         (ok (chk (and (cli/net-outcome-err-indeterminate-p mf-out)
+                       (equal (abi/netoutcome-code mf-out) "quarantined")
+                       (fx= (abi/netoutcome-milestone mf-out) 0)
+                       (equal (abi/netoutcome-idem-key mf-out) "")
+                       (fx= (cs/netbrokerstate-quar-state (cs/netcallresult-state mf)) (cs/NET-QUAR-LATCHED)))
+                  "K17 merge failure -> FIXED result + quarantine LATCHED" ok)))
+    ok))
+
+;; Helper: open n stream handles to test the 128-handle limit.
+(def- open-n-streams-loop ((st cs/NetBrokerState) (caller cs/NetCaller) (sid i64)
+                           (left i64)) -> cs/NetCallResult
+  (if (fx<= left 0)
+    (cs/net-call-res st (cs/net-outcome-ok "" 0 0 0 0 "" 0 0 nil))
+    (let ((r (core/net-open st caller sid "tcp://93.184.216.34:443")))
+      (if (not (cli/net-outcome-pending-p (cs/netcallresult-outcome r)))
+        r
+        (open-n-streams-loop (cs/netcallresult-state r) caller sid (fx- left 1))))))
+
+;; Helper: run n empty spawn/death cycles to verify dead dom-counters pruning (Codex M4).
+(def- spawn-death-cycles ((st cs/NetBrokerState) (dom i64) (left i64)) -> cs/NetBrokerState
+  (if (fx<= left 0)
+    st
+    (match (core/net-principal-spawn st dom nil nil nil nil)
+      ((res/Err _) st)
+      ((res/Ok st1)
+       (let ((gen (cs/netprincipal-domain-gen (get (cs/netbrokerstate-principals st1) dom))))
+         (spawn-death-cycles (core/net-domain-death st1 dom gen) dom (fx- left 1)))))))
+
+;; Test 11: Opus M6 / Codex M4-M8 / L1-L4 boundary, lifecycle, resolve-record, IPv6 Host, & interim spawn checks.
+(def- test-cr2-bounds-and-lifecycle () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t2h))
+         (c-br (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (br-slot (find-dom-slot st0 (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         ;; Codex M5: interim K18 state rejects non-kernel DMA spawn.
+         (ok (chk (res/err-p (core/net-principal-spawn st0 46 nil nil t nil))
+                  "Codex M5: interim K18 rejects non-kernel DMA spawn" ok))
+         ;; Codex M4: 20 empty spawn/death cycles do not grow dom-counters map.
+         (dc-n0 (len (map-keys (cs/netbrokerstate-dom-counters st0))))
+         (st-cy (spawn-death-cycles st0 10 20))
+         (ok (chk (fx= (len (map-keys (cs/netbrokerstate-dom-counters st-cy))) dc-n0)
+                  "Codex M4: empty dead generation counter rows pruned across 20 cycles" ok))
+         ;; Codex M6: IPv6 Host brackets + exact Section 6.4 caller-header rules.
+         (pu6 (match (url/os-net-url-parse "https://[2001:4860::1]:8443/a?b")
+                ((res/Ok x) x) ((res/Err e) (error e))))
+         (hd6 (cs/net-build-staged-head "GET" pu6 nil 0))
+         (ok (chk (and (fx>= (len hd6) 40) (equal (cs/net-http-caller-headers-check
+                                                    (list (cons "Idempotency-Key" "k1") (cons "Sec-Foo" "v")))
+                                                  ""))
+                  "Codex M6: IPv6 Host formatted & non-reserved headers allowed per Section 6.4" ok))
+         ;; Opus M6: max_req_bytes (4 MiB) + 1 -> ERR_QUOTA; 10 MiB staging budget (2x4 MiB ok, 3rd ERR_LIMIT).
+         (b4m (repeat-a 4194304))
+         (r-q1 (core/net-request st0 c-br br-slot "https://api.example.com/" "POST" nil (cat b4m "x") 0))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-q1)) "ERR_QUOTA")
+                  "Opus M6: body > max_req_bytes (4 MiB) -> ERR_QUOTA" ok))
+         (r-s1 (core/net-request st0 c-br br-slot "https://api.example.com/" "POST" nil b4m 0))
+         (r-s2 (core/net-request (cs/netcallresult-state r-s1) c-br br-slot "https://api.example.com/" "POST" nil b4m 0))
+         (r-s3 (core/net-request (cs/netcallresult-state r-s2) c-br br-slot "https://api.example.com/" "POST" nil b4m 0))
+         (ok (chk (and (cli/net-outcome-pending-p (cs/netcallresult-outcome r-s1))
+                       (cli/net-outcome-pending-p (cs/netcallresult-outcome r-s2))
+                       (equal (abi/netoutcome-code (cs/netcallresult-outcome r-s3)) "ERR_LIMIT"))
+                  "Opus M6: 10 MiB staging budget accepts 2x4 MiB, rejects 3rd with ERR_LIMIT" ok))
+         ;; Opus M6: 128 handles fit, 129th fails ERR_LIMIT.
+         (r-128 (open-n-streams-loop st0 c-br br-slot 128))
+         (ok (chk (cli/net-outcome-ok-p (cs/netcallresult-outcome r-128)) "Opus M6: 128 stream handles fit" ok))
+         (r-129 (core/net-open (cs/netcallresult-state r-128) c-br br-slot "tcp://93.184.216.34:443"))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome r-129)) "ERR_LIMIT")
+                  "Opus M6: 129th handle -> ERR_LIMIT" ok))
+         ;; Opus M6 / Codex M8: ResolveRecord attach, per-dom cap (2), retire & slot refcount + anc-hops!
+         (rq-r (core/net-request st0 c-br br-slot "https://api.example.com/" "GET" nil "" 0))
+         (str1 (cs/netcallresult-state rq-r))
+         (or1 (cs/nethandleentry-op-id
+                (get (cs/netbrokerstate-handles str1) (abi/netoutcome-handle (cs/netcallresult-outcome rq-r)))))
+         (rr1 (cs/make-resolverecord 50 1 or1 1 (prof/DOM-ALIEN-BROWSER) 1 br-slot 1 1 "a.example"
+                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil))
+         (rr2 (cs/make-resolverecord 51 1 or1 1 (prof/DOM-ALIEN-BROWSER) 1 br-slot 1 1 "b.example"
+                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil))
+         (rr3 (cs/make-resolverecord 52 1 or1 1 (prof/DOM-ALIEN-BROWSER) 1 br-slot 1 1 "c.example"
+                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil))
+         (str2 (match (core/net-attach-resolve str1 rr1) ((res/Ok x) x) ((res/Err e) (error e))))
+         (str3 (match (core/net-attach-resolve str2 rr2) ((res/Ok x) x) ((res/Err e) (error e))))
+         (ok (chk (res/err-p (core/net-attach-resolve str3 rr3))
+                  "Opus M6: per-domain 2 ResolveRecord cap rejects 3rd" ok))
+         (str4 (core/net-resolve-retire (core/net-resolve-retire str3 50) 51))
+         (ok (chk (and (fx= (cs/netbrokerstate-total-resolves str4) 0)
+                       (fx= (cs/netbrokerstate-quar-state str4) (cs/NET-QUAR-NORMAL)))
+                  "Opus M6: net-resolve-retire cleans up & stays NET-QUAR-NORMAL" ok))
+         ;; Opus M6: 4 buffer units per handle (4 ok, 5th ERR_LIMIT) + ancestor META-REVOKE + anc-hops.
+         (str1c (attach-conn-ok str1 (mk-test-conn 60 1 or1 (cs/CONN-STATE-READY) br-slot 1
+                                                   (prof/DOM-ALIEN-BROWSER) 1 0 1 8388608 0 63 0)))
+         (hr1 (abi/netoutcome-handle (cs/netcallresult-outcome rq-r)))
+         (hgr1 (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq-r)))
+         (sb1 (cs/netcallresult-state (core/net-publish-rx-chunk str1c hr1 hgr1 "1")))
+         (sb2 (cs/netcallresult-state (core/net-publish-rx-chunk sb1 hr1 hgr1 "2")))
+         (sb3 (cs/netcallresult-state (core/net-publish-rx-chunk sb2 hr1 hgr1 "3")))
+         (sb4 (cs/netcallresult-state (core/net-publish-rx-chunk sb3 hr1 hgr1 "4")))
+         (rb5 (core/net-publish-rx-chunk sb4 hr1 hgr1 "5"))
+         (ok (chk (equal (abi/netoutcome-code (cs/netcallresult-outcome rb5)) "ERR_LIMIT")
+                  "Opus M6: 5th RX buffer unit on handle -> ERR_LIMIT" ok))
+         ;; Neon L1 / Opus L4: net-derive on revoked pinned slot -> uniform ERR_RIGHTS; invalid dep-bit ignored.
+         (rd1 (core/net-derive st0 c-br br-slot (prof/DOM-ALIEN-BROWSER)
+                               (mk-browser-derive-spec "a.example.com" 0 3 2 0)))
+         (st-rv (cs/netcallresult-state (core/net-revoke (cs/netcallresult-state rd1) (mk-caller 1 1) br-slot)))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome
+                                                     (core/net-derive st-rv c-br br-slot 5
+                                                                      (mk-browser-derive-spec "a.example.com" 0 0 1 0))))
+                              "ERR_RIGHTS")
+                       (fx= (len (core/net-slot-anc-hops st-rv (get (cs/netbrokerstate-slots st-rv)
+                                                                    (cs/netcallresult-child-slot rd1))))
+                            8)
+                       (fx= (cs/oprecord-deps (get (cs/netbrokerstate-ops
+                                                     (core/net-op-add-dep-ingress str1 or1 12))
+                                                   or1))
+                            0))
+                  "Neon L1 / Opus L4: revoked pinned derive -> ERR_RIGHTS, anc-hops len 8, bogus dep-bit ignored" ok)))
+    ok))
+
+;; Main entry point for the AlienNet Phase 1 adversarial test runner.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (if (test-abi-and-client) ok nil))
+         (ok (if (test-K16-K18-boot-mint) ok nil))
+         (ok (if (test-K16-K18-derive) ok nil))
+         (ok (if (test-K9-revoke-and-drop) ok nil))
+         (ok (if (test-K6-K9-domain-death) ok nil))
+         (ok (if (test-K8-quarantine) ok nil))
+         (ok (if (test-K3-K7-K14-burn-ledgers) ok nil))
+         (ok (if (test-S0-admission-and-races) ok nil))
+         (ok (if (test-handles-poll-recv-close) ok nil))
+         (ok (if (test-K2-K10-publication-core) ok nil))
+         (ok (if (test-K17-election-and-snapshots) ok nil))
+         (ok (if (test-cr2-bounds-and-lifecycle) ok nil)))
+    (if ok
+      (progn (print "[PASS] run_aliennet_test: all 12 Phase 1 NetBroker adversarial & cr2 regression suites passed") 0)
+      (progn (print-err "[FAIL] run_aliennet_test: one or more checks failed") 1))))
