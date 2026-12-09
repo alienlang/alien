@@ -316,6 +316,82 @@ public final class AndroidUiV1Test {
         }
     }
 
+    private static void testReconcilerWave22b() {
+        final java.util.List<String> order = new java.util.ArrayList<String>();
+        final int[] pushStyle = { -1 };
+        final int[] popStyle = { -1 };
+        final AlienNavTransition.Kind[] pushKind = { null };
+        final AlienNavTransition.Kind[] popKind = { null };
+        final HeadlessAndroidBackend inner = new HeadlessAndroidBackend();
+        AlienViewBackend spy = (AlienViewBackend) java.lang.reflect.Proxy.newProxyInstance(
+            AlienViewBackend.class.getClassLoader(),
+            new Class<?>[] { AlienViewBackend.class },
+            new java.lang.reflect.InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) throws Throwable {
+                    String nm = m.getName();
+                    if ("presentStackWithTransition".equals(nm)) {
+                        AlienViewBackend.PresentationEntry[] es = (AlienViewBackend.PresentationEntry[]) args[0];
+                        AlienNavTransition.TransitionPlan plan = (AlienNavTransition.TransitionPlan) args[1];
+                        order.add("present:" + es.length);
+                        if (es.length == 1) { pushKind[0] = plan.kind; pushStyle[0] = plan.style; }
+                        else if (es.length == 0) { popKind[0] = plan.kind; popStyle[0] = plan.style; }
+                    } else if ("destroyView".equals(nm)) {
+                        order.add("destroy:" + args[0]);
+                    }
+                    return m.invoke(inner, args);
+                }
+            });
+        AlienViewReconciler rec = new AlienViewReconciler(AmProtocol.PROFILE_UI_V1);
+
+        // Frame 1 (FULL_RESET): root 1
+        java.io.ByteArrayOutputStream f1 = new java.io.ByteArrayOutputStream();
+        putU32(f1, AmProtocol.AM_MAGIC_AMBP); putU16(f1, 1); putU16(f1, 1); // flags=FULL_RESET
+        putU32(f1, 1); putU32(f1, 1); putU32(f1, 3); // viewEpoch=1, frameSeq=1, opCount=3
+        f1.write(AmProtocol.OP_CREATE); putU32(f1, 1); f1.write(1);
+        f1.write(AmProtocol.OP_SET_ROOT); putU32(f1, 1);
+        f1.write(AmProtocol.OP_SET_FRAME); putU32(f1, 1); putU32(f1, 0); putU32(f1, 0); putU32(f1, 100); putU32(f1, 100);
+        byte[] b1 = f1.toByteArray();
+        rec.applyValidated(rec.validatePatch(b1, b1.length, 16), spy);
+
+        // Frame 2 (incremental): push presentation root 2 with PROP_NAV_TRANSITION=STYLE_SLIDE (2)
+        java.io.ByteArrayOutputStream f2 = new java.io.ByteArrayOutputStream();
+        putU32(f2, AmProtocol.AM_MAGIC_AMBP); putU16(f2, 1); putU16(f2, 0); // incremental
+        putU32(f2, 1); putU32(f2, 2); putU32(f2, 4);
+        f2.write(AmProtocol.OP_CREATE); putU32(f2, 2); f2.write(1);
+        f2.write(AmProtocol.OP_SET_PROP_I32); putU32(f2, 2); putU16(f2, AmProtocol.PROP_NAV_TRANSITION); putU32(f2, AlienNavTransition.STYLE_SLIDE);
+        f2.write(AmProtocol.OP_SET_FRAME); putU32(f2, 2); putU32(f2, 0); putU32(f2, 0); putU32(f2, 100); putU32(f2, 100);
+        f2.write(AmProtocol.OP_PRESENT_STACK); f2.write(1);
+        putU32(f2, 10); putU32(f2, 2); f2.write(1); putU16(f2, 0); // screenId=10, root=2, pres=NAV(1), title=""
+        byte[] b2 = f2.toByteArray();
+        rec.applyValidated(rec.validatePatch(b2, b2.length, 16), spy);
+        check(pushKind[0] == AlienNavTransition.Kind.PUSH && pushStyle[0] == AlienNavTransition.STYLE_SLIDE,
+            "UI_V1 shadows PROP_NAV_TRANSITION=STYLE_SLIDE on pushed root (got " + pushKind[0] + "/" + pushStyle[0] + ")");
+
+        // Frame 3 (incremental): pop presentation stack (depth=0) AND destroy popped root 2 in same frame
+        order.clear();
+        java.io.ByteArrayOutputStream f3 = new java.io.ByteArrayOutputStream();
+        putU32(f3, AmProtocol.AM_MAGIC_AMBP); putU16(f3, 1); putU16(f3, 0);
+        putU32(f3, 1); putU32(f3, 3); putU32(f3, 2);
+        f3.write(AmProtocol.OP_PRESENT_STACK); f3.write(0);
+        f3.write(AmProtocol.OP_DESTROY); putU32(f3, 2);
+        byte[] b3 = f3.toByteArray();
+        rec.applyValidated(rec.validatePatch(b3, b3.length, 16), spy);
+        check(popKind[0] == AlienNavTransition.Kind.POP && popStyle[0] == AlienNavTransition.STYLE_SLIDE,
+            "UI_V1 preserves departing PROP_NAV_TRANSITION=STYLE_SLIDE on pop (got " + popKind[0] + "/" + popStyle[0] + ")");
+        int idxPresent = order.indexOf("present:0");
+        int idxDestroy = order.indexOf("destroy:2");
+        check(idxPresent >= 0 && idxDestroy > idxPresent,
+            "OP_DESTROY on popped presentation root must run AFTER presentStackWithTransition: " + order);
+    }
+
+    private static void putU16(java.io.ByteArrayOutputStream o, int v) {
+        o.write(v & 0xFF); o.write((v >>> 8) & 0xFF);
+    }
+    private static void putU32(java.io.ByteArrayOutputStream o, int v) {
+        o.write(v & 0xFF); o.write((v >>> 8) & 0xFF); o.write((v >>> 16) & 0xFF); o.write((v >>> 24) & 0xFF);
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length < 1) {
             throw new IllegalArgumentException("Usage: AndroidUiV1Test <ui_v1_app.ambc>");
@@ -324,8 +400,9 @@ public final class AndroidUiV1Test {
         testHttpsUrlVectors();
         testJsonServiceVectors();
         testTrsGoldenPoint();
+        testReconcilerWave22b();
         byte[] ambc = Files.readAllBytes(Paths.get(args[0]));
         testLiveJniUiV1(ambc);
-        System.out.println("[PASS] AndroidUiV1Test: 15 https_url + 8 JSON + T*R*S + live JNI AM_PROFILE_UI_V1/AM_SLAB_WIDGET");
+        System.out.println("[PASS] AndroidUiV1Test: 15 https_url + 8 JSON + T*R*S + W22B reconciler + live JNI AM_PROFILE_UI_V1/AM_SLAB_WIDGET");
     }
 }

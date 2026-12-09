@@ -689,7 +689,8 @@
          (fails (+ fails (check "w19d-case-struct-collision-rejected" (fe/fe-err? bad-case-col))))
          (fails (+ fails (check "w19d-accessor-ctor-collision-rejected" (fe/fe-err? bad-ctor-col))))
          (fails (+ fails (test-r15-fe dir)))
-         (fails (+ fails (test-plf-hygiene))))
+         (fails (+ fails (test-plf-hygiene)))
+         (fails (+ fails (test-w22b-fe))))
     (if (= fails 0)
       (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
       (progn
@@ -697,6 +698,60 @@
         (print (cat "cc-rc: " (str (car cc-res))))
         (print (cat "run-rc: " (str (car run-res))))
         1))))
+
+;; Build a 33-node diamond DAG (Node0..Node32) where each node has two fields referencing its predecessor.
+;; Without memoization in check-state-serializable, this triggers 2^32 visits (DoS).
+(def- build-diamond-dag-src ((i i64) (acc str)) -> str
+  (if (> i 32)
+    (cat acc "(def init () -> Node32 nil)\n(def update ((s Node32) (ev Event)) (cons s nil))\n(def view ((s Node32)) (v-text 1 (default-style) \"ok\"))\n")
+    (build-diamond-dag-src (+ i 1)
+      (cat acc "(struct Node" (str i) " (left Node" (str (- i 1)) ") (right Node" (str (- i 1)) "))\n"))))
+
+;; Wrap type name `ty` in `n` nested `(list ...)` layers.
+(def- wrap-lists ((n i64) (ty str)) -> str
+  (if (<= n 0) ty (wrap-lists (- n 1) (cat "(list " ty ")"))))
+
+;; Verify Wave 22B frontend audit fixes: O(V+E) DAG schema validation, exact depth-64/65 field-order
+;; independence for fieldless types, ADT ctor/predicate collision rejection in both orders,
+;; and 3-arg make-effect first-argument evaluation preservation.
+(def- test-w22b-fe () -> i64 (!io)
+  (let* ((dag-src (build-diamond-dag-src 1 "(struct Node0 (v i64))\n"))
+         (dag-res (fe/fe-compile dag-src))
+         (l62 (wrap-lists 62 "Leaf"))
+         (l63 (wrap-lists 63 "Leaf"))
+         (leaf-ord1 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (a Leaf) (b " l62 "))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (leaf-ord2 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (b " l62 ") (a Leaf))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (leaf-65-1 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (a Leaf) (b " l63 "))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (leaf-65-2 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (b " l63 ") (a Leaf))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (bad-adt-pred (fe/fe-compile "(data A (Hit))\n(data Hit (Other))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-adt-ctor1 (fe/fe-compile "(data A (Hit) (Hit-p))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-adt-ctor2 (fe/fe-compile "(data A (Hit-p) (Hit))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (eff3-res (fe/fe-compile "(caps TIMER)\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s (cons (make-effect (/ 1 0) 1 \"10\") nil)))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (eff3-keeps-e0
+           (match eff3-res
+             ((fe/FeOk m)
+              (let ((up (at (apply vec (fe/mirmod-fns m)) (fe/mirmod-entry-update m))))
+                (match (fe/mirfn-body up)
+                  ((fe/MEPrim _ as)
+                   (if (>= (len as) 2)
+                     (match (car (cdr as))
+                       ((fe/MEPrim _ as2)
+                        (if (>= (len as2) 1)
+                          (match (car as2) ((fe/MEProgn _) t) (_ nil))
+                          nil))
+                       (_ nil))
+                     nil))
+                  (_ nil))))
+             (_ nil))))
+    (+ (check "w22b-diamond-dag-33-fast-ok" (fe/fe-ok? dag-res))
+       (+ (check "w22b-leaf-depth64-order1-ok" (fe/fe-ok? leaf-ord1))
+          (+ (check "w22b-leaf-depth64-order2-ok" (fe/fe-ok? leaf-ord2))
+             (+ (check "w22b-leaf-depth65-order1-err" (fe/fe-err? leaf-65-1))
+                (+ (check "w22b-leaf-depth65-order2-err" (fe/fe-err? leaf-65-2))
+                   (+ (check "w22b-adt-pred-collision-rejected" (fe/fe-err? bad-adt-pred))
+                      (+ (check "w22b-adt-ctor-shadows-pred-ord1" (fe/fe-err? bad-adt-ctor1))
+                         (+ (check "w22b-adt-ctor-shadows-pred-ord2" (fe/fe-err? bad-adt-ctor2))
+                            (check "w22b-make-effect-3arg-keeps-arg0" eff3-keeps-e0)))))))))))
 
 ;; Keep generated AMBC and temporary driver files in the caller's scratch directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
