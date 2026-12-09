@@ -1702,6 +1702,64 @@
                    (ck "Live Node WebAssembly E2E (GET/BYOB/recv/settle, URL-policy deny, 2 MiB pool, close->AbortController, CR1 fixes)"
                        node-ok)))))))
 
+;; Repeat a string n times for >64 KiB mock redirect body overflow test.
+(def- repeat-byte-str ((ch str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte-str ch (fx- n 1) (strbuf-push-str! sb ch))))
+
+;; Wave 0 v2 mock suite: os-net-mock-slot-info, os-net-mock-request-v2 (expected-slot-epoch,
+;; monotonic dispatch-id, drain-redirect-head-only K13 verdicts), close-retire + sweep + poll.
+(def- run-v2-wave0-mock-suite () -> (vec i64) !io
+  (let* ((pol (prof/os-net-demo-policy-t2h))
+         (ca-dig (prof/netpolicy-ca-bundle-digest pol))
+         (ms0 (res/ok-val (nm/os-net-mock-boot 1 1000 pol (make-test-fs) nil nil (cs/net-boot-prereqs-ok))))
+         (ms1 (nm/os-net-mock-seed-demo-t2h ms0 ca-dig "p7" "cid7"))
+         ;; Add a >64 KiB 302 route on example.com to test redirect_body_overflow vs redirect_candidate_drained.
+         (big-body (repeat-byte-str "Z" 65537 (strbuf-new 65537)))
+         (vh0 (get (nm/mocknetstate-vhosts ms1) "example.com:443"))
+         (r-ov (put (nm/mockvhost-routes vh0) "GET /redir-big"
+                    (nm/make-mockhttproute 302 (list (cons "location" "https://example.com/"))
+                                           big-body (nm/MOCK-FAULT-NONE))))
+         (ms2 (nm/os-net-mock-add-vhost ms1 (nm/make-mockvhost "example.com" 443 (nm/mockvhost-tls vh0) r-ov)))
+         (br (cs/make-netcaller 1 5 1))
+         ;; 1. Slot info returns deterministic boot slot-epoch = 1
+         (si (nm/os-net-mock-slot-info ms2 br 3))
+         ;; 2. Stale expected-slot-epoch -> ERR_STALE; reused dispatch-id -> ERR_ARG
+         (r-st (nm/os-net-mock-request-v2 ms2 br 3 99 1 "https://example.com/" "GET" nil "" 0 nil))
+         (ms3 (nm/mockstepresult-state r-st))
+         (r-re (nm/os-net-mock-request-v2 ms3 br 3 1 1 "https://example.com/" "GET" nil "" 0 nil))
+         ;; 3. drain-redirect-head-only = t on <= 64 KiB 302 -> "redirect_candidate_drained"
+         (r-dr (nm/os-net-mock-request-v2 ms3 br 3 1 2 "https://example.com/redir" "GET" nil "" 0 t))
+         (o-dr (nm/mockstepresult-outcome r-dr))
+         (ms4 (nm/mockstepresult-state r-dr))
+         ;; 4. drain-redirect-head-only = t on > 64 KiB 302 -> "redirect_body_overflow"
+         (r-ovf (nm/os-net-mock-request-v2 ms4 br 3 1 3 "https://example.com/redir-big" "GET" nil "" 0 t))
+         (o-ovf (nm/mockstepresult-outcome r-ovf))
+         (ms5 (nm/mockstepresult-state r-ovf))
+         ;; 5. CloseRetire -> RetireSweep -> Poll consumes "close_retired" ONCE -> "ERR_PERM"
+         (cr (nm/os-net-mock-close-retire ms5 br (abi/netoutcome-handle o-dr) (abi/netoutcome-handle-gen o-dr) 5000))
+         (ms6 (nm/os-net-mock-retire-sweep (nm/mockstepresult-state cr) (abi/netoutcome-handle o-dr) t))
+         (p1 (nm/os-net-mock-poll ms6 br (abi/netoutcome-handle o-dr) (abi/netoutcome-handle-gen o-dr)))
+         (p2 (nm/os-net-mock-poll (nm/mockstepresult-state p1) br
+                                  (abi/netoutcome-handle o-dr) (abi/netoutcome-handle-gen o-dr))))
+    (section "Wave 0 v2 mock RequestV2, SlotInfo, K13 drain & CloseRetire"
+             (list
+               (ck "mock slot-info returns boot slot-epoch = 1"
+                   (fx= (abi/netoutcome-status (nm/mockstepresult-outcome si)) 1))
+               (ck "mock RequestV2 stale expected-slot-epoch -> ERR_STALE"
+                   (equal (abi/netoutcome-code (nm/mockstepresult-outcome r-st)) "ERR_STALE"))
+               (ck "mock RequestV2 reused dispatch-id -> ERR_ARG"
+                   (equal (abi/netoutcome-code (nm/mockstepresult-outcome r-re)) "ERR_ARG"))
+               (ck "mock RequestV2 drain-redirect-head-only <= 64 KiB -> redirect_candidate_drained"
+                   (and (equal (abi/netoutcome-code o-dr) "redirect_candidate_drained")
+                        (fx= (abi/netoutcome-status o-dr) 302)))
+               (ck "mock RequestV2 drain-redirect-head-only > 64 KiB -> redirect_body_overflow"
+                   (and (equal (abi/netoutcome-code o-ovf) "redirect_body_overflow")
+                        (fx= (abi/netoutcome-status o-ovf) 302)))
+               (ck "mock CloseRetire -> RetireSweep -> Poll close_retired ONCE -> ERR_PERM"
+                   (and (equal (abi/netoutcome-code (nm/mockstepresult-outcome cr)) "closing_retire")
+                        (equal (abi/netoutcome-code (nm/mockstepresult-outcome p1)) "close_retired")
+                        (equal (abi/netoutcome-code (nm/mockstepresult-outcome p2)) "ERR_PERM")))))))
+
 ;; Standalone test runner entry point (Section 13.1 item 6).
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((rs (list (run-alienpic-mock-suite)
@@ -1716,6 +1774,7 @@
                    (run-cr2-js-and-chrome-suite)
                    (run-closure-suite)
                    (run-m1-cr1-port-regress-suite)
+                   (run-v2-wave0-mock-suite)
                    (run-wasm32-live-e2e-suite)))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
