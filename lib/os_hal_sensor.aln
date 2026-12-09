@@ -275,14 +275,17 @@
            (sensorkernelstate-with-permit-gen
              (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot st sl1) p1) g1) t "" nil)))
       ((res/Err e) (make-sensorstepres st nil e nil))))
-  ;; Publish a renewed permit into AOSCP1 under PermitLock; bumps permit-gen on revocation (expires_ms == 0)
-  ;; or when the previous permit already expired (prev_expires_ms > 0 && now_ms >= prev_expires_ms).
+  ;; Publish a renewed permit into AOSCP1 under PermitLock; if a previous permit already expired while
+  ;; PWR-ON, runs force-autonomous-off (PWR-STOPPING, cause 2) and refuses restoring capture until off.
   (def sensor-update-permit ((st SensorKernelState) (expires-ms i64) (now-ms i64)) -> SensorStepRes
     (let* ((p0 (sensorkernelstate-permit st)) (prev-exp (sensorpermit-expires-ms p0))
-           (was-exp (and (fx> prev-exp 0) (fx>= now-ms prev-exp)))
-           (p1 (sensorpermit-with-expires-ms
-                 (sensorpermit-with-power-epoch p0 (sensorkernelstate-power-epoch st)) expires-ms)))
-      (publish-st-permit st p1 (or (fx= expires-ms 0) was-exp))))
+           (was-exp (and (fx> prev-exp 0) (fx>= now-ms prev-exp))) (pwr (sensorkernelstate-pwr-state st)))
+      (cond ((and (fx> expires-ms 0) was-exp (fx= pwr (PWR-ON)))
+             (make-sensorstepres (sensorstepres-state (force-autonomous-off st (POWER-OFF-EXPIRED))) nil "ERR_REVOKED" t))
+            ((and (fx> expires-ms 0) (fx= pwr (PWR-STOPPING))) (make-sensorstepres st nil "ERR_STATE" t))
+            (t (publish-st-permit st (sensorpermit-with-expires-ms
+                 (sensorpermit-with-power-epoch p0 (sensorkernelstate-power-epoch st)) expires-ms)
+                 (or (fx= expires-ms 0) was-exp))))))
   ;; Synchronously revoke the sensor's AOSCP1 permit (expires_ms = 0) and bump permit-gen under PermitLock.
   (def sensor-revoke-permit ((st SensorKernelState)) -> SensorStepRes (sensor-update-permit st 0 0))
   ;; Update sess_epoch and display_epoch, synchronously revoking (expires_ms = 0, bumping permit-gen) on change.
@@ -372,24 +375,19 @@
              (make-sensorstepres st1 (sensorstepres-ok rev) (sensorstepres-code rev) nil))
             ((and (fx= (sensorkernelstate-pwr-state st1) (PWR-STOPPING))
                   (fx> (sensorkernelstate-pending-cmd-id st1) 0) (not (sensorkernelstate-pending-cmd-on st1)))
-             (make-sensorstepres
-               (sensorkernelstate-with-pending-off-cause st1
-                 (if (fx> (sensorkernelstate-pending-off-cause st1) 0) (sensorkernelstate-pending-off-cause st1) cause))
-               t "" t))
+             (make-sensorstepres (sensorkernelstate-with-pending-off-cause st1
+               (if (fx> (sensorkernelstate-pending-off-cause st1) 0) (sensorkernelstate-pending-off-cause st1) cause)) t "" t))
             (t (let ((off-id (fx+ (sensorkernelstate-last-cmd-id st1) 1)))
-                 (make-sensorstepres
-                   (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
-                     (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
-                       (sensorkernelstate-with-last-cmd-id st1 off-id) off-id) nil) (PWR-STOPPING)) cause)
-                   t "" t))))))
+                 (make-sensorstepres (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
+                   (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
+                     (sensorkernelstate-with-last-cmd-id st1 off-id) off-id) nil) (PWR-STOPPING)) cause) t "" t))))))
   ;; Dead-man switch: revokes delivery and issues forced off (cause 1) into PWR-STOPPING; keeps led-lit = t.
   (def sensor-channel-died ((st SensorKernelState) (now-us i64)) -> SensorStepRes
     (force-autonomous-off (sensorkernelstate-with-channel-alive st nil) (POWER-OFF-DEADMAN)))
   ;; Expiry check: on now-ms >= expires_ms, revokes permit (fencing old tickets) and drives PWR-STOPPING (cause 2).
   (def sensor-check-expiry ((st SensorKernelState) (now-ms i64)) -> SensorStepRes
     (if (fx< now-ms (sensorpermit-expires-ms (sensorkernelstate-permit st)))
-      (make-sensorstepres st t "" nil)
-      (force-autonomous-off st (POWER-OFF-EXPIRED))))
+      (make-sensorstepres st t "" nil) (force-autonomous-off st (POWER-OFF-EXPIRED))))
   ;; Evaluate Root 27 at the capture-admission cut, returning a CaptureTicket bound to (power-epoch, permit-gen).
   (def sensor-admit-capture ((st SensorKernelState) (now-ms i64)) -> (res/Result CaptureTicket str)
     (if (not (sensor-powered-p st)) (res/Err "ERR_STATE")
