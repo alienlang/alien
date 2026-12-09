@@ -508,24 +508,22 @@
   ;; Explicit premultiplication (Addendum Section 3): straight rgba8 -> rgba8-premul
   ;; ---------------------------------------------------------------------------
 
-  ;; Premultiplies one straight rgba8 row into affine dst at doff.
+  ;; Premultiplies one straight rgba8 row into affine dst at doff via u8-vec-u32-at + u8-vec-set-u32.
   (def- premul-row! ((src u8-vec) (soff i64) (dst !u8-vec) (doff i64) (x i64) (w i64)) -> !u8-vec
     (if (fx>= x w)
       dst
-      (let* ((si (fx+ soff (fxshl x 2)))
-             (di (fx+ doff (fxshl x 2)))
-             (r (u8-vec-ref src si))
-             (g (u8-vec-ref src (fx+ si 1)))
-             (b (u8-vec-ref src (fx+ si 2)))
-             (a (u8-vec-ref src (fx+ si 3)))
+      (let* ((bx (fxshl x 2))
+             (px (u8-vec-u32-at src (fx+ soff bx)))
+             (r (fxand px 255))
+             (g (fxand (fxshr px 8) 255))
+             (b (fxand (fxshr px 16) 255))
+             (a (fxshr px 24))
              (pr (mg/premul-u8 r a))
              (pg (mg/premul-u8 g a))
              (pb (mg/premul-u8 b a))
-             ((d0 !u8-vec) (u8-vec-set dst di pr))
-             ((d1 !u8-vec) (u8-vec-set d0 (fx+ di 1) pg))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 2) pb))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 3) a)))
-        (premul-row! src soff d3 doff (fx+ x 1) w))))
+             (out (fxor pr (fxor (fxshl pg 8) (fxor (fxshl pb 16) (fxand px 4278190080)))))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ doff bx) out)))
+        (premul-row! src soff d1 doff (fx+ x 1) w))))
 
   ;; Premultiplies rows y..h-1 from validated rgba8 plane into packed affine dst.
   (def- premul-rows! ((src u8-vec) (off i64) (stride i64) (dst !u8-vec) (y i64) (w i64) (h i64)) -> !u8-vec
