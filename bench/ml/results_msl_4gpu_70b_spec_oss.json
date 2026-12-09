@@ -1,7 +1,7 @@
 {
   "meta": {
     "benchmark": "MSL-12: 4x A100-SXM4-80GB (PCIe-only) TP4 Real Llama-3.3-70B Lossless Speculative Decoding",
-    "gpu": "NVIDIA A100-SXM4-80GB (PG509-210), PCIe-only, no NVLink",
+    "gpu": "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)",
     "world": 4,
     "interconnect": "PCIe/SHM oneshot/twoshot AllReduce",
     "nccl_shm_disable": 0,
@@ -27,7 +27,7 @@
     },
     "script_sha256": {
       "bench/ml/bench_msl_4gpu_70b_spec_oss.aln": "00b0c245f6bc84ed66b8790ab2247f94ca60234d4cf9b1ba2110847448fae26b",
-      "bench/ml/bench_msl_4gpu_70b_spec_oss.py": "5443989629ffb8daeb7ed0bd3f6a59f8229a79b58b6010676e9aa13c4df589da",
+      "bench/ml/bench_msl_4gpu_70b_spec_oss.py": "afb31e4afdc7261b1271c8e921e97baeee1c8492fc98b7bfcfaab978c8fc6431",
       "tests/ml/m15_msl_4gpu_70b_spec_oss_parity_test.aln": "55ea3f17d508c4b74ff1c0d40e9d6e2ad55dabb3822b773641243cb2e8860a8a"
     }
   },
