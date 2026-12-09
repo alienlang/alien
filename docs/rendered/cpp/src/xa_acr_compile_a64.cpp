@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 69 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 70 fns, 0 structs | 14 effectful]
 
 #include <any>
 #include <cstddef>
@@ -434,6 +434,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_acr_a64_skip_to_ret(auto ir);
 [[nodiscard]] AlVal xa_acr_a64_local_lbl_p(auto lbl);
 [[nodiscard]] AlVal xa_acr_a64_take_n(auto xs, auto n, auto acc);
+[[nodiscard]] AlVal xa_acr_compile_a64_obj_td_fpc(auto forms, auto td, auto o2_p, auto preempt_p, auto lib_p, auto lib_pfx, auto nursery_bytes, auto fp_contract);
 
 /// Compare AArch64 labels in place, as on x86-64.
 // local
@@ -2240,6 +2241,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_acr_compile_a64_obj_td(auto forms, auto td, auto o2_p, auto preempt_p, auto lib_p, auto lib_pfx, auto nursery_bytes) {
+  return xa_acr_compile_a64_obj_td_fpc(
+    forms,
+    td,
+    o2_p,
+    preempt_p,
+    lib_p,
+    lib_pfx,
+    nursery_bytes,
+    nullptr
+  );
+}
+
+/// `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_acr_compile_a64_obj_td_fpc(auto forms, auto td, auto o2_p, auto preempt_p, auto lib_p, auto lib_pfx, auto nursery_bytes, auto fp_contract) {
   const auto td0 = xa_acr_a64_check_obj_target(td);
   const auto td1 = xa_acr_lib_td(td0, al_or(lib_p, [&]() -> AlVal { return xa_tgt_ios_p(td0); }));
   const auto apple_p = xa_tgt_apple_p(td1);
@@ -2247,17 +2263,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto pthread_p = al_or(apple_p, [&]() -> AlVal { return android_p; });
   const auto lib_p1 = al_or(lib_p, [&]() -> AlVal { return xa_tgt_ios_p(td1); });
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
-  const auto s1 = xa_air_m4b_stage1_user_mt_opts(
+  const auto s1 = xa_air_m4b_stage1_user_mt_fpc(
     forms,
     "all",
     true,
     true,
     o2_p,
-    xa_be_a64_mt_opts_with_lse(
-      xa_mt_opts_mk(td1, true, lib_p1, pfx, nullptr, nullptr),
-      xa_be_a64_cli_lse_p()
-    ),
-    preempt_p
+    xa_mt_opts_mk_cli(td1, true, lib_p1, pfx, nullptr, nullptr, xa_be_a64_cli_lse_p()),
+    preempt_p,
+    fp_contract
   );
   const auto top_fn = al_nth(int64_t{0}, s1);
   const auto fn_lbl_map0 = al_nth(int64_t{1}, s1);
@@ -2507,10 +2521,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }();
   [[maybe_unused]] const auto _chk3 = xa_acr_a64_check_obj_target(tgt);
   const auto forms = xa_obj_read_forms_loop(al_list(file_path), nullptr);
-  [[maybe_unused]] const auto _x_th_1 = _chk3;
-  [[maybe_unused]] const auto _x_th_2 = xa_obj_main_nursery_bytes_td(al_get(opts, "gc-size"), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_acr_compile_a64_obj_td(forms, _chk3, o2, true, lib_p, lib_pfx, _x_th_2);
-  return xa_acr_obj_write_outputs(opts, out_obj, _x_th_3);
+  return xa_acr_obj_write_outputs(
+    opts,
+    out_obj,
+    xa_acr_compile_a64_obj_td_fpc(
+      forms,
+      _chk3,
+      o2,
+      true,
+      lib_p,
+      lib_pfx,
+      xa_obj_main_nursery_bytes_td(al_get(opts, "gc-size"), _chk3),
+      al_get(opts, "fp-contract")
+    )
+  );
 }
 
 /// Check that an AArch64 ASM IR list contains zero raw svc instructions.

@@ -714,6 +714,22 @@ template <typename A = AlVal, typename B = AlVal>
     return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-set"))) {
     return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u16-at"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u32-at"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u56-at"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u16"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u32"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u56"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-copy"))) {
+    return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-fill"))) {
+    return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-find"))) {
     return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-sum"))) {

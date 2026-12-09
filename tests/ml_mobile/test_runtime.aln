@@ -25,6 +25,7 @@
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.ref_sample :as rs)
+(import ml_mobile.tok_unicode :as tu)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
@@ -92,13 +93,16 @@
     (let ((s1 (lcg st)))
       (gen-q-bytes (fx- k 1) s1 (cons (bytes-byte (fxand (fxshr s1 24) 255)) acc)))))
 
-;; Build a valid 256-byte TOKENIZER section for family `fam` (1=Llama, 2=Qwen2/3, 3=SmolLM2).
+;; Build a valid 256-byte TOKENIZER section for family `fam` (1=Llama, 2=Qwen2/3, 3=SmolLM2)
+;; carrying the pinned Unicode category range table.
 (def- build-byte-tokenizer ((fam i64)) -> str
-  (let* ((hdr (bytes-concat (list (ad/le32 fam) (ad/le32 256) (ad/le32 0) (ad/le32 0)
+  (let* ((nr (if (fx<= fam 3) (tu/unicode-range-count) 0))
+         (rb (if (fx<= fam 3) (tu/unicode-ranges-bytes) ""))
+         (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 256) (ad/le32 0) (ad/le32 nr)
                                   (ad/le32 256) (ad/le32 0) (ad/le32 0) (ad/le32 0))))
          (tab (tok-tab-loop 0 nil))
          (blob (tok-blob-loop 0 nil)))
-    (cat hdr (cat tab blob))))
+    (cat hdr (cat tab (cat rb blob)))))
 
 ;; Token table entries for byte tokens 0..255.
 (def- tok-tab-loop ((i i64) (acc (list str))) -> str
@@ -136,43 +140,63 @@
 (def- bview ((bid i64) (rb i64)) -> af/AmpkView
   (af/make-ampkview bid 1 0 rb rb 0))
 
-;; ---- Package A: 1-layer Llama-style synthetic transformer (F16 KV, layout-1 Q4_0/Q8_0, fused RoPE, SWIGLU) ----
-(def- build-llama-pkg () -> str
+;; Emit n Q4_K super-blocks (144 B each: f16 d, f16 dmin, u8 scales[12], u8 qs[128]) from LCG state.
+(def- gen-q4k-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= nblk 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (hd (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s1 16) 7) 1)) 0.0004)))
+           (s2 (lcg s1))
+           (hm (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s2 16) 7) 1)) 0.0002)))
+           (body (gen-q-bytes 140 s2 nil)))
+      (gen-q4k-blocks (fx- nblk 1) (cdr body) (cons (cat (ad/le16 hd) (cat (ad/le16 hm) (car body))) acc)))))
+
+;; Emit n Q6_K super-blocks (210 B each: u8 ql[128], u8 qh[64], i8 scales[16], f16 d) from LCG state.
+(def- gen-q6k-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= nblk 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (hd (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s1 16) 7) 1)) 0.0002)))
+           (body (gen-q-bytes 208 s1 nil)))
+      (gen-q6k-blocks (fx- nblk 1) (cdr body) (cons (cat (car body) (ad/le16 hd)) acc)))))
+
+;; ---- Package A: 1-layer Llama-style synthetic transformer (F16 KV, layout-1 or layout-2 Q4_0/Q8_0, fused RoPE, SWIGLU) ----
+(def- build-llama-pkg ((lay i64)) -> str
   (let* ((emb-p (gen-q8-blocks 256 101 nil))
          (norm1 (const-f32-bytes 32 1.0 nil))
          (wq0 (gen-q4-blocks 128 (cdr emb-p) nil))
-         (wq1 (rl/pack-layout1-q4-0 (car wq0) 128 1))
+         (wq1 (if (fx= lay 2) (rl/pack-layout2-q4-0 (car wq0) 128 1) (rl/pack-layout1-q4-0 (car wq0) 128 1)))
          (wk0 (gen-q8-blocks 64 (cdr wq0) nil))
-         (wk1 (rl/pack-layout1-q8-0 (car wk0) 64 1))
+         (wk1 (if (fx= lay 2) (rl/pack-layout2-q8-0 (car wk0) 64 1) (rl/pack-layout1-q8-0 (car wk0) 64 1)))
          (wv0 (gen-q4-blocks 64 (cdr wk0) nil))
          (qnorm (const-f32-bytes 32 1.0 nil))
          (knorm (const-f32-bytes 32 1.0 nil))
          (rope (build-rope-tables 80 16))
          (wo0 (gen-q8-blocks (fx* 32 4) (cdr wv0) nil))
-         (wo1 (rl/pack-layout1-q8-0 (car wo0) 32 4))
+         (wo1 (if (fx= lay 2) (rl/pack-layout2-q8-0 (car wo0) 32 4) (rl/pack-layout1-q8-0 (car wo0) 32 4)))
          (norm2 (const-f32-bytes 32 1.0 nil))
          (wgu (gen-q4-blocks 128 (cdr wo0) nil))
          (wd0 (gen-q4-blocks (fx* 32 2) (cdr wgu) nil))
-         (wd1 (rl/pack-layout1-q4-0 (car wd0) 32 2))
+         (wd1 (if (fx= lay 2) (rl/pack-layout2-q4-0 (car wd0) 32 2) (rl/pack-layout1-q4-0 (car wd0) 32 2)))
          (normf (const-f32-bytes 32 1.0 nil))
          (wlog (gen-q8-blocks 256 (cdr wd0) nil))
          (tspecs
           (list
-            (af/make-ampktensor 8 0 (list 32 256) 0 (car emb-p) "")       ;; 0: emb [256, 32] Q8_0 l0
-            (af/make-ampktensor 0 0 (list 32) 0 norm1 "")                 ;; 1: rmsnorm1 w [32]
-            (af/make-ampktensor 2 1 (list 32 128) 0 (car wq1) (cdr wq1))  ;; 2: wq [128, 32] Q4_0 l1
-            (af/make-ampktensor 8 1 (list 32 64) 0 (car wk1) (cdr wk1))   ;; 3: wk [64, 32] Q8_0 l1
-            (af/make-ampktensor 2 0 (list 32 64) 0 (car wv0) "")          ;; 4: wv [64, 32] Q4_0 l0
-            (af/make-ampktensor 0 0 (list 32) 0 qnorm "")                 ;; 5: q head norm [32]
-            (af/make-ampktensor 0 0 (list 32) 0 knorm "")                 ;; 6: k head norm [32]
-            (af/make-ampktensor 0 0 (list 16 80) 0 (car rope) "")         ;; 7: cos [80, 16]
-            (af/make-ampktensor 0 0 (list 16 80) 0 (cdr rope) "")         ;; 8: sin [80, 16]
-            (af/make-ampktensor 8 1 (list 128 32) 0 (car wo1) (cdr wo1))  ;; 9: wo [32, 128] Q8_0 l1
-            (af/make-ampktensor 0 0 (list 32) 0 norm2 "")                 ;; 10: rmsnorm2 w [32]
-            (af/make-ampktensor 2 0 (list 32 128) 0 (car wgu) "")         ;; 11: w_gate_up [128, 32] Q4_0 l0
-            (af/make-ampktensor 2 1 (list 64 32) 0 (car wd1) (cdr wd1))   ;; 12: w_down [32, 64] Q4_0 l1
-            (af/make-ampktensor 0 0 (list 32) 0 normf "")                 ;; 13: rmsnorm_f w [32]
-            (af/make-ampktensor 8 0 (list 32 256) 0 (car wlog) "")))      ;; 14: lm_head [256, 32] Q8_0 l0
+            (af/make-ampktensor 8 0 (list 32 256) 0 (car emb-p) "")         ;; 0: emb [256, 32] Q8_0 l0
+            (af/make-ampktensor 0 0 (list 32) 0 norm1 "")                   ;; 1: rmsnorm1 w [32]
+            (af/make-ampktensor 2 lay (list 32 128) 0 (car wq1) (cdr wq1))  ;; 2: wq [128, 32] Q4_0 l1/l2
+            (af/make-ampktensor 8 lay (list 32 64) 0 (car wk1) (cdr wk1))   ;; 3: wk [64, 32] Q8_0 l1/l2
+            (af/make-ampktensor 2 0 (list 32 64) 0 (car wv0) "")            ;; 4: wv [64, 32] Q4_0 l0
+            (af/make-ampktensor 0 0 (list 32) 0 qnorm "")                   ;; 5: q head norm [32]
+            (af/make-ampktensor 0 0 (list 32) 0 knorm "")                   ;; 6: k head norm [32]
+            (af/make-ampktensor 0 0 (list 16 80) 0 (car rope) "")           ;; 7: cos [80, 16]
+            (af/make-ampktensor 0 0 (list 16 80) 0 (cdr rope) "")           ;; 8: sin [80, 16]
+            (af/make-ampktensor 8 lay (list 128 32) 0 (car wo1) (cdr wo1))  ;; 9: wo [32, 128] Q8_0 l1/l2
+            (af/make-ampktensor 0 0 (list 32) 0 norm2 "")                   ;; 10: rmsnorm2 w [32]
+            (af/make-ampktensor 2 0 (list 32 128) 0 (car wgu) "")           ;; 11: w_gate_up [128, 32] Q4_0 l0
+            (af/make-ampktensor 2 lay (list 64 32) 0 (car wd1) (cdr wd1))   ;; 12: w_down [32, 64] Q4_0 l1/l2
+            (af/make-ampktensor 0 0 (list 32) 0 normf "")                   ;; 13: rmsnorm_f w [32]
+            (af/make-ampktensor 8 0 (list 32 256) 0 (car wlog) "")))        ;; 14: lm_head [256, 32] Q8_0 l0
          (bufs
           (list
             (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
@@ -231,6 +255,189 @@
                        (af/make-ampkextra 100 6 "OPT_AFTER_WEIGHTS_67890" t)))
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-llama-w1" meta tspecs plan mp tok-sec extras))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack llama pkg: " (cdr pkg))))))
+
+;; ---- Package D: 1-layer K-quant Llama transformer (emb=256, ffn=256, Q6_K emb/logits, Q4_K proj, A8_256, L0 or L3) ----
+(def- build-kquant-pkg ((lay i64)) -> str
+  (let* ((emb0 (gen-q6k-blocks 256 401 nil))
+         (emb3 (rl/pack-layout3-q6-k (car emb0) 256 1))
+         (norm1 (const-f32-bytes 256 1.0 nil))
+         (wq0 (gen-q4k-blocks 256 (cdr emb0) nil))
+         (wq3 (rl/pack-layout3-q4-k (car wq0) 256 1))
+         (wk0 (gen-q4k-blocks 128 (cdr wq0) nil))
+         (wk3 (rl/pack-layout3-q4-k (car wk0) 128 1))
+         (wv0 (gen-q4k-blocks 128 (cdr wk0) nil))
+         (wv3 (rl/pack-layout3-q4-k (car wv0) 128 1))
+         (rope (build-rope-tables 80 32))
+         (wo0 (gen-q4k-blocks 256 (cdr wv0) nil))
+         (wo3 (rl/pack-layout3-q4-k (car wo0) 256 1))
+         (norm2 (const-f32-bytes 256 1.0 nil))
+         (wgu0 (gen-q4k-blocks 512 (cdr wo0) nil))
+         (wgu3 (rl/pack-layout3-q4-k (car wgu0) 512 1))
+         (wd0 (gen-q4k-blocks 256 (cdr wgu0) nil))
+         (wd3 (rl/pack-layout3-q4-k (car wd0) 256 1))
+         (normf (const-f32-bytes 256 1.0 nil))
+         (l3 (fx= lay 3))
+         (tspecs
+          (list
+            (af/make-ampktensor 14 lay (list 256 256) 0 (if l3 (car emb3) (car emb0)) (if l3 (cdr emb3) ""))
+            (af/make-ampktensor 0 0 (list 256) 0 norm1 "")
+            (af/make-ampktensor 12 lay (list 256 256) 0 (if l3 (car wq3) (car wq0)) (if l3 (cdr wq3) ""))
+            (af/make-ampktensor 12 lay (list 256 128) 0 (if l3 (car wk3) (car wk0)) (if l3 (cdr wk3) ""))
+            (af/make-ampktensor 12 lay (list 256 128) 0 (if l3 (car wv3) (car wv0)) (if l3 (cdr wv3) ""))
+            (af/make-ampktensor 0 0 (list 32 80) 0 (car rope) "")
+            (af/make-ampktensor 0 0 (list 32 80) 0 (cdr rope) "")
+            (af/make-ampktensor 12 lay (list 256 256) 0 (if l3 (car wo3) (car wo0)) (if l3 (cdr wo3) ""))
+            (af/make-ampktensor 0 0 (list 256) 0 norm2 "")
+            (af/make-ampktensor 12 lay (list 256 512) 0 (if l3 (car wgu3) (car wgu0)) (if l3 (cdr wgu3) ""))
+            (af/make-ampktensor 12 lay (list 256 256) 0 (if l3 (car wd3) (car wd0)) (if l3 (cdr wd3) ""))
+            (af/make-ampktensor 0 0 (list 256) 0 normf "")))
+         (bufs
+          (list
+            (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+            (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer t 4544 1572864 6)
+            (af/make-ampkbuffer nil 1577408 8192 6) (af/make-ampkbuffer nil 1585600 2240 6)
+            (af/make-ampkbuffer nil 1587840 8192 6) (af/make-ampkbuffer nil 1596032 4096 6)
+            (af/make-ampkbuffer nil 1600128 4096 6) (af/make-ampkbuffer nil 1604224 2240 6)
+            (af/make-ampkbuffer nil 1606464 8192 6) (af/make-ampkbuffer nil 1614656 16384 6)
+            (af/make-ampkbuffer nil 1631040 2240 6)))
+         (reg-sz 1633280)
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                      (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+         (q6s (if l3 0 210))
+         (q4s (if l3 0 144))
+         (views
+          (list
+            (tview 0 q6s q6s 256) (tview 1 1024 1024 1) (tview 2 q4s q4s 256) (tview 3 q4s q4s 128)
+            (tview 4 q4s q4s 128) (tview 5 128 128 80) (tview 6 128 128 80) (tview 7 q4s q4s 256)
+            (tview 8 1024 1024 1) (tview 9 q4s q4s 512) (tview 10 q4s q4s 256) (tview 11 1024 1024 1)
+            (bview 0 4) (bview 5 1024) (bview 6 276) (bview 7 1024) (bview 8 512)
+            (bview 9 512) (bview 10 276) (bview 11 1024) (bview 12 2048) (bview 13 276)))
+         (eps-bits (rn/f32-bits 1.0e-5))
+         (sc-bits (rn/f32-bits 0.125))
+         (ops
+          (list
+            (af/make-ampkop 1 0 (list 0 12 13) nil 0 0)
+            (af/make-ampkop 2 2 (list 13 1 14) (list 256) eps-bits 0)
+            (af/make-ampkop 6 0 (list 2 14 15) nil 0 0)
+            (af/make-ampkop 6 0 (list 3 14 16) nil 0 0)
+            (af/make-ampkop 6 0 (list 4 14 17) nil 0 0)
+            (af/make-ampkop 18 0 (list 15 5 6) (list 4 1) 0 0)
+            (af/make-ampkop 19 8 (list 16 17 5 6) (list 0) 0 0)
+            (af/make-ampkop 20 0 (list 15 15) (list 0 0) sc-bits 0)
+            (af/make-ampkop 5 2 (list 15 18) (list 256) 0 0)
+            (af/make-ampkop 6 0 (list 7 18 19) nil 0 0)
+            (af/make-ampkop 7 0 (list 13 19 13) (list 256) 0 0)
+            (af/make-ampkop 2 2 (list 13 8 14) (list 256) eps-bits 0)
+            (af/make-ampkop 6 0 (list 9 14 20) nil 0 0)
+            (af/make-ampkop 10 2 (list 20 21) (list 256) 0 0)
+            (af/make-ampkop 6 0 (list 10 21 19) nil 0 0)
+            (af/make-ampkop 7 0 (list 13 19 13) (list 256) 0 0)
+            (af/make-ampkop 2 0 (list 13 11 13) (list 256) eps-bits 0)
+            (af/make-ampkop 21 0 (list 13 0) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+         (mp (af/memplan-section reg-sz bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                       (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                       (cons 36 1) (cons 44 256) (cons 48 256) (cons 52 4) (cons 56 2) (cons 60 64)
+                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 8) (cons 176 eps-bits))
+                 reg-sz ""))
+         (tok-sec (build-byte-tokenizer 1))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-kquant-w2" meta tspecs plan mp tok-sec nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack kquant pkg: " (cdr pkg))))))
+
+;; Build an n x n F32 identity matrix in row-major order.
+(def- f32-ident ((n i64) (r i64) (c i64) (acc (list str))) -> str
+  (cond
+    ((fx>= r n) (bytes-concat (reverse acc)))
+    ((fx>= c n) (f32-ident n (fx+ r 1) 0 acc))
+    (t (f32-ident n r (fx+ c 1) (cons (ad/le32 (if (fx= r c) 1065353216 0)) acc)))))
+
+;; Convert byte list to binary string.
+(def- bs->str ((bs (list i64)) (acc (list str))) -> str
+  (if (null bs) (bytes-concat (reverse acc)) (bs->str (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Repeat byte b n times as binary string.
+(def- rep-byte ((n i64) (b i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc)) (rep-byte (fx- n 1) b (cons (bytes-byte b) acc))))
+
+;; Set byte at index idx in a binary string.
+(def- patch-str ((s str) (ps (list (pair i64 i64)))) -> str
+  (if (null ps)
+    s
+    (let ((idx (car (car ps))) (v (cdr (car ps))))
+      (patch-str (cat (sub s 0 idx) (cat (bytes-byte v) (sub s (fx+ idx 1) (len s)))) (cdr ps)))))
+
+;; Build EMBED(golden Q4_K or Q6_K, Layout 3) -> KV_WRITE + ATTN(to scratch b5) -> LOGITS(F32 identity on b4)
+;; package to verify dequant_row_k end-to-end while satisfying all 7 plan predicates.
+(def- build-kquant-embed-pkg ((q6 bool)) -> str
+  (let* ((blk
+          (if q6
+            (let* ((ql (patch-str (rep-byte 128 0 nil)
+                                  (list (cons 0 49) (cons 32 66) (cons 16 117) (cons 48 134)
+                                        (cons 65 185) (cons 97 202) (cons 81 253) (cons 113 14))))
+                   (qh (patch-str (rep-byte 64 170 nil)
+                                  (list (cons 0 228) (cons 16 27) (cons 33 177) (cons 49 78))))
+                   (scs (bs->str (list 1 254 3 252 5 250 7 248 9 246 11 244 13 242 15 240) nil)))
+              (cat ql (cat qh (cat scs (ad/le16 15360)))))
+            (let* ((hdr (bs->str (list 0 60 0 56 65 130 195 68 133 198 71 136 21 38 55 72) nil))
+                   (qs (patch-str (rep-byte 128 0 nil) (list (cons 0 33) (cons 32 67) (cons 64 101) (cons 96 135)))))
+              (cat hdr qs))))
+         (emb-raw (cat blk (rep-byte (fx* 255 (len blk)) 0 nil)))
+         (pk (if q6 (rl/pack-layout3-q6-k emb-raw 256 1) (rl/pack-layout3-q4-k emb-raw 256 1)))
+         (id256 (f32-ident 256 0 0 nil))
+         (tspecs (list (af/make-ampktensor (if q6 14 12) 3 (list 256 256) 0 (car pk) (cdr pk))
+                       (af/make-ampktensor 0 0 (list 256 256) 0 id256 "")))
+         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 64 6)
+                     (af/make-ampkbuffer t 1152 3104 6) (af/make-ampkbuffer nil 4288 8192 6)
+                     (af/make-ampkbuffer nil 12480 8192 6)))
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
+         (views (list (tview 0 0 0 256) (tview 1 1024 1024 256) (bview 0 4) (bview 4 1024)
+                      (af/make-ampkview 4 1 0 1024 512 0) (bview 5 1024)))
+         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                    (af/make-ampkop 19 0 (list 4 4) (list 0) 0 0)
+                    (af/make-ampkop 20 0 (list 3 5) (list 0 0) (rn/f32-bits 0.125) 0)
+                    (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 4)) views ops))
+         (mp (af/memplan-section 20672 bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 6) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 6)
+                       (cons 36 1) (cons 44 256) (cons 48 256) (cons 52 4) (cons 56 2) (cons 60 64)
+                       (cons 64 256) (cons 68 16) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 4) (cons 176 (rn/f32-bits 1.0e-5)))
+                 20672 ""))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-kquant-emb" meta tspecs plan mp "" nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack kquant emb oracle: " (cdr pkg))))))
+
+;; Build minimal vocab=261 (261 % 8 = 5 -> 3 padding rows) EMBED -> KV_WRITE + ATTN(b5) -> LOGITS(b4) package.
+(def- build-pad261-pkg ((lay i64)) -> str
+  (let* ((emb (gen-q8-blocks 261 777 nil))
+         (w0 (gen-q8-blocks 261 (cdr emb) nil))
+         (w2 (rl/pack-layout2-q8-0 (car w0) 261 1))
+         (l2 (fx= lay 2))
+         (tspecs (list (af/make-ampktensor 8 0 (list 32 261) 0 (car emb) "")
+                       (af/make-ampktensor 8 lay (list 32 261) 0 (if l2 (car w2) (car w0)) (if l2 (cdr w2) ""))))
+         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1044 6) (af/make-ampkbuffer t 1152 64 6)
+                     (af/make-ampkbuffer t 1216 3165 6) (af/make-ampkbuffer nil 4416 1024 6)
+                     (af/make-ampkbuffer nil 5440 1024 6)))
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
+         (views (list (tview 0 34 34 261) (tview 1 (if l2 0 34) (if l2 0 34) 261)
+                      (bview 0 4) (bview 4 128) (bview 5 128)))
+         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                    (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
+                    (af/make-ampkop 20 0 (list 3 4) (list 0 0) (rn/f32-bits 0.17677669529663687) 0)
+                    (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 4)) views ops))
+         (mp (af/memplan-section 6464 bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 6) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 5)
+                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                       (cons 64 261) (cons 68 16) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 4) (cons 176 (rn/f32-bits 1.0e-5)))
+                 6464 ""))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-pad261" meta tspecs plan mp "" nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack pad261: " (cdr pkg))))))
 
 ;; ---- Package B: Q8_0 KV + half-split RoPE + biased F16 MATMUL + LAYERNORM + GELU + F32 LOGITS ----
 (def- build-q8kv-pkg () -> str
@@ -610,12 +817,17 @@
   (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
          (fenv-o (cat dir (cat "/fenv_" (cat tag ".o"))))
          (dp-o (cat dir (cat "/dp_" (cat tag ".o"))))
+         (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
          (bin (cat dir (cat "/rt_" tag)))
          (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
          (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa t) (append extra
+               (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
                                              (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
                c1))
+         (c2b (if (fx= (at c2 0) 0)
+                (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
+                                              (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
+                c2))
          (wrap-flags
           (if wrap
             (list "-DAMPK_HAVE_INTERPOSE"
@@ -624,9 +836,9 @@
                   "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create")
             nil))
          (srcs (append (runtime-c-units) (if wrap (append (inputs-of "harness") (inputs-of "interpose")) (inputs-of "harness"))))
-         (c3 (if (fx= (at c2 0) 0)
-               (sh/exec-cmd (cons cc (append base (append wrap-flags (append srcs (list dp-o fenv-o "-pthread" "-o" bin))))) "")
-               c2)))
+         (c3 (if (fx= (at c2b 0) 0)
+               (sh/exec-cmd (cons cc (append base (append wrap-flags (append srcs (list dp-o i8-o fenv-o "-pthread" "-o" bin))))) "")
+               c2b)))
     (if (fx= (at c3 0) 0)
       (cons t bin)
       (progn (print-err (cat "[FAIL] runtime build " (cat tag (cat ": " (at c3 2))))) (cons nil "")))))
@@ -659,8 +871,8 @@
           (progn (print-err (cat "[FAIL] " (cat label (cat ": signature mismatch (" (cat sig (cat " != " (cat ref-sig ")")))))))
                  1))))))
 
-;; Run AArch64 freestanding E2E parity across scalar, neon and dotprod under qemu-aarch64.
-(def- run-a64-e2e ((llama-p str) (q8kv-p str) (ref-a str) (ref-b str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Run AArch64 freestanding E2E parity across scalar, neon, dotprod and i8mm under qemu-aarch64.
+(def- run-a64-e2e ((llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (ref-a str) (ref-b str) (ref-k str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((null cl) (tc/skip "runtime AArch64 E2E parity: clang not found"))
@@ -670,6 +882,7 @@
        (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"))
               (fenv (cat dir "/a64_rt_fenv.o"))
               (dp (cat dir "/a64_rt_dp.o"))
+              (i8 (cat dir "/a64_rt_i8.o"))
               (bin (cat dir "/a64_rt_test"))
               (c1 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
               (c2 (if (fx= (at c1 0) 0)
@@ -677,20 +890,27 @@
                                                   "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
                                                   "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "")
                     c1))
-              (c3 (if (fx= (at c2 0) 0)
+              (c2b (if (fx= (at c2 0) 0)
+                     (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm"
+                                                   "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
+                                                   "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "")
+                     c2))
+              (c3 (if (fx= (at c2b 0) 0)
                     (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                  (append (a64-c-units) (list (input-of "a64-main") (input-of "nolibc") dp fenv "-o" bin))))) "")
-                    c2)))
+                                                  (append (a64-c-units) (list (input-of "a64-main") (input-of "nolibc") dp i8 fenv "-o" bin))))) "")
+                    c2b)))
          (if (not (fx= (at c3 0) 0))
            (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)
            (let ((f (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar") ref-a)
                               (check-e2e-sig "a64 llama neon" (list qemu "-cpu" "max" bin llama-p "neon") ref-a))
                          (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod") ref-a)
-                              (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar") ref-b)
-                                   (fx+ (check-e2e-sig "a64 q8kv neon" (list qemu "-cpu" "max" bin q8kv-p "neon") ref-b)
-                                        (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod") ref-b)))))))
+                              (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm") ref-a)
+                                   (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar") ref-b)
+                                        (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod") ref-b)
+                                             (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon") ref-k)
+                                                  (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm") ref-k)))))))))
              (if (fx= f 0)
-               (print "[PASS] runtime AArch64 E2E parity: scalar, neon and dotprod match x86-64 bit for bit on Llama (F16 KV, layout-1 Q4_0/Q8_0) and Q8_0 KV models")
+               (print "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0 KV, and Q4_K/Q6_K L3 models")
                nil)
              f)))))))
 
@@ -706,6 +926,49 @@
                                     (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" bin "evidence" pkg))))
             (if (car r) (progn (print (cat "[PASS] Linux cgroup v2 constrained scope (MemoryMax=64M, MemorySwapMax=0): " (cdr r))) 0) 1)))))))
 
+;; Emit all synthetic runtime fixture packages and sampler vectors into dir; returns (ok . n-vectors).
+(def- emit-runtime-fixtures ((dir str)) -> (pair bool i64) (!io !fs !fs-ro)
+  (let* ((llama-bytes (build-llama-pkg 1))
+         (llama2-bytes (build-llama-pkg 2))
+         (q8kv-bytes (build-q8kv-pkg))
+         (kq0-bytes (build-kquant-pkg 0))
+         (kq3-bytes (build-kquant-pkg 3))
+         (q4e-bytes (build-kquant-embed-pkg nil))
+         (q6e-bytes (build-kquant-embed-pkg t))
+         (p0-bytes (build-pad261-pkg 0))
+         (p2-bytes (build-pad261-pkg 2))
+         (nan-bytes (build-nan-pkg))
+         (btok-bytes (build-bad-tok-pkg))
+         (btail-bytes (build-bad-tail-pkg))
+         (novf-bytes (build-norm-ovf-pkg))
+         (govf-bytes (build-gelu-ovf-pkg))
+         (_w1 (write-file (cat dir "/synth_llama.ampk") llama-bytes))
+         (_w1b (write-file (cat dir "/synth_llama_l2.ampk") llama2-bytes))
+         (_w2 (write-file (cat dir "/synth_q8kv.ampk") q8kv-bytes))
+         (_w2b (write-file (cat dir "/synth_kquant_l0.ampk") kq0-bytes))
+         (_w2c (write-file (cat dir "/synth_kquant_l3.ampk") kq3-bytes))
+         (_w2d (write-file (cat dir "/oracle_q4k_emb.ampk") q4e-bytes))
+         (_w2e (write-file (cat dir "/oracle_q6k_emb.ampk") q6e-bytes))
+         (_w2f (write-file (cat dir "/pad261_l0.ampk") p0-bytes))
+         (_w2g (write-file (cat dir "/pad261_l2.ampk") p2-bytes))
+         (_w3 (write-file (cat dir "/synth_nan.ampk") nan-bytes))
+         (_w4 (write-file (cat dir "/bad_tok.ampk") btok-bytes))
+         (_w5 (write-file (cat dir "/bad_tail.ampk") btail-bytes))
+         (_w6 (write-file (cat dir "/norm_ovf.ampk") novf-bytes))
+         (_w7 (write-file (cat dir "/gelu_ovf.ampk") govf-bytes))
+         (nv (write-sampler-vectors (cat dir "/sampler_vectors.txt")))
+         (ok (and (ac/v-ok-p (ac/check-package llama-bytes nil))
+                  (ac/v-ok-p (ac/check-package llama2-bytes nil))
+                  (ac/v-ok-p (ac/check-package q8kv-bytes nil))
+                  (ac/v-ok-p (ac/check-package kq0-bytes nil))
+                  (ac/v-ok-p (ac/check-package kq3-bytes nil))
+                  (ac/v-ok-p (ac/check-package q4e-bytes nil))
+                  (ac/v-ok-p (ac/check-package q6e-bytes nil))
+                  (ac/v-ok-p (ac/check-package p0-bytes nil))
+                  (ac/v-ok-p (ac/check-package p2-bytes nil))
+                  (ac/v-ok-p (ac/check-package nan-bytes nil)))))
+    (cons ok nv)))
+
 ;; Main test suite runner (supports `--emit DIR` for tests/run_sanitizers_test.aln).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
@@ -713,34 +976,25 @@
          (full (not (and (pairp args) (equal (car args) "--fast"))))
          (dir (if (and (pairp args) (s/starts-with (car args) "--")) (cadr args) (car args)))
          (_mk (sh/mkdir-p dir))
-         (llama-bytes (build-llama-pkg))
-         (q8kv-bytes (build-q8kv-pkg))
-         (nan-bytes (build-nan-pkg))
-         (btok-bytes (build-bad-tok-pkg))
-         (btail-bytes (build-bad-tail-pkg))
-         (novf-bytes (build-norm-ovf-pkg))
-         (govf-bytes (build-gelu-ovf-pkg))
+         (em (emit-runtime-fixtures dir))
+         (nv (cdr em))
          (llama-p (cat dir "/synth_llama.ampk"))
+         (llama2-p (cat dir "/synth_llama_l2.ampk"))
          (q8kv-p (cat dir "/synth_q8kv.ampk"))
+         (kq0-p (cat dir "/synth_kquant_l0.ampk"))
+         (kq3-p (cat dir "/synth_kquant_l3.ampk"))
+         (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
+         (q6e-p (cat dir "/oracle_q6k_emb.ampk"))
+         (p0-p (cat dir "/pad261_l0.ampk"))
+         (p2-p (cat dir "/pad261_l2.ampk"))
          (nan-p (cat dir "/synth_nan.ampk"))
          (btok-p (cat dir "/bad_tok.ampk"))
          (btail-p (cat dir "/bad_tail.ampk"))
          (novf-p (cat dir "/norm_ovf.ampk"))
          (govf-p (cat dir "/gelu_ovf.ampk"))
-         (samp-p (cat dir "/sampler_vectors.txt"))
-         (_w1 (write-file llama-p llama-bytes))
-         (_w2 (write-file q8kv-p q8kv-bytes))
-         (_w3 (write-file nan-p nan-bytes))
-         (_w4 (write-file btok-p btok-bytes))
-         (_w5 (write-file btail-p btail-bytes))
-         (_w6 (write-file novf-p novf-bytes))
-         (_w7 (write-file govf-p govf-bytes))
-         (nv (write-sampler-vectors samp-p))
-         (v-llama (ac/v-ok-p (ac/check-package llama-bytes nil)))
-         (v-q8kv (ac/v-ok-p (ac/check-package q8kv-bytes nil)))
-         (v-nan (ac/v-ok-p (ac/check-package nan-bytes nil))))
+         (samp-p (cat dir "/sampler_vectors.txt")))
     (cond
-      ((not (and v-llama v-q8kv v-nan))
+      ((not (car em))
        (print-err "[FAIL] runtime fixtures: synthetic packages did not pass Alien container + plan-full checks") 1)
       (emit-only
        (print (cat "[PASS] runtime fixtures written (" (cat (str nv) " sampler vectors + 3 synthetic packages)"))) 0)
@@ -758,6 +1012,7 @@
                   (ubin (cdr b-ub))
                   (r-samp (run-expect-pass "sampler oracle" (list bin "sample" samp-p)))
                   (r-l1 (run-expect-pass "layout1 parity" (list bin "layout1")))
+                  (r-w2 (run-expect-pass "w2-checks" (list bin "w2-checks" q4e-p q6e-p p0-p p2-p)))
                   (r-st (run-expect-pass "state machine" (list bin "state" llama-p nan-p)))
                   (r-neg (run-expect-pass "runtime negatives" (list bin "negatives" btok-p btail-p novf-p govf-p)))
                   (r-adm (run-expect-pass "admission" (list bin "admission" llama-p)))
@@ -766,6 +1021,7 @@
                   (r-ev (run-expect-pass "evidence" (list bin "evidence" llama-p)))
                   (_p1 (if (car r-samp) (print (cdr r-samp)) nil))
                   (_p2 (if (car r-l1) (print (cdr r-l1)) nil))
+                  (_p2b (if (car r-w2) (print (cdr r-w2)) nil))
                   (_p3 (if (car r-st) (print (cdr r-st)) nil))
                   (_p3b (if (car r-neg) (print (cdr r-neg)) nil))
                   (_p4 (if (car r-adm) (print (cdr r-adm)) nil))
@@ -773,13 +1029,18 @@
                   (_p6 (if (car r-ev) (print (cdr r-ev)) nil))
                   (r-ea (run-expect-pass "e2e llama ref" (list bin "e2e" llama-p "1" "0" "path")))
                   (r-eb (run-expect-pass "e2e q8kv ref" (list bin "e2e" q8kv-p "1" "0" "path")))
+                  (r-ek (run-expect-pass "e2e kquant l0 ref" (list bin "e2e" kq0-p "1" "0" "path")))
                   (sig-a (if (car r-ea) (extract-sig (cdr r-ea)) ""))
                   (sig-b (if (car r-eb) (extract-sig (cdr r-eb)) ""))
+                  (sig-k (if (car r-ek) (extract-sig (cdr r-ek)) ""))
                   (f-gcc-skip (if (null gcc-opt) (tc/skip "runtime GCC-O2 parity: gcc not found") 0))
                   (fe
                     (fx+
                       (fx+ (check-e2e-sig "llama t=2" (list bin "e2e" llama-p "2" "0" "path") sig-a)
-                           (check-e2e-sig "llama t=4" (list bin "e2e" llama-p "4" "0" "path") sig-a))
+                           (fx+ (check-e2e-sig "llama t=4" (list bin "e2e" llama-p "4" "0" "path") sig-a)
+                                (fx+ (check-e2e-sig "llama-l2 t=4" (list bin "e2e" llama2-p "4" "0" "path") sig-a)
+                                     (fx+ (check-e2e-sig "kquant-l3 t=4" (list bin "e2e" kq3-p "4" "0" "path") sig-k)
+                                          (check-e2e-sig "kquant-l3 ubsan" (list ubin "e2e" kq3-p "2" "0" "path") sig-k)))))
                       (fx+
                         (check-e2e-sig "llama t=8" (list bin "e2e" llama-p "8" "0" "path") sig-a)
                         (fx+
@@ -817,16 +1078,17 @@
                                 fo)
                               1))
                           0))
-                  (fa64 (run-a64-e2e llama-p q8kv-p sig-a sig-b dir))
+                  (fa64 (run-a64-e2e llama-p llama2-p q8kv-p kq3-p sig-a sig-b sig-k dir))
                   (fcg (run-cgroup-evidence bin llama-p))
                   (base-fails (fx+ (if (car r-samp) 0 1)
                                    (fx+ (if (car r-l1) 0 1)
-                                        (fx+ (if (car r-st) 0 1)
-                                             (fx+ (if (car r-neg) 0 1)
-                                                  (fx+ (if (car r-adm) 0 1)
-                                                       (fx+ (if (car r-hot) 0 1)
-                                                            (fx+ (if (car r-ev) 0 1)
-                                                                 (fx+ (if (car r-ea) 0 1) (if (car r-eb) 0 1))))))))))
+                                        (fx+ (if (car r-w2) 0 1)
+                                             (fx+ (if (car r-st) 0 1)
+                                                  (fx+ (if (car r-neg) 0 1)
+                                                       (fx+ (if (car r-adm) 0 1)
+                                                            (fx+ (if (car r-hot) 0 1)
+                                                                 (fx+ (if (car r-ev) 0 1)
+                                                                      (fx+ (if (car r-ea) 0 1) (fx+ (if (car r-eb) 0 1) (if (car r-ek) 0 1))))))))))))
                   (tot-f (fx+ base-fails (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg))))))
                   (tot-s (fx+ (tc/skips-of f-hot-skip) (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg))))))
              (if (fx= tot-f 0)

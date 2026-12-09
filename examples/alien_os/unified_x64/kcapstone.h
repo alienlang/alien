@@ -32,7 +32,10 @@
 #define TICKET_LIVE 1u
 #define TICKET_EXPIRED_PENDING 2u
 
-/* Kernel ObjectTable ID for FloorPort (distinct from 0..8 and OBJ_DOM(0..15) = 16..31). */
+/* Kernel ObjectTable IDs for Capstone objects (disjoint from 0..8 and OBJ_DOM(0..15) = 16..31). */
+#define OBJ_CONSENT 9u
+#define OBJ_GPU 10u
+#define OBJ_INP 11u
 #define OBJ_FLOOR 13u
 #define OBJ_SVC_EP_BASE 32u /* 32..37 for service endpoints if needed */
 

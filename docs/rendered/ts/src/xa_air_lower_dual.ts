@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2726,7 +2726,8 @@ export function xaAirW13bVerifyAbiFns(fns: unknown, fm: unknown): unknown {
     return null;
   } else {
     const fn = head(fns);
-    const blks = xaAirFnBlocks(fn);
+    const blks0 = xaAirFnBlocks(fn);
+    const blks = (vecp(blks0) ? blks0 : (pairp(blks0) ? xaAirListToVec(blks0) : []));
     const err = xaAirW13bVerifyAbiBlks(blks, 0n, al_len(blks), fm);
     if ((!(err === null))) {
       return err;
@@ -2742,13 +2743,14 @@ export function xaAirW13bVerifyAbiBlks(blks: unknown, b: unknown, nb: unknown, f
     return null;
   } else {
     const blk = al_vec_ref(blks, b);
-    const insts = xaAirBlkInsts(blk);
+    const insts0 = xaAirBlkInsts(blk);
+    const insts = (vecp(insts0) ? insts0 : (pairp(insts0) ? xaAirListToVec(insts0) : []));
     const e1 = xaAirW13bVerifyAbiInsts(insts, 0n, al_len(insts), fm);
     if ((!(e1 === null))) {
       return e1;
     } else {
       const tm = xaAirBlkTerm(blk);
-      const top = al_str(xaAirTermOp(tm));
+      const top = (pairp(tm) ? al_str(xaAirTermOp(tm)) : "");
       const e2 = (
         (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"))
           ? xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), null, fm)
@@ -2783,6 +2785,19 @@ export function xaAirW13bVerifyAbiInsts(insts: unknown, i: unknown, n: unknown, 
   }
 }
 
+/** True when string/symbol rep lists `a` and `b` have identical lengths and element names. */
+export function xaAirW13bRepsEqP(a: unknown, b: unknown): unknown {
+  if (((a === null) && (b === null))) {
+    return true;
+  } else if (((a === null) || (b === null))) {
+    return null;
+  } else if (al_equal(al_str(head(a)), al_str(head(b)))) {
+    return xaAirW13bRepsEqP(tail(a), tail(b));
+  } else {
+    return null;
+  }
+}
+
 /** Verify one call or tailcall site `site` against its in-module callee's header in `fm`. */
 export function xaAirW13bVerifyAbiSite(site: unknown, args: unknown, dsts: unknown, fm: unknown): unknown {
   if ((!(pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))))) {
@@ -2802,16 +2817,29 @@ export function xaAirW13bVerifyAbiSite(site: unknown, args: unknown, dsts: unkno
         return ("unexpected (abi ...) clause on call to legacy callee " + cname);
       } else if ((abi === null)) {
         return null;
+      } else if ((!(pairp(abi) &&
+        pairp(tail(abi)) &&
+        pairp(tail(tail(abi))) &&
+        (tail(tail(tail(abi))) === null) &&
+        pairp(nth(1n, abi)) &&
+        al_eq(head(nth(1n, abi)), sym("params")) &&
+        pairp(nth(2n, abi)) &&
+        al_eq(head(nth(2n, abi)), sym("rets"))))) {
+        return ("malformed (abi ...) clause on call to " + cname);
       } else {
         const cV2 = xaAirIntConvHasP(nth(0n, abi), "raw-f64-v2");
         const cRmv = xaAirIntConvHasP(nth(0n, abi), "raw-mv");
         const fV2 = xaAirIntConvHasP(fconv, "raw-f64-v2");
         const fRmv = xaAirIntConvHasP(fconv, "raw-mv");
+        const cpreps = reverse(xaAirIntParamTypes(xaAirFnParams(callee), null));
+        const crreps = xaAirFnRets(callee);
         if (((!(al_eq(cV2, fV2))) || (!(al_eq(cRmv, fRmv))))) {
           return ("CONVS mismatch on call to " + cname);
-        } else if ((al_truthy(fRmv) &&
-          (!(dsts === null)) &&
-          (!(al_truthy(xaAirW13bDstsMatchP(dsts, xaAirFnRets(callee))))))) {
+        } else if ((!(al_truthy(xaAirW13bRepsEqP(tail(nth(1n, abi)), cpreps))))) {
+          return ("(abi ...) param reps mismatch on call to " + cname);
+        } else if ((!(al_truthy(xaAirW13bRepsEqP(tail(nth(2n, abi)), crreps))))) {
+          return ("(abi ...) ret reps mismatch on call to " + cname);
+        } else if ((al_truthy(fRmv) && (!(dsts === null)) && (!(al_truthy(xaAirW13bDstsMatchP(dsts, crreps)))))) {
           return ("raw-mv destination reps mismatch on call to " + cname);
         } else {
           return null;

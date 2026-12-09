@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -45,9 +45,16 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xa_ffi_mk_extern(alien_name, c_sym, params_typed, ret_type):
     return [sym("extern-c"), alien_name, c_sym, params_typed, ret_type]
 
-# Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type).
+# Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
 def xa_ffi_mk_export(c_sym, alien_fn, params_typed, ret_type):
     return [sym("export-c"), c_sym, alien_fn, params_typed, ret_type]
+
+# Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5.
+def xa_ffi_mk_export_err(c_sym, alien_fn, params_typed, ret_type, on_error):
+    if ((on_error is None) or al_equal(on_error, 0)):
+        return [sym("export-c"), c_sym, alien_fn, params_typed, ret_type]
+    else:
+        return [sym("export-c"), c_sym, alien_fn, params_typed, ret_type, on_error]
 
 # Return the Alien-side binding name of an extern-c declaration.
 def xa_ffi_ext_alien_name(d):
@@ -80,6 +87,14 @@ def xa_ffi_exp_params(d):
 # Return the FFI return type string of an export-c declaration.
 def xa_ffi_exp_ret(d):
     return nth(4, d)
+
+# Return the compile-time integer error sentinel of an export-c declaration (default 0).
+def xa_ffi_exp_on_error(d):
+    t5 = tail(tail(tail(tail(tail(d)))))
+    if pairp(t5):
+        return head(t5)
+    else:
+        return 0
 
 # Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
 def xa_ffi_c_ident_start_p(c):
@@ -466,10 +481,52 @@ def xa_ffi_parse_extern(form):
             else:
                 return xa_ffi_mk_extern(str(aname_sym), c_sym, params, rty)
 
-# Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form.
+# Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+def xa_ffi_on_error_ret_valid_p(rty):
+    return (
+        stringp(rty) and
+        (
+            al_equal(rty, "i64") or
+            (
+                al_equal(rty, "u64") or
+                (al_equal(rty, "i32") or (al_equal(rty, "u32") or al_equal(rty, "c-ptr")))
+            )
+        )
+    )
+
+# Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
+def xa_ffi_on_error_in_range_p(rty, v):
+    if al_equal(rty, "i32"):
+        return (al_bool((v >= -2147483648)) and al_bool((v <= 2147483647)))
+    elif al_equal(rty, "u32"):
+        return (al_bool((v >= 0)) and al_bool((v <= 4294967295)))
+    elif al_equal(rty, "i64"):
+        return (al_bool((v >= -9223372036854775808)) and al_bool((v <= 9223372036854775807)))
+    elif (al_equal(rty, "u64") or al_equal(rty, "c-ptr")):
+        return (al_bool((v >= 0)) and al_bool((v <= 18446744073709551615)))
+    else:
+        return None
+
+# Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+def xa_ffi_parse_export_on_error(form, ctx, rty):
+    kw = nth(6, form)
+    val = nth(7, form)
+    if ((symbolp(kw) is None) or (not al_equal(string_downcase(str(kw)), ":on-error"))):
+        raise RuntimeError(("FFI error in " + (ctx + (": unknown export-c option " + (str(kw) + " (expected :on-error <const-int>)")))))
+    elif (xa_ffi_on_error_ret_valid_p(rty) is None):
+        raise RuntimeError(("FFI error in " + (ctx + (": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not " + rty))))
+    elif ((numberp(val) is None) or f64p(val)):
+        raise RuntimeError(("FFI error in " + (ctx + (": :on-error value must be a compile-time integer literal, got " + str(val)))))
+    elif (xa_ffi_on_error_in_range_p(rty, val) is None):
+        raise RuntimeError(("FFI error in " + (ctx + (": :on-error value " + (str(val) + (" is out of range for return type " + rty))))))
+    else:
+        return val
+
+# Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
 def xa_ffi_parse_export(form):
-    if ((pairp(form) is None) or (not al_num_eq(xa_ffi_list_len(form), 6))):
-        raise RuntimeError("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)")
+    flen = (xa_ffi_list_len(form) if pairp(form) else -1)
+    if (not (al_num_eq(flen, 6) or al_num_eq(flen, 8))):
+        raise RuntimeError("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
     else:
         c_sym = nth(1, form)
         afn_sym = nth(2, form)
@@ -498,7 +555,8 @@ def xa_ffi_parse_export(form):
             elif (xa_ffi_ret_type_valid_p(rty) is None):
                 raise RuntimeError(("FFI error in " + (ctx + (": invalid FFI return type " + str(raw_ret)))))
             else:
-                return xa_ffi_mk_export(c_sym, str(afn_sym), params, rty)
+                on_err = (xa_ffi_parse_export_on_error(form, ctx, rty) if al_num_eq(flen, 8) else 0)
+                return xa_ffi_mk_export_err(c_sym, str(afn_sym), params, rty, on_err)
 
 # Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
 def xa_ffi_parse_callback(form):
@@ -778,18 +836,96 @@ def xa_ffi_validate_externs_loop(exts, isa, sym_pfx, funs, tbl):
         else:
             raise RuntimeError(("FFI error: extern-c symbol collides with " + (str(head(hit)) + (" symbol " + nsym))))
 
-# Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
-def xa_ffi_check_exp_params_loop(ffi_ps, norm_ps, raw_ps, idx, csym, afn):
+# Return true when object-CLI flag `a` consumes a following value argument after `--`.
+def xa_ffi_cli_obj_val_flag_p(a):
+    return xa_ffi_str_in_p(a, [
+        "--target",
+        "--out-obj",
+        "--gc-size",
+        "--lib-prefix",
+        "--emit-header",
+        "--emit-modulemap",
+        "--minos",
+        "--sdk-version",
+        "--caps",
+        "--file",
+        "--aln-manifest",
+        "--wasm-min-pages",
+        "--wasm-max-pages",
+        "--debug-comp-dir",
+        "--debug-src",
+        "--debug-rt",
+        "--debug-rt-root"
+    ])
+
+# Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
+def xa_ffi_cli_strict_c_abi_after_dd_p(argv, seen_dd):
+    if (not pairp(argv)):
+        return None
+    else:
+        a = head(argv)
+        rest = tail(argv)
+        if (not al_truthy(seen_dd)):
+            return xa_ffi_cli_strict_c_abi_after_dd_p(rest, al_equal(a, "--"))
+        elif al_equal(a, "--strict-c-abi"):
+            return True
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_ffi_cli_strict_c_abi_after_dd_p(tail(rest), True)
+            else:
+                return None
+        else:
+            return xa_ffi_cli_strict_c_abi_after_dd_p(rest, True)
+
+# Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
+# !caps: (!io !try)
+def xa_ffi_cli_strict_c_abi_p():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
+        return xa_ffi_cli_strict_c_abi_after_dd_p(tail(r[1]), None)
+    else:
+        return None
+
+# Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
+def xa_ffi_strict_i64_narrow_p(fty, nty, raw_ty):
+    return (
+        (
+            True
+            if al_equal(nty, 1)
+            else (
+                lambda ratom:
+                    (al_equal(ratom, "i64") or al_equal(ratom, "fixnum"))
+            )(xa_ffi_raw_type_atom(raw_ty))
+        )
+        if al_equal(fty, "i64")
+        else None
+    )
+
+# Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`.
+def xa_ffi_strict_i64_err(ctx, idx, afn, raw_ty):
+    ratom = xa_ffi_raw_type_atom(raw_ty)
+    disp = (ratom if (al_equal(ratom, "i64") or al_equal(ratom, "fixnum")) else "i64")
+    raise RuntimeError(("FFI error in " + (ctx + (": --strict-c-abi rejects narrow 61-bit Alien parameter " + (str(idx) + (" (" + (disp + (") of " + (afn + " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)")))))))))
+
+# Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+# `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+def xa_ffi_check_exp_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, csym, afn, strict_p):
     if (ffi_ps is None):
         return True
     else:
         fty = tail(head(ffi_ps))
         nty = (head(norm_ps) if pairp(norm_ps) else 0)
         rty = (head(raw_ps) if pairp(raw_ps) else None)
-        if al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, None)):
-            return xa_ffi_check_exp_params_loop(tail(ffi_ps), (tail(norm_ps) if pairp(norm_ps) else None), (tail(raw_ps) if pairp(raw_ps) else None), al_wrap((idx + 1)), csym, afn)
+        if (al_truthy(strict_p) and al_truthy(xa_ffi_strict_i64_narrow_p(fty, nty, rty))):
+            return xa_ffi_strict_i64_err(("export-c " + csym), idx, afn, rty)
+        elif al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, None)):
+            return xa_ffi_check_exp_params_loop_opts(tail(ffi_ps), (tail(norm_ps) if pairp(norm_ps) else None), (tail(raw_ps) if pairp(raw_ps) else None), al_wrap((idx + 1)), csym, afn, strict_p)
         else:
             raise RuntimeError(("FFI error in export-c " + (csym + (": parameter " + (str(idx) + (" of " + (afn + (" is incompatible with FFI type " + fty))))))))
+
+# Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+def xa_ffi_check_exp_params_loop(ffi_ps, norm_ps, raw_ps, idx, csym, afn):
+    return xa_ffi_check_exp_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, csym, afn, None)
 
 # Detect optional-arity markers even when parsed as ordinary parameter names.
 def xa_ffi_optional_param_p(ps):
@@ -821,6 +957,8 @@ def xa_ffi_validate_exports_loop(exps, mod, isa, sym_pfx, funs, ftypes, stypes, 
         afn = xa_ffi_exp_alien_fn(d)
         ps = xa_ffi_exp_params(d)
         rty = xa_ffi_exp_ret(d)
+        on_err = xa_ffi_exp_on_error(d)
+        strict_p = xa_cmod_strict_c_abi_p(mod)
         nsym = xa_ffi_norm_sym(sym_pfx, csym)
         _ns = (xa_ffi_check_c_symbol_namespace(nsym) if (xa_ffi_internal_prefix(csym) is None) else True)
         why = xa_ffi_export_reserved_why(csym, pal_imports)
@@ -830,6 +968,11 @@ def xa_ffi_validate_exports_loop(exps, mod, isa, sym_pfx, funs, ftypes, stypes, 
             else raise_err(("FFI error: export-c symbol " + (csym + (" is reserved: " + why))))
         )
         _rok = xa_ffi_check_abi_regs(ps, isa, ("export-c " + csym))
+        _werr = (
+            raise_err(("FFI error in export-c " + (csym + ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]")))
+            if (al_equal(isa, "wasm32") and al_equal(rty, "c-ptr") and (on_err > 4294967295))
+            else True
+        )
         hit = xa_sb_get_val(nsym, tbl)
         if (not (hit is None)):
             raise RuntimeError(("FFI error: export-c symbol collides with " + (str(head(hit)) + (" symbol " + nsym))))
@@ -858,7 +1001,7 @@ def xa_ffi_validate_exports_loop(exps, mod, isa, sym_pfx, funs, ftypes, stypes, 
                 raw_rec = (None if (stypes is None) else xa_sb_get_val((" ?ffi_raw:" + afn), stypes))
                 raw_ps = (head(raw_rec) if pairp(raw_rec) else None)
                 raw_ret = (tail(raw_rec) if pairp(raw_rec) else None)
-                _pok = xa_ffi_check_exp_params_loop(ps, norm_ps, raw_ps, 0, csym, afn)
+                _pok = xa_ffi_check_exp_params_loop_opts(ps, norm_ps, raw_ps, 0, csym, afn, strict_p)
                 if (xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, True) is None):
                     raise RuntimeError(("FFI error in export-c " + (csym + (": return type of " + (afn + (" is incompatible with FFI type " + rty))))))
                 else:
@@ -1204,18 +1347,25 @@ def xa_ffi_cb_descs_frozen(ds, acc):
         d = head(ds)
         return xa_ffi_cb_descs_frozen(tail(ds), cons([nth(0, d), nth(1, d), xa_ffi_cb_params_2list(nth(2, d), None), nth(3, d)], acc))
 
-# Check every callback parameter type against the target Alien function's normalized and raw parameter types.
-def xa_ffi_check_cb_params_loop(ffi_ps, norm_ps, raw_ps, idx, afn):
+# Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+# enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+def xa_ffi_check_cb_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, afn, strict_p):
     if (ffi_ps is None):
         return True
     else:
         fty = tail(head(ffi_ps))
         nty = (head(norm_ps) if pairp(norm_ps) else 0)
         rty = (head(raw_ps) if pairp(raw_ps) else None)
-        if al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, None)):
-            return xa_ffi_check_cb_params_loop(tail(ffi_ps), (tail(norm_ps) if pairp(norm_ps) else None), (tail(raw_ps) if pairp(raw_ps) else None), al_wrap((idx + 1)), afn)
+        if (al_truthy(strict_p) and al_truthy(xa_ffi_strict_i64_narrow_p(fty, nty, rty))):
+            return xa_ffi_strict_i64_err(("ffi-callback " + afn), idx, afn, rty)
+        elif al_truthy(xa_ffi_alien_type_compat_p(fty, nty, rty, None)):
+            return xa_ffi_check_cb_params_loop_opts(tail(ffi_ps), (tail(norm_ps) if pairp(norm_ps) else None), (tail(raw_ps) if pairp(raw_ps) else None), al_wrap((idx + 1)), afn, strict_p)
         else:
             raise RuntimeError(("FFI error in ffi-callback " + (afn + (": parameter " + (str(idx) + (" of " + (afn + (" is incompatible with FFI type " + fty))))))))
+
+# Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+def xa_ffi_check_cb_params_loop(ffi_ps, norm_ps, raw_ps, idx, afn):
+    return xa_ffi_check_cb_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, afn, None)
 
 # Validate all collected callback descriptors against their target top-level Alien `def` functions.
 def xa_ffi_validate_callbacks_loop(cbs, mod, isa, funs, ftypes, stypes, utbl):
@@ -1251,7 +1401,7 @@ def xa_ffi_validate_callbacks_loop(cbs, mod, isa, funs, ftypes, stypes, utbl):
             raw_rec = (None if (stypes is None) else xa_sb_get_val((" ?ffi_raw:" + afn), stypes))
             raw_ps = (head(raw_rec) if pairp(raw_rec) else None)
             raw_ret = (tail(raw_rec) if pairp(raw_rec) else None)
-            _pok = xa_ffi_check_cb_params_loop(ps, norm_ps, raw_ps, 0, afn)
+            _pok = xa_ffi_check_cb_params_loop_opts(ps, norm_ps, raw_ps, 0, afn, xa_cmod_strict_c_abi_p(mod))
             if (xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, True) is None):
                 raise RuntimeError(("FFI error in ffi-callback " + (afn + (": return type of " + (afn + (" is incompatible with FFI type " + rty))))))
             else:
@@ -1918,8 +2068,9 @@ def xa_ffi_collect_cb_typedefs_decls(decls, pfx, cb_map, idx, lines_rev, exports
         res = xa_ffi_collect_cb_typedefs_params(ps, pfx, cb_map, idx, lines_rev, exports)
         return xa_ffi_collect_cb_typedefs_decls(tail(decls), pfx, nth(0, res), nth(1, res), nth(2, res), exports)
 
-# Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
-def xa_ffi_emit_exports_loop_cb(exps, cb_map, acc):
+# Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+# annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+def xa_ffi_emit_exports_loop_cb_pfx(exps, cb_map, pfx, acc):
     if (exps is None):
         return acc
     else:
@@ -1927,10 +2078,20 @@ def xa_ffi_emit_exports_loop_cb(exps, cb_map, acc):
         csym = xa_ffi_exp_c_sym(d)
         ps = xa_ffi_exp_params(d)
         rty = xa_ffi_exp_ret(d)
+        on_err = xa_ffi_exp_on_error(d)
         ret_c = xa_ffi_type_to_c99(rty)
         ps_c = xa_ffi_c99_params_loop_cb(ps, 0, {}, cb_map, "")
-        line = (xa_ffi_c99_decl(ret_c, csym) + ("(" + (ps_c + ");\n")))
-        return xa_ffi_emit_exports_loop_cb(tail(exps), cb_map, (acc + line))
+        note = (
+            ""
+            if al_equal(on_err, 0)
+            else (" /* returns " + (str(on_err) + (" on runtime/lifecycle error; inspect " + (pfx + "alien_last_error() */"))))
+        )
+        line = (xa_ffi_c99_decl(ret_c, csym) + ("(" + (ps_c + (");" + (note + "\n")))))
+        return xa_ffi_emit_exports_loop_cb_pfx(tail(exps), cb_map, pfx, (acc + line))
+
+# Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+def xa_ffi_emit_exports_loop_cb(exps, cb_map, acc):
+    return xa_ffi_emit_exports_loop_cb_pfx(exps, cb_map, "", acc)
 
 # Format all `(export-c ...)` entries into C99 function prototype lines.
 def xa_ffi_emit_exports_loop(exps, acc):
@@ -2020,7 +2181,7 @@ def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
         body = (
             ""
             if (exports is None)
-            else ("/* User-exported Alien functions (export-c) */\n" + (xa_ffi_emit_exports_loop_cb(exports, cb_map, "") + "\n"))
+            else ("/* User-exported Alien functions (export-c) */\n" + (xa_ffi_emit_exports_loop_cb_pfx(exports, cb_map, pfx, "") + "\n"))
         )
         ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + (guard + " */\n"))
         return xa_ffi_join_strs([hdr, incs, cb_sec, life, body, ftr], "")

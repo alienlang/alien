@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3095,7 +3095,7 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
 	mod0a := xaCmodNew()
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
-	mod0 := xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid))
+	mod0 := xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP())
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
 	_ffi := xaFfiValidateMod(mod1a)
@@ -3191,11 +3191,12 @@ func xaCompileXao7A64Core(forms0 any, objid any, extalist any, forcehooks any, i
 }
 
 // Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+// !caps: (!io !try)
 func xaCompileRtXaoA64Fmt(xao7P any) any {
 	rtPr := xaAirRtFullModAndLblMap("aarch64")
 	rtMod := alHead(rtPr)
 	rtFnLblMap := alTail(rtPr)
-	cmod0 := xaCmodUpd(xaCmodNew(), _objpfx, "_rt_")
+	cmod0 := xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP())
 	rtRes := xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, nil, true, nil, nil)
 	rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
 	rtIrs := nth(0, rtPl)
@@ -3231,11 +3232,13 @@ func xaCompileRtXaoA64Fmt(xao7P any) any {
 }
 
 // Compile the AArch64 runtime into `XAO1` text format.
+// !caps: (!io !try)
 func xaCompileRtXaoA64() any {
 	return xaCompileRtXaoA64Fmt(nil)
 }
 
 // Compile the AArch64 runtime into `XAO7` binary format.
+// !caps: (!io !try)
 func xaCompileRtXao7A64() any {
 	return xaCompileRtXaoA64Fmt(true)
 }
@@ -3306,16 +3309,23 @@ func xaXaoFpContractKey(mode any) any {
 	}
 }
 
-// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
-// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+// Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
 // !caps: (!io !try)
-func xaXaoCmodFpContract(cmod any) any {
-	k := xaXaoFpContractKey(xaCliFpContract())
+func xaXaoCmodFpContractMode(cmod any, mode any) any {
+	eff := func() any { if stringp(mode) { return mode }; return xaCliFpContract() }()
+	k := xaXaoFpContractKey(eff)
 	if alEqual(k, "") {
 		return cmod
 	} else {
 		return xaCmodSetCflags(cmod, xaXaoCflagsPut11(xaCmodCflags(cmod), 0, k, nil))
 	}
+}
+
+// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+// !caps: (!io !try)
+func xaXaoCmodFpContract(cmod any) any {
+	return xaXaoCmodFpContractMode(cmod, nil)
 }
 
 // Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).

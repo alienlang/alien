@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 193 fns, 0 structs | 20 effectful]
+// [Alien pure view (cpp) | 194 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -531,6 +531,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_m4b_stage2_rt_prep(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto jit_note_p, auto prep, auto compact_p);
 [[nodiscard]] AlVal xa_air_m4b_stage1_user_mt(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts);
 [[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_opts(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p);
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_fpc(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p, auto fp_contract);
 [[nodiscard]] AlVal xa_air_m4b_verify_user(auto lmod);
 [[nodiscard]] AlVal xa_air_m4b_require_verified(auto res);
 [[nodiscard]] AlVal xa_air_m4b_elf_from_prep(auto mod1c, auto mres0, auto o2, auto prof);
@@ -3704,11 +3705,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_opts(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p) {
+  return xa_air_m4b_stage1_user_mt_fpc(
+    forms,
+    caps_str,
+    shk,
+    pure,
+    o2,
+    mt_opts,
+    preempt_p,
+    nullptr
+  );
+}
+
+/// `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_fpc(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p, auto fp_contract) {
   const auto cmod00 = [&]() -> AlVal {
     if (al_is_null(mt_opts)) {
-      return xa_air_prep_cmod_opts(forms, caps_str, shk, nullptr, pure, o2, nullptr, nullptr, true);
+      return xa_xao_cmod_fp_contract_mode(
+        xa_air_prep_cmod_opts(forms, caps_str, shk, nullptr, pure, o2, nullptr, nullptr, true),
+        fp_contract
+      );
     } else {
-      return xa_xao_cmod_fp_contract(
+      return xa_xao_cmod_fp_contract_mode(
         xa_air_prep_cmod_core(
           forms,
           caps_str,
@@ -3723,7 +3742,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           nullptr,
           nullptr,
           mt_opts
-        )
+        ),
+        fp_contract
       );
     }
   }();

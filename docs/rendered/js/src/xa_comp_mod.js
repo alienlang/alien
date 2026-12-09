@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 200 fns, 0 structs | 15 effectful]
+// [Alien pure view (js) | 203 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -421,6 +421,36 @@ function xaCmodSdkVer(mod) {
   } else {
     return 0n;
   }
+}
+
+/** Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged. */
+function xaMtOptsWithStrictCAbi(mo, strictP) {
+  if ((strictP === null)) {
+    return mo;
+  } else {
+    return [
+      (pairp(mo) ? xaNthSafe(0n, mo) : null),
+      (pairp(mo) ? xaNthSafe(1n, mo) : null),
+      (pairp(mo) ? xaNthSafe(2n, mo) : null),
+      (pairp(mo) ? xaNthSafe(3n, mo) : ""),
+      (pairp(mo) ? xaNthSafe(4n, mo) : 0n),
+      (pairp(mo) ? xaNthSafe(5n, mo) : 0n),
+      (pairp(mo) ? xaNthSafe(6n, mo) : null),
+      true
+    ];
+  }
+}
+
+/** Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached. */
+/** @caps (!io !try) */
+function xaMtOptsMkCli(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer, lseMode) {
+  return xaMtOptsWithStrictCAbi(xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode), xaFfiCliStrictCAbiP());
+}
+
+/** Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7). */
+function xaCmodStrictCAbiP(mod) {
+  const mo = xaCmodMtOpts(mod);
+  return (pairp(mo) && al_bool((!(xaNthSafe(7n, mo) === null))));
 }
 
 /** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11. */

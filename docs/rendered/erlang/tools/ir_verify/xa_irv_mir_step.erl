@@ -1110,18 +1110,7 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                                 Mnhr = xav_rt_tbl(RtTbls, 5, nil),
                                 ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr))
                             end) orelse
-                            (not (((Op =:= 11) andalso
-                                    (xav_i1(Ins) =:= 12) andalso
-                                    (xav_i2(Ins) > 0) andalso
-                                    ((xav_i2(Ins) band 7) =:= 0)) orelse
-                                ((Op =:= 14) andalso
-                                    (xav_i1(Ins) =:= 12) andalso
-                                    (not ((Amask band xav_bitm(xav_i2(Ins))) =:= 0)) andalso
-                                    (xav_i3(Ins) > 0) andalso
-                                    ((xav_i3(Ins) band 7) =:= 0)) orelse
-                                ((Op =:= 1) andalso
-                                    (xav_i1(Ins) =:= 12) andalso
-                                    (not ((R12b band xav_bitm(xav_i2(Ins))) =:= 0))))))) of
+                            (not al_truthy(xav_amir_hp_r12_ok_p(Ins, Fpm, R12b))))) of
                         true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to nursery pointer r12")};
                         false -> case (not (NhrRerr =:= "")) of
                             true -> {values, nil, St, NhrRerr};
@@ -1567,6 +1556,7 @@ end)),
                 xav_amir_fn_t2_in_b(RtTbls, FnName)
             ),
             Fpm1u = xav_amir_us_step(Ins, Op, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Fpm1),
+            Fpm1h = xav_amir_hp_step(Ins, Op, Wmask, R12BorrowedP, Fpm, Fpm1u),
             NhrSeed = case (NhrCs0 =:= NhrCs3) of
                 true -> 0;
                 false ->
@@ -1631,7 +1621,7 @@ end)
                     Am1,
                     B1,
                     Aux1,
-                    Fpm1u,
+                    Fpm1h,
                     Cd1,
                     InMirNhr
                 );
@@ -1653,7 +1643,7 @@ end)
                         Am1,
                         B1,
                         Aux1,
-                        Fpm1u,
+                        Fpm1h,
                         Cd1
                     );
                     false -> case ((Op =:= 9) orelse (Op =:= 59)) of
@@ -1698,7 +1688,7 @@ end)
                             Am1,
                             B1,
                             Aux1,
-                            Fpm1u,
+                            Fpm1h,
                             Cd1,
                             Sw
                         )
@@ -2375,7 +2365,7 @@ end, 0, 0};
         true -> xav_nfx_put(Nnfx0, 0, xav_rt_nonfx_ret_p(Tgt));
         false -> Nnfx0
     end,
-    Nfpm = case al_truthy(xav_fpm_bare_p(Fpm)) of
+    Nfpm0 = case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> Fpm;
         false ->
             xav_amir_llbl_clr(
@@ -2386,6 +2376,7 @@ end, 0, 0};
                 end
             )
     end,
+    Nfpm = xav_amir_hp_step_call(Tgt, Fpm, Nfpm0),
     Ncd = xav_amir_call_dead_cd(al_at(St, 13), Tgt, Gset, Gclr),
     NflCall = begin
         Fc = xav_flag_clr(F4, 31232),
@@ -4621,9 +4612,16 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                                 true -> UbEdges1;
                                 false -> xav_ubnd_mark_edges(UbEdges1, UbBlk, al_at(Desc, 18), al_at(Desc, 14), nil)
                             end,
-                            UbEdges = case al_null(al_at(Desc, 17)) of
+                            UbEdges2 = case al_null(al_at(Desc, 17)) of
                                 true -> UbEdges0;
                                 false -> xav_amir_mark_clo_edges(UbEdges0, al_at(Desc, 17), nil)
+                            end,
+                            UbEdges = begin
+                                {values, HpBlk, HpReg, HpD} = xav_amir_hp_prove_edge(Imap, S, E, L2b, Nb1, al_at(OutSt, 10)),
+                                case (HpBlk < 0) of
+                                    true -> UbEdges2;
+                                    false -> xav_amir_mark_hp_edges(UbEdges2, HpBlk, HpReg, HpD, nil)
+                                end
                             end,
                             AllEdges = case al_truthy(xav_fpm_bare_p(al_at(OutSt, 10))) of
                                 true ->
@@ -5291,74 +5289,83 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                             false -> FnEntries = xav_amir_collect_entries(MirFns, #{}),
                                             StrictP = xav_rt_strict_unpriv_p(RtTbls),
                                             AllowFpx = xav_rt_image_fpx_p(RtTbls),
-                                            {values, BErr, FnAmasks, FnMvmin, Icache, EnvCallers, EnvRoots, EnvExt} = case ((MirFns =:= nil orelse MirFns =:= []) orelse (not (DupErr =:= nil orelse DupErr =:= []))) of
-                                                true -> {values, nil, #{}, #{}, #{}, #{}, #{}, #{}};
-                                                false -> xav_amir_compute_interproc(MirFns, Llmaps, [FnEntries, CodeLbls, StrictP, AllowFpx])
-                                            end,
-                                            FnMvmin1 = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
-                                                (DupErr =:= nil orelse DupErr =:= []) andalso
-                                                (BErr =:= nil orelse BErr =:= [])) of
-                                                true -> xav_t2_seed_raw_mv_mvmin(al_nth(4, Form), Lmod, FnMvmin, Icache);
-                                                false -> FnMvmin
-                                            end,
-                                            MirNhr = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
-                                                (DupErr =:= nil orelse DupErr =:= []) andalso
-                                                (BErr =:= nil orelse BErr =:= [])) of
-                                                true -> xav_amir_compute_nhr_set(MirFns, al_nth(0, RtTbls), Icache);
-                                                false -> #{}
-                                            end,
-                                            MirIpra = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
-                                                (DupErr =:= nil orelse DupErr =:= []) andalso
-                                                (BErr =:= nil orelse BErr =:= [])) of
-                                                true -> xav_amir_compute_ipra(MirFns, MirNhr, Icache);
-                                                false -> #{}
-                                            end,
-                                            DumpNoTc = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
-                                                (DupErr =:= nil orelse DupErr =:= []) andalso
-                                                (BErr =:= nil orelse BErr =:= [])) of
-                                                true -> xav_amir_dump_no_tc_p(MirFns);
+                                            D4aErr = case ((not al_truthy(StrictP)) andalso
+                                                ((not (Hmod =:= nil orelse Hmod =:= [])) orelse (not (Lmod =:= nil orelse Lmod =:= [])))) of
+                                                true -> xav_amir_check_unpriv_d4a_fns(MirFns);
                                                 false -> nil
                                             end,
-                                            Tbls = [
-                                                al_nth(0, RtTbls),
-                                                al_nth(1, RtTbls),
-                                                al_nth(2, RtTbls),
-                                                al_nth(3, RtTbls),
-                                                al_nth(4, RtTbls),
-                                                MirNhr,
-                                                StrictP,
-                                                FnAmasks,
-                                                FnMvmin1,
-                                                Icache,
-                                                EnvCallers,
-                                                EnvRoots,
-                                                EnvExt,
-                                                MirIpra,
-                                                DumpNoTc,
-                                                xav_t2_in_bytes_map(al_nth(4, Form), Lmod, #{})
-                                            ],
-                                            {values, OkM, MsgM, MFns, MInsts} = case (MirFns =:= nil orelse MirFns =:= []) of
-                                                true -> {values, true, "OK", 0, 0};
-                                                false -> case (not (DupErr =:= nil orelse DupErr =:= [])) of
-                                                    true -> {values, nil, DupErr, 0, 0};
-                                                    false -> case (not (BErr =:= nil orelse BErr =:= [])) of
-                                                        true -> {values, nil, BErr, 0, 0};
-                                                        false -> xav_amir_verify_fns_loop(MirFns, FnEntries, Tbls, CodeLbls, 0, 0)
-                                                    end
-                                                end
-                                            end,
-                                            case (OkM =:= nil orelse OkM =:= []) of
-                                                true ->
-                                                    {values, nil, case ((not (DupErr =:= nil orelse DupErr =:= [])) orelse (not (BErr =:= nil orelse BErr =:= []))) of
+                                            case (not (D4aErr =:= nil orelse D4aErr =:= [])) of
+                                                true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR] " ++ D4aErr), al_wrap((NfH + NfL)), 0, 0};
+                                                false ->
+                                                    {values, BErr, FnAmasks, FnMvmin, Icache, EnvCallers, EnvRoots, EnvExt} = case ((MirFns =:= nil orelse MirFns =:= []) orelse (not (DupErr =:= nil orelse DupErr =:= []))) of
+                                                        true -> {values, nil, #{}, #{}, #{}, #{}, #{}, #{}};
+                                                        false -> xav_amir_compute_interproc(MirFns, Llmaps, [FnEntries, CodeLbls, StrictP, AllowFpx])
+                                                    end,
+                                                    FnMvmin1 = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
+                                                        (DupErr =:= nil orelse DupErr =:= []) andalso
+                                                        (BErr =:= nil orelse BErr =:= [])) of
+                                                        true -> xav_t2_seed_raw_mv_mvmin(al_nth(4, Form), Lmod, FnMvmin, Icache);
+                                                        false -> FnMvmin
+                                                    end,
+                                                    MirNhr = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
+                                                        (DupErr =:= nil orelse DupErr =:= []) andalso
+                                                        (BErr =:= nil orelse BErr =:= [])) of
+                                                        true -> xav_amir_compute_nhr_set(MirFns, al_nth(0, RtTbls), Icache);
+                                                        false -> #{}
+                                                    end,
+                                                    MirIpra = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
+                                                        (DupErr =:= nil orelse DupErr =:= []) andalso
+                                                        (BErr =:= nil orelse BErr =:= [])) of
+                                                        true -> xav_amir_compute_ipra(MirFns, MirNhr, Icache);
+                                                        false -> #{}
+                                                    end,
+                                                    DumpNoTc = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
+                                                        (DupErr =:= nil orelse DupErr =:= []) andalso
+                                                        (BErr =:= nil orelse BErr =:= [])) of
+                                                        true -> xav_amir_dump_no_tc_p(MirFns);
+                                                        false -> nil
+                                                    end,
+                                                    Tbls = [
+                                                        al_nth(0, RtTbls),
+                                                        al_nth(1, RtTbls),
+                                                        al_nth(2, RtTbls),
+                                                        al_nth(3, RtTbls),
+                                                        al_nth(4, RtTbls),
+                                                        MirNhr,
+                                                        StrictP,
+                                                        FnAmasks,
+                                                        FnMvmin1,
+                                                        Icache,
+                                                        EnvCallers,
+                                                        EnvRoots,
+                                                        EnvExt,
+                                                        MirIpra,
+                                                        DumpNoTc,
+                                                        xav_t2_in_bytes_map(al_nth(4, Form), Lmod, #{})
+                                                    ],
+                                                    {values, OkM, MsgM, MFns, MInsts} = case (MirFns =:= nil orelse MirFns =:= []) of
+                                                        true -> {values, true, "OK", 0, 0};
+                                                        false -> case (not (DupErr =:= nil orelse DupErr =:= [])) of
+                                                            true -> {values, nil, DupErr, 0, 0};
+                                                            false -> case (not (BErr =:= nil orelse BErr =:= [])) of
+                                                                true -> {values, nil, BErr, 0, 0};
+                                                                false -> xav_amir_verify_fns_loop(MirFns, FnEntries, Tbls, CodeLbls, 0, 0)
+                                                            end
+                                                        end
+                                                    end,
+                                                    case (OkM =:= nil orelse OkM =:= []) of
+                                                        true ->
+                                                            {values, nil, case ((not (DupErr =:= nil orelse DupErr =:= [])) orelse (not (BErr =:= nil orelse BErr =:= []))) of
     true -> ("[" ++ al_str(Mode) ++ " MIR] " ++ MsgM);
     false -> xav_amir_mir_fail_msg(MirFns, FnEntries, Tbls, CodeLbls, Form, Lmod, al_str(Mode), MsgM)
 end, al_wrap((NfH + NfL)), MFns, MInsts};
-                                                false ->
-                                                    V2P = (al_nth(1, xav_mir_dump_root_of(Form, "x64")) =:= 2),
-                                                    {values, OkT2, MsgT2} = xav_x64_tier2_verify_mod(al_nth(4, Form), Lmod, V2P),
-                                                    case (OkT2 =:= nil orelse OkT2 =:= []) of
-                                                        true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR-T2] " ++ MsgT2), al_wrap((NfH + NfL)), MFns, MInsts};
-                                                        false -> {values, true, "OK", al_wrap((NfH + NfL)), MFns, MInsts}
+                                                        false ->
+                                                            V2P = (al_nth(1, xav_mir_dump_root_of(Form, "x64")) =:= 2),
+                                                            {values, OkT2, MsgT2} = xav_x64_tier2_verify_mod(al_nth(4, Form), Lmod, V2P),
+                                                            case (OkT2 =:= nil orelse OkT2 =:= []) of
+                                                                true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR-T2] " ++ MsgT2), al_wrap((NfH + NfL)), MFns, MInsts};
+                                                                false -> {values, true, "OK", al_wrap((NfH + NfL)), MFns, MInsts}
+                                                            end
                                                     end
                                             end
                                         end

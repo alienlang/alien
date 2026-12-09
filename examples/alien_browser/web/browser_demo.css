@@ -196,6 +196,7 @@ body {
   background: transparent;
   color: var(--fg);
   cursor: pointer;
+  touch-action: manipulation;
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
 .icon-btn:hover:not(:disabled) { background: var(--hover); }
@@ -641,30 +642,106 @@ body.loading .progress .bar { opacity: 1; transition: width 0.22s ease-out, opac
 }
 .lib-del:hover { background: var(--pill); color: var(--fg); }
 
+/* ---------- V12 BM25 omnibox autocomplete dropdown ---------- */
+.omni-drop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--drawer);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  z-index: 40;
+  padding: 4px;
+}
+.omni-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.omni-item:hover, .omni-item.active {
+  background: var(--hover);
+}
+.omni-item.active {
+  outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.omni-badge {
+  flex: 0 0 auto;
+  min-width: 36px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font: 700 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-align: center;
+  letter-spacing: 0.3px;
+  background: var(--pill);
+  color: var(--muted);
+}
+.omni-badge.bm { background: color-mix(in srgb, #f59e0b 18%, var(--pill)); color: var(--warn); }
+.omni-badge.tab { background: color-mix(in srgb, var(--accent) 18%, var(--pill)); color: var(--accent); }
+.omni-badge.hist { background: color-mix(in srgb, var(--ok) 15%, var(--pill)); color: var(--ok); }
+.omni-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.omni-title {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.omni-url {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------- small screens: drawers become bottom sheets ---------- */
 @media (max-width: 720px) {
-  :root { --chrome-h: 48px; }
+  :root { --chrome-h: 52px; }
   .chrome {
     gap: 2px;
     padding: 0 4px;
     padding-left: max(4px, env(safe-area-inset-left));
     padding-right: max(4px, env(safe-area-inset-right));
   }
-  .icon-btn { width: 34px; height: 34px; }
+  .icon-btn { min-width: 40px; min-height: 40px; width: 40px; height: 40px; }
+  .tab-new { min-width: 36px; min-height: 36px; }
+  .omnibox { height: 40px; border-radius: 20px; }
   #btn-fwd { display: none; }
   .shield { display: none; }
   .speed { display: none; }
-  .stage { flex-direction: column; }
-  .drawer { flex: 0 0 46%; border-left: 0; border-top: 1px solid var(--border); }
+  .stage { flex-direction: column; padding-bottom: env(safe-area-inset-bottom); }
+  .drawer { flex: 0 0 46%; border-left: 0; border-top: 1px solid var(--border); padding-bottom: env(safe-area-inset-bottom); }
   .dt-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  /* 16px inputs keep iOS Safari from zooming the page when the address bar or editor gains focus. */
-  #url-input { font-size: 16px; }
+  /* 16px inputs keep iOS Safari from zooming the page when the address bar, find bar, or editor gains focus. */
+  #url-input, #find-input, #field-input, #field-area { font-size: 16px; }
   #markup { font-size: 16px; line-height: 1.4; }
-  #find-input { font-size: 16px; }
-  .tab { width: 132px; }
+  .tab { width: 132px; touch-action: manipulation; }
 }
-@media (max-width: 380px) {
+@media (max-width: 420px) {
   #btn-reload { display: none; }
+  .chrome { flex-wrap: wrap; height: auto; flex: 0 0 auto; row-gap: 4px; padding-top: 6px; padding-bottom: 6px; }
+  .tools { flex: 1 0 100%; justify-content: space-around; gap: 4px; }
+  .tools .icon-btn { min-width: 36px; min-height: 36px; width: auto; height: 36px; padding: 0 10px; border-radius: 18px; }
+  .icon-btn { min-width: 40px; min-height: 40px; width: 40px; height: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation-duration: 0.01ms !important; }

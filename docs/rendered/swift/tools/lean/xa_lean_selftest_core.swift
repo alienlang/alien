@@ -1479,17 +1479,30 @@ func xalStNativePrimReject() -> Any? {
     let callRej = xalStAllRejectedWithP(calls, needle)
     let valRej = xalStAllRejectedWithP(append(values, alias), needle)
     let sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a "
-    let t9cRej = xalStAllRejectedWithP(
-        [
-            sh + "(bytes-find-byte s 0 60))",
-            sh + "(bytes-find-html-special s 0))",
-            sh + "(crc32-ieee-str 0 s 0 0))",
-            sh + "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))",
-            sh + "(adler32-update 1 s 0 0))",
-            sh + "(adler32-combine 1 1 0))"
-        ],
-        "Trait error: return in constrained generic bad expected a, got i64"
-    )
+    let t9cRej = (xalStAllRejectedWithP(
+            [
+                sh + "(bytes-find-byte s 0 60))",
+                sh + "(bytes-find-html-special s 0))",
+                sh + "(crc32-ieee-str 0 s 0 0))",
+                sh + "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))",
+                sh + "(adler32-update 1 s 0 0))",
+                sh + "(adler32-combine 1 1 0))",
+                sh + "(u8-vec-u16-at (u8-vec-make 8 0) 0))",
+                sh + "(u8-vec-u32-at (u8-vec-make 8 0) 0))",
+                sh + "(u8-vec-u56-at (u8-vec-make 8 0) 0))"
+            ],
+            "Trait error: return in constrained generic bad expected a, got i64"
+        ) != nil &&
+        xalStAllRejectedWithP(
+            [
+                sh + "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))",
+                sh + "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))",
+                sh + "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))",
+                sh + "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))",
+                sh + "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))"
+            ],
+            "Trait error: return in constrained generic bad expected a, got u8-vec"
+        ) != nil)
     let pass = (callRej != nil && valRej != nil && goodOk != nil && t9cRej != nil)
     return xalStReport(
         "native-primitive-fail-closed",

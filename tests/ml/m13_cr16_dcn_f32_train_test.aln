@@ -5,7 +5,7 @@
 ;;;
 ;;; Gate 1 (CPU only):
 ;;;   * ml.plan_dcn_fuse and ml.cuda_dcn_fused pass --caps none (0 !dyn);
-;;;   * dcn-f32-nn-p skips in-plan weight transpose for cols >= 1024 (keeps it for cols < 1024);
+;;;   * dcn-f32-nn-p enables in-plan weight transpose for cols < 1024 or cols >= 4096 (direct NT for 1024 <= cols < 4096);
 ;;;   * dcn-fwd-kernel-key and dcn-cross-fwd-grid dispatch _flat (1D) for cols < 128 and _2d (2D) for cols >= 128;
 ;;;   * dcn-fused-plan emits direct GEMM for strict-f32 fwd / dW and LT_GEMM_ACC for dX;
 ;;;   * ptxas -v 0 stack / 0 spill / 0 warnings and 0 bra.uni across sm_80/86 (sm_80 PTX) and sm_90/100 (native sm_90 PTX).
@@ -14,7 +14,7 @@
 ;;;     bit-identical replays and 0 leaked handles across skinny (M <= 64), production (M > 64, 130x1025, 129x1024 w-kn=t,
 ;;;     4096x1024 sampled infer), narrow flat (67x64), odd tail (37x131), and minimal (2x127) shapes.
 ;;; Gate 3 (opt-in ALIEN_CR16_SANITIZE=1):
-;;;   * compute-sanitizer --tool memcheck (0 errors) and --tool racecheck (0 hazards) over odd/edge shapes.
+;;;   * compute-sanitizer --tool memcheck (0 errors), --tool racecheck (0 hazards), and --tool initcheck (0 errors) over odd/edge shapes.
 
 (import str :as s)
 (import sh :as sh)
@@ -94,6 +94,8 @@
 ;; Verifies dcn-f32-nn-p threshold, _flat/_2d dispatch, direct GEMM emission, LT_GEMM_ACC dX, and 1D/2D f32 fwd grid.
 (def- gate-plan-structure! () -> bool (!io !try)
   (let* ((c-wide-inf (pdf/make-dcncfg 'f32 'f32 'f32 2048 2048 16 nil 'f32 nil))
+         (c-4096 (pdf/make-dcncfg 'f32 'f32 'f32 2048 4096 16 t 'f32 nil))
+         (c-4096-kn (pdf/make-dcncfg 'f32 'f32 'f32 2048 4096 16 t 'f32 t))
          (c-wide-tr (pdf/make-dcncfg 'f32 'f32 'f32 2048 2048 16 t 'f32 nil))
          (c-1024 (pdf/make-dcncfg 'f32 'f32 'f32 2048 1024 4 t 'f32 nil))
          (c-1023 (pdf/make-dcncfg 'f32 'f32 'f32 2048 1023 4 t 'f32 nil))
@@ -101,10 +103,14 @@
          (c-kn (pdf/make-dcncfg 'f32 'f32 'f32 2048 512 4 t 'f32 t))
          (p-inf (pdf/dcn-fused-plan c-wide-inf (list 1)))
          (p-tr (pdf/dcn-fused-plan c-wide-tr (list 1 2 3 4)))
+         (p-4096 (pdf/dcn-fused-plan c-4096 (list 1 2 3 4 5)))
          (l-inf (pdf/dcnplan-lines p-inf))
          (l-tr (pdf/dcnplan-lines p-tr))
+         (l-4096 (pdf/dcnplan-lines p-4096))
          (g1d (dcn/dcn-cross-fwd-grid 'f32 2048 64))
          (g2d (dcn/dcn-cross-fwd-grid 'f32 2048 2048)))
+    (check "dcn-f32-nn-p true for cols=4096 train" (pdf/dcn-f32-nn-p c-4096))
+    (check "dcn-f32-nn-p false for cols=4096 w-kn=t" (not (pdf/dcn-f32-nn-p c-4096-kn)))
     (check "dcn-f32-nn-p false for cols=2048 infer" (not (pdf/dcn-f32-nn-p c-wide-inf)))
     (check "dcn-f32-nn-p false for cols=2048 train" (not (pdf/dcn-f32-nn-p c-wide-tr)))
     (check "dcn-f32-nn-p false for cols=1024" (not (pdf/dcn-f32-nn-p c-1024)))
@@ -114,6 +120,8 @@
     (check "dcn-fwd-kernel-key _flat for cols=64" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 64) "_flat"))
     (check "dcn-fwd-kernel-key _flat for cols=127" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 127) "_flat"))
     (check "dcn-fwd-kernel-key _2d for cols=128" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 128) "_2d"))
+    (check "4096 train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-4096)) 5))
+    (check "4096 train emits UNINIT db allocs" (fx= (count-prefix l-4096 "ALLOC f32 4096 UNINIT" 0) 16))
     (check "wide infer specs has 1 kernel (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-wide-inf)) 1))
     (check "wide train specs has 4 kernels (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-wide-tr)) 4))
     (check "narrow train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-narrow)) 5))
@@ -131,7 +139,7 @@
       (check "dcn-fused-plan rejects missing transpose kid (infer cols<1024)" (eq (at r-short-inf 0) 'err))
       (check "dcn-fused-plan rejects non-positive kid" (eq (at r-bad-kid 0) 'err))
       (check "dcn-fused-plan rejects invalid DcnCfg" (eq (at r-bad-cfg 0) 'err)))
-    (print "[PASS] Gate 1b: strict-f32 plan structure (no transpose >= 1024, _flat/_2d fwd, direct GEMM, LT_GEMM_ACC dX)")
+    (print "[PASS] Gate 1b: strict-f32 plan structure (NN < 1024 or >= 4096, direct NT 1024..4095, _flat/_2d fwd, direct GEMM, LT_GEMM_ACC dX)")
     t))
 
 ;; Finds ptxas on PATH or standard CUDA location, or "".
@@ -495,6 +503,7 @@
          (sess (ok "start cuda" (rt/rt-start wrap "cuda")))
          (srows '(0 1 63 64 127 128 1023 2047 4094 4095)))
     (run-case! sess "strict-f32 infer cols=2048 w-kn=nil" 64 2048 2 nil nil)
+    (run-case! sess "strict-f32 train cols=4096 w-kn=nil" 32 4096 1 t nil)
     (run-case! sess "strict-f32 train cols=2048 w-kn=nil" 64 2048 2 t nil)
     (run-case! sess "strict-f32 train cols=2048 w-kn=t" 64 2048 2 t t)
     (run-case! sess "strict-f32 train M>64 odd 130x1025 w-kn=nil" 130 1025 1 t nil)
@@ -510,7 +519,7 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: opt-in compute-sanitizer (memcheck + racecheck) over odd/edge shapes
+;; Gate 3: opt-in compute-sanitizer (memcheck + racecheck + initcheck) over odd/edge shapes
 ;; ---------------------------------------------------------------------------
 
 ;; Finds compute-sanitizer on PATH or standard CUDA location, or "".
@@ -574,7 +583,7 @@
     (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards, 6 odd/edge shapes)"))
     t))
 
-;; Opt-in Gate 3 (ALIEN_CR16_SANITIZE=1): runs memcheck + racecheck, or [SKIP] when disabled / tool missing.
+;; Opt-in Gate 3 (ALIEN_CR16_SANITIZE=1): runs memcheck + racecheck + initcheck, or [SKIP] when disabled / tool missing.
 (def- gate-sanitize! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((cs (find-compute-sanitizer)))
     (cond
@@ -583,7 +592,8 @@
       ((equal cs "")
        (print "[SKIP] Gate 3: compute-sanitizer not found"))
       (t (sanitize-tool! dir bin cs "memcheck")
-         (sanitize-tool! dir bin cs "racecheck")))
+         (sanitize-tool! dir bin cs "racecheck")
+         (sanitize-tool! dir bin cs "initcheck")))
     t))
 
 ;; Builds a deterministic f64 list of length n in [-0.5, 0.5] for CPU SIMT/PTX differential checks.

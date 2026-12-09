@@ -156,13 +156,13 @@ func alPut(m any, k, v any) any {
 }
 func alValues(xs ...any) []any { return xs }
 
-// Options vec (14 slots):
+// Options vec (15 slots):
 // 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
 // Construct the default CLI options vector expected by xal-parse-cli.
 // local
 func xalDefaultCliOpts() []any {
-	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, ""}
+	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", ""}
 }
 
 // Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
@@ -212,6 +212,15 @@ func xalParseCli(args XalStrlist, opts []any) any {
 				return alValues(nil, "Internal error: --fp-contract requires a 12-slot options vector")
 			} else {
 				return xalParseCli(rem, alPut(opts, 11, alSub(flag, 14, alLen(flag))))
+			}
+		} else if (alEqual(flag, "--a64-lse") || alEqual(flag, "--no-a64-lse")) {
+			if (alLen(opts) < 15) {
+				return alValues(nil, "Internal error: --a64-lse requires a 15-slot options vector")
+			} else {
+				return xalParseCli(
+					rem,
+					alPut(opts, 14, func() any { if alEqual(flag, "--a64-lse") { return "on" }; return "off" }()),
+				)
 			}
 		} else if alEqual(flag, "--strict-types") {
 			if alEqual(alAt(opts, 9), "notc") {

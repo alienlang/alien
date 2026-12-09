@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 14 effectful]
 -module(alien_mod).
--export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/6, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_elf_opts/7, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
+-export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/6, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_elf_opts/7, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_td_fpc/8, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
 
 %% Compare AArch64 labels in place, as on x86-64.
 % local
@@ -1607,6 +1607,11 @@ xa_acr_a64_check_obj_target(Td) ->
 %% nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
+    xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes, nil).
+
+%% `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+% !caps: (!jit !io !try)
+xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes, FpContract) ->
     Td0 = xa_acr_a64_check_obj_target(Td),
     Td1 = xa_acr_lib_td(
         Td0,
@@ -1620,14 +1625,15 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true -> LibPfx;
         false -> ""
     end,
-    S1 = xa_air_m4b_stage1_user_mt_opts(
+    S1 = xa_air_m4b_stage1_user_mt_fpc(
         Forms,
         "all",
         true,
         true,
         O2P,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil), xa_be_a64_cli_lse_p()),
-        PreemptP
+        xa_mt_opts_mk_cli(Td1, true, LibP1, Pfx, nil, nil, xa_be_a64_cli_lse_p()),
+        PreemptP,
+        FpContract
     ),
     TopFn = al_nth(0, S1),
     FnLblMap0 = al_nth(1, S1),
@@ -1867,10 +1873,20 @@ xa_acr_compile_a64_obj_cli() ->
     end,
     _Chk3 = xa_acr_a64_check_obj_target(Tgt),
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    _Th1 = _Chk3,
-    _Th2 = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Th1),
-    _Th3 = xa_acr_compile_a64_obj_td(Forms, _Chk3, O2, true, LibP, LibPfx, _Th2),
-    xa_acr_obj_write_outputs(Opts, OutObj, _Th3).
+    xa_acr_obj_write_outputs(
+        Opts,
+        OutObj,
+        xa_acr_compile_a64_obj_td_fpc(
+            Forms,
+            _Chk3,
+            O2,
+            true,
+            LibP,
+            LibPfx,
+            xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Chk3),
+            maps:get("fp-contract", Opts, nil)
+        )
+    ).
 
 %% Check that an AArch64 ASM IR list contains zero raw svc instructions.
 % local

@@ -96,7 +96,7 @@
      ("os_hal_psci" "os_hal_fdt" "os_hal_gic" "os_hal_spinand") () ("os_hal_spinor") () () ("native"))
     ("T1-Enc" "optional" "T1" "T1 plus os_rng and the crypto-owned DRBG"
      ("os_rng")
-     ("crypto")
+     ("crypto" "crypto_hash" "crypto_field25519" "crypto_scalar25519" "crypto_ecc_vm")
      ("os_time_auth" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_hid"
       "os_hal_sim_*" "acr_tls*" "browser/*")
      () () ("native"))
@@ -118,7 +118,8 @@
     ("T2" "base" "" "server-hw"
      ("os_dev_access" "os_hal_leaf" "os_hal_core" "os_hal_uart" "os_time" "os_time_auth" "os_rng" "os_power"
       "os_power_xn" "os_hal_fdt" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_gic" "os_hal_psci" "os_hal_nvme")
-     ("result" "str" "os_sys" "os_hal_types" "crypto")
+     ("result" "str" "os_sys" "os_hal_types" "crypto" "crypto_hash" "crypto_field25519" "crypto_scalar25519"
+      "crypto_ecc_vm")
      ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_tpm" "os_hal_otp" "os_hal_rot_drv"
       "os_hal_stage1" "os_hal_sim_*" "browser/*" "db/*" "touch/*" "web/*" "mvc/*")
      ()
@@ -131,7 +132,8 @@
      () () ("native"))
     ("T3-Wasm" "base" "" "desktop-wasm through host bridges"
      ("os_dev_access" "os_hal_core" "os_time" "os_power" "os_rng")
-     ("result" "str" "os_sys" "os_hal_types" "crypto")
+     ("result" "str" "os_sys" "os_hal_types" "crypto" "crypto_hash" "crypto_field25519" "crypto_scalar25519"
+      "crypto_ecc_vm")
      ("os_hal_leaf" "os_power_xn" "os_time_auth" "os_hal_uart" "os_hal_gpio" "os_hal_spi*" "os_hal_i2c" "os_hal_dma"
       "os_hal_flash*" "os_hal_fdt" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_gic" "os_hal_psci"
       "os_hal_nvme" "os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_tpm" "os_hal_otp"
@@ -162,6 +164,10 @@
     ("str" "system" 2000 ())
     ("os_sys" "system" 2000 ("str"))
     ("crypto" "crypto" 2000 ("*"))
+    ("crypto_hash" "crypto" 2000 ("*"))
+    ("crypto_field25519" "crypto" 2000 ("*"))
+    ("crypto_scalar25519" "crypto" 2000 ("*"))
+    ("crypto_ecc_vm" "crypto" 2000 ("*"))
     ("os_dev_access" "ahal-1" 1300 ())
     ("os_dev_profiles" "ahal-1" 1100 ("result" "str" "os_dev_access"))
     ("os_dev_cert" "ahal-1" 700 ("result" "str" "os_dev_access" "os_dev_profiles"))
@@ -180,10 +186,10 @@
     ("os_hal_spinor" "ahal-3" 1000 ("result" "os_hal_core" "os_hal_types" "os_hal_spi"))
     ("os_hal_spinand" "ahal-3" 1000 ("result" "os_hal_core" "os_hal_types" "os_hal_spi"))
     ("os_time" "ahal-4a" 1100 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
-    ("os_time_auth" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_time" "crypto"))
-    ("os_rng" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "crypto"))
+    ("os_time_auth" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_time" "os_hal_types" "crypto"))
+    ("os_rng" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_hal_types" "crypto"))
     ("os_power" "ahal-4a" 1000 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
-    ("os_power_xn" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_power"))
+    ("os_power_xn" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_power" "os_hal_types"))
     ("os_hal_fdt" "ahal-5" 1000 ("result" "os_hal_core"))
     ("os_hal_acpi" "ahal-5" 1300 ("result" "os_hal_core"))
     ("os_hal_pci" "ahal-5" 1400 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
@@ -191,10 +197,10 @@
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_types"))
     ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_types"))
     ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
@@ -208,11 +214,7 @@
 ;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power_xn" "ahal-4b")
-    ("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
-    ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
-    ("os_hal_sim_dev" "ahal-6")
-    ("examples/alien_os/web_hal_bridge.mjs" "ahal-4b")))
+  '(("os_hal_nvme" "ahal-6") ("os_hal_sim_dev" "ahal-6")))
 
 ;; True iff module or artifact x is listed as pending.
 (def- pending-p ((x str)) -> bool

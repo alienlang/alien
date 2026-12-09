@@ -974,6 +974,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_equal(hn, "f32-vec-set") ||
             al_equal(hn, "i32-vec-set") ||
             al_equal(hn, "u8-vec-set") ||
+            al_equal(hn, "u8-vec-set-u16") ||
+            al_equal(hn, "u8-vec-set-u32") ||
+            al_equal(hn, "u8-vec-set-u56") ||
             al_equal(hn, "f64-vec-axpy")) {
             return (m1 | int64_t{4});
           } else {
@@ -1280,7 +1283,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
           "f64-vec-axpy",
           "f32-vec-set",
           "i32-vec-set",
-          "u8-vec-set"
+          "u8-vec-set",
+          "u8-vec-set-u16",
+          "u8-vec-set-u32",
+          "u8-vec-set-u56"
         );
       } else {
         return nullptr;
@@ -1462,6 +1468,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at"
       ))) {
         if (al_truthy(xa_o2_is_var_p(al_head(args), active))) {
@@ -1516,7 +1525,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(op, "put") ||
       al_equal(op, "f32-vec-set") ||
       al_equal(op, "i32-vec-set") ||
-      al_equal(op, "u8-vec-set")) {
+      al_equal(op, "u8-vec-set") ||
+      al_equal(op, "u8-vec-set-u16") ||
+      al_equal(op, "u8-vec-set-u32") ||
+      al_equal(op, "u8-vec-set-u56")) {
       if (al_truthy(xa_o2_is_var_p(al_head(args), active))) {
         return al_cons(int64_t{1}, al_list(al_nth(int64_t{1}, args), al_nth(int64_t{2}, args)));
       } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 62 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 62 effectful]
 // effects: sys-exec=9, spawn=2
 package alien
 
@@ -521,7 +521,7 @@ func xalUnitNeedsMexpP(src any, pmset any) any {
 func xalXmePathNarrow(cacheDir string, compKey string, idx int64, srcSha string, typesSha string, macSha string, modsSha string) string {
 	return xalPathJoin(
 		cacheDir,
-		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme5", alStr(idx), srcSha, typesSha, macSha, modsSha}), ".xme"),
+		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme6", alStr(idx), srcSha, typesSha, macSha, modsSha}), ".xme"),
 	)
 }
 
@@ -793,7 +793,7 @@ func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrli
 
 // Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 func xalUprePath(cacheDir string, compKey string, idx int64, srcSha string, mayMac bool) string {
-	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu3", alStr(idx), srcSha} }; return []any{compKey, "xpu3", srcSha} }()
+	parts := func() any { if alTruthy(mayMac) { return []any{compKey, "xpu4", alStr(idx), srcSha} }; return []any{compKey, "xpu4", srcSha} }()
 	return xalPathJoin(cacheDir, alCat("xpu_", xalSha256MultiHex(parts), ".xpu"))
 }
 
@@ -1002,7 +1002,7 @@ func xalUprePutModPubs(ms any, pubSet any) any {
 	}
 }
 
-// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 func xalUprePutModExps(mnm string, exps any, pubSet any) any {
 	if (!pairp(exps)) {
 		return pubSet
@@ -1010,7 +1010,14 @@ func xalUprePutModExps(mnm string, exps any, pubSet any) any {
 		return xalUprePutModExps(
 			mnm,
 			alTail(exps),
-			func() any { if stringp(alHead(exps)) { return alPut(pubSet, alCat(mnm, "/", stringDowncase(alHead(exps))), true) }; return pubSet }(),
+			func() any {
+				if stringp(alHead(exps)) {
+					q := alCat(mnm, "/", stringDowncase(alHead(exps)))
+					return alPut(alPut(pubSet, q, true), alCat("@t:", q), true)
+				} else {
+					return pubSet
+				}
+			}(),
 		)
 	}
 }
@@ -2750,17 +2757,20 @@ func xalPreflightAndKey(cacheDir string, outElf string, target string, tcMode st
 	}
 }
 
-// Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key.
-func xalCompilerBuildModeEx(tcMode string, verifyIr bool, fpc string, o2 bool, acrMode string) string {
+// Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+func xalCompilerBuildModeEx(tcMode string, verifyIr bool, fpc string, o2 bool, acrMode string, a64Lse string) string {
 	m0 := xalCompilerBuildMode(tcMode, verifyIr, fpc)
 	m1 := func() any { if alTruthy(o2) { return alCat(m0, "+O2") }; return m0 }()
-	if alEqual(acrMode, "acr") {
-		return alCat(m1, "+acr")
-	} else if alEqual(acrMode, "acr-coop") {
-		return alCat(m1, "+acr-coop")
-	} else {
-		return m1
-	}
+	m2 := func() any {
+		if alEqual(acrMode, "acr") {
+			return alCat(m1, "+acr")
+		} else if alEqual(acrMode, "acr-coop") {
+			return alCat(m1, "+acr-coop")
+		} else {
+			return m1
+		}
+	}()
+	return xalCompilerBuildModeLse(m2, a64Lse)
 }
 
 // Detect the `+O2` optimization suffix in a compiler build mode.
@@ -2779,24 +2789,40 @@ func xalAcrModeOf(mode string) string {
 	}
 }
 
+// Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+// local
+func xalA64LseDdFlag(mode string) any {
+	if (stringFind(mode, "+no-a64-lse", 0) >= 0) {
+		return "--no-a64-lse"
+	} else if (stringFind(mode, "+a64-lse", 0) >= 0) {
+		return "--a64-lse"
+	} else {
+		return nil
+	}
+}
+
 // Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 func xalBuildDdFlagsExt(mode string) XalStrlist {
 	acr := xalAcrModeOf(mode)
+	lse := xalA64LseDdFlag(mode)
 	return append(
 		func() any { if alTruthy(xalVerifyIrModeP(mode)) { return []any{"--verify-ir"} }; return nil }(),
 		append(
 			func() any { if (stringFind(mode, "+fp-contract=fast", 0) >= 0) { return []any{"--fp-contract=fast"} }; return nil }(),
 			append(
 				func() any { if alTruthy(xalO2ModeP(mode)) { return []any{"-O2"} }; return nil }(),
-				func() any {
-					if alEqual(acr, "acr") {
-						return []any{"--acr"}
-					} else if alEqual(acr, "acr-coop") {
-						return []any{"--acr-coop"}
-					} else {
-						return nil
-					}
-				}(),
+				append(
+					func() any {
+						if alEqual(acr, "acr") {
+							return []any{"--acr"}
+						} else if alEqual(acr, "acr-coop") {
+							return []any{"--acr-coop"}
+						} else {
+							return nil
+						}
+					}(),
+					func() any { if alTruthy(lse) { return []any{lse} }; return nil }(),
+				),
 			),
 		),
 	)
@@ -3181,17 +3207,44 @@ func xalRunMissBuildChecked(userPaths any, fstats any, srcMap any, mkey any, pla
 			return "xa-compile-rt-xao-air-x64"
 		}
 	}()
+	rtBmode := func() any {
+		if alTruthy(isA64) {
+			if (stringFind(tcMode, "+no-a64-lse", 0) >= 0) {
+				return "+no-a64-lse"
+			} else if (stringFind(tcMode, "+a64-lse", 0) >= 0) {
+				return "+a64-lse"
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}()
 	rtJob := func() any {
 		if (!alTruthy(rtHit)) {
-			return []any{
-				alSym("base"),
-				compilerBin,
-				rtEntry,
-				func() any { if alTruthy(acrP) { return "_runtime_acr" }; return "_runtime" }(),
-				cacheDir,
-				rtX2,
-				200000,
-				secret,
+			if alTruthy(rtBmode) {
+				return []any{
+					alSym("base"),
+					compilerBin,
+					rtEntry,
+					func() any { if alTruthy(acrP) { return "_runtime_acr" }; return "_runtime" }(),
+					cacheDir,
+					rtX2,
+					200000,
+					secret,
+					rtBmode,
+				}
+			} else {
+				return []any{
+					alSym("base"),
+					compilerBin,
+					rtEntry,
+					func() any { if alTruthy(acrP) { return "_runtime_acr" }; return "_runtime" }(),
+					cacheDir,
+					rtX2,
+					200000,
+					secret,
+				}
 			}
 		} else {
 			return nil

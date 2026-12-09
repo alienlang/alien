@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 151 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 149 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2803,115 +2803,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
-// local
-[[nodiscard]] std::tuple<bool, int64_t> xav_a64_tc_base_off(int64_t base, XaiIntIntMap tc_ptrs) {
-  if (base == int64_t{28}) {
-    return std::make_tuple(true, int64_t{0});
-  } else if (al_has(tc_ptrs, base)) {
-    return std::make_tuple(true, al_narrow<int64_t>(al_get(tc_ptrs, base)));
-  } else {
-    return std::make_tuple(false, int64_t{0});
-  }
-}
-
-/// Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
-/// `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
-// local
-[[nodiscard]] std::tuple<std::string, int64_t> xav_a64_check_reserved_writes(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t wmask, bool strict_p, std::string fn_name, int64_t idx) {
-  const auto op = al_head(ins);
-  const auto hp_rem = al_at_c<10>(st);
-  const auto consts = al_at_c<13>(st);
-  const auto tc_ptrs = al_at_c<14>(st);
-  const auto flags = al_at_c<20>(st);
-  if (!((wmask & xav_bit(int64_t{18})) == int64_t{0})) {
-    return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden write to platform register x18"), int64_t{0});
-  } else if (!((wmask & xav_bit(int64_t{28})) == int64_t{0})) {
-    return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden modification of TC register x28"), int64_t{0});
-  } else if (!((wmask & xav_bit(int64_t{26})) == int64_t{0})) {
-    if ((!strict_p) &&
-      (al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldur-x"))) &&
-      (xav_i1(ins) == int64_t{26})) {
-      const auto [is_tc, toff] = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs);
-      if (al_truthy(is_tc) && (al_fx_add(toff, xav_i3(ins)) == int64_t{70024})) {
-        return std::make_tuple("", int64_t{0});
-      } else {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden modification of heap-limit register x26"), int64_t{0});
-      }
-    } else {
-      return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": forbidden modification of heap-limit register x26"), int64_t{0});
-    }
-  } else if (!((wmask & xav_bit(int64_t{27})) == int64_t{0})) {
-    if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
-      (xav_i1(ins) == int64_t{27}) &&
-      (xav_i2(ins) == int64_t{27})) {
-      const auto step = al_if(al_eq(op, al_sym("add-i12")), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
-      if ((step <= int64_t{0}) || (!((step & int64_t{7}) == int64_t{0}))) {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unaligned or non-positive heap pointer bump on x27"), int64_t{0});
-      } else if (step > hp_rem) {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unchecked heap pointer bump on x27 without x26 limit proof"), int64_t{0});
-      } else {
-        return std::make_tuple("", al_fx_sub(hp_rem, step));
-      }
-    } else if ((al_eq(op, al_sym("add-r")) || al_eq(op, al_sym("add-ext"))) &&
-      (xav_i1(ins) == int64_t{27}) &&
-      (xav_i2(ins) == int64_t{27}) &&
-      al_has(consts, xav_i3(ins))) {
-      const auto step = al_get(consts, xav_i3(ins));
-      if ((step > int64_t{0}) && ((step & int64_t{7}) == int64_t{0}) && (step <= hp_rem)) {
-        return std::make_tuple("", al_fx_sub(hp_rem, step));
-      } else {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unchecked heap pointer bump on x27 without x26 limit proof"), int64_t{0});
-      }
-    } else if (al_eq(op, al_sym("mov-rr")) &&
-      (xav_i1(ins) == int64_t{27}) &&
-      (xav_i2(ins) < int64_t{31}) &&
-      (!((al_at_c<9>(st) & xav_bit(xav_i2(ins))) == int64_t{0}))) {
-      return std::make_tuple("", int64_t{0});
-    } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
-      (xav_i1(ins) == int64_t{27}) &&
-      (xav_i2(ins) == int64_t{0}) &&
-      (!((flags & int64_t{1}) == int64_t{0}))) {
-      const auto step = al_if(al_eq(op, al_sym("add-i12")), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
-      if ((step > int64_t{0}) && ((step & int64_t{7}) == int64_t{0}) && (step <= hp_rem)) {
-        return std::make_tuple("", al_fx_sub(hp_rem, step));
-      } else {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unaligned or unchecked batch bump on x27 after rt_alloc"), int64_t{0});
-      }
-    } else if (al_eq(op, al_sym("add-r")) &&
-      (xav_i1(ins) == int64_t{27}) &&
-      (xav_i2(ins) == int64_t{0}) &&
-      (!((flags & int64_t{1}) == int64_t{0})) &&
-      al_has(consts, xav_i3(ins))) {
-      const auto step = al_get(consts, xav_i3(ins));
-      if ((step > int64_t{0}) && ((step & int64_t{7}) == int64_t{0}) && (step <= hp_rem)) {
-        return std::make_tuple("", al_fx_sub(hp_rem, step));
-      } else {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": unaligned or unchecked batch bump on x27 after rt_alloc"), int64_t{0});
-      }
-    } else if ((!strict_p) &&
-      (al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldur-x"))) &&
-      (xav_i1(ins) == int64_t{27})) {
-      const auto [is_tc, toff] = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs);
-      if (al_truthy(is_tc) && (al_fx_add(toff, xav_i3(ins)) == int64_t{70016})) {
-        return std::make_tuple("", int64_t{0});
-      } else {
-        return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": corrupted heap pointer x27"), int64_t{0});
-      }
-    } else {
-      return std::make_tuple(al_cat(fn_name, "@", al_str(idx), ": corrupted heap pointer x27"), int64_t{0});
-    }
-  } else {
-    if (al_eq(op, al_sym("bl")) && al_equal(xav_i1(ins), "rt_alloc")) {
-      return std::make_tuple("", al_if((al_has(consts, int64_t{0}) && (al_get(consts, int64_t{0}) > int64_t{0})), [&]() { return al_get(consts, int64_t{0}); }, [&]() { return int64_t{0}; }));
-    } else if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
-      return std::make_tuple("", int64_t{0});
-    } else {
-      return std::make_tuple("", hp_rem);
-    }
-  }
-}
-
 /// Advance per-GPR unsigned upper bounds `(ubnds, um)` across one AArch64 instruction.
 // local
 [[nodiscard]] std::tuple<XaiIntIntMap, int64_t> xav_a64_step_ubnds(std::vector<AlVal> ins, XaiIntIntMap ubnds, int64_t um, int64_t wmask) {
@@ -5553,7 +5444,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
       } else if (al_is_null(mir_fns)) {
         return std::make_tuple(true, "OK", al_fx_add(nf_h, nf_l), int64_t{0}, int64_t{0});
       } else {
-        const auto dup = xav_a64_dup_entry_err(mir_fns, AlMap{}, al_equal(mode, "a64-alien-s"));
+        const auto dup = al_or(
+          xav_a64_dup_entry_err(mir_fns, AlMap{}, al_equal(mode, "a64-alien-s")),
+          [&]() -> AlVal {
+            return al_if(((!al_truthy(strict_p)) && ((!al_is_null(hmod)) || (!al_is_null(lmod)))), [&]() { return xav_a64_check_unpriv_d4a_fns(mir_fns); }, [&]() { return nullptr; });
+          }
+        );
         if (!al_is_null(dup)) {
           return std::make_tuple(false, al_cat("[", mode, " A64-MIR] ", dup), al_fx_add(nf_h, nf_l), int64_t{0}, int64_t{0});
         } else {

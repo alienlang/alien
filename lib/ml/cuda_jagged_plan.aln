@@ -376,6 +376,20 @@
                     (let ((_f (free-hs! sess prod))) re)
                     (cons 'ok (cons (cdr re) prod)))))))))))
 
+  ;; True when every handle in hs is non-negative (0 = absent, > 0 = daemon slot handle).
+  (def- all-nonneg-handles-p ((hs (list i64))) -> bool
+    (cond
+      ((null hs) t)
+      ((fx< (car hs) 0) nil)
+      (t (all-nonneg-handles-p (cdr hs)))))
+
+  ;; True when every handle in hs is 0 (absent).
+  (def- all-zero-handles-p ((hs (list i64))) -> bool
+    (cond
+      ((null hs) t)
+      ((not (fx= (car hs) 0)) nil)
+      (t (all-zero-handles-p (cdr hs)))))
+
   ;; Validates all layer weight handles against cfg bias/position-bias flags before loading kernels.
   (def- hstu-layers-error ((cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights)) (idx i64)) -> str
     (if (null layers)
@@ -384,6 +398,11 @@
         (cond
           ((fx<= (jaggedhstulayerweights-w-qkvu lw) 0)
            (cat "layer " (str idx) ": w-qkvu handle must be > 0"))
+          ((not (all-nonneg-handles-p
+                  (list (jaggedhstulayerweights-b-qkvu lw) (jaggedhstulayerweights-pos-w lw)
+                        (jaggedhstulayerweights-gamma lw) (jaggedhstulayerweights-beta lw)
+                        (jaggedhstulayerweights-b-o lw))))
+           (cat "layer " (str idx) ": optional handles must be >= 0"))
           ((and (pw/jaggedhstucfg-has-qkvu-bias cfg) (fx<= (jaggedhstulayerweights-b-qkvu lw) 0))
            (cat "layer " (str idx) ": has-qkvu-bias is true but b-qkvu handle is 0"))
           ((and (fx> (pw/jaggedhstucfg-pos-bias-len cfg) 0) (fx<= (jaggedhstulayerweights-pos-w lw) 0))
@@ -467,6 +486,32 @@
   ;; Captured CUDA Graph handle for variable-length HSTU_ATTN_BWD (+ fused LayerNorm * SiLU(u) gate backward).
   (struct JaggedHstuBwdGraph (gid i64))
 
+  ;; Validates backward handle contracts before loading kernels or queuing daemon work.
+  (def- hstu-bwd-handles-error ((cfg pw/JaggedHstuCfg)
+                                (q i64) (k i64) (v i64) (cu i64) (dout i64) (dq i64) (dk i64) (dv i64)
+                                (dy i64) (attn i64) (u i64) (du i64) (mean i64) (rstd i64)
+                                (gamma i64) (beta i64) (dgamma i64) (dbeta i64)
+                                (pos-w i64) (dpos-w i64)) -> str
+    (let ((pos-p (pw/jaggedhstucfg-pos-bias-len cfg)))
+      (cond
+        ((not (all-pos-handles-p (list q k v cu dout dq dk dv)))
+         "required handles q/k/v/cu/dout/dq/dk/dv must be > 0")
+        ((not (all-nonneg-handles-p (list dy attn u du mean rstd gamma beta dgamma dbeta pos-w dpos-w)))
+         "optional backward handles must be >= 0")
+        ((and (fx> dy 0) (not (all-pos-handles-p (list attn mean rstd))))
+         "gated backward (dy > 0) requires attn, mean, and rstd handles > 0")
+        ((and (fx= dy 0) (not (all-zero-handles-p (list attn u du mean rstd gamma beta dgamma dbeta))))
+         "gate backward handles require dy > 0")
+        ((and (fx> du 0) (fx= u 0))
+         "du > 0 requires u > 0")
+        ((and (fx> pos-p 0) (fx= pos-w 0))
+         "pos-bias-len > 0 requires pos-w handle > 0")
+        ((and (fx> pos-w 0) (fx= pos-p 0))
+         "pos-w > 0 requires pos-bias-len > 0")
+        ((and (fx> dpos-w 0) (or (fx= pos-w 0) (fx= pos-p 0)))
+         "dpos-w > 0 requires pos-w > 0 and pos-bias-len > 0")
+        (t ""))))
+
   ;; Prepares, warms up, and captures HSTU_ATTN_BWD into a replayable CUDA Graph.
   ;; Pass 0 for optional handles (u, du, gamma, beta, dgamma, dbeta, pos-w, dpos-w); pass dy=0 for ungated bwd.
   (def jagged-hstu-bwd-compile! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg)
@@ -475,10 +520,12 @@
                                  (gamma i64) (beta i64) (dgamma i64) (dbeta i64)
                                  (pos-w i64) (dpos-w i64)) -> (pair sym any) (!io !net !try)
     (let ((ce (require-cuda sess "jagged-hstu-bwd-compile!"))
-          (ve (pw/jagged-hstu-cfg-error cfg)))
+          (ve (pw/jagged-hstu-cfg-error cfg))
+          (he (hstu-bwd-handles-error cfg q k v cu dout dq dk dv dy attn u du mean rstd gamma beta dgamma dbeta pos-w dpos-w)))
       (cond
         ((not (equal ce "")) (cons 'err ce))
         ((not (equal ve "")) (cons 'err (cat "jagged-hstu-bwd-compile!: " ve)))
+        ((not (equal he "")) (cons 'err (cat "jagged-hstu-bwd-compile!: " he)))
         (t
          (let* ((h (pw/jaggedhstucfg-num-heads cfg))
                 (d (pw/jaggedhstucfg-head-dim cfg))

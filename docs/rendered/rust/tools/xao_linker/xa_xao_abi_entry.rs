@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 53 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -608,10 +608,18 @@ pub fn xa_xao_ae_provider_desc(prov: Vec<Val>, sym_2: String) -> Val {
     None
 }
 
-/// Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
-/// `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
-/// the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
-pub fn xa_xao_ae_rel_diag(sym_2: String, oi: i64, obj: Vec<Val>, ctx: Vec<Val>) -> Val {
+/// Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index.
+pub fn xa_xao_ae_x64_layout_cached(oi: i64, obj: Vec<Val>, lcache: HashMap<i64, Vec<Val>>) -> (Vec<Val>, HashMap<i64, Vec<Val>>) {
+    if lcache.contains_key(oi) {
+        (lcache.get(oi), lcache)
+    } else {
+        let lay = xa_xao_ae_x64_layout(obj);
+        (lay, map_put(lcache, oi, lay))
+    }
+}
+
+/// Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`).
+pub fn xa_xao_ae_rel_diag_cached(sym_2: String, oi: i64, obj: Vec<Val>, ctx: Vec<Val>, lcache: HashMap<i64, Vec<Val>>) -> (Val, HashMap<i64, Vec<Val>>) {
     let k = xa_xao_ae_sym_idx(al_at(obj, 13), 0, (al_at(obj, 13)).len(), 0, sym_2);
     let trels = (if (k < 0) { None } else { xa_xao_ae_rels_to(al_at(obj, 11), 0, k, None) });
     let crels = (if (k < 0) { None } else { xa_xao_ae_rels_to(al_at(obj, 12), 0, k, None) });
@@ -619,42 +627,64 @@ pub fn xa_xao_ae_rel_diag(sym_2: String, oi: i64, obj: Vec<Val>, ctx: Vec<Val>) 
     let oid = (al_at(obj, 0)).to_string();
     let is_a64 = al_at(ctx, 1);
     if pairp(crels) {
-        concat("Link error: data relocation against guard-eliding worker alias ", concat(sym_2, concat(" in ", oid)))
+        (concat("Link error: data relocation against guard-eliding worker alias ", concat(sym_2, concat(" in ", oid))), lcache)
     } else if owner.is_none() {
-        concat("Link error: guard-eliding worker alias ", concat(sym_2, " has no defining object"))
+        (concat("Link error: guard-eliding worker alias ", concat(sym_2, " has no defining object")), lcache)
     } else if (owner == oi) {
-        concat("Link error: object ", concat(oid, concat(" references its own worker alias ", sym_2)))
+        (concat("Link error: object ", concat(oid, concat(" references its own worker alias ", sym_2))), lcache)
     } else if al_truthy(&(is_a64)) {
-        al_or(
-            xa_xao_ae_a64_direct(al_at(obj, 3), trels, oid, sym_2),
-            || xa_xao_ae_provider_diag(sym_2, owner, ctx)
-        )
+        let derr = xa_xao_ae_a64_direct(al_at(obj, 3), trels, oid, sym_2);
+        if al_truthy(&(derr)) {
+            (derr, lcache)
+        } else {
+            xa_xao_ae_provider_diag_cached(sym_2, owner, ctx, lcache)
+        }
     } else {
-        let lay = xa_xao_ae_x64_layout(obj);
-        al_or(
-            al_at(lay, 0),
-            || al_or(
-                xa_xao_ae_x64_direct(al_at(lay, 1), trels, oid, sym_2),
-                || xa_xao_ae_provider_diag(sym_2, owner, ctx)
-            )
-        )
+        let (lay, lc1) = xa_xao_ae_x64_layout_cached(oi, obj, lcache);
+        let derr = al_or(al_at(lay, 0), || xa_xao_ae_x64_direct(al_at(lay, 1), trels, oid, sym_2));
+        if al_truthy(&(derr)) {
+            (derr, lc1)
+        } else {
+            xa_xao_ae_provider_diag_cached(sym_2, owner, ctx, lc1)
+        }
     }
+}
+
+/// Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`.
+pub fn xa_xao_ae_provider_diag_cached(sym_2: String, owner: i64, ctx: Vec<Val>, lcache: HashMap<i64, Vec<Val>>) -> (Val, HashMap<i64, Vec<Val>>) {
+    let prov = xa_xao_ae_obj_at(al_at(ctx, 0), owner);
+    if prov.is_none() {
+        (concat("Link error: provider of guard-eliding worker alias ", concat(sym_2, " is not linked")), lcache)
+    } else if (!(al_truthy(&(al_at(ctx, 1))))) {
+        let (lay, lc1) = xa_xao_ae_x64_layout_cached(owner, prov, lcache);
+        if stringp(al_at(lay, 0)) {
+            (al_at(lay, 0), lc1)
+        } else if (xa_xao_ae_provider_desc(prov, sym_2)).is_none() {
+            (concat("Link error: stale abi-entry for ", concat(sym_2, concat("; rebuild ", concat((al_at(prov, 0)).to_string(), " importers (provider has no abi-desc)")))), lc1)
+        } else {
+            (None, lc1)
+        }
+    } else if (xa_xao_ae_provider_desc(prov, sym_2)).is_none() {
+        (concat("Link error: stale abi-entry for ", concat(sym_2, concat("; rebuild ", concat((al_at(prov, 0)).to_string(), " importers (provider has no abi-desc)")))), lcache)
+    } else {
+        (None, lcache)
+    }
+}
+
+/// Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+/// `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+/// the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+pub fn xa_xao_ae_rel_diag(sym_2: String, oi: i64, obj: Vec<Val>, ctx: Vec<Val>) -> Val {
+    let (err, _lc) = xa_xao_ae_rel_diag_cached(sym_2, oi, obj, ctx, HashMap::new());
+    err
 }
 
 /// Diagnostic (or nil) for the provider object of worker alias `sym` (index `owner` of the link's objects): on x86-64
 /// its own text must decode with the alias on a boundary (xa-xao-ae-x64-layout covers every global definition), and
 /// it must carry the emitter descriptor of the alias.
 pub fn xa_xao_ae_provider_diag(sym_2: String, owner: i64, ctx: Vec<Val>) -> Val {
-    let prov = xa_xao_ae_obj_at(al_at(ctx, 0), owner);
-    if prov.is_none() {
-        concat("Link error: provider of guard-eliding worker alias ", concat(sym_2, " is not linked"))
-    } else if ((!(al_truthy(&(al_at(ctx, 1))))) && stringp(al_at(xa_xao_ae_x64_layout(prov), 0))) {
-        al_at(xa_xao_ae_x64_layout(prov), 0)
-    } else if (xa_xao_ae_provider_desc(prov, sym_2)).is_none() {
-        concat("Link error: stale abi-entry for ", concat(sym_2, concat("; rebuild ", concat((al_at(prov, 0)).to_string(), " importers (provider has no abi-desc)"))))
-    } else {
-        None
-    }
+    let (err, _lc) = xa_xao_ae_provider_diag_cached(sym_2, owner, ctx, HashMap::new());
+    err
 }
 
 /// Linked object with index `oi` among `iobjs`, else nil.
@@ -1018,36 +1048,37 @@ pub fn xa_xao_abi_entry_owners(iobjs: Vec<XalIdxobjpair>, owners: XalIntmap) -> 
     }
 }
 
-/// First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
-/// worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
-pub fn xa_xao_abi_entry_obj_rels(rbin: String, pos: i64, n: i64, oi: i64, obj: Vec<Val>, ctx: Vec<Val>) -> Val {
+/// First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias.
+pub fn xa_xao_abi_entry_obj_rels(rbin: String, pos: i64, n: i64, oi: i64, obj: Vec<Val>, ctx: Vec<Val>, lcache: HashMap<i64, Vec<Val>>) -> (Val, HashMap<i64, Vec<Val>>) {
     if (pos >= n) {
-        None
+        (None, lcache)
     } else {
         let (sym_2, npos) = xal_read_str_at(rbin, pos);
-        if (al_truthy(&(string_eq_at(sym_2, 0, "__air_w_"))) &&
-            (!(al_truthy(&(xa_xao_abi_entry_rel_ok_p(sym_2, oi, obj, al_at(ctx, 0), al_at(ctx, 1), al_at(ctx, 2))))))) {
-            al_or(
-                xa_xao_ae_rel_diag(sym_2, oi, obj, ctx),
-                || concat("Link error: relocation against guard-eliding worker alias ", sym_2, " in ", (al_at(obj, 0)).to_string(), " is not a checked direct call")
-            )
+        if al_truthy(&(string_eq_at(sym_2, 0, "__air_w_"))) {
+            let (err, lc1) = xa_xao_ae_rel_diag_cached(sym_2, oi, obj, ctx, lcache);
+            if al_truthy(&(err)) {
+                (err, lc1)
+            } else {
+                xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx, lc1)
+            }
         } else {
-            xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx)
+            xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx, lcache)
         }
     }
 }
 
 /// First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
-pub fn xa_xao_abi_entry_rels_loop(xs: Vec<XalIdxobjpair>, ctx: Vec<Val>) -> Val {
+pub fn xa_xao_abi_entry_rels_loop(xs: Vec<XalIdxobjpair>, ctx: Vec<Val>, lcache: HashMap<i64, Vec<Val>>) -> Val {
     if xs.is_none() {
         None
     } else {
+        let oi = head(head(xs));
         let obj = tail(head(xs));
-        let err = xa_xao_abi_entry_obj_rels(al_at(obj, 13), 0, (al_at(obj, 13)).len(), head(head(xs)), obj, ctx);
+        let (err, lc1) = xa_xao_abi_entry_obj_rels(al_at(obj, 13), 0, (al_at(obj, 13)).len(), oi, obj, ctx, lcache);
         if al_truthy(&(err)) {
             err
         } else {
-            xa_xao_abi_entry_rels_loop(tail(xs), ctx)
+            xa_xao_abi_entry_rels_loop(tail(xs), ctx, lc1)
         }
     }
 }
@@ -1059,7 +1090,7 @@ pub fn xa_xao_abi_entry_verify_links(iobjs: Vec<XalIdxobjpair>, is_a64: bool) ->
     if al_truthy(&(al_at(ow, 1))) {
         al_at(ow, 1)
     } else {
-        xa_xao_abi_entry_rels_loop(iobjs, vec![iobjs, is_a64, al_at(ow, 0)])
+        xa_xao_abi_entry_rels_loop(iobjs, vec![iobjs, is_a64, al_at(ow, 0)], HashMap::new())
     }
 }
 

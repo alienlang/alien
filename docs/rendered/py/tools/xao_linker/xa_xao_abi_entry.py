@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 53 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -610,10 +610,16 @@ def xa_xao_ae_a64_direct(tx: str, raws: list[Any], oid: str, sym_2: str) -> Any:
 def xa_xao_ae_provider_desc(prov: list[Any], sym_2: str) -> Any:
     return None
 
-# Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
-# `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
-# the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
-def xa_xao_ae_rel_diag(sym_2: str, oi: int, obj: list[Any], ctx: list[Any]) -> Any:
+# Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index.
+def xa_xao_ae_x64_layout_cached(oi: int, obj: list[Any], lcache: dict[int, list[Any]]) -> tuple[list[Any], dict[int, list[Any]]]:
+    if (oi in lcache):
+        return (lcache.get(oi), lcache)
+    else:
+        lay = xa_xao_ae_x64_layout(obj)
+        return (lay, map_put(lcache, oi, lay))
+
+# Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`).
+def xa_xao_ae_rel_diag_cached(sym_2: str, oi: int, obj: list[Any], ctx: list[Any], lcache: dict[int, list[Any]]) -> tuple[Any, dict[int, list[Any]]]:
     k = xa_xao_ae_sym_idx(al_at(obj, 13), 0, al_len(al_at(obj, 13)), 0, sym_2)
     trels = (None if (k < 0) else xa_xao_ae_rels_to(al_at(obj, 11), 0, k, None))
     crels = (None if (k < 0) else xa_xao_ae_rels_to(al_at(obj, 12), 0, k, None))
@@ -621,39 +627,56 @@ def xa_xao_ae_rel_diag(sym_2: str, oi: int, obj: list[Any], ctx: list[Any]) -> A
     oid = str(al_at(obj, 0))
     is_a64 = al_at(ctx, 1)
     if pairp(crels):
-        return ("Link error: data relocation against guard-eliding worker alias " + (sym_2 + (" in " + oid)))
+        return (("Link error: data relocation against guard-eliding worker alias " + (sym_2 + (" in " + oid))), lcache)
     elif (owner is None):
-        return ("Link error: guard-eliding worker alias " + (sym_2 + " has no defining object"))
+        return (("Link error: guard-eliding worker alias " + (sym_2 + " has no defining object")), lcache)
     elif al_num_eq(owner, oi):
-        return ("Link error: object " + (oid + (" references its own worker alias " + sym_2)))
+        return (("Link error: object " + (oid + (" references its own worker alias " + sym_2))), lcache)
     elif al_truthy(is_a64):
-        return al_or(
-            xa_xao_ae_a64_direct(al_at(obj, 3), trels, oid, sym_2),
-            lambda: xa_xao_ae_provider_diag(sym_2, owner, ctx)
-        )
+        derr = xa_xao_ae_a64_direct(al_at(obj, 3), trels, oid, sym_2)
+        if al_truthy(derr):
+            return (derr, lcache)
+        else:
+            return xa_xao_ae_provider_diag_cached(sym_2, owner, ctx, lcache)
     else:
-        lay = xa_xao_ae_x64_layout(obj)
-        return al_or(
-            al_at(lay, 0),
-            lambda: al_or(
-                xa_xao_ae_x64_direct(al_at(lay, 1), trels, oid, sym_2),
-                lambda: xa_xao_ae_provider_diag(sym_2, owner, ctx)
-            )
-        )
+        lay, lc1 = xa_xao_ae_x64_layout_cached(oi, obj, lcache)
+        derr = al_or(al_at(lay, 0), lambda: xa_xao_ae_x64_direct(al_at(lay, 1), trels, oid, sym_2))
+        if al_truthy(derr):
+            return (derr, lc1)
+        else:
+            return xa_xao_ae_provider_diag_cached(sym_2, owner, ctx, lc1)
+
+# Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`.
+def xa_xao_ae_provider_diag_cached(sym_2: str, owner: int, ctx: list[Any], lcache: dict[int, list[Any]]) -> tuple[Any, dict[int, list[Any]]]:
+    prov = xa_xao_ae_obj_at(al_at(ctx, 0), owner)
+    if (prov is None):
+        return (("Link error: provider of guard-eliding worker alias " + (sym_2 + " is not linked")), lcache)
+    elif (not al_truthy(al_at(ctx, 1))):
+        lay, lc1 = xa_xao_ae_x64_layout_cached(owner, prov, lcache)
+        if stringp(al_at(lay, 0)):
+            return (al_at(lay, 0), lc1)
+        elif (xa_xao_ae_provider_desc(prov, sym_2) is None):
+            return (("Link error: stale abi-entry for " + (sym_2 + ("; rebuild " + (str(al_at(prov, 0)) + " importers (provider has no abi-desc)")))), lc1)
+        else:
+            return (None, lc1)
+    elif (xa_xao_ae_provider_desc(prov, sym_2) is None):
+        return (("Link error: stale abi-entry for " + (sym_2 + ("; rebuild " + (str(al_at(prov, 0)) + " importers (provider has no abi-desc)")))), lcache)
+    else:
+        return (None, lcache)
+
+# Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+# `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+# the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+def xa_xao_ae_rel_diag(sym_2: str, oi: int, obj: list[Any], ctx: list[Any]) -> Any:
+    err, _lc = xa_xao_ae_rel_diag_cached(sym_2, oi, obj, ctx, {})
+    return err
 
 # Diagnostic (or nil) for the provider object of worker alias `sym` (index `owner` of the link's objects): on x86-64
 # its own text must decode with the alias on a boundary (xa-xao-ae-x64-layout covers every global definition), and
 # it must carry the emitter descriptor of the alias.
 def xa_xao_ae_provider_diag(sym_2: str, owner: int, ctx: list[Any]) -> Any:
-    prov = xa_xao_ae_obj_at(al_at(ctx, 0), owner)
-    if (prov is None):
-        return ("Link error: provider of guard-eliding worker alias " + (sym_2 + " is not linked"))
-    elif ((not al_truthy(al_at(ctx, 1))) and stringp(al_at(xa_xao_ae_x64_layout(prov), 0))):
-        return al_at(xa_xao_ae_x64_layout(prov), 0)
-    elif (xa_xao_ae_provider_desc(prov, sym_2) is None):
-        return ("Link error: stale abi-entry for " + (sym_2 + ("; rebuild " + (str(al_at(prov, 0)) + " importers (provider has no abi-desc)"))))
-    else:
-        return None
+    err, _lc = xa_xao_ae_provider_diag_cached(sym_2, owner, ctx, {})
+    return err
 
 # Linked object with index `oi` among `iobjs`, else nil.
 def xa_xao_ae_obj_at(iobjs: list[XalIdxobjpair], oi: int) -> Any:
@@ -978,33 +1001,33 @@ def xa_xao_abi_entry_owners(iobjs: list[XalIdxobjpair], owners: XalIntmap) -> li
             else:
                 return xa_xao_abi_entry_owners(tail(iobjs), al_at(r2, 0))
 
-# First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
-# worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
-def xa_xao_abi_entry_obj_rels(rbin: str, pos: int, n: int, oi: int, obj: list[Any], ctx: list[Any]) -> Any:
+# First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias.
+def xa_xao_abi_entry_obj_rels(rbin: str, pos: int, n: int, oi: int, obj: list[Any], ctx: list[Any], lcache: dict[int, list[Any]]) -> tuple[Any, dict[int, list[Any]]]:
     if (pos >= n):
-        return None
+        return (None, lcache)
     else:
         sym_2, npos = xal_read_str_at(rbin, pos)
-        if (al_truthy(string_eq_at(sym_2, 0, "__air_w_")) and
-            (not al_truthy(xa_xao_abi_entry_rel_ok_p(sym_2, oi, obj, al_at(ctx, 0), al_at(ctx, 1), al_at(ctx, 2))))):
-            return al_or(
-                xa_xao_ae_rel_diag(sym_2, oi, obj, ctx),
-                lambda: ("Link error: relocation against guard-eliding worker alias " + sym_2 + " in " + str(al_at(obj, 0)) + " is not a checked direct call")
-            )
+        if al_truthy(string_eq_at(sym_2, 0, "__air_w_")):
+            err, lc1 = xa_xao_ae_rel_diag_cached(sym_2, oi, obj, ctx, lcache)
+            if al_truthy(err):
+                return (err, lc1)
+            else:
+                return xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx, lc1)
         else:
-            return xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx)
+            return xa_xao_abi_entry_obj_rels(rbin, npos, n, oi, obj, ctx, lcache)
 
 # First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
-def xa_xao_abi_entry_rels_loop(xs: list[XalIdxobjpair], ctx: list[Any]) -> Any:
+def xa_xao_abi_entry_rels_loop(xs: list[XalIdxobjpair], ctx: list[Any], lcache: dict[int, list[Any]]) -> Any:
     if (xs is None):
         return None
     else:
+        oi = head(head(xs))
         obj = tail(head(xs))
-        err = xa_xao_abi_entry_obj_rels(al_at(obj, 13), 0, al_len(al_at(obj, 13)), head(head(xs)), obj, ctx)
+        err, lc1 = xa_xao_abi_entry_obj_rels(al_at(obj, 13), 0, al_len(al_at(obj, 13)), oi, obj, ctx, lcache)
         if al_truthy(err):
             return err
         else:
-            return xa_xao_abi_entry_rels_loop(tail(xs), ctx)
+            return xa_xao_abi_entry_rels_loop(tail(xs), ctx, lc1)
 
 # Full `abi-entry` link check over every linked object `iobjs` for the target `is-a64`: pin each worker alias to one
 # defining object, then check every relocation against one; returns the first diagnostic or nil.
@@ -1013,5 +1036,5 @@ def xa_xao_abi_entry_verify_links(iobjs: list[XalIdxobjpair], is_a64: bool) -> A
     if al_truthy(al_at(ow, 1)):
         return al_at(ow, 1)
     else:
-        return xa_xao_abi_entry_rels_loop(iobjs, [iobjs, is_a64, al_at(ow, 0)])
+        return xa_xao_abi_entry_rels_loop(iobjs, [iobjs, is_a64, al_at(ow, 0)], {})
 

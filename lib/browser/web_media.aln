@@ -1,5 +1,6 @@
-;;; lib/browser/web_media.aln -- Pure media, subresource, SVG serialization, form GET encoding, and
-;;; clipped RGBA bitmap blitting helpers for AlienBrowser V9.
+;;; lib/browser/web_media.aln -- Pure media facade for AlienBrowser: re-exports all codec-free
+;;; helpers from `browser.web_media_core` and provides bounded PNG/JPEG/GIF/WebP/BMP/SVG and
+;;; `data:image/*` decoders plus zero-JSON packed `[w:u32][h:u32][rgba...]` encoding for Wasm32.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_media
@@ -7,8 +8,10 @@
           web-extract-audio-subresources
           web-subresources-json
           web-scan-subresources-json
+          web-collect-inline-media-json
           web-decode-image-entry
           web-decode-data-uri-image
+          web-decode-image-packed
           web-serialize-svg-node
           web-serialize-h5-svg
           web-encode-form-get-url
@@ -17,7 +20,6 @@
           web-json-escape)
 
   (import result :as res)
-  (import browser.verify_sec :as vs)
   (import html5 :as h5)
   (import raster :as r)
   (import image :as img)
@@ -29,12 +31,60 @@
   (import bmp :as bmp)
   (import svg :as svg)
   (import browser.limits :as lim)
-  (import browser.sec_url :as u)
   (import browser.sec_validate :as sv)
   (import browser.paint :as pt)
-  (import browser.paint_fx :as pfx)
-  (import browser.layout :as lay)
   (import browser.legacy_html :as lh)
+  (import browser.web_media_core :as wmc)
+
+  ;; --- Codec-free facade re-exports from browser.web_media_core ---
+
+  ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
+  (def web-json-escape ((s str)) -> str (wmc/web-json-escape s))
+
+  ;; Extract audited, deduplicated stylesheet URLs (<= 8) and image URLs (<= 24) from raw HTML.
+  (def web-extract-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> (pair (list str) (list str))
+    (wmc/web-extract-subresources base-url raw-html max-css max-imgs))
+
+  ;; Extract audited, deduplicated `<audio src=...>` and `<source src=...>` URLs (<= 16, mixed-content checked).
+  (def web-extract-audio-subresources ((base-url str) (raw-html str) (max-aud i64)) -> (list str)
+    (wmc/web-extract-audio-subresources base-url raw-html max-aud))
+
+  ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
+  (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
+    (wmc/web-subresources-json base-url raw-html max-css max-imgs))
+
+  ;; Serialize all V10 subresources to JSON `{"styles":[...],"images":[...],"audios":[...]}` (mixed-content checked).
+  (def web-scan-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
+    (wmc/web-scan-subresources-json base-url raw-html max-css max-imgs max-aud))
+
+  ;; Extract inline `data:image/*` img srcs and `<svg>...</svg>` elements as compact JSON for lazy media decoding.
+  (def web-collect-inline-media-json ((html str) (max-items i64)) -> str
+    (wmc/web-collect-inline-media-json html max-items))
+
+  ;; Serialize an inline `<svg>` LegacyNode subtree to clean XML (returns "" if empty or over max-bytes).
+  (def web-serialize-svg-node ((nd lh/LegacyNode) (max-bytes i64)) -> str
+    (wmc/web-serialize-svg-node nd max-bytes))
+
+  ;; Serialize an inline `<svg>` node directly from an html5 HtmlDoc arena to clean XML.
+  (def web-serialize-h5-svg ((doc h5/HtmlDoc) (nid i64) (max-bytes i64)) -> str
+    (wmc/web-serialize-h5-svg doc nid max-bytes))
+
+  ;; Resolve form action against base-url and encode GET parameters with Lean-verified length/scheme checks.
+  (def web-encode-form-get-url ((base-url str) (action str) (vals (map str str))
+                                (submit-name str) (submit-val str)) -> str
+    (wmc/web-encode-form-get-url base-url action vals submit-name submit-val))
+
+  ;; Blit a BitmapAsset into `[x0, x0+rw) x [y0, y0+rh)` clipped to `[0, w) x [0, h)`.
+  (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                                (bm pt/BitmapAsset)) -> !u8-vec
+    (wmc/web-blit-image-clipped! buf w h x0 y0 rw rh bm))
+
+  ;; Blit a BitmapAsset with opacity (0..255), rounded-corner clipping, and viewport/container clip.
+  (def web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                               (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
+    (wmc/web-blit-image-styled! buf w h x0 y0 rw rh bm op rad0 clip))
+
+  ;; --- Safe image & data: URI decoding ---
 
   ;; Clamp integer v into [lo, hi].
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
@@ -57,10 +107,6 @@
     (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
       (if (fx>= a b) "" (sub s a b))))
 
-  ;; Uppercase hex ASCII byte for nibble 0..15.
-  (def- hex-hi ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
-
   ;; Decode a single ASCII hex digit to 0..15, or -1 if invalid.
   (def- hex-val ((b i64)) -> i64
     (cond
@@ -68,288 +114,6 @@
       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
       ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
       (t -1)))
-
-  ;; Push a JSON-escaped byte sequence for s[i, n) into sb.
-  (def- json-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((fx= b 92) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((fx= b 8) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
-          ((fx= b 12) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
-          ((fx= b 10) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
-          ((fx= b 13) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
-          ((fx= b 9) (json-esc-go s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
-          ((fx< b 32)
-           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
-                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-hi (fxand (fxshr b 4) 15))))
-                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-hi (fxand b 15)))))
-             (json-esc-go s (fx+ i 1) n s3)))
-          (t (json-esc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-  ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
-  (def web-json-escape ((s str)) -> str
-    (json-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
-
-  ;; Push a JSON array of escaped strings into sb.
-  (def- json-str-list-go ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
-    (if (null xs)
-      sb
-      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 34))
-             ((s3 !strbuf) (strbuf-push-str! s2 (web-json-escape (car xs))))
-             ((s4 !strbuf) (strbuf-push-byte! s3 34)))
-        (json-str-list-go (cdr xs) nil s4))))
-
-  ;; --- URL auditing & resolution (http/https only, SSRF/private IPs blocked) ---
-
-  ;; Hardened URL policy allowing public http/https and blocking loopback/private SSRF and data: schemes.
-  (def- media-url-policy () -> u/UrlPolicy
-    (u/make-urlpolicy t nil nil 524288))
-
-  ;; Parse base-url under media-url-policy, returning nil on invalid/blocked base URLs.
-  (def- parse-base-url ((base-url str)) -> (? u/SafeUrl)
-    (let ((b (trim base-url)))
-      (if (fx= (len b) 0)
-        nil
-        (match (u/sec-url-parse b (media-url-policy))
-          ((res/Ok su) su)
-          ((res/Err _) nil)))))
-
-  ;; True when raw starts with a non-network or active scheme (data:, javascript:, vbscript:, file:, mailto:).
-  (def- skip-scheme? ((raw str)) -> bool
-    (let* ((n (len raw))
-           (p (bytes-ascii-downcase (sub raw 0 (if (fx< n 12) n 12)))))
-      (or (and (fx>= (len p) 5) (equal (sub p 0 5) "data:"))
-          (and (fx>= (len p) 5) (equal (sub p 0 5) "file:"))
-          (and (fx>= (len p) 7) (equal (sub p 0 7) "mailto:"))
-          (and (fx>= (len p) 9) (equal (sub p 0 9) "vbscript:"))
-          (and (fx>= (len p) 11) (equal (sub p 0 11) "javascript:")))))
-
-  ;; Resolve raw against optional base SafeUrl and audit under sec_url (http/https public hosts only,
-  ;; enforcing mixed-content protection via `sec-url-check-subresource` whenever base is https://).
-  (def- audit-http-url ((base (? u/SafeUrl)) (raw0 str)) -> str
-    (let ((raw (trim raw0)))
-      (cond
-        ((or (fx= (len raw) 0) (skip-scheme? raw)) "")
-        (t
-         (let ((pol (media-url-policy)))
-           (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
-             ((res/Err _) "")
-             ((res/Ok su)
-               (let ((sc (u/safeurl-scheme su)))
-                 (cond
-                   ((not (or (equal sc "https") (equal sc "http"))) "")
-                   ((null base) (u/safeurl-canonical su))
-                   (t
-                    (match (u/sec-url-check-subresource (u/safeurl-origin base) su pol)
-                      ((res/Ok _) (u/safeurl-canonical su))
-                      ((res/Err _) ""))))))))))))
-
-  ;; Decode basic `&amp;` entity in HTML attribute URLs.
-  (def- unescape-amp-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (cond
-      ((fx>= i n) (strbuf-to-str sb))
-      ((and (fx= (byte s i) 38) (fx<= (fx+ i 5) n)
-            (equal (bytes-ascii-downcase (sub s i (fx+ i 5))) "&amp;"))
-       (unescape-amp-go s (fx+ i 5) n (strbuf-push-byte! sb 38)))
-      (t (unescape-amp-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
-
-  ;; Unescape `&amp;` in an HTML attribute string without allocating when absent.
-  (def- unescape-amp ((s str)) -> str
-    (if (fx< (bytes-find-byte s 0 38) 0) s (unescape-amp-go s 0 (len s) (strbuf-new (len s)))))
-
-  ;; --- Forgiving HTML subresource extractor (<link rel="stylesheet"> and <img>) ---
-
-  ;; True when byte b can appear inside an HTML tag or attribute name.
-  (def- name-char? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95) (fx= b 58)))
-
-  ;; Scan end index of an HTML name starting at i.
-  (def- scan-name-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (name-char? (byte s i))) (scan-name-end s (fx+ i 1) n) i))
-
-  ;; Scan end index of an unquoted attribute value starting at i.
-  (def- scan-unquoted-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (or (ws? b) (fx= b 62) (fx= b 47)) i (scan-unquoted-end s (fx+ i 1) n)))))
-
-  ;; Parse HTML attributes from s[i, n) up to `>`, returning (attrs-map . next-index).
-  (def- parse-tag-attrs ((s str) (i i64) (n i64) (acc (map str str))) -> (pair (map str str) i64)
-    (let ((j (skip-ws s i n)))
-      (cond
-        ((fx>= j n) (cons acc n))
-        ((fx= (byte s j) 62) (cons acc (fx+ j 1)))
-        ((fx= (byte s j) 47) (parse-tag-attrs s (fx+ j 1) n acc))
-        (t
-         (let ((ne (scan-name-end s j n)))
-           (if (fx= ne j)
-             (parse-tag-attrs s (fx+ j 1) n acc)
-             (let* ((k (bytes-ascii-downcase (sub s j ne)))
-                    (eqp (skip-ws s ne n)))
-               (if (and (fx< eqp n) (fx= (byte s eqp) 61))
-                 (let ((vs (skip-ws s (fx+ eqp 1) n)))
-                   (if (fx>= vs n)
-                     (cons (put acc k "") n)
-                     (let ((q (byte s vs)))
-                       (if (or (fx= q 34) (fx= q 39))
-                         (let* ((q2 (bytes-find-byte s (fx+ vs 1) q))
-                                (ve (if (fx< q2 0) n q2))
-                                (nxt (if (fx< q2 0) n (fx+ q2 1))))
-                           (parse-tag-attrs s nxt n (if (has acc k) acc (put acc k (sub s (fx+ vs 1) ve)))))
-                         (let ((ve (scan-unquoted-end s vs n)))
-                           (parse-tag-attrs s ve n (if (has acc k) acc (put acc k (sub s vs ve)))))))))
-                 (parse-tag-attrs s eqp n (if (has acc k) acc (put acc k "")))))))))))
-
-  ;; Scan rel tokens: true iff "stylesheet" is present and "alternate" is absent (case-insensitive).
-  (def- rel-scan ((rel str) (i i64) (n i64) (has-ss bool) (has-alt bool)) -> bool
-    (let ((a (skip-ws rel i n)))
-      (if (fx>= a n)
-        (and has-ss (not has-alt))
-        (let* ((e (scan-unquoted-end rel a n))
-               (tok (bytes-ascii-downcase (sub rel a e))))
-          (rel-scan rel e n (or has-ss (equal tok "stylesheet")) (or has-alt (equal tok "alternate")))))))
-
-  ;; True when whitespace-separated rel value contains active "stylesheet" (excluding "alternate").
-  (def- rel-has-stylesheet? ((rel str) (i i64) (n i64)) -> bool (rel-scan rel i n nil nil))
-
-  ;; Find case-insensitive closing tag `</script` or `</style` starting at i, returning index after `>`.
-  (def- skip-raw-end ((s str) (i i64) (n i64) (close-pat str) (plen i64)) -> i64
-    (let ((p (bytes-find-byte s i 60)))
-      (cond
-        ((fx< p 0) n)
-        ((and (fx<= (fx+ p plen) n) (equal (bytes-ascii-downcase (sub s p (fx+ p plen))) close-pat))
-         (let ((gt (bytes-find-byte s (fx+ p plen) 62)))
-           (if (fx< gt 0) n (fx+ gt 1))))
-        (t (skip-raw-end s (fx+ p 1) n close-pat plen)))))
-
-  ;; Accumulator for subresource extraction: stylesheets, images, audios, dedup maps, and counts.
-  (struct SubAcc
-    (css (list str)) (ncss i64) (seen-css (map str bool))
-    (imgs (list str)) (nimg i64) (seen-img (map str bool))
-    (auds (list str)) (naud i64) (seen-aud (map str bool)))
-
-  ;; Scan raw HTML s[i, n) for stylesheet links, image srcs, and audio/source srcs up to caps.
-  (def- scan-subres ((s str) (i i64) (n i64) (base (? u/SafeUrl)) (max-css i64) (max-imgs i64) (max-aud i64) (acc SubAcc)) -> SubAcc
-    (if (or (fx>= i n) (and (fx>= (subacc-ncss acc) max-css) (fx>= (subacc-nimg acc) max-imgs) (fx>= (subacc-naud acc) max-aud)))
-      acc
-      (let ((lt (bytes-find-byte s i 60)))
-        (cond
-          ((fx< lt 0) acc)
-          ((and (fx<= (fx+ lt 4) n) (equal (sub s lt (fx+ lt 4)) "<!--"))
-           (let ((ce (string-find s "-->" (fx+ lt 4))))
-             (scan-subres s (if (fx< ce 0) n (fx+ ce 3)) n base max-css max-imgs max-aud acc)))
-          ((fx>= (fx+ lt 1) n) acc)
-          (t
-           (let* ((t0 (fx+ lt 1))
-                  (te (scan-name-end s t0 n))
-                  (tg (if (fx> te t0) (bytes-ascii-downcase (sub s t0 te)) "")))
-             (cond
-               ((equal tg "script")
-                (scan-subres s (skip-raw-end s te n "</script" 8) n base max-css max-imgs max-aud acc))
-               ((equal tg "style")
-                (scan-subres s (skip-raw-end s te n "</style" 7) n base max-css max-imgs max-aud acc))
-               ((equal tg "textarea")
-                (scan-subres s (skip-raw-end s te n "</textarea" 10) n base max-css max-imgs max-aud acc))
-               ((equal tg "title")
-                (scan-subres s (skip-raw-end s te n "</title" 7) n base max-css max-imgs max-aud acc))
-               ((equal tg "xmp")
-                (scan-subres s (skip-raw-end s te n "</xmp" 5) n base max-css max-imgs max-aud acc))
-               ((equal tg "noscript")
-                (scan-subres s (skip-raw-end s te n "</noscript" 10) n base max-css max-imgs max-aud acc))
-               ((and (equal tg "link") (fx< (subacc-ncss acc) max-css))
-                (let* ((pr (parse-tag-attrs s te n (map)))
-                       (attrs (car pr)) (nxt (cdr pr))
-                       (rel (get-or attrs "rel" ""))
-                       (href (unescape-amp (get-or attrs "href" "")))
-                       (url (if (and (rel-has-stylesheet? rel 0 (len rel)) (fx> (len href) 0))
-                              (audit-http-url base href)
-                              ""))
-                       (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-css acc) url)))
-                               (make-subacc (cons url (subacc-css acc)) (fx+ (subacc-ncss acc) 1)
-                                            (put (subacc-seen-css acc) url t)
-                                            (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc)
-                                            (subacc-auds acc) (subacc-naud acc) (subacc-seen-aud acc))
-                               acc)))
-                  (scan-subres s nxt n base max-css max-imgs max-aud acc1)))
-               ((and (equal tg "img") (fx< (subacc-nimg acc) max-imgs))
-                (let* ((pr (parse-tag-attrs s te n (map)))
-                       (attrs (car pr)) (nxt (cdr pr))
-                       (src (unescape-amp (get-or attrs "src" "")))
-                       (url (if (fx> (len src) 0) (audit-http-url base src) ""))
-                       (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-img acc) url)))
-                               (make-subacc (subacc-css acc) (subacc-ncss acc) (subacc-seen-css acc)
-                                            (cons url (subacc-imgs acc)) (fx+ (subacc-nimg acc) 1)
-                                            (put (subacc-seen-img acc) url t)
-                                            (subacc-auds acc) (subacc-naud acc) (subacc-seen-aud acc))
-                               acc)))
-                  (scan-subres s nxt n base max-css max-imgs max-aud acc1)))
-               ((and (or (equal tg "audio") (equal tg "source")) (fx< (subacc-naud acc) max-aud))
-                (let* ((pr (parse-tag-attrs s te n (map)))
-                       (attrs (car pr)) (nxt (cdr pr))
-                       (src (unescape-amp (get-or attrs "src" "")))
-                       (url (if (fx> (len src) 0) (audit-http-url base src) ""))
-                       (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-aud acc) url)))
-                               (make-subacc (subacc-css acc) (subacc-ncss acc) (subacc-seen-css acc)
-                                            (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc)
-                                            (cons url (subacc-auds acc)) (fx+ (subacc-naud acc) 1)
-                                            (put (subacc-seen-aud acc) url t))
-                               acc)))
-                  (scan-subres s nxt n base max-css max-imgs max-aud acc1)))
-               (t (scan-subres s (fx+ lt 1) n base max-css max-imgs max-aud acc)))))))))
-
-  ;; Extract audited, deduplicated stylesheet URLs (<= 8) and image URLs (<= 24) from raw HTML.
-  (def web-extract-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> (pair (list str) (list str))
-    (let* ((mc (clampi max-css 0 8))
-           (mi (clampi max-imgs 0 24))
-           (n (let ((l (len raw-html))) (if (fx> l 2097152) 2097152 l)))
-           (base (parse-base-url base-url))
-           (acc (scan-subres raw-html 0 n base mc mi 0 (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
-      (cons (reverse (subacc-css acc)) (reverse (subacc-imgs acc)))))
-
-  ;; Extract audited, deduplicated `<audio src=...>` and `<source src=...>` URLs (<= 16, mixed-content checked).
-  (def web-extract-audio-subresources ((base-url str) (raw-html str) (max-aud i64)) -> (list str)
-    (let* ((ma (clampi max-aud 0 16))
-           (n (let ((l (len raw-html))) (if (fx> l 2097152) 2097152 l)))
-           (base (parse-base-url base-url))
-           (acc (scan-subres raw-html 0 n base 0 0 ma (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
-      (reverse (subacc-auds acc))))
-
-  ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
-  (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
-    (let* ((pr (web-extract-subresources base-url raw-html max-css max-imgs))
-           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"stylesheets\":["))
-           ((s1 !strbuf) (json-str-list-go (car pr) t s0))
-           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
-           ((s3 !strbuf) (json-str-list-go (cdr pr) t s2))
-           ((s4 !strbuf) (strbuf-push-str! s3 "]}")))
-      (strbuf-to-str s4)))
-
-  ;; Serialize all V10 subresources to JSON `{"styles":[...],"images":[...],"audios":[...]}` (mixed-content checked).
-  (def web-scan-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
-    (let* ((mc (clampi max-css 0 8))
-           (mi (clampi max-imgs 0 24))
-           (ma (clampi max-aud 0 16))
-           (n (let ((l (len raw-html))) (if (fx> l 2097152) 2097152 l)))
-           (base (parse-base-url base-url))
-           (acc (scan-subres raw-html 0 n base mc mi ma (make-subacc nil 0 (map) nil 0 (map) nil 0 (map))))
-           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"styles\":["))
-           ((s1 !strbuf) (json-str-list-go (reverse (subacc-css acc)) t s0))
-           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
-           ((s3 !strbuf) (json-str-list-go (reverse (subacc-imgs acc)) t s2))
-           ((s4 !strbuf) (strbuf-push-str! s3 "],\"audios\":["))
-           ((s5 !strbuf) (json-str-list-go (reverse (subacc-auds acc)) t s4))
-           ((s6 !strbuf) (strbuf-push-str! s5 "]}")))
-      (strbuf-to-str s6)))
-
-  ;; --- Safe image & data: URI decoding ---
 
   ;; Remove a single literal substring `pat` (case-insensitive match) from s into sb.
   (def- strip-pat-go ((s str) (lo str) (i i64) (n i64) (pat str) (pl i64) (sb !strbuf)) -> str
@@ -454,6 +218,29 @@
                           (pt/compositor-register-bitmap 0 "web" 0 bw bh (r/canvas-pixels cv) 0 l)))))))))
             (t (res/Err "ERR_DECODE: unsupported image format")))))))
 
+  ;; Pack a BitmapAsset into `[w:u32-le][h:u32-le][rgba...]` binary bytes for zero-JSON Wasm32 transfer.
+  (def- pack-bitmap-rgba ((bm pt/BitmapAsset)) -> str
+    (let* ((bw (pt/bitmapasset-w bm))
+           (bh (pt/bitmapasset-h bm))
+           (rgba (pt/bitmapasset-rgba bm))
+           (need (fxshl (fx* bw bh) 2))
+           ((s0 !strbuf) (strbuf-new 8))
+           ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
+           ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
+           ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
+           ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
+           ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
+      (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))
+
+  ;; Decode PNG/JPEG/GIF/WebP/BMP/SVG bytes into packed `[w:u32-le][h:u32-le][rgba...]` bytes for zero-JSON Wasm32 transfer.
+  (def web-decode-image-packed ((raw str) (max-dim i64) (lims lim/BrowserLimits)) -> (res/Result str str)
+    (match (web-decode-image-entry raw max-dim lims)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bm) (res/Ok (pack-bitmap-rgba bm)))))
+
   ;; Map a base64 alphabet byte to 0..63, -2 for '=', -3 for ASCII whitespace, or -1 for invalid.
   (def- b64-val ((b i64)) -> i64
     (cond
@@ -527,7 +314,8 @@
   (def web-decode-data-uri-image ((uri0 str) (limits lim/BrowserLimits)) -> (res/Result pt/BitmapAsset str)
     (let* ((uri (trim uri0)) (n (len uri)))
       (cond
-        ((fx> n (let ((lc (lim/browserlimits-max-data-image-bytes (lim/browser-clamp-limits limits)))) (if (fx< lc 524288) lc 524288))) (res/Err "ERR_LIMIT: data URI exceeds 512 KiB"))
+        ((fx> n (let ((lc (lim/browserlimits-max-data-image-bytes (lim/browser-clamp-limits limits)))) (if (fx< lc 524288) lc 524288)))
+         (res/Err "ERR_LIMIT: data URI exceeds 512 KiB"))
         ((or (fx< n 10) (not (equal (bytes-ascii-downcase (sub uri 0 5)) "data:")))
          (res/Err "ERR_DATA_URI: missing data: prefix"))
         (t
@@ -552,326 +340,4 @@
                       (equal hdr "image/svg+xml;utf8"))
                   (let ((raw (pct-decode-go body 0 (len body) (strbuf-new (len body)))))
                     (web-decode-image-entry raw 4096 limits)))
-                 (t (res/Err (cat "ERR_DATA_URI: unsupported media header " hdr)))))))))))
-
-  ;; --- Inline <svg> XML serialization ---
-
-  ;; Push XML-escaped text (escapes &, <, >, and double quote when in-attr is true) into sb.
-  (def- xml-esc-go ((s str) (i i64) (n i64) (in-attr bool) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 38) (xml-esc-go s (fx+ i 1) n in-attr (strbuf-push-str! sb "&amp;")))
-          ((fx= b 60) (xml-esc-go s (fx+ i 1) n in-attr (strbuf-push-str! sb "&lt;")))
-          ((fx= b 62) (xml-esc-go s (fx+ i 1) n in-attr (strbuf-push-str! sb "&gt;")))
-          ((and in-attr (fx= b 34)) (xml-esc-go s (fx+ i 1) n in-attr (strbuf-push-str! sb "&quot;")))
-          (t (xml-esc-go s (fx+ i 1) n in-attr (strbuf-push-byte! sb b)))))))
-
-  ;; True when an SVG attribute name should be omitted (inline on* event handlers or W3C xmlns declarations).
-  (def- unsafe-svg-attr? ((k str)) -> bool
-    (let ((lo (bytes-ascii-downcase k)))
-      (or (and (fx>= (len lo) 2) (fx= (byte lo 0) 111) (fx= (byte lo 1) 110))
-          (equal lo "xmlns")
-          (equal lo "xmlns:xlink"))))
-
-  ;; True when an SVG child tag must be dropped for safety (script/foreignobject).
-  (def- unsafe-svg-tag? ((tg str)) -> bool
-    (let ((lo (bytes-ascii-downcase tg)))
-      (or (equal lo "script") (equal lo "foreignobject"))))
-
-  ;; Serialize LegacyNode attributes map into sb.
-  (def- ser-map-attrs ((attrs (map str str)) (ks (list str)) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (null ks) (fx>= (strbuf-len sb) cap))
-      sb
-      (let ((k (car ks)))
-        (if (unsafe-svg-attr? k)
-          (ser-map-attrs attrs (cdr ks) cap sb)
-          (let* (((s1 !strbuf) (strbuf-push-byte! sb 32))
-                 ((s2 !strbuf) (strbuf-push-str! s1 k))
-                 ((s3 !strbuf) (strbuf-push-str! s2 "=\""))
-                 (v (get attrs k))
-                 ((s4 !strbuf) (xml-esc-go v 0 (len v) t s3))
-                 ((s5 !strbuf) (strbuf-push-byte! s4 34)))
-            (ser-map-attrs attrs (cdr ks) cap s5))))))
-
-  ;; Serialize a LegacyNode subtree into sb with depth and byte caps.
-  (def- ser-legacy-go ((nd lh/LegacyNode) (depth i64) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (fx> depth 64) (fx>= (strbuf-len sb) cap))
-      sb
-      (let ((tg (lh/legacynode-tag nd)))
-        (cond
-          ((equal tg "#text")
-           (let ((t0 (lh/legacynode-text nd))) (xml-esc-go t0 0 (len t0) nil sb)))
-          ((unsafe-svg-tag? tg) sb)
-          (t
-           (let* ((attrs (lh/legacynode-attrs nd))
-                  (kids (lh/legacynode-children nd))
-                  ((s1 !strbuf) (strbuf-push-byte! sb 60))
-                  ((s2 !strbuf) (strbuf-push-str! s1 tg))
-                  ((s4 !strbuf) (ser-map-attrs attrs (map-keys attrs) cap s2)))
-             (if (null kids)
-               (strbuf-push-str! s4 "/>")
-               (let* (((s5 !strbuf) (strbuf-push-byte! s4 62))
-                      ((s6 !strbuf) (ser-legacy-kids kids (fx+ depth 1) cap s5))
-                      ((s7 !strbuf) (strbuf-push-str! s6 "</"))
-                      ((s8 !strbuf) (strbuf-push-str! s7 tg)))
-                 (strbuf-push-byte! s8 62)))))))))
-
-  ;; Serialize a list of LegacyNode children into sb.
-  (def- ser-legacy-kids ((ks (list lh/LegacyNode)) (depth i64) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (null ks) (fx>= (strbuf-len sb) cap))
-      sb
-      (ser-legacy-kids (cdr ks) depth cap (ser-legacy-go (car ks) depth cap sb))))
-
-  ;; Serialize an inline `<svg>` LegacyNode subtree to clean XML (returns "" if empty or over max-bytes).
-  (def web-serialize-svg-node ((nd lh/LegacyNode) (max-bytes i64)) -> str
-    (let ((cap (clampi max-bytes 0 262144)))
-      (if (fx<= cap 0)
-        ""
-        (let* (((sb !strbuf) (ser-legacy-go nd 0 cap (strbuf-new 256)))
-               (n (strbuf-len sb)))
-          (if (or (fx= n 0) (fx>= n cap)) "" (strbuf-to-str sb))))))
-
-  ;; Serialize an html5 attribute pair list into sb.
-  (def- ser-h5-attrs ((ps (list (pair str str))) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (null ps) (fx>= (strbuf-len sb) cap))
-      sb
-      (let* ((kv (car ps)) (k (car kv)) (v (cdr kv)))
-        (if (unsafe-svg-attr? k)
-          (ser-h5-attrs (cdr ps) cap sb)
-          (let* (((s1 !strbuf) (strbuf-push-byte! sb 32))
-                 ((s2 !strbuf) (strbuf-push-str! s1 k))
-                 ((s3 !strbuf) (strbuf-push-str! s2 "=\""))
-                 ((s4 !strbuf) (xml-esc-go v 0 (len v) t s3))
-                 ((s5 !strbuf) (strbuf-push-byte! s4 34)))
-            (ser-h5-attrs (cdr ps) cap s5))))))
-
-  ;; Serialize an html5 node subtree into sb (used when forgiving HTML parsing skipped walking SVG children).
-  (def- ser-h5-go ((doc h5/HtmlDoc) (nid i64) (depth i64) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (fx> depth 64) (fx>= (strbuf-len sb) cap))
-      sb
-      (let ((kd (h5/html-node-kind doc nid)))
-        (cond
-          ((eq kd 'text)
-           (let ((t0 (h5/html-text doc nid))) (xml-esc-go t0 0 (len t0) nil sb)))
-          ((eq kd 'element)
-           (let ((tg (h5/html-tag-name doc nid)))
-             (if (unsafe-svg-tag? tg)
-               sb
-               (let* ((attrs (h5/html-attrs doc nid))
-                      (kids (h5/html-children doc nid))
-                      ((s1 !strbuf) (strbuf-push-byte! sb 60))
-                      ((s2 !strbuf) (strbuf-push-str! s1 tg))
-                      ((s4 !strbuf) (ser-h5-attrs attrs cap s2)))
-                 (if (null kids)
-                   (strbuf-push-str! s4 "/>")
-                   (let* (((s5 !strbuf) (strbuf-push-byte! s4 62))
-                          ((s6 !strbuf) (ser-h5-kids doc kids (fx+ depth 1) cap s5))
-                          ((s7 !strbuf) (strbuf-push-str! s6 "</"))
-                          ((s8 !strbuf) (strbuf-push-str! s7 tg)))
-                     (strbuf-push-byte! s8 62)))))))
-          (t sb)))))
-
-  ;; Serialize a list of html5 child node IDs into sb.
-  (def- ser-h5-kids ((doc h5/HtmlDoc) (ks (list i64)) (depth i64) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (null ks) (fx>= (strbuf-len sb) cap))
-      sb
-      (ser-h5-kids doc (cdr ks) depth cap (ser-h5-go doc (car ks) depth cap sb))))
-
-  ;; Serialize an inline `<svg>` node directly from an html5 HtmlDoc arena to clean XML.
-  (def web-serialize-h5-svg ((doc h5/HtmlDoc) (nid i64) (max-bytes i64)) -> str
-    (let ((cap (clampi max-bytes 0 262144)))
-      (if (or (fx<= cap 0) (fx< nid 0))
-        ""
-        (let* (((sb !strbuf) (ser-h5-go doc nid 0 cap (strbuf-new 256)))
-               (n (strbuf-len sb)))
-          (if (or (fx= n 0) (fx>= n cap)) "" (strbuf-to-str sb))))))
-
-  ;; --- Form GET URL encoding ---
-
-  ;; True when byte b is RFC 3986 unreserved (A-Z, a-z, 0-9, '-', '_', '.', '~').
-  (def- unreserved? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 126)))
-
-  ;; Append `application/x-www-form-urlencoded` bytes for s[i, n) into sb (space -> '+', unreserved literal, else %XX).
-  (def- form-enc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 32) (form-enc-go s (fx+ i 1) n (strbuf-push-byte! sb 43)))
-          ((unreserved? b) (form-enc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))
-          (t
-           (let* (((s1 !strbuf) (strbuf-push-byte! sb 37))
-                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-hi (fxand (fxshr b 4) 15))))
-                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-hi (fxand b 15)))))
-             (form-enc-go s (fx+ i 1) n s3)))))))
-
-  ;; Append `k=v` form query pairs from map keys into sb.
-  (def- form-pairs-go ((vals (map str str)) (ks (list str)) (sb !strbuf)) -> !strbuf
-    (if (null ks)
-      sb
-      (let ((k (car ks)))
-        (if (fx= (len k) 0)
-          (form-pairs-go vals (cdr ks) sb)
-          (let* ((v (get vals k))
-                 ((s1 !strbuf) (if (fx= (strbuf-len sb) 0) sb (strbuf-push-byte! sb 38)))
-                 ((s2 !strbuf) (form-enc-go k 0 (len k) s1))
-                 ((s3 !strbuf) (strbuf-push-byte! s2 61))
-                 ((s4 !strbuf) (form-enc-go v 0 (len v) s3)))
-            (form-pairs-go vals (cdr ks) s4))))))
-
-  ;; Strip `#fragment` and existing `?query` suffix from a URL string (HTML5 GET form submission replaces query).
-  (def- strip-frag-query ((u0 str)) -> str
-    (let* ((h (bytes-find-byte u0 0 35))
-           (s1 (if (fx< h 0) u0 (sub u0 0 h)))
-           (q (bytes-find-byte s1 0 63)))
-      (if (fx< q 0) s1 (sub s1 0 q))))
-
-  ;; Scheme code for Lean-verified `vs/sec-form-url-ok` (HTTPS=1, HTTP=2, else 0).
-  (def- form-scheme-code ((u0 str)) -> i64
-    (cond
-      ((and (fx>= (len u0) 8) (equal (sub u0 0 8) "https://")) (vs/SCHEME-HTTPS))
-      ((and (fx>= (len u0) 7) (equal (sub u0 0 7) "http://")) (vs/SCHEME-HTTP))
-      (t (vs/SCHEME-UNKNOWN))))
-
-  ;; Resolve form action against base-url (blocking mixed-content HTTPS->HTTP downgrades & SSRF), replace any
-  ;; existing `?query`/`#fragment` with encoded GET parameters, and verify via Lean `vs/sec-form-url-ok` (<= 4096 B).
-  (def web-encode-form-get-url ((base-url str) (action str) (vals (map str str))
-                                (submit-name str) (submit-val str)) -> str
-    (let* ((base (parse-base-url base-url))
-           (act (trim action))
-           (target (if (fx= (len act) 0) (trim base-url) act))
-           (resolved (audit-http-url base target)))
-      (if (fx= (len resolved) 0)
-        ""
-        (let* ((clean (strip-frag-query resolved))
-               ((s1 !strbuf) (form-pairs-go vals (map-keys vals) (strbuf-new 128)))
-               ((s2 !strbuf) (if (fx= (len submit-name) 0)
-                               s1
-                               (let* (((sa !strbuf) (if (fx= (strbuf-len s1) 0) s1 (strbuf-push-byte! s1 38)))
-                                      ((sb !strbuf) (form-enc-go submit-name 0 (len submit-name) sa))
-                                      ((sc !strbuf) (strbuf-push-byte! sb 61)))
-                                 (form-enc-go submit-val 0 (len submit-val) sc))))
-               (qs (strbuf-to-str s2))
-               (full (if (fx= (len qs) 0) clean (cat clean "?" qs)))
-               (checked (if (fx= (vs/sec-form-url-ok (form-scheme-code full) (if (fx> (len full) 1000000000) 1000000000 (len full))) 1)
-                          (audit-http-url base full)
-                          "")))
-          checked))))
-
-  ;; --- Clipped RGBA bitmap blitter ---
-
-  ;; True when every pixel in RGBA u8-vec `src` (length >= nbytes) has alpha == 255.
-  (def- all-opaque-go ((src u8-vec) (off i64) (nbytes i64)) -> bool
-    (cond
-      ((fx>= off nbytes) t)
-      ((not (fx= (at src off) 255)) nil)
-      (t (all-opaque-go src (fx+ off 4) nbytes))))
-
-  ;; Blit a BitmapAsset into `[x0, x0+rw) x [y0, y0+rh)` clipped to `[0, w) x [0, h)`: uses single-call
-  ;; `u8-vec-blit-2d` fast path when 1:1 unscaled and fully opaque, else `pfx/blit-bitmap-raw!`.
-  (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
-                                (bm pt/BitmapAsset)) -> !u8-vec
-    (let* ((bw (pt/bitmapasset-w bm))
-           (bh (pt/bitmapasset-h bm))
-           (src (pt/bitmapasset-rgba bm))
-           (need (fxshl (fx* bw bh) 2)))
-      (if (or (fx<= w 0) (fx<= h 0) (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx<= bh 0)
-              (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) need))
-        buf
-        (let* ((cx0 (if (fx> x0 0) x0 0))
-               (cy0 (if (fx> y0 0) y0 0))
-               (cx1 (if (fx< (fx+ x0 rw) w) (fx+ x0 rw) w))
-               (cy1 (if (fx< (fx+ y0 rh) h) (fx+ y0 rh) h)))
-          (cond
-            ((or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf)
-            ((and (fx= rw bw) (fx= rh bh) (all-opaque-go src 3 need))
-             (let ((sx0 (fx- cx0 x0))
-                   (sy0 (fx- cy0 y0))
-                   (cw (fx- cx1 cx0))
-                   (ch (fx- cy1 cy0)))
-               (u8-vec-blit-2d buf (fxshl (fx+ (fx* cy0 w) cx0) 2) (fxshl w 2)
-                               src (fxshl (fx+ (fx* sy0 bw) sx0) 2) (fxshl bw 2)
-                               (fxshl cw 2) ch)))
-            (t
-             (pfx/blit-bitmap-raw! buf w h (r/make-cliprect 0 0 w h)
-                                   (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl rw 4) (fxshl rh 4))
-                                   src bw bh)))))))
-
-  ;; Integer square root (floor) for rounded-corner clipping.
-  (def- isqrt-go ((n i64) (x i64)) -> i64
-    (let ((y (fxshr (fx+ x (fx/ n x)) 1))) (if (fx>= y x) x (isqrt-go n y))))
-
-  ;; Integer square root for non-negative n.
-  (def- isqrt-u ((n i64)) -> i64
-    (if (fx<= n 0) 0 (isqrt-go n n)))
-
-  ;; Horizontal inset of row ry inside a rounded rect of height rh and radius rad.
-  (def- img-corner-inset ((ry i64) (rh i64) (rad i64)) -> i64
-    (if (fx<= rad 1)
-      0
-      (let ((dy (cond ((fx< ry rad) (fx- rad ry)) ((fx>= ry (fx- rh rad)) (fx+ (fx- ry (fx- rh rad)) 1)) (t 0))))
-        (if (fx= dy 0) 0 (fx- rad (isqrt-u (fx- (fx* rad rad) (fx* dy dy))))))))
-
-  ;; Blend one row of scaled/opacity-modulated RGBA pixels at destination y across [dx, dx1).
-  (def- blit-styled-row! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (bh i64) (x0 i64) (rw i64)
-                          (sy i64) (dy i64) (dx i64) (dx1 i64) (op i64)) -> !u8-vec
-    (if (fx>= dx dx1)
-      buf
-      (let* ((sx (clampi (fx/ (fx* (fx- dx x0) bw) rw) 0 (fx- bw 1)))
-             (soff (fxshl (fx+ (fx* sy bw) sx) 2))
-             (sa (at src (fx+ soff 3)))
-             (ea (if (fx>= op 255) sa (fx/ (fx* sa op) 255))))
-        (if (fx<= ea 0)
-          (blit-styled-row! buf w src bw bh x0 rw sy dy (fx+ dx 1) dx1 op)
-          (let* ((doff (fxshl (fx+ (fx* dy w) dx) 2))
-                 (sr (at src soff)) (sg (at src (fx+ soff 1))) (sb (at src (fx+ soff 2)))
-                 ((b1 !u8-vec)
-                  (if (fx>= ea 255)
-                    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf doff sr) (fx+ doff 1) sg) (fx+ doff 2) sb) (fx+ doff 3) 255)
-                    (let* ((inv (fx- 255 ea))
-                           ((t1 !u8-vec) (u8-vec-set buf doff (fx/ (fx+ (fx+ (fx* sr ea) (fx* (at buf doff) inv)) 127) 255)))
-                           ((t2 !u8-vec) (u8-vec-set t1 (fx+ doff 1) (fx/ (fx+ (fx+ (fx* sg ea) (fx* (at t1 (fx+ doff 1)) inv)) 127) 255)))
-                           ((t3 !u8-vec) (u8-vec-set t2 (fx+ doff 2) (fx/ (fx+ (fx+ (fx* sb ea) (fx* (at t2 (fx+ doff 2)) inv)) 127) 255))))
-                      (u8-vec-set t3 (fx+ doff 3) 255)))))
-            (blit-styled-row! b1 w src bw bh x0 rw sy dy (fx+ dx 1) dx1 op))))))
-
-  ;; Blend rows [dy, dy1) of a styled image with optional rounded-corner clipping and opacity.
-  (def- blit-styled-rows! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
-                           (cx0 i64) (cx1 i64) (dy i64) (dy1 i64) (op i64) (rad i64)) -> !u8-vec
-    (if (fx>= dy dy1)
-      buf
-      (let* ((ins (img-corner-inset (fx- dy y0) rh rad))
-             (rx0 (let ((a (fx+ x0 ins))) (if (fx> a cx0) a cx0)))
-             (rx1 (let ((b (fx- (fx+ x0 rw) ins))) (if (fx< b cx1) b cx1)))
-             (sy (clampi (fx/ (fx* (fx- dy y0) bh) rh) 0 (fx- bh 1)))
-             ((b1 !u8-vec) (if (fx< rx0 rx1) (blit-styled-row! buf w src bw bh x0 rw sy dy rx0 rx1 op) buf)))
-        (blit-styled-rows! b1 w src bw bh x0 y0 rw rh cx0 cx1 (fx+ dy 1) dy1 op rad))))
-
-  ;; Blit a BitmapAsset with opacity (0..255), rounded-corner clipping (border-radius), and viewport/container clip.
-  (def web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
-                               (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
-    (let* ((bw (pt/bitmapasset-w bm)) (bh (pt/bitmapasset-h bm)) (src (pt/bitmapasset-rgba bm))
-           (need (fxshl (fx* bw bh) 2))
-           (rad (let ((half (fxshr (if (fx< rw rh) rw rh) 1))) (if (fx< rad0 half) rad0 half))))
-      (cond
-        ((or (fx<= op 0) (fx<= w 0) (fx<= h 0) (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx<= bh 0)
-             (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) need))
-         buf)
-        ((and (fx>= op 255) (fx<= rad 1) (fx<= (r/cliprect-x0 clip) 0) (fx<= (r/cliprect-y0 clip) 0)
-              (fx>= (r/cliprect-x1 clip) w) (fx>= (r/cliprect-y1 clip) h))
-         (web-blit-image-clipped! buf w h x0 y0 rw rh bm))
-        (t
-         (let* ((clx0 (clampi (r/cliprect-x0 clip) 0 w)) (cly0 (clampi (r/cliprect-y0 clip) 0 h))
-                (clx1 (clampi (r/cliprect-x1 clip) 0 w)) (cly1 (clampi (r/cliprect-y1 clip) 0 h))
-                (cx0 (if (fx> x0 clx0) x0 clx0)) (cy0 (if (fx> y0 cly0) y0 cly0))
-                (cx1 (if (fx< (fx+ x0 rw) clx1) (fx+ x0 rw) clx1))
-                (cy1 (if (fx< (fx+ y0 rh) cly1) (fx+ y0 rh) cly1)))
-           (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
-             buf
-             (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (clampi op 0 255) rad))))))))
+                 (t (res/Err (cat "ERR_DATA_URI: unsupported media header " hdr))))))))))))

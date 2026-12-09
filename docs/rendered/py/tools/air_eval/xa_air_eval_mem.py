@@ -2612,6 +2612,22 @@ def xaire_packed_rt_spec(rname: str):
             return cons(2, u8_vec_ref)
         case "rt_b_u8_vec_set" | "rt_fbip_u8_vec_set":
             return cons(3, u8_vec_set)
+        case "rt_b_u8_vec_u16_at":
+            return cons(2, u8_vec_u16_at)
+        case "rt_b_u8_vec_u32_at":
+            return cons(2, u8_vec_u32_at)
+        case "rt_b_u8_vec_u56_at":
+            return cons(2, u8_vec_u56_at)
+        case "rt_b_u8_vec_set_u16" | "rt_fbip_u8_vec_set_u16":
+            return cons(3, u8_vec_set_u16)
+        case "rt_b_u8_vec_set_u32" | "rt_fbip_u8_vec_set_u32":
+            return cons(3, u8_vec_set_u32)
+        case "rt_b_u8_vec_set_u56" | "rt_fbip_u8_vec_set_u56":
+            return cons(3, u8_vec_set_u56)
+        case "rt_b_u8_vec_copy" | "rt_fbip_u8_vec_copy":
+            return cons(5, u8_vec_copy)
+        case "rt_b_u8_vec_fill" | "rt_fbip_u8_vec_fill":
+            return cons(4, u8_vec_fill)
         case "rt_b_u8_vec_sum":
             return cons(1, u8_vec_sum)
         case "rt_b_u8_vec_find":

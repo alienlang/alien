@@ -439,6 +439,7 @@
                     (ins "mul.wide.u32 %rd14, %r36, %r2") (ins "add.u64 %rd14, %rd14, %rd21")
                     (ins "shl.b64 %rd14, %rd14, 1") (ins "add.u64 %rd14, %rd2, %rd14")
                     (ins "cvt.u64.u32 %rd18, %r2") (ins "shl.b64 %rd18, %rd18, 4")
+                    (ins "shl.b64 %rd17, %rd18, 2")
                     (ins "and.b32 %r32, %r36, 7") (ins "xor.b32 %r32, %r37, %r32") (ins "shl.b32 %r32, %r32, 4")
                     (ins "shl.b32 %r33, %r36, 8") (ins "add.u32 %r33, %r33, %r32")
                     (ins "add.u32 %r21, %r33, %r35"))))
@@ -534,7 +535,7 @@
          nil)
        (if (or is-a tb)
          (list (ins (cat "add.u64 " gp ", " gp ", 64")))
-         (list (ins "shl.b64 %rd23, %rd18, 2") (ins "add.u64 %rd14, %rd14, %rd23")))
+         (list (ins "add.u64 %rd14, %rd14, %rd17")))
        (if is-a nil (list (ins "cp.async.commit_group"))))))
 
   ;; Emits ldmatrix.x4(.trans) for BK=32 B slice np in {0..3}, ksub in {0..1}, literal stage offset soff.
@@ -677,7 +678,7 @@
       ((or (eq mode 'fwd) (eq mode 'fwd-train))
        (append
         (list (ins "add.u64 %rd24, %rd4, %rd23") (ins "ld.global.v4.b32 {%r73, %r74, %r75, %r76}, [%rd24]")
-              (ins "add.u64 %rd25, %rd5, %rd23") (ins "ld.global.v4.b32 {%r77, %r78, %r79, %r80}, [%rd25]"))
+              (ins "add.u64 %rd25, %rd5, %rd23") (ins "ld.global.cs.v4.b32 {%r77, %r78, %r79, %r80}, [%rd25]"))
         (for-range 0 4
           (lambda ((i i64))
             (let ((rx0 (rg (fx+ 73 i))) (rres (rg (fx+ 77 i)))
@@ -755,6 +756,113 @@
              (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd7, %rd7")
              (ins "cvta.to.global.u64 %rd6, %rd6")))))
 
+  ;; Emits compute + pack for 8 elements (acc at fbase..+7, x0 at rx0..+3, res at rres..+3, out at rout..+3, yb at ryb..+3).
+  (def- ep-vec8-math ((dt sym) (mode sym) (fbase i64) (rx0-base i64) (rres-base i64)
+                      (rout-base i64) (ryb-base i64)) -> (list str)
+    (cond
+      ((or (eq mode 'fwd) (eq mode 'fwd-train))
+       (for-range 0 4
+         (lambda ((i i64))
+           (let ((rx0 (rg (fx+ rx0-base i))) (rres (rg (fx+ rres-base i)))
+                 (rout (rg (fx+ rout-base i))) (ryb (rg (fx+ ryb-base i)))
+                 (fa0 (fg (fx+ fbase (fx* i 2)))) (fa1 (fg (fx+ fbase (fx+ (fx* i 2) 1))))
+                 (fb0 (fg (fx+ 136 (fx* i 2)))) (fb1 (fg (fx+ 137 (fx* i 2)))))
+             (append
+              (unpack2-to-f32 dt rx0 "%f144" "%f145")
+              (unpack2-to-f32 dt rres "%f146" "%f147")
+              (list (ins (cat "add.f32 " fa0 ", " fa0 ", " fb0))
+                    (ins (cat "add.f32 " fa1 ", " fa1 ", " fb1))
+                    (ins (cat "fma.rn.f32 %f144, %f144, " fa0 ", %f146"))
+                    (ins (cat "fma.rn.f32 %f145, %f145, " fa1 ", %f147")))
+              (pack2-from-f32 dt rout "%f144" "%f145")
+              (if (eq mode 'fwd-train) (pack2-from-f32 dt ryb fa0 fa1) nil))))
+         nil))
+      ((eq mode 'bwd-dx)
+       (for-range 0 4
+         (lambda ((i i64))
+           (let ((rres (rg (fx+ rres-base i))) (rout (rg (fx+ rout-base i)))
+                 (fa0 (fg (fx+ fbase (fx* i 2)))) (fa1 (fg (fx+ fbase (fx+ (fx* i 2) 1)))))
+             (append
+              (unpack2-to-f32 dt rres "%f146" "%f147")
+              (list (ins (cat "add.f32 %f144, " fa0 ", %f146"))
+                    (ins (cat "add.f32 %f145, " fa1 ", %f147")))
+              (pack2-from-f32 dt rout "%f144" "%f145"))))
+         nil))
+      (t
+       (for-range 0 4
+         (lambda ((i i64))
+           (let ((rr2 (rg (fx+ rx0-base i))) (rres (rg (fx+ rres-base i))) (rout (rg (fx+ rout-base i)))
+                 (fa0 (fg (fx+ fbase (fx* i 2)))) (fa1 (fg (fx+ fbase (fx+ (fx* i 2) 1)))))
+             (append
+              (unpack2-to-f32 dt rres "%f146" "%f147")
+              (unpack2-to-f32 dt rr2 "%f144" "%f145")
+              (list (ins (cat "add.f32 %f144, " fa0 ", %f144"))
+                    (ins (cat "add.f32 %f145, " fa1 ", %f145"))
+                    (ins "add.f32 %f144, %f144, %f146")
+                    (ins "add.f32 %f145, %f145, %f147"))
+              (pack2-from-f32 dt rout "%f144" "%f145"))))
+         nil))))
+
+  ;; Emits the unpredicated 2x-pipelined interior fast-path epilogue loop (8 iters x 2 rows = 16 rows).
+  (def- ep-fast-interior ((dt sym) (mode sym)) -> (list str)
+    (let* ((is-fwd (or (eq mode 'fwd) (eq mode 'fwd-train)))
+           (has-rd7 (or (eq mode 'fwd-train) (eq mode 'bwd-dx-add2)))
+           (ptr-init (append
+                      (if is-fwd (list (ins "add.u64 %rd4, %rd4, %rd23")) nil)
+                      (list (ins "add.u64 %rd5, %rd5, %rd23") (ins "add.u64 %rd6, %rd6, %rd23"))
+                      (if has-rd7 (list (ins "add.u64 %rd7, %rd7, %rd23")) nil)
+                      (list (ins "shl.b64 %rd22, %rd21, 1") (ins "mov.u32 %r60, 0"))))
+           (ld-r0 (cond
+                    (is-fwd (list (ins "ld.global.v4.b32 {%r73, %r74, %r75, %r76}, [%rd4]")
+                                  (ins "ld.global.cs.v4.b32 {%r77, %r78, %r79, %r80}, [%rd5]")))
+                    ((eq mode 'bwd-dx) (list (ins "ld.global.cs.v4.b32 {%r77, %r78, %r79, %r80}, [%rd5]")))
+                    (t (list (ins "ld.global.cs.v4.b32 {%r77, %r78, %r79, %r80}, [%rd5]")
+                             (ins "ld.global.cs.v4.b32 {%r73, %r74, %r75, %r76}, [%rd7]")))))
+           (ld-r1 (cond
+                    (is-fwd (list (ins "add.u64 %rd24, %rd4, %rd21")
+                                  (ins "ld.global.v4.b32 {%r89, %r90, %r91, %r92}, [%rd24]")
+                                  (ins "add.u64 %rd25, %rd5, %rd21")
+                                  (ins "ld.global.cs.v4.b32 {%r93, %r94, %r95, %r96}, [%rd25]")))
+                    ((eq mode 'bwd-dx)
+                     (list (ins "add.u64 %rd25, %rd5, %rd21")
+                           (ins "ld.global.cs.v4.b32 {%r93, %r94, %r95, %r96}, [%rd25]")))
+                    (t (list (ins "add.u64 %rd25, %rd5, %rd21")
+                             (ins "ld.global.cs.v4.b32 {%r93, %r94, %r95, %r96}, [%rd25]")
+                             (ins "add.u64 %rd24, %rd7, %rd21")
+                             (ins "ld.global.cs.v4.b32 {%r89, %r90, %r91, %r92}, [%rd24]")))))
+           (st-r0 (append
+                   (list (ins "st.global.v4.b32 [%rd6], {%r81, %r82, %r83, %r84}"))
+                   (if (eq mode 'fwd-train)
+                     (list (ins "st.global.cs.v4.b32 [%rd7], {%r85, %r86, %r87, %r88}"))
+                     nil)))
+           (st-r1 (append
+                   (list (ins "add.u64 %rd26, %rd6, %rd21")
+                         (ins "st.global.v4.b32 [%rd26], {%r97, %r98, %r99, %r100}"))
+                   (if (eq mode 'fwd-train)
+                     (list (ins "add.u64 %rd26, %rd7, %rd21")
+                           (ins "st.global.cs.v4.b32 [%rd26], {%r101, %r102, %r103, %r104}"))
+                     nil)))
+           (ptr-adv (append
+                     (list (ins "add.u32 %r67, %r67, 8192"))
+                     (if is-fwd (list (ins "add.u64 %rd4, %rd4, %rd22")) nil)
+                     (list (ins "add.u64 %rd5, %rd5, %rd22") (ins "add.u64 %rd6, %rd6, %rd22"))
+                     (if has-rd7 (list (ins "add.u64 %rd7, %rd7, %rd22")) nil))))
+      (append
+       ptr-init
+       (list "L_ep_fast:"
+             (ins "ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r67]")
+             (ins "ld.shared.v4.f32 {%f4, %f5, %f6, %f7}, [%r67+16]")
+             (ins "ld.shared.v4.f32 {%f8, %f9, %f10, %f11}, [%r67+4096]")
+             (ins "ld.shared.v4.f32 {%f12, %f13, %f14, %f15}, [%r67+4112]"))
+       ld-r0 ld-r1
+       (ep-vec8-math dt mode 0 73 77 81 85)
+       st-r0
+       (ep-vec8-math dt mode 8 89 93 97 101)
+       st-r1
+       ptr-adv
+       (list (ins "add.u32 %r60, %r60, 1") (ins "setp.lt.u32 %p10, %r60, 8")
+             (ins "@%p10 bra L_ep_fast") (ins "ret")))))
+
   ;; Emits the 1-pass 0-bank-conflict 64 KiB XOR-swizzled SMEM-staged 128-bit epilogue (2 bar.sync total).
   ;; Stores all 128x128 FP32 outputs (65,536 B exact fit, 512 B/row, 32 B XOR swizzle (row & 3) << 5) in one pass,
   ;; overlapping global pointer + bias preload ahead of st.shared.v2.f32 and hoisting the 8-row global byte stride.
@@ -803,6 +911,11 @@
              (ins "mul.wide.u32 %rd23, %r61, %r2") (ins "cvt.u64.u32 %rd22, %r65")
              (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 1")
              (ins "cvt.u64.u32 %rd21, %r2") (ins "shl.b64 %rd21, %rd21, 4")
+             (ins "add.u32 %r50, %r10, 128") (ins "setp.le.u32 %p12, %r50, %r1")
+             (ins "and.pred %p12, %p12, %p11")
+             (ins "@!%p12 bra L_ep1_init"))
+       (ep-fast-interior dt mode)
+       (list "L_ep1_init:"
              (ins "mov.u32 %r60, 0")
              "L_ep1:"
              (ins "setp.lt.u32 %p12, %r61, %r1") (ins "and.pred %p12, %p12, %p11")

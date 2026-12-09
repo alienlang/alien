@@ -527,7 +527,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_sym("i32");
   } else if (al_equal(rtn, "rt_fbip_f32_vec_set")) {
     return al_sym("f32");
-  } else if (al_equal(rtn, "rt_fbip_u8_vec_set")) {
+  } else if (al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56")) {
     return al_sym("u8");
   } else if (al_string_eq_at(rtn, int64_t{0}, "rt_fbip_strbuf_push_")) {
     return al_sym("strbuf");

@@ -13,7 +13,10 @@ func xaAirPwfRtKind(_ rtn: Any?) -> Any? {
         return "i32"
     } else if rtn == "rt_fbip_f32_vec_set" {
         return "f32"
-    } else if rtn == "rt_fbip_u8_vec_set" {
+    } else if (rtn == "rt_fbip_u8_vec_set" ||
+        rtn == "rt_fbip_u8_vec_set_u16" ||
+        rtn == "rt_fbip_u8_vec_set_u32" ||
+        rtn == "rt_fbip_u8_vec_set_u56") {
         return "u8"
     } else if stringEqAt(rtn, 0, "rt_fbip_strbuf_push_") != nil {
         return "strbuf"

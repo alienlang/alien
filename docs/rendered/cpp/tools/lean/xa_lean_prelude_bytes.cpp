@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 17 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -343,6 +343,12 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return "aBytesU16BeAt";
   } else if (al_equal(xar_case_k, al_sym("bytes-u32be-at"))) {
     return "aBytesU32BeAt";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u16-at"))) {
+    return "aU8VecU16At";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u32-at"))) {
+    return "aU8VecU32At";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u56-at"))) {
+    return "aU8VecU56At";
   } else if (al_equal(xar_case_k, al_sym("strbuf-push-byte!"))) {
     return "aStrbufPushByte";
   } else if (al_equal(xar_case_k, al_sym("strbuf-push-str!"))) {
@@ -360,17 +366,23 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   }
 }
 
-/// Three-argument byte/checksum builtins whose AVal model lives in the bytes prelude chunk.
+/// Three-argument byte/checksum/u8-vec builtins whose AVal model lives in the bytes prelude chunk.
 [[nodiscard]] AlVal xal_bytes_builtin_ternary(auto op) {
   const auto xar_case_k = op;
   if (al_equal(xar_case_k, al_sym("adler32-combine"))) {
     return "aAdler32Combine";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u16"))) {
+    return "aU8VecSetU16";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u32"))) {
+    return "aU8VecSetU32";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u56"))) {
+    return "aU8VecSetU56";
   } else {
     return nullptr;
   }
 }
 
-/// Four-argument byte/checksum builtins whose AVal model lives in the bytes prelude chunk.
+/// Four-argument byte/checksum/u8-vec builtins whose AVal model lives in the bytes prelude chunk.
 [[nodiscard]] AlVal xal_bytes_builtin_quaternary(auto op) {
   const auto xar_case_k = op;
   if (al_equal(xar_case_k, al_sym("crc32-ieee-str"))) {
@@ -379,6 +391,18 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return "aCrc32IeeeU8Vec";
   } else if (al_equal(xar_case_k, al_sym("adler32-update"))) {
     return "aAdler32Update";
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-fill"))) {
+    return "aU8VecFill";
+  } else {
+    return nullptr;
+  }
+}
+
+/// Five-argument u8-vec copy builtin whose AVal model lives in the bytes prelude chunk.
+[[nodiscard]] AlVal xal_bytes_builtin_quinary(auto op) {
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("u8-vec-copy"))) {
+    return "aU8VecCopy";
   } else {
     return nullptr;
   }
@@ -389,7 +413,8 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   return ((!al_is_null(xal_bytes_builtin_unary(op))) ||
     (!al_is_null(xal_bytes_builtin_binary(op))) ||
     (!al_is_null(xal_bytes_builtin_ternary(op))) ||
-    (!al_is_null(xal_bytes_builtin_quaternary(op))));
+    (!al_is_null(xal_bytes_builtin_quaternary(op))) ||
+    (!al_is_null(xal_bytes_builtin_quinary(op))));
 }
 
 /// Compiler arity of a modelled byte builtin as `(min . max)`, or nil when `op` is not one.
@@ -402,6 +427,8 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return al_cons(int64_t{3}, int64_t{3});
   } else if (!al_is_null(xal_bytes_builtin_quaternary(op))) {
     return al_cons(int64_t{4}, int64_t{4});
+  } else if (!al_is_null(xal_bytes_builtin_quinary(op))) {
+    return al_cons(int64_t{5}, int64_t{5});
   } else {
     return nullptr;
   }
@@ -582,13 +609,80 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   ));
 }
 
-/// Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, and checksums.
+/// Exact Init-only Lean 4 AVal models for u8-vec little-endian word loads/stores, memmove copy, and fill.
+// local
+[[nodiscard]] std::string xal_emit_prelude_u8_word_ops() {
+  return al_bytes_concat(al_list(
+    "-- Little-endian unsigned word loads on u8-vec (width 2, 4, or 7): checks 0 <= off and off + w <= len.\n",
+    "@[simp] def aU8VecLoad (w : Nat) : AVal -> AVal -> AVal\n",
+    "  | AVal.u8vec xs, AVal.int o =>\n",
+    "    if !aIsFix o then AVal.err \"oob\"\n",
+    "    else if o < 0 ∨ xs.length < o.toNat + w then AVal.err \"oob\"\n",
+    "    else\n",
+    "      let ws := ((xs.drop o.toNat).take w).map (fun x => UInt8.ofNat (Int.toNat (aU8Wrap x)))\n",
+    "      AVal.int (Int.ofNat (aLeNat ws))\n",
+    "  | AVal.u8vec _, _ => AVal.err \"oob\"\n",
+    "  | _, _ => AVal.err \"type\"\n",
+    "@[simp] def aU8VecU16At (v o : AVal) : AVal := aU8VecLoad 2 v o\n",
+    "@[simp] def aU8VecU32At (v o : AVal) : AVal := aU8VecLoad 4 v o\n",
+    "@[simp] def aU8VecU56At (v o : AVal) : AVal := aU8VecLoad 7 v o\n",
+    "-- Little-endian word stores on u8-vec (width 2, 4, or 7): validates receiver, bounds, and fixnum val.\n",
+    "@[simp] def aU8VecSetWord (w : Nat) : AVal -> AVal -> AVal -> AVal\n",
+    "  | AVal.u8vec xs, AVal.int o, AVal.int x =>\n",
+    "    if !aIsFix o then AVal.err \"oob\"\n",
+    "    else if o < 0 ∨ xs.length < o.toNat + w then AVal.err \"oob\"\n",
+    "    else if !aIsFix x then AVal.err \"not-num\"\n",
+    "    else\n",
+    "      let bs := (aLowBytes w x).map (fun b => Int.ofNat b.toNat)\n",
+    "      AVal.u8vec (xs.take o.toNat ++ bs ++ xs.drop (o.toNat + w))\n",
+    "  | AVal.u8vec xs, AVal.int o, _ =>\n",
+    "    if !aIsFix o ∨ o < 0 ∨ xs.length < o.toNat + w then AVal.err \"oob\"\n",
+    "    else AVal.err \"not-num\"\n",
+    "  | AVal.u8vec _, _, _ => AVal.err \"oob\"\n",
+    "  | _, _, _ => AVal.err \"type\"\n",
+    "@[simp] def aU8VecSetU16 (v o x : AVal) : AVal := aU8VecSetWord 2 v o x\n",
+    "@[simp] def aU8VecSetU32 (v o x : AVal) : AVal := aU8VecSetWord 4 v o x\n",
+    "@[simp] def aU8VecSetU56 (v o x : AVal) : AVal := aU8VecSetWord 7 v o x\n",
+    "-- Memmove-safe bulk copy between u8-vecs: reads src before updating dst, checking both spans first.\n",
+    "@[simp] def aU8VecCopy : AVal -> AVal -> AVal -> AVal -> AVal -> AVal\n",
+    "  | AVal.u8vec ds, AVal.int doff, AVal.u8vec ss, AVal.int soff, AVal.int cnt =>\n",
+    "    if !(aIsFix doff && aIsFix soff && aIsFix cnt) then AVal.err \"oob\"\n",
+    "    else if doff < 0 ∨ soff < 0 ∨ cnt < 0 ∨ ds.length < doff.toNat + cnt.toNat ∨ ss.length < soff.toNat + cnt.toNat then\n",
+    "      AVal.err \"oob\"\n",
+    "    else if cnt == 0 then AVal.u8vec ds\n",
+    "    else\n",
+    "      let mid := ((ss.drop soff.toNat).take cnt.toNat).map aU8Wrap\n",
+    "      AVal.u8vec (ds.take doff.toNat ++ mid ++ ds.drop (doff.toNat + cnt.toNat))\n",
+    "  | AVal.u8vec _, _, AVal.u8vec _, _, _ => AVal.err \"oob\"\n",
+    "  | _, _, _, _, _ => AVal.err \"type\"\n",
+    "-- Bulk byte fill on u8-vec: validates receiver, bounds, and fixnum byte before empty-span return.\n",
+    "@[simp] def aU8VecFill : AVal -> AVal -> AVal -> AVal -> AVal\n",
+    "  | AVal.u8vec ds, AVal.int o, AVal.int cnt, AVal.int b =>\n",
+    "    if !(aIsFix o && aIsFix cnt) then AVal.err \"oob\"\n",
+    "    else if o < 0 ∨ cnt < 0 ∨ ds.length < o.toNat + cnt.toNat then AVal.err \"oob\"\n",
+    "    else if !aIsFix b then AVal.err \"not-num\"\n",
+    "    else if cnt == 0 then AVal.u8vec ds\n",
+    "    else AVal.u8vec (ds.take o.toNat ++ List.replicate cnt.toNat (aU8Wrap b) ++ ds.drop (o.toNat + cnt.toNat))\n",
+    "  | AVal.u8vec ds, AVal.int o, AVal.int cnt, _ =>\n",
+    "    if !(aIsFix o && aIsFix cnt) ∨ o < 0 ∨ cnt < 0 ∨ ds.length < o.toNat + cnt.toNat then AVal.err \"oob\"\n",
+    "    else AVal.err \"not-num\"\n",
+    "  | AVal.u8vec _, _, _, _ => AVal.err \"oob\"\n",
+    "  | _, _, _, _ => AVal.err \"type\"\n"
+  ));
+}
+
+/// Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, checksums, and u8-vec ops.
 [[nodiscard]] std::string xal_emit_prelude_bytes() {
-  return al_cat(xal_emit_prelude_bytes_loads(), xal_emit_prelude_bytes_builders(), xal_emit_prelude_bytes_checksums());
+  return al_bytes_concat(al_list(
+    xal_emit_prelude_bytes_loads(),
+    xal_emit_prelude_bytes_builders(),
+    xal_emit_prelude_bytes_checksums(),
+    xal_emit_prelude_u8_word_ops()
+  ));
 }
 
 /// AlienPrelude re-export names declared by the bytes chunks, appended to `xal-emit-prelude-exports`.
 [[nodiscard]] std::string xal_emit_prelude_bytes_exports() {
-  return al_cat("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt ", "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend ", "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 ", "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr ", "aCrc32IeeeBit aCrc32IeeeByte aCrc32IeeeBytes aCrc32IeeeSlice aCrc32IeeeStr aCrc32IeeeU8Vec ", "aAdler32Canon aAdler32Step aAdler32Slice aAdler32Update aAdler32Combine");
+  return al_cat("aUtf8 aDecodeUtf8 aLeNat aBytesLoad aBytesU16At aBytesU32At aBytesU56At aBytesU64At aBytesU16BeAt ", "aBytesU32BeAt aLeBytes aLowBytes aBytesOfInt aBytesByte aBytesU32 aBytesU64 aStrbufMax aIsStrbuf aStrbufAppend ", "aStrbufNew aStrbufLen aStrbufToStr aStrbufPushByte aStrbufPushWord aStrbufPushU16 aStrbufPushU32 ", "aStrbufPushU56 aStrbufPushU64 aStrbufPushStr ", "aCrc32IeeeBit aCrc32IeeeByte aCrc32IeeeBytes aCrc32IeeeSlice aCrc32IeeeStr aCrc32IeeeU8Vec ", "aAdler32Canon aAdler32Step aAdler32Slice aAdler32Update aAdler32Combine ", "aU8VecLoad aU8VecU16At aU8VecU32At aU8VecU56At aU8VecSetWord aU8VecSetU16 aU8VecSetU32 aU8VecSetU56 ", "aU8VecCopy aU8VecFill");
 }
 

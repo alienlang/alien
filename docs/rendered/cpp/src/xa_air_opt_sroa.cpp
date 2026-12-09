@@ -5968,26 +5968,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_or(
             xa_word_rt_bitop_p(rt_name),
             [&]() -> AlVal {
-              return (al_equal(rt_name, "rt_val_to_raw_i64") ||
-                al_equal(rt_name, "rt_i64_to_val") ||
-                al_equal(rt_name, "rt_b_vec_ref") ||
-                al_equal(rt_name, "rt_b_f64") ||
-                al_equal(rt_name, "rt_b_f64_add") ||
-                al_equal(rt_name, "rt_b_f64_sub") ||
-                al_equal(rt_name, "rt_b_f64_mul") ||
-                al_equal(rt_name, "rt_b_f64_div") ||
-                al_equal(rt_name, "rt_b_f64_lt") ||
-                al_equal(rt_name, "rt_b_f64_gt") ||
-                al_equal(rt_name, "rt_b_f64_eq") ||
-                al_equal(rt_name, "rt_b_f64_sqrt") ||
-                al_equal(rt_name, "rt_b_f64_to_int") ||
-                al_equal(rt_name, "rt_b_f64_to_bits") ||
-                al_equal(rt_name, "rt_b_bits_to_f64") ||
-                al_equal(rt_name, "rt_b_f64_vec_ref") ||
-                al_equal(rt_name, "rt_b_f32_vec_ref") ||
-                al_equal(rt_name, "rt_b_i64_vec_ref") ||
-                al_equal(rt_name, "rt_b_i32_vec_ref") ||
-                al_equal(rt_name, "rt_b_u8_vec_ref"));
+              return al_or(
+                xa_word_rt_fix_p(rt_name),
+                [&]() -> AlVal {
+                  return (al_equal(rt_name, "rt_val_to_raw_i64") ||
+                    al_equal(rt_name, "rt_i64_to_val") ||
+                    al_equal(rt_name, "rt_b_vec_ref") ||
+                    al_equal(rt_name, "rt_b_f64") ||
+                    al_equal(rt_name, "rt_b_f64_add") ||
+                    al_equal(rt_name, "rt_b_f64_sub") ||
+                    al_equal(rt_name, "rt_b_f64_mul") ||
+                    al_equal(rt_name, "rt_b_f64_div") ||
+                    al_equal(rt_name, "rt_b_f64_lt") ||
+                    al_equal(rt_name, "rt_b_f64_gt") ||
+                    al_equal(rt_name, "rt_b_f64_eq") ||
+                    al_equal(rt_name, "rt_b_f64_sqrt") ||
+                    al_equal(rt_name, "rt_b_f64_to_int") ||
+                    al_equal(rt_name, "rt_b_f64_to_bits") ||
+                    al_equal(rt_name, "rt_b_bits_to_f64") ||
+                    al_equal(rt_name, "rt_b_f64_vec_ref") ||
+                    al_equal(rt_name, "rt_b_f32_vec_ref") ||
+                    al_equal(rt_name, "rt_b_i64_vec_ref") ||
+                    al_equal(rt_name, "rt_b_i32_vec_ref") ||
+                    al_equal(rt_name, "rt_b_u8_vec_ref"));
+                }
+              );
             }
           );
         }

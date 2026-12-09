@@ -1672,7 +1672,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{88};
   } else if (al_equal(rtn, "rt_b_i32_vec_set") || al_equal(rtn, "rt_fbip_i32_vec_set")) {
     return int64_t{184};
-  } else if (al_equal(rtn, "rt_b_u8_vec_set") || al_equal(rtn, "rt_fbip_u8_vec_set")) {
+  } else if (al_equal(rtn, "rt_b_u8_vec_set") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_b_u8_vec_copy") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy") ||
+    al_equal(rtn, "rt_b_u8_vec_fill") ||
+    al_equal(rtn, "rt_fbip_u8_vec_fill")) {
     return int64_t{248};
   } else if (al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set")) {
     return int64_t{104};

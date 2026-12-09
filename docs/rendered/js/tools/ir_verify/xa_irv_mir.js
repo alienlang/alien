@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1037,6 +1037,49 @@ function xavAmirRtDataLblP(lbl) {
       })(),
       () => xavAmirRtDataGlobalP(lbl, c3)
     );
+  }
+}
+
+/** True when x86-64 MIR opcode `op` is a D4a privileged ISA instruction (`in`/`out` 227..232, `rdmsr`/`wrmsr` 233..234, `hlt` 237). */
+// local
+/** @param {bigint} op @returns {boolean} */
+function xavAmirD4aPrivOpP(op) {
+  return ((al_bool((op >= 227n)) && al_bool((op <= 234n))) || al_bool((op === 237n)));
+}
+
+/** Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump. */
+// local
+/** @param {string} fnName @param {bigint} idx @returns {(string | null)} */
+function xavAmirUnprivD4aInsts(insts, fnName, idx) {
+  if ((insts === null)) {
+    return null;
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) && al_truthy(fixnump(head(ins))) && al_truthy(xavAmirD4aPrivOpP(head(ins))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " + al_str(head(ins)));
+    } else {
+      return xavAmirUnprivD4aInsts(tail(insts), fnName, al_wrap((idx + 1n)));
+    }
+  }
+}
+
+/** Reject any D4a privileged ISA opcode (`227..234`, `237`) across all MIR entries of an unprivileged AIR-bound dump. */
+/** @returns {(string | null)} */
+function xavAmirCheckUnprivD4aFns(mirFns) {
+  if ((mirFns === null)) {
+    return null;
+  } else {
+    const fe = head(mirFns);
+    const e = (
+      (pairp(fe) && (xavListLen(fe) >= 5n) && pairp(nth(4n, fe)))
+        ? xavAmirUnprivD4aInsts(nth(4n, fe), al_str(nth(0n, fe)), 0n)
+        : null
+    );
+    if ((!(e === null))) {
+      return e;
+    } else {
+      return xavAmirCheckUnprivD4aFns(tail(mirFns));
+    }
   }
 }
 

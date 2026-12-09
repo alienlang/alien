@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -49,6 +49,11 @@
            (list "real-layout llama 3.2 pack") (list "layout0 == layout1 parity" "packer native e2e")
            (list "ffi handle-table" "packer native e2e") (list "ml_mobile.rt alien ffi e2e" "packer native e2e")
            (list "size_report") (list "packer:")))
+    ((equal id "tokenizer")
+     (list (list "tokenizer expectations") (list "tokenizer ascii parity") (list "tokenizer clang")
+           (list "tokenizer trapping ubsan" "tokenizer clang") (list "tokenizer gcc")
+           (list "tokenizer zero-alloc") (list "tokenizer aarch64") (list "tokenizer wasm32")
+           (list "tokenizer:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -89,6 +94,7 @@
     ((equal id "plan") "tests/ml_mobile/test_plan.aln")
     ((equal id "runtime") "tests/ml_mobile/test_runtime.aln")
     ((equal id "packer") "tests/ml_mobile/test_packer_rt.aln")
+    ((equal id "tokenizer") "tests/ml_mobile/test_tokenizer.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.

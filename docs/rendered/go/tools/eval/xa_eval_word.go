@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 7 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 11 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -21,6 +21,28 @@ func alEq(a, b any) (eq bool) {
 		}
 	}()
 	return a == b
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
 }
 func alStr(x any) string {
 	switch v := x.(type) {
@@ -185,6 +207,73 @@ func xaeBAdler32Combine(args any, genv any) any {
 	return adler32Combine(alHead(args), alHead(alTail(args)), nth(2, args))
 }
 
+// Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order.
+// local
+func xaeU8WordAt(args any, name any, width int64, op any) any {
+	xaeArity2(args, name)
+	v := xaeExpectU8vec(alHead(args), name)
+	off := xaeExpectCidx(alHead(alTail(args)), name)
+	n := alLen(v)
+	if ((off < 0) || (off > n) || (width > (n - off))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return op(v, off)
+	}
+}
+
+// Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native.
+// local
+func xaeU8SetWord(args any, name any, width int64, op any) any {
+	xaeArity3(args, name)
+	v := xaeExpectU8vec(alHead(args), name)
+	off := xaeExpectCidx(alHead(alTail(args)), name)
+	n := alLen(v)
+	if ((off < 0) || (off > n) || (width > (n - off))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		val := xaeExpectIdx(nth(2, args), name)
+		return op(v, off, val)
+	}
+}
+
+// Overlap-safe memmove copy between u8-vecs with compiled check order and persistent evaluator semantics.
+func xaeBU8VecCopy(args any, genv any) any {
+	xaeArityExact(args, 5, "u8-vec-copy")
+	d := xaeExpectU8vec(alHead(args), "u8-vec-copy")
+	s := xaeExpectU8vec(nth(2, args), "u8-vec-copy")
+	doff := xaeExpectCidx(nth(1, args), "u8-vec-copy")
+	soff := xaeExpectCidx(nth(3, args), "u8-vec-copy")
+	cnt := xaeExpectCidx(nth(4, args), "u8-vec-copy")
+	dl := alLen(d)
+	sl := alLen(s)
+	if ((doff < 0) ||
+		(soff < 0) ||
+		(cnt < 0) ||
+		(doff > dl) ||
+		(soff > sl) ||
+		(cnt > (dl - doff)) ||
+		(cnt > (sl - soff))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return u8VecCopy(d, doff, s, soff, cnt)
+	}
+}
+
+// Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native.
+func xaeBU8VecFill(args any, genv any) any {
+	xaeArity4(args, "u8-vec-fill")
+	d := xaeExpectU8vec(alHead(args), "u8-vec-fill")
+	off := xaeExpectCidx(nth(1, args), "u8-vec-fill")
+	cnt := xaeExpectCidx(nth(2, args), "u8-vec-fill")
+	dl := alLen(d)
+	if ((off < 0) || (cnt < 0) || (off > dl) || (cnt > (dl - off))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		b := xaeExpectIdx(nth(3, args), "u8-vec-fill")
+		return u8VecFill(d, off, cnt, b)
+	}
+}
+
 // Registers the word builtins in the global binding map built by xae-make-env-ex.
 func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 	return xaeRegBuiltins(
@@ -220,6 +309,14 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("crc32-ieee-u8-vec"),
 			alSym("adler32-update"),
 			alSym("adler32-combine"),
+			alSym("u8-vec-u16-at"),
+			alSym("u8-vec-u32-at"),
+			alSym("u8-vec-u56-at"),
+			alSym("u8-vec-set-u16"),
+			alSym("u8-vec-set-u32"),
+			alSym("u8-vec-set-u56"),
+			alSym("u8-vec-copy"),
+			alSym("u8-vec-fill"),
 		},
 	)
 }
@@ -288,6 +385,22 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBAdler32Update(argVals, genv)
 	case alSym("adler32-combine"):
 		return xaeBAdler32Combine(argVals, genv)
+	case alSym("u8-vec-u16-at"):
+		return xaeU8WordAt(argVals, "u8-vec-u16-at", 2, u8VecU16At)
+	case alSym("u8-vec-u32-at"):
+		return xaeU8WordAt(argVals, "u8-vec-u32-at", 4, u8VecU32At)
+	case alSym("u8-vec-u56-at"):
+		return xaeU8WordAt(argVals, "u8-vec-u56-at", 7, u8VecU56At)
+	case alSym("u8-vec-set-u16"):
+		return xaeU8SetWord(argVals, "u8-vec-set-u16", 2, u8VecSetU16)
+	case alSym("u8-vec-set-u32"):
+		return xaeU8SetWord(argVals, "u8-vec-set-u32", 4, u8VecSetU32)
+	case alSym("u8-vec-set-u56"):
+		return xaeU8SetWord(argVals, "u8-vec-set-u56", 7, u8VecSetU56)
+	case alSym("u8-vec-copy"):
+		return xaeBU8VecCopy(argVals, genv)
+	case alSym("u8-vec-fill"):
+		return xaeBU8VecFill(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}

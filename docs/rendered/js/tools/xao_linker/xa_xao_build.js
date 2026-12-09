@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 62 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 62 effectful]
 // effects: sys-exec=9, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -455,7 +455,7 @@ function xalUnitNeedsMexpP(src, pmset) {
 function xalXmePathNarrow(cacheDir, compKey, idx, srcSha, typesSha, macSha, modsSha) {
   return xalPathJoin(
     cacheDir,
-    ("xme_" + xalSha256MultiHex([compKey, "xme5", al_str(idx), srcSha, typesSha, macSha, modsSha]) + ".xme")
+    ("xme_" + xalSha256MultiHex([compKey, "xme6", al_str(idx), srcSha, typesSha, macSha, modsSha]) + ".xme")
   );
 }
 
@@ -652,7 +652,7 @@ function xalXmeLoadFstats(entries, secret, idx, pathsRev, fstatsRev, mowners, io
 /** Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear. */
 /** @param {string} cacheDir @param {string} compKey @param {bigint} idx @param {string} srcSha @param {boolean} mayMac @returns {string} */
 function xalUprePath(cacheDir, compKey, idx, srcSha, mayMac) {
-  const parts = (al_truthy(mayMac) ? [compKey, "xpu3", al_str(idx), srcSha] : [compKey, "xpu3", srcSha]);
+  const parts = (al_truthy(mayMac) ? [compKey, "xpu4", al_str(idx), srcSha] : [compKey, "xpu4", srcSha]);
   return xalPathJoin(cacheDir, ("xpu_" + xalSha256MultiHex(parts) + ".xpu"));
 }
 
@@ -835,13 +835,20 @@ function xalUprePutModPubs(ms, pubSet) {
   }
 }
 
-/** Insert `mnm/exp` entries for one module's export list into `pub-set`. */
+/** Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`. */
 /** @param {string} mnm */
 function xalUprePutModExps(mnm, exps, pubSet) {
   if ((!pairp(exps))) {
     return pubSet;
   } else {
-    return xalUprePutModExps(mnm, tail(exps), (stringp(head(exps)) ? mapPut(pubSet, (mnm + "/" + stringDowncase(head(exps))), true) : pubSet));
+    return xalUprePutModExps(mnm, tail(exps), (
+      stringp(head(exps))
+        ? (() => {
+          const q = (mnm + "/" + stringDowncase(head(exps)));
+          return mapPut(mapPut(pubSet, q, true), ("@t:" + q), true);
+        })()
+        : pubSet
+    ));
   }
 }
 
@@ -2450,18 +2457,13 @@ function xalPreflightAndKey(cacheDir, outElf, target, tcMode, bytes, workers) {
   }
 }
 
-/** Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key. */
-/** @param {string} tcMode @param {boolean} verifyIr @param {string} fpc @param {boolean} o2 @param {string} acrMode @returns {string} */
-function xalCompilerBuildModeEx(tcMode, verifyIr, fpc, o2, acrMode) {
+/** Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key. */
+/** @param {string} tcMode @param {boolean} verifyIr @param {string} fpc @param {boolean} o2 @param {string} acrMode @param {string} a64Lse @returns {string} */
+function xalCompilerBuildModeEx(tcMode, verifyIr, fpc, o2, acrMode, a64Lse) {
   const m0 = xalCompilerBuildMode(tcMode, verifyIr, fpc);
   const m1 = (al_truthy(o2) ? (m0 + "+O2") : m0);
-  if (al_equal(acrMode, "acr")) {
-    return (m1 + "+acr");
-  } else if (al_equal(acrMode, "acr-coop")) {
-    return (m1 + "+acr-coop");
-  } else {
-    return m1;
-  }
+  const m2 = (al_equal(acrMode, "acr") ? (m1 + "+acr") : (al_equal(acrMode, "acr-coop") ? (m1 + "+acr-coop") : m1));
+  return xalCompilerBuildModeLse(m2, a64Lse);
 }
 
 /** Detect the `+O2` optimization suffix in a compiler build mode. */
@@ -2482,17 +2484,34 @@ function xalAcrModeOf(mode) {
   }
 }
 
+/** Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode. */
+// local
+/** @param {string} mode @returns {unknown} */
+function xalA64LseDdFlag(mode) {
+  if ((stringFind(mode, "+no-a64-lse", 0n) >= 0n)) {
+    return "--no-a64-lse";
+  } else if ((stringFind(mode, "+a64-lse", 0n) >= 0n)) {
+    return "--a64-lse";
+  } else {
+    return null;
+  }
+}
+
 /** Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`). */
 /** @param {string} mode @returns {XalStrlist} */
 function xalBuildDdFlagsExt(mode) {
   const acr = xalAcrModeOf(mode);
+  const lse = xalA64LseDdFlag(mode);
   return append(
     (al_truthy(xalVerifyIrModeP(mode)) ? ["--verify-ir"] : null),
     append(
       ((stringFind(mode, "+fp-contract=fast", 0n) >= 0n) ? ["--fp-contract=fast"] : null),
       append(
         (al_truthy(xalO2ModeP(mode)) ? ["-O2"] : null),
-        (al_equal(acr, "acr") ? ["--acr"] : (al_equal(acr, "acr-coop") ? ["--acr-coop"] : null))
+        append(
+          (al_equal(acr, "acr") ? ["--acr"] : (al_equal(acr, "acr-coop") ? ["--acr-coop"] : null)),
+          (al_truthy(lse) ? [lse] : null)
+        )
       )
     )
   );
@@ -2828,18 +2847,37 @@ function xalRunMissBuildChecked(userPaths, fstats, srcMap, mkey, planPath, manif
   const rtRaw = xalReadAuthentic(secret, rtX2);
   const rtHit = al_bool((!(rtRaw === null)));
   const rtEntry = (al_equal(target, "aarch64-linux") ? "xa-compile-rt-xao-a64" : (al_truthy(acrP) ? "xa-compile-rt-acr-xao-air-x64" : "xa-compile-rt-xao-air-x64"));
+  const rtBmode = (
+    al_truthy(isA64)
+      ? ((stringFind(tcMode, "+no-a64-lse", 0n) >= 0n) ? "+no-a64-lse" : ((stringFind(tcMode, "+a64-lse", 0n) >= 0n) ? "+a64-lse" : null))
+      : null
+  );
   const rtJob = (
     (!al_truthy(rtHit))
-      ? [
-        sym("base"),
-        compilerBin,
-        rtEntry,
-        (al_truthy(acrP) ? "_runtime_acr" : "_runtime"),
-        cacheDir,
-        rtX2,
-        200000n,
-        secret
-      ]
+      ? (
+        al_truthy(rtBmode)
+          ? [
+            sym("base"),
+            compilerBin,
+            rtEntry,
+            (al_truthy(acrP) ? "_runtime_acr" : "_runtime"),
+            cacheDir,
+            rtX2,
+            200000n,
+            secret,
+            rtBmode
+          ]
+          : [
+            sym("base"),
+            compilerBin,
+            rtEntry,
+            (al_truthy(acrP) ? "_runtime_acr" : "_runtime"),
+            cacheDir,
+            rtX2,
+            200000n,
+            secret
+          ]
+      )
       : null
   );
   const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);

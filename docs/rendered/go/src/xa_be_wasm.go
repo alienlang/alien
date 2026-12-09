@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 263 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2644,6 +2644,7 @@ func xaBeWasmStubSpecs() any {
 				nil,
 			},
 			[]any{"rt_wasm_host_return", nil, nil, nil, nil},
+			[]any{"rt_wasm_sync_memlim", nil, nil, nil, nil},
 		},
 	)
 }
@@ -3006,6 +3007,28 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		"rt_wasm_reset_state"([]any{[]any{127}, xaBeWasmResetStateBody(mc)}),
 		"rt_wasm_restore_state"([]any{nil, xaBeWasmRestoreStateBody(mc)}),
 		"rt_wasm_host_return"([]any{[]any{127}, xaBeWasmHostReturnBody(mc)}),
+		"rt_wasm_sync_memlim"(
+			[]any{
+				[]any{126},
+				xaBeWasmAsm(
+					nil,
+					msize(),
+					op(173),
+					i64(16),
+					op(134),
+					i64(4096),
+					op(125),
+					ltee(0),
+					gget(xaBeWasmGMemlim()),
+					op(82),
+					if_(64),
+					lget(0),
+					gset(xaBeWasmGMemlim()),
+					xaBeWasmSyncLims([]any{1, 2, 4, 8, 16}),
+					end(),
+				),
+			},
+		),
 		else_(xaBeWasmCompactStubBody(nm, mc)),
 	)
 }
@@ -3434,6 +3457,7 @@ func xaBeWasmRestoreImpRec(mc any, acc any) any {
 func xaBeWasmHostReturnBody(mc any) any {
 	return xaBeWasmAsm(
 		nil,
+		callFn("rt_wasm_sync_memlim", mc),
 		xaBeWasmRestoreImpRec(mc),
 		lget(0),
 		mem(41, 3, 40),
@@ -4282,11 +4306,13 @@ func xaBeWasmInitCatch(mc any, acc any) any {
 	}
 }
 
-// Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
-// rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+// Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
+// in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
+// shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 func xaBeWasmEnter(mc any, acc any) any {
 	return xaBeWasmAsm(
 		acc,
+		callFn("rt_wasm_sync_memlim", mc),
 		gget(xaBeWasmGAct()),
 		if_(64),
 		callFn("rt_wasm_reset_state", mc),
@@ -4433,21 +4459,27 @@ func xaBeWasmFfiOut(ty any, mc any, acc any) any {
 	)
 }
 
-// Zero/sentinel value of an FFI result valtype for error returns.
-func xaBeWasmFfiZero(ty any, acc any) any {
+// Error sentinel value of an FFI result valtype for export-c error returns.
+func xaBeWasmFfiErrVal(ty any, onErr any, acc any) any {
 	vt := xaBeWasmFfiVt(ty)
 	s := alStr(ty)
+	v := func() any { if (onErr == nil) { return 0 }; return onErr }()
 	if alEqual(s, "void") {
 		return acc
 	} else if (vt == 126) {
-		return xaObjWasmI64Const(0, acc)
+		return xaObjWasmI64Const(v, acc)
 	} else if (vt == 124) {
 		return xaObjWasmF64ConstBits(0, acc)
 	} else if (vt == 125) {
 		return xaObjWasmF32ConstBits(0, acc)
 	} else {
-		return xaObjWasmI32Const(0, acc)
+		return xaObjWasmI32Const(v, acc)
 	}
+}
+
+// Zero/sentinel value of an FFI result valtype for error returns.
+func xaBeWasmFfiZero(ty any, acc any) any {
+	return xaBeWasmFfiErrVal(ty, 0, acc)
 }
 
 // Convert each export parameter into a val stored in frame slot i.
@@ -4512,7 +4544,7 @@ func xaBeWasmGenExport(d any, mc any) any {
 		xaBeWasmAccAppend(call),
 		xaBeWasmFfiOut(ret, mc),
 	)
-	a0 := xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiZero(ret, nil), mc)
+	a0 := xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiErrVal(ret, xaFfiExpOnError(d), nil), mc)
 	return []any{
 		csym,
 		pvts,
@@ -5025,31 +5057,6 @@ func xaBeWasmTypeIdx(pv any, rv any, mc any) any {
 	}
 }
 
-// Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
-// resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
-func xaBeWasmFinishFuncs(recs any, amap any, mc any, acc any, names any) any {
-	if (recs == nil) {
-		return []any{reverse(acc), mc, reverse(names)}
-	} else {
-		r := alHead(recs)
-		tr := xaBeWasmTypeIdx(nth(1, r), nth(2, r), mc)
-		pp := xaObjWasmPpBody(
-			xaBeWasmResolveBody(nth(4, r), amap, nil),
-			xaObjWasmLen(nth(1, r)),
-			nth(3, r),
-			nth(2, r),
-			xaBeWasmFidx("rt_wasm_oob_trap", mc),
-		)
-		return xaBeWasmFinishFuncs(
-			alTail(recs),
-			amap,
-			alTail(tr),
-			alCons([]any{alHead(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)}, acc),
-			alCons(nth(0, r), names),
-		)
-	}
-}
-
 // Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
 func xaBeWasmNameByNew(names any, i any, remap any, m any) any {
 	if (names == nil) {
@@ -5222,28 +5229,6 @@ func xaBeWasmGenExports(exps any, mc any, acc any) any {
 	}
 }
 
-// Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`.
-func xaBeWasmCollectBodyRefs(rev any, m any) any {
-	if (rev == nil) {
-		return m
-	} else {
-		x := alHead(rev)
-		return xaBeWasmCollectBodyRefs(
-			alTail(rev),
-			func() any { if (pairp(x) && (alEq(alHead(x), alSym("a64")) || alEq(alHead(x), alSym("a32")))) { return alPut(m, nth(1, x), true) }; return m }(),
-		)
-	}
-}
-
-// Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`.
-func xaBeWasmCollectRecsRefs(recs any, m any) any {
-	if (recs == nil) {
-		return m
-	} else {
-		return xaBeWasmCollectRecsRefs(alTail(recs), xaBeWasmCollectBodyRefs(nth(4, alHead(recs)), m))
-	}
-}
-
 // Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`.
 func xaBeWasmUsedFnclos(names any, mod any, refLbls any, acc any) any {
 	if (names == nil) {
@@ -5377,34 +5362,6 @@ func xaBeWasmWasiImports(wasi any) any {
 	}
 }
 
-// Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
-// `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
-func xaBeWasmLayoutData(preRecs any, bcloRefs any, mc3 any) any {
-	rtdata := xaNormInsts(xaBeWasmRtData(bcloRefs))
-	owndata := xaBeWasmOwnData()
-	refLbls := xaBeWasmCollectDataRefs(
-		owndata,
-		xaBeWasmCollectDataRefs(rtdata, xaBeWasmCollectRecsRefs(preRecs, map[any]any{})),
-	)
-	udata := xaBeWasmUserDataFor(alGet(mc3, "cmod"), refLbls)
-	dataAll := xaAppendFast(rtdata, xaAppendFast(udata, owndata))
-	base := xaBeWasmDataBase(mc3)
-	p1 := xaBeWasmDataPass1(dataAll, base, map[any]any{})
-	ffiBase := xaBeWasmAlign(alHead(p1), 65536)
-	ffiLimit := (ffiBase + xaBeWasmFfiSize(mc3))
-	mmapBase := ffiLimit
-	amap := func() any {
-		__th_1 := alTail(p1)
-		__th_2 := xaBeWasmMput("rt_wasm_scratch_cells", xaBeWasmScratch(mc3), __th_1)
-		__th_3 := xaBeWasmMput("rt_wasm_mmap_base", mmapBase, __th_2)
-		__th_4 := xaBeWasmMput("rt_wasm_ffi_base", ffiBase, __th_3)
-		return xaBeWasmMput("rt_wasm_ffi_limit", ffiLimit, __th_4)
-	}()
-	p2 := xaBeWasmDataPass2(dataAll, base, amap, mc3, nil)
-	segs := xaBeWasmSegments(reverse(alHead(p2)), base)
-	return []any{segs, amap, ffiBase, ffiLimit, mmapBase, alTail(p2)}
-}
-
 // Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	ffiPrivP := alAnd(pairp(exts), func() any { return xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") })
@@ -5423,8 +5380,8 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			"rt_intern_buf",
 			"rt_cstr_to_num",
 			"rt_b_cons",
-			"rt_b_vec",
 			"rt_b_map_from_pairs",
+			"rt_b_vec",
 			"rt_err_arity_clo",
 			"rt_err_notfn",
 			"rt_err_not_vec",
@@ -5444,18 +5401,6 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			"rt_w1s_io_err",
 			"rt_w1s_chk_cap",
 			"rt_u64_to_val",
-			"rt_ffi_i64_to_val",
-			"rt_ffi_u64_to_val",
-			"rt_ffi_val_to_i64",
-			"rt_ffi_val_to_u64",
-			"rt_ffi_val_to_i32",
-			"rt_ffi_val_to_u32",
-			"rt_ffi_box_f64",
-			"rt_ffi_val_to_f64",
-			"rt_ffi_val_to_f32",
-			"rt_ffi_val_to_bool",
-			"rt_ffi_bool_to_val",
-			"rt_ffi_cstr_to_val",
 		},
 	)
 	rtPr := xaAirRtShakenModAndLblMapOpts(td, lmod, extraRoots, nil)
@@ -5583,16 +5528,20 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			),
 		),
 	)
-	dl := xaBeWasmLayoutData(preRecs, bcloRefs1, mc3)
+	genNames := xaBeWasmRecNames(xaAppendFast(gens, helpers), nil)
+	exports0 := alCons([]any{"memory", 2, 0}, xaBeWasmExportsFor(genNames, alWrap((genBase + 2)), nil))
+	expFidxs := xaBeWasmExportFidxs(exports0, nil)
+	dl := xaBeWasmLayoutDataShaken(preRecs, nimp, expFidxs, bcloRefs1, mc3)
 	segs := nth(0, dl)
 	amap := nth(1, dl)
 	ffiBase := nth(2, dl)
 	ffiLimit := nth(3, dl)
 	mmapBase := nth(4, dl)
 	mc4 := nth(5, dl)
+	liveSeen := nth(6, dl)
 	thunks := xaBeWasmThunkRecs(alGet(mc4, "thunk-ord"), mc4, nil)
 	allRecs := xaAppendFast(preRecs, thunks)
-	fin := xaBeWasmFinishFuncs(allRecs, amap, mc4, nil, nil)
+	fin := xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, nil, nil)
 	mc5 := nth(1, fin)
 	impR := xaBeWasmImportTypes(imports, mc5, nil)
 	mc6 := alTail(impR)
@@ -5602,10 +5551,8 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	maxPages := nth(1, mplan)
 	impMem := nth(2, mplan)
 	nthunk := alGet(mc6, "nthunk")
-	genNames := xaBeWasmRecNames(xaAppendFast(gens, helpers), nil)
-	exports0 := alCons([]any{"memory", 2, 0}, xaBeWasmExportsFor(genNames, alWrap((genBase + 2)), nil))
 	tslots := xaBeWasmIotaFrom(thunkBase, nthunk, nil)
-	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, xaBeWasmExportFidxs(exports0, nil)))
+	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, expFidxs))
 	remap := alTail(shk)
 	exports := xaBeWasmRemapExports(exports0, remap, nil)
 	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), alHead(shk))
