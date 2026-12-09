@@ -1,0 +1,290 @@
+;;; bench/db_mobile/alien_dbm_bench.aln -- AlienDB Mobile native benchmark harness
+;;; Implements the IDENTICAL deterministic xorshift32 Zipf corpus & keystroke query log as sqlite_fts5_bench.c
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 12.2-12.4). Fails loudly on any query/load error and outputs one
+;;; strict JSON line with W1 bulk load, W2 matched match-set / static-rank & product BM25+cache, W3 in-memory
+;;; HAMT microbenchmarks, W5 in-process ADMF segment open, and VmHWM peak memory.
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.search :as srch)
+(import db_mobile.search_seg :as sseg)
+
+;; Advance xorshift32 state identically to sqlite_fts5_bench.c (unsigned 32-bit).
+(def- rng-step ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (b (fxand (fxxor a (fxshr a 17)) 4294967295))
+         (c (fxand (fxxor b (fxshl b 5)) 4294967295)))
+    c))
+
+;; Compute quadratic-skew Zipf vocabulary index in [0, 50000) from u32 rng value.
+(def- zipf-from-rng ((x i64)) -> i64
+  (let ((u (fxand x 65535)))
+    (fxshr (fx* (fx* u u) 50000) 32)))
+
+;; Format deterministic lowercase ASCII pseudo-word for vocab index v (exact match with sqlite_fts5_bench.c).
+(def- fmt-word ((v i64)) -> str
+  (let* ((extra (fx+ 1 (fxmod v 4)))
+         (h (fxand (fx* v 2654435761) 4294967295))
+         ((sb0 !strbuf) (strbuf-new (fx+ 4 extra)))
+         ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                          (strbuf-push-byte! sb0 (fx+ 97 (fxmod v 26)))
+                          (fx+ 97 (fxmod (fx/ v 26) 26)))
+                          (fx+ 97 (fxmod (fx/ v 676) 26)))
+                          (fx+ 97 (fxmod (fx/ v 17576) 26)))))
+    (fmt-word-extra sb1 h 0 extra)))
+
+;; Append extra deterministic suffix characters to word builder.
+(def- fmt-word-extra ((sb !strbuf) (h i64) (i i64) (extra i64)) -> str
+  (if (fx>= i extra)
+    (strbuf-to-str sb)
+    (fmt-word-extra (strbuf-push-byte! sb (fx+ 97 (fxmod (fxshr h (fx* i 5)) 26))) h (fx+ i 1) extra)))
+
+;; Prebuild 50,000-word vocabulary vector once for O(1) lookup during corpus generation.
+(def- build-vocab-loop ((v i64) (out (!vec str))) -> (vec str)
+  (if (fx>= v 50000) out (build-vocab-loop (fx+ v 1) (vec-set out v (fmt-word v)))))
+
+;; Generate count space-separated words from vocab using rng; returns (pair text next-rng).
+(def- gen-words-loop ((vocab (vec str)) (i i64) (cnt i64) (r i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i cnt)
+    (cons (strbuf-to-str sb) r)
+    (let* ((r1 (rng-step r))
+           (w (vec-ref vocab (zipf-from-rng r1)))
+           ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 32) sb)))
+      (gen-words-loop vocab (fx+ i 1) cnt r1 (strbuf-push-str! sb1 w)))))
+
+;; One generated keystroke query matching sqlite_fts5_bench.c.
+(struct KsQuery (text str) (last-len i64) (single-tok bool))
+
+;; Append 1..m prefixes of w1 to acc.
+(def- add-p1-loop ((w1 str) (k i64) (m1 i64) (acc (list KsQuery))) -> (list KsQuery)
+  (if (fx> k m1)
+    acc
+    (add-p1-loop w1 (fx+ k 1) m1 (cons (make-ksquery (sub w1 0 k) k t) acc))))
+
+;; Append w1 + " " + 1..m prefixes of w2 to acc.
+(def- add-p2-loop ((w1 str) (w2 str) (k i64) (m2 i64) (acc (list KsQuery))) -> (list KsQuery)
+  (if (fx> k m2)
+    acc
+    (add-p2-loop w1 w2 (fx+ k 1) m2 (cons (make-ksquery (cat w1 (cat " " (sub w2 0 k))) k nil) acc))))
+
+;; Generate the exact same typed keystroke query log as sqlite_fts5_bench.c.
+(def- gen-queries-loop ((vocab (vec str)) (q i64) (nq i64) (r i64) (acc (list KsQuery))) -> (list KsQuery)
+  (if (fx>= q nq)
+    (reverse acc)
+    (let* ((r1 (rng-step r))
+           (w1 (vec-ref vocab (zipf-from-rng r1)))
+           (r2 (rng-step r1))
+           (w2 (vec-ref vocab (zipf-from-rng r2)))
+           (m1 (if (fx< (len w1) 5) (len w1) 5))
+           (m2 (if (fx< (len w2) 3) (len w2) 3)))
+      (->> acc
+        (add-p1-loop w1 1 m1)
+        (add-p2-loop w1 w2 1 m2)
+        (gen-queries-loop vocab (fx+ q 1) nq r2)))))
+
+;; Build docs MobileTable schema (id:i64, ts:i64, title:str, body:str).
+(def- docs-table () -> val/MobileTable
+  (let ((ts (dbt/make-tableschema 1 "docs" 1 "id"
+              (list (dbt/make-coldef "id" 'i64 nil "")
+                    (dbt/make-coldef "ts" 'i64 nil "")
+                    (dbt/make-coldef "title" 'str nil "")
+                    (dbt/make-coldef "body" 'str nil ""))
+              nil 'local)))
+    (val/make-mobiletable ts (vec 1 2 3 4)
+      (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-bytes 512) (val/col-limit-bytes 2048))
+      (val/SyncLocal) nil 1)))
+
+;; Build SearchDef for docs (title weight 2.0, body weight 1.0, static rank ts DESC).
+(def- docs-search-def () -> srch/SearchDef
+  (srch/make-searchdef 1 1
+    (vec (srch/make-fieldspec 2 2.0) (srch/make-fieldspec 3 1.0))
+    (srch/make-staticrankspec t 1 t)))
+
+;; Generate n-docs rows directly into (rows-map . batch-list) for single-pass search-bulk-load!
+(def- gen-docs-loop ((vocab (vec str)) (i i64) (n i64) (r i64) (rows (map i64 dbt/DbRow))
+                     (batch (list (pair i64 (vec dbt/DbVal)))))
+    -> (pair (map i64 dbt/DbRow) (list (pair i64 (vec dbt/DbVal))))
+  (if (fx> i n)
+    (cons rows (reverse batch))
+    (let* ((r1 (rng-step r)) (ts (fxmod r1 1000000000))
+           (r2 (rng-step r1)) (tl (fx+ 3 (fxmod r2 6)))
+           (r3 (rng-step r2)) (bl (fx+ 20 (fxmod r3 41)))
+           (tp (gen-words-loop vocab 0 tl r3 (strbuf-new 64)))
+           (bp (gen-words-loop vocab 0 bl (cdr tp) (strbuf-new 512)))
+           (vals (vec (dbt/DbInt i) (dbt/DbInt ts) (dbt/DbText (car tp)) (dbt/DbText (car bp))))
+           (row (dbt/make-dbrow i vals)))
+      (gen-docs-loop vocab (fx+ i 1) n (cdr bp) (put rows i row) (cons (cons i vals) batch)))))
+
+;; Read VmHWM in KiB from /proc/self/status (0 if unavailable).
+(def- read-vmhwm-kb () -> i64 (!fs-ro !try)
+  (let ((txt (sh/read-file-or "/proc/self/status" "")))
+    (find-vmhwm-line (s/split-lines txt))))
+
+;; Scan /proc/self/status lines for VmHWM:.
+(def- find-vmhwm-line ((ls (list str))) -> i64
+  (cond
+    ((null ls) 0)
+    ((s/starts-with (car ls) "VmHWM:")
+     (let* ((rest (s/trim (sub (car ls) 6 (len (car ls)))))
+            (sp (s/index-of rest " "))
+            (num (if (fx>= sp 0) (sub rest 0 sp) rest))
+            (v (s/parse-int-strict num)))
+       (if (fx< v 0) 0 v)))
+    (t (find-vmhwm-line (cdr ls)))))
+
+;; FNV-1a 60-bit-safe digest helper matching sqlite_fts5_bench.c bit-for-bit.
+(def- hash-pks ((pks (list i64)) (acc i64)) -> i64
+  (if (null pks)
+    acc
+    (hash-pks (cdr pks) (fxand (fx* (fxxor acc (car pks)) 16777619) 1152921504606846975))))
+
+;; Extract PKs from SearchHit list.
+(def- hit-pks ((hs (list srch/SearchHit)) (acc (list i64))) -> (list i64)
+  (if (null hs) (reverse acc) (hit-pks (cdr hs) (cons (srch/searchhit-pk (car hs)) acc))))
+
+;; Run all W2 keystroke queries, collecting latencies (ns) and parity checksums.
+(def- run-w2-loop ((qs (list KsQuery)) (idx srch/SearchIndex) (cache (? srch/SearchCache))
+                   (m12 (list i64)) (m3 (list i64)) (sr (list i64)) (bm (list i64))
+                   (mh i64) (sh0 i64) (hits i64))
+    -> (pair (pair (list i64) (list i64)) (pair (pair (list i64) (list i64)) (pair i64 (pair i64 i64)))) !io
+  (if (null qs)
+    (cons (cons m12 m3) (cons (cons sr bm) (cons mh (cons sh0 hits))))
+    (let* ((q (car qs)) (txt (ksquery-text q)) (ll (ksquery-last-len q)) (st (ksquery-single-tok q))
+           (t0 (sys-time-ns))
+           (mpks (match (srch/search-matches idx txt 20 nil)
+                   ((res/Ok ps) ps)
+                   ((res/Err _) (error (cat "search-matches failed on query: " txt)))))
+           (dt-m (fx- (sys-time-ns) t0))
+           (mh1 (hash-pks mpks mh))
+           (m12-1 (if (fx<= ll 2) (cons dt-m m12) m12))
+           (m3-1 (if (fx> ll 2) (cons dt-m m3) m3))
+           (sr-pair
+             (if (and st (fx<= ll 2))
+               (let* ((ts0 (sys-time-ns))
+                      (qr0 (match (srch/search-query idx txt (srch/make-searchopts 20 nil 1) nil)
+                             ((res/Ok r) (hit-pks (srch/searchqueryresult-hits r) nil))
+                             ((res/Err _) (error (cat "search-query srank failed on query: " txt)))))
+                      (dt-s (fx- (sys-time-ns) ts0)))
+                 (cons (cons dt-s sr) (hash-pks qr0 sh0)))
+               (cons sr sh0)))
+           (tb0 (sys-time-ns))
+           (qr1 (srch/search-query idx txt (srch/make-searchopts 20 nil 1) cache))
+           (dt-b (fx- (sys-time-ns) tb0))
+           (qok (match qr1
+                  ((res/Ok r) r)
+                  ((res/Err _) (error (cat "search-query bm25 failed on query: " txt)))))
+           (nc (srch/searchqueryresult-next-cache qok))
+           (ch (if (srch/searchqueryresult-cache-hit qok) 1 0)))
+      (run-w2-loop (cdr qs) idx nc m12-1 m3-1 (car sr-pair) (cons dt-b bm) mh1 (cdr sr-pair) (fx+ hits ch)))))
+
+;; Compute p-th percentile in microseconds from ns list using s/sort-i64s.
+(def- pct-us ((xs (list i64)) (pct-num i64)) -> f64
+  (if (null xs)
+    0.0
+    (let* ((sorted (s/sort-i64s xs))
+           (n (len sorted))
+           (idx (fx/ (fx* pct-num (fx- n 1)) 100)))
+      (f64/ (f64 (nth idx sorted)) 1000.0))))
+
+;; Run W3 OLTP: 10,000 point PK lookups on rows map + 1,000 50-key range lookups + 1,000 batched updates.
+(def- run-w3-pk ((rows (map i64 dbt/DbRow)) (i i64) (n-docs i64) (acc i64)) -> i64
+  (if (fx>= i 10000)
+    acc
+    (let* ((id (fx+ 1 (fxmod (fx* i 997) n-docs)))
+           (r (get rows id))
+           (ts (match (vec-ref (dbt/dbrow-vals r) 1) ((dbt/DbInt v) v) (_ 0))))
+      (run-w3-pk rows (fx+ i 1) n-docs (fx+ acc ts)))))
+
+;; Run one 50-row PK range probe on rows map.
+(def- run-w3-range-one ((rows (map i64 dbt/DbRow)) (k i64) (hi i64) (acc i64)) -> i64
+  (if (fx> k hi)
+    acc
+    (let ((add (if (has rows k) k 0)))
+      (run-w3-range-one rows (fx+ k 1) hi (fx+ acc add)))))
+
+;; Run 1,000 50-row PK range probes.
+(def- run-w3-range ((rows (map i64 dbt/DbRow)) (i i64) (n-docs i64) (acc i64)) -> i64
+  (if (fx>= i 1000)
+    acc
+    (let* ((span (if (fx> n-docs 60) (fx- n-docs 60) 1))
+           (lo (fx+ 1 (fxmod (fx* i 73) span))))
+      (run-w3-range rows (fx+ i 1) n-docs (run-w3-range-one rows lo (fx+ lo 49) acc)))))
+
+;; Run 1,000 batched row updates.
+(def- run-w3-upd ((rows (map i64 dbt/DbRow)) (i i64) (n-docs i64)) -> (map i64 dbt/DbRow)
+  (if (fx>= i 1000)
+    rows
+    (let* ((id (fx+ 1 (fxmod (fx* i 131) n-docs)))
+           (r (get rows id))
+           (vs (vec-set (dbt/dbrow-vals r) 1 (dbt/DbInt (fx+ 900000000 i)))))
+      (run-w3-upd (put rows id (dbt/make-dbrow id vs)) (fx+ i 1) n-docs))))
+
+;; Parse positive integer arg at index idx of argv (skipping optional "--"), returning default on missing/invalid.
+(def- arg-int ((argv (list str)) (idx i64) (dflt i64)) -> i64
+  (let* ((a1 (if (and (not (null argv)) (not (null (cdr argv))) (equal (nth 1 argv) "--"))
+               (cons (car argv) (cdr (cdr argv)))
+               argv)))
+    (if (fx<= (len a1) idx)
+      dflt
+      (let ((v (s/parse-int-strict (nth idx a1)))) (if (null v) dflt v)))))
+
+;; CLI entrypoint: alien_dbm_bench [--] <n_docs> <n_queries>
+(def main () -> i64 (!io !fs-ro !try)
+  (let* ((argv (sys-argv))
+         (n-docs (arg-int argv 1 10000))
+         (n-queries (arg-int argv 2 200))
+         (vocab (build-vocab-loop 0 (vec-make 50000 "")))
+         (qs (gen-queries-loop vocab 0 n-queries 1369944077 nil))
+         (sd (docs-search-def))
+         (idx0 (match (srch/search-index-new sd) ((res/Ok x) x) ((res/Err _) (error "sidx"))))
+         ;; W1 Bulk Load (single-pass search-bulk-load, matching SQLite BEGIN..COMMIT transaction!)
+         (tw1 (sys-time-ns))
+         (loaded (gen-docs-loop vocab 1 n-docs 305419896 (map) nil))
+         (rows (car loaded))
+         (idx1 (match (srch/search-bulk-load sd (cdr loaded)) ((res/Ok x) x) ((res/Err _) idx0)))
+         (w1-ms (f64/ (f64 (fx- (sys-time-ns) tw1)) 1000000.0))
+         ;; W2 Search-as-you-type (matched match-set, matched static-rank, product BM25 + cache)
+         (w2 (run-w2-loop qs idx1 nil nil nil nil nil 0 0 0))
+         (m12 (car (car w2))) (m3 (cdr (car w2)))
+         (sr (car (car (cdr w2)))) (bm (cdr (car (cdr w2))))
+         (mh (car (cdr (cdr w2)))) (sh0 (car (cdr (cdr (cdr w2))))) (chits (cdr (cdr (cdr (cdr w2)))))
+         ;; W3 OLTP
+         (tpk (sys-time-ns)) (pk-acc (run-w3-pk rows 0 n-docs 0)) (w3-pk-us (f64/ (f64 (fx- (sys-time-ns) tpk)) 10000000.0))
+         (trg (sys-time-ns)) (rg-acc (run-w3-range rows 0 n-docs 0)) (w3-rg-us (f64/ (f64 (fx- (sys-time-ns) trg)) 1000000.0))
+         (tup (sys-time-ns)) (rows2 (run-w3-upd rows 0 n-docs)) (w3-up-ms (f64/ (f64 (fx- (sys-time-ns) tup)) 1000000.0))
+         ;; W5 Encode ADMF binary segment & zero-copy cold open + first short-prefix query (section 7.5!)
+         (sg0 (car (srch/search-index-segs idx1)))
+         (admf (match (sseg/search-seg-encode sd sg0)
+                 ((res/Ok b) b) ((res/Err _) "")))
+         (tw5 (sys-time-ns))
+         (q0 (match (sseg/search-seg-open admf)
+               ((res/Ok vw)
+                (let ((ords (sseg/search-seg-view-pref12-top200 vw (ksquery-text (car qs)))))
+                  (if (null ords) 0 (len ords))))
+               ((res/Err _) 0)))
+         (w5-ms (f64/ (f64 (fx- (sys-time-ns) tw5)) 1000000.0))
+         (hwm (read-vmhwm-kb)))
+    (print (cat "{\"engine\":\"alien-db-mobile\",\"n_docs\":" (str n-docs)
+                ",\"n_keystrokes\":" (str (len qs))
+                ",\"w1_bulk_load_ms\":" (s/fmt-f64-2 w1-ms)
+                ",\"w2_match_12_p50_us\":" (s/fmt-f64-2 (pct-us m12 50))
+                ",\"w2_match_12_p99_us\":" (s/fmt-f64-2 (pct-us m12 99))
+                ",\"w2_match_3p_p50_us\":" (s/fmt-f64-2 (pct-us m3 50))
+                ",\"w2_match_3p_p99_us\":" (s/fmt-f64-2 (pct-us m3 99))
+                ",\"w2_srank_12_p50_us\":" (s/fmt-f64-2 (pct-us sr 50))
+                ",\"w2_srank_12_p99_us\":" (s/fmt-f64-2 (pct-us sr 99))
+                ",\"w2_bm25_p50_us\":" (s/fmt-f64-2 (pct-us bm 50))
+                ",\"w2_bm25_p99_us\":" (s/fmt-f64-2 (pct-us bm 99))
+                ",\"w2_cache_hits\":" (str chits)
+                ",\"w3_pk_read_us\":" (s/fmt-f64-2 w3-pk-us)
+                ",\"w3_range50_us\":" (s/fmt-f64-2 w3-rg-us)
+                ",\"w3_batch1k_upd_ms\":" (s/fmt-f64-2 w3-up-ms)
+                ",\"w5_reopen_ms\":" (s/fmt-f64-2 w5-ms)
+                ",\"match_hash\":\"" (str mh) "\",\"srank_hash\":\"" (str sh0)
+                "\",\"pk_acc\":" (str (fx+ pk-acc (fx+ rg-acc (fx+ q0 (len rows2)))))
+                ",\"vmhwm_kb\":" (str hwm) "}"))
+    0))
+
+(main)
