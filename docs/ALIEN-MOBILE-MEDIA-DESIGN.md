@@ -115,32 +115,60 @@ Non-goals: JPEG and GIF codec changes, lossy WebP encoding, AVIF and HEIC, GPU s
 
 ### 2.2 PNG decode
 
-| Workload | Alien (ms) | libpng (ms) |
-|---|---:|---:|
-| photo 1920x1080 RGB8 | 83.8 (82.5 to 88.3) | 42.0 (41.9 to 42.0) |
-| photo 1920x1080 RGB8 Adam7 | 114.8 (114.8 to 115.7) | 53.2 (52.7 to 57.3) |
-| photo 4032x3024 RGB8 | 556.7 (539.2 to 576.2) | 255.5 (255.2 to 256.2) |
-| gray 1920x1080 G8 | 40.0 (39.8 to 40.1) | 22.3 (22.3 to 22.3) |
-| sticker 1024x1024 RGBA8 | 39.7 (39.4 to 40.3) | 24.2 (24.1 to 24.3) |
-| ui 840x630 RGBA8 | 10.0 (10.0 to 11.0) | 7.12 (7.10 to 7.21) |
-| ui 840x630 RGB8 | 9.68 (9.42 to 12.4) | 6.10 (6.06 to 6.56) |
-| ui 840x630 palette8 | 7.25 (6.65 to 9.26) | 2.14 (2.14 to 2.17) |
+- **photo 1920x1080 RGB8:**
+  - **Alien (ms):** 83.8 (82.5 to 88.3)
+  - **libpng (ms):** 42.0 (41.9 to 42.0)
+- **photo 1920x1080 RGB8 Adam7:**
+  - **Alien (ms):** 114.8 (114.8 to 115.7)
+  - **libpng (ms):** 53.2 (52.7 to 57.3)
+- **photo 4032x3024 RGB8:**
+  - **Alien (ms):** 556.7 (539.2 to 576.2)
+  - **libpng (ms):** 255.5 (255.2 to 256.2)
+- **gray 1920x1080 G8:**
+  - **Alien (ms):** 40.0 (39.8 to 40.1)
+  - **libpng (ms):** 22.3 (22.3 to 22.3)
+- **sticker 1024x1024 RGBA8:**
+  - **Alien (ms):** 39.7 (39.4 to 40.3)
+  - **libpng (ms):** 24.2 (24.1 to 24.3)
+- **ui 840x630 RGBA8:**
+  - **Alien (ms):** 10.0 (10.0 to 11.0)
+  - **libpng (ms):** 7.12 (7.10 to 7.21)
+- **ui 840x630 RGB8:**
+  - **Alien (ms):** 9.68 (9.42 to 12.4)
+  - **libpng (ms):** 6.10 (6.06 to 6.56)
+- **ui 840x630 palette8:**
+  - **Alien (ms):** 7.25 (6.65 to 9.26)
+  - **libpng (ms):** 2.14 (2.14 to 2.17)
 
 - Alien is slower than libpng on every workload.
   - Smallest gap: `1.41x` (ui RGBA8).
   - Photos: `2.00x` to `2.18x`.
   - Largest gap: `3.38x` (palette8).
 
-| Workload | Wuffs (ms) | Wuffs vs libpng |
-|---|---:|---:|
-| photo 1920x1080 RGB8 | 37.6 | 1.12x faster |
-| photo 1920x1080 RGB8 Adam7 | 46.9 | 1.13x faster |
-| photo 4032x3024 RGB8 | 228.5 | 1.12x faster |
-| gray 1920x1080 G8 | 23.1 | 1.04x slower |
-| sticker 1024x1024 RGBA8 | 21.0 | 1.15x faster |
-| ui 840x630 RGBA8 | 4.94 | 1.44x faster |
-| ui 840x630 RGB8 | 4.66 | 1.31x faster |
-| ui 840x630 palette8 | 0.92 | 2.34x faster |
+- **photo 1920x1080 RGB8:**
+  - **Wuffs (ms):** 37.6
+  - **Wuffs vs libpng:** 1.12x faster
+- **photo 1920x1080 RGB8 Adam7:**
+  - **Wuffs (ms):** 46.9
+  - **Wuffs vs libpng:** 1.13x faster
+- **photo 4032x3024 RGB8:**
+  - **Wuffs (ms):** 228.5
+  - **Wuffs vs libpng:** 1.12x faster
+- **gray 1920x1080 G8:**
+  - **Wuffs (ms):** 23.1
+  - **Wuffs vs libpng:** 1.04x slower
+- **sticker 1024x1024 RGBA8:**
+  - **Wuffs (ms):** 21.0
+  - **Wuffs vs libpng:** 1.15x faster
+- **ui 840x630 RGBA8:**
+  - **Wuffs (ms):** 4.94
+  - **Wuffs vs libpng:** 1.44x faster
+- **ui 840x630 RGB8:**
+  - **Wuffs (ms):** 4.66
+  - **Wuffs vs libpng:** 1.31x faster
+- **ui 840x630 palette8:**
+  - **Wuffs (ms):** 0.92
+  - **Wuffs vs libpng:** 2.34x faster
 
 Ratios are computed from unrounded medians.
 
@@ -148,26 +176,44 @@ Ratios are computed from unrounded medians.
 
 Each phase was timed in its own loop inside one Alien process (one round, medians of 7, 12 MP: 3): the whole decode, the IDAT join, one CRC-32 pass over the whole file, and the inflate. The remainder is the whole decode minus the other three, so it is directional: it also contains parsing, unfiltering, row assembly, allocation, and collection, and per-chunk CRC work inside the decoder differs slightly from one pass over the file. W1 replaces it with harness-timed stages of the pure decoder (Sections 10.1 and 10.2).
 
-| Workload | Alien inflate (ms) | zlib inflate (ms) |
-|---|---:|---:|
-| photo 1080p | 30.5 | 26.0 |
-| photo 12 MP | 194.1 | 165.3 |
-| sticker | 18.7 | 16.1 |
-| ui RGBA8 | 3.80 | 4.64 |
+- **photo 1080p:**
+  - **Alien inflate (ms):** 30.5
+  - **zlib inflate (ms):** 26.0
+- **photo 12 MP:**
+  - **Alien inflate (ms):** 194.1
+  - **zlib inflate (ms):** 165.3
+- **sticker:**
+  - **Alien inflate (ms):** 18.7
+  - **zlib inflate (ms):** 16.1
+- **ui RGBA8:**
+  - **Alien inflate (ms):** 3.80
+  - **zlib inflate (ms):** 4.64
 
-| Workload | Alien CRC-32 (ms) | zlib CRC-32 (ms) |
-|---|---:|---:|
-| photo 1080p | 2.83 | 0.61 |
-| photo 12 MP | 17.6 | 3.77 |
-| sticker | 1.72 | 0.36 |
-| ui RGBA8 | 0.24 | 0.05 |
+- **photo 1080p:**
+  - **Alien CRC-32 (ms):** 2.83
+  - **zlib CRC-32 (ms):** 0.61
+- **photo 12 MP:**
+  - **Alien CRC-32 (ms):** 17.6
+  - **zlib CRC-32 (ms):** 3.77
+- **sticker:**
+  - **Alien CRC-32 (ms):** 1.72
+  - **zlib CRC-32 (ms):** 0.36
+- **ui RGBA8:**
+  - **Alien CRC-32 (ms):** 0.24
+  - **zlib CRC-32 (ms):** 0.05
 
-| Workload | Alien remainder (ms) | Share of Alien total |
-|---|---:|---:|
-| photo 1080p | 50.0 | 60% |
-| photo 12 MP | 328.8 | 61% |
-| sticker | 16.5 | 45% |
-| ui RGBA8 | 5.07 | 56% |
+- **photo 1080p:**
+  - **Alien remainder (ms):** 50.0
+  - **Share of Alien total:** 60%
+- **photo 12 MP:**
+  - **Alien remainder (ms):** 328.8
+  - **Share of Alien total:** 61%
+- **sticker:**
+  - **Alien remainder (ms):** 16.5
+  - **Share of Alien total:** 45%
+- **ui RGBA8:**
+  - **Alien remainder (ms):** 5.07
+  - **Share of Alien total:** 56%
 
 - IDAT join cost:
   - 1080p: `0.13 ms`.
@@ -177,11 +223,11 @@ Each phase was timed in its own loop inside one Alien process (one round, median
 
 Code-level causes found by reading [`lib/png_filter.aln`](../lib/png_filter.aln) (hypotheses until W1 profiles them):
 
-1. The 3-byte-per-pixel Sub, Average, and Paeth row loops build every pair of pixels into a temporary 8-byte string ([`s-paeth3-sb`](../lib/png_filter.aln#L693) calls `(bytes-u64 w6)` then `strbuf-push-slice!`), about one allocation per 6 output bytes.
-2. [`paeth`](../lib/png_filter.aln#L103) selects with branches, which mispredict on photo data.
-3. Paeth and Average at 1 byte per pixel take the generic path ([`s-gen-row`](../lib/png_filter.aln#L747)) with a scratch row and a second copy.
-4. Every row is frozen to a string, then copied into the output `u8-vec` ([`decode-direct-str-rows`](../lib/png_filter.aln#L759)).
-5. Palette rows call [`unpack-plte-row`](../lib/png_filter.aln#L319) per pixel, re-reading the palette and `has-trns` and issuing 3 or 4 separate stores.
+1. The 3-byte-per-pixel Sub, Average, and Paeth row loops built every pair of pixels into a temporary 8-byte string (resolved in W2 inside [`s-paeth3-sb`](../lib/png_unfilter.aln#L344) using inline word pushes).
+2. [`paeth`](../lib/png_geom.aln#L139) selected with branches, which mispredicted on photo data (resolved in W2 with branchless compare-and-select and SWAR lanes).
+3. Paeth and Average at 1 byte per pixel took the generic path ([`s-gen-row`](../lib/png_unfilter.aln#L469)) with a scratch row and a second copy (resolved in W2 with dedicated `bpp=1` and `bpp=2` loops).
+4. Every row is frozen to a string, then copied into the output `u8-vec` ([`decode-direct-str-rows`](../lib/png_filter.aln#L506)).
+5. Palette rows call [`unpack-plte-row`](../lib/png_filter.aln#L767) per pixel, re-reading the palette and `has-trns` and issuing 3 or 4 separate stores.
 6. The zlib inflate in [`zlib-decompress-limit`](../lib/deflate.aln#L712) starts its output at 4 KiB, grows by copying, and runs Adler-32 as a second pass.
 7. CRC-32 uses slicing-by-8 tables at about `1 GB/s`, about 4.7x slower than zlib's braided CRC.
 
@@ -189,38 +235,52 @@ Code-level causes found by reading [`lib/png_filter.aln`](../lib/png_filter.aln)
 
 Timing boundaries differ slightly: the Alien arm builds its `Image` and copies the raster before timing, while the libpng arm builds its row-pointer table inside the timer. W1 times both arms from a resident packed raster to a resident compressed result, including each arm's input adapter and excluding file I/O.
 
-| Workload | Alien (ms) | libpng (ms) |
-|---|---:|---:|
-| photo 1080p RGB8 | 1266 | 686 |
-| sticker RGBA8 | 370 | 387 |
-| ui RGB8 | 73.0 | 32.1 |
-| gray 1080p | 478 | 256 |
+- **photo 1080p RGB8:**
+  - **Alien (ms):** 1266
+  - **libpng (ms):** 686
+- **sticker RGBA8:**
+  - **Alien (ms):** 370
+  - **libpng (ms):** 387
+- **ui RGB8:**
+  - **Alien (ms):** 73.0
+  - **libpng (ms):** 32.1
+- **gray 1080p:**
+  - **Alien (ms):** 478
+  - **libpng (ms):** 256
 
-| Workload | Alien size vs libpng |
-|---|---:|
-| photo 1080p RGB8 | 1.47% larger |
-| sticker RGBA8 | 1.28% smaller |
-| ui RGB8 | 3.46% smaller |
-| gray 1080p | 4.86% larger |
+- **photo 1080p RGB8:** 1.47% larger
+- **sticker RGBA8:** 1.28% smaller
+- **ui RGB8:** 3.46% smaller
+- **gray 1080p:** 4.86% larger
 
 ### 2.5 WebP
 
-| Workload | Alien (ms) | libwebp (ms) |
-|---|---:|---:|
-| VP8L decode, photo 1080p | 145.4 | 41.3 |
-| VP8L decode, sticker | 77.4 | 23.3 |
-| VP8L decode, ui | 10.4 | 2.94 |
-| VP8 lossy decode, photo 1080p q75 | unsupported | 17.9 |
+- **VP8L decode, photo 1080p:**
+  - **Alien (ms):** 145.4
+  - **libwebp (ms):** 41.3
+- **VP8L decode, sticker:**
+  - **Alien (ms):** 77.4
+  - **libwebp (ms):** 23.3
+- **VP8L decode, ui:**
+  - **Alien (ms):** 10.4
+  - **libwebp (ms):** 2.94
+- **VP8 lossy decode, photo 1080p q75:**
+  - **Alien (ms):** unsupported
+  - **libwebp (ms):** 17.9
 
 - Lossy and animated WebP are rejected today ([`find-chunk`](../lib/webp_lossless.aln#L14)).
 - The VP8L fast loop runs only when the image has no color cache and one Huffman group ([`dispatch-loop`](../lib/webp_pixels.aln#L183)). Every fixture misses it because it uses multiple Huffman groups, a color cache, or both (the photo has 23 Huffman groups and no color cache); W1 records the flags per fixture.
 - `CodecLimits` caps a WebP raster at 8 MP ([`codec-limits`](../lib/image_codec.aln#L26)), and the VP8L reader repeats that cap ([`decode-pixels`](../lib/webp_pixels.aln#L253)), so a 12 MP WebP is rejected.
 
-| Encoder | photo 1080p (ms) | photo 1080p size |
-|---|---:|---:|
-| Alien VP8L | 42.0 | 5.33 MB |
-| libwebp preset 0 | 98.3 | 2.13 MB |
-| libwebp preset 6 | 990.9 | 1.88 MB |
+- **Alien VP8L:**
+  - **photo 1080p (ms):** 42.0
+  - **photo 1080p size:** 5.33 MB
+- **libwebp preset 0:**
+  - **photo 1080p (ms):** 98.3
+  - **photo 1080p size:** 2.13 MB
+- **libwebp preset 6:**
+  - **photo 1080p (ms):** 990.9
+  - **photo 1080p size:** 1.88 MB
 
 - Timing boundaries differ slightly: the libwebp timer includes `WebPPictureImportRGBA`, while the Alien arm builds its `Image` before timing. W1 times both arms from resident raw RGBA, including each arm's input adapter.
 - Alien VP8L encode speed against libwebp preset 0:
@@ -234,19 +294,23 @@ Timing boundaries differ slightly: the Alien arm builds its `Image` and copies t
 
 These are throughput references, not equal-output comparisons: no pixels were compared, and the destination-allocation contracts differ. The resampling rows also use different sampling positions and rounding. The gray row's portable formulas match (Alien and libyuv's `ABGRToJ400` C path both compute `(77 * R + 150 * G + 29 * B + 128) >> 8` and ignore alpha), but the timed libyuv build dispatches SIMD code whose parity was not checked. Both arms ran 15 repetitions per round over 3 rounds with rotated order. The Alien arm allocates zeroed outputs and runs its `pmap-vec` strips on the single pinned core. libyuv is shown with reused output buffers (the camera ring-buffer contract) and with a fresh zeroed allocation per call.
 
-| Stage | Alien (ms) | libyuv reused (ms) |
-|---|---:|---:|
-| bilinear 1080p to 720p | 46.1 | 0.70 |
-| box 1080p to 480x270 | 34.4 | 0.30 |
-| RGBA to gray | 12.2 | 0.16 |
-| NV21 to RGBA | missing | 0.34 |
+- **bilinear 1080p to 720p:**
+  - **Alien (ms):** 46.1
+  - **libyuv reused (ms):** 0.70
+- **box 1080p to 480x270:**
+  - **Alien (ms):** 34.4
+  - **libyuv reused (ms):** 0.30
+- **RGBA to gray:**
+  - **Alien (ms):** 12.2
+  - **libyuv reused (ms):** 0.16
+- **NV21 to RGBA:**
+  - **Alien (ms):** missing
+  - **libyuv reused (ms):** 0.34
 
-| Stage | libyuv fresh allocation (ms) |
-|---|---:|
-| bilinear 1080p to 720p | 1.64 |
-| box 1080p to 480x270 | 0.50 |
-| RGBA to gray | 0.65 |
-| NV21 to RGBA | 1.99 |
+- **bilinear 1080p to 720p:** 1.64
+- **box 1080p to 480x270:** 0.50
+- **RGBA to gray:** 0.65
+- **NV21 to RGBA:** 1.99
 
 - The box row uses a 1/4 scale because libyuv replaces its box filter with bilinear at scales of 0.5 or larger and with point sampling at odd integer steps. At 1/4 it runs `ScaleARGBDown4Box`, two cascaded rounded 2x2 box passes, which is close to but not exactly a single rounded 4x4 mean.
 - A scalar C `-O3` tetrahedral 33-point 3D LUT reference (validated: an identity table is exact and a constant-white table returns 255) takes `28.5 ms` per frame with reused buffers. libyuv has no 3D LUT. The scratch reference precomputes floor positions, not the rounded positions of Section 4.6, so for non-affine tables its bytes can differ by one (input `(0, 13, 7)` on the timed grade table gives `(1, 3, 0)` instead of `(2, 3, 0)`); the timing is directional, and an equal-output comparison needs the rounded rule and a non-affine check first.
@@ -311,7 +375,7 @@ Runtime   compiler-owned builtins and auto-vectorizer (x86-64 SSE2/AVX2, AArch64
 
 ### 4.2 PNG decode, Phase P1 (Wave 2)
 
-- **Inflate stays as it is, and whole-file acceptance does not change** except for the packed-span limit error of Section 7.2; the exported stage helpers additionally reject the invalid inputs listed below (no module outside `png*` calls them today). W2 keeps today's routing in [`zlib-inflate-png-slices`](../lib/png_zlib.aln#L611): the joined IDAT bytes go to the shared fast loop through [`zlib-decompress-limit`](../lib/deflate.aln#L712) when both the compressed IDAT total and the expected scanline bytes are at most 64 MiB, and the private chunked inflater in [`png_zlib`](../lib/png_zlib.aln) handles the rest. W2 adds no new block budget, because the existing budgeted entry point ([`zlib-decompress-budget`](../lib/deflate.aln#L817)) caps non-empty blocks at `1 + cap / 1024` and would reject valid streams that libpng accepts (for example two non-empty blocks for a 2-byte image). Exact initial output capacity and any budget change go through the deflate hand-off (Section 6.4).
+- **Inflate stays as it is, and whole-file acceptance does not change** except for the packed-span limit error of Section 7.2; the exported stage helpers additionally reject the invalid inputs listed below (no module outside `png*` calls them today). W2 keeps today's routing in [`zlib-inflate-png-slices`](../lib/png_zlib.aln#L658): the joined IDAT bytes go to the shared fast loop through [`zlib-decompress-limit`](../lib/deflate.aln#L712) when both the compressed IDAT total and the expected scanline bytes are at most 64 MiB, and the private chunked inflater in [`png_zlib`](../lib/png_zlib.aln) handles the rest. W2 adds no new block budget, because the existing budgeted entry point ([`zlib-decompress-budget`](../lib/deflate.aln#L817)) caps non-empty blocks at `1 + cap / 1024` and would reject valid streams that libpng accepts (for example two non-empty blocks for a 2-byte image). Exact initial output capacity and any budget change go through the deflate hand-off (Section 6.4).
 - **Files:** W2 changes [`lib/png_filter.aln`](../lib/png_filter.aln), [`lib/png.aln`](../lib/png.aln), and [`lib/png_zlib.aln`](../lib/png_zlib.aln), and adds new `lib/png_*.aln` shards if a file would exceed its size cap. Besides the kernels, W2 makes every exported stage helper validate its inputs per Section 7.1, keeping its exported name and signature (all already return a `Result`): `zlib-inflate-png-slices` in `png_zlib` (span ranges, totals, and the expected size), `png-decode-pixels-str` in `png_filter` (the `PngSpec` fields and the raw length), and `png-decode-pixels` in `png_filter` (the `PngSpec` fields and the page layout: exactly `ceil(S / 32768)` pages, every non-final page exactly 32,768 bytes, and the final page exactly `S - 32768 * (ceil(S / 32768) - 1)` bytes, which is 32,768 when `S` is a multiple of 32,768, since reconstruction finds pages by shifting the byte position). The `PngSpec` invariants checked by both reconstruction exports, in this order:
   - `1 <= w, h <= 2^31 - 1`, a valid color type and bit depth pair, and interlace 0 or 1.
   - `S = png-expected-bytes(...)` is positive; `-1` (over 2 GiB) is an error checked before the raw-length or page-layout check.
@@ -492,7 +556,8 @@ Items proposed for the addendum:
 
 ### 6.5 `wasm32` builds and the parallel pool
 
-- Measured with the current compiler: any `wasm32-wasi` or `wasm32-web` program that imports `image` (and therefore `png`, `webp_lossless`, `jpeg`, `gif`, or `bmp`) fails to build with `unsupported on wasm32: syscall prlimit64`, even if it calls no parallel code. An exported function that uses `pmap-vec` (the resize strips in `image_ops`) pulls the native pool into the build; an uncalled private one does not.
+- **R6 status (landed in `931405f0d`):** single-threaded serial lowering of pure `pmap-vec`, `pfold`, `par-let`, and `future` on `wasm32` landed after the design baseline, unblocking all 16 `wasm32-wasi` and `wasm32-web` codec probes (`[BUILT]`, zero `prlimit64` errors). New pool-free media modules stay on the required `wasm-allowlist` as each wave lands (`png_geom` and `png_unfilter` in W2; `media_*` in W5). Promoting the existing codec modules onto `wasm-allowlist` with the 256 MiB common resource envelope, Node and Bun parity cells, and retirement of `wasm-blocker` waits for its reviewed addendum.
+- Measured at design time (before R6 landed): any `wasm32-wasi` or `wasm32-web` program that imported `image` (and therefore `png`, `webp_lossless`, `jpeg`, `gif`, or `bmp`) failed to build with `unsupported on wasm32: syscall prlimit64`, even if it called no parallel code. An exported function that used `pmap-vec` (the resize strips in `image_ops`) pulled the native pool into the build; an uncalled private one did not.
 - **R6 (preferred, compiler and runtime owners):** `pmap-vec`, `pfold`, `par-let`, and related primitives build on `wasm32` and run serially there, with identical results. Pruning unreferenced exports instead would cover every codec except JPEG, which calls `pmap-vec` on its decode path.
 - **Fallback (owned files, its own reviewed addendum):** an import-graph split so that `wasm32` entry points never import a pool-using export, keeping every existing public signature and output byte unchanged on native targets. It enables only the codec entry points its addendum lists; the combined H1 dispatcher, which includes JPEG, stays blocked on `wasm32` until R6, unless that addendum defines a separate JPEG-free `wasm32` entry point.
 - JPEG calls `pmap-vec` on its decode path (`jpeg_scan`, `jpeg_color`), so H1 with JPEG on `wasm32` needs R6; the fallback cannot cover it.
@@ -678,10 +743,10 @@ These are directional estimates from the scratch phase loops of Section 2.3. W1 
 ### 10.2 Waves
 
 1. **W1 benchmarks, tests, proof spike.**
-   - Delivers: `bench/media/` (all arms, fixtures, results, charts), phase timing that keeps the decoder pure (the harness, which has `!io`, derives the ordered IDAT spans and the `PngSpec` with its own chunk walk, times the existing exported stage functions [`zlib-inflate-png-slices`](../lib/png_zlib.aln#L611) and [`png-decode-pixels-str`](../lib/png_filter.aln#L801) as standalone microbenchmarks on those inputs, and checks that their composition reproduces the whole decode byte for byte; the difference from the whole decode is reported as unassigned time; whole-decode merge comparisons always use the uninstrumented decode entry point; input validation for these exports is W2 work, Section 4.2), the `tests/media/` runner and its wiring, the P1 extraction spike (scratch-only, no committed Lean file; its result is recorded in the W1 review), x86-64 baselines, AArch64 baselines, and `wasm32` baselines for every scored workload that builds there (none of the existing codecs until R6 or the Section 6.5 fallback lands).
+   - Delivers: `bench/media/` (all arms, fixtures, results, charts), phase timing that keeps the decoder pure (the harness, which has `!io`, derives the ordered IDAT spans and the `PngSpec` with its own chunk walk, times the existing exported stage functions [`zlib-inflate-png-slices`](../lib/png_zlib.aln#L658) and [`png-decode-pixels-str`](../lib/png_filter.aln#L1100) as standalone microbenchmarks on those inputs, and checks that their composition reproduces the whole decode byte for byte; the difference from the whole decode is reported as unassigned time; whole-decode merge comparisons always use the uninstrumented decode entry point; input validation for these exports is W2 work, Section 4.2), the `tests/media/` runner and its wiring, the P1 extraction spike (scratch-only, no committed Lean file; its result is recorded in the W1 review), x86-64 baselines, AArch64 baselines, and `wasm32` baselines for every scored workload that builds there (none of the existing codecs until R6 or the Section 6.5 fallback lands).
    - Shared edits (announced first): `Makefile` (`test-media`, `bench-media`), the `media` section of `tests/run_pkg_test.aln`, the `media` job and formatter-manifest entries in `tools/xa_run_tests_lib.aln`, the `tests/media/` scan in `check-test-hygiene.aln`, the `docs/cli-and-tooling.md` entries for the new targets, and the generated `BENCH:MEDIA` block in `docs/benchmarks.md`.
    - Scored in W1 (parity required, decode rows timed at the native decode timing boundary of Section 9.3), the authoritative list until a later wave extends it: PNG decode (Alien, libpng, Wuffs) on the eight rows of Section 2.2, PNG encode (Alien, libpng) on the four rows of Section 2.4, VP8L decode (Alien, libwebp) on the three decode rows of Section 2.5, and VP8L encode (Alien, libwebp lossless presets 0 and 6, each with `exact = 1` set and recorded, since `WebPConfigLosslessPreset` leaves `exact` at 0 and would zero the RGB of fully transparent pixels) on its three fixtures, with round trips compared against the original RGBA bytes, including RGB under zero alpha. The W1 manifest freezes each row's fixture ID and SHA-256, and every row has one vote in any aggregate; a missing or noisy row makes a gate incomplete instead of shrinking its denominator. Reference-only until their Alien implementation and oracle exist: VP8 lossy decode (W8) and the camera rows (W5).
-   - `wasm32` build check (recorded, not a pass condition for the codecs): W1 builds every scored codec entry point for `wasm32-wasi` and `wasm32-web` and records the result. Today none builds (Section 6.5), so until R6 or the fallback lands, the `wasm32` codec cells are reported as blocked and no `wasm32` claim is made. The check itself lands in W1 with an allowlist that each later wave extends as it lands pool-free modules (Section 6.5); every module on the allowlist must build (a pass condition).
+   - `wasm32` build check (recorded, not a pass condition for the codecs): W1 builds every scored codec entry point for `wasm32-wasi` and `wasm32-web` and records the result. At design time none built (Section 6.5), so W1 reported the `wasm32` codec cells as blocked until R6 landed in `931405f0d`, after which all 16 probes report `[BUILT]`. The check itself lands in W1 with an allowlist that each later wave extends as it lands pool-free modules (`png_geom` and `png_unfilter` in W2, `media_*` in W5); every module on the allowlist must build and pass runtime parity (a pass condition). Codec allowlist promotion, the 256 MiB resource envelope, and retirement of `wasm-blocker` wait for a reviewed addendum.
    - Merge gate: the suite runs end to end with every check of Section 9.1 on the W1 scored set.
    - If AArch64 hardware is unavailable, W1 lands in two parts and AArch64 targets wait for the second part.
 2. **W2 PNG decode P1.**

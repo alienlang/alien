@@ -71,23 +71,39 @@ The historical main-suite JSON ([`../density_results.json`](../density_results.j
 
 **Matched handoffs**
 
-| Profile | 1 worker | 4 workers |
-| --- | --- | --- |
-| ACR default | 5.430 / 17224 / 0.366 | 10.779 / 17448 / 0.544 |
-| Go default | 1.485 / 5092 / 0.427 | 1.308 / 5384 / 0.388 |
-| ACR compact | 0.984 / 1504 / 1.644 | 1.346 / 2944 / 1.187 |
-| ACR hot | 5.412 / 17224 / 0.357 | 10.256 / 17696 / 0.218 |
-| Go `GOGC=off` | 1.491 / 5092 / 0.453 | 1.365 / 5372 / 0.383 |
+- **ACR default:**
+  - **1 worker:** 5.430 / 17224 / 0.366
+  - **4 workers:** 10.779 / 17448 / 0.544
+- **Go default:**
+  - **1 worker:** 1.485 / 5092 / 0.427
+  - **4 workers:** 1.308 / 5384 / 0.388
+- **ACR compact:**
+  - **1 worker:** 0.984 / 1504 / 1.644
+  - **4 workers:** 1.346 / 2944 / 1.187
+- **ACR hot:**
+  - **1 worker:** 5.412 / 17224 / 0.357
+  - **4 workers:** 10.256 / 17696 / 0.218
+- **Go `GOGC=off`:**
+  - **1 worker:** 1.491 / 5092 / 0.453
+  - **4 workers:** 1.365 / 5372 / 0.383
 
 **Full batch**
 
-| Profile | 1 worker | 4 workers |
-| --- | --- | --- |
-| ACR default | 5.006 / 17224 / 0.307 | 10.764 / 17360 / 0.684 |
-| Go default | 1.382 / 5076 / 0.421 | 1.634 / 5248 / 0.512 |
-| ACR compact | 1.038 / 1760 / 1.028 | 1.545 / 2472 / 0.946 |
-| ACR hot | 5.178 / 17224 / 0.321 | 10.473 / 17412 / 0.737 |
-| Go `GOGC=off` | 1.313 / 5084 / 0.416 | 1.677 / 5256 / 0.517 |
+- **ACR default:**
+  - **1 worker:** 5.006 / 17224 / 0.307
+  - **4 workers:** 10.764 / 17360 / 0.684
+- **Go default:**
+  - **1 worker:** 1.382 / 5076 / 0.421
+  - **4 workers:** 1.634 / 5248 / 0.512
+- **ACR compact:**
+  - **1 worker:** 1.038 / 1760 / 1.028
+  - **4 workers:** 1.545 / 2472 / 0.946
+- **ACR hot:**
+  - **1 worker:** 5.178 / 17224 / 0.321
+  - **4 workers:** 10.473 / 17412 / 0.737
+- **Go `GOGC=off`:**
+  - **1 worker:** 1.313 / 5084 / 0.416
+  - **4 workers:** 1.677 / 5256 / 0.517
 
 </details>
 
@@ -95,13 +111,11 @@ The trade-off is resident execution state, not reserved stack size. Default and 
 
 ## Isolation boundaries
 
-| Arm | Isolation and execution |
-| --- | --- |
-| AlienOS L2 / ACR | Capability-scoped prototype in one Linux process. One ACR scheduler worker for the original controls; one or four workers for the matched sweeps. Actor-local state and fixed PID routes, with application-level grant/epoch checks. The pure RPC admission and transform leaves pass strict unprivileged MIR verification; the actor pipeline and runtime are not a certified end-to-end Verified-MIR SIP. |
-| AlienOS L1 / KVM | Hardware MMU CR3. A single real KVM VM and one vCPU serialize ring-3 domains behind distinct four-level x86-64 roots. Supervisor boot paging unmaps physical NULL page 0, maps guest text/rodata read-only executable (W^X), and marks supervisor data, stacks, RPC buffers, and the 24 MiB domain heap non-executable. The shared user instruction page is read-only, private state and stack are writable and NX, and the kernel identity map is supervisor-only. Normal ring-3 transitions use `SYSRETQ`/`SYSCALL` (pinning target RIP and RSP to the mapped user code/stack pages to prevent CVE-2012-0217, zeroing all user GPRs, setting `IA32_FMASK = 0x57700` to clear `TF|IF|DF|IOPL|NT|RF|AC`, capturing raw CPL0 `RFLAGS` into `k4_entry_rflags` on `SYSCALL` entry before any `cld`/`clac`, disarming `CSTAR`/`SYSENTER_*` MSRs, keeping all 256 IDT gates Ring-0 only, switching to a kernel stack before `k4_unexpected_trap` on any failed `SYSCALL` validation, and enforcing a single-use `k4_saved_rsp` continuation), while all 32 architectural exception vectors (`0..31`) own dedicated IDT stubs executing unconditional `cld; clac`, verifying Ring-3 CS (`0x23`), normalizing CPL0 data/stack segments (`0x10`), and consuming single-use `k4_saved_rsp`. Host setup and guest `trap_setup` verify CPUID and enable `CR4.SMEP`, `CR4.SMAP` (both required before installing `clac`-prefixed IDT gates), and `CR4.UMIP` (conditional on host CPUID UMIP support). At `PROBE`, `WITNESS`, and `READY`, `kvm_host.c` attests `CR0.PG|WP`, `CR4.PAE|SMEP|SMAP[|UMIP]`, `EFER.SCE|LME|LMA|NXE`, `STAR`, exact `LSTAR`, `CSTAR`, `FMASK`, and `SYSENTER_*` via `KVM_GET_SREGS`/`KVM_GET_MSRS` (with poisoned readback slots) plus kernel `CS=0x08`/`SS=0x10`, and `probe`/`witness` run live Ring-3 `AC`/`DF` flag-leak witnesses (`dirty_traps=3`, `flag_leaks=0` across raw `IA32_FMASK` `SYSCALL`, `#UD`, and `#PF` plus lower guard-page preservation across `zero_page`) and, when host CPUID advertises UMIP, a live Ring-3 UMIP witness (`sgdt -> #GP`, `umip_vec=13`). Before opening `/dev/kvm`, `kvm_host.c` runs a validate-then-copy ELF64 loader over the embedded `kvm_guest.elf` (or `--kernel PATH` via `O_NONBLOCK` regular-file reads) enforcing 4 KiB page-level W^X, PA 0 and reserved-region disjointness, non-overlapping spans, file-backed RX entry, and `.k4_layout` parity; it also enforces fail-closed `KVM_EXIT_IO` port/width/direction/payload bounds (`kvm_policy.h`), strict CLI parsing (exit `2` with `Usage:`), `EXIT_NO_KVM` (`77`) propagation, and full resource teardown on every error path. Checked Typed Alien-S allocates guest frames, writes actual per-domain PTEs (`k4_write_pte` checks alignment, non-null present frames `< K4_RAM`, and `P/W/U/NX` flags, allowing non-leaf directory pointers `PML4E`/`PDPTE`/`PDE` to clear `NX` while `build_domain` and host `READY` walks verify leaf W^X across all 1,000 domains), and issues/revokes capability records; at build time `kvm_build.aln` fails closed if `build/alien-ir-verify` is absent, removes all stale artifacts (including dangling symlinks) before emission and on failure, parses both MIR dumps structurally, verifies 9/9 x86-64 and 9/9 AArch64 `--strict-unpriv` MIR with exact `.globl`/`.type`/`.set` wrapper export parity against `kvm_leaves.elf.map` and unique, strictly increasing in-blob offsets (also exposed via `--check-mir`), and checks ELF64 PHDR 4 KiB page-level W^X on `kvm_guest.elf`. Freestanding C and assembly handle boot, traps, scheduling and application transport. The timed launch batches writable backing for the active guest ranges. Where supported, `KVM_PRE_FAULT_MEMORY` avoids the per-page nested faults. Every density sample reports `prefault`: `on` means all nested pre-fault requests completed, `unsupported` means the feature was unavailable, and `partial` means the kernel did not complete all requests. Guest pages without a prepared nested mapping fault in on demand. Recycled domain pages are still scrubbed (`cld; rep stosq`) and checked. |
-| Linux | Linux OS Process. Density and storm use 1,000 `posix_spawn`-launched workers (a freestanding static C executable, no libc), and a separate coordinator. RPC is four OS processes including the client, with directed `AF_UNIX` notifications over a `memfd`-backed payload ring. |
-| Go | Shared-AS Goroutine. Standard goroutines and channels. The runner sets `GOMAXPROCS=1` or `4` for the matched sweeps and `4` for the original controls. No process or VM isolation. |
-| C pthreads | Shared-AS Thread. Pthreads with a handoff mailbox (futex-based rendezvous) and 64 KiB reserved stacks for density. No process or VM isolation. |
+- **AlienOS L2 / ACR:** Capability-scoped prototype in one Linux process. One ACR scheduler worker for the original controls; one or four workers for the matched sweeps. Actor-local state and fixed PID routes, with application-level grant/epoch checks. The pure RPC admission and transform leaves pass strict unprivileged MIR verification; the actor pipeline and runtime are not a certified end-to-end Verified-MIR SIP.
+- **AlienOS L1 / KVM:** Hardware MMU CR3. A single real KVM VM and one vCPU serialize ring-3 domains behind distinct four-level x86-64 roots. Supervisor boot paging unmaps physical NULL page 0, maps guest text/rodata read-only executable (W^X), and marks supervisor data, stacks, RPC buffers, and the 24 MiB domain heap non-executable. The shared user instruction page is read-only, private state and stack are writable and NX, and the kernel identity map is supervisor-only. Normal ring-3 transitions use `SYSRETQ`/`SYSCALL` (pinning target RIP and RSP to the mapped user code/stack pages to prevent CVE-2012-0217, zeroing all user GPRs, setting `IA32_FMASK = 0x57700` to clear `TF|IF|DF|IOPL|NT|RF|AC`, capturing raw CPL0 `RFLAGS` into `k4_entry_rflags` on `SYSCALL` entry before any `cld`/`clac`, disarming `CSTAR`/`SYSENTER_*` MSRs, keeping all 256 IDT gates Ring-0 only, switching to a kernel stack before `k4_unexpected_trap` on any failed `SYSCALL` validation, and enforcing a single-use `k4_saved_rsp` continuation), while all 32 architectural exception vectors (`0..31`) own dedicated IDT stubs executing unconditional `cld; clac`, verifying Ring-3 CS (`0x23`), normalizing CPL0 data/stack segments (`0x10`), and consuming single-use `k4_saved_rsp`. Host setup and guest `trap_setup` verify CPUID and enable `CR4.SMEP`, `CR4.SMAP` (both required before installing `clac`-prefixed IDT gates), and `CR4.UMIP` (conditional on host CPUID UMIP support). At `PROBE`, `WITNESS`, and `READY`, `kvm_host.c` attests `CR0.PG|WP`, `CR4.PAE|SMEP|SMAP[|UMIP]`, `EFER.SCE|LME|LMA|NXE`, `STAR`, exact `LSTAR`, `CSTAR`, `FMASK`, and `SYSENTER_*` via `KVM_GET_SREGS`/`KVM_GET_MSRS` (with poisoned readback slots) plus kernel `CS=0x08`/`SS=0x10`, and `probe`/`witness` run live Ring-3 `AC`/`DF` flag-leak witnesses (`dirty_traps=3`, `flag_leaks=0` across raw `IA32_FMASK` `SYSCALL`, `#UD`, and `#PF` plus lower guard-page preservation across `zero_page`) and, when host CPUID advertises UMIP, a live Ring-3 UMIP witness (`sgdt -> #GP`, `umip_vec=13`). Before opening `/dev/kvm`, `kvm_host.c` runs a validate-then-copy ELF64 loader over the embedded `kvm_guest.elf` (or `--kernel PATH` via `O_NONBLOCK` regular-file reads) enforcing 4 KiB page-level W^X, PA 0 and reserved-region disjointness, non-overlapping spans, file-backed RX entry, and `.k4_layout` parity; it also enforces fail-closed `KVM_EXIT_IO` port/width/direction/payload bounds (`kvm_policy.h`), strict CLI parsing (exit `2` with `Usage:`), `EXIT_NO_KVM` (`77`) propagation, and full resource teardown on every error path. Checked Typed Alien-S allocates guest frames, writes actual per-domain PTEs (`k4_write_pte` checks alignment, non-null present frames `< K4_RAM`, and `P/W/U/NX` flags, allowing non-leaf directory pointers `PML4E`/`PDPTE`/`PDE` to clear `NX` while `build_domain` and host `READY` walks verify leaf W^X across all 1,000 domains), and issues/revokes capability records; at build time `kvm_build.aln` fails closed if `build/alien-ir-verify` is absent, removes all stale artifacts (including dangling symlinks) before emission and on failure, parses both MIR dumps structurally, verifies 9/9 x86-64 and 9/9 AArch64 `--strict-unpriv` MIR with exact `.globl`/`.type`/`.set` wrapper export parity against `kvm_leaves.elf.map` and unique, strictly increasing in-blob offsets (also exposed via `--check-mir`), and checks ELF64 PHDR 4 KiB page-level W^X on `kvm_guest.elf`. Freestanding C and assembly handle boot, traps, scheduling and application transport. The timed launch batches writable backing for the active guest ranges. Where supported, `KVM_PRE_FAULT_MEMORY` avoids the per-page nested faults. Every density sample reports `prefault`: `on` means all nested pre-fault requests completed, `unsupported` means the feature was unavailable, and `partial` means the kernel did not complete all requests. Guest pages without a prepared nested mapping fault in on demand. Recycled domain pages are still scrubbed (`cld; rep stosq`) and checked.
+- **Linux:** Linux OS Process. Density and storm use 1,000 `posix_spawn`-launched workers (a freestanding static C executable, no libc), and a separate coordinator. RPC is four OS processes including the client, with directed `AF_UNIX` notifications over a `memfd`-backed payload ring.
+- **Go:** Shared-AS Goroutine. Standard goroutines and channels. The runner sets `GOMAXPROCS=1` or `4` for the matched sweeps and `4` for the original controls. No process or VM isolation.
+- **C pthreads:** Shared-AS Thread. Pthreads with a handoff mailbox (futex-based rendezvous) and 64 KiB reserved stacks for density. No process or VM isolation.
 
 The test checks protocol outcomes, not adversarial safety of the whole runtime. In particular, ACR benchmark grants are integer tags held on trusted routes, not unforgeable tokens for arbitrary code running in the same address space. Linux uses descriptor/PID lifecycle and application checks rather than an AlienOS CapSlot table. The KVM arm has hardware page protection but is not a booted general-purpose OS.
 
