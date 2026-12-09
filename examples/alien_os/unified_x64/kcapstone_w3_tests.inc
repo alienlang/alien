@@ -671,6 +671,108 @@ static _Noreturn void w3_test_neg7_net(void) {
     u64 after_wop = nb_test_set_wire_op_id(prev_wop);
     if (after_wop != (1ull << 52) - 1ull) test_fail("neg7d_wop_wrap", 1);
 
+    /* (c2) Forged OP_FS_BROKER_FETCH replies from files (framing mismatch & photo_cid substitution) MUST fail closed
+     *      with ZERO Cap32 burn on h_keep! */
+    for (int fmode = 0; fmode < 2; ++fmode) {
+        u64 fva = U_HEAP + 106ull * PG;
+        (void)sys_mem_cap((unsigned)files_s, SYS_MEM_UNMAP, fva, 1);
+        if (sys_mem_cap((unsigned)files_s, SYS_MEM_ALLOC_PAGES, fva, 1) != 1) test_fail("neg7d_forged_alloc", fmode);
+        u64 f_otok = 0;
+        int fi_rc = nb_test_forged_files_inject(ap_s, (unsigned)files_s, h_keep, fva, fmode, &f_otok);
+        (void)sys_mem_cap((unsigned)files_s, SYS_MEM_UNMAP, fva, 1);
+        if (fi_rc != 1) test_fail("neg7d_forged_inj", (i64)fi_rc);
+        u64 frdx = 0, fpva = 0, frtok = 0;
+        i64 fmsg = w1_call_recv(ap_s, &frdx, &fpva, &frtok);
+        if (fpva) (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, fpva, 1);
+        u32 ferr = fmsg >= 0 ? (u32)((fmsg >> 16) & 0xffffu) : 0xffffu;
+        u32 want_err = (fmode == 0) ? CAP_ERR_ARG : CAP_ERR_STALE;
+        if (fmsg < 0 || frtok != f_otok || ferr != want_err ||
+            (rd_u16(g_cap32_tbl, hk_slot * 32ull + 26ull) & 3u) != 3u || nb_test_in_flight() != 0)
+            test_fail("neg7d_forged_files", (i64)((fmode << 16) | ferr));
+    }
+
+    /* (c3) Forged RX receipt frames with wrong dst IP (10.42.0.99) or wrong dst MAC MUST fail CAP_ERR_NET_PROTO! */
+    for (int bmac = 0; bmac < 2; ++bmac) {
+        u64 r_otok = 0;
+        if (nb_test_rx_forged_dst_inject(ap_s, bmac, &r_otok) != 1) test_fail("neg7d_rxdst_inj", bmac);
+        u64 rrdx = 0, rpva = 0, rrtok = 0;
+        i64 rmsg = w1_call_recv(ap_s, &rrdx, &rpva, &rrtok);
+        if (rpva) (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, rpva, 1);
+        u32 rerr = rmsg >= 0 ? (u32)((rmsg >> 16) & 0xffffu) : 0xffffu;
+        if (rmsg < 0 || rrtok != r_otok || rerr != CAP_ERR_NET_PROTO || nb_test_in_flight() != 0)
+            test_fail("neg7d_rx_forged_dst", (i64)((bmac << 16) | rerr));
+    }
+
+    /* (c4) CAP32_OP_MINT with dest_port==0 MUST fail AOS_ESTALE without leaking a live Cap32 slot! */
+    {
+        unsigned live_before = 0, live_after = 0;
+        for (unsigned s = 0; s < 32u; ++s)
+            if (rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull) & CAP32_FLAG_LIVE) live_before++;
+        u64 bad_tid = 0;
+        u64 m_va = U_HEAP + 107ull * PG;
+        struct cap32_mint_req mreq;
+        memset(&mreq, 0, sizeof mreq);
+        u64 mprf = spin_lock_irqsave(&permit_lock);
+        int free_ti = -1;
+        for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+            if (g_consent_tickets[i].state != CTICKET_ARMED) {
+                free_ti = (int)i;
+                break;
+            }
+        }
+        if (free_ti >= 0) {
+            struct consent_ticket *tk = &g_consent_tickets[free_ti];
+            memset(tk, 0, sizeof *tk);
+            tk->state = CTICKET_ARMED;
+            tk->ticket_id = ++g_next_consent_tid;
+            tk->boot_id = g_boot_id;
+            tk->req_dom_id = doms[ap_s].dom_id;
+            tk->owner_dom_id = DOM_FILES;
+            tk->req_dom_gen = doms[ap_s].dom_gen;
+            tk->owner_dom_gen = doms[files_s].dom_gen;
+            tk->display_dom_gen = doms[disp_s].dom_gen;
+            tk->space_id = 2ull;
+            tk->obj_id = 1ull;
+            tk->obj_ver = 1ull;
+            tk->confirm_ms = clock_ns() / 1000000ull;
+            tk->expiry_ms = tk->confirm_ms + 3000ull;
+            tk->presented_egress_epoch = g_live_egress_epoch;
+            tk->picker_space_epoch = g_space_epoch[2];
+            tk->obj_meta_epoch = 1u;
+            tk->sink = 16u;
+            tk->dest_ip = 0x0a2a0001u;
+            tk->dest_port = 0u; /* invalid zero dest_port */
+            tk->proto = 17u;
+            tk->ev_m_gen = g_ev_m_gen;
+            bad_tid = tk->ticket_id;
+            mreq.ticket_id = bad_tid;
+            mreq.dst_dom_id = tk->req_dom_id;
+            mreq.dst_dom_gen = tk->req_dom_gen;
+            mreq.space_id = 2ull;
+            mreq.obj_id = 1ull;
+            mreq.obj_ver = 1ull;
+            mreq.obj_meta_epoch = 1u;
+            mreq.expiry_ms = tk->expiry_ms;
+            mreq.sink = 16u;
+            mreq.dest_ip = 0x0a2a0001u;
+        }
+        spin_unlock_irqrestore(&permit_lock, mprf);
+        if (bad_tid == 0) test_fail("neg7d_mint_tid", -1);
+        (void)sys_mem_cap((unsigned)files_s, SYS_MEM_UNMAP, m_va, 1);
+        if (sys_mem_cap((unsigned)files_s, SYS_MEM_ALLOC_PAGES, m_va, 1) != 1) test_fail("neg7d_mint_alloc", -1);
+        if (!dom_copy_to_user((unsigned)files_s, m_va, &mreq, sizeof mreq)) test_fail("neg7d_mint_cp", -1);
+        i64 mrc = sys_cap32_op((unsigned)files_s, CAP32_OP_MINT, m_va, 0);
+        (void)sys_mem_cap((unsigned)files_s, SYS_MEM_UNMAP, m_va, 1);
+        mprf = spin_lock_irqsave(&permit_lock);
+        for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i)
+            if (g_consent_tickets[i].ticket_id == bad_tid) g_consent_tickets[i].state = CTICKET_FREE;
+        spin_unlock_irqrestore(&permit_lock, mprf);
+        for (unsigned s = 0; s < 32u; ++s)
+            if (rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull) & CAP32_FLAG_LIVE) live_after++;
+        if (mrc != AOS_ESTALE || live_after != live_before)
+            test_fail("neg7d_mint_leak", (i64)(((live_after - live_before) << 8) | (-mrc & 0xff)));
+    }
+
     /* (d) Now SAME unspent h_keep MUST succeed! */
     if (w3_send_0301(ap_s, h_keep, 0x0a2a0001u, 4242u, 9308ull, &err, &outc, &stg, &rlen) < 0 ||
         err != CAP_ERR_OK || rlen != 48u)
@@ -919,6 +1021,9 @@ static _Noreturn void w3_test_neg8_nic(void) {
         capstone_net_irq_gate((unsigned)nic_s, nic_gen, 0) != AOS_EPERM)
         test_fail("neg8_post_irq", -1);
 
+    /* 5. VirtIO-Net RX used_len > PG (0x10066) MUST latch DMA quarantine instead of truncating to 16-bit 0x66! */
+    if (nb_test_rx_used_len_overflow_check() != 1) test_fail("neg8_rx_used_len_ovf", -1);
+
     test_stop_smp_timer();
     print("CAPSTONE_NEG8_NIC_OK burst8=1 pool64=1 v3_zero_dma=1 k18=1 slot_sm=1 cut2_close=1 egress_bump=1\n");
     poweroff(0);
@@ -948,6 +1053,24 @@ static _Noreturn void w3_test_neg9_smp(void) {
             0 ||
         err != CAP_ERR_OK)
         test_fail("neg9_create", (i64)err);
+
+    /* 1b. Persist 15 additional Space-3 objects (obj_id 2..16 = 0x10) so both MAX_OBJS >= 18 and
+     *     multi-nibble depth-14 Radix-16 Merkle trie roots (obj_id=16) are verified on disk by --verify-fs-region! */
+    for (u32 idx = 2u; idx <= 16u; ++idx) {
+        char sname[8] = {'s', '3', '_', (char)('0' + (idx / 10u)), (char)('0' + (idx % 10u)), '.', 'l', 'g'};
+        u8 xreq[20 + 8 + 8];
+        p64(xreq, 0, 3ull);
+        p32(xreq, 8, 1u);
+        p32(xreq, 12, 31u);
+        w2_p16(xreq, 16, 8u);
+        w2_p16(xreq, 18, 8u);
+        memcpy(xreq + 20, sname, 8);
+        memcpy(xreq + 28, "r16-ok!\n", 8);
+        if (w3_rpc_env(ap1_s, CAP_EP_FILES, DOM_FILES, OP_FS_CREATE, 0, xreq, sizeof xreq, 9710ull + idx, 0, &err, 0, 0,
+                       3000) < 0 ||
+            err != CAP_ERR_OK)
+            test_fail("neg9_create16", (i64)((idx << 16) | err));
+    }
 
     /* Mint a Cap32 handle h_g1 bound to g1 so we can verify stale g1 fails CAP_ERR_STALE after respawn! */
     u64 h_g1 = w3_mint_consent_for_obj(disp_s, ap1_s, 0, 0, 0);

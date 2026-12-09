@@ -14,14 +14,29 @@
   (if ok t (error (cat "m17_sm90a_wgmma_ffi_test: " label))))
 
 ;; Pins NaN propagation in every attention kernel's online softmax: the row max keeps NaN
+;; Counts non-overlapping occurrences of needle in hay at or after index i.
+(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hay needle i)))
+    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; True when the operand text ops occurs and every occurrence follows exactly the opcode op (any other opcode or
+;; modifier on those operands, such as max.ftz.f32 or setp.ge.f32, fails the pin).
+(def- all-ops-are? ((hdr str) (op str) (ops str)) -> bool
+  (let ((n (count-occ hdr ops 0 0)))
+    (and (fx> n 0) (fx= (count-occ hdr (cat op ops) 0 0) n))))
+
 ;; (max.NaN.f32) and the m/l validity tests are unordered, so NaN scores never become -inf/0.
 (def- ptx-nan-pin! () -> bool (!io !fs-ro)
   (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h")))
     (check! "softmax row max is NaN-propagating"
-            (and (s/contains hdr "max.NaN.f32 %f_rm0") (s/contains hdr "max.NaN.f32 %f_nm1")
+            (and (all-ops-are? hdr "max.NaN.f32" " %f_rm0, %f_rm0, ") (all-ops-are? hdr "max.NaN.f32" " %f_rm1, %f_rm1, ")
+                 (all-ops-are? hdr "max.NaN.f32" " %f_nm0, %f_m0, %f_rm0") (all-ops-are? hdr "max.NaN.f32" " %f_nm1, %f_m1, %f_rm1")
                  (not (s/contains hdr "max.f32 %f_rm")) (not (s/contains hdr "max.f32 %f_nm"))))
     (check! "softmax m/l validity predicates are unordered"
-            (and (s/contains hdr "setp.gtu.f32 %p_v1") (s/contains hdr "setp.gtu.f32 %p_l1v")
+            (and (all-ops-are? hdr "setp.gtu.f32" " %p_v0, %f_nm0, 0fFF000000")
+                 (all-ops-are? hdr "setp.gtu.f32" " %p_v1, %f_nm1, 0fFF000000")
+                 (all-ops-are? hdr "setp.gtu.f32" " %p_l0v, %f_l0, 0f00000000")
+                 (all-ops-are? hdr "setp.gtu.f32" " %p_l1v, %f_l1, 0f00000000")
                  (not (s/contains hdr "setp.gt.f32 %p_v")) (not (s/contains hdr "setp.gt.f32 %p_l"))))
     (print "[PASS] PTX softmax NaN propagation pins (max.NaN.f32 row max, setp.gtu.f32 validity)")
     t))
