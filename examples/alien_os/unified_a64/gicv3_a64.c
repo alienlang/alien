@@ -1,87 +1,87 @@
-/* examples/alien_os/unified_a64/gicv3_a64.c -- GICv3 distributor/CPU-interface (ICC_IAR1_EL1/ICC_EOIR1_EL1),
- * SGI 0 TLB-sync kick, INTID 48/49/50 per-domain ownership table, and spurious IRQ 1023 filtering. */
+/* examples/alien_os/unified_a64/gicv3_a64.c -- GICv3 distributor/CPU-interface wrapper delegating
+ * all MMIO register accesses, ICC_* / MPIDR_EL1 sysreg ops, barriers, and INTID ownership checks to
+ * MIR-verified, compiled Typed Alien-S EM_AARCH64 HW-HAL leaves (a64_hal_leaves.aln). */
 #include "unified_a64.h"
 
+#define A64_GICD_MMIO_LEN 0x1000ULL
+
 static int32_t g_intid_owner_slot[96];
+static uint32_t g_gic_ready = 0U;
 
-static inline uint32_t mmio_r32(uint64_t addr) {
-  return *(volatile uint32_t *)addr;
-}
-
-static inline void mmio_w32(uint64_t addr, uint32_t val) {
-  *(volatile uint32_t *)addr = val;
-}
-
-/* Dynamically binds a discovered VirtIO-MMIO SPI INTID (32..95) to owner_slot and enables it in GICD. */
-void a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot) {
-  if (intid < 32U || intid >= 96U) {
-    return;
+/* Dynamically binds a discovered VirtIO-MMIO SPI INTID (32..95) to owner_slot and enables it in GICD.
+ * Fails closed (-1) if GICv3 is not ready or hal_a64_gic_spi_enable fails, without updating ownership. */
+int a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot) {
+  if (!g_gic_ready || intid < 32U || intid >= 96U) {
+    return -1;
+  }
+  if (hal_a64_gic_spi_enable((uint8_t *)(uintptr_t)A64_GICD_BASE,
+                             A64_GICD_MMIO_LEN, (int64_t)intid) != 0LL) {
+    return -1;
   }
   g_intid_owner_slot[intid] = owner_slot;
-  uint32_t reg_idx = intid / 32U;
-  uint32_t bit = 1U << (intid % 32U);
-  uint64_t igroupr = A64_GICD_BASE + 0x0080ULL + ((uint64_t)reg_idx * 4ULL);
-  uint64_t isenabler = A64_GICD_BASE + 0x0100ULL + ((uint64_t)reg_idx * 4ULL);
-  mmio_w32(igroupr, mmio_r32(igroupr) | bit);
-  mmio_w32(isenabler, bit);
+  return 0;
 }
 
-void a64_gicv3_init(void) {
+/* Initializes the INTID owner table, enables GICD Group 1 NS via staged RWP-polled transitions,
+ * wakes this CPU's GICR frame, and configures ICC_*. Fails closed (-1, g_gic_ready=0) on error. */
+int a64_gicv3_init(void) {
+  g_gic_ready = 0U;
   for (uint32_t i = 0; i < 96U; i++) {
     g_intid_owner_slot[i] = A64_OWNER_NONE;
   }
-
-  /* Wake Redistributor: clear GICR_WAKER.ProcessorSleep (bit 1) and poll ChildrenAsleep (bit 2) == 0 */
-  uint32_t waker = mmio_r32(A64_GICR_BASE + 0x0014ULL);
-  mmio_w32(A64_GICR_BASE + 0x0014ULL, waker & ~(1U << 1));
-  for (uint32_t spins = 0; spins < 1000000U; spins++) {
-    if ((mmio_r32(A64_GICR_BASE + 0x0014ULL) & (1U << 2)) == 0U) {
-      break;
-    }
+  if (hal_a64_gic_dist_enable((uint8_t *)(uintptr_t)A64_GICD_BASE,
+                              A64_GICD_MMIO_LEN) != 0LL) {
+    return -1;
   }
-
-  /* Enable GICD Group 1 NS with affinity routing (ARE_NS | EnableGrp1NS) */
-  mmio_w32(A64_GICD_BASE + 0x0000ULL, (1U << 4) | (1U << 1));
-  /* Enable CPU interface Group 1 interrupts (ICC_IGRPEN1_EL1 = 1, ICC_PMR_EL1 = 0xFF) */
-  uint64_t pmr = 0xffULL;
-  uint64_t grp1 = 1ULL;
-  __asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(pmr));
-  __asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(grp1));
-  __asm__ volatile("isb");
+  int64_t aff32 = hal_a64_gic_mpidr_aff();
+  if (hal_a64_gic_redist_wake((uint8_t *)(uintptr_t)A64_GICR_BASE,
+                              A64_GICR_REGION_LEN, aff32) != 0LL) {
+    return -1;
+  }
+  if (hal_a64_gic_cpu_init() != 0LL) {
+    return -1;
+  }
+  g_gic_ready = 1U;
+  return 0;
 }
 
+/* Brings up a secondary CPU's GICv3 redistributor (SGI 0 enabled) and CPU interface. */
+int a64_gicv3_init_secondary(void) {
+  if (!g_gic_ready) {
+    return -1;
+  }
+  int64_t aff32 = hal_a64_gic_mpidr_aff();
+  if (hal_a64_gic_redist_wake((uint8_t *)(uintptr_t)A64_GICR_BASE,
+                              A64_GICR_REGION_LEN, aff32) != 0LL) {
+    return -1;
+  }
+  if (hal_a64_gic_cpu_init() != 0LL) {
+    return -1;
+  }
+  return 0;
+}
+
+/* Sends SGI 0 (TLB-sync kick) to target_mask via the privileged Typed Alien-S ICC_SGI1R_EL1 leaf. */
 void a64_gicv3_send_sgi0(uint64_t target_mask) {
-  /* ICC_SGI1R_EL1: INTID=0 in [27:24], TargetList in [15:0] */
-  uint64_t sgi1r = (target_mask & 0xffffULL);
-  __asm__ volatile("dsb ishst\n"
-                   "msr s3_0_c12_c11_5, %0\n"
-                   "isb\n"
-                   :: "r"(sgi1r) : "memory");
+  (void)hal_a64_gic_send_sgi0((int64_t)target_mask);
 }
 
+/* Acknowledges the highest-priority pending Group 1 interrupt via the ICC_IAR1_EL1 leaf. */
 uint32_t a64_gicv3_ack(void) {
-  uint64_t iar = 0;
-  __asm__ volatile("mrs %0, s3_0_c12_c12_0" : "=r"(iar));
-  return (uint32_t)(iar & 0x00ffffffULL);
+  return (uint32_t)hal_a64_gic_ack();
 }
 
+/* Completes interrupt intid via the ICC_EOIR1_EL1 leaf (special INTIDs 1020..1023 are filtered). */
 void a64_gicv3_eoi(uint32_t intid) {
-  if (intid == A64_INTID_SPURIOUS) {
-    return;
-  }
-  uint64_t v = (uint64_t)intid;
-  __asm__ volatile("msr s3_0_c12_c12_1, %0\n"
-                   "isb\n"
-                   :: "r"(v));
+  (void)hal_a64_gic_eoi((int64_t)intid);
 }
 
+/* Returns 1 iff GICv3 is ready and EL0 domain caller_slot owns INTID (0..95). */
 int a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid) {
-  if (intid >= 96U) {
+  if (!g_gic_ready) {
     return 0;
   }
-  int32_t owner = g_intid_owner_slot[intid];
-  if (owner < 0) {
-    return 0; /* kernel-only (-1) or unowned (-2) INTIDs are never allowed for EL0 domains */
-  }
-  return ((uint32_t)owner == caller_slot) ? 1 : 0;
+  return (int)hal_a64_gic_intid_allowed((const uint8_t *)g_intid_owner_slot,
+                                        (uint64_t)sizeof(g_intid_owner_slot),
+                                        (int64_t)caller_slot, (int64_t)intid);
 }

@@ -1070,7 +1070,7 @@ VERIFY_JOBS ?= 16
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
+	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety ChaseLevDequeSafety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	ls bench/verify/acr/*.lean >/dev/null 2>&1 || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }; \
@@ -1352,7 +1352,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
 # 100% #print axioms, 11 negative mutation tests, plus runtime parity of all 28 roots and Root 1 parity with
 # AlienFS os-acc-chain-alive). FAILS, exit 1, if lean is missing from PATH.
-verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run
+verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
@@ -1364,7 +1364,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
 # Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
@@ -1467,6 +1468,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln $(OS_HAL_A64_ARGS); \
 	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock

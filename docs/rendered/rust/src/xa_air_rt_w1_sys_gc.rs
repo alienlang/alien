@@ -4135,30 +4135,16 @@ fn xa_air_rt_w1s_los_routines() -> Val {
             vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("let"),
-                vec![vec![sym("bytes"), sym("i64"), 65536]],
                 vec![
-                    sym("while"),
                     vec![
-                        sym("and"),
-                        vec![sym("u<"), sym("bytes"), sym("need")],
-                        vec![sym("u<"), sym("bytes"), 16777216]
-                    ],
-                    vec![sym("set!"), sym("bytes"), vec![sym("shl"), sym("bytes"), 2]]
-                ],
-                vec![sym("if"), vec![sym("u>="), sym("bytes"), sym("need")], vec![sym("ret"), sym("bytes")]],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![
-                            sym("mask"),
-                            sym("i64"),
-                            vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16383, 4095]
-                        ]
-                    ],
-                    vec![
-                        sym("ret"),
-                        vec![sym("and"), vec![sym("+"), sym("need"), sym("mask")], vec![sym("xor"), sym("mask"), -1]]
+                        sym("mask"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16383, 4095]
                     ]
+                ],
+                vec![
+                    sym("ret"),
+                    vec![sym("and"), vec![sym("+"), sym("need"), sym("mask")], vec![sym("xor"), sym("mask"), -1]]
                 ]
             ]
         ],

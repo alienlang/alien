@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2638,12 +2638,13 @@ func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callA
 
 // Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 // stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
+// seeding `mv-ret-p` so `raw-mv` and multi-return `no-tc` functions keep `rdx`/`rcx`/`r8` live at `ret`,
 // and using pre-summarized O(1) block fixpoint sweeps for multi-block functions.
-func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, safeSlotMin any) any {
+func xaBeX64LivenessOptR3(irList any, refM any, coldFirst any, callArityM any, safeSlotMin any, mvRetP any) any {
 	if (irList == nil) {
 		return irList
 	} else {
-		sp := xaBeX64LvSplit(irList, refM, coldFirst, 0, nil, nil, nil, nil, nil, map[any]any{})
+		sp := xaBeX64LvSplit(irList, refM, coldFirst, 0, nil, nil, nil, mvRetP, nil, map[any]any{})
 		blksRaw := nth(0, sp)
 		lblToBid := nth(1, sp)
 		retMask := func() any { if alTruthy(nth(2, sp)) { return 61759 }; return 61497 }()
@@ -2689,6 +2690,11 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 			}
 		}
 	}
+}
+
+// Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only).
+func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, safeSlotMin any) any {
+	return xaBeX64LivenessOptR3(irList, refM, coldFirst, callArityM, safeSlotMin, nil)
 }
 
 // Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).

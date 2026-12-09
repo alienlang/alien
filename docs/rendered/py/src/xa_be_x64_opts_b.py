@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -335,10 +335,10 @@ def xa_be_x64_dead_mv_clear(ir, fr, sv_m):
             else:
                 return xa_be_x64_mv_emit_blks(blks, last, nb, lbl_to_bid, live_in_m, sv_m, None)
 
-# Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
-# liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
-# slot-store removal.
-def xa_be_x64_peephole_sv(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m):
+# Run the full x86-64 peephole pipeline with explicit `mv-ret-p` multi-return liveness seeding: exact jump-table label
+# seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
+# dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
+def xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, mv_ret_p):
     if (ir_list is None):
         return ir_list
     else:
@@ -374,18 +374,23 @@ def xa_be_x64_peephole_sv(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_o
         lc = (xa_be_x64_lea_cse(p1, head(ref_m), None, None) if al_truthy(nth(1, pre)) else p1)
         rot = xa_be_x64_loop_layout(lc, head(ref_m), cold_first, nth(0, pre), nth(2, pre))
         ref2 = xa_be_x64_collect_ref_lbls(head(rot), ref0)
-        p2 = xa_be_x64_liveness_opt_r2(
+        p2 = xa_be_x64_liveness_opt_r3(
             head(rot),
             ref2,
             cold_first,
             call_arity_m,
-            (None if al_truthy(has_fp_get_p) else safe_slot_min)
+            (None if al_truthy(has_fp_get_p) else safe_slot_min),
+            mv_ret_p
         )
         p3 = xa_be_x64_post_lv_br_clean(p2, ref0, cold_first, xa_be_x64_fr_counted_p(fr))
         p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out)
         p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m)
         p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min)
         return xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p)
+
+# Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
+def xa_be_x64_peephole_sv(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m):
+    return xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, None)
 
 # Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`.
 def xa_be_x64_peephole_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m):
@@ -997,10 +1002,11 @@ def xa_be_x64_rcs_patch_hdr(xs, old_hdr, new_hdr, acc):
     else:
         return xa_be_x64_rcs_patch_hdr(tail(xs), old_hdr, new_hdr, cons(head(xs), acc))
 
-# Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-# remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
-# header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity_m):
+# Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference (with
+# explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
+# callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
+# and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
+def xa_be_x64_remap_callee_saved_ex(ir, fr, clo_self_vids, has_fp_get_p, call_arity_m, mv_ret_p):
     if ((ir is None) or
         al_truthy(xa_be_x64_fr_frameless_p(fr)) or
         al_truthy(xa_be_x64_fr_counted_p(fr)) or
@@ -1026,7 +1032,7 @@ def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity
         else:
             has_call = tail(chk)
             ir_m = xa_be_x64_rcs_mask_sr(ir, cs_off_m, None)
-            sp = xa_be_x64_lv_split(ir_m, None, None, 0, None, None, None, None, None, {})
+            sp = xa_be_x64_lv_split(ir_m, None, None, 0, None, None, None, mv_ret_p, None, {})
             blks_raw = nth(0, sp)
             lbl_to_bid = nth(1, sp)
             ret_mask = ((61759 if al_truthy(nth(2, sp)) else 61497) & (131071 ^ cs_mask))
@@ -1067,6 +1073,10 @@ def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity
                             return xa_be_x64_rcs_strip_frame(ir_rw, None, None)
                         else:
                             return ir_rw
+
+# Backwards-compatible 5-argument callee-saved remapper entry point (`mv-ret-p` inferred from TC ops only).
+def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity_m):
+    return xa_be_x64_remap_callee_saved_ex(ir, fr, clo_self_vids, has_fp_get_p, call_arity_m, None)
 
 # Return `(cons rmask wmask)` of GPRs read/written by a pure/load/cmp instruction allowed in shrink-wrap hoisted
 # prefixes or clean early-exit bodies, or nil on disallowed ops (calls, stores, push/pop, branches, or unmodeled ops).
@@ -2741,6 +2751,7 @@ def xa_be_x64_cold_call_wrap(ir, air_l_fn, fr, gcd_cold_m, clo_self_vids, has_jt
         pairp(clo_self_vids) or
         (al_truthy(xa_be_x64_fr_counted_p(fr)) and
             (not al_num_eq(xa_be_x64_fr_n_tot(fr), xa_list_len(xa_be_x64_fr_saved_roots(fr))))) or
+        ((not (air_l_fn is None)) and (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2)) or
         al_truthy(xa_cmod_sandbox_p(cmod))):
         return cons(ir, cmod)
     else:

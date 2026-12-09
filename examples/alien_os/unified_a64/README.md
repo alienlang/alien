@@ -13,8 +13,10 @@ Dual-tier AArch64 bring-up for AlienOS Capstone (`CAPSTONE-A64-V1`), implementin
   - `unified_a64.h`: Shared ABI, `TTBR1_EL1`/`TCR_EL1`/`MAIR_EL1`, `AOSFLR1` dual-mirror layout, `AOSH1-A64` VirtIO-MMIO slots (`INTID 48/49/50`), and `0..26` syscall constants.
   - `entry_a64.S` & `user_a64_start.S`: `FEAT_PAN` bootstrap check, split `SVC #0` vs IRQ return paths, PAN-safe user-copy, and EL0 startup (`AOS_HW_FP = 0`).
   - `mmu_a64.c`, `gicv3_a64.c`, `virtio_mmio_a64.c`, `kernel_a64.c`, `linker_a64.ld`: Break-Before-Make, 8-bit pinned ASID, `cut1_end_locked`, monotonic `g_next_dom_gen`, GICv3, EL1-mediated VirtIO-MMIO v2 with permanent DMA quarantine, and `CAPSTONE-A64-V1` syscall dispatch.
+  - `a64_hal_leaves.aln` & `a64_hal_emitter.aln`: 13 MIR-verified Typed Alien-S `EM_AARCH64` HW-HAL leaves (8 `--strict-unpriv` GICv3/VirtIO-MMIO register and policy leaves + 5 privileged D4a `ICC_*`/`MPIDR_EL1`/barrier CPU-interface leaves) linked into `a64_hal_leaves.o` and the full Tier-2 EL1 kernel via `linker_a64.ld`; `gicv3_a64.c` and `virtio_mmio_a64.c` delegate all MMIO, sysreg, barrier, and admission operations to these leaves with zero `asm`/`__asm__`/`volatile` tokens.
 
 ## Verification
 
 - `./build/alien-run --lib-dir lib examples/alien_os/unified_a64/build_a64_leaves.aln --check`
 - `make test-os-unified-a64`
+- `./build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln`

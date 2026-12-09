@@ -1825,7 +1825,8 @@ private fun xaAirOptLvVtF32(a: Any?, cx: Any?, lds: Any?): Any? {
                     (wop == "l.fadd" || wop == "l.fsub" || wop == "l.fmul" || wop == "l.fmin" || wop == "l.fmax")) -> {
                     val vop = xaAirOptLvMapVop(wop, "f32")
                     val lx = xaAirOptLvVtF32Leaf(nth(0L, wa), cx, lds)
-                    val ly = xaAirOptLvVtF32Leaf(nth(1L, wa), cx, lds)
+                    val ly0 = xaAirOptLvVtF32Leaf(nth(1L, wa), cx, lds)
+                    val ly = if (pairp(ly0) && ly0.first == "l" && (vop == "v.min" || vop == "v.max")) listOf("o", "v.add", ly0, listOf("if32-nz")) else ly0
                     if (vop != null && lx != null && ly != null) {
                         return listOf("o", vop, lx, ly)
                     } else {
