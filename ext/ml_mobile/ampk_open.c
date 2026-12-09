@@ -1,6 +1,7 @@
 /* AMPK native open sequence, admission ledger, cgroup v2 headroom, 64 KiB-aligned static slab
  * mapping and single forward-order reader cursor (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.4,
  * 7.3 and 7.4). Cold (-Os). */
+#define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -30,6 +31,9 @@
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !(defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR)
 #define AMPK_PHYSICAL_IOS 1
 #include <os/proc.h>
+/* Provided by ampk_apple.m (Wave 2 Apple helper) via NSProcessInfo.isiOSAppOnMac; weak fallback 0. */
+__attribute__((weak)) int ampk_apple_is_ios_on_mac(void);
+static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac ? ampk_apple_is_ios_on_mac() : 0; }
 #endif
 #endif
 
@@ -134,48 +138,65 @@ static int parse_u64_dec(const char *s, uint64_t *out) {
     return 1;
 }
 
-/* Locate the cgroup2 mount point from /proc/self/mountinfo (falling back to /sys/fs/cgroup). */
-static size_t find_cgroup2_mount(char *out, size_t cap) {
-    char buf[8192];
-    const char *def = "/sys/fs/cgroup";
-    if (read_small_sysfile("/proc/self/mountinfo", buf, sizeof(buf)) > 0) {
-        const char *p = buf;
-        while (*p) {
-            const char *line = p;
-            while (*p && *p != '\n') p++;
-            const char *sep = line;
-            while (sep + 4 < p && !(sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ')) sep++;
-            if (sep + 11 < p && sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ' &&
-                sep[3] == 'c' && sep[4] == 'g' && sep[5] == 'r' && sep[6] == 'o' && sep[7] == 'u' &&
-                sep[8] == 'p' && sep[9] == '2' && sep[10] == ' ') {
-                /* Field 5 (0-indexed field 4) is the mount point. */
-                const char *q = line;
-                for (int f = 0; f < 4 && q < sep; f++) {
-                    while (q < sep && *q != ' ') q++;
-                    while (q < sep && *q == ' ') q++;
-                }
-                const char *me = q;
-                while (me < sep && *me != ' ') me++;
-                size_t mlen = (size_t)(me - q);
-                if (mlen > 0u && mlen + 32u < cap) {
-                    AMPK_MEMCPY(out, q, mlen);
-                    if (mlen > 1u && out[mlen - 1u] == '/') mlen--;
-                    out[mlen] = '\0';
-                    return mlen;
+/* Stream /proc/self/mountinfo line-by-line (unbounded file size) to locate the cgroup2 mount point
+ * and mount root (fields 4 and 5). Returns 1 if found, 0 if no cgroup2 mount entry was found. */
+static int find_cgroup2_mount(char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
+    int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char rbuf[4096], line[4096];
+    size_t llen = 0u;
+    int overflow = 0;
+    for (;;) {
+        ssize_t n = read(fd, rbuf, sizeof(rbuf));
+        if (n < 0) { if (errno == EINTR) continue; close(fd); return 0; }
+        for (ssize_t i = 0; i <= n; i++) {
+            int eol = (i == n) ? (n == 0 && llen > 0u) : (rbuf[i] == '\n');
+            if (!eol && i < n) {
+                if (llen + 1u < sizeof(line)) line[llen++] = rbuf[i];
+                else overflow = 1;
+                continue;
+            }
+            if (eol && !overflow && llen > 0u) {
+                line[llen] = '\0';
+                const char *sep = line;
+                while (sep + 11 <= line + llen && !(sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ')) sep++;
+                if (sep + 11 <= line + llen && sep[0] == ' ' && sep[1] == '-' && sep[2] == ' ' &&
+                    sep[3] == 'c' && sep[4] == 'g' && sep[5] == 'r' && sep[6] == 'o' && sep[7] == 'u' &&
+                    sep[8] == 'p' && sep[9] == '2' && sep[10] == ' ') {
+                    const char *q = line;
+                    const char *f3 = NULL, *f3e = NULL, *f4 = NULL, *f4e = NULL;
+                    for (int f = 0; f <= 4 && q < sep; f++) {
+                        const char *s0 = q;
+                        while (q < sep && *q != ' ') q++;
+                        if (f == 3) { f3 = s0; f3e = q; }
+                        if (f == 4) { f4 = s0; f4e = q; }
+                        while (q < sep && *q == ' ') q++;
+                    }
+                    if (f3 && f4) {
+                        size_t rl = (size_t)(f3e - f3), ml = (size_t)(f4e - f4);
+                        if (rl > 0u && rl < root_cap && ml > 0u && ml + 32u < mnt_cap) {
+                            AMPK_MEMCPY(root_out, f3, rl); root_out[rl] = '\0';
+                            AMPK_MEMCPY(mnt_out, f4, ml);
+                            if (ml > 1u && mnt_out[ml - 1u] == '/') ml--;
+                            mnt_out[ml] = '\0';
+                            close(fd);
+                            return 1;
+                        }
+                    }
                 }
             }
-            if (*p == '\n') p++;
+            llen = 0u;
+            overflow = 0;
         }
+        if (n == 0) break;
     }
-    size_t dlen = 0u;
-    while (def[dlen] && dlen + 1u < cap) { out[dlen] = def[dlen]; dlen++; }
-    out[dlen] = '\0';
-    return dlen;
+    close(fd);
+    return 0;
 }
 #endif
 
-/* Host available memory (Section 7.3 step 4): os_proc_available_memory on physical iOS,
- * MemAvailable on Linux, free+inactive on macOS / iOS Simulator. */
+/* Host available memory (Section 7.3 step 4): os_proc_available_memory on physical iOS (unless
+ * running as an iOS app on Apple Silicon Mac), MemAvailable on Linux, free+inactive on macOS / Sim. */
 static int probe_available_memory(uint64_t *out_bytes) {
     if (g_avail_hook) {
         int valid = 0;
@@ -200,11 +221,13 @@ static int probe_available_memory(uint64_t *out_bytes) {
         if (*p == '\n') p++;
     }
     return 0;
-#elif defined(AMPK_PHYSICAL_IOS)
-    /* On physical iPhone/iPad, 0 means no headroom (Section 7.3 step 4). */
-    *out_bytes = (uint64_t)os_proc_available_memory();
-    return 1;
 #elif defined(__APPLE__)
+#if defined(AMPK_PHYSICAL_IOS)
+    if (!is_ios_app_on_mac()) {
+        *out_bytes = (uint64_t)os_proc_available_memory();
+        return 1;
+    }
+#endif
     vm_size_t page_sz = 0;
     host_page_size(mach_host_self(), &page_sz);
     vm_statistics64_data_t st;
@@ -219,7 +242,8 @@ static int probe_available_memory(uint64_t *out_bytes) {
 }
 
 /* Linux cgroup v2 headroom: minimum over cgroup and all ancestors of clamp0(memory.max - memory.current).
- * Fails conservatively (0 headroom) if the cgroup path cannot fit PATH_MAX rather than skipping leaf limits. */
+ * Streams /proc/self/mountinfo to find both mount root and mount point; fails conservatively (0 headroom)
+ * on path truncation so a leaf limit is never silently skipped. */
 static int probe_cgroup_headroom(uint64_t *out_bytes) {
     if (g_cg_hook) {
         int valid = 0;
@@ -236,22 +260,30 @@ static int probe_cgroup_headroom(uint64_t *out_bytes) {
     const char *p = cg;
     const char *rel = NULL;
     while (*p) {
-        if (p[0] == '0' && p[1] == ':' && p[2] == ':') {
-            rel = p + 3;
-            break;
-        }
+        if (p[0] == '0' && p[1] == ':' && p[2] == ':') { rel = p + 3; break; }
         while (*p && *p != '\n') p++;
         if (*p == '\n') p++;
     }
     if (!rel) return 0;
-    char dir[4096];
-    size_t dlen = find_cgroup2_mount(dir, sizeof(dir));
+    char dir[4096], mroot[4096];
+    if (!find_cgroup2_mount(dir, sizeof(dir), mroot, sizeof(mroot))) return 0;
+    size_t dlen = 0u;
+    while (dir[dlen]) dlen++;
+    size_t mrlen = 0u;
+    while (mroot[mrlen]) mrlen++;
+    if (mrlen > 1u && mroot[mrlen - 1u] == '/') mrlen--;
+    /* Strip bind-mounted cgroup2 mount root prefix from rel when non-root. */
     size_t rlen = 0u;
-    while (rel[rlen] && rel[rlen] != '\n' && rel[rlen] != '\r') {
-        if (dlen + rlen + 32u >= sizeof(dir)) { *out_bytes = 0u; return 1; }
-        dir[dlen + rlen] = rel[rlen];
-        rlen++;
+    while (rel[rlen] && rel[rlen] != '\n' && rel[rlen] != '\r') rlen++;
+    if (mrlen > 1u) {
+        if (rlen < mrlen) return 0;
+        for (size_t i = 0; i < mrlen; i++) if (rel[i] != mroot[i]) return 0;
+        if (rlen > mrlen && rel[mrlen] != '/') return 0;
+        rel += mrlen;
+        rlen -= mrlen;
     }
+    if (dlen + rlen + 32u >= sizeof(dir)) { *out_bytes = 0u; return 1; }
+    AMPK_MEMCPY(dir + dlen, rel, rlen);
     size_t cur_len = dlen + rlen;
     if (cur_len > dlen && dir[cur_len - 1u] == '/') cur_len--;
     dir[cur_len] = '\0';
@@ -301,7 +333,7 @@ static int ledger_admit(const ampk_open_opts *opts, const ampk_budget_info *bi, 
     uint64_t ceil_b = opts ? opts->memory_ceiling : 0u;
     int check_avail = !(opts && opts->disable_avail_check);
 #if defined(AMPK_PHYSICAL_IOS)
-    if (!check_avail) {
+    if (!check_avail && !is_ios_app_on_mac()) {
         *out_rc = ampk_set_err(e, AMPK_ERR_ARG, "available-memory check cannot be disabled on physical iOS");
         return -1;
     }
@@ -454,9 +486,37 @@ static int cursor_discard(stream_cursor *c, uint64_t n, int verify_read) {
     return 1;
 }
 
-/* Validate Appendix A.7 META variable tail (when present): u32 count, count * (u32 key, u32 off, u32 len),
- * all keys unique and known (1..16), and every blob entry inside [4 + 12*count, tail_len]. */
-static int validate_meta_tail(const uint8_t *tail, uint64_t tail_len, ampk_err *e) {
+/* Strict RFC 3629 UTF-8 check (no overlong encodings, no surrogates, <= U+10FFFF). */
+static int valid_utf8(const uint8_t *s, uint32_t n) {
+    uint32_t i = 0u;
+    while (i < n) {
+        uint8_t b0 = s[i];
+        if (b0 < 0x80u) { i++; continue; }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= n || (s[i + 1u] & 0xC0u) != 0x80u) return 0;
+            i += 2u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= n || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) | (s[i + 2u] & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
+            i += 3u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= n || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 12) |
+                          ((uint32_t)(s[i + 2u] & 0x3Fu) << 6) | (s[i + 3u] & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
+            i += 4u;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Validate Appendix A.7 META variable tail: u32 count, count * (u32 key, u32 off, u32 len), unique keys,
+ * bounds in [4 + 12*count, tail_len], UTF-8 payloads for string keys (1..2), and u32 token-id arrays < vocab
+ * for token-id keys (3..16). */
+static int validate_meta_tail(const uint8_t *tail, uint64_t tail_len, uint32_t vocab, ampk_err *e) {
     if (tail_len == 0u) return AMPK_OK;
     if (tail_len < 4u) return ampk_set_err(e, AMPK_ERR_FORMAT, "META variable tail truncated");
     uint32_t cnt = ampk_le32(tail);
@@ -477,6 +537,15 @@ static int validate_meta_tail(const uint8_t *tail, uint64_t tail_len, ampk_err *
         seen_keys[i] = key;
         if ((uint64_t)off < blob_start || (uint64_t)off > tail_len || (uint64_t)len > tail_len - (uint64_t)off) {
             return ampk_set_err(e, AMPK_ERR_FORMAT, "META tail entry out of bounds");
+        }
+        const uint8_t *payload = tail + off;
+        if (key <= 2u) {
+            if (!valid_utf8(payload, len)) return ampk_set_err(e, AMPK_ERR_FORMAT, "invalid UTF-8 in META tail");
+        } else {
+            if ((len & 3u) != 0u || vocab == 0u) return ampk_set_err(e, AMPK_ERR_FORMAT, "invalid token-id array in META tail");
+            for (uint32_t j = 0; j < len; j += 4u) {
+                if (ampk_le32(payload + j) >= vocab) return ampk_set_err(e, AMPK_ERR_FORMAT, "META tail token id >= vocab");
+            }
         }
     }
     return AMPK_OK;
@@ -534,7 +603,8 @@ static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r
         if (!cursor_read(cur, meta_dst + AMPK_META_PREFIX_BYTES, tail_len)) {
             return ampk_set_err(e, AMPK_ERR_FORMAT, "short read of META tail");
         }
-        int trc = validate_meta_tail(meta_dst + AMPK_META_PREFIX_BYTES, tail_len, e);
+        int trc = validate_meta_tail(meta_dst + AMPK_META_PREFIX_BYTES, tail_len,
+                                     ampk_meta32(&m->pi, AMPK_M_VOCAB), e);
         if (trc != AMPK_OK) return trc;
     }
     for (int s = 1; s < w_slot; s++) {
@@ -725,6 +795,7 @@ static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opt
     if (lay.eff_threads > 1u) {
         m->pool = slab + m_sz;
         m->par_run = ampk_pool_run;
+        m->record_sp = ampk_pool_record_sp;
         rc = ampk_pool_init(m->pool, lay.eff_threads, (size_t)stack_b,
                             opts ? (int)opts->disable_thread_pinning : 0, &m->max_stack_used);
         if (rc != AMPK_OK) {

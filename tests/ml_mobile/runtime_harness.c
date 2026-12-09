@@ -3,6 +3,7 @@
  * synthetic text model E2E bit-exact parity (prefill vs append across pos 63/64/65, threads 1..8,
  * copy vs map, path vs fd vs forward-only reader, reset(0) == fresh), state machine & poisoning,
  * admission ledger & cgroup hooks, zero-allocation hot interval, stack depth, and RssAnon evidence. */
+#define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,7 +24,8 @@
 extern void ampk_interpose_arm(int on);
 extern uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread);
 extern void ampk_interpose_open_track(int on);
-extern void ampk_interpose_open_stats(uint64_t *anon_net, uint64_t *file_map, uint64_t *threads, uint64_t *stack_sum);
+extern void ampk_interpose_open_stats(uint64_t *anon_peak, uint64_t *anon_net, uint64_t *file_map,
+                                      int *file_prot, uint64_t *threads, uint64_t *stack_sum);
 #endif
 
 static uint8_t *slurp_file(const char *path, size_t *out_len) {
@@ -418,11 +421,26 @@ static int cmd_state(const char *good_path, const char *nan_path) {
     char fifo_path[256];
     snprintf(fifo_path, sizeof(fifo_path), "%s.fifo", good_path);
     unlink(fifo_path);
-    if (mkfifo(fifo_path, 0600) == 0) {
-        int frc = ampk_open_path(fifo_path, &opts, &m, &err);
-        unlink(fifo_path);
-        if (frc != AMPK_ERR_FORMAT || m != NULL) { fprintf(stderr, "[FAIL] fifo path did not fail AMPK_ERR_FORMAT\n"); return 1; }
+    if (mkfifo(fifo_path, 0600) != 0) {
+        fprintf(stderr, "[FAIL] mkfifo setup failed\n");
+        return 1;
     }
+    int frc = ampk_open_path(fifo_path, &opts, &m, &err);
+    unlink(fifo_path);
+    if (frc != AMPK_ERR_FORMAT || m != NULL) { fprintf(stderr, "[FAIL] fifo path did not fail AMPK_ERR_FORMAT\n"); return 1; }
+
+    /* Forcing an unsupported CPU tier ("dotprod" on non-DotProd host, or bogus name) returns AMPK_ERR_UNSUPPORTED. */
+    opts.force_tier = "nonexistent_tier";
+    if (ampk_open_path(good_path, &opts, &m, &err) != AMPK_ERR_UNSUPPORTED) {
+        fprintf(stderr, "[FAIL] bogus force_tier allowed\n"); return 1;
+    }
+    if (!ampk_cpu_detect().dotprod) {
+        opts.force_tier = "dotprod";
+        if (ampk_open_path(good_path, &opts, &m, &err) != AMPK_ERR_UNSUPPORTED) {
+            fprintf(stderr, "[FAIL] force_tier=dotprod allowed without DotProd CPU support\n"); return 1;
+        }
+    }
+    opts.force_tier = NULL;
 
     /* Unknown backend enum and e==NULL disable_avail_check must return AMPK_ERR_ARG. */
     opts.backend = 99u;
@@ -601,19 +619,20 @@ static int cmd_hot_alloc(const char *pkg_path) {
     if (ampk_budget(&rd, &opts, &bi, &err) != AMPK_OK) { free(raw); return 1; }
     free(raw);
 
-    /* Measure open-time exact owned bound (Section 7.4): net slab mmap + spawned pthread_create stacks! */
+    /* Measure open-time exact owned bound (Section 7.4): peak anon slab reservation + spawned stacks == owned_bytes! */
     ampk_model *m = NULL;
     ampk_interpose_open_track(1);
     int orc = ampk_open_path(pkg_path, &opts, &m, &err);
     ampk_interpose_open_track(0);
     if (orc != AMPK_OK) return 1;
-    uint64_t o_anon = 0u, o_fmap = 0u, o_thr = 0u, o_stk = 0u;
-    ampk_interpose_open_stats(&o_anon, &o_fmap, &o_thr, &o_stk);
-    if (o_anon != bi.slab_bytes || o_fmap != 0u || o_thr != 3u || o_stk != 3u * bi.worker_stack_bytes) {
-        fprintf(stderr, "[FAIL] open-time owned bound mismatch: anon=%llu (want %llu) fmap=%llu thr=%llu stk=%llu (want %llu)\n",
-                (unsigned long long)o_anon, (unsigned long long)bi.slab_bytes,
-                (unsigned long long)o_fmap, (unsigned long long)o_thr,
-                (unsigned long long)o_stk, (unsigned long long)(3u * bi.worker_stack_bytes));
+    uint64_t o_peak = 0u, o_anon = 0u, o_fmap = 0u, o_thr = 0u, o_stk = 0u;
+    int o_fprot = 0;
+    ampk_interpose_open_stats(&o_peak, &o_anon, &o_fmap, &o_fprot, &o_thr, &o_stk);
+    if (o_anon != bi.slab_bytes || o_peak + o_stk != bi.owned_bytes || o_fmap != 0u ||
+        o_thr != 3u || o_stk != 3u * bi.worker_stack_bytes) {
+        fprintf(stderr, "[FAIL] COPY open-time owned bound mismatch: peak=%llu anon=%llu stk=%llu owned=%llu thr=%llu\n",
+                (unsigned long long)o_peak, (unsigned long long)o_anon, (unsigned long long)o_stk,
+                (unsigned long long)bi.owned_bytes, (unsigned long long)o_thr);
         ampk_close(m); return 1;
     }
 
@@ -642,8 +661,31 @@ static int cmd_hot_alloc(const char *pkg_path) {
                 rc, (unsigned long long)a, (unsigned long long)mp, (unsigned long long)th);
         return 1;
     }
-    printf("[PASS] hot-interval zero-alloc: 0 alloc, 0 map, 0 thread-create across 4-thread prefill/decode/sample/reset (canary caught %llu)\n",
-           (unsigned long long)ca);
+
+    /* Also verify AMPK_WEIGHTS_MAP open-time owned bound + exact read-only file mapping extent! */
+    opts.weights = AMPK_WEIGHTS_MAP;
+    opts.threads = 2u;
+    raw = slurp_file(pkg_path, &fsz);
+    if (!raw) return 1;
+    sc.buf = raw; sc.len = fsz; sc.pos = 0u; sc.declared_len = fsz;
+    ampk_budget_info bi_map;
+    if (ampk_budget(&rd, &opts, &bi_map, &err) != AMPK_OK) { free(raw); return 1; }
+    free(raw);
+    ampk_interpose_open_track(1);
+    orc = ampk_open_path(pkg_path, &opts, &m, &err);
+    ampk_interpose_open_track(0);
+    if (orc != AMPK_OK) return 1;
+    ampk_interpose_open_stats(&o_peak, &o_anon, &o_fmap, &o_fprot, &o_thr, &o_stk);
+    ampk_close(m);
+    if (o_anon != bi_map.slab_bytes || o_peak + o_stk != bi_map.owned_bytes ||
+        o_fmap != bi_map.mapped_weights_bytes || o_fprot != PROT_READ || o_thr != 1u) {
+        fprintf(stderr, "[FAIL] MAP open-time owned bound mismatch: peak=%llu stk=%llu owned=%llu fmap=%llu (want %llu) prot=%d\n",
+                (unsigned long long)o_peak, (unsigned long long)o_stk, (unsigned long long)bi_map.owned_bytes,
+                (unsigned long long)o_fmap, (unsigned long long)bi_map.mapped_weights_bytes, o_fprot);
+        return 1;
+    }
+    printf("[PASS] hot-interval zero-alloc: exact COPY+MAP owned_bytes (%llu/%llu) + 0 alloc, 0 map, 0 thread-create across 4-thread prefill/decode/sample/reset (canary caught %llu)\n",
+           (unsigned long long)bi.owned_bytes, (unsigned long long)bi_map.owned_bytes, (unsigned long long)ca);
     return 0;
 #else
     (void)pkg_path;
@@ -652,27 +694,29 @@ static int cmd_hot_alloc(const char *pkg_path) {
 #endif
 }
 
-/* ---- Subcommand 7: Worker stack depth & Linux RssAnon+VmSwap memory evidence ---- */
+/* ---- Subcommand 7: Worker real kernel stack depth & Linux RssAnon+VmSwap memory evidence ---- */
 
-static uint64_t read_proc_status_kb(const char *key) {
+static int read_proc_status_kb(const char *key, uint64_t *out_bytes) {
     FILE *fp = fopen("/proc/self/status", "r");
-    if (!fp) return 0u;
+    if (!fp) return 0;
     char line[256];
     size_t klen = strlen(key);
-    uint64_t kb = 0u;
+    int found = 0;
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, key, klen) == 0) {
             unsigned long long v = 0;
-            if (sscanf(line + klen, "%llu", &v) == 1) kb = (uint64_t)v;
+            if (sscanf(line + klen, "%llu", &v) == 1) { *out_bytes = (uint64_t)v * 1024u; found = 1; }
             break;
         }
     }
     fclose(fp);
-    return kb * 1024u;
+    return found;
 }
 
 static int cmd_evidence(const char *pkg_path) {
-    uint64_t pre_anon = read_proc_status_kb("RssAnon:") + read_proc_status_kb("VmSwap:");
+    uint64_t pre_a = 0u, pre_s = 0u;
+    int has_proc = read_proc_status_kb("RssAnon:", &pre_a) && read_proc_status_kb("VmSwap:", &pre_s);
+    uint64_t pre_anon = pre_a + pre_s;
     size_t fsz = 0u;
     uint8_t *raw = slurp_file(pkg_path, &fsz);
     if (!raw) return 1;
@@ -681,35 +725,79 @@ static int cmd_evidence(const char *pkg_path) {
     ampk_open_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.threads = 4u;
-    opts.disable_avail_check = 1u;
-    opts.memory_ceiling = 256ull * 1024ull * 1024ull;
     ampk_budget_info bi;
     ampk_err err = {0, NULL};
     if (ampk_budget(&rd, &opts, &bi, &err) != AMPK_OK) { free(raw); return 1; }
     free(raw);
 
+    /* Section 7.4: set application byte ceiling equal to exact B with available-memory check disabled. */
+    opts.disable_avail_check = 1u;
+    opts.memory_ceiling = bi.total_bytes;
     ampk_model *m = NULL;
     if (ampk_open_path(pkg_path, &opts, &m, &err) != AMPK_OK) return 1;
-    /* Run full eff_ctx (80 tokens) in chunks while sampling RssAnon + VmSwap peak. */
-    uint64_t peak_anon = read_proc_status_kb("RssAnon:") + read_proc_status_kb("VmSwap:");
+    uint64_t peak_anon = pre_anon;
     int32_t toks[8];
     for (uint32_t done = 0u; done < bi.eff_ctx; done += 8u) {
         uint32_t ch = (bi.eff_ctx - done < 8u) ? (bi.eff_ctx - done) : 8u;
         for (uint32_t i = 0; i < ch; i++) toks[i] = (int32_t)((done + i) % 256u);
         if (ampk_prefill(m, toks, (int32_t)ch, &err) != AMPK_OK) { ampk_close(m); return 1; }
-        uint64_t cur_anon = read_proc_status_kb("RssAnon:") + read_proc_status_kb("VmSwap:");
-        if (cur_anon > peak_anon) peak_anon = cur_anon;
+        uint64_t ca = 0u, cs = 0u;
+        if (has_proc && read_proc_status_kb("RssAnon:", &ca) && read_proc_status_kb("VmSwap:", &cs)) {
+            if (ca + cs > peak_anon) peak_anon = ca + cs;
+        }
     }
     uint32_t stack_used = ampk_test_model_stack_bytes(m);
     ampk_close(m);
-    if (stack_used == 0u || stack_used > bi.worker_stack_bytes) {
-        fprintf(stderr, "[FAIL] stack depth %u outside (0, %llu]\n", stack_used, (unsigned long long)bi.worker_stack_bytes);
+    /* Deepest real worker kernel frame (attn_worker) must stay strictly below startup touch depth (16 KiB)! */
+    if (stack_used == 0u || stack_used >= AMPK_STACK_TOUCH_BYTES) {
+        fprintf(stderr, "[FAIL] deepest worker kernel stack %u outside (0, %u)\n", stack_used, AMPK_STACK_TOUCH_BYTES);
         return 1;
     }
+    if (!has_proc) {
+        printf("[SKIP] Linux RssAnon+VmSwap evidence: /proc/self/status unavailable (worker kernel stack=%u B < touched=%u B)\n",
+               stack_used, AMPK_STACK_TOUCH_BYTES);
+        return 0;
+    }
     uint64_t delta = (peak_anon > pre_anon) ? (peak_anon - pre_anon) : 0u;
-    printf("[PASS] stack-and-memory evidence: worker_stack_used=%u B <= stack_budget=%llu B; full eff_ctx=%u Linux RssAnon+VmSwap delta=%llu B vs B=%llu B\n",
-           stack_used, (unsigned long long)bi.worker_stack_bytes, bi.eff_ctx,
+    printf("[PASS] stack-and-memory evidence: worker_kernel_stack=%u B < touched=%u B (budget=%llu B); full eff_ctx=%u ceiling=B Linux RssAnon+VmSwap delta=%llu B vs B=%llu B\n",
+           stack_used, AMPK_STACK_TOUCH_BYTES, (unsigned long long)bi.worker_stack_bytes, bi.eff_ctx,
            (unsigned long long)delta, (unsigned long long)bi.total_bytes);
+    return 0;
+}
+
+/* ---- Subcommand 8: Direct negative checks (bad-tok, bad-meta-tail, norm-ovf, gelu-ovf) ---- */
+
+static int cmd_negatives(const char *bad_tok_p, const char *bad_tail_p, const char *norm_ovf_p, const char *gelu_ovf_p) {
+    ampk_open_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.threads = 2u;
+    opts.disable_avail_check = 1u;
+    opts.memory_ceiling = 256ull * 1024ull * 1024ull;
+    ampk_model *m = NULL;
+    ampk_err err = {0, NULL};
+    if (ampk_open_path(bad_tok_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] arch/tokenizer-family mismatch opened (rc=%d)\n", err.code); return 1;
+    }
+    if (ampk_open_path(bad_tail_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] invalid META variable tail opened (rc=%d)\n", err.code); return 1;
+    }
+    if (ampk_open_path(norm_ovf_p, &opts, &m, &err) != AMPK_OK) {
+        fprintf(stderr, "[FAIL] norm_ovf fixture open failed: %d %s\n", err.code, err.message ? err.message : ""); return 1;
+    }
+    if (ampk_append(m, 0, &err) != AMPK_ERR_NONFINITE) {
+        fprintf(stderr, "[FAIL] RMSNORM overflow to +inf did not fail AMPK_ERR_NONFINITE (got %d)\n", err.code);
+        ampk_close(m); return 1;
+    }
+    ampk_close(m);
+    if (ampk_open_path(gelu_ovf_p, &opts, &m, &err) != AMPK_OK) {
+        fprintf(stderr, "[FAIL] gelu_ovf fixture open failed: %d %s\n", err.code, err.message ? err.message : ""); return 1;
+    }
+    if (ampk_append(m, 0, &err) != AMPK_ERR_NONFINITE) {
+        fprintf(stderr, "[FAIL] GELU tanh cube overflow did not fail AMPK_ERR_NONFINITE (got %d)\n", err.code);
+        ampk_close(m); return 1;
+    }
+    ampk_close(m);
+    printf("[PASS] runtime negatives: arch/tok mismatch, META tail token>=vocab, RMSNORM +inf overflow, GELU tanh cube overflow rejected\n");
     return 0;
 }
 
@@ -722,5 +810,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "admission") == 0 && argc == 3) return cmd_admission(argv[2]);
     if (strcmp(argv[1], "hot-alloc") == 0 && argc == 3) return cmd_hot_alloc(argv[2]);
     if (strcmp(argv[1], "evidence") == 0 && argc == 3) return cmd_evidence(argv[2]);
+    if (strcmp(argv[1], "negatives") == 0 && argc == 6) return cmd_negatives(argv[2], argv[3], argv[4], argv[5]);
     return 2;
 }

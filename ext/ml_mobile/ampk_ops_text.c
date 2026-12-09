@@ -568,6 +568,9 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
                 }
                 float ep[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
                 float ot[256];
+                if (m->record_sp && m->pool && tid > 0u && item == begin && qi == 0u && t0 == 0u) {
+                    m->record_sp(m->pool, tid, (uintptr_t)&ot[0]);
+                }
                 for (uint32_t d = 0; d < hd; d++) ot[d] = 0.0f;
                 for (uint32_t j = 0; j < tlen; j++) {
                     float ej = ampk_expdiff_f32(sc[j], m_t);

@@ -76,7 +76,7 @@ typedef struct {
 /* Memory budget breakdown reported by ampk_budget (Section 7.4). */
 typedef struct {
     uint64_t total_bytes;           /* B = owned_bytes + measured_bytes */
-    uint64_t owned_bytes;           /* slab (padded to 64 KiB) + eff_threads * worker_stack_bytes */
+    uint64_t owned_bytes;           /* slab (padded to 64 KiB) + (eff_threads - 1) * worker_stack_bytes */
     uint64_t measured_bytes;        /* per-open & per-thread platform/page-table allowance */
     uint64_t cgroup_bytes;          /* B_cg = B + mapped_weights_bytes not already inside B */
     uint64_t margin_bytes;          /* max(32 MiB, B / 20, opts.margin_bytes) */
