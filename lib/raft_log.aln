@@ -389,15 +389,19 @@
 
   ;; Return up to max-n uncompacted entries starting at from-idx.
   (def raft-log-slice ((lg RaftLog) (from-idx i64) (max-n i64)) -> (list LogEntry)
-    (let* ((si (raftlog-snap-index lg))
-           (cnt (raftlog-count lg))
-           (start (fx- from-idx (fx+ si 1))))
-      (if (or (fx<= max-n 0) (fx< start 0) (fx>= start cnt))
+    (let ((si (raftlog-snap-index lg))
+          (cnt (raftlog-count lg)))
+      (if (or (fx<= max-n 0) (fx<= from-idx si))
         nil
-        (let ((end (let ((e (fx+ start max-n))) (if (fx< e cnt) e cnt))))
-          (if (fx= (fx- end start) 1)
-            (list (pvec-ref (raftlog-entries lg) start))
-            (slice-loop (raftlog-entries lg) start end nil))))))
+        (let ((start (fx- from-idx (fx+ si 1))))
+          (if (fx>= start cnt)
+            nil
+            (let* ((avail (fx- cnt start))
+                   (take (if (fx< max-n avail) max-n avail))
+                   (end (fx+ start take)))
+              (if (fx= take 1)
+                (list (pvec-ref (raftlog-entries lg) start))
+                (slice-loop (raftlog-entries lg) start end nil))))))))
 
   ;; Collect entries from offset i up to end (exclusive) within byte budget rem, always keeping at least one entry.
   (def- slice-bytes-loop ((pv (pvec LogEntry)) (i i64) (end i64) (rem i64) (acc (list LogEntry))) -> (list LogEntry)
@@ -412,15 +416,19 @@
   ;; Return up to max-n uncompacted entries starting at from-idx whose encoded wire size fits in max-bytes,
   ;; always returning at least 1 entry when one exists at from-idx.
   (def raft-log-slice-bytes ((lg RaftLog) (from-idx i64) (max-n i64) (max-bytes i64)) -> (list LogEntry)
-    (let* ((si (raftlog-snap-index lg))
-           (cnt (raftlog-count lg))
-           (start (fx- from-idx (fx+ si 1))))
-      (if (or (fx<= max-n 0) (fx< start 0) (fx>= start cnt))
+    (let ((si (raftlog-snap-index lg))
+          (cnt (raftlog-count lg)))
+      (if (or (fx<= max-n 0) (fx<= from-idx si))
         nil
-        (let ((end (let ((e (fx+ start max-n))) (if (fx< e cnt) e cnt))))
-          (if (fx= (fx- end start) 1)
-            (list (pvec-ref (raftlog-entries lg) start))
-            (slice-bytes-loop (raftlog-entries lg) start end max-bytes nil))))))
+        (let ((start (fx- from-idx (fx+ si 1))))
+          (if (fx>= start cnt)
+            nil
+            (let* ((avail (fx- cnt start))
+                   (take (if (fx< max-n avail) max-n avail))
+                   (end (fx+ start take)))
+              (if (fx= take 1)
+                (list (pvec-ref (raftlog-entries lg) start))
+                (slice-bytes-loop (raftlog-entries lg) start end max-bytes nil))))))))
 
   ;; Append one entry to the log, reusing truncated tail slots when count < pvec-len.
   (def raft-log-append-one ((lg RaftLog) (e LogEntry)) -> RaftLog
@@ -450,21 +458,22 @@
 
   ;; Truncate all entries with index >= from-idx, reclaiming backing storage when dead tail > 256.
   (def raft-log-truncate-from ((lg RaftLog) (from-idx i64)) -> RaftLog
-    (let* ((si (raftlog-snap-index lg))
-           (cnt (raftlog-count lg))
-           (keep (fx- from-idx (fx+ si 1))))
-      (cond
-        ((fx>= keep cnt) lg)
-        ((fx<= keep 0)
-         (make-raftlog si (raftlog-snap-term lg) (raftlog-snap-data lg)
-                       (raftlog-snap-peers lg) (pvec-empty) 0))
-        (t
-         (let* ((pv (raftlog-entries lg))
-                (pv2 (if (fx> (fx- (pvec-len pv) keep) 256)
-                       (copy-pvec-range pv 0 keep (pvec-empty))
-                       pv)))
-           (make-raftlog si (raftlog-snap-term lg) (raftlog-snap-data lg)
-                         (raftlog-snap-peers lg) pv2 keep))))))
+    (let ((si (raftlog-snap-index lg))
+          (cnt (raftlog-count lg)))
+      (if (fx<= from-idx (fx+ si 1))
+        (if (fx= cnt 0)
+          lg
+          (make-raftlog si (raftlog-snap-term lg) (raftlog-snap-data lg)
+                        (raftlog-snap-peers lg) (pvec-empty) 0))
+        (let ((keep (fx- from-idx (fx+ si 1))))
+          (if (fx>= keep cnt)
+            lg
+            (let* ((pv (raftlog-entries lg))
+                   (pv2 (if (fx> (fx- (pvec-len pv) keep) 256)
+                          (copy-pvec-range pv 0 keep (pvec-empty))
+                          pv)))
+              (make-raftlog si (raftlog-snap-term lg) (raftlog-snap-data lg)
+                            (raftlog-snap-peers lg) pv2 keep)))))))
 
   ;; Walk backward from slot i while entry term equals target-term to find earliest index.
   (def- first-term-loop ((pv (pvec LogEntry)) (si i64) (i i64) (target-term i64)) -> i64
@@ -474,12 +483,14 @@
 
   ;; Find the earliest uncompacted index <= from-idx whose term equals target-term.
   (def raft-log-find-first-term ((lg RaftLog) (from-idx i64) (target-term i64)) -> i64
-    (let* ((si (raftlog-snap-index lg))
-           (cnt (raftlog-count lg))
-           (slot (fx- from-idx (fx+ si 1))))
-      (if (or (fx< slot 0) (fx>= slot cnt))
+    (let ((si (raftlog-snap-index lg))
+          (cnt (raftlog-count lg)))
+      (if (fx<= from-idx si)
         (fx+ si 1)
-        (first-term-loop (raftlog-entries lg) si slot target-term))))
+        (let ((slot (fx- from-idx (fx+ si 1))))
+          (if (fx>= slot cnt)
+            (fx+ si 1)
+            (first-term-loop (raftlog-entries lg) si slot target-term))))))
 
   ;; Walk backward from slot i searching for target-term without referencing external state.
   (def- last-term-scan ((pv (pvec LogEntry)) (si i64) (st i64) (i i64) (target-term i64)) -> i64
@@ -515,8 +526,10 @@
   (def raft-log-recompute-peers ((lg RaftLog) (up-to-idx i64) (max-peers i64)) -> (r/Result (list i64) str)
     (let* ((si (raftlog-snap-index lg))
            (cnt (raftlog-count lg))
-           (end (let ((k (fx- up-to-idx si)))
-                  (cond ((fx<= k 0) 0) ((fx> k cnt) cnt) (t k)))))
+           (end (if (fx<= up-to-idx si)
+                  0
+                  (let ((k (fx- up-to-idx si)))
+                    (if (fx> k cnt) cnt k)))))
       (replay-conf-loop (raftlog-entries lg) 0 end (raftlog-snap-peers lg) max-peers)))
 
   ;; Scan backward from slot i for the latest EntryConfChange index.
