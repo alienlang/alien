@@ -26,11 +26,11 @@
 (def- pure-suites () -> (list str)
   (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
         "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
-        "voice_alloc_test.aln" "manifest_test.aln"))
+        "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln"))
 
 ;; Effectful suites (toolchain audits, differential oracles, and Linux RT harness).
 (def- effect-suites () -> (list str)
-  (list "c11_oracle_test.aln" "linux_rt_test.aln"))
+  (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln"))
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
@@ -211,10 +211,28 @@
 (def- sections-violations ((secs (list str)) (acc (list str))) -> (list str)
   (if (null secs) acc (sections-violations (cdr secs) (append acc (cert/cert-source-violations (car secs))))))
 
+;; The contract-faking copy of the model: ring_protocol weakened to `True` and declared after the last tactic of
+;; contents_release on the same line, with its frozen statement kept inside a `/--/` doc comment that Lean never
+;; closes there, so only a scan that misreads both sees the original theorem ("" when an anchor is missing).
+(def- doc-fake-copy ((model str)) -> str
+  (let* ((weak (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                             "  congr 2\n  omega theorem ring_protocol : True := trivial\n\n/-- The protocol state"))
+         (i (string-find weak "/-- `ring_protocol`:" 0))
+         (j (string-find weak "theorem ring_protocol {α : Type} :" 0))
+         (e (if (fx< j 0) -1 (string-find weak ":= by\n" j)))
+         (k (string-find weak "theorem occ_refines " 0)))
+    (if (or (equal weak "") (fx< i 0) (fx< j i) (fx< e j) (fx< k e))
+      ""
+      (cat (sub weak 0 i) "/--/\n" (sub weak j (fx+ e 6)) "  trivial -/\n" (sub weak k (len weak))))))
+
 ;; Model-level negatives: a weakened statement (one also inside a record update), a deleted required theorem, a
 ;; redefined definition, a theorem hidden behind a comment, Init-only breaches with a tab and behind a comment, an
-;; indented `variable`, a string literal that hides a comment marker, and a one-byte edit must each be rejected or
-;; seen as stale.
+;; indented `variable`, a string literal that hides a comment marker, a definition declared after a tactic on the
+;; same line (it would shadow `min` in later statements), a weakened theorem behind a `/--/` copy of its statement
+;; (`doc-fake-copy`), a `/-/- -/` comment-desync hidden `def`, char/comment/operator/numeral token-gluing bypasses
+;; (`'a'def`, `'a'/- -/def`, `!sorry`, `1def`), glued comment openers (`//-` hiding `instance hiddenInst`, `<--`
+;; hiding `sorry`), an Init-only `assert_not_exists` command, and a one-byte edit must each be rejected or seen as
+;; stale.
 (def- gate-negatives ((model str) (contract str)) -> bool !io
   (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
          (recupd (replace-once model "contents { r with mem := writes r.N r.mem r.P xs } = contents r"
@@ -226,10 +244,30 @@
          (cmtimp (cat "/- a note -/ import Std\n" model))
          (varhide (replace-once model "namespace AdspCertificates\n" "namespace AdspCertificates\n  variable (hFalse : False)\n"))
          (strhide (replace-once model "theorem split_invariant "
-                                "theorem pad : True := by\n  let _x := \"/-\"\n  trivial\n-- -/\ntheorem split_invariant ")))
+                                "theorem pad : True := by\n  let _x := \"/-\"\n  trivial\n-- -/\ntheorem split_invariant "))
+         (midshadow (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                  "  congr 2\n  omega def min (a b : Nat) : Nat := a\n\n/-- The protocol state"))
+         (docfake (doc-fake-copy model))
+         (opdesync (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                 "  congr 2\n  omega\n\n/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n\n/-- The protocol state"))
+         (chardef (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'def hidden_char_def (n : Nat) : Nat := n\n"))
+         (charcmt (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"))
+         (bangsorry (replace-once model "  exact bmod_of_inR x h\n" "  have _ : Bool := !sorry\n  exact bmod_of_inR x h\n"))
+         (numdef (replace-once model "  exact bmod_of_inR x h\n"
+                               "  exact (fun (_ : Nat) => bmod_of_inR x h) 1def hidden_num_def (n : Nat) : Nat := n\n"))
+         (initcmd (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact bmod_of_inR x h assert_not_exists NonExistentFoo\n"))
+         (subhide (replace-once model "  exact bmod_of_inR x h\n"
+                                "  have _hs : Type := { z : Int //-z = 0 }\n  exact bmod_of_inR x h\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
+         (bindhide (replace-once model "  exact bmod_of_inR x h\n"
+                                 "  exact bmod_of_inR x h <-- sorry\n")))
     (cond
       ((or (equal weak "") (equal recupd "") (equal gone "") (equal redef "") (equal hidden "") (equal varhide "")
-           (equal strhide ""))
+           (equal strhide "") (equal midshadow "") (equal docfake "") (equal opdesync "") (equal chardef "")
+           (equal charcmt "") (equal bangsorry "") (equal numdef "") (equal initcmd "") (equal subhide "")
+           (equal bindhide ""))
        (gate-fail "negative test setup: a mutation target is missing from the model"))
       ((not (model-rejected-p weak contract)) (gate-fail "a weakened group_atomic statement was accepted"))
       ((not (model-rejected-p recupd contract)) (gate-fail "a weakened writes_invisible statement was accepted"))
@@ -240,10 +278,20 @@
       ((not (model-rejected-p cmtimp contract)) (gate-fail "an import behind a comment was accepted"))
       ((not (model-rejected-p varhide contract)) (gate-fail "an indented variable was accepted"))
       ((not (model-rejected-p strhide contract)) (gate-fail "a string literal hiding a comment marker was accepted"))
+      ((not (model-rejected-p midshadow contract)) (gate-fail "a definition declared after a tactic on the same line was accepted"))
+      ((not (model-rejected-p docfake contract)) (gate-fail "a weakened ring_protocol behind a /--/ copy of its statement was accepted"))
+      ((not (model-rejected-p opdesync contract)) (gate-fail "a def behind /-/- -/ comment opener desync was accepted"))
+      ((not (model-rejected-p chardef contract)) (gate-fail "a def glued to a char literal ('a'def) was accepted"))
+      ((not (model-rejected-p charcmt contract)) (gate-fail "a def separated from a char literal by a block comment ('a'/- -/def) was accepted"))
+      ((not (model-rejected-p bangsorry contract)) (gate-fail "an operator-prefixed !sorry was accepted"))
+      ((not (model-rejected-p numdef contract)) (gate-fail "a def glued to a numeral (1def) was accepted"))
+      ((not (model-rejected-p initcmd contract)) (gate-fail "an Init command (assert_not_exists) was accepted"))
+      ((not (model-rejected-p subhide contract)) (gate-fail "a glued //- opener hiding instance hiddenInst was accepted"))
+      ((not (model-rejected-p bindhide contract)) (gate-fail "a glued <-- opener hiding sorry was accepted"))
       ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
        (gate-fail "the freshness check cannot see a one-byte model edit"))
       (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
-                            " required theorems present, statement contract unchanged; 10 model negatives rejected"))
+                            " required theorems present, statement contract unchanged; 20 model negatives rejected"))
                 t)))))
 
 ;; True when run_verify rejected a copy of fname for the expected reason.

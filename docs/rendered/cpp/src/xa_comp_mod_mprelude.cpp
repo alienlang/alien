@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 32 effectful]
+// [Alien pure view (cpp) | 193 fns, 0 structs | 35 effectful]
 
 #include <any>
 #include <cstddef>
@@ -477,6 +477,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_xao_append_dotted(auto xs, auto tl);
 [[nodiscard]] AlVal xa_xao_rev_dotted(auto rxs, auto acc);
 [[nodiscard]] AlVal xa_xao_unit_defines_mod_p(auto forms, auto mnm);
+[[nodiscard]] AlVal xa_xao_arw_mac_list(auto ms, auto uid, auto rmap, auto acc);
+[[nodiscard]] AlVal xa_xao_unit_has_unqual_import_stk(auto stk);
+[[nodiscard]] AlVal xa_xao_imp_has_as_p(auto opts);
+[[nodiscard]] AlVal xa_xao_index_mac_map(auto tmacs, auto acc);
+[[nodiscard]] AlVal xa_xao_seed_mac_syms(auto tmacs, auto hmap, auto tmap, auto acc);
+[[nodiscard]] AlVal xa_xao_reach_all(auto todo, auto hmap, auto tmap, auto mmap, auto vseen, auto tseen, auto mseen, auto facc);
+[[nodiscard]] AlVal xa_xao_strip_tags(auto tforms, auto acc);
+[[nodiscard]] AlVal xa_xao_collect_pub_aliases(auto helpers, auto pub_raw, auto seen, auto acc);
 [[nodiscard]] AlVal xa_xao_macro_prelude_with_types(auto units, auto outer_types, auto outer_mods);
 [[nodiscard]] AlVal xa_xao_parse_unit_srcs_seq(auto srcs, auto acc);
 [[nodiscard]] AlVal xa_xao_alias_names_set(auto aliases, auto acc);
@@ -1385,9 +1393,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+/// Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound.
 // effects: !jit
-[[nodiscard]] AlVal xa_xao_expand_priv_mod_macs(auto um, auto mod_exps) {
+[[nodiscard]] AlVal xa_xao_expand_priv_mod_macs_with(auto um, auto mod_exps, auto sib_forms) {
   const auto sp = xa_xao_split_unit_macs(um, mod_exps, nullptr, nullptr, nullptr);
   const auto pmacs = al_nth(int64_t{0}, sp);
   const auto emacs = al_nth(int64_t{1}, sp);
@@ -1404,12 +1412,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     ))) {
       return um;
     } else {
-      const auto start_id = (xa_umac_max_mg_loop(al_list(um), int64_t{0}) + int64_t{1});
+      const auto start_id = (xa_umac_max_mg_loop(al_list(sib_forms, um), int64_t{0}) + int64_t{1});
+      const auto pre = al_if(al_is_null(sib_forms), [&]() { return pmacs; }, [&]() { return xa_append_fast(sib_forms, pmacs); });
       const auto comb = xa_append_fast(
-        pmacs,
+        pre,
         al_cons(al_list(al_sym("__xa_xao_unit_sep__")), xa_append_fast(others, emacs))
       );
-      const auto res = xa_xao_run_base_waves(comb, pmset, start_id, int64_t{0}, nullptr, xa_umac_total_fuel());
+      const auto res = xa_xao_run_base_waves(
+        comb,
+        pmset,
+        start_id,
+        int64_t{0},
+        (!al_is_null(sib_forms)),
+        xa_umac_total_fuel()
+      );
       if (al_is_null(al_head(res))) {
         throw std::runtime_error(al_str(al_cat("Macro expansion error: ", al_tail(res))));
       } else {
@@ -1418,6 +1434,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }
   }
+}
+
+/// Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units.
+// effects: !jit
+[[nodiscard]] AlVal xa_xao_expand_priv_mod_macs(auto um, auto mod_exps) {
+  return xa_xao_expand_priv_mod_macs_with(um, mod_exps, nullptr);
 }
 
 /// Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction.
@@ -1628,9 +1650,126 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
-// effects: !jit
-[[nodiscard]] AlVal xa_xao_pass1_units(auto units, auto uid, auto pub_rmap, auto uinfo_acc, auto outer_types, auto outer_mods) {
+/// Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs.
+[[nodiscard]] AlVal xa_xao_collect_unit_priv_macs(auto forms, auto uid, auto mod_exps, auto rmap, auto acc) {
+  if (al_is_null(forms)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(forms);
+    if (al_truthy(xa_umac_form_is_defmacro_p(f)) &&
+      al_truthy(xa_proper_list_p(f)) &&
+      (xa_list_len(f) >= int64_t{4}) &&
+      al_is_sym(al_nth(int64_t{1}, f)) &&
+      al_is_null(xa_xao_mac_exported_p(f, mod_exps))) {
+      return xa_xao_collect_unit_priv_macs(
+        al_tail(forms),
+        uid,
+        mod_exps,
+        rmap,
+        al_cons(al_cons(uid, xa_xao_arw_mac_form(f, rmap)), acc)
+      );
+    } else {
+      return xa_xao_collect_unit_priv_macs(al_tail(forms), uid, mod_exps, rmap, acc);
+    }
+  }
+}
+
+/// Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`.
+[[nodiscard]] AlVal xa_xao_filter_other_uid(auto tforms, auto self_uid, auto acc) {
+  if (al_is_null(tforms)) {
+    return al_reverse(acc);
+  } else {
+    const auto it = al_head(tforms);
+    return xa_xao_filter_other_uid(
+      al_tail(tforms),
+      self_uid,
+      al_if(al_equal(al_head(it), self_uid), [&]() { return acc; }, [&]() { return al_cons(it, acc); })
+    );
+  }
+}
+
+/// Extract the raw `def` form from each `(xao-pre-alias uid name form)` record.
+[[nodiscard]] AlVal xa_xao_strip_alias_defs(auto aliases, auto acc) {
+  if (al_is_null(aliases)) {
+    return al_reverse(acc);
+  } else {
+    return xa_xao_strip_alias_defs(
+      al_tail(aliases),
+      al_cons(al_nth(int64_t{3}, al_head(aliases)), acc)
+    );
+  }
+}
+
+/// Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order.
+[[nodiscard]] AlVal xa_xao_dedup_tagged_helpers(auto tforms, auto seen, auto acc) {
+  if (al_is_null(tforms)) {
+    return al_cons(seen, al_reverse(acc));
+  } else {
+    const auto it = al_head(tforms);
+    const auto uid = al_head(it);
+    const auto hf = al_tail(it);
+    const auto hhd = al_if((al_is_pair(hf) && al_is_sym(al_head(hf))), [&]() { return al_string_downcase(al_str(al_head(hf))); }, [&]() { return ""; });
+    const auto kind = [&]() -> AlVal {
+      if (al_equal(hhd, "struct") ||
+        al_equal(hhd, "defstruct") ||
+        al_equal(hhd, "data") ||
+        al_equal(hhd, "type")) {
+        return "T:";
+      } else {
+        return "V:";
+      }
+    }();
+    const auto hnm0 = [&]() -> AlVal {
+      if (al_is_pair(hf) && al_is_pair(al_tail(hf))) {
+        const auto h1 = al_nth(int64_t{1}, hf);
+        return al_string_downcase(al_str(al_if(al_is_pair(h1), [&]() { return al_head(h1); }, [&]() { return h1; })));
+      } else {
+        return "";
+      }
+    }();
+    const auto k = al_cat(kind, al_cat(al_str(uid), al_cat(":", hnm0)));
+    if (!(al_is_null(xa_avl_get(k, seen)))) {
+      return xa_xao_dedup_tagged_helpers(al_tail(tforms), seen, acc);
+    } else {
+      return xa_xao_dedup_tagged_helpers(
+        al_tail(tforms),
+        xa_avl_put(k, true, seen),
+        al_cons(it, acc)
+      );
+    }
+  }
+}
+
+/// Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`.
+[[nodiscard]] AlVal xa_xao_sib_forms_for_unit(auto uid, auto pmacs, auto hmap, auto tmap, auto pub_raw) {
+  if (al_is_null(pmacs)) {
+    return nullptr;
+  } else {
+    const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
+    const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
+    const auto h0 = xa_xao_reach_all(
+      todo,
+      hmap,
+      tmap,
+      mmap,
+      al_cons(nullptr, nullptr),
+      al_cons(nullptr, nullptr),
+      nullptr,
+      nullptr
+    );
+    const auto sib_h = xa_xao_filter_other_uid(h0, uid, nullptr);
+    if (al_is_null(sib_h)) {
+      return nullptr;
+    } else {
+      const auto pal = al_tail(xa_xao_collect_pub_aliases(sib_h, pub_raw, nullptr, nullptr));
+      return xa_append_fast(xa_xao_strip_tags(sib_h, nullptr), xa_xao_strip_alias_defs(pal, nullptr));
+    }
+  }
+}
+
+/// Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+/// expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+[[nodiscard]] AlVal xa_xao_pass1a_units(auto units, auto uid, auto pub_rmap, auto uinfo_acc, auto outer_types, auto outer_mods) {
   if (al_is_null(units)) {
     return al_cons(pub_rmap, al_reverse(uinfo_acc));
   } else {
@@ -1642,17 +1781,446 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto mod_exps = al_if(al_truthy(hasm), [&]() { return xa_xao_unit_mod_exports(u0, nullptr); }, [&]() { return nullptr; });
     const auto seed_mods = al_if((al_truthy(hasm) && (!al_is_null(outer_mods))), [&]() { return xa_xao_other_mods_for_unit(u0, outer_mods, nullptr); }, [&]() { return nullptr; });
     const auto um0 = al_if(al_truthy(hasm), [&]() { return xa_mod_enforce_privs(xa_expand_modules_with_mods_opt(u0, outer_types, seed_mods, nullptr)); }, [&]() { return u0; });
-    const auto um = al_if(al_truthy(hasm), [&]() { return xa_xao_expand_priv_mod_macs(um0, mod_exps); }, [&]() { return um0; });
-    const auto priv_rmap = xa_xao_collect_priv_rmap(um, uid, nullptr);
-    const auto pub_rmap1 = xa_xao_collect_pub_rmap(um, uid, pub_rmap);
-    return xa_xao_pass1_units(
+    const auto priv_rmap = xa_xao_collect_priv_rmap(um0, uid, nullptr);
+    const auto pub_rmap1 = xa_xao_collect_pub_rmap(um0, uid, pub_rmap);
+    return xa_xao_pass1a_units(
       al_tail(units),
       (uid + int64_t{1}),
       pub_rmap1,
-      al_cons(al_list(uid, mod_exps, um, priv_rmap), uinfo_acc),
+      al_cons(al_list(uid, mod_exps, um0, priv_rmap, hasm), uinfo_acc),
       outer_types,
       outer_mods
     );
+  }
+}
+
+/// Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers.
+[[nodiscard]] AlVal xa_xao_index_pass1a(auto uinfos, auto pub_rmap, auto hmap, auto tmap, auto pub_raw) {
+  if (al_is_null(uinfos)) {
+    return al_list(hmap, tmap, pub_raw);
+  } else {
+    const auto ui = al_head(uinfos);
+    const auto uid = al_nth(int64_t{0}, ui);
+    const auto um0 = al_nth(int64_t{2}, ui);
+    const auto rmap = xa_xao_merge_avl(al_nth(int64_t{3}, ui), pub_rmap);
+    const auto hr = xa_xao_index_unit_helpers(um0, uid, rmap, hmap, tmap, nullptr, pub_raw);
+    return xa_xao_index_pass1a(
+      al_tail(uinfos),
+      pub_rmap,
+      al_nth(int64_t{0}, hr),
+      al_nth(int64_t{1}, hr),
+      al_tail(al_nth(int64_t{2}, hr))
+    );
+  }
+}
+
+/// Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private).
+[[nodiscard]] AlVal xa_xao_mark_uids(auto tforms, auto self_uid, auto acc) {
+  if (al_is_null(tforms)) {
+    return acc;
+  } else {
+    const auto u = al_head(al_head(tforms));
+    return xa_xao_mark_uids(
+      al_tail(tforms),
+      self_uid,
+      al_if(al_equal(u, self_uid), [&]() { return acc; }, [&]() { return xa_avl_put(al_str(u), true, acc); })
+    );
+  }
+}
+
+/// Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro.
+[[nodiscard]] AlVal xa_xao_pass1b_needed_uids(auto uinfos, auto pub_rmap0, auto hmap, auto tmap, auto acc) {
+  if (al_is_null(uinfos)) {
+    return acc;
+  } else {
+    const auto ui = al_head(uinfos);
+    const auto uid = al_nth(int64_t{0}, ui);
+    const auto mod_exps = al_nth(int64_t{1}, ui);
+    const auto um0 = al_nth(int64_t{2}, ui);
+    const auto rmap = xa_xao_merge_avl(al_nth(int64_t{3}, ui), pub_rmap0);
+    const auto sp = xa_xao_split_unit_macs(um0, mod_exps, nullptr, nullptr, nullptr);
+    const auto emacs_raw = al_nth(int64_t{1}, sp);
+    const auto acc1 = al_if(al_is_null(emacs_raw), [&]() { return acc; }, [&]() { return xa_avl_put(al_str(uid), true, acc); });
+    const auto pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, nullptr);
+    const auto emacs = xa_xao_arw_mac_list(emacs_raw, uid, rmap, nullptr);
+    const auto allm = xa_append_fast(pmacs, emacs);
+    if (al_is_null(allm)) {
+      return xa_xao_pass1b_needed_uids(al_tail(uinfos), pub_rmap0, hmap, tmap, acc1);
+    } else {
+      const auto mmap = xa_xao_index_mac_map(allm, nullptr);
+      const auto todo = xa_xao_seed_mac_syms(allm, hmap, tmap, nullptr);
+      const auto h0 = xa_xao_reach_all(
+        todo,
+        hmap,
+        tmap,
+        mmap,
+        al_cons(nullptr, nullptr),
+        al_cons(nullptr, nullptr),
+        nullptr,
+        nullptr
+      );
+      return xa_xao_pass1b_needed_uids(
+        al_tail(uinfos),
+        pub_rmap0,
+        hmap,
+        tmap,
+        xa_xao_mark_uids(h0, uid, acc1)
+      );
+    }
+  }
+}
+
+/// Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`.
+[[nodiscard]] AlVal xa_xao_arw_mac_list(auto ms, auto uid, auto rmap, auto acc) {
+  if (al_is_null(ms)) {
+    return al_reverse(acc);
+  } else {
+    return xa_xao_arw_mac_list(
+      al_tail(ms),
+      uid,
+      rmap,
+      al_cons(al_cons(uid, xa_xao_arw_mac_form(al_head(ms), rmap)), acc)
+    );
+  }
+}
+
+/// True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`).
+[[nodiscard]] AlVal xa_xao_has_pending_sib_p(auto tforms, auto self_uid, auto pending) {
+  if (al_is_null(tforms)) {
+    return nullptr;
+  } else if ((!(al_equal(al_head(al_head(tforms)), self_uid))) &&
+    (!(al_is_null(xa_avl_get(al_str(al_head(al_head(tforms))), pending))))) {
+    return true;
+  } else {
+    return xa_xao_has_pending_sib_p(al_tail(tforms), self_uid, pending);
+  }
+}
+
+/// Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion.
+[[nodiscard]] AlVal xa_xao_pass1b_pending_init(auto uinfos, auto need_uids, auto acc) {
+  if (al_is_null(uinfos)) {
+    return acc;
+  } else {
+    const auto ui = al_head(uinfos);
+    const auto uid = al_nth(int64_t{0}, ui);
+    const auto mod_exps = al_nth(int64_t{1}, ui);
+    const auto um0 = al_nth(int64_t{2}, ui);
+    const auto hasm = al_nth(int64_t{4}, ui);
+    const auto has_pm = al_and(
+      hasm,
+      [&]() -> AlVal {
+        return ((!(al_is_null(xa_avl_get(al_str(uid), need_uids)))) &&
+          (!(al_is_null(al_nth(int64_t{0}, xa_xao_split_unit_macs(um0, mod_exps, nullptr, nullptr, nullptr))))));
+      }
+    );
+    return xa_xao_pass1b_pending_init(
+      al_tail(uinfos),
+      need_uids,
+      al_if(al_truthy(has_pm), [&]() { return xa_avl_put(al_str(uid), true, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+/// Returns `(list uinfos2 new-pending changed-p)`.
+// effects: !jit
+[[nodiscard]] AlVal xa_xao_pass1b_wave(auto uinfos, auto pub_rmap0, auto hmap, auto tmap, auto pub_raw, auto pending, auto force, auto pend_acc, auto chg, auto acc) {
+  if (al_is_null(uinfos)) {
+    return al_list(al_reverse(acc), pend_acc, chg);
+  } else {
+    const auto ui = al_head(uinfos);
+    const auto uid = al_nth(int64_t{0}, ui);
+    const auto mod_exps = al_nth(int64_t{1}, ui);
+    const auto um0 = al_nth(int64_t{2}, ui);
+    const auto priv_rmap0 = al_nth(int64_t{3}, ui);
+    const auto hasm = al_nth(int64_t{4}, ui);
+    if (al_is_null(xa_avl_get(al_str(uid), pending))) {
+      return xa_xao_pass1b_wave(
+        al_tail(uinfos),
+        pub_rmap0,
+        hmap,
+        tmap,
+        pub_raw,
+        pending,
+        force,
+        pend_acc,
+        chg,
+        al_cons(ui, acc)
+      );
+    } else {
+      const auto rmap = xa_xao_merge_avl(priv_rmap0, pub_rmap0);
+      const auto pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, nullptr);
+      const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
+      const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
+      const auto h0 = xa_xao_reach_all(
+        todo,
+        hmap,
+        tmap,
+        mmap,
+        al_cons(nullptr, nullptr),
+        al_cons(nullptr, nullptr),
+        nullptr,
+        nullptr
+      );
+      const auto blocked = al_and(
+        al_is_null(force),
+        [&]() -> AlVal {
+          return xa_xao_has_pending_sib_p(h0, uid, pending);
+        }
+      );
+      if (al_truthy(blocked)) {
+        return xa_xao_pass1b_wave(
+          al_tail(uinfos),
+          pub_rmap0,
+          hmap,
+          tmap,
+          pub_raw,
+          pending,
+          force,
+          xa_avl_put(al_str(uid), true, pend_acc),
+          chg,
+          al_cons(ui, acc)
+        );
+      } else {
+        const auto sib_h = xa_xao_filter_other_uid(h0, uid, nullptr);
+        const auto sib_forms = [&]() -> AlVal {
+          if (al_is_null(sib_h)) {
+            return nullptr;
+          } else {
+            const auto pal = al_tail(xa_xao_collect_pub_aliases(sib_h, pub_raw, nullptr, nullptr));
+            return xa_append_fast(xa_xao_strip_tags(sib_h, nullptr), xa_xao_strip_alias_defs(pal, nullptr));
+          }
+        }();
+        const auto um = xa_xao_expand_priv_mod_macs_with(um0, mod_exps, sib_forms);
+        const auto priv_rmap1 = al_if(al_eq(um, um0), [&]() { return priv_rmap0; }, [&]() { return xa_xao_collect_priv_rmap(um, uid, nullptr); });
+        return xa_xao_pass1b_wave(
+          al_tail(uinfos),
+          pub_rmap0,
+          hmap,
+          tmap,
+          pub_raw,
+          pending,
+          force,
+          pend_acc,
+          true,
+          al_cons(al_list(uid, mod_exps, um, priv_rmap1, hasm), acc)
+        );
+      }
+    }
+  }
+}
+
+/// Rebuild the shared public mangling map across all units after Pass 1b waves finish.
+[[nodiscard]] AlVal xa_xao_pass1b_finish(auto uinfos, auto pub_rmap, auto acc) {
+  if (al_is_null(uinfos)) {
+    return al_cons(pub_rmap, al_reverse(acc));
+  } else {
+    const auto ui = al_head(uinfos);
+    const auto uid = al_nth(int64_t{0}, ui);
+    const auto um = al_nth(int64_t{2}, ui);
+    return xa_xao_pass1b_finish(
+      al_tail(uinfos),
+      xa_xao_collect_pub_rmap(um, uid, pub_rmap),
+      al_cons(al_list(uid, al_nth(int64_t{1}, ui), um, al_nth(int64_t{3}, ui)), acc)
+    );
+  }
+}
+
+/// Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+/// can call a sibling helper whose own body relies on that sibling's private macro.
+// effects: !jit
+[[nodiscard]] AlVal xa_xao_pass1b_fixpt(auto uinfos, auto pub_rmap0, auto hmap, auto tmap, auto pub_raw, auto pending, auto round) {
+  if (al_is_null(pending) || (round >= int64_t{16})) {
+    return uinfos;
+  } else {
+    const auto w = xa_xao_pass1b_wave(
+      uinfos,
+      pub_rmap0,
+      hmap,
+      tmap,
+      pub_raw,
+      pending,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    const auto uinfos1 = al_nth(int64_t{0}, w);
+    const auto pend1 = al_nth(int64_t{1}, w);
+    const auto chg = al_nth(int64_t{2}, w);
+    if (al_is_null(pend1)) {
+      return uinfos1;
+    } else if (al_is_null(chg)) {
+      return al_nth(int64_t{0}, xa_xao_pass1b_wave(
+        uinfos,
+        pub_rmap0,
+        hmap,
+        tmap,
+        pub_raw,
+        pending,
+        true,
+        nullptr,
+        nullptr,
+        nullptr
+      ));
+    } else {
+      const auto pub1 = al_head(xa_xao_pass1b_finish(uinfos1, nullptr, nullptr));
+      const auto idx1 = xa_xao_index_pass1a(uinfos1, pub1, nullptr, nullptr, nullptr);
+      return xa_xao_pass1b_fixpt(
+        uinfos1,
+        pub1,
+        al_nth(int64_t{0}, idx1),
+        al_nth(int64_t{1}, idx1),
+        al_nth(int64_t{2}, idx1),
+        pend1,
+        (round + int64_t{1})
+      );
+    }
+  }
+}
+
+/// Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+/// (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+// effects: !jit
+[[nodiscard]] AlVal xa_xao_pass1_units(auto units, auto uid, auto pub_rmap, auto uinfo_acc, auto outer_types, auto outer_mods) {
+  const auto p1a = xa_xao_pass1a_units(units, uid, pub_rmap, nullptr, outer_types, outer_mods);
+  const auto pub0 = al_head(p1a);
+  const auto uinfos0 = al_tail(p1a);
+  const auto idx = xa_xao_index_pass1a(uinfos0, pub0, nullptr, nullptr, nullptr);
+  const auto need_uids = xa_xao_pass1b_needed_uids(
+    uinfos0,
+    pub0,
+    al_nth(int64_t{0}, idx),
+    al_nth(int64_t{1}, idx),
+    nullptr
+  );
+  const auto pending0 = xa_xao_pass1b_pending_init(uinfos0, need_uids, nullptr);
+  const auto uinfos1 = xa_xao_pass1b_fixpt(
+    uinfos0,
+    pub0,
+    al_nth(int64_t{0}, idx),
+    al_nth(int64_t{1}, idx),
+    al_nth(int64_t{2}, idx),
+    pending0,
+    int64_t{0}
+  );
+  const auto fin = xa_xao_pass1b_finish(uinfos1, pub_rmap, nullptr);
+  return al_cons(al_head(fin), xa_append_fast(al_reverse(uinfo_acc), al_tail(fin)));
+}
+
+/// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
+[[nodiscard]] AlVal xa_xao_collect_priv_ext_helpers(auto uinfos, auto rmaps, auto hmap, auto tmap, auto seen, auto acc) {
+  if (al_is_null(uinfos)) {
+    return acc;
+  } else {
+    const auto ui = al_head(uinfos);
+    const auto uid = al_nth(int64_t{0}, ui);
+    const auto mod_exps = al_nth(int64_t{1}, ui);
+    const auto um = al_nth(int64_t{2}, ui);
+    const auto rhit = xa_avl_get(al_str(uid), rmaps);
+    const auto rmap = al_if(al_is_null(rhit), [&]() { return nullptr; }, [&]() { return al_tail(rhit); });
+    const auto pmacs = xa_xao_collect_unit_priv_macs(um, uid, mod_exps, rmap, nullptr);
+    if (al_is_null(pmacs)) {
+      return xa_xao_collect_priv_ext_helpers(al_tail(uinfos), rmaps, hmap, tmap, seen, acc);
+    } else {
+      const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
+      const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
+      const auto h0 = xa_xao_reach_all(
+        todo,
+        hmap,
+        tmap,
+        mmap,
+        al_cons(nullptr, nullptr),
+        al_cons(nullptr, nullptr),
+        nullptr,
+        nullptr
+      );
+      const auto sib_h = xa_xao_filter_other_uid(h0, uid, nullptr);
+      const auto dd = xa_xao_dedup_tagged_helpers(sib_h, seen, nullptr);
+      return xa_xao_collect_priv_ext_helpers(
+        al_tail(uinfos),
+        rmaps,
+        hmap,
+        tmap,
+        al_head(dd),
+        xa_append_fast(acc, al_tail(dd))
+      );
+    }
+  }
+}
+
+/// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+/// plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+[[nodiscard]] AlVal xa_xao_priv_mac_ext_refs(auto u0, auto types_avl) {
+  const auto um0 = xa_expand_modules_with_mods_opt(u0, types_avl, nullptr, true);
+  const auto mod_exps = xa_xao_unit_mod_exports(u0, nullptr);
+  const auto hr = xa_xao_index_unit_helpers(um0, int64_t{0}, nullptr, nullptr, nullptr, nullptr, nullptr);
+  const auto hmap = al_nth(int64_t{0}, hr);
+  const auto tmap = al_nth(int64_t{1}, hr);
+  const auto pmacs = xa_xao_collect_unit_priv_macs(um0, int64_t{0}, mod_exps, nullptr, nullptr);
+  if (al_is_null(pmacs)) {
+    return al_cons(nullptr, nullptr);
+  } else {
+    const auto mmap = xa_xao_index_mac_map(pmacs, nullptr);
+    const auto todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, nullptr);
+    const auto helpers = xa_xao_reach_all(
+      todo,
+      hmap,
+      tmap,
+      mmap,
+      al_cons(nullptr, nullptr),
+      al_cons(nullptr, nullptr),
+      nullptr,
+      nullptr
+    );
+    const auto ext0 = xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, nullptr);
+    const auto ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
+    const auto need_full = al_and(
+      (!al_is_null(ext_refs)),
+      [&]() -> AlVal {
+        return xa_xao_unit_has_unqual_import_stk(al_list(u0));
+      }
+    );
+    return al_cons(ext_refs, need_full);
+  }
+}
+
+/// Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
+[[nodiscard]] AlVal xa_xao_unit_has_unqual_import_stk(auto stk) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else if (al_is_null(al_is_pair(al_head(stk)))) {
+    return xa_xao_unit_has_unqual_import_stk(al_tail(stk));
+  } else {
+    const auto f = al_head(al_head(stk));
+    const auto rest = al_tail(al_head(stk));
+    if (al_is_pair(f) &&
+      al_is_sym(al_head(f)) &&
+      al_equal(al_string_downcase(al_str(al_head(f))), "import")) {
+      if (al_truthy(xa_xao_imp_has_as_p(al_tail(al_tail(f))))) {
+        return xa_xao_unit_has_unqual_import_stk(al_cons(rest, al_tail(stk)));
+      } else {
+        return true;
+      }
+    } else if (al_is_pair(f) &&
+      al_is_sym(al_head(f)) &&
+      al_equal(al_string_downcase(al_str(al_head(f))), "module") &&
+      al_is_pair(al_tail(f))) {
+      return xa_xao_unit_has_unqual_import_stk(al_cons(al_tail(al_tail(f)), al_cons(rest, al_tail(stk))));
+    } else {
+      return xa_xao_unit_has_unqual_import_stk(al_cons(rest, al_tail(stk)));
+    }
+  }
+}
+
+/// True when an `(import M ...)` option list carries `:as`.
+[[nodiscard]] AlVal xa_xao_imp_has_as_p(auto opts) {
+  if (al_is_null(al_is_pair(opts))) {
+    return nullptr;
+  } else if (al_is_sym(al_head(opts)) && al_equal(al_string_downcase(al_str(al_head(opts))), ":as")) {
+    return true;
+  } else {
+    return xa_xao_imp_has_as_p(al_tail(opts));
   }
 }
 
@@ -2401,7 +2969,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+/// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+/// including cross-unit pure helpers called by module-private `defmacro`s.
 // effects: !jit
 [[nodiscard]] AlVal xa_xao_macro_prelude_with_types(auto units, auto outer_types, auto outer_mods) {
   const auto p1 = xa_xao_pass1_units(units, int64_t{0}, nullptr, nullptr, outer_types, outer_mods);
@@ -2424,12 +2993,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto priv_raw = al_head(raw_pair);
   const auto pub_raw = al_tail(raw_pair);
   const auto rmaps = al_nth(int64_t{4}, p2);
-  if (al_is_null(tmacs0)) {
+  const auto priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, nullptr, nullptr);
+  if (al_is_null(tmacs0) && al_is_null(priv_ext_h)) {
     return nullptr;
   } else {
     const auto mmap0 = xa_xao_index_mac_map(tmacs0, nullptr);
     const auto todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, nullptr);
-    const auto helpers0 = xa_xao_reach_all(
+    const auto helpers0a = xa_xao_reach_all(
       todo0,
       hmap,
       tmap,
@@ -2439,6 +3009,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       nullptr
     );
+    const auto helpers0 = al_if(al_is_null(priv_ext_h), [&]() { return helpers0a; }, [&]() { return al_tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers0a, priv_ext_h), nullptr, nullptr)); });
     const auto mgset = xa_xao_macgen_set(tmacs0, nullptr);
     if (al_is_null(mgset)) {
       const auto pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, nullptr, nullptr);
@@ -2454,7 +3025,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto tmacs1 = al_if(al_is_null(extra_tmacs), [&]() { return tmacs0; }, [&]() { return xa_append_fast(tmacs0, al_reverse(extra_tmacs)); });
       const auto mmap1 = xa_xao_index_mac_map(tmacs1, nullptr);
       const auto todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, nullptr));
-      const auto helpers1 = xa_xao_reach_all(
+      const auto helpers1a = xa_xao_reach_all(
         todo1,
         hmap,
         tmap,
@@ -2464,6 +3035,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nullptr,
         nullptr
       );
+      const auto helpers1 = al_if(al_is_null(priv_ext_h), [&]() { return helpers1a; }, [&]() { return al_tail(xa_xao_dedup_tagged_helpers(xa_append_fast(helpers1a, priv_ext_h), nullptr, nullptr)); });
       const auto mg_seen = xa_xao_alias_names_set(mg_aliases, nullptr);
       const auto pal = xa_xao_collect_pub_aliases(helpers1, pub_raw, mg_seen, nullptr);
       const auto items = xa_xao_wrap_pre_items(xa_append_fast(helpers1, tmacs1), nullptr);
