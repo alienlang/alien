@@ -1,8 +1,10 @@
 # Alien Mobile Media W5 Addendum: Camera Pipeline, Presets, YUV Admission, and Resource Bounds
 
-This addendum closes every specification item that [Alien Mobile Media Design](ALIEN-MOBILE-MEDIA-DESIGN.md) delegates to a reviewed W5 addendum before Wave 5 implementation begins: exact integer filter formulas and versioned presets (Sections 4.6 and 5 H2), `media_frame/premultiply` rounding and limit clamping (Section 4.1), public `media_yuv` entry points, Q14 reference tables, and libyuv C-path equations (Section 4.6), conservative per-format PNG admission accounting and H1/H3 fail-closed rules (Sections 5 and 7.2), pipeline working-memory and work formulas for serial and stock-parallel execution (Section 7.2), `wasm32` codec allowlist promotion with the 256 MiB resource envelope (Section 6.5), and `lib/media_geom.aln` Lean 4 proof obligations P4 through P8 (Section 8.2).
+Status: draft v2, under design review.
 
-- **Parent design:** [Alien Mobile Media Design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (Sections 4.1, 4.6, 5, 6.5, 7.2, 8.2, 9.5, 10.2).
+This addendum closes every specification item that [Alien Mobile Media Design](ALIEN-MOBILE-MEDIA-DESIGN.md) delegates to a reviewed W5 addendum before Wave 5 implementation begins: exact integer filter formulas and versioned presets (Sections 4.6 and 5 H2), `media_frame/premultiply` rounding and limit clamping (Section 4.1), public `media_yuv` entry points, Q14 reference tables, and libyuv C-path equations (Section 4.6), conservative per-format PNG admission accounting and H1/H3 fail-closed rules (Sections 5 and 7.2), pipeline working-memory and work formulas for serial and stock-parallel execution (Section 7.2), fixture-scoped `wasm32` codec promotion and the `wasm32` budgeted resource envelope (Section 6.5), and `lib/media_geom.aln` Lean 4 proof obligations P4 through P8 (Section 8.2).
+
+- **Parent design:** [Alien Mobile Media Design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (Sections 1.2, 4.1, 4.6, 5, 6.5, 7.2, 8.2, 9.5, 10.2).
 - **Bridge alignment:** [`lib/touch/bridges.aln`](../lib/touch/bridges.aln#L140) (`touch.bridge.media.v1`, `bridge-media-spec`, `mediabridgecfg-filter-chain`, and `bridge-valid-id?`).
 - **Golden YUV manifest:** [`tests/data/media/yuv_golden.manifest`](../tests/data/media/yuv_golden.manifest) and [`bench/media/c/yuv_arm.c`](../bench/media/c/yuv_arm.c#L114).
 
@@ -37,8 +39,8 @@ All arithmetic uses exact 61-bit signed fixnums (`i64`, no `f64`). Shared helper
    - Work units: `6` per pixel.
 
 3. **Saturation (`FilterSaturation sat_q8`):**
-   - Parameter: `sat_q8` in `[0, 1024]` (`256` = 1.0x identity, `0` = monochrome BT.601 luma, `1024` = 4.0x); outside this range returns a typed parameter error.
-   - Luma (exact integer BT.601 full-range weights matching [Design Section 2.6](ALIEN-MOBILE-MEDIA-DESIGN.md#26-camera-building-blocks-1080p-rgba8)): `y = rshift_q8(77 * R + 150 * G + 29 * B)` (always in `0..255` since `77 + 150 + 29 = 256`).
+   - Parameter: `sat_q8` in `[0, 1024]` (`256` = 1.0x identity, `0` = monochrome filter luma, `1024` = 4.0x); outside this range returns a typed parameter error.
+   - Filter Q8 luma definition (using the `77/150/29` Q8 approximation to BT.601 luma from [Design Section 2.6](ALIEN-MOBILE-MEDIA-DESIGN.md#26-camera-building-blocks-1080p-rgba8); this integer formula is the authoritative filter specification, not exact rounded ITU luma): `y = rshift_q8(77 * R + 150 * G + 29 * B)` (always in `0..255` since `77 + 150 + 29 = 256`).
    - Formula for `c in {R, G, B}`: `c' = clamp8(y + rshift_q8((c - y) * sat_q8))`.
    - Identity: at `sat_q8 = 256`, `c' = c` for all `(R, G, B)`; at `sat_q8 = 0`, `R' = G' = B' = y`.
    - Work units: `10` per pixel.
@@ -49,7 +51,7 @@ All arithmetic uses exact 61-bit signed fixnums (`i64`, no `f64`). Shared helper
      - `R' = clamp8(rshift_q8(m00 * R + m01 * G + m02 * B + b0))`
      - `G' = clamp8(rshift_q8(m10 * R + m11 * G + m12 * B + b1))`
      - `B' = clamp8(rshift_q8(m20 * R + m21 * G + m22 * B + b2))`
-   - Overflow margin: `|m_i0 * R + m_i1 * G + m_i2 * B + b_i + 128| <= 3 * 1024 * 255 + 65536 + 128 = 849,056 << 2^60`.
+   - Overflow margin: `|m_i0 * R + m_i1 * G + m_i2 * B + b_i + 128| <= 3 * 1024 * 255 + 65536 + 128 = 849,024 << 2^60`.
    - Work units: `18` per pixel.
 
 5. **Vignette (`FilterVignette strength_q8 inner_q8 outer_q8`):**
@@ -78,14 +80,14 @@ All arithmetic uses exact 61-bit signed fixnums (`i64`, no `f64`). Shared helper
      - `h2 = (h1 ^ (h1 >> 16)) & 0xFFFFFFFF`
    - Division-free triangular signed offset from two 8-bit lanes `u0 = h2 & 255` and `u1 = (h2 >> 8) & 255`:
      - `d = u0 - u1` (in `[-255, 255]`)
-     - `noise = rshift_q8(d * amount)` (strictly in `[-amount, +amount]` for all `amount in 0..64` and `u0, u1 in 0..255`, and `0` whenever `amount = 0` or `u0 = u1`).
+     - `noise = rshift_q8(d * amount)` (inclusively in `[-amount, +amount]`, reaching both endpoints at `d = +-255`, and `0` whenever `amount = 0` or `u0 = u1`).
    - Formula for `c in {R, G, B}`: `c' = clamp8(c + noise)` (monochrome luma grain applied equally to R, G, and B; alpha unchanged).
    - Band invariance: depends only on global `(x, y)` and `seed`.
    - Work units: `12` per pixel.
 
 ---
 
-## 2. Versioned Camera Presets (H2, `lib/media_pipeline.aln`)
+## 2. Versioned Camera Presets and G5 Benchmark Specification (H2, `lib/media_pipeline.aln`)
 
 Schema version constant: `MEDIA_PRESET_VERSION = 1`. Preset identifiers use lowercase ASCII letters and hyphens (`[a-z0-9-]`), so every preset ID passes [`bridge-valid-id?`](../lib/touch/bridges.aln#L85) for `mediabridgecfg-filter-chain` in [`bridge-media-spec`](../lib/touch/bridges.aln#L140) (`touch.bridge.media.v1`). Unknown preset IDs return a typed preset error.
 
@@ -108,7 +110,17 @@ Schema version constant: `MEDIA_PRESET_VERSION = 1`. Preset identifiers use lowe
 
 The `preset-stages ((name str) (frame-seed i64)) -> (res/Result (list FilterStage) str)` entry point validates both `name` and `frame-seed` (`0 <= frame-seed <= 2,147,483,647`) before returning the stage list.
 
-**Default G5 camera benchmark pipeline:** `1920x1080` NV21 input -> `media_yuv` (`YuvLibyuvBt601`, straight-alpha `rgba8`) -> `media_resize` (area downscale to `1280x720`) -> `media_lut` (33-point tetrahedral 3D LUT) -> `FilterVignette 90 96 256` -> `FilterGrain 8 20261210` (all stages active, `1280x720` straight-alpha `rgba8` output).
+**Primary G5 camera benchmark pipeline (matching [Design Section 1.2](ALIEN-MOBILE-MEDIA-DESIGN.md#12-goals)):**
+
+- Row label: `camera/g5_1080p_grade_to_720p` (1-core and 4-core `taskset` runs in W5; G5 60 FPS gate remains W6 per Design Section 10.2).
+- Input: resident `1920x1080` NV21 frame derived from the pinned `photo_1920x1080.rgb` fixture via [`bench/media/c/yuv_arm.c`](../bench/media/c/yuv_arm.c#L48) (SHA-256 recorded in `bench/media/results.json`).
+- Exact stage order (grading at full `1080p`, then downscale to `720p` preview):
+  1. `media_yuv` (`YuvLibyuvBt601`, straight-alpha `1920x1080` `rgba8`)
+  2. `media_lut` (33-point deterministic warm-contrast 3D LUT at `1920x1080`, generated by `media_lut/lut-g5-reference-33`: for grid indices `ir, ig, ib in 0..32`, let `r0 = (ir * 65280 + 16) / 32`, `g0 = (ig * 65280 + 16) / 32`, `b0 = (ib * 65280 + 16) / 32`, and store `clamp(0, 65280, (268 * r0 + 8 * g0 + 128) >> 8)`, `clamp(0, 65280, (256 * g0 + 6 * b0 + 128) >> 8)`, `clamp(0, 65280, (238 * b0 + 128) >> 8)`; table SHA-256 and final output SHA-256 pinned in `bench/media/results.json`)
+  3. `FilterContrast 282` (1.10x at `1920x1080`)
+  4. `FilterVignette 90 96 256` (at `1920x1080`)
+  5. `media_resize` (`ResizeArea` downscale `1920x1080 -> 1280x720` straight-alpha `rgba8`)
+- Any resize-before-LUT configuration uses a separate row label (`camera/preview_720p_resize_then_grade`, W6 fallback per Design Section 10.2) and never replaces `camera/g5_1080p_grade_to_720p`. `media_pipeline` supports both stage orderings cleanly via its explicit `PipeOrder` selector (`OrderGradeThenResize` or `OrderResizeThenGrade`).
 
 ---
 
@@ -117,10 +129,11 @@ The `preset-stages ((name str) (frame-seed i64)) -> (res/Result (list FilterStag
 - **Clamped limit constructors:** raw struct constructors for `FrameLimits` and `PipelineLimits` are module-private.
   - `frame-limits ((max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> FrameLimits`: clamps each field to `[0, cap]` with caps `1,048,576`, `1,048,576`, `1,073,741,824`, and `8,589,934,592` (matching `image-limits`). Default `frame-default-limits`: `(16384, 16384, 67108864, 268435456)`.
   - `pipeline-limits ((max-working-bytes i64) (max-work i64)) -> PipelineLimits`: clamps `max-working-bytes` to `[0, 8,589,934,592]` and `max-work` to `[0, 1,099,511,627,776]` (`2^40`). Default `pipeline-default-limits`: `(1073741824, 17179869184)` (`1 GiB`, `2^34`).
+- **Fixed Frame metadata charge:** `B_frame_meta = 1024` bytes conservatively covers one `Frame` struct, up to 3 `Plane` descriptors, its `(vec u8-vec)` buffer table, and the enclosing `Result` wrapper.
 - **Explicit premultiplication (`media_frame/premultiply`):**
   - Signature: `premultiply ((src Frame) (flim FrameLimits) (plim PipelineLimits)) -> (res/Result Frame str)`.
   - Accepts only `rgba8`; every other format, including `rgba8-premul`, returns `"media: premultiply requires straight rgba8"`.
-  - Admission checks `(w, h, rgba8)` against `flim` and `256 MiB` single-vector cap, `working_bytes = cap_align(w * h * 4) <= plim.max-working-bytes`, and `work = 4 * w * h <= plim.max-work` before allocating.
+  - Admission checks `(w, h, 4, 8)` against `flim` and `256 MiB` single-vector cap, `working_bytes = cap_align(w * h * 4) + B_frame_meta <= plim.max-working-bytes`, and `work = 16 + 4 * w * h <= plim.max-work` before allocating.
   - Exact integer rounding for `c in {R, G, B}` and alpha `a`: `c' = (c * a + 127) / 255`, `a' = a`. Exact boundary properties: `a = 0 => c' = 0`, `a = 255 => c' = c`, `c = 255 => c' = a`, and `0 <= c' <= a <= 255` for all 65,536 `(c, a)` pairs.
   - Returns a validated `rgba8-premul` frame constructed through the module-private constructor (`frame-make` rejects `rgba8-premul`).
 
@@ -128,15 +141,21 @@ The `preset-stages ((name str) (frame-seed i64)) -> (res/Result (list FilterStag
 
 ## 4. Public `media_yuv` Entry Points, Equations, and Admission (`lib/media_yuv.aln`)
 
-### 4.1 Modes and exact integer equations
+### 4.1 Modes, independent rational specification, and exact integer equations
 
-`YuvMode` selects one of five exact integer definitions:
+- **Independent rational ITU specification (for Lean P7):** with exact rational primaries `Kr, Kb` and `Kg = 1 - Kr - Kb`, range scales `sy = 255/219, sc = 255/224, y0 = 16` (limited) or `sy = 1, sc = 1, y0 = 0` (full), and `dy = Y - y0, du = U - 128, dv = V - 128`:
+  - `R_exact = clamp_Q(0, 255, sy * dy + sc * 2 * (1 - Kr) * dv)`
+  - `G_exact = clamp_Q(0, 255, sy * dy - sc * (2 * Kb * (1 - Kb) / Kg) * du - sc * (2 * Kr * (1 - Kr) / Kg) * dv)`
+  - `B_exact = clamp_Q(0, 255, sy * dy + sc * 2 * (1 - Kb) * du)`
+  - BT.601 uses `Kr = 299/1000, Kb = 114/1000`; BT.709 uses `Kr = 2126/10000, Kb = 722/10000`. Clamping is applied to the exact rational value before taking the absolute difference `|Q14_out - exact_clamped|`.
 
-- **Alien Q14 reference modes (covered by Lean obligation P7):** for every channel, `clamp8((Cy * (Y - y0) + Cu * (U - 128) + Cv * (V - 128) + 8192) >> 14)` where `>>` is arithmetic right shift (`fxshr`), `Cr_u = 0`, `Cb_v = 0`, and alpha is `255`:
-  - `YuvRefBt601Limited`: `y0 = 16`, `Cy = 19077`, `Cr_v = 26149`, `Cg_u = -6419`, `Cg_v = -13320`, `Cb_u = 33050` (max error vs clamped exact rational ITU-R BT.601 limited: `0.5062 <= 1.0`).
-  - `YuvRefBt601Full`: `y0 = 0`, `Cy = 16384`, `Cr_v = 22970`, `Cg_u = -5638`, `Cg_v = -11700`, `Cb_u = 29032` (max error vs clamped exact rational BT.601 full: `0.4735 <= 1.0`).
-  - `YuvRefBt709Limited`: `y0 = 16`, `Cy = 19077`, `Cr_v = 29372`, `Cg_u = -3494`, `Cg_v = -8731`, `Cb_u = 34610` (max error vs clamped exact rational ITU-R BT.709 limited: `0.5037 <= 1.0`).
-  - `YuvRefBt709Full`: `y0 = 0`, `Cy = 16384`, `Cr_v = 25802`, `Cg_u = -3069`, `Cg_v = -7670`, `Cb_u = 30402` (max error vs clamped exact rational BT.709 full: `0.4832 <= 1.0`).
+`YuvRefMode` is a 4-case ADT for the Q14 reference modes (`RefBt601Limited`, `RefBt601Full`, `RefBt709Limited`, `RefBt709Full`), and `YuvMode` is a 5-case ADT wrapping `(YuvRef YuvRefMode)` plus `YuvLibyuvBt601`:
+
+- **Alien Q14 reference modes (`YuvRefMode`, proved by Lean P7):** for each channel, `clamp8((Cy * (Y - y0) + Cu * (U - 128) + Cv * (V - 128) + 8192) >> 14)` where `>>` is arithmetic right shift (`fxshr`), `Cr_u = 0`, `Cb_v = 0`, and alpha is `255` (every coefficient is `round(exact * 16384)`; analytic upper bounds below hold over all `256^3` triples and satisfy `<= 1.0`):
+  - `RefBt601Limited`: `y0 = 16`, `Cy = 19077`, `Cr_v = 26149`, `Cg_u = -6419`, `Cg_v = -13320`, `Cb_u = 33050` (exhaustive `256^3` max error `0.5087`, analytic UB `0.5094 <= 1.0`).
+  - `RefBt601Full`: `y0 = 0`, `Cy = 16384`, `Cr_v = 22970`, `Cg_u = -5638`, `Cg_v = -11700`, `Cb_u = 29032` (exhaustive `256^3` max error `0.5052`, analytic UB `0.5058 <= 1.0`).
+  - `RefBt709Limited`: `y0 = 16`, `Cy = 19077`, `Cr_v = 29372`, `Cg_u = -3494`, `Cg_v = -8731`, `Cb_u = 34610` (exhaustive `256^3` max error `0.5056`, analytic UB `0.5070 <= 1.0`).
+  - `RefBt709Full`: `y0 = 0`, `Cy = 16384`, `Cr_v = 25802`, `Cg_u = -3069`, `Cg_v = -7670`, `Cb_u = 30402` (exhaustive `256^3` max error `0.5022`, analytic UB `0.5038 <= 1.0`).
 - **libyuv-compatible BT.601 limited mode (`YuvLibyuvBt601`):** reproduces the pinned libyuv portable C row function (`kYuvI601Constants` with default `UB = 128`, `MaskCpuFlags(1)`):
   - `y1 = ((Y * 257 * 18997) >> 16) - 1160`
   - `ui = U - 128`, `vi = V - 128`
@@ -154,8 +173,8 @@ Accepted source formats: `nv12`, `nv21`, `i420`, and `yuv420-888` (validated `Fr
 1. **Allocating entry point:**
    `yuv-to-rgba ((src Frame) (mode YuvMode) (flim FrameLimits) (plim PipelineLimits)) -> (res/Result Frame str)`
    - Validates `src` format.
-   - Checks output `(w, h, 4, 8)` against `flim` (width, height, `w * h <= max-pixels`, `w * h * 4 <= max-bytes`) and the `256 MiB` (`268,435,456` bytes) single-`u8-vec` ceiling before allocating.
-   - Checks `work = 16 * w * h <= plim.max-work` and `working_bytes = cap_align(w * h * 4) <= plim.max-working-bytes` before allocating.
+   - Checks output `(w, h, 4, 8)` via `media_geom/check-dims-bytes` against `flim` (width, height, `w * h <= max-pixels`, `w * h * 4 <= max-bytes`) and the `256 MiB` (`268,435,456` bytes) single-`u8-vec` ceiling before allocating.
+   - Checks `work = 16 + 16 * w * h <= plim.max-work` and `working_bytes = cap_align(w * h * 4) + B_frame_meta <= plim.max-working-bytes` before allocating.
    - Allocates one exact `w * h * 4` `!u8-vec`, converts all rows, and wraps it into a validated `rgba8` `Frame`.
 
 2. **Reused-destination entry point (affine ownership preserved on error):**
@@ -165,177 +184,229 @@ Accepted source formats: `nv12`, `nv21`, `i420`, and `yuv420-888` (validated `Fr
      (YuvIntoErr (buf !u8-vec) (msg str)))
    ```
    `yuv-to-rgba-into ((src Frame) (mode YuvMode) (dst !u8-vec) (dst-off i64) (dst-stride i64) (plim PipelineLimits)) -> YuvIntoRes`
-   - Validates `src` format, `0 <= dst-off <= u8-vec-len(dst)`, `4 * w <= dst-stride <= 8,589,934,592`, and `(h - 1) * dst-stride + 4 * w <= u8-vec-len(dst) - dst-off` (checked via overflow-safe division before forming the product).
-   - Checks `work = 16 * w * h <= plim.max-work` and `working_bytes = 0 <= plim.max-working-bytes`.
-   - On any validation or budget error, returns `(YuvIntoErr dst msg)` without writing a single byte to `dst`, so the caller retains its affine buffer intact.
-   - On success, converts directly into `dst` (zero heap allocation) and returns `(YuvIntoOk dst)`.
+   - Validates `src` format, `0 <= dst-off <= u8-vec-len(dst)`, `4 * w <= dst-stride <= 8,589,934,592`, and `(h - 1) * dst-stride + 4 * w <= u8-vec-len(dst) - dst-off` (via `media_geom/plane-in-bounds?` without fixnum overflow).
+   - Checks `work = 16 + 16 * w * h <= plim.max-work` and `working_bytes = 64 <= plim.max-working-bytes` (`64` bytes covers the `YuvIntoRes` wrapper; the conversion kernel performs zero pixel-buffer allocation).
+   - On any validation or budget error, returns `(YuvIntoErr dst msg)` without writing a single byte to `dst`, preserving the caller's affine buffer intact.
+   - On success, writes rows directly into `dst` (supporting nonzero `dst-off` and padded `dst-stride > 4 * w`) and returns `(YuvIntoOk dst)`.
 
-3. **Pure 4:4:4 single-pixel helper (for oracle grid testing and Lean P7):**
-   `yuv-pixel-ref ((y i64) (u i64) (v i64) (mode YuvMode)) -> i64` and `yuv-pixel-libyuv ((y i64) (u i64) (v i64)) -> i64` return packed `0xFFBBGGRR` (`R | (G << 8) | (B << 16) | (255 << 24)`). The Q14 reference core lives in `lib/media_geom.aln` and is called by both `yuv-pixel-ref` and the row kernels.
+3. **Validated 4:4:4 single-pixel helpers (for oracle grid testing):**
+   `yuv-pixel-ref ((y i64) (u i64) (v i64) (mode YuvRefMode)) -> (res/Result i64 str)` and `yuv-pixel-libyuv ((y i64) (u i64) (v i64)) -> (res/Result i64 str)` validate `0 <= y, u, v <= 255` before delegating to the proved `media_geom` Q14 core (or libyuv core), returning packed `0xFFBBGGRR` (`R | (G << 8) | (B << 16) | (255 << 24)`) or `"media: YUV sample out of 0..255"`. The unchecked inner arithmetic stays inside `media_geom` and `def-` row loops.
 
 ---
 
 ## 5. Per-Format Admission Bounds and H1/H3 Policy (`lib/media_decode.aln`)
 
-### 5.1 Conservative allocation size-class accounting
+### 5.1 Conservative allocation size-class accounting and separate checked sentinels
 
 Every heap vector, string, or `strbuf` allocation of payload `n` bytes is charged at a conservative backing capacity:
 
 - `cap_align(n)`: `0` when `n <= 0`, else `((n + 63) & ~63) + 64` (covers object header, length word, and 64-byte size-class rounding).
 - `pow2_cap(init, target)`: smallest `init * 2^k >= target` (for doubling `strbuf` growth starting from `init`).
-- Every formula below uses checked `i64` arithmetic clamped to `8,589,934,593` (one byte above `max-working-bytes`'s `8 GiB` hard ceiling) so intermediate sums can never overflow 61-bit fixnums.
+- **Separate saturating arithmetic for bytes vs work:**
+  - `sat_bytes(x)`: checked `i64` arithmetic clamped to `BYTE_SENTINEL = 8,589,934,593` (`8 GiB + 1`, strictly above `max-working-bytes`'s `8 GiB` hard ceiling).
+  - `sat_work(x)`: checked `i64` arithmetic clamped to `WORK_SENTINEL = 1,099,511,627,777` (`2^40 + 1`, strictly above `max-work`'s `2^40` hard ceiling).
+  - Byte formulas never use `WORK_SENTINEL`, and work formulas never use `BYTE_SENTINEL`.
 
 ### 5.2 PNG decode admission bound (`media_decode/png-admit-budget`)
 
 `png-admit-budget` walks the PNG byte string `data` with **zero heap allocations** (no `idats` list, no slices, no vectors) before deciding admission.
 
-1. **Count-only preflight and admission work:**
+1. **Count-only preflight, hard ceilings, and admission work:**
    - Check `len(data) <= mlim.max-input` first; reject oversized inputs with `"media: input exceeds limit"`.
-   - Verify the 8-byte PNG signature and debit `8` work units.
-   - Walk chunks by integer offset (`pos = 8`): before inspecting each chunk header, debit `32` work units against `plim.max-work`. If cumulative `W_preflight > plim.max-work`, fail immediately during admission with `"media: work limit exceeded during admission"`.
-   - Validate `IHDR` first-chunk placement, `1 <= w, h <= 2^31 - 1`, `valid-ct-bd?`, `im in {0, 1}`, `S = png-expected-bytes(w, h, ct, bd, im) > 0`, and track `plte-n`, `has-trns`, `idat-count` (all `IDAT` chunks), `nonempty-idat-count`, and `tot-idat` up to `IEND` (rejecting truncated chunks or missing `IHDR`/`IDAT`/`IEND` during preflight).
-   - Compute decoded raster `(out-ch, out-depth, out-bytes = w * h * out-ch * (out-depth >> 3))` and normalized H1 frame raster `(norm-ch, norm-bytes = w * h * norm-ch)` where `norm-ch = 1` for `gray`, `3` for `rgb`, and `4` for `gray-alpha` or `rgba`.
-   - For H1 (`decode-image` / `thumbnail`): reject before dispatch if `(w, h, out-ch, out-depth)` or `(w, h, norm-ch, 8)` violates `flim`, or if `out-bytes > 268,435,456` or `norm-bytes > 268,435,456` (256 MiB single-vector ceiling; chunked > 256 MiB PNGs are rejected by H1 with `"media: decoded raster exceeds 256 MiB frame limit"`).
-   - `png-admit-budget` itself also computes the exact conservative bound for strip-based PNGs (`out-bytes > 268,435,456`) so standalone PNG budget tests cover flat-to-strip and Adam7 strip paths per [Design Section 7.2](ALIEN-MOBILE-MEDIA-DESIGN.md#72-budgets).
+   - Debit `8` work units **before** checking the 8-byte PNG signature (`W_preflight = 8`; if `W_preflight > plim.max-work`, fail immediately with `"media: work limit exceeded during admission"`).
+   - Walk chunks by integer offset (`pos = 8`): before inspecting each chunk header, debit `32` work units against `plim.max-work` (failing immediately if `W_preflight > plim.max-work`).
+   - **Preflight vs decoder responsibility:** preflight validates container framing (signature, non-truncated chunk length/type/CRC bounds, no trailing bytes after `IEND`), first-chunk `IHDR` placement and 13-byte length, `1 <= w, h <= 2^31 - 1`, `valid-ct-bd?`, `im in {0, 1}`, `S = png-expected-bytes(w, h, ct, bd, im) > 0`, `PLTE` length (`1..256` entries, multiple of 3), presence of `tRNS` (recording `has-trns`), `idat-count` (all `IDAT` chunks), `nonempty-idat-count`, and `tot-idat` (requiring at least one `IDAT` and an `IEND`). Chunk CRCs, ancillary chunk semantics (`gAMA`, `sRGB`, invalid `tRNS` length), DEFLATE syntax, Adler-32, and filter bytes are deliberately left to the PNG decoder so shipped acceptance and error semantics stay unchanged.
+   - Derive `(out-ch, out-depth, out-bytes)` using the shipped PNG output derivation and **always** enforce PNG's shipped hard raster ceilings via `media_geom/check-dims-bytes` (`w, h <= 1,048,576`, `w * h <= 1,073,741,824`, `out-bytes <= 8,589,934,592`) independently of H1's caller `flim` and 256 MiB checks.
+   - For H1 (`decode-image` / `thumbnail`): also enforce `flim` on both `(w, h, out-ch, out-depth)` and normalized `(w, h, norm-ch, 8)` (`norm-ch = 1` for `gray`, `3` for `rgb`, `4` for `gray-alpha` or `rgba`), and reject before dispatch if `out-bytes > 268,435,456` or `norm-bytes > 268,435,456` with `"media: decoded raster exceeds 256 MiB frame limit"`.
+   - Standalone `png-admit-budget` also computes the conservative bound for strip-stored PNGs (`out-bytes > 268,435,456`) so all four `(inflate route) x (reconstruction route)` combinations are specified and tested.
 
-2. **Conservative peak live working bytes (independent inflate and reconstruction routes):**
-   - **Parser metadata & IDAT span lists (`B_meta`, held through inflate and reconstruction):**
-     - `B_meta = cap_align(3 * plte-n) + (if has-trns and ct = 3 then cap_align(plte-n) else 0) + 2 * 48 * idat-count + 512` (covers `plte` `u8-vec`, `trns-alpha` `u8-vec`, both the `idats` cons list and its `reverse` copy, and `PngSt`/`PngSpec` structs).
-   - **Inflate route peak (`B_inf`) and retained inflated size (`B_inf_live`):**
-     - **One-shot route** (`S <= 67,108,864` and `tot-idat <= 67,108,864`):
-       - `B_join = cap_align(tot-idat)` (charged for both `idat-count = 1`, where `str-slice` copies the single slice, and `idat-count > 1`, where `join-slices` joins all spans).
-       - Let `sb_cap = pow2_cap(max(32, min(S, 4096)), max(32, S))` (accounts for `lib/deflate.aln`'s `strbuf-new (imin lim 4096)` doubling up to `S`).
-       - `B_deflate_out = cap_align(sb_cap) + cap_align(max(sb_cap >> 1, S))` (dominates both peak doubling copy `sb_cap/2 + sb_cap` and `strbuf-to-str` copy `sb_cap + S`).
-       - `B_deflate_ws = 65536` (fixed + dynamic Huffman tables and bit-reader context in `lib/deflate.aln`).
-       - `B_inf = B_join + B_deflate_out + B_deflate_ws`.
-       - Retained inflated output entering reconstruction: `B_inf_live = cap_align(S)`.
-     - **Large chunked route** (`S > 67,108,864` or `tot-idat > 67,108,864`):
-       - Require `nonempty-idat-count <= 33,554,432` (packed-span limit; otherwise fail with `"png: IDAT packed-span limit exceeded"`).
+2. **Conservative phase-max peak live working bytes (independent inflate and reconstruction routes):**
+   Let `n_pages = (S + 32767) >> 15` unconditionally (defined for both inflate routes), `raw_rb = raw_row_bytes(w, ct, bd)`, and `out_rb = w * out-ch * (out-depth >> 3)`.
+
+   - **Parser metadata & IDAT span lists (`B_meta`, held across inflate and reconstruction):**
+     `B_meta = cap_align(3 * plte-n) + (if has-trns and ct = 3 then cap_align(plte-n) else 0) + 96 * idat-count + 1024`
+     (covers `plte` `u8-vec`, `trns-alpha` `u8-vec`, both the `idats` cons list and its `reverse` copy at `48` bytes/cons cell, plus `PngSt`/`PngSpec` structs).
+   - **Inflate phase peak (`B_inf`) and retained inflated output (`B_inf_live`):**
+     - **One-shot inflate route** (`S <= 67,108,864` and `tot-idat <= 67,108,864`):
+       - **Join/freeze phase:** for `nonempty-idat-count > 1`, `join-slices` builds a `strbuf` of capacity `max(32, tot-idat)` and freezes via `strbuf-to-str`, holding both simultaneously: `B_join_peak = 2 * cap_align(max(32, tot-idat))`; for `nonempty-idat-count = 1`, `str-slice` allocates `B_join_peak = cap_align(tot-idat)`. Retained joined input entering inflate: `B_joined = cap_align(tot-idat)`.
+       - **Inflate/finalize phase:** `lib/deflate.aln` starts at `init = max(32, min(S, 4096))` and doubles up to `sb_cap = pow2_cap(init, max(32, S))`. `B_deflate_out = cap_align(sb_cap) + cap_align(max(sb_cap >> 1, S))` strictly dominates both doubling (`sb_cap/2 + sb_cap`) and `strbuf-to-str` (`sb_cap + S`). `B_deflate_ws = 65536` covers `DeflateCtx` plus dynamic Huffman `i32-vec` tables (`<= 24 KiB` actual).
+       - `B_inf = max(B_join_peak, B_joined + B_deflate_out + B_deflate_ws)`.
+       - Retained inflated scanlines entering reconstruction: `B_inf_live = cap_align(S)`.
+     - **Large chunked inflate route** (`S > 67,108,864` or `tot-idat > 67,108,864`):
+       - Require `nonempty-idat-count <= 33,554,432` (packed-span limit; else `"png: IDAT packed-span limit exceeded"`).
        - `B_pack = 2 * cap_align(8 * nonempty-idat-count)` (`starts` + `ends` `i64-vec`s, live through inflate and trailer check).
-       - `n_pages = (S + 32767) >> 15`.
-       - `B_pages = n_pages * cap_align(32768) + cap_align(8 * n_pages) + 48 * n_pages` (32 KiB `u8-vec` pages + `vec` spine + temporary cons list during chunk accumulation).
-       - `B_inf = B_pack + B_pages + 131072` (Huffman tables + 32 KiB active scratch page + `InfCDone` state).
-       - Retained inflated output entering reconstruction: `B_inf_live = B_pages`.
-   - **Reconstruction route peak (`B_rec`, chosen independently of inflate route):**
-     - **Flat-to-page conversion (`B_flat_to_page`):** when the one-shot inflate route (`S <= 64 MiB` and `tot-idat <= 64 MiB`) feeds strip-based reconstruction (`out-bytes > 256 MiB`), [`png-decode-pixels-str-with`](../lib/png_filter.aln#L1034) calls `str-to-chunks`, holding both `raw` and all 32 KiB pages simultaneously: `B_flat_to_page = n_pages * cap_align(32768) + cap_align(8 * n_pages) + 48 * n_pages`; otherwise `B_flat_to_page = 0`.
+       - `B_pages = n_pages * cap_align(32768) + cap_align(8 * n_pages) + 96 * n_pages` (32 KiB `u8-vec` pages + `(vec u8-vec)` spine + `acc` and `reverse acc` cons lists in `infc-done`).
+       - `B_inf = B_pack + B_pages + 131072` (Huffman `i64-vec` tables + 32 KiB active scratch page + `InfCDone`/`Cctx` state).
+       - Retained inflated scanlines entering reconstruction: `B_inf_live = B_pages`.
+   - **Reconstruction phase peak (`B_rec`, chosen independently of inflate route):**
+     - **Flat-to-page phase (`B_flat_to_page`):** when one-shot inflate (`S <= 64 MiB` and `tot-idat <= 64 MiB`) feeds strip reconstruction (`out-bytes > 256 MiB`), [`png-decode-pixels-str-with`](../lib/png_filter.aln#L1034) runs `str-to-chunks`, holding `raw`, the growing page list + `reverse` copy, the page `vec`, and one temporary `sub` string per page simultaneously:
+       `B_flat_to_page = n_pages * cap_align(32768) + cap_align(8 * n_pages) + 96 * n_pages + cap_align(32768)`; otherwise `0`.
      - **Output pixel storage (`B_out`):**
        - Contiguous (`out-bytes <= 268,435,456`): `B_out = cap_align(out-bytes)`.
-       - Strip-based (`out-bytes > 268,435,456`): `out_rb = w * out-ch * (out-depth >> 3)`, `crows = max(1, 33554432 / out_rb)`, `n_strips = ceil(h / crows)`, `B_out = n_strips * cap_align(crows * out_rb) + cap_align(8 * n_strips) + 48 * n_strips`.
-     - **Retained Adam7 passes on strip path (`B_a7_strip`):** when `im = 1` and `out-bytes > 268,435,456`, `decode-a7-chunked` retains passes `p = 0..5` simultaneously:
-       `B_a7_strip = sum_{p=0..5} (a7_pass_h(h, p) * (cap_align(raw_row_bytes(a7_pass_w(w, p), ct, bd)) + 48) + 128)`; otherwise `B_a7_strip = 0`.
-     - **Expand lookup tables (`B_tables`):** `ExpandCtx` allocates `256 * 4` or `256 * 8` byte tables (`<= 8192` bytes conservatively).
-     - **Live row scratch (`B_row`):** `raw_rb = raw_row_bytes(w, ct, bd)`, `out_rb = w * out-ch * (out-depth >> 3)`, `B_row = 3 * cap_align(raw_rb + 1) + 2 * cap_align(out_rb)` (covers `prev` row, unfiltered `cur` `strbuf` + string, and expanded row buffer).
+       - Strip-based (`out-bytes > 268,435,456`): using the shipped `64 MiB` strip target (`chunk-target-bytes = 67,108,864` in [`lib/image_ops.aln`](../lib/image_ops.aln#L20)): `crows = max(1, 67108864 / out_rb)`, `n_strips = ceil(h / crows)`, `B_out = n_strips * cap_align(crows * out_rb) + cap_align(8 * n_strips) + 96 * n_strips` (covers strip `u8-vec`s, `(vec u8-vec)` spine, and `acc` + `reverse acc` cons lists).
+     - **Retained Adam7 passes on strip path (`B_a7_strip`):** when `im = 1` and `out-bytes > 268,435,456`, `decode-a7-chunked` retains passes `p = 0..5` simultaneously; each pass holds `ph` row `u8-vec`s, `acc` + `reverse acc` (`96 * ph`), and its `(vec u8-vec)` spine (`cap_align(8 * ph)`):
+       `B_a7_strip = sum_{p=0..5} (ph * (cap_align(raw_row_bytes(pw, ct, bd)) + 96) + cap_align(8 * ph) + 128)` where `pw = a7_pass_w(w, p)` and `ph = a7_pass_h(h, p)`; otherwise `0`.
+     - **Expand lookup tables (`B_tables`):** `make-expand-ctx` allocates up to three 256-entry `i64-vec` tables (`3 * cap_align(2048) = 6,336` bytes for `ct = 3, bd = 1`), conservatively charged as `8192`.
+     - **Live row scratch (`B_row`):** `4 * cap_align(raw_rb + 1) + 2 * cap_align(out_rb)` (dominates all row unfilter/expand paths including 6/8-bpp generic flat unfilter, which can momentarily hold `prev`, current `u8-vec`, `strbuf`, and snapshot string).
      - `B_rec = B_inf_live + B_flat_to_page + B_out + B_a7_strip + B_tables + B_row`.
-   - **Normalization peak (`B_norm_peak`, post-`png-decode-opts` scope boundary):**
-     - Once `png/png-decode-opts` returns `PngDecoded`, only the decoded `Image` (`B_out`) and scalar metadata (`gama`, `srgb`) remain reachable; `PngSt`, `idats`, `raw`/`chunks`, and `ExpandCtx` are out of scope (stated scope boundary verified by a regression confirming `PngDecoded` retains no reference to scanlines or IDAT spans).
-     - `B_norm`: `0` for 8-bit `gray`, `rgb`, `rgba` (zero-copy into `Frame`); `cap_align(w * h * 4)` for 8-bit `gray-alpha -> rgba8`; `cap_align(w * h * norm-ch)` for 16-bit -> 8-bit (plus `cap_align(w * h * 4)` if 16-bit `gray-alpha` converts in two steps, or `cap_align(w * h * 4)` fused in one pass).
-     - `B_norm_peak = B_out + B_norm`.
-   - **Total PNG working-bytes charge:** `B_png = max(B_meta + max(B_inf, B_rec), B_norm_peak)`.
-   - **Total PNG work units:** `W_png = W_preflight + 8 * len(data) + 24 * S + 16 * w * h * out-ch` (covers whole-file CRC-32, inflate, unfilter, expansion, and H1 normalization).
+   - **Normalization & wrapping peak (`B_norm_peak`, post-`png-decode-opts` scope boundary):**
+     - Scope boundary: once `png/png-decode-opts` returns `PngDecoded`, `PngDecoded` holds only `image` (`Image`), `gamma`, `srgb-intent`, `interlaced`, `color-type`, and `bit-depth`; zero references to `PngSt`, `idats`, `raw`/`chunks`, or `ExpandCtx` remain reachable (explicitly verified by a regression test inspecting `PngDecoded` structure and H3 handoff).
+     - `B_norm`: `0` for 8-bit `gray`, `rgb`, `rgba` (zero-copy into `Frame`); `cap_align(w * h * 4)` for 8-bit `gray-alpha -> rgba8`; `cap_align(w * h * norm-ch)` for 16-bit -> 8-bit (performed in one fused pass for 16-bit `gray-alpha -> rgba8`, so only one destination buffer is allocated).
+     - `B_norm_peak = B_out + B_norm + B_frame_meta + 512` (includes `PngDecoded` + `Image` + `Frame` wrappers).
+   - **Total PNG working-bytes charge:** `B_png = max(B_meta + max(B_inf, B_rec), B_norm_peak)` (computed via `sat_bytes`).
+   - **Total PNG work units (worst-case DEFLATE block upper bound):**
+     - Minimum valid RFC 1951 dynamic DEFLATE block is `>= 11` bytes (`88` bits: 17 header bits + 54 bits for 18 code-length entries reaching length 1 + 16 bits for 256 zeros + 1 bit for EOB=1 + 1 bit dist + 1 bit EOB). Worst-case table build is `<= 6,100` operations per dynamic block in `lib/deflate.aln` (`<= 555` ops/byte) and `<= 7,750` operations in `lib/png_zlib.aln` (`<= 705` ops/byte); fixed tables are cached in both modules (`<= 16` ops/byte) with `<= 16,384` one-time setup.
+     - Therefore charge `c_inf = 768` on the one-shot route and `c_inf = 1024` on the chunked route:
+       `W_png = sat_work(W_preflight + 16384 + 8 * len(data) + c_inf * tot-idat + 24 * S + 16 * w * h * out-ch)`.
+     - This strictly dominates empty dynamic-block streams (e.g. 1,024 empty dynamic blocks in 11,533 bytes charges `~8.97M` units vs `~917k` slot writes) as well as CRC-32, inflate, unfilter, expansion, and normalization.
 
-### 5.3 H1 and H3 fail-closed policy and EXIF orientation
+### 5.3 H1 and H3 fail-closed policy, per-codec limits, and EXIF orientation
 
 - **Fail-closed budgeted entry points (`decode-image`, `thumbnail`):**
   - Check `len(data) <= mlim.max-input` before sniffing.
   - Sniff container signature (`PNG`, `RIFF..WEBP`, `JPEG`, `GIF`, `BMP`).
-  - For `PNG`: run `png-admit-budget`, check `B_png <= plim.max-working-bytes` and `W_png <= plim.max-work` (and for `thumbnail`, the combined H3 budget of Section 6.3), then decode and normalize to straight-alpha `Frame`.
-  - For `JPEG`, `WEBP` (VP8L), `GIF`, and `BMP`: return `(res/Err "media: unsupported-budget")` before dispatching to any decoder, because those decoders do not yet have reviewed per-format working-memory bounds in W5.
+  - For `PNG`: run `png-admit-budget`, check `B_png <= plim.max-working-bytes` and `W_png <= plim.max-work` (or combined H3 budget for `thumbnail`), then decode and normalize to straight-alpha `Frame`.
+  - For `JPEG`, `WEBP` (VP8L), `GIF`, and `BMP`: return `(res/Err "media: unsupported-budget")` before dispatching to any decoder.
 - **Explicit raster-only entry point (`decode-image-raster-limits-only`):**
-  - Accepts `MediaLimits`, checks `len(data) <= mlim.max-input`, maps `FrameLimits` to `ImageLimits` / `CodecLimits`, and explicitly documents that `PipelineLimits` (`max-working-bytes`, `max-work`) are NOT enforced for the decode step.
-  - Supports PNG, static lossless WebP, JPEG (with EXIF orientation), first-frame GIF, and BMP. Rejects lossy or animated WebP with `"media: unsupported webp feature"`.
-  - **JPEG EXIF orientation:** calls the JPEG decoder with `max_dim = max(flim.max-width, flim.max-height)` for both width and height caps (pixel and byte caps unchanged) and orientation deferred; checks post-orientation `(rot-w, rot-h, norm-ch, 8)` against `flim` and the `256 MiB` ceiling before applying orientation and CMYK-to-RGB (`image_ops/convert-to-rgb`, bypassing `image-to-rgb`'s fixed 16,384 default cap).
+  - Accepts `MediaLimits`, checks `len(data) <= mlim.max-input`, explicitly documents that `PipelineLimits` (`max-working-bytes`, `max-work`) are NOT enforced for decoding, and maps `FrameLimits` per codec as follows:
+    - `PNG`: `ImageLimits` from `flim` (rejects `image-chunk-rows > 0` before normalization).
+    - `WEBP` (static lossless): `CodecLimits` from `(mlim.max-input, flim)`, inheriting `lib/image_codec.aln`'s shipped hard ceilings (`8 MP / 32 MiB`) until W7 raises them; rejects lossy (`VP8 `) or animated (`ANIM`/`ANMF`) WebP with `"media: unsupported webp feature"`.
+    - `JPEG`: `ImageLimits` with `max_dim = max(flim.max-width, flim.max-height)` for both width and height caps (pixel and byte caps unchanged) and orientation deferred; checks **both** that the decoded storage is non-chunked (`image-chunk-rows == 0`, rejecting e.g. a 312.5 MiB `8192x10000` CMYK JPEG before RGB normalization) **and** that post-orientation `(rot-w, rot-h, norm-ch, 8)` fits `flim` and `256 MiB`, before applying EXIF orientation and CMYK-to-RGB (`image_ops/convert-to-rgb`, bypassing `image-to-rgb`'s fixed 16,384 default cap).
+    - `GIF`: `gif/gif-decode-opts` (first frame) with `CodecLimits` from `(mlim.max-input, flim)`, normalized to `rgba8`.
+    - `BMP`: `ImageLimits` from `flim`, rejecting chunked storage before normalization.
+  - 16-bit images in both H1 entry points use [`image-to-8bit`](../lib/image.aln#L241)'s rounding (`(v * 255 + 32895) >> 16`).
 
 ---
 
 ## 6. Pipeline Working-Memory and Work Formulas (`media_resize`, `media_lut`, `media_filter`, `media_pipeline`, `media_par`)
 
-### 6.1 Deterministic band plan
+### 6.1 Deterministic band plan and balanced endpoints
 
-A band plan partitions output height `dst_h` into `B` contiguous disjoint row bands `[y0_b, y1_b)` (`1 <= B <= dst_h`):
+A band plan partitions output height `dst_h` into `B` contiguous disjoint row bands `[y0_b, y1_b)` (`b = 0..B-1`):
 
-- **Serial executor (`media_pipeline`):** `B = 1` (single band `[0, dst_h)`), or an explicit caller-supplied `bands` parameter in `[1, dst_h]` for differential band-invariance tests.
-- **Stock parallel executor (`media_par`):** `B = min(dst_h, 16)` by default, or an explicit caller-supplied `bands` parameter in `[1, dst_h]`. The band plan depends ONLY on `dst_h` (and explicit `bands`), never on runtime worker count.
-- **4:2:0 YUV source band alignment:** when a band covers output rows `[y0, y1)` corresponding to source rows `[sy0, sy1)`, the YUV source slice widens to even row boundaries `sy0_even = sy0 & ~1` and `sy1_even = min(src_h, (sy1 + 1) & ~1)` so 2x2 chroma pairs are never split across bands.
-- **Parity contract:** whenever two band plans or executors both admit a call, their output bytes are bit-identical. Admission may differ because parallel halo recomputation and stock-pool transfer copies increase working bytes and work.
+- **Balanced endpoints:** `y0_b = (b * dst_h) / B`, `y1_b = ((b + 1) * dst_h) / B` (every band has height `floor(dst_h / B)` or `ceil(dst_h / B)`, non-empty whenever `1 <= B <= dst_h`).
+- **Serial executor (`media_pipeline`):** `B = 1` by default, or explicit caller `bands` in `[1, dst_h]`.
+- **Stock parallel executor (`media_par`):** `B = min(dst_h, 16)` by default, or explicit caller `bands` in `[1, min(dst_h, 126)]`. Passing `bands > 126` or `bands < 1` returns `"media: invalid parallel band count"`. Staying within `B <= 126` guarantees execution stays strictly on `rt_b_pmap_vec`'s direct path ([`src/xa_air_rt_w2_par_pool.aln`](../src/xa_air_rt_w2_par_pool.aln#L1716), `<= 126` tasks), never entering the chunked `> 126` path.
+- **No-resize YUV band slicing:** when there is no resize, each band `b` reads shared read-only Y and chroma planes directly at `(x, y)` and `(x >> 1, y >> 1)` for `y in [y0_b, y1_b)`, converting **exact** rows `y1_b - y0_b` (zero duplicate row conversion). When resize is present, band `b`'s exact vertical tap span `[sy0_b, sy1_b)` is computed directly from the vertical tap table (`sy0_b = first_tap(y0_b)`, `sy1_b = last_tap(y1_b - 1) + 1`), and `media_yuv` converts only rows `[sy0_b, sy1_b)` from the read-only YUV planes! No 4:2:0 sub-frame materialization or even-row rounding is needed because chroma reads are direct and read-only.
+- **Parity contract:** whenever two band plans or executors both admit a call, output bytes are bit-identical. Admission depends only on inputs, limits, executor, and `B`, never on runtime worker count.
 
-### 6.2 Per-stage memory, representation limits, and work bounds
+### 6.2 Stock-pool transfer backing-capacity function (`xfer_cap`)
+
+From [`rt_w2p_poa_alloc`](../src/xa_air_rt_w2_par_tcp.aln#L555) and [`rt_w2p_xf_map_bytes`](../src/xa_air_rt_w2_par_tcp.aln#L271), transferring one band `u8-vec` of `totb = cap_align(band_bytes)` bytes out of a stock `pmap-vec` worker has worst-case backing capacity (independent of runtime worker count, covering cold worker arenas, leaf snapshots, and fallback mmap blocks across both 4 KiB Linux and 16 KiB Apple Silicon pages):
+
+- Let `need = totb + 48`, `sz = (need + 63) & ~63`.
+- If `sz <= 349,504`: `xfer_cap(totb) = 1,048,576` (cold worker opens a 1 MiB output arena chunk; dominates 64 KiB/256 KiB/1 MiB fallback blocks).
+- Else if `sz <= 1,398,080`: `xfer_cap(totb) = 4,194,304` (cold worker opens a 4 MiB output arena chunk; dominates 4 MiB fallback block).
+- Else if `need <= 4,194,304`: `xfer_cap(totb) = 4,194,304`.
+- Else if `need <= 16,777,216`: `xfer_cap(totb) = 16,777,216`.
+- Else: `xfer_cap(totb) = (need + 16383) & ~16383`.
+
+### 6.3 Per-stage memory, representation limits, and work bounds
 
 - **`media_resize` (`src_w x src_h -> dst_w x dst_h`, channels `ch in 1..4`, mode `ResizeBilinear` or `ResizeArea`):**
-  - Destination checks first: `1 <= dst_w <= flim.max-width`, `1 <= dst_h <= flim.max-height`, `dst_w * dst_h <= flim.max-pixels`, `dst_w * dst_h * ch <= min(flim.max-bytes, 268,435,456)` (256 MiB `u8-vec` ceiling).
-  - Tap counts per axis:
-    - Bilinear: `taps_x = 2`, `taps_y = 2`.
-    - Area: `taps_x = ceil(src_w / dst_w) + 1`, `taps_y = ceil(src_h / dst_h) + 1`.
+  - Destination checks first: `1 <= dst_w <= flim.max-width`, `1 <= dst_h <= flim.max-height`, `dst_w * dst_h <= flim.max-pixels`, `dst_w * dst_h * ch <= min(flim.max-bytes, 268,435,456)` (256 MiB `u8-vec` cap).
+  - Tap counts per axis: Bilinear `taps_x = 2, taps_y = 2`; Area `taps_x = ceil(src_w / dst_w) + 1, taps_y = ceil(src_h / dst_h) + 1`.
   - Representation limits (checked before allocating any tap table or intermediate):
-    - Tap index/weight `i64-vec` sizes: `dst_w * taps_x <= 33,554,432` and `dst_h * taps_y <= 33,554,432`.
-    - Per-band source height with vertical tap halo: `band_dst_h = ceil(dst_h / B)`, `band_src_h = min(src_h, ceil(band_dst_h * src_h / dst_h) + taps_y + 1)` (conservative upper bound covering every vertical tap span of any band).
-    - Horizontal Q8 intermediate element count `band_h_elems = band_src_h * dst_w * ch` stored in an `i32-vec` (4 bytes/element, exact range `0..65280`). Must satisfy BOTH `band_h_elems <= 134,217,724` (`i32-vec` cap and 256 MiB 16-bit intermediate cap per [Design Section 4.6](ALIEN-MOBILE-MEDIA-DESIGN.md#46-camera-pipeline-libmedia_aln-wave-5))! Any larger intermediate fails with `"media: resize intermediate exceeds single-vector limit"`.
-  - Tap table memory: `B_taps = 2 * cap_align(8 * dst_w * taps_x) + 2 * cap_align(8 * dst_h * taps_y) + 2 * cap_align(8 * (dst_w + 1)) + 2 * cap_align(8 * (dst_h + 1))` (index + weight/overlap arrays + CSR offsets for both axes).
+    - Tap arrays (`i64-vec`): `dst_w * taps_x <= 33,554,432` and `dst_h * taps_y <= 33,554,432`.
+    - Max band source height `max_band_src_h = max_{b=0..B-1} (sy1_b - sy0_b)` (computed directly from the `B` band vertical tap spans in O(`B`)).
+    - Horizontal Q8 intermediate element count `band_h_elems = max_band_src_h * dst_w * ch` stored in an `i32-vec` (4 bytes/element, exact range `0..65280`). Must satisfy **`4 * band_h_elems <= 268,435,456`** (i.e. `band_h_elems <= 67,108,864`, satisfying both Design Section 4.6's 256 MiB single-`u8-vec` byte cap and `i32-vec`'s 134,217,724 element cap). Any larger intermediate fails with `"media: resize intermediate exceeds 256 MiB single-vector limit"`.
+  - Tap table memory: `B_taps = 2 * cap_align(8 * dst_w * taps_x) + 2 * cap_align(8 * dst_h * taps_y) + 2 * cap_align(8 * (dst_w + 1)) + 2 * cap_align(8 * (dst_h + 1))`.
   - Per-band intermediate memory: `B_band_h = cap_align(4 * band_h_elems)`.
-  - Per-band output memory: `B_band_out = cap_align(band_dst_h * dst_w * ch)`.
-  - Final output memory: `B_final = cap_align(dst_w * dst_h * ch)`.
-  - **Working bytes:**
+  - Per-band output memory: `max_band_dst_h = ceil(dst_h / B)`, `band_out_bytes = max_band_dst_h * dst_w * ch`, `B_band_out = cap_align(band_out_bytes)`.
+  - Banded metadata & assembly overhead (`B > 1`): `B_band_meta = cap_align(8 * B) + 96 * B + 128 * B`, `W_band_assemble = 64 * B + dst_w * dst_h * ch`.
+  - Final output memory: `B_final = cap_align(dst_w * dst_h * ch) + B_frame_meta`.
+  - **Working bytes (`sat_bytes`):**
     - Serial (`B = 1`): `B_resize_serial = B_taps + B_band_h + B_final`.
-    - Serial banded (`B > 1`): `B_resize_serial_b = B_taps + B_band_h + B * B_band_out + B_final` (band outputs assembled once).
-    - Stock parallel (`media_par`, conservative for any worker count `<= B`): `B_resize_par = B_taps + B * (B_band_h + 2 * B_band_out) + B_final` (covers every band running concurrently plus stock-pool transfer copies of band outputs plus final concatenation).
-  - **Work units:**
-    - `W_resize = (dst_w * taps_x + dst_h * taps_y) + ch * (src_h * dst_w * taps_x + dst_h * dst_w * taps_y + (B - 1) * taps_y * dst_w * taps_x)`.
+    - Serial banded (`B > 1`): `B_resize_serial_b = B_taps + B_band_h + B * B_band_out + B_band_meta + B_final`.
+    - Stock parallel (`media_par`, `1 <= B <= 126`): `B_resize_par = B_taps + B * (B_band_h + 2 * B_band_out + xfer_cap(B_band_out)) + B_band_meta + B_final`.
+  - **Work units (`sat_work`):** let `tot_band_src_h = sum_{b=0..B-1} (sy1_b - sy0_b)`:
+    `W_resize = 64 + (dst_w * taps_x + dst_h * taps_y) + ch * (tot_band_src_h * dst_w * taps_x + dst_h * dst_w * taps_y) + (if B > 1 then W_band_assemble else 0)`.
 
 - **`media_lut` (3D tetrahedral LUT of grid size `N in 2..65`):**
-  - Stored in an `i32-vec` of `3 * N^3` Q8 integers (`0..65280`; for `N = 65`, `823,875` entries = `3.3 MiB << i32-vec` cap).
-  - Table memory: `B_lut_tab = cap_align(4 * 3 * N * N * N)` (already allocated if passed in as a `Lut3D`; `.cube` parser charges `B_lut_tab + cap_align(len(cube_text))` and enforces `len(cube_text) <= min(33,554,432, 4096 + 104 * N^3)`).
-  - Work units: `W_lut = 32 * w * h`.
+  - Stored in an `i32-vec` of `3 * N^3` Q8 integers (`0..65280`; for `N = 65`, `823,875` entries = `3,295,500` bytes `~= 3.14 MiB << i32-vec` cap).
+  - Prebuilt `Lut3D` is passed to `media_pipeline`; `.cube` parsing is a separate budgeted entry point `lut-parse-cube ((text str) (plim PipelineLimits)) -> (res/Result Lut3D str)`:
+    - Rejects `len(text) > 33,554,432` before parsing; once `LUT_3D_SIZE N` is read, enforces `2 <= N <= 65` and `len(text) <= min(33,554,432, 4096 + 104 * N^3)`.
+    - Charges `B_cube = cap_align(4 * 3 * N^3) + 2048` and `W_cube = 64 + 4 * len(text) + 32 * N^3`.
+    - **Bounded decimal-to-Q8 conversion (handles `1e-999` and `1e+999` in O(32) fixnum ops):** parses sign, up to 18 significant decimal digits `sig` (recording a sticky nonzero flag if further nonzero digits follow), and signed 3-digit exponent `exp10`. If negative, returns `0`; if `sig == 0` or scaled value `< 10^-9`, returns `0`; if scaled value `>= 1`, returns `65280`; otherwise scales `sig` into exact decimal power `10^k` (`k <= 18`) using 61-bit/128-bit split fixnum multiply-divide with exact half-even rounding against `65280` (using the sticky flag for exact tie breaking), never materializing `10^999`.
+  - Per-pixel LUT application work at resolution `(w, h)`: `W_lut = 32 * w * h`.
 
-- **`media_filter` (list of validated `FilterStage` items):**
-  - Gain table memory: `B_vig_tab = cap_align(4 * 257)` per vignette stage in the list (`0` if none).
-  - Per-stage work units: sum of Section 1.1 work units across all stages in the list, evaluated at the filter stage's `(w, h)` (plus `257` per vignette stage).
-  - Serial in-place or single-allocation output: `B_filter_serial = B_vig_tab + cap_align(w * h * ch)`.
+- **`media_filter` (list of `FilterStage` items):**
+  - Preflight walks the stage list debiting `16` work units per stage against `plim.max-work`, validating every stage's parameter bounds, counting `n_vig` vignette stages, and accumulating per-pixel work `w_px`.
+  - Shared vignette gain table memory: `B_vig_tabs = n_vig * cap_align(4 * 257)`.
+  - Filter work at resolution `(w, h)`: `W_filter = 16 * n_stages + 257 * n_vig + w_px * w * h`.
+  - Serial output working bytes: `B_filter_serial = B_vig_tabs + cap_align(w * h * ch) + B_frame_meta`.
 
-### 6.3 Whole pipeline (`media_pipeline` / `media_par`) and `thumbnail` (H3)
+### 6.4 Whole pipeline (`media_pipeline` / `media_par`) and `thumbnail` (H3)
 
-- **Whole camera pipeline** (optional `media_yuv` -> optional `media_resize` -> optional `media_lut` -> `media_filter` chain):
-  - Shared read-only tables: `B_shared = B_taps + B_vig_tab` (LUT table is caller-owned input; if built inside the call, add `B_lut_tab`).
-  - Per-band working scratch `B_band_work`:
-    - If YUV input: `cap_align(band_src_h_even * src_w * 4)` (band-local converted RGBA strip, verified `<= 256 MiB`).
-    - If resize: `+ B_band_h`.
-    - Band output buffer: `B_band_out = cap_align(band_dst_h * dst_w * out_ch)`.
-  - **Serial (`media_pipeline`, `B = 1`):** `B_pipe_serial = B_shared + B_band_work + B_final`.
-  - **Serial banded (`B > 1`):** `B_pipe_serial_b = B_shared + B_band_work + B * B_band_out + B_final`.
-  - **Stock parallel (`media_par`):** `B_pipe_par = B_shared + B * (B_band_work + 2 * B_band_out) + B_final`.
-  - **Total work:** `W_pipe = W_yuv_with_halo + W_resize + W_lut + W_filter`, where `W_yuv_with_halo = 16 * (src_h + (B - 1) * (taps_y + 2)) * src_w` when YUV feeds banded resize (or `16 * src_w * src_h` without resize), checked against `plim.max-work` before any allocation.
+- **Whole camera pipeline (`OrderGradeThenResize` or `OrderResizeThenGrade`):**
+  - Let `(grade_w, grade_h)` be `(src_w, src_h)` for `OrderGradeThenResize` (primary G5) or `(dst_w, dst_h)` for `OrderResizeThenGrade` (W6 preview fallback).
+  - For each band `b = 0..B-1`:
+    - Output rows `[y0_b, y1_b)` (`h_out_b = y1_b - y0_b`).
+    - Source rows `[sy0_b, sy1_b)` (`h_src_b = sy1_b - sy0_b`, equal to `h_out_b` if no resize, else exact vertical tap span).
+  - Per-band scratch `B_band_work`:
+    - If YUV input (or `OrderGradeThenResize` with grading before resize): one band-local RGBA strip `cap_align(max_band_src_h * src_w * 4)` (verified `<= 256 MiB`; LUT and filter stages update this strip in place before resize reads it!).
+    - If resize is active: `+ B_band_h` (the horizontal Q8 `i32-vec`).
+  - Shared read-only tables: `B_shared = B_taps + B_vig_tabs` (prebuilt `Lut3D` is caller-owned input).
+  - Band output buffer: `B_band_out = cap_align(max_band_dst_h * dst_w * out_ch)`.
+  - **Working bytes (`sat_bytes`):**
+    - Serial (`B = 1`): `B_pipe_serial = B_shared + B_band_work + B_final`.
+    - Serial banded (`B > 1`): `B_pipe_serial_b = B_shared + B_band_work + B * B_band_out + B_band_meta + B_final`.
+    - Stock parallel (`media_par`, `1 <= B <= 126`): `B_pipe_par = B_shared + B * (B_band_work + 2 * B_band_out + xfer_cap(B_band_out)) + B_band_meta + B_final`.
+  - **Total work (`sat_work`):** sum exact per-band rows `tot_src_h = sum_{b=0..B-1} h_src_b`:
+    - `W_yuv = (if yuv_in then 16 * tot_src_h * src_w else 0)`
+    - `W_grade_rows = (if OrderGradeThenResize then tot_src_h else dst_h)`
+    - `W_pipe = W_stage_preflight + W_yuv + W_resize + (if has_lut then 32 * grade_w * W_grade_rows else 0) + 257 * n_vig + w_px * grade_w * W_grade_rows + (if B > 1 and no resize then W_band_assemble else 0)`.
 - **`thumbnail` (H3: `media_decode/thumbnail`):**
-  - Runs `png-admit-budget` first, computes the aspect-preserving target `(dst_w, dst_h)` (clamped to `>= 1`), then computes `B_resize_serial` and `W_resize` on the normalized decoded frame dimensions.
-  - Single combined budget checked before decoding starts:
-    - `W_total = W_png + W_resize <= plim.max-work`
-    - `B_total = max(B_png, cap_align(norm_bytes) + B_resize_serial) <= plim.max-working-bytes` (the decoded normalized frame stays live while resize scratch and thumbnail output are live).
-  - A regression test constructs a call where `W_png <= max-work`, `W_resize <= max-work`, `B_png <= max-working-bytes`, and `B_resize_serial <= max-working-bytes` each fit alone, while `W_total` or `B_total` exceeds the limit and is rejected before decoding begins.
+  - Signature: `thumbnail ((data str) (max-w i64) (max-h i64) (mlim MediaLimits)) -> (res/Result Frame str)`.
+  - Target validation first (before sniffing or any product/division): require `1 <= max-w <= flim.max-width` and `1 <= max-h <= flim.max-height`; otherwise return `"media: invalid thumbnail target dimensions"`.
+  - Run `png-admit-budget` (failing closed with `"media: unsupported-budget"` for non-PNG formats).
+  - Exact deterministic target geometry from decoded `(src_w, src_h)` (no-upscale policy, half-up rounding, identical for admission and execution):
+    - If `src_w <= max-w` and `src_h <= max-h`: `dst_w = src_w`, `dst_h = src_h` (no resize runs: `B_resize_serial = 0`, `W_resize = 0`).
+    - Else if `src_w * max-h >= src_h * max-w` (width-constrained or exact tie):
+      `dst_w = max-w`, `dst_h = max(1, min(max-h, (src_h * max-w + (src_w >> 1)) / src_w))`.
+    - Else (height-constrained):
+      `dst_h = max-h`, `dst_w = max(1, min(max-w, (src_w * max-h + (src_h >> 1)) / src_h))`.
+    - Example: `8x5` into `4x4` has `8 * 4 = 32 >= 5 * 4 = 20`, so `dst_w = 4`, `dst_h = (5 * 4 + 4) / 8 = 3` (`4x3`).
+  - Single combined budget checked before decoding starts (with decoded `PngDecoded` out of scope once normalized into `Frame`, and only `norm_frame` live alongside resize scratch):
+    - `W_total = sat_work(W_png + W_resize) <= plim.max-work`
+    - `B_total = max(B_png, cap_align(norm_bytes) + B_frame_meta + B_resize_serial) <= plim.max-working-bytes`.
 
 ---
 
-## 7. `wasm32` Codec Allowlist Promotion and 256 MiB Resource Envelope (Section 6.5)
+## 7. `wasm32` Codec Promotion and Budgeted Resource Envelope (Section 6.5)
 
-Request R6 (`931405f0d`) landed single-threaded serial lowering of pure `pmap-vec`, `pfold`, `par-let`, and `future` on `wasm32`. Live end-to-end PNG and VP8L encode+decode probes have been verified bit-identical to native x86-64 `-O2` across both `wasm32-wasi` and `wasm32-web` on Node and Bun.
+Request R6 (`931405f0d`) landed single-threaded serial lowering of pure `pmap-vec`, `pfold`, `par-let`, and `future` on `wasm32`. Wave 5 executes the `wasm32` promotion specified in [Design Section 6.5](ALIEN-MOBILE-MEDIA-DESIGN.md#65-wasm32-builds-and-the-parallel-pool) with honest, fixture-scoped runtime parity and explicit copying-GC headroom:
 
-Wave 5 therefore executes the `wasm32` transition specified in [Design Section 6.5](ALIEN-MOBILE-MEDIA-DESIGN.md#65-wasm32-builds-and-the-parallel-pool):
-
-- **Allowlist promotion:** promote `png` (decode + encode), `webp_lossless` (decode + encode), and every new pool-free W5 module (`media_geom`, `media_frame`, `media_row`, `media_yuv`, `media_lut`, `media_resize`, `media_filter`, `media_pipeline`) onto `wasm-allowlist` in [`tests/media/run_media_tests.aln`](../tests/media/run_media_tests.aln#L32), verified across all four build cells (`wasm32-wasi` and `wasm32-web`, SIMD128 on and off) against native x86-64 `-O2` on both Node and Bun.
-- **Retire `wasm-blocker`:** remove the dead `prlimit64` `[BLOCKED]` branch from `tests/media/run_media_tests.aln`; any build or runtime failure on a codec or media module is now a hard test failure.
-- **Keep `media_par` native-only:** `media_par` wraps `pmap-vec` for multi-core native band execution; `wasm32` callers import `media_pipeline` directly.
-- **Common `wasm32` resource envelope:**
-  - Instance memory ceiling: `256 MiB` total (linear memory, heap, runtime, static data).
-  - Admitted `wasm32` parity limits: `max-input = 16 MiB`, `max-width = 4096`, `max-height = 4096`, `max-pixels = 16,777,216` (16 MP), `max-bytes = 64 MiB`, `max-working-bytes = 128 MiB`.
-  - Every golden vector (`<= 150 KiB`) and every W5 camera unit fixture fits well within this envelope; production-size `> 64 MiB` IDAT and `> 256 MiB` strip boundaries remain native x86-64 full-tier tests (`tests/media/routing_scale_test.aln`), while `wasm32` covers the exact same routing logic through reduced-ceiling self-checks (`png-zlib-check-selftest`, `png-filter-check-selftest`, and W5 admission self-checks).
+- **Module classification on `wasm32`:**
+  - **Promoted to `wasm-allowlist` (built and runtime-verified across all four `(wasm32-wasi | wasm32-web) x (simd | nosimd)` cells):**
+    - Existing codecs (fixture-scoped parity): `png` (decode + encode) and `webp_lossless` (decode + encode).
+    - Existing W2 modules: `png_geom`, `png_unfilter` (plus reduced routing checks in `png_zlib`, `png_filter`).
+    - New W5 pool-free modules: `media_geom`, `media_frame`, `media_row`, `media_yuv`, `media_lut`, `media_resize`, `media_filter`, `media_pipeline`.
+    - New W5 integration modules (buildable after R6): `media_image` and `media_decode` (exercising PNG H1/H3 admission + fail-closed `unsupported-budget` checks; JPEG/GIF/BMP via `image` remain covered by `decode-image-raster-limits-only` on small fixtures).
+  - **Explicitly native-only (excluded from `wasm-allowlist`):** `media_par` (multi-core `pmap-vec` band executor; `wasm32` callers import `media_pipeline` directly).
+- **Retire `wasm-blocker`:** remove the dead `prlimit64` `[BLOCKED]` path from [`tests/media/run_media_tests.aln`](../tests/media/run_media_tests.aln#L516); any build or runtime failure on an allowlisted module fails the suite.
+- **Reproducible parity transcript (replacing single-integer probes):**
+  - Each promoted codec and media probe runs a deterministic test harness printing a **known-good SHA-256 transcript** covering decoded pixel digests, image dimensions/channels/metadata, expected typed-error strings, and encoder cross-decoding, verified against **both** the live native x86-64 `-O2` output **and** a pinned expected digest constant (preventing native and `wasm32` from both returning a failure sentinel and spuriously matching!).
+  - Executed under pinned Node and pinned Bun with an explicit `4,096`-page (`256 MiB`) linear-memory ceiling. Required release-matrix runs pass `--require-wasm-rt` so a missing Node or Bun engine fails closed (exit 1) instead of passing with `[SKIP]`.
+- **Two distinct `wasm32` memory contracts (no false whole-domain claim):**
+  1. **Fixture-scoped codec parity (`png`, `webp_lossless`):** bare codec entry points keep their shipped limits (`webp_lossless` keeps `lib/image_codec.aln`'s `8 MP / 32 MiB` cap) and do NOT claim whole-domain admission inside `256 MiB`; parity is claimed and verified specifically over the checked-in golden corpus (`<= 150 KiB`), W5 camera fixtures, and reduced-ceiling self-checks under the `4,096`-page cap. Production-size `> 64 MiB` IDAT and `> 256 MiB` strip tests remain recorded platform exclusions (`tests/media/routing_scale_test.aln`, native x86-64 full tier).
+  2. **Budgeted `wasm32` default envelope (`media_decode/wasm32-default-limits` and `media_pipeline`):** explicitly leaves 2x copying-GC headroom + input + static/runtime/nursery inside `256 MiB`:
+     `max-input = 8 MiB`, `max-width = 4096`, `max-height = 4096`, `max-pixels = 8,388,608` (8 MP), `max-bytes = 32 MiB`, `max-working-bytes = 64 MiB` (`2 * 64 MiB = 128 MiB` worst-case copying GC + `8 MiB` input + `<= 32 MiB` runtime/static/nursery = `168 MiB << 256 MiB`), `max-work = 2^32`.
 
 ---
 
 ## 8. Formal Verification Plan (`lib/media_geom.aln`, Obligations P4-P8)
 
-Wave 5 adds pure, zero-allocation, division-safe integer module `lib/media_geom.aln` (`--caps none --strict-types`, no `f64`, no unsupported builtins), appends its roots to [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln), regenerates [`bench/verify/media/MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) via `./bench/verify/run_verify.aln --media-extract`, proves P4 through P8 in [`bench/verify/media/MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) (Init-only, `0 sorry`, 100% `#print axioms` audited), freezes every new spec and theorem signature in [`bench/verify/media/MediaContract.txt`](../bench/verify/media/MediaContract.txt), and extends [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln) to assert every shipped caller still invokes its extracted root:
+Wave 5 adds pure, zero-allocation, division-safe integer module `lib/media_geom.aln` (`--caps none --strict-types`, no `f64`, no unsupported builtins), appends its roots to [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln), regenerates [`bench/verify/media/MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) via `./bench/verify/run_verify.aln --media-extract`, proves P4 through P8 in [`bench/verify/media/MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) (Init-only, `0 sorry`, 100% `#print axioms` audited), freezes every new spec and theorem signature in [`bench/verify/media/MediaContract.txt`](../bench/verify/media/MediaContract.txt), and strengthens [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln):
 
-- **P4 (`media_geom/check-dims-bytes`, called by `image/image-check-dims` and `media_frame/frame-make`):** returns `>= 0` (exact byte count `w * h * ch * (depth / 8)`) iff `1 <= w <= max_w`, `1 <= h <= max_h`, `ch in 1..4`, `depth in {8, 16}`, `w * h <= max_px`, and `w * h * ch * (depth / 8) <= max_bytes` (with clamped ceilings `max_w, max_h <= 1,048,576`, `max_px <= 1,073,741,824`, `max_bytes <= 8,589,934,592`), with zero 61-bit fixnum wrap; returns `-1` otherwise.
-- **P5 (`media_geom/bilinear-x0`, `bilinear-w1`, `area-overlap`, `area-tap-start`, `area-tap-end`, called by `media_resize`):** for valid `1 <= n_src, n_dst <= 1,048,576` and `0 <= d < n_dst`, tap indices lie in `[0, n_src - 1]`, bilinear weights lie in `[0, 16384]` and sum to `16384`, area overlaps lie in `[0, n_dst]` and sum to `n_src`, and horizontal/vertical accumulators stay strictly inside 61-bit fixnum range.
-- **P6 (`media_geom/plane-row-span`, `plane-total-span`, `plane-in-bounds?`, `plane-row-offset`, `spans-disjoint?`, called by `media_frame/frame-make` and `media_row`):** for any plane accepted by `plane-in-bounds?` and any row `0 <= r < rows`, `[plane-row-offset(off, stride, r), plane-row-offset(off, stride, r) + row_span)` lies inside `[0, buf_len)` with no fixnum wrap; and when `spans-disjoint?` accepts two intervals on the same slot, no byte index belongs to both.
-- **P7 (`media_geom/yuv-ref-r`, `yuv-ref-g`, `yuv-ref-b`, called by `media_yuv`):** for all four reference modes (`0..3`) and all `Y, U, V in 0..255`, no intermediate wraps 61-bit fixnum, every output lies in `[0, 255]`, and every output is within `1` of the exact clamped rational ITU-R BT.601 or BT.709 specification (proved in exact integer cross-multiplied form over `Int`).
-- **P8 (`media_geom/lut-pos`, `lut-idx`, `lut-frac`, `lut-tet-w0..w3`, `lut-tet-interp`, called by `media_lut`):** for all `N in 2..65` and `v in 0..255`, `lut-idx` is in `[0, N - 2]`, `lut-frac` is in `[0, 256]`, the four tetrahedral weights are non-negative and sum to `256`, an identity lattice returns `v` identically for all `v in 0..255`, and any in-range affine lattice function is reproduced within `1`.
+- **Caller live-use check (anti-dead-call gate):** `check-media-extraction.aln` parses stripped S-expressions of every required caller function and verifies that each extracted root call is **bound and referenced in a live expression or returned directly** (rejecting discarded `(_ (mg/...))` or unused `let` bindings), backed by a new negative `--self-test` case injecting a dead call!
+- **P4 (packed raster bound & planar geometry split):**
+  - `media_geom/check-dims-code` / `check-dims-bytes` (called by `image/image-check-dims`, preserving its exact 7-way error ordering, and by packed single-plane checks in `frame-make` and `yuv-to-rgba`): returns exact byte count `>= 0` iff `1 <= w <= max_w`, `1 <= h <= max_h`, `ch in 1..4`, `depth in {8, 16}`, `w * h <= max_px`, and `w * h * ch * (depth / 8) <= max_bytes` (with hard ceilings `1,048,576`, `1,073,741,824`, `8,589,934,592`), zero fixnum wrap; returns negative error code matching `image-check-dims` otherwise.
+  - `media_geom/check-frame-dims` (called by planar `frame-make`): checks `1 <= w <= max_w`, `1 <= h <= max_h`, `w * h <= max_px` separately from per-slot plane span budgets (P6), so a valid `16384x8192` NV12 source (`192 MiB` planes) is accepted while `yuv-to-rgba` rejects its `512 MiB` RGBA output via `check-dims-bytes`!
+- **P5 (`media_geom/bilinear-x0`, `bilinear-x1`, `bilinear-w0`, `bilinear-w1`, `bilinear-h-q8`, `bilinear-v-u8`, `area-tap-start`, `area-tap-end`, `area-overlap`, `area-h-q8`, `area-v-u8`, called by `media_resize`):** for `1 <= n_src, n_dst <= 1,048,576` and `0 <= d < n_dst`, tap indices lie in `[0, n_src - 1]`, bilinear weights lie in `[0, 16384]` summing to `16384`, area overlaps lie in `[0, n_dst]` summing to `n_src`, and rounded horizontal Q8 (`0..65280`) and vertical `u8` (`0..255`) accumulators never wrap 61-bit fixnums.
+- **P6 (`media_geom/plane-row-span`, `plane-total-span`, `plane-in-bounds?`, `plane-row-offset`, `spans-disjoint?`, called by `media_frame/frame-make`, `media_yuv/yuv-to-rgba-into`, and `media_row`):** for every plane accepted by `plane-in-bounds?` and every row `0 <= r < rows`, `[plane-row-offset(off, stride, r), plane-row-offset(off, stride, r) + row_span)` lies strictly inside `[0, buf_len)` with no fixnum wrap; and when `spans-disjoint?` accepts two intervals on the same slot, no byte index belongs to both.
+- **P7 (`media_geom/yuv-ref-r`, `yuv-ref-g`, `yuv-ref-b`, called by `media_yuv`):** for all four reference modes (`0..3`) and all `Y, U, V in 0..255`, no intermediate wraps 61-bit fixnum, outputs lie in `[0, 255]`, and every output is within `1` of the clamped exact rational ITU-R BT.601 or BT.709 specification (Section 4.1).
+- **P8 (`media_geom/lut-pos`, `lut-idx`, `lut-frac`, `lut-tet-w0..w3`, `lut-tet-interp`, called by `media_lut`):** for all `N in 2..65` and `v in 0..255`, `lut-idx` is in `[0, N - 2]`, `lut-frac` is in `[0, 256]` (with last lattice point `v = 255 -> idx = N - 2, frac = 256`, reading corner `idx + 1 = N - 1` with weight `256` and zero weight on `idx`), the four tetrahedral weights are non-negative and sum to `256`, an identity lattice returns `v` identically for all `v in 0..255`, and any table built from an affine function whose values stay in `0..255` over the whole cube (lattice entries rounded to Q8 without clipping) is reproduced within `1`.
 
 ---
 
@@ -343,9 +414,13 @@ Wave 5 adds pure, zero-allocation, division-safe integer module `lib/media_geom.
 
 Before Wave 5 merges to `main`, every item below must pass in addition to the standing repository gates (`alien-fmt --check`, Phase 0 size caps `<= 2,000` LOC / `<= 150` LOC per def, `make check-test-hygiene`, `make verify-media`, `make verify-domains`, `sync-doc-links --check`, `update-bench-docs --check`, IP scan, and 3-way adversarial code review):
 
-- **Filter & preset parity:** exact byte-for-byte match against an independent integer reference for all 6 filter stages (including parameter boundary rejections, identity points, quadrant symmetry of vignette, overflow-free `mul32` grain at large coordinates and `seed = 2^31 - 1`), all 5 presets, and double-premultiply rejection (`rgba8-premul` rejected by every straight-alpha stage and by `premultiply` itself).
-- **YUV & LUT parity:** exact SHA-256 match against [`tests/data/media/yuv_golden.manifest`](../tests/data/media/yuv_golden.manifest) for both the `65^3` grid and `nv21_64x48.yuv`; live libyuv C-path (`MaskCpuFlags(1)`) parity under `--oracles`; LUT identity and integral/fractional constant exactness for every `N in 2..65`, tetrahedral corner/tie/6-tetrahedra oracle tests, and `.cube` parser bounds/error tests.
-- **Resize & band invariance:** exact match against 2-pass Q8 rational oracle for bilinear and area (including 32,768-to-1 half-black/half-white = 128, odd dimensions, oversized intermediate behind small valid output); bit-identical output across `B = 1`, `B = 2`, `B = 7`, `B = 16`, serial `media_pipeline`, and parallel `media_par` on 1-core and 4-core `taskset` runs.
-- **Admission & H1/H3 boundary tests:** rejection just below (`bound - 1`) and acceptance at (`bound`) for `png-admit-budget` on tiny PNGs, fragmented one-shot streams, flat-to-strip PNGs, Adam7 strip PNGs, and the full G5 camera preset; admission work-limit failure during chunk preflight; `thumbnail` combined-budget failure when each phase fits alone; `decode-image` fail-closed `"media: unsupported-budget"` on JPEG/VP8L/GIF/BMP; `decode-image-raster-limits-only` JPEG EXIF orientation 6 boundary (`4000x3000` caps accepting stored `3000x4000` and rejecting stored `4000x3000`); `yuv-to-rgba` rejecting `16384x8192` NV12 -> 512 MiB RGBA; `yuv-to-rgba-into` leaving `dst` untouched on a 1-byte-short buffer.
-- **Wasm32 parity:** `png`, `webp_lossless`, and all pool-free `media_*` modules passing live Node and Bun parity against x86-64 `-O2` across all four `(wasm32-wasi | wasm32-web) x (simd | nosimd)` cells with `wasm-blocker` retired.
-- **Benchmarks (`bench/media/`):** add Alien W5 camera rows (`nv21-rgba` reused and fresh, `bilinear-720p`, `box-480x270`, `rgba-gray`, and full G5 `1080p -> 720p` pipeline on 1-core and 4-core `taskset`), refresh `bench/media/results.json`, SVG cards, and `BENCH:MEDIA` in `docs/benchmarks.md`.
+- **Filter, premultiply & preset parity:** exact byte-for-byte match against an independent integer reference for all 6 filter stages (including parameter boundary rejections, identity points, quadrant symmetry of vignette, overflow-free `mul32` grain at large coordinates and `seed = 2^31 - 1`), all 5 presets, and double-premultiply rejection (`rgba8-premul` rejected by every straight-alpha stage and by `premultiply` itself).
+- **YUV & LUT parity:** exact SHA-256 match against [`tests/data/media/yuv_golden.manifest`](../tests/data/media/yuv_golden.manifest) for both the `65^3` grid and `nv21_64x48.yuv`; live libyuv C-path (`MaskCpuFlags(1)`) parity in the sanitized oracle job and optional `--oracles` run (preserving Design Section 4.6's `<= 0.1%` / `<= 1` libyuv SIMD tolerance and matched reused-destination comparison rule); LUT identity and integral/fractional constant exactness for every `N in 2..65`, tetrahedral corner/tie/6-tetrahedra oracle tests, and `.cube` parser bounds/error tests including `1e-999` and `1e+999`.
+- **Resize & band invariance:** exact match against 2-pass Q8 rational oracle for bilinear and area (including 32,768-to-1 half-black/half-white = 128, odd dimensions, and `1024x100,000 -> 1024x1` gray8 oversized-intermediate rejection behind a small valid output under permissive scratch limits); bit-identical output across `B = 1`, `B = 2`, `B = 7`, `B = 16`, serial `media_pipeline`, and parallel `media_par` on 1-core and 4-core `taskset` runs; `B = 126` accepted and `B = 127` rejected by `media_par`.
+- **Separate PNG and pipeline admission tests & accounting validation:**
+  - PNG boundary tests (`bound - 1` rejected, `bound` accepted) across **all four** composed `(one-shot | chunked) x (contiguous | strip)` routes and both interlace modes (`0` and `1`), including tiny images, fragmented one-shot streams, the 1,024-empty-dynamic-block work test (11,533-byte stream), `1,048,577x1` hard-width rejection in standalone `png-admit-budget`, flat-to-strip, Adam7 strip, and admission work-limit rejection during chunk preflight (and before signature).
+  - Pipeline boundary tests (`bound - 1` rejected, `bound` accepted) for serial, banded, and stock parallel (`media_par`, including cold small-band `128x144` transfer arena charging and `xfer_cap` class boundaries) on both `OrderGradeThenResize` (primary G5) and `OrderResizeThenGrade`; separate `thumbnail` combined-work and combined-memory rejections where each phase fits alone (plus `8x5 -> 4x4` = `4x3` and no-upscale checks).
+  - H1 tests: `decode-image` fail-closed `"media: unsupported-budget"` on JPEG/VP8L/GIF/BMP; `decode-image-raster-limits-only` JPEG EXIF orientation 6 (`4000x3000` caps accepting stored `3000x4000` and rejecting stored `4000x3000`) and chunked `8192x10000` CMYK JPEG rejection before normalization; `yuv-to-rgba` accepting valid `16384x8192` NV12 `Frame` source and rejecting its 512 MiB RGBA output; `yuv-to-rgba-into` testing nonzero offset, padded stride, and leaving `dst` untouched on a 1-byte-short buffer.
+  - Accounting validation per [Design Section 7.2](ALIEN-MOBILE-MEDIA-DESIGN.md#72-budgets): verify analytic PNG and pipeline bounds via capacity-aware harness instrumentation in W5, and carry forward R7 activation and bound revocation (`unsupported-budget` fallback if R7 ever shows a bound exceeded) once R7 lands.
+- **Wasm32 parity:** pinned-transcript Node and Bun runtime parity across all four cells under the `4,096`-page (`256 MiB`) cap for `png`, `webp_lossless`, `media_image`, `media_decode`, and all pool-free `media_*` modules, with `wasm-blocker` retired and `--require-wasm-rt` enforced in release runs.
+- **Benchmarks (`bench/media/`):** add Alien W5 camera rows (`nv21-rgba` reused and fresh, `bilinear-720p`, `box-480x270`, `rgba-gray`, and `camera/g5_1080p_grade_to_720p` on 1-core and 4-core `taskset` with pinned LUT and output SHA-256), refresh `bench/media/results.json`, SVG cards, and `BENCH:MEDIA` in `docs/benchmarks.md`.
