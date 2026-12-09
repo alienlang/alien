@@ -66,14 +66,22 @@ Custom applications that define `xa-cli-main` also support `./build/alien-mvc db
 
 ### Generate and check OpenAPI artifacts
 
-Use `alien-mvc gen openapi --file api_meta.aln` for OpenAPI 3.1 JSON, or `alien-mvc gen client --lang ts|aln --file api_meta.aln` for a client. The metadata is a plain top-level, pure Alien file. Define `mvc-openapi-cfg` to return `mvc.openapi/MvcApiCfg`, or select a different entry with `--fn`. Put reusable types and schemas in imported modules, one module per file. When the routes live in an effectful app, add `--routes-from app.aln` to copy its literal route tables and API field projections without running the app.
+Use `alien-mvc gen openapi --file api_meta.aln` for OpenAPI 3.1 JSON, or `alien-mvc gen client --lang ts|aln --file api_meta.aln` for a client. The metadata is a plain top-level, pure Alien file that defines `mvc-openapi-cfg` returning `mvc.openapi/MvcApiCfg` (or select another entry with `--fn`).
 
-Redirect stdout to create the artifact, then run the same command with `--check <artifact>` in CI. The check compares exact bytes, including a single final newline. It detects artifact drift, not changes in what a controller sends. Use `mvc-openapi-conformance` with both the spec and emit options to check recorded responses against the declared status, media type, and body shape.
+Put reusable types and schemas in imported modules, one module per file. When routes live in an effectful app, pass `--routes-from app.aln` to copy its literal route tables and API field projections without running the app.
 
-- `:secret t` columns must use `:expose nil`. They are absent from request and response schemas and generated types. Use `cs-errors->json-redacted` with the model's `-api-secret-names` to redact validation messages for secret fields. Hand-written descriptions and runtime bodies are not scanned. Private nonsecret columns can still appear in request schemas if permitted; only string fields with `(required)` are marked required on creation.
-- The `<model>s->json` serializers return bare arrays. REST inference is a convention, not a reading of controller code; bind operations that differ. The default strict mode rejects unbound operations; non-strict mode omits them instead of guessing a response. For example, an HTML redirect does not inherit the JSON `create` contract. TypeScript uses `number` for `int64`, and values outside the JavaScript safe integer range can lose precision.
-- Conformance checks the exact normalized media type. Shape-aware clients accept any JSON media type for JSON bodies and ignore the body of an empty success. Legacy object-only clients keep their original behavior: TypeScript throws `SyntaxError` for a non-JSON body; Alien's parser returns `Err`.
-- Serving is off by default. Use the same policy for the JSON artifact and the explorer, and pass verified caller and actual bound deployment facts. A safe session route listed as public is a documentation override, not an auth change. Authenticated and development docs must stay out of public static bundles. Development serving requires a loopback bind, no trusted proxies, a loopback HTTP origin, and a verified operator. A port forward does not prove the caller is local or authenticated.
+Redirect stdout to write the artifact, then run the same command with `--check <artifact>` in CI. The check compares exact bytes (including one final newline) to catch artifact drift. Use `mvc-openapi-conformance` with both the spec and emit options to validate recorded responses against the declared status, media type, and body shape.
+
+- **Secret fields:** `:secret t` columns must use `:expose nil` and are omitted from request/response schemas and generated types.
+  - Use `cs-errors->json-redacted` with the model's `-api-secret-names` to redact validation messages for secret fields (hand-written descriptions and runtime bodies are not scanned).
+  - Private non-secret columns can appear in request schemas if permitted; only string fields with `(required)` are marked required on creation.
+- **Serialization & REST inference:** `<model>s->json` serializers return bare arrays. REST inference is a convention rather than controller analysis, so bind operations that differ.
+  - Strict mode (default) rejects unbound operations; non-strict mode omits them instead of guessing (for example, an HTML redirect does not inherit the JSON `create` contract).
+  - TypeScript emits `number` for `int64`, so values outside the JavaScript safe integer range can lose precision.
+- **Media-type conformance:** conformance checks the exact normalized media type. Shape-aware clients accept any JSON media type for JSON bodies and ignore the body of an empty success. Legacy object-only clients keep their original behavior (TypeScript throws `SyntaxError` for a non-JSON body; Alien's parser returns `Err`).
+- **Serving policy:** serving is off by default. Use the same policy for both the JSON artifact and the explorer, passing verified caller and actual bound deployment facts.
+  - Listing a safe session route as public is a documentation override, not an auth change; keep authenticated and development docs out of public static bundles.
+  - Development serving requires a loopback bind, no trusted proxies, a loopback HTTP origin, and a verified operator (a port forward does not prove the caller is local or authenticated).
 
 ---
 
@@ -90,11 +98,12 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
   - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/admin_core.aln) (also `--target wasm32`)
   - **Modules (AlienLive)**: [`live_core.aln`](../lib/mvc/live_core.aln), [`live_diff.aln`](../lib/mvc/live_diff.aln) (also `--target wasm32`)
-  - **Modules (Wave 8 SaaS auth core)**: [`auth_cbor.aln`](../lib/mvc/auth_cbor.aln), [`auth_core.aln`](../lib/mvc/auth_core.aln), [`auth_mfa_core.aln`](../lib/mvc/auth_mfa_core.aln), [`auth_oidc.aln`](../lib/mvc/auth_oidc.aln) (also `--target wasm32`)
+  - **Modules (SaaS auth core)**: [`auth_cbor.aln`](../lib/mvc/auth_cbor.aln), [`auth_core.aln`](../lib/mvc/auth_core.aln), [`auth_mfa_core.aln`](../lib/mvc/auth_mfa_core.aln), [`auth_oidc.aln`](../lib/mvc/auth_oidc.aln) (also `--target wasm32`)
   - **Effects / Caps**: `!pure` (`--caps none`)
   - **Responsibility**: `defschema`, validation, bounded request decoding, `defview`/`deflayout`, CSRF forms, HKDF/AEAD/CSRF codecs, `defroutes` + `BearerScopeTable`, `defcontroller` + `mvc-dispatch-pure`, socket-free test client
 - **Impure ACR & Storage Shell**
-  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`auth_session.aln`](../lib/mvc/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
+  - **Modules (storage, streams & live)**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln)
+  - **Modules (jobs, app, admin & auth)**: [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`auth_session.aln`](../lib/mvc/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
@@ -176,7 +185,8 @@ Built-in combinators: `validate-required`, `validate-length` (bytes), `validate-
   - Pagination (`post-paginate-after repo after-pk lim`) uses exclusive keyset scans capped at `1..200` rows.
   - `:has-many` preloaders (`post-preload-comments`) use ordered FK indexes (`SubPreloadByFk`, serving dense parent key sets with a single grouped range scan) verified at startup, failing closed at boot if an FK index is missing.
   - `SubIndexRangeAfter (table-id idx-name lo hi after-val after-pk limit)` is a keyset page over an ordered index: rows strictly after `(after-val, after-pk)` in `(val, pk)` order inside `[lo, hi]`, so a page can continue inside one value (never cached).
-- **Writer-side expiry (`OpAssertNotExpired table-id pk col-idx`)**: the Writer refuses the whole batch with `DbErrConflict "expired pk=<pk>"` unless the row exists and its `DbInt` Unix-seconds column holds `0 <= v <= 2^50` with the Writer clock, sampled when the op itself executes (also under `repo-set-test-clock-ms!`), at or before `1000 * v`. It writes nothing and works in ordinary, grouped and pinned batches.
+- **Writer-side expiry (`OpAssertNotExpired table-id pk col-idx`)**: refuses the whole batch with `DbErrConflict "expired pk=<pk>"` unless the row exists and its `DbInt` Unix-seconds column satisfies `0 <= v <= 2^50` with the Writer clock at or before `1000 * v`.
+  - The clock is sampled when the op executes (including under `repo-set-test-clock-ms!`); the op writes nothing and works in ordinary, grouped, and pinned batches.
 - **Fail-closed `DiskDb` fencing**: after every `disk-db-exec-txn-checked`, Writer adopts the returned `DiskDb` handle on **both** `DiskTxnOk` and `DiskTxnErr` and checks `diskdb-fenced-p`. Once fenced, all subsequent writes return `Err(RepoErrFenced ...)` (`503`) until operator recovery.
 
 ---
@@ -400,13 +410,21 @@ If a process pauses or drops the in-memory `stream-publish` call after committin
 
 A broker started by `stream-broker-start` behaves exactly as above for every channel, including app channels named `lv:*`. AlienLive switches the runtime's broker to **live-ns** once, before any live traffic, with [`mvc.stream_live`](../lib/mvc/stream_live.aln):
 
-- **Enablement**: `stream-broker-enable-live-ns! brk (stream-broker-opts-live-default)` validates `StreamBrokerOpts` (72-op rings, 4 subscribers per channel, 1,024 records, 72-frame / 512 KiB subscriber credits, attach and revoke windows of 1,024 and 256, a lane mailbox estimate of at most half of `ALIEN_ACR_MAX_MBOX`, read from `/proc/self/environ` at NUL-delimited entry boundaries and failing closed when malformed), purges every generic `lv:` grant, subscriber (sent `SubRevoked`) and channel in one broker message, and refuses a second call. `stream-broker-start-opts` starts and enables in one step.
-- **Live lane**: one dedicated actor owns all `lv:` state. Sessions register an active-incarnation record (`stream-live-register`; the lane refuses a record its revocation ledger fences and retires an `'active` record once the actor that registered it exits), mint grants only through `stream-grant-mint-live` (record, tenant and binding checked; the generic `POST /mvc/stream/grant` can no longer mint an `lv:` channel; `stream-grant-mint-live-ex` answers `'minted`, `'refused`, `'timeout` or `'unsent` so a session can tell a queued call from a refusal), publish whole batches of up to 64 ops and 256 KiB framed (`stream-publish-live`) and retire with a quiescent `stream-live-tombstone` (`'quiesced` only after every writer acknowledged `SubRevoked` or died, `'timeout` otherwise). `stream-live-probe` returns the lane's cumulative, idempotent answer for a session's last call. Every client call sends inside `xa-try`, so a dead or full lane is a refusal, never a crash, and `stream-live-opts` returns the options the lane was enabled with (`live-registry-start` validates against them).
-- **Frames**: `lv:` frames of a live-ns broker use `event: live-patch` (`stream-op->sse-bytes-ex`); the two-argument `stream-op->sse-bytes` and every other frame keep `event: mvc-op`. The `attrs` action (`StreamSetAttrs`) is valid only on `lv:` channels and is never fanned out by a default broker.
+- **Enablement:**
+  - `stream-broker-enable-live-ns! brk (stream-broker-opts-live-default)` validates `StreamBrokerOpts`: 72-op rings, 4 subscribers/channel, 1,024 records, 72-frame / 512 KiB subscriber credits, and attach/revoke windows of 1,024 and 256.
+  - It enforces a lane mailbox estimate at most half of `ALIEN_ACR_MAX_MBOX` (read from `/proc/self/environ` at NUL-delimited boundaries, failing closed if malformed), purges generic `lv:` grants, subscribers (`SubRevoked`), and channels in one message, and refuses a second call (`stream-broker-start-opts` starts and enables in one step).
+- **Live lane:**
+  - One dedicated actor owns all `lv:` state. Sessions register an active-incarnation record via `stream-live-register` (refused if fenced by the revocation ledger, and retired automatically when the registering actor exits).
+  - Grants are minted only through `stream-grant-mint-live` (record, tenant, and binding checked; generic `POST /mvc/stream/grant` can no longer mint `lv:` channels; `stream-grant-mint-live-ex` answers `'minted`, `'refused`, `'timeout`, or `'unsent`).
+  - Sessions publish batches of up to 64 ops and 256 KiB framed via `stream-publish-live`, and retire via quiescent `stream-live-tombstone` (`'quiesced` only after every writer acknowledged `SubRevoked` or exited; `'timeout` otherwise).
+  - `stream-live-probe` returns the lane's cumulative idempotent answer for a session's last call, every client call sends inside `xa-try` (a dead or full lane refuses rather than crashes), and `stream-live-opts` exposes the active options for `live-registry-start`.
+- **Frames:** `lv:` frames on a live-ns broker use `event: live-patch` (`stream-op->sse-bytes-ex`); two-argument `stream-op->sse-bytes` and all other frames keep `event: mvc-op`. The `attrs` action (`StreamSetAttrs`) is valid only on `lv:` channels and is never fanned out by a default broker.
 
 ### AlienLive: Server-Driven Reactive Views (`deflive`, `mvc.live`)
 
-AlienLive keeps a view's authoritative state on the server, in one session actor per `(uid, sid, mount)`, and sends the browser only minimal keyed patches made of server-rendered `SafeHtml` fragments as `event: live-patch` frames on a private, HMAC-tagged `lv:` channel of the live-ns broker above. It adds no bundler, no client framework and no new long-lived HTTP path. The complete, self-testing example is [`examples/mvc/alienmvc_live.aln`](../examples/mvc/alienmvc_live.aln):
+AlienLive keeps a view's authoritative state on the server in one session actor per `(uid, sid, mount)`. It sends the browser only minimal keyed patches of server-rendered `SafeHtml` fragments as `event: live-patch` frames on a private, HMAC-tagged `lv:` channel, adding no bundler, client framework, or new long-lived HTTP path.
+
+Run the complete self-testing example [`examples/mvc/alienmvc_live.aln`](../examples/mvc/alienmvc_live.aln):
 
 ```bash
 build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_live.aln --run main
@@ -414,7 +432,8 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_
 # 42
 ```
 
-- **The view** (from the example): `:handle` and `:render` are pure; `:commit` is the single atomic side effect (one repository write batch), run only after the candidate render was validated and diffed. `deflive` generates the closed event ADT (`TodoLiveAdd`, `TodoLiveToggle`, `TodoLiveRemove`), the literal schema, a static decoder and `TodoLiveCtrl` with the `mount`, `event`, `render` and `grant` actions.
+- **The view (from the example):** `:handle` and `:render` are pure; `:commit` is the single atomic side effect (one repository write batch), run only after the candidate render is validated and diffed.
+  - `deflive` generates the closed event ADT (`TodoLiveAdd`, `TodoLiveToggle`, `TodoLiveRemove`), the literal schema, a static decoder, and `TodoLiveCtrl` with `mount`, `event`, `render`, and `grant` actions.
 
 ```lisp
 (live/deflive TodoLive
@@ -434,7 +453,8 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_
   (:render todo-render))
 ```
 
-- **The route clause**: `(:live "/seg" Name [:as helper])` inside `defroutes` (one literal segment) expands under the enclosing `:scope` to four `'session` rows: `GET <scope>/seg` (mount) and the JSON endpoints `POST <scope>/_live/<mount>/event`, `GET <scope>/_live/<mount>/render` and `POST <scope>/_live/<mount>/grant`. The mount id is the lowercase view name with `-` mapped to `_` (`todolive`); two clauses with one mount id, or a clause inside a non-`'session` scope such as `:auth :bearer`, are compile-time errors. A scope's `:prefix` only renames the helpers (`todo-path`, `todo-live-event-path`, ...).
+- **The route clause:** `(:live "/seg" Name [:as helper])` inside `defroutes` (one literal segment) expands under the enclosing `:scope` to four `'session` rows: `GET <scope>/seg` (mount) plus JSON endpoints `POST <scope>/_live/<mount>/event`, `GET <scope>/_live/<mount>/render`, and `POST <scope>/_live/<mount>/grant`.
+  - The mount id is the lowercase view name with `-` mapped to `_` (`todolive`). Duplicate mount ids or clauses inside non-`'session` scopes (such as `:auth :bearer`) fail at compile time; `:prefix` renames only the route helpers (`todo-path`, `todo-live-event-path`, etc.).
 
 ```lisp
 (rt/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
@@ -444,12 +464,25 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_
     (:live "/todo" TodoLive :as todo)))
 ```
 
-- **Clauses**: `(:deps (d T))` is the single controller dependency (default `((s app/MvcServices))`); `(:services f)` and `(:registry f)` are static accessors on it; `(:before f ...)` clauses are forwarded verbatim to `defcontroller`; `(:guard g a ...)` calls `(g (a d) ... svc ctx)` before every action and a halt **fences the mount first** (its response is sent only after the session retired quiescently, `503` with `Retry-After: 1` otherwise); `(:tenant f)` returns `(? str)` and `nil` fences the mount and answers `403`. Event fields are `(str N)` with `1 <= N <= 1024`, `(i64 lo hi)` within `+-(2^53 - 1)`, `bool` and `(enum "a" ...)`; at most 32 actions and 8 fields each. Each clause appears at most once except `:before`, and an unknown clause is refused at expansion. A raise in `:handle`, `:size`, `:render` or `:commit` answers `500` and retires the session (queued calls `404`, record tombstoned, `LrGone`).
-- **The grammar**: every tree is checked by `mvc.live_core/live-snapshot` against one closed HTML grammar shared with the browser: body tags, parent and child tags (`tr` only under table sections, `li` only under lists, explicit `tbody`, no `<table><tr>`), the HTML Standard's `p`-closing tags refused below an open `p` or heading even through phrasing elements, no nested `a`, `button` or `form`, `u-` names only on form controls, `for` only on `label`, `href` only on `a` and `src` only on `img`, no raw `data-lv-*`, `on*`, `style` or URL attributes elsewhere, and framework `u-lv-` ids only on regions and slots. Apps write `for "u-..."` themselves; the builder prefixes `id` and `name`.
-- **Events**: the browser sends `_lv_inst`, `_lv_aid`, `_lv_seq` and `_lv_a` with the fields; the controller checks the schema before any actor runs (`400`, `422`), the registry applies the per-session GCRA (`429`), and the session checks the incarnation (`404`), a 16-entry action-id replay cache (the original `200`) and `_lv_seq = ev + 1` (`409 {"ev":E}`). A retried action keeps its serialized body, so a lost reply never commits twice.
-- **Boot on the H1 socket host**: only `mvc-serve-routes` (and `mvc-serve*`) serves `GET /mvc/stream`, so AlienLive apps boot through `live/live-serve-routes cfg routes live-cfg dispatch`: it spawns a 1-slot `BootCell`, starts the host (routed requests answer `503` until `BootReady`), enables live-ns on the returned broker, starts the registry and confirms `BootReady`. `MvcAppCfg :streams` must be `(live/live-stream-cfg key ...)` (its pure `authz` recomputes the channel tag for the session) and `:assets` must include `(live/live-assets)` (`/static/alien_live.js`, `/static/alien_live_ev.js`). Derive the 32-byte key from the app secret under the `aw8/live-mac` label. Stop with `live/live-app-stop` (registry drain and stop, `BootStop`, transport drain).
-- **Capacity and retirement**: `live-cfg-default` admits 512 sessions (128 anonymous), 8 per principal and 256 per tenant within 64 MiB (anonymous load at most half of the slots and bytes, so a cookie-less flood cannot block a logged-in tenant). A binding change, a `nil` tenant, a guard halt, `live-registry-revoke-sid!` / `-uid!` (wire `live-revoke-hook` into logout), a drain or a crash retires a session quiescently: its broker record is tombstoned at once, `LsStop` proves no `:commit` runs again, and the registry answers `'fenced` only after every SSE writer acknowledged. Call `live-cfg-check-view` at boot for every view.
-- **Browser assets**: `alien_live.js` (`<= 4,096` bytes) parses fragments only in an inert `<template>` of `document.implementation.createHTMLDocument('')` and clones them through an allowlist walk over the same grammar (zero `eval`, `Function`, `DOMParser` or live `innerHTML`); `alien_live_ev.js` (`<= 2,048` bytes) holds the delegated `click` / `change` / `submit` listeners, field collection (`data-lv-f-*` and `u-` named controls, `u-_csrf` skipped), one event in flight with frozen retry bodies, and the fifth-tab `after=Q` render probe. Apps enforcing Trusted Types allow the policy `alien-live`.
+- **Clauses:**
+  - `(:deps (d T))` sets the single controller dependency (default `((s app/MvcServices))`); `(:services f)` and `(:registry f)` are static accessors; `(:before f ...)` forwards verbatim to `defcontroller`.
+  - `(:guard g a ...)` calls `(g (a d) ... svc ctx)` before every action; a halt **fences the mount first** (sending its response only after quiescent retirement, or `503` with `Retry-After: 1`). `(:tenant f)` returns `(? str)` and `nil` fences the mount and answers `403`.
+  - Event fields support `(str N)` (`1 <= N <= 1024`), `(i64 lo hi)` (within `+-(2^53 - 1)`), `bool`, and `(enum "a" ...)`, up to 32 actions and 8 fields each.
+  - Each clause appears at most once (except `:before`), unknown clauses fail at expansion, and raises in `:handle`, `:size`, `:render`, or `:commit` return `500` and retire the session (queued calls `404`, record tombstoned, `LrGone`).
+- **Closed HTML grammar:**
+  - `mvc.live_core/live-snapshot` checks every tree against one closed HTML grammar shared with the browser: body tags, strict parent/child tags (`tr` only under table sections, `li` only under lists, explicit `tbody`, no bare `<table><tr>`), and HTML Standard `p`-closing tags refused below an open `p` or heading even through phrasing elements.
+  - Disallows nested `a`, `button`, or `form`, restricts `u-` names to form controls, `for` to `label`, `href` to `a`, and `src` to `img`, blocks raw `data-lv-*`, `on*`, `style`, and URL attributes elsewhere, and reserves `u-lv-` ids for regions and slots. Apps write `for "u-..."` explicitly; the builder prefixes `id` and `name`.
+- **Events:** the browser sends `_lv_inst`, `_lv_aid`, `_lv_seq`, and `_lv_a` with the fields.
+  - The controller validates the schema before any actor runs (`400`, `422`), the registry applies per-session GCRA (`429`), and the session checks incarnation (`404`), a 16-entry action-id replay cache (original `200`), and `_lv_seq = ev + 1` (`409 {"ev":E}`). Retried actions preserve their serialized body so lost replies never double-commit.
+- **Boot on the H1 socket host:**
+  - Because only `mvc-serve-routes` (and `mvc-serve*`) serves `GET /mvc/stream`, AlienLive apps boot via `live/live-serve-routes cfg routes live-cfg dispatch`. It spawns a 1-slot `BootCell`, starts the host (`503` until `BootReady`), enables live-ns on the broker, starts the registry, and flips to `BootReady`.
+  - Set `MvcAppCfg :streams` to `(live/live-stream-cfg key ...)` (deriving the 32-byte key from the app secret under label `aw8/live-mac`) and include `(live/live-assets)` (`/static/alien_live.js`, `/static/alien_live_ev.js`) in `:assets`. Stop with `live/live-app-stop`.
+- **Capacity and retirement:**
+  - `live-cfg-default` admits 512 sessions (128 anonymous), 8 per principal, and 256 per tenant within 64 MiB (capping anonymous sessions at half of slots and bytes so cookie-less floods cannot starve logged-in tenants).
+  - Binding changes, `nil` tenants, guard halts, `live-registry-revoke-sid!` / `-uid!` (wire `live-revoke-hook` into logout), drains, and crashes retire sessions quiescently: broker records tombstone immediately, `LsStop` guarantees no further `:commit`, and `'fenced` returns only after every SSE writer acknowledges. Call `live-cfg-check-view` at boot for every view.
+- **Browser assets:**
+  - `alien_live.js` (`<= 4,096` bytes) parses fragments inside an inert `<template>` of `document.implementation.createHTMLDocument('')` and clones via an allowlist walk over the shared grammar (zero `eval`, `Function`, `DOMParser`, or live `innerHTML`). Apps enforcing Trusted Types allow policy `alien-live`.
+  - `alien_live_ev.js` (`<= 2,048` bytes) wires delegated `click` / `change` / `submit` listeners, field collection (`data-lv-f-*` and `u-` controls, skipping `u-_csrf`), single in-flight events with frozen retry bodies, and the fifth-tab `after=Q` render probe.
 
 ---
 
@@ -634,8 +667,13 @@ Universal AlienMVC scales progressively without adding dependencies or boilerpla
 
 - **[`mvc.test_pure`](../lib/mvc/test_pure.aln)** (`--caps none --strict-types`): socket-free `MvcTestClient` with deterministic `MvcEntropy`, cookie jar, auto-CSRF extraction, and clock travel (`test-with-clock`) for fast unit testing of routes, auth, CSRF, validation, and redirects.
 - **[`mvc.test_acr`](../lib/mvc/test_acr.aln)** (`--acr --strict-types`): `MvcAcrTestEnv` + loopback `MvcHttpClient` over `DurableMemory` with fault-injection helpers (`test-inject-fence!`, `test-revoke-sid!`).
-- **AlienLive suites**: [`tests/mvc/mvc_w8_live_pure_test.aln`](../tests/mvc/mvc_w8_live_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, `--gc-size 65536`: grammar, grammar equality with `alien_live.js`, tree limits, the keyed diff under a DOM-equivalence oracle, schema and admission, channels, router rows) and [`tests/mvc/mvc_w8_live_acr_test.aln`](../tests/mvc/mvc_w8_live_acr_test.aln) (`--acr`, `-O2`, `-O1`: the H1 `BootCell` probe with a real `live-patch` frame, a 64-op batch, guard and tenant fences, lost acknowledgements and probe re-arm through a lossy lane, registry caps, joined fences, credits, GCRA, revocation, drain and an attach flood against `stream-revoke`); [`tests/web/w8_browser_test.aln`](../tests/web/w8_browser_test.aln) prints `[SKIP] w8_browser_test: headless browser not found` unless a headless browser is on `PATH`.
-- **Wave 8 capstone**: [`tests/mvc/mvc_w8_integrated_test.aln`](../tests/mvc/mvc_w8_integrated_test.aln) (`--acr --strict-types`, `-O2`, `-O1`) boots AlienLive, `mvc.auth_flows` and a `defadmin` console in one H1 process behind an app `BootCell`, with the `on-revoke` hook calling `live-revoke-hook` on the registry. Over real loopback HTTP and SSE, a logout and an operator's `af/auth-set-role!` each close an open `GET /mvc/stream` live (`mvc-revoked`, then EOF) and the old cookie is refused. The `(:step-up af/auth-step-up-pins-a2 appdeps-auth)` console refuses an edit with `403` until a passkey step-up mints a `stepup-ok` marker, then commits it with one audit row, and fails closed again after logout. The shutdown leaves no actor alive and no socket open.
+- **AlienLive suites**:
+  - [`tests/mvc/mvc_w8_live_pure_test.aln`](../tests/mvc/mvc_w8_live_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, `--gc-size 65536`): checks grammar, parity with `alien_live.js`, tree limits, keyed diff under a DOM-equivalence oracle, schema/admission, channels, and router rows.
+  - [`tests/mvc/mvc_w8_live_acr_test.aln`](../tests/mvc/mvc_w8_live_acr_test.aln) (`--acr`, `-O2`, `-O1`): checks the H1 `BootCell` probe with live `live-patch` frames, 64-op batches, guard/tenant fences, lossy-lane probe re-arm, registry caps, credits, GCRA, revocation, drain, and attach floods against `stream-revoke`.
+  - [`tests/web/w8_browser_test.aln`](../tests/web/w8_browser_test.aln): runs browser-side checks (prints `[SKIP] w8_browser_test: headless browser not found` unless a headless browser is on `PATH`).
+- **Integrated full-stack suite**: [`tests/mvc/mvc_w8_integrated_test.aln`](../tests/mvc/mvc_w8_integrated_test.aln) (`--acr --strict-types`, `-O2`, `-O1`) boots AlienLive, `mvc.auth_flows`, and a `defadmin` console in one H1 process behind an app `BootCell`, with `on-revoke` calling `live-revoke-hook`.
+  - Over live loopback HTTP and SSE, logout and `af/auth-set-role!` each close an open `GET /mvc/stream` (`mvc-revoked`, then EOF) and reject the old cookie.
+  - The `(:step-up af/auth-step-up-pins-a2 appdeps-auth)` console refuses edits with `403` until passkey step-up mints a `stepup-ok` marker, commits with one audit row, fails closed again after logout, and shuts down with zero lingering actors or sockets.
 
 ```lisp
 ;; Zero-socket pure controller + CSRF + session test using mvc.test_pure:
@@ -709,28 +747,36 @@ Before deploying an AlienMVC binary to production, verify every item below:
 
 ---
 
-## 12. Wave 6.5 Production Wiring & SaaS Showcase
+## 12. Production Wiring & SaaS Showcase
 
-Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr`) and cooperative OS signal handling (`acr_net/acr-signal-arm` / `acr-signal-wait`) across the live AlienWeb and AlienMVC stack, and adds declarative production composition in [`lib/mvc/prod.aln`](../lib/mvc/prod.aln):
+AlienWeb and AlienMVC connect kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr`) and cooperative OS signal handling (`acr_net/acr-signal-arm` / `acr-signal-wait`) across the live stack, with declarative production composition in [`lib/mvc/prod.aln`](../lib/mvc/prod.aln):
 
-- **Real kernel `WebReq.peer-addr` on live TCP & TLS**: [`web.server`](../lib/web/server.aln) (H1) and [`web.tls_split`](../lib/web/tls_split.aln) (TLS 1.3 ALPN H1 and H2) query `acr-tcp-peer-addr` once per accepted socket with zero per-request syscall overhead, unlocking real live `proxy-extract-client` trusted CIDR chains, `MetricsAuthLoopbackOnly` / `MetricsAuthCidrs` on `/metrics`, and kernel-verified loopback checks on `/mvc/_dev`. (`web.h3_server` keeps `peer-addr = ""` fail-closed until `acr_h3` exposes QUIC peer addresses.)
-- **Cooperative `SIGTERM` / `SIGINT` graceful drain**: [`mvc.app_unified`](../lib/mvc/app_unified.aln) (`mvc-serve-unified-signals`, `mvc-unified-await-stop`) and [`mvc.prod`](../lib/mvc/prod.aln) (`enable-os-signals = t` by default) arm process-wide `SIGINT`/`SIGTERM` handlers, coexist cleanly with `ShutdownFlagFile`, trigger single-owner two-phase drain on signal delivery, and preserve the exact terminal `ShutdownOutcome` (`ShutdownGraceful` vs `ShutdownDeadlineExpired`) for all concurrent and late callers.
-- **One-config production composition (`mvc.prod`)**: `MvcProdCfg` and `mvc-serve-prod` / `mvc-serve-prod-ext` (plus Wave 7 `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex` for `MvcExtOpts`, and `mvc-serve-prod-wrapped`, whose action closes over a context its `boot` hook builds on the booted runtime before any listener exists) wire unified TLS 1.3 (ALPN `h2` + `http/1.1`), OS signal drain, `/metrics`, `/mvc/_dev`, W3C `traceparent` tracing, verified blob storage (`mvc.storage`), transactional outbox mail (`mvc.mail`), and signed outbound webhook breaker pools (`web.webhook`) without bloating minimal `mvc.app`.
-- **Production project scaffolder (`alien-mvc new <name> --prod`)**: generates a self-contained Wave 6.5 production project pre-wired with `mvc.prod`, TLS 1.3, loopback `/metrics`, storage, mail preview, webhook breaker pool, OS signal drain, and a built-in `--self-test`.
-- **Flagship multi-tenant SaaS showcase (all Wave 1-7 batteries)**: [`examples/mvc/alienmvc_saas.aln`](../examples/mvc/alienmvc_saas.aln) is AlienMVC's end-to-end production reference application exercising `Workspace` (`:secret t` webhook key), `Doc` (`:etag-col` + `:pinned-update t`), and `Attachment` (`:secret t` generation ID) on `DurableTier2Sync`, auto-escaped SSR + live SSE `/mvc/stream`, sessions + CSRF + Bearer JWT, real kernel `peer-addr`, verified multipart blob upload and download, transactional outbox email, signed webhooks, loopback `/metrics`, live `SIGTERM` graceful shutdown, and every Wave 7 battery:
-  - **BREACH-safe compression & bomb-capped request decoding**: public catalog `GET /api/v1/plans` classified `CompressPublic` (returns `Content-Encoding: gzip`, `Vary: Accept-Encoding`, strong `ETag`, and `304 Not Modified` on `If-None-Match`), while authenticated HTML `/` (CSRF) and private APIs stay `CompressNever`; `MvcExtOpts.body-decode` decodes compressed JSON requests while rejecting zip bombs with `413`.
-  - **Bounded HTTP response cache & durable `cache_repo` persistence**: `GET /api/v1/plans` (`CacheShared` with canonical path/host keying immune to query-string poisoning, persisted to `DiskDb` table 15 via `mvc.cache_repo` and warm-started across restart) and `GET /api/v1/workspaces/summary` (`CachePerPrincipal`, strictly tenant-isolated).
+- **Real kernel `WebReq.peer-addr` on live TCP & TLS**:
+  - [`web.server`](../lib/web/server.aln) (H1) and [`web.tls_split`](../lib/web/tls_split.aln) (TLS 1.3 ALPN H1 and H2) query `acr-tcp-peer-addr` once per accepted socket with zero per-request syscall overhead.
+  - Unlocks live `proxy-extract-client` trusted CIDR chains, `MetricsAuthLoopbackOnly` / `MetricsAuthCidrs` on `/metrics`, and kernel-verified loopback checks on `/mvc/_dev` (`web.h3_server` keeps `peer-addr = ""` fail-closed until `acr_h3` exposes QUIC peer addresses).
+- **Cooperative `SIGTERM` / `SIGINT` graceful drain**:
+  - [`mvc.app_unified`](../lib/mvc/app_unified.aln) (`mvc-serve-unified-signals`, `mvc-unified-await-stop`) and [`mvc.prod`](../lib/mvc/prod.aln) (`enable-os-signals = t` by default) arm process-wide `SIGINT`/`SIGTERM` handlers alongside `ShutdownFlagFile`.
+  - Triggers single-owner two-phase drain on signal delivery and preserves the exact terminal `ShutdownOutcome` (`ShutdownGraceful` vs `ShutdownDeadlineExpired`) for concurrent and late callers.
+- **One-config production composition (`mvc.prod`)**:
+  - `MvcProdCfg` and `mvc-serve-prod` / `mvc-serve-prod-ext` (plus `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex` for `MvcExtOpts`, and `mvc-serve-prod-wrapped` for post-boot context) keep minimal `mvc.app` lean.
+  - Wires TLS 1.3 (ALPN `h2` + `http/1.1`), OS signal drain, `/metrics`, `/mvc/_dev`, W3C `traceparent` tracing, verified blob storage (`mvc.storage`), transactional outbox mail (`mvc.mail`), and signed outbound webhook breaker pools (`web.webhook`).
+- **Production project scaffolder (`alien-mvc new <name> --prod`)**: generates a self-contained production project pre-wired with `mvc.prod`, TLS 1.3, loopback `/metrics`, storage, mail preview, webhook breaker pool, OS signal drain, and a built-in `--self-test`.
+- **Flagship multi-tenant SaaS showcase**: [`examples/mvc/alienmvc_saas.aln`](../examples/mvc/alienmvc_saas.aln) is AlienMVC's end-to-end production reference app over `Workspace` (`:secret t` webhook key), `Doc` (`:etag-col` + `:pinned-update t`), and `Attachment` (`:secret t` generation ID) on `DurableTier2Sync`.
+  - Exercises auto-escaped SSR + live SSE `/mvc/stream`, sessions + CSRF + Bearer JWT, kernel `peer-addr`, verified multipart blob upload/download, transactional outbox email, signed webhooks, loopback `/metrics`, and `SIGTERM` graceful drain.
+  - **BREACH-safe compression & bomb-capped request decoding**: public catalog `GET /api/v1/plans` uses `CompressPublic` (`Content-Encoding: gzip`, `Vary: Accept-Encoding`, strong `ETag`, `304 Not Modified`), authenticated HTML `/` and private APIs stay `CompressNever`, and `MvcExtOpts.body-decode` rejects zip bombs with `413`.
+  - **Bounded HTTP response cache & durable `cache_repo` persistence**: `GET /api/v1/plans` (`CacheShared`, canonical path/host keying immune to query-string poisoning, persisted to `DiskDb` table 15 via `mvc.cache_repo` and warm-started across restart) and `GET /api/v1/workspaces/summary` (`CachePerPrincipal`, strictly tenant-isolated).
   - **Bounded fixed-K GCRA rate gate**: `mvc.ratelimit` wired into `MvcExtOpts.rate-gate` and enforced across pre-MVC hooks via `mvc-rate-gate-check` (covering `/peer`, `GET /api/v1/plans`, and `POST /api/v1/attachments`), returning `429 Too Many Requests` + `Retry-After` under burst and recovering cleanly after replenishment.
-  - **Optimistic concurrency (`:etag-col` + required `If-Match`)**: `GET /api/v1/docs/:id` emits a strong `ETag`; `PUT /api/v1/docs/:id` requires `If-Match` (`428 Precondition Required` when absent, `412 Precondition Failed` on stale tag, `200 OK` with bumped `ETag` on match via `cond-write-plan` + `doc-update-pinned!`, and `404 Not Found` on cross-tenant access).
-  - **Zero-drift OpenAPI 3.1 spec & TypeScript SDK**: pure `--caps none` shared spec [`examples/mvc/alienmvc_saas_spec.aln`](../examples/mvc/alienmvc_saas_spec.aln) and CLI entry [`examples/mvc/alienmvc_saas_api.aln`](../examples/mvc/alienmvc_saas_api.aln), checked-in OpenAPI 3.1 spec [`examples/mvc/alienmvc_saas_openapi.json`](../examples/mvc/alienmvc_saas_openapi.json), generated TypeScript client [`examples/mvc/alienmvc_saas_client.ts`](../examples/mvc/alienmvc_saas_client.ts) (typing required `if-match` on `PUT /api/v1/docs/{id}` with zero `:secret` columns leaked), and loopback-gated `GET /openapi.json` (`ApiServeDevLoopback`, byte-identical to the checked-in spec):
+  - **Optimistic concurrency (`:etag-col` + required `If-Match`)**: `GET /api/v1/docs/:id` emits a strong `ETag`; `PUT /api/v1/docs/:id` requires `If-Match` (`428` when absent, `412` on stale tag, `200 OK` with bumped `ETag` via `cond-write-plan` + `doc-update-pinned!`, and `404` on cross-tenant access).
+  - **Zero-drift OpenAPI 3.1 spec & TypeScript SDK**: pure `--caps none` spec [`alienmvc_saas_spec.aln`](../examples/mvc/alienmvc_saas_spec.aln) and CLI entry [`alienmvc_saas_api.aln`](../examples/mvc/alienmvc_saas_api.aln).
+    - Matches checked-in [`alienmvc_saas_openapi.json`](../examples/mvc/alienmvc_saas_openapi.json) and [`alienmvc_saas_client.ts`](../examples/mvc/alienmvc_saas_client.ts), typing required `if-match` on `PUT /api/v1/docs/{id}` with zero `:secret` columns leaked, and serves loopback `GET /openapi.json` (`ApiServeDevLoopback`).
 
 ```bash
-# Scaffold and run a Wave 6.5 production project:
+# Scaffold and run a production project:
 ./build/alien-mvc new myprod --prod --dir /tmp
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file /tmp/myprod/app.aln --out-elf /tmp/myprod/app
 /tmp/myprod/app -- --self-test
 
-# Compile and run the flagship multi-tenant SaaS showcase self-test (Waves 1-7):
+# Compile and run the flagship multi-tenant SaaS showcase self-test:
 ./build/alien --acr --strict-types -O2 --lib-dir lib \
   --file examples/mvc/alienmvc_saas.aln --out-elf /tmp/alienmvc-saas
 /tmp/alienmvc-saas -- --self-test
@@ -745,9 +791,9 @@ Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr
 
 ---
 
-## 12.5 Wave 7 Extension Seam, Transactional Preconditions & Durable Cache Persistence
+## 12.5 Extension Seam, Transactional Preconditions & Durable Cache Persistence
 
-Wave 7 integrates production compression, caching, conditional writes, and bounded rate limiting into AlienMVC as strictly opt-in extensions while leaving existing `defapp` apps without `:ext` unchanged (see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)):
+AlienMVC integrates production compression, caching, conditional writes, and bounded rate limiting as strictly opt-in extensions while leaving `defapp` apps without `:ext` untouched (see [the extension design](ALIEN-WEB-WAVE7-DESIGN.md)):
 
 - **MVC Extension Seam (`mvc.ext_core`, `mvc.app`, `mvc.app_unified`, `mvc.prod`):**
   - `MvcExtOpts` (`rate-gate`, `body-decode`, `resp-filter`, `resp-encode`) attaches via `defapp (:ext <expr>)`, `mvc-serve-routes-ex`, `mvc-runtime-boot-no-listeners-ex`, `mvc-serve-unified-ex`, or `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex`.
@@ -763,18 +809,20 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
   - All MVC sequence allocators fail closed with `DbErrRange` (`RepoErrValidation`) at `DB-I61-MAX` instead of wrapping.
 - **Durable Shard-Scoped Cache Persistence (`mvc.cache_repo`):**
   - `cache-repo-table-meta` defines the binary-safe `DbBytes` table (`_cache_ckey` unique hash index, `_cache_stns` ordered shard-scoped namespace index, `table-id >= 10`).
-  - `cache-repo-start` acquires an exclusive Writer table lease (`repo-table-lease`), verifies effective `DurableTier2Sync` and exact schema/indexes via `repo-table-info`, scans the full `[DB-I61-MIN, DB-I61-MAX]` domain in 3-row pages (deleting malformed, oversized, and expired rows on disk in bounded solo batches while streaming live pages directly into shards), repairs mismatched canonical `stns`, raises `_mvc_seq` via `repo-table-seq-floor`, runs sequential per-shard writer startup handshakes, flushes in `<= 16 MiB` staged WAL `repo-write-batch-solo` transactions, and drops buffered puts unconditionally on purge.
-  - Warm-start reclaims expired rows on disk, and operators should use `cache-purge!` or bounded key spaces for long-running persistent caches. Always call `cache-repo-stop` after `cache-stop` to confirm writer exits and release the Writer table lease.
+  - `cache-repo-start` acquires an exclusive Writer table lease (`repo-table-lease`), verifies `DurableTier2Sync` and exact schema/indexes via `repo-table-info`, and scans `[DB-I61-MIN, DB-I61-MAX]` in 3-row pages (deleting malformed, oversized, and expired rows in bounded solo batches while streaming live pages into shards).
+  - It repairs mismatched canonical `stns`, raises `_mvc_seq` via `repo-table-seq-floor`, runs sequential per-shard writer startup handshakes, flushes in `<= 16 MiB` staged WAL `repo-write-batch-solo` transactions, and drops buffered puts unconditionally on purge.
+  - Warm-start reclaims expired rows on disk; use `cache-purge!` or bounded key spaces for long-running persistent caches, and always call `cache-repo-stop` after `cache-stop` to confirm writer exits and release the Writer table lease.
+- **RFC 9110 `HEAD` framing:**
+  - `private-response` converts `HEAD` bodies via `wt/resp-head-body` into `RespHeadLen` (exact `GET` byte count for bytes and HTML, `0` for empty, `-1` omitting `Content-Length` for deferred table pages), so every transport frames MVC `HEAD` per RFC 9110 §8.6 without bogus `Content-Length: 0`.
+  - An uncertified bodyless `HEAD` gets no generated `ETag`, no `Content-Encoding`, and `200` on conditional requests, while a `head-certified` route keeps its handler `ETag` (verified in [`tests/mvc/mvc_w75_range_head_test.aln`](../tests/mvc/mvc_w75_range_head_test.aln) alongside `storage-download-range!`).
 
-- **Wave 7.5 `HEAD` framing:** `private-response` no longer empties a `HEAD` body to `RespEmpty`. It converts the body with `wt/resp-head-body` into `RespHeadLen`: the exact `GET` byte count for bytes and HTML (`0` for an empty body), and `-1` (no `Content-Length`) for a deferred table page. Every transport now frames an MVC `HEAD` per RFC 9110 §8.6 and never sends a bogus `Content-Length: 0`. The Wave 7 rules are unchanged: an uncertified bodyless `HEAD` still gets no generated `ETag`, no `Content-Encoding` and `200` on conditional requests, and a `head-certified` route still keeps its handler `ETag`. [`tests/mvc/mvc_w75_range_head_test.aln`](../tests/mvc/mvc_w75_range_head_test.aln) covers the live framing, the Wave 7 parity and every `storage-download-range!` case.
+## 12.6 Turnkey SaaS Auth Flows (`mvc.auth_*`)
 
-## 12.6 Wave 8 Turnkey SaaS Auth Flows (`mvc.auth_*`)
-
-Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC social login as strictly opt-in modules (see [the Wave 8 design](ALIEN-WEB-WAVE8-DESIGN.md#5-pillar-2-track-d-wave-8b-turnkey-saas-auth-flows-and-admin-console), §5). Apps that do not import them are unchanged, and no shared file was edited.
+AlienMVC provides passkeys, TOTP MFA with recovery codes, and OIDC social login as strictly opt-in modules (see [the auth and admin design](ALIEN-WEB-WAVE8-DESIGN.md#5-pillar-2-track-d-wave-8b-turnkey-saas-auth-flows-and-admin-console), §5). Apps that do not import them pay zero overhead.
 
 - **Modules:**
   - [`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln) (pure, wasm32): the closed CTAP2 CBOR subset reader (majors 0..5, `false`/`true`/`null`, shortest heads, `+-2^53`, depth `<= 4`, `<= 64` items per container, `<= 256` per document).
-  - [`mvc.auth_core`](../lib/mvc/auth_core.aln) (pure, wasm32): the key schedule (six HKDF subkeys, all-zero and short keys refused), the `AW8E` AES-256-GCM-SIV envelope with a `[current, prev]` key window, challenge slots and binding tags, WebAuthn registration and assertion verification (ES256, EdDSA) and the single assurance table `auth-transition` with `pair-ok`.
+  - [`mvc.auth_core`](../lib/mvc/auth_core.aln) (pure, wasm32): key schedule (six HKDF subkeys; all-zero and short keys refused), `AW8E` AES-256-GCM-SIV envelope with a `[current, prev]` key window, challenge slots and binding tags, WebAuthn registration/assertion checks (ES256, EdDSA), and the `auth-transition` assurance table with `pair-ok`.
   - [`mvc.auth_mfa_core`](../lib/mvc/auth_mfa_core.aln) (pure, wasm32): RFC 6238 SHA-256 TOTP with the per-step replay rule, the rolling-origin GCRA lockout, recovery codes, the auth table layouts and the batch planner (exact counter shards, old-sid-pinned rotation, standalone revocation).
   - [`mvc.auth_oidc`](../lib/mvc/auth_oidc.aln) (pure, wasm32): provider validation, the sealed v3 flow blob, PKCE S256 start and callback checks over `web.oidc`, client authentication and the linking table.
   - [`mvc.auth_session`](../lib/mvc/auth_session.aln) (`--acr`): Writer-snapshot reads, challenges, the sid fence, rotation and revocation batches, the privilege-change barrier, the begin-admission actor, the maintenance actor and the single-flight JWKS cache.
@@ -784,21 +832,28 @@ Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC socia
   - Route the actions in `defroutes` with `(:effects !io !actors !try !fs-ro)`, for example `(:post "/auth/passkey/login/begin" (AuthCtrl passkey-login-begin) :as pk-login-begin :format :json)` and `(:get "/auth/oidc/:provider/callback" (AuthCtrl oidc-callback) :as oidc-callback :format :json)`.
   - Before boot derive `(af/auth-keys acfg)`; after boot call `(af/auth-flows-start acfg keys (app/mvc-app-repo h) (self))`, and in each request dispatch with `(make-appdeps svc (af/auth-rt acfg keys auth-svc))`. Keys live only in `AuthKeys` and the per-request `AuthRt`, never in a message.
   - The test suites below boot exactly this way, on `mvc-boot-local` and on `mvc-serve-prod-wrapped`.
-- **Hooks are actors:** an effectful closure stored in a configuration struct needs `!dyn` in Alien, so the `on-revoke` hooks and the app's `email-owner` / `create-account` hooks are actor pids speaking the plain-data `AuthRevokeMsg` and `AuthAppMsg` protocols (`af/auth-cfg-add-revoke-hook`, `af/auth-cfg-with-hooks`). `(af/auth-hook-start (lambda (uid sid ep) (live/live-revoke-hook reg uid sid ep)) (self))` wraps a call-site lambda (here AlienLive's revocation) in such an actor without `!dyn`. `login-tenant` stays a pure function wrapped in `AuthTenantHook`.
+- **Hooks are actors:**
+  - Effectful closures in config structs would require `!dyn`, so `on-revoke`, `email-owner`, and `create-account` hooks are actor pids speaking plain-data `AuthRevokeMsg` and `AuthAppMsg` protocols (`af/auth-cfg-add-revoke-hook`, `af/auth-cfg-with-hooks`).
+  - Wrap a call-site lambda (such as AlienLive's revocation) with `(af/auth-hook-start (lambda (uid sid ep) (live/live-revoke-hook reg uid sid ep)) (self))`; `login-tenant` remains a pure function wrapped in `AuthTenantHook`.
 - **Security properties:**
-  - Every challenge is single use per incarnation: the finish recomputes the binding tag with `ct-eq` and deletes exactly the row it read (`st-consume-obs`, no re-read) under a pinned `(row-ver, bind-tag)` precondition, so a superseded incarnation can never consume or delete its replacement.
+  - Every challenge is single use per incarnation: the finish recomputes the binding tag with `ct-eq` and deletes exactly the row it read (`st-consume-obs`, no re-read) under a pinned `(row-ver, bind-tag)` precondition, so a replaced incarnation can never consume or delete its successor.
   - Every rotation (login completion, step-up, signup, privilege change) is one batch that pins the old sid's `auth_session` slot non-revoked, revokes it and establishes the new sid; a logout that committed first makes it answer `401`, also for a slotless anonymous sid.
   - A TOTP or recovery attempt commits its GCRA charge before evaluation, so parallel guesses evaluate at most the burst of 5; a code is accepted once per step. A success write that loses its CAS to another guess re-checks the attempt's fence and retries once without any refund.
-  - Every privilege change repairs an earlier dirty generation before it reads the user row, commits its factor change (including an unsuspend's credential write) inside the pinned Batch A, and returns fresh recovery codes only once Batch A committed them. `enroll-only` is cleared only when `factor-count` becomes positive, and the guard admits exactly the six enrollment, session and logout routes.
+  - Every privilege change repairs an earlier dirty generation before reading the user row, commits its factor change (including an unsuspend's credential write) inside the pinned Batch A, and returns fresh recovery codes only after Batch A commits.
+  - `enroll-only` clears only when `factor-count` becomes positive, and the guard admits exactly the six enrollment, session, and logout routes.
   - OIDC is never a step-up factor; an unverified or non-authoritative email never links; the dedicated client follows no redirect (`max-redirects = 0`, 10 s, 64 KiB).
   - Sensitive batches carry `OpAssertNotExpired` on the step-up marker, so the Writer refuses a batch whose marker expired while it waited.
-- **Tests:** [`mvc_w8_cbor_pure_test`](../tests/mvc/mvc_w8_cbor_pure_test.aln) and [`mvc_w8_auth_pure_test`](../tests/mvc/mvc_w8_auth_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, GC64K), [`mvc_w8_auth_acr_test`](../tests/mvc/mvc_w8_auth_acr_test.aln) and [`mvc_w8_oidc_acr_test`](../tests/mvc/mvc_w8_oidc_acr_test.aln) (`--acr --strict-types`, `-O2`, `-O1`; the OIDC suite runs a loopback IdP and needs `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`), all wired into `make test-mvc`.
+- **Tests:**
+  - Pure (`--caps none --strict-types`, `-O2`, `-O1`, GC64K): [`mvc_w8_cbor_pure_test`](../tests/mvc/mvc_w8_cbor_pure_test.aln), [`mvc_w8_auth_pure_test`](../tests/mvc/mvc_w8_auth_pure_test.aln).
+  - Live ACR (`--acr --strict-types`, `-O2`, `-O1`): [`mvc_w8_auth_acr_test`](../tests/mvc/mvc_w8_auth_acr_test.aln), [`mvc_w8_oidc_acr_test`](../tests/mvc/mvc_w8_oidc_acr_test.aln) (loopback IdP needs `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`); all wired into `make test-mvc`.
 
 ---
 
-## 12.7 Wave 8 Auto-Generated Admin Console (`mvc.admin`)
+## 12.7 Auto-Generated Admin Console (`mvc.admin`)
 
-`defadmin` turns `defschema` tables into an operator-only console (design: [Wave 8 §5.9](ALIEN-WEB-WAVE8-DESIGN.md#59-part-d2-auto-generated-defmodel-admin-console)). The pure core [`mvc.admin_core`](../lib/mvc/admin_core.aln) (`--caps none --strict-types`, also `--target wasm32`) owns the registry, projection, field allowlist, fixed texts, write planning and keyset cursors; the `--acr` shell [`mvc.admin`](../lib/mvc/admin.aln) owns the macro, the generated controller and the repository calls.
+`defadmin` turns `defschema` tables into an operator-only console (design: [Admin Console §5.9](ALIEN-WEB-WAVE8-DESIGN.md#59-part-d2-auto-generated-defmodel-admin-console)).
+
+The pure core [`mvc.admin_core`](../lib/mvc/admin_core.aln) (`--caps none --strict-types`, also `--target wasm32`) owns the registry, projection, field allowlist, fixed texts, write planning, and keyset cursors. The `--acr` shell [`mvc.admin`](../lib/mvc/admin.aln) owns the macro, generated controller, and repository calls.
 
 ```lisp
 ;; From tests/mvc/mvc_w8_admin_acr_test.aln (AppDeps carries the services and the step-up marker table id).
@@ -834,13 +889,15 @@ Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC socia
   - `(:deps (d T))` is the single `defcontroller` dependency (default `((s app/MvcServices))`); any other type needs `(:services accessor)`.
   - `(:before f ...)` filters are forwarded verbatim to `defcontroller`.
   - `(:guard g a ...)` runs `(g (a d) ... svc ctx)` and `(:step-up g a ...)` runs `(g (a d) ... svc ctx)` on mutations, with zero or more static accessors; a `:guard` halt is made `private, no-store`.
-  - `(:step-up ...)` is mandatory when any table declares `:edit`; omitting it fails at expansion time. A Track D app passes `af/auth-step-up-pins-a2`; a standalone app passes its own callback or the explicit opt-out `(:step-up :none)`. Read-only consoles may omit it.
+  - `(:step-up ...)` is mandatory when any table declares `:edit`; omitting it fails at expansion time. An app using `mvc.auth_flows` passes `af/auth-step-up-pins-a2`; a standalone app passes its own callback or the explicit opt-out `(:step-up :none)`. Read-only consoles may omit it.
   - `(:scope f)` (alias `(:tenant f)`) is a pure `(fn (mvc/MvcCtx) adm/TenantScope)`: `TenantOnly id` (`id >= 1`), `TenantGlobal`, or `TenantNone` (`403`). It is required when any table declares `:tenant-col`.
   - `(:role r)` (default `operator`), `(:audit-table-id N)` (`N >= 10`, required) and `(:base "/admin")`.
   - `(:table N ...)` names a `defschema` table with `(:list ...)`, `(:search ...)`, `(:edit ...)` and exactly one of `(:tenant-col c)` and `(:global)`.
   - Every single-valued clause (`:deps`, `:services`, `:role`, `:scope` or `:tenant`, `:audit-table-id`, `:base`) takes exactly one value, and a repeated `(:table N ...)` or a column repeated inside one table clause fails at expansion time, so an empty `(:scope)` cannot make every operator `TenantGlobal`.
 - **Generated names:** the controller `N` (actions `index`, `list`, `show`, `edit`, `update`, `destroy`, `audit`), `N-registry`, `N-boot-check`, `N-audit-table-id`, `N-audit-schema`, `N-audit-meta`, `N-audit-migration`, and `N-compress-routes` (every admin path classified `CompressNever`).
-- **Boot:** install the audit table (`N-audit-migration` plus `N-audit-meta` in `MvcAppCfg.tables`), register every admin table's `TableMeta` (so unique columns are enforced), then call `N-boot-check` on the booted repository before admitting traffic. It compares each live `repo-table-info` schema, index and enforced unique index with the static registry and fails closed. The admin needs no post-boot value in its action, so it runs on `mvc-boot-local`, `mvc-serve-unified-wrapped` and `mvc-serve-prod-wrapped`.
+- **Boot:**
+  - Install the audit table (`N-audit-migration` plus `N-audit-meta` in `MvcAppCfg.tables`), register every admin table's `TableMeta` (for unique enforcement), and call `N-boot-check` on the booted repository before serving traffic.
+  - `N-boot-check` compares each live `repo-table-info` schema, index, and enforced unique index against the static registry and fails closed. Because the admin needs no post-boot value in its action, it runs on `mvc-boot-local`, `mvc-serve-unified-wrapped`, and `mvc-serve-prod-wrapped`.
 - **Registry rules (fail closed):**
   - `:list`, `:search` and `:edit` name only schema columns that are API fields, and never a `:secret` column, the primary key, `row-ver` or the `:tenant-col`.
   - `:edit` columns are update-permitted, and never unique on a tenant table, neither in `defschema` nor in a live enforced unique index (`N-boot-check` refuses one).
@@ -849,7 +906,7 @@ Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC socia
 - **Requests:**
   - Every route checks, in order: the `:before` filters, the `:guard`, an epoch-checked operator session with the `:role` on a `'session` route, the scope, the step-up (mutations; a refusal is `403` before the pk is parsed or any row is read), and row existence in scope (`404`, before any precondition).
   - `update` and `destroy` answer `405` when reached through a safe method (`GET`, `HEAD`, `OPTIONS`), which the framework CSRF check skips, whatever route an app binds them to.
-  - Mutations then require one strong `If-Match` (header, or the `_if_match` field the forms render): `428` when absent, `400` for `*`, several tags, weak or malformed tags and a header that disagrees with the form, `400` for any submitted field outside `:edit` (only `_csrf`, `_method` and `_if_match` are exempt), and `412` for a stale `"<tid>-<pk>-<row-ver>"`, also on a no-op.
+  - Mutations require one strong `If-Match` (header or `_if_match` form field): `428` when absent, `400` for `*`, multiple/weak/malformed tags, header/form mismatch, or extra fields outside `:edit` (only `_csrf`, `_method`, `_if_match` are exempt), and `412` for stale `"<tid>-<pk>-<row-ver>"` (even on a no-op).
   - Validation runs `<n>-changeset-update-only` over the `:edit` columns only (a required secret never blocks an edit) and answers `422` with fixed texts (JSON: the `mvc.changeset` document `{"errors":{"field":[...]}}`, one member per field). An edit that changes nothing answers `200 unchanged` and writes no audit row.
 - **Writes:** one `repo-write-batch-pinned` batch.
   - `pre` holds the operator's epoch and role pins plus the step-up pins; a failure is `403`, never `412`.
@@ -859,7 +916,7 @@ Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC socia
 - **Audit and reads:**
   - Audit summaries list changed column names only (or `delete`).
   - Lists and searches page with the `(value, pk)` keyset read `SubIndexRangeAfter`. Tenant lists walk the tenant index over `[id, id]`, and `GET /admin/_audit` reads only the caller's tenant entries before applying the limit.
-  - Rows are read 4 at a time from the Writer snapshot, every list and show cell is cut to 256 bytes (the edit form carries the full `:edit` values, in a `<textarea>` when a value holds a line break, which a text input would strip on submit), a page holds at most 100 rows or 512 KiB of projected output, and every response carries `Cache-Control: private, no-store`.
+  - Rows are read 4 at a time from the Writer snapshot; list/show cells cap at 256 bytes (the edit form carries full `:edit` values, using `<textarea>` when a value contains line breaks), pages cap at 100 rows or 512 KiB of projected output, and every response carries `Cache-Control: private, no-store`.
 - **Tests:** [`tests/mvc/mvc_w8_admin_pure_test.aln`](../tests/mvc/mvc_w8_admin_pure_test.aln) (`-O2`, `-O1`, `--gc-size 65536`) and [`tests/mvc/mvc_w8_admin_acr_test.aln`](../tests/mvc/mvc_w8_admin_acr_test.aln) (`-O2`, `-O1`), both wired into `make test-mvc`.
 
 ---
@@ -875,21 +932,29 @@ Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC socia
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-6-light.svg"><img src="assets/bench/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
 </p>
 
-Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md), [`results.json`](../bench/web/mvc/results.json), overview SVG [`docs/assets/alienmvc-benchmarks.svg`](assets/alienmvc-benchmarks.svg) auto-generated via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)) combining all **AlienMVC** library and ACR runtime optimizations (SWAR header lowering, compact 39 B single-block ChaCha20 sessions over native AVX2/NEON AEAD, cached `CookieCfg` AAD, lazy BREACH CSRF remask, lazy SID encoding, ChaCha20-expanded 16-turn entropy pools, validated opaque `CspNonce`, fast constant security headers, zero-alloc streaming `packed-rows->json!`, bulk right-spine `OrdTree` append, monotonic PK check, SIMD `bytes-find-html-special`, compiled `DxPlan` API, ACR nursery/old-gen pooling, lock-free `rt_acr_pid_alive`, 255-turn `open-gate` `DrainCoord` batching, and `MAX-CONN-REQS = 65535`):
+Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md), [`results.json`](../bench/web/mvc/results.json), overview SVG [`docs/assets/alienmvc-benchmarks.svg`](assets/alienmvc-benchmarks.svg) via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)):
 
+- **Key runtime & library optimizations**:
+  - SWAR header lowering, compact 39 B single-block ChaCha20 sessions over native AVX2/NEON AEAD, cached `CookieCfg` AAD, lazy BREACH CSRF remask, lazy SID encoding, and ChaCha20-expanded 16-turn entropy pools.
+  - Validated opaque `CspNonce`, fast constant security headers, zero-alloc streaming `packed-rows->json!`, bulk right-spine `OrdTree` append, monotonic PK check, SIMD `bytes-find-html-special`, and compiled `DxPlan` API.
+  - ACR nursery/old-gen pooling, lock-free `rt_acr_pid_alive`, 255-turn `open-gate` `DrainCoord` batching, and `MAX-CONN-REQS = 65535`.
 - **Workload & security**: 50 seeded posts + 100 comments, authenticated session cookies, 3-check Origin/Fetch-Metadata, 64-byte BREACH-masked CSRF, and HS256 Bearer JWT.
-- **Hardware & run protocol**: `W=4` workers pinned to `SERVER_CPUS=97,94,91,89`, `32` clients pinned to `CLIENT_CPUS=88,78,76,75,73,71,70,69`, `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` validated reqs/sample, median (and `[min-max]` spread) of **5 rotated rounds** (`per-metric median across runs`).
+- **Hardware & run protocol**: `W=4` workers (`SERVER_CPUS=97,94,91,89`), `32` clients (`CLIENT_CPUS=88,78,76,75,73,71,70,69`), `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` validated reqs/sample, median of **5 rotated runs**.
 - **Conformance & host**: 12 requests / 28 conformance checks verified on every arm before timing (`AMD EPYC-Genoa Processor`, host 1m load `23.65 -> 18.24`; `18,586,965` validated responses and **`0` reconnects** across all 120 samples).
 
-**Headline results (same-sweep medians; see table for min-max ranges):**
-- **4/4 #1 across every non-Raw stack (and #1 lowest `p99` on M1/M2/M3, #1 non-Raw on M4)**: AlienMVC records **58,107 req/s** on M1 (**#1/6**, **#1 lowest p99 at 927 us [sub-ms]**, **1.71x** Bun at **4.1x** lower RSS & **8.3x** lower p99, **2.99x** Node.js, **5.06x** Python, **5.64x** Raw AlienWeb, **11.64x** Go), **168,911 req/s** on M2 (**#1/6**, **#1 lowest p99 at 397 us**, **1.30x** Bun at **4.7x** lower RSS, **2.57x** Go, **2.92x** Node.js, **4.55x** Raw AlienWeb, **6.35x** Python), **169,490 req/s** on M3 (**#1/6**, **#1 lowest p99 at 433 us**, **1.16x** Go at **2.14x** lower p99, **3.53x** Raw AlienWeb, **5.64x** Bun, **7.29x** Node.js, **11.45x** Python), and **270,828 req/s** on M4 (**#1 non-Raw**, **#1 non-Raw p99 at 276 us**, **2.51x** Bun, **2.65x** Go, **8.05x** Python, **8.64x** Node.js, **0.98x** Raw AlienWeb).
-- **Code size & RSS**: **211 LOC** (**2.5x** smaller than Raw AlienWeb, **2.4x** Go, **1.9x** Bun/Node/Python) and **`22.0-40.0 MB`** peak RSS across all read/validation workloads M1/M2/M4 (`4.1x-8.0x` below Bun and Node.js; `453.9 MB` on M3 committing ~339k MVCC rows per 2s sample vs Raw AlienWeb's `506.7 MB`).
-- **Where other stacks lead**: Go leads lowest M1/M2 read RSS (`17.5 MB`), Bun leads M2 `p50` (`178 us`), and hand-rolled Raw AlienWeb edges out M4 throughput by 2.3% (`277,164` vs `270,828`), M4 `p50`/`p99` (`111`/`255 us`), and M4 RSS (`15.5 MB`).
+**Headline results (same-sweep medians; see breakdown below for min-max ranges):**
+- **M1 SSR Index:** **58,107 req/s** (**1.71x** Bun, **2.99x** Node.js, **5.06x** Python, **5.64x** Raw AlienWeb, **11.64x** Go) with sub-millisecond **927 us** `p99` (**8.3x** lower than Bun).
+- **M2 JSON REST API:** **168,911 req/s** (**1.30x** Bun, **2.57x** Go, **2.92x** Node.js, **4.55x** Raw AlienWeb, **6.35x** Python) with **397 us** `p99`.
+- **M3 Form POST Create:** **169,490 req/s** (**1.16x** Go, **3.53x** Raw AlienWeb, **5.64x** Bun, **7.29x** Node.js, **11.45x** Python) with **433 us** `p99` (**2.14x** lower than Go).
+- **M4 Validation `422` SSR:** **270,828 req/s** (**2.51x** Bun, **2.65x** Go, **8.05x** Python, **8.64x** Node.js, **0.98x** Raw AlienWeb) with **276 us** `p99`.
+- **Code size:** **211 LOC** (**2.5x** smaller than Raw AlienWeb, **2.4x** Go, **1.9x** Bun/Node/Python).
+- **Memory footprint:** **`22.0-40.0 MB`** peak RSS across read/validation workloads M1/M2/M4 (**4.1x-8.0x** lower than Bun and Node.js); `453.9 MB` on M3 committing ~339k MVCC rows per 2 s sample (vs Raw AlienWeb `506.7 MB`).
+- **Where other stacks lead:** Go leads lowest M1/M2 read RSS (`17.5 MB`), Bun leads M2 `p50` (`178 us`), and hand-rolled Raw AlienWeb edges out M4 throughput by 2.3% (`277,164` vs `270,828`), M4 `p50`/`p99` (`111`/`255 us`), and M4 RSS (`15.5 MB`).
 
 <details>
-<summary>Full Multi-User Board MVC benchmark table (6 stacks, median of 5 rounds)</summary>
+<summary>Full Multi-User Board MVC benchmark breakdown (6 stacks, median of 5 runs)</summary>
 
-- ****M1: SSR Index** (req/s, min-max):**
+- **M1: SSR Index** (req/s, min-max):
   - **AlienMVC (`mvc`):** **58,107** (56.3k-60.1k)
   - **Raw AlienWeb (`web`):** 10,297 (9.4k-10.8k)
   - **AlienMVC / Raw:** **5.64x**
@@ -897,7 +962,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 34,051 (29.8k-34.1k)
   - **Node.js v24:** 19,449 (18.1k-20.0k)
   - **Python 3.9 + SQLite:** 11,484 (11.1k-12.1k)
-- ****M2: JSON REST API** (req/s, min-max):**
+- **M2: JSON REST API** (req/s, min-max):
   - **AlienMVC (`mvc`):** **168,911** (148.4k-180.1k)
   - **Raw AlienWeb (`web`):** 37,100 (35.6k-38.9k)
   - **AlienMVC / Raw:** **4.55x**
@@ -905,7 +970,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 130,063 (115.6k-139.7k)
   - **Node.js v24:** 57,875 (56.4k-59.5k)
   - **Python 3.9 + SQLite:** 26,609 (24.0k-28.0k)
-- ****M3: Form POST Create** (req/s, min-max):**
+- **M3: Form POST Create** (req/s, min-max):
   - **AlienMVC (`mvc`):** **169,490** (150.0k-173.8k)
   - **Raw AlienWeb (`web`):** 48,039 (44.2k-52.8k)
   - **AlienMVC / Raw:** **3.53x**
@@ -913,7 +978,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 30,071 (24.7k-31.4k)
   - **Node.js v24:** 23,246 (20.1k-24.6k)
   - **Python 3.9 + SQLite:** 14,798 (13.7k-16.1k)
-- ****M4: Validation `422` SSR** (req/s, min-max):**
+- **M4: Validation `422` SSR** (req/s, min-max):
   - **AlienMVC (`mvc`):** 270,828 (260.6k-272.4k)
   - **Raw AlienWeb (`web`):** **277,164** (264.1k-279.0k)
   - **AlienMVC / Raw:** 0.98x
@@ -921,7 +986,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 107,717 (93.5k-111.8k)
   - **Node.js v24:** 31,336 (29.5k-31.7k)
   - **Python 3.9 + SQLite:** 33,646 (33.2k-35.5k)
-- ****M4 Latency `p50` / `p99`** (us):**
+- **M4 Latency `p50` / `p99`** (us):
   - **AlienMVC (`mvc`):** 114 / 276
   - **Raw AlienWeb (`web`):** **111** / **255**
   - **AlienMVC / Raw:** --
@@ -929,7 +994,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 186 / 3,263
   - **Node.js v24:** 873 / 3,644
   - **Python 3.9 + SQLite:** 892 / 1,999
-- ****Peak RSS M1 / M2 / M4** (`VmHWM`, MB):**
+- **Peak RSS M1 / M2 / M4** (`VmHWM`, MB):
   - **AlienMVC (`mvc`):** 40.0 / 31.0 / 22.0
   - **Raw AlienWeb (`web`):** 45.5 / 36.5 / **15.5**
   - **AlienMVC / Raw:** --
@@ -937,7 +1002,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 163.7 / 144.7 / 148.0
   - **Node.js v24:** 214.6 / 207.2 / 175.4
   - **Python 3.9 + SQLite:** 98.6 / 97.8 / 98.2*
-- ****Peak RSS M3 writes** (`VmHWM`, MB):**
+- **Peak RSS M3 writes** (`VmHWM`, MB):
   - **AlienMVC (`mvc`):** 453.9
   - **Raw AlienWeb (`web`):** 506.7
   - **AlienMVC / Raw:** --
@@ -945,7 +1010,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 328.4
   - **Node.js v24:** 325.6
   - **Python 3.9 + SQLite:** **98.2***
-- ****Matched Bench App LOC** (`wc -l`):**
+- **Matched Bench App LOC** (`wc -l`):
   - **AlienMVC (`mvc`):** **211**
   - **Raw AlienWeb (`web`):** 530
   - **AlienMVC / Raw:** **2.5x smaller**
@@ -953,7 +1018,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **Bun 1.3.11:** 396 (1.9x)
   - **Node.js v24:** 396 (1.9x)
   - **Python 3.9 + SQLite:** 393 (1.9x)
-- ****Cold Compile** (`results.json`):**
+- **Cold Compile** (`results.json`):
   - **AlienMVC (`mvc`):** 21,529 ms
   - **Raw AlienWeb (`web`):** 8,747 ms
   - **AlienMVC / Raw:** --
@@ -968,14 +1033,19 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
 - `*` Python sums 4 worker processes (`VmHWM` is an upper bound due to shared CoW pages).
 - **Per-arm storage & cookies**: AlienMVC and Raw AlienWeb run full MVCC transactions (`db.store`) + ChaCha20-Poly1305 AEAD; Go uses `sync.RWMutex` slices + AES-256-GCM; Bun and Node.js use `worker_threads` + AES-256-GCM; Python uses SQLite WAL (`synchronous=OFF`) + stdlib SHA-256-CTR + HMAC-SHA256.
 - **Response sizes & reuse**: see [`bench/web/mvc/README.md`](../bench/web/mvc/README.md) for exact response body sizes (`20,201 B` M1, `7,134-8,134 B` M2, `625-678 B` M4) and reconnect counts (**`0`** across all 6 arms and all 120 samples).
-- **`SafeHtmlBuilder` microbenchmark**: SIMD-accelerated `html-dx-render-flat` `defview` M1 runs at **`26.7 us/page`** (`26.5-35.9 us`, **`37,478 pages/s`**) vs `deferred TablePage` at `13.7 us/page` (`13.1-24.0 us`, `73,078 pages/s`) and `HtmlNode` tree at `43.3 us/page` (`42.5-44.8 us`, `23,072 pages/s`).
+- **`SafeHtmlBuilder` microbenchmark**:
+  - SIMD-accelerated `html-dx-render-flat` `defview` M1: **`26.7 us/page`** (`26.5-35.9 us`, **`37,478 pages/s`**).
+  - Deferred `TablePage`: `13.7 us/page` (`13.1-24.0 us`, `73,078 pages/s`).
+  - `HtmlNode` tree: `43.3 us/page` (`42.5-44.8 us`, `23,072 pages/s`).
 
 ### Key Takeaways & Architectural Ceilings
 
-- **Full-stack throughput (4/4 #1 across all non-Raw stacks)**:
-  - **#1 overall** on M1 SSR (**58,107 req/s**, **1.71x** Bun, **2.99x** Node.js, **5.06x** Python, **5.64x** Raw, **11.64x** Go), M2 Bearer JSON (**168,911 req/s**, **1.30x** Bun, **2.57x** Go, **2.92x** Node.js, **4.55x** Raw, **6.35x** Python), and M3 MVCC writes (**169,490 req/s**, **1.16x** Go non-MVCC slice, **3.53x** Raw, **5.64x** Bun, **7.29x** Node.js, **11.45x** Python).
-  - **#1 among all non-Raw stacks** on M4 `422` SSR (**270,828 req/s**, **2.51x** Bun, **2.65x** Go, **8.05x** Python, **8.64x** Node.js, **0.98x** hand-rolled Raw AlienWeb).
-  - **#1 lowest `p99` latency** of all 6 arms on M1 (`927 us`, sub-millisecond), M2 (`397 us`), and M3 (`433 us`, **2.14x** lower than Go), and #1 non-Raw on M4 (`276 us`).
-- **Memory footprint**: **`22.0-40.0 MB`** peak RSS across all read/validation workloads M1/M2/M4 (`4.1x-8.0x` below Bun and Node.js), with `0` keep-alive reconnects across all `6,602,377` measured AlienMVC requests.
-- **Architectural ceilings**: every `lib/web/` and `lib/mvc/` function in M3 is now `< 1%` of server CPU and M1 GC overhead is `< 1%` (kernel TCP/socket locks, AVX2 ChaCha20, and HTML emission dominate); M4 runs the full MVC routing/controller/CSRF/Changeset pipeline at 98% of hand-rolled Raw AlienWeb.
+- **Full-stack throughput:**
+  - **M1 SSR Index:** **58,107 req/s** (**1.71x** Bun, **2.99x** Node.js, **5.06x** Python, **5.64x** Raw, **11.64x** Go).
+  - **M2 Bearer JSON:** **168,911 req/s** (**1.30x** Bun, **2.57x** Go, **2.92x** Node.js, **4.55x** Raw, **6.35x** Python).
+  - **M3 MVCC writes:** **169,490 req/s** (**1.16x** Go non-MVCC slice, **3.53x** Raw, **5.64x** Bun, **7.29x** Node.js, **11.45x** Python).
+  - **M4 `422` SSR:** **270,828 req/s** (**2.51x** Bun, **2.65x** Go, **8.05x** Python, **8.64x** Node.js, **0.98x** Raw AlienWeb).
+- **Tail latency:** lowest `p99` of all 6 arms on M1 (`927 us`, sub-millisecond), M2 (`397 us`), and M3 (`433 us`, **2.14x** lower than Go), and lowest among non-Raw stacks on M4 (`276 us`).
+- **Memory footprint:** **`22.0-40.0 MB`** peak RSS across read/validation workloads M1/M2/M4 (`4.1x-8.0x` below Bun and Node.js), with `0` keep-alive reconnects across `6,602,377` measured AlienMVC requests.
+- **Architectural ceilings:** every `lib/web/` and `lib/mvc/` function in M3 is `< 1%` of server CPU and M1 GC overhead is `< 1%` (kernel TCP/socket locks, AVX2 ChaCha20, and HTML emission dominate); M4 runs the full MVC routing/controller/CSRF/Changeset pipeline at 98% of hand-rolled Raw AlienWeb.
 
