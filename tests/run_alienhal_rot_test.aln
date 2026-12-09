@@ -484,7 +484,7 @@
          (r-sep (run-tis-fn tpm/tpm-tis-step hw-sep (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 400))
          ;; Last-slice readiness: locality becomes ready right at 750ms -> succeeds!
          (r-last (run-tis-fn tpm/tpm-tis-step (tishw-with-loc-ready-at-us hw0 750000) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400))
-         ;; Sol M3: slow MMIO (100ms/read) triggers monotonic WaitEvent expiry; burst-wait latches against status flap!
+         ;; R M3: slow MMIO (100ms/read) triggers monotonic WaitEvent expiry; burst-wait latches against status flap!
          (r-slow (run-tis-fn tpm/tpm-tis-step (tishw-with-mmio-cost-us (tishw-with-deny-loc hw0 t) 100000)
                              (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200))
          (hw-flap (tishw-with-flap-after-zbc (tishw-with-zero-burst-on-rx hw0 1) t))
@@ -618,10 +618,10 @@
          ;; Busy-on-start with delayed cancel clears START and clears CANCEL back to 0
          (hw-bos (crbhw-with-cancel-delay (crbhw-with-busy-on-start hw0 9999) 2))
          (r-tod (run-crb-fn tpm/tpm-crb-step hw-bos (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
-         ;; Sol M6: CRB_CTRL_STS still idle or error after cmdReady clears -> zero buffer writes!
+         ;; R M6: CRB_CTRL_STS still idle or error after cmdReady clears -> zero buffer writes!
          (r-idle-rdy (run-crb-fn tpm/tpm-crb-step (crbhw-with-idle-after-ready hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 200))
          (r-err-rdy (run-crb-fn tpm/tpm-crb-step (crbhw-with-sts-err hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 200))
-         ;; Sol M7: async scheduled response write + delayed locality release ack
+         ;; R M7: async scheduled response write + delayed locality release ack
          (hw-async (crbhw-with-rel-delay (crbhw-with-rsp-delay-us hw0 50000) 2))
          (r-async (run-crb-fn tpm/tpm-crb-step hw-async (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 400))
          ;; Cleanup negatives: goIdle no-ack, CTRL_STS = ERROR|IDLE, LOC_STATE = 0 (no VALID bit)
@@ -696,12 +696,12 @@
          ;; Hardware size mismatch (256B vs 128B) -> ERR_DEV_FAULT, zero buffer writes
          (ret-prefix-r (run-crb-retire (crb-hw-make wb 128 256 512 256 rsp-ok) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 400))
          (ret-prefix (ht/drvstep-out (at ret-prefix-r 2)))
-         ;; Opus M2 + Sol H3: same-size shifted cmd-addr OR shifted rsp-addr -> ERR_DEV_FAULT, zero buffer writes!
+         ;; R M2 + R H3: same-size shifted cmd-addr OR shifted rsp-addr -> ERR_DEV_FAULT, zero buffer writes!
          (cfg-scmd (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-scmd) (res/Some bounds) 0 0 "" 0 0 750))
          (ret-scmd (run-crb-retire hw-dirty (s1/tpm-retire-buffers cfg-scmd) (ht/EvStart) 400))
          (cfg-srsp (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-srsp) (res/Some bounds) 0 0 "" 0 0 750))
          (ret-srsp (run-crb-retire hw-dirty (s1/tpm-retire-buffers cfg-srsp) (ht/EvStart) 400))
-         ;; Sol M6: CRB_CTRL_STS still idle or error after cmdReady -> ERR_DEV_FAULT, zero buffer writes!
+         ;; R M6: CRB_CTRL_STS still idle or error after cmdReady -> ERR_DEV_FAULT, zero buffer writes!
          (ret-idle-r (run-crb-retire (crbhw-with-idle-after-ready hw-dirty t) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 400))
          (ret-err-r (run-crb-retire (crbhw-with-sts-err hw-dirty t) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 400))
          ;; In-flight START==1 clears on CANCEL -> succeeds; stuck START==1 -> ERR_DEV_TIMEOUT
@@ -711,7 +711,7 @@
          ;; Sticky non-zero byte halts
          (ret-bad (ht/drvstep-out (at (run-crb-retire (crbhw-with-sticky-nz-off hw-dirty 780)
                                                       (s1/tpm-retire-buffers rcfg) (ht/EvStart) 800) 2)))
-         ;; Sol H1: independent literal wire vectors for TPM_PT_STARTUP_CLEAR (0x201 = 513), rejecting 0x105 & 0x101
+         ;; R H1: independent literal wire vectors for TPM_PT_STARTUP_CLEAR (0x201 = 513), rejecting 0x105 & 0x101
          (sc-cmd (tpm/tpm-cmd-get-startup-clear))
          (lit-0x201-cmd (mk-getcap-props-cmd 513 1))
          (lit-0x105-rsp (mk-startup-clear-prop-rsp 261 0 0))
@@ -930,7 +930,7 @@
          (real-r (mint-real-crb-receipt)) (rcfg (at real-r 0)) (op0 (at real-r 1))
          (op-done (at real-r 2)) (rcpt-ok (at real-r 3)) (wb (at real-r 4)) (bounds (at real-r 5))
          (rcpt-no (s1/tpm-retire-receipt-no-tpm))
-         ;; Opus M1 + Sol H2: op0 has None receipt before completion; double-step refused; same-size shifted cfg refused!
+         ;; R M1 + R H2: op0 has None receipt before completion; double-step refused; same-size shifted cfg refused!
          (ex-shift (match (tpm/tpm-crb-pin-extents bounds (fx+ wb 256) 0 128 (fx+ wb 512) 0 128) ((res/Ok x) x) (_ (error "pin"))))
          (cfg-shift (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-shift) (res/Some bounds) 0 0 "" 0 0 750))
          (cfg-fw (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (s1/tpmretirecfg-crb-extents rcfg) (res/Some bounds) 768 64 "" 0 0 750))
@@ -1039,10 +1039,10 @@
          (ins-win (rot/rot-tpm-install reg0 cfg-bad-win wb 4096 3))
          (ins-dom (rot/rot-tpm-install reg0 cfg-bad-dom wb 4096 3))
          (ref-dma (rot/rot-tpm-refuse-dma reg0 2 (rot/DOM-TPM-DRV)))
-         ;; Sol M4 + Opus L2: shared os_hal_core hal-add-slot refuses minting TPM DMA slot (ERR_KIND)!
+         ;; R M4 + R L2: shared os_hal_core hal-add-slot refuses minting TPM DMA slot (ERR_KIND)!
          (c-dma (hc/make-devcaprecord 2 3 0 0 0 1 (rot/DOM-TPM-DRV) 1 10 1 1 (rot/DEV-CLASS-TPM) 7 14 0 0 0 0 4096 8192 0 t))
          (core-dma-res (hc/hal-add-slot reg0 c-dma))
-         ;; Sol M1: generic read-only MMIO install (perm=1 on op-mask=3 slot) succeeds in core, refused at open-session!
+         ;; R M1: generic read-only MMIO install (perm=1 on op-mask=3 slot) succeeds in core, refused at open-session!
          (ro-req (hc/make-installreq 0 1 1 (rot/DOM-TPM-DRV) 1 (rot/DOM-TPM-DRV) 1 wb 4096 1 0 0 0 0 0 0 0 0 0 0))
          (ro-ins (hc/hal-install reg0 ro-req))
          (reg-ro (hc/halres-reg (hc/hal-install-finish (hc/halres-reg ro-ins) 1 nil 1 0)))
@@ -1062,7 +1062,7 @@
          (op2 (match (rot/rot-tpm-begin reg2 tk sess2 cmd 128 750) ((res/Ok o) o) (_ (error "op2"))))
          ;; Foreign op2 passed to sess -> ERR_PRINCIPAL and zero BusOps emitted!
          (for-step (cdr (rot/rot-tpm-drive reg2 tk sess op2 (ht/EvStart))))
-         ;; Sol M5: retire tk, reserve fresh tk2, try to resume op0 under tk2 -> ERR_STALE, zero BusOps!
+         ;; R M5: retire tk, reserve fresh tk2, try to resume op0 under tk2 -> ERR_STALE, zero BusOps!
          (reg2-done (hc/halres-reg (hc/hal-reserve-done reg2 1 tk)))
          (resv2 (hc/hal-reserve reg2-done 1)) (reg2b (hc/halres-reg resv2))
          (tk2 (hc/halact-a (car (hc/halres-acts resv2))))
