@@ -31,9 +31,10 @@ Every documentation agent must follow these rules and **update this guide whenev
 
 ## 2. Timelessness & Big-Picture Developer Metrics
 
-- **Keep `README.md` strictly timeless:**
-  - Never include Wave/Phase/Cycle numbers, commit hashes, or time-bound sprint updates in `README.md` prose (enforced mechanically by `[README-TIMELESS]` via `./tools/scripts/sync-doc-links.aln --check`).
-  - Fold the latest verified results directly into timeless headlines.
+- **Keep `README.md` AND all User Guides strictly timeless:**
+  - Never include Wave/Phase/Cycle/Round numbers, commit hashes, or time-bound sprint dates/updates in prose or headings across `README.md` or any user guide (the 22 core & pillar user guides: `docs/*-GUIDE.md`, `docs/TOUCH.md`, `docs/ACR.md`, `docs/MULTI-TARGET.md`, `docs/language-{intro,guide}.md`, `docs/api-reference.md`, `docs/cli-and-tooling.md`, `docs/concurrency-guide.md`, `docs/benchmarks.md`, `docs/verification-and-security.md`, and `docs/ALIEN-OS-{API,BOOT,FORMAL,SMP-NET}.md`; `docs/CRYPTOGRAPHY.md` follows the same timelessness guideline once cleaned by its owning crypto workstream).
+  - Write strictly in the present tense describing only the latest current state, folding verified results directly into timeless headlines. Prose `Wave`/`Phase`/`Cycle` sprint labels are enforced mechanically by `[README-TIMELESS]` on `README.md` and `[GUIDE-TIMELESS]` across the 22 core & pillar user guides via `./tools/scripts/sync-doc-links.aln --check` (`docs/CRYPTOGRAPHY.md` joins `[GUIDE-TIMELESS]` once cleaned by the crypto workstream).
+  - Design and campaign docs (`docs/*-DESIGN.md`, `docs/WAVE-*.md`, `docs/REFACTORING-PLAN.md`) may still document design history and wave schedules.
 - **Focus `README.md` on big-picture, end-to-end workloads developers care about:**
   - Lead with whole-model LLM training and inference (single-GPU and multi-GPU Llama-3, FSDP/GPT pre-training, CPU LLM serving), real HTTP/1.1 and full-stack MVC throughput, durable TPCB and multi-shard cluster TPS, full 22-query TPC-H and 10B-row GPU analytics, 1,000-domain KVM boot, 720p full-page browser rendering, and 120 Hz real-app gesture/edit latency.
   - Keep low-level micro-benchmarks (graph compilation latency, small GEMM/RMSNorm ops, synthetic ping-pong hops, nanosecond forks, Parquet footer reads, internal opcode names, internal `.aln` filenames) in deep subsystem guides and [`benchmarks.md`](benchmarks.md), not `README.md`.
@@ -58,6 +59,9 @@ Every documentation agent must follow these rules and **update this guide whenev
     - `**474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)`
     - `**574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)`
     - `**110.4k pages/s** escaped SSR (**1.23x** C, **18.0x** Go)`
+- **No Run-On Paragraphs or Dense Multi-Number Sentences (All Guides):**
+  - Break multi-fact paragraphs (`> ~350` visible characters) into short, scannable sentences or a bold parent bullet with crisp sub-bullets.
+  - Break sentences packing `>= 4` distinct numbers or metrics into 1-result-per-line sub-bullets so readers can scan every claim at a glance on both mobile and desktop.
 - **Keep unrelated topics in separate bullets:** Never combine orthogonal claims (such as HTTP/1.1 throughput and static binary size, or a Wasm footprint and a Lean theorem count) into one bullet.
 - **No-Table Policy (Zero Tables Repo-Wide):**
   - GitHub strips custom CSS, so Markdown pipe tables (`|---|`) and HTML data `<table>` tags force horizontal scrolling on phones and break scannability.
@@ -124,7 +128,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 - **Public open-source boundary:** Never write employer-internal hostnames, local `/home/<user>/` or `/Users/<user>/` paths, internal URLs, internal model codenames, or internal agent/automation names in any tracked doc, script, SVG, or `AGENTS.md`.
 - **Required doc checks before every push:**
-  - `./tools/scripts/sync-doc-links.aln --check` (verifies all local links, `#anchors`, `#L<line>` source deep links, `[README-TABLE]`, `[NO-TABLE]`, `[README-TIMELESS]`, `[BENCH-MARKER]`, and `[STALE-PATH]`).
+  - `./tools/scripts/sync-doc-links.aln --check` (verifies all local links, `#anchors`, `#L<line>` source deep links, `[README-TABLE]`, `[NO-TABLE]`, `[README-TIMELESS]`, `[GUIDE-TIMELESS]`, `[BENCH-MARKER]`, and `[STALE-PATH]`).
   - `./tools/scripts/update-bench-docs.aln --check` (verifies all generated SVGs and `<!-- BENCH:*:START/END -->` blocks stay in sync).
   - `docs/README.md` indexes every non-rendered `docs/*.md` file.
 - **Keep this guide current:** Whenever the project maintainer asks for a new documentation, tone, formatting, structure, or visual-style rule, update `docs/WRITING-STYLE-GUIDE.md` alongside the requested edit so future documentation work follows it automatically.
