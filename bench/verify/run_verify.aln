@@ -3703,12 +3703,15 @@
              "  (struct KuOpenRes" "  (def ku-empty " "  (def ku-inc-tx-pkts " "  (def- ku-fail "
              "  (def close-space-idx ")))
 
-;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, and shard-disjointness
-;; checks directly from six shipped lib/db/*.aln modules.
+;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, shard-disjointness,
+;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and
+;; pager inline codec bounds directly from eleven shipped lib/db/*.aln modules.
 (def rv-db-extraction ()
   (vec "AlienDbExtracted" 'extracted "bench/verify/db/AlienDbExtracted.lean"
        (cat "lib/db/backup_enc.aln,lib/db/embed_wasm_wal.aln,lib/db/types.aln,"
-            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln")
+            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln,"
+            "lib/db/embed_reactive_core.aln,lib/db/embed_wasm_accounts.aln,"
+            "lib/db/acr_dist_alnr.aln,lib/db/sql_render.aln,lib/db/pager_inline.aln")
        (cat "backup-version,backup-cipher-chacha20-poly1305,backup-cipher-aes256-gcm-siv,"
             "backup-default-chunk-size,backup-max-chunk-size,backup-header-len,backup-tag-len,"
             "u32-valid-p,suite-valid-p,compute-chunk-count,"
@@ -3717,7 +3720,13 @@
             "db-u60-valid-p,db-i61-valid-p,"
             "fixp,layout-word,"
             "pv-err-read,pv-err-count,pv-err-write,pv-err-swap,pv-err-inject,"
-            "pk-in-range-p,ranges-overlap-p,check-disjoint-against")
+            "pk-in-range-p,ranges-overlap-p,check-disjoint-against,"
+            "tables,subscriptions,rows,sub-offset,table-offset,row-offset,"
+            "signed-word?,contribution,join-sum,"
+            "max-rows,valid-rows-p,"
+            "not-sent,lost,in-p,route-for,route-gid,reroute-p,move-ranges,"
+            "ident-start-p,ident-cont-p,"
+            "inl-max,inl-count,inl-head-count,inl-head-base,inl-head-ok-p,inl-word-ok-p")
        (list "  (def BACKUP-VERSION " "  (def BACKUP-CIPHER-CHACHA20-POLY1305 "
              "  (def BACKUP-CIPHER-AES256-GCM-SIV " "  (def BACKUP-DEFAULT-CHUNK-SIZE "
              "  (def BACKUP-MAX-CHUNK-SIZE " "  (def BACKUP-HEADER-LEN " "  (def BACKUP-TAG-LEN "
@@ -3730,7 +3739,17 @@
              "  (def PV-ERR-READ " "  (def PV-ERR-COUNT " "  (def PV-ERR-WRITE "
              "  (def PV-ERR-SWAP " "  (def PV-ERR-INJECT "
              "  (struct ShardRange" "  (def- pk-in-range-p " "  (def- ranges-overlap-p "
-             "  (def- check-disjoint-against ")))
+             "  (def- check-disjoint-against "
+             "  (def- tables " "  (def- subscriptions " "  (def- rows "
+             "  (def- sub-offset " "  (def- table-offset " "  (def- row-offset "
+             "  (def- signed-word? " "  (def- contribution " "  (def- join-sum "
+             "  (def max-rows " "  (def valid-rows-p "
+             "  (struct DanRoute " "  (def- NOT-SENT " "  (def- LOST " "  (def- in-p "
+             "  (def- route-for " "  (def- route-gid " "  (def- reroute-p " "  (def- move-ranges "
+             "  (def- ident-start-p " "  (def- ident-cont-p "
+             "  (def INL-MAX " "  (defmacro HM60 " "  (def inl-count "
+             "  (def inl-head-count " "  (def inl-head-base " "  (def inl-head-ok-p "
+             "  (def inl-word-ok-p ")))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
