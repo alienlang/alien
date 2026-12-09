@@ -191,10 +191,10 @@
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
-    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_types"))
     ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_types"))
     ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
@@ -209,8 +209,6 @@
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
   '(("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power_xn" "ahal-4b")
-    ("os_hal_xhci" "ahal-6")
-    ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
     ("examples/alien_os/web_hal_bridge.mjs" "ahal-4b")))
 
 ;; True iff module or artifact x is listed as pending.

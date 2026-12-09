@@ -29,9 +29,9 @@
         "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
         "xfade_feedback_test.aln"))
 
-;; Effectful suites (toolchain audits, differential oracles, web worklet gate, and Linux RT harness).
+;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
-  (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"))
+  (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln" "bench_parity_test.aln"))
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
