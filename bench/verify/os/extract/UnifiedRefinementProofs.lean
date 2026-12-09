@@ -236,6 +236,23 @@ theorem cap32_mint_bad_slot_fails (tbl objs : Slice) (slot_oid rf : W)
   · simp only [hlen, ↓reduceIte]
   · simp only [hlen, Bool.false_eq_true, ↓reduceIte, hslot, Bool.true_or]
 
+/-- `cap32_mint` refuses to overwrite a live slot (`(fl &&& 1) != 0`), returning `-1` without mutating `tbl`. -/
+theorem cap32_mint_live_slot_fails_closed (tbl objs tbl' : Slice) (slot_oid rf cur_fl h : W)
+    (hfl : tbl.load ((slot_oid &&& (4294967295 : W)) <<< 5) 26 2 = some cur_fl)
+    (hlive : (cur_fl &&& (1 : W)) != (0 : W))
+    (hmint : cap32_mint tbl objs slot_oid rf = some (h, tbl')) :
+    h = (-1 : W) ∧ tbl' = tbl := by
+  unfold cap32_mint at hmint; dsimp only at hmint
+  split at hmint
+  · cases hmint; exact ⟨rfl, rfl⟩
+  · split at hmint
+    · cases hmint; exact ⟨rfl, rfl⟩
+    · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨ep, _, hmint⟩
+      split at hmint
+      · cases hmint; exact ⟨rfl, rfl⟩
+      · rw [hfl] at hmint; simp only [Option.bind_some, hlive, ↓reduceIte] at hmint
+        cases hmint; exact ⟨rfl, rfl⟩
+
 /-- Saturation retirement: once a slot's stored generation reaches `2147483646` (including
 the saturated sentinel `2147483647`), `cap32_mint` refuses to mint into that slot (`-1`)
 without mutating `tbl`, permanently retiring the slot against ABA handle reuse. -/
@@ -261,8 +278,11 @@ theorem cap32_mint_saturated_slot_retired (tbl objs tbl' : Slice) (slot_oid rf p
     · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨ep, _, hmint⟩
       split at hmint
       · cases hmint; exact ⟨rfl, rfl⟩
-      · rw [hprev] at hmint; simp only [Option.bind_some, hsle, Bool.or_true, ↓reduceIte] at hmint
-        cases hmint; exact ⟨rfl, rfl⟩
+      · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨cur_fl, _, hmint⟩
+        split at hmint
+        · cases hmint; exact ⟨rfl, rfl⟩
+        · rw [hprev] at hmint; simp only [Option.bind_some, hsle, Bool.or_true, ↓reduceIte] at hmint
+          cases hmint; exact ⟨rfl, rfl⟩
 
 /-- `cap32_mint` fails closed when rights are zero or the active flag bit is clear. -/
 theorem cap32_mint_zero_rights_or_inactive_fails (tbl objs : Slice) (slot_oid rf : W)
@@ -303,25 +323,29 @@ theorem cap32_mint_slot_isolation (tbl objs tbl' : Slice) (slot_oid rf h : W)
       split at hmint
       · cases hmint; exact ⟨rfl, fun _ _ => rfl⟩
       · rw [option_bind_eq_some] at hmint
-        rcases hmint with ⟨prev, _, hmint⟩
+        rcases hmint with ⟨cur_fl, _, hmint⟩
         split at hmint
         · cases hmint; exact ⟨rfl, fun _ _ => rfl⟩
-        · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t1, ht1, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t2, ht2, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t3, ht3, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t4, ht4, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t5, ht5, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t6, ht6, hmint⟩
-          cases hmint
-          have p1 := store_preserves_len_and_outside ht1
-          have p2 := store_preserves_len_and_outside ht2
-          have p3 := store_preserves_len_and_outside ht3
-          have p4 := store_preserves_len_and_outside ht4
-          have p5 := store_preserves_len_and_outside ht5
-          have p6 := store_preserves_len_and_outside ht6
-          refine ⟨by rw [p6.1, p5.1, p4.1, p3.1, p2.1, p1.1], fun j hj => ?_⟩
-          rw [p6.2 j (by omega), p5.2 j (by omega), p4.2 j (by omega),
-              p3.2 j (by omega), p2.2 j (by omega), p1.2 j (by omega)]
+        · rw [option_bind_eq_some] at hmint
+          rcases hmint with ⟨prev, _, hmint⟩
+          split at hmint
+          · cases hmint; exact ⟨rfl, fun _ _ => rfl⟩
+          · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t1, ht1, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t2, ht2, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t3, ht3, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t4, ht4, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t5, ht5, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨t6, ht6, hmint⟩
+            cases hmint
+            have p1 := store_preserves_len_and_outside ht1
+            have p2 := store_preserves_len_and_outside ht2
+            have p3 := store_preserves_len_and_outside ht3
+            have p4 := store_preserves_len_and_outside ht4
+            have p5 := store_preserves_len_and_outside ht5
+            have p6 := store_preserves_len_and_outside ht6
+            refine ⟨by rw [p6.1, p5.1, p4.1, p3.1, p2.1, p1.1], fun j hj => ?_⟩
+            rw [p6.2 j (by omega), p5.2 j (by omega), p4.2 j (by omega),
+                p3.2 j (by omega), p2.2 j (by omega), p1.2 j (by omega)]
 
 /-- `cap32_check_consume` fails closed without mutation on short tables, negative handles, or zero required rights. -/
 theorem cap32_check_consume_short_or_neg_fails (tbl objs : Slice) (handle req : W)
@@ -508,45 +532,48 @@ theorem cap32_mint_oneshot_single_use (tbl objs tbl1 tbl2 : Slice) (slot_oid rf 
       rw [option_bind_eq_some] at hmint; rcases hmint with ⟨ep, _, hmint⟩
       split at hmint
       · cases hmint; exact absurd rfl h_ok
-      · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨prev, _, hmint⟩
+      · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨cur_fl, _, hmint⟩
         split at hmint
         · cases hmint; exact absurd rfl h_ok
-        · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m1, hm1, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m2, hm2, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m3, hm3, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m4, hm4, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m5, hm5, hmint⟩
-          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m6, hm6, hmint⟩
-          cases hmint
-          rcases store_eq_some.mp hm6 with ⟨⟨hmir6, _⟩, rfl⟩
-          have hsle : (slot_oid &&& (4294967295 : W)).toNat ≤ 31 := by
-            simp only [Bool.or_eq_true, not_or] at hg2
-            have h1 : BitVec.ult (31 : W) (slot_oid &&& (4294967295 : W)) = false := by
-              cases hx : BitVec.ult (31 : W) (slot_oid &&& (4294967295 : W))
-              · rfl
-              · exact absurd hx hg2.1
-            simpa using (ult_eq_false_iff _ _).mp h1
-          have hslot_unp :
-              (((slot_oid &&& (4294967295 : W)) ||| ((prev + (1 : W)) <<< 32)) &&& (4294967295 : W)) =
-              (slot_oid &&& (4294967295 : W)) := bitvec_pack32_lo (by omega)
-          have hfl_lt : (((rf >>> 32) &&& (3 : W))).toNat < 4 := by
-            have h3 : (3 : W).toNat = 2 ^ 2 - 1 := by decide
-            rw [BitVec.toNat_and, h3, Nat.and_two_pow_sub_one_eq_mod]
-            exact Nat.mod_lt _ (by omega)
-          have hfl_load : (Slice.mk m5.len
-              (wrLE m5.mem (((slot_oid &&& (4294967295 : W)) <<< 5).toNat + 26)
-                (((rf >>> 32) &&& (3 : W))).toNat 2)).load
-              ((((slot_oid &&& (4294967295 : W)) ||| ((prev + (1 : W)) <<< 32)) &&& (4294967295 : W)) <<< 5)
-              26 2 = some ((rf >>> 32) &&& (3 : W)) := by
-            rw [hslot_unp, load_eq_some]; refine ⟨hmir6, ?_⟩
-            rw [rdLE_wrLE_self]
-            apply BitVec.eq_of_toNat_eq
-            simp only [BitVec.toNat_ofNat]; omega
-          have hfl_bit2 : ((((rf >>> 32) &&& (3 : W)) &&& (2 : W)) != (0 : W)) = true := by
-            have h32 : ((3 : W) &&& (2 : W)) = (2 : W) := by decide
-            rw [BitVec.and_assoc, h32]; exact honeshot
-          exact cap32_oneshot_single_use _ objs tbl2 _ req req2 ((rf >>> 32) &&& (3 : W))
-            hfl_load hfl_bit2 hok
+        · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨prev, _, hmint⟩
+          split at hmint
+          · cases hmint; exact absurd rfl h_ok
+          · rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m1, hm1, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m2, hm2, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m3, hm3, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m4, hm4, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m5, hm5, hmint⟩
+            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m6, hm6, hmint⟩
+            cases hmint
+            rcases store_eq_some.mp hm6 with ⟨⟨hmir6, _⟩, rfl⟩
+            have hsle : (slot_oid &&& (4294967295 : W)).toNat ≤ 31 := by
+              simp only [Bool.or_eq_true, not_or] at hg2
+              have h1 : BitVec.ult (31 : W) (slot_oid &&& (4294967295 : W)) = false := by
+                cases hx : BitVec.ult (31 : W) (slot_oid &&& (4294967295 : W))
+                · rfl
+                · exact absurd hx hg2.1
+              simpa using (ult_eq_false_iff _ _).mp h1
+            have hslot_unp :
+                (((slot_oid &&& (4294967295 : W)) ||| ((prev + (1 : W)) <<< 32)) &&& (4294967295 : W)) =
+                (slot_oid &&& (4294967295 : W)) := bitvec_pack32_lo (by omega)
+            have hfl_lt : (((rf >>> 32) &&& (3 : W))).toNat < 4 := by
+              have h3 : (3 : W).toNat = 2 ^ 2 - 1 := by decide
+              rw [BitVec.toNat_and, h3, Nat.and_two_pow_sub_one_eq_mod]
+              exact Nat.mod_lt _ (by omega)
+            have hfl_load : (Slice.mk m5.len
+                (wrLE m5.mem (((slot_oid &&& (4294967295 : W)) <<< 5).toNat + 26)
+                  (((rf >>> 32) &&& (3 : W))).toNat 2)).load
+                ((((slot_oid &&& (4294967295 : W)) ||| ((prev + (1 : W)) <<< 32)) &&& (4294967295 : W)) <<< 5)
+                26 2 = some ((rf >>> 32) &&& (3 : W)) := by
+              rw [hslot_unp, load_eq_some]; refine ⟨hmir6, ?_⟩
+              rw [rdLE_wrLE_self]
+              apply BitVec.eq_of_toNat_eq
+              simp only [BitVec.toNat_ofNat]; omega
+            have hfl_bit2 : ((((rf >>> 32) &&& (3 : W)) &&& (2 : W)) != (0 : W)) = true := by
+              have h32 : ((3 : W) &&& (2 : W)) = (2 : W) := by decide
+              rw [BitVec.and_assoc, h32]; exact honeshot
+            exact cap32_oneshot_single_use _ objs tbl2 _ req req2 ((rf >>> 32) &&& (3 : W))
+              hfl_load hfl_bit2 hok
 
 /-- `cap32_revoke_slot` preserves `tbl.len` and all bytes outside `[slot*32, slot*32+32)`, and
 immediately invalidates any handle targeting `slot`. -/
@@ -683,99 +710,102 @@ theorem cap32_revoke_then_remint_rejects_stale_aba
         split at hmint
         · cases hmint; exact hrev_inv (slot ||| (se <<< 32)) hslot_unp
         · rw [hsame_slot] at hmint
-          change Option.bind ((Slice.mk tbl.len
-              (wrLE (wrLE (wrLE tbl.mem ((slot <<< 5).toNat + 26) (0 : W).toNat 2)
-                ((slot <<< 5).toNat + 16) (0 : W).toNat 4)
-                ((slot <<< 5).toNat + 20) se1.toNat 4)).load (slot <<< 5) 20 4) _ = _ at hmint
-          rw [hse1_load] at hmint; simp only [Option.bind_some] at hmint
+          rw [option_bind_eq_some] at hmint; rcases hmint with ⟨cur_fl, _, hmint⟩
           split at hmint
           · cases hmint; exact hrev_inv (slot ||| (se <<< 32)) hslot_unp
-          · rename_i hprev_ok
-            simp only [Bool.or_eq_true, not_or] at hprev_ok
-            have hse1_lt_2147483646 : se1.toNat < 2147483646 := by
-              have h1 : BitVec.sle (2147483646 : W) se1 = false := by
-                cases hx : BitVec.sle (2147483646 : W) se1
-                · rfl
-                · exact absurd hx hprev_ok.2
-              have h2 := (sle_eq_false_iff _ _).mp h1
-              rw [toInt_eq_toNat_of_lt (x := se1) (by omega)] at h2
-              have h3 : (2147483646 : W).toInt = 2147483646 := by decide
-              rw [h3] at h2; omega
-            have hse_lt_2147483645 : se.toNat < 2147483645 ∧ se1 = se + (1 : W) := by
-              dsimp only [se1] at hse1_lt_2147483646 ⊢
-              split at hse1_lt_2147483646
-              · rename_i hslt
-                have hlt := (slt_eq_true_iff _ _).mp hslt
-                rw [toInt_eq_toNat_of_lt (x := se) (by omega)] at hlt
-                have h2 : (2147483647 : W).toInt = 2147483647 := by decide
-                rw [h2] at hlt
-                have hadd : (se + (1 : W)).toNat = se.toNat + 1 := by
-                  simp [BitVec.toNat_add]; omega
-                refine ⟨by omega, ?_⟩
-                simp only [hslt, ↓reduceIte]
-              · have hmax : (2147483647 : W).toNat = 2147483647 := by decide
+          · change Option.bind ((Slice.mk tbl.len
+                (wrLE (wrLE (wrLE tbl.mem ((slot <<< 5).toNat + 26) (0 : W).toNat 2)
+                  ((slot <<< 5).toNat + 16) (0 : W).toNat 4)
+                  ((slot <<< 5).toNat + 20) se1.toNat 4)).load (slot <<< 5) 20 4) _ = _ at hmint
+            rw [hse1_load] at hmint; simp only [Option.bind_some] at hmint
+            split at hmint
+            · cases hmint; exact hrev_inv (slot ||| (se <<< 32)) hslot_unp
+            · rename_i hprev_ok
+              simp only [Bool.or_eq_true, not_or] at hprev_ok
+              have hse1_lt_2147483646 : se1.toNat < 2147483646 := by
+                have h1 : BitVec.sle (2147483646 : W) se1 = false := by
+                  cases hx : BitVec.sle (2147483646 : W) se1
+                  · rfl
+                  · exact absurd hx hprev_ok.2
+                have h2 := (sle_eq_false_iff _ _).mp h1
+                rw [toInt_eq_toNat_of_lt (x := se1) (by omega)] at h2
+                have h3 : (2147483646 : W).toInt = 2147483646 := by decide
+                rw [h3] at h2; omega
+              have hse_lt_2147483645 : se.toNat < 2147483645 ∧ se1 = se + (1 : W) := by
+                dsimp only [se1] at hse1_lt_2147483646 ⊢
+                split at hse1_lt_2147483646
+                · rename_i hslt
+                  have hlt := (slt_eq_true_iff _ _).mp hslt
+                  rw [toInt_eq_toNat_of_lt (x := se) (by omega)] at hlt
+                  have h2 : (2147483647 : W).toInt = 2147483647 := by decide
+                  rw [h2] at hlt
+                  have hadd : (se + (1 : W)).toNat = se.toNat + 1 := by
+                    simp [BitVec.toNat_add]; omega
+                  refine ⟨by omega, ?_⟩
+                  simp only [hslt, ↓reduceIte]
+                · have hmax : (2147483647 : W).toNat = 2147483647 := by decide
+                  omega
+              rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m1, hm1, hmint⟩
+              rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m2, hm2, hmint⟩
+              rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m3, hm3, hmint⟩
+              rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m4, hm4, hmint⟩
+              rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m5, hm5, hmint⟩
+              rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m6, hm6, hmint⟩
+              cases hmint
+              rcases store_eq_some.mp hm1 with ⟨_, rfl⟩
+              rcases store_eq_some.mp hm2 with ⟨_, rfl⟩
+              rcases store_eq_some.mp hm3 with ⟨_, rfl⟩
+              rcases store_eq_some.mp hm4 with ⟨⟨hmir4, _⟩, rfl⟩
+              rcases store_eq_some.mp hm5 with ⟨_, rfl⟩
+              rcases store_eq_some.mp hm6 with ⟨⟨hmir6, _⟩, rfl⟩
+              have hse2_val : (se1 + (1 : W)).toNat = se.toNat + 2 := by
+                rw [hse_lt_2147483645.2]; simp [BitVec.toNat_add]; omega
+              have hse2_ne : se1 + (1 : W) ≠ se := by
+                intro heq
+                have := congrArg BitVec.toNat heq
                 omega
-            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m1, hm1, hmint⟩
-            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m2, hm2, hmint⟩
-            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m3, hm3, hmint⟩
-            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m4, hm4, hmint⟩
-            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m5, hm5, hmint⟩
-            rw [option_bind_eq_some] at hmint; rcases hmint with ⟨m6, hm6, hmint⟩
-            cases hmint
-            rcases store_eq_some.mp hm1 with ⟨_, rfl⟩
-            rcases store_eq_some.mp hm2 with ⟨_, rfl⟩
-            rcases store_eq_some.mp hm3 with ⟨_, rfl⟩
-            rcases store_eq_some.mp hm4 with ⟨⟨hmir4, _⟩, rfl⟩
-            rcases store_eq_some.mp hm5 with ⟨_, rfl⟩
-            rcases store_eq_some.mp hm6 with ⟨⟨hmir6, _⟩, rfl⟩
-            have hse2_val : (se1 + (1 : W)).toNat = se.toNat + 2 := by
-              rw [hse_lt_2147483645.2]; simp [BitVec.toNat_add]; omega
-            have hse2_ne : se1 + (1 : W) ≠ se := by
-              intro heq
-              have := congrArg BitVec.toNat heq
-              omega
-            have hfl_load : ∃ fl', (Slice.mk tbl.len
-                (wrLE (wrLE (wrLE (wrLE (wrLE (wrLE
-                  (wrLE (wrLE (wrLE tbl.mem ((slot <<< 5).toNat + 26) (0 : W).toNat 2)
-                    ((slot <<< 5).toNat + 16) (0 : W).toNat 4)
-                    ((slot <<< 5).toNat + 20) se1.toNat 4)
-                  ((slot <<< 5).toNat + 0) (slot_oid >>> 32).toNat 8)
-                  ((slot <<< 5).toNat + 8) ep.toNat 8)
-                  ((slot <<< 5).toNat + 16) (rf &&& 4294967295).toNat 4)
-                  ((slot <<< 5).toNat + 20) (se1 + 1).toNat 4)
-                  ((slot <<< 5).toNat + 24) (1 : W).toNat 2)
-                  ((slot <<< 5).toNat + 26) ((rf >>> 32) &&& 3).toNat 2)).load
-                (slot <<< 5) 26 2 = some fl' := ⟨_, load_eq_some.mpr ⟨hmir6, rfl⟩⟩
-            have hse2_load : (Slice.mk tbl.len
-                (wrLE (wrLE (wrLE (wrLE (wrLE (wrLE
-                  (wrLE (wrLE (wrLE tbl.mem ((slot <<< 5).toNat + 26) (0 : W).toNat 2)
-                    ((slot <<< 5).toNat + 16) (0 : W).toNat 4)
-                    ((slot <<< 5).toNat + 20) se1.toNat 4)
-                  ((slot <<< 5).toNat + 0) (slot_oid >>> 32).toNat 8)
-                  ((slot <<< 5).toNat + 8) ep.toNat 8)
-                  ((slot <<< 5).toNat + 16) (rf &&& 4294967295).toNat 4)
-                  ((slot <<< 5).toNat + 20) (se1 + 1).toNat 4)
-                  ((slot <<< 5).toNat + 24) (1 : W).toNat 2)
-                  ((slot <<< 5).toNat + 26) ((rf >>> 32) &&& 3).toNat 2)).load
-                (slot <<< 5) 20 4 = some (se1 + (1 : W)) := by
-              rw [load_eq_some]; refine ⟨hmir4, ?_⟩
-              rw [rdLE_wrLE_disj _ _ _ _ _ _ (by omega),
-                  rdLE_wrLE_disj _ _ _ _ _ _ (by omega),
-                  rdLE_wrLE_self]
-              apply BitVec.eq_of_toNat_eq
-              simp only [BitVec.toNat_ofNat, hse2_val]; omega
-            rcases hfl_load with ⟨fl', hfl'⟩
-            unfold cap32_check_consume; dsimp only
-            by_cases hg1 : (BitVec.slt tbl.len 1024 || (BitVec.slt (slot ||| (se <<< 32)) 0 || (req == 0))) = true
-            · simp only [hg1, ↓reduceIte]
-            · simp only [hg1, Bool.false_eq_true, ↓reduceIte, hslot_unp, hgen_unp]
-              by_cases hg2 : (BitVec.ult 31 slot || BitVec.sle se 0) = true
-              · simp only [hg2, ↓reduceIte]
-              · simp only [hg2, Bool.false_eq_true, ↓reduceIte]
-                rw [hfl', hse2_load]; simp only [Option.bind_some]
-                have hne_b : ((se1 + (1 : W)) != se) = true := by
-                  rw [bne_iff_ne]; exact hse2_ne
-                simp only [hne_b, Bool.or_true, ↓reduceIte]
+              have hfl_load : ∃ fl', (Slice.mk tbl.len
+                  (wrLE (wrLE (wrLE (wrLE (wrLE (wrLE
+                    (wrLE (wrLE (wrLE tbl.mem ((slot <<< 5).toNat + 26) (0 : W).toNat 2)
+                      ((slot <<< 5).toNat + 16) (0 : W).toNat 4)
+                      ((slot <<< 5).toNat + 20) se1.toNat 4)
+                    ((slot <<< 5).toNat + 0) (slot_oid >>> 32).toNat 8)
+                    ((slot <<< 5).toNat + 8) ep.toNat 8)
+                    ((slot <<< 5).toNat + 16) (rf &&& 4294967295).toNat 4)
+                    ((slot <<< 5).toNat + 20) (se1 + 1).toNat 4)
+                    ((slot <<< 5).toNat + 24) (1 : W).toNat 2)
+                    ((slot <<< 5).toNat + 26) ((rf >>> 32) &&& 3).toNat 2)).load
+                  (slot <<< 5) 26 2 = some fl' := ⟨_, load_eq_some.mpr ⟨hmir6, rfl⟩⟩
+              have hse2_load : (Slice.mk tbl.len
+                  (wrLE (wrLE (wrLE (wrLE (wrLE (wrLE
+                    (wrLE (wrLE (wrLE tbl.mem ((slot <<< 5).toNat + 26) (0 : W).toNat 2)
+                      ((slot <<< 5).toNat + 16) (0 : W).toNat 4)
+                      ((slot <<< 5).toNat + 20) se1.toNat 4)
+                    ((slot <<< 5).toNat + 0) (slot_oid >>> 32).toNat 8)
+                    ((slot <<< 5).toNat + 8) ep.toNat 8)
+                    ((slot <<< 5).toNat + 16) (rf &&& 4294967295).toNat 4)
+                    ((slot <<< 5).toNat + 20) (se1 + 1).toNat 4)
+                    ((slot <<< 5).toNat + 24) (1 : W).toNat 2)
+                    ((slot <<< 5).toNat + 26) ((rf >>> 32) &&& 3).toNat 2)).load
+                  (slot <<< 5) 20 4 = some (se1 + (1 : W)) := by
+                rw [load_eq_some]; refine ⟨hmir4, ?_⟩
+                rw [rdLE_wrLE_disj _ _ _ _ _ _ (by omega),
+                    rdLE_wrLE_disj _ _ _ _ _ _ (by omega),
+                    rdLE_wrLE_self]
+                apply BitVec.eq_of_toNat_eq
+                simp only [BitVec.toNat_ofNat, hse2_val]; omega
+              rcases hfl_load with ⟨fl', hfl'⟩
+              unfold cap32_check_consume; dsimp only
+              by_cases hg1 : (BitVec.slt tbl.len 1024 || (BitVec.slt (slot ||| (se <<< 32)) 0 || (req == 0))) = true
+              · simp only [hg1, ↓reduceIte]
+              · simp only [hg1, Bool.false_eq_true, ↓reduceIte, hslot_unp, hgen_unp]
+                by_cases hg2 : (BitVec.ult 31 slot || BitVec.sle se 0) = true
+                · simp only [hg2, ↓reduceIte]
+                · simp only [hg2, Bool.false_eq_true, ↓reduceIte]
+                  rw [hfl', hse2_load]; simp only [Option.bind_some]
+                  have hne_b : ((se1 + (1 : W)) != se) = true := by
+                    rw [bne_iff_ne]; exact hse2_ne
+                  simp only [hne_b, Bool.or_true, ↓reduceIte]
 
 /-- Concrete witness of the Cap32 one-shot lifecycle: mint one-shot handle, first consume succeeds (`1`),
 second consume fails (`0`), and revoke + stale-handle check fails (`0`). -/

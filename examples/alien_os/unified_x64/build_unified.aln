@@ -80,7 +80,7 @@
 ;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave-1 module.
 (def- want-leaf-fns () -> i64 60)
 (def- want-isa-fns () -> i64 6)
-(def- want-capstone-fns () -> i64 44)
+(def- want-capstone-fns () -> i64 48)
 
 ;; Exact ordered D4a ISA exports emitted by xa-uk-isa-src in kernel_emit.aln.
 (def- expected-isa-exports () -> (list str)
@@ -110,7 +110,9 @@
            (forms (at parsed 1))
            (form (if (pairp forms) (car forms) nil)))
       (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
-               (eq (car form) (if x64 'xa-air-mir-dump 'xa-air-a64-mir-dump))
+               (if x64
+                 (eq (car form) 'xa-air-mir-dump)
+                 (or (eq (car form) 'xa-air-a64-mir-dump) (eq (car form) 'xa-air-a64-mir-dump-v2)))
                (list-size-p form 5))
         (mir-names (nth 4 form) (if x64 "xfn:" "") nil)
         nil))))
