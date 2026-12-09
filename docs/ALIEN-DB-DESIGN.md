@@ -8,7 +8,7 @@
 
 # AlienDB: Native Embedded & Distributed Database for Alien (`db`)
 
-- **Status**: Draft v3.0 (Wave 15 sync: AlienQL-only, 396 machine-checked public proofs, 63 modules / 38,683 LOC split into 27 core / lite and 36 opt-in modules)
+- **Status**: Draft v3.1 (Maturation sync: AlienQL-only, 429 machine-checked public proofs, 63 modules / 39,318 LOC split into 27 core / lite and 36 opt-in modules)
 - **Scope**: Opt-in Extension (`lib/db/`, `tests/db/`, `bench/db/`, `bench/verify/db/`, `docs/ALIEN-DB-DESIGN.md`)
 - **Core Alien Impact**: **Zero stock cost** (same principle as ACR: zero bytes added to default Alien compiler, embedded stdlib, or static ELF64 binaries unless explicitly imported or enabled; gated by build artifact byte-parity check)
 
@@ -41,7 +41,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 ## 2. System Architecture: One Pure Core, Two Deployment Profiles
 
-**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `38,843 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `7` `lib/db_mobile/*.aln` mobile storage modules · `5,058 LOC`; AlienQL only, SQL is rendered, never executed):
+**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `39,318 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `7` `lib/db_mobile/*.aln` mobile storage modules · `5,058 LOC`; AlienQL only, SQL is rendered, never executed):
 
 <blockquote>
 
@@ -51,7 +51,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 - **Storage:** `wal`, `wal_fast`, `storage`, `pitr`, `pager*`
 - **Embedded:** `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `embed_c`, `embed_reactive*`, `embed_wasm_accounts`
 - **Network:** `acr_alnr_srv`
-- **Footprints & gate:** `84.25 KiB` gz `wasm32` via `--wasm-strip`, `190.8 KiB` gz arm64 C-ABI, enforced by `w12_lite_import_gate` (`0` disallowed imports)
+- **Footprints & gate:** `82.75 KiB` gz `wasm32` via `--wasm-strip`, `200.2 KiB` gz arm64 C-ABI, enforced by `w12_lite_import_gate` (`0` disallowed imports)
 
 </blockquote>
 
@@ -74,9 +74,9 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 **`VERIFIED & CHAOS-TESTED`**
 
-- **Formal proofs:** `396` public proofs (`356` Lean 4.36.0 model theorems + `30` theorems over `alien-lean` extractions of `6` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
+- **Formal proofs:** `429` public proofs (`356` Lean 4.36.0 model theorems + `63` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
-- **CI coverage:** `62` CI suites (`make test-db`)
+- **CI coverage:** `62/62` CI suites (`make test-db`)
 
 </blockquote>
 
@@ -183,7 +183,7 @@ To avoid running separate relational + graph stacks for entity-link graph worklo
 - **Rule**: a core / lite module may import only `result`, `std/*`, `math` and other core modules; `acr_alnr_srv` alone may also import `acr_net`. Opt-in modules may import the core, never the reverse, so a program that imports only core modules links none of the vector, FTS, JSONB GIN, graph, SQL-render, agent-memory, HTAP or cluster code.
 - **Enforcement**: `tests/db/w12_lite_import_gate_test.aln` parses every `(import ...)` form in `lib/db/` outside strings and comments, computes each core module's transitive closure and fails closed on any other module, including 2-hop and external leaks (its unit regressions check `db.vector_quant`, `dw.db_bridge`, `acr_raft` and `acr_net`). It reports 27/27 core modules with 0 disallowed imports. Lean section 33 proves closed-allowlist closure soundness and the unreachability of heavy modules.
 - **Refactors that made the split possible**: GIN containment moved from `jsonb` to `jsonb_gin`; multimodal AQL from `aql` to `aql_multi`; AJNB column validation from `pager_schema` to `pager_schema_jsonb`; HNSW / BM25 vacuum from `pitr` to `pitr_multi`; AlienGraph SQL from `graph` to `graph_sql`; the shared Wasm accounts schema into `embed_wasm_accounts`.
-- **Measured effect** (`gzip -9 -n`, `bench/db/results_lite_sizes_w12.json`, native `--wasm-strip --wasm-min-pages 16` release Wasm & current C-ABI): `embed_lite_wasm` `86,271 B` (**84.25 KiB**, `200.4 KiB` raw) vs `171,629 B` (`167.6 KiB`) for `embed_wasm` (**49.73%** smaller, **3.90x** smaller than `sql.js` at `336,396 B`; historical Wave 14 `89.75 KiB`, W13-2 `99.1 KiB`, Wave 12 `115.4 KiB`); the `aql` core ELF `292.8 KiB` vs `537.5 KiB` for `aql_multi` on x86-64 (**45.53%** smaller); `embed_lite_c` `190.8 KiB` on arm64 Darwin, `194.0 KiB` on AArch64 Linux and `205.8 KiB` on x86-64.
+- **Measured effect** (`gzip -9 -n`, `bench/db/results_lite_sizes_w12.json`, native `--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16` release Wasm & current C-ABI): `embed_lite_wasm` `84,741 B` (**82.75 KiB**, `200,607 B` raw, `16`-page `1.0 MiB` startup) vs `170,315 B` (`166.3 KiB`, `396,340 B` raw) for `embed_wasm` (**50.24%** smaller, **3.97x** smaller than `sql.js` at `336,396 B`; historical Wave 15 `84.25 KiB`, Wave 14 `89.75 KiB`, W13-2 `99.1 KiB`, Wave 12 `115.4 KiB`); the `aql` core ELF `309.0 KiB` vs `566.6 KiB` for `aql_multi` on x86-64 (**45.46%** smaller); `embed_lite_c` `200.2 KiB` on arm64 Darwin, `203.8 KiB` on AArch64 Linux and `214.3 KiB` on x86-64.
 - **Boundary cost**: lite profiles do not include multimodal search or JSONB containment. On native targets the lite C-ABI object is now about the size of the slimmed full `embed_wasm` built for the same target (`3.15%` smaller on x86-64, `0.96%` / `0.90%` larger on AArch64 Linux / arm64 Darwin) because the store, B+Tree and runtime dominate native objects, while the Wasm saving is `49.73%`.
 ---
 
@@ -323,7 +323,7 @@ Wave 10 removed every SQL execution path (`sql_compat`, `sql_exec`, `sql_adv`, `
 2. **Distributed AQL (`acr_dist_aql_alnr.aln`, `acr_dist_aql_push.aln`, `acr_dist_aql_join.aln`, `--acr`)**: scan, aggregate, top-k, RRF and joins pushed down to live multi-process `ALNR` shards (§3.11, §3.13). The in-process `acr_dist_aql.aln` shard-actor cluster of Wave 10 was removed in the Tier-1 pruning.
 3. **`lib/db/sql_render.aln`** (§3.5) keeps rendering parameterized SQL for external databases and exports; nothing in AlienDB parses it back.
 4. **`lib/db/cidx.aln` (Pure, 224 LOC)**: the composite B+Tree index behind `aq/aql-cidx-*` (§3.3).
-5. **`lib/db/embed_wasm.aln` / `embed_lite_wasm.aln` / `embed_lite_c.aln` (Pure, `--caps none`, `--lib`)**: zero-JS-glue `wasm32` and C-ABI embedded profiles. `embed_lite_wasm.aln` (`84.25 KiB` gzip native `--wasm-strip` release) and `embed_lite_c.aln` provide core `DbSnap`, B+Tree, `ColSegment`, WAL, and reactive views with zero multimodal dependencies over the shared `embed_lite_core.aln` kernels, while `embed_wasm.aln` adds HNSW and BM25. Opt-in multimodal PITR vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) lives in **`lib/db/pitr_multi.aln`**.
+5. **`lib/db/embed_wasm.aln` / `embed_lite_wasm.aln` / `embed_lite_c.aln` (Pure, `--caps none`, `--lib`)**: zero-JS-glue `wasm32` and C-ABI embedded profiles. `embed_lite_wasm.aln` (`82.75 KiB` gzip native `--wasm-strip` release) and `embed_lite_c.aln` provide core `DbSnap`, B+Tree, `ColSegment`, WAL, and reactive views with zero multimodal dependencies over the shared `embed_lite_core.aln` kernels, while `embed_wasm.aln` adds HNSW and BM25. Opt-in multimodal PITR vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) lives in **`lib/db/pitr_multi.aln`**.
 
 ### 3.7 Native Typed Binary RPC (`acr_alnr_srv.aln`, `ALNR` v1)
 With the PostgreSQL wire servers gone, network clients reach AlienDB through one small typed binary protocol whose server is a thin `--acr` shell around the same verified `DbEngine` and `DiskDb`:
@@ -364,7 +364,7 @@ Both modules are pure (`--caps none`) and operate on immutable `DbSnap` roots:
 ### 3.12 Live Zero-ETL HTAP Delta Table (`dw_htap_delta.aln`, Wave 13, opt-in)
 - **Model**: an `HtapDeltaSession` pairs the OLTP `DbSnap` with an AlienDW Wave 9D `DwDeltaTable` (`lib/dw/htap_delta.aln`): an immutable columnar base plus delta stripes, with string columns dictionary-encoded as `DwStrDict` and columns packed directly from rows (no `DwVal` boxing).
 - **Apply**: `htap-delta-apply-batch` accepts one committed `TxnOp` micro-batch only with a strictly increasing `(tx-id, lsn)`; upserts and deletes suppress older versions through exact PK liveness and zone-map pruning, so a row is never counted twice. `htap-delta-apply-wal` replays ADBW bytes through `wal-replay`, applies commits past the watermark, truncates a torn tail and fails closed on corruption, stale epochs, schema or PK changes.
-- **Read**: AlienDW AQL and `DwPlan` queries run on an O(1) live snapshot; `htap-delta-compact` folds the stripes into the base with an unchanged watermark. Modeled in Lean section 38 (stale-`tx-id` fencing, compaction preserving `SUM` and `COUNT`); verified by `tests/db/w13_htap_dw_delta_test.aln` and 600 Cycle 9 trials. 100 mutations into 100k rows take `6.04 ms` end to end vs `233.9 ms` for a full rebuild; after `c89d367` they take `5.21 ms` vs `278.1 ms` (`53.4x`, §6.1).
+- **Read**: AlienDW AQL and `DwPlan` queries run on an O(1) live snapshot; `htap-delta-compact` folds the stripes into the base with an unchanged watermark. Modeled in Lean section 38 (stale-`tx-id` fencing, compaction preserving `SUM` and `COUNT`); verified by `tests/db/w13_htap_dw_delta_test.aln` and 600 Cycle 9 trials. 100 mutations into 100k rows take `6.04 ms` end to end vs `233.9 ms` for a full rebuild in W13; after `c89d367` they take `5.04 ms` (`309 us` apply) vs `238.9 ms` (`47.4x`, §6.1).
 
 ### 3.13 Distributed Joins, Secondary-Index Scatter-Gather & Change Streams (Wave 14, opt-in)
 - **Joins (`acr_dist_aql_join.aln`, 146 LOC)**: three shard opcodes on the `acr_dist_aql_alnr` session. `BJOIN` (69) ships a compact build relation to every primary, each shard hash-joins its owned KV rows locally (`INNER` or `LEFT`) and the coordinator k-way merges by probe pk; `CJOIN` (70) joins the KV and document tables on `id`, which route by the same key, so every pair is shard-local and nothing is shuffled (rows, or `COUNT` / `SUM(val)` / body-byte partials with 61-bit overflow failing closed); `SIDX` (71) answers `val = v` and `lo <= val <= hi` from a per-shard sorted `(val, pk)` index built lazily from the committed snapshot and never maintained by writes. Replies are cursor-paginated per shard; a build relation that does not fit one frame fails closed. Every shape equals the single-node oracle (`NULL` / `NaN` keys never match, `LEFT` pads exactly like `aql-hash-join`); modeled in Lean section 41 together with the 2PC `COMMIT` coalescing of the shard node (a `COMMIT`-only group waits at most 1 ms for the next `fdatasync`, and every held reply is released only after it, or failed with it).
@@ -499,7 +499,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
 - **Lookup soundness**: every secondary candidate is re-checked: its `loc` must still be the pk's current `loc` (so entries left by an overwrite or delete never match), and an inexact prefix bucket compares the stored value itself. This re-check is why RocksDB led 10M-row secondary lookups in Wave 10; Wave 11 covering indexes skip it (§6.1).
 - **Crash ordering**: heap writes always reach the OS before the WAL, and in sync mode the heap is `fdatasync`ed before the WAL commit; every update orders its steps (new index entries, then the pk entry, then removal of old entries) so any durable WAL prefix, including one an eviction wrote early, leaves only entries the `loc` check filters. Close and reopen recovers the last `pschema-commit`; an `ENOSYS` append falls back like the rest of the storage layer.
 - **Pager floors it relies on**: key-sorted `pager-update-batch` (one leaf locate per run from a cached parent, last write wins) and cascading redistribution through one or two full neighbours before a split (random-insert fill about 89% to 93%, 1M rows 4,524 to 4,297 pages). Lean section 23 models the `APG1` leaf packing, the redistribution invariants and the heap + index update coherence.
-- **Covering indexes and mmap mode (Wave 11-2)**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so queries skip the per-candidate primary lookup; crash safety comes from a dirty marker (pager key `-1`) staged before the first change after each commit and reset at every commit point, and an open that recovers it set rebuilds the covering slots. `pschema-open-mmap` reads through `db.pager_mmap` (resident frames first, then a CRC32C-swept read-only mapping of `pager.db`, plus a `heap.dat` mapping), falling back to the pool where `fd-mmap-ro` fails. At 10M rows the 16 MiB pool sweeps RocksDB 5/5 (index equality `305.6` vs `457.1 ms`, range `46.0` vs `131.4 ms`) and mmap mode beats LMDB on index and scan reads ([User Guide, W11-2](ALIEN-DB-GUIDE.md#w11-2-10m-row-pager_schema--opt-in-mmap-vs-rocksdb--lmdb)).
+- **Covering indexes and mmap mode (Wave 11-2)**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so queries skip the per-candidate primary lookup; crash safety comes from a dirty marker (pager key `-1`) staged before the first change after each commit and reset at every commit point, and an open that recovers it set rebuilds the covering slots. `pschema-open-mmap` reads through `db.pager_mmap` (resident frames first, then a CRC32C-swept read-only mapping of `pager.db`, plus a `heap.dat` mapping), falling back to the pool where `fd-mmap-ro` fails. At 10M rows the 16 MiB pool sweeps RocksDB 5/5 (index equality `305.6` vs `457.1 ms`, range `46.0` vs `131.4 ms`) and mmap mode beats LMDB on index and scan reads ([User Guide, Larger-Than-RAM Pager](ALIEN-DB-GUIDE.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
 
 ### 4.5 3-Tier `WalWriter` Durability Contract (`wal.aln`, Wave 11)
 `wal.aln` keeps its pure codec and replay FSM and adds a positional `WalWriter` (with the `WalDb` handle built on it) whose `WalSyncMode` states exactly what an acknowledgement means:
@@ -549,7 +549,7 @@ Today `--acr` fails closed on CLI `--caps <restrictive>`, `--check-contracts`, a
   - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, sealed `--verify-acr-file` gate)
   - **Scope & Abstraction Boundary:** Abstract frame-list transition system parameterized on an opaque integrity predicate `ValidFrame`. Proves exact recovery of last complete `TXN_COMMIT` prefix under arbitrary tail truncation and non-interleaved FSM transitions; includes non-vacuity witnesses. Byte-level LE framing, `header_crc32c`, and corrupted-length rejection are bridged via conformance tests and `ChaosDisk` fuzzing.
 - **MVCC Snapshot Isolation & True SSI** (`AlienDbSafety.lean`)
-  - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, 0 custom axioms, Lean 4.36.0: 356 sealed public theorems with `#print axioms` audits plus 154 private helper lemmas in `AlienDbSafety.lean`; 396 public proofs with the 30 extracted-code theorems of `AlienDbExtractedProof.lean` and the 10 `--verify` contracts)
+  - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, 0 custom axioms, Lean 4.36.0: 356 sealed public theorems with `#print axioms` audits plus 154 private helper lemmas in `AlienDbSafety.lean`; 429 public proofs with the 63 extracted-code theorems of `AlienDbExtractedProof.lean` across 11 shipped modules and the 10 `--verify` contracts)
   - **Scope & Abstraction Boundary:** Models `DbSnap` as abstract `Nat -> Option Row` (explicit assumption: Alien's 32-way HAMT implements finite-map semantics; tested by differential property checks). Proves snapshot immutability, monotonic reads (`tx_id <= snap_v`), First-Committer-Wins write-write conflict soundness for SI, and (landed in M4) 18 Cahill et al. True SSI theorems covering rw-antidependency pivot aborts, write-skew prevention, read-only optimization, phantom-range locks, and sticky-GC safety.
 - **Secondary Index Coherence** (`AlienDbSafety.lean`)
   - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`)
@@ -581,9 +581,9 @@ Today `--acr` fails closed on CLI `--caps <restrictive>`, `--check-contracts`, a
 - **Wave 14 Vacuum, Wasm Release, Distributed Joins, Change Streams, Multi-Shard HTAP & `ADBE` Proofs** (`AlienDbSafety.lean` sections 39-43, 50 theorems)
   - **Verification Method:** **Hand-modeled Lean 4** (`0 sorry`, 0 custom axioms, Lean 4.36.0)
   - **Scope & Abstraction Boundary:** See the section breakdown below. Totals: **356** sealed public theorems (154 private lemmas, 510 total) + **10** `--verify` = **366** public proofs; every public theorem has a `#print axioms` audit and depends only on `propext`, `Quot.sound` and `Classical.choice`.
-- **Wave 15 Extracted-Code Proofs** (`AlienDbExtractedProof.lean` over `AlienDbExtracted.lean`)
+- **Extracted-Code Proofs** (`AlienDbExtractedProof.lean` over `AlienDbExtracted.lean`)
   - **Verification Method:** **Mechanically extracted + Lean 4** (`alien-lean` extraction, `0 sorry`, Init-only, 0 custom axioms, Lean 4.36.0)
-  - **Scope & Abstraction Boundary:** **30** sealed public theorems (27 private lemmas, 57 total), each with a `#print axioms` audit, stated directly over `alien-lean` output of six shipped modules rather than a hand-written model: `backup_enc` `ADBE` v1 u32, suite, chunk-count and tag-overhead fixnum bounds (8); `embed_wasm_wal` `ADBW` v2/v3 frame u32, frame-length, opcode and overflow bounds (7); `types` u60 / i61 range predicates and size caps with `pager_wb` `APG1` `fixp` parity and `layout_word` injectivity (8); `pager_vacuum` error-code positivity and distinctness (2); `dw_dist_htap` `ShardRange` ownership and disjointness (5). `bench/verify/db/check-db-extraction.aln --check` re-extracts the modules and fails on any drift from the checked-in `AlienDbExtracted.lean`; `make verify-db` runs it before both proof files. AlienDB totals: **386** sealed Lean theorems (356 model + 30 extracted-code) + **10** `--verify` = **396** public proofs.
+  - **Scope & Abstraction Boundary:** **63** sealed public theorems (42 private lemmas, 105 total), each with a `#print axioms` audit, stated directly over `alien-lean` output of 11 shipped `lib/db/*.aln` modules rather than a hand-written model: `backup_enc` `ADBE` v1 u32, suite, chunk-count and tag-overhead fixnum bounds; `embed_wasm_wal` `ADBW` v2/v3 frame u32, frame-length, opcode and overflow bounds; `types` u60 / i61 range predicates and size caps; `pager_wb` `APG1` `fixp` parity and `layout_word` injectivity; `pager_vacuum` error-code positivity and distinctness; `dw_dist_htap` `ShardRange` ownership and disjointness; `embed_reactive_core` PAL buffer offset disjointness, int64 guard and 128-bit sum; `embed_wasm_accounts` staging row-count cap and linear-memory byte bounds; `acr_dist_alnr` interval routing, reroute safety and `move-ranges`; `sql_render` SQL identifier whitelist; and `pager_inline` entry/word bounds. `bench/verify/db/check-db-extraction.aln --check` re-extracts the modules and fails on any drift from the checked-in `AlienDbExtracted.lean`; `make verify-db` runs it before both proof files. AlienDB totals: **419** sealed Lean theorems (356 model + 63 extracted-code) + **10** `--verify` = **429** public proofs.
 - **Wave 14 Cycle 10 Property, Differential & Chaos Swarm**
   - **Verification Method:** **Property, differential & live chaos testing** (`tests/db/w14_chaos_c10_test.aln`)
   - **Scope & Abstraction Boundary:** **3,500/3,500 trials, 0 failures, `lingering=0`**: 700 `pager_vacuum` / inline-codec trials with real `strace` `fdatasync` `EIO`, `pwrite64` `ENOSPC`, `renameat` `EIO` and `renameat` `SIGKILL` injection; 700 native `--wasm-strip` / ordered-lane / `embed_wasm_wal` trials including 200 real `wasm32 --lib` runs under Node; 700 4- and 8-shard `dw_dist_htap` and `backup_enc` Suite 1 / Suite 2 trials; 700 live 4-shard TCP / mTLS join and `SIDX` trials; 700 live 4 x 3 replicated change-stream trials with leader failover and leaderless-window rediscovery.
@@ -651,16 +651,16 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
   - **AlienDB Arms:** AlienDB `graph.aln` native graph store
   - **Matched Conditions:** Identical 50k nodes, 250k bidirectional edges, exact result checksums
 
-### 6.1 Wave 15 Verified Results (Summary)
+### 6.1 Verified Results (Summary)
 
 <blockquote>
 
 **`OLTP, WAL & DISTRIBUTED`**
 
 - **Durable OLTP:** `14,323 TPS` durable TPCB with `fsync` (`1.6x-1.7x` PostgreSQL 17.2 across all `8` configs)
-- **Distributed `ALNR`:** `262.9k` 8-shard async ops/s and `6,330` `fsync` 2PC transfers/s
+- **Distributed `ALNR`:** `262.9k` 8-shard async ops/s and `6,330` `fsync` 2PC transfers/s (`4,604` on 2x3 quorum, quiet-window `wave_14_3`; post-hardening `maturation_m3` verified `9/9` at `215.8k` on a busy host)
 - **10M bulk ingest:** `1.40x` faster than LMDB (no-WAL) and `3.72x` faster than RocksDB (WAL)
-- **Live Zero-ETL HTAP:** `53.4x` faster incremental delta apply vs rebuild
+- **Live Zero-ETL HTAP:** `47.4x` faster incremental delta apply vs rebuild (`309 us` apply, `5.04 ms` E2E; `2.87 ms` 4-shard 50k)
 
 </blockquote>
 
@@ -669,9 +669,9 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 **`EMBEDDED, EDGE WASM & SIZE`**
 
 - **Embedded reads & analytics:** `8.3x-17.2x` faster `500k` PK lookups and `5.4x-31.1x` faster `1M` columnar aggs
-- **Compact footprints:** `84.25 KiB` gz `embed_lite_wasm` (`3.90x` smaller than `sql.js`) and `190.8 KiB` gz arm64 C-ABI
-- **Edge Wasm queries:** `48x-66x` faster `wasm32` PK lookups than `sql.js` (`5/5` sweep at `16 MiB` nursery)
-- **`ADBW` v3 Wasm WAL:** `8.71x` (Node) / `13.20x` (Bun) faster cold reload, `44.7x` less write amplification, and `3.93x-4.00x` faster commits than `sql.js`
+- **Compact footprints:** `82.75 KiB` gz `embed_lite_wasm` (`84,741 B` gz / `200,607 B` raw, `3.97x` smaller than `sql.js`, `-137.6 MiB` peak RAM) and `200.2 KiB` gz arm64 C-ABI
+- **Edge Wasm queries:** `176.2x` (Node) / `174.1x` (Bun) faster `wasm32` PK lookups and `18.6x-23.1x` faster `SUM` than `sql.js`
+- **`ADBW` v3 Wasm WAL:** `4.46x` (Node) / `4.42x` (Bun) faster 100-row commits (`44.7x` fewer bytes) and `21.18 ms` / `21.99 ms` full reload+query
 
 </blockquote>
 
@@ -679,8 +679,8 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 
 **`PROOFS & RELIABILITY`**
 
-- **Machine-checked proofs:** `396` public proofs (`356` model + `30` extracted-code + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** `63/63` `lib/db` modules passing `--strict-types -O2`
+- **Machine-checked proofs:** `429` public proofs (`356` model + `63` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
+- **Strict build gate:** `63/63` `lib/db` modules passing `--strict-types -O2` and `62/62` CI suites
 - **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>
@@ -733,10 +733,10 @@ Full methodology, every arm, and honest gaps: [User Guide §11](ALIEN-DB-GUIDE.m
   - **AlienDB (AlienQL):** **734 / 1,349 / 341 ns** (`44 ns` prepared key)
   - **Strongest OSS arm:** SQLite 3.54.1 1,636 / 3,150 ns (index + `json_tree`), 508 ns covering expression index
   - **Result:** **3/3**; the nested-specific covering index (508 ns) beats GIN on nested `@>`
-- **Lite profiles, `gzip -9 -n` (`results_lite_sizes_w12`, native `--wasm-strip --wasm-min-pages 16` release)**
-  - **AlienDB (AlienQL):** `embed_lite_wasm` **84.25 KiB** (`86,271 B`, under 85 KiB and the 100 KiB cap); `aql` core ELF **292.8 KiB**; `embed_lite_c` **190.8 KiB** arm64 Darwin
-  - **Strongest OSS / reference arm:** `embed_wasm` 167.6 KiB; `aql_multi` 537.5 KiB; `embed_wasm` 189.1 KiB arm64 Darwin
-  - **Result:** 49.73% / 45.53% smaller, C-ABI 0.90% larger (same-project baselines); 3.90x smaller than `sql.js`
+- **Lite profiles, `gzip -9 -n` (`results_lite_sizes_w12`, native `--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16` release)**
+  - **AlienDB (AlienQL):** `embed_lite_wasm` **82.75 KiB** (`84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, under the 100 KiB cap); `aql` core ELF **309.0 KiB**; `embed_lite_c` **200.2 KiB** arm64 Darwin / **203.8 KiB** AArch64 Linux / **214.3 KiB** x86-64
+  - **Strongest OSS / reference arm:** `embed_wasm` 166.3 KiB (`396,340 B` raw); `aql_multi` 566.6 KiB; `embed_wasm` 188.7 KiB arm64 Darwin
+  - **Result:** 50.24% / 45.46% smaller (same-project baselines); **3.97x** smaller than `sql.js` (`328.5 KiB`)
 - **`wasm32` vs `sql.js` 1.17.0, 16 MiB nursery, Node 24.19.0: packed build / per-row host calls / 50k PK / 5k secondary / aggregate (`results_edge_w10`, `wave_13_2`)**
   - **AlienDB (AlienQL):** **5.996 / 7.816 / 10.00 / 11.58 / 0.326 ms**
   - **Strongest OSS arm:** `sql.js` 13.081 / 15.838 / 481.5 / 52.97 / 2.91 ms
@@ -757,14 +757,14 @@ Full methodology, every arm, and honest gaps: [User Guide §11](ALIEN-DB-GUIDE.m
   - **AlienDB (AlienQL):** Cold checkpoint reload **11.24 / 9.18 ms**; reload + query + torn tail **24.28 / 25.35 ms**; checkpoint encode + copy **6.96 / 8.92 ms**
   - **Baseline (`ADBW` v2):** 97.85 / 121.13; 116.24 / 129.27; 20.92 / 24.64 ms
   - **Result:** **8.71x / 13.20x**, **4.79x / 5.10x**, **3.00x / 2.76x** (same-engine baseline)
-- **`embed_wasm_wal` v3 vs `sql.js` `db.export()`: persist 100 rows, Node / Bun (`wave_15_2`)**
-  - **AlienDB (AlienQL):** **0.761 / 0.784 ms**, `6,228 B`
-  - **Strongest OSS arm:** 2.986 / 3.136 ms, `278,528 B`
-  - **Result:** **3.93x / 4.00x**, 44.7x fewer bytes; cold reload 38x / 19x and reload + query 13x / 12x slower
-- **`wasm32` vs `sql.js` rerun, Node / Bun (`results_edge_w10` `wave_15_2`, 9 samples)**
-  - **AlienDB (AlienQL):** 16 MiB nursery: 50k PK **10.09 / 11.03 ms**, packed build **7.03 / 8.76 ms**
-  - **Strongest OSS arm:** 494.13 / 778.84 ms; 9.22 / 12.21 ms
-  - **Result:** **5/5** on both; stock 4 MiB nursery 3/5 Node, 4/5 Bun
+- **`embed_wasm_wal` v3 vs `sql.js` `db.export()`: persist 100 rows & full reload, Node / Bun (`results_wasm_wal_w14` `maturation_m2`)**
+  - **AlienDB (AlienQL):** 100-row persist **0.859 / 0.733 ms** (`6,228 B`); cold checkpoint reload **8.96 / 8.50 ms**; full reload + query **21.18 / 21.99 ms**; checkpoint publish **10.20 / 11.10 ms**
+  - **Strongest OSS arm:** `sql.js` 3.831 / 3.238 ms (`278,528 B`); reload + query 1.809 / 1.895 ms
+  - **Result:** **4.46x / 4.42x** commit persist, 44.7x fewer bytes; full reload + query 11.7x / 11.6x slower
+- **`wasm32` vs `sql.js` rerun, Node / Bun (`results_edge_w10` `maturation_m2`, 9 samples)**
+  - **AlienDB (AlienQL):** 16 MiB nursery: 50k PK **2.83 / 4.38 ms**, 50x `SUM` **1.43 / 1.23 ms**, 10k host-rows **6.85 / 7.55 ms**; solo `sum_ge(50000)` peak RAM **193 pages (`12.1 MiB`, -137.6 MiB vs prior)**
+  - **Strongest OSS arm:** 499.23 / 762.84 ms PK; 26.58 / 28.07 ms `SUM`; 19.49 / 16.54 ms host-rows
+  - **Result:** **176.2x / 174.1x** PK lookups, **18.6x-23.1x** `SUM` across 4 MiB and 16 MiB nurseries
 - **Distributed `ALNR` group commit, `fsync` (`results_dist_alnr_w11`, W12-3)**
   - **AlienDB (AlienQL):** 2PC **13,048.4** (1x1) to 4,053.4 (8x1) committed/s; point 23,193.7-28,920.3 ops/s
   - **Baseline:** Wave 11 baseline 1,313.4-1,666.6 2PC/s, 5,637.7-14,247.2 point ops/s
@@ -773,28 +773,29 @@ Full methodology, every arm, and honest gaps: [User Guide §11](ALIEN-DB-GUIDE.m
   - **AlienDB (AlienQL):** `async` point **203,684.2** (8x1) and 90,859.6-173,379.0 ops/s (1x1-4x1); `fsync` 1x1 point 34,574.2, 2PC 15,423.2 committed/s
   - **Baseline:** Wave 12 `async` point 74,340.1-164,475.4 ops/s
   - **Result:** `async` point 1.21x-1.23x over W12 (0.94x-1.04x of W11); `fsync` 1.00x-1.49x point
-- **Distributed `ALNR` W14-3 (`results_dist_alnr_w11` `wave_14_3`)**
-  - **AlienDB (AlienQL):** `async` point **262,938.4** (8x1); `fsync` 2PC **6,329.8** (8x1), **21,107.0** (1x1); 2x3 quorum 2PC **4,603.7**
+- **Distributed `ALNR` W14-3 quiet-window & post-hardening verification (`results_dist_alnr_w11` `wave_14_3` + `maturation_m3`)**
+  - **AlienDB (AlienQL, quiet-window `wave_14_3`, `loadavg=30.82`):** `async` point **262,938.4** (8x1); `fsync` 2PC **6,329.8** (8x1), **21,107.0** (1x1); 2x3 quorum 2PC **4,603.7**
+  - **Post-hardening verification (`maturation_m3`, `loadavg=63.17`):** `async` point **215,810.3** (8x1); `fsync` 2PC **5,233.8** (8x1), **18,623.9** (1x1); 2x3 quorum 2PC **3,431.1**; **9/9** configs `checksum_verified=true` with 2PC payload digest & durable primary epoch fencing active
   - **Baseline:** Wave 13 203,684.2 / 4,260.1 / 15,423.2 / 3,109.0
-  - **Result:** 1.29x / 1.48x / 1.36x / 1.48x (same-project baseline)
+  - **Result:** Quiet-window 1.29x / 1.48x / 1.36x / 1.48x (same-project baseline); post-hardening run verifies all 9 configs under busy-host load
 - **Distributed joins and `SIDX`, 40k rows, 1 vs 8 shards (`results_dist_aql_w13` `wave_14_3`)**
-  - **AlienDB (AlienQL):** broadcast join **400.6**, co-partitioned agg **5,227.0**, rows **2,982.4**, `SIDX` range **6,497.7** QPS; 0 parity mismatches
-  - **Baseline:** 1 shard: 49.2 / 960.8 / 711.4 / 4,003.1 QPS
-  - **Result:** 8.1x / 5.4x / 4.2x / 1.6x; `SIDX` eq 0.34x (fan-out)
+  - **AlienDB (AlienQL):** broadcast join **429.5** (`430 q/s`), co-partitioned agg **6,085.2**, rows **3,382.8**, `SIDX` range **6,884.6** q/s; 0 parity mismatches
+  - **Baseline:** 1 shard: 43.6 / 512.9 / 491.0 / 4,517.1 q/s
+  - **Result:** 9.85x / 11.86x / 6.88x / 1.52x; `SIDX` eq 0.33x (fan-out)
 - **Multi-shard change stream, 4 shards (`results_dist_aql_w13` `wave_14_3`)**
-  - **AlienDB (AlienQL):** `4,000/4,000` exactly once, **p50 130 µs**, p99 622 µs
-  - **Result:** 52,746 events/s
+  - **AlienDB (AlienQL):** `4,000/4,000` exactly once, **p50 132 us**, p99 702 us
+  - **Result:** 51,668 events/s
 - **`dw_dist_htap` 4 / 8 shards, 50k rows, end to end (`results_htap_dw_delta_w13` `wave_14_4`)**
-  - **AlienDB (AlienQL):** **4.17 / 4.08 ms** (100k rows: 5.40 / 5.86 ms)
-  - **Result:** Under 5 ms (same-engine)
+  - **AlienDB (AlienQL):** **2.87 / 3.30 ms** (100k rows: 5.18 / 8.32 ms)
+  - **Result:** Under 3.5 ms at 50k rows (same-engine)
 - **`dw_htap_delta` 100 / 1,000 / 5,000 mutations into 100k rows, end to end (`results_htap_dw_delta_w13`, `wave_14_4`)**
-  - **AlienDB (AlienQL):** **5.21 / 6.73 / 17.64 ms** (W13: `6.04 / 8.26 / 19.01 ms`); 10-stripe compaction **0.69 ms**
-  - **Baseline:** Full stock AlienDW rebuild 278.1 / 235.0 / 236.1 ms
-  - **Result:** **53.4x / 34.9x / 13.4x** (same-engine baseline)
+  - **AlienDB (AlienQL):** **5.04 / 6.45 / 14.95 ms** (`309 us` apply for 100 muts; W13: `6.04 / 8.26 / 19.01 ms`); 10-stripe compaction **0.129 ms**
+  - **Baseline:** Full stock AlienDW rebuild 238.9 / 223.8 / 219.8 ms
+  - **Result:** **47.4x / 34.7x / 14.7x** (same-engine baseline)
 - **Distributed AQL pushdown, 40k rows, 1 vs 8 shards (`results_dist_aql_w13`)**
-  - **AlienDB (AlienQL):** scan **683.1**, `GROUP BY` **361.1**, top-10 **782.7**, RRF **464.6** q/s on 8 shards; every result equal to the single-node `aql` answer
-  - **Baseline:** Same queries on 1 shard: 63.7 / 35.5 / 56.0 / 30.6 q/s
-  - **Result:** 10.2x-15.2x (all shards on one host)
+  - **AlienDB (AlienQL):** scan **779.9**, `GROUP BY` **532.0**, top-10 **967.1**, RRF **550.3** q/s on 8 shards; every result equal to the single-node `aql` answer
+  - **Baseline:** Same queries on 1 shard: 71.3 / 38.8 / 68.5 / 33.5 q/s
+  - **Result:** 10.9x-16.4x (all shards on one host)
 - **Keep-alive mTLS pool, `fsync` 1 / 4 / 8 clients (`results_mtls_pool_w12`)**
   - **AlienDB (AlienQL):** **2,247.2 / 4,264.1 / 9,017.5 TPS**; 15,534.3 pipelined
   - **Baseline:** Fresh handshake 426.5 / 1,550.4 / 2,409.1 TPS
@@ -826,28 +827,28 @@ Full methodology, every arm, and honest gaps: [User Guide §11](ALIEN-DB-GUIDE.m
 
 Every `.aln` module obeys Alien's Wave R0 modularity caps (`<= 2,000 LOC/file`, `<= 150 LOC/fn`, target `<= 80-100 LOC/fn`, concise `;;` docblocks, zero em dashes, `alien-fmt --check`).
 
-### 7.1 Module Map (63 Modules, 38,683 LOC)
+### 7.1 Module Map (63 Modules, 39,318 LOC)
 
-All 63 `lib/db/*.aln` modules build under `--strict-types -O2` (**63/63 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects, and the four ACR modules whose imports need `!exec` (`acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`) as `--acr` ELFs) and pass `alien-fmt --check`; the largest file is `pager.aln` at `1,974` LOC (cap `2,000`; `wal.aln` is down to `1,892`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `38,683` (27 core / lite modules, `17,388` LOC; 36 opt-in modules, `21,295` LOC). There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](ALIEN-DB-GUIDE.md#2-module-map). The first four layers are the 27-module core / lite profile (17,388 LOC) checked by the import-graph gate (§2.4); the last five are the 36 opt-in modules (21,295 LOC). The `ChaosDisk` simulator now lives outside the library in `tests/db/fixtures/chaos_disk.aln`, and release Wasm stripping is the compiler's native `--wasm-strip` flag.
+All 63 `lib/db/*.aln` modules build under `--strict-types -O2` (**63/63 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects, and the four ACR modules whose imports need `!exec` (`acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`) as `--acr` ELFs) and pass `alien-fmt --check`; the largest files are `pager.aln` at `1,995` LOC and `wal.aln` at `1,994` LOC (cap `2,000`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `39,318` (27 core / lite modules, `17,788` LOC; 36 opt-in modules, `21,530` LOC). There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](ALIEN-DB-GUIDE.md#2-module-map). The first four layers are the 27-module core / lite profile (17,788 LOC) checked by the import-graph gate (§2.4); the last five are the 36 opt-in modules (21,530 LOC). The `ChaosDisk` simulator lives outside the library in `tests/db/fixtures/chaos_disk.aln`, and release Wasm stripping is the compiler's native `--wasm-strip` flag.
 
-- **Core: pure engine** (`--caps none`, 9 modules, 5,416 LOC)
-  - `types` (826), `btree` (880), `cidx` (224), `store` (1,214), `dense` (139), `dsl` (194), `ssi` (632), `aql` (839), `aql_opt` (468)
-- **Core: storage & durability** (`!fs !fs-ro !try`; `wal` keeps a pure codec, `pager_gap` / `pager_inline` are pure; 10 modules, 9,814 LOC)
-  - `wal` (1,892), `wal_fast` (337), `storage` (952), `pager` (1,974), `pager_wb` (499), `pager_gap` (483), `pager_inline` (365), `pager_mmap` (503), `pager_schema` (1,638), `pitr` (1,171)
-- **Core: embedded lite** (`--lib`; `embed_lite_core` and `embed_reactive_core` are export-free; 7 modules, 1,432 LOC)
-  - `embed_c` (261), `embed_reactive` (91), `embed_reactive_core` (348), `embed_wasm_accounts` (276), `embed_lite_core` (98), `embed_lite_wasm` (236), `embed_lite_c` (122)
-- **Core: network server** (`--acr`, 1 module, 726 LOC)
-  - `acr_alnr_srv` (726)
-- **Opt-in: pure multimodal & tooling** (`--caps none`, 14 modules, 9,079 LOC)
-  - `aql_multi` (214), `branch` (161), `sql_render` (567), `graph` (354), `graph_sql` (61), `vector` (1,598), `vector_quant` (789), `vector_1m` (870), `fts` (1,499), `fts_codec` (537), `jsonb` (1,300), `jsonb_gin` (648), `ai_memory` (401), `pitr_multi` (80)
-- **Opt-in: storage extensions & backup** (`!fs !fs-ro !try`; `backup_enc` is pure; 4 modules, 1,685 LOC)
-  - `pager_schema_jsonb` (53), `pager_vacuum` (443), `vector_1m_io` (442), `backup_enc` (747)
-- **Opt-in: distributed `ALNR` shells** (`--acr`, 11 modules, 7,137 LOC)
-  - `acr_raft_tcp` (1,399), `acr_mtls` (134), `acr_dist_alnr_node` (1,858), `acr_dist_alnr_side` (121), `acr_dist_alnr` (1,010), `acr_dist_aql_push` (630), `acr_dist_aql_alnr` (575), `acr_dist_aql_join` (155), `acr_dist_stream` (239), `acr_alnr_client` (318), `vector_acr` (698)
+- **Core: pure engine** (`--caps none`, 9 modules, 5,508 LOC)
+  - `types` (826), `btree` (966), `cidx` (224), `store` (1,219), `dense` (140), `dsl` (194), `ssi` (632), `aql` (839), `aql_opt` (468)
+- **Core: storage & durability** (`!fs !fs-ro !try`; `wal` keeps a pure codec, `pager_gap` / `pager_inline` are pure, 10 modules, 10,113 LOC)
+  - `wal` (1,994), `wal_fast` (340), `storage` (1,010), `pager` (1,995), `pager_wb` (553), `pager_gap` (483), `pager_inline` (365), `pager_mmap` (503), `pager_schema` (1,639), `pitr` (1,231)
+- **Core: embedded lite** (`--lib`; `embed_lite_core` and `embed_reactive_core` are export-free, 7 modules, 1,440 LOC)
+  - `embed_c` (261), `embed_reactive` (91), `embed_reactive_core` (348), `embed_wasm_accounts` (273), `embed_lite_core` (110), `embed_lite_wasm` (235), `embed_lite_c` (122)
+- **Core: network server** (`--acr`, 1 module, 727 LOC)
+  - `acr_alnr_srv` (727)
+- **Opt-in: pure multimodal & tooling** (`--caps none`, 14 modules, 9,081 LOC)
+  - `aql_multi` (214), `branch` (161), `sql_render` (567), `graph` (354), `graph_sql` (63), `vector` (1,598), `vector_quant` (789), `vector_1m` (870), `fts` (1,499), `fts_codec` (537), `jsonb` (1,300), `jsonb_gin` (648), `ai_memory` (401), `pitr_multi` (80)
+- **Opt-in: storage extensions & backup** (`!fs !fs-ro !try`; `backup_enc` is pure, 4 modules, 1,713 LOC)
+  - `pager_schema_jsonb` (53), `pager_vacuum` (453), `vector_1m_io` (454), `backup_enc` (753)
+- **Opt-in: distributed `ALNR` shells** (`--acr`, 11 modules, 7,333 LOC)
+  - `acr_raft_tcp` (1,457), `acr_mtls` (141), `acr_dist_alnr_node` (1,942), `acr_dist_alnr_side` (121), `acr_dist_alnr` (1,016), `acr_dist_aql_push` (664), `acr_dist_aql_alnr` (575), `acr_dist_aql_join` (161), `acr_dist_stream` (240), `acr_alnr_client` (318), `vector_acr` (698)
 - **Opt-in: HTAP bridges** (pure, 4 modules, 2,630 LOC)
   - `dw_bridge` (862), `dw_live_bridge` (289), `dw_htap_delta` (1,066), `dw_dist_htap` (413)
-- **Opt-in: full embedded & Wasm WAL** (`--lib`, 3 modules, 764 LOC)
-  - `embed_wasm` (254), `embed_wasm_host_rows` (47), `embed_wasm_wal` (463)
+- **Opt-in: full embedded & Wasm WAL** (`--lib`, 3 modules, 773 LOC)
+  - `embed_wasm` (254), `embed_wasm_host_rows` (47), `embed_wasm_wal` (472)
 
 Wave 10 added `cidx`, `aql`, `acr_dist_aql`, `pager_schema`, `acr_alnr_srv` and `embed_wasm` (§3.6, §3.7, §4.4). Wave 11 added `pager_mmap` (§4.4), `aql_opt` and `branch` (§3.8), and `acr_dist_alnr_node`, `acr_dist_alnr` and `acr_aql_stream` (§3.9); `wal` gained the 3-tier `WalWriter` (§4.5). Wave 12 added `wal_fast`, `pager_gap`, `pager_inline` (§4.7), `pager_schema_jsonb`, `jsonb_gin`, `aql_multi`, `pitr_multi`, `graph_sql`, `ai_memory`, `dw_live_bridge`, `acr_alnr_client` (§3.10), `embed_lite_wasm`, `embed_lite_c`, `embed_wasm_accounts` and `embed_wasm_host_rows`, and drew the core / opt-in boundary (§2.4). Wave 13 added `acr_dist_alnr_side`, `acr_dist_aql_push` and `acr_dist_aql_alnr` (§3.11), `dw_htap_delta` (§3.12) and `embed_wasm_wal` (§4.9), and grew `pager` / `pager_wb` / `pager_gap` with the write buffer and no-WAL mode (§4.8). Wave 14 added `pager_vacuum` (§4.10), `wasm_release` (§4.9), `acr_dist_aql_join` and `acr_dist_stream` (§3.13), `dw_dist_htap` (§3.14) and `backup_enc` (§3.15). Wave 15 added the core `embed_lite_core` and `embed_reactive_core` (§2), removed `wasm_release` (replaced by native `--wasm-strip`) and moved `chaos_disk` to `tests/db/fixtures/`. The Tier-1 pruning removed ten superseded modules (`acr_shard`, `acr_dist_aql`, `acr_2pc`, `acr_raft_2pc`, `acr_elastic`, `acr_cdc_durable`, `acr_aql_stream`, `tier25`, `tier25_auto`, `graph_acr`; `7,747` LOC) and unified the distributed profile on the multi-process `ALNR` engine (§2.2).
 
@@ -901,6 +902,9 @@ Wave 10 added `cidx`, `aql`, `acr_dist_aql`, `pager_schema`, `acr_alnr_srv` and 
 - **M15: Tier-1 Pruning (Distributed Stack Unified on Multi-Process `ALNR`)** (**Landed**)
   - **Modules / Deliverables:** Removed `lib/db/{acr_shard,acr_dist_aql,acr_2pc,acr_raft_2pc,acr_elastic,acr_cdc_durable,acr_aql_stream,tier25,tier25_auto,graph_acr}.aln` (`7,747` LOC) with their sole-purpose suites (`tests/db/{acr_db_test,acr_dist_aql_w10_test,fullstack_tier25_raft2pc_test,jepsen_2pc_test,jepsen_elastic_test,r66_raft2pc_journal_compact_test,tier25_test,twopc_log_tail_test,w6_bugswarm_c1_test}.aln`) and benchmarks (`bench/db/bench_tier25_cold.aln`, `bench/db/bench_stream_vs_pg17.py`); mixed suites keep every surviving-module case
   - **Acceptance Criteria:** 63 modules / 38,683 LOC (27 core / lite, 36 opt-in), **63/63** `--strict-types -O2` and `alien-fmt --check`; `make test-db` **62/62** suites; `make verify-db` unchanged (356 model + 30 extracted-code theorems, 0 sorry); zero imports of removed modules
+- **M16: Durability, Security & Wasm Hardening, 63 Extracted-Code Proofs (429 Public Proofs) & Refreshed Benchmarks** (**Landed**)
+  - **Modules / Deliverables:** Pager `sync=0` WAL `fdatasync` barrier, single-`pwrite` WAL block, and per-file vacuum generation word (`pager.aln`, `pager_wb.aln`, `pager_vacuum.aln`); `O_CREAT|O_EXCL|O_NOFOLLOW` `schema.aps.tmp` staging (`pager_schema.aln`); `wal_fast.aln` 32 KiB batched checkpoint; streaming chunked WAL replay and sticky `last-ckpt-err` (`wal.aln`, `storage.aln`); 2PC payload digest verification and durable primary epoch fencing (`acr_dist_alnr*.aln`); Raft torn-tail atomic truncation and corrupt-metadata fail-closed (`acr_raft_tcp.aln`); persisted monotonic `backup_gen` and atomic `CDashboard` in `examples/db/notes_web_app.aln`; `AlienDbExtractedProof.lean` expanded to **63** public theorems across **11** shipped `lib/db/*.aln` modules (**429** public proofs total, 0 sorry, 0-drift gate); refreshed `results_lite_sizes_w12.json`, `results_edge_w10.json` (`maturation_m2` + `wasm_peak_memory_pages`), `results_wasm_wal_w14.json` (`maturation_m2`), and `results_dist_alnr_w11.json` (`maturation_m3`)
+  - **Acceptance Criteria:** 63 modules / 39,318 LOC (27 core / lite `17,788` LOC + 36 opt-in `21,530` LOC; max file `pager.aln` `1,995` LOC, `wal.aln` `1,994` LOC), **63/63** `--strict-types -O2` and `alien-fmt --check`; `make test-db` **62/62** suites; `make verify-db` **429** public proofs (356 model + 63 extracted-code across 11 modules + 10 `--verify`, `0 sorry`); stripped `embed_lite_wasm` **82.75 KiB** (`84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, `3.97x` smaller than `sql.js`), solo `sum_ge(50000)` peak RAM **193 pages (`12.1 MiB`, `-137.6 MiB`)**, Wasm PK **176.2x** Node / **174.1x** Bun, Wasm WAL **4.46x / 4.42x** 100-row commit persist, and **9/9** `checksum_verified=true` on post-hardening `ALNR` `maturation_m3` (`215.8k` on busy host vs `262.9k` quiet-window `wave_14_3`)
 
 ### 7.3 Dogfooding Apps (`examples/db/`)
 

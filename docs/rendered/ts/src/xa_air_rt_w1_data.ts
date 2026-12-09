@@ -1047,6 +1047,19 @@ function xaAirRtW1dHelperPart01(): unknown {
       [sym("attrs"), sym("noreturn")],
       [sym("call-void"), "rt_restore_heap_regs"],
       [
+        sym("if"),
+        [
+          sym("not"),
+          [
+            sym("or"),
+            [sym("=="), sym("mx"), 33554432n],
+            [sym("=="), sym("mx"), 134217724n],
+            [sym("=="), sym("mx"), 268435456n]
+          ]
+        ],
+        [sym("tailcall"), "rt_prim_oob"]
+      ],
+      [
         sym("let*"),
         [
           [
