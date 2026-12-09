@@ -1790,6 +1790,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{205}:
       case int64_t{206}:
       case int64_t{208}:
+      case int64_t{239}:
+      case int64_t{240}:
+      case int64_t{241}:
+      case int64_t{242}:
       {
         const auto d = xav_i1(ins);
         const auto s = xav_i2(ins);
@@ -3304,6 +3308,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{232}:
       case int64_t{234}:
       case int64_t{237}:
+      case int64_t{239}:
+      case int64_t{240}:
+      case int64_t{241}:
+      case int64_t{242}:
       {
         return int64_t{0};
       }

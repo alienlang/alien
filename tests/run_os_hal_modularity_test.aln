@@ -56,7 +56,7 @@
      ()
      ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*flash-erase*" "-*flash-program*" "-*flash-write*"
       "-os_hal_spinor/*erase*" "-os_hal_spinor/*program*" "-os_hal_spinand/*erase*" "-os_hal_spinand/*program*"
-      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
      ("native"))
     ("T0-x64-nor" "board" "T0" "T0 on x86-64 with a SPI-NOR boot part" ("os_hal_spinor") () ("os_hal_spinand" "os_hal_psci")
      () () ("native"))
@@ -72,7 +72,8 @@
      ("os_sys" "str" "os_dev_access" "os_hal_core" "os_hal_flash*" "os_hal_spi*" "os_time*" "os_power*" "os_rng"
       "os_hal_sim_*" "crypto*" "acr_tls*")
      ()
-     ("+os_hal_stage1/stage1-scrub-and-enter" "+os_hal_stage1/tpm-retire-buffers" "-*flash-erase*" "-*flash-program*")
+     ("+os_hal_stage1/stage1-scrub-and-enter" "+os_hal_stage1/tpm-retire-buffers" "+os_hal_stage1/otp-uds-read-once"
+      "-*flash-erase*" "-*flash-program*")
      ("native"))
     ("T1" "base" "T0" "embedded-io"
      ("os_power_xn" "os_hal_i2c" "os_hal_dma" "os_hal_flash")
@@ -83,7 +84,7 @@
      ()
      ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*flash-erase*" "-*flash-program*" "-*flash-write*"
       "-os_hal_spinor/*erase*" "-os_hal_spinor/*program*" "-os_hal_spinand/*erase*" "-os_hal_spinand/*program*"
-      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
      ("native"))
     ("T1-x64-nor" "board" "T1" "T1 on x86-64 with SPI-NOR, no DTB, no GIC" ("os_hal_spinor") ()
      ("os_hal_spinand" "os_hal_psci" "os_hal_fdt" "os_hal_gic") () () ("native"))
@@ -121,7 +122,7 @@
      ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_tpm" "os_hal_otp" "os_hal_rot_drv"
       "os_hal_stage1" "os_hal_sim_*" "browser/*" "db/*" "touch/*" "web/*" "mvc/*")
      ()
-     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
      ("native"))
     ("T2-RoT" "optional" "T2" "T2 on boards with a TPM or OTP"
      ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
@@ -136,14 +137,14 @@
       "os_hal_nvme" "os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_tpm" "os_hal_otp"
       "os_hal_rot_drv" "os_hal_stage1" "os_hal_sim_*")
      ("examples/alien_os/web_hal_bridge.mjs")
-     ("+os_hal_core/hal-drive" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+     ("+os_hal_core/hal-drive" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
      ("native" "wasm32-web"))
     ("T3-HW" "base" "T2" "desktop-hw"
      ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor")
      ()
      ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv" "os_hal_sim_*" "db/*" "touch/*" "mvc/*")
      ()
-     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
      ("native"))
     ("T3-HW-RoT" "optional" "T3-HW" "T3-HW on boards with a TPM or OTP"
      ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
@@ -168,7 +169,7 @@
     ("os_hal_types" "ahal-2a" 400 ("result"))
     ("os_hal_leaf" "ahal-2a" 700 ("result" "os_hal_types"))
     ("os_hal_core" "ahal-2a" 1400 ("result" "os_sys" "os_dev_access" "os_hal_types"))
-    ("os_hal_stage1" "ahal-8" 500 ("result" "os_hal_leaf" "os_hal_tpm"))
+    ("os_hal_stage1" "ahal-8" 500 ("result" "os_hal_leaf" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
     ("os_hal_uart" "ahal-3" 600 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_gpio" "ahal-3" 600 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_spi" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
@@ -185,8 +186,8 @@
     ("os_power_xn" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_power"))
     ("os_hal_fdt" "ahal-5" 1000 ("result" "os_hal_core"))
     ("os_hal_acpi" "ahal-5" 1300 ("result" "os_hal_core"))
-    ("os_hal_pci" "ahal-5" 1400 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_pci" "ahal-5" 1400 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core"))
@@ -194,12 +195,12 @@
     ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core"))
     ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core"))
     ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core"))
-    ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_leaf"))
-    ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_leaf"))
-    ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp"))
+    ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_types"))
+    ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_types"))
+    ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
     ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_bus" "ahal-3" 1400 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core"))
+    ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core"))))
 
 
@@ -207,13 +208,11 @@
 ;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_hal_stage1" "ahal-8")
-    ("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power_xn" "ahal-4b")
-    ("os_hal_pci" "ahal-5") ("os_hal_iommu" "ahal-5")
+  '(("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power_xn" "ahal-4b")
     ("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
-    ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6") ("os_hal_tpm" "ahal-8")
-    ("os_hal_otp" "ahal-8") ("os_hal_rot_drv" "ahal-8")
-    ("os_hal_sim_plat" "ahal-5") ("os_hal_sim_dev" "ahal-6") ("examples/alien_os/web_hal_bridge.mjs" "ahal-4b")))
+    ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
+    ("os_hal_sim_dev" "ahal-6")
+    ("examples/alien_os/web_hal_bridge.mjs" "ahal-4b")))
 
 ;; True iff module or artifact x is listed as pending.
 (def- pending-p ((x str)) -> bool
@@ -676,10 +675,10 @@
           (ck "build_hal native-only profiles skip wasm" (s/contains out "[SKIP] T0 wasm32-web: not a wasm32-web profile"))
           (ck "build_hal symbol rules" (and (s/contains out "[SYMS] T0 native probe")
                                             (s/contains out "[SYMS] T1 native probe")
-                                            (s/contains out "symbol rules: 11 violations: 0")))
+                                            (s/contains out "symbol rules: 12 violations: 0")))
           (ck "build_hal bridge artifact" (or (s/contains out "[SKIP] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs pending")
                                              (s/contains out "[ARTIFACT] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs present")))
-          (ck "build_hal pending skips" (s/contains out "[SKIP] BOOT-STAGE1"))
+          (ck "build_hal BOOT-STAGE1 complete & T3-HW pending" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "[SKIP] T3-HW")))
           (ck "build_hal no violation" (not (s/contains out "[FAIL]"))))))
 
 ;; Write file path with text, creating its directory.

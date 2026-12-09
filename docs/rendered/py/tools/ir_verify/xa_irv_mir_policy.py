@@ -382,7 +382,7 @@ def xav_amir_jtbl_bounds_err(ins: list[Any], st: XaiAmirSt, tlbl: str, span: int
 # Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 # Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 # raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-# rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+# rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 # local
 def xav_amir_rt_core_allow_p(lbl: str) -> bool:
     if (al_len(lbl) < 6):
@@ -1085,6 +1085,10 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             return 2
         elif al_equal(nm, "rt_b_at"):
             return 2
+        elif al_equal(nm, "rt_b_adler32_combine"):
+            return 3
+        elif al_equal(nm, "rt_b_adler32_update"):
+            return 4
         else:
             return -1
     elif al_equal(__xar_case_k, 98):
@@ -1099,6 +1103,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_sha512") or
             al_equal(nm, "rt_b_bytes_sha384") or
             al_equal(nm, "rt_b_bytes_sha1") or
+            al_equal(nm, "rt_b_bytes_hmac_sha256_init") or
             al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
@@ -1116,7 +1121,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_scan_atom") or
             al_equal(nm, "rt_b_bytes_find_html_special") or
             al_equal(nm, "rt_b_bytes_aes128_ecb_block") or
-            al_equal(nm, "rt_b_bytes_hmac_sha1")):
+            al_equal(nm, "rt_b_bytes_hmac_sha1") or
+            al_equal(nm, "rt_b_bytes_hmac_sha256_mac")):
             return 2
         elif (al_equal(nm, "rt_b_bytes_patch_u32") or
             al_equal(nm, "rt_b_bytes_write_file") or
@@ -1168,7 +1174,10 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_cdar") or
             al_equal(nm, "rt_b_char_code")):
             return 1
-        elif (al_equal(nm, "rt_b_crc32c_str") or al_equal(nm, "rt_b_crc32c_u8_vec")):
+        elif (al_equal(nm, "rt_b_crc32c_str") or
+            al_equal(nm, "rt_b_crc32c_u8_vec") or
+            al_equal(nm, "rt_b_crc32_ieee_str") or
+            al_equal(nm, "rt_b_crc32_ieee_u8_vec")):
             return 4
         else:
             return -1
@@ -1918,7 +1927,8 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_str_range_to_str") or
         al_equal(tgt, "rt_str_range_to_sym") or
         al_equal(tgt, "rt_crc32c_hw") or
-        al_equal(tgt, "rt_sha256_blocks_shani")):
+        al_equal(tgt, "rt_sha256_blocks_shani") or
+        al_equal(tgt, "rt_sha1_blocks_shani")):
         return 3
     elif (al_equal(tgt, "rt_map_get_str_range") or
         al_equal(tgt, "rt_str_range_eq") or

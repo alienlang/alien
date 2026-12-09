@@ -89,6 +89,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_air_rt_w1_data_aead.aln",
         "xa_air_rt_w1_data_blake2b.aln",
         "xa_air_rt_w1_data_sha1.aln",
+        "xa_air_rt_w1_data_hmac.aln",
         "xa_air_rt_w1_sys.aln",
         "xa_air_rt_w1_sys_gc.aln",
         "xa_air_rt_w1_sys_gc_b.aln",

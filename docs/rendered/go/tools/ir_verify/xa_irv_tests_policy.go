@@ -3178,6 +3178,7 @@ func xavFuzzGenSymNeg(i int64, s int64) struct{ Head bool; Tail []any } {
 		"rt_pal_mprotect",
 		"rt_gc_run",
 		"rt_sha256_blocks_shani",
+		"rt_sha1_blocks_shani",
 		"rt_crc32c_hw",
 		"rt_cstr_to_num",
 		"rt_acr_tcp_read_core",

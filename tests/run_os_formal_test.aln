@@ -756,6 +756,18 @@
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
           (vec "docs/benchmarks.md" (cat "**" p "** public (`" tot "` total) Init-only Lean 4.36.0 microkernel proofs")))))
 
+;; Extract the AlienOS pillar icon-table row (`7. Operating System (AlienOS)` .. `</tr>`) from `readme`, or "".
+(def- readme-os-tile ((readme str)) -> str
+  (let ((i (string-find readme "7. Operating System (AlienOS)" 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find readme "</tr>" i)))
+        (if (fx< j 0) "" (sub readme i j))))))
+
+;; True when `readme` states `<strong><npub></strong> public Lean proofs` inside the AlienOS icon-table tile.
+(def- readme-os-tile-ok-p ((readme str) (npub i64)) -> bool
+  (s/contains (readme-os-tile readme) (cat "<strong>" (str npub) "</strong> public Lean proofs")))
+
 ;; One failure line per claim whose document text (keyed by path in `texts`) lacks the expected count text.
 (def- doc-count-errs ((claims (list (vec str))) (texts (map str str)) (acc (list str))) -> (list str)
   (if (null claims) (reverse acc)
@@ -770,14 +782,20 @@
     (let ((c (car claims)))
       (claim-texts (cdr claims) (put acc (at c 0) (cat (get-or acc (at c 0) "") " " (at c 1)))))))
 
-;; Accept the current inventory and reject both a stale inventory and a headline-only lag.
+;; Accept the current inventory and reject stale inventory, headline-only lag, and wrong-tile README counts.
 (def- doc-count-self-test () -> bool
   (let* ((npub (expected-public-theorems)) (ntot (expected-total-theorems))
-         (claims (doc-count-claims npub ntot 6 38)))
+         (claims (doc-count-claims npub ntot 6 38))
+         (p (str npub))
+         (tile-ok (cat "<tr><td>7. Operating System (AlienOS) <strong>" p "</strong> public Lean proofs</td></tr>"))
+         (tile-other (cat "<tr><td>6. Data Warehouse <strong>" p "</strong> public Lean proofs</td></tr>"
+                          "<tr><td>7. Operating System (AlienOS) <strong>209</strong> public Lean proofs</td></tr>")))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
          (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 209 348 6 34) (map)) nil))
               (length claims))
-         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims npub ntot 6 34) (map)) nil)) 4))))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims npub ntot 6 34) (map)) nil)) 4)
+         (readme-os-tile-ok-p tile-ok npub)
+         (not (readme-os-tile-ok-p tile-other npub)))))
 
 ;; Read every claimed document once; a missing file reads as "" and so fails its claims.
 (def- read-claim-docs ((claims (list (vec str))) (acc (map str str))) -> (map str str) (!fs-ro !try)
@@ -792,10 +810,15 @@
 ;; Fail when any document states public/total AlienOS theorem counts other than the audited ones.
 (def- check-doc-counts ((npub i64) (ntot i64)) -> bool (!io !fs-ro !try)
   (let* ((claims (doc-count-claims npub ntot (len (os-lean-modules)) (len (required-headline-theorems))))
-         (errs (doc-count-errs claims (read-claim-docs claims (map)) nil)))
+         (texts (read-claim-docs claims (map)))
+         (errs0 (doc-count-errs claims texts nil))
+         (errs (if (readme-os-tile-ok-p (get-or texts "README.md" "") npub)
+                 errs0
+                 (cons (cat "README.md AlienOS tile must state `<strong>" (str npub) "</strong> public Lean proofs`")
+                       errs0))))
     (if (null errs)
       (progn (print (cat "[PASS] doc counts: " (str npub) " public / " (str ntot) " total theorems stated in all "
-                         (str (length claims)) " doc locations"))
+                         (str (length claims)) " doc locations (incl. AlienOS tile)"))
              t)
       (progn (print-errs errs) nil))))
 

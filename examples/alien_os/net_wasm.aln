@@ -1,0 +1,94 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net_wasm.aln -- Production T3-Wasm (browser-live) root (Sections 2.4, 8.2, 13.2).
+;;;
+;;; Links ONLY the production T3-Wasm closure:
+;;;   os_net_abi, os_access, os_fs_core, os_fs_store, os_fs_log, os_fs_wire,
+;;;   os_net_access, os_net_profiles, os_net_url, os_net_core_state,
+;;;   os_net_core, os_net_wasm_port, os_net_wasm, crypto_hash, result.
+;;; ZERO os_net_cert, ZERO os_net_mock, ZERO os_net_dns, ZERO dns, ZERO os_net_flow, ZERO os_net_http1,
+;;; ZERO http1, ZERO os_net_l2l3, ZERO os_net_core_t1, ZERO os_net_virtio,
+;;; ZERO os_net_tls_host, ZERO os_net_entropy_*, ZERO acr_*.
+;;;
+;;; Boots aosn1_demo_t3w on browser-live, self-verifies B0/B1/B9 invariants, and exits 0.
+
+(import result :as res)
+(import os_fs_wire :as fsw)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+(import os_fs_core :as fsc)
+(import os_access :as acc-fs)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_profiles :as prof)
+(import crypto_hash :as ch)
+(import os_net_url :as url)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_wasm_port :as wp)
+(import os_net_wasm :as nw)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] net_wasm: " msg)) nil)))
+
+;; Format a minimal RAM-backed AlienFS store with T3-Wasm registry domains.
+(def- make-t3w-fs-store () -> (res/Result fss/FsStore str)
+  (let* ((be (fsl/os-fs-make-ram-backend 4096 1 131072))
+         (rf (fss/os-fs-format be (fsl/os-fs-make-sim-media 131072) 1 "0123456789abcdef" "t3w-boot")))
+    (match rf
+      ((res/Err e) (res/Err e))
+      ((res/Ok st0)
+       (let* ((st1 (fss/os-fs-register-domain st0 1 "kernel" nil))
+              (st2 (fss/os-fs-register-domain st1 3 "files" nil))
+              (st3 (fss/os-fs-register-domain st2 5 "alien-browser" nil)))
+         (res/Ok st3))))))
+
+;; Production T3-Wasm self-verification entry point (Section 2.4, 8.2).
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (pol (prof/os-net-demo-policy-t3w))
+         (v-r (prof/os-net-policy-validate pol))
+         (enc-r (prof/os-net-policy-encode pol))
+         (ok (chk (and (res/ok-p v-r) (res/ok-p enc-r)
+                       (fx= (len (ch/digest (res/ok-val enc-r))) 32))
+                  "aosn1_demo_t3w validates and hashes" ok))
+         (fs-r (make-t3w-fs-store))
+         (ok (chk (res/ok-p fs-r) "RAM AlienFS store formatted" ok)))
+    (if (not ok)
+      1
+      (let* ((fs-st (res/ok-val fs-r))
+             (boot-r (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok)))
+             (ok (chk (res/ok-p boot-r) "NetBroker boot on aosn1_demo_t3w succeeds" ok)))
+        (if (not ok)
+          1
+          (let* ((port-r (wp/os-net-wasm-port-new (res/ok-val boot-r) fs-st t))
+                 (ok (chk (res/ok-p port-r) "KernelPort initialized" ok)))
+            (if (not ok)
+              1
+              (let* ((ls0 (nw/os-net-wasm-live-new (res/ok-val port-r) t))
+                     (browser (cs/make-netcaller 1 5 1))
+                     (env (nw/make-browserenv t t "https://example.com/"))
+                     ;; B0: refuse localhost.
+                     (r-lo (nw/os-net-wasm-live-b1-dispatch
+                             ls0 browser 3 "https://localhost/" "GET" nil nil "" 0 env))
+                     (ok (chk (equal (abi/netoutcome-code (nw/livestepresult-outcome r-lo)) "ERR_RIGHTS")
+                              "B0 refuses localhost" ok))
+                     ;; B1: bodyless GET emits has-body=nil and redirect="error".
+                     (r-get (nw/os-net-wasm-live-b1-dispatch
+                              ls0 browser 3 "https://example.com/" "GET" nil nil "" 0 env))
+                     (cmd (nw/livestepresult-cmd r-get))
+                     (ok (chk (and (not (null cmd))
+                                   (not (nw/fetchcmd-has-body cmd))
+                                   (equal (nw/fetchcmd-redirect cmd) "error")
+                                   (equal (nw/fetchcmd-credentials cmd) "omit"))
+                              "B1 emits bodyless GET FetchCmd with redirect=error" ok))
+                     ;; B9: Fetch rejection maps to NetErrIndeterminate("fetch_rejected").
+                     (r-rej (nw/os-net-wasm-live-b9-fetch-rejected
+                              (nw/livestepresult-state r-get) (if (null cmd) 0 (nw/fetchcmd-bridge-id cmd))))
+                     (ok (chk (equal (abi/netoutcome-code (nw/livestepresult-outcome r-rej)) "fetch_rejected")
+                              "B9 maps Fetch rejection to fetch_rejected" ok)))
+                (if ok
+                  (progn (print "[PASS] net_wasm: production T3-Wasm (aosn1_demo_t3w) B0/B1/B9 verified") 0)
+                  1)))))))))

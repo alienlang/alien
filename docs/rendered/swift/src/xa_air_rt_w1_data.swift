@@ -799,7 +799,10 @@ func xaAirRtW1dData() -> Any? {
         strs,
         xaAppendFast(
             xaAirRtW1dHtmlData(),
-            xaAppendFast(xaAirRtW1dAeadData(), xaAppendFast(xaAirRtW1dBlake2bData(), xaAirRtW1dSha1Data()))
+            xaAppendFast(
+                xaAirRtW1dAeadData(),
+                xaAppendFast(xaAirRtW1dBlake2bData(), xaAppendFast(xaAirRtW1dSha1Data(), xaAirRtW1dHmacData()))
+            )
         )
     ))))))))))))))))
 }
@@ -7133,6 +7136,6 @@ func xaAirRtW1dRoutines() -> Any? {
     let __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13)
     let __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14)
     let __th_16 = xaAppendFast(xaAirRtW1dBlake2bRoutines(), __th_15)
-    return xaAppendFast(xaAirRtW1dSha1Routines(), __th_16)
+    return xaAppendFast(xaAppendFast(xaAirRtW1dHmacRoutines(), xaAirRtW1dSha1Routines()), __th_16)
 }
 

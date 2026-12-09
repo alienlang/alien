@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1563,14 +1563,31 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_sha512") ||
 		alEqual(name, "rt_b_bytes_sha384") ||
 		alEqual(name, "rt_b_bytes_sha1") ||
+		alEqual(name, "rt_b_bytes_hmac_sha256_init") ||
 		alEqual(name, "rt_b_sha256") ||
 		alEqual(name, "rt_b_bytes_keccak_f1600_4x") ||
 		alEqual(name, "rt_b_bytes_keccak_xof4x")) {
 		return "keccak"
-	} else if (alEqual(name, "rt_b_hmac_sha256") || alEqual(name, "rt_b_bytes_hmac_sha1")) {
+	} else if (alEqual(name, "rt_b_hmac_sha256") ||
+		alEqual(name, "rt_b_bytes_hmac_sha1") ||
+		alEqual(name, "rt_b_bytes_hmac_sha256_mac")) {
 		return "hmac"
 	} else if (alEqual(name, "rt_b_bytes_blake2b") || alEqual(name, "rt_b_bytes_blake2b_param")) {
 		return "blake2b"
+	} else if alEqual(name, "rt_b_bytes_aes128_ecb_block") {
+		return "aead-ecb"
+	} else if (alEqual(name, "rt_b_bytes_aes128_gcm_seal") ||
+		alEqual(name, "rt_b_bytes_aes256_gcm_seal") ||
+		alEqual(name, "rt_b_bytes_aes128_gcm_seal_iv") ||
+		alEqual(name, "rt_b_bytes_aes256_gcm_seal_iv") ||
+		alEqual(name, "rt_b_bytes_chacha20_poly1305_seal")) {
+		return "aead-seal"
+	} else if (alEqual(name, "rt_b_bytes_aes128_gcm_open") ||
+		alEqual(name, "rt_b_bytes_aes256_gcm_open") ||
+		alEqual(name, "rt_b_bytes_aes128_gcm_open_iv") ||
+		alEqual(name, "rt_b_bytes_aes256_gcm_open_iv") ||
+		alEqual(name, "rt_b_bytes_chacha20_poly1305_open")) {
+		return "aead-open"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if alEqual(name, "rt_alloc") {
@@ -1680,6 +1697,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtHmac(c, name, args, site, where)
 	} else if alEqual(kind, "blake2b") {
 		return xctRtBlake2b(c, name, args, site, where)
+	} else if (alEqual(kind, "aead-ecb") || alEqual(kind, "aead-seal") || alEqual(kind, "aead-open")) {
+		return xctRtAead(c, kind, name, args, site, where)
 	} else if alEqual(kind, "strcopy") {
 		return xctRtStrcopy(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
@@ -1968,6 +1987,7 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 			alEqual(name, "rt_b_sha256") ||
 			alEqual(name, "rt_b_bytes_sha384") ||
 			alEqual(name, "rt_b_bytes_sha1") ||
+			alEqual(name, "rt_b_bytes_hmac_sha256_init") ||
 			alEqual(name, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
@@ -2002,9 +2022,9 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 	), xctWithLn(xctPtrAv(site, "str"), xctHashLn(name, xctArg(args, 3)))
 }
 
-// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
-// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
-// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+// CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+// be public (they select the key/state path and fix the block count and padding); the hash compression is
+// data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 func xctRtHmac(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
 	k := xctBaseIds(xctArg(args, 0))
 	m := xctBaseIds(xctArg(args, 1))
@@ -2082,10 +2102,73 @@ func xctRtBlake2b(c XaiCfgMap, name string, args []any, site string, where strin
 	), xctWithLn(xctPtrAv(site, "str"), ln)
 }
 
+// CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+// `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+// length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+// content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+// bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+func xctRtAead(c XaiCfgMap, kind string, name string, args []any, site string, where string) (any, any) {
+	ecb := alEqual(kind, "aead-ecb")
+	opn := alEqual(kind, "aead-open")
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := func() any { if alTruthy(ecb) { return nil }; return xctArg(args, 2) }()
+	a3 := func() any { if alTruthy(ecb) { return nil }; return xctArg(args, 3) }()
+	c1 := xctNeedPub(
+		xctNeedPub(c, a0, alCat("key pointer passed to ", name), where),
+		a1,
+		alCat(func() any { if alTruthy(ecb) { return "block" }; return "nonce/iv" }(), " pointer passed to ", name),
+		where,
+	)
+	c2 := func() any {
+		if alTruthy(ecb) {
+			return c1
+		} else {
+			return xctNeedPub(
+				xctNeedPub(c1, a2, alCat("aad pointer passed to ", name), where),
+				a3,
+				alCat(func() any { if alTruthy(opn) { return "ciphertext" }; return "plaintext" }(), " pointer passed to ", name),
+				where,
+			)
+		}
+	}()
+	ids0 := append(xctBaseIds(a0), xctBaseIds(a1))
+	ids := func() any { if alTruthy(ecb) { return ids0 }; return append(ids0, append(xctBaseIds(a2), xctBaseIds(a3))) }()
+	ln := func() any {
+		if alTruthy(ecb) {
+			return alPut(map[any]any{}, 16, true)
+		} else if ((!alTruthy(opn)) && (!(xctLn(a3) == nil))) {
+			return xavListFold(
+				func(m any, n int64) any {
+					return alPut(m, alWrap((n + 16)), true)
+				},
+				map[any]any{},
+				mapKeys(xctLn(a3)),
+			)
+		} else {
+			return nil
+		}
+	}()
+	ms, _ := xctRgReadMeta(c2, ids)
+	cs, _ := xctRgReadLoop(c2, ids, 16, nil, true)
+	c3 := xctRgPut(
+		func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret string length passed to ", name)) }; return c2 }(),
+		site,
+		nil,
+		cs,
+		nil,
+		"str",
+	)
+	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, alPut(map[any]any{}, site, true), nil), 2) }; return xctWithLn(xctPtrAv(site, "str"), ln) }()
+	return c3, ret
+}
+
 // Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 func xctHashLn(name string, a3 any) any {
 	if alEqual(name, "rt_b_bytes_sha1") {
 		return alPut(map[any]any{}, 20, true)
+	} else if alEqual(name, "rt_b_bytes_hmac_sha256_init") {
+		return alPut(map[any]any{}, 64, true)
 	} else if alEqual(name, "rt_b_sha256") {
 		return alPut(map[any]any{}, 32, true)
 	} else if alEqual(name, "rt_b_bytes_sha512") {
