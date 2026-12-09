@@ -47590,8 +47590,12 @@ static bool rt_nvfp4_fits(const RtSlot *s, RtDtype dt, uint64_t need) {
 
 static bool rt_nvfp4_overlap(const RtSlot *a, const RtSlot *b) {
     if (!a || !b) return false;
-    uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + (uint64_t)a->alloc_bytes;
-    uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + (uint64_t)b->alloc_bytes;
+    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
+    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    if (alen == 0u || blen == 0u) return false;
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
+    uint64_t b1 = (b0 <= UINT64_MAX - blen) ? (b0 + blen) : UINT64_MAX;
     return a0 < b1 && b0 < a1;
 }
 
@@ -47718,8 +47722,10 @@ static int rt_g4_embed_scale(RtState *st, char **a, char *errcode, char *errbuf,
     if (!rt_nvfp4_mul_u64((uint64_t)M, (uint64_t)H, &mh) ||
         !rt_nvfp4_fits(ids, DT_I32, (uint64_t)M) || emb->dtype != DT_BF16 ||
         emb->numel < (int64_t)H || (uint64_t)emb->numel % (uint64_t)H != 0 ||
-        !rt_nvfp4_fits(out, DT_BF16, mh) || rt_nvfp4_overlap(out, ids) || rt_nvfp4_overlap(out, emb)) {
-        RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_EMBED_SCALE: bad slot dtype, size or alias");
+        !rt_nvfp4_fits(out, DT_BF16, mh) || rt_nvfp4_overlap(out, ids) || rt_nvfp4_overlap(out, emb) ||
+        (((H & 7) == 0) && ((((uint64_t)emb->dev_ptr & 15ULL) != 0ULL) ||
+                            (((uint64_t)out->dev_ptr & 15ULL) != 0ULL)))) {
+        RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_EMBED_SCALE: bad slot dtype, size, alignment or alias");
         return -1;
     }
     uint64_t vocab64 = (uint64_t)emb->numel / (uint64_t)H;
@@ -47801,8 +47807,11 @@ static int rt_g4_geglu(RtState *st, char **a, char *errcode, char *errbuf, size_
     uint64_t n = 0;
     if (!rt_nvfp4_mul_u64((uint64_t)M, (uint64_t)I, &n) ||
         !rt_nvfp4_fits(gate, DT_BF16, n) || !rt_nvfp4_fits(up, DT_BF16, n) || !rt_nvfp4_fits(out, DT_BF16, n) ||
-        (out != gate && rt_nvfp4_overlap(out, gate)) || (out != up && rt_nvfp4_overlap(out, up))) {
-        RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_GEGLU: bad slot dtype, size or alias");
+        (out != gate && rt_nvfp4_overlap(out, gate)) || (out != up && rt_nvfp4_overlap(out, up)) ||
+        (n >= 2ULL && ((((uint64_t)gate->dev_ptr & 3ULL) != 0ULL) ||
+                       (((uint64_t)up->dev_ptr & 3ULL) != 0ULL) ||
+                       (((uint64_t)out->dev_ptr & 3ULL) != 0ULL)))) {
+        RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_GEGLU: bad slot dtype, size, alignment or alias");
         return -1;
     }
     if (!rt_nvfp4_ensure_module(st, errcode, errbuf, errsz)) return -1;
@@ -48093,8 +48102,10 @@ static int rt_g4_attn_decode(RtState *st, char **a, char *errcode, char *errbuf,
         return -1;
     }
     if (((uint64_t)q->dev_ptr & 15ULL) != 0ULL || ((uint64_t)out->dev_ptr & 15ULL) != 0ULL ||
-        (!kv_fp8 && (((uint64_t)kc->dev_ptr & 15ULL) != 0ULL || ((uint64_t)vc->dev_ptr & 15ULL) != 0ULL))) {
-        RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_ATTN_DECODE: q, out, and bf16 kv_cache must be 16-byte aligned");
+        (!kv_fp8 && (((uint64_t)kc->dev_ptr & 15ULL) != 0ULL || ((uint64_t)vc->dev_ptr & 15ULL) != 0ULL)) ||
+        (kv_fp8 && (((uint64_t)kc->dev_ptr & 3ULL) != 0ULL || ((uint64_t)vc->dev_ptr & 3ULL) != 0ULL))) {
+        RT_NVFP4_ERR("ERR_INVALID_ARG",
+                     "G4_ATTN_DECODE: q, out, and bf16 kv_cache require 16-byte alignment; fp8 kv_cache requires 4-byte alignment");
         return -1;
     }
     if (!rt_nvfp4_ensure_module(st, errcode, errbuf, errsz)) return -1;
