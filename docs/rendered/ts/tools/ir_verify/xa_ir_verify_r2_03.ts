@@ -750,6 +750,10 @@ function xavAmirAdrCdStep(ins: readonly unknown[], prevIns: unknown, st: XaiAmir
     case 188n:
     case 190n:
     case 191n:
+    case 239n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       return cd;
     }

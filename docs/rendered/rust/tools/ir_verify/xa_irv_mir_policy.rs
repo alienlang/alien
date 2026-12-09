@@ -506,7 +506,7 @@ pub fn xav_amir_jtbl_bounds_err(ins: Vec<Val>, st: XaiAmirSt, tlbl: String, span
 /// Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 /// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
     if (lbl.len() < 6) {
@@ -1281,6 +1281,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 2
             } else if (nm == "rt_b_at") {
                 2
+            } else if (nm == "rt_b_adler32_combine") {
+                3
+            } else if (nm == "rt_b_adler32_update") {
+                4
             } else {
                 -1
             }
@@ -1297,6 +1301,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_sha512") ||
                 (nm == "rt_b_bytes_sha384") ||
                 (nm == "rt_b_bytes_sha1") ||
+                (nm == "rt_b_bytes_hmac_sha256_init") ||
                 (nm == "rt_b_bytes_keccak_f1600_4x")) {
                 1
             } else if ((nm == "rt_b_bytes_u32_at") ||
@@ -1314,7 +1319,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_scan_atom") ||
                 (nm == "rt_b_bytes_find_html_special") ||
                 (nm == "rt_b_bytes_aes128_ecb_block") ||
-                (nm == "rt_b_bytes_hmac_sha1")) {
+                (nm == "rt_b_bytes_hmac_sha1") ||
+                (nm == "rt_b_bytes_hmac_sha256_mac")) {
                 2
             } else if ((nm == "rt_b_bytes_patch_u32") ||
                 (nm == "rt_b_bytes_write_file") ||
@@ -1368,7 +1374,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_cdar") ||
                 (nm == "rt_b_char_code")) {
                 1
-            } else if ((nm == "rt_b_crc32c_str") || (nm == "rt_b_crc32c_u8_vec")) {
+            } else if ((nm == "rt_b_crc32c_str") ||
+                (nm == "rt_b_crc32c_u8_vec") ||
+                (nm == "rt_b_crc32_ieee_str") ||
+                (nm == "rt_b_crc32_ieee_u8_vec")) {
                 4
             } else {
                 -1
@@ -2200,7 +2209,8 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_str_range_to_str") ||
         (tgt == "rt_str_range_to_sym") ||
         (tgt == "rt_crc32c_hw") ||
-        (tgt == "rt_sha256_blocks_shani")) {
+        (tgt == "rt_sha256_blocks_shani") ||
+        (tgt == "rt_sha1_blocks_shani")) {
         3
     } else if ((tgt == "rt_map_get_str_range") || (tgt == "rt_str_range_eq") || (tgt == "rt_clone_thread")) {
         4

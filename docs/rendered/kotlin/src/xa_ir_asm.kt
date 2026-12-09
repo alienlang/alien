@@ -543,6 +543,18 @@ fun xaOpIdS(op: String): Long {
         op == "sha256msg2-xx" -> {
             return 160L
         }
+        op == "sha1rnds4-xxi" -> {
+            return 239L
+        }
+        op == "sha1nexte-xx" -> {
+            return 240L
+        }
+        op == "sha1msg1-xx" -> {
+            return 241L
+        }
+        op == "sha1msg2-xx" -> {
+            return 242L
+        }
         op == "shufps-xxi" -> {
             return 221L
         }
@@ -3868,7 +3880,7 @@ fun xaGcdRegpos(op: Any?): Any? {
         76L, 145L -> {
             return listOf(2L, 3L)
         }
-        81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
+        81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 239L, 240L, 241L, 242L -> {
             return null
         }
         else -> {
@@ -5596,6 +5608,24 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         }
         160L -> {
             return xaGasXx("  sha256msg2 ", nth(1L, ins), nth(2L, ins))
+        }
+        239L -> {
+            return xaCat5(
+                "  sha1rnds4 ",
+                xaXmmName(nth(1L, ins)),
+                ", ",
+                xaXmmName(nth(2L, ins)),
+                xaCat3(", ", (nth(3L, ins)).toString(), "\n")
+            )
+        }
+        240L -> {
+            return xaGasXx("  sha1nexte ", nth(1L, ins), nth(2L, ins))
+        }
+        241L -> {
+            return xaGasXx("  sha1msg1 ", nth(1L, ins), nth(2L, ins))
+        }
+        242L -> {
+            return xaGasXx("  sha1msg2 ", nth(1L, ins), nth(2L, ins))
         }
         161L -> {
             return xaGasXxx("  vfmadd231sd ", nth(1L, ins), nth(2L, ins), nth(3L, ins))

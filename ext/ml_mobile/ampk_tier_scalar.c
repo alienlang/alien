@@ -74,6 +74,48 @@ float ampk_dot_q4_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb) 
     return acc[0] + acc[1];
 }
 
+/* Layout-1 (R=4, C=32) Q8_0 4-row group dot product with A8_32 activations (Sections 4.3, 5.5). */
+void ampk_dot_q8_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]) {
+    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (size_t b = 0; b < nb; b++) {
+        const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+        float da = ampk_f16_to_f32(ampk_load_u16(ab));
+        for (size_t l = 0; l < 4u; l++) {
+            const uint8_t *ql = wq + (b * 4u + l) * 32u;
+            int32_t isum = 0;
+            for (int j = 0; j < 32; j++) {
+                isum += (int32_t)(int8_t)ql[j] * (int32_t)(int8_t)ab[4 + j];
+            }
+            float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
+            acc[l][b & 1u] += (float)isum * (dw * da);
+        }
+    }
+    for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
+}
+
+/* Layout-1 (R=4, C=16) XOR-0x88 Q4_0 4-row group dot product with A8_32 activations (Section 8.1,
+ * Theorems B3 and B4: shifted signed bytes give exact 16 * isum, divided by 16). */
+void ampk_dot_q4_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]) {
+    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (size_t b = 0; b < nb; b++) {
+        const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+        float da = ampk_f16_to_f32(ampk_load_u16(ab));
+        for (size_t l = 0; l < 4u; l++) {
+            const uint8_t *ql = wq + (b * 4u + l) * 16u;
+            int32_t sum16 = 0;
+            for (int j = 0; j < 16; j++) {
+                int8_t wlo = (int8_t)(uint8_t)(ql[j] << 4);
+                int8_t whi = (int8_t)(uint8_t)(ql[j] & 0xF0u);
+                sum16 += (int32_t)wlo * (int32_t)(int8_t)ab[4 + j] + (int32_t)whi * (int32_t)(int8_t)ab[4 + 16 + j];
+            }
+            int32_t isum = sum16 / 16;
+            float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
+            acc[l][b & 1u] += (float)isum * (dw * da);
+        }
+    }
+    for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
+}
+
 /* Eight interleaved partial sums, element e into p[e mod 8], combined pairwise (Section 5.5). */
 float ampk_dot_f32_scalar(const float *x, const float *y, size_t n) {
     float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -85,5 +127,11 @@ float ampk_dot_f32_scalar(const float *x, const float *y, size_t n) {
 }
 
 const ampk_tier ampk_tier_scalar = {
-    "scalar", ampk_quant_a8_32_scalar, ampk_dot_q8_0_a8_32_scalar, ampk_dot_q4_0_a8_32_scalar, ampk_dot_f32_scalar,
+    "scalar",
+    ampk_quant_a8_32_scalar,
+    ampk_dot_q8_0_a8_32_scalar,
+    ampk_dot_q4_0_a8_32_scalar,
+    ampk_dot_q8_0_l1_a8_32_scalar,
+    ampk_dot_q4_0_l1_a8_32_scalar,
+    ampk_dot_f32_scalar,
 };
