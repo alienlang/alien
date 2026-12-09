@@ -2366,27 +2366,28 @@
                (sbb-rr 1 1) (and-ri 1 38) (add-rr 8 1))))
     (xa-ecc-store4 a5 8)))
 
-;; One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]), carries into
-;; rbx.
+;; One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
+;; deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3) — zero adc0 tail.
 (def- xa-ecc-pstep (acc i)
   (let* ((t (+ 8 i))
-         (a0 (xa-asm (xa-aead-mulx (xa-asm acc (mov-rr 2 t)) 5 1 6) (mov-rr 0 t) (shl-ri 0 32) (shr-ri 2 32)
-               (add-rr (+ t 1) 0) (adc-rr (+ t 2) 2) (adc-rr (+ t 3) 1) (adc-rr (+ t 4) 5))))
-    (xa-ecc-adc0 a0 (+ t 5))))
+         (c (if (= i 3) 3 t))
+         (a0 (xa-asm (xa-aead-mulx (xa-asm acc (mov-rr 2 t)) 5 1 6) (mov-rr 0 t) (shl-ri 0 32) (shr-ri 2 32)))
+         (a1 (if (= i 3) a0 (xa-asm a0 (xor-rr t t)))))
+    (xa-aead-adc-ri8 (xa-asm a1 (add-rr (+ t 1) 0) (adc-rr (+ t 2) 2) (adc-rr (+ t 3) 1) (adc-rr (+ t 4) 5)) c 0)))
 
-;; Propagate the carry through r(k)..r15 into rbx.
-(def- xa-ecc-adc0 (acc k)
-  (if (> k 15) (xa-aead-adc-ri8 acc 3 0) (xa-ecc-adc0 (xa-aead-adc-ri8 acc k 0) (+ k 1))))
-
-;; [rdi] = r8..r15 * 2^-256 mod p, canonical (four steps, then subtract p unless it borrows: cmovc keeps the sum).
-(def- xa-ecc-redp256 (acc)
+;; Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` (four deferred-carry steps, 4-op fold, cmovc sub p).
+(def- xa-ecc-redp256-reg (acc)
   (let* ((a0 (xa-asm acc (mov-ri 6 -4294967295) (xor-rr 3 3)))
          (a1 (xa-ecc-pstep (xa-ecc-pstep (xa-ecc-pstep (xa-ecc-pstep a0 0) 1) 2) 3))
-         (a2 (xa-asm a1 (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15) (mov-ri 0 4294967295)))
+         (a2 (xa-asm (xa-aead-adc-ri8 (xa-asm a1 (add-rr 13 8) (adc-rr 14 9) (adc-rr 15 10)) 3 0)
+               (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15) (mov-ri 0 4294967295)))
          (a3 (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a2 5 12 -1) (sbb-rr 13 0)) 3 14 0))
-         (a4 (xa-ecc-grp1-i8 (xa-asm a3 (sbb-rr 15 6)) 3 3 0))
-         (a5 (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a4 12 8) 13 9) 14 10) 15 11)))
-    (xa-ecc-store4 a5 12)))
+         (a4 (xa-ecc-grp1-i8 (xa-asm a3 (sbb-rr 15 6)) 3 3 0)))
+    (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a4 12 8) 13 9) 14 10) 15 11)))
+
+;; [rdi] = r8..r15 * 2^-256 mod p, canonical.
+(def- xa-ecc-redp256 (acc)
+  (xa-ecc-store4 (xa-ecc-redp256-reg acc) 12))
 
 ;; Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 (def- xa-ecc-red (acc f) (if (= f 0) (xa-ecc-red25519 acc) (xa-ecc-redp256 acc)))
@@ -2429,9 +2430,9 @@
   (xa-asm acc (mov-ri 1 4294967295) (mov-ri 2 -4294967295) (and-rr 1 0) (and-rr 2 0)
     (add-rr 8 0) (adc-rr 9 1) (adc-rr 10 6) (adc-rr 11 2)))
 
-;; Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a + b (sub-p nil) or a - b in field f; caller-saved registers only.
-(def- xa-rt-ecc-addsub-onto (acc lbl f sub-p)
-  (let* ((a0 (xa-asm acc (label lbl) (xor-rr 0 0)))
+;; Core add / sub body on `[rsi]` and `[rdx]` into `[rdi]` in field f (clobbers rax, rcx, rdx, rsi, r8..r11).
+(def- xa-ecc-addsub-body (acc f sub-p)
+  (let* ((a0 (xa-asm acc (xor-rr 0 0)))
          (a1 (xa-ecc-load-op a0 sub-p))
          (a2 (cond ((= f 0) (xa-ecc-fold38 a1 sub-p))
                    (sub-p (xa-ecc-addp-mask (xa-asm a1 (sbb-rr 0 0) (xor-rr 6 6))))
@@ -2442,31 +2443,231 @@
                                     5 8 -1)
                             (sbb-rr 9 1) (sbb-rr 10 6) (sbb-rr 11 2))
                           3 0 0))))))
-    (xa-asm (xa-ecc-store4 a2 8) (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10)
+    (xa-ecc-store4 a2 8)))
+
+;; Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a + b (sub-p nil) or a - b in field f; caller-saved registers only.
+(def- xa-rt-ecc-addsub-onto (acc lbl f sub-p)
+  (xa-asm (xa-ecc-addsub-body (xa-asm acc (label lbl)) f sub-p)
+    (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11) (mov-ri 0 1) (ret)))
+
+;; Emit `vmovq xmm_dst, r64_src` (VEX.66.0F.W1 6E /r).
+(def- xa-ecc-vmovq (acc xmm gpr)
+  (xa-aead-emit-bytes acc
+    (list 196 (+ (if (>= xmm 8) 0 128) 64 (if (>= gpr 8) 0 32) 1) 249 110 (xa-aead-modrm xmm gpr))))
+
+;; Load the address of operand `op` (int = rsp+op, (p . off) = [rsp+po]+off, (q . off) = [rsp+qo]+off) into `reg`.
+(def- xa-ecc-addr (acc reg op po qo)
+  (if (not (pairp op))
+    (xa-asm acc (lea-rm reg 4 op))
+    (let* ((so (if (eq (car op) 'p) po qo))
+           (d (cdr op))
+           (a0 (xa-asm acc (mov-rm reg 4 so))))
+      (if (= d 0) a0 (xa-asm a0 (add-ri reg d))))))
+
+;; Conditional subtract P-256 from `(rax : r8..r11)` after an addition (clobbers rax, rcx, rdx, rsi).
+(def- xa-ecc-p256-csub (acc)
+  (xa-ecc-addp-mask
+    (xa-ecc-grp1-i8
+      (xa-asm (xa-ecc-grp1-i8 (xa-asm acc (adc-rr 0 0) (mov-ri 1 4294967295) (mov-ri 2 -4294967295) (xor-rr 6 6))
+                5 8 -1)
+        (sbb-rr 9 1) (sbb-rr 10 6) (sbb-rr 11 2))
+      3 0 0)))
+
+;; Double `r8..r11` modulo P-256 in registers (zero memory traffic; preserves r12..r15).
+(def- xa-ecc-p256-dbl-reg (acc)
+  (xa-ecc-p256-csub (xa-asm acc (xor-rr 0 0) (add-rr 8 8) (adc-rr 9 9) (adc-rr 10 10) (adc-rr 11 11))))
+
+;; Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
+(def- xa-ecc-mv12-8 (acc)
+  (xa-asm acc (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15)))
+
+;; Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / sqr-dbl3 / mul-dbl48 / mul-mul3).
+(def- xa-ecc-emit-op (acc f po qo ins)
+  (let ((k (car ins)) (d (nth 1 ins)) (a (nth 2 ins)))
+    (cond
+      ((eq k 'mul)
+       (let ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo)))
+         (xa-ecc-red (xa-ecc-prod a0 3) f)))
+      ((eq k 'sqr)
+       (let ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo)))
+         (xa-ecc-red (xa-ecc-sqr a0) f)))
+      ((eq k 'copy)
+       (let ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo)))
+         (xa-ecc-store4 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq a0 8 6 0) 9 6 8) 10 6 16) 11 6 24) 8)))
+      ((eq k 'dbl)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo))
+              (a1 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq a0 8 6 0) 9 6 8) 10 6 16) 11 6 24)))
+         (xa-ecc-store4 (xa-ecc-p256-dbl-reg a1) 8)))
+      ((eq k 'mul-dbl)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
+              (a1 (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-prod a0 3)))))
+         (xa-ecc-store4 (xa-ecc-p256-dbl-reg a1) 8)))
+      ((eq k 'sqr-dbl3)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo))
+              (a1 (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-sqr a0)))))
+         (xa-ecc-store4 (xa-ecc-p256-dbl-reg (xa-ecc-p256-dbl-reg (xa-ecc-p256-dbl-reg a1))) 8)))
+      ((eq k 'mul-dbl48)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
+              (a1 (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-prod a0 3))))
+              (a2 (xa-ecc-store4 (xa-ecc-p256-dbl-reg (xa-ecc-p256-dbl-reg a1)) 8)))
+         (xa-ecc-store4 (xa-ecc-addr (xa-ecc-p256-dbl-reg a2) 7 (nth 4 ins) po qo) 8)))
+      ((eq k 'mul-mul3)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
+              (a1 (xa-ecc-p256-dbl-reg (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-prod a0 3)))))
+              (a2 (xa-ecc-p256-csub (xa-asm a1 (xor-rr 0 0) (add-rr 8 12) (adc-rr 9 13) (adc-rr 10 14) (adc-rr 11 15)))))
+         (xa-ecc-store4 a2 8)))
+      (t
+       (let ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 2 (nth 3 ins) po qo)))
+         (xa-ecc-addsub-body a0 f (eq k 'sub)))))))
+
+;; Emit a sequence of fused field operations in field `f`.
+(def- xa-ecc-run-seq (acc f po qo ops)
+  (if (null ops) acc (xa-ecc-run-seq (xa-ecc-emit-op acc f po qo (car ops)) f po qo (cdr ops))))
+
+;; Constant-time scalar swap of four 64-bit lanes between `[rsp + oa]` and `[rsp + ob]` masked by `rax`.
+(def- xa-ecc-cswap4 (acc oa ob k)
+  (if (= k 32) acc
+    (xa-ecc-cswap4
+      (xa-aead-stq
+        (xa-aead-stq
+          (xa-asm (xa-aead-ldq (xa-aead-ldq acc 8 4 (+ oa k)) 9 4 (+ ob k))
+            (mov-rr 10 8) (xor-rr 10 9) (and-rr 10 0) (xor-rr 8 10) (xor-rr 9 10))
+          4 (+ oa k) 8)
+        4 (+ ob k) 9)
+      oa ob (+ k 8))))
+
+;; Constant-time scalar swap of 32-byte stack slots `[rsp + oa]` and `[rsp + ob]` when `bit-off` low bit is 1.
+(def- xa-ecc-cswap-stk (acc oa ob bit-off)
+  (xa-ecc-cswap4 (xa-asm acc (mov-rm 0 4 bit-off) (and-ri 0 1) (neg-r 0)) oa ob 0))
+
+;; Fused leaf epilogue: wipe `ny` 32-byte stack slots via legacy SSE2 (zero AVX transition penalty), release `fsz`
+;; bytes, zero scratch GPRs and return 1.
+(def- xa-ecc-fused-exit (acc fsz ny)
+  (xa-ecc-exit (xa-asm (xa-aead-wipe16 (xa-asm acc (pxor-xx 1 1)) 0 (* ny 2)) (add-ri 4 fsz))))
+
+;; OR four 64-bit words at `[base + disp..disp+24]` into `dst` (clobbers `tmp`).
+(def- xa-ecc-or4 (acc dst tmp base disp)
+  (xa-asm (xa-aead-ldq acc dst base disp)
+    (mov-rm tmp base (+ disp 8)) (or-rr dst tmp) (mov-rm tmp base (+ disp 16)) (or-rr dst tmp)
+    (mov-rm tmp base (+ disp 24)) (or-rr dst tmp)))
+
+;; Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z).
+(def- xa-rt-p256-dbl-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_p256_dbl_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 256) (mov-mr 4 224 7) (mov-mr 4 232 6) (label ".Lpdbl_lp")))
+         (ops '((sqr 0 (p . 64)) (sqr 32 (p . 32)) (mul-dbl48 128 (p . 0) 32 160)
+                (sub 96 (p . 0) 0) (add 64 (p . 0) 0) (mul-mul3 96 96 64)
+                (sqr 192 96) (sub (p . 0) 192 160) (mul-dbl (p . 64) (p . 32) (p . 64))
+                (sub 160 128 (p . 0)) (mul 160 96 160) (sqr-dbl3 192 32) (sub (p . 32) 160 192)))
+         (a1 (xa-ecc-run-seq a0 1 224 224 ops)))
+    (xa-ecc-fused-exit (xa-asm a1 (mov-rm 0 4 232) (sub-ri 0 1) (mov-mr 4 232 0) (jcc "ne" ".Lpdbl_lp")) 256 8)))
+
+;; Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q,
+;; storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (constant-time conditional negate, zero secret branches).
+(def- xa-rt-p256-madd-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_p256_madd_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 320) (mov-mr 4 256 7) (mov-mr 4 264 6) (mov-mr 4 272 1) (mov-mr 4 280 2)
+               (pxor-xx 1 1) (movdqu-mx 4 0 1) (movdqu-mx 4 16 1)))
+         (a1 (xa-ecc-cswap-stk (xa-ecc-run-seq a0 1 256 264 '((copy 224 (q . 32)) (sub 32 0 224))) 224 32 280))
+         (a2 (xa-ecc-run-seq a1 1 256 264
+               '((sqr 0 (p . 64)) (mul 32 (q . 0) 0) (mul 64 (p . 64) 0) (mul 64 224 64)
+                 (sub 0 32 (p . 0)) (sub 32 64 (p . 32)))))
+         (a3 (xa-asm (xa-ecc-or4 a2 8 9 4 32) (mov-mr 4 288 8)))
+         (a4 (xa-ecc-run-seq a3 1 256 264
+               '((sqr 64 0) (mul 96 0 64) (mul 128 (p . 0) 64) (sqr 160 32) (sub 160 160 96)
+                 (dbl 192 128) (sub (p . 0) 160 192) (sub 160 128 (p . 0)) (mul 160 32 160)
+                 (mul 192 (p . 32) 96) (sub (p . 32) 160 192) (mul (p . 64) (p . 64) 0))))
+         (a5 (xa-asm (xa-ecc-or4 (xa-asm a4 (mov-rm 7 4 256)) 8 9 7 64)
+               (mov-rr 9 8) (neg-r 9) (or-rr 8 9) (shr-ri 8 63) (xor-ri 8 1)
+               (mov-rm 10 4 288) (mov-rr 11 10) (neg-r 11) (or-rr 10 11) (shr-ri 10 63) (xor-ri 10 1)
+               (shl-ri 10 1) (or-rr 8 10) (mov-rm 7 4 272) (mov-mr 7 0 8))))
+    (xa-ecc-fused-exit a5 320 10)))
+
+;; Emit `rt_fe25519_ed_dbl_hw(rdi = P, rsi = count, rdx = want_t)`: `count >= 1` extended Edwards doublings of P,
+;; computing T = E * H after the final iteration when public `want_t != 0`.
+(def- xa-rt-ed-dbl-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_fe25519_ed_dbl_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 256) (mov-mr 4 224 7) (mov-mr 4 232 6) (mov-mr 4 240 2) (label ".Ledbl_lp")))
+         (ops '((sqr 0 (p . 0)) (sqr 32 (p . 32)) (sqr 64 (p . 64)) (add 64 64 64) (add 192 0 32)
+                (add 96 (p . 0) (p . 32)) (sqr 96 96) (sub 96 192 96) (sub 160 0 32) (add 128 64 160)
+                (mul (p . 0) 96 128) (mul (p . 32) 160 192) (mul (p . 64) 128 160)))
+         (a1 (xa-asm (xa-ecc-run-seq a0 0 224 224 ops)
+               (mov-rm 0 4 232) (sub-ri 0 1) (mov-mr 4 232 0) (jcc "ne" ".Ledbl_lp")
+               (mov-rm 0 4 240) (cmp-ri 0 0) (jcc "e" ".Ledbl_dn")))
+         (a2 (xa-ecc-run-seq a1 0 224 224 '((mul (p . 96) 96 192)))))
+    (xa-ecc-fused-exit (xa-asm a2 (label ".Ledbl_dn")) 256 8)))
+
+;; Emit `rt_fe25519_ed_add_hw(rdi = P, rsi = Q, rdx = neg, rcx = flags)`: extended Edwards addition P += +-Q
+;; (`flags` bit 0 = want_t, bit 1 = cached 4-slot Q vs Niels 3-slot Q; constant-time masked swap for `neg`).
+(def- xa-rt-ed-add-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_fe25519_ed_add_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 352) (mov-mr 4 320 7) (mov-mr 4 328 6) (mov-mr 4 336 2) (mov-mr 4 344 1)))
+         (a1 (xa-ecc-cswap-stk (xa-ecc-run-seq a0 0 320 328 '((copy 256 (q . 0)) (copy 288 (q . 32)))) 256 288 336))
+         (a2 (xa-asm (xa-ecc-run-seq a1 0 320 328
+                       '((sub 0 (p . 32) (p . 0)) (add 32 (p . 32) (p . 0)) (mul 0 0 288) (mul 32 32 256)))
+               (mov-rm 0 4 344) (and-ri 0 2) (cmp-ri 0 0) (jcc "ne" ".Leda_c")))
+         (a3 (xa-asm (xa-ecc-run-seq a2 0 320 328 '((mul 64 (p . 96) (q . 64)) (add 96 (p . 64) (p . 64))))
+               (jmp ".Leda_t") (label ".Leda_c")))
+         (a4 (xa-ecc-run-seq a3 0 320 328 '((mul 64 (p . 96) (q . 96)) (mul 96 (p . 64) (q . 64)))))
+         (a5 (xa-ecc-cswap-stk
+               (xa-ecc-run-seq (xa-asm a4 (label ".Leda_t")) 0 320 328
+                 '((sub 128 32 0) (add 224 32 0) (sub 160 96 64) (add 192 96 64)))
+               160 192 336))
+         (a6 (xa-asm (xa-ecc-run-seq a5 0 320 328 '((mul (p . 0) 128 160) (mul (p . 32) 192 224) (mul (p . 64) 160 192)))
+               (mov-rm 0 4 344) (and-ri 0 1) (cmp-ri 0 0) (jcc "e" ".Leda_d")))
+         (a7 (xa-ecc-run-seq a6 0 320 328 '((mul (p . 96) 128 224)))))
+    (xa-ecc-fused-exit (xa-asm a7 (label ".Leda_d")) 352 11)))
+
+;; One AVX2 masked-scan loop body for `c` 32-byte slots (2 or 3): masks `[rsi + 32*s]` by `ymm3` into `ymm(s)`.
+(def- xa-ecc-lkp-body (acc c lp)
+  (let* ((a0 (xa-asm acc (label lp) (mov-rr 10 9) (xor-rr 10 8) (mov-rr 11 10) (neg-r 11) (or-rr 10 11)
+               (sar-ri 10 63) (not-r 10)))
+         (a1 (xa-aead-vx (xa-ecc-vmovq a0 3 10) 1 1 2 0 89 3 3 -1))
+         (a2 (xa-aead-vpor (xa-aead-vxm a1 1 1 1 3 219 4 6 0 -1) 0 0 4))
+         (a3 (xa-aead-vpor (xa-aead-vxm a2 1 1 1 3 219 4 6 32 -1) 1 1 4))
+         (a4 (if (= c 3) (xa-aead-vpor (xa-aead-vxm a3 1 1 1 3 219 4 6 64 -1) 2 2 4) a3)))
+    (xa-asm a4 (add-ri 6 (* c 32)) (add-ri 9 1) (cmp-rr 9 1) (jcc "b" lp))))
+
+;; Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
+;; for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
+(def- xa-rt-ecc-lookup-onto (acc)
+  (let* ((a0 (xa-asm (xa-aead-vzeroall (xa-asm acc (label "rt_ecc_lookup_hw")))
+               (xor-rr 9 9) (cmp-ri 1 0) (jcc "e" ".Llkp_st") (cmp-ri 2 3) (jcc "e" ".Llkp_c3")))
+         (a1 (xa-asm (xa-ecc-lkp-body a0 2 ".Llkp_2") (jmp ".Llkp_st") (label ".Llkp_c3")))
+         (a2 (xa-asm (xa-ecc-lkp-body a1 3 ".Llkp_3") (label ".Llkp_st")))
+         (a3 (xa-asm (xa-aead-yst (xa-aead-yst a2 7 0 0) 7 32 1) (cmp-ri 2 3) (jcc "ne" ".Llkp_dn")))
+         (a4 (xa-asm (xa-aead-yst a3 7 64 2) (label ".Llkp_dn"))))
+    (xa-asm (xa-aead-vzeroall a4) (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10)
       (xor-rr 11 11) (mov-ri 0 1) (ret))))
 
-;; Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when BMI2 (CPUID.7.0:EBX bit 8)
-;; and ADX (bit 19) are present (with OSXSAVE + AVX state), else 1.
+;; Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
+;; and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
 (def- xa-rt-ecc-probe-onto (acc)
-  (xa-rt-env-cpuid-probe-onto acc "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524544 1 3))
+  (xa-rt-env-cpuid-probe-onto acc "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524576 1 3))
 
 ;; True when the field VM is present in the shaken runtime routine set `rt-names`.
 (def xa-rt-ecc-needed-p (rt-names)
   (not (null (xa-sb-has-p "rt_w1d_ecc_hw_flags" rt-names))))
 
-;; Emit the ECC probe and the eight field multiply / add / subtract leaves as an xa-asm IR list.
+;; Emit the ECC probe, eight field arithmetic leaves, four fused point-op leaves and the AVX2 lookup leaf.
 (def xa-rt-ecc-x64-ir ()
   (reverse
-    (xa-rt-ecc-addsub-onto
-      (xa-rt-ecc-addsub-onto
-        (xa-rt-ecc-addsub-onto
-          (xa-rt-ecc-addsub-onto
-            (xa-rt-ecc-sq-onto
-              (xa-rt-ecc-mul-onto
-                (xa-rt-ecc-sq-onto (xa-rt-ecc-mul-onto (xa-rt-ecc-probe-onto nil) "rt_fe25519_mul_hw" 0) "rt_fe25519_sq_hw" 0)
-                "rt_p256_mont_mul_hw" 1)
-              "rt_p256_mont_sq_hw" 1)
-            "rt_fe25519_add_hw" 0 nil)
-          "rt_fe25519_sub_hw" 0 t)
-        "rt_p256_add_hw" 1 nil)
-      "rt_p256_sub_hw" 1 t)))
+    (xa-rt-ecc-lookup-onto
+      (xa-rt-ed-add-onto
+        (xa-rt-ed-dbl-onto
+          (xa-rt-p256-madd-onto
+            (xa-rt-p256-dbl-onto
+              (xa-rt-ecc-addsub-onto
+                (xa-rt-ecc-addsub-onto
+                  (xa-rt-ecc-addsub-onto
+                    (xa-rt-ecc-addsub-onto
+                      (xa-rt-ecc-sq-onto
+                        (xa-rt-ecc-mul-onto
+                          (xa-rt-ecc-sq-onto (xa-rt-ecc-mul-onto (xa-rt-ecc-probe-onto nil) "rt_fe25519_mul_hw" 0)
+                            "rt_fe25519_sq_hw" 0)
+                          "rt_p256_mont_mul_hw" 1)
+                        "rt_p256_mont_sq_hw" 1)
+                      "rt_fe25519_add_hw" 0 nil)
+                    "rt_fe25519_sub_hw" 0 t)
+                  "rt_p256_add_hw" 1 nil)
+                "rt_p256_sub_hw" 1 t))))))))

@@ -444,22 +444,13 @@
   ;; Field VM instruction helper for P-256 (f = 1) with c = e = 0.
   (def- w1 ((op sym) (d int) (a int) (b int)) -> int (vm/ecc-w 1 op d a b 0 0))
 
-  ;; Jacobian doubling (a = -3, 4M + 4S) of (px, py, pz) in place, using t0..t6 (36..60).
-  (def- vm-dbl-prog ((px int) (py int) (pz int)) -> (list int)
-    (let ((t0 36) (t1 40) (t2 44) (t3 48) (t4 52) (t5 56) (t6 60))
-      (list (w1 'sqr t0 pz 1) (w1 'sqr t1 py 1) (w1 'mul t2 px t1) (w1 'sub t3 px t0) (w1 'add t4 px t0)
-            (w1 'mul t3 t3 t4) (w1 'add t4 t3 t3) (w1 'add t3 t4 t3) (w1 'add t4 t2 t2) (w1 'add t4 t4 t4)
-            (w1 'add t5 t4 t4) (w1 'sqr t6 t3 1) (w1 'sub px t6 t5) (w1 'mul t5 py pz) (w1 'add pz t5 t5)
-            (w1 'sub t5 t4 px) (w1 'mul t5 t3 t5) (w1 'sqr t6 t1 1) (w1 'add t6 t6 t6) (w1 'add t6 t6 t6)
-            (w1 'add t6 t6 t6) (w1 'sub py t5 t6))))
+  ;; Fused Jacobian doubling (a = -3, 4M + 4S) of (px, px+4, px+8) repeated n times.
+  (def- vm-dbl-prog ((px int) (n int)) -> (list int)
+    (list (vm/ecc-w 1 'pdbl px 0 n 0 0)))
 
-  ;; Incomplete Jacobian mixed addition (px, py, pz) += affine (qx, qy) (8M + 3S), using t0..t6 (36..60).
-  (def- vm-madd-prog ((px int) (py int) (pz int) (qx int) (qy int)) -> (list int)
-    (let ((t0 36) (t1 40) (t2 44) (t3 48) (t4 52) (t5 56) (t6 60))
-      (list (w1 'sqr t0 pz 1) (w1 'mul t1 qx t0) (w1 'mul t2 pz t0) (w1 'mul t2 qy t2) (w1 'sub t0 t1 px)
-            (w1 'sub t1 t2 py) (w1 'sqr t2 t0 1) (w1 'mul t3 t0 t2) (w1 'mul t4 px t2) (w1 'sqr t5 t1 1)
-            (w1 'sub t5 t5 t3) (w1 'add t6 t4 t4) (w1 'sub px t5 t6) (w1 'sub t5 t4 px) (w1 'mul t5 t1 t5)
-            (w1 'mul t6 py t3) (w1 'sub py t5 t6) (w1 'mul pz pz t0))))
+  ;; Fused incomplete Jacobian mixed addition (px..px+8) += +-affine(qx..qx+4) (8M + 3S), storing R at lane 40.
+  (def- vm-madd-prog ((px int) (qx int) (neg int)) -> (list int)
+    (list (vm/ecc-w 1 'pmadd px qx neg 40 0)))
 
   ;; Incomplete Jacobian addition (dx, dy, dz) = (px, py, pz) + (qx, qy, qz) (12M + 4S), using t0..t8 (36..68).
   (def- vm-add-prog ((dx int) (dy int) (dz int) (px int) (py int) (pz int) (qx int) (qy int) (qz int)) -> (list int)
@@ -494,38 +485,53 @@
             (w1 'mul t0 t0 z) (w1 'sqr t0 t0 128) (w1 'mul t0 t0 t4) (w1 'sqr t0 t0 32) (w1 'mul t0 t0 t4)
             (w1 'sqr t0 t0 30) (w1 'mul t0 t0 t3) (w1 'sqr t0 t0 2) (w1 'mul out t0 z))))
 
-  ;; Comb group steps j..15: masked lookup in table j (block 16*j), conditional y negation, mixed add into A.
-  (def- vm-cgrp-steps ((j int)) -> (list int)
-    (if (= j 16) nil
-      (append (list (vm/ecc-w 1 'lookup 12 (* 16 j) (+ 220 j) 2 8) (w1 'cneg 16 16 (+ 236 j)))
-              (append (vm-madd-prog 0 4 8 12 16) (vm-cgrp-steps (+ j 1))))))
+  ;; Comb steps j..62: masked lookup in table j (block 16*j), fused mixed add with inline conditional y negation.
+  (def- vm-comb-steps ((j int)) -> (list int)
+    (if (= j 63) nil
+      (cons (vm/ecc-w 1 'lookup 12 (* 16 j) (+ 220 j) 2 8)
+            (cons (vm/ecc-w 1 'pmadd 0 12 (+ 284 j) 40 0) (vm-comb-steps (+ j 1))))))
 
-  ;; Q-table fill steps i..7: q_i = q_{i-1} + 2Q (q_i at 100 + 12*i, 2Q at 196..204).
+  ;; Co-Z step i (1..7): given P = q_{i-1} at (0, 4) and D = 2Q at (196, 200) sharing Z, compute
+  ;; q_i = P + D at (100+12*i, 104+12*i), update P <- q_i and D <- D*(H^2, H^3), and save H at (108+12*i).
+  ;; Only 5M + 2S (14 VM ops) vs 12M + 4S (25 VM ops) for generic Jacobian add!
+  (def- vm-qtab-coz-step ((i int)) -> (list int)
+    (let ((qx (+ 100 (* 12 i))) (qy (+ 104 (* 12 i))) (qh (+ 108 (* 12 i)))
+          (t0 36) (t1 40) (t2 44) (t3 48) (t4 52) (t5 56))
+      (list (w1 'sub qh 196 0) (w1 'sqr t0 qh 1) (w1 'mul t1 0 t0) (w1 'mul 196 196 t0)
+            (w1 'sub t2 196 t1) (w1 'sub t4 200 4) (w1 'mul t3 4 t2) (w1 'mul 200 200 t2)
+            (w1 'sqr t5 t4 1) (w1 'sub t5 t5 t1) (w1 'sub qx t5 196)
+            (w1 'sub t5 t1 qx) (w1 'mul t5 t4 t5) (w1 'sub qy t5 t3)
+            (vm/ecc-w 1 'copy 0 qx 0 2 0))))
+
+  ;; Co-Z Q-table fill steps i..7 (q_i at 100+12*i, H_i at 108+12*i).
   (def- vm-qtab-steps ((i int)) -> (list int)
-    (if (= i 8) nil
-      (let ((cur (+ 100 (* 12 i))) (prev (+ 100 (* 12 (- i 1)))))
-        (append (vm-add-prog cur (+ cur 4) (+ cur 8) prev (+ prev 4) (+ prev 8) 196 200 204)
-                (vm-qtab-steps (+ i 1))))))
+    (if (= i 8) nil (append (vm-qtab-coz-step i) (vm-qtab-steps (+ i 1)))))
 
-  ;; Unwind batch inversion for q_i (i = 7 down to 1): inv_all in lane 28, prefix products p0..p5 in lanes 0..20.
-  ;; Scales (x_i, y_i) at 100 + 12*i by (z_i^-2, z_i^-3) so all q0..q7 are affine.
+  ;; Unwind Co-Z batch inversion for q_i (i = 7 down to 1): inv = Z_i^-1 in lane 28, H_i in lane 108+12*i.
   (def- vm-qtab-norm ((i int)) -> (list int)
     (if (= i 0) nil
-      (let ((qi (+ 100 (* 12 i))) (zi (+ 108 (* 12 i))) (prev (* 4 (- i 2))))
+      (let ((qi (+ 100 (* 12 i))) (hi (+ 108 (* 12 i))))
         (append
-          (if (= i 1)
-            (list (w1 'sqr 36 28 1) (w1 'mul 40 36 28) (w1 'mul qi qi 36) (w1 'mul (+ qi 4) (+ qi 4) 40))
-            (list (w1 'mul 36 28 prev) (w1 'mul 28 28 zi) (w1 'sqr 40 36 1) (w1 'mul 36 40 36)
-                  (w1 'mul qi qi 40) (w1 'mul (+ qi 4) (+ qi 4) 36)))
-          (vm-qtab-norm (- i 1))))))
+          (list (w1 'sqr 36 28 1) (w1 'mul 40 36 28) (w1 'mul qi qi 36) (w1 'mul (+ qi 4) (+ qi 4) 40))
+          (if (= i 1) nil (cons (w1 'mul 28 28 hi) (vm-qtab-norm (- i 1))))))))
 
-  ;; Convert q1..q7 (Jacobian) to affine via Montgomery's batch inversion trick (1 Fermat inv + 24 muls + 7 sqrs).
-  (def- vm-qtab-affine () -> (list int)
-    (append
-      (list (w1 'copy 0 120 0) (w1 'mul 4 0 132) (w1 'mul 8 4 144) (w1 'mul 12 8 156)
-            (w1 'mul 16 12 168) (w1 'mul 20 16 180) (w1 'mul 24 20 192))
-      (vm-inv-prog 24 28)
-      (vm-qtab-norm 7)))
+  ;; Build q1..q7 (affine) from affine q0 at (100, 104) using Co-Z DBLU + 7x ZADDU + 1 Fermat inv.
+  ;; Leaves Z_0 = 2*y in lane 24, Q_0 = (B, 8*y^4) in (0, 4), and 2Q in (196, 200) sharing Z_0.
+  (def- vm-qtab-build () -> (list int)
+    (let ((qx 100) (qy 104) (c1 84) (t0 36) (t1 40) (t2 44) (t3 48) (t4 52))
+      (append
+        ;; DBLU on affine Q = (qx, qy, Z=1): Z0 = 2*qy (lane 24), Q0 = (4*qx*qy^2, 8*qy^4) in (0, 4), 2Q in (196, 200).
+        (list (w1 'add 24 qy qy) (w1 'sqr t0 qy 1) (w1 'mul t1 qx t0) (w1 'add t1 t1 t1) (w1 'add 0 t1 t1)
+              (w1 'sub t2 qx c1) (w1 'add t3 qx c1) (w1 'mul t2 t2 t3) (w1 'add t3 t2 t2) (w1 'add t2 t3 t2)
+              (w1 'sqr t3 t2 1) (w1 'add t4 0 0) (w1 'sub 196 t3 t4)
+              (w1 'sqr t3 t0 1) (w1 'add t3 t3 t3) (w1 'add t3 t3 t3) (w1 'add 4 t3 t3)
+              (w1 'sub t3 0 196) (w1 'mul t3 t2 t3) (w1 'sub 200 t3 4))
+        (vm-qtab-steps 1)
+        ;; Z_7 = Z_0 * H_1 * ... * H_7 -> Fermat inv -> unwind q7..q1.
+        (list (w1 'mul 24 24 120) (w1 'mul 24 24 132) (w1 'mul 24 24 144) (w1 'mul 24 24 156)
+              (w1 'mul 24 24 168) (w1 'mul 24 24 180) (w1 'mul 24 24 192))
+        (vm-inv-prog 24 28)
+        (vm-qtab-norm 7))))
   ;; Build variant programs (name0 .. name(n-1)) via f.
   (def- vm-variants ((name str) (n int) (f (fn (int) (list int))) (i int)
                      (acc (list (pair sym (list int))))) -> (list (pair sym (list int)))
@@ -536,44 +542,38 @@
   (def- vm-j2p ((px int) (py int) (pz int)) -> (list int)
     (list (w1 'mul px px pz) (w1 'sqr 36 pz 1) (w1 'mul pz 36 pz)))
 
-  ;; P-256 field VM programs: comb group / merge / finish, Q table, doublings, wNAF Q/G adds and x-check.
-  ;; Data blocks: t0..t15 at 16*j (0..255), g0..g31 at 256+2*i (256..319), constants at 320..323.
+  ;; P-256 field VM programs: single-call 64-table comb (0 doublings), Q table, wNAF-8/5 Straus and x-check.
+  ;; Data blocks: t0..t63 at 16*j (0..1023), godd (64 entries) at 1024..1151, constants at 1152..1155.
   (def- p256-vm-progs () -> (list (pair sym (list int)))
-    (let ((d1 (vm-dbl-prog 0 4 8)) (ds (vm-dbl-prog 24 28 32)))
-      (append
-        (list (cons 'cinit (list (vm/ecc-w 1 'ldc 84 320 0 4 0)))
-              (cons 'cgrp (append (list (vm/ecc-w 1 'lookup 12 0 220 2 8) (w1 'cneg 16 16 236)
-                                        (vm/ecc-w 1 'copy 0 12 0 2 0) (w1 'copy 8 84 0))
-                                  (vm-cgrp-steps 1)))
-              (cons 'cstart (list (vm/ecc-w 1 'copy 24 0 0 3 0)))
-              (cons 'cmerge (append ds ds ds ds (vm-add-prog 24 28 32 24 28 32 0 4 8)))
-              (cons 'cfin (append ds ds ds ds (vm-j2p 24 28 32) (vm-j2p 0 4 8) (vm-proj-add-prog)
-                                  (list (w1 'cneg 4 4 208)) (vm-inv-prog 8 40)
-                                  (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0)
-                                        (w1 'mul 36 4 40) (w1 'mul 36 36 96) (w1 'unpack 214 36 0))))
-              (cons 'qtab (append (list (vm/ecc-w 1 'ldc 84 320 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
-                                        (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0)
-                                        (vm/ecc-w 1 'copy 196 100 0 3 0))
-                                  (vm-dbl-prog 196 200 204) (vm-qtab-steps 1) (vm-qtab-affine)))
-              (cons 'dbl1 d1)
-              (cons 'dbl2 (append d1 d1))
-              (cons 'dbl4 (append d1 d1 d1 d1))
-              (cons 'vxchk (list (w1 'sqr 36 8 1) (w1 'pack 40 209 0) (w1 'mul 40 40 88)
-                                 (w1 'mul 40 40 36) (w1 'sub 36 0 40)))
-              (cons 'tent (list (vm/ecc-w 1 'ldc 84 320 0 4 0) (vm/ecc-w 1 'lookup 12 0 220 2 160)
-                                (w1 'mul 36 12 96) (w1 'unpack 209 36 0) (w1 'mul 36 16 96) (w1 'unpack 214 36 0))))
-        (vm-variants "vq" 8 (lambda ((i int))
-                              (append (list (vm/ecc-w 1 'copy 12 (+ 100 (* 12 i)) 0 2 0) (w1 'cneg 16 16 252))
-                                      (vm-madd-prog 0 4 8 12 16))) 0 nil)
-        (vm-variants "vqs" 8 (lambda ((i int))
-                               (list (vm/ecc-w 1 'copy 0 (+ 100 (* 12 i)) 0 2 0) (w1 'cneg 4 4 252) (w1 'copy 8 84 0))) 0 nil)
-        (vm-variants "vg" 32 (lambda ((i int))
-                               (append (list (vm/ecc-w 1 'ldc 12 (+ 256 (* 2 i)) 0 2 0) (w1 'cneg 16 16 252))
-                                       (vm-madd-prog 0 4 8 12 16))) 0 nil)
-        (vm-variants "vgs" 32 (lambda ((i int))
-                                (list (vm/ecc-w 1 'ldc 0 (+ 256 (* 2 i)) 0 2 0) (w1 'cneg 4 4 252) (w1 'copy 8 84 0))) 0 nil))))
+    (append
+      (list (cons 'comb (append (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'lookup 12 0 220 2 8)
+                                      (w1 'cneg 16 16 284) (vm/ecc-w 1 'copy 0 12 0 2 0) (w1 'copy 8 84 0))
+                                (vm-comb-steps 1)
+                                (list (vm/ecc-w 1 'lookup 24 1008 283 2 8) (w1 'cneg 28 28 347) (w1 'copy 32 84 0))
+                                (vm-j2p 0 4 8) (vm-proj-add-prog) (list (w1 'cneg 4 4 208)) (vm-inv-prog 8 40)
+                                (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0)
+                                      (w1 'mul 36 4 40) (w1 'mul 36 36 96) (w1 'unpack 214 36 0))))
+            (cons 'qchk (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
+                              (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0)
+                              (w1 'sqr 36 100 1) (w1 'mul 36 36 100) (w1 'add 40 100 100) (w1 'add 40 40 100)
+                              (w1 'sub 36 36 40) (w1 'add 36 36 92) (w1 'sqr 40 104 1) (w1 'sub 36 40 36)
+                              (w1 'unpack 209 36 0)))
+            (cons 'qtab (append (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
+                                      (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0))
+                                (vm-qtab-build)))
+            (cons 'qtab2 (vm-qtab-build))
+            (cons 'invn (list (vm/ecc-w 1 'invn 0 0 0 0 0)))
+            (cons 'invnp (list (vm/ecc-w 0 'invn 0 0 0 0 0)))
+            (cons 'vstraus (list (vm/ecc-w 1 'straus 209 1024 214 0 0)))
+            (cons 'vxchk (list (w1 'sqr 36 8 1) (w1 'pack 40 209 0) (w1 'mul 40 40 88)
+                               (w1 'mul 40 40 36) (w1 'sub 36 0 40) (w1 'unpack 209 36 0)))
+            (cons 'tgodd (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'lookup 12 1024 220 2 32)
+                               (w1 'mul 36 12 96) (w1 'unpack 209 36 0) (w1 'mul 36 16 96) (w1 'unpack 214 36 0))))
+      (vm-variants "tc" 16 (lambda ((j int))
+                             (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'lookup 12 (* 64 j) 220 2 8)
+                                   (w1 'mul 36 12 96) (w1 'unpack 209 36 0) (w1 'mul 36 16 96) (w1 'unpack 214 36 0))) 0 nil)))
 
-  ;; Assembled P-256 field VM program and compile-time Montgomery tables (t0..t15, g0..g31, constants).
+  ;; Assembled P-256 field VM program and compile-time Montgomery tables (t0..t63, godd, constants).
   (defmacro p256-vm-code ()
     (let* ((p 115792089210356248762697446949407573530086143415290314195533631308867097853951)
            (b 41058363725152142129326129780047268409114441015993725554835256314039467401291)
@@ -599,11 +599,11 @@
                    (if (= k n) (reverse acc)
                      (self self (add cur step) step (+ k 1) n (append (reverse (mont cur)) acc)))))
            (ctbl (lambda (self base j acc)
-                   (if (= j 16) (reverse acc)
-                     (self self (dbln dbln base 16) (+ j 1)
+                   (if (= j 64) (reverse acc)
+                     (self self (dbln dbln base 4) (+ j 1)
                            (cons (cons (sym (cat "t" (str j))) (odds odds base (dbl base) 0 8 nil)) acc)))))
            (blocks (append (ctbl ctbl gpt 0 nil)
-                           (list (cons 'godd (odds odds gpt (dbl gpt) 0 32 nil))
+                           (list (cons 'godd (odds odds gpt (dbl gpt) 0 64 nil))
                                  (cons 'consts (list r1 r2 (mod (* b r1) p) 1))))))
       (vm/ecc-assemble (p256-vm-progs) blocks)))
 
@@ -627,25 +627,31 @@
       `(let ((j# ,i))
          (i64-vec-ecc ,st (p256-vm-code-str) (fx+ ,lo (fx* j# ,sz)) (fx+ ,lo (fx* (fx+ j# 1) ,sz))))))
 
-  ;; Write the 16 comb digit (idx, neg) pairs for group g into lanes 220..251 of st.
-  (def- vm-load-digits ((st !i64-vec) (g i64) (j i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) -> !i64-vec
-    (if (fx= j 16) st
-      (let* ((jj (fxand j 15))
-             (d (odd-digit k0 k1 k2 k3 k4 (fx+ (fxshl jj 2) g)))
+  ;; Run variant i of equal-length P-256 program family name0, name1, ... and sanitize lanes to 52-bit fixnum range.
+  (defmacro p256-vm-run-at-san (st name i)
+    (let* ((n0 (sym (cat (str name) "0")))
+           (ps (p256-vm-progs))
+           (lo (vm/ecc-range ps n0 0))
+           (sz (- (vm/ecc-range ps n0 1) lo)))
+      `(let ((j# ,i))
+         (i64-vec-ecc ,st (p256-vm-code-str) (fx+ ,lo (fx* j# ,sz)) (fx+ 4096 (fx+ ,lo (fx* (fx+ j# 1) ,sz)))))))
+
+  ;; Write all 64 comb digit (idx, neg) pairs into lanes 220..283 and 284..347 of st.
+  (def- vm-load-digits ((st !i64-vec) (j i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) -> !i64-vec
+    (if (fx= j 64) st
+      (let* ((jj (fxand j 63))
+             (d (odd-digit k0 k1 k2 k3 k4 jj))
              (s (fxshr d 8))
              (a (fxshr (fx- (fxxor d s) s) 1))
-             ((st !i64-vec) (put (put st (fx+ 220 jj) a) (fx+ 236 jj) (fxand s 1))))
-        (vm-load-digits st g (fx+ j 1) k0 k1 k2 k3 k4))))
+             ((st !i64-vec) (put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))))
+        (vm-load-digits st (fx+ j 1) k0 k1 k2 k3 k4))))
 
-  ;; Constant-time k*G via the P-256 field VM: returns st with canonical affine x in lanes 209..213 and y in 214..218.
+  ;; Constant-time k*G via the P-256 field VM (single VM call, 0 doublings): returns st with affine x, y in 209..218.
   (def- comb-mul-vm ((k32 str)) -> i64-vec
     (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) (comb-odd k32)
       (let* ((even (fxand (even-mask k32) 1))
-             ((st !i64-vec) (put (p256-vm-run (i64-vec-make 256 0) cinit) 208 even))
-             ((st !i64-vec) (p256-vm-run (p256-vm-run (vm-load-digits st 3 0 k0 k1 k2 k3 k4) cgrp) cstart))
-             ((st !i64-vec) (p256-vm-run (p256-vm-run (vm-load-digits st 2 0 k0 k1 k2 k3 k4) cgrp) cmerge))
-             ((st !i64-vec) (p256-vm-run (p256-vm-run (vm-load-digits st 1 0 k0 k1 k2 k3 k4) cgrp) cmerge)))
-        (p256-vm-run-san (p256-vm-run (vm-load-digits st 0 0 k0 k1 k2 k3 k4) cgrp) cfin))))
+             ((st !i64-vec) (vm-load-digits (put (i64-vec-make 352 0) 208 even) 0 k0 k1 k2 k3 k4)))
+        (p256-vm-run-san st comb))))
 
   ;; Test hook: affine (x32 . y32) of k*G through the comb for a 32-byte scalar 1 <= k < N, else ("" . "").
   (def p256-base-mul-comb ((k32 str)) -> (pair str str)
@@ -655,20 +661,22 @@
               (limbs-be32 (at st 214) (at st 215) (at st 216) (at st 217) (at st 218))))
       (cons "" "")))
 
-  ;; Affine bytes of live VM table entry e (0..127 = comb t0..t15, 128..159 = godd), read through the `tent`
-  ;; program: a masked lookup, then a Montgomery product by 1 and unpack to canonical radix-2^52 limbs.
-  (def- vm-tbl-entry ((e i64)) -> (pair str str)
-    (let ((st (p256-vm-run-san (put (i64-vec-make 256 0) 220 e) tent)))
-      (cons (limbs-be32 (at st 209) (at st 210) (at st 211) (at st 212) (at st 213))
-            (limbs-be32 (at st 214) (at st 215) (at st 216) (at st 217) (at st 218)))))
+  ;; Decode canonical affine (x32 . y32) from unpacked VM lanes 209..218.
+  (def- vm-unpacked-xy ((st i64-vec)) -> (pair str str)
+    (cons (limbs-be32 (at st 209) (at st 210) (at st 211) (at st 212) (at st 213))
+          (limbs-be32 (at st 214) (at st 215) (at st 216) (at st 217) (at st 218))))
 
   ;; Test hook: affine bytes of comb table entry (2m+1) * 2^(16j) * G for j in 0..15, m in 0..7, else ("" . "").
   (def p256-comb-entry ((j i64) (m i64)) -> (pair str str)
-    (if (or (fx< j 0) (fx> j 15) (fx< m 0) (fx> m 7)) (cons "" "") (vm-tbl-entry (fx+ (fx* j 8) m))))
+    (if (or (fx< j 0) (fx> j 15) (fx< m 0) (fx> m 7))
+      (cons "" "")
+      (vm-unpacked-xy (p256-vm-run-at-san (put (i64-vec-make 256 0) 220 m) tc j))))
 
   ;; Test hook: affine bytes of the verification table entry (2i+1) * G for i in 0..31, else ("" . "").
   (def p256-godd-entry ((i i64)) -> (pair str str)
-    (if (or (fx< i 0) (fx> i 31)) (cons "" "") (vm-tbl-entry (fx+ 128 i))))
+    (if (or (fx< i 0) (fx> i 31))
+      (cons "" "")
+      (vm-unpacked-xy (p256-vm-run-san (put (i64-vec-make 256 0) 220 i) tgodd))))
 
   ;; Masked projective point select: a when mask = 0, b when mask = -1.
   (def- pt-csel ((mask i64) (a P256Pt) (b P256Pt)) -> P256Pt
@@ -898,9 +906,15 @@
   (def- fe-r3 () -> (values i64 i64 i64 i64 i64)
     (values 4450823069278208 4503599493152767 4503393468939999 281474977103871 6442450944))
 
-  ;; Constant-time scalar inverse a^-1 mod N of a canonical scalar a in [1, N) (standard domain).
+  ;; Constant-time scalar inverse a^-1 mod N of a canonical scalar a in [1, N) via compiled VM safegcd (`invn`).
   (def- sn-inv-std ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
-    (ct-inv (mod26-n) 33506225 a0 a1 a2 a3 a4))
+    (let (((st i64-vec) (p256-vm-run (vm-put5 (i64-vec-make 5 0) 0 a0 a1 a2 a3 a4) invn)))
+      (values (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))))
+
+  ;; Public-data scalar inverse a^-1 mod N for ECDSA verification (variable-time binary EGCD in compiled AIR).
+  (def- sn-inv-pub ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (let (((st i64-vec) (p256-vm-run (vm-put5 (i64-vec-make 5 0) 0 a0 a1 a2 a3 a4) invnp)))
+      (values (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 6979 deterministic ECDSA signing and public-key derivation
@@ -1057,20 +1071,20 @@
            (hi (if (fx< li 5) (fxshl (fxand (at lv (fx+ li 1)) 127) (fx- 52 sh)) 0)))
       (fxand (fxor lo hi) (fx- (fxshl 1 w) 1))))
 
-  ;; Width-w NAF digits (odd, |d| < 2^(w-1)) of a public scalar into out, indexed by bit position.
-  (def- wnaf-loop ((lv i64-vec) (w i64) (bit i64) (carry i64) (out !i64-vec)) -> !i64-vec
+  ;; Width-w NAF digits (odd, |d| < 2^(w-1)) of a public scalar written into out[base .. base+256].
+  (def- wnaf-loop ((lv i64-vec) (w i64) (bit i64) (carry i64) (out !i64-vec) (base i64)) -> !i64-vec
     (cond
       ((fx>= bit 257) out)
-      ((fx= (bits-at lv bit 1) carry) (wnaf-loop lv w (fx+ bit 1) carry out))
+      ((fx= (bits-at lv bit 1) carry) (wnaf-loop lv w (fx+ bit 1) carry out base))
       (t
        (let* ((word (fx+ (bits-at lv bit w) carry))
               (c2 (fxand (fxshr word (fx- w 1)) 1))
-              ((out !i64-vec) (put out bit (fx- word (fxshl c2 w)))))
-         (wnaf-loop lv w (fx+ bit w) c2 out)))))
+              ((out !i64-vec) (put out (fx+ base bit) (fx- word (fxshl c2 w)))))
+         (wnaf-loop lv w (fx+ bit w) c2 out base)))))
 
-  ;; wNAF digit vector (264 slots) of a canonical public scalar.
-  (def- wnaf ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (w i64)) -> i64-vec
-    (wnaf-loop (i64-vec-from-list (list a0 a1 a2 a3 a4 0)) w 0 0 (i64-vec-make 264 0)))
+  ;; Write width-w NAF digits of a canonical public scalar directly into st[base .. base+256].
+  (def- wnaf-into ((st !i64-vec) (base i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (w i64)) -> !i64-vec
+    (wnaf-loop (i64-vec-from-list (list a0 a1 a2 a3 a4 0)) w 0 0 st base))
 
   ;; Narrow an exact integer in [0, 2^32) to an i64 fixnum.
   (def- narrow32 ((x int)) -> i64
@@ -1082,88 +1096,63 @@
       (bytes-concat acc)
       (int-be32 (/ x 4294967296) (fx- k 1) (cons (u32-be (narrow32 (mod x 4294967296))) acc))))
 
-  ;; True when all four lanes at off..off+3 in st are zero (inline borrow of st; lanes hold full u64 words).
-  (defmacro vm-slot-zero (st off)
-    `(and (= (at ,st ,off) 0) (= (at ,st (fx+ ,off 1)) 0)
-          (= (at ,st (fx+ ,off 2)) 0) (= (at ,st (fx+ ,off 3)) 0)))
-
   ;; Write five 52-bit limbs into st[off..off+4].
   (def- vm-put5 ((st !i64-vec) (off i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> !i64-vec
     (put (put (put (put (put st off a0) (fx+ off 1) a1) (fx+ off 2) a2) (fx+ off 3) a3) (fx+ off 4) a4))
 
-  ;; Apply n consecutive doublings to A in st using dbl4 / dbl2 / dbl1.
-  (def- vm-dbl-n ((st !i64-vec) (n i64)) -> !i64-vec
-    (cond
-      ((fx>= n 4) (vm-dbl-n (p256-vm-run st dbl4) (fx- n 4)))
-      ((fx>= n 2) (vm-dbl-n (p256-vm-run st dbl2) (fx- n 2)))
-      ((fx= n 1) (p256-vm-run st dbl1))
-      (t st)))
+  ;; True when all five unpacked 52-bit limbs at lanes 209..213 of st are zero (inline borrow, zero BigInt boxing).
+  (defmacro vm-lim-zero (st)
+    `(fx= (fxor (at ,st 209) (fxor (at ,st 210) (fxor (at ,st 211) (fxor (at ,st 212) (at ,st 213))))) 0))
 
-  ;; Add signed Q-table entry (dq != 0) into st (lane 253 = 1 iff inf), handling inf, P == Q (dbl) and P == -Q (inf).
-  (def- vm-step-q ((st !i64-vec) (dq i64)) -> !i64-vec
-    (let* ((inf (fx= (at st 253) 1))
-           (neg (if (fx< dq 0) 1 0))
-           (idx (fxshr (if (fx< dq 0) (fx- 0 dq) dq) 1))
-           ((st !i64-vec) (put st 252 neg)))
-      (if inf
-        (put (p256-vm-run-at st vqs idx) 253 0)
-        (let (((st !i64-vec) (p256-vm-run-at st vq idx)))
-          (cond
-            ((not (vm-slot-zero st 8)) st)
-            ((vm-slot-zero st 40)
-             (p256-vm-run (p256-vm-run-at st vqs idx) dbl1))
-            (t (put st 253 1)))))))
+  ;; Split a non-negative exact integer x < 2^256 directly into five 52-bit limbs (4 divisions, 0 string allocs).
+  (def- int->limbs52 ((x int)) -> (values i64 i64 i64 i64 i64)
+    (let* ((d52 4503599627370496)
+           (l0 (f64->int (f64 (mod x d52)))) (q1 (/ x d52))
+           (l1 (f64->int (f64 (mod q1 d52)))) (q2 (/ q1 d52))
+           (l2 (f64->int (f64 (mod q2 d52)))) (q3 (/ q2 d52))
+           (l3 (f64->int (f64 (mod q3 d52)))) (l4 (f64->int (f64 (/ q3 d52)))))
+      (values l0 l1 l2 l3 l4)))
 
-  ;; Add signed G-table entry (dg != 0) into st (lane 253 = 1 iff inf), handling inf, P == G (dbl) and P == -G (inf).
-  (def- vm-step-g ((st !i64-vec) (dg i64)) -> !i64-vec
-    (let* ((inf (fx= (at st 253) 1))
-           (neg (if (fx< dg 0) 1 0))
-           (idx (fxshr (if (fx< dg 0) (fx- 0 dg) dg) 1))
-           ((st !i64-vec) (put st 252 neg)))
-      (if inf
-        (put (p256-vm-run-at st vgs idx) 253 0)
-        (let (((st !i64-vec) (p256-vm-run-at st vg idx)))
-          (cond
-            ((not (vm-slot-zero st 8)) st)
-            ((vm-slot-zero st 40)
-             (p256-vm-run (p256-vm-run-at st vgs idx) dbl1))
-            (t (put st 253 1)))))))
+  ;; Run X - r * Z^2 mod P inside st for 52-bit limbs (r0..r4) (unpacked canonical result in lanes 209..213).
+  (def- vm-x-eq-limbs ((st !i64-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)) -> !i64-vec
+    (p256-vm-run (vm-put5 st 209 r0 r1 r2 r3 r4) vxchk))
 
-  ;; Interleaved wNAF-5 (Q) + wNAF-7 (G) loop over bit positions i..0, batching consecutive doublings.
-  (def- vm-vfy-loop ((st !i64-vec) (wq i64-vec) (wg i64-vec) (i i64) (drun i64)) -> !i64-vec
-    (if (fx< i 0)
-      (if (or (fx= (at st 253) 1) (fx= drun 0)) st (vm-dbl-n st drun))
-      (let ((dq (at wq i)) (dg (at wg i)) (inf (fx= (at st 253) 1)))
-        (if (and (fx= dq 0) (fx= dg 0))
-          (vm-vfy-loop st wq wg (fx- i 1) (if inf 0 (fx+ drun 1)))
-          (let* (((st !i64-vec) (if inf st (vm-dbl-n st (fx+ drun 1))))
-                 ((st !i64-vec) (if (fx= dq 0) st (vm-step-q st dq)))
-                 ((st !i64-vec) (if (fx= dg 0) st (vm-step-g st dg))))
-            (vm-vfy-loop st wq wg (fx- i 1) 0))))))
-
-  ;; Run X - rv * Z^2 mod P inside st (result in t0 at lanes 36..39).
-  (def- vm-x-eq-r ((st !i64-vec) (rv int)) -> !i64-vec
-    (let ((rb (int-be32 rv 8 nil)))
-      (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)) (be32-limbs rb 0)
-        (p256-vm-run (vm-put5 st 209 r0 r1 r2 r3 r4) vxchk))))
-
-  ;; Compute u1 = z/s, u2 = r/s mod N and test x(u1*G + u2*Q) == r mod N via the P-256 field VM.
-  (def- verify-scalars ((q P256Pt) (zb str) (rb str) (sb str) (r-val int)) -> bool
+  ;; Finish ECDSA verification on VM state st (256 lanes, Q-table already built) via single-call `vstraus`.
+  (def- verify-with-qtab ((st !i64-vec) (zb str) (r-val int) (s-val int)) -> bool
     (fe-let* ()
-      ((sl (be32-limbs sb 0)) (zr (be32-limbs zb 0)) (zl (sn-reduce zr)) (rl (be32-limbs rb 0)) (r2 (sn-r2))
-       (w (sn-inv-std sl)) (wm (sn-mul w r2)) (u1 (sn-mul wm zl)) (u2 (sn-mul wm rl))
-       (wg :s (wnaf u1 7)) (wq :s (wnaf u2 5))
-       (qx (fe-from-mont (at q 0) (at q 1) (at q 2) (at q 3) (at q 4)))
-       (qy (fe-from-mont (at q 5) (at q 6) (at q 7) (at q 8) (at q 9))))
-      (let* (((st !i64-vec) (vm-put5 (vm-put5 (put (i64-vec-make 256 0) 253 1) 209 qx-0 qx-1 qx-2 qx-3 qx-4)
-                                     214 qy-0 qy-1 qy-2 qy-3 qy-4))
-             ((st !i64-vec) (vm-vfy-loop (p256-vm-run st qtab) wq wg 256 0)))
+      ((sl (int->limbs52 s-val)) (zr (be32-limbs zb 0)) (zl (sn-reduce zr)) (rl (int->limbs52 r-val)) (r2 (sn-r2))
+       (w (sn-inv-pub sl)) (wm (sn-mul w r2)) (u1 (sn-mul wm zl)) (u2 (sn-mul wm rl)))
+      (let* (((st !i64-vec) (vm-put5 (vm-put5 st 209 u2-0 u2-1 u2-2 u2-3 u2-4) 214 u1-0 u1-1 u1-2 u1-3 u1-4))
+             ((st !i64-vec) (p256-vm-run st vstraus)))
         (if (fx= (at st 253) 1) nil
-          (let (((st !i64-vec) (vm-x-eq-r st r-val)))
-            (if (vm-slot-zero st 36) t
+          (let (((st !i64-vec) (vm-x-eq-limbs st rl-0 rl-1 rl-2 rl-3 rl-4)))
+            (if (vm-lim-zero st) t
               (if (< (+ r-val (n-int)) (p-int))
-                (let (((st !i64-vec) (vm-x-eq-r st (+ r-val (n-int))))) (vm-slot-zero st 36))
+                (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (int->limbs52 (+ r-val (n-int)))
+                  (let (((st !i64-vec) (vm-x-eq-limbs st a0 a1 a2 a3 a4))) (vm-lim-zero st)))
                 nil)))))))
+
+  ;; Compute u1 = z/s, u2 = r/s mod N and test x(u1*G + u2*Q) == r mod N via the P-256 field VM (compressed key path).
+  (def- verify-scalars ((q P256Pt) (zb str) (r-val int) (s-val int)) -> bool
+    (fe-let* ()
+      ((qx (fe-from-mont (at q 0) (at q 1) (at q 2) (at q 3) (at q 4)))
+       (qy (fe-from-mont (at q 5) (at q 6) (at q 7) (at q 8) (at q 9))))
+      (let (((st !i64-vec) (vm-put5 (vm-put5 (put (i64-vec-make 256 0) 253 1) 209 qx-0 qx-1 qx-2 qx-3 qx-4)
+                                    214 qy-0 qy-1 qy-2 qy-3 qy-4)))
+        (verify-with-qtab (p256-vm-run st qtab) zb r-val s-val))))
+
+  ;; Fast-path uncompressed 65-byte SEC1 verification: checks coordinate bounds and y^2 = x^3 - 3x + b inside the VM.
+  (def- verify-uncompressed ((pub-sec1 str) (zb str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (fe-let* ()
+      ((x (be32-limbs pub-sec1 1)) (y (be32-limbs pub-sec1 33)) (okx :s (fe-lt-p x)) (oky :s (fe-lt-p y)))
+      (if (not (and (fx= okx 1) (fx= oky 1)))
+        (r/Err "x509_crypto: P-256 coordinate out of field range")
+        (let* (((st !i64-vec) (vm-put5 (vm-put5 (put (i64-vec-make 256 0) 253 1) 209 x-0 x-1 x-2 x-3 x-4)
+                                       214 y-0 y-1 y-2 y-3 y-4))
+               ((st !i64-vec) (p256-vm-run st qchk)))
+          (if (not (vm-lim-zero st))
+            (r/Err "x509_crypto: P-256 point not on curve")
+            (r/Ok (verify-with-qtab (p256-vm-run st qtab2) zb r-val s-val)))))))
 
   ;; Leftmost 256 bits of a digest (FIPS 186-4 Section 4.1.4), left-padded to 32 bytes.
   (def- digest32 ((d str)) -> str
@@ -1174,9 +1163,11 @@
   (def p256-verify-digest ((pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
     (if (or (<= r-val 0) (>= r-val (n-int)) (<= s-val 0) (>= s-val (n-int)))
       (r/Ok nil)
-      (match (decode-point pub-sec1)
-        ((r/Err err) (r/Err err))
-        ((r/Ok q) (r/Ok (verify-scalars q (digest32 digest) (int-be32 r-val 8 nil) (int-be32 s-val 8 nil) r-val))))))
+      (if (and (fx= (len pub-sec1) 65) (fx= (byte pub-sec1 0) 4))
+        (verify-uncompressed pub-sec1 (digest32 digest) r-val s-val)
+        (match (decode-point pub-sec1)
+          ((r/Err err) (r/Err err))
+          ((r/Ok q) (r/Ok (verify-scalars q (digest32 digest) r-val s-val)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Public pure limb API: canonical five-limb values over the private constant-time kernels
