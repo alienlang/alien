@@ -382,13 +382,9 @@ AM_WASM_EXPORT(am_rt_struct_get)
 AmVal w_struct_get(AmExecCtx *c, AmVal s, uint32_t i, int *e) { return am_rt_struct_get(c, s, i, e); }
 AM_WASM_EXPORT(am_rt_struct_tag_of)
 uint32_t w_struct_tag_of(AmExecCtx *c, AmVal s, int *e) { return am_rt_struct_tag_of(c, s, e); }
-AM_WASM_EXPORT(am_rt_struct_pred)
-AmVal w_struct_pred(AmExecCtx *c, AmVal s, uint32_t t, int *e) { return am_rt_struct_pred(c, s, t, e); }
 AM_WASM_EXPORT(am_rt_mk_vnode)
 AmVal w_mk_vnode(AmExecCtx *c, const AmVal *a, uint32_t n, int *e) { return am_rt_mk_vnode(c, a, n, e); }
 AM_WASM_EXPORT(am_rt_mk_effect)
 AmVal w_mk_effect(AmExecCtx *c, uint32_t k, AmVal p, int *e) { return am_rt_mk_effect(c, k, p, e); }
 AM_WASM_EXPORT(am_rt_freeze)
 AmVal w_freeze(AmExecCtx *c, AmVal v, int *e) { return am_rt_freeze(c, v, e); }
-AM_WASM_EXPORT(am_rt_i59_op)
-AmVal w_i59_op(AmExecCtx *c, uint32_t op, AmVal a, AmVal b, int *e) { return am_rt_i59_op(c, op, a, b, e); }

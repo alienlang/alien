@@ -18,9 +18,11 @@
 (def- ptx-nan-pin! () -> bool (!io !fs-ro)
   (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h")))
     (check! "softmax row max is NaN-propagating"
-            (and (s/contains hdr "max.NaN.f32 %f_nm0") (not (s/contains hdr "max.f32 %f_nm0"))))
+            (and (s/contains hdr "max.NaN.f32 %f_rm0") (s/contains hdr "max.NaN.f32 %f_nm1")
+                 (not (s/contains hdr "max.f32 %f_rm")) (not (s/contains hdr "max.f32 %f_nm"))))
     (check! "softmax m/l validity predicates are unordered"
-            (and (not (s/contains hdr "setp.gt.f32 %p_v0")) (not (s/contains hdr "setp.gt.f32 %p_l0v"))))
+            (and (s/contains hdr "setp.gtu.f32 %p_v1") (s/contains hdr "setp.gtu.f32 %p_l1v")
+                 (not (s/contains hdr "setp.gt.f32 %p_v")) (not (s/contains hdr "setp.gt.f32 %p_l"))))
     (print "[PASS] PTX softmax NaN propagation pins (max.NaN.f32 row max, setp.gtu.f32 validity)")
     t))
 
