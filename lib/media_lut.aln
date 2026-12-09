@@ -459,12 +459,16 @@
              ((b1 !u8-vec) (lut-row! entries n s-g s-b buf roff 0 w ch)))
         (lut-rows! entries n s-g s-b b1 off stride (fx+ y 1) h w ch))))
 
-  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut.
+  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut (totality-guarded).
   (def lut-apply-buf! ((lut Lut3D) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
-    (let* ((n (lut3d-size lut))
-           (s-g (fx* n 3))
-           (s-b (fx* n s-g)))
-      (lut-rows! (lut3d-entries lut) n s-g s-b buf off stride 0 h w ch)))
+    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
+            (fx< w 1) (fx< h 1)
+            (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
+      buf
+      (let* ((n (lut3d-size lut))
+             (s-g (fx* n 3))
+             (s-b (fx* n s-g)))
+        (lut-rows! (lut3d-entries lut) n s-g s-b buf off stride 0 h w ch))))
 
   ;; Applies a 3D LUT to a straight-alpha rgba8 or rgb8 Frame under FrameLimits and PipelineLimits.
   (def lut-apply-frame ((src mf/Frame) (lut Lut3D) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
