@@ -491,13 +491,18 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
 
   /* Walk memrsvmap */
   size_t rp = off_rsv;
+  int saw_rsv_end = 0;
   while (rp + 16 <= off_struct) {
     uint64_t addr = rd_u64_be(buf + rp);
     uint64_t sz = rd_u64_be(buf + rp + 8);
     rp += 16;
-    if (addr == 0ULL && sz == 0ULL) break;
+    if (addr == 0ULL && sz == 0ULL) {
+      saw_rsv_end = 1;
+      break;
+    }
     r.checksum ^= addr + sz;
   }
+  if (!saw_rsv_end) return r;
 
   /* Walk struct block */
   size_t p = off_struct;
@@ -515,6 +520,7 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
       size_t nstart = p;
       while (p < end && buf[p] != 0) p++;
       if (p >= end) return r;
+      if (r.nodes == 0 && p != nstart) return r;
       r.checksum += (uint64_t)(p - nstart);
       p = (p + 1 + 3) & ~(size_t)3;
       r.nodes++;
@@ -538,7 +544,7 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
       r.checksum += (uint64_t)plen + (uint64_t)(sp - ns);
       p = (p + plen + 3) & ~(size_t)3;
     } else if (tok == FDT_END) {
-      if (depth != 0) return r;
+      if (depth != 0 || p != end) return r;
       saw_end = 1;
       break;
     } else {
@@ -973,12 +979,13 @@ int main(int argc, char **argv) {
     printf("{\"r5_ok\":%d,\"r5_bad\":%d,\"r5_hwm1\":%d,\"r5_k2_ok\":%d,\"r5_k2_bad\":%d,"
            "\"r14_ok\":%d,\"r14_bad\":%d,\"r24_ok\":%d,\"r24_bad\":%d,"
            "\"tp_val\":%lld,\"tp_stale\":%lld,\"tp_odd\":%lld,"
-           "\"nvme_val\":%lld,\"nvme_wrap70_dig\":%lld,\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,"
+           "\"nvme_val\":%lld,\"nvme_wrap70_dig\":%lld,\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,\"fdt_checksum\":%llu,"
            "\"acpi_cnt\":%d,\"acpi_dig\":%u}\n",
            r5_ok, r5_bad, r5_hwm1, r5_k2_ok, r5_k2_bad,
            r14_ok, r14_bad, r24_ok, r24_bad,
            (long long)tp_val, (long long)tp_stale, (long long)tp_odd_val,
            (long long)nv_val, (long long)nv_wrap70, fr.ok, fr.nodes, fr.props,
+           (unsigned long long)fr.checksum,
            aw.count, aw.digest);
     return 0;
   }
