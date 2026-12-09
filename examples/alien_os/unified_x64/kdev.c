@@ -1049,3 +1049,26 @@ void capstone_inp_clear_waiter(unsigned d) {
     spin_unlock_irqrestore(&sched_lock, srf);
     spin_unlock_irqrestore(&inp_lock, rf);
 }
+
+#ifdef CAPSTONE_W1_TESTS
+void capstone_inp_test_inject_overflow(void) {
+    u64 rf = spin_lock_irqsave(&inp_lock);
+    for (unsigned k = 0; k < 40; ++k) {
+        u32 used = (inp_tail - inp_head) & 0xffffffffu;
+        u64 seq = ++g_inp_seq;
+        if (used < 32u) {
+            struct cap_inp_event *slot = &inp_ring[inp_tail & 31u];
+            slot->type = 0u;
+            slot->code = 0u;
+            slot->value = 0u;
+            slot->t_us = clock_ns() / 1000ull;
+            slot->in_seq = seq;
+            slot->overflow_cnt = g_inp_overflow;
+            inp_tail++;
+        } else {
+            g_inp_overflow++;
+        }
+    }
+    spin_unlock_irqrestore(&inp_lock, rf);
+}
+#endif
