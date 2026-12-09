@@ -1448,53 +1448,9 @@ static AdmStatus list_edition_dirs(AdmStore *store, int name_fd, char dirs[][ADM
     return ADM_OK;
 }
 
-/* Open root_path component-by-component using O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC (H6: never follow symlinks). */
-static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missing, int *out_fd) {
-    if (store == NULL || out_fd == NULL || store->root_path[0] == '\0') {
-        return ADM_ERR_BAD_ARG;
-    }
-    *out_fd = -1;
-    const char *root = store->root_path;
-    const char *cont = store->container_path;
-    const char *rel = NULL;
-    int cur_fd = -1;
-
-    if (cont[0] != '\0') {
-        size_t clen = strlen(cont);
-        if (strncmp(root, cont, clen) == 0 && (root[clen] == '\0' || root[clen] == '/')) {
-            cur_fd = open(cont, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (cur_fd < 0) {
-                if (errno == ELOOP || errno == ENOTDIR) {
-                    return ADM_ERR_CORRUPT;
-                }
-                if (errno == ENOENT) {
-                    return create_missing ? ADM_ERR_PERSIST_FAILED : ADM_ERR_NOT_FOUND;
-                }
-                return ADM_ERR_PERSIST_FAILED;
-            }
-            rel = root + clen;
-        }
-    }
-
-    if (cur_fd < 0) {
-        if (root[0] == '/') {
-            cur_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            rel = root + 1;
-        } else {
-            cur_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            rel = root;
-        }
-        if (cur_fd < 0) {
-            return ADM_ERR_PERSIST_FAILED;
-        }
-    }
-
-    struct stat st;
-    if (fstat(cur_fd, &st) < 0 || !S_ISDIR(st.st_mode)) {
-        close(cur_fd);
-        return ADM_ERR_CORRUPT;
-    }
-
+/* Walk a relative/absolute path component-by-component with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC. */
+static AdmStatus walk_components_nofollow(int start_fd, const char *rel, bool create_missing, int *out_fd) {
+    int cur_fd = start_fd;
     while (*rel == '/') {
         rel++;
     }
@@ -1537,6 +1493,7 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
                 return ADM_ERR_PERSIST_FAILED;
             }
         }
+        struct stat st;
         if (fstat(next_fd, &st) < 0 || !S_ISDIR(st.st_mode)) {
             close(next_fd);
             close(cur_fd);
@@ -1552,9 +1509,61 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
             rel++;
         }
     }
-
     *out_fd = cur_fd;
     return ADM_OK;
+}
+
+/* Open root_path component-by-component using O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC (never follow symlinks at any level). */
+static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missing, int *out_fd) {
+    if (store == NULL || out_fd == NULL || store->root_path[0] == '\0') {
+        return ADM_ERR_BAD_ARG;
+    }
+    *out_fd = -1;
+    const char *root = store->root_path;
+    const char *cont = store->container_path;
+    const char *rel = NULL;
+    int cur_fd = -1;
+
+    if (cont[0] != '\0') {
+        size_t clen = strlen(cont);
+        if (strncmp(root, cont, clen) == 0 && (root[clen] == '\0' || root[clen] == '/')) {
+            int base_fd = (cont[0] == '/')
+                ? open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                : open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (base_fd < 0) {
+                return ADM_ERR_PERSIST_FAILED;
+            }
+            AdmStatus cst = walk_components_nofollow(base_fd, (cont[0] == '/') ? cont + 1 : cont, false, &cur_fd);
+            if (cst != ADM_OK) {
+                if (cst == ADM_ERR_NOT_FOUND && create_missing) {
+                    return ADM_ERR_PERSIST_FAILED;
+                }
+                return cst;
+            }
+            rel = root + clen;
+        }
+    }
+
+    if (cur_fd < 0) {
+        if (root[0] == '/') {
+            cur_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            rel = root + 1;
+        } else {
+            cur_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            rel = root;
+        }
+        if (cur_fd < 0) {
+            return ADM_ERR_PERSIST_FAILED;
+        }
+    }
+
+    struct stat st;
+    if (fstat(cur_fd, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        close(cur_fd);
+        return ADM_ERR_CORRUPT;
+    }
+
+    return walk_components_nofollow(cur_fd, rel, create_missing, out_fd);
 }
 
 static AdmStatus generate_edition_id(char out[ADM_EDITION_ID_BYTES + 1]) {
