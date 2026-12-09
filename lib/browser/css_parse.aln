@@ -11,7 +11,9 @@
           css-color-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var
           css-rule-bucket-key css-index-rules css-cascade-decls-for-html-node css-cascade-decls-for-elem
           css-compile-sheet-selectors
-          css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node)
+          css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node
+          css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8
+          css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -48,12 +50,19 @@
     (sel (? csp/CssSelector)))
 
   ;; Trim leading/trailing CSS whitespace: space, tab, LF, CR and FF (CSS Syntax 3 reads CR and FF as LF).
-  (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)))
-  (def- trim-l ((s str) (i i64) (n i64)) -> i64 (if (and (< i n) (ws? (byte s i))) (trim-l s (+ i 1) n) i))
-  (def- trim-r ((s str) (i i64)) -> i64 (if (and (> i 0) (ws? (byte s (- i 1)))) (trim-r s (- i 1)) i))
-  (def- trim ((s str)) -> str
-    (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n)))
+  (def css-ws? ((b i64)) -> bool (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))))
+  ;; First non-whitespace byte index in s[i, n).
+  (def css-trim-l ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (css-ws? (byte s i))) (css-trim-l s (fx+ i 1) n) i))
+  ;; End index after trimming trailing CSS whitespace from s[lo, i).
+  (def css-trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (css-ws? (byte s (fx- i 1)))) (css-trim-r s (fx- i 1) lo) i))
+  ;; String with leading and trailing CSS whitespace stripped (zero-alloc when already trimmed).
+  (def css-trim ((s str)) -> str
+    (let* ((n (len s)) (a (css-trim-l s 0 n)) (b (css-trim-r s n a)))
       (cond ((fx>= a b) "") ((and (fx= a 0) (fx= b n)) s) (t (sub s a b)))))
+  (def- ws? ((b i64)) -> bool (css-ws? b))
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64 (css-trim-l s i n))
+  (def- trim-r ((s str) (i i64)) -> i64 (css-trim-r s i 0))
+  (def- trim ((s str)) -> str (css-trim s))
 
   ;; True for a newline byte (LF, CR or FF): it ends a CSS string and cannot be escaped outside one.
   (def- nl-byte? ((b i64)) -> bool (or (= b 10) (= b 12) (= b 13)))
@@ -598,12 +607,14 @@
         ((res/Ok sh) sh)
         ((res/Err _) (make-csssheet nil nil (map))))))
 
-  ;; Check whether a single compound selector matches (tag, id, class-list).
-  (def- str-in-list? ((x str) (xs (list str))) -> bool
+  ;; Check whether a string x appears in xs (shared by css_parse and web_style).
+  (def css-str-in-list? ((x str) (xs (list str))) -> bool
     (cond
       ((null xs) nil)
       ((equal x (car xs)) t)
-      (t (str-in-list? x (cdr xs)))))
+      (t (css-str-in-list? x (cdr xs)))))
+
+  (def- str-in-list? ((x str) (xs (list str))) -> bool (css-str-in-list? x xs))
 
   (def css-selector-matches-elem? ((sel str) (tag str) (id-val str) (classes (list str))) -> bool
     (let* ((s (bytes-ascii-downcase (trim sel)))
@@ -631,50 +642,48 @@
   (def- side-q4 ((tok str)) -> i64
     (let ((q (parse-css-len-q4 tok))) (if (< q 0) 0 q)))
 
+  ;; ComputedStyle with all four margins (pad? nil) or paddings (pad? t) replaced in Q4.
+  (def- style-with-box4 ((st ast/ComputedStyle) (pad? bool) (t0 i64) (r0 i64) (b0 i64) (l0 i64)) -> ast/ComputedStyle
+    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
+      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
+      (ast/computedstyle-max-h-q4 st)
+      (if pad? t0 (ast/computedstyle-pad-t-q4 st)) (if pad? r0 (ast/computedstyle-pad-r-q4 st))
+      (if pad? b0 (ast/computedstyle-pad-b-q4 st)) (if pad? l0 (ast/computedstyle-pad-l-q4 st))
+      (if pad? (ast/computedstyle-margin-t-q4 st) t0) (if pad? (ast/computedstyle-margin-r-q4 st) r0)
+      (if pad? (ast/computedstyle-margin-b-q4 st) b0) (if pad? (ast/computedstyle-margin-l-q4 st) l0)
+      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
+      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
+      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
+      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+
   ;; ComputedStyle with all four margins (pad? nil) or paddings (pad? t) taken from a 1-4 value shorthand.
   (def- style-with-sides ((st ast/ComputedStyle) (pad? bool) (raw str)) -> ast/ComputedStyle
-    (let* ((sd (css-box-sides raw))
-           (t0 (side-q4 (at sd 0))) (r0 (side-q4 (at sd 1))) (b0 (side-q4 (at sd 2))) (l0 (side-q4 (at sd 3))))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st)
-        (if pad? t0 (ast/computedstyle-pad-t-q4 st)) (if pad? r0 (ast/computedstyle-pad-r-q4 st))
-        (if pad? b0 (ast/computedstyle-pad-b-q4 st)) (if pad? l0 (ast/computedstyle-pad-l-q4 st))
-        (if pad? (ast/computedstyle-margin-t-q4 st) t0) (if pad? (ast/computedstyle-margin-r-q4 st) r0)
-        (if pad? (ast/computedstyle-margin-b-q4 st) b0) (if pad? (ast/computedstyle-margin-l-q4 st) l0)
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-        (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
+    (let ((sd (css-box-sides raw)))
+      (style-with-box4 st pad? (side-q4 (at sd 0)) (side-q4 (at sd 1)) (side-q4 (at sd 2)) (side-q4 (at sd 3)))))
 
-  ;; Shorthand value with one side replaced (side index 0..3), for margin-top/padding-left style longhands.
+  ;; ComputedStyle with one margin/padding side replaced (side index 0..3), zero string reparsing.
   (def- sides-with ((st ast/ComputedStyle) (pad? bool) (idx i64) (v str)) -> ast/ComputedStyle
-    (let* ((tq (if pad? (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-margin-t-q4 st)))
-           (rq (if pad? (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-margin-r-q4 st)))
-           (bq (if pad? (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-margin-b-q4 st)))
-           (lq (if pad? (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-l-q4 st)))
-           (px (lambda ((q i64)) -> str (cat (str (/ q 16)) "px"))))
-      (style-with-sides st pad? (cat (if (= idx 0) v (px tq)) " " (if (= idx 1) v (px rq)) " "
-                                     (if (= idx 2) v (px bq)) " " (if (= idx 3) v (px lq))))))
+    (let ((q (side-q4 v)))
+      (style-with-box4 st pad?
+        (if (fx= idx 0) q (if pad? (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-margin-t-q4 st)))
+        (if (fx= idx 1) q (if pad? (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-margin-r-q4 st)))
+        (if (fx= idx 2) q (if pad? (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-margin-b-q4 st)))
+        (if (fx= idx 3) q (if pad? (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-l-q4 st))))))
 
   ;; Index 0..3 of a box longhand side suffix (-top, -right, -bottom, -left), or -1.
-  (def- side-idx ((p str) (pre str)) -> i64
+  (def css-side-idx ((p str) (pre str)) -> i64
     (let ((k (len pre)))
       (if (or (<= (len p) k) (not (equal (sub p 0 k) pre)))
         -1
         (let ((sfx (sub p k (len p))))
           (cond ((equal sfx "top") 0) ((equal sfx "right") 1) ((equal sfx "bottom") 2) ((equal sfx "left") 3) (t -1))))))
 
-  ;; Parse CSS px/rem/int length into Q4.
+  (def- side-idx ((p str) (pre str)) -> i64 (css-side-idx p pre))
+
+  ;; Parse CSS px/rem/em/0 length into Q4 via shared css-len-px (-1 for auto/unknown).
   (def- parse-css-len-q4 ((raw str)) -> i64
-    (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)))
-      (cond
-        ((or (= n 0) (equal s "auto")) -1)
-        ((equal s "0") 0)
-        ((and (>= n 3) (equal (sub s (- n 2) n) "px")) (* (extract-first-px s 0 (- n 2)) 16))
-        ((and (>= n 4) (equal (sub s (- n 3) n) "rem")) (* (extract-first-px s 0 (- n 3)) 256))
-        ((and (>= n 3) (equal (sub s (- n 2) n) "em")) (* (extract-first-px s 0 (- n 2)) 256))
-        (t -1))))
+    (let ((px (css-len-px raw 16 -1)))
+      (if (fx= px (css-len-none)) -1 (fxshl px 4))))
 
   ;; Zero-alloc trim when s has no leading or trailing CSS whitespace.
   (def- fast-trim ((s str)) -> str
@@ -777,28 +786,14 @@
       val
       (let ((r (resolve-css-var-b val vars depth 256 nil))) (if (fx<= (cdr r) 0) "" (car r)))))
 
-  ;; Set only top or left margin/offset without clobbering all 4 margins (fixes top/left CSS override!).
+  ;; Set only top or left margin/offset without clobbering the other 3 margins.
   (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) mt
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+    (style-with-box4 st nil mt (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st)
+      (ast/computedstyle-margin-l-q4 st)))
 
   (def- style-with-margin-l ((st ast/ComputedStyle) (ml i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) ml
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+    (style-with-box4 st nil (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
+      (ast/computedstyle-margin-b-q4 st) ml))
 
   ;; Apply resolved CSS declarations onto ComputedStyle + display-none flag (returns (pair ComputedStyle display-none?)).
   (def- apply-decls ((ds (list CssDecl)) (vars (map str str)) (cs ast/ComputedStyle) (disp-none bool))
@@ -824,11 +819,8 @@
           ((or (equal p "gap") (equal p "row-gap") (equal p "column-gap") (equal p "grid-gap"))
            (apply-decls (cdr ds) vars (st/style-with-gap cs (side-q4 (at (css-box-sides v) 0))) disp-none))
           ((equal p "opacity")
-           (let* ((tv (trim v)) (nv (num-milli tv 0 (len tv)))
-                  (pct (and (< (cdr nv) (len tv)) (= (byte tv (cdr nv)) 37)))
-                  (q0 (/ (* (car nv) 255) (if pct 100000 1000)))
-                  (q (cond ((< q0 0) 0) ((> q0 255) 255) (t q0))))
-             (apply-decls (cdr ds) vars (if (> (cdr nv) 0) (st/style-with-opacity cs q) cs) disp-none)))
+           (let ((q (css-opacity-q8 v)))
+             (apply-decls (cdr ds) vars (if (fx>= q 0) (st/style-with-opacity cs q) cs) disp-none)))
           ((equal p "border-radius") (apply-decls (cdr ds) vars (st/style-with-radius cs (parse-css-len-q4 v)) disp-none))
           ((equal p "border-color")
            (match (parse-css-color v)
@@ -909,11 +901,13 @@
 
   ;; Merge sort of the n matched rules xs by `rule-before?`: O(n log n) per element, where inserting each match into
   ;; a sorted list cost O(n^2) (2,048 universal rules over 2,000 elements took minutes).
-  (def- sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule)
+  (def css-sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule)
     (if (<= n 1)
       xs
       (let* ((h (/ n 2)) (pr (take-rules xs h nil)))
-        (merge-rules (sort-rules (car pr) h) (sort-rules (cdr pr) (- n h)) nil))))
+        (merge-rules (css-sort-rules (car pr) h) (css-sort-rules (cdr pr) (- n h)) nil))))
+
+  (def- sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule) (css-sort-rules xs n))
 
   ;; Rules of rs (in source order) matching the element, sorted by `rule-before?`; acc holds the matches reversed.
   (def- collect-matched-rules ((rs (list CssRule)) (tag str) (id-val str) (classes (list str))
@@ -929,20 +923,25 @@
 
   ;; Normal and !important declarations of the sorted rules rs, each in cascade order; the accumulators hold them
   ;; reversed so the walk stays linear in the declaration count.
-  (def- flatten-rule-decls ((rs (list CssRule)) (nrev (list CssDecl)) (irev (list CssDecl)))
+  (def css-flatten-rule-decls ((rs (list CssRule)) (nrev (list CssDecl)) (irev (list CssDecl)))
       -> (pair (list CssDecl) (list CssDecl))
     (if (null rs)
       (cons (reverse nrev) (reverse irev))
-      (let ((sp (split-imp-rev (cssrule-decls (car rs)) nrev irev)))
-        (flatten-rule-decls (cdr rs) (car sp) (cdr sp)))))
+      (let ((sp (css-split-imp-rev (cssrule-decls (car rs)) nrev irev)))
+        (css-flatten-rule-decls (cdr rs) (car sp) (cdr sp)))))
 
   ;; Prepends the normal and the !important declarations of ds to nrev and irev.
-  (def- split-imp-rev ((ds (list CssDecl)) (nrev (list CssDecl)) (irev (list CssDecl)))
+  (def css-split-imp-rev ((ds (list CssDecl)) (nrev (list CssDecl)) (irev (list CssDecl)))
       -> (pair (list CssDecl) (list CssDecl))
     (cond
       ((null ds) (cons nrev irev))
-      ((cssdecl-important (car ds)) (split-imp-rev (cdr ds) nrev (cons (car ds) irev)))
-      (t (split-imp-rev (cdr ds) (cons (car ds) nrev) irev))))
+      ((cssdecl-important (car ds)) (css-split-imp-rev (cdr ds) nrev (cons (car ds) irev)))
+      (t (css-split-imp-rev (cdr ds) (cons (car ds) nrev) irev))))
+
+  (def- flatten-rule-decls ((rs (list CssRule)) (nrev (list CssDecl)) (irev (list CssDecl)))
+      -> (pair (list CssDecl) (list CssDecl)) (css-flatten-rule-decls rs nrev irev))
+  (def- split-imp-rev ((ds (list CssDecl)) (nrev (list CssDecl)) (irev (list CssDecl)))
+      -> (pair (list CssDecl) (list CssDecl)) (css-split-imp-rev ds nrev irev))
 
   ;; Normal and !important declarations of ds, each in source order.
   (def- split-imp ((ds (list CssDecl))) -> (pair (list CssDecl) (list CssDecl))
@@ -1027,6 +1026,23 @@
            (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))))))
   ;; --- Forgiving real-world CSS value helpers (colors, lengths, box shorthands, grid templates, cascade) ---
 
+  ;; Value in thousandths of a unitless CSS number (`1.5` -> 1500), or -1 when unparsable.
+  (def css-milli ((raw str)) -> i64
+    (let* ((s (css-trim raw)) (n (len s)) (nv (num-milli s 0 n)))
+      (if (and (fx> (cdr nv) 0) (fx= (cdr nv) n)) (car nv) -1)))
+
+  ;; CSS opacity (number or percentage) scaled to 0..255 and clamped, or -1 when unparsable.
+  (def css-opacity-q8 ((raw str)) -> i64
+    (let* ((tv (css-trim raw)) (n (len tv)) (nv (num-milli tv 0 n)) (e (cdr nv)))
+      (if (fx= e 0)
+        -1
+        (let* ((pct (and (fx< e n) (fx= (byte tv e) 37)))
+               (ok (or (fx= e n) (and pct (fx= (fx+ e 1) n)))))
+          (if (not ok)
+            -1
+            (let ((q0 (/ (* (car nv) 255) (if pct 100000 1000))))
+              (cond ((fx< q0 0) 0) ((fx> q0 255) 255) (t q0))))))))
+
   ;; Sentinel returned by `css-len-px` for `auto`, `none`, unknown units and unparsable lengths.
   (def css-len-none () -> i64 -99999)
 
@@ -1041,7 +1057,7 @@
            (fe (if has-frac (int-digits-end s (+ ie 1) n) ie))
            (fr (if has-frac (frac-milli s (+ ie 1) fe 0 100) 0))
            (v (+ (* (if (> ip 1000000) 1000000 ip) 1000) fr)))
-      (if (= fe i) (cons 0 i0) (cons (if neg (- 0 v) v) fe))))
+      (if (or (= fe i) (and has-frac (= ie i) (= fe (+ ie 1)))) (cons 0 i0) (cons (if neg (- 0 v) v) fe))))
 
   ;; End of the decimal digit run from i.
   (def- int-digits-end ((s str) (i i64) (n i64)) -> i64

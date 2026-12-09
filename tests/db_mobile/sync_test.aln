@@ -1,0 +1,1259 @@
+;;; Pure end-to-end tests for lib/db_mobile/sync.aln (docs/ALIEN-DB-MOBILE-DESIGN.md sections 9.1 to 9.9):
+;;; 1. Group binding lifecycle, local DbRow validation (short vec / PK mismatch / -0.0 canonicalization), & exact
+;;;    3-stage responder precedence (invalid hdr -> nil, unconfirmed -> unavailable, not-member, schema-mismatch
+;;;    BEFORE read-only, multi-ReqPush Stage-2 before Stage-3 strict skew, & single-fold HLC receive).
+;;; 2. Full bidirectional Merkle reconciliation across SyncCell & SyncRow tables: 1-RT identical, l==0 paginated
+;;;    ReqRows pull, r==0 push-only, 150-row multi-level ReqChildren + ReqKeys + partial AnsRowsFor (more=t) diff
+;;;    slices, delete dominance, same-replica-id conflict, & fresh final roots check catching concurrent writes.
+;;; 3. Far-future HLC quarantine (incl. equal-version same-replica-id LiveDeleted tie-break under strict mode &
+;;;    no-op HLC invariance), 2.5 MiB row-byte & 4,096 fingerprint caps, AnsRetry requeueing, & ALL malformed
+;;;    response checks (unsorted/65-entry/nonempty-too-many AnsKeys, valid too-many fallback, out-of-prefix/empty-
+;;;    more AnsRows, empty-more/bad-PK/bad-PushOk/extra-item AnsRowsFor, impossible FpSummary, StorageFull/Cap).
+;;; 4. Budget=1 RT pause/resume convergence on 80-row push & 80-vs-81 multi-level diff (zero livelock/loss),
+;;;    unacknowledged push resend on sync-pass-resume, & 4-peer SyncManager true LRU eviction with stray-reply guard.
+;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract SyncErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a sy/SyncErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sy/sync-err-code e))))
+
+;; Extract SyncRespStatus code from RespondResult (-1 if resp is nil).
+(def- resp-code ((rr sy/RespondResult)) -> i64
+  (let ((r (sy/respondresult-resp rr)))
+    (if (null r) -1 (sy/sync-resp-status-code (sy/syncresp-status r)))))
+
+;; Extract echoed group-id from RespondResult (-1 if resp is nil).
+(def- resp-gid ((rr sy/RespondResult)) -> i64
+  (let ((r (sy/respondresult-resp rr)))
+    (if (null r) -1 (sy/syncmsghdr-group-id (sy/syncresp-hdr r)))))
+
+;; Extract response items from RespondResult (nil if resp is nil).
+(def- resp-items ((rr sy/RespondResult)) -> (list sy/SyncRespItem)
+  (let ((r (sy/respondresult-resp rr))) (if (null r) nil (sy/syncresp-items r))))
+
+;; Build SyncCell table 1 (id i64 PK, name str<=32 nullable, score f64 nullable).
+(def- mk-cell-tbl () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "name" 'str t ""))
+         (c2 (dbt/make-coldef "score" 'f64 t ""))
+         (sc (dbt/make-tableschema 1 "items" 1 "id" (list c0 c1 c2) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (val/col-limit-none)) 0 (val/col-limit-none))
+                                 1 (val/col-limit-bytes 32))
+                        2 (val/col-limit-none))))
+    (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
+
+;; Build SyncRow table 2 (id i64 PK, tag str<=32 nullable).
+(def- mk-row-tbl () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "tag" 'str t ""))
+         (sc (dbt/make-tableschema 2 "tags" 1 "id" (list c0 c1) nil 'row))
+         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims (vec-set (vec-set (vec-make 2 (val/col-limit-none)) 0 (val/col-limit-none))
+                        1 (val/col-limit-bytes 32))))
+    (val/make-mobiletable sc cids lims (val/SyncRow) nil 0)))
+
+;; Build wide SyncRow table 3 (id i64 PK, blob str<=950000 nullable) for 2.5 MiB byte-limit tests.
+(def- mk-wide-tbl () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "blob" 'str t ""))
+         (sc (dbt/make-tableschema 3 "wide" 1 "id" (list c0 c1) nil 'row))
+         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims (vec-set (vec-set (vec-make 2 (val/col-limit-none)) 0 (val/col-limit-none))
+                        1 (val/col-limit-bytes 950000))))
+    (val/make-mobiletable sc cids lims (val/SyncRow) nil 0)))
+
+;; Build a 3-col DbRow for table 1.
+(def- mk-r1 ((pk i64) (nm str) (sc f64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                                       1 (dbt/DbText nm))
+                              2 (dbt/DbReal sc))))
+
+;; Build a 2-col DbRow for table 2 or 3.
+(def- mk-r2 ((pk i64) (tag str)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText tag))))
+
+;; Repeat ASCII byte b n times into str (100% tail-recursive).
+(def- rep-b ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-b b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Create a confirmed replica bound to group gid.
+(def- mk-bound-rep ((rid i64) (gid i64) (tbls (list val/MobileTable)) (strict bool)) -> (? sy/SyncReplica)
+  (match (sy/sync-replica-new rid tbls nil strict (rg/HLC-DEFAULT-MAX-SKEW-MS))
+    ((res/Err _) nil)
+    ((res/Ok r0)
+     (match (sy/sync-create-group r0 gid)
+       ((res/Err _) nil)
+       ((res/Ok r1)
+        (match (sy/sync-confirm-group r1) ((res/Ok r2) r2) ((res/Err _) nil)))))))
+
+;; Run a complete requester<->responder exchange loop until PassDone/PassPaused/PassFailed or max-steps (tail-rec).
+(def- drive-sync-loop ((req-r sy/SyncReplica) (res-r sy/SyncReplica) (st sy/PassStep) (pt i64)
+                       (max-resp-rows i64) (max-steps i64))
+    -> (values sy/SyncReplica sy/SyncReplica sy/PassStep)
+  (if (fx<= max-steps 0)
+    (values req-r res-r st)
+    (match st
+      ((sy/PassSendReq pass req r1 _)
+       (let* ((rr (sy/sync-respond res-r req pt max-resp-rows))
+              (rsp (sy/respondresult-resp rr)))
+         (if (null rsp)
+           (values r1 (sy/respondresult-replica rr) st)
+           (let ((st2 (sy/sync-pass-on-resp r1 pass (sy/syncpass-peer-id pass) rsp pt)))
+             (drive-sync-loop r1 (sy/respondresult-replica rr) st2 pt max-resp-rows (fx- max-steps 1))))))
+      ((sy/PassDone _ r1 _) (values r1 res-r st))
+      ((sy/PassPaused _ r1 _) (values r1 res-r st))
+      ((sy/PassFailed _ _ r1) (values r1 res-r st)))))
+
+;; Resume a paused pass in chunks of `chunk-rts` until PassDone/PassFailed or max-resumes (tail-rec).
+(def- resume-until-done ((ra sy/SyncReplica) (rb sy/SyncReplica) (st sy/PassStep) (chunk i64)
+                         (max-resp i64) (left i64)) -> (values sy/SyncReplica sy/SyncReplica sy/PassStep)
+  (if (fx<= left 0)
+    (values ra rb st)
+    (bind (ra1 rb1 st1) (drive-sync-loop ra rb st 9000 max-resp 50)
+      (match st1
+        ((sy/PassPaused p _ _)
+         (match (sy/sync-pass-resume ra1 p chunk)
+           ((res/Err _) (values ra1 rb1 st1))
+           ((res/Ok st2) (resume-until-done ra1 rb1 st2 chunk max-resp (fx- left 1)))))
+        (_ (values ra1 rb1 st1))))))
+
+;; True iff all synced table root FpSummaries match between replicas a and b (tail-rec).
+(def- replicas-roots-eq-p ((a sy/SyncReplica) (b sy/SyncReplica) (tids (list i64))) -> bool
+  (if (null tids)
+    t
+    (let ((tid (car tids)))
+      (match (sy/sync-replica-root-summary a tid)
+        ((res/Err _) nil)
+        ((res/Ok sa)
+         (match (sy/sync-replica-root-summary b tid)
+           ((res/Err _) nil)
+           ((res/Ok sb) (if (ft/fpsummary-eq sa sb) (replicas-roots-eq-p a b (cdr tids)) nil))))))))
+
+;; Insert SyncCell rows [i..n] into replica rep at pt (100% tail-recursive).
+(def- insert-cell-range ((rep sy/SyncReplica) (i i64) (n i64) (pref str) (pt i64)) -> (? sy/SyncReplica)
+  (if (fx> i n)
+    rep
+    (match (sy/sync-local-upsert-cell rep 1 (mk-r1 i (cat pref (cd/u60-to-dec i)) (f64 i)) pt)
+      ((res/Err _) nil)
+      ((res/Ok r1) (insert-cell-range r1 (fx+ i 1) n pref pt)))))
+
+;; Group 1: Binding lifecycle, local DbRow safety (short vec / PK mismatch / -0.0), 3-stage responder precedence
+;; (schema-mismatch BEFORE read-only, Stage-2 multi-push before Stage-3 strict skew), & single-fold HLC receive.
+(def- g-binding-precedence-and-hlc () -> bool
+  (let ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+        (alt-tbls (list (mk-cell-tbl))))
+    (and (chk "binding rules, local DbRow validation (short vec / PK mismatch / -0.0), & Stage-1 precedence"
+              (match (sy/sync-replica-new 101 tbls nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))
+                ((res/Err _) nil)
+                ((res/Ok r-unb)
+                 (let* ((fp (sy/syncreplica-schema-fp r-unb))
+                        (bad-fp (match (sy/sync-replica-new 102 alt-tbls nil nil 1000)
+                                  ((res/Ok ra) (sy/syncreplica-schema-fp ra)) ((res/Err _) "")))
+                        ;; Short 1-col DbRow & mismatched PK col MUST return SyncInvalidRow (14), NOT trap!
+                        (short-row (dbt/make-dbrow 1 (vec-make 1 (dbt/DbInt 1))))
+                        (bad-pk-row (dbt/make-dbrow 1 (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull))
+                                                                                 0 (dbt/DbInt 999))
+                                                                        1 (dbt/DbText "a")) 2 (dbt/DbReal 1.0)))))
+                   (and (fx= (err-code (sy/sync-local-upsert-cell r-unb 1 short-row 1000)) 14)
+                        (fx= (err-code (sy/sync-local-upsert-cell r-unb 1 bad-pk-row 1000)) 14)
+                        (fx= (err-code (sy/sync-local-upsert-row r-unb 2 short-row 1000)) 14)
+                        ;; -0.0 canonicalized to +0.0 (exact bit pattern 0) by val/validate-row-checked!
+                        (match (sy/sync-local-upsert-cell r-unb 1 (mk-r1 1 "z" -0.0) 1000)
+                          ((res/Err _) nil)
+                          ((res/Ok r-nz)
+                           (and (fx= (err-code (sy/sync-join-group r-nz 777)) 4)
+                                (match (sy/sync-replica-read-row r-nz 1 1)
+                                  ((res/Ok r)
+                                   (and (not (null r))
+                                        (match (vec-ref (dbt/dbrow-vals r) 2)
+                                          ((dbt/DbReal f) (= (f64->bits f) 0)) (_ nil))))
+                                  ((res/Err _) nil)))))
+                        ;; BindPending -> RespUnavailable (2) even on wrong group/schema/malformed items:
+                        (match (sy/sync-create-group r-unb 777)
+                          ((res/Err _) nil)
+                          ((res/Ok r-pend)
+                           (let* ((bad-hdr (sy/make-syncmsghdr 99 777 fp 1 1))
+                                  (bad-fp-len (sy/make-syncmsghdr 1 777 "short" 1 1))
+                                  (wrong-hdr (sy/make-syncmsghdr 1 999 bad-fp 1 1))
+                                  (ok-hdr (sy/make-syncmsghdr 1 777 fp 1 1))
+                                  (sch-hdr (sy/make-syncmsghdr 1 777 bad-fp 1 1)))
+                             (and (fx= (resp-code (sy/sync-respond r-pend (sy/make-syncreq bad-hdr nil) 1000 10)) -1)
+                                  (fx= (resp-code (sy/sync-respond r-pend (sy/make-syncreq bad-fp-len nil) 1000 10)) -1)
+                                  (fx= (resp-code (sy/sync-respond r-pend (sy/make-syncreq wrong-hdr nil) 1000 10)) 2)
+                                  (fx= (resp-gid (sy/sync-respond r-pend (sy/make-syncreq wrong-hdr nil) 1000 10)) 999)
+                                  (fx= (resp-code (sy/sync-respond r-unb (sy/make-syncreq ok-hdr (list (sy/ReqRoots)))
+                                                                   1000 10)) 3)
+                                  (fx= (err-code (sy/sync-join-group r-pend 888)) 3)
+                                  (match (sy/sync-confirm-group r-pend)
+                                    ((res/Err _) nil)
+                                    ((res/Ok r-conf)
+                                     (let ((r-ro (sy/sync-set-read-only r-conf t)))
+                                       (and ;; Precedence: schema-mismatch (4) MUST beat read-only (5)!
+                                            (fx= (resp-code (sy/sync-respond r-ro
+                                                              (sy/make-syncreq sch-hdr (list (sy/ReqRoots))) 1000 10))
+                                                 4)
+                                            (fx= (resp-code (sy/sync-respond r-ro
+                                                              (sy/make-syncreq ok-hdr (list (sy/ReqRoots))) 1000 10))
+                                                 5)
+                                            (fx= (resp-code (sy/sync-respond r-conf
+                                                              (sy/make-syncreq ok-hdr nil) 1000 10)) 6)
+                                            (fx= (resp-code (sy/sync-respond r-conf
+                                                              (sy/make-syncreq ok-hdr
+                                                                (list (sy/ReqRoots) (sy/ReqPush 1 nil))) 1000 10))
+                                                 6))))))))))))))
+         (chk "multi-ReqPush Stage-2 precedes Stage-3 strict skew, AND HLC receive folds ONCE per message"
+              (let* ((r-src (mk-bound-rep 201 555 tbls nil))
+                     (r-dst (mk-bound-rep 202 555 tbls nil))
+                     (r-str (mk-bound-rep 203 555 tbls t)))
+                (if (or (null r-src) (null r-dst) (null r-str))
+                  nil
+                  (let ((far-pt (fx+ 1000 (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 100000))))
+                    (match (sy/sync-local-upsert-cell r-src 1 (mk-r1 1 "a" 1.0) 5000)
+                      ((res/Err _) nil)
+                      ((res/Ok s1)
+                       (match (sy/sync-local-upsert-row s1 2 (mk-r2 1 "b") 5000)
+                         ((res/Err _) nil)
+                         ((res/Ok s2)
+                          (match (sy/sync-local-upsert-cell r-src 1 (mk-r1 9 "far" 9.0) far-pt)
+                            ((res/Err _) nil)
+                            ((res/Ok sf)
+                             (let* ((cr1 (get (sy/synctable-cell-rows (get (sy/syncreplica-tables s2) 1)) 1))
+                                    (rr2 (get (sy/synctable-row-rows (get (sy/syncreplica-tables s2) 2)) 1))
+                                    (cr-far (get (sy/synctable-cell-rows (get (sy/syncreplica-tables sf) 1)) 9))
+                                    (hdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp r-dst) 1 1))
+                                    ;; Multi-push with BOTH stamps at 5000 (s1=(5000,0), s2=(5000,1)):
+                                    ;; Single fold on max (5000,1) at pt=100 -> (5000, 2) (NOT (5000,3)!)
+                                    (req-2p (sy/make-syncreq hdr
+                                              (list (sy/ReqPush 1 (list (sy/SyncRowCell cr1)))
+                                                    (sy/ReqPush 2 (list (sy/SyncRowGran rr2))))))
+                                    (rr-2p (sy/sync-respond r-dst req-2p 100 10))
+                                    (h-after (sy/syncreplica-hlc (sy/respondresult-replica rr-2p)))
+                                    ;; Re-delivering exact same message is a no-op -> HLC MUST NOT move!
+                                    (rr-noop (sy/sync-respond (sy/respondresult-replica rr-2p) req-2p 100 10))
+                                    ;; Stage-2 precedence: [far-future push, wrong-gran push] -> RespProtocolError (6)!
+                                    (req-p2 (sy/make-syncreq hdr
+                                              (list (sy/ReqPush 1 (list (sy/SyncRowCell cr-far)))
+                                                    (sy/ReqPush 2 (list (sy/SyncRowCell cr1))))))
+                                    (rr-p2 (sy/sync-respond r-str req-p2 1000 10)))
+                               (and (fx= (resp-code rr-2p) 0)
+                                    (fx= (rg/hlc-ms h-after) 5000) (fx= (rg/hlc-counter h-after) 2)
+                                    (not (sy/respondresult-changed rr-noop))
+                                    (fx= (rg/hlc-counter (sy/syncreplica-hlc (sy/respondresult-replica rr-noop))) 2)
+                                    (fx= (resp-code rr-p2) 6))))))))))))))))
+
+;; Group 2: Bidirectional Merkle reconciliation (1-RT identical, l==0 paginated pull, r==0 push, 150-row multi-level
+;; diff with partial AnsRowsFor more=t slices, delete dominance, same-rid copy, & fresh final roots re-check).
+(def- g-bidirectional-reconciliation () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra0 (mk-bound-rep 1001 555 tbls nil))
+         (rb0 (mk-bound-rep 2002 555 tbls nil)))
+    (if (or (null ra0) (null rb0))
+      nil
+      (and (chk "1-RT identical, l==0 paginated pull, r==0 push, & partial AnsRowsFor (max-resp=2) convergence"
+                (and (match (sy/sync-pass-start ra0 "peer-b" 10 50)
+                       ((res/Err _) nil)
+                       ((res/Ok st0)
+                        (bind (ra1 rb1 st-fin) (drive-sync-loop ra0 rb0 st0 5000 10 20)
+                          (match st-fin
+                            ((sy/PassDone p _ _) (and (fx= (sy/syncpass-round-trips p) 1)
+                                                      (replicas-roots-eq-p ra1 rb1 (list 1 2))))
+                            (_ nil)))))
+                     (let ((rb-pop (insert-cell-range rb0 1 12 "b" 5000)))
+                       (if (null rb-pop)
+                         nil
+                         (match (sy/sync-local-upsert-row rb-pop 2 (mk-r2 7 "tag7") 5000)
+                           ((res/Err _) nil)
+                           ((res/Ok rb-pop2)
+                            (match (sy/sync-pass-start ra0 "peer-b" 11 50)
+                              ((res/Err _) nil)
+                              ((res/Ok st0)
+                               (bind (ra1 rb1 st-fin) (drive-sync-loop ra0 rb-pop2 st0 5001 3 50)
+                                 (and (match st-fin ((sy/PassDone _ _ _) t) (_ nil))
+                                      (replicas-roots-eq-p ra1 rb1 (list 1 2))))))))))
+                     ;; Partial AnsRowsFor (max-resp-rows = 2 over 8 differing keys -> multiple more=t slices!):
+                     (let* ((ra-s (insert-cell-range ra0 1 6 "a" 5000))
+                            (rb-s (insert-cell-range rb0 3 10 "b" 5100)))
+                       (if (or (null ra-s) (null rb-s))
+                         nil
+                         (match (sy/sync-pass-start ra-s "peer-b" 12 50)
+                           ((res/Err _) nil)
+                           ((res/Ok st0)
+                            (bind (ra1 rb1 st-fin) (drive-sync-loop ra-s rb-s st0 5200 2 50)
+                              (and (match st-fin ((sy/PassDone p _ _) (fx>= (sy/syncpass-round-trips p) 4)) (_ nil))
+                                   (replicas-roots-eq-p ra1 rb1 (list 1 2))))))))))
+           (chk "150-row multi-level diff, delete dominance, same-rid copy, & fresh final roots check"
+                (let* ((ra1 (insert-cell-range ra0 1 90 "a" 6000))
+                       (rb1 (insert-cell-range rb0 50 150 "b" 6100))
+                       (rcopy (mk-bound-rep 1001 555 tbls nil)))
+                  (if (or (null ra1) (null rb1) (null rcopy))
+                    nil
+                    (match (sy/sync-local-delete-cell ra1 1 60 6500)
+                      ((res/Err _) nil)
+                      ((res/Ok ra2)
+                       (match (sy/sync-local-upsert-row ra2 2 (mk-r2 1 "a1") 6500)
+                         ((res/Err _) nil)
+                         ((res/Ok ra3)
+                          (match (sy/sync-local-upsert-row rb1 2 (mk-r2 1 "b1") 6600)
+                            ((res/Err _) nil)
+                            ((res/Ok rb2)
+                             (match (sy/sync-pass-start ra3 "peer-b" 13 200)
+                               ((res/Err _) nil)
+                               ((res/Ok st0)
+                                (bind (ra-f rb-f st-fin) (drive-sync-loop ra3 rb2 st0 7000 16 200)
+                                  (and (match st-fin ((sy/PassDone _ _ _) t) (_ nil))
+                                       (replicas-roots-eq-p ra-f rb-f (list 1 2))
+                                       (match (sy/sync-replica-read-row rb-f 1 60)
+                                         ((res/Ok r) (null r)) ((res/Err _) nil))
+                                       ;; Same-rid concurrent writes converge deterministically:
+                                       (match (sy/sync-local-upsert-cell ra0 1 (mk-r1 200 "aaa" 1.0) 7000)
+                                         ((res/Err _) nil)
+                                         ((res/Ok c1)
+                                          (match (sy/sync-local-upsert-cell rcopy 1 (mk-r1 200 "zzz" 2.0) 7000)
+                                            ((res/Err _) nil)
+                                            ((res/Ok c2)
+                                             (match (sy/sync-pass-start c1 "copy" 14 50)
+                                               ((res/Err _) nil)
+                                               ((res/Ok cs0)
+                                                (bind (cf1 cf2 csf) (drive-sync-loop c1 c2 cs0 7001 10 50)
+                                                  (and (match csf ((sy/PassDone _ _ _) t) (_ nil))
+                                                       (replicas-roots-eq-p cf1 cf2 (list 1 2)))))))))))))))))))))))))))
+
+;; Build a list of n ReqChildren(1, root) items for 4,096-fingerprint cap testing (100% tail-recursive).
+(def- mk-many-children ((n i64) (acc (list sy/SyncReqItem))) -> (list sy/SyncReqItem)
+  (if (fx<= n 0) acc (mk-many-children (fx- n 1) (cons (sy/ReqChildren 1 (ft/prefix-root)) acc))))
+
+;; Count AnsRetry items in a SyncRespItem list (100% tail-recursive).
+(def- count-retries ((xs (list sy/SyncRespItem)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (count-retries (cdr xs) (match (car xs) ((sy/AnsRetry _ _ _) (fx+ acc 1)) (_ acc)))))
+
+;; Build n sorted LeafEntries inside root prefix (for 65-entry AnsKeys rejection test, tail-rec).
+(def- mk-sorted-entries ((i i64) (n i64) (acc (list ft/LeafEntry))) -> (list ft/LeafEntry)
+  (if (fx> i n)
+    (reverse acc)
+    (let* ((mk (rg/make-mixedkey 0 i))
+           (pk (rg/unmix-pk mk)))
+      (mk-sorted-entries (fx+ i 1) n (cons (ft/make-leafentry mk pk (rg/make-rowdigest 1 i)) acc)))))
+
+;; Group 3: Equal-version far-future tie-break, 2.5 MiB & 4,096 fp limits, AnsRetry requeueing, & ALL malformed
+;; response checks (AnsKeys, AnsRows, AnsRowsFor, AnsPushOk, impossible FpSummary, StorageFull/CapacityExceeded).
+(def- g-skew-limits-and-malformed () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (r-a (mk-bound-rep 3001 555 tbls nil))
+         (r-b (mk-bound-rep 3001 555 tbls t))
+         (r-c (mk-bound-rep 3002 555 tbls nil))
+         (wtbls (list (mk-wide-tbl)))
+         (rw1 (mk-bound-rep 3003 555 wtbls nil))
+         (rw2 (mk-bound-rep 3004 555 wtbls nil)))
+    (if (or (null r-a) (null r-b) (null r-c) (null rw1) (null rw2))
+      nil
+      (let ((far-pt (fx+ 10000 (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 100000))))
+        (and (chk "equal-version same-rid far-future delete tie-break triggers RespClockSkew; 2.5 MiB & 4,096 fp caps"
+                  (match (sy/sync-local-upsert-cell r-b 1 (mk-r1 1 "alive" 1.0) far-pt)
+                    ((res/Err _) nil)
+                    ((res/Ok rb-al)
+                     (match (sy/sync-local-delete-cell r-a 1 1 far-pt)
+                       ((res/Err _) nil)
+                       ((res/Ok ra-del)
+                        (let* ((cr-del (get (sy/synctable-cell-rows (get (sy/syncreplica-tables ra-del) 1)) 1))
+                               (hdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp rb-al) 1 1))
+                               (req-d (sy/make-syncreq hdr (list (sy/ReqPush 1 (list (sy/SyncRowCell cr-del))))))
+                               (rr-eqv (sy/sync-respond rb-al req-d 10000 10))
+                               ;; 257 root ReqChildren -> 256 answered (4,096 fps) + 1 AnsRetry!
+                               (rr-fp (sy/sync-respond rb-al (sy/make-syncreq hdr (mk-many-children 257 nil))
+                                                       10000 10))
+                               ;; 2.5 MiB row-byte cap on 900 KB rows: 4 rows -> ReqRows paginates with has-more=t!
+                               (big900 (rep-b 65 900000 (strbuf-new 900000))))
+                          (and (fx= (resp-code rr-eqv) 7)
+                               (fx= (resp-code rr-fp) 0)
+                               (fx= (count-retries (resp-items rr-fp) 0) 1)
+                               (match (sy/sync-local-upsert-row rw1 3 (mk-r2 1 big900) 5000)
+                                 ((res/Err _) nil)
+                                 ((res/Ok w1)
+                                  (match (sy/sync-local-upsert-row w1 3 (mk-r2 2 big900) 5000)
+                                    ((res/Err _) nil)
+                                    ((res/Ok w2)
+                                     (match (sy/sync-local-upsert-row w2 3 (mk-r2 3 big900) 5000)
+                                       ((res/Err _) nil)
+                                       ((res/Ok w3)
+                                        (match (sy/sync-local-upsert-row w3 3 (mk-r2 4 big900) 5000)
+                                          ((res/Err _) nil)
+                                          ((res/Ok w4)
+                                           (let* ((whdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp w4) 1 1))
+                                                  (wrr (sy/sync-respond w4
+                                                         (sy/make-syncreq whdr
+                                                           (list (sy/ReqRows 3 (ft/prefix-root) nil
+                                                                             (rg/make-mixedkey 0 0)))) 5000 100)))
+                                             (and (fx= (resp-code wrr) 0)
+                                                  (let ((wits (resp-items wrr)))
+                                                    (and (not (null wits))
+                                                         (match (car wits)
+                                                           ((sy/AnsRows _ _ rs more)
+                                                            (and more (fx<= (len rs) 2)))
+                                                           (_ nil)))))))))))))))))))))
+             (chk "requester rejects ALL malformed responses (keys/rows/rows-for/push-ok/summary) & handles too-many"
+                  (match (sy/sync-local-upsert-cell r-c 1 (mk-r1 1 "c1" 1.0) 5000)
+                    ((res/Err _) nil)
+                    ((res/Ok rc1)
+                     (match (sy/sync-pass-start rc1 "p" 77 20)
+                       ((res/Err _) nil)
+                       ((res/Ok st0)
+                        (match st0
+                          ((sy/PassSendReq p0 req0 _ _)
+                           (let* ((rh (sy/syncreq-hdr req0))
+                                  ;; Impossible FpSummary (count=0, xor!=0) -> SyncProtocolErr (8):
+                                  (bad-sum (ft/make-fpsummary 0 (rg/make-rowdigest 1 1)))
+                                  (st-bsum (sy/sync-pass-on-resp rc1 p0 "p"
+                                             (sy/make-syncresp rh (sy/RespOk)
+                                               (list (sy/AnsRoots (list (cons 1 bad-sum)
+                                                                        (cons 2 (ft/fpsummary-empty)))))) 5000))
+                                  ;; RespStorageFull -> SyncStorageFull (15); RespCapacityExceeded -> (16):
+                                  (st-sf (sy/sync-pass-on-resp rc1 p0 "p"
+                                           (sy/make-syncresp rh (sy/RespStorageFull) nil) 5000))
+                                  (st-ce (sy/sync-pass-on-resp rc1 p0 "p"
+                                           (sy/make-syncresp rh (sy/RespCapacityExceeded) nil) 5000))
+                                  ;; Advance into ReqKeys by returning differing root count=2:
+                                  (rem-sum (ft/make-fpsummary 2 (rg/make-rowdigest 9 9)))
+                                  (st-k (sy/sync-pass-on-resp rc1 p0 "p"
+                                          (sy/make-syncresp rh (sy/RespOk)
+                                            (list (sy/AnsRoots (list (cons 1 rem-sum)
+                                                                     (cons 2 (ft/fpsummary-empty)))))) 5000)))
+                             (and (match st-bsum ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8)) (_ nil))
+                                  (match st-sf ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 15)) (_ nil))
+                                  (match st-ce ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 16)) (_ nil))
+                                  (match st-k
+                                    ((sy/PassSendReq pk reqk _ _)
+                                     (let* ((kh (sy/syncreq-hdr reqk))
+                                            (e1 (ft/make-leafentry (rg/make-mixedkey 0 10)
+                                                                   (rg/unmix-pk (rg/make-mixedkey 0 10))
+                                                                   (rg/make-rowdigest 1 1)))
+                                            (e2 (ft/make-leafentry (rg/make-mixedkey 0 5)
+                                                                   (rg/unmix-pk (rg/make-mixedkey 0 5))
+                                                                   (rg/make-rowdigest 1 2)))
+                                            ;; Unsorted AnsKeys -> (8); 65 entries -> (8); too-many+nonempty -> (8);
+                                            ;; valid too-many+empty -> descends via ReqChildren!
+                                            (st-uns (sy/sync-pass-on-resp rc1 pk "p"
+                                                      (sy/make-syncresp kh (sy/RespOk)
+                                                        (list (sy/AnsKeys 1 (ft/prefix-root) nil (list e1 e2)))) 5000))
+                                            (st-65 (sy/sync-pass-on-resp rc1 pk "p"
+                                                     (sy/make-syncresp kh (sy/RespOk)
+                                                       (list (sy/AnsKeys 1 (ft/prefix-root) nil
+                                                                         (mk-sorted-entries 1 65 nil)))) 5000))
+                                            (st-tmb (sy/sync-pass-on-resp rc1 pk "p"
+                                                      (sy/make-syncresp kh (sy/RespOk)
+                                                        (list (sy/AnsKeys 1 (ft/prefix-root) t (list e1)))) 5000))
+                                            (st-tmok (sy/sync-pass-on-resp rc1 pk "p"
+                                                       (sy/make-syncresp kh (sy/RespOk)
+                                                         (list (sy/AnsKeys 1 (ft/prefix-root) t nil))) 5000))
+                                            ;; Valid AnsKeys -> emits [ReqPush, ReqRowsFor] slice; test bad replies!
+                                            (st-sl (sy/sync-pass-on-resp rc1 pk "p"
+                                                     (sy/make-syncresp kh (sy/RespOk)
+                                                       (list (sy/AnsKeys 1 (ft/prefix-root) nil (list e2)))) 5000)))
+                                       (and (match st-uns ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8)) (_ nil))
+                                            (match st-65 ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8)) (_ nil))
+                                            (match st-tmb ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8)) (_ nil))
+                                            (match st-tmok
+                                              ((sy/PassSendReq _ rch _ _)
+                                               (match (car (sy/syncreq-items rch)) ((sy/ReqChildren _ _) t) (_ nil)))
+                                              (_ nil))
+                                            (match st-sl
+                                              ((sy/PassSendReq psl reqsl _ _)
+                                               (let* ((sh (sy/syncreq-hdr reqsl))
+                                                      (req-pk0 (match (nth 1 (sy/syncreq-items reqsl))
+                                                                 ((sy/ReqRowsFor _ ps) (car ps))
+                                                                 (_ 1)))
+                                                      ;; Empty AnsRowsFor with more=t -> (8)!
+                                                      (st-em (sy/sync-pass-on-resp rc1 psl "p"
+                                                               (sy/make-syncresp sh (sy/RespOk)
+                                                                 (list (sy/AnsPushOk 1 1)
+                                                                       (sy/AnsRowsFor 1 nil t))) 5000))
+                                                      ;; Wrong AnsPushOk tid (999) with valid 1st PK -> (8)!
+                                                      (st-wp (sy/sync-pass-on-resp rc1 psl "p"
+                                                               (sy/make-syncresp sh (sy/RespOk)
+                                                                 (list (sy/AnsPushOk 999 1)
+                                                                       (sy/AnsRowsFor 1
+                                                                         (list (sy/SyncGotAbsent req-pk0)) t))) 5000))
+                                                      ;; Extra trailing item with valid 1st PK -> (8)!
+                                                      (st-ex (sy/sync-pass-on-resp rc1 psl "p"
+                                                               (sy/make-syncresp sh (sy/RespOk)
+                                                                 (list (sy/AnsPushOk 1 1)
+                                                                       (sy/AnsRowsFor 1
+                                                                         (list (sy/SyncGotAbsent req-pk0)) t)
+                                                                       (sy/AnsRoots nil))) 5000)))
+                                                 (and (match st-em ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8))
+                                                        (_ nil))
+                                                      (match st-wp ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8))
+                                                        (_ nil))
+                                                      (match st-ex ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8))
+                                                        (_ nil)))))
+                                              (_ nil)))))
+                                    (_ nil)))))
+                          (_ nil))))))))))))
+
+;; Group 4: Budget=1 RT pause/resume convergence (80-row push & 80-vs-81 multi-level diff, zero livelock),
+;; unacknowledged push resend on resume, AND 4-peer SyncManager true LRU eviction immune to stray replies.
+(def- g-pause-resume-and-manager () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra0 (mk-bound-rep 4001 555 tbls nil))
+         (rb0 (mk-bound-rep 4002 555 tbls nil)))
+    (if (or (null ra0) (null rb0))
+      nil
+      (and (chk "budget=1 RT pause/resume converges on BOTH 80-row r==0 push AND 80-vs-81 diff (zero livelock!)"
+                (let* ((ra-p (insert-cell-range ra0 1 80 "a" 8000))
+                       (rb-d (insert-cell-range rb0 40 120 "b" 8100)))
+                  (if (or (null ra-p) (null rb-d))
+                    nil
+                    (and ;; 1. 80-row r==0 push with budget = 1 RT per session + unacknowledged resume test:
+                         (match (sy/sync-pass-start ra-p "peer-b" 91 1)
+                           ((res/Err _) nil)
+                           ((res/Ok st0)
+                            (bind (ra-f rb-f st-f) (resume-until-done ra-p rb0 st0 1 64 40)
+                              (and (match st-f ((sy/PassDone _ _ _) t) (_ nil))
+                                   (replicas-roots-eq-p ra-f rb-f (list 1 2))))))
+                         ;; 2. 80-vs-81 multi-level diff with budget = 1 RT per session:
+                         (match (sy/sync-pass-start ra-p "peer-b" 92 1)
+                           ((res/Err _) nil)
+                           ((res/Ok st0)
+                            (bind (ra-f rb-f st-f) (resume-until-done ra-p rb-d st0 1 32 80)
+                              (and (match st-f ((sy/PassDone _ _ _) t) (_ nil))
+                                   (replicas-roots-eq-p ra-f rb-f (list 1 2))))))))))
+           (chk "4-peer SyncManager true LRU eviction (p1 paused before p2 + stray reply to p1 -> evicts p1, keeps p2)"
+                (let ((m0 (sy/sync-mgr-empty))
+                      (rb1 (insert-cell-range rb0 1 5 "x" 8000)))
+                  (if (null rb1)
+                    nil
+                    (match (sy/sync-mgr-start-or-resume m0 ra0 "p1" 1 1)
+                      ((res/Err _) nil)
+                      ((res/Ok r1)
+                       (match (sy/sync-mgr-start-or-resume (car r1) ra0 "p2" 2 1)
+                         ((res/Err _) nil)
+                         ((res/Ok r2)
+                          (match (sy/sync-mgr-start-or-resume (car r2) ra0 "p3" 3 5)
+                            ((res/Err _) nil)
+                            ((res/Ok r3)
+                             (match (sy/sync-mgr-start-or-resume (car r3) ra0 "p4" 4 5)
+                               ((res/Err _) nil)
+                               ((res/Ok r4)
+                                (let* ((m4 (car r4))
+                                       (rq1 (match (cdr r1) ((sy/PassSendReq _ rq _ _) rq)
+                                              (_ (sy/make-syncreq (sy/make-syncmsghdr 1 555 "" 1 1) nil))))
+                                       (rq2 (match (cdr r2) ((sy/PassSendReq _ rq _ _) rq)
+                                              (_ (sy/make-syncreq (sy/make-syncmsghdr 1 555 "" 2 1) nil))))
+                                       (rsp1 (sy/respondresult-resp (sy/sync-respond rb1 rq1 9000 5)))
+                                       (rsp2 (sy/respondresult-resp (sy/sync-respond rb1 rq2 9000 5))))
+                                  (if (or (null rsp1) (null rsp2))
+                                    nil
+                                    ;; Pause p1 FIRST, then pause p2 SECOND -> p1 is LRU, p2 is MRU!
+                                    (let* ((d1 (sy/sync-mgr-on-resp m4 ra0 "p1" rsp1 9000))
+                                           (d2 (sy/sync-mgr-on-resp (car d1) ra0 "p2" rsp2 9000))
+                                           ;; Deliver duplicate stray rsp1 to paused p1 -> MUST be ignored (nil)
+                                           ;; and MUST NOT promote p1 ahead of p2!
+                                           (stray (sy/sync-mgr-on-resp (car d2) ra0 "p1" rsp1 9000)))
+                                      (and (fx= (err-code (sy/sync-mgr-start-or-resume m4 ra0 "p5" 5 5)) 12)
+                                           (null (cdr stray))
+                                           ;; Starting p5 MUST evict LRU p1 while retaining p2 (pass-id 2)!
+                                           (match (sy/sync-mgr-start-or-resume (car stray) ra0 "p5" 5 5)
+                                             ((res/Err _) nil)
+                                             ((res/Ok r5)
+                                              (let ((m5 (car r5)))
+                                                (and (fx= (sy/sync-mgr-count m5) 4)
+                                                     ;; Resuming p2 keeps existing pass-id 2 (NOT new 999!),
+                                                     ;; proving p2 survived and LRU p1 was evicted!
+                                                     (match (sy/sync-mgr-start-or-resume m5 ra0 "p2" 999 5)
+                                                       ((res/Err _) nil)
+                                                       ((res/Ok r2res)
+                                                        (match (cdr r2res)
+                                                          ((sy/PassSendReq p2r _ _ _)
+                                                           (fx= (sy/syncpass-pass-id p2r) 2))
+                                                          (_ nil))))
+                                                     ;; Abort p3 drops count 4 -> 3!
+                                                     (fx= (sy/sync-mgr-count
+                                                            (sy/sync-mgr-abort m5 "p3")) 3))))))))))))))))))))))))
+
+;; Extract PK of a SyncRow.
+(def- syncrow-pk-t ((r sy/SyncRow)) -> i64
+  (match r ((sy/SyncRowCell cr) (rg/cellrow-pk cr)) ((sy/SyncRowGran rr) (rg/rowgranrow-pk rr))))
+
+;; Insert a SyncRow into a mix-pk sorted list.
+(def- insert-sr-by-mix ((x sy/SyncRow) (xs (list sy/SyncRow))) -> (list sy/SyncRow)
+  (cond
+    ((null xs) (list x))
+    ((fx<= (rg/mixedkey-cmp (rg/mix-pk (syncrow-pk-t x)) (rg/mix-pk (syncrow-pk-t (car xs)))) 0)
+     (cons x xs))
+    (t (cons (car xs) (insert-sr-by-mix x (cdr xs))))))
+
+;; Sort a small list of SyncRows by ascending mix-pk order.
+(def- sort-sr-by-mix ((xs (list sy/SyncRow)) (acc (list sy/SyncRow))) -> (list sy/SyncRow)
+  (if (null xs) acc (sort-sr-by-mix (cdr xs) (insert-sr-by-mix (car xs) acc))))
+
+;; Build a list of n empty FpSummaries (tail-rec).
+(def- mk-empty-sums ((n i64) (acc (list ft/FpSummary))) -> (list ft/FpSummary)
+  (if (fx<= n 0) acc (mk-empty-sums (fx- n 1) (cons (ft/fpsummary-empty) acc))))
+
+;; Build a list of n ReqRowsFor items of 64 sorted PKs each (for 4,096-key cap testing, tail-rec).
+(def- mk-64-sorted-pks ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) (reverse acc) (mk-64-sorted-pks (fx+ i 1) n (cons (rg/unmix-pk (rg/make-mixedkey 0 i)) acc))))
+
+;; Build n ReqRowsFor items repeating pks (tail-rec).
+(def- mk-many-rows-for ((n i64) (pks (list i64)) (acc (list sy/SyncReqItem))) -> (list sy/SyncReqItem)
+  (if (fx<= n 0) acc (mk-many-rows-for (fx- n 1) pks (cons (sy/ReqRowsFor 1 pks) acc))))
+
+;; Unwrap child prefix (for valid depth < 16 and nibble in 0..15).
+(def- child-pref ((p ft/Prefix) (nib i64)) -> ft/Prefix
+  (match (ft/prefix-child p nib) ((res/Ok c) c) ((res/Err _) p)))
+
+;; Find a PK whose top 4-bit mix nibble equals want (0..15).
+(def- find-pk-in-nib ((cand i64) (want i64)) -> i64
+  (if (ft/prefix-contains-p (child-pref (ft/prefix-root) want) (rg/mix-pk cand))
+    cand
+    (find-pk-in-nib (fx+ cand 1) want)))
+
+;; Upsert n consecutive SyncCell rows into table 1 (for prefix-grew-past-64 test).
+(def- upsert-n-cell ((r sy/SyncReplica) (i i64) (n i64)) -> (? sy/SyncReplica)
+  (if (fx> i n)
+    r
+    (match (sy/sync-local-upsert-cell r 1 (mk-r1 i "v" 1.0) (fx+ 5000 i))
+      ((res/Err _) nil)
+      ((res/Ok r1) (upsert-n-cell r1 (fx+ i 1) n)))))
+
+;; Convert sorted SyncRows into LeafEntries with synthetic differing digests.
+(def- sr-to-kents ((xs (list sy/SyncRow)) (acc (list ft/LeafEntry))) -> (list ft/LeafEntry)
+  (if (null xs)
+    (reverse acc)
+    (let ((pk (syncrow-pk-t (car xs))))
+      (sr-to-kents (cdr xs)
+                   (cons (ft/make-leafentry (rg/mix-pk pk) pk (rg/make-rowdigest (fx+ pk 10) (fx+ pk 20))) acc)))))
+
+;; Wrap sorted SyncRows into SyncGotRow items.
+(def- sr-to-got ((xs (list sy/SyncRow)) (acc (list sy/SyncRowOrAbsent))) -> (list sy/SyncRowOrAbsent)
+  (if (null xs) (reverse acc) (sr-to-got (cdr xs) (cons (sy/SyncGotRow (car xs)) acc))))
+
+;; Descend through verified ReqChildren requests at depths 0..14 (child 0 always differs, children 1..15 empty),
+;; returning the PassStep at exact depth 15 (must be ReqChildren at depth 15!).
+(def- descend-to-depth15 ((r sy/SyncReplica) (st sy/PassStep) (d i64)) -> (? sy/PassStep)
+  (match st
+    ((sy/PassSendReq px rqx _ _)
+      (match (car (sy/syncreq-items rqx))
+        ((sy/ReqChildren tid pr)
+          (cond
+            ((or (not (fx= tid 1)) (not (fx= (ft/prefix-depth pr) d))) nil)
+            ((fx= d 15) st)
+            (t
+             (let ((st2 (sy/sync-pass-on-resp r px "p"
+                          (sy/make-syncresp (sy/syncreq-hdr rqx) (sy/RespOk)
+                            (list (sy/AnsChildren 1 pr
+                                    (cons (ft/make-fpsummary 65 (rg/make-rowdigest 5 5)) (mk-empty-sums 15 nil)))))
+                          5000)))
+               (descend-to-depth15 r st2 (fx+ d 1))))))
+        (_ nil)))
+    (_ nil)))
+
+;; Build SyncGotAbsent list for sorted SyncRows (for complete-response-with-more=t rejection test).
+(def- sr-to-abs ((xs (list sy/SyncRow)) (acc (list sy/SyncRowOrAbsent))) -> (list sy/SyncRowOrAbsent)
+  (if (null xs) (reverse acc) (sr-to-abs (cdr xs) (cons (sy/SyncGotAbsent (syncrow-pk-t (car xs))) acc))))
+
+;; Lookup a row-granularity SyncRow by table id and PK.
+(def- get-row-sr ((r sy/SyncReplica) (tid i64) (pk i64)) -> sy/SyncRow
+  (sy/SyncRowGran (get (sy/synctable-row-rows (get (sy/syncreplica-tables r) tid)) pk)))
+
+;; Check whether a PassStep failed with SyncProtocolErr (8).
+(def- pass-err8-p ((st sy/PassStep)) -> bool
+  (match st ((sy/PassFailed _ e _) (fx= (sy/sync-err-code e) 8)) (_ nil)))
+
+;; Group 5a: Round-2 regressions (65x64 ReqRowsFor rejected, non-first wide ReqRows/ReqRowsFor -> AnsRetry,
+;; mix-sorted >2.5 MiB AnsRows cap, isolated wrong-order AnsRows, & wrong-granularity pulled row -> 8).
+(def- g-r2-regressions-a () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (wtbls (list (mk-wide-tbl)))
+         (ra (mk-bound-rep 5001 555 tbls nil))
+         (rw (mk-bound-rep 5003 555 wtbls nil))
+         (rw2 (mk-bound-rep 5004 555 wtbls nil)))
+    (if (or (null ra) (null rw) (null rw2))
+      nil
+      (let* ((big900 (rep-b 65 900000 (strbuf-new 900000)))
+             (pks64 (mk-64-sorted-pks 1 64 nil))
+             (hdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp ra) 1 1)))
+        (chk "65x64 ReqRowsFor rejected (6), non-first wide item -> AnsRetry, & >2.5 MiB / bad pulled row -> 8"
+                  (and ;; 65 * 64 = 4,160 keys > 4,096 -> Stage-2 RespProtocolError (6)!
+                       (fx= (resp-code (sy/sync-respond ra (sy/make-syncreq hdr (mk-many-rows-for 65 pks64 nil))
+                                                        5000 10000)) 6)
+                       ;; Wide table: 4 x 900 KB rows; 2-item [ReqRowsFor(1,2), ReqRows(root)] -> item 2 MUST be
+                       ;; AnsRetry (NOT empty AnsRows([], more=t)!); and requester rejects 4x900KB AnsRows (8) &
+                       ;; rejects wrong-granularity pulled row as SyncProtocolErr (8, NOT SyncInvalidRow=14)!
+                       (match (sy/sync-local-upsert-row rw 3 (mk-r2 1 big900) 5000)
+                         ((res/Err _) nil)
+                         ((res/Ok w1)
+                          (match (sy/sync-local-upsert-row w1 3 (mk-r2 2 big900) 5000)
+                            ((res/Err _) nil)
+                            ((res/Ok w2)
+                             (match (sy/sync-local-upsert-row w2 3 (mk-r2 3 big900) 5000)
+                               ((res/Err _) nil)
+                               ((res/Ok w3)
+                                (match (sy/sync-local-upsert-row w3 3 (mk-r2 4 big900) 5000)
+                                  ((res/Err _) nil)
+                                  ((res/Ok w4)
+                                   (let* ((whdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp w4) 1 1))
+                                          (r2 (sy/sync-respond w4
+                                                (sy/make-syncreq whdr
+                                                  (list (sy/ReqRowsFor 3 (if (fx< (rg/mixedkey-cmp (rg/mix-pk 1)
+                                                                                                    (rg/mix-pk 2)) 0)
+                                                                           (list 1 2) (list 2 1)))
+                                                        (sy/ReqRows 3 (ft/prefix-root) nil (rg/make-mixedkey 0 0))))
+                                                5000 100))
+                                          (its2 (resp-items r2))
+                                          (rrs (sy/synctable-row-rows (get (sy/syncreplica-tables w4) 3)))
+                                          (sr1 (sy/SyncRowGran (get rrs 1)))
+                                          (sr2 (sy/SyncRowGran (get rrs 2)))
+                                          (sr3 (sy/SyncRowGran (get rrs 3)))
+                                          (sr4 (sy/SyncRowGran (get rrs 4)))
+                                          (sr-sorted (sort-sr-by-mix (list sr1 sr2 sr3 sr4) nil))
+                                          (sr-rev (list (nth 1 sr-sorted) (nth 0 sr-sorted)))
+                                          (pk12 (if (fx< (rg/mixedkey-cmp (rg/mix-pk 1) (rg/mix-pk 2)) 0)
+                                                  (list 1 2) (list 2 1)))
+                                          (pk34 (if (fx< (rg/mixedkey-cmp (rg/mix-pk 3) (rg/mix-pk 4)) 0)
+                                                  (list 3 4) (list 4 3)))
+                                          (r-rf2 (sy/sync-respond w4
+                                                   (sy/make-syncreq whdr (list (sy/ReqRowsFor 3 pk12)
+                                                                               (sy/ReqRowsFor 3 pk34))) 5000 100))
+                                          (its-rf2 (resp-items r-rf2)))
+                                     (and (fx= (resp-code r2) 0)
+                                          (fx= (len its2) 2)
+                                          ;; 2nd item MUST be AnsRetry (4 3 root), NOT empty AnsRows!
+                                          (match (nth 1 its2) ((sy/AnsRetry k _ _) (fx= k 4)) (_ nil))
+                                          ;; 2nd ReqRowsFor overflow MUST be AnsRetry (5 3 ...)!
+                                          (fx= (resp-code r-rf2) 0)
+                                          (fx= (len its-rf2) 2)
+                                          (match (nth 1 its-rf2) ((sy/AnsRetry k _ _) (fx= k 5)) (_ nil))
+                                          ;; Requester rejects MIX-SORTED 4x900KB (>2.5 MiB) AnsRows, isolated wrong
+                                          ;; order, empty more=t, AND malformed row with 8!
+                                          (match (sy/sync-pass-start rw2 "p" 88 10)
+                                            ((res/Err _) nil)
+                                            ((res/Ok s0)
+                                             (match s0
+                                               ((sy/PassSendReq p0 rq0 _ _)
+                                                (let* ((rh0 (sy/syncreq-hdr rq0))
+                                                       (s1 (sy/sync-pass-on-resp rw2 p0 "p"
+                                                             (sy/make-syncresp rh0 (sy/RespOk)
+                                                               (list (sy/AnsRoots
+                                                                       (list (cons 3 (ft/make-fpsummary 4
+                                                                                       (rg/make-rowdigest 1 1)))))))
+                                                             5000)))
+                                                  (match s1
+                                                    ((sy/PassSendReq p1 rq1 _ _)
+                                                     (let* ((rh1 (sy/syncreq-hdr rq1))
+                                                            ;; STRICT MIX-SORTED 4x900KB (>2.5 MiB) AnsRows -> 8!
+                                                            (st-ov (sy/sync-pass-on-resp rw2 p1 "p"
+                                                                     (sy/make-syncresp rh1 (sy/RespOk)
+                                                                       (list (sy/AnsRows 3 (ft/prefix-root)
+                                                                                         sr-sorted nil))) 5000))
+                                                            ;; Isolated wrong-order (small) AnsRows -> 8!
+                                                            (st-ord (sy/sync-pass-on-resp rw2 p1 "p"
+                                                                      (sy/make-syncresp rh1 (sy/RespOk)
+                                                                        (list (sy/AnsRows 3 (ft/prefix-root)
+                                                                                          sr-rev nil))) 5000))
+                                                            ;; Empty more=t AnsRows -> 8!
+                                                            (st-em (sy/sync-pass-on-resp rw2 p1 "p"
+                                                                     (sy/make-syncresp rh1 (sy/RespOk)
+                                                                       (list (sy/AnsRows 3 (ft/prefix-root) nil t)))
+                                                                     5000))
+                                                            ;; Wrong-granularity pulled row -> SyncProtocolErr (8)!
+                                                            (bad-c (sy/SyncRowCell (rg/cell-row-empty 1)))
+                                                            (st-bg (sy/sync-pass-on-resp rw2 p1 "p"
+                                                                     (sy/make-syncresp rh1 (sy/RespOk)
+                                                                       (list (sy/AnsRows 3 (ft/prefix-root)
+                                                                                         (list bad-c) nil))) 5000)))
+                                                       (and (pass-err8-p st-ov)
+                                                            (pass-err8-p st-ord)
+                                                            (pass-err8-p st-em)
+                                                            (pass-err8-p st-bg))))
+                                                    (_ nil))))
+                                               (_ nil))))))))))))))))))))
+
+;; Group 5b: Round-2 regressions (equal-version cell-value skew, unchanged eligible stamp HLC fold,
+;; and unacknowledged push resend with intervening local write).
+(def- g-r2-regressions-b () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra (mk-bound-rep 5001 555 tbls nil))
+         (rb (mk-bound-rep 5001 555 tbls t))
+         (rc (mk-bound-rep 5002 555 tbls nil)))
+    (if (or (null ra) (null rb) (null rc))
+      nil
+      (let ((hdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp ra) 1 1)))
+        (chk "equal-version cell-value skew, unchanged eligible stamp HLC fold, unack resend, & AnsRetry requeue"
+                  (let ((far-pt (fx+ 10000 (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 100000))))
+                    (and ;; 1. Equal-version cell-value ("zzz" > "aaa") far-future tie-break -> RespClockSkew (7)!
+                         (match (sy/sync-local-upsert-cell rb 1 (mk-r1 1 "aaa" 1.0) far-pt)
+                           ((res/Err _) nil)
+                           ((res/Ok rb1)
+                            (match (sy/sync-local-upsert-cell ra 1 (mk-r1 1 "zzz" 1.0) far-pt)
+                              ((res/Err _) nil)
+                              ((res/Ok ra1)
+                               (let* ((cz (get (sy/synctable-cell-rows (get (sy/syncreplica-tables ra1) 1)) 1))
+                                      (rq (sy/make-syncreq hdr (list (sy/ReqPush 1 (list (sy/SyncRowCell cz)))))))
+                                 (fx= (resp-code (sy/sync-respond rb1 rq 10000 10)) 7))))))
+                         ;; 2. Unchanged previously-quarantined eligible stamp (200000000,0) folded alongside changed
+                         ;;    (1000,0) row at pt=199000000 -> responder HLC advances to (200000000, 1)!
+                         (match (sy/sync-local-upsert-cell ra 1 (mk-r1 10 "old" 1.0) 200000000)
+                           ((res/Err _) nil)
+                           ((res/Ok r-big)
+                            (match (sy/sync-local-upsert-cell rc 1 (mk-r1 11 "new" 1.0) 1000)
+                              ((res/Err _) nil)
+                              ((res/Ok r-sm)
+                               (let* ((c-big (get (sy/synctable-cell-rows (get (sy/syncreplica-tables r-big) 1)) 10))
+                                      (c-sm (get (sy/synctable-cell-rows (get (sy/syncreplica-tables r-sm) 1)) 11)))
+                                 ;; First merge c-big while far-future at pt=1000 (quarantined, HLC stays 0):
+                                 (match (sy/sync-replica-merge-rows rc 1 (list (sy/SyncRowCell c-big)) 1000)
+                                   ((res/Err _) nil)
+                                   ((res/Ok m1)
+                                    ;; Now at pt=199000000, c-big is eligible AND unchanged, while c-sm changes!
+                                    (let* ((rq2 (sy/make-syncreq hdr
+                                                  (list (sy/ReqPush 1 (list (sy/SyncRowCell c-big)
+                                                                            (sy/SyncRowCell c-sm))))))
+                                           (rr2 (sy/sync-respond (sy/syncmergeresult-replica m1) rq2 199000000 10))
+                                           (h2 (sy/syncreplica-hlc (sy/respondresult-replica rr2))))
+                                      (and (fx= (resp-code rr2) 0)
+                                           (fx= (rg/hlc-ms h2) 200000000)
+                                           (fx= (rg/hlc-counter h2) 1))))))))))
+                         ;; 3. Unacknowledged push resend via sync-pass-resume with INTERVENING LOCAL WRITE
+                         ;;    keeps exact original 1-row ReqPush (pk=1 ONLY, NOT regenerated with pk=2)!
+                         (match (sy/sync-local-upsert-cell ra 1 (mk-r1 1 "p1" 1.0) 5000)
+                           ((res/Err _) nil)
+                           ((res/Ok ra1)
+                            (match (sy/sync-pass-start ra1 "p" 71 5)
+                              ((res/Err _) nil)
+                              ((res/Ok s0)
+                               (match s0
+                                 ((sy/PassSendReq p0 rq0 _ _)
+                                  (let ((s1 (sy/sync-pass-on-resp ra1 p0 "p"
+                                              (sy/make-syncresp (sy/syncreq-hdr rq0) (sy/RespOk)
+                                                (list (sy/AnsRoots (list (cons 1 (ft/fpsummary-empty))
+                                                                         (cons 2 (ft/fpsummary-empty)))))) 5000)))
+                                    (match s1
+                                      ((sy/PassSendReq p1 rq1 _ _)
+                                       (match (sy/sync-local-upsert-cell ra1 1 (mk-r1 2 "p2" 2.0) 5100)
+                                         ((res/Err _) nil)
+                                         ((res/Ok ra2)
+                                          (match (sy/sync-pass-resume ra2 p1 5)
+                                            ((res/Err _) nil)
+                                            ((res/Ok s-res)
+                                             (match s-res
+                                               ((sy/PassSendReq _ rq2 _ _)
+                                                (and (fx= (sy/syncmsghdr-req-seq (sy/syncreq-hdr rq2))
+                                                          (fx+ (sy/syncmsghdr-req-seq (sy/syncreq-hdr rq1)) 1))
+                                                     (match (car (sy/syncreq-items rq2))
+                                                       ((sy/ReqPush tid rows)
+                                                        (and (fx= tid 1) (fx= (len rows) 1)
+                                                             (fx= (syncrow-pk-t (car rows)) 1)))
+                                                       (_ nil))))
+                                               (_ nil)))))))
+                                      (_ nil))))
+                                 (_ nil)))))))))))))
+
+;; Group 6a: Responder & pass-tree mutation killers (rem-fp budget, push-before-query, row-gran unchanged HLC
+;; fold & strict exemption, AnsChildren count/retry/depth-16-too-many, prefix-mismatch AnsRows, group correlation,
+;; and local prefix growing past 64 while ReqKeys is in flight).
+(def- g-mutation-killers-a () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra (mk-bound-rep 6001 555 tbls nil))
+         (rb (mk-bound-rep 6002 555 tbls t))
+         (rc (mk-bound-rep 6003 555 tbls nil)))
+    (if (or (null ra) (null rb) (null rc))
+      nil
+      (let* ((hdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp ra) 1 1))
+             (pks64 (mk-64-sorted-pks 1 64 nil))
+             ;; 1. 255xReqChildren (4,080 fp) + ReqRowsFor(64) -> 16 items with more=t!
+             (rq-fp (sy/make-syncreq hdr (append (mk-many-children 255 nil) (list (sy/ReqRowsFor 1 pks64)))))
+             (rr-fp (sy/sync-respond ra rq-fp 5000 1000))
+             (last-fp (nth 255 (resp-items rr-fp)))
+             (m0 (sy/sync-mgr-empty))
+             (pk-n1 (find-pk-in-nib 1 1)))
+        (match (sy/sync-local-upsert-cell ra 1 (mk-r1 pk-n1 "in-nib1" 1.0) 5000)
+          ((res/Err _) nil)
+          ((res/Ok ra-n1)
+           (let* ((c-n1 (sy/SyncRowCell (get (sy/synctable-cell-rows (get (sy/syncreplica-tables ra-n1) 1)) pk-n1)))
+                  ;; 2. Push-before-query with VALID non-empty ReqPush: [ReqRoots, ReqPush] -> RespProtocolError (6)!
+                  (rq-pq (sy/make-syncreq hdr (list (sy/ReqRoots) (sy/ReqPush 1 (list c-n1)))))
+                  (rr-pq (sy/sync-respond ra rq-pq 5000 1000))
+                  (sum-c1 (match (ft/fpt-prefix-summary (sy/synctable-fp-tree (get (sy/syncreplica-tables ra-n1) 1))
+                                   (child-pref (ft/prefix-root) 1))
+                            ((res/Ok s) s) ((res/Err _) (ft/fpsummary-empty))))
+                  (sums16 (cons (ft/make-fpsummary 1 (rg/make-rowdigest 7 7))
+                                (cons sum-c1 (mk-empty-sums 14 nil)))))
+             (and (chk "rem-fp=16 + more=t & push-before-query=6"
+                       (and (fx= (resp-code rr-fp) 0)
+                            (match last-fp ((sy/AnsRowsFor _ its more) (and (fx= (len its) 16) more)) (_ nil))
+                            (fx= (resp-code rr-pq) 6)))
+             ;; 4. Row-granularity unchanged eligible HLC fold + strict-mode unchanged far-future exemption!
+             (chk "row-gran unchanged HLC fold & strict exemption"
+                  (let ((far-pt (fx+ 10000 (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 100000))))
+                    (match (sy/sync-local-upsert-row ra 2 (mk-r2 10 "big") 200000000)
+                      ((res/Err _) nil)
+                      ((res/Ok r-big)
+                       (match (sy/sync-local-upsert-row rc 2 (mk-r2 11 "sm") 1000)
+                         ((res/Err _) nil)
+                         ((res/Ok r-sm)
+                          (let* ((rbig (get-row-sr r-big 2 10))
+                                 (rsm (get-row-sr r-sm 2 11)))
+                            (match (sy/sync-replica-merge-rows rc 2 (list rbig) 1000)
+                              ((res/Err _) nil)
+                              ((res/Ok m1)
+                               (let* ((rr2 (sy/sync-respond (sy/syncmergeresult-replica m1)
+                                             (sy/make-syncreq hdr (list (sy/ReqPush 2 (list rbig rsm)))) 199000000 10))
+                                      (h2 (sy/syncreplica-hlc (sy/respondresult-replica rr2))))
+                                 (and (fx= (resp-code rr2) 0) (fx= (rg/hlc-ms h2) 200000000)
+                                      (fx= (rg/hlc-counter h2) 1)
+                                      ;; Strict mode: rb holds own far-future row -> unchanged rfar + normal -> Ok!
+                                      (match (sy/sync-local-upsert-row rb 2 (mk-r2 20 "own-far") far-pt)
+                                        ((res/Err _) nil)
+                                        ((res/Ok rb1)
+                                         (let* ((rfar (get-row-sr rb1 2 20))
+                                                (rr3 (sy/sync-respond rb1
+                                                       (sy/make-syncreq hdr (list (sy/ReqPush 2 (list rfar rsm))))
+                                                       10000 10)))
+                                           (fx= (resp-code rr3) 0)))))))))))))))
+             ;; 5. AnsChildren (15 children -> 8, AnsRetry -> re-emits ReqChildren),
+             ;;    AnsRows out-of-prefix -> 8, wrong group-id -> ignored!
+             (chk "AnsChildren count/retry, AnsRows prefix, & group corr"
+                  (let* ((ra65a (upsert-n-cell ra 1 65))
+                         (ra65 (if (null ra65a)
+                                 nil
+                                 (match (sy/sync-local-upsert-row ra65a 2 (mk-r2 1 "t2") 5000)
+                                   ((res/Ok r) r) ((res/Err _) nil)))))
+                    (if (null ra65)
+                      nil
+                      (match (sy/sync-pass-start ra65 "p" 91 10)
+                        ((res/Err _) nil)
+                        ((res/Ok s0)
+                         (match s0
+                           ((sy/PassSendReq p0 rq0 _ _)
+                            (let* ((rh0 (sy/syncreq-hdr rq0))
+                                   ;; Wrong group-id check in SyncManager
+                                   (ms0 (sy/sync-mgr-start-or-resume m0 ra65 "p" 91 10)))
+                              (match ms0
+                                ((res/Err _) nil)
+                                ((res/Ok mr0)
+                                 (let* ((bad-ghdr (sy/make-syncmsghdr 1 999 (sy/syncmsghdr-schema-fp rh0)
+                                                    (sy/syncmsghdr-pass-id rh0) (sy/syncmsghdr-req-seq rh0)))
+                                        (ign (sy/sync-mgr-on-resp (car mr0) ra65 "p"
+                                               (sy/make-syncresp bad-ghdr (sy/RespOk) (list (sy/AnsRoots nil))) 5000))
+                                        (s1 (sy/sync-pass-on-resp ra65 p0 "p"
+                                              (sy/make-syncresp rh0 (sy/RespOk)
+                                                (list (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 65
+                                                                                   (rg/make-rowdigest 1 1)))
+                                                                         (cons 2 (ft/fpsummary-empty)))))) 5000)))
+                                   (match s1
+                                     ((sy/PassSendReq p1 rq1 _ _)
+                                      (let* ((rh1 (sy/syncreq-hdr rq1))
+                                             ;; 15 children instead of 16 -> 8!
+                                             (st-c15 (sy/sync-pass-on-resp ra65 p1 "p"
+                                                       (sy/make-syncresp rh1 (sy/RespOk)
+                                                         (list (sy/AnsChildren 1 (ft/prefix-root)
+                                                                 (mk-empty-sums 15 nil)))) 5000))
+                                             ;; First item CANNOT be AnsRetry -> 8!
+                                             (st-cr0 (sy/sync-pass-on-resp ra65 p1 "p"
+                                                       (sy/make-syncresp rh1 (sy/RespOk)
+                                                         (list (sy/AnsRetry 2 1 (ft/prefix-root)))) 5000))
+                                             ;; Reply with 2 differing depth-1 children (count=65) -> 2-item ReqChildren
+                                             ;; batch [c0, c1]; then AnsRetry on 2nd item requeues c1!
+                                             (c0 (child-pref (ft/prefix-root) 0))
+                                             (c1 (child-pref (ft/prefix-root) 1))
+                                             (t1-tree (sy/synctable-fp-tree (get (sy/syncreplica-tables ra65) 1)))
+                                             (c0-s16 (match (ft/fpt-children t1-tree c0)
+                                                       ((res/Ok xs) xs) ((res/Err _) (mk-empty-sums 16 nil))))
+                                             (s65-a (ft/make-fpsummary 65 (rg/make-rowdigest 3 3)))
+                                             (s65-b (ft/make-fpsummary 65 (rg/make-rowdigest 4 4)))
+                                             (s65-l (cons s65-a (cons s65-b (mk-empty-sums 14 nil))))
+                                             (s-b2 (sy/sync-pass-on-resp ra65 p1 "p"
+                                                     (sy/make-syncresp rh1 (sy/RespOk)
+                                                       (list (sy/AnsChildren 1 (ft/prefix-root) s65-l))) 5000))
+                                             (st-cr (match s-b2
+                                                      ((sy/PassSendReq p2 rq2 _ _)
+                                                       (match (sy/sync-pass-on-resp ra65 p2 "p"
+                                                                (sy/make-syncresp (sy/syncreq-hdr rq2) (sy/RespOk)
+                                                                  (list (sy/AnsChildren 1 c0 c0-s16)
+                                                                        (sy/AnsRetry 2 1 c1))) 5000)
+                                                         ((sy/PassSendReq _ rqr _ _)
+                                                          (match (car (sy/syncreq-items rqr))
+                                                            ((sy/ReqChildren tid pr)
+                                                             (and (fx= tid 1)
+                                                                  (fx= (ft/prefix-depth pr) (ft/prefix-depth c1))
+                                                                  (fx= (rg/mixedkey-cmp (ft/prefix-key pr)
+                                                                                        (ft/prefix-key c1)) 0)))
+                                                            (_ nil)))
+                                                         (_ nil)))
+                                                      (_ nil)))
+                                             ;; Out-of-prefix AnsRows: ONLY child 0 differs (l=0, r=1) -> ReqRows(c0),
+                                             ;; reply with c-n1 (in nibble 1!) -> 8!
+                                             (sp-e (match (sy/sync-pass-start ra-n1 "p" 92 10)
+                                                     ((res/Ok (sy/PassSendReq pe rqe _ _))
+                                                      (let ((s1e (sy/sync-pass-on-resp ra-n1 pe "p"
+                                                                   (sy/make-syncresp (sy/syncreq-hdr rqe) (sy/RespOk)
+                                                                     (list (sy/AnsRoots
+                                                                             (list (cons 1 (ft/make-fpsummary 65
+                                                                                             (rg/make-rowdigest 9 9)))
+                                                                                   (cons 2 (ft/fpsummary-empty))))))
+                                                                   5000)))
+                                                        (match s1e
+                                                          ((sy/PassSendReq pe1 rqe1 _ _)
+                                                           (let ((s2e (sy/sync-pass-on-resp ra-n1 pe1 "p"
+                                                                        (sy/make-syncresp (sy/syncreq-hdr rqe1)
+                                                                          (sy/RespOk)
+                                                                          (list (sy/AnsChildren 1 (ft/prefix-root)
+                                                                                  sums16))) 5000)))
+                                                             (match s2e
+                                                               ((sy/PassSendReq pe2 rqe2 _ _)
+                                                                (pass-err8-p
+                                                                  (sy/sync-pass-on-resp ra-n1 pe2 "p"
+                                                                    (sy/make-syncresp (sy/syncreq-hdr rqe2)
+                                                                      (sy/RespOk)
+                                                                      (list (sy/AnsRows 1
+                                                                              (child-pref (ft/prefix-root) 0)
+                                                                              (list c-n1) nil))) 5000)))
+                                                               (_ nil))))
+                                                          (_ nil))))
+                                                     (_ nil))))
+                                        (and (null (cdr ign))
+                                             (pass-err8-p st-c15)
+                                             (pass-err8-p st-cr0)
+                                             st-cr
+                                             sp-e)))
+                                     (_ nil)))))))
+                           (_ nil)))))))))))))))
+
+;; Group 6b: Isolated AnsRowsFor byte/order/continuation/PushOk checks + depth-16 too-many + local grew >64!
+(def- g-mutation-killers-b () -> bool
+  (let* ((wtbls (list (mk-wide-tbl)))
+         (rw1 (mk-bound-rep 7001 555 wtbls nil))
+         (rw2 (mk-bound-rep 7002 555 wtbls nil))
+         (ctbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra (mk-bound-rep 7003 555 ctbls nil)))
+    (if (or (null rw1) (null rw2) (null ra))
+      nil
+      (let* ((big900 (rep-b 66 900000 (strbuf-new 900000))))
+        (match (sy/sync-local-upsert-row rw1 3 (mk-r2 1 big900) 5000)
+          ((res/Err _) nil)
+          ((res/Ok w1)
+           (match (sy/sync-local-upsert-row w1 3 (mk-r2 2 big900) 5000)
+             ((res/Err _) nil)
+             ((res/Ok w2)
+              (match (sy/sync-local-upsert-row w2 3 (mk-r2 3 big900) 5000)
+                ((res/Err _) nil)
+                ((res/Ok w3)
+                 (match (sy/sync-local-upsert-row w3 3 (mk-r2 4 big900) 5000)
+                   ((res/Err _) nil)
+                   ((res/Ok w4)
+                    (match (sy/sync-local-upsert-row rw2 3 (mk-r2 1 "small") 4000)
+                      ((res/Err _) nil)
+                      ((res/Ok l1)
+                       (let* ((rrs (sy/synctable-row-rows (get (sy/syncreplica-tables w4) 3)))
+                              (sr-s (sort-sr-by-mix (list (sy/SyncRowGran (get rrs 1)) (sy/SyncRowGran (get rrs 2))
+                                                          (sy/SyncRowGran (get rrs 3)) (sy/SyncRowGran (get rrs 4)))
+                                                    nil))
+                              (kents (sr-to-kents sr-s nil))
+                              (rf-ov (sr-to-got sr-s nil))
+                              (rf-abs-all (sr-to-abs sr-s nil))
+                              (rf-bad-abs (list (sy/SyncGotAbsent 99999)))
+                              (rf-bad-row (list (sy/SyncGotRow (nth 1 sr-s))))
+                              (rf-short (list (sy/SyncGotRow (nth 0 sr-s)))))
+                         (and ;; Drive l1 -> AnsRoots -> ReqKeys -> AnsKeys(4 diff pks) -> [ReqPush(1), ReqRowsFor(4)]!
+                              (chk "AnsRowsFor byte-cap, bad absent/row PK, complete+more, empty+more, short, & PushOk"
+                                   (match (sy/sync-pass-start l1 "p" 93 10)
+                                     ((res/Err _) nil)
+                                     ((res/Ok (sy/PassSendReq p0 rq0 _ _))
+                                      (match (sy/sync-pass-on-resp l1 p0 "p"
+                                               (sy/make-syncresp (sy/syncreq-hdr rq0) (sy/RespOk)
+                                                 (list (sy/AnsRoots
+                                                         (list (cons 3 (ft/make-fpsummary 4
+                                                                         (rg/make-rowdigest 8 8))))))) 5000)
+                                        ((sy/PassSendReq p1 rq1 _ _)
+                                         (match (sy/sync-pass-on-resp l1 p1 "p"
+                                                  (sy/make-syncresp (sy/syncreq-hdr rq1) (sy/RespOk)
+                                                    (list (sy/AnsKeys 3 (ft/prefix-root) nil kents))) 5000)
+                                           ((sy/PassSendReq p2 rq2 _ _)
+                                            (let* ((rh2 (sy/syncreq-hdr rq2))
+                                                   ;; (a) 4 sorted 900KB rows (>2.5 MiB) AnsRowsFor -> 8!
+                                                   (st-ov (sy/sync-pass-on-resp l1 p2 "p"
+                                                            (sy/make-syncresp rh2 (sy/RespOk)
+                                                              (list (sy/AnsPushOk 3 1) (sy/AnsRowsFor 3 rf-ov nil)))
+                                                            5000))
+                                                   ;; (b1) Wrong absent PK with more=t (isolated from short!) -> 8!
+                                                   (st-pka (sy/sync-pass-on-resp l1 p2 "p"
+                                                             (sy/make-syncresp rh2 (sy/RespOk)
+                                                               (list (sy/AnsPushOk 3 1) (sy/AnsRowsFor 3 rf-bad-abs t)))
+                                                             5000))
+                                                   ;; (b2) Wrong row PK with more=t (isolated from short!) -> 8!
+                                                   (st-pkr (sy/sync-pass-on-resp l1 p2 "p"
+                                                             (sy/make-syncresp rh2 (sy/RespOk)
+                                                               (list (sy/AnsPushOk 3 1) (sy/AnsRowsFor 3 rf-bad-row t)))
+                                                             5000))
+                                                   ;; (b3) Complete 4-key response with more=t -> 8!
+                                                   (st-cm (sy/sync-pass-on-resp l1 p2 "p"
+                                                            (sy/make-syncresp rh2 (sy/RespOk)
+                                                              (list (sy/AnsPushOk 3 1) (sy/AnsRowsFor 3 rf-abs-all t)))
+                                                            5000))
+                                                   ;; (c) Empty AnsRowsFor with more=t -> 8!
+                                                   (st-em (sy/sync-pass-on-resp l1 p2 "p"
+                                                            (sy/make-syncresp rh2 (sy/RespOk)
+                                                              (list (sy/AnsPushOk 3 1) (sy/AnsRowsFor 3 nil t))) 5000))
+                                                   ;; (d) Short AnsRowsFor with more=nil (only 1 of 4 keys) -> 8!
+                                                   (st-sh (sy/sync-pass-on-resp l1 p2 "p"
+                                                            (sy/make-syncresp rh2 (sy/RespOk)
+                                                              (list (sy/AnsPushOk 3 1) (sy/AnsRowsFor 3 rf-short nil)))
+                                                            5000))
+                                                   ;; (e) Bad AnsPushOk count (99 != 1) -> 8!
+                                                   (st-po (sy/sync-pass-on-resp l1 p2 "p"
+                                                            (sy/make-syncresp rh2 (sy/RespOk)
+                                                              (list (sy/AnsPushOk 3 99) (sy/AnsRowsFor 3 rf-short t)))
+                                                            5000)))
+                                              (and (pass-err8-p st-ov) (pass-err8-p st-pka) (pass-err8-p st-pkr)
+                                                   (pass-err8-p st-cm) (pass-err8-p st-em) (pass-err8-p st-sh)
+                                                   (pass-err8-p st-po))))
+                                           (_ nil)))
+                                        (_ nil)))
+                                     (_ nil)))
+                              ;; Local prefix grew past 64 while ReqKeys was in flight -> emits ReqChildren!
+                              (chk "local prefix grew past 64 while ReqKeys in flight falls back to ReqChildren"
+                                   (match (sy/sync-local-upsert-cell ra 1 (mk-r1 1 "a" 1.0) 5000)
+                                     ((res/Err _) nil)
+                                     ((res/Ok ra1)
+                                      (let ((ra65 (upsert-n-cell ra1 2 66)))
+                                        (if (null ra65)
+                                          nil
+                                          (match (sy/sync-pass-start ra1 "p" 94 10)
+                                            ((res/Ok (sy/PassSendReq p0 rq0 _ _))
+                                             (match (sy/sync-pass-on-resp ra1 p0 "p"
+                                                      (sy/make-syncresp (sy/syncreq-hdr rq0) (sy/RespOk)
+                                                        (list (sy/AnsRoots
+                                                                (list (cons 1 (ft/make-fpsummary 2
+                                                                                (rg/make-rowdigest 3 4)))
+                                                                      (cons 2 (ft/fpsummary-empty)))))) 5000)
+                                               ((sy/PassSendReq p1 rq1 _ _)
+                                                ;; Now pass ra65 (66 rows!) when AnsKeys arrives -> ReqChildren!
+                                                (match (sy/sync-pass-on-resp ra65 p1 "p"
+                                                         (sy/make-syncresp (sy/syncreq-hdr rq1) (sy/RespOk)
+                                                           (list (sy/AnsKeys 1 (ft/prefix-root) nil
+                                                                   (list (ft/make-leafentry (rg/mix-pk 1) 1
+                                                                           (rg/make-rowdigest 9 9)))))) 5000)
+                                                  ((sy/PassSendReq _ rq2 _ _)
+                                                   (match (car (sy/syncreq-items rq2))
+                                                     ((sy/ReqChildren _ _) t) (_ nil)))
+                                                  (_ nil)))
+                                               (_ nil)))
+                                            (_ nil)))))))))))))))))))))))
+
+;; Group 9: Verified depth-16 invalid-summary + depth-16 AnsKeys(too-many=t) rejection AND fresh final
+;; roots check catching a concurrent write on the responder before PhaseDone!
+(def- g-d16-and-final-roots () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra (mk-bound-rep 8001 555 tbls nil))
+         (rb (mk-bound-rep 8002 555 tbls nil)))
+    (if (or (null ra) (null rb))
+      nil
+      (let ((pk0 (rg/unmix-pk (rg/make-mixedkey 0 0))))
+        (and ;; 1. Descend 15 verified ReqChildren levels along all-zero mix key -> test depth-16 summary (count=2 -> 8)
+          ;;    AND depth-16 valid count=1 -> ReqKeys(depth 16) -> AnsKeys(too-many=t -> 8)!
+          (chk
+            "depth-16 invalid summary (count=2 -> 8) & depth-16 AnsKeys(too-many=t -> 8)"
+            (match (sy/sync-local-upsert-cell ra 1 (mk-r1 pk0 "z0" 1.0) 5000)
+              ((res/Err _) nil)
+              ((res/Ok ra-z0)
+                (match (sy/sync-pass-start ra-z0 "p" 95 25)
+                  ((res/Ok (sy/PassSendReq p0 rq0 _ _))
+                    (let* ((s1 (sy/sync-pass-on-resp ra-z0 p0 "p"
+                                 (sy/make-syncresp (sy/syncreq-hdr rq0) (sy/RespOk)
+                                   (list (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 65 (rg/make-rowdigest 5 5)))
+                                                            (cons 2 (ft/fpsummary-empty)))))) 5000))
+                           (s15 (descend-to-depth15 ra-z0 s1 0)))
+                      (match s15
+                        ((sy/PassSendReq p15 rq15 _ _)
+                         (let* ((pr15 (match (car (sy/syncreq-items rq15))
+                                        ((sy/ReqChildren _ p) p) (_ (ft/prefix-root))))
+                                (h15 (sy/syncreq-hdr rq15))
+                                ;; (a) Depth-16 child with count=2 > 1 -> invalid summary (8)!
+                                (st-badsum (sy/sync-pass-on-resp ra-z0 p15 "p"
+                                             (sy/make-syncresp h15 (sy/RespOk)
+                                               (list (sy/AnsChildren 1 pr15
+                                                       (list (ft/make-fpsummary 2 (rg/make-rowdigest 6 6))
+                                                             (ft/fpsummary-empty))))) 5000))
+                                ;; (b) Valid depth-16 child count=1 (diff digest) -> ReqKeys at depth 16 ->
+                                ;;     AnsKeys(too-many=t) -> rejected (8)!
+                                (st-k16 (sy/sync-pass-on-resp ra-z0 p15 "p"
+                                          (sy/make-syncresp h15 (sy/RespOk)
+                                            (list (sy/AnsChildren 1 pr15
+                                                    (list (ft/make-fpsummary 1 (rg/make-rowdigest 6 6))
+                                                          (ft/fpsummary-empty))))) 5000)))
+                           (and (fx= (ft/prefix-depth pr15) 15)
+                                (pass-err8-p st-badsum)
+                                (match st-k16
+                                  ((sy/PassSendReq p16 rq16 _ _)
+                                   (match (car (sy/syncreq-items rq16))
+                                     ((sy/ReqKeys tid pr16)
+                                      (and (fx= tid 1) (fx= (ft/prefix-depth pr16) 16)
+                                           (pass-err8-p
+                                             (sy/sync-pass-on-resp ra-z0 p16 "p"
+                                               (sy/make-syncresp (sy/syncreq-hdr rq16) (sy/RespOk)
+                                                 (list (sy/AnsKeys 1 pr16 t nil))) 5000))))
+                                     (_ nil)))
+                                  (_ nil)))))
+                        (_ nil))))
+                  (_ nil)))))
+          ;; 2. Fresh final roots check catches a concurrent write landed on responder right before final roots!
+          (chk "fresh final roots check catches concurrent write on responder before PhaseDone"
+               (match (sy/sync-local-upsert-cell rb 1 (mk-r1 1 "r1" 1.0) 5000)
+                 ((res/Err _) nil)
+                 ((res/Ok rb1)
+                  (match (sy/sync-pass-start ra "p" 96 10)
+                    ((res/Ok (sy/PassSendReq p0 rq0 _ _))
+                     (let* ((rsp0 (sy/respondresult-resp (sy/sync-respond rb1 rq0 5100 100)))
+                            (s1 (if (null rsp0) nil (sy/sync-pass-on-resp ra p0 "p" rsp0 5100))))
+                       (match s1
+                         ((sy/PassSendReq p1 rq1 _ _)
+                          (let* ((rsp1 (sy/respondresult-resp (sy/sync-respond rb1 rq1 5200 100)))
+                                 (s2 (if (null rsp1) nil (sy/sync-pass-on-resp ra p1 "p" rsp1 5200))))
+                            (match s2
+                              ((sy/PassSendReq p2 rq2 ra2 _)
+                               ;; MUST emit fresh ReqRoots (NOT PassDone!) AND concurrent write pk=2 on rb1 ->
+                               ;; forces another pull round before PassDone!
+                               (and (match (car (sy/syncreq-items rq2)) ((sy/ReqRoots) t) (_ nil))
+                                    (match (sy/sync-local-upsert-cell rb1 1 (mk-r1 2 "r2" 2.0) 5300)
+                                      ((res/Err _) nil)
+                                      ((res/Ok rb2)
+                                       (let* ((rsp2 (sy/respondresult-resp (sy/sync-respond rb2 rq2 5400 100)))
+                                              (s3 (if (null rsp2) nil (sy/sync-pass-on-resp ra2 p2 "p" rsp2 5400))))
+                                         (match s3
+                                           ((sy/PassSendReq p3 rq3 r3 sk3)
+                                            (bind (ra-f rb-f st-f)
+                                                  (drive-sync-loop ra2 rb2 (sy/PassSendReq p3 rq3 r3 sk3) 5500 100 10)
+                                              (and (match st-f ((sy/PassDone _ _ _) t) (_ nil))
+                                                   (replicas-roots-eq-p ra-f rb-f (list 1 2)))))
+                                           (_ nil)))))))
+                              (_ nil))))
+                         (_ nil))))
+                    (_ nil))))))))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g-binding-precedence-and-hlc)) 1)
+    ((not (g-bidirectional-reconciliation)) 2)
+    ((not (g-skew-limits-and-malformed)) 3)
+    ((not (g-pause-resume-and-manager)) 4)
+    ((not (g-r2-regressions-a)) 5)
+    ((not (g-r2-regressions-b)) 6)
+    ((not (g-mutation-killers-a)) 7)
+    ((not (g-mutation-killers-b)) 8)
+    ((not (g-d16-and-final-roots)) 9)
+    (t 0)))

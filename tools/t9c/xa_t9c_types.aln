@@ -1520,6 +1520,7 @@
          (eq h 'string-find) (eq h 'bytes-find-byte) (eq h 'u8-vec-find)
          (eq h 'bytes-find-byte-in) (eq h 'bytes-find-json-special) (eq h 'bytes-skip-json-ws)
          (eq h 'bytes-find-html-special)
+         (eq h 'crc32-ieee-str) (eq h 'crc32-ieee-u8-vec) (eq h 'adler32-update) (eq h 'adler32-combine)
          (eq h '+) (eq h '-) (eq h '*) (eq h '/)) 'i64)
     ((eq h 'mod) 'any)
     ((or (eq h '=) (eq h '<) (eq h '>) (eq h '<=) (eq h '>=)

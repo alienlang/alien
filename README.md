@@ -60,7 +60,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-mobile-alientouch">4. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>227</strong> public Lean proofs.
+      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>252</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -80,7 +80,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#6-data-warehouse-aliendw">6. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
-      • Faster 22-query TPC-H than DuckDB, up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>148</strong> public Lean proofs.
+      • Faster 22-query TPC-H than DuckDB (<strong>489 ms</strong> vs 1,258 ms), up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -100,7 +100,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-browser-alienbrowser">8. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
-      • <strong>104 us</strong> 720p render (2.13x C11, 15.6x V8), <strong>206 us</strong> cold load (6.20x HTML5+CSS4), <strong>8 us</strong> tab recycle, <strong>386</strong> public Lean proofs.
+      • <strong>103 us</strong> 720p render (2.16x C11, 15.8x V8), <strong>202 us</strong> cold load (6.64x HTML5+CSS4), <strong>8 us</strong> tab recycle, <strong>408</strong> public Lean proofs.
     </td>
   </tr>
 </table>
@@ -544,8 +544,8 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 - **Scale, tooling & formal safety:**
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
-  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), CLI `--a11y-strict`, and live DevTools with deterministic gesture replay
-  - **227** public (**235** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
+  - **252** public (**260** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
@@ -663,7 +663,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 221 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 232 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -761,24 +761,24 @@ def loss_and_grads(params, x, target):
 **AlienDW (`lib/dw/`)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and statically verified Alien PTX/CUDA kernels for GPU OLAP, columnar decoding, and dense and jagged tensor preprocessing.
 It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
-- **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-9)):**
-  - Full 22-query TPC-H SF1 faster than DuckDB (**1,180** vs `1,258 ms`)
-  - ClickBench up to **60x** faster than ClickHouse
-  - **2.0x-56x** faster Core OLAP queries
-  - Direct-on-disk `io_uring` Parquet predicate and projection pushdown
+- **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
+  - Full 22-query TPC-H SF1 in **489 ms** (**2.57x** faster than DuckDB `1,258 ms` and **1.35x** faster than DataFusion `660 ms`)
+  - ClickBench 1M in **0.003-0.95 ms** (up to **60x** faster than ClickHouse)
+  - **2.0x-56x** faster Core 1M OLAP queries (**9.33 ms** ASOF vs DuckDB `187.7 ms`, **0.87 ms** Top-20 T=8 vs DuckDB `5.10 ms`)
+  - Direct-on-disk `io_uring` Parquet predicate and projection pushdown (**20.50 ms** 6M-row Snappy group-by vs DuckDB `24.84 ms`)
   - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB without OOM
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
 - **Verified optimizer & lakehouse:**
-  - **148** public (**155** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, and jagged CSR bounds
+  - **150** public (**159** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, bit-unpack straddling, and jagged CSR bounds
   - **2,500** 4-oracle DuckDB fuzz trials
-  - **32** automated test suites
-- **Clean AQL perimeter, `<90 KiB` edge Wasm & open-format interop:**
+  - **33** core test suites (**88** multi-mode & AArch64 package checks + `test-dw-stream` ALDW C ABI suite)
+- **Clean AQL perimeter, `<85 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB
-  - **Compact deployment profiles:**
-    - **`85.9 KiB` raw / `39.5 KiB` gz** `AlienDW-Lite` Wasm (**>400x** smaller than ~35 MiB DuckDB-Wasm)
-    - **`2.76 MiB`** full Wasm binary
-    - **`224 KiB`** arm64 C-ABI library
-  - Bidirectional Parquet, Arrow, Iceberg v2, and pure zero-C Nimble-compatible columnar/jagged stream interop, plus single-slab GPU batch export and **26** verified PTX kernels
+  - **Compact stripped deployment profiles:**
+    - **`83.2 KiB` raw / `38.5 KiB` gz** `AlienDW-Lite` Wasm (`--wasm-strip`, **>420x** smaller than ~35 MiB DuckDB-Wasm)
+    - **`1.64 MiB` raw / `663 KiB` gz** full Wasm binary (`--wasm-strip`)
+    - **`154 KiB`** AArch64 C-ABI library (`alndw_lite.o`) and **`7.20 MiB` raw / `2.14 MiB` gz** standalone `alien-dw` CLI
+  - Bidirectional Parquet, Arrow, Iceberg v2, and pure zero-C Nimble-compatible columnar/jagged stream interop, plus single-slab GPU batch export, async ALDW streaming C ABI, and **26** verified PTX kernels
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-1-light.svg"><img src="docs/assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -838,7 +838,7 @@ ORDER BY region ASC;
 
 ## 7. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 47 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
+**AlienOS (`lib/os*.aln`, 81 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux `146.1 ms`)
@@ -850,8 +850,8 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **511 KiB** (**207 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **2,027 public (2,223 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
-  - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** public extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **2,072 public (2,299 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **223** public (**254** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **1,634** public decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,606** negative MIR exploit tests (`1,055` x86-64 + `551` AArch64)
@@ -938,24 +938,24 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
-  - **104 us** full-fidelity 720p page render (**9,615 FPS**: **2.13x** C11 `-O3`, **2.68x** Rust `-O3`, **12.7x** Bun JSC, **15.6x** Node V8)
+  - **103 us** full-fidelity 720p page render (**9,709 FPS**: **2.16x** C11 `-O3`, **2.71x** Rust `-O3`, **12.8x** Bun JSC, **15.8x** Node V8)
   - **8 us** dirty-tile repaint (**125,000 FPS**: **1.38x** faster than C11/Rust flat `11 us`, **3.75x-26.6x** faster than full-fidelity C11/Rust/Bun/Node)
-  - **206 us** cold `.amlb` v2 first frame (**6.20x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
-  - **32.8x** faster AML parse+audit (`35 us`) and **33 us** 2D Grid layout
+  - **202 us** cold `.amlb` v2 first frame (**6.64x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
+  - **32.8x** faster AML parse+audit (`35 us`) and **30 us** 2D Grid layout
   - **3.29 ms** live QUIC HTTP/3 fetch-to-pixel
   - **8 us** hardware-isolated 20-domain multi-tab recycling (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
-  - Sandboxed `AMLV1` (`55 ns`, **5.40x** V8 & **8.73x** JSC) and Legacy JS `JBC` (`68 ns`, **4.37x** V8 & **7.06x** JSC) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
+  - Sandboxed `AMLV1` (`56 ns`, **5.30x** V8 & **8.57x** JSC) and Legacy JS `JBC` (`70 ns`, **4.24x** V8 & **6.86x** JSC) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
 - **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
   - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, external `<link rel="stylesheet">`, `margin: 0 auto`, shadows, gradients, `opacity`) + inline `<svg>` / `<img>` (PNG/GIF/WebP/BMP/SVG) + interactive `<form>`/`<input>` + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) + native zero-WebView AlienTouch iOS/Android app (`examples/alien_browser/mobile/`).
   - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe RFC 7932 `br` (Brotli) / `zstd` / `gzip` / `deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
-  - **386** public Lean 4.36.0 `0 sorry` theorems (`40` extracted from `verify_sec.aln` + `346` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **605** security assertions
-  - **6.0M** fuzz trials
-  - **52-page** offline corpus
+  - **408** public Lean 4.36.0 `0 sorry` theorems (`44` extracted from `verify_sec.aln` + `364` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **655** security assertions
+  - **6.5M** fuzz trials
+  - **58-page** offline corpus
   - **16** E2E gates
-  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) and **`534 KiB`** (`220 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
+  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) and **`535 KiB`** (`221 KiB` gz) Ultra-Slim Core (`5` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -1017,7 +1017,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 49 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 386 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 53 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), ADML v1 WAL persistence, lean split Wasm32, CORS/SRI, pinned TLS 1.3 pool, and 408 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
