@@ -176,17 +176,19 @@
   ;; Return the smaller of two fixnums.
   (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
-  ;; Lowercase ASCII bytes A..Z in s into sb.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Byte loop for zero-allocation ASCII case-insensitive equality against lowercase target.
+  (def- ascii-eq-lower-loop ((s str) (target str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
-      (strbuf-to-str sb)
+      t
       (let* ((b (byte s i))
              (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
+        (and (fx= lb (byte target i))
+             (ascii-eq-lower-loop s target (fx+ i 1) n)))))
 
-  ;; Return ASCII-lowercased copy of s.
-  (def- ascii-lower ((s str)) -> str
-    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+  ;; True iff s equals lowercase ASCII literal target case-insensitively (zero allocation).
+  (def- ascii-eq-lower-p ((s str) (target str)) -> bool
+    (let ((n (len s)))
+      (and (fx= n (len target)) (ascii-eq-lower-loop s target 0 n))))
 
   ;; True iff byte c is HTTP OWS (SP 0x20 or HTAB 0x09).
   (def- ows-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
@@ -330,6 +332,7 @@
   ;; Walk response headers enforcing Section 6.4 strict checks on top of http1:
   ;; valid token/field-value, <= 128 fields, no CL+TE, no CL/TE on 1xx/204, TE == exact "chunked",
   ;; repeated CL identical digit strings, Content-Encoding == "identity" only, at most 1 Location.
+  ;; Uses length-dispatched zero-allocation ASCII case-insensitive matching.
   (def- validate-headers-loop ((hs (list (pair str str))) (is-no-framing bool) (cnt i64)
                                (cl-str str) (te-seen bool) (loc-cnt i64)) -> bool
     (cond
@@ -342,25 +345,25 @@
          (if (or (not (url/os-net-http-token-p nm))
                  (not (url/os-net-http-field-value-p vl)))
            nil
-           (let ((lc (ascii-lower nm)))
+           (let ((nlen (len nm)))
              (cond
-               ((equal lc "content-length")
+               ((and (fx= nlen 14) (ascii-eq-lower-p nm "content-length"))
                 (if (or is-no-framing te-seen)
                   nil
                   (match (check-cl-items-loop vl 0 (len vl) cl-str)
                     ((res/Err _) nil)
                     ((res/Ok cl2)
                      (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl2 te-seen loc-cnt)))))
-               ((equal lc "transfer-encoding")
+               ((and (fx= nlen 17) (ascii-eq-lower-p nm "transfer-encoding"))
                 (if (or is-no-framing te-seen (not (equal cl-str ""))
-                        (not (equal (ascii-lower vl) "chunked")))
+                        (not (ascii-eq-lower-p vl "chunked")))
                   nil
                   (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str t loc-cnt)))
-               ((equal lc "content-encoding")
-                (if (not (equal (ascii-lower vl) "identity"))
+               ((and (fx= nlen 16) (ascii-eq-lower-p nm "content-encoding"))
+                (if (not (ascii-eq-lower-p vl "identity"))
                   nil
                   (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str te-seen loc-cnt)))
-               ((equal lc "location")
+               ((and (fx= nlen 8) (ascii-eq-lower-p nm "location"))
                 (if (fx>= loc-cnt 1)
                   nil
                   (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str te-seen (fx+ loc-cnt 1))))
@@ -376,12 +379,12 @@
            (validate-headers-loop hdrs is-no-framing 0 "" nil 0)
            (cs/net-resp-head-budget-ok-p (abi/make-netresponsehead status hdrs -1)))))
 
-  ;; Extract Location header count and first value from headers.
+  ;; Extract Location header count and first value from headers (zero allocation).
   (def- find-location-loop ((hs (list (pair str str))) (cnt i64) (val str)) -> (pair i64 str)
     (if (null hs)
       (cons cnt val)
-      (let* ((kv (car hs)) (lc (ascii-lower (car kv))))
-        (if (equal lc "location")
+      (let* ((kv (car hs)) (nm (car kv)))
+        (if (and (fx= (len nm) 8) (ascii-eq-lower-p nm "location"))
           (find-location-loop (cdr hs) (fx+ cnt 1) (if (fx= cnt 0) (cdr kv) val))
           (find-location-loop (cdr hs) cnt val)))))
 
@@ -567,9 +570,12 @@
   ;; 6. Incremental Response Parser & Body Framing State Machine (Section 6.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Concatenate reversed body slices into a single string.
+  ;; Concatenate reversed body slices into a single string (zero-copy fast path for 0 or 1 slice).
   (def- join-body-parts ((parts (list str))) -> str
-    (if (null parts) "" (bytes-concat (reverse parts))))
+    (cond
+      ((null parts) "")
+      ((null (cdr parts)) (car parts))
+      (t (bytes-concat (reverse parts)))))
 
   ;; Return parser copy with updated phase, info-count, rx-framing, and head-buf.
   (def- parser-with-head ((p Http1RespParser) (info-c i64) (rxf i64) (hbuf str)) -> Http1RespParser
@@ -617,16 +623,22 @@
            (rem2 (fx- rem take))
            (b2 (fx+ (http1respparser-body-bytes p) take))
            (cand (http1respparser-is-candidate p))
-           (parts2 (if (or cand (fx= take 0))
-                     (http1respparser-body-parts p)
-                     (cons (sub chunk 0 take) (http1respparser-body-parts p))))
+           (prev-parts (http1respparser-body-parts p))
            (hd (http1respparser-head p)))
       (if (fx= rem2 0)
         (if (null hd)
           (Http1Error "ERR_NET_PROTO" (abi/NetErrReset))
-          (Http1Complete hd (if cand "" (join-body-parts parts2))
-                         (http1respparser-rx-framing p) cand (if cand b2 0) (fx> avail take)))
-        (Http1NeedMore (parser-with-fixed p rem2 b2 parts2)))))
+          (let ((body (cond
+                        (cand "")
+                        ((fx= take 0) (join-body-parts prev-parts))
+                        ((null prev-parts) (if (fx= take avail) chunk (sub chunk 0 take)))
+                        (t (join-body-parts (cons (if (fx= take avail) chunk (sub chunk 0 take)) prev-parts))))))
+            (Http1Complete hd body
+                           (http1respparser-rx-framing p) cand (if cand b2 0) (fx> avail take))))
+        (let ((parts2 (if (or cand (fx= take 0))
+                        prev-parts
+                        (cons (if (fx= take avail) chunk (sub chunk 0 take)) prev-parts))))
+          (Http1NeedMore (parser-with-fixed p rem2 b2 parts2))))))
 
   ;; Advance close-delimited body reading (with 1-byte lookahead at 65,537 B for candidate redirects).
   (def- step-close ((p Http1RespParser) (chunk str)) -> Http1RespStep
@@ -955,7 +967,8 @@
                  (Http1NeedMore p)))
               ((http/Complete resp)
                (let* ((cb (http/httpresponse-consumed-bytes resp))
-                      (rem (sub buf cb (len buf))))
+                      (blen (len buf))
+                      (rem (if (fx>= cb blen) "" (sub buf cb blen))))
                  (handle-parsed-head p (http/httpresponse-version resp)
                                      (http/httpresponse-status resp)
                                      (http/httpresponse-headers resp)
@@ -971,7 +984,8 @@
                  (Http1NeedMore p)))
               ((http/Complete rhead)
                (let* ((cb (http/httpresponsehead-consumed-bytes rhead))
-                      (rem (sub buf cb (len buf))))
+                      (blen (len buf))
+                      (rem (if (fx>= cb blen) "" (sub buf cb blen))))
                  (handle-parsed-head p (http/httpresponsehead-version rhead)
                                      (http/httpresponsehead-status rhead)
                                      (http/httpresponsehead-headers rhead)
@@ -1032,14 +1046,16 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Strip broker-owned headers (Accept-Encoding, Connection, Host, Content-Length) when rebuilding a
-  ;; cross-origin redirect hop whose RedirectState carries fresh broker headers.
+  ;; cross-origin redirect hop whose RedirectState carries fresh broker headers (zero allocation).
   (def- strip-broker-headers-loop ((hs (list (pair str str)))
                                    (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs)
       (reverse acc)
-      (let* ((kv (car hs)) (lc (ascii-lower (car kv))))
-        (if (or (equal lc "host") (equal lc "content-length")
-                (equal lc "connection") (equal lc "accept-encoding"))
+      (let* ((kv (car hs)) (nm (car kv)) (nlen (len nm)))
+        (if (or (and (fx= nlen 4) (ascii-eq-lower-p nm "host"))
+                (and (fx= nlen 14) (ascii-eq-lower-p nm "content-length"))
+                (and (fx= nlen 10) (ascii-eq-lower-p nm "connection"))
+                (and (fx= nlen 15) (ascii-eq-lower-p nm "accept-encoding")))
           (strip-broker-headers-loop (cdr hs) acc)
           (strip-broker-headers-loop (cdr hs) (cons kv acc))))))
 
