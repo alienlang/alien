@@ -12,10 +12,29 @@ Each arm must match the same signed integer checksum for every timed run. The ch
 
 One pinned logical CPU on an AMD EPYC Genoa machine. The 1-minute host load was 17.44 at the start and 17.49 at the end (192 logical CPUs). C used GCC 15.2 `-O3 -march=native -ffp-contract=off`; Rust used native tuning; the remaining arms used Go 1.27, Node 24, and Python 3.12 with NumPy 2.5. The C source also passed a separate Clang ASan, UBSan and LSan build on all three workloads.
 
-| Workload | Alien `-O2` (ms) | C (ms) | Rust (ms) | Go (ms) | Node (ms) | NumPy (ms) | Checksum |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Reverse gradient | 1046.58 | 7.85 | 6.91 | 6.58 | 20.16 | 21.70 | `-650304968720` |
-| Hyper-dual Hessian | 22.17 | 1.03 | 1.35 | 1.37 | 38.26 | 50.93 | `1158122900` |
-| LM fits | 284.97 | 7.47 | 6.81 | 19.32 | 88.72 | 80.72 | `40455000` |
+- **Reverse gradient:**
+  - **Alien `-O2` (ms):** 1046.58
+  - **C (ms):** 7.85
+  - **Rust (ms):** 6.91
+  - **Go (ms):** 6.58
+  - **Node (ms):** 20.16
+  - **NumPy (ms):** 21.70
+  - **Checksum:** `-650304968720`
+- **Hyper-dual Hessian:**
+  - **Alien `-O2` (ms):** 22.17
+  - **C (ms):** 1.03
+  - **Rust (ms):** 1.35
+  - **Go (ms):** 1.37
+  - **Node (ms):** 38.26
+  - **NumPy (ms):** 50.93
+  - **Checksum:** `1158122900`
+- **LM fits:**
+  - **Alien `-O2` (ms):** 284.97
+  - **C (ms):** 7.47
+  - **Rust (ms):** 6.81
+  - **Go (ms):** 19.32
+  - **Node (ms):** 88.72
+  - **NumPy (ms):** 80.72
+  - **Checksum:** `40455000`
 
 Specializing hot arithmetic to avoid allocating generic derivative rules reduced Alien's medians from 1235.05 to 1046.58 ms (gradient), 48.39 to 22.17 ms (Hessian), and 581.75 to 284.97 ms (fits), with identical quantized checksums. The specialized compiled references are still faster. The largest remaining comparisons include tape recording and compaction versus a fixed reverse recurrence, and four seeded residual passes versus one analytic Jacobian evaluation. These results should not be interpreted as performance ratios between equivalent general-purpose AD implementations.

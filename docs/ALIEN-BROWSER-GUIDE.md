@@ -19,13 +19,21 @@ It runs **two document tiers** over one shared, formally verified security core 
 
 ## Architecture & Security Invariants
 
-| Layer | Pure Modules (`--caps none --strict-types`) | Formal & Runtime Guarantees |
-|---|---|---|
-| **URL, Origin, CORS/SRI, CSP3 & Audit** | `verify_sec.aln`, `sec_url.aln`, `sec_validate.aln`, `cors.aln`, `csp.aln`, `limits.aln` | Fail-closed URL/origin parser, IPv4/IPv6 SSRF + DNS-rebind IP pinning, Fetch CORS/preflight + CORP + W3C SRI `sha256`, monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, one-shot `CAP_DOWNLOAD` quarantine, zero ambient authority (`(caps none)` = zero network, zero cookies, zero storage) |
-| **AML (`.amlb` v2 / `AMLP1`) & Legacy** | `aml_ast.aln`, `aml_sexp.aln`, `aml_parse.aln`, `aml_bin_enc.aln`, `aml_bin.aln`, `aml_patch.aln`, `aml_style.aln`, `css_parse.aln`, `legacy_html.aln` | Canonical `.amlb` v1/v2 binary slab (fused decode+audit `35 us`), `30 B` `AMLP1` live-patch streaming with strict capability non-escalation, XSS-sanitized HTML5 + CSS4 (`flex-wrap`, `sticky`/`fixed`, `@media`, GET/POST forms) |
-| **Sandboxed Execution** | `aml_vm.aln`, `js_vm.aln`, `js_compile.aln`, `wasm_plugin.aln` | O(N) static bytecode verifier, transactional `AMLV1` rollback, flat-register `JBC` JS compiler with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (`68 ns` JBC / `55 ns` AMLV1, 5.4x V8 & 8.7x Bun), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage`, `CAP_WASM` zero-import sandbox |
-| **Layout, Text, Paint, A11y & Media** | `layout.aln`, `text_engine.aln`, `paint.aln`, `paint_band.aln`, `glyph_atlas.aln`, `a11y.aln`, `reader.aln`, `widgets.aln`, `render_rich.aln`, `touch_bridge.aln`, `decode.aln`, `pdf_view.aln` | Deterministic Q4 Flexbox/Grid + O(1) incremental subtree relayout (`1 us`), UTF-8 TrueType AA `GlyphAtlas` + Unicode 16.0.0 UAX #14/#29/#9 BiDi (`text_engine.aln`), zero-overdraw L1 `PAT64` + 2D-blit (`u8-vec-copy-str-2d`/`u8-vec-blit-2d`) band compositor (`104 us`, `#1` 2.13x C11 / 2.68x Rust) + viewport-culled DL + `TileGrid` (`8 us`, `#1` 1.38x flat C11/Rust), ARIA A11y + WCAG 2.1, Find/Reader, PNG/JPEG/GIF/WebP/SVG/PDF + decompression-bomb-safe RFC 7932 `br` (Brotli)/`zstd`/`gzip`/`deflate` |
-| **Shell, Storage, Cache & Network** | `browser_shell.aln`, `storage.aln`, `session.aln`, `subresource.aln`, `net.aln`, `net_cache.aln`, `net_live.aln`, `bipc.aln`, `os_browser.aln` | Pure multi-tab `BrowserShell` with chrome/omnibox + isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln` + `ALST1` CRC-32 snapshots over `os_vfs`, origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, 20-domain AlienOS isolation |
+- **URL, Origin, CORS/SRI, CSP3 & Audit:**
+  - **Pure Modules (`--caps none --strict-types`):** `verify_sec.aln`, `sec_url.aln`, `sec_validate.aln`, `cors.aln`, `csp.aln`, `limits.aln`
+  - **Formal & Runtime Guarantees:** Fail-closed URL/origin parser, IPv4/IPv6 SSRF + DNS-rebind IP pinning, Fetch CORS/preflight + CORP + W3C SRI `sha256`, monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, one-shot `CAP_DOWNLOAD` quarantine, zero ambient authority (`(caps none)` = zero network, zero cookies, zero storage)
+- **AML (`.amlb` v2 / `AMLP1`) & Legacy:**
+  - **Pure Modules (`--caps none --strict-types`):** `aml_ast.aln`, `aml_sexp.aln`, `aml_parse.aln`, `aml_bin_enc.aln`, `aml_bin.aln`, `aml_patch.aln`, `aml_style.aln`, `css_parse.aln`, `legacy_html.aln`
+  - **Formal & Runtime Guarantees:** Canonical `.amlb` v1/v2 binary slab (fused decode+audit `35 us`), `30 B` `AMLP1` live-patch streaming with strict capability non-escalation, XSS-sanitized HTML5 + CSS4 (`flex-wrap`, `sticky`/`fixed`, `@media`, GET/POST forms)
+- **Sandboxed Execution:**
+  - **Pure Modules (`--caps none --strict-types`):** `aml_vm.aln`, `js_vm.aln`, `js_compile.aln`, `wasm_plugin.aln`
+  - **Formal & Runtime Guarantees:** O(N) static bytecode verifier, transactional `AMLV1` rollback, flat-register `JBC` JS compiler with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (`68 ns` JBC / `55 ns` AMLV1, 5.4x V8 & 8.7x Bun), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage`, `CAP_WASM` zero-import sandbox
+- **Layout, Text, Paint, A11y & Media:**
+  - **Pure Modules (`--caps none --strict-types`):** `layout.aln`, `text_engine.aln`, `paint.aln`, `paint_band.aln`, `glyph_atlas.aln`, `a11y.aln`, `reader.aln`, `widgets.aln`, `render_rich.aln`, `touch_bridge.aln`, `decode.aln`, `pdf_view.aln`
+  - **Formal & Runtime Guarantees:** Deterministic Q4 Flexbox/Grid + O(1) incremental subtree relayout (`1 us`), UTF-8 TrueType AA `GlyphAtlas` + Unicode 16.0.0 UAX #14/#29/#9 BiDi (`text_engine.aln`), zero-overdraw L1 `PAT64` + 2D-blit (`u8-vec-copy-str-2d`/`u8-vec-blit-2d`) band compositor (`104 us`, `#1` 2.13x C11 / 2.68x Rust) + viewport-culled DL + `TileGrid` (`8 us`, `#1` 1.38x flat C11/Rust), ARIA A11y + WCAG 2.1, Find/Reader, PNG/JPEG/GIF/WebP/SVG/PDF + decompression-bomb-safe RFC 7932 `br` (Brotli)/`zstd`/`gzip`/`deflate`
+- **Shell, Storage, Cache & Network:**
+  - **Pure Modules (`--caps none --strict-types`):** `browser_shell.aln`, `storage.aln`, `session.aln`, `subresource.aln`, `net.aln`, `net_cache.aln`, `net_live.aln`, `bipc.aln`, `os_browser.aln`
+  - **Formal & Runtime Guarantees:** Pure multi-tab `BrowserShell` with chrome/omnibox + isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln` + `ALST1` CRC-32 snapshots over `os_vfs`, origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, 20-domain AlienOS isolation
 
 All 48 pure browser modules in `lib/browser/` (49 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
 
@@ -44,16 +52,46 @@ Measured on a 192-vCPU AMD EPYC Genoa host (5 interleaved rounds for AML vs Lega
 
 ### AML-Native vs Legacy Web (Same 200-Card Interactive Page)
 
-| Stage | AML Binary (`.amlb` v2 / `AMLP1`) | AML Text (`.aml`) | Legacy (`HTML5+CSS4+JS`) | AML Speedup |
-|---|---:|---:|---:|---|
-| **W1 Wire Size (raw)** | **5,748 B** (`AMLP1`: **30 B**) | 18,478 B | 20,041 B | **3.49x smaller than HTML+CSS** |
-| **W1 Parse + Security Audit** | **35 us** | 351 us | 1,149 us | **32.8x faster** |
-| **W2 200-Card Q4 Grid Layout** | **33 us** | 33 us | 23 us | `>30,000 FPS` |
-| **W3a 720p Full-Fidelity Paint** | **104 us** (`9,615 FPS`) | 104 us | 82 us | **#1 in 5-engine shootout:** beats C11 (`222 us`), Rust (`279 us`), Bun (`1,322 us`), Node (`1,623 us`) |
-| **W3b Dirty-Tile Repaint (1/15)** | **8 us** (`125,000 FPS`) | 8 us | N/A | **#1: Beats C11 (`30 us`), Rust (`35 us`), Bun (`106 us`), Node (`213 us`) full fidelity AND beats flat C11/Rust (`11 us`) by 1.38x!** |
-| **W3c Cold First Frame (E2E)** | **206 us** | 540 us | 1,278 us | **6.20x faster (sub-0.25 ms cold load)** |
-| **W3d `AMLP1` Live Patch + Incr Layout** | **1 us** (`9 us` E2E w/ dirty tile) | N/A | N/A | **111,111 FPS live-patch streaming** |
-| **W5 Sandboxed Reactive Update** | **55 ns** (`AMLV1`) | 55 ns | **68 ns** (`JBC`) / 101 us (AST) | **Both `AMLV1` & `JBC` beat V8 (`297 ns`) & Bun (`480 ns`)** |
+- **W1 Wire Size (raw):**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **5,748 B** (`AMLP1`: **30 B**)
+  - **AML Text (`.aml`):** 18,478 B
+  - **Legacy (`HTML5+CSS4+JS`):** 20,041 B
+  - **AML Speedup:** **3.49x smaller than HTML+CSS**
+- **W1 Parse + Security Audit:**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **35 us**
+  - **AML Text (`.aml`):** 351 us
+  - **Legacy (`HTML5+CSS4+JS`):** 1,149 us
+  - **AML Speedup:** **32.8x faster**
+- **W2 200-Card Q4 Grid Layout:**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **33 us**
+  - **AML Text (`.aml`):** 33 us
+  - **Legacy (`HTML5+CSS4+JS`):** 23 us
+  - **AML Speedup:** `>30,000 FPS`
+- **W3a 720p Full-Fidelity Paint:**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **104 us** (`9,615 FPS`)
+  - **AML Text (`.aml`):** 104 us
+  - **Legacy (`HTML5+CSS4+JS`):** 82 us
+  - **AML Speedup:** **#1 in 5-engine shootout:** beats C11 (`222 us`), Rust (`279 us`), Bun (`1,322 us`), Node (`1,623 us`)
+- **W3b Dirty-Tile Repaint (1/15):**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **8 us** (`125,000 FPS`)
+  - **AML Text (`.aml`):** 8 us
+  - **Legacy (`HTML5+CSS4+JS`):** N/A
+  - **AML Speedup:** **#1: Beats C11 (`30 us`), Rust (`35 us`), Bun (`106 us`), Node (`213 us`) full fidelity AND beats flat C11/Rust (`11 us`) by 1.38x!**
+- **W3c Cold First Frame (E2E):**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **206 us**
+  - **AML Text (`.aml`):** 540 us
+  - **Legacy (`HTML5+CSS4+JS`):** 1,278 us
+  - **AML Speedup:** **6.20x faster (sub-0.25 ms cold load)**
+- **W3d `AMLP1` Live Patch + Incr Layout:**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **1 us** (`9 us` E2E w/ dirty tile)
+  - **AML Text (`.aml`):** N/A
+  - **Legacy (`HTML5+CSS4+JS`):** N/A
+  - **AML Speedup:** **111,111 FPS live-patch streaming**
+- **W5 Sandboxed Reactive Update:**
+  - **AML Binary (`.amlb` v2 / `AMLP1`):** **55 ns** (`AMLV1`)
+  - **AML Text (`.aml`):** 55 ns
+  - **Legacy (`HTML5+CSS4+JS`):** **68 ns** (`JBC`) / 101 us (AST)
+  - **AML Speedup:** **Both `AMLV1` & `JBC` beat V8 (`297 ns`) & Bun (`480 ns`)**
 
 Full raw methodology and 5-engine baselines (Alien, C11 `-O3`, Rust `-O3`, Node.js V8, Bun JSC) live in [`bench/browser/README.md`](../bench/browser/README.md).
 
