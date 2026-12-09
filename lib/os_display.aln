@@ -297,13 +297,15 @@
                               (uidisplay-acked d) (uidisplay-rates d))
               sid))))))
 
-  ;; Create a WINDOW for (dom, gen) at content (x, y, w, h) on the APP layer; ERR_ARG for invalid geometry,
-  ;; ERR_QUOTA past the domain's max_surfaces or the shared surface pool.
+  ;; Create a WINDOW for (dom, gen) at content (x, y, w, h) on the APP layer; ERR_ARG for invalid geometry, ERR_RIGHTS
+  ;; for dom=16, dom=17 and untrusted dom >= 100 (Root 5: WINDOW is HOLDER-APP only), ERR_QUOTA past quota or pool.
   (def os-display-create-window ((d UiDisplay) (dom i64) (gen i64) (quota i64) (x i64) (y i64) (w i64) (h i64))
     -> (res/Result UiSurfaceMade str)
     (cond
       ((not (and (ui/os-ui-valid-id-p dom) (ui/os-ui-valid-id-p gen)))
        (res/Err (err "ERR_ARG" "owner out of range")))
+      ((or (fx= dom 17) (fx= dom 16) (fx>= dom 100))
+       (res/Err (err "ERR_RIGHTS" "domain may not hold a WINDOW surface")))
       ((not (os-display-window-geometry-ok-p d x y w h)) (res/Err (err "ERR_ARG" "window geometry")))
       ((not (quota-ok-p d dom quota)) (res/Err (err "ERR_QUOTA" "surface quota")))
       (t (insert d dom gen (ui/KIND-WINDOW) (ui/LAYER-APP) 0 x y w h))))
@@ -355,11 +357,14 @@
                (holder
                  (cond
                    (preview (ui/HOLDER-MEDIA))
+                   ((fx= dom 14) (ui/HOLDER-DISPLAY))
+                   ((fx= dom 16) (ui/HOLDER-MEDIA))
                    ((fx>= dom 100) (ui/HOLDER-UNTRUSTED))
                    (t (ui/HOLDER-APP))))
                (pdepth (surface-depth d pid 0)))
           (cond
             ((not (or (fx= kind (ui/KIND-SUB)) preview)) (res/Err (err "ERR_ARG" "child kind")))
+            ((fx= dom 17) (res/Err (err "ERR_RIGHTS" "decoder dom 17 is permanently confined")))
             ((not (ui/os-ui-layer-allowed-core kind (surface-layer p) holder 0))
              (res/Err (err "ERR_RIGHTS" "Root 5 denies child layer/holder")))
             ((and preview (not (fx= (surface-kind p) (ui/KIND-WINDOW))))
@@ -503,9 +508,37 @@
                                          (uidisplay-charges d2) (uidisplay-frames d2) (uidisplay-pending-cfg d2)
                                          (uidisplay-acked d2) (uidisplay-rates d2))))))))))
 
+  ;; Rebuild surface s with a new stacking index only, preserving its geom_ep untouched.
+  (def- with-stack-only ((s Surface) (stk i64)) -> Surface
+    (make-surface (surface-surface-id s) (surface-surf-epoch s) (surface-owner-dom s) (surface-owner-gen s)
+                  (surface-display-epoch s) (surface-kind s) (surface-layer s) (surface-parent-id s)
+                  (surface-x s) (surface-y s) (surface-w s) (surface-h s) (surface-geom-ep s) (surface-content-ep s)
+                  stk (surface-configure-seq s) (surface-acked-seq s) (surface-last-frame-seq s)
+                  (surface-reserved-rects s) (surface-mapped s) (surface-minimized s)
+                  (surface-tile-stable-since-us s) (surface-content-stamp s)))
+
+  ;; Collect root windows in ordered ids on layer with stack-index > min-stk, excluding sid and above-sid.
+  (def- higher-windows ((m (map i64 Surface)) (ids (list i64)) (layer i64) (min-stk i64) (sid i64) (above-sid i64)
+                        (acc (list i64))) -> (list i64)
+    (if (null ids)
+      (reverse acc)
+      (let* ((id (car ids)) (s (get m id)))
+        (higher-windows m (cdr ids) layer min-stk sid above-sid
+                        (if (and (not (fx= id sid)) (not (fx= id above-sid))
+                                 (fx= (surface-kind s) (ui/KIND-WINDOW)) (fx= (surface-layer s) layer)
+                                 (fx> (surface-stack-index s) min-stk))
+                          (cons id acc)
+                          acc)))))
+
+  ;; Reassign consecutive stack indices starting at k to higher windows without bumping their geom_ep.
+  (def- restack-higher-loop ((d UiDisplay) (hs (list i64)) (k i64)) -> UiDisplay
+    (if (null hs)
+      d
+      (let ((s (get (uidisplay-surfaces d) (car hs))))
+        (restack-higher-loop (put-surface d (with-stack-only s k)) (cdr hs) (fx+ k 1)))))
+
   ;; Place WINDOW sid directly below WINDOW above-sid WITHOUT bumping above-sid's geom_ep (Section 9.2 launch
-  ;; fallback): assigns sid a stacking index strictly below above-sid and above every other lower window by
-  ;; shifting above-sid's stack-index only (keeping above-sid's geom_ep untouched) and bumping sid's subtree.
+  ;; fallback) while preserving every window above above-sid in its exact relative z-order.
   (def os-display-restack-below ((d UiDisplay) (sid i64) (above-sid i64)) -> (res/Result UiDisplay str)
     (let ((sr (os-display-surface d sid)) (ar (os-display-surface d above-sid)))
       (cond
@@ -515,25 +548,22 @@
              (not (fx= (surface-kind (res/ok-val ar)) (ui/KIND-WINDOW))))
          (res/Err (err "ERR_ARG" "only windows restack")))
         ((fx= sid above-sid) (res/Ok d))
-        ((fx>= (fx+ (uidisplay-next-stack d) 1) (ui/UI-MAX-ID)) (res/Err (err "ERR_LIMIT" "stack index exhausted")))
         (t (let* ((s (res/ok-val sr)) (a (res/ok-val ar)) (k (uidisplay-next-stack d))
-                  (a-same-ep (make-surface (surface-surface-id a) (surface-surf-epoch a) (surface-owner-dom a)
-                                           (surface-owner-gen a) (surface-display-epoch a) (surface-kind a)
-                                           (surface-layer a) (surface-parent-id a) (surface-x a) (surface-y a)
-                                           (surface-w a) (surface-h a) (surface-geom-ep a) (surface-content-ep a)
-                                           (fx+ k 1) (surface-configure-seq a) (surface-acked-seq a)
-                                           (surface-last-frame-seq a) (surface-reserved-rects a) (surface-mapped a)
-                                           (surface-minimized a) (surface-tile-stable-since-us a)
-                                           (surface-content-stamp a)))
-                  (d1 (put-surface d (with-geom s (surface-x s) (surface-y s) (surface-w s) (surface-h s) k
-                                                (surface-mapped s) (surface-minimized s) (surface-reserved-rects s))))
-                  (d2 (put-surface d1 a-same-ep))
-                  (d3 (bump-descendants d2 (os-display-children d2 sid) 0)))
-             (res/Ok (make-uidisplay (uidisplay-screen-w d3) (uidisplay-screen-h d3) (uidisplay-strip-h d3)
-                                     (uidisplay-display-epoch d3) (uidisplay-next-surface d3) (fx+ k 2)
-                                     (uidisplay-surfaces d3) (uidisplay-dead-epochs d3) (uidisplay-dom-counts d3)
-                                     (uidisplay-charges d3) (uidisplay-frames d3) (uidisplay-pending-cfg d3)
-                                     (uidisplay-acked d3) (uidisplay-rates d3))))))))
+                  (higher (higher-windows (uidisplay-surfaces d) (os-display-stack-order d)
+                                          (surface-layer a) (surface-stack-index a) sid above-sid nil))
+                  (need (fx+ 2 (len higher))))
+             (if (fx>= (fx+ k (fx- need 1)) (ui/UI-MAX-ID))
+               (res/Err (err "ERR_LIMIT" "stack index exhausted"))
+               (let* ((d1 (put-surface d (with-geom s (surface-x s) (surface-y s) (surface-w s) (surface-h s) k
+                                                    (surface-mapped s) (surface-minimized s) (surface-reserved-rects s))))
+                      (d2 (put-surface d1 (with-stack-only a (fx+ k 1))))
+                      (d3 (restack-higher-loop d2 higher (fx+ k 2)))
+                      (d4 (bump-descendants d3 (os-display-children d3 sid) 0)))
+                 (res/Ok (make-uidisplay (uidisplay-screen-w d4) (uidisplay-screen-h d4) (uidisplay-strip-h d4)
+                                         (uidisplay-display-epoch d4) (uidisplay-next-surface d4) (fx+ k need)
+                                         (uidisplay-surfaces d4) (uidisplay-dead-epochs d4) (uidisplay-dom-counts d4)
+                                         (uidisplay-charges d4) (uidisplay-frames d4) (uidisplay-pending-cfg d4)
+                                         (uidisplay-acked d4) (uidisplay-rates d4))))))))))
 
   ;; Minimize (m = t) or restore (m = nil) WINDOW sid; recursively bumps descendant geom_ep (Section 5.2).
   (def os-display-set-minimized ((d UiDisplay) (sid i64) (m bool)) -> (res/Result UiDisplay str)
@@ -1090,13 +1120,15 @@
        (uipaint-surface-id (car ps)))
       (t (owner-loop (cdr ps) x y skip-sid))))
 
-  ;; Tiles per screen row.
+  ;; Tiles per screen row (at least 1 so tile indexing never divides by zero on malformed scenes).
   (def- tiles-across ((sc UiScene)) -> i64
-    (fx/ (fx+ (uiscene-screen-w sc) 63) 64))
+    (max-i 1 (fx/ (fx+ (max-i 0 (uiscene-screen-w sc)) 63) 64)))
 
   ;; Number of exposure tiles covering the screen.
   (def os-display-tile-count ((sc UiScene)) -> i64
-    (fx* (tiles-across sc) (fx/ (fx+ (uiscene-screen-h sc) 63) 64)))
+    (if (or (fx<= (uiscene-screen-w sc) 0) (fx<= (uiscene-screen-h sc) 0))
+      0
+      (fx* (tiles-across sc) (fx/ (fx+ (uiscene-screen-h sc) 63) 64))))
 
   ;; The exposure tile containing pixel (x, y).
   (def os-display-tile-of ((sc UiScene) (x i64) (y i64)) -> i64
@@ -1181,14 +1213,17 @@
   (def- ekey ((sid i64) (k i64)) -> str
     (cat (str sid) ":" (str k)))
 
-  ;; Full Section 5.2/5.3 exposure update: re-arms every tile on secure-mode exit (pv-sup && not nw-sup),
-  ;; distinguishes placeholder <-> content transitions in tile signatures, scopes exemptions to changes caused
-  ;; strictly by the exempt surface itself (verifying the rest of the scene in tile k did not change), and
-  ;; drops all clocks in tiles with > UI-TILE-OWNERS surfaces.
+  ;; Full Section 5.2/5.3 exposure update: re-arms every tile on secure-mode exit (pv-sup && not nw-sup) or
+  ;; screen-geometry/strip-height change, distinguishes placeholder <-> content transitions in tile signatures,
+  ;; scopes exemptions to changes caused strictly by the exempt surface itself (verifying the rest of the scene
+  ;; in tile k did not change), and drops all clocks in tiles with > UI-TILE-OWNERS surfaces.
   (def os-display-expose-ex ((pv UiScene) (pv-ph (list i64)) (pv-sup bool) (nw UiScene) (nw-ph (list i64))
                              (nw-sup bool) (ex (map str i64)) (now-us i64) (exempt (list i64))) -> (map str i64)
-    (let ((sec-exit (and pv-sup (not nw-sup))))
-      (expose-tiles pv pv-ph nw nw-ph sec-exit ex now-us exempt 0 (os-display-tile-count nw) (map))))
+    (let ((rearm-all (or (and pv-sup (not nw-sup))
+                         (not (fx= (uiscene-screen-w pv) (uiscene-screen-w nw)))
+                         (not (fx= (uiscene-screen-h pv) (uiscene-screen-h nw)))
+                         (not (fx= (uiscene-strip-h pv) (uiscene-strip-h nw))))))
+      (expose-tiles pv pv-ph nw nw-ph rearm-all ex now-us exempt 0 (os-display-tile-count nw) (map))))
 
   ;; Convenience exposure update with no placeholders and no secure-mode transition.
   (def os-display-expose ((pv UiScene) (nw UiScene) (ex (map str i64)) (now-us i64) (exempt (list i64)))

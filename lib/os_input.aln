@@ -292,12 +292,17 @@
     (let ((sn (disp/os-display-ring-at ring t-us)))
       (if (or (null sn) (fx= (disp/uisnapshot-presented-us sn) t-us)) nil sn)))
 
+  ;; True when event kind k is a routable pointer or wheel event.
+  (def- ptr-event-kind-p ((k i64)) -> bool
+    (or (fx= k (EV-PTR-MOVE)) (fx= k (EV-PTR-DOWN)) (fx= k (EV-PTR-UP)) (fx= k (EV-WHEEL))))
+
   ;; Route pointer event ev against one specific presented snapshot sn (shared by ordinary routing and EV-R
   ;; draw-cut ambiguity comparison). Grab liveness checks the placeholder chain from the press-point hit surface
   ;; (grab-hit-sid) to grab-sid, never the moving cursor's current surface (Section 6.2).
   (def- route-against-snap ((sn disp/UiSnapshot) (live UiLiveInput) (gr (? UiGrab)) (ev UiEvent)
                             (dev-auth i64) (live-secure bool) (live-view-ep i64)) -> UiRoute
-    (if (not (fx= (disp/uisnapshot-view-epoch sn) live-view-ep))
+    (if (or (not (ptr-event-kind-p (uievent-kind ev)))
+            (not (fx= (disp/uisnapshot-view-epoch sn) live-view-ep)))
       (make-uiroute 0 0 0 0 0 0)
       (let* ((sc (disp/uisnapshot-scene sn)) (x (uievent-x ev)) (y (uievent-y ev))
              (k (uievent-kind ev)) (c (os-input-class-bit k))
@@ -342,8 +347,8 @@
 
   ;; EV-R pointer router (Section 5.4, 6.1): drops pointer events while a rejected draw remains on the canvas
   ;; (drawn-rejected = t), and for events in the draw-to-report ambiguity interval (t_us >= draw_t_us while a
-  ;; drawn scene exists), drops the event unless the previous presented snapshot and the drawn scene give the
-  ;; exact same complete routing decision (route, target, local coords, decor-sid and hit-sid).
+  ;; drawn scene exists), conservatively evaluates the drawn scene against live-secure and resolved placeholders
+  ;; and drops the event unless both snapshots give the exact same complete routing decision.
   (def os-input-route-pointer-evr ((ing UiIngress) (ring disp/UiSceneRing) (live UiLiveInput) (gr (? UiGrab))
                                    (ev UiEvent) (dev-auth i64) (live-secure bool) (live-view-ep i64)) -> UiRoute
     (let ((sn (snap-strict-before ring (uievent-t-us ev))))
@@ -352,15 +357,18 @@
         (t (let ((r-prev (route-against-snap sn live gr ev dev-auth live-secure live-view-ep))
                  (dsc (uiingress-drawn-scene ing)) (dt (uiingress-draw-t-us ing)))
              (if (and (fx> dt 0) (fx>= (uievent-t-us ev) dt) (not (null dsc)))
-               (let* ((ex-d (disp/os-display-expose (disp/uisnapshot-scene sn) dsc (disp/uisnapshot-exposure sn) dt nil))
+               (let* ((phs (disp/uisnapshot-placeholders sn))
+                      (sup (disp/uisnapshot-suppressed sn))
+                      (ex-d (disp/os-display-expose-ex (disp/uisnapshot-scene sn) phs sup dsc nil live-secure
+                                                       (disp/uisnapshot-exposure sn) dt nil))
                       (sn-d (disp/make-uisnapshot (next-id (disp/uisnapshot-evidence-id sn)) dt
                                                   (disp/uisnapshot-ingress-seq sn)
                                                   (disp/uisnapshot-presented-input-seq sn)
                                                   (disp/uisnapshot-view-epoch sn) (disp/uisnapshot-evidence-class sn)
                                                   (disp/uisnapshot-frame-seq sn) (disp/uisnapshot-focus-epoch sn)
                                                   dsc ex-d (disp/uisnapshot-input-bindings sn)
-                                                  (disp/uisnapshot-indicators sn) (disp/uisnapshot-suppressed sn)
-                                                  (disp/uisnapshot-strip sn) (disp/uisnapshot-placeholders sn)))
+                                                  (disp/uisnapshot-indicators sn) live-secure
+                                                  (disp/uisnapshot-strip sn) nil))
                       (r-draw (route-against-snap sn-d live gr ev dev-auth live-secure live-view-ep)))
                  (if (equal r-prev r-draw) r-prev (make-uiroute 0 0 0 0 0 0)))
                r-prev))))))
@@ -568,7 +576,8 @@
            (sn (snap-strict-before ring (uievent-t-us ev)))
            (has-down (has (uikeys-down keys) (uievent-key ev)))
            (bound (if (and (fx= k (EV-KEY-UP)) has-down) (get (uikeys-down keys) (uievent-key ev)) 0))
-           (drop-kind (or (fx= k (EV-TEXT)) (and (fx= k (EV-KEY-UP)) (fx= bound 0))))
+           (drop-kind (or (and (not (fx= k (EV-KEY-DOWN))) (not (fx= k (EV-KEY-UP))))
+                          (and (fx= k (EV-KEY-UP)) (fx= bound 0))))
            (tg
              (cond
                (drop-kind 0)
@@ -753,7 +762,8 @@
   (def os-input-ingress-submit-draw ((ing UiIngress) (sub i64) (draw-t-us i64) (drawn-sc (? disp/UiScene)))
     -> (res/Result UiIngress str)
     (cond
-      ((not (ui/os-ui-valid-id-p sub)) (res/Err "ERR_ARG: invalid submission id"))
+      ((or (not (ui/os-ui-valid-id-p sub)) (not (ui/os-ui-valid-ts-p draw-t-us)))
+       (res/Err "ERR_ARG: invalid submission id or draw timestamp"))
       ((not (fx= (uiingress-pending ing) 0)) (res/Err "ERR_STATE: a sealed submission is already unreported"))
       (t (res/Ok (make-uiingress (uiingress-next-seq ing) (uiingress-held ing) sub draw-t-us drawn-sc
                                  (uiingress-drawn-rejected ing))))))
@@ -832,8 +842,9 @@
                                (page-visible bool) (sid i64) (tgt-owner i64) (requester i64)
                                (req-has-focus bool) (gesture-ok bool) (gesture-latest bool) (grant-ok bool)) -> bool
     (let* ((sn (disp/os-display-ring-latest ring))
+           (eff-sec (or secure-mode (and (not (null sn)) (disp/uisnapshot-suppressed sn))))
            (vis (and (not (null sn)) (disp/os-display-focus-visible-p (disp/uisnapshot-scene sn) sid page-visible))))
-      (ui/os-ui-focus-allowed-core origin (flag secure-mode) (flag tgt-live) (flag vis) tgt-owner requester
+      (ui/os-ui-focus-allowed-core origin (flag eff-sec) (flag tgt-live) (flag vis) tgt-owner requester
                                    (flag req-has-focus) (flag gesture-ok) (flag gesture-latest) (flag grant-ok))))
 
   ;; ---------------------------------------------------------------------------
@@ -876,7 +887,14 @@
                   (max-i (uiquiet-last-key-us q) t-us) (max-i (uiquiet-last-contact-us q) t-us)
                   (max-i (uiquiet-last-loss-us q) t-us) (next-id (uiquiet-contact-seq q)) nil))
 
-  ;; Update quiet clocks with raw event ev (unauthorized devices leave it untouched; button out of 0..5 ignored).
+  ;; Remove all button contacts (0..5) for pointer pid from contacts-held map m.
+  (def- clear-pointer-contacts ((m (map i64 i64)) (pid i64) (btn i64)) -> (map i64 i64)
+    (if (fx> btn 5)
+      m
+      (clear-pointer-contacts (del m (contact-key pid btn)) pid (fx+ btn 1))))
+
+  ;; Update quiet clocks with raw event ev (unauthorized devices leave it untouched; PTR-CANCEL/PTR-RETIRE retire
+  ;; all held buttons of ev.pointer-id regardless of ev.button; PTR-DOWN/PTR-UP require button in 0..5).
   (def os-input-quiet-observe ((q UiQuiet) (ev UiEvent) (dev-auth i64)) -> UiQuiet
     (if (fx= dev-auth 0)
       q
@@ -899,11 +917,16 @@
              (make-uiquiet (uiquiet-keys-held q) (put (uiquiet-contacts-held q) ck t-us)
                            (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
                            (uiquiet-last-loss-us q) (next-id cseq) (uiquiet-unknown q))))
-          ((and (or (fx= k (EV-PTR-UP)) (fx= k (EV-PTR-CANCEL)) (fx= k (EV-PTR-RETIRE))) (valid-btn-p btn))
+          ((and (fx= k (EV-PTR-UP)) (valid-btn-p btn))
            (let ((ck (contact-key (uievent-pointer-id ev) btn)))
              (make-uiquiet (uiquiet-keys-held q) (del (uiquiet-contacts-held q) ck)
                            (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
                            (uiquiet-last-loss-us q) (next-id cseq) (uiquiet-unknown q))))
+          ((or (fx= k (EV-PTR-CANCEL)) (fx= k (EV-PTR-RETIRE)))
+           (make-uiquiet (uiquiet-keys-held q)
+                         (clear-pointer-contacts (uiquiet-contacts-held q) (uievent-pointer-id ev) 0)
+                         (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
+                         (uiquiet-last-loss-us q) (next-id cseq) (uiquiet-unknown q)))
           (t q)))))
 
   ;; True when quiet timestamp ts is strictly clear of the quiet window [t - delay, t] (exact boundary ties count
@@ -1020,7 +1043,8 @@
                          (has (uiliveinput-in-masks live) sid)
                          (fx= (fxand (get (uiliveinput-in-masks live) sid) (caps/IN-TEXT)) (caps/IN-TEXT))))
            (lbl (os-input-label-ok-view-p ring f keys ev nil live-view-ep)))
-      (if (and (fx> episode-id 0) (fx= dev-auth 1) (not (uikeys-unknown keys)) (not sec) shown live-ok lbl
+      (if (and (fx= (uievent-kind ev) (EV-COMP-START))
+               (fx> episode-id 0) (fx= dev-auth 1) (not (uikeys-unknown keys)) (not sec) shown live-ok lbl
                (fx>= lag 0) (fx<= lag (fx* 1000 (ui/UI-MAX-INPUT-LAG-MS))))
         (make-uiime t episode-id (uifocus-dom f) (uifocus-gen f) sid (uifocus-epoch f) display-epoch)
         (os-input-ime-none))))
@@ -1120,9 +1144,12 @@
                                       (secure-mode bool) (tgt-live bool) (page-visible bool) (now-us i64))
     -> UiGrantOutcome
     (let* ((sn (disp/os-display-ring-latest ring))
-           (sc-owner (if (and (not (null sn)) (has (disp/uiscene-surfaces (disp/uisnapshot-scene sn)) sid))
-                       (vec-ref (get (disp/uiscene-surfaces (disp/uisnapshot-scene sn)) sid) 1)
-                       0))
+           (sc-owner (if (null sn)
+                       0
+                       (let ((ss (disp/uiscene-surfaces (disp/uisnapshot-scene sn))))
+                         (if (and (has ss sid) (fx= (vec-ref (get ss sid) 6) (ui/KIND-WINDOW)))
+                           (vec-ref (get ss sid) 1)
+                           0))))
            (ttl-us (fx* 1000 (UI-LAUNCH-GRANT-MS)))
            (grant-ok (and (not (uilaunchgrant-consumed gr))
                           (fx= (uilaunchgrant-boot-id gr) live-boot)
