@@ -50,9 +50,16 @@ static i64 fs_rpc(u64 page_va, uint16_t op, u16 plen, u64 op_id, u64 *out_page, 
     }
 }
 
-i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
+static int ident_has_dom(const struct dom_ident_out *id, u32 target_dom_id) {
+    for (u32 i = 0; i < id->dep_count && i < 4; ++i)
+        if (id->deps[i].dep_dom_id == target_dom_id) return 1;
+    return 0;
+}
+
+i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
     (void)dom_id;
-    (void)aosu1_svn;
+    int multi_caller = (mode == 1ull);
+    int wave2_mode = (mode == 2ull);
     if (sys2(SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) return 1;
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
 
@@ -73,7 +80,17 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
         if (ph < 0) return 5;
     }
 
-    /* 3. Advance FloorPort once critical services (blk_drv + files) transition g_health_state -> HEALTH_LIVE.
+    if (wave2_mode) {
+        t0 = (u64)sys0(SYS_CLOCK_NS);
+        i64 dh = AOS_ESTALE;
+        while (dh == AOS_ESTALE && (u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
+            dh = sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_DISPLAY);
+            if (dh == AOS_ESTALE) (void)sys0(SYS_YIELD);
+        }
+        if (dh < 0) return 5;
+    }
+
+    /* 3. Advance FloorPort once critical services transition g_health_state -> HEALTH_LIVE.
      * On cold reboot (aosu1_svn == cur_floor), confirm ADVANCE returns (AOS_EPERM, OUTCOME_CLEAN_NONE) with zero overshoot. */
     u64 outcome = 0;
     i64 cur_fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_READ, &outcome);
@@ -103,6 +120,25 @@ i64 user_main(u64 dom_id, u64 multi_caller, u64 aosu1_svn) {
         if (adv != AOS_EPERM || outcome != OUTCOME_CLEAN_NONE) return 15;
         fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_READ, &outcome);
         if (fl != (i64)aosu1_svn || outcome != OUTCOME_CLEAN_NONE) return 16;
+    }
+
+    if (wave2_mode) {
+        /* 4. Spawn alien-pic (6) once files (3) & display (14) are ready, then wait for alien-pic completion. */
+        t0 = (u64)sys0(SYS_CLOCK_NS);
+        i64 ah = AOS_ESTALE;
+        while (ah == AOS_ESTALE && (u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
+            ah = sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_ALIEN_PIC);
+            if (ah == AOS_ESTALE) (void)sys0(SYS_YIELD);
+        }
+        if (ah < 0) return 20;
+
+        struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
+        t0 = (u64)sys0(SYS_CLOCK_NS);
+        while ((u64)sys0(SYS_CLOCK_NS) - t0 < 10000000000ull) {
+            if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && !ident_has_dom(id, DOM_ALIEN_PIC)) return 0;
+            (void)sys0(SYS_YIELD);
+        }
+        return 21;
     }
 
     /* 4. Check Space 3 "boot.log": create on fresh boot, MUST already exist on cold reboot (hard fail if ENOENT). */

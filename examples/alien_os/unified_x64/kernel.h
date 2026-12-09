@@ -75,6 +75,10 @@ extern i64 cap_aosb1_leaf(const void *chunk, i64 clen, void *out, i64 out_len, v
 extern i64 cap_aosb1_node(const void *children, i64 clen, void *out, i64 out_len, void *scratch, i64 scratch_len);
 extern i64 cap_ba_release_admit(const void *args, i64 args_len);
 extern i64 cap_egress_allowed(const void *args, i64 args_len);
+extern i64 cap_ui_commit_allowed(const void *args, i64 args_len);
+extern i64 cap_ui_consent_admit(const void *args, i64 args_len);
+extern i64 cap_ui_activation_ok(const void *args, i64 args_len);
+extern i64 capstone_consent_mint_admit(const void *args, i64 args_len);
 extern i64 ipc_ring_push32(void *ring, i64 ring_len, const void *desc_in, i64 desc_len);
 extern i64 ipc_take32(void *ring, i64 ring_len, void *out, i64 out_len);
 extern i64 ipc_retire32(void *ring, i64 ring_len, i64 src_dom_id, i64 src_dom_gen);
@@ -127,6 +131,8 @@ struct dom {
     u32 dom_id, role_kind, untrusted, ipc_closed, ipc_in_flight, ring_reserved, svc_ready, quarantined;
     u64 dom_gen, ready_ver, active_syscalls;
     u32 dom_hwm, dom_fhwm, dom_sinks_ceil;
+    int inp_wait;
+    u64 inp_deadline_ns;
     u8 ring32[528];
     u64 move_pa[16];
     u8 move_slot_state[16];
@@ -242,6 +248,14 @@ int capstone_dma_quarantined(void);
 int capstone_blk_saw_needs_reset(void);
 int capstone_blk_saw_cfg_irq(void);
 void capstone_blk_clear_owner(unsigned d);
+int capstone_gpu_boot_init(void);
+void capstone_inp_boot_init(void);
+i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va, u64 timeout_ms);
+i64 capstone_gpu_emergency_takeover(u64 timeout_ms);
+int capstone_display_quarantined(void);
+int capstone_inp_try_pop(void *out32);
+int capstone_inp_arm_wait(unsigned d, void *out32);
+void capstone_inp_clear_waiter(unsigned d);
 
 /* ---- kcapstone.c ---- */
 _Noreturn void capstone_boot_stage1(void);
@@ -249,6 +263,7 @@ void capstone_timer_tick(void);
 void capstone_cut1_fault(u64 *f, unsigned c, u64 vec);
 int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f);
 int capstone_reaper_step(void);
+void capstone_inp_wake_slot(unsigned slot);
 
 /* ---- kshell.c ---- */
 _Noreturn void shell_loop(void);
