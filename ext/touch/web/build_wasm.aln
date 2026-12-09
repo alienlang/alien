@@ -357,7 +357,7 @@
          "finish_turn" "034e5b55531565b2b2059eae09e1496a55d075ca360979168b101d723e778e72"
          "lay_assign_h" "55908c5a97c3975f4093264d93095aa3a5c906f0eea2715a8794a6bf43b224b1"
          "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-         "lay_fill" "89b3941fd30aa15edeaf9caad00883108f26018cc5ada9d19d8985c5a4c91258"
+         "lay_fill" "b37002ea8a81b347ddcefd49824f597f06216baa82b98fe5f5414e58d7cfd01d"
          "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
          "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
          "mig_synth_default" "3ceb9a302b094656dc9b5c54d174c96a6534782864297253c908e5efe94371aa"
@@ -370,7 +370,7 @@
          "finish_turn" "0d982b0f8aad8eed92ed284bc3dfe26ffcf8710dca5ea35f1bc40ef609285825"
          "lay_assign_h" "6bf50af2368f51b3bec6f61e2c0235fe25338df3df7c9789cbd115048357d562"
          "lay_assign_w" "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-         "lay_fill" "c98b8176620145eac61eaa12714241399c81b96a9ff436f5149197b271d7a90a"
+         "lay_fill" "2d74ea84383bde2e0d63ed1dd3c19bbb8b37f5bacc01dacf82695f7b99c0542c"
          "lay_round1_iw" "450a54ee4b152dfaf1c35c0c5017c757ce830389ab5cf571383d94d115e155fb"
          "lay_round2_ih" "3fa5ae023d4608df2b0bc31ac09eb27ba02a63229cfd318a9c24a81aed52ce93"
          "rec_match_children" "2c0ce24f0f013a5fac46c4d35faf356e903bde561f073c3a902ad3e57ab7c2c2"
@@ -423,7 +423,7 @@
 ;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "aceba7e25d5bdbe5690c02491f9c91fc945254d848419d7e5b91549de54dcec1")
+  (list (tuple "am_layout.c" "ffeee75b111382992de1304ec7300f51b3c9b92b25291fcb371ab7dc7002ca95")
         (tuple "am_reconcile.c" "4eea2976c64a275083e8e956783d49ff932a63f4fc39ea7fd70f76b3330e7f78")
         (tuple "am_vm.c" "115e566369eb70abf76ee2bb7a9301762e685a79fa156830c06ad39e109a7574")
         (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")

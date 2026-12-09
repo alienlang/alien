@@ -488,12 +488,18 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **105** Lean 4 proof files prove **7,801 public / 9,250 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **107** Lean 4 proof files prove **7,846 public / 9,326 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, interlock & audio:** `make verify-os`, `make verify-os-extract`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`
+- **OS, interlock & audio:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`
+- **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
+  - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
+  - **Files:** 2
+  - **Public Theorems:** 45
+  - **Total Theorems:** 76
+  - **Make Target / Notes:** `make verify-os-unified-extract` (also run by `make verify`; 0-drift extraction from `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input}.aln` + 45 `#print axioms`-audited theorems; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md))
 
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)

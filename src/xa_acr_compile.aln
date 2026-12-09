@@ -689,8 +689,8 @@
         (portable (ret -1))))
    ))
 
-;; Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
-(def- xa-acr-lib-free-routines ()
+;; Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
+(def- xa-acr-lib-free-reactor-routines ()
   '(
     ;; Close the epoll/kqueue and eventfd of n 128-byte shards at base and unmap each deadline heap (+96, cap +112).
     (routine "rt_acr_lib_free_shards" ((base i64) (n i64)) -> ()
@@ -710,8 +710,8 @@
         (ret)))
 
     ;; Release the reactor once its threads are joined: fallback and worker-integrated shards, the per-fd state
-    ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln) and the TCP handle table
-    ;; (closing every socket still published there) and every cached io_uring staging slab, then clear their globals.
+    ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln), the hazard-pin page,
+    ;; the TCP handle table (closing every live socket), and cached io_uring staging slabs, then clear their globals.
     (routine "rt_acr_lib_free_reactor" () -> ()
       (attrs noguard no-tc)
       (let ((sbase i64 (load i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0))
@@ -720,6 +720,7 @@
             (fst i64 (load i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0))
             (tbl i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
             (rbufs i64 (load i64 (i64->ptr (sym-addr "acr_tcp_rbufs")) 0))
+            (pins i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0))
             (i i64 0))
         (call-void "rt_acr_lib_free_shards" sbase (load i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0))
         (if (!= sbase 0) (call-void "rt_pal_munmap_raw" sbase 4096))
@@ -727,6 +728,7 @@
         (if (!= shs 0) (call-void "rt_pal_munmap_raw" shs (and (+ (shl nsh 7) 4095) -4096)))
         (if (!= fst 0) (call-void "rt_pal_munmap_raw" fst 4194304))
         (if (!= rbufs 0) (call-void "rt_pal_munmap_raw" rbufs 12451840))
+        (if (!= pins 0) (call-void "rt_pal_munmap_raw" pins 4096))
         (let ((ub i64 (sym-addr "acr_udp_batch_cache"))
               (us i64 0))
           (while (< us 4)
@@ -736,7 +738,7 @@
         (if (!= tbl 0)
           (progn
             (while (< i 4096)
-              ;; Slot +8 packs fd + 1 (bits 0..16), CLOSING (bit 17) and the reference count (bits 20..).
+              ;; Slot +8 packs fd + 1 (bits 0..16), CLOSING (bit 17), PINNED_EVER (bit 18), refs (20..51), bc (52..54).
               (let* ((slot i64 (+ tbl (shl i 6)))
                      (fd1 i64 (and (load i64 (i64->ptr slot) 8) 131071)))
                 (call-void "rt_acr_upb_spill_drop" slot)
@@ -753,6 +755,8 @@
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_rbufs")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_dio_inited")) 0 0)
@@ -760,6 +764,11 @@
         (store-rel i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_dio_fast_nworkers")) 0 0)
         (ret)))
+   ))
+
+;; Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+(def- xa-acr-lib-free-sched-routines ()
+  '(
 
     ;; Store 0 into n consecutive 8-byte globals starting at addr.
     (routine "rt_acr_lib_zero_words" ((addr i64) (n i64)) -> ()
@@ -1015,8 +1024,9 @@
 (def xa-acr-lib-forms ()
   (xa-append-fast (xa-acr-lib-thread-routines)
     (xa-append-fast (xa-acr-lib-stop-routines)
-      (xa-append-fast (xa-acr-lib-free-routines)
-        (xa-append-fast (xa-acr-lib-gate-routines) (xa-acr-lib-shutdown-routines))))))
+      (xa-append-fast (xa-acr-lib-free-reactor-routines)
+        (xa-append-fast (xa-acr-lib-free-sched-routines)
+          (xa-append-fast (xa-acr-lib-gate-routines) (xa-acr-lib-shutdown-routines)))))))
 
 ;; Return the exact signature allowlist matching xa-acr-lib-forms.
 (def xa-acr-lib-expected-sigs ()

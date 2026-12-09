@@ -747,7 +747,7 @@
           (vec "docs/ALIEN-OS-API.md" inventory)
           (vec "examples/alien_os/README.md" headline)
           (vec "examples/alien_os/README.md" inventory)
-          (vec "docs/cli-and-tooling.md" (cat m " modules, " p " public / " tot " total theorems"))
+          (vec "docs/cli-and-tooling.md" (cat m " modules, **" p " public / " tot " total** theorems"))
           (vec "docs/verification-and-security.md"
             (cat "  - **Files:** " m "\n  - **Public Theorems:** " p "\n  - **Total Theorems:** " tot "\n  - **Make Target / Notes:** `make verify-os`"))
           (vec "README.md" (cat "<strong>" p "</strong> public Lean proofs"))
@@ -1097,7 +1097,7 @@
 (def- pre-kvm-elf-anchors () -> (list (vec str))
   (let ((k4 "bench/alien_os/density/kvm_host.c") (abi "bench/alien_os/density/kvm_abi.h")
         (boot "examples/alien_os/boot_x64/kvm_boot_elf.h"))
-    (list (vec k4 "const bool elf_ok = opts->kernel_path ? k4_elf_load_file(opts->kernel_path, &g->img, &elf_err) : k4_elf_load_embedded(&g->img, &elf_err); if (!elf_ok) { fprintf(stderr, \"kvm_host: cannot load ELF64 guest kernel: %s\\n\", elf_err ? elf_err : \"invalid ELF64 image\"); guest_close(g); exit(EXIT_FAILURE); } g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC);")
+    (list (vec k4 "const bool elf_ok = opts->kernel_path ? k4_elf_load_file(opts->kernel_path, &g->img, &elf_err) : k4_elf_load_embedded(&g->img, &elf_err); if (!elf_ok) { fprintf(stderr, \"kvm_host: cannot load ELF64 guest kernel: %s\\n\", elf_err ? elf_err : \"invalid ELF64 image\"); guest_close(g); exit(EXIT_FAILURE); } g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);")
           (vec k4 "if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset)")
           (vec k4 "if (ph.p_type != PT_LOAD) continue; if (ph.p_filesz > ph.p_memsz)")
           (vec k4 "if ((ph.p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) != 0u)")

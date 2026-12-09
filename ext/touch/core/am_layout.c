@@ -523,6 +523,7 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
     n->req_jump_seq = vn->scroll_jump_seq;
 
     /* props: single-pass filter + cached string provenance (0 stack array in recursive lay_fill) */
+    if (vn->prop_count > 64U) return AM_ERR_INVALID;
     uint32_t kept = 0;
     uint64_t keep_mask = 0;
     bool has_text = false;
