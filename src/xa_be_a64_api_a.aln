@@ -488,7 +488,8 @@
         (t (xa-be-a64-rcs-mask-sr (cdr xs) off-m (cons ins acc)))))))
 
 ;; Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits).
-(def xa-be-a64-rcs-split-blks (xs bid cur-rev cur-nonlbl seen-clr buse bdef cs-mask call-use-m lbl-m acc)
+;; When `raw-mv-p` is true, `(ret)` keeps `x1..x7` live even after `(str-x 31 28 224)`.
+(def xa-be-a64-rcs-split-blks-ex (xs bid cur-rev cur-nonlbl seen-clr buse bdef cs-mask call-use-m raw-mv-p lbl-m acc)
   (if (null xs)
     (let ((acc1 (if (null cur-rev)
                   acc
@@ -502,31 +503,31 @@
          (let ((l (nth 1 ins)))
            (if cur-nonlbl
              (let ((nbid (fx+ bid 1)))
-               (xa-be-a64-rcs-split-blks r1 nbid (list ins) nil nil 0 0 cs-mask call-use-m
+               (xa-be-a64-rcs-split-blks-ex r1 nbid (list ins) nil nil 0 0 cs-mask call-use-m raw-mv-p
                  (put lbl-m l nbid) (cons (list bid cur-rev buse bdef nil 0 t) acc)))
-             (xa-be-a64-rcs-split-blks r1 bid (cons ins cur-rev) nil seen-clr buse bdef cs-mask call-use-m
+             (xa-be-a64-rcs-split-blks-ex r1 bid (cons ins cur-rev) nil seen-clr buse bdef cs-mask call-use-m raw-mv-p
                (put lbl-m l bid) acc))))
         ((b b-far)
-         (xa-be-a64-rcs-split-blks r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m lbl-m
+         (xa-be-a64-rcs-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m raw-mv-p lbl-m
            (cons (list bid (cons ins cur-rev) buse bdef (list (nth 1 ins)) 0 nil) acc)))
         ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far)
          (let* ((ud (xa-be-a64-peep-live-ud ins 469766143 469762049 call-use-m))
                 (buse1 (fxor buse (fxand (fxand ud 536870911) (fxxor 536870911 bdef))))
                 (tgt (if (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
                        (nth 3 ins) (nth 2 ins))))
-           (xa-be-a64-rcs-split-blks r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m lbl-m
+           (xa-be-a64-rcs-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m raw-mv-p lbl-m
              (cons (list bid (cons ins cur-rev) buse1 bdef (list tgt) 0 t) acc))))
         (ret
-         (let ((ex (fxand (if seen-clr 536346625 536346879) (fxxor 536870911 cs-mask))))
-           (xa-be-a64-rcs-split-blks r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m lbl-m
+         (let ((ex (fxand (if (and seen-clr (not raw-mv-p)) 536346625 536346879) (fxxor 536870911 cs-mask))))
+           (xa-be-a64-rcs-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m raw-mv-p lbl-m
              (cons (list bid (cons ins cur-rev) buse bdef nil ex nil) acc))))
         (brk
-         (xa-be-a64-rcs-split-blks r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m lbl-m
+         (xa-be-a64-rcs-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m raw-mv-p lbl-m
            (cons (list bid (cons ins cur-rev) buse bdef nil 0 nil) acc)))
         (br
          (let* ((u (xa-be-a64-peep-gbit (nth 1 ins)))
                 (buse1 (fxor buse (fxand u (fxxor 536870911 bdef)))))
-           (xa-be-a64-rcs-split-blks r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m lbl-m
+           (xa-be-a64-rcs-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 cs-mask call-use-m raw-mv-p lbl-m
              (cons (list bid (cons ins cur-rev) buse1 bdef nil 536870911 nil) acc))))
         (else
          (let* ((ud (xa-be-a64-peep-live-ud ins 469766143 469762049 call-use-m))
@@ -539,7 +540,11 @@
                         (equal (nth 1 ins) 31))
                        ((or (eq op 'bl) (eq op 'blr)) nil)
                        (t seen-clr))))
-           (xa-be-a64-rcs-split-blks r1 bid (cons ins cur-rev) t sc1 buse1 bdef1 cs-mask call-use-m lbl-m acc)))))))
+           (xa-be-a64-rcs-split-blks-ex r1 bid (cons ins cur-rev) t sc1 buse1 bdef1 cs-mask call-use-m raw-mv-p lbl-m acc)))))))
+
+;; Legacy wrapper for `xa-be-a64-rcs-split-blks-ex` (`raw-mv-p = nil`).
+(def xa-be-a64-rcs-split-blks (xs bid cur-rev cur-nonlbl seen-clr buse bdef cs-mask call-use-m lbl-m acc)
+  (xa-be-a64-rcs-split-blks-ex xs bid cur-rev cur-nonlbl seen-clr buse bdef cs-mask call-use-m nil lbl-m acc))
 
 ;; Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits).
 (def xa-be-a64-rcs-blk-live-out (succ-lbls exit-live ft-p next-bid lbl-m lin-m cs-mask call-use-m)
@@ -864,7 +869,8 @@
 ;; Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 ;; remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 ;; and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
-(def xa-be-a64-remap-callee-saved (ir fr clo-self-vids has-fp-get-p call-use-m)
+;; When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
+(def xa-be-a64-remap-callee-saved-ex (ir fr clo-self-vids has-fp-get-p call-use-m raw-mv-p)
   (if (or (null ir)
           (xa-be-a64-fr-frameless-p fr)
           (not (null (xa-be-a64-fr-prof-fid fr)))
@@ -889,7 +895,7 @@
                 ir
                 (let* ((has-call (cdr chk))
                        (ir-m (xa-be-a64-rcs-mask-sr ir cs-off-m nil))
-                       (sp (xa-be-a64-rcs-split-blks ir-m 0 nil nil nil 0 0 cs-mask call-use-m (map) nil))
+                       (sp (xa-be-a64-rcs-split-blks-ex ir-m 0 nil nil nil 0 0 cs-mask call-use-m raw-mv-p (map) nil))
                        (rev-blks (car sp))
                        (lbl-m (cdr sp)))
                   (if (null rev-blks)
@@ -914,6 +920,10 @@
                                        (xa-be-a64-rcs-can-strip-frame-p ir-rw nil))
                                 (xa-be-a64-rcs-strip-frame ir-rw nil nil)
                                 ir-rw))))))))))))))))
+
+;; Legacy wrapper for `xa-be-a64-remap-callee-saved-ex` (`raw-mv-p = nil`).
+(def xa-be-a64-remap-callee-saved (ir fr clo-self-vids has-fp-get-p call-use-m)
+  (xa-be-a64-remap-callee-saved-ex ir fr clo-self-vids has-fp-get-p call-use-m nil))
 
 ;; Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
 (def xa-be-a64-sw-nil-quad-p (ins)
