@@ -29,8 +29,53 @@
        "  (let ((d (sha256 s))) (phex-go d 0 (len d) \"0123456789abcdef\" (strbuf-new 64))))\n"
        "(def- pu8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))\n"))
 
-;; Promoted codec probes (6 modules: png_geom, png_unfilter, png_zlib, png_filter, png, webp_lossless).
-(def- promoted-codec-probes () -> (list (list str))
+;; Hex-encodes raw bytes s[i..n) into lowercase ASCII hex for embedding golden fixtures in Wasm probes.
+(def- bytes-to-hex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (hi (fxshr b 4))
+           (lo (fxand b 15))
+           (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+           ((s1 !strbuf) (strbuf-push-byte! sb hc)))
+      (bytes-to-hex-go s (fx+ i 1) n (strbuf-push-byte! s1 lc)))))
+
+;; Encodes a file's raw bytes as lowercase hex for self-contained wasm32-web/wasi probes.
+(def- read-hex-fixture ((path str)) -> str !fs-ro
+  (let ((raw (read-file path)))
+    (bytes-to-hex-go raw 0 (len raw) (strbuf-new (fxshl (len raw) 1)))))
+
+;; Pure hex decoder prelude helper embedded only when a probe needs hex fixtures.
+(def- probe-hex-dec-fn () -> str
+  (cat "(def- pdec-n ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))\n"
+       "(def- pdec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str sb)\n"
+       "    (pdec-go s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (pdec-n (byte s i)) 4) (pdec-n (byte s (fx+ i 1))))))))\n"
+       "(def- phex-dec ((s str)) -> str (pdec-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))\n"))
+
+;; Builds a compact 2048x1536 (3x repeated) + 4032x3024 (1x) VP8L predictor+subtract-green soak expression for Wasm32.
+(def- webp-w7-soak-expr () -> str
+  (cat "(let* ((fx-3m (cat \"RIFF\" (bytes-u32 26) \"WEBPVP8L\" (bytes-u32 13) "
+       "(bytes-byte 47) (bytes-u32 (fxor 2047 (fxor (fxshl 1535 14) (fxshl 1 28)))) "
+       "(bytes-u32 1145309881) (bytes-byte 20) (sub (bytes-u32 70033) 0 3) (bytes-byte 0))) "
+       "(fx-12m (cat \"RIFF\" (bytes-u32 26) \"WEBPVP8L\" (bytes-u32 13) "
+       "(bytes-byte 47) (bytes-u32 317968319) (bytes-u32 1145309881) (bytes-byte 20) "
+       "(sub (bytes-u32 70033) 0 3) (bytes-byte 0))) "
+       "(dec3 (lambda ((acc str)) (match (m/webp-lossless-decode fx-3m) ((res/Err e) (error e)) "
+       "((res/Ok im) (psha (cat acc (str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 12582908)))))))) "
+       "(r3 (dec3 (dec3 (dec3 \"w7soak\")))) "
+       "(r12 (match (m/webp-lossless-decode-opts fx-12m (m/webp-16mp-limits)) ((res/Err e) (error e)) "
+       "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
+       "(str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 48771068))))))) "
+       "(cat r3 \"|\" r12))"))
+
+;; Promoted codec probes (8 probes: png_geom, png_unfilter, png_zlib, png_filter, png, webp_lossless, webp_w7_parity, webp_w7_soak).
+(def- promoted-codec-probes () -> (list (list str)) !fs-ro
+  (let ((hx-c11 (read-hex-fixture "tests/data/media/vp8l_cache11_len15.webp"))
+        (hx-p6 (read-hex-fixture "tests/data/media/vp8l_photo_m6.webp"))
+        (hx-pal (read-hex-fixture "tests/data/media/vp8l_colors200.webp"))
+        (hx-t6 (read-hex-fixture "tests/data/media/vp8l_tiles_m6.webp")))
   (list
     (list "png_geom"
           "(import png_geom :as m)\n"
@@ -76,7 +121,18 @@
                "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
                "(bytes-from-tvec (img/image-bytes dec) 0 16)))))))))) "
                "(cat e0 \"|\" rt))")
-          "4699d695e35cfa071b69aaa5aca9af62ba6b43dea51e56f7e885774f37318f48")))
+          "4699d695e35cfa071b69aaa5aca9af62ba6b43dea51e56f7e885774f37318f48")
+    (list "webp_w7_parity"
+          (cat "(import result :as res)\n(import image :as img)\n(import webp_lossless :as m)\n" (probe-hex-dec-fn))
+          (cat "(let* ((dec1 (lambda ((hx str)) (match (m/webp-lossless-decode (phex-dec hx)) ((res/Err e) (error e)) "
+               "((res/Ok im) (let ((b (img/image-bytes im))) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))) "
+               "(cat (dec1 \"" hx-c11 "\") \"|\" (dec1 \"" hx-p6 "\") \"|\" (dec1 \"" hx-pal "\") \"|\" (dec1 \"" hx-t6 "\")))")
+          "9fc5a009b2aa54fa9f4b06ff224c806aace93496975a27b7716d3a11125c3156")
+    (list "webp_w7_soak"
+          "(import result :as res)\n(import image :as img)\n(import webp_lossless :as m)\n"
+          (webp-w7-soak-expr)
+          "0503b91683e4641a7f7de5277d52a11aafc68d77d9420bbe8c59ca572498f22c"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
@@ -189,8 +245,8 @@
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
           "dde9162a25fcf9f9c4888f4aa2c4d12db30ff925354df3db829963c57e46455b")))
 
-;; All 17 promoted Wasm32 parity probes.
-(def- promoted-probes () -> (list (list str))
+;; All 19 promoted Wasm32 parity probes.
+(def- promoted-probes () -> (list (list str)) !fs-ro
   (append (promoted-codec-probes) (promoted-media-probes)))
 
 ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
@@ -201,34 +257,37 @@
        "    (print rec) 0))\n"))
 
 ;; Writes wasm32-web probe source exporting main () -> i32, transcript_ptr () -> i32, transcript_len () -> i32.
+;; Runs expr ONCE in get-ptr (not 3x across main/get-ptr/get-len) so large soak probes never repeat OOM-prone allocations.
 (def- web-probe-src ((tag str) (imps str) (expr str)) -> str
-  (cat imps (probe-hex-prelude)
-       "(def- make-rec () -> str\n"
-       "  (cat \"MEDIA_WASM_PARITY " tag " \" (psha " expr ") \"\\n\"))\n"
-       "(def main () -> i64\n"
-       "  (if (fx> (len (make-rec)) 0) 0 1))\n"
-       "(def get-ptr () -> i64 !ffi\n"
-       "  (let* ((rec (make-rec)) (n (len rec)) (p (ffi-alloc-buf n)))\n"
-       "    (ffi-write-bytes p n rec) p))\n"
-       "(def get-len () -> i64 (len (make-rec)))\n"
-       "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
-       "(export-c \"transcript_len\" get-len () -> i32)\n"))
+  (let ((rec-len (fx+ 84 (len tag))))
+    (cat imps (probe-hex-prelude)
+         "(def- make-rec () -> str\n"
+         "  (cat \"MEDIA_WASM_PARITY " tag " \" (psha " expr ") \"\\n\"))\n"
+         "(def main () -> i64 0)\n"
+         "(def get-ptr () -> i64 !ffi\n"
+         "  (let* ((rec (make-rec)) (n (len rec)) (p (ffi-alloc-buf n)))\n"
+         "    (ffi-write-bytes p n rec) p))\n"
+         "(def get-len () -> i64 " (str rec-len) ")\n"
+         "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
+         "(export-c \"transcript_len\" get-len () -> i32)\n")))
 
-;; Strict fail-closed JS harness verifying WASI fd_write verbatim capture & wasm32-web memory slice + 4096-page cap.
+;; Strict fail-closed JS harness verifying WASI fd_write verbatim capture & wasm32-web memory slice AFTER execution
+;; against the probe-specific max-pages cap (argv[5], default 4096).
 (def- js-harness-src () -> str
   (cat "const fs = require('fs');\n"
        "const mode = process.argv[2], file = process.argv[3], want = process.argv[4];\n"
-       "const MAX_BYTES = 4096 * 65536;\n"
+       "const maxPages = process.argv[5] ? parseInt(process.argv[5], 10) : 4096;\n"
+       "const MAX_BYTES = maxPages * 65536;\n"
        "const mod = new WebAssembly.Module(fs.readFileSync(file));\n"
        "let got = '';\n"
        "if (mode === 'wasm32-web') {\n"
        "  const inst = new WebAssembly.Instance(mod, {});\n"
        "  const rc = inst.exports.main();\n"
        "  if (rc !== 0) { console.error('web main rc=' + rc); process.exit(1); }\n"
-       "  const mem = inst.exports.memory;\n"
-       "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('web mem cap exceeded'); process.exit(1); }\n"
        "  const ptr = inst.exports.transcript_ptr() | 0;\n"
        "  const len = inst.exports.transcript_len() | 0;\n"
+       "  const mem = inst.exports.memory;\n"
+       "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('web mem cap exceeded: ' + (mem ? mem.buffer.byteLength : 0) + ' > ' + MAX_BYTES); process.exit(1); }\n"
        "  if (ptr < 0 || len <= 0 || len > 256 || len > mem.buffer.byteLength - ptr) {\n"
        "    console.error('web invalid slice ptr=' + ptr + ' len=' + len);\n"
        "    process.exit(1);\n"
@@ -428,6 +487,58 @@
           (progn (print (cat "[FAIL] wasm32 negative self-tests: ok1=" (str ok1) " ok2=" (str ok2)
                              " ok3=" (str ok3) " ok4=" (str ok4))) (list 1 0)))))))
 
+;; Runs the Wave 7 --wasm-max-pages 512 (32 MiB linear memory) deferred-allocation check on a 4032x3024 WebP
+;; that passes header & group-count checks and fails late on an oversubscribed Huffman tree!
+;; Because 4032x3024 RGBA8 is 46.51 MiB (> 32 MiB ceiling), returning typed Err proves zero raster allocation!
+(def- run-deferred-512-check ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !exec)
+  (let* (;; Valid 4032x3024 VP8L header (5B), 0 transforms, 0 cache, 0 meta (3b), then normal tree (0) + k=0 (4b -> 4 cl syms)
+         ;; with cl[17]=1, cl[18]=1, cl[0]=1 (oversubscribed cl tree: 3 * 1/2 = 3/2 > 1!) + 4 padding bytes (> 20 bits so group-count check passes!)
+         (expr (cat "(match (m/webp-lossless-decode-opts "
+                    "(cat \"RIFF\" (bytes-u32 24) \"WEBPVP8L\" (bytes-u32 12) (bytes-byte 47) (bytes-u32 317968319) "
+                    "(bytes-byte 0) (bytes-byte 73) (bytes-byte 0) (bytes-u32 0)) "
+                    "(m/webp-16mp-limits)) ((res/Ok _) \"FAIL\") ((res/Err e) (cat \"err:\" e)))"))
+         (imps "(import result :as res)\n(import webp_lossless :as m)\n")
+         (want (cat "MEDIA_WASM_PARITY webp_w7_deferred_512 "
+                    (bytes-to-hex-go (sha256 "err:webp: oversubscribed Huffman tree") 0 32 (strbuf-new 64))))
+         (wasi-src (sh/path-join tmp "w7_def512_wasi.aln"))
+         (web-src (sh/path-join tmp "w7_def512_web.aln"))
+         (wasi-wasm (sh/path-join tmp "w7_def512_wasi.wasm"))
+         (web-wasm (sh/path-join tmp "w7_def512_web.wasm"))
+         (_ (write-file wasi-src (wasi-probe-src "webp_w7_deferred_512" imps expr)))
+         (_ (write-file web-src (web-probe-src "webp_w7_deferred_512" imps expr)))
+         (bw (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasi" "--wasm-max-pages" "512"
+                                "--strict-types" "--caps" "io" "--lib-dir" "lib"
+                                "--file" wasi-src "--out-obj" wasi-wasm) ""))
+         (be (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "512"
+                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
+                                "--file" web-src "--out-obj" web-wasm) "")))
+    (cond
+      ((or (not (= (at bw 0) 0)) (not (= (at be 0) 0)))
+       (progn (print (cat "[FAIL] wasm32 512-page deferred-alloc build failed: " (at bw 2) (at be 2))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] wasm32 512-page deferred-alloc check: no node/bun runtime found") 0))
+      (t
+       (let* ((f1 (if (equal (car node-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-wasi" wasi-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] node wasi 512-page: " (at r 2))) 1)))
+                    0))
+              (f2 (if (equal (car node-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-web" web-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] node web 512-page: " (at r 2))) 1)))
+                    0))
+              (f3 (if (equal (car bun-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr bun-st) js "wasm32-wasi" wasi-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] bun wasi 512-page: " (at r 2))) 1)))
+                    0))
+              (f4 (if (equal (car bun-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr bun-st) js "wasm32-web" web-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] bun web 512-page: " (at r 2))) 1)))
+                    0))
+              (tot (+ (+ f1 f2) (+ f3 f4))))
+         (if (= tot 0)
+           (progn (print "[PASS] wasm32 512-page (32 MiB) deferred-alloc check: late oversubscribed 4032x3024 returned typed Err") 0)
+           tot))))))
+
 ;; Strips --require-wasm-rt flag from positional args.
 (def- pos-args ((args (list str)) (acc (list str))) -> (list str)
   (cond
@@ -454,8 +565,9 @@
              (f-probes (if (= eng-fail 0)
                          (run-all-probes alien tmp js node-st bun-st (promoted-probes))
                          0))
+             (f-512 (if (= eng-fail 0) (run-deferred-512-check alien tmp js node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (nth 0 f-neg-l)))))
+             (tot (+ eng-fail (+ f-probes (+ f-512 (nth 0 f-neg-l))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=17 cells=4 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=19 cells=4 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
