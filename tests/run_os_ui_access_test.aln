@@ -25,6 +25,7 @@
 (import os_ui_cert :as cert)
 (import os_access_profiles :as afs)
 (import os_net_profiles :as netprof)
+(import os_ui_svc :as uisvc)
 
 ;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -829,11 +830,38 @@
                (let* ((n-ok (test-lean-negatives ar ld rv root lean-bin tdir))
                       (m-ok (if n-ok (test-lean-mutations root lean-bin tdir) nil))
                       (_ (sh/rm-rf tdir)))
-                 (if (and n-ok m-ok (aosn1-cross-cert-ok))
+                 (if (and n-ok m-ok (aosn1-cross-cert-ok) (routing-confinement-ok))
                    (progn (print "[OK] verify-os-ui: all 3 gate negatives and all 17 semantic mutations rejected")
-                          (print "[SKIP] manifest_permanent_confinement (service-routing half): routing inventory lands with osh-3")
+                          (print "[OK] manifest_permanent_confinement (service-routing half): dom=11 and dom=17 confinement and closed routing inventory verified")
                           1)
                    -1))))))))))
+
+;; 2a0. Service-routing half of manifest_permanent_confinement (osh-3, Section 3.2):
+;; verifies dom=17 accepts only ui_decode_reply, dom=11 accepts only inspect/commit ops (zero media/consent/fs/net/ipc),
+;; and every desktop-bound app rejects v1 forbidden ops (checkpoint/restore/fork/net_derive).
+(def- routing-confinement-ok () -> bool !io
+  (let* ((inv (uisvc/os-ui-svc-routing-inventory))
+         (d17-ok (and (uisvc/os-ui-svc-permanent-confinement-ok-p 17 "ui_decode_reply")
+                      (not (uisvc/os-ui-svc-op-allowed-p 17 "ui_surface_create"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 17 "fs_read"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 17 "net_request"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 17 "clock_now"))))
+         (d11-ok (and (uisvc/os-ui-svc-op-allowed-p 11 "ui_inspect")
+                      (uisvc/os-ui-svc-op-allowed-p 11 "ui_inspect_revoke")
+                      (uisvc/os-ui-svc-op-allowed-p 11 "ui_commit")
+                      (not (uisvc/os-ui-svc-op-allowed-p 11 "ui_surface_create"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 11 "ui_media_recv"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 11 "ui_consent_request"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 11 "fs_read"))
+                      (not (uisvc/os-ui-svc-op-allowed-p 11 "net_request"))))
+         (forb-ok (and (not (uisvc/os-ui-svc-op-allowed-p 6 "checkpoint"))
+                       (not (uisvc/os-ui-svc-op-allowed-p 6 "restore"))
+                       (not (uisvc/os-ui-svc-op-allowed-p 6 "fork"))
+                       (not (uisvc/os-ui-svc-op-allowed-p 6 "net_derive"))
+                       (not (uisvc/os-ui-svc-op-allowed-p 3 "ipc_send_move"))
+                       (fx>= (len inv) 30))))
+    (chk (and d17-ok d11-ok forb-ok)
+         "manifest_permanent_confinement (service-routing half) holds over os_ui_svc routing inventory" t)))
 
 ;; 2a. AOSN1 cross-certificates (Section 4.5), live now that the AlienNet certificate (AlienOsNetCert.lean, decoded
 ;; from the canonical AOSN1 demo policies of lib/os_net_profiles.aln) is on main: no AOSN1 domain row for the

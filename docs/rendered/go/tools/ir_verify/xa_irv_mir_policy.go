@@ -1267,6 +1267,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
 			alEqual(nm, "rt_b_bytes_keccak_sponge") ||
 			alEqual(nm, "rt_b_bytes_keccak_xof4x")) {
 			return 4
@@ -1556,7 +1558,9 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_sys_getcwd") ||
 			alEqual(nm, "rt_b_self")) {
 			return 0
-		} else if alEqual(nm, "rt_b_sys_fd_write_bytes") {
+		} else if (alEqual(nm, "rt_b_secret_slot_aead_seal") || alEqual(nm, "rt_b_secret_slot_aead_open")) {
+			return 5
+		} else if (alEqual(nm, "rt_b_sys_fd_write_bytes") || alEqual(nm, "rt_b_secret_slot_hkdf_expand")) {
 			return 4
 		} else if alEqual(nm, "rt_b_strbuf_push_slice") {
 			return 4
@@ -1568,7 +1572,9 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_sys_fd_read_ptr") ||
 			alEqual(nm, "rt_b_sys_fd_read_exact_ptr") ||
 			alEqual(nm, "rt_b_sys_fd_write_ptr") ||
-			alEqual(nm, "rt_b_strbuf_push_backref")) {
+			alEqual(nm, "rt_b_strbuf_push_backref") ||
+			alEqual(nm, "rt_b_secret_slot_hmac_into") ||
+			alEqual(nm, "rt_b_secret_slot_hkdf_iv12")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_string_ref") ||
 			alEqual(nm, "rt_b_string_join") ||
@@ -1579,6 +1585,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_sys_fd_read_bytes") ||
 			alEqual(nm, "rt_b_slice_ref") ||
 			alEqual(nm, "rt_b_slice_eq") ||
+			alEqual(nm, "rt_b_secret_slot_aes128_ecb") ||
+			alEqual(nm, "rt_b_secret_slot_ct_eq") ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_strbuf_push_"))) {
 			return 2
 		} else if (alEqual(nm, "rt_b_symbolp") ||
@@ -1606,6 +1614,10 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_shm_ring_close") ||
 			alEqual(nm, "rt_b_strbuf_new") ||
 			alEqual(nm, "rt_b_sys_random_bytes") ||
+			alEqual(nm, "rt_b_secret_slot_from_bytes") ||
+			alEqual(nm, "rt_b_secret_slot_random") ||
+			alEqual(nm, "rt_b_secret_slot_len") ||
+			alEqual(nm, "rt_b_secret_slot_wipe") ||
 			alEqual(nm, "rt_b_strbuf_len") ||
 			alEqual(nm, "rt_b_strbuf_to_str") ||
 			alEqual(nm, "rt_b_strbuf_clear")) {

@@ -2918,6 +2918,14 @@ func xairePackedRtSpec(_ rname: String) -> Any? {
         return (1, i64Ctz)
     case "rt_b_i64_clz":
         return (1, i64Clz)
+    case "rt_b_crc32_ieee_str":
+        return (4, crc32IeeeStr)
+    case "rt_b_crc32_ieee_u8_vec":
+        return (4, crc32IeeeU8Vec)
+    case "rt_b_adler32_update":
+        return (4, adler32Update)
+    case "rt_b_adler32_combine":
+        return (3, adler32Combine)
     default:
         return nil
     }

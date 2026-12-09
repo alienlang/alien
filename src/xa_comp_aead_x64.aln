@@ -1694,6 +1694,7 @@
 (def- xa-rt-sha512-probe-onto (acc)
   (xa-asm acc
     (label "rt_sha512_hw_probe")
+    (xor-rr 11 11)
     (mov-rrip 8 "rt_cli_envp")
     (cmp-ri 8 0)
     (jcc "e" ".Lshap_cpuid")
@@ -1723,14 +1724,24 @@
     (label ".Lshap_env_hit")
     (movzx-rm8 0 9 0)
     (cmp-ri 0 49)
-    (jcc "ne" ".Lshap_env_lp")
+    (jcc "ne" ".Lshap_env_chk2")
     (movzx-rm8 0 9 1)
     (cmp-ri 0 0)
     (jcc "ne" ".Lshap_env_lp")
     (add-ri 4 24)
     (mov-ri 0 1)
     (ret)
+    (label ".Lshap_env_chk2")
+    (cmp-ri 0 50)
+    (jcc "ne" ".Lshap_env_lp")
+    (movzx-rm8 0 9 1)
+    (cmp-ri 0 0)
+    (jcc "ne" ".Lshap_env_lp")
+    (mov-ri 11 1)
+    (jmp ".Lshap_env_done")
     (label ".Lshap_env_none")
+    (xor-rr 11 11)
+    (label ".Lshap_env_done")
     (add-ri 4 24)
     (label ".Lshap_cpuid")
     (push 3)
@@ -1744,6 +1755,7 @@
     (jcc "ne" ".Lshap_done")
     (xor-rr 1 1)
     (xgetbv)
+    (mov-rr 10 0)
     (and-ri 0 6)
     (cmp-ri 0 6)
     (jcc "ne" ".Lshap_done")
@@ -1755,10 +1767,22 @@
     (mov-ri 0 7)
     (xor-rr 1 1)
     (cpuid)
+    (mov-rr 9 3)
     (and-ri 3 264)
     (cmp-ri 3 264)
     (jcc "ne" ".Lshap_done")
     (mov-ri 8 3)
+    ;; Bit 2 (flags = 7): AVX-512VL + AVX-512BW + AVX-512F + AVX2 + ZMM XCR0 state (unless ALIEN_NO_HW_SHA=2).
+    (test-rr 11 11)
+    (jcc "ne" ".Lshap_done")
+    (and-ri 10 230)
+    (cmp-ri 10 230)
+    (jcc "ne" ".Lshap_done")
+    (mov-ri 0 3221291040)
+    (and-rr 9 0)
+    (cmp-rr 9 0)
+    (jcc "ne" ".Lshap_done")
+    (mov-ri 8 7)
     (label ".Lshap_done")
     (pop 3)
     (mov-rr 0 8)
@@ -2275,26 +2299,35 @@
       (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_open_iv" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_siv_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_siv_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aead_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aead_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aes128_ecb" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_hmac_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_hkdf_expand" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha512" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha384" rt-names)))
       (not (null (xa-sb-has-p "rt_w1d_pqc_hw_flags" rt-names)))))
 
 ;; Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 (def xa-rt-aead-x64-ir ()
-  (reverse
-    (->> nil
-      xa-rt-aead-probe-onto
-      xa-rt-aead-ecb-onto
-      xa-rt-aead-gcm128-onto
-      xa-rt-aead-gcm256-onto
-      xa-rt-aead-chacha20-onto
-      xa-rt-sha512-probe-onto
-      xa-rt-sha512-blocks-onto
-      xa-rt-pqc-probe-onto
-      xa-rt-keccak1x-onto
-      xa-rt-keccak4x-onto
-      xa-rt-ntt-avx2-onto
-      xa-rt-pqmul-avx2-onto)))
+  (xa-append-fast
+    (reverse
+      (->> nil
+        xa-rt-aead-probe-onto
+        xa-rt-aead-ecb-onto
+        xa-rt-aead-gcm128-onto
+        xa-rt-aead-gcm256-onto
+        xa-rt-aead-chacha20-onto
+        xa-rt-sha512-probe-onto
+        xa-rt-sha512-blocks-onto
+        xa-rt-pqc-probe-onto
+        xa-rt-keccak1x-onto
+        xa-rt-keccak4x-onto
+        xa-rt-ntt-avx2-onto
+        xa-rt-pqmul-avx2-onto))
+    (xa-rt-aead-simd-x64-ir)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 9. BMI2 + ADX field multiply leaves for the `i64-vec-ecc` VM (GF(2^255 - 19) and Montgomery P-256)
