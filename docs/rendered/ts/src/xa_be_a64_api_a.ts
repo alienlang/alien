@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 135 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4524,6 +4524,46 @@ function xaBeA64W256ExitsMatchP(as4: unknown, as2: unknown, h4vs: unknown, h2vs:
   }
 }
 
+/** Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`. */
+// local
+function xaBeA64W256ParamVren(ps1: unknown, ps2: unknown, m: unknown): unknown {
+  if (((ps1 === null) || (ps2 === null))) {
+    return m;
+  } else {
+    return xaBeA64W256ParamVren(tail(ps1), tail(ps2), mapPut(m, xaAirVParamName(head(ps1)), [sym("var"), xaAirVParamName(head(ps2))]));
+  }
+}
+
+/** True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming). */
+// local
+function xaBeA64W256PfactsOkP(p4s: unknown, p2s: unknown, vren: unknown): unknown {
+  if (((p4s === null) && (p2s === null))) {
+    return true;
+  } else if (((p4s === null) || (p2s === null))) {
+    return null;
+  } else {
+    const f4 = xaAirVParamFacts(head(p4s));
+    const f2 = xaAirOptBwRenFacts(xaAirVParamFacts(head(p2s)), vren, null);
+    if (al_truthy(xaAirOptLicmFactsSubP(f2, f4))) {
+      return xaBeA64W256PfactsOkP(tail(p4s), tail(p2s), vren);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes. */
+// local
+function xaBeA64W256DropAvx2Attr(attrs: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(attrs), "lv-avx2")) {
+    return xaBeA64W256DropAvx2Attr(tail(attrs), acc);
+  } else {
+    return xaBeA64W256DropAvx2Attr(tail(attrs), cons(head(attrs), acc));
+  }
+}
+
 /**
  * Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
  * returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
@@ -4621,8 +4661,10 @@ function xaBeA64W256OneSel(b: bigint, blocks: unknown, blkidx: unknown, predsM: 
       const lim4 = xaBeA64W256HdrLim(xaAirBlkInsts(h4), 0n, al_len(xaAirBlkInsts(h4)), null);
       const lim2 = xaBeA64W256HdrLim(xaAirBlkInsts(h2), 0n, al_len(xaAirBlkInsts(h2)), null);
       const sameLim = (al_bool((!(lim4 === null))) && al_equal(lim4, lim2));
-      const h4vs = xaAirOptLoopParamVars(xaAirBlkParams(h4), null);
-      const h2vs = xaAirOptLoopParamVars(xaAirBlkParams(h2), null);
+      const h4ps = xaAirBlkParams(h4);
+      const h2ps = xaAirBlkParams(h2);
+      const h4vs = xaAirOptLoopParamVars(h4ps, null);
+      const h2vs = xaAirOptLoopParamVars(h2ps, null);
       const exOk = (
         (!(ex2 === null))
           ? (
@@ -4634,7 +4676,15 @@ function xaBeA64W256OneSel(b: bigint, blocks: unknown, blkidx: unknown, predsM: 
       );
       const chainOk = (
         al_truthy(exOk)
-          ? (al_equal(e4, e2) ? xaBeA64W256PtysEqP(xaAirBlkParams(h4), xaAirBlkParams(h2)) : null)
+          ? (
+            al_equal(e4, e2)
+              ? (
+                al_truthy(xaBeA64W256PtysEqP(h4ps, h2ps))
+                  ? xaBeA64W256PfactsOkP(h4ps, h2ps, xaBeA64W256ParamVren(h2ps, h4ps, new Map()))
+                  : null
+              )
+              : null
+          )
           : null
       );
       const ent4 = nth(1n, targs);
@@ -4702,7 +4752,7 @@ function xaBeA64W256ApplyCfg(sels: unknown, blocks: unknown, valtbl: unknown, bm
       xaAirBlkParams(sblk),
       xaAirBlkInsts(sblk),
       xaAirOptLoopJump(ent4),
-      null
+      xaBeA64W256DropAvx2Attr(xaAirBlkAttrs(sblk), null)
     );
     const vref = (al_eq(mode, sym("pre2")) ? [sym("blk-ref"), xaAirBlkName(al_vec_ref(blocks, p2i)), h4vs] : (al_eq(mode, sym("hdr2")) ? [sym("blk-ref"), h2nm, h4vs] : [sym("blk-ref"), h0nm, hv]));
     const nvz = xaAirMkBlk(
@@ -4735,16 +4785,24 @@ function xaBeA64W256ApplyCfg(sels: unknown, blocks: unknown, valtbl: unknown, bm
   }
 }
 
-/** Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`. */
+/** Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`. */
 // local
 function xaBeA64W256FreshParams(ps: unknown, valtbl: unknown, taken: unknown, acc: unknown): unknown {
+  const r = xaBeA64W256FreshNames(ps, valtbl, taken, new Map(), null);
+  const vren = nth(0n, r);
+  const rps = xaAirOptBwRenDefs(ps, vren, null);
+  return cons(rps, nth(1n, r));
+}
+
+/** Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`. */
+// local
+function xaBeA64W256FreshNames(ps: unknown, valtbl: unknown, taken: unknown, vren: unknown, acc: unknown): unknown {
   if ((ps === null)) {
-    return cons(reverse(acc), taken);
+    return [vren, taken];
   } else {
     const p = head(ps);
     const nm = xaAirOptLicmFresh("a64w_p", "_", 0n, valtbl, taken);
-    const np = (pairp(tail(tail(p))) ? [nm, nth(1n, p), nth(2n, p)] : [nm, nth(1n, p)]);
-    return xaBeA64W256FreshParams(tail(ps), valtbl, mapPut(taken, nm, true), cons(np, acc));
+    return xaBeA64W256FreshNames(tail(ps), valtbl, mapPut(taken, nm, true), mapPut(vren, xaAirVParamName(p), [sym("var"), nm]), cons(nm, acc));
   }
 }
 
@@ -5051,7 +5109,10 @@ function xaBeA64FqBinP(op: unknown): unknown {
     al_equal(op, "v.add") ||
     (
       al_equal(op, "v.sub") ||
-      (al_equal(op, "v.mul") || (al_equal(op, "v.min") || al_equal(op, "v.max")))
+      (
+        al_equal(op, "v.mul") ||
+        (al_equal(op, "v.div") || (al_equal(op, "v.min") || al_equal(op, "v.max")))
+      )
     )
   );
 }

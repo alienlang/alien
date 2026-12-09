@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 59 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4116,6 +4116,11 @@ def xa_be_a64_w256_selftest_src():
 def xa_be_a64_w256_bad_exit_src():
     return ("(air-module a64_w256_bad\n" + "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write div sync) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n" + "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n" + "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n" + "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n" + "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n" + "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n" + "      (v.store (type (vec f64 4)) d o4 va)\n      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n" + "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n" + "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done2 i2)))\n" + "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n" + "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n" + "      (v.store (type (vec f64 2)) d o2 va2)\n      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n" + "    (block done ((ix i64))\n      (ret d))\n" + "    (block done2 ((iy i64))\n      (ret a))))\n")
 
+# Preheader-chained `lv-avx2` fixture with intra-header `(len-of d2)` param fact and `v.div` f32 fixture.
+# local
+def xa_be_a64_w256_lenof_src():
+    return ("(air-module a64_w256_lf\n" + "  (func w256_lf ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write div sync) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n" + "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n" + "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx p4 p2))\n" + "    (block p4 () (jump (h4 (i 0) d)))\n" + "    (block h4 ((i4 i64 ((len-of d4))) (d4 val ((kind f64-vec)))) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n" + "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11))) (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d4 o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump (h4 n4 d4)))\n" + "    (block vz () (v.zeroupper) (jump (done i4)))\n" + "    (block p2 () (jump (h2 (i 0) d)))\n" + "    (block h2 ((i2 i64 ((len-of d2))) (d2 val ((kind f64-vec)))) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n" + "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11))) (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d2 o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump (h2 n2 d2)))\n" + "    (block done ((ix i64)) (ret d)))\n" + "  (func f32_vdiv ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n" + "    (attrs (effects read write) loop-opt)\n" + "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n" + "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11))) (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n" + "      (= (vr (vec f32 4)) (v.div va vb)) (v.store (type (vec f32 4)) d (i 11) vr) (ret d))))\n")
+
 # Self-test for AArch64 dual-128-bit NEON legalization (`xa-be-a64-neon-w256-fn`), `f32` quieting, and `ldp`/`stp q`.
 def xa_be_a64_w256_selftest():
     fwd = xa_be_a64_peep_pair_ldst_ex(
@@ -4148,6 +4153,26 @@ def xa_be_a64_w256_selftest():
         None,
         None
     )
+    clob_ldp = xa_be_a64_peep_pair_ldst_ex(
+        [
+            [sym("add-i"), 2, 1, 16],
+            [sym("ldp-post"), 5, 6, 1, 16],
+            [sym("ldr-rq"), 0, 20, 1, 0],
+            [sym("ldr-rq"), 1, 20, 2, 0]
+        ],
+        None,
+        None
+    )
+    clob_stp = xa_be_a64_peep_pair_ldst_ex(
+        [
+            [sym("add-i"), 2, 1, 16],
+            [sym("stp-pre"), 5, 6, 1, -16],
+            [sym("ldr-rq"), 0, 20, 1, 0],
+            [sym("ldr-rq"), 1, 20, 2, 0]
+        ],
+        None,
+        None
+    )
     vol = xa_be_a64_peep_pair_ldst_ex(
         [[sym("add-i"), 2, 1, 16], [sym("ldr-rq"), 0, 20, 1, 0], [sym("ldr-rq"), 1, 20, 2, 0]],
         None,
@@ -4161,6 +4186,27 @@ def xa_be_a64_w256_selftest():
     bfn1 = (None if (bfn0 is None) else xa_be_a64_neon_w256_fn(bfn0))
     b_strip = (None if (bfn1 is None) else al_equal(xa_air_blk_name(xa_air_fn_blocks(bfn1)[1]), "sel"))
     b_no_h4 = (None if (bfn1 is None) else al_bool((xa_air_fn_blkidx(bfn1).get("h4") is None)))
+    lpr = xa_air_parse_str(xa_be_a64_w256_lenof_src())
+    lf0 = (nth(0, xa_air_mod_funcs(tail(lpr))) if al_truthy(head(lpr)) else None)
+    lf1 = (None if (lf0 is None) else xa_be_a64_neon_w256_fn(lf0))
+    lp2 = (
+        None
+        if (lf1 is None)
+        else (
+            lambda pi:
+                (al_vec_ref(xa_air_fn_blocks(lf1), pi) if numberp(pi) else None)
+        )(xa_air_fn_blkidx(lf1).get("p2"))
+    )
+    lf_ok = (
+        al_bool((not (lp2 is None))) and
+        al_equal(xa_air_v_param_facts(head(xa_air_blk_params(lp2))), [["len-of", xa_air_v_param_name(nth(1, xa_air_blk_params(lp2)))]])
+    )
+    dv0 = (nth(1, xa_air_mod_funcs(tail(lpr))) if al_truthy(head(lpr)) else None)
+    dv1 = (None if (dv0 is None) else xa_be_a64_neon_f32_quiet_fn(dv0))
+    dv_ok = (
+        al_bool((not (dv1 is None))) and
+        al_bool((al_len(xa_air_blk_insts(xa_air_fn_blocks(dv1)[0])) > al_len(xa_air_blk_insts(xa_air_fn_blocks(dv0)[0]))))
+    )
     cr = (
         xa_air_err("parse")
         if (fn0 is None)
@@ -4182,35 +4228,61 @@ def xa_be_a64_w256_selftest():
                                                     (
                                                         (
                                                             (
-                                                                xa_be_a64_ir_has_op_p(ir, sym("v-fadd"))
-                                                                if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("stp-q-off")))
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                xa_be_a64_ir_has_op_p(ir, sym("v-fadd"))
+                                                                                if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("stp-q-off")))
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("ldp-q-off")))
+                                                                            else None
+                                                                        )
+                                                                        if (not (ir is None))
+                                                                        else None
+                                                                    )
+                                                                    if al_truthy(dv_ok)
+                                                                    else None
+                                                                )
+                                                                if al_truthy(lf_ok)
                                                                 else None
                                                             )
-                                                            if al_truthy(xa_be_a64_ir_has_op_p(ir, sym("ldp-q-off")))
+                                                            if al_truthy(b_no_h4)
                                                             else None
                                                         )
-                                                        if (not (ir is None))
+                                                        if al_truthy(b_strip)
                                                         else None
                                                     )
-                                                    if al_truthy(b_no_h4)
+                                                    if (not al_truthy(xa_air_opt_lv_avx2_p(bfn1)))
                                                     else None
                                                 )
-                                                if al_truthy(b_strip)
+                                                if (not (bfn1 is None))
                                                 else None
                                             )
-                                            if (not al_truthy(xa_air_opt_lv_avx2_p(bfn1)))
+                                            if (not al_truthy(xa_air_opt_lv_avx2_p(fn1)))
                                             else None
                                         )
-                                        if (not (bfn1 is None))
+                                        if (not (fn1 is None))
                                         else None
                                     )
-                                    if (not al_truthy(xa_air_opt_lv_avx2_p(fn1)))
+                                    if al_equal(vol, [[sym("add-i"), 2, 1, 16], [sym("ldr-rq"), 0, 20, 1, 0], [sym("ldr-rq"), 1, 20, 2, 0]])
                                     else None
                                 )
-                                if (not (fn1 is None))
+                                if al_equal(clob_stp, [
+                                    [sym("add-i"), 2, 1, 16],
+                                    [sym("stp-pre"), 5, 6, 1, -16],
+                                    [sym("ldr-rq"), 0, 20, 1, 0],
+                                    [sym("ldr-rq"), 1, 20, 2, 0]
+                                ])
                                 else None
                             )
-                            if al_equal(vol, [[sym("add-i"), 2, 1, 16], [sym("ldr-rq"), 0, 20, 1, 0], [sym("ldr-rq"), 1, 20, 2, 0]])
+                            if al_equal(clob_ldp, [
+                                [sym("add-i"), 2, 1, 16],
+                                [sym("ldp-post"), 5, 6, 1, 16],
+                                [sym("ldr-rq"), 0, 20, 1, 0],
+                                [sym("ldr-rq"), 1, 20, 2, 0]
+                            ])
                             else None
                         )
                         if al_equal(clob, [
@@ -4248,6 +4320,14 @@ def xa_be_a64_w256_selftest():
         head(bpr),
         sym("b-no-h4"),
         b_no_h4,
+        sym("lf-ok"),
+        lf_ok,
+        sym("dv-ok"),
+        dv_ok,
+        sym("clob-ldp"),
+        clob_ldp,
+        sym("clob-stp"),
+        clob_stp,
         sym("cr"),
         (cr if al_truthy(xa_air_err_p(cr)) else sym("ok")),
         sym("ldp"),
