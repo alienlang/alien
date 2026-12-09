@@ -668,9 +668,9 @@ inline std::string al_string_downcase(std::string s) {
 /// and strict-joining typed pids when compatible), and otherwise synthesizes `(pair A B)`.
 // local
 [[nodiscard]] AlVal xa_gtyp_eval_bi_cons_arm(auto args_orig, auto arg_vals, auto state, auto dyn) {
-  const auto ta0 = xa_gtyp_deref(al_nth(int64_t{0}, arg_vals), al_head(dyn));
+  const auto ta0 = xa_gtyp_deref_raw(al_nth(int64_t{0}, arg_vals), al_head(dyn));
   const auto ta = xa_gtyp_strip_vec_tp(ta0);
-  const auto tb = xa_gtyp_deref(al_nth(int64_t{1}, arg_vals), al_head(dyn));
+  const auto tb = xa_gtyp_deref_raw(al_nth(int64_t{1}, arg_vals), al_head(dyn));
   if (al_truthy(xa_gtyp_lit_nil_p(al_nth(int64_t{1}, args_orig))) || al_equal(tb, "nil")) {
     if (al_is_null(ta) || al_equal(ta, "__err__")) {
       return al_cons("pair", dyn);
@@ -683,7 +683,9 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(xa_list_len(al_nth(int64_t{2}, tb)), int64_t{1})) {
     const auto eb = xa_gtyp_deref(al_head(al_nth(int64_t{2}, tb)), al_head(dyn));
     const auto sp = al_at_c<10>(state);
-    if (al_truthy(sp) &&
+    if (al_truthy(xa_gtyp_ja_wash_p(ta, al_head(al_nth(int64_t{2}, tb)), al_head(dyn)))) {
+      return al_cons(al_list("g", "pair", al_list(ta, tb)), dyn);
+    } else if (al_truthy(sp) &&
       (al_truthy(xa_gtyp_type_has_typed_pid_p(ta, al_head(dyn))) ||
         al_truthy(xa_gtyp_type_has_typed_pid_p(eb, al_head(dyn)))) &&
       al_truthy(al_head(xa_gtyp_compat_one(
@@ -1628,6 +1630,20 @@ inline std::string al_string_downcase(std::string s) {
         rem,
         gid
       );
+    } else if (al_equal(kind, int64_t{11})) {
+      const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_ja(al_reverse(ndone)), tmap, uvmap, rem, gid);
+      } else {
+        return xa_gtyp_fresh_uvs_eval(
+          al_head(todo),
+          tmap,
+          uvmap,
+          al_cons(al_list(int64_t{11}, ndone, al_tail(todo)), rem),
+          gid
+        );
+      }
     } else {
       return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_opt(val), tmap, uvmap, rem, gid);
     }
@@ -1681,6 +1697,15 @@ inline std::string al_string_downcase(std::string s) {
       tmap,
       uvmap,
       al_cons(al_list(int64_t{9}, nullptr, al_tail(ms), xa_nth_safe(int64_t{2}, tp)), kstk),
+      gid
+    );
+  } else if (al_truthy(xa_gtyp_ja_p(tp)) && al_is_pair(al_nth(int64_t{1}, tp))) {
+    const auto ms = al_nth(int64_t{1}, tp);
+    return xa_gtyp_fresh_uvs_eval(
+      al_head(ms),
+      tmap,
+      uvmap,
+      al_cons(al_list(int64_t{11}, nullptr, al_tail(ms)), kstk),
       gid
     );
   } else if (al_is_pair(tp) && al_equal(al_head(tp), "?")) {
@@ -1888,6 +1913,20 @@ inline std::string al_string_downcase(std::string s) {
         rem,
         gid
       );
+    } else if (al_equal(kind, int64_t{11})) {
+      const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_gtyp_inst_poly_cont(xa_gtyp_mk_ja(al_reverse(ndone)), min_gid, uvmap, rem, gid);
+      } else {
+        return xa_gtyp_inst_poly_eval(
+          al_head(todo),
+          min_gid,
+          uvmap,
+          al_cons(al_list(int64_t{11}, ndone, al_tail(todo)), rem),
+          gid
+        );
+      }
     } else {
       return xa_gtyp_inst_poly_cont(xa_gtyp_mk_opt(val), min_gid, uvmap, rem, gid);
     }
@@ -1932,6 +1971,15 @@ inline std::string al_string_downcase(std::string s) {
       min_gid,
       uvmap,
       al_cons(al_list(int64_t{9}, nullptr, al_tail(ms), xa_nth_safe(int64_t{2}, tp)), kstk),
+      gid
+    );
+  } else if (al_truthy(xa_gtyp_ja_p(tp)) && al_is_pair(al_nth(int64_t{1}, tp))) {
+    const auto ms = al_nth(int64_t{1}, tp);
+    return xa_gtyp_inst_poly_eval(
+      al_head(ms),
+      min_gid,
+      uvmap,
+      al_cons(al_list(int64_t{11}, nullptr, al_tail(ms)), kstk),
       gid
     );
   } else if (al_is_pair(tp) && al_equal(al_head(tp), "?")) {
@@ -1995,7 +2043,7 @@ inline std::string al_string_downcase(std::string s) {
   if (al_is_null(stk)) {
     return nullptr;
   } else {
-    const auto t0 = xa_gtyp_deref(al_head(stk), subst);
+    const auto t0 = xa_gtyp_deref_raw(al_head(stk), subst);
     const auto rem = al_tail(stk);
     if (al_is_pair(t0) && al_equal(al_head(t0), "uv")) {
       if (al_nth(int64_t{1}, t0) >= min_gid) {
@@ -2008,6 +2056,8 @@ inline std::string al_string_downcase(std::string s) {
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "values")) {
       return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{1}, t0), rem), min_gid, subst);
     } else if (al_truthy(xa_gtyp_or_p(t0))) {
+      return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{1}, t0), rem), min_gid, subst);
+    } else if (al_truthy(xa_gtyp_ja_p(t0)) && al_is_pair(al_nth(int64_t{1}, t0))) {
       return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{1}, t0), rem), min_gid, subst);
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "?")) {
       return xa_gtyp_has_uv_ge_p(al_cons(al_nth(int64_t{1}, t0), rem), min_gid, subst);

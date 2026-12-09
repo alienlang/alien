@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -258,8 +258,22 @@ func xaGtypEffClaimEitherP(a any, subst any) any {
 
 // True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
 func xaGtypArgSkipP(ta any, tk any, dyn any) any {
-	return (((tk == nil) && (xaGtypEffClaimNegP(ta, alHead(dyn)) == nil)) ||
-		((ta == nil) && (xaGtypEffCastBadP(tk, xaGtypAbsorbUnkDeep(tk, alHead(dyn))) == nil)))
+	return alOr(
+		alAnd(
+			alOr(
+				(tk == nil),
+				func() any {
+					return alOr(xaGtypJaP(tk), func() any { return xaGtypEaP(tk) })
+				},
+			),
+			func() any {
+				return (xaGtypEffClaimNegP(ta, alHead(dyn)) == nil)
+			},
+		),
+		func() any {
+			return ((ta == nil) && (xaGtypEffCastBadP(tk, xaGtypAbsorbUnkDeep(tk, alHead(dyn))) == nil))
+		},
+	)
 }
 
 // True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
@@ -321,12 +335,15 @@ func xaGtypAnyNegP(ts any, subst any) any {
 // `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
 // `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
 // demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
-// so it stands.
+// so it stands. When two non-`any` sides widen to `nil`, preserves join-synthesized provenance `("ja" (d1 d2))` so
+// no enclosing join can later treat that widened `any` as an explicit `any` and wash it into a claiming member.
 func xaGtypJoinKeepNeg(r any, d1 any, d2 any, subst any) any {
 	if ((alTruthy(xaGtypEffClaimNegP(d1, subst)) || alTruthy(xaGtypEffClaimNegP(d2, subst))) &&
 		(xaGtypEffClaimNegP(r, subst) == nil) &&
 		(xaGtypBotPosLoop([]any{alCons(r, nil)}, subst, 0, nil) == nil)) {
-		return xaGtypMkOr([]any{d1, d2})
+		return xaGtypMkOrIn([]any{d1, d2}, subst)
+	} else if ((r == nil) && (!(d1 == nil)) && (!(d2 == nil))) {
+		return xaGtypMkJa([]any{d1, d2})
 	} else {
 		return r
 	}
@@ -353,7 +370,7 @@ func xaGtypJoinTopKeepNeg(t1 any, t2 any, res any) any {
 // i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
 // Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
 func xaGtypVecrefNegChk(hn any, t0 any, idx any, state any, res any) any {
-	if ((alHead(res) == nil) &&
+	if ((xaGtypDeref(alHead(res), alHead(alTail(res))) == nil) &&
 		(!(alEqual(idx, 0) && stringp(t0) && alTruthy(xaTypIsStructP(t0)))) &&
 		alTruthy(xaGtypEffClaimNegP(t0, alHead(alTail(res))))) {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": ", alCat(hn, alCat(" cannot type an element of ", alCat(xaGtypFmtEval(t0, alHead(alTail(res)), nil), alCat(", which holds a value owing an effect obligation (give it a precise type, or read a struct field", " with a literal index or its accessor)"))))))))
@@ -425,12 +442,28 @@ func xaGtypAnyParams(n any, acc any) any {
 	}
 }
 
-// Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
+// Join of an explicit user-written `any` (`("ea")`) with the other branch's type: keeps the claiming side when it owes
+// a negative effect obligation (after message 18 and positive-claim checks in `xa-gtyp-join-any-keep`), else stays `("ea")`.
+func xaGtypJoinEa(d1 any, d2 any, subst any) any {
+	if (alTruthy(xaGtypEaP(d1)) && alTruthy(xaGtypEffClaimNegP(d2, subst))) {
+		return xaGtypJoinAnyKeep(d2, subst)
+	} else if (alTruthy(xaGtypEaP(d2)) && alTruthy(xaGtypEffClaimNegP(d1, subst))) {
+		return xaGtypJoinAnyKeep(d1, subst)
+	} else {
+		return []any{"ea"}
+	}
+}
+
+// Join of an inferred/eliminated gradual `any` (`nil`, not user-written `("ea")`) with the other branch's type: when
+// the other side owes a negative effect obligation, runs `xa-gtyp-join-any-keep`'s guards and materializes the closed
+// union with opaque `"__unk__"` instead of collapsing to the claiming member; otherwise stays `nil`.
 func xaGtypJoinAnyClaim(d1 any, d2 any, subst any) any {
 	if ((d1 == nil) && alTruthy(xaGtypEffClaimNegP(d2, subst))) {
-		return xaGtypJoinAnyKeep(d2, subst)
+		_k := xaGtypJoinAnyKeep(d2, subst)
+		return xaGtypMkOrIn([]any{"__unk__", d2}, subst)
 	} else if ((d2 == nil) && alTruthy(xaGtypEffClaimNegP(d1, subst))) {
-		return xaGtypJoinAnyKeep(d1, subst)
+		_k := xaGtypJoinAnyKeep(d1, subst)
+		return xaGtypMkOrIn([]any{d1, "__unk__"}, subst)
 	} else {
 		return nil
 	}
@@ -450,14 +483,24 @@ func xaGtypJoinAnyKeep(d any, subst any) any {
 	}
 }
 
-// Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
-// it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
-// positive claim or holds bottom (the unknown side may be returned), else `d`.
-func xaGtypFoldUnkJoin(d any, subst any) any {
+// Result of a fold (`map-fold`, `pfold`) whose unknown side `u` (`("ea")`, `("ja" ...)`, or `nil`) meets concrete `d`:
+// an explicit `("ea")` keeps a negative-obligation `d` (`xa-gtyp-join-any-keep`), while `"ja"` or inferred `nil` closes
+// to an honest union instead of collapsing to `d`; a positive claim or bottom widens to `u`'s kind, else `d`.
+func xaGtypFoldUnkJoin(u any, d any, subst any) any {
 	if alTruthy(xaGtypEffClaimNegP(d, subst)) {
-		return xaGtypJoinAnyClaim(nil, d, subst)
+		if alTruthy(xaGtypEaP(u)) {
+			return xaGtypJoinAnyKeep(d, subst)
+		} else if alTruthy(xaGtypJaP(u)) {
+			return xaGtypMkOrIn([]any{u, d}, subst)
+		} else {
+			return xaGtypJoinAnyClaim(nil, d, subst)
+		}
 	} else if alTruthy(xaGtypClaimBotP([]any{d}, subst)) {
-		return nil
+		if alTruthy(xaGtypEaP(u)) {
+			return []any{"ea"}
+		} else {
+			return nil
+		}
 	} else {
 		return d
 	}
@@ -474,11 +517,26 @@ func xaGtypTpFnNegChk(hn any, ft any, state any, subst any) any {
 	}
 }
 
-// Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
-// `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
-// `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+// Refines a surviving closed-union member under a predicate outcome, matching scalar narrowing: a held `fixnump` makes
+// `int`, `num`, or `"__unk__"` into `i64`; a held `integerp` / `numberp` makes `num` or `"__unk__"` into `int`; a held
+// `f64p` / `stringp` / `symbolp` refines `"__unk__"` (and `f64p` refines `num`) to its scalar type; and a failed `f64p`
+// or `integerp` / `numberp` narrows `num` to the remaining half.
 func xaGtypOrRefineMem(bn any, m any, truth any) any {
-	if (alTruthy(truth) && alEqual(bn, "fixnump") && (alEqual(m, "int") || alEqual(m, "num"))) {
+	if (alTruthy(truth) && alEqual(m, "__unk__")) {
+		if alEqual(bn, "fixnump") {
+			return "i64"
+		} else if (alEqual(bn, "integerp") || alEqual(bn, "numberp")) {
+			return "int"
+		} else if alEqual(bn, "f64p") {
+			return "f64"
+		} else if alEqual(bn, "stringp") {
+			return "str"
+		} else if alEqual(bn, "symbolp") {
+			return "sym"
+		} else {
+			return m
+		}
+	} else if (alTruthy(truth) && alEqual(bn, "fixnump") && (alEqual(m, "int") || alEqual(m, "num"))) {
 		return "i64"
 	} else if (!(alEqual(m, "num"))) {
 		return m
@@ -562,6 +620,201 @@ func xaGtypChkAnyArgsLoop(hn any, args any, state any, dyn any) any {
 		} else {
 			return xaGtypChkAnyArgsLoop(hn, alTail(args), state, dyn)
 		}
+	}
+}
+
+// True when `tp` is an explicit user-written gradual `any` term `("ea")`.
+func xaGtypEaP(tp any) any {
+	return (pairp(tp) && alEqual(alHead(tp), "ea"))
+}
+
+// True when `tp` is a join-synthesized gradual `any` term `("ja" ms)` carrying concrete source members (or `'over`).
+func xaGtypJaP(tp any) any {
+	return (pairp(tp) && alEqual(alHead(tp), "ja"))
+}
+
+// Records `"nil"` in a join-synthesized `any` accumulator without charging the non-nil member budget.
+// local
+func xaGtypJaAddNil(acc any) any {
+	if (alEq(acc, alSym("ea")) || alEq(acc, alSym("any")) || alEq(acc, alSym("over"))) {
+		return acc
+	} else if alTruthy(xaGtypOrMemberP("nil", alHead(acc))) {
+		return acc
+	} else {
+		return alCons(alCons("nil", alHead(acc)), alTail(acc))
+	}
+}
+
+// Adds one member to a join-synthesized `any` accumulator `(rev-members . non-nil-count)` capped at `xa-gtyp-or-lim`;
+// explicit `("ea")` promotes to `'ea`, inferred `nil` poisons to `'any`, and exceeding the budget marks `'over`.
+func xaGtypJaAdd(m any, acc any) any {
+	if alEq(acc, alSym("ea")) {
+		return alSym("ea")
+	} else if alTruthy(xaGtypEaP(m)) {
+		return alSym("ea")
+	} else if alEq(acc, alSym("any")) {
+		return alSym("any")
+	} else if (m == nil) {
+		return alSym("any")
+	} else if alEq(acc, alSym("over")) {
+		return alSym("over")
+	} else if alEqual(m, "__err__") {
+		return acc
+	} else if alTruthy(xaGtypJaP(m)) {
+		if alEq(nth(1, m), alSym("over")) {
+			return alSym("over")
+		} else {
+			return xaGtypJaAddList(nth(1, m), acc)
+		}
+	} else if (pairp(m) && alEqual(alHead(m), "?")) {
+		return xaGtypJaAdd(nth(1, m), xaGtypJaAddNil(acc))
+	} else if (pairp(m) && alEqual(alHead(m), "or")) {
+		return xaGtypJaAddList(nth(1, m), acc)
+	} else if alTruthy(xaGtypOrMemberP(m, alHead(acc))) {
+		return acc
+	} else if alEqual(m, "nil") {
+		return alCons(alCons("nil", alHead(acc)), alTail(acc))
+	} else if (alTail(acc) >= xaGtypOrLim()) {
+		return alSym("over")
+	} else {
+		return alCons(alCons(m, alHead(acc)), (alTail(acc) + 1))
+	}
+}
+
+// Folds a member list into a join-synthesized `any` accumulator.
+func xaGtypJaAddList(ms any, acc any) any {
+	if (ms == nil) {
+		return acc
+	} else {
+		return xaGtypJaAddList(alTail(ms), xaGtypJaAdd(alHead(ms), acc))
+	}
+}
+
+// Builds a join-synthesized gradual `any` term `("ja" ms)` (or `("ja" 'over)` past the union or deep-size budget,
+// `("ea")` when poisoned by explicit `any`, or `nil` when poisoned by inferred `nil` or empty).
+func xaGtypMkJa(ms any) any {
+	acc := xaGtypJaAddList(ms, alCons(nil, 0))
+	if alEq(acc, alSym("ea")) {
+		return []any{"ea"}
+	} else if alEq(acc, alSym("any")) {
+		return nil
+	} else if alEq(acc, alSym("over")) {
+		return []any{"ja", alSym("over")}
+	} else if (alHead(acc) == nil) {
+		return nil
+	} else {
+		rs := reverse(alHead(acc))
+		if (xaGtypSexpN([]any{rs}, 0, xaGtypJaDeepLim()) > xaGtypJaDeepLim()) {
+			return []any{"ja", alSym("over")}
+		} else {
+			return []any{"ja", rs}
+		}
+	}
+}
+
+// Deep-size cap (cons cells, nested join provenance included) of the member list one `("ja" ms)` may carry; a larger
+// list collapses to the fail-closed `("ja" 'over)`, so `"ja"` (one node in the size budget) never hides growth.
+func xaGtypJaDeepLim() any {
+	return 256
+}
+
+// Counts the cons cells of the trees on worklist `stk`, stopping once the count passes `lim`.
+func xaGtypSexpN(stk any, n any, lim any) any {
+	if (stk == nil) {
+		return n
+	} else if (n > lim) {
+		return n
+	} else if pairp(alHead(stk)) {
+		return xaGtypSexpN(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), (n + 1), lim)
+	} else {
+		return xaGtypSexpN(alTail(stk), n, lim)
+	}
+}
+
+// Drops `"nil"` entries from a member list tail-recursively.
+// local
+func xaGtypDropNilLoop(ms any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(ms), "nil") {
+		return xaGtypDropNilLoop(alTail(ms), acc)
+	} else {
+		return xaGtypDropNilLoop(alTail(ms), alCons(alHead(ms), acc))
+	}
+}
+
+// Removes `"nil"` from a join-synthesized `("ja" ms)` term for truthy short-circuit positions (`or` non-last operands
+// and non-default test-only `cond` clauses), collapsing a lone survivor to itself and an all-`nil` set to `"__err__"`.
+func xaGtypJaStripNil(tp any) any {
+	if (!alTruthy(xaGtypJaP(tp))) {
+		return tp
+	} else {
+		ms := nth(1, tp)
+		if alEq(ms, alSym("over")) {
+			return tp
+		} else {
+			rs := xaGtypDropNilLoop(ms, nil)
+			if (rs == nil) {
+				return "__err__"
+			} else if (alTail(rs) == nil) {
+				return alHead(rs)
+			} else {
+				return []any{"ja", rs}
+			}
+		}
+	}
+}
+
+// Joins two dereferenced branch/slot types when at least one is join-synthesized `("ja" ...)` and neither is explicit
+// `any` (`("ea")`) or inferred `nil`: materializes the honest closed union when the other side owes a negative effect
+// obligation, otherwise extends the join-synthesized provenance.
+func xaGtypJoinJa(d1 any, d2 any, subst any) any {
+	if (alTruthy(xaGtypJaP(d1)) && alTruthy(xaGtypJaP(d2))) {
+		return xaGtypMkJa([]any{d1, d2})
+	} else if (alTruthy(xaGtypEffClaimNegP(d1, subst)) || alTruthy(xaGtypEffClaimNegP(d2, subst))) {
+		return xaGtypMkOrIn([]any{d1, d2}, subst)
+	} else {
+		return xaGtypMkJa([]any{d1, d2})
+	}
+}
+
+// Narrows a join-synthesized `("ja" ms)` local through 1-arg builtin predicate `bn`: container/callable/`pidp` tests
+// filter `ms` member by member (keeping `"ja"` provenance instead of widening to bare `"pair"`/`"vec"`/`"fn"`, and
+// leaving `'over` un-widened), while scalar tests narrow like `nil`.
+func xaGtypNarrowJaPred(bn any, inner any, isopt any, truth any, st0 any) any {
+	if alTruthy(xaStrIn(
+		bn,
+		"pairp",
+		"vecp",
+		"__xa_plain_vec_p",
+		"mapp",
+		"pvecp",
+		"functionp",
+		"futurep",
+		"pidp",
+	)) {
+		ms := nth(1, inner)
+		if (pairp(ms) == nil) {
+			return nil
+		} else if alTruthy(truth) {
+			sel := xaGtypOrFilterMay(bn, ms, st0, nil)
+			if (sel == nil) {
+				return nil
+			} else {
+				return alCons(true, []any{"ja", sel})
+			}
+		} else {
+			sel := xaGtypOrFilterKeep(bn, ms, st0, nil)
+			if alEqual(sel, ms) {
+				return nil
+			} else if ((sel == nil) && (isopt == nil)) {
+				return nil
+			} else {
+				return alCons(true, []any{"ja", func() any { if alTruthy(isopt) { return alCons("nil", sel) }; return sel }()})
+			}
+		}
+	} else {
+		return xaGtypNarrowPredType(bn, nil, truth, st0)
 	}
 }
 
