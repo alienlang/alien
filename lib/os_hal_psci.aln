@@ -164,7 +164,8 @@
     (hc/hal-err 1 "ERR_DEV_FAULT" signed-code))
 
   ;; Record the terminal DrvStep of a CPU_ON transducer in a per-CPU map, binding expected-attempt-id.
-  ;; Phase 4 (genuine EvComplete ack) admits ONLINE; phase 5 (ALREADY_ON) preserves prior ONLINE only; else FAILED.
+  ;; Steps belonging to a different attempt/op/target or not done are ignored (cpus unchanged);
+  ;; matching phase 4 admits ONLINE, phase 5 preserves prior ONLINE only, else marks FAILED.
   (def psci-cpu-record-outcome ((cpus (map i64 i64)) (mpidr i64) (expected-attempt-id i64) (sp ht/DrvStep))
       -> (map i64 i64)
     (let* ((canon (psci-normalize-mpidr mpidr))
@@ -172,16 +173,17 @@
            (ph (ht/drvstate-phase st))
            (ws (ht/drvstate-words st))
            (out (ht/drvstep-out sp))
-           (common-ok (and (ht/drvstep-done sp) (fx>= (len ws) 10)
+           (belongs-p (and (ht/drvstep-done sp) (fx>= (len ws) 10)
                            (fx= (at ws 0) (OP-CPU-ON))
                            (inr expected-attempt-id 1 4294967295)
                            (fx= (at ws 9) expected-attempt-id)
-                           (fx= (psci-normalize-mpidr (at ws 2)) canon)
-                           (fx= (ht/dev-outcome-tag out) 0)
-                           (match (ht/dev-outcome-value out) ((ht/DvInt ack-id) (fx= ack-id canon)) (_ nil)))))
+                           (fx= (psci-normalize-mpidr (at ws 2)) canon)))
+           (ack-ok (and (fx= (ht/dev-outcome-tag out) 0)
+                        (match (ht/dev-outcome-value out) ((ht/DvInt ack-id) (fx= ack-id canon)) (_ nil)))))
       (cond
-        ((and common-ok (fx= ph 4)) (put cpus canon (PSCI-CPU-ONLINE)))
-        ((and common-ok (fx= ph 5) (psci-cpu-schedulable-p cpus canon))
+        ((not belongs-p) cpus)
+        ((and ack-ok (fx= ph 4)) (put cpus canon (PSCI-CPU-ONLINE)))
+        ((and ack-ok (fx= ph 5) (psci-cpu-schedulable-p cpus canon))
          (put cpus canon (PSCI-CPU-ONLINE)))
         (t (put cpus canon (PSCI-CPU-FAILED))))))
 
