@@ -1941,6 +1941,8 @@
         nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
         nil "main" "M13_CR17_MMOE_PACKED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m23_cuda_ple_test" "tests/ml/m23_cuda_ple_test.aln"
+        nil "main" "M23_CUDA_PLE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_jagged_hstu_perf_test" "tests/ml/m13_cr17_jagged_hstu_perf_test.aln"
         nil "main" "M13_CR17_JAGGED_HSTU_PERF_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_seq_sweep2_test" "tests/ml/m13_cr17_seq_sweep2_test.aln"
