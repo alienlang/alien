@@ -7,7 +7,7 @@
 ;;; falling back to env.am_rt_* on any OOM, fuel exhaustion, or provenance miss.
 ;;;
 ;;; Pinned wasm32 offsets (verified by _Static_assert in am_wasm_aot_exports.c):
-;;;   AmExecCtx: arena=4, spaces=8 (8*4B), nspaces=40, depth=44, fuel=48, work=56, trap=68.
+;;;   AmExecCtx: arena=4, spaces=8 (8*4B), nspaces=40, depth=44, fuel=48, work=56, cap_mask=64, trap=68.
 ;;;   AmArena:   base=0, cap=4, used=8, arena_id=12.
 ;;;   AmObjHdr:  kind_tag=0(u8), arena_id=1(u8), flags=2(u16), payload_len=4(u32).
 ;;;
@@ -22,7 +22,7 @@
           build-local-struct-tag-of-fn build-local-struct-pred-fn
           build-local-str-byte-len-fn build-local-str-eq-fn build-local-str-cat-fn
           build-local-str-from-int-fn build-local-const-str-fn
-          build-local-mk-effect-fn build-local-enter-fn build-local-arith-fn)
+          build-local-mk-effect-fn build-local-freeze-fn build-local-enter-fn build-local-arith-fn)
 
   ;; Byte-stream builder helpers using !strbuf directly (zero intermediate lists).
   (def- op! ((sb !strbuf) (code i64)) -> !strbuf (strbuf-push-byte! sb code))
@@ -201,12 +201,11 @@
            ((s10 !strbuf) (mem! (op! (ops! (opu! (opu! s9 (we/OP-LOCAL-GET) 4) (we/OP-LOCAL-GET) 7)
                                            (we/OP-I32-CONST) 24) (we/OP-I32-ADD)) (we/OP-I32-STORE) 2 8))
            ((s11 !strbuf) (opu! (op! (opu! (opu! s10 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 7) (we/OP-I32-ADD)) (we/OP-LOCAL-SET) 8))
-           ;; hdr_lo = 6 | ((arena_id & 255) << 8), payload_len = 16, car, cdr
-           ((s12 !strbuf) (mem! (op! (ops! (op! (ops! (op! (ops! (mem! (opu! (opu! s11 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 4)
-                                                                       (we/OP-I32-LOAD) 2 12)
-                                                                 (we/OP-I32-CONST) 255) (we/OP-I32-AND))
-                                                      (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
-                                           (we/OP-I32-CONST) 6) (we/OP-I32-OR))
+           ;; hdr_lo = 6 | (arena_id << 8), payload_len = 16, car, cdr
+           ((s12 !strbuf) (mem! (op! (ops! (op! (ops! (mem! (opu! (opu! s11 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 4)
+                                                           (we/OP-I32-LOAD8-U) 0 12)
+                                                     (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
+                                          (we/OP-I32-CONST) 6) (we/OP-I32-OR))
                                 (we/OP-I32-STORE) 2 0))
            ((s13 !strbuf) (mem! (ops! (opu! s12 (we/OP-LOCAL-GET) 8) (we/OP-I32-CONST) 16) (we/OP-I32-STORE) 2 4))
            ((s14 !strbuf) (mem! (opu! (opu! s13 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 2) (we/OP-I64-STORE) 3 8))
@@ -258,12 +257,11 @@
            ((s14 !strbuf) (mem! (op! (opu! (opu! (opu! s13 (we/OP-LOCAL-GET) 4) (we/OP-LOCAL-GET) 7)
                                            (we/OP-LOCAL-GET) 9) (we/OP-I32-ADD)) (we/OP-I32-STORE) 2 8))
            ((s15 !strbuf) (opu! (op! (opu! (opu! s14 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 7) (we/OP-I32-ADD)) (we/OP-LOCAL-SET) 8))
-           ;; hdr_lo = 3 (AM_TAG_VEC) | ((arena_id & 255) << 8), payload_len = count << 3
-           ((s16 !strbuf) (mem! (op! (ops! (op! (ops! (op! (ops! (mem! (opu! (opu! s15 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 4)
-                                                                       (we/OP-I32-LOAD) 2 12)
-                                                                 (we/OP-I32-CONST) 255) (we/OP-I32-AND))
-                                                      (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
-                                           (we/OP-I32-CONST) 3) (we/OP-I32-OR))
+           ;; hdr_lo = 3 (AM_TAG_VEC) | (arena_id << 8), payload_len = count << 3
+           ((s16 !strbuf) (mem! (op! (ops! (op! (ops! (mem! (opu! (opu! s15 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 4)
+                                                           (we/OP-I32-LOAD8-U) 0 12)
+                                                     (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
+                                          (we/OP-I32-CONST) 3) (we/OP-I32-OR))
                                 (we/OP-I32-STORE) 2 0))
            ((s17 !strbuf) (mem! (op! (ops! (opu! (opu! s16 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 2)
                                            (we/OP-I32-CONST) 3) (we/OP-I32-SHL)) (we/OP-I32-STORE) 2 4))
@@ -449,13 +447,12 @@
                                           (we/OP-LOCAL-GET) l-tot) (we/OP-I32-ADD)) (we/OP-I32-STORE) 2 8))
            ((s9 !strbuf) (opu! (op! (opu! (opu! s8 (we/OP-LOCAL-GET) l-ba) (we/OP-LOCAL-GET) l-us) (we/OP-I32-ADD))
                                (we/OP-LOCAL-SET) l-ds))
-           ;; hdr_lo = tag | ((arena->arena_id & 255) << 8), payload_len = l-plen
-           ((s10 !strbuf) (mem! (op! (ops! (op! (ops! (op! (ops! (mem! (opu! (opu! s9 (we/OP-LOCAL-GET) l-ds)
-                                                                             (we/OP-LOCAL-GET) l-ar)
-                                                                       (we/OP-I32-LOAD) 2 12)
-                                                                 (we/OP-I32-CONST) 255) (we/OP-I32-AND))
-                                                      (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
-                                           (we/OP-I32-CONST) tag) (we/OP-I32-OR))
+           ;; hdr_lo = tag | (arena->arena_id << 8), payload_len = l-plen
+           ((s10 !strbuf) (mem! (op! (ops! (op! (ops! (mem! (opu! (opu! s9 (we/OP-LOCAL-GET) l-ds)
+                                                                 (we/OP-LOCAL-GET) l-ar)
+                                                           (we/OP-I32-LOAD8-U) 0 12)
+                                                     (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
+                                          (we/OP-I32-CONST) tag) (we/OP-I32-OR))
                                 (we/OP-I32-STORE) 2 0)))
       (mem! (opu! (opu! s10 (we/OP-LOCAL-GET) l-ds) (we/OP-LOCAL-GET) l-plen) (we/OP-I32-STORE) 2 4)))
 
@@ -1056,17 +1053,111 @@
                                    (we/OP-SELECT)) (we/OP-END))))
       (wrap-fn locs (strbuf-to-str c6))))
 
-  ;; Compact checked effect constructor __w_mk_effect(ctx:i32, err:i32, kind_val:i64, payload:i64) -> i64.
-  ;; Range-checks the full tagged I_MOB kind in 0..255 (0..2040 tagged) before narrowing to u32 for am_rt_mk_effect.
-  (def build-local-mk-effect-fn ((fn-mk-effect i64) (fn-trap i64)) -> str
-    (let* (((s0 !strbuf) (emit-ret-chk-fx1! (strbuf-new 96) fn-trap 2))
-           ((s1 !strbuf) (opu! s0 (we/OP-LOCAL-GET) 0))
-           ((s2 !strbuf) (op! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 2) 3) (we/OP-I64-SHR-S)) (we/OP-I32-WRAP-I64)))
-           ((s3 !strbuf) (op! (op! (opi64! (opu! (ops! s2 (we/OP-I32-CONST) -1) (we/OP-LOCAL-GET) 2) 2048)
-                                   (we/OP-I64-LT-U)) (we/OP-SELECT)))
-           ((s4 !strbuf) (op! (opu! (opu! (opu! s3 (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 1)
-                                    (we/OP-CALL) fn-mk-effect) (we/OP-END))))
-      (wrap-fn (we/u32-leb 0) (strbuf-to-str s4))))
+  ;; Inline effect constructor __w_mk_effect(ctx:i32, err:i32, kind_val:i64, payload:i64) -> i64.
+  ;; Leaf fast path for kinds 1..5 (TIMER..STORAGE) with cap_mask bit set, valid
+  ;; string payload <= 65536 B, work >= 2, and >= 24 B arena room; falls back to
+  ;; env.am_rt_mk_effect for AM_EFF_NATIVE, cap-deny, OOM, fuel, or errors.
+  ;; Locals: 4=arena, 5=base, 6=cap, 7=used, 8=h (matching __w_mk_pair for LZ77),
+  ;;         9=kind, 10=sp (7 i32), 11=work (1 i64).
+  (def build-local-mk-effect-fn ((fn-obj-ptr i64) (fn-mk-effect i64) (fn-trap i64)) -> str
+    (let* ((locs (cat (we/u32-leb 2)
+                      (we/u32-leb 7) (bytes-byte (we/VAL-I32))
+                      (we/u32-leb 1) (bytes-byte (we/VAL-I64))))
+           ((s0 !strbuf) (opu! (emit-ret-chk-fx1! (strbuf-new 320) fn-trap 2) (we/OP-BLOCK) 64))
+           ;; (kind_val - 8) >=u 40 -> $slow (admits kind_val in {8,16,24,32,40} => kind in 1..5)
+           ((s1 !strbuf) (opu! (op! (opi64! (op! (opi64! (opu! s0 (we/OP-LOCAL-GET) 2) 8) (we/OP-I64-SUB)) 40)
+                                    (we/OP-I64-GE-U)) (we/OP-BR-IF) 0))
+           ;; kind = (i32)(kind_val >> 3)
+           ((s2 !strbuf) (opu! (op! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 2) 3) (we/OP-I64-SHR-U))
+                                    (we/OP-I32-WRAP-I64)) (we/OP-LOCAL-SET) 9))
+           ;; (ctx->cap_mask & (1 << (kind - 1))) == 0 -> $slow (cap_mask at ctx+64)
+           ((s3 !strbuf) (mem! (opu! s2 (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 64))
+           ((s4 !strbuf) (op! (ops! (opu! (ops! s3 (we/OP-I32-CONST) 1) (we/OP-LOCAL-GET) 9)
+                                    (we/OP-I32-CONST) 1) (we/OP-I32-SUB)))
+           ((s5 !strbuf) (opu! (op! (op! (op! s4 (we/OP-I32-SHL)) (we/OP-I32-AND)) (we/OP-I32-EQZ))
+                               (we/OP-BR-IF) 0)))
+      (build-mk-effect-body locs fn-obj-ptr fn-mk-effect (strbuf-to-str s5))))
+
+  (def- build-mk-effect-body ((locs str) (fn-obj-ptr i64) (fn-mk-effect i64) (prefix str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 320))
+           ((s0 !strbuf) (strbuf-push-str! sb prefix))
+           ;; sp = __w_obj_ptr(ctx, payload, AM_TAG_STR=2); if !sp br $slow
+           ((s1 !strbuf) (opu! (op! (opu! (opu! (ops! (opu! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 3)
+                                                      (we/OP-I32-CONST) 2) (we/OP-CALL) fn-obj-ptr)
+                                          (we/OP-LOCAL-TEE) 10) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
+           ;; payload_len <=u 65536
+           ((s2 !strbuf) (opu! (op! (ops! (mem! (opu! s1 (we/OP-LOCAL-GET) 10) (we/OP-I32-LOAD) 2 4)
+                                          (we/OP-I32-CONST) 65536) (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
+           ;; work = ctx->work - 2; if work <s 0 br $slow
+           ((s3 !strbuf) (opu! (op! (opi64! (opu! (op! (opi64! (mem! (opu! s2 (we/OP-LOCAL-GET) 0)
+                                                                     (we/OP-I64-LOAD) 3 56) 2)
+                                                       (we/OP-I64-SUB)) (we/OP-LOCAL-TEE) 11) 0)
+                                    (we/OP-I64-LT-S)) (we/OP-BR-IF) 0))
+           ;; arena, base, cap, used (byte-identical to __w_mk_pair locals 4..8 for LZ77)
+           ((s4 !strbuf) (opu! (op! (opu! (mem! (opu! s3 (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 4)
+                                          (we/OP-LOCAL-TEE) 4) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
+           ((s5 !strbuf) (opu! (op! (opu! (mem! (opu! s4 (we/OP-LOCAL-GET) 4) (we/OP-I32-LOAD) 2 0)
+                                          (we/OP-LOCAL-TEE) 5) (we/OP-I32-EQZ)) (we/OP-BR-IF) 0))
+           ((s6 !strbuf) (opu! (mem! (opu! s5 (we/OP-LOCAL-GET) 4) (we/OP-I32-LOAD) 2 4) (we/OP-LOCAL-SET) 6))
+           ((s7 !strbuf) (opu! (mem! (opu! s6 (we/OP-LOCAL-GET) 4) (we/OP-I32-LOAD) 2 8) (we/OP-LOCAL-SET) 7))
+           ((s8 !strbuf) (opu! (op! (opu! (opu! s7 (we/OP-LOCAL-GET) 7) (we/OP-LOCAL-GET) 6) (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
+           ((s8b !strbuf) (opu! (op! (op! (opu! (opu! (ops! s8 (we/OP-I32-CONST) 24) (we/OP-LOCAL-GET) 6)
+                                                (we/OP-LOCAL-GET) 7) (we/OP-I32-SUB)) (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
+           ;; Commit work & arena->used
+           ((s9 !strbuf) (mem! (opu! (opu! s8b (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 11) (we/OP-I64-STORE) 3 56))
+           ((s10 !strbuf) (mem! (op! (ops! (opu! (opu! s9 (we/OP-LOCAL-GET) 4) (we/OP-LOCAL-GET) 7)
+                                           (we/OP-I32-CONST) 24) (we/OP-I32-ADD)) (we/OP-I32-STORE) 2 8))
+           ;; h = base + old_used
+           ((s11 !strbuf) (opu! (op! (opu! (opu! s10 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 7)
+                                     (we/OP-I32-ADD)) (we/OP-LOCAL-SET) 8)))
+      (build-mk-effect-tail locs fn-mk-effect (strbuf-to-str s11))))
+
+  (def- build-mk-effect-tail ((locs str) (fn-mk-effect i64) (prefix str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 256))
+           ((s0 !strbuf) (strbuf-push-str! sb prefix))
+           ;; [h+0] = 4 | (arena->arena_id << 8)
+           ((s1 !strbuf) (mem! (op! (ops! (op! (ops! (mem! (opu! (opu! s0 (we/OP-LOCAL-GET) 8)
+                                                                 (we/OP-LOCAL-GET) 4)
+                                                           (we/OP-I32-LOAD8-U) 0 12)
+                                                     (we/OP-I32-CONST) 8) (we/OP-I32-SHL))
+                                          (we/OP-I32-CONST) 4) (we/OP-I32-OR))
+                               (we/OP-I32-STORE) 2 0))
+           ;; [h+4] = 16 (payload_len)
+           ((s2 !strbuf) (mem! (ops! (opu! s1 (we/OP-LOCAL-GET) 8) (we/OP-I32-CONST) 16) (we/OP-I32-STORE) 2 4))
+           ;; [h+8] = (0x7E00 << 16) | kind
+           ((s3 !strbuf) (mem! (op! (ops! (opu! (opu! s2 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 9)
+                                          (we/OP-I32-CONST) 2113929216) (we/OP-I32-OR)) (we/OP-I32-STORE) 2 8))
+           ;; [h+12] = 1 (field_count)
+           ((s4 !strbuf) (mem! (ops! (opu! s3 (we/OP-LOCAL-GET) 8) (we/OP-I32-CONST) 1) (we/OP-I32-STORE) 2 12))
+           ;; [h+16] = payload
+           ((s5 !strbuf) (mem! (opu! (opu! s4 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 3) (we/OP-I64-STORE) 3 16))
+           ;; *err = 0; return (i64)h | 4
+           ((s6 !strbuf) (mem! (ops! (opu! s5 (we/OP-LOCAL-GET) 1) (we/OP-I32-CONST) 0) (we/OP-I32-STORE) 2 0))
+           ((s7 !strbuf) (op! (op! (op! (opi64! (op! (opu! s6 (we/OP-LOCAL-GET) 8) (we/OP-I64-EXTEND-I32-U)) 4)
+                                        (we/OP-I64-OR)) (we/OP-RETURN)) (we/OP-END)))
+           ;; $slow: range-check kind in 0..255 (0..2040 tagged) and call env.am_rt_mk_effect(ctx, k, payload, err)
+           ((s8 !strbuf) (opu! s7 (we/OP-LOCAL-GET) 0))
+           ((s9 !strbuf) (op! (op! (opi64! (opu! s8 (we/OP-LOCAL-GET) 2) 3) (we/OP-I64-SHR-S)) (we/OP-I32-WRAP-I64)))
+           ((s10 !strbuf) (op! (op! (opi64! (opu! (ops! s9 (we/OP-I32-CONST) -1) (we/OP-LOCAL-GET) 2) 2048)
+                                    (we/OP-I64-LT-U)) (we/OP-SELECT)))
+           ((s11 !strbuf) (op! (opu! (opu! (opu! s10 (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 1)
+                                     (we/OP-CALL) fn-mk-effect) (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s11))))
+
+  ;; Inline __w_freeze(ctx:i32, v:i64, err:i32) -> i64.
+  ;; Leaf fast path for fixnums (0), imm/bool/nil (1), and VNodes (5).
+  (def build-local-freeze-fn ((fn-freeze i64)) -> str
+    (let* ((locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
+           ((s0 !strbuf) (opu! (op! (ops! (op! (opu! (strbuf-new 128) (we/OP-LOCAL-GET) 1) (we/OP-I32-WRAP-I64))
+                                          (we/OP-I32-CONST) 7) (we/OP-I32-AND)) (we/OP-LOCAL-TEE) 3))
+           ((s1 !strbuf) (op! (ops! s0 (we/OP-I32-CONST) 1) (we/OP-I32-LE-U)))
+           ((s2 !strbuf) (op! (ops! (opu! s1 (we/OP-LOCAL-GET) 3) (we/OP-I32-CONST) 5) (we/OP-I32-EQ)))
+           ((s3 !strbuf) (opu! (op! s2 (we/OP-I32-OR)) (we/OP-IF) 64))
+           ((s4 !strbuf) (mem! (ops! (opu! s3 (we/OP-LOCAL-GET) 2) (we/OP-I32-CONST) 0) (we/OP-I32-STORE) 2 0))
+           ((s5 !strbuf) (op! (op! (opu! s4 (we/OP-LOCAL-GET) 1) (we/OP-RETURN)) (we/OP-END)))
+           ((s6 !strbuf) (op! (opu! (opu! (opu! (opu! s5 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
+                                          (we/OP-LOCAL-GET) 2) (we/OP-CALL) fn-freeze) (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s6))))
 
   ;; Checked 59-bit ordered comparison returning boxed AmVal bool (AM_FALSE=9 / AM_TRUE=17).
   (def- build-arith-cmp ((fn-trap i64) (wop i64)) -> str
