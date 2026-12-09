@@ -30,8 +30,12 @@
   ;; Decoder outcome: the filled lane vector or an error.
   (data Dres (DOk (out i64-vec)) (DErr (msg str)))
 
-  ;; Run context: input, leading-zero table, channel count and the first sample number of the run.
-  (struct Dctx (src str) (lz u8-vec) (channels i64) (first i64))
+  ;; Run context: input, leading-zero table, channel count, first sample number and packed mono/stereo wasted shifts.
+  (struct Dctx (src str) (lz u8-vec) (channels i64) (first i64) (wbits i64))
+
+  ;; Copy of dc with packed deferred wasted-bits field updated.
+  (def- dctx-with-wbits ((dc Dctx) (wb i64)) -> Dctx
+    (make-dctx (dctx-src dc) (dctx-lz dc) (dctx-channels dc) (dctx-first dc) wb))
 
   ;; Subframe state: channel, sample bits, wasted bits, kind (2 fixed, 3 LPC, 0 constant, 1 verbatim),
   ;; predictor order, LPC shift and coefficients, Rice parameter bits, partition count and size.
@@ -356,10 +360,6 @@
   (def- fill ((out !i64-vec) (i i64) (stop i64) (st i64) (v i64)) -> !i64-vec
     (if (fx>= i stop) out (fill (i64-vec-set out i v) (fx+ i st) stop st v)))
 
-  ;; Shifts every lane from i (step st) below stop left by k bits.
-  (def- shift-left ((out !i64-vec) (i i64) (stop i64) (st i64) (k i64)) -> !i64-vec
-    (if (fx>= i stop) out (shift-left (i64-vec-set out i (fxshl (i64-vec-ref out i) k)) (fx+ i st) stop st k)))
-
   ;; First-order fixed prediction restore.
   (def- fix1 ((out !i64-vec) (i i64) (stop i64) (st i64) (a i64)) -> !i64-vec
     (if (fx>= i stop) out
@@ -496,6 +496,50 @@
              (l (fxshr (fx+ m b) 1)) (r (fxshr (fx- m b) 1)) ((o1 !i64-vec) (i64-vec-set out i l)))
         (dec-ms dc recs (i64-vec-set o1 (fx+ i 1) r) (fx+ i 2) stop lo bps (fxor acc (fxor (oob l lo bps) (oob r lo bps)))))))
 
+  ;; Undoes left-side stereo fused with checked wasted-bits shifts so wasted-bits channels need only one pass.
+  (def- dec-ls-w ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (i i64) (stop i64) (lo i64) (bps i64)
+                  (w0 i64) (lo0 i64) (sb0 i64) (w1 i64) (lo1 i64) (sb1 i64) (acc i64)) -> Dres
+    (if (fx>= i stop) (range-end dc recs out acc)
+      (let* ((a0 (i64-vec-ref out i)) (b0 (i64-vec-ref out (fx+ i 1)))
+             (a (fxshl a0 w0)) (r (fx- a (fxshl b0 w1))) ((o1 !i64-vec) (i64-vec-set out i a)))
+        (dec-ls-w dc recs (i64-vec-set o1 (fx+ i 1) r) (fx+ i 2) stop lo bps w0 lo0 sb0 w1 lo1 sb1
+                  (fxor acc (fxor (oob a0 lo0 sb0) (fxor (oob b0 lo1 sb1) (oob r lo bps))))))))
+
+  ;; Undoes side-right stereo fused with checked wasted-bits shifts.
+  (def- dec-sr-w ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (i i64) (stop i64) (lo i64) (bps i64)
+                  (w0 i64) (lo0 i64) (sb0 i64) (w1 i64) (lo1 i64) (sb1 i64) (acc i64)) -> Dres
+    (if (fx>= i stop) (range-end dc recs out acc)
+      (let* ((a0 (i64-vec-ref out i)) (b0 (i64-vec-ref out (fx+ i 1)))
+             (b (fxshl b0 w1)) (l (fx+ (fxshl a0 w0) b)) ((o1 !i64-vec) (i64-vec-set out i l)))
+        (dec-sr-w dc recs (i64-vec-set o1 (fx+ i 1) b) (fx+ i 2) stop lo bps w0 lo0 sb0 w1 lo1 sb1
+                  (fxor acc (fxor (oob a0 lo0 sb0) (fxor (oob b0 lo1 sb1) (oob l lo bps))))))))
+
+  ;; Undoes mid-side stereo fused with checked wasted-bits shifts.
+  (def- dec-ms-w ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (i i64) (stop i64) (lo i64) (bps i64)
+                  (w0 i64) (lo0 i64) (sb0 i64) (w1 i64) (lo1 i64) (sb1 i64) (acc i64)) -> Dres
+    (if (fx>= i stop) (range-end dc recs out acc)
+      (let* ((a0 (i64-vec-ref out i)) (b0 (i64-vec-ref out (fx+ i 1)))
+             (a (fxshl a0 w0)) (b (fxshl b0 w1)) (m (fxor (fxshl a 1) (fxand b 1)))
+             (l (fxshr (fx+ m b) 1)) (r (fxshr (fx- m b) 1)) ((o1 !i64-vec) (i64-vec-set out i l)))
+        (dec-ms-w dc recs (i64-vec-set o1 (fx+ i 1) r) (fx+ i 2) stop lo bps w0 lo0 sb0 w1 lo1 sb1
+                  (fxor acc (fxor (fxor (oob a0 lo0 sb0) (oob b0 lo1 sb1)) (fxor (oob l lo bps) (oob r lo bps))))))))
+
+  ;; Fused checked wasted-bits shift and range check for mono frames.
+  (def- shift-range1 ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (i i64) (stop i64)
+                      (w0 i64) (lo0 i64) (sb0 i64) (acc i64)) -> Dres
+    (if (fx>= i stop) (range-end dc recs out acc)
+      (let ((v (i64-vec-ref out i)))
+        (shift-range1 dc recs (i64-vec-set out i (fxshl v w0)) (fx+ i 1) stop w0 lo0 sb0 (fxor acc (oob v lo0 sb0))))))
+
+  ;; Fused checked wasted-bits shift and range check for 2-channel independent frames.
+  (def- shift-range2 ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (i i64) (stop i64)
+                      (w0 i64) (lo0 i64) (sb0 i64) (w1 i64) (lo1 i64) (sb1 i64) (acc i64)) -> Dres
+    (if (fx>= i stop) (range-end dc recs out acc)
+      (let* ((a0 (i64-vec-ref out i)) (b0 (i64-vec-ref out (fx+ i 1)))
+             ((o1 !i64-vec) (i64-vec-set out i (fxshl a0 w0))))
+        (shift-range2 dc recs (i64-vec-set o1 (fx+ i 1) (fxshl b0 w1)) (fx+ i 2) stop w0 lo0 sb0 w1 lo1 sb1
+                      (fxor acc (fxor (oob a0 lo0 sb0) (oob b0 lo1 sb1)))))))
+
   ;; Ends a range-checked frame: an error when any sample fell outside the stream depth, else the next frame.
   (def- range-end ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (acc i64)) -> Dres
     (if (fx= acc 0) (run-frames dc (cdr recs) out) (DErr "flac: decoded sample outside the stream bit depth")))
@@ -516,8 +560,9 @@
   ;; Decodes every frame of recs into out.
   (def- run-frames ((dc Dctx) (recs (list FrameRec)) (out !i64-vec)) -> Dres
     (if (null recs) (DOk out)
-      (let ((fr (car recs)))
-        (sub-start dc recs 0 (fx+ (framerec-offset fr) (framerec-hlen fr)) 0 0 out))))
+      (let ((fr (car recs))
+            (dc0 (if (fx= (dctx-wbits dc) 0) dc (dctx-with-wbits dc 0))))
+        (sub-start dc0 recs 0 (fx+ (framerec-offset fr) (framerec-hlen fr)) 0 0 out))))
 
   ;; Reads a subframe header: zero bit, 6-bit type, wasted-bits flag.
   (def- sub-start ((dc Dctx) (recs (list FrameRec)) (ch i64) (pos i64) (bb i64) (bc i64) (out !i64-vec)) -> Dres
@@ -668,18 +713,46 @@
           (let ((u (fxor (fxshl q k) (fxor (fxshl hi (fx- k kh)) lo))))
             (rice-loop s lz p1 b1 c1 (i64-vec-set out l (fxxor (fxshr u 1) (fx- (fxand u 1)))) (fx+ l st) stop k st dc recs sf p))))))
 
-  ;; Finishes a subframe: prediction restore and wasted-bits shift, then the next channel.
+  ;; Shifts every lane from i (step st) below stop left by k wasted bits, rejecting any unshifted sample outside
+  ;; sbps-bit two's complement before the shift can wrap modulo 2^61.
+  (def- shift-left-checked ((dc Dctx) (recs (list FrameRec)) (ch i64) (pos i64) (bb i64) (bc i64)
+                            (out !i64-vec) (i i64) (stop i64) (st i64) (k i64) (lo i64) (sbps i64) (acc i64)) -> Dres
+    (if (fx>= i stop)
+      (if (fx= acc 0) (sub-next dc recs ch pos bb bc out) (DErr "flac: decoded sample outside the stream bit depth"))
+      (let ((v (i64-vec-ref out i)))
+        (shift-left-checked dc recs ch pos bb bc (i64-vec-set out i (fxshl v k)) (fx+ i st) stop st k lo sbps
+                            (fxor acc (oob v lo sbps))))))
+
+  ;; Finishes a subframe: prediction restore and wasted-bits handling (deferred into frame-end for mono/stereo).
   (def- sub-done ((dc Dctx) (recs (list FrameRec)) (sf Sf) (pos i64) (bb i64) (bc i64) (out !i64-vec)) -> Dres
-    (let* ((fr (car recs)) (st (dctx-channels dc)) (l0 (lane0 dc fr (sf-ch sf))) (bs (framerec-bs fr))
+    (let* ((fr (car recs)) (st (dctx-channels dc)) (ch (sf-ch sf)) (l0 (lane0 dc fr ch)) (bs (framerec-bs fr))
            ((o1 !i64-vec) (if (fx>= (sf-kind sf) 2) (restore out sf l0 bs st) out))
-           ((o2 !i64-vec) (if (fx> (sf-wasted sf) 0) (shift-left o1 l0 (fx+ l0 (fx* bs st)) st (sf-wasted sf)) o1)))
-      (sub-next dc recs (sf-ch sf) pos bb bc o2)))
+           (w (sf-wasted sf)))
+      (cond
+        ((fx= w 0) (sub-next dc recs ch pos bb bc o1))
+        ((fx<= st 2) (sub-next (dctx-with-wbits dc (fxor (dctx-wbits dc) (if (fx= ch 0) w (fxshl w 6))))
+                               recs ch pos bb bc o1))
+        (t (let ((sb (sf-sbps sf)))
+             (shift-left-checked dc recs ch pos bb bc o1 l0 (fx+ l0 (fx* bs st)) st w
+                                 (fx- 0 (fxshl 1 (fx- sb 1))) sb 0))))))
 
   ;; Moves to the next channel's subframe, or to the frame footer after the last one.
   (def- sub-next ((dc Dctx) (recs (list FrameRec)) (ch i64) (pos i64) (bb i64) (bc i64) (out !i64-vec)) -> Dres
     (if (fx< (fx+ ch 1) (dctx-channels dc))
       (sub-start dc recs (fx+ ch 1) pos bb bc out)
       (frame-end dc recs pos bb bc out)))
+
+  ;; Dispatches fused checked wasted-bits shift and stereo decorrelation/range check for mono/stereo frames.
+  (def- frame-end-wasted ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (l0 i64) (stop i64) (lo i64) (bps i64)
+                          (a i64) (wb i64)) -> Dres
+    (let* ((w0 (fxand wb 63)) (w1 (fxshr wb 6))
+           (sb0 (fx- (if (fx= a 9) (fx+ bps 1) bps) w0)) (lo0 (fx- 0 (fxshl 1 (fx- sb0 1))))
+           (sb1 (fx- (if (or (fx= a 8) (fx= a 10)) (fx+ bps 1) bps) w1)) (lo1 (fx- 0 (fxshl 1 (fx- sb1 1)))))
+      (cond ((fx= a 8) (dec-ls-w dc recs out l0 stop lo bps w0 lo0 sb0 w1 lo1 sb1 0))
+            ((fx= a 9) (dec-sr-w dc recs out l0 stop lo bps w0 lo0 sb0 w1 lo1 sb1 0))
+            ((fx= a 10) (dec-ms-w dc recs out l0 stop lo bps w0 lo0 sb0 w1 lo1 sb1 0))
+            ((fx= (dctx-channels dc) 1) (shift-range1 dc recs out l0 stop w0 lo0 sb0 0))
+            (t (shift-range2 dc recs out l0 stop w0 lo0 sb0 w1 lo1 sb1 0)))))
 
   ;; Frame footer: checks the zero padding and that the subframes end exactly at the CRC-16 (verified by the
   ;; scanner), undoes stereo decorrelation and range-checks the samples, then continues with the next frame. An
@@ -691,8 +764,10 @@
         ((not (fx= (fxand (fxshr bb (fx- bc pad)) (fx- (fxshl 1 pad) 1)) 0)) (DErr "flac: nonzero frame padding bits"))
         ((and open (fx> (fx+ aligned 2) (len (dctx-src dc)))) (DErr "flac: truncated frame"))
         ((and (not open) (not (fx= aligned (fx- (framerec-end fr) 2)))) (DErr "flac: subframes do not end at the frame CRC"))
-        (t (let ((lo (fx- 0 (fxshl 1 (fx- (framerec-bps fr) 1)))) (bps (framerec-bps fr)) (a (framerec-assign fr)))
-             (cond ((fx= a 8) (dec-ls dc recs (mark-end out open aligned) l0 stop lo bps 0))
+        (t (let ((lo (fx- 0 (fxshl 1 (fx- (framerec-bps fr) 1)))) (bps (framerec-bps fr))
+                 (a (framerec-assign fr)) (wb (dctx-wbits dc)))
+             (cond ((fx> wb 0) (frame-end-wasted dc recs (mark-end out open aligned) l0 stop lo bps a wb))
+                   ((fx= a 8) (dec-ls dc recs (mark-end out open aligned) l0 stop lo bps 0))
                    ((fx= a 9) (dec-sr dc recs (mark-end out open aligned) l0 stop lo bps 0))
                    ((fx= a 10) (dec-ms dc recs (mark-end out open aligned) l0 stop lo bps 0))
                    (t (range-loop dc recs (mark-end out open aligned) l0 stop lo bps 0))))))))
@@ -712,12 +787,12 @@
   ;; Decodes the frames recs of s into out (zero-initialized, channels lanes per sample, the first frame's
   ;; first sample at lane 0 when first is its sample number).
   (def decode-run ((s str) (recs (list FrameRec)) (channels i64) (first i64) (out !i64-vec)) -> Dres
-    (run-frames (make-dctx s (lz-table) channels first) recs out))
+    (run-frames (make-dctx s (lz-table) channels first 0) recs out))
 
   ;; Decodes one open frame fr (end -1) with leading-zero table lz: its bs * channels lanes plus one extra lane
   ;; holding the offset just past its CRC-16, which the caller verifies.
   (def- decode-open ((s str) (fr FrameRec) (channels i64) (lz u8-vec)) -> Dres
-    (run-frames (make-dctx s lz channels (framerec-sample fr)) (list fr)
+    (run-frames (make-dctx s lz channels (framerec-sample fr) 0) (list fr)
                 (i64-vec-make (fx+ (fx* (framerec-bs fr) channels) 1) 0)))
 
   ;; Next step of scan-seq: decodes the frame at off with its end unknown, verifies the CRC-16 where its

@@ -3202,18 +3202,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_reverse(acc);
   } else {
     const auto x = al_head(xs);
-    return xa_air_fmt_fn_extra_attrs(
-      al_tail(xs),
-      al_cons([&]() -> AlVal {
-        if (al_is_str(x)) {
-          return xa_air_sym_repr(x);
-        } else if (al_is_pair(x) && al_equal(al_head(x), "wproof-body")) {
-          return xa_air_wproof_fmt_body(x);
-        } else {
-          return xa_std_format_sexp(x);
-        }
-      }(), acc)
-    );
+    if (al_equal(x, "mod-local")) {
+      return xa_air_fmt_fn_extra_attrs(al_tail(xs), acc);
+    } else {
+      return xa_air_fmt_fn_extra_attrs(
+        al_tail(xs),
+        al_cons([&]() -> AlVal {
+          if (al_is_str(x)) {
+            return xa_air_sym_repr(x);
+          } else if (al_is_pair(x) && al_equal(al_head(x), "wproof-body")) {
+            return xa_air_wproof_fmt_body(x);
+          } else {
+            return xa_std_format_sexp(x);
+          }
+        }(), acc)
+      );
+    }
   }
 }
 
