@@ -11,8 +11,8 @@
   '((k-vqn 8) (k-vqm 7) (k-vq-len 1024) (k-vq-avail 128) (k-vq-used 256) (k-vq-last 512)
     (k-vq-hdr 768) (k-vq-status 784)
     (k-u-lo 1073741824) (k-u-hi 1075838976) (k-elf-hi 1074790400)
-    (k-pool-lo 16777216) (k-pool-hi 33554432) (k-udma-lo 34603008) (k-udma-hi 37748736)
-    (k-caps-len 8192)))
+    (k-pool-lo 16777216) (k-pool-hi 33554432) (k-udma-lo 33832960) (k-udma-hi 36978688)
+    (k-caps-len 16384)))
 
 ;; S1 layouts and leaves reused verbatim from the Layer-0 self-test module.
 (def xa-uk-s1-names ()
@@ -114,16 +114,16 @@
 ;; Cross-domain capability grant, IPC receive and blocking-state transitions of the scheduler table.
 (def xa-uk-cap-src ()
   '(;; Copies slot `slot` of domain `sd` into the same slot of domain `dd` (route = slot | sd << 8 | dd << 16) over
-    ;; the per-domain CapTables at dom * 512, attenuated by `mask` and never carrying GRANT; returns the rights,
+    ;; the per-domain CapTables at dom * 1024, attenuated by `mask` and never carrying GRANT; returns the rights,
     ;; or -1 when the parent slot is empty, stale (epoch mismatch) or attenuated to nothing.
     (def cap_grant ((caps (slice u8 mut)) (objs (slice u8)) (route i64) (mask i64)) -> i64
       (if (< (len caps) K-CAPS-LEN) (return -1))
       (let ((slot i64 (bit-and route 255))
             (sd i64 (bit-and (shr route 8) 255))
             (dd i64 (bit-and (shr route 16) 255)))
-        (if (or (u> slot 15) (u> sd 15) (u> dd 15)) (return -1))
-        (let ((so i64 (+ (shl sd 9) (shl slot 5)))
-              (doff i64 (+ (shl dd 9) (shl slot 5))))
+        (if (or (u> slot 31) (u> sd 15) (u> dd 15)) (return -1))
+        (let ((so i64 (+ (shl sd 10) (shl slot 5)))
+              (doff i64 (+ (shl dd 10) (shl slot 5))))
           (if (= (field-get CapSlot flags caps so) 0) (return -1))
           (let* ((oid i64 (field-get CapSlot obj-id caps so))
                  (cep i64 (field-get CapSlot obj-epoch caps so))
