@@ -244,9 +244,9 @@
           (bv (if biased (nm "b" k) nil)))
       `(put! out ,idx ,(cross-fwd-elem biased act `(at x0 ,idx) `(at y ,idx) bv `(at x ,idx)))))
 
-  ;; Emits 4 batched f32 column strips (c0..c3) of DCN cross forward at row base rbase, issuing all 12 loads before stores.
-  (def- fwd-f32-row4 ((biased bool) (act sym)) -> any
-    `(let* ((i0 i64 (+ rbase c0)) (i1 i64 (+ rbase c1)) (i2 i64 (+ rbase c2)) (i3 i64 (+ rbase c3))
+  ;; Emits 4 batched f32 column strips (c0..c3) of DCN cross forward at row base rb, issuing all 12 loads before stores.
+  (def- fwd-f32-row4 ((biased bool) (act sym) (rb any)) -> any
+    `(let* ((i0 i64 (+ ,rb c0)) (i1 i64 (+ ,rb c1)) (i2 i64 (+ ,rb c2)) (i3 i64 (+ ,rb c3))
             (a0 f32 (at x0 i0)) (y0 f32 (at y i0)) (x0v f32 (at x i0))
             (a1 f32 (at x0 i1)) (y1 f32 (at y i1)) (x1v f32 (at x i1))
             (a2 f32 (at x0 i2)) (y2 f32 (at y i2)) (x2v f32 (at x i2))
@@ -256,7 +256,7 @@
        (put! out i2 ,(cross-fwd-elem biased act 'a2 'y2 (if biased 'b2 nil) 'x2v))
        (put! out i3 ,(cross-fwd-elem biased act 'a3 'y3 (if biased 'b3 nil) 'x3v))))
 
-  ;; Builds the 8-warp (256 threads = 128 cols/block, 4x f32/thread coalesced, hoisted bias, zero modulo) f32 forward kernel.
+  ;; Builds the 8-warp (256 threads = 128 cols/block, 4x f32/thread coalesced, 2x row-unrolled, hoisted bias, zero modulo) f32 forward kernel.
   (def- fwd-f32-2d-ast ((biased bool) (act sym)) -> any
     (let* ((kname (sym (cat "dcn_cross_fwd_f32_2d" (if biased "_b_" "_nb_") (str act))))
            (params (append '((x0 (slice f32 global)) (y (slice f32 global)))
@@ -270,6 +270,7 @@
          (:block (256 1 1))
          (let* ((d i64 (cast i64 cols))
                 (d8 i64 (shl d 3))
+                (d16 i64 (shl d 4))
                 (tid32 i32 (tid-x))
                 (lane32 i32 (bit-and tid32 31))
                 (warp32 i32 (shr tid32 5))
@@ -282,10 +283,15 @@
                 (row i64 (+ rstart (cast i64 warp32)))
                 (rbase i64 (* row d)))
            (if (< c3 d)
-             (while (< row rend)
-               ,(fwd-f32-row4 biased act)
-               (set! row (+ row 8))
-               (set! rbase (+ rbase d8)))
+             (progn
+               (while (< (+ row 8) rend)
+                 ,(fwd-f32-row4 biased act 'rbase)
+                 (let ((rb1 i64 (+ rbase d8)))
+                   ,(fwd-f32-row4 biased act 'rb1))
+                 (set! row (+ row 16))
+                 (set! rbase (+ rbase d16)))
+               (if (< row rend)
+                 ,(fwd-f32-row4 biased act 'rbase)))
              (while (< row rend)
                (if (< c0 d) ,(fwd-f32-strip biased act 0))
                (if (< c1 d) ,(fwd-f32-strip biased act 1))

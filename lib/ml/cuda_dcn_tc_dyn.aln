@@ -37,8 +37,9 @@
           dcn-tc-dyn-ptx-module
           dcn-tc-dyn-fwd-ptx dcn-tc-dyn-fwd-train-ptx dcn-tc-dyn-bwd-dx-ptx dcn-tc-dyn-bwd-prep-ptx
           dcn-tc-dyn-general-fwd-ptx dcn-tc-dyn-general-bwd-dx-ptx
-          dcn-tc-dyn-kernels dcn-tc-dyn-kernels-ex dcn-tc-dyn-input-keys dcn-tc-dyn-output-keys
-          dcn-tc-dyn-plan-compile! dcn-tc-dyn-plan-compile-ex!)
+          dcn-tc-dyn-kernels dcn-tc-dyn-kernels-ex dcn-tc-dyn-kernels-params-only
+          dcn-tc-dyn-input-keys dcn-tc-dyn-output-keys
+          dcn-tc-dyn-plan-compile! dcn-tc-dyn-plan-compile-ex! dcn-tc-dyn-plan-compile-params-only!)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration, Validation & Launch Geometry
@@ -833,14 +834,14 @@
            (st-r0 (append
                    (list (ins "st.global.v4.b32 [%rd6], {%r81, %r82, %r83, %r84}"))
                    (if (eq mode 'fwd-train)
-                     (list (ins "st.global.cs.v4.b32 [%rd7], {%r85, %r86, %r87, %r88}"))
+                     (list (ins "st.global.v4.b32 [%rd7], {%r85, %r86, %r87, %r88}"))
                      nil)))
            (st-r1 (append
                    (list (ins "add.u64 %rd26, %rd6, %rd21")
                          (ins "st.global.v4.b32 [%rd26], {%r97, %r98, %r99, %r100}"))
                    (if (eq mode 'fwd-train)
                      (list (ins "add.u64 %rd26, %rd7, %rd21")
-                           (ins "st.global.cs.v4.b32 [%rd26], {%r101, %r102, %r103, %r104}"))
+                           (ins "st.global.v4.b32 [%rd26], {%r101, %r102, %r103, %r104}"))
                      nil)))
            (ptr-adv (append
                      (list (ins "add.u32 %r67, %r67, 8192"))
@@ -1404,6 +1405,26 @@
   (def dcn-tc-dyn-kernels ((c DcnTcDynCfg)) -> (list DcnTcDynKSpec)
     (dcn-tc-dyn-kernels-ex c nil))
 
+  ;; Every PTX kernel required by dcn-tc-dyn-plan-compile-params-only! (no dx0/yb; matches x0.requires_grad=False).
+  (def dcn-tc-dyn-kernels-params-only ((c DcnTcDynCfg)) -> (list DcnTcDynKSpec)
+    (let* ((_c (check-cfg! "dcn-tc-dyn-kernels-params-only" c))
+           (dt (dcntcdyncfg-prec c)) (bdt (dcntcdyncfg-bias-dt c)) (tb (dcntcdyncfg-tb c))
+           (b (dcntcdyncfg-b c)) (d (dcntcdyncfg-d c)) (fast (dcn-tc-dyn-fast-p b d d))
+           (sm (dcn-tc-dyn-smem-bytes)) (blk (dcn-tc-dyn-block))
+           (k-fwd (if fast
+                    (kspec (dcn-tc-dyn-fwd-name dt tb bdt) (dcn-tc-dyn-fwd-ptx dt tb bdt) blk sm)
+                    (kspec (dcn-tc-dyn-general-fwd-name dt tb bdt nil)
+                           (dcn-tc-dyn-general-fwd-ptx dt tb bdt nil) 256 0))))
+      (if (not (dcntcdyncfg-train c))
+        (list k-fwd)
+        (let* ((bwd-tb (not tb))
+               (k-dx (if fast
+                       nil
+                       (list (kspec (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb nil)
+                                    (dcn-tc-dyn-general-bwd-dx-ptx dt bwd-tb nil) 256 0))))
+               (k-p (kspec (tbwd/dcn-tc-bwd-prep8w-nodx0-name dt) (tbwd/dcn-tc-bwd-prep8w-nodx0-ptx dt) 256 0)))
+          (append (list k-fwd) k-dx (list k-p))))))
+
   ;; Builds layer parameter keys ("w.0" "b.0" ... "w.(L-1)" "b.(L-1)").
   (def- layer-param-keys ((i i64) (l i64) (pre-w str) (pre-b str) (acc (list str))) -> (list str)
     (if (fx>= i l) (reverse acc)
@@ -1529,4 +1550,73 @@
 
   ;; Compiles an L-layer DCN-V2 infer or train model into a CUDA-Graph-capturable PLAN_CREATE body.
   (def dcn-tc-dyn-plan-compile! ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str))) -> DcnTcDynPlan
-    (dcn-tc-dyn-plan-compile-ex! c kids refs nil)))
+    (dcn-tc-dyn-plan-compile-ex! c kids refs nil))
+
+  ;; Emits params-only (no dx0/yb) backward layers l down to 0; skips l=0 dX GEMM (matches x0.requires_grad=False).
+  (def- emit-dcn-bwd-params-only ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str)) (l i64)
+                                  (g-ref str) (xs (list str)) (p Pe) (dws (list i64)) (dbs (list i64))) -> (pair Pe (pair (list i64) (list i64)))
+    (if (fx< l 0)
+      (cons p (cons dws dbs))
+      (let* ((dt (dcntcdyncfg-prec c))
+             (dts (str dt))
+             (b (dcntcdyncfg-b c))
+             (d (dcntcdyncfg-d c))
+             (bd (fx* b d))
+             (tb (dcntcdyncfg-tb c))
+             (bwd-tb (not tb))
+             (fast (dcn-tc-dyn-fast-p b d d))
+             (last-p (fx= l 0))
+             (x0-ref (ref-of refs "x0"))
+             (w-ref (ref-of refs (cat "w." (str l))))
+             (xl-ref (car xs))
+             (p1 (pe-alloc p dt bd nil))
+             (r-dy (last-reg p1))
+             (p2 (pe-alloc p1 'f32 d t))
+             (r-db (last-reg p2))
+             (kp (tbwd/dcn-tc-bwd-prep8w-nodx0-name dt))
+             (pgx (tbwd/dcn-tc-bwd-prep8w-grid-x d))
+             (pgy (tbwd/dcn-tc-bwd-prep8w-grid-y b d))
+             (p3 (pe-klaunch p2 kids kp pgx pgy 256 0
+                             (list (cat "r:" dts ":" g-ref) (cat "r:" dts ":" x0-ref)
+                                   (cat "w:" dts ":" (rref r-dy)) (cat "w:f32:" (rref r-db))
+                                   (cat "s:u32:" (str b)) (cat "s:u32:" (str d)))))
+             (p4 (if tb
+                   (pe-lt-gemm p3 (rref r-dy) xl-ref d d b t nil dt)
+                   (pe-lt-gemm p3 xl-ref (rref r-dy) d d b t nil dt)))
+             (r-dw (last-reg p4))
+             (p5 (cond
+                   (last-p p4)
+                   (fast (pe-lt-gemm-acc p4 (rref r-dy) w-ref g-ref b d d nil bwd-tb dt))
+                   (t (let* ((pa (pe-alloc p4 dt bd nil)) (r-gp (last-reg pa))
+                             (kdx (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb nil))
+                             (gx (dcn-tc-dyn-general-grid-x d)) (gy (dcn-tc-dyn-general-grid-y b))
+                             (dx-args (list (cat "r:" dts ":" (rref r-dy)) (cat "r:" dts ":" w-ref)
+                                            (cat "r:" dts ":" g-ref) (cat "w:" dts ":" (rref r-gp))
+                                            (cat "s:u32:" (str b)) (cat "s:u32:" (str d)) (cat "s:u32:" (str d)))))
+                        (pe-klaunch pa kids kdx gx gy 256 0 dx-args)))))
+             (r-gprev
+               (cond
+                 (last-p -1)
+                 (fast (last-reg p5))
+                 (t (fx- (last-reg p5) 1)))))
+        (emit-dcn-bwd-params-only c kids refs (fx- l 1) (if last-p "" (rref r-gprev))
+                                  (cdr xs) p5 (cons r-dw dws) (cons r-db dbs)))))
+
+  ;; Compiles an L-layer DCN-V2 params-only training plan (no dx0/yb, outputs: out, dw.0, db.0, ...).
+  ;; dW matches FP64 within dtype tolerance (cuBLASLt may select a different GEMM kernel vs the full plan).
+  (def dcn-tc-dyn-plan-compile-params-only! ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str))) -> DcnTcDynPlan
+    (let* ((_c (check-cfg! "dcn-tc-dyn-plan-compile-params-only!" c))
+           (c-fwd (make-dcntcdyncfg (dcntcdyncfg-b c) (dcntcdyncfg-d c) (dcntcdyncfg-layers c)
+                                    (dcntcdyncfg-prec c) nil (dcntcdyncfg-tb c) (dcntcdyncfg-bias-dt c)))
+           (x0-ref (ref-of refs "x0"))
+           (fwd (emit-dcn-fwd-layers c-fwd kids refs 0 x0-ref (make-pe nil 0) nil nil))
+           (pf (car fwd)) (xs-all (car (cdr fwd)))
+           (r-fwd-out (fx- (pe-next pf) 2)))
+      (if (not (dcntcdyncfg-train c))
+        (make-dcntcdynplan (reverse (pe-rev pf)) (list r-fwd-out) (list "out") (pe-next pf))
+        (let* ((bwd (emit-dcn-bwd-params-only c kids refs (fx- (dcntcdyncfg-layers c) 1)
+                                              (ref-of refs "d_out") (cdr xs-all) pf nil nil))
+               (pb (car bwd)) (dws (car (cdr bwd))) (dbs (cdr (cdr bwd)))
+               (out-regs (cons r-fwd-out (interleave-regs dws dbs nil)))
+               (out-keys (cons "out" (layer-param-keys 0 (dcntcdyncfg-layers c) "dw." "db." nil))))
+          (make-dcntcdynplan (reverse (pe-rev pb)) out-regs out-keys (pe-next pb)))))))
