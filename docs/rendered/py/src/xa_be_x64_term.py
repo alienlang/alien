@@ -3521,12 +3521,12 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 238) or
+            (op > 242) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..238 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..242 at #" + str(idx)), errs)
         elif al_num_eq(op, 191):
             if ((tail(ins) is None) or
                 ((tail(tail(ins)) is None) and
@@ -3709,6 +3709,9 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
         al_num_eq(op, 158) or
         al_num_eq(op, 159) or
         al_num_eq(op, 160) or
+        al_num_eq(op, 240) or
+        al_num_eq(op, 241) or
+        al_num_eq(op, 242) or
         al_num_eq(op, 164) or
         al_num_eq(op, 165) or
         al_num_eq(op, 166) or
@@ -3762,7 +3765,7 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return errs
         else:
             return cons(("invalid FMA/dot/FP16 operand at #" + str(idx)), errs)
-    elif (al_num_eq(op, 155) or al_num_eq(op, 157)):
+    elif (al_num_eq(op, 155) or al_num_eq(op, 157) or al_num_eq(op, 239)):
         if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
             al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
             numberp(nth(3, ins)) and
