@@ -2868,6 +2868,7 @@ xa_rt_sha512_probe_onto(Acc) ->
     xa_asm(
         Acc,
         label("rt_sha512_hw_probe"),
+        xor_rr(11, 11),
         mov_rrip(8, "rt_cli_envp"),
         cmp_ri(8, 0),
         jcc("e", ".Lshap_cpuid"),
@@ -2901,14 +2902,24 @@ xa_rt_sha512_probe_onto(Acc) ->
         label(".Lshap_env_hit"),
         movzx_rm8(0, 9, 0),
         cmp_ri(0, 49),
-        jcc("ne", ".Lshap_env_lp"),
+        jcc("ne", ".Lshap_env_chk2"),
         movzx_rm8(0, 9, 1),
         cmp_ri(0, 0),
         jcc("ne", ".Lshap_env_lp"),
         add_ri(4, 24),
         mov_ri(0, 1),
         ret(),
+        label(".Lshap_env_chk2"),
+        cmp_ri(0, 50),
+        jcc("ne", ".Lshap_env_lp"),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lshap_env_lp"),
+        mov_ri(11, 1),
+        jmp(".Lshap_env_done"),
         label(".Lshap_env_none"),
+        xor_rr(11, 11),
+        label(".Lshap_env_done"),
         add_ri(4, 24),
         label(".Lshap_cpuid"),
         push(3),
@@ -2921,6 +2932,7 @@ xa_rt_sha512_probe_onto(Acc) ->
         jcc("ne", ".Lshap_done"),
         xor_rr(1, 1),
         xgetbv(),
+        mov_rr(10, 0),
         and_ri(0, 6),
         cmp_ri(0, 6),
         jcc("ne", ".Lshap_done"),
@@ -2932,10 +2944,21 @@ xa_rt_sha512_probe_onto(Acc) ->
         mov_ri(0, 7),
         xor_rr(1, 1),
         cpuid(),
+        mov_rr(9, 3),
         and_ri(3, 264),
         cmp_ri(3, 264),
         jcc("ne", ".Lshap_done"),
         mov_ri(8, 3),
+        test_rr(11, 11),
+        jcc("ne", ".Lshap_done"),
+        and_ri(10, 230),
+        cmp_ri(10, 230),
+        jcc("ne", ".Lshap_done"),
+        mov_ri(0, 3221291040),
+        and_rr(9, 0),
+        cmp_rr(9, 0),
+        jcc("ne", ".Lshap_done"),
+        mov_ri(8, 7),
         label(".Lshap_done"),
         pop(3),
         mov_rr(0, 8),
@@ -4010,27 +4033,37 @@ xa_rt_aead_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_seal", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_aead_seal", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_aead_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_hmac_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_sha512", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_sha384", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_w1d_pqc_hw_flags", RtNames)))).
 
 %% Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 xa_rt_aead_x64_ir() ->
-    lists:reverse(begin
-    _Th1 = nil,
-    _Th2 = xa_rt_aead_probe_onto(_Th1),
-    _Th3 = xa_rt_aead_ecb_onto(_Th2),
-    _Th4 = xa_rt_aead_gcm128_onto(_Th3),
-    _Th5 = xa_rt_aead_gcm256_onto(_Th4),
-    _Th6 = xa_rt_aead_chacha20_onto(_Th5),
-    _Th7 = xa_rt_sha512_probe_onto(_Th6),
-    _Th8 = xa_rt_sha512_blocks_onto(_Th7),
-    _Th9 = xa_rt_pqc_probe_onto(_Th8),
-    _Th10 = xa_rt_keccak1x_onto(_Th9),
-    _Th11 = xa_rt_keccak4x_onto(_Th10),
-    _Th12 = xa_rt_ntt_avx2_onto(_Th11),
-    xa_rt_pqmul_avx2_onto(_Th12)
-end).
+    xa_append_fast(
+        lists:reverse(begin
+            _Th1 = nil,
+            _Th2 = xa_rt_aead_probe_onto(_Th1),
+            _Th3 = xa_rt_aead_ecb_onto(_Th2),
+            _Th4 = xa_rt_aead_gcm128_onto(_Th3),
+            _Th5 = xa_rt_aead_gcm256_onto(_Th4),
+            _Th6 = xa_rt_aead_chacha20_onto(_Th5),
+            _Th7 = xa_rt_sha512_probe_onto(_Th6),
+            _Th8 = xa_rt_sha512_blocks_onto(_Th7),
+            _Th9 = xa_rt_pqc_probe_onto(_Th8),
+            _Th10 = xa_rt_keccak1x_onto(_Th9),
+            _Th11 = xa_rt_keccak4x_onto(_Th10),
+            _Th12 = xa_rt_ntt_avx2_onto(_Th11),
+            xa_rt_pqmul_avx2_onto(_Th12)
+        end),
+        xa_rt_aead_simd_x64_ir()
+    ).
 
 %% Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
 % local
