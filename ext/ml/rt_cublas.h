@@ -258,6 +258,12 @@ static cublasStatus_t rt_cublas_math16_leave(RtState *st, bool entered, cublasSt
     return status == CUBLAS_STATUS_SUCCESS ? restored : status;
 }
 
+/* Enters CUBLAS_DEFAULT_MATH for FP32 Tensor-Core TF32 calls (restored to CUBLAS_PEDANTIC_MATH by
+ * rt_cublas_math16_leave). */
+static bool rt_cublas_math_tf32_enter(RtState *st) {
+    return st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS;
+}
+
 /* Launches a validated GEMM via classic cuBLAS, also used as the autotune baseline. */
 static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
                                              int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
@@ -269,9 +275,16 @@ static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const
     const void *ap = (const void *)(uintptr_t)a->dev_ptr, *bp = (const void *)(uintptr_t)b->dev_ptr;
     void *cp = (void *)(uintptr_t)c->dev_ptr;
     const float alpha = 1.0f, beta = 0.0f;
-    if (a->dtype == DT_F32)
+    if (a->dtype == DT_F32) {
+        if (st->tf32 && st->cublas.cublasGemmEx && !st->cu.is_mock && rt_cublas_math_tf32_enter(st)) {
+            cublasStatus_t status = st->cublas.cublasGemmEx(
+                st->cublas.handle, opb, opa, n, m, k, &alpha, bp, CUDA_R_32F, ldb, ap, CUDA_R_32F, lda,
+                &beta, cp, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            return rt_cublas_math16_leave(st, true, status);
+        }
         return st->cublas.cublasSgemm_v2(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, ldb, ap, lda,
                                          &beta, cp, ldc);
+    }
     if (a->dtype == DT_F64) {
         const double d_alpha = 1.0, d_beta = 0.0;
         return st->cublas.cublasDgemm_v2(st->cublas.handle, opb, opa, n, m, k, &d_alpha, bp, ldb, ap, lda,
@@ -385,8 +398,9 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     int ldc = (int)N;
 
     /* Strict IEEE FP32 skinny-M GEMM (1 <= M <= 64, NN/NT): covers GEMM / GEMM_INTO / MATMUL
-     * and the non-cuBLASLt GEMM_EPI fallback (fused bias/ReLU GEMM_EPI tries cuBLASLt first). */
-    if (A->dtype == DT_F32 && !ta && M <= 64 && !st->cu.is_mock) {
+     * and the non-cuBLASLt GEMM_EPI fallback (fused bias/ReLU GEMM_EPI tries cuBLASLt first).
+     * Skipped when st->tf32 is enabled so TF32 Tensor Cores handle FP32 GEMMs consistently. */
+    if (A->dtype == DT_F32 && !st->tf32 && !ta && M <= 64 && !st->cu.is_mock) {
         int sk = rt_sk_gemm_f32(st, A->dev_ptr, B->dev_ptr, C->dev_ptr, (int)M, (int)N, (int)K,
                                 tb, lda, ldb, ldc, 1.0f, 0.0f, false, NULL, errbuf, errsz);
         if (sk != 0) return sk > 0;
@@ -486,14 +500,27 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     if (A->dtype == DT_F32) {
         float alpha = 1.0f;
         float beta = 0.0f;
-        status = st->cublas.cublasSgemmStridedBatched(
-            st->cublas.handle, opB, opA, m, n, k,
-            &alpha,
-            (const float *)(uintptr_t)B->dev_ptr, ldb, strideB,
-            (const float *)(uintptr_t)A->dev_ptr, lda, strideA,
-            &beta,
-            (float *)(uintptr_t)C->dev_ptr, ldc, strideC,
-            (int)batch);
+        if (st->tf32 && st->cublas.cublasGemmStridedBatchedEx && !st->cu.is_mock && rt_cublas_math_tf32_enter(st)) {
+            status = rt_cublas_math16_leave(st, true, st->cublas.cublasGemmStridedBatchedEx(
+                st->cublas.handle, opB, opA, m, n, k,
+                &alpha,
+                (const void *)(uintptr_t)B->dev_ptr, CUDA_R_32F, ldb, strideB,
+                (const void *)(uintptr_t)A->dev_ptr, CUDA_R_32F, lda, strideA,
+                &beta,
+                (void *)(uintptr_t)C->dev_ptr, CUDA_R_32F, ldc, strideC,
+                (int)batch,
+                CUBLAS_COMPUTE_32F_FAST_TF32,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else {
+            status = st->cublas.cublasSgemmStridedBatched(
+                st->cublas.handle, opB, opA, m, n, k,
+                &alpha,
+                (const float *)(uintptr_t)B->dev_ptr, ldb, strideB,
+                (const float *)(uintptr_t)A->dev_ptr, lda, strideA,
+                &beta,
+                (float *)(uintptr_t)C->dev_ptr, ldc, strideC,
+                (int)batch);
+        }
     } else if (A->dtype == DT_F64) {
         double alpha = 1.0;
         double beta = 0.0;
@@ -648,6 +675,17 @@ static bool rt_cublas_bmm_ex_raw(RtState *st, const RtSlot *A, const RtSlot *B, 
             (void *)(uintptr_t)C->dev_ptr, dt_c, ldc, strideC,
             (int)batch,
             CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else if (st->tf32 && !st->cu.is_mock && rt_cublas_math_tf32_enter(st)) {
+        status = rt_cublas_math16_leave(st, true, st->cublas.cublasGemmStridedBatchedEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, CUDA_R_32F, ldb, strideB,
+            (const void *)(uintptr_t)A->dev_ptr, CUDA_R_32F, lda, strideA,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, CUDA_R_32F, ldc, strideC,
+            (int)batch,
+            CUBLAS_COMPUTE_32F_FAST_TF32,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else {
         status = st->cublas.cublasGemmStridedBatchedEx(
