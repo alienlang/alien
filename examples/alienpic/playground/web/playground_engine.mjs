@@ -199,6 +199,9 @@ function callWasmBytes(exp, fn, inBytes = null, initCap = 65536, hasErrSentinel 
       rc = Number(inBytes === null ? fn(outPtr, BigInt(cap)) : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap)));
     }
     if (rc >= 0) {
+      if (!Number.isSafeInteger(rc) || rc > cap) {
+        throw new Error(`wasm output length out of bounds: rc=${rc} cap=${cap}`);
+      }
       return { ok: true, rc, bytes: new Uint8Array(memory.buffer, outPtr, rc).slice() };
     }
     if (hasErrSentinel && rc <= -1000000) {
@@ -794,6 +797,14 @@ export async function createPlaygroundEngine({
     skipReload = false,
     skipOsGate = false,
   } = {}) {
+    // Snapshot mutable caller-supplied bodyBytes synchronously into freshly owned bytes
+    // before any await (`.slice()` guarantees a copy even for ArrayBuffer / SharedArrayBuffer).
+    const ownedBodyBytes = bodyBytes == null
+      ? null
+      : (ArrayBuffer.isView(bodyBytes)
+          ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength).slice()
+          : new Uint8Array(bodyBytes).slice());
+    bodyBytes = ownedBodyBytes;
     return (async () => {
       const t0 = nowFn();
       const isInternalSession = _internalToken === INTERNAL_SESSION_TOKEN && method === "POST" && path === "/api/auth/session";
@@ -1066,12 +1077,22 @@ export async function createPlaygroundEngine({
         }
       }
 
-      const res = await runRequestDirectUnlocked({
-        method: "POST",
-        path: `/api/posts/${rec.normalizedArgs.post_id}/like`,
-        skipReload: true,
-        skipOsGate: true,
-      });
+      let res;
+      try {
+        res = await runRequestDirectUnlocked({
+          method: "POST",
+          path: `/api/posts/${rec.normalizedArgs.post_id}/like`,
+          skipReload: true,
+          skipOsGate: true,
+        });
+      } catch (err) {
+        rec.state = "STALE";
+        return { ok: false, error: String(err?.message || err) };
+      }
+      if (!res || res.status < 200 || res.status >= 300) {
+        rec.state = "STALE";
+        return { ok: false, error: `HTTP ${res?.status ?? 0}: ${res?.body || "like failed"}`, response: res };
+      }
       rec.used = true;
       rec.state = "CONSUMED";
       return { ok: true, response: res };
