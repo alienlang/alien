@@ -36,6 +36,7 @@
     "ext/touch/android/src/main/java/com/alien/touch/AlienTouchHost.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienNativeRegistries.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienNavTransition.java"
+    "ext/touch/android/src/main/java/com/alien/touch/AlienReconcilerSupport.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java"
     "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"

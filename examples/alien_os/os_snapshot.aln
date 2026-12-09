@@ -7,6 +7,14 @@
   (import json :as json)
   (import os_kernel :as k)
 
+  ;; Read a bounded i64 field from `m`, returning `-1` when absent or out of range.
+  (def- num-fld ((m (map str any)) (k str)) -> i64
+    (k/os-as-i64 (get-or m k nil) -1))
+
+  ;; True when field `k` in `m` equals `v`.
+  (def- eq-fld ((m (map str any)) (k str) (v any)) -> bool
+    (equal (get-or m k nil) v))
+
   ;; Keep counters in the range understood by the pure demo kernel.
   (def- counter-p ((v any) (lo i64)) -> bool
     (fx>= (k/os-as-i64 v -1) lo))
@@ -36,24 +44,23 @@
     (if (fx= i (len specs)) t
       (let* ((spec (at specs i)) (nm (at spec 0)) (d (get-or doms nm nil)))
         (and (mapp d) (fx= (map-len d) 7)
-             (fx= (k/os-as-i64 (get-or d "id" nil) -1) i) (equal (get-or d "name" nil) nm)
-             (equal (get-or d "role" nil) (at spec 1)) (equal (get-or d "supervisor" nil) (at spec 2))
-             (equal (get-or d "status" nil) "running")
-             (if (or (equal nm "kernel") (equal nm "init"))
-               (fx= (k/os-as-i64 (get-or d "restarts" nil) -1) 0)
-               (counter-p (get-or d "restarts" nil) 0))
-             (fx= (k/os-as-i64 (get-or d "heap_kb" nil) -1) (at spec 3))
+             (fx= (num-fld d "id") i) (eq-fld d "name" nm)
+             (eq-fld d "role" (at spec 1)) (eq-fld d "supervisor" (at spec 2))
+             (eq-fld d "status" "running")
+             (let ((rs (num-fld d "restarts")))
+               (if (or (equal nm "kernel") (equal nm "init")) (fx= rs 0) (fx>= rs 0)))
+             (fx= (num-fld d "heap_kb") (at spec 3))
              (domains-p specs doms (fx+ i 1))))))
 
   ;; Verify immutable object metadata and authoritative epoch; `invalidate-object` only retires at epoch 10^12.
   (def- objects-p ((specs (vec any)) (objs (map str any)) (i i64)) -> bool
     (if (fx= i (len specs)) t
       (let* ((spec (at specs i)) (id (at spec 0)) (o (get-or objs id nil)))
-        (and (mapp o) (fx= (map-len o) 6) (equal (get-or o "id" nil) id)
-             (equal (get-or o "kind" nil) (at spec 1)) (equal (get-or o "name" nil) (at spec 2))
-             (equal (get-or o "owner" nil) (at spec 3)) (counter-p (get-or o "epoch" nil) 1)
+        (and (mapp o) (fx= (map-len o) 6) (eq-fld o "id" id)
+             (eq-fld o "kind" (at spec 1)) (eq-fld o "name" (at spec 2))
+             (eq-fld o "owner" (at spec 3)) (counter-p (get-or o "epoch" nil) 1)
              (let ((active (get-or o "active" nil))
-                   (ep (k/os-as-i64 (get-or o "epoch" nil) -1)))
+                   (ep (num-fld o "epoch")))
                (and (json/json-bool-p active) (or (json/json-true-p active) (fx= ep 1000000000000))))
              (objects-p specs objs (fx+ i 1))))))
 
@@ -69,7 +76,7 @@
         (and (fx= (map-len c) 8) (fx>= pnum 1) (fx< pnum num) (mapp p)
              (equal (get-or p "obj_id" nil) (get c "obj_id"))
              (equal (get-or p "obj_epoch" nil) (get c "obj_epoch"))
-             (let ((pr (k/os-as-i64 (get-or p "rights" nil) -1)))
+             (let ((pr (num-fld p "rights")))
                (and (fx>= pr 0) (fx= (fxand pr 32) 32) (fx= (fxand pr rights) rights)))))))
 
   ;; Check complete slot IDs, references, rights, and the acyclic delegation forest of depth at most 8.
@@ -80,9 +87,9 @@
              (reference-p doms (get-or c "owner" nil))
              (let* ((oid (get-or c "obj_id" nil))
                     (o (if (stringp oid) (get-or objs oid nil) nil))
-                    (ep (k/os-as-i64 (get-or c "obj_epoch" nil) -1))
-                    (rights (k/os-as-i64 (get-or c "rights" nil) -1))
-                    (slot-epoch (k/os-as-i64 (get-or c "slot_epoch" nil) -1))
+                    (ep (num-fld c "obj_epoch"))
+                    (rights (num-fld c "rights"))
+                    (slot-epoch (num-fld c "slot_epoch"))
                     (active (get-or c "active" nil)))
                (and (mapp o) (fx>= ep 1) (fx<= ep (get o "epoch"))
                     (fx>= rights 0) (fx<= rights 255) (json/json-bool-p active)
@@ -108,7 +115,7 @@
   ;; Check that frame states are compatible with move counts, tombstones, and reclamation.
   (def- frame-history-p ((f (map str any)) (doms (map str any))) -> bool
     (let ((state (get-or f "state" nil)) (owner (get f "owner")) (prev (get-or f "prev_owner" nil))
-          (moves (k/os-as-i64 (get-or f "moves" nil) -1)) (ts (get-or f "tombstones" nil)))
+          (moves (num-fld f "moves")) (ts (get-or f "tombstones" nil)))
       (and (vecp ts) (fx<= (len ts) 7) (fx>= moves 0)
            (cond
              ((equal state "owned") (and (fx= moves 0) (fx= (len ts) 0) (equal prev "")))
@@ -126,7 +133,7 @@
     (if (null ids) (fx= acc budget)
       (let* ((id (car ids)) (num (id-number id 102)) (f (get frames id)))
         (and (fx>= num 0) (fx< num limit) (mapp f) (fx= (map-len f) 8)
-             (equal (get-or f "id" nil) id) (reference-p doms (get-or f "owner" nil))
+             (eq-fld f "id" id) (reference-p doms (get-or f "owner" nil))
              (let ((label (get-or f "label" nil)) (data (get-or f "data" nil)))
                (and (stringp label) (fx>= (len label) 1) (fx<= (len label) 64) (k/os-text-safe-p label nil)
                     (stringp data) (fx<= (len data) 4096)))
@@ -152,8 +159,8 @@
                (counts (map str i64)) (next-srcs (map str str))) -> bool
     (if (fx< i 0) t
       (let ((x (at xs i)))
-        (and (mapp x) (fx= (map-len x) 5) (fx>= seq 1) (fx= (k/os-as-i64 (get-or x "seq" nil) -1) seq)
-             (fx= (k/os-as-i64 (get-or x "bytes" nil) -1) 4096)
+        (and (mapp x) (fx= (map-len x) 5) (fx>= seq 1) (fx= (num-fld x "seq") seq)
+             (fx= (num-fld x "bytes") 4096)
              (let ((id (get-or x "frame" nil)) (src (get-or x "src" nil)) (dst (get-or x "dst" nil)))
                (and (reference-p frames id) (reference-p doms src) (reference-p doms dst) (not (equal src dst))
                     (let ((retained (fx+ (get-or counts id 0) 1)))
@@ -172,10 +179,10 @@
          (let* ((doms (get-or st "domains" nil)) (objs (get-or st "objects" nil))
                 (caps (get-or st "caps" nil)) (frames (get-or st "frames" nil))
                 (fs (get-or st "fs" nil)) (ipc (get-or st "ipc" nil)) (audit (get-or st "audit" nil))
-                (nc (k/os-as-i64 (get-or st "next_cap" nil) -1))
-                (nf (k/os-as-i64 (get-or st "next_frame" nil) -1))
-                (ni (k/os-as-i64 (get-or st "next_ipc" nil) -1)))
-           (and (counter-p (get-or st "tick" nil) 1) (fx= (k/os-as-i64 (get-or st "next_obj" nil) -1) 5)
+                (nc (num-fld st "next_cap"))
+                (nf (num-fld st "next_frame"))
+                (ni (num-fld st "next_ipc")))
+           (and (counter-p (get-or st "tick" nil) 1) (fx= (num-fld st "next_obj") 5)
                 (mapp doms) (fx= (map-len doms) 7)
                 (domains-p (k/os-domain-specs) doms 0)
                 (mapp objs) (fx= (map-len objs) 4) (objects-p (k/os-object-specs) objs 0)

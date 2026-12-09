@@ -733,6 +733,66 @@
          (chk "non-hot-overwrite-moves-hash-entry" (and (fx= old6 -1) (fx= new6 6))))))
 
 ;; ---------------------------------------------------------------------------
+;; 7. H3 + M3 + M4: chunked fd-pread WAL replay across >4 MiB chunks & hard WAL ceiling
+;; ---------------------------------------------------------------------------
+
+;; Build a big text payload of n bytes for multi-chunk WAL replay tests.
+(def- big-text ((n i64)) -> str
+  (bytes-from-tvec (u8-vec-make n 65) 0 n))
+
+;; Commit 6 rows of ~1 MiB each into a WalDb (creating a ~6 MiB WAL spanning >1 4 MiB replay chunk), then verify
+;; chunked wal-replay-file recovery, torn-tail recovery, mid-log corruption fail-closed, and WAL hard ceiling rejection.
+(def- h3-wal-replay-suite ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat work "/h3_chunked"))
+         (_m (sys-mkdir d))
+         (sc (dbt/make-tableschema 1 "blobs" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "data" 'text nil "")) nil 'wal))
+         (payload (big-text 900000))
+         (db0 (match (wal/wal-db-create d "0123456789abcdef" (wal/WalSyncAlways) 100)
+                ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (db1 (match (wal/wal-db-create-table db0 sc)
+                ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (db2 (h3-put-blobs db1 1 6 payload))
+         (_cl (wal/wal-db-close db2))
+         ;; Reopen via chunked wal-replay-file across > 5.4 MiB WAL (multiple 4 MiB pread chunks).
+         (rec (wal/wal-db-recover d))
+         (ok-rec (match rec
+                   ((res/Ok s) (and (fx= (st/db-snap-count s 1) 6) (fx= (st/dbsnap-lsn s) 7)))
+                   ((res/Err _) nil)))
+         ;; Append a torn tail (20 bytes of junk) -> chunked replay must recover all 6 rows cleanly with rollover!
+         (wpath (cat d "/wal.1.adbw"))
+         (wsize0 (file-size wpath))
+         (wfd (fd-open wpath 2 420))
+         (_tw (if (fx>= wfd 0) (fd-pwrite wfd "01234567890123456789" wsize0) -1))
+         (_tc (if (fx>= wfd 0) (fd-close wfd) 0))
+         (ok-torn (match (wal/wal-db-open d (wal/WalSyncAlways) 100)
+                    ((res/Err _) nil)
+                    ((res/Ok dbo)
+                     (let* ((ok (and (fx= (wal/waldb-epoch dbo) 2) (fx= (st/db-snap-count (wal/waldb-snap dbo) 1) 6)))
+                            (_c (wal/wal-db-close dbo)))
+                       ok))))
+         ;; Hard WAL ceiling: a WalWriter positioned at WAL-HARD-CEILING - 10 rejects a 20-byte append with DbErrRange.
+         (ce-path (cat d "/ceil.adbw"))
+         (cfd (fd-open ce-path 22 420))
+         (_cw0 (if (fx>= cfd 0) (fd-ftruncate cfd (fx- (wal/WAL-HARD-CEILING) 10)) -1))
+         (cw (wal/wal-writer-open cfd (fx- (wal/WAL-HARD-CEILING) 10) (wal/WalSyncUnbuffered) 32768))
+         (ok-ceil (match (wal/wal-writer-append-checked cw "01234567890123456789" nil)
+                    ((wal/WalWriteErr _ (dbt/DbErrRange _)) t)
+                    (_ nil)))
+         (_ccl (wal/wal-writer-close cw)))
+    (and (chk "H3-chunked-wal-replay-multi-chunk-exact" (and (fx> wsize0 5000000) ok-rec))
+         (chk "H3-chunked-wal-replay-torn-tail-rollover" ok-torn)
+         (chk "H3-wal-hard-ceiling-fails-closed" ok-ceil))))
+
+;; Insert blob rows i..n into WalDb.
+(def- h3-put-blobs ((db wal/WalDb) (i i64) (n i64) (payload str)) -> wal/WalDb (!fs)
+  (if (fx> i n)
+    db
+    (match (wal/wal-db-put-row db 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbText payload))) nil)
+      ((res/Ok db2) (h3-put-blobs db2 (fx+ i 1) n payload))
+      ((res/Err e) (error (dbt/db-err-msg e))))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -749,9 +809,10 @@
          (d (in-storage-scratch "edit" (lambda ((w str)) -> bool (edit-suite w))))
          (e (wal-suite))
          (f (hot-suite))
-         (ok (and a b0 b c c1 c2 c3 d e f)))
+         (g (in-storage-scratch "h3wal" (lambda ((w str)) -> bool (h3-wal-replay-suite w))))
+         (ok (and a b0 b c c1 c2 c3 d e f g)))
     (progn
       (say (if ok
-             "[PASS] w8_wal_pager_test: bulk load edges, eviction, crash + torn recovery, APG1 audit, WAL frame parity"
+             "[PASS] w8_wal_pager_test: bulk load edges, eviction, crash + torn recovery, APG1 audit, WAL frame parity, H3 chunked replay"
              "[FAIL] w8_wal_pager_test"))
       (if ok 0 1))))

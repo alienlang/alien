@@ -128,12 +128,12 @@ static const char *g_kvm_dev = "/dev/kvm"; /* --kvm-dev: lets tests prove valida
  * this handler first, so KVM_RUN would otherwise enter the guest with no signal pending and a guest that never
  * exits again (the watchdog's spinning fixture) would run unbounded. immediate_exit makes that KVM_RUN return
  * EINTR at once, as kvm_smp_net's vm_finish does for its vCPUs. */
-static struct kvm_run *volatile g_stop_run = NULL;
+static struct kvm_run *g_stop_run = NULL;
 
 static void on_stop_signal(int sig) {
     g_stop_signal = sig;
-    struct kvm_run *run = g_stop_run;
-    if (run != NULL) run->immediate_exit = 1;
+    struct kvm_run *run = __atomic_load_n(&g_stop_run, __ATOMIC_ACQUIRE);
+    if (run != NULL) __atomic_store_n(&run->immediate_exit, 1, __ATOMIC_RELEASE);
 }
 
 static uint64_t monotonic_ns(void) {
@@ -147,7 +147,7 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     while (done < len) {
         ssize_t n = write(fd, buf + done, len - done);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR && g_stop_signal == 0) continue;
             return -1;
         }
         if (n == 0) return -1;
@@ -333,6 +333,7 @@ static Com1Result com1_poll_stdin(Com1 *u, int timeout_ms) {
         if (space == 0) return COM1_RES_OK;
         ssize_t n;
         do {
+            if (g_stop_signal != 0) return COM1_RES_SIGNAL;
             n = read(STDIN_FILENO, u->rx_buf + u->rx_tail, space);
         } while (n < 0 && errno == EINTR);
         if (n > 0) {
@@ -581,12 +582,13 @@ static uint64_t vm_write_start_info(Vm *vm, const char *cmdline) {
 
 /* Only a missing, denied or non-KVM device is a skip; any later API or ioctl failure is a real error. */
 static int kvm_err_is_unavailable(int err) {
-    return err == ENOENT || err == ENODEV || err == EACCES || err == EPERM;
+    return err == ENOENT || err == ENODEV || err == EACCES || err == EPERM ||
+           err == EISDIR || err == ENXIO || err == ENOTDIR;
 }
 
 /* Opens the KVM device, returning the fd, or -EXIT_NO_KVM / -1 after printing the diagnostic. */
 static int kvm_open_checked(void) {
-    int fd = open(g_kvm_dev, O_RDWR | O_CLOEXEC);
+    int fd = open(g_kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) {
         int err = errno;
         if (kvm_err_is_unavailable(err)) {
@@ -595,6 +597,12 @@ static int kvm_open_checked(void) {
         }
         fprintf(stderr, "kvm_boot: open %s: %s\n", g_kvm_dev, strerror(err));
         return -1;
+    }
+    struct stat kst;
+    if (fstat(fd, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
+        fprintf(stderr, "[SKIP] kvm_boot: %s is not a character device\n", g_kvm_dev);
+        close(fd);
+        return -EXIT_NO_KVM;
     }
     int api = ioctl(fd, KVM_GET_API_VERSION, 0);
     if (api != 12) {
@@ -611,9 +619,47 @@ static int kvm_open_checked(void) {
     return fd;
 }
 
+static void vm_set_signal_mask(int vcpu_fd) {
+    sigset_t kicks, cur;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0) {
+        fprintf(stderr, "kvm_boot: sigprocmask query: %s\n", strerror(errno));
+        exit(1);
+    }
+    sigdelset(&cur, SIGUSR1);
+    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof smbuf);
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
+        fprintf(stderr, "kvm_boot: KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
+                strerror(errno));
+        if (sigprocmask(SIG_UNBLOCK, &kicks, NULL) != 0) {
+            fprintf(stderr, "kvm_boot: sigprocmask SIG_UNBLOCK: %s\n", strerror(errno));
+            exit(1);
+        }
+    }
+}
+
 static void vm_destroy(Vm *vm) {
-    if (g_stop_run == vm->run) g_stop_run = NULL; /* before munmap: the stop handler must never touch it */
+    sigset_t stop_set, prev_set;
+    sigemptyset(&stop_set);
+    sigaddset(&stop_set, SIGALRM);
+    sigaddset(&stop_set, SIGINT);
+    sigaddset(&stop_set, SIGTERM);
+    int blocked = 0;
+    if (__atomic_load_n(&g_stop_run, __ATOMIC_ACQUIRE) == vm->run) {
+        alarm(0);
+        if (sigprocmask(SIG_BLOCK, &stop_set, &prev_set) == 0) blocked = 1;
+        __atomic_store_n(&g_stop_run, NULL, __ATOMIC_RELEASE); /* before munmap: stop handler cannot run or touch it */
+    }
     if (vm->run != NULL && vm->run != MAP_FAILED) munmap(vm->run, vm->vcpu_mmap_size);
+    if (blocked) (void)sigprocmask(SIG_SETMASK, &prev_set, NULL);
     if (vm->vcpu_fd >= 0) close(vm->vcpu_fd);
     if (vm->ram != NULL && vm->ram != MAP_FAILED) munmap(vm->ram, (size_t)GUEST_RAM_SIZE);
     if (vm->vm_fd >= 0) close(vm->vm_fd);
@@ -850,7 +896,8 @@ static int vm_create_validated(Vm *vm, const ElfImage *image, const char *disk_p
         vm_destroy(vm);
         return 1;
     }
-    g_stop_run = vm->run;
+    __atomic_store_n(&g_stop_run, vm->run, __ATOMIC_RELEASE);
+    vm_set_signal_mask(vm->vcpu_fd);
 
     if (warm) {
 #ifdef KVM_CAP_ENFORCE_PV_FEATURE_CPUID
@@ -918,12 +965,25 @@ static void vm_dump_state(const Vm *vm, const char *reason) {
 typedef enum { VM_STOP_HALT, VM_STOP_PRE_BANNER, VM_STOP_BANNER, VM_STOP_PS, VM_STOP_EXCHANGE } VmStop;
 
 static int vm_run_until(Vm *vm, VmStop stop) {
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
     for (;;) {
         if (g_stop_signal != 0) return 128 + (int)g_stop_signal;
         int rc;
         do {
             if (g_stop_signal != 0) return 128 + (int)g_stop_signal;
             rc = ioctl(vm->vcpu_fd, KVM_RUN, 0);
+            if (rc < 0 && errno == EINTR) {
+                if (g_stop_signal != 0) return 128 + (int)g_stop_signal;
+                struct timespec zero = {0, 0};
+                int sig = sigtimedwait(&kicks, NULL, &zero);
+                if (sig > 0) {
+                    g_stop_signal = sig;
+                    __atomic_store_n(&vm->run->immediate_exit, 1, __ATOMIC_RELEASE);
+                    return 128 + (int)g_stop_signal;
+                }
+            }
         } while (rc < 0 && errno == EINTR);
         if (rc < 0) {
             fprintf(stderr, "kvm_boot: KVM_RUN: %s\n", strerror(errno));
@@ -1152,17 +1212,36 @@ static long parse_bounded_decimal(const char *s, long lo, long hi) {
     return v < lo ? -1 : v;
 }
 
-/* SIGALRM watchdog for --script runs: the handler only records the signal, so KVM_RUN returns EINTR. */
+/* SIGALRM watchdog for --script runs: leave SIGALRM unblocked (non-SA_RESTART) so blocking host
+ * syscalls break with EINTR too; on_stop_signal also sets immediate_exit = 1 to close the pre-KVM_RUN race. */
 static int arm_script_watchdog(unsigned seconds) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_stop_signal;
     if (sigaction(SIGALRM, &sa, NULL) != 0) return -1;
+    sigset_t alrm_mask;
+    sigemptyset(&alrm_mask);
+    sigaddset(&alrm_mask, SIGALRM);
+    if (sigprocmask(SIG_UNBLOCK, &alrm_mask, NULL) != 0) return -1;
     alarm(seconds);
     return 0;
 }
 
 int main(int argc, char **argv) {
+    struct sigaction sa_usr;
+    memset(&sa_usr, 0, sizeof sa_usr);
+    sa_usr.sa_handler = on_stop_signal;
+    if (sigaction(SIGUSR1, &sa_usr, NULL) != 0) {
+        fprintf(stderr, "kvm_boot: sigaction SIGUSR1: %s\n", strerror(errno));
+        return 1;
+    }
+    sigset_t usr_mask;
+    sigemptyset(&usr_mask);
+    sigaddset(&usr_mask, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &usr_mask, NULL) != 0) {
+        fprintf(stderr, "kvm_boot: sigprocmask SIGUSR1: %s\n", strerror(errno));
+        return 1;
+    }
     const char *kernel_path = NULL;
     const char *disk_path = NULL;
     const char *script_path = NULL;
@@ -1338,8 +1417,12 @@ int main(int argc, char **argv) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = on_stop_signal;
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
+        if (sigaction(SIGINT, &sa, NULL) != 0 || sigaction(SIGTERM, &sa, NULL) != 0) {
+            fprintf(stderr, "kvm_boot: sigaction SIGINT/SIGTERM: %s\n", strerror(errno));
+            if (tty_saved) (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
+            free(script_buf);
+            return 1;
+        }
     }
 
     Vm vm;

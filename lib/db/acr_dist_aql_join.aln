@@ -69,14 +69,20 @@
       (let ((r (daq/dist-aql-broadcast s (list (cons (pq/daq-op-cjoin) (pq/daq-cjoin-body (if (fx< lo 0) 0 lo) hi 1 t p))))))
         (cons (car r) (if (null (cdr r)) nil (sum-parts (cdr r) 0 0 0))))))
 
-  ;; Sum of the CJOIN aggregate replies; nil when one is malformed or a sum overflows.
+  ;; Sum of the CJOIN aggregate replies; nil when one is malformed or any 61-bit accumulation overflows.
   (def- sum-parts ((rss (list (list str))) (n i64) (sm i64) (nb i64)) -> (? (tuple i64 i64 i64))
     (if (null rss) (vec n sm nb)
       (let ((x (pq/daq-dec-cjoin-agg (car (car rss)))))
-        (if (null x) nil
-          (match (dbt/db-i64-add sm (at x 1))
-            ((res/Ok z) (sum-parts (cdr rss) (fx+ n (at x 0)) z (fx+ nb (at x 2))))
-            ((res/Err _) nil))))))
+        (if (or (null x) (fx< (at x 0) 0) (fx< (at x 2) 0)) nil
+          (match (dbt/db-i64-add n (at x 0))
+            ((res/Err _) nil)
+            ((res/Ok n2)
+             (match (dbt/db-i64-add sm (at x 1))
+               ((res/Err _) nil)
+               ((res/Ok sm2)
+                (match (dbt/db-i64-add nb (at x 2))
+                  ((res/Err _) nil)
+                  ((res/Ok nb2) (sum-parts (cdr rss) n2 sm2 nb2)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Secondary-Index Scatter-Gather

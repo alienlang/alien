@@ -25,14 +25,15 @@
 ;; sampled before polling, and how many subscriptions polled as changed.
 (struct Stats (total int) (open int) (prio int) (open-prio int) (revision i64) (dirty i64) (changed i64))
 
-;; The reactive handle and its revision after the boot reseed, the next pk, the next backup generation and the key.
-(struct Live (h int) (base i64) (next-id i64) (gen i64) (key str))
+;; The reactive handle and its revision after the boot reseed, the next pk, the next backup generation, key and data dir.
+(struct Live (h int) (base i64) (next-id i64) (gen i64) (key str) (dir str))
 
 ;; Everything the storage actor can answer; transport objects never cross the actor boundary.
 (data DbReply
   (RId (id i64))
   (RNotes (notes (list Note)))
   (RStats (stats Stats))
+  (RDashboard (notes (list Note)) (stats Stats))
   (RBlob (blob str) (gen i64))
   (RMissing)
   (RFull)
@@ -45,6 +46,7 @@
   (CDone (id i64) (reply (pid DbReply)))
   (CList (reply (pid DbReply)))
   (CStats (reply (pid DbReply)))
+  (CDashboard (reply (pid DbReply)))
   (CBackup (reply (pid DbReply)))
   (CStop (reply (pid DbReply))))
 
@@ -169,7 +171,41 @@
 
 ;; The same Live with a new next id or backup generation.
 (def- live-with ((l Live) (next-id i64) (gen i64)) -> Live
-  (make-live (live-h l) (live-base l) next-id gen (live-key l)))
+  (make-live (live-h l) (live-base l) next-id gen (live-key l) (live-dir l)))
+
+;; Trim trailing ASCII whitespace from s.
+(def- rtrim-ws ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (let ((b (byte s (fx- n 1)))) (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9))))
+      (rtrim-ws (sub s 0 (fx- n 1)))
+      s)))
+
+;; Load the persisted next backup generation from dir/backup_gen (1 when absent, -1 when corrupt).
+(def- load-backup-gen ((dir str)) -> i64 (!fs-ro !try)
+  (let ((p (cat dir "/backup_gen")))
+    (if (null (sys-stat p))
+      1
+      (match (res/from-try (xa-try (lambda () -> str (read-file p))))
+        ((res/Err _) -1)
+        ((res/Ok raw)
+         (let ((n (web/parse-nonneg-i64-strict (rtrim-ws raw))))
+           (if (and (not (null n)) (fx>= n 1)) n -1)))))))
+
+;; Atomically persist and sync the next backup generation in dir/backup_gen before returning a backup blob.
+(def- save-backup-gen ((dir str) (next-gen i64)) -> bool (!fs !try)
+  (let* ((tmp (cat dir "/backup_gen.tmp"))
+         (dst (cat dir "/backup_gen"))
+         (data (str next-gen))
+         (fd (fd-open tmp 22 420)))
+    (if (fx< fd 0) nil
+      (let* ((wrc (fd-pwrite fd data 0))
+             (src (if (fx= wrc (len data)) (fd-fdatasync fd) -1))
+             (crc (fd-close fd)))
+        (if (or (not (fx= wrc (len data))) (fx< src 0) (fx< crc 0))
+          nil
+          (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp dst))))
+            ((res/Err _) nil)
+            ((res/Ok ok) (and ok (fx>= (fd-fsync-dir dir) 0)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. The storage actor: the one owner of the table handle and the reactive handle
@@ -218,8 +254,11 @@
        (match (be/backup-enc-snap-export-siv snap "" (live-key l) (sys-random-bytes 16) (live-gen l))
          ((res/Err e) (send reply (RFail e)) (serve t1 l))
          ((res/Ok blob)
-          (send reply (RBlob blob (live-gen l)))
-          (serve t1 (live-with l (live-next-id l) (fx+ (live-gen l) 1)))))))))
+          (let ((next-gen (fx+ (live-gen l) 1)))
+            (if (not (save-backup-gen (live-dir l) next-gen))
+              (progn (send reply (RFail "backup generation persistence failed")) (serve t1 l))
+              (progn (send reply (RBlob blob (live-gen l)))
+                     (serve t1 (live-with l (live-next-id l) next-gen)))))))))))
 
 ;; Serve storage requests until CStop, which frees the reactive handle, then checkpoints and closes the table.
 (def- serve ((tb !i64-vec) (l Live)) -> i64 (!io !fs !fs-ro !try !actors !ffi)
@@ -228,6 +267,9 @@
     ((CDone id reply) (do-done tb l id reply))
     ((CList reply) (with-notes tb t1 ns (progn (send reply (RNotes ns)) (serve t1 l))))
     ((CStats reply) (send reply (RStats (react-read (live-h l) (live-base l)))) (serve tb l))
+    ((CDashboard reply)
+     (with-notes tb t1 ns
+       (progn (send reply (RDashboard ns (react-read (live-h l) (live-base l)))) (serve t1 l))))
     ((CBackup reply) (do-backup tb l reply))
     ((CStop reply)
      (let* ((_r (rx/react-close (live-h l))) (rc (ps/pschema-close tb))) (send reply (RClosed rc)) rc))))
@@ -238,11 +280,12 @@
 
 ;; Subscribe on a fresh reactive handle, reseed it from the recovered notes, report to parent and serve.
 ;; Subscriptions come first so the reseed itself flows through the incremental path (first poll is dirty).
-(def- db-serve-seeded ((tb !i64-vec) (h int) (ns (list Note)) (key str) (parent (pid DbReply))) -> i64
+(def- db-serve-seeded ((tb !i64-vec) (h int) (ns (list Note)) (key str) (dir str) (parent (pid DbReply))) -> i64
   (!io !fs !fs-ro !try !actors !ffi)
-  (if (and (react-subscribe-all h) (fx<= (len ns) (MAX-NOTES)) (react-seed h ns))
-    (progn (send parent (RId 0)) (serve tb (make-live h (rx/react-revision h) (fx+ (max-id ns 0) 1) 1 key)))
-    (let ((_r (rx/react-close h))) (send parent (RFail "reactive seed failed")) (ps/pschema-close tb))))
+  (let ((gen (load-backup-gen dir)))
+    (if (and (fx>= gen 1) (react-subscribe-all h) (fx<= (len ns) (MAX-NOTES)) (react-seed h ns))
+      (progn (send parent (RId 0)) (serve tb (make-live h (rx/react-revision h) (fx+ (max-id ns 0) 1) gen key dir)))
+      (let ((_r (rx/react-close h))) (send parent (RFail "reactive seed or backup_gen load failed")) (ps/pschema-close tb)))))
 
 ;; Owner actor body: open dir and a reactive handle, recover every committed note, seed and serve.
 ;; The affine table handle is created inside the actor because a closure cannot capture it.
@@ -251,7 +294,7 @@
     (cond
       ((ffi-ptr-null? h) (send parent (RFail "reactive open failed")) (ps/pschema-close t0))
       ((not (fx= (terr t0) 0)) (rx/react-close h) (send parent (RFail "open failed")) (ps/pschema-close t0))
-      (t (with-notes t0 t1 ns (db-serve-seeded t1 h ns key parent))))))
+      (t (with-notes t0 t1 ns (db-serve-seeded t1 h ns key dir parent))))))
 
 ;; Spawn the storage owner for dir and wait until it is ready (nil on failure).
 (def- db-start ((dir str) (key str)) -> (? (pid DbCmd)) (!io !fs !fs-ro !try !actors !ffi)
@@ -268,7 +311,8 @@
     (send owner (funcall mk me))
     ;; Match only DbReply constructors so unrelated mailbox messages stay queued for their owner.
     (recv-match
-      ((RId x) (RId x)) ((RNotes ns) (RNotes ns)) ((RStats x) (RStats x)) ((RBlob b g) (RBlob b g))
+      ((RId x) (RId x)) ((RNotes ns) (RNotes ns)) ((RStats x) (RStats x))
+      ((RDashboard ns x) (RDashboard ns x)) ((RBlob b g) (RBlob b g))
       ((RMissing) (RMissing)) ((RFull) (RFull)) ((RFail m) (RFail m)) ((RClosed rc) (RClosed rc))
       ((:after 10000) (RFail "storage actor timeout")))))
 
@@ -375,10 +419,10 @@
         ((RId id) (web/resp-json 201 (cat "{\"id\":" (str id) "}")))
         (r (reply-err r))))))
 
-;; Read notes and stats for the dashboard.
+;; Read notes and stats atomically for the dashboard in a single actor RPC.
 (def- dashboard-resp ((owner (pid DbCmd))) -> web/WebResp !actors
-  (match (vec (ask owner (lambda ((me (pid DbReply))) (CList me))) (ask owner (lambda ((me (pid DbReply))) (CStats me))))
-    ((vec (RNotes ns) (RStats x)) (web/resp-html-safe 200 nil (dashboard ns x)))
+  (match (ask owner (lambda ((me (pid DbReply))) (CDashboard me)))
+    ((RDashboard ns x) (web/resp-html-safe 200 nil (dashboard ns x)))
     (_ (web/resp-text 500 "storage unavailable"))))
 
 ;; Dispatch one routed request to the storage actor.
@@ -578,7 +622,7 @@
          (chk "stale generation is rejected (anti-rollback)" (and (null (restore b1 key 2)) (not (null (restore b2 key 2)))))
          (chk "restore into a fresh pager_schema directory survives reopen" (equal back (expected))))))
 
-;; Restart on the same directory: rows come back from disk and the reactive views are rebuilt from them.
+;; Restart on the same directory: rows come back from disk, reactive views rebuild, and backup_gen stays monotonic.
 (def- probe-restart ((dir str) (key str)) -> bool (!io !fs !fs-ro !try !actors !ffi)
   (match (app-start dir 0 key)
     ((res/Err e) (chk (cat "restart: " e) nil))
@@ -586,11 +630,18 @@
      (let* ((port (server/web-server-port (app-srv a)))
             (stats (http port "GET" "/api/stats" ""))
             (next (http port "POST" "/api/notes" "{\"title\":\"After restart\",\"priority\":1}"))
+            (b3 (http port "POST" "/api/backup" ""))
+            (h3 (be/backup-enc-parse-header (cdr b3)))
             (rc (app-stop a))
             (disk (disk-notes dir)))
        (and (chk "restart: reactive tables reseeded from disk rows (revision 0, first poll dirty on both tables)"
                  (equal (cdr stats) (want-stats (expected) 0 3 4)))
             (chk "restart: next id continues at 4" (equal (cdr next) "{\"id\":4}"))
+            (chk "restart: backup generation stays monotonic (gen == 3 >= 2)"
+                 (and (fx= (car b3) 200)
+                      (match h3
+                        ((res/Ok x) (fx= (be/backupheader-generation x) 3))
+                        (_ nil))))
             (chk "restart: clean close and all four notes on disk"
                  (and (fx= rc 0) (equal disk (append (expected) (list (make-note 4 1 nil "After restart")))))))))))
 

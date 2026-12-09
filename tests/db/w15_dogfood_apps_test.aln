@@ -106,8 +106,8 @@
 (def- offline-app ((dir str)) -> i64 (!io !exec !fs-ro)
   (let* ((wasm (cat dir "/offline.wasm"))
          (b (run 120 (list "build/alien" "--target" "wasm32" "--lib" "--caps" "none" "--strict-types" "-O2"
-                           "--wasm-strip" "--wasm-min-pages" "16" "--lib-dir" "lib"
-                           "--file" "examples/db/offline_wasm_app.aln" "--out-obj" wasm)))
+                           "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                           "--lib-dir" "lib" "--file" "examples/db/offline_wasm_app.aln" "--out-obj" wasm)))
          (built (and (fx= (car b) 0) (not (null (sys-stat wasm))) (let ((m (read-file wasm))) (and (fx> (len m) 8) (fx= (byte m 0) 0) (equal (sub m 1 4) "asm")))))
          (node (find-tool "node"))
          (bun (find-tool "bun")))

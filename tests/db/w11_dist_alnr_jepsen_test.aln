@@ -484,7 +484,7 @@
   (if (fx= (da/dist-alnr-shard-of s k) gid) k (key-on-gid s gid (fx+ k 1))))
 
 ;; Verify 2PC wire hardening: txid*16 wraparound rejection, prepared-abort tombstone, delta overflow, and dup-key rejection.
-(def- phase-2pc-hardening ((cl da/DanCluster) (s0 da/DanSess)) -> da/DanSess (!io !actors)
+(def- phase-2pc-hardening ((cl da/DanCluster) (s0 da/DanSess)) -> da/DanSess (!io !actors !try)
   (let* ((p0 (danproc-port-of (must-proc (da/dist-alnr-proc cl 0 0))))
          (k0 (key-on-gid s0 0 900001))
          (k1 (key-on-gid s0 0 (fx+ k0 1)))
@@ -516,6 +516,22 @@
     (check "2pc-h: COMMIT_LA duplicate-key overdraft rejected"
       (fx= (raw-status p0 37 (prep-body-2 1005 0 k2 -1 -80 k2 -1 -80)) 2))
     (check "2pc-h: k2 still 100 after duplicate-key rejection" (equal (cdr (da/dist-alnr-get s3 k2)) (cons 100 1)))
+    ;; H1 regression: 2PC txid reuse double-credit attack must fail closed when payload digest differs.
+    (let ((b-la1 (prep-body-1 1006 0 k0 -1 -10))
+          (b-la2 (prep-body-1 1006 0 k2 -1 -10))
+          (b-pr1 (prep-body-1 1007 0 k2 -1 -5))
+          (b-pr2 (prep-body-1 1007 0 k0 -1 -5)))
+      (check "2pc-h1: COMMIT_LA tx=1006 commits debit on k0" (fx= (raw-status p0 37 b-la1) 0))
+      (check "2pc-h1: identical COMMIT_LA tx=1006 retry is idempotent (0)" (fx= (raw-status p0 37 b-la1) 0))
+      (check "2pc-h1: reused tx=1006 COMMIT_LA with different key/write rejected (2)" (fx= (raw-status p0 37 b-la2) 2))
+      (check "2pc-h1: PREPARE tx=1007 stages on k2" (fx= (raw-status p0 32 b-pr1) 0))
+      (check "2pc-h1: identical PREPARE tx=1007 retry is idempotent (0)" (fx= (raw-status p0 32 b-pr1) 0))
+      (check "2pc-h1: reused tx=1007 PREPARE with different key/write rejected (2)" (fx= (raw-status p0 32 b-pr2) 2))
+      (check "2pc-h1: abort staged tx=1007 cleans up lock" (fx= (raw-status p0 34 (dn/dan-i61 1007)) 0))
+      (check "2pc-h1: client id 0 rejected by dist-alnr-session"
+        (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 0)))) ((res/Err _) t) (_ nil)))
+      (check "2pc-h1: client id 2^22 rejected by dist-alnr-session"
+        (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 4194304)))) ((res/Err _) t) (_ nil))))
     s3))
 
 ;; Return the listening TCP port of a DanProc.
