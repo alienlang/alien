@@ -1180,9 +1180,24 @@ def xa_air_rt_w2s_guard_part_05():
                                         [
                                             sym("ac"),
                                             sym("i64"),
-                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992]], 0]
+                                            [
+                                                sym("and"),
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992]], 0],
+                                                1048575
+                                            ]
                                         ],
-                                        [sym("nsz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]]
+                                        [sym("nsz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                                        [sym("adep"), sym("i64"), [sym("tc-load"), sym("arena-depth")]],
+                                        [
+                                            sym("ac_lim"),
+                                            sym("i64"),
+                                            [
+                                                sym("if"),
+                                                [sym(">"), sym("adep"), 0],
+                                                [sym("-"), sym("ac"), [sym("shr"), sym("ac"), 2]],
+                                                [sym("shr"), sym("ac"), 1]
+                                            ]
+                                        ]
                                     ],
                                     [
                                         sym("if"),
@@ -1192,7 +1207,7 @@ def xa_air_rt_w2s_guard_part_05():
                                             [sym("!="), sym("ac"), 0],
                                             [sym("u<"), sym("nsz0"), sym("ac")],
                                             [sym("u<="), sym("sz"), 131072],
-                                            [sym("u<="), [sym("shl"), sym("sz"), 1], sym("ac")],
+                                            [sym("u<="), sym("sz"), sym("ac_lim")],
                                             [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122904]], 0], 0],
                                             [sym("or"), [sym("=="), sym("sbm"), 0], [sym("=="), sym("sbm"), 3]]
                                         ],
@@ -1206,7 +1221,18 @@ def xa_air_rt_w2s_guard_part_05():
                                                 [
                                                     [sym("cg"), sym("i64"), [sym("hp-get")]],
                                                     [sym("lg"), sym("i64"), [sym("hl-get")]],
-                                                    [sym("ng"), sym("i64"), [sym("+"), sym("cg"), sym("sz")]]
+                                                    [sym("ng"), sym("i64"), [sym("+"), sym("cg"), sym("sz")]],
+                                                    [sym("nsz1"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                                                    [
+                                                        sym("nlim"),
+                                                        sym("i64"),
+                                                        [
+                                                            sym("if"),
+                                                            [sym(">"), sym("adep"), 0],
+                                                            [sym("-"), sym("nsz1"), [sym("shr"), sym("nsz1"), 2]],
+                                                            [sym("shr"), sym("nsz1"), 1]
+                                                        ]
+                                                    ]
                                                 ],
                                                 [
                                                     sym("if"),
@@ -1214,7 +1240,7 @@ def xa_air_rt_w2s_guard_part_05():
                                                         sym("and"),
                                                         [sym("u>="), sym("ng"), sym("cg")],
                                                         [sym("u<="), sym("ng"), sym("lg")],
-                                                        [sym("u<="), sym("sz"), [sym("shr"), [sym("tc-load"), sym("nursery-size")], 1]]
+                                                        [sym("u<="), sym("sz"), sym("nlim")]
                                                     ],
                                                     [sym("progn"), [sym("hp-set"), sym("ng")], [sym("ret"), sym("cg")]]
                                                 ]
@@ -1348,13 +1374,29 @@ def xa_air_rt_w2s_guard_part_06():
                 [[sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]]],
                 [
                     sym("if"),
-                    [
-                        sym("or"),
-                        [sym("=="), sym("nsz"), 0],
-                        [sym("=="), [sym("tc-load"), sym("nursery-start")], 0],
-                        [sym("u<="), sym("sz"), [sym("shr"), sym("nsz"), 1]]
-                    ],
+                    [sym("or"), [sym("=="), sym("nsz"), 0], [sym("=="), [sym("tc-load"), sym("nursery-start")], 0]],
                     [sym("ret"), 0]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+                        [
+                            sym("lim"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">"), [sym("tc-load"), sym("arena-depth")], 0],
+                                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0], 0]
+                                ],
+                                [sym("-"), sym("nsz"), [sym("shr"), sym("nsz"), 2]],
+                                [sym("shr"), sym("nsz"), 1]
+                            ]
+                        ]
+                    ],
+                    [sym("if"), [sym("u<="), sym("sz"), sym("lim")], [sym("ret"), 0]]
                 ],
                 [
                     sym("ret"),

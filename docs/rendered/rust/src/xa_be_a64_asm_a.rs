@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 111 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1942,12 +1942,140 @@ fn xa_be_a64_peep_has_pair_p(xs: Val, fp_only: Val) -> Val {
     }
 }
 
+/// True when `xs` holds any register-offset 128-bit NEON load or store (`ldr-rq` / `str-rq`).
+// local
+fn xa_be_a64_peep_has_rq_p(xs: Val) -> Val {
+    if pairp(xs) {
+        if al_eq(head(head(xs)), sym("ldr-rq")) {
+            true
+        } else {
+            (if al_eq(head(head(xs)), sym("str-rq")) { true } else { xa_be_a64_peep_has_rq_p(tail(xs)) })
+        }
+    } else {
+        None
+    }
+}
+
+/// Remove all entries of `add16-m` whose key or value equals overwritten GPR `r`.
+// local
+fn xa_be_a64_peep_a16_kill(ks: Val, r: Val, m: Val) -> Val {
+    if ks.is_none() {
+        m
+    } else if ((head(ks) == r) || (m.get(head(ks)) == r)) {
+        xa_be_a64_peep_a16_kill(tail(ks), r, map_del(m, head(ks)))
+    } else {
+        xa_be_a64_peep_a16_kill(tail(ks), r, m)
+    }
+}
+
+/// Advance the per-block `rd -> rn` (`rd == rn + 16`) map across one instruction `ins`.
+// local
+fn xa_be_a64_peep_a16_step(ins: Val, m: Val) -> Val {
+    let op = head(ins);
+    if (al_eq(op, sym("add-i")) && (nth(3, ins) == 16)) {
+        let rd = nth(1, ins);
+        let rn = nth(2, ins);
+        let m1 = xa_be_a64_peep_a16_kill(map_keys(m), rd, m);
+        if ((rd < 28) &&
+            (rn < 28) &&
+            (!(rd == rn)) &&
+            (!(rd == 16)) &&
+            (!(rn == 16)) &&
+            (!(rd == 17)) &&
+            (!(rn == 17))) {
+            map_put(m1, rd, rn)
+        } else {
+            m1
+        }
+    } else if al_truthy(&(xa_be_a64_peep_single_gpr_def_p(op))) {
+        xa_be_a64_peep_a16_kill(map_keys(m), nth(1, ins), m)
+    } else if (al_eq(op, sym("ldp-off")) || al_eq(op, sym("ldp-post"))) {
+        let m1 = xa_be_a64_peep_a16_kill(map_keys(m), nth(1, ins), m);
+        xa_be_a64_peep_a16_kill(map_keys(m1), nth(2, ins), m1)
+    } else if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fsqrt") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fmls") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-eor") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcmp-s") {
+            true
+        } else {
+            None
+        }
+    })) {
+        m
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Pair adjacent `ldr-rq`/`str-rq` at `[rn, rm0]` and `[rn, rm0 + 16]` into `add-r x16, rn, rm0` + `ldp-q-off`/`stp-q-off`.
+// local
+fn xa_be_a64_peep_try_pair_rq(i0: Val, i1: Val, a16: Val) -> Val {
+    let op0 = head(i0);
+    let op1 = head(i1);
+    if (!(al_eq(op0, op1) &&
+        (al_eq(op0, sym("ldr-rq")) || al_eq(op0, sym("str-rq"))) &&
+        (nth(4, i0) == 0) &&
+        (nth(4, i1) == 0))) {
+        None
+    } else {
+        let ld_p = al_eq(op0, sym("ldr-rq"));
+        let rt0 = nth(1, i0);
+        let rn0 = nth(2, i0);
+        let rm0 = nth(3, i0);
+        let rt1 = nth(1, i1);
+        let rn1 = nth(2, i1);
+        let rm1 = nth(3, i1);
+        let fwd = (a16.contains_key(rm1) && (a16.get(rm1) == rm0));
+        let rev = ((!al_truthy(&(fwd))) && (a16.contains_key(rm0) && (a16.get(rm0) == rm1)));
+        let boff = (if al_truthy(&(fwd)) { rm0 } else { rm1 });
+        let rlo = (if al_truthy(&(fwd)) { rt0 } else { rt1 });
+        let rhi = (if al_truthy(&(fwd)) { rt1 } else { rt0 });
+        if ((al_truthy(&(fwd)) || al_truthy(&(rev))) &&
+            (rn0 == rn1) &&
+            (rn0 < 28) &&
+            (!(rn0 == 16)) &&
+            (!(rn0 == 17)) &&
+            (boff < 28) &&
+            (!(boff == 16)) &&
+            (!(boff == 17)) &&
+            ((!al_truthy(&(ld_p))) || (!(rt0 == rt1)))) {
+            vec![
+                vec![sym("add-r"), 16, rn0, boff],
+                vec![(if al_truthy(&(ld_p)) { sym("ldp-q-off") } else { sym("stp-q-off") }), rlo, rhi, 16, 0]
+            ]
+        } else {
+            None
+        }
+    }
+}
+
+/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+// local
+fn xa_be_a64_peep_pair_rq_loop(xs: Val, a16: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let i0 = head(xs);
+        let r1 = tail(xs);
+        let pr = (if pairp(r1) { xa_be_a64_peep_try_pair_rq(i0, head(r1), a16) } else { None });
+        if (!pr.is_none()) {
+            xa_be_a64_peep_pair_rq_loop(tail(r1), a16, xa_rev_prepend(pr, acc))
+        } else {
+            xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), cons(i0, acc))
+        }
+    }
+}
+
 /// Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true).
 pub fn xa_be_a64_peep_pair_ldst_ex(xs: Val, acc: Val, fp_only: Val) -> Val {
-    if (acc.is_none() && (!(al_truthy(&(xa_be_a64_peep_has_pair_p(xs, fp_only)))))) {
+    let xs1 = if (acc.is_none() && (!(al_truthy(&(xa_be_a64_peep_has_pair_p(xs, fp_only)))))) {
         xs
     } else {
         xa_be_a64_peep_pair_ldst_loop(xs, acc, fp_only)
+    };
+    if ((!al_truthy(&(fp_only))) && al_truthy(&(xa_be_a64_peep_has_rq_p(xs1)))) {
+        xa_be_a64_peep_pair_rq_loop(xs1, HashMap::new(), None)
+    } else {
+        xs1
     }
 }
 
