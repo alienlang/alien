@@ -763,6 +763,7 @@ func xaAirRtParseRoutineHdr(form any) any {
 // Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 func xaAirRtNogcExtP(fnm any) any {
 	return (alEqual(fnm, "rt_sha256_blocks_shani") ||
+		alEqual(fnm, "rt_sha1_blocks_shani") ||
 		alEqual(fnm, "rt_crc32c_hw") ||
 		alEqual(fnm, "rt_aead_hw_probe") ||
 		alEqual(fnm, "rt_aead_aes128_ecb_hw") ||
@@ -785,6 +786,11 @@ func xaAirRtNogcExtP(fnm any) any {
 		alEqual(fnm, "rt_fe25519_sub_hw") ||
 		alEqual(fnm, "rt_p256_add_hw") ||
 		alEqual(fnm, "rt_p256_sub_hw") ||
+		alEqual(fnm, "rt_p256_dbl_hw") ||
+		alEqual(fnm, "rt_p256_madd_hw") ||
+		alEqual(fnm, "rt_fe25519_ed_dbl_hw") ||
+		alEqual(fnm, "rt_fe25519_ed_add_hw") ||
+		alEqual(fnm, "rt_ecc_lookup_hw") ||
 		alEqual(fnm, "rt_ffi_bmi2_probe") ||
 		alEqual(fnm, "rt_ffi_leb128_dec_bmi2") ||
 		alEqual(fnm, "rt_ffi_leb128_enc_bmi2"))
@@ -802,37 +808,43 @@ func xaAirRtDefaultSigs() any {
 	m_8 := xaSbPut("rt_jit_invoke_tramp", []any{"val"}, m_7)
 	m_9 := xaSbPut("rt_sb_longjmp", nil, m_8)
 	m_10 := xaSbPut("rt_sha256_blocks_shani", nil, m_9)
-	m_11 := xaSbPut("rt_crc32c_hw", []any{"i64"}, m_10)
-	m_12 := xaSbPut("rt_aead_hw_probe", []any{"i64"}, m_11)
-	m_13 := xaSbPut("rt_aead_aes128_ecb_hw", []any{"i64"}, m_12)
-	m_14 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"i64"}, m_13)
-	m_15 := xaSbPut("rt_aead_aes256_gcm_hw", []any{"i64"}, m_14)
-	m_16 := xaSbPut("rt_aead_chacha20_avx2", []any{"i64"}, m_15)
-	m_17 := xaSbPut("rt_sha512_hw_probe", []any{"i64"}, m_16)
-	m_18 := xaSbPut("rt_sha512_blocks_hw", []any{"i64"}, m_17)
-	m_19 := xaSbPut("rt_pqc_hw_probe", []any{"i64"}, m_18)
-	m_20 := xaSbPut("rt_keccak4x_hw", []any{"i64"}, m_19)
-	m_21 := xaSbPut("rt_keccak1x_hw", []any{"i64"}, m_20)
-	m_22 := xaSbPut("rt_pqmul_avx2", []any{"i64"}, m_21)
-	m_23 := xaSbPut("rt_ntt_avx2", []any{"i64"}, m_22)
-	m_24 := xaSbPut("rt_ecc_hw_probe", []any{"i64"}, m_23)
-	m_25 := xaSbPut("rt_fe25519_mul_hw", []any{"i64"}, m_24)
-	m_26 := xaSbPut("rt_fe25519_sq_hw", []any{"i64"}, m_25)
-	m_27 := xaSbPut("rt_p256_mont_mul_hw", []any{"i64"}, m_26)
-	m_28 := xaSbPut("rt_p256_mont_sq_hw", []any{"i64"}, m_27)
-	m_29 := xaSbPut("rt_fe25519_add_hw", []any{"i64"}, m_28)
-	m_30 := xaSbPut("rt_fe25519_sub_hw", []any{"i64"}, m_29)
-	m_31 := xaSbPut("rt_p256_add_hw", []any{"i64"}, m_30)
-	m_32 := xaSbPut("rt_p256_sub_hw", []any{"i64"}, m_31)
-	m_33 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_32)
-	m_34 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_33)
-	m_35 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_34)
-	m_36 := xaSbPut("rt_b_xa_try", []any{"val"}, m_35)
-	m_37 := xaSbPut("rt_unwind_return", nil, m_36)
-	m_38 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_37)
-	m_39 := xaSbPut("rt_restore_heap_regs", nil, m_38)
-	m_40 := xaSbPut("xa_init_program", nil, m_39)
-	return m_40
+	m_11 := xaSbPut("rt_sha1_blocks_shani", nil, m_10)
+	m_12 := xaSbPut("rt_crc32c_hw", []any{"i64"}, m_11)
+	m_13 := xaSbPut("rt_aead_hw_probe", []any{"i64"}, m_12)
+	m_14 := xaSbPut("rt_aead_aes128_ecb_hw", []any{"i64"}, m_13)
+	m_15 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"i64"}, m_14)
+	m_16 := xaSbPut("rt_aead_aes256_gcm_hw", []any{"i64"}, m_15)
+	m_17 := xaSbPut("rt_aead_chacha20_avx2", []any{"i64"}, m_16)
+	m_18 := xaSbPut("rt_sha512_hw_probe", []any{"i64"}, m_17)
+	m_19 := xaSbPut("rt_sha512_blocks_hw", []any{"i64"}, m_18)
+	m_20 := xaSbPut("rt_pqc_hw_probe", []any{"i64"}, m_19)
+	m_21 := xaSbPut("rt_keccak4x_hw", []any{"i64"}, m_20)
+	m_22 := xaSbPut("rt_keccak1x_hw", []any{"i64"}, m_21)
+	m_23 := xaSbPut("rt_pqmul_avx2", []any{"i64"}, m_22)
+	m_24 := xaSbPut("rt_ntt_avx2", []any{"i64"}, m_23)
+	m_25 := xaSbPut("rt_ecc_hw_probe", []any{"i64"}, m_24)
+	m_26 := xaSbPut("rt_fe25519_mul_hw", []any{"i64"}, m_25)
+	m_27 := xaSbPut("rt_fe25519_sq_hw", []any{"i64"}, m_26)
+	m_28 := xaSbPut("rt_p256_mont_mul_hw", []any{"i64"}, m_27)
+	m_29 := xaSbPut("rt_p256_mont_sq_hw", []any{"i64"}, m_28)
+	m_30 := xaSbPut("rt_fe25519_add_hw", []any{"i64"}, m_29)
+	m_31 := xaSbPut("rt_fe25519_sub_hw", []any{"i64"}, m_30)
+	m_32 := xaSbPut("rt_p256_add_hw", []any{"i64"}, m_31)
+	m_33 := xaSbPut("rt_p256_sub_hw", []any{"i64"}, m_32)
+	m_34 := xaSbPut("rt_p256_dbl_hw", []any{"i64"}, m_33)
+	m_35 := xaSbPut("rt_p256_madd_hw", []any{"i64"}, m_34)
+	m_36 := xaSbPut("rt_fe25519_ed_dbl_hw", []any{"i64"}, m_35)
+	m_37 := xaSbPut("rt_fe25519_ed_add_hw", []any{"i64"}, m_36)
+	m_38 := xaSbPut("rt_ecc_lookup_hw", []any{"i64"}, m_37)
+	m_39 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_38)
+	m_40 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_39)
+	m_41 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_40)
+	m_42 := xaSbPut("rt_b_xa_try", []any{"val"}, m_41)
+	m_43 := xaSbPut("rt_unwind_return", nil, m_42)
+	m_44 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_43)
+	m_45 := xaSbPut("rt_restore_heap_regs", nil, m_44)
+	m_46 := xaSbPut("xa_init_program", nil, m_45)
+	return m_46
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

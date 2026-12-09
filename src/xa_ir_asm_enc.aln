@@ -117,14 +117,14 @@
     (151
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
-    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209)
+    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209 240 241 242)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
     ((164 165 166 167 172 173 174 175 176 177 178 212 213 214) 5)
     (168 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     ((169 170 198 200 202) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
     (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
-    ((155 156)
+    ((155 156 239)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
     (157
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
@@ -399,6 +399,10 @@
     (158 (xa-enc-0f38-xx-raw 203 (nth 1 ins) (nth 2 ins) acc))
     (159 (xa-enc-0f38-xx-raw 204 (nth 1 ins) (nth 2 ins) acc))
     (160 (xa-enc-0f38-xx-raw 205 (nth 1 ins) (nth 2 ins) acc))
+    (239 (xa-enc-0f3a-xxi-raw 204 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (240 (xa-enc-0f38-xx-raw 200 (nth 1 ins) (nth 2 ins) acc))
+    (241 (xa-enc-0f38-xx-raw 201 (nth 1 ins) (nth 2 ins) acc))
+    (242 (xa-enc-0f38-xx-raw 202 (nth 1 ins) (nth 2 ins) acc))
     (161 (xa-enc-vex-rrr-pp-raw 2 1 1 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (162 (xa-enc-vex-rrr-pp-raw 2 1 0 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (163 (xa-enc-xorrr32-raw (nth 1 ins) (nth 2 ins) acc))
@@ -737,7 +741,7 @@
       (cons (xa-pk1 ib) (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 58 opc3 mrm) acc))
       (cons (xa-pk6 pfx 15 58 opc3 mrm ib) acc))))
 
-;; Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+;; Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 (def xa-enc-0f38-xx-raw (opc3 xdst xsrc acc)
   (let* ((d (xa-chk-reg16 xdst "0f38-xx"))
          (s (xa-chk-reg16 xsrc "0f38-xx"))
@@ -747,6 +751,18 @@
     (if (or (= dhi 1) (= shi 1))
       (cons (xa-pk5 (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
       (cons (xa-pk4 15 56 opc3 mrm) acc))))
+
+;; Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+(def xa-enc-0f3a-xxi-raw (opc3 xdst xsrc imm8 acc)
+  (let* ((d (xa-chk-reg16 xdst "0f3a-xxi"))
+         (s (xa-chk-reg16 xsrc "0f3a-xxi"))
+         (ib (xa-chk-u8 imm8 "0f3a-xxi"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk6 (xa-rex 0 dhi 0 shi) 15 58 opc3 mrm ib) acc)
+      (cons (xa-pk5 15 58 opc3 mrm ib) acc))))
 
 ;; Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
 (def xa-enc-0f-xx-raw (opc2 xdst xsrc acc)
