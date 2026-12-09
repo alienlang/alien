@@ -121,10 +121,27 @@ static _Noreturn void w2_test_neg4_gpu(void) {
     w2_p16(bad_dl, 10, 32u);
     p32(bad_dl, 12, 0xffff0000u);
 
-    /* Pre-fill G_DMA_GPU_OVL with a known canary pattern to verify rejected overlap does NOT touch rows 168..199. */
+    /* Pre-fill G_DMA_GPU_OVL with a known canary pattern to verify client DLs do NOT touch rows 168..199. */
     u8 *ovl = (u8 *)(uintptr_t)G_DMA_GPU_OVL;
     for (u32 i = 0; i < VGPU_W * VGPU_OVL_H; ++i) p32(ovl, (u64)i * 4ull, 0xff00897bu);
 
+    /* Sub-case B(i): ACCEPTED OP_UI_SUBMIT_DL touching y=167 (rows 160..167) -> CAP_ERR_OK, overlay 168..199 intact. */
+    u8 ok_dl[16];
+    w2_p16(ok_dl, 0, 1u);
+    w2_p16(ok_dl, 2, 0u);
+    w2_p16(ok_dl, 4, 0u);
+    w2_p16(ok_dl, 6, 160u);
+    w2_p16(ok_dl, 8, 320u);
+    w2_p16(ok_dl, 10, 8u);
+    p32(ok_dl, 12, 0xff106080u);
+    u32 ok_dl_err = 0;
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, ok_dl, sizeof ok_dl, 400ull, 0, &ok_dl_err) < 0)
+        test_fail("neg4_ok_dl_rpc", -1);
+    if (ok_dl_err != CAP_ERR_OK) test_fail("neg4_ok_dl_err", (i64)ok_dl_err);
+    for (u32 i = 0; i < VGPU_W * VGPU_OVL_H; ++i)
+        if (g32(ovl, (u64)i * 4ull) != 0xff00897bu) test_fail("neg4_ovl_clobber_ok", (i64)i);
+
+    /* Sub-case B(ii): REJECTED OP_UI_SUBMIT_DL overlapping overlay (0,160,320,32) -> CAP_ERR_ARG, overlay intact. */
     u32 dl_err = 0;
     if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, bad_dl, sizeof bad_dl, 401ull, 0, &dl_err) < 0)
         test_fail("neg4_dl_rpc", -1);
@@ -165,7 +182,7 @@ static _Noreturn void w2_test_neg4_gpu(void) {
     treq.space_id = 2ull;
     treq.obj_id = 1ull;
     treq.obj_ver = 1ull;
-    treq.expiry_ms = (clock_ns() / 1000000ull) + 10000ull;
+    treq.expiry_ms = (clock_ns() / 1000000ull) + 4000ull;
     treq.presented_egress_epoch = eg.egress_epoch;
     treq.obj_meta_epoch = 1u;
     treq.sink = 16u;
@@ -239,7 +256,7 @@ static _Noreturn void w2_test_neg4_gpu_stall(void) {
     u64 elapsed_ms = (clock_ns() - t0) / 1000000ull;
 
     if (!capstone_display_quarantined()) test_fail("neg4s_not_quar", 0);
-    if (elapsed_ms < 450 || elapsed_ms > 650) test_fail("neg4s_elapsed", (i64)elapsed_ms);
+    if (elapsed_ms < 450 || elapsed_ms > 550) test_fail("neg4s_elapsed", (i64)elapsed_ms);
 
     /* Subsequent GPU commits and emergency takeovers MUST fail closed with AOS_EIO. */
     unsigned disp2_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
@@ -328,13 +345,21 @@ static _Noreturn void w2_test_neg5_consent(void) {
         perr != CAP_ERR_RIGHTS)
         test_fail("neg5d_disp_list", (i64)perr);
 
-    /* 3. alien-pic direct OP_FS_READ / OP_FS_LIST on Space 2 -> CAP_ERR_RIGHTS (3). */
+    /* 3. alien-pic direct OP_FS_READ / OP_FS_LIST / OP_FS_STAT on Space 2 -> CAP_ERR_RIGHTS (3). */
     if (w2_rpc_to_live(ap_s, CAP_EP_FILES, DOM_FILES, OP_FS_READ, rd_pl, sizeof rd_pl, 504ull, 0, &perr) < 0 ||
         perr != CAP_ERR_RIGHTS)
         test_fail("neg5d_ap_read", (i64)perr);
     if (w2_rpc_to_live(ap_s, CAP_EP_FILES, DOM_FILES, OP_FS_LIST, sid2, 8, 505ull, 0, &perr) < 0 ||
         perr != CAP_ERR_RIGHTS)
         test_fail("neg5d_ap_list", (i64)perr);
+    if (w2_rpc_to_live(ap_s, CAP_EP_FILES, DOM_FILES, OP_FS_STAT, rd_pl, sizeof rd_pl, 5051ull, 0, &perr) < 0 ||
+        perr != CAP_ERR_RIGHTS)
+        test_fail("neg5d_ap_stat", (i64)perr);
+
+    /* 3b. Non-display/non-alien-pic caller (init, dom_id=2) direct OP_FS_READ on Space 2 -> CAP_ERR_RIGHTS (3). */
+    if (w2_rpc_to_live(init_s, CAP_EP_FILES, DOM_FILES, OP_FS_READ, rd_pl, sizeof rd_pl, 5052ull, 0, &perr) < 0 ||
+        perr != CAP_ERR_RIGHTS)
+        test_fail("neg5d_init_read", (i64)perr);
 
     /* 4. While files holds SPACE_MUT_BEGIN(2) (odd): OP_FS_PICKER_LIST via live files fails CAP_ERR_STATE (7). */
     if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_BEGIN, 2ull, 0) < 0) test_fail("neg5d_mut_b0", -1);
@@ -350,14 +375,11 @@ static _Noreturn void w2_test_neg5_consent(void) {
     if (sys_mem_cap(disp_s, SYS_MEM_ALLOC_PAGES, d_va, 1) != 1) test_fail("neg5d_dva", -1);
     if (sys_mem_cap((unsigned)files_s, SYS_MEM_ALLOC_PAGES, f_va, 1) != 1) test_fail("neg5d_fva", -1);
 
-    /* 5. display calling SYS_CAP32_OP(MINT) directly -> AOS_EPERM. */
-    if (sys_cap32_op(disp_s, CAP32_OP_MINT, d_va, 0) != AOS_EPERM) test_fail("neg5d_disp_mint", -1);
-
     /* End the odd mutation started in step 4 -> SpaceEpoch[2] advances from picker_ep to ep2 = picker_ep + 2. */
     i64 ep2 = sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_END, 2ull, 0);
     if (ep2 != (i64)(picker_ep + 2ull)) test_fail("neg5d_mut_e0", ep2);
 
-    /* 6. Snapshot egress, bump g_live_egress_epoch -> TICKET_CREATE with stale egress epoch fails AOS_ESTALE. */
+    /* 5. Snapshot egress, verify TICKET_CREATE rejects expiry > confirm_ms + 5000, bump egress -> AOS_ESTALE. */
     if (sys_cap32_op(disp_s, CAP32_OP_SNAPSHOT_EGRESS, d_va, 0) != 0) test_fail("neg5d_snap_eg", -1);
     struct egress_snapshot eg;
     if (!dom_copy_from_user(disp_s, &eg, d_va, sizeof eg)) test_fail("neg5d_eg_cp", -1);
@@ -370,7 +392,7 @@ static _Noreturn void w2_test_neg5_consent(void) {
     treq.space_id = 2ull;
     treq.obj_id = obj_id;
     treq.obj_ver = obj_ver;
-    treq.expiry_ms = (clock_ns() / 1000000ull) + 10000ull;
+    treq.expiry_ms = (clock_ns() / 1000000ull) + 6000ull; /* > confirm_ms + 5000 -> AOS_EINVAL */
     treq.presented_egress_epoch = eg.egress_epoch;
     treq.obj_meta_epoch = obj_meta_ep;
     treq.sink = 16u;
@@ -380,6 +402,10 @@ static _Noreturn void w2_test_neg5_consent(void) {
     treq.ev_m_gen = g_ev_m_gen;
     treq.picker_space_epoch = (u64)ep2;
     memcpy(treq.photo_cid, photo_cid, 32);
+
+    if (!dom_copy_to_user(disp_s, d_va, &treq, sizeof treq)) test_fail("neg5d_tc_exp", -1);
+    if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_EINVAL) test_fail("neg5d_exp_einval", -1);
+    treq.expiry_ms = (clock_ns() / 1000000ull) + 4000ull;
 
     g_live_egress_epoch++;
     if (!dom_copy_to_user(disp_s, d_va, &treq, sizeof treq)) test_fail("neg5d_tc_eg", -1);
@@ -392,12 +418,11 @@ static _Noreturn void w2_test_neg5_consent(void) {
     if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_ESTALE) test_fail("neg5d_mut_stale", -1);
     treq.picker_space_epoch = (u64)ep2;
 
-    /* 8. Arm valid ticket tid_hold, then SPACE_MUT_BEGIN(2) -> TICKET_CREATE & MINT both fail AOS_EAGAIN. */
+    /* 8. Arm valid ticket tid_hold: pass VALID mreq from display -> AOS_EPERM, then mint SAME tid_hold from files!
+     * Also verify CAP32_OP_REVOKE rejects display, rejects wrong gen (AOS_EREVOKED), and accepts exact (slot, gen). */
     if (!dom_copy_to_user(disp_s, d_va, &treq, sizeof treq)) test_fail("neg5d_tc_ok0", -1);
     i64 tid_hold = sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0);
     if (tid_hold <= 0) test_fail("neg5d_tid_hold", tid_hold);
-    if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_BEGIN, 2ull, 0) != ep2 + 1) test_fail("neg5d_mut_b1", -1);
-    if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_EAGAIN) test_fail("neg5d_tc_odd", -1);
 
     struct cap32_mint_req mreq;
     memset(&mreq, 0, sizeof mreq);
@@ -412,6 +437,26 @@ static _Noreturn void w2_test_neg5_consent(void) {
     mreq.sink = 16u;
     mreq.dest_ip = eg.dest_ip;
     memcpy(mreq.photo_cid, photo_cid, 32);
+
+    if (!dom_copy_to_user(disp_s, d_va, &mreq, sizeof mreq)) test_fail("neg5d_dm_cp", -1);
+    if (sys_cap32_op(disp_s, CAP32_OP_MINT, d_va, 0) != AOS_EPERM) test_fail("neg5d_disp_mint", -1);
+
+    if (!dom_copy_to_user((unsigned)files_s, f_va, &mreq, sizeof mreq)) test_fail("neg5d_fm_cp", -1);
+    i64 h_hold = sys_cap32_op((unsigned)files_s, CAP32_OP_MINT, f_va, 0);
+    if (h_hold < 0) test_fail("neg5d_files_mint_hold", h_hold);
+    if (sys_cap32_op(disp_s, CAP32_OP_REVOKE, (u64)h_hold, 0) != AOS_EPERM) test_fail("neg5d_rev_disp", -1);
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_REVOKE, (u64)h_hold + (1ull << 32), 0) != AOS_EREVOKED)
+        test_fail("neg5d_rev_badgen", -1);
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_REVOKE, (u64)h_hold, 0) != 0) test_fail("neg5d_rev_ok", -1);
+
+    /* Arm tid_hold2, then SPACE_MUT_BEGIN(2) -> TICKET_CREATE & MINT both fail AOS_EAGAIN. */
+    if (!dom_copy_to_user(disp_s, d_va, &treq, sizeof treq)) test_fail("neg5d_tc_ok1", -1);
+    i64 tid_hold2 = sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0);
+    if (tid_hold2 <= 0) test_fail("neg5d_tid_hold2", tid_hold2);
+    if (sys_cap32_op((unsigned)files_s, CAP32_OP_SPACE_MUT_BEGIN, 2ull, 0) != ep2 + 1) test_fail("neg5d_mut_b1", -1);
+    if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_EAGAIN) test_fail("neg5d_tc_odd", -1);
+
+    mreq.ticket_id = (u64)tid_hold2;
     if (!dom_copy_to_user((unsigned)files_s, f_va, &mreq, sizeof mreq)) test_fail("neg5d_mr_odd", -1);
     if (sys_cap32_op((unsigned)files_s, CAP32_OP_MINT, f_va, 0) != AOS_EAGAIN) test_fail("neg5d_mint_odd", -1);
 
@@ -437,13 +482,25 @@ static _Noreturn void w2_test_neg5_consent(void) {
     if (!dom_copy_to_user(disp_s, d_va, &treq, sizeof treq)) test_fail("neg5d_tc_pre", -1);
     if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_ESTALE) test_fail("neg5d_pre_stale", -1);
 
+    treq.expiry_ms = (clock_ns() / 1000000ull) + 4000ull;
     treq.picker_space_epoch = (u64)ep_rec;
     if (!dom_copy_to_user(disp_s, d_va, &treq, sizeof treq)) test_fail("neg5d_tc_rec2", -1);
     i64 tid_ok = sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0);
     if (tid_ok <= 0) test_fail("neg5d_tid_ok", tid_ok);
 
-    /* 10. Mismatched mint_req fields (photo_cid, obj_ver, obj_meta_epoch, dst_dom_gen) -> fail AOS_EPERM / AOS_ESTALE. */
+    /* 10. Mismatched mint_req fields (photo_cid, obj_ver, obj_meta_epoch, dst_dom_gen) & owner_dom_id != caller. */
     mreq.ticket_id = (u64)tid_ok;
+    mreq.expiry_ms = treq.expiry_ms;
+    /* Verify CAP32_OP_MINT rejects a ticket whose owner_dom_id != caller (DOM_FILES). */
+    for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+        if (g_consent_tickets[i].state == CTICKET_ARMED && g_consent_tickets[i].ticket_id == (u64)tid_ok) {
+            g_consent_tickets[i].owner_dom_id = DOM_DISPLAY;
+            if (!dom_copy_to_user(files2_s, f2_va, &mreq, sizeof mreq)) test_fail("neg5d_bm0", -1);
+            if (sys_cap32_op(files2_s, CAP32_OP_MINT, f2_va, 0) != AOS_EPERM) test_fail("neg5d_bad_owner", -1);
+            g_consent_tickets[i].owner_dom_id = DOM_FILES;
+            break;
+        }
+    }
     struct cap32_mint_req bad = mreq;
     bad.photo_cid[0] ^= 0xffu;
     if (!dom_copy_to_user(files2_s, f2_va, &bad, sizeof bad)) test_fail("neg5d_bm1", -1);
@@ -486,11 +543,50 @@ static _Noreturn void w2_test_neg5_consent(void) {
     i64 h_ok = sys_cap32_op(files2_s, CAP32_OP_MINT, f2_va, 0);
     if (h_ok < 0 || (h_ok & 0xffffffffll) != 0) test_fail("neg5d_retry_ok", h_ok);
 
-    print("CAPSTONE_NEG5_CONSENT_OK picker=1 rights=1 owner_mint=1 egress_stale=1 mut_stale=1 odd_block=1 crash_reconcile=1 mismatch=1 table_full=1\n");
+    /* 12. Kill display mid-SYS_INP_RECV wait (with expired stale deadline), respawn display, trigger real
+     * VMM input delivery via client GPU commit, and verify fresh blocking SYS_INP_RECV returns 0 (not EIO). */
+    struct cap_inp_event dummy_ev;
+    (void)capstone_inp_arm_wait(disp_s, &dummy_ev);
+    doms[disp_s].inp_restarted = 1;
+    __atomic_store_n(&doms[disp_s].inp_deadline_ns, clock_ns() - 1000ull, __ATOMIC_RELEASE);
+    srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked(disp_s, END_FAULT, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    while (capstone_reaper_step()) {
+    }
+    __atomic_store_n(&doms[files2_s].svc_ready, 1, __ATOMIC_SEQ_CST);
+    unsigned disp2_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
+    if (doms[disp2_s].inp_wait != 0 || doms[disp2_s].inp_deadline_ns != 0 || doms[disp2_s].inp_restarted != 0)
+        test_fail("neg5d_inp_dirty", 1);
+    u64 d2_va = U_HEAP + 112ull * PG;
+    if (sys_mem_cap(disp2_s, SYS_MEM_ALLOC_PAGES, d2_va, 1) != 1) test_fail("neg5d_d2va", -1);
+    if (sys_gpu_commit(disp2_s, CAP_GPU, 0, 0, 16ull | (16ull << 16), d2_va) != 0) test_fail("neg5d_d2gpu", -1);
+    u64 tw0 = rdtsc();
+    int inp_ok = 0;
+    while (rdtsc() - tw0 < 500ull * tsc_khz) {
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+        u64 fake_f[24];
+        memset(fake_f, 0, sizeof fake_f);
+        fake_f[F_RDI] = CAP_INP;
+        fake_f[F_RSI] = d2_va;
+        fake_f[F_RDX] = 1ull; /* blocking SYS_INP_RECV */
+        int sw = sys_inp_recv(disp2_s, 0, fake_f);
+        if (sw == 0 && (i64)fake_f[F_RAX] == 0) {
+            struct cap_inp_event got_ev;
+            if (dom_copy_from_user(disp2_s, &got_ev, d2_va, sizeof got_ev) && got_ev.type == 1u && got_ev.code == 18u) {
+                inp_ok = 1;
+                break;
+            }
+        }
+        if (sw == 0 && (i64)fake_f[F_RAX] == AOS_EIO) test_fail("neg5d_inp_stale_eio", AOS_EIO);
+    }
+    if (!inp_ok) test_fail("neg5d_inp_recv", 0);
+
+    print("CAPSTONE_NEG5_CONSENT_OK picker=1 rights=1 owner_mint=1 egress_stale=1 mut_stale=1 odd_block=1 crash_reconcile=1 mismatch=1 table_full=1 inp_respawn=1\n");
     poweroff(0);
 }
 
-/* ---- Mode 153: NEG-5 Sub-case F (Missing Root 10 gesture -> Root 12 denial, zero overlay flushed) ---- */
+/* ---- Mode 153: NEG-5 Sub-case F (Missing/replayed/wrong-gen/stale-TTL Root 10 gesture -> Root 12 denial) ---- */
 static _Noreturn void w2_test_neg5_nogesture(void) {
     unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
     if (spawn_from_snapshot(DOM_BLK_DRV, (int)init_s) < 0) test_fail("neg5f_blk", -1);
@@ -501,6 +597,11 @@ static _Noreturn void w2_test_neg5_nogesture(void) {
     if (spawn_from_snapshot(DOM_DISPLAY, (int)init_s) < 0) test_fail("neg5f_disp", -1);
     if (test_wait_svc_ready(DOM_DISPLAY, 3000) < 0) test_fail("neg5f_disp_rdy", -1);
     unsigned ap_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+
+    /* Explicit initial-zero overlay check BEFORE any RPC. */
+    const u8 *ovl = (const u8 *)(uintptr_t)G_DMA_GPU_OVL;
+    for (u32 i = 0; i < VGPU_W * VGPU_OVL_H; ++i)
+        if (g32(ovl, (u64)i * 4ull) != 0u) test_fail("neg5f_init_ovl", (i64)i);
 
     u8 creq[20];
     memset(creq, 0, sizeof creq);
@@ -522,13 +623,94 @@ static _Noreturn void w2_test_neg5_nogesture(void) {
         err1 != CAP_ERR_PERM)
         test_fail("neg5f_forged_tok", (i64)err1);
 
+    /* Helper payloads for client DL and blocking OP_UI_POLL_GESTURE. */
+    u8 dl_ok[16];
+    w2_p16(dl_ok, 0, 1u);
+    w2_p16(dl_ok, 2, 0u);
+    w2_p16(dl_ok, 4, 0u);
+    w2_p16(dl_ok, 6, 0u);
+    w2_p16(dl_ok, 8, 16u);
+    w2_p16(dl_ok, 10, 16u);
+    p32(dl_ok, 12, 0xff106080u);
+    u8 poll_pl[8];
+    p32(poll_pl, 0, 1u);
+    p32(poll_pl, 4, 0u);
+
+    /* (3) Real KEY_E gesture token #1 -> replay twice (1st bad-sink consumes token, 2nd replay denied). */
+    u32 derr = 0;
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 553ull, 0, &derr) < 0 ||
+        derr != CAP_ERR_OK)
+        test_fail("neg5f_dl1", (i64)derr);
+    u64 gpva = 0;
+    u32 gerr = 0;
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_POLL_GESTURE, poll_pl, 8, 554ull, &gpva, &gerr) < 0 ||
+        gerr != CAP_ERR_OK || !gpva)
+        test_fail("neg5f_poll1", (i64)gerr);
+    u8 gbuf[16];
+    if (!dom_copy_from_user(ap_s, gbuf, gpva + 72, 16)) test_fail("neg5f_gcp1", -1);
+    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, gpva, 1);
+    u64 gtok1 = g64(gbuf, 0);
+    if (gtok1 == 0) test_fail("neg5f_gtok1", 0);
+
+    p64(creq, 0, gtok1);
+    p32(creq, 8, 99u);
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 555ull, 0, &err1) < 0 ||
+        err1 != CAP_ERR_PERM)
+        test_fail("neg5f_rep1", (i64)err1);
+    p32(creq, 8, 16u);
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 556ull, 0, &err1) < 0 ||
+        err1 != CAP_ERR_PERM)
+        test_fail("neg5f_rep2", (i64)err1);
+
+    /* (4) Real KEY_E gesture token #2 -> kill ap_s & respawn ap2_s (new dom_gen) -> wrong generation denied! */
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 557ull, 0, &derr) < 0 ||
+        derr != CAP_ERR_OK)
+        test_fail("neg5f_dl2", (i64)derr);
+    gpva = 0;
+    if (w2_rpc_to_live(ap_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_POLL_GESTURE, poll_pl, 8, 558ull, &gpva, &gerr) < 0 ||
+        gerr != CAP_ERR_OK || !gpva)
+        test_fail("neg5f_poll2", (i64)gerr);
+    if (!dom_copy_from_user(ap_s, gbuf, gpva + 72, 16)) test_fail("neg5f_gcp2", -1);
+    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, gpva, 1);
+    u64 gtok2 = g64(gbuf, 0);
+    if (gtok2 <= gtok1) test_fail("neg5f_gtok2", (i64)gtok2);
+
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked(ap_s, END_FAULT, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    while (capstone_reaper_step()) {
+    }
+    unsigned ap2_s = w1_spawn_parked(DOM_ALIEN_PIC, (int)init_s);
+    p64(creq, 0, gtok2);
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 559ull, 0, &err1) < 0 ||
+        err1 != CAP_ERR_PERM)
+        test_fail("neg5f_wrong_gen", (i64)err1);
+
+    /* (5) Real KEY_E gesture token #3 -> wait > GESTURE_TTL_MS (5000 ms) -> stale TTL denied! */
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_SUBMIT_DL, dl_ok, sizeof dl_ok, 560ull, 0, &derr) < 0 ||
+        derr != CAP_ERR_OK)
+        test_fail("neg5f_dl3", (i64)derr);
+    gpva = 0;
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_POLL_GESTURE, poll_pl, 8, 561ull, &gpva, &gerr) < 0 ||
+        gerr != CAP_ERR_OK || !gpva)
+        test_fail("neg5f_poll3", (i64)gerr);
+    if (!dom_copy_from_user(ap2_s, gbuf, gpva + 72, 16)) test_fail("neg5f_gcp3", -1);
+    (void)sys_mem_cap(ap2_s, SYS_MEM_UNMAP, gpva, 1);
+    u64 gtok3 = g64(gbuf, 0);
+    if (gtok3 <= gtok2) test_fail("neg5f_gtok3", (i64)gtok3);
+
+    test_spin_ms(5100);
+    p64(creq, 0, gtok3);
+    if (w2_rpc_to_live(ap2_s, CAP_EP_DISPLAY, DOM_DISPLAY, OP_UI_CONSENT_REQ, creq, sizeof creq, 562ull, 0, &err1) < 0 ||
+        err1 != CAP_ERR_PERM)
+        test_fail("neg5f_stale_ttl", (i64)err1);
+
     test_stop_smp_timer();
-    /* Verify zero overlay pixels were painted into G_DMA_GPU_OVL. */
-    const u8 *ovl = (const u8 *)(uintptr_t)G_DMA_GPU_OVL;
+    /* Verify zero overlay pixels were painted into G_DMA_GPU_OVL across all denied attempts. */
     for (u32 i = 0; i < VGPU_W * VGPU_OVL_H; ++i)
         if (g32(ovl, (u64)i * 4ull) != 0u) test_fail("neg5f_ovl_nonzero", (i64)i);
 
-    print("CAPSTONE_NEG5_NOGESTURE_OK zero_tok=1 forged_tok=1 zero_ovl=1\n");
+    print("CAPSTONE_NEG5_NOGESTURE_OK init_zero=1 zero_tok=1 forged_tok=1 replay=1 wrong_gen=1 stale_ttl=1 zero_ovl=1\n");
     poweroff(0);
 }
 

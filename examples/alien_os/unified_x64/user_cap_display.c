@@ -22,6 +22,7 @@
 #define KEY_TAB 15u
 #define KEY_E 18u
 #define KEY_ENTER 28u
+#define GESTURE_TTL_MS 5000ull
 
 static u64 g_key_down[4];
 static u64 g_overflow_cnt;
@@ -36,6 +37,19 @@ static int g_gesture_ready;
 static int g_key_e_pressed;
 static u32 g_ev_m_gen = 1u;
 
+static void clear_gesture_state(void) {
+    g_gesture_ready = 0;
+    g_key_e_pressed = 0;
+}
+
+static void update_focus(u32 dom, u64 gen) {
+    if (g_focus_dom != dom || g_focus_gen != gen) {
+        g_focus_dom = dom;
+        g_focus_gen = gen;
+        clear_gesture_state();
+    }
+}
+
 static int all_keys_up(void) {
     return (g_key_down[0] | g_key_down[1] | g_key_down[2] | g_key_down[3]) == 0ull;
 }
@@ -43,12 +57,13 @@ static int all_keys_up(void) {
 static void process_inp_event(const struct cap_inp_event *ev) {
     g_last_in_seq = ev->in_seq;
     if (ev->overflow_cnt > g_overflow_cnt) g_overflow_cnt = ev->overflow_cnt;
+    if (g_overflow_cnt != 0ull) clear_gesture_state();
     if (ev->type == 1u && ev->code < 256u) {
         u32 word = ev->code >> 6;
         u32 bit = ev->code & 63u;
         if (ev->value == 1u) {
             g_key_down[word] |= (1ull << bit);
-            if (ev->code == KEY_E) g_key_e_pressed = 1;
+            if (ev->code == KEY_E && g_overflow_cnt == 0ull) g_key_e_pressed = 1;
         } else if (ev->value == 0u) {
             g_key_down[word] &= ~(1ull << bit);
             if (ev->code == KEY_E && g_key_e_pressed && all_keys_up() && g_overflow_cnt == 0ull) {
@@ -121,7 +136,113 @@ static i64 files_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva) {
     }
 }
 
-static void paint_overlay(int allow_focused) {
+/* Compact embedded 5x7 ASCII bitmap font (row-major 5-bit rows) for frozen overlay disclosure. */
+static const u8 FONT5X7_AZ[26][7] = {
+    {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}, /* A */
+    {0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e}, /* B */
+    {0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e}, /* C */
+    {0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c}, /* D */
+    {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f}, /* E */
+    {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10}, /* F */
+    {0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0e}, /* G */
+    {0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}, /* H */
+    {0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e}, /* I */
+    {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c}, /* J */
+    {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, /* K */
+    {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f}, /* L */
+    {0x11, 0x1b, 0x15, 0x11, 0x11, 0x11, 0x11}, /* M */
+    {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, /* N */
+    {0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}, /* O */
+    {0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10}, /* P */
+    {0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d}, /* Q */
+    {0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11}, /* R */
+    {0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e}, /* S */
+    {0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, /* T */
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}, /* U */
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04}, /* V */
+    {0x11, 0x11, 0x11, 0x11, 0x15, 0x1b, 0x11}, /* W */
+    {0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11}, /* X */
+    {0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04}, /* Y */
+    {0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f}, /* Z */
+};
+static const u8 FONT5X7_09[10][7] = {
+    {0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e}, /* 0 */
+    {0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e}, /* 1 */
+    {0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f}, /* 2 */
+    {0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e}, /* 3 */
+    {0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02}, /* 4 */
+    {0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e}, /* 5 */
+    {0x0e, 0x10, 0x10, 0x1e, 0x11, 0x11, 0x0e}, /* 6 */
+    {0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, /* 7 */
+    {0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e}, /* 8 */
+    {0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e}, /* 9 */
+};
+static const u8 FONT5X7_PUNCT[5][7] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c}, /* . */
+    {0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00}, /* : */
+    {0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00}, /* - */
+    {0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10}, /* > */
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, /* space */
+};
+
+static const u8 *glyph_rows(char c) {
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c >= 'A' && c <= 'Z') return FONT5X7_AZ[c - 'A'];
+    if (c >= '0' && c <= '9') return FONT5X7_09[c - '0'];
+    if (c == '.') return FONT5X7_PUNCT[0];
+    if (c == ':') return FONT5X7_PUNCT[1];
+    if (c == '-') return FONT5X7_PUNCT[2];
+    if (c == '>') return FONT5X7_PUNCT[3];
+    return FONT5X7_PUNCT[4];
+}
+
+static void ovl_draw_text(u32 *ovl, u32 x0, u32 y0, const char *s, u32 fg) {
+    for (u32 i = 0; s[i] && x0 + i * 6u + 5u <= 318u; ++i) {
+        const u8 *g = glyph_rows(s[i]);
+        for (u32 r = 0; r < 7u && y0 + r < 30u; ++r) {
+            u8 bits = g[r];
+            for (u32 c = 0; c < 5u; ++c)
+                if (bits & (1u << (4u - c))) ovl[(y0 + r) * 320u + x0 + i * 6u + c] = fg;
+        }
+    }
+}
+
+static size_t append_str(char *dst, size_t pos, size_t cap, const char *s) {
+    while (*s && pos + 1 < cap) dst[pos++] = *s++;
+    dst[pos] = 0;
+    return pos;
+}
+
+static size_t append_u32(char *dst, size_t pos, size_t cap, u32 v) {
+    char tmp[12];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v && n < sizeof tmp);
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    dst[pos] = 0;
+    return pos;
+}
+
+static void format_disclosure(char *out, size_t cap, const char *label, u32 ip, u16 port, u16 proto) {
+    size_t p = 0;
+    p = append_str(out, p, cap, "EXPORT ");
+    p = append_str(out, p, cap, label[0] ? label : "photo");
+    p = append_str(out, p, cap, " -> ");
+    p = append_u32(out, p, cap, (ip >> 24) & 0xffu);
+    p = append_str(out, p, cap, ".");
+    p = append_u32(out, p, cap, (ip >> 16) & 0xffu);
+    p = append_str(out, p, cap, ".");
+    p = append_u32(out, p, cap, (ip >> 8) & 0xffu);
+    p = append_str(out, p, cap, ".");
+    p = append_u32(out, p, cap, ip & 0xffu);
+    p = append_str(out, p, cap, ":");
+    p = append_u32(out, p, cap, port);
+    p = append_str(out, p, cap, proto == 17u ? " UDP" : " IP");
+}
+
+static void paint_overlay(int allow_focused, const char *disclosure) {
     u32 *ovl = (u32 *)(uintptr_t)OVL_FB_VA;
     u32 bg = allow_focused ? 0xff00897bu : 0xff1e3a5fu;
     u32 border = allow_focused ? 0xffffffffu : 0xff90caf9u;
@@ -131,11 +252,14 @@ static void paint_overlay(int allow_focused) {
         for (u32 x = 0; x < 320u; ++x) {
             u32 px = bg;
             if (y < 2u || y >= 30u || x < 2u || x >= 318u) px = border;
-            else if (y >= 6u && y < 26u && x >= 12u && x < 100u) px = deny_c;
-            else if (y >= 6u && y < 26u && x >= 220u && x < 308u) px = allow_c;
+            else if (y >= 14u && y < 28u && x >= 12u && x < 100u) px = deny_c;
+            else if (y >= 14u && y < 28u && x >= 220u && x < 308u) px = allow_c;
             ovl[y * 320u + x] = px;
         }
     }
+    ovl_draw_text(ovl, 8u, 4u, disclosure, 0xffffffffu);
+    ovl_draw_text(ovl, 44u, 18u, "DENY", allow_focused ? 0xffcfd8dcu : 0xffffffffu);
+    ovl_draw_text(ovl, 249u, 18u, "ALLOW", allow_focused ? 0xff00251au : 0xffcfd8dcu);
 }
 
 static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u16 plen, u64 op_id) {
@@ -149,14 +273,16 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     u16 dest_port = u_g16(pl, 16);
     u16 proto = u_g16(pl, 18);
 
-    /* Root 10/12 admission: require fresh gesture token for focused caller + zero overflow. */
+    /* Root 10/12 admission: require fresh, non-expired gesture token bound to focused caller generation + zero overflow. */
+    u64 now_ms = (u64)sys0(SYS_CLOCK_NS) / 1000000ull;
     if (!g_gesture_ready || gtok == 0ull || gtok != g_gesture_tok_id || src_dom != g_focus_dom ||
-        sgen != g_focus_gen || g_overflow_cnt != 0ull) {
-        g_gesture_ready = 0;
+        sgen != g_focus_gen || g_gesture_dom_gen != sgen || g_gesture_dom_gen != g_focus_gen ||
+        now_ms < g_gesture_tok_ms || now_ms - g_gesture_tok_ms > GESTURE_TTL_MS || g_overflow_cnt != 0ull) {
+        clear_gesture_state();
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
-    g_gesture_ready = 0;
+    clear_gesture_state();
 
     /* 1. Query Space 2 metadata via OP_FS_PICKER_LIST (zero photo bytes). */
     u8 p_req[8];
@@ -180,8 +306,14 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     u64 obj_id = u_g64(ppl, 16);
     u64 obj_ver = u_g64(ppl, 24);
     u32 obj_meta_epoch = u_g32(ppl, 44);
+    u16 lbl_len = u_g16(ppl, 48);
     u8 photo_cid[32];
     u_memcpy(photo_cid, ppl + 52, 32);
+    char label[24];
+    u_memset(label, 0, sizeof label);
+    u16 copy_lbl = lbl_len < 23u ? lbl_len : 23u;
+    if (copy_lbl > 0) u_memcpy(label, ppl + 84, copy_lbl);
+    label[copy_lbl] = 0;
     (void)sys2(SYS_MEM_UNMAP, prep_va, 1);
 
     /* 2. Snapshot live egress policy under PermitLock. */
@@ -195,6 +327,9 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
 
+    char disclosure[64];
+    format_disclosure(disclosure, sizeof disclosure, label, eg->dest_ip, eg->dest_port, eg->proto);
+
     drain_input_nonblock();
     if (!all_keys_up() || g_overflow_cnt != 0ull) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
@@ -202,7 +337,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     }
 
     /* 3. Overlay flush #1 (Deny focused): arms VMM Group 1 KEY_TAB after input_delay_ms. */
-    paint_overlay(0);
+    paint_overlay(0, disclosure);
     if (sys5(SYS_GPU_COMMIT, CAP_GPU, 1ull, 0ull, 320ull | (32ull << 16), OVL_FB_VA) != 0) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
@@ -231,16 +366,24 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
 
+    /* Drain any queued input immediately BEFORE overlay flush #2; abort on held key or overflow. */
+    drain_input_nonblock();
+    if (!all_keys_up() || g_overflow_cnt != 0ull) {
+        send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+        return;
+    }
+
     /* 5. Overlay flush #2 (Allow focused): arms VMM Group 2 KEY_ENTER after input_delay_ms. */
-    paint_overlay(1);
+    paint_overlay(1, disclosure);
     if (sys5(SYS_GPU_COMMIT, CAP_GPU, 1ull, 0ull, 320ull | (32ull << 16), OVL_FB_VA) != 0) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
     u64 presented_us_2 = (u64)sys0(SYS_CLOCK_NS) / 1000ull;
+    u64 last_nonenter_us = presented_us_2;
     u64 presented_seq_2 = g_last_in_seq;
 
-    /* 6. Wait for KEY_ENTER press verifying Root 11 (>= 400 ms quiet interval, all_up before enter, overflow==0). */
+    /* 6. Wait for KEY_ENTER press verifying Root 11 true quiet interval (>= 400 ms after max(presented_us_2, last_nonenter_us)). */
     int enter_ok = 0;
     t_wait0 = (u64)sys0(SYS_CLOCK_NS);
     while (!enter_ok && (u64)sys0(SYS_CLOCK_NS) - t_wait0 < 2000000000ull) {
@@ -253,12 +396,15 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
             return;
         }
         if (ev->type == 1u && ev->code == KEY_ENTER && ev->value == 1u) {
-            if (!was_all_up || ev->in_seq <= presented_seq_2 || ev->t_us < presented_us_2 + 400000ull ||
+            u64 quiet_base = presented_us_2 > last_nonenter_us ? presented_us_2 : last_nonenter_us;
+            if (!was_all_up || ev->in_seq <= presented_seq_2 || ev->t_us < quiet_base + 400000ull ||
                 g_overflow_cnt != 0ull) {
                 send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 return;
             }
             enter_ok = 1;
+        } else {
+            if (ev->t_us > last_nonenter_us) last_nonenter_us = ev->t_us;
         }
     }
     if (!enter_ok) {
@@ -267,7 +413,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     }
 
     /* 7. Create kernel-held ARMED ConsentTicket via SYS_CAP32_OP(TICKET_CREATE). */
-    u64 expiry_ms = ((u64)sys0(SYS_CLOCK_NS) / 1000000ull) + 10000ull;
+    u64 expiry_ms = ((u64)sys0(SYS_CLOCK_NS) / 1000000ull) + 4000ull;
     struct consent_ticket_req *treq = (struct consent_ticket_req *)(uintptr_t)(SCRATCH_VA + OFF_TICKET);
     u_memset(treq, 0, sizeof *treq);
     treq->req_dom_id = src_dom;
@@ -399,8 +545,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                 send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            g_focus_dom = src_dom;
-            g_focus_gen = sgen;
+            update_focus(src_dom, sgen);
             u32 *fb = (u32 *)(uintptr_t)CLIENT_FB_VA;
             for (u32 i = 0; i < 320u * 168u; ++i) fb[i] = 0xff000000u;
             for (u16 i = 0; i < rcnt; ++i) {
@@ -436,7 +581,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                 send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            if (g_focus_gen == 0ull) g_focus_gen = sgen;
+            if (g_focus_gen == 0ull) update_focus(src_dom, sgen);
             drain_input_nonblock();
             if (!g_gesture_ready && wflags == 1u) {
                 struct cap_inp_event *ev = (struct cap_inp_event *)(uintptr_t)(SCRATCH_VA + OFF_INP_EV);
@@ -445,7 +590,10 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                     if (sys3(SYS_INP_RECV, CAP_INP, SCRATCH_VA + OFF_INP_EV, 1ull) == 0) process_inp_event(ev);
                 }
             }
-            if (g_gesture_ready && g_focus_dom == src_dom && g_focus_gen == sgen) {
+            u64 gnow_ms = (u64)sys0(SYS_CLOCK_NS) / 1000000ull;
+            if (g_gesture_ready && g_focus_dom == src_dom && g_focus_gen == sgen &&
+                g_gesture_dom_gen == sgen && gnow_ms >= g_gesture_tok_ms &&
+                gnow_ms - g_gesture_tok_ms <= GESTURE_TTL_MS && g_overflow_cnt == 0ull) {
                 u8 grep[16];
                 u_p64(grep, 0, g_gesture_tok_id);
                 u_p64(grep, 8, g_gesture_tok_ms);
